@@ -26,7 +26,7 @@ from __future__ import annotations
 import math
 from contextlib import nullcontext
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import torch
 import torch.nn as nn
@@ -338,6 +338,7 @@ class CombatActorCritic(nn.Module):
         ray_feat_dim: int = 64,
         ptr_dim: int = 64,
         use_gru: bool = True,
+        num_species: int = NUM_SPECIES,
     ) -> None:
         super().__init__()
         if obs_dim != OBS_DIM:
@@ -354,6 +355,7 @@ class CombatActorCritic(nn.Module):
         self.ray_feat_dim = int(ray_feat_dim)
         self.ptr_dim = int(ptr_dim)
         self.use_gru = bool(use_gru)
+        self.num_species = int(num_species)
         self.arch = "entity_attn_gru" if self.use_gru else "entity_attn_mlp"
 
         # 1. Compass ray circular Conv1d branch
@@ -372,8 +374,8 @@ class CombatActorCritic(nn.Module):
             nn.SiLU(),
         )
 
-        # 3. Mob token encoder (species_id -> Emb(40, 24), anim_id -> Emb(10, 12), cont[30] -> Linear)
-        self.species_emb = nn.Embedding(NUM_SPECIES, self.species_emb_dim)
+        # 3. Mob token encoder (species_id -> Emb(num_species, 24), anim_id -> Emb(10, 12), cont[30] -> Linear)
+        self.species_emb = nn.Embedding(self.num_species, self.species_emb_dim)
         self.anim_emb = nn.Embedding(NUM_UNIFIED_ANIMS, self.anim_emb_dim)
         mob_in_dim = (MOB_FEAT_DIM - 2) + self.species_emb_dim + self.anim_emb_dim
         self.mob_encoder = nn.Sequential(
@@ -508,7 +510,7 @@ class CombatActorCritic(nn.Module):
 
         # Mob tokens
         mob_valid = mobs[:, :, 0] > 0.5
-        species_id = mobs[:, :, 1].round().long().clamp(0, NUM_SPECIES - 1)
+        species_id = mobs[:, :, 1].round().long().clamp(0, self.num_species - 1)
         anim_id = mobs[:, :, 16:26].argmax(dim=-1)
         mob_cont = mobs[:, :, 2:MOB_FEAT_DIM]
         mob_in = torch.cat([mob_cont, self.species_emb(species_id), self.anim_emb(anim_id)], dim=-1)
@@ -863,6 +865,49 @@ class CUDAGraphRolloutRunner:
 # ---------------------------------------------------------------------------
 
 
+# Default prior species for expanding `species_emb` across sim revisions: tallbird (5) + beefalo (6).
+DEFAULT_SPECIES_PRIOR_IDS: tuple[int, ...] = (5, 6)
+
+
+def resize_species_embedding_state_dict(
+    state_dict: dict[str, Any],
+    target_num_species: int,
+    *,
+    key: str = "species_emb.weight",
+    prior_species_ids: Sequence[int] = DEFAULT_SPECIES_PRIOR_IDS,
+) -> tuple[dict[str, Any], int, int]:
+    """Expand `species_emb.weight` from `(old_V, D)` to `(target_num_species, D)`.
+
+    Preserves rows `0..old_V` verbatim (bit-identical behavior on all existing species, including
+    under per-row `int8` QAT) and initializes new rows `old_V..target_num_species` to the mean of
+    `prior_species_ids` (default: tallbird `5` and beefalo `6`). Never shrinks an embedding table.
+    """
+    if key not in state_dict:
+        raise KeyError(f"State dict missing required species embedding key {key!r}")
+    old_w = state_dict[key]
+    if not isinstance(old_w, torch.Tensor) or old_w.ndim != 2:
+        raise ValueError(f"Expected 2D tensor for {key!r}, got {type(old_w)!r}")
+    old_v, emb_dim = int(old_w.shape[0]), int(old_w.shape[1])
+    new_v = int(target_num_species)
+    if new_v == old_v:
+        return dict(state_dict), old_v, new_v
+    if new_v < old_v:
+        raise ValueError(
+            f"Refusing to shrink {key!r} from {old_v} to {new_v} species"
+        )
+    new_w = torch.empty((new_v, emb_dim), dtype=old_w.dtype, device=old_w.device)
+    new_w[:old_v].copy_(old_w)
+    valid_priors = [int(i) for i in prior_species_ids if 0 <= int(i) < old_v]
+    if valid_priors:
+        prior_vec = old_w[valid_priors].float().mean(dim=0).to(dtype=old_w.dtype)
+    else:
+        prior_vec = old_w.float().mean(dim=0).to(dtype=old_w.dtype)
+    new_w[old_v:].copy_(prior_vec.unsqueeze(0).expand(new_v - old_v, emb_dim))
+    out = dict(state_dict)
+    out[key] = new_w
+    return out, old_v, new_v
+
+
 def _move_tensors_to_cpu(obj: Any) -> Any:
     if isinstance(obj, torch.Tensor):
         return obj.detach().cpu()
@@ -893,7 +938,7 @@ def save_checkpoint(
         "obs_dim": OBS_DIM,
         "move_actions": MOVE_ACTIONS,
         "verb_actions": VERB_ACTIONS,
-        "num_species": NUM_SPECIES,
+        "num_species": int(model.num_species),
         "num_hazard_kinds": NUM_HAZARD_KINDS,
         "num_loot_kinds": NUM_LOOT_KINDS,
         "num_unified_anims": NUM_UNIFIED_ANIMS,
@@ -913,6 +958,7 @@ def _validate_checkpoint_header(
     path: Path | str,
     expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+    allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
 ) -> None:
     if ckpt.get("obs_schema_version") != OBS_SCHEMA_VERSION:
@@ -930,7 +976,7 @@ def _validate_checkpoint_header(
             f"({ckpt.get('obs_dim')}, {ckpt.get('move_actions')}, {ckpt.get('verb_actions')}) "
             f"!= ({OBS_DIM}, {MOVE_ACTIONS}, {VERB_ACTIONS})"
         )
-    if ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
+    if (not allow_obs_schema_mismatch) and ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
         raise RuntimeError(
             f"Checkpoint {path} obs_schema_hash mismatch: "
             f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
@@ -948,7 +994,11 @@ def load_checkpoint(
     *,
     expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+    allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
+    allow_species_resize: bool = False,
+    target_num_species: Optional[int] = None,
+    species_prior_ids: Sequence[int] = DEFAULT_SPECIES_PRIOR_IDS,
 ) -> tuple[CombatActorCritic, dict[str, Any]]:
     ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
     _validate_checkpoint_header(
@@ -956,13 +1006,33 @@ def load_checkpoint(
         path,
         expected_obs_schema_hash=expected_obs_schema_hash,
         expected_engine_fingerprint=expected_engine_fingerprint,
+        allow_obs_schema_mismatch=allow_obs_schema_mismatch,
         allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
     )
+    sd = dict(ckpt["state_dict"])
+    ckpt_num_species = int(ckpt.get("num_species", sd["species_emb.weight"].shape[0]))
+    eff_num_species = int(NUM_SPECIES if target_num_species is None else target_num_species)
+    resized_info: Optional[tuple[int, int]] = None
+    if ckpt_num_species != eff_num_species:
+        if not allow_species_resize:
+            raise RuntimeError(
+                f"Checkpoint {path} num_species mismatch: {ckpt_num_species} != {eff_num_species} "
+                "(pass allow_species_resize=True for explicit species-expansion warm-start)"
+            )
+        sd, old_v, new_v = resize_species_embedding_state_dict(
+            sd, eff_num_species, prior_species_ids=species_prior_ids
+        )
+        resized_info = (old_v, new_v)
     cfg = dict(ckpt["model_config"])
-    model = CombatActorCritic(**cfg)
-    model.load_state_dict(ckpt["state_dict"])
+    cfg.pop("num_species", None)
+    model = CombatActorCritic(**cfg, num_species=eff_num_species)
+    model.load_state_dict(sd)
     meta = dict(ckpt.get("metadata") or {})
+    meta.setdefault("loaded_obs_schema_hash", ckpt.get("obs_schema_hash"))
     meta.setdefault("loaded_engine_fingerprint", ckpt.get("engine_fingerprint"))
+    meta["loaded_num_species"] = ckpt_num_species
+    if resized_info is not None:
+        meta["resized_species_emb"] = resized_info
     return model.to(device), meta
 
 
@@ -987,7 +1057,13 @@ def load_checkpoint_with_training_state(
             f"Checkpoint {path} lacks training_state required for --resume; "
             f"use --init-ckpt for a weights-only warm start."
         )
+    ckpt_num_species = int(ckpt.get("num_species", ckpt["state_dict"]["species_emb.weight"].shape[0]))
+    if ckpt_num_species != NUM_SPECIES:
+        raise RuntimeError(
+            f"Checkpoint {path} num_species mismatch on --resume: {ckpt_num_species} != {NUM_SPECIES}"
+        )
     cfg = dict(ckpt["model_config"])
-    model = CombatActorCritic(**cfg)
+    cfg.pop("num_species", None)
+    model = CombatActorCritic(**cfg, num_species=ckpt_num_species)
     model.load_state_dict(ckpt["state_dict"])
     return model.to(device), dict(ckpt.get("metadata") or {}), (dict(ts) if isinstance(ts, dict) else None)

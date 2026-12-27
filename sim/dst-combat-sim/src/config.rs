@@ -9,7 +9,7 @@ pub const ENGINE_VERSION: &str = "0.2.0";
 pub const OBS_SCHEMA_VERSION: &str = "combat_v2";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 11;
+pub const SIM_SEMANTICS_REV: u32 = 12;
 
 // ---------------------------------------------------------------------------
 // Frozen `combat_v2` tensor & action dimensions
@@ -41,7 +41,7 @@ pub const OFF_RAYS: usize = OFF_LOOT + MAX_LOOT * LOOT_FEAT_DIM; // 884
 pub const OBS_DIM: usize = OFF_RAYS + NUM_RAYS * RAY_FEAT_DIM; // 948
 const _: () = assert!(OBS_DIM == 948);
 
-pub const SPECIES_COUNT: usize = 40;
+pub const SPECIES_COUNT: usize = 42;
 pub const NUM_UNIFIED_ANIMS: usize = 10;
 pub const HAZARD_KINDS: usize = 18;
 pub const GOAL_MODES: usize = 4;
@@ -243,6 +243,8 @@ pub enum SpeciesId {
     Bat = 37,
     Slurper = 38,
     UnknownOther = 39,
+    LightningGoat = 40,
+    LightningGoatCharged = 41,
 }
 
 impl SpeciesId {
@@ -287,6 +289,8 @@ impl SpeciesId {
             36 => Self::RuinsNightmare,
             37 => Self::Bat,
             38 => Self::Slurper,
+            40 => Self::LightningGoat,
+            41 => Self::LightningGoatCharged,
             _ => Self::UnknownOther,
         }
     }
@@ -386,6 +390,11 @@ impl SpeciesId {
     #[inline]
     pub const fn is_monkey(self) -> bool {
         matches!(self, Self::MonkeyNormal | Self::MonkeyNightmare)
+    }
+
+    #[inline]
+    pub const fn is_lightning_goat(self) -> bool {
+        matches!(self, Self::LightningGoat | Self::LightningGoatCharged)
     }
 
     #[inline]
@@ -854,6 +863,26 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 2,
     },
+    // 40: lightninggoat (`lightninggoat.lua`, `SGlightninggoat.lua`, `tuning.lua:659-675`)
+    SpeciesSpec {
+        id: SpeciesId::LightningGoat, name: "lightninggoat", prefab: "lightninggoat",
+        max_hp: 700.0, damage: 25.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
+        hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 8.0, phys_radius: 0.5,
+        default_hostile: false, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 6.0, max_chase_dist: 0.0, home_leash_dist: 30.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
+        kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 4,
+    },
+    // 41: lightninggoat_charged (electric attacks + melee retaliation shock + 0.85u pinhole light!)
+    SpeciesSpec {
+        id: SpeciesId::LightningGoatCharged, name: "lightninggoat_charged", prefab: "lightninggoat",
+        max_hp: 700.0, damage: 25.0, attack_period: 2.0, attack_range: 3.0, hit_range: 3.0,
+        hit_arc_deg: 360.0, walk_speed: 4.0, run_speed: 8.0, phys_radius: 0.5,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 1.0, max_chase_time: 6.0, max_chase_dist: 0.0, home_leash_dist: 30.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
+        kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 4,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1017,6 +1046,10 @@ pub const SLURTLE_EXPLODE_RADIUS: f32 = 3.0;
 pub const SPIDER_HIDER_SHELL_DR: f32 = 0.75;
 pub const BEEFALO_CHASE_TIME: f32 = 6.0;
 pub const BEEFALO_SHARE_RANGE: f32 = 30.0;
+pub const LIGHTNING_GOAT_TARGET_DIST: f32 = 8.0;
+pub const LIGHTNING_GOAT_FLEE_START_DIST: f32 = 8.0;
+pub const LIGHTNING_GOAT_FLEE_STOP_DIST: f32 = 12.0;
+pub const LIGHTNING_GOAT_CHARGED_LIGHT_RADIUS: f32 = 0.85;
 pub const BATTLECRY_MIN_SECS: f32 = 5.0; // `combat.lua`: 5.0 + rand(0..3)s
 pub const BATTLECRY_MAX_SECS: f32 = 8.0;
 pub const BUNNYMAN_MEAT_AGGRO_DIST: f32 = 8.0;
@@ -1319,7 +1352,7 @@ impl SimConfig {
 // ---------------------------------------------------------------------------
 
 pub const OBS_SCHEMA_SPEC: &str = concat!(
-    "combat_v2:948:species=40:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
+    "combat_v2:948:species=42:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
     "self[68]=hp,hun,san,vx,vz,fcos,fsin,spd_m,mv,busy,atk,sw_el,flinch,craft,",
     "road,web,lit,lval,glow,need_lit,dark_s,fire_dmg,wet,elec_frz,meat,chill,",
     "hands_role4,eq_dmg,eq_pct,eq_hits,eq_rng,eq_ign,eq_san,",
@@ -1328,7 +1361,7 @@ pub const OBS_SCHEMA_SPEC: &str = concat!(
     "slurp_hd,bp,has_lan,lan_pct,tor_cnt,toss_sk,pf_u,qheal,sheal,glow_c,bulb_c,",
     "c_tor,c_hd,c_bd,c_wpn,free_sl,c_wpn_dmg;",
     "goal[16]=mode4,fdx,fdz,has_flee,has_tgt,allow_pf,allow_cr,pres_bp,heal_ok,budget,loot_urg,loot_want,loot_rem;",
-    "mobs[16x32]=valid,sp40,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee;",
+    "mobs[16x32]=valid,sp42,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee;",
     "hazards[12x16]=valid,kind18,rx,rz,dist,vx,vz,rad,dmg,light,inter,active,age,see,destr,res;",
     "loot[8x12]=valid,kind4,rx,rz,dist,urg,want,can_pick,contested,edible,fire_dng,age;",
     "rays[16x4]=ground_obs_clr,web_clr,light_cov,road_ahead;"

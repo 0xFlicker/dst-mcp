@@ -122,8 +122,10 @@ pub struct CombatEnv {
 
     pub tick: u64,
     pub step_count: u32,
-    /// `rev 9`: post-clear loot cleanup grace timer (capped at `6.0 s = 180` ticks, matching live `loot_hold_since`).
+    /// `rev 12`: post-clear loot cleanup grace slice (6.0 s = 180t, refreshed on each pickup)
+    /// paired with a 15.0 s = 450t hard total cap matching live `modmain.lua:7880` & `serve.py`!
     pub post_clear_loot_ticks: u32,
+    pub post_clear_loot_total_ticks: u32,
     pub done: bool,
     pub terminal_paid: bool,
     pub outcome: Outcome,
@@ -196,6 +198,7 @@ impl CombatEnv {
             tick: 0,
             step_count: 0,
             post_clear_loot_ticks: 0,
+            post_clear_loot_total_ticks: 0,
             done: false,
             terminal_paid: false,
             outcome: Outcome::Ongoing,
@@ -333,6 +336,7 @@ impl CombatEnv {
             mix(tps as u64);
         }
         mix(self.post_clear_loot_ticks as u64);
+        mix(self.post_clear_loot_total_ticks as u64);
         mix(self.done as u64);
         mix(self.outcome as u64);
         mix(self.scenario_id as u64);
@@ -1262,6 +1266,8 @@ impl CombatEnv {
                                     LOOT_INTERACT_RANGE + 0.5,
                                 ) {
                                     self.player.pickup_loot_item(loot.item, &mut self.hazards);
+                                    // `rev 12`: refresh 6.0s post-clear slice on active loot pickup (up to 15.0s hard cap!)
+                                    self.post_clear_loot_ticks = 0;
                                 }
                             }
                         }
@@ -1495,29 +1501,41 @@ impl CombatEnv {
         fn mob_mass(sp: SpeciesId) -> f32 {
             match sp {
                 SpeciesId::Rook | SpeciesId::RookNightmare => 2000.0,
-                SpeciesId::Beefalo => 200.0,
-                SpeciesId::Knight | SpeciesId::KnightNightmare | SpeciesId::Bishop | SpeciesId::BishopNightmare => 100.0,
-                SpeciesId::Tallbird | SpeciesId::Werepig | SpeciesId::Frankenpig | SpeciesId::Pigman | SpeciesId::Merm | SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => 75.0,
+                SpeciesId::Worm => 1000.0, // Build 768999 `worm.lua:275`: `MakeCharacterPhysics(1000, 0.5)`!
                 SpeciesId::Slurtle | SpeciesId::Snurtle => 150.0,
-                SpeciesId::Worm => 100.0,
+                SpeciesId::Beefalo
+                | SpeciesId::LightningGoat
+                | SpeciesId::LightningGoatCharged
+                | SpeciesId::Knight
+                | SpeciesId::KnightNightmare
+                | SpeciesId::Bishop
+                | SpeciesId::BishopNightmare => 100.0,
+                SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord | SpeciesId::Merm => 75.0,
+                SpeciesId::Werepig | SpeciesId::Frankenpig | SpeciesId::Pigman => 50.0,
                 SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare | SpeciesId::Frog => 20.0,
+                SpeciesId::Tallbird => 10.0,
                 _ => 40.0,
             }
         }
         #[inline]
         fn mob_collides(m: &Mob) -> bool {
+            // Build 768999 (`worm.lua:275`, `SGworm.lua:87-140,260-276,373-458`): Depth Worm keeps
+            // `CHARACTERS` physics (`r=0.5, m=1000`) ACTIVE while burrowing (`BurrowIdle | BurrowMove`),
+            // disabling character collision ONLY during `Lure` (`ChangeToInventoryPhysics`) and `Dead`!
+            let worm_underground_collides =
+                m.species == SpeciesId::Worm && matches!(m.state, MobState::BurrowIdle | MobState::BurrowMove);
             m.alive()
                 && !m.species.is_ghost_physics()
-                && !m.is_invisible_tag
+                && (!m.is_invisible_tag || worm_underground_collides)
                 && !matches!(
                     m.state,
-                    MobState::BurrowIdle
-                        | MobState::BurrowMove
-                        | MobState::Lure
+                    MobState::Lure
                         | MobState::RookCharge
                         | MobState::SlurperHeadslurp
                         | MobState::DropperEnter
                 )
+                && !(m.species != SpeciesId::Worm
+                    && matches!(m.state, MobState::BurrowIdle | MobState::BurrowMove))
                 && !(m.state == MobState::Attack && m.atk_mode == mobs::AttackMode::WarriorLeap)
         }
 
@@ -1646,6 +1664,24 @@ impl CombatEnv {
                 dmg,
                 killed: died,
             });
+            // `rev 12` (`lightninggoat.lua:137-151`): uninsulated melee hit on Charged Volt Goat
+            // immediately triggers electric retaliation (`25 * (1.5 + wetness)` + 20t electrocute stun)
+            // via `apply_damage_retaliation` (exact HP/armor/stun WITHOUT incrementing `hits_taken`!).
+            if self.mobs[idx].species == SpeciesId::LightningGoatCharged && !self.player.dead {
+                let shock_dmg = self.player.apply_damage_retaliation(
+                    self.tick,
+                    SPECIES_SPECS[SpeciesId::LightningGoatCharged as usize].damage,
+                    true,
+                );
+                if shock_dmg > 0.0 {
+                    self.step_hit_receipts.push(HitReceipt {
+                        kind: "wilson_hit",
+                        target_id: 0,
+                        dmg: shock_dmg,
+                        killed: self.player.dead,
+                    });
+                }
+            }
         }
         if let Some((rad, max_allies)) = share_opt {
             apply_share_target(&mut self.mobs, idx, rad, max_allies, &mut self.rng);
@@ -2162,6 +2198,7 @@ impl CombatEnv {
             });
         let loot_done = urgent_loot_done && wanted_loot_done;
         let post_clear_grace_cap = 6 * TICK_RATE_HZ;
+        let post_clear_total_cap = 15 * TICK_RATE_HZ;
         match self.goal.mode {
             GoalMode::EngageTarget => {
                 // CX-02 / CX-25 (`rev 5`) / `rev 6`: attached slurper (goal OR non-goal!) MUST NOT
@@ -2185,7 +2222,9 @@ impl CombatEnv {
                         self.outcome = Outcome::Won;
                         return;
                     }
-                    if self.post_clear_loot_ticks >= post_clear_grace_cap {
+                    if self.post_clear_loot_ticks >= post_clear_grace_cap
+                        || self.post_clear_loot_total_ticks >= post_clear_total_cap
+                    {
                         if uncollected_urgent_cnt > 0 {
                             self.hazards.urgent_loot_lost = self
                                 .hazards
@@ -2200,8 +2239,10 @@ impl CombatEnv {
                         return;
                     }
                     self.post_clear_loot_ticks = self.post_clear_loot_ticks.saturating_add(1);
+                    self.post_clear_loot_total_ticks = self.post_clear_loot_total_ticks.saturating_add(1);
                 } else {
                     self.post_clear_loot_ticks = 0;
+                    self.post_clear_loot_total_ticks = 0;
                 }
             }
             GoalMode::ClearHostiles => {
@@ -2213,7 +2254,9 @@ impl CombatEnv {
                         self.outcome = Outcome::Won;
                         return;
                     }
-                    if self.post_clear_loot_ticks >= post_clear_grace_cap {
+                    if self.post_clear_loot_ticks >= post_clear_grace_cap
+                        || self.post_clear_loot_total_ticks >= post_clear_total_cap
+                    {
                         if uncollected_urgent_cnt > 0 {
                             self.hazards.urgent_loot_lost = self
                                 .hazards
@@ -2228,8 +2271,10 @@ impl CombatEnv {
                         return;
                     }
                     self.post_clear_loot_ticks = self.post_clear_loot_ticks.saturating_add(1);
+                    self.post_clear_loot_total_ticks = self.post_clear_loot_total_ticks.saturating_add(1);
                 } else {
                     self.post_clear_loot_ticks = 0;
+                    self.post_clear_loot_total_ticks = 0;
                 }
             }
             GoalMode::DefendOnly => {
@@ -2261,7 +2306,9 @@ impl CombatEnv {
                         self.outcome = Outcome::Won;
                         return;
                     }
-                    if self.post_clear_loot_ticks >= post_clear_grace_cap {
+                    if self.post_clear_loot_ticks >= post_clear_grace_cap
+                        || self.post_clear_loot_total_ticks >= post_clear_total_cap
+                    {
                         if uncollected_urgent_cnt > 0 {
                             self.hazards.urgent_loot_lost = self
                                 .hazards
@@ -2276,8 +2323,10 @@ impl CombatEnv {
                         return;
                     }
                     self.post_clear_loot_ticks = self.post_clear_loot_ticks.saturating_add(1);
+                    self.post_clear_loot_total_ticks = self.post_clear_loot_total_ticks.saturating_add(1);
                 } else {
                     self.post_clear_loot_ticks = 0;
+                    self.post_clear_loot_total_ticks = 0;
                 }
             }
             GoalMode::EvadeAndEscape => {

@@ -57,14 +57,23 @@ from .model import (
 # Scenario IDs excluded from combat training & eval (`24 = s1_monkey_normal`)
 EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})
 
-# Exact canonical scenario IDs per evaluation tier (`combat_v2`: 75 active scenarios across 0..75)
+# Exact canonical scenario IDs per evaluation tier (`combat_v2`, `rev 12`: 81 active scenarios across 0..81)
 TIER_SCENARIO_IDS: dict[str, tuple[int, ...]] = {
-    "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS),
-    "groups": (40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58, 68, 69, 70, 71, 72, 73, 74),
-    "herds": (43, 44, 52),
+    "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS) + (76, 77),
+    "groups": (
+        40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58,
+        68, 69, 70, 71, 72, 73, 74, 78, 80, 81,
+    ),
+    "herds": (43, 44, 52, 79),
     "waves": (60, 61, 62, 63, 64, 75),
     "ruins": (42, 50, 53, 54, 55, 65, 66, 74),
     "escape": (59, 67),
+}
+
+# Explicit mapping for extra single-species scenarios beyond `0..39` -> `species_id`
+EXTRA_SINGLE_SCENARIO_SPECIES_ID: dict[int, int] = {
+    76: 40,  # s1_lightninggoat -> lightninggoat
+    77: 41,  # s1_lightninggoat_charged -> lightninggoat_charged
 }
 
 
@@ -642,8 +651,11 @@ def evaluate_policy(
         sid = int(ep.get("scenario_id", -1))
         if sid in scenario_name_map and "scenario_name" not in ep:
             ep["scenario_name"] = scenario_name_map[sid]
-        if "species_id" not in ep and 0 <= sid < len(SPECIES_NAMES):
-            ep["species_id"] = sid
+        if "species_id" not in ep:
+            if 0 <= sid < 40:
+                ep["species_id"] = sid
+            elif sid in EXTRA_SINGLE_SCENARIO_SPECIES_ID:
+                ep["species_id"] = EXTRA_SINGLE_SCENARIO_SPECIES_ID[sid]
     all_failures = [f for r in tier_results for f in r.failing_seeds]
     total_vcounts = sum((r.verb_counts for r in tier_results), np.zeros((VERB_ACTIONS,), dtype=np.int64))
     total_vlegal = sum((r.verb_legal_counts for r in tier_results), np.zeros((VERB_ACTIONS,), dtype=np.int64))
@@ -1018,7 +1030,14 @@ def main() -> None:
         label = args.agent
     else:
         kind = "policy"
-        model, _ = load_checkpoint(args.agent, device=args.device)
+        raw_peek = torch.load(Path(args.agent), map_location="cpu", weights_only=True)
+        if raw_peek.get("kind") == "combat_lua_student":
+            from .lua_student import load_lua_student_checkpoint
+
+            model, _ = load_lua_student_checkpoint(args.agent, device=args.device)
+        else:
+            model, _ = load_checkpoint(args.agent, device=args.device)
+        del raw_peek
         label = Path(args.agent).name
 
     if args.singles_repeats is not None:

@@ -100,9 +100,11 @@ PRIORITY_SINGLES_IDS: tuple[int, ...] = (
     36,  # s1_ruinsnightmare
     38,  # s1_slurper
     39,  # s1_engage_target_bystanders
+    76,  # s1_lightninggoat
+    77,  # s1_lightninggoat_charged
 )
 
-# Sparse multi-step cliffs & Stage 2/3 scenarios (including all 8 new `combat_v2` gear/craft/loot scenarios 68..75)
+# Sparse multi-step cliffs & Stage 2/3 scenarios (including rev 12 Volt Goat / night / bishop ±z scenarios 78..81)
 STAGE23_PRIORITY_IDS: tuple[int, ...] = (
     43,  # s2_beefalo_pair_day
     44,  # s2_beefalo_pair_dusk_night
@@ -127,6 +129,10 @@ STAGE23_PRIORITY_IDS: tuple[int, ...] = (
     73,  # s2_wanted_loot_clear
     74,  # s2_gear_recovery_frog_slurper
     75,  # s3_long_gauntlet_gear_mgmt
+    78,  # s2_lightninggoat_charged_night
+    79,  # s2_lightninggoat_herd
+    80,  # s2_tallbird_night
+    81,  # s2_bishop_cardinal_z
 )
 
 # All remaining Stage 2/3 scenarios (full 75-scenario coverage!)

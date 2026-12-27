@@ -101,11 +101,18 @@ struct LootSortEntry {
 }
 
 /// Collect stack-allocated dynamic light sources for `can_see_point` and `rays_16`.
+/// Includes burning mobs (`4.0u`) AND Charged Volt Goats (`0.85u` pinhole light per `lightninggoat.lua:128,220-225`).
 pub fn collect_burning_mob_lights(mobs: &[Mob], out: &mut [(f32, f32, f32); 16]) -> usize {
     let mut n = 0usize;
     for m in mobs {
-        if m.alive() && m.is_burning_tag && n < out.len() {
+        if !m.alive() || n >= out.len() {
+            continue;
+        }
+        if m.is_burning_tag {
             out[n] = (m.x, m.z, 4.0);
+            n += 1;
+        } else if m.species == SpeciesId::LightningGoatCharged {
+            out[n] = (m.x, m.z, LIGHTNING_GOAT_CHARGED_LIGHT_RADIUS);
             n += 1;
         }
     }

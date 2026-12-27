@@ -48,7 +48,13 @@ def default_combat_lib_path() -> Path:
         name = "dst_combat_sim.dll"
     else:
         name = "libdst_combat_sim.so"
-    return _repo_root() / "sim" / "dst-combat-sim" / "target" / "release" / name
+    primary = _repo_root() / "sim" / "dst-combat-sim" / "target" / "release" / name
+    if primary.is_file():
+        return primary
+    alt = _repo_root() / ".local" / "combat_train" / name
+    if alt.is_file():
+        return alt
+    return primary
 
 
 def default_arena_bank_path(split: str = "train") -> Path:

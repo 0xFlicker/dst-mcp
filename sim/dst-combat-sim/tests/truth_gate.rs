@@ -1957,7 +1957,7 @@ fn truth_gate_6_terminal_once_fuzz_determinism_and_multithread_parity() {
 #[test]
 fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     assert_eq!(std::mem::size_of::<StepInfo>(), 64);
-    assert_eq!(SCENARIO_COUNT, 76);
+    assert_eq!(SCENARIO_COUNT, 82);
     let mut dims = AbiDims {
         obs_dim: 0,
         move_actions: 0,
@@ -1970,7 +1970,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     assert_eq!(dims.obs_dim, 948);
     assert_eq!(dims.move_actions, 17);
     assert_eq!(dims.verb_actions, 44);
-    assert_eq!(dims.num_species, 40);
+    assert_eq!(dims.num_species, 42);
     assert_eq!(dims.num_hazard_kinds, 18);
     assert_eq!(dims.num_unified_anims, 10);
     assert_ne!(combat_schema_hash(), 0);
@@ -2054,7 +2054,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
 #[test]
 fn truth_gate_1b_scenario_trial_alignment() {
     let bank = test_bank();
-    assert_eq!(SCENARIO_COUNT, 76);
+    assert_eq!(SCENARIO_COUNT, 82);
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
         "REV8_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
@@ -2991,11 +2991,11 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         engine_fingerprint()
     );
     assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
-    assert_eq!(SIM_SEMANTICS_REV, 11);
-    assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c, "OBS_SCHEMA_HASH MUST remain frozen!");
+    assert_eq!(SIM_SEMANTICS_REV, 12);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     assert_eq!(OBS_DIM, 948);
     assert_eq!(VERB_ACTIONS, 44);
-    assert_eq!(SCENARIO_COUNT, 76);
+    assert_eq!(SCENARIO_COUNT, 82);
     assert_eq!(OFF_SELF, 0);
     assert_eq!(OFF_GOAL, 68);
     assert_eq!(OFF_MOBS, 84);
@@ -3331,7 +3331,7 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
 fn truth_gate_rev9_codex_p0_p1_regressions() {
     let bank = test_bank();
     assert!(SIM_SEMANTICS_REV >= 9);
-    assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
         "REV9_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
@@ -3810,10 +3810,10 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
 #[test]
 fn truth_gate_rev10_codex_p0_p1_regressions() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 11);
-    assert_eq!(OBS_SCHEMA_HASH, 0xe083_e85c_872f_c41c);
+    assert_eq!(SIM_SEMANTICS_REV, 12);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
-        "REV11_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        "REV12_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
         engine_fingerprint()
     );
@@ -4173,9 +4173,9 @@ fn truth_gate_rev10_codex_p0_p1_regressions() {
 fn truth_gate_ticks_per_step_15hz() {
     let bank = test_bank();
 
-    // 1. Frozen hashes remain byte-for-byte unchanged (`combat_v2` rev 11)
-    assert_eq!(obs_schema_hash(), 0xe083_e85c_872f_c41c);
-    assert_eq!(engine_fingerprint(), 0x6cb3_fee7_6282_b657);
+    // 1. Schema & engine hashes match compiled rev 12 constants
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
+    assert_eq!(engine_fingerprint(), ENGINE_FINGERPRINT);
 
     // 2. JSON config validation (`1..=6`, `null -> 3`, fail-fast invalid, key-order-independent `max_steps`)
     {
@@ -4497,6 +4497,372 @@ fn truth_gate_ticks_per_step_15hz() {
         unsafe {
             let p_bad = combat_pool_create(bad_cfg.as_ptr(), bad_cfg.len(), std::ptr::null(), 0, 1, 1);
             assert!(p_bad.is_null(), "FFI combat_pool_create with ticks_per_step=0 must fail fast (NULL)");
+        }
+    }
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 12` Truth Gate — Depth Worm Underground Collision,
+// Volt Goats (`40` Normal / `41` Charged, `SPECIES_COUNT = 42`), Nighttime
+// Tallbird (`80`), Cardinal Bishop (`81`), and `15 Hz` Baseline Tactics!
+// ===========================================================================
+#[test]
+fn truth_gate_rev12_worm_goats_and_15hz_tactics() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 12);
+    assert_eq!(SPECIES_COUNT, 42);
+    assert_eq!(OBS_DIM, 948);
+    assert_eq!(SCENARIO_COUNT, 82);
+    assert_eq!(obs_schema_hash(), 0x7630_ce8f_70c0_97ca);
+    assert_eq!(engine_fingerprint(), 0x6763_d811_e259_bbfe);
+    println!(
+        "REV12_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. Depth Worm underground character collision (`worm.lua:275` mass=1000, r=0.5; active in BurrowIdle/BurrowMove, OFF in Lure!)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(23); // s1_worm
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1201);
+        env.mobs[0].enter_state(MobState::BurrowIdle, 999);
+        env.mobs[0].target = MobTarget::None;
+        env.mobs[0].x = 0.0;
+        env.mobs[0].z = 0.0;
+        env.player.x = 0.25; // Overlapping `0.25u < 1.0u` (`0.5 + 0.5`)
+        env.player.z = 0.0;
+        env.step_single_tick();
+        let d_after = (env.player.x - env.mobs[0].x).hypot(env.player.z - env.mobs[0].z);
+        assert!(
+            d_after >= 0.95,
+            "rev12: Underground BurrowIdle Worm MUST collide with Wilson (d_after={d_after:.3})!"
+        );
+        // Mass ratio: Worm 1000 vs Wilson 75 -> Wilson takes ~93% of separation push-out!
+        assert!(
+            env.player.x > 0.85 && env.mobs[0].x.abs() < 0.15,
+            "rev12: Mass=1000 Worm must push Wilson (~93% of pen), got px={:.3}, mx={:.3}",
+            env.player.x, env.mobs[0].x
+        );
+
+        // `Lure` (`ChangeToInventoryPhysics`): NO character collision!
+        env.mobs[0].enter_state(MobState::Lure, 999);
+        env.mobs[0].x = 0.0;
+        env.mobs[0].z = 0.0;
+        env.player.x = 0.25;
+        env.player.z = 0.0;
+        env.step_single_tick();
+        assert!(
+            (env.player.x - 0.25).abs() < 0.05,
+            "rev12: Worm in Lure (ChangeToInventoryPhysics) must NOT push Wilson (px={:.3})!",
+            env.player.x
+        );
+    }
+
+    // 2. Normal Volt Goat (`40`): 700 HP, `"walk"` anim, 18f hop cycle (`4/8/4`), skittish flee (`<=8u -> >=12u`),
+    //    `30f` attack (`F12` impact, drops `"attack"` at F15, keeps `"busy"` until F30), physical `25` dmg, NO retaliation shock!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(76); // s1_lightninggoat
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1202);
+        assert_eq!(env.mobs[0].species, SpeciesId::LightningGoat);
+        assert_eq!(env.mobs[0].max_hp, 700.0);
+        assert!(!env.mobs[0].is_variant_special);
+
+        // Skittish flee when unaggroed within <= 8u (after 8t face pause)
+        env.mobs[0].target = MobTarget::None;
+        env.mobs[0].x = 5.0;
+        env.mobs[0].z = 0.0;
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        let mut saw_walk_anim = false;
+        for _ in 0..35 {
+            env.step_single_tick();
+            if env.mobs[0].raw_anim_name() == "walk" {
+                saw_walk_anim = true;
+            }
+        }
+        assert!(saw_walk_anim, "rev12: Volt Goat walk anim MUST be literally `\"walk\"`!");
+        assert!(
+            env.mobs[0].x > 8.0,
+            "rev12: Unaggroed Normal Volt Goat must flee past 8u (x={:.2})!",
+            env.mobs[0].x
+        );
+
+        // Attack timing: F12 impact (25 physical, no electrocute!), F15 drops `"attack"`, retains `"busy"` until F30!
+        env.player.hp = 150.0;
+        env.player.head_armor = None;
+        env.player.body_armor = None;
+        env.mobs[0].x = 2.0;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].atk_cd_ticks = 0;
+        env.mobs[0].atk_cd = 0.0;
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.step_single_tick(); // starts attack
+        assert_eq!(env.mobs[0].state, MobState::Attack);
+        for _ in 0..11 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.player.hp, 150.0, "Normal goat must not hit before F12!");
+        env.step_single_tick(); // F12 impact!
+        assert!((150.0 - env.player.hp - 25.0).abs() < 0.1, "Normal goat F12 must deal 25 physical dmg!");
+        assert_eq!(env.player.electrocute_ticks, 0, "Normal goat must NOT electrocute Wilson!");
+        for _ in 0..3 {
+            env.step_single_tick(); // F15
+        }
+        assert!(!env.mobs[0].is_attack_tag, "Volt Goat must drop `attack` tag at F15!");
+        assert!(env.mobs[0].is_busy_tag, "Volt Goat must retain `busy` tag through F30!");
+
+        // Wilson melee hit on Normal Volt Goat deals NO retaliation shock!
+        let hp_before = env.player.hp;
+        env.player.flinch_ticks = 0;
+        env.player.start_swing(env.tick, env.mobs[0].id, env.mobs[0].x, env.mobs[0].z);
+        for _ in 0..9 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.player.hp, hp_before, "Normal Volt Goat must NOT shock Wilson on melee hit!");
+    }
+
+    // 3. Charged Volt Goat (`41`): electric F12 (`37.5` dry + `20t` stun), melee retaliation shock (`37.5` dry + `20t` stun),
+    //    `0.85u` pinhole light in night, Charged-only `ShareTarget(20u, max 3)`, night sleep Retarget wake, `2x meat + goatmilk`!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(78); // s2_lightninggoat_charged_night
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1203);
+        assert_eq!(env.mobs[0].species, SpeciesId::LightningGoatCharged);
+        assert!(env.mobs[0].is_variant_special);
+        assert!(env.arena.needs_light);
+
+        // Pinhole 0.85u light makes Charged Volt Goat visible from 15u in pitch dark, while Wilson stays in dark!
+        env.player.has_lantern_carried = false;
+        env.player.lantern_fuel = 0.0;
+        env.player.torch_fuels.clear();
+        env.player.hands = WeaponKind::Hambat;
+        env.arena.extra_lights.clear();
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 15.0;
+        env.mobs[0].z = 0.0;
+        env.step_single_tick();
+        let obs_dark = env.observe();
+        assert_eq!(obs_dark[16], 0.0, "Wilson 15u away from Charged Goat must NOT be in light!");
+        assert_eq!(
+            obs_dark[OFF_MOBS + 15],
+            1.0,
+            "Charged Volt Goat 0.85u pinhole light MUST keep `can_see = 1.0` in pitch darkness!"
+        );
+
+        // Natural night sleep wakes via RetargetFn when Wilson enters <= 8.0u!
+        env.mobs[0].target = MobTarget::None;
+        env.mobs[0].natural_sleep = true;
+        env.mobs[0].sleep_rem_secs = 2.5;
+        env.mobs[0].retarget_ticks = 1;
+        env.mobs[0].enter_state(MobState::Sleeping, 99999);
+        env.mobs[0].x = 6.0;
+        env.step_single_tick();
+        assert!(
+            env.mobs[0].targeting_player() && env.mobs[0].state == MobState::SleepPst,
+            "rev12: Naturally sleeping Charged Volt Goat must wake into SleepPst via RetargetFn at <=8u!"
+        );
+
+        // Melee retaliation shock (`lightninggoat.lua:137-151`): 37.5 dry pre-armor -> 7.5 HP through 80% armor + 20t stun,
+        // AND per `#403` P0 MUST NOT increment `hits_taken` (avoiding convex hit-penalty inversion on unavoidable thorns)!
+        env.player.hp = 150.0;
+        env.player.wetness = 0.0;
+        env.player.hits_taken = 0;
+        env.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+        env.player.body_armor = None;
+        env.player.flinch_ticks = 0;
+        env.player.electrocute_ticks = 0;
+        env.player.electrocute_immune_until_tick = 0;
+        env.mobs[0].x = 1.8;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.mobs[0].atk_cd_ticks = 60;
+        env.mobs[0].atk_cd = 2.0;
+        env.player.start_swing(env.tick, env.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            env.step_single_tick();
+        }
+        assert!(
+            (150.0 - env.player.hp - 7.5).abs() < 0.15,
+            "rev12: Charged Goat melee retaliation must deal 7.5 HP (37.5 * 0.20) dry, lost={:.2}",
+            150.0 - env.player.hp
+        );
+        assert!(
+            env.player.electrocute_ticks >= 18,
+            "rev12: Charged Goat melee retaliation must apply 20t electrocute stun (got {})!",
+            env.player.electrocute_ticks
+        );
+        assert_eq!(
+            env.player.hits_taken, 0,
+            "rev12 P0: Unavoidable Charged Goat thorns retaliation MUST NOT increment hits_taken!"
+        );
+
+        // Post-clear loot grace refreshes per pickup up to 15.0s (`450t`) hard cap (`#403` P1)!
+        {
+            let mut cfg_p = SimConfig::default();
+            cfg_p.arena_index = Some(0);
+            cfg_p.latency = LatencyConfig::zero();
+            cfg_p.scenario_id = Some(43); // s2_beefalo_pair_day (`loot_mode_urgent = true`)
+            let mut ep = CombatEnv::new(Arc::clone(&bank), cfg_p, 1205);
+            for m in &mut ep.mobs {
+                m.hp = 0.0;
+                m.enter_state(MobState::Dead, 30);
+            }
+            ep.player.x = 0.0;
+            ep.player.z = 0.0;
+            ep.hazards.spawn_loot(1.0, 0.0, LootItem::Meat, true, true);
+            ep.hazards.spawn_loot(1.5, 0.0, LootItem::Meat, true, true);
+            // Wait 150 ticks (5.0s < 6.0s), pick up 1st meat -> refreshes 6.0s slice!
+            for _ in 0..150 {
+                ep.step_single_tick();
+            }
+            assert!(!ep.done, "Must stay alive at 5.0s post-clear while urgent meat remains");
+            let _ = ep.observe();
+            ep.step(PolicyAction::new(0, VerbAction::PickupLoot0));
+            for _ in 0..10 {
+                ep.step_single_tick();
+            }
+            assert_eq!(ep.hazards.urgent_loot_collected, 1, "1st meat pickup must succeed");
+            assert!(
+                ep.post_clear_loot_ticks < 20 && ep.post_clear_loot_total_ticks >= 150,
+                "Pickup must refresh 6.0s slice while total cap advances (slice={}, total={})!",
+                ep.post_clear_loot_ticks, ep.post_clear_loot_total_ticks
+            );
+            // Advance another 120 ticks (total ~285t > 180t old cap, slice ~130t < 180t): must STILL be alive!
+            for _ in 0..120 {
+                ep.step_single_tick();
+            }
+            assert!(!ep.done, "Refreshed 6.0s slice must allow >6.0s total active looting!");
+            // Now stop picking up -> must expire at 6.0s slice OR 15.0s hard cap with Timeout!
+            for _ in 0..200 {
+                ep.step_single_tick();
+                if ep.done {
+                    break;
+                }
+            }
+            assert!(
+                ep.done && ep.outcome == Outcome::Timeout && ep.hazards.urgent_loot_lost == 1,
+                "Post-clear hard cap / slice expiry must still Timeout + urgent_loot_lost=1!"
+            );
+        }
+
+        // Herd `ShareTarget(20u, IsChargedGoat, 3)`: hitting Charged Goat shares ONLY to Charged, NEVER to Normal!
+        cfg.scenario_id = Some(79); // s2_lightninggoat_herd (2x Charged + 1x Normal)
+        let mut eh = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1204);
+        assert_eq!(eh.mobs.len(), 3);
+        eh.mobs[0].target = MobTarget::None;
+        eh.mobs[1].target = MobTarget::None;
+        eh.mobs[2].target = MobTarget::None;
+        eh.player.x = 0.0;
+        eh.player.z = 0.0;
+        eh.mobs[0].x = 1.8; eh.mobs[0].z = 0.0; // Charged #0
+        eh.mobs[1].x = 12.0; eh.mobs[1].z = 0.0; // Charged #1 (within 20u!)
+        eh.mobs[2].x = 8.0; eh.mobs[2].z = 0.0;  // Normal #2 (within 20u, must NOT share!)
+        eh.player.start_swing(eh.tick, eh.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            eh.step_single_tick();
+        }
+        assert!(eh.mobs[0].targeting_player() && eh.mobs[1].targeting_player(), "Charged herd must share aggro within 20u!");
+        assert!(!eh.mobs[2].targeting_player(), "Normal Volt Goat MUST NOT assist Charged Volt Goat on ShareTarget!");
+
+        // Death loot: Charged drops `2x meat` + `1x goatmilk`!
+        eh.goal.loot_mode_urgent = true;
+        eh.goal.loot_mode_wanted = true;
+        eh.mobs[0].hp = 1.0;
+        eh.player.flinch_ticks = 0;
+        eh.player.electrocute_ticks = 0;
+        eh.player.start_swing(eh.tick, eh.mobs[0].id, eh.mobs[0].x, eh.mobs[0].z);
+        for _ in 0..9 {
+            eh.step_single_tick();
+        }
+        let meat_drops = eh.hazards.loot.iter().filter(|g| g.alive && g.item == LootItem::Meat).count();
+        let milk_drops = eh.hazards.loot.iter().filter(|g| g.alive && g.item == LootItem::GoatMilk).count();
+        assert_eq!(meat_drops, 2, "Charged Volt Goat must drop 2x meat!");
+        assert_eq!(milk_drops, 1, "Charged Volt Goat must drop 1x goatmilk!");
+    }
+
+    // 4. `15 Hz` (`ticks_per_step = 2`, `50±20 ms` RTT) `baseline.rs` tactics verification across ALL rev 12 targets!
+    {
+        let rtt_15hz = LatencyConfig {
+            mean_ms: 50.0,
+            jitter_ms: 20.0,
+            min_ms: 30.0,
+            max_ms: 70.0,
+        };
+        let run_15hz = |sid: u32, seed: u64| -> (Outcome, u16, f32, f32, u32) {
+            let mut cfg = SimConfig::default();
+            cfg.scenario_id = Some(sid);
+            cfg.arena_index = Some(0);
+            cfg.ticks_per_step = 2;
+            cfg.latency = rtt_15hz;
+            cfg.max_ticks = 0;
+            let mut env = CombatEnv::new(Arc::clone(&bank), cfg, seed);
+            let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+            let mut max_drift = 0.0f32;
+            while !env.done {
+                let obs = env.observe();
+                let mask = env.action_mask();
+                let act = bot.act(&obs, &mask.move_ok, &mask.verb_ok);
+                env.step(act);
+                let drift = (env.player.x - env.start_x).hypot(env.player.z - env.start_z);
+                if drift > max_drift {
+                    max_drift = drift;
+                }
+            }
+            (env.outcome, env.player.hits_taken, env.sim_time(), max_drift, env.hazards.urgent_loot_collected)
+        };
+
+        // (a) 15 Hz 2-hit Tallbird (`sid=5`), Werepig (`sid=7`) & Frankenpig (`sid=8`) shoulder-sidestep,
+        //     Normal Volt Goat (`sid=76`), Charged Volt Goat day (`sid=77`), Night Charged Volt Goat (`sid=78`),
+        //     Night Tallbird (`sid=80`), Cardinal Bishop ±z (`sid=81`), Firehound step-out (`sid=11`)!
+        for &(sid, name, min_wins) in &[
+            (5u32, "tallbird_2hit", 3u32),
+            (7, "werepig_sidestep", 3),
+            (8, "frankenpig_sidestep", 3),
+            (11, "firehound_stepout", 3),
+            (43, "beefalo_pair_day_synced", 2),
+            (44, "beefalo_pair_night_synced", 2),
+            (76, "lightninggoat_day", 3),
+            (77, "lightninggoat_charged_day", 3),
+            (78, "lightninggoat_charged_night", 2),
+            (79, "lightninggoat_herd", 2),
+            (80, "tallbird_night", 2),
+            (81, "bishop_cardinal_z", 3),
+        ] {
+            let mut wins = 0u32;
+            let mut total_hits = 0u32;
+            let mut total_t = 0.0f32;
+            let mut max_drift_seen = 0.0f32;
+            let mut total_urg = 0u32;
+            for k in 0..3u64 {
+                let (out, hits, t, drift, urg) = run_15hz(sid, 12500 + (sid as u64) * 10 + k);
+                if out == Outcome::Won {
+                    wins += 1;
+                }
+                total_hits += hits as u32;
+                total_t += t;
+                max_drift_seen = max_drift_seen.max(drift);
+                total_urg += urg;
+            }
+            println!(
+                "REV12_15HZ_BASELINE sid={sid:2} ({name:<28}): wins={wins}/3 avg_hits={:.2} avg_t={:.1}s max_drift={:.1}u urg_loot={total_urg}",
+                total_hits as f32 / 3.0,
+                total_t / 3.0,
+                max_drift_seen
+            );
+            assert!(
+                wins >= min_wins,
+                "rev12 15 Hz baseline must win >= {min_wins}/3 on sid={sid} ({name}), won {wins}/3!"
+            );
         }
     }
 }

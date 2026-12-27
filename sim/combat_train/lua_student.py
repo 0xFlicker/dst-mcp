@@ -22,7 +22,7 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 import numpy as np
 import torch
@@ -65,6 +65,8 @@ from . import (
 from .env import CombatSimConfig, CombatVecEnv
 from .model import (
     CombatActorCritic,
+    DEFAULT_SPECIES_PRIOR_IDS,
+    _move_tensors_to_cpu,
     compute_move_causal_mask,
     configure_torch_fast,
     fast_masked_eval,
@@ -74,6 +76,7 @@ from .model import (
     make_adam_fast,
     make_autocast,
     masked_logits,
+    resize_species_embedding_state_dict,
 )
 
 # ---------------------------------------------------------------------------
@@ -354,6 +357,7 @@ class CombatLuaStudent(nn.Module):
         hazard_emb_dim: int = 8,
         loot_emb_dim: int = 6,
         ptr_dim: int = 32,
+        num_species: int = NUM_SPECIES,
     ) -> None:
         super().__init__()
         if obs_dim != OBS_DIM:
@@ -382,6 +386,7 @@ class CombatLuaStudent(nn.Module):
         self.hazard_emb_dim = int(hazard_emb_dim)
         self.loot_emb_dim = int(loot_emb_dim)
         self.ptr_dim = int(ptr_dim)
+        self.num_species = int(num_species)
         self.use_gru = True
 
         # 1. Circular Ray Encoder
@@ -394,7 +399,7 @@ class CombatLuaStudent(nn.Module):
         self.ego_lin = QLinear(ego_in_dim, self.d_model)
         self.ego_ln = nn.LayerNorm(self.d_model, eps=1e-5)
 
-        self.species_emb = QEmbedding(NUM_SPECIES, self.species_emb_dim)
+        self.species_emb = QEmbedding(self.num_species, self.species_emb_dim)
         self.anim_emb = QEmbedding(NUM_UNIFIED_ANIMS, self.anim_emb_dim)
         mob_in_dim = (MOB_FEAT_DIM - 2) + self.species_emb_dim + self.anim_emb_dim
         self.mob_lin = QLinear(mob_in_dim, self.d_model)
@@ -518,7 +523,7 @@ class CombatLuaStudent(nn.Module):
         ego_enc = hard_silu(self.ego_ln(self.ego_lin(torch.cat([self_state, goal_cond, ray_feat], dim=-1))))
 
         mob_valid = mobs[:, :, 0] > 0.5
-        species_id = torch.floor(mobs[:, :, 1] + 0.5).long().clamp(0, NUM_SPECIES - 1)
+        species_id = torch.floor(mobs[:, :, 1] + 0.5).long().clamp(0, self.num_species - 1)
         anim_id = mobs[:, :, 16:26].argmax(dim=-1)
         mob_cont = mobs[:, :, 2:MOB_FEAT_DIM]
         mob_in = torch.cat([mob_cont, self.species_emb(species_id), self.anim_emb(anim_id)], dim=-1)
@@ -717,6 +722,7 @@ def save_lua_student_checkpoint(
     student: CombatLuaStudent,
     metadata: Optional[dict[str, Any]] = None,
     *,
+    training_state: Optional[dict[str, Any]] = None,
     obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
 ) -> None:
@@ -731,7 +737,7 @@ def save_lua_student_checkpoint(
         "obs_dim": OBS_DIM,
         "move_actions": MOVE_ACTIONS,
         "verb_actions": VERB_ACTIONS,
-        "num_species": NUM_SPECIES,
+        "num_species": int(student.num_species),
         "num_hazard_kinds": NUM_HAZARD_KINDS,
         "num_loot_kinds": NUM_LOOT_KINDS,
         "num_unified_anims": NUM_UNIFIED_ANIMS,
@@ -740,20 +746,22 @@ def save_lua_student_checkpoint(
         "state_dict": _cpu_state_dict(student.state_dict()),
         "metadata": dict(metadata or {}),
     }
+    if training_state is not None:
+        payload["training_state"] = _move_tensors_to_cpu(training_state)
     tmp = p.with_suffix(p.suffix + ".tmp")
     torch.save(payload, tmp)
     tmp.replace(p)
 
 
-def load_lua_student_checkpoint(
+def _validate_lua_student_ckpt(
+    ckpt: dict[str, Any],
     path: Path | str,
-    device: torch.device | str = "cpu",
     *,
     expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+    allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
-) -> tuple[CombatLuaStudent, dict[str, Any]]:
-    ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
+) -> None:
     if ckpt.get("kind") != "combat_lua_student":
         raise RuntimeError(f"Checkpoint {path} is not a combat_lua_student checkpoint (kind={ckpt.get('kind')!r})")
     if ckpt.get("obs_schema_version") != OBS_SCHEMA_VERSION:
@@ -767,7 +775,7 @@ def load_lua_student_checkpoint(
         or ckpt.get("verb_actions") != VERB_ACTIONS
     ):
         raise RuntimeError(f"Checkpoint {path} obs/action dims mismatch")
-    if ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
+    if (not allow_obs_schema_mismatch) and ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
         raise RuntimeError(
             f"Checkpoint {path} obs_schema_hash mismatch: "
             f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
@@ -777,13 +785,93 @@ def load_lua_student_checkpoint(
             f"Checkpoint {path} engine_fingerprint mismatch: "
             f"{ckpt.get('engine_fingerprint')} != 0x{int(expected_engine_fingerprint):016x}"
         )
-    student = CombatLuaStudent(**dict(ckpt["student_config"]))
+
+
+def load_lua_student_checkpoint(
+    path: Path | str,
+    device: torch.device | str = "cpu",
+    *,
+    expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
+    expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+    allow_obs_schema_mismatch: bool = False,
+    allow_engine_fingerprint_mismatch: bool = False,
+    allow_species_resize: bool = False,
+    target_num_species: Optional[int] = None,
+    species_prior_ids: Sequence[int] = DEFAULT_SPECIES_PRIOR_IDS,
+) -> tuple[CombatLuaStudent, dict[str, Any]]:
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
+    _validate_lua_student_ckpt(
+        ckpt,
+        path,
+        expected_obs_schema_hash=expected_obs_schema_hash,
+        expected_engine_fingerprint=expected_engine_fingerprint,
+        allow_obs_schema_mismatch=allow_obs_schema_mismatch,
+        allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
+    )
+    sd = dict(ckpt["state_dict"])
+    ckpt_num_species = int(ckpt.get("num_species", sd["species_emb.weight"].shape[0]))
+    eff_num_species = int(NUM_SPECIES if target_num_species is None else target_num_species)
+    resized_info: Optional[tuple[int, int]] = None
+    if ckpt_num_species != eff_num_species:
+        if not allow_species_resize:
+            raise RuntimeError(
+                f"Checkpoint {path} num_species mismatch: {ckpt_num_species} != {eff_num_species} "
+                "(pass allow_species_resize=True for explicit species-expansion warm-start)"
+            )
+        sd, old_v, new_v = resize_species_embedding_state_dict(
+            sd, eff_num_species, prior_species_ids=species_prior_ids
+        )
+        resized_info = (old_v, new_v)
+    cfg = dict(ckpt["student_config"])
+    cfg.pop("num_species", None)
+    student = CombatLuaStudent(**cfg, num_species=eff_num_species)
+    student.load_state_dict(sd)
+    student.set_fake_int8(bool(ckpt.get("fake_int8", False)))
+    meta = dict(ckpt.get("metadata") or {})
+    meta["obs_schema_hash"] = int(ckpt["obs_schema_hash"])
+    meta["engine_fingerprint"] = int(ckpt["engine_fingerprint"])
+    meta["loaded_num_species"] = ckpt_num_species
+    if resized_info is not None:
+        meta["resized_species_emb"] = resized_info
+    return student.to(device), meta
+
+
+def load_lua_student_checkpoint_with_training_state(
+    path: Path | str,
+    device: torch.device | str = "cpu",
+    require_full: bool = False,
+    *,
+    expected_obs_schema_hash: int = EXPECTED_OBS_SCHEMA_HASH,
+    expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
+) -> tuple[CombatLuaStudent, dict[str, Any], Optional[dict[str, Any]]]:
+    ckpt = torch.load(Path(path), map_location="cpu", weights_only=True)
+    _validate_lua_student_ckpt(
+        ckpt,
+        path,
+        expected_obs_schema_hash=expected_obs_schema_hash,
+        expected_engine_fingerprint=expected_engine_fingerprint,
+    )
+    ts = ckpt.get("training_state")
+    if require_full and not isinstance(ts, dict):
+        raise ValueError(
+            f"Checkpoint {path} lacks training_state required for --resume; "
+            f"use weights-only load for warm start."
+        )
+    ckpt_num_species = int(ckpt.get("num_species", ckpt["state_dict"]["species_emb.weight"].shape[0]))
+    if ckpt_num_species != NUM_SPECIES:
+        raise RuntimeError(
+            f"Checkpoint {path} num_species mismatch on --resume: {ckpt_num_species} != {NUM_SPECIES}"
+        )
+    cfg = dict(ckpt["student_config"])
+    cfg.pop("num_species", None)
+    student = CombatLuaStudent(**cfg, num_species=ckpt_num_species)
     student.load_state_dict(ckpt["state_dict"])
     student.set_fake_int8(bool(ckpt.get("fake_int8", False)))
     meta = dict(ckpt.get("metadata") or {})
     meta["obs_schema_hash"] = int(ckpt["obs_schema_hash"])
     meta["engine_fingerprint"] = int(ckpt["engine_fingerprint"])
-    return student.to(device), meta
+    meta["loaded_num_species"] = ckpt_num_species
+    return student.to(device), meta, (dict(ts) if isinstance(ts, dict) else None)
 
 
 # ---------------------------------------------------------------------------

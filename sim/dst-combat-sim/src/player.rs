@@ -1692,6 +1692,30 @@ impl Player {
         bypass_armor: bool,
         stunlock_rarely: bool,
     ) -> f32 {
+        self.apply_damage_inner(cur_tick, raw_dmg, is_electric, bypass_armor, stunlock_rarely, true)
+    }
+
+    /// `rev 12`: Unavoidable melee thorns retaliation (e.g. `LightningGoatCharged` `lightninggoat.lua:137-151`):
+    /// applies exact Build `768999` HP damage, armor wear, and `20t` electrocute stun WITHOUT incrementing
+    /// `hits_taken` (so convex hit penalties & `low_hit_bonus` strictly measure avoidable mob attacks!).
+    pub fn apply_damage_retaliation(
+        &mut self,
+        cur_tick: u64,
+        raw_dmg: f32,
+        is_electric: bool,
+    ) -> f32 {
+        self.apply_damage_inner(cur_tick, raw_dmg, is_electric, false, false, false)
+    }
+
+    fn apply_damage_inner(
+        &mut self,
+        cur_tick: u64,
+        raw_dmg: f32,
+        is_electric: bool,
+        bypass_armor: bool,
+        stunlock_rarely: bool,
+        count_as_hit: bool,
+    ) -> f32 {
         if self.dead || raw_dmg <= 0.0 {
             return 0.0;
         }
@@ -1743,7 +1767,9 @@ impl Player {
         self.total_armor_lost += armor_wear;
 
         if !bypass_armor {
-            self.hits_taken = self.hits_taken.saturating_add(1);
+            if count_as_hit {
+                self.hits_taken = self.hits_taken.saturating_add(1);
+            }
             let was_frozen = self.frozen_ticks > 0;
             if was_frozen {
                 self.frozen_ticks = 0;

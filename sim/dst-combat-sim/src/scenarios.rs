@@ -158,14 +158,26 @@ pub const SCENARIOS: &[ScenarioDef] = &[
     ScenarioDef { id: 73, stage: 2, name: "s2_wanted_loot_clear", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_SPIDER_NEST) },
     ScenarioDef { id: 74, stage: 2, name: "s2_gear_recovery_frog_slurper", goal_mode: GoalMode::ClearHostiles, is_cave: true, preferred_archetype: Some(ARCH_CAVES_RUINS_ROOM) },
     ScenarioDef { id: 75, stage: 3, name: "s3_long_gauntlet_gear_mgmt", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
+
+    // --- `SIM_SEMANTICS_REV = 12` Volt Goats (Day/Night/Herd), Nighttime Tallbird & Cardinal Bishop (IDs 76..=81) ---
+    ScenarioDef { id: 76, stage: 1, name: "s1_lightninggoat", goal_mode: GoalMode::EngageTarget, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 77, stage: 1, name: "s1_lightninggoat_charged", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 78, stage: 2, name: "s2_lightninggoat_charged_night", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 79, stage: 2, name: "s2_lightninggoat_herd", goal_mode: GoalMode::EngageTarget, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 80, stage: 2, name: "s2_tallbird_night", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 81, stage: 2, name: "s2_bishop_cardinal_z", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
 ];
 
 pub const SCENARIO_COUNT: usize = SCENARIOS.len();
-const _: () = assert!(SCENARIO_COUNT == 76);
+const _: () = assert!(SCENARIO_COUNT == 82);
 
+const STAGE1_IDS: &[u32] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 76, 77,
+];
 const STAGE2_IDS: &[u32] = &[
     40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-    68, 69, 70, 71, 72, 73, 74,
+    68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81,
 ];
 const STAGE3_IDS: &[u32] = &[60, 61, 62, 63, 64, 65, 66, 67, 75];
 
@@ -187,7 +199,11 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
         return id.min((SCENARIO_COUNT - 1) as u32);
     }
     if let Some(sp) = cfg.species_filter {
-        return (sp as u32).min(38);
+        return match sp {
+            40 => 76,
+            41 => 77,
+            _ => (sp as u32).min(38),
+        };
     }
     if !cfg.scenario_weights.is_empty() {
         let total: f32 = cfg.scenario_weights.iter().map(|&(_, w)| w.max(0.0)).sum();
@@ -204,16 +220,17 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
     }
     if let Some(ref flt) = cfg.scenario_filter {
         let slice: &[u32] = match flt.as_str() {
-            "singles" => &[
-                0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
-                23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39,
+            "singles" => STAGE1_IDS,
+            "groups" => &[
+                40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58,
+                68, 69, 70, 71, 72, 73, 74, 78, 80, 81,
             ],
-            "groups" => &[40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58, 68, 69, 70, 71, 72, 73, 74],
-            "herds" => &[43, 44, 52],
+            "herds" => &[43, 44, 52, 79],
             "waves" => &[60, 61, 62, 63, 64, 75],
             "ruins" => &[42, 50, 53, 54, 55, 65, 66, 74],
             "escape" => &[59, 67],
             "gear_loot" | "v2" => &[68, 69, 70, 71, 72, 73, 74, 75],
+            "rev12" => &[76, 77, 78, 79, 80, 81],
             other => {
                 if let Some(id) = scenario_id_by_name(other) {
                     return id;
@@ -247,7 +264,7 @@ pub fn sample_scenario_id(stage: u8, rng: &mut Rng) -> u32 {
         }
     };
     match pick_stage {
-        1 => rng.range_u32(40),
+        1 => STAGE1_IDS[rng.range_usize(STAGE1_IDS.len())],
         2 => STAGE2_IDS[rng.range_usize(STAGE2_IDS.len())],
         _ => STAGE3_IDS[rng.range_usize(STAGE3_IDS.len())],
     }
@@ -619,8 +636,8 @@ pub fn build_scenario(
     };
 
     let arena_idx = choose_arena_idx_for(&bank, effective_is_cave, effective_arch, cfg.arena_index, rng);
-    let mut needs_light = effective_is_cave;
-    if cfg.randomize && !effective_is_cave && !matches!(def.id, 44 | 50 | 59) && rng.chance(0.15) {
+    let mut needs_light = effective_is_cave || matches!(def.id, 78 | 80);
+    if cfg.randomize && !effective_is_cave && !matches!(def.id, 44 | 50 | 59 | 78 | 80) && rng.chance(0.15) {
         needs_light = true;
     }
     let mut arena = ArenaState::new(bank, arena_idx, needs_light);
@@ -720,7 +737,17 @@ pub fn build_scenario(
             // so RL learns decisive initiation at `d=16u` with zero neutral-mob standoff freezes!
             let long_idle_init = cfg.randomize && rng.chance(0.50);
             let max_spawn_d = if long_idle_init { 17.5 } else { 11.0 };
-            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 5.5, max_spawn_d, rng);
+            let ((px, pz), mut spots) = pick_player_and_mob_spots(&arena, 1, 5.5, max_spawn_d, rng);
+            // `rev 12`: 40% of randomized Bishop singles spawn along cardinal `±z` at `d = 12..16u`!
+            if matches!(sp, SpeciesId::Bishop | SpeciesId::BishopNightmare)
+                && cfg.randomize
+                && rng.chance(0.40)
+            {
+                let sign = if rng.chance(0.50) { 1.0 } else { -1.0 };
+                let dist_z = rng.range_f32(12.0, 16.0);
+                let (bx, bz) = place_offset_passable(&arena, px, pz, 0.0, sign, dist_z, 0.0, 3.0);
+                spots[0] = (bx, bz);
+            }
             let pre_aggro = if long_idle_init {
                 false
             } else {
@@ -830,7 +857,8 @@ pub fn build_scenario(
                 12.0 // Exact live `server-operations.mjs:279` (`back = (i - 1) * 12`)
             };
             let (b2x, b2z) = place_offset_passable(&arena, b1x, b1z, fx, fz, pair_sep, 0.0, 3.0);
-            // Both beefalo are explicit goal targets (2-kill win goal matching live `beefalo_pair`!)
+            // Both beefalo are explicit goal targets (2-kill + big meat loot matching live `beefalo_pair`!)
+            goal.loot_mode_urgent = true;
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b1x, b1z, false, true, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b2x, b2z, false, true, rng));
             goal.max_ticks = 240 * TICK_RATE_HZ;
@@ -888,6 +916,7 @@ pub fn build_scenario(
                 let dusk_s = 12 + rng.range_u32(7);
                 arena.night_start_tick = Some(dusk_s as u64 * TICK_RATE_HZ as u64);
             }
+            goal.loot_mode_urgent = true;
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b1x, b1z, false, true, rng));
             mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Beefalo, b2x, b2z, false, true, rng));
             goal.max_ticks = 260 * TICK_RATE_HZ;
@@ -1891,7 +1920,7 @@ pub fn build_scenario(
             (px, pz)
         }
         // 75: `s3_long_gauntlet_gear_mgmt` — 240s multi-wave endurance with low starter gear + field crafting + loot!
-        _ => {
+        75 => {
             goal.loot_mode_urgent = true;
             kit.initial_hands = WeaponKind::Axe;
             kit.axe_uses = 25.0;
@@ -1920,11 +1949,250 @@ pub fn build_scenario(
             goal.max_ticks = 240 * TICK_RATE_HZ;
             (px, pz)
         }
+        // 76: `s1_lightninggoat` — Normal Volt Goat (day), 700 HP, 25 dmg, 18f hop (6.67 u/s), skittish when unaggroed!
+        76 => {
+            configure_random_weapon_armor(&mut kit, cfg, rng);
+            if !cfg.randomize {
+                kit.initial_hands = WeaponKind::Spear;
+                kit.spear_uses = SPEAR_USES;
+                kit.axe_uses = 0.0;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            goal.loot_mode_urgent = true;
+            let skittish_start = cfg.randomize && rng.chance(0.45);
+            if skittish_start && rng.chance(0.60) {
+                kit.has_cane = true;
+            }
+            let max_d = if skittish_start { 10.0 } else { 11.0 };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 5.5, max_d, rng);
+            let pre_aggro = !skittish_start;
+            mobs.push(Mob::spawn(
+                alloc_mob(),
+                SpeciesId::LightningGoat,
+                spots[0].0,
+                spots[0].1,
+                pre_aggro,
+                true,
+                rng,
+            ));
+            goal.max_ticks = 160 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 77: `s1_lightninggoat_charged` — Charged Volt Goat (day): electric strikes + melee thorns shock + goatmilk!
+        77 => {
+            if cfg.randomize {
+                match rng.range_u32(4) {
+                    0 | 1 => {
+                        kit.initial_hands = WeaponKind::Hambat;
+                        kit.has_hambat = true;
+                        kit.hambat_freshness = rng.range_f32(0.75, 1.0);
+                    }
+                    2 => {
+                        kit.initial_hands = WeaponKind::TentacleSpike;
+                        kit.tentaclespike_uses = rng.range_f32(40.0, TENTACLESPIKE_USES);
+                    }
+                    _ => {
+                        kit.initial_hands = WeaponKind::Spear;
+                        kit.spear_uses = SPEAR_USES;
+                    }
+                }
+                kit.axe_uses = 0.0;
+                kit.head_kind = ArmorKind::FootballHat;
+                kit.head_pct = rng.range_f32(0.75, 1.0);
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = rng.range_f32(0.75, 1.0);
+                kit.spare_hats = 1;
+                kit.trailmix_cnt = 2 + rng.range_u32(2);
+                kit.perogies_cnt = if rng.chance(0.50) { 2 } else { 0 };
+            } else {
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.92;
+                kit.axe_uses = 0.0;
+                kit.head_kind = ArmorKind::FootballHat;
+                kit.head_pct = 1.0;
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = 1.0;
+                kit.spare_hats = 1;
+                kit.trailmix_cnt = 3;
+            }
+            goal.heal_allowed = true;
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 6.0, 11.5, rng);
+            let pre_aggro = !cfg.randomize || rng.chance(0.65);
+            mobs.push(Mob::spawn(
+                alloc_mob(),
+                SpeciesId::LightningGoatCharged,
+                spots[0].0,
+                spots[0].1,
+                pre_aggro,
+                false,
+                rng,
+            ));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 78: `s2_lightninggoat_charged_night` — Nighttime Charged Volt Goat (0.85u pinhole light + natural sleep wake!)
+        78 => {
+            arena.needs_light = true;
+            kit.initial_hands = WeaponKind::Hambat;
+            kit.has_hambat = true;
+            kit.hambat_freshness = if cfg.randomize { rng.range_f32(0.80, 1.0) } else { 0.92 };
+            kit.axe_uses = 0.0;
+            kit.head_kind = ArmorKind::FootballHat;
+            kit.head_pct = 1.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.spare_hats = 1;
+            kit.trailmix_cnt = 3;
+            kit.perogies_cnt = 1;
+            goal.heal_allowed = true;
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 7.0, 11.5, rng);
+            let use_torch_campfire = cfg.randomize && rng.chance(0.50);
+            if use_torch_campfire {
+                kit.has_lantern_carried = false;
+                kit.lantern_pct = 0.0;
+                kit.torch_cnt = 2;
+                kit.twigs_cnt = 4;
+                kit.grass_cnt = 4;
+                let (fx, fz) = approach_unit(px, pz, spots[0].0, spots[0].1);
+                let (firex, firez) = arena.clamp_passable(px - fz * 3.5, pz + fx * 3.5);
+                arena.extra_lights.push((firex, firez, 5.0, 0));
+            } else {
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = 0.85;
+                kit.bulb_cnt = 4;
+                kit.torch_cnt = 1;
+                kit.twigs_cnt = 2;
+                kit.grass_cnt = 2;
+            }
+            let start_asleep = !cfg.randomize || rng.chance(0.70);
+            let mut m = Mob::spawn(
+                alloc_mob(),
+                SpeciesId::LightningGoatCharged,
+                spots[0].0,
+                spots[0].1,
+                !start_asleep,
+                false,
+                rng,
+            );
+            if start_asleep {
+                m.natural_sleep = true;
+                m.sleep_rem_secs = 2.5;
+                m.retarget_ticks = 15;
+                m.enter_state(MobState::Sleeping, 99999);
+            }
+            mobs.push(m);
+            goal.max_ticks = 200 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 79: `s2_lightninggoat_herd` — 2x Charged Volt Goat (goal targets, 20u ShareTarget!) + 1x Normal bystander!
+        79 => {
+            kit.initial_hands = WeaponKind::Hambat;
+            kit.has_hambat = true;
+            kit.hambat_freshness = if cfg.randomize { rng.range_f32(0.85, 1.0) } else { 0.95 };
+            kit.axe_uses = 0.0;
+            kit.head_kind = ArmorKind::FootballHat;
+            kit.head_pct = 1.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.spare_hats = 1;
+            kit.spare_armorwood = 1;
+            kit.trailmix_cnt = 4;
+            kit.perogies_cnt = 3;
+            kit.panflute_uses = if !cfg.randomize || rng.chance(0.75) { 3 } else { 0 };
+            goal.heal_allowed = true;
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 3, 7.0, 12.5, rng);
+            let pre_aggro = !cfg.randomize || rng.chance(0.60);
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::LightningGoatCharged, spots[0].0, spots[0].1, pre_aggro, true, rng));
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::LightningGoatCharged, spots[1].0, spots[1].1, pre_aggro, true, rng));
+            // Normal bystander: must NOT share aggro and is NOT a goal target!
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::LightningGoat, spots[2].0, spots[2].1, false, false, rng));
+            goal.max_ticks = 220 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 80: `s2_tallbird_night` — Nighttime Tallbird 2-hit kiting under stationary light (natural night sleep wake!)
+        80 => {
+            arena.needs_light = true;
+            if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 7.5, 11.0, rng);
+            let use_campfire_torch = !cfg.randomize || rng.chance(0.60);
+            if use_campfire_torch {
+                kit.has_lantern_carried = false;
+                kit.lantern_pct = 0.0;
+                kit.torch_cnt = 1;
+                kit.twigs_cnt = 4;
+                kit.grass_cnt = 4;
+                let (fx, fz) = approach_unit(px, pz, spots[0].0, spots[0].1);
+                let (firex, firez) = arena.clamp_passable(px - fz * 3.5, pz + fx * 3.5);
+                arena.extra_lights.push((firex, firez, 5.0, 0));
+            } else {
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = 0.80;
+                kit.bulb_cnt = 4;
+                kit.torch_cnt = 1;
+                kit.twigs_cnt = 2;
+                kit.grass_cnt = 2;
+            }
+            goal.loot_mode_urgent = true;
+            let start_asleep = !cfg.randomize || rng.chance(0.75);
+            let mut m = Mob::spawn(
+                alloc_mob(),
+                SpeciesId::Tallbird,
+                spots[0].0,
+                spots[0].1,
+                !start_asleep,
+                false,
+                rng,
+            );
+            if start_asleep {
+                m.natural_sleep = true;
+                m.sleep_rem_secs = 2.5;
+                m.retarget_ticks = 15;
+                m.enter_state(MobState::Sleeping, 99999);
+            }
+            mobs.push(m);
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 81: `s2_bishop_cardinal_z` — Bishop spawned strictly along cardinal `±z` (`d = 12..16u`)!
+        _ => {
+            if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            let ((px, pz), _) = pick_player_and_mob_spots(&arena, 1, 5.5, 9.0, rng);
+            let sign = if rng.chance(0.50) { 1.0 } else { -1.0 };
+            let dist_z = if cfg.randomize { rng.range_f32(12.0, 16.0) } else { 14.0 };
+            let (bx, bz) = place_offset_passable(&arena, px, pz, 0.0, sign, dist_z, 0.0, 3.0);
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Bishop, bx, bz, true, false, rng));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
     };
 
     // `rev 8` / `combat_v2`: Realistic verb-exercising early-game kit randomization (`cfg.randomize == true` ONLY,
     // leaving Val `randomize == false` 100% pure live-trial aligned!).
-    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=75) {
+    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=81) {
         // (1) Low-durability starter weapon + backup weapon OR craft materials (20%)
         if def.id != SpeciesId::Mole as u32 && kit.spare_axes == 0 && rng.chance(0.20) {
             match kit.initial_hands {

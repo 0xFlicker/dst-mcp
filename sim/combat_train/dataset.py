@@ -342,7 +342,9 @@ RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     "pollinate": ANIM_IDLE,
     "land": ANIM_IDLE,
     "take_off": ANIM_IDLE,
+    "bleet": ANIM_IDLE,
     # 1: MOVE
+    "walk": ANIM_MOVE,
     "walk_pre": ANIM_MOVE,
     "walk_loop": ANIM_MOVE,
     "walk_pst": ANIM_MOVE,
@@ -394,6 +396,9 @@ RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     "atk_skid": ANIM_RECOVERY,
     "headslurpmiss": ANIM_RECOVERY,
     "taunt": ANIM_RECOVERY,
+    "taunt_pre": ANIM_RECOVERY,
+    "taunt_pst": ANIM_RECOVERY,
+    "trans": ANIM_RECOVERY,
     "howl": ANIM_RECOVERY,
     "bark": ANIM_RECOVERY,
     "burp": ANIM_RECOVERY,
@@ -414,6 +419,8 @@ RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     "stun_hit": ANIM_HIT_FLINCH,
     "stun_pst": ANIM_HIT_FLINCH,
     "shock_to_stun": ANIM_HIT_FLINCH,
+    "shock": ANIM_HIT_FLINCH,
+    "shock_pst": ANIM_HIT_FLINCH,
     "stunned_pre": ANIM_HIT_FLINCH,
     "stunned_loop": ANIM_HIT_FLINCH,
     "stunned_pst": ANIM_HIT_FLINCH,
@@ -441,6 +448,7 @@ RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     "appear": ANIM_BURROW_OR_TELEPORT,
     # 9: OTHER
     "death": ANIM_OTHER,
+    "death_2": ANIM_OTHER,
     "action": ANIM_OTHER,
     "peek": ANIM_OTHER,
     "make_molehill": ANIM_OTHER,
@@ -524,7 +532,7 @@ def detect_species_id(
     ent: Optional[dict[str, Any]] = None,
     player_san: float = WILSON_MAX_SANITY,
 ) -> int:
-    """Resolve canonical `SPECIES_ID` (`0..=39`) purely from client-visible prefab/tags/sanity."""
+    """Resolve canonical `SPECIES_ID` (`0..=41`) purely from client-visible prefab/tags/build/sanity."""
     p = str(prefab or "").strip().lower()
     e = ent or {}
     tags = _tag_set(e)
@@ -547,6 +555,18 @@ def detect_species_id(
         return SPECIES_NAME_TO_ID["monkey_normal"]
     if p == "mermguard":
         return SPECIES_NAME_TO_ID["merm"]
+    if p == "lightninggoat":
+        build = str(e.get("build") or "").strip().lower()
+        if (
+            bool(e.get("charged"))
+            or ("charged" in tags)
+            or bool(e.get("variant"))
+            or build == "lightning_goat_shocked_build"
+            or ("electricdamageimmune" in tags)
+            or bool(e.get("electricdamageimmune"))
+        ):
+            return SPECIES_NAME_TO_ID["lightninggoat_charged"]
+        return SPECIES_NAME_TO_ID["lightninggoat"]
     if p in SPECIES_NAME_TO_ID:
         return SPECIES_NAME_TO_ID[p]
     return SPECIES_NAME_TO_ID["unknown_other"]
@@ -1478,7 +1498,14 @@ class CombatFrameObsTracker:
             tags = _tag_set(m)
             is_goal_tgt = guid in target_id_set
             targeting = bool(m.get("targeting", m.get("targeting_player", False)))
-            hostile = bool(m.get("hostile", False)) or ("hostile" in tags)
+            hostile = (
+                bool(m.get("hostile", False))
+                or ("hostile" in tags)
+                or (
+                    sp_id == SPECIES_NAME_TO_ID["lightninggoat_charged"]
+                    and m.get("hostile") is not False
+                )
+            )
             is_attack_tag = bool(m.get("atk", m.get("is_attack_tag", False))) or ("attack" in tags)
             is_burning = bool(m.get("burning", m.get("is_burning", False))) or ("fire" in tags)
             is_sleeping = bool(m.get("sleeping", m.get("is_sleeping", False))) or ("sleeping" in tags)
@@ -1518,6 +1545,7 @@ class CombatFrameObsTracker:
                     SPECIES_NAME_TO_ID["knight_nightmare"],
                     SPECIES_NAME_TO_ID["bishop_nightmare"],
                     SPECIES_NAME_TO_ID["rook_nightmare"],
+                    SPECIES_NAME_TO_ID["lightninggoat_charged"],
                 )
                 or pref == "mermguard"
             )

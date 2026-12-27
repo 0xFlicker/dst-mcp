@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -48,6 +49,7 @@ from .lua_student import (
     distill_lua_student,
     distill_step_on_batch,
     load_lua_student_checkpoint,
+    load_lua_student_checkpoint_with_training_state,
     save_lua_student_checkpoint,
 )
 from .model import CombatActorCritic, masked_logits
@@ -410,6 +412,85 @@ class TestCombatLuaStudent(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     load_lua_student_checkpoint(ckpt, expected_engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 1)
 
+    def test_lua_student_species_emb_warmstart_40_to_42_and_export(self) -> None:
+        torch.manual_seed(91)
+        obs39 = _make_sample_obs(batch_size=2, seed=64)
+        for b in range(2):
+            for k in range(5):
+                obs39[b, MOB_OFFSET + k * MOB_FEAT_DIM + 1] = float((k * 7 + b) % 40)
+
+        for variant in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
+            s40 = CombatLuaStudent(arch_variant=variant, num_species=40).eval()
+            s40.set_fake_int8(True)
+            with torch.no_grad():
+                m_ref, v_ref, val_ref, h_ref = s40.forward_step(obs39)
+
+            with tempfile.TemporaryDirectory() as td:
+                p40 = Path(td) / f"{variant}_40sp.pt"
+                save_lua_student_checkpoint(
+                    p40,
+                    s40,
+                    metadata={"policy_hz": 15, "rev": 11},
+                    obs_schema_hash=EXPECTED_OBS_SCHEMA_HASH ^ 0x1111,
+                    engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 0x2222,
+                )
+                with self.assertRaises(RuntimeError):
+                    load_lua_student_checkpoint(
+                        p40,
+                        allow_obs_schema_mismatch=True,
+                        allow_engine_fingerprint_mismatch=True,
+                        allow_species_resize=False,
+                        target_num_species=42,
+                    )
+                s42, meta = load_lua_student_checkpoint(
+                    p40,
+                    allow_obs_schema_mismatch=True,
+                    allow_engine_fingerprint_mismatch=True,
+                    allow_species_resize=True,
+                    target_num_species=42,
+                )
+                self.assertEqual(s42.num_species, 42)
+                self.assertTrue(s42.is_fake_int8())
+                self.assertEqual(meta.get("resized_species_emb"), (40, 42))
+                self.assertEqual(s42.actor_param_count(), s40.actor_param_count() + 2 * s40.species_emb_dim)
+                self.assertTrue(torch.equal(s42.species_emb.weight[:40], s40.species_emb.weight))
+                exp_prior = 0.5 * (s40.species_emb.weight[5] + s40.species_emb.weight[6])
+                self.assertTrue(torch.allclose(s42.species_emb.weight[40], exp_prior, atol=1e-6))
+                self.assertTrue(torch.allclose(s42.species_emb.weight[41], exp_prior, atol=1e-6))
+
+                # Bit-exact preservation on species 0..39 even under fake_int8=True (per-row scales!)
+                s42.eval()
+                with torch.no_grad():
+                    m_new, v_new, val_new, h_new = s42.forward_step(obs39)
+                self.assertLess(float((m_ref - m_new).abs().max()), 1e-6)
+                self.assertLess(float((v_ref - v_new).abs().max()), 1e-6)
+                self.assertLess(float((val_ref - val_new).abs().max()), 1e-6)
+                self.assertLess(float((h_ref - h_new).abs().max()), 1e-6)
+
+                # Forward + backward on species 40 & 41 + 42-species Lua export
+                obs42 = obs39.clone()
+                obs42[0, MOB_OFFSET + 1] = 40.0
+                obs42[1, MOB_OFFSET + 1] = 41.0
+                s42.train()
+                ml, vl, val, _ = s42.forward_step(obs42)
+                (ml.sum() + vl.sum() + val.sum()).backward()
+                self.assertTrue(torch.isfinite(s42.species_emb.weight.grad).all())
+                self.assertGreater(float(s42.species_emb.weight.grad[40].abs().sum()), 0.0)
+                self.assertGreater(float(s42.species_emb.weight.grad[41].abs().sum()), 0.0)
+
+                out_lua = Path(td) / f"{variant}_42sp.lua"
+                info = export_student_to_lua(s42, out_lua, policy_hz=15)
+                self.assertEqual(info["actor_params"], s42.actor_param_count())
+                self.assertIn("species_emb={V=42,D=16,", out_lua.read_text(encoding="utf-8"))
+
+                # Save & reload exact 42 -> 42 round-trip
+                p42 = Path(td) / f"{variant}_42sp.pt"
+                save_lua_student_checkpoint(p42, s42, metadata={"policy_hz": 15})
+                s42_re, meta42 = load_lua_student_checkpoint(p42, target_num_species=42)
+                self.assertEqual(s42_re.num_species, 42)
+                self.assertNotIn("resized_species_emb", meta42)
+                self.assertTrue(torch.equal(s42_re.species_emb.weight, s42.species_emb.weight))
+
     def test_distill_step_and_10hz_15hz_configs(self) -> None:
         cfg15 = DistillConfig(policy_hz=15)
         sc15 = cfg15.resolved_sim_config()
@@ -485,9 +566,9 @@ class TestCombatLuaStudent(unittest.TestCase):
         rt_bytes = LUA_RUNTIME_PATH.read_bytes()
         with tempfile.TemporaryDirectory() as td:
             for variant, expected_params, max_zip_kb in (
-                ("deepsets_gru", 146_455, 200),
-                ("cross_attn_lr_gru", 89_751, 200),
-                ("self_attn_gru", 271_135, 360),
+                ("deepsets_gru", 146_487, 200),
+                ("cross_attn_lr_gru", 89_783, 200),
+                ("self_attn_gru", 271_167, 360),
             ):
                 m = CombatLuaStudent(arch_variant=variant)
                 self.assertEqual(m.actor_param_count(), expected_params)
@@ -576,14 +657,23 @@ class TestCombatLuaStudent(unittest.TestCase):
             last_px, last_pz = res.px, res.pz
             py_enc_results.append(res)
 
-        # 2. Build both PyTorch QAT students & compute exact sequential references
+        # 2. Match deployed `combat_lua_runtime.lua` lock headers/species vocab during rev transitions
+        rt_src = LUA_RUNTIME_PATH.read_text(encoding="utf-8")
+        m_sh = re.search(r'M\.EXPECTED_OBS_SCHEMA_HASH\s*=\s*"(0x[0-9a-fA-F]+)"', rt_src)
+        m_fp = re.search(r'M\.EXPECTED_ENGINE_FINGERPRINT\s*=\s*"(0x[0-9a-fA-F]+)"', rt_src)
+        m_sp = re.search(r'next_emb\(\s*"species_emb"\s*,\s*(\d+)\s*,', rt_src)
+        rt_schema_hash = int(m_sh.group(1), 16) if m_sh else EXPECTED_OBS_SCHEMA_HASH
+        rt_engine_fp = int(m_fp.group(1), 16) if m_fp else EXPECTED_ENGINE_FINGERPRINT
+        rt_num_species = int(m_sp.group(1)) if m_sp else NUM_SPECIES
+
+        # Build all 3 PyTorch QAT students & compute exact sequential references
         models: dict[str, CombatLuaStudent] = {}
         py_step_refs: dict[str, list[dict[str, Any]]] = {}
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
             exported_paths: dict[str, str] = {}
             for variant in ("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"):
-                m = CombatLuaStudent(arch_variant=variant).eval()
+                m = CombatLuaStudent(arch_variant=variant, num_species=rt_num_species).eval()
                 with torch.no_grad():
                     for name, p in m.named_parameters():
                         if "bias" in name:
@@ -595,7 +685,13 @@ class TestCombatLuaStudent(unittest.TestCase):
                 m.set_fake_int8(True)
                 models[variant] = m
                 out_lua = td_path / f"{variant}.lua"
-                export_student_to_lua(m, out_lua, policy_hz=15)
+                export_student_to_lua(
+                    m,
+                    out_lua,
+                    obs_schema_hash=rt_schema_hash,
+                    engine_fingerprint=rt_engine_fp,
+                    policy_hz=15,
+                )
                 exported_paths[variant] = str(out_lua)
 
                 h = m.init_hidden(1, torch.device("cpu"))
@@ -1011,10 +1107,46 @@ lua.lua_close(L);
                     stop_after_update=1,
                 )
                 self.assertTrue(ckpt.is_file())
-                reloaded, meta = load_lua_student_checkpoint(ckpt, device="cpu")
+                latest_p = Path(td) / f"lua_ppo_qat_{variant}" / "latest.pt"
+                reloaded, meta, ts1 = load_lua_student_checkpoint_with_training_state(
+                    latest_p, device="cpu", require_full=True
+                )
                 self.assertTrue(reloaded.is_fake_int8())
                 self.assertEqual(reloaded.arch_variant, variant)
                 self.assertEqual(meta.get("ticks_per_step"), 2)
+                assert ts1 is not None
+                self.assertEqual(int(ts1["update"]), 1)
+                self.assertIn("ref_state_dict", ts1)
+                ref_b0 = ts1["ref_state_dict"]["move_head.bias"].clone()
+
+                # Verify chunked --resume restores CombatLuaStudent + fake_int8 + frozen KL ref!
+                ckpt2 = train_ppo(
+                    f"lua_ppo_qat_{variant}",
+                    stage="1",
+                    total_steps=256,
+                    num_envs=8,
+                    rollout_len=16,
+                    bptt_len=8,
+                    ppo_epochs=1,
+                    num_minibatches=2,
+                    kl_init_coef=0.02,
+                    eval_every=1,
+                    eval_seeds_per_tier=4,
+                    ticks_per_step=2,
+                    out_dir=td,
+                    resume_ckpt=latest_p,
+                    device_str="cpu",
+                    env_factory=lambda cfg, n: _MockCombatVecEnv(cfg, n, max_ep_steps=8),
+                    stop_after_update=2,
+                )
+                self.assertTrue(ckpt2.is_file())
+                reloaded2, _, ts2 = load_lua_student_checkpoint_with_training_state(
+                    latest_p, device="cpu", require_full=True
+                )
+                self.assertTrue(reloaded2.is_fake_int8())
+                assert ts2 is not None
+                self.assertEqual(int(ts2["update"]), 2)
+                self.assertTrue(torch.allclose(ts2["ref_state_dict"]["move_head.bias"], ref_b0))
 
     def test_self_attn_cudagraph_rollout_and_bf16_when_cuda(self) -> None:
         if not torch.cuda.is_available():

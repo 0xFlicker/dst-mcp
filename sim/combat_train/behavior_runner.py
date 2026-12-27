@@ -249,7 +249,14 @@ def main() -> None:
         label = args.agent
     else:
         kind = "policy"
-        model, _ = load_checkpoint(args.agent, device=args.device)
+        raw_peek = torch.load(Path(args.agent), map_location="cpu", weights_only=True)
+        if raw_peek.get("kind") == "combat_lua_student":
+            from .lua_student import load_lua_student_checkpoint
+
+            model, _ = load_lua_student_checkpoint(args.agent, device=args.device)
+        else:
+            model, _ = load_checkpoint(args.agent, device=args.device)
+        del raw_peek
         label = Path(args.agent).name
 
     rep = run_behavior_runner(

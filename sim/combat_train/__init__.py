@@ -1,6 +1,6 @@
 """General DST RL Combat training, evaluation, Behavior Runner & loopback serving package (`combat_v2`).
 
-Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 11`, DST Build 768999).
+Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 12`, DST Build 768999).
 - 100% client-visible flat observation tensor (`OBS_DIM = 948` float32, 3,792 B/env):
   - `self_state[68]` (`0..68`): vitals, kinematics, speed mult, abstract weapon/armor/craftability
   - `goal_cond[16]` (`68..84`): goal mode, flee bearing, budgets, craft/loot flags
@@ -57,7 +57,7 @@ RAY_OFFSET = LOOT_OFFSET + LOOT_BLOCK_DIM         # 884
 OBS_DIM = RAY_OFFSET + RAY_BLOCK_DIM              # 948
 assert OBS_DIM == 948
 
-NUM_SPECIES = 40
+NUM_SPECIES = 42
 SPECIES_COUNT = NUM_SPECIES
 NUM_UNIFIED_ANIMS = 10
 UNIFIED_ANIM_COUNT = NUM_UNIFIED_ANIMS
@@ -67,7 +67,7 @@ NUM_LOOT_KINDS = 4
 LOOT_KIND_COUNT = NUM_LOOT_KINDS
 NUM_GOAL_MODES = 4
 GOAL_MODE_COUNT = NUM_GOAL_MODES
-SCENARIO_COUNT = 76
+SCENARIO_COUNT = 82
 
 MOVE_ACTIONS = 17
 UTILITY_VERBS = 20
@@ -115,9 +115,9 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
-# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 11`).
-EXPECTED_OBS_SCHEMA_HASH = 0xE083E85C872FC41C
-EXPECTED_ENGINE_FINGERPRINT = 0x6CB3FEE76282B657
+# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 12`).
+EXPECTED_OBS_SCHEMA_HASH = 0x7630CE8F70C097CA
+EXPECTED_ENGINE_FINGERPRINT = 0x6763D811E259BBFE
 SCHEMA_HASH_SYNCED_WITH_RUST = True
 
 # Verified `.local/combat_arenas/` DSTCA001 v1 SHA-256 locks (docs/COMBAT_ONTOLOGY.md §5.2)
@@ -214,6 +214,8 @@ SPECIES_NAMES: tuple[str, ...] = (
     "bat",                  # 37
     "slurper",              # 38
     "unknown_other",        # 39
+    "lightninggoat",        # 40
+    "lightninggoat_charged",# 41
 )
 assert len(SPECIES_NAMES) == NUM_SPECIES
 SPECIES_NAME_TO_ID: dict[str, int] = {name: i for i, name in enumerate(SPECIES_NAMES)}
@@ -235,7 +237,7 @@ PANFLUTE_IMMUNE_SPECIES: frozenset[int] = frozenset(
 )
 
 ACTIVE_COMBAT_SPECIES_IDS: tuple[int, ...] = tuple(
-    i for i in range(NUM_SPECIES - 1) if i not in (17, 18)
+    i for i in range(NUM_SPECIES) if i not in (17, 18, 39)
 )
 
 UNIFIED_ANIM_NAMES: tuple[str, ...] = (

@@ -114,6 +114,11 @@ pub struct Mob {
     pub poop_ammo: u8,
     pub sleep_rem_secs: f32,
     pub sleeper_testperiod: f32,
+    /// `rev 12`: `true` during natural nighttime sleep (NOT Pan Flute deep sleep), allowing Build `768999`
+    /// `RetargetFn` to wake sleeping `Tallbird` and `LightningGoatCharged` when Wilson enters aggro range!
+    pub natural_sleep: bool,
+    /// `rev 12`: Normal `LightningGoat` `0.25s` (`8t`) face-player pause before fleeing (`lightninggoatbrain.lua:16-19,51-54`).
+    pub goat_face_ticks: u32,
     pub burn_rem_secs: f32,
     pub ooc_secs: f32,
     pub regen_accum_ticks: u32, // CX-14 / P1-2: discrete regen cadence for bunnyman & surface chess
@@ -259,6 +264,8 @@ impl Mob {
             } else {
                 SLEEPER_DEFAULT_TEST_PERIOD
             },
+            natural_sleep: false,
+            goat_face_ticks: 0,
             burn_rem_secs: 0.0,
             ooc_secs: 0.0,
             regen_accum_ticks: 0,
@@ -292,6 +299,7 @@ impl Mob {
                     | SpeciesId::KnightNightmare
                     | SpeciesId::BishopNightmare
                     | SpeciesId::RookNightmare
+                    | SpeciesId::LightningGoatCharged
             ),
             hostile_flag: sp.default_hostile,
             unified_anim: UnifiedAnim::Idle,
@@ -401,8 +409,8 @@ impl Mob {
     pub fn raw_anim_name(&self) -> &'static str {
         match self.state {
             MobState::Idle => "idle_loop",
-            MobState::Walk => "walk_loop",
-            MobState::Run => "run_loop",
+            MobState::Walk => if self.species.is_lightning_goat() { "walk" } else { "walk_loop" },
+            MobState::Run => if self.species.is_lightning_goat() { "walk" } else { "run_loop" },
             MobState::Taunt => "taunt",
             MobState::Windup => match self.atk_mode {
                 AttackMode::BishopCast => {
@@ -490,6 +498,8 @@ impl Mob {
                     false // Bunnyman drops attack & busy at F13!
                 } else if self.species == SpeciesId::Pigman && self.state == MobState::Attack && self.state_ticks >= 13 {
                     false
+                } else if self.species.is_lightning_goat() && self.state == MobState::Attack && self.state_ticks >= 15 {
+                    false // `SGlightninggoat.lua`: drops `"attack"` at F15, retains `"busy"` until F30!
                 } else {
                     true
                 }
@@ -614,6 +624,7 @@ impl Mob {
     #[inline]
     fn sleep_pst_ticks(species: SpeciesId) -> u32 {
         match species {
+            SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 56,
             SpeciesId::Tallbird => 46,
             SpeciesId::Bee | SpeciesId::Killerbee => 37,
             SpeciesId::Beefalo => 33,
@@ -749,6 +760,7 @@ impl Mob {
         self.need_rearm_chase_bc = false;
         self.vx = 0.0;
         self.vz = 0.0;
+        self.natural_sleep = false;
         self.sleep_rem_secs = PANFLUTE_SLEEP_SECS;
         if was_asleep {
             return true;
@@ -756,6 +768,7 @@ impl Mob {
         // CX-24: Mole adds 28f surfacing ONLY when currently burrowed!
         let mole_burrowed = matches!(self.state, MobState::BurrowIdle | MobState::BurrowMove);
         let pre_ticks = match self.species {
+            SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 79,
             SpeciesId::Spider
             | SpeciesId::SpiderWarrior
             | SpeciesId::SpiderHider
@@ -886,6 +899,7 @@ impl Mob {
                 | SpeciesId::SpiderSpitter
                 | SpeciesId::SpiderDropper => Some((30.0 * spring_mod, 10)),
                 SpeciesId::Beefalo => Some((BEEFALO_SHARE_RANGE * spring_mod, 5)),
+                SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => Some((20.0, 3)),
                 SpeciesId::Werepig | SpeciesId::Pigman => Some((30.0 * spring_mod, 5)),
                 SpeciesId::Frankenpig => None, // Frankenpig does NOT share target!
                 SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => {
@@ -945,6 +959,7 @@ impl Mob {
         let was_sleeping = matches!(self.state, MobState::SleepPre | MobState::Sleeping);
         if was_sleeping {
             self.sleep_rem_secs = 0.0;
+            self.natural_sleep = false;
             // Mobs whose custom `attacked` ignores `busy` go straight to Hit; others go to `sleep_pst`!
             let direct_hit_wake = matches!(
                 self.species,
@@ -1190,7 +1205,12 @@ impl Mob {
             SpeciesId::Frog | SpeciesId::Rook | SpeciesId::RookNightmare => 11,
             SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => 10,
             SpeciesId::Slurtle | SpeciesId::Snurtle | SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare | SpeciesId::Bat | SpeciesId::Slurper => 12,
-            SpeciesId::Knight | SpeciesId::KnightNightmare | SpeciesId::Bishop | SpeciesId::BishopNightmare => 17,
+            SpeciesId::Knight
+            | SpeciesId::KnightNightmare
+            | SpeciesId::Bishop
+            | SpeciesId::BishopNightmare
+            | SpeciesId::LightningGoat
+            | SpeciesId::LightningGoatCharged => 17,
             SpeciesId::Worm => 43,
             SpeciesId::Mole => 19,
             _ => 12,
@@ -1319,7 +1339,17 @@ impl Mob {
         let d_player = dist(self.x, self.z, player.x, player.z);
 
         // Passive retarget & sanity-shadow deaggro rules
-        if !player.dead && !matches!(self.state, MobState::SleepPre | MobState::Sleeping | MobState::SleepPst | MobState::Dead) {
+        // `rev 12` (`tallbird.lua:74-80`, `lightninggoat.lua:249-250`): natural nighttime sleep
+        // (`!IsInDeepSleep()`) STILL runs `RetargetFn` and wakes into `SleepPst` when acquiring Wilson!
+        let natural_sleep_retarget = self.state == MobState::Sleeping
+            && self.natural_sleep
+            && matches!(self.species, SpeciesId::Tallbird | SpeciesId::LightningGoatCharged);
+        if !player.dead
+            && (!matches!(
+                self.state,
+                MobState::SleepPre | MobState::Sleeping | MobState::SleepPst | MobState::Dead
+            ) || natural_sleep_retarget)
+        {
             if self.retarget_ticks > 0 {
                 self.retarget_ticks -= 1;
             }
@@ -1354,6 +1384,11 @@ impl Mob {
                     if inside_home_leash && self.should_passive_aggro(player, d_player, spring_mod) {
                         self.target = MobTarget::Player;
                         self.chase_timer = 0.0;
+                        if natural_sleep_retarget {
+                            self.natural_sleep = false;
+                            self.sleep_rem_secs = 0.0;
+                            self.enter_state(MobState::SleepPst, Self::sleep_pst_ticks(self.species));
+                        }
                         // Bunnyman meat detection calls `ShareTarget(30u, max 5)`!
                         if self.species.is_bunnyman() && player.carrying_meat() {
                             events.share_aggro_from.push((my_idx, 30.0 * spring_mod, 5));
@@ -1962,6 +1997,8 @@ impl Mob {
             }
             SpeciesId::Bat => d_player <= 8.0,
             SpeciesId::Slurper => d_player <= 15.0,
+            SpeciesId::LightningGoat => false,
+            SpeciesId::LightningGoatCharged => d_player <= LIGHTNING_GOAT_TARGET_DIST,
             SpeciesId::UnknownOther => d_player <= 8.0,
         }
     }
@@ -2147,6 +2184,7 @@ impl Mob {
                     SpeciesId::Knight | SpeciesId::KnightNightmare => 28,
                     SpeciesId::Bat => 21,
                     SpeciesId::Slurper => 37,
+                    SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 30,
                     _ => 30,
                 };
                 self.enter_state(MobState::Attack, dur);
@@ -2381,6 +2419,7 @@ impl Mob {
                 SpeciesId::RuinsNightmare => 10, // 6 + 10 = F16 static, 10 + 10 = F20 moving!
                 SpeciesId::Bat => 10,
                 SpeciesId::Slurper => 30,
+                SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 12,
                 _ => 15,
             },
         };
@@ -2412,7 +2451,8 @@ impl Mob {
             };
             if !player.dead && hit_dist_ok && arc_ok {
                 let stunlock_rarely = matches!(self.species, SpeciesId::Bee | SpeciesId::Killerbee);
-                player.apply_damage_ext(cur_tick, sp.damage, false, false, stunlock_rarely);
+                let is_electric = self.species == SpeciesId::LightningGoatCharged;
+                player.apply_damage_ext(cur_tick, sp.damage, is_electric, false, stunlock_rarely);
                 // CX-04b (`hound.lua:253-260,606`): hounds share target on successful outgoing bite too!
                 if self.species.is_hound() {
                     events.share_aggro_from.push((my_idx, 30.0 * spring_mod, 5));
@@ -2519,6 +2559,14 @@ impl Mob {
                     self.z = nz;
                 }
                 self.state = MobState::BurrowMove;
+            }
+            return;
+        }
+
+        // Depthworm (`worm`) `Lure` holds non-colliding inventory physics until duration expires!
+        if self.state == MobState::Lure {
+            if self.state_ticks >= self.state_dur_ticks {
+                self.enter_state(MobState::BurrowIdle, 0);
             }
             return;
         }
@@ -2755,6 +2803,45 @@ impl Mob {
                 }
             }
 
+            // `rev 12` (`lightninggoatbrain.lua:16-19,51-54`): unaggroed Normal Volt Goat faces player
+            // `<= 10u` (`keep 14u`) for `0.25s` (`8t`), then flees (`RunAway`) at `<= 8.0u` until `>= 12.0u`!
+            if self.species == SpeciesId::LightningGoat && !player.dead {
+                if self.fleeing_runaway {
+                    if d < LIGHTNING_GOAT_FLEE_STOP_DIST {
+                        let mut spd = self.stutter_speed(sp.walk_speed, true);
+                        if arena.is_on_web(self.x, self.z) {
+                            spd *= WILSON_WEB_MULT;
+                        }
+                        self.move_away_from(player.x, player.z, spd, arena, true);
+                        return;
+                    }
+                    self.fleeing_runaway = false;
+                    self.goat_face_ticks = 0;
+                } else if d <= LIGHTNING_GOAT_FLEE_START_DIST {
+                    self.face_point(player.x, player.z);
+                    self.goat_face_ticks = self.goat_face_ticks.saturating_add(1);
+                    if self.goat_face_ticks >= 8 {
+                        self.fleeing_runaway = true;
+                        self.walk_cycle_tick = 0;
+                        let mut spd = self.stutter_speed(sp.walk_speed, true);
+                        if arena.is_on_web(self.x, self.z) {
+                            spd *= WILSON_WEB_MULT;
+                        }
+                        self.move_away_from(player.x, player.z, spd, arena, true);
+                        return;
+                    }
+                    self.state = MobState::Idle;
+                    return;
+                } else if d <= 10.0 || (self.goat_face_ticks > 0 && d <= 14.0) {
+                    self.face_point(player.x, player.z);
+                    self.goat_face_ticks = self.goat_face_ticks.saturating_add(1);
+                    self.state = MobState::Idle;
+                    return;
+                } else {
+                    self.goat_face_ticks = 0;
+                }
+            }
+
             // `rev 7`: Idle walk-back toward `(home_x, home_z)` when leashed species (`Tallbird`, Clockworks)
             // drop target away from home (`tallbirdbrain.lua` / `clockwork` GoHome)!
             if sp.home_leash_dist > 0.0 {
@@ -2976,7 +3063,16 @@ impl Mob {
         if d > stop_d {
             let use_walk = matches!(
                 self.species,
-                SpeciesId::Bishop | SpeciesId::BishopNightmare | SpeciesId::Knight | SpeciesId::KnightNightmare | SpeciesId::Rook | SpeciesId::RookNightmare | SpeciesId::Slurtle | SpeciesId::Tallbird
+                SpeciesId::Bishop
+                    | SpeciesId::BishopNightmare
+                    | SpeciesId::Knight
+                    | SpeciesId::KnightNightmare
+                    | SpeciesId::Rook
+                    | SpeciesId::RookNightmare
+                    | SpeciesId::Slurtle
+                    | SpeciesId::Tallbird
+                    | SpeciesId::LightningGoat
+                    | SpeciesId::LightningGoatCharged
             );
             if !matches!(self.state, MobState::Walk | MobState::Run) {
                 self.walk_cycle_tick = 0;
@@ -3038,6 +3134,13 @@ impl Mob {
                 let f = self.frog_hop_tick % 27;
                 self.frog_hop_tick += 1;
                 if (5..20).contains(&f) { raw_speed } else { 0.0 }
+            }
+            // `rev 12` (`SGlightninggoat.lua:82-109`): 18f hop cycle: F0..1 = 4.0, F2..13 = 8.0, F14..17 = 4.0 -> avg 6.67 u/s!
+            SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => {
+                let sp = self.species.spec();
+                let f = self.walk_cycle_tick % 18;
+                self.walk_cycle_tick += 1;
+                if (2..=13).contains(&f) { sp.run_speed } else { sp.walk_speed }
             }
             _ => raw_speed,
         }
@@ -3112,18 +3215,23 @@ pub fn apply_share_target(
         if i == src_idx || !m.alive() || m.target == MobTarget::Player {
             continue;
         }
-        let same_faction = (src_sp.is_spider() && m.species.is_spider())
-            || (src_sp.is_hound() && m.species.is_hound())
-            || (src_sp.is_chess() && m.species.is_chess())
-            || (src_sp.is_bunnyman() && m.species.is_bunnyman() && (m.hp / m.max_hp) >= BUNNYMAN_FLEE_HP_FRAC)
-            || (src_sp.is_monkey() && m.species.is_monkey())
-            || (src_sp.is_sanity_shadow() && m.species.is_sanity_shadow())
-            || (src_sp.is_fissure_shadow() && m.species.is_fissure_shadow())
-            || (matches!(src_sp, SpeciesId::Bee | SpeciesId::Killerbee)
-                && matches!(m.species, SpeciesId::Bee | SpeciesId::Killerbee))
-            || (matches!(src_sp, SpeciesId::Slurtle | SpeciesId::Snurtle)
-                && m.species == SpeciesId::Slurtle)
-            || src_sp == m.species;
+        let same_faction = if src_sp.is_lightning_goat() {
+            // `rev 12` (`lightninggoat.lua:133-158`): ONLY Charged Volt Goats assist within 20u (max 3)!
+            m.species == SpeciesId::LightningGoatCharged
+        } else {
+            (src_sp.is_spider() && m.species.is_spider())
+                || (src_sp.is_hound() && m.species.is_hound())
+                || (src_sp.is_chess() && m.species.is_chess())
+                || (src_sp.is_bunnyman() && m.species.is_bunnyman() && (m.hp / m.max_hp) >= BUNNYMAN_FLEE_HP_FRAC)
+                || (src_sp.is_monkey() && m.species.is_monkey())
+                || (src_sp.is_sanity_shadow() && m.species.is_sanity_shadow())
+                || (src_sp.is_fissure_shadow() && m.species.is_fissure_shadow())
+                || (matches!(src_sp, SpeciesId::Bee | SpeciesId::Killerbee)
+                    && matches!(m.species, SpeciesId::Bee | SpeciesId::Killerbee))
+                || (matches!(src_sp, SpeciesId::Slurtle | SpeciesId::Snurtle)
+                    && m.species == SpeciesId::Slurtle)
+                || src_sp == m.species
+        };
         if same_faction && dist_sq(sx, sz, m.x, m.z) <= r2 {
             m.target = MobTarget::Player;
             m.chase_timer = 0.0;
@@ -3200,7 +3308,9 @@ pub fn spawn_death_loot(
                 | LootItem::SmallMeat
                 | LootItem::FrogLegs
                 | LootItem::BatWing
-                | LootItem::Carrot => (item, false),
+                | LootItem::Carrot
+                | LootItem::GoatMilk
+                | LootItem::LightningGoatHorn => (item, false),
                 _ => (LootItem::Ash, false),
             }
         } else {
@@ -3341,6 +3451,21 @@ pub fn spawn_death_loot(
                 emit(LootItem::Honey, 1, false, rng);
             } else {
                 emit(LootItem::Stinger, 1, false, rng);
+            }
+        }
+        SpeciesId::LightningGoat => {
+            // `lightninggoat.lua:21-34`: 2x meat (100%), lightninggoathorn (25%)
+            emit(LootItem::Meat, 2, true, rng);
+            if rng.chance(0.25) {
+                emit(LootItem::LightningGoatHorn, 1, false, rng);
+            }
+        }
+        SpeciesId::LightningGoatCharged => {
+            // `lightninggoat.lua:21-34`: 2x meat (100%), goatmilk (100%), lightninggoathorn (25%)
+            emit(LootItem::Meat, 2, true, rng);
+            emit(LootItem::GoatMilk, 1, false, rng);
+            if rng.chance(0.25) {
+                emit(LootItem::LightningGoatHorn, 1, false, rng);
             }
         }
         _ => {}

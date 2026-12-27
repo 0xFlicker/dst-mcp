@@ -1241,7 +1241,9 @@ STAGE_SCENARIO_RANGES: dict[int, tuple[int, int]] = {
     2: (0, 60),
     3: (0, SCENARIO_COUNT),
 }
-STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74)
+STAGE1_EXTRA_SCENARIO_IDS: tuple[int, ...] = (76, 77)
+STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81)
+STAGE3_EXTRA_SCENARIO_IDS: tuple[int, ...] = (75,)
 
 
 @dataclass
@@ -1274,8 +1276,11 @@ class CurriculumScheduler:
         self._recompute_weights()
 
     def _active_scenario_ids(self) -> list[int]:
+        if self.current_stage == 1:
+            ids = list(range(0, 40)) + list(STAGE1_EXTRA_SCENARIO_IDS)
+            return [sid for sid in ids if sid not in EXCLUDED_SCENARIO_IDS]
         if self.current_stage == 2:
-            ids = list(range(0, 60)) + list(STAGE2_EXTRA_SCENARIO_IDS)
+            ids = list(range(0, 60)) + list(STAGE1_EXTRA_SCENARIO_IDS) + list(STAGE2_EXTRA_SCENARIO_IDS)
             return [sid for sid in ids if sid not in EXCLUDED_SCENARIO_IDS]
         lo, hi = STAGE_SCENARIO_RANGES.get(self.current_stage, (0, 40))
         return [sid for sid in range(lo, hi) if sid not in EXCLUDED_SCENARIO_IDS]
@@ -1298,24 +1303,25 @@ class CurriculumScheduler:
             raw[sid] = self.min_weight + span * (difficulty ** 2)
 
         # Preserve stage-mix proportions in Stage 2 (30/70) and Stage 3 (30/35/35) while keeping all weights positive
+        s1_set = set(range(0, 40)) | set(STAGE1_EXTRA_SCENARIO_IDS)
+        s2_set = set(range(40, 60)) | set(STAGE2_EXTRA_SCENARIO_IDS)
         if self.current_stage == 2:
-            s1_sum = sum(raw[i] for i in active_ids if i < 40)
-            s2_sum = sum(raw[i] for i in active_ids if 40 <= i < 60)
+            s1_sum = sum(raw[i] for i in active_ids if i in s1_set)
+            s2_sum = sum(raw[i] for i in active_ids if i in s2_set)
             if s1_sum > 0 and s2_sum > 0:
                 scale1 = 0.30 / s1_sum
                 scale2 = 0.70 / s2_sum
-                raw = {i: (raw[i] * (scale1 if i < 40 else scale2)) for i in active_ids}
+                raw = {i: (raw[i] * (scale1 if i in s1_set else scale2)) for i in active_ids}
         elif self.current_stage == 3:
-            s2_extra = set(STAGE2_EXTRA_SCENARIO_IDS)
-            s1_sum = sum(raw[i] for i in active_ids if i < 40)
-            s2_sum = sum(raw[i] for i in active_ids if (40 <= i < 60) or (i in s2_extra))
-            s3_sum = sum(raw[i] for i in active_ids if (60 <= i < 68) or (i >= 75))
+            s1_sum = sum(raw[i] for i in active_ids if i in s1_set)
+            s2_sum = sum(raw[i] for i in active_ids if i in s2_set)
+            s3_sum = sum(raw[i] for i in active_ids if (i not in s1_set) and (i not in s2_set))
             if s1_sum > 0 and s2_sum > 0 and s3_sum > 0:
                 raw = {
                     i: raw[i] * (
                         (0.30 / s1_sum)
-                        if i < 40
-                        else ((0.35 / s2_sum) if ((40 <= i < 60) or (i in s2_extra)) else (0.35 / s3_sum))
+                        if i in s1_set
+                        else ((0.35 / s2_sum) if i in s2_set else (0.35 / s3_sum))
                     )
                     for i in active_ids
                 }
@@ -1511,7 +1517,7 @@ def train_ppo(
         if hasattr(mdl, "arch_variant"):
             from .lua_student import save_lua_student_checkpoint
 
-            save_lua_student_checkpoint(path, mdl, metadata=metadata)
+            save_lua_student_checkpoint(path, mdl, metadata=metadata, training_state=training_state)
         else:
             save_checkpoint(path, mdl, metadata=metadata, training_state=training_state)
 
@@ -1526,7 +1532,16 @@ def train_ppo(
             for p in ref_model.parameters():
                 p.requires_grad_(False)
     elif resume_ckpt is not None:
-        model, _, ts = load_checkpoint_with_training_state(resume_ckpt, device=device, require_full=True)
+        raw_peek = torch.load(Path(resume_ckpt), map_location="cpu", weights_only=True)
+        if raw_peek.get("kind") == "combat_lua_student":
+            from .lua_student import load_lua_student_checkpoint_with_training_state
+
+            model, _, ts = load_lua_student_checkpoint_with_training_state(
+                resume_ckpt, device=device, require_full=True
+            )
+        else:
+            model, _, ts = load_checkpoint_with_training_state(resume_ckpt, device=device, require_full=True)
+        del raw_peek
         assert ts is not None
         start_update = int(ts.get("update", 0))
         global_steps = int(ts.get("global_steps", 0))

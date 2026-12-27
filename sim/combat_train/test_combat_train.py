@@ -36,6 +36,9 @@ import torch
 from sim.combat_train import (
     ANIM_BURROW_OR_TELEPORT,
     ANIM_HIT_FLINCH,
+    ANIM_IDLE,
+    ANIM_MOVE,
+    ANIM_OTHER,
     ANIM_RECOVERY,
     ANIM_SHELL_HIDE,
     ANIM_WINDUP,
@@ -105,6 +108,7 @@ from sim.combat_train.dataset import (
     CombatFrameObsTracker,
     compute_rays_16,
     count_heal_items,
+    detect_species_id,
     is_panflute_susceptible,
     map_unified_anim,
 )
@@ -131,6 +135,7 @@ from sim.combat_train.model import (
     make_adam_fast,
     make_autocast,
     masked_logits,
+    resize_species_embedding_state_dict,
     save_checkpoint,
 )
 from sim.combat_train.ppo import (
@@ -524,6 +529,78 @@ class TestCombatModel(unittest.TestCase):
             )
         self.assertLess(float((lp_g - lp_e[0]).abs().max().item()), 1e-3)
 
+    def test_species_emb_warmstart_resize_40_to_42(self) -> None:
+        torch.manual_seed(77)
+        m40 = CombatActorCritic(d_model=64, hidden_dim=128, num_attn_layers=1, num_species=40).eval()
+        obs39 = _make_synthetic_obs(batch_size=2, seed=41)
+        # Keep mob species strictly in 0..39 for bit-exact preservation check
+        for b in range(2):
+            for k in range(6):
+                off = MOB_OFFSET + k * MOB_FEAT_DIM
+                obs39[b, off + 1] = float((k * 5 + b) % 40)
+        with torch.no_grad():
+            m_ref, v_ref, val_ref, h_ref = m40.forward_step(obs39)
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt40 = Path(td) / "actor_40sp.pt"
+            save_checkpoint(
+                ckpt40,
+                m40,
+                metadata={"rev": 11},
+                obs_schema_hash=EXPECTED_OBS_SCHEMA_HASH ^ 0x1111,
+                engine_fingerprint=EXPECTED_ENGINE_FINGERPRINT ^ 0x2222,
+            )
+            # Strict default load must reject schema/species mismatch
+            with self.assertRaises(RuntimeError):
+                load_checkpoint(ckpt40, target_num_species=42)
+            with self.assertRaises(RuntimeError):
+                load_checkpoint(
+                    ckpt40,
+                    allow_obs_schema_mismatch=True,
+                    allow_engine_fingerprint_mismatch=True,
+                    allow_species_resize=False,
+                    target_num_species=42,
+                )
+            # Opt-in 40 -> 42 warm-start copies 0..39 verbatim and initializes 40..41 from mean(tallbird=5, beefalo=6)
+            m42, meta = load_checkpoint(
+                ckpt40,
+                allow_obs_schema_mismatch=True,
+                allow_engine_fingerprint_mismatch=True,
+                allow_species_resize=True,
+                target_num_species=42,
+            )
+            self.assertEqual(m42.num_species, 42)
+            self.assertEqual(tuple(m42.species_emb.weight.shape), (42, m40.species_emb_dim))
+            self.assertEqual(meta.get("resized_species_emb"), (40, 42))
+            self.assertTrue(torch.equal(m42.species_emb.weight[:40], m40.species_emb.weight))
+            expected_prior = 0.5 * (m40.species_emb.weight[5] + m40.species_emb.weight[6])
+            self.assertTrue(torch.allclose(m42.species_emb.weight[40], expected_prior, atol=1e-6))
+            self.assertTrue(torch.allclose(m42.species_emb.weight[41], expected_prior, atol=1e-6))
+
+            # Bit-identical inference on all existing species 0..39
+            m42.eval()
+            with torch.no_grad():
+                m_new, v_new, val_new, h_new = m42.forward_step(obs39)
+            self.assertLess(float((m_ref - m_new).abs().max()), 1e-6)
+            self.assertLess(float((v_ref - v_new).abs().max()), 1e-6)
+            self.assertLess(float((val_ref - val_new).abs().max()), 1e-6)
+            self.assertLess(float((h_ref - h_new).abs().max()), 1e-6)
+
+            # Forward + backward work cleanly with species 40 & 41
+            obs42 = obs39.clone()
+            obs42[0, MOB_OFFSET + 1] = 40.0
+            obs42[1, MOB_OFFSET + 1] = 41.0
+            m42.train()
+            ml, vl, v, _ = m42.forward_step(obs42)
+            (ml.sum() + vl.sum() + v.sum()).backward()
+            self.assertTrue(torch.isfinite(m42.species_emb.weight.grad).all())
+            self.assertGreater(float(m42.species_emb.weight.grad[40].abs().sum()), 0.0)
+            self.assertGreater(float(m42.species_emb.weight.grad[41].abs().sum()), 0.0)
+
+            # Shrinking 42 -> 40 must always fail fast
+            with self.assertRaises(ValueError):
+                resize_species_embedding_state_dict(m42.state_dict(), 40)
+
 
 class TestCombatFrameObsTracker(unittest.TestCase):
     def _base_frame(self, **overrides) -> dict[str, Any]:
@@ -686,6 +763,61 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         self.assertEqual(int(tracker.extract_frame(fr_arm).verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 0)
         fr_arm["p"]["inv"]["items"] = [{"prefab": "footballhat", "count": 1, "pct": 0.50}]
         self.assertEqual(int(tracker.extract_frame(fr_arm).verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 1)
+
+    def test_lightninggoat_normal_and_charged_species_anims_and_panflute(self) -> None:
+        self.assertEqual(NUM_SPECIES, 42)
+        self.assertEqual(SPECIES_NAME_TO_ID["lightninggoat"], 40)
+        self.assertEqual(SPECIES_NAME_TO_ID["lightninggoat_charged"], 41)
+        self.assertEqual(detect_species_id("lightninggoat", {}), 40)
+        self.assertEqual(detect_species_id("lightninggoat", {"tags": ["charged"]}), 41)
+        self.assertEqual(detect_species_id("lightninggoat", {"build": "lightning_goat_shocked_build"}), 41)
+        self.assertEqual(detect_species_id("lightninggoat", {"electricdamageimmune": True}), 41)
+        self.assertEqual(detect_species_id("lightninggoat", {"variant": True}), 41)
+        self.assertTrue(is_panflute_susceptible(40))
+        self.assertTrue(is_panflute_susceptible(41))
+
+        # Volt Goat Build 768999 anim mappings (#397)
+        self.assertEqual(map_unified_anim("walk", 40), ANIM_MOVE)
+        self.assertEqual(map_unified_anim("bleet", 40), ANIM_IDLE)
+        self.assertEqual(map_unified_anim("taunt_pre", 41), ANIM_RECOVERY)
+        self.assertEqual(map_unified_anim("taunt_pst", 41), ANIM_RECOVERY)
+        self.assertEqual(map_unified_anim("trans", 41), ANIM_RECOVERY)
+        self.assertEqual(map_unified_anim("shock", 41), ANIM_HIT_FLINCH)
+        self.assertEqual(map_unified_anim("shock_pst", 41), ANIM_HIT_FLINCH)
+        self.assertEqual(map_unified_anim("death_2", 40), ANIM_OTHER)
+
+        tracker = CombatFrameObsTracker()
+        fr = self._base_frame(sim_t=10.0)
+        fr["mobs"] = [
+            {
+                "id": "g1",
+                "prefab": "lightninggoat",
+                "x": 5.0,
+                "z": 0.0,
+                "anim": "walk",
+                "tags": ["charged"],
+            },
+            {
+                "id": "g2",
+                "prefab": "lightninggoat",
+                "x": 8.0,
+                "z": 0.0,
+                "anim": "bleet",
+            },
+        ]
+        res = tracker.extract_frame(fr)
+        # Charged goat sorts before normal goat because hostile=True & variant=True
+        self.assertEqual(res.slot_guids[0], "g1")
+        self.assertEqual(res.slot_species[0], 41)
+        self.assertEqual(float(res.obs[MOB_OFFSET + 13]), 1.0, "charged goat must set hostile=1")
+        self.assertEqual(float(res.obs[MOB_OFFSET + 30]), 1.0, "charged goat must set is_variant_special=1")
+        self.assertEqual(float(res.obs[MOB_OFFSET + 16 + ANIM_MOVE]), 1.0, "walk must map to ANIM_MOVE")
+        self.assertEqual(res.slot_guids[1], "g2")
+        self.assertEqual(res.slot_species[1], 40)
+        self.assertEqual(float(res.obs[MOB_OFFSET + MOB_FEAT_DIM + 13]), 0.0, "normal goat hostile=0")
+        self.assertEqual(float(res.obs[MOB_OFFSET + MOB_FEAT_DIM + 16 + ANIM_IDLE]), 1.0)
+        # Pan Flute legal against goats (sleep_res = 4)
+        self.assertEqual(int(res.verb_mask[V_PLAY_PANFLUTE]), 1)
 
         # #271 P1-5 & P1-6 regressions:
         # 5) Explicit `wanted=False` / `urgent=False` are authoritative (lightbulb/blue_cap never promoted!)
@@ -1399,16 +1531,18 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
 
         sched = CurriculumScheduler(mode="auto")
         self.assertEqual(sched.current_stage, 1)
-        self.assertEqual(len(sched.scenario_weights), 39)
+        self.assertEqual(len(sched.scenario_weights), 41)  # 0..39 excl 24 + 76, 77
         self.assertNotIn("24", sched.scenario_weights)
         self.assertNotIn(24, TIER_SCENARIO_IDS["singles"])
+        self.assertIn(76, TIER_SCENARIO_IDS["singles"])
+        self.assertIn(77, TIER_SCENARIO_IDS["singles"])
 
         changed, st = sched.update_from_val_report(
             {"tiers": {"singles": {"win_rate": 0.94, "avg_hits_taken": 0.8}}, "buried_verbs": []}
         )
         self.assertTrue(changed)
         self.assertEqual(st, 2)
-        self.assertEqual(len(sched.scenario_weights), 66)  # 0..59 + 68..74 excl 24
+        self.assertEqual(len(sched.scenario_weights), 72)  # 0..59 + 68..74 + 76..81 excl 24
 
         changed2, st2 = sched.update_from_val_report(
             {
@@ -1421,7 +1555,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         )
         self.assertTrue(changed2)
         self.assertEqual(st2, 3)
-        self.assertEqual(len(sched.scenario_weights), SCENARIO_COUNT - 1)  # 75 active scenarios
+        self.assertEqual(len(sched.scenario_weights), SCENARIO_COUNT - 1)  # 81 active scenarios
 
         # Verify #219 P1-3: --resume preserves exact frozen KL ref_state_dict across restarts!
         with tempfile.TemporaryDirectory() as td:
@@ -1584,7 +1718,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         )
         self.assertEqual(rep6["obs_schema_hash"], f"0x{EXPECTED_OBS_SCHEMA_HASH:016x}")
         self.assertEqual(rep6["engine_fingerprint"], f"0x{EXPECTED_ENGINE_FINGERPRINT:016x}")
-        self.assertEqual(rep6["tiers"]["singles"]["n"], 39)
+        self.assertEqual(rep6["tiers"]["singles"]["n"], len(TIER_SCENARIO_IDS["singles"]))
 
     def test_kickstart_bc_train_only_collection_and_bptt_training(self) -> None:
         from sim.combat_train import TRAIN_SEED_MIN, VAL_SEED_MIN
