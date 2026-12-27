@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.5"
+local adapter_version = "0.22.6"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -2504,16 +2504,25 @@ local combat_api = {
     end,
     paused = function()
         local current = screen()
-        local controller = G.ThePlayer.components.playercontroller
-        return current and current.name ~= "HUD" or not controller:IsEnabled()
+        local player = G.ThePlayer
+        local controller = player and player.components and player.components.playercontroller
+        return (current and current.name ~= "HUD") or (controller and controller.IsEnabled and not controller:IsEnabled()) or false
     end,
     extend = function(seconds)
         local player = G.ThePlayer
-        local x, _, z = player.Transform:GetWorldPosition()
-        if needs_work_light(world_state()) and not held_combat_light() and not stationary_light_at(x,z) then prepare_emergency_light(true) end
+        if player and player.Transform then
+            local x, _, z = player.Transform:GetWorldPosition()
+            if needs_work_light(world_state()) and not held_combat_light() and not stationary_light_at(x,z) then prepare_emergency_light(true) end
+        end
         -- Encounter resumption accounts for its whole suspended interval. Do
         -- not count a map pause twice against the interrupted job's deadline.
         if combat.encounter then return end
+        if combat_rl.active then
+            if combat_rl.started_at then combat_rl.started_at = combat_rl.started_at + seconds end
+            if combat_rl.last_ok_at then combat_rl.last_ok_at = combat_rl.last_ok_at + seconds end
+            if active and active.deadline then active.deadline = active.deadline + seconds end
+            return
+        end
         if resume_after_combat then
             resume_after_combat.deadline = resume_after_combat.deadline + seconds
             return
@@ -3230,7 +3239,17 @@ local combat_api = {
     cancel = function(reason,status,e)
         resume_after_combat = nil
         emergency_light = nil
-        if active then finish(active.id,status,e and combat_result(e,status == "cancelled" and "cancelled" or "fault") or nil,reason) end
+        local crl_was_active = combat_rl.active == true
+        local crl_job_id = combat_rl.job_id
+        combat_rl.ambush_armed = false
+        if crl_was_active and combat_rl.stop then
+            pcall(combat_rl.stop, reason or "cancelled")
+        end
+        if active then
+            local res_payload = e and combat_result(e, status == "cancelled" and "cancelled" or "fault")
+                or (crl_was_active and crl_job_id == active.id and combat_rl.last_receipt or nil)
+            finish(active.id, status, res_payload, reason)
+        end
     end,
     complete = function(e,outcome,released)
         if outcome=="passage" or e.passage_only and not e.job then last_passage_at=now() end
@@ -3346,9 +3365,9 @@ local function install_manual_takeover()
         if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then
-                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
-                    if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual gameplay input took control") end
                     if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual gameplay input took control") end
+                    if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual gameplay input took control") end
+                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
                     break
                 end
             end
@@ -3358,9 +3377,9 @@ local function install_manual_takeover()
     input.OnMouseButton = function(this,button,down,...)
         if down and not inspecting_map() and not (button == G.MOUSEBUTTON_LEFT and over_map_button()) and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
             and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
-            if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
-            if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual mouse input took control") end
             if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual mouse input took control") end
+            if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual mouse input took control") end
+            if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
         end
         return on_mouse(this,button,down,...)
     end
@@ -3368,9 +3387,9 @@ local function install_manual_takeover()
         if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             for _,name in ipairs({"KEY_1","KEY_2","KEY_3","KEY_4","KEY_5","KEY_6","KEY_7","KEY_8","KEY_9","KEY_0"}) do
                 if G[name] and key == G[name] then
-                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
-                    if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual inventory input took control") end
                     if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual inventory input took control") end
+                    if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual inventory input took control") end
+                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
                     break
                 end
             end
@@ -7812,28 +7831,38 @@ do
                     if d2 <= 1296 then any_hostile = true; break end -- 0.22.5: 36u cap so kiting Bishops/Knights/Rooks to 28-34u never disengages early
                 end
             end
-            -- Also check live entities in 32..36u beyond build_combat_frame's 32u non-goal scan radius.
+            -- Also check live entities in 32..36u beyond build_combat_frame's 32u non-goal scan radius,
+            -- mirroring build_combat_frame's exact structure / mob_policy / harmless sanity-shadow exclusions.
             if not any_hostile and player and player:IsValid() and G.TheSim and G.TheSim.FindEntities then
                 for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 36)) do
                     if ent and ent:IsValid() and ent ~= player and ent.Transform
                         and ent.prefab ~= "minotaur" and not ent:HasTag("player") and not ent:HasTag("FX")
                         and not ent:HasTag("INLIMBO") and not ent:HasTag("isdead")
+                        and not ent:HasTag("structure") and not ent:HasTag("hive") and not ent:HasTag("wall")
+                        and not ent:HasTag("noattack") and not ent:HasTag("invisible")
                         and not (ent.prefab == "monkey" and not ent:HasTag("nightmare")) then
                         local mc = ent.replica and ent.replica.combat
                         if mc then
                             local ex, _, ez = ent.Transform:GetWorldPosition()
                             local d2 = (ex - px)^2 + (ez - pz)^2
                             if d2 <= 1296 then
-                                local targeting_now = (mc.GetTarget and mc:GetTarget() == player) == true
                                 local stance = crl_mob_stance(tostring(ent.GUID), ent.prefab)
-                                local hostile_now = stance == "hostile" or ent:HasTag("hostile") == true
-                                    or ent:HasTag("werepig") == true
-                                    or (ent.prefab == "pigman" and ent:HasTag("monster") == true)
-                                    or (ent.prefab == "monkey" and ent:HasTag("nightmare") == true)
-                                    or combat_aggressive_prefabs[ent.prefab] == true
-                                if (hostile_now or targeting_now) and (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true) then
-                                    any_hostile = true
-                                    break
+                                if stance ~= "ignore" and stance ~= "safe" then
+                                    local targeting_now = (mc.GetTarget and mc:GetTarget() == player) == true
+                                    local hostile_now = ent:HasTag("hostile") == true
+                                    if hostile_now and is_sanity_shadow(ent.prefab) and ent.HostileToPlayerTest then
+                                        hostile_now = ent:HostileToPlayerTest(player) == true
+                                    end
+                                    if stance == "hostile" or ent:HasTag("werepig") == true
+                                        or (ent.prefab == "pigman" and ent:HasTag("monster") == true)
+                                        or (ent.prefab == "monkey" and ent:HasTag("nightmare") == true)
+                                        or combat_aggressive_prefabs[ent.prefab] == true then
+                                        hostile_now = true
+                                    end
+                                    if (hostile_now or targeting_now) and (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true) then
+                                        any_hostile = true
+                                        break
+                                    end
                                 end
                             end
                         end
@@ -8612,7 +8641,13 @@ do
             if lc == "ghost" then
                 crl_finish_encounter("death", "player_died")
             else
-                combat_rl.last_move, combat_rl.pursuing, combat_rl.pending_toss = 0, false, nil
+                crl_finish_encounter("cancelled", "left_world")
+            end
+            return
+        end
+        if (combat and combat.paused) or (combat_api and combat_api.paused and combat_api.paused()) then
+            if combat_rl.last_move ~= 0 or combat_rl.pursuing then
+                crl_release_movement(false)
             end
             return
         end
@@ -9031,7 +9066,21 @@ do
         if combat_rl.task then combat_rl.task:Cancel(); combat_rl.task = nil end
         local was_active = combat_rl.active
         if was_active and not keep_receipt and reason ~= "disconnected" then
-            combat_rl.last_receipt = crl_build_receipt("cancelled", reason or "stopped")
+            local ok_r, rec = pcall(crl_build_receipt, "cancelled", reason or "stopped")
+            if ok_r and type(rec) == "table" then
+                combat_rl.last_receipt = rec
+            else
+                combat_rl.receipt_seq = (combat_rl.receipt_seq or 0) + 1
+                combat_rl.last_receipt = {
+                    receipt_seq = combat_rl.receipt_seq,
+                    activation_id = combat_rl.activation_id,
+                    mode = combat_rl.mode,
+                    outcome = "cancelled",
+                    end_reason = reason or "stopped",
+                    handoff_reason = reason or "stopped",
+                    backend = combat_rl.backend,
+                }
+            end
         end
         combat_rl.gen = (combat_rl.gen or 0) + 1
         combat_rl.active = false
@@ -9378,6 +9427,10 @@ local function exchange()
                 combat.release_requested = true
                 combat.bridge_id = ctrl_msg.bridge_id
                 sync_combat_loop()
+            elseif combat.orphaned then
+                -- Keep orphaned combat_rl isolated until it finishes; new bridge cannot adopt mid-encounter.
+            elseif ctrl_msg.intent == "run" and combat.owner_id and ctrl_msg.owner_id ~= combat.owner_id then
+                -- Preserve active combat_rl owner; a second owner cannot hijack mid-encounter.
             elseif ctrl_msg.intent == "disengage" then
                 if ctrl_msg.bridge_id and not combat.bridge_id then combat.bridge_id = ctrl_msg.bridge_id end
                 combat.release_requested = true

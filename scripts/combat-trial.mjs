@@ -31,10 +31,20 @@ function installedLuaWeightsPath() {
   }
 }
 
-export async function buildIdentity() {
-  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
+export async function buildIdentity({ combatLuaPath = join(projectRoot, 'mod/scripts/dst_mcp/combat.lua') } = {}) {
+  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const entries = files.map(file => [file, join(projectRoot, file)]);
+  let hasLegacyCombat = false;
+  if (combatLuaPath) {
+    try {
+      const info = await stat(combatLuaPath);
+      if (info.isFile()) {
+        entries.push(['mod/scripts/dst_mcp/combat.lua', combatLuaPath]);
+        hasLegacyCombat = true;
+      }
+    } catch {}
+  }
   const optionalWeights = 'mod/scripts/dst_mcp/combat_lua_weights.lua';
   let addedWeights = false;
   try {
@@ -54,6 +64,7 @@ export async function buildIdentity() {
     }
   }
   const hashes = Object.fromEntries(await Promise.all(entries.map(async ([label, absPath]) => [label, createHash('sha256').update(await readFile(absPath)).digest('hex')])));
+  if (!hasLegacyCombat) hashes['mod/scripts/dst_mcp/combat.lua'] = null;
   return { sha256: createHash('sha256').update(JSON.stringify(hashes)).digest('hex'), files: hashes };
 }
 

@@ -83,7 +83,7 @@ local function evade_falling_debris(ctrl, api, px, pz, t)
 end
 
 local function update_non_combat(ctrl, api, opts)
-    if not ctrl.owner_id and not ctrl.armed and not ctrl.encounter then return false end
+    if not ctrl.owner_id and not ctrl.armed and not ctrl.encounter and not (api.rl_active and api.rl_active() == true) then return false end
     if api.lifecycle() ~= "in_game" then
         ctrl:cancel("Player left the active world", "failed")
         return true
