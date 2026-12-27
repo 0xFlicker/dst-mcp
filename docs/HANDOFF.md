@@ -1,5 +1,64 @@
 # Fresh-context handoff: DST MCP
 
+## Adapter `0.23.0` (`91c6b52`): Legacy `combat.lua` Permanently Retired + Pure-Lua 5.1.4 `15 Hz` Combat, `MobileUNet-64` MapUNet (`3db75cb`) & Proper-Kit Ancient Guardian (`28c56ee`) Complete (December 27, 2026)
+
+**Completed all three native-Lua 5.1.4 `int8 RK` neural tracks and permanently retired legacy `mod/scripts/dst_mcp/combat.lua` (`6,074` lines deleted; `-13,652` total legacy lines removed in `91c6b52`) with `combat_backend = "lua"` (`15 Hz`, `0 ms` HTTP IPC, `0.000000 KB/step` GC, Lag Compensation OFF) verified end-to-end across `63 / 63` real Windows Steam DST Build `768999` live fights (`0` deaths, `0` mod/Lua errors, including `3 / 3` post-cutover live wins with `combat.lua` deleted from both repo and Steam `mods/dst_mcp`).**
+
+### Exact Verified State (`main`, local-only ahead of `origin/main` — NOT Pushed)
+
+- **Key Commits (`1947024..HEAD`):**
+  - `8096cb5` / `416df49`: Native `CombatLuaStudent` `fake_int8` QAT inside FastStack `train_ppo` + fused `HardGRUCellQ.forward_sequence`.
+  - `a89479c`: **Adapter `0.22.3`** — real-DST `strict.lua` safe `G.rawget` + `pcall` global lookup in `crl_ensure_lua_engine` + `modimport`-first loading.
+  - `843e732`: Promoted **`self_attn_gru`** (`d64`, `1L` 4-head Full Active-Entity Self-Attention `FFN=128`, dense `GRU-192`, `271,135` actor params, `293.0 KB` zipped weights, `0.000000 KB/step` GC, `100/100` DST 5.1.4 argmax parity).
+  - `c2a4bc6`: **Adapter `0.22.4`** — fixed live OOD ambient `LOOT_SUPPLY` clutter leak (`mod/modmain.lua`) + mapped `SGtallbird` `"idle_blink"`/`"hungry"` -> `ANIM_IDLE (0)` in 3-way parity.
+  - `3c7d602` -> `efebf3b` -> `b2ceaf8`: **Adapters `0.22.5` -> `0.22.6`** — extracted `mod/scripts/dst_mcp/control.lua` (266 lines: session/autonomy ownership, manual takeover, UI pause/disconnect disarm, `observation.local_control`, `floor_escape` cave-in sidestep), fixed `clear_hostiles` `36u / 1.5s` scan with sanity-shadow/structure/stance exclusions, fixed UI pause/cancel/owner-hijack guards, and added multi-mob pair/gauntlet fixtures to `explicitTargetScenarios`.
+  - `3db75cb`: **Track 2 — MapUNet Pure-Lua 5.1.4 Distillation (`MobileUNet-64`)** — `map_model/{mobile_unet.py,export_lua.py,eval_travel.py,tests/test_mobile_unet.py}` (`103.7k` surface / `103.4k` caves params = `94×` smaller than 9.76M teacher, `248.67 KB` combined zipped both shards, `22.0 MB` RAM, `1.69–1.73 ms/frame` coroutine-sliced in DST 5.1.4).
+  - `28c56ee`: **Track 3 — Ancient Guardian `dst-ag-sim` `rev 13` (Proper Kit + `15 Hz` + `idle -> taunt` wake-up) + Pure-Lua `int8 RK` `AGLuaStudent`** (`e128_h192_r48`, `120,803` params, `136.9 KB` zipped, `1.32–1.44 ms/step`, `0.000000 KB/step` GC, `100/100` DST 5.1.4 parity).
+  - `91c6b52`: **Track 1 — Adapter `0.23.0` Permanent `combat.lua` Cutover** — promoted `lua_attn_15hz_r4/u382` weights to `mod/scripts/dst_mcp/combat_lua_weights.lua`, `git rm mod/scripts/dst_mcp/combat.lua` (`6,074` lines) + obsolete legacy tests (`-13,652` lines total), made `combat_backend="lua"` (`15 Hz`) the default across mod/bridge/survival/tasks/trials, preserved `control.lua`, `:8767` AG specialist, and `"rl"` CUDA override, and verified Steam `mods/dst_mcp` with `combat.lua` deleted.
+- **Installed Adapter `0.23.0` SHA-256 Locks (Repo == Installed Steam `mods/dst_mcp`, `combat.lua` Absent, Lag Compensation OFF):**
+  - `mod/modmain.lua`: `81dbcd05872e0b4e1d9e65eff5501a8586aae3964dcedfa80bbdc2c3d13561c8`
+  - `mod/scripts/dst_mcp/control.lua`: `42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425`
+  - `mod/scripts/dst_mcp/combat_lua_runtime.lua`: `d2f0d37d898ff4efc495c0d026442d26480b19fab7512d5ab8503c9e953fc6bb`
+  - `mod/scripts/dst_mcp/combat_lua_weights.lua`: `83660cf3dea2ababbe71be281fa9ddba79f8690e330d2db1646655b1653dcdc0` (`weights_sha256 = b89b0857f3a5390b18c7298c54ca591eaf31decb7fd626111cdd39e597bc0c8e`)
+- **Automated Verification (`91c6b52`):**
+  - Node + installed-game Lua (`node --test`): **705 PASS / 0 FAIL / 2 SKIP** (expected Darwin symlink skips).
+  - Rust `sim/dst-combat-sim` (`rev 11`, `obs=0xe083e85c872fc41c`, `fp=0x6cb3fee76282b657`): **24/24 PASS**.
+  - Python `sim/combat_train` + `test_lua_student`: **37/37 PASS**.
+  - Python `map_model` + `test_mobile_unet`: **17/17 PASS**.
+  - Rust `sim/dst-ag-sim` (`rev 13`, `obs=0x14506574103c945d`, `fp=0x46a13b7a2321dd7d`): **27/27 PASS**; Python `sim/train`: **48/48 PASS**.
+  - Clean shutdown: `0` active Colab assignments (`2,475.36` CUs remaining, `~24.5` CUs spent across entire 3-track campaign), `0` Python / DST / OBS processes running, isolated server restored & stopped cleanly.
+
+### Track 1 — Promoted `combat_v2` Pure-Lua `15 Hz` Champion (`lua_attn_15hz_r4/u382`, `self_attn_gru`, `271k` params)
+
+- **One-Shot Locked `test.bin` Generalization (`n=1,511`, `sr=16`, `15 Hz / 100±25 ms` live-calibrated RTT, `fake_int8=True`, `det=True`, `action_ok=100.00%`, `takeover=0.00%`, `test.bin` SHA-256 `971a96df39c5...`):**
+  - **Overall:** **`75.98%` (`3.97h`) vs Val `76.51%` (`3.87h`) = `-0.53 pp` gap** (`0` illegal, `10.52%` death, `13.50%` TO).
+  - **Locked Test Tiers:** **`singles 94.4% (1.96h, +0.64pp)`**, **`groups 87.9% (4.38h, +0.97pp)`** (`s2_clockwork_pair_bishop_knight 88.9%`), **`ruins 82.4% (7.70h)`**, `waves 65.6% (6.47h)`, `escape 43.6% (0.0% death, +0.64pp)`, `herds 24.4% (+0.00pp)`.
+  - **Locked Test `combat_v2` Craft/Loot Scenarios:** `s2_low_dur_weapon_swap_craft 100% (9/9 @ 2.00h)`, `s2_cane_kite_duel 100% (9/9 @ 2.00h)`, `s2_low_armor_craft_duel 100% (9/9)`, `s2_beefalo_meat_hunt_loot 100%`, `s2_wanted_loot_clear 100%`, `s2_gear_recovery_frog_slurper 100% (22/22 @ 1.77h, DETACH_HEAD 8/8 = 100%)`.
+- **Real Windows Steam DST Controlled Live Verification (`63 / 63` Cumulative `15 Hz` Pure-Lua Fights = `0` Deaths, `0` Mod/Lua Errors, Lag Comp OFF, Zero `:8769` HTTP Server):**
+  - **Live Hardware Telemetry (`25`-fight Gate 2 audit, `26,519` steps / `53,043` ticks, simultaneous OBS recording):** Exact **`14.9986 Hz`** cadence (`2.0002` ticks/step), **`p50 = 5.49 ms`**, **`p95 = 9.52 ms`**, **`max = 20.26 ms`** (`0` spikes `>25 ms`), **`>100 ms` frame hitches `0 / 53,043 (0.0000%)`**, **`0`** OOD supply clutter leaks, large-sample (`n=453`) localhost Lag-Comp-OFF closed-loop RPC RTT `p50=86.0 ms` (`mean=80.9±19.5 ms`, `p95=104.6 ms`).
+  - **Gate 2 Full 17-Scenario (`25`-fight) OBS Matrix (`r4/u382`, Adapter `0.22.6`, 17 local OBS clips):** **`25/25` survival**, **`21/25` cleared**, **`7` `low_damage_win` including genuine `0`-hit live clears on `tallbird` (`30` swings), `worm_wave` (`3/3` worms, `100` swings, `100%` armor!), `low_armor_craft` (crafted `armorwood`, `rope`, `footballhat` + `30` swings), `long_wave_gauntlet #2` (`5/5` + crafted `spear` & `footballhat`), `spider`, `evade_ruins #2` (`5.8s`)**, plus **`2/2` `clockwork_pair`**, **`2/2` `knight` (`0°` & `270° -z`)**, **`2/2` `beefalo`**, **`2/2` `evade_ruins`**, **`1/1` `shadow_pair`**, **`1/1` `hound_wave` (`4/4`)**, **`1/1` `spider_warrior` (`3/3`)**, **`1/1` `frankenpig_house`**, **`1/1` `low_dur_weapon`**, and **`1/1` `beefalo_meat_hunt` (`4/4` meat)**.
+  - **Post-Cutover Live Steam Proof (Adapter `0.23.0` `91c6b52`, `combat.lua` DELETED, default backend with NO `--backend` flag):** **`3 / 3` victories (`4/4` kills, `4/4` meat, `0` deaths, `0` `client_log.txt` errors)** — `tallbird` (`4h`, `110 HP`, `p50=5.51 ms`), **`clockwork_pair` `low_damage_win` (`2/2` kills, `2` hits [`0` bishop hits], `134 HP`, `p50=5.23 ms`)**, `beefalo_meat_hunt` (`1/1` kill + `4/4` meat, `110 HP`, `p50=3.66 ms`).
+- **Honest Remaining `combat_v2` Gaps (Queued for Post-Cutover `r5` Expansion Pass):**
+  - `s2_beefalo_pair` (`r4/u382` `0/2` live, passive post-split / `targets_lost`; `r3/u191` proved `2/2` live split possible; operator also noted synced dual-beefalo baiting avoids losing #2 off-screen).
+  - `bishop` `±z` `d=12..16u` `4/32` 4-dir standoff edge case (`bishop 90°` live `targets_lost`), `hound_wave` `houndfire` step-out polish, and sim-only `s1_ruinsnightmare` / `s2_clockwork_trio_2axe` / `s3_ruins_cms` / `REFUEL_LANTERN`.
+  - **Operator-requested post-cutover parity & kiting expansion bundle:** (1) underground Depth Worm `MakeCharacterPhysics(1000, 0.5)` body-blocking in `sim/dst-combat-sim/src/lib.rs`, (2) 2-hit Tallbird kiting in `baseline.rs` (`15 Hz`), (3) Frankenpig/Werepig tangential shoulder-sidestep around the `3 -> 8 u/s` `180°` lunge cone in `baseline.rs`, (4) Volt Goats (`lightninggoat` + charged) + nighttime kiting (`species_emb` warm-start `40 -> 42`).
+
+### Track 2 — MapUNet Pure-Lua 5.1.4 Distillation (`MobileUNet-64`, `3db75cb`)
+
+- **Distilled on Mac 36G M5 Max from 9.76M Overworld/Caves teachers (`.local/map_model/{surface,caves}_mobile_unet.{pt,lua}`):**
+  - `surface` (`43` targets): `103,699` folded params (`94×` smaller), `124.4 KB` zip, `21.97 MB` RAM, `1.73 ms` med / `2.14 ms` p95 per coroutine-sliced frame, `26/26` POI argmax parity (`2.86e-6` max err).
+  - `caves` (`38` targets): `103,430` folded params, `124.2 KB` zip, `21.96 MB` RAM, `1.69 ms` med / `2.14 ms` p95 per frame, **`0.145` fog mIoU (beats 9.76M teacher's `0.142`!)**, `20/20` POI argmax parity (`3.34e-6` max err). Combined 2-shard zip = **`248.67 KB`**, `0.0` sliced-vs-sync error.
+- **50-Map Held-Out Test Travel Benchmark (`map_model/eval_travel.py`, strict revealed-only):** `poi_pighouse` **`50/50` (beats teacher `49/50`)**, `poi_gold_rock` **`49/50`**, `poi_oasis` **`28/50` (`3.5×` base, `+61.6%` travel saved)**, `poi_pigking` **`28/50` (`4.0×` base, `+28.7%` saved)**, `poi_ancient_altar` **`27/50` (`93%` of teacher vs `0/50` base)**, `poi_glowberry` **`36/50` (`+72.9%`, exact teacher match)**, `poi_lightbulb` **`50/50` (`+92.3%`, exact match)**. Ready for client-mod Workshop integration next.
+
+### Track 3 — Ancient Guardian `rev 13` Proper Kit + Pure-Lua 5.1.4 `15 Hz` Student (`28c56ee`)
+
+- **`sim/dst-ag-sim` `rev 13` (`0x46a13b7a2321dd7d`, `OBS_SCHEMA_HASH` unchanged `0x14506574103c945d`, `27/27` Rust + `48/48` Python PASS):** Added backward-compatible Proper Kit (`fresh hambat` `100%` / `59.5` dmg + `10` Blue Caps, rand `6..14`), `15 Hz` (`ticks_per_step = 2`), and `rev 13` `idle -> taunt` spawn wake-up parity fix.
+- **Exported Pure-Lua `int8 RK` AG Policy (`.local/train/ag_lua_15hz/ag_lua_weights.lua`, `e128_h192_r48`, `120,803` params, `136.9 KB` zip, `sha256=18e1540e1c1e`):**
+  - Live DST Build `768999` Lua 5.1.4 VM: **`1.32–1.44 ms/step`**, **`0.000000 KB/step` GC**, `nups = 4`, **`100/100` exact argmax parity (`3.26e-6`)**.
+  - **Proper-Kit `15 Hz / 100±25 ms` Benchmarks (`det=True`, `takeover=0.00%`):** Val (`n=100`): **`60.0%` Win (`70%` ON / `50%` OFF), `64.0%` Kill (`76%` ON), `100.0%` P2, `9,115` Dmg, `0.00` Charlie**; **One-Shot Locked Test (`n=200`):** **`50.0%` Win (`46%` ON / `54%` OFF), `53.0%` Kill, `99.0%` P2, `8,900` Dmg, `0.01` Charlie (`12.5×` baseline, `6.25×` old `10 Hz` `r13` zero-shot)**. Ready to wire into `mod/modmain.lua` (`ag_backend="lua"`) for live proper-kit Ancient Guardian runs!
+
+---
+
 ## General DST RL Combat Module (`combat_v2`, `SIM_SEMANTICS_REV = 11`, Adapter `0.22.2`) — Native-Lua `15 Hz` Pivot, FastStack 3.2× PPO & `v2_rl_15hz` Milestone Handoff (December 26, 2026)
 
 **Upgraded the general combat module to `combat_v2` (`OBS_DIM = 948`, `MOVE_ACTIONS = 17`, `VERB_ACTIONS = 44`, `SCENARIO_COUNT = 76` / `75` active excluding `sid 24 = s1_monkey_normal`), built and verified the `~2.05 ms` pure-Lua 5.1.4 `int8 RK` in-game inference runtime (`combat_backend = "lua"`, `15 Hz` = `1.85*FRAMES`, `0 ms` HTTP IPC, `0.0000 KB`/step GC), accelerated RTX 3070 PPO `3.0–3.2×` (`10.5–11.4k SPS`, `88.4%` of tensor-core floor), added `15 Hz` (`ticks_per_step = 2`) native-Lua latency simulation (`55±30 ms` train / `50±20 ms` eval RTT), and completed the first full `25M`-step `15 Hz` `combat_v2` teacher run (`v2_rl_15hz/best.pt`: `80.48%` Balanced Val across `n=1,511`, `96.8%` Singles @ `1.23` avg hits, `90.1%` Waves, `32/32` Standoff PASS, `18/19` active utility verbs). `test.bin` remains locked for `combat_v2`, `mod/scripts/dst_mcp/combat.lua` remains 100% untouched (`SHA-256 = 53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55`), and live Steam `combat_v2` / pure-Lua trials are queued next after restart.**

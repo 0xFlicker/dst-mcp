@@ -1,9 +1,9 @@
 {
-  "mode": "paused_for_restart_combat_v2_15hz",
+  "mode": "combat_lua_retired_v0_23_0",
   "loop": "general_combat_rl_sim_to_real",
   "platform": "Windows Steam 768999",
-  "adapter": "0.22.2",
-  "target": "general 40-species DST RL combat policy (combat_v2, 15 Hz native-Lua int8 RK student) matching or beating legacy combat.lua with Lag Compensation OFF before retiring combat.lua",
+  "adapter": "0.23.0",
+  "target": "general 40-species DST RL combat policy (combat_v2, 15 Hz native-Lua int8 RK self_attn_gru) replacing legacy combat.lua + pure-Lua MapUNet-64 + pure-Lua 15 Hz Proper-Kit Ancient Guardian",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
   "locked_test": [],
@@ -48,7 +48,12 @@
     "0.20.5_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
     "0.22.2_modmain": "0916a76813f58bdbd69ca123a4a31618205d29a4e5fd930f8da9673d39e7c7db",
     "0.22.2_combat_lua_runtime": "0dd609b151876a4529afdbbfc54904ab0788e78afbb806a6ff5035ad3a4a8a63",
-    "0.22.2_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55"
+    "0.22.2_combat": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
+    "0.23.0_modmain": "81dbcd05872e0b4e1d9e65eff5501a8586aae3964dcedfa80bbdc2c3d13561c8",
+    "0.23.0_control": "42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425",
+    "0.23.0_combat_lua_runtime": "d2f0d37d898ff4efc495c0d026442d26480b19fab7512d5ab8503c9e953fc6bb",
+    "0.23.0_combat_lua_weights": "83660cf3dea2ababbe71be281fa9ddba79f8690e330d2db1646655b1653dcdc0",
+    "0.23.0_combat": null
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -385,13 +390,14 @@
     "excluded_scenarios": [24],
     "obs_schema_hash": "0xe083e85c872fc41c",
     "engine_fingerprint": "0x6cb3fee76282b657",
-    "installed_adapter": "0.22.2",
-    "live_verified_adapter_combat_v2": null,
+    "installed_adapter": "0.23.0",
+    "live_verified_adapter_combat_v2": "0.23.0",
     "lag_compensation": "OFF",
-    "combat_lua_untouched": true,
-    "combat_lua_sha256": "53f0e02f5675beea7ac773aaa0f0bcbed9520fa81f3dd93dc06783b3ed5f8d55",
-    "combat_lua_retire_verdict": "KEEP_INTACT_PENDING_LUA_DISTILL_AND_LIVE_AB",
-    "hardware_scope": "local Windows RTX 3070 8GB only (Mac hardware off the table)",
+    "combat_lua_untouched": false,
+    "combat_lua_deleted": true,
+    "combat_lua_sha256": null,
+    "combat_lua_retire_verdict": "RETIRED_IN_ADAPTER_0_23_0_COMMIT_91c6b52",
+    "hardware_scope": "local Windows RTX 3070 8GB + Google Colab Ultra (1 GPU slot) + Mac 36G M5 Max",
     "key_commits": {
       "combat_v2_rev8_0_21_0": "e0e0f69",
       "combat_v2_rev9_0_21_1": "f7769b4",
@@ -401,7 +407,54 @@
       "adapter_0_22_1_audit_fixes": "f2ea51a",
       "adapter_0_22_2_edge_fixes": "8775b14",
       "faststack_ppo_3_2x": "bf62072",
-      "sim_15hz_ticks_per_step_2": "8b4cf49"
+      "sim_15hz_ticks_per_step_2": "8b4cf49",
+      "adapter_0_22_3_strict_lua_fix": "a89479c",
+      "self_attn_gru_271k_promoted": "843e732",
+      "adapter_0_22_4_clutter_fix": "c2a4bc6",
+      "adapter_0_22_5_control_lua": "3c7d602",
+      "adapter_0_22_6_p1_hardening": "efebf3b",
+      "long_wave_gauntlet_explicit_targets": "b2ceaf8",
+      "mapunet_mobile_unet_64_lua": "3db75cb",
+      "ag_rev13_proper_kit_15hz_lua": "28c56ee",
+      "adapter_0_23_0_retire_combat_lua": "91c6b52"
+    },
+    "promoted_pure_lua_champion": {
+      "run": "lua_attn_15hz_r4",
+      "checkpoint": ".local/combat_train/lua_attn_15hz_r4/latest.pt",
+      "update": 382,
+      "architecture": "self_attn_gru (d64, 1L 4h Full Active-Entity Self-Attn FFN=128, dense GRU-192)",
+      "params": 271135,
+      "weights_file": "mod/scripts/dst_mcp/combat_lua_weights.lua",
+      "weights_sha256": "b89b0857f3a5390b18c7298c54ca591eaf31decb7fd626111cdd39e597bc0c8e",
+      "file_sha256": "83660cf3dea2ababbe71be281fa9ddba79f8690e330d2db1646655b1653dcdc0",
+      "zipped_kb_weights": 293.0,
+      "zipped_kb_total": 321.9,
+      "dst_5_1_4_parity": "100/100 exact move & verb argmax",
+      "gc_kb_per_step": 0.0,
+      "live_step_frame_p50_ms": 5.49,
+      "live_step_frame_p95_ms": 9.52,
+      "live_cadence_hz": 14.9986,
+      "live_over_100ms_ticks": "0/53043 (0.0000%)",
+      "val_sr16_1511": { "win_rate": 0.7651, "avg_hits": 3.87, "death_rate": 0.0927, "timeout_rate": 0.1423 },
+      "one_shot_locked_test_1511": {
+        "arena_bank_sha256": "971a96df39c569fd4e0f57ce176aebcee31228e921c3262baa02fc40c4585095",
+        "win_rate": 0.7598,
+        "avg_hits": 3.97,
+        "val_to_test_pp": -0.53,
+        "death_rate": 0.1052,
+        "timeout_rate": 0.1350,
+        "tiers": { "singles": 0.944, "groups": 0.879, "herds": 0.244, "waves": 0.656, "ruins": 0.824, "escape": 0.436 },
+        "action_ok_rate": 1.0,
+        "takeover_rate": 0.0
+      },
+      "live_steam_verification": {
+        "cumulative_pure_lua_fights": 63,
+        "cumulative_deaths": 0,
+        "gate2_matrix_fights": 25,
+        "gate2_cleared": 21,
+        "gate2_low_damage_wins": 7,
+        "post_cutover_without_combat_lua": "3/3 victories (tallbird, clockwork_pair 2h low_damage_win, beefalo_meat_hunt 4/4 meat), 0 client_log errors"
+      }
     },
     "pure_lua_5_1_4_runtime_benchmark": {
       "architecture": "DeepSets d64/h128 + GRU (int8 RK bytecode)",
@@ -477,26 +530,60 @@
       }
     },
     "tests": {
-      "rust_release": "24/24 Truth Gate passed (395.7k 16t env-steps/s)",
-      "python_combat_train_and_lua_student": "35/35 passed (28/28 combat_train + 7/7 DST 5.1.4 VM lua_student)",
-      "node_and_lua": "757/759 passed (0 failed, 2 expected macOS skips)"
+      "rust_combat_release": "24/24 Truth Gate passed",
+      "python_combat_train_and_lua_student": "37/37 passed",
+      "node_and_lua": "705/707 passed (0 failed, 2 expected Darwin symlink skips)",
+      "python_map_model_and_mobile_unet": "17/17 passed",
+      "rust_ag_rev13_release": "27/27 Truth Gate passed",
+      "python_ag_sim_train": "48/48 passed"
     },
     "next_steps": [
-      "Optional quick v2_rl_15hz_r2 polish from v2_rl_15hz/best.pt (lift herds 26.9%, escape 46.8%, ruinsnightmare 31% with tighter KL/PFSP) OR distill directly",
-      "Forward-KL + fake-int8 QAT distillation + 15 Hz Outcome RL polish on 146.5k DeepSets d64/h128 + GRU Lua student -> export combat_lua_weights.lua",
-      "Run fresh Behavior Checker Red-Team Audit + One-Shot Locked test.bin evaluation + install Adapter 0.22.2 + weights",
-      "Run live Windows Steam + OBS A/B trials (--backend lua 15 Hz vs --backend legacy, Lag Comp OFF) across core + 4 new combat_v2 fixtures",
-      "Extract non-combat infrastructure to mod/scripts/dst_mcp/control.lua, flip default backend to lua, and git rm mod/scripts/dst_mcp/combat.lua once live matrix passes"
+      "Post-cutover combat_v2 r5 expansion: underground Depth Worm mass=1000 body-blocking, 2-hit Tallbird kiting, Frankenpig/Werepig shoulder sidestep, Volt Goats + nighttime (species_emb warm-start 40->42), plus beefalo_pair synced dual-baiting & bishop +-z standoff",
+      "Wire pure-Lua MobileUNet-64 (.local/map_model/{surface,caves}_mobile_unet.lua) into client mod for standalone Workshop map prediction",
+      "Wire pure-Lua 15 Hz AG policy (.local/train/ag_lua_15hz/ag_lua_weights.lua) into mod/modmain.lua (ag_backend='lua') for live proper-kit Ancient Guardian runs"
     ]
   },
+  "mapunet_pure_lua": {
+    "commit": "3db75cb",
+    "architecture": "MobileUNet-64 (DW-sep + 2L 8x8 global self-attn, int8 QAT)",
+    "surface": { "params": 103699, "zip_kb": 124.4, "ram_mb": 21.97, "slice_p50_ms": 1.73, "val_fog_miou": 0.219, "poi_argmax": "26/26" },
+    "caves": { "params": 103430, "zip_kb": 124.2, "ram_mb": 21.96, "slice_p50_ms": 1.69, "val_fog_miou": 0.145, "poi_argmax": "20/20" },
+    "combined_zip_kb": 248.67,
+    "travel_test_50": {
+      "poi_pighouse": "50/50 (100%)",
+      "poi_gold_rock": "49/50 (98%)",
+      "poi_oasis": "28/50 (56%, +61.6% saved)",
+      "poi_pigking": "28/50 (56%, +28.7% saved)",
+      "poi_ancient_altar": "27/50 (54%)",
+      "poi_ancient_guardian": "3/50 (6%)",
+      "poi_glowberry": "36/50 (72%, +72.9% saved)",
+      "poi_lightbulb": "50/50 (100%, +92.3% saved)"
+    }
+  },
+  "ag_proper_kit_pure_lua": {
+    "commit": "28c56ee",
+    "sim_semantics_rev": 13,
+    "obs_schema_hash": "0x14506574103c945d",
+    "engine_fingerprint": "0x46a13b7a2321dd7d",
+    "architecture": "AGLuaStudent e128_h192_r48 (int8 RK, 15 Hz)",
+    "params": 120803,
+    "zip_kb": 136.9,
+    "weights_sha256": "18e1540e1c1e",
+    "dst_5_1_4_step_p50_ms": "1.32-1.44",
+    "gc_kb_per_step": 0.0,
+    "dst_5_1_4_parity": "100/100",
+    "proper_kit_val_100": { "win_rate": 0.60, "spiders_on_win": 0.70, "spiders_off_win": 0.50, "kill_rate": 0.64, "p2_rate": 1.0, "mean_dmg": 9115, "charlie_hits": 0.0 },
+    "proper_kit_locked_test_200": { "win_rate": 0.50, "spiders_on_win": 0.46, "spiders_off_win": 0.54, "kill_rate": 0.53, "p2_rate": 0.99, "mean_dmg": 8900, "charlie_hits": 0.01 }
+  },
+  "colab_compute_units_remaining": 2475.36,
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "KEEP_COMBAT_LUA_PENDING_V2_LUA_DISTILL_AND_LIVE_AB",
-    "sim_truth_gate": "PASS (24/24 rev 11 + 15 Hz ticks_per_step=2, obs=0xe083e85c872fc41c, fp=0x6cb3fee76282b657)",
-    "zero_takeover": "PASS (0.00% across 1,511-ep 15 Hz Val)",
-    "legal_actions": "PASS (100.00% action_ok)",
-    "locked_test_generalization": "PENDING_FOR_COMBAT_V2 (test.bin untouched; combat_v1 rev 7 previously passed 87.23% [-0.29pp])",
-    "live_steam_parity": "PENDING_FOR_COMBAT_V2_LUA (Adapter 0.22.2 + pure-Lua 2.05 ms runtime verified in DST 5.1.4 VM; live Steam trials queued after student weights export)"
+    "verdict": "COMBAT_LUA_RETIRED_ADAPTER_0_23_0",
+    "sim_truth_gate": "PASS (24/24 combat rev 11 + 15 Hz; 27/27 AG rev 13)",
+    "zero_takeover": "PASS (0.00% across 1,511-ep Val & 1,511-ep Locked Test)",
+    "legal_actions": "PASS (100.00% action_ok on combat_v2)",
+    "locked_test_generalization": "PASS (combat_v2 75.98% [-0.53pp]; AG proper-kit 50.0% / 53% kill)",
+    "live_steam_parity": "PASS (Adapter 0.23.0, combat.lua deleted, 63/63 pure-Lua 15 Hz live fights with 0 deaths, 3/3 post-cutover wins, 0 errors)"
   }
 }
