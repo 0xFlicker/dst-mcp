@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.22.2", "Expected adapter version 0.22.2")
+assert(last_exchange_obs.observation.adapter.version == "0.22.3", "Expected adapter version 0.22.3")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.22.2');
+  assert.equal(out.adapter_version, '0.22.3');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -4203,13 +4203,16 @@ TEST_RESULT = jsonenv.encode_compliant({
       // verifyLuaPolicy accepts valid lua metadata and rejects mismatched hashes
       const verified = await verifyLuaPolicy(okOut.prewarm.lua, {
         expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x6cb3fee76282b657' },
+        expectedWeightsSha256: exportedMeta.weights_sha256,
       });
       assert.equal(verified.weights_sha256, exportedMeta.weights_sha256);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
         expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0x6cb3fee76282b657' },
+        expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /obs_schema_hash/);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
         expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0xdeadbeef' },
+        expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /engine_fingerprint/);
     }
 
@@ -4431,9 +4434,9 @@ local spider = {
     replica = {combat = {GetTarget = function() return player_ent end}},
 }
 local ents = {player_ent, spider}
-G = {
+G = setmetatable({
     pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
-    math = math, table = table, string = string, tostring = tostring, type = type, json = jsonenv, FRAMES = 1/30,
+    math = math, table = table, string = string, tostring = tostring, type = type, rawget = rawget, json = jsonenv, FRAMES = 1/30,
     require = function(n)
         if n == "screens/redux/scrapbookdata" then return {} end
         if n == "dst_mcp/combat_lua_runtime" or n == "dst_mcp/combat_lua_weights" then error("force modimport fallback") end
@@ -4474,9 +4477,16 @@ G = {
         end,
         DoStaticTaskInTime = noop,
     },
-}
+}, {
+    __index = function(_, k)
+        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" then
+            error("variable '" .. tostring(k) .. "' is not declared")
+        end
+        return nil
+    end,
+})
 local modenv
-modenv = {
+modenv = setmetatable({
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
         if path:find("combat_lua_runtime") then
@@ -4512,7 +4522,14 @@ modenv = {
         local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
-}
+}, {
+    __index = function(_, k)
+        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" then
+            error("variable '" .. tostring(k) .. "' is not declared")
+        end
+        return nil
+    end,
+})
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
 
@@ -4730,7 +4747,7 @@ assert(not ok and tostring(err):find("qweight_bytes"), "Expected qweight_bytes r
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.22.2' },
+      lifecycle: 'in_game', adapter: { version: '0.22.3' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },

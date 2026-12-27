@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.2"
+local adapter_version = "0.22.3"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -7388,53 +7388,76 @@ do
         return b == "rl" or b == "lua"
     end
 
+    local function crl_lookup_global(name, getter)
+        if G.rawget then
+            local gv = G.rawget(G, name)
+            if gv ~= nil then return gv end
+        end
+        local ok_v, v = pcall(getter)
+        if ok_v and v ~= nil then return v end
+        return nil
+    end
+
     local function crl_ensure_lua_engine()
         if combat_rl.lua_engine then return combat_rl.lua_engine, nil end
         if not combat_rl.lua_mod then
-            local cand = nil
-            if type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then
-                cand = DST_MCP_CombatLua
-            elseif type(G.DST_MCP_CombatLua) == "table" and type(G.DST_MCP_CombatLua.create_engine) == "function" then
-                cand = G.DST_MCP_CombatLua
-            end
-            if not cand and G.require then
-                local ok_r, res_r = pcall(G.require, "dst_mcp/combat_lua_runtime")
-                if ok_r and type(res_r) == "table" and type(res_r.create_engine) == "function" then cand = res_r end
-            end
+            local cand = crl_lookup_global("DST_MCP_CombatLua", function() return DST_MCP_CombatLua end)
+            if type(cand) ~= "table" or type(cand.create_engine) ~= "function" then cand = nil end
+            local last_err = nil
             if not cand and modimport then
                 local ok_m, res_m = pcall(modimport, "scripts/dst_mcp/combat_lua_runtime.lua")
                 if ok_m then
-                    if type(res_m) == "table" and type(res_m.create_engine) == "function" then cand = res_m
-                    elseif type(DST_MCP_CombatLua) == "table" and type(DST_MCP_CombatLua.create_engine) == "function" then cand = DST_MCP_CombatLua
-                    elseif type(G.DST_MCP_CombatLua) == "table" and type(G.DST_MCP_CombatLua.create_engine) == "function" then cand = G.DST_MCP_CombatLua end
+                    if type(res_m) == "table" and type(res_m.create_engine) == "function" then
+                        cand = res_m
+                    else
+                        local g_c = crl_lookup_global("DST_MCP_CombatLua", function() return DST_MCP_CombatLua end)
+                        if type(g_c) == "table" and type(g_c.create_engine) == "function" then cand = g_c end
+                    end
+                else
+                    last_err = tostring(res_m)
+                end
+            end
+            if not cand and G.require then
+                local ok_r, res_r = pcall(G.require, "dst_mcp/combat_lua_runtime")
+                if ok_r and type(res_r) == "table" and type(res_r.create_engine) == "function" then
+                    cand = res_r
+                elseif not ok_r and not last_err then
+                    last_err = tostring(res_r)
                 end
             end
             if not cand then
-                combat_rl.lua_error = "combat_lua_runtime.lua unavailable"
+                combat_rl.lua_error = "combat_lua_runtime.lua unavailable" .. (last_err and (": " .. last_err) or "")
                 return nil, combat_rl.lua_error
             end
             combat_rl.lua_mod = cand
         end
-        local spec = nil
-        if type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then
-            spec = DST_MCP_CombatLuaWeights
-        elseif type(G.DST_MCP_CombatLuaWeights) == "table" and type(G.DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then
-            spec = G.DST_MCP_CombatLuaWeights
-        end
-        if not spec and G.require then
-            local ok_w, res_w = pcall(G.require, "dst_mcp/combat_lua_weights")
-            if ok_w and type(res_w) == "table" and type(res_w.obs_schema_version) == "string" then spec = res_w end
-        end
+        local spec = crl_lookup_global("DST_MCP_CombatLuaWeights", function() return DST_MCP_CombatLuaWeights end)
+        if type(spec) ~= "table" or type(spec.obs_schema_version) ~= "string" then spec = nil end
+        local w_err = nil
         if not spec and modimport then
             local ok_wm, res_wm = pcall(modimport, "scripts/dst_mcp/combat_lua_weights.lua")
             if ok_wm then
-                if type(res_wm) == "table" and type(res_wm.obs_schema_version) == "string" then spec = res_wm
-                elseif type(DST_MCP_CombatLuaWeights) == "table" and type(DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then spec = DST_MCP_CombatLuaWeights
-                elseif type(G.DST_MCP_CombatLuaWeights) == "table" and type(G.DST_MCP_CombatLuaWeights.obs_schema_version) == "string" then spec = G.DST_MCP_CombatLuaWeights end
+                if type(res_wm) == "table" and type(res_wm.obs_schema_version) == "string" then
+                    spec = res_wm
+                else
+                    local g_w = crl_lookup_global("DST_MCP_CombatLuaWeights", function() return DST_MCP_CombatLuaWeights end)
+                    if type(g_w) == "table" and type(g_w.obs_schema_version) == "string" then spec = g_w end
+                end
+            else
+                w_err = tostring(res_wm)
+            end
+        end
+        if not spec and G.require then
+            local ok_w, res_w = pcall(G.require, "dst_mcp/combat_lua_weights")
+            if ok_w and type(res_w) == "table" and type(res_w.obs_schema_version) == "string" then
+                spec = res_w
+            elseif not ok_w and not w_err then
+                w_err = tostring(res_w)
             end
         end
         if not spec then
             combat_rl.lua_error = "combat_lua_weights.lua not installed; export a CombatLuaStudent checkpoint to mod/scripts/dst_mcp/combat_lua_weights.lua"
+                .. (w_err and (" (" .. w_err .. ")") or "")
             return nil, combat_rl.lua_error
         end
         local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G)
@@ -9253,7 +9276,10 @@ local function exchange()
         if not travel_camera.permitted then travel_camera.run = nil end
         if response.demo_record ~= nil then pcall(demo_rec.sync, response.demo_record) end
         if response.rl_policy ~= nil then pcall(rl_policy.sync, response.rl_policy) end
-        if response.combat_mode ~= nil then pcall(combat_rl.sync, response.combat_mode) end
+        if response.combat_mode ~= nil then
+            local ok_cm, err_cm = pcall(combat_rl.sync, response.combat_mode)
+            if not ok_cm then report_error("combat_rl sync failed: " .. tostring(err_cm)) end
+        end
         if combat_rl.apply_control then pcall(combat_rl.apply_control, response.control) end
         if not (combat_rl.active and response.control and response.control.intent == "disengage") then
             combat:control(response.control)
