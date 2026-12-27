@@ -3,8 +3,12 @@ local pcall, error, tonumber = G.pcall, G.error, G.tonumber
 local pairs, ipairs, print = G.pairs, G.ipairs, G.print
 local math, table, tostring, type = G.math, G.table, G.tostring, G.type
 local json = G.json
+local MCP_BRIDGE_INCLUDED = true
+local cm = {}
+-- [[MCP_BRIDGE_BEGIN]]
 local endpoint = "http://127.0.0.1:8766/exchange"
 local demo_endpoint = "http://127.0.0.1:8766/demo"
+-- [[MCP_BRIDGE_END]]
 local session = "dst-" .. tostring({}):gsub("table: ", "")
 local seq = 0
 local request_generation = 0
@@ -27,7 +31,10 @@ local viewer = {permitted = false, count = 0}
 local travel_camera = {permitted = false, turns = 0}
 local demo_rec = {active = false, run_id = nil, source = "human", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0}
 local rl_policy = {
-    active = false, backend = "lua", url = "http://127.0.0.1:8767/act", hz = 15,
+    active = false, backend = "lua", hz = 15,
+    -- [[MCP_BRIDGE_BEGIN]]
+    url = "http://127.0.0.1:8767/act",
+    -- [[MCP_BRIDGE_END]]
     rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0,
     activation_id = nil, revoked_activation_id = nil, revoked_reason = nil,
     last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0,
@@ -36,12 +43,15 @@ local rl_policy = {
     lua_mod = nil, lua_engine = nil, lua_info = nil, lua_error = nil,
 }
 local map_unet = {
-    mod = nil, client = nil, error = nil,
-    active_id = nil, completed_result = nil, sent_result_id = nil, last_completed_id = nil,
+    mod = nil, client = nil, active_net = nil, error = nil,
+    active_id = nil, completed_result = nil, latest_result = nil, sent_result_id = nil, last_completed_id = nil,
 }
 local combat_rl = {
     active = false, backend = "lua", ambush_armed = false,
-    url = "http://127.0.0.1:8769/act", hz = 15, mode = "defend_only",
+    -- [[MCP_BRIDGE_BEGIN]]
+    url = "http://127.0.0.1:8769/act",
+    -- [[MCP_BRIDGE_END]]
+    hz = 15, mode = "defend_only",
     target_ids = {}, target_set = {}, flee_dx = 0, flee_dz = 0, has_flee_bearing = false,
     allow_heal = true, allow_craft = true, allow_panflute = true, preserve_backpack = true,
     loot_mode = "urgent_only", want_loot_urgent = {"meat", "pigskin"}, want_loot_urgent_set = {meat = true, pigskin = true},
@@ -105,6 +115,7 @@ G.OnNetworkDisconnect = function(...)
     if rl_policy.stop then pcall(rl_policy.stop, "disconnected") end
     if combat_rl.stop then pcall(combat_rl.stop, "disconnected") end
     if map_unet.disconnect then pcall(map_unet.disconnect) end
+    if cm.on_disconnect then pcall(cm.on_disconnect) end
     combat_rl.ambush_armed = false
     if demo_rec.flush then pcall(demo_rec.flush, true) end
     return on_network_disconnect(...)
@@ -169,7 +180,7 @@ local combat_species = {mole = true, butterfly = true, spider = true, spider_war
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
     minotaur = true}
--- Full 40-species general RL combat roster (excludes minotaur, which stays on specialist port 8767).
+-- Full general neural combat roster (minotaur is routed to its dedicated Boss Specialist).
 local combat_rl_species = {
     spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
     tallbird = true, beefalo = true, pigman = true, pigguard = true,
@@ -261,6 +272,7 @@ function transport.connected()
     return last_ack ~= nil and now() - last_ack <= 2 and transport.error == nil
 end
 
+-- [[MCP_BRIDGE_BEGIN]]
 function transport.update_marker()
     local root = G.TheFrontEnd and G.TheFrontEnd.overlayroot
     if not root then return end
@@ -282,6 +294,7 @@ function transport.update_marker()
     else transport.marker:SetColour(1, 0.76, 0.43, 1) end
     transport.marker_status = status
 end
+-- [[MCP_BRIDGE_END]]
 
 local cave_edge = {}
 local function finish(id, status, result, message)
@@ -311,6 +324,7 @@ end
 -- DST's shard transition resets Lua, then starts a new client using these
 -- settings. Never serialize the settings table: it also contains credentials.
 local function migration_connection()
+-- [[MCP_BRIDGE_BEGIN]]
     local settings = G.Settings
     if not settings or not G.RESET_ACTION or settings.reset_action ~= G.RESET_ACTION.JOIN_SERVER then return nil end
     local host = settings.serverIp
@@ -320,6 +334,8 @@ local function migration_connection()
         and host ~= "::ffff:127.0.0.1" then return {loopback = false} end
     local port = tonumber(settings.serverPort)
     if port and port >= 1 and port <= 65535 and port == math.floor(port) then return {host = "127.0.0.1", port = port} end
+-- [[MCP_BRIDGE_END]]
+    return nil
 end
 
 local function migrating()
@@ -2387,6 +2403,7 @@ function armor.recover_backpack(radius)
     return true
 end
 
+-- [[MCP_BRIDGE_BEGIN]]
 function armor.watchdog()
     if not combat.armed or combat.paused or lifecycle() ~= "in_game" then armor.craft = nil; return end
     local player = G.ThePlayer
@@ -2448,6 +2465,7 @@ function armor.watchdog()
     end
     if cave then armor.provision(data,player,t,px,pz) end
 end
+-- [[MCP_BRIDGE_END]]
 
 local combat_api = {
     now = now, lifecycle = lifecycle, visible = visible, stop = stop_player, sync = sync_combat_loop,
@@ -3342,12 +3360,15 @@ local function install_manual_takeover()
         local current=screen()
         return current and current.name=="MapScreen"
     end
-    local function over_map_button()
+    local function over_mod_ui()
+        local entity = input.GetHUDEntityUnderMouse and input:GetHUDEntityUnderMouse()
+        local widget = entity and entity.widget
+        if not widget then return false end
+        if cm.hud and cm.hud.is_over_mod_ui and cm.hud.is_over_mod_ui(widget) then return true end
         local hud = G.ThePlayer and G.ThePlayer.HUD
         local controls = hud and hud.controls and hud.controls.mapcontrols
         local button = controls and controls.minimapBtn
-        local entity = button and input.GetHUDEntityUnderMouse and input:GetHUDEntityUnderMouse()
-        local widget = entity and entity.widget
+        if not button then return false end
         while widget do
             if widget == button then return true end
             widget = widget.parent
@@ -3363,12 +3384,13 @@ local function install_manual_takeover()
             travel_camera.manual_walk, travel_camera.manual_until, travel_camera.run = active and active.id, now()+5, nil
         end
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
-        if down and not inspecting_map() and not (control == G.CONTROL_PRIMARY and over_map_button()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
+        if down and not inspecting_map() and not ((control == G.CONTROL_PRIMARY or control == G.CONTROL_SECONDARY) and over_mod_ui()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then
                     if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual gameplay input took control") end
                     if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual gameplay input took control") end
                     if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
+                    if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
                     break
                 end
             end
@@ -3376,11 +3398,12 @@ local function install_manual_takeover()
         return on_control(this,control,down,...)
     end
     input.OnMouseButton = function(this,button,down,...)
-        if down and not inspecting_map() and not (button == G.MOUSEBUTTON_LEFT and over_map_button()) and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
+        if down and not inspecting_map() and not over_mod_ui() and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
             and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
             if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual mouse input took control") end
             if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual mouse input took control") end
             if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
+            if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
         end
         return on_mouse(this,button,down,...)
     end
@@ -3391,6 +3414,7 @@ local function install_manual_takeover()
                     if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual inventory input took control") end
                     if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual inventory input took control") end
                     if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
+                    if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
                     break
                 end
             end
@@ -3456,6 +3480,7 @@ local function cook_meatballs(command)
     return cooking.start(command)
 end
 
+-- [[MCP_BRIDGE_BEGIN]]
 local gift_request, gift_popup
 local function update_gifts()
     local player, current = G.ThePlayer, screen()
@@ -3489,6 +3514,7 @@ local function update_gifts()
         toast:DoOpenGift()
     end
 end
+-- [[MCP_BRIDGE_END]]
 
 local function update_action()
     if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or combat_rl.active or not active then return end
@@ -4028,11 +4054,13 @@ local function execute(command)
     end
     if emergency_light then error("Emergency light restoration is still in progress") end
     if command.verb == "join" then
+-- [[MCP_BRIDGE_BEGIN]]
         if lifecycle() ~= "frontend" then error("Join requires the authenticated frontend") end
         if args.host ~= "127.0.0.1" and args.host ~= "localhost" then error("This development mod only joins localhost") end
         if type(args.port) ~= "number" or args.port < 1 or args.port > 65535 then error("Invalid game server port") end
         pending_join = {id = command.id, host = args.host, port = args.port, password = args.password or ""}
         finish(command.id, "succeeded", {connection_started = true, completion_requires_lifecycle = "character_select or in_game"})
+-- [[MCP_BRIDGE_END]]
     elseif command.verb == "select_character" then
         if lifecycle() ~= "character_select" then error("Character selection is not open") end
         if args.character ~= "wilson" then error("The first milestone supports Wilson") end
@@ -4377,7 +4405,10 @@ local function execute(command)
             error("Legacy combat.lua has been retired; use combat_backend='lua' (default) or 'rl'")
         end
         if command.verb == "attack" and target.prefab == "minotaur" then
+-- [[MCP_BRIDGE_BEGIN]]
             error("Ancient Guardian (minotaur) uses specialist dst_rl_policy (port 8767), not dst_attack")
+-- [[MCP_BRIDGE_END]]
+            error("Supported miniboss uses the dedicated Boss Specialist")
         end
         local req_neural = (args.backend == "rl" or args.backend == "lua")
             and args.backend
@@ -4618,6 +4649,7 @@ do
         G.SendRPCToServer = wrapped
     end
     function demo_rec.flush(force)
+-- [[MCP_BRIDGE_BEGIN]]
         if #demo_rec.buffer == 0 then return end
         if not demo_rec.run_id then return end
         if demo_rec.flushing and not force and demo_rec.flushed_at and now() - demo_rec.flushed_at < 5 then return end
@@ -4635,6 +4667,7 @@ do
         G.TheSim:QueryServer(demo_endpoint, function()
             demo_rec.flushing = false
         end, "POST", payload)
+-- [[MCP_BRIDGE_END]]
     end
     local function is_closer_ent(d2, ent, best_d2, best_ent)
         if best_ent == nil then return true end
@@ -5858,6 +5891,7 @@ do
             end
             return
         end
+-- [[MCP_BRIDGE_BEGIN]]
         local ok, payload = pcall(json.encode_compliant, frame)
         if not ok or not payload then return end
         rl_policy.req_id = rl_policy.req_id + 1
@@ -5906,6 +5940,12 @@ do
                 rl_policy.revoke(exec_msg)
             end
         end, "POST", payload)
+-- [[MCP_BRIDGE_END]]
+    end
+    function rl_policy.unload_lua_engine()
+        rl_policy.lua_engine = nil
+        rl_policy.lua_mod = nil
+        rl_policy.lua_info = nil
     end
     function rl_policy.stop(reason)
         if rl_policy.task then rl_policy.task:Cancel(); rl_policy.task = nil end
@@ -5923,13 +5963,15 @@ do
         rl_policy.pending_refuel = nil
         rl_policy.rpcs = {}
         if was_active and reason ~= "disconnected" then
-            rl_release_movement(true)
+            pcall(rl_release_movement, true)
         else
             rl_policy.last_move = 0
             rl_clear_pursuit()
             rl_policy.pending_toss = nil
             rl_policy.restore_hands = nil
         end
+        if was_active and cm.on_boss_stop then pcall(cm.on_boss_stop, reason) end
+        if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
     end
     function rl_policy.revoke(reason)
         if not rl_policy.active then return end
@@ -5939,14 +5981,17 @@ do
     end
     function rl_policy.sync(cfg)
         if type(cfg) ~= "table" then return end
-        local want_backend = (cfg.backend == "rl") and "rl" or "lua"
-        local url_ok = type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+        local want_backend = (MCP_BRIDGE_INCLUDED and cfg.backend == "rl") and "rl" or "lua"
+        local url_ok = false
+-- [[MCP_BRIDGE_BEGIN]]
+        url_ok = type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+-- [[MCP_BRIDGE_END]]
         local want_active = cfg.active == true and (want_backend == "lua" or url_ok)
         local default_hz = (want_backend == "lua") and 15 or 10
         local want_hz = math.min(20, math.max(5, tonumber(cfg.hz) or default_hz))
         local want_act_id = type(cfg.activation_id) == "string" and #cfg.activation_id > 0 and cfg.activation_id or nil
-        if want_backend == "lua" and not rl_policy.lua_engine and rl_policy.lua_error == nil then
-            -- Pre-warm int8 RK AG engine once so dst_observe reports provenance before arming (0 ms cold-start).
+        if MCP_BRIDGE_INCLUDED and want_backend == "lua" and not rl_policy.lua_engine and rl_policy.lua_error == nil then
+            -- Pre-warm int8 RK AG engine once in dev-MCP mode so dst_observe reports provenance before arming.
             rl_ensure_lua_engine()
         end
         if not want_active then
@@ -6048,6 +6093,20 @@ do
             if ok_v and v ~= nil then return v end
             return nil
         end
+        local function mu_wrap_bundle(bundle)
+            if type(bundle) ~= "table" or type(bundle.load) ~= "function" then return nil end
+            local orig_load = bundle.load
+            return {
+                shard = bundle.shard,
+                taxonomy_hash = bundle.taxonomy_hash,
+                weights_sha256 = bundle.weights_sha256,
+                load = function(g)
+                    local net = orig_load(g)
+                    map_unet.active_net = net
+                    return net
+                end,
+            }
+        end
         local function mu_load_shard(shard)
             local gname = "DST_MCP_MapUNet_" .. tostring(shard)
             local path = "scripts/dst_mcp/map_unet_" .. tostring(shard) .. ".lua"
@@ -6059,14 +6118,14 @@ do
             if modimport then
                 local ok_m, res_m = pcall(modimport, path)
                 if ok_m and type(res_m) == "table" and type(res_m.load) == "function" then
-                    return res_m
+                    return mu_wrap_bundle(res_m)
                 end
             end
             local gv = mu_lookup_global(gname, getter)
-            if type(gv) == "table" and type(gv.load) == "function" then return gv end
+            if type(gv) == "table" and type(gv.load) == "function" then return mu_wrap_bundle(gv) end
             if G.require then
                 local ok_r, res_r = pcall(G.require, "dst_mcp/map_unet_" .. tostring(shard))
-                if ok_r and type(res_r) == "table" and type(res_r.load) == "function" then return res_r end
+                if ok_r and type(res_r) == "table" and type(res_r.load) == "function" then return mu_wrap_bundle(res_r) end
             end
             return nil
         end
@@ -6124,6 +6183,11 @@ do
             if not map_unet.client and map_unet.error ~= nil then return end
             local cli = mu_ensure_client()
             if not cli then return end
+            local prev_shard = map_unet.active_net and map_unet.active_net.shard or nil
+            if prev_shard and shard and prev_shard ~= shard then
+                map_unet.active_net = nil
+                map_unet.latest_result = nil
+            end
             cli.observe(world_id, shard, terrain, map_samples, structures, targets, watched_pois, {
                 check_minimap = true,
                 player = player,
@@ -6154,6 +6218,12 @@ do
             local res = map_unet.client.tick(budget_ms or 1.2)
             if res ~= nil then
                 map_unet.completed_result = res
+                if not res.error then
+                    map_unet.latest_result = res
+                    if cm.oracle and cm.oracle.on_prediction_result then
+                        pcall(cm.oracle.on_prediction_result, res)
+                    end
+                end
                 map_unet.active_id = nil
             end
             return res
@@ -6176,7 +6246,9 @@ do
                 if map_unet.client.reset then pcall(map_unet.client.reset, nil, nil) end
             end
             map_unet.active_id = nil
+            map_unet.active_net = nil
             map_unet.completed_result = nil
+            map_unet.latest_result = nil
             map_unet.sent_result_id = nil
             map_unet.last_completed_id = nil
         end
@@ -6200,7 +6272,7 @@ do
     end)()
     end
 
-    -- General DST RL Combat Module (`combat_v2`, 10 Hz on http://127.0.0.1:8769/act).
+    -- General DST Neural Combat Module (`combat_v2`, embedded pure-Lua runtime).
     -- Wrapped in an IIFE so it gets its own fresh 200-local Lua 5.1 stack frame.
     (function()
     local function r3(v)
@@ -9044,10 +9116,11 @@ do
             crl_release_movement()
         end
         if combat_rl.backend ~= "lua" then
-            -- 0.20.5: Raise inflight_count cap 2 -> 4 so QueryServer >200ms tail never drops 10.0 Hz ticks
-            -- (safe with my_id <= last_applied + resp.stale guard + serve.py monotonic seq guard).
+-- [[MCP_BRIDGE_BEGIN]]
+            -- 0.20.5: Raise inflight_count cap 2 -> 4 so async tail latency never drops ticks.
             if combat_rl.inflight_count >= 4 and combat_rl.inflight_at and (t - combat_rl.inflight_at) < 1.5 then return end
             if combat_rl.inflight_at and (t - combat_rl.inflight_at) >= 1.5 then combat_rl.inflight_count = 0 end
+-- [[MCP_BRIDGE_END]]
         end
         local rpcs = combat_rl.rpcs
         combat_rl.rpcs = {}
@@ -9059,7 +9132,7 @@ do
         combat_rl.pending_async_handoff = nil
         if crl_check_handoff(frame, pending_handoff) then return end
 
-        -- 0.22.1: Synchronous in-frame pure-Lua 5.1.4 `int8 RK` inference (15 Hz / 10 Hz, ZERO JSON & ZERO QueryServer!).
+        -- Synchronous in-frame pure-Lua 5.1.4 int8 inference (zero external network calls).
         if combat_rl.backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
             if not eng then
@@ -9092,7 +9165,7 @@ do
             end
             return
         end
-
+-- [[MCP_BRIDGE_BEGIN]]
         local ok, payload = pcall(json.encode_compliant, frame)
         if not ok or not payload then return end
         combat_rl.req_id = combat_rl.req_id + 1
@@ -9149,6 +9222,7 @@ do
             end
             pcall(combat_rl_execute, resp, my_id)
         end, "POST", payload)
+-- [[MCP_BRIDGE_END]]
     end
 
     local function crl_reset_encounter_stats()
@@ -9220,7 +9294,10 @@ do
         combat_rl.max_hits_abort = nil
         crl_set_loot_cfg(cfg)
         combat_rl.timeout_seconds = tonumber(cfg.timeout_seconds) or 180
-        combat_rl.url = cfg.url or combat_rl.url or "http://127.0.0.1:8769/act"
+        combat_rl.url = cfg.url or combat_rl.url
+-- [[MCP_BRIDGE_BEGIN]]
+        combat_rl.url = combat_rl.url or "http://127.0.0.1:8769/act"
+-- [[MCP_BRIDGE_END]]
         local def_hz = (combat_rl.backend == "lua")
             and ((combat_rl.lua_info and combat_rl.lua_info.policy_hz) or 15)
             or 10
@@ -9405,10 +9482,13 @@ do
     end
 
     function combat_rl.start_for_job(job, target, args)
-        local job_backend = (args and (args.backend == "lua" or args.backend == "rl")) and args.backend
-            or (crl_is_neural_backend(combat_rl.backend) and combat_rl.backend or "rl")
+        local job_backend = (MCP_BRIDGE_INCLUDED and args and (args.backend == "lua" or args.backend == "rl")) and args.backend
+            or ((MCP_BRIDGE_INCLUDED and crl_is_neural_backend(combat_rl.backend)) and combat_rl.backend or "lua")
+        local url = nil
+-- [[MCP_BRIDGE_BEGIN]]
         local port = tonumber(args and args.port) or 8769
-        local url = "http://127.0.0.1:" .. tostring(math.floor(port)) .. "/act"
+        url = "http://127.0.0.1:" .. tostring(math.floor(port)) .. "/act"
+-- [[MCP_BRIDGE_END]]
         combat_rl.backend = job_backend
         if job_backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
@@ -9502,6 +9582,7 @@ do
             combat.owner_id, combat.orphaned, combat.release_requested = nil, false, nil
         end
         sync_combat_loop()
+        if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
     end
 
     function combat_rl.revoke(reason)
@@ -9553,7 +9634,9 @@ do
             end
         end
         local prev_backend = combat_rl.backend
-        if cfg.backend == "rl" or cfg.backend == "lua" then
+        if not MCP_BRIDGE_INCLUDED then
+            combat_rl.backend = "lua"
+        elseif cfg.backend == "rl" or cfg.backend == "lua" then
             combat_rl.backend = cfg.backend
         end
         if combat_rl.backend == "lua" then
@@ -9561,9 +9644,13 @@ do
             -- before arming and ambush triggers have 0 ms cold-start stall.
             crl_ensure_lua_engine()
         end
+        local url_ok = false
+-- [[MCP_BRIDGE_BEGIN]]
         if type(cfg.url) == "string" and cfg.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil then
             combat_rl.url = cfg.url
         end
+        url_ok = type(combat_rl.url) == "string" and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil
+-- [[MCP_BRIDGE_END]]
         if tonumber(cfg.hz) then
             combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz)))
         elseif combat_rl.backend ~= prev_backend then
@@ -9577,10 +9664,7 @@ do
         if cfg.preserve_backpack ~= nil then combat_rl.preserve_backpack = cfg.preserve_backpack == true end
         crl_set_loot_cfg(cfg)
 
-        local want_active = cfg.active == true and (
-            combat_rl.backend == "lua"
-            or (type(combat_rl.url) == "string" and combat_rl.url:find("^http://127%.0%.0%.1:%d+/act$") ~= nil)
-        )
+        local want_active = cfg.active == true and (combat_rl.backend == "lua" or url_ok)
         if not want_active then
             -- Do not kill a locally-triggered ambush or job-owned combat_rl encounter when bridge has active=false.
             if combat_rl.active and not combat_rl.ambush_triggered and not combat_rl.job_id then
@@ -9692,6 +9776,7 @@ do
     end)()
 end
 
+-- [[MCP_BRIDGE_BEGIN]]
 local function exchange()
     local updated, update_error = pcall(update_action)
     if not updated then
@@ -9848,18 +9933,340 @@ local function exchange()
             if active and not combat.encounter and not combat_rl.active then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
         end
     end, "POST", payload)
-    -- A long response with a short submit time means QueryServer returned
+    -- A long response with a short submit time means the server call returned
     -- promptly. A long submit time is evidence of a blocking native call.
     sample.query_submit_ms = (G.walltime() - submitted) * 1000
 end
+-- [[MCP_BRIDGE_END]]
+
+-- Constant Mind — Standalone Pure-Lua Workshop UI & Unified Boss Router Wiring.
+-- Runs cleanly in both dev-MCP and zero-HTTP standalone Workshop builds.
+do
+    (function()
+        local function cm_load_mod(path, gname, getter)
+            local cand = nil
+            if G.rawget then
+                local gv = G.rawget(G, gname)
+                if type(gv) == "table" and type(gv.new) == "function" then cand = gv end
+            end
+            if not cand then
+                local ok_v, v = pcall(getter)
+                if ok_v and type(v) == "table" and type(v.new) == "function" then cand = v end
+            end
+            if not cand and modimport then
+                local ok_m, res_m = pcall(modimport, path)
+                if ok_m then
+                    if type(res_m) == "table" and type(res_m.new) == "function" then
+                        cand = res_m
+                    else
+                        local ok_g, gv = pcall(getter)
+                        if ok_g and type(gv) == "table" and type(gv.new) == "function" then cand = gv end
+                    end
+                end
+            end
+            return cand
+        end
+
+        local function cm_get_mod_config(name)
+            local ok_f, fn = pcall(function() return GetModConfigData end)
+            if ok_f and type(fn) == "function" then
+                local ok_v, v = pcall(fn, name)
+                if ok_v then return v end
+            end
+            return nil
+        end
+
+        local function cm_add_class_post(cls, fn)
+            local ok_f, add_fn = pcall(function() return AddClassPostConstruct end)
+            if ok_f and type(add_fn) == "function" then
+                pcall(add_fn, cls, fn)
+                return true
+            end
+            return false
+        end
+
+        local cm_act_seq = 0
+        local function next_act_id(prefix)
+            cm_act_seq = cm_act_seq + 1
+            return prefix .. "-" .. tostring(cm_act_seq)
+        end
+
+        local function cm_local_survey()
+            if lifecycle() ~= "in_game" then return nil end
+            local player = G.ThePlayer
+            local map = G.TheWorld and G.TheWorld.Map
+            if not (player and player:IsValid() and player.Transform and map) then return nil end
+            local ws = world_state()
+            if not ws or not ws.shard then return nil end
+            local x, _, z = player.Transform:GetWorldPosition()
+            local terrain = nil
+            if player.CanSeePointOnMiniMap and player:CanSeePointOnMiniMap(x, 0, z) then
+                local passable, overhang = land_passability(map, x, z)
+                terrain = terrain_at(map, x, z, passable, overhang)
+                if map.GetTileCenterPoint then
+                    local cx, _, cz = map:GetTileCenterPoint(x, 0, z)
+                    terrain.tile_center = {x = cx, z = cz}
+                end
+            end
+            local samples, frontiers = survey_map(player, map, x, z, ws.id)
+            local pois = {}
+            if G.TheSim and G.TheSim.FindEntities then
+                for _, ent in ipairs(G.TheSim:FindEntities(x, 0, z, 36) or {}) do
+                    if ent and ent ~= player and ent:IsValid() and ent.Transform and ent.prefab
+                        and not ent:HasTag("INLIMBO") and visible(ent) then
+                        local ex, _, ez = ent.Transform:GetWorldPosition()
+                        pois[#pois + 1] = {prefab = ent.prefab, x = ex, z = ez}
+                    end
+                end
+            end
+            if map_unet.observe then
+                pcall(map_unet.observe, ws.id, ws.shard, terrain, samples, pois, {}, {}, player)
+            end
+            return {
+                world_id = ws.id,
+                shard = ws.shard,
+                terrain = terrain,
+                map_samples = samples,
+                frontiers = frontiers,
+                structures = pois,
+                targets = {},
+                watched_pois = {},
+                player = player,
+            }
+        end
+
+        function cm.init()
+            if cm.initialized then return end
+            cm.initialized = true
+            local br_mod = cm_load_mod("scripts/dst_mcp/boss_router.lua", "DST_MCP_BossRouter", function() return DST_MCP_BossRouter end)
+            local mo_mod = cm_load_mod("scripts/dst_mcp/ui_map_oracle.lua", "DST_MCP_UiMapOracle", function() return DST_MCP_UiMapOracle end)
+            local ch_mod = cm_load_mod("scripts/dst_mcp/ui_combat_hud.lua", "DST_MCP_UiCombatHud", function() return DST_MCP_UiCombatHud end)
+            if not (br_mod and mo_mod and ch_mod) then return end
+
+            local mod_env = nil
+            local ok_ge, ge = pcall(function() return G.getfenv and G.getfenv(1) end)
+            if ok_ge and type(ge) == "table" then mod_env = ge end
+
+            cm.boss_router = br_mod.new(G, {
+                env = mod_env,
+                visible = visible,
+                is_boss_active = function() return rl_policy.active == true end,
+                should_lazy_unload = function() return not MCP_BRIDGE_INCLUDED end,
+                unload_boss_engine = function()
+                    if rl_policy.unload_lua_engine then pcall(rl_policy.unload_lua_engine) end
+                end,
+                start_boss = function(boss_ent, boss_spec, opts)
+                    if combat_rl.active and combat_rl.stop then pcall(combat_rl.stop, "switched_to_boss") end
+                    rl_policy.revoked_activation_id = nil
+                    rl_policy.revoked_reason = nil
+                    rl_policy.sync({
+                        active = true,
+                        backend = "lua",
+                        hz = 15,
+                        activation_id = next_act_id("cm-boss"),
+                    })
+                    return rl_policy.active == true, rl_policy.revoked_reason
+                end,
+                start_general = function(target_ent, opts)
+                    if rl_policy.active and rl_policy.stop then pcall(rl_policy.stop, "switched_to_general") end
+                    combat_rl.revoked_activation_id = nil
+                    combat_rl.revoked_reason = nil
+                    local tids = target_ent and {tostring(target_ent.GUID)} or {}
+                    combat_rl.sync({
+                        active = true,
+                        backend = "lua",
+                        mode = (#tids > 0) and "engage_target" or "clear_hostiles",
+                        target_ids = tids,
+                        allow_heal = opts and opts.allow_heal ~= false,
+                        allow_craft = opts and opts.allow_craft ~= false,
+                        allow_panflute = opts and opts.allow_panflute ~= false,
+                        activation_id = next_act_id("cm-fight"),
+                    })
+                    return combat_rl.active == true, combat_rl.revoked_reason
+                end,
+            })
+
+            cm.hud = ch_mod.new(G, {
+                get_mod_config = cm_get_mod_config,
+                get_combat_ui_state = function()
+                    return {
+                        miniboss_active = rl_policy.active == true,
+                        combat_active = combat_rl.active == true,
+                        mode = combat_rl.mode,
+                        passive_guard = combat_rl.ambush_armed == true,
+                    }
+                end,
+                dispatch_fight = function(hovered, opts)
+                    local player = G.ThePlayer
+                    if not (player and player:IsValid()) then return end
+                    cm.boss_router.dispatch_fight(player, hovered, opts)
+                end,
+                start_combat_mode = function(mode, opts)
+                    local player = G.ThePlayer
+                    if not (player and player:IsValid()) then return end
+                    if mode == "clear_hostiles" and opts and opts.auto_switch ~= false then
+                        local b_ent, b_spec = cm.boss_router.find_boss_for_fight(player, nil, true)
+                        if b_ent and b_spec then
+                            cm.boss_router.dispatch_fight(player, b_ent, opts)
+                            return
+                        end
+                    end
+                    if rl_policy.active and rl_policy.stop then pcall(rl_policy.stop, "switched_to_general") end
+                    combat_rl.revoked_activation_id = nil
+                    combat_rl.revoked_reason = nil
+                    combat_rl.sync({
+                        active = true,
+                        backend = "lua",
+                        mode = mode,
+                        target_ids = {},
+                        allow_heal = opts and opts.allow_heal ~= false,
+                        allow_craft = opts and opts.allow_craft ~= false,
+                        allow_panflute = opts and opts.allow_panflute ~= false,
+                        activation_id = next_act_id("cm-" .. tostring(mode)),
+                    })
+                end,
+                toggle_passive_guard = function(opts)
+                    local want = not (combat_rl.ambush_armed == true)
+                    combat_rl.backend = "lua"
+                    combat_rl.revoked_activation_id = nil
+                    combat_rl.revoked_reason = nil
+                    if opts then
+                        combat_rl.allow_heal = opts.allow_heal ~= false
+                        combat_rl.allow_craft = opts.allow_craft ~= false
+                        combat_rl.allow_panflute = opts.allow_panflute ~= false
+                    end
+                    combat_rl.ambush_armed = want
+                    if not want and combat_rl.active and combat_rl.ambush_triggered and combat_rl.stop then
+                        pcall(combat_rl.stop, "passive_guard_off")
+                    end
+                    sync_combat_loop()
+                end,
+                stop_all_combat = function(reason)
+                    if rl_policy.active and rl_policy.stop then pcall(rl_policy.stop, reason or "stopped_by_hud") end
+                    if combat_rl.active and combat_rl.stop then pcall(combat_rl.stop, reason or "stopped_by_hud") end
+                    if reason == "stopped_by_hud" then
+                        combat_rl.ambush_armed = false
+                    end
+                    if cm.boss_router and cm.boss_router.on_disengage then
+                        pcall(cm.boss_router.on_disengage, reason or "stopped_by_hud")
+                    end
+                end,
+                toggle_map_overlay = function()
+                    if cm.oracle and cm.oracle.toggle_overlay then cm.oracle.toggle_overlay() end
+                end,
+                get_active_target_entity = function()
+                    if rl_policy.active then
+                        local ab = cm.boss_router and cm.boss_router.active_boss()
+                        if ab and ab.entity and ab.entity:IsValid() then return ab.entity, true end
+                        if rl_policy.pursuing_target and rl_policy.pursuing_target:IsValid() then
+                            return rl_policy.pursuing_target, true
+                        end
+                    end
+                    if combat_rl.active then
+                        if combat_rl.pursuing_target and combat_rl.pursuing_target:IsValid() then
+                            return combat_rl.pursuing_target, false
+                        end
+                        for _, tid in ipairs(combat_rl.target_ids or {}) do
+                            local ent = G.Ents and G.Ents[tonumber(tid)]
+                            if ent and ent:IsValid() and not ent:HasTag("isdead") then return ent, false end
+                        end
+                    end
+                    return nil, false
+                end,
+                on_prefs_changed = function(k, v)
+                    if cm.oracle and cm.oracle.sync_prefs then pcall(cm.oracle.sync_prefs) end
+                    if k == "map_overlay_default" and cm.oracle and cm.oracle.set_overlay_visible then
+                        pcall(cm.oracle.set_overlay_visible, v == true)
+                    end
+                end,
+            })
+
+            cm.oracle = mo_mod.new(G, {
+                now = now,
+                lifecycle = lifecycle,
+                get_shard = function()
+                    local ws = world_state()
+                    return ws and ws.shard or nil
+                end,
+                pref_get = function(k) return cm.hud and cm.hud.pref_get(k) end,
+                pref_set = function(k, v) if cm.hud then cm.hud.pref_set(k, v) end end,
+                register_ui_root = function(w) if cm.hud then cm.hud.register_ui_root(w) end end,
+                unregister_ui_root = function(w) if cm.hud then cm.hud.unregister_ui_root(w) end end,
+                is_combat_active = function() return combat_rl.active == true or rl_policy.active == true end,
+                map_unet_status = function() return map_unet.status and map_unet.status() or {} end,
+                map_unet_accept = function(req) if map_unet.accept_query then map_unet.accept_query(req) end end,
+                get_active_net = function() return map_unet.active_net end,
+                tick_map_slice = function(budget_ms)
+                    if map_unet.active_id ~= nil and map_unet.tick then pcall(map_unet.tick, budget_ms or 1.2) end
+                end,
+                run_local_survey = cm_local_survey,
+            })
+
+            cm.hud.load_prefs(function()
+                if cm.oracle and cm.oracle.sync_prefs then pcall(cm.oracle.sync_prefs) end
+                if not MCP_BRIDGE_INCLUDED and cm.hud.pref_get("mod_profile") ~= "map_only"
+                    and cm.hud.pref_get("combat_passive_guard_default") == true then
+                    combat_rl.backend = "lua"
+                    combat_rl.ambush_armed = true
+                    sync_combat_loop()
+                end
+                if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
+            end)
+            cm.hud.install_key_handler()
+
+            cm_add_class_post("screens/playerhud", function(self)
+                if cm.hud and cm.hud.attach_hud then
+                    local ok_h, err_h = pcall(cm.hud.attach_hud, self)
+                    if not ok_h then report_error("HUD attach error: " .. tostring(err_h)) end
+                end
+                if cm.oracle and cm.oracle.attach_hud then
+                    local ok_o, err_o = pcall(cm.oracle.attach_hud, self)
+                    if not ok_o then report_error("Oracle HUD attach error: " .. tostring(err_o)) end
+                end
+            end)
+            cm_add_class_post("screens/mapscreen", function(self)
+                if cm.oracle and cm.oracle.attach_mapscreen then
+                    local ok_m, err_m = pcall(cm.oracle.attach_mapscreen, self)
+                    if not ok_m then report_error("MapScreen attach error: " .. tostring(err_m)) end
+                end
+            end)
+        end
+
+        function cm.on_boss_stop(reason)
+            if cm.boss_router and cm.boss_router.on_disengage then
+                pcall(cm.boss_router.on_disengage, reason)
+            end
+        end
+
+        function cm.on_disconnect()
+            if cm.oracle and cm.oracle.on_disconnect then pcall(cm.oracle.on_disconnect) end
+            if cm.hud and cm.hud.close_settings then pcall(cm.hud.close_settings) end
+            if cm.boss_router and cm.boss_router.on_disengage then pcall(cm.boss_router.on_disengage, "disconnected") end
+        end
+
+        function cm.watchdog_tick()
+            if not cm.initialized then return end
+            if not MCP_BRIDGE_INCLUDED and cm.oracle and cm.oracle.tick_standalone_survey then
+                pcall(cm.oracle.tick_standalone_survey)
+            end
+            local player = G.ThePlayer
+            local hud = player and player.HUD
+            if hud then
+                if cm.hud and cm.hud.update_hud then pcall(cm.hud.update_hud) end
+                if cm.oracle and cm.oracle.update_hud then pcall(cm.oracle.update_hud, hud) end
+            end
+        end
+    end)()
+end
 
 AddGamePostInit(function()
-    if task or G.TheNet:IsDedicated() then return end
-    print("[DST MCP] Starting client bridge " .. session)
+    if task or work_watchdog or G.TheNet:IsDedicated() then return end
+    print("[Constant Mind] Starting client adapter " .. adapter_version)
     if not G.TheGlobalInstance.components.updatelooper then G.TheGlobalInstance:AddComponent("updatelooper") end
     combat_loop = G.TheGlobalInstance.components.updatelooper
     install_manual_takeover()
     sync_combat_loop()
+    if cm.init then pcall(cm.init) end
     G.TheGlobalInstance:DoStaticPeriodicTask(0.001, function()
         local current = G.walltime()
         if last_frame_time then
@@ -9892,10 +10299,13 @@ AddGamePostInit(function()
         if map_unet.active_id ~= nil then
             if lifecycle() ~= "in_game" then
                 if map_unet.cancel then pcall(map_unet.cancel, "left_in_game") end
-            elseif not combat_rl.active and not rl_policy.active
-                and not ((combat and combat.paused) or (combat_api and combat_api.paused and combat_api.paused()))
-                and map_unet.tick then
-                pcall(map_unet.tick, 1.2)
+            else
+                local cur_scr = screen()
+                local map_screen_open = cur_scr ~= nil and cur_scr.name == "MapScreen"
+                local paused_ui = (combat and combat.paused) or (combat_api and combat_api.paused and combat_api.paused())
+                if not combat_rl.active and not rl_policy.active and (map_screen_open or not paused_ui) and map_unet.tick then
+                    pcall(map_unet.tick, 1.2)
+                end
             end
         end
     end, 0.001)
@@ -9904,13 +10314,16 @@ AddGamePostInit(function()
     work_watchdog = G.TheGlobalInstance:DoStaticPeriodicTask(0.1, function()
         watchdog_ticks = watchdog_ticks + 1
         local started = G.walltime()
-        if not transport.marker_failed then
+-- [[MCP_BRIDGE_BEGIN]]
+        if not transport.marker_failed and transport.update_marker then
             local marker_ok, marker_error = pcall(transport.update_marker)
             if not marker_ok then
                 transport.marker_failed = true
                 report_error("Connection marker: " .. tostring(marker_error))
             end
         end
+-- [[MCP_BRIDGE_END]]
+        if cm.watchdog_tick then pcall(cm.watchdog_tick) end
         if combat.owner_id then cave_light.protect_map() end
         if travel_camera.permitted then
             local ok, message = pcall(travel_camera.tick)
@@ -9944,12 +10357,16 @@ AddGamePostInit(function()
             local restored, message = pcall(restore_emergency_light)
             if not restored then emergency_light = nil; report_error("Emergency light failed: " .. tostring(message)) end
         end
-        if not in_guardian then
+-- [[MCP_BRIDGE_BEGIN]]
+        if MCP_BRIDGE_INCLUDED and not in_guardian then
             local armor_ok, armor_error = pcall(armor.watchdog)
             if not armor_ok then report_error("Native helmet update: " .. tostring(armor_error)) end
         end
-        local gifts_ok, gifts_error = pcall(update_gifts)
-        if not gifts_ok then report_error("Native present update: " .. tostring(gifts_error)) end
+        if MCP_BRIDGE_INCLUDED then
+            local gifts_ok, gifts_error = pcall(update_gifts)
+            if not gifts_ok then report_error("Native present update: " .. tostring(gifts_error)) end
+        end
+-- [[MCP_BRIDGE_END]]
         if not active or active.verb ~= "work" and active.verb ~= "ignite" and active.verb ~= "attack"
             and active.verb ~= "cook_meat" and active.verb ~= "cook_green_cap" and active.verb ~= "cook_blue_cap" and active.verb ~= "follow_cave_edge" then
             watchdog_ms = (G.walltime() - started) * 1000
@@ -9962,6 +10379,7 @@ AddGamePostInit(function()
         end
         watchdog_ms = (G.walltime() - started) * 1000
     end, 0.1)
+-- [[MCP_BRIDGE_BEGIN]]
     task = G.TheGlobalInstance:DoStaticPeriodicTask(0.25, function()
         local ok, message = pcall(exchange)
         if not ok then
@@ -9969,4 +10387,5 @@ AddGamePostInit(function()
             if active and not combat.encounter and not combat_rl.active then stop_player(); finish(active.id, "failed", nil, tostring(message)) end
         end
     end, 0.25)
+-- [[MCP_BRIDGE_END]]
 end)

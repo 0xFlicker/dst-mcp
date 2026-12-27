@@ -25,6 +25,9 @@ async function fixture(t, platform) {
   await writeFile(join(sourceDir, 'modmain.lua'), 'print("initial")\n');
   await writeFile(join(sourceDir, 'scripts', 'helper.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'boss_router.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_map_oracle.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_combat_hud.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_runtime.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_weights.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_lua_runtime.lua'), 'return {}\n');
@@ -53,6 +56,9 @@ for (const platform of ['win32', 'darwin']) {
       'modinfo.lua',
       join('scripts', 'helper.lua'),
       join('scripts', 'dst_mcp', 'control.lua'),
+      join('scripts', 'dst_mcp', 'boss_router.lua'),
+      join('scripts', 'dst_mcp', 'ui_map_oracle.lua'),
+      join('scripts', 'dst_mcp', 'ui_combat_hud.lua'),
       join('scripts', 'dst_mcp', 'combat_lua_runtime.lua'),
       join('scripts', 'dst_mcp', 'combat_lua_weights.lua'),
       join('scripts', 'dst_mcp', 'ag_lua_runtime.lua'),

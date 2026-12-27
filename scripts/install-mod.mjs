@@ -52,6 +52,9 @@ export async function installMod({ contentsDir, platform = process.platform, sou
   await regularFile(join(sourceDir, 'modinfo.lua'));
   await regularFile(join(sourceDir, 'modmain.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/control.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/boss_router.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/ui_map_oracle.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/ui_combat_hud.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/combat_lua_runtime.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/combat_lua_weights.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/ag_lua_runtime.lua'));
