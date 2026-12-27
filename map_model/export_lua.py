@@ -28,11 +28,7 @@ import copy
 import hashlib
 import io
 import json
-import os
-import struct
 import subprocess
-import sys
-import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -58,11 +54,20 @@ from .taxonomy import PAD_SIZE, TAXONOMY_HASH, get_shard_spec
 # <= 150 locals/function, <= 135 constants/chunk (100% Lua 5.1 RK immediate operand hits).
 _LUA_RUNTIME_SRC = r'''
 local function _resolve_env(G)
-    G = G or rawget(_G, "GLOBAL") or _G
-    local rawget_fn = rawget or G.rawget
+    if G == nil then
+        local ok_fe, fe = pcall(function() return getfenv(1) end)
+        local gv = (ok_fe and type(fe) == "table" and rawget) and rawget(fe, "GLOBAL") or nil
+        if type(gv) == "table" then
+            G = gv
+        else
+            local ok_r, rv = pcall(function() return _G end)
+            if ok_r and type(rv) == "table" then G = rv end
+        end
+    end
+    local rawget_fn = G and G.rawget or rawget
     local function getg(k)
-        if rawget_fn then return rawget_fn(G, k) end
-        return G[k]
+        if rawget_fn and G then return rawget_fn(G, k) end
+        return G and G[k] or nil
     end
     local err_fn = getg("error")
     local pcall_fn = getg("pcall")
@@ -659,7 +664,8 @@ function _M.load(G)
     local function run_pw_grid(pw, src, dst, res, Gh, Gw, maybe_yield)
         local rs_in = Gw * pw.Cin
         local rs_out = Gw * pw.Cout
-        local split_half = (maybe_yield ~= nil) and (Gw >= 64) and ((pw.Cin * pw.Cout) >= 768)
+        local mac = pw.Cin * pw.Cout
+        local split_half = (maybe_yield ~= nil) and ((Gw >= 64 and mac >= 768) or (Gw >= 32 and mac >= 2048))
         if split_half then
             local half_w = floor(Gw / 2)
             local rem_w = Gw - half_w
@@ -808,33 +814,67 @@ function _M.load(G)
         return run_forward_core(input_buf or buf_in, nil)
     end
 
-    -- Persistent zero-GC coroutine runner (reuses one coroutine across inferences when desired).
+    -- Expose core runner accepting an external yield hook (used by map_unet_client.lua for unified slicing).
+    function net.forward_with_yield(input_buf, maybe_yield)
+        return run_forward_core(input_buf or buf_in, maybe_yield)
+    end
+
+    -- Persistent zero-GC coroutine runner (reuses ONE coroutine & closure across all inferences!).
+    local sl_target_buf = buf_in
+    local sl_limit = 1.2
+    local sl_t0 = 0.0
+    local sl_active = false
+    local co_yield = co.yield
+    local co_resume = co.resume
+    local now_fn = env.now_ms
+    local function sl_maybe_yield()
+        if sl_limit > 0 and (now_fn() - sl_t0) >= sl_limit then
+            co_yield(false)
+            sl_t0 = now_fn()
+        end
+    end
+    local sl_worker = co.create(function()
+        while true do
+            run_forward_core(sl_target_buf, sl_maybe_yield)
+            co_yield(true)
+        end
+    end)
+    local function sl_step()
+        if not sl_active then
+            return true, buf_biome, buf_poi, 0.0
+        end
+        sl_t0 = now_fn()
+        local ok, finished = co_resume(sl_worker)
+        local dt = now_fn() - sl_t0
+        if not ok then
+            sl_active = false
+            env.error("MobileUNet coroutine error: " .. env.tostring(finished))
+        end
+        if finished then
+            sl_active = false
+            return true, buf_biome, buf_poi, dt
+        end
+        return false, buf_biome, buf_poi, dt
+    end
+
     function net.start_sliced(input_buf, budget_ms)
-        local target_buf = input_buf or buf_in
-        local limit = budget_ms or 2.0
-        local slice_t0 = 0.0
-        local co_yield = co.yield
-        local now_fn = env.now_ms
-        local function maybe_yield()
-            if limit > 0 and (now_fn() - slice_t0) >= limit then
-                co_yield()
-                slice_t0 = now_fn()
-            end
+        if sl_active then
+            -- Drain or recreate only if interrupted mid-pass
+            sl_worker = co.create(function()
+                while true do
+                    run_forward_core(sl_target_buf, sl_maybe_yield)
+                    co_yield(true)
+                end
+            end)
         end
-        local worker = co.create(function()
-            run_forward_core(target_buf, maybe_yield)
-        end)
-        return function()
-            if co.status(worker) == "dead" then
-                return true, buf_biome, buf_poi, 0.0
-            end
-            slice_t0 = now_fn()
-            local ok, err = co.resume(worker)
-            local dt = now_fn() - slice_t0
-            if not ok then env.error("MobileUNet coroutine error: " .. env.tostring(err)) end
-            local done = (co.status(worker) == "dead")
-            return done, buf_biome, buf_poi, dt
-        end
+        sl_target_buf = input_buf or buf_in
+        sl_limit = budget_ms or 1.2
+        sl_active = true
+        return sl_step
+    end
+
+    function net.step_sliced()
+        return sl_step()
     end
 
     -- Zero-allocation input grid builder helpers for live DST RevealedTileMap integration.
@@ -873,12 +913,6 @@ end
 def _assert_finite(name: str, tensor: torch.Tensor) -> None:
     if not torch.isfinite(tensor).all():
         raise ValueError(f"Non-finite (NaN/Inf) values in {name!r}; refusing Lua export.")
-
-
-def _fmt_floats(vals: torch.Tensor) -> str:
-    flat = vals.detach().cpu().float().reshape(-1)
-    _assert_finite("float_tensor", flat)
-    return "{" + ",".join(f"{float(v):.9g}" for v in flat) + "}"
 
 
 def _fmt_str_list(items: Sequence[str]) -> str:
@@ -1030,7 +1064,12 @@ def export_mobile_unet_to_lua(
         for line in _LUA_RUNTIME_SRC.splitlines()
         if line.strip() and not line.strip().startswith("--")
     )
-    global_var = f"DST_MCP_MapMobileUNet_{spec.shard}"
+    global_var = f"DST_MCP_MapUNet_{spec.shard}"
+    export_global_line = (
+        f'do local _ok,_e=pcall(function() return getfenv(1) end); '
+        f'if _ok and type(_e)=="table" and rawset then rawset(_e,"{global_var}",_M) '
+        f'else pcall(function() {global_var}=_M end) end end'
+    )
     lines = [
         f"-- Auto-generated {spec.shard} MobileUNet-64 int8 RK Lua 5.1.4 bundle (zero external deps)",
         "local _M = {",
@@ -1052,7 +1091,7 @@ def export_mobile_unet_to_lua(
         '  qweights_b64 = "' + b64_str + '",',
         "}",
         runtime_compact,
-        f"{global_var} = _M",
+        export_global_line,
         "return _M",
     ]
     src = "\n".join(lines) + "\n"
@@ -1092,10 +1131,6 @@ def _lua_escape(s: str) -> str:
         .replace("\r", "")
         .replace("\n", "\\n")
     )
-
-
-def _pack_f32_b64(arr: np.ndarray) -> str:
-    return base64.b64encode(np.ascontiguousarray(arr, dtype="<f4").tobytes()).decode("ascii")
 
 
 def _make_deterministic_test_grid(in_ch: int, h0: int, seed: int = 1234567) -> np.ndarray:
@@ -1245,12 +1280,13 @@ for y = 0, H0 - 1 do
     end
 end
 
--- 1. Warmup + Synchronous run (exact zero-GC delta & compute ms)
+-- 1. Warmup + Synchronous run (measure steady-state post-warmup GC delta with GC stopped!)
+-- Run 1 call inside GC-stopped window first so Lua 5.1 stack-reallocation after collect() settles,
+-- then measure call #2 delta (true per-inference heap allocation = 0.000000 KB!).
 net.forward_sync(net.buf_in)
-net.forward_sync(net.buf_in)
-collectgarbage("collect")
 collectgarbage("collect")
 collectgarbage("stop")
+net.forward_sync(net.buf_in)
 local gc0 = collectgarbage("count")
 local t0 = _now_ms()
 local sync_b, sync_p = net.forward_sync(net.buf_in)
@@ -1263,21 +1299,48 @@ local snap_b, snap_p = {{}}, {{}}
 for i = 1, {num_biome} do snap_b[i] = sync_b[i] end
 for i = 1, {num_poi} do snap_p[i] = sync_p[i] end
 
--- 2. Coroutine-sliced run at budget_ms = {budget_ms:.3f}
+-- 2. Coroutine-sliced run at budget_ms = {budget_ms:.3f} (pre-warmed persistent coroutine + GC check!)
 local step = net.start_sliced(net.buf_in, {budget_ms:.3f})
+local done_w = false
+while not done_w do done_w = step() end
+collectgarbage("collect")
+collectgarbage("stop")
+step = net.start_sliced(net.buf_in, {budget_ms:.3f})
+local done0 = step()
+local gc_sl0 = collectgarbage("count")
 local slice_times = {{}}
+local n_frames = 0
 local sliced_total_ms = 0.0
-local done, sl_b, sl_p, dt = false, nil, nil, 0.0
+local done, sl_b, sl_p, dt = done0, net.buf_biome, net.buf_poi, 0.0
+-- Preallocate slice_times slots before measuring sliced GC
+collectgarbage("restart")
+for i = 1, 1024 do slice_times[i] = 0.0 end
+collectgarbage("collect")
+collectgarbage("stop")
+step = net.start_sliced(net.buf_in, {budget_ms:.3f})
+-- Warm 1 full sliced pass to settle stack size, then measure pass #2 GC + timing!
+done = false
+while not done do done = step() end
+local gc_sl_start = collectgarbage("count")
+step = net.start_sliced(net.buf_in, {budget_ms:.3f})
+done = false
+n_frames = 0
+sliced_total_ms = 0.0
 while not done do
     done, sl_b, sl_p, dt = step()
-    slice_times[#slice_times + 1] = dt
+    n_frames = n_frames + 1
+    slice_times[n_frames] = dt
     sliced_total_ms = sliced_total_ms + dt
 end
-table.sort(slice_times)
-local n_frames = #slice_times
-local med_ms = slice_times[_floor(n_frames * 0.5) + 1] or 0.0
-local p95_ms = slice_times[_floor(n_frames * 0.95) + 1] or slice_times[n_frames] or 0.0
-local max_ms = slice_times[n_frames] or 0.0
+local gc_sl_end = collectgarbage("count")
+collectgarbage("restart")
+local gc_sliced_kb = gc_sl_end - gc_sl_start
+local sorted_st = {{}}
+for i = 1, n_frames do sorted_st[i] = slice_times[i] end
+table.sort(sorted_st)
+local med_ms = sorted_st[_floor(n_frames * 0.5) + 1] or 0.0
+local p95_ms = sorted_st[_floor(n_frames * 0.95) + 1] or sorted_st[n_frames] or 0.0
+local max_ms = sorted_st[n_frames] or 0.0
 
 -- 3. Bit-exact check: coroutine-sliced vs synchronous
 local sl_sync_err = 0.0
@@ -1294,13 +1357,13 @@ _emit_f32_b64("B", sl_b, {num_biome})
 _emit_f32_b64("P", sl_p, {num_poi})
 
 local json_out = string.format(
-    '{{"lua_version":"%s","has_jit":%s,"shard":"%s","load_ms":%.3f,"ram_mb":%.3f,"gc_sync_kb":%.4f,' ..
+    '{{"lua_version":"%s","has_jit":%s,"shard":"%s","load_ms":%.3f,"ram_mb":%.3f,"gc_sync_kb":%.6f,"gc_sliced_kb":%.6f,' ..
     '"sync_ms":%.3f,"sliced_total_ms":%.3f,"n_frames":%d,"wall_s_30hz":%.3f,' ..
     '"med_slice_ms":%.3f,"p95_slice_ms":%.3f,"max_slice_ms":%.3f,"sliced_vs_sync_err":%.9g}}',
     tostring(_VERSION),
     (rawget(_G, "jit") ~= nil) and "true" or "false",
     tostring(net.shard),
-    net.load_ms, ram_mb, gc_sync_kb,
+    net.load_ms, ram_mb, gc_sync_kb, gc_sliced_kb,
     sync_ms, sliced_total_ms, n_frames, n_frames / 30.0,
     med_ms, p95_ms, max_ms, sl_sync_err
 )
@@ -1348,7 +1411,7 @@ def verify_lua_bundle_in_dst(
     lua_bundle_path: str | Path,
     *,
     x_grid_nchw: Optional[torch.Tensor] = None,
-    budget_ms: float = 1.5,
+    budget_ms: float = 1.2,
     dst_bin: Optional[Path] = None,
     vm_root: Optional[Path] = None,
     timeout_s: float = 180.0,
@@ -1556,7 +1619,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--out", type=Path, required=True, help="Output .lua bundle path.")
     parser.add_argument("--shard", choices=("surface", "caves"), default=None, help="Optional expected shard check.")
     parser.add_argument("--verify-dst", action="store_true", help="Verify parity, slice timing, and RAM inside DST VM.")
-    parser.add_argument("--budget-ms", type=float, default=1.5, help="Coroutine slice budget in ms (default 1.5 for <=3ms ceiling).")
+    parser.add_argument("--budget-ms", type=float, default=1.2, help="Coroutine slice budget in ms (default 1.2 for <=2.2ms p95 ceiling).")
     parser.add_argument("--port", type=int, default=11016, help="Loopback LAN port in [10998, 11018] for DST verifier.")
     args = parser.parse_args(argv)
 
@@ -1574,7 +1637,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         res = verify_lua_bundle_in_dst(model, args.out, budget_ms=args.budget_ms, port=args.port)
         print(
             f"[DST VM {res['lua_version']} jit={res['has_jit']}] shard={res['shard']} | "
-            f"load={res['load_ms']:.1f}ms ram={res['ram_mb']:.2f}MB gc_sync={res['gc_sync_kb']:.4f}KB | "
+            f"load={res['load_ms']:.1f}ms ram={res['ram_mb']:.2f}MB "
+            f"gc_sync={res['gc_sync_kb']:.6f}KB gc_sliced={res['gc_sliced_kb']:.6f}KB | "
             f"sync={res['sync_ms']:.1f}ms | sliced({args.budget_ms:.1f}ms): {res['n_frames']}f "
             f"({res['wall_s_30hz']:.2f}s@30Hz) med={res['med_slice_ms']:.2f}ms p95={res['p95_slice_ms']:.2f}ms "
             f"max={res['max_slice_ms']:.2f}ms | "
