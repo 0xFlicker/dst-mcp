@@ -1032,7 +1032,7 @@ export class CombatTrial {
               'clockwork_pair', 'clockwork_trio', 'knight_pair', 'knight_trio',
               'bishop_pair', 'bishop_trio', 'rook_pair', 'rook_trio',
               'shadow_pair', 'shadow_trio', 'crawlinghorror_pair', 'crawlinghorror_trio',
-              'terrorbeak_pair', 'terrorbeak_trio', 'monkey_pack',
+              'terrorbeak_pair', 'terrorbeak_trio', 'monkey_pack', 'long_wave_gauntlet',
             ]);
             const needsExplicitTargets = targetIds.length === 1
               || isBeefaloPair(scenario)

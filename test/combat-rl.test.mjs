@@ -5032,12 +5032,19 @@ TEST_RESULT = jsonenv.encode_compliant({
     };
     const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x6cb3fee76282b657', obs_schema_hash: '0xe083e85c872fc41c' });
 
-    const runMockScenario = async (scenarioName, initialMobs, receiptReason, killCount) => {
+    const runMockScenario = async (scenarioName, initialMobs, receiptReason, killCount, armorPct = 1) => {
+      const armedBase = {
+        ...base,
+        inventory: {
+          ...base.inventory,
+          equipped: { ...base.inventory.equipped, body: { prefab: 'armorwood', percent: armorPct } },
+        },
+      };
       const obsQueue = [
         { ...base, mobs: [] }, // baseline verifyLoadout
-        { ...base, mobs: initialMobs },
+        { ...armedBase, mobs: initialMobs },
         {
-          ...base, mobs: [],
+          ...armedBase, mobs: [],
           combat_rl: {
             active: false,
             last_receipt: {
@@ -5090,6 +5097,17 @@ TEST_RESULT = jsonenv.encode_compliant({
     assert.equal(hw.arm.args.mode, 'clear_hostiles', 'Wave scenario hound_wave must stay in clear_hostiles mode');
     assert.equal(hw.arm.args.target_ids, undefined, 'Wave scenario hound_wave must omit target_ids');
     assert.equal(hw.res.outcome, 'low_damage_win');
+
+    const lwg = await runMockScenario('long_wave_gauntlet', [
+      { target_id: 'g-1', prefab: 'spider', distance: 12, attackable: true, hostile: true },
+      { target_id: 'g-2', prefab: 'spider_warrior', distance: 13, attackable: true, hostile: true },
+      { target_id: 'g-3', prefab: 'hound', distance: 14, attackable: true, hostile: true },
+      { target_id: 'g-4', prefab: 'firehound', distance: 15, attackable: true, hostile: true },
+      { target_id: 'g-5', prefab: 'worm', distance: 16, attackable: true, hostile: true },
+    ], 'targets_eliminated', 5, 0.4);
+    assert.equal(lwg.arm.args.mode, 'engage_target', 'long_wave_gauntlet spawns all 5 mobs upfront and must arm engage_target');
+    assert.deepEqual(lwg.arm.args.target_ids, ['g-1', 'g-2', 'g-3', 'g-4', 'g-5']);
+    assert.equal(lwg.res.outcome, 'low_damage_win');
   } finally {
     await rm(rootTrial, { recursive: true, force: true });
   }
