@@ -337,6 +337,8 @@ RAW_ANIM_TO_UNIFIED: dict[str, int] = {
     "were_idle_loop": ANIM_IDLE,
     "halloween_idle_loop": ANIM_IDLE,
     "idle_flight_loop": ANIM_IDLE,
+    "idle_blink": ANIM_IDLE,
+    "hungry": ANIM_IDLE,
     "pollinate": ANIM_IDLE,
     "land": ANIM_IDLE,
     "take_off": ANIM_IDLE,

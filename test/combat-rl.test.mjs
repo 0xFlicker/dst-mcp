@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.22.3", "Expected adapter version 0.22.3")
+assert(last_exchange_obs.observation.adapter.version == "0.22.4", "Expected adapter version 0.22.4")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.22.3');
+  assert.equal(out.adapter_version, '0.22.4');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -3645,8 +3645,7 @@ modenv = {
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
 
--- 1) P0-2 + P1-5: Arm with loot_mode="none" while frog is present -> ground meat MUST NOT be blanket-tagged as dropped_gear!
---    Also check 3-way contested-loot parity (aggro hound=false, idle hound 30u, aggro werepig=true, idle monkey twigs=true, aggro monkey twigs=false)!
+-- 1) P0-2 + #334 P1: Arm with loot_mode="none" while frog is present -> ground meat/twigs MUST NOT be emitted as ambient supply clutter or blanket-tagged as dropped_gear!
 hound_idle._opts.valid = false -- first check aggro hound alone vs l_meat_near_aggro_hound!
 exchange_tick()
 exchange_cb(jsonenv.encode_compliant({
@@ -3654,6 +3653,20 @@ exchange_cb(jsonenv.encode_compliant({
     control = {bridge_id = "b1", intent = "release"},
     combat_mode = {
         active = true, backend = "rl", mode = "clear_hostiles", loot_mode = "none",
+        url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "r10-0",
+    },
+}), true, 200)
+crl_task()
+clock = clock + 0.2; crl_task()
+local f_none = sent_frames[#sent_frames]
+
+-- Switch to loot_mode="all_drops" to check 3-way contested-loot parity (aggro hound=false, aggro werepig=true, idle monkey twigs=true, aggro monkey twigs=false)!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq,
+    control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {
+        active = true, backend = "rl", mode = "clear_hostiles", loot_mode = "all_drops",
         url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "r10-1",
     },
 }), true, 200)
@@ -3758,6 +3771,7 @@ exchange_tick()
 local ambush_after_scoped_disarm = last_exchange_obs.observation.combat_rl
 
 TEST_RESULT = jsonenv.encode_compliant({
+    f_none = f_none,
     f_parity = f_parity,
     pickup_rpcs = pickup_rpcs,
     defend_active_at_20u = defend_active_at_20u,
@@ -3769,7 +3783,8 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  // P0-2: frog presence without inventory loss MUST NOT blanket-tag ground items as dropped_gear under loot_mode="none"!
+  // #334 P1 + P0-2: Under loot_mode="none", ambient supply clutter (twigs/meat) MUST NOT be emitted into frame.loot, and frog presence MUST NOT blanket-tag ground items as dropped_gear!
+  assert.equal(out.f_none.loot.length, 0, `#334 P1: loot_mode="none" must emit 0 ambient supply tokens, got ${JSON.stringify(out.f_none.loot)}`);
   assert.equal(out.f_parity.loot.some(l => l.dropped_gear === true), false, 'P0-2: frog presence alone must NEVER blanket-tag ground items as dropped_gear');
   // P1-5: 3-way contested-loot parity!
   const byId = Object.fromEntries(out.f_parity.loot.map(l => [l.id, l]));
@@ -4661,7 +4676,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   const cancelledJob2 = luaOut.after_broken_results.find(r => r.id === 'lua-job-2');
   assert.ok(cancelledJob2 && cancelledJob2.status === 'cancelled', `#295 P1 #2: throwing crl_build_receipt MUST still cancel MCP job, got ${JSON.stringify(cancelledJob2)}`);
 
-  // 1b) #295 P2: combat_lua_runtime.lua MUST require numeric qweight_bytes (reject missing qweight_bytes == nil)!
+  // 1b) #295 P2 + #334 P2: combat_lua_runtime.lua MUST require numeric qweight_bytes AND map SGtallbird idle_blink/hungry -> ANIM_IDLE(0)!
   const runtimeSrc = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
   const qwbL = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(qwbL);
@@ -4679,6 +4694,19 @@ local ok, err = pcall(M.load, {
     layers = {}, norms = {}, scalars = {},
 }, G)
 assert(not ok and tostring(err):find("qweight_bytes"), "Expected qweight_bytes rejection, got: " .. tostring(err))
+local enc = M.create_encoder(G)
+local fr_tb = enc.extract_frame({
+    sim_t = 1.0, goal = {mode = "engage_target", target_ids = {"11"}},
+    p = {x = 0, z = 0, hp = 150, max_hp = 150, inv = {}},
+    mobs = {
+        {id = "11", prefab = "tallbird", x = 8, z = 0, anim = "idle_blink", can_see = true},
+        {id = "12", prefab = "tallbird", x = 9, z = 0, anim = "hungry", can_see = true},
+    },
+    hazards = {}, loot = {},
+})
+-- MOB_OFFSET=84 (+1 in Lua = 85), anim one-hot starts at +16 (0-based) => index 85+16=101 for ANIM_IDLE(0), slot 1 = 101+32=133
+assert(fr_tb.obs[101] == 1.0, "Expected idle_blink -> ANIM_IDLE(0), got " .. tostring(fr_tb.obs[101]))
+assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostring(fr_tb.obs[133]))
 `));
   assert.equal(qwbStatus, 0, qwbStatus === 0 ? '' : to_jsstring(lua.lua_tostring(qwbL, -1)));
 
@@ -4747,7 +4775,7 @@ assert(not ok and tostring(err):find("qweight_bytes"), "Expected qweight_bytes r
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.22.3' },
+      lifecycle: 'in_game', adapter: { version: '0.22.4' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },

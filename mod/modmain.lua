@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.3"
+local adapter_version = "0.22.4"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -5784,7 +5784,7 @@ do
         "halloween_run_pre", "halloween_walk_pre", "halloween_walk_loop", "halloween_walk_pst",
         "jump_pre", "jump", "jump_pst", "fly_loop", "flight_cycle", "roll_pre", "roll_loop", "roll_pst",
         -- IDLE & OTHER
-        "idle_angry", "were_idle_loop", "halloween_idle_loop", "idle_flight_loop", "idle_loop", "idle",
+        "idle_angry", "were_idle_loop", "halloween_idle_loop", "idle_flight_loop", "idle_blink", "hungry", "idle_loop", "idle",
         "pollinate", "land", "take_off", "death", "action", "peek", "make_molehill", "ruinsrespawn",
     }
     -- Quick-heal vs meat-heal preference tables (blue_cap_cooked is -3 HP and MUST be excluded!).
@@ -6940,7 +6940,7 @@ do
             if frog_stolen then l_tier, l_kind = 0, 0
             elseif is_urgent then l_tier, l_kind = 1, 1
             elseif (lm_wanted and in_opt) or (lmode == "all_drops" and not is_supply) then l_tier, l_kind = 2, 2
-            elseif is_supply then l_tier, l_kind = 3, 3 end
+            elseif is_supply and (lmode == "all_drops" or is_wanted) then l_tier, l_kind = 3, 3 end
             if l_tier ~= nil then
                 seen_loot_ids[id_str] = true
                 local is_stk = (ent.replica and ent.replica.stackable ~= nil)

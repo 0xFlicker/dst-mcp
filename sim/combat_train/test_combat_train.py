@@ -819,6 +819,9 @@ class TestCombatFrameObsTracker(unittest.TestCase):
             map_unified_anim("hide_loop", SPECIES_NAME_TO_ID["slurtle"], {"shell": True}),
             ANIM_SHELL_HIDE,
         )
+        # #334 P2: SGtallbird idle_blink / hungry map to ANIM_IDLE (0), not ANIM_OTHER (9).
+        self.assertEqual(map_unified_anim("idle_blink", SPECIES_NAME_TO_ID["tallbird"], {}), 0)
+        self.assertEqual(map_unified_anim("hungry", SPECIES_NAME_TO_ID["tallbird"], {}), 0)
 
         tracker = CombatFrameObsTracker()
         m_base = {"id": "77", "prefab": "bishop_nightmare", "x": 6.0, "z": 0.0, "hostile": True, "can_see": True}

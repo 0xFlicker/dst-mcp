@@ -1190,7 +1190,7 @@ T.SUPPLY_LOOT_PREFABS = {
 
 T.RAW_ANIM_TO_UNIFIED = {
     idle = 0, idle_loop = 0, idle_angry = 0, were_idle_loop = 0, halloween_idle_loop = 0,
-    idle_flight_loop = 0, pollinate = 0, land = 0, take_off = 0,
+    idle_flight_loop = 0, idle_blink = 0, hungry = 0, pollinate = 0, land = 0, take_off = 0,
     walk_pre = 1, walk_loop = 1, walk_pst = 1, run_pre = 1, run_loop = 1, run_pst = 1, run2_pst = 1,
     were_walk_pre = 1, were_walk_loop = 1, were_walk_pst = 1,
     were_run_pre = 1, were_run_loop = 1, were_run_pst = 1,
