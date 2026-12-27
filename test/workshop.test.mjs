@@ -339,6 +339,11 @@ local minimap_visible = false
 local minimap_zoom = 1.0
 local minimap_handle = "HANDLE_MM_1"
 local other_minimap_mod = false
+local rmb_down = false
+local cursor_pos = {x = 0, y = 0}
+local indicator_calls = {}
+local map_zoom_pressed = false
+local map_update_saw_zoom = false
 local function noop() end
 
 -- Minimal Widget / Image / Text / ImageButton / Screen mock matching DST Build 768999 API
@@ -352,16 +357,23 @@ local function make_widget(kind, name)
         focus = false,
         x = 0, y = 0, z = 0,
         w = 10, h = 10, rot = 0,
+        scale_on_focus = true,
+        forced_size = nil,
+        world_scale = {x = 0.5, y = 0.5},
         tint = {1, 1, 1, 1},
         text = "",
-        inst = {ImageWidget = {SetTextureHandle = function(self, h) self._handle = h end}},
     }
+    w.inst = {ImageWidget = {SetTextureHandle = function(self, h) self._handle = h; w.w = 64; w.h = 64 end}}
     function w:AddChild(child) child.parent = self; self.children[#self.children + 1] = child; return child end
     function w:Show() self.visible = true end
     function w:Hide() self.visible = false end
     function w:SetPosition(x, y, z) self.x, self.y, self.z = x or 0, y or 0, z or 0 end
     function w:GetPosition() return {x = self.x, y = self.y, z = self.z, Get = function() return self.x, self.y, self.z end} end
+    function w:GetWorldScale() return self.world_scale end
     function w:SetSize(ww, hh) self.w, self.h = ww, hh end
+    function w:ForceImageSize(ww, hh) self.forced_size = {ww, hh}; self.w, self.h = ww, hh end
+    function w:SetImageNormalColour(r, g, b, a) self.normal_colour = {r, g, b, a} end
+    function w:SetImageFocusColour(r, g, b, a) self.focus_colour = {r, g, b, a} end
     function w:SetScale() end
     function w:SetRotation(r) self.rot = r end
     function w:SetTint(r, g, b, a) self.tint = {r, g, b, a} end
@@ -377,8 +389,28 @@ local function make_widget(kind, name)
     function w:SetVAnchor() end
     function w:SetScaleMode() end
     function w:SetBlendMode() end
-    function w:MoveToBack() end
-    function w:MoveToFront() end
+    function w:MoveToBack()
+        if not self.parent then return end
+        local list = self.parent.children
+        for i = 1, #list do
+            if list[i] == self then
+                table.remove(list, i)
+                table.insert(list, 1, self)
+                break
+            end
+        end
+    end
+    function w:MoveToFront()
+        if not self.parent then return end
+        local list = self.parent.children
+        for i = 1, #list do
+            if list[i] == self then
+                table.remove(list, i)
+                list[#list + 1] = self
+                break
+            end
+        end
+    end
     return w
 end
 
@@ -402,6 +434,15 @@ end
 
 local spider = make_mob(701, "spider", 5, 0, true)
 local minotaur = make_mob(702, "minotaur", 14, 0, false)
+local chester = {
+    GUID = 704, prefab = "chester",
+    IsValid = function() return true end,
+    HasTag = function(_, tag) return tag == "companion" or tag == "_combat" end,
+    entity = {IsVisible = function() return true end},
+    Transform = {GetWorldPosition = function() return 3, 0, 0 end, GetRotation = function() return 0 end},
+    replica = {combat = {GetTarget = function() return nil end}},
+    GetPhysicsRadius = function() return 0.5 end,
+}
 local altar = {
     GUID = 703, prefab = "ancient_altar",
     IsValid = function() return true end,
@@ -425,13 +466,15 @@ G = {
     json = jsonenv,
     UIFONT = "talkingfont", BODYTEXTFONT = "talkingfont",
     ANCHOR_MIDDLE = 0, ANCHOR_LEFT = 1, ANCHOR_TOP = 1, ANCHOR_BOTTOM = 2,
-    SCALEMODE_PROPORTIONAL = 1, SCALEMODE_FILLSCREEN = 0,
+    SCALEMODE_PROPORTIONAL = 2, SCALEMODE_FILLSCREEN = 1,
     BLENDMODE = {Additive = 1},
     FRAMES = 1 / 30,
     CONTROL_MOVE_UP = 1, CONTROL_MOVE_DOWN = 2, CONTROL_MOVE_LEFT = 3, CONTROL_MOVE_RIGHT = 4,
     CONTROL_PRIMARY = 5, CONTROL_SECONDARY = 6, CONTROL_ZOOM_IN = 9, CONTROL_ZOOM_OUT = 10,
+    CONTROL_MAP_ZOOM_IN = 60, CONTROL_MAP_ZOOM_OUT = 61,
     CONTROL_ATTACK = 30,
     MOUSEBUTTON_LEFT = 1000, MOUSEBUTTON_RIGHT = 1001,
+    MOUSEBUTTON_SCROLLUP = 1003, MOUSEBUTTON_SCROLLDOWN = 1004,
     KEY_1 = 49, KEY_2 = 50, KEY_3 = 51, KEY_4 = 52, KEY_5 = 53, KEY_6 = 54, KEY_7 = 55, KEY_8 = 56, KEY_9 = 57, KEY_0 = 48,
     KEY_ESCAPE = 27, KEY_BACKSPACE = 8, KEY_DELETE = 127,
     STRINGS = {UI = {CONTROLSSCREEN = {INPUTS = {[1] = {[106] = "J", [114] = "R", [111] = "O", [119] = "W"}}}}},
@@ -440,7 +483,10 @@ G = {
     walltime = function() real_clock = real_clock + 0.0004; return real_clock end,
     IsPaused = function() return is_paused end,
     OnNetworkDisconnect = function() end,
-    GetIndicatorLocationAndAngle = function(_, tx, tz, w, h) return w - 40, h * 0.5, 45 end,
+    GetIndicatorLocationAndAngle = function(_, tx, tz, w, h)
+        indicator_calls[#indicator_calls + 1] = {tx = tx, tz = tz, w = w, h = h}
+        return 1200, 360, 45
+    end,
     TheFrontEnd = {
         textProcessorWidget = nil,
         GetActiveScreen = function() return current_screen end,
@@ -450,6 +496,7 @@ G = {
         end,
         PushScreen = function(_, s) pushed_screens[#pushed_screens + 1] = s; current_screen = s end,
         PopScreen = function(_, s)
+            if s and s.OnDestroy then s:OnDestroy() end
             if current_screen == s then current_screen = G.ThePlayer and G.ThePlayer.HUD or nil end
         end,
         overlayroot = make_widget("OverlayRoot"),
@@ -475,6 +522,12 @@ G = {
         AddKeyHandler = function(_, fn) key_handlers[#key_handlers + 1] = fn; return fn end,
         GetWorldEntityUnderMouse = function() return hovered_world_ent end,
         GetHUDEntityUnderMouse = function() return hovered_hud_widget and {widget = hovered_hud_widget} or nil end,
+        IsControlPressed = function(_, ctrl)
+            if ctrl == 60 or ctrl == 61 then return map_zoom_pressed end
+            return false
+        end,
+        IsMouseDown = function(_, btn) return btn == 1001 and rmb_down end,
+        GetScreenPosition = function() return cursor_pos end,
     },
     TheGlobalInstance = {
         components = {},
@@ -495,7 +548,10 @@ G = {
     TheSim = {
         FindEntities = function() return world_ents end,
         GetScreenSize = function() return 1280, 720 end,
-        GetScreenPos = function(_, x, _, z) return 640 + x * 20, 360 + z * 20 end,
+        GetScreenPos = function(_, x, _, z)
+            if math.abs(x) > 15 or math.abs(z) > 15 then return 2000, 2000 end
+            return 640 + x * 20, 360 + z * 20
+        end,
         SetPersistentString = function(_, name, val) persistent_store[name] = val end,
         GetPersistentString = function(_, name, cb)
             local v = persistent_store[name]
@@ -547,7 +603,7 @@ G = {
     ACTIONS = {WALKTO = {code = 11}, ATTACK = {code = 12}, EQUIP = {code = 13}, PICKUP = {code = 14}, TOSS = {code = 15}, ADDFUEL = {code = 16}, RUMMAGE = {code = 17}, EAT = {code = 18}},
     AllRecipes = {torch = {name = "torch", product = "torch", rpc_id = 101, ingredients = {}, level = {}}},
     SendRPCToServer = function(code, a1, a2) sent_rpcs[#sent_rpcs + 1] = {code = code, a1 = a1, a2 = a2} end,
-    Ents = {[501] = hambat, [502] = hat, [503] = lantern, [701] = spider, [702] = minotaur, [703] = altar},
+    Ents = {[501] = hambat, [502] = hat, [503] = lantern, [701] = spider, [702] = minotaur, [703] = altar, [704] = chester},
 }
 
 -- Strict.lua trap on G: any undeclared global read/write in any module throws immediately!
@@ -569,12 +625,16 @@ setmetatable(G, {
     end,
 })
 
+-- Mirror real Build 768999 PlayerHud._ctor: controls is NIL until SetMainCharacter!
 local hud_obj = make_widget("PlayerHud", "HUD")
-hud_obj.controls = {
-    topright_root = make_widget("TopRightRoot"),
-    bottomright_root = make_widget("BottomRightRoot"),
-    mapcontrols = {minimapBtn = make_widget("MinimapBtn")},
-}
+hud_obj.controls = nil
+hud_obj.SetMainCharacter = function(self)
+    self.controls = {
+        topright_root = make_widget("TopRightRoot"),
+        bottomright_root = make_widget("BottomRightRoot"),
+        mapcontrols = {minimapBtn = make_widget("MinimapBtn")},
+    }
+end
 hud_obj.HasInputFocus = function() return has_input_focus end
 hud_obj.IsMapScreenOpen = function() return current_screen and current_screen.name == "MapScreen" end
 current_screen = hud_obj
@@ -699,23 +759,45 @@ local function find_widget(root, target_name)
     return nil
 end
 
+-- P0-1: Before SetMainCharacter creates hud.controls, pill & cmm MUST NOT fall back off-screen onto hud_obj!
+assert(find_widget(hud_obj, "ConstantMindHudPill") == nil, "P0-1: HUD pill must wait for SetMainCharacter(controls)")
+assert(find_widget(hud_obj, "ConstantMindMiniMap") == nil, "P0-1: Corner minimap must wait for SetMainCharacter(controls)")
+hud_obj:SetMainCharacter(G.ThePlayer)
+
 local pill = find_widget(hud_obj.controls.topright_root, "ConstantMindHudPill")
-assert(pill ~= nil, "HUD pill must attach to topright_root")
+assert(pill ~= nil, "P0-1: HUD pill must attach to topright_root on SetMainCharacter")
+assert(pill.x == -290 and pill.y == -32, "P0-1: HUD pill default offset must clear vanilla clock sidepanel")
 local state_txt = pill.children[2]
 assert(state_txt.text == "OFF", "Initial pill state must be OFF (Passive Guard defaults OFF), got " .. tostring(state_txt.text))
+-- P0-5: Verify ImageButton ForceImageSize + scale_on_focus = false on HUD buttons
+local cfg_btn = pill.children[3]
+assert(cfg_btn.scale_on_focus == false and cfg_btn.forced_size ~= nil, "P0-5: ImageButton must use ForceImageSize & scale_on_focus=false")
 local cmm = find_widget(hud_obj.controls.bottomright_root, "ConstantMindMiniMap")
-assert(cmm ~= nil and cmm.visible == false, "Optional corner minimap must default to hidden")
+assert(cmm ~= nil and cmm.visible == false, "P0-1: Optional corner minimap must attach to bottomright_root and default to hidden")
+assert(cmm.y == 225, "P0-1: Corner minimap default y must clear vanilla mapcontrols")
 
 -- 1. Standalone Map Oracle local 1.0s survey + sliced inference during MapScreen autopause!
 clock = clock + 1.5
 watchdog_tick()
 local map_scr = make_widget("MapScreen", "MapScreen")
 map_scr.minimap = make_widget("MiniMapRoot")
+map_scr.minimap.bg = map_scr.minimap:AddChild(make_widget("Image", "map.tex"))
+map_scr.minimap.img = map_scr.minimap:AddChild(make_widget("Image", "minimap_img"))
+map_scr.decorationrootstatic = map_scr.minimap:AddChild(make_widget("Widget", "decorationrootstatic"))
 map_scr.minimap.GetZoom = function() return 2.0 end
 map_scr.decorationdata = {dirty = true}
+map_scr.OnUpdate = function(self, dt)
+    map_update_saw_zoom = G.TheInput:IsControlPressed(G.CONTROL_MAP_ZOOM_IN)
+end
 current_screen = map_scr
 is_paused = true -- simulate solo MapScreen autopause!
 class_hooks["screens/mapscreen"](map_scr)
+
+-- P0-2: Verify MapWidget Z-order is strictly [bg, img, ConstantMindMapOverlay, decorationrootstatic]!
+assert(map_scr.minimap.children[1] == map_scr.minimap.bg, "P0-2: map bg must stay at index 1")
+assert(map_scr.minimap.children[2] == map_scr.minimap.img, "P0-2: map img must stay at index 2")
+assert(map_scr.minimap.children[3].name == "ConstantMindMapOverlay", "P0-2: overlay must sit at index 3 above img and below decorationroot")
+assert(map_scr.minimap.children[4] == map_scr.decorationrootstatic, "P0-2: decorationrootstatic must stay on top at index 4")
 
 for i = 1, 700 do
     frame_tick()
@@ -731,13 +813,21 @@ for _, cell in ipairs(heat_pool.children) do
 end
 assert(visible_heat > 0, "MapScreen pooled heatmap must render fog probability cells after standalone slicing")
 
--- Test drawer scroll-wheel zoom capture
+-- P1-2: Drawer scroll-wheel capture (CONTROL_MAP_ZOOM_IN/OUT + mouse scroll + OnUpdate IsControlPressed suppression!)
 local drawer = find_widget(map_scr, "ConstantMindMapDrawer")
 assert(drawer ~= nil, "MapScreen Biome & POI Picker Drawer must exist")
 drawer.focus = true
-assert(drawer:OnControl(G.CONTROL_ZOOM_OUT, true) == true, "Drawer must consume CONTROL_ZOOM_OUT on hover")
-assert(drawer:OnControl(G.CONTROL_ZOOM_IN, true) == true, "Drawer must consume CONTROL_ZOOM_IN on hover")
+assert(drawer:OnControl(G.CONTROL_MAP_ZOOM_OUT, true) == true, "P1-2: Drawer must consume CONTROL_MAP_ZOOM_OUT")
+assert(drawer:OnControl(G.CONTROL_MAP_ZOOM_IN, true) == true, "P1-2: Drawer must consume CONTROL_MAP_ZOOM_IN")
+assert(drawer:OnMouseButton(G.MOUSEBUTTON_SCROLLDOWN, true) == true, "P1-2: Drawer must consume MOUSEBUTTON_SCROLLDOWN")
+assert(drawer:OnMouseButton(G.MOUSEBUTTON_SCROLLUP, true) == true, "P1-2: Drawer must consume MOUSEBUTTON_SCROLLUP")
+map_zoom_pressed = true
+map_scr:OnUpdate(0.03)
+assert(map_update_saw_zoom == false, "P1-2: MapScreen:OnUpdate must suppress CONTROL_MAP_ZOOM_IN while drawer.focus is true")
 drawer.focus = false
+map_scr:OnUpdate(0.03)
+assert(map_update_saw_zoom == true, "P1-2: MapScreen:OnUpdate must restore map zoom when drawer.focus is false")
+map_zoom_pressed = false
 
 -- Test N hotkey toggles MapScreen overlay (and ignores when textProcessorWidget is active)
 local overlay = find_widget(map_scr.minimap, "ConstantMindMapOverlay")
@@ -755,14 +845,24 @@ map_scr:OnDestroy()
 current_screen = hud_obj
 is_paused = false
 
--- 2. Screen-edge compass arrow appears for unfound target and auto-clears when witnessed!
+-- 2. Screen-edge compass arrow appears for unfound target (P0-3 half-extents args!)
 watchdog_tick()
 local compass = find_widget(hud_obj, "ConstantMindCompass")
 assert(compass ~= nil and compass.visible == true, "Compass arrow should display toward top frontier")
--- Witness ancient_altar and select poi_ancient_altar -> compass auto-clears!
+assert(#indicator_calls >= 1 and indicator_calls[#indicator_calls].w == 60 and indicator_calls[#indicator_calls].h == 16,
+    "P0-3: GetIndicatorLocationAndAngle must receive widget half-extents (60, 16), not full screen size")
+-- Witness ancient_altar -> updates survey cleanly
 world_ents = {spider, altar}
 clock = clock + 1.5
 watchdog_tick()
+
+-- P1-5: Hovering a companion (Chester) must NOT target Chester in find_general_target!
+world_ents = {chester}
+hovered_world_ent = chester
+key_handlers[1](114, true) -- R (falls back to clear_hostiles with empty target_ids, never locking Chester)
+watchdog_tick()
+G.TheInput:OnControl(G.CONTROL_MOVE_UP, true) -- stop immediately
+world_ents = {spider}
 
 -- 3. Safe input guard: typing in crafting search box (HasInputFocus=true) must NOT trigger Fight!
 has_input_focus = true
@@ -814,10 +914,26 @@ assert(state_txt.text == "EVADE", "X must activate EVADE teal pill")
 G.TheInput:OnControl(G.CONTROL_MOVE_LEFT, true)
 assert(state_txt.text == "OFF", "Manual move must return EVADE+PASSIVE GUARD to OFF")
 
--- 7. Quick Settings & Click-to-Rebind Modal (O) + persistent prefs + Reset to Defaults!
-key_handlers[1](111, true) -- O
+-- 7. Quick Settings & Click-to-Rebind Modal (O) + P0-4 BOTH unordered pairs() dispatch orders + persistent prefs!
+real_clock = real_clock + 1.0
+key_handlers[1](111, true) -- O opens modal
 local modal = pushed_screens[#pushed_screens]
 assert(modal ~= nil and modal.name == "ConstantMindSettingsModal", "O must open Quick Settings modal")
+-- Order A: handle_key ran first -> FrontEnd delivers same-frame O to modal:OnRawKey -> MUST STAY OPEN!
+modal:OnRawKey(111, true)
+assert(current_screen == modal, "P0-4: Same-frame O dispatch to modal:OnRawKey must NOT immediately close modal")
+-- Order B: after debounce (>50ms), modal:OnRawKey(O) closes modal -> handle_key same-frame O MUST STAY CLOSED!
+real_clock = real_clock + 0.2
+modal:OnRawKey(111, true)
+assert(current_screen == hud_obj, "P0-4: Pressing O after debounce must close modal")
+key_handlers[1](111, true)
+assert(current_screen == hud_obj, "P0-4: Same-frame O dispatch to handle_key after close must NOT immediately reopen modal")
+
+-- Reopen cleanly after debounce and test rebind + corner minimap toggle!
+real_clock = real_clock + 0.2
+key_handlers[1](111, true)
+modal = pushed_screens[#pushed_screens]
+assert(current_screen == modal, "O after debounce must reopen modal cleanly")
 modal._cm_start_rebind("key_fight")
 modal:OnRawKey(119, true) -- KEY_W (reserved!)
 assert(modal._cm_get_status():find("reserved", 1, true) ~= nil, "Modal must reject reserved KEY_W")
@@ -827,11 +943,47 @@ assert(persistent_store["constant_mind_prefs"]:find("106", 1, true) ~= nil, "Per
 modal:OnRawKey(27, true) -- ESC closes modal
 assert(current_screen == hud_obj, "ESC must close Quick Settings modal")
 
+-- P1-3: HUD pill right-click drag consumes CONTROL_SECONDARY, scales by GetWorldScale, and releases on IsMouseDown=false!
+pill.focus = true
+assert(pill:OnControl(G.CONTROL_SECONDARY, true) == true, "P1-3: HUD pill must consume CONTROL_SECONDARY on focus")
+pill.focus = false
+rmb_down = true
+cursor_pos = {x = 100, y = 100}
+pill:OnMouseButton(G.MOUSEBUTTON_RIGHT, true, 100, 100)
+cursor_pos = {x = 120, y = 90} -- delta (+20, -10) / world_scale 0.5 => (+40, -20)
+watchdog_tick()
+assert(pill.x == -250 and pill.y == -52, "P1-3: HUD drag must divide delta by GetWorldScale(), got (" .. tostring(pill.x) .. "," .. tostring(pill.y) .. ")")
+rmb_down = false -- release outside pill focus!
+watchdog_tick()
+assert(persistent_store["constant_mind_prefs"]:find("-250", 1, true) ~= nil, "P1-3: Releasing RMB outside pill focus must end drag & persist position")
+
 -- New binding J triggers Fight now!
 world_ents = {spider}
 hovered_world_ent = spider
 key_handlers[1](106, true) -- J
 assert(combat_task ~= nil, "Rebound key J must trigger Fight immediately")
+
+-- P1-1 & P1-6: Enable Corner Minimap via modal toggle -> verifies SetSize(184,184) after SetTextureHandle AND non-nil tz frontier dot!
+real_clock = real_clock + 0.2
+key_handlers[1](111, true)
+modal = pushed_screens[#pushed_screens]
+local modal_root = modal.children[2]
+local cmm_toggle = nil
+for _, ch in ipairs(modal_root.children) do
+    if type(ch.text) == "string" and ch.text:find("Corner HUD Minimap", 1, true) then
+        cmm_toggle = ch
+        break
+    end
+end
+assert(cmm_toggle ~= nil, "Must find Corner HUD Minimap toggle in Quick Settings modal")
+local before_txt = cmm_toggle.text
+cmm_toggle._on_click()
+local after_txt = cmm_toggle.text
+modal:OnRawKey(27, true)
+watchdog_tick()
+assert(cmm.visible == true, "Corner minimap must show when enabled (before=" .. tostring(before_txt) .. ", after=" .. tostring(after_txt) .. ", prefs=" .. tostring(persistent_store["constant_mind_prefs"]) .. ", cur_scr=" .. tostring(current_screen and current_screen.name) .. ")")
+assert(cmm.children[2].w == 184 and cmm.children[2].h == 184, "P1-6: Corner minimap image must re-apply 184x184 after SetTextureHandle")
+assert(cmm.children[3].visible == true, "P1-1: Corner minimap frontier dot must be visible (tz non-nil)")
 
 -- 8. Corner Minimap auto-yields to Minimap HUD (controls.minimap_small)!
 hud_obj.controls.minimap_small = make_widget("OtherMinimap")
@@ -841,6 +993,24 @@ assert(cmm.visible == false, "Corner minimap must yield when controls.minimap_sm
 -- 9. Disconnect cleanly disarms everything & unloads MapUNet!
 G.OnNetworkDisconnect("E_CONNECTION_LOST", true, false)
 assert(combat_task == nil and rl_task == nil, "OnNetworkDisconnect must stop active combat tasks")
+
+-- P1-4 & P1-5: Direct boss_router unit assertions (nil caller_env unload + companion/ally exclusion)
+do
+    local br_mod = assert(load(WS_BOSS_ROUTER, "@br-unit", "t", env))()
+    local test_env_g = {
+        rawget = rawget, rawset = rawset, pairs = pairs, ipairs = ipairs, type = type,
+        tostring = tostring, pcall = pcall, math = math, table = table,
+        package = {loaded = {["dst_mcp/ag_lua_weights"] = true}},
+        collectgarbage = collectgarbage,
+        DST_MCP_AgLuaWeights = {dummy = true},
+    }
+    local br = br_mod.new(test_env_g, {env = nil, should_lazy_unload = function() return true end})
+    assert(br.find_general_target(G.ThePlayer, chester) == nil, "P1-5: boss_router must reject companion Chester")
+    assert(br.find_general_target(G.ThePlayer, spider) == spider, "P1-5: boss_router must accept hostile spider")
+    br.unload_engine("unit_test", true)
+    assert(test_env_g.DST_MCP_AgLuaWeights == nil, "P1-4: unload_engine with nil caller_env must still clear G global")
+    assert(test_env_g.package.loaded["dst_mcp/ag_lua_weights"] == nil, "P1-4: unload_engine must clear package.loaded")
+end
 
 TEST_WORKSHOP_SANDBOX_OK = true
 `;

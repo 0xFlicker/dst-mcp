@@ -45,8 +45,8 @@ local DEFAULT_PREFS = {
     key_passive_guard = 107, -- KEY_K
     key_map_overlay = 110,   -- KEY_N
     hud_collapsed = false,
-    hud_pos_x = -148,
-    hud_pos_y = -48,
+    hud_pos_x = -290,
+    hud_pos_y = -32,
 }
 
 local KEY_SLOTS = {
@@ -154,11 +154,26 @@ function M.new(G, hooks)
         dragging = false,
         drag_origin_mx = 0,
         drag_origin_my = 0,
-        drag_origin_x = -148,
-        drag_origin_y = -48,
+        drag_origin_x = -290,
+        drag_origin_y = -32,
+        modal_toggle_at = -100,
         last_theme_key = nil,
         last_status_note = "",
     }
+
+    local function rt_now()
+        if env.G and env.G.walltime then return env.G.walltime() end
+        if env.G and env.G.GetStaticTime then return env.G.GetStaticTime() end
+        return 0
+    end
+
+    local function set_btn_tint(btn, r, g, b, a)
+        if not btn then return end
+        local function cl(v) return v > 1 and 1 or (v < 0 and 0 or v) end
+        if btn.SetImageNormalColour then btn:SetImageNormalColour(r, g, b, a) end
+        if btn.SetImageFocusColour then btn:SetImageFocusColour(cl(r + 0.08), cl(g + 0.08), cl(b + 0.08), a) end
+        if btn.image and btn.image.SetTint then btn.image:SetTint(r, g, b, a) end
+    end
 
     -- Read modinfo defaults via GetModConfigData (if available).
     for k, dv in env.pairs(H.DEFAULT_PREFS) do
@@ -358,9 +373,20 @@ function M.new(G, hooks)
         if not st.modal then return end
         local m = st.modal
         st.modal = nil
+        st.modal_toggle_at = rt_now()
         ui.unregister_ui_root(m)
         local fe = env.G and env.G.TheFrontEnd
         if fe and fe.PopScreen then env.pcall(fe.PopScreen, fe, m) end
+    end
+
+    function ui.on_disconnect()
+        ui.close_settings()
+        if st.pill and st.pill.root then ui.unregister_ui_root(st.pill.root) end
+        st.pill = nil
+        st.ring = nil
+        st.hud = nil
+        st.dragging = false
+        st.last_theme_key = nil
     end
 
     function ui.open_settings()
@@ -377,6 +403,7 @@ function M.new(G, hooks)
         local ok_b, ImageButton = env.pcall(env.require, "widgets/imagebutton")
         if not (ok_s and ok_w and ok_i and ok_t) then return end
 
+        st.modal_toggle_at = rt_now()
         local font = env.G.UIFONT or env.G.BODYTEXTFONT or "talkingfont"
         local modal = Screen("ConstantMindSettingsModal")
         local listening_slot = nil
@@ -385,14 +412,24 @@ function M.new(G, hooks)
         local backdrop = modal:AddChild(Image("images/global.xml", "square.tex"))
         backdrop:SetHAnchor(env.G.ANCHOR_MIDDLE or 0)
         backdrop:SetVAnchor(env.G.ANCHOR_MIDDLE or 0)
-        backdrop:SetScaleMode(env.G.SCALEMODE_FILLSCREEN or 0)
+        backdrop:SetScaleMode(env.G.SCALEMODE_FILLSCREEN or 1)
         backdrop:SetTint(0, 0, 0, 0.55)
 
         local root = modal:AddChild(Widget("ConstantMindModalRoot"))
         root:SetHAnchor(env.G.ANCHOR_MIDDLE or 0)
         root:SetVAnchor(env.G.ANCHOR_MIDDLE or 0)
-        root:SetScaleMode(env.G.SCALEMODE_PROPORTIONAL or 1)
+        root:SetScaleMode(env.G.SCALEMODE_PROPORTIONAL or 2)
         ui.register_ui_root(modal)
+
+        local orig_modal_destroy = modal.OnDestroy
+        modal.OnDestroy = function(self)
+            if st.modal == self then
+                st.modal = nil
+                st.modal_toggle_at = rt_now()
+            end
+            ui.unregister_ui_root(self)
+            if orig_modal_destroy then return orig_modal_destroy(self) end
+        end
 
         local frame = root:AddChild(Image("images/global.xml", "square.tex"))
         frame:SetSize(720, 470)
@@ -418,10 +455,13 @@ function M.new(G, hooks)
             local btn
             if ok_b and ImageButton then
                 btn = parent:AddChild(ImageButton("images/global.xml", "square.tex", "square.tex", "square.tex"))
-                if btn.image then
+                btn.scale_on_focus = false
+                if btn.ForceImageSize then
+                    btn:ForceImageSize(w, h)
+                elseif btn.image and btn.image.SetSize then
                     btn.image:SetSize(w, h)
-                    btn.image:SetTint(0.22, 0.19, 0.15, 0.95)
                 end
+                set_btn_tint(btn, 0.22, 0.19, 0.15, 0.95)
                 btn:SetText(text)
                 btn:SetFont(font)
                 btn:SetTextSize(16)
@@ -472,14 +512,12 @@ function M.new(G, hooks)
                     local val = ui.pref_get(spec.pref) == true
                     local suffix = (spec.combat and map_only) and " [Map Only]" or (val and ": ON" or ": OFF")
                     if row.btn.SetText then row.btn:SetText(spec.label .. suffix) end
-                    if row.btn.image then
-                        if spec.combat and map_only then
-                            row.btn.image:SetTint(0.16, 0.16, 0.16, 0.70)
-                        elseif val then
-                            row.btn.image:SetTint(0.20, 0.42, 0.24, 0.95)
-                        else
-                            row.btn.image:SetTint(0.24, 0.18, 0.16, 0.95)
-                        end
+                    if spec.combat and map_only then
+                        set_btn_tint(row.btn, 0.16, 0.16, 0.16, 0.70)
+                    elseif val then
+                        set_btn_tint(row.btn, 0.20, 0.42, 0.24, 0.95)
+                    else
+                        set_btn_tint(row.btn, 0.24, 0.18, 0.16, 0.95)
                     end
                 end
             end
@@ -487,12 +525,10 @@ function M.new(G, hooks)
                 local is_cap = (listening_slot == krow.slot.pref)
                 local ktxt = is_cap and "Press key..." or ui.get_key_label(ui.pref_get(krow.slot.pref))
                 if krow.btn.SetText then krow.btn:SetText(krow.slot.label .. ": [" .. ktxt .. "]") end
-                if krow.btn.image then
-                    if is_cap then
-                        krow.btn.image:SetTint(0.68, 0.48, 0.12, 0.98)
-                    else
-                        krow.btn.image:SetTint(0.20, 0.18, 0.16, 0.95)
-                    end
+                if is_cap then
+                    set_btn_tint(krow.btn, 0.68, 0.48, 0.12, 0.98)
+                else
+                    set_btn_tint(krow.btn, 0.20, 0.18, 0.16, 0.95)
                 end
             end
             feedback:SetString(status_msg)
@@ -588,7 +624,13 @@ function M.new(G, hooks)
                 refresh_modal()
                 return true
             end
-            if key == (env.G.KEY_ESCAPE or 27) or key == ui.pref_get("key_settings") then
+            if key == (env.G.KEY_ESCAPE or 27) then
+                ui.close_settings()
+                return true
+            end
+            if key == ui.pref_get("key_settings") then
+                -- Same-frame debounce prevents unordered EventProcessor pairs() double-toggle!
+                if (rt_now() - (st.modal_toggle_at or -100)) < 0.05 then return true end
                 ui.close_settings()
                 return true
             end
@@ -612,15 +654,45 @@ function M.new(G, hooks)
         if not hud or not env.require then return end
         local ok_w, Widget = env.pcall(env.require, "widgets/widget")
         local ok_i, Image = env.pcall(env.require, "widgets/image")
+        if not (ok_w and ok_i) then return end
+
+        st.hud = hud
+        -- World Target Ring lives on PlayerHud (unanchored raw pixels for TheSim:GetScreenPos).
+        local ring = hud:AddChild(Widget("ConstantMindTargetRing"))
+        ring:SetClickable(false)
+        local r_top = ring:AddChild(Image("images/global.xml", "square.tex"))
+        r_top:SetSize(36, 3); r_top:SetPosition(0, 18, 0); r_top:SetClickable(false)
+        local r_bot = ring:AddChild(Image("images/global.xml", "square.tex"))
+        r_bot:SetSize(36, 3); r_bot:SetPosition(0, -18, 0); r_bot:SetClickable(false)
+        local r_left = ring:AddChild(Image("images/global.xml", "square.tex"))
+        r_left:SetSize(3, 36); r_left:SetPosition(-18, 0, 0); r_left:SetClickable(false)
+        local r_right = ring:AddChild(Image("images/global.xml", "square.tex"))
+        r_right:SetSize(3, 36); r_right:SetPosition(18, 0, 0); r_right:SetClickable(false)
+        ring:Hide()
+        st.ring = {root = ring, bars = {r_top, r_bot, r_left, r_right}}
+
+        if hud.controls then
+            ui.attach_controls(hud.controls, hud)
+        end
+    end
+
+    -- Attach compact top-right HUD pill once `PlayerHud:SetMainCharacter` creates `controls`!
+    function ui.attach_controls(controls, hud)
+        if not controls or not env.require then return end
+        if st.pill and st.pill.controls == controls then return end
+        local ok_w, Widget = env.pcall(env.require, "widgets/widget")
+        local ok_i, Image = env.pcall(env.require, "widgets/image")
         local ok_t, Text = env.pcall(env.require, "widgets/text")
         local ok_b, ImageButton = env.pcall(env.require, "widgets/imagebutton")
         if not (ok_w and ok_i and ok_t) then return end
 
-        st.hud = hud
+        if st.pill and st.pill.root then ui.unregister_ui_root(st.pill.root) end
+        st.hud = hud or st.hud
         local font = env.G.UIFONT or env.G.BODYTEXTFONT or "talkingfont"
-        local anchor = (hud.controls and hud.controls.topright_root) or hud
+        local anchor = controls.topright_root or hud
+        if not anchor then return end
         local pill = anchor:AddChild(Widget("ConstantMindHudPill"))
-        pill:SetPosition(ui.pref_get("hud_pos_x") or -148, ui.pref_get("hud_pos_y") or -48, 0)
+        pill:SetPosition(ui.pref_get("hud_pos_x") or -290, ui.pref_get("hud_pos_y") or -32, 0)
         ui.register_ui_root(pill)
 
         local header_bg = pill:AddChild(Image("images/global.xml", "square.tex"))
@@ -635,10 +707,13 @@ function M.new(G, hooks)
             local btn
             if ok_b and ImageButton then
                 btn = parent:AddChild(ImageButton("images/global.xml", "square.tex", "square.tex", "square.tex"))
-                if btn.image then
+                btn.scale_on_focus = false
+                if btn.ForceImageSize then
+                    btn:ForceImageSize(w, h)
+                elseif btn.image and btn.image.SetSize then
                     btn.image:SetSize(w, h)
-                    btn.image:SetTint(0.16, 0.15, 0.14, 0.94)
                 end
+                set_btn_tint(btn, 0.16, 0.15, 0.14, 0.94)
                 btn:SetText(text)
                 btn:SetFont(font)
                 btn:SetTextSize(14)
@@ -670,21 +745,32 @@ function M.new(G, hooks)
         local guard_btn = make_btn(actions_row, "Guard", 42, 22, 44, -30, function() ui.trigger_passive_guard() end)
         local stop_btn = make_btn(actions_row, "Stop", 42, 22, 88, -30, function() ui.trigger_stop() end)
 
-        -- Right-click-drag on header bar to reposition pill cleanly and persist!
+        -- Right-click-drag on header bar: consume CONTROL_SECONDARY so world RMB never leaks!
+        local orig_ctrl = pill.OnControl
+        pill.OnControl = function(self, control, down)
+            if self.focus and control == (env.G.CONTROL_SECONDARY or 6) then
+                return true
+            end
+            if orig_ctrl then return orig_ctrl(self, control, down) end
+            return false
+        end
         local orig_mouse = pill.OnMouseButton
         pill.OnMouseButton = function(self, button, down, x, y)
             if button == (env.G.MOUSEBUTTON_RIGHT or 1001) then
                 if down then
                     st.dragging = true
-                    st.drag_origin_mx, st.drag_origin_my = x or 0, y or 0
+                    local inp = env.G and env.G.TheInput
+                    local sp = inp and inp.GetScreenPosition and inp:GetScreenPosition() or nil
+                    st.drag_origin_mx = (sp and sp.x) or x or 0
+                    st.drag_origin_my = (sp and sp.y) or y or 0
                     local px, py = self:GetPosition():Get()
-                    st.drag_origin_x, st.drag_origin_y = px or -148, py or -48
+                    st.drag_origin_x, st.drag_origin_y = px or -290, py or -32
                     return true
                 elseif st.dragging then
                     st.dragging = false
                     local px, py = self:GetPosition():Get()
-                    ui.pref_set("hud_pos_x", env.math.floor((px or -148) + 0.5))
-                    ui.pref_set("hud_pos_y", env.math.floor((py or -48) + 0.5))
+                    ui.pref_set("hud_pos_x", env.math.floor((px or -290) + 0.5))
+                    ui.pref_set("hud_pos_y", env.math.floor((py or -32) + 0.5))
                     return true
                 end
             end
@@ -692,21 +778,9 @@ function M.new(G, hooks)
             return false
         end
 
-        -- World Target Ring (unanchored HUD reticle, solid color, NO flashing!).
-        local ring = hud:AddChild(Widget("ConstantMindTargetRing"))
-        ring:SetClickable(false)
-        local r_top = ring:AddChild(Image("images/global.xml", "square.tex"))
-        r_top:SetSize(36, 3); r_top:SetPosition(0, 18, 0); r_top:SetClickable(false)
-        local r_bot = ring:AddChild(Image("images/global.xml", "square.tex"))
-        r_bot:SetSize(36, 3); r_bot:SetPosition(0, -18, 0); r_bot:SetClickable(false)
-        local r_left = ring:AddChild(Image("images/global.xml", "square.tex"))
-        r_left:SetSize(3, 36); r_left:SetPosition(-18, 0, 0); r_left:SetClickable(false)
-        local r_right = ring:AddChild(Image("images/global.xml", "square.tex"))
-        r_right:SetSize(3, 36); r_right:SetPosition(18, 0, 0); r_right:SetClickable(false)
-        ring:Hide()
-
         st.pill = {
             root = pill,
+            controls = controls,
             header_bg = header_bg,
             state_lbl = state_lbl,
             cfg_btn = cfg_btn,
@@ -718,7 +792,7 @@ function M.new(G, hooks)
             guard_btn = guard_btn,
             stop_btn = stop_btn,
         }
-        st.ring = {root = ring, bars = {r_top, r_bot, r_left, r_right}}
+        st.last_theme_key = nil
         ui.refresh_hud()
     end
 
@@ -750,12 +824,24 @@ function M.new(G, hooks)
     end
 
     function ui.update_hud()
-        if st.dragging and st.pill and env.G.TheInput and env.G.TheInput.GetScreenPosition then
-            local pos = env.G.TheInput:GetScreenPosition()
-            if pos then
-                local nx = st.drag_origin_x + ((pos.x or 0) - st.drag_origin_mx)
-                local ny = st.drag_origin_y + ((pos.y or 0) - st.drag_origin_my)
-                st.pill.root:SetPosition(nx, ny, 0)
+        if st.dragging and st.pill and env.G.TheInput then
+            local inp = env.G.TheInput
+            local rmb = env.G.MOUSEBUTTON_RIGHT or 1001
+            if inp.IsMouseDown and not inp:IsMouseDown(rmb) then
+                st.dragging = false
+                local px, py = st.pill.root:GetPosition():Get()
+                ui.pref_set("hud_pos_x", env.math.floor((px or -290) + 0.5))
+                ui.pref_set("hud_pos_y", env.math.floor((py or -32) + 0.5))
+            elseif inp.GetScreenPosition then
+                local pos = inp:GetScreenPosition()
+                if pos then
+                    local ws = st.pill.root.GetWorldScale and st.pill.root:GetWorldScale() or nil
+                    local sx = (ws and ws.x and ws.x > 0.1) and ws.x or 1.0
+                    local sy = (ws and ws.y and ws.y > 0.1) and ws.y or 1.0
+                    local nx = st.drag_origin_x + ((pos.x or 0) - st.drag_origin_mx) / sx
+                    local ny = st.drag_origin_y + ((pos.y or 0) - st.drag_origin_my) / sy
+                    st.pill.root:SetPosition(nx, ny, 0)
+                end
             end
         end
         ui.refresh_hud()
@@ -818,6 +904,8 @@ function M.new(G, hooks)
 
         local k_cfg = ui.pref_get("key_settings")
         if k_cfg and key == k_cfg then
+            -- Same-frame debounce prevents unordered EventProcessor pairs() double-toggle!
+            if (rt_now() - (st.modal_toggle_at or -100)) < 0.05 then return true end
             ui.open_settings()
             return true
         end

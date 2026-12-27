@@ -293,6 +293,7 @@ function M.new(G, hooks)
         last_survey_at = -100,
         last_infer_at = -100,
         last_infer_tiles = 0,
+        pending_infer = false,
         query_seq = 0,
         witnessed = {},        -- [channel] = {x, z, at}
         last_frontiers = {},
@@ -440,7 +441,10 @@ function M.new(G, hooks)
         if not shard or not hooks.map_unet_accept or not hooks.map_unet_status then return false end
         local status = hooks.map_unet_status()
         if not status or status.error then return false end
-        if status.running then return false end
+        if status.running then
+            if force then st.pending_infer = true end
+            return false
+        end
         local rev = status.revealed_tiles or 0
         if rev < 8 then return false end
         local t = now_time()
@@ -515,6 +519,17 @@ function M.new(G, hooks)
     end
 
     function oracle.on_disconnect()
+        if st.corner_minimap and st.corner_minimap.root then
+            unregister_ui_root(st.corner_minimap.root)
+        end
+        if st.mapscreen_state and st.mapscreen_state.drawer then
+            unregister_ui_root(st.mapscreen_state.drawer)
+        end
+        st.corner_minimap = nil
+        st.compass_widget = nil
+        st.mapscreen_state = nil
+        st.corner_minimap_yielded = false
+        st.corner_minimap_was_open = false
         st.shard = nil
         st.world_id = nil
         st.latest_result = nil
@@ -523,6 +538,7 @@ function M.new(G, hooks)
         st.last_frontiers = {}
         st.last_player = nil
         st.last_infer_tiles = 0
+        st.pending_infer = false
         st.heat_count = 0
         st.heat_channel = nil
         st.heat_result_seq = -1
@@ -535,6 +551,10 @@ function M.new(G, hooks)
         st.heat_result_seq = -1
         if st.mapscreen_state then
             st.mapscreen_state.dirty = true
+        end
+        if st.pending_infer then
+            st.pending_infer = false
+            maybe_start_inference(true)
         end
     end
 
@@ -670,6 +690,7 @@ function M.new(G, hooks)
         st.mapscreen_state = mstate
 
         -- Raw-pixel root parented on `self.minimap` (matches Klei's decorationrootstatic).
+        -- Order inside MapWidget MUST stay [bg, img, overlay, decorationroot] so map.tex never covers img/overlay!
         local overlay = scr.minimap:AddChild(Widget("ConstantMindMapOverlay"))
         overlay:SetHAnchor(env.G.ANCHOR_MIDDLE or 0)
         overlay:SetVAnchor(env.G.ANCHOR_MIDDLE or 0)
@@ -678,6 +699,9 @@ function M.new(G, hooks)
             overlay:MoveToBack()
             if scr.minimap.img and scr.minimap.img.MoveToBack then
                 scr.minimap.img:MoveToBack()
+            end
+            if scr.minimap.bg and scr.minimap.bg.MoveToBack then
+                scr.minimap.bg:MoveToBack()
             end
         end
         mstate.overlay = overlay
@@ -732,7 +756,7 @@ function M.new(G, hooks)
         local drawer = scr:AddChild(Widget("ConstantMindMapDrawer"))
         drawer:SetHAnchor(env.G.ANCHOR_LEFT or 1)
         drawer:SetVAnchor(env.G.ANCHOR_TOP or 1)
-        drawer:SetScaleMode(env.G.SCALEMODE_PROPORTIONAL or 1)
+        drawer:SetScaleMode(env.G.SCALEMODE_PROPORTIONAL or 2)
         drawer:SetPosition(132, -52, 0)
         register_ui_root(drawer)
         mstate.drawer = drawer
@@ -761,14 +785,26 @@ function M.new(G, hooks)
         local body = drawer:AddChild(Widget("ConstantMindDrawerBody"))
         mstate.body = body
 
+        local function set_btn_tint(btn, r, g, b, a)
+            if not btn then return end
+            if btn.SetImageNormalColour then btn:SetImageNormalColour(r, g, b, a) end
+            if btn.SetImageFocusColour then
+                btn:SetImageFocusColour(H.clamp(r + 0.08, 0, 1), H.clamp(g + 0.08, 0, 1), H.clamp(b + 0.08, 0, 1), a)
+            end
+            if btn.image and btn.image.SetTint then btn.image:SetTint(r, g, b, a) end
+        end
+
         local function make_btn(parent, text, w, h, x, y, on_click)
             local btn
             if ok_b and ImageButton then
                 btn = parent:AddChild(ImageButton("images/global.xml", "square.tex", "square.tex", "square.tex"))
-                if btn.image then
+                btn.scale_on_focus = false
+                if btn.ForceImageSize then
+                    btn:ForceImageSize(w, h)
+                elseif btn.image and btn.image.SetSize then
                     btn.image:SetSize(w, h)
-                    btn.image:SetTint(0.22, 0.19, 0.15, 0.94)
                 end
+                set_btn_tint(btn, 0.22, 0.19, 0.15, 0.94)
                 btn:SetText(text)
                 btn:SetFont(font)
                 btn:SetTextSize(15)
@@ -829,14 +865,12 @@ function M.new(G, hooks)
                     local is_found = st.witnessed[entry.channel] ~= nil
                     local tag = is_found and " [Found]" or ""
                     if row.btn.SetText then row.btn:SetText(entry.label .. tag) end
-                    if row.btn.image then
-                        if is_sel then
-                            row.btn.image:SetTint(0.54, 0.38, 0.12, 0.98)
-                        elseif is_found then
-                            row.btn.image:SetTint(0.16, 0.30, 0.20, 0.90)
-                        else
-                            row.btn.image:SetTint(0.18, 0.16, 0.14, 0.90)
-                        end
+                    if is_sel then
+                        set_btn_tint(row.btn, 0.54, 0.38, 0.12, 0.98)
+                    elseif is_found then
+                        set_btn_tint(row.btn, 0.16, 0.30, 0.20, 0.90)
+                    else
+                        set_btn_tint(row.btn, 0.18, 0.16, 0.14, 0.90)
                     end
                     row.btn:Show()
                 else
@@ -908,23 +942,48 @@ function M.new(G, hooks)
             end
         end)
 
-        -- Capture scroll-wheel on drawer hover so zooming the map doesn't leak!
+        -- Capture scroll-wheel on drawer hover (both CONTROL_MAP_ZOOM_IN/OUT and CONTROL_ZOOM_IN/OUT
+        -- plus mouse wheel) so zooming the map never leaks while scrolling the drawer!
+        local function scroll_drawer(dir)
+            local shard = current_shard() or "surface"
+            local sc = H.CATALOG[shard] or H.CATALOG.surface
+            local items = (st.drawer_tab == "biomes") and sc.biomes or sc.pois
+            local total_pages = env.math.max(1, env.math.ceil(#items / H.DRAWER_PAGE_SIZE))
+            if dir < 0 and st.drawer_page > 1 then
+                st.drawer_page = st.drawer_page - 1
+                refresh_drawer()
+            elseif dir > 0 and st.drawer_page < total_pages then
+                st.drawer_page = st.drawer_page + 1
+                refresh_drawer()
+            end
+        end
         local orig_drawer_control = drawer.OnControl
         drawer.OnControl = function(self, control, down)
             if self.focus and down then
-                if control == env.G.CONTROL_ZOOM_IN then
-                    if st.drawer_page > 1 then st.drawer_page = st.drawer_page - 1; refresh_drawer() end
+                local c_mzi = env.G.CONTROL_MAP_ZOOM_IN or 60
+                local c_mzo = env.G.CONTROL_MAP_ZOOM_OUT or 61
+                local c_zi = env.G.CONTROL_ZOOM_IN or 9
+                local c_zo = env.G.CONTROL_ZOOM_OUT or 10
+                if control == c_mzi or control == c_zi then
+                    scroll_drawer(-1)
                     return true
-                elseif control == env.G.CONTROL_ZOOM_OUT then
-                    local shard = current_shard() or "surface"
-                    local sc = H.CATALOG[shard] or H.CATALOG.surface
-                    local items = (st.drawer_tab == "biomes") and sc.biomes or sc.pois
-                    local total_pages = env.math.max(1, env.math.ceil(#items / H.DRAWER_PAGE_SIZE))
-                    if st.drawer_page < total_pages then st.drawer_page = st.drawer_page + 1; refresh_drawer() end
+                elseif control == c_mzo or control == c_zo then
+                    scroll_drawer(1)
                     return true
                 end
             end
             if orig_drawer_control then return orig_drawer_control(self, control, down) end
+            return false
+        end
+        local orig_drawer_mouse = drawer.OnMouseButton
+        drawer.OnMouseButton = function(self, button, down, x, y)
+            if self.focus and down then
+                local b_up = env.G.MOUSEBUTTON_SCROLLUP or 1003
+                local b_dn = env.G.MOUSEBUTTON_SCROLLDOWN or 1004
+                if button == b_up then scroll_drawer(-1); return true end
+                if button == b_dn then scroll_drawer(1); return true end
+            end
+            if orig_drawer_mouse then return orig_drawer_mouse(self, button, down, x, y) end
             return false
         end
 
@@ -1058,7 +1117,24 @@ function M.new(G, hooks)
 
         local orig_update = scr.OnUpdate
         scr.OnUpdate = function(self, dt)
-            if orig_update then orig_update(self, dt) end
+            if orig_update then
+                local inp = env.G and env.G.TheInput
+                if drawer.focus and inp and inp.IsControlPressed then
+                    -- MapScreen:OnUpdate polls IsControlPressed(CONTROL_MAP_ZOOM_IN/OUT) directly;
+                    -- suppress map zoom cleanly while the pointer hovers the drawer!
+                    local saved_icp = inp.IsControlPressed
+                    local c_mzi = env.G.CONTROL_MAP_ZOOM_IN or 60
+                    local c_mzo = env.G.CONTROL_MAP_ZOOM_OUT or 61
+                    inp.IsControlPressed = function(this, ctrl, ...)
+                        if ctrl == c_mzi or ctrl == c_mzo then return false end
+                        return saved_icp(this, ctrl, ...)
+                    end
+                    env.pcall(orig_update, self, dt)
+                    inp.IsControlPressed = saved_icp
+                else
+                    orig_update(self, dt)
+                end
+            end
             -- Allow sliced inference to finish even while MapScreen autopauses solo play!
             if hooks.tick_map_slice then hooks.tick_map_slice(1.2) end
             local mm = env.G.TheWorld and env.G.TheWorld.minimap and env.G.TheWorld.minimap.MiniMap
@@ -1115,11 +1191,26 @@ function M.new(G, hooks)
         c_lbl:SetColour(0.96, 0.90, 0.72, 1)
         compass:Hide()
         st.compass_widget = {root = compass, arrow = c_arrow, lbl = c_lbl, bg = c_bg}
+        if hud.controls then
+            oracle.attach_controls(hud.controls, hud)
+        end
+    end
 
-        -- Optional Corner HUD Minimap ("ConstantMindMiniMap", NEVER "MapWidget"!).
-        local parent_root = (hud.controls and hud.controls.bottomright_root) or hud
+    -- Attach corner minimap onto `controls.bottomright_root` once `PlayerHud:SetMainCharacter` creates `controls`!
+    function oracle.attach_controls(controls, hud)
+        if not controls or not env.require then return end
+        if st.corner_minimap and st.corner_minimap.controls == controls then return end
+        local ok_w, Widget = env.pcall(env.require, "widgets/widget")
+        local ok_i, Image = env.pcall(env.require, "widgets/image")
+        if not (ok_w and ok_i) then return end
+        if st.corner_minimap and st.corner_minimap.root then
+            unregister_ui_root(st.corner_minimap.root)
+        end
+        -- Optional Corner HUD Minimap ("ConstantMindMiniMap", NEVER "MapWidget"!), positioned above vanilla mapcontrols.
+        local parent_root = controls.bottomright_root or hud
+        if not parent_root then return end
         local cmm = parent_root:AddChild(Widget("ConstantMindMiniMap"))
-        cmm:SetPosition(-118, 128, 0)
+        cmm:SetPosition(-118, 225, 0)
         local frame = cmm:AddChild(Image("images/global.xml", "square.tex"))
         frame:SetSize(192, 192)
         frame:SetTint(0.08, 0.07, 0.06, 0.86)
@@ -1131,7 +1222,7 @@ function M.new(G, hooks)
         dot:Hide()
         cmm:Hide()
         register_ui_root(cmm)
-        st.corner_minimap = {root = cmm, img = map_img, dot = dot, bound = false}
+        st.corner_minimap = {root = cmm, img = map_img, dot = dot, bound = false, controls = controls}
     end
 
     function oracle.update_hud(hud)
@@ -1169,7 +1260,8 @@ function M.new(G, hooks)
                     cw.root:SetPosition(sx, sy + 28, 0)
                     cw.arrow:SetRotation(90) -- point down onto visible frontier
                 elseif env.G.GetIndicatorLocationAndAngle then
-                    local ix, iy, iang = env.G.GetIndicatorLocationAndAngle(player, tx, tz, scrn_w, scrn_h)
+                    -- GetIndicatorLocationAndAngle expects widget half-extents (w, h), NOT full screen size!
+                    local ix, iy, iang = env.G.GetIndicatorLocationAndAngle(player, tx, tz, 60, 16)
                     if ix and iy then
                         cw.root:SetPosition(H.clamp(ix, 76, scrn_w - 76), H.clamp(iy, 42, scrn_h - 42), 0)
                         cw.arrow:SetRotation((iang or 0) + 45)
@@ -1229,6 +1321,7 @@ function M.new(G, hooks)
                         local handle = mm:GetTextureHandle()
                         if handle then
                             cmm.img.inst.ImageWidget:SetTextureHandle(handle)
+                            if cmm.img.SetSize then cmm.img:SetSize(184, 184) end
                             if env.G.BLENDMODE and env.G.BLENDMODE.Additive and cmm.img.SetBlendMode then
                                 cmm.img:SetBlendMode(env.G.BLENDMODE.Additive)
                             end
@@ -1244,7 +1337,8 @@ function M.new(G, hooks)
                 end
                 cmm.root:Show()
                 -- Show frontier dot on corner minimap when available.
-                local tx, tz = shard and sel and best_guidance_point(shard, sel) or nil, nil
+                local tx, tz = nil, nil
+                if shard and sel then tx, tz = best_guidance_point(shard, sel) end
                 if tx and tz and mm.WorldPosToMapPos then
                     local um, vm = mm:WorldPosToMapPos(tx, tz, 0)
                     if um and vm then

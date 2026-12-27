@@ -187,6 +187,19 @@ function M.new(G, hooks)
         end
         if hovered_ent and hovered_ent ~= player and is_valid_living_entity(hovered_ent)
             and not M.BOSS_REGISTRY[hovered_ent.prefab] then
+            if hovered_ent.HasTag then
+                if hovered_ent:HasTag("companion") or hovered_ent:HasTag("abigail")
+                    or hovered_ent:HasTag("critter") or hovered_ent:HasTag("wall")
+                    or hovered_ent:HasTag("structure") or hovered_ent:HasTag("ally")
+                    or hovered_ent:HasTag("noattack") or hovered_ent:HasTag("FX") then
+                    return nil
+                end
+            end
+            local pc = player.replica and player.replica.combat
+            if pc then
+                if pc.IsAlly and pc:IsAlly(hovered_ent) then return nil end
+                if pc.CanTarget and not pc:CanTarget(hovered_ent) then return nil end
+            end
             local has_combat = (hovered_ent.replica and hovered_ent.replica.combat ~= nil)
                 or (hovered_ent.HasTag and (hovered_ent:HasTag("hostile") or hovered_ent:HasTag("monster") or hovered_ent:HasTag("_combat")))
             if has_combat then return hovered_ent end
@@ -246,7 +259,9 @@ function M.new(G, hooks)
                 if s.runtime_require then env.pcall(rs, pkg.loaded, s.runtime_require, nil) end
             end
             if rg and rs then
-                for _, scope in env.ipairs({caller_env, MODULE_ENV, env.G}) do
+                local scopes = {caller_env, MODULE_ENV, env.G}
+                for i = 1, 3 do
+                    local scope = scopes[i]
                     if env.type(scope) == "table" then
                         if s.weights_global and rg(scope, s.weights_global) ~= nil then
                             env.pcall(rs, scope, s.weights_global, nil)

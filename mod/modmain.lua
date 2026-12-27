@@ -257,7 +257,9 @@ end
 
 local function report_error(message)
     message = tostring(message)
-    if last_error ~= message then print("[DST MCP] " .. message) end
+    if last_error ~= message then
+        print((MCP_BRIDGE_INCLUDED and "[DST MCP] " or "[Constant Mind] ") .. message)
+    end
     last_error = message
 end
 
@@ -4632,7 +4634,7 @@ do
                 ev.action = demo_rec.action_names[a1]
             end
         end
-        if demo_rec.active and #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
+        if MCP_BRIDGE_INCLUDED and demo_rec.active and #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
         if rl_policy.active and #rl_policy.rpcs < 64 then rl_policy.rpcs[#rl_policy.rpcs + 1] = ev end
         if combat_rl.active and #combat_rl.rpcs < 64 then combat_rl.rpcs[#combat_rl.rpcs + 1] = ev end
     end
@@ -4642,7 +4644,7 @@ do
         if type(orig) ~= "function" then return end
         refresh_maps()
         local function wrapped(code, ...)
-            if demo_rec.active or rl_policy.active or combat_rl.active then pcall(on_rpc, code, ...) end
+            if (MCP_BRIDGE_INCLUDED and demo_rec.active) or rl_policy.active or combat_rl.active then pcall(on_rpc, code, ...) end
             return orig(code, ...)
         end
         demo_rec.wrapped_fn = wrapped
@@ -10223,6 +10225,22 @@ do
                     local ok_o, err_o = pcall(cm.oracle.attach_hud, self)
                     if not ok_o then report_error("Oracle HUD attach error: " .. tostring(err_o)) end
                 end
+                -- PlayerHud:SetMainCharacter creates `self.controls` AFTER PlayerHud._ctor!
+                local orig_set_char = self.SetMainCharacter
+                self.SetMainCharacter = function(hud_self, ...)
+                    local ret = orig_set_char and orig_set_char(hud_self, ...) or nil
+                    if hud_self.controls then
+                        if cm.hud and cm.hud.attach_controls then
+                            local ok_hc, err_hc = pcall(cm.hud.attach_controls, hud_self.controls, hud_self)
+                            if not ok_hc then report_error("HUD controls attach error: " .. tostring(err_hc)) end
+                        end
+                        if cm.oracle and cm.oracle.attach_controls then
+                            local ok_oc, err_oc = pcall(cm.oracle.attach_controls, hud_self.controls, hud_self)
+                            if not ok_oc then report_error("Oracle controls attach error: " .. tostring(err_oc)) end
+                        end
+                    end
+                    return ret
+                end
             end)
             cm_add_class_post("screens/mapscreen", function(self)
                 if cm.oracle and cm.oracle.attach_mapscreen then
@@ -10240,7 +10258,8 @@ do
 
         function cm.on_disconnect()
             if cm.oracle and cm.oracle.on_disconnect then pcall(cm.oracle.on_disconnect) end
-            if cm.hud and cm.hud.close_settings then pcall(cm.hud.close_settings) end
+            if cm.hud and cm.hud.on_disconnect then pcall(cm.hud.on_disconnect)
+            elseif cm.hud and cm.hud.close_settings then pcall(cm.hud.close_settings) end
             if cm.boss_router and cm.boss_router.on_disengage then pcall(cm.boss_router.on_disengage, "disconnected") end
         end
 
