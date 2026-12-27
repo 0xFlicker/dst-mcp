@@ -91,7 +91,7 @@ test('modinfo.lua validates in both DST modindex sandbox (EN & ZH) and empty env
       local empty = {}
       assert(load(MODINFO_SRC, "@modinfo-empty", "t", empty))()
       assert(empty.name == "Constant Mind — Neural Map & Combat")
-      assert(empty.version == "0.24.0")
+      assert(empty.version == "0.24.1")
       assert(empty.api_version == 10)
       assert(empty.dst_compatible == true)
       assert(empty.dont_starve_compatible == false)
@@ -1349,6 +1349,63 @@ do
     local enc_pre = rt_mod.create_encoder(G, {live_glowberry_guard = true})
     local r_pre = enc_pre.extract_frame(glow_frame(1.0, {shard = "caves", in_light = false, hands = "hambat", glow_rem = 45.0, glow_cnt = 20}))
     assert(r_pre.verb_mask[14] == 0, "#459(b2): Pre-existing glowberry light (glow_rem=45s) must mask EAT_GLOWBERRY = 0")
+
+    -- #470: Volt Goat Normal (40) & Charged (41) + all 8 new rev 12 animations!
+    local r_vg = enc_sim.extract_frame({
+        sim_t = 5.0, lc = "in_game",
+        world = {shard = "surface", phase = "day"},
+        goal = {mode = "clear_hostiles"},
+        p = {x = 0, z = 0, hp = 150, hun = 150, san = 150, hands = "glasscutter", hands_pct = 0.8, head = "dreadstonehat", head_pct = 0.9, body = "armordreadstone", body_pct = 0.9, inv = {}},
+        mobs = {
+            {id = "vg1", prefab = "lightninggoat", x = 6, z = 0, anim = "walk", can_see = true},
+            {id = "vg2", prefab = "lightninggoat", x = 8, z = 0, charged = true, anim = "shock_pst", can_see = true},
+            {id = "vg3", prefab = "lightninggoat", x = 10, z = 0, build = "lightning_goat_shocked_build", anim = "taunt_pre", can_see = true},
+            {id = "vg4", prefab = "lightninggoat", x = 12, z = 0, anim = "bleet", can_see = true},
+        },
+        hazards = {}, loot = {},
+    })
+    assert(r_vg.obs[31] > 1.1, "#471: glasscutter (68 dmg) must encode eq_dmg/60 > 1.1")
+    assert(math.abs(r_vg.obs[43] - 0.90) < 1e-4, "#471: dreadstonehat must encode head_abs=0.90")
+    assert(math.abs(r_vg.obs[45] - 0.90) < 1e-4, "#471: armordreadstone must encode body_abs=0.90")
+    local vg_sp, vg_anim = {}, {}
+    for k = 1, 4 do
+        local gid = r_vg.slot_guids[k]
+        vg_sp[gid] = r_vg.slot_species[k]
+        local b = 84 + (k - 1) * 32
+        for a = 0, 9 do if r_vg.obs[b + 17 + a] > 0.5 then vg_anim[gid] = a end end
+    end
+    assert(vg_sp.vg1 == 40 and vg_anim.vg1 == 1, "#470: Normal Volt Goat walk -> species 40, ANIM_MOVE(1)")
+    assert(vg_sp.vg2 == 41 and vg_anim.vg2 == 5, "#470: Charged Volt Goat shock_pst -> species 41, ANIM_HIT_FLINCH(5)")
+    assert(vg_sp.vg3 == 41 and vg_anim.vg3 == 4, "#470: Shocked-build Volt Goat taunt_pre -> species 41, ANIM_RECOVERY(4)")
+    assert(vg_sp.vg4 == 40 and vg_anim.vg4 == 0, "#470: Normal Volt Goat bleet -> species 40, ANIM_IDLE(0)")
+
+    -- #471: live_craft_guard blocks CRAFT_ARMOR & CRAFT_WEAPON when well-geared, allows when low/bare, keeps default sim parity!
+    local enc_cg = rt_mod.create_encoder(G, {live_craft_guard = true})
+    local function craft_frame(p_extra)
+        local pf = {
+            x = 0, z = 0, hp = 150, hun = 150, san = 150,
+            hands = p_extra.hands, hands_pct = p_extra.hands_pct or 1.0,
+            head = p_extra.head, head_pct = p_extra.head_pct or 0.0,
+            body = p_extra.body, body_pct = p_extra.body_pct or 0.0,
+            inv = {
+                can_craft_head_armor = true, can_craft_body_armor = true, can_craft_weapon = true,
+                items = p_extra.items or {},
+            },
+        }
+        return {sim_t = 6.0, lc = "in_game", world = {shard = "surface", phase = "day"}, goal = {mode = "clear_hostiles", allow_craft = true}, p = pf, mobs = {}, hazards = {}, loot = {}}
+    end
+    -- Full Thulecite Crown + Suit + Glasscutter -> BOTH CRAFT_ARMOR (19) & CRAFT_WEAPON (20) MASKED OFF (0)!
+    local rc_full = enc_cg.extract_frame(craft_frame({hands = "glasscutter", hands_pct = 0.8, head = "ruinshat", head_pct = 1.0, body = "armorruins", body_pct = 1.0}))
+    assert(rc_full.verb_mask[19] == 0 and rc_full.verb_mask[20] == 0, "#471: Full Thulecite + Glasscutter must mask CRAFT_ARMOR=0 and CRAFT_WEAPON=0")
+    -- Sim-parity encoder (default opts=nil) keeps exact sim verb_mask parity (=1)!
+    local rc_sim = enc_sim.extract_frame(craft_frame({hands = "glasscutter", hands_pct = 0.8, head = "ruinshat", head_pct = 1.0, body = "armorruins", body_pct = 1.0}))
+    assert(rc_sim.verb_mask[19] == 1 and rc_sim.verb_mask[20] == 1, "#471(sim): Default encoder must preserve exact sim CRAFT_ARMOR/WEAPON parity")
+    -- Bare head/body WITH partial 30% spare footballhat -> CRAFT_ARMOR still masked OFF (0)!
+    local rc_spare = enc_cg.extract_frame(craft_frame({hands = "sword_lunarplant", hands_pct = 0.5, items = {{prefab = "footballhat", pct = 0.30}}}))
+    assert(rc_spare.verb_mask[19] == 0 and rc_spare.verb_mask[20] == 0, "#471: Usable 30% spare helmet must mask CRAFT_ARMOR=0")
+    -- Low 20% armor + low 10-hit axe + zero spares -> BOTH CRAFT_ARMOR (19) & CRAFT_WEAPON (20) ALLOWED (1)!
+    local rc_low = enc_cg.extract_frame(craft_frame({hands = "axe", hands_pct = 0.10, head = "footballhat", head_pct = 0.20}))
+    assert(rc_low.verb_mask[19] == 1 and rc_low.verb_mask[20] == 1, "#471: Low 20% armor & 10-hit axe with 0 spares must permit CRAFT_ARMOR=1 & CRAFT_WEAPON=1")
 end
 
 TEST_WORKSHOP_SANDBOX_OK = true

@@ -23,7 +23,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.24.0"
+local adapter_version = "0.24.1"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -179,7 +179,7 @@ local combat_species = {mole = true, butterfly = true, spider = true, spider_war
     hound = true, firehound = true, icehound = true, frog = true, pigman = true, bee = true, killerbee = true, monkey = true,
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
-    minotaur = true}
+    lightninggoat = true, minotaur = true}
 -- Full general neural combat roster (minotaur is routed to its dedicated Boss Specialist).
 local combat_rl_species = {
     spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
@@ -191,7 +191,7 @@ local combat_rl_species = {
     monkey = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
     crawlinghorror = true, crawlingnightmare = true, terrorbeak = true, nightmarebeak = true, ruinsnightmare = true,
-    bat = true, slurper = true, catcoon = true,
+    bat = true, slurper = true, catcoon = true, lightninggoat = true,
 }
 local function is_sanity_shadow(prefab) return prefab == "crawlinghorror" or prefab == "terrorbeak" end
 local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe = 3, spear = 4, hambat = 5}
@@ -4758,6 +4758,23 @@ do
         end
         return out
     end
+    rl_policy.melee_rank = {
+        pocketwatch_weapon = 15, sword_lunarplant = 14, nightsword = 13, glasscutter = 12,
+        ruins_bat = 11, spear_wathgrithr_lightning_charged = 10, hambat = 9, tentaclespike = 8,
+        trident = 7, spear_wathgrithr_lightning = 6, shieldofterror = 6, spear_wathgrithr = 5,
+        batbat = 5, multitool_axe_pickaxe = 4, spear = 4, moonglassaxe = 3, whip = 3,
+        goldenaxe = 2, axe = 2, goldenpickaxe = 1, pickaxe = 1,
+    }
+    rl_policy.head_armor = {
+        ruinshat = 9, dreadstonehat = 9, slurtlehat = 8, wathgrithr_improvedhat = 7,
+        footballhat = 6, wathgrithrhat = 6, beehat = 5, voidclothhat = 6, lunarplanthat = 6,
+        eyemaskhat = 6, hivehat = 4, cookiecutterhat = 4, skeletonhat = 4,
+    }
+    rl_policy.body_armor = {
+        armorskeleton = true, armormarble = true, armor_sanity = true, armorruins = true,
+        armordreadstone = true, armorwood = true, armor_voidcloth = true, armor_lunarplant = true,
+        armor_bramble = true, armordragonfly = true, armorgrass = true, armorsnurtleshell = true,
+    }
     local function build_arena_frame(lc, rpcs, frame_seq)
         local player = G.ThePlayer
         if not player or not player:IsValid() or not player.Transform then return nil end
@@ -4768,10 +4785,27 @@ do
         local hands = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.HANDS]
         local head = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.HEAD]
         local body = inv_data.equipped and inv_data.equipped[G.EQUIPSLOTS.BODY]
-        local hambat_pct, lantern_pct, carried_lantern_id, hat_cnt = nil, nil, nil, 0
+        local hambat_pct, melee_pct, lantern_pct, carried_lantern_id, hat_cnt, armor_cnt = nil, nil, nil, nil, 0, 0
+        local has_melee = false
+        if hands and rl_policy.melee_rank[hands.prefab] then
+            has_melee = true
+            local mp = hands.perish_percent or hands.percent or 1.0
+            if not melee_pct or mp > melee_pct then melee_pct = mp end
+        end
+        if head and rl_policy.head_armor[head.prefab] then armor_cnt = armor_cnt + 1 end
+        if body and rl_policy.body_armor[body.prefab] then armor_cnt = armor_cnt + 1 end
         for _, item in ipairs(inv_data.items or {}) do
-            if item.prefab == "footballhat" then hat_cnt = hat_cnt + (item.count or 1)
-            elseif item.prefab == "hambat" then
+            local ic = item.count or 1
+            if item.prefab == "footballhat" then hat_cnt = hat_cnt + ic end
+            if rl_policy.head_armor[item.prefab] or rl_policy.body_armor[item.prefab] then
+                armor_cnt = armor_cnt + ic
+            end
+            if rl_policy.melee_rank[item.prefab] then
+                has_melee = true
+                local mp = item.perish_percent or item.percent or 1.0
+                if not melee_pct or mp > melee_pct then melee_pct = mp end
+            end
+            if item.prefab == "hambat" then
                 local hpct = item.perish_percent or item.percent
                 if hpct and (not hambat_pct or hpct > hambat_pct) then hambat_pct = hpct end
             elseif item.prefab == "lantern" and (not lantern_pct or (item.percent or 0) > lantern_pct) then
@@ -4794,16 +4828,18 @@ do
             anim = panim, frame = pframe,
             hands = hands and hands.prefab or nil, hands_pct = hands and r2(hands.perish_percent or hands.percent) or nil,
             head = head and head.prefab or nil, head_pct = head and r2(head.percent) or nil,
-            body = body and body.prefab or nil,
-            hats = hat_cnt, hambat_pct = r2(hambat_pct), lantern_pct = r2(lantern_pct),
+            body = body and body.prefab or nil, body_pct = body and r2(body.percent) or nil,
+            hats = hat_cnt, armor_cnt = armor_cnt,
+            has_melee = has_melee, melee_pct = melee_pct and r2(melee_pct) or nil,
+            hambat_pct = r2(hambat_pct), lantern_pct = r2(lantern_pct),
             has_lantern = (carried_lantern_id ~= nil) or (hands and hands.prefab == "lantern") == true,
-            torch_cnt = counts.torch or 0, glow_cnt = counts.wormlight_lesser or 0,
+            torch_cnt = counts.torch or 0, glow_cnt = (counts.wormlight or 0) + (counts.wormlight_lesser or 0),
             blue_cnt = counts.blue_cap or 0, bulb_cnt = counts.lightbulb or 0,
             grass_cnt = counts.cutgrass or 0, rope_cnt = counts.rope or 0,
             twigs_cnt = counts.twigs or 0, skin_cnt = counts.pigskin or 0,
             phase = combat and combat.encounter and combat.encounter.phase or nil,
         }
-        local ag_rec, pillars, shadows, tentacles, lights, loot, solid_obs = nil, {}, {}, {}, {}, {}, {}
+        local ag_rec, pillars, shadows, tentacles, lights, loot, dropperwebs, solid_obs = nil, {}, {}, {}, {}, {}, {}, {}
         local combat_rep = player.replica and player.replica.combat
         local vis_lan_ent, vis_lan_r, vis_lan_d2 = nil, nil, math.huge
         local any_lan_ent, any_lan_r, any_lan_d2 = nil, nil, math.huge
@@ -4881,6 +4917,9 @@ do
                         if pr == "torch" then rec.landed = not ent:HasTag("FX") end
                         lights[#lights + 1] = rec
                     end
+                elseif pr == "dropperweb" then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    dropperwebs[#dropperwebs + 1] = {id = tostring(ent.GUID), x = r2(ex), z = r2(ez)}
                 elseif loot_prefabs[pr] then
                     local ex, _, ez = ent.Transform:GetWorldPosition()
                     loot[#loot + 1] = {id = tostring(ent.GUID), prefab = pr, x = r2(ex), z = r2(ez)}
@@ -4951,7 +4990,7 @@ do
         return {
             session = session, t = G.walltime(), sim_t = r2(now()), seq = frame_seq, lc = lc, day = day,
             p = p_rec, ag = ag_rec, pillars = pillars, shadows = shadows, tentacles = tentacles,
-            lights = lights, loot = loot, rpcs = rpcs,
+            lights = lights, loot = loot, dropperwebs = dropperwebs, rpcs = rpcs,
         }
     end
     local function capture_frame()
@@ -5030,6 +5069,30 @@ do
         if allow_equipped and inv.GetEquips then for _, it in pairs(inv:GetEquips() or {}) do consider(it) end end
         return best
     end
+    function rl_policy.find_best_ranked(player, rank_tbl)
+        local inv = player.replica and player.replica.inventory
+        if not inv then return nil end
+        local best, best_rank, best_pct = nil, -1, -1
+        local function consider(item)
+            if not item or not item:IsValid() then return end
+            local rk = rank_tbl[item.prefab]
+            if not rk then return end
+            local cl = item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
+            local pct = cl and cl.percentused and cl.percentused:value()
+            local per = cl and cl.perish and cl.perish:value()
+            local pval = 1.0
+            if per and per ~= 63 then pval = per / 62
+            elseif pct and pct ~= 255 then pval = pct / 100 end
+            if pval <= 0 then return end
+            if rk > best_rank or (rk == best_rank and pval > best_pct) then
+                best, best_rank, best_pct = item, rk, pval
+            end
+        end
+        if inv.GetItems then for _, it in pairs(inv:GetItems() or {}) do consider(it) end end
+        local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
+        if ov and ov.GetItems then for _, it in pairs(ov:GetItems() or {}) do consider(it) end end
+        return best
+    end
     local function rl_mark_refuel_superseded(t)
         local pr = rl_policy.pending_refuel
         if pr and not pr.superseded then
@@ -5079,7 +5142,7 @@ do
         end
         if not clear_restore and rl_policy.pending_toss then
             local prev_h = rl_policy.pending_toss.prev_hands
-            if prev_h == "hambat" or prev_h == "lantern" then
+            if prev_h == "lantern" or (prev_h and rl_policy.melee_rank[prev_h]) then
                 local t = now()
                 rl_policy.restore_hands = {prefab = prev_h, after = t, toss_confirm_by = t, attempts = 0}
             end
@@ -5201,7 +5264,7 @@ do
         -- LeftClick(ATTACK) and inventory RPCs until cleared. Return (or equip bare-head helmet) immediately!
         if active_item then
             if t >= (rl_policy.active_clear_cd or 0) then
-                if not head and active_item.prefab == "footballhat" and G.RPC.EquipActiveItem then
+                if not head and rl_policy.head_armor[active_item.prefab] and G.RPC.EquipActiveItem then
                     G.SendRPCToServer(G.RPC.EquipActiveItem)
                 elseif G.RPC.ReturnActiveItem then
                     G.SendRPCToServer(G.RPC.ReturnActiveItem)
@@ -5212,9 +5275,9 @@ do
             return
         end
 
-        -- Mirror player.rs:94-97 zero-downside bookkeeping: auto-equip carried spare footballhat when head is bare.
+        -- Mirror player.rs:94-97 zero-downside bookkeeping: auto-equip carried spare head armor when head is bare.
         if not head and not rl_policy.pending_toss and not busy and not active_item and t >= (rl_policy.hat_cd or 0) then
-            local spare_hat = rl_find_inv_item(player, "footballhat", false, true)
+            local spare_hat = rl_policy.find_best_ranked(player, rl_policy.head_armor)
             if spare_hat and G.ACTIONS.EQUIP then
                 G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, spare_hat)
                 rl_policy.hat_cd = t + 0.5
@@ -5225,7 +5288,7 @@ do
         if rl_policy.pending_toss then
             local pt = rl_policy.pending_toss
             if t > pt.expire then
-                if (pt.prev_hands == "hambat" or pt.prev_hands == "lantern")
+                if (pt.prev_hands == "lantern" or (pt.prev_hands and rl_policy.melee_rank[pt.prev_hands]))
                     and (not hands or hands.prefab == "torch") then
                     rl_policy.restore_hands = {prefab = pt.prev_hands, after = t, toss_confirm_by = t, attempts = 0}
                 end
@@ -5233,7 +5296,7 @@ do
             elseif hands and hands.prefab == "torch" and not busy and G.ACTIONS.TOSS then
                 if rl_policy.last_move ~= 0 then G.SendRPCToServer(G.RPC.StopWalking); rl_policy.last_move = 0 end
                 G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, pt.x, pt.z, nil, nil, true, 0, nil, nil, nil, false)
-                if pt.prev_hands == "hambat" or pt.prev_hands == "lantern" then
+                if pt.prev_hands == "lantern" or (pt.prev_hands and rl_policy.melee_rank[pt.prev_hands]) then
                     rl_policy.restore_hands = {prefab = pt.prev_hands, after = t + 0.25, toss_confirm_by = t + 0.55, attempts = 0}
                 end
                 rl_policy.pending_toss = nil
@@ -5257,8 +5320,9 @@ do
             if busy or active_item then return nil end
             if t < (rl_policy.verb_cd[verb] or 0) then return nil end
             if verb == 4 then
-                if (not hands or hands.prefab ~= "hambat") and rl_find_inv_item(player, "hambat", false, false) ~= nil then
-                    return (rl_policy.restore_hands and rl_policy.restore_hands.prefab == "hambat") and "same" or "cancel"
+                local best_m = (not (hands and rl_policy.melee_rank[hands.prefab])) and rl_policy.find_best_ranked(player, rl_policy.melee_rank) or nil
+                if best_m ~= nil then
+                    return (rl_policy.restore_hands and rl_policy.restore_hands.prefab == best_m.prefab) and "same" or "cancel"
                 end
             elseif verb == 5 then
                 if (not hands or hands.prefab ~= "lantern") and rl_find_inv_item(player, "lantern", false, true) ~= nil then
@@ -5376,10 +5440,10 @@ do
         if verb == 4 or verb == 5 or verb == 6 then
             rl_apply_move(player, px, pz, move, dx, dz, req_id)
             if active_item or busy then return end
-            if verb == 4 and (not hands or hands.prefab ~= "hambat") and rl_verb_ready(4, 0.25) then
-                local it = rl_find_inv_item(player, "hambat", false, false)
+            if verb == 4 and not (hands and rl_policy.melee_rank[hands.prefab]) and rl_verb_ready(4, 0.25) then
+                local it = rl_policy.find_best_ranked(player, rl_policy.melee_rank)
                 if it and G.ACTIONS.EQUIP then
-                    if rl_policy.restore_hands and rl_policy.restore_hands.prefab == "hambat" then
+                    if rl_policy.restore_hands and rl_policy.restore_hands.prefab == it.prefab then
                         rl_policy.restore_hands.attempts = (rl_policy.restore_hands.attempts or 0) + 1
                         rl_policy.restore_hands.retry_at = t + 0.25
                     else
@@ -5571,7 +5635,8 @@ do
                 or (player.LightWatcher and player.LightWatcher.IsInLight and player.LightWatcher:IsInLight() == true)
             local hands_pf = hands and hands.prefab or nil
             local hands_free_lit = in_light_now and hands_pf ~= "lantern" and hands_pf ~= "torch"
-            local it = (glow_rem_now <= 22.0 and not hands_free_lit) and rl_find_inv_item(player, "wormlight_lesser", false, false) or nil
+            local it = (glow_rem_now <= 22.0 and not hands_free_lit)
+                and (rl_find_inv_item(player, "wormlight", false, false) or rl_find_inv_item(player, "wormlight_lesser", false, false)) or nil
             if it and G.ACTIONS.EAT then
                 rl_verb_ready(9, 2.0)
                 rl_commit_non_loco(false)
@@ -6325,24 +6390,25 @@ do
         "warrior_atk", "were_atk", "headslurp", "spit", "throw", "atk",
         -- RECOVERY
         "were_atk_pst", "halloween_atk_pst", "atk_pst", "atk2_pst", "atk_collide", "atk_skid",
-        "headslurpmiss", "taunt", "howl", "burp", "eat", "unhide", "emerge", "enter",
+        "headslurpmiss", "taunt", "taunt_pre", "taunt_pst", "trans", "howl", "burp", "eat", "unhide", "emerge", "enter",
         "transform_pig_were", "transform_were_pig", "mating_taunt1", "mating_taunt2", "bellow",
         -- SHELL_HIDE
         "hide_loop", "hit_shield", "hide",
         -- HIT_FLINCH
-        "hit_out", "stun_pre", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun", "stunned_pre", "stunned_loop", "stunned_pst", "hit",
+        "hit_out", "stun_pre", "stun_loop", "stun_hit", "stun_pst", "shock_to_stun", "shock", "shock_pst",
+        "stunned_pre", "stunned_loop", "stunned_pst", "hit",
         -- SLEEP
         "sleep_pre", "sleep_loop", "sleep_pst",
         -- BURROW_OR_TELEPORT
         "mound_out", "mound_idle", "mound", "lure_enter", "lure_exit", "idle_under", "disappear", "appear", "exit",
         -- MOVE
-        "run_pre", "run_loop", "run_pst", "run2_pst", "walk_pre", "walk_loop", "walk_pst",
+        "run_pre", "run_loop", "run_pst", "run2_pst", "walk_pre", "walk_loop", "walk_pst", "walk",
         "were_run_pre", "were_run_loop", "were_run_pst", "were_walk_pre", "were_walk_loop", "were_walk_pst",
         "halloween_run_pre", "halloween_walk_pre", "halloween_walk_loop", "halloween_walk_pst",
         "jump_pre", "jump", "jump_pst", "fly_loop", "flight_cycle", "roll_pre", "roll_loop", "roll_pst",
         -- IDLE & OTHER
-        "idle_angry", "were_idle_loop", "halloween_idle_loop", "idle_flight_loop", "idle_blink", "hungry", "idle_loop", "idle",
-        "pollinate", "land", "take_off", "death", "action", "peek", "make_molehill", "ruinsrespawn",
+        "idle_angry", "were_idle_loop", "halloween_idle_loop", "idle_flight_loop", "idle_blink", "hungry", "idle_loop", "idle", "bleet",
+        "pollinate", "land", "take_off", "death", "death_2", "action", "peek", "make_molehill", "ruinsrespawn",
     }
     -- Quick-heal vs meat-heal preference tables (blue_cap_cooked is -3 HP and MUST be excluded!).
     local combat_quick_heals = {trailmix = 4, butterflymuffin = 3, blue_cap = 2, butterflywings = 1}
@@ -6421,23 +6487,38 @@ do
         lava_pond = true,
     }
     local combat_gear_prefabs = {
-        footballhat = true, ruinshat = true, slurtlehat = true, wathgrithrhat = true,
+        footballhat = true, ruinshat = true, slurtlehat = true, wathgrithrhat = true, beehat = true,
+        dreadstonehat = true, voidclothhat = true, lunarplanthat = true, hivehat = true,
+        eyemaskhat = true, cookiecutterhat = true, wathgrithr_improvedhat = true, skeletonhat = true,
         armorwood = true, armorgrass = true, armormarble = true, armorruins = true, armorsnurtleshell = true,
+        armordreadstone = true, armor_voidcloth = true, armor_lunarplant = true,
+        armordragonfly = true, armor_bramble = true, armorskeleton = true, armor_sanity = true,
         backpack = true, piggyback = true, krampus_sack = true, icepack = true, seedpouch = true, spicepack = true,
         nightsword = true, ruins_bat = true, hambat = true, tentaclespike = true, batbat = true,
+        glasscutter = true, sword_lunarplant = true, spear_wathgrithr_lightning = true,
+        spear_wathgrithr_lightning_charged = true, trident = true, whip = true,
+        shieldofterror = true, pocketwatch_weapon = true,
         spear = true, axe = true, goldenaxe = true, pickaxe = true, goldenpickaxe = true,
         hammer = true, shovel = true, goldenshovel = true, cane = true, panflute = true,
     }
     -- Build 768999 weapon & armor attribute tables for combat_v2 abstract equipment & verbs.
     local combat_weapon_stats = {
+        pocketwatch_weapon = {dmg = 81.6, hits_max = 200, range = 4.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         nightsword = {dmg = 68.0, hits_max = 100, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 20.0},
+        glasscutter = {dmg = 68.0, hits_max = 75, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
+        sword_lunarplant = {dmg = 68.0, hits_max = 200, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         ruins_bat = {dmg = 59.5, hits_max = 200, range = 2.0, speed_mult = 1.10, ignites = false, san_drain = 0},
+        spear_wathgrithr_lightning_charged = {dmg = 59.5, hits_max = 200, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         hambat = {dmg = 59.5, min_dmg = 29.75, perishable_dmg = true, hits_max = 999, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         tentaclespike = {dmg = 51.0, hits_max = 100, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
+        spear_wathgrithr_lightning = {dmg = 51.0, hits_max = 150, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
+        trident = {dmg = 51.0, hits_max = 150, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
+        shieldofterror = {dmg = 51.0, hits_max = 200, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         multitool_axe_pickaxe = {dmg = 42.5, hits_max = 400, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         batbat = {dmg = 42.5, hits_max = 75, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         spear = {dmg = 34.0, hits_max = 150, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         moonglassaxe = {dmg = 34.0, hits_max = 100, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
+        whip = {dmg = 27.2, hits_max = 175, range = 4.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         goldenaxe = {dmg = 27.2, hits_max = 400, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         axe = {dmg = 27.2, hits_max = 100, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         goldenpickaxe = {dmg = 27.2, hits_max = 132, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
@@ -6451,13 +6532,28 @@ do
     }
     local combat_armor_stats = {
         ruinshat = {slot = "head", absorb = 0.90, max_hp = 840, speed_mult = 1.0},
+        dreadstonehat = {slot = "head", absorb = 0.90, max_hp = 840, speed_mult = 1.0},
         slurtlehat = {slot = "head", absorb = 0.90, max_hp = 525, speed_mult = 1.0},
+        wathgrithr_improvedhat = {slot = "head", absorb = 0.85, max_hp = 787.5, speed_mult = 1.0},
         footballhat = {slot = "head", absorb = 0.80, max_hp = 315, speed_mult = 1.0},
         wathgrithrhat = {slot = "head", absorb = 0.80, max_hp = 525, speed_mult = 1.0},
         beehat = {slot = "head", absorb = 0.80, max_hp = 1050, speed_mult = 1.0},
+        voidclothhat = {slot = "head", absorb = 0.80, max_hp = 830, speed_mult = 1.0},
+        lunarplanthat = {slot = "head", absorb = 0.80, max_hp = 830, speed_mult = 1.0},
+        eyemaskhat = {slot = "head", absorb = 0.80, max_hp = 315, speed_mult = 1.0},
+        hivehat = {slot = "head", absorb = 0.70, max_hp = 945, speed_mult = 1.0},
+        cookiecutterhat = {slot = "head", absorb = 0.70, max_hp = 525, speed_mult = 1.0},
+        skeletonhat = {slot = "head", absorb = 0.70, max_hp = 945, speed_mult = 1.0},
+        armorskeleton = {slot = "body", absorb = 1.00, max_hp = 945, speed_mult = 1.0},
         armormarble = {slot = "body", absorb = 0.95, max_hp = 735, speed_mult = 0.70},
+        armor_sanity = {slot = "body", absorb = 0.95, max_hp = 525, speed_mult = 1.0},
         armorruins = {slot = "body", absorb = 0.90, max_hp = 1260, speed_mult = 1.0},
+        armordreadstone = {slot = "body", absorb = 0.90, max_hp = 840, speed_mult = 1.0},
         armorwood = {slot = "body", absorb = 0.80, max_hp = 315, speed_mult = 1.0},
+        armor_voidcloth = {slot = "body", absorb = 0.80, max_hp = 830, speed_mult = 1.0},
+        armor_lunarplant = {slot = "body", absorb = 0.80, max_hp = 830, speed_mult = 1.0},
+        armor_bramble = {slot = "body", absorb = 0.80, max_hp = 525, speed_mult = 1.0},
+        armordragonfly = {slot = "body", absorb = 0.70, max_hp = 945, speed_mult = 1.0},
         armorgrass = {slot = "body", absorb = 0.60, max_hp = 157.5, speed_mult = 1.0},
         armorsnurtleshell = {slot = "body", absorb = 0.60, max_hp = 735, speed_mult = 1.0},
     }
@@ -6489,11 +6585,14 @@ do
     }
     local combat_neutral_force = {
         beefalo = true, bunnyman = true, butterfly = true, mole = true, frog = true,
-        snurtle = true, slurtle = true, catcoon = true, bee = true,
+        snurtle = true, slurtle = true, catcoon = true, bee = true, lightninggoat = true,
     }
     local combat_weapon_restore = {
-        nightsword = true, ruins_bat = true, hambat = true, tentaclespike = true, batbat = true,
-        spear = true, axe = true, goldenaxe = true, pickaxe = true, goldenpickaxe = true,
+        pocketwatch_weapon = true, nightsword = true, glasscutter = true, sword_lunarplant = true,
+        ruins_bat = true, spear_wathgrithr_lightning_charged = true, hambat = true,
+        tentaclespike = true, spear_wathgrithr_lightning = true, trident = true, shieldofterror = true,
+        batbat = true, spear = true, whip = true, axe = true, goldenaxe = true, moonglassaxe = true,
+        multitool_axe_pickaxe = true, pickaxe = true, goldenpickaxe = true,
         hammer = true, shovel = true, goldenshovel = true, cane = true, lantern = true,
     }
 
@@ -6586,6 +6685,30 @@ do
         local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
         if ov and ov.GetItems then for _, it in pairs(ov:GetItems() or {}) do consider(it) end end
         if allow_equipped and inv.GetEquips then for _, it in pairs(inv:GetEquips() or {}) do consider(it) end end
+        return best
+    end
+    function rl_policy.find_best_ranked(player, rank_tbl)
+        local inv = player.replica and player.replica.inventory
+        if not inv then return nil end
+        local best, best_rank, best_pct = nil, -1, -1
+        local function consider(item)
+            if not item or not item:IsValid() then return end
+            local rk = rank_tbl[item.prefab]
+            if not rk then return end
+            local cl = item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
+            local pct = cl and cl.percentused and cl.percentused:value()
+            local per = cl and cl.perish and cl.perish:value()
+            local pval = 1.0
+            if per and per ~= 63 then pval = per / 62
+            elseif pct and pct ~= 255 then pval = pct / 100 end
+            if pval <= 0 then return end
+            if rk > best_rank or (rk == best_rank and pval > best_pct) then
+                best, best_rank, best_pct = item, rk, pval
+            end
+        end
+        if inv.GetItems then for _, it in pairs(inv:GetItems() or {}) do consider(it) end end
+        local ov = inv.GetOverflowContainer and inv:GetOverflowContainer()
+        if ov and ov.GetItems then for _, it in pairs(ov:GetItems() or {}) do consider(it) end end
         return best
     end
 
@@ -7343,7 +7466,13 @@ do
                     local is_goal = combat_rl.target_set[id_str] == true
                     local stance = crl_mob_stance(id_str, pr)
                     local targeting_now = (mob_combat and mob_combat.GetTarget and mob_combat:GetTarget() == player) == true
+                    local is_charged_goat = (pr == "lightninggoat") and (
+                        ent:HasTag("charged") == true
+                        or ent:HasTag("electricdamageimmune") == true
+                        or (ent.AnimState and ent.AnimState.GetBuild and ent.AnimState:GetBuild() == "lightning_goat_shocked_build")
+                    )
                     local is_hostile_now = stance == "hostile" or ent:HasTag("hostile") == true or ent:HasTag("werepig") == true
+                        or is_charged_goat
                         or (pr == "pigman" and ent:HasTag("monster") == true)
                         or (pr == "monkey" and ent:HasTag("nightmare") == true)
                         or combat_aggressive_prefabs[pr] == true
@@ -7385,7 +7514,7 @@ do
                                 if is_hostile and is_sanity_shadow(pr) and ent.HostileToPlayerTest then
                                     is_hostile = ent:HostileToPlayerTest(player) == true
                                 end
-                                if not is_normal_monkey and (targeting or is_werepig or is_franken or (pr == "monkey" and is_nightmare) or combat_aggressive_prefabs[pr]) then
+                                if not is_normal_monkey and (targeting or is_werepig or is_franken or is_charged_goat or (pr == "monkey" and is_nightmare) or combat_aggressive_prefabs[pr]) then
                                     is_hostile = true
                                 end
                                 if stance == "hostile" then is_hostile = true
@@ -7405,7 +7534,7 @@ do
                                     and stance ~= "ignore" and stance ~= "safe"
                                     and (not combat_rep or not combat_rep.CanTarget or combat_rep:CanTarget(ent) == true)
                                 -- Exact Rust mobs.rs (lines 246, 455, 1411, 1417) is_variant_special parity.
-                                local is_variant = is_franken or is_beardlord
+                                local is_variant = is_franken or is_beardlord or is_charged_goat
                                     or pr == "knight_nightmare" or pr == "bishop_nightmare" or pr == "rook_nightmare"
                                     or ((pr == "slurtle" or pr == "snurtle") and is_shell)
                                     or (pr == "bee" and is_scary)
@@ -7416,7 +7545,7 @@ do
                                     prefab = pr, x = ex, z = ez, last_seen = t,
                                     frankenpig = is_franken, targeting = targeting, hostile = is_hostile,
                                     was_attacked = (prev_tr and prev_tr.was_attacked == true) or false,
-                                    saw_death = (prev_tr and prev_tr.saw_death == true) or (an == "death"),
+                                    saw_death = (prev_tr and prev_tr.saw_death == true) or (an == "death" or an == "death_2"),
                                 }
                                 raw_mobs[#raw_mobs + 1] = {
                                     p0 = is_goal and 0 or 1,
@@ -7433,6 +7562,9 @@ do
                                         can_see = can_see_ent, can_hit = can_hit, on_web = mob_on_web,
                                         monster = is_monster, nightmare = is_nightmare, werepig = is_werepig,
                                         beardlord = is_beardlord, vampire_bunny = is_vampire_bunny,
+                                        charged = is_charged_goat or nil,
+                                        electricdamageimmune = (is_charged_goat and ent:HasTag("electricdamageimmune") == true) or nil,
+                                        build = (pr == "lightninggoat" and ent.AnimState and ent.AnimState.GetBuild and ent.AnimState:GetBuild()) or nil,
                                         shell = is_shell, scarytoprey = is_scary,
                                         variant = is_variant,
                                     },
@@ -8051,7 +8183,7 @@ do
                 .. (w_err and (" (" .. w_err .. ")") or "")
             return nil, combat_rl.lua_error
         end
-        local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G, {live_glowberry_guard = true})
+        local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G, {live_glowberry_guard = true, live_craft_guard = true})
         if not ok_e or type(eng) ~= "table" or type(eng.step_frame) ~= "function" then
             combat_rl.lua_error = "combat_lua engine load failed: " .. tostring(eng)
             return nil, combat_rl.lua_error
@@ -9116,30 +9248,68 @@ do
                         rec_to_make, rec_name = G.AllRecipes.torch, "torch"
                     end
                 elseif verb == 18 then
-                    -- P0-3: Field-craftable footballhat > armorwood > armorgrass ONLY (exclude armormarble, recheck preserve_backpack!).
+                    -- P0-3 & #471: Field-craftable footballhat > armorwood > armorgrass ONLY (exclude armormarble,
+                    -- recheck preserve_backpack, and NEVER craft when already wearing >=35% armor or carrying >=25% spare!).
                     local is_pack = body and combat_backpack_prefabs[body.prefab] == true
                     local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow") and combat_armor_stats[head.prefab] or nil
-                    local head_ok = (head_as ~= nil) and (combat_item_pct(head) > 0.0)
+                    local body_as = (not is_pack and body) and combat_armor_stats[body.prefab] or nil
+                    local head_pct_now = head_as and combat_item_pct(head) or 0.0
+                    local body_pct_now = body_as and combat_item_pct(body) or 0.0
+                    local has_usable_spare = false
+                    local function chk_arm_spare(it)
+                        if it and it:IsValid() and combat_armor_stats[it.prefab] and combat_item_pct(it) >= 0.25 then
+                            has_usable_spare = true
+                        end
+                    end
+                    if inv and inv.GetItems then for _, it in pairs(inv:GetItems() or {}) do chk_arm_spare(it) end end
+                    local ov_a = inv and inv.GetOverflowContainer and inv:GetOverflowContainer()
+                    if ov_a and ov_a.GetItems then for _, it in pairs(ov_a:GetItems() or {}) do chk_arm_spare(it) end end
+                    local already_armored = (head_pct_now >= 0.35) or (body_pct_now >= 0.35) or has_usable_spare
+                    local head_ok = (head_as ~= nil) and (head_pct_now > 0.0)
                     local can_body_craft = (not combat_rl.preserve_backpack) or (not is_pack) or (not head_ok)
-                    if combat_can_craft_recipe(builder, "footballhat", counts, 1, "pigskin", 1) then
-                        if (counts.rope or 0) >= 1 and G.AllRecipes.footballhat then rec_to_make, rec_name = G.AllRecipes.footballhat, "footballhat"
-                        elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
-                    elseif can_body_craft and combat_can_craft_recipe(builder, "armorwood", counts, 2, "log", 8) then
-                        if (counts.rope or 0) >= 2 and G.AllRecipes.armorwood then rec_to_make, rec_name = G.AllRecipes.armorwood, "armorwood"
-                        elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
-                    elseif can_body_craft and combat_can_craft_recipe(builder, "armorgrass", counts, 0, "cutgrass", 10) and (counts.twigs or 0) >= 2 and G.AllRecipes.armorgrass then
-                        rec_to_make, rec_name = G.AllRecipes.armorgrass, "armorgrass"
+                    if not already_armored then
+                        if combat_can_craft_recipe(builder, "footballhat", counts, 1, "pigskin", 1) then
+                            if (counts.rope or 0) >= 1 and G.AllRecipes.footballhat then rec_to_make, rec_name = G.AllRecipes.footballhat, "footballhat"
+                            elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
+                        elseif can_body_craft and combat_can_craft_recipe(builder, "armorwood", counts, 2, "log", 8) then
+                            if (counts.rope or 0) >= 2 and G.AllRecipes.armorwood then rec_to_make, rec_name = G.AllRecipes.armorwood, "armorwood"
+                            elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
+                        elseif can_body_craft and combat_can_craft_recipe(builder, "armorgrass", counts, 0, "cutgrass", 10) and (counts.twigs or 0) >= 2 and G.AllRecipes.armorgrass then
+                            rec_to_make, rec_name = G.AllRecipes.armorgrass, "armorgrass"
+                        end
                     end
                 elseif verb == 19 then
-                    if combat_can_craft_recipe(builder, "hambat", counts, 0, "pigskin", 1) and (counts.twigs or 0) >= 2 and (counts.meat or 0) >= 2 and G.AllRecipes.hambat then
-                        rec_to_make, rec_name = G.AllRecipes.hambat, "hambat"
-                    elseif combat_can_craft_recipe(builder, "spear", counts, 1, "twigs", 2) and (counts.flint or 0) >= 1 then
-                        if (counts.rope or 0) >= 1 and G.AllRecipes.spear then rec_to_make, rec_name = G.AllRecipes.spear, "spear"
-                        elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
-                    elseif combat_can_craft_recipe(builder, "axe", counts, 0, "twigs", 1) and (counts.flint or 0) >= 1 and G.AllRecipes.axe then
-                        rec_to_make, rec_name = G.AllRecipes.axe, "axe"
-                    elseif combat_can_craft_recipe(builder, "pickaxe", counts, 0, "twigs", 2) and (counts.flint or 0) >= 2 and G.AllRecipes.pickaxe then
-                        rec_to_make, rec_name = G.AllRecipes.pickaxe, "pickaxe"
+                    -- #471: Never craft a weapon when Wilson already holds or carries a solid melee weapon (>=27 dmg, >15 hits).
+                    local has_good_wpn = false
+                    if hands and hands:IsValid() then
+                        local hd, hh, hst = combat_weapon_eval(hands.prefab, combat_item_pct(hands))
+                        if hst and not hst.is_light and not hst.is_speed_tool and hd >= 27.0 and hh > 15 then
+                            has_good_wpn = true
+                        end
+                    end
+                    if not has_good_wpn then
+                        local function chk_wpn_spare(it)
+                            if not (it and it:IsValid()) then return end
+                            local wd, wh, wst = combat_weapon_eval(it.prefab, combat_item_pct(it))
+                            if wst and not wst.is_light and not wst.is_speed_tool and wd >= 27.0 and wh > 15 then
+                                has_good_wpn = true
+                            end
+                        end
+                        if inv and inv.GetItems then for _, it in pairs(inv:GetItems() or {}) do chk_wpn_spare(it) end end
+                        local ov_w = inv and inv.GetOverflowContainer and inv:GetOverflowContainer()
+                        if ov_w and ov_w.GetItems then for _, it in pairs(ov_w:GetItems() or {}) do chk_wpn_spare(it) end end
+                    end
+                    if not has_good_wpn then
+                        if combat_can_craft_recipe(builder, "hambat", counts, 0, "pigskin", 1) and (counts.twigs or 0) >= 2 and (counts.meat or 0) >= 2 and G.AllRecipes.hambat then
+                            rec_to_make, rec_name = G.AllRecipes.hambat, "hambat"
+                        elseif combat_can_craft_recipe(builder, "spear", counts, 1, "twigs", 2) and (counts.flint or 0) >= 1 then
+                            if (counts.rope or 0) >= 1 and G.AllRecipes.spear then rec_to_make, rec_name = G.AllRecipes.spear, "spear"
+                            elseif (counts.cutgrass or 0) >= 3 and G.AllRecipes.rope then rec_to_make, rec_name = G.AllRecipes.rope, "rope" end
+                        elseif combat_can_craft_recipe(builder, "axe", counts, 0, "twigs", 1) and (counts.flint or 0) >= 1 and G.AllRecipes.axe then
+                            rec_to_make, rec_name = G.AllRecipes.axe, "axe"
+                        elseif combat_can_craft_recipe(builder, "pickaxe", counts, 0, "twigs", 2) and (counts.flint or 0) >= 2 and G.AllRecipes.pickaxe then
+                            rec_to_make, rec_name = G.AllRecipes.pickaxe, "pickaxe"
+                        end
                     end
                 end
                 if rec_to_make and rec_to_make.rpc_id ~= nil then

@@ -2,19 +2,20 @@
 -- 100% DST Client Mod Sandbox Legal: uses ONLY `GLOBAL` standard libraries (no `io`, `os`, `ffi`).
 -- Zero per-step inference allocations (`0.0000 KB`/step GC delta in `policy.step`), active-token
 -- pruned (`N=1..37`), strictly <= 25 upvalues per closure (stock Lua 5.1 limit = 60),
--- exact `sim/combat_train/dataset.py` (`REV 11`) 1:1 observation & legality-mask parity.
+-- exact `sim/combat_train/dataset.py` (`REV 12`, `SPECIES_COUNT=42`) 1:1 observation & legality-mask parity.
 --
 -- Public API (exported as both `DST_MCP_CombatLua` in mod env and returned table):
 --   M.load(spec, G, opts)           -> low-level `int8 RK` policy `{reset, step(obs, mm, vm), ...}`
---   M.create_encoder(G)             -> stateful 1:1 `combat_v2` encoder `{reset, observe_rpcs, extract_frame}`
+--   M.create_encoder(G, opts)       -> stateful 1:1 `combat_v2` encoder `{reset, observe_rpcs, extract_frame}`
 --   M.create_engine(spec, G, opts)  -> drop-in synchronous `serve.py`-compatible engine `{reset, step_frame, info}`
 
 local G_DEFAULT = GLOBAL
 
 local M = {}
 M.OBS_SCHEMA_VERSION = "combat_v2"
-M.EXPECTED_OBS_SCHEMA_HASH = "0xe083e85c872fc41c"
-M.EXPECTED_ENGINE_FINGERPRINT = "0x6cb3fee76282b657"
+M.EXPECTED_OBS_SCHEMA_HASH = "0x7630ce8f70c097ca"
+M.EXPECTED_ENGINE_FINGERPRINT = "0x6763d811e259bbfe"
+M.NUM_SPECIES = 42
 M.OBS_DIM = 948
 M.MOVE_ACTIONS = 17
 M.VERB_ACTIONS = 44
@@ -501,6 +502,7 @@ function M.load(spec, G, opts)
         return W
     end
 
+    local num_species = (meta.species_emb and meta.species_emb.V) or M.NUM_SPECIES
     -- Packed kernel & norm table K (keeps policy.step upvalue count <= 9!)
     local K = {
         ray_c1 = next_ray("ray_c1", 4, ray_ch),
@@ -509,7 +511,7 @@ function M.load(spec, G, opts)
         ray_ln = spec.norms.ray_ln,
         ego_lin = next_lin("ego_lin"),
         ego_ln = spec.norms.ego_ln,
-        sp_emb = next_emb("species_emb", 40, sp_dim),
+        sp_emb = next_emb("species_emb", num_species, sp_dim),
         an_emb = next_emb("anim_emb", 10, an_dim),
         mob_lin = next_lin("mob_lin"),
         mob_ln = spec.norms.mob_ln,
@@ -622,6 +624,7 @@ function M.load(spec, G, opts)
         n_heads = n_heads, head_dim = head_dim, inv_sqrt_hd = 1.0 / sqrt(head_dim),
         ray_dim = ray_dim, inv_ray = 1.0 / ray_dim,
         sp_dim = sp_dim, an_dim = an_dim, hz_dim = hz_dim, lt_dim = lt_dim,
+        max_species_id = num_species - 1,
         ptr_dim = ptr_dim, inv_sqrt_ptr = 1.0 / sqrt(ptr_dim),
         ptr_bias = spec.scalars.ptr_bias,
         loot_ptr_bias = spec.scalars.loot_ptr_bias,
@@ -738,7 +741,7 @@ function M.load(spec, G, opts)
                 n_tok = n_tok + 1
                 mob_idx[k] = n_tok
                 local sid = floor(obs[base + 2] + 0.5)
-                if sid < 0 then sid = 0 elseif sid > 39 then sid = 39 end
+                if sid < 0 then sid = 0 elseif sid > C.max_species_id then sid = C.max_species_id end
                 local best_a, best_v = 0, obs[base + 17]
                 for a = 1, 9 do
                     local av = obs[base + 17 + a]
@@ -1090,7 +1093,7 @@ T.SPECIES_NAME_TO_ID = {
     knight = 26, knight_nightmare = 27, bishop = 28, bishop_nightmare = 29,
     rook = 30, rook_nightmare = 31, crawlinghorror = 32, crawlingnightmare = 33,
     terrorbeak = 34, nightmarebeak = 35, ruinsnightmare = 36, bat = 37, slurper = 38,
-    unknown_other = 39,
+    unknown_other = 39, lightninggoat = 40, lightninggoat_charged = 41,
 }
 
 T.PANFLUTE_IMMUNE = {
@@ -1119,14 +1122,24 @@ T.WEAPON_STATS = {
     cane                  = {17.0, 999, 1.25, false,  0.0, 3, 2.0},
     spear                 = {34.0, 150, 1.00, false,  0.0, 1, 2.0},
     hambat                = {59.5, 999, 1.00, false,  0.0, 1, 2.0},
-    tentaclespike         = {51.0, 100, 1.00, false,  0.0, 1, 2.0},
-    batbat                = {42.5,  75, 1.00, false,  0.0, 1, 2.0},
-    nightsword            = {68.0, 100, 1.00, false, 20.0, 1, 2.0},
-    ruins_bat             = {59.5, 200, 1.10, false,  0.0, 1, 2.0},
+    tentaclespike                      = {51.0, 100, 1.00, false,  0.0, 1, 2.0},
+    batbat                             = {42.5,  75, 1.00, false,  0.0, 1, 2.0},
+    nightsword                         = {68.0, 100, 1.00, false, 20.0, 1, 2.0},
+    ruins_bat                          = {59.5, 200, 1.10, false,  0.0, 1, 2.0},
+    glasscutter                        = {68.0,  75, 1.00, false,  0.0, 1, 2.0},
+    sword_lunarplant                   = {68.0, 200, 1.00, false,  0.0, 1, 2.0},
+    spear_wathgrithr_lightning         = {51.0, 150, 1.00, false,  0.0, 1, 2.0},
+    spear_wathgrithr_lightning_charged = {59.5, 200, 1.00, false,  0.0, 1, 2.0},
+    trident                            = {51.0, 150, 1.00, false,  0.0, 1, 2.0},
+    whip                               = {27.2, 175, 1.00, false,  0.0, 1, 4.0},
+    shieldofterror                     = {51.0, 200, 1.00, false,  0.0, 1, 2.0},
+    pocketwatch_weapon                 = {81.6, 200, 1.00, false,  0.0, 1, 4.0},
 }
 
 T.HEAD_ARMOR_STATS = {
     footballhat = 0.80, slurtlehat = 0.90, ruinshat = 0.90, wathgrithrhat = 0.80, beehat = 0.80,
+    dreadstonehat = 0.90, voidclothhat = 0.80, lunarplanthat = 0.80, hivehat = 0.70,
+    eyemaskhat = 0.80, cookiecutterhat = 0.70, wathgrithr_improvedhat = 0.85, skeletonhat = 0.70,
 }
 T.BODY_ARMOR_STATS = {
     armorgrass        = {0.60, 1.00},
@@ -1134,6 +1147,13 @@ T.BODY_ARMOR_STATS = {
     armormarble       = {0.95, 0.70},
     armorsnurtleshell = {0.60, 1.00},
     armorruins        = {0.90, 1.00},
+    armordreadstone   = {0.90, 1.00},
+    armor_voidcloth   = {0.80, 1.00},
+    armor_lunarplant  = {0.80, 1.00},
+    armordragonfly    = {0.70, 1.00},
+    armor_bramble     = {0.80, 1.00},
+    armorskeleton     = {1.00, 1.00},
+    armor_sanity      = {0.95, 1.00},
 }
 T.QUICK_HEAL_PREFABS = {
     trailmix = true, butterflymuffin = true, blue_cap = true, butterflywings = true,
@@ -1173,14 +1193,20 @@ T.BACKPACK_PREFABS = {
     icepack = true, seedpouch = true, spicepack = true,
 }
 T.DROPPED_GEAR_PREFABS = {
-    footballhat = true, slurtlehat = true, ruinshat = true, wathgrithrhat = true,
+    footballhat = true, slurtlehat = true, ruinshat = true, wathgrithrhat = true, beehat = true,
+    dreadstonehat = true, voidclothhat = true, lunarplanthat = true, hivehat = true,
+    eyemaskhat = true, cookiecutterhat = true, wathgrithr_improvedhat = true, skeletonhat = true,
     armorgrass = true, armorwood = true, armormarble = true, armorsnurtleshell = true,
-    armorruins = true, hambat = true, spear = true, axe = true, goldenaxe = true,
+    armorruins = true, armordreadstone = true, armor_voidcloth = true, armor_lunarplant = true,
+    armordragonfly = true, armor_bramble = true, armorskeleton = true, armor_sanity = true,
+    hambat = true, spear = true, axe = true, goldenaxe = true,
     moonglassaxe = true, pickaxe = true, goldenpickaxe = true, multitool_axe_pickaxe = true,
     shovel = true, hammer = true, cane = true, tentaclespike = true, batbat = true,
-    nightsword = true, ruins_bat = true, panflute = true, backpack = true,
-    piggyback = true, krampus_sack = true, icepack = true, perogies = true,
-    trailmix = true, butterflymuffin = true, blue_cap = true, meat_dried = true, lightbulb = true,
+    nightsword = true, ruins_bat = true, glasscutter = true, sword_lunarplant = true,
+    spear_wathgrithr_lightning = true, spear_wathgrithr_lightning_charged = true,
+    trident = true, whip = true, shieldofterror = true, pocketwatch_weapon = true,
+    panflute = true, backpack = true, piggyback = true, krampus_sack = true, icepack = true,
+    perogies = true, trailmix = true, butterflymuffin = true, blue_cap = true, meat_dried = true, lightbulb = true,
 }
 T.SUPPLY_LOOT_PREFABS = {
     twigs = true, cutgrass = true, flint = true, rocks = true, goldnugget = true,
@@ -1190,8 +1216,8 @@ T.SUPPLY_LOOT_PREFABS = {
 
 T.RAW_ANIM_TO_UNIFIED = {
     idle = 0, idle_loop = 0, idle_angry = 0, were_idle_loop = 0, halloween_idle_loop = 0,
-    idle_flight_loop = 0, idle_blink = 0, hungry = 0, pollinate = 0, land = 0, take_off = 0,
-    walk_pre = 1, walk_loop = 1, walk_pst = 1, run_pre = 1, run_loop = 1, run_pst = 1, run2_pst = 1,
+    idle_flight_loop = 0, idle_blink = 0, hungry = 0, pollinate = 0, land = 0, take_off = 0, bleet = 0,
+    walk = 1, walk_pre = 1, walk_loop = 1, walk_pst = 1, run_pre = 1, run_loop = 1, run_pst = 1, run2_pst = 1,
     were_walk_pre = 1, were_walk_loop = 1, were_walk_pst = 1,
     were_run_pre = 1, were_run_loop = 1, were_run_pst = 1,
     halloween_walk_pre = 1, halloween_walk_loop = 1, halloween_walk_pst = 1,
@@ -1201,16 +1227,16 @@ T.RAW_ANIM_TO_UNIFIED = {
     atk_pre = 2, atk_walk_pre = 2, were_atk_pre = 2, atk2_pre = 2, atk2_loop = 2, paw_loop = 2,
     atk = 3, were_atk = 3, warrior_atk = 3, spit = 3, throw = 3, headslurp = 3, lunge = 3,
     were_atk_pst = 4, halloween_atk_pst = 4, atk_pst = 4, atk2_pst = 4,
-    atk_collide = 4, atk_skid = 4, headslurpmiss = 4, taunt = 4, howl = 4,
+    atk_collide = 4, atk_skid = 4, headslurpmiss = 4, taunt = 4, taunt_pre = 4, taunt_pst = 4, trans = 4, howl = 4,
     bark = 4, burp = 4, eat = 4, unhide = 4, emerge = 4, enter = 4,
     transform_pig_were = 4, transform_were_pig = 4, mating_taunt1 = 4, mating_taunt2 = 4, bellow = 4,
     hit = 5, hit_out = 5, stun_pre = 5, stun_loop = 5, stun_hit = 5, stun_pst = 5,
-    shock_to_stun = 5, stunned_pre = 5, stunned_loop = 5, stunned_pst = 5,
+    shock_to_stun = 5, shock = 5, shock_pst = 5, stunned_pre = 5, stunned_loop = 5, stunned_pst = 5,
     sleep_pre = 6, sleep_loop = 6, sleep_pst = 6,
     hide = 7, hide_pre = 7, hide_loop = 7, hit_shield = 7,
     mound = 8, mound_idle = 8, mound_out = 8, dirt_idle = 8, dirt_move = 8,
     lure_enter = 8, lure_loop = 8, lure_exit = 8, idle_under = 8, exit = 8, disappear = 8, appear = 8,
-    death = 9, action = 9, peek = 9, make_molehill = 9, ruinsrespawn = 9,
+    death = 9, death_2 = 9, action = 9, peek = 9, make_molehill = 9, ruinsrespawn = 9,
 }
 
 T.HAZARD_PREFAB_TABLE = {
@@ -1358,6 +1384,13 @@ local function create_encoder_impl(env, opts)
             return 24
         elseif pref == "mermguard" then
             return 13
+        elseif pref == "lightninggoat" then
+            local b = H.norm_str(ent.build)
+            if ent.charged or tags.charged or ent.variant or b == "lightning_goat_shocked_build"
+                or tags.electricdamageimmune or ent.electricdamageimmune then
+                return 41
+            end
+            return 40
         end
         local id = T.SPECIES_NAME_TO_ID[pref]
         return id ~= nil and id or 39
@@ -1547,6 +1580,7 @@ local function create_encoder_impl(env, opts)
         loot_prefabs = {},
         loot_kinds = {},
         live_glowberry_guard = (opts and opts.live_glowberry_guard == true) or false,
+        live_craft_guard = (opts and opts.live_craft_guard == true) or false,
     }
 
     function H.fill_rays(p, px, pz, solid_obs, web_zones, lights, on_web, always_lit)
@@ -2133,6 +2167,7 @@ local function create_encoder_impl(env, opts)
                             local is_goal_tgt = target_id_set[guid] == true
                             local targeting = H.opt_bool(m.targeting, m.targeting_player == true)
                             local hostile = (m.hostile == true) or (tags.hostile == true)
+                                or (sp_id == 41 and m.hostile ~= false)
                             local is_attack_tag = (m.atk == true) or (m.is_attack_tag == true) or (tags.attack == true)
                             local is_burning = (m.burning == true) or (m.is_burning == true) or (tags.fire == true)
                             local is_sleeping = (m.sleeping == true) or (m.is_sleeping == true) or (tags.sleeping == true)
@@ -2158,7 +2193,7 @@ local function create_encoder_impl(env, opts)
                                 or ((sp_id == 21 or sp_id == 22) and is_shell)
                                 or (sp_id == 14 and is_scary)
                                 or (sp_id == 6 and (is_scary or hostile))
-                                or (sp_id == 8 or sp_id == 20 or sp_id == 27 or sp_id == 29 or sp_id == 31)
+                                or (sp_id == 8 or sp_id == 20 or sp_id == 27 or sp_id == 29 or sp_id == 31 or sp_id == 41)
                                 or (pref == "mermguard")
 
                             mob_records[#mob_records + 1] = {
@@ -2703,8 +2738,21 @@ local function create_encoder_impl(env, opts)
 
             if can_item and allow_craft and can_craft_torch then vmask[18] = 1 end
             local can_body_craft_now = can_craft_body_armor and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
-            if can_item and allow_craft and (can_craft_head_armor or can_body_craft_now) then vmask[19] = 1 end
-            if can_item and allow_craft and can_craft_weapon then vmask[20] = 1 end
+            local craft_armor_ok = can_item and allow_craft and (can_craft_head_armor or can_body_craft_now)
+            if craft_armor_ok and E.live_craft_guard then
+                local has_good_armor = (head_dur_pct >= 0.35) or (body_dur_pct >= 0.35)
+                    or (spare_head_cnt > 0 and best_spare_head_pct >= 0.25)
+                    or (spare_body_cnt > 0 and best_spare_body_pct >= 0.25)
+                if has_good_armor then craft_armor_ok = false end
+            end
+            if craft_armor_ok then vmask[19] = 1 end
+            local craft_weapon_ok = can_item and allow_craft and can_craft_weapon
+            if craft_weapon_ok and E.live_craft_guard then
+                local has_good_weapon = (w_role == 1 and eq_dmg >= 27.0 and eq_hits_rem > 15)
+                    or (best_inv_dmg >= 27.0 and best_inv_hits > 15)
+                if has_good_weapon then craft_weapon_ok = false end
+            end
+            if craft_weapon_ok then vmask[20] = 1 end
 
             if (not p_busy) and (mode_id ~= 3) then
                 for k = 1, n_top_mobs do

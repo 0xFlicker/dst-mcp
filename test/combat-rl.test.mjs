@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.24.0", "Expected adapter version 0.24.0")
+assert(last_exchange_obs.observation.adapter.version == "0.24.1", "Expected adapter version 0.24.1")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.24.0');
+  assert.equal(out.adapter_version, '0.24.1');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -932,8 +932,6 @@ local verb_steps = {
     {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 15}, -- EAT_HEAL_MEAT -> perogies
     {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 16}, -- PLAY_PANFLUTE
     {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 17}, -- CRAFT_TORCH
-    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 18}, -- CRAFT_ARMOR -> footballhat
-    {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 19}, -- CRAFT_WEAPON -> spear
     {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 12}, -- REFUEL_LANTERN
     {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 8}, -- DROP_LANTERN
     {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 9}, -- PICKUP_LANTERN
@@ -949,6 +947,21 @@ for _, step in ipairs(verb_steps) do
     clock = clock + 1.5
     crl_task()
 end
+-- #471: CRAFT_ARMOR (18) & CRAFT_WEAPON (19) MUST be blocked when carrying spare armor/weapons, and allowed when stripped low!
+local saved_inv, saved_hands = inv_items, eq_hands
+local rpcs_pre_craft_guard = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 18}
+clock = clock + 1.5; crl_task()
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 19}
+clock = clock + 1.5; crl_task()
+assert(#sent_rpcs == rpcs_pre_craft_guard, "#471: CRAFT_ARMOR/CRAFT_WEAPON must be blocked while holding/carrying healthy gear")
+eq_hands = nil
+inv_items = {it_grass, it_twigs, it_skin, it_log, it_rope, it_flint}
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 18} -- CRAFT_ARMOR -> footballhat
+clock = clock + 1.5; crl_task()
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 19} -- CRAFT_WEAPON -> spear
+clock = clock + 1.5; crl_task()
+inv_items, eq_hands = saved_inv, saved_hands
 -- Chain AttackButton while attacking in melee range, AND verify PLAY_PANFLUTE (verb 16) interrupts non-busy attack (P0-2)!
 player_attacking = true
 next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 20, target_id = "5001"}
@@ -3472,7 +3485,7 @@ TEST_RESULT = jsonenv.encode_compliant({
     const hatTrial = new CombatTrial({
       manifest: { storage_root: rootHat, run_id: 'hat', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
       server: hatServer, client: hatClient, onProgress: () => {},
-      checkPolicyHealth: async port => ({ port, obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x0', ckpt_sha256: 'a'.repeat(64), deterministic: true }),
+      checkPolicyHealth: async port => ({ port, obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x0', ckpt_sha256: 'a'.repeat(64), deterministic: true }),
     });
     const hatRes = await hatTrial.attempt('low_armor_craft', 0, { backend: 'rl', armor: 'footballhat', timeoutMs: 5_000 });
     assert.equal(hatRes.outcome, 'low_damage_win', 'P1: low_armor_craft with --armor footballhat must check eqHead.percent (not eqBody.percent) and succeed');
@@ -3912,8 +3925,8 @@ test('Adapter 0.22.0 combat_backend="lua": 15 Hz in-frame int8 RK E2E (0 HTTP ca
     exportedMeta = {
       weights_sha256: shaM?.[1]?.toLowerCase() ?? null,
       arch_variant: archM?.[1] ?? null,
-      obs_schema_hash: obsM?.[1]?.toLowerCase() ?? '0xe083e85c872fc41c',
-      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0x6cb3fee76282b657',
+      obs_schema_hash: obsM?.[1]?.toLowerCase() ?? '0x7630ce8f70c097ca',
+      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0x6763d811e259bbfe',
     };
 
     const runtimeSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
@@ -4209,8 +4222,8 @@ TEST_RESULT = jsonenv.encode_compliant({
       assert.equal(okOut.prewarm.hz, 15, 'switching to backend="lua" without explicit hz must default to policy_hz=15');
       assert.equal(okOut.prewarm.lua.ready, true);
       assert.equal(okOut.prewarm.lua.obs_schema_version, 'combat_v2');
-      assert.equal(okOut.prewarm.lua.obs_schema_hash, '0xe083e85c872fc41c');
-      assert.equal(okOut.prewarm.lua.engine_fingerprint, '0x6cb3fee76282b657');
+      assert.equal(okOut.prewarm.lua.obs_schema_hash, '0x7630ce8f70c097ca');
+      assert.equal(okOut.prewarm.lua.engine_fingerprint, '0x6763d811e259bbfe');
       assert.equal(okOut.prewarm.lua.weights_sha256, exportedMeta.weights_sha256);
       assert.equal(okOut.prewarm.lua.arch_variant, exportedMeta.arch_variant);
       assert.equal(okOut.armed.active, true);
@@ -4229,16 +4242,16 @@ TEST_RESULT = jsonenv.encode_compliant({
 
       // verifyLuaPolicy accepts valid lua metadata and rejects mismatched hashes
       const verified = await verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x6cb3fee76282b657' },
+        expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x6763d811e259bbfe' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       });
       assert.equal(verified.weights_sha256, exportedMeta.weights_sha256);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0x6cb3fee76282b657' },
+        expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0x6763d811e259bbfe' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /obs_schema_hash/);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0xdeadbeef' },
+        expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0xdeadbeef' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /engine_fingerprint/);
     }
@@ -4539,8 +4552,8 @@ modenv = setmetatable({
             if not weights_available then error("missing weights") end
             modenv.DST_MCP_CombatLuaWeights = {
                 obs_schema_version = "combat_v2",
-                obs_schema_hash = "0xe083e85c872fc41c",
-                engine_fingerprint = "0x6cb3fee76282b657",
+                obs_schema_hash = "0x7630ce8f70c097ca",
+                engine_fingerprint = "0x6763d811e259bbfe",
                 weights_sha256 = string.rep("b", 64),
                 policy_hz = 15,
             }
@@ -4688,8 +4701,8 @@ local G = {loadstring = load, load = load, math = math, string = string, table =
 local M = assert(load(RT_SRC, "@rt", "t", setmetatable({GLOBAL = G}, {__index = _G})))()
 local ok, err = pcall(M.load, {
     obs_schema_version = "combat_v2",
-    obs_schema_hash = "0xe083e85c872fc41c",
-    engine_fingerprint = "0x6cb3fee76282b657",
+    obs_schema_hash = "0x7630ce8f70c097ca",
+    engine_fingerprint = "0x6763d811e259bbfe",
     config = {arch_variant = "cross_attn_lr_gru", d_model = 64, hidden_dim = 64, gru_rank = 16, num_heads = 4, ray_conv_ch = 16, ray_feat_dim = 16, species_emb_dim = 8, anim_emb_dim = 8, hazard_emb_dim = 8, loot_emb_dim = 8, ptr_dim = 32},
     qweights_b64 = "AAAA",
     layers = {}, norms = {}, scalars = {},
@@ -4713,11 +4726,11 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
 
   // 2) P2: verifyLuaPolicy rejects mismatched expectedWeightsSha256 + GameBridge.armCombatBackend updates hz 10 -> 15 on tasks/play transition!
   const goodLuaInfo = {
-    ready: true, obs_schema_version: 'combat_v2', obs_schema_hash: '0xe083e85c872fc41c',
-    engine_fingerprint: '0x6cb3fee76282b657', weights_sha256: 'a'.repeat(64), policy_hz: 15,
+    ready: true, obs_schema_version: 'combat_v2', obs_schema_hash: '0x7630ce8f70c097ca',
+    engine_fingerprint: '0x6763d811e259bbfe', weights_sha256: 'a'.repeat(64), policy_hz: 15,
   };
   await assert.rejects(() => verifyLuaPolicy(goodLuaInfo, {
-    expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x6cb3fee76282b657' },
+    expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x6763d811e259bbfe' },
     expectedWeightsSha256: 'b'.repeat(64),
   }), /weights_sha256/);
 
@@ -4762,7 +4775,7 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     );
     await assert.rejects(
       () => verifyLuaPolicy(goodLuaInfo, {
-        expectedHashes: { obs_schema_hash: '0xe083e85c872fc41c', engine_fingerprint: '0x6cb3fee76282b657' },
+        expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x6763d811e259bbfe' },
         expectedWeightsSha256: null,
         requirePinnedWeights: true,
       }),
@@ -4776,7 +4789,7 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.24.0' },
+      lifecycle: 'in_game', adapter: { version: '0.24.1' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5005,13 +5018,13 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.24.0' },
+      lifecycle: 'in_game', adapter: { version: '0.24.1' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
       targets: [], threats: [],
     };
-    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x6cb3fee76282b657', obs_schema_hash: '0xe083e85c872fc41c' });
+    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x6763d811e259bbfe', obs_schema_hash: '0x7630ce8f70c097ca' });
 
     const runMockScenario = async (scenarioName, initialMobs, receiptReason, killCount, armorPct = 1) => {
       const armedBase = {

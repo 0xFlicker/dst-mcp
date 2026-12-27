@@ -114,17 +114,11 @@ end
 local C = {
     ARENA_CENTER_X = -632.6,
     ARENA_CENTER_Z = 562.7,
-    ARENA_MIN_X = -632.6 - 24.0,
-    ARENA_MAX_X = -632.6 + 24.0,
-    ARENA_MIN_Z = 562.7 - 23.8,
-    ARENA_MAX_Z = 562.7 + 23.8,
     PILLAR_PERM_PLAYER_CLEAR = 2.85,
     PILLAR_FALLEN_PLAYER_CLEAR = 1.50,
     ENTITY_OBS_RANGE = 30.0,
     FLOWER_OBS_RANGE = 18.0,
     AG_OBS_RANGE = 48.0,
-    DROPPERWEB_X = -619.5,
-    DROPPERWEB_Z = 541.5,
     CHEST_INTERACT_RANGE = 2.8,
     CHEST_TENTACLE_CLEAR_RADIUS = 4.0,
     LANTERN_MIN_RADIUS = 3.0,
@@ -173,6 +167,57 @@ local C = {
         jump_atk_pre = 8,
         jump_atk_loop = 9,
         death = 10,
+    },
+    MELEE_WEAPONS = {
+        hambat = true,
+        ruins_bat = true,
+        nightsword = true,
+        glasscutter = true,
+        tentaclespike = true,
+        spear = true,
+        spear_wathgrithr = true,
+        spear_wathgrithr_lightning = true,
+        spear_wathgrithr_lightning_charged = true,
+        sword_lunarplant = true,
+        batbat = true,
+        trident = true,
+        whip = true,
+        shieldofterror = true,
+        pocketwatch_weapon = true,
+        axe = true,
+        goldenaxe = true,
+        moonglassaxe = true,
+        pickaxe = true,
+        goldenpickaxe = true,
+        multitool_axe_pickaxe = true,
+    },
+    ARMOR_HEAD = {
+        footballhat = true,
+        ruinshat = true,
+        dreadstonehat = true,
+        voidclothhat = true,
+        lunarplanthat = true,
+        slurtlehat = true,
+        wathgrithrhat = true,
+        wathgrithr_improvedhat = true,
+        hivehat = true,
+        eyemaskhat = true,
+        cookiecutterhat = true,
+        skeletonhat = true,
+    },
+    ARMOR_BODY = {
+        armorruins = true,
+        armorwood = true,
+        armordreadstone = true,
+        armor_voidcloth = true,
+        armor_lunarplant = true,
+        armorgrass = true,
+        armormarble = true,
+        armorsnurtleshell = true,
+        armordragonfly = true,
+        armor_bramble = true,
+        armorskeleton = true,
+        armor_sanity = true,
     },
     VERB_NAMES = M.VERB_NAMES,
     LC_REASONS = {
@@ -411,6 +456,85 @@ function H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, glow_rem, W, has
     return glow_r > 0.2 and dp <= glow_r
 end
 
+function H.resolve_melee(p, is_holding_melee, tonumber_fn)
+    local has_melee = false
+    local melee_pct = 0.0
+    local raw_hm = p.has_melee
+    local raw_mp = p.melee_pct
+    local raw_hb = p.hambat_pct
+    local raw_hp = p.hands_pct
+    if raw_hm ~= nil then
+        has_melee = H.py_bool(raw_hm, false)
+        if not has_melee then
+            melee_pct = 0.0
+        elseif raw_mp ~= nil then
+            melee_pct = tonumber_fn(raw_mp) or 0.0
+        elseif raw_hb ~= nil then
+            melee_pct = tonumber_fn(raw_hb) or 0.0
+        elseif is_holding_melee and raw_hp ~= nil then
+            melee_pct = tonumber_fn(raw_hp) or 0.0
+        else
+            melee_pct = 1.0
+        end
+    elseif raw_mp ~= nil then
+        melee_pct = tonumber_fn(raw_mp) or 0.0
+        has_melee = (melee_pct > 0.0) or is_holding_melee
+    elseif raw_hb ~= nil then
+        melee_pct = tonumber_fn(raw_hb) or 0.0
+        has_melee = (melee_pct > 0.0)
+    elseif is_holding_melee then
+        melee_pct = (raw_hp ~= nil) and (tonumber_fn(raw_hp) or 0.0) or 1.0
+        has_melee = true
+    end
+    if melee_pct < 0.0 then melee_pct = 0.0 elseif melee_pct > 1.0 then melee_pct = 1.0 end
+    return has_melee, melee_pct
+end
+
+function H.resolve_armor(p, tonumber_fn, floor_fn)
+    local head_pref = p.head
+    local body_pref = p.body
+    local head_is_armor = (head_pref == nil) or (C.ARMOR_HEAD[head_pref] == true)
+    local head_pct = head_is_armor and ((p.head_pct ~= nil) and (tonumber_fn(p.head_pct) or 0.0) or 0.0) or 0.0
+    local body_is_armor = (body_pref ~= nil and C.ARMOR_BODY[body_pref] == true)
+    local body_pct = 0.0
+    if body_is_armor then
+        body_pct = (p.body_pct ~= nil) and (tonumber_fn(p.body_pct) or 0.0) or 1.0
+    end
+    local armor_pct = (body_pct > head_pct) and body_pct or head_pct
+    if armor_pct < 0.0 then armor_pct = 0.0 elseif armor_pct > 1.0 then armor_pct = 1.0 end
+    local armor_cnt
+    if p.armor_cnt ~= nil then
+        armor_cnt = floor_fn(tonumber_fn(p.armor_cnt) or 0)
+    else
+        armor_cnt = (p.hats ~= nil) and floor_fn(tonumber_fn(p.hats) or 0) or 0
+        if head_pref ~= nil and head_pref ~= "footballhat" and C.ARMOR_HEAD[head_pref] == true then
+            armor_cnt = armor_cnt + 1
+        end
+        if body_is_armor then
+            armor_cnt = armor_cnt + 1
+        end
+    end
+    return armor_pct, armor_cnt
+end
+
+function H.nearest_dropperweb_dist(fr, px, pz, tonumber_fn, sqrt_fn, type_fn)
+    local best = 2.0
+    local dwebs = fr.dropperwebs
+    if type_fn(dwebs) == "table" then
+        local nd = #dwebs
+        for i = 1, nd do
+            local dw = dwebs[i]
+            if type_fn(dw) == "table" and dw.x ~= nil and dw.z ~= nil then
+                local dx = (tonumber_fn(dw.x) or 0.0) - px
+                local dz = (tonumber_fn(dw.z) or 0.0) - pz
+                local d = sqrt_fn(dx * dx + dz * dz) / 25.0
+                if d < best then best = d end
+            end
+        end
+    end
+    return best
+end
+
 function H.map_rpc_to_verb(rpc, env)
     if env.type(rpc) ~= "table" then return C.V_NONE end
     local name = rpc.rpc
@@ -432,7 +556,7 @@ function H.map_rpc_to_verb(rpc, env)
 
     if name == "UseItemFromInvTile" then
         if act == "EQUIP" then
-            if item_prefab == "hambat" then return C.V_EQUIP_HAMBAT end
+            if item_prefab ~= nil and C.MELEE_WEAPONS[item_prefab] == true then return C.V_EQUIP_HAMBAT end
             if item_prefab == "lantern" then return C.V_EQUIP_LANTERN end
             if item_prefab == "torch" then return C.V_EQUIP_TORCH end
         elseif act == "EAT" then
@@ -1251,12 +1375,10 @@ local function create_encoder_impl(env)
             local dz_l = pz - ag_z
             local dl = sqrt(dx_l * dx_l + dz_l * dz_l)
             if dl < 0.1 then dl = 0.1 end
-            local ltx = px + (dx_l / dl) * 2.0
-            if ltx < C.ARENA_MIN_X then ltx = C.ARENA_MIN_X elseif ltx > C.ARENA_MAX_X then ltx = C.ARENA_MAX_X end
-            local ltz = pz + (dz_l / dl) * 2.0
-            if ltz < C.ARENA_MIN_Z then ltz = C.ARENA_MIN_Z elseif ltz > C.ARENA_MAX_Z then ltz = C.ARENA_MAX_Z end
-            st.leap_tx = ltx
-            st.leap_tz = ltz
+            -- Pure relative 2.0u overshoot matching Klei `SGminotaur.lua` (world-coordinate agnostic;
+            -- never clamp to World 7 bounds so fresh Ruins worlds never suffer OOD explosions).
+            st.leap_tx = px + (dx_l / dl) * 2.0
+            st.leap_tz = pz + (dz_l / dl) * 2.0
         elseif ag_anim ~= "jump_atk_pre" and ag_anim ~= "jump_atk_loop" then
             st.leap_locked = false
         end
@@ -1278,11 +1400,11 @@ local function create_encoder_impl(env)
         local p_lit = H.py_bool(p.lit, true)
         local p_lval = (p.lval ~= nil) and (tonumber_fn(p.lval) or 0.0) or (p_lit and 1.0 or 0.0)
         if p_lval > 1.0 then p_lval = 1.0 elseif p_lval < 0.0 then p_lval = 0.0 end
-        local hambat_pct = (p.hambat_pct ~= nil) and (tonumber_fn(p.hambat_pct) or 0.0) or 0.387
+        local is_holding_melee = (hands ~= nil and C.MELEE_WEAPONS[hands] == true)
+        local has_melee_flag, melee_pct = H.resolve_melee(p, is_holding_melee, tonumber_fn)
         local raw_lp = p.lantern_pct
         local lantern_pct = (raw_lp ~= nil) and (tonumber_fn(raw_lp) or 0.0) or 0.0
-        local head_pct = (p.head_pct ~= nil) and (tonumber_fn(p.head_pct) or 0.0) or 0.0
-        local hats = (p.hats ~= nil) and floor(tonumber_fn(p.hats) or 0) or 0
+        local head_pct, hats = H.resolve_armor(p, tonumber_fn, floor)
         local torch_cnt = (p.torch_cnt ~= nil) and floor(tonumber_fn(p.torch_cnt) or 0) or 0
         local glow_cnt = (p.glow_cnt ~= nil) and floor(tonumber_fn(p.glow_cnt) or 0) or 0
         local blue_cnt = (p.blue_cnt ~= nil) and floor(tonumber_fn(p.blue_cnt) or 0) or 0
@@ -1395,10 +1517,10 @@ local function create_encoder_impl(env)
         o[9] = p_lit and 1.0 or 0.0
         o[10] = p_lval
         o[11] = st.glow_rem / 60.0
-        o[12] = (hands == "hambat") and 1.0 or 0.0
+        o[12] = is_holding_melee and 1.0 or 0.0
         o[13] = (hands == "lantern") and 1.0 or 0.0
         o[14] = (hands == "torch") and 1.0 or 0.0
-        o[15] = hambat_pct
+        o[15] = melee_pct
         o[16] = lantern_pct
         o[17] = head_pct
         o[18] = hats / 4.0
@@ -2031,10 +2153,7 @@ local function create_encoder_impl(env)
             o[194] = chest_clear and 1.0 or 0.0
         end
         o[195] = 1.0
-        local dwx, dwz = C.DROPPERWEB_X - px, C.DROPPERWEB_Z - pz
-        local dw_s = sqrt(dwx * dwx + dwz * dwz) / 25.0
-        if dw_s > 2.0 then dw_s = 2.0 end
-        o[196] = dw_s
+        o[196] = H.nearest_dropperweb_dist(fr, px, pz, tonumber_fn, sqrt, type_fn)
 
         -- Ground lantern selection (obs[148..150] == Python obs[147..149])
         local vis_le = W.vis_le
@@ -2134,7 +2253,7 @@ local function create_encoder_impl(env)
         vm[3] = (can_attack and has_vis_beak) and 1 or 0
         vm[4] = (can_attack and has_vis_crawler) and 1 or 0
         local can_inv = not p_busy
-        vm[5] = (can_inv and hands ~= "hambat" and hambat_pct > 0.0) and 1 or 0
+        vm[5] = (can_inv and (not is_holding_melee) and has_melee_flag and melee_pct > 0.0) and 1 or 0
         local has_carried_lantern
         if p.has_lantern ~= nil then
             has_carried_lantern = H.py_bool(p.has_lantern, false)

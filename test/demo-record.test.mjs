@@ -1717,7 +1717,7 @@ end
 do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
 local ob1 = do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-1"}})
 assert(not ob1.observation.observation_failed, "observe() failed: " .. tostring(ob1.observation.last_error))
-assert(ob1.observation.adapter.version == "0.24.0", "Expected adapter 0.24.0")
+assert(ob1.observation.adapter.version == "0.24.1", "Expected adapter 0.24.1")
 local has_ag_lua, has_map_lua = false, false
 for _, c in ipairs(ob1.observation.adapter.capabilities) do
     if c == "ag_lua" then has_ag_lua = true end
@@ -1743,6 +1743,32 @@ assert(#external_http_urls == 0, "AG pure-Lua must make ZERO external HTTP calls
 assert(ob2.observation.rl_policy.step == 5, "AG pure-Lua must record 5 executed steps (paused tick skipped)")
 assert(ob2.observation.rl_policy.rtt.samples == 5, "AG pure-Lua must record 5 RTT samples")
 assert(#sent_rpcs >= 1, "AG pure-Lua must dispatch native RPCs")
+
+-- #477: Fresh-world (x=+320, z=-210) + Thulecite Ruins-rush kit (ruins_bat, ruinshat, armorruins, dropperwebs)
+do
+    local ag_mod = assert(load(DST_AG_LUA_SOURCE, "@ag-fresh-world", "t", {GLOBAL = G}))()
+    local enc_ag = ag_mod.create_encoder(G)
+    -- Step 1 + 2: Phase 2 jump_atk_pre >= 1.0s at fresh-world (+320, -210) must NEVER clamp to World 7 (-632, 562)!
+    enc_ag.extract_frame({
+        sim_t = 1.0, lc = "in_game",
+        p = {x = 320, z = -210, hp = 150, hun = 150, san = 150, hands = "ruins_bat", hands_pct = 0.9, head = "ruinshat", head_pct = 0.8, body = "armorruins", body_pct = 0.9, has_melee = true, melee_pct = 0.9, armor_cnt = 2, lit = true},
+        ag = {id = "900", x = 328, z = -210, p2 = true, anim = "jump_atk_pre", can_see = true},
+        pillars = {}, shadows = {}, tentacles = {}, lights = {}, loot = {},
+        dropperwebs = {{id = "dw1", x = 330, z = -210}},
+    })
+    local fr_fw = enc_ag.extract_frame({
+        sim_t = 2.2, lc = "in_game",
+        p = {x = 320, z = -210, hp = 150, hun = 150, san = 150, hands = "ruins_bat", hands_pct = 0.9, head = "ruinshat", head_pct = 0.8, body = "armorruins", body_pct = 0.9, has_melee = true, melee_pct = 0.9, armor_cnt = 2, lit = true},
+        ag = {id = "900", x = 328, z = -210, p2 = true, anim = "jump_atk_pre", can_see = true},
+        pillars = {}, shadows = {}, tentacles = {}, lights = {}, loot = {},
+        dropperwebs = {{id = "dw1", x = 330, z = -210}},
+    })
+    assert(math.abs(fr_fw.obs[58]) <= 1.0 and math.abs(fr_fw.obs[59]) <= 1.0,
+        "#477: Fresh-world leap_tx/tz must stay relative <=1.0, got " .. tostring(fr_fw.obs[58]) .. "," .. tostring(fr_fw.obs[59]))
+    assert(fr_fw.obs[12] == 1.0, "#477: Equipped ruins_bat must set melee hands one-hot obs[12]=1.0")
+    assert(fr_fw.obs[17] >= 0.89, "#477: Thulecite armor must map max(head,body) armor pct into obs[17]")
+    assert(math.abs(fr_fw.obs[196] - 0.4) < 1e-4, "#477: Real dropperweb at 10u must encode obs[196]=0.4, got " .. tostring(fr_fw.obs[196]))
+end
 
 -- P1-1: dst_stop cleanly stops active rl_policy; world change also revokes active rl_policy!
 do_exchange({command = {id = "stop-ag-1", verb = "stop", args = {}}})

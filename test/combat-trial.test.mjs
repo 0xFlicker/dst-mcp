@@ -249,10 +249,10 @@ test('trial evidence fingerprints actual controller and bridge source', async ()
 async function readyLuaInfo() {
   const weights_sha256 = await readExpectedLuaWeightsSha256();
   return {
-    ready: true, arch_variant: 'self_attn_gru', actor_params: 271135,
+    ready: true, arch_variant: 'self_attn_gru', actor_params: 271167,
     weights_sha256, policy_hz: 15, load_ms: 480,
-    obs_schema_version: 'combat_v2', obs_schema_hash: '0xe083e85c872fc41c',
-    engine_fingerprint: '0x6cb3fee76282b657',
+    obs_schema_version: 'combat_v2', obs_schema_hash: '0x7630ce8f70c097ca',
+    engine_fingerprint: '0x6763d811e259bbfe',
   };
 }
 
