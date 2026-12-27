@@ -50,6 +50,8 @@ function runLuaSandbox(jsonSource, script) {
   lua.lua_setglobal(L, to_luastring('DST_JSON_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/modmain.lua'), 'utf8')));
   lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('CONTROL_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')));
   lua.lua_setglobal(L, to_luastring('COMBAT_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
@@ -325,7 +327,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -335,7 +337,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.22.4", "Expected adapter version 0.22.4")
+assert(last_exchange_obs.observation.adapter.version == "0.22.5", "Expected adapter version 0.22.5")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +388,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.22.4');
+  assert.equal(out.adapter_version, '0.22.5');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -657,7 +659,15 @@ local player_ent = {
     AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
     GetDisplayName = function() return "Wilson" end,
     components = {
-        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop},
+        playercontroller = {
+            IsBusy = function() return false end,
+            IsEnabled = function() return true end,
+            ismastersim = false,
+            ClearActionHold = noop,
+            RemoteStopAllControls = noop,
+            RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
         skilltreeupdater = {IsActivated = function(_, sk) return sk == "wilson_torch_7" end, GetActivatedSkills = function() return {wilson_torch_7 = true} end},
     },
     replica = {
@@ -894,7 +904,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -1699,8 +1709,8 @@ test('SCEN-01: combat-trial RL backend waits for all fixture mobs, arms engage_t
     const cwRes = await cwTrial.attempt('clockwork_trio', 0, { backend: 'rl', policyPort: 8769 });
     const cwArm = cwCalls.find(c => c.name === 'dst_combat_mode' && c.args.active === true);
     assert.ok(cwArm, 'Expected dst_combat_mode activation once all 3 clockworks replicated');
-    assert.equal(cwArm.args.mode, 'clear_hostiles', 'Hostile multi-mob clockwork_trio arms clear_hostiles');
-    assert.equal(cwArm.args.target_ids, undefined, 'P1-6: clear_hostiles must omit target_ids so has_explicit_targets stays 0');
+    assert.equal(cwArm.args.mode, 'engage_target', 'Adapter 0.22.5 (#353): fixed-spawn clockwork_trio arms engage_target with explicit target_ids');
+    assert.deepEqual(cwArm.args.target_ids, ['c1', 'c2', 'c3'], 'Adapter 0.22.5 (#353): clockwork_trio passes all 3 replicated clockwork GUIDs');
     assert.equal(cwArm.args.preserve_backpack, false);
     assert.equal(cwArm.args.allow_panflute, true);
     assert.equal(cwArm.args.allow_craft, true);
@@ -1906,7 +1916,15 @@ local player_ent = {
     AnimState = {IsCurrentAnimation = function(_, n) return player_electrocuted and n == "shock" end, GetCurrentAnimationFrame = function() return 1 end},
     GetDisplayName = function() return "Wilson" end,
     components = {
-        playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop},
+        playercontroller = {
+            IsBusy = function() return false end,
+            IsEnabled = function() return true end,
+            ismastersim = false,
+            ClearActionHold = noop,
+            RemoteStopAllControls = noop,
+            RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
         skilltreeupdater = {IsActivated = function() return false end, GetActivatedSkills = function() return {} end},
     },
     replica = {
@@ -2038,7 +2056,7 @@ local G = {
 local modenv
 modenv = {
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
-    modimport = function(path) local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
+    modimport = function(path) local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
 }
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
@@ -3151,7 +3169,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -3638,7 +3656,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -3913,6 +3931,8 @@ print(json.dumps(meta))
       lua.lua_setglobal(L, to_luastring('DST_JSON_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/modmain.lua'), 'utf8')));
       lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
+      lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')));
+      lua.lua_setglobal(L, to_luastring('CONTROL_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')));
       lua.lua_setglobal(L, to_luastring('COMBAT_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
@@ -4094,7 +4114,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -4312,7 +4332,7 @@ local G = {
     },
 }
 local modenv
-modenv = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end, modimport = function(p) assert(load(p:find("combat") and COMBAT_SOURCE or COOKING_SOURCE, "@"..p, "t", modenv))() end}
+modenv = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end, modimport = function(p) assert(load(p:find("control") and CONTROL_SOURCE or p:find("combat") and COMBAT_SOURCE or COOKING_SOURCE, "@"..p, "t", modenv))() end}
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
 exchange_tick()
@@ -4494,7 +4514,7 @@ G = setmetatable({
     },
 }, {
     __index = function(_, k)
-        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" then
+        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" or k == "DST_MCP_Control" then
             error("variable '" .. tostring(k) .. "' is not declared")
         end
         return nil
@@ -4534,12 +4554,12 @@ modenv = setmetatable({
             }
             return nil -- Build 768999 modimport discards return values!
         end
-        local src = path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }, {
     __index = function(_, k)
-        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" then
+        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" or k == "DST_MCP_Control" then
             error("variable '" .. tostring(k) .. "' is not declared")
         end
         return nil
@@ -4775,7 +4795,7 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.22.4' },
+      lifecycle: 'in_game', adapter: { version: '0.22.5' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -4811,4 +4831,583 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
   } finally {
     await rm(rootWarm, { recursive: true, force: true });
   }
+});
+
+test('Adapter 0.22.5 (#353): clear_hostiles 36u/1.5s handoff, clockwork_pair explicit targets, and standalone + side-by-side control.lua infrastructure', async t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  // A) clear_hostiles 36u scan (covering 32..36u beyond frame.mobs) + 1.5s no-kill / 0.4s post-kill debounce
+  const clearOut = runLuaSandbox(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 100.0, 200.0
+local postinit, exchange_tick, crl_task = nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local function noop() end
+
+local knight_x, knight_dead = 34.0, false
+local knight = {
+    GUID = 4101, prefab = "knight",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Clockwork Knight" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg)
+        if tg == "isdead" then return knight_dead end
+        return tg == "hostile" or tg == "chess" or tg == "monster" or tg == "_combat"
+    end,
+    HostileToPlayerTest = function() return not knight_dead end,
+    GetPhysicsRadius = function() return 0.75 end,
+    Transform = {GetWorldPosition = function() return knight_x, 0, 0 end, GetRotation = function() return 180 end},
+    AnimState = {IsCurrentAnimation = function(_, a) return a == "idle_loop" end, GetCurrentAnimationFrame = function() return 0 end},
+    replica = {combat = {GetTarget = function() return nil end}},
+}
+local player = {
+    GUID = 1, prefab = "wilson",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Wilson" end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    HasTag = function() return false end,
+    IsInLight = function() return true end,
+    GetPhysicsRadius = function() return 0.5 end,
+    GetDistanceSqToInst = function(_, inst)
+        local x, _, z = inst.Transform:GetWorldPosition()
+        return x * x + z * z
+    end,
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    LightWatcher = {GetLightValue = function() return 1.0 end, IsInLight = function() return true end},
+    components = {playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop}},
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end, IsTakingFireDamage = function() return false end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1 end},
+        moisture = {GetMoisture = function() return 0 end},
+        combat = {GetTarget = function() return nil end, CanTarget = function(_, inst) return not inst:HasTag("isdead") end, GetAttackRangeWithWeapon = function() return 3.0 end, InCooldown = function() return false end, MinAttackPeriod = function() return 0.4 end},
+        inventory = {GetNumSlots = function() return 15 end, IsFull = function() return false end, GetEquips = function() return {} end, GetEquippedItem = function() return nil end, GetItems = function() return {} end, GetActiveItem = function() return nil end, GetOverflowContainer = function() return nil end},
+        builder = {KnowsRecipe = function() return false end, CanBuild = function() return false end, CanLearn = function() return false end, IsBuildBuffered = function() return false end, HasIngredients = function() return false end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+    },
+    HUD = {name = "HUD"},
+}
+local G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs,
+    print = noop, math = math, table = table, tostring = tostring, type = type, rawget = rawget,
+    json = jsonenv,
+    require = function(n) if n == "screens/redux/scrapbookdata" then return {} end return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end end,
+    GetStaticTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() return real_clock end,
+    Vector3 = function(x, y, z) return {x = x, y = y, z = z} end,
+    BufferedAction = function() return {} end,
+    AllRecipes = {}, CanPrototypeRecipe = function() return false end, RoundBiasedUp = math.ceil,
+    CanEntitySeeTarget = function() return true end, OnNetworkDisconnect = noop,
+    EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"},
+    ACTIONS = {WALKTO = {code = 1}, ATTACK = {code = 2}},
+    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, StopControl = 4},
+    CONTROL_ATTACK = 31,
+    SendRPCToServer = noop,
+    Ents = {[1] = player, [4101] = knight},
+    ThePlayer = player,
+    TheWorld = {
+        ismastersim = false,
+        HasTag = function() return false end,
+        Map = {IsPassableAtPoint = function() return true end, IsVisualGroundAtPoint = function() return true end, GetTileAtPoint = function() return 6 end},
+        GroundCreep = {OnCreep = function() return false end},
+        state = {cycles = 1, time = 0.25, phase = "day", season = "autumn", isday = true},
+    },
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end, GetServerGameMode = function() return "survival" end},
+    TheFrontEnd = {GetActiveScreen = function() return player.HUD end},
+    TheInput = {AddControlHandler = noop, OnControl = noop, OnMouseButton = noop, OnRawKey = noop},
+    TheSim = {
+        FindEntities = function(_, px, _, pz, rad)
+            local out = {player}
+            local dx = knight_x - px
+            if dx * dx + pz * pz <= rad * rad then out[#out + 1] = knight end
+            return out
+        end,
+        QueryServer = function(_, url, cb, _, payload)
+            if url:find("/exchange") then
+                exchange_cb = cb
+                last_exchange_obs = jsonenv.decode(payload)
+            elseif url:find("/act") then
+                cb(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}), true, 200)
+            end
+        end,
+    },
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif period < 0.105 and last_exchange_obs ~= nil then crl_task = fn end
+            return {Cancel = noop}
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        local src = path:find("control") and CONTROL_SOURCE or path:find("combat") and COMBAT_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+local function poll(cm)
+    exchange_tick()
+    exchange_cb(jsonenv.encode_compliant({
+        ack_seq = last_exchange_obs.seq,
+        control = {bridge_id = "b-clr", intent = "release"},
+        combat_mode = cm,
+    }), true, 200)
+    exchange_tick()
+    return last_exchange_obs.observation.combat_rl
+end
+
+-- 1) Knight kited at 34u (beyond 32u frame.mobs cap, inside 36u FindEntities scan): MUST NOT hand off for > 2s!
+poll({active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "clr-1"})
+for i = 1, 22 do
+    clock = clock + 0.1; real_clock = real_clock + 0.1
+    if crl_task then crl_task() end
+end
+local st_at_34u = poll({active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "clr-1"})
+
+-- 2) Move knight out to 38u (> 36u, 0 kills): MUST stay active at +0.8s (< 1.5s no-kill debounce), then clear at +1.6s!
+knight_x = 38.0
+for i = 1, 8 do
+    clock = clock + 0.1; real_clock = real_clock + 0.1
+    if crl_task then crl_task() end
+end
+local st_38u_08s = poll({active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "clr-1"})
+for i = 1, 9 do
+    clock = clock + 0.1; real_clock = real_clock + 0.1
+    if crl_task then crl_task() end
+end
+local st_38u_17s = poll({active = false, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10})
+
+-- 3) Second arm with 1 observed kill: MUST clear promptly at +0.5s (>= 0.4s post-kill debounce, NOT 1.5s)!
+knight_x = 10.0; knight_dead = false
+poll({active = true, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "clr-2"})
+clock = clock + 0.1; real_clock = real_clock + 0.1; crl_task()
+knight_dead = true
+for i = 1, 6 do
+    clock = clock + 0.1; real_clock = real_clock + 0.1
+    if crl_task then crl_task() end
+end
+local st_post_kill_06s = poll({active = false, backend = "rl", mode = "clear_hostiles", url = "http://127.0.0.1:8769/act", hz = 10})
+
+TEST_RESULT = jsonenv.encode_compliant({
+    active_at_34u = st_at_34u.active,
+    active_at_38u_08s = st_38u_08s.active,
+    active_at_38u_17s = st_38u_17s.active,
+    reason_nokill = st_38u_17s.last_receipt and st_38u_17s.last_receipt.handoff_reason,
+    active_post_kill_06s = st_post_kill_06s.active,
+    reason_kill = st_post_kill_06s.last_receipt and st_post_kill_06s.last_receipt.handoff_reason,
+    kills_n = st_post_kill_06s.last_receipt and #(st_post_kill_06s.last_receipt.kills_observed or {}),
+})
+`);
+  assert.equal(clearOut.active_at_34u, true, 'Adapter 0.22.5: hostile kited at 34u (within 36u scan) must keep clear_hostiles active');
+  assert.equal(clearOut.active_at_38u_08s, true, 'Adapter 0.22.5: clear_hostiles with 0 kills must not clear before 1.5s debounce (still active at 0.8s)');
+  assert.equal(clearOut.active_at_38u_17s, false, 'Adapter 0.22.5: clear_hostiles with 0 kills clears once empty >= 1.5s');
+  assert.equal(clearOut.reason_nokill, 'hostiles_cleared');
+  assert.equal(clearOut.active_post_kill_06s, false, 'Adapter 0.22.5: clear_hostiles after >=1 kill still clears promptly after 0.4s debounce');
+  assert.equal(clearOut.reason_kill, 'hostiles_cleared');
+  assert.equal(clearOut.kills_n, 1);
+
+  // B) CombatTrial: clockwork_pair arms engage_target + explicit target_ids; hound_wave still arms clear_hostiles with no target_ids
+  const rootTrial = await mkdtemp(join(tmpdir(), 'dst-0225-trial-'));
+  try {
+    const runtimeBuild = await computeRuntimeBuild();
+    const base = {
+      lifecycle: 'in_game', adapter: { version: '0.22.5' },
+      world: { day: 1, phase: 'day', shard: 'surface' },
+      player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+      inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
+      targets: [], threats: [],
+    };
+    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x6cb3fee76282b657', obs_schema_hash: '0xe083e85c872fc41c' });
+
+    const runMockScenario = async (scenarioName, initialMobs, receiptReason, killCount) => {
+      const obsQueue = [
+        { ...base, mobs: [] }, // baseline verifyLoadout
+        { ...base, mobs: initialMobs },
+        {
+          ...base, mobs: [],
+          combat_rl: {
+            active: false,
+            last_receipt: {
+              activation_id: 'act-1', outcome: 'cleared', handoff_reason: receiptReason,
+              kills_observed: initialMobs.map(m => ({ target_id: m.target_id, prefab: m.prefab })), damage_taken: 0,
+            },
+          },
+        },
+      ];
+      const server = new EventEmitter();
+      server.request = async ({ op }) => op === 'trial_score'
+        ? { kills: killCount, player_kills: killCount, hits: 0, damage: 0, healing: 0, player_dead: false }
+        : {};
+      const calls = [];
+      const client = {
+        callTool: async ({ name, arguments: args }) => {
+          calls.push({ name, args });
+          if (name === 'dst_observe') {
+            const obs = obsQueue.shift() ?? { ...base, mobs: [] };
+            return { isError: false, structuredContent: { connected: true, session: 's-1', lifecycle: 'in_game', runtime_build: runtimeBuild, observation: obs } };
+          }
+          if (name === 'dst_combat_mode') {
+            return { isError: false, structuredContent: { active: args.active, activation_id: args.active ? 'act-1' : null, port: args.port ?? 8769 } };
+          }
+          return { isError: false, structuredContent: {} };
+        },
+      };
+      const trial = new CombatTrial({
+        manifest: { storage_root: rootTrial, run_id: `r-${scenarioName}`, baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
+        server, client, onProgress: () => {}, checkPolicyHealth: mockHealth,
+      });
+      const res = await trial.attempt(scenarioName, 0, { backend: 'rl', policyPort: 8769 });
+      return { res, arm: calls.find(c => c.name === 'dst_combat_mode' && c.args.active === true) };
+    };
+
+    const cp = await runMockScenario('clockwork_pair', [
+      { target_id: 'cp-1', prefab: 'knight', distance: 12, attackable: true, hostile: true },
+      { target_id: 'cp-2', prefab: 'bishop', distance: 13, attackable: true, hostile: true },
+    ], 'targets_eliminated', 2);
+    assert.equal(cp.arm.args.mode, 'engage_target', 'Adapter 0.22.5: clockwork_pair must arm engage_target');
+    assert.deepEqual(cp.arm.args.target_ids, ['cp-1', 'cp-2'], 'Adapter 0.22.5: clockwork_pair must pass explicit target_ids');
+    assert.equal(cp.res.outcome, 'low_damage_win');
+
+    const hw = await runMockScenario('hound_wave', [
+      { target_id: 'h-1', prefab: 'hound', distance: 12, attackable: true, hostile: true },
+      { target_id: 'h-2', prefab: 'hound', distance: 14, attackable: true, hostile: true },
+      { target_id: 'h-3', prefab: 'firehound', distance: 15, attackable: true, hostile: true },
+      { target_id: 'h-4', prefab: 'icehound', distance: 16, attackable: true, hostile: true },
+    ], 'hostiles_cleared', 4);
+    assert.equal(hw.arm.args.mode, 'clear_hostiles', 'Wave scenario hound_wave must stay in clear_hostiles mode');
+    assert.equal(hw.arm.args.target_ids, undefined, 'Wave scenario hound_wave must omit target_ids');
+    assert.equal(hw.res.outcome, 'low_damage_win');
+  } finally {
+    await rm(rootTrial, { recursive: true, force: true });
+  }
+
+  // C & D) control.lua extraction: standalone (WITHOUT combat.lua under strict.lua!) AND side-by-side neural transit!
+  const runControlHarness = (includeCombatLua) => runLuaSandbox(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 50.0, 100.0
+local postinit, exchange_tick, crl_task, update_fn = nil, nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local screen_name = "HUD"
+local player_hp = 150
+local show_warning = false
+local sent_rpcs = {}
+local function noop() end
+
+local warning_ent = {
+    GUID = 7777, prefab = "warningshadow",
+    IsValid = function() return show_warning end,
+    GetDisplayName = function() return "Warning Shadow" end,
+    entity = {IsVisible = function() return show_warning end},
+    HasTag = function() return false end,
+    Transform = {GetWorldPosition = function() return 0.5, 0, 0.5 end},
+}
+local spider_ent = {
+    GUID = 7778, prefab = "spider",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Spider" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "hostile" or tg == "monster" or tg == "_combat" end,
+    HostileToPlayerTest = function() return true end,
+    GetPhysicsRadius = function() return 0.5 end,
+    Transform = {GetWorldPosition = function() return 6.0, 0, 0 end, GetRotation = function() return 180 end},
+    AnimState = {IsCurrentAnimation = function(_, a) return a == "idle" end, GetCurrentAnimationFrame = function() return 0 end},
+    replica = {combat = {GetTarget = function() return nil end}},
+}
+local cur_world = {
+    ismastersim = false,
+    HasTag = function(_, tg) return tg == "cave" end,
+    Map = {IsPassableAtPoint = function() return true end, IsVisualGroundAtPoint = function() return true end, GetTileAtPoint = function() return 6 end},
+    GroundCreep = {OnCreep = function() return false end},
+    state = {cycles = 1, time = 0.25, phase = "day", season = "autumn", isday = true},
+}
+local player = {
+    GUID = 1, prefab = "wilson",
+    IsValid = function() return true end,
+    GetDisplayName = function() return "Wilson" end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    HasTag = function() return false end,
+    IsInLight = function() return true end,
+    GetPhysicsRadius = function() return 0.5 end,
+    GetDistanceSqToInst = function(_, inst)
+        local x, _, z = inst.Transform:GetWorldPosition()
+        return x * x + z * z
+    end,
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    LightWatcher = {GetLightValue = function() return 1.0 end, IsInLight = function() return true end},
+    components = {
+        playercontroller = {
+            IsBusy = function() return false end,
+            IsEnabled = function() return true end,
+            ismastersim = false,
+            ClearActionHold = noop,
+            RemoteStopAllControls = noop,
+            RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
+        playeractionpicker = {
+            SortActionList = function(_, actions) return actions or {} end,
+            GetLeftClickActions = function(_, _, tgt)
+                if tgt == spider_ent then return {{action = {id = "ATTACK", code = 2}, target = spider_ent}} end
+                return {{action = {id = "WALKTO", code = 1}}}
+            end,
+            GetRightClickActions = function() return {} end,
+        },
+    },
+    replica = {
+        health = {GetCurrent = function() return player_hp end, Max = function() return 150 end, GetPercent = function() return player_hp / 150 end, IsTakingFireDamage = function() return false end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1 end},
+        sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1 end},
+        moisture = {GetMoisture = function() return 0 end},
+        combat = {GetTarget = function() return nil end, CanTarget = function() return true end, GetAttackRangeWithWeapon = function() return 3.0 end, InCooldown = function() return false end, MinAttackPeriod = function() return 0.4 end},
+        inventory = {GetNumSlots = function() return 15 end, IsFull = function() return false end, GetEquips = function() return {} end, GetEquippedItem = function() return nil end, GetItems = function() return {} end, GetActiveItem = function() return nil end, GetOverflowContainer = function() return nil end},
+        builder = {KnowsRecipe = function() return false end, CanBuild = function() return false end, CanLearn = function() return false end, IsBuildBuffered = function() return false end, HasIngredients = function() return false end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+    },
+    HUD = {name = "HUD"},
+}
+local G = setmetatable({
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs,
+    print = noop, math = math, table = table, tostring = tostring, type = type, rawget = rawget,
+    json = jsonenv,
+    require = function(n) if n == "screens/redux/scrapbookdata" then return {} end return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end end,
+    GetStaticTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() return real_clock end,
+    Vector3 = function(x, y, z) return {x = x, y = y, z = z} end,
+    BufferedAction = function(doer, tgt, act, inv, pos) return {doer = doer, target = tgt, action = act, invobject = inv, pos = pos} end,
+    AllRecipes = {}, CanPrototypeRecipe = function() return false end, RoundBiasedUp = math.ceil,
+    CanEntitySeeTarget = function() return true end, OnNetworkDisconnect = noop,
+    EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"},
+    ACTIONS = {WALKTO = {id = "WALKTO", code = 1}, ATTACK = {id = "ATTACK", code = 2}},
+    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, StopControl = 4},
+    CONTROL_ATTACK = 31, CONTROL_PRIMARY = 29, KEY_1 = 49,
+    SendRPCToServer = function(code, a1, a2, a3)
+        sent_rpcs[#sent_rpcs + 1] = {code = code, a1 = a1, a2 = a2, a3 = a3}
+    end,
+    Ents = {[1] = player, [7777] = warning_ent, [7778] = spider_ent},
+    ThePlayer = player,
+    TheWorld = cur_world,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end, GetServerGameMode = function() return "survival" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = screen_name} end},
+    TheInput = {AddControlHandler = noop, OnControl = noop, OnMouseButton = noop, OnRawKey = noop},
+    TheSim = {
+        FindEntities = function()
+            if show_warning then return {player, warning_ent, spider_ent} end
+            return {player, spider_ent}
+        end,
+        QueryServer = function(_, url, cb, _, payload)
+            if url:find("/exchange") then
+                exchange_cb = cb
+                last_exchange_obs = jsonenv.decode(payload)
+            elseif url:find("/act") then
+                cb(jsonenv.encode_compliant({ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}), true, 200)
+            end
+        end,
+    },
+    TheGlobalInstance = {
+        components = {updatelooper = {
+            AddOnUpdateFn = function(_, fn) update_fn = fn end,
+            RemoveOnUpdateFn = function() update_fn = nil end,
+        }},
+        DoStaticPeriodicTask = function(_, period, fn)
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif period < 0.105 and last_exchange_obs ~= nil then crl_task = fn end
+            return {Cancel = noop}
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}, {
+    __index = function(_, k)
+        if k == "DST_MCP_Control" or k == "DST_MCP_Combat" then
+            error("variable '" .. tostring(k) .. "' is not declared")
+        end
+        return nil
+    end,
+})
+local modenv
+modenv = setmetatable({
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        if path:find("combat%.lua$") then
+            if not ${includeCombatLua ? 'true' : 'false'} then error("combat.lua not installed") end
+            assert(load(COMBAT_SOURCE, "@" .. path, "t", modenv))()
+            return nil -- Build 768999 modimport discards return values!
+        elseif path:find("control%.lua$") then
+            assert(load(CONTROL_SOURCE, "@" .. path, "t", modenv))()
+            return nil -- Build 768999 modimport discards return values!
+        end
+        assert(load(COOKING_SOURCE, "@" .. path, "t", modenv))()
+    end,
+}, {
+    __index = function(_, k)
+        if k == "DST_MCP_Control" or k == "DST_MCP_Combat" then
+            error("variable '" .. tostring(k) .. "' is not declared")
+        end
+        return nil
+    end,
+})
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+local function ex(resp)
+    exchange_tick()
+    resp.ack_seq = last_exchange_obs.seq
+    exchange_cb(jsonenv.encode_compliant(resp), true, 200)
+    exchange_tick()
+    return last_exchange_obs
+end
+
+-- 1) Initial boot state
+local boot_req = ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}})
+assert(not boot_req.observation.observation_failed, "observe failed: " .. tostring(boot_req.observation.last_error))
+local boot_backend = boot_req.observation.combat_rl.backend
+local boot_hz = boot_req.observation.combat_rl.hz
+local owner_after_claim = boot_req.observation.local_control.owner_id
+assert(update_fn ~= nil, "updatelooper must attach when owner_id is active")
+
+-- Ensure neural backend ("rl") is active for transit tests in side-by-side mode too
+ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}, combat_mode = {active = false, backend = "rl", url = "http://127.0.0.1:8769/act", hz = 10}})
+
+-- 2) UI pause/resume
+screen_name = "MapScreen"
+clock = clock + 0.2; update_fn()
+local paused_obs = ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}}).observation.local_control
+screen_name = "HUD"
+clock = clock + 2.0; update_fn()
+local resumed_obs = ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}}).observation.local_control
+
+-- 3) Cave-in falling-debris floor_escape during neural transit (combat_rl.active == false)
+show_warning = true
+local rpcs_before_debris = #sent_rpcs
+clock = clock + 0.2; update_fn()
+local debris_active_obs = ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}}).observation.local_control
+local debris_dodged = false
+for i = rpcs_before_debris + 1, #sent_rpcs do
+    if sent_rpcs[i].code == 3 and sent_rpcs[i].a1 == 1 then debris_dodged = true end
+end
+show_warning = false
+clock = clock + 0.5; update_fn()
+local debris_clear_obs = ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}}).observation.local_control
+
+-- 4) Bridge restart during active combat_rl MUST set orphaned=true WITHOUT emitting StopWalking or killing combat_rl,
+--    and MUST clear orphaned once combat_rl ends so b2 can claim o2!
+ex({control = {bridge_id = "b1", intent = "run", owner_id = "o1", keep_defense = true}, combat_mode = {active = true, backend = "rl", mode = "defend_only", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "crl-br-1"}})
+local rpcs_before_restart = #sent_rpcs
+local during_restart_req = ex({control = {bridge_id = "b2", intent = "run", owner_id = "o2", keep_defense = true}, combat_mode = {active = true, backend = "rl", mode = "defend_only", url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "crl-br-1"}})
+local restart_emitted_stop = false
+for i = rpcs_before_restart + 1, #sent_rpcs do
+    if sent_rpcs[i].code == 2 then restart_emitted_stop = true end
+end
+local orphaned_during = during_restart_req.observation.local_control.orphaned
+local crl_still_active = during_restart_req.observation.combat_rl.active
+-- Disarm combat_rl -> orphaned clears and b2 claims o2!
+ex({control = {bridge_id = "b2", intent = "run", owner_id = "o2", keep_defense = true}, combat_mode = {active = false, backend = "rl", disarm_activation_id = "crl-br-1"}})
+local after_crl_req = ex({control = {bridge_id = "b2", intent = "run", owner_id = "o2", keep_defense = true}})
+local orphaned_after = after_crl_req.observation.local_control.orphaned
+local owner_after_reclaim = after_crl_req.observation.local_control.owner_id
+
+-- 5) Manual takeover revokes owner_id
+G.TheInput:OnRawKey(G.KEY_1, true)
+local after_manual_obs = ex({control = {bridge_id = "b2", intent = "run", owner_id = "o2", keep_defense = true}}).observation.local_control
+
+-- 6) Death disarm
+ex({control = {bridge_id = "b2", intent = "run", owner_id = "o3", keep_defense = true}})
+player_hp = 0
+clock = clock + 0.1; update_fn()
+local after_death_obs = ex({control = {bridge_id = "b2", intent = "run", owner_id = "o3", keep_defense = true}}).observation.local_control
+player_hp = 150
+
+-- 7) World-change disarm
+ex({control = {bridge_id = "b2", intent = "run", owner_id = "o4", keep_defense = true}})
+clock = clock + 0.1; update_fn()
+G.TheWorld = {ismastersim = false, HasTag = function() return false end, Map = cur_world.Map, GroundCreep = cur_world.GroundCreep, state = cur_world.state}
+clock = clock + 0.1; update_fn()
+local after_world_obs = ex({control = {bridge_id = "b2", intent = "run", owner_id = "o4", keep_defense = true}}).observation.local_control
+G.TheWorld = cur_world
+
+-- 8) Standalone legacy dst_attack fails fast when combat.lua is absent
+local legacy_err = nil
+if not ${includeCombatLua ? 'true' : 'false'} then
+    local atk_req = ex({
+        control = {bridge_id = "b2", intent = "run", owner_id = "o5", keep_defense = false},
+        command = {id = "cmd-legacy-atk", verb = "attack", owner_id = "o5", args = {target_id = "7778", backend = "legacy"}},
+    })
+    for _, res in ipairs(atk_req.results or {}) do
+        if res.id == "cmd-legacy-atk" then legacy_err = res.error end
+    end
+end
+
+TEST_RESULT = jsonenv.encode_compliant({
+    boot_backend = boot_backend,
+    boot_hz = boot_hz,
+    owner_after_claim = owner_after_claim,
+    paused = paused_obs.paused,
+    resumed = resumed_obs.paused,
+    debris_active = debris_active_obs.avoiding_falling_debris,
+    debris_owns_move = debris_active_obs.passage.defense_owns_movement,
+    debris_dodged = debris_dodged,
+    debris_cleared = not debris_clear_obs.avoiding_falling_debris,
+    orphaned_during = orphaned_during,
+    crl_still_active = crl_still_active,
+    restart_emitted_stop = restart_emitted_stop,
+    orphaned_after = orphaned_after,
+    owner_after_reclaim = owner_after_reclaim,
+    revoked_owner = after_manual_obs.revoked_owner_id,
+    owner_after_manual = after_manual_obs.owner_id,
+    owner_after_death = after_death_obs.owner_id,
+    owner_after_world = after_world_obs.owner_id,
+    legacy_err = legacy_err,
+})
+`);
+
+  // C) Standalone control.lua WITHOUT combat.lua (post-cutover readiness!)
+  const solo = runControlHarness(false);
+  assert.equal(solo.boot_backend, 'lua', 'Without combat.lua, modmain must default combat_rl.backend to "lua"');
+  assert.equal(solo.boot_hz, 15, 'Without combat.lua, modmain must default combat_rl.hz to 15');
+  assert.equal(solo.owner_after_claim, 'o1');
+  assert.equal(solo.paused, true, 'control.lua must pause on non-HUD screen');
+  assert.equal(solo.resumed, false, 'control.lua must resume cleanly on HUD');
+  assert.equal(solo.debris_active, true, 'control.lua must activate floor_escape on cave warningshadow');
+  assert.equal(solo.debris_owns_move, true);
+  assert.equal(solo.debris_dodged, true, 'control.lua must issue WALKTO dodge away from falling debris');
+  assert.equal(solo.debris_cleared, true, 'control.lua must clear floor_escape once warningshadow clears');
+  assert.equal(solo.orphaned_during, true, 'Bridge restart during active combat_rl must mark orphaned=true');
+  assert.equal(solo.crl_still_active, true, 'Bridge restart must keep active combat_rl running');
+  assert.equal(solo.restart_emitted_stop, false, 'Bridge restart during active combat_rl must NOT emit StopWalking');
+  assert.equal(solo.orphaned_after, false, 'orphaned must clear cleanly once combat_rl ends');
+  assert.equal(solo.owner_after_reclaim, 'o2', 'New bridge b2 must reclaim ownership after orphaned combat_rl ends');
+  assert.equal(solo.revoked_owner, 'o2', 'Manual takeover must revoke active owner_id');
+  assert.equal(solo.owner_after_manual ?? null, null);
+  assert.equal(solo.owner_after_death ?? null, null, 'Player death (hp=0) must disarm local_control');
+  assert.equal(solo.owner_after_world ?? null, null, 'World change must disarm local_control');
+  assert.match(solo.legacy_err ?? '', /Legacy combat\.lua is not installed/i, 'Legacy dst_attack must fail fast without combat.lua');
+
+  // D) Side-by-side control.lua + combat.lua in neural mode
+  const both = runControlHarness(true);
+  assert.equal(both.boot_backend, 'legacy', 'With combat.lua installed, default backend stays "legacy" until post-cutover');
+  assert.equal(both.debris_active, true, 'Side-by-side neural transit must run control.lua floor_escape on cave warningshadow');
+  assert.equal(both.debris_dodged, true);
+  assert.equal(both.debris_cleared, true);
+  assert.equal(both.orphaned_during, true, 'Side-by-side bridge restart during active combat_rl must preserve encounter cleanly');
+  assert.equal(both.crl_still_active, true);
+  assert.equal(both.restart_emitted_stop, false);
+  assert.equal(both.orphaned_after, false);
+  assert.equal(both.owner_after_reclaim, 'o2');
 });

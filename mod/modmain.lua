@@ -19,7 +19,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.22.4"
+local adapter_version = "0.22.5"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -64,9 +64,42 @@ local combat_update = nil
 local combat_loop = nil
 local combat_attached = false
 local resume_after_combat = nil
-modimport("scripts/dst_mcp/combat.lua")
-local new_combat = DST_MCP_Combat
-DST_MCP_Combat = nil
+local control_mod = nil
+do
+    local ok_ctrl, ctrl_ret = pcall(modimport, "scripts/dst_mcp/control.lua")
+    if ok_ctrl then
+        local c_tbl = (type(ctrl_ret) == "table" and ctrl_ret)
+            or (G.rawget and G.rawget(G, "DST_MCP_Control"))
+        if c_tbl == nil then
+            local ok_c, cv = pcall(function() return DST_MCP_Control end)
+            if ok_c then c_tbl = cv end
+        end
+        if type(c_tbl) == "table" and type(c_tbl.new) == "function" then
+            control_mod = c_tbl
+            pcall(function() DST_MCP_Control = nil end)
+        end
+    end
+end
+local new_combat = nil
+do
+    local ok_cmb = pcall(modimport, "scripts/dst_mcp/combat.lua")
+    if ok_cmb then
+        local cmb_fn = G.rawget and G.rawget(G, "DST_MCP_Combat")
+        if cmb_fn == nil then
+            local ok_f, fv = pcall(function() return DST_MCP_Combat end)
+            if ok_f then cmb_fn = fv end
+        end
+        if type(cmb_fn) == "function" then
+            new_combat = cmb_fn
+            pcall(function() DST_MCP_Combat = nil end)
+        end
+    end
+end
+if not new_combat then
+    -- Post-cutover default when legacy combat.lua is removed: run pure-Lua 15 Hz combat_rl + control.lua.
+    combat_rl.backend = "lua"
+    combat_rl.hz = 15
+end
 local disconnected = false
 local on_network_disconnect = G.OnNetworkDisconnect
 G.OnNetworkDisconnect = function(...)
@@ -2408,8 +2441,9 @@ function armor.watchdog()
     if cave then armor.provision(data,player,t,px,pz) end
 end
 
-combat = new_combat({
+local combat_api = {
     now = now, lifecycle = lifecycle, visible = visible, stop = stop_player, sync = sync_combat_loop,
+    rl_active = function() return combat_rl.active == true end,
     active_id = function() return active and active.id end,
     travel_goal = function()
         if active and (active.verb == "move_to" or active.verb == "follow_cave_edge") then return active.x, active.z end
@@ -3195,6 +3229,7 @@ combat = new_combat({
     end,
     cancel = function(reason,status,e)
         resume_after_combat = nil
+        emergency_light = nil
         if active then finish(active.id,status,e and combat_result(e,status == "cancelled" and "cancelled" or "fault") or nil,reason) end
     end,
     complete = function(e,outcome,released)
@@ -3219,12 +3254,20 @@ combat = new_combat({
             end
         end
     end,
-})
+}
+combat = new_combat and new_combat(combat_api)
+    or (control_mod and control_mod.new(combat_api))
+    or error("Neither combat.lua nor control.lua could be loaded")
 combat_update = function()
     local ok, reason = pcall(function()
         if combat and combat.encounter then
             combat:update()
         elseif combat_rl.backend == "rl" or combat_rl.backend == "lua" then
+            if control_mod and control_mod.update_non_combat and combat then
+                if control_mod.update_non_combat(combat, combat_api, {skip_debris = combat_rl.active or rl_policy.active}) then
+                    return
+                end
+            end
             if combat_rl.active then return end
             if combat_rl.ambush_armed then
                 if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
@@ -4316,6 +4359,9 @@ local function execute(command)
             and req_neural ~= nil
             and target.prefab ~= "minotaur" and target.prefab ~= "butterfly"
         if command.verb == "attack" then
+            if not use_combat_rl and target.prefab ~= "butterfly" and (not combat or not combat.begin) then
+                error("Legacy combat.lua is not installed; use combat_backend='lua' or 'rl'")
+            end
             if target:HasTag("player") or target:HasTag("noattack") then
                 error("The target is unavailable for this expedition")
             end
@@ -4377,6 +4423,9 @@ local function execute(command)
                 error("combat_rl runtime is not initialized")
             end
         elseif command.verb == "attack" then
+            if not combat or not combat.begin then
+                error("Legacy combat.lua is not installed; use combat_backend='lua' or 'rl'")
+            end
             if args.short_hunt or not combat_species[target.prefab] then
                 job.short_hunt = true
                 if target.prefab ~= "mole" then job.deadline = now() + 5 end
@@ -7594,16 +7643,24 @@ do
             }
         end
         combat_rl.last_receipt = receipt
+        local released = combat and (combat.orphaned or combat.release_requested) and not combat.encounter
         pcall(combat_rl.stop, reason, true)
+        if released then
+            combat.owner_id, combat.orphaned, combat.release_requested = nil, false, nil
+            sync_combat_loop()
+        end
         if job_id and active and active.id == job_id then
             local ok_status = (outcome == "cleared" or outcome == "escaped" or outcome == "policy_handoff") and "succeeded"
                 or (outcome == "cancelled" and "cancelled" or "failed")
             local err_msg = ok_status == "succeeded" and nil or (reason or outcome)
             finish(job_id, ok_status, receipt, err_msg)
-        elseif suspended_id and active and active.id == suspended_id
-            and outcome ~= "death" and outcome ~= "timeout" and outcome ~= "cancelled" then
-            resume_after_combat = {encounter = {suspended_at = now()}, deadline = now() + 4, next_try = now()}
-            sync_combat_loop()
+        elseif suspended_id and active and active.id == suspended_id then
+            if released then
+                finish(active.id, "cancelled", nil, "Owner released after local defense")
+            elseif outcome ~= "death" and outcome ~= "timeout" and outcome ~= "cancelled" then
+                resume_after_combat = {encounter = {suspended_at = now()}, deadline = now() + 4, next_try = now()}
+                sync_combat_loop()
+            end
         end
     end
 
@@ -7752,7 +7809,35 @@ do
             for _, m in ipairs(mobs) do
                 if not m.dead and not is_normal_monkey_rec(m) and (m.hostile or m.targeting) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
-                    if d2 <= 784 then any_hostile = true; break end -- 28u cap so 20-26u spawns/kites never hand off prematurely
+                    if d2 <= 1296 then any_hostile = true; break end -- 0.22.5: 36u cap so kiting Bishops/Knights/Rooks to 28-34u never disengages early
+                end
+            end
+            -- Also check live entities in 32..36u beyond build_combat_frame's 32u non-goal scan radius.
+            if not any_hostile and player and player:IsValid() and G.TheSim and G.TheSim.FindEntities then
+                for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 36)) do
+                    if ent and ent:IsValid() and ent ~= player and ent.Transform
+                        and ent.prefab ~= "minotaur" and not ent:HasTag("player") and not ent:HasTag("FX")
+                        and not ent:HasTag("INLIMBO") and not ent:HasTag("isdead")
+                        and not (ent.prefab == "monkey" and not ent:HasTag("nightmare")) then
+                        local mc = ent.replica and ent.replica.combat
+                        if mc then
+                            local ex, _, ez = ent.Transform:GetWorldPosition()
+                            local d2 = (ex - px)^2 + (ez - pz)^2
+                            if d2 <= 1296 then
+                                local targeting_now = (mc.GetTarget and mc:GetTarget() == player) == true
+                                local stance = crl_mob_stance(tostring(ent.GUID), ent.prefab)
+                                local hostile_now = stance == "hostile" or ent:HasTag("hostile") == true
+                                    or ent:HasTag("werepig") == true
+                                    or (ent.prefab == "pigman" and ent:HasTag("monster") == true)
+                                    or (ent.prefab == "monkey" and ent:HasTag("nightmare") == true)
+                                    or combat_aggressive_prefabs[ent.prefab] == true
+                                if (hostile_now or targeting_now) and (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true) then
+                                    any_hostile = true
+                                    break
+                                end
+                            end
+                        end
+                    end
                 end
             end
             if not any_hostile then
@@ -7852,10 +7937,11 @@ do
         end
 
         local min_active_s = (mode == "evade_and_escape") and 1.0 or 0.3
+        local clear_debounce_s = (mode == "clear_hostiles" and kills_n == 0) and 1.5 or 0.4
         if cleared then
             if not combat_rl.clear_since then combat_rl.clear_since = t end
-            -- Require 0.4s continuous clearance (and 0.3s / 1.0s min active time) so brief shadow teleports do not drop ownership prematurely.
-            if (t - combat_rl.clear_since) >= 0.4 and (t - (combat_rl.started_at or 0)) >= min_active_s then
+            -- Require continuous clearance (0.4s normal; 1.5s for clear_hostiles with 0 kills so mid-kite range dips never exit early).
+            if (t - combat_rl.clear_since) >= clear_debounce_s and (t - (combat_rl.started_at or 0)) >= min_active_s then
                 local final_reason = (outcome == "targets_lost") and "targets_lost" or (async_reason or reason)
                 crl_finish_encounter(outcome, final_reason)
                 return true
@@ -8979,6 +9065,9 @@ do
             combat_rl.pending_toss = nil
             combat_rl.restore_hands = nil
         end
+        if was_active and combat and (combat.orphaned or combat.release_requested) and not combat.encounter then
+            combat.owner_id, combat.orphaned, combat.release_requested = nil, false, nil
+        end
         sync_combat_loop()
     end
 
@@ -9281,8 +9370,25 @@ local function exchange()
             if not ok_cm then report_error("combat_rl sync failed: " .. tostring(err_cm)) end
         end
         if combat_rl.apply_control then pcall(combat_rl.apply_control, response.control) end
-        if not (combat_rl.active and response.control and response.control.intent == "disengage") then
-            combat:control(response.control)
+        local ctrl_msg = response.control
+        if combat_rl.active and not combat.encounter and type(ctrl_msg) == "table" then
+            if ctrl_msg.bridge_id and combat.bridge_id and combat.bridge_id ~= ctrl_msg.bridge_id then
+                combat.armed = false
+                combat.orphaned = true
+                combat.release_requested = true
+                combat.bridge_id = ctrl_msg.bridge_id
+                sync_combat_loop()
+            elseif ctrl_msg.intent == "disengage" then
+                if ctrl_msg.bridge_id and not combat.bridge_id then combat.bridge_id = ctrl_msg.bridge_id end
+                combat.release_requested = true
+            elseif ctrl_msg.intent == "release" then
+                if ctrl_msg.bridge_id and not combat.bridge_id then combat.bridge_id = ctrl_msg.bridge_id end
+                if combat.owner_id then combat.release_requested = true end
+            else
+                combat:control(ctrl_msg)
+            end
+        else
+            combat:control(ctrl_msg)
         end
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then

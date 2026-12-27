@@ -71,7 +71,11 @@ local G = {
 -- from DST's CreateEnvironment. All such calls must resolve through GLOBAL.
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {
+        ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE,
+        ["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE,
+        ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
+    }
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()

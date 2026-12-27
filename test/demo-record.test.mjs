@@ -214,7 +214,7 @@ local G = {
 -- Deliberately omit bare stdlib globals like next() to mirror DST's CreateEnvironment.
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
@@ -298,6 +298,7 @@ TEST_DEMO_BATCHES = demo_batches
       ['DST_JSON_SOURCE', jsonSource],
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+      ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
       ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
@@ -603,7 +604,7 @@ local G = {
 
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
@@ -838,6 +839,7 @@ TEST_RL_RPCS = jsonenv.encode_compliant(sent_rpcs)
       ['DST_JSON_SOURCE', jsonSource],
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+      ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
       ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
@@ -1049,7 +1051,7 @@ local G = {
 
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/combat.lua"] = DST_COMBAT_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
@@ -1359,6 +1361,7 @@ assert(math.abs(hug_frame.p.clr8[7] - 0.70) < 0.02, "Escape South ray away from 
       ['DST_JSON_SOURCE', jsonSource],
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+      ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
       ['DST_COMBAT_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {

@@ -32,7 +32,7 @@ function installedLuaWeightsPath() {
 }
 
 export async function buildIdentity() {
-  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
+  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const entries = files.map(file => [file, join(projectRoot, file)]);
   const optionalWeights = 'mod/scripts/dst_mcp/combat_lua_weights.lua';
@@ -1014,9 +1014,15 @@ export class CombatTrial {
               }
             }
             const targetIds = observedTargets.map(t => String(t.target_id)).slice(0, 16);
-            // Neutral, fleeing, or daytime-deaggro/sleeping multi-mob species must arm engage_target with explicit
-            // fixture target_ids so clear_hostiles never hands off early as hostiles_cleared while targets live.
-            const explicitTargetScenarios = new Set(['spiders', 'spider_warrior', 'cave_spiders', 'bunnyman_pair', 'bee_group']);
+            // Fixed-spawn non-wave multi-target fixtures and neutral/daytime-deaggro species arm engage_target with
+            // explicit target_ids so kiting a pair/trio out past scan range never hands off early as hostiles_cleared.
+            const explicitTargetScenarios = new Set([
+              'spiders', 'spider_warrior', 'cave_spiders', 'bunnyman_pair', 'bee_group',
+              'clockwork_pair', 'clockwork_trio', 'knight_pair', 'knight_trio',
+              'bishop_pair', 'bishop_trio', 'rook_pair', 'rook_trio',
+              'shadow_pair', 'shadow_trio', 'crawlinghorror_pair', 'crawlinghorror_trio',
+              'terrorbeak_pair', 'terrorbeak_trio', 'monkey_pack',
+            ]);
             const needsExplicitTargets = targetIds.length === 1
               || isBeefaloPair(scenario)
               || explicitTargetScenarios.has(scenario)

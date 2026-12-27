@@ -1,0 +1,266 @@
+-- Non-combat client infrastructure extracted from legacy combat.lua:
+-- session/autonomy ownership, manual takeover revocation, UI pause/resume,
+-- disconnect/world-change/death disarm, observation.local_control snapshot,
+-- and cave-in falling-debris sidestep (floor_escape).
+-- 100% DST Client Mod Sandbox Legal (all stdlib bound from GLOBAL).
+local G = GLOBAL
+local math, table, pairs, ipairs = G.math, G.table, G.pairs, G.ipairs
+local pcall, tostring = G.pcall, G.tostring
+
+local function distance(x, z, xx, zz)
+    return math.sqrt((x - xx)^2 + (z - zz)^2)
+end
+
+local function record_event(ctrl, api, kind, values)
+    ctrl.trace_seq = (ctrl.trace_seq or 0) + 1
+    local row = values or {}
+    row.seq, row.at, row.event = ctrl.trace_seq, api.now(), kind
+    ctrl.trace = ctrl.trace or {}
+    ctrl.trace[#ctrl.trace + 1] = row
+    if #ctrl.trace > 96 then table.remove(ctrl.trace, 1) end
+end
+
+local function evade_falling_debris(ctrl, api, px, pz, t)
+    if not api.falling_hazards then return false end
+    if not ctrl.floor_sample or t >= ctrl.floor_sample.until_time then
+        ctrl.floor_sample = {hazards = api.falling_hazards(px, pz), until_time = t + 0.1}
+    end
+    local escape, exposed, pending = ctrl.floor_escape, false, false
+    local hazards = ctrl.floor_sample.hazards
+    for _, hazard in ipairs(hazards) do
+        if distance(px, pz, hazard.x, hazard.z) < hazard.radius + 0.45 then
+            if not escape then
+                escape = {started = t, next_try = t, warnings = {}}
+                ctrl.floor_escape = escape
+                api.stop()
+                record_event(ctrl, api, "debris_warning", {prefab = hazard.prefab, x = hazard.x, z = hazard.z})
+            end
+            escape.warnings[hazard.id] = true
+            exposed = true
+        end
+        if escape and escape.warnings[hazard.id] then pending = true end
+    end
+    if not escape then return false end
+    if not pending or (not exposed and ctrl.encounter and ctrl.encounter.prefab == "minotaur") then
+        ctrl.floor_escape = nil
+        if not pending then api.stop() end
+        local elapsed = t - escape.started
+        if ctrl.encounter and ctrl.encounter.deadline then
+            ctrl.encounter.deadline = ctrl.encounter.deadline + elapsed
+            ctrl.encounter.dodge_x, ctrl.encounter.dodge_z = nil, nil
+        end
+        if api.extend then api.extend(elapsed) end
+        record_event(ctrl, api, "debris_clear")
+        return false
+    end
+    if not exposed or t < escape.next_try then return true end
+    escape.next_try = t + 0.35
+    local lights = api.lights and api.lights() or {}
+    local best = nil
+    local mino_ax = ctrl.encounter and ctrl.encounter.prefab == "minotaur" and ctrl.encounter.arena_x or nil
+    local mino_az = mino_ax and ctrl.encounter.arena_z or nil
+    for turn = 0, 11 do
+        local angle = turn * math.pi / 6
+        local x, z = px + 5 * math.cos(angle), pz + 5 * math.sin(angle)
+        local clearance = math.huge
+        for _, hazard in ipairs(hazards) do
+            clearance = math.min(clearance, distance(x, z, hazard.x, hazard.z) - hazard.radius)
+        end
+        local arena_ok = not mino_ax or distance(x, z, mino_ax, mino_az) <= 19.5
+        local score = clearance - (mino_ax and distance(x, z, mino_ax, mino_az) * 0.25 or 0)
+        if arena_ok and clearance >= 0.75 and (not best or score > best.score)
+            and (not api.ground or api.ground(px, pz, x, z, lights, true)) then
+            best = {x = x, z = z, clearance = clearance, score = score}
+        end
+    end
+    if best then
+        local ok = api.move and pcall(api.move, best.x, best.z, true)
+        if ok then record_event(ctrl, api, "debris_dodge", {x = best.x, z = best.z}) end
+    elseif api.light then
+        pcall(api.light)
+    end
+    return true
+end
+
+local function update_non_combat(ctrl, api, opts)
+    if not ctrl.owner_id and not ctrl.armed and not ctrl.encounter then return false end
+    if api.lifecycle() ~= "in_game" then
+        ctrl:cancel("Player left the active world", "failed")
+        return true
+    end
+    local player, t = G.ThePlayer, api.now()
+    if not player or not player:IsValid() or not player.Transform then
+        ctrl:cancel("Player left the active world", "failed")
+        return true
+    end
+    if ctrl.player and ctrl.player ~= player or ctrl.world and ctrl.world ~= G.TheWorld then
+        ctrl:cancel("Player or world changed", "failed")
+        return true
+    end
+    ctrl.player, ctrl.world = player, G.TheWorld
+    ctrl.armed = ctrl.armed or (ctrl.owner_id ~= nil and ctrl.keep_defense == true and not ctrl.orphaned)
+    local ui = api.paused and api.paused() or false
+    if ui then
+        if not ctrl.paused then
+            ctrl.paused_at = t
+            ctrl.paused = true
+            api.stop()
+            record_event(ctrl, api, "ui_paused")
+        end
+        return true
+    elseif ctrl.paused then
+        local elapsed = t - (ctrl.paused_at or t)
+        ctrl.paused = false
+        ctrl.paused_at = nil
+        if ctrl.encounter and ctrl.encounter.deadline then
+            ctrl.encounter.deadline = ctrl.encounter.deadline + elapsed
+        end
+        if api.extend then api.extend(elapsed) end
+        record_event(ctrl, api, "ui_resumed")
+    end
+    local health = player.replica and player.replica.health
+    if health and health.GetCurrent and health:GetCurrent() <= 0 then
+        ctrl:cancel("Player has no health", "failed")
+        return true
+    end
+    local skip_debris = (opts and opts.skip_debris == true)
+        or (ctrl.encounter and ctrl.encounter.prefab == "minotaur")
+    if not skip_debris then
+        local px, _, pz = player.Transform:GetWorldPosition()
+        if evade_falling_debris(ctrl, api, px, pz, t) then return true end
+    end
+    return false
+end
+
+local function create_control(api)
+    local self = {
+        owner_id = nil,
+        armed = false,
+        bridge_id = nil,
+        revoked_owner_id = nil,
+        revoked_status = nil,
+        revoked_reason = nil,
+        orphaned = false,
+        encounter = nil,
+        floor_escape = nil,
+        floor_sample = nil,
+        policy = nil,
+        route = nil,
+        keep_defense = false,
+        release_requested = nil,
+        player = nil,
+        world = nil,
+        trace = {},
+        trace_seq = 0,
+        paused = false,
+        paused_at = nil,
+    }
+
+    function self:routine(prefab)
+        if prefab == "butterfly" then return "butterfly" end
+        return "generic"
+    end
+
+    function self:allows(owner)
+        return owner ~= nil and owner == self.owner_id and owner ~= self.revoked_owner_id and not self.orphaned
+    end
+
+    function self:cancel(reason, status, revoke)
+        local e = self.encounter
+        if revoke ~= false then
+            self.revoked_owner_id = self.owner_id or self.revoked_owner_id
+            self.revoked_status, self.revoked_reason = status or "cancelled", reason
+        end
+        self.owner_id, self.encounter, self.orphaned, self.paused, self.paused_at = nil, nil, false, false, nil
+        self.armed, self.floor_escape, self.floor_sample, self.policy, self.route = false, nil, nil, nil, nil
+        self.keep_defense, self.release_requested = false, nil
+        self.player, self.world = nil, nil
+        api.stop()
+        if api.cancel then api.cancel(reason, status or "cancelled", e) end
+        record_event(self, api, "revoked", {reason = reason})
+        if api.sync then api.sync() end
+    end
+
+    function self:control(control)
+        if not control or not control.bridge_id then return end
+        local null_val = G.json and G.json.null or nil
+        local owner = (control.owner_id ~= null_val) and control.owner_id or nil
+        local active_enc = self.encounter ~= nil or (api.rl_active and api.rl_active() == true)
+        if self.bridge_id and self.bridge_id ~= control.bridge_id then
+            self.armed = false
+            if active_enc then
+                self.orphaned, self.release_requested = true, true
+                record_event(self, api, "bridge_changed", {orphaned = true})
+            elseif self.owner_id then
+                self:cancel("Bridge restarted; old objective released")
+            end
+        end
+        self.bridge_id = control.bridge_id
+        if self.orphaned then
+            if active_enc then return end
+            self.orphaned, self.owner_id, self.release_requested = false, nil, nil
+            self.policy, self.route, self.keep_defense = nil, nil, false
+            self.paused, self.paused_at = false, nil
+        end
+        if control.intent == "run" and owner and owner ~= self.revoked_owner_id then
+            if self.owner_id and self.owner_id ~= owner and active_enc then return end
+            self.owner_id, self.release_requested = owner, nil
+            self.policy = control.mob_policy or {}
+            self.keep_defense = control.keep_defense == true
+        elseif control.intent == "disengage" then
+            self.release_requested = true
+            if self.encounter then
+                self.encounter.disengaging = true
+            elseif not (api.rl_active and api.rl_active() == true) then
+                self:cancel("Owner requested disengagement")
+            end
+        elseif control.intent == "release" then
+            if active_enc then
+                if self.owner_id then self.release_requested = true end
+            else
+                self.owner_id, self.policy, self.route = nil, nil, nil
+                self.keep_defense = false
+                if not self.armed then self.paused, self.paused_at = false, nil end
+            end
+        end
+        if api.sync then api.sync() end
+    end
+
+    function self:snapshot()
+        local e, route = self.encounter, self.route
+        return {
+            passage = {
+                maneuver = e and e.phase or route and route.maneuver or "idle",
+                waypoint = route and route.waypoint,
+                limiting = e and e.prefab or route and route.limiter,
+                defense_owns_movement = e ~= nil or self.floor_escape ~= nil or self.paused == true
+                    or (route ~= nil and (route.leg ~= nil or route.maneuver == "blocked")),
+                changed_at = route and route.changed_at,
+            },
+            owner_id = self.owner_id,
+            armed = self.armed,
+            revoked_owner_id = self.revoked_owner_id,
+            revoked_status = self.revoked_status,
+            revoked_reason = self.revoked_reason,
+            orphaned = self.orphaned,
+            paused = self.paused,
+            encounter = nil,
+            avoiding_falling_debris = self.floor_escape ~= nil,
+            suspended_command_id = nil,
+            trace = self.trace,
+        }
+    end
+
+    function self:update(opts)
+        return update_non_combat(self, api, opts)
+    end
+
+    return self
+end
+
+DST_MCP_Control = {
+    new = create_control,
+    update_non_combat = update_non_combat,
+    evade_falling_debris = evade_falling_debris,
+}
+return DST_MCP_Control
