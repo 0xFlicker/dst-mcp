@@ -1190,12 +1190,77 @@ do
     end
     assert(u_heat_vis == 1, "#446: Only unrevealed fog cell (<0.25 revealed) should render (got " .. tostring(u_heat_vis) .. ")")
 
-    -- Case 8: Witnessing rock2 marks Gold Boulders [Found] & clears guidance; dead beefalo does NOT mark Beefalo [Found]!
+    -- Case 8: Multi-spawn poi_gold_rock keeps guidance + heatmap live with [Seen] after sighting rock2,
+    -- while unique=true poi_pigking auto-clears guidance + heatmap with [Found] after sighting pigking!
+    local fake_net2 = {
+        shard = "surface",
+        config = {grid_size = 64, cont_channels = 32, tile_embed_dim = 8, num_pois = 2, num_biomes = 0},
+        pois = {"poi_gold_rock", "poi_pigking"},
+        buf_in = buf_in,
+        buf_poi = buf_poi,
+    }
+    -- Give poi_pigking (ch 2) the same fog cell so we can test auto-clear on unique witness
+    buf_poi[(32 * 64 + 40) * 2 + 2] = 4.0
+    fake_net.pois = fake_net2.pois
+    mo.on_prediction_result({
+        shard = "surface",
+        predictions = {
+            poi_gold_rock = {
+                max_fog_prob = 0.80,
+                peaks = {{x = 160, z = 0, probability = 0.80}},
+                ranked_frontiers = {{x = 40, z = 0, target_peak_prob = 0.80, target_peak_world = {x = 160, z = 0}}},
+            },
+            poi_pigking = {
+                max_fog_prob = 0.77,
+                peaks = {{x = -140, z = 20, probability = 0.77}},
+                ranked_frontiers = {{x = -36, z = 5, target_peak_prob = 0.77, target_peak_world = {x = -140, z = 20}}},
+            },
+        },
+    })
     mo.ingest_local_survey("w1", "surface", nil, {}, {},
         {{prefab = "rock2", x = 15, z = 0}}, {}, {}, u_player,
         {{prefab = "beefalo", x = 10, z = 0, dead = true}}, {})
-    assert(mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player) == nil,
-        "#449 Case 8: Witnessing rock2 must mark poi_gold_rock found and clear compass")
+    -- Multi-spawn Gold Boulders MUST stay active after sighting one rock2!
+    local g2x, g2z, _, g2k = mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player)
+    assert(g2x == 160 and g2z == 0 and g2k == "peak",
+        "#454: Multi-spawn poi_gold_rock must KEEP guiding to fog peak after sighting one rock2!")
+    assert(mo.get_state().witnessed ~= nil and mo.get_state().completed == false,
+        "#454: Multi-spawn poi_gold_rock should be witnessed ([Seen]) but NOT completed")
+    u_map:OnUpdate(0.03)
+    local u_drawer = find_widget(u_map, "ConstantMindMapDrawer")
+    local saw_seen_tag = false
+    for _, ch in ipairs(u_drawer.children) do
+        for _, sub in ipairs(ch.children or {}) do
+            if sub.text == "Gold Boulders [Seen]" then saw_seen_tag = true end
+        end
+    end
+    assert(saw_seen_tag == true, "#454: MapScreen drawer must label witnessed multi-spawn POI as 'Gold Boulders [Seen]'")
+    local u_heat_after_rock2 = 0
+    for _, cell in ipairs(u_hp.children) do if cell.visible then u_heat_after_rock2 = u_heat_after_rock2 + 1 end end
+    assert(u_heat_after_rock2 == 1, "#454: Fog heatmap must stay visible for multi-spawn poi_gold_rock after sighting rock2")
+
+    -- Unique 1-per-world Pig King MUST auto-clear compass + heatmap and show [Found]!
+    mo.set_selected_target("poi_pigking")
+    local pkx0, pkz0 = mo.best_guidance_point("surface", "poi_pigking", 0, 0, u_player)
+    assert(pkx0 == -140 and pkz0 == 20, "#454: Unseen poi_pigking must guide toward peak (-140, 20)")
+    mo.ingest_local_survey("w1", "surface", nil, {}, {},
+        {{prefab = "pigking", x = 20, z = 0}}, {}, {}, u_player, {}, {})
+    assert(mo.best_guidance_point("surface", "poi_pigking", 0, 0, u_player) == nil,
+        "#454: Unique poi_pigking MUST auto-clear guidance after sighting pigking!")
+    assert(mo.get_state().completed == true, "#454: Unique poi_pigking must report completed == true")
+    u_map:OnUpdate(0.03)
+    local saw_found_tag = false
+    for _, ch in ipairs(u_drawer.children) do
+        for _, sub in ipairs(ch.children or {}) do
+            if sub.text == "Pig King [Found]" then saw_found_tag = true end
+        end
+    end
+    assert(saw_found_tag == true, "#454: MapScreen drawer must label witnessed unique landmark as 'Pig King [Found]'")
+    local u_heat_after_pk = 0
+    for _, cell in ipairs(u_hp.children) do if cell.visible then u_heat_after_pk = u_heat_after_pk + 1 end end
+    assert(u_heat_after_pk == 0, "#454: Fog heatmap must auto-hide for unique poi_pigking after sighting pigking")
+
+    -- Dead beefalo must NOT falsely mark poi_beefalo witnessed!
     mo.set_selected_target("poi_beefalo")
     assert(mo.get_state().witnessed == nil, "#449 Case 8: Dead beefalo must NOT falsely mark poi_beefalo witnessed")
 end

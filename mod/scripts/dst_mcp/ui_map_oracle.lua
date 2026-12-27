@@ -29,7 +29,7 @@ local CATALOG = {
     surface = {
         default_target = "poi_pigking",
         pois = {
-            {channel = "poi_pigking", label = "Pig King", prefabs = {"pigking"}, icon = "pigking.png", atlas = "minimap/minimap_data1.xml"},
+            {channel = "poi_pigking", label = "Pig King", prefabs = {"pigking"}, unique = true, icon = "pigking.png", atlas = "minimap/minimap_data1.xml"},
             {channel = "poi_pighouse", label = "Pig Houses", prefabs = {"pighouse"}, icon = "pighouse.png", atlas = "minimap/minimap_data1.xml"},
             {channel = "poi_gold_rock", label = "Gold Boulders", prefabs = {"rock2"}},
             {channel = "poi_beefalo", label = "Beefalo Herd", prefabs = {"beefalo"}},
@@ -40,10 +40,10 @@ local CATALOG = {
             {channel = "poi_walrus_camp", label = "Walrus Camp", prefabs = {"walrus_camp"}},
             {channel = "poi_cave_entrance", label = "Cave Sinkhole", prefabs = {"cave_entrance", "cave_entrance_open"}},
             {channel = "poi_wormhole", label = "Wormholes", prefabs = {"wormhole"}, icon = "wormhole.png", atlas = "minimap/minimap_data2.xml"},
-            {channel = "poi_moonbase", label = "Moonstone", prefabs = {"moonbase"}},
-            {channel = "poi_glommer", label = "Glommer Statue", prefabs = {"statueglommer"}, icon = "statueglommer.png", atlas = "minimap/minimap_data3.xml"},
-            {channel = "poi_dragonfly", label = "Dragonfly Arena", prefabs = {"dragonfly_spawner", "lava_pond"}},
-            {channel = "poi_oasis", label = "Oasis Lake", prefabs = {"oasislake"}, icon = "oasis_cactus.png", atlas = "minimap/minimap_data2.xml"},
+            {channel = "poi_moonbase", label = "Moonstone", prefabs = {"moonbase"}, unique = true},
+            {channel = "poi_glommer", label = "Glommer Statue", prefabs = {"statueglommer"}, unique = true, icon = "statueglommer.png", atlas = "minimap/minimap_data3.xml"},
+            {channel = "poi_dragonfly", label = "Dragonfly Arena", prefabs = {"dragonfly_spawner", "lava_pond"}, unique = true},
+            {channel = "poi_oasis", label = "Oasis Lake", prefabs = {"oasislake"}, unique = true, icon = "oasis_cactus.png", atlas = "minimap/minimap_data2.xml"},
             {channel = "poi_beehive", label = "Beehives", prefabs = {"beehive", "wasphive"}, icon = "beequeenhive.png", atlas = "minimap/minimap_data2.xml"},
             {channel = "poi_cactus", label = "Cacti", prefabs = {"cactus", "oasis_cactus"}},
             {channel = "poi_berrybush", label = "Berry Bushes", prefabs = {"berrybush", "berrybush2", "berrybush_juicy"}},
@@ -68,7 +68,7 @@ local CATALOG = {
         default_target = "biome_ruins_all",
         pois = {
             {channel = "poi_ancient_altar", label = "Ancient Altar", prefabs = {"ancient_altar", "ancient_altar_broken"}},
-            {channel = "poi_ancient_guardian", label = "Miniboss Arena", prefabs = {"minotaur", "minotaurchest"}},
+            {channel = "poi_ancient_guardian", label = "Miniboss Arena", prefabs = {"minotaur", "minotaurchest"}, unique = true},
             {channel = "poi_lightbulb", label = "Light Bulbs", prefabs = {"flower_cave", "flower_cave_double", "flower_cave_triple", "flower_cave_withered", "flower_cave_double_withered", "flower_cave_triple_withered"}},
             {channel = "poi_glowberry", label = "Glow Berries", prefabs = {"wormlight_plant"}},
             {channel = "poi_lichen", label = "Cave Lichen", prefabs = {"lichen"}},
@@ -389,6 +389,7 @@ function M.new(G, hooks)
             end
         end
         local cur_terrain = terrain and terrain.terrain_type or nil
+        local newly_seen = false
         for _, group in env.ipairs({sc.pois, sc.biomes}) do
             for _, entry in env.ipairs(group) do
                 if not st.witnessed[entry.channel] then
@@ -397,6 +398,7 @@ function M.new(G, hooks)
                             local hit = seen_prefab[pf]
                             if hit then
                                 st.witnessed[entry.channel] = {x = hit.x or 0, z = hit.z or 0, at = t}
+                                newly_seen = true
                                 break
                             end
                         end
@@ -405,12 +407,16 @@ function M.new(G, hooks)
                         for _, tt in env.ipairs(entry.terrains) do
                             if tt == cur_terrain then
                                 st.witnessed[entry.channel] = {x = terrain.x or 0, z = terrain.z or 0, at = t}
+                                newly_seen = true
                                 break
                             end
                         end
                     end
                 end
             end
+        end
+        if newly_seen and st.mapscreen_state then
+            st.mapscreen_state.dirty = true
         end
     end
 
@@ -495,8 +501,14 @@ function M.new(G, hooks)
         st.heat_result_seq = st.latest_result_seq
     end
 
+    local function is_completed_unique(shard, channel)
+        if not channel or not st.witnessed[channel] then return false end
+        local entry = H.find_entry(shard, channel, env.ipairs)
+        return entry ~= nil and entry.unique == true
+    end
+
     local function best_guidance_point(shard, target, px, pz, player)
-        if not target or st.witnessed[target] then return nil end
+        if not target or is_completed_unique(shard, target) then return nil end
         local res = st.latest_result
         if not res or res.shard ~= shard or not res.predictions then return nil end
         local pred = res.predictions[target]
@@ -716,6 +728,8 @@ function M.new(G, hooks)
             selected_label = entry and entry.label or sel or "",
             overlay_visible = st.overlay_visible,
             witnessed = sel and st.witnessed[sel] or nil,
+            selected_unique = entry ~= nil and entry.unique == true,
+            completed = is_completed_unique(shard, sel),
             revealed_tiles = status.revealed_tiles or 0,
             running = status.running == true,
             heat_count = st.heat_count,
@@ -903,7 +917,7 @@ function M.new(G, hooks)
             local status_str
             if not st.overlay_visible then
                 status_str = "Overlay hidden (N to show)"
-            elseif st_info.witnessed then
+            elseif st_info.completed then
                 status_str = st_info.selected_label .. " — Found!"
             elseif st_info.running then
                 status_str = "Analyzing fog..."
@@ -924,13 +938,16 @@ function M.new(G, hooks)
                 if entry then
                     row.entry = entry
                     local is_sel = (entry.channel == sel)
-                    local is_found = st.witnessed[entry.channel] ~= nil
-                    local tag = is_found and " [Found]" or ""
+                    local is_seen = st.witnessed[entry.channel] ~= nil
+                    local is_done = is_seen and entry.unique == true
+                    local tag = is_done and " [Found]" or (is_seen and " [Seen]" or "")
                     if row.btn.SetText then row.btn:SetText(entry.label .. tag) end
                     if is_sel then
                         set_btn_tint(row.btn, 0.54, 0.38, 0.12, 0.98)
-                    elseif is_found then
+                    elseif is_done then
                         set_btn_tint(row.btn, 0.16, 0.30, 0.20, 0.90)
+                    elseif is_seen then
+                        set_btn_tint(row.btn, 0.24, 0.26, 0.16, 0.90)
                     else
                         set_btn_tint(row.btn, 0.18, 0.16, 0.14, 0.90)
                     end
@@ -1099,7 +1116,7 @@ function M.new(G, hooks)
             ensure_heatmap_fresh(shard, sel)
             local opacity = H.clamp(pref_get("map_heatmap_opacity", 0.45) or 0.45, 0.10, 0.45)
             local inv_max = st.heat_max_p > 1e-4 and (1.0 / st.heat_max_p) or 1.0
-            local hide_fog = st.witnessed[sel] ~= nil
+            local hide_fog = is_completed_unique(shard, sel)
             local n_heat = hide_fog and 0 or st.heat_count
             local player = env.G.ThePlayer
             local can_see_mm = player and player:IsValid() and player.CanSeePointOnMiniMap or nil
