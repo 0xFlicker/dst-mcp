@@ -214,6 +214,8 @@ def export_student_to_lua(
 
     lines = [
         "-- Auto-generated combat_v2 int8 RK Lua 5.1.4 weight bundle (zero external deps)",
+        "-- Open-source offline neural-network policy weights (pure data, zero external network calls).",
+        "-- Base64 payload stores ONLY quantized int8 neural weight matrices (no executable code).",
         "local _M = {",
         f'  obs_schema_version = "{OBS_SCHEMA_VERSION}",',
         f'  obs_schema_hash = "{schema_hex}",',
