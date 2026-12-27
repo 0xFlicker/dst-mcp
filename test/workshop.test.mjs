@@ -374,7 +374,7 @@ local function make_widget(kind, name)
     function w:ForceImageSize(ww, hh) self.forced_size = {ww, hh}; self.w, self.h = ww, hh end
     function w:SetImageNormalColour(r, g, b, a) self.normal_colour = {r, g, b, a} end
     function w:SetImageFocusColour(r, g, b, a) self.focus_colour = {r, g, b, a} end
-    function w:SetScale() end
+    function w:SetScale(sx, sy) self.sx, self.sy = sx, sy or sx end
     function w:SetRotation(r) self.rot = r end
     function w:SetTint(r, g, b, a) self.tint = {r, g, b, a} end
     function w:SetColour(r, g, b, a) self.colour = {r, g, b, a} end
@@ -847,12 +847,12 @@ map_scr:OnDestroy()
 current_screen = hud_obj
 is_paused = false
 
--- 2. Screen-edge compass arrow appears for unfound target (P0-3 half-extents args!)
+-- 2. Screen-edge compass arrow appears for unfound target (P0-3 half-extents args = 92, 44!)
 watchdog_tick()
 local compass = find_widget(hud_obj, "ConstantMindCompass")
-assert(compass ~= nil and compass.visible == true, "Compass arrow should display toward top frontier")
-assert(#indicator_calls >= 1 and indicator_calls[#indicator_calls].w == 60 and indicator_calls[#indicator_calls].h == 16,
-    "P0-3: GetIndicatorLocationAndAngle must receive widget half-extents (60, 16), not full screen size")
+assert(compass ~= nil and compass.visible == true, "Compass arrow should display toward top guidance target")
+assert(#indicator_calls >= 1 and indicator_calls[#indicator_calls].w == 92 and indicator_calls[#indicator_calls].h == 44,
+    "P0-3/#446: GetIndicatorLocationAndAngle must receive widget half-extents (92, 44), not full screen size")
 -- Witness ancient_altar -> updates survey cleanly
 world_ents = {spider, altar}
 clock = clock + 1.5
@@ -970,13 +970,16 @@ real_clock = real_clock + 0.2
 key_handlers[1](111, true)
 modal = pushed_screens[#pushed_screens]
 local modal_root = modal.children[2]
-local cmm_toggle = nil
+local cmm_toggle, boss_footer_found = nil, false
 for _, ch in ipairs(modal_root.children) do
     if type(ch.text) == "string" and ch.text:find("Corner HUD Minimap", 1, true) then
         cmm_toggle = ch
-        break
+    end
+    if type(ch.text) == "string" and ch.text == "Boss Specialists Available: 1 (more coming soon)" then
+        boss_footer_found = true
     end
 end
+assert(boss_footer_found == true, "#446: Settings modal must show 'Boss Specialists Available: 1 (more coming soon)'")
 assert(cmm_toggle ~= nil, "Must find Corner HUD Minimap toggle in Quick Settings modal")
 local before_txt = cmm_toggle.text
 cmm_toggle._on_click()
@@ -1012,6 +1015,189 @@ do
     br.unload_engine("unit_test", true)
     assert(test_env_g.DST_MCP_AgLuaWeights == nil, "P1-4: unload_engine with nil caller_env must still clear G global")
     assert(test_env_g.package.loaded["dst_mcp/ag_lua_weights"] == nil, "P1-4: unload_engine must clear package.loaded")
+end
+
+-- #449 + #446: Direct ui_map_oracle unit assertions for best_guidance_point, frontier arrival auto-infer,
+-- Gift-icon clearance, >=16u chevron spacing, 0.28 chevron scale, revealed-cell skipping, and <=0.45 heatmap alpha!
+do
+    local mo_mod = assert(load(WS_UI_MAP, "@mo-unit", "t", env))()
+    local u_now = 100.0
+    local u_rev = 30
+    local u_accepts = {}
+    local u_prefs = {map_overlay_default = true, map_compass_arrow = true, map_heatmap_opacity = 0.75}
+    local u_revealed_fn = function(_, x, _, z) return math.abs(x) <= 24 and math.abs(z) <= 24 end
+    local u_player = {
+        IsValid = function() return true end,
+        Transform = {GetWorldPosition = function() return 0, 0, 0 end},
+        CanSeePointOnMiniMap = u_revealed_fn,
+    }
+    local u_ind_ret = {x = 80, y = 680, ang = 0}
+    local u_ind_calls = {}
+    local u_G = {
+        rawget = rawget, rawset = rawset, pairs = pairs, ipairs = ipairs, type = type,
+        tostring = tostring, tonumber = tonumber, pcall = pcall, math = math, table = table, string = string,
+        require = G.require, UIFONT = "UIFONT",
+        ANCHOR_MIDDLE = 0, ANCHOR_LEFT = 1, ANCHOR_TOP = 1, SCALEMODE_PROPORTIONAL = 2,
+        ThePlayer = u_player,
+        TheSim = {
+            GetScreenSize = function() return 1280, 720 end,
+            GetScreenPos = function() return 2000, 2000 end,
+        },
+        TheWorld = {
+            minimap = {MiniMap = {WorldPosToMapPos = function(_, x, z, _) return x / 512.0, z / 512.0 end}},
+        },
+        GetIndicatorLocationAndAngle = function(_, tx, tz, w, h)
+            u_ind_calls[#u_ind_calls + 1] = {tx = tx, tz = tz, w = w, h = h}
+            return u_ind_ret.x, u_ind_ret.y, u_ind_ret.ang
+        end,
+    }
+    -- Build tiny fake net with one revealed cell (>=0.25) and one unrevealed fog cell (<0.25)
+    local buf_in, buf_poi = {}, {}
+    for idx = 1, 64 * 64 * 40 do buf_in[idx] = 0.0 end
+    for idx = 1, 64 * 64 * 2 do buf_poi[idx] = -10.0 end
+    -- Cell (32, 32) near origin (revealed >= 0.25 -> must be skipped!)
+    buf_in[(32 * 64 + 32) * 40 + 1] = 0.50
+    buf_poi[(32 * 64 + 32) * 2 + 1] = 4.0
+    -- Cell (40, 32) far east in fog (unrevealed 0.0 -> must render with alpha <= 0.45!)
+    buf_in[(32 * 64 + 40) * 40 + 1] = 0.0
+    buf_poi[(32 * 64 + 40) * 2 + 1] = 4.0
+    local fake_net = {
+        shard = "surface",
+        config = {grid_size = 64, cont_channels = 32, tile_embed_dim = 8, num_pois = 2, num_biomes = 0},
+        pois = {"poi_gold_rock", "poi_beefalo"},
+        buf_in = buf_in,
+        buf_poi = buf_poi,
+    }
+    local mo = mo_mod.new(u_G, {
+        now = function() return u_now end,
+        get_shard = function() return "surface" end,
+        pref_get = function(k) return u_prefs[k] end,
+        pref_set = function(k, v) u_prefs[k] = v end,
+        map_unet_status = function() return {revealed_tiles = u_rev, running = false} end,
+        map_unet_accept = function(req) u_accepts[#u_accepts + 1] = req end,
+        get_active_net = function() return fake_net end,
+    })
+    mo.set_selected_target("poi_gold_rock")
+
+    -- Case 1: Near frontier (d_fr = 10 <= 28u) -> advances directly to target_peak_world (120, 0)!
+    mo.on_prediction_result({
+        shard = "surface",
+        predictions = {
+            poi_gold_rock = {
+                max_fog_prob = 0.72,
+                peaks = {{x = 120, z = 0, probability = 0.72}},
+                ranked_frontiers = {{x = 10, z = 0, target_peak_prob = 0.72, target_peak_world = {x = 120, z = 0}}},
+            },
+        },
+    })
+    local gx, gz, _, gkind = mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player)
+    assert(gx == 120 and gz == 0 and gkind == "peak",
+        "#449 Case 1: near frontier (<=28u) must advance to peak (120,0), got " .. tostring(gx) .. "," .. tostring(gz) .. " " .. tostring(gkind))
+
+    -- Case 2: Far frontier (40, 10) aligned within 35 deg of peak (140, 0) -> advances directly to peak!
+    mo.on_prediction_result({
+        shard = "surface",
+        predictions = {
+            poi_gold_rock = {
+                max_fog_prob = 0.72,
+                peaks = {{x = 140, z = 0, probability = 0.72}},
+                ranked_frontiers = {{x = 40, z = 10, target_peak_prob = 0.72, target_peak_world = {x = 140, z = 0}}},
+            },
+        },
+    })
+    gx, gz, _, gkind = mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player)
+    assert(gx == 140 and gz == 0 and gkind == "peak",
+        "#449 Case 2: aligned far frontier (<=35 deg) must guide directly to peak (140,0)")
+
+    -- Case 3: Far frontier (0, 45) angled 90 deg (>35 deg detour) from peak (120, 0) -> routes via frontier!
+    mo.on_prediction_result({
+        shard = "surface",
+        predictions = {
+            poi_gold_rock = {
+                max_fog_prob = 0.72,
+                peaks = {{x = 120, z = 0, probability = 0.72}},
+                ranked_frontiers = {{x = 0, z = 45, target_peak_prob = 0.72, target_peak_world = {x = 120, z = 0}}},
+            },
+        },
+    })
+    gx, gz, _, gkind = mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player)
+    assert(gx == 0 and gz == 45 and gkind == "frontier",
+        "#449 Case 3: far >35 deg detour must route via intermediate frontier (0,45)")
+
+    -- Case 4: Close revealed peak (10, 0) -> skips to next unrevealed peak (160, -40)!
+    mo.on_prediction_result({
+        shard = "surface",
+        predictions = {
+            poi_gold_rock = {
+                max_fog_prob = 0.80,
+                peaks = {{x = 10, z = 0, probability = 0.80}, {x = 160, z = -40, probability = 0.61}},
+                ranked_frontiers = {{x = 12, z = 0, target_peak_prob = 0.80, target_peak_world = {x = 10, z = 0}}},
+            },
+        },
+    })
+    gx, gz, _, gkind = mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player)
+    assert(gx == 160 and gz == -40 and gkind == "peak",
+        "#449 Case 4: revealed close peak must advance to next unrevealed peak (160,-40)")
+
+    -- Case 5: Reaching within 20u of ranked_frontiers[1] auto-triggers forced inference even with <8 new tiles!
+    local prev_accepts = #u_accepts
+    u_now = u_now + 3.0
+    u_rev = u_rev + 2 -- fewer than 8 new tiles, but player is 12u from frontier (12, 0)!
+    mo.ingest_local_survey("w1", "surface", nil, {}, {}, {}, {}, {}, u_player, {}, {})
+    assert(#u_accepts == prev_accepts + 1, "#449 Case 5: approaching within 20u of frontier must auto-trigger inference")
+
+    -- Case 6: Compass Gift-icon clearance & (92, 44) extents!
+    local u_hud = make_widget("PlayerHud", "UHUD")
+    u_hud.IsMapScreenOpen = function() return false end
+    mo.attach_hud(u_hud)
+    mo.update_hud(u_hud)
+    local u_comp = find_widget(u_hud, "ConstantMindCompass")
+    assert(#u_ind_calls == 1 and u_ind_calls[1].w == 92 and u_ind_calls[1].h == 44, "#446: Compass must pass (92,44)")
+    assert(u_comp.x >= 215, "#446: Compass in top-left gift zone must nudge x >= 215, got " .. tostring(u_comp.x))
+
+    -- Case 7: MapScreen >=16u frontier chevron spacing, 0.28 chevron scale, revealed cell skipped, alpha <= 0.45!
+    mo.on_prediction_result({
+        shard = "surface",
+        predictions = {
+            poi_gold_rock = {
+                max_fog_prob = 0.80,
+                peaks = {{x = 160, z = 0, probability = 0.80}},
+                ranked_frontiers = {
+                    {x = 40, z = 0, target_peak_prob = 0.80, target_peak_world = {x = 160, z = 0}},
+                    {x = 46, z = 0, target_peak_prob = 0.78, target_peak_world = {x = 160, z = 0}}, -- only 6u away -> SKIP!
+                    {x = 70, z = 0, target_peak_prob = 0.75, target_peak_world = {x = 160, z = 0}}, -- 30u away -> SHOW!
+                },
+            },
+        },
+    })
+    local u_map = make_widget("MapScreen", "UMap")
+    u_map.minimap = make_widget("UMM")
+    mo.attach_mapscreen(u_map)
+    local u_fr_pool = find_widget(u_map.minimap, "ConstantMindFrontierPool")
+    local u_fr_vis = 0
+    for _, fw in ipairs(u_fr_pool.children) do
+        assert(math.abs((fw.children[1].sx or 0) - 0.28) < 1e-6, "#446: Frontier chevron scale must be 0.28")
+        if fw.visible then u_fr_vis = u_fr_vis + 1 end
+    end
+    assert(u_fr_vis == 2, "#446: Frontier chevrons within 16u must be deduplicated (expected 2 visible, got " .. tostring(u_fr_vis) .. ")")
+    local u_hp = find_widget(u_map.minimap, "ConstantMindHeatPool")
+    local u_heat_vis = 0
+    for _, cell in ipairs(u_hp.children) do
+        if cell.visible then
+            u_heat_vis = u_heat_vis + 1
+            assert((cell.tint[4] or 0) <= 0.4501, "#446: Heatmap alpha must be capped <= 0.45, got " .. tostring(cell.tint[4]))
+        end
+    end
+    assert(u_heat_vis == 1, "#446: Only unrevealed fog cell (<0.25 revealed) should render (got " .. tostring(u_heat_vis) .. ")")
+
+    -- Case 8: Witnessing rock2 marks Gold Boulders [Found] & clears guidance; dead beefalo does NOT mark Beefalo [Found]!
+    mo.ingest_local_survey("w1", "surface", nil, {}, {},
+        {{prefab = "rock2", x = 15, z = 0}}, {}, {}, u_player,
+        {{prefab = "beefalo", x = 10, z = 0, dead = true}}, {})
+    assert(mo.best_guidance_point("surface", "poi_gold_rock", 0, 0, u_player) == nil,
+        "#449 Case 8: Witnessing rock2 must mark poi_gold_rock found and clear compass")
+    mo.set_selected_target("poi_beefalo")
+    assert(mo.get_state().witnessed == nil, "#449 Case 8: Dead beefalo must NOT falsely mark poi_beefalo witnessed")
 end
 
 TEST_WORKSHOP_SANDBOX_OK = true

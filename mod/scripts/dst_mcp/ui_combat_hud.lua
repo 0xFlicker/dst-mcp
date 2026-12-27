@@ -573,7 +573,7 @@ function M.new(G, hooks)
         end
 
         -- Boss Specialist roster readout (extensible multi-boss registry).
-        local boss_note = root:AddChild(Text(font, 15, "Supported Boss Specialists: Miniboss Specialist"))
+        local boss_note = root:AddChild(Text(font, 15, "Boss Specialists Available: 1 (more coming soon)"))
         boss_note:SetPosition(175, -124, 0)
         boss_note:SetColour(0.86, 0.78, 0.56, 1)
 

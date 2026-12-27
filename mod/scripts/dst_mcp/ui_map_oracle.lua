@@ -33,7 +33,7 @@ local CATALOG = {
             {channel = "poi_pighouse", label = "Pig Houses", prefabs = {"pighouse"}, icon = "pighouse.png", atlas = "minimap/minimap_data1.xml"},
             {channel = "poi_gold_rock", label = "Gold Boulders", prefabs = {"rock2"}},
             {channel = "poi_beefalo", label = "Beefalo Herd", prefabs = {"beefalo"}},
-            {channel = "poi_spiderden", label = "Spider Dens", prefabs = {"spiderden"}, icon = "spiderden.png", atlas = "minimap/minimap_data2.xml"},
+            {channel = "poi_spiderden", label = "Spider Dens", prefabs = {"spiderden", "spiderden_2", "spiderden_3"}, icon = "spiderden.png", atlas = "minimap/minimap_data2.xml"},
             {channel = "poi_tallbirdnest", label = "Tallbird Nests", prefabs = {"tallbirdnest"}, icon = "tallbirdnest.png", atlas = "minimap/minimap_data2.xml"},
             {channel = "poi_reeds", label = "Swamp Reeds", prefabs = {"reeds"}},
             {channel = "poi_clockworks", label = "Clockworks", prefabs = {"bishop", "knight", "rook", "sculpture_rook", "sculpture_bishop", "sculpture_knight"}},
@@ -69,7 +69,7 @@ local CATALOG = {
         pois = {
             {channel = "poi_ancient_altar", label = "Ancient Altar", prefabs = {"ancient_altar", "ancient_altar_broken"}},
             {channel = "poi_ancient_guardian", label = "Miniboss Arena", prefabs = {"minotaur", "minotaurchest"}},
-            {channel = "poi_lightbulb", label = "Light Bulbs", prefabs = {"flower_cave", "flower_cave_double", "flower_cave_triple"}},
+            {channel = "poi_lightbulb", label = "Light Bulbs", prefabs = {"flower_cave", "flower_cave_double", "flower_cave_triple", "flower_cave_withered", "flower_cave_double_withered", "flower_cave_triple_withered"}},
             {channel = "poi_glowberry", label = "Glow Berries", prefabs = {"wormlight_plant"}},
             {channel = "poi_lichen", label = "Cave Lichen", prefabs = {"lichen"}},
             {channel = "poi_cave_banana", label = "Cave Bananas", prefabs = {"cave_banana_tree"}},
@@ -78,7 +78,7 @@ local CATALOG = {
             {channel = "poi_rabbithouse", label = "Bunnyman Village", prefabs = {"rabbithouse"}},
             {channel = "poi_tentacle_pillar", label = "Tentacle Pillars", prefabs = {"tentacle_pillar", "tentacle_pillar_atrium"}},
             {channel = "poi_cave_exit", label = "Cave Stairs", prefabs = {"cave_exit"}},
-            {channel = "poi_stalagmite", label = "Stalagmites", prefabs = {"stalagmite", "stalagmite_tall", "stalagmite_med", "stalagmite_low"}},
+            {channel = "poi_stalagmite", label = "Stalagmites", prefabs = {"stalagmite", "stalagmite_tall", "stalagmite_med", "stalagmite_low", "stalagmite_tall_med", "stalagmite_tall_low"}},
             {channel = "poi_mushtree", label = "Mushtrees", prefabs = {"mushtree_tall", "mushtree_medium", "mushtree_small", "mushtree_moon"}},
             {channel = "poi_archive_poi", label = "Ancient Archive", prefabs = {"archive_orchestrina_main", "archive_moon_statue", "archive_switch"}, icon = "archive_orchestrina_main.png", atlas = "minimap/minimap_data3.xml"},
             {channel = "poi_toadstool", label = "Toadstool Cap", prefabs = {"toadstool_cap"}},
@@ -148,7 +148,7 @@ local function heat_color(norm_p, max_alpha)
     local r = 0.92 + 0.08 * t
     local g = 0.72 - 0.34 * t
     local b = 0.16 - 0.08 * t
-    local a = clamp(max_alpha * (0.28 + 0.72 * t), 0.06, 0.85)
+    local a = clamp(max_alpha * (0.28 + 0.72 * t), 0.06, 0.45)
     return r, g, b, a
 end
 
@@ -190,13 +190,13 @@ local function extract_heatmap(net, channel, grid_w, grid_h, out_x, out_z, out_p
     local max_gy = floor((py_off + h - 1) / 8)
     local buf_in = net.buf_in
 
-    -- Pass 1: find max fog probability across valid in-bounds cells.
+    -- Pass 1: find max fog probability across valid unrevealed in-bounds cells (< 25% revealed).
     local max_p = 0.0
     for gy = min_gy, max_gy do
         local row_c = gy * gsz
         for gx = min_gx, max_gx do
             local cell0 = row_c + gx
-            if (buf_in[cell0 * in_ch + 1] or 0.0) < 0.99 then
+            if (buf_in[cell0 * in_ch + 1] or 0.0) < 0.25 then
                 local lg = logit_buf[cell0 * num_ch + ch_idx] or -20.0
                 if lg > 20.0 then lg = 20.0 elseif lg < -20.0 then lg = -20.0 end
                 local p = 1.0 / (1.0 + exp(-lg))
@@ -218,7 +218,7 @@ local function extract_heatmap(net, channel, grid_w, grid_h, out_x, out_z, out_p
         local wz = (ty_center - h * 0.5) * 4.0
         for gx = min_gx, max_gx do
             local cell0 = row_c + gx
-            if (buf_in[cell0 * in_ch + 1] or 0.0) < 0.99 then
+            if (buf_in[cell0 * in_ch + 1] or 0.0) < 0.25 then
                 local lg = logit_buf[cell0 * num_ch + ch_idx] or -20.0
                 if lg > 20.0 then lg = 20.0 elseif lg < -20.0 then lg = -20.0 end
                 local p = 1.0 / (1.0 + exp(-lg))
@@ -376,14 +376,14 @@ function M.new(G, hooks)
         return st.selected_target
     end
 
-    local function record_witnessed_from_survey(shard, terrain, structures, targets, watched_pois)
+    local function record_witnessed_from_survey(shard, terrain, structures, targets, watched_pois, mobs, threats)
         local sc = H.CATALOG[shard]
         if not sc then return end
         local t = now_time()
         local seen_prefab = {}
-        for _, list in env.ipairs({structures or {}, targets or {}, watched_pois or {}}) do
+        for _, list in env.ipairs({structures or {}, targets or {}, watched_pois or {}, mobs or {}, threats or {}}) do
             for _, item in env.ipairs(list) do
-                if item and item.prefab and not seen_prefab[item.prefab] then
+                if item and item.prefab and item.dead ~= true and not seen_prefab[item.prefab] then
                     seen_prefab[item.prefab] = item
                 end
             end
@@ -452,8 +452,8 @@ function M.new(G, hooks)
         local has_sel = st.latest_result and st.latest_result.shard == shard
             and st.latest_result.predictions and st.latest_result.predictions[sel] ~= nil
         if not force then
-            if has_sel and (rev - st.last_infer_tiles) < 12 then return false end
-            if (t - st.last_infer_at) < 6.0 then return false end
+            if has_sel and (rev - st.last_infer_tiles) < 8 then return false end
+            if (t - st.last_infer_at) < 4.0 then return false end
         else
             if has_sel and (rev - st.last_infer_tiles) < 4 and (t - st.last_infer_at) < 2.0 then
                 return false
@@ -495,24 +495,69 @@ function M.new(G, hooks)
         st.heat_result_seq = st.latest_result_seq
     end
 
-    local function best_guidance_point(shard, target)
+    local function best_guidance_point(shard, target, px, pz, player)
         if not target or st.witnessed[target] then return nil end
         local res = st.latest_result
         if not res or res.shard ~= shard or not res.predictions then return nil end
         local pred = res.predictions[target]
         if not pred then return nil end
-        if pred.ranked_frontiers and pred.ranked_frontiers[1] then
-            local fr = pred.ranked_frontiers[1]
-            return fr.x, fr.z, fr.target_peak_prob or pred.max_fog_prob or 0, "frontier"
+
+        local fr = pred.ranked_frontiers and pred.ranked_frontiers[1] or nil
+        if fr and not (fr.x and fr.z) then fr = nil end
+
+        local can_see_mm = player and player.CanSeePointOnMiniMap or nil
+        local function is_revealed_near(pt)
+            if not (px and pz and pt and pt.x and pt.z) then return false end
+            local dx, dz = pt.x - px, pt.z - pz
+            if (dx * dx + dz * dz) > 324.0 then return false end -- 18u radius
+            return can_see_mm ~= nil and player:CanSeePointOnMiniMap(pt.x, 0, pt.z) == true
         end
-        if pred.peaks and pred.peaks[1] then
-            local pk = pred.peaks[1]
-            return pk.x, pk.z, pk.probability or pred.max_fog_prob or 0, "peak"
+
+        -- Select best still-unrevealed target peak (prefer fr.target_peak_world, else scan pred.peaks).
+        local pk_x, pk_z, pk_prob = nil, nil, nil
+        local fr_pk = fr and fr.target_peak_world or nil
+        if fr_pk and fr_pk.x and fr_pk.z and not is_revealed_near(fr_pk) then
+            pk_x, pk_z = fr_pk.x, fr_pk.z
+            pk_prob = fr.target_peak_prob or pred.max_fog_prob or 0
+        end
+        if not pk_x and pred.peaks then
+            for i = 1, #pred.peaks do
+                local p = pred.peaks[i]
+                if p and p.x and p.z and not is_revealed_near(p) then
+                    pk_x, pk_z = p.x, p.z
+                    pk_prob = p.probability or pred.max_fog_prob or 0
+                    break
+                end
+            end
+        end
+
+        if pk_x and pk_z then
+            -- Route via intermediate frontier ONLY when far (> 28u) AND bearing diverges > 35 deg (ocean/chasm detour).
+            if fr and px and pz then
+                local fvx, fvz = fr.x - px, fr.z - pz
+                local d_fr_sq = fvx * fvx + fvz * fvz
+                if d_fr_sq > 784.0 then -- > 28u
+                    local pvx, pvz = pk_x - px, pk_z - pz
+                    local d_pk_sq = pvx * pvx + pvz * pvz
+                    if d_pk_sq > 1e-6 then
+                        local cos_ang = (fvx * pvx + fvz * pvz) / env.math.sqrt(d_fr_sq * d_pk_sq)
+                        if cos_ang < 0.819152 then -- cos(35 deg)
+                            return fr.x, fr.z, fr.target_peak_prob or pred.max_fog_prob or 0, "frontier"
+                        end
+                    end
+                end
+            end
+            return pk_x, pk_z, pk_prob, "peak"
+        end
+
+        if fr and not is_revealed_near(fr) then
+            return fr.x, fr.z, fr.target_peak_prob or pred.max_fog_prob or 0, "frontier"
         end
         return nil
     end
 
     local oracle = {}
+    oracle.best_guidance_point = best_guidance_point
 
     function oracle.sync_prefs()
         st.overlay_visible = pref_get("map_overlay_default", true) ~= false
@@ -558,8 +603,9 @@ function M.new(G, hooks)
         end
     end
 
-    function oracle.ingest_local_survey(world_id, shard, terrain, map_samples, frontiers, structures, targets, watched_pois, player)
+    function oracle.ingest_local_survey(world_id, shard, terrain, map_samples, frontiers, structures, targets, watched_pois, player, mobs, threats)
         if not shard or not H.CATALOG[shard] then return end
+        st.last_survey_at = now_time()
         if st.world_id ~= world_id then
             local had_world = (st.world_id ~= nil)
             st.world_id = world_id
@@ -570,7 +616,7 @@ function M.new(G, hooks)
                 st.latest_result_seq = st.latest_result_seq + 1
             end
         end
-        ensure_selected_target(shard)
+        local sel = ensure_selected_target(shard)
         if terrain and terrain.tile_center and env.type(terrain.tile_center.x) == "number" then
             local rx = terrain.tile_center.x >= 0
                 and env.math.floor(terrain.tile_center.x + 0.5)
@@ -583,9 +629,22 @@ function M.new(G, hooks)
             st.last_player = {x = px, z = pz}
         end
         st.last_frontiers = frontiers or {}
-        record_witnessed_from_survey(shard, terrain, structures, targets, watched_pois)
+        record_witnessed_from_survey(shard, terrain, structures, targets, watched_pois, mobs, threats)
         if not hooks.is_combat_active or not hooks.is_combat_active() then
-            maybe_start_inference(false)
+            local near_fr = false
+            local res = st.latest_result
+            if st.last_player and sel and res and res.shard == shard and res.predictions then
+                local pred = res.predictions[sel]
+                local fr = pred and pred.ranked_frontiers and pred.ranked_frontiers[1] or nil
+                if fr and fr.x and fr.z then
+                    local dx = fr.x - st.last_player.x
+                    local dz = fr.z - st.last_player.z
+                    if (dx * dx + dz * dz) <= 400.0 then -- within 20u of old frontier edge
+                        near_fr = true
+                    end
+                end
+            end
+            maybe_start_inference(near_fr)
         end
     end
 
@@ -748,7 +807,7 @@ function M.new(G, hooks)
             local holder = fr_root:AddChild(Widget("ConstantMindFrontier_" .. i))
             holder:SetClickable(false)
             local arrow = holder:AddChild(Image("images/ui.xml", "scroll_arrow.tex"))
-            arrow:SetScale(0.38, 0.38, 1)
+            arrow:SetScale(0.28, 0.28, 1)
             arrow:SetTint(0.96, 0.78, 0.24, 0.95)
             arrow:SetClickable(false)
             holder:Hide()
@@ -1038,15 +1097,22 @@ function M.new(G, hooks)
             local cell_rot = -env.math.deg(atan2_fn(vx_y, vx_x))
 
             ensure_heatmap_fresh(shard, sel)
-            local opacity = pref_get("map_heatmap_opacity", 0.45)
+            local opacity = H.clamp(pref_get("map_heatmap_opacity", 0.45) or 0.45, 0.10, 0.45)
             local inv_max = st.heat_max_p > 1e-4 and (1.0 / st.heat_max_p) or 1.0
             local hide_fog = st.witnessed[sel] ~= nil
             local n_heat = hide_fog and 0 or st.heat_count
+            local player = env.G.ThePlayer
+            local can_see_mm = player and player:IsValid() and player.CanSeePointOnMiniMap or nil
 
             for i = 1, H.HEAT_POOL_SIZE do
                 local cell = mstate.heat_pool[i]
                 if i <= n_heat then
-                    local um, vm = mm:WorldPosToMapPos(st.heat_x[i], st.heat_z[i], 0)
+                    local hxi, hzi = st.heat_x[i], st.heat_z[i]
+                    local revealed_now = can_see_mm ~= nil and player:CanSeePointOnMiniMap(hxi, 0, hzi) == true
+                    local um, vm = nil, nil
+                    if not revealed_now then
+                        um, vm = mm:WorldPosToMapPos(hxi, hzi, 0)
+                    end
                     if um and vm then
                         cell:SetPosition(um * half_w, vm * half_h, 0)
                         cell:SetSize(cw, ch)
@@ -1083,32 +1149,48 @@ function M.new(G, hooks)
                 end
             end
 
-            -- Top-3 ranked frontier chevrons.
+            -- Top-3 ranked frontier chevrons (enforcing >= 16u world spacing to prevent overlap).
             local frontiers = pred and pred.ranked_frontiers or nil
-            for i = 1, H.FRONTIER_POOL_SIZE do
-                local frw = mstate.frontier_pool[i]
-                local fr = frontiers and frontiers[i] or nil
-                if fr and fr.x and fr.z then
-                    local um, vm = mm:WorldPosToMapPos(fr.x, fr.z, 0)
-                    if um and vm then
-                        local fx, fy = um * half_w, vm * half_h
-                        frw.root:SetPosition(fx, fy, 0)
-                        local target_pt = fr.target_peak_world
-                        if target_pt and target_pt.x and target_pt.z then
-                            local tm, tn = mm:WorldPosToMapPos(target_pt.x, target_pt.z, 0)
-                            if tm and tn then
-                                local dx = tm * half_w - fx
-                                local dy = tn * half_h - fy
-                                frw.arrow:SetRotation(-env.math.deg(atan2_fn(dy, dx)))
+            local kept_x, kept_z, shown_fr = {}, {}, 0
+            if frontiers then
+                for k = 1, #frontiers do
+                    if shown_fr >= H.FRONTIER_POOL_SIZE then break end
+                    local fr = frontiers[k]
+                    if fr and fr.x and fr.z then
+                        local too_close = false
+                        for j = 1, shown_fr do
+                            local dxf = fr.x - kept_x[j]
+                            local dzf = fr.z - kept_z[j]
+                            if (dxf * dxf + dzf * dzf) < 256.0 then
+                                too_close = true
+                                break
                             end
                         end
-                        frw.root:Show()
-                    else
-                        frw.root:Hide()
+                        if not too_close then
+                            local um, vm = mm:WorldPosToMapPos(fr.x, fr.z, 0)
+                            if um and vm then
+                                shown_fr = shown_fr + 1
+                                kept_x[shown_fr], kept_z[shown_fr] = fr.x, fr.z
+                                local frw = mstate.frontier_pool[shown_fr]
+                                local fx, fy = um * half_w, vm * half_h
+                                frw.root:SetPosition(fx, fy, 0)
+                                local target_pt = fr.target_peak_world
+                                if target_pt and target_pt.x and target_pt.z then
+                                    local tm, tn = mm:WorldPosToMapPos(target_pt.x, target_pt.z, 0)
+                                    if tm and tn then
+                                        local dx = tm * half_w - fx
+                                        local dy = tn * half_h - fy
+                                        frw.arrow:SetRotation(-env.math.deg(atan2_fn(dy, dx)))
+                                    end
+                                end
+                                frw.root:Show()
+                            end
+                        end
                     end
-                else
-                    frw.root:Hide()
                 end
+            end
+            for i = shown_fr + 1, H.FRONTIER_POOL_SIZE do
+                mstate.frontier_pool[i].root:Hide()
             end
 
             mstate.last_seq = st.latest_result_seq
@@ -1144,7 +1226,7 @@ function M.new(G, hooks)
                 end
             end
             -- Allow sliced inference to finish even while MapScreen autopauses solo play!
-            if hooks.tick_map_slice then hooks.tick_map_slice(1.2) end
+            if hooks.tick_map_slice then hooks.tick_map_slice(2.0) end
             local mm = env.G.TheWorld and env.G.TheWorld.minimap and env.G.TheWorld.minimap.MiniMap
             local zoom = (self.minimap and self.minimap.GetZoom and self.minimap:GetZoom()) or 1
             local mx, my = 0, 0
@@ -1244,38 +1326,53 @@ function M.new(G, hooks)
         local shard = current_shard()
         local sel = shard and ensure_selected_target(shard) or nil
 
+        local px, pz = nil, nil
+        if player and player:IsValid() and player.Transform then
+            local _py
+            px, _py, pz = player.Transform:GetWorldPosition()
+        end
+
         -- 1. Update screen-edge frontier compass arrow.
         local cw = st.compass_widget
         if cw then
             local show_arrow = pref_get("map_compass_arrow", true) ~= false
-                and player and player:IsValid() and player.Transform
+                and px ~= nil and pz ~= nil
                 and not (hud.IsMapScreenOpen and hud:IsMapScreenOpen())
             local tx, tz = nil, nil
             if show_arrow and shard and sel then
-                tx, tz = best_guidance_point(shard, sel)
+                tx, tz = best_guidance_point(shard, sel, px, pz, player)
             end
             if show_arrow and tx and tz and sim and sim.GetScreenSize then
                 local scrn_w, scrn_h = sim:GetScreenSize()
                 scrn_w, scrn_h = scrn_w or 1280, scrn_h or 720
-                local px, _, pz = player.Transform:GetWorldPosition()
                 local dist = env.math.floor(env.math.sqrt((tx - px) ^ 2 + (tz - pz) ^ 2) + 0.5)
                 local entry = H.find_entry(shard, sel, env.ipairs)
                 local label = (entry and entry.label or sel) .. " " .. env.tostring(dist) .. "m"
                 cw.lbl:SetString(label)
 
+                local function place_compass(rx, ry)
+                    local cx = H.clamp(rx, 104, scrn_w - 104)
+                    local cy = H.clamp(ry, 56, scrn_h - 68)
+                    -- Clear top-left GiftItemToast / gift box icon region.
+                    if cx < 215 and cy > (scrn_h - 135) then
+                        cx = 215
+                    end
+                    cw.root:SetPosition(cx, cy, 0)
+                end
+
                 local sx, sy = nil, nil
                 if sim.GetScreenPos then
                     sx, sy = sim:GetScreenPos(tx, 0, tz)
                 end
-                local on_screen = sx and sy and sx >= 72 and sx <= (scrn_w - 72) and sy >= 64 and sy <= (scrn_h - 64)
+                local on_screen = sx and sy and sx >= 96 and sx <= (scrn_w - 96) and sy >= 64 and sy <= (scrn_h - 68)
                 if on_screen then
-                    cw.root:SetPosition(sx, sy + 28, 0)
-                    cw.arrow:SetRotation(90) -- point down onto visible frontier
+                    place_compass(sx, sy + 28)
+                    cw.arrow:SetRotation(90) -- point down onto visible target
                 elseif env.G.GetIndicatorLocationAndAngle then
                     -- GetIndicatorLocationAndAngle expects widget half-extents (w, h), NOT full screen size!
-                    local ix, iy, iang = env.G.GetIndicatorLocationAndAngle(player, tx, tz, 60, 16)
+                    local ix, iy, iang = env.G.GetIndicatorLocationAndAngle(player, tx, tz, 92, 44)
                     if ix and iy then
-                        cw.root:SetPosition(H.clamp(ix, 76, scrn_w - 76), H.clamp(iy, 42, scrn_h - 42), 0)
+                        place_compass(ix, iy)
                         cw.arrow:SetRotation((iang or 0) + 45)
                     end
                 elseif env.G.TheCamera and env.G.TheCamera.GetRightVec and env.G.TheCamera.GetDownVec then
@@ -1287,10 +1384,9 @@ function M.new(G, hooks)
                     local mag = env.math.sqrt(vx * vx + vy * vy)
                     if mag > 1e-4 then
                         local nx, ny = vx / mag, vy / mag
-                        cw.root:SetPosition(
-                            H.clamp(scrn_w * 0.5 + nx * (scrn_w * 0.42), 76, scrn_w - 76),
-                            H.clamp(scrn_h * 0.5 + ny * (scrn_h * 0.40), 42, scrn_h - 42),
-                            0
+                        place_compass(
+                            scrn_w * 0.5 + nx * (scrn_w * 0.42),
+                            scrn_h * 0.5 + ny * (scrn_h * 0.40)
                         )
                         local atan2_fn = env.math.atan2 or env.math.atan
                         cw.arrow:SetRotation(-env.math.deg(atan2_fn(ny, nx)))
@@ -1348,9 +1444,9 @@ function M.new(G, hooks)
                     st.corner_minimap_was_open = false
                 end
                 cmm.root:Show()
-                -- Show frontier dot on corner minimap when available.
+                -- Show guidance dot on corner minimap when available.
                 local tx, tz = nil, nil
-                if shard and sel then tx, tz = best_guidance_point(shard, sel) end
+                if shard and sel then tx, tz = best_guidance_point(shard, sel, px, pz, player) end
                 if tx and tz and mm.WorldPosToMapPos then
                     local um, vm = mm:WorldPosToMapPos(tx, tz, 0)
                     if um and vm then

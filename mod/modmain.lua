@@ -1350,10 +1350,13 @@ local function observe()
         state.recipe_page = ok and page or {id = catalog.query.id, error = tostring(page)}
     end
     state.lights = stationary_lights()
-    local scorch_marks = {}
+    local scorch_marks, visible_pois = {}, {}
     for _, entity in ipairs(G.TheSim:FindEntities(x, 0, z, 35)) do
         if visible(entity) then
             local tx, _, tz = entity.Transform:GetWorldPosition()
+            if entity ~= player and entity.prefab and not entity:HasTag("INLIMBO") and not entity:HasTag("isdead") then
+                visible_pois[#visible_pois + 1] = {prefab = entity.prefab, x = tx, z = tz}
+            end
             local record = {target_id = tostring(entity.GUID), prefab = entity.prefab, x = tx, z = tz, distance = math.sqrt((tx - x)^2 + (tz - z)^2)}
             local clearance = obstacle_clearance(player, entity)
             if clearance then
@@ -1548,8 +1551,13 @@ local function observe()
         state.map_samples, state.fog_frontiers, state.map_corridors = survey_map(player, map, x, z, state.world and state.world.id)
         if state.lifecycle == "in_game" and map_unet.observe then
             pcall(map_unet.observe, state.world and state.world.id, state.world and state.world.shard,
-                state.terrain, state.map_samples, state.structures, state.targets, state.watched_pois, player)
+                state.terrain, state.map_samples, visible_pois, state.targets, state.watched_pois, player)
             if map_unet.status then state.map_unet = map_unet.status() end
+        end
+        if state.lifecycle == "in_game" and cm.oracle and cm.oracle.ingest_local_survey then
+            pcall(cm.oracle.ingest_local_survey, state.world and state.world.id, state.world and state.world.shard,
+                state.terrain, state.map_samples, state.fog_frontiers, visible_pois, state.targets, state.watched_pois, player,
+                state.mobs, state.threats)
         end
         for _, records in ipairs({state.targets, state.threats}) do
             for _, target in ipairs(records) do
@@ -6171,7 +6179,7 @@ do
                 env = mod_env,
                 load_shard = mu_load_shard,
                 modimport = modimport,
-                budget_ms = 1.2,
+                budget_ms = 2.0,
             })
             if not ok_c or type(cli) ~= "table" or type(cli.request) ~= "function" then
                 map_unet.error = "map_unet_client.new failed: " .. tostring(cli)
@@ -6217,7 +6225,7 @@ do
         end
         function map_unet.tick(budget_ms)
             if not map_unet.active_id or not map_unet.client then return nil end
-            local res = map_unet.client.tick(budget_ms or 1.2)
+            local res = map_unet.client.tick(budget_ms or 2.0)
             if res ~= nil then
                 map_unet.completed_result = res
                 if not res.error then
@@ -10015,7 +10023,7 @@ do
             if G.TheSim and G.TheSim.FindEntities then
                 for _, ent in ipairs(G.TheSim:FindEntities(x, 0, z, 36) or {}) do
                     if ent and ent ~= player and ent:IsValid() and ent.Transform and ent.prefab
-                        and not ent:HasTag("INLIMBO") and visible(ent) then
+                        and not ent:HasTag("INLIMBO") and not ent:HasTag("isdead") and visible(ent) then
                         local ex, _, ez = ent.Transform:GetWorldPosition()
                         pois[#pois + 1] = {prefab = ent.prefab, x = ex, z = ez}
                     end
@@ -10199,7 +10207,7 @@ do
                 map_unet_accept = function(req) if map_unet.accept_query then map_unet.accept_query(req) end end,
                 get_active_net = function() return map_unet.active_net end,
                 tick_map_slice = function(budget_ms)
-                    if map_unet.active_id ~= nil and map_unet.tick then pcall(map_unet.tick, budget_ms or 1.2) end
+                    if map_unet.active_id ~= nil and map_unet.tick then pcall(map_unet.tick, budget_ms or 2.0) end
                 end,
                 run_local_survey = cm_local_survey,
             })
@@ -10265,7 +10273,7 @@ do
 
         function cm.watchdog_tick()
             if not cm.initialized then return end
-            if not MCP_BRIDGE_INCLUDED and cm.oracle and cm.oracle.tick_standalone_survey then
+            if cm.oracle and cm.oracle.tick_standalone_survey then
                 pcall(cm.oracle.tick_standalone_survey)
             end
             local player = G.ThePlayer
@@ -10323,7 +10331,7 @@ AddGamePostInit(function()
                 local map_screen_open = cur_scr ~= nil and cur_scr.name == "MapScreen"
                 local paused_ui = (combat and combat.paused) or (combat_api and combat_api.paused and combat_api.paused())
                 if not combat_rl.active and not rl_policy.active and (map_screen_open or not paused_ui) and map_unet.tick then
-                    pcall(map_unet.tick, 1.2)
+                    pcall(map_unet.tick, 2.0)
                 end
             end
         end
