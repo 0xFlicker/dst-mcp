@@ -1,9 +1,9 @@
 {
-  "mode": "combat_lua_retired_v0_23_0",
+  "mode": "adapter_0_24_2_ag_rev14_and_human_demos_ready",
   "loop": "general_combat_rl_sim_to_real",
   "platform": "Windows Steam 768999",
-  "adapter": "0.23.0",
-  "target": "general 40-species DST RL combat policy (combat_v2, 15 Hz native-Lua int8 RK self_attn_gru) replacing legacy combat.lua + pure-Lua MapUNet-64 + pure-Lua 15 Hz Proper-Kit Ancient Guardian",
+  "adapter": "0.24.2",
+  "target": "42-species pure-Lua 15 Hz combat (r5_v4b) + AG rev 14 Dense HardGRU-256 + MobileUNet-64 Map Oracle + Constant Mind standalone Workshop bundle + r6 human-anchored combat upgrade",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
   "locked_test": [],
@@ -53,7 +53,15 @@
     "0.23.0_control": "42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425",
     "0.23.0_combat_lua_runtime": "d2f0d37d898ff4efc495c0d026442d26480b19fab7512d5ab8503c9e953fc6bb",
     "0.23.0_combat_lua_weights": "83660cf3dea2ababbe71be281fa9ddba79f8690e330d2db1646655b1653dcdc0",
-    "0.23.0_combat": null
+    "0.23.0_combat": null,
+    "0.24.2_modmain": "8279e5aa44b49456d82e49b9a9050ea1a8a5ece8121d5a8f748602d433783b57",
+    "0.24.2_modinfo": "3d535e1d2b411f7ea28eb1a600d5212895294d41b98fc42ff8f4a8f3b3a4a4d5",
+    "0.24.2_control": "42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425",
+    "0.24.2_combat_lua_runtime": "7b7e36296b8882862b8b09ecfaa45960d339e117f23d418ffdf145e2ba556b65",
+    "0.24.2_combat_lua_weights": "1f1f37b69c647340ff0c998cceeae368610691f7422d4f268c90b4c30394877a",
+    "0.24.2_ag_lua_runtime": "a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c",
+    "0.24.2_ag_lua_weights": "315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6",
+    "0.24.2_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -532,16 +540,50 @@
     "tests": {
       "rust_combat_release": "24/24 Truth Gate passed",
       "python_combat_train_and_lua_student": "37/37 passed",
-      "node_and_lua": "705/707 passed (0 failed, 2 expected Darwin symlink skips)",
+      "node_and_lua": "718/720 passed (0 failed, 2 expected Darwin symlink skips)",
       "python_map_model_and_mobile_unet": "17/17 passed",
-      "rust_ag_rev13_release": "27/27 Truth Gate passed",
-      "python_ag_sim_train": "48/48 passed"
+      "rust_ag_rev14_release": "28/28 Truth Gate passed",
+      "python_ag_sim_train": "51/51 passed"
     },
     "next_steps": [
-      "Post-cutover combat_v2 r5 expansion: underground Depth Worm mass=1000 body-blocking, 2-hit Tallbird kiting, Frankenpig/Werepig shoulder sidestep, Volt Goats + nighttime (species_emb warm-start 40->42), plus beefalo_pair synced dual-baiting & bishop +-z standoff",
-      "Wire pure-Lua MobileUNet-64 (.local/map_model/{surface,caves}_mobile_unet.lua) into client mod for standalone Workshop map prediction",
-      "Wire pure-Lua 15 Hz AG policy (.local/train/ag_lua_15hz/ag_lua_weights.lua) into mod/modmain.lua (ag_backend='lua') for live proper-kit Ancient Guardian runs"
+      "Live Windows Steam Ruins/AG verification of Adapter 0.24.2 (AG rev 14 Dense HardGRU-256, Lag Compensation OFF)",
+      "General Combat r6 (SIM_SEMANTICS_REV = 13): secs_since_last_attack + is_insulated (eyebrellahat/raincoat) + full-armor negative-craft + Glass-Cannon 0-Hit Duelist Teacher + 10-15% human demo auxiliary KL/CE anchor",
+      "Post-v1 Roadmap: Character-Agnostic + Skill-Tree-aware Universal Base"
     ]
+  },
+  "combat_v2_r5_v4b": {
+    "adapter": "0.24.1",
+    "commit": "74efc6c",
+    "sim_semantics_rev": 12,
+    "num_species": 42,
+    "obs_schema_hash": "0x7630ce8f70c097ca",
+    "engine_fingerprint": "0x6763d811e259bbfe",
+    "weights_sha256": "9af9e2099a813625aabf0647ba21d8cd136d79f0ca5b44cb4362a0ff1d61c26b",
+    "params": 271167,
+    "locked_test_all81": 0.7633,
+    "locked_test_core78": 0.7968,
+    "live_guards": ["live_craft_guard", "live_glowberry_guard"]
+  },
+  "workshop_bundle": {
+    "name": "Constant Mind — Neural Map & Combat",
+    "adapter": "0.24.2",
+    "files": 17,
+    "raw_kb": 2825.3,
+    "zipped_kb": 1529.0,
+    "stripped_mcp_blocks": 21,
+    "has_compiled_ktex_icon": true,
+    "audit_status": "PASS (0 QueryServer, 0 127.0.0.1, 0 MCP ports, 0 Hz/AG jargon)"
+  },
+  "human_demo_dataset": {
+    "dir": ".local/human-demos",
+    "git_ignored": true,
+    "kept_demos": 20,
+    "total_runs_logged": 36,
+    "pass1_axe_kept": 10,
+    "pass2_hambat_kept": 10,
+    "pass2_zero_hit_scenarios": 6,
+    "total_kept_frames_15hz": 19988,
+    "highlights": ["0-hit worm_wave (91.1s, Ham Bat)", "0-hit hound_wave (37.7s, Ham Bat)", "72-89 deg Werepig/Frankenpig shoulder-sidestep", "synced beefalo_pair & worm_wave focus-fire"]
   },
   "mapunet_pure_lua": {
     "commit": "3db75cb",
@@ -575,15 +617,35 @@
     "proper_kit_val_100": { "win_rate": 0.60, "spiders_on_win": 0.70, "spiders_off_win": 0.50, "kill_rate": 0.64, "p2_rate": 1.0, "mean_dmg": 9115, "charlie_hits": 0.0 },
     "proper_kit_locked_test_200": { "win_rate": 0.50, "spiders_on_win": 0.46, "spiders_off_win": 0.54, "kill_rate": 0.53, "p2_rate": 0.99, "mean_dmg": 8900, "charlie_hits": 0.01 }
   },
-  "colab_compute_units_remaining": 2475.36,
+  "ag_rev14_pure_lua": {
+    "adapter": "0.24.2",
+    "commit": "167396b",
+    "sim_commit": "536683f",
+    "sim_semantics_rev": 14,
+    "obs_schema_hash": "0x14506574103c945d",
+    "engine_fingerprint": "0xc3d98e4764b013f8",
+    "architecture": "AGLuaStudent Dense HardGRU-256 (e160_h256_r0, fake_int8=True, 15 Hz)",
+    "params": 387939,
+    "raw_kb": 561.4,
+    "zip_kb": 401.6,
+    "weights_sha256": "825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a",
+    "dst_5_1_4_step_p50_ms": "4.27-4.94",
+    "gc_kb_per_step": 0.0,
+    "dst_5_1_4_parity": "100/100",
+    "pillar_stun_punish_dmg_share": "91.5%-97.1%",
+    "diverse_kit_val_100": { "win_rate": 0.75, "spiders_on_win": 0.70, "spiders_off_win": 0.80, "kill_rate": 0.81, "p2_rate": 0.99, "mean_dmg": 9572, "ag_hits": 2.95, "charlie_hits": 0.03, "thulecite_full_val_win": 0.96 },
+    "diverse_kit_locked_test_200": { "win_rate": 0.70, "spiders_on_win": 0.69, "spiders_off_win": 0.71, "kill_rate": 0.75, "p2_rate": 0.995, "mean_dmg": 9364, "ag_hits": 2.83, "charlie_hits": 0.01 },
+    "live_ruins_ag_verification": "PENDING"
+  },
+  "colab_compute_units_remaining": 2468.89,
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "COMBAT_LUA_RETIRED_ADAPTER_0_23_0",
-    "sim_truth_gate": "PASS (24/24 combat rev 11 + 15 Hz; 27/27 AG rev 13)",
-    "zero_takeover": "PASS (0.00% across 1,511-ep Val & 1,511-ep Locked Test)",
-    "legal_actions": "PASS (100.00% action_ok on combat_v2)",
-    "locked_test_generalization": "PASS (combat_v2 75.98% [-0.53pp]; AG proper-kit 50.0% / 53% kill)",
-    "live_steam_parity": "PASS (Adapter 0.23.0, combat.lua deleted, 63/63 pure-Lua 15 Hz live fights with 0 deaths, 3/3 post-cutover wins, 0 errors)"
+    "verdict": "ADAPTER_0_24_2_AG_REV14_PROMOTED_LIVE_AG_PENDING",
+    "sim_truth_gate": "PASS (combat rev 12 + AG rev 14 28/28 Rust + 51/51 Python/VM)",
+    "zero_takeover": "PASS (0.00% across combat_v2 & AG rev 14 Locked Tests)",
+    "legal_actions": "PASS (100.00% combat_v2; 96.3% AG rev 14)",
+    "locked_test_generalization": "PASS (r5_v4b ALL81=76.33% / CORE78=79.68%; AG rev 14 70.0% Win / 75.0% Kill / 71.0% Lag Comp OFF)",
+    "live_steam_parity": "Installed Adapter 0.24.2 (Steam mods/dst_mcp); 20/20 human combat demos captured; live in-game Ruins/AG verification of 0.24.2 PENDING"
   }
 }

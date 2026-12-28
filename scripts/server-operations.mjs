@@ -831,9 +831,11 @@ for i, position in ipairs(positions) do
     house.components.spawner:TakeOwnership(mob)
     house.components.spawner:GoHome(mob)
     assert(mob.franken and house.franken and house.components.spawner:IsOccupied(), "Expected an occupied Frankenswine house")
-    local hammer, spear = SpawnPrefab("hammer"), SpawnPrefab("spear")
-    assert(hammer and spear, "Ordinary house trial tools unavailable")
-    p.components.inventory:GiveItem(spear)
+    local hammer = assert(SpawnPrefab("hammer"), "Ordinary house trial hammer unavailable")
+    if not q.weapon then
+      local spear = assert(SpawnPrefab("spear"), "Ordinary house trial weapon unavailable")
+      p.components.inventory:GiveItem(spear)
+    end
     p.components.inventory:GiveItem(hammer)
     p.components.inventory:Equip(hammer)
     local evidence = {event_active = IsSpecialEventActive(SPECIAL_EVENTS.HALLOWED_NIGHTS), form = "frankenpig", hammer_hits = 0, house_loot = {}, resident_loot = {}}

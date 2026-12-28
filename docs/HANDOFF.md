@@ -1,5 +1,60 @@
 # Fresh-context handoff: DST MCP
 
+## Adapter `0.24.2` (`167396b`): AG `rev 14` Dense `HardGRU-256` + Adapter `0.24.1` (`r5_v4b` 42-Species Combat & `Constant Mind` Workshop Bundle) + `20/20` Human Demo Dataset (December 27, 2026)
+
+**Promoted two pure-Lua 5.1.4 `int8 RK` neural upgrades — General Combat `r5_v4b` (`rev 12`, 42 species incl. Volt Goats + `live_craft_guard` + `live_glowberry_guard`, Adapter `0.24.1`) and Ancient Guardian Specialist `rev 14` Dense `HardGRU-256` (`70.0%` Win / `75.0%` Kill / `71.0%` Lag Comp OFF on One-Shot Locked Test `n=200`, `+30 pp` over legacy `r48`, Adapter `0.24.2`) — compiled the standalone zero-HTTP `Constant Mind` Steam Workshop bundle (`1,529.0 KB` zipped with native KTEX `modicon.tex`), and completed the `20/20` kept Human Combat Demo Dataset (`19,988` native `15 Hz` frames [`13,099` Axe + `6,889` Ham Bat] across 10 Axe + 10 Ham Bat scenarios, `6/10` zero-hit on Ham Bat) to guide `r6` (`SIM_SEMANTICS_REV = 13`). Live in-game Ruins/AG verification of Adapter `0.24.2` is pending.**
+
+### Exact Verified State (`main`, local-only ahead of `origin/main` — NOT Pushed)
+
+- **Key Commits (`91c6b52..HEAD`):**
+  - `2c0a306` / `741b2ac` / `c5f3aa9` / `0a18515`: **`Constant Mind` Workshop UI, Native KTEX Icon & Live Guards** — `ui_map_oracle.lua` (direct unrevealed-peak guidance, unique-vs-multi-spawn POI auto-clear, `0.45` heatmap cap, Gift-icon compass clearance), `scripts/build-modicon.mjs` pure-Node KTEX v1 (`0xFFFD2240`, 9 mips, bottom-up RGBA `mod/modicon.tex` + `mod/modicon.xml`), and `live_glowberry_guard` (`detect_player_glow_rem`, 2.0s cooldown + daylight/`>22s`/hands-free-in-light hard guard on both `combat_rl` & `rl_policy`).
+  - `74efc6c`: **Adapter `0.24.1`** — promoted `r5_v4b` (`SIM_SEMANTICS_REV = 12`, `NUM_SPECIES = 42` adding normal/charged `lightninggoat`, `obs = 0x7630ce8f70c097ca`, `fp = 0x6763d811e259bbfe`, `weights_sha256 = 9af9e2099a813625aabf0647ba21d8cd136d79f0ca5b44cb4362a0ff1d61c26b`, `271,167` params; **Locked Test `ALL81 = 76.33%` / `CORE78 = 79.68%`**), added `live_craft_guard` + expanded mid/endgame weapons & armors (`#471`), and synced fresh-world AG parity + Greater Glowberries (`wormlight`).
+  - `536683f` / `840e8a6`: **AG `rev 14` (`WalledGarden` + Diverse Ruins-Rush Loadouts + Greater `wormlight` `240s` + `perogies` parity + Dense `HardGRU-256` `e160_h256_r0` 2-pass Lua compiler)** (`obs = 0x14506574103c945d`, `fp = 0xc3d98e4764b013f8`, `28/28` Rust PASS, `51/51` Python/VM PASS).
+  - `cdd35fb` / `933e51f`: **Interactive Mob Trial Harness (`scripts/interactive-trial.mjs`) + `rev 12` Fixtures + `combat_v2` Passive Demo Recorder (`dst_demo_record` `schema="combat"`)** — added `werepig` (`SetWere(300)`), `tallbird_night`, `lightninggoat`, `lightninggoat_night`, `lightninggoat_charged_night` (`eyebrellahat` + `armorwood` + `lantern` + `torch` vs `mob:setcharged(true)`), `worm_wave` light kit, instant in-place `trial_interactive_reset`, and `frankenpig_house` explicit `--weapon` cleanup.
+  - `167396b`: **Adapter `0.24.2`** — promoted AG `rev 14` Dense `HardGRU-256` (`ag_lua_runtime.lua` + `ag_lua_weights.lua`, `387,939` params, `weights_sha256 = 825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a`) + `perogies` parity in `mod/modmain.lua`. Installed into Steam `mods/dst_mcp`; **live in-game Ruins/AG verification of `0.24.2` is pending.**
+- **Installed Adapter `0.24.2` SHA-256 Locks (Repo == Installed Steam `mods/dst_mcp`, Lag Compensation OFF):**
+  - `mod/modmain.lua`: `8279e5aa44b49456d82e49b9a9050ea1a8a5ece8121d5a8f748602d433783b57`
+  - `mod/modinfo.lua`: `3d535e1d2b411f7ea28eb1a600d5212895294d41b98fc42ff8f4a8f3b3a4a4d5`
+  - `mod/scripts/dst_mcp/control.lua`: `42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425`
+  - `mod/scripts/dst_mcp/combat_lua_runtime.lua`: `7b7e36296b8882862b8b09ecfaa45960d339e117f23d418ffdf145e2ba556b65`
+  - `mod/scripts/dst_mcp/combat_lua_weights.lua`: `1f1f37b69c647340ff0c998cceeae368610691f7422d4f268c90b4c30394877a` (`weights_sha256 = 9af9e2099a813625aabf0647ba21d8cd136d79f0ca5b44cb4362a0ff1d61c26b`)
+  - `mod/scripts/dst_mcp/ag_lua_runtime.lua`: `a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c`
+  - `mod/scripts/dst_mcp/ag_lua_weights.lua`: `315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6` (`weights_sha256 = 825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a`)
+  - `mod/scripts/dst_mcp/map_unet_client.lua`: `ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b`
+- **Standalone Steam Workshop Bundle (`node scripts/build-workshop.mjs`, `.local/workshop/constant_mind/`):**
+  - **PASS:** `17` files, `2,825.3 KB` raw / **`1,529.0 KB` zipped**, `21` MCP blocks stripped, `hasCompiledIcon = true` (KTEX `modicon.tex`), `0 QueryServer / 0 127.0.0.1 / 0 MCP ports / 0 Hz/AG jargon`.
+- **Automated Verification:**
+  - Node + installed-game Lua (`npm test`): **718 PASS / 0 FAIL / 2 SKIP** (expected Darwin symlink skips).
+  - Colab Compute Units remaining: **`2,468.89` CUs** (`0` active assignments, `6.47` CUs spent on AG `rev 14` campaign).
+
+### AG `rev 14` Dense `HardGRU-256` (`e160_h256_r0`, `fake_int8=True`, Adapter `0.24.2`) — Simulator & Lua 5.1.4 VM Proof
+
+*All win rates below are `rev 14` simulator evaluations (`RuinsRush 15 Hz @ 75±25 ms`, `diverse_loadouts=True`, `det=True`, `takeover=0.00%`); **live in-game Ruins/AG verification of Adapter `0.24.2` is pending**.*
+
+- **One-Shot Locked `test` (`n=200`, `.local/train/ag_rev14/out/locked_test_n200.json`, `obs=0x14506574103c945d`, `fp=0xc3d98e4764b013f8`):**
+  - **Overall:** **`70.0%` Win (`69.0%` Sp=ON / `71.0%` Sp=OFF Lag Comp OFF)**, **`75.0%` AG Kill (`76%` ON / `74%` OFF)**, **`99.5%` P2**, **`9,364/10,000` Mean Dmg**, `col_stuns = 23.2/43.9 (52.9%)`, `ag_hits = 2.83`, `spider = 0.35`, **`charlie = 0.01`**, `0.0%` TO, `375.3s`, `17/18` active verbs (`+30.0 pp` over legacy `r48` `40.0%`!).
+  - **Stratified Val Presets (`n=50` each):** `ThuleciteFull` **`96.0%` Win / `98.0%` Kill (`1.74` AGh)**, `DarkSword` **`82.0%` Win / `88.0%` Kill**, `GlassCutter` **`78.0%` Win / `90.0%` Kill**, `FreshHambat` `56.0%` Win / `62.0%` Kill, `StaleHambat` `12.0%` Win (`7,773` Dmg).
+  - **Behavior-Checker Forensics (`GO`):** **`91.5%–97.1%`** of all boss damage occurs inside real pillar/leap stun punish windows (zero stun-farming).
+  - **Live DST Build `768999` Lua 5.1.4 VM (`modimport` + real Klei `strict.lua`):** **`100/100` exact argmax parity (`0` mismatches)**, **`GC = 0.000000 KB/step`**, `nups: policy_step=4 / eng_step=7`, `load = 745 ms`, `med = 4.27–4.94 ms`, `raw = 561.4 KB` / **`zip = 401.6 KB`**.
+
+### Human Combat Demo Dataset (`.local/human-demos/`, Strictly Ignored in `.local/`)
+
+- **Captured live on Windows Steam Build `768999` (Lag Comp OFF, clean `86u` `.local/combat-trials/rl-ab-02` arena) via `scripts/interactive-trial.mjs` + `dst_demo_record` (`schema="combat"`):**
+  - **`20/20` kept demos** across Pass 1 (`10` Axe, `13,099` frames) + Pass 2 (`10` Ham Bat, `6,889` frames) = **`19,988` native `15 Hz` frames** (`19,811` clean combat frames after trimming `177` pre-spawn hammer frames; `36` total runs logged in `.local/human-demos/trial_log.jsonl`, `0` seq gaps, `0` NaNs, `100.0%` exact 16-compass `DirectWalking` projection).
+  - Scenarios: `werepig`, `frankenpig_house`, `tallbird`, `tallbird_night`, `lightninggoat_charged_night` (`eyebrellahat` + `lantern` + `torch`), `beefalo_pair`, `worm_wave` (`3×`), `hound_wave` (`4×`), `spider_warrior`, `clockwork_pair`.
+  - **Pass 2 (Ham Bat) highlights:** **`6/10` zero-hit wins**, including **`0`-hit `worm_wave` (`91.1s`)** and **`0`-hit `hound_wave` (`37.7s`)**, alongside Pass 1 Axe fingerprints (`72–89°` Werepig/Frankenpig shoulder-sidestep, active `beefalo_pair` & `worm_wave` attack-cycle synchronization to `|dt| <= 0.14–0.27s` with `5–6` focus-fire hits/window, `tallbird_night` tossed-torch edge-dipping `<1s` inside Charlie's 5s grace, and Bishop-first focus-fire).
+
+### `r6` (`SIM_SEMANTICS_REV = 13`) Backlog & Post-v1 Roadmap
+
+1. **Live Ruins/AG Verification of Adapter `0.24.2` (`167396b`):** Verify AG `rev 14` Dense `HardGRU-256` live on Windows Steam DST (`Lag Compensation OFF`) across real Ruins-rush loadouts.
+2. **General Combat `r6` (`SIM_SEMANTICS_REV = 13`):**
+   - Add `secs_since_last_attack` & `is_insulated` (`eyebrellahat`/`raincoat`) to `combat_v2` obs + Worm post-chomp recovery tail / hitbox calibration from the 20 human demos.
+   - Add full-armor negative-craft shaping/masking in sim (complementing `0.24.1`'s `live_craft_guard`).
+   - Train **Glass-Cannon 0-Hit Duelist Teacher** + **10–15% human demo auxiliary KL/CE anchor** (targeting Werepig/Frankenpig `72–89°` shoulder-sidestep, Beefalo/Worm attack synchronization, tossed-torch edge-dipping, and strict focus-fire).
+3. **Post-v1 Roadmap:** Character-Agnostic + Skill-Tree-aware Universal Base (generalizing beyond Wilson's baseline stats/skills across DST survivors).
+
+---
+
 ## Adapter `0.23.0` (`91c6b52`): Legacy `combat.lua` Permanently Retired + Pure-Lua 5.1.4 `15 Hz` Combat, `MobileUNet-64` MapUNet (`3db75cb`) & Proper-Kit Ancient Guardian (`28c56ee`) Complete (December 27, 2026)
 
 **Completed all three native-Lua 5.1.4 `int8 RK` neural tracks and permanently retired legacy `mod/scripts/dst_mcp/combat.lua` (`6,074` lines deleted; `-13,652` total legacy lines removed in `91c6b52`) with `combat_backend = "lua"` (`15 Hz`, `0 ms` HTTP IPC, `0.000000 KB/step` GC, Lag Compensation OFF) verified end-to-end across `63 / 63` real Windows Steam DST Build `768999` live fights (`0` deaths, `0` mod/Lua errors, including `3 / 3` post-cutover live wins with `combat.lua` deleted from both repo and Steam `mods/dst_mcp`).**

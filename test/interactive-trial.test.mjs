@@ -64,6 +64,14 @@ test('trial_interactive_reset and trial_spawn execute rev 12 fixtures cleanly in
     id: 'sp-were', op: 'trial_spawn', run_id: 'rl-ab-02', round_id: 'rd-were',
     scenario: 'werepig', distance: 12, bearing: 0, weapon: 'axe', armor: 'armorwood',
   }, { trial: true });
+  const frankLegacySrc = operationLua({
+    id: 'sp-fr-leg', op: 'trial_spawn', run_id: 'rl-ab-02', round_id: 'rd-fr-leg',
+    scenario: 'frankenpig_house', distance: 12, bearing: 0,
+  }, { trial: true });
+  const frankHambatSrc = operationLua({
+    id: 'sp-fr-ham', op: 'trial_spawn', run_id: 'rl-ab-02', round_id: 'rd-fr-ham',
+    scenario: 'frankenpig_house', distance: 12, bearing: 0, weapon: 'hambat', armor: 'armorwood',
+  }, { trial: true });
 
   const harness = `
 local packets = {}
@@ -127,18 +135,29 @@ local function make_mob(prefab)
       health = {IsDead = function() return false end},
       combat = {SetTarget = function() end},
       childspawner = {StopSpawning = function() end, TakeOwnership = function() end, SetMaxChildren = function() end},
+      spawner = {
+        occupied = false,
+        TakeOwnership = function(self) self.owned = true end,
+        GoHome = function(self) self.occupied = true end,
+        IsOccupied = function(self) return self.occupied end,
+      },
       pickable = {Regen = function() end},
       werebeast = {SetWere = function(_, dur) m.were_time = dur or -1 end},
     },
+    MakeFrankenPig = function(self) self.franken = true end,
     setcharged = function(self, instant) self.charged = true; self.charged_instant = instant end,
   }
+  if prefab == "pighouse" then m.franken = true end
   world_ents[#world_ents + 1] = m
   return m
 end
 
+SPECIAL_EVENTS = {HALLOWED_NIGHTS = "hallowed_nights"}
+function IsSpecialEventActive() return false end
+
 function SpawnPrefab(prefab)
   spawned_log[#spawned_log + 1] = prefab
-  if prefab == "lightninggoat" or prefab == "tallbird" or prefab == "tallbirdnest" or prefab == "pigman" then
+  if prefab == "lightninggoat" or prefab == "tallbird" or prefab == "tallbirdnest" or prefab == "pigman" or prefab == "pighouse" then
     return make_mob(prefab)
   end
   return make_item(prefab)
@@ -165,7 +184,7 @@ player = {
     hunger = {SetPercent = function(_, p) player.hun = 150 * p end},
     sanity = {SetPercent = function(_, p) player.san = 200 * p end},
     temperature = {SetTemperature = function(_, t) player.temp = t end},
-    moisture = {SetMoisturePercent = function(_, m) player.moist = m end},
+    moisture = {SetPercent = function(_, m) player.moist = m end},
     freezable = {Unfreeze = function() end},
     burnable = {IsBurning = function() return false end, Extinguish = function() end},
     combat = {SetTarget = function() end, DropTarget = function() end},
@@ -182,6 +201,8 @@ player = {
         local slot = (it.prefab == "armorwood") and "body"
           or ((it.prefab == "footballhat" or it.prefab == "eyebrellahat") and "head")
           or "hands"
+        for k, v in pairs(itemslots) do if v == it then itemslots[k] = nil; break end end
+        if equipped[slot] then itemslots[#itemslots + 1] = equipped[slot] end
         equipped[slot] = it
       end,
     },
@@ -259,17 +280,44 @@ assert(has_torch and has_lantern, "tallbird_night must supply torch and lantern"
 -- 5. Reset + spawn werepig -> SetWere(300)!
 CURRENT_Q = {id = "rst-3", op = "trial_interactive_reset", run_id = "rl-ab-02", x = 120, z = 85, weapon = "axe", armor = "armorwood"}
 run_op(RESET_SRC:gsub("rst%-live", "rst-3"))
+assert(player.moist == 0, "reset must clear moisture via SetPercent(0)")
 world_ents = {}
 CURRENT_Q = {id = "sp-were", op = "trial_spawn", run_id = "rl-ab-02", round_id = "rd-were",
   scenario = "werepig", distance = 12, bearing = 0, weapon = "axe", armor = "armorwood", prefabs = {"pigman"}}
 run_op(WERE_SRC)
 assert(world_ents[1] and world_ents[1].were_time == 300, "werepig must call SetWere(300)")
+
+-- 6. frankenpig_house with explicit weapon="hambat" skips hardcoded extra spear; legacy (weapon=nil) keeps spear!
+CURRENT_Q = {id = "rst-4", op = "trial_interactive_reset", run_id = "rl-ab-02", x = 120, z = 85, weapon = "hambat", armor = "armorwood"}
+run_op(RESET_SRC:gsub("rst%-live", "rst-4"))
+world_ents = {}
+CURRENT_Q = {id = "sp-fr-ham", op = "trial_spawn", run_id = "rl-ab-02", round_id = "rd-fr-ham",
+  scenario = "frankenpig_house", distance = 12, bearing = 0, weapon = "hambat", armor = "armorwood", prefabs = {"pigman"}}
+run_op(FRANK_HAMBAT_SRC)
+assert(equipped.hands and equipped.hands.prefab == "hammer", "frankenpig_house must equip hammer")
+local inv_counts = {}
+for _, it in pairs(itemslots) do inv_counts[it.prefab] = (inv_counts[it.prefab] or 0) + 1 end
+assert(inv_counts.hambat == 1 and (inv_counts.spear or 0) == 0, "explicit weapon=hambat must not spawn extra spear")
+
+CURRENT_Q = {id = "rst-5", op = "trial_interactive_reset", run_id = "rl-ab-02", x = 120, z = 85, weapon = "axe", armor = "armorwood"}
+run_op(RESET_SRC:gsub("rst%-live", "rst-5"))
+world_ents = {}
+CURRENT_Q = {id = "sp-fr-leg", op = "trial_spawn", run_id = "rl-ab-02", round_id = "rd-fr-leg",
+  scenario = "frankenpig_house", distance = 12, bearing = 0, prefabs = {"pigman"}}
+run_op(FRANK_LEGACY_SRC)
+assert(equipped.hands and equipped.hands.prefab == "hammer", "legacy frankenpig_house must equip hammer")
+local leg_counts = {}
+for _, it in pairs(itemslots) do leg_counts[it.prefab] = (leg_counts[it.prefab] or 0) + 1 end
+assert(leg_counts.spear == 1, "legacy frankenpig_house without weapon must preserve default spear")
 `;
 
   const state = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(state);
   try {
-    for (const [k, v] of [['RESET_SRC', resetSrc], ['GOAT_SRC', goatSrc], ['TBN_SRC', tbNightSrc], ['WERE_SRC', wereSrc]]) {
+    for (const [k, v] of [
+      ['RESET_SRC', resetSrc], ['GOAT_SRC', goatSrc], ['TBN_SRC', tbNightSrc],
+      ['WERE_SRC', wereSrc], ['FRANK_LEGACY_SRC', frankLegacySrc], ['FRANK_HAMBAT_SRC', frankHambatSrc],
+    ]) {
       lua.lua_pushstring(state, to_luastring(v));
       lua.lua_setglobal(state, to_luastring(k));
     }
