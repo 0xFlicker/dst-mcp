@@ -1656,6 +1656,7 @@ fn truth_gate_4_zero_hidden_state_leak_and_proj_gt_zero_rays() {
         if m.alive() {
             m.hp = (m.hp * 0.23).max(5.0); // keep > 0
             m.atk_cd += 3.7;
+            m.atk_cd_ticks = m.atk_cd_ticks.saturating_add(90);
             m.shell_dmg_taken += 111.0;
             m.runcancels = 2;
             m.chase_timer += 4.5;
@@ -1957,7 +1958,7 @@ fn truth_gate_6_terminal_once_fuzz_determinism_and_multithread_parity() {
 #[test]
 fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     assert_eq!(std::mem::size_of::<StepInfo>(), 64);
-    assert_eq!(SCENARIO_COUNT, 82);
+    assert_eq!(SCENARIO_COUNT, 84);
     let mut dims = AbiDims {
         obs_dim: 0,
         move_actions: 0,
@@ -1967,7 +1968,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
         num_unified_anims: 0,
     };
     unsafe { combat_abi_dims(&mut dims) };
-    assert_eq!(dims.obs_dim, 948);
+    assert_eq!(dims.obs_dim, 965);
     assert_eq!(dims.move_actions, 17);
     assert_eq!(dims.verb_actions, 44);
     assert_eq!(dims.num_species, 42);
@@ -2054,7 +2055,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
 #[test]
 fn truth_gate_1b_scenario_trial_alignment() {
     let bank = test_bank();
-    assert_eq!(SCENARIO_COUNT, 82);
+    assert_eq!(SCENARIO_COUNT, 84);
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
         "REV8_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
@@ -2991,17 +2992,17 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         engine_fingerprint()
     );
     assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
-    assert_eq!(SIM_SEMANTICS_REV, 12);
+    assert_eq!(SIM_SEMANTICS_REV, 13);
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
-    assert_eq!(OBS_DIM, 948);
+    assert_eq!(OBS_DIM, 965);
     assert_eq!(VERB_ACTIONS, 44);
-    assert_eq!(SCENARIO_COUNT, 82);
+    assert_eq!(SCENARIO_COUNT, 84);
     assert_eq!(OFF_SELF, 0);
-    assert_eq!(OFF_GOAL, 68);
-    assert_eq!(OFF_MOBS, 84);
-    assert_eq!(OFF_HAZARDS, 596);
-    assert_eq!(OFF_LOOT, 788);
-    assert_eq!(OFF_RAYS, 884);
+    assert_eq!(OFF_GOAL, 69);
+    assert_eq!(OFF_MOBS, 85);
+    assert_eq!(OFF_HAZARDS, 613);
+    assert_eq!(OFF_LOOT, 805);
+    assert_eq!(OFF_RAYS, 901);
 
     // 1. Abstract weapons & armor stats (speed multipliers, sanity, BatBat lifesteal, multi-armor DR!)
     {
@@ -3741,18 +3742,49 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
             "P1-3: Grace expiry with uncollected mandatory urgent loot MUST resolve Timeout + urgent_loot_lost!"
         );
 
-        // Randomizer excludes unmodeled-proc `RuinsBat` and `RuinsHat`!
-        for seed in 1..=200u64 {
+        // `rev 13`: Training randomizer covers full early-to-endgame DST kit (`Hambat`, `Axe`, `Spear`,
+        // `RuinsBat`, `RuinsHat`, `ArmorRuins`, `Cane` ~32%, `YellowAmulet` ~25%, and full-armor negative-craft mats)!
+        let mut saw_hambat = false;
+        let mut saw_ruinsbat = false;
+        let mut saw_ruinshat = false;
+        let mut saw_armorruins = false;
+        let mut saw_cane = 0u32;
+        let mut saw_yellow = 0u32;
+        let mut saw_neg_craft = 0u32;
+        for seed in 1..=240u64 {
             let mut cr = SimConfig::default();
             cr.randomize = true;
-            cr.scenario_id = Some((seed % 40) as u32);
+            cr.stage = 3;
+            cr.scenario_id = Some((seed % 84) as u32);
             let er = CombatEnv::new(Arc::clone(&bank), cr, 9500 + seed);
-            assert_ne!(er.player.hands, WeaponKind::RuinsBat, "P1: randomizer must exclude RuinsBat!");
-            assert_eq!(er.player.ruins_bat_uses, 0.0, "P1: randomizer must exclude RuinsBat!");
-            if let Some(ha) = er.player.head_armor {
-                assert_ne!(ha.kind, ArmorKind::RuinsHat, "P1: randomizer must exclude RuinsHat!");
+            if er.player.hands == WeaponKind::Hambat || er.player.has_hambat {
+                saw_hambat = true;
+            }
+            if er.player.hands == WeaponKind::RuinsBat || er.player.ruins_bat_uses > 0.0 {
+                saw_ruinsbat = true;
+            }
+            if er.player.head_armor.map_or(false, |ha| ha.kind == ArmorKind::RuinsHat) {
+                saw_ruinshat = true;
+            }
+            if er.player.body_armor.map_or(false, |ba| ba.kind == ArmorKind::ArmorRuins) {
+                saw_armorruins = true;
+            }
+            if er.player.has_cane {
+                saw_cane += 1;
+            }
+            if er.player.wearing_yellowamulet {
+                saw_yellow += 1;
+            }
+            if (er.player.head_pct() >= 0.75 || er.player.body_pct() >= 0.75)
+                && (er.player.can_craft_head_armor() || er.player.can_craft_body_armor())
+            {
+                saw_neg_craft += 1;
             }
         }
+        assert!(saw_hambat && saw_ruinsbat && saw_ruinshat && saw_armorruins, "rev13 randomizer must sample Hambat, RuinsBat, RuinsHat, and ArmorRuins!");
+        assert!(saw_cane >= 45 && saw_cane <= 135, "rev13 Cane rate should be ~32% (got {saw_cane}/240)!");
+        assert!(saw_yellow >= 15, "rev13 YellowAmulet must sample across mid/late & Ruins kits (got {saw_yellow}/240)!");
+        assert!(saw_neg_craft >= 20, "rev13 negative-craft mats while fully armored must sample cleanly (got {saw_neg_craft}/240)!");
     }
 
     // 8. P2: FFI replay records exact PRE-step pointer GUID even when target dies during step!
@@ -3810,10 +3842,10 @@ fn truth_gate_rev9_codex_p0_p1_regressions() {
 #[test]
 fn truth_gate_rev10_codex_p0_p1_regressions() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 12);
+    assert!(SIM_SEMANTICS_REV >= 10);
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
-        "REV12_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        "REV10_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
         engine_fingerprint()
     );
@@ -4509,12 +4541,10 @@ fn truth_gate_ticks_per_step_15hz() {
 #[test]
 fn truth_gate_rev12_worm_goats_and_15hz_tactics() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 12);
+    assert!(SIM_SEMANTICS_REV >= 12);
     assert_eq!(SPECIES_COUNT, 42);
-    assert_eq!(OBS_DIM, 948);
-    assert_eq!(SCENARIO_COUNT, 82);
-    assert_eq!(obs_schema_hash(), 0x7630_ce8f_70c0_97ca);
-    assert_eq!(engine_fingerprint(), 0x6763_d811_e259_bbfe);
+    assert_eq!(OBS_DIM, 965);
+    assert_eq!(SCENARIO_COUNT, 84);
     println!(
         "REV12_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
@@ -4864,5 +4894,366 @@ fn truth_gate_rev12_worm_goats_and_15hz_tactics() {
                 "rev12 15 Hz baseline must win >= {min_wins}/3 on sid={sid} ({name}), won {wins}/3!"
             );
         }
+    }
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 13` Truth Gate — `is_insulated` (`obs[68]`), Per-Mob
+// `secs_since_last_attack` (`mob[32]`), Werepig/Frankenpig `Recovery` Parity,
+// Zero-Swap `DROP_LANTERN`, Magiluminescence (`yellowamulet`), Glass-Cannon
+// Duelist & Anti-Thrash Hooks, and Scenarios `82..=83`!
+// ===========================================================================
+#[test]
+fn truth_gate_rev13_insulation_timing_amulet_and_r6() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 13);
+    assert_eq!(SELF_DIM, 69);
+    assert_eq!(MOB_FEAT_DIM, 33);
+    assert_eq!(OBS_DIM, 965);
+    assert_eq!(SCENARIO_COUNT, 84);
+    assert_eq!(obs_schema_hash(), 0x7b26_c13d_14af_e2d8);
+    assert_eq!(engine_fingerprint(), 0xcb8a_f14c_b237_5562);
+    println!(
+        "REV13_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. Electric Insulation (`eyebrellahat` / `raincoat` -> `obs[68] = 1.0`, `head_absorb = 0.0`,
+    //    ZERO Charged Goat thorns, plain 1.0x goat bite w/ 6t flinch, 0.5x Bishop blast w/ 6t flinch!)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(82); // s2_lightninggoat_charged_night_insulated
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1301);
+        assert!(env.player.is_insulated() && env.player.head_insulated);
+        assert_eq!(env.player.head_absorb(), 0.0, "eyebrellahat has 0.0 armor absorption!");
+        assert!((env.player.body_absorb() - 0.80).abs() < 1e-4, "Val sid=82 wears ArmorWood!");
+        let obs = env.observe();
+        assert_eq!(obs[68], 1.0, "rev13: obs[68] MUST encode is_insulated = 1.0!");
+        assert_eq!(obs[42], 0.0, "rev13: eyebrellahat head_absorb must remain 0.0!");
+
+        // (a) Melee hit on Charged Volt Goat while insulated: ZERO thorns damage, ZERO armor wear, ZERO stun!
+        env.player.hp = 150.0;
+        env.player.wetness = 1.0; // Even soaked!
+        let b_dur0 = env.player.body_durability();
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 1.8;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.mobs[0].set_atk_cd(2.0);
+        env.player.start_swing(env.tick, env.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.player.hp, 150.0, "Insulated Wilson MUST take 0 thorns HP dmg!");
+        assert_eq!(env.player.body_durability(), b_dur0, "Insulated Wilson MUST take 0 thorns armor wear!");
+        assert_eq!(env.player.electrocute_ticks, 0, "Insulated Wilson MUST NOT be electrocuted by thorns!");
+
+        // (b) Charged Volt Goat F12 outgoing melee hit while insulated: plain 25 raw -> 5.0 HP through 80% armor + 6t flinch (NO 20t electrocute!)
+        env.player.hp = 150.0;
+        env.player.flinch_ticks = 0;
+        env.player.electrocute_ticks = 0;
+        env.mobs[0].x = 1.8;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].atk_cd_ticks = 0;
+        env.mobs[0].atk_cd = 0.0;
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        for _ in 0..14 {
+            env.step_single_tick();
+        }
+        assert!(
+            (150.0 - env.player.hp - 5.0).abs() < 0.15,
+            "Insulated Wilson hit by Charged Goat must take plain 25*0.20=5.0 HP (lost={:.2})!",
+            150.0 - env.player.hp
+        );
+        assert_eq!(env.player.electrocute_ticks, 0, "Insulated Wilson must NOT enter 20t electrocute on Charged Goat hit!");
+
+        // (c) Bishop electric blast while insulated (`bishop_charge.lua:186`, `BISHOP_INSULATED_DAMAGE_MULT = 0.5`):
+        //     40 * 0.5 = 20.0 raw -> 4.0 HP through 80% armor, NO electrocute stun!
+        env.player.hp = 150.0;
+        env.player.flinch_ticks = 0;
+        env.player.electrocute_ticks = 0;
+        env.mobs[0].x = 20.0;
+        env.hazards.spawn_bishop_blast(999, env.player.x, env.player.z);
+        env.step_single_tick();
+        assert!(
+            (150.0 - env.player.hp - 4.0).abs() < 0.15,
+            "Insulated Wilson hit by Bishop blast must take 40*0.5*0.20=4.0 HP (lost={:.2})!",
+            150.0 - env.player.hp
+        );
+        assert_eq!(env.player.electrocute_ticks, 0, "Insulated Wilson must NOT be electrocuted by Bishop blast!");
+
+        // (d) Raincoat (`body_insulated`) also grants `obs[68] = 1.0`, and Slurper knocks off `eyebrellahat`!
+        env.player.attach_slurper(555, 200.0, 0, &mut env.hazards);
+        assert!(!env.player.is_insulated(), "Slurper head attach must strip eyebrellahat insulation!");
+        assert_eq!(env.observe()[68], 0.0);
+        env.player.body_armor = None;
+        env.player.body_insulated = true;
+        assert!(env.player.is_insulated(), "Raincoat (`body_insulated`) must insulate even with slurper on head!");
+        assert_eq!(env.observe()[68], 1.0);
+    }
+
+    // 2. Per-mob `secs_since_last_attack` (`obs[OFF_MOBS + 32]`) & dual-Beefalo `|dt|` sync visibility!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(43); // s2_beefalo_pair_day
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1302);
+        let obs0 = env.observe();
+        assert!(
+            (obs0[OFF_MOBS + 32] - 2.0).abs() < 1e-4,
+            "Fresh mob before first attack must saturate secs_since_last_attack at 2.0 (12s)!"
+        );
+        // Trigger Beefalo #0 attack at t0, then Beefalo #1 attack 15 ticks (0.50s) later!
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 2.0; env.mobs[0].z = 0.0;
+        env.mobs[1].x = 2.4; env.mobs[1].z = 0.0;
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[1].target = MobTarget::Player;
+        env.mobs[0].set_atk_cd(0.0);
+        env.mobs[1].set_atk_cd(0.5);
+        env.step_single_tick(); // Beefalo #0 enters Windup!
+        assert_eq!(env.mobs[0].state, MobState::Windup);
+        assert!(env.mobs[0].obs_secs_since_last_attack < 0.05, "Rising edge of Windup must reset secs_since_last_attack to 0!");
+        // Step 15 ticks -> Beefalo #1 starts Windup (`0.50s` after #0)
+        for _ in 0..16 {
+            env.step_single_tick();
+        }
+        let dt_obs = (env.mobs[0].obs_secs_since_last_attack - env.mobs[1].obs_secs_since_last_attack).abs();
+        assert!(
+            (dt_obs - 0.50).abs() < 0.10,
+            "Dual-Beefalo observable |dt| must measure ~0.50s sync offset (got {dt_obs:.3}s)!"
+        );
+        // After 1.0s more, verify both monotonically count up (never stuck at 0, never leaking hidden atk_cd!)
+        let prev0 = env.mobs[0].obs_secs_since_last_attack;
+        for _ in 0..30 {
+            env.step_single_tick();
+        }
+        assert!(
+            (env.mobs[0].obs_secs_since_last_attack - (prev0 + 1.0)).abs() < 0.12,
+            "secs_since_last_attack must advance +1.0s over 30 ticks!"
+        );
+    }
+
+    // 3. Werepig & Frankenpig `were_atk (7f, AttackActive)` -> `were_atk_pst / halloween_atk_pst (10f, Recovery, atk_tag=1)`!
+    for &(sid, windup_f) in &[(7u32, 15u32), (8u32, 11u32)] {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(sid);
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1303);
+        env.player.x = 0.0; env.player.z = 0.0;
+        env.mobs[0].x = 2.0; env.mobs[0].z = 0.0;
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].set_atk_cd(0.0);
+        env.mobs[0].battlecry_cd = 99.0;
+        env.step_single_tick(); // enters Windup
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::Windup);
+        for _ in 0..windup_f {
+            env.step_single_tick();
+        }
+        assert_eq!(env.mobs[0].state, MobState::Attack);
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::AttackActive);
+        for _ in 0..7 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.mobs[0].state, MobState::AttackRecover, "sid={sid} must enter AttackRecover after 7f were_atk!");
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::Recovery, "sid={sid} were_atk_pst must emit UnifiedAnim::Recovery!");
+        assert!(env.mobs[0].is_attack_tag, "sid={sid} were_atk_pst must retain replicated `attack` tag!");
+        let obs_rec = env.observe();
+        assert_eq!(obs_rec[OFF_MOBS + 16 + UnifiedAnim::Recovery as usize], 1.0);
+        // Must NOT reset `secs_since_last_attack` when transitioning Windup -> Attack -> AttackRecover!
+        assert!(
+            env.mobs[0].obs_secs_since_last_attack >= ((windup_f + 6) as f32) * DT,
+            "secs_since_last_attack must stay monotonic across Windup->Attack->AttackRecover!"
+        );
+    }
+
+    // 4. Zero-swap `DROP_LANTERN`: drops carried lantern straight from inventory WITHOUT unequipping Hambat!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(82);
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1304);
+        assert_eq!(env.player.hands, WeaponKind::Hambat);
+        assert!(env.player.has_lantern_carried && env.player.ground_lantern.is_none());
+        let _ = env.observe();
+        assert!(env.action_mask().verb_ok[VerbAction::DropLantern as usize]);
+        env.step(PolicyAction::new(0, VerbAction::DropLantern));
+        for _ in 0..4 {
+            env.step(PolicyAction::HOLD);
+        }
+        assert_eq!(env.player.hands, WeaponKind::Hambat, "DROP_LANTERN must keep Hambat equipped (zero hand swap!)");
+        assert!(!env.player.has_lantern_carried);
+        assert!(
+            env.player.ground_lantern.as_ref().map_or(false, |gl| gl.lit),
+            "Dropped lantern must immediately turn ON (`mininglantern.lua:121-124`)!"
+        );
+        assert!(env.player.in_light, "Wilson standing beside dropped lantern must be in light!");
+    }
+
+    // 5. Magiluminescence (`yellowamulet`): `1.20x` speed (stacks to `1.32x` RuinsBat & `1.50x` Cane!),
+    //    `2.0u` hands-free light, `+2/min` sanity, `480s` fuel, protected from `EQUIP_BEST_BODY_ARMOR` while head armor healthy!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(23); // cave dark
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1305);
+        env.arena.needs_light = true;
+        env.arena.extra_lights.clear();
+        env.player.has_lantern_carried = false;
+        env.player.lantern_fuel = 0.0;
+        env.player.torch_fuels.clear();
+        env.player.on_road = false;
+        env.player.on_web = false;
+        env.player.body_armor = None;
+        env.player.wearing_backpack = false;
+        env.player.wearing_yellowamulet = true;
+        env.player.yellowamulet_fuel = YELLOWAMULET_FUEL_SECS;
+        env.player.head_armor = Some(ArmorPiece::full(ArmorKind::RuinsHat));
+        env.player.spare_body = vec![ArmorPiece::full(ArmorKind::ArmorWood)];
+        env.player.has_hambat = true;
+        env.player.hambat_freshness = 1.0;
+        env.player.hands = WeaponKind::Hambat;
+        assert!((env.player.move_speed() - 7.20).abs() < 1e-3, "Hambat + YellowAmulet must be 1.20x = 7.20 u/s!");
+        env.player.ruins_bat_uses = RUINS_BAT_USES;
+        env.player.hands = WeaponKind::RuinsBat;
+        assert!((env.player.move_speed() - 7.92).abs() < 1e-3, "RuinsBat + YellowAmulet must be 1.32x = 7.92 u/s!");
+        env.player.has_cane = true;
+        env.player.hands = WeaponKind::Cane;
+        assert!((env.player.move_speed() - 9.00).abs() < 1e-3, "Cane + YellowAmulet must be 1.50x = 9.00 u/s!");
+        // Hands-free light + sanity gain + fuel drain + body-armor guard!
+        env.mobs[0].x = 24.0;
+        env.player.sanity = 100.0;
+        env.arena.needs_light = false; // isolate +2/min dapperness
+        let fuel0 = env.player.yellowamulet_fuel;
+        for _ in 0..30 {
+            env.step_single_tick();
+        }
+        assert!((fuel0 - env.player.yellowamulet_fuel - 1.0).abs() < 0.05, "YellowAmulet must drain 1.0s/sec!");
+        assert!((env.player.sanity - (100.0 + 2.0 / 60.0)).abs() < 0.01, "YellowAmulet must grant +2.0/min sanity!");
+        env.arena.needs_light = true;
+        env.step_single_tick();
+        assert!(env.player.in_light && env.player.personal_light_radius() >= 2.0, "YellowAmulet must provide 2.0u hands-free light!");
+        let _ = env.observe();
+        assert!(
+            !env.action_mask().verb_ok[VerbAction::EquipBestBodyArmor as usize],
+            "EQUIP_BEST_BODY_ARMOR must NOT recklessly overwrite worn YellowAmulet while head armor is intact!"
+        );
+        // Once head armor breaks, emergency body-armor equip becomes legal!
+        env.player.head_armor = None;
+        let _ = env.observe();
+        assert!(
+            env.action_mask().verb_ok[VerbAction::EquipBestBodyArmor as usize],
+            "Once head armor breaks, EQUIP_BEST_BODY_ARMOR must allow emergency body armor equip!"
+        );
+    }
+
+    // 6. Optional Glass-Cannon Duelist & Swap-Thrash / Craft-Waste hooks (strictly OFF by default!)
+    {
+        let def_cfg = SimConfig::default();
+        assert!(!def_cfg.glass_cannon_mode);
+        assert_eq!(def_cfg.glass_cannon_hit_penalty, 0.0);
+        assert_eq!(def_cfg.glass_cannon_zero_hit_bonus, 0.0);
+        assert_eq!(def_cfg.glass_cannon_max_hits, 0);
+        assert_eq!(def_cfg.swap_thrash_penalty, 0.0);
+        assert_eq!(def_cfg.craft_waste_penalty, 0.0);
+
+        // Glass-Cannon preset via JSON: `glass_cannon_max_hits = 1` kills immediately on 1st avoidable hit!
+        let mut gc_cfg = SimConfig::default();
+        gc_cfg
+            .apply_json(r#"{"scenario_id":5,"arena_index":0,"rtt_mean_ms":0,"rtt_jitter_ms":0,"rtt_min_ms":0,"rtt_max_ms":0,"glass_cannon_mode":true,"glass_cannon_max_hits":1,"swap_thrash_penalty":0.5,"craft_waste_penalty":1.0}"#)
+            .expect("glass_cannon JSON must parse");
+        assert!(gc_cfg.glass_cannon_mode && gc_cfg.glass_cannon_max_hits == 1);
+        assert_eq!(gc_cfg.glass_cannon_hit_penalty, 8.0);
+        assert_eq!(gc_cfg.glass_cannon_zero_hit_bonus, 24.0);
+        let mut egc = CombatEnv::new(Arc::clone(&bank), gc_cfg, 1306);
+        egc.player.has_cane = true;
+        // Rapid pointless Cane <-> Axe swap thrash without moving or swinging incurs swap_thrash_penalty!
+        let _ = egc.observe();
+        let _ = egc.step(PolicyAction::new(0, VerbAction::EquipSpeedItem));
+        let r_thrash = egc.step(PolicyAction::new(0, VerbAction::EquipBestWeapon)).reward;
+        assert!(r_thrash < -0.45, "Rapid stationary swap thrash must incur swap_thrash_penalty (r={r_thrash:.2})!");
+        // Wasteful armor craft while already wearing full head + body armor incurs craft_waste_penalty!
+        egc.player.head_armor = Some(ArmorPiece::full(ArmorKind::FootballHat));
+        egc.player.body_armor = Some(ArmorPiece::full(ArmorKind::ArmorWood));
+        egc.player.pigskin_cnt = 1;
+        egc.player.rope_cnt = 1;
+        egc.player.knows_footballhat = true;
+        let _ = egc.observe();
+        let r_waste = egc.step(PolicyAction::new(0, VerbAction::CraftArmor)).reward;
+        assert!(r_waste < -0.95, "Wasteful armor craft while fully armored must incur craft_waste_penalty (r={r_waste:.2})!");
+        // 1st avoidable hit terminates as WilsonDied under glass_cannon_max_hits = 1!
+        egc.player.apply_damage_ext(egc.tick, 10.0, false, false, false);
+        let res_hit = egc.step(PolicyAction::HOLD);
+        assert!(res_hit.done && res_hit.outcome == Outcome::WilsonDied, "glass_cannon_max_hits=1 must terminate on 1st hit!");
+    }
+
+    // 7. `15 Hz` baseline reachability on new `rev 13` scenarios `82` (insulated night goat) & `83` (uninsulated evade)!
+    {
+        let rtt_15hz = LatencyConfig {
+            mean_ms: 50.0,
+            jitter_ms: 20.0,
+            min_ms: 30.0,
+            max_ms: 70.0,
+        };
+        // `82`: s2_lightninggoat_charged_night_insulated -> 3/3 wins, low hits!
+        let mut wins_82 = 0u32;
+        let mut hits_82 = 0u32;
+        for k in 0..3u64 {
+            let mut cfg = SimConfig::default();
+            cfg.scenario_id = Some(82);
+            cfg.arena_index = Some(0);
+            cfg.ticks_per_step = 2;
+            cfg.latency = rtt_15hz;
+            let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 13820 + k);
+            let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+            while !env.done {
+                let o = env.observe();
+                let m = env.action_mask();
+                let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                env.step(act);
+            }
+            if env.outcome == Outcome::Won {
+                wins_82 += 1;
+            }
+            hits_82 += env.player.hits_taken as u32;
+        }
+        println!(
+            "REV13_15HZ_BASELINE sid=82 (lightninggoat_charged_insul ): wins={wins_82}/3 avg_hits={:.2}",
+            hits_82 as f32 / 3.0
+        );
+        assert!(wins_82 >= 3, "rev13 sid=82 insulated Charged Goat Night must win 3/3 (got {wins_82}/3)!");
+
+        // `83`: s2_lightninggoat_charged_uninsulated_evade -> 3/3 Escaped!
+        let mut esc_83 = 0u32;
+        for k in 0..3u64 {
+            let mut cfg = SimConfig::default();
+            cfg.scenario_id = Some(83);
+            cfg.arena_index = Some(0);
+            cfg.ticks_per_step = 2;
+            cfg.latency = rtt_15hz;
+            let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 13830 + k);
+            let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+            while !env.done {
+                let o = env.observe();
+                let m = env.action_mask();
+                let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                env.step(act);
+            }
+            if env.outcome == Outcome::Escaped {
+                esc_83 += 1;
+            }
+        }
+        println!("REV13_15HZ_BASELINE sid=83 (lightninggoat_uninsul_evade ): escaped={esc_83}/3");
+        assert!(esc_83 >= 3, "rev13 sid=83 uninsulated Charged Goat Evade must escape 3/3 (got {esc_83}/3)!");
     }
 }

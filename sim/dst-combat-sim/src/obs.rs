@@ -1,4 +1,4 @@
-//! Exact 948-float `combat_v2` client-visible observation builder & 17-move / 44-verb legal mask.
+//! Exact 965-float `combat_v2` client-visible observation builder & 17-move / 44-verb legal mask.
 //!
 //! **ZERO HIDDEN STATE INVARIANT (Truth Gate #4):**
 //! NEVER reads hidden mob HP, max HP, attack cooldowns, hit-recovery counters, shell damage
@@ -158,7 +158,7 @@ fn collect_dynamic_lights(
     n
 }
 
-/// Build the exact 948-float `combat_v2` flat observation tensor (zero heap allocations!).
+/// Build the exact 965-float `combat_v2` flat observation tensor (zero heap allocations!).
 #[allow(clippy::too_many_arguments)]
 pub fn build_obs(
     player: &Player,
@@ -182,7 +182,7 @@ pub fn build_obs(
     let dyn_lights = &dyn_buf[..dyn_n];
 
     // =========================================================================
-    // Block 1: `self_state[68]` (Offsets `0..68`)
+    // Block 1: `self_state[69]` (Offsets `0..69`)
     // =========================================================================
     let swing_el = if player.swing_active {
         (player.swing_ticks as f32) * DT
@@ -265,9 +265,10 @@ pub fn build_obs(
     out[65] = if player.can_craft_weapon() { 1.0 } else { 0.0 };
     out[66] = (player.inv_free_slots as f32 / 15.0).clamp(0.0, 1.0);
     out[67] = (player.best_craft_weapon_damage() / 60.0).clamp(0.0, 2.0);
+    out[68] = if player.is_insulated() { 1.0 } else { 0.0 };
 
     // =========================================================================
-    // Block 2: `goal_cond[16]` (Offsets `68..84`)
+    // Block 2: `goal_cond[16]` (Offsets `69..85`)
     // =========================================================================
     out[OFF_GOAL + (goal.mode as usize)] = 1.0;
     out[OFF_GOAL + 4] = goal.flee_dx;
@@ -289,7 +290,7 @@ pub fn build_obs(
     out[OFF_GOAL + 15] = (hazards.remaining_wanted_loot_count().min(8) as f32) / 8.0;
 
     // =========================================================================
-    // Block 3: `mob_tokens[16][32]` (Offsets `84..596`, range <= `32.0 u`)
+    // Block 3: `mob_tokens[16][33]` (Offsets `85..613`, range <= `32.0 u`)
     // Deterministic Sort Key: `(goal_target, targeting||attack_tag, hostile, dist, guid)`
     // =========================================================================
     let mut mob_entries = [MobSortEntry {
@@ -376,10 +377,11 @@ pub fn build_obs(
         out[base + 29] = if m.is_sleeping_tag { 1.0 } else { 0.0 };
         out[base + 30] = if m.is_variant_special { 1.0 } else { 0.0 };
         out[base + 31] = if e.dist <= player.eq_weapon_range() + phys_r + 0.1 { 1.0 } else { 0.0 };
+        out[base + 32] = (m.obs_secs_since_last_attack / 6.0).clamp(0.0, 2.0);
     }
 
     // =========================================================================
-    // Block 4: `hazard_tokens[12][16]` (Offsets `596..788`)
+    // Block 4: `hazard_tokens[12][16]` (Offsets `613..805`)
     // Deterministic Sort Key: `(priority_tier [0..4], dist, entity_guid)`
     // Note `combat_v2`: `DroppedGear` moved to `loot_tokens[8]`!
     // =========================================================================
@@ -835,7 +837,7 @@ pub fn build_obs(
     }
 
     // =========================================================================
-    // Block 5: `loot_tokens[8][12]` (Offsets `788..884`)
+    // Block 5: `loot_tokens[8][12]` (Offsets `805..901`)
     // Deterministic Sort Key: `(priority_tier = kind as u8 [0..3], dist, guid)`
     // =========================================================================
     let mut loot_entries = [LootSortEntry {
@@ -900,7 +902,7 @@ pub fn build_obs(
     }
 
     // =========================================================================
-    // Block 6: `rays_16[16][4]` (Offsets `884..948`)
+    // Block 6: `rays_16[16][4]` (Offsets `901..965`)
     // =========================================================================
     let holding_lit_hand = (player.hands == WeaponKind::Lantern && player.lantern_fuel > 0.0)
         || (player.hands == WeaponKind::Torch && player.active_torch_fuel() > 0.0);

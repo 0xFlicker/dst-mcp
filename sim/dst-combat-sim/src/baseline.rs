@@ -2,7 +2,7 @@
 //! (Invariant 1), BC kickstart on sparse multi-step exploration cliffs, and apples-to-apples
 //! Behavior Runner benchmarking.
 //!
-//! Reads ONLY `(obs[948], move_mask[17], verb_mask[44])` — NEVER touches hidden server state!
+//! Reads ONLY `(obs[965], move_mask[17], verb_mask[44])` — NEVER touches hidden server state!
 
 use crate::config::*;
 use crate::latency::{PolicyAction, VerbAction, COMPASS_16};
@@ -21,6 +21,8 @@ struct MobView {
     fdot: f32,
     anim: u8,
     st_el: f32,
+    #[allow(dead_code)]
+    secs_since_last_atk: f32,
     is_goal: bool,
     tgt_p: bool,
     hostile: bool,
@@ -136,7 +138,7 @@ impl ScriptedBaseline {
     /// At `15 Hz` (`ticks_per_step <= 2`), `Tallbird` (`F14..F60 = 1.533s` CD + `16f` flinch) cleanly
     /// lands `2` crisp swings without letting Tallbird pursue!
     #[inline]
-    fn punish_budget(&self, sp: SpeciesId, in_recovery: bool) -> (u32, u32) {
+    fn punish_budget(&self, sp: SpeciesId, in_recovery: bool, is_insulated: bool) -> (u32, u32) {
         match sp {
             SpeciesId::Beefalo => (24, 5),
             SpeciesId::Slurtle => (14, 3),
@@ -154,11 +156,11 @@ impl ScriptedBaseline {
                     (7, 1)
                 }
             }
-            // `rev 12`: `LightningGoatCharged` melee thorns applies `20t` (0.667s) electrocute stun!
-            // Cap punish budget at `(10, 1)` AND enforce early-entry check (`punish_ticks >= 18`) so Wilson
-            // exits stun with `>= 0.50s` remaining on the goat's `2.0s` CD!
+            // `rev 12` / `rev 13`: Uninsulated `LightningGoatCharged` melee thorns applies `20t` stun ->
+            // cap at `(10, 1)`; when `is_insulated == true` (`eyebrellahat`/`raincoat`), ZERO thorns stun ->
+            // full 2-hit `(12, 2)` kiting identical to Normal Volt Goat!
             SpeciesId::LightningGoat => (12, 2),
-            SpeciesId::LightningGoatCharged => (10, 1),
+            SpeciesId::LightningGoatCharged => if is_insulated { (12, 2) } else { (10, 1) },
             SpeciesId::Knight | SpeciesId::KnightNightmare => (9, 2), // `rev 7`: 2.0s super-armor RunAway -> 1-2 crisp hits!
             SpeciesId::Werepig => (10, 2),
             SpeciesId::Frankenpig => (11, 2), // 2 hits if arriving early (`punish_steps>=7`), else 1 -> out-DPS +3HP/s regen!
@@ -231,7 +233,7 @@ impl ScriptedBaseline {
         )
     }
 
-    /// Choose a strictly legal `(move_17, verb_44)` action from `obs[948]` and masks.
+    /// Choose a strictly legal `(move_17, verb_44)` action from `obs[965]` and masks.
     pub fn act(
         &mut self,
         obs: &[f32; OBS_DIM],
@@ -269,7 +271,7 @@ impl ScriptedBaseline {
         self.beef_atk_age_b = self.beef_atk_age_b.saturating_add(tps).min(999);
         self.beef_sync_punish_ticks = self.beef_sync_punish_ticks.saturating_sub(tps);
 
-        // `combat_v2` `self_state[68]` offsets (`0..68`)
+        // `combat_v2` `self_state[69]` offsets (`0..69`)
         let hp = obs[0];
         let is_busy = obs[9] > 0.5;
         let swing_active = obs[10] > 0.5;
@@ -305,6 +307,7 @@ impl ScriptedBaseline {
         let torch_cnt_norm = obs[55];
         let quick_heal_norm = obs[58];
         let best_craft_wpn_dmg = obs[67] * 60.0;
+        let is_insulated = obs[68] > 0.5;
         let hands_torch = hands_light && eq_ignites;
         let hands_lantern = hands_light && !eq_ignites;
 
@@ -401,6 +404,7 @@ impl ScriptedBaseline {
             fdot: 1.0,
             anim: 0,
             st_el: 0.0,
+            secs_since_last_atk: 12.0,
             is_goal: false,
             tgt_p: false,
             hostile: false,
@@ -455,6 +459,7 @@ impl ScriptedBaseline {
                 }
             }
             let st_el = obs[b + 26] * 4.0;
+            let secs_since_last_atk = obs[b + 32] * 6.0;
             let idx = mob_cnt;
             mobs[idx] = MobView {
                 slot,
@@ -469,6 +474,7 @@ impl ScriptedBaseline {
                 fdot,
                 anim,
                 st_el,
+                secs_since_last_atk,
                 is_goal,
                 tgt_p,
                 hostile,
@@ -1960,7 +1966,7 @@ impl ScriptedBaseline {
                     || (is_recovery && m.st_el < 0.25 && self.punish_ticks == 0)
                     || (matches!(m.sp, SpeciesId::Bishop | SpeciesId::BishopNightmare) && bishop_blast_rising);
                 if rising_punish {
-                    let (p_steps, p_swings) = self.punish_budget(m.sp, is_recovery);
+                    let (p_steps, p_swings) = self.punish_budget(m.sp, is_recovery, is_insulated);
                     self.punish_ticks = p_steps * TICKS_PER_ACTION;
                     self.punish_swings_left = p_swings;
                     self.punish_sp = m.sp as u8;
@@ -2167,7 +2173,8 @@ impl ScriptedBaseline {
                 && !mob_fleeing_exempt
                 && !mob_in_taunt_or_skid;
             let needs_initial_poke = !m.tgt_p && !m.hostile;
-            let charged_goat_late = m.sp == SpeciesId::LightningGoatCharged && self.punish_ticks < 18;
+            let charged_goat_late =
+                m.sp == SpeciesId::LightningGoatCharged && !is_insulated && self.punish_ticks < 18;
             let in_punish = !bait_required
                 || needs_initial_poke
                 || (self.punish_ticks > 0

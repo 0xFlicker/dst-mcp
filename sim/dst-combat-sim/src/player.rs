@@ -337,6 +337,13 @@ pub struct StartingKit {
     pub spare_armorwood: u32,
     pub spare_body_pieces: Vec<ArmorPiece>,
     pub wearing_backpack: bool,
+    /// `rev 13`: Electric-insulating HEAD equip (`eyebrellahat`: `absorb = 0.0`, `IsInsulated() = true`).
+    pub head_insulated: bool,
+    /// `rev 13`: Electric-insulating BODY equip (`raincoat`: `absorb = 0.0`, `IsInsulated() = true`).
+    pub body_insulated: bool,
+    /// `rev 13`: Magiluminescence (`yellowamulet` in BODY slot: `1.20x` speed, `2.0u` hands-free light, `+2/min` sanity, `480s` fuel).
+    pub wearing_yellowamulet: bool,
+    pub yellowamulet_pct: f32,
     // Lights
     pub has_lantern_carried: bool,
     pub lantern_pct: f32,
@@ -410,6 +417,10 @@ impl Default for StartingKit {
             spare_armorwood: 0,
             spare_body_pieces: Vec::new(),
             wearing_backpack: false,
+            head_insulated: false,
+            body_insulated: false,
+            wearing_yellowamulet: false,
+            yellowamulet_pct: 0.0,
             has_lantern_carried: false,
             lantern_pct: 0.0,
             torch_cnt: 1,
@@ -522,6 +533,13 @@ pub struct Player {
     pub body_armor: Option<ArmorPiece>,
     pub spare_body: Vec<ArmorPiece>,
     pub wearing_backpack: bool,
+    /// `rev 13`: Electric-insulating HEAD equip (`eyebrellahat`, mutually exclusive with `head_armor` / `slurper_on_head`).
+    pub head_insulated: bool,
+    /// `rev 13`: Electric-insulating BODY equip (`raincoat`, mutually exclusive with `body_armor` / `wearing_backpack` / `wearing_yellowamulet`).
+    pub body_insulated: bool,
+    /// `rev 13`: Magiluminescence (`yellowamulet`, mutually exclusive with `body_armor` / `wearing_backpack` / `body_insulated`).
+    pub wearing_yellowamulet: bool,
+    pub yellowamulet_fuel: f32,
     pub slurper_on_head: bool,
     pub slurper_mob_id: u32,
     pub slurper_hp: f32,
@@ -603,12 +621,25 @@ impl Player {
                 torch_fuels.push(TORCH_FULL_SECS);
             }
         }
-        let head_armor = if kit.head_pct > 0.0 {
+        let head_insulated = kit.head_insulated && kit.head_pct <= 0.0;
+        let head_armor = if !head_insulated && kit.head_pct > 0.0 {
             Some(ArmorPiece::new(kit.head_kind, kit.head_pct))
         } else {
             None
         };
-        let body_armor = if kit.wearing_backpack || kit.body_pct <= 0.0 {
+        let wearing_yellowamulet = kit.wearing_yellowamulet && !kit.wearing_backpack;
+        let yellowamulet_fuel = if wearing_yellowamulet {
+            let pct = if kit.yellowamulet_pct > 0.0 {
+                kit.yellowamulet_pct.clamp(0.01, 1.0)
+            } else {
+                1.0
+            };
+            pct * YELLOWAMULET_FUEL_SECS
+        } else {
+            0.0
+        };
+        let body_insulated = kit.body_insulated && !kit.wearing_backpack && !wearing_yellowamulet;
+        let body_armor = if kit.wearing_backpack || wearing_yellowamulet || body_insulated || kit.body_pct <= 0.0 {
             None
         } else {
             Some(ArmorPiece::new(kit.body_kind, kit.body_pct))
@@ -695,6 +726,10 @@ impl Player {
             body_armor,
             spare_body,
             wearing_backpack: kit.wearing_backpack && body_armor.is_none(),
+            head_insulated,
+            body_insulated,
+            wearing_yellowamulet,
+            yellowamulet_fuel,
             slurper_on_head: false,
             slurper_mob_id: 0,
             slurper_hp: 200.0,
@@ -825,8 +860,32 @@ impl Player {
     }
 
     // -------------------------------------------------------------------------
-    // Abstract Armor Queries & Equipment
+    // Abstract Armor, Insulation & Body-Utility Queries & Equipment
     // -------------------------------------------------------------------------
+
+    /// Exact Build `768999` `inventory:IsInsulated()` (`eyebrellahat` in HEAD or `raincoat` in BODY).
+    #[inline]
+    pub fn is_insulated(&self) -> bool {
+        (self.head_insulated && !self.slurper_on_head) || self.body_insulated
+    }
+
+    #[inline]
+    pub fn has_active_yellowamulet(&self) -> bool {
+        self.wearing_yellowamulet && self.yellowamulet_fuel > 0.0
+    }
+
+    #[inline]
+    pub fn head_slot_empty(&self) -> bool {
+        self.head_armor.is_none() && !self.slurper_on_head && !self.head_insulated
+    }
+
+    #[inline]
+    pub fn body_slot_empty(&self) -> bool {
+        self.body_armor.is_none()
+            && !self.wearing_backpack
+            && !self.wearing_yellowamulet
+            && !self.body_insulated
+    }
 
     #[inline]
     pub fn head_durability(&self) -> f32 {
@@ -942,6 +1001,10 @@ impl Player {
         if self.slurper_on_head || self.spare_head.is_empty() {
             return false;
         }
+        // Do not recklessly strip `eyebrellahat` electric insulation while body armor is healthy!
+        if self.head_insulated && self.body_pct() > 0.0 {
+            return false;
+        }
         let best = self
             .spare_head
             .iter()
@@ -966,6 +1029,10 @@ impl Player {
         if preserve_backpack && self.wearing_backpack && self.head_pct() > 0.0 {
             return false;
         }
+        // `rev 13`: Do NOT recklessly overwrite worn `YellowAmulet` or `Raincoat` while head armor is intact!
+        if (self.wearing_yellowamulet || self.body_insulated) && self.head_pct() > 0.0 {
+            return false;
+        }
         let best = self
             .spare_body
             .iter()
@@ -987,6 +1054,9 @@ impl Player {
             return false;
         }
         self.exit_swing();
+        if self.head_insulated {
+            self.head_insulated = false;
+        }
         if let Some(new_piece) = self.pop_best_spare_head() {
             if let Some(old_piece) = self.head_armor.replace(new_piece) {
                 self.push_spare_head(old_piece);
@@ -1004,6 +1074,13 @@ impl Player {
         if self.wearing_backpack {
             self.wearing_backpack = false;
             hazards.spawn_voluntary_dropped_gear(self.x, self.z, GearItem::Backpack);
+        }
+        if self.wearing_yellowamulet {
+            self.wearing_yellowamulet = false;
+            self.yellowamulet_fuel = 0.0;
+        }
+        if self.body_insulated {
+            self.body_insulated = false;
         }
         if let Some(new_piece) = self.pop_best_spare_body() {
             if let Some(old_piece) = self.body_armor.replace(new_piece) {
@@ -1510,7 +1587,7 @@ impl Player {
     }
 
     /// Field-craftable armor selector (`footballhat > armorwood > armorgrass`),
-    /// respecting `preserve_backpack` (skips body armor while wearing backpack with live head armor).
+    /// respecting `preserve_backpack` and worn `YellowAmulet`/`Raincoat` (skips body armor while head armor is intact).
     pub fn select_craft_armor(&self, preserve_backpack: bool) -> Option<CraftKind> {
         if self.can_craft_head_armor() {
             return Some(if self.rope_cnt >= 1 {
@@ -1519,7 +1596,8 @@ impl Player {
                 CraftKind::RopeForArmor
             });
         }
-        let body_ok = !preserve_backpack || !self.wearing_backpack || self.head_pct() <= 0.0;
+        let body_ok = (!preserve_backpack || !self.wearing_backpack || self.head_pct() <= 0.0)
+            && (!(self.wearing_yellowamulet || self.body_insulated) || self.head_pct() <= 0.0);
         if body_ok {
             if self.can_craft_armorwood() {
                 return Some(if self.rope_cnt >= 2 {
@@ -1584,7 +1662,8 @@ impl Player {
     #[inline]
     pub fn move_speed(&self) -> f32 {
         // Build `768999` exact precedence: spiderweb `0.6x` overrides road `1.3x`,
-        // multiplied by equipment speed mods (`cane` 1.25x, `ruins_bat` 1.10x, `armormarble` 0.70x)!
+        // multiplied by hand speed (`cane` 1.25x, `ruins_bat` 1.10x) AND body speed
+        // (`yellowamulet` 1.20x -> `1.32x` w/ `ruins_bat`, `1.50x` w/ `cane`; `armormarble` 0.70x)!
         let terrain_mult = if self.on_web {
             WILSON_WEB_MULT
         } else if self.on_road {
@@ -1592,8 +1671,12 @@ impl Player {
         } else {
             1.0
         };
-        let equip_mult =
-            self.hands.speed_mult() * self.body_armor.map_or(1.0, |a| a.kind.speed_mult());
+        let body_mult = if self.has_active_yellowamulet() {
+            YELLOWAMULET_SPEED_MULT
+        } else {
+            self.body_armor.map_or(1.0, |a| a.kind.speed_mult())
+        };
+        let equip_mult = self.hands.speed_mult() * body_mult;
         WILSON_RUN_SPEED * terrain_mult * equip_mult
     }
 
@@ -1719,7 +1802,11 @@ impl Player {
         if self.dead || raw_dmg <= 0.0 {
             return 0.0;
         }
-        let eff_raw = if is_electric {
+        // Build `768999` (`combat.lua:1204`, `SGwilson.lua:1938`, `commonstates.lua:328`):
+        // `inventory:IsInsulated()` (`eyebrellahat`/`raincoat`) removes BOTH electric damage multiplier
+        // (`1.5 + wetness`) AND `20t` electrocute stun (falling back to ordinary `6t` flinch!).
+        let eff_electric = is_electric && !self.is_insulated();
+        let eff_raw = if eff_electric {
             raw_dmg * (1.5 + self.wetness)
         } else {
             raw_dmg
@@ -1776,7 +1863,7 @@ impl Player {
                 self.flinch_ticks = WILSON_FROZEN_FLINCH_TICKS;
                 self.last_stun_tick = cur_tick;
                 self.interrupt_actions();
-            } else if is_electric {
+            } else if eff_electric {
                 let in_noelec = self.electrocute_ticks > (WILSON_ELECTROCUTE_TICKS - 4)
                     || cur_tick < self.electrocute_immune_until_tick;
                 if !in_noelec {
@@ -1884,6 +1971,7 @@ impl Player {
         if self.slurper_on_head {
             return;
         }
+        self.head_insulated = false;
         if let Some(ha) = self.head_armor.take() {
             hazards.spawn_dropped_gear(
                 self.x,
@@ -1974,11 +2062,9 @@ impl Player {
     pub fn can_pickup_gear(&self, item: &GearItem) -> bool {
         match item {
             GearItem::Armor { kind, .. } if kind.is_head() => {
-                (!self.slurper_on_head && self.head_armor.is_none()) || self.inv_free_slots > 0
+                self.head_slot_empty() || self.inv_free_slots > 0
             }
-            GearItem::Armor { .. } => {
-                (self.body_armor.is_none() && !self.wearing_backpack) || self.inv_free_slots > 0
-            }
+            GearItem::Armor { .. } => self.body_slot_empty() || self.inv_free_slots > 0,
             GearItem::Backpack => true,
             GearItem::Weapon { .. } => self.hands == WeaponKind::None || self.inv_free_slots > 0,
             GearItem::Trailmix => self.trailmix_cnt > 0 || self.inv_free_slots > 0,
@@ -2015,7 +2101,7 @@ impl Player {
         match item {
             GearItem::Armor { kind, durability } if kind.is_head() => {
                 let piece = ArmorPiece { kind, durability };
-                if !self.slurper_on_head && self.head_armor.is_none() {
+                if self.head_slot_empty() {
                     self.head_armor = Some(piece);
                 } else if self.inv_free_slots > 0 {
                     self.push_spare_head(piece);
@@ -2025,7 +2111,7 @@ impl Player {
             }
             GearItem::Armor { kind, durability } => {
                 let piece = ArmorPiece { kind, durability };
-                if self.body_armor.is_none() && !self.wearing_backpack {
+                if self.body_slot_empty() {
                     self.body_armor = Some(piece);
                 } else if self.inv_free_slots > 0 {
                     self.push_spare_body(piece);
@@ -2048,6 +2134,9 @@ impl Player {
                         );
                     }
                 }
+                self.wearing_yellowamulet = false;
+                self.yellowamulet_fuel = 0.0;
+                self.body_insulated = false;
                 self.wearing_backpack = true;
             }
             GearItem::Weapon { kind, uses_or_fresh } => {
@@ -2165,6 +2254,9 @@ impl Player {
         if self.slurper_on_head {
             r = r.max(3.0);
         }
+        if self.has_active_yellowamulet() {
+            r = r.max(YELLOWAMULET_LIGHT_RADIUS);
+        }
         if self.glow_rem > 0.0 {
             r = r.max(self.glow_radius());
         }
@@ -2195,6 +2287,11 @@ impl Player {
             return true;
         }
         if self.slurper_on_head && dist(self.x, self.z, tx, tz) <= 6.0 {
+            return true;
+        }
+        if self.has_active_yellowamulet()
+            && dist(self.x, self.z, tx, tz) <= YELLOWAMULET_LIGHT_RADIUS * 2.0
+        {
             return true;
         }
         let gr = self.glow_radius();
@@ -2419,6 +2516,13 @@ impl Player {
         if self.glow_rem > 0.0 {
             self.glow_rem = (self.glow_rem - DT).max(0.0);
         }
+        // `rev 13`: Magiluminescence (`yellowamulet`) fuel drain (`480s`, `amulet.lua:263,587-588`)
+        if self.wearing_yellowamulet {
+            self.yellowamulet_fuel = (self.yellowamulet_fuel - DT).max(0.0);
+            if self.yellowamulet_fuel <= 0.0 {
+                self.wearing_yellowamulet = false;
+            }
+        }
 
         // Attached slurper hunger drain (`-3 hunger / 2s`)
         if self.slurper_on_head {
@@ -2527,7 +2631,7 @@ impl Player {
                             free_if_zero(self.pigskin_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.rope_cnt, &mut self.inv_free_slots);
                             let piece = ArmorPiece::full(ArmorKind::FootballHat);
-                            if self.head_armor.is_none() && !self.slurper_on_head {
+                            if self.head_slot_empty() {
                                 self.head_armor = Some(piece);
                             } else if self.inv_free_slots > 0 {
                                 self.push_spare_head(piece);
@@ -2550,7 +2654,7 @@ impl Player {
                             free_if_zero(self.logs_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.rope_cnt, &mut self.inv_free_slots);
                             let piece = ArmorPiece::full(ArmorKind::ArmorWood);
-                            if self.body_armor.is_none() && !self.wearing_backpack {
+                            if self.body_slot_empty() {
                                 self.body_armor = Some(piece);
                             } else if self.inv_free_slots > 0 {
                                 self.push_spare_body(piece);
@@ -2573,7 +2677,7 @@ impl Player {
                             free_if_zero(self.grass_cnt, &mut self.inv_free_slots);
                             free_if_zero(self.twigs_cnt, &mut self.inv_free_slots);
                             let piece = ArmorPiece::full(ArmorKind::ArmorGrass);
-                            if self.body_armor.is_none() && !self.wearing_backpack {
+                            if self.body_slot_empty() {
                                 self.body_armor = Some(piece);
                             } else if self.inv_free_slots > 0 {
                                 self.push_spare_body(piece);
@@ -2810,8 +2914,13 @@ impl Player {
         } else {
             WILSON_DARK_SANITY_DRAIN_PS
         };
-        let equip_san_drain =
-            self.hands.sanity_drain_ps() - self.body_armor.map_or(0.0, |a| a.kind.sanity_gain_ps());
+        let body_san_gain = self.body_armor.map_or(0.0, |a| a.kind.sanity_gain_ps())
+            + if self.has_active_yellowamulet() {
+                YELLOWAMULET_SANITY_GAIN_PS
+            } else {
+                0.0
+            };
+        let equip_san_drain = self.hands.sanity_drain_ps() - body_san_gain;
         let net_san_drain = base_san + extra_sanity_drain_ps + equip_san_drain;
         if net_san_drain.abs() > 1e-6 {
             self.sanity = (self.sanity - net_san_drain * DT).clamp(0.0, WILSON_MAX_SANITY);

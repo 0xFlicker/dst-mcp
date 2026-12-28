@@ -161,6 +161,11 @@ pub struct Mob {
     pub is_noattack_tag: bool,
     pub is_burning_tag: bool,
     pub is_dead_tag: bool,
+    /// `rev 13`: Strictly client-observable elapsed seconds since the rising edge of this mob's
+    /// observable attack state (`is_attack_tag || Windup || AttackActive`), initialized to `12.0`
+    /// ("ready / never seen attacking") and updated ONLY inside `sync_client_tags` (zero hidden-state leak!).
+    pub obs_secs_since_last_attack: f32,
+    pub obs_prev_in_attack: bool,
     /// When `true`, attached slurper has temporarily removed itself from the world into Wilson's HEAD.
     pub absorbed_on_head: bool,
 }
@@ -312,6 +317,8 @@ impl Mob {
             is_noattack_tag: species == SpeciesId::Mole,
             is_burning_tag: false,
             is_dead_tag: false,
+            obs_secs_since_last_attack: 12.0,
+            obs_prev_in_attack: false,
             absorbed_on_head: false,
         };
         m.sync_client_tags(false);
@@ -504,8 +511,13 @@ impl Mob {
                     true
                 }
             }
-            // CX-17c (`SGbishop.lua:386`): `atk2_pst` (`AttackRecover`) retains `"attack"` tag!
-            MobState::AttackRecover => matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare),
+            // CX-17c (`SGbishop.lua:386`) & `rev 13` (`SGwerepig.lua:144-205`, `SGpig.lua:538-603`):
+            // `atk2_pst`, `were_atk_pst`, and `halloween_atk_pst` remain inside the `"attack"` SG state
+            // and retain the replicated `"attack"` tag while playing `UnifiedAnim::Recovery`!
+            MobState::AttackRecover => matches!(
+                self.species,
+                SpeciesId::Bishop | SpeciesId::BishopNightmare | SpeciesId::Werepig | SpeciesId::Frankenpig
+            ),
             _ => false,
         };
 
@@ -618,6 +630,17 @@ impl Mob {
         } else if advance_elapsed {
             self.state_elapsed += DT;
         }
+
+        // `rev 13`: Client-observable seconds since rising edge of `(is_attack_tag || Windup || AttackActive)`.
+        // Strictly derived from observable tags/anims ONLY (zero hidden-state leak, Truth Gate #4!).
+        let in_obs_attack = self.is_attack_tag
+            || matches!(self.unified_anim, UnifiedAnim::Windup | UnifiedAnim::AttackActive);
+        if in_obs_attack && !self.obs_prev_in_attack {
+            self.obs_secs_since_last_attack = 0.0;
+        } else if advance_elapsed {
+            self.obs_secs_since_last_attack = (self.obs_secs_since_last_attack + DT).min(12.0);
+        }
+        self.obs_prev_in_attack = in_obs_attack;
     }
 
     /// P2-3: Unified `anim.bin`-verified `sleep_pst` duration across all wake paths.
@@ -1118,11 +1141,10 @@ impl Mob {
                 }
                 self.hit_recovery_rem <= 0.0 || (self.in_atk_cd() && self.state == MobState::Idle)
             }
-            // Werepig / Frankenpig: max 2 stunlocks within 0.75s; P1-5 (`SGwerepig.lua:196`, `SGpig.lua:594`)
-            // local `Attack` state `caninterrupt` starts at local F11 (`11+11=22` frankenpig / `15+11=26` werepig)!
+            // Werepig / Frankenpig: max 2 stunlocks within 0.75s; P1-5 & `rev 13` (`SGwerepig.lua:192`, `SGpig.lua:591`)
+            // `caninterrupt` starts at `AttackRecover` (`were_atk_pst`/`halloween_atk_pst`) local F4 (`15+7+4=26` / `11+7+4=22`)!
             SpeciesId::Werepig | SpeciesId::Frankenpig => {
-                let can_int = self.state == MobState::AttackRecover
-                    || (self.state == MobState::Attack && self.state_ticks >= 11);
+                let can_int = self.state == MobState::AttackRecover && self.state_ticks >= 4;
                 if self.is_busy_tag && !can_int {
                     return false;
                 }
@@ -1738,8 +1760,8 @@ impl Mob {
                     self.state_dur_ticks
                 };
                 if self.state_ticks >= done_t {
-                    if self.species == SpeciesId::Werepig && self.target == MobTarget::None {
-                        self.enter_state(MobState::Taunt, 82); // howl
+                    if self.species == SpeciesId::Werepig && self.target == MobTarget::None && rng.chance(0.30) {
+                        self.enter_state(MobState::Taunt, 82); // howl (`SGwerepig.lua:193,203`)
                     } else {
                         self.enter_state(MobState::Idle, 0);
                     }
@@ -2268,8 +2290,9 @@ impl Mob {
 
         if self.state_ticks >= self.state_dur_ticks {
             let atk_dur = match self.species {
-                SpeciesId::Werepig => 17,     // `were_atk` 7f + `were_atk_pst` 10f
-                SpeciesId::Frankenpig => 17,  // `were_atk` 7f + `halloween_atk_pst` 10f
+                // `rev 13` (`SGwerepig.lua:152-154`, `SGpig.lua:546-548`): exact 7f `were_atk` (`AttackActive`)
+                // followed by 10f `were_atk_pst`/`halloween_atk_pst` (`AttackRecover` -> `UnifiedAnim::Recovery`)!
+                SpeciesId::Werepig | SpeciesId::Frankenpig => 7,
                 SpeciesId::Tallbird => 21,    // `atk` 21f (impact at local F2 = total F12!)
                 SpeciesId::Beefalo => 21,     // `atk` 21f (impact at local F10 = total F15!)
                 SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 9, // impact at local F2 = total F16!
@@ -2520,12 +2543,8 @@ impl Mob {
                     SpeciesId::Worm => {
                         self.enter_state(MobState::BurrowIdle, 0); // Submerges back underground!
                     }
-                    SpeciesId::Werepig => {
-                        if self.target == MobTarget::None && rng.chance(0.30) {
-                            self.enter_state(MobState::Taunt, 82);
-                        } else {
-                            self.enter_state(MobState::Idle, 0);
-                        }
+                    SpeciesId::Werepig | SpeciesId::Frankenpig => {
+                        self.enter_state(MobState::AttackRecover, 10); // `were_atk_pst` / `halloween_atk_pst` 10f!
                     }
                     _ => self.enter_state(MobState::Idle, 0),
                 },

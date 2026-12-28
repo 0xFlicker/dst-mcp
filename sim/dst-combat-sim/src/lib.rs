@@ -4,7 +4,7 @@
 //! - `CombatEnv::new(bank, config, seed)` / `reset(seed)`
 //! - `step(PolicyAction)` (10 Hz = 3 ticks of 30 Hz sim with Lag-Comp-OFF FIFO RTT ring buffer)
 //! - `step_single_tick()` (exact 30 Hz discrete tick for parity & determinism tests)
-//! - `observe()` -> `[f32; 948]` (100% client-visible `combat_v2` tensor)
+//! - `observe()` -> `[f32; 965]` (100% client-visible `combat_v2` tensor)
 //! - `action_mask()` -> `ActionMask` (`move_ok[17]`, `verb_ok[44]`)
 
 pub mod arena;
@@ -149,6 +149,12 @@ pub struct CombatEnv {
     pub reward_dmg_paid: f32,
     /// CX-02: actual positive damage dealt by Wilson this policy step (never raw alive-HP delta!).
     pub step_player_dmg_dealt: f32,
+    /// `rev 13`: optional anti-swap-thrash & negative-craft trackers (active ONLY when config penalties > 0).
+    last_hand_swap_tick: Option<u64>,
+    swung_since_last_hand_swap: bool,
+    moved_since_last_hand_swap: f32,
+    step_swap_thrash_count: u16,
+    step_craft_waste_count: u16,
     pub start_x: f32,
     pub start_z: f32,
     pub next_mob_id: u32,
@@ -216,6 +222,11 @@ impl CombatEnv {
             has_waves,
             reward_dmg_paid: 0.0,
             step_player_dmg_dealt: 0.0,
+            last_hand_swap_tick: None,
+            swung_since_last_hand_swap: true,
+            moved_since_last_hand_swap: 10.0,
+            step_swap_thrash_count: 0,
+            step_craft_waste_count: 0,
             start_x: built.player_x,
             start_z: built.player_z,
             next_mob_id: 2000,
@@ -337,6 +348,9 @@ impl CombatEnv {
         }
         mix(self.post_clear_loot_ticks as u64);
         mix(self.post_clear_loot_total_ticks as u64);
+        mix(self.last_hand_swap_tick.unwrap_or(u64::MAX));
+        mix(self.swung_since_last_hand_swap as u64);
+        mix(self.moved_since_last_hand_swap.to_bits() as u64);
         mix(self.done as u64);
         mix(self.outcome as u64);
         mix(self.scenario_id as u64);
@@ -362,6 +376,12 @@ impl CombatEnv {
         mix(p.sanity.to_bits() as u64);
         mix(p.head_durability().to_bits() as u64);
         mix(p.body_durability().to_bits() as u64);
+        mix(
+            ((p.head_insulated as u64) << 2)
+                | ((p.body_insulated as u64) << 1)
+                | (p.wearing_yellowamulet as u64),
+        );
+        mix(p.yellowamulet_fuel.to_bits() as u64);
         mix(p.hands as u64);
         mix(p.swing_ticks as u64);
         mix(p.attack_ready_tick);
@@ -387,6 +407,8 @@ impl CombatEnv {
             mix(m.ticks_since_last_hit as u64);
             mix(m.walk_cycle_tick as u64);
             mix(m.target_loot_id as u64);
+            mix(m.obs_secs_since_last_attack.to_bits() as u64);
+            mix(m.obs_prev_in_attack as u64);
         }
         mix(self.hazards.projectiles.len() as u64);
         mix(self.hazards.bishop_reticles.len() as u64);
@@ -462,6 +484,8 @@ impl CombatEnv {
             dist(self.player.x, self.player.z, self.start_x, self.start_z)
         };
         self.step_player_dmg_dealt = 0.0;
+        self.step_swap_thrash_count = 0;
+        self.step_craft_waste_count = 0;
 
         self.latency.push(self.tick, action, &mut self.rng);
         self.step_count += 1;
@@ -508,6 +532,16 @@ impl CombatEnv {
                     dense -= 0.9;
                 }
             }
+            if self.config.glass_cannon_hit_penalty > 0.0 {
+                dense -= self.config.glass_cannon_hit_penalty
+                    * ((self.player.hits_taken - prev_hits_taken) as f32);
+            }
+        }
+        if self.step_swap_thrash_count > 0 && self.config.swap_thrash_penalty > 0.0 {
+            dense -= self.config.swap_thrash_penalty * (self.step_swap_thrash_count as f32);
+        }
+        if self.step_craft_waste_count > 0 && self.config.craft_waste_penalty > 0.0 {
+            dense -= self.config.craft_waste_penalty * (self.step_craft_waste_count as f32);
         }
         if self.player.armor_breaks > prev_armor_breaks {
             dense -= 3.0 * ((self.player.armor_breaks - prev_armor_breaks) as f32);
@@ -578,7 +612,12 @@ impl CombatEnv {
                         _ => 0.0,
                     }
                 };
-                10.0 + low_hit_bonus
+                let gc_zero = if self.player.hits_taken == 0 {
+                    self.config.glass_cannon_zero_hit_bonus
+                } else {
+                    0.0
+                };
+                10.0 + low_hit_bonus + gc_zero
             }
             Outcome::WilsonDied => -10.0,
             Outcome::Timeout => -5.0,
@@ -741,10 +780,14 @@ impl CombatEnv {
         self.player.next_swing_target_guid = 0;
         match cmd.verb {
             VerbAction::EquipBestWeapon => {
-                let _ = self.player.equip_best_weapon();
+                if self.player.equip_best_weapon() {
+                    self.record_hand_swap();
+                }
             }
             VerbAction::EquipSpeedItem => {
-                let _ = self.player.equip_speed_item();
+                if self.player.equip_speed_item() {
+                    self.record_hand_swap();
+                }
             }
             VerbAction::EquipBestHeadArmor => {
                 let _ = self.player.equip_best_head_armor();
@@ -803,6 +846,7 @@ impl CombatEnv {
                     if was_empty {
                         self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
                     }
+                    self.record_hand_swap();
                 }
             }
             VerbAction::EquipTorch => {
@@ -813,6 +857,7 @@ impl CombatEnv {
                     if was_empty {
                         self.player.inv_free_slots = (self.player.inv_free_slots + 1).min(15);
                     }
+                    self.record_hand_swap();
                 }
             }
             VerbAction::DropLantern => {
@@ -936,6 +981,16 @@ impl CombatEnv {
             VerbAction::CraftArmor => {
                 if !self.player.swing_active && self.goal.allow_incombat_craft {
                     if let Some(kind) = self.player.select_craft_armor(self.goal.preserve_backpack) {
+                        let already_well_armored = (self.player.head_pct() >= 0.50
+                            && (self.player.body_pct() >= 0.50
+                                || self.player.wearing_backpack
+                                || self.player.wearing_yellowamulet
+                                || self.player.spare_head_cnt() > 0))
+                            || (self.player.body_pct() >= 0.50
+                                && (self.player.head_insulated || self.player.spare_body_cnt() > 0));
+                        if already_well_armored {
+                            self.step_craft_waste_count = self.step_craft_waste_count.saturating_add(1);
+                        }
                         self.stop_for_channel();
                         self.player.craft_kind = Some(kind);
                         self.player.craft_ticks = CRAFT_TICKS;
@@ -945,6 +1000,12 @@ impl CombatEnv {
             VerbAction::CraftWeapon => {
                 if !self.player.swing_active && self.goal.allow_incombat_craft {
                     if let Some(kind) = self.player.select_craft_weapon() {
+                        if self.player.hands.is_combat_melee()
+                            && self.player.eq_weapon_hits_rem() >= 25.0
+                            && self.player.eq_weapon_damage() >= self.player.best_craft_weapon_damage() - 0.5
+                        {
+                            self.step_craft_waste_count = self.step_craft_waste_count.saturating_add(1);
+                        }
                         self.stop_for_channel();
                         self.player.craft_kind = Some(kind);
                         self.player.craft_ticks = CRAFT_TICKS;
@@ -953,6 +1014,21 @@ impl CombatEnv {
             }
             _ => {}
         }
+    }
+
+    #[inline]
+    fn record_hand_swap(&mut self) {
+        if let Some(prev_t) = self.last_hand_swap_tick {
+            if self.tick.saturating_sub(prev_t) <= 12
+                && !self.swung_since_last_hand_swap
+                && self.moved_since_last_hand_swap < 1.5
+            {
+                self.step_swap_thrash_count = self.step_swap_thrash_count.saturating_add(1);
+            }
+        }
+        self.last_hand_swap_tick = Some(self.tick);
+        self.swung_since_last_hand_swap = false;
+        self.moved_since_last_hand_swap = 0.0;
     }
 
     fn stop_for_channel(&mut self) {
@@ -1106,6 +1182,11 @@ impl CombatEnv {
         }
         self.player.vx = (self.player.x - prev_px) / DT;
         self.player.vz = (self.player.z - prev_pz) / DT;
+        self.moved_since_last_hand_swap =
+            (self.moved_since_last_hand_swap + dist(prev_px, prev_pz, self.player.x, self.player.z)).min(100.0);
+        if self.player.swing_active {
+            self.swung_since_last_hand_swap = true;
+        }
         self.player.on_web = self.arena.is_on_web(self.player.x, self.player.z);
         self.player.on_road = self.arena.is_on_road(self.player.x, self.player.z);
 
@@ -1664,10 +1745,14 @@ impl CombatEnv {
                 dmg,
                 killed: died,
             });
-            // `rev 12` (`lightninggoat.lua:137-151`): uninsulated melee hit on Charged Volt Goat
+            // `rev 12` / `rev 13` (`lightninggoat.lua:137-151`): uninsulated melee hit on Charged Volt Goat
             // immediately triggers electric retaliation (`25 * (1.5 + wetness)` + 20t electrocute stun)
             // via `apply_damage_retaliation` (exact HP/armor/stun WITHOUT incrementing `hits_taken`!).
-            if self.mobs[idx].species == SpeciesId::LightningGoatCharged && !self.player.dead {
+            // Insulated Wilson (`eyebrellahat`/`raincoat`, `inventory:IsInsulated() == true`) is 100% immune!
+            if self.mobs[idx].species == SpeciesId::LightningGoatCharged
+                && !self.player.dead
+                && !self.player.is_insulated()
+            {
                 let shock_dmg = self.player.apply_damage_retaliation(
                     self.tick,
                     SPECIES_SPECS[SpeciesId::LightningGoatCharged as usize].damage,
@@ -1896,7 +1981,14 @@ impl CombatEnv {
                         < BISHOP_BLAST_BASE_RADIUS + WILSON_PHYSICS_RADIUS
                 {
                     bb.hit_player = true;
-                    self.player.apply_damage_ext(self.tick, BISHOP_ELECTRIC_BASE_DMG, true, false, false);
+                    // Build `768999` (`bishop_charge.lua:185-194`, `tuning.lua:603`):
+                    // `IsEntityElectricImmune(v)` multiplies raw damage by `0.5` (`20.0` raw) and skips electrocute!
+                    let raw_dmg = if self.player.is_insulated() {
+                        BISHOP_ELECTRIC_BASE_DMG * BISHOP_INSULATED_DAMAGE_MULT
+                    } else {
+                        BISHOP_ELECTRIC_BASE_DMG
+                    };
+                    self.player.apply_damage_ext(self.tick, raw_dmg, true, false, false);
                 }
                 // Collateral electric damage to eligible non-chess mobs via `take_hit_at`!
                 for j in 0..self.mobs.len() {
@@ -2168,6 +2260,13 @@ impl CombatEnv {
 
     fn check_outcome(&mut self) {
         if self.player.dead {
+            self.done = true;
+            self.outcome = Outcome::WilsonDied;
+            return;
+        }
+        if self.config.glass_cannon_max_hits > 0
+            && self.player.hits_taken >= self.config.glass_cannon_max_hits
+        {
             self.done = true;
             self.outcome = Outcome::WilsonDied;
             return;

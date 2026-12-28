@@ -296,6 +296,8 @@ impl SimReplay {
         };
         let head_json = if p.slurper_on_head {
             "\"slurper\"".to_string()
+        } else if p.head_insulated {
+            "\"eyebrellahat\"".to_string()
         } else if let Some(ha) = p.head_armor {
             format!("\"{}\"", ha.kind.prefab())
         } else {
@@ -305,6 +307,10 @@ impl SimReplay {
             format!("\"{}\"", ba.kind.prefab())
         } else if p.wearing_backpack {
             "\"backpack\"".to_string()
+        } else if p.wearing_yellowamulet {
+            "\"yellowamulet\"".to_string()
+        } else if p.body_insulated {
+            "\"raincoat\"".to_string()
         } else {
             "null".to_string()
         };
@@ -322,9 +328,10 @@ impl SimReplay {
         fmt_f32(&mut s, p.body_pct());
         let _ = write!(
             s,
-            ",\"slurper_head\":{},\"wearing_backpack\":{},\"inv\":{{\"panflute_uses\":{},\"quick_heal_cnt\":{},\"slow_heal_cnt\":{},\"torch_cnt\":{},\"has_lantern\":{},\"lantern_pct\":",
+            ",\"slurper_head\":{},\"wearing_backpack\":{},\"is_insulated\":{},\"inv\":{{\"panflute_uses\":{},\"quick_heal_cnt\":{},\"slow_heal_cnt\":{},\"torch_cnt\":{},\"has_lantern\":{},\"lantern_pct\":",
             p.slurper_on_head,
             p.wearing_backpack,
+            p.is_insulated(),
             p.panflute_uses,
             p.quick_heal_cnt(),
             p.slow_heal_cnt(),
@@ -442,6 +449,8 @@ impl SimReplay {
                 m.unified_anim as u8
             );
             fmt_f32(&mut s, m.state_elapsed);
+            s.push_str(",\"secs_since_last_attack\":");
+            fmt_f32(&mut s, m.obs_secs_since_last_attack);
             let _ = write!(
                 s,
                 ",\"frame\":{},\"is_goal_target\":{},\"targeting\":{},\"hostile\":{},\"can_attack\":{},\"can_see\":{},\"atk\":{},\"burning\":{},\"sleeping\":{},\"variant\":{},\"fleeing\":{},\"debug_hp\":",

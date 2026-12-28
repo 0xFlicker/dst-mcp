@@ -9,7 +9,7 @@ pub const ENGINE_VERSION: &str = "0.2.0";
 pub const OBS_SCHEMA_VERSION: &str = "combat_v2";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 12;
+pub const SIM_SEMANTICS_REV: u32 = 13;
 
 // ---------------------------------------------------------------------------
 // Frozen `combat_v2` tensor & action dimensions
@@ -20,10 +20,10 @@ pub const TICKS_PER_ACTION: u32 = 3;
 pub const DT: f32 = 1.0 / 30.0;
 pub const ACTION_DT: f32 = (TICKS_PER_ACTION as f32) * DT;
 
-pub const SELF_DIM: usize = 68;
+pub const SELF_DIM: usize = 69;
 pub const GOAL_DIM: usize = 16;
 pub const MAX_MOBS: usize = 16;
-pub const MOB_FEAT_DIM: usize = 32;
+pub const MOB_FEAT_DIM: usize = 33;
 pub const MAX_HAZARDS: usize = 12;
 pub const HAZARD_FEAT_DIM: usize = 16;
 pub const MAX_LOOT: usize = 8;
@@ -33,13 +33,13 @@ pub const NUM_RAYS: usize = 16;
 pub const RAY_FEAT_DIM: usize = 4;
 
 pub const OFF_SELF: usize = 0;
-pub const OFF_GOAL: usize = OFF_SELF + SELF_DIM; // 68
-pub const OFF_MOBS: usize = OFF_GOAL + GOAL_DIM; // 84
-pub const OFF_HAZARDS: usize = OFF_MOBS + MAX_MOBS * MOB_FEAT_DIM; // 596
-pub const OFF_LOOT: usize = OFF_HAZARDS + MAX_HAZARDS * HAZARD_FEAT_DIM; // 788
-pub const OFF_RAYS: usize = OFF_LOOT + MAX_LOOT * LOOT_FEAT_DIM; // 884
-pub const OBS_DIM: usize = OFF_RAYS + NUM_RAYS * RAY_FEAT_DIM; // 948
-const _: () = assert!(OBS_DIM == 948);
+pub const OFF_GOAL: usize = OFF_SELF + SELF_DIM; // 69
+pub const OFF_MOBS: usize = OFF_GOAL + GOAL_DIM; // 85
+pub const OFF_HAZARDS: usize = OFF_MOBS + MAX_MOBS * MOB_FEAT_DIM; // 613
+pub const OFF_LOOT: usize = OFF_HAZARDS + MAX_HAZARDS * HAZARD_FEAT_DIM; // 805
+pub const OFF_RAYS: usize = OFF_LOOT + MAX_LOOT * LOOT_FEAT_DIM; // 901
+pub const OBS_DIM: usize = OFF_RAYS + NUM_RAYS * RAY_FEAT_DIM; // 965
+const _: () = assert!(OBS_DIM == 965);
 
 pub const SPECIES_COUNT: usize = 42;
 pub const NUM_UNIFIED_ANIMS: usize = 10;
@@ -965,6 +965,12 @@ pub const ARMORRUINS_ABSORB: f32 = 0.90;
 pub const ARMORRUINS_DURABILITY: f32 = 1260.0;
 pub const ARMORRUINS_SANITY_GAIN_PS: f32 = 3.3333 / 60.0;
 
+// Utility Body Equips (`rev 13`: Magiluminescence `amulet.lua:411,572-615`, `tuning.lua:207,2223`)
+pub const YELLOWAMULET_SPEED_MULT: f32 = 1.20;
+pub const YELLOWAMULET_FUEL_SECS: f32 = 480.0; // `TUNING.YELLOWAMULET_FUEL = total_day_time`
+pub const YELLOWAMULET_LIGHT_RADIUS: f32 = 2.0; // `yellowamuletlight` `SetRadius(2)`
+pub const YELLOWAMULET_SANITY_GAIN_PS: f32 = 100.0 / (300.0 * 10.0); // `DAPPERNESS_SMALL = +2.0/min`
+
 // Lights & Charlie
 pub const LANTERN_FULL_SECS: f32 = 468.0;
 pub const LANTERN_MIN_RADIUS: f32 = 3.0;
@@ -1013,6 +1019,7 @@ pub const BISHOP_BLAST_TICK: u32 = 31; // atk2_pst F1
 pub const BISHOP_BLAST_ACTIVE_TICKS: u32 = 18; // F31..F48 active hitbox!
 pub const BISHOP_BLAST_BASE_RADIUS: f32 = 2.0; // + target_r = 2.5u vs Wilson
 pub const BISHOP_ELECTRIC_BASE_DMG: f32 = 40.0; // * (1.5 + wetness) -> 60 dry / 100 wet
+pub const BISHOP_INSULATED_DAMAGE_MULT: f32 = 0.5; // `tuning.lua:603`, `bishop_charge.lua:186` -> 20.0 raw insulated!
 pub const ROOK_RAM_SPEED: f32 = 16.0;
 pub const ROOK_PAW_TIMEOUT_TICKS: u32 = 30;
 pub const ROOK_LOCK_TICK: u32 = 15;
@@ -1158,6 +1165,18 @@ pub struct SimConfig {
     pub ticks_per_step: u32,
     /// Scale factor for dense shaping reward (`1.0` default, `0.0` sparse outcome only).
     pub dense_reward_scale: f32,
+    /// `rev 13` optional Glass-Cannon 0-Hit Duelist teacher preset (strictly `false` by default for Val/Locked Test!).
+    pub glass_cannon_mode: bool,
+    /// Optional extra dense penalty per avoidable hit taken (`0.0` default = OFF).
+    pub glass_cannon_hit_penalty: f32,
+    /// Optional extra terminal bonus on `Outcome::Won` with `hits_taken == 0` (`0.0` default = OFF).
+    pub glass_cannon_zero_hit_bonus: f32,
+    /// Optional sudden-death avoidable-hit cap (`0` default = OFF; e.g. `1` or `2` ends episode as `WilsonDied`!).
+    pub glass_cannon_max_hits: u16,
+    /// Optional penalty for pointless rapid hand-swap thrash without swinging or moving (`0.0` default = OFF).
+    pub swap_thrash_penalty: f32,
+    /// Optional penalty for crafting duplicate armor/weapon when already well-equipped (`0.0` default = OFF).
+    pub craft_waste_penalty: f32,
     /// Auto-reset env inside vectorized pool on terminal transition.
     pub auto_reset: bool,
     /// Record per-step replay frames inside `CombatPool` (auto-enabled when `num_envs == 1 && !auto_reset`).
@@ -1184,6 +1203,12 @@ impl Default for SimConfig {
             max_ticks: 0,
             ticks_per_step: TICKS_PER_ACTION,
             dense_reward_scale: 1.0,
+            glass_cannon_mode: false,
+            glass_cannon_hit_penalty: 0.0,
+            glass_cannon_zero_hit_bonus: 0.0,
+            glass_cannon_max_hits: 0,
+            swap_thrash_penalty: 0.0,
+            craft_waste_penalty: 0.0,
             auto_reset: true,
             record_replay: false,
         }
@@ -1328,6 +1353,45 @@ impl SimConfig {
                 self.dense_reward_scale = d;
             }
         }
+        if let Some(b) = val.get_bool("glass_cannon_mode") {
+            self.glass_cannon_mode = b;
+            if b {
+                if val.get("glass_cannon_hit_penalty").is_none() && self.glass_cannon_hit_penalty <= 0.0 {
+                    self.glass_cannon_hit_penalty = 8.0;
+                }
+                if val.get("glass_cannon_zero_hit_bonus").is_none() && self.glass_cannon_zero_hit_bonus <= 0.0 {
+                    self.glass_cannon_zero_hit_bonus = 24.0;
+                }
+                if val.get("glass_cannon_max_hits").is_none() && self.glass_cannon_max_hits == 0 {
+                    self.glass_cannon_max_hits = 2;
+                }
+            } else {
+                if val.get("glass_cannon_hit_penalty").is_none() {
+                    self.glass_cannon_hit_penalty = 0.0;
+                }
+                if val.get("glass_cannon_zero_hit_bonus").is_none() {
+                    self.glass_cannon_zero_hit_bonus = 0.0;
+                }
+                if val.get("glass_cannon_max_hits").is_none() {
+                    self.glass_cannon_max_hits = 0;
+                }
+            }
+        }
+        if let Some(v) = val.get_f32("glass_cannon_hit_penalty") {
+            self.glass_cannon_hit_penalty = v.clamp(0.0, 50.0);
+        }
+        if let Some(v) = val.get_f32("glass_cannon_zero_hit_bonus") {
+            self.glass_cannon_zero_hit_bonus = v.clamp(0.0, 100.0);
+        }
+        if let Some(u) = val.get_u32("glass_cannon_max_hits") {
+            self.glass_cannon_max_hits = u.min(100) as u16;
+        }
+        if let Some(v) = val.get_f32("swap_thrash_penalty") {
+            self.swap_thrash_penalty = v.clamp(0.0, 10.0);
+        }
+        if let Some(v) = val.get_f32("craft_waste_penalty") {
+            self.craft_waste_penalty = v.clamp(0.0, 10.0);
+        }
         if let Some(v) = val.get_f32("rtt_mean_ms") {
             self.latency.mean_ms = v.clamp(0.0, 2000.0);
         }
@@ -1352,16 +1416,16 @@ impl SimConfig {
 // ---------------------------------------------------------------------------
 
 pub const OBS_SCHEMA_SPEC: &str = concat!(
-    "combat_v2:948:species=42:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
-    "self[68]=hp,hun,san,vx,vz,fcos,fsin,spd_m,mv,busy,atk,sw_el,flinch,craft,",
+    "combat_v2:965:species=42:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
+    "self[69]=hp,hun,san,vx,vz,fcos,fsin,spd_m,mv,busy,atk,sw_el,flinch,craft,",
     "road,web,lit,lval,glow,need_lit,dark_s,fire_dmg,wet,elec_frz,meat,chill,",
     "hands_role4,eq_dmg,eq_pct,eq_hits,eq_rng,eq_ign,eq_san,",
     "inv_dmg,inv_hits,wpn_delta,bk_wpn,has_spd,spd_bon,",
     "hd_abs,hd_pct,bd_abs,bd_pct,eff_dr,sp_hd,sp_hd_abs,sp_bd,sp_bd_abs,",
     "slurp_hd,bp,has_lan,lan_pct,tor_cnt,toss_sk,pf_u,qheal,sheal,glow_c,bulb_c,",
-    "c_tor,c_hd,c_bd,c_wpn,free_sl,c_wpn_dmg;",
+    "c_tor,c_hd,c_bd,c_wpn,free_sl,c_wpn_dmg,is_insul;",
     "goal[16]=mode4,fdx,fdz,has_flee,has_tgt,allow_pf,allow_cr,pres_bp,heal_ok,budget,loot_urg,loot_want,loot_rem;",
-    "mobs[16x32]=valid,sp42,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee;",
+    "mobs[16x33]=valid,sp42,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee,secs_last_atk;",
     "hazards[12x16]=valid,kind18,rx,rz,dist,vx,vz,rad,dmg,light,inter,active,age,see,destr,res;",
     "loot[8x12]=valid,kind4,rx,rz,dist,urg,want,can_pick,contested,edible,fire_dng,age;",
     "rays[16x4]=ground_obs_clr,web_clr,light_cov,road_ahead;"
@@ -1447,6 +1511,11 @@ pub const fn compute_engine_fingerprint() -> u64 {
     h = fnv1a_u64(h, WILSON_STUNLOCK_RARELY_TICKS as u64);
     h = fnv1a_u64(h, FIRE_TIMESTART_SECS.to_bits() as u64);
     h = fnv1a_u64(h, SPRING_FIRE_RANGE_MOD.to_bits() as u64);
+    h = fnv1a_u64(h, BISHOP_INSULATED_DAMAGE_MULT.to_bits() as u64);
+    h = fnv1a_u64(h, YELLOWAMULET_SPEED_MULT.to_bits() as u64);
+    h = fnv1a_u64(h, YELLOWAMULET_FUEL_SECS.to_bits() as u64);
+    h = fnv1a_u64(h, YELLOWAMULET_LIGHT_RADIUS.to_bits() as u64);
+    h = fnv1a_u64(h, YELLOWAMULET_SANITY_GAIN_PS.to_bits() as u64);
     h
 }
 

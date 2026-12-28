@@ -166,10 +166,14 @@ pub const SCENARIOS: &[ScenarioDef] = &[
     ScenarioDef { id: 79, stage: 2, name: "s2_lightninggoat_herd", goal_mode: GoalMode::EngageTarget, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
     ScenarioDef { id: 80, stage: 2, name: "s2_tallbird_night", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
     ScenarioDef { id: 81, stage: 2, name: "s2_bishop_cardinal_z", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
+
+    // --- `SIM_SEMANTICS_REV = 13` Insulated Charged Goat (Night) & Uninsulated Charged Goat Evade (IDs 82..=83) ---
+    ScenarioDef { id: 82, stage: 2, name: "s2_lightninggoat_charged_night_insulated", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+    ScenarioDef { id: 83, stage: 2, name: "s2_lightninggoat_charged_uninsulated_evade", goal_mode: GoalMode::EvadeAndEscape, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
 ];
 
 pub const SCENARIO_COUNT: usize = SCENARIOS.len();
-const _: () = assert!(SCENARIO_COUNT == 82);
+const _: () = assert!(SCENARIO_COUNT == 84);
 
 const STAGE1_IDS: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
@@ -177,7 +181,7 @@ const STAGE1_IDS: &[u32] = &[
 ];
 const STAGE2_IDS: &[u32] = &[
     40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-    68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81,
+    68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81, 82, 83,
 ];
 const STAGE3_IDS: &[u32] = &[60, 61, 62, 63, 64, 65, 66, 67, 75];
 
@@ -223,14 +227,15 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
             "singles" => STAGE1_IDS,
             "groups" => &[
                 40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58,
-                68, 69, 70, 71, 72, 73, 74, 78, 80, 81,
+                68, 69, 70, 71, 72, 73, 74, 78, 80, 81, 82,
             ],
             "herds" => &[43, 44, 52, 79],
             "waves" => &[60, 61, 62, 63, 64, 75],
             "ruins" => &[42, 50, 53, 54, 55, 65, 66, 74],
-            "escape" => &[59, 67],
+            "escape" => &[59, 67, 83],
             "gear_loot" | "v2" => &[68, 69, 70, 71, 72, 73, 74, 75],
             "rev12" => &[76, 77, 78, 79, 80, 81],
+            "rev13" => &[82, 83],
             other => {
                 if let Some(id) = scenario_id_by_name(other) {
                     return id;
@@ -515,10 +520,11 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
     kit.golden_pickaxe_uses = 0.0;
     kit.shovel_uses = 0.0;
 
-    // Sample across abstract DST combat weapon spectrum (rev 9: exclude `RuinsBat` whose 20%
-    // shadow-tentacle proc is unmodeled, while keeping `NightSword`, `Hambat`, `TentacleSpike`,
-    // `BatBat`, `Spear`, `Axe`, `GoldenAxe`, `Pickaxe`!).
-    match rng.range_u32(10) {
+    // `rev 13`: Sample across abstract DST combat weapon spectrum — strong balanced coverage of
+    // Axe (27.2), Spear (34.0), and Ham Bat (59.5) plus RuinsBat (59.5, 1.10x speed; conservative
+    // deterministic stats w/o relying on 20% tentacle proc), TentacleSpike, BatBat, NightSword,
+    // GoldenAxe, Pickaxe!
+    match rng.range_u32(12) {
         0 | 1 => {
             kit.initial_hands = WeaponKind::Axe;
             kit.axe_uses = rng.range_f32(35.0, AXE_USES);
@@ -538,16 +544,20 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
             kit.initial_hands = WeaponKind::Spear;
             kit.spear_uses = rng.range_f32(55.0, SPEAR_USES);
         }
-        6 => {
+        6 | 7 => {
             kit.initial_hands = WeaponKind::Hambat;
             kit.has_hambat = true;
-            kit.hambat_freshness = rng.range_f32(0.30, 1.0);
+            kit.hambat_freshness = rng.range_f32(0.45, 1.0);
         }
-        7 => {
+        8 => {
+            kit.initial_hands = WeaponKind::RuinsBat;
+            kit.ruins_bat_uses = rng.range_f32(60.0, RUINS_BAT_USES);
+        }
+        9 => {
             kit.initial_hands = WeaponKind::TentacleSpike;
             kit.tentaclespike_uses = rng.range_f32(35.0, TENTACLESPIKE_USES);
         }
-        8 => {
+        10 => {
             kit.initial_hands = WeaponKind::BatBat;
             kit.batbat_uses = rng.range_f32(25.0, BATBAT_USES);
         }
@@ -556,21 +566,19 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
             kit.nightsword_uses = rng.range_f32(35.0, NIGHTSWORD_USES);
         }
     }
-    if rng.chance(0.18) {
-        kit.has_cane = true;
-    }
 
-    // Randomize across abstract head/body armor kinds (rev 9: exclude `RuinsHat` whose 33%
-    // forcefield proc is unmodeled, keeping `FootballHat`, `SlurtleHat`, `ArmorGrass`,
-    // `ArmorWood`, `ArmorMarble`, `ArmorRuins`!).
+    // `rev 13`: Randomize across full early-to-endgame DST armor spectrum including Thulecite
+    // (`RuinsHat` 90%/840 dur conservative deterministic base, `ArmorRuins` 90%/1260 dur +3.33/min san),
+    // `FootballHat`, `SlurtleHat`, `ArmorWood`, `ArmorGrass`, `ArmorMarble`, plus high-durability spares!
     let sample_head_kind = |rng: &mut Rng| -> ArmorKind {
-        match rng.range_u32(6) {
+        match rng.range_u32(8) {
             0..=4 => ArmorKind::FootballHat,
-            _ => ArmorKind::SlurtleHat,
+            5 => ArmorKind::SlurtleHat,
+            _ => ArmorKind::RuinsHat,
         }
     };
     let sample_body_kind = |rng: &mut Rng| -> ArmorKind {
-        match rng.range_u32(8) {
+        match rng.range_u32(10) {
             0..=4 => ArmorKind::ArmorWood,
             5 => ArmorKind::ArmorGrass,
             6 => ArmorKind::ArmorMarble,
@@ -580,19 +588,22 @@ fn configure_random_weapon_armor(kit: &mut StartingKit, cfg: &SimConfig, rng: &m
     match rng.range_u32(3) {
         0 => {
             kit.body_kind = sample_body_kind(rng);
-            kit.body_pct = rng.range_f32(0.45, 1.0);
+            kit.body_pct = rng.range_f32(0.50, 1.0);
             kit.head_pct = 0.0;
         }
         1 => {
             kit.head_kind = sample_head_kind(rng);
-            kit.head_pct = rng.range_f32(0.45, 1.0);
+            kit.head_pct = rng.range_f32(0.50, 1.0);
             kit.body_pct = 0.0;
         }
         _ => {
             kit.head_kind = sample_head_kind(rng);
             kit.body_kind = sample_body_kind(rng);
-            kit.head_pct = rng.range_f32(0.45, 1.0);
-            kit.body_pct = rng.range_f32(0.45, 1.0);
+            kit.head_pct = rng.range_f32(0.50, 1.0);
+            kit.body_pct = rng.range_f32(0.50, 1.0);
+            if rng.chance(0.25) {
+                kit.spare_head_pieces.push(ArmorPiece::full(sample_head_kind(rng)));
+            }
         }
     }
 }
@@ -636,8 +647,8 @@ pub fn build_scenario(
     };
 
     let arena_idx = choose_arena_idx_for(&bank, effective_is_cave, effective_arch, cfg.arena_index, rng);
-    let mut needs_light = effective_is_cave || matches!(def.id, 78 | 80);
-    if cfg.randomize && !effective_is_cave && !matches!(def.id, 44 | 50 | 59 | 78 | 80) && rng.chance(0.15) {
+    let mut needs_light = effective_is_cave || matches!(def.id, 78 | 80 | 82);
+    if cfg.randomize && !effective_is_cave && !matches!(def.id, 44 | 50 | 59 | 78 | 80 | 82 | 83) && rng.chance(0.15) {
         needs_light = true;
     }
     let mut arena = ArenaState::new(bank, arena_idx, needs_light);
@@ -2170,7 +2181,7 @@ pub fn build_scenario(
             (px, pz)
         }
         // 81: `s2_bishop_cardinal_z` — Bishop spawned strictly along cardinal `±z` (`d = 12..16u`)!
-        _ => {
+        81 => {
             if cfg.randomize {
                 configure_random_weapon_armor(&mut kit, cfg, rng);
             } else {
@@ -2188,11 +2199,161 @@ pub fn build_scenario(
             goal.max_ticks = 180 * TICK_RATE_HZ;
             (px, pz)
         }
+        // 82: `s2_lightninggoat_charged_night_insulated` — Exact Pass 1 & Pass 2 live human trial mirror!
+        // `eyebrellahat` (`head_insulated = true`, `head_absorb = 0.0`) + `armorwood` + carried `lantern` + `torch`!
+        // Zero melee retaliation shock, zero electrocute stun -> clean 2-hit kiting under dropped lantern!
+        82 => {
+            arena.needs_light = true;
+            kit.head_insulated = true;
+            kit.head_pct = 0.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.axe_uses = 0.0;
+            if cfg.randomize {
+                match rng.range_u32(4) {
+                    0 => {
+                        kit.initial_hands = WeaponKind::Axe;
+                        kit.axe_uses = AXE_USES;
+                    }
+                    1 => {
+                        kit.initial_hands = WeaponKind::Spear;
+                        kit.spear_uses = SPEAR_USES;
+                    }
+                    _ => {
+                        kit.initial_hands = WeaponKind::Hambat;
+                        kit.has_hambat = true;
+                        kit.hambat_freshness = rng.range_f32(0.65, 1.0);
+                    }
+                }
+            } else {
+                kit.initial_hands = WeaponKind::Hambat;
+                kit.has_hambat = true;
+                kit.hambat_freshness = 0.95;
+            }
+            kit.has_lantern_carried = true;
+            kit.lantern_pct = 0.85;
+            kit.bulb_cnt = 4;
+            kit.torch_cnt = 1;
+            kit.twigs_cnt = 2;
+            kit.grass_cnt = 2;
+            goal.heal_allowed = false;
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 7.0, 11.5, rng);
+            let start_asleep = !cfg.randomize || rng.chance(0.70);
+            let mut m = Mob::spawn(
+                alloc_mob(),
+                SpeciesId::LightningGoatCharged,
+                spots[0].0,
+                spots[0].1,
+                !start_asleep,
+                false,
+                rng,
+            );
+            if start_asleep {
+                m.natural_sleep = true;
+                m.sleep_rem_secs = 2.5;
+                m.retarget_ticks = 15;
+                m.enter_state(MobState::Sleeping, 99999);
+            }
+            mobs.push(m);
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 83: `s2_lightninggoat_charged_uninsulated_evade` — Uninsulated (`is_insulated = false`)
+        // Charged Volt Goat(s) in `EvadeAndEscape` mode so `r6` learns to disengage cleanly when uninsulated!
+        _ => {
+            kit.head_insulated = false;
+            kit.body_insulated = false;
+            kit.head_kind = ArmorKind::FootballHat;
+            kit.head_pct = 1.0;
+            kit.body_kind = ArmorKind::ArmorWood;
+            kit.body_pct = 1.0;
+            kit.initial_hands = WeaponKind::Axe;
+            kit.axe_uses = AXE_USES;
+            if cfg.randomize && rng.chance(0.35) {
+                arena.needs_light = true;
+                kit.has_lantern_carried = true;
+                kit.lantern_pct = 0.80;
+                kit.torch_cnt = 1;
+            }
+            let n_goats = if cfg.randomize && rng.chance(0.50) { 2 } else { 1 };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, n_goats, 6.0, 10.0, rng);
+            let (fx, fz) = approach_unit(spots[0].0, spots[0].1, px, pz);
+            goal.flee_dx = fx;
+            goal.flee_dz = fz;
+            goal.has_flee_bearing = true;
+            goal.escape_target_dist = 18.0;
+            for (gx, gz) in spots {
+                mobs.push(Mob::spawn(
+                    alloc_mob(),
+                    SpeciesId::LightningGoatCharged,
+                    gx,
+                    gz,
+                    true,
+                    false,
+                    rng,
+                ));
+            }
+            goal.max_ticks = 90 * TICK_RATE_HZ;
+            (px, pz)
+        }
     };
 
-    // `rev 8` / `combat_v2`: Realistic verb-exercising early-game kit randomization (`cfg.randomize == true` ONLY,
+    // `rev 8` / `rev 13`: Realistic verb-exercising early/mid/late kit randomization (`cfg.randomize == true` ONLY,
     // leaving Val `randomize == false` 100% pure live-trial aligned!).
-    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=81) {
+    if cfg.randomize {
+        // (7) `rev 13` (`#513`): Walking Cane / Lazy Explorer (`1.25x` speed-swap) on ~32% of
+        //     randomized Stage 1/2/3 runs (keeping 68% non-cane `1.0x` and 100% Val untouched!).
+        let cane_eligible = !matches!(def.id, 17 | 18 | 70);
+        if cane_eligible && !kit.has_cane && rng.chance(0.32) {
+            kit.has_cane = true;
+        }
+        // (8) `rev 13` (`#516`): Magiluminescence (`yellowamulet`: `1.20x` speed, `2.0u` hands-free light,
+        //     `+2/min` sanity) + Head Armor (`FootballHat` or `RuinsHat`) on ~25% of mid/late & Ruins runs!
+        let yellowamulet_eligible = !kit.wearing_backpack
+            && !kit.body_insulated
+            && !goal.preserve_backpack
+            && !matches!(def.id, 68 | 78 | 82 | 83)
+            && (def.stage >= 2 || matches!(def.id, 23 | 25 | 27 | 29 | 31 | 33 | 35 | 36 | 38));
+        if yellowamulet_eligible && rng.chance(0.25) {
+            kit.wearing_yellowamulet = true;
+            kit.yellowamulet_pct = rng.range_f32(0.35, 1.0);
+            kit.body_pct = 0.0;
+            kit.head_insulated = false;
+            if kit.head_pct < 0.70 {
+                kit.head_kind = if rng.chance(0.40) {
+                    ArmorKind::RuinsHat
+                } else {
+                    ArmorKind::FootballHat
+                };
+                kit.head_pct = rng.range_f32(0.75, 1.0);
+            }
+            if def.stage >= 2 && kit.spare_hats == 0 && kit.spare_head_pieces.is_empty() && rng.chance(0.35) {
+                kit.spare_head_pieces.push(ArmorPiece::full(kit.head_kind));
+            }
+        }
+        // (9) `rev 13` (`#511`): Negative-craft discipline — on 25% of randomized fights where Wilson
+        //     ALREADY wears healthy full armor, include craft mats (`pigskin + rope` or `logs + rope`)
+        //     so `can_craft_*_armor == 1.0` while armored and the policy learns NOT to wastefully craft!
+        if def.goal_mode != GoalMode::EvadeAndEscape
+            && !matches!(def.id, 68)
+            && (kit.head_pct >= 0.75 || kit.body_pct >= 0.75)
+            && rng.chance(0.25)
+        {
+            kit.knows_footballhat = true;
+            kit.knows_armorwood = true;
+            if rng.chance(0.50) {
+                kit.pigskin_cnt = kit.pigskin_cnt.max(1);
+                kit.rope_cnt = kit.rope_cnt.max(1);
+            } else {
+                kit.logs_cnt = kit.logs_cnt.max(8);
+                kit.rope_cnt = kit.rope_cnt.max(2);
+            }
+        }
+    }
+
+    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=83) {
         // (1) Low-durability starter weapon + backup weapon OR craft materials (20%)
         if def.id != SpeciesId::Mole as u32 && kit.spare_axes == 0 && rng.chance(0.20) {
             match kit.initial_hands {
