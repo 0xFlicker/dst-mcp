@@ -135,7 +135,7 @@ def export_ag_student_to_lua(
     sha256 = h_full.hexdigest()
 
     lines = [
-        "-- Auto-generated Ancient Guardian (ag_v2) int8 RK Lua 5.1.4 weight bundle (zero external deps)",
+        "-- Auto-generated Boss Specialist pure-Lua int8 RK weight bundle (open-source, offline-trained, zero network/external deps).",
         "local _M = {",
         f'  obs_schema_version = "{OBS_SCHEMA_VERSION}",',
         f'  obs_schema_hash = "{schema_hex}",',
