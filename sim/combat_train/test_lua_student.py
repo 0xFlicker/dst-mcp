@@ -881,7 +881,7 @@ do
   assert(math.abs(r_p2a.obs[33] - 0.04) < 1e-6, "round_half_even(2.5) expected 2 -> 0.04, got " .. tostring(r_p2a.obs[33]))
   local saw_hz13_gear, saw_tm_contested = false, false
   for k = 1, 8 do
-    local b = 788 + (k - 1) * 12
+    local b = {LOOT_OFFSET} + (k - 1) * {LOOT_FEAT_DIM}
     if r_p2a.loot_guids[k] == "hz13" then
       assert(r_p2a.obs[b + 2] == 0, "hazard kind_id=13 routed to loot must have kind_id=0 (DROPPED_GEAR), got " .. tostring(r_p2a.obs[b + 2]))
       saw_hz13_gear = true
@@ -938,7 +938,7 @@ for i = 1, #FRAMES do
   local eres = enc.extract_frame(fr)
   last_px, last_pz = eres.px, eres.pz
 
-  lines[#lines+1] = "ENC_OBS " .. i .. " " .. csv_nums(eres.obs, 948)
+  lines[#lines+1] = "ENC_OBS " .. i .. " " .. csv_nums(eres.obs, {OBS_DIM})
   lines[#lines+1] = "ENC_MM " .. i .. " " .. csv_nums(eres.move_mask, 17)
   lines[#lines+1] = "ENC_VM " .. i .. " " .. csv_nums(eres.verb_mask, 44)
   lines[#lines+1] = "ENC_SG " .. i .. " " .. csv_strs(eres.slot_guids, 16)
