@@ -413,6 +413,7 @@ def discover_human_demos(
     *,
     trial_log_name: str = "trial_log.jsonl",
     verdicts: Optional[Sequence[str]] = ("keep",),
+    modes: Optional[Sequence[str]] = ("human",),
     include_run_ids: Sequence[str] = (),
     scenarios: Optional[Sequence[str]] = None,
     weapons: Optional[Sequence[str]] = None,
@@ -426,6 +427,7 @@ def discover_human_demos(
         return []
 
     verdict_set = {str(v).strip().lower() for v in verdicts} if verdicts is not None else None
+    mode_set = {str(m).strip().lower() for m in modes} if modes is not None else None
     include_set = {str(r).strip() for r in include_run_ids}
     scenario_set = {str(s).strip().lower() for s in scenarios} if scenarios is not None else None
     sh = str(shard or "all").strip().lower()
@@ -451,8 +453,11 @@ def discover_human_demos(
             if not run_id or run_id in seen_ids:
                 continue
             verdict = str(row.get("verdict") or "").strip().lower()
+            mode = str(row.get("mode") or ("ai" if run_id.lower().startswith("ai-") else "human")).strip().lower()
             if run_id not in include_set:
                 if verdict_set is not None and verdict not in verdict_set:
+                    continue
+                if mode_set is not None and mode not in mode_set:
                     continue
             scenario = str(row.get("scenario") or "").strip()
             weapon = str(row.get("weapon") or "").strip()

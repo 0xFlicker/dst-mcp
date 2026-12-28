@@ -168,6 +168,8 @@ class CombatRewardConfig:
     beefalo_split_m3_bonus: float = 6.0  # One-shot HWM: clean melee hit on isolated chasing beefalo (#186)
     clean_first_kill_bonus: float = 5.0  # One-shot HWM: first kill in multi-mob fight with <=2 hits taken (#186)
     multi_mob_kill_bonus: float = 0.0    # Bounded per-kill focus-fire bonus in multi-mob fights (capped <=6 kills/ep, #444)
+    lantern_loop_pen: float = 0.0        # Penalize DROP<->PICKUP_LANTERN within 2.0s or DROP_LANTERN with 0 visible hostiles (#576)
+    focus_fire_bonus: float = 0.0        # Bounded per-hit bonus (<=32/ep) for staying on same target when >=2 hostiles alive (#576)
     rust_reward_weight: float = 0.75     # Balanced with kiting/low-hit shaping (prevents face-tank dominance)
 
     def validate(self) -> None:
@@ -194,8 +196,13 @@ class CombatRewardConfig:
             or self.multi_mob_kill_bonus < 0.0
         ):
             raise ValueError("HWM milestone bonuses must be >= 0")
-        if self.craft_cancel_pen < 0.0 or self.lantern_toggle_pen < 0.0:
-            raise ValueError("craft_cancel_pen and lantern_toggle_pen must be >= 0")
+        if (
+            self.craft_cancel_pen < 0.0
+            or self.lantern_toggle_pen < 0.0
+            or self.lantern_loop_pen < 0.0
+            or self.focus_fire_bonus < 0.0
+        ):
+            raise ValueError("craft_cancel_pen, lantern_toggle_pen, lantern_loop_pen, and focus_fire_bonus must be >= 0")
         if self.hp_heal_coef > 0.0 and self.hp_heal_coef > 0.9 * self.hp_loss_coef + 1e-12:
             raise ValueError(
                 f"Anti-reward-hacking guard violated: hp_heal_coef ({self.hp_heal_coef}) "
@@ -269,6 +276,16 @@ class HwmMilestoneTracker:
         # Rapid torch<->weapon toggle thrash tracker (0=none, 1=EQUIP_TORCH, 2=TOSS_TORCH, 3=PICKUP_TORCH, 4=EQUIP_BEST_WEAPON)
         self.last_toggle_kind = np.zeros((self.num_envs,), dtype=np.int8)
         self.last_toggle_step = np.full((self.num_envs,), -1000, dtype=np.int32)
+        # Lantern drop<->pickup loop tracker (0=none, 1=DROP_LANTERN, 2=PICKUP_LANTERN) (#576)
+        self.last_lantern_kind = np.zeros((self.num_envs,), dtype=np.int8)
+        self.last_lantern_step = np.full((self.num_envs,), -1000, dtype=np.int32)
+        # Multi-mob focus-fire target lock tracker (client-visible obs only, capped <=32 hits/ep) (#576)
+        self.last_focus_slot = np.full((self.num_envs,), -1, dtype=np.int8)
+        self.last_focus_sp = np.full((self.num_envs,), -1, dtype=np.int16)
+        self.last_focus_x = np.zeros((self.num_envs,), dtype=np.float32)
+        self.last_focus_z = np.zeros((self.num_envs,), dtype=np.float32)
+        self.last_focus_step = np.full((self.num_envs,), -1000, dtype=np.int32)
+        self.focus_paid_ep = np.zeros((self.num_envs,), dtype=np.int32)
 
     def reset_env(self, idx: int) -> None:
         self.step_in_ep[idx] = 0
@@ -282,6 +299,125 @@ class HwmMilestoneTracker:
         self.paid_first_kill[idx] = False
         self.last_toggle_kind[idx] = 0
         self.last_toggle_step[idx] = -1000
+        self.last_lantern_kind[idx] = 0
+        self.last_lantern_step[idx] = -1000
+        self.last_focus_slot[idx] = -1
+        self.last_focus_sp[idx] = -1
+        self.last_focus_x[idx] = 0.0
+        self.last_focus_z[idx] = 0.0
+        self.last_focus_step[idx] = -1000
+        self.focus_paid_ep[idx] = 0
+
+    def _apply_lantern_loop_pen(
+        self,
+        out_row: np.ndarray,
+        verbs_t: Optional[np.ndarray],
+        mobs_pre_t: np.ndarray,
+        is_done_t: np.ndarray,
+        cfg: CombatRewardConfig,
+        ticks_per_step: int,
+    ) -> None:
+        """Penalize DROP<->PICKUP_LANTERN toggles within 2.0s or DROP_LANTERN with 0 visible hostile/target mobs (#576)."""
+        if cfg.lantern_loop_pen <= 0.0 or verbs_t is None:
+            return
+        is_lan = (~is_done_t) & ((verbs_t == V_DROP_LANTERN) | (verbs_t == V_PICKUP_LANTERN))
+        idxs = np.flatnonzero(is_lan)
+        if idxs.size == 0:
+            return
+        pen = float(cfg.lantern_loop_pen)
+        window_steps = max(1, int(round(2.0 * 30.0 / max(1, int(ticks_per_step)))))
+        for i in idxs:
+            cur_k = 1 if int(verbs_t[i]) == V_DROP_LANTERN else 2
+            prev_k = int(self.last_lantern_kind[i])
+            dt = int(self.step_in_ep[i] - self.last_lantern_step[i])
+            is_rapid_toggle = (prev_k != 0) and (prev_k != cur_k) and (dt <= window_steps)
+            is_zero_hostile_drop = False
+            if cur_k == 1:
+                sp_i = np.rint(mobs_pre_t[i, :, 1]).astype(np.int32)
+                vis_h = (
+                    (mobs_pre_t[i, :, 0] > 0.5)
+                    & (sp_i != 17)
+                    & (sp_i != 18)
+                    & (mobs_pre_t[i, :, 15] > 0.5)
+                    & (
+                        (mobs_pre_t[i, :, 11] > 0.5)
+                        | (mobs_pre_t[i, :, 12] > 0.5)
+                        | (mobs_pre_t[i, :, 13] > 0.5)
+                    )
+                )
+                is_zero_hostile_drop = not bool(np.any(vis_h))
+            if is_rapid_toggle or is_zero_hostile_drop:
+                out_row[i] -= pen
+            self.last_lantern_kind[i] = cur_k
+            self.last_lantern_step[i] = self.step_in_ep[i]
+
+    def _apply_focus_fire_bonus(
+        self,
+        out_row: np.ndarray,
+        verbs_t: Optional[np.ndarray],
+        mobs_pre_t: np.ndarray,
+        mobs_post_t: np.ndarray,
+        rust_rew_t: np.ndarray,
+        is_done_t: np.ndarray,
+        not_escape_t: np.ndarray,
+        kill_occurred_t: np.ndarray,
+        cfg: CombatRewardConfig,
+        ticks_per_step: int,
+    ) -> None:
+        """Bounded per-hit bonus (<=32/ep) for landing damage on the same engaged target when >=2 hostiles alive (#576)."""
+        if cfg.focus_fire_bonus <= 0.0 or verbs_t is None:
+            return
+        is_atk = (~is_done_t) & not_escape_t & (verbs_t >= ATTACK_SLOT_OFFSET) & (verbs_t < LOOT_SLOT_OFFSET)
+        idxs = np.flatnonzero(is_atk)
+        if idxs.size > 0:
+            bonus_val = float(cfg.focus_fire_bonus)
+            min_dt = max(1, int(round(0.35 * 30.0 / max(1, int(ticks_per_step)))))
+            max_dt = max(min_dt + 1, int(round(8.0 * 30.0 / max(1, int(ticks_per_step)))))
+            for i in idxs:
+                sp_all = np.rint(mobs_pre_t[i, :, 1]).astype(np.int32)
+                hostile_alive = (
+                    (mobs_pre_t[i, :, 0] > 0.5)
+                    & (sp_all != 17)
+                    & (sp_all != 18)
+                    & (
+                        (mobs_pre_t[i, :, 11] > 0.5)
+                        | (mobs_pre_t[i, :, 12] > 0.5)
+                        | (mobs_pre_t[i, :, 13] > 0.5)
+                    )
+                )
+                if int(hostile_alive.sum()) < 2:
+                    continue
+                slot_k = int(verbs_t[i]) - ATTACK_SLOT_OFFSET
+                if not (bool(hostile_alive[slot_k]) and float(mobs_pre_t[i, slot_k, 15]) > 0.5):
+                    continue
+                in_melee = (float(mobs_pre_t[i, slot_k, 31]) > 0.5) or (float(mobs_pre_t[i, slot_k, 4]) * 25.0 <= 4.2)
+                tgt_flinch = float(mobs_post_t[i, slot_k, 16 + 5]) > 0.5
+                dmg_receipt = float(rust_rew_t[i]) > 0.015
+                if not (in_melee and (tgt_flinch or dmg_receipt)):
+                    continue
+                prev_slot = int(self.last_focus_slot[i])
+                dt = int(self.step_in_ep[i] - self.last_focus_step[i])
+                if prev_slot >= 0 and dt < min_dt:
+                    continue
+                sp_k = int(sp_all[slot_k])
+                dx = float(mobs_pre_t[i, slot_k, 2]) * 25.0
+                dz = float(mobs_pre_t[i, slot_k, 3]) * 25.0
+                same_target = False
+                if prev_slot >= 0 and dt <= max_dt and sp_k == int(self.last_focus_sp[i]):
+                    if slot_k == prev_slot:
+                        same_target = True
+                    else:
+                        same_target = math.hypot(dx - float(self.last_focus_x[i]), dz - float(self.last_focus_z[i])) <= 2.5
+                if same_target and int(self.focus_paid_ep[i]) < 32:
+                    out_row[i] += bonus_val
+                    self.focus_paid_ep[i] += 1
+                self.last_focus_slot[i] = slot_k
+                self.last_focus_sp[i] = sp_k
+                self.last_focus_x[i] = dx
+                self.last_focus_z[i] = dz
+                self.last_focus_step[i] = self.step_in_ep[i]
+        if np.any(kill_occurred_t):
+            self.last_focus_slot[kill_occurred_t] = -1
 
     def _apply_toggle_pen(
         self,
@@ -340,6 +476,7 @@ class HwmMilestoneTracker:
         verbs: Optional[np.ndarray] = None,
         step_hits_delta: Optional[np.ndarray] = None,
         step_kills_delta: Optional[np.ndarray] = None,
+        ticks_per_step: int = 3,
     ) -> np.ndarray:
         N = pre_obs.shape[0]
         if N != self.num_envs:
@@ -435,8 +572,13 @@ class HwmMilestoneTracker:
                     self.paid_m3[i] = True
 
         # 2. Clean First-Kill & Bounded Multi-Mob Focus-Fire Kill milestones on non-escape episodes
-        if cfg.clean_first_kill_bonus > 0.0 or cfg.multi_mob_kill_bonus > 0.0:
-            not_escape = pre_obs[:, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] < 0.5
+        not_escape = pre_obs[:, GOAL_OFFSET + GOAL_EVADE_AND_ESCAPE] < 0.5
+        need_kills = (
+            cfg.clean_first_kill_bonus > 0.0
+            or cfg.multi_mob_kill_bonus > 0.0
+            or cfg.focus_fire_bonus > 0.0
+        )
+        if need_kills:
             if step_kills_delta is not None:
                 kills_n = np.maximum(0, step_kills_delta.astype(np.int32))
                 kill_occurred = kills_n > 0
@@ -461,9 +603,15 @@ class HwmMilestoneTracker:
                     pay_k = np.minimum(kills_n[mm_cand], 6 - self.kills_paid_ep[mm_cand])
                     bonus[mm_cand] += float(cfg.multi_mob_kill_bonus) * pay_k.astype(np.float32)
                     self.kills_paid_ep[mm_cand] += pay_k
+        else:
+            kill_occurred = np.zeros((N,), dtype=bool)
 
-        # 3. Anti-thrash rapid torch<->weapon / toss<->pickup reversal guard
+        # 3. Anti-thrash rapid torch<->weapon, lantern-loop, and multi-mob focus-fire shaping
         self._apply_toggle_pen(bonus, verbs, pre_obs, is_done, cfg)
+        self._apply_lantern_loop_pen(bonus, verbs, mobs_pre, is_done, cfg, ticks_per_step)
+        self._apply_focus_fire_bonus(
+            bonus, verbs, mobs_pre, mobs_post, rust_rewards, is_done, not_escape, kill_occurred, cfg, ticks_per_step
+        )
 
         self.step_in_ep += 1
         done_idxs = np.flatnonzero(is_done)
@@ -481,6 +629,7 @@ class HwmMilestoneTracker:
         verbs: Optional[np.ndarray] = None,
         step_hits_delta: Optional[np.ndarray] = None,
         step_kills_delta: Optional[np.ndarray] = None,
+        ticks_per_step: int = 3,
     ) -> np.ndarray:
         """Vectorized `[T, N]` HWM milestone rollout pass, bit-identical to `T` calls to `step()`.
 
@@ -506,6 +655,8 @@ class HwmMilestoneTracker:
         swing_post_all = obs_seq[1:, :, SELF_OFFSET + 10] > 0.5
         fk_enabled = cfg.clean_first_kill_bonus > 0.0
         mmk_enabled = cfg.multi_mob_kill_bonus > 0.0
+        ff_enabled = cfg.focus_fire_bonus > 0.0
+        ll_enabled = cfg.lantern_loop_pen > 0.0
 
         for t in range(T):
             pre_cnt = combat_cnt_all[t]
@@ -577,7 +728,7 @@ class HwmMilestoneTracker:
                                 out[t, i] += float(cfg.beefalo_split_m3_bonus)
                                 self.paid_m3[i] = True
 
-            if fk_enabled or mmk_enabled:
+            if fk_enabled or mmk_enabled or ff_enabled:
                 if step_kills_delta is not None:
                     kills_n = np.maximum(0, step_kills_delta[t].astype(np.int32))
                     kill_occurred = kills_n > 0
@@ -608,14 +759,39 @@ class HwmMilestoneTracker:
                         pay_k = np.minimum(kills_n[mm_cand], 6 - self.kills_paid_ep[mm_cand])
                         out[t, mm_cand] += float(cfg.multi_mob_kill_bonus) * pay_k.astype(np.float32)
                         self.kills_paid_ep[mm_cand] += pay_k
+            else:
+                kill_occurred = np.zeros((N,), dtype=bool)
 
+            verbs_t = verbs[t] if verbs is not None else None
             self._apply_toggle_pen(
                 out[t],
-                verbs[t] if verbs is not None else None,
+                verbs_t,
                 obs_seq[t],
                 is_done,
                 cfg,
             )
+            if ll_enabled:
+                self._apply_lantern_loop_pen(
+                    out[t],
+                    verbs_t,
+                    mobs_all[t],
+                    is_done,
+                    cfg,
+                    ticks_per_step,
+                )
+            if ff_enabled:
+                self._apply_focus_fire_bonus(
+                    out[t],
+                    verbs_t,
+                    mobs_all[t],
+                    mobs_all[t + 1],
+                    rust_rewards[t],
+                    is_done,
+                    not_escape_all[t],
+                    kill_occurred,
+                    cfg,
+                    ticks_per_step,
+                )
 
             self.step_in_ep += 1
             if np.any(is_done):
@@ -1242,6 +1418,7 @@ def compute_combat_shaping(
             verbs=verbs,
             step_hits_delta=step_hits_delta,
             step_kills_delta=step_kills_delta,
+            ticks_per_step=ticks_per_step,
         )
 
     # 6. Outcome-dominant terminal reward & sharp low-hit quality bonus
@@ -1313,6 +1490,7 @@ def compute_combat_shaping_batch(
             verbs=verbs,
             step_hits_delta=step_hits_delta,
             step_kills_delta=step_kills_delta,
+            ticks_per_step=ticks_per_step,
         )
 
     for t in range(T):
@@ -1609,6 +1787,8 @@ def train_ppo(
     glass_cannon_max_hits: Optional[int] = None,
     swap_thrash_penalty: Optional[float] = None,
     craft_waste_penalty: Optional[float] = None,
+    lantern_loop_pen: Optional[float] = None,
+    focus_fire_bonus: Optional[float] = None,
     device_str: str = "auto",
     reward_cfg: Optional[CombatRewardConfig] = None,
     lib_path: Optional[Path | str] = None,
@@ -1623,7 +1803,11 @@ def train_ppo(
     if rollout_len < 1 or bptt_len < 1 or rollout_len % bptt_len != 0:
         raise ValueError(f"rollout_len ({rollout_len}) must be divisible by bptt_len ({bptt_len})")
 
-    rcfg = reward_cfg if reward_cfg is not None else CombatRewardConfig()
+    rcfg = copy.deepcopy(reward_cfg) if reward_cfg is not None else CombatRewardConfig()
+    if lantern_loop_pen is not None:
+        rcfg.lantern_loop_pen = float(lantern_loop_pen)
+    if focus_fire_bonus is not None:
+        rcfg.focus_fire_bonus = float(focus_fire_bonus)
     rcfg.validate()
 
     torch.manual_seed(seed)
@@ -2422,6 +2606,8 @@ def main() -> None:
     parser.add_argument("--glass-cannon-max-hits", type=int, default=None)
     parser.add_argument("--swap-thrash-penalty", type=float, default=None)
     parser.add_argument("--craft-waste-penalty", type=float, default=None)
+    parser.add_argument("--lantern-loop-pen", type=float, default=0.0)
+    parser.add_argument("--focus-fire-bonus", type=float, default=0.0)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -2430,6 +2616,8 @@ def main() -> None:
         rcfg.rust_reward_weight = float(args.rust_reward_weight)
     if args.hit_taken_pen is not None:
         rcfg.hit_taken_pen = float(args.hit_taken_pen)
+    rcfg.lantern_loop_pen = float(args.lantern_loop_pen)
+    rcfg.focus_fire_bonus = float(args.focus_fire_bonus)
     rcfg.validate()
     inc_runs = tuple(r.strip() for r in str(args.human_bc_include_runs or "").split(",") if r.strip())
 

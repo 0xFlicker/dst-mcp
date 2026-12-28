@@ -96,6 +96,7 @@ from sim.combat_train import (
     V_EQUIP_BEST_WEAPON,
     V_EQUIP_SPEED_ITEM,
     V_NONE,
+    V_PICKUP_LANTERN,
     V_PICKUP_TORCH,
     V_PLAY_PANFLUTE,
     V_TOSS_TORCH,
@@ -2205,6 +2206,156 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
                 self.assertLess(float(np.max(np.abs(rew_s2 - rew_b2))), 1e-5)
                 for attr in ("step_in_ep", "init_mob_cnt", "hits_taken_ep", "seen_multi_beefalo", "paid_m1", "paid_m2", "paid_m3", "paid_first_kill"):
                     self.assertTrue(np.array_equal(getattr(hwm_r2, attr), getattr(hwm_b2, attr)), f"DLL mismatch on {attr}")
+
+    def test_lantern_loop_pen_and_focus_fire_bonus_shaping(self) -> None:
+        # 0. Defaults strictly 0.0 (zero change to existing configs) and negative values fail fast
+        rcfg_def = CombatRewardConfig()
+        self.assertEqual(rcfg_def.lantern_loop_pen, 0.0)
+        self.assertEqual(rcfg_def.focus_fire_bonus, 0.0)
+        with self.assertRaises(ValueError):
+            CombatRewardConfig(lantern_loop_pen=-0.1).validate()
+        with self.assertRaises(ValueError):
+            CombatRewardConfig(focus_fire_bonus=-0.1).validate()
+
+        # 1. Lantern-loop shaping (`ticks_per_step=2` -> 15 Hz -> 2.0s window = 30 steps)
+        rcfg_l = CombatRewardConfig(
+            step_penalty=0.0, stall_pen=0.0, unengaged_stall_pen=0.0,
+            lantern_toggle_pen=0.0, lantern_loop_pen=0.5,
+        )
+        rcfg_l.validate()
+        T_l, N_l = 40, 3
+        obs_l = np.zeros((T_l + 1, N_l, OBS_DIM), dtype=np.float32)
+        obs_l[:, :, SELF_OFFSET + 0] = 1.0
+        obs_l[:, :, SELF_OFFSET + 16] = 1.0
+        obs_l[:, :, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 1.0
+        # Env 0: visible hostile mob -> drop at t=2 (free), rapid pickup at t=10 (dt=8 <= 30 -> PENALIZED),
+        #        rapid re-drop at t=15 (dt=5 <= 30 -> PENALIZED), slow pickup at t=39 (dt=24 <= 30 -> PENALIZED)
+        # Env 1: visible hostile mob -> drop at t=2 (free), patient pickup at t=35 (dt=33 > 30 -> FREE!)
+        # Env 2: 0 visible hostile mobs (burrowed/absent) -> drop at t=2 (PENALIZED!), post-fight pickup at t=35 (FREE!)
+        for e in (0, 1):
+            obs_l[:, e, MOB_OFFSET + 0] = 1.0
+            obs_l[:, e, MOB_OFFSET + 1] = 23.0  # worm
+            obs_l[:, e, MOB_OFFSET + 12] = 1.0  # targeting
+            obs_l[:, e, MOB_OFFSET + 15] = 1.0  # visible
+        # Env 2 has an INVISIBLE/burrowed worm (vis=0) -> still counts as 0 visible hostiles
+        obs_l[:, 2, MOB_OFFSET + 0] = 1.0
+        obs_l[:, 2, MOB_OFFSET + 1] = 23.0
+        obs_l[:, 2, MOB_OFFSET + 12] = 1.0
+        obs_l[:, 2, MOB_OFFSET + 15] = 0.0
+
+        moves_l = np.zeros((T_l, N_l), dtype=np.uint8)
+        verbs_l = np.zeros((T_l, N_l), dtype=np.uint8)
+        verbs_l[2, 0] = V_DROP_LANTERN
+        verbs_l[10, 0] = V_PICKUP_LANTERN
+        verbs_l[15, 0] = V_DROP_LANTERN
+        verbs_l[2, 1] = V_DROP_LANTERN
+        verbs_l[35, 1] = V_PICKUP_LANTERN
+        verbs_l[2, 2] = V_DROP_LANTERN
+        verbs_l[35, 2] = V_PICKUP_LANTERN
+        rr_l = np.zeros((T_l, N_l), dtype=np.float32)
+        dn_l = np.zeros((T_l, N_l), dtype=np.uint8)
+        infos_l: list[list[dict[str, Any]]] = [[] for _ in range(T_l)]
+
+        trk_l_step = HwmMilestoneTracker(N_l)
+        trk_l_batch = HwmMilestoneTracker(N_l)
+        rew_ls = np.empty((T_l, N_l), dtype=np.float32)
+        for t in range(T_l):
+            rew_ls[t] = compute_combat_shaping(
+                obs_l[t], obs_l[t + 1], moves_l[t], verbs_l[t], rr_l[t], dn_l[t], infos_l[t],
+                rcfg_l, hwm_tracker=trk_l_step, ticks_per_step=2,
+            )
+        rew_lb = compute_combat_shaping_batch(
+            obs_l, moves_l, verbs_l, rr_l, dn_l, infos_l, rcfg_l, hwm_tracker=trk_l_batch, ticks_per_step=2,
+        )
+        self.assertLess(float(np.max(np.abs(rew_ls - rew_lb))), 1e-6)
+        self.assertAlmostEqual(float(rew_lb[2, 0]), 0.0, places=5)     # Legitimate drop with visible hostile
+        self.assertAlmostEqual(float(rew_lb[10, 0]), -0.5, places=5)   # Rapid pickup within 2.0s
+        self.assertAlmostEqual(float(rew_lb[15, 0]), -0.5, places=5)   # Rapid re-drop within 2.0s
+        self.assertAlmostEqual(float(rew_lb[2, 1]), 0.0, places=5)     # Legitimate drop
+        self.assertAlmostEqual(float(rew_lb[35, 1]), 0.0, places=5)    # Patient pickup > 2.0s -> free
+        self.assertAlmostEqual(float(rew_lb[2, 2]), -0.5, places=5)    # Zero visible hostiles drop -> penalized
+        self.assertAlmostEqual(float(rew_lb[35, 2]), 0.0, places=5)    # Post-fight pickup with 0 mobs -> free
+
+        # 2. Multi-mob focus-fire shaping (`ticks_per_step=2` -> min_dt=5, max_dt=120)
+        rcfg_f = CombatRewardConfig(
+            step_penalty=0.0, stall_pen=0.0, unengaged_stall_pen=0.0,
+            rust_reward_weight=0.0, clean_first_kill_bonus=0.0, focus_fire_bonus=0.25,
+        )
+        rcfg_f.validate()
+        T_f, N_f = 28, 3
+        obs_f = np.zeros((T_f + 1, N_f, OBS_DIM), dtype=np.float32)
+        obs_f[:, :, SELF_OFFSET + 0] = 1.0
+        obs_f[:, :, SELF_OFFSET + 16] = 1.0
+        obs_f[:, :, GOAL_OFFSET + GOAL_ENGAGE_TARGET] = 1.0
+        # Env 0 & Env 1: 2 alive visible hostile worms (slot 0 at +2u, slot 1 at -2u)
+        for e in (0, 1):
+            for slot_i, x_u in ((0, 2.0), (1, -2.0)):
+                b = MOB_OFFSET + slot_i * MOB_FEAT_DIM
+                obs_f[:, e, b + 0] = 1.0
+                obs_f[:, e, b + 1] = 23.0
+                obs_f[:, e, b + 2] = x_u / 25.0
+                obs_f[:, e, b + 4] = abs(x_u) / 25.0
+                obs_f[:, e, b + 12] = 1.0
+                obs_f[:, e, b + 15] = 1.0
+                obs_f[:, e, b + 31] = 1.0
+        # Env 2: ONLY 1 alive hostile worm -> focus_fire_bonus must NEVER fire
+        obs_f[:, 2, MOB_OFFSET + 0] = 1.0
+        obs_f[:, 2, MOB_OFFSET + 1] = 23.0
+        obs_f[:, 2, MOB_OFFSET + 2] = 2.0 / 25.0
+        obs_f[:, 2, MOB_OFFSET + 4] = 2.0 / 25.0
+        obs_f[:, 2, MOB_OFFSET + 12] = 1.0
+        obs_f[:, 2, MOB_OFFSET + 15] = 1.0
+        obs_f[:, 2, MOB_OFFSET + 31] = 1.0
+
+        moves_f = np.zeros((T_f, N_f), dtype=np.uint8)
+        verbs_f = np.zeros((T_f, N_f), dtype=np.uint8)
+        rr_f = np.zeros((T_f, N_f), dtype=np.float32)
+        dn_f = np.zeros((T_f, N_f), dtype=np.uint8)
+        kd_f = np.zeros((T_f, N_f), dtype=np.int32)
+        infos_f: list[list[dict[str, Any]]] = [[] for _ in range(T_f)]
+
+        # Env 0: engages slot 0 at t=1 (0 bonus), spams no-damage attack at t=7 (0 bonus),
+        #        lands follow-up hit on slot 0 at t=10 (+0.25!), rapid duplicate at t=11 (0 bonus, <min_dt),
+        #        finishing kill hit on slot 0 at t=16 (+0.25! & resets lock), new hit on slot 1 at t=22 (0 bonus)
+        for t in (1, 7, 10, 11, 16):
+            verbs_f[t, 0] = attack_slot_verb(0)
+        for t in (1, 10, 11, 16):
+            rr_f[t, 0] = 0.06  # real damage receipt
+        kd_f[16, 0] = 1        # slot 0 killed on t=16
+        verbs_f[22, 0] = attack_slot_verb(1)
+        rr_f[22, 0] = 0.06
+
+        # Env 1: spreads hits slot 0 (t=1) -> slot 1 (t=8) -> slot 0 (t=15) -> 0 focus bonus!
+        verbs_f[1, 1] = attack_slot_verb(0); rr_f[1, 1] = 0.06
+        verbs_f[8, 1] = attack_slot_verb(1); rr_f[8, 1] = 0.06
+        verbs_f[15, 1] = attack_slot_verb(0); rr_f[15, 1] = 0.06
+
+        # Env 2: 1 mob only -> repeated hits on slot 0 at t=1, 8, 15 -> 0 focus bonus!
+        for t in (1, 8, 15):
+            verbs_f[t, 2] = attack_slot_verb(0)
+            rr_f[t, 2] = 0.06
+
+        trk_f_step = HwmMilestoneTracker(N_f)
+        trk_f_batch = HwmMilestoneTracker(N_f)
+        rew_fs = np.empty((T_f, N_f), dtype=np.float32)
+        for t in range(T_f):
+            rew_fs[t] = compute_combat_shaping(
+                obs_f[t], obs_f[t + 1], moves_f[t], verbs_f[t], rr_f[t], dn_f[t], infos_f[t],
+                rcfg_f, hwm_tracker=trk_f_step, step_kills_delta=kd_f[t], ticks_per_step=2,
+            )
+        rew_fb = compute_combat_shaping_batch(
+            obs_f, moves_f, verbs_f, rr_f, dn_f, infos_f, rcfg_f,
+            hwm_tracker=trk_f_batch, step_kills_delta=kd_f, ticks_per_step=2,
+        )
+        self.assertLess(float(np.max(np.abs(rew_fs - rew_fb))), 1e-6)
+        self.assertAlmostEqual(float(rew_fb[1, 0]), 0.0, places=5)     # Initial engage
+        self.assertAlmostEqual(float(rew_fb[7, 0]), 0.0, places=5)     # No damage/flinch -> anti-farm 0
+        self.assertAlmostEqual(float(rew_fb[10, 0]), 0.25, places=5)   # Focused follow-up hit!
+        self.assertAlmostEqual(float(rew_fb[11, 0]), 0.0, places=5)    # Within 0.35s swing cooldown -> 0
+        self.assertAlmostEqual(float(rew_fb[16, 0]), 0.25, places=5)   # Finishing blow on focused mob!
+        self.assertAlmostEqual(float(rew_fb[22, 0]), 0.0, places=5)    # Fresh target after kill reset
+        self.assertAlmostEqual(float(rew_fb[:, 1].sum()), 0.0, places=5)  # Target-spreading gets 0
+        self.assertAlmostEqual(float(rew_fb[:, 2].sum()), 0.0, places=5)  # Single mob gets 0
 
 
 class TestServeHTTP(unittest.TestCase):
