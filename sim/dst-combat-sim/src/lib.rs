@@ -407,6 +407,8 @@ impl CombatEnv {
             mix(m.ticks_since_last_hit as u64);
             mix(m.walk_cycle_tick as u64);
             mix(m.target_loot_id as u64);
+            mix(m.steal_cd_secs.to_bits() as u64);
+            mix(m.stolen_item_count as u64);
             mix(m.obs_secs_since_last_attack.to_bits() as u64);
             mix(m.obs_prev_in_attack as u64);
         }
@@ -1433,6 +1435,16 @@ impl CombatEnv {
                 &mut self.rng,
             );
         }
+        for (hx, hz, item, rew_elig) in events.env_death_hoard {
+            self.hazards.spawn_hoarded_loot_scattered(
+                hx,
+                hz,
+                item,
+                rew_elig,
+                &self.arena,
+                &mut self.rng,
+            );
+        }
         if events.sanity_gain > 0.0 {
             self.player.sanity = (self.player.sanity + events.sanity_gain).min(WILSON_MAX_SANITY);
             self.player.sync_insanity();
@@ -1538,6 +1550,10 @@ impl CombatEnv {
         for (fx, fz) in events.frog_steal_pos {
             let _ = self.player.steal_one_item(fx, fz, &mut self.hazards);
         }
+        // `rev 14`: process ALL same-tick Marotter `ACTIONS.STEAL` food drops (0 damage!)
+        for (ox, oz) in events.otter_steal_pos {
+            let _ = self.player.steal_one_meat_food(ox, oz, &mut self.hazards);
+        }
         if let Some(sidx) = events.slurper_attach_idx {
             let sid = self.mobs[sidx].id;
             let shp = self.mobs[sidx].hp;
@@ -1594,7 +1610,7 @@ impl CombatEnv {
                 SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord | SpeciesId::Merm => 75.0,
                 SpeciesId::Werepig | SpeciesId::Frankenpig | SpeciesId::Pigman => 50.0,
                 SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare | SpeciesId::Frog => 20.0,
-                SpeciesId::Tallbird => 10.0,
+                SpeciesId::Tallbird | SpeciesId::Otter => 10.0,
                 _ => 40.0,
             }
         }
@@ -1803,6 +1819,20 @@ impl CombatEnv {
             &mut self.hazards,
             &mut self.rng,
         );
+        // `rev 14`: Drop any items stolen/hoarded by a dying Marotter back onto passable ground!
+        let mut hoarded = [None; 4];
+        std::mem::swap(&mut self.mobs[idx].stolen_items, &mut hoarded);
+        self.mobs[idx].stolen_item_count = 0;
+        for entry in hoarded.into_iter().flatten() {
+            self.hazards.spawn_hoarded_loot_scattered(
+                mx,
+                mz,
+                entry.0,
+                entry.1,
+                &self.arena,
+                &mut self.rng,
+            );
+        }
     }
 
     fn compute_mob_sanity_aura(&self) -> f32 {

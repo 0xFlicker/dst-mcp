@@ -41,6 +41,7 @@ pub enum MobState {
     MolePeek,
     MoleStunned,
     EatLoot,
+    OtterSteal,
     Dead,
 }
 
@@ -146,6 +147,10 @@ pub struct Mob {
     pub team_orbit_ang: f32,
     pub team_attack_cd: f32,
     pub target_loot_id: u32,
+    /// `rev 14`: Marotter (`otter`) `5 ± 2s` `StealCharacterFood` cooldown & hoarded items dropped on death.
+    pub steal_cd_secs: f32,
+    pub stolen_items: [Option<(LootItem, bool)>; 4],
+    pub stolen_item_count: u8,
 
     // Client-visible metadata & replicated tags (`SGTagsToEntTags` + pristine/component tags)
     pub is_goal_target: bool,
@@ -179,7 +184,10 @@ pub struct MobTickEvents {
     pub icehound_deaths: Vec<(f32, f32)>,
     /// `(species, x, z, was_burning)` for burn & slurtle burn-explosion deaths.
     pub env_deaths: Vec<(SpeciesId, f32, f32, bool)>,
+    /// `rev 14`: `(x, z, item, reward_eligible)` hoarded items dropped on Marotter burn death.
+    pub env_death_hoard: Vec<(f32, f32, LootItem, bool)>,
     pub frog_steal_pos: Vec<(f32, f32)>,
+    pub otter_steal_pos: Vec<(f32, f32)>,
     pub slurper_attach_idx: Option<usize>,
     pub sanity_gain: f32,
     pub kills: u16,
@@ -263,7 +271,11 @@ impl Mob {
             sleep_rem_secs: 0.0,
             sleeper_testperiod: if matches!(
                 species,
-                SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound | SpeciesId::Tallbird
+                SpeciesId::Hound
+                    | SpeciesId::Firehound
+                    | SpeciesId::Icehound
+                    | SpeciesId::Tallbird
+                    | SpeciesId::Otter
             ) {
                 rng.range_f32(SLEEPER_HOUND_TEST_MIN, SLEEPER_HOUND_TEST_MAX)
             } else {
@@ -296,6 +308,9 @@ impl Mob {
             team_orbit_ang: rng.range_f32(0.0, std::f32::consts::TAU),
             team_attack_cd: rng.range_f32(1.0, 3.0),
             target_loot_id: 0,
+            steal_cd_secs: 0.0,
+            stolen_items: [None; 4],
+            stolen_item_count: 0,
             is_goal_target,
             is_variant_special: matches!(
                 species,
@@ -416,7 +431,13 @@ impl Mob {
     pub fn raw_anim_name(&self) -> &'static str {
         match self.state {
             MobState::Idle => "idle_loop",
-            MobState::Walk => if self.species.is_lightning_goat() { "walk" } else { "walk_loop" },
+            MobState::Walk => if self.species.is_lightning_goat() {
+                "walk"
+            } else if self.species == SpeciesId::Otter {
+                "run_loop"
+            } else {
+                "walk_loop"
+            },
             MobState::Run => if self.species.is_lightning_goat() { "walk" } else { "run_loop" },
             MobState::Taunt => "taunt",
             MobState::Windup => match self.atk_mode {
@@ -435,9 +456,11 @@ impl Mob {
                 AttackMode::MonkeyThrow => "throw",
                 _ => match self.species {
                     SpeciesId::Werepig | SpeciesId::Frankenpig => "were_atk",
+                    SpeciesId::Otter => "bite",
                     _ => "atk",
                 },
             },
+            MobState::OtterSteal => "attack",
             MobState::AttackRecover => match self.species {
                 SpeciesId::Bishop | SpeciesId::BishopNightmare => "atk2_pst",
                 SpeciesId::Frankenpig => "halloween_atk_pst",
@@ -473,7 +496,7 @@ impl Mob {
                 if self.state_ticks < 28 { "enter" } else { "exit" }
             }
             MobState::MoleStunned => "stunned_loop",
-            MobState::EatLoot => "eat",
+            MobState::EatLoot => if self.species == SpeciesId::Otter { "pickup" } else { "eat" },
             MobState::Dead => "death",
         }
     }
@@ -525,7 +548,13 @@ impl Mob {
             true
         } else {
             match self.state {
-                MobState::Idle | MobState::Walk | MobState::Run | MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => false,
+                MobState::Idle
+                | MobState::Walk
+                | MobState::Run
+                | MobState::BurrowIdle
+                | MobState::BurrowMove
+                | MobState::Lure
+                | MobState::OtterSteal => false,
                 // Tallbird `{canrotate}`, Worm `{taunting}`, Slurtle `{}` lack `"busy"` during taunt!
                 // CX-13 (`SGknight.lua:198`): Knight clears `"busy"` at F48; CX-17c (`SGbishop.lua`): Bishop clears at F39!
                 MobState::Taunt => match self.species {
@@ -600,7 +629,7 @@ impl Mob {
                 MobState::Idle => UnifiedAnim::Idle,
                 MobState::Walk | MobState::Run => UnifiedAnim::Move,
                 MobState::Windup | MobState::RookPawLoop => UnifiedAnim::Windup,
-                MobState::Attack | MobState::RookCharge | MobState::SlurperHeadslurp => {
+                MobState::Attack | MobState::RookCharge | MobState::SlurperHeadslurp | MobState::OtterSteal => {
                     UnifiedAnim::AttackActive
                 }
                 MobState::AttackRecover
@@ -655,7 +684,8 @@ impl Mob {
             | SpeciesId::Pigman
             | SpeciesId::Merm
             | SpeciesId::Bunnyman
-            | SpeciesId::BunnymanBeardlord => 32,
+            | SpeciesId::BunnymanBeardlord
+            | SpeciesId::Otter => 32,
             SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 27,
             SpeciesId::Slurper => 26,
             SpeciesId::Spider
@@ -725,7 +755,8 @@ impl Mob {
             | SpeciesId::SpiderSpitter
             | SpeciesId::SpiderDropper
             | SpeciesId::Pigman
-            | SpeciesId::MonkeyNormal => 10.0,
+            | SpeciesId::MonkeyNormal
+            | SpeciesId::Otter => 10.0,
             _ => 0.0,
         }
     }
@@ -754,6 +785,11 @@ impl Mob {
             SpeciesId::Pigman => !self.targeting_player() && g.item.is_edible_by_pig(),
             SpeciesId::MonkeyNormal => !self.targeting_player(),
             SpeciesId::MonkeyNightmare => false,
+            SpeciesId::Otter => {
+                !self.targeting_player()
+                    && g.item.is_edible_by_carnivore()
+                    && (self.stolen_item_count as usize) < self.stolen_items.len()
+            }
             _ => false,
         }
     }
@@ -808,6 +844,7 @@ impl Mob {
             SpeciesId::Bat => 30,
             SpeciesId::Slurper => 7,
             SpeciesId::Frog => 16,
+            SpeciesId::Otter => 36,
             SpeciesId::Mole => if mole_burrowed { 28 + 24 } else { 24 },
             _ => 20,
         };
@@ -947,6 +984,7 @@ impl Mob {
                 | SpeciesId::Terrorbeak
                 | SpeciesId::Nightmarebeak
                 | SpeciesId::RuinsNightmare => Some((30.0, 1)),
+                SpeciesId::Otter => Some((OTTER_SHARE_RANGE, OTTER_SHARE_MAX_ALLIES)),
                 _ => None,
             };
         }
@@ -959,7 +997,8 @@ impl Mob {
             self.target = MobTarget::None;
             self.vx = 0.0;
             self.vz = 0.0;
-            self.enter_state(MobState::Dead, 30);
+            let dead_dur = if self.species == SpeciesId::Otter { 42 } else { 30 };
+            self.enter_state(MobState::Dead, dead_dur);
             return (actual_dmg, true, share_req);
         }
 
@@ -1224,7 +1263,7 @@ impl Mob {
             SpeciesId::Werepig | SpeciesId::Frankenpig | SpeciesId::Pigman | SpeciesId::Merm => 14,
             SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 13,
             SpeciesId::Bee | SpeciesId::Killerbee => 24,
-            SpeciesId::Frog | SpeciesId::Rook | SpeciesId::RookNightmare => 11,
+            SpeciesId::Frog | SpeciesId::Rook | SpeciesId::RookNightmare | SpeciesId::Otter => 11,
             SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord => 10,
             SpeciesId::Slurtle | SpeciesId::Snurtle | SpeciesId::MonkeyNormal | SpeciesId::MonkeyNightmare | SpeciesId::Bat | SpeciesId::Slurper => 12,
             SpeciesId::Knight
@@ -1282,6 +1321,9 @@ impl Mob {
         }
         if self.battlecry_cd > 0.0 {
             self.battlecry_cd = (self.battlecry_cd - DT).max(0.0);
+        }
+        if self.steal_cd_secs > 0.0 {
+            self.steal_cd_secs = (self.steal_cd_secs - DT).max(0.0);
         }
         if self.rook_hit_player_cd > 0.0 {
             self.rook_hit_player_cd = (self.rook_hit_player_cd - DT).max(0.0);
@@ -1349,8 +1391,15 @@ impl Mob {
                         events.icehound_deaths.push((self.x, self.z));
                     }
                     events.env_deaths.push((self.species, self.x, self.z, true));
+                    for slot in self.stolen_items.iter_mut() {
+                        if let Some((item, rew_elig)) = slot.take() {
+                            events.env_death_hoard.push((self.x, self.z, item, rew_elig));
+                        }
+                    }
+                    self.stolen_item_count = 0;
                     events.kills += 1;
-                    self.enter_state(MobState::Dead, 30);
+                    let dead_dur = if self.species == SpeciesId::Otter { 42 } else { 30 };
+                    self.enter_state(MobState::Dead, dead_dur);
                     return;
                 }
             }
@@ -1455,6 +1504,20 @@ impl Mob {
                     self.chase_timer = 0.0;
                     self.fleeing_runaway = false;
                 }
+            }
+
+            // `rev 14` (`otter.lua`, `tuning.lua:8253-8263`): Marotter `KeepTarget` = `20.0u` from target!
+            if self.species == SpeciesId::Otter
+                && self.target == MobTarget::Player
+                && self.state != MobState::Attack
+                && d_player > OTTER_KEEPTARGET_DIST
+            {
+                self.target = MobTarget::None;
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                self.need_rearm_chase_bc = false;
+                self.chase_timer = 0.0;
+                self.fleeing_runaway = false;
             }
 
             // CX-23b (`shadowcreature.lua:124-138`): sanity shadow deaggro timers OVERLAP (do NOT stack!)
@@ -1900,8 +1963,27 @@ impl Mob {
                 }
             }
             MobState::EatLoot => {
-                // Verify target loot still exists on ground; if Wilson snatched it first, abort!
-                if hazards.find_loot_pos(self.target_loot_id).is_none() {
+                if self.species == SpeciesId::Otter {
+                    // `SGotter.lua`: `pickup` 27f, picks up target food at F10 into otter inventory!
+                    if !self.atk_hit_done && hazards.find_loot_pos(self.target_loot_id).is_none() {
+                        self.enter_state(MobState::Idle, 0);
+                    } else {
+                        if self.state_ticks == 10 && !self.atk_hit_done {
+                            self.atk_hit_done = true;
+                            if let Some(g) = hazards.take_loot_into_mob_inventory(self.target_loot_id) {
+                                let idx = self.stolen_item_count as usize;
+                                if idx < self.stolen_items.len() {
+                                    self.stolen_items[idx] = Some((g.item, g.reward_eligible));
+                                    self.stolen_item_count += 1;
+                                }
+                            }
+                        }
+                        if self.state_ticks >= self.state_dur_ticks {
+                            self.enter_state(MobState::Idle, 0);
+                        }
+                    }
+                } else if hazards.find_loot_pos(self.target_loot_id).is_none() {
+                    // Verify target loot still exists on ground; if Wilson snatched it first, abort!
                     self.enter_state(MobState::Idle, 0);
                 } else if self.state_ticks >= self.state_dur_ticks {
                     let lid = self.target_loot_id;
@@ -1914,6 +1996,20 @@ impl Mob {
                     } else {
                         self.enter_state(MobState::Idle, 0);
                     }
+                }
+            }
+            MobState::OtterSteal => {
+                // `SGotter.lua:162-173`, `actions.lua:812-829`: interruptible (`tags = {}`),
+                // anim `"attack"` `17f`, fires `ACTIONS.STEAL` at `F10` if `d < 4.0u` (0 dmg) -> `taunt` `31f`!
+                if self.state_ticks == 10 && !self.atk_hit_done {
+                    self.atk_hit_done = true;
+                    self.steal_cd_secs = rng.range_f32(OTTER_STEAL_CD_MIN, OTTER_STEAL_CD_MAX);
+                    if !player.dead && dist(self.x, self.z, player.x, player.z) < OTTER_STEAL_VERIFY_DIST {
+                        events.otter_steal_pos.push((self.x, self.z));
+                    }
+                }
+                if self.state_ticks >= self.state_dur_ticks {
+                    self.enter_state(MobState::Taunt, 31);
                 }
             }
             MobState::BurrowIdle | MobState::BurrowMove | MobState::Lure => {
@@ -2021,6 +2117,7 @@ impl Mob {
             SpeciesId::Slurper => d_player <= 15.0,
             SpeciesId::LightningGoat => false,
             SpeciesId::LightningGoatCharged => d_player <= LIGHTNING_GOAT_TARGET_DIST,
+            SpeciesId::Otter => false, // `otter.lua`: Retarget only auto-targets bird/cookiecutter/squid!
             SpeciesId::UnknownOther => d_player <= 8.0,
         }
     }
@@ -2207,6 +2304,7 @@ impl Mob {
                     SpeciesId::Bat => 21,
                     SpeciesId::Slurper => 37,
                     SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 30,
+                    SpeciesId::Otter => 24, // `SGotter.lua:175-199`: `"bite"` 24f (impact F15!)
                     _ => 30,
                 };
                 self.enter_state(MobState::Attack, dur);
@@ -2443,6 +2541,7 @@ impl Mob {
                 SpeciesId::Bat => 10,
                 SpeciesId::Slurper => 30,
                 SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 12,
+                SpeciesId::Otter => 15, // `SGotter.lua:175-199`: `"bite"` F15 (`0.50s`)
                 _ => 15,
             },
         };
@@ -2479,6 +2578,9 @@ impl Mob {
                 // CX-04b (`hound.lua:253-260,606`): hounds share target on successful outgoing bite too!
                 if self.species.is_hound() {
                     events.share_aggro_from.push((my_idx, 30.0 * spring_mod, 5));
+                } else if self.species == SpeciesId::Otter {
+                    // `otter.lua:62-79`: `on_attack_other` -> `ShareTarget(target, 20.0, otter, 1)`!
+                    events.share_aggro_from.push((my_idx, OTTER_SHARE_RANGE, OTTER_SHARE_MAX_ALLIES));
                 }
                 if self.species == SpeciesId::Frog {
                     events.frog_steal_pos.push((self.x, self.z));
@@ -2799,6 +2901,7 @@ impl Mob {
                 SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => Some((30.0, 16, true)),
                 SpeciesId::Pigman => Some((10.0, 10, false)),
                 SpeciesId::MonkeyNormal => Some((10.0, 25, false)),
+                SpeciesId::Otter => Some((10.0, 27, true)),
                 _ => None,
             };
             if let Some((scan_r, eat_ticks, use_run)) = scavenge_spec {
@@ -2815,11 +2918,38 @@ impl Mob {
                         self.target_loot_id = lid;
                         return;
                     }
-                    let spd = if use_run { sp.run_speed } else { sp.walk_speed };
+                    let mut spd = if use_run { sp.run_speed } else { sp.walk_speed };
+                    if !self.species.ignores_web_creep() && arena.is_on_web(self.x, self.z) {
+                        spd *= WILSON_WEB_MULT;
+                    }
                     self.move_toward(lx, lz, spd, arena, false);
                     self.state = if use_run { MobState::Run } else { MobState::Walk };
                     return;
                 }
+            }
+
+            // `rev 14` (`otterbrain.lua:264-305`): Marotter `StealCharacterFood` (`10u` scan,
+            // `3.0u` trigger, `5 ± 2s` CD, run-only `6.0 u/s` toward meat-carrying Wilson)!
+            if self.species == SpeciesId::Otter
+                && !player.dead
+                && self.steal_cd_secs <= 0.0
+                && player.carrying_meat()
+                && d <= OTTER_STEAL_SCAN_DIST
+            {
+                if d <= OTTER_STEAL_TRIGGER_DIST {
+                    self.vx = 0.0;
+                    self.vz = 0.0;
+                    self.face_point(player.x, player.z);
+                    self.enter_state(MobState::OtterSteal, 17);
+                    return;
+                }
+                let mut spd = sp.run_speed;
+                if arena.is_on_web(self.x, self.z) {
+                    spd *= WILSON_WEB_MULT;
+                }
+                self.move_toward(player.x, player.z, spd, arena, false);
+                self.state = MobState::Run;
+                return;
             }
 
             // `rev 12` (`lightninggoatbrain.lua:16-19,51-54`): unaggroed Normal Volt Goat faces player
@@ -3486,6 +3616,11 @@ pub fn spawn_death_loot(
             if rng.chance(0.25) {
                 emit(LootItem::LightningGoatHorn, 1, false, rng);
             }
+        }
+        SpeciesId::Otter => {
+            // `otter.lua:16-21`: 1x meat (100%) + 1x smallmeat (100%) (urgent meat loot!)
+            emit(LootItem::Meat, 1, true, rng);
+            emit(LootItem::SmallMeat, 1, true, rng);
         }
         _ => {}
     }

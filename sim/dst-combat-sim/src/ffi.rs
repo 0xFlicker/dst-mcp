@@ -28,7 +28,9 @@ use crate::baseline::ScriptedBaseline;
 use crate::config::*;
 use crate::latency::{PolicyAction, VerbAction};
 use crate::replay::SimReplay;
-use crate::scenarios::{scenario_def, SCENARIO_COUNT};
+use crate::scenarios::{
+    scenario_def, scenario_shard_mask, SCENARIO_COUNT, SHARD_CAVES, SHARD_SURFACE,
+};
 use crate::{CombatEnv, StepInfo};
 
 #[repr(C)]
@@ -779,4 +781,45 @@ pub unsafe extern "C" fn combat_scenario_name(
     let n = name.len().min(cap);
     std::ptr::copy_nonoverlapping(name.as_ptr(), buf, n);
     n as i32
+}
+
+/// Number of scenarios in a canonical shard (`shard == 0` -> `SHARD_SURFACE`, `shard == 1` -> `SHARD_CAVES`).
+#[no_mangle]
+pub extern "C" fn combat_shard_scenario_count(shard: u32) -> u32 {
+    match shard {
+        0 => SHARD_SURFACE.len() as u32,
+        1 => SHARD_CAVES.len() as u32,
+        _ => 0,
+    }
+}
+
+/// Copy canonical shard scenario IDs (`shard == 0` -> `SHARD_SURFACE`, `shard == 1` -> `SHARD_CAVES`)
+/// into `out_buf[0..cap]`. Returns number of IDs written, or total length if `out_buf` is null & `cap == 0`,
+/// or `-1` on invalid shard / misaligned pointer.
+#[no_mangle]
+pub unsafe extern "C" fn combat_shard_scenario_ids(
+    shard: u32,
+    out_buf: *mut u32,
+    cap: usize,
+) -> i32 {
+    let list: &[u32] = match shard {
+        0 => SHARD_SURFACE,
+        1 => SHARD_CAVES,
+        _ => return -1,
+    };
+    if out_buf.is_null() {
+        return if cap == 0 { list.len() as i32 } else { -1 };
+    }
+    if !is_aligned(out_buf) {
+        return -1;
+    }
+    let n = list.len().min(cap);
+    std::ptr::copy_nonoverlapping(list.as_ptr(), out_buf, n);
+    n as i32
+}
+
+/// Return bitmask of canonical shards containing `scenario_id` (`bit 0 = Surface`, `bit 1 = Caves`, `0` if invalid).
+#[no_mangle]
+pub extern "C" fn combat_scenario_shard_mask(scenario_id: u32) -> u32 {
+    scenario_shard_mask(scenario_id)
 }

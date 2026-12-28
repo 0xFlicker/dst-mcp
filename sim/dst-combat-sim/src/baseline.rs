@@ -123,6 +123,8 @@ impl ScriptedBaseline {
             SpeciesId::Knight | SpeciesId::KnightNightmare => 0.48,
             SpeciesId::Bunnyman | SpeciesId::BunnymanBeardlord | SpeciesId::Pigman | SpeciesId::Merm => 0.45,
             SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => 0.42, // F12 impact (0.40s) of 30f `atk`
+            SpeciesId::Otter => 0.50, // F15 impact (0.50s) of 24f `bite` (also covers F10 steal!)
+            SpeciesId::Bee | SpeciesId::Killerbee => 0.50, // F15 impact (0.50s) of 27f `atk`
             SpeciesId::Slurtle => 0.32,
             SpeciesId::Bat => 0.35,
             // Species with separate `Windup` reset `st_el` on entering `AttackActive`:
@@ -141,6 +143,7 @@ impl ScriptedBaseline {
     fn punish_budget(&self, sp: SpeciesId, in_recovery: bool, is_insulated: bool) -> (u32, u32) {
         match sp {
             SpeciesId::Beefalo => (24, 5),
+            SpeciesId::Otter => (22, 4), // 4.0s CD (96t punish window) -> 4 crisp swings/cycle!
             SpeciesId::Slurtle => (14, 3),
             SpeciesId::Slurper => (18, 4),
             SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => (15, 3),
@@ -190,6 +193,7 @@ impl ScriptedBaseline {
                 | SpeciesId::Beefalo
                 | SpeciesId::LightningGoat
                 | SpeciesId::LightningGoatCharged
+                | SpeciesId::Otter
                 | SpeciesId::Werepig
                 | SpeciesId::Frankenpig
                 | SpeciesId::Pigman
@@ -2009,6 +2013,7 @@ impl ScriptedBaseline {
 
             let danger_r = match m.sp {
                 SpeciesId::Frog => 3.75, // Stop right outside 3.5u tongue so Wilson punishes immediately before 1.0s CD!
+                SpeciesId::Bee | SpeciesId::Killerbee => 2.2, // Exact 1.1u hit reach -> tight swarm kite!
                 SpeciesId::RuinsNightmare => 5.0,
                 SpeciesId::SpiderWarrior | SpeciesId::SpiderDropper => 7.2,
                 SpeciesId::SpiderSpitter => 12.5,

@@ -619,6 +619,60 @@ impl HazardWorld {
         id
     }
 
+    /// `rev 14`: Spawn a Marotter-stolen food item dropped onto the ground toward the otter
+    /// (`is_urgent = true`, `is_wanted = true`, `reward_eligible = false` to prevent steal->pickup farming!).
+    pub fn spawn_stolen_food_drop(&mut self, x: f32, z: f32, item: LootItem) -> u32 {
+        let id = self.alloc_id();
+        let kind = item.default_kind();
+        let edible = item.is_edible_by_mobs();
+        self.loot.push(GroundLoot {
+            id,
+            x,
+            z,
+            kind,
+            item,
+            is_urgent: true,
+            is_wanted: true,
+            reward_eligible: false,
+            edible_by_mobs: edible,
+            age_secs: 0.0,
+            alive: true,
+        });
+        id
+    }
+
+    /// `rev 14`: Spawn a hoarded item dropped by a dying Marotter, preserving its exact `reward_eligible` flag.
+    pub fn spawn_hoarded_loot_scattered(
+        &mut self,
+        cx: f32,
+        cz: f32,
+        item: LootItem,
+        reward_eligible: bool,
+        arena: &ArenaState,
+        rng: &mut Rng,
+    ) -> u32 {
+        let ang = rng.range_f32(0.0, std::f32::consts::TAU);
+        let r = rng.range_f32(0.5, 1.8);
+        let (gx, gz) = arena.clamp_passable(cx + ang.cos() * r, cz + ang.sin() * r);
+        let id = self.alloc_id();
+        let kind = item.default_kind();
+        let edible = item.is_edible_by_mobs();
+        self.loot.push(GroundLoot {
+            id,
+            x: gx,
+            z: gz,
+            kind,
+            item,
+            is_urgent: true,
+            is_wanted: true,
+            reward_eligible: reward_eligible && kind != LootKind::DroppedGear,
+            edible_by_mobs: edible,
+            age_secs: 0.0,
+            alive: true,
+        });
+        id
+    }
+
     /// Spawn a mob death loot drop with authentic `0.5..1.8u` scatter clamped onto passable ground.
     pub fn spawn_loot_scattered(
         &mut self,
@@ -771,6 +825,16 @@ impl HazardWorld {
                 self.urgent_loot_lost = self.urgent_loot_lost.saturating_add(1);
             }
             return Some(g);
+        }
+        None
+    }
+
+    /// `rev 14`: Called when a Marotter (`otter`) picks up ground food into its inventory
+    /// (`pickup` 27f, F10). Removes from ground WITHOUT immediately penalizing `urgent_loot_lost`,
+    /// because killing the Marotter drops every hoarded item back onto the ground!
+    pub fn take_loot_into_mob_inventory(&mut self, id: u32) -> Option<GroundLoot> {
+        if let Some(i) = self.loot.iter().position(|g| g.alive && g.id == id) {
+            return Some(self.loot.remove(i));
         }
         None
     }

@@ -9,7 +9,7 @@ pub const ENGINE_VERSION: &str = "0.2.0";
 pub const OBS_SCHEMA_VERSION: &str = "combat_v2";
 pub const DST_TARGET_BUILD: &str = "768999";
 /// Monotonic simulator transition-semantics revision mixed into `ENGINE_FINGERPRINT`.
-pub const SIM_SEMANTICS_REV: u32 = 13;
+pub const SIM_SEMANTICS_REV: u32 = 14;
 
 // ---------------------------------------------------------------------------
 // Frozen `combat_v2` tensor & action dimensions
@@ -41,7 +41,7 @@ pub const OFF_RAYS: usize = OFF_LOOT + MAX_LOOT * LOOT_FEAT_DIM; // 901
 pub const OBS_DIM: usize = OFF_RAYS + NUM_RAYS * RAY_FEAT_DIM; // 965
 const _: () = assert!(OBS_DIM == 965);
 
-pub const SPECIES_COUNT: usize = 42;
+pub const SPECIES_COUNT: usize = 43;
 pub const NUM_UNIFIED_ANIMS: usize = 10;
 pub const HAZARD_KINDS: usize = 18;
 pub const GOAL_MODES: usize = 4;
@@ -245,6 +245,7 @@ pub enum SpeciesId {
     UnknownOther = 39,
     LightningGoat = 40,
     LightningGoatCharged = 41,
+    Otter = 42,
 }
 
 impl SpeciesId {
@@ -291,6 +292,7 @@ impl SpeciesId {
             38 => Self::Slurper,
             40 => Self::LightningGoat,
             41 => Self::LightningGoatCharged,
+            42 => Self::Otter,
             _ => Self::UnknownOther,
         }
     }
@@ -883,6 +885,16 @@ pub const SPECIES_SPECS: [SpeciesSpec; SPECIES_COUNT] = [
         sanity_aura_per_sec: 0.0,
         kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 4,
     },
+    // 42: otter (Marotter — `otter.lua`, `SGotter.lua`, `otterbrain.lua`, `tuning.lua:8253-8263`)
+    SpeciesSpec {
+        id: SpeciesId::Otter, name: "otter", prefab: "otter",
+        max_hp: 350.0, damage: 35.0, attack_period: 4.0, attack_range: 3.0, hit_range: 3.0,
+        hit_arc_deg: 360.0, walk_speed: 3.0, run_speed: 6.0, phys_radius: 0.4,
+        default_hostile: true, burnable: true, flammability: 1.0, burn_duration_secs: 8.0,
+        retarget_period: 3.0, max_chase_time: 4.0, max_chase_dist: 45.0, home_leash_dist: 0.0, spring_scales_chase: false,
+        sanity_aura_per_sec: 0.0,
+        kill_sanity_reward: 0.0, regen_per_sec: 0.0, ooc_regen: false, sleep_res: 3,
+    },
 ];
 
 // ---------------------------------------------------------------------------
@@ -1057,6 +1069,15 @@ pub const LIGHTNING_GOAT_TARGET_DIST: f32 = 8.0;
 pub const LIGHTNING_GOAT_FLEE_START_DIST: f32 = 8.0;
 pub const LIGHTNING_GOAT_FLEE_STOP_DIST: f32 = 12.0;
 pub const LIGHTNING_GOAT_CHARGED_LIGHT_RADIUS: f32 = 0.85;
+// Marotter (`otter.lua`, `otterbrain.lua`, `SGotter.lua`, `actions.lua:812-829`)
+pub const OTTER_KEEPTARGET_DIST: f32 = 20.0;
+pub const OTTER_SHARE_RANGE: f32 = 20.0;
+pub const OTTER_SHARE_MAX_ALLIES: usize = 1;
+pub const OTTER_STEAL_SCAN_DIST: f32 = 10.0;
+pub const OTTER_STEAL_TRIGGER_DIST: f32 = 3.0;
+pub const OTTER_STEAL_VERIFY_DIST: f32 = 4.0;
+pub const OTTER_STEAL_CD_MIN: f32 = 3.0; // 5 ± 2s
+pub const OTTER_STEAL_CD_MAX: f32 = 7.0;
 pub const BATTLECRY_MIN_SECS: f32 = 5.0; // `combat.lua`: 5.0 + rand(0..3)s
 pub const BATTLECRY_MAX_SECS: f32 = 8.0;
 pub const BUNNYMAN_MEAT_AGGRO_DIST: f32 = 8.0;
@@ -1416,7 +1437,7 @@ impl SimConfig {
 // ---------------------------------------------------------------------------
 
 pub const OBS_SCHEMA_SPEC: &str = concat!(
-    "combat_v2:965:species=42:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
+    "combat_v2:965:species=43:anims=10:hazards=18:loot_kinds=4:goals=4:move=17:verb=44:",
     "self[69]=hp,hun,san,vx,vz,fcos,fsin,spd_m,mv,busy,atk,sw_el,flinch,craft,",
     "road,web,lit,lval,glow,need_lit,dark_s,fire_dmg,wet,elec_frz,meat,chill,",
     "hands_role4,eq_dmg,eq_pct,eq_hits,eq_rng,eq_ign,eq_san,",
@@ -1425,7 +1446,7 @@ pub const OBS_SCHEMA_SPEC: &str = concat!(
     "slurp_hd,bp,has_lan,lan_pct,tor_cnt,toss_sk,pf_u,qheal,sheal,glow_c,bulb_c,",
     "c_tor,c_hd,c_bd,c_wpn,free_sl,c_wpn_dmg,is_insul;",
     "goal[16]=mode4,fdx,fdz,has_flee,has_tgt,allow_pf,allow_cr,pres_bp,heal_ok,budget,loot_urg,loot_want,loot_rem;",
-    "mobs[16x33]=valid,sp42,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee,secs_last_atk;",
+    "mobs[16x33]=valid,sp43,rx,rz,dist,vx,vz,fcos,fsin,fdot,rad,goal_t,tgt_p,hostile,can_atk,can_see,anim10,st_el,atk_tag,burn,sleep,var_sp,in_melee,secs_last_atk;",
     "hazards[12x16]=valid,kind18,rx,rz,dist,vx,vz,rad,dmg,light,inter,active,age,see,destr,res;",
     "loot[8x12]=valid,kind4,rx,rz,dist,urg,want,can_pick,contested,edible,fire_dng,age;",
     "rays[16x4]=ground_obs_clr,web_clr,light_cov,road_ahead;"
@@ -1516,6 +1537,9 @@ pub const fn compute_engine_fingerprint() -> u64 {
     h = fnv1a_u64(h, YELLOWAMULET_FUEL_SECS.to_bits() as u64);
     h = fnv1a_u64(h, YELLOWAMULET_LIGHT_RADIUS.to_bits() as u64);
     h = fnv1a_u64(h, YELLOWAMULET_SANITY_GAIN_PS.to_bits() as u64);
+    h = fnv1a_u64(h, OTTER_KEEPTARGET_DIST.to_bits() as u64);
+    h = fnv1a_u64(h, OTTER_SHARE_RANGE.to_bits() as u64);
+    h = fnv1a_u64(h, OTTER_STEAL_VERIFY_DIST.to_bits() as u64);
     h
 }
 

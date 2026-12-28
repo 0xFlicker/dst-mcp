@@ -13,7 +13,8 @@ use dst_combat_sim::config::*;
 use dst_combat_sim::ffi::{
     combat_abi_dims, combat_baseline_act, combat_engine_fingerprint, combat_export_replay_json,
     combat_pool_create, combat_pool_destroy, combat_pool_reset, combat_pool_step,
-    combat_schema_hash, AbiDims,
+    combat_scenario_shard_mask, combat_schema_hash, combat_shard_scenario_count,
+    combat_shard_scenario_ids, AbiDims,
 };
 use dst_combat_sim::hazards::{GearItem, LootItem};
 use dst_combat_sim::json;
@@ -22,7 +23,7 @@ use dst_combat_sim::mobs::{apply_share_target, Mob, MobState, MobTarget};
 use dst_combat_sim::player::{ArmorKind, ArmorPiece, GroundLantern, WeaponKind};
 use dst_combat_sim::replay::SimReplay;
 use dst_combat_sim::rng::Rng;
-use dst_combat_sim::scenarios::SCENARIO_COUNT;
+use dst_combat_sim::scenarios::{SCENARIOS, SCENARIO_COUNT, SHARD_CAVES, SHARD_SURFACE};
 use dst_combat_sim::{melee_void_ok, CombatEnv, Outcome, StepInfo};
 
 fn test_bank() -> Arc<ArenaBank> {
@@ -1665,6 +1666,8 @@ fn truth_gate_4_zero_hidden_state_leak_and_proj_gt_zero_rays() {
             m.chase_active = !m.chase_active;
             m.need_rearm_chase_bc = !m.need_rearm_chase_bc;
             m.sleeper_testperiod = 7.77;
+            m.steal_cd_secs = 4.25;
+            m.stolen_item_count = 2;
         }
     }
     env_b.player.swing_cd = 0.99;
@@ -1958,7 +1961,7 @@ fn truth_gate_6_terminal_once_fuzz_determinism_and_multithread_parity() {
 #[test]
 fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     assert_eq!(std::mem::size_of::<StepInfo>(), 64);
-    assert_eq!(SCENARIO_COUNT, 84);
+    assert_eq!(SCENARIO_COUNT, 87);
     let mut dims = AbiDims {
         obs_dim: 0,
         move_actions: 0,
@@ -1971,7 +1974,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
     assert_eq!(dims.obs_dim, 965);
     assert_eq!(dims.move_actions, 17);
     assert_eq!(dims.verb_actions, 44);
-    assert_eq!(dims.num_species, 42);
+    assert_eq!(dims.num_species, 43);
     assert_eq!(dims.num_hazard_kinds, 18);
     assert_eq!(dims.num_unified_anims, 10);
     assert_ne!(combat_schema_hash(), 0);
@@ -2055,7 +2058,7 @@ fn truth_gate_7_and_8_abi_hashes_real_arena_bank_and_replay_export() {
 #[test]
 fn truth_gate_1b_scenario_trial_alignment() {
     let bank = test_bank();
-    assert_eq!(SCENARIO_COUNT, 84);
+    assert_eq!(SCENARIO_COUNT, 87);
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     println!(
         "REV8_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
@@ -2992,11 +2995,11 @@ fn truth_gate_v2_abstract_gear_loot_craft_and_rewards() {
         engine_fingerprint()
     );
     assert_eq!(OBS_SCHEMA_VERSION, "combat_v2");
-    assert_eq!(SIM_SEMANTICS_REV, 13);
+    assert!(SIM_SEMANTICS_REV >= 13);
     assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
     assert_eq!(OBS_DIM, 965);
     assert_eq!(VERB_ACTIONS, 44);
-    assert_eq!(SCENARIO_COUNT, 84);
+    assert_eq!(SCENARIO_COUNT, 87);
     assert_eq!(OFF_SELF, 0);
     assert_eq!(OFF_GOAL, 69);
     assert_eq!(OFF_MOBS, 85);
@@ -4542,9 +4545,9 @@ fn truth_gate_ticks_per_step_15hz() {
 fn truth_gate_rev12_worm_goats_and_15hz_tactics() {
     let bank = test_bank();
     assert!(SIM_SEMANTICS_REV >= 12);
-    assert_eq!(SPECIES_COUNT, 42);
+    assert_eq!(SPECIES_COUNT, 43);
     assert_eq!(OBS_DIM, 965);
-    assert_eq!(SCENARIO_COUNT, 84);
+    assert_eq!(SCENARIO_COUNT, 87);
     println!(
         "REV12_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
@@ -4906,13 +4909,13 @@ fn truth_gate_rev12_worm_goats_and_15hz_tactics() {
 #[test]
 fn truth_gate_rev13_insulation_timing_amulet_and_r6() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 13);
+    assert!(SIM_SEMANTICS_REV >= 13);
     assert_eq!(SELF_DIM, 69);
     assert_eq!(MOB_FEAT_DIM, 33);
     assert_eq!(OBS_DIM, 965);
-    assert_eq!(SCENARIO_COUNT, 84);
-    assert_eq!(obs_schema_hash(), 0x7b26_c13d_14af_e2d8);
-    assert_eq!(engine_fingerprint(), 0xcb8a_f14c_b237_5562);
+    assert_eq!(SCENARIO_COUNT, 87);
+    assert_eq!(obs_schema_hash(), OBS_SCHEMA_HASH);
+    assert_eq!(engine_fingerprint(), ENGINE_FINGERPRINT);
     println!(
         "REV13_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
@@ -5255,5 +5258,365 @@ fn truth_gate_rev13_insulation_timing_amulet_and_r6() {
         }
         println!("REV13_15HZ_BASELINE sid=83 (lightninggoat_uninsul_evade ): escaped={esc_83}/3");
         assert!(esc_83 >= 3, "rev13 sid=83 uninsulated Charged Goat Evade must escape 3/3 (got {esc_83}/3)!");
+    }
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 14` Truth Gate — Marotter (`otter`, SpeciesId::Otter=42),
+// Killer Bee Swarm (`s2_killerbee_swarm`), Scenarios `84..=86` (`SCENARIO_COUNT=87`),
+// and Canonical `SHARD_SURFACE` / `SHARD_CAVES` Lists + C-ABI Exports!
+// ===========================================================================
+#[test]
+fn truth_gate_rev14_marotter_beeswarm_and_shards() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 14);
+    assert_eq!(SPECIES_COUNT, 43);
+    assert_eq!(OBS_DIM, 965);
+    assert_eq!(SCENARIO_COUNT, 87);
+    assert_eq!(obs_schema_hash(), 0xa802_4601_7155_474f);
+    assert_eq!(engine_fingerprint(), 0x9ae4_917e_c3ed_dedf);
+    println!(
+        "REV14_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. Marotter (`SpeciesId::Otter = 42`) exact Build `768999` stats, mass=10, run-only 6 u/s,
+    //    `"bite"` 24f (F15 impact 35 dmg, FULL 0..24f AttackActive + attack/busy tags!), `hit` 11f,
+    //    `KeepTarget = 20u`, Pan Flute sleep (36f pre / 32f pst), and `1x meat + 1x smallmeat` + hoard drops!
+    {
+        let sp = SpeciesId::Otter.spec();
+        assert_eq!(SpeciesId::Otter as u8, 42);
+        assert_eq!(SpeciesId::from_u8(42), SpeciesId::Otter);
+        assert_eq!(sp.prefab, "otter");
+        assert_eq!(sp.max_hp, 350.0);
+        assert_eq!(sp.damage, 35.0);
+        assert_eq!(sp.attack_period, 4.0);
+        assert_eq!(sp.attack_range, 3.0);
+        assert_eq!(sp.hit_range, 3.0);
+        assert_eq!(sp.hit_arc_deg, 360.0);
+        assert_eq!(sp.walk_speed, 3.0);
+        assert_eq!(sp.run_speed, 6.0);
+        assert_eq!(sp.phys_radius, 0.4);
+        assert_eq!(sp.sleep_res, 3);
+        assert!(!SpeciesId::Otter.is_panflute_immune());
+        assert!(sp.burnable && sp.burn_duration_secs == 8.0);
+
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(84); // s1_marotter
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1401);
+        assert_eq!(env.mobs.len(), 1);
+        assert_eq!(env.mobs[0].species, SpeciesId::Otter);
+
+        // (a) Mass = 10.0 vs Wilson mass = 75.0 character push-out ratio (~88% pushed onto otter!)
+        env.mobs[0].target = MobTarget::None;
+        env.player.raw_meat_or_egg_cnt = 0;
+        env.player.other_meat_cnt = 0;
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 0.20; // overlap: min_d = 0.5 + 0.4 = 0.90u, pen = 0.70u
+        env.mobs[0].z = 0.0;
+        env.step_single_tick();
+        assert!(
+            env.mobs[0].x > 0.75 && env.player.x > -0.15,
+            "Marotter mass=10 vs Wilson mass=75 must push otter mostly: px={:.3}, mx={:.3}",
+            env.player.x, env.mobs[0].x
+        );
+
+        // (b) Passive retarget NEVER aggros Wilson on sight when carrying NO meat!
+        env.mobs[0].x = 5.0;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].retarget_ticks = 1;
+        for _ in 0..10 {
+            env.step_single_tick();
+        }
+        assert!(
+            !env.mobs[0].targeting_player() && env.mobs[0].state == MobState::Idle,
+            "Marotter without meat in Wilson inv must NOT passively aggro Wilson!"
+        );
+
+        // (c) Exact `"bite"` attack (`24f`, impact `F15`, FULL `0..24f` AttackActive + attack/busy tags, 35 dmg)!
+        env.player.hp = 150.0;
+        env.player.head_armor = None;
+        env.player.body_armor = None;
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 2.0;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].set_atk_cd(0.0);
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.step_single_tick(); // enters Attack (`bite`, 24f)
+        assert_eq!(env.mobs[0].state, MobState::Attack);
+        assert_eq!(env.mobs[0].raw_anim_name(), "bite");
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::AttackActive);
+        assert!(env.mobs[0].is_attack_tag && env.mobs[0].is_busy_tag);
+        for _ in 0..14 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.player.hp, 150.0, "Marotter bite must NOT hit before F15!");
+        env.step_single_tick(); // F15 impact!
+        assert!(
+            (150.0 - env.player.hp - 35.0).abs() < 0.1,
+            "Marotter F15 bite must deal 35.0 raw dmg (lost={:.2})!",
+            150.0 - env.player.hp
+        );
+        // F16..F23 MUST stay UnifiedAnim::AttackActive with attack & busy tags (`#533`!)
+        for _ in 0..7 {
+            env.step_single_tick();
+            assert_eq!(env.mobs[0].state, MobState::Attack);
+            assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::AttackActive);
+            assert!(env.mobs[0].is_attack_tag && env.mobs[0].is_busy_tag);
+        }
+        // F24 exits to Idle with `96t` (`3.20s`) remaining cooldown!
+        env.step_single_tick();
+        env.step_single_tick();
+        assert_eq!(env.mobs[0].state, MobState::Idle);
+        assert!(
+            env.mobs[0].atk_cd_ticks >= 92 && env.mobs[0].atk_cd_ticks <= 97,
+            "Marotter post-bite punish CD must be ~96t (got {})!",
+            env.mobs[0].atk_cd_ticks
+        );
+
+        // (d) `KeepTarget = 20.0u`: moving >20u away drops combat target!
+        env.mobs[0].x = 22.0;
+        env.mobs[0].z = 0.0;
+        env.step_single_tick();
+        assert!(!env.mobs[0].targeting_player(), "Marotter must drop target beyond KeepTarget=20.0u!");
+
+        // (e) `StealCharacterFood` + interruptible `OtterSteal` (`17f`, `"attack"`, F10 `d < 4.0u` 0 dmg -> `taunt` `31f`)!
+        env.player.hp = 150.0;
+        env.player.raw_meat_or_egg_cnt = 2;
+        env.mobs[0].x = 2.4;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].steal_cd_secs = 0.0;
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.step_single_tick(); // enters OtterSteal (17f, tags = {})
+        assert_eq!(env.mobs[0].state, MobState::OtterSteal);
+        assert_eq!(env.mobs[0].raw_anim_name(), "attack");
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::AttackActive);
+        assert!(!env.mobs[0].is_busy_tag && !env.mobs[0].is_attack_tag, "OtterSteal must be tagless/interruptible!");
+        for _ in 0..9 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.player.raw_meat_or_egg_cnt, 2, "Steal must NOT fire before F10!");
+        env.step_single_tick(); // F10 steal!
+        assert_eq!(env.player.raw_meat_or_egg_cnt, 1, "Marotter F10 steal must drop 1 meat from Wilson!");
+        assert_eq!(env.player.hp, 150.0, "Marotter steal MUST deal 0 damage!");
+        assert!(
+            env.hazards.loot.iter().any(|g| g.alive && g.item == LootItem::Meat && !g.reward_eligible),
+            "Stolen meat must drop onto ground with reward_eligible=false!"
+        );
+        for _ in 0..7 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.mobs[0].state, MobState::Taunt, "OtterSteal must transition straight into 31f Taunt!");
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::Recovery);
+        assert!(env.mobs[0].is_busy_tag, "Marotter Taunt must carry busy tag!");
+
+        // (f) Interrupting `OtterSteal` during F0..F9 cancels steal cleanly into `Hit` (`11f`)!
+        env.mobs[0].target = MobTarget::None;
+        env.mobs[0].steal_cd_secs = 0.0;
+        env.mobs[0].hit_recovery_rem = 0.0;
+        env.mobs[0].x = 1.8;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].enter_state(MobState::OtterSteal, 17);
+        let meat_before = env.player.raw_meat_or_egg_cnt;
+        let _ = env.mobs[0].take_hit_at(
+            env.tick, 27.2, true, false, false, 0.0, 0.0, 1.0, &env.arena, &mut env.hazards, &mut env.rng
+        );
+        assert_eq!(env.mobs[0].state, MobState::Hit, "Hitting Marotter during OtterSteal must interrupt into Hit!");
+        assert_eq!(env.mobs[0].state_dur_ticks, 11, "Marotter Hit must be exact 11f!");
+        assert_eq!(env.player.raw_meat_or_egg_cnt, meat_before, "Interrupted OtterSteal must not steal meat!");
+
+        // (g) Pan Flute sleeps Marotter (`sleep_pre 36f`, `sleep_pst 32f`)!
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        assert!(env.mobs[0].apply_panflute(&mut env.hazards), "Marotter MUST be sleepable by Pan Flute!");
+        assert_eq!(env.mobs[0].state, MobState::SleepPre);
+        assert_eq!(env.mobs[0].state_dur_ticks, 36);
+
+        // (h) Death loot: `1x meat` + `1x smallmeat` + any hoarded item dropped on death!
+        env.hazards.loot.clear();
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.mobs[0].stolen_items[0] = Some((LootItem::Gear(GearItem::Perogies), false));
+        env.mobs[0].stolen_item_count = 1;
+        env.mobs[0].hp = 1.0;
+        env.mobs[0].x = 1.8;
+        env.mobs[0].z = 0.0;
+        env.player.flinch_ticks = 0;
+        env.player.start_swing(env.tick, env.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            env.step_single_tick();
+        }
+        assert!(!env.mobs[0].alive());
+        let meats = env.hazards.loot.iter().filter(|g| g.alive && g.item == LootItem::Meat && g.is_urgent).count();
+        let smalls = env.hazards.loot.iter().filter(|g| g.alive && g.item == LootItem::SmallMeat && g.is_urgent).count();
+        let hoards = env.hazards.loot.iter().filter(|g| g.alive && g.item == LootItem::Gear(GearItem::Perogies)).count();
+        assert_eq!(meats, 1, "Marotter must drop 1x urgent meat!");
+        assert_eq!(smalls, 1, "Marotter must drop 1x urgent smallmeat!");
+        assert_eq!(hoards, 1, "Marotter must drop hoarded stolen items on death!");
+    }
+
+    // 2. Marotter `ShareTarget(20.0u, max 1 ally)` on `on_attacked` AND `on_attack_other`!
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(85); // s2_marotter_coast_pair
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1402);
+        // Add a 3rd otter within 20u to verify max_allies == 1 cap!
+        let o3 = Mob::spawn(9999, SpeciesId::Otter, 6.0, 0.0, false, false, &mut env.rng);
+        env.mobs.push(o3);
+        for m in &mut env.mobs {
+            m.target = MobTarget::None;
+            m.enter_state(MobState::Idle, 0);
+        }
+        env.player.raw_meat_or_egg_cnt = 0;
+        env.player.other_meat_cnt = 0;
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 1.8; env.mobs[0].z = 0.0;
+        env.mobs[1].x = 8.0; env.mobs[1].z = 0.0;
+        env.mobs[2].x = 10.0; env.mobs[2].z = 0.0;
+        env.player.start_swing(env.tick, env.mobs[0].id, 1.8, 0.0);
+        for _ in 0..9 {
+            env.step_single_tick();
+        }
+        let aggroed_allies = env.mobs[1..].iter().filter(|m| m.targeting_player()).count();
+        assert_eq!(
+            aggroed_allies, 1,
+            "Marotter ShareTarget(20u, max 1) must call AT MOST 1 ally (got {aggroed_allies})!"
+        );
+
+        // Also verify `on_attack_other` ShareTarget(20u, max 1) when otter #0 bites Wilson!
+        for m in &mut env.mobs {
+            m.target = MobTarget::None;
+            m.enter_state(MobState::Idle, 0);
+        }
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].set_atk_cd(0.0);
+        env.mobs[0].x = 1.8; env.mobs[0].z = 0.0;
+        env.mobs[1].x = 8.0; env.mobs[1].z = 0.0;
+        env.mobs[2].x = 10.0; env.mobs[2].z = 0.0;
+        for _ in 0..17 {
+            env.step_single_tick();
+        }
+        let bite_allies = env.mobs[1..].iter().filter(|m| m.targeting_player()).count();
+        assert_eq!(
+            bite_allies, 1,
+            "Marotter on_attack_other ShareTarget(20u, max 1) must alert AT MOST 1 ally (got {bite_allies})!"
+        );
+
+        // Verify `s2_killerbee_swarm` (`86`): 4 pre-aggroed Killer Bees on Val (`3..=4` randomized)
+        let mut cfg_kb = SimConfig::default();
+        cfg_kb.arena_index = Some(0);
+        cfg_kb.scenario_id = Some(86);
+        let e_kb = CombatEnv::new(Arc::clone(&bank), cfg_kb, 1406);
+        assert_eq!(e_kb.mobs.len(), 4, "Val s2_killerbee_swarm must spawn 4 Killer Bees!");
+        assert!(e_kb.mobs.iter().all(|m| m.species == SpeciesId::Killerbee && m.targeting_player()));
+    }
+
+    // 3. Canonical Shard Scenario Lists (`SHARD_SURFACE` & `SHARD_CAVES`) + C-ABI FFI Exports!
+    {
+        assert_eq!(SHARD_SURFACE.len(), 56);
+        assert_eq!(SHARD_CAVES.len(), 43);
+        for w in SHARD_SURFACE.windows(2) {
+            assert!(w[0] < w[1], "SHARD_SURFACE must be strictly sorted & unique!");
+        }
+        for w in SHARD_CAVES.windows(2) {
+            assert!(w[0] < w[1], "SHARD_CAVES must be strictly sorted & unique!");
+        }
+        let shared_caves: &[u32] = &[0, 1, 32, 34, 40, 41, 49, 50, 64, 68, 69, 70];
+        for s in SCENARIOS {
+            let in_surf = SHARD_SURFACE.binary_search(&s.id).is_ok();
+            let in_cave = SHARD_CAVES.binary_search(&s.id).is_ok();
+            assert_eq!(in_surf, !s.is_cave, "SHARD_SURFACE mismatch on sid={} ({})", s.id, s.name);
+            let exp_cave = s.is_cave || shared_caves.contains(&s.id);
+            assert_eq!(in_cave, exp_cave, "SHARD_CAVES mismatch on sid={} ({})", s.id, s.name);
+            assert!(in_surf || in_cave, "Every scenario 0..87 must belong to at least one shard!");
+            let mask = combat_scenario_shard_mask(s.id);
+            assert_eq!(mask, (in_surf as u32) | ((in_cave as u32) << 1));
+        }
+        assert_eq!(combat_scenario_shard_mask(999), 0);
+        assert_eq!(combat_shard_scenario_count(0), 56);
+        assert_eq!(combat_shard_scenario_count(1), 43);
+        assert_eq!(combat_shard_scenario_count(2), 0);
+        let mut buf_s = [0u32; 64];
+        let mut buf_c = [0u32; 64];
+        unsafe {
+            assert_eq!(combat_shard_scenario_ids(0, std::ptr::null_mut(), 0), 56);
+            assert_eq!(combat_shard_scenario_ids(1, std::ptr::null_mut(), 0), 43);
+            assert_eq!(combat_shard_scenario_ids(2, buf_s.as_mut_ptr(), 64), -1);
+            let ns = combat_shard_scenario_ids(0, buf_s.as_mut_ptr(), buf_s.len()) as usize;
+            let nc = combat_shard_scenario_ids(1, buf_c.as_mut_ptr(), buf_c.len()) as usize;
+            assert_eq!(&buf_s[..ns], SHARD_SURFACE);
+            assert_eq!(&buf_c[..nc], SHARD_CAVES);
+        }
+        // JSON `scenario_filter`: `"combat_surface"` / `"combat_caves"` / `"rev14"`
+        let mut rng = Rng::seed(1403);
+        let mut cfg_s = SimConfig::default();
+        cfg_s.apply_json(r#"{"scenario_filter":"combat_surface"}"#).unwrap();
+        for _ in 0..40 {
+            let sid = dst_combat_sim::scenarios::select_scenario_id(&cfg_s, &mut rng);
+            assert!(SHARD_SURFACE.binary_search(&sid).is_ok());
+        }
+        let mut cfg_c = SimConfig::default();
+        cfg_c.apply_json(r#"{"scenario_filter":"combat_caves"}"#).unwrap();
+        for _ in 0..40 {
+            let sid = dst_combat_sim::scenarios::select_scenario_id(&cfg_c, &mut rng);
+            assert!(SHARD_CAVES.binary_search(&sid).is_ok());
+        }
+    }
+
+    // 4. `15 Hz` (`ticks_per_step = 2`, `50±20ms` RTT) baseline sweep on ALL 3 new `rev 14` scenarios (`84..=86`)!
+    {
+        let rtt_15hz = LatencyConfig {
+            mean_ms: 50.0,
+            jitter_ms: 20.0,
+            min_ms: 30.0,
+            max_ms: 70.0,
+        };
+        for &(sid, name, min_wins) in &[
+            (84u32, "s1_marotter", 3u32),
+            (85, "s2_marotter_coast_pair", 3),
+            (86, "s2_killerbee_swarm", 3),
+        ] {
+            let mut wins = 0u32;
+            let mut total_hits = 0u32;
+            let mut total_t = 0.0f32;
+            let mut total_urg = 0u32;
+            for k in 0..3u64 {
+                let mut cfg = SimConfig::default();
+                cfg.scenario_id = Some(sid);
+                cfg.arena_index = Some(0);
+                cfg.ticks_per_step = 2;
+                cfg.latency = rtt_15hz;
+                let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 14800 + (sid as u64) * 10 + k);
+                let mut bot = ScriptedBaseline::with_timing(2, rtt_15hz.mean_ms);
+                while !env.done {
+                    let o = env.observe();
+                    let m = env.action_mask();
+                    let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                    env.step(act);
+                }
+                if env.outcome == Outcome::Won {
+                    wins += 1;
+                }
+                total_hits += env.player.hits_taken as u32;
+                total_t += env.sim_time();
+                total_urg += env.hazards.urgent_loot_collected;
+            }
+            println!(
+                "REV14_15HZ_BASELINE sid={sid:2} ({name:<24}): wins={wins}/3 avg_hits={:.2} avg_t={:.1}s urg_loot={total_urg}",
+                total_hits as f32 / 3.0,
+                total_t / 3.0
+            );
+            assert!(
+                wins >= min_wins,
+                "rev14 15 Hz baseline must win >= {min_wins}/3 on sid={sid} ({name}), won {wins}/3!"
+            );
+        }
     }
 }

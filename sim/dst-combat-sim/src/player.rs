@@ -2059,6 +2059,66 @@ impl Player {
         false
     }
 
+    /// `rev 14`: Marotter (`otter`) `ACTIONS.STEAL` (`SGotter.lua:162-173`, `otterbrain.lua:264-305`):
+    /// steals 1 `FOODTYPE.MEAT` / food item from Wilson's inventory and launches it toward the otter
+    /// with **0 damage** (`reward_eligible = false` to prevent steal->pickup reward farming!).
+    pub fn steal_one_meat_food(&mut self, ox: f32, oz: f32, hazards: &mut HazardWorld) -> bool {
+        let dx = ox - self.x;
+        let dz = oz - self.z;
+        let d = dx.hypot(dz).max(1e-4);
+        let gx = self.x + (dx / d) * 0.9;
+        let gz = self.z + (dz / d) * 0.9;
+        if self.raw_meat_or_egg_cnt > 0 {
+            self.raw_meat_or_egg_cnt -= 1;
+            if self.raw_meat_or_egg_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_stolen_food_drop(gx, gz, LootItem::Meat);
+            return true;
+        }
+        if self.other_meat_cnt > 0 {
+            self.other_meat_cnt -= 1;
+            if self.other_meat_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_stolen_food_drop(gx, gz, LootItem::SmallMeat);
+            return true;
+        }
+        if self.perogies_cnt > 0 {
+            self.perogies_cnt -= 1;
+            if self.perogies_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_stolen_food_drop(gx, gz, LootItem::Gear(GearItem::Perogies));
+            return true;
+        }
+        if self.jerky_cnt > 0 {
+            self.jerky_cnt -= 1;
+            if self.jerky_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_stolen_food_drop(gx, gz, LootItem::Meat);
+            return true;
+        }
+        if self.small_jerky_cnt > 0 {
+            self.small_jerky_cnt -= 1;
+            if self.small_jerky_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_stolen_food_drop(gx, gz, LootItem::SmallMeat);
+            return true;
+        }
+        if self.egg_cnt > 0 {
+            self.egg_cnt -= 1;
+            if self.egg_cnt == 0 {
+                self.inv_free_slots = (self.inv_free_slots + 1).min(15);
+            }
+            hazards.spawn_stolen_food_drop(gx, gz, LootItem::SmallMeat);
+            return true;
+        }
+        false
+    }
+
     pub fn can_pickup_gear(&self, item: &GearItem) -> bool {
         match item {
             GearItem::Armor { kind, .. } if kind.is_head() => {

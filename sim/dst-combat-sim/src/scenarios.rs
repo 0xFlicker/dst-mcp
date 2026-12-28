@@ -170,18 +170,53 @@ pub const SCENARIOS: &[ScenarioDef] = &[
     // --- `SIM_SEMANTICS_REV = 13` Insulated Charged Goat (Night) & Uninsulated Charged Goat Evade (IDs 82..=83) ---
     ScenarioDef { id: 82, stage: 2, name: "s2_lightninggoat_charged_night_insulated", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
     ScenarioDef { id: 83, stage: 2, name: "s2_lightninggoat_charged_uninsulated_evade", goal_mode: GoalMode::EvadeAndEscape, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_ROCKY) },
+
+    // --- `SIM_SEMANTICS_REV = 14` Marotter Coastline Singles/Pair & Killer Bee Swarm (IDs 84..=86) ---
+    ScenarioDef { id: 84, stage: 1, name: "s1_marotter", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_COAST) },
+    ScenarioDef { id: 85, stage: 2, name: "s2_marotter_coast_pair", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_COAST) },
+    ScenarioDef { id: 86, stage: 2, name: "s2_killerbee_swarm", goal_mode: GoalMode::ClearHostiles, is_cave: false, preferred_archetype: Some(ARCH_SURFACE_OPEN_FIELD) },
 ];
 
 pub const SCENARIO_COUNT: usize = SCENARIOS.len();
-const _: () = assert!(SCENARIO_COUNT == 84);
+const _: () = assert!(SCENARIO_COUNT == 87);
+
+/// Canonical Overworld (`combat_surface`) scenario list (`56` scenarios: ALL `is_cave == false`).
+pub const SHARD_SURFACE: &[u32] = &[
+    0, 1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 26, 28, 30, 32, 34, 39,
+    40, 41, 43, 44, 45, 46, 47, 48, 49, 50, 51, 57, 59, 60, 61, 64, 68, 69, 70, 71, 72, 73, 75,
+    76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86,
+];
+
+/// Canonical Caves & Ruins (`combat_caves`) scenario list (`43` scenarios: ALL `is_cave == true`
+/// PLUS Cave-resident normal spiders `0,1,40,41,64`, sanity shadows `32,34,49,50`, and core gear/cane `68,69,70`).
+pub const SHARD_CAVES: &[u32] = &[
+    0, 1, 2, 3, 4, 19, 20, 21, 22, 23, 24, 25, 27, 29, 31, 32, 33, 34, 35, 36, 37, 38,
+    40, 41, 42, 49, 50, 52, 53, 54, 55, 56, 58, 62, 63, 64, 65, 66, 67, 68, 69, 70, 74,
+];
+
+/// Return bitmask of canonical shards containing `scenario_id` (`bit 0 = Surface`, `bit 1 = Caves`).
+#[inline]
+pub fn scenario_shard_mask(scenario_id: u32) -> u32 {
+    if (scenario_id as usize) >= SCENARIO_COUNT {
+        return 0;
+    }
+    let mut mask = 0u32;
+    if SHARD_SURFACE.binary_search(&scenario_id).is_ok() {
+        mask |= 1;
+    }
+    if SHARD_CAVES.binary_search(&scenario_id).is_ok() {
+        mask |= 2;
+    }
+    mask
+}
 
 const STAGE1_IDS: &[u32] = &[
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
-    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 76, 77,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 76, 77, 84,
 ];
 const STAGE2_IDS: &[u32] = &[
     40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
-    68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81, 82, 83,
+    68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81, 82, 83, 85, 86,
 ];
 const STAGE3_IDS: &[u32] = &[60, 61, 62, 63, 64, 65, 66, 67, 75];
 
@@ -206,6 +241,7 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
         return match sp {
             40 => 76,
             41 => 77,
+            42 => 84,
             _ => (sp as u32).min(38),
         };
     }
@@ -227,7 +263,7 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
             "singles" => STAGE1_IDS,
             "groups" => &[
                 40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58,
-                68, 69, 70, 71, 72, 73, 74, 78, 80, 81, 82,
+                68, 69, 70, 71, 72, 73, 74, 78, 80, 81, 82, 85, 86,
             ],
             "herds" => &[43, 44, 52, 79],
             "waves" => &[60, 61, 62, 63, 64, 75],
@@ -236,6 +272,9 @@ pub fn select_scenario_id(cfg: &SimConfig, rng: &mut Rng) -> u32 {
             "gear_loot" | "v2" => &[68, 69, 70, 71, 72, 73, 74, 75],
             "rev12" => &[76, 77, 78, 79, 80, 81],
             "rev13" => &[82, 83],
+            "rev14" => &[84, 85, 86],
+            "surface" | "shard_surface" | "combat_surface" => SHARD_SURFACE,
+            "caves" | "shard_caves" | "combat_caves" => SHARD_CAVES,
             other => {
                 if let Some(id) = scenario_id_by_name(other) {
                     return id;
@@ -2262,7 +2301,7 @@ pub fn build_scenario(
         }
         // 83: `s2_lightninggoat_charged_uninsulated_evade` — Uninsulated (`is_insulated = false`)
         // Charged Volt Goat(s) in `EvadeAndEscape` mode so `r6` learns to disengage cleanly when uninsulated!
-        _ => {
+        83 => {
             kit.head_insulated = false;
             kit.body_insulated = false;
             kit.head_kind = ArmorKind::FootballHat;
@@ -2296,6 +2335,77 @@ pub fn build_scenario(
                 ));
             }
             goal.max_ticks = 90 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 84: `s1_marotter` — Single coastline Marotter (`otter`, 350 HP, 35 dmg, 4.0s CD, 1x meat + 1x smallmeat!)
+        84 => {
+            if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            // Carry 1 meat item so Marotter's `StealCharacterFood` (`10u` scan) actively pressures Wilson!
+            kit.raw_meat_or_egg_cnt = kit.raw_meat_or_egg_cnt.max(1);
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            let pre_aggro = cfg.randomize && rng.chance(0.50);
+            let max_d = if pre_aggro { 11.5 } else { 9.5 };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 6.0, max_d, rng);
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Otter, spots[0].0, spots[0].1, pre_aggro, false, rng));
+            goal.max_ticks = 150 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 85: `s2_marotter_coast_pair` — 2x Coastline Marotters (`ShareTarget(20u, max 1)` + steal pressure + urgent meat loot!)
+        85 => {
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            kit.raw_meat_or_egg_cnt = kit.raw_meat_or_egg_cnt.max(2);
+            goal.loot_mode_urgent = true;
+            goal.loot_mode_wanted = true;
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 2, 6.0, 10.5, rng);
+            let pre0 = !cfg.randomize || rng.chance(0.65);
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Otter, spots[0].0, spots[0].1, pre0, false, rng));
+            // Second otter starts unaggroed within 20u so both `ShareTarget(20u, 1)` & steal pressure trigger!
+            mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Otter, spots[1].0, spots[1].1, false, false, rng));
+            goal.max_ticks = 180 * TICK_RATE_HZ;
+            (px, pz)
+        }
+        // 86: `s2_killerbee_swarm` — 3-4 pre-aggroed Killer Bees (clump-kite + stunlock clear!)
+        _ => {
+            if stage23_early_trial {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
+            } else if cfg.randomize {
+                configure_random_weapon_armor(&mut kit, cfg, rng);
+            } else {
+                kit.initial_hands = WeaponKind::Axe;
+                kit.axe_uses = AXE_USES;
+                kit.body_kind = ArmorKind::ArmorWood;
+                kit.body_pct = 1.0;
+                kit.head_pct = 0.0;
+            }
+            let n_bees = if cfg.randomize {
+                3 + rng.range_usize(2) // 3 or 4 pre-aggroed Killer Bees
+            } else {
+                4
+            };
+            let ((px, pz), spots) = pick_player_and_mob_spots(&arena, n_bees, 6.0, 11.0, rng);
+            for (bx, bz) in spots {
+                mobs.push(Mob::spawn(alloc_mob(), SpeciesId::Killerbee, bx, bz, true, false, rng));
+            }
+            goal.max_ticks = 150 * TICK_RATE_HZ;
             (px, pz)
         }
     };
@@ -2353,7 +2463,7 @@ pub fn build_scenario(
         }
     }
 
-    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=83) {
+    if cfg.randomize && def.goal_mode != GoalMode::EvadeAndEscape && !matches!(def.id, 68..=86) {
         // (1) Low-durability starter weapon + backup weapon OR craft materials (20%)
         if def.id != SpeciesId::Mole as u32 && kit.spare_axes == 0 && rng.chance(0.20) {
             match kit.initial_hands {
