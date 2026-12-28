@@ -16,7 +16,7 @@ local G_DEFAULT = RAWGET_DEFAULT and (RAWGET_DEFAULT(_G, "GLOBAL") or _G) or GLO
 local M = {}
 M.OBS_SCHEMA_VERSION = "ag_v2"
 M.EXPECTED_OBS_SCHEMA_HASH = "0x14506574103c945d"
-M.EXPECTED_ENGINE_FINGERPRINT = "0x46a13b7a2321dd7d"
+M.EXPECTED_ENGINE_FINGERPRINT = "0xc3d98e4764b013f8"
 M.OBS_DIM = 196
 M.MOVE_ACTIONS = 17
 M.VERB_ACTIONS = 18
@@ -125,6 +125,7 @@ local C = {
     LANTERN_MAX_RADIUS = 5.0,
     TORCH_SKILL_LIGHT_RADIUS = 5.0,
     GLOWBERRY_DURATION_SECS = 60.0,
+    WORMLIGHT_GREATER_DURATION_SECS = 240.0,
     GLOWBERRY_MAX_RADIUS = 3.0,
     AG_BURN_LIGHT_RADIUS = 4.0,
     OBS_DIM = 196,
@@ -400,7 +401,7 @@ function H.fill_clearance_8dir(obs, px, pz, sp_x, sp_z, sp_r, n_sp, sqrt)
     end
 end
 
-function H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, glow_rem, W, has_ag_fire, ag_fx, ag_fz, tx, tz, sqrt)
+function H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, glow_rem, glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, tx, tz, sqrt)
     local lantern_r = (lantern_pct > 0.0)
         and (C.LANTERN_MIN_RADIUS + (C.LANTERN_MAX_RADIUS - C.LANTERN_MIN_RADIUS) * lantern_pct)
         or 0.0
@@ -414,7 +415,8 @@ function H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, glow_rem, W, has
     end
     local glow_r = 0.0
     if glow_rem > 0.0 then
-        local frac = glow_rem / C.GLOWBERRY_DURATION_SECS
+        local denom = (glow_max_secs ~= nil and glow_max_secs > 1.0) and glow_max_secs or C.GLOWBERRY_DURATION_SECS
+        local frac = glow_rem / denom
         if frac > 1.0 then frac = 1.0 elseif frac < 0.0 then frac = 0.0 end
         glow_r = C.GLOWBERRY_MAX_RADIUS * frac
     end
@@ -560,8 +562,8 @@ function H.map_rpc_to_verb(rpc, env)
             if item_prefab == "lantern" then return C.V_EQUIP_LANTERN end
             if item_prefab == "torch" then return C.V_EQUIP_TORCH end
         elseif act == "EAT" then
-            if item_prefab == "wormlight_lesser" then return C.V_EAT_GLOWBERRY end
-            if item_prefab == "blue_cap" then return C.V_EAT_BLUECAP end
+            if item_prefab == "wormlight_lesser" or item_prefab == "wormlight" then return C.V_EAT_GLOWBERRY end
+            if item_prefab == "blue_cap" or item_prefab == "perogies" or item_prefab == "pierogi" then return C.V_EAT_BLUECAP end
         elseif (act == "ADDFUEL" or act == "ADDWETFUEL") and item_prefab == "lantern" then
             return C.V_REFUEL_LANTERN
         end
@@ -666,8 +668,10 @@ local function compile_int8_rk_linear(bytes, offset, M_rows, K_cols, scales, bia
     local sub_fns = {}
     -- Using closure-bound upvalues `(b, sc)`, `function(x, y)` has 2 params + 1 `a` + K locals:
     -- K <= 196 uses 199 <= 200 locals (single-pass 100% RK immediate hits, even for OBS_DIM=196!).
+    -- For K > 196 (e.g. dense HardGRU-256 `gru_hh` K=256), use `k_step = 128`, `block_rows = 48`
+    -- (2 + 48 + 128 = 178 <= 200 locals, 2 passes instead of 3, 16 sub_fns instead of 24).
     local single_pass = (K_cols <= 196)
-    local block_rows = single_pass and ((M_rows > 384) and 192 or 128) or 32
+    local block_rows = single_pass and ((M_rows > 384) and 192 or 128) or 48
     local ptr = offset
 
     for r0 = 0, M_rows - 1, block_rows do
@@ -733,8 +737,8 @@ local function compile_int8_rk_linear(bytes, offset, M_rows, K_cols, scales, bia
             local names = {}
             for r = 1, nr do names[r] = "a" .. r end
             emit("local " .. tconcat(names, ",") .. "=" .. srep("0,", nr - 1) .. "0")
-            for k0 = 1, K_cols, 96 do
-                local k1 = k0 + 95
+            for k0 = 1, K_cols, 128 do
+                local k1 = k0 + 127
                 if k1 > K_cols then k1 = K_cols end
                 emit("do")
                 for j0 = k0, k1, 16 do
@@ -1085,7 +1089,9 @@ local function create_encoder_impl(env)
     -- All persistent tracker state in ONE table (`st`)
     local st = {
         glow_rem = 0.0,
+        glow_max_secs = C.GLOWBERRY_DURATION_SECS,
         pending_glow_eat_until_t = -99.0,
+        pending_glow_dur = C.GLOWBERRY_DURATION_SECS,
         pt_active = false,
         pt_x = 0.0,
         pt_z = 0.0,
@@ -1178,7 +1184,9 @@ local function create_encoder_impl(env)
     -- Strictly 1 upvalue (`st`)
     local function reset()
         st.glow_rem = 0.0
+        st.glow_max_secs = 60.0
         st.pending_glow_eat_until_t = -99.0
+        st.pending_glow_dur = 60.0
         st.pt_active = false
         st.pt_until_t = -99.0
         st.pt_n_excl = 0
@@ -1234,6 +1242,9 @@ local function create_encoder_impl(env)
     local function observe_verb_intent(v_id, rpc, t, px, pz, recorded_torches)
         if v_id == C.V_EAT_GLOWBERRY then
             st.pending_glow_eat_until_t = t + 1.5
+            local item_obj = rpc.item
+            local item_pref = (env.type(item_obj) == "table") and item_obj.prefab or nil
+            st.pending_glow_dur = (item_pref == "wormlight") and C.WORMLIGHT_GREATER_DURATION_SECS or C.GLOWBERRY_DURATION_SECS
         elseif v_id == C.V_TOSS_TORCH then
             st.pt_active = true
             st.pt_x = (rpc.x ~= nil) and (env.tonumber(rpc.x) or px) or px
@@ -1416,10 +1427,22 @@ local function create_encoder_impl(env)
 
         -- Confirm glowberry eat, torch toss, and torch pickup from inventory deltas
         if st.prev_glow_cnt ~= nil and glow_cnt < st.prev_glow_cnt and t <= st.pending_glow_eat_until_t then
-            st.glow_rem = C.GLOWBERRY_DURATION_SECS
+            st.glow_max_secs = st.pending_glow_dur
+            st.glow_rem = st.pending_glow_dur
             st.pending_glow_eat_until_t = -99.0
         elseif t > st.pending_glow_eat_until_t then
             st.pending_glow_eat_until_t = -99.0
+        end
+        if p.glow_rem ~= nil then
+            local raw_gr = tonumber_fn(p.glow_rem) or 0.0
+            if raw_gr < 0.0 then raw_gr = 0.0 elseif raw_gr > C.WORMLIGHT_GREATER_DURATION_SECS then raw_gr = C.WORMLIGHT_GREATER_DURATION_SECS end
+            st.glow_rem = raw_gr
+            if p.glow_max ~= nil then
+                local gm = tonumber_fn(p.glow_max) or C.GLOWBERRY_DURATION_SECS
+                st.glow_max_secs = (gm > 1.0) and gm or 1.0
+            elseif raw_gr > C.GLOWBERRY_DURATION_SECS + 0.5 then
+                st.glow_max_secs = C.WORMLIGHT_GREATER_DURATION_SECS
+            end
         end
 
         if st.prev_torch_cnt ~= nil and torch_cnt < st.prev_torch_cnt then
@@ -1516,7 +1539,9 @@ local function create_encoder_impl(env)
         o[8] = p_atk and 1.0 or 0.0
         o[9] = p_lit and 1.0 or 0.0
         o[10] = p_lval
-        o[11] = st.glow_rem / 60.0
+        local g_norm = st.glow_rem / 60.0
+        if g_norm < 0.0 then g_norm = 0.0 elseif g_norm > 4.0 then g_norm = 4.0 end
+        o[11] = g_norm
         o[12] = is_holding_melee and 1.0 or 0.0
         o[13] = (hands == "lantern") and 1.0 or 0.0
         o[14] = (hands == "torch") and 1.0 or 0.0
@@ -2163,7 +2188,7 @@ local function create_encoder_impl(env)
             if le_vis[i] ~= nil then
                 seen_l = le_vis[i]
             else
-                seen_l = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, W, has_ag_fire, ag_fx, ag_fz, le_x[i], le_z[i], sqrt)
+                seen_l = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, st.glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, le_x[i], le_z[i], sqrt)
             end
             if seen_l then
                 n_vis_le = n_vis_le + 1
@@ -2197,7 +2222,7 @@ local function create_encoder_impl(env)
             o[150] = (le_z[prim_idx] - pz) / 25.0
         end
 
-        local unrecorded_light = p_lit and (not H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, W, has_ag_fire, ag_fx, ag_fz, px, pz, sqrt))
+        local unrecorded_light = p_lit and (not H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, st.glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, px, pz, sqrt))
 
         -- Legal verb mask (1..18 == Python 0..17)
         local vm = W.vmask
@@ -2208,7 +2233,7 @@ local function create_encoder_impl(env)
             ag_seen = H.py_bool(ag.can_see, false)
         else
             ag_seen = (ag_x ~= nil and ag_z ~= nil)
-                and H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, W, has_ag_fire, ag_fx, ag_fz, ag_x, ag_z, sqrt)
+                and H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, st.glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, ag_x, ag_z, sqrt)
         end
         vm[2] = (can_attack and ag_visible and (not ag_dead) and ag_seen) and 1 or 0
 
@@ -2222,7 +2247,7 @@ local function create_encoder_impl(env)
                 else
                     local ex = (sh.x ~= nil) and (tonumber_fn(sh.x) or 0.0) or 0.0
                     local ez = (sh.z ~= nil) and (tonumber_fn(sh.z) or 0.0) or 0.0
-                    seen_e = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, W, has_ag_fire, ag_fx, ag_fz, ex, ez, sqrt)
+                    seen_e = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, st.glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, ex, ez, sqrt)
                 end
                 if seen_e then
                     local pref = H.to_str(sh.prefab, env)
@@ -2244,7 +2269,7 @@ local function create_encoder_impl(env)
                 else
                     local ex = (sp.x ~= nil) and (tonumber_fn(sp.x) or 0.0) or 0.0
                     local ez = (sp.z ~= nil) and (tonumber_fn(sp.z) or 0.0) or 0.0
-                    seen_e = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, W, has_ag_fire, ag_fx, ag_fz, ex, ez, sqrt)
+                    seen_e = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, st.glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, ex, ez, sqrt)
                 end
                 if seen_e then has_vis_spider = true; break end
             end
@@ -2294,7 +2319,7 @@ local function create_encoder_impl(env)
         if can_item and chest_clear and has_chest then
             local dxc, dzc = cx - px, cz - pz
             if sqrt(dxc * dxc + dzc * dzc) <= C.CHEST_INTERACT_RANGE then
-                can_open_chest = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, W, has_ag_fire, ag_fx, ag_fz, cx, cz, sqrt)
+                can_open_chest = H.can_see_point(px, pz, hands, lantern_pct, torch_cnt, st.glow_rem, st.glow_max_secs, W, has_ag_fire, ag_fx, ag_fz, cx, cz, sqrt)
             end
         end
         vm[18] = can_open_chest and 1 or 0
@@ -2480,9 +2505,15 @@ function M.create_engine(spec, G, opts)
                             and est.unconf_glow_t <= (sim_t + 1.5) then
                             local elapsed = est.last_sim_t - est.unconf_glow_t
                             if elapsed < 0.0 then elapsed = 0.0 end
-                            local rem = C.GLOWBERRY_DURATION_SECS - elapsed
+                            local item_obj = rpc.item
+                            local item_pref = (type_fn(item_obj) == "table") and item_obj.prefab or nil
+                            local dur = (item_pref == "wormlight") and C.WORMLIGHT_GREATER_DURATION_SECS or C.GLOWBERRY_DURATION_SECS
+                            local rem = dur - elapsed
                             if rem < 0.0 then rem = 0.0 end
-                            if rem > enc_st.glow_rem then enc_st.glow_rem = rem end
+                            if rem >= enc_st.glow_rem then
+                                enc_st.glow_rem = rem
+                                enc_st.glow_max_secs = dur
+                            end
                             enc_st.pending_glow_eat_until_t = -99.0
                             est.unconf_glow_t = nil
                         elseif v_id == C.V_TOSS_TORCH

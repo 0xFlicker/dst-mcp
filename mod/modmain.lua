@@ -23,7 +23,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.24.1"
+local adapter_version = "0.24.2"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -4834,7 +4834,7 @@ do
             hambat_pct = r2(hambat_pct), lantern_pct = r2(lantern_pct),
             has_lantern = (carried_lantern_id ~= nil) or (hands and hands.prefab == "lantern") == true,
             torch_cnt = counts.torch or 0, glow_cnt = (counts.wormlight or 0) + (counts.wormlight_lesser or 0),
-            blue_cnt = counts.blue_cap or 0, bulb_cnt = counts.lightbulb or 0,
+            blue_cnt = (counts.blue_cap or 0) + (counts.perogies or 0), bulb_cnt = counts.lightbulb or 0,
             grass_cnt = counts.cutgrass or 0, rope_cnt = counts.rope or 0,
             twigs_cnt = counts.twigs or 0, skin_cnt = counts.pigskin or 0,
             phase = combat and combat.encounter and combat.encounter.phase or nil,
@@ -5663,7 +5663,7 @@ do
                 rl_policy.action_hold_until = t + 0.30
             end
         elseif verb == 10 and not busy and not player:HasTag("attack") and not active_item and t >= (rl_policy.verb_cd[10] or 0) then
-            local it = rl_find_inv_item(player, "blue_cap", false, false)
+            local it = rl_find_inv_item(player, "perogies", false, false) or rl_find_inv_item(player, "blue_cap", false, false)
             if it and G.ACTIONS.EAT then
                 rl_verb_ready(10, 0.45)
                 rl_commit_non_loco(false)
