@@ -57,6 +57,7 @@ export async function installMod({ contentsDir, platform = process.platform, sou
     throw new Error(`Expected a nonempty compiled KTEX file: ${join(sourceDir, 'modicon.tex')}`);
   }
   await regularFile(join(sourceDir, 'scripts/dst_mcp/control.lua'));
+  await regularFile(join(sourceDir, 'scripts/dst_mcp/recorder.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/boss_router.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/ui_map_oracle.lua'));
   await regularFile(join(sourceDir, 'scripts/dst_mcp/ui_combat_hud.lua'));

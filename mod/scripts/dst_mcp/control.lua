@@ -258,7 +258,92 @@ local function create_control(api)
     return self
 end
 
+local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
+    local type = G.type
+    -- combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
+    -- Non-restartable 6.0s loot_hold_since latch: never resets on range/mob flicker;
+    -- only refreshes on an actual new kill or confirmed loot pickup (hard capped at 15.0s total).
+    local kills_n = #(combat_rl.kills_observed or {})
+    local loot_n = #(combat_rl.loot_collected or {})
+    if combat_rl.loot_hold_since ~= nil then
+        if kills_n > (combat_rl.loot_hold_kills_n or 0) or loot_n > (combat_rl.loot_hold_loot_n or 0) then
+            combat_rl.loot_hold_kills_n = kills_n
+            combat_rl.loot_hold_loot_n = loot_n
+            if not combat_rl.loot_hold_first_at or (t - combat_rl.loot_hold_first_at) < 15.0 then
+                combat_rl.loot_hold_since = nil
+            end
+        end
+    end
+    if cleared and mode ~= "evade_and_escape" then
+        local recovery_id
+        local has_pending_loot = false
+        local free_s = (frame.p and frame.p.inv and frame.p.inv.free_slots) or 0
+        local lmode = combat_rl.loot_mode or "urgent_only"
+        if type(frame.loot) == "table" and #frame.loot > 0 then
+            for _, it in ipairs(frame.loot) do
+                local high_prio = (it.dropped_gear == true)
+                    or (lmode ~= "none" and it.urgent == true)
+                    or ((lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
+                if high_prio and it.can_see == true and not it.in_fire_danger then
+                    local ld2 = ((it.x or 0) - px)^2 + ((it.z or 0) - pz)^2
+                    if it.can_pickup_now == true or (ld2 <= 144.0 and free_s > 0) then
+                        has_pending_loot = true; break
+                    end
+                end
+            end
+        end
+        -- rev 15 (#613/#649): hold handoff post-clear while Wilson's recoverable dropped lantern stays on the ground.
+        local carrying_lantern = (frame.p and frame.p.inv and frame.p.inv.has_lantern == true) or false
+        local wanted_lantern_id = combat_rl.dropped_lantern_id or ((not carrying_lantern) and combat_rl.ground_lantern_id or nil)
+        if not has_pending_loot and free_s > 0 and wanted_lantern_id ~= nil and type(frame.hazards) == "table" then
+            local gl_h = nil
+            for _, h in ipairs(frame.hazards) do
+                if h.prefab == "lantern" and h.id == wanted_lantern_id then
+                    gl_h = h; break
+                end
+            end
+            if gl_h and gl_h.can_see == true then
+                local ld2 = ((gl_h.x or 0) - px)^2 + ((gl_h.z or 0) - pz)^2
+                -- Simulator recovery radius differs from the ordinary loot radius.
+                if ld2 <= 24 * 24 then
+                    local gl_in_fire = false
+                    for _, fh in ipairs(frame.hazards) do
+                        if fh.prefab == "houndfire" or fh.prefab == "fire" then
+                            if (((fh.x or 0) - (gl_h.x or 0))^2 + ((fh.z or 0) - (gl_h.z or 0))^2) <= 12.25 then
+                                gl_in_fire = true; break
+                            end
+                        end
+                    end
+                    if not gl_in_fire then
+                        has_pending_loot = true
+                        -- Only direct native pickup for the lantern Wilson dropped himself.
+                        if not carrying_lantern and gl_h.id == combat_rl.dropped_lantern_id then
+                            recovery_id = gl_h.id
+                        end
+                    end
+                end
+            end
+        end
+        if has_pending_loot then
+            if not combat_rl.loot_hold_since then
+                combat_rl.loot_hold_since = t
+                combat_rl.loot_hold_first_at = combat_rl.loot_hold_first_at or t
+                combat_rl.loot_hold_kills_n = kills_n
+                combat_rl.loot_hold_loot_n = loot_n
+            end
+            local total_ok = (t - (combat_rl.loot_hold_first_at or t)) < 15.0
+            if (t - combat_rl.loot_hold_since) < 6.0 and total_ok then
+                combat_rl.clear_since = nil
+                return true, recovery_id
+            end
+        end
+    end
+
+    return false
+end
+
 DST_MCP_Control = {
+    hold_recovery = hold_recovery,
     new = create_control,
     update_non_combat = update_non_combat,
     evade_falling_debris = evade_falling_debris,

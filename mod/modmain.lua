@@ -7,7 +7,6 @@ local MCP_BRIDGE_INCLUDED = true
 local cm = {}
 -- [[MCP_BRIDGE_BEGIN]]
 local endpoint = "http://127.0.0.1:8766/exchange"
-local demo_endpoint = "http://127.0.0.1:8766/demo"
 -- [[MCP_BRIDGE_END]]
 local session = "dst-" .. tostring({}):gsub("table: ", "")
 local seq = 0
@@ -23,7 +22,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.27.0"
+local adapter_version = "0.28.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -1257,6 +1256,11 @@ local function observe()
     if map_unet.completed_result ~= nil then
         map_unet.sent_result_id = map_unet.completed_result.id
     end
+-- [[MCP_BRIDGE_BEGIN]]
+    if demo_rec.active or demo_rec.failure then
+        state.recording = {run_id = demo_rec.run_id, frame_seq = demo_rec.seq, failure = demo_rec.failure, t = G.walltime(), sim_t = now()}
+    end
+-- [[MCP_BRIDGE_END]]
     state.adapter.performance = performance
     if combat and combat.encounter and combat.encounter.trial_recovery then state.adapter.client_clock = now() end
     state.adapter.frame_timing = frame_timing
@@ -4660,27 +4664,6 @@ do
         demo_rec.wrapped_fn = wrapped
         G.SendRPCToServer = wrapped
     end
-    function demo_rec.flush(force)
--- [[MCP_BRIDGE_BEGIN]]
-        if #demo_rec.buffer == 0 then return end
-        if not demo_rec.run_id then return end
-        if demo_rec.flushing and not force and demo_rec.flushed_at and now() - demo_rec.flushed_at < 5 then return end
-        local frames = demo_rec.buffer
-        demo_rec.buffer = {}
-        local ok, payload = pcall(json.encode_compliant, {
-            run_id = demo_rec.run_id,
-            source = demo_rec.source or "human",
-            session = session,
-            frames = frames,
-        })
-        if not ok or not payload then return end
-        demo_rec.flushing = true
-        demo_rec.flushed_at = now()
-        G.TheSim:QueryServer(demo_endpoint, function()
-            demo_rec.flushing = false
-        end, "POST", payload)
--- [[MCP_BRIDGE_END]]
-    end
     local function is_closer_ent(d2, ent, best_d2, best_ent)
         if best_ent == nil then return true end
         if math.abs(d2 - best_d2) > 1e-6 then return d2 < best_d2 end
@@ -4995,79 +4978,17 @@ do
             lights = lights, loot = loot, dropperwebs = dropperwebs, rpcs = rpcs,
         }
     end
-    local function capture_frame()
-        if not demo_rec.active then return end
-        local lc = lifecycle()
-        if lc ~= "in_game" and lc ~= "ghost" then return end
-        if lc == "in_game" and G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
-        if lc == "ghost" then
-            if demo_rec.ghost_frames >= 2 then return end
-            demo_rec.ghost_frames = demo_rec.ghost_frames + 1
-        else
-            demo_rec.ghost_frames = 0
+-- [[MCP_BRIDGE_BEGIN]]
+    function demo_rec.configure(cfg)
+        if not demo_rec.sync then
+            if not cfg.active then return end
+            modimport("scripts/dst_mcp/recorder.lua")
+            DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error)
+            DST_MCP_Recorder = nil
         end
-        local rpcs = demo_rec.rpcs
-        demo_rec.rpcs = {}
-        demo_rec.seq = demo_rec.seq + 1
-        local frame
-        if demo_rec.schema == "combat" and combat_rl.build_frame then
-            if combat_rl.active and combat_rl.last_frame then
-                local src = combat_rl.last_frame
-                frame = {
-                    schema_version = src.schema_version, session = src.session, combat_gen = src.combat_gen,
-                    t = G.walltime(), sim_t = r2(now()), seq = demo_rec.seq, lc = lc,
-                    world = src.world, goal = src.goal, p = src.p, mobs = src.mobs,
-                    hazards = src.hazards, loot = src.loot, rpcs = rpcs,
-                }
-            else
-                frame = combat_rl.build_frame(lc, rpcs, demo_rec.seq)
-            end
-        else
-            frame = build_arena_frame(lc, rpcs, demo_rec.seq)
-        end
-        if not frame then return end
-        demo_rec.buffer[#demo_rec.buffer + 1] = frame
-        if #demo_rec.buffer >= 10 or lc == "ghost" or (frame.ag and frame.ag.dead) then
-            demo_rec.flush(lc == "ghost" or (frame.ag and frame.ag.dead))
-        end
+        demo_rec.sync(cfg)
     end
-    function demo_rec.sync(cfg)
-        if type(cfg) ~= "table" then return end
-        local want_active = cfg.active == true and type(cfg.run_id) == "string" and #cfg.run_id > 0
-        local want_hz = math.min(30, math.max(5, tonumber(cfg.hz) or 20))
-        local want_schema = (cfg.schema == "combat") and "combat" or "arena"
-        if not want_active then
-            if demo_rec.active then
-                demo_rec.active = false
-                demo_rec.flush(true)
-            end
-            if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
-            demo_rec.run_id = nil
-            demo_rec.schema = "arena"
-            demo_rec.rpcs = {}
-            return
-        end
-        local changed = (not demo_rec.active) or (demo_rec.run_id ~= cfg.run_id) or (demo_rec.hz ~= want_hz) or (demo_rec.schema ~= want_schema)
-        if changed then
-            if demo_rec.active and demo_rec.run_id ~= cfg.run_id then demo_rec.flush(true) end
-            demo_rec.active = true
-            demo_rec.run_id = cfg.run_id
-            demo_rec.source = cfg.source or "human"
-            demo_rec.hz = want_hz
-            demo_rec.schema = want_schema
-            demo_rec.seq = 0
-            demo_rec.ghost_frames = 0
-            demo_rec.buffer = {}
-            demo_rec.rpcs = {}
-            install_rpc_hook()
-            if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
-            if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
-                demo_rec.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / want_hz, function()
-                    pcall(capture_frame)
-                end)
-            end
-        end
-    end
+-- [[MCP_BRIDGE_END]]
 
     -- Minimal RL policy action executor (separate from combat.lua): posts 10 Hz arena snapshots
     -- to loopback live_policy.py and executes returned (move_17, verb_18) via native SendRPCToServer.
@@ -8663,77 +8584,10 @@ do
             end
         end
 
-        -- combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
-        -- Non-restartable 6.0s loot_hold_since latch: never resets on range/mob flicker;
-        -- only refreshes on an actual new kill or confirmed loot pickup (hard capped at 15.0s total).
+        local hold, recovery_id = control_mod.hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
+        combat_rl.recovery_id = recovery_id
+        if hold then return false end
         local kills_n = #(combat_rl.kills_observed or {})
-        local loot_n = #(combat_rl.loot_collected or {})
-        if combat_rl.loot_hold_since ~= nil then
-            if kills_n > (combat_rl.loot_hold_kills_n or 0) or loot_n > (combat_rl.loot_hold_loot_n or 0) then
-                combat_rl.loot_hold_kills_n = kills_n
-                combat_rl.loot_hold_loot_n = loot_n
-                if not combat_rl.loot_hold_first_at or (t - combat_rl.loot_hold_first_at) < 15.0 then
-                    combat_rl.loot_hold_since = nil
-                end
-            end
-        end
-        if cleared and mode ~= "evade_and_escape" then
-            local has_pending_loot = false
-            local free_s = (frame.p and frame.p.inv and frame.p.inv.free_slots) or 0
-            local lmode = combat_rl.loot_mode or "urgent_only"
-            if type(frame.loot) == "table" and #frame.loot > 0 then
-                for _, it in ipairs(frame.loot) do
-                    local high_prio = (it.dropped_gear == true)
-                        or (lmode ~= "none" and it.urgent == true)
-                        or ((lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
-                    if high_prio and it.can_see == true and not it.in_fire_danger then
-                        local ld2 = ((it.x or 0) - px)^2 + ((it.z or 0) - pz)^2
-                        if it.can_pickup_now == true or (ld2 <= 144.0 and free_s > 0) then
-                            has_pending_loot = true; break
-                        end
-                    end
-                end
-            end
-            -- rev 15 (#613/#649): hold handoff post-clear while Wilson's recoverable dropped lantern stays on the ground.
-            local carrying_lantern = (frame.p and frame.p.inv and frame.p.inv.has_lantern == true) or false
-            local wanted_lantern_id = combat_rl.dropped_lantern_id or ((not carrying_lantern) and combat_rl.ground_lantern_id or nil)
-            if not has_pending_loot and free_s > 0 and wanted_lantern_id ~= nil and type(frame.hazards) == "table" then
-                local gl_h = nil
-                for _, h in ipairs(frame.hazards) do
-                    if h.prefab == "lantern" and h.id == wanted_lantern_id then
-                        gl_h = h; break
-                    end
-                end
-                if gl_h and gl_h.can_see == true then
-                    local ld2 = ((gl_h.x or 0) - px)^2 + ((gl_h.z or 0) - pz)^2
-                    if ld2 <= 144.0 then
-                        local gl_in_fire = false
-                        for _, fh in ipairs(frame.hazards) do
-                            if fh.prefab == "houndfire" or fh.prefab == "fire" then
-                                if (((fh.x or 0) - (gl_h.x or 0))^2 + ((fh.z or 0) - (gl_h.z or 0))^2) <= 12.25 then
-                                    gl_in_fire = true; break
-                                end
-                            end
-                        end
-                        if not gl_in_fire then has_pending_loot = true end
-                    end
-                end
-            end
-            if has_pending_loot then
-                if not combat_rl.loot_hold_since then
-                    combat_rl.loot_hold_since = t
-                    combat_rl.loot_hold_first_at = combat_rl.loot_hold_first_at or t
-                    combat_rl.loot_hold_kills_n = kills_n
-                    combat_rl.loot_hold_loot_n = loot_n
-                end
-                local total_ok = (t - (combat_rl.loot_hold_first_at or t)) < 15.0
-                if (t - combat_rl.loot_hold_since) < 6.0 and total_ok then
-                    combat_rl.clear_since = nil
-                    return false
-                end
-            end
-        end
-
         local min_active_s = (mode == "evade_and_escape") and 1.0 or 0.3
         local clear_debounce_s = (mode == "clear_hostiles" and kills_n == 0) and 1.5 or 0.4
         if cleared then
@@ -8851,6 +8705,14 @@ do
         local dx = tonumber(resp.move_dx) or 0
         local dz = tonumber(resp.move_dz) or 0
         local verb = tonumber(resp.verb) or 0
+        -- The neural pickup mask only opens inside 3.5u. A native targeted
+        -- pickup can also path back after combat, within the recovery budget.
+        local recovery_id = combat_rl.recovery_id
+        if recovery_id then
+            if combat_rl.pursuing_verb == 9 and tostring(combat_rl.pursuing_id) == recovery_id
+                and t < (combat_rl.pursuing_deadline or 0) then return end
+            verb, move = 9, 0
+        end
         combat_rl.last_verb = verb
 
         -- Clear completed ground pickup pursuit (verbs 9=LANTERN, 11=TORCH, 36..43=PICKUP_LOOT).
@@ -9221,7 +9083,9 @@ do
         elseif verb == 9 and not busy and t >= (combat_rl.verb_cd[9] or 0) then
             -- PICKUP_LANTERN (#558 guard: >=1.0s cooldown after drop to break drop/pickup thrash; still allowed with 0 mobs for post-fight recovery)
             if t >= ((combat_rl.last_lantern_drop_t or -99) + 1.0) then
-                local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
+                local gl = rl_find_nearest(px, pz, recovery_id and 24 or 3.5, function(e)
+                    return e.prefab == "lantern" and can_see(e) and (not recovery_id or tostring(e.GUID) == recovery_id)
+                end)
                 if gl and G.ACTIONS.PICKUP then
                     local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 9 and combat_rl.pursuing_id == gl.GUID
                     local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
@@ -9232,7 +9096,7 @@ do
                     local ex, _, ez = gl.Transform:GetWorldPosition()
                     G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gl, true, 0, nil, nil, nil, false)
                     combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 9, gl
-                    combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
+                    combat_rl.pursuing_deadline = prev_dl or (t + (recovery_id and 4.5 or 2.5))
                     combat_rl.move_hold_req_id = combat_rl.req_id
                 end
             end
@@ -10265,7 +10129,13 @@ local function exchange()
         if not viewer.permitted and not viewer.capture_request then viewer.close("permission_ended") end
         travel_camera.permitted = response.viewer_camera_enabled == true
         if not travel_camera.permitted then travel_camera.run = nil end
-        if response.demo_record ~= nil then pcall(demo_rec.sync, response.demo_record) end
+        if response.demo_record ~= nil then
+            local ok, err = pcall(demo_rec.configure, response.demo_record)
+            if not ok then
+                demo_rec.failure = tostring(err)
+                report_error("Recorder setup failed: " .. demo_rec.failure)
+            end
+        end
         if response.rl_policy ~= nil then pcall(rl_policy.sync, response.rl_policy) end
         if response.combat_mode ~= nil then
             local ok_cm, err_cm = pcall(combat_rl.sync, response.combat_mode)

@@ -425,6 +425,25 @@ Start-Process -FilePath (Join-Path $bin 'obs64.exe') -WorkingDirectory $bin -Arg
 
 The MCP bridge reads the portable installation's private WebSocket configuration from the ignored `.local` directory and connects over loopback. Both the profile and scene collection must be named `DST`.
 
+## Record a human expedition with OBS
+
+Use the development mod (0.28.0 or later) and keep Lag Compensation OFF. Start the bridge with `npm start`. In a second terminal run the following before entering the world.
+
+```powershell
+npm run record
+```
+
+1. Start your own OBS recording with game capture and microphone audio. In the recorder terminal, say “sync” as you press Enter. The terminal prints the run ID and elapsed milliseconds. You can repeat this at the end to check clock drift.
+2. Play normally. Check for **LIVE** and rising frame and sample counts once in the world. Waiting for frames is expected in menus and during loading. Leave both terminals running through cave travel. The recorder neither starts a world nor issues gameplay commands.
+3. Optionally type a short label and press Enter in the recorder terminal to mark a decision. Spoken commentary alone is fine. Useful examples include why you passed up a resource, chose an entrance, or decided to commit.
+4. Type `stop` and press Enter in the recorder terminal while the game and bridge are running. Wait for the frame count, then stop OBS. Name the video after the printed run ID. Use a new recording for each world.
+
+Keep both JSONL files in ignored `.local/human-demos/` and keep the video private. OBS runs independently. Recording continues across client sessions until stopped. If the terminal closes unexpectedly, stop recording with `node scripts/call.mjs dst_demo_record '{"active":false}'` in PowerShell 7. Check `http://127.0.0.1:8766/demo/status` for errors. A bridge restart ends the recording.
+
+- `<run_id>.jsonl` contains passive player, Guardian arena and native input frames at a requested 20 Hz. Actual cadence depends on client scheduling. Generic RPC arguments are omitted for expeditions.
+- `<run_id>.timeline.jsonl` contains lifecycle and shard transitions, inventory snapshots on change, newly sampled or changed terrain, markers, and roughly two nearby-world samples per second. These include vitals, skills, nearby targets, structures, mobs and fog frontiers. The terrain samples represent what the adapter surveyed. They do not include the entire world map.
+- Join streams by run ID, client session and frame sequence. Use the client clocks for frame timing. The bridge stamps high-rate batches on arrival. Timeline markers use bridge time relative to arming. Align the spoken cue in OBS with its marker. Session changes can reset the frame sequence. Check for gaps across loads, since the last in-flight batch may be lost.
+
 ## Guardian rush and local replay
 
 For quicker feedback on movement and combat, the optional Python runner

@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.27.0", "Expected adapter version 0.27.0")
+assert(last_exchange_obs.observation.adapter.version == "0.28.0", "Expected adapter version 0.28.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.27.0');
+  assert.equal(out.adapter_version, '0.28.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -4790,7 +4790,7 @@ assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.27.0' },
+      lifecycle: 'in_game', adapter: { version: '0.28.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5019,7 +5019,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.27.0' },
+      lifecycle: 'in_game', adapter: { version: '0.28.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -6368,7 +6368,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.empty_pickup_rpc, 'PICKUP', '#558: post-fight PICKUP_LANTERN still allowed when 0 mobs are visible');
 });
 
-test('Adapter 0.27.0 (rev 15): EXPECTED_ENGINE_FINGERPRINT=0xefc7d59bdea84cfa, V_PICKUP_LANTERN inv_free_slots>0 gate, and ground_lantern_id post-clear loot_hold', t => {
+test('Adapter 0.28.0 (rev 15): EXPECTED_ENGINE_FINGERPRINT=0xefc7d59bdea84cfa, V_PICKUP_LANTERN inv_free_slots>0 gate, and ground_lantern_id post-clear loot_hold', t => {
   const jsonSource = loadInstalledJson(t);
   if (!jsonSource) return;
 
@@ -6396,7 +6396,7 @@ end
 local vmask_free = enc.extract_frame(mk_lan_frame(1)).verb_mask[10]
 local vmask_full = enc.extract_frame(mk_lan_frame(0)).verb_mask[10]
 
--- Part 2: modmain.lua ground_lantern_id post-clear loot_hold (holds when recoverable, releases on pickup / full inv / fire / >12u)
+-- Part 2: modmain.lua ground_lantern_id post-clear loot_hold (holds when recoverable, releases on pickup / full inv / fire / >24u)
 local clock, real_clock = 50.0, 200.0
 local postinit, exchange_tick, crl_task = nil, nil, nil
 local exchange_cb, last_exchange_obs = nil, nil
@@ -6466,6 +6466,7 @@ local mob_ent = {
     replica = {combat = {GetTarget = function() return mob_alive and player_ent or nil end}},
 }
 
+local pickups = 0
 local gl_on_ground, gl_x, gl_z = false, 2.0, 0.0
 local gl_ent = {
     GUID = 308, prefab = "lantern",
@@ -6506,7 +6507,9 @@ local G = {
     RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5, UseItemFromInvTile = 6, DropItemFromInvTile = 7, MakeRecipeFromMenu = 8, StopControl = 9},
     ACTIONS = {WALKTO = {code = 1}, ATTACK = {code = 2}, EQUIP = {code = 3}, UNEQUIP = {code = 4}, PICKUP = {code = 5}},
     AllRecipes = {}, CanPrototypeRecipe = function() return false end, RoundBiasedUp = math.ceil,
-    SendRPCToServer = noop,
+    SendRPCToServer = function(code, action, x, z, target)
+        if code == 3 and action == 5 and target == gl_ent then pickups = pickups + 1 end
+    end,
     TheNet = {GetIsClient = function() return true end, GetIsServer = function() return false end, GetServerName = function() return "Test" end, GetSessionIdentifier = function() return "s-r15" end, GetClientTable = function() return {} end, IsDedicated = function() return false end},
     TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
     TheInput = {AddKeyDownHandler = noop, AddMouseButtonHandler = noop, AddControlHandler = noop, IsKeyDown = function() return false end, IsControlPressed = function() return false end},
@@ -6594,12 +6597,14 @@ local function poll_obs()
     return last_exchange_obs.observation
 end
 
--- Case A: Recoverable dropped lantern (d=2u, free_s>0, !fire) MUST hold handoff past 0.4s clear_debounce,
+-- Case A: Recoverable dropped lantern (d=13.37u, free_s>0, !fire) MUST hold handoff past 0.4s clear_debounce,
 -- then release immediately once lantern is picked up!
 arm_case("r15-hold-pickup")
+gl_x = 13.37
 clock = clock + 0.6; crl_task()
 clock = clock + 0.6; crl_task()
 local held_while_on_ground = poll_obs().combat_rl.active
+assert(pickups == 1, "expected a targeted native lantern pickup, got " .. tostring(pickups))
 gl_on_ground = false
 inv_items = {it_lantern}
 clock = clock + 0.2; crl_task()
@@ -6621,9 +6626,18 @@ clock = clock + 0.6; crl_task()
 clock = clock + 0.6; crl_task()
 local released_in_fire = not poll_obs().combat_rl.active
 
--- Case D: Lantern >12u away MUST NOT hold handoff!
+arm_case("r15-boundary")
+gl_x = 24.0
+clock = clock + 0.6; crl_task()
+clock = clock + 0.6; crl_task()
+assert(poll_obs().combat_rl.active, "24u must hold")
+clock = clock + 6.1; crl_task()
+clock = clock + 0.6; crl_task()
+assert(not poll_obs().combat_rl.active, "bounded hold must expire")
+
+-- Case D: Lantern >24u away MUST NOT hold handoff!
 arm_case("r15-far")
-gl_x = 16.0; gl_z = 0.0
+gl_x = 24.01; gl_z = 0.0
 clock = clock + 0.6; crl_task()
 clock = clock + 0.6; crl_task()
 local released_when_far = not poll_obs().combat_rl.active
@@ -6649,5 +6663,5 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.released_after_pickup, true, 'rev 15: handoff must release promptly once dropped lantern is recovered');
   assert.equal(out.released_when_full, true, 'rev 15: loot_hold must not stall when inventory is full (free_slots == 0)');
   assert.equal(out.released_in_fire, true, 'rev 15: loot_hold must not stall when dropped lantern is inside fire danger');
-  assert.equal(out.released_when_far, true, 'rev 15: loot_hold must not stall when dropped lantern is >12u away');
+  assert.equal(out.released_when_far, true, 'rev 15: loot_hold must not stall when dropped lantern is >24u away');
 });

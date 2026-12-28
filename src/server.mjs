@@ -1,3 +1,4 @@
+import { Expedition } from './expedition.mjs';
 import express from 'express';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -23,16 +24,24 @@ const navigationStore = await NavigationStore.open(`${runtime}/navigation.json`,
 } });
 let logQueue = Promise.resolve();
 let traceFailed = false;
-const bridge = new GameBridge({ runtimeBuild, navigationStore, trace(entry) {
-  logQueue = logQueue.then(() => appendFile(`${runtime}/trace.jsonl`, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }));
-  logQueue.catch(error => {
-    if (!traceFailed) {
-      traceFailed = true;
-      console.error(`Trace write failed; stopping bridge: ${error.message}`);
-      process.exit(1);
-    }
-  });
-} });
+let lastExpedition;
+const bridge = new GameBridge({
+  runtimeBuild, navigationStore,
+  startExpedition(config, build, now) {
+    lastExpedition = new Expedition(demoDir, config, build, now);
+    return lastExpedition;
+  },
+  trace(entry) {
+    logQueue = logQueue.then(() => appendFile(`${runtime}/trace.jsonl`, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }));
+    logQueue.catch(error => {
+      if (!traceFailed) {
+        traceFailed = true;
+        console.error(`Trace write failed; stopping bridge: ${error.message}`);
+        process.exit(1);
+      }
+    });
+  },
+});
 const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -65,29 +74,39 @@ const demoBatchSchema = z.object({
   session: z.string().min(1).max(128).optional(),
   frames: z.array(z.record(z.string(), z.unknown())).max(200),
 });
-app.post('/demo', express.text({ type: '*/*', limit: '512kb' }), (req, res) => {
+app.post('/demo', express.text({ type: '*/*', limit: '512kb' }), async (req, res) => {
   try {
     const batch = demoBatchSchema.parse(JSON.parse(req.body));
     if (batch.frames.length > 0) {
       const recordedAt = new Date().toISOString();
       let rpcCount = 0;
       const lines = batch.frames.map(frame => {
-        if (Array.isArray(frame.rpcs)) rpcCount += frame.rpcs.length;
+        if (Array.isArray(frame.rpcs)) {
+          rpcCount += frame.rpcs.length;
+          // Generic RPC arguments can include free text (e.g. chat). Keep typed gameplay fields.
+          if (frame.schema === 'expedition') {
+            for (const rpc of frame.rpcs) if (rpc) delete rpc.args;
+          }
+        }
         return JSON.stringify({ recorded_at: recordedAt, run_id: batch.run_id, source: batch.source, session: batch.session ?? null, ...frame });
       }).join('\n') + '\n';
       const cur = demoStats.get(batch.run_id) ?? { run_id: batch.run_id, source: batch.source, frames: 0, rpcs: 0, last_at: null };
-      cur.frames += batch.frames.length;
-      cur.rpcs += rpcCount;
-      cur.last_at = recordedAt;
       demoStats.set(batch.run_id, cur);
-      demoQueue = demoQueue.then(async () => {
+      const written = demoQueue.then(async () => {
         if (!demoDirReady) {
           await mkdir(demoDir, { recursive: true, mode: 0o700 });
           demoDirReady = true;
         }
         await appendFile(`${demoDir}/${batch.run_id}.jsonl`, lines, { mode: 0o600 });
       });
-      demoQueue.catch(error => console.error(`Demo write failed: ${error.message}`));
+      demoQueue = written.catch(error => {
+        cur.error = error.message;
+        console.error('Demo write failed:', error.message);
+      });
+      await written;
+      cur.frames += batch.frames.length;
+      cur.rpcs += rpcCount;
+      cur.last_at = recordedAt;
     }
     res.json({ ok: true, accepted: batch.frames.length });
   } catch (error) {
@@ -99,6 +118,7 @@ app.get('/demo/status', (_req, res) => {
   res.json({
     demo_record: bridge.demoRecord,
     active_stats: activeRun ? (demoStats.get(activeRun) ?? { run_id: activeRun, source: bridge.demoRecord.source, frames: 0, rpcs: 0, last_at: null }) : null,
+    expedition: lastExpedition && { run_id: lastExpedition.id, ...lastExpedition.stats },
     runs: [...demoStats.values()],
   });
 });
@@ -131,7 +151,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   clearInterval(snapshotTimer);
   listener.close(async () => {
     try {
-      await Promise.all([logQueue, demoQueue, navigationStore.close()]);
+      await Promise.all([logQueue, demoQueue, lastExpedition?.pending, navigationStore.close()]);
       process.exit(0);
     } catch (error) {
       console.error(`Bridge shutdown failed: ${error.message}`);

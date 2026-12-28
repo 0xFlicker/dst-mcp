@@ -14,8 +14,9 @@ const bootstrapping = observation => observation.migrating === true || !observat
   || ['ConnectingToGamePopup', 'LoadingScreen'].includes(observation.screen);
 
 export class GameBridge {
-  constructor({ clock = Date.now, trace = () => {}, runtimeBuild = null, navigationStore = new Map() } = {}) {
+  constructor({ clock = Date.now, startExpedition, trace = () => {}, runtimeBuild = null, navigationStore = new Map() } = {}) {
     this.clock = clock;
+    this.startExpedition = startExpedition;
     this.trace = trace;
     this.runtimeBuild = runtimeBuild;
     this.navigationStore = navigationStore;
@@ -296,12 +297,24 @@ export class GameBridge {
 
   setDemoRecord({ active, run_id, source = 'human', hz = 20, schema }) {
     const cleanHz = Math.min(30, Math.max(5, Math.round(hz)));
-    if (schema !== undefined && schema !== 'arena' && schema !== 'combat') throw new Error('Invalid demo schema (use arena or combat).');
+    if (schema !== undefined && schema !== 'arena' && schema !== 'combat' && schema !== 'expedition') throw new Error('Invalid demo schema (use arena, combat or expedition).');
     if (active) {
       const resolved = run_id ?? `${source}-${new Date(this.clock()).toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
       if (!/^[A-Za-z0-9._-]{1,80}$/.test(resolved)) throw new Error('Invalid demo run_id.');
-      this.demoRecord = { active: true, run_id: resolved, source, hz: cleanHz, ...(schema === 'combat' ? { schema: 'combat' } : {}) };
+      const config = { active: true, run_id: resolved, source, hz: cleanHz, ...(schema && schema !== 'arena' ? { schema } : {}) };
+      if (this.expedition || (schema === 'expedition' && this.demoRecord.active)) {
+        throw Error('Stop the current recording first.');
+      }
+      if (schema === 'expedition') {
+        if (!this.startExpedition) throw Error('Expedition storage unavailable.');
+        if (source === 'human' && (this.play.active || this.tasks.active || this.active || this.rlPolicy.active
+          || this.combatMode.active || this.combatMode.ambush_armed)) throw Error('Stop automation before recording human play.');
+        this.expedition = this.startExpedition(config, this.runtimeBuild, this.clock());
+      }
+      this.demoRecord = config;
     } else {
+      this.expedition?.append('stop', this.clock(), {});
+      this.expedition = null;
       this.demoRecord = { active: false, run_id: null, source: this.demoRecord.source, hz: cleanHz };
     }
     this.trace({ event: 'demo_record', demo_record: this.demoRecord });
@@ -1040,6 +1053,7 @@ export class GameBridge {
     this.lifecycle = data.lifecycle;
     const { recipe_page: page, map_predict_result: mapPredRes, ...observation } = data.observation;
     this.observation = observation;
+    this.expedition?.observe(data, this.lastSeen);
     if (this.lifecycle !== 'in_game' || observation.observation_failed || observation.player?.health?.current === 0) {
       this.guardOwner = null;
       this.disarmRlPolicy('lifecycle_or_observation_changed');

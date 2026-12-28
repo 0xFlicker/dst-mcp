@@ -27,6 +27,7 @@ async function fixture(t, platform) {
   await writeFile(join(sourceDir, 'modicon.tex'), Buffer.concat([Buffer.from('KTEX', 'ascii'), Buffer.alloc(16)]));
   await writeFile(join(sourceDir, 'scripts', 'helper.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'recorder.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'boss_router.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_map_oracle.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_combat_hud.lua'), 'return {}\n');
@@ -61,6 +62,7 @@ for (const platform of ['win32', 'darwin']) {
       'modicon.tex',
       join('scripts', 'helper.lua'),
       join('scripts', 'dst_mcp', 'control.lua'),
+      join('scripts', 'dst_mcp', 'recorder.lua'),
       join('scripts', 'dst_mcp', 'boss_router.lua'),
       join('scripts', 'dst_mcp', 'ui_map_oracle.lua'),
       join('scripts', 'dst_mcp', 'ui_combat_hud.lua'),

@@ -183,12 +183,23 @@ export function createMcp(bridge) {
     bridge.viewerCameraEnabled = enabled;
     return { enabled };
   });
-  register('dst_demo_record', 'Toggle passive high-rate (default 20 Hz) arena or combat_v2 state and native client RPC recording to .local/human-demos/<run_id>.jsonl without interfering with manual controls. Works during manual human play or automated combat.', {
+  register('dst_expedition_mark', 'Timestamp a spoken OBS cue in the active expedition timeline.', {
+    label: z.string().trim().min(1).max(100),
+  }, async ({ label }) => {
+    const run = bridge.expedition;
+    if (!run) throw Error('No expedition recording active.');
+    const now = bridge.clock();
+    run.append('marker', now, { label });
+    await run.pending;
+    if (run.stats.error) throw Error(run.stats.error);
+    return { run_id: run.id, label, elapsed_ms: now - run.started };
+  });
+  register('dst_demo_record', 'Toggle passive high-rate (default 20 Hz) arena, combat_v2 or expedition state and native client RPC recording to .local/human-demos/<run_id>.jsonl without interfering with manual controls. Works during manual human play or automated combat.', {
     active: z.boolean(),
     run_id: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/).optional(),
     source: z.enum(['human', 'bot']).default('human'),
     hz: z.number().int().min(5).max(30).default(20),
-    schema: z.enum(['arena', 'combat']).optional().describe('Frame schema: "arena" (default, Ancient Guardian arena snapshot) or "combat" (full 42-species combat_v2 snapshot).'),
+    schema: z.enum(['arena', 'combat', 'expedition']).optional().describe('Expedition combines passive arena frames and inputs with a separate world and inventory timeline.'),
   }, args => bridge.setDemoRecord(args));
   register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Defaults to zero-IPC 15 Hz pure-Lua int8 RK inference in-client ("lua"); supports optional loopback Python HTTP override ("rl" on 127.0.0.1:<port>/act, default 10 Hz). Executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
     active: z.boolean(),

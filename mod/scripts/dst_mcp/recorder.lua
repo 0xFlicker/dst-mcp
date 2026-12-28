@@ -1,0 +1,106 @@
+-- Passive recorder, loaded only by the development adapter on first use.
+local G = GLOBAL
+local pcall, type, tostring, tonumber, math, json = G.pcall, G.type, G.tostring, G.tonumber, G.math, G.json
+function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error)
+    local demo_endpoint = "http://127.0.0.1:8766/demo"
+    local function failed(reason)
+        if not demo_rec.failure then report_error("Recording incomplete: " .. reason) end
+        demo_rec.failure = reason
+    end
+    function demo_rec.flush(force)
+        if #demo_rec.buffer == 0 then return end
+        if not demo_rec.run_id then return end
+        if demo_rec.flushing and not force and demo_rec.flushed_at and now() - demo_rec.flushed_at < 5 then return end
+        local frames = demo_rec.buffer
+        demo_rec.buffer = {}
+        local ok, payload = pcall(json.encode_compliant, {
+            run_id = demo_rec.run_id,
+            source = demo_rec.source or "human",
+            session = session,
+            frames = frames,
+        })
+        if not ok or not payload then failed("encoding batch: " .. tostring(payload)); return end
+        demo_rec.flushing = true
+        demo_rec.flushed_at = now()
+        G.TheSim:QueryServer(demo_endpoint, function(_, success, code)
+            demo_rec.flushing = false
+            if not success or code ~= 200 then failed("upload HTTP " .. tostring(code)) end
+        end, "POST", payload)
+    end
+    local function capture_frame()
+        if not demo_rec.active then return end
+        local lc = lifecycle()
+        if lc ~= "in_game" and lc ~= "ghost" then return end
+        if lc == "in_game" and G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
+        if lc == "ghost" then
+            if demo_rec.ghost_frames >= 2 then return end
+            demo_rec.ghost_frames = demo_rec.ghost_frames + 1
+        else
+            demo_rec.ghost_frames = 0
+        end
+        local rpcs = demo_rec.rpcs
+        demo_rec.rpcs = {}
+        demo_rec.seq = demo_rec.seq + 1
+        local frame
+        if demo_rec.schema == "combat" and combat_rl.build_frame then
+            if combat_rl.active and combat_rl.last_frame then
+                local src = combat_rl.last_frame
+                frame = {
+                    schema_version = src.schema_version, session = src.session, combat_gen = src.combat_gen,
+                    t = G.walltime(), sim_t = r2(now()), seq = demo_rec.seq, lc = lc,
+                    world = src.world, goal = src.goal, p = src.p, mobs = src.mobs,
+                    hazards = src.hazards, loot = src.loot, rpcs = rpcs,
+                }
+            else
+                frame = combat_rl.build_frame(lc, rpcs, demo_rec.seq)
+            end
+        else
+            frame = build_arena_frame(lc, rpcs, demo_rec.seq)
+        end
+        if not frame then return end
+        if demo_rec.schema == "expedition" then frame.schema = "expedition" end
+        demo_rec.buffer[#demo_rec.buffer + 1] = frame
+        if #demo_rec.buffer >= 10 or lc == "ghost" or (frame.ag and frame.ag.dead) then
+            demo_rec.flush(lc == "ghost" or (frame.ag and frame.ag.dead))
+        end
+    end
+    function demo_rec.sync(cfg)
+        if type(cfg) ~= "table" then return end
+        local want_active = cfg.active == true and type(cfg.run_id) == "string" and #cfg.run_id > 0
+        local want_hz = math.min(30, math.max(5, tonumber(cfg.hz) or 20))
+        local want_schema = cfg.schema or "arena"
+        if not want_active then
+            if demo_rec.active then
+                demo_rec.active = false
+                demo_rec.flush(true)
+            end
+            if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
+            demo_rec.run_id = nil
+            demo_rec.schema = "arena"
+            demo_rec.rpcs = {}
+            return
+        end
+        local changed = (not demo_rec.active) or (demo_rec.run_id ~= cfg.run_id) or (demo_rec.hz ~= want_hz) or (demo_rec.schema ~= want_schema)
+        if changed then
+            if demo_rec.active and demo_rec.run_id ~= cfg.run_id then demo_rec.flush(true) end
+            demo_rec.active = true
+            demo_rec.run_id = cfg.run_id
+            demo_rec.source = cfg.source or "human"
+            demo_rec.hz = want_hz
+            demo_rec.schema = want_schema
+            demo_rec.seq = 0
+            demo_rec.failure = nil
+            demo_rec.ghost_frames = 0
+            demo_rec.buffer = {}
+            demo_rec.rpcs = {}
+            install_rpc_hook()
+            if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
+            if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
+                demo_rec.task = G.TheGlobalInstance:DoStaticPeriodicTask(1 / want_hz, function()
+                    local ok, err = pcall(capture_frame)
+                    if not ok then failed(tostring(err)) end
+                end)
+            end
+        end
+    end
+end

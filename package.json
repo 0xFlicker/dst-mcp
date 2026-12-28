@@ -5,6 +5,7 @@
   "type": "module",
   "description": "Local MCP control of a real Don't Starve Together Steam client",
   "scripts": {
+    "record": "node scripts/record-expedition.mjs",
     "start": "node src/server.mjs",
     "dev": "node --watch src/server.mjs",
     "test": "node --test",
