@@ -2331,7 +2331,7 @@ class CombatFrameObsTracker:
                 vmask[V_EQUIP_TORCH] = 1
             if can_inst and has_lantern_carried and lantern_pct > 0.0 and (not has_ground_lantern_any):
                 vmask[V_DROP_LANTERN] = 1
-            if can_inst and near_vis_lantern:
+            if can_inst and near_vis_lantern and inv_free_slots > 0:
                 vmask[V_PICKUP_LANTERN] = 1
             if can_item and torch_skill and torch_cnt > 0:
                 vmask[V_TOSS_TORCH] = 1

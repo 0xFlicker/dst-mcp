@@ -868,6 +868,20 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         res_auth3 = tracker.extract_frame(fr_auth3)
         self.assertEqual(float(res_auth3.obs[LOOT_OFFSET + res_auth3.loot_guids.index("car2") * LOOT_FEAT_DIM + 8]), 1.0)
 
+    def test_pickup_lantern_requires_free_slot_rev15(self) -> None:
+        """`rev 15` (`obs.rs:977`): `V_PICKUP_LANTERN` requires `inv_free_slots > 0`."""
+        tracker = CombatFrameObsTracker()
+        gl = {"id": "gl1", "kind": "ground_lantern", "prefab": "lantern", "x": 1.5, "z": 0.0, "lit": True, "fuel_pct": 0.8}
+        fr_room = self._base_frame(sim_t=10.0, hazards=[gl])
+        fr_room["p"]["inv"]["free_slots"] = 1
+        res_room = tracker.extract_frame(fr_room)
+        self.assertEqual(int(res_room.verb_mask[V_PICKUP_LANTERN]), 1)
+
+        fr_full = self._base_frame(sim_t=10.1, hazards=[gl])
+        fr_full["p"]["inv"]["free_slots"] = 0
+        res_full = tracker.extract_frame(fr_full)
+        self.assertEqual(int(res_full.verb_mask[V_PICKUP_LANTERN]), 0)
+
     def test_frankenpig_panflute_immunity_and_susceptible_contrast(self) -> None:
         tracker = CombatFrameObsTracker()
         fr = self._base_frame(
