@@ -1,5 +1,13 @@
 # Fresh-context handoff: DST MCP
 
+## Adapter 0.28.1 · connected Map Oracle and expedition capture (December 28, 2026)
+
+Implementation 886625fab4d2c0285ae359fdcfccd64fb1b81dc1 on main. Both full v2 checkpoints are installed locally. Use [the recording instructions](../README.md#record-a-human-expedition-with-obs). The bridge manages the local model server. N shows a hidden overlay. HD indicates a full-model result. Living Tree uses Evergreen habitat and labels confirmed sightings separately.
+
+Windows live check used base 5cbbfd1 with the implementation changes above, before the final bridge stop-gap accounting and duplicate frame guard. Bridge build SHA-256 9cda2aeea79cdc0acc8f950ac2e75cb4c147adc980492f545cebd6dada5e569b. All 20 installed adapter files matched. In an isolated arena the Steam client joined via MCP, displayed HD Evergreen pins and heat and recorded 1,300 bot-labelled verification frames at 15 Hz with zero detected gaps. Both models loaded on CUDA. The overlay setting was restored, server stopped cleanly, terminal saves archived and prepared baseline hash verified. The test bridge is stopped.
+
+Offline replay of the first human expedition flagged one possible rollback from day 7 to day 6 and produced five separated Evergreen leads at 18m54s. The operator reports a human Guardian kill after the rollback. Live cave travel, tree sightings, actual inventory transfers, multi-enemy combat and stop-time gap reconciliation remain to verify on the next run. Full Node suite passed 722 with two skips. Subsequent focused tests passed 14 plus one Python overlay test.
+
 ## Adapter 0.28.0 · expedition recorder and post-combat lantern recovery (December 28, 2026)
 
 Implementation `3b7d05f` on main. [Human run and OBS instructions](../README.md#record-a-human-expedition-with-obs). The operator reports two manual day-10 Guardian kills following day-8 arrivals. These are human benchmarks. The recorder leaves OBS and gameplay under operator control.
