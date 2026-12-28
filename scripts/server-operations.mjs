@@ -375,7 +375,10 @@ else
   if p.components.hunger then p.components.hunger:SetPercent(1) end
   if p.components.sanity then p.components.sanity:SetPercent(1) end
   if p.components.temperature then p.components.temperature:SetTemperature(25) end
-  if p.components.moisture then p.components.moisture:SetMoisturePercent(0) end
+  if p.components.moisture then
+    if p.components.moisture.SetPercent then p.components.moisture:SetPercent(0)
+    elseif p.components.moisture.DoDelta then p.components.moisture:DoDelta(-100) end
+  end
   p.Physics:Stop()
   p.Physics:Teleport(ax, 0, az)
   if p.sg then p.sg:GoToState("idle") end
