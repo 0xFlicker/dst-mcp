@@ -92,7 +92,7 @@ test('modinfo.lua validates in both DST modindex sandbox (EN & ZH) and empty env
       local empty = {}
       assert(load(MODINFO_SRC, "@modinfo-empty", "t", empty))()
       assert(empty.name == "Constant Mind — Neural Map & Combat")
-      assert(empty.version == "0.28.0")
+      assert(empty.version == "0.28.1")
       assert(empty.api_version == 10)
       assert(empty.dst_compatible == true)
       assert(empty.dont_starve_compatible == false)
@@ -1291,6 +1291,16 @@ do
     for _, cell in ipairs(u_hp.children) do if cell.visible then u_heat_after_pk = u_heat_after_pk + 1 end end
     assert(u_heat_after_pk == 0, "#454: Fog heatmap must auto-hide for unique poi_pigking after sighting pigking")
 
+    mo.set_selected_target("biome_forest")
+    mo.ingest_local_survey("w1", "surface", {terrain_type = "FOREST", x = 0, z = 0}, {}, {}, {}, {}, {}, u_player, {}, {})
+    mo.on_prediction_result({shard="surface", full_id="hd1", predictions={biome_forest={
+        peaks={{x=200,z=0,probability=0.44},{x=-220,z=0,probability=0.35}},
+        heat={{200,0,0.44},{-220,0,0.35}}, max_fog_prob=0.44}}})
+    assert(mo.get_state().backend == "full" and #mo.get_state().peaks == 2 and not mo.get_state().completed)
+    assert(mo.set_selected_target("livingtree"))
+    assert(not mo.get_state().witnessed)
+    mo.ingest_local_survey("w1", "surface", nil, {}, {}, {}, {{prefab="livingtree",x=13,z=4}}, {}, u_player, {}, {})
+    assert(mo.best_guidance_point("surface","livingtree",0,0,u_player) == 13)
     -- Dead beefalo must NOT falsely mark poi_beefalo witnessed!
     mo.set_selected_target("poi_beefalo")
     assert(mo.get_state().witnessed == nil, "#449 Case 8: Dead beefalo must NOT falsely mark poi_beefalo witnessed")

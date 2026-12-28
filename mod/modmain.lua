@@ -22,7 +22,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.28.0"
+local adapter_version = "0.28.1"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -1564,6 +1564,9 @@ local function observe()
             pcall(cm.oracle.ingest_local_survey, state.world and state.world.id, state.world and state.world.shard,
                 state.terrain, state.map_samples, state.fog_frontiers, visible_pois, state.targets, state.watched_pois, player,
                 state.mobs, state.threats)
+-- [[MCP_BRIDGE_BEGIN]]
+            if cm.oracle.get_state then state.map_oracle = cm.oracle.get_state() end
+-- [[MCP_BRIDGE_END]]
         end
         for _, records in ipairs({state.targets, state.threats}) do
             for _, target in ipairs(records) do
@@ -4648,7 +4651,10 @@ do
                 ev.action = demo_rec.action_names[a1]
             end
         end
-        if MCP_BRIDGE_INCLUDED and demo_rec.active and #demo_rec.rpcs < 64 then demo_rec.rpcs[#demo_rec.rpcs + 1] = ev end
+        if MCP_BRIDGE_INCLUDED and demo_rec.active and #demo_rec.rpcs < 64 then
+            if demo_rec.schema == "expedition" then demo_rec.annotate(ev, a1, a2, a3) end
+            demo_rec.rpcs[#demo_rec.rpcs + 1] = ev
+        end
         if rl_policy.active and #rl_policy.rpcs < 64 then rl_policy.rpcs[#rl_policy.rpcs + 1] = ev end
         if combat_rl.active and #combat_rl.rpcs < 64 then combat_rl.rpcs[#combat_rl.rpcs + 1] = ev end
     end
@@ -4828,10 +4834,14 @@ do
         local combat_rep = player.replica and player.replica.combat
         local vis_lan_ent, vis_lan_r, vis_lan_d2 = nil, nil, math.huge
         local any_lan_ent, any_lan_r, any_lan_d2 = nil, nil, math.huge
+        local actors = demo_rec.active and demo_rec.schema == "expedition" and {} or nil
         local nearby_ents = G.TheSim:FindEntities(px, 0, pz, 48)
         for _, ent in ipairs(nearby_ents) do
             if ent and ent:IsValid() and ent ~= player and not ent:HasTag("INLIMBO") and ent.Transform then
                 local pr = ent.prefab
+                if actors and pr ~= "minotaur" and (combat_species[pr] or (ent.replica and ent.replica.combat)) then
+                    demo_rec.add_actor(actors, player, ent, px, pz, detect_anim)
+                end
                 if pr == "minotaur" then
                     local gx, _, gz = ent.Transform:GetWorldPosition()
                     local an, af = detect_anim(ent, ag_anims)
@@ -4974,7 +4984,7 @@ do
         local day = world and world.state and world.state.cycles and r2(world.state.cycles + 1 + (world.state.time or 0)) or nil
         return {
             session = session, t = G.walltime(), sim_t = r2(now()), seq = frame_seq, lc = lc, day = day,
-            p = p_rec, ag = ag_rec, pillars = pillars, shadows = shadows, tentacles = tentacles,
+            actors = actors, p = p_rec, ag = ag_rec, pillars = pillars, shadows = shadows, tentacles = tentacles,
             lights = lights, loot = loot, dropperwebs = dropperwebs, rpcs = rpcs,
         }
     end
@@ -4983,7 +4993,7 @@ do
         if not demo_rec.sync then
             if not cfg.active then return end
             modimport("scripts/dst_mcp/recorder.lua")
-            DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error)
+            DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error, rl_policy)
             DST_MCP_Recorder = nil
         end
         demo_rec.sync(cfg)
@@ -10107,6 +10117,11 @@ local function exchange()
         end
         catalog.query = response.recipe_query
         catalog.watch = response.recipe_watch or {}
+        local overlay = response.map_oracle_result
+        if overlay and cm.oracle and cm.oracle.on_prediction_result then
+            cm.oracle.on_prediction_result({full_id = overlay.id, shard = overlay.shard,
+                predictions = {[overlay.selected] = overlay.prediction}})
+        end
         if type(response.map_predict_query) == "table" and map_unet.accept_query then
             pcall(map_unet.accept_query, response.map_predict_query)
         elseif map_unet.active_id ~= nil and not tostring(map_unet.active_id):find("^cm%-map%-") and map_unet.abandon then
@@ -10340,6 +10355,11 @@ do
             })
 
             cm.hud = ch_mod.new(G, {
+-- [[MCP_BRIDGE_BEGIN]]
+                manual_recording = function()
+                    return demo_rec.active and demo_rec.schema == "expedition" and demo_rec.source == "human"
+                end,
+-- [[MCP_BRIDGE_END]]
                 get_mod_config = cm_get_mod_config,
                 get_combat_ui_state = function()
                     return {

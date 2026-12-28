@@ -27,7 +27,9 @@ try {
       if (warning) console.error('Incomplete capture!', warning);
       const live = frames.last_at && Date.now() - Date.parse(frames.last_at) < 4000;
       console.log(live ? 'LIVE' : 'Waiting for frames', e.shard ?? '', 'day', e.day ?? '-',
-        frames.frames, 'frames', frames.rpcs, 'inputs', e.samples, 'samples');
+        frames.frames, 'frames', frames.rpcs, 'inputs', e.samples, 'samples',
+        e.hz ?? '-', 'Hz', e.gaps, 'missing', e.rollbacks, 'possible rollbacks', 'map', e.map ?? '-');
+      if (e.automated_frames) console.warn('Combat control frames:', e.automated_frames);
     } catch (error) { console.error('Cannot check recording:', error.message); }
   }, 5000);
   for await (const line of input) {
@@ -47,6 +49,7 @@ try {
       const { runs, expedition } = await status();
       const frames = runs.find(r => r.run_id === run.run_id);
       console.log('Stopped', run.run_id, frames?.frames ?? 0, 'frames in .local/human-demos/');
+      console.log('Capture summary', expedition);
       if (!frames?.frames || !expedition.samples || expedition.error || expedition.client_error || frames.error)
         throw Error('Incomplete recording. Check /demo/status.');
     }

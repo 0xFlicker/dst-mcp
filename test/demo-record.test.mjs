@@ -290,6 +290,11 @@ assert(#rpc_reloaded_calls == 2)
 
 -- A new expedition starts its own clock and also flushes a partial final batch.
 do_exchange({active = true, run_id = "expedition-unit", schema = "expedition", source = "human", hz = 20})
+G.SendRPCToServer(G.RPC.SwapActiveItemWithSlot, 4, {GUID = 6789})
+local rook = {GUID = 888, prefab = "rook_nightmare", Transform = ag_ent.Transform,
+    IsValid = ag_ent.IsValid, HasTag = ag_ent.HasTag, AnimState = ag_ent.AnimState,
+    replica = {combat = {GetTarget = function() return player_ent end}}}
+G.TheSim.FindEntities = function() return {player_ent, ag_ent, rook} end
 clock = clock + 0.05
 demo_task()
 do_exchange({active = false})
@@ -327,6 +332,13 @@ TEST_DEMO_BATCHES = demo_batches
     assert.equal(batches[2].run_id, 'expedition-unit');
     assert.equal(batches[2].frames[0].schema, 'expedition');
     assert.equal(batches[2].frames[0].seq, 1);
+    const recorded = batches[2].frames[0];
+    assert.equal(recorded.control, 'human');
+    assert.equal(recorded.rpcs[0].slot, 4);
+    assert.equal(recorded.rpcs[0].container_id, '6789');
+    assert.equal(recorded.actors[0].prefab, 'rook_nightmare');
+    assert.equal(recorded.actors[0].targeting_player, true);
+    assert.equal(recorded.actors[0].anim, 'atk');
     assert.equal(batches[0].run_id, 'human-unit-1');
     assert.equal(batches[0].source, 'human');
     assert.equal(batches[0].frames.length, 10);
@@ -1726,7 +1738,7 @@ end
 do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
 local ob1 = do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-1"}})
 assert(not ob1.observation.observation_failed, "observe() failed: " .. tostring(ob1.observation.last_error))
-assert(ob1.observation.adapter.version == "0.28.0", "Expected adapter 0.28.0")
+assert(ob1.observation.adapter.version == "0.28.1", "Expected adapter 0.28.1")
 assert(ob1.observation.rl_policy.lua.engine_fingerprint == "0xc3d98e4764b013f8", "Expected AG rev 14 fingerprint")
 assert(ob1.observation.rl_policy.lua.actor_params == 387939, "Expected Dense HardGRU-256 387939 params")
 assert(ob1.observation.rl_policy.lua.weights_sha256 == "825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a", "Expected AG rev 14 QAT weights_sha256")

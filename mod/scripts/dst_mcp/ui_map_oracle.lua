@@ -49,6 +49,7 @@ local CATALOG = {
             {channel = "poi_berrybush", label = "Berry Bushes", prefabs = {"berrybush", "berrybush2", "berrybush_juicy"}},
             {channel = "poi_grass", label = "Grass Tufts", prefabs = {"grass"}},
             {channel = "poi_twigs", label = "Saplings", prefabs = {"sapling", "sapling_moon", "twiggytree"}},
+            {channel = "livingtree", label = "Living Tree", prefabs = {"livingtree", "livingtree_halloween"}},
             {channel = "poi_resurrectionstone", label = "Touch Stone", prefabs = {"resurrectionstone"}},
         },
         biomes = {
@@ -429,7 +430,7 @@ function M.new(G, hooks)
                 targets[#targets + 1] = ch
             end
         end
-        add(primary)
+        add(primary == "livingtree" and "biome_forest" or primary)
         local sc = H.CATALOG[shard]
         if sc then
             for i = 1, 4 do
@@ -455,6 +456,8 @@ function M.new(G, hooks)
         if rev < 8 then return false end
         local t = now_time()
         local sel = ensure_selected_target(shard)
+        if st.latest_result and st.latest_result.full_id and st.latest_result.predictions[sel]
+            and t - st.full_at < 16 then return false end
         local has_sel = st.latest_result and st.latest_result.shard == shard
             and st.latest_result.predictions and st.latest_result.predictions[sel] ~= nil
         if not force then
@@ -488,6 +491,18 @@ function M.new(G, hooks)
         if st.heat_channel == target and st.heat_result_seq == st.latest_result_seq then
             return
         end
+        local pred = st.latest_result and st.latest_result.predictions and st.latest_result.predictions[target]
+        if pred and pred.heat then
+            st.heat_count = env.math.min(#pred.heat, H.HEAT_POOL_SIZE)
+            st.heat_max_p = pred.max_fog_prob or 0
+            for i = 1, st.heat_count do
+                local cell = pred.heat[i]
+                st.heat_x[i], st.heat_z[i], st.heat_p[i] = cell[1], cell[2], cell[3]
+            end
+            st.heat_channel, st.heat_result_seq = target, st.latest_result_seq
+            return
+        end
+        if target == "livingtree" then target = "biome_forest" end
         local net = hooks.get_active_net and hooks.get_active_net() or nil
         if not net or net.shard ~= shard or not st.latest_result or st.latest_result.shard ~= shard then
             st.heat_count = 0
@@ -509,6 +524,10 @@ function M.new(G, hooks)
 
     local function best_guidance_point(shard, target, px, pz, player)
         if not target or is_completed_unique(shard, target) then return nil end
+        if target == "livingtree" and st.witnessed.livingtree then
+            local tree = st.witnessed.livingtree
+            return tree.x, tree.z, 1
+        end
         local res = st.latest_result
         if not res or res.shard ~= shard or not res.predictions then return nil end
         local pred = res.predictions[target]
@@ -603,6 +622,14 @@ function M.new(G, hooks)
 
     function oracle.on_prediction_result(res)
         if env.type(res) ~= "table" or res.error then return end
+        if res.full_id then
+            if res.shard ~= current_shard() or not res.predictions[st.selected_target] then return end
+            st.full_at = now_time()
+        elseif st.latest_result and st.latest_result.full_id and st.latest_result.predictions[st.selected_target]
+            and now_time() - st.full_at < 16 then return end
+        if res.predictions and res.predictions.biome_forest then
+            res.predictions.livingtree = res.predictions.biome_forest
+        end
         st.latest_result = res
         st.latest_result_seq = st.latest_result_seq + 1
         st.heat_result_seq = -1
@@ -725,6 +752,11 @@ function M.new(G, hooks)
         return {
             shard = shard,
             selected_target = sel,
+            full_id = st.latest_result and st.latest_result.full_id or nil,
+            backend = st.latest_result and st.latest_result.full_id and "full" or "client",
+            map_open = st.mapscreen_state ~= nil,
+            peaks = st.latest_result and st.latest_result.predictions and st.latest_result.predictions[sel]
+                and st.latest_result.predictions[sel].peaks or nil,
             selected_label = entry and entry.label or sel or "",
             overlay_visible = st.overlay_visible,
             witnessed = sel and st.witnessed[sel] or nil,
@@ -919,7 +951,9 @@ function M.new(G, hooks)
                 status_str = "Overlay hidden (N to show)"
             elseif st_info.completed then
                 status_str = st_info.selected_label .. " — Found!"
-            elseif st_info.running then
+            elseif sel == "livingtree" then
+                status_str = st.witnessed.livingtree and "Tree seen + forest leads" or "Search forests • tree unconfirmed"
+            elseif st_info.running and st_info.backend ~= "full" then
                 status_str = "Analyzing fog..."
             elseif st_info.revealed_tiles < 8 then
                 status_str = "Explore to analyze (" .. env.tostring(st_info.revealed_tiles) .. " tiles)"
@@ -929,7 +963,7 @@ function M.new(G, hooks)
             else
                 status_str = st_info.selected_label .. " (ready)"
             end
-            status_txt:SetString(status_str)
+            status_txt:SetString((st_info.backend == "full" and "HD  " or "") .. status_str)
 
             local start_idx = (st.drawer_page - 1) * H.DRAWER_PAGE_SIZE + 1
             for row_i = 1, H.DRAWER_PAGE_SIZE do
@@ -1149,14 +1183,23 @@ function M.new(G, hooks)
             local pred = (not hide_fog) and st.latest_result and st.latest_result.shard == shard
                 and st.latest_result.predictions and st.latest_result.predictions[sel] or nil
             local peaks = pred and pred.peaks or nil
+            local tree = sel == "livingtree" and st.witnessed.livingtree or nil
+            local cursor = 1
             for i = 1, H.PEAK_POOL_SIZE do
                 local pin = mstate.peak_pool[i]
-                local pk = peaks and peaks[i] or nil
+                local pk = i == 1 and tree or nil
+                while not pk and peaks and cursor <= #peaks do
+                    local candidate = peaks[cursor]
+                    cursor = cursor + 1
+                    if candidate.x and candidate.z and (not can_see_mm or not player:CanSeePointOnMiniMap(candidate.x, 0, candidate.z)) then
+                        pk = candidate
+                    end
+                end
                 if pk and pk.x and pk.z then
                     local um, vm = mm:WorldPosToMapPos(pk.x, pk.z, 0)
                     if um and vm then
                         pin.root:SetPosition(um * half_w, vm * half_h, 0)
-                        pin.lbl:SetString(env.tostring(env.math.floor((pk.probability or 0) * 100 + 0.5)) .. "%")
+                        pin.lbl:SetString(pk == tree and "Tree" or (sel == "livingtree" and "Forest" or env.tostring(env.math.floor((pk.probability or 0) * 100 + 0.5)) .. "%"))
                         pin.root:Show()
                     else
                         pin.root:Hide()

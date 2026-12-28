@@ -119,7 +119,11 @@ npm run map:eval -- --shard surface --maps 50
 npm run map:eval -- --shard caves --maps 50
 ```
 
-### 4. Start the Loopback Inference Server Alongside the Bridge
+### 4. Start the bridge
+
+With both default checkpoints installed, `npm start` launches the Python service automatically. The bridge reuses an existing service and leaves it running on exit. Start Terminal A first only for manual service management or custom weights.
+
+The development mod sends its selected target to the bridge. Check `http://127.0.0.1:8766/oracle/status` for the acknowledged backend, pending request and errors. HD overlays use the existing full-resolution model on revealed tiles. The HUD displays a reduced heat grid and up to five pins. Biome peaks are separated by 40 tiles, POIs by 18. Multiple peaks can belong to the same forest. Living Tree reuses the forest channel until a tree is observed and keeps showing forest leads. There is no trained tree or forest subtype classifier.
 
 ```powershell
 # Terminal A — MapUNet loopback server (127.0.0.1:8768, warms up & syncs GPU kernels on boot)

@@ -409,7 +409,7 @@ export class MapPredictorClient {
     return entry.prediction;
   }
 
-  predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, backend = 'auto' }) {
+  predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, backend = 'auto', oracleOverlay = false }) {
     if (!['auto', 'lua', 'http'].includes(backend)) {
       return Promise.reject(new Error(`Unsupported MapUNet backend: ${backend}; use "auto", "lua", or "http".`));
     }
@@ -425,7 +425,7 @@ export class MapPredictorClient {
     if (backend === 'auto' && !renderPng && this.luaPredictFn && (!this.canUseLuaFn || this.canUseLuaFn(shard))) {
       return this._predictLuaWithHttpFallback({ worldKey, shard, player, frontiers, targets, topK, renderPng });
     }
-    return this._predictHttp({ worldKey, shard, player, frontiers, targets, topK, renderPng });
+    return this._predictHttp({ worldKey, shard, player, frontiers, targets, topK, renderPng, oracleOverlay });
   }
 
   async _predictLuaWithHttpFallback({ worldKey, shard, player, frontiers, targets, topK, renderPng }) {
@@ -442,7 +442,7 @@ export class MapPredictorClient {
     }
   }
 
-  async _predictHttp({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false }) {
+  async _predictHttp({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, oracleOverlay = false }) {
     const exported = this.tileMap.exportForWorld(worldKey);
     const body = {
       shard,
@@ -460,6 +460,7 @@ export class MapPredictorClient {
       ...(Array.isArray(targets) && targets.length ? { targets } : {}),
       top_k: topK,
       render_png: Boolean(renderPng),
+      ...(oracleOverlay ? { oracle_overlay: true } : {}),
     };
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);

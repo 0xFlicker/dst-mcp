@@ -192,6 +192,7 @@ function M.new(G, hooks)
     local ui = {}
 
     function ui.pref_get(k)
+        if k == "mod_profile" and hooks.manual_recording and hooks.manual_recording() then return "map_only" end
         if st.overrides[k] ~= nil then
             if st.overrides[k] == "__UNBOUND__" then return false end
             return st.overrides[k]

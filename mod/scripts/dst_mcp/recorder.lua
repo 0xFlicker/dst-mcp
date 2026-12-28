@@ -1,12 +1,48 @@
 -- Passive recorder, loaded only by the development adapter on first use.
 local G = GLOBAL
 local pcall, type, tostring, tonumber, math, json = G.pcall, G.type, G.tostring, G.tonumber, G.math, G.json
-function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error)
+function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error, rl_policy)
     local demo_endpoint = "http://127.0.0.1:8766/demo"
     local function failed(reason)
         if not demo_rec.failure then report_error("Recording incomplete: " .. reason) end
         demo_rec.failure = reason
     end
+    local animations = {"atk_pre", "atk", "atk_skid", "atk_collide", "atk_pst", "attack", "hit", "run_loop", "walk_loop", "idle_loop", "idle"}
+    function demo_rec.add_actor(out, player, ent, px, pz, detect_anim)
+        local x, _, z = ent.Transform:GetWorldPosition()
+        if (x-px)^2 + (z-pz)^2 > 32*32 or ent:HasTag("player") or ent:HasTag("FX")
+            or (G.CanEntitySeeTarget and not G.CanEntitySeeTarget(player, ent)) then return end
+        local replica = ent.replica and ent.replica.combat
+        local anim, frame = detect_anim(ent, animations)
+        local targeting = replica and replica.GetTarget and replica:GetTarget() == player or false
+        local row = {id = tostring(ent.GUID), prefab = ent.prefab, x = r2(x), z = r2(z),
+            rot = ent.Transform.GetRotation and r2(ent.Transform:GetRotation()), anim = anim, frame = frame,
+            targeting_player = targeting, attacking = ent:HasTag("attack"), dead = ent:HasTag("isdead")}
+        if #out < 32 then out[#out+1] = row
+        elseif targeting then
+            for i = 1, #out do
+                if not out[i].targeting_player then out[i] = row; break end
+            end
+        end
+    end
+
+    local function guid(obj)
+        if type(obj) == "table" and obj.GUID then return tostring(obj.GUID) end
+    end
+    function demo_rec.annotate(ev, slot, second, third)
+        if type(slot) ~= "number" or not ev.rpc:find("Slot", 1, true) then return end
+        ev.slot = slot
+        if ev.rpc:find("MoveInvItem", 1, true) then
+            ev.destination_id = guid(second)
+        else
+            ev.container_id = guid(second)
+            ev.destination_id = guid(third)
+        end
+        if ev.rpc:find("CountOfSlot", 1, true) then
+            ev.count = type(second) == "number" and second or third
+        end
+    end
+
     function demo_rec.flush(force)
         if #demo_rec.buffer == 0 then return end
         if not demo_rec.run_id then return end
@@ -30,7 +66,13 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
     local function capture_frame()
         if not demo_rec.active then return end
         local lc = lifecycle()
-        if lc ~= "in_game" and lc ~= "ghost" then return end
+        if lc ~= "in_game" and lc ~= "ghost" then demo_rec.flush(true); return end
+        if demo_rec.schema == "expedition" and G.ThePlayer and G.ThePlayer ~= demo_rec.listen_player then
+            demo_rec.listen_player = G.ThePlayer
+            if G.ThePlayer.ListenForEvent then
+                G.ThePlayer:ListenForEvent("onremove", function() demo_rec.flush(true) end)
+            end
+        end
         if lc == "in_game" and G.SendRPCToServer ~= demo_rec.wrapped_fn then install_rpc_hook() end
         if lc == "ghost" then
             if demo_rec.ghost_frames >= 2 then return end
@@ -58,9 +100,13 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
             frame = build_arena_frame(lc, rpcs, demo_rec.seq)
         end
         if not frame then return end
-        if demo_rec.schema == "expedition" then frame.schema = "expedition" end
+        local expedition = demo_rec.schema == "expedition"
+        if expedition then
+            frame.schema = "expedition"
+            frame.control = combat_rl.active and "combat" or rl_policy.active and "guardian" or demo_rec.source
+        end
         demo_rec.buffer[#demo_rec.buffer + 1] = frame
-        if #demo_rec.buffer >= 10 or lc == "ghost" or (frame.ag and frame.ag.dead) then
+        if #demo_rec.buffer >= (expedition and 3 or 10) or lc == "ghost" or (frame.ag and frame.ag.dead) then
             demo_rec.flush(lc == "ghost" or (frame.ag and frame.ag.dead))
         end
     end

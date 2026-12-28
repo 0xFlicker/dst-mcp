@@ -131,13 +131,13 @@ export function createMcp(bridge) {
     const resolvedMode = mode ?? (prefabs?.length ? 'add' : 'get');
     return bridge.updatePoiWatch({ mode: resolvedMode, prefabs: prefabs ?? [], shard });
   });
-  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois). Defaults to zero-IPC in-client pure-Lua MobileUNet-64 on the active shard (<= 2.2 ms/frame sliced inference, no Python server needed), and falls back to the loopback HTTP MapUNet server (127.0.0.1:8768) for render_png or opposite-shard offline queries.', {
+  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois). Uses full-size MapUNet when the active map overlay has connected, otherwise uses the client model.', {
     targets: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional()
       .describe('Biome/POI names or aliases (e.g. ["pig king biome", "pig houses", "gold rocks"] on surface or ["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "ancient guardian"] in caves). Defaults to headline targets for the shard.'),
     shard: z.enum(['surface', 'caves']).optional(),
     top_k: z.number().int().min(1).max(10).default(5),
     render_png: z.boolean().default(false).describe('Save a diagnostic heatmap PNG to .local/map_model/previews/ (uses HTTP backend on 127.0.0.1:8768).'),
-    backend: z.enum(['auto', 'lua', 'http']).default('auto').describe('Inference backend: "auto" (default) runs in-client pure-Lua MobileUNet-64 on the active shard and uses HTTP 127.0.0.1:8768 for render_png or opposite-shard queries; "lua" forces in-client Lua; "http" forces 127.0.0.1:8768.'),
+    backend: z.enum(['auto', 'lua', 'http']).default('auto').describe('Inference backend: "auto" prefers the connected full model once ready; "lua" forces in-client Lua; "http" forces 127.0.0.1:8768.'),
   }, async ({ targets, shard, top_k, render_png, backend }) => {
     const state = bridge.snapshot();
     let worldKey = bridge.tasks.navigationKey, navigation = bridge.tasks.navigation;
@@ -168,7 +168,7 @@ export function createMcp(bridge) {
       targets,
       topK: top_k,
       renderPng: render_png,
-      backend,
+      backend: backend === 'auto' && bridge.oracle?.slot?.result ? 'http' : backend,
     });
   });
   register('dst_viewer_map', 'Occasional viewer map views start enabled during peaceful, lit travel. Toggle them without interrupting the walk. dst_observe reports the setting and client display state.', {

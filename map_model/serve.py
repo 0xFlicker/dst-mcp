@@ -44,6 +44,7 @@ from .taxonomy import (
     pad_offset,
     resolve_target_alias,
     tile_id_to_vocab,
+    tile_to_world,
     world_to_tile,
 )
 from .train import DEFAULT_MODEL_DIR, load_checkpoint, select_device, supports_bf16
@@ -59,6 +60,38 @@ DEFAULT_PREVIEW_DIR = DEFAULT_MODEL_DIR / "previews"
 
 def _is_finite_num(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def oracle_overlay(prob_map, fog_mask, width, height, biome):
+    """Return separated search regions and a bounded 8x8-tile heat grid for the HUD."""
+    # Separate biome candidates by 40 tiles rather than clustering along one forest edge.
+    peaks = extract_top_peaks(prob_map, fog_mask, width=width, height=height,
+                              top_k=10, nms_radius=40 if biome else 18)
+    fog = prob_map * fog_mask
+    h, w = fog.shape
+    padded = np.pad(fog, ((0, -h % 8), (0, -w % 8)))
+    cells = padded.reshape(padded.shape[0] // 8, 8, -1, 8).max(axis=(1, 3))
+    heat = []
+    # Reserve coverage for each peak before filling the remaining pool by confidence.
+    used = set()
+    def add(y, x):
+        if (y, x) in used or len(heat) >= 160:
+            return
+        used.add((y, x))
+        wx, wz = tile_to_world(x * 8 + 3.5, y * 8 + 3.5, width, height)
+        heat.append([wx, wz, round(float(cells[y, x]), 4)])
+    for peak in peaks:
+        y, x = peak["tile_y"] // 8, peak["tile_x"] // 8
+        for iy in range(max(0, y-1), min(cells.shape[0], y+2)):
+            for ix in range(max(0, x-1), min(cells.shape[1], x+2)):
+                if cells[iy, ix] >= max(0.03, peak["probability"] * 0.4):
+                    add(iy, ix)
+    for idx in np.argsort(-cells, axis=None):
+        y, x = divmod(int(idx), cells.shape[1])
+        if len(heat) >= 160 or cells[y, x] < max(0.03, cells.max() * 0.38):
+            break
+        add(y, x)
+    return peaks, heat
 
 
 class MapPredictionEngine:
@@ -343,6 +376,8 @@ class MapPredictionEngine:
                 "peaks": peaks,
                 "ranked_frontiers": ranked[:12],
             }
+            if payload.get("oracle_overlay") is True:
+                entry["peaks"], entry["heat"] = oracle_overlay(prob_map, fog_mask, width, height, kind == "biome")
             canon_cache[canon] = entry
             predictions[query_label] = entry
             if payload.get("render_png") and preview_png is None:

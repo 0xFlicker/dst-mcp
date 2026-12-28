@@ -75,6 +75,21 @@ from map_model.unet import MapUNet
 
 
 class TestMapModel(unittest.TestCase):
+    def test_oracle_overlay(self):
+        from map_model.serve import oracle_overlay
+        prob = np.zeros((128, 128), dtype=np.float32)
+        fog = np.ones_like(prob, dtype=bool)
+        prob[10, 10], prob[12, 12], prob[110, 110] = 1, 0.8, 0.2
+        peaks, heat = oracle_overlay(prob, fog, 128, 128, True)
+        self.assertEqual(len(peaks), 2)
+        self.assertEqual(len(heat), 2)
+        fog[:20, :20] = False
+        peaks, heat = oracle_overlay(prob, fog, 128, 128, True)
+        self.assertEqual([p["tile_x"] for p in peaks], [110])
+        self.assertEqual(len(heat), 1)
+        self.assertLessEqual(len(oracle_overlay(np.ones((256, 256)), np.ones((256, 256)), 256, 256, True)[1]), 160)
+
+
     def test_taxonomy_aliases(self) -> None:
         self.assertEqual(resolve_target_alias("surface", "pig king biome"), "biome_pig_king")
         self.assertEqual(resolve_target_alias("surface", "pig houses"), "poi_pighouse")

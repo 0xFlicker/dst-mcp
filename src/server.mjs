@@ -1,4 +1,5 @@
 import { Expedition } from './expedition.mjs';
+import { Oracle, startMapService } from './oracle.mjs';
 import express from 'express';
 import { mkdir, appendFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -42,6 +43,7 @@ const bridge = new GameBridge({
     });
   },
 });
+bridge.oracle = new Oracle();
 const app = express();
 app.disable('x-powered-by');
 app.use((req, res, next) => {
@@ -104,6 +106,7 @@ app.post('/demo', express.text({ type: '*/*', limit: '512kb' }), async (req, res
         console.error('Demo write failed:', error.message);
       });
       await written;
+      if (lastExpedition?.id === batch.run_id) lastExpedition.committed(batch.session, batch.frames);
       cur.frames += batch.frames.length;
       cur.rpcs += rpcCount;
       cur.last_at = recordedAt;
@@ -137,18 +140,27 @@ app.post('/mcp', express.json({ limit: '256kb' }), async (req, res) => {
 });
 app.get('/mcp', (_req, res) => res.status(405).json({ error: 'This server uses stateless MCP POST requests.' }));
 app.delete('/mcp', (_req, res) => res.status(405).json({ error: 'This server has no persistent MCP transport sessions.' }));
+app.get('/oracle/status', (_req, res) => {
+  const slot = bridge.oracle.slot;
+  res.json({ selected: bridge.observation.map_oracle?.selected_target, backend: bridge.observation.map_oracle?.backend, pending: slot?.pending, error: slot?.error, tiles: slot?.tiles });
+});
 app.get('/health', (_req, res) => res.json({ ok: true, connected: bridge.snapshot().connected }));
 const snapshot = periodicSnapshots(bridge, { onError(error) {
   console.error(`DST periodic snapshot: ${error.message}`);
 } });
 const snapshotTimer = setInterval(snapshot, 5000).unref();
-const listener = app.listen(port, '127.0.0.1', () => console.log(`DST MCP ready at http://127.0.0.1:${port}/mcp`));
+let mapService;
+const listener = app.listen(port, '127.0.0.1', async () => {
+  console.log(`DST MCP ready at http://127.0.0.1:${port}/mcp`);
+  mapService = await startMapService();
+});
 listener.on('error', error => { console.error(error.message); process.exitCode = 1; });
 let shuttingDown = false;
 for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   if (shuttingDown) return;
   shuttingDown = true;
   clearInterval(snapshotTimer);
+  mapService?.kill();
   listener.close(async () => {
     try {
       await Promise.all([logQueue, demoQueue, lastExpedition?.pending, navigationStore.close()]);

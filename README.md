@@ -179,12 +179,14 @@ On 50 held-out test maps per shard (`map-unet-v2`, strict revealed-only fog-of-w
 - **Overworld (`ep 69`):** Pig King discovery **`76%` vs `14%`** (`5.4×`), Oasis **`60%` vs `16%`** (`3.8×`, **`-61.9%`** paired travel distance), Pig Houses **`98%` vs `80%`** (**`-38.8%`** paired travel distance), Gold Rocks **`100%` vs `96%`** (**`-35.5%`** paired travel distance).
 - **Caves (`ep 70`):** Ancient Pseudoscience Station **`58%` vs `0%`**, Ancient Guardian **`8%` vs `0%`**, Glowberries **`72%` vs `58%`** (**`-73.7%`** paired travel distance), Light Bulbs **`100%`** (**`-92.3%`** paired travel distance).
 
-Download the pretrained checkpoints from [Hugging Face (`0xflicker/dst-mcp-models`)](https://huggingface.co/0xflicker/dst-mcp-models) into `.local/map_model/` and start the loopback inference server (`127.0.0.1:8768`) alongside the bridge (`npm start`):
+Download the pretrained checkpoints from [Hugging Face (`0xflicker/dst-mcp-models`)](https://huggingface.co/0xflicker/dst-mcp-models) into `.local/map_model/` and start the bridge:
 
 ```sh
 npm run map:download
-npm run map:serve
+npm start
 ```
+
+With both checkpoints installed and the [Python environment](docs/MAP_UNET.md) ready, the bridge starts or reuses the local model server on port 8768. Open the map and press N if the overlay is hidden. **HD** means the selected overlay came from the full model. The client model remains available offline. Repeatable targets can show up to five separated pins in unexplored terrain. Living Tree uses Evergreen habitat as a lead. A **Tree** pin marks a sighting, while **Forest** marks an area to search.
 
 > Upgrading an existing `map-unet-v1` checkout? Existing checkpoints with differing digests are preserved by default — back up any locally trained checkpoints first, then run `npm run map:download -- --force` to replace them in `.local/map_model/`, or download side-by-side with `npm run map:download -- --out-dir <path>` and start the server with `npm run map:serve -- --model-dir <path>`.
 
@@ -427,10 +429,10 @@ The MCP bridge reads the portable installation's private WebSocket configuration
 
 ## Record a human expedition with OBS
 
-Use the development mod (0.28.0 or later) and keep Lag Compensation OFF. Start the bridge with `npm start`. In a second terminal run the following before entering the world.
+Use the development mod (0.28.1 or later) and keep Lag Compensation OFF. Start the bridge with `npm.cmd start` in Windows PowerShell. In a second terminal run the following before entering the world.
 
 ```powershell
-npm run record
+npm.cmd run record
 ```
 
 1. Start your own OBS recording with game capture and microphone audio. In the recorder terminal, say “sync” as you press Enter. The terminal prints the run ID and elapsed milliseconds. You can repeat this at the end to check clock drift.
@@ -438,10 +440,12 @@ npm run record
 3. Optionally type a short label and press Enter in the recorder terminal to mark a decision. Spoken commentary alone is fine. Useful examples include why you passed up a resource, chose an entrance, or decided to commit.
 4. Type `stop` and press Enter in the recorder terminal while the game and bridge are running. Wait for the frame count, then stop OBS. Name the video after the printed run ID. Use a new recording for each world.
 
+Human expeditions block combat toggles while keeping the map available. The terminal reports measured Hz, missing sequence numbers, possible rollbacks and the map backend. Missing counts can decrease when a late batch arrives. The client attempts a final flush during travel. Abrupt disconnects can still lose frames.
+
 Keep both JSONL files in ignored `.local/human-demos/` and keep the video private. OBS runs independently. Recording continues across client sessions until stopped. If the terminal closes unexpectedly, stop recording with `node scripts/call.mjs dst_demo_record '{"active":false}'` in PowerShell 7. Check `http://127.0.0.1:8766/demo/status` for errors. A bridge restart ends the recording.
 
-- `<run_id>.jsonl` contains passive player, Guardian arena and native input frames at a requested 20 Hz. Actual cadence depends on client scheduling. Generic RPC arguments are omitted for expeditions.
-- `<run_id>.timeline.jsonl` contains lifecycle and shard transitions, inventory snapshots on change, newly sampled or changed terrain, markers, and roughly two nearby-world samples per second. These include vitals, skills, nearby targets, structures, mobs and fog frontiers. The terrain samples represent what the adapter surveyed. They do not include the entire world map.
+- `<run_id>.jsonl` contains player and Guardian state, nearby actors and native inputs with inventory slot details at a requested 20 Hz. Actual cadence depends on client scheduling. Generic RPC arguments are omitted for expeditions.
+- `<run_id>.timeline.jsonl` contains lifecycle and shard transitions, inventory snapshots on change, newly sampled or changed terrain, map selections and predictions, markers, possible same-shard clock rewinds, and roughly two nearby-world samples per second. These include vitals, skills, nearby targets, structures, mobs and fog frontiers. The terrain samples represent what the adapter surveyed. They do not include the entire world map.
 - Join streams by run ID, client session and frame sequence. Use the client clocks for frame timing. The bridge stamps high-rate batches on arrival. Timeline markers use bridge time relative to arming. Align the spoken cue in OBS with its marker. Session changes can reset the frame sequence. Check for gaps across loads, since the last in-flight batch may be lost.
 
 ## Guardian rush and local replay

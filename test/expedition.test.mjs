@@ -15,6 +15,9 @@ test('passive expedition spans shard sessions, retains brief inventory changes a
   bridge.setDemoRecord(config);
   assert.throws(() => bridge.setDemoRecord(config), /Stop/);
   const run = bridge.expedition;
+  assert.throws(() => bridge.setCombatMode({ active: true }), /human expedition/);
+  assert.throws(() => bridge.setCombatMode({ ambush_armed: true }), /human expedition/);
+  assert.throws(() => bridge.setRlPolicy({ active: true }), /human expedition/);
   function tick(session, seq, shard, count) {
     now += 250;
     return bridge.exchange({ session, seq, lifecycle: 'in_game', results: [], observation: {
@@ -40,4 +43,34 @@ test('passive expedition spans shard sessions, retains brief inventory changes a
   assert.deepEqual(events('sample').map(r => r.seq), [1, 3, 1]);
   assert.equal(rows.at(-1).event, 'stop');
   assert.throws(() => bridge.setDemoRecord(config), /EEXIST/);
+});
+
+test('expedition reconciles late frames and marks a matching same-shard rewind', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'expedition-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const run = new Expedition(dir, { run_id: 'retry' }, {}, 0);
+  function sample(session, seq, day, now) {
+    run.observe({ session, seq, lifecycle: 'in_game', observation: {
+      recording: { run_id: 'retry', frame_seq: 3 },
+      world: { day, time: 0.1, shard: 'caves' },
+      inventory: { counts: { panflute: 1 } },
+      player: { x: 2, z: 3, health: { current: 100 } },
+    } }, now);
+  }
+  sample('a', 1, 6, 500);
+  sample('a', 2, 7, 1000);
+  run.committed('a', [{ seq: 3, t: 0.1 }, { seq: 1, t: 0 }]);
+  assert.equal(run.stats.gaps, 1);
+  run.committed('a', [{ seq: 2, t: 0.05 }, { seq: 2, t: 0.05 }]);
+  assert.equal(run.stats.hz, 20);
+  sample('b', 1, 6, 1500);
+  assert.equal(run.stats.gaps, 0);
+  run.finish(2000);
+  assert.equal(run.stats.gaps, 3);
+  run.committed('b', [{ seq: 1, t: 0 }]);
+  assert.equal(run.stats.gaps, 2);
+  await run.pending;
+  const rows = (await readFile(run.path, 'utf8')).trim().split('\n').map(JSON.parse);
+  assert.equal(run.stats.rollbacks, 1);
+  assert.equal(rows.find(r => r.event === 'possible_rollback').matched_elapsed_ms, 500);
 });

@@ -308,12 +308,13 @@ export class GameBridge {
       if (schema === 'expedition') {
         if (!this.startExpedition) throw Error('Expedition storage unavailable.');
         if (source === 'human' && (this.play.active || this.tasks.active || this.active || this.rlPolicy.active
-          || this.combatMode.active || this.combatMode.ambush_armed)) throw Error('Stop automation before recording human play.');
+          || this.combatMode.active || this.combatMode.ambush_armed || this.observation.combat_rl?.active
+          || this.observation.rl_policy?.active || this.observation.combat_rl?.ambush_armed)) throw Error('Stop automation before recording human play.');
         this.expedition = this.startExpedition(config, this.runtimeBuild, this.clock());
       }
       this.demoRecord = config;
     } else {
-      this.expedition?.append('stop', this.clock(), {});
+      this.expedition?.finish(this.clock());
       this.expedition = null;
       this.demoRecord = { active: false, run_id: null, source: this.demoRecord.source, hz: cleanHz };
     }
@@ -328,6 +329,7 @@ export class GameBridge {
   }
 
   setRlPolicy({ active, backend, port = 8767, hz, expected_session } = {}) {
+    if (active && this.expedition && this.demoRecord.source === 'human') throw Error('Stop the human expedition recording before enabling combat.');
     const resolvedBackend = backend ?? this.rlPolicy.backend ?? 'lua';
     if (!['lua', 'rl'].includes(resolvedBackend)) {
       throw new Error(`Unsupported AG RL policy backend: ${resolvedBackend}; use "lua" (default) or "rl".`);
@@ -441,6 +443,9 @@ export class GameBridge {
     expected_session,
     expected_activation_id,
   } = {}) {
+    if ((active || ambush_armed) && this.expedition && this.demoRecord.source === 'human') {
+      throw Error('Stop the human expedition recording before enabling combat.');
+    }
     const cleanPort = Math.round(port ?? this.combatMode.port ?? 8769);
     if (!Number.isInteger(cleanPort) || cleanPort < 1024 || cleanPort > 65535) {
       throw new Error('Combat RL port must be an integer between 1024 and 65535.');
@@ -1193,6 +1198,7 @@ export class GameBridge {
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request,
+      map_oracle_result: this.oracle?.poll(this),
       ...(mapQuery ? { map_predict_query: mapQuery.request } : {}),
       poi_watch: this.activePoiWatch() };
   }
