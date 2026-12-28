@@ -23,16 +23,19 @@ const nativeControlBusy = new Set([
   'Local defense or a blocking screen owns the client; wait for it to resume.',
 ]);
 const variants = [{ distance: 12, bearing: 0 }, { distance: 16, bearing: 90 }, { distance: 20, bearing: 180 }, { distance: 14, bearing: 270 }, { distance: 18, bearing: 45 }];
-function installedLuaWeightsPath() {
+export function luaWeightsFileName(shard = 'surface') {
+  return shard === 'caves' ? 'combat_caves_weights.lua' : 'combat_surface_weights.lua';
+}
+function installedLuaWeightsPath(shard = 'surface') {
   try {
-    return join(resolveGamePaths().modsDir, 'dst_mcp', 'scripts', 'dst_mcp', 'combat_lua_weights.lua');
+    return join(resolveGamePaths().modsDir, 'dst_mcp', 'scripts', 'dst_mcp', luaWeightsFileName(shard));
   } catch {
     return null;
   }
 }
 
 export async function buildIdentity() {
-  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/combat_lua_weights.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
+  const files = ['mod/modinfo.lua', 'mod/modmain.lua', 'mod/scripts/dst_mcp/control.lua', 'mod/scripts/dst_mcp/combat_lua_runtime.lua', 'mod/scripts/dst_mcp/combat_surface_weights.lua', 'mod/scripts/dst_mcp/combat_caves_weights.lua', 'mod/scripts/dst_mcp/cooking.lua', ...runtimeFiles,
     'scripts/combat-trial.mjs', 'scripts/beefalo-pair.mjs', 'scripts/provision-fixtures.mjs', 'scripts/provision-trials.mjs', 'scripts/server-controller.mjs', 'scripts/server-operations.mjs'];
   const entries = files.map(file => [file, join(projectRoot, file)]);
   const hashes = Object.fromEntries(await Promise.all(entries.map(async ([label, absPath]) => [label, createHash('sha256').update(await readFile(absPath)).digest('hex')])));
@@ -113,7 +116,10 @@ export async function verifyPolicyHealth(policyPort, { fetchFn = fetch, expected
   };
 }
 
-export async function readExpectedLuaWeightsSha256({ workspacePath = join(projectRoot, 'mod', 'scripts', 'dst_mcp', 'combat_lua_weights.lua'), installedPath = installedLuaWeightsPath() } = {}) {
+export async function readExpectedLuaWeightsSha256({ shard = 'surface', workspacePath, installedPath } = {}) {
+  const fileName = luaWeightsFileName(shard);
+  const wsPath = workspacePath !== undefined ? workspacePath : join(projectRoot, 'mod', 'scripts', 'dst_mcp', fileName);
+  const instPath = installedPath !== undefined ? installedPath : installedLuaWeightsPath(shard);
   const extract = async p => {
     if (!p) return null;
     try {
@@ -124,17 +130,21 @@ export async function readExpectedLuaWeightsSha256({ workspacePath = join(projec
       return null;
     }
   };
-  const wsSha = await extract(workspacePath);
-  const instSha = await extract(installedPath);
+  const wsSha = await extract(wsPath);
+  const instSha = await extract(instPath);
   if (wsSha && instSha && wsSha !== instSha) {
-    throw new Error(`Workspace combat_lua_weights.lua (${wsSha}) differs from installed Steam mod (${instSha}); run npm run install:mod and restart DST.`);
+    throw new Error(`Workspace ${fileName} (${wsSha}) differs from installed Steam mod (${instSha}); run npm run install:mod and restart DST.`);
   }
   return wsSha ?? instSha ?? null;
 }
 
-export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeightsSha256, requirePinnedWeights = false } = {}) {
+export async function verifyLuaPolicy(luaInfo, { shard, expectedHashes, expectedWeightsSha256, requirePinnedWeights = false } = {}) {
+  const resolvedShard = (luaInfo?.shard === 'caves' || luaInfo?.shard === 'surface')
+    ? luaInfo.shard
+    : (shard === 'caves' ? 'caves' : 'surface');
+  const fileName = luaWeightsFileName(resolvedShard);
   if (!luaInfo || luaInfo.ready !== true) {
-    throw new Error(`In-client pure-Lua combat policy is not ready: ${luaInfo?.error ?? 'combat_lua_weights.lua missing'}`);
+    throw new Error(`In-client pure-Lua combat policy is not ready: ${luaInfo?.error ?? `${fileName} missing`}`);
   }
   if (typeof luaInfo.weights_sha256 !== 'string' || !sha256Pattern.test(luaInfo.weights_sha256)) {
     throw new Error('In-client pure-Lua combat policy is missing a valid weights_sha256.');
@@ -147,20 +157,21 @@ export async function verifyLuaPolicy(luaInfo, { expectedHashes, expectedWeights
   }
   const expected = expectedHashes ?? await readExpectedLuaCombatHashes();
   if (expected?.obs_schema_hash && luaInfo.obs_schema_hash.toLowerCase() !== expected.obs_schema_hash.toLowerCase()) {
-    throw new Error(`In-client Lua policy obs_schema_hash (${luaInfo.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); re-export combat_lua_weights.lua.`);
+    throw new Error(`In-client Lua policy obs_schema_hash (${luaInfo.obs_schema_hash}) differs from workspace (${expected.obs_schema_hash}); re-export ${fileName}.`);
   }
   if (expected?.engine_fingerprint && luaInfo.engine_fingerprint.toLowerCase() !== expected.engine_fingerprint.toLowerCase()) {
-    throw new Error(`In-client Lua policy engine_fingerprint (${luaInfo.engine_fingerprint}) differs from workspace (${expected.engine_fingerprint}); re-export combat_lua_weights.lua.`);
+    throw new Error(`In-client Lua policy engine_fingerprint (${luaInfo.engine_fingerprint}) differs from workspace (${expected.engine_fingerprint}); re-export ${fileName}.`);
   }
-  const pinnedWeightsSha = expectedWeightsSha256 !== undefined ? expectedWeightsSha256 : await readExpectedLuaWeightsSha256();
+  const pinnedWeightsSha = expectedWeightsSha256 !== undefined ? expectedWeightsSha256 : await readExpectedLuaWeightsSha256({ shard: resolvedShard });
   if (requirePinnedWeights && !pinnedWeightsSha) {
-    throw new Error('Could not pin combat_lua_weights.lua on disk (neither workspace nor installed Steam mod contains it); export and install weights before scored Lua trials.');
+    throw new Error(`Could not pin ${fileName} on disk (neither workspace nor installed Steam mod contains it); export and install weights before scored Lua trials.`);
   }
   if (pinnedWeightsSha && luaInfo.weights_sha256.toLowerCase() !== pinnedWeightsSha.toLowerCase()) {
-    throw new Error(`In-client Lua policy weights_sha256 (${luaInfo.weights_sha256}) differs from combat_lua_weights.lua on disk (${pinnedWeightsSha}); reinstall mod and restart DST.`);
+    throw new Error(`In-client Lua policy weights_sha256 (${luaInfo.weights_sha256}) differs from ${fileName} on disk (${pinnedWeightsSha}); reinstall mod and restart DST.`);
   }
   return {
     backend: 'lua',
+    shard: resolvedShard,
     obs_schema_version: luaInfo.obs_schema_version ?? null,
     obs_schema_hash: luaInfo.obs_schema_hash.toLowerCase(),
     engine_fingerprint: luaInfo.engine_fingerprint.toLowerCase(),
@@ -779,7 +790,10 @@ export class CombatTrial {
       if (before.observation?.combat_rl?.active || before.observation?.local_control?.encounter?.active) {
         throw new Error('Another combat controller became active before spawning the trial fixture.');
       }
-      policyHealth = await verifyLuaPolicy(before.observation?.combat_rl?.lua, { requirePinnedWeights: true });
+      policyHealth = await verifyLuaPolicy(before.observation?.combat_rl?.lua, {
+        shard: before.observation?.world?.shard,
+        requirePinnedWeights: true,
+      });
       neuralHz = policyHealth.policy_hz ?? 15;
     }
     const rlTimeoutSeconds = rlScenarioTimeoutSeconds(scenario);

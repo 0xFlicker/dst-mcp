@@ -60,7 +60,8 @@ test('build-workshop emits a zero-HTTP standalone bundle with transparency heade
   assert.equal(/QueryServer|127\.0\.0\.1|8766|8767|8768|8769/.test(modmain), false, 'Workshop modmain must contain zero HTTP/port references');
 
   for (const wfile of [
-    'scripts/dst_mcp/combat_lua_weights.lua',
+    'scripts/dst_mcp/combat_surface_weights.lua',
+    'scripts/dst_mcp/combat_caves_weights.lua',
     'scripts/dst_mcp/ag_lua_weights.lua',
     'scripts/dst_mcp/map_unet_surface.lua',
     'scripts/dst_mcp/map_unet_caves.lua',
@@ -91,7 +92,7 @@ test('modinfo.lua validates in both DST modindex sandbox (EN & ZH) and empty env
       local empty = {}
       assert(load(MODINFO_SRC, "@modinfo-empty", "t", empty))()
       assert(empty.name == "Constant Mind — Neural Map & Combat")
-      assert(empty.version == "0.24.2")
+      assert(empty.version == "0.25.0")
       assert(empty.api_version == 10)
       assert(empty.dst_compatible == true)
       assert(empty.dont_starve_compatible == false)
@@ -639,6 +640,7 @@ setmetatable(G, {
     __index = function(_, k)
         if k == "DST_MCP_Control" or k == "DST_MCP_BossRouter" or k == "DST_MCP_UiMapOracle"
             or k == "DST_MCP_UiCombatHud" or k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights"
+            or k == "DST_MCP_CombatSurfaceWeights" or k == "DST_MCP_CombatCavesWeights"
             or k == "DST_MCP_AgLua" or k == "DST_MCP_AgLuaWeights"
             or k == "DST_MCP_MapUNetClient" or k == "DST_MCP_MapUNet_surface" or k == "DST_MCP_MapUNet_caves"
             or k == "getfenv" or k == "os" or k == "IsMigrating" or k == "Settings" or k == "RESET_ACTION"
@@ -747,7 +749,8 @@ local mod_sources = {
     ["scripts/dst_mcp/ui_map_oracle.lua"] = WS_UI_MAP,
     ["scripts/dst_mcp/ui_combat_hud.lua"] = WS_UI_HUD,
     ["scripts/dst_mcp/combat_lua_runtime.lua"] = WS_COMBAT_RT,
-    ["scripts/dst_mcp/combat_lua_weights.lua"] = WS_COMBAT_WT,
+    ["scripts/dst_mcp/combat_surface_weights.lua"] = WS_COMBAT_SURF_WT,
+    ["scripts/dst_mcp/combat_caves_weights.lua"] = WS_COMBAT_CAVES_WT,
     ["scripts/dst_mcp/ag_lua_runtime.lua"] = WS_AG_RT,
     ["scripts/dst_mcp/ag_lua_weights.lua"] = WS_AG_WT,
     ["scripts/dst_mcp/map_unet_client.lua"] = WS_MAP_CLIENT,
@@ -1371,13 +1374,29 @@ do
     for k = 1, 4 do
         local gid = r_vg.slot_guids[k]
         vg_sp[gid] = r_vg.slot_species[k]
-        local b = 84 + (k - 1) * 32
+        local b = 85 + (k - 1) * 33
         for a = 0, 9 do if r_vg.obs[b + 17 + a] > 0.5 then vg_anim[gid] = a end end
     end
     assert(vg_sp.vg1 == 40 and vg_anim.vg1 == 1, "#470: Normal Volt Goat walk -> species 40, ANIM_MOVE(1)")
     assert(vg_sp.vg2 == 41 and vg_anim.vg2 == 5, "#470: Charged Volt Goat shock_pst -> species 41, ANIM_HIT_FLINCH(5)")
     assert(vg_sp.vg3 == 41 and vg_anim.vg3 == 4, "#470: Shocked-build Volt Goat taunt_pre -> species 41, ANIM_RECOVERY(4)")
     assert(vg_sp.vg4 == 40 and vg_anim.vg4 == 0, "#470: Normal Volt Goat bleet -> species 40, ANIM_IDLE(0)")
+
+    -- #550 (rev 14): Marotter (species 42), is_insulated (obs[69]), and secs_since_last_attack (obs[b+33])
+    local r_r14 = enc_sim.extract_frame({
+        sim_t = 5.5, lc = "in_game",
+        world = {shard = "surface", phase = "day"},
+        goal = {mode = "clear_hostiles"},
+        p = {x = 0, z = 0, hp = 150, hun = 150, san = 150, is_insulated = true, head = "eyebrellahat", head_pct = 0.9, hands = "orangestaff", hands_pct = 0.8, body = "yellowamulet", body_pct = 0.0, inv = {}},
+        mobs = {
+            {id = "ot1", prefab = "otter", x = 5, z = 0, anim = "bite", can_see = true},
+        },
+        hazards = {}, loot = {},
+    })
+    assert(#r_r14.obs == 965, "#550: rev 14 OBS_DIM must be 965")
+    assert(r_r14.obs[69] > 0.5, "#550: is_insulated must encode at obs[69] = 1.0")
+    assert(r_r14.slot_species[1] == 42, "#550: Marotter (otter) must encode species 42")
+    assert(r_r14.obs[85 + 33] < 1e-4, "#550: attacking Marotter bite must encode secs_since_last_attack = 0.0")
 
     -- #471: live_craft_guard blocks CRAFT_ARMOR & CRAFT_WEAPON when well-geared, allows when low/bare, keeps default sim parity!
     local enc_cg = rt_mod.create_encoder(G, {live_craft_guard = true})
@@ -1424,7 +1443,8 @@ TEST_WORKSHOP_SANDBOX_OK = true
       ['WS_UI_MAP', readFileSync(join(outDir, 'scripts/dst_mcp/ui_map_oracle.lua'), 'utf8')],
       ['WS_UI_HUD', readFileSync(join(outDir, 'scripts/dst_mcp/ui_combat_hud.lua'), 'utf8')],
       ['WS_COMBAT_RT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8')],
-      ['WS_COMBAT_WT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_lua_weights.lua'), 'utf8')],
+      ['WS_COMBAT_SURF_WT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_surface_weights.lua'), 'utf8')],
+      ['WS_COMBAT_CAVES_WT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_caves_weights.lua'), 'utf8')],
       ['WS_AG_RT', readFileSync(join(outDir, 'scripts/dst_mcp/ag_lua_runtime.lua'), 'utf8')],
       ['WS_AG_WT', readFileSync(join(outDir, 'scripts/dst_mcp/ag_lua_weights.lua'), 'utf8')],
       ['WS_MAP_CLIENT', readFileSync(join(outDir, 'scripts/dst_mcp/map_unet_client.lua'), 'utf8')],

@@ -5,7 +5,7 @@
  * Implements Option B (single codebase, build-time MCP exclusion):
  *  - Strips all `-- [[MCP_BRIDGE_BEGIN]]` .. `-- [[MCP_BRIDGE_END]]` blocks from `mod/modmain.lua`
  *    and sets `local MCP_BRIDGE_INCLUDED = false`.
- *  - Prepends clear open-source transparency headers to all 7 pure-Lua neural runtime & weight files.
+ *  - Prepends clear open-source transparency headers to all 8 pure-Lua neural runtime & weight files.
  *  - Copies approved Workshop preview (`512x512`, <1 MB) and optional compiled `modicon.{tex,xml}`.
  *  - Fails fast if ANY forbidden network/MCP/localhost/port/jargon token appears in the output.
  */
@@ -32,7 +32,8 @@ const CORE_SCRIPTS = [
 
 const MODEL_SCRIPTS = [
   { file: 'combat_lua_runtime.lua', role: 'General Combat Neural Runtime (pure Lua 5.1.4)' },
-  { file: 'combat_lua_weights.lua', role: 'General Combat Quantized int8 Numeric Weights' },
+  { file: 'combat_surface_weights.lua', role: 'Surface Combat Quantized int8 Numeric Weights' },
+  { file: 'combat_caves_weights.lua', role: 'Caves Combat Quantized int8 Numeric Weights' },
   { file: 'ag_lua_runtime.lua', role: 'Miniboss Specialist Neural Runtime (pure Lua 5.1.4)' },
   { file: 'ag_lua_weights.lua', role: 'Miniboss Specialist Quantized int8 Numeric Weights' },
   { file: 'map_unet_client.lua', role: 'Map Oracle Coroutine-Sliced Runtime (pure Lua 5.1.4)' },
@@ -41,7 +42,8 @@ const MODEL_SCRIPTS = [
 ];
 
 const WEIGHT_FILES = new Set([
-  'combat_lua_weights.lua',
+  'combat_surface_weights.lua',
+  'combat_caves_weights.lua',
   'ag_lua_weights.lua',
   'map_unet_surface.lua',
   'map_unet_caves.lua',

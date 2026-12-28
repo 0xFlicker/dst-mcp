@@ -23,7 +23,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.24.2"
+local adapter_version = "0.25.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -73,7 +73,8 @@ local combat_rl = {
     last_remaining_wanted_loot = {}, loot_hold_since = nil, loot_hold_first_at = nil,
     loot_hold_loot_n = 0, loot_hold_kills_n = 0, disengaged_activation_id = nil,
     rtt_samples = {}, rtt_head = 0, rtt_count = 0, rtt_last_ms = nil, rtt_max_ms = nil,
-    lua_mod = nil, lua_engine = nil, lua_info = nil, lua_error = nil,
+    lua_mod = nil, lua_engine = nil, lua_info = nil, lua_shard = nil, lua_error = nil,
+    last_lantern_drop_t = -99, last_lantern_pickup_t = -99,
     health_before = nil, damage_taken = 0, last_hp = nil,
     displaced_backpack_id = nil, ground_lantern_id = nil, ground_torch_ids = {},
     last_receipt = nil, receipt_seq = 0, clear_since = nil,
@@ -114,6 +115,7 @@ G.OnNetworkDisconnect = function(...)
     viewer.close("disconnected")
     if rl_policy.stop then pcall(rl_policy.stop, "disconnected") end
     if combat_rl.stop then pcall(combat_rl.stop, "disconnected") end
+    if combat_rl.unload_lua_engine then pcall(combat_rl.unload_lua_engine) end
     if map_unet.disconnect then pcall(map_unet.disconnect) end
     if cm.on_disconnect then pcall(cm.on_disconnect) end
     combat_rl.ambush_armed = false
@@ -179,7 +181,7 @@ local combat_species = {mole = true, butterfly = true, spider = true, spider_war
     hound = true, firehound = true, icehound = true, frog = true, pigman = true, bee = true, killerbee = true, monkey = true,
     crawlinghorror = true, terrorbeak = true, crawlingnightmare = true, nightmarebeak = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
-    lightninggoat = true, minotaur = true}
+    lightninggoat = true, otter = true, minotaur = true}
 -- Full general neural combat roster (minotaur is routed to its dedicated Boss Specialist).
 local combat_rl_species = {
     spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
@@ -191,7 +193,7 @@ local combat_rl_species = {
     monkey = true,
     knight = true, knight_nightmare = true, bishop = true, bishop_nightmare = true, rook = true, rook_nightmare = true,
     crawlinghorror = true, crawlingnightmare = true, terrorbeak = true, nightmarebeak = true, ruinsnightmare = true,
-    bat = true, slurper = true, catcoon = true, lightninggoat = true,
+    bat = true, slurper = true, catcoon = true, lightninggoat = true, otter = true,
 }
 local function is_sanity_shadow(prefab) return prefab == "crawlinghorror" or prefab == "terrorbeak" end
 local weapons = {hammer = 1, pickaxe = 2, goldenpickaxe = 2, axe = 3, goldenaxe = 3, spear = 4, hambat = 5}
@@ -6405,10 +6407,11 @@ do
         -- WINDUP
         "atk_walk_pre", "atk_pre", "were_atk_pre", "atk2_pre", "atk2_loop", "paw_loop",
         -- ATTACK_ACTIVE
-        "warrior_atk", "were_atk", "headslurp", "spit", "throw", "atk",
+        "warrior_atk", "were_atk", "headslurp", "spit", "throw", "bite", "attack", "atk",
         -- RECOVERY
         "were_atk_pst", "halloween_atk_pst", "atk_pst", "atk2_pst", "atk_collide", "atk_skid",
-        "headslurpmiss", "taunt", "taunt_pre", "taunt_pst", "trans", "howl", "burp", "eat", "unhide", "emerge", "enter",
+        "headslurpmiss", "taunt", "taunt_pre", "taunt_pst", "trans", "howl", "burp",
+        "eat_pre", "eat_pst", "eat", "unhide", "emerge", "enter",
         "transform_pig_were", "transform_were_pig", "mating_taunt1", "mating_taunt2", "bellow",
         -- SHELL_HIDE
         "hide_loop", "hit_shield", "hide",
@@ -6423,10 +6426,11 @@ do
         "run_pre", "run_loop", "run_pst", "run2_pst", "walk_pre", "walk_loop", "walk_pst", "walk",
         "were_run_pre", "were_run_loop", "were_run_pst", "were_walk_pre", "were_walk_loop", "were_walk_pst",
         "halloween_run_pre", "halloween_walk_pre", "halloween_walk_loop", "halloween_walk_pst",
-        "jump_pre", "jump", "jump_pst", "fly_loop", "flight_cycle", "roll_pre", "roll_loop", "roll_pst",
+        "jump_pre", "jump_loop", "jump", "jump_pst", "fly_loop", "flight_cycle", "roll_pre", "roll_loop", "roll_pst",
         -- IDLE & OTHER
         "idle_angry", "were_idle_loop", "halloween_idle_loop", "idle_flight_loop", "idle_blink", "hungry", "idle_loop", "idle", "bleet",
         "pollinate", "land", "take_off", "death", "death_2", "action", "peek", "make_molehill", "ruinsrespawn",
+        "pickup", "drop", "eat_none",
     }
     -- Quick-heal vs meat-heal preference tables (blue_cap_cooked is -3 HP and MUST be excluded!).
     local combat_quick_heals = {trailmix = 4, butterflymuffin = 3, blue_cap = 2, butterflywings = 1}
@@ -6508,6 +6512,7 @@ do
         footballhat = true, ruinshat = true, slurtlehat = true, wathgrithrhat = true, beehat = true,
         dreadstonehat = true, voidclothhat = true, lunarplanthat = true, hivehat = true,
         eyemaskhat = true, cookiecutterhat = true, wathgrithr_improvedhat = true, skeletonhat = true,
+        eyebrellahat = true, raincoat = true, yellowamulet = true,
         armorwood = true, armorgrass = true, armormarble = true, armorruins = true, armorsnurtleshell = true,
         armordreadstone = true, armor_voidcloth = true, armor_lunarplant = true,
         armordragonfly = true, armor_bramble = true, armorskeleton = true, armor_sanity = true,
@@ -6517,7 +6522,7 @@ do
         spear_wathgrithr_lightning_charged = true, trident = true, whip = true,
         shieldofterror = true, pocketwatch_weapon = true,
         spear = true, axe = true, goldenaxe = true, pickaxe = true, goldenpickaxe = true,
-        hammer = true, shovel = true, goldenshovel = true, cane = true, panflute = true,
+        hammer = true, shovel = true, goldenshovel = true, cane = true, orangestaff = true, panflute = true,
     }
     -- Build 768999 weapon & armor attribute tables for combat_v2 abstract equipment & verbs.
     local combat_weapon_stats = {
@@ -6545,6 +6550,7 @@ do
         goldenshovel = {dmg = 17.0, hits_max = 100, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         shovel = {dmg = 17.0, hits_max = 25, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0},
         cane = {dmg = 17.0, hits_max = 999, range = 2.0, speed_mult = 1.25, ignites = false, san_drain = 0, is_speed_tool = true},
+        orangestaff = {dmg = 17.0, hits_max = 999, range = 2.0, speed_mult = 1.25, ignites = false, san_drain = 0, is_speed_tool = true},
         torch = {dmg = 17.0, hits_max = 999, range = 2.0, speed_mult = 1.0, ignites = true, san_drain = 0, is_light = true},
         lantern = {dmg = 10.0, hits_max = 999, range = 2.0, speed_mult = 1.0, ignites = false, san_drain = 0, is_light = true},
     }
@@ -6603,7 +6609,7 @@ do
     }
     local combat_neutral_force = {
         beefalo = true, bunnyman = true, butterfly = true, mole = true, frog = true,
-        snurtle = true, slurtle = true, catcoon = true, bee = true, lightninggoat = true,
+        snurtle = true, slurtle = true, catcoon = true, bee = true, lightninggoat = true, otter = true,
     }
     local combat_weapon_restore = {
         pocketwatch_weapon = true, nightsword = true, glasscutter = true, sword_lunarplant = true,
@@ -6611,7 +6617,7 @@ do
         tentaclespike = true, spear_wathgrithr_lightning = true, trident = true, shieldofterror = true,
         batbat = true, spear = true, whip = true, axe = true, goldenaxe = true, moonglassaxe = true,
         multitool_axe_pickaxe = true, pickaxe = true, goldenpickaxe = true,
-        hammer = true, shovel = true, goldenshovel = true, cane = true, lantern = true,
+        hammer = true, shovel = true, goldenshovel = true, cane = true, orangestaff = true, lantern = true,
     }
 
     local function combat_weapon_eval(prefab, pct)
@@ -7244,13 +7250,21 @@ do
         local body_prefab = (body and body.prefab) or (body_ent and body_ent.prefab) or nil
         local head_slurper = (head_prefab == "slurper" or head_prefab == "bat_boss" or head_prefab == "bat_boss_shadow")
         local wearing_backpack = (body_prefab == "backpack" or body_prefab == "piggyback" or body_prefab == "krampus_sack" or body_prefab == "icepack" or body_prefab == "seedpouch" or body_prefab == "spicepack")
-        -- Emit exact 0.0 armor durability when head holds a slurper (or empty) or body wears a backpack (or empty),
-        -- matching Rust obs.rs & verb_mask[V_EQUIP_ARMORWOOD] parity!
-        local head_pct = (head_slurper or not head_prefab) and 0
+        -- Abstract equipped hands & armor attributes + move_speed_mult + rev 13/14 insulation/magiluminescence (Build 768999).
+        local eqs = {}
+        eqs.head_insulated = (not head_slurper) and (head_prefab == "eyebrellahat")
+        eqs.body_insulated = (not wearing_backpack) and (body_prefab == "raincoat")
+        eqs.wearing_yellowamulet = (not wearing_backpack) and (not eqs.body_insulated) and (body_prefab == "yellowamulet")
+        eqs.is_insulated = (inv and inv.IsInsulated and inv:IsInsulated() == true)
+            or (player.HasTag and player:HasTag("electricdamageimmune") == true)
+            or eqs.head_insulated or eqs.body_insulated
+        -- Emit exact 0.0 armor durability when head holds a slurper/eyebrella (or empty) or body wears backpack/yellowamulet/raincoat (or empty),
+        -- matching Rust obs.rs & verb_mask parity and preventing fuel decay from falsely triggering hit_this_frame!
+        local head_pct = (head_slurper or eqs.head_insulated or not head_prefab) and 0
             or (head and head.percent)
             or (head_ent and combat_item_pct(head_ent))
             or 0
-        local body_pct = (wearing_backpack or not body_prefab) and 0
+        local body_pct = (wearing_backpack or eqs.wearing_yellowamulet or eqs.body_insulated or not body_prefab) and 0
             or (body and body.percent)
             or (body_ent and combat_item_pct(body_ent))
             or 0
@@ -7262,8 +7276,6 @@ do
         combat_rl.last_body_pct, combat_rl.last_body_prefab = body_pct, body_prefab
         if hit_this_frame then combat_rl.hits_taken = (combat_rl.hits_taken or 0) + 1 end
 
-        -- Abstract equipped hands & armor attributes + move_speed_mult (Build 768999).
-        local eqs = {}
         local h_dmg, h_hits, h_st = combat_weapon_eval(hands_prefab, hands_pct)
         eqs.eq_dmg = h_dmg
         eqs.eq_uses_pct = hands_prefab and (hands_pct or 1.0) or 1.0
@@ -7276,13 +7288,14 @@ do
         elseif h_st and h_st.is_speed_tool then eqs.hands_role = 3
         elseif h_st then eqs.hands_role = 1
         else eqs.hands_role = 0 end
-        local h_arm = (not head_slurper and head_prefab) and combat_armor_stats[head_prefab] or nil
-        local b_arm = (not wearing_backpack and body_prefab) and combat_armor_stats[body_prefab] or nil
+        local h_arm = (not head_slurper and not eqs.head_insulated and head_prefab) and combat_armor_stats[head_prefab] or nil
+        local b_arm = (not wearing_backpack and not eqs.wearing_yellowamulet and not eqs.body_insulated and body_prefab) and combat_armor_stats[body_prefab] or nil
         eqs.head_absorb = (h_arm and head_pct > 0) and h_arm.absorb or 0.0
         eqs.body_absorb = (b_arm and body_pct > 0) and b_arm.absorb or 0.0
         local spd = 1.0
         if h_st and h_st.speed_mult then spd = spd * h_st.speed_mult end
-        if b_arm and b_arm.speed_mult then spd = spd * b_arm.speed_mult end
+        if eqs.wearing_yellowamulet then spd = spd * 1.20
+        elseif b_arm and b_arm.speed_mult then spd = spd * b_arm.speed_mult end
         if body_prefab == "piggyback" then spd = spd * 0.90 end
         -- Build 768999 locomotor.lua:624-651 & player.rs:1516-1522: web overrides road (0.60, not 1.30 * 0.60).
         if is_on_web then spd = spd * 0.60
@@ -7933,6 +7946,10 @@ do
             carrying_meat = iv.carrying_meat,
             head_slurper = head_slurper, slurper_head = head_slurper,
             wearing_backpack = wearing_backpack,
+            is_insulated = eqs.is_insulated,
+            head_insulated = eqs.head_insulated,
+            body_insulated = eqs.body_insulated,
+            wearing_yellowamulet = eqs.wearing_yellowamulet,
             anim = panim, frame = pframe,
             hands = hands_prefab, hands_pct = r2(hands_pct), hands_role = eqs.hands_role,
             eq_dmg = r2(eqs.eq_dmg), eq_uses_pct = r2(eqs.eq_uses_pct), eq_hits_rem = eqs.eq_hits_rem,
@@ -8139,8 +8156,38 @@ do
         return nil
     end
 
+    local function crl_current_shard()
+        local w = G.TheWorld
+        if w and w.HasTag and w:HasTag("cave") then return "caves" end
+        return "surface"
+    end
+
+    local function crl_clear_weight_global()
+        pcall(function() DST_MCP_CombatLuaWeights = nil end)
+        if G.rawset then pcall(G.rawset, G, "DST_MCP_CombatLuaWeights", nil) end
+    end
+
+    local function crl_unload_lua_engine()
+        combat_rl.lua_engine = nil
+        combat_rl.lua_info = nil
+        combat_rl.lua_shard = nil
+        combat_rl.lua_error = nil
+        crl_clear_weight_global()
+        if G.package and type(G.package.loaded) == "table" then
+            G.package.loaded["dst_mcp/combat_surface_weights"] = nil
+            G.package.loaded["dst_mcp/combat_caves_weights"] = nil
+        end
+    end
+    combat_rl.unload_lua_engine = crl_unload_lua_engine
+
     local function crl_ensure_lua_engine()
-        if combat_rl.lua_engine then return combat_rl.lua_engine, nil end
+        local want_shard = crl_current_shard()
+        if combat_rl.lua_engine and combat_rl.lua_shard == want_shard then
+            return combat_rl.lua_engine, nil
+        end
+        if combat_rl.lua_engine and combat_rl.lua_shard ~= want_shard then
+            crl_unload_lua_engine()
+        end
         if not combat_rl.lua_mod then
             local cand = crl_lookup_global("DST_MCP_CombatLua", function() return DST_MCP_CombatLua end)
             if type(cand) ~= "table" or type(cand.create_engine) ~= "function" then cand = nil end
@@ -8167,16 +8214,23 @@ do
                 end
             end
             if not cand then
+                combat_rl.lua_shard = want_shard
                 combat_rl.lua_error = "combat_lua_runtime.lua unavailable" .. (last_err and (": " .. last_err) or "")
                 return nil, combat_rl.lua_error
             end
             combat_rl.lua_mod = cand
         end
-        local spec = crl_lookup_global("DST_MCP_CombatLuaWeights", function() return DST_MCP_CombatLuaWeights end)
+        local file_base = (want_shard == "caves") and "combat_caves_weights" or "combat_surface_weights"
+        local shard_global = (want_shard == "caves") and "DST_MCP_CombatCavesWeights" or "DST_MCP_CombatSurfaceWeights"
+        local spec = crl_lookup_global(shard_global, function()
+            if want_shard == "caves" then return DST_MCP_CombatCavesWeights end
+            return DST_MCP_CombatSurfaceWeights
+        end)
         if type(spec) ~= "table" or type(spec.obs_schema_version) ~= "string" then spec = nil end
         local w_err = nil
         if not spec and modimport then
-            local ok_wm, res_wm = pcall(modimport, "scripts/dst_mcp/combat_lua_weights.lua")
+            crl_clear_weight_global()
+            local ok_wm, res_wm = pcall(modimport, "scripts/dst_mcp/" .. file_base .. ".lua")
             if ok_wm then
                 if type(res_wm) == "table" and type(res_wm.obs_schema_version) == "string" then
                     spec = res_wm
@@ -8187,27 +8241,41 @@ do
             else
                 w_err = tostring(res_wm)
             end
+            crl_clear_weight_global()
         end
         if not spec and G.require then
-            local ok_w, res_w = pcall(G.require, "dst_mcp/combat_lua_weights")
-            if ok_w and type(res_w) == "table" and type(res_w.obs_schema_version) == "string" then
-                spec = res_w
-            elseif not ok_w and not w_err then
+            crl_clear_weight_global()
+            local ok_w, res_w = pcall(G.require, "dst_mcp/" .. file_base)
+            if ok_w then
+                if type(res_w) == "table" and type(res_w.obs_schema_version) == "string" then
+                    spec = res_w
+                else
+                    local g_w = crl_lookup_global("DST_MCP_CombatLuaWeights", function() return DST_MCP_CombatLuaWeights end)
+                    if type(g_w) == "table" and type(g_w.obs_schema_version) == "string" then spec = g_w end
+                end
+            elseif not w_err then
                 w_err = tostring(res_w)
+            end
+            crl_clear_weight_global()
+            if G.package and type(G.package.loaded) == "table" then
+                G.package.loaded["dst_mcp/" .. file_base] = nil
             end
         end
         if not spec then
-            combat_rl.lua_error = "combat_lua_weights.lua not installed; export a CombatLuaStudent checkpoint to mod/scripts/dst_mcp/combat_lua_weights.lua"
+            combat_rl.lua_shard = want_shard
+            combat_rl.lua_error = file_base .. ".lua not installed; export a CombatLuaStudent checkpoint to mod/scripts/dst_mcp/" .. file_base .. ".lua"
                 .. (w_err and (" (" .. w_err .. ")") or "")
             return nil, combat_rl.lua_error
         end
         local ok_e, eng = pcall(combat_rl.lua_mod.create_engine, spec, G, {live_glowberry_guard = true, live_craft_guard = true})
         if not ok_e or type(eng) ~= "table" or type(eng.step_frame) ~= "function" then
+            combat_rl.lua_shard = want_shard
             combat_rl.lua_error = "combat_lua engine load failed: " .. tostring(eng)
             return nil, combat_rl.lua_error
         end
         combat_rl.lua_engine = eng
         combat_rl.lua_info = eng.info
+        combat_rl.lua_shard = want_shard
         combat_rl.lua_error = nil
         return eng, nil
     end
@@ -8217,6 +8285,7 @@ do
         if combat_rl.lua_engine and type(inf) == "table" then
             return {
                 ready = true,
+                shard = combat_rl.lua_shard,
                 arch_variant = inf.arch_variant,
                 actor_params = inf.actor_params,
                 weights_sha256 = inf.weights_sha256,
@@ -8227,7 +8296,7 @@ do
                 engine_fingerprint = inf.engine_fingerprint,
             }
         end
-        return {ready = false, error = combat_rl.lua_error}
+        return {ready = false, shard = combat_rl.lua_shard or crl_current_shard(), error = combat_rl.lua_error}
     end
 
     local function crl_build_receipt(outcome, reason)
@@ -8898,32 +8967,39 @@ do
                     G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
                 end
             elseif verb == 3 and (not head or (head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow")) and crl_verb_ready(3, 0.25) then
-                -- P0-3 EQUIP_BEST_HEAD_ARMOR: empty slot, absorb > cur + 0.01, or (absorb >= cur - 0.01 && cur < 0.25 && best > cur + 0.15).
+                -- P0-3 + rev 13/14 EQUIP_BEST_HEAD_ARMOR: protect eyebrellahat while live body armor is equipped!
                 local it, best_abs, best_pct = combat_find_best_armor(player, "head")
                 if it and G.ACTIONS.EQUIP then
-                    local cur_as = head and combat_armor_stats[head.prefab] or nil
-                    local cur_abs = cur_as and cur_as.absorb or 0
-                    local cur_pct = (cur_as and head) and combat_item_pct(head) or 0
-                    local should_swap = (not cur_as) or cur_pct <= 0.0
-                        or (best_abs > cur_abs + 0.01)
-                        or (best_abs >= cur_abs - 0.01 and cur_pct < 0.25 and best_pct > cur_pct + 0.15)
-                    if should_swap then
-                        G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                    local head_ins = head and head.prefab == "eyebrellahat"
+                    local body_as = (body and not combat_backpack_prefabs[body.prefab] and body.prefab ~= "yellowamulet" and body.prefab ~= "raincoat") and combat_armor_stats[body.prefab] or nil
+                    local body_ok = (body_as ~= nil) and (combat_item_pct(body) > 0.0)
+                    if not (head_ins and body_ok) then
+                        local cur_as = (not head_ins and head) and combat_armor_stats[head.prefab] or nil
+                        local cur_abs = cur_as and cur_as.absorb or 0
+                        local cur_pct = (cur_as and head) and combat_item_pct(head) or 0
+                        local should_swap = (not cur_as) or cur_pct <= 0.0
+                            or (best_abs > cur_abs + 0.01)
+                            or (best_abs >= cur_abs - 0.01 and cur_pct < 0.25 and best_pct > cur_pct + 0.15)
+                        if should_swap then
+                            G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, it)
+                        end
                     end
                 end
             elseif verb == 4 and crl_verb_ready(4, 0.25) then
-                -- P0-3 EQUIP_BEST_BODY_ARMOR: respect preserve_backpack & exact 3-way threshold.
+                -- P0-3 + rev 13/14 EQUIP_BEST_BODY_ARMOR: protect backpack, yellowamulet, and raincoat while live head armor is equipped!
                 local it, best_abs, best_pct = combat_find_best_armor(player, "body")
                 if it and G.ACTIONS.EQUIP then
                     local is_pack = body and combat_backpack_prefabs[body.prefab] == true
-                    local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow") and combat_armor_stats[head.prefab] or nil
+                    local is_special_body = body and (body.prefab == "yellowamulet" or body.prefab == "raincoat")
+                    local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow" and head.prefab ~= "eyebrellahat") and combat_armor_stats[head.prefab] or nil
                     local head_ok = (head_as ~= nil) and (combat_item_pct(head) > 0.0)
                     local blocked_by_pack = (combat_rl.preserve_backpack == true) and is_pack and head_ok
-                    if not blocked_by_pack then
-                        local cur_as = (not is_pack and body) and combat_armor_stats[body.prefab] or nil
+                    local blocked_by_special = is_special_body and head_ok
+                    if not blocked_by_pack and not blocked_by_special then
+                        local cur_as = (not is_pack and not is_special_body and body) and combat_armor_stats[body.prefab] or nil
                         local cur_abs = cur_as and cur_as.absorb or 0
                         local cur_pct = (cur_as and body) and combat_item_pct(body) or 0
-                        local should_swap = is_pack or (not cur_as) or cur_pct <= 0.0
+                        local should_swap = is_pack or is_special_body or (not cur_as) or cur_pct <= 0.0
                             or (best_abs > cur_abs + 0.01)
                             or (best_abs >= cur_abs - 0.01 and cur_pct < 0.25 and best_pct > cur_pct + 0.15)
                         if should_swap then
@@ -9096,32 +9172,41 @@ do
                 end
             end
         elseif verb == 8 and not busy and not active_item and t >= (combat_rl.verb_cd[8] or 0) then
-            -- DROP_LANTERN
-            local it = rl_find_inv_item(player, "lantern", true, true)
-            if it then
-                crl_verb_ready(8, 0.35)
-                crl_commit_non_loco(false)
-                combat_rl.ground_lantern_id = tostring(it.GUID)
-                if combat_rl.restore_hands then
-                    if combat_rl.restore_hands.prefab == "lantern" then combat_rl.restore_hands = nil
-                    else combat_rl.restore_hands.after = math.max(combat_rl.restore_hands.after, t + 0.25) end
+            -- DROP_LANTERN (#558 guard: >=1.0s cooldown after pickup + require >=1 visible mob so Wilson never drops lantern in empty clearings)
+            local mobs_vis = combat_rl.last_frame and type(combat_rl.last_frame.mobs) == "table" and #combat_rl.last_frame.mobs > 0
+            if mobs_vis and t >= ((combat_rl.last_lantern_pickup_t or -99) + 1.0) then
+                local it = rl_find_inv_item(player, "lantern", true, true)
+                if it then
+                    crl_verb_ready(8, 1.0)
+                    combat_rl.last_lantern_drop_t = t
+                    combat_rl.verb_cd[9] = math.max(combat_rl.verb_cd[9] or 0, t + 1.0)
+                    crl_commit_non_loco(false)
+                    combat_rl.ground_lantern_id = tostring(it.GUID)
+                    if combat_rl.restore_hands then
+                        if combat_rl.restore_hands.prefab == "lantern" then combat_rl.restore_hands = nil
+                        else combat_rl.restore_hands.after = math.max(combat_rl.restore_hands.after, t + 0.25) end
+                    end
+                    combat_rl.move_hold_req_id = combat_rl.req_id
+                    G.SendRPCToServer(G.RPC.DropItemFromInvTile, it, false)
                 end
-                combat_rl.move_hold_req_id = combat_rl.req_id
-                G.SendRPCToServer(G.RPC.DropItemFromInvTile, it, false)
             end
         elseif verb == 9 and not busy and t >= (combat_rl.verb_cd[9] or 0) then
-            -- PICKUP_LANTERN
-            local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
-            if gl and G.ACTIONS.PICKUP then
-                local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 9 and combat_rl.pursuing_id == gl.GUID
-                local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
-                crl_verb_ready(9, 0.35)
-                crl_commit_non_loco(same_retry)
-                local ex, _, ez = gl.Transform:GetWorldPosition()
-                G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gl, true, 0, nil, nil, nil, false)
-                combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 9, gl
-                combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
-                combat_rl.move_hold_req_id = combat_rl.req_id
+            -- PICKUP_LANTERN (#558 guard: >=1.0s cooldown after drop to break drop/pickup thrash; still allowed with 0 mobs for post-fight recovery)
+            if t >= ((combat_rl.last_lantern_drop_t or -99) + 1.0) then
+                local gl = rl_find_nearest(px, pz, 3.5, function(e) return e.prefab == "lantern" and can_see(e) end)
+                if gl and G.ACTIONS.PICKUP then
+                    local same_retry = combat_rl.pursuing and combat_rl.pursuing_verb == 9 and combat_rl.pursuing_id == gl.GUID
+                    local prev_dl = same_retry and combat_rl.pursuing_deadline or nil
+                    crl_verb_ready(9, 0.35)
+                    combat_rl.last_lantern_pickup_t = t
+                    combat_rl.verb_cd[8] = math.max(combat_rl.verb_cd[8] or 0, t + 1.0)
+                    crl_commit_non_loco(same_retry)
+                    local ex, _, ez = gl.Transform:GetWorldPosition()
+                    G.SendRPCToServer(G.RPC.LeftClick, G.ACTIONS.PICKUP.code, ex, ez, gl, true, 0, nil, nil, nil, false)
+                    combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, gl.GUID, 9, gl
+                    combat_rl.pursuing_deadline = prev_dl or (t + 2.5)
+                    combat_rl.move_hold_req_id = combat_rl.req_id
+                end
             end
         elseif verb == 10 and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[10] or 0) then
             -- TOSS_TORCH
@@ -9269,8 +9354,9 @@ do
                     -- P0-3 & #471: Field-craftable footballhat > armorwood > armorgrass ONLY (exclude armormarble,
                     -- recheck preserve_backpack, and NEVER craft when already wearing >=35% armor or carrying >=25% spare!).
                     local is_pack = body and combat_backpack_prefabs[body.prefab] == true
-                    local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow") and combat_armor_stats[head.prefab] or nil
-                    local body_as = (not is_pack and body) and combat_armor_stats[body.prefab] or nil
+                    local is_special_body = body and (body.prefab == "yellowamulet" or body.prefab == "raincoat")
+                    local head_as = (head and head.prefab ~= "slurper" and head.prefab ~= "bat_boss" and head.prefab ~= "bat_boss_shadow" and head.prefab ~= "eyebrellahat") and combat_armor_stats[head.prefab] or nil
+                    local body_as = (not is_pack and not is_special_body and body) and combat_armor_stats[body.prefab] or nil
                     local head_pct_now = head_as and combat_item_pct(head) or 0.0
                     local body_pct_now = body_as and combat_item_pct(body) or 0.0
                     local has_usable_spare = false
@@ -9284,7 +9370,8 @@ do
                     if ov_a and ov_a.GetItems then for _, it in pairs(ov_a:GetItems() or {}) do chk_arm_spare(it) end end
                     local already_armored = (head_pct_now >= 0.35) or (body_pct_now >= 0.35) or has_usable_spare
                     local head_ok = (head_as ~= nil) and (head_pct_now > 0.0)
-                    local can_body_craft = (not combat_rl.preserve_backpack) or (not is_pack) or (not head_ok)
+                    local can_body_craft = ((not combat_rl.preserve_backpack) or (not is_pack) or (not head_ok))
+                        and (not (is_special_body and head_ok))
                     if not already_armored then
                         if combat_can_craft_recipe(builder, "footballhat", counts, 1, "pigskin", 1) then
                             if (counts.rope or 0) >= 1 and G.AllRecipes.footballhat then rec_to_make, rec_name = G.AllRecipes.footballhat, "footballhat"
@@ -9596,6 +9683,8 @@ do
         combat_rl.restore_hands = nil
         combat_rl.action_hold_until = 0
         combat_rl.active_clear_cd = 0
+        combat_rl.last_lantern_drop_t = -99
+        combat_rl.last_lantern_pickup_t = -99
         combat_rl.verb_cd = {}
         combat_rl.rpcs = {}
         combat_rl.tracked_mobs = {}
@@ -9679,7 +9768,7 @@ do
     -- and an attacking mob targets Wilson while MCP is idle or briefly disconnected.
     function combat_rl.check_ambush()
         if not crl_is_neural_backend(combat_rl.backend) or not combat_rl.ambush_armed or combat_rl.active then return false end
-        if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil then return false end
+        if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil and combat_rl.lua_shard == crl_current_shard() then return false end
         if rl_policy.active or (combat and combat.encounter) or lifecycle() ~= "in_game" then return false end
         if combat_rl.revoked_activation_id ~= nil then return false end
         local player = G.ThePlayer
@@ -9938,7 +10027,7 @@ do
                 combat_rl.revoked_activation_id = nil
                 combat_rl.revoked_reason = nil
                 if cfg.ambush_armed ~= nil then
-                    if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil then
+                    if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil and combat_rl.lua_shard == crl_current_shard() then
                         combat_rl.ambush_armed = false
                     else
                         combat_rl.ambush_armed = (cfg.ambush_armed == true)
@@ -9956,7 +10045,7 @@ do
             return
         end
         if cfg.ambush_armed ~= nil then
-            if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil then
+            if combat_rl.backend == "lua" and combat_rl.lua_error ~= nil and combat_rl.lua_shard == crl_current_shard() then
                 combat_rl.ambush_armed = false
             else
                 combat_rl.ambush_armed = (cfg.ambush_armed == true)

@@ -23,8 +23,8 @@ import {
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
 const project = fileURLToPath(new URL('../', import.meta.url));
 
-test('rev 12 interactive scenarios validate and compile in server-operations.mjs', () => {
-  for (const name of ['werepig', 'tallbird_night', 'lightninggoat', 'lightninggoat_night', 'lightninggoat_charged_night']) {
+test('rev 12/14 interactive scenarios validate and compile in server-operations.mjs', () => {
+  for (const name of ['werepig', 'tallbird_night', 'lightninggoat', 'lightninggoat_night', 'lightninggoat_charged_night', 'marotter', 'killerbee_swarm']) {
     assert.ok(Object.hasOwn(scenarios, name), `missing scenario ${name}`);
     const req = {
       id: `op-${name}`, op: 'trial_spawn', run_id: 'rl-ab-02', round_id: `rd-${name}`,
@@ -71,6 +71,14 @@ test('trial_interactive_reset and trial_spawn execute rev 12 fixtures cleanly in
   const frankHambatSrc = operationLua({
     id: 'sp-fr-ham', op: 'trial_spawn', run_id: 'rl-ab-02', round_id: 'rd-fr-ham',
     scenario: 'frankenpig_house', distance: 12, bearing: 0, weapon: 'hambat', armor: 'armorwood',
+  }, { trial: true });
+  const marotterSrc = operationLua({
+    id: 'sp-otter', op: 'trial_spawn', run_id: 'rl-ab-02', round_id: 'rd-otter',
+    scenario: 'marotter', distance: 12, bearing: 0, weapon: 'axe', armor: 'armorwood',
+  }, { trial: true });
+  const killerbeeSrc = operationLua({
+    id: 'sp-kbees', op: 'trial_spawn', run_id: 'rl-ab-02', round_id: 'rd-kbees',
+    scenario: 'killerbee_swarm', distance: 12, bearing: 0, weapon: 'axe', armor: 'armorwood',
   }, { trial: true });
 
   const harness = `
@@ -133,7 +141,7 @@ local function make_mob(prefab)
     },
     components = {
       health = {IsDead = function() return false end},
-      combat = {SetTarget = function() end},
+      combat = {SetTarget = function(_, t) m.target = t end},
       childspawner = {StopSpawning = function() end, TakeOwnership = function() end, SetMaxChildren = function() end},
       spawner = {
         occupied = false,
@@ -157,7 +165,7 @@ function IsSpecialEventActive() return false end
 
 function SpawnPrefab(prefab)
   spawned_log[#spawned_log + 1] = prefab
-  if prefab == "lightninggoat" or prefab == "tallbird" or prefab == "tallbirdnest" or prefab == "pigman" or prefab == "pighouse" then
+  if prefab == "lightninggoat" or prefab == "tallbird" or prefab == "tallbirdnest" or prefab == "pigman" or prefab == "pighouse" or prefab == "otter" or prefab == "killerbee" then
     return make_mob(prefab)
   end
   return make_item(prefab)
@@ -309,6 +317,34 @@ assert(equipped.hands and equipped.hands.prefab == "hammer", "legacy frankenpig_
 local leg_counts = {}
 for _, it in pairs(itemslots) do leg_counts[it.prefab] = (leg_counts[it.prefab] or 0) + 1 end
 assert(leg_counts.spear == 1, "legacy frankenpig_house without weapon must preserve default spear")
+
+-- 7. rev 14: marotter spawns otter + gives 2x meat in Wilson's inventory, and reset sweeps otter cleanly!
+CURRENT_Q = {id = "rst-6", op = "trial_interactive_reset", run_id = "rl-ab-02", x = 120, z = 85, weapon = "axe", armor = "armorwood"}
+run_op(RESET_SRC:gsub("rst%-live", "rst-6"))
+world_ents = {}
+CURRENT_Q = {id = "sp-otter", op = "trial_spawn", run_id = "rl-ab-02", round_id = "rd-otter",
+  scenario = "marotter", distance = 12, bearing = 0, weapon = "axe", armor = "armorwood", prefabs = {"otter"}}
+run_op(MAROTTER_SRC)
+assert(world_ents[1] and world_ents[1].prefab == "otter", "marotter must spawn otter")
+local meat_stack = 0
+for _, it in pairs(itemslots) do
+  if it.prefab == "meat" then meat_stack = meat_stack + (it.components.stackable.n or 1) end
+end
+assert(meat_stack == 2, "marotter must supply 2x meat in Wilson's inventory, got " .. tostring(meat_stack))
+
+-- 8. rev 14: reset sweeps otter, then killerbee_swarm spawns 3x pre-aggroed killerbee!
+local prev_otter = world_ents[1]
+CURRENT_Q = {id = "rst-7", op = "trial_interactive_reset", run_id = "rl-ab-02", x = 120, z = 85, weapon = "axe", armor = "armorwood"}
+run_op(RESET_SRC:gsub("rst%-live", "rst-7"))
+assert(prev_otter.valid == false, "trial_interactive_reset must sweep leftover otter")
+world_ents = {}
+CURRENT_Q = {id = "sp-kbees", op = "trial_spawn", run_id = "rl-ab-02", round_id = "rd-kbees",
+  scenario = "killerbee_swarm", distance = 12, bearing = 0, weapon = "axe", armor = "armorwood", prefabs = {"killerbee", "killerbee", "killerbee"}}
+run_op(KILLERBEE_SRC)
+assert(#world_ents == 3, "killerbee_swarm must spawn 3 killerbees")
+for i = 1, 3 do
+  assert(world_ents[i].prefab == "killerbee" and world_ents[i].target == player, "killerbee #" .. i .. " must be pre-aggroed onto Wilson")
+end
 `;
 
   const state = lauxlib.luaL_newstate();
@@ -317,6 +353,7 @@ assert(leg_counts.spear == 1, "legacy frankenpig_house without weapon must prese
     for (const [k, v] of [
       ['RESET_SRC', resetSrc], ['GOAT_SRC', goatSrc], ['TBN_SRC', tbNightSrc],
       ['WERE_SRC', wereSrc], ['FRANK_LEGACY_SRC', frankLegacySrc], ['FRANK_HAMBAT_SRC', frankHambatSrc],
+      ['MAROTTER_SRC', marotterSrc], ['KILLERBEE_SRC', killerbeeSrc],
     ]) {
       lua.lua_pushstring(state, to_luastring(v));
       lua.lua_setglobal(state, to_luastring(k));

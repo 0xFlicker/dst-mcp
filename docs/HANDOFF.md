@@ -1,5 +1,55 @@
 # Fresh-context handoff: DST MCP
 
+## Adapter `0.25.0` (`rev 14` Dual-Shard Combat Cutover): Dedicated Pure-Lua 5.1.4 Surface (`56`-Scen) & Caves (`43`-Scen) Brains + Marotter (`otter=42`) + `orangestaff`/`yellowamulet` + `#558` Lantern Guard (December 28, 2026)
+
+**Promoted `SIM_SEMANTICS_REV = 14` (`OBS_DIM = 965`, `NUM_SPECIES = 43`) dual-shard general combat into Adapter `0.25.0`, replacing the single `combat_lua_weights.lua` with dedicated `combat_surface_weights.lua` (`combat_surface_r6`, One-Shot Locked `test.bin` `ALL56 = 72.08%` / `CORE53 = 77.31%` across `n=1,060`) and `combat_caves_weights.lua` (`combat_caves_r6`, One-Shot Locked `test.bin` `ALL42 = 85.53%` across `n=864`) pure-Lua 5.1.4 `int8 RK` brains (`100/100` exact argmax parity + `0.000000 KB/step` GC inside live DST Build `768999` Lua 5.1.4 VM with real Klei `strict.lua`). Added Marotter (`otter = 42`), `secs_since_last_attack` (`mob_tokens[k][32]`), `is_insulated` (`self_state[68]` for `eyebrellahat`/`raincoat`), Lazy Explorer (`orangestaff` passive speed equip only, never telepoof), Magiluminescence (`yellowamulet`), `#558` lantern anti-flicker/no-mobs drop guard, interactive `marotter` & `killerbee_swarm` trial fixtures, and rebuilt the standalone zero-HTTP `Constant Mind` Workshop bundle (`18` files, `1,829.4 KB` zipped). Installed into Steam `mods/dst_mcp`; live Windows Steam verification of Adapter `0.25.0` (including live Marotter, Surface/Caves dual-shard cutover, and AG `rev 14` Ruins/AG runs, Lag Compensation OFF) is pending.**
+
+### Exact Verified State (`main`, local-only ahead of `origin/main` — NOT Pushed)
+
+- **Key Commits (`167396b..HEAD`):**
+  - `58f2651` / `88d664f` / `71c0f6f` / `ccd3b2e`: **`rev 14` Dual-Shard Simulator, Trainer & Lua Parity Suite** — Rust `sim/dst-combat-sim` (`OBS_DIM = 965`, `NUM_SPECIES = 43` adding Marotter `otter = 42`, `SHARD_SURFACE` 56 / `SHARD_CAVES` 43, `is_insulated` at `self_state[68]`, `secs_since_last_attack` at `mob_tokens[k][32]`, `orangestaff`, `yellowamulet`, `OBS_SCHEMA_HASH = 0xa80246017155474f`, `ENGINE_FINGERPRINT = 0x9ae4917ec3eddedf`), Python `sim/combat_train` dual-shard + human demo anchor pipeline + `houndfire` shaping fix, and `test_lua_student.py` (`11/11 PASS / 0 SKIP`).
+  - **Adapter `0.25.0` Promotion (this commit, above `ccd3b2e`):**
+    - Upgraded `mod/scripts/dst_mcp/combat_lua_runtime.lua` to `rev 14` (`OBS_DIM = 965`, `NUM_SPECIES = 43`, exact `0xa80246017155474f` / `0x9ae4917ec3eddedf` locks, rising-edge `secs_since_last_attack` tracker, `is_insulated` + `eyebrellahat`/`raincoat` slot protection, `orangestaff`/`yellowamulet`, Marotter animations).
+    - Upgraded `mod/modmain.lua` & `mod/modinfo.lua` to `0.25.0` (`0` new top-level locals: `154` dev / `149` Workshop, `21` stripped MCP blocks): shard-aware weight loader (`combat_caves_weights.lua` on `TheWorld:HasTag("cave")` else `combat_surface_weights.lua`) with clean global & `package.loaded` clearing + eager unload on shard switch and `OnNetworkDisconnect`, Marotter species/anims/neutral-force, `orangestaff` passive speed-equip only (never casts telepoof), `yellowamulet`/`eyebrellahat`/`raincoat` armor-slot protection, and `#558` Lantern Guard (`>= 1.0s` `DROP_LANTERN`/`PICKUP_LANTERN` cooldown + block `DROP_LANTERN` when `0` mobs are visible while preserving post-fight `PICKUP_LANTERN`).
+    - Installed `mod/scripts/dst_mcp/combat_surface_weights.lua` and `mod/scripts/dst_mcp/combat_caves_weights.lua`, and permanently deleted obsolete single-brain `mod/scripts/dst_mcp/combat_lua_weights.lua` (both repo and Steam `mods/dst_mcp`).
+    - Updated `scripts/{build-workshop,install-mod,combat-trial,interactive-trial,server-operations}.mjs` for dual-shard packaging, SHA-256 verification, and added `marotter` (`+2× meat`) + `killerbee_swarm` (`3×` pre-aggroed) interactive trial fixtures.
+- **Installed Adapter `0.25.0` SHA-256 Locks (Repo == Installed Steam `mods/dst_mcp`, `combat_lua_weights.lua` Absent, Lag Compensation OFF):**
+  - `mod/modmain.lua`: `57a593848da884ba88db619d93583705e6af36c0fdb05dc4782b8ae6660befba`
+  - `mod/modinfo.lua`: `276bcde052db1ea65ec0c2da75cf385eda6f9a298f96c1cb172bf243d1bbc2e1`
+  - `mod/scripts/dst_mcp/control.lua`: `42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425`
+  - `mod/scripts/dst_mcp/combat_lua_runtime.lua`: `167477789cad6c5e6c667c1f1cfd0652be49c73d41c26d5952c084f4a372074c`
+  - `mod/scripts/dst_mcp/combat_surface_weights.lua`: `1da5b5b4839045b554d23aa89d990c6973ae13d44f573f479d8a03766b71deef` (`weights_sha256 = 4507a1c1fcc39625c9545ddba0cf9505217b15f47de059dabef8c58f33247e04`, `271,311` params)
+  - `mod/scripts/dst_mcp/combat_caves_weights.lua`: `aa4177347595e9f4c886f373b0281d310a1dd04abeac2a23d90cbbc239e8e726` (`weights_sha256 = 222373e7129a8a422a137ad8f4137887e2236230ceba22615aec0d73d1ee4d3d`, `271,311` params)
+  - `mod/scripts/dst_mcp/ag_lua_runtime.lua`: `a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c`
+  - `mod/scripts/dst_mcp/ag_lua_weights.lua`: `315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6` (`weights_sha256 = 825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a`)
+  - `mod/scripts/dst_mcp/map_unet_client.lua`: `ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b`
+- **Standalone Steam Workshop Bundle (`node scripts/build-workshop.mjs`, `.local/workshop/constant_mind/`):**
+  - **PASS:** `18` files, `3,256.4 KB` raw / **`1,829.4 KB` zipped**, `21` MCP blocks stripped, `hasCompiledIcon = true` (KTEX `modicon.tex`), `0 QueryServer / 0 127.0.0.1 / 0 MCP ports / 0 Hz/AG jargon`.
+- **Automated Verification:**
+  - Node + installed-game Lua (`npm test`): **719 PASS / 0 FAIL / 2 SKIP** (expected Darwin symlink skips).
+  - Python `sim/combat_train/test_lua_student.py` (`ccd3b2e`): **11/11 PASS / 0 SKIP**.
+  - Live DST Build `768999` Lua 5.1.4 VM (`modimport` + real Klei `strict.lua`): **`100/100` move + `100/100` verb exact argmax parity** on BOTH shards (`surface`: `max_m=2.65e-6`, `max_v=3.58e-6`, `load=494.2 ms`, `GC=0.000000 KB/step`, `N=3/5/12/19` med `3.96/4.77/8.29/12.07 ms`; `caves`: `max_m=2.03e-6`, `max_v=4.58e-6`, `load=513.7 ms`, `GC=0.000000 KB/step`, `N=3/5/12/19` med `3.92/4.74/8.06/11.84 ms`; combined dual-shard + runtime zip `617.0 KB`; `nups: policy.step=7, encoder.extract_frame=16, step_frame=12`).
+
+### `rev 14` Dual-Shard Combat (`combat_surface_r6` + `combat_caves_r6`, Adapter `0.25.0`) — One-Shot Locked `test.bin` Proof
+
+*All win rates below are `rev 14` simulator One-Shot Locked `test.bin` evaluations (`15 Hz @ 100±25 ms`, `fake_int8=True`, `det=True`, `takeover=0.00%`, `obs=0xa80246017155474f`, `fp=0x9ae4917ec3eddedf`); **live Windows Steam verification of Adapter `0.25.0` (incl. live Marotter trial) is pending**.*
+
+- **`combat_surface_r6` (`champion_v2.pt` = `v3_it35`, `n=1,060`, `sr=16`):**
+  - **Overall:** **`ALL56 = 72.08% (5.32h, D=17.1%, TO=10.8%)` / `CORE53 (n=974) = 77.31% (4.99h)`** (`+0.87 pp` ALL56 / `+0.92 pp` CORE53 vs Val — positive generalization), `Standoff = 32/32`, `buried_bias = []`, `DROP_LANTERN = 11 / PICKUP_LANTERN = 8` across `1,060` eps.
+  - **Tiers:** `singles (400) = 94.25% (2.31h)`, `groups (198) = 79.80% (5.42h)`, `waves (128) = 89.84% (7.02h)`, `ruins (22) = 90.91%`, `escape (156) = 46.79%`, `herds (156) = 13.46%`.
+  - **Watchlist:** `s1_firehound = 100.0% (0.12h, 0 burns)`, `s1_marotter = 100.0% (1.12h)`, `s2_marotter_coast_pair = 77.8% (5.11h)`, `s2_killerbee_swarm = 100.0% (4.67h)`, `s2_lightninggoat_charged_night_insulated = 100.0% (3.00h)`, `s2_lightninggoat_charged_uninsulated_evade = 71.8%`, `s1_werepig = 100.0%`, `s1_frankenpig = 100.0%`, `s1_lightninggoat = 100.0%`, `s3_hound_wave_4 = 100.0%`, `s3_long_gauntlet = 62.5%`, `s2_low_armor_craft = 100.0%`, `s2_cane_kite = 100.0%`, `s1_tallbird = 93.8%`, `s2_tallbird_night = 77.8%`, `s2_clockwork_pair = 88.9%`.
+- **`combat_caves_r6` (`caves_v1/best.pt`, `n=864`, `sr=16`):**
+  - **Overall:** **`ALL42 = 85.53% (739/864, 4.78h, D=9.6%, TO=4.9%, val_gap=-0.83 pp)`**, `Standoff = 32/32`, `buried_bias = []`.
+  - **Tiers:** `singles (336) = 95.83% (2.24h, 0.6% D)`, `groups (126) = 99.21% (4.03h, 0.0% D)`, `herds (52) = 84.62%`, `waves (96) = 46.88% (+5.2 pp vs Val)`, `ruins (176) = 84.09%`, `escape (78) = 70.51% (0.0% D)`.
+  - **Watchlist:** `s1_worm = 100.0% (0.31h)`, `s1_bunnyman_beardlord = 93.8%`, `s1_snurtle = 93.8% (0.00h)`, `s1_rook_nightmare = 81.3%`, `s2_cave_spider_trio = 100.0%`, `s2_gear_recovery_frog_slurper = 100.0%`, `s2_cane_kite = 100.0%`, `s3_depthworm_wave_2 = 37.5%`.
+
+### Next Steps
+
+1. **Live Windows Steam Verification of Adapter `0.25.0` (Lag Compensation OFF):** Run live trials on Steam Build `768999` covering dual-shard Surface/Caves weight switching, live Marotter (`--scenario marotter`), `killerbee_swarm`, `lightninggoat_charged_night`, `#558` lantern guard, and AG `rev 14` Dense `HardGRU-256` Ruins/AG encounters.
+2. **Post-v1 Roadmap:** Character-Agnostic + Skill-Tree-aware Universal Base (generalizing beyond Wilson's baseline stats/skills across DST survivors).
+
+---
+
 ## Adapter `0.24.2` (`167396b`): AG `rev 14` Dense `HardGRU-256` + Adapter `0.24.1` (`r5_v4b` 42-Species Combat & `Constant Mind` Workshop Bundle) + `20/20` Human Demo Dataset (December 27, 2026)
 
 **Promoted two pure-Lua 5.1.4 `int8 RK` neural upgrades — General Combat `r5_v4b` (`rev 12`, 42 species incl. Volt Goats + `live_craft_guard` + `live_glowberry_guard`, Adapter `0.24.1`) and Ancient Guardian Specialist `rev 14` Dense `HardGRU-256` (`70.0%` Win / `75.0%` Kill / `71.0%` Lag Comp OFF on One-Shot Locked Test `n=200`, `+30 pp` over legacy `r48`, Adapter `0.24.2`) — compiled the standalone zero-HTTP `Constant Mind` Steam Workshop bundle (`1,529.0 KB` zipped with native KTEX `modicon.tex`), and completed the `20/20` kept Human Combat Demo Dataset (`19,988` native `15 Hz` frames [`13,099` Axe + `6,889` Ham Bat] across 10 Axe + 10 Ham Bat scenarios, `6/10` zero-hit on Ham Bat) to guide `r6` (`SIM_SEMANTICS_REV = 13`). Live in-game Ruins/AG verification of Adapter `0.24.2` is pending.**

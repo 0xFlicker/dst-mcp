@@ -49,6 +49,8 @@ export const scenarios = Object.freeze({
   merm: ['merm'],
   frog: ['frog'],
   bee_group: ['bee', 'killerbee', 'killerbee'],
+  killerbee_swarm: ['killerbee', 'killerbee', 'killerbee'],
+  marotter: ['otter'],
   evade_ruins: ['bishop_nightmare', 'rook_nightmare', 'monkey', 'monkey'],
   low_armor_craft: ['tallbird'],
   low_dur_weapon: ['tallbird'],
@@ -243,7 +245,7 @@ local function suitable(x, z)
   end
   for _, entity in ipairs(TheSim:FindEntities(x, 0, z, 86)) do
     if entity ~= p and not entity:HasTag("isdead")
-      and (entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity.prefab == "lightninggoat"
+      and (entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity.prefab == "lightninggoat" or entity.prefab == "otter"
         or entity.prefab == "beehive" or entity.prefab == "wasphive"
         or entity.prefab == "bee" or entity.prefab == "killerbee"
         or entity.prefab == "pond" or entity.prefab == "pond_mos" or entity.prefab == "frog"
@@ -313,7 +315,7 @@ state.passage_kit = nil
 local px, _, pz = p.Transform:GetWorldPosition()
 local ax, az = q.x or px, q.z or pz
 local sweep_prefabs = {
-  beefalo = true, tallbird = true, tallbirdnest = true, lightninggoat = true,
+  beefalo = true, tallbird = true, tallbirdnest = true, lightninggoat = true, otter = true,
   pigman = true, pighouse = true, bunnyman = true, frog = true, bee = true, killerbee = true,
   spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
   spiderden = true, spiderden_2 = true, spiderden_3 = true, dropperweb = true,
@@ -432,7 +434,7 @@ local px, py, pz = p.Transform:GetWorldPosition()
 local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
 for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pair or q.scenario == "beefalo" or q.scenario == "beefalo_meat_hunt") and 70 or 35)) do
-  local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity.prefab == "lightninggoat" or entity:HasTag("monster") or entity:HasTag("hostile")
+  local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity.prefab == "lightninggoat" or entity.prefab == "otter" or entity:HasTag("monster") or entity:HasTag("hostile")
   if shadows and entity:HasTag("shadowcreature") or clockworks and entity:HasTag("chess") then interfering = true end
   if q.scenario == "frankenpig_house" and (entity.prefab == "pighouse" or entity.prefab == "pigman") then interfering = true end
   assert(entity == p or not interfering or entity:HasTag("isdead"), "Existing nearby creature would contaminate this isolated fixture")
@@ -511,6 +513,11 @@ if night_kit or q.scenario == "worm_wave" then
     inv:Equip(hat)
   end
   if night_kit then TheWorld:PushEvent("ms_setphase", "night") end
+end
+if q.scenario == "marotter" then
+  local meat = assert(SpawnPrefab("meat"), "Could not create Marotter trial meat")
+  if meat.components.stackable then meat.components.stackable:SetStackSize(2) end
+  p.components.inventory:GiveItem(meat)
 end
 local round = {id = q.round_id, scenario = q.scenario, hits = 0, damage = 0, healing = 0, kills = 0, player_kills = 0, entities = {}, spawned = {}, started = GetTime(), player_dead = false}
 state.round = round
@@ -911,7 +918,7 @@ for i, position in ipairs(positions) do
   if q.scenario == "tallbird_engaged" or q.scenario == "evade_ruins" or q.scenario == "worm_wave"
     or q.scenario == "hound_wave" or q.scenario == "monkey_pack" or q.scenario == "monkey_nightmare"
     or q.scenario == "bunnyman" or q.scenario == "bunnyman_pair" or q.scenario == "bee_group"
-    or q.scenario == "cave_spiders" or q.scenario == "long_wave_gauntlet" then
+    or q.scenario == "killerbee_swarm" or q.scenario == "cave_spiders" or q.scenario == "long_wave_gauntlet" then
     if mob.components.combat then mob.components.combat:SetTarget(p) end
   end
   if passage then

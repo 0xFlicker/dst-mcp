@@ -1,8 +1,8 @@
--- Pure-Lua 5.1.4 `int8 RK` Neural Combat Runtime & Native `combat_v2` (`OBS_DIM=948`) Encoder.
+-- Pure-Lua 5.1.4 `int8 RK` Neural Combat Runtime & Native `combat_v2` (`OBS_DIM=965`) Encoder.
 -- 100% DST Client Mod Sandbox Legal: uses ONLY `GLOBAL` standard libraries (no `io`, `os`, `ffi`).
 -- Zero per-step inference allocations (`0.0000 KB`/step GC delta in `policy.step`), active-token
 -- pruned (`N=1..37`), strictly <= 25 upvalues per closure (stock Lua 5.1 limit = 60),
--- exact `sim/combat_train/dataset.py` (`REV 12`, `SPECIES_COUNT=42`) 1:1 observation & legality-mask parity.
+-- exact `sim/combat_train/dataset.py` (`REV 14`, `SPECIES_COUNT=43`) 1:1 observation & legality-mask parity.
 --
 -- Public API (exported as both `DST_MCP_CombatLua` in mod env and returned table):
 --   M.load(spec, G, opts)           -> low-level `int8 RK` policy `{reset, step(obs, mm, vm), ...}`
@@ -13,10 +13,10 @@ local G_DEFAULT = GLOBAL
 
 local M = {}
 M.OBS_SCHEMA_VERSION = "combat_v2"
-M.EXPECTED_OBS_SCHEMA_HASH = "0x7630ce8f70c097ca"
-M.EXPECTED_ENGINE_FINGERPRINT = "0x6763d811e259bbfe"
-M.NUM_SPECIES = 42
-M.OBS_DIM = 948
+M.EXPECTED_OBS_SCHEMA_HASH = "0xa80246017155474f"
+M.EXPECTED_ENGINE_FINGERPRINT = "0x9ae4917ec3eddedf"
+M.NUM_SPECIES = 43
+M.OBS_DIM = 965
 M.MOVE_ACTIONS = 17
 M.VERB_ACTIONS = 44
 M.ATTACK_SLOT_OFFSET = 20
@@ -583,9 +583,9 @@ function M.load(spec, G, opts)
         ray_h1 = make_vec(16 * ray_ch),
         ray_h2 = make_vec(16 * ray_ch),
         ray_feat = make_vec(ray_dim),
-        ego_in = make_vec(84 + ray_dim),
+        ego_in = make_vec(85 + ray_dim),
         ego_raw = make_vec(d),
-        mob_in = make_vec(30 + sp_dim + an_dim),
+        mob_in = make_vec(31 + sp_dim + an_dim),
         haz_in = make_vec(14 + hz_dim),
         loot_in = make_vec(10 + lt_dim),
         tok = tok,
@@ -714,7 +714,7 @@ function M.load(spec, G, opts)
 
         -- 1. Circular 16-Ray Encoder (int8 RK compiled)
         local rays_in, ray_h1, ray_h2, ray_feat = S.rays_in, S.ray_h1, S.ray_h2, S.ray_feat
-        for i = 1, 64 do rays_in[i] = obs[884 + i] end
+        for i = 1, 64 do rays_in[i] = obs[901 + i] end
         K.ray_c1(rays_in, ray_h1)
         K.ray_c2(ray_h1, ray_h2)
         K.ray_proj(ray_h2, ray_feat)
@@ -722,8 +722,8 @@ function M.load(spec, G, opts)
 
         -- 2. Ego token -> tok[1]
         local ego_in = S.ego_in
-        for i = 1, 84 do ego_in[i] = obs[i] end
-        for i = 1, ray_dim_v do ego_in[84 + i] = ray_feat[i] end
+        for i = 1, 85 do ego_in[i] = obs[i] end
+        for i = 1, ray_dim_v do ego_in[85 + i] = ray_feat[i] end
         local ego_enc = tok_t[1]
         K.ego_lin(ego_in, ego_enc)
         ln_hsilu_inplace(ego_enc, K.ego_ln.g, K.ego_ln.b, d_v, inv_d_v)
@@ -734,9 +734,9 @@ function M.load(spec, G, opts)
         local sp_emb, an_emb = K.sp_emb, K.an_emb
         local mob_lin, mob_lng, mob_lnb = K.mob_lin, K.mob_ln.g, K.mob_ln.b
         local mob_in, mob_idx = S.mob_in, S.mob_tok_idx
-        local p_an_base = 30 + sp_d
+        local p_an_base = 31 + sp_d
         for k = 1, 16 do
-            local base = 84 + (k - 1) * 32
+            local base = 85 + (k - 1) * 33
             if obs[base + 1] > 0.5 then
                 n_tok = n_tok + 1
                 mob_idx[k] = n_tok
@@ -747,9 +747,9 @@ function M.load(spec, G, opts)
                     local av = obs[base + 17 + a]
                     if av > best_v then best_v = av; best_a = a end
                 end
-                for i = 1, 30 do mob_in[i] = obs[base + 2 + i] end
+                for i = 1, 31 do mob_in[i] = obs[base + 2 + i] end
                 local so = sid * sp_d
-                for i = 1, sp_d do mob_in[30 + i] = sp_emb[so + i] end
+                for i = 1, sp_d do mob_in[31 + i] = sp_emb[so + i] end
                 local ao = best_a * an_d
                 for i = 1, an_d do mob_in[p_an_base + i] = an_emb[ao + i] end
                 local dst = tok_t[n_tok]
@@ -765,7 +765,7 @@ function M.load(spec, G, opts)
         local haz_lin, haz_lng, haz_lnb = K.haz_lin, K.haz_ln.g, K.haz_ln.b
         local haz_in = S.haz_in
         for k = 1, 12 do
-            local base = 596 + (k - 1) * 16
+            local base = 613 + (k - 1) * 16
             if obs[base + 1] > 0.5 then
                 n_tok = n_tok + 1
                 local kid = floor(obs[base + 2] + 0.5)
@@ -784,7 +784,7 @@ function M.load(spec, G, opts)
         local loot_lin, loot_lng, loot_lnb = K.loot_lin, K.loot_ln.g, K.loot_ln.b
         local loot_in, loot_idx = S.loot_in, S.loot_tok_idx
         for k = 1, 8 do
-            local base = 788 + (k - 1) * 12
+            local base = 805 + (k - 1) * 12
             if obs[base + 1] > 0.5 then
                 n_tok = n_tok + 1
                 loot_idx[k] = n_tok
@@ -1057,7 +1057,7 @@ function M.load(spec, G, opts)
 end
 
 -- ---------------------------------------------------------------------------
--- 3. Native Lua `combat_v2` (`OBS_DIM=948`) Encoder (1:1 `dataset.py` Parity)
+-- 3. Native Lua `combat_v2` (`OBS_DIM=965`) Encoder (1:1 `dataset.py` Parity)
 --    All static lookup tables packed into single `T` table -> encoder closures
 --    stay strictly <= 22 upvalues (stock Lua 5.1 limit = 60).
 -- ---------------------------------------------------------------------------
@@ -1093,7 +1093,7 @@ T.SPECIES_NAME_TO_ID = {
     knight = 26, knight_nightmare = 27, bishop = 28, bishop_nightmare = 29,
     rook = 30, rook_nightmare = 31, crawlinghorror = 32, crawlingnightmare = 33,
     terrorbeak = 34, nightmarebeak = 35, ruinsnightmare = 36, bat = 37, slurper = 38,
-    unknown_other = 39, lightninggoat = 40, lightninggoat_charged = 41,
+    unknown_other = 39, lightninggoat = 40, lightninggoat_charged = 41, otter = 42,
 }
 
 T.PANFLUTE_IMMUNE = {
@@ -1120,6 +1120,7 @@ T.WEAPON_STATS = {
     torch                 = {17.0, 999, 1.00, true,   0.0, 2, 2.0},
     lantern               = {10.0, 999, 1.00, false,  0.0, 2, 2.0},
     cane                  = {17.0, 999, 1.25, false,  0.0, 3, 2.0},
+    orangestaff           = {17.0, 999, 1.25, false,  0.0, 3, 2.0},
     spear                 = {34.0, 150, 1.00, false,  0.0, 1, 2.0},
     hambat                = {59.5, 999, 1.00, false,  0.0, 1, 2.0},
     tentaclespike                      = {51.0, 100, 1.00, false,  0.0, 1, 2.0},
@@ -1155,6 +1156,8 @@ T.BODY_ARMOR_STATS = {
     armorskeleton     = {1.00, 1.00},
     armor_sanity      = {0.95, 1.00},
 }
+T.INSULATED_HEAD_PREFABS = { eyebrellahat = true }
+T.INSULATED_BODY_PREFABS = { raincoat = true }
 T.QUICK_HEAL_PREFABS = {
     trailmix = true, butterflymuffin = true, blue_cap = true, butterflywings = true,
 }
@@ -1222,13 +1225,13 @@ T.RAW_ANIM_TO_UNIFIED = {
     were_run_pre = 1, were_run_loop = 1, were_run_pst = 1,
     halloween_walk_pre = 1, halloween_walk_loop = 1, halloween_walk_pst = 1,
     halloween_run_pre = 1, halloween_run_loop = 1, halloween_run_pst = 1,
-    jump_pre = 1, jump = 1, jump_pst = 1, fly_loop = 1, flight_cycle = 1,
+    jump_pre = 1, jump = 1, jump_loop = 1, jump_pst = 1, fly_loop = 1, flight_cycle = 1,
     roll_pre = 1, roll_loop = 1, roll_pst = 1,
     atk_pre = 2, atk_walk_pre = 2, were_atk_pre = 2, atk2_pre = 2, atk2_loop = 2, paw_loop = 2,
-    atk = 3, were_atk = 3, warrior_atk = 3, spit = 3, throw = 3, headslurp = 3, lunge = 3,
+    atk = 3, attack = 3, bite = 3, were_atk = 3, warrior_atk = 3, spit = 3, throw = 3, headslurp = 3, lunge = 3,
     were_atk_pst = 4, halloween_atk_pst = 4, atk_pst = 4, atk2_pst = 4,
     atk_collide = 4, atk_skid = 4, headslurpmiss = 4, taunt = 4, taunt_pre = 4, taunt_pst = 4, trans = 4, howl = 4,
-    bark = 4, burp = 4, eat = 4, unhide = 4, emerge = 4, enter = 4,
+    bark = 4, burp = 4, eat = 4, eat_pre = 4, eat_pst = 4, unhide = 4, emerge = 4, enter = 4,
     transform_pig_were = 4, transform_were_pig = 4, mating_taunt1 = 4, mating_taunt2 = 4, bellow = 4,
     hit = 5, hit_out = 5, stun_pre = 5, stun_loop = 5, stun_hit = 5, stun_pst = 5,
     shock_to_stun = 5, shock = 5, shock_pst = 5, stunned_pre = 5, stunned_loop = 5, stunned_pst = 5,
@@ -1237,6 +1240,7 @@ T.RAW_ANIM_TO_UNIFIED = {
     mound = 8, mound_idle = 8, mound_out = 8, dirt_idle = 8, dirt_move = 8,
     lure_enter = 8, lure_loop = 8, lure_exit = 8, idle_under = 8, exit = 8, disappear = 8, appear = 8,
     death = 9, death_2 = 9, action = 9, peek = 9, make_molehill = 9, ruinsrespawn = 9,
+    eat_none = 9, pickup = 9, drop = 9,
 }
 
 T.HAZARD_PREFAB_TABLE = {
@@ -1571,7 +1575,7 @@ local function create_encoder_impl(env, opts)
     -- Packed stateful tracker + output arrays in `E`
     local E = {
         st = {},
-        obs = make_vec(948),
+        obs = make_vec(965),
         mmask = make_vec(17),
         vmask = make_vec(44),
         slot_guids = {},
@@ -1595,7 +1599,7 @@ local function create_encoder_impl(env, opts)
                     for j = 1, 4 do
                         local v = tonumber_fn(row[j])
                         if not v or v ~= v then ok = false; break end
-                        obs[884 + i * 4 + j] = H.clamp(v, 0.0, 1.0)
+                        obs[901 + i * 4 + j] = H.clamp(v, 0.0, 1.0)
                     end
                     if not ok then break end
                 end
@@ -1605,7 +1609,7 @@ local function create_encoder_impl(env, opts)
                 for i = 1, 64 do
                     local v = tonumber_fn(raw[i])
                     if not v or v ~= v then ok = false; break end
-                    obs[884 + i] = H.clamp(v, 0.0, 1.0)
+                    obs[901 + i] = H.clamp(v, 0.0, 1.0)
                 end
                 if ok then return end
             elseif #raw == 16 then
@@ -1613,10 +1617,10 @@ local function create_encoder_impl(env, opts)
                 for i = 0, 15 do
                     local v = tonumber_fn(raw[i + 1])
                     if not v or v ~= v then ok = false; break end
-                    obs[884 + i * 4 + 1] = H.clamp(v, 0.0, 1.0)
-                    obs[884 + i * 4 + 2] = 1.0
-                    obs[884 + i * 4 + 3] = 1.0
-                    obs[884 + i * 4 + 4] = 0.0
+                    obs[901 + i * 4 + 1] = H.clamp(v, 0.0, 1.0)
+                    obs[901 + i * 4 + 2] = 1.0
+                    obs[901 + i * 4 + 3] = 1.0
+                    obs[901 + i * 4 + 4] = 0.0
                 end
                 if ok then return end
             end
@@ -1682,7 +1686,7 @@ local function create_encoder_impl(env, opts)
                     light_cov = lit_cnt / 8.0
                 end
             end
-            local b = 884 + i * 4
+            local b = 901 + i * 4
             obs[b + 1] = H.clamp(best_clr / 20.0, 0.0, 1.0)
             obs[b + 2] = H.clamp(web_clr / 20.0, 0.0, 1.0)
             obs[b + 3] = H.clamp(light_cov, 0.0, 1.0)
@@ -1710,6 +1714,8 @@ local function create_encoder_impl(env, opts)
         st.ground_torches = {}
         st.mob_pos_prev = {}
         st.mob_anim_state = {}
+        st.mob_last_attack_secs = {}
+        st.mob_prev_in_attack = {}
         st.prev_icehounds = {}
         st.haz_pos_prev = {}
         st.haz_first_seen = {}
@@ -1843,8 +1849,15 @@ local function create_encoder_impl(env, opts)
         local slurper_on_head = (p.head_slurper == true) or (p.slurper_head == true)
             or head == "slurper" or (head ~= nil and H.starts_with(head, "bat_boss"))
         local wearing_backpack = (p.wearing_backpack == true) or (body ~= nil and T.BACKPACK_PREFABS[body] == true)
-        if slurper_on_head then head_pct = 0.0 end
-        if wearing_backpack then body_pct = 0.0 end
+        local head_insulated = (not slurper_on_head)
+            and ((p.head_insulated == true) or (head ~= nil and T.INSULATED_HEAD_PREFABS[head] == true))
+        local body_insulated = (not wearing_backpack)
+            and ((p.body_insulated == true) or (body ~= nil and T.INSULATED_BODY_PREFABS[body] == true))
+        local wearing_yellowamulet = (not wearing_backpack) and (not body_insulated)
+            and ((p.wearing_yellowamulet == true) or body == "yellowamulet")
+        local is_insulated = (p.is_insulated ~= nil) and (p.is_insulated == true) or (head_insulated or body_insulated)
+        if slurper_on_head or head_insulated then head_pct = 0.0 end
+        if wearing_backpack or wearing_yellowamulet or body_insulated then body_pct = 0.0 end
 
         local w_dmg, w_upct, w_hits, w_spd, w_ign, w_sand, w_role, w_rng = H.weapon_attributes(hands, hands_pct)
         if get_inv("hands_role") ~= nil then w_role = H.clamp(floor(tonumber_fn(get_inv("hands_role"))), 0, 3) end
@@ -1863,7 +1876,7 @@ local function create_encoder_impl(env, opts)
         local b_spd_def = b_st and b_st[2] or 1.0
         local body_abs
         if get_inv("body_absorb") ~= nil then body_abs = tonumber_fn(get_inv("body_absorb"))
-        else body_abs = (wearing_backpack or body_pct <= 0.0) and 0.0 or b_abs_def end
+        else body_abs = (wearing_backpack or wearing_yellowamulet or body_insulated or body_pct <= 0.0) and 0.0 or b_abs_def end
         local head_dur_pct = (head_abs <= 0.0) and 0.0 or H.clamp(head_pct, 0.0, 1.0)
         local body_dur_pct = (body_abs <= 0.0) and 0.0 or H.clamp(body_pct, 0.0, 1.0)
 
@@ -1936,7 +1949,10 @@ local function create_encoder_impl(env, opts)
         end
         local backup_melee_cnt = get_inv("backup_melee_cnt") ~= nil and floor(tonumber_fn(get_inv("backup_melee_cnt"))) or #stowed_melee
 
-        if get_inv("has_cane") == true and hands ~= "cane" then inv_best_speed_mult = max(inv_best_speed_mult, 1.25) end
+        if (get_inv("has_cane") == true or get_inv("has_orangestaff") == true)
+            and hands ~= "cane" and hands ~= "orangestaff" then
+            inv_best_speed_mult = max(inv_best_speed_mult, 1.25)
+        end
         if get_inv("speed_item_bonus") ~= nil then
             local rsb = max(0.0, tonumber_fn(get_inv("speed_item_bonus")))
             if rsb > 0.0 then inv_best_speed_mult = max(inv_best_speed_mult, 1.0 + rsb) end
@@ -1989,7 +2005,8 @@ local function create_encoder_impl(env, opts)
         if p.move_speed_mult ~= nil then move_speed_mult = tonumber_fn(p.move_speed_mult)
         elseif p.run_speed ~= nil then move_speed_mult = tonumber_fn(p.run_speed) / 6.0
         else
-            local mult = w_spd * (wearing_backpack and 1.0 or b_spd_def)
+            local body_spd = wearing_yellowamulet and 1.20 or ((wearing_backpack or body_insulated) and 1.0 or b_spd_def)
+            local mult = w_spd * body_spd
             if on_web then mult = mult * 0.60
             elseif on_road then mult = mult * 1.30 end
             move_speed_mult = mult
@@ -2187,6 +2204,26 @@ local function create_encoder_impl(env, opts)
                                 st.mob_anim_state[guid] = {u_anim, start_t}
                             end
                             local state_elapsed = m.state_elapsed ~= nil and max(0.0, tonumber_fn(m.state_elapsed)) or max(0.0, t - start_t)
+                            local in_obs_attack = is_attack_tag or u_anim == 2 or u_anim == 3
+                            local secs_since_last_atk
+                            if m.obs_secs_since_last_attack ~= nil then
+                                secs_since_last_atk = H.clamp(tonumber_fn(m.obs_secs_since_last_attack) or 0.0, 0.0, 12.0)
+                            elseif m.secs_since_last_attack ~= nil then
+                                secs_since_last_atk = H.clamp(tonumber_fn(m.secs_since_last_attack) or 0.0, 0.0, 12.0)
+                            else
+                                if st.mob_last_attack_secs[guid] == nil then
+                                    secs_since_last_atk = in_obs_attack and 0.0 or 12.0
+                                else
+                                    local prev_in_atk = st.mob_prev_in_attack[guid] == true
+                                    if in_obs_attack and not prev_in_atk then
+                                        secs_since_last_atk = 0.0
+                                    else
+                                        secs_since_last_atk = min(12.0, st.mob_last_attack_secs[guid] + dt)
+                                    end
+                                end
+                            end
+                            st.mob_last_attack_secs[guid] = secs_since_last_atk
+                            st.mob_prev_in_attack[guid] = in_obs_attack
                             local is_scary = (m.scarytoprey == true) or (tags.scarytoprey == true)
                             local is_shell = (m.shell == true) or (tags.shell == true)
                             local is_variant = (m.variant == true) or (m.is_variant_special == true)
@@ -2207,6 +2244,7 @@ local function create_encoder_impl(env, opts)
                                 is_attack_tag = is_attack_tag, is_burning = is_burning,
                                 is_sleeping = is_sleeping, is_variant_special = is_variant,
                                 in_melee_range = dist <= (eq_range + phys_r + 0.1),
+                                secs_since_last_attack = secs_since_last_atk,
                             }
                         end
                     end
@@ -2221,7 +2259,12 @@ local function create_encoder_impl(env, opts)
         end
         st.prev_icehounds = cur_icehounds
         for k in pairs_fn(st.mob_pos_prev) do
-            if not seen_mob_guids[k] then st.mob_pos_prev[k] = nil; st.mob_anim_state[k] = nil end
+            if not seen_mob_guids[k] then
+                st.mob_pos_prev[k] = nil
+                st.mob_anim_state[k] = nil
+                st.mob_last_attack_secs[k] = nil
+                st.mob_prev_in_attack[k] = nil
+            end
         end
 
         tsort(mob_records, function(a, b)
@@ -2508,9 +2551,9 @@ local function create_encoder_impl(env, opts)
             end
         end
 
-        for i = 1, 948 do obs[i] = 0.0 end
+        for i = 1, 965 do obs[i] = 0.0 end
 
-        -- Block 1: self_state[68] (1..68)
+        -- Block 1: self_state[69] (1..69)
         obs[1]  = H.clamp(hp / 150.0, 0.0, 1.0)
         obs[2]  = H.clamp(hun / 150.0, 0.0, 1.0)
         obs[3]  = H.clamp(san / 200.0, 0.0, 1.0)
@@ -2576,29 +2619,30 @@ local function create_encoder_impl(env, opts)
         obs[66] = can_craft_weapon and 1.0 or 0.0
         obs[67] = H.clamp(inv_free_slots / 15.0, 0.0, 1.0)
         obs[68] = H.clamp(best_craft_weapon_dmg / 60.0, 0.0, 2.0)
+        obs[69] = is_insulated and 1.0 or 0.0
 
-        -- Block 2: goal_cond[16] (69..84)
-        obs[69 + mode_id] = 1.0
-        obs[73] = flee_dx
-        obs[74] = flee_dz
-        obs[75] = has_flee and 1.0 or 0.0
-        obs[76] = has_target_ids and 1.0 or 0.0
-        obs[77] = allow_panflute and 1.0 or 0.0
-        obs[78] = allow_craft and 1.0 or 0.0
-        obs[79] = preserve_backpack and 1.0 or 0.0
-        obs[80] = heal_allowed and 1.0 or 0.0
-        obs[81] = time_budget_rem
-        obs[82] = loot_mode_urgent and 1.0 or 0.0
-        obs[83] = loot_mode_wanted and 1.0 or 0.0
-        obs[84] = H.clamp(min(wanted_loot_rem, 8) / 8.0, 0.0, 1.0)
+        -- Block 2: goal_cond[16] (70..85)
+        obs[70 + mode_id] = 1.0
+        obs[74] = flee_dx
+        obs[75] = flee_dz
+        obs[76] = has_flee and 1.0 or 0.0
+        obs[77] = has_target_ids and 1.0 or 0.0
+        obs[78] = allow_panflute and 1.0 or 0.0
+        obs[79] = allow_craft and 1.0 or 0.0
+        obs[80] = preserve_backpack and 1.0 or 0.0
+        obs[81] = heal_allowed and 1.0 or 0.0
+        obs[82] = time_budget_rem
+        obs[83] = loot_mode_urgent and 1.0 or 0.0
+        obs[84] = loot_mode_wanted and 1.0 or 0.0
+        obs[85] = H.clamp(min(wanted_loot_rem, 8) / 8.0, 0.0, 1.0)
 
-        -- Block 3: mob_tokens[16, 32] (85..596)
+        -- Block 3: mob_tokens[16, 33] (86..613)
         for k = 1, 16 do slot_guids[k] = nil; slot_species[k] = -1 end
         for k = 1, n_top_mobs do
             local m = mob_records[k]
             slot_guids[k] = m.guid
             slot_species[k] = m.species_id
-            local b = 84 + (k - 1) * 32
+            local b = 85 + (k - 1) * 33
             obs[b + 1]  = 1.0
             obs[b + 2]  = m.species_id
             obs[b + 3]  = (m.x - px) / 25.0
@@ -2622,12 +2666,13 @@ local function create_encoder_impl(env, opts)
             obs[b + 30] = m.is_sleeping and 1.0 or 0.0
             obs[b + 31] = m.is_variant_special and 1.0 or 0.0
             obs[b + 32] = m.in_melee_range and 1.0 or 0.0
+            obs[b + 33] = H.clamp(m.secs_since_last_attack / 6.0, 0.0, 2.0)
         end
 
-        -- Block 4: hazard_tokens[12, 16] (597..788)
+        -- Block 4: hazard_tokens[12, 16] (614..805)
         for k = 1, n_top_haz do
             local h = haz_records[k]
-            local b = 596 + (k - 1) * 16
+            local b = 613 + (k - 1) * 16
             obs[b + 1]  = 1.0
             obs[b + 2]  = h.kind_id
             obs[b + 3]  = (h.x - px) / 25.0
@@ -2646,14 +2691,14 @@ local function create_encoder_impl(env, opts)
             obs[b + 16] = 0.0
         end
 
-        -- Block 5: loot_tokens[8, 12] (789..884)
+        -- Block 5: loot_tokens[8, 12] (806..901)
         for k = 1, 8 do loot_guids[k] = nil; loot_prefabs[k] = nil; loot_kinds[k] = -1 end
         for k = 1, n_top_loot do
             local lt = loot_records[k]
             loot_guids[k] = lt.guid
             loot_prefabs[k] = lt.prefab
             loot_kinds[k] = lt.kind_id
-            local b = 788 + (k - 1) * 12
+            local b = 805 + (k - 1) * 12
             obs[b + 1]  = 1.0
             obs[b + 2]  = lt.kind_id
             obs[b + 3]  = (lt.x - px) / 25.0
@@ -2668,11 +2713,12 @@ local function create_encoder_impl(env, opts)
             obs[b + 12] = H.clamp(lt.age_s / 10.0, 0.0, 2.0)
         end
 
-        -- Block 6: rays_16[16, 4] (885..948)
+        -- Block 6: rays_16[16, 4] (902..965)
         local holding_lit = (hands == "lantern" and lantern_pct > 0.0)
             or (hands == "torch" and torch_cnt > 0 and hands_pct > 0.0)
         if not holding_lit then
             if slurper_on_head then lights_rays[#lights_rays + 1] = {px, pz, 3.0} end
+            if wearing_yellowamulet then lights_rays[#lights_rays + 1] = {px, pz, 2.0} end
             if st.glow_rem > 0.0 then
                 local gr = 3.0 * H.clamp(st.glow_rem / 60.0, 0.0, 1.0)
                 if gr > 0.0 then lights_rays[#lights_rays + 1] = {px, pz, gr} end
@@ -2696,13 +2742,16 @@ local function create_encoder_impl(env, opts)
             )
             if can_inst and has_better_wpn then vmask[2] = 1 end
             if can_inst and inv_best_speed_mult > w_spd + 0.01 then vmask[3] = 1 end
-            if can_inst and (not slurper_on_head) and spare_head_cnt > 0 and (
+            if can_inst and (not slurper_on_head)
+                and (not (head_insulated and body_dur_pct > 0.0))
+                and spare_head_cnt > 0 and (
                 head_dur_pct <= 0.0
                 or best_spare_head_abs > head_abs + 0.01
                 or (best_spare_head_abs >= head_abs - 0.01 and head_dur_pct < 0.25 and best_spare_head_pct > head_dur_pct + 0.15)
             ) then vmask[4] = 1 end
             if can_inst and spare_body_cnt > 0
                 and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+                and (not ((wearing_yellowamulet or body_insulated) and head_dur_pct > 0.0))
                 and (
                     body_dur_pct <= 0.0
                     or best_spare_body_abs > body_abs + 0.01
@@ -2737,7 +2786,9 @@ local function create_encoder_impl(env, opts)
             end
 
             if can_item and allow_craft and can_craft_torch then vmask[18] = 1 end
-            local can_body_craft_now = can_craft_body_armor and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+            local can_body_craft_now = can_craft_body_armor
+                and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+                and (not ((wearing_yellowamulet or body_insulated) and head_dur_pct > 0.0))
             local craft_armor_ok = can_item and allow_craft and (can_craft_head_armor or can_body_craft_now)
             if craft_armor_ok and E.live_craft_guard then
                 local has_good_armor = (head_dur_pct >= 0.35) or (body_dur_pct >= 0.35)

@@ -1,9 +1,9 @@
 {
-  "mode": "adapter_0_24_2_ag_rev14_and_human_demos_ready",
+  "mode": "adapter_0_25_0_r6_dual_shard_promoted_live_pending",
   "loop": "general_combat_rl_sim_to_real",
   "platform": "Windows Steam 768999",
-  "adapter": "0.24.2",
-  "target": "42-species pure-Lua 15 Hz combat (r5_v4b) + AG rev 14 Dense HardGRU-256 + MobileUNet-64 Map Oracle + Constant Mind standalone Workshop bundle + r6 human-anchored combat upgrade",
+  "adapter": "0.25.0",
+  "target": "43-species rev 14 dual-shard pure-Lua 15 Hz combat (Surface 56 + Caves 43, Marotter + orangestaff/yellowamulet + #558 lantern guard) + AG rev 14 Dense HardGRU-256 + MobileUNet-64 Map Oracle + Constant Mind standalone Workshop bundle",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
   "locked_test": [],
@@ -61,7 +61,17 @@
     "0.24.2_combat_lua_weights": "1f1f37b69c647340ff0c998cceeae368610691f7422d4f268c90b4c30394877a",
     "0.24.2_ag_lua_runtime": "a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c",
     "0.24.2_ag_lua_weights": "315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6",
-    "0.24.2_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b"
+    "0.24.2_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b",
+    "0.25.0_modmain": "57a593848da884ba88db619d93583705e6af36c0fdb05dc4782b8ae6660befba",
+    "0.25.0_modinfo": "276bcde052db1ea65ec0c2da75cf385eda6f9a298f96c1cb172bf243d1bbc2e1",
+    "0.25.0_control": "42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425",
+    "0.25.0_combat_lua_runtime": "167477789cad6c5e6c667c1f1cfd0652be49c73d41c26d5952c084f4a372074c",
+    "0.25.0_combat_surface_weights": "1da5b5b4839045b554d23aa89d990c6973ae13d44f573f479d8a03766b71deef",
+    "0.25.0_combat_caves_weights": "aa4177347595e9f4c886f373b0281d310a1dd04abeac2a23d90cbbc239e8e726",
+    "0.25.0_combat_lua_weights": null,
+    "0.25.0_ag_lua_runtime": "a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c",
+    "0.25.0_ag_lua_weights": "315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6",
+    "0.25.0_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -540,16 +550,73 @@
     "tests": {
       "rust_combat_release": "24/24 Truth Gate passed",
       "python_combat_train_and_lua_student": "37/37 passed",
-      "node_and_lua": "718/720 passed (0 failed, 2 expected Darwin symlink skips)",
+      "node_and_lua": "719/721 passed (0 failed, 2 expected Darwin symlink skips)",
+      "python_lua_student_rev14": "11/11 passed (0 skipped)",
       "python_map_model_and_mobile_unet": "17/17 passed",
       "rust_ag_rev14_release": "28/28 Truth Gate passed",
       "python_ag_sim_train": "51/51 passed"
     },
     "next_steps": [
-      "Live Windows Steam Ruins/AG verification of Adapter 0.24.2 (AG rev 14 Dense HardGRU-256, Lag Compensation OFF)",
-      "General Combat r6 (SIM_SEMANTICS_REV = 13): secs_since_last_attack + is_insulated (eyebrellahat/raincoat) + full-armor negative-craft + Glass-Cannon 0-Hit Duelist Teacher + 10-15% human demo auxiliary KL/CE anchor",
+      "Live Windows Steam verification of Adapter 0.25.0 (rev 14 dual-shard Surface/Caves combat, live Marotter trial, killerbee_swarm, #558 lantern guard, and AG rev 14 Dense HardGRU-256 Ruins/AG runs, Lag Compensation OFF)",
       "Post-v1 Roadmap: Character-Agnostic + Skill-Tree-aware Universal Base"
     ]
+  },
+  "combat_v2_r6_dual_shard": {
+    "adapter": "0.25.0",
+    "sim_commits": ["58f2651", "88d664f", "71c0f6f", "ccd3b2e"],
+    "sim_semantics_rev": 14,
+    "obs_dim": 965,
+    "num_species": 43,
+    "obs_schema_hash": "0xa80246017155474f",
+    "engine_fingerprint": "0x9ae4917ec3eddedf",
+    "architecture": "self_attn_gru (d64, 1L 4h FFN=128, GRU-192, int8 RK, 15 Hz, dual-shard Surface/Caves)",
+    "params_per_shard": 271311,
+    "surface": {
+      "file": "mod/scripts/dst_mcp/combat_surface_weights.lua",
+      "file_sha256": "1da5b5b4839045b554d23aa89d990c6973ae13d44f573f479d8a03766b71deef",
+      "weights_sha256": "4507a1c1fcc39625c9545ddba0cf9505217b15f47de059dabef8c58f33247e04",
+      "raw_kb": 421.3,
+      "zip_kb": 293.3,
+      "dst_5_1_4_parity": "100/100 move, 100/100 verb",
+      "gc_kb_per_step": 0.0,
+      "dst_5_1_4_med_ms": "3.96 (N=3) / 4.77 (N=5) / 8.29 (N=12) / 12.07 (N=19)",
+      "locked_test_n": 1060,
+      "locked_test_all56": 0.7208,
+      "locked_test_core53": 0.7731,
+      "locked_test_avg_hits": 5.32,
+      "locked_test_standoff": "32/32",
+      "watchlist": {
+        "s1_firehound": "100.0% (0.12h, 0 burns)",
+        "s1_marotter": "100.0% (1.12h)",
+        "s2_marotter_coast_pair": "77.8% (5.11h)",
+        "s2_killerbee_swarm": "100.0% (4.67h)",
+        "s2_lightninggoat_charged_night_insulated": "100.0% (3.00h)",
+        "s3_hound_wave_4": "100.0%"
+      }
+    },
+    "caves": {
+      "file": "mod/scripts/dst_mcp/combat_caves_weights.lua",
+      "file_sha256": "aa4177347595e9f4c886f373b0281d310a1dd04abeac2a23d90cbbc239e8e726",
+      "weights_sha256": "222373e7129a8a422a137ad8f4137887e2236230ceba22615aec0d73d1ee4d3d",
+      "raw_kb": 421.3,
+      "zip_kb": 293.3,
+      "dst_5_1_4_parity": "100/100 move, 100/100 verb",
+      "gc_kb_per_step": 0.0,
+      "dst_5_1_4_med_ms": "3.92 (N=3) / 4.74 (N=5) / 8.06 (N=12) / 11.84 (N=19)",
+      "locked_test_n": 864,
+      "locked_test_all42": 0.8553,
+      "locked_test_avg_hits": 4.78,
+      "locked_test_standoff": "32/32",
+      "watchlist": {
+        "s1_worm": "100.0% (0.31h)",
+        "s1_bunnyman_beardlord": "93.8%",
+        "s1_snurtle": "93.8% (0.00h)",
+        "s2_cave_spider_trio": "100.0%",
+        "s2_gear_recovery_frog_slurper": "100.0%"
+      }
+    },
+    "live_guards": ["live_craft_guard", "live_glowberry_guard", "lantern_guard_558"],
+    "live_steam_verification": "PENDING"
   },
   "combat_v2_r5_v4b": {
     "adapter": "0.24.1",
@@ -566,10 +633,10 @@
   },
   "workshop_bundle": {
     "name": "Constant Mind — Neural Map & Combat",
-    "adapter": "0.24.2",
-    "files": 17,
-    "raw_kb": 2825.3,
-    "zipped_kb": 1529.0,
+    "adapter": "0.25.0",
+    "files": 18,
+    "raw_kb": 3256.4,
+    "zipped_kb": 1829.4,
     "stripped_mcp_blocks": 21,
     "has_compiled_ktex_icon": true,
     "audit_status": "PASS (0 QueryServer, 0 127.0.0.1, 0 MCP ports, 0 Hz/AG jargon)"
@@ -641,11 +708,11 @@
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "ADAPTER_0_24_2_AG_REV14_PROMOTED_LIVE_AG_PENDING",
-    "sim_truth_gate": "PASS (combat rev 12 + AG rev 14 28/28 Rust + 51/51 Python/VM)",
-    "zero_takeover": "PASS (0.00% across combat_v2 & AG rev 14 Locked Tests)",
-    "legal_actions": "PASS (100.00% combat_v2; 96.3% AG rev 14)",
-    "locked_test_generalization": "PASS (r5_v4b ALL81=76.33% / CORE78=79.68%; AG rev 14 70.0% Win / 75.0% Kill / 71.0% Lag Comp OFF)",
-    "live_steam_parity": "Installed Adapter 0.24.2 (Steam mods/dst_mcp); 20/20 human combat demos captured; live in-game Ruins/AG verification of 0.24.2 PENDING"
+    "verdict": "ADAPTER_0_25_0_REV14_DUAL_SHARD_PROMOTED_LIVE_PENDING",
+    "sim_truth_gate": "PASS (combat rev 14 dual-shard + 11/11 test_lua_student + AG rev 14 28/28 Rust + 51/51 Python/VM)",
+    "zero_takeover": "PASS (0.00% across combat rev 14 Surface/Caves & AG rev 14 Locked Tests)",
+    "legal_actions": "PASS (100.00% combat rev 14; 96.3% AG rev 14)",
+    "locked_test_generalization": "PASS (surface_r6 ALL56=72.08% / CORE53=77.31% [+0.87pp/+0.92pp vs Val]; caves_r6 ALL42=85.53% [-0.83pp vs Val]; AG rev 14 70.0% Win / 75.0% Kill / 71.0% Lag Comp OFF)",
+    "live_steam_parity": "Installed Adapter 0.25.0 (Steam mods/dst_mcp, combat_lua_weights.lua removed); live Windows Steam verification of Adapter 0.25.0 (incl. live Marotter, dual-shard cutover, and AG rev 14) PENDING"
   }
 }

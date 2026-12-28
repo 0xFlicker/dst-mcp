@@ -241,18 +241,20 @@ test('trial evidence fingerprints actual controller and bridge source', async ()
   assert.match(build.sha256, /^[a-f0-9]{64}$/);
   assert.match(build.files['mod/scripts/dst_mcp/control.lua'], /^[a-f0-9]{64}$/);
   assert.match(build.files['mod/scripts/dst_mcp/combat_lua_runtime.lua'], /^[a-f0-9]{64}$/);
-  assert.match(build.files['mod/scripts/dst_mcp/combat_lua_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.match(build.files['mod/scripts/dst_mcp/combat_surface_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.match(build.files['mod/scripts/dst_mcp/combat_caves_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.equal(Object.hasOwn(build.files, 'mod/scripts/dst_mcp/combat_lua_weights.lua'), false);
   assert.equal(Object.hasOwn(build.files, 'mod/scripts/dst_mcp/combat.lua'), false);
   assert.ok(Object.hasOwn(build.files, 'src/bridge.mjs'));
 });
 
 async function readyLuaInfo() {
-  const weights_sha256 = await readExpectedLuaWeightsSha256();
+  const weights_sha256 = (await readExpectedLuaWeightsSha256({ shard: 'surface' })) ?? 'a'.repeat(64);
   return {
-    ready: true, arch_variant: 'self_attn_gru', actor_params: 271167,
+    ready: true, shard: 'surface', arch_variant: 'self_attn_gru', actor_params: 271167,
     weights_sha256, policy_hz: 15, load_ms: 480,
-    obs_schema_version: 'combat_v2', obs_schema_hash: '0x7630ce8f70c097ca',
-    engine_fingerprint: '0x6763d811e259bbfe',
+    obs_schema_version: 'combat_v2', obs_schema_hash: '0xa80246017155474f',
+    engine_fingerprint: '0x9ae4917ec3eddedf',
   };
 }
 

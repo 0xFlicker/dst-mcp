@@ -529,7 +529,10 @@ async function runSpawn({
     // 6. Arm AI r5_v4b if --mode ai, or keep human 100% in control if --mode human.
     let activationId = null;
     if (mode === 'ai') {
-      await verifyLuaPolicy(state.observation?.combat_rl?.lua, { requirePinnedWeights: true });
+      await verifyLuaPolicy(state.observation?.combat_rl?.lua, {
+        shard: state.observation?.world?.shard,
+        requirePinnedWeights: true,
+      });
       const targetIds = replicatedTargets.map(t => String(t.target_id)).slice(0, 16);
       const modeArgs = isEvadeScenario(scenario)
         ? { active: true, mode: 'evade_and_escape', flee_bearing: (bearing + 180) % 360 }
@@ -580,11 +583,13 @@ async function runSpawn({
         ? `${weapon}+${armor}+lantern+torch (night)`
         : scenario === 'worm_wave'
           ? `${weapon}+${armor}+lantern+torch`
-          : scenario === 'frankenpig_house'
-            ? `hammer+${weapon}+spear+${armor}`
-            : `${weapon}+${armor}`;
+          : scenario === 'marotter'
+            ? `${weapon}+${armor}+2xmeat`
+            : scenario === 'frankenpig_house'
+              ? `hammer+${weapon}+spear+${armor}`
+              : `${weapon}+${armor}`;
     const recDesc = demoRunId ? ` | rec=.local/human-demos/${demoRunId}.jsonl (${hz}Hz combat_v2)` : '';
-    const who = mode === 'human' ? 'YOU HAVE 100% MANUAL CONTROL!' : `AI r5_v4b ARMED (act=${activationId})`;
+    const who = mode === 'human' ? 'YOU HAVE 100% MANUAL CONTROL!' : `AI combat_lua ARMED (act=${activationId})`;
     console.log(`[spawn] ${mode} ${scenario} #${resolvedTry} d=${distance}u kit=${kitDesc}${recDesc} — ${who}`);
   });
 }

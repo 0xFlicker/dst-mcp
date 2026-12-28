@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.24.2", "Expected adapter version 0.24.2")
+assert(last_exchange_obs.observation.adapter.version == "0.25.0", "Expected adapter version 0.25.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.24.2');
+  assert.equal(out.adapter_version, '0.25.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -542,7 +542,7 @@ from sim.combat_train.serve import CombatLivePolicyEngine
 frame = json.loads(sys.stdin.read())
 tr = CombatFrameObsTracker()
 res = tr.extract_frame(frame)
-assert res.obs.shape == (948,) and np.all(np.isfinite(res.obs))
+assert res.obs.shape == (965,) and np.all(np.isfinite(res.obs))
 assert res.verb_mask.shape == (44,) and res.move_mask.shape == (17,)
 assert res.slot_guids[0] == '3001'
 assert res.loot_guids[0] == '4008'
@@ -567,7 +567,7 @@ print(json.dumps({
   }
   if (pyOut) {
     const parsed = JSON.parse(pyOut.trim());
-    assert.equal(parsed.obs_dim, 948);
+    assert.equal(parsed.obs_dim, 965);
     assert.equal(parsed.slot0, '3001');
     assert.equal(parsed.loot0, '4008');
     assert.equal(parsed.has_speed, 1);
@@ -3485,7 +3485,7 @@ TEST_RESULT = jsonenv.encode_compliant({
     const hatTrial = new CombatTrial({
       manifest: { storage_root: rootHat, run_id: 'hat', baseline: { snapshot_id: 1, player: { health: 150, axe: 1, armor: 1 } } },
       server: hatServer, client: hatClient, onProgress: () => {},
-      checkPolicyHealth: async port => ({ port, obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x0', ckpt_sha256: 'a'.repeat(64), deterministic: true }),
+      checkPolicyHealth: async port => ({ port, obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x0', ckpt_sha256: 'a'.repeat(64), deterministic: true }),
     });
     const hatRes = await hatTrial.attempt('low_armor_craft', 0, { backend: 'rl', armor: 'footballhat', timeoutMs: 5_000 });
     assert.equal(hatRes.outcome, 'low_damage_win', 'P1: low_armor_craft with --armor footballhat must check eqHead.percent (not eqBody.percent) and succeed');
@@ -3912,12 +3912,12 @@ test('Adapter 0.22.0 combat_backend="lua": 15 Hz in-frame int8 RK E2E (0 HTTP ca
   const jsonSource = loadInstalledJson(t);
   if (!jsonSource) return;
 
-  // 1) Load the committed combat_lua_weights.lua bundle directly (decoupled from in-flight next-rev Python training)
+  // 1) Load the committed dual-shard combat_surface_weights.lua bundle directly
   const root = await mkdtemp(join(tmpdir(), 'dst-combat-lua-'));
   let weightsSource = null;
   let exportedMeta = null;
   try {
-    weightsSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_weights.lua'), 'utf8');
+    weightsSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_surface_weights.lua'), 'utf8');
     const shaM = weightsSource.match(/weights_sha256\s*=\s*"([0-9a-fA-F]{64})"/);
     const archM = weightsSource.match(/arch_variant\s*=\s*"([^"]+)"/);
     const obsM = weightsSource.match(/obs_schema_hash\s*=\s*"(0x[0-9a-fA-F]+)"/);
@@ -3925,8 +3925,8 @@ test('Adapter 0.22.0 combat_backend="lua": 15 Hz in-frame int8 RK E2E (0 HTTP ca
     exportedMeta = {
       weights_sha256: shaM?.[1]?.toLowerCase() ?? null,
       arch_variant: archM?.[1] ?? null,
-      obs_schema_hash: obsM?.[1]?.toLowerCase() ?? '0x7630ce8f70c097ca',
-      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0x6763d811e259bbfe',
+      obs_schema_hash: obsM?.[1]?.toLowerCase() ?? '0xa80246017155474f',
+      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0x9ae4917ec3eddedf',
     };
 
     const runtimeSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
@@ -4059,10 +4059,10 @@ G = {
             end
             return loaded_mods[name]
         end
-        if name == "dst_mcp/combat_lua_weights" then
-            if LUA_WEIGHTS_SOURCE == nil then error("module 'dst_mcp/combat_lua_weights' not found") end
+        if name == "dst_mcp/combat_surface_weights" then
+            if LUA_WEIGHTS_SOURCE == nil then error("module 'dst_mcp/combat_surface_weights' not found") end
             if not loaded_mods[name] then
-                loaded_mods[name] = assert(load(LUA_WEIGHTS_SOURCE, "@mod/scripts/dst_mcp/combat_lua_weights.lua", "t", {}))()
+                loaded_mods[name] = assert(load(LUA_WEIGHTS_SOURCE, "@mod/scripts/dst_mcp/combat_surface_weights.lua", "t", {}))()
             end
             return loaded_mods[name]
         end
@@ -4221,9 +4221,10 @@ TEST_RESULT = jsonenv.encode_compliant({
       assert.equal(okOut.prewarm.backend, 'lua');
       assert.equal(okOut.prewarm.hz, 15, 'switching to backend="lua" without explicit hz must default to policy_hz=15');
       assert.equal(okOut.prewarm.lua.ready, true);
+      assert.equal(okOut.prewarm.lua.shard, 'surface');
       assert.equal(okOut.prewarm.lua.obs_schema_version, 'combat_v2');
-      assert.equal(okOut.prewarm.lua.obs_schema_hash, '0x7630ce8f70c097ca');
-      assert.equal(okOut.prewarm.lua.engine_fingerprint, '0x6763d811e259bbfe');
+      assert.equal(okOut.prewarm.lua.obs_schema_hash, '0xa80246017155474f');
+      assert.equal(okOut.prewarm.lua.engine_fingerprint, '0x9ae4917ec3eddedf');
       assert.equal(okOut.prewarm.lua.weights_sha256, exportedMeta.weights_sha256);
       assert.equal(okOut.prewarm.lua.arch_variant, exportedMeta.arch_variant);
       assert.equal(okOut.armed.active, true);
@@ -4242,16 +4243,16 @@ TEST_RESULT = jsonenv.encode_compliant({
 
       // verifyLuaPolicy accepts valid lua metadata and rejects mismatched hashes
       const verified = await verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x6763d811e259bbfe' },
+        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x9ae4917ec3eddedf' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       });
       assert.equal(verified.weights_sha256, exportedMeta.weights_sha256);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0x6763d811e259bbfe' },
+        expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0x9ae4917ec3eddedf' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /obs_schema_hash/);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0xdeadbeef' },
+        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0xdeadbeef' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /engine_fingerprint/);
     }
@@ -4259,12 +4260,12 @@ TEST_RESULT = jsonenv.encode_compliant({
     // 3) Missing weights fail-fast test (always runs even without Python!)
     const missOut = runLuaBackendSandbox(false);
     assert.equal(missOut.prewarm.lua.ready, false);
-    assert.match(missOut.prewarm.lua.error, /combat_lua_weights\.lua/);
+    assert.match(missOut.prewarm.lua.error, /combat_surface_weights\.lua/);
     assert.equal(missOut.armed.active, false);
     assert.equal(missOut.armed.last_receipt.outcome, 'cancelled');
     assert.match(missOut.armed.last_receipt.handoff_reason, /lua_policy_unavailable/);
     assert.equal(missOut.after_resync.last_receipt.receipt_seq, missOut.armed.last_receipt.receipt_seq, 'missing-weights resync must not spam receipts');
-    await assert.rejects(() => verifyLuaPolicy(missOut.prewarm.lua), /combat_lua_weights\.lua/);
+    await assert.rejects(() => verifyLuaPolicy(missOut.prewarm.lua), /combat_surface_weights\.lua/);
 
     // 4) trailmix edible_by_mobs (P2 #280): trailmix near aggroed werepig MUST flag contested_by_mob=true!
     const trailOut = runLuaSandbox(jsonSource, `
@@ -4479,7 +4480,7 @@ G = setmetatable({
     math = math, table = table, string = string, tostring = tostring, type = type, rawget = rawget, json = jsonenv, FRAMES = 1/30,
     require = function(n)
         if n == "screens/redux/scrapbookdata" then return {} end
-        if n == "dst_mcp/combat_lua_runtime" or n == "dst_mcp/combat_lua_weights" then error("force modimport fallback") end
+        if n == "dst_mcp/combat_lua_runtime" or n == "dst_mcp/combat_surface_weights" or n == "dst_mcp/combat_caves_weights" then error("force modimport fallback") end
         return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end
     end,
     GetStaticTime = function() return clock end, GetTimeRealSeconds = function() return clock end,
@@ -4519,7 +4520,7 @@ G = setmetatable({
     },
 }, {
     __index = function(_, k)
-        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" or k == "DST_MCP_Control" then
+        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" or k == "DST_MCP_CombatSurfaceWeights" or k == "DST_MCP_CombatCavesWeights" or k == "DST_MCP_Control" then
             error("variable '" .. tostring(k) .. "' is not declared")
         end
         return nil
@@ -4548,12 +4549,12 @@ modenv = setmetatable({
                 end,
             }
             return nil -- Build 768999 modimport discards return values!
-        elseif path:find("combat_lua_weights") then
+        elseif path:find("combat_surface_weights") or path:find("combat_caves_weights") then
             if not weights_available then error("missing weights") end
             modenv.DST_MCP_CombatLuaWeights = {
                 obs_schema_version = "combat_v2",
-                obs_schema_hash = "0x7630ce8f70c097ca",
-                engine_fingerprint = "0x6763d811e259bbfe",
+                obs_schema_hash = "0xa80246017155474f",
+                engine_fingerprint = "0x9ae4917ec3eddedf",
                 weights_sha256 = string.rep("b", 64),
                 policy_hz = 15,
             }
@@ -4564,7 +4565,7 @@ modenv = setmetatable({
     end,
 }, {
     __index = function(_, k)
-        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" or k == "DST_MCP_Control" then
+        if k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights" or k == "DST_MCP_CombatSurfaceWeights" or k == "DST_MCP_CombatCavesWeights" or k == "DST_MCP_Control" then
             error("variable '" .. tostring(k) .. "' is not declared")
         end
         return nil
@@ -4701,8 +4702,8 @@ local G = {loadstring = load, load = load, math = math, string = string, table =
 local M = assert(load(RT_SRC, "@rt", "t", setmetatable({GLOBAL = G}, {__index = _G})))()
 local ok, err = pcall(M.load, {
     obs_schema_version = "combat_v2",
-    obs_schema_hash = "0x7630ce8f70c097ca",
-    engine_fingerprint = "0x6763d811e259bbfe",
+    obs_schema_hash = "0xa80246017155474f",
+    engine_fingerprint = "0x9ae4917ec3eddedf",
     config = {arch_variant = "cross_attn_lr_gru", d_model = 64, hidden_dim = 64, gru_rank = 16, num_heads = 4, ray_conv_ch = 16, ray_feat_dim = 16, species_emb_dim = 8, anim_emb_dim = 8, hazard_emb_dim = 8, loot_emb_dim = 8, ptr_dim = 32},
     qweights_b64 = "AAAA",
     layers = {}, norms = {}, scalars = {},
@@ -4718,19 +4719,19 @@ local fr_tb = enc.extract_frame({
     },
     hazards = {}, loot = {},
 })
--- MOB_OFFSET=84 (+1 in Lua = 85), anim one-hot starts at +16 (0-based) => index 85+16=101 for ANIM_IDLE(0), slot 1 = 101+32=133
-assert(fr_tb.obs[101] == 1.0, "Expected idle_blink -> ANIM_IDLE(0), got " .. tostring(fr_tb.obs[101]))
-assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostring(fr_tb.obs[133]))
+-- rev 14: MOB_OFFSET=85 (+1 in Lua = 86), anim one-hot starts at +16 (0-based) => index 86+16=102 for ANIM_IDLE(0), slot 1 = 102+33=135
+assert(fr_tb.obs[102] == 1.0, "Expected idle_blink -> ANIM_IDLE(0), got " .. tostring(fr_tb.obs[102]))
+assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostring(fr_tb.obs[135]))
 `));
   assert.equal(qwbStatus, 0, qwbStatus === 0 ? '' : to_jsstring(lua.lua_tostring(qwbL, -1)));
 
   // 2) P2: verifyLuaPolicy rejects mismatched expectedWeightsSha256 + GameBridge.armCombatBackend updates hz 10 -> 15 on tasks/play transition!
   const goodLuaInfo = {
-    ready: true, obs_schema_version: 'combat_v2', obs_schema_hash: '0x7630ce8f70c097ca',
-    engine_fingerprint: '0x6763d811e259bbfe', weights_sha256: 'a'.repeat(64), policy_hz: 15,
+    ready: true, shard: 'surface', obs_schema_version: 'combat_v2', obs_schema_hash: '0xa80246017155474f',
+    engine_fingerprint: '0x9ae4917ec3eddedf', weights_sha256: 'a'.repeat(64), policy_hz: 15,
   };
   await assert.rejects(() => verifyLuaPolicy(goodLuaInfo, {
-    expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x6763d811e259bbfe' },
+    expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x9ae4917ec3eddedf' },
     expectedWeightsSha256: 'b'.repeat(64),
   }), /weights_sha256/);
 
@@ -4775,11 +4776,11 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     );
     await assert.rejects(
       () => verifyLuaPolicy(goodLuaInfo, {
-        expectedHashes: { obs_schema_hash: '0x7630ce8f70c097ca', engine_fingerprint: '0x6763d811e259bbfe' },
+        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x9ae4917ec3eddedf' },
         expectedWeightsSha256: null,
         requirePinnedWeights: true,
       }),
-      /Could not pin combat_lua_weights\.lua/,
+      /Could not pin combat_surface_weights\.lua/,
       '#295 P2: verifyLuaPolicy(requirePinnedWeights=true) must fail closed when no weights file exists',
     );
 
@@ -4789,7 +4790,7 @@ assert(fr_tb.obs[133] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.24.2' },
+      lifecycle: 'in_game', adapter: { version: '0.25.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5018,13 +5019,13 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.24.2' },
+      lifecycle: 'in_game', adapter: { version: '0.25.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
       targets: [], threats: [],
     };
-    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x6763d811e259bbfe', obs_schema_hash: '0x7630ce8f70c097ca' });
+    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x9ae4917ec3eddedf', obs_schema_hash: '0xa80246017155474f' });
 
     const runMockScenario = async (scenarioName, initialMobs, receiptReason, killCount, armorPct = 1) => {
       const armedBase = {
@@ -5412,12 +5413,14 @@ test('Adapter 0.22.6+ / 0.23.0 P1-1..P1-4 regressions: 36u exclusions, UI pause 
   const jsonSource = loadInstalledJson(t);
   if (!jsonSource) return;
 
-  // P1-4a: buildIdentity hashes committed control.lua + combat_lua_runtime.lua + combat_lua_weights.lua (no retired combat.lua)
+  // P1-4a: buildIdentity hashes committed control.lua + combat_lua_runtime.lua + dual-shard combat_{surface,caves}_weights.lua
   const idInfo = await buildIdentity();
   assert.match(idInfo.sha256, /^[a-f0-9]{64}$/);
   assert.match(idInfo.files['mod/scripts/dst_mcp/control.lua'], /^[a-f0-9]{64}$/);
   assert.match(idInfo.files['mod/scripts/dst_mcp/combat_lua_runtime.lua'], /^[a-f0-9]{64}$/);
-  assert.match(idInfo.files['mod/scripts/dst_mcp/combat_lua_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.match(idInfo.files['mod/scripts/dst_mcp/combat_surface_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.match(idInfo.files['mod/scripts/dst_mcp/combat_caves_weights.lua'], /^[a-f0-9]{64}$/);
+  assert.equal(Object.hasOwn(idInfo.files, 'mod/scripts/dst_mcp/combat_lua_weights.lua'), false);
   assert.equal(Object.hasOwn(idInfo.files, 'mod/scripts/dst_mcp/combat.lua'), false);
 
   // P1-1: 36u clear_hostiles fallback excludes harmless sanity shadows, hostile-tagged structures/hives, and mob_policy ignored mobs
@@ -5993,4 +5996,374 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.eats_while_glowing, 1, '#459: Active glowberry light (>22s) must block EAT_GLOWBERRY even past 2.0s cooldown');
   assert.equal(out.faded_glow_rem, 16, '#459: Faded wormlight_light_lesser radius=0.8 must report glow_rem=16s');
   assert.equal(out.eats_after_fade_lantern, 2, '#459: Holding lantern with glow_rem<=22s must cleanly permit 1 fresh glowberry eat');
+});
+
+test('Adapter 0.25.0 (rev 14): dual-shard surface/caves weight loader + eager unload, Marotter (otter) + anims + neutral force, orangestaff passive-only, yellowamulet/eyebrellahat/raincoat protection, and #558 lantern guard', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const out = runLuaSandbox(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, real_clock = 50.0, 200.0
+local postinit, exchange_tick, crl_task = nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local is_cave_shard = false
+local sent_rpcs = {}
+local sent_frames = {}
+local next_resp_queue = {}
+local import_log = {}
+local function noop() end
+
+local function make_item(guid, prefab, pct, stack)
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        GetDisplayName = function() return prefab end,
+        replica = {
+            inventoryitem = {classified = {percentused = {value = function() return math.floor((pct or 1) * 100 + 0.5) end}}},
+            stackable = stack and {StackSize = function() return stack end, MaxSize = function() return 40 end, IsFull = function() return false end} or nil,
+        },
+    }
+end
+
+local it_spear = make_item(301, "spear", 0.90)
+local it_orangestaff = make_item(302, "orangestaff", 0.50)
+local it_eyebrella = make_item(303, "eyebrellahat", 0.90)
+local it_yellowamulet = make_item(304, "yellowamulet", 0.85)
+local it_raincoat = make_item(305, "raincoat", 0.85)
+local it_hat = make_item(306, "footballhat", 0.95)
+local it_suit = make_item(307, "armorwood", 0.95)
+local it_lantern = make_item(308, "lantern", 0.70)
+
+local eq_hands, eq_head, eq_body = it_spear, it_eyebrella, it_suit
+local inv_items = {it_orangestaff, it_hat, it_suit, it_lantern}
+
+local player_ent = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end, HasTag = function() return false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, o) local ox, _, oz = o.Transform:GetWorldPosition(); return ox * ox + oz * oz end,
+    GetPhysicsRadius = function() return 0.5 end,
+    GetMoisture = function() return 0 end, GetMaxMoisture = function() return 100 end,
+    IsInLight = function() return true end, LightWatcher = {GetLightValue = function() return 0.9 end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {
+            IsBusy = function() return false end, IsEnabled = function() return true end,
+            ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end},
+        sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1.0 end},
+        combat = {CanTarget = function() return true end},
+        builder = {KnowsRecipe = function() return true end, CanBuild = function() return true end, CanLearn = function() return true end, IsBuildBuffered = function() return false end, HasIngredients = function() return true end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return 15 end, IsFull = function() return false end, GetActiveItem = function() return nil end,
+            GetEquips = function() return {hands = eq_hands, head = eq_head, body = eq_body} end,
+            GetEquippedItem = function(_, s) if s == "hands" then return eq_hands elseif s == "head" then return eq_head elseif s == "body" then return eq_body end return nil end,
+            GetItems = function() return inv_items end,
+        },
+    },
+}
+
+local otter_valid = true
+local otter_anim = "bite"
+local otter_ent = {
+    GUID = 7001, prefab = "otter",
+    IsValid = function() return otter_valid end, GetDisplayName = function() return "Marotter" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) return tg == "animal" or tg == "attack" end,
+    Transform = {GetWorldPosition = function() return 3.0, 0, 0.0 end, GetRotation = function() return 180 end},
+    GetPhysicsRadius = function() return 0.5 end,
+    AnimState = {IsCurrentAnimation = function(_, n) return n == otter_anim end, GetCurrentAnimationFrame = function() return 4 end},
+    replica = {combat = {GetTarget = function() return player_ent end}},
+}
+local ground_lantern = {
+    GUID = 7002, prefab = "lantern",
+    IsValid = function() return true end, GetDisplayName = function() return "Lantern" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function() return false end,
+    Transform = {GetWorldPosition = function() return 1.5, 0, 0.0 end, GetRotation = function() return 0 end},
+    Light = {IsEnabled = function() return true end, GetRadius = function() return 4.2 end, GetCalculatedRadius = function() return 4.2 end},
+}
+local world_ents = {player_ent, otter_ent, ground_lantern}
+local ents_by_guid = {[1001] = player_ent, [7001] = otter_ent, [7002] = ground_lantern}
+
+local rpc_names = {[1]="DirectWalking",[2]="StopWalking",[3]="LeftClick",[4]="RightClick",[5]="AttackButton",[6]="UseItemFromInvTile",[7]="DropItemFromInvTile",[8]="MakeRecipeFromMenu",[9]="StopControl"}
+local action_names = {[1]="WALKTO",[2]="ATTACK",[3]="EQUIP",[4]="UNEQUIP",[5]="PICKUP"}
+
+local G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+    math = math, table = table, string = string, tostring = tostring, type = type, rawget = rawget, rawset = rawset,
+    loadstring = load, load = load, json = jsonenv, FRAMES = 1/30,
+    package = {loaded = {}},
+    require = function(n)
+        if n == "screens/redux/scrapbookdata" then return {} end
+        return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end
+    end,
+    GetStaticTime = function() return clock end, GetTimeRealSeconds = function() return clock end,
+    walltime = function() real_clock = real_clock + 0.001; return real_clock end,
+    Vector3 = function(x,y,z) return {x=x,y=y,z=z} end,
+    BufferedAction = function(d,t,a,i,p) return {doer=d,target=t,action=a,invobject=i,pos=p} end,
+    EQUIPSLOTS = {HANDS="hands",HEAD="head",BODY="body"}, CONTROL_ATTACK = 100,
+    RPC = {DirectWalking=1,StopWalking=2,LeftClick=3,RightClick=4,AttackButton=5,UseItemFromInvTile=6,DropItemFromInvTile=7,MakeRecipeFromMenu=8,StopControl=9},
+    ACTIONS = {WALKTO={code=1},ATTACK={code=2},EQUIP={code=3},UNEQUIP={code=4},PICKUP={code=5}},
+    AllRecipes = {armorwood={name="armorwood",product="armorwood",ingredients={},rpc_id=104}},
+    CanPrototypeRecipe = function() return true end, RoundBiasedUp = math.ceil,
+    Ents = ents_by_guid, ThePlayer = player_ent,
+    TheNet = {IsDedicated = function() return false end, GetServerName = function() return "dev" end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    TheInput = {OnControl=noop,OnMouseButton=noop,OnRawKey=noop},
+    TheWorld = {
+        HasTag = function(_, tg) return tg == "cave" and is_cave_shard end,
+        state = {cycles=1,time=0.2,phase="night",isfullmoon=false,season="autumn"},
+        Map = {IsPassableAtPoint = function() return true end},
+    },
+    TheSim = {
+        FindEntities = function()
+            local out = {}
+            for _, e in ipairs(world_ents) do if e:IsValid() then out[#out + 1] = e end end
+            return out
+        end,
+        GetLightAtPoint = function() return 1.0 end,
+        QueryServer = function(_, url, cb, _, body)
+            if url:find(":8766/exchange") then last_exchange_obs = jsonenv.decode(body); exchange_cb = cb
+            elseif url:find(":8769/act") then
+                sent_frames[#sent_frames + 1] = jsonenv.decode(body)
+                local r = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+                cb(jsonenv.encode_compliant(r), true, 200)
+            end
+        end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    SendRPCToServer = function(code, a1, a2, a3, a4, a5, a6)
+        local r = {rpc = rpc_names[code] or tostring(code)}
+        if r.rpc == "UseItemFromInvTile" then r.action = action_names[a1] or a1; r.item = a2 and a2.prefab or nil
+        elseif r.rpc == "DropItemFromInvTile" then r.item = a1 and a1.prefab or nil
+        elseif r.rpc == "LeftClick" then r.action = action_names[a1] or a1; r.target = a4 and a4.prefab or nil; r.controlmods = a6 end
+        sent_rpcs[#sent_rpcs + 1] = r
+    end,
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn=noop,RemoveOnUpdateFn=noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif period < 0.105 and last_exchange_obs ~= nil then crl_task = fn end
+            return {Cancel = noop}
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+
+local modenv
+modenv = {
+    GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        import_log[#import_log + 1] = path
+        if path:find("combat_lua_runtime") then
+            modenv.DST_MCP_CombatLua = {
+                create_engine = function(spec)
+                    return {
+                        reset = noop,
+                        step_frame = function() return {ok=true,active=true,move=0,move_dx=0,move_dz=0,verb=0,latency_ms=0.5} end,
+                        info = {
+                            arch_variant = "self_attn_gru", actor_params = 275000,
+                            weights_sha256 = spec.weights_sha256, policy_hz = 15, load_ms = 10.0,
+                            obs_schema_version = "combat_v2",
+                            obs_schema_hash = "0xa80246017155474f", engine_fingerprint = "0x9ae4917ec3eddedf",
+                        },
+                    }
+                end,
+            }
+            return nil
+        elseif path:find("combat_surface_weights") then
+            -- Both shard weight files set the SAME global DST_MCP_CombatLuaWeights (matching real export_lua.py)!
+            modenv.DST_MCP_CombatLuaWeights = {obs_schema_version = "combat_v2", weights_sha256 = string.rep("a", 64), policy_hz = 15}
+            return nil
+        elseif path:find("combat_caves_weights") then
+            modenv.DST_MCP_CombatLuaWeights = {obs_schema_version = "combat_v2", weights_sha256 = string.rep("c", 64), policy_hz = 15}
+            return nil
+        end
+        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        assert(load(src, "@" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+-- 1) Dual-shard loader: Surface -> Caves eager unload -> OnNetworkDisconnect unload!
+exchange_tick()
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}, combat_mode = {active = false, backend = "lua"}}), true, 200)
+exchange_tick()
+local surf_lua = last_exchange_obs.observation.combat_rl.lua
+local global_cleared_after_surf = (modenv.DST_MCP_CombatLuaWeights == nil)
+
+is_cave_shard = true
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}, combat_mode = {active = false, backend = "lua"}}), true, 200)
+exchange_tick()
+local caves_lua = last_exchange_obs.observation.combat_rl.lua
+local global_cleared_after_caves = (modenv.DST_MCP_CombatLuaWeights == nil)
+
+-- Switch to RL backend for deterministic verb tests on Marotter, orangestaff, yellowamulet, eyebrellahat, #558 lantern guard!
+is_cave_shard = false
+exchange_cb(jsonenv.encode_compliant({
+    ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"},
+    combat_mode = {active = true, backend = "rl", mode = "engage_target", target_ids = {"7001"}, url = "http://127.0.0.1:8769/act", hz = 10, activation_id = "rev14-act"},
+}), true, 200)
+
+-- Step A: Eyebrella + Armorwood + stowed orangestaff + Marotter (bite):
+-- verb 3 (EQUIP_BEST_HEAD_ARMOR) MUST be blocked to protect eyebrellahat while armorwood is intact!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 3}
+clock = clock + 1.5; crl_task()
+local frame_eyebrella = sent_frames[#sent_frames]
+local rpcs_after_v3_protected = #sent_rpcs
+
+-- Step B: verb 2 (EQUIP_SPEED_ITEM) equips orangestaff via UseItemFromInvTile(EQUIP) ONLY (never RightClick)!
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 2}
+clock = clock + 1.5; crl_task()
+local rpc_orangestaff = sent_rpcs[#sent_rpcs]
+
+-- Step C: Swap to yellowamulet + footballhat + Marotter anim=eat_pst -> move_speed_mult=1.20x, body_pct=0, verb 4 blocked!
+eq_head = it_hat
+eq_body = it_yellowamulet
+otter_anim = "eat_pst"
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 4}
+clock = clock + 1.5; crl_task()
+local frame_magi = sent_frames[#sent_frames]
+local rpcs_after_v4_protected = #sent_rpcs
+
+-- Step D: Attack Marotter (otter) -> controlmods == 2 (combat_neutral_force)!
+otter_anim = "pickup"
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 20, target_id = "7001"}
+clock = clock + 1.5; crl_task()
+local frame_pickup = sent_frames[#sent_frames]
+local rpc_attack_otter = sent_rpcs[#sent_rpcs]
+
+-- Step E: #558 Lantern Guard:
+--   E1) With Marotter visible, verb 8 (DROP_LANTERN) succeeds -> sets last_lantern_drop_t!
+--   E2) +0.4s later (<1.0s), verb 9 (PICKUP_LANTERN) MUST be blocked!
+--   E3) +1.1s after drop (>=1.0s), verb 9 (PICKUP_LANTERN) succeeds!
+--   E4) +0.4s after pickup (<1.0s), verb 8 (DROP_LANTERN) MUST be blocked!
+--   E5) Hide Marotter (0 visible mobs) & advance +1.5s (>=1.0s): verb 8 (DROP_LANTERN) MUST STILL be blocked when 0 mobs are visible!
+--   E6) With 0 mobs visible & >=1.0s past drop, verb 9 (PICKUP_LANTERN) MUST STILL work for post-fight recovery!
+local function has_rpc_since(start_idx, rpc_name, action_name)
+    for i = start_idx + 1, #sent_rpcs do
+        local r = sent_rpcs[i]
+        if r.rpc == rpc_name and (action_name == nil or r.action == action_name) then return true end
+    end
+    return false
+end
+
+local rpcs_before_drop1 = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 8}
+clock = clock + 1.5; crl_task()
+local drop1_rpc = has_rpc_since(rpcs_before_drop1, "DropItemFromInvTile") and "DropItemFromInvTile" or nil
+
+local rpcs_before_fast_pickup = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 9}
+clock = clock + 0.4; crl_task()
+local fast_pickup_sent = has_rpc_since(rpcs_before_fast_pickup, "LeftClick", "PICKUP")
+
+local rpcs_before_ok_pickup = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 9}
+clock = clock + 0.8; crl_task()
+local ok_pickup_rpc = has_rpc_since(rpcs_before_ok_pickup, "LeftClick", "PICKUP") and "PICKUP" or nil
+
+local rpcs_before_fast_drop = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 8}
+clock = clock + 0.4; crl_task()
+local fast_drop_sent = has_rpc_since(rpcs_before_fast_drop, "DropItemFromInvTile")
+
+otter_valid = false
+local rpcs_before_empty_drop = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 8}
+clock = clock + 0.8; crl_task()
+local empty_drop_sent = has_rpc_since(rpcs_before_empty_drop, "DropItemFromInvTile")
+
+-- E6: Post-fight lantern pickup with 0 mobs visible still works!
+local rpcs_before_empty_pickup = #sent_rpcs
+next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 9}
+clock = clock + 0.2; crl_task()
+local empty_pickup_rpc = has_rpc_since(rpcs_before_empty_pickup, "LeftClick", "PICKUP") and "PICKUP" or nil
+
+-- Finally switch back to backend="lua", verify loaded, then trigger OnNetworkDisconnect -> must eagerly unload active Lua engine!
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}, combat_mode = {active = false, backend = "lua"}}), true, 200)
+exchange_tick()
+local pre_disc_ready = last_exchange_obs.observation.combat_rl.lua.ready
+exchange_cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq, control = {bridge_id = "b1", intent = "release"}}), true, 200)
+G.OnNetworkDisconnect()
+exchange_tick()
+local post_disc_lua = last_exchange_obs.observation.combat_rl.lua
+
+TEST_RESULT = jsonenv.encode_compliant({
+    surf_lua = surf_lua,
+    caves_lua = caves_lua,
+    global_cleared_after_surf = global_cleared_after_surf,
+    global_cleared_after_caves = global_cleared_after_caves,
+    pre_disc_ready = pre_disc_ready,
+    post_disc_ready = post_disc_lua and post_disc_lua.ready,
+    frame_eyebrella = frame_eyebrella,
+    rpcs_after_v3_protected = rpcs_after_v3_protected,
+    rpc_orangestaff = rpc_orangestaff,
+    frame_magi = frame_magi,
+    rpcs_after_v4_protected = rpcs_after_v4_protected,
+    frame_pickup = frame_pickup,
+    rpc_attack_otter = rpc_attack_otter,
+    drop1_rpc = drop1_rpc,
+    fast_pickup_sent = fast_pickup_sent,
+    ok_pickup_rpc = ok_pickup_rpc,
+    fast_drop_sent = fast_drop_sent,
+    empty_drop_sent = empty_drop_sent,
+    empty_pickup_rpc = empty_pickup_rpc,
+})
+`);
+
+  assert.equal(out.surf_lua.ready, true);
+  assert.equal(out.surf_lua.shard, 'surface');
+  assert.equal(out.surf_lua.weights_sha256, 'a'.repeat(64));
+  assert.equal(out.global_cleared_after_surf, true, 'must clear DST_MCP_CombatLuaWeights after loading surface weights');
+  assert.equal(out.caves_lua.ready, true);
+  assert.equal(out.caves_lua.shard, 'caves');
+  assert.equal(out.caves_lua.weights_sha256, 'c'.repeat(64), 'shard switch must eagerly unload surface and load caves weights with zero global collision');
+  assert.equal(out.global_cleared_after_caves, true, 'must clear DST_MCP_CombatLuaWeights after loading caves weights');
+  assert.equal(out.pre_disc_ready, true, 'Lua engine must be loaded before OnNetworkDisconnect');
+  assert.equal(out.post_disc_ready, false, 'OnNetworkDisconnect must eagerly unload active combat_rl Lua engine');
+
+  assert.equal(out.frame_eyebrella.p.is_insulated, true);
+  assert.equal(out.frame_eyebrella.p.head_insulated, true);
+  assert.equal(out.frame_eyebrella.p.head_pct, 0);
+  assert.equal(out.frame_eyebrella.p.has_speed_item, true, 'stowed orangestaff must register as speed item');
+  assert.equal(out.frame_eyebrella.p.speed_item_bonus, 0.25);
+  assert.equal(out.frame_eyebrella.mobs[0].prefab, 'otter');
+  assert.equal(out.frame_eyebrella.mobs[0].anim, 'bite');
+  assert.equal(out.rpcs_after_v3_protected, 0, 'verb 3 must NOT overwrite eyebrellahat while armorwood is intact');
+  assert.deepEqual(out.rpc_orangestaff, { rpc: 'UseItemFromInvTile', action: 'EQUIP', item: 'orangestaff' });
+
+  assert.equal(out.frame_magi.p.wearing_yellowamulet, true);
+  assert.equal(out.frame_magi.p.body_pct, 0);
+  assert.equal(out.frame_magi.p.move_speed_mult, 1.2);
+  assert.equal(out.frame_magi.mobs[0].anim, 'eat_pst');
+  assert.equal(out.rpcs_after_v4_protected, 1, 'verb 4 must NOT overwrite yellowamulet while footballhat is intact');
+
+  assert.equal(out.frame_pickup.mobs[0].anim, 'pickup');
+  assert.equal(out.rpc_attack_otter.rpc, 'LeftClick');
+  assert.equal(out.rpc_attack_otter.action, 'ATTACK');
+  assert.equal(out.rpc_attack_otter.target, 'otter');
+  assert.equal(out.rpc_attack_otter.controlmods, 2, 'Marotter (otter) must use neutral force-attack controlmods=2');
+
+  assert.equal(out.drop1_rpc, 'DropItemFromInvTile', '#558: DROP_LANTERN allowed when >=1 mob visible');
+  assert.equal(out.fast_pickup_sent, false, '#558: PICKUP_LANTERN blocked within <1.0s of drop');
+  assert.equal(out.ok_pickup_rpc, 'PICKUP', '#558: PICKUP_LANTERN allowed once >=1.0s after drop');
+  assert.equal(out.fast_drop_sent, false, '#558: DROP_LANTERN blocked within <1.0s of pickup');
+  assert.equal(out.empty_drop_sent, false, '#558: DROP_LANTERN blocked when 0 mobs are visible');
+  assert.equal(out.empty_pickup_rpc, 'PICKUP', '#558: post-fight PICKUP_LANTERN still allowed when 0 mobs are visible');
 });
