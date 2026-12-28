@@ -23,7 +23,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.26.0"
+local adapter_version = "0.27.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -76,7 +76,7 @@ local combat_rl = {
     lua_mod = nil, lua_engine = nil, lua_info = nil, lua_shard = nil, lua_error = nil,
     last_lantern_drop_t = -99, last_lantern_pickup_t = -99,
     health_before = nil, damage_taken = 0, last_hp = nil,
-    displaced_backpack_id = nil, ground_lantern_id = nil, ground_torch_ids = {},
+    displaced_backpack_id = nil, ground_lantern_id = nil, dropped_lantern_id = nil, ground_torch_ids = {},
     last_receipt = nil, receipt_seq = 0, clear_since = nil,
 }
 local cave_light = {}
@@ -8677,18 +8677,45 @@ do
                 end
             end
         end
-        if cleared and mode ~= "evade_and_escape" and type(frame.loot) == "table" and #frame.loot > 0 then
+        if cleared and mode ~= "evade_and_escape" then
             local has_pending_loot = false
             local free_s = (frame.p and frame.p.inv and frame.p.inv.free_slots) or 0
             local lmode = combat_rl.loot_mode or "urgent_only"
-            for _, it in ipairs(frame.loot) do
-                local high_prio = (it.dropped_gear == true)
-                    or (lmode ~= "none" and it.urgent == true)
-                    or ((lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
-                if high_prio and it.can_see == true and not it.in_fire_danger then
-                    local ld2 = ((it.x or 0) - px)^2 + ((it.z or 0) - pz)^2
-                    if it.can_pickup_now == true or (ld2 <= 144.0 and free_s > 0) then
-                        has_pending_loot = true; break
+            if type(frame.loot) == "table" and #frame.loot > 0 then
+                for _, it in ipairs(frame.loot) do
+                    local high_prio = (it.dropped_gear == true)
+                        or (lmode ~= "none" and it.urgent == true)
+                        or ((lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
+                    if high_prio and it.can_see == true and not it.in_fire_danger then
+                        local ld2 = ((it.x or 0) - px)^2 + ((it.z or 0) - pz)^2
+                        if it.can_pickup_now == true or (ld2 <= 144.0 and free_s > 0) then
+                            has_pending_loot = true; break
+                        end
+                    end
+                end
+            end
+            -- rev 15 (#613/#649): hold handoff post-clear while Wilson's recoverable dropped lantern stays on the ground.
+            local carrying_lantern = (frame.p and frame.p.inv and frame.p.inv.has_lantern == true) or false
+            local wanted_lantern_id = combat_rl.dropped_lantern_id or ((not carrying_lantern) and combat_rl.ground_lantern_id or nil)
+            if not has_pending_loot and free_s > 0 and wanted_lantern_id ~= nil and type(frame.hazards) == "table" then
+                local gl_h = nil
+                for _, h in ipairs(frame.hazards) do
+                    if h.prefab == "lantern" and h.id == wanted_lantern_id then
+                        gl_h = h; break
+                    end
+                end
+                if gl_h and gl_h.can_see == true then
+                    local ld2 = ((gl_h.x or 0) - px)^2 + ((gl_h.z or 0) - pz)^2
+                    if ld2 <= 144.0 then
+                        local gl_in_fire = false
+                        for _, fh in ipairs(frame.hazards) do
+                            if fh.prefab == "houndfire" or fh.prefab == "fire" then
+                                if (((fh.x or 0) - (gl_h.x or 0))^2 + ((fh.z or 0) - (gl_h.z or 0))^2) <= 12.25 then
+                                    gl_in_fire = true; break
+                                end
+                            end
+                        end
+                        if not gl_in_fire then has_pending_loot = true end
                     end
                 end
             end
@@ -9182,6 +9209,7 @@ do
                     combat_rl.verb_cd[9] = math.max(combat_rl.verb_cd[9] or 0, t + 1.0)
                     crl_commit_non_loco(false)
                     combat_rl.ground_lantern_id = tostring(it.GUID)
+                    combat_rl.dropped_lantern_id = tostring(it.GUID)
                     if combat_rl.restore_hands then
                         if combat_rl.restore_hands.prefab == "lantern" then combat_rl.restore_hands = nil
                         else combat_rl.restore_hands.after = math.max(combat_rl.restore_hands.after, t + 0.25) end
@@ -9585,6 +9613,7 @@ do
         combat_rl.crafts_performed = {}
         combat_rl.last_remaining_wanted_loot = {}
         combat_rl.ground_lantern_id = nil
+        combat_rl.dropped_lantern_id = nil
         combat_rl.ground_torch_ids = {}
         combat_rl.dropped_gear = {}
         combat_rl.displaced_backpack_id = nil
@@ -9718,6 +9747,7 @@ do
         combat_rl.rtt_max_ms = nil
         combat_rl.displaced_backpack_id = nil
         combat_rl.ground_lantern_id = nil
+        combat_rl.dropped_lantern_id = nil
         combat_rl.ground_torch_ids = {}
         combat_rl.dropped_gear = {}
         combat_rl.clear_since = nil

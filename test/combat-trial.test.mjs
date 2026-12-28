@@ -254,7 +254,7 @@ async function readyLuaInfo() {
     ready: true, shard: 'surface', arch_variant: 'self_attn_gru', actor_params: 271167,
     weights_sha256, policy_hz: 15, load_ms: 480,
     obs_schema_version: 'combat_v2', obs_schema_hash: '0xa80246017155474f',
-    engine_fingerprint: '0x9ae4917ec3eddedf',
+    engine_fingerprint: '0xefc7d59bdea84cfa',
   };
 }
 
@@ -632,13 +632,13 @@ test('scoring refuses an old running bridge or native adapter revision', async (
   await assert.rejects(verifyRuntimeBuild({ ...state, observation: { adapter: { version: 'old' } } }), /restart the client/);
 });
 
-test('Adapter 0.26.0 pins verified r7 dual-shard surface and caves Lua weight SHA-256 locks', async () => {
+test('Adapter 0.27.0 pins verified r8 (rev 15) dual-shard surface and caves Lua weight SHA-256 locks', async () => {
   assert.equal(
     await readExpectedLuaWeightsSha256({ shard: 'surface' }),
-    'd06005cedf313c045ded10f719d5bdb6687b6a3ff0e2fae7aa41fedcd53ca4b2',
+    'f783c7be6b8a688b372df346fccf9e8b3df5ebb14ae6d3fcd976f02eb6c28c77',
   );
   assert.equal(
     await readExpectedLuaWeightsSha256({ shard: 'caves' }),
-    '0dde694c496fce58103d12ef5e65bba96ee76bd00f36a058de017094e80725d8',
+    '7781c8a59083b8499e4444515e9c76359409e65c4ccd830658acdf9ba18045b0',
   );
 });

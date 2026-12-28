@@ -781,7 +781,7 @@ test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapU
   try {
     const baseObs = {
       lifecycle: 'in_game',
-      adapter: { version: '0.26.0', capabilities: ['observed_map', 'poi_watch', 'map_lua'] },
+      adapter: { version: '0.27.0', capabilities: ['observed_map', 'poi_watch', 'map_lua'] },
       world: { id: 'w-lua-1', shard: 'surface', day: 1, phase: 'day' },
       player: { x: 4, z: -8, health: { current: 150 } },
       terrain: { x: 4, z: -8, tile: 6, passable: true, tile_center: { x: 2, z: -6 } },

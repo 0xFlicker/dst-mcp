@@ -2,7 +2,7 @@
 -- 100% DST Client Mod Sandbox Legal: uses ONLY `GLOBAL` standard libraries (no `io`, `os`, `ffi`).
 -- Zero per-step inference allocations (`0.0000 KB`/step GC delta in `policy.step`), active-token
 -- pruned (`N=1..37`), strictly <= 25 upvalues per closure (stock Lua 5.1 limit = 60),
--- exact `sim/combat_train/dataset.py` (`REV 14`, `SPECIES_COUNT=43`) 1:1 observation & legality-mask parity.
+-- exact `sim/combat_train/dataset.py` (`REV 15`, `SPECIES_COUNT=43`) 1:1 observation & legality-mask parity.
 --
 -- Public API (exported as both `DST_MCP_CombatLua` in mod env and returned table):
 --   M.load(spec, G, opts)           -> low-level `int8 RK` policy `{reset, step(obs, mm, vm), ...}`
@@ -14,7 +14,7 @@ local G_DEFAULT = GLOBAL
 local M = {}
 M.OBS_SCHEMA_VERSION = "combat_v2"
 M.EXPECTED_OBS_SCHEMA_HASH = "0xa80246017155474f"
-M.EXPECTED_ENGINE_FINGERPRINT = "0x9ae4917ec3eddedf"
+M.EXPECTED_ENGINE_FINGERPRINT = "0xefc7d59bdea84cfa"
 M.NUM_SPECIES = 43
 M.OBS_DIM = 965
 M.MOVE_ACTIONS = 17
@@ -2762,7 +2762,7 @@ local function create_encoder_impl(env, opts)
             if can_inst and has_lantern_carried and lantern_pct > 0.0 and hands ~= "lantern" then vmask[7] = 1 end
             if can_inst and torch_cnt > 0 and hands ~= "torch" then vmask[8] = 1 end
             if can_inst and has_lantern_carried and lantern_pct > 0.0 and (not has_ground_lantern_any) then vmask[9] = 1 end
-            if can_inst and near_vis_lantern then vmask[10] = 1 end
+            if can_inst and near_vis_lantern and inv_free_slots > 0 then vmask[10] = 1 end
             if can_item and torch_skill and torch_cnt > 0 then vmask[11] = 1 end
             if can_item and near_vis_torch then vmask[12] = 1 end
             local carried_needs_fuel = has_lantern_carried and lantern_pct < 0.995

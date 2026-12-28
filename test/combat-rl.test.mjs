@@ -335,7 +335,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.26.0", "Expected adapter version 0.26.0")
+assert(last_exchange_obs.observation.adapter.version == "0.27.0", "Expected adapter version 0.27.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +386,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.26.0');
+  assert.equal(out.adapter_version, '0.27.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -3926,7 +3926,7 @@ test('Adapter 0.22.0 combat_backend="lua": 15 Hz in-frame int8 RK E2E (0 HTTP ca
       weights_sha256: shaM?.[1]?.toLowerCase() ?? null,
       arch_variant: archM?.[1] ?? null,
       obs_schema_hash: obsM?.[1]?.toLowerCase() ?? '0xa80246017155474f',
-      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0x9ae4917ec3eddedf',
+      engine_fingerprint: engM?.[1]?.toLowerCase() ?? '0xefc7d59bdea84cfa',
     };
 
     const runtimeSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
@@ -4224,7 +4224,7 @@ TEST_RESULT = jsonenv.encode_compliant({
       assert.equal(okOut.prewarm.lua.shard, 'surface');
       assert.equal(okOut.prewarm.lua.obs_schema_version, 'combat_v2');
       assert.equal(okOut.prewarm.lua.obs_schema_hash, '0xa80246017155474f');
-      assert.equal(okOut.prewarm.lua.engine_fingerprint, '0x9ae4917ec3eddedf');
+      assert.equal(okOut.prewarm.lua.engine_fingerprint, '0xefc7d59bdea84cfa');
       assert.equal(okOut.prewarm.lua.weights_sha256, exportedMeta.weights_sha256);
       assert.equal(okOut.prewarm.lua.arch_variant, exportedMeta.arch_variant);
       assert.equal(okOut.armed.active, true);
@@ -4243,12 +4243,12 @@ TEST_RESULT = jsonenv.encode_compliant({
 
       // verifyLuaPolicy accepts valid lua metadata and rejects mismatched hashes
       const verified = await verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x9ae4917ec3eddedf' },
+        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0xefc7d59bdea84cfa' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       });
       assert.equal(verified.weights_sha256, exportedMeta.weights_sha256);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
-        expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0x9ae4917ec3eddedf' },
+        expectedHashes: { obs_schema_hash: '0xdeadbeef', engine_fingerprint: '0xefc7d59bdea84cfa' },
         expectedWeightsSha256: exportedMeta.weights_sha256,
       }), /obs_schema_hash/);
       await assert.rejects(() => verifyLuaPolicy(okOut.prewarm.lua, {
@@ -4554,7 +4554,7 @@ modenv = setmetatable({
             modenv.DST_MCP_CombatLuaWeights = {
                 obs_schema_version = "combat_v2",
                 obs_schema_hash = "0xa80246017155474f",
-                engine_fingerprint = "0x9ae4917ec3eddedf",
+                engine_fingerprint = "0xefc7d59bdea84cfa",
                 weights_sha256 = string.rep("b", 64),
                 policy_hz = 15,
             }
@@ -4703,7 +4703,7 @@ local M = assert(load(RT_SRC, "@rt", "t", setmetatable({GLOBAL = G}, {__index = 
 local ok, err = pcall(M.load, {
     obs_schema_version = "combat_v2",
     obs_schema_hash = "0xa80246017155474f",
-    engine_fingerprint = "0x9ae4917ec3eddedf",
+    engine_fingerprint = "0xefc7d59bdea84cfa",
     config = {arch_variant = "cross_attn_lr_gru", d_model = 64, hidden_dim = 64, gru_rank = 16, num_heads = 4, ray_conv_ch = 16, ray_feat_dim = 16, species_emb_dim = 8, anim_emb_dim = 8, hazard_emb_dim = 8, loot_emb_dim = 8, ptr_dim = 32},
     qweights_b64 = "AAAA",
     layers = {}, norms = {}, scalars = {},
@@ -4728,10 +4728,10 @@ assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
   // 2) P2: verifyLuaPolicy rejects mismatched expectedWeightsSha256 + GameBridge.armCombatBackend updates hz 10 -> 15 on tasks/play transition!
   const goodLuaInfo = {
     ready: true, shard: 'surface', obs_schema_version: 'combat_v2', obs_schema_hash: '0xa80246017155474f',
-    engine_fingerprint: '0x9ae4917ec3eddedf', weights_sha256: 'a'.repeat(64), policy_hz: 15,
+    engine_fingerprint: '0xefc7d59bdea84cfa', weights_sha256: 'a'.repeat(64), policy_hz: 15,
   };
   await assert.rejects(() => verifyLuaPolicy(goodLuaInfo, {
-    expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x9ae4917ec3eddedf' },
+    expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0xefc7d59bdea84cfa' },
     expectedWeightsSha256: 'b'.repeat(64),
   }), /weights_sha256/);
 
@@ -4776,7 +4776,7 @@ assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     );
     await assert.rejects(
       () => verifyLuaPolicy(goodLuaInfo, {
-        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0x9ae4917ec3eddedf' },
+        expectedHashes: { obs_schema_hash: '0xa80246017155474f', engine_fingerprint: '0xefc7d59bdea84cfa' },
         expectedWeightsSha256: null,
         requirePinnedWeights: true,
       }),
@@ -4790,7 +4790,7 @@ assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.26.0' },
+      lifecycle: 'in_game', adapter: { version: '0.27.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5019,13 +5019,13 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.26.0' },
+      lifecycle: 'in_game', adapter: { version: '0.27.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
       targets: [], threats: [],
     };
-    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0x9ae4917ec3eddedf', obs_schema_hash: '0xa80246017155474f' });
+    const mockHealth = async () => ({ ok: true, engine_fingerprint: '0xefc7d59bdea84cfa', obs_schema_hash: '0xa80246017155474f' });
 
     const runMockScenario = async (scenarioName, initialMobs, receiptReason, killCount, armorPct = 1) => {
       const armedBase = {
@@ -6179,7 +6179,7 @@ modenv = {
                             arch_variant = "self_attn_gru", actor_params = 275000,
                             weights_sha256 = spec.weights_sha256, policy_hz = 15, load_ms = 10.0,
                             obs_schema_version = "combat_v2",
-                            obs_schema_hash = "0xa80246017155474f", engine_fingerprint = "0x9ae4917ec3eddedf",
+                            obs_schema_hash = "0xa80246017155474f", engine_fingerprint = "0xefc7d59bdea84cfa",
                         },
                     }
                 end,
@@ -6366,4 +6366,288 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.equal(out.fast_drop_sent, false, '#558: DROP_LANTERN blocked within <1.0s of pickup');
   assert.equal(out.empty_drop_sent, false, '#558: DROP_LANTERN blocked when 0 mobs are visible');
   assert.equal(out.empty_pickup_rpc, 'PICKUP', '#558: post-fight PICKUP_LANTERN still allowed when 0 mobs are visible');
+});
+
+test('Adapter 0.27.0 (rev 15): EXPECTED_ENGINE_FINGERPRINT=0xefc7d59bdea84cfa, V_PICKUP_LANTERN inv_free_slots>0 gate, and ground_lantern_id post-clear loot_hold', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const rtSource = readFileSync(join(project, 'mod/scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8');
+  const out = runLuaSandbox(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+-- Part 1: Direct combat_lua_runtime.lua rev 15 fingerprint + V_PICKUP_LANTERN inv_free_slots > 0 mask gate
+local rt_env = setmetatable({GLOBAL = _G}, {__index = _G})
+local rt = assert(load(${JSON.stringify(rtSource)}, "@combat_lua_runtime.lua", "t", rt_env))()
+local enc = rt.create_encoder(_G)
+local function mk_lan_frame(free_slots)
+    return {
+        sim_t = 10.0, lc = "in_game",
+        world = {shard = "surface", phase = "night"},
+        goal = {mode = "engage_target"},
+        p = {x = 0, z = 0, hp = 150, hun = 150, san = 150, hands = "hambat", hands_pct = 1.0, inv = {free_slots = free_slots}},
+        mobs = {},
+        hazards = {{id = "5001", prefab = "lantern", x = 1.5, z = 0.0, r = 4.5, is_light_source = true, is_active_or_landed = true, can_see = true}},
+        loot = {},
+    }
+end
+local vmask_free = enc.extract_frame(mk_lan_frame(1)).verb_mask[10]
+local vmask_full = enc.extract_frame(mk_lan_frame(0)).verb_mask[10]
+
+-- Part 2: modmain.lua ground_lantern_id post-clear loot_hold (holds when recoverable, releases on pickup / full inv / fire / >12u)
+local clock, real_clock = 50.0, 200.0
+local postinit, exchange_tick, crl_task = nil, nil, nil
+local exchange_cb, last_exchange_obs = nil, nil
+local next_resp_queue = {}
+local function noop() end
+
+local function make_item(guid, prefab, pct)
+    return {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        GetDisplayName = function() return prefab end,
+        replica = {
+            inventoryitem = {classified = {percentused = {value = function() return math.floor((pct or 1) * 100 + 0.5) end}}},
+        },
+    }
+end
+
+local it_hambat = make_item(301, "hambat", 1.0)
+local it_suit = make_item(302, "armorwood", 1.0)
+local it_lantern = make_item(308, "lantern", 0.80)
+local inv_slots = 15
+local inv_items = {it_lantern}
+
+local player_ent = {
+    GUID = 1001, prefab = "wilson",
+    IsValid = function() return true end, HasTag = function() return false end,
+    entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
+    GetDistanceSqToInst = function(_, o) local ox, _, oz = o.Transform:GetWorldPosition(); return ox * ox + oz * oz end,
+    GetPhysicsRadius = function() return 0.5 end,
+    GetMoisture = function() return 0 end, GetMaxMoisture = function() return 100 end,
+    IsInLight = function() return true end, LightWatcher = {GetLightValue = function() return 0.9 end},
+    Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
+    AnimState = {IsCurrentAnimation = function() return false end, GetCurrentAnimationFrame = function() return 0 end},
+    GetDisplayName = function() return "Wilson" end,
+    components = {
+        playercontroller = {
+            IsBusy = function() return false end, IsEnabled = function() return true end,
+            ismastersim = false, ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = noop,
+            GetPlatformRelativePosition = function(_, x, z) return nil, x, z end,
+        },
+    },
+    replica = {
+        health = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end},
+        hunger = {GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end},
+        sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1.0 end},
+        combat = {CanTarget = function() return true end},
+        builder = {KnowsRecipe = function() return false end, CanBuild = function() return false end, CanLearn = function() return false end, IsBuildBuffered = function() return false end, HasIngredients = function() return false end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBusy = function() return false end},
+        inventory = {
+            GetNumSlots = function() return inv_slots end, IsFull = function() return #inv_items >= inv_slots end, GetActiveItem = function() return nil end,
+            GetEquips = function() return {hands = it_hambat, body = it_suit} end,
+            GetEquippedItem = function(_, s) if s == "hands" then return it_hambat elseif s == "body" then return it_suit end return nil end,
+            GetItems = function() return inv_items end,
+        },
+    },
+}
+
+local mob_alive = true
+local mob_ent = {
+    GUID = 7101, prefab = "tallbird",
+    IsValid = function() return true end, GetDisplayName = function() return "Tallbird" end,
+    entity = {IsVisible = function() return true end},
+    HasTag = function(_, tg) if not mob_alive then return tg == "isdead" end return tg == "hostile" end,
+    Transform = {GetWorldPosition = function() return 4.0, 0, 0.0 end, GetRotation = function() return 180 end},
+    AnimState = {IsCurrentAnimation = function(_, n) return (not mob_alive and n == "death") or (mob_alive and n == "idle") end, GetCurrentAnimationFrame = function() return 1 end},
+    GetPhysicsRadius = function() return 0.5 end,
+    replica = {combat = {GetTarget = function() return mob_alive and player_ent or nil end}},
+}
+
+local gl_on_ground, gl_x, gl_z = false, 2.0, 0.0
+local gl_ent = {
+    GUID = 308, prefab = "lantern",
+    IsValid = function() return gl_on_ground end,
+    HasTag = function(_, tg) return (not gl_on_ground) and tg == "INLIMBO" end,
+    entity = {IsVisible = function() return gl_on_ground end},
+    Light = {IsEnabled = function() return gl_on_ground end, GetCalculatedRadius = function() return 4.5 end},
+    Transform = {GetWorldPosition = function() return gl_x, 0, gl_z end, GetRotation = function() return 0 end},
+}
+
+local fire_on_ground, fire_x, fire_z = false, 2.5, 0.0
+local fire_ent = {
+    GUID = 7201, prefab = "houndfire",
+    IsValid = function() return fire_on_ground end,
+    HasTag = function(_, tg) return tg == "FX" or tg == "fire" end,
+    entity = {IsVisible = function() return fire_on_ground end, GetParent = function() return nil end},
+    Transform = {GetWorldPosition = function() return fire_x, 0, fire_z end, GetRotation = function() return 0 end},
+}
+
+local G = {
+    json = jsonenv,
+    pairs = pairs, ipairs = ipairs, next = next, type = type, tonumber = tonumber, tostring = tostring,
+    pcall = pcall, error = error, assert = assert, rawget = rawget, rawset = rawset, print = noop,
+    math = math, string = string, table = table, collectgarbage = collectgarbage,
+    load = load, loadstring = load, package = {loaded = {}},
+    GetStaticTime = function() return clock end,
+    GetTime = function() return clock end,
+    GetTimeRealSeconds = function() return clock end,
+    walltime = function() real_clock = real_clock + 0.001; return real_clock end,
+    require = function(n)
+        if n == "screens/redux/scrapbookdata" then return {} end
+        return function() return {SetHAnchor=noop,SetVAnchor=noop,SetScaleMode=noop,SetPosition=noop,SetClickable=noop,SetString=noop,SetColour=noop} end
+    end,
+    Vector3 = function(x, y, z) return {x = x, y = y, z = z} end,
+    BufferedAction = function(d, t, a, i, p) return {doer = d, target = t, action = a, invobject = i, pos = p} end,
+    FRAMES = 1 / 30,
+    EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"}, CONTROL_ATTACK = 100,
+    RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5, UseItemFromInvTile = 6, DropItemFromInvTile = 7, MakeRecipeFromMenu = 8, StopControl = 9},
+    ACTIONS = {WALKTO = {code = 1}, ATTACK = {code = 2}, EQUIP = {code = 3}, UNEQUIP = {code = 4}, PICKUP = {code = 5}},
+    AllRecipes = {}, CanPrototypeRecipe = function() return false end, RoundBiasedUp = math.ceil,
+    SendRPCToServer = noop,
+    TheNet = {GetIsClient = function() return true end, GetIsServer = function() return false end, GetServerName = function() return "Test" end, GetSessionIdentifier = function() return "s-r15" end, GetClientTable = function() return {} end, IsDedicated = function() return false end},
+    TheFrontEnd = {GetActiveScreen = function() return {name = "HUD"} end},
+    TheInput = {AddKeyDownHandler = noop, AddMouseButtonHandler = noop, AddControlHandler = noop, IsKeyDown = function() return false end, IsControlPressed = function() return false end},
+    ThePlayer = player_ent,
+    TheWorld = {
+        HasTag = function() return false end,
+        state = {phase = "night", season = "autumn", cycles = 1, time = 0.9, isfullmoon = false, timeuntilphase = function() return 60 end},
+        Map = {IsPassableAtPoint = function() return true end, GetTileAtPoint = function() return 4 end, GetTileCoordsAtPoint = function() return 0, 0 end, GetTileCenterPoint = function() return 0, 0, 0 end},
+        GroundCreep = {OnCreep = function() return false end},
+    },
+    TheSim = {
+        GetLightAtPoint = function() return 1.0 end,
+        QueryServer = function(_, url, cb, _, body)
+            if url:find("/exchange", 1, true) then
+                last_exchange_obs = jsonenv.decode(body); exchange_cb = cb
+            elseif url:find("/act", 1, true) then
+                local resp = table.remove(next_resp_queue, 1) or {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+                cb(jsonenv.encode_compliant(resp), true, 200)
+            end
+        end,
+        FindEntities = function()
+            local res = {}
+            if mob_ent then res[#res + 1] = mob_ent end
+            if gl_on_ground then res[#res + 1] = gl_ent end
+            if fire_on_ground then res[#res + 1] = fire_ent end
+            return res
+        end,
+        GetTick = function() return math.floor(clock * 30) end,
+    },
+    CanEntitySeeTarget = function() return true end,
+    Ents = {[1001] = player_ent, [7101] = mob_ent, [308] = gl_ent, [7201] = fire_ent},
+    OnNetworkDisconnect = noop,
+    TheGlobalInstance = {
+        components = {updatelooper = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop}},
+        DoStaticPeriodicTask = function(_, period, fn)
+            if math.abs(period - 0.25) < 0.01 then exchange_tick = fn
+            elseif period < 0.105 and last_exchange_obs ~= nil then crl_task = fn end
+            return {Cancel = noop}
+        end,
+        DoStaticTaskInTime = noop,
+    },
+}
+G.GLOBAL = G
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(p)
+        if p:find("control", 1, true) then assert(load(CONTROL_SOURCE, "@" .. p, "t", modenv))()
+        elseif p:find("cooking", 1, true) then assert(load(COOKING_SOURCE, "@" .. p, "t", modenv))() end
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+local function arm_case(act_id)
+    mob_alive = true
+    gl_on_ground = false
+    gl_x, gl_z = 2.0, 0.0
+    fire_on_ground = false
+    inv_slots = 15
+    inv_items = {it_lantern}
+    exchange_tick()
+    exchange_cb(jsonenv.encode_compliant({
+        ack_seq = last_exchange_obs.seq,
+        control = {bridge_id = "b1", intent = "adopt"},
+        combat_mode = {active = true, backend = "rl", mode = "engage_target", target_ids = {"7101"}, activation_id = act_id, url = "http://127.0.0.1:8769/act", hz = 10},
+    }), true, 200)
+    -- Step 1: drop lantern while mob is alive
+    next_resp_queue[#next_resp_queue + 1] = {ok = true, active = true, move = 0, verb = 8}
+    clock = clock + 1.2; crl_task()
+    gl_on_ground = true
+    inv_items = {}
+    -- Step 2: kill mob
+    mob_alive = false
+    clock = clock + 0.2; crl_task()
+end
+
+local function poll_obs()
+    exchange_tick()
+    if exchange_cb then
+        local cb = exchange_cb; exchange_cb = nil
+        cb(jsonenv.encode_compliant({ack_seq = last_exchange_obs.seq}), true, 200)
+    end
+    return last_exchange_obs.observation
+end
+
+-- Case A: Recoverable dropped lantern (d=2u, free_s>0, !fire) MUST hold handoff past 0.4s clear_debounce,
+-- then release immediately once lantern is picked up!
+arm_case("r15-hold-pickup")
+clock = clock + 0.6; crl_task()
+clock = clock + 0.6; crl_task()
+local held_while_on_ground = poll_obs().combat_rl.active
+gl_on_ground = false
+inv_items = {it_lantern}
+clock = clock + 0.2; crl_task()
+clock = clock + 0.5; crl_task()
+local released_after_pickup = not poll_obs().combat_rl.active
+
+-- Case B: Full inventory (free_s == 0) MUST NOT hold handoff for uncollectible lantern!
+arm_case("r15-full-inv")
+inv_slots = 1; inv_items = {make_item(999, "twigs", 1.0)}
+clock = clock + 0.6; crl_task()
+clock = clock + 0.6; crl_task()
+local released_when_full = not poll_obs().combat_rl.active
+
+-- Case C: Lantern in houndfire danger (<=3.5u from fire, safely away from Wilson) MUST NOT hold handoff!
+arm_case("r15-fire")
+gl_x = 8.0; gl_z = 0.0
+fire_on_ground = true; fire_x = 8.5; fire_z = 0.0
+clock = clock + 0.6; crl_task()
+clock = clock + 0.6; crl_task()
+local released_in_fire = not poll_obs().combat_rl.active
+
+-- Case D: Lantern >12u away MUST NOT hold handoff!
+arm_case("r15-far")
+gl_x = 16.0; gl_z = 0.0
+clock = clock + 0.6; crl_task()
+clock = clock + 0.6; crl_task()
+local released_when_far = not poll_obs().combat_rl.active
+
+TEST_RESULT = jsonenv.encode_compliant({
+    fp = rt.EXPECTED_ENGINE_FINGERPRINT,
+    obs_hash = rt.EXPECTED_OBS_SCHEMA_HASH,
+    vmask_free = vmask_free,
+    vmask_full = vmask_full,
+    held_while_on_ground = held_while_on_ground,
+    released_after_pickup = released_after_pickup,
+    released_when_full = released_when_full,
+    released_in_fire = released_in_fire,
+    released_when_far = released_when_far,
+})
+`);
+
+  assert.equal(out.fp, '0xefc7d59bdea84cfa');
+  assert.equal(out.obs_hash, '0xa80246017155474f');
+  assert.equal(out.vmask_free, 1, 'rev 15: V_PICKUP_LANTERN allowed when inv_free_slots > 0');
+  assert.equal(out.vmask_full, 0, 'rev 15: V_PICKUP_LANTERN masked off when inv_free_slots == 0');
+  assert.equal(out.held_while_on_ground, true, 'rev 15: loot_hold must hold handoff while recoverable dropped lantern is on the ground');
+  assert.equal(out.released_after_pickup, true, 'rev 15: handoff must release promptly once dropped lantern is recovered');
+  assert.equal(out.released_when_full, true, 'rev 15: loot_hold must not stall when inventory is full (free_slots == 0)');
+  assert.equal(out.released_in_fire, true, 'rev 15: loot_hold must not stall when dropped lantern is inside fire danger');
+  assert.equal(out.released_when_far, true, 'rev 15: loot_hold must not stall when dropped lantern is >12u away');
 });
