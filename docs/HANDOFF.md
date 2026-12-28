@@ -1,5 +1,70 @@
 # Fresh-context handoff: DST MCP
 
+## Adapter `0.26.0` (`a3afdc6`, `r7` Dual-Shard Convergence Promotion): Surface `CORE53 = 83.57% (+6.26 pp)` & Caves `ALL42 = 86.81% (+1.27 pp)` on Locked `test.bin`, `11/13` Live Surface Re-Test Wins & First Live AG `rev 14` Deep-P2 Run (December 28, 2026)
+
+**Promoted `r7` dual-shard `SIM_SEMANTICS_REV = 14` (`OBS_DIM = 965`, `NUM_SPECIES = 43`, `02449df` shaping) weights into Adapter `0.26.0` (`a3afdc6`), beating `r6` on BOTH One-Shot Locked `test.bin` shards (`combat_surface_r7_v2` `n=1,060`: `ALL56 = 78.40% (+6.32 pp)` / `CORE53 = 83.57% (+6.26 pp)` / `herds = 44.23% (+30.77 pp)`; `combat_caves_r7` `n=864`: `ALL42 = 86.81% (+1.27 pp)` / `Hits = 4.51h (-0.28h)` / `PICK_L = 2,429 -> 155 (-15.7×)`) with `100/100` DST Build `768999` Lua 5.1.4 VM exact argmax parity (`0.000000 KB/step` GC), rebuilt the standalone `Constant Mind` Workshop bundle (`18` files, `1,829.5 KB` zipped, audit PASS), and verified `720 PASS / 0 FAIL / 2 SKIP` in `npm test`. Live Windows Steam Build `768999` re-testing of Adapter `0.26.0` (`a3afdc6`, Lag Compensation OFF, zero external Python servers, `0` `client_log.txt` errors) scored `11 / 13` Surface wins (`11 / 11` on all non-`beefalo_pair[axe]` trials including `0`-hit `marotter[axe]`, `0`-hit `marotter[hambat]`, `0`-hit `3/3` `killerbee_swarm`, and `1`-hit `lightninggoat_charged_night`) while surfacing a critical sim-to-real `beefalo_pair` `KeepTarget` chase-drop gap (`0/2` `beefalo_pair[axe]` deaths after `252–260u` pulls with `0` solo frames). Earlier on Adapter `0.25.0`, live Caves dual-shard auto-load (`combat_caves_weights.lua`, `0` errors) and the first live Ruins AG `rev 14` Dense `HardGRU-256` run (`489.6s`, `0` AG hits for `5m55s`, deep Phase 2 at `319.0s`, `137` `stun_hit`s, `10/10` flowers, outcome `wilson_died`) were also verified. Live multi-mob Caves shard combat trials and AG `rev 14` Phase 2 follow-up remain pending.**
+
+### Exact Verified State (`main`, local-only ahead of `origin/main` — NOT Pushed)
+
+- **Key Commits (`56178d0..HEAD`):**
+  - `47b5fe5`: Recorded Adapter `0.25.0` initial `4/4` Surface live wins (`0`-hit `marotter`, `killerbee_swarm`, `lightninggoat_charged_night`, `werepig`).
+  - `02449df`: **`r7` Policy-Level Shaping + Human-Only Demo Filter** (`sim/combat_train/`) — added `--lantern-loop-pen` (curing `caves_v1`'s lantern loop at the policy level), `--focus-fire-bonus`, and `modes=("human",)` default in `discover_human_demos()` (`54/54` Python/Lua parity PASS, zero ABI change).
+  - `a3afdc6`: **Adapter `0.26.0` Promotion** — promoted `combat_surface_r7_v2` (`champion_r7_v2.pt` = `stage_a2_it065`, `weights_sha256 = d06005cedf31...`) and `combat_caves_r7` (`champion.pt` = `ckpt_20m`, `weights_sha256 = 0dde694c496f...`) into `mod/scripts/dst_mcp/combat_{surface,caves}_weights.lua`, bumped `modmain.lua` & `modinfo.lua` to `0.26.0`, pinned both SHA-256 locks in `test/combat-trial.test.mjs`, rebuilt Workshop bundle, and installed into Steam `mods/dst_mcp`.
+- **Installed Adapter `0.26.0` SHA-256 Locks (Repo == Installed Steam `mods/dst_mcp`, `combat_lua_weights.lua` Absent, Lag Compensation OFF):**
+  - `mod/modmain.lua`: `423c2e5799b07eee761970fb5b1e1c23696c94b20a5ccf7e124044c3fc3b8fb2`
+  - `mod/modinfo.lua`: `bb2b56a78b0a26e9f26997b42821c292c5716462966df645c29910e4a1620330`
+  - `mod/scripts/dst_mcp/control.lua`: `42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425`
+  - `mod/scripts/dst_mcp/combat_lua_runtime.lua`: `167477789cad6c5e6c667c1f1cfd0652be49c73d41c26d5952c084f4a372074c`
+  - `mod/scripts/dst_mcp/combat_surface_weights.lua`: `757f8a1858d650c137ad26fe33e19de08948869704450a1b1a4313ef1033dd56` (`weights_sha256 = d06005cedf313c045ded10f719d5bdb6687b6a3ff0e2fae7aa41fedcd53ca4b2`, `271,311` params)
+  - `mod/scripts/dst_mcp/combat_caves_weights.lua`: `cd47ba618db99c38bbd71013368de9ba3ce10a5521079047fbe11cda44db708e` (`weights_sha256 = 0dde694c496fce58103d12ef5e65bba96ee76bd00f36a058de017094e80725d8`, `271,311` params)
+  - `mod/scripts/dst_mcp/ag_lua_runtime.lua`: `a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c`
+  - `mod/scripts/dst_mcp/ag_lua_weights.lua`: `315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6` (`weights_sha256 = 825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a`)
+  - `mod/scripts/dst_mcp/map_unet_client.lua`: `ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b`
+- **Standalone Steam Workshop Bundle (`node scripts/build-workshop.mjs`, `.local/workshop/constant_mind/`):**
+  - **PASS:** `18` files, `3,256.3 KB` raw / **`1,829.5 KB` zipped**, `21` MCP blocks stripped, `hasCompiledIcon = true` (KTEX `modicon.tex`), `0 QueryServer / 0 127.0.0.1 / 0 MCP ports / 0 Hz/AG jargon`.
+- **Automated Verification:**
+  - Node + installed-game Lua (`npm test`): **720 PASS / 0 FAIL / 2 SKIP** (expected Darwin symlink skips).
+  - Python `sim/combat_train` (`02449df`): **54/54 PASS / 0 SKIP**.
+  - Live DST Build `768999` Lua 5.1.4 VM (`modimport` + real Klei `strict.lua`): **`100/100` move + `100/100` verb exact argmax parity** + **`0.000000 KB/step` GC** on BOTH `r7` shards (`caves`: `max_m=1.77e-6, max_v=5.43e-6, load=486.4 ms, N=3/5/12/19 med 4.05/5.12/8.41/11.47 ms`; `surface`: `max_m=4.09e-6, max_v=6.03e-6`, `raw=421.2 KB / zip=293.4 KB`).
+
+### `r7` Dual-Shard One-Shot Locked `test.bin` Proof (`15 Hz @ 100±25 ms`, `fake_int8=True`, `det=True`, `obs=0xa80246017155474f`, `fp=0x9ae4917ec3eddedf`)
+
+- **`combat_surface_r7_v2` (`champion_r7_v2.pt` = `stage_a2_it065`, `n=1,060`, `sr=16`, `locked_test_surface_r7_v2.json`):**
+  - **Overall:** **`ALL56 = 78.40% (4.74h)` (`+6.32 pp / -0.58h` vs `r6`) / `CORE53 (n=974) = 83.57% (4.48h)` (`+6.26 pp / -0.51h` vs `r6`)**, `D = 11.2%`, `TO = 10.4%`, `action_ok = 100.0%`, `Standoff = 32/32`, `buried_bias = []`, `DROP_L = 4` (`-2.8×` vs `r6`, `PICK_L = 0`), `EQUIP_TORCH = 138` (`-9.3×`).
+  - **Tiers & Watchlist:** `singles (400) = 96.50% (2.00h)` (`s1_firehound = 16/16 100% 0.12h HP=149.2`, `s1_tallbird = 16/16 100% 1.25h`, `s1_marotter = 16/16 100% 0.94h`, `werepig/frankenpig/bishop/lightninggoat` all `16/16`), `groups (198) = 84.34% (4.81h)` (`s2_clockwork_pair = 9/9 100%`, `s2_killerbee_swarm = 9/9 100% 0.56h`, `s2_lightninggoat_charged_night_insulated = 9/9 100%`, `s2_marotter_coast_pair = 6/9`, `s2_tallbird_night = 5/9`), **`herds (156) = 44.23% (+30.77 pp vs r6!)`** (`s2_beefalo_pair_day = 57.69%`, `s2_beefalo_pair_dusk_night = 75.00%`), `waves (128) = 91.41%` (`s3_hound_wave_4 = 32/32 100%`, `s3_long_gauntlet = 24/32 75%`), `ruins (22) = 100.0% (0% D)`, `escape (156) = 44.87%`.
+- **`combat_caves_r7` (`champion.pt` = `ckpt_20m`, `n=864`, `sr=16`, `locked_test_caves_r7.json`):**
+  - **Overall:** **`ALL42 = 86.81% (750/864, 4.51h)` (`+1.27 pp / -0.28h` vs `r6`, `val_gap = -0.32 pp`)**, `D = 9.6%`, `TO = 3.6%`, `action_ok = 100.0%`, `Standoff = 32/32`, `buried_bias = []`.
+  - **Policy-Level Lantern Fix (`864` Test eps):** **`DROP_L = 3,218 -> 908 (-3.5×)`**, **`PICK_L = 2,429 -> 155 (-15.7×)`**, **`EQ_L = 750 -> 101 (-7.4×)`**.
+  - **Tiers:** `singles (336) = 97.92% (+2.09 pp, 2.28h)` (`s1_slurtle=100%`, `s1_worm=100% 0.44h`, `s1_rook_nightmare=93.8%`), `groups (126) = 99.21% (3.50h, 0% D)`, `ruins (176) = 88.07% (+3.98 pp, 6.78h)`, `escape (78) = 74.36% (+3.85 pp, 0% D)`, `waves (96) = 46.88% (6.68h)`, `herds (52, bunnyman_pack_meat) = 73.08%`.
+
+### Controlled Real Windows Steam Live Verification (`a3afdc6` Adapter `0.26.0` + Caves/AG `rev 14` Live Proof, Build `768999`, Lag Compensation OFF, Zero External Python Servers)
+
+- **Adapter `0.26.0` (`a3afdc6`) 13-Trial Surface Re-Test (`rl-ab-02`, `combat_surface_weights.lua` `d06005ce...`, `load_ms = 573.02`, `0` `client_log.txt` errors, `server exit=0, baseline_restored=true`, `1 / 24,000` `>100 ms` frame hitches):**
+  - **`11 / 13` Wins (`11 / 11 = 100%` on all non-`beefalo_pair[axe]` trials!):**
+    - **`marotter[axe]`:** **WIN `0`-hit!** (`HP=150/150`, `armor=100%`, `1/1`, `0h/0d`, `13.7s`, `loot=[meat]`, `p50=3.91 ms`; vs `0.25.0`: `2h/15.5s`)
+    - **`marotter[hambat]`:** **WIN `0`-hit!** (`HP=150/150`, `armor=100%`, `1/1`, `0h/0d`, `19.8s`, `loot=[meat]`, `p50=5.49 ms`)
+    - **`killerbee_swarm[hambat]`:** **WIN `0`-hit!** (`HP=150/150`, `armor=100%`, `3/3`, `0h/0d`, `9.5s`, `p50=4.52 ms`; vs `0.25.0`: `2h/7.5s`)
+    - **`lightninggoat_charged_night[hambat]`:** **WIN `1`-hit!** (`HP=145/150`, `armor=94%`, `1/1`, `1h/5d`, `15.8s`, `is_insulated=219/219f`, `0` electrocutions, `loot=[2x meat]`, `p50=4.55 ms`; vs `0.25.0`: `2h/140 HP`)
+    - **`tallbird[hambat]`:** **WIN** (`HP=130/150`, `armor=75%`, `1/1`, `2h/20d`, `41.9s` [`-19.8s` faster vs `0.25.0`'s `61.7s`], `loot=[2x meat]`, `p50=5.49 ms`)
+    - **`tallbird_night[hambat]`:** **WIN** (`HP=130/150`, `armor=75%`, `1/1`, `2h/20d` [`-1h/+10 HP` vs `0.25.0`], `23.8s`, `loot=[2x meat]`, `dropped_light=1` reported in receipt, `p50=4.33 ms`)
+    - **`tallbird[axe]`:** **WIN** (`HP=110/150`, `armor=49%`, `1/1`, `4h/40d`, `77.0s` [`-6.6s` faster vs `0.25.0`], `loot=[2x meat]`, `p50=5.31 ms`)
+    - **`werepig[axe]`:** **WIN** (`HP=110/150`, `armor=49%`, `1/1`, `5h/40d`, `43.3s`, `loot=[2x meat, pigskin]`, `p50=4.64 ms`)
+    - **`clockwork_pair[hambat]`:** **WIN** (`HP=118/150`, `armor=59%`, `2/2`, `3h/32d`, `46.9s` [`-11.0s` faster vs `0.25.0`], `p50=4.21 ms`)
+    - **`hound_wave[hambat]`:** **WIN** (`HP=111/150`, `armor=77%`, `4/4`, `4h/18d` server [`39` client incl. fire tick], `24.7s`, `p50=7.78 ms`)
+    - **`beefalo_pair[hambat]`:** **WIN** (`HP=76/150`, `armor=5%`, `2/2`, `11h/74.8d`, `124.4s`, `202u` pull, `loot=[4x meat]`, `p50=6.92 ms`)
+    - **`beefalo_pair[axe]` (#1 & #2):** **DEATH (`0/2` kills both tries)** (`HP=0/150`, `armor=0%`, `15h/183.6d`, `165.7s` & `152.3s`) — **Key Sim-to-Real Finding:** `r7` faithfully executed long `251.9u` and `260.4u` pulls as trained, but real DST `rl-ab-02` Beefalo (`7.0 u/s > Wilson's 6.0 u/s`, shared spawn pos) NEVER dropped pursuit asynchronously (`soloFrames = 0` over `260u`), exposing a sim-vs-live `KeepTarget` chase-drop parity gap!
+- **Live Caves Dual-Shard Auto-Load & First Live AG `rev 14` Dense `HardGRU-256` Proof (`.local/guardian-fight-checkpoint`, Day 9.74 World 7, Adapter `0.25.0`, Lag Comp OFF, zero Python servers, `Master=true, Caves=true` clean save, `0` `client_log.txt` errors):**
+  - Joining `world_shard="caves"` automatically loaded `combat_caves_weights.lua` (`ready=true, load_ms=511.55`, `0` errors).
+  - **`ag-rev14-live-0250-try1` (`ag_lua_weights.lua` `825e6be2...`, `load_ms=775.49`, `p50=4.59 ms / max=12.02 ms`):** Lasted **`489.6s` (`8m10s`, `7,346` frames, `7,301` steps)**, outcome `wilson_died` — **first live pure-Lua RL run to crush Phase 1 (`0` AG hits for `355.2s` / `5m55s` straight!) and enter deep Phase 2 (`319.0s` at `110/150 HP`)**, landing **`36` pillar/leap stuns** and **`137` completed `stun_hit`s (`79` P1 + `58` P2, `~7.1k–8.0k / 10k` est. dmg with stale ~48 dmg Ham Bat)**, `10/10` `flower_cave` lights preserved, `5/5` balanced `DROP_LANTERN`/`PICKUP_LANTERN`, `0` Charlie hits, `2×` `footballhat` crafted, `2×` `wormlight` + `3×` `blue_cap` eaten, sanity rebounded `0 -> 38` via shadow kills; all 5 fatal `-20 HP` AG hits (`t=355..488s`) were Phase 2 `stun_pst` exit `gore`/`bite` swings at `3.5–4.2u`.
+
+### Next Steps
+
+1. **Sim-to-Real `beefalo_pair` Parity (`r8` / `rev 15` candidate):** Calibrate `sim/dst-combat-sim`'s `beefalo_pair` `KeepTarget` / chase-drop mechanics against real Klei `prefabs/beefalo.lua` (so `beefalo_pair` relies on true swing-clock synchronization or real DST separation rather than sim-only asymmetric auto-drop), and preserve post-fight `PICKUP_LANTERN` on `tallbird_night`.
+2. **Remaining Live Verification:** Live multi-mob Caves shard combat trials (using `combat_caves_weights.lua` `0dde694c...` in a Cave-enabled arena or Cave world) and live Ruins/AG `rev 14` follow-up runs.
+3. **Post-v1 Roadmap:** Character-Agnostic + Skill-Tree-aware Universal Base (generalizing beyond Wilson's baseline stats/skills across DST survivors).
+
+---
+
 ## Adapter `0.25.0` (`56178d0`, `rev 14` Dual-Shard Combat Cutover): Dedicated Pure-Lua 5.1.4 Surface (`56`-Scen) & Caves (`43`-Scen) Brains + Marotter (`otter=42`) + `orangestaff`/`yellowamulet` + `#558` Lantern Guard + `4/4` Live Windows Steam Surface Wins (December 28, 2026)
 
 **Promoted `SIM_SEMANTICS_REV = 14` (`OBS_DIM = 965`, `NUM_SPECIES = 43`) dual-shard general combat into Adapter `0.25.0` (`56178d0`), replacing the single `combat_lua_weights.lua` with dedicated `combat_surface_weights.lua` (`combat_surface_r6`, One-Shot Locked `test.bin` `ALL56 = 72.08%` / `CORE53 = 77.31%` across `n=1,060`) and `combat_caves_weights.lua` (`combat_caves_r6`, One-Shot Locked `test.bin` `ALL42 = 85.53%` across `n=864`) pure-Lua 5.1.4 `int8 RK` brains (`100/100` exact argmax parity + `0.000000 KB/step` GC inside live DST Build `768999` Lua 5.1.4 VM with real Klei `strict.lua`). Added Marotter (`otter = 42`), `secs_since_last_attack` (`mob_tokens[k][32]`), `is_insulated` (`self_state[68]` for `eyebrellahat`/`raincoat`), Lazy Explorer (`orangestaff` passive speed equip only, never telepoof), Magiluminescence (`yellowamulet`), `#558` lantern anti-flicker/no-mobs drop guard, interactive `marotter` & `killerbee_swarm` trial fixtures, and rebuilt the standalone zero-HTTP `Constant Mind` Workshop bundle (`18` files, `1,829.4 KB` zipped). Live-verified Adapter `0.25.0` (`56178d0`, Surface shard, Lag Compensation OFF, zero external Python servers) on real Windows Steam Build `768999`: `4 / 4` victories (`6/6` kills, `0` deaths, `0` `client_log.txt` errors, `0` `>100 ms` in-game hitches), including a `0`-hit `marotter` clear (`8.6s`, `150/150 HP`), `3/3` `killerbee_swarm` (`7.5s`), `lightninggoat_charged_night` with Eyebrella `is_insulated=true` (`0` electrocutions, clean `1×` lantern drop & pickup), and `werepig` (`16.9s`, all 3 drops collected). Live Caves shard (`combat_caves_weights.lua`) and live Ruins/AG `rev 14` Dense `HardGRU-256` verification remain pending.**

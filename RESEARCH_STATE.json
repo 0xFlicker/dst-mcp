@@ -1,9 +1,9 @@
 {
-  "mode": "adapter_0_25_0_surface_live_verified_caves_and_ag_pending",
+  "mode": "adapter_0_26_0_r7_dual_shard_promoted_surface_live_retested",
   "loop": "general_combat_rl_sim_to_real",
   "platform": "Windows Steam 768999",
-  "adapter": "0.25.0",
-  "target": "43-species rev 14 dual-shard pure-Lua 15 Hz combat (Surface 56 + Caves 43, Marotter + orangestaff/yellowamulet + #558 lantern guard) + AG rev 14 Dense HardGRU-256 + MobileUNet-64 Map Oracle + Constant Mind standalone Workshop bundle",
+  "adapter": "0.26.0",
+  "target": "43-species rev 14 r7 dual-shard pure-Lua 15 Hz combat (Surface CORE53 83.57% + Caves ALL42 86.81%) + AG rev 14 Dense HardGRU-256 + MobileUNet-64 Map Oracle + Constant Mind standalone Workshop bundle",
   "development": ["historical World 11", "historical World 18", "rush-01", "rush-02", "rush-03", "rush-04", "rush-05", "rush-06", "rush-07"],
   "validation": ["rush-08"],
   "locked_test": [],
@@ -71,7 +71,17 @@
     "0.25.0_combat_lua_weights": null,
     "0.25.0_ag_lua_runtime": "a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c",
     "0.25.0_ag_lua_weights": "315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6",
-    "0.25.0_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b"
+    "0.25.0_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b",
+    "0.26.0_modmain": "423c2e5799b07eee761970fb5b1e1c23696c94b20a5ccf7e124044c3fc3b8fb2",
+    "0.26.0_modinfo": "bb2b56a78b0a26e9f26997b42821c292c5716462966df645c29910e4a1620330",
+    "0.26.0_control": "42ad3d105842ab0ea2b425ca7d03435558ee0475a359f4dbb889581134cef425",
+    "0.26.0_combat_lua_runtime": "167477789cad6c5e6c667c1f1cfd0652be49c73d41c26d5952c084f4a372074c",
+    "0.26.0_combat_surface_weights": "757f8a1858d650c137ad26fe33e19de08948869704450a1b1a4313ef1033dd56",
+    "0.26.0_combat_caves_weights": "cd47ba618db99c38bbd71013368de9ba3ce10a5521079047fbe11cda44db708e",
+    "0.26.0_combat_lua_weights": null,
+    "0.26.0_ag_lua_runtime": "a2a4732b5292d8b2728682aa999ef5c8edacb6ee84f6d5820386d01beb99356c",
+    "0.26.0_ag_lua_weights": "315b91f9dec6188074b22341caa8b4006f8c9bc2c09b5fe7d41ea79fd07100c6",
+    "0.26.0_map_unet_client": "ec60256117d336c8de60ef5e58361332af570507cbf2f30f010e7e26c8b1328b"
   },
   "observation_actions_sha256": {
     "rush-01/1-3": "cd9d0a9ccc8e8c9739822786152635ad79a9e22e9631385f9bb083282e30b64c",
@@ -550,16 +560,85 @@
     "tests": {
       "rust_combat_release": "24/24 Truth Gate passed",
       "python_combat_train_and_lua_student": "37/37 passed",
-      "node_and_lua": "719/721 passed (0 failed, 2 expected Darwin symlink skips)",
-      "python_lua_student_rev14": "11/11 passed (0 skipped)",
+      "node_and_lua": "720/722 passed (0 failed, 2 expected Darwin symlink skips)",
+      "python_combat_train_r7": "54/54 passed (0 skipped)",
       "python_map_model_and_mobile_unet": "17/17 passed",
       "rust_ag_rev14_release": "28/28 Truth Gate passed",
       "python_ag_sim_train": "51/51 passed"
     },
     "next_steps": [
-      "Live Windows Steam verification of Adapter 0.25.0 Caves shard (combat_caves_weights.lua) and AG rev 14 Dense HardGRU-256 Ruins/AG runs (Lag Compensation OFF)",
+      "Sim-to-real beefalo_pair KeepTarget chase-drop calibration (252-260u live pull yielded 0 solo frames in rl-ab-02) + preserve post-fight PICKUP_LANTERN on tallbird_night",
+      "Live multi-mob Caves shard combat trials (combat_caves_weights.lua 0dde694c...) and AG rev 14 Phase 2 follow-up runs",
       "Post-v1 Roadmap: Character-Agnostic + Skill-Tree-aware Universal Base"
     ]
+  },
+  "combat_v2_r7_dual_shard": {
+    "adapter": "0.26.0",
+    "commit": "a3afdc6",
+    "shaping_commit": "02449df",
+    "sim_semantics_rev": 14,
+    "obs_dim": 965,
+    "num_species": 43,
+    "obs_schema_hash": "0xa80246017155474f",
+    "engine_fingerprint": "0x9ae4917ec3eddedf",
+    "params_per_shard": 271311,
+    "surface": {
+      "file": "mod/scripts/dst_mcp/combat_surface_weights.lua",
+      "file_sha256": "757f8a1858d650c137ad26fe33e19de08948869704450a1b1a4313ef1033dd56",
+      "weights_sha256": "d06005cedf313c045ded10f719d5bdb6687b6a3ff0e2fae7aa41fedcd53ca4b2",
+      "dst_5_1_4_parity": "100/100 move, 100/100 verb",
+      "gc_kb_per_step": 0.0,
+      "locked_test_n": 1060,
+      "locked_test_all56": 0.7840,
+      "locked_test_core53": 0.8357,
+      "locked_test_avg_hits": 4.74,
+      "locked_test_herds": 0.4423,
+      "locked_test_standoff": "32/32",
+      "locked_test_drop_lantern": 4,
+      "locked_test_equip_torch": 138
+    },
+    "caves": {
+      "file": "mod/scripts/dst_mcp/combat_caves_weights.lua",
+      "file_sha256": "cd47ba618db99c38bbd71013368de9ba3ce10a5521079047fbe11cda44db708e",
+      "weights_sha256": "0dde694c496fce58103d12ef5e65bba96ee76bd00f36a058de017094e80725d8",
+      "dst_5_1_4_parity": "100/100 move, 100/100 verb",
+      "gc_kb_per_step": 0.0,
+      "dst_5_1_4_med_ms": "4.05 (N=3) / 5.12 (N=5) / 8.41 (N=12) / 11.47 (N=19)",
+      "locked_test_n": 864,
+      "locked_test_all42": 0.8681,
+      "locked_test_avg_hits": 4.51,
+      "locked_test_val_gap": -0.0032,
+      "locked_test_standoff": "32/32",
+      "locked_test_drop_pick_eq_lantern": "908 / 155 / 101"
+    },
+    "live_steam_surface_retest": {
+      "commit": "a3afdc6",
+      "adapter": "0.26.0",
+      "platform": "Windows Steam 768999",
+      "lag_compensation": "OFF",
+      "external_python_servers": 0,
+      "lua_load_ms": 573.02,
+      "client_log_errors": 0,
+      "in_game_hitches_over_100ms": "1 / 24000 frames",
+      "server_cleanup": "exit=0, baseline_restored=true",
+      "summary": "11/13 wins (11/11 non-beefalo_pair[axe]; 0/2 beefalo_pair[axe] after 252-260u pulls with 0 solo frames)",
+      "trials": [
+        { "label": "beefalo_pair[axe]#1", "outcome": "death", "hp": 0, "armor_pct": 0.0, "kills": "0/2", "hits": 15, "dmg": 183.6, "elapsed_s": 165.7, "max_pull_u": 251.9, "solo_frames": 0 },
+        { "label": "beefalo_pair[axe]#2", "outcome": "death", "hp": 0, "armor_pct": 0.0, "kills": "0/2", "hits": 15, "dmg": 183.6, "elapsed_s": 152.3, "max_pull_u": 260.4, "solo_frames": 0 },
+        { "label": "beefalo_pair[hambat]", "outcome": "win", "hp": 76, "armor_pct": 0.05, "kills": "2/2", "hits": 11, "dmg": 74.8, "elapsed_s": 124.4, "max_pull_u": 202.4 },
+        { "label": "tallbird[axe]", "outcome": "win", "hp": 110, "armor_pct": 0.49, "kills": "1/1", "hits": 4, "dmg": 40, "elapsed_s": 77.0 },
+        { "label": "tallbird[hambat]", "outcome": "win", "hp": 130, "armor_pct": 0.75, "kills": "1/1", "hits": 2, "dmg": 20, "elapsed_s": 41.9 },
+        { "label": "tallbird_night[hambat]", "outcome": "win", "hp": 130, "armor_pct": 0.75, "kills": "1/1", "hits": 2, "dmg": 20, "elapsed_s": 23.8, "dropped_light": 1 },
+        { "label": "werepig[axe]", "outcome": "win", "hp": 110, "armor_pct": 0.49, "kills": "1/1", "hits": 5, "dmg": 40, "elapsed_s": 43.3 },
+        { "label": "marotter[axe]", "outcome": "win", "hp": 150, "armor_pct": 1.0, "kills": "1/1", "hits": 0, "dmg": 0, "elapsed_s": 13.7 },
+        { "label": "marotter[hambat]", "outcome": "win", "hp": 150, "armor_pct": 1.0, "kills": "1/1", "hits": 0, "dmg": 0, "elapsed_s": 19.8 },
+        { "label": "killerbee_swarm[hambat]", "outcome": "win", "hp": 150, "armor_pct": 1.0, "kills": "3/3", "hits": 0, "dmg": 0, "elapsed_s": 9.5 },
+        { "label": "lightninggoat_charged_night[hambat]", "outcome": "win", "hp": 145, "armor_pct": 0.94, "kills": "1/1", "hits": 1, "dmg": 5, "elapsed_s": 15.8, "is_insulated_frames": "219/219", "electrocutions": 0 },
+        { "label": "clockwork_pair[hambat]", "outcome": "win", "hp": 118, "armor_pct": 0.59, "kills": "2/2", "hits": 3, "dmg": 32, "elapsed_s": 46.9 },
+        { "label": "hound_wave[hambat]", "outcome": "win", "hp": 111, "armor_pct": 0.77, "kills": "4/4", "hits": 4, "dmg": 18, "elapsed_s": 24.7 }
+      ]
+    },
+    "live_steam_caves_multi_mob_verification": "PENDING (caves dual-shard auto-load verified live with 0 errors on 0.25.0)"
   },
   "combat_v2_r6_dual_shard": {
     "adapter": "0.25.0",
@@ -652,10 +731,10 @@
   },
   "workshop_bundle": {
     "name": "Constant Mind — Neural Map & Combat",
-    "adapter": "0.25.0",
+    "adapter": "0.26.0",
     "files": 18,
-    "raw_kb": 3256.4,
-    "zipped_kb": 1829.4,
+    "raw_kb": 3256.3,
+    "zipped_kb": 1829.5,
     "stripped_mcp_blocks": 21,
     "has_compiled_ktex_icon": true,
     "audit_status": "PASS (0 QueryServer, 0 127.0.0.1, 0 MCP ports, 0 Hz/AG jargon)"
@@ -721,17 +800,40 @@
     "pillar_stun_punish_dmg_share": "91.5%-97.1%",
     "diverse_kit_val_100": { "win_rate": 0.75, "spiders_on_win": 0.70, "spiders_off_win": 0.80, "kill_rate": 0.81, "p2_rate": 0.99, "mean_dmg": 9572, "ag_hits": 2.95, "charlie_hits": 0.03, "thulecite_full_val_win": 0.96 },
     "diverse_kit_locked_test_200": { "win_rate": 0.70, "spiders_on_win": 0.69, "spiders_off_win": 0.71, "kill_rate": 0.75, "p2_rate": 0.995, "mean_dmg": 9364, "ag_hits": 2.83, "charlie_hits": 0.01 },
-    "live_ruins_ag_verification": "PENDING"
+    "live_ruins_ag_trial_1": {
+      "run_id": "ag-rev14-live-0250-try1",
+      "adapter": "0.25.0",
+      "platform": "Windows Steam 768999",
+      "lag_compensation": "OFF",
+      "outcome": "wilson_died",
+      "elapsed_s": 489.6,
+      "steps": 7301,
+      "p50_ms": 4.59,
+      "max_ms": 12.02,
+      "zero_ag_hits_through_s": 355.2,
+      "phase2_at_s": 319.0,
+      "stuns": 36,
+      "stun_hits": 137,
+      "p1_stun_hits": 79,
+      "p2_stun_hits": 58,
+      "flowers_preserved": "10/10",
+      "lantern_drop_pickup": "5/5",
+      "charlie_hits": 0,
+      "hats_crafted": 2,
+      "glowberries_eaten": 2,
+      "blue_caps_eaten": 3
+    },
+    "live_ruins_ag_verification": "IN_PROGRESS (Trial #1 deep Phase 2 489.6s / 137 stun_hits / 0 AG hits for 5m55s; kill follow-up pending)"
   },
   "colab_compute_units_remaining": 2468.89,
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "ADAPTER_0_25_0_SURFACE_LIVE_VERIFIED_CAVES_AND_AG_PENDING",
-    "sim_truth_gate": "PASS (combat rev 14 dual-shard + 11/11 test_lua_student + AG rev 14 28/28 Rust + 51/51 Python/VM)",
-    "zero_takeover": "PASS (0.00% across combat rev 14 Surface/Caves & AG rev 14 Locked Tests)",
-    "legal_actions": "PASS (100.00% combat rev 14; 96.3% AG rev 14)",
-    "locked_test_generalization": "PASS (surface_r6 ALL56=72.08% / CORE53=77.31% [+0.87pp/+0.92pp vs Val]; caves_r6 ALL42=85.53% [-0.83pp vs Val]; AG rev 14 70.0% Win / 75.0% Kill / 71.0% Lag Comp OFF)",
-    "live_steam_parity": "Adapter 0.25.0 (56178d0) Surface LIVE VERIFIED 4/4 wins (0-hit marotter, 3/3 killerbee_swarm, insulated lightninggoat_charged_night w/ 1/1 lantern drop+pickup, werepig; 0 client_log errors, Lag Comp OFF); live Caves shard & AG rev 14 Ruins verification PENDING"
+    "verdict": "ADAPTER_0_26_0_R7_DUAL_SHARD_PROMOTED_AND_SURFACE_LIVE_RETESTED",
+    "sim_truth_gate": "PASS (combat rev 14 r7 54/54 Python + 100/100 DST 5.1.4 VM both shards + AG rev 14 28/28 Rust + 51/51 Python/VM)",
+    "zero_takeover": "PASS (0.00% across combat r7 Surface/Caves & AG rev 14 Locked Tests)",
+    "legal_actions": "PASS (100.00% combat r7; 96.3% AG rev 14)",
+    "locked_test_generalization": "PASS (surface_r7_v2 ALL56=78.40% / CORE53=83.57% [+6.26pp] / herds=44.23% [+30.77pp]; caves_r7 ALL42=86.81% [+1.27pp] / PICK_L -15.7x; AG rev 14 70.0% Win / 75.0% Kill)",
+    "live_steam_parity": "Adapter 0.26.0 (a3afdc6) Surface LIVE RE-TESTED 11/13 wins (11/11 non-beefalo_pair[axe], 0-hit marotter axe/hambat + killerbee_swarm, 1-hit insulated goat; surfaced beefalo_pair 260u KeepTarget sim-to-real gap); Caves dual-shard auto-load + AG rev 14 deep-P2 (489.6s, 137 stun_hits) live-verified; live multi-mob Caves combat & AG kill follow-up PENDING"
   }
 }
