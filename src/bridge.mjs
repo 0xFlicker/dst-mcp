@@ -294,12 +294,13 @@ export class GameBridge {
       intent: this.disengage?.owner_id === owner && owner ? 'disengage' : owner ? 'run' : 'release' };
   }
 
-  setDemoRecord({ active, run_id, source = 'human', hz = 20 }) {
+  setDemoRecord({ active, run_id, source = 'human', hz = 20, schema }) {
     const cleanHz = Math.min(30, Math.max(5, Math.round(hz)));
+    if (schema !== undefined && schema !== 'arena' && schema !== 'combat') throw new Error('Invalid demo schema (use arena or combat).');
     if (active) {
       const resolved = run_id ?? `${source}-${new Date(this.clock()).toISOString().replace(/[:.]/g, '-').slice(0, 19)}`;
       if (!/^[A-Za-z0-9._-]{1,80}$/.test(resolved)) throw new Error('Invalid demo run_id.');
-      this.demoRecord = { active: true, run_id: resolved, source, hz: cleanHz };
+      this.demoRecord = { active: true, run_id: resolved, source, hz: cleanHz, ...(schema === 'combat' ? { schema: 'combat' } : {}) };
     } else {
       this.demoRecord = { active: false, run_id: null, source: this.demoRecord.source, hz: cleanHz };
     }

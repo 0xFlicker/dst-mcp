@@ -24,11 +24,15 @@ export const scenarios = Object.freeze({
   cave_spiders: ['spider_hider', 'spider_spitter', 'spider_dropper'],
   tallbird: ['tallbird'],
   tallbird_engaged: ['tallbird'],
+  tallbird_night: ['tallbird'],
   beefalo: ['beefalo'],
   beefalo_pair: ['beefalo', 'beefalo'],
   beefalo_pair_dusk: ['beefalo', 'beefalo'],
   frankenpig_house: ['pigman'],
   werepig: ['pigman'],
+  lightninggoat: ['lightninggoat'],
+  lightninggoat_night: ['lightninggoat'],
+  lightninggoat_charged_night: ['lightninggoat'],
   bunnyman: ['bunnyman'],
   bunnyman_pair: ['bunnyman', 'bunnyman'],
   slurtle: ['slurtle'],
@@ -75,6 +79,7 @@ export function validateOperation(input, { trial = false } = {}) {
     rollback: ['world_id', 'snapshot_id'],
     trial_prepare: ['run_id', 'weapon', 'armor'], trial_resume: ['run_id'],
     trial_place_arena: ['run_id'],
+    trial_interactive_reset: ['run_id', 'x', 'z', 'weapon', 'armor'],
     trial_passage_kit: ['run_id', 'scenario'],
     trial_spawn: ['run_id', 'round_id', 'scenario', 'distance', 'bearing', 'comparison_weapon', 'weapon', 'armor'],
     trial_score: ['run_id', 'round_id'], trial_end: ['run_id', 'round_id'],
@@ -94,9 +99,15 @@ export function validateOperation(input, { trial = false } = {}) {
   }
   if (q.op === 'trial_provision_setup' && !Object.hasOwn(provisionScenarios, q.scenario)) throw new Error('Unknown provision scenario.');
   if (q.op === 'trial_passage_kit' && !Object.hasOwn(passageScenarios, q.scenario)) throw new Error('Unknown passage scenario.');
-  if (q.op === 'trial_prepare') {
+  if (q.op === 'trial_prepare' || q.op === 'trial_interactive_reset') {
     if (q.weapon !== undefined && !trialWeapons.includes(q.weapon)) throw new Error('Trial weapon must be axe, spear, or hambat.');
     if (q.armor !== undefined && !trialArmors.includes(q.armor)) throw new Error('Trial armor must be armorwood or footballhat.');
+  }
+  if (q.op === 'trial_interactive_reset') {
+    if ((q.x === undefined) !== (q.z === undefined)) throw new Error('Interactive reset requires both x and z, or neither.');
+    if (q.x !== undefined && (!Number.isFinite(q.x) || !Number.isFinite(q.z) || Math.abs(q.x) > 10000 || Math.abs(q.z) > 10000)) {
+      throw new Error('Interactive reset coordinates must be finite within ±10000.');
+    }
   }
   if (q.op === 'trial_spawn') {
     if (!Object.hasOwn(scenarios, q.scenario) && !Object.hasOwn(passageScenarios, q.scenario)) throw new Error('Unknown combat scenario.');
@@ -232,7 +243,7 @@ local function suitable(x, z)
   end
   for _, entity in ipairs(TheSim:FindEntities(x, 0, z, 86)) do
     if entity ~= p and not entity:HasTag("isdead")
-      and (entity.prefab == "beefalo" or entity.prefab == "tallbird"
+      and (entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity.prefab == "lightninggoat"
         or entity.prefab == "beehive" or entity.prefab == "wasphive"
         or entity.prefab == "bee" or entity.prefab == "killerbee"
         or entity.prefab == "pond" or entity.prefab == "pond_mos" or entity.prefab == "frog"
@@ -264,6 +275,120 @@ rawset(_G, "_DST_MCP_TRIAL", state)
 assert(not state.round, "Previous round remains; restore the baseline before retrying")
 finish(true, summary())
 `,
+  trial_interactive_reset: `
+assert(TheWorld and TheWorld.ismastersim, "Owning master world is unavailable")
+assert(#AllPlayers == 1, "Exactly one connected survivor is required")
+local p = AllPlayers[1]
+assert(p.prefab == "wilson", "Wilson is required for interactive trials")
+settings()
+local state = rawget(_G, "_DST_MCP_TRIAL")
+assert(not state or state.run_id == q.run_id, "Different trial already armed")
+state = state or {run_id = q.run_id}
+rawset(_G, "_DST_MCP_TRIAL", state)
+if state.round then
+  local round = state.round
+  round.ended = true
+  if round.herd_monitor then round.herd_monitor:Cancel() end
+  if round.shadow_monitor then round.shadow_monitor:Cancel() end
+  if round.charge_monitor then round.charge_monitor:Cancel() end
+  if round.passage_monitor then round.passage_monitor:Cancel() end
+  if round.comparison_cooldown then round.comparison_cooldown:Cancel() end
+  if round.restore_population then round.restore_population() end
+  if round.onaxehit then p:RemoveEventCallback("onhitother", round.onaxehit) end
+  if round.onreserveequip then p:RemoveEventCallback("equip", round.onreserveequip) end
+  if round.comparison_equip then p:RemoveEventCallback("equip", round.comparison_equip) end
+  if round.onattackother then p:RemoveEventCallback("onattackother", round.onattackother) end
+  if round.onbuilditem then p:RemoveEventCallback("builditem", round.onbuilditem) end
+  if round.onweaponswap then p:RemoveEventCallback("equip", round.onweaponswap) end
+  if round.onitemget then p:RemoveEventCallback("itemget", round.onitemget) end
+  if round.onhit then p:RemoveEventCallback("attacked", round.onhit) end
+  if round.ondeath then p:RemoveEventCallback("death", round.ondeath) end
+  if round.onhealth then p:RemoveEventCallback("healthdelta", round.onhealth) end
+  for _, ent in ipairs(round.spawned or {}) do
+    if ent and ent:IsValid() then ent:Remove() end
+  end
+  state.round = nil
+end
+state.passage_kit = nil
+local px, _, pz = p.Transform:GetWorldPosition()
+local ax, az = q.x or px, q.z or pz
+local sweep_prefabs = {
+  beefalo = true, tallbird = true, tallbirdnest = true, lightninggoat = true,
+  pigman = true, pighouse = true, bunnyman = true, frog = true, bee = true, killerbee = true,
+  spider = true, spider_warrior = true, spider_hider = true, spider_spitter = true, spider_dropper = true,
+  spiderden = true, spiderden_2 = true, spiderden_3 = true, dropperweb = true,
+  hound = true, firehound = true, icehound = true, houndfire = true, fire = true, campfire = true,
+  wall_stone = true, worm = true, monkey = true, slurtle = true, snurtle = true, slurper = true,
+  bat = true, merm = true, crawlinghorror = true, terrorbeak = true,
+  knight = true, bishop = true, rook = true, knight_nightmare = true, bishop_nightmare = true, rook_nightmare = true,
+}
+local removed = 0
+for _, ent in ipairs(TheSim:FindEntities(ax, 0, az, 90)) do
+  if ent and ent:IsValid() and ent ~= p and not ent:HasTag("player") and not ent:HasTag("INLIMBO") then
+    if sweep_prefabs[ent.prefab] or ent:HasTag("monster") or ent:HasTag("hostile")
+      or ent:HasTag("shadowcreature") or ent:HasTag("chess") or ent:HasTag("_inventoryitem") then
+      ent:Remove()
+      removed = removed + 1
+    end
+  end
+end
+local wprefab = q.weapon or "axe"
+local aprefab = q.armor or "armorwood"
+local revived = false
+if p:HasTag("playerghost") or (p.components.health and p.components.health:IsDead()) then
+  p:PushEvent("respawnfromghost")
+  revived = true
+else
+  local inv = p.components.inventory
+  if inv then
+    local active = inv:GetActiveItem()
+    if active and active:IsValid() then inv:SetActiveItem(nil); active:Remove() end
+    for _, slot in ipairs({EQUIPSLOTS.HANDS, EQUIPSLOTS.BODY, EQUIPSLOTS.HEAD}) do
+      local eq = inv:GetEquippedItem(slot)
+      if eq and eq:IsValid() then inv:Unequip(slot); eq:Remove() end
+    end
+    local main_items = {}
+    for slot, item in pairs(inv.itemslots or {}) do main_items[#main_items + 1] = {slot, item} end
+    for _, pair in ipairs(main_items) do
+      if pair[2] and pair[2]:IsValid() then inv:RemoveItemBySlot(pair[1]); pair[2]:Remove() end
+    end
+    local ov = inv:GetOverflowContainer()
+    if ov and ov.slots then
+      local ov_items = {}
+      for slot, item in pairs(ov.slots) do ov_items[#ov_items + 1] = {slot, item} end
+      for _, pair in ipairs(ov_items) do
+        if pair[2] and pair[2]:IsValid() then ov:RemoveItemBySlot(pair[1]); pair[2]:Remove() end
+      end
+    end
+    local weapon = assert(SpawnPrefab(wprefab), "Could not create ordinary trial weapon")
+    local armor = assert(SpawnPrefab(aprefab), "Could not create ordinary trial armor")
+    inv:GiveItem(weapon); inv:Equip(weapon)
+    inv:GiveItem(armor); inv:Equip(armor)
+  end
+  if p.components.combat then p.components.combat:SetTarget(nil); p.components.combat:DropTarget() end
+  if p.components.freezable then p.components.freezable:Unfreeze() end
+  if p.components.burnable and p.components.burnable:IsBurning() then p.components.burnable:Extinguish() end
+  if p.components.health then
+    if p.components.health.SetPenalty then p.components.health:SetPenalty(0) end
+    p.components.health:SetPercent(1)
+  end
+  if p.components.hunger then p.components.hunger:SetPercent(1) end
+  if p.components.sanity then p.components.sanity:SetPercent(1) end
+  if p.components.temperature then p.components.temperature:SetTemperature(25) end
+  if p.components.moisture then p.components.moisture:SetMoisturePercent(0) end
+  p.Physics:Stop()
+  p.Physics:Teleport(ax, 0, az)
+  if p.sg then p.sg:GoToState("idle") end
+end
+TheWorld:PushEvent("ms_setphase", "day")
+local value = summary(true)
+value.revived = revived
+value.removed = removed
+value.x = ax
+value.z = az
+value.loadout = {wprefab, aprefab}
+finish(true, value)
+`,
   trial_passage_kit: `
 local state, p = trial(), player()
 assert(not state.round and not state.passage_kit, "Restore baseline before preparing the passage kit")
@@ -291,6 +416,7 @@ local state, p = trial(), player()
 assert(not state.round, "Restore baseline before spawning another round")
 local pair = q.scenario == "beefalo_pair" or q.scenario == "beefalo_pair_dusk"
 local dusk = q.scenario == "beefalo_pair_dusk"
+local night_kit = q.scenario == "tallbird_night" or q.scenario == "lightninggoat_night" or q.scenario == "lightninggoat_charged_night"
 local nightmare_passage = q.scenario:sub(1, 10) == "nightmare_"
 local single_nightmare = nightmare_passage and #q.prefabs == 1
 local passage = q.scenario == "frog_pin" or q.scenario == "hound_lunge" or nightmare_passage
@@ -303,7 +429,7 @@ local px, py, pz = p.Transform:GetWorldPosition()
 local angle = q.bearing * math.pi / 180
 local cx, cz = px + math.cos(angle) * q.distance, pz + math.sin(angle) * q.distance
 for _, entity in ipairs(TheSim:FindEntities((px + cx) / 2, 0, (pz + cz) / 2, (pair or q.scenario == "beefalo" or q.scenario == "beefalo_meat_hunt") and 70 or 35)) do
-  local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity:HasTag("monster") or entity:HasTag("hostile")
+  local interfering = entity.prefab == "beefalo" or entity.prefab == "tallbird" or entity.prefab == "lightninggoat" or entity:HasTag("monster") or entity:HasTag("hostile")
   if shadows and entity:HasTag("shadowcreature") or clockworks and entity:HasTag("chess") then interfering = true end
   if q.scenario == "frankenpig_house" and (entity.prefab == "pighouse" or entity.prefab == "pigman") then interfering = true end
   assert(entity == p or not interfering or entity:HasTag("isdead"), "Existing nearby creature would contaminate this isolated fixture")
@@ -366,7 +492,24 @@ if dusk then
   assert(remaining >= 9, "World does not have the required dusk phase")
   clock:LongUpdate(remaining - 9)
 end
-local round = {id = q.round_id, scenario = q.scenario, hits = 0, damage = 0, healing = 0, kills = 0, player_kills = 0, entities = {}, started = GetTime(), player_dead = false}
+if night_kit or q.scenario == "worm_wave" then
+  for _, prefab in ipairs({"torch", "lantern"}) do
+    local item = assert(SpawnPrefab(prefab), "Could not create light supply: " .. prefab)
+    if item.components.fueled then item.components.fueled:SetPercent(1) end
+    p.components.inventory:GiveItem(item)
+  end
+  if q.scenario == "lightninggoat_charged_night" then
+    local inv = p.components.inventory
+    local cur_head = inv:GetEquippedItem(EQUIPSLOTS.HEAD)
+    if cur_head and cur_head:IsValid() then inv:Unequip(EQUIPSLOTS.HEAD); cur_head:Remove() end
+    local hat = assert(SpawnPrefab("eyebrellahat"), "Could not create insulated eyebrella")
+    if hat.components.fueled then hat.components.fueled:SetPercent(1) end
+    inv:GiveItem(hat)
+    inv:Equip(hat)
+  end
+  if night_kit then TheWorld:PushEvent("ms_setphase", "night") end
+end
+local round = {id = q.round_id, scenario = q.scenario, hits = 0, damage = 0, healing = 0, kills = 0, player_kills = 0, entities = {}, spawned = {}, started = GetTime(), player_dead = false}
 state.round = round
 local function event(kind, data)
   data = data or {}; data.kind = kind; data.run_id = q.run_id; data.round_id = q.round_id; data.elapsed = GetTime() - round.started
@@ -668,16 +811,19 @@ for i, position in ipairs(positions) do
     assert(nest, "Could not create tallbird nest")
     nest.Transform:SetPosition(position.x, 0, position.z)
     nest.components.childspawner:StopSpawning()
+    round.spawned[#round.spawned + 1] = nest
   end
   local mob = SpawnPrefab(position.prefab)
   assert(mob, "Could not create trial creature")
   mob.Transform:SetPosition(position.x, 0, position.z)
+  round.spawned[#round.spawned + 1] = mob
   if pair then pair_mobs[i] = mob end
   if evade then evade_mobs[#evade_mobs + 1] = mob end
   if q.scenario == "frankenpig_house" then
     local house = SpawnPrefab("pighouse")
     assert(house and house.components.spawner and mob.MakeFrankenPig, "Native event house or resident unavailable")
     house.Transform:SetPosition(position.x, 0, position.z)
+    round.spawned[#round.spawned + 1] = house
     mob:MakeFrankenPig()
     house.components.spawner:TakeOwnership(mob)
     house.components.spawner:GoHome(mob)
@@ -745,7 +891,10 @@ for i, position in ipairs(positions) do
     event("mob_death", {prefab = mob.prefab, target_id = tostring(mob.GUID), by_trial_player = by_player == true, by_fixture_rook = by_rook == true})
   end)
   if q.scenario == "werepig" and mob.components.werebeast then
-    mob.components.werebeast:SetWere()
+    mob.components.werebeast:SetWere(300)
+  end
+  if q.scenario == "lightninggoat_charged_night" and mob.setcharged then
+    mob:setcharged(true)
   end
   if (q.scenario == "monkey_nightmare" or q.scenario == "monkey_pack" or q.scenario == "evade_ruins") and mob.prefab == "monkey" then
     if mob.SetNightmareMonkey then mob:SetNightmareMonkey()

@@ -5007,7 +5007,22 @@ do
         local rpcs = demo_rec.rpcs
         demo_rec.rpcs = {}
         demo_rec.seq = demo_rec.seq + 1
-        local frame = build_arena_frame(lc, rpcs, demo_rec.seq)
+        local frame
+        if demo_rec.schema == "combat" and combat_rl.build_frame then
+            if combat_rl.active and combat_rl.last_frame then
+                local src = combat_rl.last_frame
+                frame = {
+                    schema_version = src.schema_version, session = src.session, combat_gen = src.combat_gen,
+                    t = G.walltime(), sim_t = r2(now()), seq = demo_rec.seq, lc = lc,
+                    world = src.world, goal = src.goal, p = src.p, mobs = src.mobs,
+                    hazards = src.hazards, loot = src.loot, rpcs = rpcs,
+                }
+            else
+                frame = combat_rl.build_frame(lc, rpcs, demo_rec.seq)
+            end
+        else
+            frame = build_arena_frame(lc, rpcs, demo_rec.seq)
+        end
         if not frame then return end
         demo_rec.buffer[#demo_rec.buffer + 1] = frame
         if #demo_rec.buffer >= 10 or lc == "ghost" or (frame.ag and frame.ag.dead) then
@@ -5018,6 +5033,7 @@ do
         if type(cfg) ~= "table" then return end
         local want_active = cfg.active == true and type(cfg.run_id) == "string" and #cfg.run_id > 0
         local want_hz = math.min(30, math.max(5, tonumber(cfg.hz) or 20))
+        local want_schema = (cfg.schema == "combat") and "combat" or "arena"
         if not want_active then
             if demo_rec.active then
                 demo_rec.active = false
@@ -5025,16 +5041,18 @@ do
             end
             if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
             demo_rec.run_id = nil
+            demo_rec.schema = "arena"
             demo_rec.rpcs = {}
             return
         end
-        local changed = (not demo_rec.active) or (demo_rec.run_id ~= cfg.run_id) or (demo_rec.hz ~= want_hz)
+        local changed = (not demo_rec.active) or (demo_rec.run_id ~= cfg.run_id) or (demo_rec.hz ~= want_hz) or (demo_rec.schema ~= want_schema)
         if changed then
             if demo_rec.active and demo_rec.run_id ~= cfg.run_id then demo_rec.flush(true) end
             demo_rec.active = true
             demo_rec.run_id = cfg.run_id
             demo_rec.source = cfg.source or "human"
             demo_rec.hz = want_hz
+            demo_rec.schema = want_schema
             demo_rec.seq = 0
             demo_rec.ghost_frames = 0
             demo_rec.buffer = {}
