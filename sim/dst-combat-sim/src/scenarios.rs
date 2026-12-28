@@ -881,14 +881,19 @@ pub fn build_scenario(
             mobs.push(drop);
             (px, pz)
         }
-        // 43: `beefalo_pair_day` (`SCEN-02`: 12u spacing, 2-kill goal, single armorwood + axe!)
+        // 43: `beefalo_pair_day` (`SCEN-02` / `rev 15`: 100% base-speed `6.0 u/s` live-regime fidelity!
+        //     Val: exact `Axe + single armorwood + 12.0u`; Train: `>=80%` single-armor `50% Axe / 25% Spear / 25% Hambat`,
+        //     `70%` live `10.5..14.0u` spacing & `30%` clumped `3.5..6.5u`, ZERO Cane/YellowAmulet/RuinsBat speed drift!)
         43 => {
-            if stage23_early_trial {
-                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
-            } else if cfg.randomize {
-                kit.head_pct = 1.0;
-                kit.body_pct = 1.0;
-                configure_random_weapon_armor(&mut kit, cfg, rng);
+            if cfg.randomize {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AxeBias, false, false, false);
+                if rng.chance(0.20) {
+                    // 20% dual-armor base-speed (`6.0 u/s`) survival variant (NO speed items!)
+                    kit.head_kind = ArmorKind::FootballHat;
+                    kit.body_kind = ArmorKind::ArmorWood;
+                    kit.head_pct = rng.range_f32(0.80, 1.0);
+                    kit.body_pct = rng.range_f32(0.80, 1.0);
+                }
             } else {
                 kit.initial_hands = WeaponKind::Axe;
                 kit.axe_uses = AXE_USES;
@@ -899,10 +904,10 @@ pub fn build_scenario(
             let b1x = spots[0].0;
             let b1z = spots[0].1;
             let (fx, fz) = approach_unit(px, pz, b1x, b1z);
-            let pair_sep = if cfg.randomize && rng.chance(0.50) {
+            let pair_sep = if cfg.randomize && rng.chance(0.30) {
                 rng.range_f32(3.5, 6.5)
             } else if cfg.randomize {
-                rng.range_f32(9.0, 13.5)
+                rng.range_f32(10.5, 14.0)
             } else {
                 12.0 // Exact live `server-operations.mjs:279` (`back = (i - 1) * 12`)
             };
@@ -914,15 +919,18 @@ pub fn build_scenario(
             goal.max_ticks = 240 * TICK_RATE_HZ;
             (px, pz)
         }
-        // 44: `beefalo_pair_dusk_night` (`SCEN-02`: lit campfire 4u away + 9s dusk + 1 torch + 2 twigs/cutgrass + NO lantern + 12u spacing + 2-kill goal; occasional lantern variant on train!)
+        // 44: `beefalo_pair_dusk_night` (`SCEN-02` / `rev 15`: 100% base-speed `6.0 u/s` live-regime fidelity!
+        //     lit campfire 4u away + 9s dusk + 1 torch + 2 twigs/cutgrass + NO lantern + 12u spacing + 2-kill goal; occasional lantern variant on train!)
         44 => {
             let use_campfire_dusk = !cfg.randomize || rng.chance(0.70);
-            if stage23_early_trial {
-                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AnyMelee, false, false, false);
-            } else if cfg.randomize {
-                kit.head_pct = 1.0;
-                kit.body_pct = 1.0;
-                configure_random_weapon_armor(&mut kit, cfg, rng);
+            if cfg.randomize {
+                apply_early_trial_kit(&mut kit, &mut goal, rng, EarlyWeaponMode::AxeBias, false, false, false);
+                if rng.chance(0.20) {
+                    kit.head_kind = ArmorKind::FootballHat;
+                    kit.body_kind = ArmorKind::ArmorWood;
+                    kit.head_pct = rng.range_f32(0.80, 1.0);
+                    kit.body_pct = rng.range_f32(0.80, 1.0);
+                }
             } else {
                 kit.initial_hands = WeaponKind::Axe;
                 kit.axe_uses = AXE_USES;
@@ -934,10 +942,10 @@ pub fn build_scenario(
             let b1x = spots[0].0;
             let b1z = spots[0].1;
             let (fx, fz) = approach_unit(px, pz, b1x, b1z);
-            let pair_sep = if cfg.randomize && rng.chance(0.50) {
+            let pair_sep = if cfg.randomize && rng.chance(0.30) {
                 rng.range_f32(3.5, 6.5)
             } else if cfg.randomize {
-                rng.range_f32(9.0, 13.5)
+                rng.range_f32(10.5, 14.0)
             } else {
                 12.0
             };
@@ -2180,7 +2188,9 @@ pub fn build_scenario(
                 kit.head_pct = 0.0;
             }
             let ((px, pz), spots) = pick_player_and_mob_spots(&arena, 1, 7.5, 11.0, rng);
-            let use_campfire_torch = !cfg.randomize || rng.chance(0.60);
+            // `rev 15`: Canonical Val/Test (`!cfg.randomize`) ALWAYS spawns with carried `lantern + torch`
+            // (NO campfire, matching live `server-operations.mjs:495-510`); randomized train uses 75% lantern / 25% campfire!
+            let use_campfire_torch = cfg.randomize && rng.chance(0.25);
             if use_campfire_torch {
                 kit.has_lantern_carried = false;
                 kit.lantern_pct = 0.0;
@@ -2192,8 +2202,9 @@ pub fn build_scenario(
                 arena.extra_lights.push((firex, firez, 5.0, 0));
             } else {
                 kit.has_lantern_carried = true;
-                kit.lantern_pct = 0.80;
+                kit.lantern_pct = 0.85;
                 kit.bulb_cnt = 4;
+                kit.glow_cnt = 0;
                 kit.torch_cnt = 1;
                 kit.twigs_cnt = 2;
                 kit.grass_cnt = 2;
@@ -2413,18 +2424,19 @@ pub fn build_scenario(
     // `rev 8` / `rev 13`: Realistic verb-exercising early/mid/late kit randomization (`cfg.randomize == true` ONLY,
     // leaving Val `randomize == false` 100% pure live-trial aligned!).
     if cfg.randomize {
-        // (7) `rev 13` (`#513`): Walking Cane / Lazy Explorer (`1.25x` speed-swap) on ~32% of
-        //     randomized Stage 1/2/3 runs (keeping 68% non-cane `1.0x` and 100% Val untouched!).
-        let cane_eligible = !matches!(def.id, 17 | 18 | 70);
+        // (7) `rev 13` / `rev 15`: Walking Cane / Lazy Explorer (`1.25x` speed-swap) on ~32% of
+        //     randomized Stage 1/2/3 runs — strictly excluded on `43 | 44` (`beefalo_pair` stays 6.0 u/s!).
+        let cane_eligible = !matches!(def.id, 17 | 18 | 43 | 44 | 70);
         if cane_eligible && !kit.has_cane && rng.chance(0.32) {
             kit.has_cane = true;
         }
-        // (8) `rev 13` (`#516`): Magiluminescence (`yellowamulet`: `1.20x` speed, `2.0u` hands-free light,
-        //     `+2/min` sanity) + Head Armor (`FootballHat` or `RuinsHat`) on ~25% of mid/late & Ruins runs!
+        // (8) `rev 13` / `rev 15`: Magiluminescence (`yellowamulet`: `1.20x` speed, `2.0u` hands-free light,
+        //     `+2/min` sanity) + Head Armor (`FootballHat` or `RuinsHat`) on ~25% of mid/late & Ruins runs
+        //     — strictly excluded on `43 | 44 | 80` (`beefalo_pair` 6.0 u/s & `tallbird_night` lantern fidelity!).
         let yellowamulet_eligible = !kit.wearing_backpack
             && !kit.body_insulated
             && !goal.preserve_backpack
-            && !matches!(def.id, 68 | 78 | 82 | 83)
+            && !matches!(def.id, 43 | 44 | 68 | 78 | 80 | 82 | 83)
             && (def.stage >= 2 || matches!(def.id, 23 | 25 | 27 | 29 | 31 | 33 | 35 | 36 | 38));
         if yellowamulet_eligible && rng.chance(0.25) {
             kit.wearing_yellowamulet = true;

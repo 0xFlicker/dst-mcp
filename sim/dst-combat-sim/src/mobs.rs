@@ -151,6 +151,12 @@ pub struct Mob {
     pub steal_cd_secs: f32,
     pub stolen_items: [Option<(LootItem, bool)>; 4],
     pub stolen_item_count: u8,
+    /// `rev 15`: Build `768999` `SGBeefalo.lua:120-192,370-384,463-493` `idle -> graze/bellow` locomotion lock!
+    /// Blocks `OnLocomote` (`tags = {"canrotate"}`, NO `"idle"` tag) while allowing `doattack`, `attacked -> hit`,
+    /// and advancing `chase_timer` (maps cleanly to `UnifiedAnim::Idle`).
+    pub beefalo_idle_ticks: u32,
+    pub beefalo_idle_thresh_ticks: u32,
+    pub beefalo_lock_ticks: u32,
 
     // Client-visible metadata & replicated tags (`SGTagsToEntTags` + pristine/component tags)
     pub is_goal_target: bool,
@@ -311,6 +317,13 @@ impl Mob {
             steal_cd_secs: 0.0,
             stolen_items: [None; 4],
             stolen_item_count: 0,
+            beefalo_idle_ticks: 0,
+            beefalo_idle_thresh_ticks: if species == SpeciesId::Beefalo {
+                30 + rng.range_u32(31)
+            } else {
+                0
+            },
+            beefalo_lock_ticks: 0,
             is_goal_target,
             is_variant_special: matches!(
                 species,
@@ -738,6 +751,10 @@ impl Mob {
         self.fleeing_runaway = false;
         if next != MobState::EatLoot {
             self.target_loot_id = 0;
+        }
+        if next != MobState::Idle {
+            self.beefalo_idle_ticks = 0;
+            self.beefalo_lock_ticks = 0;
         }
         self.sync_client_tags(false);
     }
@@ -2806,6 +2823,30 @@ impl Mob {
         false
     }
 
+    /// `rev 15` (`SGBeefalo.lua:120-192,370-384,463-493`): after `1.0..2.0s` (`30..=60t`) in `Idle`,
+    /// Beefalo rolls `75% graze` (`1..6s` = `30..=180t`) / `10% bellow` (`51f = 1.70s`) blocking
+    /// `OnLocomote` (`tags = {"canrotate"}`, no `"idle"` tag) vs `15% shake` (keeps `"idle"` tag).
+    #[inline]
+    fn tick_beefalo_idle_roll(&mut self, rng: &mut Rng) {
+        if self.species != SpeciesId::Beefalo || self.beefalo_lock_ticks > 0 {
+            return;
+        }
+        if self.beefalo_idle_thresh_ticks == 0 {
+            self.beefalo_idle_thresh_ticks = 30 + rng.range_u32(31);
+        }
+        self.beefalo_idle_ticks = self.beefalo_idle_ticks.saturating_add(1);
+        if self.beefalo_idle_ticks >= self.beefalo_idle_thresh_ticks {
+            self.beefalo_idle_ticks = 0;
+            self.beefalo_idle_thresh_ticks = 30 + rng.range_u32(31);
+            let r = rng.next_f32();
+            if r < 0.75 {
+                self.beefalo_lock_ticks = 30 + rng.range_u32(151);
+            } else if r < 0.85 {
+                self.beefalo_lock_ticks = 51;
+            }
+        }
+    }
+
     fn tick_brain_locomote(
         &mut self,
         player: &Player,
@@ -2817,6 +2858,50 @@ impl Mob {
     ) {
         let sp = self.species.spec();
         let d = dist(self.x, self.z, player.x, player.z);
+
+        // `rev 15` (`SGBeefalo.lua:120-192,370-384`): Beefalo `graze`/`bellow` locomotion lock!
+        // Blocks `OnLocomote` (`run`) while still advancing `chase_timer`, permitting `doattack`
+        // (if in range & off CD), and permitting `attacked -> hit` (`is_busy_tag == false`).
+        if self.species == SpeciesId::Beefalo && self.beefalo_lock_ticks > 0 {
+            self.beefalo_lock_ticks -= 1;
+            if self.beefalo_lock_ticks == 0 {
+                self.beefalo_idle_ticks = 0;
+                self.beefalo_idle_thresh_ticks = 30 + rng.range_u32(31);
+            }
+            if self.target == MobTarget::Player && !player.dead {
+                let eff_chase_time = if sp.spring_scales_chase {
+                    sp.max_chase_time * spring_mod
+                } else {
+                    sp.max_chase_time
+                };
+                if self.chase_timer_armed && self.chase_timer > eff_chase_time {
+                    self.target = MobTarget::None;
+                    self.chase_active = false;
+                    self.chase_timer_armed = false;
+                    self.need_rearm_chase_bc = false;
+                    self.chase_timer = 0.0;
+                    self.state = MobState::Idle;
+                    return;
+                }
+                if !self.chase_active {
+                    self.chase_active = true;
+                    self.chase_timer = 0.0;
+                    self.chase_timer_armed = true;
+                }
+                if !self.in_atk_cd() && self.in_attack_trigger_range(d) {
+                    self.beefalo_lock_ticks = 0;
+                    self.start_attack(player, hazards);
+                    return;
+                }
+                self.face_point(player.x, player.z);
+            } else {
+                self.chase_active = false;
+                self.chase_timer_armed = false;
+                self.need_rearm_chase_bc = false;
+            }
+            self.state = MobState::Idle;
+            return;
+        }
 
         // Passive / fleeing non-combat species
         if self.species == SpeciesId::Butterfly {
@@ -3012,6 +3097,7 @@ impl Mob {
                 self.walk_cycle_tick = 0;
             }
             self.state = MobState::Idle;
+            self.tick_beefalo_idle_roll(rng);
             return;
         }
 
@@ -3200,16 +3286,17 @@ impl Mob {
             return;
         }
 
-        // CX-19b (`chaseandattack.lua:85-94`, `bishopbrain.lua:62`):
+        // CX-19b (`chaseandattack.lua:85-94`, `bishopbrain.lua:62`, `rev 15`):
         // Walking `ChaseAndAttack` (`Bishop*`) stops at `CalcAttackRangeSq` (`attack_range + target_r = 8.5u`);
-        // running `ChaseAndAttack` stops at `r_a + r_t + 0.1`!
+        // running `ChaseAndAttack` stops at `r_a + (r_t - 0.1) + 0.1 = r_a + r_t` (`+0.02` float-push tolerance)!
         let walk_chase_brain = matches!(self.species, SpeciesId::Bishop | SpeciesId::BishopNightmare);
         let stop_d = if walk_chase_brain {
             sp.attack_range + WILSON_PHYSICS_RADIUS
         } else {
-            self.phys_radius() + WILSON_PHYSICS_RADIUS + 0.1
+            self.phys_radius() + WILSON_PHYSICS_RADIUS + 0.02
         };
         if d > stop_d {
+            self.beefalo_idle_ticks = 0;
             let use_walk = matches!(
                 self.species,
                 SpeciesId::Bishop
@@ -3240,6 +3327,7 @@ impl Mob {
             }
             self.face_point(player.x, player.z);
             self.state = MobState::Idle;
+            self.tick_beefalo_idle_roll(rng);
         }
         let _ = rng;
     }

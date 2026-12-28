@@ -1668,6 +1668,9 @@ fn truth_gate_4_zero_hidden_state_leak_and_proj_gt_zero_rays() {
             m.sleeper_testperiod = 7.77;
             m.steal_cd_secs = 4.25;
             m.stolen_item_count = 2;
+            m.beefalo_idle_ticks = 25;
+            m.beefalo_idle_thresh_ticks = 55;
+            m.beefalo_lock_ticks = 40;
         }
     }
     env_b.player.swing_cd = 0.99;
@@ -5269,12 +5272,12 @@ fn truth_gate_rev13_insulation_timing_amulet_and_r6() {
 #[test]
 fn truth_gate_rev14_marotter_beeswarm_and_shards() {
     let bank = test_bank();
-    assert_eq!(SIM_SEMANTICS_REV, 14);
+    assert!(SIM_SEMANTICS_REV >= 14);
     assert_eq!(SPECIES_COUNT, 43);
     assert_eq!(OBS_DIM, 965);
     assert_eq!(SCENARIO_COUNT, 87);
     assert_eq!(obs_schema_hash(), 0xa802_4601_7155_474f);
-    assert_eq!(engine_fingerprint(), 0x9ae4_917e_c3ed_dedf);
+    assert_eq!(engine_fingerprint(), ENGINE_FINGERPRINT);
     println!(
         "REV14_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
         obs_schema_hash(),
@@ -5618,5 +5621,287 @@ fn truth_gate_rev14_marotter_beeswarm_and_shards() {
                 "rev14 15 Hz baseline must win >= {min_wins}/3 on sid={sid} ({name}), won {wins}/3!"
             );
         }
+    }
+}
+
+// ===========================================================================
+// `SIM_SEMANTICS_REV = 15` Truth Gate — Dropped Lantern Post-Clear Recovery,
+// `SGBeefalo` `graze`/`bellow` Idle-Lock Parity, `80`/`43`/`44` Live Fidelity,
+// and `baseline.rs` Teacher Upgrades (`Werepig`/`Frankenpig` + `Beefalo Pair`)!
+// ===========================================================================
+#[test]
+fn truth_gate_rev15_lantern_recovery_beefalo_graze_and_teacher() {
+    let bank = test_bank();
+    assert_eq!(SIM_SEMANTICS_REV, 15);
+    assert_eq!(SPECIES_COUNT, 43);
+    assert_eq!(OBS_DIM, 965);
+    assert_eq!(SCENARIO_COUNT, 87);
+    assert_eq!(
+        obs_schema_hash(),
+        0xa802_4601_7155_474f,
+        "rev 15 MUST keep OBS_SCHEMA_HASH 100% unchanged for direct r7 warm-start!"
+    );
+    assert_eq!(engine_fingerprint(), 0xefc7_d59b_dea8_4cfa);
+    println!(
+        "REV15_EXACT_HASHES: OBS_SCHEMA_HASH=0x{:016x} ENGINE_FINGERPRINT=0x{:016x}",
+        obs_schema_hash(),
+        engine_fingerprint()
+    );
+
+    // 1. Dropped Lantern Post-Clear Recovery Gate + Anti-Farming (`lib.rs`, `obs.rs`)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(80); // s2_tallbird_night (canonical carried lantern!)
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg.clone(), 1501);
+        assert!(env.player.has_lantern_carried, "Canonical sid=80 MUST start with carried lantern!");
+        assert!(env.arena.extra_lights.is_empty(), "Canonical sid=80 MUST NOT spawn a campfire!");
+        assert_eq!(env.player.glow_cnt, 0, "Canonical sid=80 MUST NOT spawn a glowberry!");
+        assert!(env.player.torch_cnt() >= 1, "Canonical sid=80 MUST carry a torch!");
+
+        // Drop lantern, kill Tallbird, collect meat -> episode MUST stay ongoing for dropped lantern!
+        let _ = env.observe();
+        env.step(PolicyAction::new(0, VerbAction::DropLantern));
+        for _ in 0..8 {
+            env.step_single_tick();
+        }
+        assert!(env.player.ground_lantern.is_some());
+        env.mobs[0].hp = 0.0;
+        env.mobs[0].enter_state(MobState::Dead, 30);
+        env.hazards.loot.clear();
+        for _ in 0..60 {
+            env.step_single_tick();
+        }
+        assert!(
+            !env.done && env.post_clear_loot_ticks >= 55,
+            "Episode MUST hold post-clear grace while recoverable ground_lantern remains!"
+        );
+
+        // `verb_ok[9]` (`PickupLantern`) MUST require `inv_free_slots > 0`!
+        let saved_free = env.player.inv_free_slots;
+        env.player.inv_free_slots = 0;
+        let _ = env.observe();
+        assert!(
+            !env.action_mask().verb_ok[VerbAction::PickupLantern as usize],
+            "PickupLantern mask MUST be false when inv_free_slots == 0!"
+        );
+        env.player.inv_free_slots = saved_free;
+        let _ = env.observe();
+        assert!(
+            env.action_mask().verb_ok[VerbAction::PickupLantern as usize],
+            "PickupLantern mask MUST be true when near ground lantern with free slot!"
+        );
+
+        // Picking up lantern pays ZERO loot-collection farming reward (`urgent_loot_collected == 0`),
+        // resets `post_clear_loot_ticks = 0`, and finishes as `Outcome::Won`!
+        let urg_before = env.hazards.urgent_loot_collected;
+        env.step(PolicyAction::new(0, VerbAction::PickupLantern));
+        for _ in 0..10 {
+            env.step_single_tick();
+            if env.done {
+                break;
+            }
+        }
+        assert!(env.player.has_lantern_carried && env.player.ground_lantern.is_none());
+        assert_eq!(env.hazards.urgent_loot_collected, urg_before, "PickupLantern MUST NOT farm urgent_loot_collected!");
+        assert!(env.done && env.outcome == Outcome::Won, "Recovering dropped lantern must complete as Won!");
+
+        // Abandoning dropped lantern past 6s grace -> Timeout + urgent_loot_lost = 1!
+        let mut env_ab = CombatEnv::new(Arc::clone(&bank), cfg, 1502);
+        let _ = env_ab.observe();
+        env_ab.step(PolicyAction::new(0, VerbAction::DropLantern));
+        for _ in 0..8 {
+            env_ab.step_single_tick();
+        }
+        env_ab.mobs[0].hp = 0.0;
+        env_ab.mobs[0].enter_state(MobState::Dead, 30);
+        env_ab.hazards.loot.clear();
+        for _ in 0..200 {
+            env_ab.step_single_tick();
+            if env_ab.done {
+                break;
+            }
+        }
+        assert!(
+            env_ab.done && env_ab.outcome == Outcome::Timeout && env_ab.hazards.urgent_loot_lost == 1,
+            "Abandoning dropped lantern past post-clear grace must Timeout with urgent_loot_lost=1!"
+        );
+    }
+
+    // 2. `SGBeefalo` `graze`/`bellow` Idle-Lock Parity (`mobs.rs`)
+    {
+        let mut cfg = SimConfig::default();
+        cfg.arena_index = Some(0);
+        cfg.latency = LatencyConfig::zero();
+        cfg.scenario_id = Some(6); // s1_beefalo
+        let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 1503);
+        env.player.x = 0.0;
+        env.player.z = 0.0;
+        env.mobs[0].x = 8.0;
+        env.mobs[0].z = 0.0;
+        env.mobs[0].target = MobTarget::None;
+        env.mobs[0].enter_state(MobState::Idle, 0);
+
+        // Advance idle up to 10s until Beefalo rolls graze/bellow (`85%` per 1-2s roll!)
+        let mut saw_lock = false;
+        for _ in 0..300 {
+            env.step_single_tick();
+            if env.mobs[0].beefalo_lock_ticks > 0 {
+                saw_lock = true;
+                break;
+            }
+        }
+        assert!(saw_lock, "Idle Beefalo MUST roll graze/bellow locomotion lock within 10s!");
+        // Lock blocks `OnLocomote` (`run`) even when aggroed at `d = 8u`, emits `UnifiedAnim::Idle`,
+        // keeps `is_busy_tag = false`, AND advances `chase_timer` to drop target if > 6.0s!
+        env.mobs[0].beefalo_lock_ticks = 210; // 7.0s
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].chase_active = true;
+        env.mobs[0].chase_timer_armed = true;
+        env.mobs[0].chase_timer = 0.0;
+        let x0 = env.mobs[0].x;
+        for _ in 0..30 {
+            env.step_single_tick();
+        }
+        assert_eq!(env.mobs[0].x, x0, "Locked graze/bellow Beefalo MUST NOT locomote!");
+        assert_eq!(env.mobs[0].unified_anim, UnifiedAnim::Idle, "graze/bellow MUST emit UnifiedAnim::Idle!");
+        assert!(!env.mobs[0].is_busy_tag, "graze/bellow carries canrotate ONLY (no busy tag)!");
+        assert!(env.mobs[0].chase_timer >= 0.95, "chase_timer MUST advance during graze/bellow lock!");
+        // Stepping past `6.0s` chase timeout drops target cleanly (exact real-DST herd split!)
+        for _ in 0..160 {
+            env.step_single_tick();
+        }
+        assert!(!env.mobs[0].targeting_player(), "Beefalo locked >6.0s MUST drop target on chase timeout!");
+
+        // `doattack` breaks lock immediately when Wilson enters <= 3.5u!
+        env.mobs[0].beefalo_lock_ticks = 90;
+        env.mobs[0].target = MobTarget::Player;
+        env.mobs[0].set_atk_cd(0.0);
+        env.mobs[0].x = 2.2;
+        env.mobs[0].z = 0.0;
+        env.step_single_tick();
+        assert_eq!(env.mobs[0].state, MobState::Windup, "doattack MUST cancel graze/bellow lock in range!");
+        assert_eq!(env.mobs[0].beefalo_lock_ticks, 0);
+
+        // `attacked -> hit` cancels lock immediately into 15f Hit!
+        env.mobs[0].enter_state(MobState::Idle, 0);
+        env.mobs[0].beefalo_lock_ticks = 90;
+        env.mobs[0].x = 8.0;
+        let _ = env.mobs[0].take_hit_at(
+            env.tick, 27.2, true, false, false, 0.0, 0.0, 1.0, &env.arena, &mut env.hazards, &mut env.rng
+        );
+        assert_eq!(env.mobs[0].state, MobState::Hit, "attacked MUST cancel graze/bellow into Hit!");
+        assert_eq!(env.mobs[0].beefalo_lock_ticks, 0);
+    }
+
+    // 3. Scenario Fidelity (`43/44` 100% base-speed `6.0 u/s`, `>=45%` Axe, `>=75%` single-armor, `>=60%` live spacing; `80` `0%` yellowamulet!)
+    {
+        for &sid in &[43u32, 44u32] {
+            let mut axe_cnt = 0usize;
+            let mut single_armor_cnt = 0usize;
+            let mut wide_sep_cnt = 0usize;
+            for k in 0..100u64 {
+                let mut cfg = SimConfig::training(2);
+                cfg.scenario_id = Some(sid);
+                cfg.arena_index = Some(0);
+                let e = CombatEnv::new(Arc::clone(&bank), cfg, 15100 + sid as u64 * 100 + k);
+                assert!(!e.player.has_cane, "sid={sid} MUST NOT inject Walking Cane!");
+                assert!(!e.player.wearing_yellowamulet, "sid={sid} MUST NOT inject YellowAmulet!");
+                assert!(
+                    (e.player.move_speed() - WILSON_RUN_SPEED).abs() < 0.05 || e.player.on_road || e.player.on_web,
+                    "sid={sid} must stay base-speed 6.0 u/s (got {:.2})!",
+                    e.player.move_speed()
+                );
+                if e.player.hands == WeaponKind::Axe {
+                    axe_cnt += 1;
+                }
+                if (e.player.head_armor.is_some() as usize + e.player.body_armor.is_some() as usize) == 1 {
+                    single_armor_cnt += 1;
+                }
+                if e.mobs.len() >= 2 {
+                    let sep = (e.mobs[0].x - e.mobs[1].x).hypot(e.mobs[0].z - e.mobs[1].z);
+                    if sep >= 9.5 {
+                        wide_sep_cnt += 1;
+                    }
+                }
+            }
+            assert!(axe_cnt >= 45, "sid={sid} Axe share must be >=45% (got {axe_cnt}/100)!");
+            assert!(single_armor_cnt >= 70, "sid={sid} single-armor share must be >=70% (got {single_armor_cnt}/100)!");
+            assert!(wide_sep_cnt >= 55, "sid={sid} live wide-spacing share must be >=55% (got {wide_sep_cnt}/100)!");
+        }
+        let mut lan80 = 0usize;
+        for k in 0..50u64 {
+            let mut cfg = SimConfig::training(2);
+            cfg.scenario_id = Some(80);
+            cfg.arena_index = Some(0);
+            let e = CombatEnv::new(Arc::clone(&bank), cfg, 15800 + k);
+            assert!(!e.player.wearing_yellowamulet, "sid=80 MUST NOT inject YellowAmulet!");
+            if e.player.has_lantern_carried {
+                lan80 += 1;
+            }
+        }
+        assert!(lan80 >= 30, "sid=80 train must mostly carry lantern (~75%, got {lan80}/50)!");
+    }
+
+    // 4. `baseline.rs` `15 Hz, 100±25ms` RTT Teacher Benchmarks (`Werepig`, `Frankenpig`, `Beefalo Pair`, `Tallbird Night`)!
+    {
+        let rtt_eval = LatencyConfig {
+            mean_ms: 100.0,
+            jitter_ms: 25.0,
+            min_ms: 75.0,
+            max_ms: 125.0,
+        };
+        let mut failures: Vec<String> = Vec::new();
+        for &(sid, name, n_seeds, min_wins, max_avg_hits) in &[
+            (7u32, "s1_werepig", 8u64, 8u32, 0.50f32),
+            (8, "s1_frankenpig", 8, 8, 0.50),
+            (43, "s2_beefalo_pair_day", 8, 7, 3.50),
+            (44, "s2_beefalo_pair_dusk_night", 8, 7, 5.00),
+            (80, "s2_tallbird_night", 6, 5, 4.00),
+        ] {
+            let mut wins = 0u32;
+            let mut total_hits = 0u32;
+            let mut total_t = 0.0f32;
+            let mut lan_recovered = 0u32;
+            for k in 0..n_seeds {
+                let mut cfg = SimConfig::default();
+                cfg.scenario_id = Some(sid);
+                cfg.arena_index = Some(0);
+                cfg.ticks_per_step = 2;
+                cfg.latency = rtt_eval;
+                let mut env = CombatEnv::new(Arc::clone(&bank), cfg, 15900 + (sid as u64) * 20 + k);
+                let mut bot = ScriptedBaseline::with_timing(2, rtt_eval.mean_ms);
+                while !env.done {
+                    let o = env.observe();
+                    let m = env.action_mask();
+                    let act = bot.act(&o, &m.move_ok, &m.verb_ok);
+                    env.step(act);
+                }
+                if env.outcome == Outcome::Won {
+                    wins += 1;
+                    if env.player.has_lantern_carried && env.player.ground_lantern.is_none() {
+                        lan_recovered += 1;
+                    }
+                }
+                total_hits += env.player.hits_taken as u32;
+                total_t += env.sim_time();
+            }
+            let avg_h = total_hits as f32 / n_seeds as f32;
+            println!(
+                "REV15_15HZ_100MS sid={sid:2} ({name:<26}): wins={wins}/{n_seeds} avg_hits={avg_h:.2} avg_t={:.1}s lan_rec={lan_recovered}",
+                total_t / n_seeds as f32
+            );
+            if wins < min_wins {
+                failures.push(format!("sid={sid} ({name}): wins {wins}/{n_seeds} < {min_wins}"));
+            }
+            if avg_h > max_avg_hits {
+                failures.push(format!("sid={sid} ({name}): avg_hits {avg_h:.2} > {max_avg_hits:.2}"));
+            }
+            if sid == 80 && lan_recovered != wins {
+                failures.push(format!("sid=80: lan_rec {lan_recovered} != wins {wins}"));
+            }
+        }
+        assert!(failures.is_empty(), "rev15 teacher benchmark failures:\n{}", failures.join("\n"));
     }
 }

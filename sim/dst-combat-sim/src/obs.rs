@@ -974,7 +974,7 @@ pub fn build_action_mask(
             && dist(player.x, player.z, gl.x, gl.z) <= INTERACT_RANGE
             && player.can_see_point(arena, hazards, burning_lights, gl.x, gl.z)
     });
-    verb_ok[9] = not_busy && near_ground_lantern;
+    verb_ok[9] = not_busy && near_ground_lantern && player.inv_free_slots > 0;
     verb_ok[10] = item_ok && player.torch_skill && player.torch_cnt() > 0;
     verb_ok[11] = item_ok
         && hazards.ground_torches.iter().any(|gt| {

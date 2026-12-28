@@ -409,6 +409,7 @@ impl CombatEnv {
             mix(m.target_loot_id as u64);
             mix(m.steal_cd_secs.to_bits() as u64);
             mix(m.stolen_item_count as u64);
+            mix(((m.beefalo_idle_ticks as u64) << 32) | ((m.beefalo_idle_thresh_ticks as u64) << 16) | (m.beefalo_lock_ticks as u64));
             mix(m.obs_secs_since_last_attack.to_bits() as u64);
             mix(m.obs_prev_in_attack as u64);
         }
@@ -1302,6 +1303,8 @@ impl CombatEnv {
                             {
                                 self.player.has_lantern_carried = true;
                                 self.player.inv_free_slots = self.player.inv_free_slots.saturating_sub(1);
+                                // `rev 15`: refresh 6.0s post-clear slice on dropped lantern recovery!
+                                self.post_clear_loot_ticks = 0;
                             } else {
                                 self.player.ground_lantern = Some(gl);
                             }
@@ -2303,8 +2306,19 @@ impl CombatEnv {
         }
         let no_waves = self.pending_waves.is_empty();
         let no_imminent_hazard = !self.has_imminent_lethal_hazard();
-        // `rev 11`: Always require recovery of involuntary urgent `DroppedGear` (e.g. Slurper
-        // knocked-off helmet / Frog stolen weapon) even when `loot_mode_urgent == false`!
+        // `rev 11` / `rev 15`: Always require recovery of involuntary urgent `DroppedGear` AND
+        // any recoverable dropped `ground_lantern` (`<= 24u`, `!in_fire_danger`, `inv_free_slots > 0`)!
+        // Anti-farming: NO positive `+3.0` on `PickupLantern`; abandoning it pays `-5.0` `urgent_loot_lost` + `Timeout`.
+        let uncollected_lantern: u32 = self.player.ground_lantern.as_ref().map_or(0, |gl| {
+            if self.player.inv_free_slots > 0
+                && !self.hazards.is_in_fire_danger(gl.x, gl.z)
+                && dist(self.player.x, self.player.z, gl.x, gl.z) <= 24.0
+            {
+                1
+            } else {
+                0
+            }
+        });
         let uncollected_urgent_cnt: u32 = self
             .hazards
             .loot
@@ -2316,7 +2330,8 @@ impl CombatEnv {
                     && !self.hazards.is_in_fire_danger(g.x, g.z)
                     && self.player.can_pickup_loot(g)
             })
-            .count() as u32;
+            .count() as u32
+            + uncollected_lantern;
         let urgent_loot_done = uncollected_urgent_cnt == 0;
         let wanted_loot_done = !self.goal.loot_mode_wanted
             || !self.hazards.loot.iter().any(|g| {

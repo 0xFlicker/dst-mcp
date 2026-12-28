@@ -45,18 +45,12 @@ pub struct ScriptedBaseline {
     /// Smoothed pull heading to prevent boundary oscillation.
     pull_dx: f32,
     pull_dz: f32,
-    /// `rev 12`: Synced dual-beefalo attack cadence tracker (100% client-visible nearest-neighbor identity).
+    /// `rev 15`: Focus-target world-coord lock for `s2_beefalo_pair_*` (100% client-visible).
     beef_a_wx: f32,
     beef_a_wz: f32,
     beef_b_wx: f32,
     beef_b_wz: f32,
     beef_id_init: bool,
-    beef_atk_age_a: u32,
-    beef_atk_age_b: u32,
-    beef_prev_atk: [bool; 2],
-    beef_sync_punish_ticks: u32,
-    beef_sync_swings_left: u32,
-    beef_sync_swing_counted: bool,
     /// Rising-edge punish window tracking (30 Hz ticks; opened ONLY when a mob finishes an attack, never on HitFlinch!).
     punish_ticks: u32,
     punish_swings_left: u32,
@@ -85,8 +79,6 @@ impl ScriptedBaseline {
             orbit_sign: 1.0,
             ticks_per_step: TICKS_PER_ACTION,
             nominal_rtt_s: 0.185,
-            beef_atk_age_a: 999,
-            beef_atk_age_b: 999,
             ..Self::default()
         }
     }
@@ -130,8 +122,8 @@ impl ScriptedBaseline {
             // Species with separate `Windup` reset `st_el` on entering `AttackActive`:
             SpeciesId::Beefalo | SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak | SpeciesId::RuinsNightmare => 0.35,
             SpeciesId::Frog | SpeciesId::CrawlingHorror | SpeciesId::CrawlingNightmare => 0.28,
-            SpeciesId::Tallbird | SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => 0.14,
-            SpeciesId::Werepig | SpeciesId::Frankenpig => 0.14,
+            SpeciesId::Tallbird | SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound | SpeciesId::Werepig => 0.14,
+            SpeciesId::Frankenpig => 0.05, // Impact is F1 (0.033s) of AttackActive -> enter punish 3f earlier!
             _ => 0.45,
         }
     }
@@ -165,8 +157,8 @@ impl ScriptedBaseline {
             SpeciesId::LightningGoat => (12, 2),
             SpeciesId::LightningGoatCharged => if is_insulated { (12, 2) } else { (10, 1) },
             SpeciesId::Knight | SpeciesId::KnightNightmare => (9, 2), // `rev 7`: 2.0s super-armor RunAway -> 1-2 crisp hits!
-            SpeciesId::Werepig => (10, 2),
-            SpeciesId::Frankenpig => (11, 2), // 2 hits if arriving early (`punish_steps>=7`), else 1 -> out-DPS +3HP/s regen!
+            SpeciesId::Werepig => if self.ticks_per_step <= 2 { (12, 2) } else { (10, 2) },
+            SpeciesId::Frankenpig => if self.ticks_per_step <= 2 { (12, 2) } else { (11, 2) },
             SpeciesId::Pigman => (9, 1),
             SpeciesId::Merm => (8, 1),
             SpeciesId::Hound | SpeciesId::Firehound | SpeciesId::Icehound => (8, 1),
@@ -271,9 +263,6 @@ impl ScriptedBaseline {
         self.torch_toss_debounce_ticks = self.torch_toss_debounce_ticks.saturating_sub(tps);
         self.punish_ticks = self.punish_ticks.saturating_sub(tps);
         self.bait_retreat_ticks = self.bait_retreat_ticks.saturating_sub(tps);
-        self.beef_atk_age_a = self.beef_atk_age_a.saturating_add(tps).min(999);
-        self.beef_atk_age_b = self.beef_atk_age_b.saturating_add(tps).min(999);
-        self.beef_sync_punish_ticks = self.beef_sync_punish_ticks.saturating_sub(tps);
 
         // `combat_v2` `self_state[69]` offsets (`0..69`)
         let hp = obs[0];
@@ -888,7 +877,7 @@ impl ScriptedBaseline {
             } else {
                 (0.0, 0.0)
             };
-            let max_r = (nearest_light_r - 1.25).max(1.8);
+            let max_r = (nearest_light_r - 0.55).max(2.6);
             let mut best_dir = 0u8;
             let mut best_score = -1e9f32;
             for i in 0..16 {
@@ -1182,19 +1171,34 @@ impl ScriptedBaseline {
             }
         }
 
-        // Recover ground torch or dropped lantern when combat clears / relocates in the dark!
+        // Recover ground torch or dropped lantern when combat clears / relocates!
+        let combat_idle_clear = mob_cnt == 0
+            || mobs[..mob_cnt]
+                .iter()
+                .all(|m| m.sleeping || (!m.hostile && !m.tgt_p && !m.is_goal));
         if needs_light && has_interactable_torch && self.seen_beefalo_pair && total_beefalo == 0 && torch_cnt_norm <= 0.01 {
             if verb_mask[VerbAction::PickupTorch as usize] {
                 return PolicyAction::new(0, VerbAction::PickupTorch);
             }
         }
-        if needs_light
+        if !is_evade
             && has_interactable_lantern
             && verb_mask[VerbAction::PickupLantern as usize]
             && !swing_active
-            && (in_mobile_pull || mob_cnt == 0 || nearest_awake_dist >= 8.5)
+            && (combat_idle_clear || (needs_light && (in_mobile_pull || nearest_awake_dist >= 8.5)))
         {
             return PolicyAction::new(0, VerbAction::PickupLantern);
+        }
+        // `rev 15`: Post-clear walk-back recovery for dropped lantern when `> 3.5u` away!
+        if !is_evade
+            && combat_idle_clear
+            && dropped_lantern_d.is_finite()
+            && dropped_lantern_d > 2.8
+            && best_urgent_loot.is_none()
+            && !swing_active
+        {
+            let mv = pick_safe_dir(dropped_lantern_rx, dropped_lantern_rz, true, 0.35, false);
+            return PolicyAction::new(mv, VerbAction::None);
         }
         // Proactive `CRAFT_TORCH` in darkness when Wilson has 0 torches, no carried lantern, and safe spacing
         if needs_light
@@ -1249,10 +1253,25 @@ impl ScriptedBaseline {
             .count();
         if verb_mask[VerbAction::PlayPanflute as usize]
             && ((is_evade && threatening_near >= 2 && nearest_awake_dist >= 4.0)
-                || (awake_charged_goats >= 2 && nearest_awake_dist >= 4.5)
+                || (awake_charged_goats >= 2 && nearest_awake_dist >= 5.2)
                 || (threatening_near >= 3 && nearest_awake_dist >= 4.0))
         {
             return PolicyAction::new(0, VerbAction::PlayPanflute);
+        }
+        // `rev 15`: When 2+ Charged Volt Goats are awake & PanFlute is ready, step back to >=5.2u
+        // so the 30f flute cast lands uninterrupted instead of fighting both goats simultaneously!
+        if awake_charged_goats >= 2
+            && nearest_awake_dist < 5.2
+            && !swing_active
+            && verb_mask[VerbAction::PlayPanflute as usize]
+            && threat_n > 0.0
+        {
+            let (tx, tz) = if dodge_light_clamp {
+                light_tether(-threat_cx, -threat_cz)
+            } else {
+                (-threat_cx, -threat_cz)
+            };
+            return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.25, dodge_light_clamp), VerbAction::None);
         }
 
         // 7. Heal when HP low & safe (`EAT_HEAL_QUICK` first; `EAT_HEAL_MEAT` when no quick heal & spaced!)
@@ -1365,7 +1384,11 @@ impl ScriptedBaseline {
             .iter()
             .any(|m| !m.sleeping && m.dist < 4.8 && (m.anim == UnifiedAnim::Windup as u8 || m.anim == UnifiedAnim::AttackActive as u8));
         if let Some((slot, rx, rz, d, can_pick, contested)) = best_urgent_loot {
+            let no_active_pursuer = !mobs[..mob_cnt]
+                .iter()
+                .any(|m| !m.sleeping && (m.tgt_p || m.hostile) && m.dist < 8.5);
             let safe_snatch = mob_cnt == 0
+                || no_active_pursuer
                 || (!threat_imminent
                     && (contested
                         || nearest_awake_dist >= 4.2
@@ -1375,7 +1398,10 @@ impl ScriptedBaseline {
                 if can_pick {
                     return PolicyAction::new(0, VerbAction::pickup_loot_slot(slot));
                 }
-                if mob_cnt == 0 || (contested && d <= 14.0 && nearest_awake_dist >= 4.8) {
+                if mob_cnt == 0
+                    || (no_active_pursuer && d <= 18.0)
+                    || (contested && d <= 14.0 && nearest_awake_dist >= 4.8)
+                {
                     let mv = pick_lit_dir(rx, rz, true, 0.35, dodge_light_clamp);
                     if has_speed_item && !hands_speed && stationary_safe && d > 5.0 && verb_mask[VerbAction::EquipSpeedItem as usize] {
                         return PolicyAction::new(mv, VerbAction::EquipSpeedItem);
@@ -1408,24 +1434,32 @@ impl ScriptedBaseline {
             }
         }
 
-        // 10. `rev 12`: Synced Dual-Beefalo Controller (`s2_beefalo_pair_day` & `s2_beefalo_pair_dusk_night`)!
-        //     Clump & bait BOTH beefalo together right in place (inside campfire/torch light at night,
-        //     tethered within ~16u of start in daylight), resetting BOTH 6.0s chase timers on F15, then
-        //     unload 3–4 swings on `b_near` during the shared 3.13s (94t) cooldown gap and loot all 8x big meat!
+        // 10. `rev 15`: Base-Speed (`6.0 u/s`) Synced Dual-Beefalo Controller (`s2_beefalo_pair_day` & `dusk_night`)!
+        //     Uses 100% client-observable `secs_since_last_atk` (`obs[base+32]*6`) to align BOTH Beefalo
+        //     swings together (`|dt| <= 0.6s`, holding fire while one is ready) and focus-fire Beefalo #1
+        //     (`beef_a_wx/wz` world-coord lock) for 3–5 hits during the shared `4.0s` cooldown gap!
         if self.seen_beefalo_pair {
             if chasing_beefalo >= 2 {
-                // Slot-swap-proof nearest-neighbor identity assignment between Beefalo A and Beefalo B!
                 let m0 = mobs[chase_beef_idx[0]];
                 let m1 = mobs[chase_beef_idx[1]];
                 let (m0_wx, m0_wz) = (self.pos_x + m0.rx, self.pos_z + m0.rz);
                 let (m1_wx, m1_wz) = (self.pos_x + m1.rx, self.pos_z + m1.rz);
-                let (ba, bb) = if !self.beef_id_init {
+                // Stable focus-target lock so Axe swings concentrate 100% onto Beefalo #1 until dead!
+                let (bfocus, bother) = if !self.beef_id_init {
                     self.beef_id_init = true;
-                    self.beef_a_wx = m0_wx;
-                    self.beef_a_wz = m0_wz;
-                    self.beef_b_wx = m1_wx;
-                    self.beef_b_wz = m1_wz;
-                    (m0, m1)
+                    if m0.dist <= m1.dist {
+                        self.beef_a_wx = m0_wx;
+                        self.beef_a_wz = m0_wz;
+                        self.beef_b_wx = m1_wx;
+                        self.beef_b_wz = m1_wz;
+                        (m0, m1)
+                    } else {
+                        self.beef_a_wx = m1_wx;
+                        self.beef_a_wz = m1_wz;
+                        self.beef_b_wx = m0_wx;
+                        self.beef_b_wz = m0_wz;
+                        (m1, m0)
+                    }
                 } else {
                     let cost_same = (m0_wx - self.beef_a_wx).hypot(m0_wz - self.beef_a_wz)
                         + (m1_wx - self.beef_b_wx).hypot(m1_wz - self.beef_b_wz);
@@ -1445,59 +1479,17 @@ impl ScriptedBaseline {
                         (m0, m1)
                     }
                 };
-                let ba_atk = ba.anim == UnifiedAnim::Windup as u8
-                    || (ba.anim == UnifiedAnim::AttackActive as u8 && ba.st_el < 0.38);
-                let bb_atk = bb.anim == UnifiedAnim::Windup as u8
-                    || (bb.anim == UnifiedAnim::AttackActive as u8 && bb.st_el < 0.38);
-                let ba_post = (self.beef_prev_atk[0] && !ba_atk)
-                    || (ba.anim == UnifiedAnim::AttackActive as u8 && ba.st_el >= 0.36);
-                let bb_post = (self.beef_prev_atk[1] && !bb_atk)
-                    || (bb.anim == UnifiedAnim::AttackActive as u8 && bb.st_el >= 0.36);
-                if ba_post {
-                    self.beef_atk_age_a = 0;
-                }
-                if bb_post {
-                    self.beef_atk_age_b = 0;
-                }
-                self.beef_prev_atk = [ba_atk, bb_atk];
+                let fa_atk = bfocus.anim == UnifiedAnim::Windup as u8
+                    || (bfocus.anim == UnifiedAnim::AttackActive as u8 && bfocus.st_el < 0.40);
+                let fb_atk = bother.anim == UnifiedAnim::Windup as u8
+                    || (bother.anim == UnifiedAnim::AttackActive as u8 && bother.st_el < 0.40);
 
-                // Track Wilson's F8 hits during synced dual-beefalo punish window
-                if swing_active && swing_el >= 0.25 && !self.beef_sync_swing_counted {
-                    self.beef_sync_swing_counted = true;
-                    if self.beef_sync_swings_left > 0 {
-                        self.beef_sync_swings_left -= 1;
-                        if self.beef_sync_swings_left == 0 {
-                            self.beef_sync_punish_ticks = 0;
-                            self.bait_retreat_ticks = if tps <= 2 { 14 } else { 18 };
-                        }
-                    }
-                } else if !swing_active {
-                    self.beef_sync_swing_counted = false;
-                }
-
-                // Arm simultaneous punish ONLY when BOTH Beefalo A AND Beefalo B have genuinely swung within ~1.6s!
-                let oldest_atk_age = self.beef_atk_age_a.max(self.beef_atk_age_b);
-                let newest_atk_age = self.beef_atk_age_a.min(self.beef_atk_age_b);
-                if (ba_post || bb_post)
-                    && !ba_atk
-                    && !bb_atk
-                    && oldest_atk_age <= 50
-                    && newest_atk_age <= 12
-                {
-                    let cd_budget = if tps <= 2 { 92u32 } else { 78u32 };
-                    let rem_cd_ticks = cd_budget.saturating_sub(oldest_atk_age);
-                    if rem_cd_ticks >= 28 {
-                        self.beef_sync_punish_ticks = rem_cd_ticks;
-                        self.beef_sync_swings_left = if rem_cd_ticks >= 54 {
-                            if tps <= 2 { 4 } else { 3 }
-                        } else {
-                            2
-                        };
-                    }
-                }
-
-                let (b_near, b_far) = if ba.dist <= bb.dist { (ba, bb) } else { (bb, ba) };
-                let (bn_atk, bf_atk) = if ba.dist <= bb.dist { (ba_atk, bb_atk) } else { (bb_atk, ba_atk) };
+                // Client-observable remaining cooldown from `obs[base + 32]` (`secs_since_last_atk`):
+                // Beefalo attack period = 4.0s, F15 impact = 0.50s from Windup rising edge!
+                let fa_cd_rem = (4.0 - bfocus.secs_since_last_atk).max(0.0);
+                let fb_cd_rem = (4.0 - bother.secs_since_last_atk).max(0.0);
+                let min_cd_rem = fa_cd_rem.min(fb_cd_rem);
+                let lead_b = (self.nominal_rtt_s + 0.5 * step_dt).clamp(0.05, 0.25);
 
                 // Gentle home tether keeps daylight `beefalo_pair` circling within ~16u of start!
                 let apply_beef_tether = |wx: f32, wz: f32| -> (f32, f32) {
@@ -1513,25 +1505,23 @@ impl ScriptedBaseline {
                     }
                 };
 
-                // (a) Immediate dodge if EITHER chasing beefalo is winding up / pre-impact within `< 5.4u`!
-                if (bn_atk && b_near.dist < 5.4) || (bf_atk && b_far.dist < 5.4) {
-                    self.beef_sync_punish_ticks = 0;
-                    self.beef_sync_swings_left = 0;
-                    self.bait_retreat_ticks = self.bait_retreat_ticks.max(if tps <= 2 { 8 } else { 14 });
+                // (a) Immediate dodge if EITHER chasing beefalo is winding up / pre-impact within `< 5.5u`!
+                if (fa_atk && bfocus.dist < 5.5) || (fb_atk && bother.dist < 5.5) {
+                    self.bait_retreat_ticks = self.bait_retreat_ticks.max(if tps <= 2 { 10 } else { 14 });
                     let mut ex = 0.0f32;
                     let mut ez = 0.0f32;
-                    if bn_atk && b_near.dist < 5.6 {
-                        let d0 = b_near.dist.max(0.1);
-                        ex -= b_near.rx / d0;
-                        ez -= b_near.rz / d0;
+                    if fa_atk && bfocus.dist < 5.8 {
+                        let d0 = bfocus.dist.max(0.1);
+                        ex -= bfocus.rx / d0;
+                        ez -= bfocus.rz / d0;
                     }
-                    if bf_atk && b_far.dist < 5.6 {
-                        let d1 = b_far.dist.max(0.1);
-                        ex -= b_far.rx / d1;
-                        ez -= b_far.rz / d1;
+                    if fb_atk && bother.dist < 5.8 {
+                        let d1 = bother.dist.max(0.1);
+                        ex -= bother.rx / d1;
+                        ez -= bother.rz / d1;
                     }
                     let (tx, tz) = apply_beef_tether(ex, ez);
-                    return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.25, dodge_light_clamp), VerbAction::None);
+                    return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.20, dodge_light_clamp), VerbAction::None);
                 }
 
                 // Do NOT abort our own F1..F7 swing during synced punish!
@@ -1539,65 +1529,81 @@ impl ScriptedBaseline {
                     return PolicyAction::HOLD;
                 }
 
-                // (b) Shared post-swing punish window: unload 2–4 rapid swings on `b_near` (stunlocking it)!
-                if self.beef_sync_punish_ticks > 0 && self.beef_sync_swings_left > 0 {
-                    if b_near.can_atk && verb_mask[UTILITY_VERBS + b_near.slot] {
-                        if b_near.dist <= 6.5 {
-                            return PolicyAction::new(0, VerbAction::attack_slot(b_near.slot));
+                // (b) Shared post-swing punish window: BOTH beefalo recently swung (`>= 0.48s` post-rising-edge,
+                //     meaning past F15 impact!) AND BOTH have enough CD remaining (`min_cd_rem >= safety_s`)!
+                let punish_min_cd = if bfocus.dist <= 2.7 { 0.88 + lead_b } else { 1.15 + lead_b };
+                let both_safely_on_cd = !fa_atk
+                    && !fb_atk
+                    && bfocus.secs_since_last_atk >= 0.48
+                    && bother.secs_since_last_atk >= 0.48
+                    && min_cd_rem >= punish_min_cd;
+                // Also allow fast 1-2 hit punish if focus target is safely on CD and the OTHER beefalo is
+                // genuinely far away (`> 9.0u`, e.g., opening 12u separation or graze/bellow split!).
+                let far_split_punish = !fa_atk
+                    && !fb_atk
+                    && bfocus.secs_since_last_atk >= 0.48
+                    && fa_cd_rem >= (0.95 + lead_b)
+                    && bother.dist >= 9.0;
+                if both_safely_on_cd || far_split_punish {
+                    self.bait_retreat_ticks = 0;
+                    let tgt = if bfocus.can_atk && verb_mask[UTILITY_VERBS + bfocus.slot] {
+                        bfocus
+                    } else {
+                        bother
+                    };
+                    if tgt.can_atk && verb_mask[UTILITY_VERBS + tgt.slot] {
+                        if tgt.dist <= 6.5 {
+                            return PolicyAction::new(0, VerbAction::attack_slot(tgt.slot));
                         }
                         return PolicyAction::new(
-                            pick_lit_dir(b_near.rx, b_near.rz, true, 0.25, dodge_light_clamp),
+                            pick_lit_dir(tgt.rx, tgt.rz, true, 0.25, dodge_light_clamp),
                             VerbAction::None,
                         );
                     }
                 }
 
-                // (c) Smart Sync Bait: specifically provoke whichever beefalo is OFF cooldown (`age >= 90`),
-                //     while keeping safe clearance from any beefalo!
-                let bait_tgt = if self.beef_atk_age_a >= 90 && self.beef_atk_age_b < 90 {
-                    ba
-                } else if self.beef_atk_age_b >= 90 && self.beef_atk_age_a < 90 {
-                    bb
+                // (c) Smart Sync Alignment Bait: hold fire during desynced alternating swings and
+                //     provoke whichever beefalo has the LOWER remaining cooldown (`cd_rem < 1.25s`) so
+                //     both swings align within `<= 0.35s`, opening a clean 4-5 hit focus window!
+                let (b_near, b_far) = if bfocus.dist <= bother.dist { (bfocus, bother) } else { (bother, bfocus) };
+                let bait_tgt = if fa_cd_rem < 1.25 && fb_cd_rem >= 1.25 {
+                    bfocus
+                } else if fb_cd_rem < 1.25 && fa_cd_rem >= 1.25 {
+                    bother
                 } else {
                     b_near
                 };
-                let (wx, wz) = if b_far.dist > b_near.dist + 2.5 && b_far.dist > 4.5 && bait_tgt.slot == b_far.slot {
+                let td = bait_tgt.dist.max(0.1);
+                let v_close = (((pvx - bait_tgt.vx) * bait_tgt.rx + (pvz - bait_tgt.vz) * bait_tgt.rz) / td).clamp(0.0, 15.0);
+                let trigger_d = (3.00 + lead_b * v_close).clamp(3.35, 5.5);
+                let pull_d = (4.65 + lead_b * 3.5).clamp(4.8, 5.8);
+                let danger_near = if fa_cd_rem < 1.15 && fb_cd_rem < 1.15 {
+                    b_near.dist
+                } else {
+                    bait_tgt.dist
+                };
+                let (wx, wz) = if self.bait_retreat_ticks > 0 && danger_near < pull_d {
+                    (-bait_tgt.rx / td, -bait_tgt.rz / td)
+                } else if b_far.dist > b_near.dist + 2.5 && b_far.dist > 4.5 && bait_tgt.slot == b_far.slot {
                     let d_near = b_near.dist.max(0.1);
                     let d_far = b_far.dist.max(0.1);
-                    let safe_near = if tps <= 2 { 3.5 } else { 4.5 };
-                    if b_near.dist < safe_near && self.beef_atk_age_a.min(self.beef_atk_age_b) >= 85 {
+                    let safe_near = if b_near.secs_since_last_atk >= 2.8 { 4.2 } else { 2.6 };
+                    if b_near.dist < safe_near {
                         (-b_near.rx / d_near * 0.9 + b_far.rx / d_far * 0.4, -b_near.rz / d_near * 0.9 + b_far.rz / d_far * 0.4)
                     } else {
                         (b_far.rx / d_far, b_far.rz / d_far)
                     }
+                } else if danger_near > trigger_d {
+                    self.bait_retreat_ticks = 0;
+                    (bait_tgt.rx / td, bait_tgt.rz / td)
                 } else {
-                    let td = bait_tgt.dist.max(0.1);
-                    let v_close = (((pvx - bait_tgt.vx) * bait_tgt.rx + (pvz - bait_tgt.vz) * bait_tgt.rz) / td).clamp(0.0, 15.0);
-                    let lead_b = if tps <= 2 { 0.045 } else { 0.185 };
-                    let trigger_d = (2.95 + lead_b * v_close).clamp(3.2, 5.4);
-                    let pull_d = if tps <= 2 { 4.7 } else { 5.6 };
-                    let danger_near = if self.beef_atk_age_a >= 85 && self.beef_atk_age_b >= 85 {
-                        b_near.dist
-                    } else {
-                        bait_tgt.dist
-                    };
-                    if self.bait_retreat_ticks > 0 && danger_near < pull_d {
-                        (-bait_tgt.rx / td, -bait_tgt.rz / td)
-                    } else if danger_near > trigger_d {
-                        self.bait_retreat_ticks = 0;
-                        (bait_tgt.rx / td, bait_tgt.rz / td)
-                    } else {
-                        self.bait_retreat_ticks = if tps <= 2 { 10 } else { 15 };
-                        (-bait_tgt.rx / td, -bait_tgt.rz / td)
-                    }
+                    self.bait_retreat_ticks = if tps <= 2 { 10 } else { 14 };
+                    (-bait_tgt.rx / td, -bait_tgt.rz / td)
                 };
                 let (tx, tz) = apply_beef_tether(wx, wz);
                 return PolicyAction::new(pick_lit_dir(tx, tz, true, 0.25, dodge_light_clamp), VerbAction::None);
             } else {
                 self.beef_id_init = false;
-                self.beef_prev_atk = [false, false];
-                self.beef_sync_punish_ticks = 0;
-                self.beef_sync_swings_left = 0;
             }
             // (c) Both idle while dark: walk up holding Torch, swap Axe right at `<= 3.2u`, poke 1x!
             if total_beefalo >= 2 && chasing_beefalo == 0 && needs_light {
@@ -2032,28 +2038,32 @@ impl ScriptedBaseline {
                 let use_perp = Self::is_linear_lunger_or_ranged(m.sp)
                     && !(m.sp == SpeciesId::SpiderSpitter && m.dist < 1.95);
                 let (wx, wz) = if matches!(m.sp, SpeciesId::Werepig | SpeciesId::Frankenpig) && tps <= 2 {
-                    // `rev 12` (`SGwerepig.lua:144-214`, `SGpig.lua:538-610`): locked-facing `180°` front arc
-                    // + `1.88..2.28u` forward lunge!
-                    // - If `fwd <= 2.85u`: slice diagonally PAST the pig's shoulder (`|Δθ| > 90°`) so the lunge
-                    //   carries the pig completely past Wilson (0 dmg + instant 2-hit punish at `~2.0u`!).
-                    // - If `fwd > 2.85u`: back out tangentially past `3.6u`!
+                    // `rev 15` (`#614` §2): Against locked-facing `180°` Werepig/Frankenpig lunge:
+                    // if caught right beside flank (`fwd <= 1.55`), slice past shoulder (`dfwd < 0`);
+                    // otherwise hold diagonal-outward (`~25°` off radial, `5.4+ u/s` away + off centerline)
+                    // so `1.37-1.77u` forward lunge ALWAYS whiffs at `4.2-4.6u >> 3.5u` even at `100±25ms` RTT!
                     let px_rel = -m.rx;
                     let pz_rel = -m.rz;
                     let lx = -m.fsin;
                     let lz = m.fcos;
                     let fwd = px_rel * m.fcos + pz_rel * m.fsin;
                     let lat = px_rel * lx + pz_rel * lz;
-                    let side_pref = if lat.abs() > 0.10 {
+                    let side_pref = if lat.abs() > 0.12 {
                         if lat >= 0.0 { 1.0 } else { -1.0 }
                     } else {
                         self.orbit_sign
                     };
-                    let (perp_w, along_w) = if fwd <= 2.85 {
-                        (0.68, -0.73) // Slice past shoulder into rear hemisphere (`|Δθ| > 105°`)!
+                    let (perp_w, along_w) = if fwd <= 1.55 {
+                        (0.85, -0.52)
                     } else {
-                        (0.39, 0.92) // Already near outer rim -> exit >3.6u cleanly!
+                        (0.42, 0.91)
                     };
-                    let cand_p = (lx * side_pref * perp_w + m.fcos * along_w, lz * side_pref * perp_w + m.fsin * along_w);
+                    let cand_p = if m.sp == SpeciesId::Frankenpig && fwd > 1.55 {
+                        // Pure radial outward vs 11f Frankenpig lunge -> literal max 6.0 u/s radial exit!
+                        (-m.rx / d, -m.rz / d)
+                    } else {
+                        (lx * side_pref * perp_w + m.fcos * along_w, lz * side_pref * perp_w + m.fsin * along_w)
+                    };
                     let probe = pick_lit_dir(cand_p.0, cand_p.1, true, 0.15, dodge_light_clamp);
                     if probe > 0 && ray_clr[(probe - 1) as usize] < 0.16 {
                         self.orbit_sign = -self.orbit_sign;
@@ -2094,6 +2104,18 @@ impl ScriptedBaseline {
                             rx0 += (-self.pos_x / home_d) * 0.55;
                             rz0 += (-self.pos_z / home_d) * 0.55;
                         }
+                    } else if m.sp == SpeciesId::Beefalo {
+                        let home_d = self.pos_x.hypot(self.pos_z);
+                        if home_d > 14.0 {
+                            rx0 += (-self.pos_x / home_d) * 0.60;
+                            rz0 += (-self.pos_z / home_d) * 0.60;
+                        }
+                        if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
+                            if ld > 6.5 {
+                                rx0 += (lrx / ld) * 0.72;
+                                rz0 += (lrz / ld) * 0.72;
+                            }
+                        }
                     } else if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
                         if ld > 8.0 {
                             rx0 += (lrx / ld) * 0.55;
@@ -2112,12 +2134,16 @@ impl ScriptedBaseline {
             self.punish_ticks = 0;
             self.punish_swings_left = 0;
             self.bait_retreat_ticks = 0;
-            let (tx, tz) = if dodge_light_clamp {
+            // `rev 15`: Never trap Wilson inside a 4.7u lantern cage during an active mob windup dodge
+            // while `dark_secs < 2.0` (Charlie can't strike until 5.0s; stepping 1.5u out for 0.3s dodges
+            // Tallbird cleanly, then Wilson steps straight back into lantern light on punish!).
+            let mob_dodge_light = dark_secs >= 2.0 || (dodge_light_clamp && nearest_light_r >= 4.95);
+            let (tx, tz) = if mob_dodge_light {
                 light_tether(evade_x, evade_z)
             } else {
                 (evade_x, evade_z)
             };
-            let mv = pick_lit_dir(tx, tz, true, 0.15, dodge_light_clamp);
+            let mv = pick_lit_dir(tx, tz, true, 0.15, mob_dodge_light);
             if has_speed_item && !hands_speed && stationary_safe && verb_mask[VerbAction::EquipSpeedItem as usize] {
                 return PolicyAction::new(mv, VerbAction::EquipSpeedItem);
             }
@@ -2187,21 +2213,53 @@ impl ScriptedBaseline {
                     && self.punish_sp == m.sp as u8
                     && !charged_goat_late);
 
-            // On `Werepig` (`2.0s` CD) and `15 Hz` `Tallbird` (`2.0s` CD), ONLY allow Swing #2 if Wilson
-            // arrived early enough (`punish_ticks >= 18` / `>= 16`); on `Frankenpig`, finish both swings!
-            let fast_pig_late_cancel = ((m.sp == SpeciesId::Werepig && self.punish_ticks < 18)
-                || (m.sp == SpeciesId::Tallbird && self.ticks_per_step <= 2 && self.punish_ticks < 16))
-                && self.punish_swings_left == 1
-                && swing_el >= 0.25;
+            // On `Werepig` (`2.0s` CD, 15f windup -> 1.47s post-F16), `Frankenpig` (`11f` windup -> 1.60s post-F12),
+            // and `15 Hz` `Tallbird` (`2.0s` CD), cancel late swings (including late walk-ins while `!swing_active`!)
+            // whenever `pig_cd_rem` is too tight to land a hit AND exit past `3.5u` cleanly!
+            let pig_cd_rem = (2.0 - m.secs_since_last_atk).max(0.0);
+            let pig_swing_done = !swing_active || swing_el >= 0.25;
+            let werepig_too_late = m.sp == SpeciesId::Werepig
+                && tps <= 2
+                && pig_cd_rem < (0.68 + self.nominal_rtt_s)
+                && pig_swing_done;
+            let franken_too_late = m.sp == SpeciesId::Frankenpig
+                && tps <= 2
+                && pig_cd_rem < (0.50 + self.nominal_rtt_s)
+                && pig_swing_done;
+            let fast_pig_late_cancel = in_punish
+                && (werepig_too_late
+                    || franken_too_late
+                    || (((m.sp == SpeciesId::Werepig && self.punish_ticks < 18)
+                        || (m.sp == SpeciesId::Tallbird && self.ticks_per_step <= 2 && self.punish_ticks < 16))
+                        && self.punish_swings_left == 1
+                        && swing_el >= 0.25));
             if bait_required
                 && !needs_initial_poke
-                && (self.punish_swings_left == 0 || fast_pig_late_cancel)
-                && swing_el >= 0.25
+                && ((self.punish_swings_left == 0 && swing_el >= 0.25) || fast_pig_late_cancel)
             {
                 self.punish_ticks = 0;
                 self.punish_swings_left = 0;
                 let d = m.dist.max(0.1);
-                let (mut wx, mut wz) = (-m.rx / d, -m.rz / d);
+                let (mut wx, mut wz) = if matches!(m.sp, SpeciesId::Werepig | SpeciesId::Frankenpig) && tps <= 2 {
+                    // `rev 15`: Fast outward disengage + gentle home tether (never back into an arena wall!)
+                    let ux = m.rx / d;
+                    let uz = m.rz / d;
+                    let tx = -uz * self.orbit_sign;
+                    let tz = ux * self.orbit_sign;
+                    let (mut dx0, mut dz0) = if m.sp == SpeciesId::Frankenpig {
+                        (-ux, -uz)
+                    } else {
+                        (tx * 0.34 - ux * 0.94, tz * 0.34 - uz * 0.94)
+                    };
+                    let hd = self.pos_x.hypot(self.pos_z);
+                    if hd > 15.0 {
+                        dx0 += (-self.pos_x / hd) * 0.45;
+                        dz0 += (-self.pos_z / hd) * 0.45;
+                    }
+                    (dx0, dz0)
+                } else {
+                    (-m.rx / d, -m.rz / d)
+                };
                 if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
                     if ld > 7.5 {
                         wx += (lrx / ld) * 0.55;
@@ -2210,7 +2268,7 @@ impl ScriptedBaseline {
                 }
                 self.bait_retreat_ticks = match m.sp {
                     SpeciesId::Knight | SpeciesId::KnightNightmare => 12,
-                    SpeciesId::Frankenpig => 12,
+                    SpeciesId::Werepig | SpeciesId::Frankenpig => if tps <= 2 { 12 } else { 12 },
                     _ => 15,
                 };
                 self.bait_retreat_dx = wx;
@@ -2309,30 +2367,68 @@ impl ScriptedBaseline {
                     return PolicyAction::new(pick_lit_dir(wx, wz, true, 0.35, dodge_light_clamp), VerbAction::None);
                 }
 
-                // `rev 12`: For `Werepig` / `Frankenpig`, close smoothly on a shoulder-tangent curve straight
-                // into `<= 2.4u` (NEVER premature radial retreat!) so the locked `180°` windup lunge whiffs
-                // cleanly past Wilson's shoulder in Section 14!
-                if matches!(m.sp, SpeciesId::Werepig | SpeciesId::Frankenpig) && tps <= 2 {
+                // `rev 15`: For `Werepig` (`7.0 u/s`) / `Frankenpig` (`0.8 u/s` slow walk -> `9.0 u/s` ramp!):
+                // - When pig is sprinting fast (`mob_spd >= 4.5`), NEVER turn head-first back into it at `d < 4.7u` —
+                //   hold diagonal-outward motion so it hits `d <= 3.5u` while Wilson ALREADY moves away at `5.5+ u/s`!
+                // - When `Frankenpig` is in its `0.8 u/s` slow walk (`mob_spd < 4.5`, after hit/attack), close right
+                //   into `3.45 + lead * v_close` (`~4.1u`) to trigger its `11f` lunge immediately (zero regen stall!),
+                //   then step outward cleanly for `0`-hit `2`-swing punish!
+                if matches!(m.sp, SpeciesId::Werepig | SpeciesId::Frankenpig) && tps <= 2 && m.tgt_p {
                     let d = m.dist.max(0.1);
                     let ux = m.rx / d;
                     let uz = m.rz / d;
                     let tx = -uz * self.orbit_sign;
                     let tz = ux * self.orbit_sign;
-                    let (ax, az) = if m.dist > 4.5 {
-                        (ux, uz)
-                    } else if m.dist > 2.2 {
-                        (ux * 0.65 + tx * 0.76, uz * 0.65 + tz * 0.76)
+                    let mob_spd = m.vx.hypot(m.vz);
+                    let (mut ax, mut az) = if m.sp == SpeciesId::Werepig || mob_spd >= 2.0 {
+                        if m.dist < 4.7 {
+                            (tx * 0.34 - ux * 0.94, tz * 0.34 - uz * 0.94)
+                        } else if m.dist < 5.8 {
+                            (tx * 0.94 + ux * 0.34, tz * 0.94 + uz * 0.34)
+                        } else {
+                            (ux * 0.85 + tx * 0.52, uz * 0.85 + tz * 0.52)
+                        }
                     } else {
-                        (tx * 0.90 - ux * 0.44, tz * 0.90 - uz * 0.44)
+                        // Slow-walking Frankenpig (`0.8 u/s`): stage cleanly at `4.25..4.55u` until `2.0s` CD
+                        // nearly ends (`secs_since_last_atk >= 1.78`), THEN touch `3.14 + lead_p * v_close`
+                        // (flooring `v_close` at `6.0 + mob_spd` so RTT-delayed `obs[3..5]` never under-leads!)
+                        // and step PURE radially outward (`3.25 + 2.20 - 1.37 = 4.08u >> 3.50u` -> 0-hit whiff!).
+                        let lead_p = (self.nominal_rtt_s + 0.70 * step_dt).clamp(0.07, 0.26);
+                        let raw_vc = (((pvx - m.vx) * m.rx + (pvz - m.vz) * m.rz) / d).clamp(0.0, 10.0);
+                        let v_close = raw_vc.max(6.0 + mob_spd);
+                        let touch_r = (3.20 + lead_p * v_close).clamp(3.28, 4.30);
+                        let pull_r = (4.25 + lead_p * 1.2).clamp(4.28, 4.75);
+                        if m.secs_since_last_atk < 1.78 {
+                            if m.dist < 4.25 {
+                                (-ux, -uz)
+                            } else if m.dist > 4.65 {
+                                (ux * 0.65 + tx * 0.76, uz * 0.65 + tz * 0.76)
+                            } else {
+                                (tx, tz)
+                            }
+                        } else if self.bait_retreat_ticks > 0 && m.dist < pull_r {
+                            (-ux, -uz)
+                        } else if m.dist > touch_r {
+                            self.bait_retreat_ticks = 0;
+                            (ux, uz)
+                        } else {
+                            self.bait_retreat_ticks = 6;
+                            self.bait_retreat_dx = -ux;
+                            self.bait_retreat_dz = -uz;
+                            (-ux, -uz)
+                        }
                     };
+                    let hd = self.pos_x.hypot(self.pos_z);
+                    if hd > 15.0 && m.dist >= 4.2 && m.dist < 5.8 {
+                        ax += (-self.pos_x / hd) * 0.45;
+                        az += (-self.pos_z / hd) * 0.45;
+                    }
                     let enforce_pig_light = dodge_light_clamp || !(m.dist > nearest_light_r + 1.5 && dark_secs < 2.0);
                     return PolicyAction::new(pick_lit_dir(ax, az, true, 0.25, enforce_pig_light), VerbAction::None);
                 }
 
-                // Exact 1D RTT-lead kinematics (`rev 6`): predict distance after `185ms` RTT + half-step
+                // Exact 1D RTT-lead kinematics (`rev 6` / `rev 15`): predict distance after RTT + half-step
                 // quantization using ACTUAL radial closing speed `raw_v_close = ((pvx-mvx)*rx + (pvz-mvz)*rz)/d`!
-                // Never artificially floor `raw_v_close` while Wilson is retreating (which caused Frankenpig timeouts!),
-                // so approaching head-on triggers at ~5.3u -> arrives right at ~2.8u < 3.0u -> clean whiff!
                 let d_safe = m.dist.max(0.1);
                 let raw_v_close = (((pvx - m.vx) * m.rx + (pvz - m.vz) * m.rz) / d_safe).clamp(0.0, 16.0);
                 let (trigger_r, lead_s_base) = match m.sp {
@@ -2341,8 +2437,8 @@ impl ScriptedBaseline {
                     SpeciesId::Slurper => (6.2, 0.180),
                     SpeciesId::Rook | SpeciesId::RookNightmare => (4.50, 0.160),
                     SpeciesId::Terrorbeak | SpeciesId::Nightmarebeak => (3.25, 0.200),
-                    SpeciesId::Frankenpig => (3.25, 0.195),
-                    SpeciesId::Werepig => (2.85, 0.200),
+                    SpeciesId::Frankenpig => (3.45, 0.215),
+                    SpeciesId::Werepig => (3.20, 0.215),
                     SpeciesId::Tallbird => (2.90, 0.215),
                     SpeciesId::LightningGoat | SpeciesId::LightningGoatCharged => (2.90, 0.195),
                     SpeciesId::Slurtle => (2.75, 0.175),
@@ -2384,10 +2480,10 @@ impl ScriptedBaseline {
                 } else {
                     let d = m.dist.max(0.1);
                     let (mut wx, mut wz) = if matches!(m.sp, SpeciesId::Werepig | SpeciesId::Frankenpig) && tps <= 2 {
-                        // `rev 12`: Tangential shoulder-sidestep bait around the pig's 180° lunge cone!
+                        // `rev 15`: `55°` tangential-outward shoulder-sidestep bait around `180°` lunge cone!
                         let lx = -m.rz / d * self.orbit_sign;
                         let lz = m.rx / d * self.orbit_sign;
-                        (lx * 0.92 - (m.rx / d) * 0.35, lz * 0.92 - (m.rz / d) * 0.35)
+                        (lx * 0.78 - (m.rx / d) * 0.62, lz * 0.78 - (m.rz / d) * 0.62)
                     } else if Self::is_linear_lunger_or_ranged(m.sp) {
                         (-m.rz / d * self.orbit_sign - (m.rx / d) * 0.45, m.rx / d * self.orbit_sign - (m.rz / d) * 0.45)
                     } else {
@@ -2395,9 +2491,15 @@ impl ScriptedBaseline {
                         (-m.rx / d, -m.rz / d)
                     };
                     if let Some((_, lrx, lrz, ld, _, _)) = best_urgent_loot {
-                        if ld > 7.5 {
-                            wx += (lrx / ld) * 0.55;
-                            wz += (lrz / ld) * 0.55;
+                        if ld > 6.5 {
+                            wx += (lrx / ld) * 0.72;
+                            wz += (lrz / ld) * 0.72;
+                        }
+                    } else if m.sp == SpeciesId::Beefalo {
+                        let home_d = self.pos_x.hypot(self.pos_z);
+                        if home_d > 14.0 {
+                            wx += (-self.pos_x / home_d) * 0.60;
+                            wz += (-self.pos_z / home_d) * 0.60;
                         }
                     }
                     self.bait_retreat_ticks = match m.sp {
