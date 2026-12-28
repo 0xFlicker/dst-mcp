@@ -1,5 +1,5 @@
 {
-  "mode": "adapter_0_25_0_r6_dual_shard_promoted_live_pending",
+  "mode": "adapter_0_25_0_surface_live_verified_caves_and_ag_pending",
   "loop": "general_combat_rl_sim_to_real",
   "platform": "Windows Steam 768999",
   "adapter": "0.25.0",
@@ -557,12 +557,13 @@
       "python_ag_sim_train": "51/51 passed"
     },
     "next_steps": [
-      "Live Windows Steam verification of Adapter 0.25.0 (rev 14 dual-shard Surface/Caves combat, live Marotter trial, killerbee_swarm, #558 lantern guard, and AG rev 14 Dense HardGRU-256 Ruins/AG runs, Lag Compensation OFF)",
+      "Live Windows Steam verification of Adapter 0.25.0 Caves shard (combat_caves_weights.lua) and AG rev 14 Dense HardGRU-256 Ruins/AG runs (Lag Compensation OFF)",
       "Post-v1 Roadmap: Character-Agnostic + Skill-Tree-aware Universal Base"
     ]
   },
   "combat_v2_r6_dual_shard": {
     "adapter": "0.25.0",
+    "commit": "56178d0",
     "sim_commits": ["58f2651", "88d664f", "71c0f6f", "ccd3b2e"],
     "sim_semantics_rev": 14,
     "obs_dim": 965,
@@ -616,7 +617,25 @@
       }
     },
     "live_guards": ["live_craft_guard", "live_glowberry_guard", "lantern_guard_558"],
-    "live_steam_verification": "PENDING"
+    "live_steam_surface_verification": {
+      "commit": "56178d0",
+      "adapter": "0.25.0",
+      "platform": "Windows Steam 768999",
+      "lag_compensation": "OFF",
+      "external_python_servers": 0,
+      "lua_load_ms": 601.64,
+      "client_log_errors": 0,
+      "in_game_hitches_over_100ms": "0 / 2407 frames",
+      "server_cleanup": "exit=0, baseline_restored=true",
+      "summary": "4/4 wins (6/6 kills, 0 deaths)",
+      "trials": [
+        { "scenario": "marotter", "weapon": "hambat", "outcome": "win", "hp": 150, "armor_pct": 1.0, "kills": "1/1", "hits": 0, "dmg": 0, "elapsed_s": 8.6, "steps": 95, "receipt": "targets_eliminated", "loot": ["meat"], "p50_ms": 4.14, "max_ms": 9.65 },
+        { "scenario": "killerbee_swarm", "weapon": "hambat", "outcome": "win", "hp": 146, "armor_pct": 0.95, "kills": "3/3", "hits": 2, "dmg": 4, "elapsed_s": 7.5, "steps": 77, "receipt": "targets_eliminated", "loot": [], "p50_ms": 4.82, "max_ms": 10.4 },
+        { "scenario": "lightninggoat_charged_night", "weapon": "hambat", "outcome": "win", "hp": 140, "armor_pct": 0.87, "eyebrellahat_pct": 1.0, "is_insulated_frames": "210/211", "electrocutions": 0, "lantern_drop_pickup": "1/1", "kills": "1/1", "hits": 2, "dmg": 10, "elapsed_s": 15.3, "steps": 196, "receipt": "targets_eliminated", "loot": ["meat", "meat"], "p50_ms": 5.29, "max_ms": 13.26 },
+        { "scenario": "werepig", "weapon": "hambat", "outcome": "win", "hp": 134, "armor_pct": 0.8, "kills": "1/1", "hits": 2, "dmg": 16, "elapsed_s": 16.9, "steps": 221, "receipt": "targets_eliminated", "loot": ["meat", "meat", "pigskin"], "p50_ms": 4.83, "max_ms": 10.65 }
+      ]
+    },
+    "live_steam_caves_verification": "PENDING"
   },
   "combat_v2_r5_v4b": {
     "adapter": "0.24.1",
@@ -708,11 +727,11 @@
   "cloud_spend_usd": 0,
   "active_jobs": [],
   "training_gate": {
-    "verdict": "ADAPTER_0_25_0_REV14_DUAL_SHARD_PROMOTED_LIVE_PENDING",
+    "verdict": "ADAPTER_0_25_0_SURFACE_LIVE_VERIFIED_CAVES_AND_AG_PENDING",
     "sim_truth_gate": "PASS (combat rev 14 dual-shard + 11/11 test_lua_student + AG rev 14 28/28 Rust + 51/51 Python/VM)",
     "zero_takeover": "PASS (0.00% across combat rev 14 Surface/Caves & AG rev 14 Locked Tests)",
     "legal_actions": "PASS (100.00% combat rev 14; 96.3% AG rev 14)",
     "locked_test_generalization": "PASS (surface_r6 ALL56=72.08% / CORE53=77.31% [+0.87pp/+0.92pp vs Val]; caves_r6 ALL42=85.53% [-0.83pp vs Val]; AG rev 14 70.0% Win / 75.0% Kill / 71.0% Lag Comp OFF)",
-    "live_steam_parity": "Installed Adapter 0.25.0 (Steam mods/dst_mcp, combat_lua_weights.lua removed); live Windows Steam verification of Adapter 0.25.0 (incl. live Marotter, dual-shard cutover, and AG rev 14) PENDING"
+    "live_steam_parity": "Adapter 0.25.0 (56178d0) Surface LIVE VERIFIED 4/4 wins (0-hit marotter, 3/3 killerbee_swarm, insulated lightninggoat_charged_night w/ 1/1 lantern drop+pickup, werepig; 0 client_log errors, Lag Comp OFF); live Caves shard & AG rev 14 Ruins verification PENDING"
   }
 }
