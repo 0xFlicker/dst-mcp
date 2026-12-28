@@ -1447,6 +1447,24 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         self.assertAlmostEqual(float(rew[4] - rew[5]), -rcfg.redundant_swap_pen, places=5)
         self.assertAlmostEqual(float(rew[5] - rew[3]), 0.0, places=5)
 
+        # Client-visible HAZ_HOUNDFIRE_OR_FIRE (kind == 6, dist < haz_r + 1.5) hazard_stay_pen
+        hf_pre = np.zeros((3, OBS_DIM), dtype=np.float32)
+        hf_post = np.zeros((3, OBS_DIM), dtype=np.float32)
+        hf_pre[:, SELF_OFFSET + 0] = 1.0
+        hf_post[:, SELF_OFFSET + 0] = 1.0
+        # 0: inside houndfire (r=1.0, dist=2.0 < 2.5) -> penalized; 1: safe (dist=3.0 >= 2.5) -> 0; 2: done -> 0
+        for ei, dist_u in ((0, 2.0), (1, 3.0), (2, 1.0)):
+            hf_post[ei, HAZARD_OFFSET + 0] = 1.0
+            hf_post[ei, HAZARD_OFFSET + 1] = float(HAZ_HOUNDFIRE_OR_FIRE)
+            hf_post[ei, HAZARD_OFFSET + 4] = dist_u / 25.0
+            hf_post[ei, HAZARD_OFFSET + 7] = 1.0 / 10.0
+        hf_rew = compute_combat_shaping(
+            hf_pre, hf_post, np.zeros(3, dtype=np.uint8), np.zeros(3, dtype=np.uint8),
+            np.zeros(3, dtype=np.float32), np.array([0, 0, 1], dtype=np.uint8), [], rcfg,
+        )
+        self.assertAlmostEqual(float(hf_rew[0] - hf_rew[1]), -rcfg.hazard_stay_pen, places=5)
+        self.assertAlmostEqual(float(hf_rew[2] - hf_rew[1]), 0.0, places=5)
+
         # HWM milestones (with swing-gated M3!) + 2-phase KL
         self.assertAlmostEqual(
             compute_scheduled_kl(0.0, kl_init_coef=0.04, kl_decay_frac=0.20, kl_floor_coef=0.005, kl_floor_end_frac=0.75, kl_zero_frac=0.80),

@@ -41,6 +41,7 @@ from . import (
     HANDS_ROLE_UNARMED,
     HAZ_BISHOP_BLAST_FX,
     HAZ_BISHOP_TARGET_FX,
+    HAZ_HOUNDFIRE_OR_FIRE,
     HAZ_ROOK_CHARGE_LANE,
     HAZARD_FEAT_DIM,
     HAZARD_OFFSET,
@@ -966,7 +967,12 @@ def _compute_combat_shaping_stateless(
                 & (along <= 8.0)
                 & (perp < haz_r + 0.5)
             )
-            in_danger_zone = (~is_done) & np.any(in_bishop_fx | in_rook_lane, axis=1)
+            in_houndfire = (
+                haz_valid
+                & (haz_kind == HAZ_HOUNDFIRE_OR_FIRE)
+                & (haz_dist < haz_r + 1.5)
+            )
+            in_danger_zone = (~is_done) & np.any(in_bishop_fx | in_rook_lane | in_houndfire, axis=1)
             rew -= np.where(in_danger_zone, cfg.hazard_stay_pen, 0.0).astype(np.float32)
 
     # 2b-i. Client-visible directional wall-push guard (`combat_v2`: causal walk verbs 0..7)
