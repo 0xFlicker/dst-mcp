@@ -30,6 +30,9 @@ from . import (
     NUM_SPECIES,
     NUM_UNIFIED_ANIMS,
     OBS_DIM,
+    SCENARIO_COUNT,
+    SHARD_CAVES_SCENARIO_IDS,
+    SHARD_SURFACE_SCENARIO_IDS,
     VERB_ACTIONS,
     sha256_file,
 )
@@ -378,8 +381,62 @@ def load_combat_sim_lib(
         lib.combat_scenario_name.argtypes = [ctypes.c_uint32, ctypes.c_char_p, ctypes.c_size_t]
         lib.combat_scenario_name.restype = ctypes.c_int32
 
+    if hasattr(lib, "combat_shard_scenario_count"):
+        lib.combat_shard_scenario_count.argtypes = [ctypes.c_uint32]
+        lib.combat_shard_scenario_count.restype = ctypes.c_uint32
+
+    if hasattr(lib, "combat_shard_scenario_ids"):
+        lib.combat_shard_scenario_ids.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.c_size_t,
+        ]
+        lib.combat_shard_scenario_ids.restype = ctypes.c_int32
+
+    if hasattr(lib, "combat_scenario_shard_mask"):
+        lib.combat_scenario_shard_mask.argtypes = [ctypes.c_uint32]
+        lib.combat_scenario_shard_mask.restype = ctypes.c_uint32
+
     _LIB_CACHE[path] = lib
     return lib
+
+
+def get_shard_scenario_ids(
+    shard: str = "all",
+    lib_path: Optional[Path | str] = None,
+) -> tuple[int, ...]:
+    """Return canonical scenario IDs for `shard` (`'all'|'surface'|'caves'`), synced with Rust C-ABI."""
+    sh = str(shard or "all").strip().lower()
+    if sh in ("all", ""):
+        return tuple(range(SCENARIO_COUNT))
+    if sh in ("surface", "combat_surface", "shard_surface"):
+        shard_idx = 0
+        fallback = SHARD_SURFACE_SCENARIO_IDS
+    elif sh in ("caves", "combat_caves", "shard_caves"):
+        shard_idx = 1
+        fallback = SHARD_CAVES_SCENARIO_IDS
+    else:
+        raise ValueError(f"Unknown shard={shard!r}; expected 'all', 'surface', or 'caves'")
+
+    try:
+        lib = load_combat_sim_lib(lib_path)
+    except FileNotFoundError:
+        return fallback
+
+    if not (hasattr(lib, "combat_shard_scenario_count") and hasattr(lib, "combat_shard_scenario_ids")):
+        return fallback
+
+    cnt = int(lib.combat_shard_scenario_count(ctypes.c_uint32(shard_idx)))
+    if cnt <= 0:
+        return fallback
+    buf = (ctypes.c_uint32 * cnt)()
+    wrote = int(lib.combat_shard_scenario_ids(ctypes.c_uint32(shard_idx), buf, ctypes.c_size_t(cnt)))
+    if wrote != cnt:
+        raise RuntimeError(f"combat_shard_scenario_ids({shard_idx}) wrote {wrote} != {cnt}")
+    ids = tuple(int(buf[i]) for i in range(cnt))
+    if ids != fallback:
+        raise RuntimeError(f"Shard {sh!r} scenario IDs diverged from Rust C-ABI: py={fallback} rust={ids}")
+    return ids
 
 
 def get_scenario_names(lib_path: Optional[Path | str] = None) -> dict[int, str]:

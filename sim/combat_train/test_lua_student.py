@@ -566,9 +566,9 @@ class TestCombatLuaStudent(unittest.TestCase):
         rt_bytes = LUA_RUNTIME_PATH.read_bytes()
         with tempfile.TemporaryDirectory() as td:
             for variant, expected_params, max_zip_kb in (
-                ("deepsets_gru", 146_615, 200),
-                ("cross_attn_lr_gru", 89_911, 200),
-                ("self_attn_gru", 271_295, 360),
+                ("deepsets_gru", 146_631, 200),
+                ("cross_attn_lr_gru", 89_927, 200),
+                ("self_attn_gru", 271_311, 360),
             ):
                 m = CombatLuaStudent(arch_variant=variant)
                 self.assertEqual(m.actor_param_count(), expected_params)
@@ -1222,6 +1222,7 @@ lua.lua_close(L);
         sd12["mob_lin.weight"] = torch.cat(
             [sd12["mob_lin.weight"][:, :30], sd12["mob_lin.weight"][:, 31:]], dim=1
         )
+        sd12["species_emb.weight"] = sd12["species_emb.weight"][:42].clone()
 
         with tempfile.TemporaryDirectory() as td:
             ckpt12 = Path(td) / "student_rev12.pt"
@@ -1236,7 +1237,7 @@ lua.lua_close(L);
                     "obs_dim": 948,
                     "move_actions": MOVE_ACTIONS,
                     "verb_actions": VERB_ACTIONS,
-                    "num_species": NUM_SPECIES,
+                    "num_species": 42,
                     "fake_int8": True,
                     "student_config": cfg12,
                     "state_dict": sd12,
@@ -1250,10 +1251,14 @@ lua.lua_close(L);
             s_exp, meta = load_lua_student_checkpoint(ckpt12, allow_obs_expand=True)
             s_exp.eval()
             self.assertEqual(meta["expanded_obs_dim"], (948, 965))
+            self.assertEqual(meta["resized_species_emb"], (42, 43))
             self.assertTrue(s_exp.is_fake_int8())
 
             obs = _make_sample_obs(3, seed=91)
             obs[:, 68] = 1.0  # self_state[68] = is_insulated
+            for k in range(MAX_MOBS):
+                b = MOB_OFFSET + k * MOB_FEAT_DIM
+                obs[:, b + 1] = obs[:, b + 1].clamp(0, 41)  # existing species 0..41
             obs[:, MOB_OFFSET + 32] = 1.5  # mob_tokens[0][32] = secs_since_last_attack
             with torch.no_grad():
                 ml1, vl1, v1, _ = s_ref.forward_step(obs)

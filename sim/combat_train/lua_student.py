@@ -831,10 +831,10 @@ def load_lua_student_checkpoint(
     eff_num_species = int(NUM_SPECIES if target_num_species is None else target_num_species)
     resized_info: Optional[tuple[int, int]] = None
     if ckpt_num_species != eff_num_species:
-        if not allow_species_resize:
+        if not (allow_species_resize or allow_obs_expand):
             raise RuntimeError(
                 f"Checkpoint {path} num_species mismatch: {ckpt_num_species} != {eff_num_species} "
-                "(pass allow_species_resize=True for explicit species-expansion warm-start)"
+                "(pass allow_species_resize=True or allow_obs_expand=True for warm-start expansion)"
             )
         sd, old_v, new_v = resize_species_embedding_state_dict(
             sd, eff_num_species, prior_species_ids=species_prior_ids

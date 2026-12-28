@@ -1,6 +1,6 @@
 """General DST RL Combat training, evaluation, Behavior Runner & loopback serving package (`combat_v2`).
 
-Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 13`, DST Build 768999).
+Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 14`, DST Build 768999).
 - 100% client-visible flat observation tensor (`OBS_DIM = 965` float32, 3,860 B/env):
   - `self_state[69]` (`0..69`): vitals, kinematics, speed mult, abstract weapon/armor/craftability, `is_insulated`
   - `goal_cond[16]` (`69..85`): goal mode, flee bearing, budgets, craft/loot flags
@@ -57,7 +57,7 @@ RAY_OFFSET = LOOT_OFFSET + LOOT_BLOCK_DIM         # 901
 OBS_DIM = RAY_OFFSET + RAY_BLOCK_DIM              # 965
 assert OBS_DIM == 965
 
-NUM_SPECIES = 42
+NUM_SPECIES = 43
 SPECIES_COUNT = NUM_SPECIES
 NUM_UNIFIED_ANIMS = 10
 UNIFIED_ANIM_COUNT = NUM_UNIFIED_ANIMS
@@ -67,7 +67,23 @@ NUM_LOOT_KINDS = 4
 LOOT_KIND_COUNT = NUM_LOOT_KINDS
 NUM_GOAL_MODES = 4
 GOAL_MODE_COUNT = NUM_GOAL_MODES
-SCENARIO_COUNT = 84
+SCENARIO_COUNT = 87
+
+SHARD_NAMES: tuple[str, ...] = ("all", "surface", "caves")
+SHARD_SURFACE_SCENARIO_IDS: tuple[int, ...] = (
+    0, 1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+    26, 28, 30, 32, 34, 39, 40, 41, 43, 44, 45, 46, 47, 48, 49, 50,
+    51, 57, 59, 60, 61, 64, 68, 69, 70, 71, 72, 73, 75, 76, 77, 78,
+    79, 80, 81, 82, 83, 84, 85, 86,
+)
+SHARD_CAVES_SCENARIO_IDS: tuple[int, ...] = (
+    0, 1, 2, 3, 4, 19, 20, 21, 22, 23, 24, 25, 27, 29, 31, 32,
+    33, 34, 35, 36, 37, 38, 40, 41, 42, 49, 50, 52, 53, 54, 55, 56,
+    58, 62, 63, 64, 65, 66, 67, 68, 69, 70, 74,
+)
+assert len(SHARD_SURFACE_SCENARIO_IDS) == 56
+assert len(SHARD_CAVES_SCENARIO_IDS) == 43
+assert set(SHARD_SURFACE_SCENARIO_IDS) | set(SHARD_CAVES_SCENARIO_IDS) == set(range(SCENARIO_COUNT))
 
 MOVE_ACTIONS = 17
 UTILITY_VERBS = 20
@@ -115,9 +131,9 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
-# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 13`).
-EXPECTED_OBS_SCHEMA_HASH = 0x7B26C13D14AFE2D8
-EXPECTED_ENGINE_FINGERPRINT = 0xCB8AF14CB2375562
+# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 14`).
+EXPECTED_OBS_SCHEMA_HASH = 0xA80246017155474F
+EXPECTED_ENGINE_FINGERPRINT = 0x9AE4917EC3EDDEDF
 SCHEMA_HASH_SYNCED_WITH_RUST = True
 
 # Verified `.local/combat_arenas/` DSTCA001 v1 SHA-256 locks (docs/COMBAT_ONTOLOGY.md §5.2)
@@ -216,6 +232,7 @@ SPECIES_NAMES: tuple[str, ...] = (
     "unknown_other",        # 39
     "lightninggoat",        # 40
     "lightninggoat_charged",# 41
+    "otter",                # 42 (Marotter, rev 14)
 )
 assert len(SPECIES_NAMES) == NUM_SPECIES
 SPECIES_NAME_TO_ID: dict[str, int] = {name: i for i, name in enumerate(SPECIES_NAMES)}

@@ -204,6 +204,7 @@ def run_behavior_runner(
     print_tables: bool = True,
     lib_path: Optional[Path | str] = None,
     env_factory=None,
+    shard: str = "all",
 ) -> dict[str, Any]:
     report = evaluate_policy(
         label=label,
@@ -221,6 +222,7 @@ def run_behavior_runner(
         max_failing_replays=max_failing_replays,
         lib_path=lib_path,
         env_factory=env_factory,
+        shard=shard,
     )
     if print_tables:
         print(format_behavior_runner_report(report), flush=True)
@@ -231,6 +233,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="4-Table Behavior Runner for combat_v2")
     parser.add_argument("--agent", required=True, help="'random', 'baseline', or checkpoint .pt")
     parser.add_argument("--split", default="val", choices=["val", "test"])
+    parser.add_argument("--shard", default="all", choices=["all", "surface", "caves"])
     parser.add_argument("--tiers", nargs="+", default=list(EVAL_TIER_NAMES), choices=list(EVAL_TIER_NAMES))
     parser.add_argument("--seeds-per-tier", type=int, default=32)
     parser.add_argument("--rtt", type=float, default=200.0)
@@ -263,6 +266,7 @@ def main() -> None:
         label=label,
         agent_kind=kind,
         model=model,
+        shard=args.shard,
         device=args.device,
         split=args.split,
         tiers=args.tiers,

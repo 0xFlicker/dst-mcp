@@ -83,7 +83,7 @@ from . import (
     WILSON_MAX_HP,
 )
 from .behavior_runner import run_behavior_runner
-from .env import CombatSimConfig, CombatVecEnv
+from .env import CombatSimConfig, CombatVecEnv, get_shard_scenario_ids
 from .model import (
     CUDAGraphRolloutRunner,
     CombatActorCritic,
@@ -1343,8 +1343,8 @@ STAGE_SCENARIO_RANGES: dict[int, tuple[int, int]] = {
     2: (0, 60),
     3: (0, SCENARIO_COUNT),
 }
-STAGE1_EXTRA_SCENARIO_IDS: tuple[int, ...] = (76, 77)
-STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81, 82, 83)
+STAGE1_EXTRA_SCENARIO_IDS: tuple[int, ...] = (76, 77, 84)
+STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81, 82, 83, 85, 86)
 STAGE3_EXTRA_SCENARIO_IDS: tuple[int, ...] = (75,)
 
 
@@ -1358,6 +1358,7 @@ class CurriculumScheduler:
     """
 
     mode: str = "auto"  # "1", "2", "3", or "auto"
+    shard: str = "all"  # "all", "surface", or "caves"
     current_stage: int = 1
     ema_alpha: float = 0.05
     min_weight: float = 0.5
@@ -1388,12 +1389,15 @@ class CurriculumScheduler:
     def _active_scenario_ids(self) -> list[int]:
         if self.current_stage == 1:
             ids = list(range(0, 40)) + list(STAGE1_EXTRA_SCENARIO_IDS)
-            return [sid for sid in ids if sid not in EXCLUDED_SCENARIO_IDS]
-        if self.current_stage == 2:
+        elif self.current_stage == 2:
             ids = list(range(0, 60)) + list(STAGE1_EXTRA_SCENARIO_IDS) + list(STAGE2_EXTRA_SCENARIO_IDS)
-            return [sid for sid in ids if sid not in EXCLUDED_SCENARIO_IDS]
-        lo, hi = STAGE_SCENARIO_RANGES.get(self.current_stage, (0, 40))
-        return [sid for sid in range(lo, hi) if sid not in EXCLUDED_SCENARIO_IDS]
+        else:
+            lo, hi = STAGE_SCENARIO_RANGES.get(self.current_stage, (0, 40))
+            ids = list(range(lo, hi))
+        if str(self.shard or "all").strip().lower() not in ("all", ""):
+            allowed = set(get_shard_scenario_ids(self.shard))
+            ids = [sid for sid in ids if sid in allowed]
+        return [sid for sid in ids if sid not in EXCLUDED_SCENARIO_IDS]
 
     def _ensure_stage_scenarios(self) -> None:
         for sid in self._active_scenario_ids():
@@ -1534,6 +1538,7 @@ def train_ppo(
     run_name: str,
     *,
     stage: str = "auto",
+    shard: str = "all",
     hidden_dim: int = 256,
     d_model: int = 128,
     num_attn_layers: int = 2,
@@ -1579,6 +1584,7 @@ def train_ppo(
     out_dir: Path | str = Path(".local/combat_train"),
     init_ckpt: Optional[Path | str] = None,
     resume_ckpt: Optional[Path | str] = None,
+    ref_ckpt: Optional[Path | str] = None,
     allow_obs_expand: bool = False,
     model_override: Optional[Any] = None,
     unbury_verbs: bool = False,
@@ -1635,6 +1641,7 @@ def train_ppo(
 
     curriculum = CurriculumScheduler(
         mode=str(stage),
+        shard=str(shard),
         max_weight=float(pfsp_max_weight),
         ticks_per_step=int(ticks_per_step),
         rtt_mean_ms=eff_train_rtt,
@@ -1753,7 +1760,7 @@ def train_ppo(
         if unbury_verbs:
             ub_info = unbury_utility_verbs(model)
             print(f"[PPO:{run_name}] Surgical logit unburying applied: {ub_info}", flush=True)
-        if kl_init_coef > 0.0:
+        if kl_init_coef > 0.0 and ref_ckpt is None:
             ref_model = copy.deepcopy(model).to(device)
             ref_model.eval()
             for p in ref_model.parameters():
@@ -1765,6 +1772,36 @@ def train_ppo(
             num_attn_layers=num_attn_layers,
             use_gru=use_gru,
         ).to(device)
+
+    # Optional explicit frozen `--ref-ckpt` (supports `--allow-obs-expand` `rev 12 -> rev 14`!)
+    if ref_ckpt is not None and kl_init_coef > 0.0:
+        ref_peek = torch.load(Path(ref_ckpt), map_location="cpu", weights_only=True)
+        ref_is_lua = ref_peek.get("kind") == "combat_lua_student"
+        del ref_peek
+        if ref_is_lua:
+            from .lua_student import load_lua_student_checkpoint
+
+            ref_model, ref_meta = load_lua_student_checkpoint(
+                ref_ckpt,
+                device=device,
+                allow_engine_fingerprint_mismatch=True,
+                allow_obs_expand=bool(allow_obs_expand),
+            )
+        else:
+            ref_model, ref_meta = load_checkpoint(
+                ref_ckpt,
+                device=device,
+                allow_engine_fingerprint_mismatch=True,
+                allow_obs_expand=bool(allow_obs_expand),
+            )
+        ref_model.eval()
+        for p in ref_model.parameters():
+            p.requires_grad_(False)
+        print(
+            f"[PPO:{run_name}] Loaded explicit KL ref_model from {ref_ckpt} "
+            f"(expanded={ref_meta.get('expanded_obs_dim')}, sp={ref_meta.get('resized_species_emb')})",
+            flush=True,
+        )
 
     optimizer = make_adam_fast(model.parameters(), lr=lr, eps=1e-5, device=device)
     if resume_ckpt is not None and ts is not None and "optimizer" in ts:
@@ -1779,6 +1816,7 @@ def train_ppo(
             Path(human_demos_dir),
             verdicts=("keep",),
             include_run_ids=human_bc_include_runs,
+            shard=str(shard),
         )
         if h_eps:
             human_batcher = HumanDemoBatcher(
@@ -2218,6 +2256,7 @@ def train_ppo(
                     print_tables=True,
                     lib_path=lib_path,
                     env_factory=env_factory,
+                    shard=str(shard),
                 )
                 ov = val_rep["overall"]
                 val_score = (float(ov["win_rate"]), -float(ov["avg_hits_taken"]))
@@ -2320,6 +2359,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="FastStack Recurrent PPO trainer for combat_v2")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--stage", default="auto", choices=["1", "2", "3", "auto"])
+    parser.add_argument("--shard", default="all", choices=["all", "surface", "caves"])
     parser.add_argument("--hidden-dim", type=int, default=256, choices=[256, 384])
     parser.add_argument("--d-model", type=int, default=128)
     parser.add_argument("--attn-layers", type=int, default=2)
@@ -2355,6 +2395,12 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train"))
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--ref-ckpt", type=Path, default=None)
+    parser.add_argument("--kl-init-coef", type=float, default=0.0)
+    parser.add_argument("--kl-floor-coef", type=float, default=0.0)
+    parser.add_argument("--kl-decay-frac", type=float, default=0.20)
+    parser.add_argument("--kl-zero-frac", type=float, default=1.0)
+    parser.add_argument("--cosine-lr", action="store_true")
     parser.add_argument("--allow-obs-expand", action="store_true")
     parser.add_argument("--unbury-verbs", action="store_true")
     parser.add_argument("--verb-bias-floor", type=float, default=-6.0)
@@ -2384,6 +2430,7 @@ def main() -> None:
     out = train_ppo(
         run_name=args.run_name,
         stage=args.stage,
+        shard=args.shard,
         hidden_dim=args.hidden_dim,
         d_model=args.d_model,
         num_attn_layers=args.attn_layers,
@@ -2417,6 +2464,12 @@ def main() -> None:
         out_dir=args.out_dir,
         init_ckpt=args.init_ckpt,
         resume_ckpt=args.resume,
+        ref_ckpt=args.ref_ckpt,
+        kl_init_coef=args.kl_init_coef,
+        kl_floor_coef=args.kl_floor_coef,
+        kl_decay_frac=args.kl_decay_frac,
+        kl_zero_frac=args.kl_zero_frac,
+        cosine_lr=args.cosine_lr,
         allow_obs_expand=args.allow_obs_expand,
         unbury_verbs=args.unbury_verbs,
         verb_bias_floor=args.verb_bias_floor,

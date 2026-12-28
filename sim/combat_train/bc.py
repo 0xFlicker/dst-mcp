@@ -102,6 +102,7 @@ PRIORITY_SINGLES_IDS: tuple[int, ...] = (
     39,  # s1_engage_target_bystanders
     76,  # s1_lightninggoat
     77,  # s1_lightninggoat_charged
+    84,  # s1_marotter
 )
 
 # Sparse multi-step cliffs & Stage 2/3 scenarios (including rev 12 Volt Goat / night / bishop ±z scenarios 78..81)
@@ -135,6 +136,8 @@ STAGE23_PRIORITY_IDS: tuple[int, ...] = (
     81,  # s2_bishop_cardinal_z
     82,  # s2_lightninggoat_charged_night_insulated
     83,  # s2_lightninggoat_charged_uninsulated_evade
+    85,  # s2_marotter_coast_pair
+    86,  # s2_killerbee_swarm
 )
 
 # All remaining Stage 2/3 scenarios (full 75-scenario coverage!)

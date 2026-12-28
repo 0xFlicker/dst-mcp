@@ -44,7 +44,7 @@ from . import (
     WILSON_BASE_RUN_SPEED,
 )
 from .dataset import CombatFrameObsTracker
-from .env import CombatSimConfig, CombatVecEnv, get_scenario_names
+from .env import CombatSimConfig, CombatVecEnv, get_scenario_names, get_shard_scenario_ids
 from .model import (
     CUDAGraphInferenceRunner,
     CombatActorCritic,
@@ -57,12 +57,12 @@ from .model import (
 # Scenario IDs excluded from combat training & eval (`24 = s1_monkey_normal`)
 EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})
 
-# Exact canonical scenario IDs per evaluation tier (`combat_v2`, `rev 13`: 83 active scenarios across 0..83)
+# Exact canonical scenario IDs per evaluation tier (`combat_v2`, `rev 14`: 86 active scenarios across 0..86)
 TIER_SCENARIO_IDS: dict[str, tuple[int, ...]] = {
-    "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS) + (76, 77),
+    "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS) + (76, 77, 84),
     "groups": (
         40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58,
-        68, 69, 70, 71, 72, 73, 74, 78, 80, 81, 82,
+        68, 69, 70, 71, 72, 73, 74, 78, 80, 81, 82, 85, 86,
     ),
     "herds": (43, 44, 52, 79),
     "waves": (60, 61, 62, 63, 64, 75),
@@ -74,7 +74,21 @@ TIER_SCENARIO_IDS: dict[str, tuple[int, ...]] = {
 EXTRA_SINGLE_SCENARIO_SPECIES_ID: dict[int, int] = {
     76: 40,  # s1_lightninggoat -> lightninggoat
     77: 41,  # s1_lightninggoat_charged -> lightninggoat_charged
+    84: 42,  # s1_marotter -> otter
 }
+
+
+def get_tier_scenario_ids(
+    tier: str,
+    shard: str = "all",
+    lib_path: Optional[Path | str] = None,
+) -> tuple[int, ...]:
+    """Return canonical scenario IDs for `(tier, shard)` synced with Rust C-ABI shard lists."""
+    base = TIER_SCENARIO_IDS.get(tier, ())
+    if str(shard or "all").strip().lower() in ("all", ""):
+        return base
+    allowed = set(get_shard_scenario_ids(shard, lib_path=lib_path))
+    return tuple(sid for sid in base if sid in allowed)
 
 
 @dataclass
@@ -129,12 +143,13 @@ def _tier_sim_config(
     rtt_jitter_ms: float = 40.0,
     scenario_id: Optional[int] = None,
     ticks_per_step: int = 3,
+    tier_sids: Optional[Sequence[int]] = None,
 ) -> CombatSimConfig:
     stage = 1 if tier == "singles" else (2 if tier in ("groups", "herds", "escape") else 3)
-    tier_sids = TIER_SCENARIO_IDS.get(tier, ())
+    eff_sids = tuple(tier_sids) if tier_sids is not None else TIER_SCENARIO_IDS.get(tier, ())
     weights = (
-        {str(sid): 1.0 for sid in tier_sids}
-        if (scenario_id is None and tier_sids)
+        {str(sid): 1.0 for sid in eff_sids}
+        if (scenario_id is None and eff_sids)
         else None
     )
     jit = max(0.0, float(rtt_jitter_ms))
@@ -176,12 +191,14 @@ def _run_tier_env(
     max_steps: Optional[int] = None,
     use_bf16: bool = False,
     balanced: bool = False,
+    shard: str = "all",
+    lib_path: Optional[Path | str] = None,
 ) -> TierEvalResult:
     tier_idx = EVAL_TIER_NAMES.index(tier)
-    sids = TIER_SCENARIO_IDS.get(tier, ())
+    sids = get_tier_scenario_ids(tier, shard=shard, lib_path=lib_path)
     eff_max_steps = int(max_steps) if max_steps is not None else _default_max_steps_for_ticks(ticks_per_step)
 
-    # Build balanced scenario chunks: every scenario in `TIER_SCENARIO_IDS[tier]` gets exact equal count!
+    # Build balanced scenario chunks: every scenario in `sids` gets exact equal count!
     chunks: list[tuple[Optional[int], list[int]]] = []
     if balanced and sids and len(seeds) >= len(sids):
         k_per = max(1, len(seeds) // len(sids))
@@ -204,7 +221,13 @@ def _run_tier_env(
     failing_seeds: list[dict[str, Any]] = []
 
     init_cfg = _tier_sim_config(
-        tier, split, rtt_ms, rtt_jitter_ms=rtt_jitter_ms, scenario_id=chunks[0][0], ticks_per_step=ticks_per_step
+        tier,
+        split,
+        rtt_ms,
+        rtt_jitter_ms=rtt_jitter_ms,
+        scenario_id=chunks[0][0],
+        ticks_per_step=ticks_per_step,
+        tier_sids=sids,
     )
     with env_factory(init_cfg, batch_n) as env:
         cuda_runner = (
@@ -593,11 +616,12 @@ def evaluate_policy(
     replay_out_dir: Optional[Path | str] = None,
     max_failing_replays: int = 8,
     balanced: Optional[bool] = None,
+    shard: str = "all",
 ) -> dict[str, Any]:
     """Run stratified evaluation across all requested tiers and build complete structured report.
 
     When `balanced=True` (default for real Rust DLL runs), evaluates exact equal counts across
-    every scenario ID in `TIER_SCENARIO_IDS[tier]` (e.g. `4` seeds x all `39` Stage 1 scenarios = `156` eps).
+    every scenario ID in `get_tier_scenario_ids(tier, shard)`.
     """
     dev = torch.device(device)
     use_bf16 = configure_torch_fast(dev)
@@ -621,6 +645,8 @@ def evaluate_policy(
 
     tier_results: list[TierEvalResult] = []
     for tier in tiers:
+        if str(shard or "all").strip().lower() not in ("all", "") and not get_tier_scenario_ids(tier, shard=shard, lib_path=lib_path):
+            continue
         seeds = get_tier_seeds(split, tier, seeds_per_tier)
         res = _run_tier_env(
             tier,
@@ -637,6 +663,8 @@ def evaluate_policy(
             action_seed=action_seed,
             use_bf16=use_bf16,
             balanced=use_balanced,
+            shard=shard,
+            lib_path=lib_path,
         )
         tier_results.append(res)
 
@@ -898,26 +926,31 @@ def evaluate_six_tier_balanced(
     lib_path: Optional[Path | str] = None,
     env_factory: Optional[Callable[[CombatSimConfig, int], Any]] = None,
     print_tables: bool = False,
+    shard: str = "all",
 ) -> dict[str, Any]:
-    """Run exact balanced 6-tier evaluation with guaranteed non-null hex schema/fingerprint stamps.
-
-    `singles_repeats=4` yields 156 singles (926 total eps); `singles_repeats=16` yields 624 singles
-    (1,394 total eps) for tight per-species 95% confidence intervals on final Val/Locked Test audits.
-    """
+    """Run exact balanced 6-tier evaluation (optionally scoped to `--shard surface|caves|all`)."""
     from .behavior_runner import format_behavior_runner_report
 
+    s_rep = max(1, int(singles_repeats))
+    tier_mults = {
+        "singles": s_rep,
+        "groups": max(4, s_rep if s_rep <= 9 else 9),
+        "herds": max(8, min(52, s_rep * 4)),
+        "waves": max(8, min(32, s_rep * 2)),
+        "ruins": max(8, min(22, s_rep * 2)),
+        "escape": max(12, min(78, s_rep * 5)),
+    }
+    if str(shard or "all").strip().lower() in ("all", "") and s_rep in (4, 16):
+        tier_mults = {"singles": s_rep, "groups": 9, "herds": 52, "waves": 32, "ruins": 22, "escape": 78}
     tier_counts = {
-        "singles": len(TIER_SCENARIO_IDS["singles"]) * max(1, int(singles_repeats)),
-        "groups": len(TIER_SCENARIO_IDS["groups"]) * 9,    # 207
-        "herds": len(TIER_SCENARIO_IDS["herds"]) * 52,     # 156
-        "waves": len(TIER_SCENARIO_IDS["waves"]) * 32,     # 192
-        "ruins": len(TIER_SCENARIO_IDS["ruins"]) * 22,     # 176
-        "escape": len(TIER_SCENARIO_IDS["escape"]) * 78,   # 156
+        t: len(get_tier_scenario_ids(t, shard=shard, lib_path=lib_path)) * tier_mults[t]
+        for t in EVAL_TIER_NAMES
     }
     out: dict[str, Any] = {
         "label": label,
         "agent_kind": agent_kind,
         "split": split,
+        "shard": str(shard or "all").strip().lower(),
         "rtt_ms": float(rtt_ms),
         "rtt_jitter_ms": float(rtt_jitter_ms),
         "ticks_per_step": int(ticks_per_step),
@@ -945,6 +978,8 @@ def evaluate_six_tier_balanced(
     tot_vlegal = np.zeros((VERB_ACTIONS,), dtype=np.int64)
 
     for tier in EVAL_TIER_NAMES:
+        if tier_counts[tier] <= 0:
+            continue
         rep = evaluate_policy(
             label=f"{label}_{tier}",
             agent_kind=agent_kind,
@@ -961,6 +996,7 @@ def evaluate_six_tier_balanced(
             num_threads=num_threads,
             lib_path=lib_path,
             env_factory=env_factory,
+            shard=shard,
         )
         if print_tables:
             print(format_behavior_runner_report(rep), flush=True)
@@ -1014,6 +1050,8 @@ def main() -> None:
     parser.add_argument("--tiers", nargs="+", default=list(EVAL_TIER_NAMES), choices=list(EVAL_TIER_NAMES))
     parser.add_argument("--seeds-per-tier", type=int, default=32)
     parser.add_argument("--singles-repeats", type=int, default=None, help="Run balanced 6-tier eval with N repeats/single (e.g. 4 or 16)")
+    parser.add_argument("--shard", default="all", choices=["all", "surface", "caves"])
+    parser.add_argument("--allow-obs-expand", action="store_true")
     parser.add_argument("--rtt", type=float, default=200.0)
     parser.add_argument("--rtt-jitter", type=float, default=40.0)
     parser.add_argument("--ticks-per-step", type=int, default=3)
@@ -1034,9 +1072,19 @@ def main() -> None:
         if raw_peek.get("kind") == "combat_lua_student":
             from .lua_student import load_lua_student_checkpoint
 
-            model, _ = load_lua_student_checkpoint(args.agent, device=args.device)
+            model, _ = load_lua_student_checkpoint(
+                args.agent,
+                device=args.device,
+                allow_engine_fingerprint_mismatch=bool(args.allow_obs_expand),
+                allow_obs_expand=bool(args.allow_obs_expand),
+            )
         else:
-            model, _ = load_checkpoint(args.agent, device=args.device)
+            model, _ = load_checkpoint(
+                args.agent,
+                device=args.device,
+                allow_engine_fingerprint_mismatch=bool(args.allow_obs_expand),
+                allow_obs_expand=bool(args.allow_obs_expand),
+            )
         del raw_peek
         label = Path(args.agent).name
 
@@ -1053,6 +1101,7 @@ def main() -> None:
             ticks_per_step=args.ticks_per_step,
             deterministic=not args.stochastic,
             print_tables=True,
+            shard=args.shard,
         )
         if args.standoff_probe and model is not None:
             report["standoff_probe"] = run_standoff_probe(
@@ -1082,6 +1131,7 @@ def main() -> None:
         ticks_per_step=args.ticks_per_step,
         deterministic=not args.stochastic,
         replay_out_dir=args.replay_dir,
+        shard=args.shard,
     )
     if args.save_json is not None:
         args.save_json.parent.mkdir(parents=True, exist_ok=True)

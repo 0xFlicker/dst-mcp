@@ -276,8 +276,10 @@ class TestHumanDemosSynthetic(unittest.TestCase):
         self.assertEqual(int(ep.verb_actions[3]), ATTACK_SLOT_OFFSET + 0)
 
         # Frame 4: StopControl[2] ends attack hold; retreating from 2 mobs -> V_NONE + KEY_SYNC_HOLD
+        # `#534`/`#536`: passive `V_NONE` sync-hold MUST NOT be boosted above 1.0 (only active sidestep/dodge/atk/util!)
         self.assertEqual(int(ep.verb_actions[4]), V_NONE)
         self.assertTrue(bool(ep.key_flags[4] & KEY_SYNC_HOLD))
+        self.assertLessEqual(float(ep.step_weight[4]), 1.0 if not (ep.key_flags[4] & (KEY_SIDESTEP | 2)) else 2.5)
 
         # Frame 5: orangestaff -> V_EQUIP_SPEED_ITEM
         self.assertEqual(int(ep.verb_actions[5]), V_EQUIP_SPEED_ITEM)
@@ -442,6 +444,25 @@ class TestHumanDemosRealLocalDataset(unittest.TestCase):
             include_run_ids=("human-beefalo_pair-axe-try2",),
         )
         self.assertEqual(len(eps_plus), len(eps_kept) + 1)
+
+        # Shard filtering (`#536`): surface = 18 Overworld kept (+ try2 = 19), caves = worm_wave + spider_warrior
+        surf_metas = discover_human_demos(
+            DEFAULT_HUMAN_DEMOS_DIR,
+            verdicts=("keep",),
+            include_run_ids=("human-beefalo_pair-axe-try2",),
+            shard="surface",
+        )
+        self.assertEqual(len(surf_metas), 19)
+        self.assertTrue(all(m.scenario != "worm_wave" for m in surf_metas))
+        cave_metas = discover_human_demos(DEFAULT_HUMAN_DEMOS_DIR, verdicts=("keep",), shard="caves")
+        self.assertEqual(len(cave_metas), 4)
+        self.assertTrue(all(m.scenario in ("worm_wave", "spider_warrior") for m in cave_metas))
+
+        # Verify `#534`/`#536` V_NONE passive cap: no non-dodge/non-sidestep V_NONE frame has weight > 1.0!
+        for ep in eps_kept:
+            passive_none = (ep.verb_actions == V_NONE) & ((ep.key_flags & (KEY_SIDESTEP | 2)) == 0)
+            if passive_none.any():
+                self.assertLessEqual(float(ep.step_weight[passive_none].max()), 1.0)
 
         # Recurrent batcher + BC loss forward/backward on real human demos
         batcher = HumanDemoBatcher(eps_kept, seq_len=16, batch_size=8, seed=123)

@@ -765,7 +765,7 @@ class TestCombatFrameObsTracker(unittest.TestCase):
         self.assertEqual(int(tracker.extract_frame(fr_arm).verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 1)
 
     def test_lightninggoat_normal_and_charged_species_anims_and_panflute(self) -> None:
-        self.assertEqual(NUM_SPECIES, 42)
+        self.assertEqual(NUM_SPECIES, 43)
         self.assertEqual(SPECIES_NAME_TO_ID["lightninggoat"], 40)
         self.assertEqual(SPECIES_NAME_TO_ID["lightninggoat_charged"], 41)
         self.assertEqual(detect_species_id("lightninggoat", {}), 40)
@@ -1645,18 +1645,19 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
 
         sched = CurriculumScheduler(mode="auto")
         self.assertEqual(sched.current_stage, 1)
-        self.assertEqual(len(sched.scenario_weights), 41)  # 0..39 excl 24 + 76, 77
+        self.assertEqual(len(sched.scenario_weights), 42)  # 0..39 excl 24 + 76, 77, 84
         self.assertNotIn("24", sched.scenario_weights)
         self.assertNotIn(24, TIER_SCENARIO_IDS["singles"])
         self.assertIn(76, TIER_SCENARIO_IDS["singles"])
         self.assertIn(77, TIER_SCENARIO_IDS["singles"])
+        self.assertIn(84, TIER_SCENARIO_IDS["singles"])
 
         changed, st = sched.update_from_val_report(
             {"tiers": {"singles": {"win_rate": 0.94, "avg_hits_taken": 0.8}}, "buried_verbs": []}
         )
         self.assertTrue(changed)
         self.assertEqual(st, 2)
-        self.assertEqual(len(sched.scenario_weights), 74)  # 0..59 + 68..74 + 76..83 excl 24
+        self.assertEqual(len(sched.scenario_weights), 77)  # 0..59 + 68..74 + 76..86 excl 24
 
         changed2, st2 = sched.update_from_val_report(
             {
@@ -2564,6 +2565,8 @@ class TestEnvAndArenaContract(unittest.TestCase):
         sd12["mob_encoder.0.weight"] = torch.cat(
             [sd12["mob_encoder.0.weight"][:, :30], sd12["mob_encoder.0.weight"][:, 31:]], dim=1
         )
+        # Also simulate rev 12 `num_species = 42` -> rev 14 `num_species = 43` (Marotter) expansion!
+        sd12["species_emb.weight"] = sd12["species_emb.weight"][:42].clone()
 
         with tempfile.TemporaryDirectory() as td:
             ckpt12 = Path(td) / "rev12.pt"
@@ -2577,7 +2580,7 @@ class TestEnvAndArenaContract(unittest.TestCase):
                     "obs_dim": 948,
                     "move_actions": MOVE_ACTIONS,
                     "verb_actions": VERB_ACTIONS,
-                    "num_species": NUM_SPECIES,
+                    "num_species": 42,
                     "model_config": cfg12,
                     "state_dict": sd12,
                     "metadata": {"source": "rev12"},
@@ -2592,6 +2595,7 @@ class TestEnvAndArenaContract(unittest.TestCase):
             m_exp, meta = load_checkpoint(ckpt12, allow_obs_expand=True)
             m_exp.eval()
             self.assertEqual(meta["expanded_obs_dim"], (948, 965))
+            self.assertEqual(meta["resized_species_emb"], (42, 43))
 
             obs = torch.randn(4, OBS_DIM)
             obs[:, SELF_OFFSET + 68] = 1.0  # non-zero new feature
@@ -2660,6 +2664,65 @@ class TestEnvAndArenaContract(unittest.TestCase):
                 stop_after_update=1,
             )
             self.assertTrue(ckpt.is_file())
+
+    def test_rev14_marotter_anims_shard_abi_and_scenarios(self) -> None:
+        from sim.combat_train import (
+            ANIM_ATTACK_ACTIVE,
+            ANIM_MOVE,
+            ANIM_OTHER,
+            ANIM_RECOVERY,
+            SHARD_CAVES_SCENARIO_IDS,
+            SHARD_SURFACE_SCENARIO_IDS,
+        )
+        from sim.combat_train.dataset import detect_species_id, is_panflute_susceptible, map_unified_anim
+        from sim.combat_train.env import get_shard_scenario_ids
+        from sim.combat_train.eval import get_tier_scenario_ids
+
+        # 1. Marotter (`otter`, id=42) species, Pan Flute susceptibility, and anims
+        self.assertEqual(detect_species_id("otter"), 42)
+        self.assertTrue(is_panflute_susceptible(42))
+        self.assertEqual(map_unified_anim("bite", 42), ANIM_ATTACK_ACTIVE)
+        self.assertEqual(map_unified_anim("attack", 42), ANIM_ATTACK_ACTIVE)
+        self.assertEqual(map_unified_anim("jump_loop", 42), ANIM_MOVE)
+        self.assertEqual(map_unified_anim("eat_pre", 42), ANIM_RECOVERY)
+        self.assertEqual(map_unified_anim("eat_pst", 42), ANIM_RECOVERY)
+        self.assertEqual(map_unified_anim("pickup", 42), ANIM_OTHER)
+        self.assertEqual(map_unified_anim("drop", 42), ANIM_OTHER)
+
+        # 2. C-ABI shard list parity + CurriculumScheduler / eval shard slicing
+        surf = get_shard_scenario_ids("surface")
+        caves = get_shard_scenario_ids("caves")
+        self.assertEqual(surf, SHARD_SURFACE_SCENARIO_IDS)
+        self.assertEqual(caves, SHARD_CAVES_SCENARIO_IDS)
+        self.assertEqual(len(surf), 56)
+        self.assertEqual(len(caves), 43)
+        self.assertEqual(set(surf) | set(caves), set(range(SCENARIO_COUNT)))
+
+        sc_surf = CurriculumScheduler(mode="3", shard="surface")
+        sc_cave = CurriculumScheduler(mode="3", shard="caves")
+        self.assertEqual(len(sc_surf.scenario_weights), 56)
+        self.assertEqual(len(sc_cave.scenario_weights), 42)  # 43 excl sid=24
+        self.assertIn(84, get_tier_scenario_ids("singles", shard="surface"))
+        self.assertNotIn(84, get_tier_scenario_ids("singles", shard="caves"))
+        self.assertIn(85, get_tier_scenario_ids("groups", shard="surface"))
+        self.assertIn(86, get_tier_scenario_ids("groups", shard="surface"))
+
+        # 3. Live DLL check on scenarios 84, 85, 86
+        dll = default_combat_lib_path()
+        if dll.is_file():
+            for sid, kw in ((84, "marotter"), (85, "marotter"), (86, "killerbee")):
+                with CombatVecEnv(
+                    num_envs=1,
+                    num_threads=1,
+                    config=CombatSimConfig(stage=3, split="val", auto_reset=False, scenario_id=sid, ticks_per_step=2),
+                ) as env:
+                    self.assertIn(kw, env.scenario_name(sid))
+                    obs, _, _ = env.reset([1_000_000 + sid])
+                    self.assertEqual(obs.shape, (1, OBS_DIM))
+                    bm, bv = env.baseline_act()
+                    obs2, _, _, rew, _, _ = env.step(bm, bv)
+                    self.assertTrue(np.all(np.isfinite(obs2)))
+                    self.assertTrue(np.all(np.isfinite(rew)))
 
 
 if __name__ == "__main__":

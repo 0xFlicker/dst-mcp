@@ -92,14 +92,36 @@ KEY_SYNC_HOLD = 1 << 2      # Deliberately holding fire (V_NONE + moving) vs >=2
 KEY_UTILITY_LIGHT = 1 << 3  # Rare critical utility / light / equip / heal / panflute verb
 KEY_ATTACK_START = 1 << 4   # Fresh attack onset or deliberate target switch
 
-# Step-weight multipliers per key flag (max active flag wins; stays bounded in [1.0, 4.0])
+# Step-weight multipliers per key flag (max active flag wins; stays bounded in [1.0, 4.0]).
+# `#534`/`#536`: Do NOT boost passive `V_NONE` `KEY_SYNC_HOLD` frames (`1.0x`), avoiding timeout traps!
 DEFAULT_KEY_WEIGHTS: dict[int, float] = {
     KEY_DODGE: 1.5,
     KEY_SIDESTEP: 2.5,
-    KEY_SYNC_HOLD: 2.5,
+    KEY_SYNC_HOLD: 1.0,
     KEY_ATTACK_START: 2.5,
     KEY_UTILITY_LIGHT: 4.0,
 }
+
+# Canonical shard scenario groupings for human demo filtering (`#536`)
+SURFACE_HUMAN_DEMO_SCENARIOS: frozenset[str] = frozenset(
+    {
+        "werepig",
+        "frankenpig_house",
+        "tallbird",
+        "tallbird_night",
+        "lightninggoat_charged_night",
+        "beefalo_pair",
+        "hound_wave",
+        "spider_warrior",
+        "clockwork_pair",
+    }
+)
+CAVE_HUMAN_DEMO_SCENARIOS: frozenset[str] = frozenset(
+    {
+        "worm_wave",
+        "spider_warrior",
+    }
+)
 
 # Prefabs that map to `V_EQUIP_SPEED_ITEM` (Walking Cane + Lazy Explorer)
 SPEED_ITEM_PREFABS: frozenset[str] = frozenset({"cane", "orangestaff"})
@@ -394,6 +416,7 @@ def discover_human_demos(
     include_run_ids: Sequence[str] = (),
     scenarios: Optional[Sequence[str]] = None,
     weapons: Optional[Sequence[str]] = None,
+    shard: str = "all",
     require_exists: bool = True,
 ) -> list[HumanDemoMeta]:
     """Discover human demos from `trial_log.jsonl` without touching or modifying any files."""
@@ -405,6 +428,15 @@ def discover_human_demos(
     verdict_set = {str(v).strip().lower() for v in verdicts} if verdicts is not None else None
     include_set = {str(r).strip() for r in include_run_ids}
     scenario_set = {str(s).strip().lower() for s in scenarios} if scenarios is not None else None
+    sh = str(shard or "all").strip().lower()
+    if sh in ("surface", "combat_surface", "shard_surface"):
+        shard_scenarios: Optional[frozenset[str]] = SURFACE_HUMAN_DEMO_SCENARIOS
+    elif sh in ("caves", "combat_caves", "shard_caves"):
+        shard_scenarios = CAVE_HUMAN_DEMO_SCENARIOS
+    elif sh in ("all", ""):
+        shard_scenarios = None
+    else:
+        raise ValueError(f"Unknown shard={shard!r}; expected 'all', 'surface', or 'caves'")
     weapon_set = {str(w).strip().lower() for w in weapons} if weapons is not None else None
 
     out: list[HumanDemoMeta] = []
@@ -425,6 +457,8 @@ def discover_human_demos(
             scenario = str(row.get("scenario") or "").strip()
             weapon = str(row.get("weapon") or "").strip()
             if scenario_set is not None and scenario.lower() not in scenario_set:
+                continue
+            if shard_scenarios is not None and scenario.lower() not in shard_scenarios:
                 continue
             if weapon_set is not None and weapon.lower() not in weapon_set:
                 continue
@@ -737,11 +771,15 @@ def project_human_frames(
         ):
             key_flag |= KEY_ATTACK_START
 
-        # Step weight = max multiplier across active key flags (default 1.0)
+        # Step weight = max multiplier across active key flags (default 1.0).
+        # `#534`/`#536`: Strictly cap `V_NONE` passive steps at `<= 1.0` (only active sidesteps/dodges,
+        # attack starts, and rare utility verbs get boosted!) so `V_NONE` never outweighs combat actions.
         w = 1.0
         for bit, mult in kw.items():
             if key_flag & bit:
                 w = max(w, float(mult))
+        if verb_act == V_NONE and not (key_flag & (KEY_SIDESTEP | KEY_DODGE)):
+            w = min(w, 1.0)
 
         # Track last active frame (living mobs, valid non-NONE verb, or active ground light/loot recovery)
         has_ground_light = any(
@@ -874,6 +912,7 @@ def load_human_demo_dataset(
     include_run_ids: Sequence[str] = (),
     scenarios: Optional[Sequence[str]] = None,
     weapons: Optional[Sequence[str]] = None,
+    shard: str = "all",
     tracker_factory: Callable[[], Any] = CombatFrameObsTracker,
     normalize_goal_mode: bool = True,
     trim_pre_combat_hammer: bool = True,
@@ -888,6 +927,7 @@ def load_human_demo_dataset(
         include_run_ids=include_run_ids,
         scenarios=scenarios,
         weapons=weapons,
+        shard=shard,
     )
     return [
         load_human_demo_episode(
