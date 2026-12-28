@@ -1,13 +1,13 @@
 """General DST RL Combat training, evaluation, Behavior Runner & loopback serving package (`combat_v2`).
 
-Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 12`, DST Build 768999).
-- 100% client-visible flat observation tensor (`OBS_DIM = 948` float32, 3,792 B/env):
-  - `self_state[68]` (`0..68`): vitals, kinematics, speed mult, abstract weapon/armor/craftability
-  - `goal_cond[16]` (`68..84`): goal mode, flee bearing, budgets, craft/loot flags
-  - `mob_tokens[16, 32]` (`84..596`): visible mobs sorted by priority/dist/guid
-  - `hazard_tokens[12, 16]` (`596..788`): active projectiles, fires, lights, webs, barriers
-  - `loot_tokens[8, 12]` (`788..884`): dropped gear, urgent meat/pigskin, wanted mob drops, supplies
-  - `rays_16[16, 4]` (`884..948`): 16-compass passability/web/light/road rays (`proj > 0` invariant)
+Frozen master contract: `combat_v2` (`SIM_SEMANTICS_REV = 13`, DST Build 768999).
+- 100% client-visible flat observation tensor (`OBS_DIM = 965` float32, 3,860 B/env):
+  - `self_state[69]` (`0..69`): vitals, kinematics, speed mult, abstract weapon/armor/craftability, `is_insulated`
+  - `goal_cond[16]` (`69..85`): goal mode, flee bearing, budgets, craft/loot flags
+  - `mob_tokens[16, 33]` (`85..613`): visible mobs sorted by priority/dist/guid + `secs_since_last_attack`
+  - `hazard_tokens[12, 16]` (`613..805`): active projectiles, fires, lights, webs, barriers
+  - `loot_tokens[8, 12]` (`805..901`): dropped gear, urgent meat/pigskin, wanted mob drops, supplies
+  - `rays_16[16, 4]` (`901..965`): 16-compass passability/web/light/road rays (`proj > 0` invariant)
 - Factored action space: `MOVE_ACTIONS = 17` (`0 = STOP`, `1..=16` compass) + `VERB_ACTIONS = 44`:
   - `0..=19` abstract utility verbs (`EQUIP_BEST_WEAPON`, `EQUIP_SPEED_ITEM`, `EQUIP_BEST_*_ARMOR`,
     `DETACH_HEAD`, light management, heals/panflute, `CRAFT_{TORCH,ARMOR,WEAPON}`)
@@ -33,11 +33,11 @@ TICKS_PER_STEP = 3
 FRAME_SECS = 1.0 / SIM_TICK_HZ
 STEP_SECS = TICKS_PER_STEP / SIM_TICK_HZ
 
-SELF_DIM = 68
+SELF_DIM = 69
 GOAL_DIM = 16
 MAX_MOBS = 16
-MOB_FEAT_DIM = 32
-MOB_BLOCK_DIM = MAX_MOBS * MOB_FEAT_DIM          # 512
+MOB_FEAT_DIM = 33
+MOB_BLOCK_DIM = MAX_MOBS * MOB_FEAT_DIM          # 528
 MAX_HAZARDS = 12
 HAZARD_FEAT_DIM = 16
 HAZARD_BLOCK_DIM = MAX_HAZARDS * HAZARD_FEAT_DIM  # 192
@@ -49,13 +49,13 @@ RAY_FEAT_DIM = 4
 RAY_BLOCK_DIM = NUM_RAYS * RAY_FEAT_DIM           # 64
 
 SELF_OFFSET = 0
-GOAL_OFFSET = SELF_OFFSET + SELF_DIM              # 68
-MOB_OFFSET = GOAL_OFFSET + GOAL_DIM               # 84
-HAZARD_OFFSET = MOB_OFFSET + MOB_BLOCK_DIM        # 596
-LOOT_OFFSET = HAZARD_OFFSET + HAZARD_BLOCK_DIM    # 788
-RAY_OFFSET = LOOT_OFFSET + LOOT_BLOCK_DIM         # 884
-OBS_DIM = RAY_OFFSET + RAY_BLOCK_DIM              # 948
-assert OBS_DIM == 948
+GOAL_OFFSET = SELF_OFFSET + SELF_DIM              # 69
+MOB_OFFSET = GOAL_OFFSET + GOAL_DIM               # 85
+HAZARD_OFFSET = MOB_OFFSET + MOB_BLOCK_DIM        # 613
+LOOT_OFFSET = HAZARD_OFFSET + HAZARD_BLOCK_DIM    # 805
+RAY_OFFSET = LOOT_OFFSET + LOOT_BLOCK_DIM         # 901
+OBS_DIM = RAY_OFFSET + RAY_BLOCK_DIM              # 965
+assert OBS_DIM == 965
 
 NUM_SPECIES = 42
 SPECIES_COUNT = NUM_SPECIES
@@ -67,7 +67,7 @@ NUM_LOOT_KINDS = 4
 LOOT_KIND_COUNT = NUM_LOOT_KINDS
 NUM_GOAL_MODES = 4
 GOAL_MODE_COUNT = NUM_GOAL_MODES
-SCENARIO_COUNT = 82
+SCENARIO_COUNT = 84
 
 MOVE_ACTIONS = 17
 UTILITY_VERBS = 20
@@ -115,9 +115,9 @@ def _fnv1a_64(data: bytes) -> int:
     return h
 
 
-# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 12`).
-EXPECTED_OBS_SCHEMA_HASH = 0x7630CE8F70C097CA
-EXPECTED_ENGINE_FINGERPRINT = 0x6763D811E259BBFE
+# Exact FNV-1a 64-bit schema & engine locks synced with `sim/dst-combat-sim/src/config.rs` (`combat_v2`, `SIM_SEMANTICS_REV = 13`).
+EXPECTED_OBS_SCHEMA_HASH = 0x7B26C13D14AFE2D8
+EXPECTED_ENGINE_FINGERPRINT = 0xCB8AF14CB2375562
 SCHEMA_HASH_SYNCED_WITH_RUST = True
 
 # Verified `.local/combat_arenas/` DSTCA001 v1 SHA-256 locks (docs/COMBAT_ONTOLOGY.md §5.2)

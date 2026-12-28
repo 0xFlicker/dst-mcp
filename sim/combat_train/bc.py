@@ -133,6 +133,8 @@ STAGE23_PRIORITY_IDS: tuple[int, ...] = (
     79,  # s2_lightninggoat_herd
     80,  # s2_tallbird_night
     81,  # s2_bishop_cardinal_z
+    82,  # s2_lightninggoat_charged_night_insulated
+    83,  # s2_lightninggoat_charged_uninsulated_evade
 )
 
 # All remaining Stage 2/3 scenarios (full 75-scenario coverage!)

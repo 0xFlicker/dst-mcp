@@ -1344,7 +1344,7 @@ STAGE_SCENARIO_RANGES: dict[int, tuple[int, int]] = {
     3: (0, SCENARIO_COUNT),
 }
 STAGE1_EXTRA_SCENARIO_IDS: tuple[int, ...] = (76, 77)
-STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81)
+STAGE2_EXTRA_SCENARIO_IDS: tuple[int, ...] = (68, 69, 70, 71, 72, 73, 74, 78, 79, 80, 81, 82, 83)
 STAGE3_EXTRA_SCENARIO_IDS: tuple[int, ...] = (75,)
 
 
@@ -1366,6 +1366,13 @@ class CurriculumScheduler:
     rtt_mean_ms: float = 210.0
     rtt_jitter_ms: float = 70.0
     scenario_weight_mults: Optional[dict[int, float]] = None
+    # Optional `rev 13` training-only Rust shaping hooks (strictly None/OFF by default for Val & Locked Test!)
+    glass_cannon_mode: Optional[bool] = None
+    glass_cannon_hit_penalty: Optional[float] = None
+    glass_cannon_zero_hit_bonus: Optional[float] = None
+    glass_cannon_max_hits: Optional[int] = None
+    swap_thrash_penalty: Optional[float] = None
+    craft_waste_penalty: Optional[float] = None
     ema_win: dict[int, float] = field(default_factory=dict)
     ema_clean: dict[int, float] = field(default_factory=dict)
     scenario_weights: dict[str, float] = field(default_factory=dict)
@@ -1509,6 +1516,12 @@ class CurriculumScheduler:
             ticks_per_step=int(self.ticks_per_step),
             max_steps=None,
             scenario_weights=self.scenario_weights or None,
+            glass_cannon_mode=self.glass_cannon_mode,
+            glass_cannon_hit_penalty=self.glass_cannon_hit_penalty,
+            glass_cannon_zero_hit_bonus=self.glass_cannon_zero_hit_bonus,
+            glass_cannon_max_hits=self.glass_cannon_max_hits,
+            swap_thrash_penalty=self.swap_thrash_penalty,
+            craft_waste_penalty=self.craft_waste_penalty,
         )
 
 
@@ -1566,9 +1579,24 @@ def train_ppo(
     out_dir: Path | str = Path(".local/combat_train"),
     init_ckpt: Optional[Path | str] = None,
     resume_ckpt: Optional[Path | str] = None,
+    allow_obs_expand: bool = False,
     model_override: Optional[Any] = None,
     unbury_verbs: bool = False,
     verb_bias_floor: Optional[float] = -6.0,
+    # Optional Auxiliary Human Demo BC/KL regularization (`r6`, gracefully disabled if unset/missing)
+    human_demos_dir: Optional[Path | str] = None,
+    human_bc_coef: float = 0.0,
+    human_bc_batch: int = 16,
+    human_bc_seq_len: int = 32,
+    human_bc_include_runs: tuple[str, ...] = ("human-beefalo_pair-axe-try2",),
+    human_bc_label_smoothing: float = 0.02,
+    # Optional `rev 13` Glass-Cannon & hygiene Rust shaping pass-through (strictly OFF by default!)
+    glass_cannon_mode: Optional[bool] = None,
+    glass_cannon_hit_penalty: Optional[float] = None,
+    glass_cannon_zero_hit_bonus: Optional[float] = None,
+    glass_cannon_max_hits: Optional[int] = None,
+    swap_thrash_penalty: Optional[float] = None,
+    craft_waste_penalty: Optional[float] = None,
     device_str: str = "auto",
     reward_cfg: Optional[CombatRewardConfig] = None,
     lib_path: Optional[Path | str] = None,
@@ -1612,6 +1640,12 @@ def train_ppo(
         rtt_mean_ms=eff_train_rtt,
         rtt_jitter_ms=eff_train_jit,
         scenario_weight_mults=dict(scenario_weight_mults) if scenario_weight_mults is not None else None,
+        glass_cannon_mode=glass_cannon_mode,
+        glass_cannon_hit_penalty=glass_cannon_hit_penalty,
+        glass_cannon_zero_hit_bonus=glass_cannon_zero_hit_bonus,
+        glass_cannon_max_hits=glass_cannon_max_hits,
+        swap_thrash_penalty=swap_thrash_penalty,
+        craft_waste_penalty=craft_waste_penalty,
     )
     ref_model: Optional[CombatActorCritic] = None
     start_update = 0
@@ -1681,19 +1715,39 @@ def train_ppo(
             for p in ref_model.parameters():
                 p.requires_grad_(False)
     elif init_ckpt is not None:
-        model, init_meta = load_checkpoint(
-            init_ckpt,
-            device=device,
-            allow_engine_fingerprint_mismatch=True,
-        )
-        loaded_fp = init_meta.get("loaded_engine_fingerprint")
+        raw_peek = torch.load(Path(init_ckpt), map_location="cpu", weights_only=True)
+        is_lua_student_ckpt = raw_peek.get("kind") == "combat_lua_student"
+        del raw_peek
+        if is_lua_student_ckpt:
+            from .lua_student import load_lua_student_checkpoint
+
+            model, init_meta = load_lua_student_checkpoint(
+                init_ckpt,
+                device=device,
+                allow_engine_fingerprint_mismatch=True,
+                allow_obs_expand=bool(allow_obs_expand),
+            )
+        else:
+            model, init_meta = load_checkpoint(
+                init_ckpt,
+                device=device,
+                allow_engine_fingerprint_mismatch=True,
+                allow_obs_expand=bool(allow_obs_expand),
+            )
+        loaded_fp = init_meta.get("loaded_engine_fingerprint") or init_meta.get("engine_fingerprint")
         from . import EXPECTED_ENGINE_FINGERPRINT
 
+        if init_meta.get("expanded_obs_dim") is not None:
+            print(
+                f"[PPO:{run_name}] Zero-column warm-start expanded obs_dim: "
+                f"{init_meta['expanded_obs_dim'][0]} -> {init_meta['expanded_obs_dim'][1]}",
+                flush=True,
+            )
         if loaded_fp is not None and int(loaded_fp) != int(EXPECTED_ENGINE_FINGERPRINT):
             print(
                 f"[PPO:{run_name}] Warm-starting weights across engine revision: "
                 f"0x{int(loaded_fp):016x} -> 0x{int(EXPECTED_ENGINE_FINGERPRINT):016x} "
-                f"(obs_schema_hash verified; saved checkpoints will stamp new fingerprint)",
+                f"(saved checkpoints will stamp new rev 13 fingerprint)",
                 flush=True,
             )
         if unbury_verbs:
@@ -1715,6 +1769,36 @@ def train_ppo(
     optimizer = make_adam_fast(model.parameters(), lr=lr, eps=1e-5, device=device)
     if resume_ckpt is not None and ts is not None and "optimizer" in ts:
         optimizer.load_state_dict(ts["optimizer"])
+
+    # Optional Auxiliary Human Demo BC/KL batcher (strictly disabled when unset or local demos absent)
+    human_batcher = None
+    if human_demos_dir is not None and str(human_demos_dir).strip() and float(human_bc_coef) > 0.0:
+        from .human_demos import HumanDemoBatcher, compute_human_bc_loss, load_human_demo_dataset
+
+        h_eps = load_human_demo_dataset(
+            Path(human_demos_dir),
+            verdicts=("keep",),
+            include_run_ids=human_bc_include_runs,
+        )
+        if h_eps:
+            human_batcher = HumanDemoBatcher(
+                h_eps,
+                seq_len=int(human_bc_seq_len),
+                batch_size=int(human_bc_batch),
+                device=device,
+                seed=int(seed) + 777,
+            )
+            print(
+                f"[PPO:{run_name}] Auxiliary Human BC enabled: {len(h_eps)} demos "
+                f"({human_batcher.total_steps:,} steps), coef={human_bc_coef}, "
+                f"batch={human_bc_batch}x{human_bc_seq_len}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[PPO:{run_name}] --human-demos-dir={human_demos_dir!r} has 0 demos; skipping auxiliary Human BC.",
+                flush=True,
+            )
 
     batch_steps = num_envs * rollout_len
     num_updates = max(1, (total_steps + batch_steps - 1) // batch_steps)
@@ -1970,6 +2054,10 @@ def train_ppo(
             ent_m_sum = torch.zeros((), dtype=torch.float32, device=device)
             ent_v_sum = torch.zeros((), dtype=torch.float32, device=device)
             kl_sum = torch.zeros((), dtype=torch.float32, device=device)
+            hbc_loss_sum = 0.0
+            hbc_m_acc_sum = 0.0
+            hbc_v_acc_sum = 0.0
+            hbc_steps = 0
             step_cnt = 0
             early_stop = False
 
@@ -2025,6 +2113,22 @@ def train_ppo(
                                 ).sum() / causal_denom
                                 kl_v = forward_kl_from_ref_logp(b_ref_v_logp[t0:t1, e_idx], v_log, vm_ch).mean()
                                 loss = loss + cur_kl * (kl_m + kl_v)
+
+                        if human_batcher is not None and float(human_bc_coef) > 0.0:
+                            from .human_demos import compute_human_bc_loss
+
+                            hbatch = human_batcher.sample()
+                            hbc_loss, hbc_m = compute_human_bc_loss(
+                                model,
+                                hbatch,
+                                label_smoothing=float(human_bc_label_smoothing),
+                                use_bf16=use_bf16,
+                            )
+                            loss = loss + float(human_bc_coef) * hbc_loss
+                            hbc_loss_sum += hbc_m["bc_loss"]
+                            hbc_m_acc_sum += hbc_m["bc_move_acc"]
+                            hbc_v_acc_sum += hbc_m["bc_verb_acc"]
+                            hbc_steps += 1
 
                         optimizer.zero_grad(set_to_none=True)
                         loss.backward()
@@ -2086,6 +2190,10 @@ def train_ppo(
                 "train_win_rate": round(ep_wins / max(1, ep_done_cnt), 4) if ep_done_cnt > 0 else None,
                 "train_avg_hits": round(ep_hits_sum / max(1, ep_done_cnt), 3) if ep_done_cnt > 0 else None,
             }
+            if hbc_steps > 0:
+                log_rec["human_bc_loss"] = round(hbc_loss_sum / hbc_steps, 5)
+                log_rec["human_bc_move_acc"] = round(hbc_m_acc_sum / hbc_steps, 4)
+                log_rec["human_bc_verb_acc"] = round(hbc_v_acc_sum / hbc_steps, 4)
 
             do_eval = (eval_every > 0) and (upd % eval_every == 0 or upd == num_updates or upd == stop_after_update)
             val_meta: dict[str, Any] = {}
@@ -2247,8 +2355,21 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=Path(".local/combat_train"))
     parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--resume", type=Path, default=None)
+    parser.add_argument("--allow-obs-expand", action="store_true")
     parser.add_argument("--unbury-verbs", action="store_true")
     parser.add_argument("--verb-bias-floor", type=float, default=-6.0)
+    parser.add_argument("--human-demos-dir", type=str, default=None)
+    parser.add_argument("--human-bc-coef", type=float, default=0.0)
+    parser.add_argument("--human-bc-batch", type=int, default=16)
+    parser.add_argument("--human-bc-seq-len", type=int, default=32)
+    parser.add_argument("--human-bc-include-runs", type=str, default="human-beefalo_pair-axe-try2")
+    parser.add_argument("--human-bc-label-smoothing", type=float, default=0.02)
+    parser.add_argument("--glass-cannon", action="store_true")
+    parser.add_argument("--glass-cannon-hit-penalty", type=float, default=None)
+    parser.add_argument("--glass-cannon-zero-hit-bonus", type=float, default=None)
+    parser.add_argument("--glass-cannon-max-hits", type=int, default=None)
+    parser.add_argument("--swap-thrash-penalty", type=float, default=None)
+    parser.add_argument("--craft-waste-penalty", type=float, default=None)
     parser.add_argument("--device", default="auto")
     args = parser.parse_args()
 
@@ -2258,6 +2379,7 @@ def main() -> None:
     if args.hit_taken_pen is not None:
         rcfg.hit_taken_pen = float(args.hit_taken_pen)
     rcfg.validate()
+    inc_runs = tuple(r.strip() for r in str(args.human_bc_include_runs or "").split(",") if r.strip())
 
     out = train_ppo(
         run_name=args.run_name,
@@ -2295,8 +2417,21 @@ def main() -> None:
         out_dir=args.out_dir,
         init_ckpt=args.init_ckpt,
         resume_ckpt=args.resume,
+        allow_obs_expand=args.allow_obs_expand,
         unbury_verbs=args.unbury_verbs,
         verb_bias_floor=args.verb_bias_floor,
+        human_demos_dir=args.human_demos_dir,
+        human_bc_coef=args.human_bc_coef,
+        human_bc_batch=args.human_bc_batch,
+        human_bc_seq_len=args.human_bc_seq_len,
+        human_bc_include_runs=inc_runs,
+        human_bc_label_smoothing=args.human_bc_label_smoothing,
+        glass_cannon_mode=True if args.glass_cannon else None,
+        glass_cannon_hit_penalty=args.glass_cannon_hit_penalty,
+        glass_cannon_zero_hit_bonus=args.glass_cannon_zero_hit_bonus,
+        glass_cannon_max_hits=args.glass_cannon_max_hits,
+        swap_thrash_penalty=args.swap_thrash_penalty,
+        craft_waste_penalty=args.craft_waste_penalty,
         device_str=args.device,
         reward_cfg=rcfg,
     )

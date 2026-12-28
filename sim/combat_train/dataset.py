@@ -149,6 +149,7 @@ WEAPON_STATS: dict[str, tuple[float, int, float, bool, float, int, float]] = {
     "torch":                 (17.0, 999, 1.00, True,   0.0, HANDS_ROLE_LIGHT,      2.0),
     "lantern":               (10.0, 999, 1.00, False,  0.0, HANDS_ROLE_LIGHT,      2.0),
     "cane":                  (17.0, 999, 1.25, False,  0.0, HANDS_ROLE_SPEED_TOOL, 2.0),
+    "orangestaff":           (17.0, 999, 1.25, False,  0.0, HANDS_ROLE_SPEED_TOOL, 2.0),
     "spear":                 (34.0, 150, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
     "hambat":                (59.5, 999, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
     "tentaclespike":         (51.0, 100, 1.00, False,  0.0, HANDS_ROLE_MELEE,      2.0),
@@ -173,6 +174,12 @@ BODY_ARMOR_STATS: dict[str, tuple[float, float, float]] = {
     "armorsnurtleshell": (0.60,  735.0, 1.00),
     "armorruins":        (0.90, 1260.0, 1.00),
 }
+
+# `rev 13`: Electric-insulating gear (`inventory:IsInsulated()`), Magiluminescence (`yellowamulet`)
+INSULATED_HEAD_PREFABS: frozenset[str] = frozenset({"eyebrellahat"})
+INSULATED_BODY_PREFABS: frozenset[str] = frozenset({"raincoat"})
+YELLOWAMULET_SPEED_MULT = 1.20
+YELLOWAMULET_LIGHT_RADIUS = 2.0
 
 # HP heal foods: `blue_cap_cooked` (-3 HP) is STRICTLY EXCLUDED!
 QUICK_HEAL_PREFABS: frozenset[str] = frozenset(
@@ -1001,6 +1008,8 @@ class CombatFrameObsTracker:
         # Per-entity monotonic tracking keyed by GUID string
         self.mob_pos_prev: dict[str, tuple[float, float]] = {}
         self.mob_anim_state: dict[str, tuple[int, float]] = {}
+        self.mob_last_attack_secs: dict[str, float] = {}
+        self.mob_prev_in_attack: dict[str, bool] = {}
         self.prev_icehounds: dict[str, tuple[float, float]] = {}
         self.haz_pos_prev: dict[str, tuple[float, float]] = {}
         self.haz_first_seen: dict[str, float] = {}
@@ -1140,9 +1149,35 @@ class CombatFrameObsTracker:
         wearing_backpack = bool(
             p.get("wearing_backpack", False) or (body in BACKPACK_PREFABS)
         )
-        if slurper_on_head:
+        head_insulated = bool(
+            (not slurper_on_head)
+            and (
+                bool(p.get("head_insulated", False))
+                or (head in INSULATED_HEAD_PREFABS)
+            )
+        )
+        body_insulated = bool(
+            (not wearing_backpack)
+            and (
+                bool(p.get("body_insulated", False))
+                or (body in INSULATED_BODY_PREFABS)
+            )
+        )
+        wearing_yellowamulet = bool(
+            (not wearing_backpack)
+            and (not body_insulated)
+            and (
+                bool(p.get("wearing_yellowamulet", False))
+                or (body == "yellowamulet")
+            )
+        )
+        if p.get("is_insulated") is not None:
+            is_insulated = bool(p["is_insulated"])
+        else:
+            is_insulated = bool(head_insulated or body_insulated)
+        if slurper_on_head or head_insulated:
             head_pct = 0.0
-        if wearing_backpack:
+        if wearing_backpack or wearing_yellowamulet or body_insulated:
             body_pct = 0.0
 
         # Abstract equipped weapon attributes (honor precomputed 0.21.0 floats or compute from Build 768999 table)
@@ -1162,7 +1197,7 @@ class CombatFrameObsTracker:
         )
         b_abs_def, _, b_spd_def = body_armor_stats(body)
         body_abs = float(_get_inv("body_absorb")) if _get_inv("body_absorb") is not None else (
-            0.0 if (wearing_backpack or body_pct <= 0.0) else b_abs_def
+            0.0 if (wearing_backpack or wearing_yellowamulet or body_insulated or body_pct <= 0.0) else b_abs_def
         )
         head_dur_pct = 0.0 if head_abs <= 0.0 else max(0.0, min(1.0, head_pct))
         body_dur_pct = 0.0 if body_abs <= 0.0 else max(0.0, min(1.0, body_pct))
@@ -1233,7 +1268,7 @@ class CombatFrameObsTracker:
         else:
             backup_melee_cnt = len(stowed_melee)
 
-        if bool(_get_inv("has_cane", False)) and hands != "cane":
+        if (bool(_get_inv("has_cane", False)) or bool(_get_inv("has_orangestaff", False))) and hands not in ("cane", "orangestaff"):
             inv_best_speed_mult = max(inv_best_speed_mult, 1.25)
         if _get_inv("speed_item_bonus") is not None:
             raw_spd_bon = max(0.0, float(_get_inv("speed_item_bonus")))
@@ -1295,7 +1330,12 @@ class CombatFrameObsTracker:
         elif p.get("run_speed") is not None:
             move_speed_mult = float(p["run_speed"]) / WILSON_BASE_RUN_SPEED
         else:
-            mult = w_spd * (1.0 if wearing_backpack else b_spd_def)
+            body_spd = (
+                YELLOWAMULET_SPEED_MULT
+                if wearing_yellowamulet
+                else (1.0 if (wearing_backpack or body_insulated) else b_spd_def)
+            )
+            mult = w_spd * body_spd
             if on_web:
                 mult *= 0.60
             elif on_road:
@@ -1531,6 +1571,25 @@ class CombatFrameObsTracker:
             if m.get("state_elapsed") is not None:
                 state_elapsed = max(0.0, float(m["state_elapsed"]))
 
+            # `rev 13`: Strictly client-observable elapsed seconds since rising edge of mob attack
+            # (`mobs.rs:634-643`: init 12.0, rising edge -> 0.0, monotonic +dt clamped 12.0).
+            in_obs_attack = bool(is_attack_tag or u_anim in (ANIM_WINDUP, ANIM_ATTACK_ACTIVE))
+            if m.get("obs_secs_since_last_attack") is not None:
+                secs_since_last_atk = max(0.0, min(12.0, float(m["obs_secs_since_last_attack"])))
+            elif m.get("secs_since_last_attack") is not None:
+                secs_since_last_atk = max(0.0, min(12.0, float(m["secs_since_last_attack"])))
+            else:
+                if guid not in self.mob_last_attack_secs:
+                    secs_since_last_atk = 0.0 if in_obs_attack else 12.0
+                else:
+                    prev_in_atk = self.mob_prev_in_attack.get(guid, False)
+                    if in_obs_attack and not prev_in_atk:
+                        secs_since_last_atk = 0.0
+                    else:
+                        secs_since_last_atk = min(12.0, self.mob_last_attack_secs[guid] + dt)
+            self.mob_last_attack_secs[guid] = secs_since_last_atk
+            self.mob_prev_in_attack[guid] = in_obs_attack
+
             is_scary = bool(m.get("scarytoprey")) or ("scarytoprey" in tags)
             is_shell = bool(m.get("shell")) or ("shell" in tags)
             is_variant = bool(
@@ -1577,6 +1636,7 @@ class CombatFrameObsTracker:
                     "is_sleeping": is_sleeping,
                     "is_variant_special": is_variant,
                     "in_melee_range": in_melee,
+                    "secs_since_last_attack": secs_since_last_atk,
                 }
             )
 
@@ -1589,6 +1649,8 @@ class CombatFrameObsTracker:
             if k not in seen_mob_guids:
                 self.mob_pos_prev.pop(k, None)
                 self.mob_anim_state.pop(k, None)
+                self.mob_last_attack_secs.pop(k, None)
+                self.mob_prev_in_attack.pop(k, None)
 
         mob_records.sort(
             key=lambda r: (
@@ -2070,8 +2132,9 @@ class CombatFrameObsTracker:
         obs[SELF_OFFSET + 65] = 1.0 if can_craft_weapon else 0.0
         obs[SELF_OFFSET + 66] = max(0.0, min(1.0, inv_free_slots / 15.0))
         obs[SELF_OFFSET + 67] = max(0.0, min(2.0, best_craft_weapon_dmg / 60.0))
+        obs[SELF_OFFSET + 68] = 1.0 if is_insulated else 0.0
 
-        # Block 2: goal_cond[16] (offsets 68..84)
+        # Block 2: goal_cond[16] (offsets 69..85)
         obs[GOAL_OFFSET + mode_id] = 1.0
         obs[GOAL_OFFSET + 4] = flee_dx
         obs[GOAL_OFFSET + 5] = flee_dz
@@ -2116,6 +2179,7 @@ class CombatFrameObsTracker:
             obs[b + 29] = 1.0 if m["is_sleeping"] else 0.0
             obs[b + 30] = 1.0 if m["is_variant_special"] else 0.0
             obs[b + 31] = 1.0 if m["in_melee_range"] else 0.0
+            obs[b + 32] = max(0.0, min(2.0, m["secs_since_last_attack"] / 6.0))
 
         # Block 4: hazard_tokens[12, 16] (offsets 596..788)
         hazard_kinds: list[int] = [-1] * MAX_HAZARDS
@@ -2177,6 +2241,8 @@ class CombatFrameObsTracker:
             if not holding_lit:
                 if slurper_on_head:
                     ray_lights.append((px, pz, 3.0))
+                if wearing_yellowamulet:
+                    ray_lights.append((px, pz, YELLOWAMULET_LIGHT_RADIUS))
                 if self.glow_rem > 0.0:
                     glow_r = GLOWBERRY_MAX_RADIUS * max(0.0, min(1.0, self.glow_rem / GLOWBERRY_DURATION_SECS))
                     if glow_r > 0.0:
@@ -2218,6 +2284,7 @@ class CombatFrameObsTracker:
             if (
                 can_inst
                 and (not slurper_on_head)
+                and (not (head_insulated and body_dur_pct > 0.0))
                 and spare_head_cnt > 0
                 and (
                     head_dur_pct <= 0.0
@@ -2234,6 +2301,7 @@ class CombatFrameObsTracker:
                 can_inst
                 and spare_body_cnt > 0
                 and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+                and (not ((wearing_yellowamulet or body_insulated) and head_dur_pct > 0.0))
                 and (
                     body_dur_pct <= 0.0
                     or best_spare_body_abs > body_abs + 0.01
@@ -2285,8 +2353,10 @@ class CombatFrameObsTracker:
             # 17..19: Abstract field crafting
             if can_item and allow_craft and can_craft_torch:
                 vmask[V_CRAFT_TORCH] = 1
-            can_body_craft_now = can_craft_body_armor and (
-                (not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack)
+            can_body_craft_now = (
+                can_craft_body_armor
+                and ((not preserve_backpack) or head_dur_pct <= 0.0 or (not wearing_backpack))
+                and (not ((wearing_yellowamulet or body_insulated) and head_dur_pct > 0.0))
             )
             if can_item and allow_craft and (can_craft_head_armor or can_body_craft_now):
                 vmask[V_CRAFT_ARMOR] = 1

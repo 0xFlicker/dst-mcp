@@ -69,6 +69,7 @@ from .model import (
     _move_tensors_to_cpu,
     compute_move_causal_mask,
     configure_torch_fast,
+    expand_obs_input_state_dict,
     fast_masked_eval,
     fast_masked_sample,
     forward_kl_masked,
@@ -761,6 +762,7 @@ def _validate_lua_student_ckpt(
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
     allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
+    allow_obs_expand: bool = False,
 ) -> None:
     if ckpt.get("kind") != "combat_lua_student":
         raise RuntimeError(f"Checkpoint {path} is not a combat_lua_student checkpoint (kind={ckpt.get('kind')!r})")
@@ -769,22 +771,26 @@ def _validate_lua_student_ckpt(
             f"Checkpoint {path} schema version mismatch: "
             f"{ckpt.get('obs_schema_version')!r} != {OBS_SCHEMA_VERSION!r}"
         )
+    ckpt_obs_dim = ckpt.get("obs_dim")
+    obs_dim_ok = ckpt_obs_dim == OBS_DIM or (allow_obs_expand and ckpt_obs_dim == 948 and OBS_DIM == 965)
     if (
-        ckpt.get("obs_dim") != OBS_DIM
+        (not obs_dim_ok)
         or ckpt.get("move_actions") != MOVE_ACTIONS
         or ckpt.get("verb_actions") != VERB_ACTIONS
     ):
         raise RuntimeError(f"Checkpoint {path} obs/action dims mismatch")
-    if (not allow_obs_schema_mismatch) and ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
-        raise RuntimeError(
-            f"Checkpoint {path} obs_schema_hash mismatch: "
-            f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
-        )
-    if (not allow_engine_fingerprint_mismatch) and ckpt.get("engine_fingerprint") != int(expected_engine_fingerprint):
-        raise RuntimeError(
-            f"Checkpoint {path} engine_fingerprint mismatch: "
-            f"{ckpt.get('engine_fingerprint')} != 0x{int(expected_engine_fingerprint):016x}"
-        )
+    if (not allow_obs_schema_mismatch) and (not (allow_obs_expand and ckpt_obs_dim != OBS_DIM)):
+        if ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
+            raise RuntimeError(
+                f"Checkpoint {path} obs_schema_hash mismatch: "
+                f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
+            )
+    if (not allow_engine_fingerprint_mismatch) and (not (allow_obs_expand and ckpt_obs_dim != OBS_DIM)):
+        if ckpt.get("engine_fingerprint") != int(expected_engine_fingerprint):
+            raise RuntimeError(
+                f"Checkpoint {path} engine_fingerprint mismatch: "
+                f"{ckpt.get('engine_fingerprint')} != 0x{int(expected_engine_fingerprint):016x}"
+            )
 
 
 def load_lua_student_checkpoint(
@@ -796,6 +802,7 @@ def load_lua_student_checkpoint(
     allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
     allow_species_resize: bool = False,
+    allow_obs_expand: bool = False,
     target_num_species: Optional[int] = None,
     species_prior_ids: Sequence[int] = DEFAULT_SPECIES_PRIOR_IDS,
 ) -> tuple[CombatLuaStudent, dict[str, Any]]:
@@ -807,8 +814,19 @@ def load_lua_student_checkpoint(
         expected_engine_fingerprint=expected_engine_fingerprint,
         allow_obs_schema_mismatch=allow_obs_schema_mismatch,
         allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
+        allow_obs_expand=allow_obs_expand,
     )
     sd = dict(ckpt["state_dict"])
+    ckpt_obs_dim = int(ckpt.get("obs_dim", OBS_DIM))
+    expanded_obs_info: Optional[tuple[int, int]] = None
+    if ckpt_obs_dim != OBS_DIM:
+        sd, expanded_obs_info = expand_obs_input_state_dict(
+            sd,
+            ego_weight_key="ego_lin.weight",
+            mob_weight_key="mob_lin.weight",
+            old_obs_dim=ckpt_obs_dim,
+            new_obs_dim=OBS_DIM,
+        )
     ckpt_num_species = int(ckpt.get("num_species", sd["species_emb.weight"].shape[0]))
     eff_num_species = int(NUM_SPECIES if target_num_species is None else target_num_species)
     resized_info: Optional[tuple[int, int]] = None
@@ -824,6 +842,7 @@ def load_lua_student_checkpoint(
         resized_info = (old_v, new_v)
     cfg = dict(ckpt["student_config"])
     cfg.pop("num_species", None)
+    cfg["obs_dim"] = OBS_DIM
     student = CombatLuaStudent(**cfg, num_species=eff_num_species)
     student.load_state_dict(sd)
     student.set_fake_int8(bool(ckpt.get("fake_int8", False)))
@@ -831,8 +850,11 @@ def load_lua_student_checkpoint(
     meta["obs_schema_hash"] = int(ckpt["obs_schema_hash"])
     meta["engine_fingerprint"] = int(ckpt["engine_fingerprint"])
     meta["loaded_num_species"] = ckpt_num_species
+    meta["loaded_obs_dim"] = ckpt_obs_dim
     if resized_info is not None:
         meta["resized_species_emb"] = resized_info
+    if expanded_obs_info is not None:
+        meta["expanded_obs_dim"] = expanded_obs_info
     return student.to(device), meta
 
 
@@ -901,6 +923,20 @@ class DistillConfig:
     rtt_jitter_ms: Optional[float] = None
     rtt_min_ms: Optional[float] = None
     rtt_max_ms: Optional[float] = None
+    # Optional Auxiliary Human Demo BC/KL regularization (`r6`, gracefully disabled if unset/missing)
+    human_demos_dir: Optional[str] = None
+    human_bc_coef: float = 0.0
+    human_bc_batch: int = 16
+    human_bc_seq_len: int = 32
+    human_bc_include_runs: tuple[str, ...] = ("human-beefalo_pair-axe-try2",)
+    human_bc_label_smoothing: float = 0.02
+    # Optional `rev 13` Glass-Cannon & hygiene shaping pass-through (strictly OFF by default!)
+    glass_cannon_mode: Optional[bool] = None
+    glass_cannon_hit_penalty: Optional[float] = None
+    glass_cannon_zero_hit_bonus: Optional[float] = None
+    glass_cannon_max_hits: Optional[int] = None
+    swap_thrash_penalty: Optional[float] = None
+    craft_waste_penalty: Optional[float] = None
 
     def resolved_sim_config(self) -> CombatSimConfig:
         if self.policy_hz == 15:
@@ -925,6 +961,12 @@ class DistillConfig:
             "rtt_jitter_ms": rtt_jit,
             "rtt_min_ms": rtt_min,
             "rtt_max_ms": rtt_max,
+            "glass_cannon_mode": self.glass_cannon_mode,
+            "glass_cannon_hit_penalty": self.glass_cannon_hit_penalty,
+            "glass_cannon_zero_hit_bonus": self.glass_cannon_zero_hit_bonus,
+            "glass_cannon_max_hits": self.glass_cannon_max_hits,
+            "swap_thrash_penalty": self.swap_thrash_penalty,
+            "craft_waste_penalty": self.craft_waste_penalty,
         }
         # Wire `ticks_per_step` automatically once `CombatSimConfig` exposes it (post-rev 11).
         if any(f.name == "ticks_per_step" for f in dataclasses.fields(CombatSimConfig)):
@@ -947,8 +989,11 @@ def distill_step_on_batch(
     temperature: float = 1.0,
     value_coef: float = 0.25,
     grad_clip: float = 1.0,
+    human_batch: Optional[Any] = None,
+    human_bc_coef: float = 0.0,
+    human_bc_label_smoothing: float = 0.02,
 ) -> tuple[dict[str, float], torch.Tensor]:
-    """Run one masked Forward-KL + value distillation gradient step on `[T, B, 948]` sequences."""
+    """Run one masked Forward-KL + value (+ optional human demo BC) distillation step on `[T, B, OBS_DIM]`."""
     temp = max(float(temperature), 1e-3)
     s_m, s_v, s_val, next_h = student.forward_sequence(obs_seq, prev_dones_seq, student_init_h)
 
@@ -961,6 +1006,18 @@ def distill_step_on_batch(
     kl_v = forward_kl_masked(teacher_verb_logits / temp, s_v / temp, verb_mask_seq).mean()
     val_loss = F.mse_loss(s_val, teacher_values.detach())
     loss = (kl_m + kl_v) * (temp * temp) + float(value_coef) * val_loss
+
+    hbc_metrics: dict[str, float] = {}
+    if human_batch is not None and float(human_bc_coef) > 0.0:
+        from .human_demos import compute_human_bc_loss
+
+        hbc_loss, hbc_metrics = compute_human_bc_loss(
+            student,
+            human_batch,
+            label_smoothing=float(human_bc_label_smoothing),
+            use_bf16=False,
+        )
+        loss = loss + float(human_bc_coef) * hbc_loss
 
     optimizer.zero_grad(set_to_none=True)
     loss.backward()
@@ -983,6 +1040,10 @@ def distill_step_on_batch(
         "verb_agree": float(v_acc.item()),
         "grad_norm": grad_norm,
     }
+    if hbc_metrics:
+        metrics["human_bc_loss"] = hbc_metrics["bc_loss"]
+        metrics["human_bc_move_acc"] = hbc_metrics["bc_move_acc"]
+        metrics["human_bc_verb_acc"] = hbc_metrics["bc_verb_acc"]
     return metrics, next_h.detach()
 
 
@@ -994,7 +1055,7 @@ def distill_lua_student(
     out_ckpt: Optional[Path | str] = None,
     device: torch.device | str = "auto",
 ) -> dict[str, Any]:
-    """Online DAgger + Forward-KL + int8 QAT distillation from frozen `teacher` into `student`."""
+    """Online DAgger + Forward-KL + int8 QAT (+ optional auxiliary human BC) distillation."""
     dev = (
         torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if str(device) == "auto"
@@ -1006,6 +1067,24 @@ def distill_lua_student(
         p.requires_grad_(False)
     student = student.to(dev).train()
     optimizer = make_adam_fast(student.parameters(), lr=cfg.lr, device=dev)
+
+    human_batcher = None
+    if cfg.human_demos_dir and float(cfg.human_bc_coef) > 0.0:
+        from .human_demos import HumanDemoBatcher, load_human_demo_dataset
+
+        eps = load_human_demo_dataset(
+            Path(cfg.human_demos_dir),
+            verdicts=("keep",),
+            include_run_ids=cfg.human_bc_include_runs,
+        )
+        if eps:
+            human_batcher = HumanDemoBatcher(
+                eps,
+                seq_len=int(cfg.human_bc_seq_len),
+                batch_size=int(cfg.human_bc_batch),
+                device=dev,
+                seed=int(cfg.seed) + 777,
+            )
 
     sim_cfg = cfg.resolved_sim_config()
     env = CombatVecEnv(
@@ -1080,6 +1159,7 @@ def distill_lua_student(
                     obs_np, mm_np, vm_np, _, dones_np, _ = env.step(act_m, act_v, collect_infos=False)
                     prev_dones_np = dones_np.astype(np.float32)
 
+            hbatch = human_batcher.sample() if human_batcher is not None else None
             metrics, _ = distill_step_on_batch(
                 student,
                 optimizer,
@@ -1094,6 +1174,9 @@ def distill_lua_student(
                 temperature=cfg.temperature,
                 value_coef=cfg.value_coef,
                 grad_clip=cfg.grad_clip,
+                human_batch=hbatch,
+                human_bc_coef=float(cfg.human_bc_coef),
+                human_bc_label_smoothing=float(cfg.human_bc_label_smoothing),
             )
             metrics["iter"] = float(it)
             metrics["qat"] = 1.0 if qat_on else 0.0
@@ -1110,6 +1193,7 @@ def distill_lua_student(
         "rtt_range_ms": [sim_cfg.rtt_min_ms, sim_cfg.rtt_max_ms],
         "actor_params": student.actor_param_count(),
         "fake_int8": student.is_fake_int8(),
+        "human_bc_enabled": human_batcher is not None,
         "iters": len(history),
         "final_metrics": history[-1] if history else {},
     }
@@ -1123,6 +1207,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         description="Distill a combat_v2 CombatActorCritic teacher into a pure-Lua int8 RK CombatLuaStudent."
     )
     parser.add_argument("--teacher", type=Path, required=True, help="Path to trained CombatActorCritic .pt checkpoint")
+    parser.add_argument("--init-student", type=Path, default=None, help="Optional warm-start student .pt checkpoint")
+    parser.add_argument("--allow-obs-expand", action="store_true", help="Allow safe 948->965 zero-column warm-start expansion")
     parser.add_argument("--out", type=Path, required=True, help="Output student .pt checkpoint path")
     parser.add_argument("--arch", choices=("deepsets_gru", "cross_attn_lr_gru", "self_attn_gru"), default="self_attn_gru")
     parser.add_argument("--d-model", type=int, default=64)
@@ -1137,20 +1223,45 @@ def main(argv: Optional[list[str]] = None) -> None:
     parser.add_argument("--iters", type=int, default=200)
     parser.add_argument("--qat-warmup", type=int, default=40)
     parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--human-demos-dir", type=str, default=None)
+    parser.add_argument("--human-bc-coef", type=float, default=0.0)
+    parser.add_argument("--human-bc-batch", type=int, default=16)
+    parser.add_argument("--human-bc-seq-len", type=int, default=32)
+    parser.add_argument("--human-bc-include-runs", type=str, default="human-beefalo_pair-axe-try2")
+    parser.add_argument("--glass-cannon", action="store_true")
+    parser.add_argument("--glass-cannon-hit-penalty", type=float, default=None)
+    parser.add_argument("--glass-cannon-zero-hit-bonus", type=float, default=None)
+    parser.add_argument("--glass-cannon-max-hits", type=int, default=None)
+    parser.add_argument("--swap-thrash-penalty", type=float, default=None)
+    parser.add_argument("--craft-waste-penalty", type=float, default=None)
     parser.add_argument("--device", type=str, default="auto")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)
 
-    teacher, _ = load_checkpoint(args.teacher, device="cpu")
-    student = CombatLuaStudent(
-        arch_variant=args.arch,
-        d_model=args.d_model,
-        hidden_dim=args.hidden_dim,
-        gru_rank=args.gru_rank,
-        ffn_mult=args.ffn_mult,
+    teacher, _ = load_checkpoint(
+        args.teacher,
+        device="cpu",
+        allow_engine_fingerprint_mismatch=bool(args.allow_obs_expand),
+        allow_obs_expand=bool(args.allow_obs_expand),
     )
+    if args.init_student is not None:
+        student, _ = load_lua_student_checkpoint(
+            args.init_student,
+            device="cpu",
+            allow_engine_fingerprint_mismatch=bool(args.allow_obs_expand),
+            allow_obs_expand=bool(args.allow_obs_expand),
+        )
+    else:
+        student = CombatLuaStudent(
+            arch_variant=args.arch,
+            d_model=args.d_model,
+            hidden_dim=args.hidden_dim,
+            gru_rank=args.gru_rank,
+            ffn_mult=args.ffn_mult,
+        )
+    inc_runs = tuple(r.strip() for r in str(args.human_bc_include_runs or "").split(",") if r.strip())
     cfg = DistillConfig(
-        arch_variant=args.arch,
+        arch_variant=student.arch_variant,
         policy_hz=args.hz,
         stage=args.stage,
         num_envs=args.envs,
@@ -1160,6 +1271,17 @@ def main(argv: Optional[list[str]] = None) -> None:
         qat_warmup_iters=args.qat_warmup,
         lr=args.lr,
         seed=args.seed,
+        human_demos_dir=args.human_demos_dir,
+        human_bc_coef=args.human_bc_coef,
+        human_bc_batch=args.human_bc_batch,
+        human_bc_seq_len=args.human_bc_seq_len,
+        human_bc_include_runs=inc_runs,
+        glass_cannon_mode=True if args.glass_cannon else None,
+        glass_cannon_hit_penalty=args.glass_cannon_hit_penalty,
+        glass_cannon_zero_hit_bonus=args.glass_cannon_zero_hit_bonus,
+        glass_cannon_max_hits=args.glass_cannon_max_hits,
+        swap_thrash_penalty=args.swap_thrash_penalty,
+        craft_waste_penalty=args.craft_waste_penalty,
     )
     summary = distill_lua_student(teacher, student, cfg, out_ckpt=args.out, device=args.device)
     print(f"Distillation complete: {summary}")

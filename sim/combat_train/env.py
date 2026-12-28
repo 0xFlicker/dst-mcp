@@ -180,6 +180,13 @@ class CombatSimConfig:
     goal_mode_override: Optional[int] = None
     scenario_weights: Optional[dict[str, float]] = None
     record_replay: Optional[bool] = None
+    # `rev 13` optional Glass-Cannon & hygiene shaping hooks (strictly None/OFF by default for Val & Locked Test!)
+    glass_cannon_mode: Optional[bool] = None
+    glass_cannon_hit_penalty: Optional[float] = None
+    glass_cannon_zero_hit_bonus: Optional[float] = None
+    glass_cannon_max_hits: Optional[int] = None
+    swap_thrash_penalty: Optional[float] = None
+    craft_waste_penalty: Optional[float] = None
 
     def to_json_bytes(self) -> bytes:
         tps = _validate_int_range("ticks_per_step", self.ticks_per_step, 1, 6)

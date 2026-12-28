@@ -57,17 +57,17 @@ from .model import (
 # Scenario IDs excluded from combat training & eval (`24 = s1_monkey_normal`)
 EXCLUDED_SCENARIO_IDS: frozenset[int] = frozenset({24})
 
-# Exact canonical scenario IDs per evaluation tier (`combat_v2`, `rev 12`: 81 active scenarios across 0..81)
+# Exact canonical scenario IDs per evaluation tier (`combat_v2`, `rev 13`: 83 active scenarios across 0..83)
 TIER_SCENARIO_IDS: dict[str, tuple[int, ...]] = {
     "singles": tuple(i for i in range(0, 40) if i not in EXCLUDED_SCENARIO_IDS) + (76, 77),
     "groups": (
         40, 41, 42, 45, 46, 47, 48, 49, 50, 51, 53, 54, 55, 56, 57, 58,
-        68, 69, 70, 71, 72, 73, 74, 78, 80, 81,
+        68, 69, 70, 71, 72, 73, 74, 78, 80, 81, 82,
     ),
     "herds": (43, 44, 52, 79),
     "waves": (60, 61, 62, 63, 64, 75),
     "ruins": (42, 50, 53, 54, 55, 65, 66, 74),
-    "escape": (59, 67),
+    "escape": (59, 67, 83),
 }
 
 # Explicit mapping for extra single-species scenarios beyond `0..39` -> `species_id`

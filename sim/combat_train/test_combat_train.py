@@ -1656,7 +1656,7 @@ class TestPPOEvalAndBehaviorRunner(unittest.TestCase):
         )
         self.assertTrue(changed)
         self.assertEqual(st, 2)
-        self.assertEqual(len(sched.scenario_weights), 72)  # 0..59 + 68..74 + 76..81 excl 24
+        self.assertEqual(len(sched.scenario_weights), 74)  # 0..59 + 68..74 + 76..83 excl 24
 
         changed2, st2 = sched.update_from_val_report(
             {
@@ -2423,6 +2423,241 @@ class TestEnvAndArenaContract(unittest.TestCase):
                 out_dir=td,
                 device_str="cuda" if torch.cuda.is_available() else "cpu",
                 stop_after_update=2,
+            )
+            self.assertTrue(ckpt.is_file())
+
+    def test_rev13_insulation_attack_timer_yellowamulet_and_orangestaff(self) -> None:
+        from sim.combat_train import (
+            V_CRAFT_ARMOR,
+            V_EQUIP_BEST_BODY_ARMOR,
+            V_EQUIP_BEST_HEAD_ARMOR,
+            V_EQUIP_SPEED_ITEM,
+        )
+
+        # 1. `self_state[68] = is_insulated` + `eyebrellahat` head-armor protection while body armor intact
+        tr = CombatFrameObsTracker()
+        base_f = {
+            "sim_t": 1.0,
+            "world": {"phase": "night", "shard": "surface"},
+            "goal": {"mode": "clear_hostiles", "allow_incombat_craft": True},
+            "p": {
+                "x": 0.0,
+                "z": 0.0,
+                "hp": 150.0,
+                "hun": 150.0,
+                "san": 200.0,
+                "hands": "hambat",
+                "head": "eyebrellahat",
+                "head_pct": 1.0,
+                "body": "armorwood",
+                "body_pct": 1.0,
+                "inv": {
+                    "spare_head_cnt": 1,
+                    "best_spare_head_abs": 0.8,
+                    "best_spare_head_pct": 1.0,
+                    "has_orangestaff": True,
+                },
+            },
+            "mobs": [
+                {
+                    "id": "m1",
+                    "prefab": "tallbird",
+                    "x": 4.0,
+                    "z": 0.0,
+                    "anim": "idle",
+                    "atk": False,
+                    "hostile": True,
+                    "targeting_player": True,
+                }
+            ],
+        }
+        r0 = tr.extract_frame(base_f)
+        self.assertEqual(float(r0.obs[SELF_OFFSET + 68]), 1.0)
+        self.assertEqual(float(r0.obs[SELF_OFFSET + 42]), 0.0)  # eyebrellahat has 0 head absorb
+        self.assertEqual(float(r0.obs[SELF_OFFSET + 43]), 0.0)  # eyebrellahat has 0 head armor pct
+        self.assertEqual(int(r0.verb_mask[V_EQUIP_BEST_HEAD_ARMOR]), 0)  # protected while body armor > 0!
+        self.assertEqual(int(r0.verb_mask[V_EQUIP_SPEED_ITEM]), 1)  # orangestaff recognized as speed item!
+        # Mob unseen attacking -> secs_since_last_attack initialized to 12.0 => 2.0
+        self.assertAlmostEqual(float(r0.obs[MOB_OFFSET + 32]), 2.0, places=5)
+
+        # 2. Rising edge of attack resets `secs_since_last_attack` -> 0.0; contiguous WINDUP->ATK->RECOVERY(atk_tag) does NOT double-reset!
+        f1 = json.loads(json.dumps(base_f))
+        f1["sim_t"] = 1.1
+        f1["mobs"][0]["anim"] = "atk_pre"
+        f1["mobs"][0]["atk"] = True
+        r1 = tr.extract_frame(f1)
+        self.assertAlmostEqual(float(r1.obs[MOB_OFFSET + 32]), 0.0, places=5)
+
+        f2 = json.loads(json.dumps(f1))
+        f2["sim_t"] = 1.4
+        f2["mobs"][0]["anim"] = "atk"
+        f2["mobs"][0]["atk"] = True
+        r2 = tr.extract_frame(f2)
+        self.assertAlmostEqual(float(r2.obs[MOB_OFFSET + 32]), 0.3 / 6.0, places=4)
+
+        f3 = json.loads(json.dumps(f2))
+        f3["sim_t"] = 1.7
+        f3["mobs"][0]["anim"] = "were_atk_pst"
+        f3["mobs"][0]["atk"] = True
+        r3 = tr.extract_frame(f3)
+        self.assertAlmostEqual(float(r3.obs[MOB_OFFSET + 32]), 0.6 / 6.0, places=4)
+
+        f4 = json.loads(json.dumps(f3))
+        f4["sim_t"] = 2.0
+        f4["mobs"][0]["anim"] = "walk_loop"
+        f4["mobs"][0]["atk"] = False
+        r4 = tr.extract_frame(f4)
+        self.assertAlmostEqual(float(r4.obs[MOB_OFFSET + 32]), 0.9 / 6.0, places=4)
+
+        # Next rising edge resets cleanly back to 0.0!
+        f5 = json.loads(json.dumps(f4))
+        f5["sim_t"] = 2.2
+        f5["mobs"][0]["anim"] = "atk_pre"
+        f5["mobs"][0]["atk"] = True
+        r5 = tr.extract_frame(f5)
+        self.assertAlmostEqual(float(r5.obs[MOB_OFFSET + 32]), 0.0, places=5)
+
+        # 3. YellowAmulet (1.20x body speed * 1.25x orangestaff = 1.50x) + body-armor equip/craft protection while head armor > 0
+        tr2 = CombatFrameObsTracker()
+        f_ya = {
+            "sim_t": 0.0,
+            "world": {"phase": "night", "shard": "caves"},
+            "goal": {"mode": "clear_hostiles", "allow_incombat_craft": True},
+            "p": {
+                "x": 0.0,
+                "z": 0.0,
+                "hp": 150.0,
+                "hands": "orangestaff",
+                "head": "ruinshat",
+                "head_pct": 0.9,
+                "body": "yellowamulet",
+                "body_pct": 0.8,
+                "inv": {
+                    "spare_body_cnt": 1,
+                    "best_spare_body_abs": 0.9,
+                    "best_spare_body_pct": 1.0,
+                    "can_craft_body_armor": True,
+                    "can_craft_head_armor": False,
+                },
+            },
+            "mobs": [],
+        }
+        r_ya = tr2.extract_frame(f_ya)
+        self.assertEqual(float(r_ya.obs[SELF_OFFSET + 68]), 0.0)  # yellowamulet is NOT insulated
+        self.assertAlmostEqual(float(r_ya.obs[SELF_OFFSET + 7]), 1.50, places=4)  # 1.25 * 1.20!
+        self.assertEqual(int(r_ya.verb_mask[V_EQUIP_BEST_BODY_ARMOR]), 0)
+        self.assertEqual(int(r_ya.verb_mask[V_CRAFT_ARMOR]), 0)
+
+    def test_rev12_to_rev13_zero_column_warmstart_exact_identity(self) -> None:
+        torch.manual_seed(2026)
+        m_ref = CombatActorCritic(d_model=64, hidden_dim=64, num_heads=4, num_attn_layers=1).eval()
+
+        # Construct an exact rev 12 (948) checkpoint by stripping col 68 of ego_encoder.0 and col 30 of mob_encoder.0
+        sd13 = {k: v.detach().clone() for k, v in m_ref.state_dict().items()}
+        with torch.no_grad():
+            m_ref.ego_encoder[0].weight[:, 68].zero_()
+            m_ref.mob_encoder[0].weight[:, 30].zero_()
+        sd12 = {k: v.detach().clone() for k, v in m_ref.state_dict().items()}
+        sd12["ego_encoder.0.weight"] = torch.cat(
+            [sd12["ego_encoder.0.weight"][:, :68], sd12["ego_encoder.0.weight"][:, 69:]], dim=1
+        )
+        sd12["mob_encoder.0.weight"] = torch.cat(
+            [sd12["mob_encoder.0.weight"][:, :30], sd12["mob_encoder.0.weight"][:, 31:]], dim=1
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt12 = Path(td) / "rev12.pt"
+            cfg12 = m_ref.config_dict()
+            cfg12["obs_dim"] = 948
+            torch.save(
+                {
+                    "obs_schema_version": OBS_SCHEMA_VERSION,
+                    "obs_schema_hash": 0x7630CE8F70C097CA,
+                    "engine_fingerprint": 0x6763D811E259BBFE,
+                    "obs_dim": 948,
+                    "move_actions": MOVE_ACTIONS,
+                    "verb_actions": VERB_ACTIONS,
+                    "num_species": NUM_SPECIES,
+                    "model_config": cfg12,
+                    "state_dict": sd12,
+                    "metadata": {"source": "rev12"},
+                },
+                ckpt12,
+            )
+
+            # Without allow_obs_expand=True, must fail fast!
+            with self.assertRaises(RuntimeError):
+                load_checkpoint(ckpt12)
+
+            m_exp, meta = load_checkpoint(ckpt12, allow_obs_expand=True)
+            m_exp.eval()
+            self.assertEqual(meta["expanded_obs_dim"], (948, 965))
+
+            obs = torch.randn(4, OBS_DIM)
+            obs[:, SELF_OFFSET + 68] = 1.0  # non-zero new feature
+            for k in range(4):
+                b = MOB_OFFSET + k * MOB_FEAT_DIM
+                obs[:, b] = 1.0
+                obs[:, b + 1] = float(k + 5)
+                obs[:, b + 32] = 1.75  # non-zero new feature
+            with torch.no_grad():
+                ml_ref, vl_ref, val_ref, _ = m_ref.forward_step(obs)
+                ml_exp, vl_exp, val_exp, _ = m_exp.forward_step(obs)
+            self.assertLess(float((ml_ref - ml_exp).abs().max().item()), 1e-6)
+            self.assertLess(float((vl_ref - vl_exp).abs().max().item()), 1e-6)
+            self.assertLess(float((val_ref - val_exp).abs().max().item()), 1e-6)
+
+    def test_rev13_scenarios_82_83_and_glass_cannon_human_bc_dll_smoke(self) -> None:
+        dll = default_combat_lib_path()
+        if not dll.is_file():
+            self.skipTest(f"Rust DLL not built yet at {dll}")
+
+        # 1. Verify scenario 82 (insulated) and 83 (uninsulated evade) directly in Rust DLL!
+        with CombatVecEnv(
+            num_envs=1,
+            num_threads=1,
+            config=CombatSimConfig(stage=2, split="val", auto_reset=False, scenario_id=82, ticks_per_step=2),
+        ) as env82:
+            self.assertIn("insulated", env82.scenario_name(82))
+            o82, _, _ = env82.reset([1_000_082])
+            self.assertEqual(float(o82[0, SELF_OFFSET + 68]), 1.0)
+
+        with CombatVecEnv(
+            num_envs=1,
+            num_threads=1,
+            config=CombatSimConfig(stage=2, split="val", auto_reset=False, scenario_id=83, ticks_per_step=2),
+        ) as env83:
+            self.assertIn("evade", env83.scenario_name(83))
+            o83, _, _ = env83.reset([1_000_083])
+            self.assertEqual(float(o83[0, SELF_OFFSET + 68]), 0.0)
+
+        # 2. Verify glass_cannon + swap_thrash + craft_waste shaping pass-through + empty human-demos graceful skip
+        with tempfile.TemporaryDirectory() as td:
+            empty_demos = Path(td) / "no_demos"
+            empty_demos.mkdir()
+            ckpt = train_ppo(
+                "rev13_gc_smoke",
+                stage="2",
+                hidden_dim=256,
+                d_model=64,
+                num_attn_layers=1,
+                total_steps=128,
+                num_envs=8,
+                num_threads=2,
+                rollout_len=16,
+                bptt_len=8,
+                ppo_epochs=1,
+                num_minibatches=2,
+                eval_every=0,
+                ticks_per_step=2,
+                glass_cannon_mode=True,
+                swap_thrash_penalty=0.25,
+                craft_waste_penalty=0.5,
+                human_demos_dir=empty_demos,
+                human_bc_coef=0.15,
+                out_dir=td,
+                device_str="cpu",
+                stop_after_update=1,
             )
             self.assertTrue(ckpt.is_file())
 

@@ -953,6 +953,50 @@ def save_checkpoint(
     tmp.replace(p)
 
 
+def expand_obs_input_state_dict(
+    state_dict: dict[str, Any],
+    *,
+    ego_weight_key: str,
+    mob_weight_key: str,
+    old_obs_dim: int,
+    new_obs_dim: int = OBS_DIM,
+) -> tuple[dict[str, Any], tuple[int, int]]:
+    """Safe zero-column warm-start expansion from `rev 12` (`OBS_DIM=948`) -> `rev 13` (`OBS_DIM=965`).
+
+    Inserts exact zero columns at the semantic feature boundaries so step-0 logits are bit-identical
+    to the `rev 12` checkpoint whenever the new features are multiplied by 0:
+    - `ego_weight_key`: insert 1 zero column at index `68` (`self_state[68] = is_insulated`, before `goal_cond` & `ray_feat`).
+    - `mob_weight_key`: insert 1 zero column at index `30` (`mob_tokens[slot][32] = secs_since_last_attack`, before `species_emb` & `anim_emb`).
+    """
+    if int(old_obs_dim) == int(new_obs_dim):
+        return state_dict, (int(old_obs_dim), int(new_obs_dim))
+    if not (int(old_obs_dim) == 948 and int(new_obs_dim) == 965 and SELF_DIM == 69 and MOB_FEAT_DIM == 33):
+        raise RuntimeError(
+            f"Unsupported obs_dim expansion {old_obs_dim} -> {new_obs_dim} "
+            f"(only exact rev 12 948 -> rev 13 965 zero-column expansion is supported)"
+        )
+    if ego_weight_key not in state_dict or mob_weight_key not in state_dict:
+        raise KeyError(f"Expected {ego_weight_key!r} and {mob_weight_key!r} in checkpoint state_dict")
+
+    out = dict(state_dict)
+
+    w_ego = out[ego_weight_key]
+    old_self_dim = 68
+    if w_ego.ndim != 2 or w_ego.shape[1] <= old_self_dim:
+        raise RuntimeError(f"Unexpected {ego_weight_key} shape {tuple(w_ego.shape)} for rev 12 -> rev 13 expansion")
+    z_ego = torch.zeros((w_ego.shape[0], 1), dtype=w_ego.dtype, device=w_ego.device)
+    out[ego_weight_key] = torch.cat([w_ego[:, :old_self_dim], z_ego, w_ego[:, old_self_dim:]], dim=1)
+
+    w_mob = out[mob_weight_key]
+    old_mob_cont_dim = 30  # `32 - 2` (`valid` and `species_id` stripped; `2..32`)
+    if w_mob.ndim != 2 or w_mob.shape[1] <= old_mob_cont_dim:
+        raise RuntimeError(f"Unexpected {mob_weight_key} shape {tuple(w_mob.shape)} for rev 12 -> rev 13 expansion")
+    z_mob = torch.zeros((w_mob.shape[0], 1), dtype=w_mob.dtype, device=w_mob.device)
+    out[mob_weight_key] = torch.cat([w_mob[:, :old_mob_cont_dim], z_mob, w_mob[:, old_mob_cont_dim:]], dim=1)
+
+    return out, (int(old_obs_dim), int(new_obs_dim))
+
+
 def _validate_checkpoint_header(
     ckpt: dict[str, Any],
     path: Path | str,
@@ -960,32 +1004,37 @@ def _validate_checkpoint_header(
     expected_engine_fingerprint: int = EXPECTED_ENGINE_FINGERPRINT,
     allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
+    allow_obs_expand: bool = False,
 ) -> None:
     if ckpt.get("obs_schema_version") != OBS_SCHEMA_VERSION:
         raise RuntimeError(
             f"Checkpoint {path} schema version mismatch: "
             f"{ckpt.get('obs_schema_version')!r} != {OBS_SCHEMA_VERSION!r}"
         )
+    ckpt_obs_dim = ckpt.get("obs_dim")
+    obs_dim_ok = ckpt_obs_dim == OBS_DIM or (allow_obs_expand and ckpt_obs_dim == 948 and OBS_DIM == 965)
     if (
-        ckpt.get("obs_dim") != OBS_DIM
+        (not obs_dim_ok)
         or ckpt.get("move_actions") != MOVE_ACTIONS
         or ckpt.get("verb_actions") != VERB_ACTIONS
     ):
         raise RuntimeError(
             f"Checkpoint {path} action/obs dim mismatch: "
-            f"({ckpt.get('obs_dim')}, {ckpt.get('move_actions')}, {ckpt.get('verb_actions')}) "
+            f"({ckpt_obs_dim}, {ckpt.get('move_actions')}, {ckpt.get('verb_actions')}) "
             f"!= ({OBS_DIM}, {MOVE_ACTIONS}, {VERB_ACTIONS})"
         )
-    if (not allow_obs_schema_mismatch) and ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
-        raise RuntimeError(
-            f"Checkpoint {path} obs_schema_hash mismatch: "
-            f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
-        )
-    if (not allow_engine_fingerprint_mismatch) and ckpt.get("engine_fingerprint") != int(expected_engine_fingerprint):
-        raise RuntimeError(
-            f"Checkpoint {path} engine_fingerprint mismatch: "
-            f"{ckpt.get('engine_fingerprint')} != 0x{int(expected_engine_fingerprint):016x}"
-        )
+    if (not allow_obs_schema_mismatch) and (not (allow_obs_expand and ckpt_obs_dim != OBS_DIM)):
+        if ckpt.get("obs_schema_hash") != int(expected_obs_schema_hash):
+            raise RuntimeError(
+                f"Checkpoint {path} obs_schema_hash mismatch: "
+                f"{ckpt.get('obs_schema_hash')} != 0x{int(expected_obs_schema_hash):016x}"
+            )
+    if (not allow_engine_fingerprint_mismatch) and (not (allow_obs_expand and ckpt_obs_dim != OBS_DIM)):
+        if ckpt.get("engine_fingerprint") != int(expected_engine_fingerprint):
+            raise RuntimeError(
+                f"Checkpoint {path} engine_fingerprint mismatch: "
+                f"{ckpt.get('engine_fingerprint')} != 0x{int(expected_engine_fingerprint):016x}"
+            )
 
 
 def load_checkpoint(
@@ -997,6 +1046,7 @@ def load_checkpoint(
     allow_obs_schema_mismatch: bool = False,
     allow_engine_fingerprint_mismatch: bool = False,
     allow_species_resize: bool = False,
+    allow_obs_expand: bool = False,
     target_num_species: Optional[int] = None,
     species_prior_ids: Sequence[int] = DEFAULT_SPECIES_PRIOR_IDS,
 ) -> tuple[CombatActorCritic, dict[str, Any]]:
@@ -1008,8 +1058,19 @@ def load_checkpoint(
         expected_engine_fingerprint=expected_engine_fingerprint,
         allow_obs_schema_mismatch=allow_obs_schema_mismatch,
         allow_engine_fingerprint_mismatch=allow_engine_fingerprint_mismatch,
+        allow_obs_expand=allow_obs_expand,
     )
     sd = dict(ckpt["state_dict"])
+    ckpt_obs_dim = int(ckpt.get("obs_dim", OBS_DIM))
+    expanded_obs_info: Optional[tuple[int, int]] = None
+    if ckpt_obs_dim != OBS_DIM:
+        sd, expanded_obs_info = expand_obs_input_state_dict(
+            sd,
+            ego_weight_key="ego_encoder.0.weight",
+            mob_weight_key="mob_encoder.0.weight",
+            old_obs_dim=ckpt_obs_dim,
+            new_obs_dim=OBS_DIM,
+        )
     ckpt_num_species = int(ckpt.get("num_species", sd["species_emb.weight"].shape[0]))
     eff_num_species = int(NUM_SPECIES if target_num_species is None else target_num_species)
     resized_info: Optional[tuple[int, int]] = None
@@ -1025,14 +1086,18 @@ def load_checkpoint(
         resized_info = (old_v, new_v)
     cfg = dict(ckpt["model_config"])
     cfg.pop("num_species", None)
+    cfg["obs_dim"] = OBS_DIM
     model = CombatActorCritic(**cfg, num_species=eff_num_species)
     model.load_state_dict(sd)
     meta = dict(ckpt.get("metadata") or {})
     meta.setdefault("loaded_obs_schema_hash", ckpt.get("obs_schema_hash"))
     meta.setdefault("loaded_engine_fingerprint", ckpt.get("engine_fingerprint"))
     meta["loaded_num_species"] = ckpt_num_species
+    meta["loaded_obs_dim"] = ckpt_obs_dim
     if resized_info is not None:
         meta["resized_species_emb"] = resized_info
+    if expanded_obs_info is not None:
+        meta["expanded_obs_dim"] = expanded_obs_info
     return model.to(device), meta
 
 
