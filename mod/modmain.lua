@@ -23,7 +23,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.25.0"
+local adapter_version = "0.26.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}

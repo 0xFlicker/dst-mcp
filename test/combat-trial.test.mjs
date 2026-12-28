@@ -631,3 +631,14 @@ test('scoring refuses an old running bridge or native adapter revision', async (
   await assert.rejects(verifyRuntimeBuild({ ...state, runtime_build: { ...runtime_build, sha256: 'stale' } }), /restart it/);
   await assert.rejects(verifyRuntimeBuild({ ...state, observation: { adapter: { version: 'old' } } }), /restart the client/);
 });
+
+test('Adapter 0.26.0 pins verified r7 dual-shard surface and caves Lua weight SHA-256 locks', async () => {
+  assert.equal(
+    await readExpectedLuaWeightsSha256({ shard: 'surface' }),
+    'd06005cedf313c045ded10f719d5bdb6687b6a3ff0e2fae7aa41fedcd53ca4b2',
+  );
+  assert.equal(
+    await readExpectedLuaWeightsSha256({ shard: 'caves' }),
+    '0dde694c496fce58103d12ef5e65bba96ee76bd00f36a058de017094e80725d8',
+  );
+});
