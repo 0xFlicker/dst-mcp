@@ -55,34 +55,39 @@ fn dist_xz_f64(ax: f32, az: f32, bx: f32, bz: f32) -> f64 {
     dist_sq_xz_f64(ax, az, bx, bz).sqrt()
 }
 
-/// Nearest-target selector matching sibling `ag_host.lua:219-223,599-610` (`F-100`):
-/// sorts eligible candidates in `TheSim:FindEntities` nearest-first order `(d2, guid)` and runs
-/// `is_closer_ent`'s sequential winner-update scan, updating both the winning entity and
-/// `best_d2` whenever a replacement wins (`|d2 - best_d2| > 1e-6 ? d2 < best_d2 : guid < best_guid`).
+/// Nearest-target selector matching sibling `ag_host.lua:219-223,599-610` and simulator
+/// `SpatialHash::find_entities` (`crates/dst-physics/src/spatial.rs:282-329`) (`F-100`):
+///
+/// 1. Stable-sorts eligible candidates by `f32` 3D squared distance (`Vec3::dist_sq` from
+///    `(px, 0.0, pz)`), preserving the incoming spatial-bucket sequence order on `f32` ties to
+///    reproduce `TheSim:FindEntities` traversal order verbatim.
+/// 2. Runs `ag_host.lua`'s exact sequential `is_closer_ent` winner-update scan using `f64` XZ
+///    squared distances, updating both the winning entity and `best_d2` after each replacement.
 fn select_nearest_with_d2_tiebreak<'a, T>(
-    candidates: &[(&'a T, f64)],
+    candidates: &[(&'a T, f32, f64)],
     guid_of: impl Fn(&T) -> u32,
 ) -> Option<&'a T> {
-    let mut ordered: Vec<(&'a T, f64, u32)> = candidates
+    let mut ordered: Vec<(&'a T, f32, f64, u32)> = candidates
         .iter()
-        .map(|&(ent, d2)| (ent, d2, guid_of(ent)))
+        .map(|&(ent, d2_f32, d2_f64)| (ent, d2_f32, d2_f64, guid_of(ent)))
         .collect();
-    ordered.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    // Stable sort on `f32` 3D squared distance preserves spatial-bucket order on `f32` ties.
+    ordered.sort_by(|a, b| a.1.total_cmp(&b.1));
 
     let mut best: Option<(&'a T, f64, u32)> = None;
-    for (ent, d2, guid) in ordered {
+    for (ent, _, d2_f64, guid) in ordered {
         let is_closer = match best {
             None => true,
             Some((_, best_d2, best_guid)) => {
-                if (d2 - best_d2).abs() > 1e-6_f64 {
-                    d2 < best_d2
+                if (d2_f64 - best_d2).abs() > 1e-6_f64 {
+                    d2_f64 < best_d2
                 } else {
                     guid < best_guid
                 }
             }
         };
         if is_closer {
-            best = Some((ent, d2, guid));
+            best = Some((ent, d2_f64, guid));
         }
     }
     best.map(|(ent, _, _)| ent)
@@ -800,10 +805,11 @@ impl ZeroCheatView {
     /// Resolves the canonical AG attack target for verbs `1` (`ATTACK_AG`), `2` (`ATTACK_BEAK`),
     /// `3` (`ATTACK_CRAWLER`), and `16` (`ATTACK_SPIDER`) using the exact `f64` range cutoffs
     /// (`48.0u` Guardian, `30.0u` shadows/spiders) shared with [`AgV2ObsTracker`] (`F-098`) and
-    /// sibling `ag_host.lua:219-223,599-610`'s `1e-6` squared-distance tolerance + lower-GUID
-    /// tie-break (`F-100`).
+    /// `SpatialHash::find_entities` + `ag_host.lua:219-223,599-610` sequential winner selection
+    /// (`F-100`).
     pub fn resolve_ag_attack_target(&self, verb: u8) -> Option<&ClientEntitySnap> {
         let p = &self.player;
+        let p_center = Vec3::new(p.x, 0.0, p.z);
         match verb {
             1 => self.mobs.iter().find(|m| {
                 m.prefab == "minotaur"
@@ -811,38 +817,71 @@ impl ZeroCheatView {
                     && dist_xz_f64(m.x, m.z, p.x, p.z) <= 48.0_f64
             }),
             2 => {
-                let (sh_recs, _) = self.ag_visible_shadows_and_spiders();
-                let candidates: Vec<(&ClientEntitySnap, f64)> = sh_recs
-                    .into_iter()
-                    .filter(|&(s, _)| {
-                        entity_can_attack_canonical(s)
+                let candidates: Vec<(&ClientEntitySnap, f32, f64)> = self
+                    .shadows
+                    .iter()
+                    .filter(|s| {
+                        s.can_see
+                            && !s.is_dead
+                            && entity_can_attack_canonical(s)
                             && matches!(
                                 s.prefab.as_str(),
                                 "terrorbeak" | "ruinsnightmare" | "nightmarebeak"
                             )
+                            && dist_xz_f64(s.x, s.z, p.x, p.z) <= 30.0_f64
                     })
-                    .map(|(s, _)| (s, dist_sq_xz_f64(s.x, s.z, p.x, p.z)))
+                    .map(|s| {
+                        (
+                            s,
+                            Vec3::new(s.x, s.y, s.z).dist_sq(p_center),
+                            dist_sq_xz_f64(s.x, s.z, p.x, p.z),
+                        )
+                    })
                     .collect();
                 select_nearest_with_d2_tiebreak(&candidates, |s| s.guid.0)
             }
             3 => {
-                let (sh_recs, _) = self.ag_visible_shadows_and_spiders();
-                let candidates: Vec<(&ClientEntitySnap, f64)> = sh_recs
-                    .into_iter()
-                    .filter(|&(s, _)| {
-                        entity_can_attack_canonical(s)
+                let candidates: Vec<(&ClientEntitySnap, f32, f64)> = self
+                    .shadows
+                    .iter()
+                    .filter(|s| {
+                        s.can_see
+                            && !s.is_dead
+                            && entity_can_attack_canonical(s)
                             && matches!(s.prefab.as_str(), "crawlinghorror" | "crawlingnightmare")
+                            && dist_xz_f64(s.x, s.z, p.x, p.z) <= 30.0_f64
                     })
-                    .map(|(s, _)| (s, dist_sq_xz_f64(s.x, s.z, p.x, p.z)))
+                    .map(|s| {
+                        (
+                            s,
+                            Vec3::new(s.x, s.y, s.z).dist_sq(p_center),
+                            dist_sq_xz_f64(s.x, s.z, p.x, p.z),
+                        )
+                    })
                     .collect();
                 select_nearest_with_d2_tiebreak(&candidates, |s| s.guid.0)
             }
             16 => {
-                let (_, spdr_recs) = self.ag_visible_shadows_and_spiders();
-                let candidates: Vec<(&ClientEntitySnap, f64)> = spdr_recs
-                    .into_iter()
-                    .filter(|&(s, _)| entity_can_attack_canonical(s))
-                    .map(|(s, _)| (s, dist_sq_xz_f64(s.x, s.z, p.x, p.z)))
+                let mut seen: HashSet<Guid> = HashSet::new();
+                let candidates: Vec<(&ClientEntitySnap, f32, f64)> = self
+                    .shadows
+                    .iter()
+                    .chain(self.mobs.iter())
+                    .filter(|s| {
+                        s.can_see
+                            && !s.is_dead
+                            && s.prefab == "spider_dropper"
+                            && entity_can_attack_canonical(s)
+                            && dist_xz_f64(s.x, s.z, p.x, p.z) <= 30.0_f64
+                            && seen.insert(s.guid)
+                    })
+                    .map(|s| {
+                        (
+                            s,
+                            Vec3::new(s.x, s.y, s.z).dist_sq(p_center),
+                            dist_sq_xz_f64(s.x, s.z, p.x, p.z),
+                        )
+                    })
                     .collect();
                 select_nearest_with_d2_tiebreak(&candidates, |s| s.guid.0)
             }
@@ -851,8 +890,8 @@ impl ZeroCheatView {
     }
 
     /// Resolves the nearest visible pickupable ground hazard (`lantern` or `torch`) within
-    /// `max_dist` (in exact `f64`, with `ag_host.lua` `1e-6` squared-distance tolerance +
-    /// lower-GUID tie-break) matching observation masks (`F-098`, `F-100`).
+    /// `max_dist` (in exact `f64`, with `FindEntities` `f32` traversal order and `ag_host.lua`
+    /// `1e-6` squared-distance sequential tie-break) matching observation masks (`F-098`, `F-100`).
     pub fn resolve_pickup_hazard(
         &self,
         prefab: &str,
@@ -860,7 +899,8 @@ impl ZeroCheatView {
         require_landed: bool,
     ) -> Option<&ClientHazardSnap> {
         let p = &self.player;
-        let candidates: Vec<(&ClientHazardSnap, f64)> = self
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let candidates: Vec<(&ClientHazardSnap, f32, f64)> = self
             .hazards
             .iter()
             .filter(|h| {
@@ -869,8 +909,12 @@ impl ZeroCheatView {
                     && (!require_landed || h.is_active_or_landed)
             })
             .filter_map(|h| {
-                let d2 = dist_sq_xz_f64(h.x, h.z, p.x, p.z);
-                (d2.sqrt() <= max_dist).then_some((h, d2))
+                let d2_f64 = dist_sq_xz_f64(h.x, h.z, p.x, p.z);
+                (d2_f64.sqrt() <= max_dist).then_some((
+                    h,
+                    Vec3::new(h.x, 0.0, h.z).dist_sq(p_center),
+                    d2_f64,
+                ))
             })
             .collect();
         select_nearest_with_d2_tiebreak(&candidates, |h| h.guid.0)

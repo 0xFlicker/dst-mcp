@@ -4990,13 +4990,169 @@ fn test_f100_and_f101_r10_ag_rpc_d2_near_tie_and_stable_distance_obs_slot_parity
             );
         }
     }
-    let haz_view = ZeroCheatView {
-        hazards: vec![make_haz("lantern", 1, x_far), make_haz("lantern", 2, 1.0)],
-        ..ZeroCheatView::default()
+    // F-103: Cover ALL 4 pickup selectors (AG lantern/torch + Combat lantern/torch) in BOTH orders.
+    for (prefab, ag_verb, combat_v) in [
+        ("lantern", 8u8, combat_verb::PICKUP_LANTERN),
+        ("torch", 15u8, combat_verb::PICKUP_TORCH),
+    ] {
+        for reversed in [false, true] {
+            let haz_view = ZeroCheatView {
+                hazards: if reversed {
+                    vec![make_haz(prefab, 2, 1.0), make_haz(prefab, 1, x_far)]
+                } else {
+                    vec![make_haz(prefab, 1, x_far), make_haz(prefab, 2, 1.0)]
+                },
+                ..ZeroCheatView::default()
+            };
+            let ag_rpcs = try_translate_ag_action(0, ag_verb, &haz_view).unwrap();
+            assert!(
+                matches!(
+                    &ag_rpcs[1],
+                    ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "PICKUP"
+                ),
+                "F-103 AG pickup ({prefab}, reversed={reversed}): outside 1e-6 must pick Guid(2), got {ag_rpcs:?}"
+            );
+            let c_rpcs = try_translate_combat_action(0, combat_v, None, None, &haz_view).unwrap();
+            assert!(
+                matches!(
+                    &c_rpcs[1],
+                    ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "PICKUP"
+                ),
+                "F-103 Combat pickup ({prefab}, reversed={reversed}): outside 1e-6 must pick Guid(2), got {c_rpcs:?}"
+            );
+        }
+    }
+
+    // Part 5 (F-100 R12): Reversed `f32` vs `f64` squared-distance ordering matching simulator
+    // `SpatialHash::find_entities` (`player = (0,0)`, `G3=(2.1000001,1.2)`, `G2=(2.1000001,1.2000004)`,
+    // `G1=(2.1,1.2000009)` -> `FindEntities` order `3, 1, 2` vs `f64` order `3, 2, 1`).
+    // Sequential scan in `FindEntities` order `3, 1, 2` rejects `G1` (`diff ≈ 1.0014e-6 > 1e-6`)
+    // then replaces `G3` with `G2` (`diff ≈ 8.583e-7 <= 1e-6`), selecting `Guid(2)`!
+    let make_ent_xz = |prefab: &str, guid: u32, x: f32, z: f32| {
+        let mut e = make_ent(prefab, guid, x);
+        e.z = z;
+        e
     };
-    let haz_rpcs = try_translate_ag_action(0, 8, &haz_view).unwrap();
-    assert!(matches!(
-        &haz_rpcs[1],
-        ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "PICKUP"
-    ));
+    let make_haz_xz = |prefab: &str, guid: u32, x: f32, z: f32| {
+        let mut h = make_haz(prefab, guid, x);
+        h.z = z;
+        h
+    };
+    let (x3, z3) = (2.100_000_1_f64 as f32, 1.2_f32);
+    let (x2, z2) = (2.100_000_1_f64 as f32, 1.200_000_4_f64 as f32);
+    let (x1, z1) = (2.1_f32, 1.200_000_9_f64 as f32);
+    let d2_32 = |x: f32, z: f32| dst_core::Vec3::new(x, 0.0, z).dist_sq(dst_core::Vec3::ZERO);
+    let d2_64 = |x: f32, z: f32| f64::from(x).powi(2) + f64::from(z).powi(2);
+    assert!(d2_32(x3, z3) < d2_32(x1, z1) && d2_32(x1, z1) < d2_32(x2, z2));
+    assert!(d2_64(x3, z3) < d2_64(x2, z2) && d2_64(x2, z2) < d2_64(x1, z1));
+
+    for (prefab, verb, in_mobs) in [
+        ("spider_dropper", 16u8, true),
+        ("terrorbeak", 2u8, false),
+        ("crawlinghorror", 3u8, false),
+    ] {
+        for reversed in [false, true] {
+            let mut view = ZeroCheatView::default();
+            let ents = if reversed {
+                vec![
+                    make_ent_xz(prefab, 1, x1, z1),
+                    make_ent_xz(prefab, 2, x2, z2),
+                    make_ent_xz(prefab, 3, x3, z3),
+                ]
+            } else {
+                vec![
+                    make_ent_xz(prefab, 3, x3, z3),
+                    make_ent_xz(prefab, 2, x2, z2),
+                    make_ent_xz(prefab, 1, x1, z1),
+                ]
+            };
+            if in_mobs {
+                view.mobs = ents;
+            } else {
+                view.shadows = ents;
+            }
+            let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+            assert!(
+                matches!(
+                    &rpcs[0],
+                    ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "ATTACK"
+                ),
+                "F-100 R12 ({prefab}, reversed={reversed}): FindEntities f32 order 3,1,2 must select Guid(2), got {rpcs:?}"
+            );
+        }
+    }
+    for (prefab, ag_verb, combat_v) in [
+        ("lantern", 8u8, combat_verb::PICKUP_LANTERN),
+        ("torch", 15u8, combat_verb::PICKUP_TORCH),
+    ] {
+        let haz_view = ZeroCheatView {
+            hazards: vec![
+                make_haz_xz(prefab, 3, x3, z3),
+                make_haz_xz(prefab, 2, x2, z2),
+                make_haz_xz(prefab, 1, x1, z1),
+            ],
+            ..ZeroCheatView::default()
+        };
+        let ag_rpcs = try_translate_ag_action(0, ag_verb, &haz_view).unwrap();
+        assert!(matches!(
+            &ag_rpcs[1],
+            ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "PICKUP"
+        ));
+        let c_rpcs = try_translate_combat_action(0, combat_v, None, None, &haz_view).unwrap();
+        assert!(matches!(
+            &c_rpcs[1],
+            ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "PICKUP"
+        ));
+    }
+
+    // Part 6 (F-100 R12): Exact `f32` squared-distance collision (`d2_f32 == 16.0` for all 3)
+    // with differing spatial-bucket sequence order:
+    // - bucket order `[G3, G2, G1]` chains `3 -> 2 -> 1` and selects `Guid(1)`.
+    // - bucket order `[G3, G1, G2]` rejects `G1` (`1.26e-6 > 1e-6`), then picks `Guid(2)`.
+    let (cx3, cz3) = (f32::from_bits(0x4040_0003), f32::from_bits(0x4029_53f9));
+    let (cx2, cz2) = (f32::from_bits(0x403f_ffff), f32::from_bits(0x4029_53fe));
+    let (cx1, cz1) = (f32::from_bits(0x4040_0003), f32::from_bits(0x4029_53fa));
+    assert_eq!(d2_32(cx3, cz3), 16.0_f32);
+    assert_eq!(d2_32(cx2, cz2), 16.0_f32);
+    assert_eq!(d2_32(cx1, cz1), 16.0_f32);
+    assert!(d2_64(cx2, cz2) - d2_64(cx3, cz3) <= 1e-6_f64);
+    assert!(d2_64(cx1, cz1) - d2_64(cx2, cz2) <= 1e-6_f64);
+    assert!(d2_64(cx1, cz1) - d2_64(cx3, cz3) > 1e-6_f64);
+
+    for (prefab, verb, in_mobs) in [
+        ("spider_dropper", 16u8, true),
+        ("terrorbeak", 2u8, false),
+        ("crawlinghorror", 3u8, false),
+    ] {
+        for (order_312, expected_guid) in [(false, Guid(1)), (true, Guid(2))] {
+            let mut view = ZeroCheatView::default();
+            let ents = if order_312 {
+                vec![
+                    make_ent_xz(prefab, 3, cx3, cz3),
+                    make_ent_xz(prefab, 1, cx1, cz1),
+                    make_ent_xz(prefab, 2, cx2, cz2),
+                ]
+            } else {
+                vec![
+                    make_ent_xz(prefab, 3, cx3, cz3),
+                    make_ent_xz(prefab, 2, cx2, cz2),
+                    make_ent_xz(prefab, 1, cx1, cz1),
+                ]
+            };
+            if in_mobs {
+                view.mobs = ents;
+            } else {
+                view.shadows = ents;
+            }
+            let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+            assert!(
+                matches!(
+                    &rpcs[0],
+                    ClientRpc::LeftClick { action, target: Some(g), .. }
+                    if action == "ATTACK" && *g == expected_guid
+                ),
+                "F-100 R12 f32-collision ({prefab}, order_312={order_312}): expected {expected_guid:?}, got {rpcs:?}"
+            );
+        }
+    }
 }

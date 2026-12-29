@@ -551,9 +551,24 @@ pub fn extract_zero_cheat_view_with_memory(
         }
     }
 
-    // Collect client-visible replicated entities within DEFAULT_ENTITY_OBS_RANGE in deterministic GUID order.
+    // Collect client-visible replicated entities within DEFAULT_ENTITY_OBS_RANGE preserving the
+    // exact `SpatialHash::find_entities(px, 0, pz, range)` `(d2_f32, bucket_seq)` traversal order
+    // (`F-100`, with deterministic GUID fallback for any non-spatial entity).
     // F-004: Strictly require network replication (`r.has_network`) and exclude hidden (`!r.visible`),
     // limbo (`r.in_limbo` / `INLIMBO`), and `CLASSIFIED` server-only records.
+    let mut spatial_guids = Vec::new();
+    st.spatial.find_entities(
+        Vec3::new(player_pos.x, 0.0, player_pos.z),
+        DEFAULT_ENTITY_OBS_RANGE,
+        &Default::default(),
+        &mut spatial_guids,
+    );
+    let spatial_rank: std::collections::HashMap<Guid, usize> = spatial_guids
+        .into_iter()
+        .enumerate()
+        .map(|(idx, g)| (g, idx))
+        .collect();
+
     let range_sq = DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE;
     let mut guids: Vec<Guid> = st
         .entities
@@ -575,7 +590,7 @@ pub fn extract_zero_cheat_view_with_memory(
         })
         .map(|r| r.guid)
         .collect();
-    guids.sort_unstable();
+    guids.sort_unstable_by_key(|g| (spatial_rank.get(g).copied().unwrap_or(usize::MAX), g.0));
 
     let mut mobs = Vec::new();
     let mut hazards = Vec::new();
