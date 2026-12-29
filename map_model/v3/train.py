@@ -49,7 +49,7 @@ from .taxonomy import (
     get_shard_spec_v3,
 )
 
-DEFAULT_MODEL_DIR_V3 = Path(__file__).resolve().parent.parent.parent / ".local" / "map_model_v3"
+DEFAULT_MODEL_DIR_V3 = Path(__file__).resolve().parent.parent.parent / ".local" / "map_model" / "v3"
 
 
 @torch.no_grad()

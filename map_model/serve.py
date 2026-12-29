@@ -1,4 +1,4 @@
-"""Loopback-only HTTP inference server for 1:1 tile DST MapUNet predictions.
+"""Loopback-only HTTP inference server for 1:1 tile DST MapUNet v3 predictions.
 
 Mirrors `sim/train/live_policy.py` security boundaries:
   - Strictly binds to 127.0.0.1:<port> (default 8768)
@@ -6,8 +6,8 @@ Mirrors `sim/train/live_policy.py` security boundaries:
   - Enforces bounded request body sizes
 
 Endpoints:
-  - GET  /health  -> loaded shards, taxonomy hash, device, latency stats
-  - POST /predict -> 1:1 UNet forward pass + geodesic travel-time frontier ranking
+  - GET  /health  -> loaded v3 shards, taxonomy hash, device, latency stats
+  - POST /predict -> 1:1 MapUNet v3 forward pass + geodesic travel-time frontier ranking
 
 Usage:
   .local/venv/bin/python -m map_model.serve --port 8768
@@ -36,20 +36,23 @@ from .frontier_planner import (
     render_prediction_preview,
     select_alternative_frontiers,
 )
-from .taxonomy import (
+from .train import select_device, supports_bf16
+from .v3.taxonomy import (
+    FORMAT_VERSION_V3,
     NATIVE_SIZE,
     PAD_SIZE,
-    TAXONOMY_HASH,
-    get_shard_spec,
+    TAXONOMY_HASH_V3,
+    get_shard_spec_v3,
     is_tile_passable,
     pad_offset,
-    resolve_target_alias,
+    resolve_target_alias_v3,
     tile_id_to_vocab,
     tile_to_world,
     world_to_tile,
 )
-from .train import DEFAULT_MODEL_DIR, load_checkpoint, select_device, supports_bf16
+from .v3.train import DEFAULT_MODEL_DIR_V3, load_checkpoint_v3
 
+DEFAULT_MODEL_DIR = DEFAULT_MODEL_DIR_V3
 MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MB max payload for full revealed tile map
 MAX_REVEALED_TILES = PAD_SIZE * PAD_SIZE
 MAX_WITNESSED_POIS = 50_000
@@ -57,38 +60,11 @@ MAX_FRONTIERS = 512
 MAX_VISITED_BRANCHES = 256
 MAX_TARGETS = 16
 REQUEST_TIMEOUT_SEC = 5.0
-DEFAULT_PREVIEW_DIR = DEFAULT_MODEL_DIR / "previews"
-
-# Additional human aliases for already-trained MapUNet v2 channels without modifying taxonomy.py / TAXONOMY_HASH.
-EXTRA_TARGET_ALIASES: Dict[str, Dict[str, str]] = {
-    "surface": {
-        "pig village": "biome_pig_village",
-        "pig village biome": "biome_pig_village",
-    },
-    "caves": {
-        "ruins sacred": "biome_ruins_sacred",
-        "sacred ruins": "biome_ruins_sacred",
-        "ruins military": "biome_ruins_military",
-        "military ruins": "biome_ruins_military",
-        "ruins wilds": "biome_ruins_wilds",
-        "lichen land": "biome_ruins_wilds",
-        "ruins village": "biome_ruins_village",
-        "ruins residential": "biome_ruins_village",
-        "monkey village": "biome_ruins_village",
-        "blue mushroom": "biome_blue_mushtree",
-        "blue cap": "biome_blue_mushtree",
-        "blue forest": "biome_blue_mushtree",
-        "the labyrinth": "biome_labyrinth",
-    },
-}
+DEFAULT_PREVIEW_DIR = Path(__file__).resolve().parent.parent / ".local" / "map_model" / "previews"
 
 
 def _resolve_serve_target(shard: str, query: str) -> Optional[str]:
-    canon = resolve_target_alias(shard, query)
-    if canon is not None:
-        return canon
-    normalized = query.strip().lower().replace("-", " ").replace("_", " ").strip()
-    return EXTRA_TARGET_ALIASES.get(shard, {}).get(normalized)
+    return resolve_target_alias_v3(shard, query)
 
 
 def _is_finite_num(v: Any) -> bool:
@@ -182,25 +158,29 @@ class MapPredictionEngine:
             self.models.clear()
             self.metadata.clear()
             for shard in ("surface", "caves"):
-                ckpt_path = self.model_dir / f"{shard}_unet.pt"
+                ckpt_path = self.model_dir / f"{shard}_unet_v3.pt"
                 if ckpt_path.is_file():
-                    model, ckpt = load_checkpoint(
+                    model, ckpt = load_checkpoint_v3(
                         ckpt_path, device=self.device, expected_shard=shard
                     )
                     self.models[shard] = model
                     self.metadata[shard] = {
                         "path": str(ckpt_path),
                         "epoch": ckpt.get("epoch"),
+                        "format_version": ckpt.get("format_version", FORMAT_VERSION_V3),
                         "metrics": ckpt.get("metrics", {}),
                         "taxonomy_hash": ckpt.get("taxonomy_hash"),
+                        "num_biomes": len(ckpt.get("biomes", ())),
+                        "num_pois": len(ckpt.get("pois", ())),
                     }
                     self._warmup_model(model)
 
     def health(self) -> Dict[str, Any]:
         return {
             "ok": True,
+            "format_version": FORMAT_VERSION_V3,
             "device": str(self.device),
-            "taxonomy_hash": TAXONOMY_HASH,
+            "taxonomy_hash": TAXONOMY_HASH_V3,
             "pad_size": PAD_SIZE,
             "loaded_shards": sorted(self.models.keys()),
             "models": self.metadata,
@@ -221,14 +201,14 @@ class MapPredictionEngine:
         if not isinstance(payload, dict):
             raise ValueError("Request body must be a JSON object.")
         t0 = time.monotonic()
-        shard = get_shard_spec(str(payload.get("shard", "surface"))).shard
+        spec = get_shard_spec_v3(str(payload.get("shard", "surface")))
+        shard = spec.shard
         if shard not in self.models:
             raise ValueError(
-                f"No trained UNet checkpoint loaded for shard {shard!r}. "
-                f"Expected {self.model_dir / f'{shard}_unet.pt'}."
+                f"No trained MapUNet v3 checkpoint loaded for shard {shard!r}. "
+                f"Expected {self.model_dir / f'{shard}_unet_v3.pt'}."
             )
 
-        spec = get_shard_spec(shard)
         width = int(payload.get("width", PAD_SIZE))
         height = int(payload.get("height", PAD_SIZE))
         if width <= 0 or height <= 0 or width > PAD_SIZE or height > PAD_SIZE:
@@ -330,6 +310,9 @@ class MapPredictionEngine:
                     witnessed_pois[poi_idx, ty, tx] = 1.0
                 if prefab in spawn_prefabs and spawn_yx is None:
                     spawn_yx = (ty, tx)
+        # Strictly zero derived-only topological channels (e.g. poi_labyrinth_gateway) on input
+        for d_idx in spec.derived_only_poi_indices:
+            witnessed_pois[d_idx] = 0.0
 
         player = payload.get("player")
         player_yx: Optional[Tuple[int, int]] = None
@@ -356,9 +339,9 @@ class MapPredictionEngine:
         raw_targets = payload.get("targets")
         if not raw_targets:
             raw_targets = (
-                ["biome_pig_king", "poi_pigking", "poi_pighouse", "poi_gold_rock", "poi_grass"]
+                ["biome_pig_king", "poi_pigking", "poi_pighouse", "poi_gold_rock", "poi_livingtree", "poi_grass"]
                 if shard == "surface"
-                else ["biome_mud", "poi_lightbulb", "poi_glowberry", "biome_ruins_all", "poi_ancient_altar", "poi_ancient_guardian"]
+                else ["biome_mud", "poi_lightbulb", "poi_glowberry", "biome_ruins_all", "poi_labyrinth_gateway", "poi_ancient_altar", "poi_ancient_guardian"]
             )
         if not isinstance(raw_targets, list) or len(raw_targets) > MAX_TARGETS:
             raise ValueError(f"targets must be a list of 1..{MAX_TARGETS} target names.")
@@ -454,7 +437,8 @@ class MapPredictionEngine:
         return {
             "shard": shard,
             "backend": "http",
-            "taxonomy_hash": TAXONOMY_HASH,
+            "format_version": FORMAT_VERSION_V3,
+            "taxonomy_hash": TAXONOMY_HASH_V3,
             "latency_ms": round(dt_ms, 1),
             "revealed_tiles": int(revealed.sum()),
             "revealed_land_tiles": int((revealed & passable).sum()),
@@ -531,7 +515,7 @@ def make_handler(engine: MapPredictionEngine, port: int):
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     arm_parent_exit_watchdog()
-    parser = argparse.ArgumentParser(description="Loopback DST MapUNet inference server.")
+    parser = argparse.ArgumentParser(description="Loopback DST MapUNet v3 inference server.")
     parser.add_argument("--port", type=int, default=8768)
     parser.add_argument("--model-dir", type=Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument("--device", type=str, default="auto")
@@ -540,8 +524,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     engine = MapPredictionEngine(model_dir=args.model_dir, device=args.device)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(engine, args.port))
     print(
-        f"DST MapUNet server listening on http://127.0.0.1:{args.port} "
-        f"| device={engine.device} | loaded={sorted(engine.models.keys())}",
+        f"DST MapUNet v3 server listening on http://127.0.0.1:{args.port} "
+        f"| device={engine.device} | hash={TAXONOMY_HASH_V3} | loaded={sorted(engine.models.keys())}",
         flush=True,
     )
     try:

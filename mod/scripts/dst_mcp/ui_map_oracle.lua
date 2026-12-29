@@ -24,7 +24,7 @@ local PEAK_POOL_SIZE = 5
 local FRONTIER_POOL_SIZE = 3
 local DRAWER_PAGE_SIZE = 9
 
--- Shard-aware player-facing catalog (clean lore labels, zero technical jargon).
+-- Shard-aware player-facing MapUNet v3 catalog (clean lore labels, zero technical jargon).
 local CATALOG = {
     surface = {
         default_target = "poi_pigking",
@@ -33,6 +33,10 @@ local CATALOG = {
             {channel = "poi_pighouse", label = "Pig Houses", prefabs = {"pighouse"}, icon = "pighouse.png", atlas = "minimap/minimap_data1.xml"},
             {channel = "poi_gold_rock", label = "Gold Boulders", prefabs = {"rock2"}},
             {channel = "poi_beefalo", label = "Beefalo Herd", prefabs = {"beefalo"}},
+            {channel = "poi_livingtree", label = "Living Tree", prefabs = {"livingtree", "livingtree_halloween"}, client_channel = "biome_forest"},
+            {channel = "poi_mandrake", label = "Mandrakes", prefabs = {"mandrake_planted"}, client_channel = false},
+            {channel = "poi_junkyard", label = "Junkyard", prefabs = {"junk_pile_big"}, unique = true, client_channel = false},
+            {channel = "poi_terrarium", label = "Terrarium", prefabs = {"terrariumchest"}, unique = true, client_channel = false},
             {channel = "poi_spiderden", label = "Spider Dens", prefabs = {"spiderden", "spiderden_2", "spiderden_3"}, icon = "spiderden.png", atlas = "minimap/minimap_data2.xml"},
             {channel = "poi_tallbirdnest", label = "Tallbird Nests", prefabs = {"tallbirdnest"}, icon = "tallbirdnest.png", atlas = "minimap/minimap_data2.xml"},
             {channel = "poi_reeds", label = "Swamp Reeds", prefabs = {"reeds"}},
@@ -49,21 +53,29 @@ local CATALOG = {
             {channel = "poi_berrybush", label = "Berry Bushes", prefabs = {"berrybush", "berrybush2", "berrybush_juicy"}},
             {channel = "poi_grass", label = "Grass Tufts", prefabs = {"grass"}},
             {channel = "poi_twigs", label = "Saplings", prefabs = {"sapling", "sapling_moon", "twiggytree"}},
-            {channel = "livingtree", label = "Living Tree", prefabs = {"livingtree", "livingtree_halloween"}},
             {channel = "poi_resurrectionstone", label = "Touch Stone", prefabs = {"resurrectionstone"}},
+            {channel = "poi_crabking", label = "Crab King", prefabs = {"crabking_spawner", "crabking"}, unique = true, client_channel = false},
+            {channel = "poi_pearl", label = "Hermit Island", prefabs = {"hermithouse_construction1", "hermithouse_construction2", "hermithouse_construction3", "hermithouse", "hermitcrab"}, unique = true, client_channel = false},
+            {channel = "poi_moon_quay", label = "Moon Quay", prefabs = {"monkeyqueen", "monkeyisland_portal"}, unique = true, client_channel = false},
+            {channel = "poi_mangroves", label = "Waterlogged Trees", prefabs = {"watertree_pillar"}, client_channel = false},
         },
         biomes = {
             {channel = "biome_pig_king", label = "Pig King Forest", prefabs = {"pigking", "statueglommer"}},
             {channel = "biome_pig_village", label = "Pig Village", prefabs = {"pighouse"}},
+            {channel = "biome_forest_all", label = "Evergreen Forest", terrains = {"FOREST"}, client_channel = "biome_forest"},
+            {channel = "biome_moonstone_forest", label = "Moonstone Forest", prefabs = {"moonbase"}, client_channel = "biome_forest"},
+            {channel = "biome_mandrake_forest", label = "Mandrake Forest", prefabs = {"mandrake_planted"}, client_channel = "biome_deciduous_other"},
+            {channel = "biome_deep_forest", label = "Deep Forest", terrains = {"FOREST"}, client_channel = "biome_forest"},
+            {channel = "biome_triple_mactusk", label = "Triple MacTusk", prefabs = {"walrus_camp"}, client_channel = "biome_forest"},
             {channel = "biome_swamp", label = "Swamp / Marsh", terrains = {"MARSH"}},
             {channel = "biome_savanna", label = "Savanna", terrains = {"SAVANNA"}},
             {channel = "biome_rocky_gold", label = "Rocky Goldlands", terrains = {"ROCKY"}},
             {channel = "biome_dragonfly_desert", label = "Badlands Desert", prefabs = {"dragonfly_spawner", "lava_pond"}},
             {channel = "biome_oasis_desert", label = "Oasis Desert", prefabs = {"oasislake"}},
-            {channel = "biome_forest", label = "Evergreen Forest", terrains = {"FOREST"}},
             {channel = "biome_mosaic_meadow", label = "Mosaic Biome"},
             {channel = "biome_spider_quarry", label = "Spider Quarry"},
             {channel = "biome_lunar_island", label = "Lunar Island", terrains = {"PEBBLEBEACH", "METEOR"}},
+            {channel = "biome_ocean_waterlogged", label = "Waterlogged Ocean", prefabs = {"watertree_pillar"}, client_channel = false},
         },
     },
     caves = {
@@ -71,6 +83,7 @@ local CATALOG = {
         pois = {
             {channel = "poi_ancient_altar", label = "Ancient Altar", prefabs = {"ancient_altar", "ancient_altar_broken"}},
             {channel = "poi_ancient_guardian", label = "Miniboss Arena", prefabs = {"minotaur", "minotaurchest"}, unique = true},
+            {channel = "poi_labyrinth_gateway", label = "Labyrinth Gateway", prefabs = {"minotaur", "minotaurchest"}, confirmed_labyrinth = true, client_channel = "biome_labyrinth"},
             {channel = "poi_lightbulb", label = "Light Bulbs", prefabs = {"flower_cave", "flower_cave_double", "flower_cave_triple", "flower_cave_withered", "flower_cave_double_withered", "flower_cave_triple_withered"}},
             {channel = "poi_glowberry", label = "Glow Berries", prefabs = {"wormlight_plant"}},
             {channel = "poi_lichen", label = "Cave Lichen", prefabs = {"lichen"}},
@@ -88,11 +101,14 @@ local CATALOG = {
         biomes = {
             {channel = "biome_ruins_all", label = "The Ruins", terrains = {"TILES", "TILES_GLOW", "TRIM", "TRIM_GLOW", "BRICK", "BRICK_GLOW"}},
             {channel = "biome_labyrinth", label = "Labyrinth", prefabs = {"minotaur", "minotaurchest"}, confirmed_labyrinth = true},
+            {channel = "biome_labyrinth_approach", label = "Labyrinth Approach", prefabs = {"minotaur", "minotaurchest"}, confirmed_labyrinth = true, client_channel = "biome_labyrinth"},
             {channel = "biome_mud", label = "Mud / Light Bulbs", terrains = {"MUD"}},
             {channel = "biome_ruins_sacred", label = "Ruins Sacred", prefabs = {"ancient_altar", "ancient_altar_broken"}},
             {channel = "biome_ruins_military", label = "Ruins Military", prefabs = {"rook_nightmare", "bishop_nightmare", "knight_nightmare"}},
             {channel = "biome_ruins_village", label = "Ruins Village", prefabs = {"monkeybarrel"}},
             {channel = "biome_ruins_wilds", label = "Ruins Wilds", prefabs = {"lichen", "cave_banana_tree"}},
+            {channel = "biome_toadstool_mud", label = "Toadstool Mud", prefabs = {"toadstool_cap"}, client_channel = "poi_toadstool"},
+            {channel = "biome_toadstool_cave", label = "Toadstool Cave", prefabs = {"toadstool_cap"}, client_channel = "poi_toadstool"},
             {channel = "biome_atrium", label = "Atrium", icon = "atrium_gate_active.png", atlas = "minimap/minimap_data3.xml"},
             {channel = "biome_lunar_grotto", label = "Lunar Grotto"},
             {channel = "biome_archive", label = "Archive Biome", prefabs = {"archive_orchestrina_main"}},
@@ -136,6 +152,14 @@ local function find_entry(shard, channel, ipairs_fn)
         end
     end
     return nil
+end
+
+local function client_channel_for(shard, channel, ipairs_fn)
+    local entry = find_entry(shard, channel, ipairs_fn)
+    if not entry then return nil end
+    if entry.client_channel == false then return nil end
+    if entry.client_channel ~= nil then return entry.client_channel end
+    return channel
 end
 
 local function clamp(v, lo, hi)
@@ -264,6 +288,7 @@ local H = {
     DRAWER_PAGE_SIZE = DRAWER_PAGE_SIZE,
     resolve_env = resolve_env,
     find_entry = find_entry,
+    client_channel_for = client_channel_for,
     clamp = clamp,
     heat_color = heat_color,
     extract_heatmap = extract_heatmap,
@@ -463,12 +488,13 @@ function M.new(G, hooks)
         local targets = {}
         local seen = {}
         local function add(ch)
-            if ch and not seen[ch] then
-                seen[ch] = true
-                targets[#targets + 1] = ch
+            local cc = ch and H.client_channel_for(shard, ch, env.ipairs) or nil
+            if cc and not seen[cc] then
+                seen[cc] = true
+                targets[#targets + 1] = cc
             end
         end
-        add(primary == "livingtree" and "biome_forest" or primary)
+        add(primary)
         local sc = H.CATALOG[shard]
         if sc then
             for i = 1, 4 do
@@ -506,13 +532,15 @@ function M.new(G, hooks)
                 return false
             end
         end
+        local req_targets = build_request_targets(shard, sel)
+        if #req_targets == 0 then return false end
         st.query_seq = st.query_seq + 1
         local req = {
             id = "cm-map-" .. env.tostring(st.query_seq),
             shard = shard,
             player = st.last_player,
             frontiers = st.last_frontiers or {},
-            targets = build_request_targets(shard, sel),
+            targets = req_targets,
             top_k = H.PEAK_POOL_SIZE,
         }
         st.last_infer_at = t
@@ -540,15 +568,17 @@ function M.new(G, hooks)
             st.heat_channel, st.heat_result_seq = target, st.latest_result_seq
             return
         end
-        if target == "livingtree" then target = "biome_forest" end
+        local net_target = H.client_channel_for(shard, target, env.ipairs)
         local net = hooks.get_active_net and hooks.get_active_net() or nil
-        if not net or net.shard ~= shard or not st.latest_result or st.latest_result.shard ~= shard then
+        if not net_target or not net or net.shard ~= shard or not st.latest_result or st.latest_result.shard ~= shard then
             st.heat_count = 0
             st.heat_max_p = 0.0
+            st.heat_channel = target
+            st.heat_result_seq = st.latest_result_seq
             return
         end
         st.heat_count, st.heat_max_p = H.extract_heatmap(
-            net, target, st.grid_w, st.grid_h, st.heat_x, st.heat_z, st.heat_p, env
+            net, net_target, st.grid_w, st.grid_h, st.heat_x, st.heat_z, st.heat_p, env
         )
         st.heat_channel = target
         st.heat_result_seq = st.latest_result_seq
@@ -562,10 +592,6 @@ function M.new(G, hooks)
 
     local function best_guidance_point(shard, target, px, pz, player)
         if not target or is_completed_unique(shard, target) then return nil end
-        if target == "livingtree" and st.witnessed.livingtree then
-            local tree = st.witnessed.livingtree
-            return tree.x, tree.z, 1
-        end
         local res = st.latest_result
         if not res or res.shard ~= shard or not res.predictions then return nil end
         local pred = res.predictions[target]
@@ -665,8 +691,11 @@ function M.new(G, hooks)
             st.full_at = now_time()
         elseif st.latest_result and st.latest_result.full_id and st.latest_result.predictions[st.selected_target]
             and now_time() - st.full_at < 16 then return end
-        if res.predictions and res.predictions.biome_forest then
-            res.predictions.livingtree = res.predictions.biome_forest
+        if not res.full_id and res.predictions and st.selected_target and res.predictions[st.selected_target] == nil then
+            local cc = H.client_channel_for(res.shard or current_shard(), st.selected_target, env.ipairs)
+            if cc and res.predictions[cc] then
+                res.predictions[st.selected_target] = res.predictions[cc]
+            end
         end
         st.latest_result = res
         st.latest_result_seq = st.latest_result_seq + 1
@@ -989,8 +1018,6 @@ function M.new(G, hooks)
                 status_str = "Overlay hidden (N to show)"
             elseif st_info.completed then
                 status_str = st_info.selected_label .. " — Found!"
-            elseif sel == "livingtree" then
-                status_str = st.witnessed.livingtree and "Tree seen + forest leads" or "Search forests • tree unconfirmed"
             elseif st_info.running and st_info.backend ~= "full" then
                 status_str = "Analyzing fog..."
             elseif st_info.revealed_tiles < 8 then
@@ -998,6 +1025,8 @@ function M.new(G, hooks)
             elseif st.latest_result and st.latest_result.predictions and st.latest_result.predictions[sel] then
                 local mp = st.latest_result.predictions[sel].max_fog_prob or 0
                 status_str = env.string.format("%s: %d%% peak", st_info.selected_label, env.math.floor(mp * 100 + 0.5))
+            elseif H.client_channel_for(shard, sel, env.ipairs) == nil and st_info.backend ~= "full" then
+                status_str = st_info.selected_label .. " (HD model)"
             else
                 status_str = st_info.selected_label .. " (ready)"
             end
@@ -1221,11 +1250,10 @@ function M.new(G, hooks)
             local pred = (not hide_fog) and st.latest_result and st.latest_result.shard == shard
                 and st.latest_result.predictions and st.latest_result.predictions[sel] or nil
             local peaks = pred and pred.peaks or nil
-            local tree = sel == "livingtree" and st.witnessed.livingtree or nil
             local cursor = 1
             for i = 1, H.PEAK_POOL_SIZE do
                 local pin = mstate.peak_pool[i]
-                local pk = i == 1 and tree or nil
+                local pk = nil
                 while not pk and peaks and cursor <= #peaks do
                     local candidate = peaks[cursor]
                     cursor = cursor + 1
@@ -1237,7 +1265,7 @@ function M.new(G, hooks)
                     local um, vm = mm:WorldPosToMapPos(pk.x, pk.z, 0)
                     if um and vm then
                         pin.root:SetPosition(um * half_w, vm * half_h, 0)
-                        pin.lbl:SetString(pk == tree and "Tree" or (sel == "livingtree" and "Forest" or env.tostring(env.math.floor((pk.probability or 0) * 100 + 0.5)) .. "%"))
+                        pin.lbl:SetString(env.tostring(env.math.floor((pk.probability or 0) * 100 + 0.5)) .. "%")
                         pin.root:Show()
                     else
                         pin.root:Hide()

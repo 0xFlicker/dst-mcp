@@ -3,11 +3,16 @@ import { existsSync } from 'node:fs';
 import { resolveMapPython } from '../scripts/map-python.mjs';
 import { projectRoot } from '../scripts/paths.mjs';
 
+export const DEFAULT_V3_CHECKPOINT_URLS = Object.freeze({
+  surface: new URL('../.local/map_model/v3/surface_unet_v3.pt', import.meta.url),
+  caves: new URL('../.local/map_model/v3/caves_unet_v3.pt', import.meta.url),
+});
+
 // Only manage a local service we started. Existing servers keep their own lifecycle.
 export async function startMapService() {
   if (process.env.DST_MAP_PREDICTOR_URL) return;
-  if (!['surface', 'caves'].every(shard => existsSync(new URL('../.local/map_model/' + shard + '_unet.pt', import.meta.url)))) {
-    console.warn('Map Oracle using client model. Install full checkpoints with npm run map:download.');
+  if (!Object.values(DEFAULT_V3_CHECKPOINT_URLS).every(url => existsSync(url))) {
+    console.warn('Map Oracle using client model. Missing MapUNet v3 checkpoints in .local/map_model/v3/.');
     return;
   }
   try {
@@ -41,7 +46,7 @@ export class Oracle {
       this.slot = null;
       return;
     }
-    const target = selected === 'livingtree' ? 'biome_forest' : selected;
+    const target = selected;
     const key = JSON.stringify([session, worldKey, shard, selected]);
     if (this.slot?.key !== key) this.slot = { key, next: 0 };
     const slot = this.slot, now = bridge.clock(), client = tasks.mapPredictor;

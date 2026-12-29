@@ -145,19 +145,19 @@ test('terse MCP summary shrinks a ~50KB observation to <4KB, strips private name
     // Set interests via dst_set_interests: recipe expands into goldnugget/log/rocks, plus meat & thulecite & custom non-default POI
     const interestRes = await client.callTool({
       name: 'dst_set_interests',
-      arguments: { action: 'set', items: ['meat', 'thulecite'], pois: ['ancient_altar', 'mandrake_planted'], recipes: ['researchlab2'] },
+      arguments: { action: 'set', items: ['meat', 'thulecite'], pois: ['ancient_altar', 'stagehand'], recipes: ['researchlab2'] },
     });
     assert.equal(interestRes.isError, undefined);
     assert.ok(interestRes.structuredContent.expanded_items.includes('goldnugget'));
     assert.ok(interestRes.structuredContent.expanded_items.includes('log'));
     assert.ok(interestRes.structuredContent.expanded_items.includes('meat'));
-    assert.ok(interestRes.structuredContent.synced_poi_watch.includes('mandrake_planted'));
+    assert.ok(interestRes.structuredContent.synced_poi_watch.includes('stagehand'));
     assert.ok(interestRes.structuredContent.synced_poi_watch.includes('ancient_altar'));
-    assert.ok(interestRes.structuredContent.active_poi_watch.includes('mandrake_planted'));
+    assert.ok(interestRes.structuredContent.active_poi_watch.includes('stagehand'));
 
     // Next exchange delivers interest-synced poi_watch to Lua
     const reply = bridge.exchange({ session: 's-sum', seq: 2, lifecycle: 'in_game', observation: obs, results: [] });
-    assert.ok(reply.poi_watch.includes('mandrake_planted'));
+    assert.ok(reply.poi_watch.includes('stagehand'));
 
     // Populate a cached MapUNet prediction to verify graceful map_guidance readout
     const wk = bridge.tasks.navigationKey;
@@ -225,8 +225,8 @@ test('terse MCP summary shrinks a ~50KB observation to <4KB, strips private name
     assert.ok(withLogs.structuredContent.raw_logs.every(r => r.event !== 'observation'));
 
     // Removing/resetting interests cleans up only interest-synced POIs without disturbing defaults
-    await client.callTool({ name: 'dst_set_interests', arguments: { action: 'remove', pois: ['mandrake_planted'] } });
-    assert.equal(bridge.activePoiWatch('surface').includes('mandrake_planted'), false);
+    await client.callTool({ name: 'dst_set_interests', arguments: { action: 'remove', pois: ['stagehand'] } });
+    assert.equal(bridge.activePoiWatch('surface').includes('stagehand'), false);
     assert.equal(bridge.activePoiWatch('surface').includes('statueglommer'), true);
     const reset = await client.callTool({ name: 'dst_set_interests', arguments: { action: 'reset' } });
     assert.deepEqual(reset.structuredContent.items, []);

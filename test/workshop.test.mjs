@@ -1307,16 +1307,24 @@ do
     for _, cell in ipairs(u_hp.children) do if cell.visible then u_heat_after_pk = u_heat_after_pk + 1 end end
     assert(u_heat_after_pk == 0, "#454: Fog heatmap must auto-hide for unique poi_pigking after sighting pigking")
 
-    mo.set_selected_target("biome_forest")
+    mo.set_selected_target("biome_forest_all")
     mo.ingest_local_survey("w1", "surface", {terrain_type = "FOREST", x = 0, z = 0}, {}, {}, {}, {}, {}, u_player, {}, {})
-    mo.on_prediction_result({shard="surface", full_id="hd1", predictions={biome_forest={
+    mo.on_prediction_result({shard="surface", full_id="hd1", predictions={biome_forest_all={
         peaks={{x=200,z=0,probability=0.44},{x=-220,z=0,probability=0.35}},
         heat={{200,0,0.44},{-220,0,0.35}}, max_fog_prob=0.44}}})
     assert(mo.get_state().backend == "full" and #mo.get_state().peaks == 2 and not mo.get_state().completed)
-    assert(mo.set_selected_target("livingtree"))
+    -- Pure MapUNet v3 channels (poi_livingtree, poi_mandrake, poi_junkyard, poi_terrarium, ocean POIs)
+    assert(mo.set_selected_target("poi_livingtree"))
     assert(not mo.get_state().witnessed)
+    mo.on_prediction_result({shard="surface", full_id="hd2", predictions={poi_livingtree={
+        peaks={{x=180,z=40,probability=0.61}},
+        heat={{180,40,0.61}}, max_fog_prob=0.61}}})
+    assert(mo.get_state().backend == "full" and mo.best_guidance_point("surface","poi_livingtree",0,0,u_player) == 180)
     mo.ingest_local_survey("w1", "surface", nil, {}, {}, {}, {{prefab="livingtree",x=13,z=4}}, {}, u_player, {}, {})
-    assert(mo.best_guidance_point("surface","livingtree",0,0,u_player) == 13)
+    assert(mo.get_state().witnessed ~= nil and not mo.get_state().completed)
+    for _, v3_ch in ipairs({"poi_mandrake", "poi_junkyard", "poi_terrarium", "poi_crabking", "poi_pearl", "poi_moon_quay", "poi_mangroves", "biome_moonstone_forest", "biome_mandrake_forest", "biome_deep_forest", "biome_triple_mactusk", "biome_ocean_waterlogged"}) do
+        assert(mo.set_selected_target(v3_ch), "v3 surface channel must be selectable: " .. v3_ch)
+    end
     -- Dead beefalo must NOT falsely mark poi_beefalo witnessed!
     mo.set_selected_target("poi_beefalo")
     assert(mo.get_state().witnessed == nil, "#449 Case 8: Dead beefalo must NOT falsely mark poi_beefalo witnessed")

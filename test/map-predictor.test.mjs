@@ -6,7 +6,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_POI_WATCH, RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
+import { DEFAULT_POI_WATCH, RevealedTileMap, MapPredictorClient, lookupFrontierBonus, resolveFindPoiSpec, resolveTargetChannel, targetForGoal, worldToTile } from '../src/map-predictor.mjs';
 import { GameBridge } from '../src/bridge.mjs';
 import { createMcp } from '../src/tools.mjs';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -62,14 +62,34 @@ test('RevealedTileMap tracks uncapped revealed tiles and detects odd/even tile p
   assert.equal(tile256?.[3], 1, 'latest observation (passable=true) must win on A->B->A flush');
 });
 
-test('targetForGoal and resolveFindPoiSpec validate shard-specific aliases and reject invalid targets', () => {
+test('targetForGoal and resolveFindPoiSpec validate shard-specific v3 aliases and reject invalid targets', () => {
   assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'pig_king' }), { target: 'poi_pigking', need: 'pig_king' });
   assert.deepEqual(targetForGoal('surface', { type: 'gather', product: 'goldnugget', count: 4 }), { target: 'poi_gold_rock', need: 'goldnugget' });
+  assert.deepEqual(targetForGoal('surface', { type: 'gather', product: 'livinglog', count: 2 }), { target: 'poi_livingtree', need: 'livinglog' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'livingtree' }), { target: 'poi_livingtree', need: 'livingtree' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'mandrake' }), { target: 'poi_mandrake', need: 'mandrake' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'junkyard' }), { target: 'poi_junkyard', need: 'junkyard' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'terrarium' }), { target: 'poi_terrarium', need: 'terrarium' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'crab king' }), { target: 'poi_crabking', need: 'crab king' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'pearl' }), { target: 'poi_pearl', need: 'pearl' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'moon quay' }), { target: 'poi_moon_quay', need: 'moon quay' });
+  assert.deepEqual(targetForGoal('surface', { type: 'find_poi', target: 'mangroves' }), { target: 'poi_mangroves', need: 'mangroves' });
+  assert.deepEqual(targetForGoal('caves', { type: 'find_poi', target: 'labyrinth gateway' }), { target: 'poi_labyrinth_gateway', need: 'labyrinth gateway' });
+  assert.deepEqual(targetForGoal('caves', { type: 'find_poi', target: 'labyrinth approach' }), { target: 'biome_labyrinth_approach', need: 'labyrinth approach' });
+  assert.deepEqual(targetForGoal('caves', { type: 'find_poi', target: 'toadstool mud' }), { target: 'biome_toadstool_mud', need: 'toadstool mud' });
   assert.equal(targetForGoal('caves', { type: 'labyrinth' }), null, 'labyrinth uses labyrinthStep and should not request unused predictions');
   assert.deepEqual(targetForGoal('caves', { type: 'scout', prefab: 'lichen' }), { target: 'poi_lichen', need: 'lichen' });
+  assert.equal(resolveTargetChannel('surface', 'forest'), 'biome_forest_all');
+  assert.equal(resolveTargetChannel('surface', 'moonstone forest'), 'biome_moonstone_forest');
+  assert.equal(resolveTargetChannel('surface', 'mandrake forest'), 'biome_mandrake_forest');
+  assert.equal(resolveTargetChannel('surface', 'deep forest'), 'biome_deep_forest');
+  assert.equal(resolveTargetChannel('surface', 'triple mactusk'), 'biome_triple_mactusk');
+  assert.equal(resolveTargetChannel('surface', 'waterlogged'), 'biome_ocean_waterlogged');
+  assert.equal(resolveTargetChannel('caves', 'labyrinth gateway'), 'poi_labyrinth_gateway');
   assert.equal(resolveFindPoiSpec('surface', 'poi_'), null);
   assert.equal(resolveFindPoiSpec('surface', 'ancient_guardian'), null);
   assert.equal(resolveFindPoiSpec('caves', 'ancient_guardian')?.channel, 'poi_ancient_guardian');
+  assert.equal(resolveFindPoiSpec('caves', 'labyrinth_gateway')?.confirmedLabyrinth, true);
   assert.deepEqual(worldToTile(0, 0, 425, 425), [213, 213]);
   assert.deepEqual(worldToTile(0, 0, 454, 454), [227, 227]);
 });
@@ -908,6 +928,33 @@ test('dst_predict_map prefers healthy HTTP :8768 in auto mode, falls back to in-
     assert.equal(recoveredRes.isError, undefined);
     assert.equal(recoveredRes.structuredContent.backend, 'http');
     assert.equal(httpCalls.length, 7);
+
+    // 9. Preserve 3e70266 guard: HUD oracleOverlay=true refreshes MUST NOT overwrite map_guidance summary!
+    const wk = bridge.tasks.navigationKey;
+    const beforeSummary = bridge.tasks.mapPredictor.getLastSummary(wk);
+    assert.ok(beforeSummary?.targets?.poi_pigking);
+    bridge.tasks.mapPredictor.fetchImpl = async () => ({
+      ok: true,
+      async json() {
+        return {
+          shard: 'surface',
+          backend: 'http',
+          predictions: { poi_livingtree: { channel: 'poi_livingtree', kind: 'poi', max_fog_prob: 0.66, peaks: [], heat: [], ranked_frontiers: [] } },
+        };
+      },
+    });
+    await bridge.tasks.mapPredictor.predict({
+      worldKey: wk,
+      shard: 'surface',
+      player: { x: 4, z: -8 },
+      frontiers: [],
+      targets: ['poi_livingtree'],
+      backend: 'http',
+      oracleOverlay: true,
+    });
+    const afterSummary = bridge.tasks.mapPredictor.getLastSummary(wk);
+    assert.ok(afterSummary?.targets?.poi_pigking, 'oracleOverlay=true must preserve prior map_guidance');
+    assert.equal(afterSummary?.targets?.poi_livingtree, undefined, 'oracleOverlay=true must not clobber map_guidance');
   } finally {
     await client.close();
     await server.close();

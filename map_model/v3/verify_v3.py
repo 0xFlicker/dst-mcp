@@ -66,6 +66,14 @@ class TestMapModelV3(unittest.TestCase):
         self.assertEqual(resolve_target_alias_v3("caves", "labyrinth approach"), "biome_labyrinth_approach")
         self.assertEqual(resolve_target_alias_v3("caves", "toadstool mud"), "biome_toadstool_mud")
         self.assertEqual(resolve_target_alias_v3("caves", "toadstool cave"), "biome_toadstool_cave")
+        self.assertEqual(resolve_target_alias_v3("caves", "light bubls"), "poi_lightbulb")
+        self.assertEqual(resolve_target_alias_v3("caves", "ancient psuedo sciene station"), "poi_ancient_altar")
+        self.assertEqual(resolve_target_alias_v3("caves", "ruins sacred"), "biome_ruins_sacred")
+        self.assertEqual(resolve_target_alias_v3("caves", "blue mushroom"), "biome_blue_mushtree")
+        self.assertEqual(resolve_target_alias_v3("surface", "pig houses"), "poi_pighouse")
+        self.assertEqual(resolve_target_alias_v3("surface", "gold rocks"), "poi_gold_rock")
+        self.assertEqual(resolve_target_alias_v3("surface", "forest"), "biome_forest_all")
+        self.assertEqual(TAXONOMY_HASH_V3, "f45853067b132027")
 
     def test_passable_labyrinth_connectivity_excludes_chasms_and_finds_multiple_bridges(self) -> None:
         h, w = 64, 64

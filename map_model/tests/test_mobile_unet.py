@@ -10,6 +10,7 @@ import time
 import unittest
 from pathlib import Path
 
+import numpy as np
 import torch
 
 from map_model.export_lua import (
@@ -17,6 +18,12 @@ from map_model.export_lua import (
     _lua_escape,
     export_mobile_unet_to_lua,
     verify_lua_bundle_in_dst,
+)
+from map_model.fog_sim import build_input_tensors
+from map_model.frontier_planner import (
+    compute_geodesic_distance,
+    extract_top_peaks,
+    rank_frontiers_for_target,
 )
 from map_model.generate_maps import resolve_dst_server_bin
 from map_model.mobile_unet import (
@@ -31,7 +38,6 @@ from map_model.mobile_unet import (
     pool_targets_to_grid,
     save_mobile_checkpoint,
 )
-from map_model.serve import MapPredictionEngine
 from map_model.taxonomy import (
     CAVES_BIOMES,
     CAVES_POIS,
@@ -40,7 +46,12 @@ from map_model.taxonomy import (
     SURFACE_POIS,
     TAXONOMY_HASH,
     TILE_VOCAB_SIZE,
+    get_shard_spec,
+    pad_offset,
+    resolve_target_alias,
+    tile_id_to_vocab,
     tile_to_world,
+    world_to_tile,
 )
 from map_model.unet import count_parameters
 
@@ -484,30 +495,63 @@ class TestMobileUNet(unittest.TestCase):
 
             targets = ["poi_pigking", "pig house", "gold", "biome_pig_king"]
 
-            # Run Python reference `MapPredictionEngine._predict_admitted` using the EXACT same MobileUNet
-            engine = MapPredictionEngine.__new__(MapPredictionEngine)
-            engine.device = torch.device("cpu")
-            engine.model_dir = td_path
-            engine.models = {"surface": s_model, "caves": c_model}
-            engine.metadata = {}
-            engine._lock = threading.Lock()
-            engine._admit = threading.BoundedSemaphore(2)
-            engine.requests = 0
-            engine.total_ms = 0.0
-
-            py_res = engine._predict_admitted(
-                {
-                    "shard": "surface",
-                    "width": width,
-                    "height": height,
-                    "player": {"x": player_wx, "z": player_wz},
-                    "revealed_tiles": revealed_tiles,
-                    "witnessed_pois": witnessed_pois,
-                    "frontiers": frontiers,
-                    "targets": targets,
-                    "top_k": 5,
+            # Run Python reference using the EXACT same v2 MobileUNet + frontier_planner
+            spec_s = get_shard_spec("surface")
+            tv_arr = np.zeros((height, width), dtype=np.int64)
+            pass_arr = np.zeros((height, width), dtype=np.uint8)
+            road_arr = np.zeros((height, width), dtype=np.uint8)
+            rev_arr = np.zeros((height, width), dtype=np.uint8)
+            for tx, ty, tid, is_p, is_r in revealed_tiles:
+                rev_arr[ty, tx] = 1
+                tv_arr[ty, tx] = tile_id_to_vocab(tid)
+                pass_arr[ty, tx] = 1 if is_p else 0
+                if is_r:
+                    road_arr[ty, tx] = 1
+            w_pois = np.zeros((len(spec_s.pois), height, width), dtype=np.float32)
+            spawn_yx = None
+            for tx, ty, pf in witnessed_pois:
+                if rev_arr[ty, tx]:
+                    pidx = spec_s.prefab_to_poi_idx.get(pf)
+                    if pidx is not None:
+                        w_pois[pidx, ty, tx] = 1.0
+                    if pf in spec_s.spawn_prefabs and spawn_yx is None:
+                        spawn_yx = (ty, tx)
+            ptx, pty = world_to_tile(player_wx, player_wz, width, height)
+            player_yx = (pty, ptx)
+            tv_pad, cf_pad = build_input_tensors(tv_arr, pass_arr, road_arr, rev_arr, w_pois, spawn_yx, player_yx, PAD_SIZE)
+            with torch.no_grad():
+                b_lg, p_lg = s_model(torch.from_numpy(tv_pad).unsqueeze(0), torch.from_numpy(cf_pad).unsqueeze(0))
+                b_pr = torch.sigmoid(b_lg.float())[0].numpy()
+                p_pr = torch.sigmoid(p_lg.float())[0].numpy()
+            py_o, px_o = pad_offset(height, PAD_SIZE), pad_offset(width, PAD_SIZE)
+            b_pr = b_pr[:, py_o : py_o + height, px_o : px_o + width]
+            p_pr = p_pr[:, py_o : py_o + height, px_o : px_o + width]
+            fog_m = (1 - rev_arr).astype(np.float32)
+            geo = compute_geodesic_distance(pass_arr, road_arr, player_yx)
+            b_idx_map = {n: i for i, n in enumerate(spec_s.biomes)}
+            p_idx_map = {n: i for i, n in enumerate(spec_s.pois)}
+            py_preds = {}
+            for q in targets:
+                canon = resolve_target_alias("surface", q)
+                assert canon is not None
+                if canon in b_idx_map:
+                    pmap, kind = b_pr[b_idx_map[canon]], "biome"
+                else:
+                    pmap, kind = p_pr[p_idx_map[canon]], "poi"
+                py_preds[q] = {
+                    "channel": canon,
+                    "kind": kind,
+                    "max_fog_prob": round(float((pmap * fog_m).max()), 4),
+                    "peaks": extract_top_peaks(pmap, fog_m, width=width, height=height, top_k=5),
+                    "ranked_frontiers": rank_frontiers_for_target(
+                        pmap, fog_m, geo, player_yx, frontiers, width=width, height=height, passable=pass_arr, revealed=rev_arr
+                    )[:12],
                 }
-            )
+            py_res = {
+                "revealed_tiles": int(rev_arr.sum()),
+                "revealed_land_tiles": int((rev_arr & pass_arr).sum()),
+                "predictions": py_preds,
+            }
 
             # Build Lua test payload & strict `strict.lua` + `setfenv` `modimport` harness
             test_payload = {

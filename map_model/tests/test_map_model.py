@@ -74,6 +74,14 @@ from map_model.train import (
     supports_bf16 as train_supports_bf16,
 )
 from map_model.unet import MapUNet
+from map_model.v3.taxonomy import (
+    CAVES_BIOMES_V3,
+    CAVES_POIS_V3,
+    SURFACE_BIOMES_V3,
+    SURFACE_POIS_V3,
+    TAXONOMY_HASH_V3,
+)
+from map_model.v3.train import save_checkpoint_v3
 
 
 class TestMapModel(unittest.TestCase):
@@ -1402,13 +1410,13 @@ with tempfile.TemporaryDirectory() as td:
     def test_serve_bounds_reject_oversized_collections(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             model = MapUNet(
-                cont_channels=6 + len(SURFACE_POIS),
-                num_biomes=len(SURFACE_BIOMES),
-                num_pois=len(SURFACE_POIS),
+                cont_channels=6 + len(SURFACE_POIS_V3),
+                num_biomes=len(SURFACE_BIOMES_V3),
+                num_pois=len(SURFACE_POIS_V3),
                 channels=(8, 16, 32, 48, 64),
                 bottleneck_layers=1,
             )
-            save_checkpoint(Path(td) / "surface_unet.pt", model, "surface", 1, {"val_loss": 1.0})
+            save_checkpoint_v3(Path(td) / "surface_unet_v3.pt", model, "surface", 1, {"val_loss": 1.0})
             eng = MapPredictionEngine(model_dir=Path(td), device="cpu")
             with self.assertRaisesRegex(ValueError, "frontiers must be a list"):
                 eng.predict({
@@ -1437,7 +1445,7 @@ with tempfile.TemporaryDirectory() as td:
                     "revealed_tiles": [[256, 256, 6, 1, 0]],
                     "witnessed_pois": [],
                     "frontiers": [{"x": 0, "z": 0, "heading_x": 1.0, "heading_z": 0.0}],
-                    "targets": ["grass"],
+                    "targets": ["grass", "livingtree"],
                 }).encode("utf-8")
                 req = urllib.request.Request(
                     f"http://127.0.0.1:{port}/predict",
@@ -1448,7 +1456,10 @@ with tempfile.TemporaryDirectory() as td:
                 with urllib.request.urlopen(req, timeout=5) as resp:
                     self.assertEqual(resp.status, 200)
                     parsed = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(parsed["format_version"], 3)
+                    self.assertEqual(parsed["taxonomy_hash"], TAXONOMY_HASH_V3)
                     self.assertIn("grass", parsed["predictions"])
+                    self.assertEqual(parsed["predictions"]["livingtree"]["channel"], "poi_livingtree")
                     self.assertEqual(parsed["backend"], "http")
                     self.assertIn("alternative_frontiers", parsed["predictions"]["grass"])
             finally:
@@ -1566,43 +1577,92 @@ with tempfile.TemporaryDirectory() as td:
         alts = select_alternative_frontiers(clustered, max_items=3)
         self.assertEqual([a["index"] for a in alts], [0, 2, 3])
 
-    def test_serve_v2_aliases_visited_branches_and_taxonomy_hash_locked(self) -> None:
-        # TAXONOMY_HASH MUST remain locked to MapUNet v2 checkpoints!
+    def test_serve_pure_v3_channels_aliases_and_no_v2_fallback(self) -> None:
+        # Both v2 (MobileUNet) and v3 taxonomy hashes remain deterministic and distinct.
         self.assertEqual(TAXONOMY_HASH, "3ad1b680272899b5")
-        with tempfile.TemporaryDirectory() as td:
-            s_model = MapUNet(
+        self.assertEqual(TAXONOMY_HASH_V3, "f45853067b132027")
+
+        # Pure v3 server MUST NOT load legacy v2 surface_unet.pt checkpoints!
+        with tempfile.TemporaryDirectory() as v2_td:
+            v2_model = MapUNet(
                 cont_channels=6 + len(SURFACE_POIS),
                 num_biomes=len(SURFACE_BIOMES),
                 num_pois=len(SURFACE_POIS),
                 channels=(8, 16, 32, 48, 64),
                 bottleneck_layers=1,
             )
-            c_model = MapUNet(
-                cont_channels=6 + len(CAVES_POIS),
-                num_biomes=len(CAVES_BIOMES),
-                num_pois=len(CAVES_POIS),
+            save_checkpoint(Path(v2_td) / "surface_unet.pt", v2_model, "surface", 1, {"val_loss": 1.0})
+            v2_eng = MapPredictionEngine(model_dir=Path(v2_td), device="cpu")
+            self.assertEqual(v2_eng.health()["loaded_shards"], [])
+            with self.assertRaisesRegex(ValueError, "surface_unet_v3\\.pt"):
+                v2_eng.predict({"shard": "surface", "revealed_tiles": [], "witnessed_pois": []})
+
+        with tempfile.TemporaryDirectory() as td:
+            s_model = MapUNet(
+                cont_channels=6 + len(SURFACE_POIS_V3),
+                num_biomes=len(SURFACE_BIOMES_V3),
+                num_pois=len(SURFACE_POIS_V3),
                 channels=(8, 16, 32, 48, 64),
                 bottleneck_layers=1,
             )
-            save_checkpoint(Path(td) / "surface_unet.pt", s_model, "surface", 1, {"val_loss": 1.0})
-            save_checkpoint(Path(td) / "caves_unet.pt", c_model, "caves", 1, {"val_loss": 1.0})
+            c_model = MapUNet(
+                cont_channels=6 + len(CAVES_POIS_V3),
+                num_biomes=len(CAVES_BIOMES_V3),
+                num_pois=len(CAVES_POIS_V3),
+                channels=(8, 16, 32, 48, 64),
+                bottleneck_layers=1,
+            )
+            save_checkpoint_v3(Path(td) / "surface_unet_v3.pt", s_model, "surface", 29, {"val_loss": 0.51})
+            save_checkpoint_v3(Path(td) / "caves_unet_v3.pt", c_model, "caves", 30, {"val_loss": 0.57})
             eng = MapPredictionEngine(model_dir=Path(td), device="cpu")
+            health = eng.health()
+            self.assertEqual(health["format_version"], 3)
+            self.assertEqual(health["taxonomy_hash"], TAXONOMY_HASH_V3)
+            self.assertEqual(health["loaded_shards"], ["caves", "surface"])
 
-            # Surface newly exposed v2 channel: biome_pig_village
+            # Surface v3 channels + aliases (forest subtypes, livingtree, mandrake, junkyard, terrarium, ocean POIs)
             s_res = eng.predict({
                 "shard": "surface",
                 "revealed_tiles": [[256, 256, 6, 1, 0], [257, 256, 6, 1, 0]],
-                "witnessed_pois": [],
+                "witnessed_pois": [[256, 256, "livingtree"], [257, 256, "mandrake_planted"]],
                 "player": {"x": 0.0, "z": 0.0},
                 "frontiers": [{"x": 4.0, "z": 0.0}],
                 "visited_branches": [{"x": 4.0, "z": 0.0, "visits": 2}],
-                "targets": ["pig village"],
+                "targets": [
+                    "pig village",
+                    "livingtree",
+                    "mandrake",
+                    "scrappy werepig",
+                    "terrarium",
+                    "moonstone forest",
+                    "mandrake forest",
+                    "forest",
+                    "crab king",
+                    "pearl",
+                    "moon quay",
+                    "mangroves",
+                ],
+                "oracle_overlay": True,
             })
             self.assertEqual(s_res["backend"], "http")
+            self.assertEqual(s_res["format_version"], 3)
+            self.assertEqual(s_res["taxonomy_hash"], TAXONOMY_HASH_V3)
             self.assertEqual(s_res["predictions"]["pig village"]["channel"], "biome_pig_village")
+            self.assertEqual(s_res["predictions"]["livingtree"]["channel"], "poi_livingtree")
+            self.assertEqual(s_res["predictions"]["mandrake"]["channel"], "poi_mandrake")
+            self.assertEqual(s_res["predictions"]["scrappy werepig"]["channel"], "poi_junkyard")
+            self.assertEqual(s_res["predictions"]["terrarium"]["channel"], "poi_terrarium")
+            self.assertEqual(s_res["predictions"]["moonstone forest"]["channel"], "biome_moonstone_forest")
+            self.assertEqual(s_res["predictions"]["mandrake forest"]["channel"], "biome_mandrake_forest")
+            self.assertEqual(s_res["predictions"]["forest"]["channel"], "biome_forest_all")
+            self.assertEqual(s_res["predictions"]["crab king"]["channel"], "poi_crabking")
+            self.assertEqual(s_res["predictions"]["pearl"]["channel"], "poi_pearl")
+            self.assertEqual(s_res["predictions"]["moon quay"]["channel"], "poi_moon_quay")
+            self.assertEqual(s_res["predictions"]["mangroves"]["channel"], "poi_mangroves")
             self.assertEqual(len(s_res["predictions"]["pig village"]["alternative_frontiers"]), 1)
+            self.assertIsInstance(s_res["predictions"]["livingtree"]["heat"], list)
 
-            # Caves newly exposed v2 channels
+            # Caves v3 channels + aliases (labyrinth gateway, labyrinth approach, toadstool splits, ruins sub-biomes)
             c_res = eng.predict({
                 "shard": "caves",
                 "revealed_tiles": [[256, 256, 17, 1, 0], [257, 256, 17, 1, 0]],
@@ -1610,18 +1670,32 @@ with tempfile.TemporaryDirectory() as td:
                 "player": {"x": 0.0, "z": 0.0},
                 "frontiers": [{"x": 4.0, "z": 0.0}],
                 "targets": [
+                    "labyrinth gateway",
+                    "labyrinth approach",
+                    "toadstool mud",
+                    "toadstool cave",
                     "ruins sacred",
                     "ruins military",
                     "ruins wilds",
                     "ruins village",
                     "blue mushroom",
+                    "ancient guardian",
+                    "ancient altar",
+                    "toadstool",
                 ],
             })
+            self.assertEqual(c_res["predictions"]["labyrinth gateway"]["channel"], "poi_labyrinth_gateway")
+            self.assertEqual(c_res["predictions"]["labyrinth approach"]["channel"], "biome_labyrinth_approach")
+            self.assertEqual(c_res["predictions"]["toadstool mud"]["channel"], "biome_toadstool_mud")
+            self.assertEqual(c_res["predictions"]["toadstool cave"]["channel"], "biome_toadstool_cave")
             self.assertEqual(c_res["predictions"]["ruins sacred"]["channel"], "biome_ruins_sacred")
             self.assertEqual(c_res["predictions"]["ruins military"]["channel"], "biome_ruins_military")
             self.assertEqual(c_res["predictions"]["ruins wilds"]["channel"], "biome_ruins_wilds")
             self.assertEqual(c_res["predictions"]["ruins village"]["channel"], "biome_ruins_village")
             self.assertEqual(c_res["predictions"]["blue mushroom"]["channel"], "biome_blue_mushtree")
+            self.assertEqual(c_res["predictions"]["ancient guardian"]["channel"], "poi_ancient_guardian")
+            self.assertEqual(c_res["predictions"]["ancient altar"]["channel"], "poi_ancient_altar")
+            self.assertEqual(c_res["predictions"]["toadstool"]["channel"], "poi_toadstool")
 
             # Bounds validation on visited_branches
             with self.assertRaisesRegex(ValueError, "visited_branches"):
