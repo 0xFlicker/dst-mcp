@@ -267,7 +267,6 @@ pub struct ClientHazardSnap {
     pub guid: Guid,
     pub prefab: String,
     pub x: f32,
-    #[serde(default)]
     pub y: f32,
     pub z: f32,
     pub vx: f32,
@@ -287,7 +286,6 @@ pub struct ClientLootSnap {
     pub guid: Guid,
     pub prefab: String,
     pub x: f32,
-    #[serde(default)]
     pub y: f32,
     pub z: f32,
     pub stack_size: u32,
@@ -695,9 +693,12 @@ impl ZeroCheatView {
             rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
         });
 
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r35_sq = 3.5_f32 * 3.5_f32;
         let needs_fuel = |h: &ClientHazardSnap, d: f64| -> bool {
             let gl_r = f64::from(h.radius);
-            if d > max_ground_dist || gl_r <= min_ground_radius {
+            let d2_f32 = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
+            if d2_f32 > r35_sq || d > max_ground_dist || gl_r <= min_ground_radius {
                 return false;
             }
             let gl_pct = ((gl_r - 3.0_f64) / 2.0_f64).clamp(0.0, 1.0);
@@ -757,22 +758,60 @@ impl ZeroCheatView {
             .any(|(l, kind, dist)| l.guid == loot_guid && l.can_see && dist <= 8.0_f64 && kind == 0)
     }
 
-    /// Canonical `ag_v2` visible shadows (`<= 30.0u`) and `spider_dropper` mobs (`<= 30.0u`,
-    /// deduplicated across `shadows` and `mobs`), computed in exact `f64` and sorted stably by
-    /// distance only (`F-012`, `F-098`, `F-101`).
+    /// Canonical visible Ancient Guardian (`minotaur`) within the `48.0u` `f32` 3D
+    /// `FindEntities` query sphere (`d2_f32 <= 48.0^2`) and `48.0u` `f64` XZ cutoff (`F-104`,
+    /// `F-105`), shared across [`AgV2ObsTracker`], [`ZeroCheatView::to_ag_frame_json`], and
+    /// [`ZeroCheatView::resolve_ag_attack_target`] (preferring attackable living Guardians first,
+    /// then non-attackable living, then dead Guardians for death-state obs, all via
+    /// `select_nearest_with_d2_tiebreak`).
+    pub(crate) fn visible_ag_guardian(&self) -> Option<&ClientEntitySnap> {
+        let p = &self.player;
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r32_sq = 48.0_f32 * 48.0_f32;
+        let mut attackable_living: Vec<(&ClientEntitySnap, f32, f64)> = Vec::new();
+        let mut other_living: Vec<(&ClientEntitySnap, f32, f64)> = Vec::new();
+        let mut dead: Vec<(&ClientEntitySnap, f32, f64)> = Vec::new();
+        for m in self
+            .mobs
+            .iter()
+            .filter(|m| m.prefab == "minotaur" && m.can_see)
+        {
+            let d2_f32 = Vec3::new(m.x, m.y, m.z).dist_sq(p_center);
+            let d2_f64 = dist_sq_xz_f64(m.x, m.z, p.x, p.z);
+            if d2_f32 <= r32_sq && d2_f64.sqrt() <= 48.0_f64 {
+                if m.is_dead {
+                    dead.push((m, d2_f32, d2_f64));
+                } else if entity_can_attack_canonical(m) {
+                    attackable_living.push((m, d2_f32, d2_f64));
+                } else {
+                    other_living.push((m, d2_f32, d2_f64));
+                }
+            }
+        }
+        select_nearest_with_d2_tiebreak(&attackable_living, |m| m.guid.0)
+            .or_else(|| select_nearest_with_d2_tiebreak(&other_living, |m| m.guid.0))
+            .or_else(|| select_nearest_with_d2_tiebreak(&dead, |m| m.guid.0))
+    }
+
+    /// Canonical `ag_v2` visible shadows (`<= 30.0u` 3D & XZ) and `spider_dropper` mobs
+    /// (`<= 30.0u` 3D & XZ, deduplicated across `shadows` and `mobs`), computed in exact `f64`
+    /// and sorted stably by distance only (`F-012`, `F-098`, `F-101`, `F-105`).
     ///
     /// Preserves stable distance-only ordering matching `to_ag_frame_json` and sibling
-    /// `ag_lua_runtime.lua:1717-1723,2119-2125`, while keeping RPC near-tie GUID selection
-    /// separate in [`ZeroCheatView::resolve_ag_attack_target`].
+    /// `ag_lua_runtime.lua:1717-1723,2119-2125`, while enforcing the `30.0u` 3D `FindEntities`
+    /// sphere shared with [`ZeroCheatView::resolve_ag_attack_target`].
     pub(crate) fn ag_visible_shadows_and_spiders(
         &self,
     ) -> (RankedEntityList<'_>, RankedEntityList<'_>) {
         let p = &self.player;
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r32_sq = 30.0_f32 * 30.0_f32;
         let mut sh_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
         let mut spdr_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
         for s in self.shadows.iter().filter(|s| s.can_see && !s.is_dead) {
+            let d2_f32 = Vec3::new(s.x, s.y, s.z).dist_sq(p_center);
             let d = dist_xz_f64(s.x, s.z, p.x, p.z);
-            if d > 30.0_f64 {
+            if d2_f32 > r32_sq || d > 30.0_f64 {
                 continue;
             }
             if s.prefab == "spider_dropper" {
@@ -794,8 +833,9 @@ impl ZeroCheatView {
             .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper")
         {
             if !spdr_recs.iter().any(|(s, _)| s.guid == m.guid) {
+                let d2_f32 = Vec3::new(m.x, m.y, m.z).dist_sq(p_center);
                 let d = dist_xz_f64(m.x, m.z, p.x, p.z);
-                if d <= 30.0_f64 {
+                if d2_f32 <= r32_sq && d <= 30.0_f64 {
                     spdr_recs.push((m, d));
                 }
             }
@@ -1273,11 +1313,11 @@ impl ZeroCheatView {
     /// expected by unmodified `dst-mcp/mod/scripts/dst_mcp/ag_lua_runtime.lua::step_frame`.
     pub fn to_ag_frame_json(&self, session_id: &str, rpcs: &[Value]) -> Value {
         let p = &self.player;
-        // F-006: Exclude invisible (`can_see == false`) entities before serialization.
+        // F-006 & F-105: Exclude invisible (`can_see == false`) and out-of-48u-3D-sphere Guardians
+        // (`ag_host.lua:389`) before serialization so Lua, native mask, and RPC verb 1 agree 100%.
+        let p_center = Vec3::new(p.x, 0.0, p.z);
         let ag_val = self
-            .mobs
-            .iter()
-            .find(|m| m.prefab == "minotaur" && m.can_see)
+            .visible_ag_guardian()
             .map(|m| {
                 // F-014: Unmodified `ag_lua_runtime.lua:2232-2238` inspects `ag.can_see` ONLY to
                 // gate `ATTACK_AG` (`vm[2]`), while encoding `obs[37..59]` directly from `ag.x/z`.
@@ -1318,19 +1358,25 @@ impl ZeroCheatView {
             })
             .collect();
 
-        // F-012 & F-014: Serialize visible non-dead shadows AND visible non-dead `spider_dropper`
-        // mobs (deduplicated by GUID) so the Lua AG projection matches the native encoder 1:1.
+        // F-012, F-014, F-105: Serialize visible non-dead shadows AND `spider_dropper` mobs within
+        // the `30u` 3D query sphere (deduplicated by GUID) matching native encoder & RPC 1:1.
+        let r30_sq = 30.0_f32 * 30.0_f32;
         let mut seen_shadow_guids: HashSet<Guid> = HashSet::new();
         let mut shadows: Vec<Value> = Vec::new();
         let shadow_iter = self
             .shadows
             .iter()
-            .filter(|s| s.can_see && !s.is_dead)
-            .chain(
-                self.mobs
-                    .iter()
-                    .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper"),
-            );
+            .filter(|s| {
+                s.can_see
+                    && !s.is_dead
+                    && Vec3::new(s.x, s.y, s.z).dist_sq(p_center) <= r30_sq
+            })
+            .chain(self.mobs.iter().filter(|m| {
+                m.can_see
+                    && !m.is_dead
+                    && m.prefab == "spider_dropper"
+                    && Vec3::new(m.x, m.y, m.z).dist_sq(p_center) <= r30_sq
+            }));
         for s in shadow_iter {
             if !seen_shadow_guids.insert(s.guid) {
                 continue;
@@ -1975,6 +2021,7 @@ impl CombatV2ObsTracker {
             x: f64,
             z: f64,
             dist: f64,
+            within_pickup_3d: bool,
             vx: f32,
             vz: f32,
             radius: f32,
@@ -2049,6 +2096,7 @@ impl CombatV2ObsTracker {
                         x: hx_f64,
                         z: hz_f64,
                         dist: hdist,
+                        within_pickup_3d: false,
                         vx: (16.0_f64 * fcos_f64) as f32,
                         vz: (16.0_f64 * fsin_f64) as f32,
                         radius: 2.5,
@@ -2072,6 +2120,7 @@ impl CombatV2ObsTracker {
                     x: mx_f64,
                     z: mz_f64,
                     dist: mdist_f64,
+                    within_pickup_3d: false,
                     vx: m.vx,
                     vz: m.vz,
                     radius: 3.0,
@@ -2114,6 +2163,8 @@ impl CombatV2ObsTracker {
         // Block 4: hazard_tokens[12, 16] (613..805) — visible + derived hazards with tracked age!
         // F-083: Keep `CombatHazardEntry.dist` in exact `f64` through sorting and threshold checks
         // (`<= 3.5_f64`) matching Lua IEEE-754 doubles, narrowing to `f32` only for `out_obs`.
+        let p_center_3d = Vec3::new(p.x, 0.0, p.z);
+        let r35_sq = 3.5_f32 * 3.5_f32;
         let mut haz_recs: Vec<CombatHazardEntry> = Vec::new();
         for h in view.hazards.iter().filter(|h| h.can_see) {
             let dx = f64::from(h.x) - px_f64;
@@ -2134,6 +2185,7 @@ impl CombatV2ObsTracker {
             } else {
                 h.is_light_source
             };
+            let within_pickup_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center_3d) <= r35_sq;
             haz_recs.push(CombatHazardEntry {
                 id: h.guid.0.to_string(),
                 kid,
@@ -2141,6 +2193,7 @@ impl CombatV2ObsTracker {
                 x: f64::from(h.x),
                 z: f64::from(h.z),
                 dist: d_f64,
+                within_pickup_3d,
                 vx: h.vx,
                 vz: h.vz,
                 radius: h.radius,
@@ -2155,8 +2208,6 @@ impl CombatV2ObsTracker {
         let mut seen_haz_ids: HashSet<String> = HashSet::with_capacity(haz_recs.len());
         let mut fire_positions: Vec<(f64, f64)> = Vec::new();
         let mut has_ground_lantern_any = false;
-        let mut near_vis_lantern = false;
-        let mut near_vis_torch = false;
 
         for h in &haz_recs {
             seen_haz_ids.insert(h.id.clone());
@@ -2165,13 +2216,15 @@ impl CombatV2ObsTracker {
                 fire_positions.push((h.x, h.z));
             } else if h.kid == 10 {
                 has_ground_lantern_any = true;
-                if h.dist <= 3.5_f64 {
-                    near_vis_lantern = true;
-                }
-            } else if h.kid == 11 && h.is_active_or_landed && h.dist <= 3.5_f64 {
-                near_vis_torch = true;
             }
         }
+        // F-105: Share exact 3D + XZ pickup eligibility with `resolve_pickup_hazard`.
+        let near_vis_lantern = view
+            .resolve_pickup_hazard("lantern", 3.5_f64, 3.5_f32, false)
+            .is_some();
+        let near_vis_torch = view
+            .resolve_pickup_hazard("torch", 3.5_f64, 3.5_f32, true)
+            .is_some();
         self.haz_first_seen.retain(|k, _| seen_haz_ids.contains(k));
 
         haz_recs.sort_by(|a, b| {
@@ -2186,8 +2239,9 @@ impl CombatV2ObsTracker {
 
         for (slot, h) in haz_recs.iter().enumerate() {
             let b = 613 + slot * 16;
-            let is_inter =
-                h.dist <= 3.5_f64 && (h.kid == 10 || (h.kid == 11 && h.is_active_or_landed));
+            let is_inter = h.within_pickup_3d
+                && h.dist <= 3.5_f64
+                && (h.kid == 10 || (h.kid == 11 && h.is_active_or_landed));
             let age_secs = self
                 .haz_first_seen
                 .get(&h.id)
@@ -2482,10 +2536,9 @@ impl AgV2ObsTracker {
         };
 
         // Update Guardian animation elapsed & Phase-2 1.00s leap-lock state even if player dies.
-        let visible_ag = view
-            .mobs
-            .iter()
-            .find(|m| m.prefab == "minotaur" && m.can_see);
+        // F-105: Enforce the exact same `48u` 3D `FindEntities` sphere as `resolve_ag_attack_target(1)`
+        // and `to_ag_frame_json` (`ag_host.lua:389`).
+        let visible_ag = view.visible_ag_guardian();
         let (ag_vx, ag_vz) = if same_delivered_frame {
             if visible_ag.is_some() {
                 (self.last_ag_vx, self.last_ag_vz)
@@ -2591,40 +2644,36 @@ impl AgV2ObsTracker {
             out_obs[28 + i] = (view.clr8[i] / 20.0).clamp(0.0, 1.0);
         }
 
-        // 2. Ancient Guardian (`36..59`, 23 floats) — STRICTLY visible only, ZERO boss HP!
+        // 2. Ancient Guardian (`36..59`, 23 floats) — STRICTLY visible within 48u 3D & XZ, ZERO HP!
         let can_attack = !p_busy;
         if let Some(ag) = visible_ag {
             let dx_f64 = f64::from(ag.x) - f64::from(p.x);
             let dz_f64 = f64::from(ag.z) - f64::from(p.z);
             let gd = (dx_f64 * dx_f64 + dz_f64 * dz_f64).sqrt();
-            if gd <= 48.0_f64 {
-                let ag_rot = -f64::from(ag.rot_rad.to_degrees()).to_radians();
-                let is_p2 = ag.tags.iter().any(|t| t == "phase2" || t == "p2");
-                let oh = if ag.is_dead {
-                    10
-                } else {
-                    ag_anim_onehot_index(&ag.anim)
-                };
-                out_obs[36] = 1.0;
-                out_obs[37] = (dx_f64 / 25.0_f64) as f32;
-                out_obs[38] = (dz_f64 / 25.0_f64) as f32;
-                out_obs[39] = (gd / 25.0_f64) as f32;
-                out_obs[40] = ag_rot.cos() as f32;
-                out_obs[41] = ag_rot.sin() as f32;
-                out_obs[42] = ag_vx / 18.0;
-                out_obs[43] = ag_vz / 18.0;
-                out_obs[44] = f32::from(is_p2);
-                out_obs[45 + oh] = 1.0;
-                out_obs[56] = (ag_el / 10.0).min(2.0);
-                if self.leap_locked && !ag.is_dead {
-                    out_obs[57] = (self.leap_tx - p.x) / 25.0;
-                    out_obs[58] = (self.leap_tz - p.z) / 25.0;
-                }
-                if can_attack && entity_can_attack_canonical(ag) {
-                    out_verb_mask[1] = 1; // ATTACK_AG
-                }
+            let ag_rot = -f64::from(ag.rot_rad.to_degrees()).to_radians();
+            let is_p2 = ag.tags.iter().any(|t| t == "phase2" || t == "p2");
+            let oh = if ag.is_dead {
+                10
+            } else {
+                ag_anim_onehot_index(&ag.anim)
+            };
+            out_obs[36] = 1.0;
+            out_obs[37] = (dx_f64 / 25.0_f64) as f32;
+            out_obs[38] = (dz_f64 / 25.0_f64) as f32;
+            out_obs[39] = (gd / 25.0_f64) as f32;
+            out_obs[40] = ag_rot.cos() as f32;
+            out_obs[41] = ag_rot.sin() as f32;
+            out_obs[42] = ag_vx / 18.0;
+            out_obs[43] = ag_vz / 18.0;
+            out_obs[44] = f32::from(is_p2);
+            out_obs[45 + oh] = 1.0;
+            out_obs[56] = (ag_el / 10.0).min(2.0);
+            if self.leap_locked && !ag.is_dead {
+                out_obs[57] = (self.leap_tx - p.x) / 25.0;
+                out_obs[58] = (self.leap_tz - p.z) / 25.0;
             }
         }
+        out_verb_mask[1] = u8::from(can_attack && view.resolve_ag_attack_target(1).is_some());
 
         // 3. Pillars K=6 × 6 (`59..95`) — visible non-breaking only, sorted (falling first, dist)
         let mut pillar_recs: Vec<(&ClientEntitySnap, bool, bool, f64)> = view
@@ -2790,11 +2839,7 @@ impl AgV2ObsTracker {
             })
             .collect();
         torches.sort_by(|(_, da), (_, db)| da.total_cmp(db));
-        let mut has_near_torch = false;
-        for (slot, &(tc, td)) in torches.iter().take(4).enumerate() {
-            if tc.is_active_or_landed && td <= 3.2_f64 {
-                has_near_torch = true;
-            }
+        for (slot, &(tc, _)) in torches.iter().take(4).enumerate() {
             let base = 156 + slot * 4;
             out_obs[base] = 1.0;
             out_obs[base + 1] = (tc.x - p.x) / 25.0;
@@ -2805,9 +2850,8 @@ impl AgV2ObsTracker {
         // 9. Arena objectives (`190..196`): visible minotaurchest + dropperweb distance
         let mut can_open_chest = false;
         if let Some(chest) = view
-            .loot
-            .iter()
-            .find(|l| l.can_see && l.prefab == "minotaurchest")
+            .resolve_ag_chest()
+            .or_else(|| view.loot.iter().find(|l| l.can_see && l.prefab == "minotaurchest"))
         {
             let chest_clear = te_recs
                 .iter()
@@ -2816,7 +2860,7 @@ impl AgV2ObsTracker {
             out_obs[191] = (chest.x - p.x) / 25.0;
             out_obs[192] = (chest.z - p.z) / 25.0;
             out_obs[193] = f32::from(chest_clear);
-            if chest_clear && dist_xz_f64(chest.x, chest.z, p.x, p.z) <= 2.8_f64 {
+            if chest_clear && view.resolve_ag_chest().is_some() {
                 can_open_chest = true;
             }
         }
@@ -2832,7 +2876,13 @@ impl AgV2ObsTracker {
         // Exact canonical 18-verb mask (`ag_lua_runtime.lua` lines 2240..2325)
         let can_inv = !p_busy;
         let can_item = !p_busy && !p.attacking;
-        let near_gl = lanterns.iter().any(|(_, d)| *d <= 3.2_f64);
+        // F-105: Share exact 3D + XZ pickup gates with `resolve_pickup_hazard`.
+        let near_gl = view
+            .resolve_pickup_hazard("lantern", 3.2_f64, 3.5_f32, true)
+            .is_some();
+        let has_near_torch = view
+            .resolve_pickup_hazard("torch", 3.2_f64, 3.5_f32, true)
+            .is_some();
         let rope_cnt: u32 = p
             .inv
             .items

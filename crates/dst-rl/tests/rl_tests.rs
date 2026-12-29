@@ -5430,3 +5430,208 @@ fn test_f100_and_f104_r13_3d_hazard_height_3d_radius_and_multi_guardian_near_tie
     );
     let _ = l3_guid;
 }
+
+#[test]
+fn test_f105_and_f106_r14_3d_mask_lua_rpc_parity_and_strict_snapshot_y_deserialization() {
+    let make_ent = |prefab: &str, guid: u32, x: f32, y: f32, z: f32| ClientEntitySnap {
+        guid: Guid(guid),
+        prefab: prefab.to_owned(),
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 1.5,
+        anim: "idle".to_owned(),
+        anim_frame: 0,
+        tags: vec!["epic".to_owned(), "hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    };
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+
+    // Part 1 (F-105): Elevated Guardians outside the 48u 3D sphere (`(48, 1, 0)` -> 2305 > 2304,
+    // `(30, 40, 0)` -> 2500 > 2304) MUST be excluded across native obs/mask, `to_ag_frame_json`,
+    // unmodified sibling `ag_lua_runtime.lua`, AND RPC verb 1, while boundary control `(48, 0, 0)`
+    // (2304 <= 2304) MUST be included identically across all four!
+    for (gx, gy, expected_present) in [(48.0_f32, 1.0_f32, false), (30.0, 40.0, false), (48.0, 0.0, true)] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.hands = Some("hambat".to_owned());
+        view.player.hands_pct = 1.0;
+        view.player.inv.hambat_cnt = 1;
+        view.player.inv.hambat_pct = 1.0;
+        view.mobs.push(make_ent("minotaur", 501, gx, gy, 0.0));
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        let exp_f = f32::from(expected_present);
+        let exp_u = u8::from(expected_present);
+        assert_eq!(obs_r[36], exp_f, "F-105: Guardian obs[36] mismatch at ({gx}, {gy}, 0)");
+        assert_eq!(vm_r[1], exp_u, "F-105: Guardian ATTACK_AG mask mismatch at ({gx}, {gy}, 0)");
+
+        let fj = view.to_ag_frame_json("f105_r14", &[]);
+        assert_eq!(
+            !fj["ag"].is_null(),
+            expected_present,
+            "F-105: to_ag_frame_json ag presence mismatch at ({gx}, {gy}, 0)"
+        );
+
+        let rpcs = try_translate_ag_action(0, 1, &view).unwrap();
+        let has_atk = rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, .. } if action == "ATTACK"));
+        assert_eq!(has_atk, expected_present, "F-105: Guardian RPC mismatch at ({gx}, {gy}, 0)");
+
+        if rt_path.is_file() {
+            let lua = create_isolated_client_lua().unwrap();
+            let src = std::fs::read_to_string(&rt_path).unwrap();
+            let rt: mlua::Table = lua
+                .load(&src)
+                .set_name("ag_lua_runtime.lua")
+                .eval()
+                .unwrap();
+            let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+            let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let obs_l: mlua::Table = res.get("obs").unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+            for (i, &rv) in obs_r.iter().enumerate() {
+                let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+                assert!(
+                    (lv - f64::from(rv)).abs() < 1e-4,
+                    "F-105 ({gx},{gy}) obs[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+            for (i, &rv) in vm_r.iter().enumerate() {
+                let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+                assert_eq!(lv, rv, "F-105 ({gx},{gy}) vm[{i}] mismatch: rust={rv} lua={lv}");
+            }
+        } else {
+            skip_or_fail_live("F-105 R14 AG Lua check: sibling ag_lua_runtime.lua absent");
+        }
+    }
+
+    // Part 2 (F-105): Elevated shadow `(30, 1, 0)` (901 > 900) vs boundary control `(30, 0, 0)`
+    // and elevated Combat lantern `(3.5, 0.5, 0)` (12.5 > 12.25) MUST keep masks, Lua frame, and
+    // RPC translation in lockstep!
+    for (sy, expected_sh) in [(1.0_f32, false), (0.0_f32, true)] {
+        let mut sh_view = ZeroCheatView::default();
+        sh_view.world.sim_t = 1.0;
+        sh_view.world.tick = 30;
+        sh_view.shadows.push(make_ent("terrorbeak", 502, 30.0, sy, 0.0));
+        let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
+        sh_view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+        assert_eq!(obs_a[95], f32::from(expected_sh));
+        assert_eq!(vm_a[2], u8::from(expected_sh));
+        let sh_fj = sh_view.to_ag_frame_json("f105_sh", &[]);
+        assert_eq!(sh_fj["shadows"].as_array().unwrap().len(), usize::from(expected_sh));
+        assert_eq!(sh_view.resolve_ag_attack_target(2).is_some(), expected_sh);
+        if rt_path.is_file() {
+            let lua = create_isolated_client_lua().unwrap();
+            let src = std::fs::read_to_string(&rt_path).unwrap();
+            let rt: mlua::Table = lua
+                .load(&src)
+                .set_name("ag_lua_runtime.lua")
+                .eval()
+                .unwrap();
+            let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+            let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &sh_fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+            assert_eq!(vm_l.raw_get::<u8>(3).unwrap(), u8::from(expected_sh));
+        }
+    }
+
+    // Multi-Guardian `noattack` + attackable priority: native, Lua frame, and RPC MUST agree.
+    let mut mg_view = ZeroCheatView::default();
+    mg_view.world.sim_t = 1.0;
+    mg_view.world.tick = 30;
+    let mut noatk_ag = make_ent("minotaur", 601, 10.0, 0.0, 0.0);
+    noatk_ag.tags.push("noattack".to_owned());
+    noatk_ag.can_attack = false;
+    mg_view.mobs.push(noatk_ag);
+    mg_view.mobs.push(make_ent("minotaur", 602, 20.0, 0.0, 0.0));
+    let mut obs_mg = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm_mg = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm_mg = [0u8; AG_V2_VERB_ACTIONS];
+    mg_view.encode_ag_v2(&mut obs_mg, &mut mm_mg, &mut vm_mg);
+    assert_eq!(vm_mg[1], 1);
+    let mg_fj = mg_view.to_ag_frame_json("f105_mg", &[]);
+    assert_eq!(mg_fj["ag"]["id"], "602");
+    assert_eq!(mg_fj["ag"]["can_see"], true);
+    assert_eq!(mg_view.resolve_ag_attack_target(1).unwrap().guid, Guid(602));
+
+    let mut c_haz = ZeroCheatView::default();
+    c_haz.player.inv.free_slots = 10;
+    c_haz.player.inv.bulb_cnt = 1;
+    c_haz.hazards.push(ClientHazardSnap {
+        guid: Guid(503),
+        prefab: "lantern".to_owned(),
+        x: 3.5,
+        y: 0.5,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0,
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: true,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    });
+    let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+    c_haz.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+    assert_eq!(obs_c[613 + 10], 0.0, "F-105: elevated (3.5,0.5,0) lantern is_inter must be 0");
+    assert_eq!(vm_c[combat_verb::PICKUP_LANTERN as usize], 0);
+    assert_eq!(vm_c[combat_verb::REFUEL_LANTERN as usize], 0);
+    assert!(c_haz.resolve_pickup_hazard("lantern", 3.5_f64, 3.5_f32, false).is_none());
+    assert!(c_haz.resolve_refuelable_lantern(3.5, 0.2, false).is_none());
+
+    // Part 3 (F-106): Missing `y` field MUST fail fast during JSON deserialization of both
+    // `ClientHazardSnap` and `ClientLootSnap` (no silent default to `0.0`).
+    let missing_y_hazard = r#"{
+        "guid": 1, "prefab": "lantern", "x": 1.0, "z": 0.0,
+        "vx": 0.0, "vz": 0.0, "radius": 4.0,
+        "is_damaging": false, "is_light_source": true,
+        "is_active_or_landed": true, "is_interactable": true,
+        "is_destructible": false, "can_see": true
+    }"#;
+    let err_h = serde_json::from_str::<ClientHazardSnap>(missing_y_hazard).unwrap_err();
+    assert!(
+        err_h.to_string().contains("missing field `y`"),
+        "F-106: expected missing field `y` error for ClientHazardSnap, got: {err_h}"
+    );
+
+    let missing_y_loot = r#"{
+        "guid": 2, "prefab": "pigskin", "x": 1.0, "z": 0.0,
+        "stack_size": 1, "can_see": true
+    }"#;
+    let err_l = serde_json::from_str::<ClientLootSnap>(missing_y_loot).unwrap_err();
+    assert!(
+        err_l.to_string().contains("missing field `y`"),
+        "F-106: expected missing field `y` error for ClientLootSnap, got: {err_l}"
+    );
+}
