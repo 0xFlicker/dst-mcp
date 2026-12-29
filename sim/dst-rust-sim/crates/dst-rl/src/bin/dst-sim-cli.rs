@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
-use dst_rl::sim_bridge::update_darkness_ticks;
+use dst_rl::sim_bridge::{extract_native_actor_view, update_darkness_ticks};
 use dst_rl::{
     create_isolated_client_lua, dst_pool_create, dst_pool_destroy, dst_pool_id_ptr,
     dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_step, encode_native_v1,
@@ -390,18 +390,12 @@ fn profile_steps(
         let start = Instant::now();
         dst_rl::dispatch_client_rpc(sim, &rpc)?;
         let dispatched = Instant::now();
-        let mut view = None;
-        let mut ticks = Duration::ZERO;
         for _ in 0..2 {
-            let before_tick = Instant::now();
             sim.step_tick()?;
             darkness = update_darkness_ticks(sim, player, darkness);
-            ticks += before_tick.elapsed();
-            view = Some(dst_rl::extract_native_zero_cheat_view(
-                sim, player, None, darkness, task,
-            )?);
         }
-        let view = view.expect("two ticks per decision");
+        let stepped = Instant::now();
+        let view = extract_native_actor_view(sim, player, darkness, task)?;
         let extracted = Instant::now();
         std::hint::black_box(encode_native_v1(&view));
         let encoded = Instant::now();
@@ -409,8 +403,8 @@ fn profile_steps(
         let end = Instant::now();
         if i >= u64::from(warmup) {
             dispatch += dispatched - start;
-            tick_time += ticks;
-            extraction += (extracted - dispatched) - ticks;
+            tick_time += stepped - dispatched;
+            extraction += extracted - stepped;
             encoding += encoded - extracted;
             validation += end - encoded;
             total += end - start;
