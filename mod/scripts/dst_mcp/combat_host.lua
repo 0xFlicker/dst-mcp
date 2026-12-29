@@ -2803,9 +2803,11 @@ function M.bind(ctx)
                 combat_rl.action_hold_until = t + 0.45
             end
         elseif verb == 16 and combat_rl.allow_panflute and not busy and not active_item and t >= (combat_rl.verb_cd[16] or 0) then
-            -- PLAY_PANFLUTE: never waste a charge on immune shadows (crawlinghorror/terrorbeak/nightmare);
+            -- PLAY_PANFLUTE: never waste a charge on immune shadows (crawlinghorror/terrorbeak/nightmare),
+            -- and during evade_and_escape only stop to play when actually swarmed by sleepable mobs;
             -- enforce hard last-charge reserve (>= 15% unless use_last_panflute) + 15 Hz cast-lock.
-            if not control_mod.has_sleepable_panflute_target(combat_rl.last_frame, 14.5) then
+            if not control_mod.has_sleepable_panflute_target(combat_rl.last_frame, 14.5)
+                or (combat_rl.mode == "evade_and_escape" and not control_mod.eval_emergency_panflute(combat_rl.last_frame, nil)) then
                 crl_apply_move(player, px, pz, move, dx, dz, req_id)
                 return
             end
