@@ -37,6 +37,18 @@ cargo test -p dst-lua -p dst-sim --no-default-features --features lua51 --offlin
 cargo build --release -p dst-viewer -p dst-rl -p dst-sim --offline
 ./target/release/dst-sim-cli truth-gate
 ./target/release/dst-viewer serve --replay .local/replays/sim_g4_guardian_fastdst.dstreplay --port 8779
+
+# 4. Open a real DST Overworld or Caves save snapshot directly (read-only) and view its replay
+./target/release/dst-sim-cli load-save \
+  --save /path/to/Cluster_1/Master/save/session/<id>/0000000012 \
+  --player /path/to/Cluster_1/Master/save/session/<id>/<KU_id>/0000000012 \
+  --shard surface \
+  --scripts-zip /path/to/DST/data/databundles/scripts.zip \
+  --data-dir /path/to/DST/data \
+  --equip-lantern \
+  --steps 60 \
+  --replay .local/replays/save_preview.dstreplay
+./target/release/dst-viewer serve --replay .local/replays/save_preview.dstreplay --port 8779
 ```
 
 ## Documentation

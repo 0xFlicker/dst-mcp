@@ -37,10 +37,10 @@ pub use pool::{PoolMode, SimPool, SimPoolConfig, MAX_POOL_BUFFER_BYTES, MAX_POOL
 pub use sim_bridge::{
     build_synthetic_anim_bin, client_rpc_to_sim_rpc, dispatch_client_rpc, extract_zero_cheat_view,
     extract_zero_cheat_view_with_memory, load_rl_anim_catalog, run_ag_sim_trial,
-    run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world,
+    run_combat_sim_trial, run_dst_save_session, run_mapunet_sim_trial, spawn_ag_sim_world,
     spawn_ag_sim_world_with_options, spawn_combat_sim_world, spawn_combat_sim_world_with_options,
-    spawn_mapunet_sim_world, spawn_mapunet_sim_world_with_options, MapUNetSimSummary,
-    SimTrialSummary, WitnessedPoiMemory,
+    spawn_mapunet_sim_world, spawn_mapunet_sim_world_with_options, DstSaveRunConfig,
+    DstSaveRunSummary, MapUNetSimSummary, SavePopulationMode, SimTrialSummary, WitnessedPoiMemory,
 };
 pub use zero_cheat::{
     AgV2ObsTracker, ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem,

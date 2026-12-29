@@ -16,10 +16,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use dst_anim::AnimCatalog;
-use dst_core::{klei_hash, Guid, Vec3};
+use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_lua::{HostState, ScriptsArchive};
+use dst_replay::{ReplayMetadata, ReplayWriter};
+use dst_sim::replay_bridge::{build_static_world, shard_to_replay};
 use dst_sim::{PhysicsBackendKind, SimConfig, SimPopulationMode, SimRpc, Simulation, WorldInput};
-use dst_world::{world_tiles, ShardKind, WorldSource};
+use dst_world::{load_dst_save, lua_table, world_tiles, PopulationMode, ShardKind, WorldSource};
 use mlua::Table;
 use serde_json::Value as JsonValue;
 
@@ -2160,4 +2162,422 @@ pub fn spawn_mapunet_sim_world_with_options(
     sim.set_player_guid(Some(pg));
     sim.wake_entity(pg)?;
     Ok((sim, pg))
+}
+
+/// Entity hydration scope when loading a real DST Overworld or Caves session save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePopulationMode {
+    /// Crop saved entities to a circular bubble of `roi_radius` around the spawn/player anchor.
+    Roi,
+    /// Hydrate all saved entities across the entire shard.
+    Full,
+}
+
+/// Configuration for [`run_dst_save_session`], opening a real DST world snapshot (and optional
+/// `SerializeUserSession` player file) strictly read-only inside `dst_sim::Simulation`.
+#[derive(Clone, Debug)]
+pub struct DstSaveRunConfig {
+    pub save_path: PathBuf,
+    pub player_path: Option<PathBuf>,
+    pub shard: ShardKind,
+    pub scripts_zip: PathBuf,
+    pub data_dir: Option<PathBuf>,
+    pub require_real_anims: bool,
+    pub population: SavePopulationMode,
+    pub roi_radius: f32,
+    pub steps: u32,
+    pub seed: u64,
+    pub equip_lantern: bool,
+    pub replay_path: Option<PathBuf>,
+}
+
+/// Structured report returned by [`run_dst_save_session`].
+#[derive(Clone, Debug)]
+pub struct DstSaveRunSummary {
+    pub shard: ShardKind,
+    pub width: u32,
+    pub height: u32,
+    pub session_identifier: String,
+    pub world_cycles: u32,
+    pub world_phase: String,
+    pub world_season: String,
+    pub total_source_entities: usize,
+    pub cropped_source_entities: usize,
+    pub hydrated_entities: usize,
+    pub full_prefabs: usize,
+    pub lightweight_records: usize,
+    pub player_session_loaded: bool,
+    pub player_prefab: Option<String>,
+    pub recorded_maps_total: usize,
+    pub recorded_maps_matched: usize,
+    pub recorded_map_inflated_bytes: usize,
+    pub restored_fog_tiles: u32,
+    pub seeable_tiles_start: u32,
+    pub seeable_tiles_end: u32,
+    pub player_start_pos: [f32; 3],
+    pub player_end_pos: [f32; 3],
+    pub player_start_hp: f32,
+    pub player_end_hp: f32,
+    pub lantern_equipped: bool,
+    pub ticks_run: u32,
+    pub replay_path: Option<PathBuf>,
+}
+
+struct ParsedPlayerMeta {
+    prefab: Option<String>,
+    health: Option<f32>,
+}
+
+fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlError> {
+    if lua_src.trim().is_empty() {
+        return Err(RlError::InvalidArg(
+            "player session file contains an empty Lua payload".to_owned(),
+        ));
+    }
+    let open = lua_src.find('{').ok_or_else(|| {
+        RlError::InvalidArg(
+            "player session Lua payload does not contain a valid table".to_owned(),
+        )
+    })?;
+    let (inner, _) = lua_table::extract_balanced_braces(lua_src, open).ok_or_else(|| {
+        RlError::InvalidArg(
+            "player session Lua payload has unbalanced table braces".to_owned(),
+        )
+    })?;
+
+    let mut prefab = None;
+    let mut health = None;
+    for (k, v) in lua_table::iter_top_level_fields(inner) {
+        match k {
+            "prefab" => {
+                prefab = lua_table::parse_lua_string(v).filter(|s| !s.is_empty());
+            }
+            "data" => {
+                if let Some(data_inner) = lua_table::strip_braces(v) {
+                    for (dk, dv) in lua_table::iter_top_level_fields(data_inner) {
+                        if dk == "health" {
+                            if let Some(hp_inner) = lua_table::strip_braces(dv) {
+                                for (hk, hv) in lua_table::iter_top_level_fields(hp_inner) {
+                                    if hk == "health" {
+                                        health = lua_table::parse_lua_f32(hv)
+                                            .filter(|h| h.is_finite() && *h > 0.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(ParsedPlayerMeta { prefab, health })
+}
+
+fn read_sim_player_pos_and_hp(sim: &Simulation, pg: Guid) -> Result<([f32; 3], f32), RlError> {
+    let pos = sim.host().state().borrow().entities.world_position(pg);
+    let hp: f64 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local g = ...
+            local p = Ents[g]
+            if p and p.components and p.components.health and p.components.health.currenthealth then
+                return tonumber(p.components.health.currenthealth) or 0.0
+            end
+            return 0.0
+            "#,
+        )
+        .call(pg.0)?;
+    Ok(([pos.x, pos.y, pos.z], hp as f32))
+}
+
+fn sync_enabled_light_emitters(sim: &Simulation) {
+    let mut st = sim.host().state().borrow_mut();
+    let em_positions: Vec<(Guid, Vec3)> = st
+        .lights
+        .emitters()
+        .iter()
+        .filter(|e| e.enabled)
+        .filter_map(|e| {
+            st.entities
+                .get(e.guid)
+                .filter(|r| r.valid)
+                .map(|_| (e.guid, st.entities.world_position(e.guid)))
+        })
+        .collect();
+    for (g, pos) in em_positions {
+        st.lights.set_emitter_pos(g, pos);
+    }
+}
+
+/// Opens a real DST Overworld or Caves save snapshot (and optional `SerializeUserSession` player
+/// file) strictly read-only, restores any compatible `MapExplorer` fog tiles, hydrates the world
+/// inside `dst_sim::Simulation`, spawns Wilson (with optional lit lantern), advances `cfg.steps`
+/// 30 Hz ticks (with `--steps 0` capturing the initial tick-0 snapshot frame), and optionally
+/// writes a `DSTRPL01` v2 `.dstreplay` ready for `dst-viewer serve`.
+pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary, RlError> {
+    if !matches!(cfg.shard, ShardKind::Surface | ShardKind::Caves) {
+        return Err(RlError::InvalidArg(format!(
+            "load-save only supports surface or caves shards, got {:?}",
+            cfg.shard
+        )));
+    }
+    if !cfg.roi_radius.is_finite() || cfg.roi_radius <= 0.0 {
+        return Err(RlError::InvalidArg(format!(
+            "roi_radius must be finite and > 0.0, got {}",
+            cfg.roi_radius
+        )));
+    }
+
+    // Read snapshot (+ optional player save) strictly read-only once to obtain exact pre-crop
+    // entity count, spawn/player anchor position, and validated player session metadata.
+    let mut parsed = load_dst_save(
+        &cfg.save_path,
+        cfg.player_path.as_deref(),
+        Some(cfg.shard),
+        PopulationMode::FullWorld,
+    )
+    .map_err(RlError::World)?;
+
+    let mut player_prefab: Option<String> = None;
+    let mut saved_player_hp: Option<f32> = None;
+    if cfg.player_path.is_some() {
+        let ps = parsed.player_session.as_ref().ok_or_else(|| {
+            RlError::InvalidArg("player session could not be decoded".to_owned())
+        })?;
+        let meta = parse_and_validate_player_lua(&ps.lua_source)?;
+        player_prefab = meta.prefab;
+        saved_player_hp = meta.health;
+        if ps.raw_tail.is_some() && ps.recorded_maps.is_empty() {
+            return Err(RlError::InvalidArg(
+                "player session contains an unreadable MapExplorer tail".to_owned(),
+            ));
+        }
+        for rec in &ps.recorded_maps {
+            if rec.inflated_payload.is_none() {
+                return Err(RlError::InvalidArg(format!(
+                    "player session MapExplorer record {:?} failed Klei zlib decompression",
+                    rec.session_id
+                )));
+            }
+        }
+    }
+
+    let total_source_entities = parsed.entities.len();
+    let anchor_pos = parsed.spawn_pos;
+    let session_identifier = parsed.meta.session_identifier.clone();
+
+    let sim_population_mode = match cfg.population {
+        SavePopulationMode::Roi => {
+            let r2 = cfg.roi_radius * cfg.roi_radius;
+            parsed.entities.retain(|e| {
+                let dx = e.x - anchor_pos.x;
+                let dz = e.z - anchor_pos.z;
+                dx * dx + dz * dz <= r2
+            });
+            SimPopulationMode::RoiCrop {
+                center: anchor_pos,
+                radius: cfg.roi_radius,
+            }
+        }
+        SavePopulationMode::Full => SimPopulationMode::FullShard,
+    };
+    let cropped_source_entities = parsed.entities.len();
+
+    let mut loaded = parsed.into_loaded_world();
+
+    // Restore dimension-matching `MapExplorer` fog bitsets from the decoded player session BEFORE
+    // constructing `Simulation` so `ReplayStaticWorld.initial_fog_bitset` starts with the exact
+    // restored fog on tick 0 (and clear `dirty_revealed` so restored tiles are not re-emitted as
+    // duplicate tick-1 `fog_deltas`).
+    let mut recorded_maps_total = 0usize;
+    let mut recorded_maps_matched = 0usize;
+    let mut recorded_map_inflated_bytes = 0usize;
+    if let Some(ref ps) = loaded.player_session {
+        recorded_maps_total = ps.recorded_maps.len();
+        for rec in &ps.recorded_maps {
+            let session_matches = session_identifier.is_empty()
+                || rec.session_id.is_empty()
+                || rec.session_id == session_identifier;
+            if !session_matches {
+                continue;
+            }
+            recorded_maps_matched += 1;
+            if let Some(ref inf) = rec.inflated_payload {
+                recorded_map_inflated_bytes =
+                    recorded_map_inflated_bytes.saturating_add(inf.len());
+            }
+            let _learned = loaded
+                .map_explorer
+                .learn_recorded_map(&rec.raw_payload)
+                .map_err(RlError::World)?;
+        }
+        loaded.map_explorer.dirty_revealed.clear();
+    }
+    let restored_fog_tiles = loaded.map_explorer.get_seeable_tile_count();
+
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(&cfg.scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let anim_catalog = load_rl_anim_catalog(
+        cfg.data_dir.as_deref(),
+        cfg.require_real_anims,
+        cfg.seed,
+        cfg.shard,
+    )?;
+
+    let world_input = WorldInput::Source(WorldSource::DstSave {
+        snapshot_path: cfg.save_path.clone(),
+        user_session_path: cfg.player_path.clone(),
+        shard: cfg.shard,
+    });
+    let world_source_desc = format!("{world_input:?}");
+    let replay_label = match cfg.shard {
+        ShardKind::Caves => "dst_save_caves".to_owned(),
+        _ => "dst_save_surface".to_owned(),
+    };
+    let scenario_id = "load_save".to_owned();
+
+    let sim_cfg = SimConfig {
+        world: world_input,
+        seed: cfg.seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        population_mode: sim_population_mode,
+        ambient_rgb: None,
+        auto_reveal_minimap: true,
+        // For `steps > 0`, stream directly through Simulation's native ReplayWriter;
+        // for `steps == 0`, snapshot tick 0 after spawning Wilson + initial vision reveal.
+        record_replay: if cfg.steps > 0 {
+            cfg.replay_path.clone()
+        } else {
+            None
+        },
+        replay_label: replay_label.clone(),
+        scenario_id: scenario_id.clone(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::from_loaded_world(sim_cfg, loaded, scripts, anim_catalog)?;
+    let initial_static_world = if cfg.steps == 0 && cfg.replay_path.is_some() {
+        Some(build_static_world(&sim.host().state().borrow()))
+    } else {
+        None
+    };
+
+    let spawn = sim.world_summary().spawn_pos;
+    let saved_hp_arg: f64 = saved_player_hp.map(f64::from).unwrap_or(-1.0);
+    let wilson_guid: u32 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local sx, sy, sz, saved_hp, equip_lantern = ...
+            local w = SpawnPrefab("wilson")
+            assert(w, "failed to spawn wilson")
+            w.Transform:SetPosition(sx, sy, sz)
+            if saved_hp > 0 and w.components and w.components.health then
+                local max_hp = w.components.health.maxhealth or 150
+                w.components.health:SetCurrentHealth(math.min(saved_hp, max_hp))
+            end
+            table.insert(AllPlayers, w)
+            ThePlayer = w
+            if equip_lantern then
+                local lantern = SpawnPrefab("lantern")
+                assert(lantern, "failed to spawn lantern")
+                w.components.inventory:GiveItem(lantern)
+                w.components.inventory:Equip(lantern)
+                if lantern.components.machine and not lantern.components.machine:IsOn() then
+                    lantern.components.machine:TurnOn()
+                end
+            end
+            return w.GUID
+            "#,
+        )
+        .call((
+            spawn.x as f64,
+            spawn.y as f64,
+            spawn.z as f64,
+            saved_hp_arg,
+            cfg.equip_lantern,
+        ))?;
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    sync_enabled_light_emitters(&sim);
+
+    let (player_start_pos, player_start_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
+    let seeable_tiles_start = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
+
+    if cfg.steps == 0 {
+        // Reveal Wilson's initial vision radius at tick 0 so inspection + initial snapshot match
+        // live spawn visibility even without advancing simulation ticks.
+        {
+            let mut st = sim.host().state().borrow_mut();
+            if st.entities.is_valid(pg) && st.map_explorer.enabled {
+                let pos = st.entities.world_position(pg);
+                let HostState {
+                    ref map,
+                    ref mut map_explorer,
+                    ..
+                } = *st;
+                map_explorer.reveal_area(map, pos, PLAYER_REVEAL_RADIUS);
+            }
+        }
+        if let (Some(ref rpath), Some(static_world)) = (&cfg.replay_path, initial_static_world) {
+            let frame0 = sim.capture_replay_frame()?;
+            let meta = ReplayMetadata {
+                label: replay_label,
+                world_source: world_source_desc,
+                shard: shard_to_replay(cfg.shard),
+                scenario_id,
+                seed: cfg.seed,
+                ..ReplayMetadata::default()
+            };
+            let mut writer = ReplayWriter::create(rpath, meta, static_world)?;
+            writer.push_frame(&frame0)?;
+            writer.finish()?;
+        }
+    } else {
+        for _ in 0..cfg.steps {
+            sim.step_tick()?;
+        }
+        sim.finish_replay()?;
+    }
+
+    let (player_end_pos, player_end_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
+    let seeable_tiles_end = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
+    let ws = sim.world_summary().clone();
+
+    Ok(DstSaveRunSummary {
+        shard: ws.shard,
+        width: ws.width,
+        height: ws.height,
+        session_identifier,
+        world_cycles: ws.world_cycles,
+        world_phase: ws.world_phase,
+        world_season: ws.world_season,
+        total_source_entities,
+        cropped_source_entities,
+        hydrated_entities: ws.hydrated_entity_count,
+        full_prefabs: ws.hydrated_prefab_count,
+        lightweight_records: ws.hydrated_record_count,
+        player_session_loaded: cfg.player_path.is_some(),
+        player_prefab,
+        recorded_maps_total,
+        recorded_maps_matched,
+        recorded_map_inflated_bytes,
+        restored_fog_tiles,
+        seeable_tiles_start,
+        seeable_tiles_end,
+        player_start_pos,
+        player_end_pos,
+        player_start_hp,
+        player_end_hp,
+        lantern_equipped: cfg.equip_lantern,
+        ticks_run: cfg.steps,
+        replay_path: cfg.replay_path.clone(),
+    })
 }

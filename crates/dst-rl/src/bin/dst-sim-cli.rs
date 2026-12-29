@@ -4,24 +4,64 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use dst_core::{Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_rl::{
     combat_verb, create_isolated_client_lua, is_loopback_http_url, parse_map_predict_response,
-    run_ag_sim_trial, run_combat_sim_trial, run_mapunet_sim_trial,
+    run_ag_sim_trial, run_combat_sim_trial, run_dst_save_session, run_mapunet_sim_trial,
     spawn_ag_sim_world_with_options, spawn_combat_sim_world_with_options,
     spawn_mapunet_sim_world_with_options, try_translate_ag_action, try_translate_combat_action,
     AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientRpc,
-    CombatLuaPolicy, CombatV2ObsTracker, HeuristicFrontierOracle, HttpMapUNetOracle,
-    LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle, MapPredictRequest, ObsDelayRing,
-    PoolMode, RpcDelayQueue, SimPool, SimPoolConfig, ZeroCheatView, AG_V2_MOVE_ACTIONS,
-    AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM,
-    COMBAT_V2_VERB_ACTIONS,
+    CombatLuaPolicy, CombatV2ObsTracker, DstSaveRunConfig, HeuristicFrontierOracle,
+    HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle,
+    MapPredictRequest, ObsDelayRing, PoolMode, RpcDelayQueue, SavePopulationMode, SimPool,
+    SimPoolConfig, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS,
+    COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
 };
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
     ShardKind, WorldMap, WorldSource, TAXONOMY_HASH,
 };
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliShard {
+    Surface,
+    Caves,
+}
+
+impl From<CliShard> for ShardKind {
+    fn from(value: CliShard) -> Self {
+        match value {
+            CliShard::Surface => ShardKind::Surface,
+            CliShard::Caves => ShardKind::Caves,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliPopulation {
+    Roi,
+    Full,
+}
+
+impl From<CliPopulation> for SavePopulationMode {
+    fn from(value: CliPopulation) -> Self {
+        match value {
+            CliPopulation::Roi => SavePopulationMode::Roi,
+            CliPopulation::Full => SavePopulationMode::Full,
+        }
+    }
+}
+
+fn parse_positive_finite_f32(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|e| format!("invalid float {raw:?}: {e}"))?;
+    if !val.is_finite() || val <= 0.0 {
+        return Err(format!("must be finite and > 0.0, got {val}"));
+    }
+    Ok(val)
+}
 
 #[derive(Parser)]
 #[command(name = "dst-sim-cli", about = "DST Rust Sim RL & MapUNet Trial Runner")]
@@ -106,6 +146,43 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = 0.0)]
         rtt_ms: f32,
+    },
+    /// Load a real DST Overworld or Caves save snapshot (read-only), step simulation, and
+    /// optionally record a `DSTRPL01` v2 `.dstreplay` ready for `dst-viewer serve`.
+    LoadSave {
+        /// Path to a real DST `Master` or `Caves` session snapshot file (opened read-only).
+        #[arg(long)]
+        save: PathBuf,
+        /// Optional path to a real DST `SerializeUserSession` player save file (opened read-only).
+        #[arg(long)]
+        player: Option<PathBuf>,
+        /// Target shard (`surface` or `caves`).
+        #[arg(long, value_enum, default_value_t = CliShard::Surface)]
+        shard: CliShard,
+        /// Path to installed DST `scripts.zip`.
+        #[arg(long)]
+        scripts_zip: PathBuf,
+        /// Optional installed DST `data/` directory (falls back to `DST_DATA_DIR` env var).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Entity hydration scope (`roi` crops around player/portal anchor; `full` hydrates entire shard).
+        #[arg(long, value_enum, default_value_t = CliPopulation::Roi)]
+        population: CliPopulation,
+        /// Circular ROI crop radius in world units (finite, > 0.0; used when `--population roi`).
+        #[arg(long, default_value_t = 64.0, allow_hyphen_values = true, value_parser = parse_positive_finite_f32)]
+        roi_radius: f32,
+        /// Number of 30 Hz simulation ticks to advance (`0` inspects & snapshots initial frame).
+        #[arg(long, default_value_t = 60)]
+        steps: u32,
+        /// Deterministic simulation seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Spawn and equip a lit lantern on Wilson (recommended for night/Caves saves).
+        #[arg(long, default_value_t = false)]
+        equip_lantern: bool,
+        /// Optional `.dstreplay` (`DSTRPL01` v2) output path ready for `dst-viewer serve`.
+        #[arg(long)]
+        replay: Option<PathBuf>,
     },
     /// Benchmark multi-threaded `SimPool` throughput.
     Bench {
@@ -400,6 +477,95 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "mapunet-trial complete: backend={} shard={} revealed={} frontiers={} latency_ms={:.2}",
                 resp.backend, resp.shard, resp.revealed_tiles, top_frontiers, resp.latency_ms
             );
+        }
+        Commands::LoadSave {
+            save,
+            player,
+            shard,
+            scripts_zip,
+            data_dir,
+            population,
+            roi_radius,
+            steps,
+            seed,
+            equip_lantern,
+            replay,
+        } => {
+            let cfg = DstSaveRunConfig {
+                save_path: save,
+                player_path: player,
+                shard: shard.into(),
+                scripts_zip,
+                data_dir,
+                require_real_anims: false,
+                population: population.into(),
+                roi_radius,
+                steps,
+                seed,
+                equip_lantern,
+                replay_path: replay,
+            };
+            let sum = run_dst_save_session(&cfg)?;
+            let shard_name = match sum.shard {
+                ShardKind::Surface => "surface",
+                ShardKind::Caves => "caves",
+                ShardKind::Arena => "arena",
+            };
+            let pop_desc = match cfg.population {
+                SavePopulationMode::Roi => format!("roi(r={:.1}u)", cfg.roi_radius),
+                SavePopulationMode::Full => "full".to_owned(),
+            };
+            println!(
+                "load-save complete: shard={} dims={}x{} session={} population={} ticks={}",
+                shard_name,
+                sum.width,
+                sum.height,
+                if sum.session_identifier.is_empty() {
+                    "-"
+                } else {
+                    sum.session_identifier.as_str()
+                },
+                pop_desc,
+                sum.ticks_run,
+            );
+            println!(
+                "  clock: cycles={} phase={} season={}",
+                sum.world_cycles, sum.world_phase, sum.world_season
+            );
+            println!(
+                "  entities: source={} cropped={} hydrated={} (full_prefabs={} lightweight_records={})",
+                sum.total_source_entities,
+                sum.cropped_source_entities,
+                sum.hydrated_entities,
+                sum.full_prefabs,
+                sum.lightweight_records,
+            );
+            println!(
+                "  player_session: loaded={} prefab={} recorded_maps={}/{} inflated_bytes={} restored_fog_tiles={} seeable_tiles={}->{}",
+                sum.player_session_loaded,
+                sum.player_prefab.as_deref().unwrap_or("-"),
+                sum.recorded_maps_matched,
+                sum.recorded_maps_total,
+                sum.recorded_map_inflated_bytes,
+                sum.restored_fog_tiles,
+                sum.seeable_tiles_start,
+                sum.seeable_tiles_end,
+            );
+            println!(
+                "  wilson: pos=({:.2},{:.2},{:.2})->({:.2},{:.2},{:.2}) hp={:.1}->{:.1} lantern={}",
+                sum.player_start_pos[0],
+                sum.player_start_pos[1],
+                sum.player_start_pos[2],
+                sum.player_end_pos[0],
+                sum.player_end_pos[1],
+                sum.player_end_pos[2],
+                sum.player_start_hp,
+                sum.player_end_hp,
+                sum.lantern_equipped,
+            );
+            if let Some(ref rpath) = sum.replay_path {
+                println!("  replay: {}", rpath.display());
+            }
         }
         Commands::Bench { envs, steps, mode } => {
             let pool_mode = if mode.eq_ignore_ascii_case("ag") {
@@ -1129,6 +1295,197 @@ mod tests {
             assert!(
                 Cli::try_parse_from(&args).is_ok(),
                 "F-076: --data-dir with --scripts-zip must parse cleanly for {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_save_cli_parses_defaults_and_explicit_options() {
+        let parsed = Cli::try_parse_from([
+            "dst-sim-cli",
+            "load-save",
+            "--save",
+            "master_save",
+            "--scripts-zip",
+            "scripts.zip",
+        ])
+        .expect("minimal load-save args should parse");
+        match parsed.command {
+            Commands::LoadSave {
+                save,
+                player,
+                shard,
+                scripts_zip,
+                data_dir,
+                population,
+                roi_radius,
+                steps,
+                seed,
+                equip_lantern,
+                replay,
+            } => {
+                assert_eq!(save, PathBuf::from("master_save"));
+                assert!(player.is_none());
+                assert_eq!(shard, CliShard::Surface);
+                assert_eq!(scripts_zip, PathBuf::from("scripts.zip"));
+                assert!(data_dir.is_none());
+                assert_eq!(population, CliPopulation::Roi);
+                assert_eq!(roi_radius, 64.0);
+                assert_eq!(steps, 60);
+                assert_eq!(seed, 42);
+                assert!(!equip_lantern);
+                assert!(replay.is_none());
+            }
+            _ => panic!("expected Commands::LoadSave"),
+        }
+
+        let explicit = Cli::try_parse_from([
+            "dst-sim-cli",
+            "load-save",
+            "--save",
+            "caves_save",
+            "--player",
+            "wilson_session",
+            "--shard",
+            "caves",
+            "--scripts-zip",
+            "scripts.zip",
+            "--data-dir",
+            "data",
+            "--population",
+            "full",
+            "--roi-radius",
+            "96.5",
+            "--steps",
+            "0",
+            "--seed",
+            "768999",
+            "--equip-lantern",
+            "--replay",
+            "out.dstreplay",
+        ])
+        .expect("explicit load-save args should parse");
+        match explicit.command {
+            Commands::LoadSave {
+                shard,
+                population,
+                roi_radius,
+                steps,
+                seed,
+                equip_lantern,
+                player,
+                data_dir,
+                replay,
+                ..
+            } => {
+                assert_eq!(shard, CliShard::Caves);
+                assert_eq!(population, CliPopulation::Full);
+                assert_eq!(roi_radius, 96.5);
+                assert_eq!(steps, 0);
+                assert_eq!(seed, 768999);
+                assert!(equip_lantern);
+                assert_eq!(player, Some(PathBuf::from("wilson_session")));
+                assert_eq!(data_dir, Some(PathBuf::from("data")));
+                assert_eq!(replay, Some(PathBuf::from("out.dstreplay")));
+            }
+            _ => panic!("expected Commands::LoadSave"),
+        }
+    }
+
+    #[test]
+    fn load_save_cli_fails_fast_on_invalid_flags() {
+        let bad_cases: &[(&str, &[&str])] = &[
+            (
+                "missing --save",
+                &["dst-sim-cli", "load-save", "--scripts-zip", "scripts.zip"],
+            ),
+            (
+                "missing --scripts-zip",
+                &["dst-sim-cli", "load-save", "--save", "master_save"],
+            ),
+            (
+                "invalid --shard",
+                &[
+                    "dst-sim-cli",
+                    "load-save",
+                    "--save",
+                    "master_save",
+                    "--scripts-zip",
+                    "scripts.zip",
+                    "--shard",
+                    "arena",
+                ],
+            ),
+            (
+                "invalid --population",
+                &[
+                    "dst-sim-cli",
+                    "load-save",
+                    "--save",
+                    "master_save",
+                    "--scripts-zip",
+                    "scripts.zip",
+                    "--population",
+                    "partial",
+                ],
+            ),
+            (
+                "zero --roi-radius",
+                &[
+                    "dst-sim-cli",
+                    "load-save",
+                    "--save",
+                    "master_save",
+                    "--scripts-zip",
+                    "scripts.zip",
+                    "--roi-radius",
+                    "0",
+                ],
+            ),
+            (
+                "negative --roi-radius",
+                &[
+                    "dst-sim-cli",
+                    "load-save",
+                    "--save",
+                    "master_save",
+                    "--scripts-zip",
+                    "scripts.zip",
+                    "--roi-radius",
+                    "-12.5",
+                ],
+            ),
+            (
+                "NaN --roi-radius",
+                &[
+                    "dst-sim-cli",
+                    "load-save",
+                    "--save",
+                    "master_save",
+                    "--scripts-zip",
+                    "scripts.zip",
+                    "--roi-radius",
+                    "NaN",
+                ],
+            ),
+            (
+                "inf --roi-radius",
+                &[
+                    "dst-sim-cli",
+                    "load-save",
+                    "--save",
+                    "master_save",
+                    "--scripts-zip",
+                    "scripts.zip",
+                    "--roi-radius",
+                    "inf",
+                ],
+            ),
+        ];
+        for &(label, args) in bad_cases {
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "load-save CLI must reject {label}: {args:?}"
             );
         }
     }

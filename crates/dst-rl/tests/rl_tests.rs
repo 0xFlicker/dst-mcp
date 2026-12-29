@@ -11,16 +11,18 @@ use dst_rl::{
     dst_pool_create, dst_pool_destroy, dst_pool_mask_ptr, dst_pool_move_mask_ptr, dst_pool_obs_dim,
     dst_pool_obs_ptr, dst_pool_reset, dst_pool_step, extract_frontiers_from_explorer,
     extract_zero_cheat_view, is_loopback_http_url, parse_map_predict_response, run_ag_sim_trial,
-    run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world_with_options,
-    spawn_combat_sim_world_with_options, spawn_mapunet_sim_world_with_options,
-    translate_ag_action, translate_combat_action, try_translate_ag_action,
-    try_translate_combat_action, AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap,
-    ClientLootSnap, ClientPlayerSnap, ClientRpc, CombatLuaPolicy, CombatV2ObsTracker,
-    HeuristicFrontierOracle, HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle,
-    MapOracle, MapPredictRequest, MapPredictResponse, ObsDelayRing, PoolMode, RankedFrontier,
-    RlError, RpcDelayQueue, SimPool, SimPoolConfig, TargetPrediction, VisitedBranch, ZeroCheatView,
-    AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS,
-    COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS, MAX_CLICK_RANGE, MAX_POOL_ENVS,
+    run_combat_sim_trial, run_dst_save_session, run_mapunet_sim_trial,
+    spawn_ag_sim_world_with_options, spawn_combat_sim_world_with_options,
+    spawn_mapunet_sim_world_with_options, translate_ag_action, translate_combat_action,
+    try_translate_ag_action, try_translate_combat_action, AgLuaPolicy, AgV2ObsTracker,
+    ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientPlayerSnap, ClientRpc,
+    CombatLuaPolicy, CombatV2ObsTracker, DstSaveRunConfig, HeuristicFrontierOracle,
+    HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle,
+    MapPredictRequest, MapPredictResponse, ObsDelayRing, PoolMode, RankedFrontier, RlError,
+    RpcDelayQueue, SavePopulationMode, SimPool, SimPoolConfig, TargetPrediction, VisitedBranch,
+    ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS,
+    COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS, MAX_CLICK_RANGE,
+    MAX_POOL_ENVS,
 };
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
@@ -7083,6 +7085,87 @@ fn test_f117_r20_verified_light_owners_combat_lua_parity_at_10u_and_20u() {
         }
     }
 
+    // -------------------------------------------------------------------------
+    // F-118 / F-119: Emitting `DROPPED_GEAR_PREFABS` (`lightbulb`, `hambat`, `footballhat`)
+    // MUST redirect to GUID-deduplicated Combat loot (`kind 13 -> loot kind 0`) without
+    // emitting any spurious `kind 17` hazard token at `4u`, `10u`, or `20u` — both when
+    // present in `hazards`-only AND when the same GUID appears in both `hazards` & `loot`!
+    // Kept ABOVE `find_scripts_zip()` so all 18 synthetic cases run even without `scripts.zip`.
+    // -------------------------------------------------------------------------
+    for prefab in ["lightbulb", "hambat", "footballhat"] {
+        for dist_x in [4.0_f32, 10.0_f32, 20.0_f32] {
+            for duplicate_in_loot in [false, true] {
+                let mut view = ZeroCheatView::default();
+                view.world.sim_t = 1.0;
+                view.world.tick = 30;
+                view.player.in_light = true;
+                view.player.light_val = 0.8;
+                view.player.inv.free_slots = 10;
+                view.hazards.push(ClientHazardSnap {
+                    guid: Guid(971),
+                    prefab: prefab.to_owned(),
+                    x: dist_x,
+                    y: 0.0,
+                    z: 0.0,
+                    vx: 0.0,
+                    vz: 0.0,
+                    radius: 3.26,
+                    is_damaging: false,
+                    is_light_source: true,
+                    is_active_or_landed: true,
+                    is_interactable: true,
+                    is_destructible: false,
+                    can_see: true,
+                });
+                if duplicate_in_loot {
+                    view.loot.push(ClientLootSnap {
+                        guid: Guid(971),
+                        prefab: prefab.to_owned(),
+                        x: dist_x,
+                        y: 0.0,
+                        z: 0.0,
+                        stack_size: 1,
+                        can_see: true,
+                    });
+                }
+
+                let label = format!("f118_{prefab}@{dist_x}u_dup_{duplicate_in_loot}");
+                // Hazard slot 0 MUST be empty (`0.0`) while loot slot 0 holds exactly one deduplicated
+                // dropped-gear record (`obs[805]=1.0`, `obs[806]=0.0`, `obs[817]=0.0` slot 1 empty)!
+                check_view_parity(&label, &view, 0, false);
+
+                let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+                let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+                let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+                view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+                assert_eq!(obs_r[613], 0.0, "{label}: dropped gear must NOT emit a hazard token");
+                assert_eq!(obs_r[805], 1.0, "{label}: dropped gear must populate loot slot 0");
+                assert_eq!(obs_r[806], 0.0, "{label}: redirected dropped gear must have loot kind 0");
+                assert_eq!(obs_r[805 + 12], 0.0, "{label}: same-GUID hazard+loot must deduplicate to 1 slot");
+                let can_pick = dist_x <= 8.0;
+                assert_eq!(vm_r[dst_rl::COMBAT_V2_LOOT_SLOT_OFFSET], u8::from(can_pick));
+                if can_pick {
+                    let rpcs = try_translate_combat_action(
+                        0,
+                        dst_rl::COMBAT_V2_LOOT_SLOT_OFFSET as u8,
+                        None,
+                        None,
+                        &view,
+                    )
+                    .unwrap();
+                    assert!(
+                        rpcs.iter().any(|r| matches!(
+                            r,
+                            ClientRpc::LeftClick { action, target: Some(g), .. }
+                            if action == "PICKUP" && *g == Guid(971)
+                        )),
+                        "{label}: Combat loot pickup RPC must target redirected dropped-gear Guid(971)"
+                    );
+                }
+            }
+        }
+    }
+
     // End-to-end real Simulation extraction parity for child-lit `redlantern`, `mushlight`,
     // `dragonflyfurnace`, and `pigtorch` control at BOTH `10u` and `20u`!
     let Some(zip_path) = find_scripts_zip() else {
@@ -7165,86 +7248,6 @@ fn test_f117_r20_verified_light_owners_combat_lua_parity_at_10u_and_20u() {
         }
     }
 
-    // -------------------------------------------------------------------------
-    // F-118: Emitting `DROPPED_GEAR_PREFABS` (`lightbulb`, `hambat`, `footballhat`)
-    // MUST redirect to GUID-deduplicated Combat loot (`kind 13 -> loot kind 0`) without
-    // emitting any spurious `kind 17` hazard token at `4u`, `10u`, or `20u` — both when
-    // present in `hazards`-only AND when the same GUID appears in both `hazards` & `loot`!
-    // -------------------------------------------------------------------------
-    for prefab in ["lightbulb", "hambat", "footballhat"] {
-        for dist_x in [4.0_f32, 10.0_f32, 20.0_f32] {
-            for duplicate_in_loot in [false, true] {
-                let mut view = ZeroCheatView::default();
-                view.world.sim_t = 1.0;
-                view.world.tick = 30;
-                view.player.in_light = true;
-                view.player.light_val = 0.8;
-                view.player.inv.free_slots = 10;
-                view.hazards.push(ClientHazardSnap {
-                    guid: Guid(971),
-                    prefab: prefab.to_owned(),
-                    x: dist_x,
-                    y: 0.0,
-                    z: 0.0,
-                    vx: 0.0,
-                    vz: 0.0,
-                    radius: 3.26,
-                    is_damaging: false,
-                    is_light_source: true,
-                    is_active_or_landed: true,
-                    is_interactable: true,
-                    is_destructible: false,
-                    can_see: true,
-                });
-                if duplicate_in_loot {
-                    view.loot.push(ClientLootSnap {
-                        guid: Guid(971),
-                        prefab: prefab.to_owned(),
-                        x: dist_x,
-                        y: 0.0,
-                        z: 0.0,
-                        stack_size: 1,
-                        can_see: true,
-                    });
-                }
-
-                let label = format!("f118_{prefab}@{dist_x}u_dup_{duplicate_in_loot}");
-                // Hazard slot 0 MUST be empty (`0.0`) while loot slot 0 holds exactly one deduplicated
-                // dropped-gear record (`obs[805]=1.0`, `obs[806]=0.0`, `obs[817]=0.0` slot 1 empty)!
-                check_view_parity(&label, &view, 0, false);
-
-                let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
-                let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
-                let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
-                view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
-                assert_eq!(obs_r[613], 0.0, "{label}: dropped gear must NOT emit a hazard token");
-                assert_eq!(obs_r[805], 1.0, "{label}: dropped gear must populate loot slot 0");
-                assert_eq!(obs_r[806], 0.0, "{label}: redirected dropped gear must have loot kind 0");
-                assert_eq!(obs_r[805 + 12], 0.0, "{label}: same-GUID hazard+loot must deduplicate to 1 slot");
-                let can_pick = dist_x <= 8.0;
-                assert_eq!(vm_r[dst_rl::COMBAT_V2_LOOT_SLOT_OFFSET], u8::from(can_pick));
-                if can_pick {
-                    let rpcs = try_translate_combat_action(
-                        0,
-                        dst_rl::COMBAT_V2_LOOT_SLOT_OFFSET as u8,
-                        None,
-                        None,
-                        &view,
-                    )
-                    .unwrap();
-                    assert!(
-                        rpcs.iter().any(|r| matches!(
-                            r,
-                            ClientRpc::LeftClick { action, target: Some(g), .. }
-                            if action == "PICKUP" && *g == Guid(971)
-                        )),
-                        "{label}: Combat loot pickup RPC must target redirected dropped-gear Guid(971)"
-                    );
-                }
-            }
-        }
-    }
-
     // End-to-end real Simulation extraction of a genuine emitting ground `lightbulb` at `10u`
     // and `20u` (enters BOTH `hazards` and `loot` via `sim_bridge.rs:868-912`, MUST deduplicate
     // cleanly with zero hazard token and exact 965D + 44v parity against unmodified sibling Lua!).
@@ -7312,4 +7315,505 @@ fn test_f117_r20_verified_light_owners_combat_lua_parity_at_10u_and_20u() {
             .unwrap();
         sim.step_tick().unwrap();
     }
+}
+
+// =========================================================================
+// 14. `load-save` End-to-End Real DST Save & Fog Restoration Tests (#276)
+// =========================================================================
+
+fn make_temp_test_dir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "dst_rl_{tag}_{}_{}",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn build_synthetic_dst_save_envelope(width: u32, height: u32, session_id: &str) -> Vec<u8> {
+    let tiles = vec![world_tiles::GRASS; (width * height) as usize];
+    let tiles_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&tiles);
+    let tiledata = vec![0u16; (width * height) as usize];
+    let tiledata_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&tiledata);
+    let lua = format!(
+        r#"local tablefunctions = {{}}
+tablefunctions["meta_fn"] = function() return {{
+    build_version="768999",
+    level_id="SURVIVAL_TOGETHER",
+    session_identifier="{session_id}",
+    seed=12345,
+    saveversion=5.125,
+}} end
+tablefunctions["map_fn"] = function() return {{
+    prefab="forest",
+    width={width},
+    height={height},
+    has_ocean=true,
+    hideminimap=false,
+    tiles="{tiles_b64}",
+    tiledata="{tiledata_b64}",
+    roads={{}},
+    topology={{ ids={{}}, nodes={{}}, edges={{}}, overrides={{}} }},
+}} end
+tablefunctions["world_network_fn"] = function() return {{
+    persistdata={{
+        clock={{ cycles=3, phase="day", totaltimeinphase=240, remainingtimeinphase=180, segs={{day=8,dusk=5,night=3}} }},
+        seasons={{ season="autumn", elapseddaysinseason=3, remainingdaysinseason=17 }},
+    }}
+}} end
+tablefunctions["ents_multiplayer_portal_fn"] = function() return {{
+    {{ x=0.0, y=0.0, z=0.0, id=1001 }},
+}} end
+tablefunctions["ents_evergreen_fn"] = function() return {{
+    {{ x=16.0, y=0.0, z=-8.0, id=1002 }},
+    {{ x=220.0, y=0.0, z=220.0, id=1003 }},
+}} end
+tablefunctions["ents_rocks_fn"] = function() return {{
+    {{ x=8.0, y=0.0, z=-10.0, id=1004 }},
+}} end
+return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
+"#
+    );
+    dst_world::save_codec::encode_envelope(lua.as_bytes()).unwrap()
+}
+
+fn build_synthetic_user_session_with_recorded_map(
+    session_id: &str,
+    lua_source: &str,
+    recorded_map_blob: &[u8],
+) -> Vec<u8> {
+    let sid_bytes = session_id.as_bytes();
+    let mut tail = Vec::with_capacity(2 + 1 + sid_bytes.len() + 4 + recorded_map_blob.len());
+    tail.push(0x01);
+    tail.push(0x00);
+    tail.push(sid_bytes.len() as u8);
+    tail.extend_from_slice(sid_bytes);
+    tail.extend_from_slice(&(recorded_map_blob.len() as u32).to_be_bytes());
+    tail.extend_from_slice(recorded_map_blob);
+    dst_world::save_codec::encode_user_session(lua_source, Some(&tail)).unwrap()
+}
+
+#[test]
+fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
+    let tmp_dir = make_temp_test_dir("load_save_synth");
+    let synth_save = tmp_dir.join("synth_master_save");
+    let session_id = "TESTSYNTH0000001";
+    let save_bytes = build_synthetic_dst_save_envelope(32, 32, session_id);
+    std::fs::write(&synth_save, &save_bytes).unwrap();
+
+    // Build a 32x32 recorded MapExplorer fog bitset with 7 distinct tiles far from spawn
+    // `(12, -8)` -> tile `(19, 14)` so NONE overlap Wilson's 30u spawn reveal disk!
+    let mut expected_fog = MapExplorer::new(32, 32);
+    let restored_coords: &[(i32, i32)] = &[
+        (0, 0),
+        (1, 0),
+        (0, 1),
+        (29, 29),
+        (30, 29),
+        (29, 30),
+        (30, 30),
+    ];
+    for &(tx, ty) in restored_coords {
+        assert!(expected_fog.reveal_tile(tx, ty));
+    }
+    assert_eq!(expected_fog.get_seeable_tile_count(), 7);
+    let fog_blob = expected_fog.record_map().unwrap();
+
+    let player_lua =
+        r#"return { prefab="wilson", x=12.0, y=0.0, z=-8.0, data={ health={ health=97 } } }"#;
+    let synth_player = tmp_dir.join("synth_wilson_session");
+    let player_bytes =
+        build_synthetic_user_session_with_recorded_map(session_id, player_lua, &fog_blob);
+    std::fs::write(&synth_player, &player_bytes).unwrap();
+
+    let dummy_zip = tmp_dir.join("missing_scripts.zip");
+
+    // 1. Fail-fast offline validation checks (always run even without scripts.zip).
+    let base_cfg = DstSaveRunConfig {
+        save_path: synth_save.clone(),
+        player_path: Some(synth_player.clone()),
+        shard: ShardKind::Surface,
+        scripts_zip: dummy_zip.clone(),
+        data_dir: None,
+        require_real_anims: false,
+        population: SavePopulationMode::Roi,
+        roi_radius: 64.0,
+        steps: 0,
+        seed: 42,
+        equip_lantern: false,
+        replay_path: None,
+    };
+
+    // Reject Arena shard
+    let mut bad_shard = base_cfg.clone();
+    bad_shard.shard = ShardKind::Arena;
+    assert!(matches!(
+        run_dst_save_session(&bad_shard),
+        Err(RlError::InvalidArg(_))
+    ));
+
+    // Reject non-positive / NaN / inf roi_radius (even under Full population)
+    for bad_r in [0.0f32, -10.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut bad_rad = base_cfg.clone();
+        bad_rad.population = SavePopulationMode::Full;
+        bad_rad.roi_radius = bad_r;
+        assert!(
+            matches!(run_dst_save_session(&bad_rad), Err(RlError::InvalidArg(_))),
+            "expected InvalidArg for roi_radius={bad_r}"
+        );
+    }
+
+    // Reject missing --save
+    let mut missing_save = base_cfg.clone();
+    missing_save.save_path = tmp_dir.join("does_not_exist");
+    assert!(matches!(
+        run_dst_save_session(&missing_save),
+        Err(RlError::World(_))
+    ));
+
+    // Reject shard mismatch (surface save loaded with --shard caves)
+    let mut wrong_shard = base_cfg.clone();
+    wrong_shard.shard = ShardKind::Caves;
+    assert!(matches!(
+        run_dst_save_session(&wrong_shard),
+        Err(RlError::World(_))
+    ));
+
+    // Reject invalid/empty/corrupt --player files
+    let empty_player = tmp_dir.join("empty_player");
+    std::fs::write(&empty_player, b"").unwrap();
+    let mut bad_player_empty = base_cfg.clone();
+    bad_player_empty.player_path = Some(empty_player);
+    assert!(run_dst_save_session(&bad_player_empty).is_err());
+
+    let blank_lua_player = tmp_dir.join("blank_lua_player");
+    std::fs::write(
+        &blank_lua_player,
+        dst_world::save_codec::encode_user_session("   ", None).unwrap(),
+    )
+    .unwrap();
+    let mut bad_player_blank = base_cfg.clone();
+    bad_player_blank.player_path = Some(blank_lua_player);
+    assert!(matches!(
+        run_dst_save_session(&bad_player_blank),
+        Err(RlError::InvalidArg(_))
+    ));
+
+    let corrupt_tail_player = tmp_dir.join("corrupt_tail_player");
+    std::fs::write(
+        &corrupt_tail_player,
+        dst_world::save_codec::encode_user_session(player_lua, Some(&[0x01, 0x00, 0x04, b'A']))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut bad_player_tail = base_cfg.clone();
+    bad_player_tail.player_path = Some(corrupt_tail_player);
+    assert!(matches!(
+        run_dst_save_session(&bad_player_tail),
+        Err(RlError::InvalidArg(_))
+    ));
+
+    let corrupt_zlib_player = tmp_dir.join("corrupt_zlib_player");
+    std::fs::write(
+        &corrupt_zlib_player,
+        build_synthetic_user_session_with_recorded_map(
+            session_id,
+            player_lua,
+            &[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03],
+        ),
+    )
+    .unwrap();
+    let mut bad_player_zlib = base_cfg.clone();
+    bad_player_zlib.player_path = Some(corrupt_zlib_player);
+    assert!(matches!(
+        run_dst_save_session(&bad_player_zlib),
+        Err(RlError::InvalidArg(_))
+    ));
+
+    // 2. Real Simulation synthetic fog restoration + --steps 0 & --steps 5 + --data-dir fail-fast
+    let Some(zip_path) = find_scripts_zip() else {
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        skip_or_fail_live("load-save synthetic Simulation check: DST scripts.zip not found");
+        return;
+    };
+
+    // Invalid explicit --data-dir must fail fast BEFORE creating any replay file!
+    let bad_data_dir = tmp_dir.join("empty_data_dir");
+    std::fs::create_dir_all(&bad_data_dir).unwrap();
+    let aborted_replay = tmp_dir.join("must_not_exist.dstreplay");
+    let mut bad_data_cfg = base_cfg.clone();
+    bad_data_cfg.scripts_zip = zip_path.clone();
+    bad_data_cfg.data_dir = Some(bad_data_dir);
+    bad_data_cfg.replay_path = Some(aborted_replay.clone());
+    assert!(run_dst_save_session(&bad_data_cfg).is_err());
+    assert!(
+        !aborted_replay.exists(),
+        "failed --data-dir validation must not leave a partial replay file"
+    );
+
+    // Run `--steps 0` initial snapshot with bit-exact restored MapExplorer fog!
+    let replay0 = tmp_dir.join("synth_steps0.dstreplay");
+    let cfg0 = DstSaveRunConfig {
+        save_path: synth_save.clone(),
+        player_path: Some(synth_player.clone()),
+        shard: ShardKind::Surface,
+        scripts_zip: zip_path.clone(),
+        data_dir: None,
+        require_real_anims: require_live_tests(),
+        population: SavePopulationMode::Roi,
+        roi_radius: 64.0,
+        steps: 0,
+        seed: 42,
+        equip_lantern: true,
+        replay_path: Some(replay0.clone()),
+    };
+    let sum0 = run_dst_save_session(&cfg0).expect("load-save synthetic steps=0 must succeed");
+    assert_eq!(sum0.shard, ShardKind::Surface);
+    assert_eq!((sum0.width, sum0.height), (32, 32));
+    assert_eq!(sum0.session_identifier, session_id);
+    assert_eq!(sum0.world_cycles, 3);
+    assert_eq!(sum0.world_phase, "day");
+    assert_eq!(sum0.world_season, "autumn");
+    assert_eq!(sum0.total_source_entities, 4);
+    assert_eq!(sum0.cropped_source_entities, 3, "distant evergreen(220,220) must be ROI-cropped");
+    assert_eq!(sum0.hydrated_entities, 3);
+    assert_eq!(sum0.full_prefabs, 2, "evergreen + rocks hydrate as full prefabs");
+    assert_eq!(sum0.lightweight_records, 1, "multiplayer_portal hydrates as lightweight record");
+    assert!(sum0.player_session_loaded);
+    assert_eq!(sum0.player_prefab.as_deref(), Some("wilson"));
+    assert_eq!(sum0.recorded_maps_total, 1);
+    assert_eq!(sum0.recorded_maps_matched, 1);
+    assert_eq!(sum0.restored_fog_tiles, 7);
+    assert_eq!(sum0.seeable_tiles_start, 7);
+    assert!(sum0.seeable_tiles_end > 7, "initial spawn vision must expand seeable tiles");
+    assert!((sum0.player_start_pos[0] - 12.0).abs() < 1e-3);
+    assert!((sum0.player_start_pos[2] - (-8.0)).abs() < 1e-3);
+    assert!((sum0.player_start_hp - 97.0).abs() < 1e-2);
+    assert!(sum0.lantern_equipped);
+    assert_eq!(sum0.ticks_run, 0);
+
+    let mut rdr0 = ReplayReader::open(&replay0).expect("steps=0 replay must open cleanly");
+    assert_eq!(rdr0.total_ticks(), 1, "steps=0 replay must contain tick-0 initial snapshot");
+    let sw0 = rdr0.static_world();
+    assert_eq!((sw0.width, sw0.height), (32, 32));
+    assert_eq!(
+        sw0.initial_fog_bitset, expected_fog.seeable,
+        "static_world.initial_fog_bitset must preserve exact restored player fog bits"
+    );
+    let f0 = rdr0.frame_at(0).expect("tick 0 frame must exist");
+    let p0 = f0.player.as_ref().expect("tick 0 frame must contain Wilson");
+    assert!((p0.pos.x - 12.0).abs() < 1e-3 && (p0.pos.z - (-8.0)).abs() < 1e-3);
+    assert!((p0.hp - 97.0).abs() < 1e-2);
+    assert!(
+        !f0.lights.is_empty(),
+        "equip-lantern must record an active light emitter on tick-0 snapshot"
+    );
+    let fog0 = rdr0.fog_at(0).expect("fog_at(0) must decode");
+    let fog0_count: u32 = fog0.iter().map(|w| w.count_ones()).sum();
+    assert_eq!(fog0_count, sum0.seeable_tiles_end);
+
+    // Run `--steps 5` and verify streaming ticks 1..=5 + restored fog preservation!
+    let replay5 = tmp_dir.join("synth_steps5.dstreplay");
+    let cfg5 = DstSaveRunConfig {
+        steps: 5,
+        replay_path: Some(replay5.clone()),
+        ..cfg0
+    };
+    let sum5 = run_dst_save_session(&cfg5).expect("load-save synthetic steps=5 must succeed");
+    assert_eq!(sum5.ticks_run, 5);
+    assert_eq!(sum5.restored_fog_tiles, 7);
+    assert_eq!(sum5.seeable_tiles_start, 7);
+    assert!(sum5.seeable_tiles_end > 7);
+
+    let mut rdr5 = ReplayReader::open(&replay5).expect("steps=5 replay must open cleanly");
+    assert_eq!(rdr5.total_ticks(), 5);
+    assert_eq!(rdr5.static_world().initial_fog_bitset, expected_fog.seeable);
+    let f5 = rdr5.frame_at(5).expect("tick 5 frame must exist");
+    assert!(f5.player.is_some());
+    assert!(!f5.lights.is_empty());
+    let fog5 = rdr5.fog_at(5).expect("fog_at(5) must decode");
+    let fog5_count: u32 = fog5.iter().map(|w| w.count_ones()).sum();
+    assert_eq!(fog5_count, sum5.seeable_tiles_end);
+
+    // Run `--population full` and verify distant entity `(220, 220)` is NOT cropped!
+    let cfg_full = DstSaveRunConfig {
+        population: SavePopulationMode::Full,
+        steps: 1,
+        replay_path: None,
+        ..cfg5
+    };
+    let sum_full = run_dst_save_session(&cfg_full).expect("load-save synthetic full must succeed");
+    assert_eq!(sum_full.total_source_entities, 4);
+    assert_eq!(sum_full.cropped_source_entities, 4);
+    assert_eq!(sum_full.hydrated_entities, 4);
+    assert_eq!(sum_full.restored_fog_tiles, 7);
+
+    // Verify input files were never mutated.
+    assert_eq!(std::fs::read(&synth_save).unwrap(), save_bytes);
+    assert_eq!(std::fs::read(&synth_player).unwrap(), player_bytes);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_load_save_real_overworld_and_caves_saves_end_to_end() {
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("load-save live saves check: DST scripts.zip not found");
+        return;
+    };
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let master_save = repo_root.join(".local/live_harness/references/saves/master/0000000012");
+    let player_save = repo_root.join(".local/live_harness/references/saves/player/wilson_session");
+    let caves_save = repo_root.join(".local/live_harness/references/saves/caves/0000000004");
+
+    if !master_save.exists() || !player_save.exists() || !caves_save.exists() {
+        skip_or_fail_live(
+            "load-save live saves check: reference master/player/caves saves not found",
+        );
+        return;
+    }
+
+    let tmp_dir = make_temp_test_dir("load_save_live");
+
+    // Snapshot input file metadata/contents to guarantee strictly read-only behavior.
+    let master_before = std::fs::read(&master_save).unwrap();
+    let player_before = std::fs::read(&player_save).unwrap();
+    let caves_before = std::fs::read(&caves_save).unwrap();
+
+    // 1. Overworld `0000000012` + `wilson_session` (ROI r=64u, steps=10, replay)
+    let master_replay = tmp_dir.join("master_roi_10.dstreplay");
+    let sum_m = run_dst_save_session(&DstSaveRunConfig {
+        save_path: master_save.clone(),
+        player_path: Some(player_save.clone()),
+        shard: ShardKind::Surface,
+        scripts_zip: zip_path.clone(),
+        data_dir: None,
+        require_real_anims: require_live_tests(),
+        population: SavePopulationMode::Roi,
+        roi_radius: 64.0,
+        steps: 10,
+        seed: 768999,
+        equip_lantern: false,
+        replay_path: Some(master_replay.clone()),
+    })
+    .expect("load-save Overworld 0000000012 + wilson_session must succeed");
+
+    assert_eq!(sum_m.shard, ShardKind::Surface);
+    assert_eq!((sum_m.width, sum_m.height), (426, 426));
+    assert!(!sum_m.session_identifier.is_empty());
+    assert!(sum_m.total_source_entities > 10_000);
+    assert!(
+        sum_m.cropped_source_entities > 20
+            && sum_m.cropped_source_entities < sum_m.total_source_entities
+    );
+    assert_eq!(sum_m.hydrated_entities, sum_m.cropped_source_entities);
+    assert!(sum_m.full_prefabs > 0, "Overworld ROI should hydrate real full prefabs");
+    assert!(
+        sum_m.lightweight_records > 0,
+        "Overworld ROI should hydrate lightweight records"
+    );
+    assert!(sum_m.player_session_loaded);
+    assert_eq!(sum_m.player_prefab.as_deref(), Some("wilson"));
+    assert_eq!(sum_m.recorded_maps_total, 1);
+    assert_eq!(sum_m.recorded_maps_matched, 1);
+    assert!(sum_m.recorded_map_inflated_bytes > 20_000);
+    assert!(sum_m.seeable_tiles_end > 0);
+    assert!((sum_m.player_start_pos[0] - (-49.562)).abs() < 0.05);
+    assert!((sum_m.player_start_pos[2] - 45.0).abs() < 0.05);
+    assert_eq!(sum_m.ticks_run, 10);
+
+    let mut rdr_m = ReplayReader::open(&master_replay).expect("Overworld replay must open");
+    assert_eq!(rdr_m.total_ticks(), 10);
+    assert_eq!(
+        (rdr_m.static_world().width, rdr_m.static_world().height),
+        (426, 426)
+    );
+    let fm10 = rdr_m.frame_at(10).expect("Overworld tick 10 frame");
+    assert!(fm10.player.is_some());
+    assert!(!fm10.entities.is_empty());
+
+    // 2. Overworld `0000000012` + `wilson_session` with `--steps 0` initial snapshot
+    let master_replay0 = tmp_dir.join("master_roi_0.dstreplay");
+    let sum_m0 = run_dst_save_session(&DstSaveRunConfig {
+        save_path: master_save.clone(),
+        player_path: Some(player_save.clone()),
+        shard: ShardKind::Surface,
+        scripts_zip: zip_path.clone(),
+        data_dir: None,
+        require_real_anims: require_live_tests(),
+        population: SavePopulationMode::Roi,
+        roi_radius: 64.0,
+        steps: 0,
+        seed: 768999,
+        equip_lantern: false,
+        replay_path: Some(master_replay0.clone()),
+    })
+    .expect("load-save Overworld steps=0 must succeed");
+    assert_eq!(sum_m0.ticks_run, 0);
+    let mut rdr_m0 = ReplayReader::open(&master_replay0).expect("Overworld steps=0 replay");
+    assert_eq!(rdr_m0.total_ticks(), 1);
+    assert!(rdr_m0.frame_at(0).unwrap().player.is_some());
+
+    // 3. Caves `0000000004` (ROI r=64u, steps=10, --equip-lantern, replay)
+    let caves_replay = tmp_dir.join("caves_roi_10.dstreplay");
+    let sum_c = run_dst_save_session(&DstSaveRunConfig {
+        save_path: caves_save.clone(),
+        player_path: None,
+        shard: ShardKind::Caves,
+        scripts_zip: zip_path.clone(),
+        data_dir: None,
+        require_real_anims: require_live_tests(),
+        population: SavePopulationMode::Roi,
+        roi_radius: 64.0,
+        steps: 10,
+        seed: 768999,
+        equip_lantern: true,
+        replay_path: Some(caves_replay.clone()),
+    })
+    .expect("load-save Caves 0000000004 must succeed");
+
+    assert_eq!(sum_c.shard, ShardKind::Caves);
+    assert_eq!((sum_c.width, sum_c.height), (425, 425));
+    assert!(sum_c.total_source_entities > 5_000);
+    assert!(
+        sum_c.hydrated_entities > 0 && sum_c.hydrated_entities < sum_c.total_source_entities
+    );
+    assert!(sum_c.lantern_equipped);
+    assert!(
+        (sum_c.player_end_hp - sum_c.player_start_hp).abs() < 1e-3,
+        "equipped lit lantern must keep Wilson safe in Caves: hp {} -> {}",
+        sum_c.player_start_hp,
+        sum_c.player_end_hp
+    );
+    assert_eq!(sum_c.ticks_run, 10);
+
+    let mut rdr_c = ReplayReader::open(&caves_replay).expect("Caves replay must open");
+    assert_eq!(rdr_c.total_ticks(), 10);
+    assert_eq!(
+        (rdr_c.static_world().width, rdr_c.static_world().height),
+        (425, 425)
+    );
+    let fc10 = rdr_c.frame_at(10).expect("Caves tick 10 frame");
+    assert!(fc10.player.is_some());
+    assert!(
+        !fc10.lights.is_empty(),
+        "Caves replay with --equip-lantern must record Wilson's active lantern light"
+    );
+
+    // 4. Verify real reference save files were strictly read-only (0 bytes mutated).
+    assert_eq!(std::fs::read(&master_save).unwrap(), master_before);
+    assert_eq!(std::fs::read(&player_save).unwrap(), player_before);
+    assert_eq!(std::fs::read(&caves_save).unwrap(), caves_before);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
