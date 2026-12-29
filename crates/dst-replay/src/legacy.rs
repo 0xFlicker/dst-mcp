@@ -10,12 +10,13 @@ use std::path::Path;
 use dst_core::{Guid, Vec3, TICK_DT_F64};
 use serde_json::Value;
 
+use crate::codec::validate_world_dims;
 use crate::reader::ReplayReader;
 use crate::types::{
     entity_flags, player_flags, ArenaSubtileGrid, EntitySnap, EquipSlotSnap, EventKind,
     InventoryItemSnap, LightSnap, PlayerSnap, ReplayError, ReplayEvent, ReplayFrame,
     ReplayMetadata, ReplayShard, ReplayStaticWorld, RlStepSnap, StaticLight, StaticObstacle,
-    StaticWeb, WorldEnv, KEYFRAME_INTERVAL,
+    StaticWeb, WorldEnv, KEYFRAME_INTERVAL, MAX_WORLD_DIM,
 };
 
 pub(crate) fn load_legacy_file(path: &Path) -> Result<ReplayReader, ReplayError> {
@@ -137,8 +138,22 @@ fn parse_bitgrid_u64(v: Option<&Value>) -> Vec<u64> {
     out
 }
 
-fn parse_arena_static_world(arena: &Value) -> ReplayStaticWorld {
+fn parse_arena_static_world(arena: &Value) -> Result<ReplayStaticWorld, ReplayError> {
     let size_u = val_f32(arena, "size_u").unwrap_or(64.0);
+    if !size_u.is_finite() || size_u <= 0.0 {
+        return Err(ReplayError::LegacyImport(format!(
+            "invalid arena size_u {size_u}"
+        )));
+    }
+    let tiles_dim_f = (size_u / 4.0).ceil().max(16.0);
+    if !tiles_dim_f.is_finite() || tiles_dim_f > MAX_WORLD_DIM as f32 {
+        return Err(ReplayError::LegacyImport(format!(
+            "arena size_u {size_u} derives {tiles_dim_f} tiles exceeding MAX_WORLD_DIM {MAX_WORLD_DIM}"
+        )));
+    }
+    let tiles_dim = tiles_dim_f as u16;
+    validate_world_dims(tiles_dim, tiles_dim)?;
+
     let grid_res = val_f32(arena, "grid_res").unwrap_or(1.0);
     let origin_x = val_f32(arena, "origin_x").unwrap_or(-size_u * 0.5);
     let origin_z = val_f32(arena, "origin_z").unwrap_or(-size_u * 0.5);
@@ -223,8 +238,7 @@ fn parse_arena_static_world(arena: &Value) -> ReplayStaticWorld {
         });
     }
 
-    let tiles_dim = (size_u / 4.0).ceil().max(16.0) as u16;
-    ReplayStaticWorld {
+    Ok(ReplayStaticWorld {
         width: tiles_dim,
         height: tiles_dim,
         tile_scale: dst_core::TILE_SCALE,
@@ -236,7 +250,7 @@ fn parse_arena_static_world(arena: &Value) -> ReplayStaticWorld {
         static_obstacles,
         static_lights,
         static_webs,
-    }
+    })
 }
 
 fn parse_player_value(p: &Value, lc: Option<&str>, is_live: bool) -> PlayerSnap {
@@ -853,7 +867,7 @@ fn attach_top_level_events(frames: &mut [ReplayFrame], events: &[Value]) {
 fn import_combat_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader, ReplayError> {
     let arena = val.get("arena").cloned().unwrap_or(Value::Null);
     let static_world = if arena.is_object() {
-        parse_arena_static_world(&arena)
+        parse_arena_static_world(&arena)?
     } else {
         ReplayStaticWorld::default()
     };
@@ -889,13 +903,13 @@ fn import_combat_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader,
     if let Some(evs) = val.get("events").and_then(Value::as_array) {
         attach_top_level_events(&mut frames, evs);
     }
-    Ok(ReplayReader::from_frames(meta, static_world, frames))
+    ReplayReader::from_frames(meta, static_world, frames)
 }
 
 fn import_ag_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader, ReplayError> {
     let arena = val.get("arena").cloned().unwrap_or(Value::Null);
     let mut static_world = if arena.is_object() {
-        parse_arena_static_world(&arena)
+        parse_arena_static_world(&arena)?
     } else {
         ReplayStaticWorld::default()
     };
@@ -932,7 +946,7 @@ fn import_ag_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader, Rep
     if let Some(evs) = val.get("events").and_then(Value::as_array) {
         attach_top_level_events(&mut frames, evs);
     }
-    Ok(ReplayReader::from_frames(meta, static_world, frames))
+    ReplayReader::from_frames(meta, static_world, frames)
 }
 
 fn import_heuristic_trace_json(val: &Value, label_hint: &str) -> Result<ReplayReader, ReplayError> {
@@ -1018,15 +1032,17 @@ fn import_heuristic_trace_json(val: &Value, label_hint: &str) -> Result<ReplayRe
     }
 
     validate_chronology(&frames)?;
-    Ok(ReplayReader::from_frames(meta, static_world, frames))
+    ReplayReader::from_frames(meta, static_world, frames)
 }
 
 fn has_native_frame_markers(v: &Value) -> bool {
     v.get("world_env").is_some()
         || v.get("player").is_some()
         || v.get("entities").is_some()
+        || v.get("lights").is_some()
         || v.get("tile_deltas").is_some()
         || v.get("fog_deltas").is_some()
+        || v.get("events").is_some()
         || v.get("rl_step").is_some()
         || v.get("map_overlay").is_some()
 }
@@ -1062,7 +1078,7 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
 
         if val_str(&val, "type") == Some("arena") {
             if let Some(ar) = val.get("arena") {
-                static_world = parse_arena_static_world(ar);
+                static_world = parse_arena_static_world(ar)?;
                 if let Some(sh) = val_str(ar, "shard") {
                     meta.shard = ReplayShard::from_name(sh);
                 }
@@ -1082,6 +1098,23 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
                     line_no + 1
                 ))
             })?;
+            if let (Some(w), Some(h)) = (val_u32(&val, "width"), val_u32(&val, "height")) {
+                let w16 = u16::try_from(w).map_err(|_| {
+                    ReplayError::LegacyImport(format!(
+                        "line {}: meta width {w} exceeds MAX_WORLD_DIM {MAX_WORLD_DIM}",
+                        line_no + 1
+                    ))
+                })?;
+                let h16 = u16::try_from(h).map_err(|_| {
+                    ReplayError::LegacyImport(format!(
+                        "line {}: meta height {h} exceeds MAX_WORLD_DIM {MAX_WORLD_DIM}",
+                        line_no + 1
+                    ))
+                })?;
+                validate_world_dims(w16, h16)?;
+                static_world.width = w16;
+                static_world.height = h16;
+            }
             is_native_jsonl = true;
             continue;
         }
@@ -1125,9 +1158,11 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
         };
 
         // Any file declared with native `type:"meta"` OR any record carrying ANY native
-        // ReplayFrame marker (`world_env`, `player`, `entities`, `tile_deltas`, `fog_deltas`,
-        // `rl_step`, `map_overlay`) without legacy `p` MUST parse strictly as ReplayFrame!
+        // ReplayFrame marker (`world_env`, `player`, `entities`, `lights`, `tile_deltas`,
+        // `fog_deltas`, `events`, `rl_step`, `map_overlay`) without legacy `p` latches
+        // `is_native_jsonl = true` so subsequent partial/malformed native rows fail loudly!
         if is_native_jsonl || (merged.get("p").is_none() && has_native_frame_markers(&merged)) {
+            is_native_jsonl = true;
             let native_frame = serde_json::from_value::<ReplayFrame>(merged).map_err(|e| {
                 ReplayError::LegacyImport(format!(
                     "line {}: malformed native ReplayFrame: {e}",
@@ -1164,7 +1199,7 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
     // Preserve recorded ticks & timestamps and fail explicitly on non-monotonic chronology.
     validate_chronology(&frames)?;
 
-    Ok(ReplayReader::from_frames(meta, static_world, frames))
+    ReplayReader::from_frames(meta, static_world, frames)
 }
 
 fn validate_chronology(frames: &[ReplayFrame]) -> Result<(), ReplayError> {

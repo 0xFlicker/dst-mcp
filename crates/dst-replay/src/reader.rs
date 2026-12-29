@@ -12,16 +12,22 @@ use byteorder::{LittleEndian, ReadBytesExt};
 use lru::LruCache;
 
 use crate::codec::{
-    decode_chunk, decode_header, decode_index_entries, decode_static_world, DecodedChunk,
+    decode_chunk, decode_header, decode_index_entries, decode_static_world,
+    validate_frame_wire_limits, validate_world_dims, DecodedChunk,
 };
 use crate::legacy::load_legacy_file;
 use crate::types::{
     fog_set_tile, FooterSeekEntry, MapOverlaySnap, ReplayError, ReplayEvent, ReplayFrame,
     ReplayMetadata, ReplayStaticWorld, TileDelta, DEFAULT_LRU_CHUNKS, FLAG_HAS_TILE_DELTAS,
     HEADER_SIZE, INDEX_ENTRY_SIZE, KEYFRAME_INTERVAL, MAX_CHUNK_COMPRESSED_BYTES,
-    MAX_CHUNK_DECOMPRESSED_BYTES, MAX_INDEX_CHUNKS, MAX_META_JSON_BYTES,
-    MAX_STATIC_COMPRESSED_BYTES, MAX_STATIC_DECOMPRESSED_BYTES, MAX_TOTAL_FRAMES, REPLAY_MAGIC,
+    MAX_CHUNK_DECOMPRESSED_BYTES, MAX_INDEX_CHUNKS, MAX_IN_MEMORY_CHECKPOINT_BYTES,
+    MAX_META_JSON_BYTES, MAX_STATIC_COMPRESSED_BYTES, MAX_STATIC_DECOMPRESSED_BYTES,
+    MAX_TOTAL_FRAMES, REPLAY_MAGIC,
 };
+
+/// Minimum frames between materialized fog/terrain checkpoints in `ReplayBacking::InMemory`
+/// so small `keyframe_interval` (e.g. `1`) never causes quadratic checkpoint cloning (`F-066`).
+const IN_MEMORY_CHECKPOINT_STRIDE: usize = 150;
 
 /// Decompresses a zstd payload using a reusable [`zstd::bulk::Decompressor`] when the frame
 /// declares a safe bounded content size, falling back to streaming `Read::take` otherwise.
@@ -110,6 +116,13 @@ fn read_exact_bounded(
     Ok(buf)
 }
 
+struct InMemoryCheckpoint {
+    /// First chunk index whose frames are applied on top of this checkpoint.
+    start_chunk: usize,
+    base_fog: Arc<Vec<u64>>,
+    base_tile_overrides: Arc<Vec<TileDelta>>,
+}
+
 enum ReplayBacking {
     Binary {
         file: File,
@@ -123,7 +136,10 @@ enum ReplayBacking {
     InMemory {
         index: Vec<FooterSeekEntry>,
         chunk_frame_offsets: Vec<u32>,
-        chunks: Vec<Arc<DecodedChunk>>,
+        chunk_frames: Vec<Vec<Arc<ReplayFrame>>>,
+        /// Maps each chunk index to its covering checkpoint in `checkpoints`.
+        chunk_ckpt_idx: Vec<usize>,
+        checkpoints: Vec<InMemoryCheckpoint>,
     },
 }
 
@@ -415,20 +431,93 @@ impl ReplayReader {
     }
 
     /// Constructs an in-memory [`ReplayReader`] from pre-built metadata, static world, and frames.
+    ///
+    /// Validates world dimension ceilings, per-frame wire/coordinate bounds, and an aggregate
+    /// strided checkpoint memory budget (`MAX_IN_MEMORY_CHECKPOINT_BYTES`) before allocating
+    /// (`F-046`, `F-066`).
     pub fn from_frames(
+        meta: ReplayMetadata,
+        static_world: ReplayStaticWorld,
+        frames: Vec<ReplayFrame>,
+    ) -> Result<Self, ReplayError> {
+        Self::from_frames_with_checkpoint_budget(
+            meta,
+            static_world,
+            frames,
+            MAX_IN_MEMORY_CHECKPOINT_BYTES,
+        )
+    }
+
+    pub(crate) fn from_frames_with_checkpoint_budget(
         mut meta: ReplayMetadata,
         static_world: ReplayStaticWorld,
         frames: Vec<ReplayFrame>,
-    ) -> Self {
+        max_checkpoint_bytes: usize,
+    ) -> Result<Self, ReplayError> {
+        let dim_cells = validate_world_dims(static_world.width, static_world.height)?;
+        if !static_world.tiles.is_empty() && static_world.tiles.len() > dim_cells {
+            return Err(ReplayError::Malformed(format!(
+                "static tiles length {} invalid for {}x{}",
+                static_world.tiles.len(),
+                static_world.width,
+                static_world.height
+            )));
+        }
+        let word_cnt = static_world.fog_word_count();
+        if !static_world.initial_fog_bitset.is_empty()
+            && static_world.initial_fog_bitset.len() > word_cnt.max(1)
+        {
+            return Err(ReplayError::Malformed(format!(
+                "initial_fog_bitset length {} exceeds world words {word_cnt}",
+                static_world.initial_fog_bitset.len()
+            )));
+        }
+        if frames.len() > MAX_TOTAL_FRAMES as usize {
+            return Err(ReplayError::Malformed(format!(
+                "frame count {} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}",
+                frames.len()
+            )));
+        }
+
         let k = if meta.keyframe_interval == 0 {
             meta.keyframe_interval = KEYFRAME_INTERVAL;
             KEYFRAME_INTERVAL as usize
         } else {
             meta.keyframe_interval as usize
         };
+        let chunk_count = frames.len().div_ceil(k.max(1));
+        if chunk_count > MAX_INDEX_CHUNKS {
+            return Err(ReplayError::Malformed(format!(
+                "in-memory chunk count {chunk_count} exceeds MAX_INDEX_CHUNKS {MAX_INDEX_CHUNKS}"
+            )));
+        }
 
-        let word_cnt = static_world.fog_word_count();
-        let mut running_fog = vec![0u64; word_cnt];
+        // Validate monotonic ticks, per-frame wire limits, and tile coordinates BEFORE allocating.
+        let mut prev_tick: Option<u32> = None;
+        for f in &frames {
+            if let Some(prev) = prev_tick {
+                if f.tick < prev {
+                    return Err(ReplayError::NonMonotonicTick {
+                        prev_tick: prev,
+                        tick: f.tick,
+                    });
+                }
+            }
+            prev_tick = Some(f.tick);
+            validate_frame_wire_limits(f, static_world.width, static_world.height)?;
+        }
+
+        let fog_bytes = word_cnt.saturating_mul(8);
+        if fog_bytes > max_checkpoint_bytes {
+            return Err(ReplayError::Malformed(format!(
+                "initial fog checkpoint {fog_bytes} exceeds budget {max_checkpoint_bytes}"
+            )));
+        }
+        let mut running_fog = Vec::new();
+        running_fog
+            .try_reserve_exact(word_cnt)
+            .map_err(|_| ReplayError::Malformed("in-memory fog allocation failed".to_string()))?;
+        running_fog.resize(word_cnt, 0u64);
         for (dst, &src) in running_fog
             .iter_mut()
             .zip(static_world.initial_fog_bitset.iter())
@@ -439,38 +528,100 @@ impl ReplayReader {
 
         let mut flags = 0u16;
         let total_ticks = frames.len() as u32;
-        let mut index = Vec::new();
-        let mut chunk_frame_offsets = vec![0u32];
-        let mut chunks = Vec::new();
+        let mut index = Vec::with_capacity(chunk_count);
+        let mut chunk_frame_offsets = Vec::with_capacity(chunk_count + 1);
+        chunk_frame_offsets.push(0u32);
+        let mut chunk_frames = Vec::with_capacity(chunk_count);
+        let mut chunk_ckpt_idx = Vec::with_capacity(chunk_count);
+        let mut checkpoints: Vec<InMemoryCheckpoint> = Vec::new();
         let mut offset_acc = 0u32;
 
-        for slice in frames.chunks(k.max(1)) {
-            let base_fog = running_fog.clone();
-            let base_tile_overrides: Vec<TileDelta> = running_tiles
-                .iter()
-                .map(|(&(tx, ty), &new_tile)| TileDelta { tx, ty, new_tile })
-                .collect();
+        let mut cur_fog_arc = Arc::new(running_fog.clone());
+        let mut cur_tiles_arc: Arc<Vec<TileDelta>> = Arc::new(Vec::new());
+        let mut checkpoint_bytes_used = fog_bytes;
+        let mut frames_since_ckpt = 0usize;
+        let mut fog_dirty = false;
+        let mut tiles_dirty = false;
+
+        if !frames.is_empty() {
+            checkpoints.push(InMemoryCheckpoint {
+                start_chunk: 0,
+                base_fog: Arc::clone(&cur_fog_arc),
+                base_tile_overrides: Arc::clone(&cur_tiles_arc),
+            });
+        }
+
+        for (ci, slice) in frames.chunks(k.max(1)).enumerate() {
+            if ci > 0 && frames_since_ckpt >= IN_MEMORY_CHECKPOINT_STRIDE {
+                let added_fog = if fog_dirty { fog_bytes } else { 0 };
+                let added_tiles = if tiles_dirty {
+                    running_tiles
+                        .len()
+                        .saturating_mul(std::mem::size_of::<TileDelta>())
+                } else {
+                    0
+                };
+                let next_bytes = checkpoint_bytes_used
+                    .saturating_add(added_fog)
+                    .saturating_add(added_tiles);
+                if next_bytes > max_checkpoint_bytes {
+                    return Err(ReplayError::Malformed(format!(
+                        "in-memory checkpoint memory {next_bytes} exceeds budget {max_checkpoint_bytes}"
+                    )));
+                }
+                if fog_dirty {
+                    cur_fog_arc = Arc::new(running_fog.clone());
+                    fog_dirty = false;
+                }
+                if tiles_dirty {
+                    let mut v = Vec::new();
+                    v.try_reserve_exact(running_tiles.len()).map_err(|_| {
+                        ReplayError::Malformed("tile checkpoint allocation failed".to_string())
+                    })?;
+                    v.extend(
+                        running_tiles
+                            .iter()
+                            .map(|(&(tx, ty), &new_tile)| TileDelta { tx, ty, new_tile }),
+                    );
+                    cur_tiles_arc = Arc::new(v);
+                    tiles_dirty = false;
+                }
+                checkpoint_bytes_used = next_bytes;
+                checkpoints.push(InMemoryCheckpoint {
+                    start_chunk: ci,
+                    base_fog: Arc::clone(&cur_fog_arc),
+                    base_tile_overrides: Arc::clone(&cur_tiles_arc),
+                });
+                frames_since_ckpt = 0;
+            }
+
+            let ckpt_idx = checkpoints.len().saturating_sub(1);
             let start_tick = slice[0].tick;
             let end_tick = slice[slice.len() - 1].tick;
             let mut arc_frames = Vec::with_capacity(slice.len());
             for f in slice {
                 if !f.tile_deltas.is_empty() {
                     flags |= FLAG_HAS_TILE_DELTAS;
+                    tiles_dirty = true;
                     for td in &f.tile_deltas {
                         running_tiles.insert((td.tx, td.ty), td.new_tile);
                     }
                 }
-                for &(tx, ty) in &f.fog_deltas {
-                    fog_set_tile(
-                        &mut running_fog,
-                        static_world.width,
-                        static_world.height,
-                        tx,
-                        ty,
-                    );
+                if !f.fog_deltas.is_empty() {
+                    fog_dirty = true;
+                    for &(tx, ty) in &f.fog_deltas {
+                        fog_set_tile(
+                            &mut running_fog,
+                            static_world.width,
+                            static_world.height,
+                            tx,
+                            ty,
+                        );
+                    }
                 }
                 arc_frames.push(Arc::new(f.clone()));
             }
+            frames_since_ckpt = frames_since_ckpt.saturating_add(slice.len());
             offset_acc = offset_acc.saturating_add(slice.len() as u32);
             chunk_frame_offsets.push(offset_acc);
             index.push(FooterSeekEntry {
@@ -480,14 +631,11 @@ impl ReplayReader {
                 byte_len: 0,
                 state_hash_lo: 0,
             });
-            chunks.push(Arc::new(DecodedChunk {
-                frames: arc_frames,
-                base_fog,
-                base_tile_overrides,
-            }));
+            chunk_frames.push(arc_frames);
+            chunk_ckpt_idx.push(ckpt_idx);
         }
 
-        Self {
+        Ok(Self {
             meta,
             static_world,
             total_ticks,
@@ -495,9 +643,11 @@ impl ReplayReader {
             backing: ReplayBacking::InMemory {
                 index,
                 chunk_frame_offsets,
-                chunks,
+                chunk_frames,
+                chunk_ckpt_idx,
+                checkpoints,
             },
-        }
+        })
     }
 
     #[inline]
@@ -563,15 +713,10 @@ impl ReplayReader {
         }
     }
 
-    fn load_chunk(&mut self, chunk_idx: usize) -> Result<Arc<DecodedChunk>, ReplayError> {
+    fn load_binary_chunk(&mut self, chunk_idx: usize) -> Result<Arc<DecodedChunk>, ReplayError> {
+        let world_dims = (self.static_world.width, self.static_world.height);
         match &mut self.backing {
-            ReplayBacking::InMemory { chunks, .. } => chunks
-                .get(chunk_idx)
-                .cloned()
-                .ok_or(ReplayError::TickOutOfRange {
-                    tick: chunk_idx as u32,
-                    total_ticks: self.total_ticks,
-                }),
+            ReplayBacking::InMemory { .. } => unreachable!("binary chunk requested on in-memory"),
             ReplayBacking::Binary {
                 file,
                 index,
@@ -607,6 +752,7 @@ impl ReplayReader {
                     &raw,
                     &self.meta.string_tables,
                     Some(entry.state_hash_lo),
+                    world_dims,
                 )?;
                 // Verify decoded chunk matches footer index metadata.
                 if decoded.frames.len() != expected_count {
@@ -627,6 +773,19 @@ impl ReplayReader {
                 cache.put(chunk_idx, Arc::clone(&arc));
                 Ok(arc)
             }
+        }
+    }
+
+    fn load_chunk_frames(&mut self, chunk_idx: usize) -> Result<Vec<Arc<ReplayFrame>>, ReplayError> {
+        match &self.backing {
+            ReplayBacking::InMemory { chunk_frames, .. } => chunk_frames
+                .get(chunk_idx)
+                .cloned()
+                .ok_or(ReplayError::TickOutOfRange {
+                    tick: chunk_idx as u32,
+                    total_ticks: self.total_ticks,
+                }),
+            ReplayBacking::Binary { .. } => Ok(self.load_binary_chunk(chunk_idx)?.frames.clone()),
         }
     }
 
@@ -666,21 +825,26 @@ impl ReplayReader {
     /// returns the latest eligible frame with `frame.tick <= tick` (never a future frame).
     pub fn frame_at(&mut self, tick: u32) -> Result<Arc<ReplayFrame>, ReplayError> {
         let ci = self.find_chunk_for_tick(tick)?;
-        let chunk = self.load_chunk(ci)?;
-        let start_tick = chunk.frames[0].tick;
-        if tick >= start_tick {
-            let off = (tick - start_tick) as usize;
-            if let Some(f) = chunk.frames.get(off) {
-                if f.tick == tick {
-                    return Ok(Arc::clone(f));
+        let pick = |frames: &[Arc<ReplayFrame>]| -> Arc<ReplayFrame> {
+            let start_tick = frames[0].tick;
+            if tick >= start_tick {
+                let off = (tick - start_tick) as usize;
+                if let Some(f) = frames.get(off) {
+                    if f.tick == tick {
+                        return Arc::clone(f);
+                    }
                 }
             }
-        }
-        match chunk.frames.binary_search_by_key(&tick, |f| f.tick) {
-            Ok(i) => Ok(Arc::clone(&chunk.frames[i])),
-            Err(ins) => {
-                let idx = ins.saturating_sub(1);
-                Ok(Arc::clone(&chunk.frames[idx]))
+            match frames.binary_search_by_key(&tick, |f| f.tick) {
+                Ok(i) => Arc::clone(&frames[i]),
+                Err(ins) => Arc::clone(&frames[ins.saturating_sub(1)]),
+            }
+        };
+        match &self.backing {
+            ReplayBacking::InMemory { chunk_frames, .. } => Ok(pick(&chunk_frames[ci])),
+            ReplayBacking::Binary { .. } => {
+                let chunk = self.load_binary_chunk(ci)?;
+                Ok(pick(&chunk.frames))
             }
         }
     }
@@ -699,37 +863,75 @@ impl ReplayReader {
         let next_pos = offsets.partition_point(|&o| o <= idx);
         let ci = next_pos.saturating_sub(1);
         let local_off = (idx - offsets[ci]) as usize;
-        let chunk = self.load_chunk(ci)?;
-        chunk
-            .frames
-            .get(local_off)
-            .cloned()
-            .ok_or(ReplayError::TickOutOfRange {
-                tick: idx,
-                total_ticks: self.total_ticks,
-            })
+        match &self.backing {
+            ReplayBacking::InMemory { chunk_frames, .. } => chunk_frames[ci]
+                .get(local_off)
+                .cloned()
+                .ok_or(ReplayError::TickOutOfRange {
+                    tick: idx,
+                    total_ticks: self.total_ticks,
+                }),
+            ReplayBacking::Binary { .. } => {
+                let chunk = self.load_binary_chunk(ci)?;
+                chunk
+                    .frames
+                    .get(local_off)
+                    .cloned()
+                    .ok_or(ReplayError::TickOutOfRange {
+                        tick: idx,
+                        total_ticks: self.total_ticks,
+                    })
+            }
+        }
     }
 
     /// Reconstructs the exact cumulative fog-of-war revealed tile bitset at `tick` in O(1) chunks.
     pub fn fog_at(&mut self, tick: u32) -> Result<Vec<u64>, ReplayError> {
         let ci = self.find_chunk_for_tick(tick)?;
-        let chunk = self.load_chunk(ci)?;
         let word_cnt = self.static_world.fog_word_count();
-        let mut fog = chunk.base_fog.clone();
-        if fog.len() < word_cnt {
-            fog.resize(word_cnt, 0);
-        }
         let w = self.static_world.width;
         let h = self.static_world.height;
-        for f in &chunk.frames {
-            if f.tick > tick {
-                break;
+        match &self.backing {
+            ReplayBacking::InMemory {
+                chunk_frames,
+                chunk_ckpt_idx,
+                checkpoints,
+                ..
+            } => {
+                let ckpt = &checkpoints[chunk_ckpt_idx[ci]];
+                let mut fog = (*ckpt.base_fog).clone();
+                if fog.len() < word_cnt {
+                    fog.resize(word_cnt, 0);
+                }
+                for frames in &chunk_frames[ckpt.start_chunk..=ci] {
+                    for f in frames {
+                        if f.tick > tick {
+                            return Ok(fog);
+                        }
+                        for &(tx, ty) in &f.fog_deltas {
+                            fog_set_tile(&mut fog, w, h, tx, ty);
+                        }
+                    }
+                }
+                Ok(fog)
             }
-            for &(tx, ty) in &f.fog_deltas {
-                fog_set_tile(&mut fog, w, h, tx, ty);
+            ReplayBacking::Binary { .. } => {
+                let chunk = self.load_binary_chunk(ci)?;
+                let mut fog = chunk.base_fog.clone();
+                if fog.len() < word_cnt {
+                    fog.resize(word_cnt, 0);
+                }
+                for f in &chunk.frames {
+                    if f.tick > tick {
+                        break;
+                    }
+                    for &(tx, ty) in &f.fog_deltas {
+                        fog_set_tile(&mut fog, w, h, tx, ty);
+                    }
+                }
+                Ok(fog)
             }
         }
-        Ok(fog)
     }
 
     /// Reconstructs the cumulative terraformed tile overrides `(tx, ty) -> new_tile` applied
@@ -740,18 +942,42 @@ impl ReplayReader {
             return Ok(Vec::new());
         }
         let ci = self.find_chunk_for_tick(tick)?;
-        let chunk = self.load_chunk(ci)?;
-        let mut merged: BTreeMap<(u16, u16), u16> = chunk
-            .base_tile_overrides
-            .iter()
-            .map(|td| ((td.tx, td.ty), td.new_tile))
-            .collect();
-        for f in &chunk.frames {
-            if f.tick > tick {
-                break;
+        let mut merged: BTreeMap<(u16, u16), u16> = BTreeMap::new();
+        match &self.backing {
+            ReplayBacking::InMemory {
+                chunk_frames,
+                chunk_ckpt_idx,
+                checkpoints,
+                ..
+            } => {
+                let ckpt = &checkpoints[chunk_ckpt_idx[ci]];
+                for td in ckpt.base_tile_overrides.iter() {
+                    merged.insert((td.tx, td.ty), td.new_tile);
+                }
+                'outer: for frames in &chunk_frames[ckpt.start_chunk..=ci] {
+                    for f in frames {
+                        if f.tick > tick {
+                            break 'outer;
+                        }
+                        for td in &f.tile_deltas {
+                            merged.insert((td.tx, td.ty), td.new_tile);
+                        }
+                    }
+                }
             }
-            for td in &f.tile_deltas {
-                merged.insert((td.tx, td.ty), td.new_tile);
+            ReplayBacking::Binary { .. } => {
+                let chunk = self.load_binary_chunk(ci)?;
+                for td in &chunk.base_tile_overrides {
+                    merged.insert((td.tx, td.ty), td.new_tile);
+                }
+                for f in &chunk.frames {
+                    if f.tick > tick {
+                        break;
+                    }
+                    for td in &f.tile_deltas {
+                        merged.insert((td.tx, td.ty), td.new_tile);
+                    }
+                }
             }
         }
         Ok(merged
@@ -774,8 +1000,8 @@ impl ReplayReader {
         let end_c = idx.partition_point(|e| e.start_tick <= to_tick);
         let mut out = Vec::new();
         for ci in start_c..end_c {
-            let chunk = self.load_chunk(ci)?;
-            for f in &chunk.frames {
+            let frames = self.load_chunk_frames(ci)?;
+            for f in &frames {
                 if f.tick < from_tick {
                     continue;
                 }
@@ -810,8 +1036,8 @@ impl ReplayReader {
             }
         };
         for c_idx in (0..=ci).rev() {
-            let chunk = self.load_chunk(c_idx)?;
-            for f in chunk.frames.iter().rev() {
+            let frames = self.load_chunk_frames(c_idx)?;
+            for f in frames.iter().rev() {
                 if f.tick > tick {
                     continue;
                 }
@@ -854,8 +1080,8 @@ impl ReplayReader {
         serde_json::to_writer(&mut w, &header_line)?;
         w.write_all(b"\n")?;
         for ci in 0..self.chunk_count() {
-            let chunk = self.load_chunk(ci)?;
-            for f in &chunk.frames {
+            let frames = self.load_chunk_frames(ci)?;
+            for f in &frames {
                 serde_json::to_writer(&mut w, f.as_ref())?;
                 w.write_all(b"\n")?;
             }

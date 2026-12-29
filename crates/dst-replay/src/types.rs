@@ -8,8 +8,8 @@ use thiserror::Error;
 
 /// Exact 8-byte binary container magic (`ARCHITECTURE_SPEC.md` §5.7).
 pub const REPLAY_MAGIC: [u8; 8] = *b"DSTRPL01";
-/// Binary container format version.
-pub const REPLAY_VERSION: u16 = 1;
+/// Binary container format version (v2 adds per-chunk `base_tile_overrides` & footer `chunk_frame_counts`).
+pub const REPLAY_VERSION: u16 = 2;
 /// Default tick rate (DST authoritative 30 Hz).
 pub const DEFAULT_TICK_RATE_HZ: u16 = 30;
 /// Keyframe chunk interval in ticks (`5.0 s` @ 30 Hz, `ARCHITECTURE_SPEC.md` §5.7).
@@ -40,6 +40,8 @@ pub const MAX_STATIC_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CHUNK_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CHUNK_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_CHUNK_DECODED_BYTES: usize = 128 * 1024 * 1024;
+/// Aggregate checkpoint memory cap across all in-memory chunks (`ReplayReader::from_frames`).
+pub const MAX_IN_MEMORY_CHECKPOINT_BYTES: usize = MAX_CHUNK_DECODED_BYTES;
 pub const MAX_INDEX_CHUNKS: usize = 2_000_000;
 pub const MAX_NESTED_COUNT: usize = 1_000_000;
 pub const MAX_ENTITIES_PER_FRAME: usize = 65_536;

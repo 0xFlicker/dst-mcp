@@ -1676,4 +1676,161 @@ mod tests {
         let mut b2 = Bullet3Backend::default();
         run_f056_trimesh_height_and_nonzero_min_y_suite(&mut b2, "Bullet3");
     }
+
+    // --- Round 3 Codex Review Regression Tests (F-027 final-pass/rounding, F-064 contact coords) ---
+
+    fn run_f027_rounding_and_f064_surface_coords_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let setup_body = |p: &mut dyn PhysicsBackend, guid: u32, mass: f32, pos: Vec3| {
+            let h = p.create_body(Guid(guid));
+            p.set_mass(h, mass);
+            p.set_damping(h, 5.0);
+            p.set_collision_group(h, collision::CHARACTERS);
+            p.set_collision_mask(h, collision::CHARACTERS | collision::OBSTACLES);
+            p.set_has_collision_callback(h, true);
+            p.teleport(h, pos);
+            h
+        };
+
+        // 1. Exact F-027 float-rounding repro + F-064 off-axis cylinder surface contact:
+        //    r=0.3 sphere at (0.4, 2.0, 0.0) resting on r=1.0, h=2.0 cylinder at (0.0, 0.0, 0.0).
+        //    2.3_f32 - 2.0_f32 = 0.29999995_f32 < 0.3_f32 -> MUST NOT shove horizontally,
+        //    and BOTH pos_a and pos_b MUST report shared surface point (0.4, 2.0, 0.0)!
+        let cyl = setup_body(p, 10, 0.0, Vec3::new(0.0, 0.0, 0.0));
+        p.set_cylinder(cyl, 1.0, 2.0);
+        let sph = setup_body(p, 11, 10.0, Vec3::new(0.4, 2.0, 0.0));
+        p.set_sphere(sph, 0.3);
+
+        // 2. Exact F-064 unequal-radii sphere vertical tangency repro:
+        //    r=1.0 sphere at base y=0 (center y=1) + r=0.5 sphere at base y=2.0 (center y=2.5)
+        //    touching at exact surface Y=2.0 (NOT core-midpoint Y=1.75!).
+        let big_s = setup_body(p, 20, 0.0, Vec3::new(20.0, 0.0, 0.0));
+        p.set_sphere(big_s, 1.0);
+        let small_s = setup_body(p, 21, 10.0, Vec3::new(20.0, 2.0, 0.0));
+        p.set_sphere(small_s, 0.5);
+
+        // 3. Off-axis stacked cylinders: r=0.5, h=1.0 at (40.4, 2.0, 0.0) on r=1.0, h=2.0 at (40.0, 0.0, 0.0)
+        let cyl_b = setup_body(p, 30, 0.0, Vec3::new(40.0, 0.0, 0.0));
+        p.set_cylinder(cyl_b, 1.0, 2.0);
+        let cyl_t = setup_body(p, 31, 10.0, Vec3::new(40.4, 2.0, 0.0));
+        p.set_cylinder(cyl_t, 0.5, 1.0);
+
+        p.step(TICK_DT_F32, &mut contacts);
+
+        // Zero bogus horizontal shove on all 3 vertical-tangency pairs
+        assert!(
+            (p.get_position(sph).x - 0.4).abs() < 1e-3 && p.get_position(sph).z.abs() < 1e-3,
+            "{label}: r=0.3 sphere on y=2 cylinder was horizontally shoved: {:?}",
+            p.get_position(sph)
+        );
+        assert!(
+            (p.get_position(small_s).x - 20.0).abs() < 1e-3,
+            "{label}: unequal stacked sphere shoved: {:?}",
+            p.get_position(small_s)
+        );
+        assert!(
+            (p.get_position(cyl_t).x - 40.4).abs() < 1e-3,
+            "{label}: off-axis stacked cylinder shoved: {:?}",
+            p.get_position(cyl_t)
+        );
+
+        // Verify F-064 exact surface coordinates on all 3 pairs
+        let c_cyl_sph = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(10) && c.guid_b == Guid(11))
+            .unwrap_or_else(|| panic!("{label}: missing r=0.3 sphere vs cylinder contact"));
+        assert!(
+            c_cyl_sph.world_pos_on_a.dist(Vec3::new(0.4, 2.0, 0.0)) <= 0.02
+                && c_cyl_sph.world_pos_on_b.dist(Vec3::new(0.4, 2.0, 0.0)) <= 0.02,
+            "{label}: off-axis sphere-cylinder contact pos mismatch: a={:?} b={:?}",
+            c_cyl_sph.world_pos_on_a,
+            c_cyl_sph.world_pos_on_b
+        );
+
+        let c_spheres = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(20) && c.guid_b == Guid(21))
+            .unwrap_or_else(|| panic!("{label}: missing unequal spheres contact"));
+        assert!(
+            c_spheres.world_pos_on_a.dist(Vec3::new(20.0, 2.0, 0.0)) <= 0.02
+                && c_spheres.world_pos_on_b.dist(Vec3::new(20.0, 2.0, 0.0)) <= 0.02,
+            "{label}: unequal spheres surface Y mismatch (expected 2.0): a={:?} b={:?}",
+            c_spheres.world_pos_on_a,
+            c_spheres.world_pos_on_b
+        );
+
+        let c_cyls = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(30) && c.guid_b == Guid(31))
+            .unwrap_or_else(|| panic!("{label}: missing off-axis cylinders contact"));
+        assert!(
+            (c_cyls.world_pos_on_a.y - 2.0).abs() <= 0.02
+                && (c_cyls.world_pos_on_b.y - 2.0).abs() <= 0.02
+                && c_cyls.world_pos_on_a.dist_xz(c_cyls.world_pos_on_b) <= 0.02,
+            "{label}: off-axis cylinders contact pos mismatch: a={:?} b={:?}",
+            c_cyls.world_pos_on_a,
+            c_cyls.world_pos_on_b
+        );
+    }
+
+    #[test]
+    fn fast_f027_final_pass_chain_and_f064_surface_coords() {
+        // 1. Exact F-027 4-body creation order: C(7.3,m1), B(6.2,m100), A(6.15,static), D(8.7,static)
+        //    Compare 0-filler exhaustive path vs 21-filler broadphase path (25 > 24 active bodies):
+        //    exact single-substep callback sets MUST be identical: {(1,2), (1,4), (2,3)}!
+        let run_chain = |n_fillers: u32| {
+            let mut p = FastDstPhysics::new(PhysicsCalibration {
+                substeps_per_tick: 1,
+                ..PhysicsCalibration::default()
+            });
+            let c_dyn = spawn_character(&mut p, 1, 1.0, 0.5, 1.0, Vec3::new(7.3, 0.0, 0.0));
+            let b_dyn = spawn_character(&mut p, 2, 100.0, 0.5, 1.0, Vec3::new(6.2, 0.0, 0.0));
+            let a_stat = spawn_character(&mut p, 3, 0.0, 0.5, 1.0, Vec3::new(6.15, 0.0, 0.0));
+            let d_stat = spawn_character(&mut p, 4, 0.0, 0.5, 1.0, Vec3::new(8.7, 0.0, 0.0));
+            for h in [c_dyn, b_dyn, a_stat, d_stat] {
+                p.set_has_collision_callback(h, true);
+            }
+            for i in 0..n_fillers {
+                spawn_pillar(
+                    &mut p,
+                    500 + i,
+                    0.5,
+                    1.0,
+                    Vec3::new(100.0 + (i as f32) * 20.0, 0.0, 100.0),
+                );
+            }
+            let mut contacts = Vec::new();
+            p.step(TICK_DT_F32, &mut contacts);
+            let pairs: std::collections::BTreeSet<(Guid, Guid)> =
+                contacts.iter().map(|c| (c.guid_a, c.guid_b)).collect();
+            (pairs, p.get_position(c_dyn), p.get_position(b_dyn))
+        };
+
+        let (pairs_exhaustive, c_pos_ex, b_pos_ex) = run_chain(0);
+        let (pairs_broadphase, c_pos_bp, b_pos_bp) = run_chain(21);
+        let expected: std::collections::BTreeSet<(Guid, Guid)> =
+            [(Guid(1), Guid(2)), (Guid(1), Guid(4)), (Guid(2), Guid(3))]
+                .into_iter()
+                .collect();
+        assert_eq!(pairs_exhaustive, expected, "exhaustive 4-body chain callback mismatch");
+        assert_eq!(
+            pairs_broadphase, pairs_exhaustive,
+            "25-body broadphase callback set must match exhaustive 4-body path!"
+        );
+        assert!(
+            c_pos_bp.dist(c_pos_ex) < 1e-5 && b_pos_bp.dist(b_pos_ex) < 1e-5,
+            "25-body broadphase positions must match exhaustive: c={c_pos_bp:?} vs {c_pos_ex:?}"
+        );
+
+        // 2. F-027 rounding & F-064 vertical surface coordinates on FastDst
+        let mut p2 = FastDstPhysics::default();
+        run_f027_rounding_and_f064_surface_coords_suite(&mut p2, "FastDst");
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f027_rounding_and_f064_surface_coords_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f027_rounding_and_f064_surface_coords_suite(&mut bt, "Bullet3");
+    }
 }

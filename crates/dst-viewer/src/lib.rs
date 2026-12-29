@@ -663,7 +663,8 @@ mod tests {
             },
             ReplayStaticWorld::default(),
             live_frames,
-        );
+        )
+        .unwrap();
         let r_sim = dst_replay::ReplayReader::from_frames(
             ReplayMetadata {
                 label: "sim_30hz".to_string(),
@@ -673,7 +674,8 @@ mod tests {
             },
             ReplayStaticWorld::default(),
             sim_frames,
-        );
+        )
+        .unwrap();
 
         let srv = ViewerServer::from_readers(r_live, Some(r_sim), 0, None, None, None).unwrap();
         let host = format!("127.0.0.1:{}", srv.local_addr().port());
@@ -850,12 +852,14 @@ mod tests {
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             vec![mk(0, 0.0), mk(2, 1.0), mk(6, 3.0)],
-        );
+        )
+        .unwrap();
         let r_cand = dst_replay::ReplayReader::from_frames(
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             vec![mk(0, 0.0), mk(4, 1.0), mk(6, 3.0)],
-        );
+        )
+        .unwrap();
         let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
         let host = format!("127.0.0.1:{}", srv.local_addr().port());
 

@@ -892,6 +892,21 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+/// F-053: Honors `DST_REQUIRE_LIVE_TESTS=1` (or `"true"`) consistently with `dst-sim` and `dst-rl`
+/// so strict live-asset verification fails loudly when live saves or datasets are missing.
+fn require_live_tests() -> bool {
+    std::env::var("DST_REQUIRE_LIVE_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn skip_or_fail_live(reason: &str) {
+    if require_live_tests() {
+        panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping: {reason}");
+    }
+    eprintln!("SKIP {reason}");
+}
+
 #[test]
 fn test_live_reference_saves_overworld_caves_and_player_when_present() {
     let saves_dir = repo_root().join(".local/live_harness/references/saves");
@@ -899,7 +914,7 @@ fn test_live_reference_saves_overworld_caves_and_player_when_present() {
     let caves_path = saves_dir.join("caves/0000000004");
     let player_path = saves_dir.join("player/wilson_session");
     if !master_path.is_file() || !caves_path.is_file() || !player_path.is_file() {
-        eprintln!("skipping live reference save test (files not present)");
+        skip_or_fail_live("live reference save test (master/caves/player files not present)");
         return;
     }
 
@@ -1004,7 +1019,7 @@ fn test_sibling_map_dataset_npz_when_present() {
     let surf_path = base.join("surface/map_00000.npz");
     let cave_path = base.join("caves/map_00000.npz");
     if !surf_path.is_file() || !cave_path.is_file() {
-        eprintln!("skipping sibling map_dataset .npz test (files not present)");
+        skip_or_fail_live("sibling map_dataset .npz test (surface/caves files not present)");
         return;
     }
 
@@ -1045,7 +1060,7 @@ fn test_sibling_combat_arenas_dstca001_when_present() {
         .unwrap()
         .join("dst-mcp/.local/combat_arenas/val.bin");
     if !val_path.is_file() {
-        eprintln!("skipping sibling DSTCA001 test (val.bin not present)");
+        skip_or_fail_live("sibling DSTCA001 test (combat_arenas/val.bin not present)");
         return;
     }
 

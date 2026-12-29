@@ -405,6 +405,9 @@ pub fn diff_replays(
     let mut first_ref_tick: u32 = 0;
     let mut last_ref_sim_t = 0.0f64;
     let mut last_ref_tick = 0u32;
+    // Aligned reference timestamp of the earliest recorded divergence so coverage gaps and
+    // gameplay mismatches merge strictly in chronological order (`F-019`).
+    let mut first_div_aligned_t: Option<f64> = None;
 
     for i in 0..count {
         let rf = reference.frame_by_index(i)?;
@@ -419,12 +422,16 @@ pub fn diff_replays(
                     if lead_excess > opts.max_sim_t_gap_secs {
                         report.coverage_mismatch = true;
                         report.partial_comparison = !opts.require_full_coverage;
-                        if opts.require_full_coverage && report.first_divergence_tick.is_none() {
-                            report.first_divergence_tick = Some(rf.tick);
-                            report.reason = format!(
-                                "tick {}: candidate starts {lead_excess:.3}s before reference start (cand_start={cand_first_t:.3}s vs ref_start={:.3}s)",
-                                rf.tick, rf.sim_t
-                            );
+                        if opts.require_full_coverage {
+                            let aligned_t = cand_first_t - opts.time_offset_secs;
+                            if first_div_aligned_t.is_none_or(|prev| aligned_t < prev) {
+                                first_div_aligned_t = Some(aligned_t);
+                                report.first_divergence_tick = Some(rf.tick);
+                                report.reason = format!(
+                                    "tick {}: candidate starts {lead_excess:.3}s before reference start (cand_start={cand_first_t:.3}s vs ref_start={:.3}s)",
+                                    rf.tick, rf.sim_t
+                                );
+                            }
                         }
                     }
                 }
@@ -470,7 +477,8 @@ pub fn diff_replays(
         }
         report.unmatched_entity_count +=
             (td.missing_entities.len() + td.extra_entities.len()) as u32;
-        if td.diverged && report.first_divergence_tick.is_none() {
+        if td.diverged && first_div_aligned_t.is_none_or(|prev| rf.sim_t < prev) {
+            first_div_aligned_t = Some(rf.sim_t);
             report.first_divergence_tick = Some(td.ref_tick);
             report.reason = td.detail.clone();
         }
@@ -507,23 +515,33 @@ pub fn diff_replays(
         }
     } else if opts.align_by_sim_t {
         // Symmetric candidate-to-reference coverage check for any unpaired interior samples
-        // (e.g. reference skips a 2-second interior interval where candidate has samples).
+        // (e.g. reference skips an interior interval where candidate has samples).
+        // Merged in chronological aligned `sim_t` order so an earlier interior gap ALWAYS
+        // supersedes a later gameplay mismatch!
+        let ref_start = first_ref_sim_t.unwrap_or(0.0);
         for (ci, &was_matched) in matched_cand.iter().enumerate() {
             if was_matched {
                 continue;
             }
             let cand_t = cand_times[ci];
-            if let Some((ri, rev_gap)) =
-                match_sim_t_index(&ref_times, cand_t - opts.time_offset_secs)
-            {
+            let aligned_cand_t = cand_t - opts.time_offset_secs;
+            // Leading prefix before `ref_start` is already attributed at `i == 0`.
+            if aligned_cand_t < ref_start - opts.max_sim_t_gap_secs {
+                continue;
+            }
+            if let Some((ri, rev_gap)) = match_sim_t_index(&ref_times, aligned_cand_t) {
                 if rev_gap > opts.max_sim_t_gap_secs {
                     report.coverage_mismatch = true;
                     report.partial_comparison = !opts.require_full_coverage;
-                    if opts.require_full_coverage && report.first_divergence_tick.is_none() {
+                    if opts.require_full_coverage
+                        && first_div_aligned_t.is_none_or(|prev| aligned_cand_t < prev)
+                    {
+                        let cand_tick = candidate.frame_by_index(ci as u32)?.tick;
                         let near_tick = ref_ticks.get(ri).copied().unwrap_or(first_ref_tick);
-                        report.first_divergence_tick = Some(near_tick);
+                        first_div_aligned_t = Some(aligned_cand_t);
+                        report.first_divergence_tick = Some(cand_tick);
                         report.reason = format!(
-                            "tick {near_tick}: unpaired candidate sample at sim_t={cand_t:.3}s has gap {rev_gap:.3}s > {:.3}s from nearest reference sample",
+                            "tick {cand_tick} (nearest ref tick {near_tick}): unpaired candidate sample at sim_t={cand_t:.3}s has gap {rev_gap:.3}s > {:.3}s from nearest reference sample",
                             opts.max_sim_t_gap_secs
                         );
                     }
@@ -536,7 +554,10 @@ pub fn diff_replays(
             if tail_excess > opts.max_sim_t_gap_secs {
                 report.coverage_mismatch = true;
                 report.partial_comparison = !opts.require_full_coverage;
-                if opts.require_full_coverage && report.first_divergence_tick.is_none() {
+                let aligned_tail_t = cand_last_t - opts.time_offset_secs;
+                if opts.require_full_coverage
+                    && first_div_aligned_t.is_none_or(|prev| aligned_tail_t < prev)
+                {
                     report.first_divergence_tick = Some(last_ref_tick);
                     report.reason = format!(
                         "tick {last_ref_tick}: candidate extends {tail_excess:.3}s past reference end (cand_end={cand_last_t:.3}s vs ref_end={last_ref_sim_t:.3}s)"

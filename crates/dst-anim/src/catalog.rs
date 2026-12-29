@@ -42,17 +42,26 @@ pub struct ClipMeta {
 }
 
 impl ClipMeta {
-    /// Returns `true` when the clip has a strictly positive, finite playback duration.
+    /// Returns `true` when the clip has a strictly positive, finite playback duration
+    /// (`num_frames > 0`, finite positive `frame_rate`, and finite positive `num_frames / frame_rate`).
     #[inline]
     pub fn has_valid_duration(&self) -> bool {
-        self.num_frames > 0 && self.frame_rate.is_finite() && self.frame_rate > 0.0
+        if self.num_frames == 0 || !self.frame_rate.is_finite() || self.frame_rate <= 0.0 {
+            return false;
+        }
+        let secs = (self.num_frames as f32) / self.frame_rate;
+        secs.is_finite() && secs > 0.0
     }
 
-    /// Nominal unscaled duration in seconds (`num_frames / frame_rate`).
+    /// Nominal unscaled duration in seconds (`num_frames / frame_rate`), or `0.0` if invalid.
     #[inline]
     pub fn length_secs(&self) -> f32 {
-        if self.has_valid_duration() {
-            (self.num_frames as f32) / self.frame_rate
+        if self.num_frames == 0 || !self.frame_rate.is_finite() || self.frame_rate <= 0.0 {
+            return 0.0;
+        }
+        let secs = (self.num_frames as f32) / self.frame_rate;
+        if secs.is_finite() && secs > 0.0 {
+            secs
         } else {
             0.0
         }

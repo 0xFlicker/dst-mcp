@@ -10,7 +10,7 @@ use dst_anim::AnimCatalog;
 use dst_core::{
     Guid, Vec3, PLAYER_REVEAL_RADIUS, SLEEP_RADIUS_SQ, TICK_DT_F32, WAKE_RADIUS_SQ,
 };
-use dst_lua::{DstLuaHost, HostState, ScriptsArchive};
+use dst_lua::{ClientUserRecord, DstLuaHost, HostState, ScriptsArchive};
 use dst_physics::{ContactEvent, FastDstPhysics, PhysicsBackend};
 use dst_replay::{ReplayEvent, ReplayFrame, ReplayMetadata, ReplayWriter, TileDelta};
 use dst_world::{
@@ -205,7 +205,7 @@ fn resolve_loaded_world(cfg: &SimConfig) -> Result<LoadedWorld, SimError> {
             height,
             default_tile,
         } => {
-            let map = WorldMap::new(*width, *height, *default_tile);
+            let map = WorldMap::try_new(*width, *height, *default_tile)?;
             Ok(LoadedWorld::from_parts(
                 *shard,
                 map,
@@ -792,9 +792,41 @@ impl Simulation {
         self.player_guid
     }
 
-    #[inline]
     pub fn set_player_guid(&mut self, guid: Option<Guid>) {
+        let mut st = self.host.state().borrow_mut();
+        if let Some(prev) = self.player_guid {
+            if Some(prev) != guid {
+                let prev_uid = st.entities.get(prev).map(|r| r.user_id.clone());
+                if let Some(uid) = prev_uid.filter(|u| !u.is_empty()) {
+                    st.unregister_client_user(&uid);
+                }
+            }
+        }
         self.player_guid = guid;
+        if let Some(pg) = guid {
+            let uid = st.net_config.local_user_id.clone();
+            let name = st.net_config.local_user_name.clone();
+            let prefab = st
+                .entities
+                .get(pg)
+                .map(|r| {
+                    if r.prefab.is_empty() {
+                        "wilson".to_owned()
+                    } else {
+                        r.prefab.clone()
+                    }
+                })
+                .unwrap_or_else(|| "wilson".to_owned());
+            if let Some(rec) = st.entities.get_mut(pg) {
+                if rec.user_id.is_empty() {
+                    rec.user_id = uid.clone();
+                }
+                if rec.client_name.is_empty() {
+                    rec.client_name = name.clone();
+                }
+            }
+            st.register_client_user(ClientUserRecord::new(uid, name, prefab, true, Some(pg)));
+        }
     }
 
     #[inline]
@@ -1038,5 +1070,33 @@ mod tests {
             ents_after, ents_before,
             "failed required prefab must not leave behind a fallback CreateEntity record"
         );
+    }
+
+    /// Regression for `F-058`: `WorldInput::EmptyFlat` with oversized or zero dimensions MUST
+    /// fail cleanly with `Err(SimError::World(_))` instead of panicking inside `WorldMap::new`.
+    #[test]
+    fn f058_empty_flat_rejects_oversized_and_zero_dimensions_without_panicking() {
+        let scripts = Arc::new(ScriptsArchive::from_entries(Default::default()));
+        let anims = Arc::new(AnimCatalog::empty());
+
+        for (w, h) in [(1025u32, 1u32), (1, 1025), (0, 16), (16, 0)] {
+            let cfg = SimConfig {
+                world: WorldInput::EmptyFlat {
+                    shard: ShardKind::Surface,
+                    width: w,
+                    height: h,
+                    default_tile: dst_world::world_tiles::GRASS,
+                },
+                seed: 1,
+                ..SimConfig::default()
+            };
+            let err = Simulation::new(cfg, Arc::clone(&scripts), Arc::clone(&anims))
+                .err()
+                .unwrap_or_else(|| panic!("EmptyFlat ({w}x{h}) must return Err"));
+            assert!(
+                matches!(err, SimError::World(_)),
+                "EmptyFlat ({w}x{h}) should return SimError::World, got {err:?}"
+            );
+        }
     }
 }

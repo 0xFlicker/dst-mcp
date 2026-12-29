@@ -1,17 +1,24 @@
 use crate::host::HostState;
 use crate::lunar::{export_lunar_class, install_lua_const_stubs};
 use dst_anim::{AnimEventKind, AnimState, FacingModel};
-use dst_core::{klei_hash, Guid, Vec3};
+use dst_core::{klei_hash_bytes, Guid, Vec3};
 use mlua::{Lua, MultiValue, UserData, UserDataMethods, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 
-fn parse_hash_or_str(val: Value) -> u32 {
+fn parse_hash_or_str(val: &Value) -> u32 {
     match val {
-        Value::String(s) => dst_core::klei_hash_bytes(&s.as_bytes()),
-        Value::Integer(i) => i as u32,
+        Value::String(s) => klei_hash_bytes(&s.as_bytes()),
+        Value::Integer(i) => *i as u32,
         Value::Number(n) if n.is_finite() => (n.trunc() as i64) as u32,
         _ => 0,
+    }
+}
+
+fn display_name_opt(val: &Value) -> Option<String> {
+    match val {
+        Value::String(s) => Some(s.to_string_lossy()),
+        _ => None,
     }
 }
 
@@ -27,13 +34,14 @@ impl UserData for AnimStateProxy {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // --- Bank / Build / Skin ---
         methods.add_method("SetBank", |_, this, bank: Value| {
+            let h = parse_hash_or_str(&bank);
+            let display = display_name_opt(&bank);
             let mut st = this.state.borrow_mut();
             if let Some(rec) = st.entities.get_mut(this.guid) {
                 if let Some(anim) = rec.anim_state.as_mut() {
-                    if let Value::String(s) = bank {
-                        anim.set_bank_name(&s.to_string_lossy());
-                    } else {
-                        anim.set_bank(parse_hash_or_str(bank));
+                    anim.set_bank(h);
+                    if let Some(name) = display {
+                        anim.bank_name = name;
                     }
                 }
             }
@@ -51,11 +59,12 @@ impl UserData for AnimStateProxy {
             Ok(h as f64)
         });
 
-        methods.add_method("SetBuild", |_, this, build: String| {
-            let h = klei_hash(&build);
+        methods.add_method("SetBuild", |_, this, build: mlua::String| {
+            let h = klei_hash_bytes(&build.as_bytes());
+            let name = build.to_string_lossy();
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                 if let Some(anim) = rec.anim_state.as_mut() {
-                    anim.set_build(h, build);
+                    anim.set_build(h, name);
                 }
             }
             Ok(())
@@ -106,7 +115,7 @@ impl UserData for AnimStateProxy {
         });
 
         methods.add_method("BuildHasSymbol", |_, this, sym: Value| {
-            let sh = parse_hash_or_str(sym);
+            let sh = parse_hash_or_str(&sym);
             let st = this.state.borrow();
             let ok = st
                 .entities
@@ -120,13 +129,14 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "PlayAnimation",
             |_, this, (anim, looping): (Value, Option<bool>)| {
+                let ah = parse_hash_or_str(&anim);
+                let display = display_name_opt(&anim);
                 let lp = looping.unwrap_or(false);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
-                        if let Value::String(s) = anim {
-                            a.play_animation_name(&s.to_string_lossy(), lp);
-                        } else {
-                            a.play_animation(parse_hash_or_str(anim), lp);
+                        a.play_animation(ah, lp);
+                        if let Some(name) = display {
+                            a.current_anim_name = name;
                         }
                     }
                 }
@@ -137,17 +147,19 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "SetBankAndPlayAnimation",
             |_, this, (bank, anim): (Value, Value)| {
+                let bh = parse_hash_or_str(&bank);
+                let ah = parse_hash_or_str(&anim);
+                let b_display = display_name_opt(&bank);
+                let a_display = display_name_opt(&anim);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
-                        if let Value::String(bs) = bank {
-                            a.set_bank_name(&bs.to_string_lossy());
-                        } else {
-                            a.set_bank(parse_hash_or_str(bank));
+                        a.set_bank(bh);
+                        if let Some(name) = b_display {
+                            a.bank_name = name;
                         }
-                        if let Value::String(as_) = anim {
-                            a.play_animation_name(&as_.to_string_lossy(), false);
-                        } else {
-                            a.play_animation(parse_hash_or_str(anim), false);
+                        a.play_animation(ah, false);
+                        if let Some(name) = a_display {
+                            a.current_anim_name = name;
                         }
                     }
                 }
@@ -158,7 +170,7 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "PushAnimation",
             |_, this, (anim, looping): (Value, Option<bool>)| {
-                let ah = parse_hash_or_str(anim);
+                let ah = parse_hash_or_str(&anim);
                 let lp = looping.unwrap_or(false);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
@@ -190,10 +202,14 @@ impl UserData for AnimStateProxy {
         });
 
         methods.add_method("SetPercent", |_, this, (anim, pct): (Value, f64)| {
-            let ah = parse_hash_or_str(anim);
+            let ah = parse_hash_or_str(&anim);
+            let display = display_name_opt(&anim);
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                 if let Some(a) = rec.anim_state.as_mut() {
                     a.set_percent(ah, pct as f32);
+                    if let Some(name) = display {
+                        a.current_anim_name = name;
+                    }
                 }
             }
             Ok(())
@@ -259,7 +275,7 @@ impl UserData for AnimStateProxy {
 
         // --- Queries ---
         methods.add_method("IsCurrentAnimation", |_, this, anim: Value| {
-            let ah = parse_hash_or_str(anim);
+            let ah = parse_hash_or_str(&anim);
             let ok = this
                 .state
                 .borrow()
@@ -334,8 +350,8 @@ impl UserData for AnimStateProxy {
         });
 
         // --- Symbols, Builds, Visual BB & World Symbol Position ---
-        methods.add_method("AddOverrideBuild", |_, this, build: String| {
-            let h = klei_hash(&build);
+        methods.add_method("AddOverrideBuild", |_, this, build: mlua::String| {
+            let h = klei_hash_bytes(&build.as_bytes());
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                 if let Some(a) = rec.anim_state.as_mut() {
                     a.add_override_build(h);
@@ -344,8 +360,8 @@ impl UserData for AnimStateProxy {
             Ok(())
         });
 
-        methods.add_method("ClearOverrideBuild", |_, this, build: String| {
-            let h = klei_hash(&build);
+        methods.add_method("ClearOverrideBuild", |_, this, build: mlua::String| {
+            let h = klei_hash_bytes(&build.as_bytes());
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                 if let Some(a) = rec.anim_state.as_mut() {
                     a.clear_override_build(h);
@@ -357,7 +373,7 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "OverrideSymbol",
             |_, this, (sym, ov_build, ov_sym): (Value, String, String)| {
-                let sh = parse_hash_or_str(sym);
+                let sh = parse_hash_or_str(&sym);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
                         a.override_symbol(sh, ov_build, ov_sym);
@@ -370,7 +386,7 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "OverrideItemSkinSymbol",
             |_, this, (sym, ov_build, ov_sym, _item_id, _base_build): (Value, String, String, Option<Value>, Option<Value>)| {
-                let sh = parse_hash_or_str(sym);
+                let sh = parse_hash_or_str(&sym);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
                         a.override_symbol(sh, ov_build, ov_sym);
@@ -381,7 +397,7 @@ impl UserData for AnimStateProxy {
         );
 
         methods.add_method("ClearOverrideSymbol", |_, this, sym: Value| {
-            let sh = parse_hash_or_str(sym);
+            let sh = parse_hash_or_str(&sym);
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                 if let Some(a) = rec.anim_state.as_mut() {
                     a.clear_override_symbol(sh);
@@ -400,7 +416,7 @@ impl UserData for AnimStateProxy {
         });
 
         methods.add_method("GetSymbolOverride", |lua, this, sym: Value| {
-            let sh = parse_hash_or_str(sym);
+            let sh = parse_hash_or_str(&sym);
             let st = this.state.borrow();
             let found = st
                 .entities
@@ -418,7 +434,7 @@ impl UserData for AnimStateProxy {
         });
 
         methods.add_method("CompareSymbolBuilds", |_, this, (sym, build): (Value, String)| {
-            let sh = parse_hash_or_str(sym);
+            let sh = parse_hash_or_str(&sym);
             let ok = this
                 .state
                 .borrow()
@@ -443,7 +459,7 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "GetSymbolPosition",
             |_, this, (sym, ox, oy, oz): (Value, Option<f64>, Option<f64>, Option<f64>)| {
-                let sh = parse_hash_or_str(sym);
+                let sh = parse_hash_or_str(&sym);
                 let st = this.state.borrow();
                 let world_pos = st.entities.world_position(this.guid);
                 let offset = Vec3::new(
@@ -555,7 +571,7 @@ impl UserData for AnimStateProxy {
         });
 
         methods.add_method("SetSymbolMultColour", |_, this, (sym, r, g, b, alpha): (Value, f64, f64, f64, f64)| {
-            let sh = parse_hash_or_str(sym);
+            let sh = parse_hash_or_str(&sym);
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                 if let Some(a) = rec.anim_state.as_mut() {
                     a.symbol_mult_colours.insert(sh, [r as f32, g as f32, b as f32, alpha as f32]);
@@ -564,7 +580,7 @@ impl UserData for AnimStateProxy {
             Ok(())
         });
         methods.add_method("GetSymbolMultColour", |_, this, sym: Value| {
-            let sh = parse_hash_or_str(sym);
+            let sh = parse_hash_or_str(&sym);
             let c = this
                 .state
                 .borrow()

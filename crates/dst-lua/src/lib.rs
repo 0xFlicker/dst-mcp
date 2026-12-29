@@ -16,7 +16,7 @@ pub mod scripts_archive;
 pub use dst_world::ShardKind;
 pub use entity_store::{EntityRecord, EntityStore, TransformFacingModel};
 pub use error::LuaHostError;
-pub use host::{BootProfile, DstLuaHost, HostState, NetConfig};
+pub use host::{BootProfile, ClientUserRecord, DstLuaHost, HostState, NetConfig};
 pub use lunar::{export_lunar_class, export_lunar_singleton, install_lua_noops};
 pub use netvars::{NetVarHandle, NetVarId, NetVarKind, NetVarStore, NetVarValue};
 pub use scripts_archive::{is_lua_bytecode, normalize_path, ScriptsArchive};
@@ -1624,26 +1624,95 @@ mod tests {
         host.step_animations(TICK_DT_F32).unwrap();
     }
 
-    /// Regression test for `#79`: `TheNet:GetClientTableForUser`, `TheNet:GetClientTable`,
-    /// `TheNet:AnnounceDeath`, and `TheShard:GetShardId` support real `OnPlayerDeath` cleanly.
+    /// Regression test for `#79` & `F-065`: `TheNet:GetClientTableForUser`, `TheNet:GetClientTable`,
+    /// `Network:IsServerAdmin`, `TheNet:AnnounceDeath`, and `TheShard:GetShardId` resolve ONLY
+    /// explicitly registered clients, return `nil` for unknown/empty/retired users, and derive
+    /// admin status from the resolved identity.
     #[test]
-    fn live_79_player_death_network_and_shard_proxies() {
+    fn live_79_and_f065_player_death_and_registered_client_identities() {
         let host = bare_host();
+        // Before registering any client: empty client table, unknown IDs return nil!
+        let (wilson_guid, guest_guid): (u32, u32) = host
+            .lua()
+            .load(
+                r#"
+                assert(TheNet:GetClientTableForUser(nil) == nil)
+                assert(TheNet:GetClientTableForUser("") == nil)
+                assert(TheNet:GetClientTableForUser("KU_UNKNOWN") == nil)
+                assert(TheNet:GetClientTableForUser("KU_SIMHOST") == nil)
+                assert(#TheNet:GetClientTable() == 0)
+
+                local w = TheSim:CreateEntity()
+                local wg = w:GetGUID()
+                Ents[wg] = { entity = w, GUID = wg }
+                w:SetPrefabName("wilson")
+                w:AddNetwork()
+
+                local g = TheSim:CreateEntity()
+                local gg = g:GetGUID()
+                Ents[gg] = { entity = g, GUID = gg }
+                g:SetPrefabName("wendy")
+                g:AddNetwork()
+
+                _G._w_ent = w
+                return wg, gg
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        {
+            let mut st = host.state().borrow_mut();
+            st.register_client_user(ClientUserRecord::new(
+                "KU_SIMHOST",
+                "Wilson",
+                "wilson",
+                true,
+                Some(dst_core::Guid(wilson_guid)),
+            ));
+            st.register_client_user(ClientUserRecord::new(
+                "KU_GUEST",
+                "Wendy",
+                "wendy",
+                false,
+                Some(dst_core::Guid(guest_guid)),
+            ));
+        }
+
         let ok: bool = host
             .lua()
             .load(
                 r#"
-                local e = TheSim:CreateEntity()
-                assert(TheNet:GetClientTableForUser(nil) == nil)
-                assert(TheNet:GetClientTableForUser("") == nil)
-                local ct = TheNet:GetClientTableForUser("KU_SIMHOST")
-                assert(type(ct) == "table" and ct.userid == "KU_SIMHOST")
-                assert(type(ct.colour) == "table" and #ct.colour == 4)
-                assert(ct.admin == true and ct.name == "Wilson")
+                -- Unknown user STILL returns nil (never fabricated!)
+                assert(TheNet:GetClientTableForUser("KU_INTRUDER") == nil)
+
+                -- Registered admin Wilson resolves with admin=true and 4-float colour
+                local cw = TheNet:GetClientTableForUser("KU_SIMHOST")
+                assert(type(cw) == "table" and cw.userid == "KU_SIMHOST")
+                assert(cw.name == "Wilson" and cw.prefab == "wilson" and cw.admin == true)
+                assert(type(cw.colour) == "table" and #cw.colour == 4)
+                assert(Ents[_G._w_ent:GetGUID()].Network:IsServerAdmin() == true)
+
+                -- Registered non-admin Wendy resolves with admin=false
+                local cg = TheNet:GetClientTableForUser("KU_GUEST")
+                assert(type(cg) == "table" and cg.userid == "KU_GUEST")
+                assert(cg.name == "Wendy" and cg.prefab == "wendy" and cg.admin == false)
+                for _, ent in pairs(Ents) do
+                    if ent.entity:GetPrefabName() == "wendy" then
+                        assert(ent.Network:IsServerAdmin() == false)
+                    end
+                end
+
                 local all = TheNet:GetClientTable()
-                assert(#all == 1 and all[1].userid == "KU_SIMHOST")
-                TheNet:AnnounceDeath("Wilson was killed by Darkness.", e)
+                assert(#all == 2)
+                TheNet:AnnounceDeath("Wilson was killed by Darkness.", _G._w_ent)
                 assert(TheShard:GetShardId() == "1")
+
+                -- Retiring bound entity automatically removes the client registration!
+                _G._w_ent:Retire()
+                assert(TheNet:GetClientTableForUser("KU_SIMHOST") == nil)
+                assert(TheNet:GetClientTableForUser("KU_GUEST") ~= nil)
+                assert(#TheNet:GetClientTable() == 1)
                 return true
                 "#,
             )
@@ -1662,5 +1731,162 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(caves_sid, "2");
+    }
+
+    /// Regression test for `F-025` Round 3: Info-ZIP Unicode Path (`0x7075`) extra fields that
+    /// alias distinct raw filenames onto the same effective `.lua` path are rejected cleanly
+    /// (even though `zip 7.4.0` internally collapses them to `len() == 1`).
+    #[test]
+    fn f025_unicode_path_extra_field_collision_rejected() {
+        let tmp_dir = std::env::temp_dir().join(format!("dst_lua_f025_upath_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        };
+
+        // Build Info-ZIP Unicode Path extra field (tag 0x7075): ver=1 + crc32(raw_name) + utf8_name
+        let build_upath_extra = |raw_name: &[u8], unicode_name: &str| -> Vec<u8> {
+            let ub = unicode_name.as_bytes();
+            let data_len = (1 + 4 + ub.len()) as u16;
+            let mut extra = Vec::with_capacity(4 + data_len as usize);
+            extra.extend_from_slice(&0x7075u16.to_le_bytes());
+            extra.extend_from_slice(&data_len.to_le_bytes());
+            extra.push(1u8); // version 1
+            extra.extend_from_slice(&crc32(raw_name).to_le_bytes());
+            extra.extend_from_slice(ub);
+            extra
+        };
+
+        let entries: &[(&[u8], &[u8], Vec<u8>)] = &[
+            (b"scripts/target.lua", b"return 1", Vec::new()),
+            (
+                b"scripts/raw_alias.lua",
+                b"return 2",
+                build_upath_extra(b"scripts/raw_alias.lua", "scripts/target.lua"),
+            ),
+        ];
+
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (raw_name, data, extra) in entries {
+            let lfh_off = out.len() as u32;
+            let len = data.len() as u32;
+            let crc = crc32(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            out.extend_from_slice(raw_name);
+            out.extend_from_slice(extra);
+            out.extend_from_slice(data);
+
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_off.to_le_bytes());
+            cd.extend_from_slice(raw_name);
+            cd.extend_from_slice(extra);
+        }
+        let cd_off = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+
+        let zip_path = tmp_dir.join("upath_dup.zip");
+        std::fs::write(&zip_path, &out).unwrap();
+
+        // Confirm `zip 7.4.0` alone collapses these 2 distinct raw names to len()==1!
+        {
+            let raw_za = zip::ZipArchive::new(std::fs::File::open(&zip_path).unwrap()).unwrap();
+            assert_eq!(raw_za.len(), 1);
+        }
+        // Our pre-validated loader MUST reject it as DuplicateArchiveEntry!
+        assert!(matches!(
+            ScriptsArchive::load_zip(&zip_path),
+            Err(LuaHostError::DuplicateArchiveEntry { ref path }) if path == "scripts/target.lua"
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Regression test for `F-068`: non-UTF-8 Lua byte strings are hashed identically from raw
+    /// Lua bytes across `SetBank`, `PlayAnimation`, `SetBankAndPlayAnimation`, `PushAnimation`,
+    /// `IsCurrentAnimation`, and `GetBankHash` (no lossy UTF-8 mismatch or collision).
+    #[test]
+    fn f068_anim_state_hashes_raw_non_utf8_bytes_consistently() {
+        let host = bare_host();
+        let ok: bool = host
+            .lua()
+            .load(
+                r#"
+                local e = TheSim:CreateEntity()
+                local g = e:GetGUID()
+                local inst = { entity = e, GUID = g }
+                Ents[g] = inst
+                e:AddAnimState()
+
+                -- Two distinct non-UTF-8 byte strings that collapse to identical lossy UTF-8!
+                local clip_a = "\255\254_clip"
+                local clip_b = "\128\129_clip"
+                local bank_a = "\255\254_bank"
+                local bank_b = "\128\129_bank"
+
+                inst.AnimState:SetBank(bank_a)
+                assert(inst.AnimState:GetBankHash() == hash(bank_a))
+                assert(inst.AnimState:GetBankHash() ~= hash(bank_b))
+
+                inst.AnimState:PlayAnimation(clip_a, false)
+                assert(inst.AnimState:IsCurrentAnimation(clip_a) == true)
+                assert(inst.AnimState:IsCurrentAnimation(clip_b) == false)
+
+                inst.AnimState:SetBankAndPlayAnimation(bank_b, clip_b)
+                assert(inst.AnimState:GetBankHash() == hash(bank_b))
+                assert(inst.AnimState:IsCurrentAnimation(clip_b) == true)
+                assert(inst.AnimState:IsCurrentAnimation(clip_a) == false)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
     }
 }

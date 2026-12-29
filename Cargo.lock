@@ -296,6 +296,7 @@ name = "dst-rl"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "dst-anim",
  "dst-core",
  "dst-lua",
  "dst-replay",

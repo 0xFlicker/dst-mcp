@@ -266,7 +266,11 @@ impl AnimState {
     /// Sets playback speed multiplier. Does NOT alter `get_current_animation_length()` (`#17` §6.2).
     #[inline]
     pub fn set_delta_time_multiplier(&mut self, mult: f32) {
-        self.delta_time_mult = mult.max(0.0);
+        self.delta_time_mult = if mult.is_finite() {
+            mult.max(0.0)
+        } else {
+            0.0
+        };
     }
 
     /// Immediately advances playhead by `dt` seconds.
@@ -289,7 +293,7 @@ impl AnimState {
         dt: f32,
         out_events: &mut Vec<AnimEventKind>,
     ) -> Result<(), AnimError> {
-        if dt <= 0.0 || self.current_anim_hash == 0 {
+        if !dt.is_finite() || dt <= 0.0 || self.current_anim_hash == 0 {
             return Ok(());
         }
         self.advance_internal(catalog, dt, "fast_forward", out_events)
@@ -591,7 +595,12 @@ impl AnimState {
         dt: f32,
         out_events: &mut Vec<AnimEventKind>,
     ) -> Result<(), AnimError> {
-        if self.paused || self.percent_mode || self.current_anim_hash == 0 || dt <= 0.0 {
+        if self.paused
+            || self.percent_mode
+            || self.current_anim_hash == 0
+            || !dt.is_finite()
+            || dt <= 0.0
+        {
             return Ok(());
         }
         self.advance_internal(catalog, dt, "step", out_events)
@@ -623,7 +632,12 @@ impl AnimState {
         if entity_asleep || (server_paused && !self.animate_while_paused) {
             return Ok(());
         }
-        if self.paused || self.percent_mode || self.current_anim_hash == 0 || dt <= 0.0 {
+        if self.paused
+            || self.percent_mode
+            || self.current_anim_hash == 0
+            || !dt.is_finite()
+            || dt <= 0.0
+        {
             return Ok(());
         }
         self.advance_internal(catalog, dt, "step_with_sleep", out_events)

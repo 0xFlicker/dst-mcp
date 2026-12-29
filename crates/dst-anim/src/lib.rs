@@ -1034,9 +1034,43 @@ mod tests {
                     bbox: [0.0; 4],
                     elements_per_frame: vec![],
                 },
+                SynthClip {
+                    bank: "broken",
+                    name: "inf_duration",
+                    facing_mask: 0xff,
+                    frame_rate: f32::MIN_POSITIVE,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+                SynthClip {
+                    bank: "broken",
+                    name: "inf_fps",
+                    facing_mask: 0xff,
+                    frame_rate: f32::INFINITY,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+                SynthClip {
+                    bank: "broken",
+                    name: "neg_fps",
+                    facing_mask: 0xff,
+                    frame_rate: -30.0,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
             ]))
             .unwrap();
-        for bad_name in ["zero_len", "zero_fps", "nan_fps"] {
+        for bad_name in [
+            "zero_len",
+            "zero_fps",
+            "nan_fps",
+            "inf_duration",
+            "inf_fps",
+            "neg_fps",
+        ] {
             assert!(
                 zero_cat
                     .resolve_clip(klei_hash("broken"), klei_hash(bad_name), Facing::Right)
@@ -1093,9 +1127,11 @@ mod tests {
         assert_eq!(qstate.get_current_animation_time(), pre_err_time);
         assert!(qstate.last_missing_clip().is_some());
 
-        // Same check when the queued clip exists in the binary table with zero duration.
-        let mut cat_with_zero_next = AnimCatalog::empty();
-        cat_with_zero_next
+        // Same check when the queued clip exists in the binary table with zero, infinite
+        // (5 / f32::MIN_POSITIVE == inf), or non-finite FPS duration, across both try_step and
+        // try_fast_forward (F-017 Round 3).
+        let mut cat_with_bad_next = AnimCatalog::empty();
+        cat_with_bad_next
             .insert_anim_bin(&build_synth_anim_bin(&[
                 SynthClip {
                     bank: "rook",
@@ -1115,24 +1151,60 @@ mod tests {
                     bbox: [0.0; 4],
                     elements_per_frame: vec![],
                 },
+                SynthClip {
+                    bank: "rook",
+                    name: "bad_inf_next",
+                    facing_mask: 0xff,
+                    frame_rate: f32::MIN_POSITIVE,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+                SynthClip {
+                    bank: "rook",
+                    name: "bad_inf_fps_next",
+                    facing_mask: 0xff,
+                    frame_rate: f32::INFINITY,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
             ]))
             .unwrap();
-        let mut qz = AnimState::new();
-        qz.set_bank_name("rook");
-        qz.facing = Facing::Right;
-        qz.play_animation(klei_hash("atk_pre"), false);
-        qz.push_animation(klei_hash("bad_zero_next"), false);
-        evs.clear();
-        qz.try_step(&cat_with_zero_next, TICK_DT_F32, &mut evs)
-            .unwrap();
-        evs.clear();
-        assert!(matches!(
-            qz.try_step(&cat_with_zero_next, TICK_DT_F32, &mut evs),
-            Err(AnimError::MissingClip { anim_hash, .. }) if anim_hash == klei_hash("bad_zero_next")
-        ));
-        assert!(evs.is_empty());
-        assert_eq!(qz.queue.len(), 1);
-        assert!(qz.is_current_animation(klei_hash("atk_pre")));
+        for bad_next in ["bad_zero_next", "bad_inf_next", "bad_inf_fps_next"] {
+            let mut qz = AnimState::new();
+            qz.set_bank_name("rook");
+            qz.facing = Facing::Right;
+            qz.play_animation(klei_hash("atk_pre"), false);
+            qz.push_animation(klei_hash(bad_next), false);
+            evs.clear();
+            qz.try_step(&cat_with_bad_next, TICK_DT_F32, &mut evs)
+                .unwrap();
+            evs.clear();
+            assert!(
+                matches!(
+                    qz.try_step(&cat_with_bad_next, TICK_DT_F32, &mut evs),
+                    Err(AnimError::MissingClip { anim_hash, scenario: "step", .. })
+                        if anim_hash == klei_hash(bad_next)
+                ),
+                "bad_next={bad_next} must fail on try_step without consuming queue"
+            );
+            assert!(evs.is_empty());
+            assert_eq!(qz.queue.len(), 1);
+            assert!(qz.is_current_animation(klei_hash("atk_pre")));
+
+            assert!(
+                matches!(
+                    qz.try_fast_forward(&cat_with_bad_next, 0.25, &mut evs),
+                    Err(AnimError::MissingClip { anim_hash, scenario: "fast_forward", .. })
+                        if anim_hash == klei_hash(bad_next)
+                ),
+                "bad_next={bad_next} must fail on try_fast_forward without consuming queue"
+            );
+            assert!(evs.is_empty());
+            assert_eq!(qz.queue.len(), 1);
+            assert!(qz.is_current_animation(klei_hash("atk_pre")));
+        }
 
         // 7. Catalog::require_clip returns structured MissingClip error.
         assert!(cat

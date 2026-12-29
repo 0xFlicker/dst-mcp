@@ -105,7 +105,7 @@ fn checked_max_u32(len: usize, max: usize, field: &str) -> Result<u32, ReplayErr
 }
 
 #[inline]
-fn validate_world_dims(width: u16, height: u16) -> Result<usize, ReplayError> {
+pub(crate) fn validate_world_dims(width: u16, height: u16) -> Result<usize, ReplayError> {
     if width > MAX_WORLD_DIM || height > MAX_WORLD_DIM {
         return Err(ReplayError::Malformed(format!(
             "world dimensions {width}x{height} exceed max {MAX_WORLD_DIM}x{MAX_WORLD_DIM}"
@@ -120,6 +120,134 @@ fn validate_world_dims(width: u16, height: u16) -> Result<usize, ReplayError> {
         )));
     }
     Ok(cells)
+}
+
+/// Validates ALL per-frame and nested wire collection cardinality & tile-coordinate limits
+/// BEFORE any writer or in-memory reader commits state (`F-048`, `F-066`).
+pub(crate) fn validate_frame_wire_limits(
+    frame: &ReplayFrame,
+    world_w: u16,
+    world_h: u16,
+) -> Result<(), ReplayError> {
+    let _ = checked_u32(frame.world_env.phase.len(), "world_env.phase")?;
+    let _ = checked_u32(
+        frame.world_env.nightmare_phase.len(),
+        "world_env.nightmare_phase",
+    )?;
+    if frame.entities.len() > MAX_ENTITIES_PER_FRAME {
+        return Err(ReplayError::Malformed(format!(
+            "entities length {} exceeds max {MAX_ENTITIES_PER_FRAME}",
+            frame.entities.len()
+        )));
+    }
+    if frame.lights.len() > MAX_LIGHTS_PER_FRAME {
+        return Err(ReplayError::Malformed(format!(
+            "lights length {} exceeds max {MAX_LIGHTS_PER_FRAME}",
+            frame.lights.len()
+        )));
+    }
+    if frame.tile_deltas.len() > MAX_TILE_DELTAS_PER_FRAME {
+        return Err(ReplayError::Malformed(format!(
+            "tile_deltas length {} exceeds max {MAX_TILE_DELTAS_PER_FRAME}",
+            frame.tile_deltas.len()
+        )));
+    }
+    for td in &frame.tile_deltas {
+        if td.tx >= world_w || td.ty >= world_h {
+            return Err(ReplayError::Malformed(format!(
+                "tile_delta ({}, {}) out of bounds for {}x{} world",
+                td.tx, td.ty, world_w, world_h
+            )));
+        }
+    }
+    if frame.fog_deltas.len() > MAX_FOG_DELTAS_PER_FRAME {
+        return Err(ReplayError::Malformed(format!(
+            "fog_deltas length {} exceeds max {MAX_FOG_DELTAS_PER_FRAME}",
+            frame.fog_deltas.len()
+        )));
+    }
+    if frame.events.len() > MAX_EVENTS_PER_FRAME {
+        return Err(ReplayError::Malformed(format!(
+            "events length {} exceeds max {MAX_EVENTS_PER_FRAME}",
+            frame.events.len()
+        )));
+    }
+    for ev in &frame.events {
+        let _ = checked_u32(ev.detail.len(), "event.detail")?;
+    }
+    if let Some(p) = &frame.player {
+        let _ = checked_u16(p.inventory.len(), "player.inventory")?;
+        let _ = checked_u16(p.clr_rays.len(), "player.clr_rays")?;
+        let _ = checked_u16(p.tags.len(), "player.tags")?;
+    }
+    for e in &frame.entities {
+        let _ = checked_u16(e.tags.len(), "entity.tags")?;
+    }
+    if let Some(rl) = &frame.rl_step {
+        if rl.action_probs_top4.len() > MAX_ACTION_PROBS_TOP4 {
+            return Err(ReplayError::Malformed(format!(
+                "rl_step.action_probs_top4 length {} exceeds max {MAX_ACTION_PROBS_TOP4}",
+                rl.action_probs_top4.len()
+            )));
+        }
+    }
+    if let Some(ov) = &frame.map_overlay {
+        let _ = checked_u32(ov.target.len(), "map_overlay.target")?;
+        let _ = checked_u16(ov.peaks.len(), "map_overlay.peaks")?;
+        let _ = checked_u16(ov.ranked_frontiers.len(), "map_overlay.ranked_frontiers")?;
+        if ov.heat_cells.len() > MAX_NESTED_COUNT {
+            return Err(ReplayError::Malformed(format!(
+                "map_overlay.heat_cells length {} exceeds max {MAX_NESTED_COUNT}",
+                ov.heat_cells.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Pre-allocation byte budget enforced during chunk decoding so repeated large interned
+/// strings or expanded collections fail BEFORE allocating beyond `MAX_CHUNK_DECODED_BYTES`.
+struct ChunkHeapBudget {
+    used: usize,
+    limit: usize,
+}
+
+impl ChunkHeapBudget {
+    #[inline]
+    fn with_used(used: usize, limit: usize) -> Result<Self, ReplayError> {
+        if used > limit {
+            return Err(ReplayError::Malformed(format!(
+                "decoded chunk heap {used} exceeds budget {limit}"
+            )));
+        }
+        Ok(Self { used, limit })
+    }
+
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> Result<(), ReplayError> {
+        let next = self.used.saturating_add(bytes);
+        if next > self.limit {
+            return Err(ReplayError::Malformed(format!(
+                "decoded chunk heap {next} exceeds budget {}",
+                self.limit
+            )));
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    #[inline]
+    fn charge_slice<T>(&mut self, count: usize) -> Result<(), ReplayError> {
+        let bytes = count.saturating_mul(std::mem::size_of::<T>());
+        self.charge(bytes)
+    }
+
+    #[inline]
+    fn resolve_str(&mut self, table: &[String], id: u32) -> Result<String, ReplayError> {
+        let s = StringTables::resolve(table, id);
+        self.charge(s.len())?;
+        Ok(s.to_owned())
+    }
 }
 
 #[inline]
@@ -375,6 +503,27 @@ fn read_str(c: &mut Cursor<&[u8]>) -> Result<String, ReplayError> {
     Ok(s)
 }
 
+fn read_str_budgeted(
+    c: &mut Cursor<&[u8]>,
+    budget: &mut ChunkHeapBudget,
+) -> Result<String, ReplayError> {
+    let len = c.read_u32::<LittleEndian>()? as usize;
+    let rem = cursor_remaining(c);
+    if len > rem {
+        return Err(ReplayError::Malformed(format!(
+            "string length {len} exceeds remaining {rem} bytes"
+        )));
+    }
+    budget.charge(len)?;
+    let pos = c.position() as usize;
+    let slice = c.get_ref();
+    let s = std::str::from_utf8(&slice[pos..pos + len])
+        .map_err(|e| ReplayError::Malformed(format!("invalid UTF-8: {e}")))?
+        .to_owned();
+    c.set_position((pos + len) as u64);
+    Ok(s)
+}
+
 fn write_vec3(out: &mut Vec<u8>, v: Vec3) {
     out.write_f32::<LittleEndian>(v.x).unwrap();
     out.write_f32::<LittleEndian>(v.y).unwrap();
@@ -437,12 +586,17 @@ fn write_tag_ids(
     Ok(())
 }
 
-fn read_tag_ids(c: &mut Cursor<&[u8]>, tables: &StringTables) -> Result<Vec<String>, ReplayError> {
+fn read_tag_ids(
+    c: &mut Cursor<&[u8]>,
+    tables: &StringTables,
+    budget: &mut ChunkHeapBudget,
+) -> Result<Vec<String>, ReplayError> {
     let n = c.read_u16::<LittleEndian>()? as usize;
+    budget.charge_slice::<String>(n)?;
     let mut out = alloc_checked_vec(c, n, 4, u16::MAX as usize, "tags")?;
     for _ in 0..n {
         let id = c.read_u32::<LittleEndian>()?;
-        out.push(StringTables::resolve(&tables.tags, id).to_owned());
+        out.push(budget.resolve_str(&tables.tags, id)?);
     }
     Ok(out)
 }
@@ -776,11 +930,14 @@ fn encode_world_env(out: &mut Vec<u8>, env: &WorldEnv) -> Result<(), ReplayError
     Ok(())
 }
 
-fn decode_world_env(c: &mut Cursor<&[u8]>) -> Result<WorldEnv, ReplayError> {
+fn decode_world_env(
+    c: &mut Cursor<&[u8]>,
+    budget: &mut ChunkHeapBudget,
+) -> Result<WorldEnv, ReplayError> {
     let cycles = c.read_u32::<LittleEndian>()?;
-    let phase = read_str(c)?;
+    let phase = read_str_budgeted(c, budget)?;
     let seg_frac = c.read_f32::<LittleEndian>()?;
-    let nightmare_phase = read_str(c)?;
+    let nightmare_phase = read_str_budgeted(c, budget)?;
     let is_full_moon = c.read_u8()? != 0;
     let ambient_rgb = [
         c.read_f32::<LittleEndian>()?,
@@ -860,9 +1017,11 @@ fn encode_player_full(
 fn decode_player_full(
     c: &mut Cursor<&[u8]>,
     tables: &StringTables,
+    budget: &mut ChunkHeapBudget,
 ) -> Result<PlayerSnap, ReplayError> {
+    budget.charge(std::mem::size_of::<PlayerSnap>())?;
     let guid = Guid(c.read_u32::<LittleEndian>()?);
-    let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+    let prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
     let pos = read_vec3(c)?;
     let vel = read_vec3(c)?;
     let rot_deg = c.read_f32::<LittleEndian>()?;
@@ -878,10 +1037,9 @@ fn decode_player_full(
     let in_light = c.read_u8()? != 0;
     let light_val = c.read_f32::<LittleEndian>()?;
     let vis_radius = c.read_f32::<LittleEndian>()?;
-    let sg_state =
-        StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+    let sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
     let sg_elapsed = c.read_f32::<LittleEndian>()?;
-    let anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+    let anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
     let anim_frame = c.read_i32::<LittleEndian>()?;
     let flags = c.read_u32::<LittleEndian>()?;
     let mut equip: [Option<EquipSlotSnap>; 3] = [None, None, None];
@@ -890,12 +1048,13 @@ fn decode_player_full(
             let id = c.read_u32::<LittleEndian>()?;
             let pct = c.read_f32::<LittleEndian>()?;
             *slot = Some(EquipSlotSnap {
-                prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+                prefab: budget.resolve_str(&tables.prefabs, id)?,
                 pct,
             });
         }
     }
     let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
+    budget.charge_slice::<InventoryItemSnap>(inv_cnt)?;
     let mut inventory =
         alloc_checked_vec(c, inv_cnt, 11, u16::MAX as usize, "player.inventory")?;
     for _ in 0..inv_cnt {
@@ -905,17 +1064,18 @@ fn decode_player_full(
         let pct = c.read_f32::<LittleEndian>()?;
         inventory.push(InventoryItemSnap {
             slot,
-            prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+            prefab: budget.resolve_str(&tables.prefabs, id)?,
             count,
             pct,
         });
     }
     let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
+    budget.charge_slice::<f32>(ray_cnt)?;
     let mut clr_rays = alloc_checked_vec(c, ray_cnt, 4, u16::MAX as usize, "player.clr_rays")?;
     for _ in 0..ray_cnt {
         clr_rays.push(c.read_f32::<LittleEndian>()?);
     }
-    let tags = read_tag_ids(c, tables)?;
+    let tags = read_tag_ids(c, tables, budget)?;
     Ok(PlayerSnap {
         guid,
         prefab,
@@ -1090,6 +1250,7 @@ fn apply_player_delta(
     c: &mut Cursor<&[u8]>,
     p: &mut PlayerSnap,
     tables: &StringTables,
+    budget: &mut ChunkHeapBudget,
 ) -> Result<(), ReplayError> {
     let mask = c.read_u16::<LittleEndian>()?;
     if mask & PD_POS != 0 {
@@ -1117,10 +1278,9 @@ fn apply_player_delta(
         p.vis_radius = c.read_f32::<LittleEndian>()?;
     }
     if mask & PD_SG_ANIM != 0 {
-        p.sg_state =
-            StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+        p.sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
         p.sg_elapsed = c.read_f32::<LittleEndian>()?;
-        p.anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+        p.anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
         p.anim_frame = c.read_i32::<LittleEndian>()?;
     }
     if mask & PD_FLAGS != 0 {
@@ -1132,7 +1292,7 @@ fn apply_player_delta(
                 let id = c.read_u32::<LittleEndian>()?;
                 let pct = c.read_f32::<LittleEndian>()?;
                 *slot = Some(EquipSlotSnap {
-                    prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+                    prefab: budget.resolve_str(&tables.prefabs, id)?,
                     pct,
                 });
             } else {
@@ -1143,6 +1303,7 @@ fn apply_player_delta(
     if mask & PD_INV != 0 {
         let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
         p.inventory.clear();
+        budget.charge_slice::<InventoryItemSnap>(inv_cnt)?;
         reserve_checked_vec(&mut p.inventory, c, inv_cnt, 11, u16::MAX as usize, "player.inventory")?;
         for _ in 0..inv_cnt {
             let slot = c.read_u8()?;
@@ -1151,7 +1312,7 @@ fn apply_player_delta(
             let pct = c.read_f32::<LittleEndian>()?;
             p.inventory.push(InventoryItemSnap {
                 slot,
-                prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+                prefab: budget.resolve_str(&tables.prefabs, id)?,
                 count,
                 pct,
             });
@@ -1160,17 +1321,19 @@ fn apply_player_delta(
     if mask & PD_RAYS != 0 {
         let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
         p.clr_rays.clear();
+        budget.charge_slice::<f32>(ray_cnt)?;
         reserve_checked_vec(&mut p.clr_rays, c, ray_cnt, 4, u16::MAX as usize, "player.clr_rays")?;
         for _ in 0..ray_cnt {
             p.clr_rays.push(c.read_f32::<LittleEndian>()?);
         }
     }
     if mask & PD_TAGS != 0 {
-        p.tags = read_tag_ids(c, tables)?;
+        p.tags.clear();
+        p.tags = read_tag_ids(c, tables, budget)?;
     }
     if mask & PD_META != 0 {
         p.guid = Guid(c.read_u32::<LittleEndian>()?);
-        p.prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+        p.prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
         p.phys_radius = c.read_f32::<LittleEndian>()?;
     }
     Ok(())
@@ -1213,19 +1376,19 @@ fn encode_entity_full(
 fn decode_entity_full(
     c: &mut Cursor<&[u8]>,
     tables: &StringTables,
+    budget: &mut ChunkHeapBudget,
 ) -> Result<EntitySnap, ReplayError> {
     let guid = Guid(c.read_u32::<LittleEndian>()?);
-    let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+    let prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
     let pos = read_vec3(c)?;
     let vel = read_vec3(c)?;
     let rot_deg = c.read_f32::<LittleEndian>()?;
     let phys_radius = c.read_f32::<LittleEndian>()?;
-    let sg_state =
-        StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+    let sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
     let sg_elapsed = c.read_f32::<LittleEndian>()?;
-    let anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+    let anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
     let anim_frame = c.read_i32::<LittleEndian>()?;
-    let tags = read_tag_ids(c, tables)?;
+    let tags = read_tag_ids(c, tables, budget)?;
     let light_radius = c.read_f32::<LittleEndian>()?;
     let hp = read_opt_f32(c)?;
     let hp_max = read_opt_f32(c)?;
@@ -1363,6 +1526,7 @@ fn apply_entity_delta(
     e: &mut EntitySnap,
     mask: u16,
     tables: &StringTables,
+    budget: &mut ChunkHeapBudget,
 ) -> Result<(), ReplayError> {
     if mask & ED_POS != 0 {
         e.pos = read_vec3(c)?;
@@ -1377,16 +1541,16 @@ fn apply_entity_delta(
         e.phys_radius = c.read_f32::<LittleEndian>()?;
     }
     if mask & ED_SG != 0 {
-        e.sg_state =
-            StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+        e.sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
         e.sg_elapsed = c.read_f32::<LittleEndian>()?;
     }
     if mask & ED_ANIM != 0 {
-        e.anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+        e.anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
         e.anim_frame = c.read_i32::<LittleEndian>()?;
     }
     if mask & ED_TAGS != 0 {
-        e.tags = read_tag_ids(c, tables)?;
+        e.tags.clear();
+        e.tags = read_tag_ids(c, tables, budget)?;
     }
     if mask & ED_LIGHT != 0 {
         e.light_radius = c.read_f32::<LittleEndian>()?;
@@ -1406,7 +1570,7 @@ fn apply_entity_delta(
         };
     }
     if mask & ED_PREFAB != 0 {
-        e.prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+        e.prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
     }
     Ok(())
 }
@@ -1440,12 +1604,14 @@ fn encode_lights(
 fn decode_lights(
     c: &mut Cursor<&[u8]>,
     tables: &StringTables,
+    budget: &mut ChunkHeapBudget,
 ) -> Result<Vec<LightSnap>, ReplayError> {
     let n = c.read_u32::<LittleEndian>()? as usize;
+    budget.charge_slice::<LightSnap>(n)?;
     let mut out = alloc_checked_vec(c, n, 36, MAX_LIGHTS_PER_FRAME, "lights")?;
     for _ in 0..n {
         let guid = Guid(c.read_u32::<LittleEndian>()?);
-        let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+        let prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
         let x = c.read_f32::<LittleEndian>()?;
         let z = c.read_f32::<LittleEndian>()?;
         let radius = c.read_f32::<LittleEndian>()?;
@@ -1587,8 +1753,12 @@ fn decode_frame_extras(
     c: &mut Cursor<&[u8]>,
     frame: &mut ReplayFrame,
     tables: &StringTables,
+    world_dims: (u16, u16),
+    budget: &mut ChunkHeapBudget,
 ) -> Result<(), ReplayError> {
+    let (world_w, world_h) = world_dims;
     let td_cnt = c.read_u32::<LittleEndian>()? as usize;
+    budget.charge_slice::<TileDelta>(td_cnt)?;
     reserve_checked_vec(
         &mut frame.tile_deltas,
         c,
@@ -1598,14 +1768,19 @@ fn decode_frame_extras(
         "tile_deltas",
     )?;
     for _ in 0..td_cnt {
-        frame.tile_deltas.push(TileDelta {
-            tx: c.read_u16::<LittleEndian>()?,
-            ty: c.read_u16::<LittleEndian>()?,
-            new_tile: c.read_u16::<LittleEndian>()?,
-        });
+        let tx = c.read_u16::<LittleEndian>()?;
+        let ty = c.read_u16::<LittleEndian>()?;
+        let new_tile = c.read_u16::<LittleEndian>()?;
+        if tx >= world_w || ty >= world_h {
+            return Err(ReplayError::Malformed(format!(
+                "tile_delta ({tx}, {ty}) out of bounds for {world_w}x{world_h} world"
+            )));
+        }
+        frame.tile_deltas.push(TileDelta { tx, ty, new_tile });
     }
 
     let fd_cnt = c.read_u32::<LittleEndian>()? as usize;
+    budget.charge(fd_cnt.saturating_mul(4))?;
     reserve_checked_vec(
         &mut frame.fog_deltas,
         c,
@@ -1621,6 +1796,7 @@ fn decode_frame_extras(
     }
 
     let ev_cnt = c.read_u32::<LittleEndian>()? as usize;
+    budget.charge_slice::<ReplayEvent>(ev_cnt)?;
     reserve_checked_vec(
         &mut frame.events,
         c,
@@ -1637,17 +1813,17 @@ fn decode_frame_extras(
             actor: read_opt_guid(c)?,
             target: read_opt_guid(c)?,
             value: c.read_f32::<LittleEndian>()?,
-            detail: read_str(c)?,
+            detail: read_str_budgeted(c, budget)?,
         });
     }
 
     frame.rl_step = if c.read_u8()? != 0 {
+        budget.charge(std::mem::size_of::<RlStepSnap>())?;
         let move_dir = c.read_u8()?;
         let move_dx = c.read_f32::<LittleEndian>()?;
         let move_dz = c.read_f32::<LittleEndian>()?;
         let verb_id = c.read_u16::<LittleEndian>()?;
-        let verb_name =
-            StringTables::resolve(&tables.verbs, c.read_u32::<LittleEndian>()?).to_owned();
+        let verb_name = budget.resolve_str(&tables.verbs, c.read_u32::<LittleEndian>()?)?;
         let target_guid = read_opt_guid(c)?;
         let obs_hash = c.read_u64::<LittleEndian>()?;
         let reward = c.read_f32::<LittleEndian>()?;
@@ -1658,6 +1834,7 @@ fn decode_frame_extras(
                 "rl_step.action_probs_top4 length {top_n} exceeds max {MAX_ACTION_PROBS_TOP4}"
             )));
         }
+        budget.charge(top_n.saturating_mul(8))?;
         let mut action_probs_top4 =
             alloc_checked_vec(c, top_n, 6, MAX_ACTION_PROBS_TOP4, "action_probs_top4")?;
         for _ in 0..top_n {
@@ -1682,8 +1859,10 @@ fn decode_frame_extras(
     };
 
     frame.map_overlay = if c.read_u8()? != 0 {
-        let target = read_str(c)?;
+        budget.charge(std::mem::size_of::<MapOverlaySnap>())?;
+        let target = read_str_budgeted(c, budget)?;
         let pk_cnt = c.read_u16::<LittleEndian>()? as usize;
+        budget.charge_slice::<MapPeak>(pk_cnt)?;
         let mut peaks = alloc_checked_vec(c, pk_cnt, 12, u16::MAX as usize, "map_overlay.peaks")?;
         for _ in 0..pk_cnt {
             peaks.push(MapPeak {
@@ -1693,6 +1872,7 @@ fn decode_frame_extras(
             });
         }
         let fr_cnt = c.read_u16::<LittleEndian>()? as usize;
+        budget.charge_slice::<RankedFrontier>(fr_cnt)?;
         let mut ranked_frontiers =
             alloc_checked_vec(c, fr_cnt, 16, u16::MAX as usize, "map_overlay.frontiers")?;
         for _ in 0..fr_cnt {
@@ -1704,6 +1884,7 @@ fn decode_frame_extras(
             });
         }
         let hc_cnt = c.read_u32::<LittleEndian>()? as usize;
+        budget.charge_slice::<HeatCell>(hc_cnt)?;
         let mut heat_cells =
             alloc_checked_vec(c, hc_cnt, 9, MAX_NESTED_COUNT, "map_overlay.heat_cells")?;
         for _ in 0..hc_cnt {
@@ -1910,12 +2091,30 @@ pub(crate) fn decode_chunk(
     raw: &[u8],
     tables: &StringTables,
     expected_hash_lo: Option<u32>,
+    world_dims: (u16, u16),
+) -> Result<DecodedChunk, ReplayError> {
+    decode_chunk_with_budget(
+        raw,
+        tables,
+        expected_hash_lo,
+        world_dims,
+        MAX_CHUNK_DECODED_BYTES,
+    )
+}
+
+pub(crate) fn decode_chunk_with_budget(
+    raw: &[u8],
+    tables: &StringTables,
+    expected_hash_lo: Option<u32>,
+    world_dims: (u16, u16),
+    max_decoded_bytes: usize,
 ) -> Result<DecodedChunk, ReplayError> {
     if raw.len() < 14 {
         return Err(ReplayError::Malformed(
             "chunk shorter than 14-byte header".to_string(),
         ));
     }
+    let (world_w, world_h) = world_dims;
     let mut c = Cursor::new(raw);
     let _start_tick = c.read_u32::<LittleEndian>()?;
     let tick_count = c.read_u16::<LittleEndian>()? as usize;
@@ -1942,7 +2141,9 @@ pub(crate) fn decode_chunk(
         }
     }
 
+    let mut base_budget = ChunkHeapBudget::with_used(0, max_decoded_bytes)?;
     let fog_len = c.read_u32::<LittleEndian>()? as usize;
+    base_budget.charge(fog_len.saturating_mul(8))?;
     let mut base_fog =
         alloc_checked_vec(&c, fog_len, 8, MAX_TILE_CELLS.div_ceil(64), "chunk.base_fog")?;
     for _ in 0..fog_len {
@@ -1950,6 +2151,7 @@ pub(crate) fn decode_chunk(
     }
 
     let base_tile_cnt = c.read_u32::<LittleEndian>()? as usize;
+    base_budget.charge(base_tile_cnt.saturating_mul(6))?;
     let mut base_tile_overrides = alloc_checked_vec(
         &c,
         base_tile_cnt,
@@ -1958,47 +2160,55 @@ pub(crate) fn decode_chunk(
         "chunk.base_tile_overrides",
     )?;
     for _ in 0..base_tile_cnt {
-        base_tile_overrides.push(TileDelta {
-            tx: c.read_u16::<LittleEndian>()?,
-            ty: c.read_u16::<LittleEndian>()?,
-            new_tile: c.read_u16::<LittleEndian>()?,
-        });
+        let tx = c.read_u16::<LittleEndian>()?;
+        let ty = c.read_u16::<LittleEndian>()?;
+        let new_tile = c.read_u16::<LittleEndian>()?;
+        if tx >= world_w || ty >= world_h {
+            return Err(ReplayError::Malformed(format!(
+                "base_tile_override ({tx}, {ty}) out of bounds for {world_w}x{world_h} world"
+            )));
+        }
+        base_tile_overrides.push(TileDelta { tx, ty, new_tile });
     }
 
     let mut frames = alloc_checked_vec(&c, tick_count, 12, u16::MAX as usize, "chunk.frames")?;
     let mut decoded_heap_bytes: usize =
         chunk_base_heap_bytes(base_fog.len(), base_tile_overrides.len());
 
-    // Keyframe.
+    // Keyframe — pre-charge EVERY interned string and collection against remaining budget
+    // BEFORE allocating so repeated large interned strings cannot OOM before rejection!
+    let mut kf_budget = ChunkHeapBudget::with_used(decoded_heap_bytes, max_decoded_bytes)?;
+    kf_budget.charge(std::mem::size_of::<ReplayFrame>())?;
     let mut cur = ReplayFrame {
         tick: c.read_u32::<LittleEndian>()?,
         sim_t: c.read_f64::<LittleEndian>()?,
-        world_env: decode_world_env(&mut c)?,
+        world_env: decode_world_env(&mut c, &mut kf_budget)?,
         player: if c.read_u8()? != 0 {
-            Some(decode_player_full(&mut c, tables)?)
+            Some(decode_player_full(&mut c, tables, &mut kf_budget)?)
         } else {
             None
         },
         entities: {
             let n = c.read_u32::<LittleEndian>()? as usize;
+            kf_budget.charge_slice::<EntitySnap>(n)?;
             let mut v = alloc_checked_vec(&c, n, 60, MAX_ENTITIES_PER_FRAME, "entities")?;
             for _ in 0..n {
-                v.push(decode_entity_full(&mut c, tables)?);
+                v.push(decode_entity_full(&mut c, tables, &mut kf_budget)?);
             }
             v
         },
-        lights: decode_lights(&mut c, tables)?,
+        lights: decode_lights(&mut c, tables, &mut kf_budget)?,
         tile_deltas: Vec::new(),
         fog_deltas: Vec::new(),
         events: Vec::new(),
         rl_step: None,
         map_overlay: None,
     };
-    decode_frame_extras(&mut c, &mut cur, tables)?;
+    decode_frame_extras(&mut c, &mut cur, tables, world_dims, &mut kf_budget)?;
     decoded_heap_bytes = decoded_heap_bytes.saturating_add(estimate_frame_heap_bytes(&cur));
-    if decoded_heap_bytes > MAX_CHUNK_DECODED_BYTES {
+    if decoded_heap_bytes > max_decoded_bytes {
         return Err(ReplayError::Malformed(format!(
-            "decoded chunk heap {decoded_heap_bytes} exceeds budget {MAX_CHUNK_DECODED_BYTES}"
+            "decoded chunk heap {decoded_heap_bytes} exceeds budget {max_decoded_bytes}"
         )));
     }
     frames.push(std::sync::Arc::new(cur.clone()));
@@ -2012,21 +2222,22 @@ pub(crate) fn decode_chunk(
         .collect();
 
     for _ in 1..tick_count {
+        let mut frame_budget = ChunkHeapBudget::with_used(decoded_heap_bytes, max_decoded_bytes)?;
         cur.tick = c.read_u32::<LittleEndian>()?;
         cur.sim_t = c.read_f64::<LittleEndian>()?;
 
         if c.read_u8()? != 0 {
-            cur.world_env = decode_world_env(&mut c)?;
+            cur.world_env = decode_world_env(&mut c, &mut frame_budget)?;
         }
 
         match c.read_u8()? {
             0 => cur.player = None,
-            1 => cur.player = Some(decode_player_full(&mut c, tables)?),
+            1 => cur.player = Some(decode_player_full(&mut c, tables, &mut frame_budget)?),
             2 => {
                 let p = cur.player.as_mut().ok_or_else(|| {
                     ReplayError::Malformed("player delta without previous player".to_string())
                 })?;
-                apply_player_delta(&mut c, p, tables)?;
+                apply_player_delta(&mut c, p, tables, &mut frame_budget)?;
             }
             other => {
                 return Err(ReplayError::Malformed(format!(
@@ -2056,6 +2267,7 @@ pub(crate) fn decode_chunk(
                 cur.entities.len().saturating_add(spawn_cnt)
             )));
         }
+        frame_budget.charge_slice::<EntitySnap>(spawn_cnt)?;
         reserve_checked_vec(
             &mut cur.entities,
             &c,
@@ -2065,7 +2277,7 @@ pub(crate) fn decode_chunk(
             "entities.spawned",
         )?;
         for _ in 0..spawn_cnt {
-            let e = decode_entity_full(&mut c, tables)?;
+            let e = decode_entity_full(&mut c, tables, &mut frame_budget)?;
             let idx = cur.entities.len();
             ent_idx.insert(e.guid, idx);
             cur.entities.push(e);
@@ -2083,11 +2295,12 @@ pub(crate) fn decode_chunk(
             let &idx = ent_idx.get(&guid).ok_or_else(|| {
                 ReplayError::Malformed(format!("delta update for missing {guid}"))
             })?;
-            apply_entity_delta(&mut c, &mut cur.entities[idx], mask, tables)?;
+            apply_entity_delta(&mut c, &mut cur.entities[idx], mask, tables, &mut frame_budget)?;
         }
 
         if c.read_u8()? != 0 {
-            cur.lights = decode_lights(&mut c, tables)?;
+            cur.lights.clear();
+            cur.lights = decode_lights(&mut c, tables, &mut frame_budget)?;
         }
 
         cur.tile_deltas.clear();
@@ -2095,13 +2308,13 @@ pub(crate) fn decode_chunk(
         cur.events.clear();
         cur.rl_step = None;
         cur.map_overlay = None;
-        decode_frame_extras(&mut c, &mut cur, tables)?;
+        decode_frame_extras(&mut c, &mut cur, tables, world_dims, &mut frame_budget)?;
 
         // Check cumulative decoded heap budget BEFORE cloning expanded frame!
         decoded_heap_bytes = decoded_heap_bytes.saturating_add(estimate_frame_heap_bytes(&cur));
-        if decoded_heap_bytes > MAX_CHUNK_DECODED_BYTES {
+        if decoded_heap_bytes > max_decoded_bytes {
             return Err(ReplayError::Malformed(format!(
-                "decoded chunk heap {decoded_heap_bytes} exceeds budget {MAX_CHUNK_DECODED_BYTES}"
+                "decoded chunk heap {decoded_heap_bytes} exceeds budget {max_decoded_bytes}"
             )));
         }
         frames.push(std::sync::Arc::new(cur.clone()));

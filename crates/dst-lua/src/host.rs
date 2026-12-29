@@ -18,6 +18,48 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Registered connected client record exposed through `TheNet:GetClientTable()` and
+/// `TheNet:GetClientTableForUser(userid)` (`F-065`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClientUserRecord {
+    pub userid: String,
+    pub name: String,
+    pub prefab: String,
+    pub colour: [f32; 4],
+    pub player_age: f64,
+    pub is_admin: bool,
+    pub is_friend: bool,
+    pub netid: u32,
+    pub user_flags: u32,
+    /// Optional bound player entity GUID: retiring that entity automatically removes this entry.
+    pub entity_guid: Option<Guid>,
+}
+
+impl ClientUserRecord {
+    /// Convenience constructor for a standard connected player client record.
+    pub fn new(
+        userid: impl Into<String>,
+        name: impl Into<String>,
+        prefab: impl Into<String>,
+        is_admin: bool,
+        entity_guid: Option<Guid>,
+    ) -> Self {
+        let netid = entity_guid.map_or(1, |g| g.0.max(1));
+        Self {
+            userid: userid.into(),
+            name: name.into(),
+            prefab: prefab.into(),
+            colour: [1.0, 1.0, 1.0, 1.0],
+            player_age: 1.0,
+            is_admin,
+            is_friend: false,
+            netid,
+            user_flags: 0,
+            entity_guid,
+        }
+    }
+}
+
 /// Network / dedicated-server role flags returned by `TheNet`.
 #[derive(Clone, Debug)]
 pub struct NetConfig {
@@ -87,6 +129,9 @@ pub struct HostState {
     pub netvars: NetVarStore,
     pub shard_kind: ShardKind,
     pub net_config: NetConfig,
+    /// Explicitly registered connected client identities (`F-065`); empty by default so unknown
+    /// user IDs return `nil` from `TheNet:GetClientTableForUser(uid)`.
+    pub registered_clients: FxHashMap<String, ClientUserRecord>,
     pub time_scale: f32,
     pub start_instant: Instant,
     pub persistent_strings: FxHashMap<String, String>,
@@ -128,6 +173,7 @@ impl HostState {
             netvars: NetVarStore::new(),
             shard_kind,
             net_config: NetConfig::default(),
+            registered_clients: FxHashMap::default(),
             time_scale: 1.0,
             start_instant: Instant::now(),
             persistent_strings: FxHashMap::default(),
@@ -163,6 +209,7 @@ impl HostState {
             netvars: NetVarStore::new(),
             shard_kind: loaded.shard,
             net_config: NetConfig::default(),
+            registered_clients: FxHashMap::default(),
             time_scale: 1.0,
             start_instant: Instant::now(),
             persistent_strings: FxHashMap::default(),
@@ -170,6 +217,26 @@ impl HostState {
             pending_events: Vec::new(),
             collision_vel_override: None,
         }
+    }
+
+    /// Registers (or updates) a connected client user exposed by `TheNet:GetClientTable()` and
+    /// `TheNet:GetClientTableForUser(userid)` (`F-065`).
+    pub fn register_client_user(&mut self, record: ClientUserRecord) {
+        if let Some(guid) = record.entity_guid {
+            if let Some(ent) = self.entities.get_mut(guid) {
+                ent.user_id = record.userid.clone();
+                ent.client_name = record.name.clone();
+                ent.player_colour = record.colour;
+                ent.player_age = record.player_age;
+                ent.user_flags = record.user_flags;
+            }
+        }
+        self.registered_clients.insert(record.userid.clone(), record);
+    }
+
+    /// Removes a connected client user registration by `userid`.
+    pub fn unregister_client_user(&mut self, userid: &str) -> bool {
+        self.registered_clients.remove(userid).is_some()
     }
 
     /// Inserts or refreshes `guid` in `SpatialIndex` (called when `AddTransform` attaches).
@@ -287,6 +354,8 @@ impl HostState {
         });
         let retired = self.entities.retire(guid);
         if retired {
+            self.registered_clients
+                .retain(|_, c| c.entity_guid != Some(guid));
             self.netvars.remove_entity(guid);
             self.spatial.remove(guid);
             if let Some((physics_body, has_light, has_light_watcher, has_creep, children)) = cleanup

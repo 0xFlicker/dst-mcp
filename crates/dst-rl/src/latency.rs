@@ -594,7 +594,7 @@ pub fn try_translate_combat_action(
             }
         }
         combat_verb::REFUEL_LANTERN => {
-            rpcs.push(resolve_lantern_refuel_rpc(view, 3.5, 0.2)?);
+            rpcs.push(resolve_lantern_refuel_rpc(view, 3.5, 0.2, false)?);
         }
         combat_verb::EAT_GLOWBERRY => rpcs.push(ClientRpc::UseItemFromInvTile {
             action: "EAT".to_string(),
@@ -761,43 +761,24 @@ fn resolve_lantern_refuel_rpc(
     view: &ZeroCheatView,
     max_ground_dist: f32,
     min_ground_radius: f32,
+    primary_only: bool,
 ) -> Result<ClientRpc, RlError> {
-    let p = &view.player;
-    let hands = p.hands.as_deref().unwrap_or("");
-    let has_carried = p.inv.has_lantern_carried || hands == "lantern";
-    let carried_pct = if hands == "lantern" && p.inv.lantern_pct <= 0.0 {
-        p.hands_pct
-    } else {
-        p.inv.lantern_pct
-    };
-    if has_carried && carried_pct < 0.995 {
-        return Ok(ClientRpc::ControllerUseItemOnItemFromInvTile {
+    match view.resolve_refuelable_lantern(max_ground_dist, min_ground_radius, primary_only) {
+        Some(None) => Ok(ClientRpc::ControllerUseItemOnItemFromInvTile {
             action: "ADDFUEL".to_string(),
             item_prefab: "lantern".to_string(),
             active_prefab: "lightbulb".to_string(),
-        });
-    }
-    // F-013: Dispatch ground-lantern refuel using delivered ground entity GUID!
-    let ground_lantern = view
-        .hazards
-        .iter()
-        .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed && h.radius > min_ground_radius)
-        .filter_map(|h| {
-            let d = (h.x - p.x).hypot(h.z - p.z);
-            let gl_pct = ((h.radius - 3.0) / 2.0).clamp(0.0, 1.0);
-            (d <= max_ground_dist && (0.015..0.995).contains(&gl_pct)).then_some((h, d))
-        })
-        .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)));
-    if let Some((gl, _)) = ground_lantern {
-        return Ok(ClientRpc::ControllerUseItemOnSceneFromInvTile {
+        }),
+        Some(Some(ground_guid)) => Ok(ClientRpc::ControllerUseItemOnSceneFromInvTile {
             action: "ADDFUEL".to_string(),
             item_prefab: "lightbulb".to_string(),
-            target: Some(gl.guid),
-        });
+            target: Some(ground_guid),
+        }),
+        None => Err(RlError::InvalidArg(
+            "REFUEL_LANTERN requested with no carried or nearby landed ground lantern needing fuel"
+                .to_string(),
+        )),
     }
-    Err(RlError::InvalidArg(
-        "REFUEL_LANTERN requested with no carried or nearby ground lantern needing fuel".to_string(),
-    ))
 }
 
 fn translate_ag_action_inner(
@@ -825,13 +806,12 @@ fn translate_ag_action_inner(
             1 => view
                 .mobs
                 .iter()
-                .find(|m| m.prefab == "minotaur" && m.can_see && !m.is_dead),
+                .find(|m| m.prefab == "minotaur" && ZeroCheatView::is_entity_attackable(m)),
             2 => view
                 .shadows
                 .iter()
                 .filter(|s| {
-                    s.can_see
-                        && !s.is_dead
+                    ZeroCheatView::is_entity_attackable(s)
                         && (s.prefab == "terrorbeak"
                             || s.prefab == "ruinsnightmare"
                             || s.prefab == "nightmarebeak")
@@ -844,7 +824,7 @@ fn translate_ag_action_inner(
             3 => view
                 .shadows
                 .iter()
-                .filter(|s| s.can_see && !s.is_dead && s.prefab.contains("crawling"))
+                .filter(|s| ZeroCheatView::is_entity_attackable(s) && s.prefab.contains("crawling"))
                 .min_by(|a, b| {
                     let da = (a.x - p.x).hypot(a.z - p.z);
                     let db = (b.x - p.x).hypot(b.z - p.z);
@@ -854,7 +834,7 @@ fn translate_ag_action_inner(
                 .shadows
                 .iter()
                 .chain(view.mobs.iter())
-                .filter(|s| s.can_see && !s.is_dead && s.prefab == "spider_dropper")
+                .filter(|s| ZeroCheatView::is_entity_attackable(s) && s.prefab == "spider_dropper")
                 .min_by(|a, b| {
                     let da = (a.x - p.x).hypot(a.z - p.z);
                     let db = (b.x - p.x).hypot(b.z - p.z);
@@ -939,7 +919,7 @@ fn translate_ag_action_inner(
             recipe: "torch".to_string(),
         }),
         13 => {
-            rpcs.push(resolve_lantern_refuel_rpc(view, 3.2, 0.5)?);
+            rpcs.push(resolve_lantern_refuel_rpc(view, 3.2, 0.5, true)?);
         }
         14 => {
             let (tx, tz) = clamp_click_to_range(p.x, p.z, p.x + 2.0, p.z);

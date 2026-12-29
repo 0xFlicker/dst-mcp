@@ -616,12 +616,13 @@ fn g1_overworld_wilson_survival_parity() {
         )
         .unwrap();
         eprintln!(
-            "G1 diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} reason={}",
+            "G1 diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} unmatched_ents={} reason={}",
             rep.ticks_compared,
             rep.first_divergence_tick,
             rep.max_player_pos_err,
             rep.max_mob_pos_err,
             rep.hp_mismatch_count,
+            rep.unmatched_entity_count,
             rep.reason
         );
         assert_eq!(rep.ticks_compared, 267);
@@ -640,6 +641,43 @@ fn g1_overworld_wilson_survival_parity() {
             "G1 max_player_pos_err={:.3}u exceeded 0.25u threshold",
             rep.max_player_pos_err
         );
+        assert!(
+            rep.unmatched_entity_count <= 25,
+            "G1 unmatched_entity_count={} exceeded log-drop chop-completion alignment window (25)",
+            rep.unmatched_entity_count
+        );
+        // F-018: inspect EVERY diverged tick explicitly so no unapproved divergence category
+        // (unexpected missing/extra entity, out-of-window HP mismatch, or unapproved pos error) passes!
+        for td in rep.per_tick.iter().filter(|t| t.diverged) {
+            assert!(
+                td.player_pos_err < 0.25,
+                "G1 tick {} had unapproved player pos error {:.3}u ({})",
+                td.ref_tick,
+                td.player_pos_err,
+                td.detail
+            );
+            if !td.hp_match {
+                assert!(
+                    (75..=80).contains(&td.ref_tick) && td.player_hp_err <= 1.05,
+                    "G1 tick {} had out-of-window HP mismatch Δ={:.2} ({})",
+                    td.ref_tick,
+                    td.player_hp_err,
+                    td.detail
+                );
+            }
+            for ent in td.missing_entities.iter().chain(td.extra_entities.iter()) {
+                let prefab = ent.split('(').next().unwrap_or(ent);
+                let allowed_transition = prefab == "log" && (160..=185).contains(&td.ref_tick);
+                assert!(
+                    allowed_transition,
+                    "G1 tick {} had unapproved unmatched entity '{}' (missing={:?}, extra={:?})",
+                    td.ref_tick,
+                    ent,
+                    td.missing_entities,
+                    td.extra_entities
+                );
+            }
+        }
         // Before carrot quickeat timing boundary (t=76..78), zero divergence!
         if let Some(div_t) = rep.first_divergence_tick {
             assert!(
@@ -869,12 +907,13 @@ fn g2_overworld_spider_combat_parity() {
         )
         .unwrap();
         eprintln!(
-            "G2 diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} reason={}",
+            "G2 diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} unmatched_ents={} reason={}",
             rep.ticks_compared,
             rep.first_divergence_tick,
             rep.max_player_pos_err,
             rep.max_mob_pos_err,
             rep.hp_mismatch_count,
+            rep.unmatched_entity_count,
             rep.reason
         );
         assert_eq!(rep.ticks_compared, 228);
@@ -898,6 +937,50 @@ fn g2_overworld_spider_combat_parity() {
             "G2 hp_mismatch_count={} exceeded spider brain taunt jitter bound (25)",
             rep.hp_mismatch_count
         );
+        assert!(
+            rep.unmatched_entity_count <= 25,
+            "G2 unmatched_entity_count={} exceeded spider death/drop alignment window (25)",
+            rep.unmatched_entity_count
+        );
+        // F-018: audit every diverged tick by category & permitted timing window!
+        for td in rep.per_tick.iter().filter(|t| t.diverged) {
+            assert!(
+                td.ref_tick >= 70,
+                "G2 tick {} diverged before spiderbrain aggro onset: {}",
+                td.ref_tick,
+                td.detail
+            );
+            assert!(
+                td.player_pos_err < 1.0 && td.max_mob_pos_err < 3.5,
+                "G2 tick {} exceeded pos bounds (p={:.3}u, m={:.3}u): {}",
+                td.ref_tick,
+                td.player_pos_err,
+                td.max_mob_pos_err,
+                td.detail
+            );
+            if !td.hp_match {
+                assert!(
+                    (125..=160).contains(&td.ref_tick) && td.player_hp_err <= 4.05,
+                    "G2 tick {} had out-of-window HP mismatch Δ={:.2} ({})",
+                    td.ref_tick,
+                    td.player_hp_err,
+                    td.detail
+                );
+            }
+            for ent in td.missing_entities.iter().chain(td.extra_entities.iter()) {
+                let prefab = ent.split('(').next().unwrap_or(ent);
+                let allowed_drop = (prefab == "spider" || prefab == "monstermeat")
+                    && (190..=228).contains(&td.ref_tick);
+                assert!(
+                    allowed_drop,
+                    "G2 tick {} had unapproved unmatched entity '{}' (missing={:?}, extra={:?})",
+                    td.ref_tick,
+                    ent,
+                    td.missing_entities,
+                    td.extra_entities
+                );
+            }
+        }
         // No divergence before spiderbrain aggro taunt onset (~tick 80)!
         if let Some(div_t) = rep.first_divergence_tick {
             assert!(
@@ -926,6 +1009,12 @@ fn g3_overworld_live_save_and_npz_boot() {
         skip_or_fail_live("G3", "saves/master/0000000012");
         return;
     }
+    // F-018: in strict live mode (`DST_REQUIRE_LIVE_TESTS=1`), require the documented player
+    // session file instead of silently passing `user_session_path: None`.
+    if !player_path.exists() {
+        skip_or_fail_live("G3 player session", "saves/player/wilson_session");
+    }
+    let user_session = player_path.exists().then_some(player_path);
 
     let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
     let anims = load_anim_catalog();
@@ -934,7 +1023,7 @@ fn g3_overworld_live_save_and_npz_boot() {
     let full_cfg = SimConfig {
         world: WorldInput::Source(WorldSource::DstSave {
             snapshot_path: save_path.clone(),
-            user_session_path: player_path.exists().then(|| player_path.clone()),
+            user_session_path: user_session.clone(),
             shard: ShardKind::Surface,
         }),
         population_mode: SimPopulationMode::FullShard,
@@ -964,7 +1053,7 @@ fn g3_overworld_live_save_and_npz_boot() {
     let roi_cfg = SimConfig {
         world: WorldInput::Source(WorldSource::DstSave {
             snapshot_path: save_path,
-            user_session_path: player_path.exists().then_some(player_path),
+            user_session_path: user_session,
             shard: ShardKind::Surface,
         }),
         population_mode: SimPopulationMode::RoiCrop {
@@ -1482,12 +1571,13 @@ fn run_g4_ancient_guardian_parity(backend: PhysicsBackendKind, tag: &str) {
         )
         .unwrap();
         eprintln!(
-            "G4({tag}) diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} reason={}",
+            "G4({tag}) diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} unmatched_ents={} reason={}",
             rep.ticks_compared,
             rep.first_divergence_tick,
             rep.max_player_pos_err,
             rep.max_mob_pos_err,
             rep.hp_mismatch_count,
+            rep.unmatched_entity_count,
             rep.reason
         );
         assert_eq!(rep.ticks_compared, 235);
@@ -1511,6 +1601,44 @@ fn run_g4_ancient_guardian_parity(backend: PhysicsBackendKind, tag: &str) {
             "G4({tag}) hp_mismatch_count={} exceeded 2-tick phase alignment bound",
             rep.hp_mismatch_count
         );
+        assert_eq!(
+            rep.unmatched_entity_count, 0,
+            "G4({tag}) must have 0 unmatched entities across all 235 ticks: {}",
+            rep.reason
+        );
+        // F-018: inspect EVERY diverged tick explicitly so unapproved entity/pos/HP mismatches fail!
+        for td in rep.per_tick.iter().filter(|t| t.diverged) {
+            assert!(
+                td.ref_tick >= 48,
+                "G4({tag}) tick {} diverged before leap phase: {}",
+                td.ref_tick,
+                td.detail
+            );
+            assert!(
+                td.player_pos_err < 0.25 && td.max_mob_pos_err < 1.65,
+                "G4({tag}) tick {} exceeded pos bounds (p={:.3}u, m={:.3}u): {}",
+                td.ref_tick,
+                td.player_pos_err,
+                td.max_mob_pos_err,
+                td.detail
+            );
+            if !td.hp_match {
+                assert!(
+                    (60..=66).contains(&td.ref_tick) && td.player_hp_err <= 20.05,
+                    "G4({tag}) tick {} had out-of-window HP mismatch Δ={:.2} ({})",
+                    td.ref_tick,
+                    td.player_hp_err,
+                    td.detail
+                );
+            }
+            assert!(
+                td.missing_entities.is_empty() && td.extra_entities.is_empty(),
+                "G4({tag}) tick {} had unexpected entity mismatch (missing={:?}, extra={:?})",
+                td.ref_tick,
+                td.missing_entities,
+                td.extra_entities
+            );
+        }
         if let Some(div_t) = rep.first_divergence_tick {
             assert!(
                 div_t >= 48,
@@ -1999,9 +2127,66 @@ fn regression_f016_custom_segments_and_inconsistent_phase_timing() {
         remaining_time_in_phase: 90.0,
         ..WorldClockSnapshot::default()
     });
-    let err = Simulation::from_loaded_world(SimConfig::default(), bad, scripts, anims)
+    let err = Simulation::from_loaded_world(
+        SimConfig::default(),
+        bad,
+        Arc::clone(&scripts),
+        Arc::clone(&anims),
+    )
+    .err()
+    .expect("remaining > total phase timing must be rejected");
+    assert!(matches!(err, SimError::InvalidConfig(_)));
+
+    // F-016: segment count overflow (`[u32::MAX, 1, 0]`) must fail with InvalidConfig (no panic/wrap)!
+    let mut overflow_segs = LoadedWorld::from_parts(
+        ShardKind::Surface,
+        WorldMap::new(16, 16, world_tiles::GRASS),
+        RoadManager::new(),
+        TopologyGraph::default(),
+        GroundCreep::new(16, 16),
+        Vec3::ZERO,
+        Vec::new(),
+    );
+    overflow_segs.clock = Some(WorldClockSnapshot {
+        phase: "day".to_owned(),
+        segs_day: u32::MAX,
+        segs_dusk: 1,
+        segs_night: 0,
+        ..WorldClockSnapshot::default()
+    });
+    let err = Simulation::from_loaded_world(
+        SimConfig::default(),
+        overflow_segs,
+        Arc::clone(&scripts),
+        Arc::clone(&anims),
+    )
+    .err()
+    .expect("u32 segment overflow must be rejected");
+    assert!(matches!(err, SimError::InvalidConfig(_)));
+
+    // F-016: when saved `total_time_in_phase` is absent (0), `remaining` exceeding the inferred
+    // current phase duration (`segs_dusk=2 -> 60s`, even though full day is 480s) must be rejected!
+    let mut bad_inferred = LoadedWorld::from_parts(
+        ShardKind::Surface,
+        WorldMap::new(16, 16, world_tiles::GRASS),
+        RoadManager::new(),
+        TopologyGraph::default(),
+        GroundCreep::new(16, 16),
+        Vec3::ZERO,
+        Vec::new(),
+    );
+    bad_inferred.clock = Some(WorldClockSnapshot {
+        phase: "dusk".to_owned(),
+        total_time_in_phase: 0.0,
+        remaining_time_in_phase: 90.0,
+        segs_day: 8,
+        segs_dusk: 2,
+        segs_night: 6,
+        ..WorldClockSnapshot::default()
+    });
+    let err = Simulation::from_loaded_world(SimConfig::default(), bad_inferred, scripts, anims)
         .err()
-        .expect("remaining > total phase timing must be rejected");
+        .expect("remaining > inferred phase duration (60s) must be rejected");
     assert!(matches!(err, SimError::InvalidConfig(_)));
 }
 
@@ -2012,9 +2197,10 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         return;
     };
     let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
-    let anims = core_gameplay_anim_catalog();
+    // F-018: use `load_anim_catalog()` so strict `DST_REQUIRE_LIVE_TESTS=1` exercises real Steam anims!
+    let anims = load_anim_catalog();
 
-    // Part A: Unlit Wilson killed by Charlie (`grue`) in pitch-black Caves + 30 ticks post-death!
+    // Part A: Unlit Wilson killed by Charlie (`grue`) in pitch-black Caves -> full ghost transition (`F-067`, `F-070`)!
     {
         let cfg = SimConfig {
             world: WorldInput::EmptyFlat {
@@ -2029,20 +2215,42 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         };
         let mut sim = Simulation::new(cfg, Arc::clone(&scripts), Arc::clone(&anims))
             .expect("boot Charlie death sim");
+
+        // F-070: verify unsupported client/shard RPCs fail loudly instead of silently returning!
+        sim.exec_lua(
+            r#"
+            assert(not pcall(function() return CLIENT_RPC.UnsupportedGameplayRpc end),
+                "unknown CLIENT_RPC key must error")
+            assert(not pcall(function() SendRPCToClient("UnsupportedGameplayRpc") end),
+                "SendRPCToClient with unallowlisted code must error")
+            assert(not pcall(function() return SHARD_RPC.SyncWorld end),
+                "unknown SHARD_RPC key must error")
+            assert(not pcall(function() SendRPCToShard("SyncWorld") end),
+                "SendRPCToShard must error in single-shard sim")
+            assert(not pcall(function() DeleteUserSession(nil) end),
+                "DeleteUserSession(nil) must error")
+            assert(not pcall(function() SerializeUserSession(nil) end),
+                "SerializeUserSession(nil) must error")
+            "#,
+        )
+        .expect("F-070 unsupported RPC/session guards must reject unsupported calls");
+
         let wg: u32 = sim
             .host()
             .lua()
             .load(
                 r#"
-                global("D_WILSON", "D_DIED")
+                global("D_WILSON", "D_DIED", "D_BECAME_GHOST")
                 local w = SpawnPrefab("wilson")
-                w.userid = "KU_TEST_WILSON"
+                w.userid = TheNet:GetUserID()
                 w.Transform:SetPosition(0, 0, 0)
                 w.components.health:SetCurrentHealth(10)
                 table.insert(AllPlayers, w)
                 ThePlayer = w
                 D_DIED = false
+                D_BECAME_GHOST = false
                 w:ListenForEvent("death", function() D_DIED = true end)
+                w:ListenForEvent("ms_becameghost", function() D_BECAME_GHOST = true end)
                 D_WILSON = w
                 return w.GUID
                 "#,
@@ -2051,31 +2259,83 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
             .unwrap();
         sim.set_player_guid(Some(Guid(wg)));
         sim.wake_entity(Guid(wg)).unwrap();
+        // F-065: registered local Wilson user resolves; unknown ID returns nil!
+        sim.exec_lua(
+            r#"
+            local known = TheNet:GetClientTableForUser(TheNet:GetUserID())
+            assert(type(known) == "table" and known.prefab == "wilson" and known.admin == true,
+                "registered local player client record must resolve")
+            assert(TheNet:GetClientTableForUser("KU_UNKNOWN_999") == nil,
+                "unknown user ID must return nil (F-065)")
+            "#,
+        )
+        .expect("F-065 registered vs unknown user client lookup");
 
         let mut died_tick = None;
         for t in 1..=600 {
             sim.step_tick().expect("Charlie death tick must not crash Lua");
-            let dead: bool = sim
+            let died: bool = sim
                 .host()
                 .lua()
-                .load("return D_DIED or D_WILSON:HasTag('playerghost') or D_WILSON.components.health:IsDead()")
+                .load("return D_DIED and D_WILSON.components.health:IsDead()")
                 .call(())
                 .unwrap();
-            if dead {
+            if died {
                 died_tick = Some(t);
                 break;
             }
         }
         assert!(
             died_tick.is_some(),
-            "unlit 10-HP Wilson in pitch-black Caves must die to Charlie within 600 ticks"
+            "unlit 10-HP Wilson in pitch-black Caves must receive death event from Charlie within 600 ticks"
         );
-        // Step 60 more ticks post-death (covering death anim -> makeplayerghost -> ghost idle!)
-        sim.step_ticks(60)
-            .expect("post-death ghost lifecycle must run 60 ticks with zero Lua errors");
+
+        // F-067: step until death animation completes and Wilson ACTUALLY transitions into a playerghost!
+        let mut became_ghost_tick = None;
+        for t in 1..=120 {
+            sim.step_tick()
+                .expect("Charlie post-death -> ghost transition must run with zero Lua errors");
+            let is_ghost: bool = sim
+                .host()
+                .lua()
+                .load("return D_BECAME_GHOST and D_WILSON:HasTag('playerghost')")
+                .call(())
+                .unwrap();
+            if is_ghost {
+                became_ghost_tick = Some(t);
+                break;
+            }
+        }
+        assert!(
+            became_ghost_tick.is_some(),
+            "F-067: Charlie-killed Wilson must complete death anim and transition to playerghost (ms_becameghost)"
+        );
+        // Step 30 more ticks as a live ghost and verify ghost SG + tag + recorded ShowPopup RPC!
+        sim.step_ticks(30)
+            .expect("Charlie post-ghost lifecycle must run 30 ticks with zero Lua errors");
+        let (has_ghost_tag, sg_name, saw_popup): (bool, String, bool) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local sg_name = (D_WILSON.sg and D_WILSON.sg.sg and D_WILSON.sg.sg.name) or ""
+                local saw_popup = false
+                for _, ev in ipairs(_DST_SIM_EVENTS) do
+                    if ev.event == "client_rpc" and ev.detail == "ShowPopup" then
+                        saw_popup = true
+                    end
+                end
+                return D_WILSON:HasTag("playerghost"), sg_name, saw_popup
+                "#,
+            )
+            .call(())
+            .unwrap();
+        assert!(has_ghost_tag, "Wilson must remain tagged playerghost post-transition");
+        assert_eq!(sg_name, "wilsonghost", "Wilson must run SGwilsonghost post-death");
+        assert!(saw_popup, "F-070: real death path must emit allowlisted CLIENT_RPC.ShowPopup diagnostic");
     }
 
-    // Part B: Lethal combat hit death (`DoDelta` with afflicter) + 60 ticks post-death!
+    // Part B: Lethal combat hit death (`DoDelta` with afflicter) -> full ghost transition (`F-067`)!
     {
         let cfg = SimConfig {
             world: WorldInput::EmptyFlat {
@@ -2093,13 +2353,17 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
             .lua()
             .load(
                 r#"
-                global("C_WILSON", "C_SPIDER")
+                global("C_WILSON", "C_SPIDER", "C_DIED", "C_BECAME_GHOST")
                 local w = SpawnPrefab("wilson")
-                w.userid = "KU_TEST_WILSON"
+                w.userid = TheNet:GetUserID()
                 w.Transform:SetPosition(0, 0, 0)
                 w.components.health:SetCurrentHealth(15)
                 table.insert(AllPlayers, w)
                 ThePlayer = w
+                C_DIED = false
+                C_BECAME_GHOST = false
+                w:ListenForEvent("death", function() C_DIED = true end)
+                w:ListenForEvent("ms_becameghost", function() C_BECAME_GHOST = true end)
                 local s = SpawnPrefab("spider")
                 s.Transform:SetPosition(2, 0, 0)
                 C_WILSON, C_SPIDER = w, s
@@ -2110,17 +2374,54 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
             .unwrap();
         sim.set_player_guid(Some(Guid(wg)));
         sim.wake_entity(Guid(wg)).unwrap();
+        // F-065: registered local Wilson user resolves; unknown ID returns nil!
+        sim.exec_lua(
+            r#"
+            local known = TheNet:GetClientTableForUser(TheNet:GetUserID())
+            assert(type(known) == "table" and known.prefab == "wilson" and known.admin == true,
+                "registered local player client record must resolve")
+            assert(TheNet:GetClientTableForUser("KU_UNKNOWN_999") == nil,
+                "unknown user ID must return nil (F-065)")
+            "#,
+        )
+        .expect("F-065 registered vs unknown user client lookup");
         sim.step_ticks(5).unwrap();
         sim.exec_lua(r#"C_WILSON.components.combat:GetAttacked(C_SPIDER, 100)"#)
             .expect("lethal combat hit must not crash OnPlayerDeath/ShowPopUp");
-        sim.step_ticks(60)
-            .expect("post-combat-death ghost lifecycle must run 60 ticks cleanly");
-        let is_dead_or_ghost: bool = sim
+
+        let mut became_ghost_tick = None;
+        for t in 1..=120 {
+            sim.step_tick()
+                .expect("combat post-death -> ghost transition must run cleanly");
+            let is_ghost: bool = sim
+                .host()
+                .lua()
+                .load("return C_DIED and C_BECAME_GHOST and C_WILSON:HasTag('playerghost')")
+                .call(())
+                .unwrap();
+            if is_ghost {
+                became_ghost_tick = Some(t);
+                break;
+            }
+        }
+        assert!(
+            became_ghost_tick.is_some(),
+            "F-067: combat-killed Wilson must receive death + ms_becameghost and acquire playerghost tag"
+        );
+        sim.step_ticks(30)
+            .expect("post-combat-death ghost lifecycle must run 30 ticks cleanly");
+        let (has_ghost_tag, sg_name): (bool, String) = sim
             .host()
             .lua()
-            .load("return C_WILSON:HasTag('playerghost') or C_WILSON.components.health:IsDead()")
+            .load(
+                r#"
+                local sg_name = (C_WILSON.sg and C_WILSON.sg.sg and C_WILSON.sg.sg.name) or ""
+                return C_WILSON:HasTag("playerghost"), sg_name
+                "#,
+            )
             .call(())
             .unwrap();
-        assert!(is_dead_or_ghost);
+        assert!(has_ghost_tag, "combat-killed Wilson must hold playerghost tag");
+        assert_eq!(sg_name, "wilsonghost", "combat-killed Wilson must transition to SGwilsonghost");
     }
 }

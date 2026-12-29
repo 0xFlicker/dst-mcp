@@ -25,9 +25,9 @@ pub use types::{
     HEADER_SIZE, INDEX_ENTRY_SIZE, KEYFRAME_INTERVAL, MAX_ACTION_PROBS_TOP4,
     MAX_CHUNK_COMPRESSED_BYTES, MAX_CHUNK_DECODED_BYTES, MAX_CHUNK_DECOMPRESSED_BYTES,
     MAX_ENTITIES_PER_FRAME, MAX_EVENTS_PER_FRAME, MAX_FOG_DELTAS_PER_FRAME, MAX_INDEX_CHUNKS,
-    MAX_LIGHTS_PER_FRAME, MAX_META_JSON_BYTES, MAX_NESTED_COUNT, MAX_STATIC_COMPRESSED_BYTES,
-    MAX_STATIC_DECOMPRESSED_BYTES, MAX_TILE_CELLS, MAX_TILE_DELTAS_PER_FRAME, MAX_TOTAL_FRAMES,
-    MAX_WORLD_DIM, REPLAY_MAGIC, REPLAY_VERSION,
+    MAX_IN_MEMORY_CHECKPOINT_BYTES, MAX_LIGHTS_PER_FRAME, MAX_META_JSON_BYTES, MAX_NESTED_COUNT,
+    MAX_STATIC_COMPRESSED_BYTES, MAX_STATIC_DECOMPRESSED_BYTES, MAX_TILE_CELLS,
+    MAX_TILE_DELTAS_PER_FRAME, MAX_TOTAL_FRAMES, MAX_WORLD_DIM, REPLAY_MAGIC, REPLAY_VERSION,
 };
 pub use writer::ReplayWriter;
 
@@ -587,12 +587,14 @@ mod tests {
             ReplayMetadata { is_live_trace: true, ..ReplayMetadata::default() },
             ReplayStaticWorld::default(),
             live_frames,
-        );
+        )
+        .unwrap();
         let mut r_sim = ReplayReader::from_frames(
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             sim_frames,
-        );
+        )
+        .unwrap();
         let opts = DiffOpts {
             align_by_sim_t: true,
             ..DiffOpts::default()
@@ -840,14 +842,16 @@ mod tests {
         }
         let mut r_ref = ReplayReader::from_frames(
             ReplayMetadata::default(),
-            ReplayStaticWorld::default(),
+            make_synthetic_world(16, 16),
             ref_frames.clone(),
-        );
+        )
+        .unwrap();
         let mut r_cand = ReplayReader::from_frames(
             ReplayMetadata::default(),
-            ReplayStaticWorld::default(),
+            make_synthetic_world(16, 16),
             cand_frames,
-        );
+        )
+        .unwrap();
         let rep = diff_replays(&mut r_ref, &mut r_cand, DiffOpts::default()).unwrap();
         assert_eq!(rep.first_divergence_tick, Some(5));
         assert!(rep.unmatched_entity_count >= 1);
@@ -864,9 +868,10 @@ mod tests {
         });
         let mut r_extra = ReplayReader::from_frames(
             ReplayMetadata::default(),
-            ReplayStaticWorld::default(),
+            make_synthetic_world(16, 16),
             extra_frames,
-        );
+        )
+        .unwrap();
         let rep_extra = diff_replays(&mut r_ref, &mut r_extra, DiffOpts::default()).unwrap();
         assert_eq!(rep_extra.first_divergence_tick, Some(3));
         assert!(rep_extra.reason.contains("extra entities"));
@@ -875,9 +880,10 @@ mod tests {
         // 3. Truncated candidate tail (index-aligned): strict reports divergence, partial flags `partial_comparison`.
         let mut r_short = ReplayReader::from_frames(
             ReplayMetadata::default(),
-            ReplayStaticWorld::default(),
+            make_synthetic_world(16, 16),
             ref_frames[..6].to_vec(),
-        );
+        )
+        .unwrap();
         let rep_strict = diff_replays(&mut r_ref, &mut r_short, DiffOpts::default()).unwrap();
         assert!(rep_strict.coverage_mismatch);
         assert!(!rep_strict.partial_comparison);
@@ -1014,7 +1020,12 @@ mod tests {
             action_probs_top4: vec![(0, 0.4), (1, 0.3), (2, 0.2), (3, 0.1)],
             ..RlStepSnap::default()
         });
-        let mut w_ok = ReplayWriter::create(&path_ok, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
+        let mut w_ok = ReplayWriter::create(
+            &path_ok,
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
         w_ok.push_frame(&f_ok).unwrap();
         w_ok.finish().unwrap();
         let mut r_ok = ReplayReader::open(&path_ok).unwrap();
@@ -1031,7 +1042,12 @@ mod tests {
             action_probs_top4: vec![(0, 0.2); 5],
             ..RlStepSnap::default()
         });
-        let mut w_bad = ReplayWriter::create(&path_bad, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
+        let mut w_bad = ReplayWriter::create(
+            &path_bad,
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
         assert!(matches!(w_bad.push_frame(&f_bad), Err(ReplayError::Malformed(_))));
         let _ = std::fs::remove_file(&path_bad);
 
@@ -1039,7 +1055,12 @@ mod tests {
         let path_tags = tmp_path("f048_bad_tags");
         let mut f_tags = make_frame(0, 0.0);
         f_tags.player.as_mut().unwrap().tags = vec!["t".to_string(); (u16::MAX as usize) + 1];
-        let mut w_tags = ReplayWriter::create(&path_tags, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
+        let mut w_tags = ReplayWriter::create(
+            &path_tags,
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
         assert!(matches!(w_tags.push_frame(&f_tags), Err(ReplayError::Malformed(_))));
         let _ = std::fs::remove_file(&path_tags);
 
@@ -1047,7 +1068,12 @@ mod tests {
         let path_td = tmp_path("f048_bad_tile_deltas");
         let mut f_td = make_frame(0, 0.0);
         f_td.tile_deltas = vec![TileDelta { tx: 0, ty: 0, new_tile: 1 }; MAX_TILE_DELTAS_PER_FRAME + 1];
-        let mut w_td = ReplayWriter::create(&path_td, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
+        let mut w_td = ReplayWriter::create(
+            &path_td,
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
         assert!(matches!(w_td.push_frame(&f_td), Err(ReplayError::Malformed(_))));
         let _ = std::fs::remove_file(&path_td);
     }
@@ -1158,12 +1184,14 @@ mod tests {
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             vec![mk(30, 1.0), mk(60, 2.0)],
-        );
+        )
+        .unwrap();
         let mut r_cand = ReplayReader::from_frames(
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             vec![mk(0, 0.0), mk(30, 1.0), mk(60, 2.0)],
-        );
+        )
+        .unwrap();
         let opts = DiffOpts {
             align_by_sim_t: true,
             max_sim_t_gap_secs: 0.15,
@@ -1179,12 +1207,14 @@ mod tests {
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             vec![mk(0, 0.0), mk(60, 2.0)],
-        );
+        )
+        .unwrap();
         let mut r_cand_mid = ReplayReader::from_frames(
             ReplayMetadata::default(),
             ReplayStaticWorld::default(),
             vec![mk(0, 0.0), mk(30, 1.0), mk(60, 2.0)],
-        );
+        )
+        .unwrap();
         let rep_mid = diff_replays(&mut r_ref_gap, &mut r_cand_mid, opts).unwrap();
         assert!(rep_mid.coverage_mismatch);
         assert!(rep_mid.first_divergence_tick.is_some());
@@ -1439,5 +1469,305 @@ mod tests {
         assert_eq!(r_full.frame_at(124).unwrap().tick, 124);
         assert_eq!(r_full.frame_by_index(124).unwrap().tick, 124);
         let _ = std::fs::remove_file(&path_full);
+    }
+
+    #[test]
+    fn f019_r3_interior_unpaired_candidate_supersedes_later_gameplay_divergence() {
+        // Exact Round 3 repro: ref times [0, 2, 3] vs cand times [0, 1, 2, 3] with HP mismatch at 3.
+        // The earlier uncovered interior candidate sample at t=1.0 (tick 30) MUST supersede the
+        // later HP mismatch at t=3.0 (tick 90)!
+        let mk = |tick: u32, sim_t: f64, hp: f32| ReplayFrame {
+            tick,
+            sim_t,
+            player: Some(PlayerSnap {
+                pos: Vec3::new(sim_t as f32, 0.0, 0.0),
+                hp,
+                hp_max: 150.0,
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0, 150.0), mk(60, 2.0, 150.0), mk(90, 3.0, 150.0)],
+        )
+        .unwrap();
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![
+                mk(0, 0.0, 150.0),
+                mk(30, 1.0, 150.0),
+                mk(60, 2.0, 150.0),
+                mk(90, 3.0, 100.0), // later gameplay HP divergence at t=3.0
+            ],
+        )
+        .unwrap();
+        let opts = DiffOpts {
+            align_by_sim_t: true,
+            max_sim_t_gap_secs: 0.15,
+            ..DiffOpts::default()
+        };
+        let rep = diff_replays(&mut r_ref, &mut r_cand, opts).unwrap();
+        assert!(rep.coverage_mismatch);
+        assert_eq!(rep.hp_mismatch_count, 1);
+        assert_eq!(rep.first_divergence_tick, Some(30));
+        assert!(
+            rep.reason.contains("unpaired candidate sample"),
+            "expected earlier interior coverage gap to supersede HP mismatch, got: {}",
+            rep.reason
+        );
+    }
+
+    #[test]
+    fn f046_r3_pre_alloc_string_amplification_and_legacy_world_dims() {
+        // 1. A single 256 KiB interned tag referenced 200 times in frame 0 (would expand to 50 MiB
+        //    if unchecked!) MUST be rejected by `decode_chunk_with_budget` BEFORE allocating past 1 MiB!
+        let mut tables = StringTables::default();
+        let mut interner = crate::types::StringTableBuilder::default();
+        let f = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                tags: vec!["amp".to_string(); 200],
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let (raw, hash) = crate::codec::encode_chunk(
+            std::slice::from_ref(&f),
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        // Replace the single interned tag entry with a 256 KiB string (exact string-amplification vector!).
+        let tag_id = tables
+            .tags
+            .iter()
+            .position(|s| s == "amp")
+            .expect("tag interned");
+        tables.tags[tag_id] = "S".repeat(256 * 1024);
+        let err = crate::codec::decode_chunk_with_budget(
+            &raw,
+            &tables,
+            Some((hash & 0xFFFF_FFFF) as u32),
+            (16, 16),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ReplayError::Malformed(_)));
+        assert!(err.to_string().contains("exceeds budget"));
+
+        // 2. Legacy arena JSON deriving > MAX_WORLD_DIM tiles must be rejected cleanly.
+        let huge_arena_json = r#"{"arena":{"size_u":100000.0},"frames":[{"t":0.0,"p":{"x":0,"z":0}}]}"#;
+        let err_leg = import_legacy_str(huge_arena_json, "huge_arena").err().unwrap();
+        assert!(matches!(err_leg, ReplayError::LegacyImport(_)));
+
+        // 3. `ReplayReader::from_frames` rejects oversized world dimensions before fog alloc.
+        let huge_world = ReplayStaticWorld {
+            width: MAX_WORLD_DIM + 1,
+            height: MAX_WORLD_DIM + 1,
+            ..ReplayStaticWorld::default()
+        };
+        assert!(matches!(
+            ReplayReader::from_frames(ReplayMetadata::default(), huge_world, vec![]),
+            Err(ReplayError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn f048_r3_nested_limits_and_poisoned_writer_never_writes_mismatched_header() {
+        // 1. Nested u16 counts (overlay peaks, frontiers, player inventory, clr_rays) and OOB
+        //    tile coordinates fail BEFORE committing state, leaving prior valid frames intact!
+        let path = tmp_path("f048_r3_nested");
+        let meta = ReplayMetadata {
+            keyframe_interval: 1,
+            ..ReplayMetadata::default()
+        };
+        let mut w = ReplayWriter::create(&path, meta, make_synthetic_world(16, 16)).unwrap();
+        w.push_frame(&make_frame(0, 0.0)).unwrap();
+
+        let mut bad_peaks = make_frame(1, 0.0);
+        bad_peaks.map_overlay = Some(MapOverlaySnap {
+            target: "pigking".to_string(),
+            peaks: vec![MapPeak::default(); (u16::MAX as usize) + 1],
+            ..MapOverlaySnap::default()
+        });
+        assert!(matches!(w.push_frame(&bad_peaks), Err(ReplayError::Malformed(_))));
+
+        let mut bad_frontiers = make_frame(1, 0.0);
+        bad_frontiers.map_overlay = Some(MapOverlaySnap {
+            target: "pigking".to_string(),
+            ranked_frontiers: vec![RankedFrontier::default(); (u16::MAX as usize) + 1],
+            ..MapOverlaySnap::default()
+        });
+        assert!(matches!(
+            w.push_frame(&bad_frontiers),
+            Err(ReplayError::Malformed(_))
+        ));
+
+        let mut bad_inv = make_frame(1, 0.0);
+        bad_inv.player.as_mut().unwrap().inventory =
+            vec![InventoryItemSnap::default(); (u16::MAX as usize) + 1];
+        assert!(matches!(w.push_frame(&bad_inv), Err(ReplayError::Malformed(_))));
+
+        let mut bad_rays = make_frame(1, 0.0);
+        bad_rays.player.as_mut().unwrap().clr_rays = vec![1.0; (u16::MAX as usize) + 1];
+        assert!(matches!(w.push_frame(&bad_rays), Err(ReplayError::Malformed(_))));
+
+        let mut bad_tile = make_frame(1, 0.0);
+        bad_tile.tile_deltas = vec![TileDelta {
+            tx: 16,
+            ty: 0,
+            new_tile: 2,
+        }];
+        assert!(matches!(w.push_frame(&bad_tile), Err(ReplayError::Malformed(_))));
+
+        // Writer stayed uncorrupted after all pre-validation rejections: finish writes exact 1-tick replay!
+        w.finish().unwrap();
+        let mut r = ReplayReader::open(&path).unwrap();
+        assert_eq!(r.total_ticks(), 1);
+        assert_eq!(r.frame_at(0).unwrap().tick, 0);
+        let _ = std::fs::remove_file(&path);
+
+        // 2. Unrecoverable flush failure (single frame raw wire exceeds chunk raw limit while
+        //    decoded heap fits) poisons writer so `push_frame` & `finish` both fail!
+        let path_p = tmp_path("f048_r3_poison");
+        let mut wp = ReplayWriter::create(
+            &path_p,
+            ReplayMetadata {
+                keyframe_interval: 1,
+                ..ReplayMetadata::default()
+            },
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
+        wp.set_max_chunk_raw_bytes_for_test(4096);
+        wp.push_frame(&make_frame(0, 0.0)).unwrap();
+        let mut huge_wire = make_frame(1, 0.0);
+        huge_wire.events.push(ReplayEvent {
+            tick: 1,
+            sim_t: 0.033,
+            kind: EventKind::Note,
+            detail: "A".repeat(8192),
+            ..ReplayEvent::default()
+        });
+        assert!(matches!(wp.push_frame(&huge_wire), Err(ReplayError::Malformed(_))));
+        assert!(matches!(wp.push_frame(&make_frame(2, 0.0)), Err(ReplayError::Malformed(_))));
+        assert!(matches!(wp.finish(), Err(ReplayError::Malformed(_))));
+        let _ = std::fs::remove_file(&path_p);
+    }
+
+    #[test]
+    fn f049_r3_headerless_native_jsonl_latches_and_detects_lights_events_markers() {
+        let f0_json = serde_json::to_string(&make_frame(0, 0.0)).unwrap();
+
+        // 1. Headerless native frame on line 1 + valid sparse row carrying `tick`, `sim_t`, and
+        //    `lights` on line 2 must be preserved (NOT silently dropped!).
+        let valid_two = format!("{f0_json}\n{{\"tick\":1,\"sim_t\":0.033,\"lights\":[]}}\n");
+        let mut r = import_legacy_str(&valid_two, "headerless_valid").unwrap();
+        assert_eq!(r.total_ticks(), 2);
+        assert_eq!(r.frame_by_index(1).unwrap().tick, 1);
+
+        // 2. Headerless native frame on line 1 latches `is_native_jsonl = true` so a subsequent
+        //    malformed line with NO native markers at all fails loudly with line 2!
+        let malformed_after_latch = format!("{f0_json}\n{{\"tick\":\"bad\",\"sim_t\":0.033}}\n");
+        let err_latch = import_legacy_str(&malformed_after_latch, "latched_bad")
+            .err()
+            .unwrap();
+        assert!(matches!(err_latch, ReplayError::LegacyImport(_)));
+        assert!(err_latch.to_string().contains("line 2"), "got: {err_latch}");
+
+        // 3. Even on line 1, partial/malformed records carrying only `lights` or `events` fail!
+        let bad_lights = "{\"lights\":[]}\n";
+        let err_l = import_legacy_str(bad_lights, "bad_lights").err().unwrap();
+        assert!(matches!(err_l, ReplayError::LegacyImport(_)));
+        assert!(err_l.to_string().contains("line 1"), "got: {err_l}");
+
+        let bad_events = "{\"tick\":0,\"sim_t\":0.0,\"events\":\"not_an_array\"}\n";
+        let err_ev = import_legacy_str(bad_events, "bad_events").err().unwrap();
+        assert!(matches!(err_ev, ReplayError::LegacyImport(_)));
+        assert!(err_ev.to_string().contains("line 1"), "got: {err_ev}");
+    }
+
+    #[test]
+    fn f063_r3_replay_version_v2_rejects_v1_as_unsupported_version() {
+        use byteorder::{LittleEndian, WriteBytesExt};
+
+        assert_eq!(REPLAY_VERSION, 2);
+        let path = tmp_path("f063_v2");
+        let mut w = ReplayWriter::create(
+            &path,
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
+        w.push_frame(&make_frame(0, 0.0)).unwrap();
+        w.finish().unwrap();
+
+        assert_eq!(ReplayReader::open(&path).unwrap().total_ticks(), 1);
+
+        // Patch version u16 at bytes 8..10 back to legacy v1 -> explicit UnsupportedVersion(1)!
+        let mut raw = std::fs::read(&path).unwrap();
+        (&mut raw[8..10]).write_u16::<LittleEndian>(1).unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        assert!(matches!(
+            ReplayReader::open(&path),
+            Err(ReplayError::UnsupportedVersion(1))
+        ));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn f066_r3_in_memory_strided_checkpoints_budget_and_tile_bounds() {
+        // 1. Out-of-bounds tile delta rejected before accumulation.
+        let mut oob = make_frame(0, 0.0);
+        oob.tile_deltas = vec![TileDelta {
+            tx: 16,
+            ty: 0,
+            new_tile: 2,
+        }];
+        assert!(matches!(
+            ReplayReader::from_frames(
+                ReplayMetadata::default(),
+                make_synthetic_world(16, 16),
+                vec![oob],
+            ),
+            Err(ReplayError::Malformed(_))
+        ));
+
+        // 2. keyframe_interval=1 with 360 distinct tile edits reconstructs exact cumulative
+        //    terrain across strided in-memory checkpoints without quadratic cloning.
+        let world = make_synthetic_world(32, 32);
+        let frames: Vec<ReplayFrame> = (0..360u32)
+            .map(|t| {
+                let mut f = make_frame(t, 0.0);
+                f.tile_deltas = vec![TileDelta {
+                    tx: (t % 32) as u16,
+                    ty: ((t / 32) % 32) as u16,
+                    new_tile: ((t % 12) + 2) as u16,
+                }];
+                f
+            })
+            .collect();
+        let meta = ReplayMetadata {
+            keyframe_interval: 1,
+            ..ReplayMetadata::default()
+        };
+        let mut r = ReplayReader::from_frames(meta.clone(), world.clone(), frames.clone()).unwrap();
+        assert_eq!(r.chunk_count(), 360);
+        assert_eq!(r.tile_overrides_at(0).unwrap().len(), 1);
+        assert_eq!(r.tile_overrides_at(149).unwrap().len(), 150);
+        assert_eq!(r.tile_overrides_at(150).unwrap().len(), 151);
+        assert_eq!(r.tile_overrides_at(359).unwrap().len(), 360);
+
+        // 3. Aggregate checkpoint budget fails fast BEFORE cloning oversized checkpoints!
+        assert!(matches!(
+            ReplayReader::from_frames_with_checkpoint_budget(meta, world, frames, 512),
+            Err(ReplayError::Malformed(_))
+        ));
     }
 }

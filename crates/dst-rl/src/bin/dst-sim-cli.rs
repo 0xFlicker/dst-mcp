@@ -8,14 +8,15 @@ use clap::{Parser, Subcommand};
 use dst_core::{Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_rl::{
     combat_verb, create_isolated_client_lua, is_loopback_http_url, parse_map_predict_response,
-    run_ag_sim_trial, run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world,
-    spawn_combat_sim_world, spawn_mapunet_sim_world, try_translate_ag_action,
-    try_translate_combat_action, AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap,
-    ClientLootSnap, ClientRpc, CombatLuaPolicy, CombatV2ObsTracker, HeuristicFrontierOracle,
-    HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle,
-    MapPredictRequest, ObsDelayRing, PoolMode, RpcDelayQueue, SimPool, SimPoolConfig,
-    ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS,
-    COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
+    run_ag_sim_trial, run_combat_sim_trial, run_mapunet_sim_trial,
+    spawn_ag_sim_world_with_options, spawn_combat_sim_world_with_options,
+    spawn_mapunet_sim_world_with_options, try_translate_ag_action, try_translate_combat_action,
+    AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientRpc,
+    CombatLuaPolicy, CombatV2ObsTracker, HeuristicFrontierOracle, HttpMapUNetOracle,
+    LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle, MapPredictRequest, ObsDelayRing,
+    PoolMode, RpcDelayQueue, SimPool, SimPoolConfig, ZeroCheatView, AG_V2_MOVE_ACTIONS,
+    AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM,
+    COMBAT_V2_VERB_ACTIONS,
 };
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
@@ -40,6 +41,9 @@ enum Commands {
         /// Optional DST `scripts.zip` to run against full authoritative `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
+        /// Optional installed DST `data/` directory (defaults to `DST_DATA_DIR` env var if set).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
         replay: Option<PathBuf>,
@@ -59,6 +63,9 @@ enum Commands {
         /// Optional DST `scripts.zip` to run against full authoritative `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
+        /// Optional installed DST `data/` directory (defaults to `DST_DATA_DIR` env var if set).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
         replay: Option<PathBuf>,
@@ -76,6 +83,9 @@ enum Commands {
         /// Optional DST `scripts.zip` to walk real Wilson via `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
+        /// Optional installed DST `data/` directory (defaults to `DST_DATA_DIR` env var if set).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
         replay: Option<PathBuf>,
@@ -121,6 +131,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             runtime,
             weights,
             scripts_zip,
+            data_dir,
             replay,
             steps,
             seed,
@@ -133,7 +144,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 obs_delay_ticks: 0,
             };
             if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg) = spawn_combat_sim_world(&zip_path, seed, replay)?;
+                let (mut sim, pg) = spawn_combat_sim_world_with_options(
+                    &zip_path,
+                    data_dir.as_deref(),
+                    false,
+                    seed,
+                    replay,
+                )?;
                 let sum = run_combat_sim_trial(&mut sim, pg, &policy, latency, seed, steps, 2)?;
                 println!(
                     "combat-trial [dst-sim] complete: schema={} steps={} ticks={} rpcs={}/{} hp={:.1}->{:.1} pos=({:.2},{:.2}) mean_policy={:.2}ms",
@@ -186,6 +203,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             runtime,
             weights,
             scripts_zip,
+            data_dir,
             replay,
             steps,
             seed,
@@ -198,7 +216,13 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 obs_delay_ticks: 0,
             };
             if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg) = spawn_ag_sim_world(&zip_path, seed, replay)?;
+                let (mut sim, pg) = spawn_ag_sim_world_with_options(
+                    &zip_path,
+                    data_dir.as_deref(),
+                    false,
+                    seed,
+                    replay,
+                )?;
                 let sum = run_ag_sim_trial(&mut sim, pg, &policy, latency, seed, steps, 2)?;
                 println!(
                     "ag-trial [dst-sim] complete: schema={} steps={} ticks={} rpcs={}/{} hp={:.1}->{:.1} pos=({:.2},{:.2}) mean_policy={:.2}ms",
@@ -247,6 +271,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::MapunetTrial {
             npz,
             scripts_zip,
+            data_dir,
             replay,
             lua_dir,
             http_url,
@@ -256,7 +281,14 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             rtt_ms,
         } => {
             if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg) = spawn_mapunet_sim_world(&zip_path, &npz, seed, replay)?;
+                let (mut sim, pg) = spawn_mapunet_sim_world_with_options(
+                    &zip_path,
+                    data_dir.as_deref(),
+                    false,
+                    &npz,
+                    seed,
+                    replay,
+                )?;
                 let latency = LatencyConfig {
                     rtt_mean_ms: rtt_ms,
                     rtt_jitter_ms: if rtt_ms > 0.0 { 25.0 } else { 0.0 },

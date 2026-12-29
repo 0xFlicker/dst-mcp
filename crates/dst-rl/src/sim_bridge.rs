@@ -15,6 +15,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use dst_anim::AnimCatalog;
 use dst_core::{klei_hash, Guid, Vec3};
 use dst_lua::{HostState, ScriptsArchive};
 use dst_sim::{PhysicsBackendKind, SimConfig, SimPopulationMode, SimRpc, Simulation, WorldInput};
@@ -698,8 +699,34 @@ pub fn extract_zero_cheat_view_with_memory(
             }
         }
 
+        // F-014: Preserve canonical client-observable tags including `noattack`, `invisible`,
+        // `hiding`, `shell`, `sleeping`, and variant flags, and enforce `!noattack && !invisible`
+        // when deriving `can_attack` (matching `combat_lua_runtime.lua:2191-2195`).
+        let has_noattack = has_tag_fast(&st, &rec.tags, "noattack");
+        let has_invisible = has_tag_fast(&st, &rec.tags, "invisible");
         let mut public_tags = Vec::new();
-        for t in ["hostile", "monster", "epic", "shadowcreature", "pillar", "workable"] {
+        for t in [
+            "hostile",
+            "monster",
+            "epic",
+            "shadowcreature",
+            "pillar",
+            "workable",
+            "noattack",
+            "invisible",
+            "hiding",
+            "shell",
+            "sleeping",
+            "scarytoprey",
+            "vampire_bunny",
+            "nightmare",
+            "werepig",
+            "beardlord",
+            "charged",
+            "electricdamageimmune",
+            "phase2",
+            "p2",
+        ] {
             if has_tag_fast(&st, &rec.tags, t) {
                 public_tags.push(t.to_owned());
             }
@@ -726,7 +753,10 @@ pub fn extract_zero_cheat_view_with_memory(
             is_sleeping,
             is_dead,
             can_see: visible,
-            can_attack: !is_dead && (has_combat || is_hostile || is_known_mob_prefab(&prefab)),
+            can_attack: !is_dead
+                && !has_noattack
+                && !has_invisible
+                && (has_combat || is_hostile || is_known_mob_prefab(&prefab)),
         };
 
         if is_pillar_prefab(&prefab) {
@@ -1256,6 +1286,7 @@ pub fn run_mapunet_sim_trial(
     let mut last_backend = String::new();
     let mut last_shard = String::new();
     let mut last_top_frontier: Option<[f32; 2]> = None;
+    let mut walking_to_frontier = false;
     let mut oracle_queries = 0u32;
     let mut ticks_run = 1u64;
     let mut due_buf = Vec::new();
@@ -1307,6 +1338,7 @@ pub fn run_mapunet_sim_trial(
                         dz: dz / dist,
                     },
                 );
+                walking_to_frontier = true;
             } else {
                 visited_branches.push(VisitedBranch {
                     branch_id: None,
@@ -1316,8 +1348,14 @@ pub fn run_mapunet_sim_trial(
                     radius: Some(12.0),
                 });
                 last_top_frontier = None;
+                walking_to_frontier = false;
                 rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
             }
+        } else if walking_to_frontier {
+            // F-069: An empty replan cleared the active destination; stop locomotion immediately
+            // so Wilson does not keep walking indefinitely toward a discarded waypoint.
+            walking_to_frontier = false;
+            rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
         }
 
         for _ in 0..ticks_per_step {
@@ -1402,29 +1440,114 @@ fn populate_default_gameplay_anims(
     let cat = Arc::get_mut(&mut host_state.anim_catalog)
         .ok_or_else(|| RlError::Sim("unique AnimCatalog expected".to_owned()))?;
     type ClipDef = (&'static str, u8, f32, u32);
+    // Clean-room build-768999 clip durations covering SGwilson, SGwilsonghost, SGspider,
+    // SGminotaur, and ground items/FX for offline mode without Steam `data/anim/` (#104).
     let banks: &[(&str, &[ClipDef])] = &[
         (
             "wilson",
             &[
                 ("idle_loop", 0xff, 30.0, 66),
+                ("idle_wilson", 0xff, 30.0, 66),
+                ("hungry", 0xff, 30.0, 42),
+                ("idle_sanity_pre", 0xff, 30.0, 16),
+                ("idle_sanity_loop", 0xff, 30.0, 77),
+                ("idle_sanity_pst", 0xff, 30.0, 14),
+                ("idle_inaction", 0xff, 30.0, 77),
+                ("idle_inaction_sanity", 0xff, 30.0, 77),
+                ("idle_inaction_lunacy", 0xff, 30.0, 77),
+                ("idle_shiver_pre", 0xff, 30.0, 10),
+                ("idle_shiver_loop", 0xff, 30.0, 40),
+                ("idle_shiver_pst", 0xff, 30.0, 10),
+                ("idle_hot_pre", 0xff, 30.0, 10),
+                ("idle_hot_loop", 0xff, 30.0, 40),
+                ("idle_hot_pst", 0xff, 30.0, 10),
+                ("idle_groggy01_pre", 0xff, 30.0, 10),
+                ("idle_groggy01_loop", 0xff, 30.0, 40),
+                ("idle_groggy01_pst", 0xff, 30.0, 10),
+                ("yawn", 0xff, 30.0, 30),
+                ("spooked", 0xff, 30.0, 20),
+                ("shudder", 0xff, 30.0, 20),
                 ("run_pre", 0xff, 30.0, 4),
                 ("run_loop", 0xff, 30.0, 16),
                 ("run_pst", 0xff, 30.0, 8),
+                ("walk_pre", 0xff, 30.0, 4),
+                ("walk_loop", 0xff, 30.0, 16),
+                ("walk_pst", 0xff, 30.0, 8),
                 ("atk_pre", 0xff, 30.0, 6),
                 ("atk", 0xff, 30.0, 19),
+                ("atk_recoil", 0xff, 30.0, 12),
                 ("punch", 0xff, 30.0, 31),
+                ("punch_a", 0xff, 30.0, 18),
+                ("punch_b", 0xff, 30.0, 18),
+                ("punch_c", 0xff, 30.0, 18),
+                ("toolpunch", 0xff, 30.0, 18),
                 ("chop_pre", 0xff, 30.0, 14),
                 ("chop_loop", 0xff, 30.0, 26),
+                ("pickaxe_pre", 0xff, 30.0, 14),
+                ("pickaxe_loop", 0xff, 30.0, 20),
+                ("pickaxe_pst", 0xff, 30.0, 10),
+                ("pickaxe_recoil", 0xff, 30.0, 12),
+                ("shovel_pre", 0xff, 30.0, 12),
+                ("shovel_loop", 0xff, 30.0, 20),
+                ("shovel_pst", 0xff, 30.0, 10),
+                ("whip_pre", 0xff, 30.0, 6),
+                ("whip", 0xff, 30.0, 20),
                 ("quick_eat_pre", 0xff, 30.0, 12),
                 ("quick_eat", 0xff, 30.0, 12),
                 ("eat_pre", 0xff, 30.0, 8),
                 ("eat", 0xff, 30.0, 98),
                 ("item_hat", 0xff, 30.0, 16),
+                ("item_in", 0xff, 30.0, 16),
                 ("item_out", 0xff, 30.0, 16),
                 ("pickup", 0xff, 30.0, 5),
                 ("pickup_pst", 0xff, 30.0, 10),
+                ("give", 0xff, 30.0, 10),
+                ("give_pst", 0xff, 30.0, 10),
+                ("give_equipped", 0xff, 30.0, 10),
+                ("give_equipped_pst", 0xff, 30.0, 10),
+                ("doshortaction", 0xff, 30.0, 12),
+                ("dolongaction", 0xff, 30.0, 24),
+                ("action_uniqueitem_pre", 0xff, 30.0, 8),
+                ("useitem_pre", 0xff, 30.0, 8),
+                ("useitem_pst", 0xff, 30.0, 10),
+                ("useitem_dir_pre", 0xff, 30.0, 8),
+                ("useitem_dir_pst", 0xff, 30.0, 10),
+                ("build_pre", 0xff, 30.0, 10),
+                ("build_loop", 0xff, 30.0, 24),
+                ("build_pst", 0xff, 30.0, 12),
+                ("dial_loop", 0xff, 30.0, 52),
+                ("flute", 0xff, 30.0, 36),
+                ("throw_pre", 0xff, 30.0, 8),
+                ("throw", 0xff, 30.0, 16),
+                ("deploytoss_pre", 0xff, 30.0, 8),
+                ("deploytoss", 0xff, 30.0, 16),
+                ("light_fire", 0xff, 30.0, 16),
+                ("light_fire_pst", 0xff, 30.0, 12),
+                ("research", 0xff, 30.0, 24),
                 ("hit", 0xff, 30.0, 21),
+                ("hit_darkness", 0xff, 30.0, 21),
+                ("hit_goo", 0xff, 30.0, 20),
+                ("frozen", 0xff, 30.0, 20),
+                ("frozen_loop_pst", 0xff, 30.0, 12),
+                ("shock", 0xff, 30.0, 16),
+                ("shock_pst", 0xff, 30.0, 12),
                 ("death", 0xff, 30.0, 55),
+                ("death2", 0xff, 30.0, 55),
+                ("death2_idle", 0xff, 30.0, 20),
+                ("corpse", 0xff, 30.0, 20),
+                ("corpse_hit", 0xff, 30.0, 12),
+                ("corpse_revive", 0xff, 30.0, 24),
+                ("wakeup", 0xff, 30.0, 24),
+                ("rebirth", 0xff, 30.0, 30),
+            ],
+        ),
+        (
+            "ghost",
+            &[
+                ("appear", 0xff, 30.0, 22),
+                ("idle", 0xff, 30.0, 40),
+                ("hit", 0xff, 30.0, 14),
+                ("dissipate", 0xff, 30.0, 20),
             ],
         ),
         (
@@ -1444,11 +1567,17 @@ fn populate_default_gameplay_anims(
                 ("cower_pre", 0xff, 30.0, 8),
                 ("cower_loop", 0xff, 30.0, 20),
                 ("cower_pst", 0xff, 30.0, 8),
+                ("hide", 0xff, 30.0, 12),
+                ("hide_loop", 0xff, 30.0, 20),
+                ("unhide", 0xff, 30.0, 12),
+                ("hit_shield", 0xff, 30.0, 10),
+                ("heal", 0xff, 30.0, 20),
                 ("sleep_pre", 0xff, 30.0, 12),
                 ("sleep_loop", 0xff, 30.0, 24),
                 ("sleep_pst", 0xff, 30.0, 12),
                 ("eat", 0xff, 30.0, 12),
                 ("eat_pre", 0xff, 30.0, 8),
+                ("eat_loop", 0xff, 30.0, 18),
                 ("eat_pst", 0xff, 30.0, 8),
             ],
         ),
@@ -1459,6 +1588,9 @@ fn populate_default_gameplay_anims(
                 ("walk_pre", 0xff, 30.0, 4),
                 ("walk_loop", 0xff, 30.0, 20),
                 ("walk_pst", 0xff, 30.0, 9),
+                ("run_pre", 0xff, 30.0, 4),
+                ("run_loop", 0xff, 30.0, 16),
+                ("run_pst", 0xff, 30.0, 8),
                 ("atk_pre", 0xff, 30.0, 7),
                 ("paw_loop", 0xff, 30.0, 19),
                 ("atk", 0xff, 30.0, 7),
@@ -1474,11 +1606,30 @@ fn populate_default_gameplay_anims(
                 ("stun_loop", 0xff, 30.0, 28),
                 ("stun_hit", 0xff, 30.0, 11),
                 ("stun_pst", 0xff, 30.0, 74),
+                ("sleep_pre", 0xff, 30.0, 12),
+                ("sleep_loop", 0xff, 30.0, 24),
+                ("sleep_pst", 0xff, 30.0, 12),
                 ("death", 0xff, 30.0, 18),
             ],
         ),
         (
             "pillar_ruins",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_cave",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_cave_rock",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_algae",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_stalactite",
             &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
         ),
         (
@@ -1497,24 +1648,61 @@ fn populate_default_gameplay_anims(
                 ("idle_old", 0xff, 30.0, 10),
             ],
         ),
+        (
+            "evergreen_new",
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 10),
+            ],
+        ),
+        (
+            "evergreen_new_2",
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 10),
+            ],
+        ),
         ("lantern", &[("idle_off", 0xff, 30.0, 2), ("idle_on", 0xff, 30.0, 10)]),
         ("axe", &[("idle", 0xff, 30.0, 2)]),
+        ("spear", &[("idle", 0xff, 30.0, 2)]),
         ("ham_bat", &[("idle", 0xff, 30.0, 2)]),
         ("armor_wood", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
         ("footballhat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
         ("torch", &[("idle", 0xff, 30.0, 2)]),
         ("log", &[("idle", 0xff, 30.0, 4)]),
+        ("carrot", &[("idle", 0xff, 30.0, 4)]),
+        ("monstermeat", &[("idle", 0xff, 30.0, 4)]),
         ("monster_meat", &[("idle", 0xff, 30.0, 4)]),
+        ("meat_monster", &[("idle", 0xff, 30.0, 4)]),
         ("silk", &[("idle", 0xff, 30.0, 4)]),
         ("spider_gland", &[("idle", 0xff, 30.0, 4)]),
+        ("pinecone", &[("idle", 0xff, 30.0, 4)]),
+        ("twigs", &[("idle", 0xff, 30.0, 4)]),
+        ("cutgrass", &[("idle", 0xff, 30.0, 4)]),
+        ("goldnugget", &[("idle", 0xff, 30.0, 4), ("sparkle", 0xff, 30.0, 12)]),
         ("groundpound_fx", &[("idle", 0xff, 30.0, 16)]),
+        ("bearger_ring_fx", &[("idle", 0xff, 30.0, 16)]),
+        ("bearger_ground_fx", &[("idle", 0xff, 30.0, 12)]),
+        ("rook_rhino_blood_big_fx", &[("blood_drop", 0xff, 30.0, 12)]),
+        ("pine_needles", &[("chop", 0xff, 30.0, 12)]),
+        ("small_puff", &[("puff", 0xff, 30.0, 12)]),
         ("minotaur_horn", &[("idle", 0xff, 30.0, 4)]),
         ("chest", &[("closed", 0xff, 30.0, 4), ("open", 0xff, 30.0, 4)]),
         ("grass", &[("idle", 0xff, 30.0, 30), ("picked", 0xff, 30.0, 4)]),
         ("sapling", &[("sway", 0xff, 30.0, 30), ("empty", 0xff, 30.0, 4)]),
-        ("flint", &[("idle", 0xff, 30.0, 4)]),
-        ("rocks", &[("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4)]),
-        ("rock", &[("full", 0xff, 30.0, 4), ("med", 0xff, 30.0, 4), ("low", 0xff, 30.0, 4)]),
+        ("flint", &[("idle", 0xff, 30.0, 4), ("sparkle", 0xff, 30.0, 12)]),
+        ("rocks", &[("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4), ("idle", 0xff, 30.0, 4)]),
+        ("rock", &[("full", 0xff, 30.0, 4), ("med", 0xff, 30.0, 4), ("low", 0xff, 30.0, 4), ("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4), ("idle", 0xff, 30.0, 4)]),
         ("pig_house", &[("idle", 0xff, 30.0, 4), ("lit", 0xff, 30.0, 4)]),
         ("pig_king", &[("idle", 0xff, 30.0, 40), ("sleep_loop", 0xff, 30.0, 40)]),
     ];
@@ -1526,6 +1714,75 @@ fn populate_default_gameplay_anims(
     Ok(())
 }
 
+fn load_real_anim_catalog_from_dir(dir: &Path, label: &str) -> Result<Arc<AnimCatalog>, RlError> {
+    if !dir.is_dir() {
+        return Err(RlError::Sim(format!(
+            "{label} ({}) does not exist or is not a directory",
+            dir.display()
+        )));
+    }
+    let cat = AnimCatalog::load_from_dst_data_dir(dir, false).map_err(|e| {
+        RlError::Sim(format!(
+            "failed loading real DST anim catalog from {label} ({}): {e}",
+            dir.display()
+        ))
+    })?;
+    if cat.stats().total_clips == 0 {
+        return Err(RlError::Sim(format!(
+            "no DST animation clips found under {label} ({}) — expected <data_dir>/anim/*.zip or databundles/anim_dynamic.zip",
+            dir.display()
+        )));
+    }
+    Ok(Arc::new(cat))
+}
+
+/// Resolves an [`AnimCatalog`] for `dst-rl` simulation trials (`#104`, `F-053`).
+///
+/// Priority:
+/// 1. Explicit `data_dir` (`--data-dir`) — loads real Steam `data/anim/` and fails loudly on error
+///    or if zero animation clips are found.
+/// 2. `DST_DATA_DIR` environment variable — loads real Steam `data/anim/` and fails loudly on error
+///    or if zero animation clips are found.
+/// 3. If `require_real_anims` is `true` (e.g., `DST_REQUIRE_LIVE_TESTS=1`), tries the standard
+///    macOS Steam install directory under `HOME`, and returns `Err` instead of falling back to
+///    synthetic fixtures if no readable `data/anim/` directory is available.
+/// 4. Offline clean-room fixture catalog covering `SGwilson`, `SGwilsonghost`, `SGspider`,
+///    `SGminotaur`, and common items/FX.
+pub fn load_rl_anim_catalog(
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    seed: u64,
+    shard: ShardKind,
+) -> Result<Arc<AnimCatalog>, RlError> {
+    if let Some(dir) = data_dir {
+        return load_real_anim_catalog_from_dir(dir, "--data-dir");
+    }
+    if let Some(env_dir) = std::env::var_os("DST_DATA_DIR").filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(env_dir);
+        return load_real_anim_catalog_from_dir(&pb, "DST_DATA_DIR");
+    }
+    if require_real_anims {
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            let mac_data = PathBuf::from(home).join(
+                "Library/Application Support/Steam/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data",
+            );
+            if mac_data.join("anim").is_dir() {
+                return load_real_anim_catalog_from_dir(
+                    &mac_data,
+                    "DST_REQUIRE_LIVE_TESTS Steam data dir",
+                );
+            }
+        }
+        return Err(RlError::Sim(
+            "DST_REQUIRE_LIVE_TESTS=1 requires a readable DST data/anim directory (set DST_DATA_DIR); refusing synthetic anim fallback"
+                .to_owned(),
+        ));
+    }
+    let mut anim_holder = HostState::new(seed, shard);
+    populate_default_gameplay_anims(&mut anim_holder)?;
+    Ok(anim_holder.anim_catalog)
+}
+
 /// Boots a real Overworld combat `dst_sim::Simulation` (`wilson` with `axe` + `armorwood` +
 /// `footballhat` vs aggroed `spider`) from unmodified `scripts.zip`.
 pub fn spawn_combat_sim_world(
@@ -1533,11 +1790,22 @@ pub fn spawn_combat_sim_world(
     seed: u64,
     replay_path: Option<PathBuf>,
 ) -> Result<(Simulation, Guid), RlError> {
+    spawn_combat_sim_world_with_options(scripts_zip, None, false, seed, replay_path)
+}
+
+/// Same as [`spawn_combat_sim_world`], accepting an optional real DST `data/` directory and
+/// strict `require_real_anims` flag (`#104`, `F-053`).
+pub fn spawn_combat_sim_world_with_options(
+    scripts_zip: &Path,
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<(Simulation, Guid), RlError> {
     let scripts = Arc::new(
         ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
     );
-    let mut anim_holder = HostState::new(seed, ShardKind::Surface);
-    populate_default_gameplay_anims(&mut anim_holder)?;
+    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, ShardKind::Surface)?;
 
     let cfg = SimConfig {
         world: WorldInput::EmptyFlat {
@@ -1555,7 +1823,7 @@ pub fn spawn_combat_sim_world(
         ..SimConfig::default()
     };
 
-    let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
+    let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
     let (wilson_guid, spider_guid): (u32, u32) = sim
         .host()
         .lua()
@@ -1612,11 +1880,22 @@ pub fn spawn_ag_sim_world(
     seed: u64,
     replay_path: Option<PathBuf>,
 ) -> Result<(Simulation, Guid), RlError> {
+    spawn_ag_sim_world_with_options(scripts_zip, None, false, seed, replay_path)
+}
+
+/// Same as [`spawn_ag_sim_world`], accepting an optional real DST `data/` directory and strict
+/// `require_real_anims` flag (`#104`, `F-053`).
+pub fn spawn_ag_sim_world_with_options(
+    scripts_zip: &Path,
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<(Simulation, Guid), RlError> {
     let scripts = Arc::new(
         ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
     );
-    let mut anim_holder = HostState::new(seed, ShardKind::Caves);
-    populate_default_gameplay_anims(&mut anim_holder)?;
+    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, ShardKind::Caves)?;
 
     let cfg = SimConfig {
         world: WorldInput::EmptyFlat {
@@ -1634,7 +1913,7 @@ pub fn spawn_ag_sim_world(
         ..SimConfig::default()
     };
 
-    let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
+    let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
     let (wilson_guid, ag_guid, pillar_guids): (u32, u32, Vec<u32>) = sim
         .host()
         .lua()
@@ -1710,11 +1989,23 @@ pub fn spawn_mapunet_sim_world(
     seed: u64,
     replay_path: Option<PathBuf>,
 ) -> Result<(Simulation, Guid), RlError> {
+    spawn_mapunet_sim_world_with_options(scripts_zip, None, false, npz_path, seed, replay_path)
+}
+
+/// Same as [`spawn_mapunet_sim_world`], accepting an optional real DST `data/` directory and
+/// strict `require_real_anims` flag (`#104`, `F-053`).
+pub fn spawn_mapunet_sim_world_with_options(
+    scripts_zip: &Path,
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    npz_path: &Path,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<(Simulation, Guid), RlError> {
     let scripts = Arc::new(
         ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
     );
-    let mut anim_holder = HostState::new(seed, ShardKind::Surface);
-    populate_default_gameplay_anims(&mut anim_holder)?;
+    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, ShardKind::Surface)?;
 
     let cfg = SimConfig {
         world: WorldInput::Source(WorldSource::MapDatasetNpz {
@@ -1731,7 +2022,7 @@ pub fn spawn_mapunet_sim_world(
         ..SimConfig::default()
     };
 
-    let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
+    let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
     let spawn = sim.world_summary().spawn_pos;
     let is_caves = matches!(sim.world_summary().shard, ShardKind::Caves);
     let wilson_guid: u32 = sim

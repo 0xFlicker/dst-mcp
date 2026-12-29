@@ -10,6 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 clap.workspace = true
+dst-anim.workspace = true
 dst-core.workspace = true
 dst-lua.workspace = true
 dst-replay.workspace = true

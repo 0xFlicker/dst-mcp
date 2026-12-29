@@ -506,7 +506,11 @@ impl ZeroCheatView {
                 return false;
             }
             m.can_see = Self::can_see_point(lights, ppos, tpos) || m.light_radius > 0.5;
-            m.can_attack = m.can_see && !m.is_dead;
+            let restricted = m
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("noattack") || t.eq_ignore_ascii_case("invisible"));
+            m.can_attack = m.can_see && !m.is_dead && !restricted;
             m.can_see
         };
         self.mobs.retain_mut(filter_ent);
@@ -551,6 +555,73 @@ impl ZeroCheatView {
             .collect()
     }
 
+    /// Canonical entity attackability check enforcing `noattack` and `invisible` tag exclusions
+    /// matching sibling `combat_lua_runtime.lua:2191-2195` (`F-014`).
+    pub fn is_entity_attackable(ent: &ClientEntitySnap) -> bool {
+        entity_can_attack_canonical(ent)
+    }
+
+    /// Shared carried & ground lantern refuel eligibility helper (`F-013`), used identically by
+    /// `CombatV2ObsTracker`, `AgV2ObsTracker`, `try_translate_combat_action`, and
+    /// `try_translate_ag_action` so legality masks and RPC dispatch NEVER disagree.
+    ///
+    /// Returns:
+    /// - `Some(None)` if a carried (equipped or stowed) lantern needs fuel (`< 0.995`),
+    /// - `Some(Some(guid))` if an eligible landed, visible, lit ground lantern within
+    ///   `max_ground_dist` needs fuel (`radius > min_ground_radius` and `0.015 <= gl_pct < 0.995`),
+    ///   checking either the primary (nearest landed visible) lantern (`primary_only = true`, AG)
+    ///   or any eligible landed visible lantern (`primary_only = false`, Combat),
+    /// - `None` if no eligible lantern needs fuel.
+    pub fn resolve_refuelable_lantern(
+        &self,
+        max_ground_dist: f32,
+        min_ground_radius: f32,
+        primary_only: bool,
+    ) -> Option<Option<Guid>> {
+        let p = &self.player;
+        let hands = p.hands.as_deref().unwrap_or("");
+        let has_carried = p.inv.has_lantern_carried || hands == "lantern";
+        let carried_pct = if hands == "lantern" && p.inv.lantern_pct <= 0.0 {
+            p.hands_pct.clamp(0.0, 1.0)
+        } else {
+            p.inv.lantern_pct.clamp(0.0, 1.0)
+        };
+        if has_carried && carried_pct < 0.995 {
+            return Some(None);
+        }
+
+        let mut landed_lanterns: Vec<(&ClientHazardSnap, f32)> = self
+            .hazards
+            .iter()
+            .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
+            .map(|h| (h, (h.x - p.x).hypot(h.z - p.z)))
+            .collect();
+        landed_lanterns.sort_by(|(a, da), (b, db)| {
+            let rda = (da * 1e6).round() as i64;
+            let rdb = (db * 1e6).round() as i64;
+            rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
+        });
+
+        let needs_fuel = |h: &ClientHazardSnap, d: f32| -> bool {
+            if d > max_ground_dist || h.radius <= min_ground_radius {
+                return false;
+            }
+            let gl_pct = ((h.radius - 3.0) / 2.0).clamp(0.0, 1.0);
+            (0.015..0.995).contains(&gl_pct)
+        };
+
+        if primary_only {
+            landed_lanterns
+                .first()
+                .and_then(|&(h, d)| needs_fuel(h, d).then_some(Some(h.guid)))
+        } else {
+            landed_lanterns
+                .into_iter()
+                .find(|&(h, d)| needs_fuel(h, d))
+                .map(|(h, _)| Some(h.guid))
+        }
+    }
+
     /// Canonical `combat_v2` attack eligibility predicate shared by the encoder verb mask and
     /// `try_translate_combat_action` (`F-011`, `F-014`).
     pub fn is_combat_v2_attack_eligible(&self, target_guid: Guid) -> bool {
@@ -565,7 +636,7 @@ impl ZeroCheatView {
         self.sorted_combat_v2_mobs()
             .into_iter()
             .any(|(m, _)| {
-                if m.guid != target_guid || !m.can_see || !m.can_attack || m.is_dead {
+                if m.guid != target_guid || !entity_can_attack_canonical(m) {
                     return false;
                 }
                 let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
@@ -755,7 +826,7 @@ impl ZeroCheatView {
                     "sleeping": m.is_sleeping,
                     "dead": m.is_dead,
                     "can_see": m.can_see,
-                    "can_attack": m.can_attack,
+                    "can_attack": entity_can_attack_canonical(m),
                 })
             })
             .collect();
@@ -944,25 +1015,36 @@ impl ZeroCheatView {
             })
             .collect();
 
-        let shadows: Vec<Value> = self
+        // F-012 & F-014: Serialize visible non-dead shadows AND visible non-dead `spider_dropper`
+        // mobs (deduplicated by GUID) so the Lua AG projection matches the native encoder 1:1.
+        let mut seen_shadow_guids: HashSet<Guid> = HashSet::new();
+        let mut shadows: Vec<Value> = Vec::new();
+        let shadow_iter = self
             .shadows
             .iter()
-            .filter(|s| s.can_see)
-            .map(|s| {
-                json!({
-                    "id": s.guid.0.to_string(),
-                    "prefab": s.prefab,
-                    "x": s.x,
-                    "z": s.z,
-                    "rot": s.rot_rad.to_degrees(),
-                    "anim": s.anim,
-                    "frame": s.anim_frame,
-                    "atk": s.is_attacking,
-                    "can_see": s.can_see,
-                    "can_hit": s.can_attack,
-                })
-            })
-            .collect();
+            .filter(|s| s.can_see && !s.is_dead)
+            .chain(
+                self.mobs
+                    .iter()
+                    .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper"),
+            );
+        for s in shadow_iter {
+            if !seen_shadow_guids.insert(s.guid) {
+                continue;
+            }
+            shadows.push(json!({
+                "id": s.guid.0.to_string(),
+                "prefab": s.prefab,
+                "x": s.x,
+                "z": s.z,
+                "rot": s.rot_rad.to_degrees(),
+                "anim": s.anim,
+                "frame": s.anim_frame,
+                "atk": s.is_attacking,
+                "can_see": s.can_see,
+                "can_hit": entity_can_attack_canonical(s),
+            }));
+        }
 
         let tentacles: Vec<Value> = self
             .tentacles
@@ -981,11 +1063,13 @@ impl ZeroCheatView {
             })
             .collect();
 
+        // F-013: Only landed ground lanterns are ground light fixtures in `ag_lua_runtime.lua`.
         let lights: Vec<Value> = self
             .hazards
             .iter()
             .filter(|h| {
                 h.can_see
+                    && (h.prefab != "lantern" || h.is_active_or_landed)
                     && (h.is_light_source
                         || h.prefab == "lantern"
                         || h.prefab == "torch"
@@ -1549,7 +1633,8 @@ impl CombatV2ObsTracker {
                 continue;
             }
             seen_mob_guids.insert(m.guid);
-            let u_anim = combat_unified_anim(&m.anim, &m.tags);
+            let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
+            let u_anim = combat_unified_anim(&m.anim, sp_id, m.is_sleeping, &m.tags);
             match self.mob_anim_state.get(&m.guid) {
                 Some(&(prev_u, _)) if prev_u == u_anim => {}
                 _ => {
@@ -1608,7 +1693,7 @@ impl CombatV2ObsTracker {
             let b = 85 + slot * 33;
             let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
             top_mob_meta.push((m, sp_id));
-            let u_anim = combat_unified_anim(&m.anim, &m.tags);
+            let u_anim = combat_unified_anim(&m.anim, sp_id, m.is_sleeping, &m.tags);
             let m_rot = -m.rot_rad;
             let (fcos, fsin) = (m_rot.cos(), m_rot.sin());
             let fdot = if dist > 1e-4 {
@@ -1628,13 +1713,16 @@ impl CombatV2ObsTracker {
                 .copied()
                 .unwrap_or(12.0);
             let has_tag = |tag: &str| m.tags.iter().any(|x| x.eq_ignore_ascii_case(tag));
+            let is_sleeping = m.is_sleeping || has_tag("sleeping");
+            let is_burning = m.is_burning || has_tag("fire");
+            let can_attack_mob = entity_can_attack_canonical(m);
             let is_variant = ((sp_id == 21 || sp_id == 22) && has_tag("shell"))
                 || (sp_id == 14 && has_tag("scarytoprey"))
                 || (sp_id == 6 && (has_tag("scarytoprey") || m.is_hostile))
                 || matches!(sp_id, 8 | 20 | 27 | 29 | 31 | 41)
                 || m.prefab == "mermguard";
 
-            if !m.is_sleeping && dist <= 15.0 && !is_panflute_immune(sp_id) {
+            if !is_sleeping && dist <= 15.0 && is_panflute_susceptible(sp_id, &m.tags) {
                 any_panflute_target = true;
             }
 
@@ -1661,7 +1749,7 @@ impl CombatV2ObsTracker {
                     });
                 }
             }
-            if (sp_id == 21 || sp_id == 22) && m.is_burning && dist <= 32.0 {
+            if (sp_id == 21 || sp_id == 22) && is_burning && dist <= 32.0 {
                 derived_hazards.push(CombatHazardEntry {
                     id: format!("burn_shell_{}", m.guid.0),
                     kid: 6,
@@ -1693,17 +1781,17 @@ impl CombatV2ObsTracker {
             out_obs[b + 11] = 0.0; // is_goal_target
             out_obs[b + 12] = f32::from(m.is_targeting_player);
             out_obs[b + 13] = f32::from(m.is_hostile);
-            out_obs[b + 14] = f32::from(m.can_attack);
+            out_obs[b + 14] = f32::from(can_attack_mob);
             out_obs[b + 15] = 1.0; // can_see (pre-filtered!)
             out_obs[b + 16 + (u_anim.min(9) as usize)] = 1.0;
             out_obs[b + 26] = (state_elapsed / 4.0).clamp(0.0, 2.0);
             out_obs[b + 27] = f32::from(m.is_attacking);
-            out_obs[b + 28] = f32::from(m.is_burning);
-            out_obs[b + 29] = f32::from(m.is_sleeping);
+            out_obs[b + 28] = f32::from(is_burning);
+            out_obs[b + 29] = f32::from(is_sleeping);
             out_obs[b + 30] = f32::from(is_variant);
             out_obs[b + 31] = f32::from(in_melee);
             out_obs[b + 32] = (secs_since_last_atk / 6.0).clamp(0.0, 2.0);
-            if !p_busy && m.can_attack && sp_id != 24 {
+            if !p_busy && can_attack_mob && sp_id != 24 {
                 out_verb_mask[COMBAT_V2_ATTACK_SLOT_OFFSET + slot] = 1;
             }
         }
@@ -1749,7 +1837,6 @@ impl CombatV2ObsTracker {
         let mut fire_positions: Vec<(f32, f32)> = Vec::new();
         let mut has_ground_lantern_any = false;
         let mut near_vis_lantern = false;
-        let mut near_lit_gl_needs_fuel = false;
         let mut near_vis_torch = false;
 
         for h in &haz_recs {
@@ -1761,10 +1848,6 @@ impl CombatV2ObsTracker {
                 has_ground_lantern_any = true;
                 if h.dist <= 3.5 {
                     near_vis_lantern = true;
-                    let gl_pct = ((h.radius - 3.0) / 2.0).clamp(0.0, 1.0);
-                    if h.is_light_source && (0.015..0.995).contains(&gl_pct) {
-                        near_lit_gl_needs_fuel = true;
-                    }
                 }
             } else if h.kid == 11 && h.is_active_or_landed && h.dist <= 3.5 {
                 near_vis_torch = true;
@@ -1959,8 +2042,10 @@ impl CombatV2ObsTracker {
         if can_item && near_vis_torch {
             out_verb_mask[combat_verb::PICKUP_TORCH as usize] = 1;
         }
-        let carried_needs_fuel = has_lantern && lantern_pct < 0.995;
-        if can_item && p.inv.bulb_cnt > 0 && (carried_needs_fuel || near_lit_gl_needs_fuel) {
+        if can_item
+            && p.inv.bulb_cnt > 0
+            && view.resolve_refuelable_lantern(3.5, 0.2, false).is_some()
+        {
             out_verb_mask[combat_verb::REFUEL_LANTERN as usize] = 1;
         }
         if can_item && p.inv.glow_cnt > 0 {
@@ -2005,6 +2090,11 @@ impl CombatV2ObsTracker {
 /// - Full 21-weapon melee and 12-head + 12-body armor equipment accounting (`obs[14, 16, 17]`).
 #[derive(Clone, Debug, Default)]
 pub struct AgV2ObsTracker {
+    prev_t: Option<f32>,
+    prev_px: Option<f32>,
+    prev_pz: Option<f32>,
+    prev_ag_x: Option<f32>,
+    prev_ag_z: Option<f32>,
     prev_ag_anim: String,
     ag_anim_start_t: Option<f32>,
     leap_locked: bool,
@@ -2023,7 +2113,7 @@ impl AgV2ObsTracker {
     }
 
     /// Encodes one strictly client-observable frame into canonical `ag_v2` buffers and advances
-    /// Guardian/shadow per-episode timers (`F-006`, `F-012`).
+    /// Guardian/shadow per-episode timers and finite-difference velocities (`F-006`, `F-012`).
     pub fn encode_frame(
         &mut self,
         view: &ZeroCheatView,
@@ -2040,12 +2130,31 @@ impl AgV2ObsTracker {
         if self.ag_anim_start_t.is_none() {
             self.ag_anim_start_t = Some(t);
         }
+        let dt = self.prev_t.map_or(0.05, |pt| (t - pt).max(0.0));
+
+        // F-012: Compute player and Guardian velocities strictly via finite difference from
+        // consecutive delivered positions (matching `ag_lua_runtime.lua:1350-1367,1535-1536,1607-1608`).
+        let (pvx, pvz) = match (self.prev_px, self.prev_pz) {
+            (Some(ppx), Some(ppz)) if dt > 1e-3 => (
+                ((p.x - ppx) / dt).clamp(-6.0, 6.0),
+                ((p.z - ppz) / dt).clamp(-6.0, 6.0),
+            ),
+            _ => (0.0, 0.0),
+        };
 
         // Update Guardian animation elapsed & Phase-2 1.00s leap-lock state even if player dies.
         let visible_ag = view
             .mobs
             .iter()
             .find(|m| m.prefab == "minotaur" && m.can_see);
+        let (ag_vx, ag_vz) = match (visible_ag, self.prev_ag_x, self.prev_ag_z) {
+            (Some(ag), Some(pax), Some(paz)) if dt > 1e-3 => (
+                ((ag.x - pax) / dt).clamp(-18.0, 18.0),
+                ((ag.z - paz) / dt).clamp(-18.0, 18.0),
+            ),
+            _ => (0.0, 0.0),
+        };
+
         let ag_anim = visible_ag.map(|m| m.anim.as_str()).unwrap_or("");
         let prev_aa = self.prev_ag_anim.as_str();
         let same_unified = ((ag_anim == "stun_loop" || ag_anim == "stun_hit")
@@ -2076,6 +2185,13 @@ impl AgV2ObsTracker {
         }
 
         if !p.alive || p.is_ghost {
+            self.prev_px = Some(p.x);
+            self.prev_pz = Some(p.z);
+            self.prev_t = Some(t);
+            if let Some(ag) = visible_ag {
+                self.prev_ag_x = Some(ag.x);
+                self.prev_ag_z = Some(ag.z);
+            }
             return;
         }
         out_move_mask.fill(1);
@@ -2092,8 +2208,8 @@ impl AgV2ObsTracker {
         out_obs[0] = p.hp / 150.0;
         out_obs[1] = p.hunger / 150.0;
         out_obs[2] = p.sanity / 200.0;
-        out_obs[3] = (p.vx / 6.0).clamp(-1.0, 1.0);
-        out_obs[4] = (p.vz / 6.0).clamp(-1.0, 1.0);
+        out_obs[3] = pvx / 6.0;
+        out_obs[4] = pvz / 6.0;
         out_obs[5] = f32::from(p.moving);
         out_obs[6] = f32::from(p_busy);
         out_obs[7] = f32::from(p.attacking);
@@ -2141,8 +2257,8 @@ impl AgV2ObsTracker {
                 out_obs[39] = gd / 25.0;
                 out_obs[40] = ag_rot.cos();
                 out_obs[41] = ag_rot.sin();
-                out_obs[42] = (ag.vx / 18.0).clamp(-1.0, 1.0);
-                out_obs[43] = (ag.vz / 18.0).clamp(-1.0, 1.0);
+                out_obs[42] = ag_vx / 18.0;
+                out_obs[43] = ag_vz / 18.0;
                 out_obs[44] = f32::from(is_p2);
                 out_obs[45 + oh] = 1.0;
                 out_obs[56] = (ag_el / 10.0).min(2.0);
@@ -2150,7 +2266,7 @@ impl AgV2ObsTracker {
                     out_obs[57] = (self.leap_tx - p.x) / 25.0;
                     out_obs[58] = (self.leap_tz - p.z) / 25.0;
                 }
-                if can_attack && !ag.is_dead && ag.can_attack {
+                if can_attack && entity_can_attack_canonical(ag) {
                     out_verb_mask[1] = 1; // ATTACK_AG
                 }
             }
@@ -2224,7 +2340,7 @@ impl AgV2ObsTracker {
         let mut has_vis_beak = false;
         let mut has_vis_crawler = false;
         for &(s, _) in &sh_recs {
-            if s.can_attack {
+            if entity_can_attack_canonical(s) {
                 if s.prefab == "terrorbeak"
                     || s.prefab == "ruinsnightmare"
                     || s.prefab == "nightmarebeak"
@@ -2252,10 +2368,10 @@ impl AgV2ObsTracker {
             out_obs[base + 4] = f32::from(sh.prefab == "ruinsnightmare");
             out_obs[base + 5] = f32::from(sh.is_attacking);
             out_obs[base + 6] = (atk_el / 2.0).min(2.0);
-            out_obs[base + 7] = f32::from(sh.can_attack);
+            out_obs[base + 7] = f32::from(entity_can_attack_canonical(sh));
             out_obs[base + 8] = sd / 25.0;
         }
-        let has_vis_spider = spdr_recs.iter().any(|(s, _)| s.can_attack);
+        let has_vis_spider = spdr_recs.iter().any(|(s, _)| entity_can_attack_canonical(s));
         for (slot, &(sp, sd)) in spdr_recs.iter().take(3).enumerate() {
             let base = 172 + slot * 6;
             let s_rot = -sp.rot_rad;
@@ -2269,7 +2385,7 @@ impl AgV2ObsTracker {
             out_obs[base + 2] = (sp.z - p.z) / 25.0;
             out_obs[base + 3] = f32::from(sp.is_attacking);
             out_obs[base + 4] = fdot;
-            out_obs[base + 5] = f32::from(sp.can_attack);
+            out_obs[base + 5] = f32::from(entity_can_attack_canonical(sp));
         }
 
         // 5. Tentacles K=4 × 4 (`131..147`) — visible active only
@@ -2289,14 +2405,18 @@ impl AgV2ObsTracker {
             out_obs[base + 3] = f32::from(t_atk);
         }
 
-        // 6. Lights (`147..156`): nearest visible ground lantern (`147..150`) + 2 flower_cave* (`150..156`)
+        // 6. Lights (`147..156`): nearest landed visible ground lantern (`147..150`) + 2 flower_cave* (`150..156`)
         let mut lanterns: Vec<(&ClientHazardSnap, f32)> = view
             .hazards
             .iter()
-            .filter(|h| h.can_see && h.prefab == "lantern")
+            .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
             .map(|h| (h, (h.x - p.x).hypot(h.z - p.z)))
             .collect();
-        lanterns.sort_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)));
+        lanterns.sort_by(|(a, da), (b, db)| {
+            let rda = (da * 1e6).round() as i64;
+            let rdb = (db * 1e6).round() as i64;
+            rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
+        });
         if let Some(&(l, _)) = lanterns.first() {
             out_obs[147] = 1.0;
             out_obs[148] = (l.x - p.x) / 25.0;
@@ -2372,11 +2492,6 @@ impl AgV2ObsTracker {
         let can_item = !p_busy && !p.attacking;
         let has_carried_lantern = p.inv.has_lantern_carried || hands == "lantern";
         let near_gl = lanterns.iter().any(|(_, d)| *d <= 3.2);
-        let near_lit_gl_needs_fuel = lanterns.first().is_some_and(|(l, d)| {
-            let gl_pct = (l.radius - 3.0) / 2.0;
-            *d <= 3.2 && l.radius > 0.5 && (0.015..0.995).contains(&gl_pct)
-        });
-        let carried_needs_fuel = has_carried_lantern && p.inv.lantern_pct < 0.995;
         let rope_cnt: u32 = p
             .inv
             .items
@@ -2401,12 +2516,24 @@ impl AgV2ObsTracker {
         );
         out_verb_mask[12] =
             u8::from(can_item && (p.craft.torch || (p.inv.grass_cnt >= 2 && p.inv.twigs_cnt >= 2)));
-        out_verb_mask[13] =
-            u8::from(can_item && p.inv.bulb_cnt > 0 && (carried_needs_fuel || near_lit_gl_needs_fuel));
+        // F-013: Share exact carried/ground refuel predicate with `try_translate_ag_action`.
+        out_verb_mask[13] = u8::from(
+            can_item
+                && p.inv.bulb_cnt > 0
+                && view.resolve_refuelable_lantern(3.2, 0.5, true).is_some(),
+        );
         out_verb_mask[14] = u8::from(can_item && p.inv.torch_cnt > 0);
         out_verb_mask[15] = u8::from(can_item && has_near_torch);
         out_verb_mask[16] = u8::from(can_attack && has_vis_spider);
         out_verb_mask[17] = u8::from(can_item && can_open_chest);
+
+        self.prev_px = Some(p.x);
+        self.prev_pz = Some(p.z);
+        self.prev_t = Some(t);
+        if let Some(ag) = visible_ag {
+            self.prev_ag_x = Some(ag.x);
+            self.prev_ag_z = Some(ag.z);
+        }
     }
 }
 
@@ -2586,26 +2713,158 @@ fn combat_species_id(pref: &str, tags: &[String], player_san: f32) -> u8 {
     }
 }
 
-fn is_panflute_immune(sp_id: u8) -> bool {
-    matches!(sp_id, 8 | 17 | 21..=23 | 32..=36)
+fn entity_can_attack_canonical(m: &ClientEntitySnap) -> bool {
+    m.can_see
+        && m.can_attack
+        && !m.is_dead
+        && !m
+            .tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("noattack") || t.eq_ignore_ascii_case("invisible"))
 }
 
-fn combat_unified_anim(anim: &str, tags: &[String]) -> u8 {
+fn is_panflute_susceptible(sp_id: u8, tags: &[String]) -> bool {
+    if matches!(sp_id, 8 | 17 | 21..=23 | 32..=36) {
+        return false;
+    }
     let has_tag = |t: &str| tags.iter().any(|x| x.eq_ignore_ascii_case(t));
-    if has_tag("hiding") || has_tag("shell") || matches!(anim, "hide" | "hide_pre" | "hide_loop" | "hit_shield") {
+    if has_tag("invisible") || has_tag("vampire_bunny") {
+        return false;
+    }
+    if (sp_id == 19 || sp_id == 20) && has_tag("monster") {
+        return false;
+    }
+    true
+}
+
+/// Exact unified animation mapping matching sibling `combat_lua_runtime.lua`
+/// (`T.RAW_ANIM_TO_UNIFIED` lines 1214..1246 + `H.map_unified_anim` lines 1417..1438, `F-011`).
+fn combat_unified_anim(anim: &str, sp_id: u8, is_sleeping: bool, tags: &[String]) -> u8 {
+    let a = anim.trim().to_ascii_lowercase();
+    let a = a.as_str();
+    let has_tag = |t: &str| tags.iter().any(|x| x.eq_ignore_ascii_case(t));
+    let invisible = has_tag("invisible");
+    let noattack = has_tag("noattack");
+    let hiding = has_tag("hiding") || has_tag("shell");
+    let sleeping = is_sleeping || has_tag("sleeping");
+    let is_stun = matches!(
+        a,
+        "stun_pre" | "stun_loop" | "stun_hit" | "stun_pst" | "shock_to_stun"
+    ) || a.starts_with("stun");
+
+    if (invisible && a != "atk_pre") || (sp_id == 18 && noattack && !is_stun) {
+        return 8;
+    }
+    if a == "unhide" || a == "emerge" {
+        return 4;
+    }
+    if hiding || matches!(a, "hide" | "hide_pre" | "hide_loop" | "hit_shield") {
         return 7;
     }
-    if has_tag("sleeping") || anim.starts_with("sleep_") {
+    if sleeping || matches!(a, "sleep_pre" | "sleep_loop" | "sleep_pst") {
         return 6;
     }
-    match anim {
-        "" | "idle" | "idle_loop" | "idle_angry" | "were_idle_loop" => 0,
-        a if a.starts_with("walk") || a.starts_with("run") || a.starts_with("jump") || a.starts_with("roll") => 1,
+    match a {
+        "idle"
+        | "idle_loop"
+        | "idle_angry"
+        | "were_idle_loop"
+        | "halloween_idle_loop"
+        | "idle_flight_loop"
+        | "idle_blink"
+        | "hungry"
+        | "pollinate"
+        | "land"
+        | "take_off"
+        | "bleet" => 0,
+        "walk"
+        | "walk_pre"
+        | "walk_loop"
+        | "walk_pst"
+        | "run_pre"
+        | "run_loop"
+        | "run_pst"
+        | "run2_pst"
+        | "were_walk_pre"
+        | "were_walk_loop"
+        | "were_walk_pst"
+        | "were_run_pre"
+        | "were_run_loop"
+        | "were_run_pst"
+        | "halloween_walk_pre"
+        | "halloween_walk_loop"
+        | "halloween_walk_pst"
+        | "halloween_run_pre"
+        | "halloween_run_loop"
+        | "halloween_run_pst"
+        | "jump_pre"
+        | "jump"
+        | "jump_loop"
+        | "jump_pst"
+        | "fly_loop"
+        | "flight_cycle"
+        | "roll_pre"
+        | "roll_loop"
+        | "roll_pst" => 1,
         "atk_pre" | "atk_walk_pre" | "were_atk_pre" | "atk2_pre" | "atk2_loop" | "paw_loop" => 2,
-        "atk" | "attack" | "bite" | "were_atk" | "warrior_atk" | "spit" | "throw" | "headslurp" | "lunge" => 3,
-        "atk_pst" | "taunt" | "taunt_pre" | "taunt_pst" | "eat" | "eat_pre" | "eat_pst" | "unhide" | "emerge" => 4,
-        a if a == "hit" || a == "hit_out" || a.starts_with("stun") || a.starts_with("shock") => 5,
-        "mound" | "mound_idle" | "idle_under" | "disappear" | "appear" => 8,
+        "atk" | "attack" | "bite" | "were_atk" | "warrior_atk" | "spit" | "throw" | "headslurp"
+        | "lunge" => 3,
+        "were_atk_pst"
+        | "halloween_atk_pst"
+        | "atk_pst"
+        | "atk2_pst"
+        | "atk_collide"
+        | "atk_skid"
+        | "headslurpmiss"
+        | "taunt"
+        | "taunt_pre"
+        | "taunt_pst"
+        | "trans"
+        | "howl"
+        | "bark"
+        | "burp"
+        | "eat"
+        | "eat_pre"
+        | "eat_pst"
+        | "unhide"
+        | "emerge"
+        | "enter"
+        | "transform_pig_were"
+        | "transform_were_pig"
+        | "mating_taunt1"
+        | "mating_taunt2"
+        | "bellow" => 4,
+        "hit" | "hit_out" | "stun_pre" | "stun_loop" | "stun_hit" | "stun_pst"
+        | "shock_to_stun" | "shock" | "shock_pst" | "stunned_pre" | "stunned_loop"
+        | "stunned_pst" => 5,
+        "sleep_pre" | "sleep_loop" | "sleep_pst" => 6,
+        "hide" | "hide_pre" | "hide_loop" | "hit_shield" => 7,
+        "mound"
+        | "mound_idle"
+        | "mound_out"
+        | "dirt_idle"
+        | "dirt_move"
+        | "lure_enter"
+        | "lure_loop"
+        | "lure_exit"
+        | "idle_under"
+        | "exit"
+        | "disappear"
+        | "appear" => 8,
+        "death" | "death_2" | "action" | "peek" | "make_molehill" | "ruinsrespawn" | "eat_none"
+        | "pickup" | "drop" => 9,
+        _ if a.starts_with("walk_")
+            || a.starts_with("run_")
+            || a.starts_with("were_walk_")
+            || a.starts_with("were_run_")
+            || a.starts_with("halloween_walk_")
+            || a.starts_with("halloween_run_")
+            || a.starts_with("roll_") =>
+        {
+            1
+        }
+        _ if a.starts_with("sleep_") => 6,
+        _ if a.starts_with("stun") => 5,
         _ => 9,
     }
 }

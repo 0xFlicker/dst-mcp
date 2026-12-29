@@ -11,15 +11,16 @@ use dst_rl::{
     dst_pool_create, dst_pool_destroy, dst_pool_mask_ptr, dst_pool_move_mask_ptr, dst_pool_obs_dim,
     dst_pool_obs_ptr, dst_pool_reset, dst_pool_step, extract_frontiers_from_explorer,
     extract_zero_cheat_view, is_loopback_http_url, parse_map_predict_response, run_ag_sim_trial,
-    run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world, spawn_combat_sim_world,
-    spawn_mapunet_sim_world, translate_ag_action, translate_combat_action, try_translate_ag_action,
+    run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world_with_options,
+    spawn_combat_sim_world_with_options, spawn_mapunet_sim_world_with_options,
+    translate_ag_action, translate_combat_action, try_translate_ag_action,
     try_translate_combat_action, AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap,
     ClientLootSnap, ClientPlayerSnap, ClientRpc, CombatLuaPolicy, CombatV2ObsTracker,
     HeuristicFrontierOracle, HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle,
-    MapOracle, MapPredictRequest, ObsDelayRing, PoolMode, RlError, RpcDelayQueue, SimPool,
-    SimPoolConfig, VisitedBranch, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM,
-    AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
-    MAX_CLICK_RANGE, MAX_POOL_ENVS,
+    MapOracle, MapPredictRequest, MapPredictResponse, ObsDelayRing, PoolMode, RankedFrontier,
+    RlError, RpcDelayQueue, SimPool, SimPoolConfig, TargetPrediction, VisitedBranch, ZeroCheatView,
+    AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS,
+    COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS, MAX_CLICK_RANGE, MAX_POOL_ENVS,
 };
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
@@ -802,7 +803,14 @@ fn test_gate_t6_real_sim_combat_lua_runtime_end_to_end() {
 
     let replay_out = repo_root().join(".local/replays/rl_t6_combat_surface.dstreplay");
     let policy = CombatLuaPolicy::load(&rt, &wt).unwrap();
-    let (mut sim, pg) = spawn_combat_sim_world(&zip_path, 768999, Some(replay_out.clone())).unwrap();
+    let (mut sim, pg) = spawn_combat_sim_world_with_options(
+        &zip_path,
+        None,
+        require_live_tests(),
+        768999,
+        Some(replay_out.clone()),
+    )
+    .unwrap();
 
     // Verify zero-cheat view sees the spider in daylight and does NOT expose mob HP/cooldowns.
     let v0 = extract_zero_cheat_view(&sim, pg).unwrap();
@@ -872,7 +880,14 @@ fn test_gate_t6_real_sim_ag_lua_runtime_end_to_end() {
 
     let replay_out = repo_root().join(".local/replays/rl_t6_ag_caves.dstreplay");
     let policy = AgLuaPolicy::load(&rt, &wt).unwrap();
-    let (mut sim, pg) = spawn_ag_sim_world(&zip_path, 768999, Some(replay_out.clone())).unwrap();
+    let (mut sim, pg) = spawn_ag_sim_world_with_options(
+        &zip_path,
+        None,
+        require_live_tests(),
+        768999,
+        Some(replay_out.clone()),
+    )
+    .unwrap();
 
     // Advance 1 tick so ground lantern light syncs into LightWorld.
     sim.step_tick().unwrap();
@@ -940,8 +955,15 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
     }
 
     let replay_out = repo_root().join(".local/replays/rl_t6_mapunet_surface.dstreplay");
-    let (mut sim, pg) =
-        spawn_mapunet_sim_world(&zip_path, &npz_path, 42, Some(replay_out.clone())).unwrap();
+    let (mut sim, pg) = spawn_mapunet_sim_world_with_options(
+        &zip_path,
+        None,
+        require_live_tests(),
+        &npz_path,
+        42,
+        Some(replay_out.clone()),
+    )
+    .unwrap();
     let mut oracle = LuaMobileUNetOracle::load(&mod_dir).unwrap();
 
     let sum = run_mapunet_sim_trial(
@@ -1087,7 +1109,9 @@ fn test_f004_f005_real_sim_hidden_entities_remote_pois_and_replica_target_only()
         return;
     };
 
-    let (mut sim, pg) = spawn_combat_sim_world(&zip_path, 768999, None).unwrap();
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 768999, None)
+            .unwrap();
     sim.step_tick().unwrap();
 
     // Baseline: spider at (7, 0.5) is visible and targeting Wilson via replica.combat.
@@ -1893,10 +1917,21 @@ fn test_f012_ag_v2_full_vector_differential_against_sibling_lua_when_present() {
         can_see: true,
     });
 
+    // Feed identical 2-frame sequence into BOTH Rust AgV2ObsTracker and sibling Lua encoder!
+    let mut prev_view = view.clone();
+    let dt = 2.0 / 30.0;
+    prev_view.world.sim_t -= dt;
+    prev_view.player.x -= view.player.vx * dt;
+    prev_view.player.z -= view.player.vz * dt;
+    prev_view.mobs[0].anim = "idle".to_owned();
+    prev_view.shadows[0].is_attacking = false;
+
     let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
     let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
     let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
-    view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+    let mut tracker = AgV2ObsTracker::new();
+    tracker.encode_frame(&prev_view, &mut obs_r, &mut mm_r, &mut vm_r);
+    tracker.encode_frame(&view, &mut obs_r, &mut mm_r, &mut vm_r);
 
     let lua = create_isolated_client_lua().unwrap();
     let rt_bytes = std::fs::read(&rt).unwrap();
@@ -1909,15 +1944,6 @@ fn test_f012_ag_v2_full_vector_differential_against_sibling_lua_when_present() {
     let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
     let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
     let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
-    // Advance one warm-up frame at (x - vx*dt, z - vz*dt) with distinct prior anim/atk state so
-    // Lua's finite-difference velocity matches `view.player.vx / vz` while elapsed anim timers are 0.
-    let mut prev_view = view.clone();
-    let dt = 2.0 / 30.0;
-    prev_view.world.sim_t -= dt;
-    prev_view.player.x -= view.player.vx * dt;
-    prev_view.player.z -= view.player.vz * dt;
-    prev_view.mobs[0].anim = "idle".to_owned();
-    prev_view.shadows[0].is_attacking = false;
     let prev_json = prev_view.to_ag_frame_json("diff", &[]);
     let prev_lua = dst_rl::lua_policy::json_to_lua(&lua, &prev_json).unwrap();
     let _: mlua::Table = extract_fn.call(prev_lua).unwrap();
@@ -2082,7 +2108,15 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
         return;
     }
 
-    let (mut sim, pg) = spawn_mapunet_sim_world(&zip_path, &npz_path, 42, None).unwrap();
+    let (mut sim, pg) = spawn_mapunet_sim_world_with_options(
+        &zip_path,
+        None,
+        require_live_tests(),
+        &npz_path,
+        42,
+        None,
+    )
+    .unwrap();
     for _ in 0..5 {
         sim.step_tick().unwrap();
     }
@@ -2231,7 +2265,9 @@ fn test_f004_r2_server_only_non_network_entity_and_standalone_witnessed_poi_gati
         skip_or_fail_live("F-004 R2 server-only entity test: scripts.zip not found locally");
         return;
     };
-    let (mut sim, pg) = spawn_combat_sim_world(&zip_path, 768999, None).unwrap();
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 768999, None)
+            .unwrap();
     sim.step_tick().unwrap();
 
     // Create a server-only entity right next to Wilson (`visible=true`, `has_network=false`).
@@ -2955,4 +2991,723 @@ fn test_f044_r2_oracle_strict_schema_and_missing_target_rejection() {
     assert!(parsed
         .validate_requested_targets(&["poi_walrus_camp".to_owned()])
         .is_ok());
+}
+
+
+// =========================================================================
+// 9. Round 3 Codex Regression Suite (F-011, F-012, F-013, F-014, F-069)
+// =========================================================================
+
+#[test]
+fn test_f011_r3_flight_sleeping_and_tag_precedence_differential_vs_sibling_lua() {
+    let rt = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+    if !rt.is_file() {
+        skip_or_fail_live("F-011 R3 flight/sleeping differential test: combat_lua_runtime.lua absent");
+        return;
+    }
+
+    let lua = create_isolated_client_lua().unwrap();
+    let rt_bytes = std::fs::read(&rt).unwrap();
+    let rt_mod: mlua::Table = lua
+        .load(&rt_bytes)
+        .set_name("combat_lua_runtime.lua")
+        .set_mode(mlua::ChunkMode::Text)
+        .eval()
+        .unwrap();
+    let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+    let opts = lua.create_table().unwrap();
+    opts.set("live_craft_guard", false).unwrap();
+    let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+    let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+
+    let mut tracker = CombatV2ObsTracker::new();
+    let mut view = ZeroCheatView::default();
+    view.player.hands = Some("axe".to_owned());
+    view.player.inv.panflute_uses = 2;
+    view.clr16 = [12.0; 16];
+
+    // Mob 0: Bee transitioning walk_loop -> fly_loop -> flight_cycle -> idle_flight_loop (movement
+    //        elapsed MUST NOT reset on walk_loop -> fly_loop -> flight_cycle!).
+    // Mob 1: Sleeping spider (`is_sleeping = true` WITHOUT `"sleeping"` tag -> unified anim 6!).
+    // Mob 2: Slurtle with `"hiding"` tag playing `"unhide"` -> unified anim 4 beats hiding (7)!
+    // Mob 3: Mole (`sp_id = 18`) with `"noattack"` tag -> unified anim 8 and can_attack = 0!
+    // Mob 4: Spider with `"invisible"` tag switching `"idle"` (8) -> `"atk_pre"` (2)!
+    view.mobs = vec![
+        ClientEntitySnap {
+            guid: Guid(901),
+            prefab: "bee".to_owned(),
+            x: 3.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 2.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.3,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 0,
+            tags: vec!["hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(902),
+            prefab: "spider".to_owned(),
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.5,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 0,
+            tags: vec!["hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: true,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(903),
+            prefab: "slurtle".to_owned(),
+            x: 7.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.7,
+            anim: "unhide".to_owned(),
+            anim_frame: 0,
+            tags: vec!["hiding".to_owned()],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(904),
+            prefab: "mole".to_owned(),
+            x: 9.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.4,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 0,
+            tags: vec!["noattack".to_owned()],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(905),
+            prefab: "spider".to_owned(),
+            x: 11.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["invisible".to_owned()],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+    ];
+
+    let steps: [(f32, &str, &str); 4] = [
+        (0.0, "walk_loop", "idle"),
+        (0.5, "fly_loop", "idle"),
+        (1.0, "flight_cycle", "atk_pre"),
+        (1.5, "idle_flight_loop", "idle"),
+    ];
+
+    let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+
+    for (idx, &(t, bee_anim, inv_anim)) in steps.iter().enumerate() {
+        view.world.sim_t = t;
+        view.mobs[0].anim = bee_anim.to_owned();
+        view.mobs[4].anim = inv_anim.to_owned();
+
+        tracker.encode_frame(&view, &mut obs_r, &mut mm_r, &mut vm_r);
+
+        let frame_json = view.to_combat_frame_json(&[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &frame_json).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l_tbl: mlua::Table = res.get("obs").unwrap();
+        let mm_l_tbl: mlua::Table = res.get("move_mask").unwrap();
+        let vm_l_tbl: mlua::Table = res.get("verb_mask").unwrap();
+
+        let mut diffs = Vec::new();
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l_tbl.raw_get(i + 1).unwrap();
+            if (lv - f64::from(rv)).abs() > 1e-3 {
+                diffs.push(format!("frame {idx} obs[{i}]: rust={rv:.5} lua={lv:.5}"));
+            }
+        }
+        for (i, &rv) in mm_r.iter().enumerate() {
+            let lv: u8 = mm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != rv {
+                diffs.push(format!("frame {idx} mm[{i}]: rust={rv} lua={lv}"));
+            }
+        }
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != rv {
+                diffs.push(format!("frame {idx} vm[{i}]: rust={rv} lua={lv}"));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "F-011 R3 mismatches on frame {idx} ({}):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+
+        if idx == 2 {
+            // Bee moved continuously through walk_loop -> fly_loop -> flight_cycle for 1.0s (1.0/4.0 = 0.25)!
+            assert_eq!(obs_r[85 + 16 + 1], 1.0, "flight_cycle must map to u_anim=1");
+            assert!(
+                (obs_r[85 + 26] - 0.25).abs() < 1e-3,
+                "walk_loop->fly_loop->flight_cycle must NOT reset movement state_elapsed!"
+            );
+            // Sleeping spider (slot 1, base=118): u_anim=6 override even though anim='walk_loop'!
+            assert_eq!(obs_r[118 + 16 + 6], 1.0);
+            // Slurtle unhide (slot 2, base=151): u_anim=4 beats hiding tag!
+            assert_eq!(obs_r[151 + 16 + 4], 1.0);
+            // Mole noattack (slot 3, base=184): u_anim=8 and can_attack=0!
+            assert_eq!(obs_r[184 + 16 + 8], 1.0);
+            assert_eq!(obs_r[184 + 14], 0.0);
+            // Invisible spider atk_pre (slot 4, base=217): u_anim=2 and can_attack=0!
+            assert_eq!(obs_r[217 + 16 + 2], 1.0);
+            assert_eq!(obs_r[217 + 14], 0.0);
+        }
+    }
+}
+
+#[test]
+fn test_f012_r3_ag_v2_finite_diff_velocities_and_spider_dropper_parity_vs_sibling_lua() {
+    let rt = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+    if !rt.is_file() {
+        skip_or_fail_live("F-012 R3 velocity/dropper differential test: ag_lua_runtime.lua absent");
+        return;
+    }
+
+    let lua = create_isolated_client_lua().unwrap();
+    let rt_bytes = std::fs::read(&rt).unwrap();
+    let rt_mod: mlua::Table = lua
+        .load(&rt_bytes)
+        .set_name("ag_lua_runtime.lua")
+        .set_mode(mlua::ChunkMode::Text)
+        .eval()
+        .unwrap();
+    let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+    let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+    let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+
+    let mut tracker = AgV2ObsTracker::new();
+    let mut view = ZeroCheatView::default();
+    view.world.is_caves = true;
+    view.world.shard = "caves".to_owned();
+    view.player.hands = Some("hambat".to_owned());
+    view.player.hands_pct = 0.9;
+    view.clr8 = [10.0; 8];
+
+    // Deliberately populate instantaneous vx/vz fields DIFFERENT from finite-difference deltas,
+    // and put `spider_dropper` ONLY in `view.mobs` (matching `sim_bridge.rs`)!
+    view.player.vx = 99.0;
+    view.player.vz = -99.0;
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(951),
+        prefab: "minotaur".to_owned(),
+        x: 10.0,
+        y: 0.0,
+        z: 0.0,
+        vx: -15.0,
+        vz: 12.0,
+        rot_rad: std::f32::consts::PI,
+        phys_radius: 1.75,
+        anim: "walk_loop".to_owned(),
+        anim_frame: 0,
+        tags: vec!["epic".to_owned(), "hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(952),
+        prefab: "spider_dropper".to_owned(),
+        x: 4.0,
+        y: 0.0,
+        z: 3.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.5,
+        phys_radius: 0.5,
+        anim: "walk_loop".to_owned(),
+        anim_frame: 0,
+        tags: vec!["hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+
+    let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+
+    let frames: [(f32, f32, f32, f32, f32); 3] = [
+        (1.00, 0.0, 0.0, 10.0, 0.0),   // first sight: BOTH player & AG velocities MUST be 0.0!
+        (1.25, 1.0, -0.5, 7.0, 1.5),   // dt=0.25 -> pvx=4.0, pvz=-2.0, ag_vx=-12.0, ag_vz=6.0!
+        (1.50, 4.0, -3.5, 0.0, 9.0),   // clamped: pvx=6.0, pvz=-6.0, ag_vx=-18.0, ag_vz=18.0!
+    ];
+
+    for (idx, &(sim_t, px, pz, agx, agz)) in frames.iter().enumerate() {
+        view.world.sim_t = sim_t;
+        view.player.x = px;
+        view.player.z = pz;
+        view.mobs[0].x = agx;
+        view.mobs[0].z = agz;
+
+        tracker.encode_frame(&view, &mut obs_r, &mut mm_r, &mut vm_r);
+
+        let frame_json = view.to_ag_frame_json("r3_fd", &[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &frame_json).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l_tbl: mlua::Table = res.get("obs").unwrap();
+        let mm_l_tbl: mlua::Table = res.get("move_mask").unwrap();
+        let vm_l_tbl: mlua::Table = res.get("verb_mask").unwrap();
+
+        let mut diffs = Vec::new();
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l_tbl.raw_get(i + 1).unwrap();
+            if (lv - f64::from(rv)).abs() > 1e-3 {
+                diffs.push(format!("frame {idx} obs[{i}]: rust={rv:.5} lua={lv:.5}"));
+            }
+        }
+        for (i, &rv) in mm_r.iter().enumerate() {
+            let lv: u8 = mm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != rv {
+                diffs.push(format!("frame {idx} mm[{i}]: rust={rv} lua={lv}"));
+            }
+        }
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != rv {
+                diffs.push(format!("frame {idx} vm[{i}]: rust={rv} lua={lv}"));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "F-012 R3 mismatches on frame {idx} ({}):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+
+        // Verify spider_dropper is encoded in BOTH native obs[172] & verb_mask[16] & JSON!
+        assert_eq!(obs_r[172], 1.0, "spider_dropper must populate obs[172]");
+        assert_eq!(vm_r[16], 1, "ATTACK_SPIDER verb mask must be 1");
+        if idx == 0 {
+            assert_eq!(obs_r[3], 0.0, "first-sight player vx must be 0.0");
+            assert_eq!(obs_r[42], 0.0, "first-sight Guardian vx must be 0.0");
+        } else if idx == 1 {
+            assert!((obs_r[3] - (4.0 / 6.0)).abs() < 1e-3);
+            assert!((obs_r[4] - (-2.0 / 6.0)).abs() < 1e-3);
+            assert!((obs_r[42] - (-12.0 / 18.0)).abs() < 1e-3);
+            assert!((obs_r[43] - (6.0 / 18.0)).abs() < 1e-3);
+        }
+    }
+}
+
+#[test]
+fn test_f013_r3_airborne_landed_and_multi_lantern_refuel_mask_translator_agreement() {
+    let mut view = ZeroCheatView::default();
+    view.player.inv.has_lantern_carried = false;
+    view.player.inv.bulb_cnt = 3;
+
+    let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+    let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
+
+    // Case 1: Airborne lantern (`is_active_or_landed = false`, dist=2u, radius=4.0)
+    // BOTH encoders MUST set refuel mask = 0 AND BOTH translators MUST return Err!
+    view.hazards = vec![ClientHazardSnap {
+        guid: Guid(961),
+        prefab: "lantern".to_owned(),
+        x: 2.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0,
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: false,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    }];
+    view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+    view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+    assert_eq!(vm_c[combat_verb::REFUEL_LANTERN as usize], 0);
+    assert_eq!(vm_a[13], 0);
+    assert!(try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view).is_err());
+    assert!(try_translate_ag_action(0, 13, &view).is_err());
+
+    // Case 2: Landed lantern (`is_active_or_landed = true`, dist=2u, radius=4.0)
+    // BOTH encoders MUST set refuel mask = 1 AND BOTH translators MUST target Guid(961)!
+    view.hazards[0].is_active_or_landed = true;
+    view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+    view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+    assert_eq!(vm_c[combat_verb::REFUEL_LANTERN as usize], 1);
+    assert_eq!(vm_a[13], 1);
+    let rc = try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view).unwrap();
+    let ra = try_translate_ag_action(0, 13, &view).unwrap();
+    assert_eq!(
+        rc[1],
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action: "ADDFUEL".to_owned(),
+            item_prefab: "lightbulb".to_owned(),
+            target: Some(Guid(961)),
+        }
+    );
+    assert_eq!(ra[1], rc[1]);
+
+    // Case 3: Two landed lanterns — nearest (1.0u, Guid 962) is FULL (`radius = 5.0 -> pct = 1.0`),
+    // second (2.5u, Guid 963) needs fuel (`radius = 4.0 -> pct = 0.5`).
+    // CombatV2 scans all nearby lanterns -> mask=1 & targets Guid(963).
+    // AgV2 checks primary (nearest) lantern -> mask=0 & translator returns Err (100% agreement!).
+    view.hazards = vec![
+        ClientHazardSnap {
+            guid: Guid(962),
+            prefab: "lantern".to_owned(),
+            x: 1.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 5.0,
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        },
+        ClientHazardSnap {
+            guid: Guid(963),
+            prefab: "lantern".to_owned(),
+            x: 2.5,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 4.0,
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        },
+    ];
+    view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+    view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+    assert_eq!(vm_c[combat_verb::REFUEL_LANTERN as usize], 1);
+    let rc2 = try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view).unwrap();
+    assert_eq!(
+        rc2[1],
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action: "ADDFUEL".to_owned(),
+            item_prefab: "lightbulb".to_owned(),
+            target: Some(Guid(963)),
+        }
+    );
+    assert_eq!(vm_a[13], 0);
+    assert!(try_translate_ag_action(0, 13, &view).is_err());
+}
+
+#[test]
+fn test_f014_r3_noattack_and_invisible_mobs_rejected_across_bridge_masks_and_target_id() {
+    let view = ZeroCheatView {
+        mobs: vec![
+            ClientEntitySnap {
+                guid: Guid(971),
+                prefab: "spider".to_owned(),
+                x: 3.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                rot_rad: 0.0,
+                phys_radius: 0.5,
+                anim: "idle".to_owned(),
+                anim_frame: 0,
+                tags: vec!["hostile".to_owned(), "noattack".to_owned()],
+                light_radius: 0.0,
+                is_hostile: true,
+                is_targeting_player: true,
+                is_attacking: false,
+                is_burning: false,
+                is_sleeping: false,
+                is_dead: false,
+                can_see: true,
+                can_attack: true, // even if caller sets true, canonical predicate MUST reject `noattack`!
+            },
+            ClientEntitySnap {
+                guid: Guid(972),
+                prefab: "spider".to_owned(),
+                x: 4.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                rot_rad: 0.0,
+                phys_radius: 0.5,
+                anim: "idle".to_owned(),
+                anim_frame: 0,
+                tags: vec!["hostile".to_owned(), "invisible".to_owned()],
+                light_radius: 0.0,
+                is_hostile: true,
+                is_targeting_player: true,
+                is_attacking: false,
+                is_burning: false,
+                is_sleeping: false,
+                is_dead: false,
+                can_see: true,
+                can_attack: true,
+            },
+        ],
+        ..ZeroCheatView::default()
+    };
+
+    assert!(!view.is_combat_v2_attack_eligible(Guid(971)));
+    assert!(!view.is_combat_v2_attack_eligible(Guid(972)));
+    assert!(try_translate_combat_action(0, 20, Some("971"), None, &view).is_err());
+    assert!(try_translate_combat_action(0, 20, Some("972"), None, &view).is_err());
+
+    let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+    view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+    assert_eq!(vm_c[20], 0);
+    assert_eq!(vm_c[21], 0);
+    let fj = view.to_combat_frame_json(&[]);
+    assert_eq!(fj["mobs"][0]["can_attack"], false);
+    assert_eq!(fj["mobs"][1]["can_attack"], false);
+
+    // Real Simulation bridge: adding `noattack` tag to live spider clears `can_attack` and rejects target_id.
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-014 R3 real-sim noattack test: scripts.zip not found locally");
+        return;
+    };
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 768999, None)
+            .unwrap();
+    sim.step_tick().unwrap();
+    let spider_guid: u32 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            for _, e in pairs(Ents) do
+                if e.prefab == "spider" then
+                    e:AddTag("noattack")
+                    return e.GUID
+                end
+            end
+            return 0
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(spider_guid > 0);
+    let v = extract_zero_cheat_view(&sim, pg).unwrap();
+    let sp = v.mobs.iter().find(|m| m.guid == Guid(spider_guid)).unwrap();
+    assert!(sp.tags.iter().any(|t| t == "noattack"));
+    assert!(!sp.can_attack, "F-014: bridge must clear can_attack on noattack tag");
+    assert!(try_translate_combat_action(0, 20, Some(&spider_guid.to_string()), None, &v).is_err());
+}
+
+#[test]
+fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-069 empty MapUNet replan test: scripts.zip not found locally");
+        return;
+    };
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 768999, None)
+            .unwrap();
+
+    // Scripted oracle: query 1 returns a valid waypoint at (+40, 0), queries 2+ return empty predictions!
+    struct OneShotThenEmptyOracle {
+        calls: u32,
+    }
+    impl MapOracle for OneShotThenEmptyOracle {
+        fn predict(&mut self, req: &MapPredictRequest) -> Result<MapPredictResponse, RlError> {
+            self.calls += 1;
+            let mut preds = std::collections::HashMap::new();
+            let frontiers = if self.calls == 1 {
+                vec![RankedFrontier {
+                    x: 40.0,
+                    z: 0.0,
+                    score: 1.0,
+                    travel_tiles: 10.0,
+                    branch_id: Some("f_east".to_owned()),
+                }]
+            } else {
+                Vec::new()
+            };
+            for t in &req.targets {
+                preds.insert(
+                    t.clone(),
+                    TargetPrediction {
+                        channel: t.clone(),
+                        kind: "poi".to_owned(),
+                        max_fog_prob: 0.5,
+                        peaks: Vec::new(),
+                        ranked_frontiers: frontiers.clone(),
+                        heat_cells: Vec::new(),
+                    },
+                );
+            }
+            Ok(MapPredictResponse {
+                backend: "mock_empty_replan".to_owned(),
+                shard: req.shard.clone(),
+                taxonomy_hash: TAXONOMY_HASH.to_owned(),
+                revealed_tiles: req.revealed_tiles.len(),
+                latency_ms: 0.0,
+                predictions: preds,
+            })
+        }
+    }
+
+    let mut oracle = OneShotThenEmptyOracle { calls: 0 };
+    let sum = run_mapunet_sim_trial(
+        &mut sim,
+        pg,
+        &mut oracle,
+        "poi_pigking",
+        LatencyConfig::headless_zero(),
+        77,
+        10, // steps 0..4 walk east (5 steps * 4 ticks = 20 ticks ~ 4.0u), step 5 replans empty -> StopWalking!
+        4,
+        5,
+    )
+    .unwrap();
+    assert!(sum.oracle_queries >= 2);
+    assert!(sum.last_top_frontier.is_none());
+    let end_view = extract_zero_cheat_view(&sim, pg).unwrap();
+    assert!(
+        !end_view.player.moving && end_view.player.vx.abs() < 0.05 && end_view.player.vz.abs() < 0.05,
+        "F-069: Wilson must stop walking after an empty replan clears last_top_frontier (moving={}, vel=({}, {}))",
+        end_view.player.moving,
+        end_view.player.vx,
+        end_view.player.vz
+    );
+    // Confirm Wilson walked during steps 0..4 (around ~4u) and did NOT keep drifting all 10 steps (~8u)!
+    assert!(
+        sum.travel_distance_u > 2.0 && sum.travel_distance_u < 6.0,
+        "F-069: expected Wilson to walk ~4u then stop on empty replan, walked {:.2}u",
+        sum.travel_distance_u
+    );
+}
+
+#[test]
+fn test_f053_and_104_anim_catalog_rejects_missing_or_empty_data_dir_and_covers_offline_wilson() {
+    use dst_anim::Facing;
+    use dst_core::klei_hash;
+    use dst_rl::load_rl_anim_catalog;
+    use dst_world::ShardKind;
+
+    // Missing directory must fail loudly rather than returning an empty catalog.
+    let missing = PathBuf::from("/tmp/dst_rl_definitely_missing_data_dir_999999");
+    let err = load_rl_anim_catalog(Some(&missing), false, 1, ShardKind::Surface).unwrap_err();
+    assert!(
+        err.to_string().contains("does not exist"),
+        "expected missing dir error, got: {err}"
+    );
+
+    // Existing empty directory (0 anim zips) must also fail loudly.
+    let empty_dir = std::env::temp_dir().join("dst_rl_empty_data_dir_test");
+    let _ = std::fs::create_dir_all(&empty_dir);
+    let err_empty =
+        load_rl_anim_catalog(Some(&empty_dir), false, 1, ShardKind::Surface).unwrap_err();
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    assert!(
+        err_empty.to_string().contains("no DST animation clips found"),
+        "expected empty anim catalog error, got: {err_empty}"
+    );
+
+    // Loaded catalog (real Steam `data/anim/` when `DST_DATA_DIR` is set, or offline fallback
+    // otherwise) covers key `#104` clips (`item_in`, `idle_wilson`, `hit_darkness`, `corpse`,
+    // `pickup`, `give`, `build_pre`, `ghost/appear`, `rook/jump_atk_pre`).
+    let cat = load_rl_anim_catalog(None, false, 1, ShardKind::Caves).unwrap();
+    for (bank, clip) in [
+        ("wilson", "item_in"),
+        ("wilson", "idle_wilson"),
+        ("wilson", "hit_darkness"),
+        ("wilson", "corpse"),
+        ("wilson", "pickup"),
+        ("wilson", "give"),
+        ("wilson", "build_pre"),
+        ("ghost", "appear"),
+        ("ghost", "idle"),
+        ("rook", "jump_atk_pre"),
+    ] {
+        assert!(
+            cat.resolve_clip(klei_hash(bank), klei_hash(clip), Facing::Down)
+                .is_some(),
+            "#104 anim catalog missing required clip {bank}/{clip}"
+        );
+    }
 }

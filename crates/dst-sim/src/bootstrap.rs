@@ -127,17 +127,35 @@ pub fn validate_world_env(
         }
     };
 
-    let segs_sum = clock
-        .map(|c| c.segs_day.saturating_add(c.segs_dusk).saturating_add(c.segs_night))
-        .unwrap_or(0);
-    let (segs_day, segs_dusk, segs_night) = match clock {
-        Some(c) if segs_sum > 0 => (c.segs_day, c.segs_dusk, c.segs_night),
-        _ => (8u32, 4u32, 4u32),
+    let (segs_day, segs_dusk, segs_night, total_segs_u32) = match clock {
+        Some(c) => {
+            let sum = c
+                .segs_day
+                .checked_add(c.segs_dusk)
+                .and_then(|s| s.checked_add(c.segs_night))
+                .ok_or_else(|| {
+                    SimError::InvalidConfig(format!(
+                        "saved clock segment counts overflow u32: ({}, {}, {})",
+                        c.segs_day, c.segs_dusk, c.segs_night
+                    ))
+                })?;
+            if sum > 0 {
+                (c.segs_day, c.segs_dusk, c.segs_night, sum)
+            } else {
+                (8u32, 4u32, 4u32, 16u32)
+            }
+        }
+        None => (8u32, 4u32, 4u32, 16u32),
     };
-    let total_segs = (segs_day + segs_dusk + segs_night) as f32;
+    let total_segs = total_segs_u32 as f32;
     let day_span = segs_day as f32 / total_segs;
     let dusk_span = segs_dusk as f32 / total_segs;
     let night_span = segs_night as f32 / total_segs;
+    let phase_segs = match phase {
+        "day" => segs_day,
+        "dusk" => segs_dusk,
+        _ => segs_night,
+    };
 
     if !rem_time.is_finite() || rem_time < 0.0 || !total_time.is_finite() || total_time < 0.0 {
         return Err(SimError::InvalidConfig(format!(
@@ -169,18 +187,18 @@ pub fn validate_world_env(
         "dusk" => dusk_span,
         _ => night_span,
     };
-    let total_day_secs = (total_segs * 30.0).max(30.0);
     let time_frac = if total_time > 0.0 {
         let elapsed_in_phase = (total_time - rem_time).clamp(0.0, total_time) / total_time;
         (phase_start_frac + elapsed_in_phase * phase_span).clamp(0.0, 1.0)
     } else if rem_time > 0.0 {
-        if rem_time > total_day_secs + 1e-3 {
+        let inferred_phase_secs = (phase_segs as f64) * 30.0;
+        if inferred_phase_secs <= 0.0 || (rem_time as f64) > inferred_phase_secs + 1e-3 {
             return Err(SimError::InvalidConfig(format!(
-                "inconsistent saved remaining_time_in_phase ({rem_time}) exceeds day length ({total_day_secs})"
+                "inconsistent saved remaining_time_in_phase ({rem_time}) exceeds inferred '{phase}' phase duration ({inferred_phase_secs}s from {phase_segs} segments)"
             )));
         }
-        let phase_secs = (phase_span * total_day_secs).max(1.0);
-        let elapsed_in_phase = ((phase_secs - rem_time) / phase_secs).clamp(0.0, 1.0);
+        let elapsed_in_phase =
+            (((inferred_phase_secs - rem_time as f64) / inferred_phase_secs) as f32).clamp(0.0, 1.0);
         (phase_start_frac + elapsed_in_phase * phase_span).clamp(0.0, 1.0)
     } else {
         phase_start_frac
@@ -420,12 +438,59 @@ pub fn boot_world_runtime(
         function NotifyPlayerPresence() end
         function NotifyProgress() end
         function NotifyLoadingState() end
-        CLIENT_RPC = CLIENT_RPC or setmetatable({}, { __index = function(_, k) return k end })
-        SHARD_RPC = SHARD_RPC or setmetatable({}, { __index = function(_, k) return k end })
-        function SendRPCToClient() end
-        function SendRPCToShard() end
-        function DeleteUserSession() end
-        function SerializeUserSession() end
+        -- Strict allowlist for cosmetic/UI client RPCs (`F-070`): record verified cosmetic RPCs
+        -- for evaluator diagnostics and fail loudly on any unverified client or shard RPC.
+        local ALLOWED_CLIENT_RPCS = {
+            ShowPopup = "ShowPopup",
+            PostActivateHandshake = "PostActivateHandshake",
+        }
+        CLIENT_RPC = setmetatable({}, {
+            __index = function(_, k)
+                local code = ALLOWED_CLIENT_RPCS[k]
+                if code == nil then
+                    error("unsupported CLIENT_RPC." .. tostring(k) .. " in headless dst-sim")
+                end
+                return code
+            end,
+        })
+        SHARD_RPC = setmetatable({}, {
+            __index = function(_, k)
+                error("unsupported SHARD_RPC." .. tostring(k) .. " in single-shard dst-sim")
+            end,
+        })
+        function SendRPCToClient(code, ...)
+            if type(code) ~= "string" or ALLOWED_CLIENT_RPCS[code] == nil then
+                error("unsupported SendRPCToClient(" .. tostring(code) .. ") in headless dst-sim")
+            end
+            if _DST_SIM_TRACE_EVENT ~= nil then
+                _DST_SIM_TRACE_EVENT(0, "rpc", "client_rpc", code)
+            end
+        end
+        function SendRPCToShard(code, ...)
+            error("unsupported SendRPCToShard(" .. tostring(code) .. ") in single-shard dst-sim")
+        end
+        function DeleteUserSession(player)
+            if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
+                error("DeleteUserSession called with invalid player entity in headless dst-sim")
+            end
+            if _DST_SIM_TRACE_EVENT ~= nil then
+                _DST_SIM_TRACE_EVENT(player.GUID or 0, player.prefab or "player", "delete_user_session", tostring(player.userid or ""))
+            end
+            if player.userid ~= nil and #tostring(player.userid) > 0 and TheNet ~= nil and TheNet.DeleteUserSession ~= nil then
+                TheNet:DeleteUserSession(player.userid)
+            end
+        end
+        function SerializeUserSession(player, isnewspawn)
+            if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
+                error("SerializeUserSession called with invalid player entity in headless dst-sim")
+            end
+            if _DST_SIM_TRACE_EVENT ~= nil then
+                _DST_SIM_TRACE_EVENT(player.GUID or 0, player.prefab or "player", "serialize_user_session", tostring(player.userid or ""))
+            end
+            if player.userid ~= nil and #tostring(player.userid) > 0 and TheNet ~= nil and TheNet.SerializeUserSession ~= nil then
+                TheNet:SerializeUserSession(player.userid, "", isnewspawn == true, player.player_classified and player.player_classified.entity or nil, "")
+            end
+        end
         function GetNewDeathAnnouncementString() return "" end
         function GetNewRezAnnouncementString() return "" end
         function GetNewRevivedAnnouncementString() return "" end

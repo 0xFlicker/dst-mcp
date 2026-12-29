@@ -10,17 +10,16 @@ use byteorder::{LittleEndian, WriteBytesExt};
 
 use crate::codec::{
     chunk_base_heap_bytes, encode_chunk, encode_header, encode_index_entry, encode_static_world,
-    estimate_frame_heap_bytes,
+    estimate_frame_heap_bytes, validate_frame_wire_limits,
 };
 use crate::types::{
     fog_set_tile, FileHeader, FooterSeekEntry, ReplayError, ReplayFrame, ReplayMetadata,
     ReplayStaticWorld, StringTableBuilder, TileDelta, FLAG_HAS_ARENA_GRIDS, FLAG_HAS_FOG,
     FLAG_HAS_MAP_OVERLAY, FLAG_HAS_RL_STEPS, FLAG_HAS_TILE_DELTAS, HEADER_SIZE, INDEX_ENTRY_SIZE,
-    KEYFRAME_INTERVAL, MAX_ACTION_PROBS_TOP4, MAX_CHUNK_COMPRESSED_BYTES,
-    MAX_CHUNK_DECODED_BYTES, MAX_CHUNK_DECOMPRESSED_BYTES, MAX_ENTITIES_PER_FRAME,
-    MAX_EVENTS_PER_FRAME, MAX_FOG_DELTAS_PER_FRAME, MAX_INDEX_CHUNKS, MAX_LIGHTS_PER_FRAME,
-    MAX_META_JSON_BYTES, MAX_STATIC_COMPRESSED_BYTES, MAX_STATIC_DECOMPRESSED_BYTES,
-    MAX_TILE_DELTAS_PER_FRAME, MAX_TOTAL_FRAMES, REPLAY_MAGIC, REPLAY_VERSION,
+    KEYFRAME_INTERVAL, MAX_CHUNK_COMPRESSED_BYTES, MAX_CHUNK_DECODED_BYTES,
+    MAX_CHUNK_DECOMPRESSED_BYTES, MAX_INDEX_CHUNKS, MAX_META_JSON_BYTES,
+    MAX_STATIC_COMPRESSED_BYTES, MAX_STATIC_DECOMPRESSED_BYTES, MAX_TOTAL_FRAMES, REPLAY_MAGIC,
+    REPLAY_VERSION,
 };
 
 /// Default zstd compression level (level 3 = fast streaming + ~10x compression).
@@ -63,6 +62,11 @@ pub struct ReplayWriter {
     chunk_decoded_heap_bytes: usize,
     /// Per-chunk decoded heap cap (defaults to `MAX_CHUNK_DECODED_BYTES`).
     max_chunk_decoded_bytes: usize,
+    /// Per-chunk raw serialized cap (defaults to `MAX_CHUNK_DECOMPRESSED_BYTES`).
+    max_chunk_raw_bytes: usize,
+    /// Permanently poisoned after an unrecoverable flush failure so `finish()` can never emit
+    /// a header `total_ticks` inconsistent with the footer index (`F-048`).
+    failed: bool,
     index: Vec<FooterSeekEntry>,
     chunk_frame_counts: Vec<u16>,
 }
@@ -151,6 +155,8 @@ impl ReplayWriter {
             running_tile_overrides: BTreeMap::new(),
             chunk_decoded_heap_bytes: 0,
             max_chunk_decoded_bytes: MAX_CHUNK_DECODED_BYTES,
+            max_chunk_raw_bytes: MAX_CHUNK_DECOMPRESSED_BYTES,
+            failed: false,
             index: Vec::new(),
             chunk_frame_counts: Vec::new(),
         })
@@ -159,6 +165,11 @@ impl ReplayWriter {
     #[cfg(test)]
     pub(crate) fn set_max_chunk_decoded_bytes_for_test(&mut self, max_bytes: usize) {
         self.max_chunk_decoded_bytes = max_bytes;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_max_chunk_raw_bytes_for_test(&mut self, max_bytes: usize) {
+        self.max_chunk_raw_bytes = max_bytes;
     }
 
     /// Updates the replay outcome string before `finish()`.
@@ -171,9 +182,15 @@ impl ReplayWriter {
         &mut self.meta
     }
 
-    /// Appends a single simulation frame, validating format ceilings before committing
-    /// and flushing a zstd-compressed chunk every `keyframe_interval` ticks.
+    /// Appends a single simulation frame, validating ALL top-level and nested format ceilings
+    /// BEFORE committing any writer state, and flushing zstd chunks cleanly under both
+    /// `keyframe_interval` and `MAX_CHUNK_DECODED_BYTES`.
     pub fn push_frame(&mut self, frame: &ReplayFrame) -> Result<(), ReplayError> {
+        if self.failed {
+            return Err(ReplayError::Malformed(
+                "ReplayWriter is poisoned after a prior chunk flush failure".to_string(),
+            ));
+        }
         if let Some(prev) = self.last_tick {
             if frame.tick <= prev {
                 return Err(ReplayError::NonMonotonicTick {
@@ -192,61 +209,9 @@ impl ReplayWriter {
             )));
         }
 
-        // Validate shared per-frame cardinality ceilings BEFORE mutating writer state.
-        if frame.entities.len() > MAX_ENTITIES_PER_FRAME {
-            return Err(ReplayError::Malformed(format!(
-                "entities length {} exceeds max {MAX_ENTITIES_PER_FRAME}",
-                frame.entities.len()
-            )));
-        }
-        if frame.lights.len() > MAX_LIGHTS_PER_FRAME {
-            return Err(ReplayError::Malformed(format!(
-                "lights length {} exceeds max {MAX_LIGHTS_PER_FRAME}",
-                frame.lights.len()
-            )));
-        }
-        if frame.tile_deltas.len() > MAX_TILE_DELTAS_PER_FRAME {
-            return Err(ReplayError::Malformed(format!(
-                "tile_deltas length {} exceeds max {MAX_TILE_DELTAS_PER_FRAME}",
-                frame.tile_deltas.len()
-            )));
-        }
-        if frame.fog_deltas.len() > MAX_FOG_DELTAS_PER_FRAME {
-            return Err(ReplayError::Malformed(format!(
-                "fog_deltas length {} exceeds max {MAX_FOG_DELTAS_PER_FRAME}",
-                frame.fog_deltas.len()
-            )));
-        }
-        if frame.events.len() > MAX_EVENTS_PER_FRAME {
-            return Err(ReplayError::Malformed(format!(
-                "events length {} exceeds max {MAX_EVENTS_PER_FRAME}",
-                frame.events.len()
-            )));
-        }
-        if let Some(rl) = &frame.rl_step {
-            if rl.action_probs_top4.len() > MAX_ACTION_PROBS_TOP4 {
-                return Err(ReplayError::Malformed(format!(
-                    "rl_step.action_probs_top4 length {} exceeds max {MAX_ACTION_PROBS_TOP4}",
-                    rl.action_probs_top4.len()
-                )));
-            }
-        }
-        if let Some(p) = &frame.player {
-            if p.tags.len() > u16::MAX as usize {
-                return Err(ReplayError::Malformed(format!(
-                    "player.tags length {} exceeds u16::MAX",
-                    p.tags.len()
-                )));
-            }
-        }
-        for e in &frame.entities {
-            if e.tags.len() > u16::MAX as usize {
-                return Err(ReplayError::Malformed(format!(
-                    "entity.tags length {} exceeds u16::MAX",
-                    e.tags.len()
-                )));
-            }
-        }
+        // Validate ALL top-level and nested per-frame wire cardinality & tile-coordinate ceilings
+        // BEFORE mutating any writer state (`F-048`).
+        validate_frame_wire_limits(frame, self.width, self.height)?;
 
         let frame_heap = estimate_frame_heap_bytes(frame);
         let fresh_base_heap =
@@ -265,7 +230,10 @@ impl ReplayWriter {
             && self.chunk_decoded_heap_bytes.saturating_add(frame_heap)
                 > self.max_chunk_decoded_bytes
         {
-            self.flush_chunk()?;
+            if let Err(err) = self.flush_chunk() {
+                self.failed = true;
+                return Err(err);
+            }
         }
 
         if self.chunk_buf.is_empty() {
@@ -305,7 +273,10 @@ impl ReplayWriter {
         self.total_ticks = next_total;
 
         if self.chunk_buf.len() >= self.keyframe_interval as usize {
-            self.flush_chunk()?;
+            if let Err(err) = self.flush_chunk() {
+                self.failed = true;
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -343,11 +314,11 @@ impl ReplayWriter {
             &mut self.meta.string_tables,
             &mut self.interner,
         )?;
-        if raw.len() > MAX_CHUNK_DECOMPRESSED_BYTES {
+        if raw.len() > self.max_chunk_raw_bytes {
             if frames.len() > 1 {
                 return self.bisect_and_write_chunk(frames, base_fog, base_tiles);
             }
-            let _ = checked_section_u32(raw.len(), MAX_CHUNK_DECOMPRESSED_BYTES, "chunk_raw")?;
+            let _ = checked_section_u32(raw.len(), self.max_chunk_raw_bytes, "chunk_raw")?;
         }
 
         let compressed = zstd::encode_all(raw.as_slice(), ZSTD_LEVEL)?;
@@ -415,6 +386,11 @@ impl ReplayWriter {
     /// Flushes any trailing partial chunk, writes the metadata JSON block, writes the
     /// fixed-stride footer seek index + per-chunk frame counts, and backfills the 64-byte header.
     pub fn finish(mut self) -> Result<(), ReplayError> {
+        if self.failed {
+            return Err(ReplayError::Malformed(
+                "cannot finish ReplayWriter after a prior chunk flush failure".to_string(),
+            ));
+        }
         self.flush_chunk()?;
         self.file.flush()?;
 
