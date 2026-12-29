@@ -42,10 +42,16 @@ pub struct ClipMeta {
 }
 
 impl ClipMeta {
+    /// Returns `true` when the clip has a strictly positive, finite playback duration.
+    #[inline]
+    pub fn has_valid_duration(&self) -> bool {
+        self.num_frames > 0 && self.frame_rate.is_finite() && self.frame_rate > 0.0
+    }
+
     /// Nominal unscaled duration in seconds (`num_frames / frame_rate`).
     #[inline]
     pub fn length_secs(&self) -> f32 {
-        if self.frame_rate > 0.0 {
+        if self.has_valid_duration() {
             (self.num_frames as f32) / self.frame_rate
         } else {
             0.0
@@ -540,25 +546,32 @@ impl AnimCatalog {
         self.stats
     }
 
-    /// Resolves a clip by `(bank_hash, anim_hash, facing)`:
+    /// Resolves a playable clip by `(bank_hash, anim_hash, facing)`:
     /// 1. For directional facings (`0..8`), finds the first variant whose `facing_mask & facing.bit() != 0`.
     /// 2. For `Facing::None` (or fallback), prefers an omni (`0xff`) variant, then the first variant.
+    /// 3. Rejects invalid/zero-duration clips (`num_frames == 0 || !frame_rate.is_finite() || frame_rate <= 0.0`)
+    ///    as unresolved (`None`).
     pub fn resolve_clip(&self, bank_hash: u32, anim_hash: u32, facing: Facing) -> Option<&ClipMeta> {
         let variants = self.clips.get(&(bank_hash, anim_hash))?;
-        if facing != Facing::None {
+        let candidate = if facing != Facing::None {
             let bit = facing.bit();
-            if let Some(c) = variants.iter().find(|c| (c.facing_mask & bit) != 0) {
-                return Some(c);
-            }
-        }
-        variants
-            .iter()
-            .find(|c| c.facing_mask == 0xff)
-            .or_else(|| variants.first())
+            variants
+                .iter()
+                .find(|c| (c.facing_mask & bit) != 0)
+                .or_else(|| variants.iter().find(|c| c.facing_mask == 0xff))
+                .or_else(|| variants.first())
+        } else {
+            variants
+                .iter()
+                .find(|c| c.facing_mask == 0xff)
+                .or_else(|| variants.first())
+        }?;
+        candidate.has_valid_duration().then_some(candidate)
     }
 
-    /// Resolves a clip by `(bank_hash, anim_hash, facing)` or returns a structured
-    /// [`AnimError::MissingClip`] with human-readable bank/anim names when known.
+    /// Resolves a playable clip by `(bank_hash, anim_hash, facing)` or returns a structured
+    /// [`AnimError::MissingClip`] with human-readable bank/anim names when known (including when
+    /// a stored clip has zero/non-positive duration).
     pub fn require_clip(
         &self,
         bank_hash: u32,
@@ -629,7 +642,50 @@ impl AnimCatalog {
     }
 
     /// Lazily parses 40-byte element transforms for `bank_hash` on first call and returns
-    /// the matching `SymbolTransform` for `(anim_hash, facing, frame, symbol_hash)`.
+    /// the matching `SymbolTransform`, surfacing any lazy I/O, ZIP, or parse failure distinctly
+    /// from genuinely absent symbols (without poisoning the bank symbol cache on error).
+    pub fn try_symbol_transform(
+        &self,
+        bank_hash: u32,
+        anim_hash: u32,
+        facing: Facing,
+        frame: u32,
+        symbol_hash: u32,
+    ) -> Result<Option<SymbolTransform>, AnimError> {
+        let Some(cache) = self.get_or_load_bank_symbols(bank_hash)? else {
+            return Ok(None);
+        };
+        let Some(variants) = cache.clips.get(&anim_hash) else {
+            return Ok(None);
+        };
+        let clip = if facing != Facing::None {
+            let bit = facing.bit();
+            variants
+                .iter()
+                .find(|c| (c.facing_mask & bit) != 0)
+                .or_else(|| variants.iter().find(|c| c.facing_mask == 0xff))
+                .or_else(|| variants.first())
+        } else {
+            variants
+                .iter()
+                .find(|c| c.facing_mask == 0xff)
+                .or_else(|| variants.first())
+        };
+        let Some(clip) = clip else {
+            return Ok(None);
+        };
+        if clip.frames.is_empty() {
+            return Ok(None);
+        }
+        let clamped = (frame as usize).min(clip.frames.len() - 1);
+        Ok(clip.frames[clamped]
+            .iter()
+            .find(|el| el.symbol_hash == symbol_hash)
+            .copied())
+    }
+
+    /// Convenience wrapper over [`AnimCatalog::try_symbol_transform`] returning `None` on absent
+    /// symbols or lazy load errors (never poisoning the cache on transient errors).
     pub fn symbol_transform(
         &self,
         bank_hash: u32,
@@ -638,29 +694,38 @@ impl AnimCatalog {
         frame: u32,
         symbol_hash: u32,
     ) -> Option<SymbolTransform> {
-        let cache = self.get_or_load_bank_symbols(bank_hash)?;
-        let variants = cache.clips.get(&anim_hash)?;
-        let clip = if facing != Facing::None {
-            let bit = facing.bit();
-            variants
-                .iter()
-                .find(|c| (c.facing_mask & bit) != 0)
-                .or_else(|| variants.iter().find(|c| c.facing_mask == 0xff))
-                .or_else(|| variants.first())?
-        } else {
-            variants
-                .iter()
-                .find(|c| c.facing_mask == 0xff)
-                .or_else(|| variants.first())?
+        self.try_symbol_transform(bank_hash, anim_hash, facing, frame, symbol_hash)
+            .ok()
+            .flatten()
+    }
+
+    /// Strict variant of [`AnimCatalog::symbol_world_position`] surfacing lazy archive/parse errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_symbol_world_position(
+        &self,
+        bank_hash: u32,
+        anim_hash: u32,
+        facing: Facing,
+        frame: u32,
+        symbol_hash: u32,
+        world_pos: Vec3,
+        scale: [f32; 3],
+        local_offset: Vec3,
+        basis: &BillboardBasis,
+    ) -> Result<Option<Vec3>, AnimError> {
+        let Some(tf) =
+            self.try_symbol_transform(bank_hash, anim_hash, facing, frame, symbol_hash)?
+        else {
+            return Ok(None);
         };
-        if clip.frames.is_empty() {
-            return None;
-        }
-        let clamped = (frame as usize).min(clip.frames.len() - 1);
-        clip.frames[clamped]
-            .iter()
-            .find(|el| el.symbol_hash == symbol_hash)
-            .copied()
+        Ok(Some(basis.project_symbol_position(
+            tf.m_tx,
+            tf.m_ty,
+            facing,
+            scale,
+            local_offset,
+            world_pos,
+        )))
     }
 
     /// Computes world `(x, y, z)` for `AnimState:GetSymbolPosition(sym, ox, oy, oz)` using
@@ -678,35 +743,39 @@ impl AnimCatalog {
         local_offset: Vec3,
         basis: &BillboardBasis,
     ) -> Option<Vec3> {
-        let tf = self.symbol_transform(bank_hash, anim_hash, facing, frame, symbol_hash)?;
-        Some(basis.project_symbol_position(
-            tf.m_tx,
-            tf.m_ty,
+        self.try_symbol_world_position(
+            bank_hash,
+            anim_hash,
             facing,
+            frame,
+            symbol_hash,
+            world_pos,
             scale,
             local_offset,
-            world_pos,
-        ))
+            basis,
+        )
+        .ok()
+        .flatten()
     }
 
-    fn get_or_load_bank_symbols(&self, bank_hash: u32) -> Option<Arc<BankSymbolCache>> {
-        if let Ok(guard) = self.symbol_cache.read() {
+    fn get_or_load_bank_symbols(&self, bank_hash: u32) -> Result<Option<Arc<BankSymbolCache>>, AnimError> {
+        {
+            let guard = self
+                .symbol_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get(&bank_hash) {
-                return Some(Arc::clone(existing));
+                return Ok(Some(Arc::clone(existing)));
             }
         }
 
-        let sources = self.bank_sources.get(&bank_hash)?;
+        let Some(sources) = self.bank_sources.get(&bank_hash) else {
+            return Ok(None);
+        };
         let mut cache = BankSymbolCache::default();
         for src in sources {
-            let bytes = match read_anim_bin_from_source(src) {
-                Ok(b) => b,
-                Err(_) => continue,
-            };
-            let parsed = match parse_anim_bin_symbols(&bytes) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
+            let bytes = read_anim_bin_from_source(src)?;
+            let parsed = parse_anim_bin_symbols(&bytes)?;
             for clip in parsed {
                 if clip.bank_hash != bank_hash {
                     continue;
@@ -725,10 +794,12 @@ impl AnimCatalog {
         }
 
         let arc = Arc::new(cache);
-        if let Ok(mut guard) = self.symbol_cache.write() {
-            guard.insert(bank_hash, Arc::clone(&arc));
-        }
-        Some(arc)
+        let mut guard = self
+            .symbol_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(bank_hash, Arc::clone(&arc));
+        Ok(Some(arc))
     }
 }
 

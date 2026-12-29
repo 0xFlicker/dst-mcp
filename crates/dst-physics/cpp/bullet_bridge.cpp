@@ -13,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -660,12 +661,22 @@ void dst_bt_set_sphere(DstBulletWorld* w, uint32_t h, float radius) {
 void dst_bt_set_triangle_mesh(DstBulletWorld* w, uint32_t h, const float* flat_xyz, size_t len) {
     BodyRecord* rec = w->get_body(h);
     if (!rec) return;
-    rec->shape_kind = ShapeKind::TriangleMesh;
     rec->y_offset = 0.0f;
+    const size_t n_tris = len / 9;
+    if (n_tris == 0) {
+        rec->shape_kind = ShapeKind::None;
+        rec->radius = 0.0f;
+        rec->height = 0.0f;
+        rec->shape.reset();
+        rec->tri_mesh.reset();
+        w->rebuild_rigid_body(rec);
+        return;
+    }
+    rec->shape_kind = ShapeKind::TriangleMesh;
     auto mesh = std::make_unique<btTriangleMesh>();
     float max_r2 = 0.0f;
-    float max_y = 0.0f;
-    const size_t n_tris = len / 9;
+    float min_y = std::numeric_limits<float>::infinity();
+    float max_y = -std::numeric_limits<float>::infinity();
     for (size_t i = 0; i < n_tris; ++i) {
         const float* p = flat_xyz + i * 9;
         btVector3 v0(p[0], p[1], p[2]);
@@ -677,19 +688,15 @@ void dst_bt_set_triangle_mesh(DstBulletWorld* w, uint32_t h, const float* flat_x
             const float y = p[k * 3 + 1];
             const float z = p[k * 3 + 2];
             max_r2 = std::max(max_r2, x * x + z * z);
+            min_y = std::min(min_y, y);
             max_y = std::max(max_y, y);
         }
     }
     rec->radius = std::sqrt(max_r2);
-    rec->height = max_y;
-    if (n_tris > 0) {
-        rec->shape = std::make_unique<btBvhTriangleMeshShape>(mesh.get(), true, true);
-        rec->shape->setMargin(0.0f);
-        rec->tri_mesh = std::move(mesh);
-    } else {
-        rec->shape.reset();
-        rec->tri_mesh.reset();
-    }
+    rec->height = std::max(max_y - min_y, 0.0f);
+    rec->shape = std::make_unique<btBvhTriangleMeshShape>(mesh.get(), true, true);
+    rec->shape->setMargin(0.0f);
+    rec->tri_mesh = std::move(mesh);
     w->rebuild_rigid_body(rec);
 }
 

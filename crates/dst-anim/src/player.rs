@@ -480,16 +480,15 @@ impl AnimState {
         )
     }
 
-    /// Computes world `(x, y, z)` for `AnimState:GetSymbolPosition(sym, ox, oy, oz)` using
-    /// the server default `BillboardBasis` (`heading=45°`, `pitch=42.857°`, `1/150` scale).
-    pub fn get_symbol_position(
+    /// Strict variant of [`AnimState::get_symbol_position`] surfacing lazy archive/parse errors.
+    pub fn try_get_symbol_position(
         &self,
         catalog: &AnimCatalog,
         symbol_hash: u32,
         world_pos: Vec3,
         local_offset: Vec3,
-    ) -> Option<Vec3> {
-        self.get_symbol_position_with_basis(
+    ) -> Result<Option<Vec3>, AnimError> {
+        self.try_get_symbol_position_with_basis(
             catalog,
             symbol_hash,
             world_pos,
@@ -498,16 +497,17 @@ impl AnimState {
         )
     }
 
-    pub fn get_symbol_position_with_basis(
+    /// Strict variant of [`AnimState::get_symbol_position_with_basis`] surfacing lazy archive/parse errors.
+    pub fn try_get_symbol_position_with_basis(
         &self,
         catalog: &AnimCatalog,
         symbol_hash: u32,
         world_pos: Vec3,
         local_offset: Vec3,
         basis: &BillboardBasis,
-    ) -> Option<Vec3> {
+    ) -> Result<Option<Vec3>, AnimError> {
         let frame = self.get_current_animation_frame(catalog).max(0) as u32;
-        catalog.symbol_world_position(
+        catalog.try_symbol_world_position(
             self.bank_hash,
             self.current_anim_hash,
             self.facing,
@@ -518,6 +518,39 @@ impl AnimState {
             local_offset,
             basis,
         )
+    }
+
+    /// Computes world `(x, y, z)` for `AnimState:GetSymbolPosition(sym, ox, oy, oz)` using
+    /// the server default `BillboardBasis` (`heading=45°`, `pitch=42.857°`, `1/150` scale).
+    pub fn get_symbol_position(
+        &self,
+        catalog: &AnimCatalog,
+        symbol_hash: u32,
+        world_pos: Vec3,
+        local_offset: Vec3,
+    ) -> Option<Vec3> {
+        self.try_get_symbol_position(catalog, symbol_hash, world_pos, local_offset)
+            .ok()
+            .flatten()
+    }
+
+    pub fn get_symbol_position_with_basis(
+        &self,
+        catalog: &AnimCatalog,
+        symbol_hash: u32,
+        world_pos: Vec3,
+        local_offset: Vec3,
+        basis: &BillboardBasis,
+    ) -> Option<Vec3> {
+        self.try_get_symbol_position_with_basis(
+            catalog,
+            symbol_hash,
+            world_pos,
+            local_offset,
+            basis,
+        )
+        .ok()
+        .flatten()
     }
 
     // --- Core Step State Machine ---
@@ -676,33 +709,47 @@ impl AnimState {
             return Err(self.record_missing_clip(catalog, self.current_anim_hash, scenario));
         }
 
-        self.last_missing_clip = None;
-        self.time_secs += dt * self.delta_time_mult;
+        let next_time = self.time_secs + dt * self.delta_time_mult;
 
-        if self.time_secs + COMPLETION_EPS_SECS >= length {
+        if next_time + COMPLETION_EPS_SECS >= length {
             if !self.queue.is_empty() {
+                // Validate the next queued clip (and its duration) BEFORE popping the queue or
+                // emitting AnimOver (F-017): never consume an unresolved queued clip.
+                let next = self.queue[0];
+                if catalog
+                    .resolve_clip(self.bank_hash, next.anim_hash, self.facing)
+                    .is_none()
+                {
+                    return Err(self.record_missing_clip(catalog, next.anim_hash, scenario));
+                }
                 // Switch clip BEFORE emitting AnimOver so direct listeners observe the new clip
                 // at frame 0 with `AnimDone() == false` (live-verified `#17` §6.2).
-                let next = self.queue.remove(0);
+                self.queue.remove(0);
                 self.current_anim_hash = next.anim_hash;
                 self.current_anim_name.clear();
                 self.current_looping = next.looping;
                 self.time_secs = 0.0;
                 self.percent_mode = false;
                 self.anim_done = false;
+                self.last_missing_clip = None;
                 out_events.push(AnimEventKind::AnimOver);
             } else if self.current_looping {
                 // Wrap back to 0.0 and permanently latch `anim_done = true` (live-verified `#17`).
                 self.time_secs = 0.0;
                 self.anim_done = true;
+                self.last_missing_clip = None;
                 out_events.push(AnimEventKind::AnimOver);
             } else {
                 // Non-looping single/final clip clamps at end and emits BOTH events.
                 self.time_secs = length;
                 self.anim_done = true;
+                self.last_missing_clip = None;
                 out_events.push(AnimEventKind::AnimOver);
                 out_events.push(AnimEventKind::AnimQueueOver);
             }
+        } else {
+            self.time_secs = next_time;
+            self.last_missing_clip = None;
         }
         Ok(())
     }

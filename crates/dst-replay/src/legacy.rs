@@ -885,7 +885,7 @@ fn import_combat_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader,
         .enumerate()
         .map(|(i, f)| parse_combat_frame(f, i, false))
         .collect();
-    validate_monotonic_ticks(&frames)?;
+    validate_chronology(&frames)?;
     if let Some(evs) = val.get("events").and_then(Value::as_array) {
         attach_top_level_events(&mut frames, evs);
     }
@@ -928,7 +928,7 @@ fn import_ag_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader, Rep
         .enumerate()
         .map(|(i, f)| parse_combat_frame(f, i, false))
         .collect();
-    validate_monotonic_ticks(&frames)?;
+    validate_chronology(&frames)?;
     if let Some(evs) = val.get("events").and_then(Value::as_array) {
         attach_top_level_events(&mut frames, evs);
     }
@@ -1017,7 +1017,18 @@ fn import_heuristic_trace_json(val: &Value, label_hint: &str) -> Result<ReplayRe
         });
     }
 
+    validate_chronology(&frames)?;
     Ok(ReplayReader::from_frames(meta, static_world, frames))
+}
+
+fn has_native_frame_markers(v: &Value) -> bool {
+    v.get("world_env").is_some()
+        || v.get("player").is_some()
+        || v.get("entities").is_some()
+        || v.get("tile_deltas").is_some()
+        || v.get("fog_deltas").is_some()
+        || v.get("rl_step").is_some()
+        || v.get("map_overlay").is_some()
 }
 
 fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, ReplayError> {
@@ -1038,6 +1049,7 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
 
     let mut frames = Vec::new();
     let mut t0: Option<f64> = None;
+    let mut is_native_jsonl = false;
 
     for (line_no, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -1070,6 +1082,7 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
                     line_no + 1
                 ))
             })?;
+            is_native_jsonl = true;
             continue;
         }
         if val_str(&val, "type") == Some("header") {
@@ -1111,8 +1124,10 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             val
         };
 
-        // Recognized native `ReplayFrame` JSONL records must deserialize cleanly; never silently drop!
-        if merged.get("world_env").is_some() && merged.get("entities").is_some() {
+        // Any file declared with native `type:"meta"` OR any record carrying ANY native
+        // ReplayFrame marker (`world_env`, `player`, `entities`, `tile_deltas`, `fog_deltas`,
+        // `rl_step`, `map_overlay`) without legacy `p` MUST parse strictly as ReplayFrame!
+        if is_native_jsonl || (merged.get("p").is_none() && has_native_frame_markers(&merged)) {
             let native_frame = serde_json::from_value::<ReplayFrame>(merged).map_err(|e| {
                 ReplayError::LegacyImport(format!(
                     "line {}: malformed native ReplayFrame: {e}",
@@ -1146,15 +1161,22 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
         ));
     }
 
-    // Preserve recorded ticks and fail explicitly if chronology goes backward.
-    validate_monotonic_ticks(&frames)?;
+    // Preserve recorded ticks & timestamps and fail explicitly on non-monotonic chronology.
+    validate_chronology(&frames)?;
 
     Ok(ReplayReader::from_frames(meta, static_world, frames))
 }
 
-fn validate_monotonic_ticks(frames: &[ReplayFrame]) -> Result<(), ReplayError> {
+fn validate_chronology(frames: &[ReplayFrame]) -> Result<(), ReplayError> {
     let mut prev_tick: Option<u32> = None;
+    let mut prev_sim_t: Option<f64> = None;
     for f in frames {
+        if !f.sim_t.is_finite() {
+            return Err(ReplayError::LegacyImport(format!(
+                "non-finite sim_t at tick {}",
+                f.tick
+            )));
+        }
         if let Some(prev) = prev_tick {
             if f.tick < prev {
                 return Err(ReplayError::NonMonotonicTick {
@@ -1163,7 +1185,16 @@ fn validate_monotonic_ticks(frames: &[ReplayFrame]) -> Result<(), ReplayError> {
                 });
             }
         }
+        if let Some(pt) = prev_sim_t {
+            if f.sim_t + 1e-6 < pt {
+                return Err(ReplayError::LegacyImport(format!(
+                    "non-monotonic sim_t {:.6} after {:.6} at tick {}",
+                    f.sim_t, pt, f.tick
+                )));
+            }
+        }
         prev_tick = Some(f.tick);
+        prev_sim_t = Some(f.sim_t);
     }
     Ok(())
 }

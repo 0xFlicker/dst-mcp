@@ -41,11 +41,12 @@ pub use sim_bridge::{
     MapUNetSimSummary, SimTrialSummary, WitnessedPoiMemory,
 };
 pub use zero_cheat::{
-    ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem, ClientInventorySnap,
-    ClientLootSnap, ClientPlayerSnap, ClientRevealedTile, ClientWitnessedPoi, ClientWorldEnv,
-    LocalObstacle, ZeroCheatView, AG_V2_ENGINE_FP, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM,
-    AG_V2_SCHEMA_HASH, AG_V2_SCHEMA_VERSION, AG_V2_VERB_ACTIONS, CLEARANCE_MAX_DIST,
-    COMBAT_V2_ATTACK_SLOT_OFFSET, COMBAT_V2_ENGINE_FP, COMBAT_V2_LOOT_SLOT_OFFSET,
-    COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_NUM_SPECIES, COMBAT_V2_OBS_DIM, COMBAT_V2_SCHEMA_HASH,
-    COMBAT_V2_SCHEMA_VERSION, COMBAT_V2_VERB_ACTIONS, DEFAULT_ENTITY_OBS_RANGE,
+    AgV2ObsTracker, ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem,
+    ClientInventorySnap, ClientLootSnap, ClientPlayerSnap, ClientRevealedTile, ClientWitnessedPoi,
+    ClientWorldEnv, CombatV2ObsTracker, LocalObstacle, ZeroCheatView, AG_V2_ENGINE_FP,
+    AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_SCHEMA_HASH, AG_V2_SCHEMA_VERSION, AG_V2_VERB_ACTIONS,
+    CLEARANCE_MAX_DIST, COMBAT_V2_ATTACK_SLOT_OFFSET, COMBAT_V2_ENGINE_FP,
+    COMBAT_V2_LOOT_SLOT_OFFSET, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_NUM_SPECIES, COMBAT_V2_OBS_DIM,
+    COMBAT_V2_SCHEMA_HASH, COMBAT_V2_SCHEMA_VERSION, COMBAT_V2_VERB_ACTIONS,
+    DEFAULT_ENTITY_OBS_RANGE,
 };

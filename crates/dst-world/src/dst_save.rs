@@ -62,7 +62,8 @@ pub struct WorldClockSnapshot {
     pub moisture: f32,
     pub wetness: f32,
     pub precip_type: String,
-    pub temperature: f32,
+    /// Explicitly parsed world temperature (`None` when omitted; preserves valid `0.0°` freezing!).
+    pub temperature: Option<f32>,
     pub snow_level: f32,
 }
 
@@ -103,6 +104,13 @@ impl WorldClockSnapshot {
                 "inconsistent saved clock: is_fullmoon=true during phase {:?}",
                 self.phase
             )));
+        }
+        if let Some(temp) = self.temperature {
+            if !temp.is_finite() {
+                return Err(WorldError::SaveParse(format!(
+                    "non-finite saved world temperature {temp}"
+                )));
+            }
         }
         Ok(())
     }
@@ -368,7 +376,7 @@ pub fn parse_dst_save_bytes(
     }
 
     let mut roads = RoadManager::new();
-    roads.load_polylines(&road_polylines);
+    roads.try_load_polylines(&road_polylines)?;
 
     let mut creep = GroundCreep::new(width, height);
     if let Some(gc_str) = groundcreep_b64.as_deref() {
@@ -727,7 +735,7 @@ fn parse_world_network_clock(inner: &str) -> WorldClockSnapshot {
                             "preciptype" => {
                                 snap.precip_type = parse_lua_string(wv).unwrap_or_default();
                             }
-                            "temperature" => snap.temperature = parse_lua_f32(wv).unwrap_or(0.0),
+                            "temperature" => snap.temperature = parse_lua_f32(wv),
                             "snowlevel" => snap.snow_level = parse_lua_f32(wv).unwrap_or(0.0),
                             _ => {}
                         }

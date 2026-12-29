@@ -13,6 +13,8 @@
 //! - **Bounded allocation:** `MAX_POOL_ENVS` + checked buffer sizes + `try_reserve_exact` reject
 //!   excessive `num_envs` cleanly without aborting.
 
+use std::mem::MaybeUninit;
+
 use dst_core::{DeterministicRng, Guid, Vec3, PLAYER_REVEAL_RADIUS, TICK_DT_F32};
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, RoadManager, ShardKind,
@@ -22,13 +24,14 @@ use rayon::prelude::*;
 
 use crate::error::RlError;
 use crate::latency::{
-    translate_ag_action, translate_combat_action, ClientRpc, LatencyConfig, ObsDelayRing,
+    try_translate_ag_action, try_translate_combat_action, ClientRpc, LatencyConfig, ObsDelayRing,
     QueuedRpc, RpcDelayQueue,
 };
 use crate::zero_cheat::{
-    ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientPlayerSnap, ClientWorldEnv,
-    LocalObstacle, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS,
-    COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
+    AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientPlayerSnap,
+    ClientWorldEnv, CombatV2ObsTracker, LocalObstacle, ZeroCheatView, AG_V2_MOVE_ACTIONS,
+    AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM,
+    COMBAT_V2_VERB_ACTIONS,
 };
 
 /// Hard ceiling on parallel environments per `SimPool` (`F-042`).
@@ -133,6 +136,8 @@ struct WorkerEnv {
 
     // Delivered client-observable delayed view handed to the actor/encoder.
     delivered_view: ZeroCheatView,
+    combat_tracker: CombatV2ObsTracker,
+    ag_tracker: AgV2ObsTracker,
     due_buf: Vec<QueuedRpc>,
 }
 
@@ -185,6 +190,8 @@ impl WorkerEnv {
             auth_hazards: Vec::new(),
             auth_loot: Vec::new(),
             delivered_view: ZeroCheatView::default(),
+            combat_tracker: CombatV2ObsTracker::new(),
+            ag_tracker: AgV2ObsTracker::new(),
             due_buf: Vec::new(),
         };
         env.reset(seed);
@@ -195,6 +202,8 @@ impl WorkerEnv {
         self.rng = DeterministicRng::seed_from_u64(seed);
         self.rpc_queue = RpcDelayQueue::new(self.rpc_queue.config(), seed ^ 0x9E37_79B9_7F4A_7C15);
         self.obs_ring.clear();
+        self.combat_tracker.reset();
+        self.ag_tracker.reset();
         self.explorer.reset();
         self.lights = if self.shard == ShardKind::Caves {
             let mut lw = LightWorld::new_dark();
@@ -358,18 +367,15 @@ impl WorkerEnv {
         view
     }
 
-    /// Executes one policy step (`ticks_per_step` 30 Hz ticks), returning `(reward, done)`.
+    /// Executes one pre-validated policy step (`ticks_per_step` 30 Hz ticks), returning `(reward, done)`.
     ///
-    /// - Translates commands against `delivered_view` (actor-visible delayed state).
+    /// - Receives already-validated `rpcs` translated against `delivered_view` before ANY worker
+    ///   in the pool is mutated (`F-013`).
     /// - Enqueues RPCs at `self.tick`, then for each sim tick drains due RPCs at `self.tick`
     ///   BEFORE integrating motion and BEFORE incrementing `self.tick += 1` (`F-010`).
     /// - Records a fresh zero-cheat snapshot into `ObsDelayRing` on EVERY sim tick (`F-009`).
     /// - Computes termination strictly from authoritative encounter state (`F-007`/`F-008`).
-    fn step(&mut self, move_dir: u8, verb: u8) -> (f32, bool) {
-        let rpcs = match self.mode {
-            PoolMode::CombatV2 => translate_combat_action(move_dir, verb, &self.delivered_view),
-            PoolMode::AgV2 => translate_ag_action(move_dir, verb, &self.delivered_view),
-        };
+    fn step_with_rpcs(&mut self, rpcs: Vec<ClientRpc>) -> (f32, bool) {
         for rpc in rpcs {
             self.rpc_queue.enqueue(self.tick, rpc);
         }
@@ -462,19 +468,26 @@ impl WorkerEnv {
         (reward, done)
     }
 
-    fn write_encoded(&self, obs_slice: &mut [f32], move_mask: &mut [u8], verb_mask: &mut [u8]) {
+    fn write_encoded(
+        &mut self,
+        obs_slice: &mut [f32],
+        move_mask: &mut [u8],
+        verb_mask: &mut [u8],
+    ) {
         match self.mode {
             PoolMode::CombatV2 => {
                 let o: &mut [f32; COMBAT_V2_OBS_DIM] = obs_slice.try_into().unwrap();
                 let mm: &mut [u8; COMBAT_V2_MOVE_ACTIONS] = move_mask.try_into().unwrap();
                 let vm: &mut [u8; COMBAT_V2_VERB_ACTIONS] = verb_mask.try_into().unwrap();
-                self.delivered_view.encode_combat_v2(o, mm, vm);
+                self.combat_tracker
+                    .encode_frame(&self.delivered_view, o, mm, vm);
             }
             PoolMode::AgV2 => {
                 let o: &mut [f32; AG_V2_OBS_DIM] = obs_slice.try_into().unwrap();
                 let mm: &mut [u8; AG_V2_MOVE_ACTIONS] = move_mask.try_into().unwrap();
                 let vm: &mut [u8; AG_V2_VERB_ACTIONS] = verb_mask.try_into().unwrap();
-                self.delivered_view.encode_ag_v2(o, mm, vm);
+                self.ag_tracker
+                    .encode_frame(&self.delivered_view, o, mm, vm);
             }
         }
     }
@@ -651,7 +664,35 @@ impl SimPool {
         Ok(())
     }
 
-    /// Steps all environments in parallel via `rayon`, writing observations, masks, rewards & dones.
+    fn validate_and_plan_rpcs(
+        &self,
+        move_actions: &[u8],
+        verb_actions: &[u8],
+    ) -> Result<Vec<Vec<ClientRpc>>, RlError> {
+        let n = self.cfg.num_envs;
+        let mut planned = Vec::with_capacity(n);
+        for i in 0..n {
+            let rpcs = match self.cfg.mode {
+                PoolMode::CombatV2 => try_translate_combat_action(
+                    move_actions[i],
+                    verb_actions[i],
+                    None,
+                    None,
+                    &self.envs[i].delivered_view,
+                )?,
+                PoolMode::AgV2 => try_translate_ag_action(
+                    move_actions[i],
+                    verb_actions[i],
+                    &self.envs[i].delivered_view,
+                )?,
+            };
+            planned.push(rpcs);
+        }
+        Ok(planned)
+    }
+
+    /// Steps all environments in parallel via `rayon`, validating every action BEFORE mutating any
+    /// worker (`F-013`) and writing observations, masks, rewards & dones.
     pub fn step(
         &mut self,
         move_actions: &[u8],
@@ -670,22 +711,73 @@ impl SimPool {
             )));
         }
 
+        // F-013: Pre-validate and translate ALL actions before mutating any worker environment.
+        let planned_rpcs = self.validate_and_plan_rpcs(move_actions, verb_actions)?;
+
         let obs_dim = self.obs_dim();
         let move_dim = self.move_dim();
         let verb_dim = self.verb_dim();
 
         self.envs
             .par_iter_mut()
+            .zip(planned_rpcs.into_par_iter())
             .zip(self.obs_buf.par_chunks_exact_mut(obs_dim))
             .zip(self.move_mask_buf.par_chunks_exact_mut(move_dim))
             .zip(self.verb_mask_buf.par_chunks_exact_mut(verb_dim))
             .zip(rewards_out.par_iter_mut())
             .zip(dones_out.par_iter_mut())
-            .enumerate()
-            .for_each(|(i, (((((env, obs), mm), vm), rew), done))| {
-                let (r, d) = env.step(move_actions[i], verb_actions[i]);
+            .for_each(|((((((env, rpcs), obs), mm), vm), rew), done)| {
+                let (r, d) = env.step_with_rpcs(rpcs);
                 *rew = r;
                 *done = u8::from(d);
+                env.write_encoded(obs, mm, vm);
+            });
+
+        Ok(())
+    }
+
+    /// Steps all environments in parallel into potentially uninitialized output buffers (`F-041`),
+    /// validating every action BEFORE mutating any worker or output slot (`F-013`).
+    ///
+    /// On `Ok(())`, every element of `rewards_out` and `dones_out` is guaranteed initialized.
+    /// On `Err(_)`, no worker environment is mutated.
+    pub fn step_into_uninit(
+        &mut self,
+        move_actions: &[u8],
+        verb_actions: &[u8],
+        rewards_out: &mut [MaybeUninit<f32>],
+        dones_out: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        let n = self.cfg.num_envs;
+        if move_actions.len() != n
+            || verb_actions.len() != n
+            || rewards_out.len() != n
+            || dones_out.len() != n
+        {
+            return Err(RlError::Pool(format!(
+                "action/output slices must all have length num_envs ({n})"
+            )));
+        }
+
+        // F-013: Pre-validate and translate ALL actions before mutating any worker or output slot.
+        let planned_rpcs = self.validate_and_plan_rpcs(move_actions, verb_actions)?;
+
+        let obs_dim = self.obs_dim();
+        let move_dim = self.move_dim();
+        let verb_dim = self.verb_dim();
+
+        self.envs
+            .par_iter_mut()
+            .zip(planned_rpcs.into_par_iter())
+            .zip(self.obs_buf.par_chunks_exact_mut(obs_dim))
+            .zip(self.move_mask_buf.par_chunks_exact_mut(move_dim))
+            .zip(self.verb_mask_buf.par_chunks_exact_mut(verb_dim))
+            .zip(rewards_out.par_iter_mut())
+            .zip(dones_out.par_iter_mut())
+            .for_each(|((((((env, rpcs), obs), mm), vm), rew), done)| {
+                let (r, d) = env.step_with_rpcs(rpcs);
+                rew.write(r);
+                done.write(u8::from(d));
                 env.write_encoded(obs, mm, vm);
             });
 
@@ -697,7 +789,7 @@ impl SimPool {
         let move_dim = self.move_dim();
         let verb_dim = self.verb_dim();
         self.envs
-            .par_iter()
+            .par_iter_mut()
             .zip(self.obs_buf.par_chunks_exact_mut(obs_dim))
             .zip(self.move_mask_buf.par_chunks_exact_mut(move_dim))
             .zip(self.verb_mask_buf.par_chunks_exact_mut(verb_dim))

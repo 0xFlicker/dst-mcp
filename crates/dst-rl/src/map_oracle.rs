@@ -562,14 +562,16 @@ impl MapOracle for HeuristicFrontierOracle {
                 },
             );
         }
-        Ok(MapPredictResponse {
+        let resp = MapPredictResponse {
             backend: "heuristic_geodesic".to_string(),
             shard: req.shard.clone(),
             taxonomy_hash: TAXONOMY_HASH.to_string(),
             revealed_tiles: req.revealed_tiles.len(),
             latency_ms: 0.0,
             predictions,
-        })
+        };
+        resp.validate_requested_targets(&req.targets)?;
+        Ok(resp)
     }
 }
 
@@ -649,7 +651,10 @@ impl MapOracle for HttpMapUNetOracle {
             .read_to_string()
             .map_err(|e| RlError::Http(e.to_string()))?;
         let raw: JsonValue = serde_json::from_str(&text)?;
-        parse_map_predict_response(&raw, "http_1to1", &req.shard, req.revealed_tiles.len())
+        let parsed =
+            parse_map_predict_response(&raw, "http_1to1", &req.shard, req.revealed_tiles.len())?;
+        parsed.validate_requested_targets(&req.targets)?;
+        Ok(parsed)
     }
 }
 
@@ -776,17 +781,57 @@ impl LuaMobileUNetOracle {
     }
 }
 
+/// In Lua 5.1, an empty table `{}` is indistinguishable between an empty array and an empty
+/// object, so `lua_to_json` converts `{}` to `JsonValue::Object({})`. Inside
+/// [`LuaMobileUNetOracle::predict`] only, normalize empty objects under known array fields
+/// (`peaks`, `ranked_frontiers`, `oracle_overlay.heat`) to `JsonValue::Array([])` while keeping
+/// [`parse_map_predict_response`] strictly typed for external HTTP JSON responses (`F-044`).
+fn normalize_lua_empty_array_fields(raw: &mut JsonValue) {
+    let Some(preds) = raw.get_mut("predictions").and_then(|v| v.as_object_mut()) else {
+        return;
+    };
+    for entry in preds.values_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        for key in ["peaks", "ranked_frontiers"] {
+            if let Some(val) = obj.get_mut(key) {
+                if val.as_object().is_some_and(|m| m.is_empty()) {
+                    *val = JsonValue::Array(Vec::new());
+                }
+            }
+        }
+        if let Some(heat) = obj
+            .get_mut("oracle_overlay")
+            .and_then(|ov| ov.as_object_mut())
+            .and_then(|ov| ov.get_mut("heat"))
+        {
+            if heat.as_object().is_some_and(|m| m.is_empty()) {
+                *heat = JsonValue::Array(Vec::new());
+            }
+        }
+    }
+}
+
 impl MapOracle for LuaMobileUNetOracle {
     fn predict(&mut self, req: &MapPredictRequest) -> Result<MapPredictResponse, RlError> {
         let wire = req.to_wire_json();
         let lua_req = json_to_lua(&self.lua, &wire)?;
         let f: Function = self.lua.registry_value(&self.predict_sync_fn)?;
         let lua_resp: mlua::Value = f.call(lua_req)?;
-        let raw = lua_to_json(lua_resp)?;
+        let mut raw = lua_to_json(lua_resp)?;
         if let Some(err) = raw.get("error").and_then(|v| v.as_str()) {
             return Err(RlError::MapOracle(err.to_string()));
         }
-        parse_map_predict_response(&raw, "lua_mobile_unet64", &req.shard, req.revealed_tiles.len())
+        normalize_lua_empty_array_fields(&mut raw);
+        let parsed = parse_map_predict_response(
+            &raw,
+            "lua_mobile_unet64",
+            &req.shard,
+            req.revealed_tiles.len(),
+        )?;
+        parsed.validate_requested_targets(&req.targets)?;
+        Ok(parsed)
     }
 }
 
@@ -806,6 +851,20 @@ fn checked_f32_opt(val: Option<&JsonValue>, default: f32, field: &str) -> Result
     match val {
         None | Some(JsonValue::Null) => Ok(default),
         Some(_) => checked_f32_val(val, field),
+    }
+}
+
+impl MapPredictResponse {
+    /// Verifies that every requested target is present in `self.predictions` (`F-044`).
+    pub fn validate_requested_targets(&self, requested: &[String]) -> Result<(), RlError> {
+        for t in requested {
+            if !self.predictions.contains_key(t) {
+                return Err(RlError::MapOracle(format!(
+                    "MapUNet response missing requested target {t:?}"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -846,16 +905,20 @@ pub fn parse_map_predict_response(
         )));
     }
 
-    let backend = raw
-        .get("backend")
-        .and_then(|v| v.as_str())
-        .unwrap_or(default_backend)
-        .to_string();
-    let revealed_tiles = raw
-        .get("revealed_tiles")
-        .and_then(|v| v.as_u64())
-        .map(|n| n as usize)
-        .unwrap_or(revealed_fallback);
+    let backend = match raw.get("backend") {
+        None | Some(JsonValue::Null) => default_backend.to_string(),
+        Some(v) => v
+            .as_str()
+            .ok_or_else(|| RlError::MapOracle("non-string backend field".to_string()))?
+            .to_string(),
+    };
+    let revealed_tiles = match raw.get("revealed_tiles") {
+        None | Some(JsonValue::Null) => revealed_fallback,
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| RlError::MapOracle("non-integer revealed_tiles field".to_string()))?
+            as usize,
+    };
     let latency_ms = match raw.get("latency_ms") {
         None | Some(JsonValue::Null) => 0.0,
         Some(v) => {
@@ -883,82 +946,167 @@ pub fn parse_map_predict_response(
 
     let mut predictions = HashMap::with_capacity(preds.len());
     for (query, entry) in preds {
-        if !entry.is_object() {
+        let Some(entry_obj) = entry.as_object() else {
             return Err(RlError::MapOracle(format!(
                 "prediction entry for {query:?} must be an object"
             )));
+        };
+        if entry_obj.is_empty() {
+            return Err(RlError::MapOracle(format!(
+                "prediction entry for {query:?} must not be empty"
+            )));
         }
-        let channel = entry
-            .get("channel")
-            .and_then(|v| v.as_str())
-            .unwrap_or(query)
-            .to_string();
-        let kind = entry
-            .get("kind")
-            .and_then(|v| v.as_str())
-            .unwrap_or("poi")
-            .to_string();
-        let max_fog_prob = checked_f32_opt(entry.get("max_fog_prob"), 0.0, "max_fog_prob")?;
+        let has_peaks_key = entry_obj.contains_key("peaks");
+        let has_frontiers_key = entry_obj.contains_key("ranked_frontiers");
+        if !has_peaks_key && !has_frontiers_key {
+            return Err(RlError::MapOracle(format!(
+                "prediction entry for {query:?} must include 'peaks' and/or 'ranked_frontiers'"
+            )));
+        }
+
+        let channel = match entry_obj.get("channel") {
+            None | Some(JsonValue::Null) => query.clone(),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| {
+                    RlError::MapOracle(format!("prediction {query:?} has non-string channel"))
+                })?
+                .to_string(),
+        };
+        let kind = match entry_obj.get("kind") {
+            None | Some(JsonValue::Null) => "poi".to_string(),
+            Some(v) => v
+                .as_str()
+                .ok_or_else(|| {
+                    RlError::MapOracle(format!("prediction {query:?} has non-string kind"))
+                })?
+                .to_string(),
+        };
+        let max_fog_prob = checked_f32_opt(entry_obj.get("max_fog_prob"), 0.0, "max_fog_prob")?;
 
         let mut peaks = Vec::new();
-        if let Some(arr) = entry.get("peaks").and_then(|v| v.as_array()) {
-            for p in arr {
-                let tile_x = p
-                    .get("tile_x")
-                    .and_then(|v| v.as_i64())
-                    .map(|n| i32::try_from(n).map_err(|_| RlError::MapOracle("tile_x overflow".into())))
-                    .transpose()?
-                    .unwrap_or(0);
-                let tile_y = p
-                    .get("tile_y")
-                    .and_then(|v| v.as_i64())
-                    .map(|n| i32::try_from(n).map_err(|_| RlError::MapOracle("tile_y overflow".into())))
-                    .transpose()?
-                    .unwrap_or(0);
+        if let Some(raw_peaks) = entry_obj.get("peaks") {
+            let arr = raw_peaks.as_array().ok_or_else(|| {
+                RlError::MapOracle(format!("prediction {query:?} 'peaks' must be an array"))
+            })?;
+            for (idx, p) in arr.iter().enumerate() {
+                let Some(po) = p.as_object() else {
+                    return Err(RlError::MapOracle(format!(
+                        "prediction {query:?} peaks[{idx}] must be an object"
+                    )));
+                };
+                let tile_x = match po.get("tile_x") {
+                    None | Some(JsonValue::Null) => 0,
+                    Some(v) => {
+                        let n = v.as_i64().ok_or_else(|| {
+                            RlError::MapOracle(format!(
+                                "prediction {query:?} peaks[{idx}].tile_x must be an integer"
+                            ))
+                        })?;
+                        i32::try_from(n).map_err(|_| {
+                            RlError::MapOracle(format!(
+                                "prediction {query:?} peaks[{idx}].tile_x overflow"
+                            ))
+                        })?
+                    }
+                };
+                let tile_y = match po.get("tile_y") {
+                    None | Some(JsonValue::Null) => 0,
+                    Some(v) => {
+                        let n = v.as_i64().ok_or_else(|| {
+                            RlError::MapOracle(format!(
+                                "prediction {query:?} peaks[{idx}].tile_y must be an integer"
+                            ))
+                        })?;
+                        i32::try_from(n).map_err(|_| {
+                            RlError::MapOracle(format!(
+                                "prediction {query:?} peaks[{idx}].tile_y overflow"
+                            ))
+                        })?
+                    }
+                };
                 peaks.push(MapPeak {
-                    x: checked_f32_val(p.get("x"), "peak.x")?,
-                    z: checked_f32_val(p.get("z"), "peak.z")?,
+                    x: checked_f32_val(po.get("x"), "peak.x")?,
+                    z: checked_f32_val(po.get("z"), "peak.z")?,
                     tile_x,
                     tile_y,
-                    probability: checked_f32_val(p.get("probability"), "peak.probability")?,
+                    probability: checked_f32_val(po.get("probability"), "peak.probability")?,
                 });
             }
         }
 
         let mut ranked_frontiers = Vec::new();
-        if let Some(arr) = entry.get("ranked_frontiers").and_then(|v| v.as_array()) {
-            for rf in arr {
+        if let Some(raw_frontiers) = entry_obj.get("ranked_frontiers") {
+            let arr = raw_frontiers.as_array().ok_or_else(|| {
+                RlError::MapOracle(format!(
+                    "prediction {query:?} 'ranked_frontiers' must be an array"
+                ))
+            })?;
+            for (idx, rf) in arr.iter().enumerate() {
+                let Some(rfo) = rf.as_object() else {
+                    return Err(RlError::MapOracle(format!(
+                        "prediction {query:?} ranked_frontiers[{idx}] must be an object"
+                    )));
+                };
+                let branch_id = match rfo.get("branch_id") {
+                    None | Some(JsonValue::Null) => None,
+                    Some(v) => Some(
+                        v.as_str()
+                            .ok_or_else(|| {
+                                RlError::MapOracle(format!(
+                                    "prediction {query:?} ranked_frontiers[{idx}].branch_id must be a string"
+                                ))
+                            })?
+                            .to_string(),
+                    ),
+                };
                 ranked_frontiers.push(RankedFrontier {
-                    x: checked_f32_val(rf.get("x"), "frontier.x")?,
-                    z: checked_f32_val(rf.get("z"), "frontier.z")?,
-                    score: checked_f32_val(rf.get("score"), "frontier.score")?,
+                    x: checked_f32_val(rfo.get("x"), "frontier.x")?,
+                    z: checked_f32_val(rfo.get("z"), "frontier.z")?,
+                    score: checked_f32_val(rfo.get("score"), "frontier.score")?,
                     travel_tiles: checked_f32_opt(
-                        rf.get("travel_tiles").or_else(|| rf.get("geodesic_tiles")),
+                        rfo.get("travel_tiles").or_else(|| rfo.get("geodesic_tiles")),
                         0.0,
                         "frontier.travel_tiles",
                     )?,
-                    branch_id: rf
-                        .get("branch_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
+                    branch_id,
                 });
             }
         }
 
         let mut heat_cells = Vec::new();
-        if let Some(heat) = entry
-            .get("oracle_overlay")
-            .and_then(|o| o.get("heat"))
-            .and_then(|v| v.as_array())
-        {
-            for cell in heat {
-                if let Some(tri) = cell.as_array() {
-                    if tri.len() >= 3 {
-                        heat_cells.push(OracleHeatCell {
-                            x: checked_f32_val(tri.first(), "heat.x")?,
-                            z: checked_f32_val(tri.get(1), "heat.z")?,
-                            probability: checked_f32_val(tri.get(2), "heat.prob")?,
-                        });
+        if let Some(raw_overlay) = entry_obj.get("oracle_overlay") {
+            if !raw_overlay.is_null() {
+                let ov_obj = raw_overlay.as_object().ok_or_else(|| {
+                    RlError::MapOracle(format!(
+                        "prediction {query:?} 'oracle_overlay' must be an object"
+                    ))
+                })?;
+                if let Some(raw_heat) = ov_obj.get("heat") {
+                    if !raw_heat.is_null() {
+                        let heat_arr = raw_heat.as_array().ok_or_else(|| {
+                            RlError::MapOracle(format!(
+                                "prediction {query:?} 'oracle_overlay.heat' must be an array"
+                            ))
+                        })?;
+                        for (idx, cell) in heat_arr.iter().enumerate() {
+                            let tri = cell.as_array().ok_or_else(|| {
+                                RlError::MapOracle(format!(
+                                    "prediction {query:?} heat[{idx}] must be an array [x, z, prob]"
+                                ))
+                            })?;
+                            if tri.len() < 3 {
+                                return Err(RlError::MapOracle(format!(
+                                    "prediction {query:?} heat[{idx}] must have >= 3 elements, got {}",
+                                    tri.len()
+                                )));
+                            }
+                            heat_cells.push(OracleHeatCell {
+                                x: checked_f32_val(tri.first(), "heat.x")?,
+                                z: checked_f32_val(tri.get(1), "heat.z")?,
+                                probability: checked_f32_val(tri.get(2), "heat.prob")?,
+                            });
+                        }
                     }
                 }
             }

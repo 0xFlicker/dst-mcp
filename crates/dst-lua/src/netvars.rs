@@ -53,9 +53,12 @@ impl NetVarKind {
     pub fn default_value(self) -> NetVarValue {
         match self {
             Self::Bool => NetVarValue::Bool(false),
-            Self::TinyByte | Self::SmallByte | Self::Byte | Self::UShortInt | Self::UInt | Self::Hash => {
-                NetVarValue::UInt(0)
-            }
+            Self::TinyByte
+            | Self::SmallByte
+            | Self::Byte
+            | Self::UShortInt
+            | Self::UInt
+            | Self::Hash => NetVarValue::UInt(0),
             Self::ShortInt | Self::Int => NetVarValue::Int(0),
             Self::Float => NetVarValue::Float(0.0),
             Self::String => NetVarValue::String(String::new()),
@@ -79,9 +82,19 @@ pub enum NetVarValue {
     U16Array(Vec<u16>),
 }
 
-/// Handle to a registered network variable inside [`NetVarStore`].
+/// Generation-checked handle to a registered network variable inside [`NetVarStore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct NetVarId(pub u32);
+pub struct NetVarId {
+    pub index: u32,
+    pub generation: u32,
+}
+
+impl NetVarId {
+    pub const INVALID: Self = Self {
+        index: u32::MAX,
+        generation: 0,
+    };
+}
 
 #[derive(Clone, Debug)]
 pub struct NetVarRecord {
@@ -94,14 +107,23 @@ pub struct NetVarRecord {
     pub local_dirty: bool,
     /// Prevents queuing duplicate dirty events before flush.
     pub dirty_queued: bool,
-    /// `false` once superseded by redeclaration or entity retirement so old handles are inert.
-    pub active: bool,
+}
+
+#[derive(Clone, Debug)]
+struct NetVarSlot {
+    generation: u32,
+    record: Option<NetVarRecord>,
 }
 
 /// Authoritative store of all entity network variables and pending dirty-event queue.
+///
+/// Uses generation-checked reusable slots (`F-055`) so superseded or retired netvar payloads
+/// (`name`, `dirty_event`, `String`/`Vec<u16>` values) are dropped immediately and slots are
+/// recycled while stale Lua handles remain safely inert.
 #[derive(Debug, Default)]
 pub struct NetVarStore {
-    vars: Vec<NetVarRecord>,
+    slots: Vec<NetVarSlot>,
+    free_slots: Vec<u32>,
     by_entity_name: FxHashMap<(Guid, String), NetVarId>,
     dirty_queue: Vec<NetVarId>,
 }
@@ -111,11 +133,45 @@ impl NetVarStore {
         Self::default()
     }
 
+    /// Total allocated slot capacity (bounded by peak concurrent live netvars, not total redeclarations).
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Number of currently live registered network variables.
+    #[inline]
+    pub fn live_count(&self) -> usize {
+        self.by_entity_name.len()
+    }
+
+    fn release_slot(&mut self, id: NetVarId) {
+        self.dirty_queue.retain(|&queued| queued != id);
+        if let Some(slot) = self.slots.get_mut(id.index as usize) {
+            if slot.generation == id.generation && slot.record.is_some() {
+                // Immediately drop owned `String` / `Vec<u16>` payloads and bump generation so any
+                // surviving stale `NetVarHandle` becomes permanently inert.
+                slot.record = None;
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                self.free_slots.push(id.index);
+            }
+        }
+    }
+
+    #[inline]
+    fn record_mut(&mut self, id: NetVarId) -> Option<&mut NetVarRecord> {
+        let slot = self.slots.get_mut(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        slot.record.as_mut()
+    }
+
     /// Declares or replaces a network variable on `guid`.
     ///
     /// On redeclaration of `(guid, name)`, any pending dirty-queue entry for the earlier record is
-    /// removed and the superseded handle becomes inert (`active = false`) so duplicate dirty events
-    /// and cross-type handle corruption cannot occur.
+    /// removed, the superseded payload is dropped immediately, the slot generation is incremented
+    /// (rendering stale handles inert), and the freed slot is immediately reused (`F-024`, `F-055`).
     pub fn declare(
         &mut self,
         guid: Guid,
@@ -124,45 +180,65 @@ impl NetVarStore {
         kind: NetVarKind,
     ) -> NetVarId {
         if let Some(old_id) = self.by_entity_name.remove(&(guid, name.clone())) {
-            self.dirty_queue.retain(|&queued| queued != old_id);
-            if let Some(old_rec) = self.vars.get_mut(old_id.0 as usize) {
-                old_rec.dirty_queued = false;
-                old_rec.active = false;
-            }
+            self.release_slot(old_id);
         }
-        let id = NetVarId(self.vars.len() as u32);
-        self.by_entity_name.insert((guid, name.clone()), id);
-        self.vars.push(NetVarRecord {
+        let record = NetVarRecord {
             guid,
-            name,
+            name: name.clone(),
             dirty_event,
             kind,
             value: kind.default_value(),
             local_dirty: false,
             dirty_queued: false,
-            active: true,
-        });
+        };
+        let id = if let Some(index) = self.free_slots.pop() {
+            let slot = &mut self.slots[index as usize];
+            slot.record = Some(record);
+            NetVarId {
+                index,
+                generation: slot.generation,
+            }
+        } else {
+            let index = self.slots.len() as u32;
+            self.slots.push(NetVarSlot {
+                generation: 1,
+                record: Some(record),
+            });
+            NetVarId {
+                index,
+                generation: 1,
+            }
+        };
+        self.by_entity_name.insert((guid, name), id);
         id
     }
 
     pub fn get(&self, id: NetVarId) -> Option<&NetVarRecord> {
-        self.vars.get(id.0 as usize).filter(|r| r.active)
+        let slot = self.slots.get(id.index as usize)?;
+        if slot.generation != id.generation {
+            return None;
+        }
+        slot.record.as_ref()
     }
 
     /// Applies `netvar:set(val)` — triggers dirty event if value changed OR `set_local` was used.
     pub fn set(&mut self, id: NetVarId, new_val: NetVarValue) {
-        let Some(rec) = self.vars.get_mut(id.0 as usize) else {
-            return;
+        let queue_now = {
+            let Some(rec) = self.record_mut(id) else {
+                return;
+            };
+            let changed = rec.value != new_val;
+            rec.value = new_val;
+            let should_fire = changed || rec.local_dirty;
+            rec.local_dirty = false;
+            if should_fire && rec.dirty_event.is_some() && !rec.dirty_queued {
+                rec.dirty_queued = true;
+                true
+            } else {
+                false
+            }
         };
-        if !rec.active {
-            return;
-        }
-        let changed = rec.value != new_val;
-        rec.value = new_val;
-        let should_fire = changed || rec.local_dirty;
-        rec.local_dirty = false;
-        if should_fire && rec.dirty_event.is_some() && !rec.dirty_queued {
-            rec.dirty_queued = true;
+        if queue_now {
             self.dirty_queue.push(id);
         }
     }
@@ -170,25 +246,20 @@ impl NetVarStore {
     /// Applies `netvar:set_local(val)` — updates value silently without firing dirty event,
     /// marking `local_dirty = true` so the next `set(x)` always fires dirty (`net_event:push()`!).
     pub fn set_local(&mut self, id: NetVarId, new_val: NetVarValue) {
-        let Some(rec) = self.vars.get_mut(id.0 as usize) else {
-            return;
-        };
-        if !rec.active {
-            return;
+        if let Some(rec) = self.record_mut(id) {
+            rec.value = new_val;
+            rec.local_dirty = true;
         }
-        rec.value = new_val;
-        rec.local_dirty = true;
     }
 
     /// Drains all queued `(guid, dirty_event)` pairs to fire before the next Lua `Update`.
     pub fn drain_dirty_events(&mut self, out: &mut Vec<(Guid, String)>) {
-        for id in self.dirty_queue.drain(..) {
-            if let Some(rec) = self.vars.get_mut(id.0 as usize) {
+        let queued = std::mem::take(&mut self.dirty_queue);
+        for id in queued {
+            if let Some(rec) = self.record_mut(id) {
                 rec.dirty_queued = false;
-                if rec.active {
-                    if let Some(ev) = &rec.dirty_event {
-                        out.push((rec.guid, ev.clone()));
-                    }
+                if let Some(ev) = &rec.dirty_event {
+                    out.push((rec.guid, ev.clone()));
                 }
             }
         }
@@ -196,52 +267,40 @@ impl NetVarStore {
 
     /// Drains queued dirty events belonging specifically to `guid` (`Entity:FlushLocalDirtyNetVars`).
     pub fn drain_dirty_events_for_entity(&mut self, guid: Guid, out: &mut Vec<(Guid, String)>) {
+        let queued = std::mem::take(&mut self.dirty_queue);
         let mut remaining = Vec::new();
-        for id in self.dirty_queue.drain(..) {
-            if let Some(rec) = self.vars.get_mut(id.0 as usize) {
+        for id in queued {
+            if let Some(rec) = self.record_mut(id) {
                 if rec.guid == guid {
                     rec.dirty_queued = false;
-                    if rec.active {
-                        if let Some(ev) = &rec.dirty_event {
-                            out.push((rec.guid, ev.clone()));
-                        }
+                    if let Some(ev) = &rec.dirty_event {
+                        out.push((rec.guid, ev.clone()));
                     }
                     continue;
                 }
+                remaining.push(id);
             }
-            remaining.push(id);
         }
         self.dirty_queue = remaining;
     }
 
-    /// Clears references for a retired entity so stale dirty events are never dispatched.
+    /// Frees all netvar slots for a retired entity so payloads are dropped and slots recycled.
     pub fn remove_entity(&mut self, guid: Guid) {
-        self.dirty_queue.retain(|&id| {
-            self.vars
-                .get(id.0 as usize)
-                .is_some_and(|r| r.active && r.guid != guid)
-        });
         let retired_ids: Vec<NetVarId> = self
             .by_entity_name
             .iter()
             .filter_map(|((g, _), &id)| (*g == guid).then_some(id))
             .collect();
-        for id in retired_ids {
-            if let Some(rec) = self.vars.get_mut(id.0 as usize) {
-                rec.active = false;
-                rec.dirty_queued = false;
-            }
-        }
         self.by_entity_name.retain(|(g, _), _| *g != guid);
+        for id in retired_ids {
+            self.release_slot(id);
+        }
     }
 
     /// Reads the current typed value by `(guid, name)` (helpful for Rust tests and `dst-rl`).
     pub fn value_by_name(&self, guid: Guid, name: &str) -> Option<&NetVarValue> {
-        let id = self.by_entity_name.get(&(guid, name.to_owned()))?;
-        self.vars
-            .get(id.0 as usize)
-            .filter(|r| r.active)
-            .map(|r| &r.value)
+        let &id = self.by_entity_name.get(&(guid, name.to_owned()))?;
+        self.get(id).map(|r| &r.value)
     }
 }
 
@@ -375,9 +434,8 @@ impl UserData for NetVarHandle {
 
 /// Registers all 15 `net_*` constructors globally on `_G` (with `set`, `set_local`, `value`).
 pub fn register_netvars(lua: &Lua, state: &Rc<RefCell<HostState>>) -> mlua::Result<()> {
-    // Export shared `NetVar` class table (all 15 types share identical 3-method Lunar layout)
     let sample = NetVarHandle {
-        id: NetVarId(u32::MAX),
+        id: NetVarId::INVALID,
         kind: NetVarKind::Bool,
         state: Rc::clone(state),
     };

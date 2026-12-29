@@ -137,17 +137,18 @@ impl ArenaJsonSpec {
                 spec.schema
             )));
         }
+        crate::world_map::validate_map_dimensions(spec.width, spec.height)?;
         Ok(spec)
     }
 
-    pub fn hydrate(&self) -> LoadedWorld {
+    pub fn hydrate(&self) -> Result<LoadedWorld, WorldError> {
         let shard = match self.shard.as_str() {
             "caves" | "cave" => ShardKind::Caves,
             "surface" | "forest" => ShardKind::Surface,
             _ => ShardKind::Arena,
         };
 
-        let mut map = WorldMap::new(self.width, self.height, self.default_tile);
+        let mut map = WorldMap::try_new(self.width, self.height, self.default_tile)?;
         for rect in &self.tile_rects {
             for ty in rect.y0..=rect.y1 {
                 for tx in rect.x0..=rect.x1 {
@@ -166,7 +167,7 @@ impl ArenaJsonSpec {
                 control_points: r.points.iter().map(|p| (p[0], p[1])).collect(),
             })
             .collect();
-        roads.load_polylines(&polylines);
+        roads.try_load_polylines(&polylines)?;
 
         let mut creep = GroundCreep::new(self.width, self.height);
         for (i, w) in self.webs.iter().enumerate() {
@@ -222,7 +223,7 @@ impl ArenaJsonSpec {
             });
         }
         if let Some(c) = &self.clock {
-            loaded.clock = Some(WorldClockSnapshot {
+            let snap = WorldClockSnapshot {
                 cycles: c.cycles,
                 phase: c.phase.clone(),
                 remaining_time_in_phase: c.remainingtimeinphase,
@@ -231,9 +232,11 @@ impl ArenaJsonSpec {
                 remaining_days_in_season: 20u32.saturating_sub(c.cycles),
                 nightmare_phase: self.nightmare_phase.clone(),
                 ..WorldClockSnapshot::default()
-            });
+            };
+            snap.validate()?;
+            loaded.clock = Some(snap);
         }
-        loaded
+        Ok(loaded)
     }
 }
 

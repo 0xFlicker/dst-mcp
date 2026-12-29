@@ -1357,6 +1357,310 @@ mod tests {
             Err(LuaHostError::ArchiveLimitExceeded(_))
         ));
 
+        // 6. Raw ZIP Central Directory pre-scan rejects EXACT duplicate filenames AND raw CD
+        //    entry counts exceeding `max_entries` even though `zip 7.4.0`'s `ZipArchive::new`
+        //    internally collapses identical names (`F-025` Round 2).
+        let build_raw_stored_zip = |items: &[(&str, &[u8])]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (name, data) in items {
+                let lfh_off = out.len() as u32;
+                let nb = name.as_bytes();
+                let len = data.len() as u32;
+                // Minimal CRC32 via standard polynomial
+                let mut crc = 0xFFFF_FFFFu32;
+                for &b in *data {
+                    crc ^= b as u32;
+                    for _ in 0..8 {
+                        crc = if (crc & 1) != 0 {
+                            (crc >> 1) ^ 0xEDB8_8320
+                        } else {
+                            crc >> 1
+                        };
+                    }
+                }
+                crc ^= 0xFFFF_FFFF;
+
+                // Local File Header (30 bytes + name + stored data)
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                out.extend_from_slice(&0u16.to_le_bytes()); // flags
+                out.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+                out.extend_from_slice(&0u16.to_le_bytes()); // time
+                out.extend_from_slice(&0u16.to_le_bytes()); // date
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(nb);
+                out.extend_from_slice(data);
+
+                // Central Directory File Header (46 bytes + name)
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes()); // version made by
+                cd.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                cd.extend_from_slice(&0u16.to_le_bytes()); // flags
+                cd.extend_from_slice(&0u16.to_le_bytes()); // method = Stored
+                cd.extend_from_slice(&0u16.to_le_bytes()); // time
+                cd.extend_from_slice(&0u16.to_le_bytes()); // date
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes()); // extra len
+                cd.extend_from_slice(&0u16.to_le_bytes()); // comment len
+                cd.extend_from_slice(&0u16.to_le_bytes()); // disk start
+                cd.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+                cd.extend_from_slice(&0u32.to_le_bytes()); // external attr
+                cd.extend_from_slice(&lfh_off.to_le_bytes());
+                cd.extend_from_slice(nb);
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            let count = items.len() as u16;
+            out.extend_from_slice(&cd);
+            // End of Central Directory (22 bytes)
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+
+        let p_exact_dup = tmp_dir.join("exact_dup.zip");
+        std::fs::write(
+            &p_exact_dup,
+            build_raw_stored_zip(&[
+                ("scripts/dup.lua", b"return 1"),
+                ("scripts/dup.lua", b"return 2"),
+            ]),
+        )
+        .unwrap();
+        // Verify raw zip::ZipArchive collapses exact duplicates to len()==1, proving why raw CD scan is essential!
+        {
+            let raw_za = zip::ZipArchive::new(std::fs::File::open(&p_exact_dup).unwrap()).unwrap();
+            assert_eq!(raw_za.len(), 1);
+        }
+        assert!(matches!(
+            ScriptsArchive::load_zip(&p_exact_dup),
+            Err(LuaHostError::DuplicateArchiveEntry { .. })
+        ));
+
+        let p_raw_cnt = tmp_dir.join("raw_cnt.zip");
+        std::fs::write(
+            &p_raw_cnt,
+            build_raw_stored_zip(&[
+                ("scripts/same.lua", b"return 1"),
+                ("scripts/same.lua", b"return 2"),
+                ("scripts/same.lua", b"return 3"),
+            ]),
+        )
+        .unwrap();
+        assert!(matches!(
+            ScriptsArchive::load_zip_with_limits(&p_raw_cnt, 2, 1024, 4096),
+            Err(LuaHostError::ArchiveLimitExceeded(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    /// Regression test for `F-055`: repeated netvar redeclarations with large payloads immediately
+    /// free superseded records and recycle generation-checked slots without unbounded growth.
+    #[test]
+    fn f055_netvar_redeclaration_reuses_slots_and_releases_superseded_payloads() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        lua.load(
+            r#"
+            local e = TheSim:CreateEntity()
+            local g = e:GetGUID()
+            Ents[g] = { entity = e, GUID = g }
+            local big = string.rep("X", 4096)
+
+            local first_handle = net_string(g, "churn", "ev_churn")
+            first_handle:set(big)
+            local last_handle = first_handle
+            for i = 1, 2000 do
+                if i % 2 == 0 then
+                    last_handle = net_string(g, "churn", "ev_churn")
+                    last_handle:set(big)
+                else
+                    last_handle = net_byte(g, "churn", "ev_churn")
+                    last_handle:set(i % 200)
+                end
+            end
+
+            -- Superseded handle is inert even though slot 0 was recycled with bumped generation!
+            assert(first_handle:value() == nil)
+            first_handle:set("corrupt")
+            assert(last_handle:value() == big)
+
+            _G._churn_ent = e
+            "#,
+        )
+        .exec()
+        .unwrap();
+
+        {
+            let st = host.state().borrow();
+            assert_eq!(st.netvars.slot_count(), 1, "redeclaration must recycle slot 0");
+            assert_eq!(st.netvars.live_count(), 1);
+        }
+
+        // Retiring the entity releases the slot; a new entity reuses slot 0 cleanly!
+        lua.load(
+            r#"
+            _G._churn_ent:Retire()
+            local e2 = TheSim:CreateEntity()
+            local g2 = e2:GetGUID()
+            Ents[g2] = { entity = e2, GUID = g2 }
+            local nv2 = net_int(g2, "fresh", "ev_fresh")
+            nv2:set(777)
+            assert(nv2:value() == 777)
+            "#,
+        )
+        .exec()
+        .unwrap();
+        let st = host.state().borrow();
+        assert_eq!(st.netvars.slot_count(), 1, "retired entity slot must be recycled");
+        assert_eq!(st.netvars.live_count(), 1);
+    }
+
+    /// Regression test for `F-057`: rejected `Map:SetSize` returns a Lua error and leaves `WorldMap`,
+    /// `Pathfinder`, `GroundCreep`, and `MapExplorer` completely unchanged on their prior dimensions.
+    #[test]
+    fn f057_rejected_map_set_size_keeps_all_subsystems_synchronized() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        let ok: bool = lua
+            .load(
+                r#"
+                local w = TheSim:CreateEntity()
+                local wg = w:GetGUID()
+                Ents[wg] = { entity = w, GUID = wg }
+                local map = w:AddMap()
+                local pf = w:AddPathfinder()
+                map:SetSize(20, 20)
+                local w0, h0 = map:GetSize()
+                assert(w0 == 20 and h0 == 20)
+                local px0, py0 = pf:GetPathTileIndexFromPoint(0, 0, 0)
+
+                -- Attempt oversized and zero resizes -> both must raise Lua errors!
+                local ok_big = pcall(function() map:SetSize(2048, 2048) end)
+                local ok_zero = pcall(function() map:SetSize(0, 16) end)
+                assert(not ok_big, "oversized Map:SetSize must fail")
+                assert(not ok_zero, "zero Map:SetSize must fail")
+
+                -- Map & Pathfinder remain on exact 20x20 dimensions!
+                local w1, h1 = map:GetSize()
+                local px1, py1 = pf:GetPathTileIndexFromPoint(0, 0, 0)
+                assert(w1 == 20 and h1 == 20)
+                assert(px1 == px0 and py1 == py0)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+
+        let st = host.state().borrow();
+        assert_eq!(st.map.get_size(), (20, 20));
+        assert_eq!((st.creep.width, st.creep.height), (20, 20));
+        assert_eq!((st.map_explorer.width, st.map_explorer.height), (20, 20));
+    }
+
+    /// Regression test for `F-017`: `DstLuaHost::step_animations` and `AnimState:FastForward`
+    /// strictly propagate `MissingAnimation` errors (never silently stalling or fabricating
+    /// `animover`), while `in_limbo` entities are skipped like sleeping entities.
+    #[test]
+    fn f017_step_animations_and_fast_forward_surface_missing_clip_errors() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        lua.load(
+            r#"
+            _G.missing_evs = {}
+            function PushEntityEvent(guid, ev)
+                _G.missing_evs[#_G.missing_evs + 1] = ev
+            end
+            local e = TheSim:CreateEntity()
+            local g = e:GetGUID()
+            Ents[g] = { entity = e, GUID = g }
+            e:SetPrefabName("test_mob")
+            e:AddTransform()
+            e:AddAnimState()
+            Ents[g].AnimState:SetBank("rook")
+            Ents[g].AnimState:PlayAnimation("missing_clip_xyz", false)
+
+            -- FastForward on missing clip surfaces error to Lua
+            local ok_ff = pcall(function() Ents[g].AnimState:FastForward(0.5) end)
+            assert(not ok_ff, "FastForward on missing clip must return error")
+            _G._missing_ent = e
+            "#,
+        )
+        .exec()
+        .unwrap();
+        host.refresh_cached_callbacks();
+
+        let err = host
+            .step_animations(TICK_DT_F32)
+            .expect_err("awake entity with missing clip must surface MissingAnimation error");
+        assert!(
+            matches!(err, LuaHostError::MissingAnimation { ref prefab, .. } if prefab == "test_mob"),
+            "unexpected error: {err:?}"
+        );
+        let ev_count: usize = lua.load("return #_G.missing_evs").eval().unwrap();
+        assert_eq!(ev_count, 0, "missing clip must never fabricate animover");
+
+        // Moving entity into limbo skips animation stepping cleanly (inventory items in limbo).
+        lua.load("_G._missing_ent:SetInLimbo(true)").exec().unwrap();
+        host.step_animations(TICK_DT_F32).unwrap();
+    }
+
+    /// Regression test for `#79`: `TheNet:GetClientTableForUser`, `TheNet:GetClientTable`,
+    /// `TheNet:AnnounceDeath`, and `TheShard:GetShardId` support real `OnPlayerDeath` cleanly.
+    #[test]
+    fn live_79_player_death_network_and_shard_proxies() {
+        let host = bare_host();
+        let ok: bool = host
+            .lua()
+            .load(
+                r#"
+                local e = TheSim:CreateEntity()
+                assert(TheNet:GetClientTableForUser(nil) == nil)
+                assert(TheNet:GetClientTableForUser("") == nil)
+                local ct = TheNet:GetClientTableForUser("KU_SIMHOST")
+                assert(type(ct) == "table" and ct.userid == "KU_SIMHOST")
+                assert(type(ct.colour) == "table" and #ct.colour == 4)
+                assert(ct.admin == true and ct.name == "Wilson")
+                local all = TheNet:GetClientTable()
+                assert(#all == 1 and all[1].userid == "KU_SIMHOST")
+                TheNet:AnnounceDeath("Wilson was killed by Darkness.", e)
+                assert(TheShard:GetShardId() == "1")
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+
+        let caves_host = DstLuaHost::new(
+            Arc::new(ScriptsArchive::empty()),
+            HostState::new(5, ShardKind::Caves),
+        )
+        .unwrap();
+        let caves_sid: String = caves_host
+            .lua()
+            .load("return TheShard:GetShardId()")
+            .eval()
+            .unwrap();
+        assert_eq!(caves_sid, "2");
     }
 }

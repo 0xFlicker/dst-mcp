@@ -29,15 +29,24 @@ pub const FLAG_HAS_ARENA_GRIDS: u16 = 1 << 3;
 pub const FLAG_LEGACY_IMPORTED: u16 = 1 << 4;
 pub const FLAG_HAS_TILE_DELTAS: u16 = 1 << 5;
 
-// Strict deserialization & wire safety budgets (prevents OOM / zip-bomb DoS on untrusted files).
+// Strict deserialization & wire safety budgets (shared between writer & reader to prevent
+// OOM / zip-bomb DoS and guarantee writer never produces unreadable files).
+pub const MAX_WORLD_DIM: u16 = 1024;
+pub const MAX_TILE_CELLS: usize = (MAX_WORLD_DIM as usize) * (MAX_WORLD_DIM as usize);
+pub const MAX_TOTAL_FRAMES: u32 = 10_000_000;
 pub const MAX_META_JSON_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_STATIC_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_STATIC_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_CHUNK_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_CHUNK_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_CHUNK_DECODED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_INDEX_CHUNKS: usize = 2_000_000;
-pub const MAX_TILE_CELLS: usize = 4096 * 4096;
 pub const MAX_NESTED_COUNT: usize = 1_000_000;
+pub const MAX_ENTITIES_PER_FRAME: usize = 65_536;
+pub const MAX_LIGHTS_PER_FRAME: usize = 16_384;
+pub const MAX_TILE_DELTAS_PER_FRAME: usize = 65_536;
+pub const MAX_FOG_DELTAS_PER_FRAME: usize = 65_536;
+pub const MAX_EVENTS_PER_FRAME: usize = 65_536;
 pub const MAX_ACTION_PROBS_TOP4: usize = 4;
 
 // Player status bitflags.

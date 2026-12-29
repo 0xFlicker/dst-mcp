@@ -52,7 +52,7 @@ impl UserData for MapProxy {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("SetSize", |_, this, (w, h): (u32, u32)| {
             let mut st = this.state.borrow_mut();
-            st.map.set_size(w, h);
+            st.map.try_set_size(w, h).map_err(mlua::Error::external)?;
             st.pathfinder.set_map_size(w, h);
             st.creep.resize(w, h);
             st.map_explorer.resize(w, h);
@@ -764,8 +764,11 @@ impl UserData for RoadManagerProxy {
             },
         );
         methods.add_method("GenerateQuadTree", |_, this, ()| {
-            this.state.borrow_mut().roads.generate_quad_tree();
-            Ok(())
+            this.state
+                .borrow_mut()
+                .roads
+                .try_generate_quad_tree()
+                .map_err(mlua::Error::external)
         });
         methods.add_method("IsOnRoad", |_, this, (x, _y, z): (f64, f64, f64)| {
             let st = this.state.borrow();

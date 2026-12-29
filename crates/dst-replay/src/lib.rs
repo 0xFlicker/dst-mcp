@@ -9,7 +9,8 @@ pub mod types;
 pub mod writer;
 
 pub use diff::{
-    compare_frames, diff_replays, match_sim_t_index, DiffOpts, DivergenceReport, TickDivergence,
+    compare_frames, diff_replays, match_sim_t_index, resolve_candidate_index, DiffOpts,
+    DivergenceReport, TickDivergence,
 };
 pub use legacy::import_legacy_str;
 pub use reader::ReplayReader;
@@ -22,9 +23,11 @@ pub use types::{
     DEFAULT_LRU_CHUNKS, DEFAULT_TICK_RATE_HZ, FLAG_HAS_ARENA_GRIDS, FLAG_HAS_FOG,
     FLAG_HAS_MAP_OVERLAY, FLAG_HAS_RL_STEPS, FLAG_HAS_TILE_DELTAS, FLAG_LEGACY_IMPORTED,
     HEADER_SIZE, INDEX_ENTRY_SIZE, KEYFRAME_INTERVAL, MAX_ACTION_PROBS_TOP4,
-    MAX_CHUNK_COMPRESSED_BYTES, MAX_CHUNK_DECOMPRESSED_BYTES, MAX_INDEX_CHUNKS,
-    MAX_META_JSON_BYTES, MAX_NESTED_COUNT, MAX_STATIC_COMPRESSED_BYTES,
-    MAX_STATIC_DECOMPRESSED_BYTES, MAX_TILE_CELLS, REPLAY_MAGIC, REPLAY_VERSION,
+    MAX_CHUNK_COMPRESSED_BYTES, MAX_CHUNK_DECODED_BYTES, MAX_CHUNK_DECOMPRESSED_BYTES,
+    MAX_ENTITIES_PER_FRAME, MAX_EVENTS_PER_FRAME, MAX_FOG_DELTAS_PER_FRAME, MAX_INDEX_CHUNKS,
+    MAX_LIGHTS_PER_FRAME, MAX_META_JSON_BYTES, MAX_NESTED_COUNT, MAX_STATIC_COMPRESSED_BYTES,
+    MAX_STATIC_DECOMPRESSED_BYTES, MAX_TILE_CELLS, MAX_TILE_DELTAS_PER_FRAME, MAX_TOTAL_FRAMES,
+    MAX_WORLD_DIM, REPLAY_MAGIC, REPLAY_VERSION,
 };
 pub use writer::ReplayWriter;
 
@@ -1029,8 +1032,7 @@ mod tests {
             ..RlStepSnap::default()
         });
         let mut w_bad = ReplayWriter::create(&path_bad, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
-        w_bad.push_frame(&f_bad).unwrap();
-        assert!(matches!(w_bad.finish(), Err(ReplayError::Malformed(_))));
+        assert!(matches!(w_bad.push_frame(&f_bad), Err(ReplayError::Malformed(_))));
         let _ = std::fs::remove_file(&path_bad);
 
         // One over `u16::MAX` tags (65,536) fails explicitly instead of wrapping to 0!
@@ -1038,9 +1040,16 @@ mod tests {
         let mut f_tags = make_frame(0, 0.0);
         f_tags.player.as_mut().unwrap().tags = vec!["t".to_string(); (u16::MAX as usize) + 1];
         let mut w_tags = ReplayWriter::create(&path_tags, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
-        w_tags.push_frame(&f_tags).unwrap();
-        assert!(matches!(w_tags.finish(), Err(ReplayError::Malformed(_))));
+        assert!(matches!(w_tags.push_frame(&f_tags), Err(ReplayError::Malformed(_))));
         let _ = std::fs::remove_file(&path_tags);
+
+        // Shared MAX_TILE_DELTAS_PER_FRAME ceiling enforced BEFORE committing frame in writer!
+        let path_td = tmp_path("f048_bad_tile_deltas");
+        let mut f_td = make_frame(0, 0.0);
+        f_td.tile_deltas = vec![TileDelta { tx: 0, ty: 0, new_tile: 1 }; MAX_TILE_DELTAS_PER_FRAME + 1];
+        let mut w_td = ReplayWriter::create(&path_td, ReplayMetadata::default(), ReplayStaticWorld::default()).unwrap();
+        assert!(matches!(w_td.push_frame(&f_td), Err(ReplayError::Malformed(_))));
+        let _ = std::fs::remove_file(&path_td);
     }
 
     #[test]
@@ -1131,5 +1140,304 @@ mod tests {
         assert_eq!(ov2.peaks[0].wx, 10.0);
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn f019_r2_leading_prefix_and_unpaired_interior_candidate_samples() {
+        // Reference times [1.0, 2.0] vs candidate times [0.0, 1.0, 2.0] (1s leading prefix!).
+        let mk = |tick: u32, sim_t: f64| ReplayFrame {
+            tick,
+            sim_t,
+            player: Some(PlayerSnap {
+                pos: Vec3::new(sim_t as f32, 0.0, 0.0),
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(30, 1.0), mk(60, 2.0)],
+        );
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(30, 1.0), mk(60, 2.0)],
+        );
+        let opts = DiffOpts {
+            align_by_sim_t: true,
+            max_sim_t_gap_secs: 0.15,
+            ..DiffOpts::default()
+        };
+        let rep = diff_replays(&mut r_ref, &mut r_cand, opts.clone()).unwrap();
+        assert!(rep.coverage_mismatch);
+        assert_eq!(rep.first_divergence_tick, Some(30));
+        assert!(rep.reason.contains("before reference start"));
+
+        // Unpaired interior candidate sample: ref [0.0, 2.0] vs cand [0.0, 1.0, 2.0].
+        let mut r_ref_gap = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(60, 2.0)],
+        );
+        let mut r_cand_mid = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(30, 1.0), mk(60, 2.0)],
+        );
+        let rep_mid = diff_replays(&mut r_ref_gap, &mut r_cand_mid, opts).unwrap();
+        assert!(rep_mid.coverage_mismatch);
+        assert!(rep_mid.first_divergence_tick.is_some());
+        assert!(rep_mid.reason.contains("unpaired candidate sample"));
+    }
+
+    #[test]
+    fn f046_r2_huge_empty_world_dims_and_header_total_ticks_mismatch() {
+        use byteorder::{LittleEndian, WriteBytesExt};
+
+        // 1. 65535x65535 static world with 0 tiles rejected on encode AND decode (no 512 MiB fog alloc!).
+        let huge_world = ReplayStaticWorld {
+            width: u16::MAX,
+            height: u16::MAX,
+            ..ReplayStaticWorld::default()
+        };
+        let path_huge = tmp_path("f046_r2_huge");
+        assert!(matches!(
+            ReplayWriter::create(&path_huge, ReplayMetadata::default(), huge_world),
+            Err(ReplayError::Malformed(_))
+        ));
+        let mut raw_huge = Vec::new();
+        raw_huge.write_u16::<LittleEndian>(u16::MAX).unwrap();
+        raw_huge.write_u16::<LittleEndian>(u16::MAX).unwrap();
+        raw_huge.write_f32::<LittleEndian>(4.0).unwrap();
+        raw_huge.write_u32::<LittleEndian>(0).unwrap();
+        assert!(matches!(
+            crate::codec::decode_static_world(&raw_huge),
+            Err(ReplayError::Malformed(_))
+        ));
+
+        // 2. Tampered header `total_ticks` mismatching verified footer `sum(frame_counts)` rejected on open!
+        let path_tt = tmp_path("f046_r2_total_ticks");
+        let mut w = ReplayWriter::create(
+            &path_tt,
+            ReplayMetadata::default(),
+            make_synthetic_world(8, 8),
+        )
+        .unwrap();
+        for t in 0..5u32 {
+            w.push_frame(&make_frame(t, 0.0)).unwrap();
+        }
+        w.finish().unwrap();
+
+        let mut bytes = std::fs::read(&path_tt).unwrap();
+        // Header offset 24..28 is `total_ticks: u32` -> tamper from 5 to 999999!
+        (&mut bytes[24..28])
+            .write_u32::<LittleEndian>(999_999)
+            .unwrap();
+        std::fs::write(&path_tt, &bytes).unwrap();
+        assert!(matches!(
+            ReplayReader::open(&path_tt),
+            Err(ReplayError::Malformed(_))
+        ));
+        let _ = std::fs::remove_file(&path_tt);
+    }
+
+    #[test]
+    fn f049_r2_partial_native_frame_and_decreasing_sim_t_rejected() {
+        // Native frame missing `entities` (only `world_env` present, no legacy `p`) must error, NOT skip!
+        let partial_native = "{\"tick\":0,\"sim_t\":0.0,\"world_env\":\"invalid_type\"}\n";
+        let err = import_legacy_str(partial_native, "partial").err().unwrap();
+        assert!(matches!(err, ReplayError::LegacyImport(_)));
+        assert!(err.to_string().contains("line 1"));
+
+        // Decreasing `sim_t` even when `tick` increases must be rejected cleanly!
+        let bad_sim_t = concat!(
+            "{\"sim_t\":1.5,\"tick\":10,\"p\":{\"x\":0.0,\"z\":0.0}}\n",
+            "{\"sim_t\":1.2,\"tick\":11,\"p\":{\"x\":1.0,\"z\":0.0}}\n"
+        );
+        let err_t = import_legacy_str(bad_sim_t, "bad_t").err().unwrap();
+        assert!(matches!(err_t, ReplayError::LegacyImport(_)));
+        assert!(err_t.to_string().contains("non-monotonic sim_t"));
+    }
+
+    #[test]
+    fn f061_o1_chunk_tile_overrides_exceeding_lru_capacity() {
+        let path = tmp_path("f061_o1_tiles");
+        let world = make_synthetic_world(32, 32);
+        let meta = ReplayMetadata {
+            keyframe_interval: 10,
+            ..ReplayMetadata::default()
+        };
+        // 100 frames -> 10 chunks; edits at chunk 0 (tick 2), chunk 4 (tick 45), chunk 8 (tick 83).
+        let mut w = ReplayWriter::create(&path, meta, world).unwrap();
+        for t in 0..100u32 {
+            let mut f = make_frame(t, 0.0);
+            f.tile_deltas.clear();
+            if t == 2 {
+                f.tile_deltas.push(TileDelta { tx: 1, ty: 1, new_tile: 2 });
+            } else if t == 45 {
+                f.tile_deltas.push(TileDelta { tx: 2, ty: 2, new_tile: 10 });
+            } else if t == 83 {
+                f.tile_deltas.push(TileDelta { tx: 1, ty: 1, new_tile: 11 });
+            }
+            w.push_frame(&f).unwrap();
+        }
+        w.finish().unwrap();
+
+        // Open with LRU capacity = 2 (< 10 chunks) and seek directly to tick 95 (chunk 9).
+        // Must load ONLY 1 chunk (`lru_len() == 1`) — ZERO prefix rescanning of chunks 0..8!
+        let mut r = ReplayReader::open_with_cache_capacity(&path, 2).unwrap();
+        assert_eq!(r.chunk_count(), 10);
+        let ov95 = r.tile_overrides_at(95).unwrap();
+        assert_eq!(r.lru_len(), 1, "tile_overrides_at must load ONLY 1 chunk!");
+        assert_eq!(
+            ov95,
+            vec![
+                TileDelta { tx: 1, ty: 1, new_tile: 11 },
+                TileDelta { tx: 2, ty: 2, new_tile: 10 },
+            ]
+        );
+        // Seeking backward to tick 50 (chunk 5) loads only 1 more chunk and gets pre-tick-83 state.
+        let ov50 = r.tile_overrides_at(50).unwrap();
+        assert_eq!(r.lru_len(), 2);
+        assert_eq!(
+            ov50,
+            vec![
+                TileDelta { tx: 1, ty: 1, new_tile: 2 },
+                TileDelta { tx: 2, ty: 2, new_tile: 10 },
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn f048_writer_auto_flushes_chunks_under_decoded_heap_budget() {
+        // 1. Tight decoded heap budget: keyframe_interval=150, but budget fits ~3 frames per chunk.
+        let path = tmp_path("f048_auto_flush_tight");
+        let world = make_synthetic_world(16, 16);
+        let meta = ReplayMetadata {
+            keyframe_interval: 150,
+            ..ReplayMetadata::default()
+        };
+        let mut w = ReplayWriter::create(&path, meta, world).unwrap();
+        let sample = make_frame(0, 0.0);
+        let base_bytes = crate::codec::chunk_base_heap_bytes(4, 0);
+        let one_frame_bytes = crate::codec::estimate_frame_heap_bytes(&sample);
+        // Allow 3 frames + base overhead (+ small slack for tile_deltas/fog_deltas).
+        w.set_max_chunk_decoded_bytes_for_test(base_bytes + one_frame_bytes * 3 + 256);
+
+        for t in 0..12u32 {
+            let mut f = make_frame(t, 0.0);
+            f.fog_deltas = vec![((t % 16) as u16, 1)];
+            f.tile_deltas.clear();
+            if t == 2 || t == 5 || t == 9 {
+                f.tile_deltas.push(TileDelta {
+                    tx: t as u16,
+                    ty: 2,
+                    new_tile: 7,
+                });
+            }
+            w.push_frame(&f).unwrap();
+        }
+
+        // Single oversized frame exceeding the budget must fail BEFORE mutating writer state.
+        let mut oversized = make_frame(12, 0.0);
+        oversized.events.push(ReplayEvent {
+            tick: 12,
+            sim_t: 0.4,
+            kind: EventKind::Note,
+            actor: None,
+            target: None,
+            value: 0.0,
+            detail: "x".repeat(one_frame_bytes * 4 + 1024),
+        });
+        assert!(matches!(
+            w.push_frame(&oversized),
+            Err(ReplayError::Malformed(_))
+        ));
+
+        // Finishing after the rejected oversized frame still produces a valid 12-tick replay!
+        w.finish().unwrap();
+
+        let mut r = ReplayReader::open(&path).unwrap();
+        assert_eq!(r.total_ticks(), 12);
+        assert!(
+            r.chunk_count() >= 4,
+            "expected auto-flushed chunks >= 4, got {}",
+            r.chunk_count()
+        );
+        for t in 0..12u32 {
+            assert_eq!(r.frame_at(t).unwrap().tick, t);
+            assert_eq!(r.frame_by_index(t).unwrap().tick, t);
+            let fog = r.fog_at(t).unwrap();
+            for prev in 0..=t {
+                assert!(fog_is_tile_revealed(&fog, 16, 16, (prev % 16) as u16, 1));
+            }
+        }
+        assert_eq!(
+            r.tile_overrides_at(4).unwrap(),
+            vec![TileDelta { tx: 2, ty: 2, new_tile: 7 }]
+        );
+        assert_eq!(
+            r.tile_overrides_at(11).unwrap(),
+            vec![
+                TileDelta { tx: 2, ty: 2, new_tile: 7 },
+                TileDelta { tx: 5, ty: 2, new_tile: 7 },
+                TileDelta { tx: 9, ty: 2, new_tile: 7 },
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // 2. Real FullShard-scale default 128 MiB budget (125 ticks < keyframe_interval=150,
+        //    each frame ~1.18 MiB expanded heap -> ~147 MiB total > MAX_CHUNK_DECODED_BYTES).
+        //    Mirrors 425x425 FullShard Gate T6: writer must auto-split so reader opens cleanly!
+        let path_full = tmp_path("f048_fullshard_128mib");
+        let mut w_full = ReplayWriter::create(
+            &path_full,
+            ReplayMetadata {
+                keyframe_interval: 150,
+                ..ReplayMetadata::default()
+            },
+            make_synthetic_world(32, 32),
+        )
+        .unwrap();
+        let heavy_tag = "t".repeat(115_000);
+        let entities: Vec<EntitySnap> = (0..10u32)
+            .map(|i| EntitySnap {
+                guid: Guid(100 + i),
+                prefab: "evergreen".to_string(),
+                pos: Vec3::new(i as f32, 0.0, 0.0),
+                tags: vec![heavy_tag.clone()],
+                ..EntitySnap::default()
+            })
+            .collect();
+        let mut base_frame = make_frame(0, 0.0);
+        base_frame.entities = entities;
+        let est_one = crate::codec::estimate_frame_heap_bytes(&base_frame);
+        assert!(
+            est_one * 125 > MAX_CHUNK_DECODED_BYTES,
+            "test setup must exceed 128 MiB across 125 frames (got {} bytes)",
+            est_one * 125
+        );
+        for t in 0..125u32 {
+            base_frame.tick = t;
+            base_frame.sim_t = t as f64 / 30.0;
+            base_frame.fog_deltas = vec![((t % 32) as u16, 0)];
+            w_full.push_frame(&base_frame).unwrap();
+        }
+        w_full.finish().unwrap();
+
+        let mut r_full = ReplayReader::open(&path_full).unwrap();
+        assert_eq!(r_full.total_ticks(), 125);
+        assert!(
+            r_full.chunk_count() >= 2,
+            "expected FullShard 125-tick replay to auto-split into >=2 chunks under 128 MiB cap, got {}",
+            r_full.chunk_count()
+        );
+        assert_eq!(r_full.frame_at(0).unwrap().entities.len(), 10);
+        assert_eq!(r_full.frame_at(62).unwrap().tick, 62);
+        assert_eq!(r_full.frame_at(124).unwrap().tick, 124);
+        assert_eq!(r_full.frame_by_index(124).unwrap().tick, 124);
+        let _ = std::fs::remove_file(&path_full);
     }
 }

@@ -6,7 +6,33 @@
 //! reservations (`try_reserve_exact`) so corrupt inputs never trigger OOM aborts.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Cursor, Read, Write};
+
+/// Fast non-cryptographic hasher for dense `Guid(u32)` keys inside chunk encode/decode maps.
+#[derive(Default)]
+struct GuidHasher(u64);
+
+impl Hasher for GuidHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type GuidMap<V> = HashMap<Guid, V, BuildHasherDefault<GuidHasher>>;
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use dst_core::{Guid, Vec3};
@@ -17,7 +43,9 @@ use crate::types::{
     ReplayEvent, ReplayFrame, ReplayShard, ReplayStaticWorld, RlStepSnap, RoadPolyline,
     StaticLight, StaticObstacle, StaticWeb, StringTableBuilder, StringTables, TileDelta,
     TopologyNodeSummary, WorldEnv, HEADER_SIZE, INDEX_ENTRY_SIZE, MAX_ACTION_PROBS_TOP4,
-    MAX_NESTED_COUNT, MAX_TILE_CELLS, REPLAY_MAGIC, REPLAY_VERSION,
+    MAX_CHUNK_DECODED_BYTES, MAX_ENTITIES_PER_FRAME, MAX_EVENTS_PER_FRAME,
+    MAX_FOG_DELTAS_PER_FRAME, MAX_LIGHTS_PER_FRAME, MAX_NESTED_COUNT, MAX_TILE_CELLS,
+    MAX_TILE_DELTAS_PER_FRAME, MAX_WORLD_DIM, REPLAY_MAGIC, REPLAY_VERSION,
 };
 
 // Player delta field bitmask.
@@ -64,6 +92,106 @@ fn checked_u16(len: usize, field: &str) -> Result<u16, ReplayError> {
 fn checked_u32(len: usize, field: &str) -> Result<u32, ReplayError> {
     u32::try_from(len)
         .map_err(|_| ReplayError::Malformed(format!("{field} length {len} exceeds u32::MAX")))
+}
+
+#[inline]
+fn checked_max_u32(len: usize, max: usize, field: &str) -> Result<u32, ReplayError> {
+    if len > max {
+        return Err(ReplayError::Malformed(format!(
+            "{field} length {len} exceeds format limit {max}"
+        )));
+    }
+    checked_u32(len, field)
+}
+
+#[inline]
+fn validate_world_dims(width: u16, height: u16) -> Result<usize, ReplayError> {
+    if width > MAX_WORLD_DIM || height > MAX_WORLD_DIM {
+        return Err(ReplayError::Malformed(format!(
+            "world dimensions {width}x{height} exceed max {MAX_WORLD_DIM}x{MAX_WORLD_DIM}"
+        )));
+    }
+    let cells = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| ReplayError::Malformed("world dimension product overflow".to_string()))?;
+    if cells > MAX_TILE_CELLS {
+        return Err(ReplayError::Malformed(format!(
+            "world cell count {cells} exceeds max {MAX_TILE_CELLS}"
+        )));
+    }
+    Ok(cells)
+}
+
+#[inline]
+pub(crate) fn chunk_base_heap_bytes(
+    base_fog_words: usize,
+    base_tile_overrides_len: usize,
+) -> usize {
+    base_fog_words
+        .saturating_mul(8)
+        .saturating_add(base_tile_overrides_len.saturating_mul(6))
+}
+
+pub(crate) fn estimate_frame_heap_bytes(f: &ReplayFrame) -> usize {
+    let mut bytes = std::mem::size_of::<ReplayFrame>()
+        + f.world_env.phase.len()
+        + f.world_env.nightmare_phase.len();
+    if let Some(p) = &f.player {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<PlayerSnap>())
+            .saturating_add(p.prefab.len() + p.sg_state.len() + p.anim.len())
+            .saturating_add(p.clr_rays.len().saturating_mul(4));
+        for eq in p.equip.iter().flatten() {
+            bytes = bytes.saturating_add(eq.prefab.len());
+        }
+        for item in &p.inventory {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<InventoryItemSnap>())
+                .saturating_add(item.prefab.len());
+        }
+        for tag in &p.tags {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(tag.len());
+        }
+    }
+    for e in &f.entities {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<EntitySnap>())
+            .saturating_add(e.prefab.len() + e.sg_state.len() + e.anim.len());
+        for tag in &e.tags {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<String>())
+                .saturating_add(tag.len());
+        }
+    }
+    for l in &f.lights {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<LightSnap>())
+            .saturating_add(l.prefab.len());
+    }
+    bytes = bytes
+        .saturating_add(f.tile_deltas.len().saturating_mul(std::mem::size_of::<TileDelta>()))
+        .saturating_add(f.fog_deltas.len().saturating_mul(4));
+    for ev in &f.events {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<ReplayEvent>())
+            .saturating_add(ev.detail.len());
+    }
+    if let Some(rl) = &f.rl_step {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<RlStepSnap>())
+            .saturating_add(rl.verb_name.len())
+            .saturating_add(rl.action_probs_top4.len().saturating_mul(8));
+    }
+    if let Some(ov) = &f.map_overlay {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<MapOverlaySnap>() + ov.target.len())
+            .saturating_add(ov.peaks.len().saturating_mul(std::mem::size_of::<MapPeak>()))
+            .saturating_add(ov.ranked_frontiers.len().saturating_mul(std::mem::size_of::<RankedFrontier>()))
+            .saturating_add(ov.heat_cells.len().saturating_mul(std::mem::size_of::<HeatCell>()));
+    }
+    bytes
 }
 
 #[inline]
@@ -321,10 +449,21 @@ fn read_tag_ids(c: &mut Cursor<&[u8]>, tables: &StringTables) -> Result<Vec<Stri
 
 /// Encodes [`ReplayStaticWorld`] into raw binary bytes (caller zstd-compresses).
 pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, ReplayError> {
-    if world.tiles.len() > MAX_TILE_CELLS {
+    let dim_cells = validate_world_dims(world.width, world.height)?;
+    if world.tiles.len() > MAX_TILE_CELLS || (!world.tiles.is_empty() && world.tiles.len() > dim_cells) {
         return Err(ReplayError::Malformed(format!(
-            "static tiles length {} exceeds max {MAX_TILE_CELLS}",
-            world.tiles.len()
+            "static tiles length {} invalid for {}x{} (max {MAX_TILE_CELLS})",
+            world.tiles.len(),
+            world.width,
+            world.height
+        )));
+    }
+    let max_fog_words = dim_cells.div_ceil(64).max(1);
+    if world.initial_fog_bitset.len() > max_fog_words && !world.initial_fog_bitset.is_empty() {
+        return Err(ReplayError::Malformed(format!(
+            "initial_fog_bitset length {} exceeds world dimension words {}",
+            world.initial_fog_bitset.len(),
+            dim_cells.div_ceil(64)
         )));
     }
     let mut out = Vec::with_capacity(world.tiles.len().min(65536) * 2 + 1024);
@@ -333,7 +472,7 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     out.write_f32::<LittleEndian>(world.tile_scale)?;
 
     // RLE-encode tiles (count: u16, tile: u16) for compact storage even before zstd.
-    out.write_u32::<LittleEndian>(checked_u32(world.tiles.len(), "tiles")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(world.tiles.len(), MAX_TILE_CELLS, "tiles")?)?;
     let mut i = 0;
     while i < world.tiles.len() {
         let val = world.tiles[i];
@@ -358,7 +497,11 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
             out.write_f32::<LittleEndian>(ag.origin_x)?;
             out.write_f32::<LittleEndian>(ag.origin_z)?;
             for grid in [&ag.passable_grid, &ag.road_grid, &ag.web_grid] {
-                out.write_u32::<LittleEndian>(checked_u32(grid.len(), "arena_grid")?)?;
+                out.write_u32::<LittleEndian>(checked_max_u32(
+                    grid.len(),
+                    MAX_NESTED_COUNT,
+                    "arena_grid",
+                )?)?;
                 for &w in grid {
                     out.write_u64::<LittleEndian>(w)?;
                 }
@@ -368,10 +511,18 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     }
 
     // Roads.
-    out.write_u32::<LittleEndian>(checked_u32(world.roads.len(), "roads")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        world.roads.len(),
+        MAX_NESTED_COUNT,
+        "roads",
+    )?)?;
     for r in &world.roads {
         out.push(r.weight);
-        out.write_u32::<LittleEndian>(checked_u32(r.points.len(), "road.points")?)?;
+        out.write_u32::<LittleEndian>(checked_max_u32(
+            r.points.len(),
+            MAX_NESTED_COUNT,
+            "road.points",
+        )?)?;
         for p in &r.points {
             out.write_f32::<LittleEndian>(p[0])?;
             out.write_f32::<LittleEndian>(p[1])?;
@@ -379,7 +530,11 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     }
 
     // Topology summaries.
-    out.write_u32::<LittleEndian>(checked_u32(world.topology.len(), "topology")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        world.topology.len(),
+        MAX_NESTED_COUNT,
+        "topology",
+    )?)?;
     for node in &world.topology {
         out.write_u16::<LittleEndian>(node.id)?;
         write_str(&mut out, &node.name)?;
@@ -389,7 +544,11 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
         }
         out.write_f32::<LittleEndian>(node.centroid[0])?;
         out.write_f32::<LittleEndian>(node.centroid[1])?;
-        out.write_u32::<LittleEndian>(checked_u32(node.poly.len(), "topology.poly")?)?;
+        out.write_u32::<LittleEndian>(checked_max_u32(
+            node.poly.len(),
+            MAX_NESTED_COUNT,
+            "topology.poly",
+        )?)?;
         for pt in &node.poly {
             out.write_f32::<LittleEndian>(pt[0])?;
             out.write_f32::<LittleEndian>(pt[1])?;
@@ -397,8 +556,9 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     }
 
     // Initial fog bitset.
-    out.write_u32::<LittleEndian>(checked_u32(
+    out.write_u32::<LittleEndian>(checked_max_u32(
         world.initial_fog_bitset.len(),
+        MAX_TILE_CELLS.div_ceil(64),
         "initial_fog_bitset",
     )?)?;
     for &w in &world.initial_fog_bitset {
@@ -406,8 +566,9 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     }
 
     // Static obstacles.
-    out.write_u32::<LittleEndian>(checked_u32(
+    out.write_u32::<LittleEndian>(checked_max_u32(
         world.static_obstacles.len(),
+        MAX_NESTED_COUNT,
         "static_obstacles",
     )?)?;
     for o in &world.static_obstacles {
@@ -421,7 +582,11 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     }
 
     // Static lights.
-    out.write_u32::<LittleEndian>(checked_u32(world.static_lights.len(), "static_lights")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        world.static_lights.len(),
+        MAX_NESTED_COUNT,
+        "static_lights",
+    )?)?;
     for l in &world.static_lights {
         out.write_f32::<LittleEndian>(l.x)?;
         out.write_f32::<LittleEndian>(l.z)?;
@@ -431,7 +596,11 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, 
     }
 
     // Static webs.
-    out.write_u32::<LittleEndian>(checked_u32(world.static_webs.len(), "static_webs")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        world.static_webs.len(),
+        MAX_NESTED_COUNT,
+        "static_webs",
+    )?)?;
     for w in &world.static_webs {
         out.write_f32::<LittleEndian>(w.x)?;
         out.write_f32::<LittleEndian>(w.z)?;
@@ -447,11 +616,11 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     let mut c = Cursor::new(bytes);
     let width = c.read_u16::<LittleEndian>()?;
     let height = c.read_u16::<LittleEndian>()?;
+    let dim_cells = validate_world_dims(width, height)?;
     let tile_scale = c.read_f32::<LittleEndian>()?;
 
     let tile_count = c.read_u32::<LittleEndian>()? as usize;
-    let dim_cells = (width as usize).saturating_mul(height as usize);
-    if tile_count > MAX_TILE_CELLS || (tile_count > 0 && dim_cells > 0 && tile_count > dim_cells) {
+    if tile_count > MAX_TILE_CELLS || (tile_count > 0 && tile_count > dim_cells) {
         return Err(ReplayError::Malformed(format!(
             "tile_count {tile_count} invalid for {width}x{height} (max {MAX_TILE_CELLS})"
         )));
@@ -1248,7 +1417,11 @@ fn encode_lights(
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
 ) -> Result<(), ReplayError> {
-    out.write_u32::<LittleEndian>(checked_u32(lights.len(), "lights")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        lights.len(),
+        MAX_LIGHTS_PER_FRAME,
+        "lights",
+    )?)?;
     for l in lights {
         out.write_u32::<LittleEndian>(l.guid.0)?;
         let pf_id = interner.intern_prefab(tables, &l.prefab);
@@ -1269,7 +1442,7 @@ fn decode_lights(
     tables: &StringTables,
 ) -> Result<Vec<LightSnap>, ReplayError> {
     let n = c.read_u32::<LittleEndian>()? as usize;
-    let mut out = alloc_checked_vec(c, n, 36, MAX_NESTED_COUNT, "lights")?;
+    let mut out = alloc_checked_vec(c, n, 36, MAX_LIGHTS_PER_FRAME, "lights")?;
     for _ in 0..n {
         let guid = Guid(c.read_u32::<LittleEndian>()?);
         let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
@@ -1301,8 +1474,12 @@ fn encode_frame_extras(
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
 ) -> Result<(), ReplayError> {
-    // Tile deltas.
-    out.write_u32::<LittleEndian>(checked_u32(frame.tile_deltas.len(), "tile_deltas")?)?;
+    // Tile deltas (shared ceiling between writer & reader).
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        frame.tile_deltas.len(),
+        MAX_TILE_DELTAS_PER_FRAME,
+        "tile_deltas",
+    )?)?;
     for td in &frame.tile_deltas {
         out.write_u16::<LittleEndian>(td.tx)?;
         out.write_u16::<LittleEndian>(td.ty)?;
@@ -1310,14 +1487,22 @@ fn encode_frame_extras(
     }
 
     // Fog deltas.
-    out.write_u32::<LittleEndian>(checked_u32(frame.fog_deltas.len(), "fog_deltas")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        frame.fog_deltas.len(),
+        MAX_FOG_DELTAS_PER_FRAME,
+        "fog_deltas",
+    )?)?;
     for &(tx, ty) in &frame.fog_deltas {
         out.write_u16::<LittleEndian>(tx)?;
         out.write_u16::<LittleEndian>(ty)?;
     }
 
     // Events.
-    out.write_u32::<LittleEndian>(checked_u32(frame.events.len(), "events")?)?;
+    out.write_u32::<LittleEndian>(checked_max_u32(
+        frame.events.len(),
+        MAX_EVENTS_PER_FRAME,
+        "events",
+    )?)?;
     for ev in &frame.events {
         out.write_u32::<LittleEndian>(ev.tick)?;
         out.write_f64::<LittleEndian>(ev.sim_t)?;
@@ -1382,8 +1567,9 @@ fn encode_frame_extras(
                 out.write_f32::<LittleEndian>(fr.score)?;
                 out.write_f32::<LittleEndian>(fr.expected_time)?;
             }
-            out.write_u32::<LittleEndian>(checked_u32(
+            out.write_u32::<LittleEndian>(checked_max_u32(
                 ov.heat_cells.len(),
+                MAX_NESTED_COUNT,
                 "map_overlay.heat_cells",
             )?)?;
             for hc in &ov.heat_cells {
@@ -1403,7 +1589,14 @@ fn decode_frame_extras(
     tables: &StringTables,
 ) -> Result<(), ReplayError> {
     let td_cnt = c.read_u32::<LittleEndian>()? as usize;
-    reserve_checked_vec(&mut frame.tile_deltas, c, td_cnt, 6, MAX_NESTED_COUNT, "tile_deltas")?;
+    reserve_checked_vec(
+        &mut frame.tile_deltas,
+        c,
+        td_cnt,
+        6,
+        MAX_TILE_DELTAS_PER_FRAME,
+        "tile_deltas",
+    )?;
     for _ in 0..td_cnt {
         frame.tile_deltas.push(TileDelta {
             tx: c.read_u16::<LittleEndian>()?,
@@ -1413,7 +1606,14 @@ fn decode_frame_extras(
     }
 
     let fd_cnt = c.read_u32::<LittleEndian>()? as usize;
-    reserve_checked_vec(&mut frame.fog_deltas, c, fd_cnt, 4, MAX_NESTED_COUNT, "fog_deltas")?;
+    reserve_checked_vec(
+        &mut frame.fog_deltas,
+        c,
+        fd_cnt,
+        4,
+        MAX_FOG_DELTAS_PER_FRAME,
+        "fog_deltas",
+    )?;
     for _ in 0..fd_cnt {
         frame
             .fog_deltas
@@ -1421,7 +1621,14 @@ fn decode_frame_extras(
     }
 
     let ev_cnt = c.read_u32::<LittleEndian>()? as usize;
-    reserve_checked_vec(&mut frame.events, c, ev_cnt, 23, MAX_NESTED_COUNT, "events")?;
+    reserve_checked_vec(
+        &mut frame.events,
+        c,
+        ev_cnt,
+        23,
+        MAX_EVENTS_PER_FRAME,
+        "events",
+    )?;
     for _ in 0..ev_cnt {
         frame.events.push(ReplayEvent {
             tick: c.read_u32::<LittleEndian>()?,
@@ -1525,13 +1732,17 @@ pub(crate) struct DecodedChunk {
     pub frames: Vec<std::sync::Arc<ReplayFrame>>,
     /// Fog bitset immediately BEFORE `frames[0].fog_deltas` are applied.
     pub base_fog: Vec<u64>,
+    /// Cumulative terraformed tile overrides immediately BEFORE `frames[0].tile_deltas` are applied.
+    pub base_tile_overrides: Vec<TileDelta>,
 }
 
 /// Encodes a chunk of `1..=KEYFRAME_INTERVAL` frames (1 keyframe + delta frames)
-/// alongside the chunk's starting fog bitset checkpoint. Returns `(raw_bytes, state_hash)`.
+/// alongside the chunk's starting fog & cumulative tile-override checkpoints.
+/// Returns `(raw_bytes, state_hash)`.
 pub(crate) fn encode_chunk(
     frames: &[ReplayFrame],
     base_fog: &[u64],
+    base_tile_overrides: &[TileDelta],
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
 ) -> Result<(Vec<u8>, u64), ReplayError> {
@@ -1539,12 +1750,29 @@ pub(crate) fn encode_chunk(
         return Err(ReplayError::Malformed("cannot encode empty chunk".to_string()));
     }
     let tick_count_u16 = checked_u16(frames.len(), "chunk.frames")?;
-    let mut body = Vec::with_capacity(frames.len() * 256 + base_fog.len() * 8);
+    let mut body =
+        Vec::with_capacity(frames.len() * 256 + base_fog.len() * 8 + base_tile_overrides.len() * 6);
 
     // Base fog bitset checkpoint (prior to frame 0's fog_deltas).
-    body.write_u32::<LittleEndian>(checked_u32(base_fog.len(), "chunk.base_fog")?)?;
+    body.write_u32::<LittleEndian>(checked_max_u32(
+        base_fog.len(),
+        MAX_TILE_CELLS.div_ceil(64),
+        "chunk.base_fog",
+    )?)?;
     for &w in base_fog {
         body.write_u64::<LittleEndian>(w)?;
+    }
+
+    // Base cumulative tile overrides checkpoint (prior to frame 0's tile_deltas -> O(1)-chunk terrain seek!).
+    body.write_u32::<LittleEndian>(checked_max_u32(
+        base_tile_overrides.len(),
+        MAX_TILE_CELLS,
+        "chunk.base_tile_overrides",
+    )?)?;
+    for td in base_tile_overrides {
+        body.write_u16::<LittleEndian>(td.tx)?;
+        body.write_u16::<LittleEndian>(td.ty)?;
+        body.write_u16::<LittleEndian>(td.new_tile)?;
     }
 
     // Keyframe (frames[0]).
@@ -1559,7 +1787,11 @@ pub(crate) fn encode_chunk(
         }
         None => body.push(0),
     }
-    body.write_u32::<LittleEndian>(checked_u32(kf.entities.len(), "entities")?)?;
+    body.write_u32::<LittleEndian>(checked_max_u32(
+        kf.entities.len(),
+        MAX_ENTITIES_PER_FRAME,
+        "entities",
+    )?)?;
     for e in &kf.entities {
         encode_entity_full(&mut body, e, tables, interner)?;
     }
@@ -1570,6 +1802,12 @@ pub(crate) fn encode_chunk(
     for win in frames.windows(2) {
         let prev = &win[0];
         let cur = &win[1];
+        if cur.entities.len() > MAX_ENTITIES_PER_FRAME {
+            return Err(ReplayError::Malformed(format!(
+                "entities length {} exceeds max {MAX_ENTITIES_PER_FRAME}",
+                cur.entities.len()
+            )));
+        }
         body.write_u32::<LittleEndian>(cur.tick)?;
         body.write_f64::<LittleEndian>(cur.sim_t)?;
 
@@ -1594,10 +1832,8 @@ pub(crate) fn encode_chunk(
         }
 
         // Entities diff by GUID.
-        let prev_map: HashMap<Guid, &EntitySnap> =
-            prev.entities.iter().map(|e| (e.guid, e)).collect();
-        let cur_map: HashMap<Guid, &EntitySnap> =
-            cur.entities.iter().map(|e| (e.guid, e)).collect();
+        let prev_map: GuidMap<&EntitySnap> = prev.entities.iter().map(|e| (e.guid, e)).collect();
+        let cur_map: GuidMap<&EntitySnap> = cur.entities.iter().map(|e| (e.guid, e)).collect();
 
         let mut removed = Vec::new();
         for pe in &prev.entities {
@@ -1619,15 +1855,27 @@ pub(crate) fn encode_chunk(
             }
         }
 
-        body.write_u32::<LittleEndian>(checked_u32(removed.len(), "entities.removed")?)?;
+        body.write_u32::<LittleEndian>(checked_max_u32(
+            removed.len(),
+            MAX_ENTITIES_PER_FRAME,
+            "entities.removed",
+        )?)?;
         for g in removed {
             body.write_u32::<LittleEndian>(g)?;
         }
-        body.write_u32::<LittleEndian>(checked_u32(spawned.len(), "entities.spawned")?)?;
+        body.write_u32::<LittleEndian>(checked_max_u32(
+            spawned.len(),
+            MAX_ENTITIES_PER_FRAME,
+            "entities.spawned",
+        )?)?;
         for se in spawned {
             encode_entity_full(&mut body, se, tables, interner)?;
         }
-        body.write_u32::<LittleEndian>(checked_u32(updated.len(), "entities.updated")?)?;
+        body.write_u32::<LittleEndian>(checked_max_u32(
+            updated.len(),
+            MAX_ENTITIES_PER_FRAME,
+            "entities.updated",
+        )?)?;
         for (ue, m) in updated {
             encode_entity_delta(&mut body, ue, m, tables, interner)?;
         }
@@ -1701,7 +1949,25 @@ pub(crate) fn decode_chunk(
         base_fog.push(c.read_u64::<LittleEndian>()?);
     }
 
+    let base_tile_cnt = c.read_u32::<LittleEndian>()? as usize;
+    let mut base_tile_overrides = alloc_checked_vec(
+        &c,
+        base_tile_cnt,
+        6,
+        MAX_TILE_CELLS,
+        "chunk.base_tile_overrides",
+    )?;
+    for _ in 0..base_tile_cnt {
+        base_tile_overrides.push(TileDelta {
+            tx: c.read_u16::<LittleEndian>()?,
+            ty: c.read_u16::<LittleEndian>()?,
+            new_tile: c.read_u16::<LittleEndian>()?,
+        });
+    }
+
     let mut frames = alloc_checked_vec(&c, tick_count, 12, u16::MAX as usize, "chunk.frames")?;
+    let mut decoded_heap_bytes: usize =
+        chunk_base_heap_bytes(base_fog.len(), base_tile_overrides.len());
 
     // Keyframe.
     let mut cur = ReplayFrame {
@@ -1715,7 +1981,7 @@ pub(crate) fn decode_chunk(
         },
         entities: {
             let n = c.read_u32::<LittleEndian>()? as usize;
-            let mut v = alloc_checked_vec(&c, n, 60, MAX_NESTED_COUNT, "entities")?;
+            let mut v = alloc_checked_vec(&c, n, 60, MAX_ENTITIES_PER_FRAME, "entities")?;
             for _ in 0..n {
                 v.push(decode_entity_full(&mut c, tables)?);
             }
@@ -1729,10 +1995,16 @@ pub(crate) fn decode_chunk(
         map_overlay: None,
     };
     decode_frame_extras(&mut c, &mut cur, tables)?;
+    decoded_heap_bytes = decoded_heap_bytes.saturating_add(estimate_frame_heap_bytes(&cur));
+    if decoded_heap_bytes > MAX_CHUNK_DECODED_BYTES {
+        return Err(ReplayError::Malformed(format!(
+            "decoded chunk heap {decoded_heap_bytes} exceeds budget {MAX_CHUNK_DECODED_BYTES}"
+        )));
+    }
     frames.push(std::sync::Arc::new(cur.clone()));
 
     // Maintain index map of guid -> position in cur.entities for O(1) delta updates.
-    let mut ent_idx: HashMap<Guid, usize> = cur
+    let mut ent_idx: GuidMap<usize> = cur
         .entities
         .iter()
         .enumerate()
@@ -1766,7 +2038,7 @@ pub(crate) fn decode_chunk(
         let rem_cnt = c.read_u32::<LittleEndian>()? as usize;
         if rem_cnt > 0 {
             let mut removed_set =
-                alloc_checked_vec(&c, rem_cnt, 4, MAX_NESTED_COUNT, "entities.removed")?;
+                alloc_checked_vec(&c, rem_cnt, 4, MAX_ENTITIES_PER_FRAME, "entities.removed")?;
             for _ in 0..rem_cnt {
                 removed_set.push(Guid(c.read_u32::<LittleEndian>()?));
             }
@@ -1778,7 +2050,20 @@ pub(crate) fn decode_chunk(
         }
 
         let spawn_cnt = c.read_u32::<LittleEndian>()? as usize;
-        reserve_checked_vec(&mut cur.entities, &c, spawn_cnt, 60, MAX_NESTED_COUNT, "entities.spawned")?;
+        if cur.entities.len().saturating_add(spawn_cnt) > MAX_ENTITIES_PER_FRAME {
+            return Err(ReplayError::Malformed(format!(
+                "entity count {} exceeds max {MAX_ENTITIES_PER_FRAME}",
+                cur.entities.len().saturating_add(spawn_cnt)
+            )));
+        }
+        reserve_checked_vec(
+            &mut cur.entities,
+            &c,
+            spawn_cnt,
+            60,
+            MAX_ENTITIES_PER_FRAME,
+            "entities.spawned",
+        )?;
         for _ in 0..spawn_cnt {
             let e = decode_entity_full(&mut c, tables)?;
             let idx = cur.entities.len();
@@ -1787,7 +2072,7 @@ pub(crate) fn decode_chunk(
         }
 
         let upd_cnt = c.read_u32::<LittleEndian>()? as usize;
-        if upd_cnt > MAX_NESTED_COUNT || upd_cnt.saturating_mul(6) > cursor_remaining(&c) {
+        if upd_cnt > MAX_ENTITIES_PER_FRAME || upd_cnt.saturating_mul(6) > cursor_remaining(&c) {
             return Err(ReplayError::Malformed(format!(
                 "entities.updated count {upd_cnt} exceeds remaining payload"
             )));
@@ -1812,8 +2097,19 @@ pub(crate) fn decode_chunk(
         cur.map_overlay = None;
         decode_frame_extras(&mut c, &mut cur, tables)?;
 
+        // Check cumulative decoded heap budget BEFORE cloning expanded frame!
+        decoded_heap_bytes = decoded_heap_bytes.saturating_add(estimate_frame_heap_bytes(&cur));
+        if decoded_heap_bytes > MAX_CHUNK_DECODED_BYTES {
+            return Err(ReplayError::Malformed(format!(
+                "decoded chunk heap {decoded_heap_bytes} exceeds budget {MAX_CHUNK_DECODED_BYTES}"
+            )));
+        }
         frames.push(std::sync::Arc::new(cur.clone()));
     }
 
-    Ok(DecodedChunk { frames, base_fog })
+    Ok(DecodedChunk {
+        frames,
+        base_fog,
+        base_tile_overrides,
+    })
 }

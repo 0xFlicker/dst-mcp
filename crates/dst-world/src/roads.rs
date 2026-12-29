@@ -4,17 +4,20 @@
 //! Catmull-Rom) and rasterized tile/sub-tile masks (`.npz` `roads_packed`, `DSTCA001` `road_grid`,
 //! and `WORLD_TILES.ROAD` tile ID 2).
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
+use crate::error::WorldError;
 use crate::tile_groups::world_tiles;
 use crate::world_map::WorldMap;
 
 const ROAD_GRID_CELL: f32 = 16.0;
 /// Maximum supported world coordinate magnitude for road polylines (covers up to 2048x2048 tiles).
 pub const MAX_ROAD_COORD: f32 = 4096.0;
-/// Hard ceiling on total spatial-grid cell insertions across all road segments.
-const MAX_ROAD_GRID_INSERTS: usize = 250_000;
+/// Hard ceiling on total subdivided road segments (`F-034`).
+pub const MAX_ROAD_SEGMENTS: usize = 65_536;
+/// Hard ceiling on total spatial-grid cell insertions across all road segments (`F-034`).
+pub const MAX_ROAD_GRID_INSERTS: usize = 250_000;
 
 /// Raw road polyline record from `savedata.map.roads`.
 #[derive(Clone, Debug, PartialEq)]
@@ -134,11 +137,20 @@ impl RoadManager {
         }
     }
 
-    /// Mirrors `RoadManager:GenerateQuadTree()`: rasterizes each segment's corridor into the
-    /// 2D spatial lookup grid with world-bound clamping and a checked cell-insertion budget.
-    pub fn generate_quad_tree(&mut self) {
-        self.spatial_grid.clear();
+    /// Checked `RoadManager:GenerateQuadTree()` enforcing O(1) per-segment deduplication, checked
+    /// insertion budget BEFORE inserting, and atomic commit so exhaustion never publishes a
+    /// silently truncated spatial index (`F-034`).
+    pub fn try_generate_quad_tree(&mut self) -> Result<(), WorldError> {
+        if self.segments.len() > MAX_ROAD_SEGMENTS {
+            return Err(WorldError::SaveParse(format!(
+                "road segment count {} exceeds budget {MAX_ROAD_SEGMENTS}",
+                self.segments.len()
+            )));
+        }
+        let mut new_grid: FxHashMap<(i32, i32), SmallVec<[u32; 4]>> = FxHashMap::default();
+        let mut seg_cells: FxHashSet<(i32, i32)> = FxHashSet::default();
         let mut total_inserts = 0usize;
+
         for (idx, seg) in self.segments.iter().enumerate() {
             if !seg.ax.is_finite()
                 || !seg.az.is_finite()
@@ -146,62 +158,113 @@ impl RoadManager {
                 || !seg.bz.is_finite()
                 || !seg.half_width_sq.is_finite()
             {
-                continue;
+                return Err(WorldError::SaveParse(format!(
+                    "road segment {idx} has non-finite geometry"
+                )));
             }
-            let ax = seg.ax.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
-            let az = seg.az.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
-            let bx = seg.bx.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
-            let bz = seg.bz.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
+            if seg.ax.abs() > MAX_ROAD_COORD
+                || seg.az.abs() > MAX_ROAD_COORD
+                || seg.bx.abs() > MAX_ROAD_COORD
+                || seg.bz.abs() > MAX_ROAD_COORD
+            {
+                return Err(WorldError::SaveParse(format!(
+                    "road segment {idx} exceeds coordinate ceiling {MAX_ROAD_COORD}"
+                )));
+            }
 
             let pad = (seg.half_width_sq.max(0.0).sqrt() + 0.5).min(ROAD_GRID_CELL * 2.0);
             let pad_cells = (pad / ROAD_GRID_CELL).ceil() as i32;
-            let len = (bx - ax).hypot(bz - az);
+            let len = (seg.bx - seg.ax).hypot(seg.bz - seg.az);
             let steps = ((len / (ROAD_GRID_CELL * 0.5)).ceil() as usize).clamp(1, 2048);
 
-            let mut seg_cells: SmallVec<[(i32, i32); 16]> = SmallVec::new();
+            seg_cells.clear();
             for s in 0..=steps {
                 let t = (s as f32) / (steps as f32);
-                let sx = ax + (bx - ax) * t;
-                let sz = az + (bz - az) * t;
+                let sx = seg.ax + (seg.bx - seg.ax) * t;
+                let sz = seg.az + (seg.bz - seg.az) * t;
                 let ccx = (sx / ROAD_GRID_CELL).floor() as i32;
                 let ccz = (sz / ROAD_GRID_CELL).floor() as i32;
                 for dz in -pad_cells..=pad_cells {
                     for dx in -pad_cells..=pad_cells {
                         let key = (ccx + dx, ccz + dz);
-                        if !seg_cells.contains(&key) {
-                            seg_cells.push(key);
+                        if seg_cells.insert(key) {
+                            total_inserts += 1;
+                            if total_inserts > MAX_ROAD_GRID_INSERTS {
+                                return Err(WorldError::SaveParse(format!(
+                                    "road spatial grid insertions exceed budget {MAX_ROAD_GRID_INSERTS}"
+                                )));
+                            }
+                            new_grid.entry(key).or_default().push(idx as u32);
                         }
                     }
                 }
             }
+        }
 
-            for key in seg_cells {
-                if total_inserts >= MAX_ROAD_GRID_INSERTS {
-                    return;
-                }
-                self.spatial_grid.entry(key).or_default().push(idx as u32);
-                total_inserts += 1;
-            }
+        self.spatial_grid = new_grid;
+        Ok(())
+    }
+
+    /// Mirrors `RoadManager:GenerateQuadTree()`. On budget exhaustion clears the index instead of
+    /// publishing a half-truncated map; prefer [`Self::try_generate_quad_tree`] when errors can be surfaced.
+    pub fn generate_quad_tree(&mut self) {
+        if self.try_generate_quad_tree().is_err() {
+            self.spatial_grid.clear();
         }
     }
 
-    /// Bulk-loads parsed `savedata.map.roads` polylines using standard DST `ROAD_PARAMETERS`.
-    pub fn load_polylines(&mut self, roads: &[RoadPolyline]) {
-        self.polylines.clear();
-        self.segments.clear();
-        for r in roads {
-            self.begin_road();
+    /// Checked bulk-load of `savedata.map.roads` polylines enforcing coordinate, segment, and
+    /// indexing budgets atomically before replacing `self`'s road state (`F-034`).
+    pub fn try_load_polylines(&mut self, roads: &[RoadPolyline]) -> Result<(), WorldError> {
+        let mut total_segs = 0usize;
+        for (ri, r) in roads.iter().enumerate() {
             for &(x, z) in &r.control_points {
-                self.add_control_point(x, z);
+                if !x.is_finite() || !z.is_finite() {
+                    return Err(WorldError::SaveParse(format!(
+                        "road polyline {ri} contains non-finite control point ({x}, {z})"
+                    )));
+                }
+                if x.abs() > MAX_ROAD_COORD || z.abs() > MAX_ROAD_COORD {
+                    return Err(WorldError::SaveParse(format!(
+                        "road polyline {ri} control point ({x}, {z}) exceeds MAX_ROAD_COORD ({MAX_ROAD_COORD})"
+                    )));
+                }
             }
-            if r.weight == 3 {
-                // ROAD_PARAMETERS defaults (constants.lua): subdivs=4, min_w=2, max_w=3, edge=0.5..1.0.
-                self.generate_vb(4, 2.0, 3.0, 0.5, 1.0, 0.5, true);
-            } else {
-                self.generate_vb(4, 0.0, 0.0, 2.0, 4.0, 0.0, false);
+            if r.control_points.len() >= 2 {
+                let segs = (r.control_points.len() - 1).saturating_mul(4);
+                total_segs = total_segs.saturating_add(segs);
+                if total_segs > MAX_ROAD_SEGMENTS {
+                    return Err(WorldError::SaveParse(format!(
+                        "road polylines require {total_segs} segments > budget {MAX_ROAD_SEGMENTS}"
+                    )));
+                }
             }
         }
-        self.generate_quad_tree();
+
+        let mut tmp = RoadManager::new();
+        for r in roads {
+            tmp.begin_road();
+            for &(x, z) in &r.control_points {
+                tmp.add_control_point(x, z);
+            }
+            if r.weight == 3 {
+                tmp.generate_vb(4, 2.0, 3.0, 0.5, 1.0, 0.5, true);
+            } else {
+                tmp.generate_vb(4, 0.0, 0.0, 2.0, 4.0, 0.0, false);
+            }
+        }
+        tmp.try_generate_quad_tree()?;
+        self.polylines = tmp.polylines;
+        self.segments = tmp.segments;
+        self.spatial_grid = tmp.spatial_grid;
+        self.pending_points.clear();
+        Ok(())
+    }
+
+    /// Bulk-loads parsed `savedata.map.roads` polylines using standard DST `ROAD_PARAMETERS`.
+    /// Prefer [`Self::try_load_polylines`] for untrusted inputs.
+    pub fn load_polylines(&mut self, roads: &[RoadPolyline]) {
+        let _ = self.try_load_polylines(roads);
     }
 
     /// Seeds a rasterized per-tile road bitmask (from `.npz` `roads_packed`).

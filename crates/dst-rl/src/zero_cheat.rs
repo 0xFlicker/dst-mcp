@@ -8,8 +8,10 @@
 //! - All nearby entities are filtered through `CanEntitySeeTarget` (light-gated visibility radius).
 //! - All map tiles and witnessed POIs are strictly gated by `MapExplorer::is_tile_seeable`.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use crate::latency::combat_verb;
-use dst_core::{Guid, Vec3};
+use dst_core::{Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_world::{GroundCreep, LightWorld, MapExplorer, RoadManager, ShardKind, WorldMap};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -412,6 +414,51 @@ impl ZeroCheatView {
         (revealed, witnessed)
     }
 
+    /// Strictly client-witnessed map state projection (`F-004`): gates tiles by
+    /// `MapExplorer::is_tile_seeable` AND gates every POI by:
+    /// 1. `MapExplorer::is_tile_seeable(tx, ty)` (revealed minimap tile),
+    /// 2. horizontal distance `<= vision_range.min(PLAYER_REVEAL_RADIUS)` from `player_pos`, AND
+    /// 3. `ZeroCheatView::can_see_point(lights, player_pos, pos)` (light-gated visibility).
+    ///
+    /// Guarantees that standalone callers (such as `dst-sim-cli mapunet-trial` without a full Lua
+    /// host) NEVER emit distant or unlit world POIs merely because a tile is marked revealed.
+    pub fn collect_witnessed_map_state(
+        map: &WorldMap,
+        roads: &RoadManager,
+        explorer: &MapExplorer,
+        lights: &LightWorld,
+        player_pos: Vec3,
+        vision_range: f32,
+        all_world_pois: &[(Vec3, &str)],
+    ) -> (Vec<ClientRevealedTile>, Vec<ClientWitnessedPoi>) {
+        let (revealed, _) = Self::collect_fog_gated_map_state(map, roads, explorer, &[]);
+        let max_r = vision_range.clamp(0.0, PLAYER_REVEAL_RADIUS);
+        let max_r2 = max_r * max_r;
+        let mut seen: BTreeSet<(u16, u16, String)> = BTreeSet::new();
+        for &(pos, prefab) in all_world_pois {
+            if prefab.is_empty() {
+                continue;
+            }
+            let dx = pos.x - player_pos.x;
+            let dz = pos.z - player_pos.z;
+            if dx * dx + dz * dz > max_r2 {
+                continue;
+            }
+            if !Self::can_see_point(lights, player_pos, pos) {
+                continue;
+            }
+            let (tx, ty) = map.point_to_tile_xy(pos.x, pos.z);
+            if explorer.is_tile_seeable(tx, ty) {
+                seen.insert((tx as u16, ty as u16, prefab.to_string()));
+            }
+        }
+        let witnessed = seen
+            .into_iter()
+            .map(|(tx, ty, prefab)| ClientWitnessedPoi { tx, ty, prefab })
+            .collect();
+        (revealed, witnessed)
+    }
+
     /// Returns a strict actor-visible projection removing every invisible (`can_see == false`)
     /// mob, hazard, loot, pillar, shadow, and tentacle (`F-006`).
     pub fn visible_projection(&self) -> Self {
@@ -486,7 +533,8 @@ impl ZeroCheatView {
     }
 
     /// Returns canonical `combat_v2` sorted visible mob GUIDs (up to 16 slots), matching
-    /// `combat_lua_runtime.lua` priority: `(targeting || attacking, hostile, dist, guid)`.
+    /// `combat_lua_runtime.lua` priority: `(targeting || attacking, hostile, dist, guid)`
+    /// and excluding `"minotaur"` (which is handled exclusively by `ag_v2`).
     pub fn combat_v2_mob_slots(&self) -> Vec<Guid> {
         self.sorted_combat_v2_mobs()
             .into_iter()
@@ -503,12 +551,116 @@ impl ZeroCheatView {
             .collect()
     }
 
+    /// Canonical `combat_v2` attack eligibility predicate shared by the encoder verb mask and
+    /// `try_translate_combat_action` (`F-011`, `F-014`).
+    pub fn is_combat_v2_attack_eligible(&self, target_guid: Guid) -> bool {
+        let p = &self.player;
+        if !p.alive || p.is_ghost {
+            return false;
+        }
+        let p_crafting = p.anim == "build_pre" || p.anim == "build_loop";
+        if p.busy || p_crafting {
+            return false;
+        }
+        self.sorted_combat_v2_mobs()
+            .into_iter()
+            .any(|(m, _)| {
+                if m.guid != target_guid || !m.can_see || !m.can_attack || m.is_dead {
+                    return false;
+                }
+                let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
+                sp_id != 24
+            })
+    }
+
+    /// Canonical `combat_v2` loot pickup eligibility predicate shared by the encoder verb mask and
+    /// `try_translate_combat_action` (`F-011`, `F-014`).
+    ///
+    /// Requires the item to be in the canonical top-8 visible candidate set, within `<= 8.0u`,
+    /// an eligible dropped-gear kind (`kind == 0`), player not busy/attacking, and `free_slots > 0`.
+    pub fn is_combat_v2_loot_pickup_eligible(&self, loot_guid: Guid) -> bool {
+        let p = &self.player;
+        if !p.alive || p.is_ghost {
+            return false;
+        }
+        let p_crafting = p.anim == "build_pre" || p.anim == "build_loop";
+        if p.busy || p_crafting || p.attacking || p.inv.free_slots == 0 {
+            return false;
+        }
+        self.sorted_combat_v2_loot()
+            .into_iter()
+            .any(|(l, kind, dist)| l.guid == loot_guid && l.can_see && dist <= 8.0 && kind == 0)
+    }
+
+    /// Canonical `ag_v2` melee weapon resolution matching `ag_lua_runtime.lua::H.resolve_melee`
+    /// across all 21 `MELEE_WEAPONS` in hands + stowed `inv.items` + summary counters (`F-012`).
+    pub fn resolve_ag_melee(&self) -> (bool, f32) {
+        let p = &self.player;
+        let hands = p.hands.as_deref().unwrap_or("");
+        if is_ag_melee_prefab(hands) {
+            return (true, p.hands_pct.clamp(0.0, 1.0));
+        }
+        let mut best_pct: Option<f32> = None;
+        for it in &p.inv.items {
+            if is_ag_melee_prefab(&it.prefab) && it.pct > 0.0 {
+                best_pct = Some(best_pct.map_or(it.pct, |b| b.max(it.pct)));
+            }
+        }
+        if let Some(pct) = best_pct {
+            return (true, pct.clamp(0.0, 1.0));
+        }
+        if p.inv.hambat_cnt > 0 {
+            return (true, p.inv.hambat_pct.clamp(0.0, 1.0));
+        }
+        if p.inv.spear_cnt > 0 || p.inv.axe_cnt > 0 || p.inv.pickaxe_cnt > 0 {
+            return (true, 1.0);
+        }
+        (false, 0.0)
+    }
+
+    /// Canonical `ag_v2` head+body armor accounting matching `ag_lua_runtime.lua::H.resolve_armor`
+    /// across all 12 `ARMOR_HEAD` + 12 `ARMOR_BODY` prefabs (`F-012`).
+    pub fn resolve_ag_armor(&self) -> (f32, u32) {
+        let p = &self.player;
+        let head_pref = p.head.as_deref();
+        let head_is_armor_pct =
+            head_pref.is_none() || head_pref.is_some_and(is_ag_head_armor_prefab);
+        let head_pct = if head_is_armor_pct {
+            p.head_pct.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let body_pref = p.body.as_deref();
+        let body_is_armor = body_pref.is_some_and(is_ag_body_armor_prefab);
+        let body_pct = if body_is_armor {
+            p.body_pct.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let armor_pct = head_pct.max(body_pct).clamp(0.0, 1.0);
+
+        let mut stowed_armor: u32 = 0;
+        for it in &p.inv.items {
+            if (is_ag_head_armor_prefab(&it.prefab) || is_ag_body_armor_prefab(&it.prefab))
+                && it.pct > 0.0
+            {
+                stowed_armor = stowed_armor.saturating_add(it.count.max(1));
+            }
+        }
+        if stowed_armor == 0 {
+            stowed_armor = p.inv.hat_cnt.saturating_add(p.inv.armorwood_cnt);
+        }
+        let eq_armor = u32::from(head_pref.is_some_and(is_ag_head_armor_prefab))
+            + u32::from(body_is_armor);
+        (armor_pct, stowed_armor.saturating_add(eq_armor))
+    }
+
     fn sorted_combat_v2_mobs(&self) -> Vec<(&ClientEntitySnap, f32)> {
         let p = &self.player;
         let mut recs: Vec<(&ClientEntitySnap, f32)> = self
             .mobs
             .iter()
-            .filter(|m| m.can_see && !m.is_dead)
+            .filter(|m| m.can_see && !m.is_dead && m.prefab != "minotaur")
             .filter_map(|m| {
                 let d = (m.x - p.x).hypot(m.z - p.z);
                 (d <= 32.0).then_some((m, d))
@@ -535,7 +687,12 @@ impl ZeroCheatView {
         let mut recs: Vec<(&ClientLootSnap, u8, f32)> = self
             .loot
             .iter()
-            .filter(|l| l.can_see && l.prefab != "lantern" && l.prefab != "torch")
+            .filter(|l| {
+                l.can_see
+                    && l.prefab != "lantern"
+                    && l.prefab != "torch"
+                    && !is_live_animal_exclude(&l.prefab)
+            })
             .filter_map(|l| {
                 let d = (l.x - p.x).hypot(l.z - p.z);
                 if d > 32.0 {
@@ -642,7 +799,18 @@ impl ZeroCheatView {
             })
             .collect();
 
+        let needs_light =
+            self.world.is_caves || (self.world.phase == "night" && !self.world.is_fullmoon);
         let clr16_norm: [f32; 16] = std::array::from_fn(|i| (self.clr16[i] / 20.0).clamp(0.0, 1.0));
+        let web_ray = if p.on_web { 0.0f32 } else { 1.0f32 };
+        let lit_ray = if !needs_light || p.in_light { 1.0f32 } else { 0.0f32 };
+        let mut rays16_flat = Vec::with_capacity(64);
+        for &c in &clr16_norm {
+            rays16_flat.push(c);
+            rays16_flat.push(web_ray);
+            rays16_flat.push(lit_ray);
+            rays16_flat.push(0.0f32);
+        }
 
         let world_val = json!({
             "shard": self.world.shard,
@@ -650,7 +818,7 @@ impl ZeroCheatView {
             "phase": self.world.phase,
             "nightmare_phase": self.world.nightmare_phase,
             "full_moon": self.world.is_fullmoon,
-            "needs_light": self.world.is_caves || (self.world.phase == "night" && !self.world.is_fullmoon),
+            "needs_light": needs_light,
         });
         let inv_val = json!({
             "items": inv_items,
@@ -715,6 +883,7 @@ impl ZeroCheatView {
             "glow_rem": p.glow_rem,
             "has_torch_toss": p.has_torch_toss,
             "clr16": clr16_norm,
+            "rays16": rays16_flat,
             "inv": inv_val,
             "craft": craft_val,
         });
@@ -849,19 +1018,29 @@ impl ZeroCheatView {
             })
             .collect();
 
+        let dropperwebs: Vec<Value> = self
+            .hazards
+            .iter()
+            .filter(|h| h.can_see && h.prefab == "dropperweb")
+            .map(|h| {
+                json!({
+                    "id": h.guid.0.to_string(),
+                    "x": h.x,
+                    "z": h.z,
+                })
+            })
+            .collect();
+
         let clr8_norm: [f32; 8] = std::array::from_fn(|i| (self.clr8[i] / 20.0).clamp(0.0, 1.0));
-        let is_holding_melee = p.hands.as_deref().is_some_and(is_ag_melee_prefab);
-        let has_melee = is_holding_melee
-            || p.inv.hambat_cnt > 0
-            || p.inv.spear_cnt > 0
-            || p.inv.axe_cnt > 0;
-        let melee_pct = if is_holding_melee {
-            p.hands_pct
-        } else if p.inv.hambat_cnt > 0 {
-            p.inv.hambat_pct
-        } else {
-            1.0
-        };
+        let (has_melee, melee_pct) = self.resolve_ag_melee();
+        let (_armor_pct, armor_cnt) = self.resolve_ag_armor();
+        let rope_cnt: u32 = p
+            .inv
+            .items
+            .iter()
+            .filter(|it| it.prefab == "rope")
+            .map(|it| it.count.max(1))
+            .sum();
 
         let p_val = json!({
             "x": p.x,
@@ -890,6 +1069,7 @@ impl ZeroCheatView {
             "body": p.body,
             "body_pct": p.body_pct,
             "hats": p.inv.hat_cnt + u32::from(p.head.as_deref() == Some("footballhat")),
+            "armor_cnt": armor_cnt,
             "torch_cnt": p.inv.torch_cnt,
             "glow_cnt": p.inv.glow_cnt,
             "blue_cnt": p.inv.quick_heal_cnt,
@@ -897,6 +1077,7 @@ impl ZeroCheatView {
             "grass_cnt": p.inv.grass_cnt,
             "twigs_cnt": p.inv.twigs_cnt,
             "skin_cnt": p.inv.skin_cnt,
+            "rope_cnt": rope_cnt,
             "clr8": clr8_norm,
         });
 
@@ -912,6 +1093,7 @@ impl ZeroCheatView {
             "tentacles": tentacles,
             "lights": lights,
             "loot": loot,
+            "dropperwebs": dropperwebs,
             "rpcs": rpcs,
         })
     }
@@ -920,15 +1102,99 @@ impl ZeroCheatView {
     /// sibling `dst-mcp/mod/scripts/dst_mcp/combat_lua_runtime.lua` (`0xa80246017155474f`) 1:1
     /// (`F-006`, `F-011`, `F-013`).
     ///
-    /// Exact block layout:
-    /// - `0..69`: `self_state[69]`
-    /// - `69..85`: `goal_cond[16]`
-    /// - `85..613`: `mob_tokens[16, 33]` (stride 33; visible non-dead mobs only, ZERO mob HP)
-    /// - `613..805`: `hazard_tokens[12, 16]` (stride 16; visible hazards only)
-    /// - `805..901`: `loot_tokens[8, 12]` (stride 12; visible loot only)
-    /// - `901..965`: `rays_16[16, 4]` (stride 4)
+    /// Canonical zero-Lua `combat_v2` (965-float + 17 move + 44 verb mask) single-frame encoder
+    /// delegating to [`CombatV2ObsTracker`] (`0xa80246017155474f`, `F-006`, `F-011`, `F-013`).
+    ///
+    /// For multi-frame episodes, use a persistent [`CombatV2ObsTracker`] (as [`crate::SimPool`]
+    /// does) so per-episode timers (`swing_elapsed`, `dark_elapsed`, mob `state_elapsed`,
+    /// `secs_since_last_attack`, hazard `age_secs`, loot `age_s`) advance canonically.
     pub fn encode_combat_v2(
         &self,
+        out_obs: &mut [f32; COMBAT_V2_OBS_DIM],
+        out_move_mask: &mut [u8; COMBAT_V2_MOVE_ACTIONS],
+        out_verb_mask: &mut [u8; COMBAT_V2_VERB_ACTIONS],
+    ) {
+        CombatV2ObsTracker::default().encode_frame(self, out_obs, out_move_mask, out_verb_mask);
+    }
+
+    /// Canonical zero-Lua `ag_v2` (196-float + 17 move + 18 verb mask) single-frame encoder
+    /// delegating to [`AgV2ObsTracker`] (`0x14506574103c945d`, `F-006`, `F-012`).
+    ///
+    /// For multi-frame episodes, use a persistent [`AgV2ObsTracker`] (as [`crate::SimPool`]
+    /// does) so Guardian animation timers, Phase-2 1.00s leap-lock coordinates (`obs[56..=58]`),
+    /// and shadow attack timers advance canonically.
+    pub fn encode_ag_v2(
+        &self,
+        out_obs: &mut [f32; AG_V2_OBS_DIM],
+        out_move_mask: &mut [u8; AG_V2_MOVE_ACTIONS],
+        out_verb_mask: &mut [u8; AG_V2_VERB_ACTIONS],
+    ) {
+        AgV2ObsTracker::default().encode_frame(self, out_obs, out_move_mask, out_verb_mask);
+    }
+}
+
+/// Stateful per-episode `combat_v2` (965D / 17m / 44v) observation encoder matching sibling
+/// `dst-mcp/mod/scripts/dst_mcp/combat_lua_runtime.lua::create_encoder` (`0xa80246017155474f`)
+/// across consecutive frames (`F-011`).
+///
+/// Tracks per-episode history strictly from client-observable [`ZeroCheatView`] snapshots:
+/// - Wilson `swing_elapsed` (`obs[11]`), `dark_elapsed` (`obs[20]`), `glow_rem` (`obs[18]`),
+///   and `icehound` death chill (`obs[25]`).
+/// - Per-mob unified animation elapsed time (`obs[b + 26]`) and rising-edge
+///   `secs_since_last_attack` (`obs[b + 32]`).
+/// - Derived hazards (`rook_lane_*` charge corridors and burning slurtle/snurtle `burn_shell_*`)
+///   plus per-hazard `age_secs` (`obs[b + 12]`).
+/// - Per-loot `contested_by_mob` (`obs[b + 8]`), `edible_by_mobs` (`obs[b + 9]`),
+///   `in_fire_danger` (`obs[b + 10]`), and `age_s` (`obs[b + 11]`).
+#[derive(Clone, Debug)]
+pub struct CombatV2ObsTracker {
+    prev_t: Option<f32>,
+    prev_attacking: bool,
+    swing_elapsed: f32,
+    dark_elapsed: f32,
+    glow_rem: f32,
+    cold_chill_until_t: f32,
+    prev_icehounds: HashMap<Guid, (f32, f32)>,
+    mob_anim_state: HashMap<Guid, (u8, f32)>,
+    mob_last_attack_secs: HashMap<Guid, f32>,
+    mob_prev_in_attack: HashMap<Guid, bool>,
+    haz_first_seen: HashMap<String, f32>,
+    loot_first_seen: HashMap<Guid, f32>,
+}
+
+impl Default for CombatV2ObsTracker {
+    fn default() -> Self {
+        Self {
+            prev_t: None,
+            prev_attacking: false,
+            swing_elapsed: 0.0,
+            dark_elapsed: 0.0,
+            glow_rem: 0.0,
+            cold_chill_until_t: -99.0,
+            prev_icehounds: HashMap::new(),
+            mob_anim_state: HashMap::new(),
+            mob_last_attack_secs: HashMap::new(),
+            mob_prev_in_attack: HashMap::new(),
+            haz_first_seen: HashMap::new(),
+            loot_first_seen: HashMap::new(),
+        }
+    }
+}
+
+impl CombatV2ObsTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Encodes one strictly client-observable frame into canonical `combat_v2` buffers and
+    /// advances per-episode history (`F-006`, `F-011`, `F-013`).
+    pub fn encode_frame(
+        &mut self,
+        view: &ZeroCheatView,
         out_obs: &mut [f32; COMBAT_V2_OBS_DIM],
         out_move_mask: &mut [u8; COMBAT_V2_MOVE_ACTIONS],
         out_verb_mask: &mut [u8; COMBAT_V2_VERB_ACTIONS],
@@ -937,11 +1203,37 @@ impl ZeroCheatView {
         out_move_mask.fill(0);
         out_verb_mask.fill(0);
 
-        let p = &self.player;
+        let p = &view.player;
+        let t = view.world.sim_t;
+        let dt = self.prev_t.map_or(0.10, |pt| (t - pt).max(0.0));
         let alive = p.alive && !p.is_ghost;
         if !alive {
+            self.prev_t = Some(t);
             return;
         }
+
+        if self.glow_rem > 0.0 {
+            self.glow_rem = (self.glow_rem - dt).max(0.0);
+        }
+        self.glow_rem = self.glow_rem.max(p.glow_rem.max(0.0));
+
+        if p.attacking {
+            self.swing_elapsed = if self.prev_attacking {
+                self.swing_elapsed + dt
+            } else {
+                0.0
+            };
+        } else {
+            self.swing_elapsed = 0.0;
+        }
+        self.prev_attacking = p.attacking;
+
+        if p.in_light {
+            self.dark_elapsed = 0.0;
+        } else {
+            self.dark_elapsed = (self.dark_elapsed + dt).min(10.0);
+        }
+
         out_move_mask.fill(1);
         out_verb_mask[combat_verb::NONE as usize] = 1;
 
@@ -949,35 +1241,46 @@ impl ZeroCheatView {
         let head = p.head.as_deref().unwrap_or("");
         let body = p.body.as_deref().unwrap_or("");
 
+        let slurper_on_head = head == "slurper" || head.starts_with("bat_boss");
+        let wearing_backpack = matches!(
+            body,
+            "backpack" | "piggyback" | "krampus_sack" | "icepack" | "seedpouch" | "spicepack"
+        );
+        let head_insulated = !slurper_on_head && head == "eyebrellahat";
+        let body_insulated = !wearing_backpack && body == "raincoat";
+        let is_insulated = head_insulated || body_insulated;
+        let wearing_yellowamulet = !wearing_backpack && !body_insulated && body == "yellowamulet";
+
+        let raw_head_pct = if slurper_on_head || head_insulated {
+            0.0
+        } else {
+            p.head_pct
+        };
+        let raw_body_pct = if wearing_backpack || wearing_yellowamulet || body_insulated {
+            0.0
+        } else {
+            p.body_pct
+        };
+
         let (eq_dmg, eq_upct, eq_hits, w_spd, eq_ign, eq_san_d, w_role, eq_range) =
             combat_weapon_stats(hands, p.hands_pct);
-        let head_abs = if p.head_pct > 0.0 {
+        let head_abs = if raw_head_pct > 0.0 {
             combat_head_armor_absorb(head)
         } else {
             0.0
         };
         let (body_abs_raw, body_spd) = combat_body_armor_stats(body);
-        let body_abs = if p.body_pct > 0.0 { body_abs_raw } else { 0.0 };
+        let body_abs = if raw_body_pct > 0.0 { body_abs_raw } else { 0.0 };
         let head_dur_pct = if head_abs > 0.0 {
-            p.head_pct.clamp(0.0, 1.0)
+            raw_head_pct.clamp(0.0, 1.0)
         } else {
             0.0
         };
         let body_dur_pct = if body_abs > 0.0 {
-            p.body_pct.clamp(0.0, 1.0)
+            raw_body_pct.clamp(0.0, 1.0)
         } else {
             0.0
         };
-
-        let slurper_on_head = head == "slurper";
-        let wearing_backpack = matches!(
-            body,
-            "backpack" | "piggyback" | "krampus_sack" | "icepack" | "seedpouch" | "spicepack"
-        );
-        let head_insulated = head == "eyebrellahat";
-        let body_insulated = body == "raincoat";
-        let is_insulated = head_insulated || body_insulated;
-        let wearing_yellowamulet = body == "yellowamulet";
 
         // Stowed weapons, speed items, and spare armor from client inventory snapshot.
         let mut best_inv_dmg = 0.0f32;
@@ -1081,11 +1384,18 @@ impl ZeroCheatView {
         }
 
         let needs_light =
-            self.world.is_caves || (self.world.phase == "night" && !self.world.is_fullmoon);
+            view.world.is_caves || (view.world.phase == "night" && !view.world.is_fullmoon);
         let p_crafting = p.anim == "build_pre" || p.anim == "build_loop";
         let p_busy = p.busy || p_crafting;
+        let p_electrocuted = p.electrocuted
+            || matches!(
+                p.anim.as_str(),
+                "shock" | "shock_pst" | "shock_to_stun" | "electrocute"
+            );
+        let p_frozen =
+            p.frozen || matches!(p.anim.as_str(), "frozen" | "frozen_loop_pst");
         let p_flinching =
-            p.anim == "hit" || p.anim == "hit_darkness" || p.electrocuted || p.frozen;
+            p.anim == "hit" || p.anim == "hit_darkness" || p_electrocuted || p_frozen;
         let p_rot_rad = -p.rot_deg.to_radians();
         let can_craft_weapon =
             p.craft.hambat || p.craft.spear || p.craft.axe || p.craft.pickaxe;
@@ -1128,6 +1438,29 @@ impl ZeroCheatView {
             )
         };
 
+        // Track dead or vanished nearby icehounds (`sp_id == 12`) for cold chill duration (`obs[25]`).
+        let mut cur_icehounds: HashMap<Guid, (f32, f32)> = HashMap::new();
+        for m in view.mobs.iter().filter(|m| m.can_see && m.prefab != "minotaur") {
+            let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
+            if sp_id == 12 {
+                let dist = (m.x - p.x).hypot(m.z - p.z);
+                if m.is_dead {
+                    if dist <= 4.0 {
+                        self.cold_chill_until_t = self.cold_chill_until_t.max(t + 3.0);
+                    }
+                } else {
+                    cur_icehounds.insert(m.guid, (m.x, m.z));
+                }
+            }
+        }
+        for (old_g, (ox, oz)) in &self.prev_icehounds {
+            if !cur_icehounds.contains_key(old_g) && (ox - p.x).hypot(oz - p.z) <= 4.0 {
+                self.cold_chill_until_t = self.cold_chill_until_t.max(t + 3.0);
+            }
+        }
+        self.prev_icehounds = cur_icehounds;
+        let in_cold_chill = p_frozen || (t <= self.cold_chill_until_t);
+
         // Block 1: self_state[69] (0..69)
         out_obs[0] = (p.hp / 150.0).clamp(0.0, 1.0);
         out_obs[1] = (p.hunger / 150.0).clamp(0.0, 1.0);
@@ -1140,21 +1473,21 @@ impl ZeroCheatView {
         out_obs[8] = f32::from(p.moving);
         out_obs[9] = f32::from(p_busy);
         out_obs[10] = f32::from(p.attacking);
-        out_obs[11] = 0.0; // swing_elapsed (stateless)
+        out_obs[11] = (self.swing_elapsed / 0.5).clamp(0.0, 1.0);
         out_obs[12] = f32::from(p_flinching);
         out_obs[13] = f32::from(p_crafting);
         out_obs[14] = f32::from(p.on_road);
         out_obs[15] = f32::from(p.on_web);
         out_obs[16] = f32::from(p.in_light);
         out_obs[17] = p.light_val.clamp(0.0, 1.0);
-        out_obs[18] = (p.glow_rem / 60.0).clamp(0.0, 4.0);
+        out_obs[18] = (self.glow_rem / 60.0).clamp(0.0, 4.0);
         out_obs[19] = f32::from(needs_light);
-        out_obs[20] = 0.0; // dark_elapsed (stateless)
+        out_obs[20] = (self.dark_elapsed / 10.0).clamp(0.0, 1.0);
         out_obs[21] = f32::from(p.fire_dmg);
         out_obs[22] = p.wet_pct.clamp(0.0, 1.0);
-        out_obs[23] = f32::from(p.electrocuted || p.frozen);
+        out_obs[23] = f32::from(p_electrocuted || p_frozen);
         out_obs[24] = f32::from(carrying_meat);
-        out_obs[25] = f32::from(p.frozen);
+        out_obs[25] = f32::from(in_cold_chill);
         out_obs[26 + (w_role.min(3) as usize)] = 1.0;
         out_obs[30] = (eq_dmg / 60.0).clamp(0.0, 2.0);
         out_obs[31] = eq_upct.clamp(0.0, 1.0);
@@ -1181,7 +1514,12 @@ impl ZeroCheatView {
         out_obs[51] = f32::from(slurper_on_head);
         out_obs[52] = f32::from(wearing_backpack);
         out_obs[53] = f32::from(p.inv.has_lantern_carried || hands == "lantern");
-        out_obs[54] = p.inv.lantern_pct.clamp(0.0, 1.0);
+        let lantern_pct = if hands == "lantern" && p.inv.lantern_pct <= 0.0 {
+            p.hands_pct.clamp(0.0, 1.0)
+        } else {
+            p.inv.lantern_pct.clamp(0.0, 1.0)
+        };
+        out_obs[54] = lantern_pct;
         out_obs[55] = (p.inv.torch_cnt as f32 / 4.0).clamp(0.0, 2.0);
         out_obs[56] = f32::from(p.has_torch_toss);
         out_obs[57] = (p.inv.panflute_uses as f32 / 10.0).clamp(0.0, 1.0);
@@ -1197,12 +1535,79 @@ impl ZeroCheatView {
         out_obs[67] = (best_craft_weapon_dmg / 60.0f32).clamp(0.0, 2.0);
         out_obs[68] = f32::from(is_insulated);
 
-        // Block 3: mob_tokens[16, 33] (85..613) — visible non-dead mobs only, ZERO mob HP!
-        let sorted_mobs = self.sorted_combat_v2_mobs();
+        // Block 3: mob_tokens[16, 33] (85..613) — visible non-dead non-minotaur mobs only, ZERO mob HP!
+        // Update per-mob history for EVERY visible non-dead non-minotaur mob within 32u first
+        // (matching `combat_lua_runtime.lua` lines 2158..2263).
+        let mut seen_mob_guids: HashSet<Guid> = HashSet::new();
+        for m in view
+            .mobs
+            .iter()
+            .filter(|m| m.can_see && !m.is_dead && m.prefab != "minotaur")
+        {
+            let dist = (m.x - p.x).hypot(m.z - p.z);
+            if dist > 32.0 {
+                continue;
+            }
+            seen_mob_guids.insert(m.guid);
+            let u_anim = combat_unified_anim(&m.anim, &m.tags);
+            match self.mob_anim_state.get(&m.guid) {
+                Some(&(prev_u, _)) if prev_u == u_anim => {}
+                _ => {
+                    self.mob_anim_state.insert(m.guid, (u_anim, t));
+                }
+            }
+            let in_obs_atk = m.is_attacking || u_anim == 2 || u_anim == 3;
+            let secs_since_last_atk = match self.mob_last_attack_secs.get(&m.guid).copied() {
+                None => {
+                    if in_obs_atk {
+                        0.0
+                    } else {
+                        12.0
+                    }
+                }
+                Some(prev_secs) => {
+                    let prev_in = self.mob_prev_in_attack.get(&m.guid).copied().unwrap_or(false);
+                    if in_obs_atk && !prev_in {
+                        0.0
+                    } else {
+                        (prev_secs + dt).min(12.0)
+                    }
+                }
+            };
+            self.mob_last_attack_secs.insert(m.guid, secs_since_last_atk);
+            self.mob_prev_in_attack.insert(m.guid, in_obs_atk);
+        }
+        self.mob_anim_state.retain(|g, _| seen_mob_guids.contains(g));
+        self.mob_last_attack_secs
+            .retain(|g, _| seen_mob_guids.contains(g));
+        self.mob_prev_in_attack
+            .retain(|g, _| seen_mob_guids.contains(g));
+
+        struct CombatHazardEntry {
+            id: String,
+            kid: u8,
+            tier: u8,
+            x: f32,
+            z: f32,
+            dist: f32,
+            vx: f32,
+            vz: f32,
+            radius: f32,
+            is_damaging: bool,
+            is_light_source: bool,
+            is_active_or_landed: bool,
+            is_destructible: bool,
+        }
+
+        let sorted_mobs = view.sorted_combat_v2_mobs();
         let mut any_panflute_target = false;
+        let mut top_mob_meta: Vec<(&ClientEntitySnap, u8)> = Vec::with_capacity(sorted_mobs.len());
+        let mut derived_hazards: Vec<CombatHazardEntry> = Vec::new();
+
         for (slot, &(m, dist)) in sorted_mobs.iter().enumerate() {
             let b = 85 + slot * 33;
             let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
+            top_mob_meta.push((m, sp_id));
             let u_anim = combat_unified_anim(&m.anim, &m.tags);
             let m_rot = -m.rot_rad;
             let (fcos, fsin) = (m_rot.cos(), m_rot.sin());
@@ -1212,9 +1617,66 @@ impl ZeroCheatView {
                 1.0
             };
             let in_melee = dist <= (eq_range + m.phys_radius + 0.1);
-            let in_obs_atk = m.is_attacking || u_anim == 2 || u_anim == 3;
+            let state_elapsed = self
+                .mob_anim_state
+                .get(&m.guid)
+                .map(|&(_, start_t)| (t - start_t).max(0.0))
+                .unwrap_or(0.0);
+            let secs_since_last_atk = self
+                .mob_last_attack_secs
+                .get(&m.guid)
+                .copied()
+                .unwrap_or(12.0);
+            let has_tag = |tag: &str| m.tags.iter().any(|x| x.eq_ignore_ascii_case(tag));
+            let is_variant = ((sp_id == 21 || sp_id == 22) && has_tag("shell"))
+                || (sp_id == 14 && has_tag("scarytoprey"))
+                || (sp_id == 6 && (has_tag("scarytoprey") || m.is_hostile))
+                || matches!(sp_id, 8 | 20 | 27 | 29 | 31 | 41)
+                || m.prefab == "mermguard";
+
             if !m.is_sleeping && dist <= 15.0 && !is_panflute_immune(sp_id) {
                 any_panflute_target = true;
+            }
+
+            // Synthesize canonical derived hazards (`combat_lua_runtime.lua` lines 2278..2295).
+            if (sp_id == 30 || sp_id == 31) && (u_anim == 2 || u_anim == 3) {
+                let hx = m.x + 6.0 * fcos;
+                let hz = m.z + 6.0 * fsin;
+                let hdist = (hx - p.x).hypot(hz - p.z);
+                if hdist <= 32.0 {
+                    derived_hazards.push(CombatHazardEntry {
+                        id: format!("rook_lane_{}", m.guid.0),
+                        kid: 5,
+                        tier: 0,
+                        x: hx,
+                        z: hz,
+                        dist: hdist,
+                        vx: 16.0 * fcos,
+                        vz: 16.0 * fsin,
+                        radius: 2.5,
+                        is_damaging: true,
+                        is_light_source: false,
+                        is_active_or_landed: u_anim == 3,
+                        is_destructible: false,
+                    });
+                }
+            }
+            if (sp_id == 21 || sp_id == 22) && m.is_burning && dist <= 32.0 {
+                derived_hazards.push(CombatHazardEntry {
+                    id: format!("burn_shell_{}", m.guid.0),
+                    kid: 6,
+                    tier: 1,
+                    x: m.x,
+                    z: m.z,
+                    dist,
+                    vx: m.vx,
+                    vz: m.vz,
+                    radius: 3.0,
+                    is_damaging: true,
+                    is_light_source: true,
+                    is_active_or_landed: true,
+                    is_destructible: false,
+                });
             }
 
             out_obs[b] = 1.0;
@@ -1234,66 +1696,105 @@ impl ZeroCheatView {
             out_obs[b + 14] = f32::from(m.can_attack);
             out_obs[b + 15] = 1.0; // can_see (pre-filtered!)
             out_obs[b + 16 + (u_anim.min(9) as usize)] = 1.0;
-            out_obs[b + 26] = 0.0; // state_elapsed (stateless)
+            out_obs[b + 26] = (state_elapsed / 4.0).clamp(0.0, 2.0);
             out_obs[b + 27] = f32::from(m.is_attacking);
             out_obs[b + 28] = f32::from(m.is_burning);
             out_obs[b + 29] = f32::from(m.is_sleeping);
-            out_obs[b + 30] = f32::from(matches!(sp_id, 8 | 20 | 27 | 29 | 31 | 41));
+            out_obs[b + 30] = f32::from(is_variant);
             out_obs[b + 31] = f32::from(in_melee);
-            out_obs[b + 32] = if in_obs_atk { 0.0 } else { 2.0 };
-            if !p_busy && m.can_attack {
+            out_obs[b + 32] = (secs_since_last_atk / 6.0).clamp(0.0, 2.0);
+            if !p_busy && m.can_attack && sp_id != 24 {
                 out_verb_mask[COMBAT_V2_ATTACK_SLOT_OFFSET + slot] = 1;
             }
         }
 
-        // Block 4: hazard_tokens[12, 16] (613..805) — visible hazards only!
-        let mut haz_recs: Vec<(&ClientHazardSnap, u8, u8, f32)> = self
-            .hazards
-            .iter()
-            .filter(|h| h.can_see)
-            .filter_map(|h| {
-                let d = (h.x - p.x).hypot(h.z - p.z);
-                if d > 32.0 {
-                    return None;
-                }
-                let (kid, tier) = classify_combat_hazard(&h.prefab, h.is_damaging, h.is_light_source);
-                Some((h, kid, tier, d))
-            })
-            .collect();
-        haz_recs.sort_by(|(a, _, ta, da), (b, _, tb, db)| {
-            let rda = (da * 1e6).round() as i64;
-            let rdb = (db * 1e6).round() as i64;
-            ta.cmp(tb)
-                .then_with(|| rda.cmp(&rdb))
-                .then_with(|| a.guid.0.cmp(&b.guid.0))
-        });
-        haz_recs.truncate(12);
+        // Block 4: hazard_tokens[12, 16] (613..805) — visible + derived hazards with tracked age!
+        let mut haz_recs: Vec<CombatHazardEntry> = Vec::new();
+        for h in view.hazards.iter().filter(|h| h.can_see) {
+            let d = (h.x - p.x).hypot(h.z - p.z);
+            let (kid, tier) = classify_combat_hazard(&h.prefab, h.is_damaging, h.is_light_source);
+            if kid == 12 && d > 18.0 {
+                continue;
+            }
+            if matches!(kid, 14..=16) && d > 14.0 {
+                continue;
+            }
+            if d > 32.0 {
+                continue;
+            }
+            let is_light = if kid == 10 {
+                h.is_active_or_landed && h.radius > 0.2
+            } else {
+                h.is_light_source
+            };
+            haz_recs.push(CombatHazardEntry {
+                id: h.guid.0.to_string(),
+                kid,
+                tier,
+                x: h.x,
+                z: h.z,
+                dist: d,
+                vx: h.vx,
+                vz: h.vz,
+                radius: h.radius,
+                is_damaging: h.is_damaging,
+                is_light_source: is_light,
+                is_active_or_landed: h.is_active_or_landed,
+                is_destructible: h.is_destructible,
+            });
+        }
+        haz_recs.extend(derived_hazards);
 
+        let mut seen_haz_ids: HashSet<String> = HashSet::with_capacity(haz_recs.len());
+        let mut fire_positions: Vec<(f32, f32)> = Vec::new();
         let mut has_ground_lantern_any = false;
         let mut near_vis_lantern = false;
         let mut near_lit_gl_needs_fuel = false;
         let mut near_vis_torch = false;
 
-        for (slot, &(h, kid, _, dist)) in haz_recs.iter().enumerate() {
-            if kid == 10 {
+        for h in &haz_recs {
+            seen_haz_ids.insert(h.id.clone());
+            self.haz_first_seen.entry(h.id.clone()).or_insert(t);
+            if h.kid == 6 {
+                fire_positions.push((h.x, h.z));
+            } else if h.kid == 10 {
                 has_ground_lantern_any = true;
-                if dist <= 3.5 {
+                if h.dist <= 3.5 {
                     near_vis_lantern = true;
                     let gl_pct = ((h.radius - 3.0) / 2.0).clamp(0.0, 1.0);
-                    if h.is_active_or_landed && h.radius > 0.2 && (0.015..0.995).contains(&gl_pct) {
+                    if h.is_light_source && (0.015..0.995).contains(&gl_pct) {
                         near_lit_gl_needs_fuel = true;
                     }
                 }
-            } else if kid == 11 && h.is_active_or_landed && dist <= 3.5 {
+            } else if h.kid == 11 && h.is_active_or_landed && h.dist <= 3.5 {
                 near_vis_torch = true;
             }
+        }
+        self.haz_first_seen.retain(|k, _| seen_haz_ids.contains(k));
+
+        haz_recs.sort_by(|a, b| {
+            let rda = (a.dist * 1e6).round() as i64;
+            let rdb = (b.dist * 1e6).round() as i64;
+            a.tier
+                .cmp(&b.tier)
+                .then_with(|| rda.cmp(&rdb))
+                .then_with(|| combat_guid_cmp(&a.id, &b.id))
+        });
+        haz_recs.truncate(12);
+
+        for (slot, h) in haz_recs.iter().enumerate() {
             let b = 613 + slot * 16;
-            let is_inter = dist <= 3.5 && (kid == 10 || (kid == 11 && h.is_active_or_landed));
+            let is_inter = h.dist <= 3.5 && (h.kid == 10 || (h.kid == 11 && h.is_active_or_landed));
+            let age_secs = self
+                .haz_first_seen
+                .get(&h.id)
+                .map(|&fs| (t - fs).max(0.0))
+                .unwrap_or(0.0);
             out_obs[b] = 1.0;
-            out_obs[b + 1] = kid as f32;
+            out_obs[b + 1] = h.kid as f32;
             out_obs[b + 2] = (h.x - p.x) / 25.0;
             out_obs[b + 3] = (h.z - p.z) / 25.0;
-            out_obs[b + 4] = dist / 25.0;
+            out_obs[b + 4] = h.dist / 25.0;
             out_obs[b + 5] = (h.vx / 30.0).clamp(-1.0, 1.0);
             out_obs[b + 6] = (h.vz / 30.0).clamp(-1.0, 1.0);
             out_obs[b + 7] = (h.radius / 10.0).clamp(0.0, 2.0);
@@ -1301,14 +1802,28 @@ impl ZeroCheatView {
             out_obs[b + 9] = f32::from(h.is_light_source);
             out_obs[b + 10] = f32::from(is_inter);
             out_obs[b + 11] = f32::from(h.is_active_or_landed);
-            out_obs[b + 12] = 0.0; // age_secs (stateless)
+            out_obs[b + 12] = (age_secs / 5.0).clamp(0.0, 2.0);
             out_obs[b + 13] = 1.0; // can_see (pre-filtered!)
             out_obs[b + 14] = f32::from(h.is_destructible);
             out_obs[b + 15] = 0.0;
         }
 
-        // Block 5: loot_tokens[8, 12] (805..901) — visible loot only!
-        let sorted_loot = self.sorted_combat_v2_loot();
+        // Block 5: loot_tokens[8, 12] (805..901) — visible loot with contested/edible/fire/age!
+        let mut seen_loot_guids: HashSet<Guid> = HashSet::new();
+        for l in view.loot.iter().filter(|l| {
+            l.can_see
+                && l.prefab != "lantern"
+                && l.prefab != "torch"
+                && !is_live_animal_exclude(&l.prefab)
+        }) {
+            if (l.x - p.x).hypot(l.z - p.z) <= 32.0 {
+                seen_loot_guids.insert(l.guid);
+                self.loot_first_seen.entry(l.guid).or_insert(t);
+            }
+        }
+        self.loot_first_seen.retain(|g, _| seen_loot_guids.contains(g));
+
+        let sorted_loot = view.sorted_combat_v2_loot();
         let can_inst = !p_busy;
         let can_item = !p_busy && !p.attacking;
         let mut wanted_loot_rem = 0u32;
@@ -1319,6 +1834,36 @@ impl ZeroCheatView {
                 wanted_loot_rem += 1;
             }
             let can_pickup_now = dist <= 8.0 && p.inv.free_slots > 0;
+            let meat_edible = is_meat_aggro_prefab(&l.prefab);
+            let edible = meat_edible || is_mob_edible_prefab(&l.prefab);
+            let mut contested = false;
+            for &(m, sp) in &top_mob_meta {
+                if m.is_sleeping {
+                    continue;
+                }
+                let md = (m.x - l.x).hypot(m.z - l.z);
+                if (sp == 24 && !m.is_targeting_player && md <= 10.0)
+                    || (sp == 7 && edible && md <= 10.0)
+                    || (sp == 9 && edible && !m.is_targeting_player && md <= 10.0)
+                    || (sp <= 4 && meat_edible && !m.is_targeting_player && md <= 10.0)
+                    || ((10..=12).contains(&sp)
+                        && meat_edible
+                        && !m.is_targeting_player
+                        && md <= 30.0)
+                {
+                    contested = true;
+                    break;
+                }
+            }
+            let in_fire = fire_positions
+                .iter()
+                .any(|&(fx, fz)| (fx - l.x).hypot(fz - l.z) <= 3.5);
+            let age_s = self
+                .loot_first_seen
+                .get(&l.guid)
+                .map(|&fs| (t - fs).max(0.0))
+                .unwrap_or(0.0);
+
             let b = 805 + slot * 12;
             out_obs[b] = 1.0;
             out_obs[b + 1] = kind as f32;
@@ -1328,10 +1873,10 @@ impl ZeroCheatView {
             out_obs[b + 5] = f32::from(is_urgent);
             out_obs[b + 6] = f32::from(is_wanted);
             out_obs[b + 7] = f32::from(can_pickup_now);
-            out_obs[b + 8] = 0.0;
-            out_obs[b + 9] = 0.0;
-            out_obs[b + 10] = 0.0;
-            out_obs[b + 11] = 0.0;
+            out_obs[b + 8] = f32::from(contested);
+            out_obs[b + 9] = f32::from(edible);
+            out_obs[b + 10] = f32::from(in_fire);
+            out_obs[b + 11] = (age_s / 10.0).clamp(0.0, 2.0);
             if can_item && can_pickup_now && kind == 0 {
                 out_verb_mask[COMBAT_V2_LOOT_SLOT_OFFSET + slot] = 1;
             }
@@ -1347,7 +1892,7 @@ impl ZeroCheatView {
         out_obs[84] = (wanted_loot_rem.min(8) as f32 / 8.0).clamp(0.0, 1.0);
 
         // Block 6: rays_16[16, 4] (901..965)
-        for (i, &c16) in self.clr16.iter().enumerate() {
+        for (i, &c16) in view.clr16.iter().enumerate() {
             let b = 901 + i * 4;
             out_obs[b] = (c16 / 20.0).clamp(0.0, 1.0);
             out_obs[b + 1] = if p.on_web { 0.0 } else { 1.0 };
@@ -1355,7 +1900,7 @@ impl ZeroCheatView {
             out_obs[b + 3] = 0.0;
         }
 
-        // Exact canonical utility verb legality mask (`combat_lua_runtime.lua` lines 2690..2756)
+        // Exact canonical utility verb legality mask (`combat_lua_runtime.lua` lines 2690..2806)
         let has_better_wpn = best_inv_dmg > 0.0
             && (w_role != 1
                 || best_inv_dmg > eq_dmg + 0.5
@@ -1396,13 +1941,13 @@ impl ZeroCheatView {
             out_verb_mask[combat_verb::DETACH_HEAD as usize] = 1;
         }
         let has_lantern = p.inv.has_lantern_carried || hands == "lantern";
-        if can_inst && has_lantern && p.inv.lantern_pct > 0.0 && hands != "lantern" {
+        if can_inst && has_lantern && lantern_pct > 0.0 && hands != "lantern" {
             out_verb_mask[combat_verb::EQUIP_LANTERN as usize] = 1;
         }
         if can_inst && p.inv.torch_cnt > 0 && hands != "torch" {
             out_verb_mask[combat_verb::EQUIP_TORCH as usize] = 1;
         }
-        if can_inst && has_lantern && p.inv.lantern_pct > 0.0 && !has_ground_lantern_any {
+        if can_inst && has_lantern && lantern_pct > 0.0 && !has_ground_lantern_any {
             out_verb_mask[combat_verb::DROP_LANTERN as usize] = 1;
         }
         if can_inst && near_vis_lantern && p.inv.free_slots > 0 {
@@ -1414,7 +1959,7 @@ impl ZeroCheatView {
         if can_item && near_vis_torch {
             out_verb_mask[combat_verb::PICKUP_TORCH as usize] = 1;
         }
-        let carried_needs_fuel = has_lantern && p.inv.lantern_pct < 0.995;
+        let carried_needs_fuel = has_lantern && lantern_pct < 0.995;
         if can_item && p.inv.bulb_cnt > 0 && (carried_needs_fuel || near_lit_gl_needs_fuel) {
             out_verb_mask[combat_verb::REFUEL_LANTERN as usize] = 1;
         }
@@ -1442,24 +1987,46 @@ impl ZeroCheatView {
         if can_item && can_craft_weapon {
             out_verb_mask[combat_verb::CRAFT_WEAPON as usize] = 1;
         }
+
+        self.prev_t = Some(t);
+    }
+}
+
+/// Stateful per-episode `ag_v2` (196D / 17m / 18v) observation encoder matching sibling
+/// `dst-mcp/mod/scripts/dst_mcp/ag_lua_runtime.lua::create_encoder` (`0x14506574103c945d`)
+/// across consecutive frames (`F-012`).
+///
+/// Tracks per-episode history strictly from client-observable [`ZeroCheatView`] snapshots:
+/// - Guardian animation transitions with unified continuity for `stun_loop|stun_hit` and
+///   `atk_pre|paw_loop` (`obs[56] = min(ag_el / 10.0, 2.0)`).
+/// - Phase-2 leap target lock at `jump_atk_pre` elapsed `>= 1.00s` (2.0u relative overshoot held
+///   across `jump_atk_loop`, `obs[57..=58]`).
+/// - Per-shadow attack elapsed timers (`obs[base + 6] = min(atk_el / 2.0, 2.0)`).
+/// - Full 21-weapon melee and 12-head + 12-body armor equipment accounting (`obs[14, 16, 17]`).
+#[derive(Clone, Debug, Default)]
+pub struct AgV2ObsTracker {
+    prev_ag_anim: String,
+    ag_anim_start_t: Option<f32>,
+    leap_locked: bool,
+    leap_tx: f32,
+    leap_tz: f32,
+    shadow_atk_start: HashMap<Guid, f32>,
+}
+
+impl AgV2ObsTracker {
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Canonical zero-Lua `ag_v2` (196-float + 17 move + 18 verb mask) encoder matching
-    /// sibling `dst-mcp/mod/scripts/dst_mcp/ag_lua_runtime.lua` (`0x14506574103c945d`) 1:1
-    /// (`F-006`, `F-012`).
-    ///
-    /// Exact block layout:
-    /// - `0..36`: Wilson ego (`0..28`) + 8-dir clearance (`28..36`, normalized by `20.0`)
-    /// - `36..59`: Ancient Guardian (`23` floats; visible only, ZERO boss HP)
-    /// - `59..95`: Pillars `6 × 6` (visible non-breaking only)
-    /// - `95..131`: Shadows `4 × 9` (visible within 30u only)
-    /// - `131..147`: Tentacles `4 × 4` (visible active only)
-    /// - `147..156`: Ground lantern (`147..150`) + nearest 2 `flower_cave*` (`150..156`)
-    /// - `156..172`: Ground torches `4 × 4`
-    /// - `172..190`: Spiders `3 × 6` (`spider_dropper` within 30u)
-    /// - `190..196`: Arena objectives (`minotaurchest` + `1.0` + nearest `dropperweb` dist / 25.0)
-    pub fn encode_ag_v2(
-        &self,
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Encodes one strictly client-observable frame into canonical `ag_v2` buffers and advances
+    /// Guardian/shadow per-episode timers (`F-006`, `F-012`).
+    pub fn encode_frame(
+        &mut self,
+        view: &ZeroCheatView,
         out_obs: &mut [f32; AG_V2_OBS_DIM],
         out_move_mask: &mut [u8; AG_V2_MOVE_ACTIONS],
         out_verb_mask: &mut [u8; AG_V2_VERB_ACTIONS],
@@ -1468,7 +2035,46 @@ impl ZeroCheatView {
         out_move_mask.fill(0);
         out_verb_mask.fill(0);
 
-        let p = &self.player;
+        let p = &view.player;
+        let t = view.world.sim_t;
+        if self.ag_anim_start_t.is_none() {
+            self.ag_anim_start_t = Some(t);
+        }
+
+        // Update Guardian animation elapsed & Phase-2 1.00s leap-lock state even if player dies.
+        let visible_ag = view
+            .mobs
+            .iter()
+            .find(|m| m.prefab == "minotaur" && m.can_see);
+        let ag_anim = visible_ag.map(|m| m.anim.as_str()).unwrap_or("");
+        let prev_aa = self.prev_ag_anim.as_str();
+        let same_unified = ((ag_anim == "stun_loop" || ag_anim == "stun_hit")
+            && (prev_aa == "stun_loop" || prev_aa == "stun_hit"))
+            || ((ag_anim == "atk_pre" || ag_anim == "paw_loop")
+                && (prev_aa == "atk_pre" || prev_aa == "paw_loop"));
+        if ag_anim != prev_aa {
+            if !same_unified {
+                self.ag_anim_start_t = Some(t);
+            }
+            if ag_anim != "jump_atk_loop" {
+                self.leap_locked = false;
+            }
+            self.prev_ag_anim = ag_anim.to_owned();
+        }
+        let ag_el = (t - self.ag_anim_start_t.unwrap_or(t)).max(0.0);
+        if ag_anim == "jump_atk_pre" && ag_el >= 1.00 && !self.leap_locked {
+            if let Some(ag) = visible_ag {
+                self.leap_locked = true;
+                let dx_l = p.x - ag.x;
+                let dz_l = p.z - ag.z;
+                let dl = dx_l.hypot(dz_l).max(0.1);
+                self.leap_tx = p.x + (dx_l / dl) * 2.0;
+                self.leap_tz = p.z + (dz_l / dl) * 2.0;
+            }
+        } else if ag_anim != "jump_atk_pre" && ag_anim != "jump_atk_loop" {
+            self.leap_locked = false;
+        }
+
         if !p.alive || p.is_ghost {
             return;
         }
@@ -1477,24 +2083,10 @@ impl ZeroCheatView {
 
         let hands = p.hands.as_deref().unwrap_or("");
         let is_holding_melee = is_ag_melee_prefab(hands);
-        let has_melee = is_holding_melee
-            || p.inv.hambat_cnt > 0
-            || p.inv.spear_cnt > 0
-            || p.inv.axe_cnt > 0;
-        let melee_pct = if is_holding_melee {
-            p.hands_pct
-        } else if p.inv.hambat_cnt > 0 {
-            p.inv.hambat_pct
-        } else if has_melee {
-            1.0
-        } else {
-            0.0
-        }
-        .clamp(0.0, 1.0);
+        let (has_melee, melee_pct) = view.resolve_ag_melee();
+        let (armor_pct, armor_cnt) = view.resolve_ag_armor();
         let p_crafting = p.anim == "build_pre" || p.anim == "build_loop";
         let p_busy = p.busy || p_crafting;
-        let hats = p.inv.hat_cnt + u32::from(p.head.as_deref() == Some("footballhat"));
-        let armor_pct = p.head_pct.max(p.body_pct).clamp(0.0, 1.0);
 
         // 1. Wilson ego (`0..36`)
         out_obs[0] = p.hp / 150.0;
@@ -1507,14 +2099,14 @@ impl ZeroCheatView {
         out_obs[7] = f32::from(p.attacking);
         out_obs[8] = f32::from(p.in_light);
         out_obs[9] = p.light_val.clamp(0.0, 1.0);
-        out_obs[10] = (p.glow_rem / 60.0).clamp(0.0, 4.0);
+        out_obs[10] = (p.glow_rem.clamp(0.0, 240.0) / 60.0).clamp(0.0, 4.0);
         out_obs[11] = f32::from(is_holding_melee);
         out_obs[12] = f32::from(hands == "lantern");
         out_obs[13] = f32::from(hands == "torch");
         out_obs[14] = melee_pct;
         out_obs[15] = p.inv.lantern_pct.clamp(0.0, 1.0);
         out_obs[16] = armor_pct;
-        out_obs[17] = (hats as f32) / 4.0;
+        out_obs[17] = (armor_cnt as f32) / 4.0;
         out_obs[18] = (p.inv.torch_cnt as f32) / 3.0;
         out_obs[19] = (p.inv.glow_cnt as f32) / 3.0;
         out_obs[20] = (p.inv.quick_heal_cnt as f32) / 5.0;
@@ -1526,16 +2118,12 @@ impl ZeroCheatView {
         out_obs[26] = if p.anim == "hit" { 0.5 } else { 0.0 };
         out_obs[27] = if p_crafting { 0.5 } else { 0.0 };
         for i in 0..8 {
-            out_obs[28 + i] = (self.clr8[i] / 20.0).clamp(0.0, 1.0);
+            out_obs[28 + i] = (view.clr8[i] / 20.0).clamp(0.0, 1.0);
         }
 
         // 2. Ancient Guardian (`36..59`, 23 floats) — STRICTLY visible only, ZERO boss HP!
         let can_attack = !p_busy;
-        if let Some(ag) = self
-            .mobs
-            .iter()
-            .find(|m| m.prefab == "minotaur" && m.can_see)
-        {
+        if let Some(ag) = visible_ag {
             let dx = ag.x - p.x;
             let dz = ag.z - p.z;
             let gd = dx.hypot(dz);
@@ -1557,7 +2145,11 @@ impl ZeroCheatView {
                 out_obs[43] = (ag.vz / 18.0).clamp(-1.0, 1.0);
                 out_obs[44] = f32::from(is_p2);
                 out_obs[45 + oh] = 1.0;
-                // 56 = ag_el / 10.0 (stateless 0.0), 57..59 = leap lock (stateless 0.0)
+                out_obs[56] = (ag_el / 10.0).min(2.0);
+                if self.leap_locked && !ag.is_dead {
+                    out_obs[57] = (self.leap_tx - p.x) / 25.0;
+                    out_obs[58] = (self.leap_tz - p.z) / 25.0;
+                }
                 if can_attack && !ag.is_dead && ag.can_attack {
                     out_verb_mask[1] = 1; // ATTACK_AG
                 }
@@ -1565,7 +2157,7 @@ impl ZeroCheatView {
         }
 
         // 3. Pillars K=6 × 6 (`59..95`) — visible non-breaking only, sorted (falling first, dist)
-        let mut pillar_recs: Vec<(&ClientEntitySnap, bool, bool, f32)> = self
+        let mut pillar_recs: Vec<(&ClientEntitySnap, bool, bool, f32)> = view
             .pillars
             .iter()
             .filter(|pl| pl.can_see && !pl.anim.starts_with("break"))
@@ -1592,7 +2184,8 @@ impl ZeroCheatView {
         // 4. Shadows K=4 × 9 (`95..131`) & 8. Spiders K=3 × 6 (`172..190`) — visible within 30u
         let mut sh_recs: Vec<(&ClientEntitySnap, f32)> = Vec::new();
         let mut spdr_recs: Vec<(&ClientEntitySnap, f32)> = Vec::new();
-        for s in self.shadows.iter().filter(|s| s.can_see && !s.is_dead) {
+        let mut active_shadow_atks: HashSet<Guid> = HashSet::new();
+        for s in view.shadows.iter().filter(|s| s.can_see && !s.is_dead) {
             let d = (s.x - p.x).hypot(s.z - p.z);
             if d > 30.0 {
                 continue;
@@ -1603,10 +2196,17 @@ impl ZeroCheatView {
                 s.prefab.as_str(),
                 "crawlinghorror" | "terrorbeak" | "ruinsnightmare" | "crawlingnightmare" | "nightmarebeak"
             ) {
+                if s.is_attacking {
+                    active_shadow_atks.insert(s.guid);
+                    self.shadow_atk_start.entry(s.guid).or_insert(t);
+                }
                 sh_recs.push((s, d));
             }
         }
-        for m in self
+        self.shadow_atk_start
+            .retain(|g, _| active_shadow_atks.contains(g));
+
+        for m in view
             .mobs
             .iter()
             .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper")
@@ -1637,13 +2237,21 @@ impl ZeroCheatView {
         }
         for (slot, &(sh, sd)) in sh_recs.iter().take(4).enumerate() {
             let base = 95 + slot * 9;
+            let atk_el = if sh.is_attacking {
+                self.shadow_atk_start
+                    .get(&sh.guid)
+                    .map(|&st_t| (t - st_t).max(0.0))
+                    .unwrap_or(0.0)
+            } else {
+                0.0
+            };
             out_obs[base] = 1.0;
             out_obs[base + 1] = (sh.x - p.x) / 25.0;
             out_obs[base + 2] = (sh.z - p.z) / 25.0;
             out_obs[base + 3] = f32::from(sh.prefab == "terrorbeak" || sh.prefab == "nightmarebeak");
             out_obs[base + 4] = f32::from(sh.prefab == "ruinsnightmare");
             out_obs[base + 5] = f32::from(sh.is_attacking);
-            out_obs[base + 6] = 0.0; // atk_el / 2.0 (stateless)
+            out_obs[base + 6] = (atk_el / 2.0).min(2.0);
             out_obs[base + 7] = f32::from(sh.can_attack);
             out_obs[base + 8] = sd / 25.0;
         }
@@ -1665,7 +2273,7 @@ impl ZeroCheatView {
         }
 
         // 5. Tentacles K=4 × 4 (`131..147`) — visible active only
-        let mut te_recs: Vec<(&ClientEntitySnap, f32)> = self
+        let mut te_recs: Vec<(&ClientEntitySnap, f32)> = view
             .tentacles
             .iter()
             .filter(|tn| tn.can_see && tn.anim != "breach_pst" && tn.anim != "atk_pst")
@@ -1682,7 +2290,7 @@ impl ZeroCheatView {
         }
 
         // 6. Lights (`147..156`): nearest visible ground lantern (`147..150`) + 2 flower_cave* (`150..156`)
-        let mut lanterns: Vec<(&ClientHazardSnap, f32)> = self
+        let mut lanterns: Vec<(&ClientHazardSnap, f32)> = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "lantern")
@@ -1694,7 +2302,7 @@ impl ZeroCheatView {
             out_obs[148] = (l.x - p.x) / 25.0;
             out_obs[149] = (l.z - p.z) / 25.0;
         }
-        let mut flowers: Vec<(&ClientHazardSnap, f32, f32)> = self
+        let mut flowers: Vec<(&ClientHazardSnap, f32, f32)> = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab.starts_with("flower_cave"))
@@ -1713,7 +2321,7 @@ impl ZeroCheatView {
         }
 
         // 7. Ground torches K=4 × 4 (`156..172`)
-        let mut torches: Vec<(&ClientHazardSnap, f32)> = self
+        let mut torches: Vec<(&ClientHazardSnap, f32)> = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "torch")
@@ -1734,7 +2342,7 @@ impl ZeroCheatView {
 
         // 9. Arena objectives (`190..196`): visible minotaurchest + dropperweb distance
         let mut can_open_chest = false;
-        if let Some(chest) = self
+        if let Some(chest) = view
             .loot
             .iter()
             .find(|l| l.can_see && l.prefab == "minotaurchest")
@@ -1751,7 +2359,7 @@ impl ZeroCheatView {
             }
         }
         out_obs[194] = 1.0;
-        let nearest_dweb = self
+        let nearest_dweb = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "dropperweb")
@@ -1759,7 +2367,7 @@ impl ZeroCheatView {
             .fold(2.0f32, f32::min);
         out_obs[195] = nearest_dweb;
 
-        // Exact canonical 18-verb mask (`ag_lua_runtime.lua` lines 2150..2258)
+        // Exact canonical 18-verb mask (`ag_lua_runtime.lua` lines 2240..2325)
         let can_inv = !p_busy;
         let can_item = !p_busy && !p.attacking;
         let has_carried_lantern = p.inv.has_lantern_carried || hands == "lantern";
@@ -1769,6 +2377,13 @@ impl ZeroCheatView {
             *d <= 3.2 && l.radius > 0.5 && (0.015..0.995).contains(&gl_pct)
         });
         let carried_needs_fuel = has_carried_lantern && p.inv.lantern_pct < 0.995;
+        let rope_cnt: u32 = p
+            .inv
+            .items
+            .iter()
+            .filter(|it| it.prefab == "rope")
+            .map(|it| it.count.max(1))
+            .sum();
 
         out_verb_mask[2] = u8::from(can_attack && has_vis_beak);
         out_verb_mask[3] = u8::from(can_attack && has_vis_crawler);
@@ -1780,8 +2395,12 @@ impl ZeroCheatView {
         out_verb_mask[8] = u8::from(can_inv && near_gl);
         out_verb_mask[9] = u8::from(can_item && p.inv.glow_cnt > 0);
         out_verb_mask[10] = u8::from(can_item && p.inv.quick_heal_cnt > 0);
-        out_verb_mask[11] = u8::from(can_item && (p.craft.hat || (p.inv.skin_cnt >= 1 && p.inv.grass_cnt >= 3)));
-        out_verb_mask[12] = u8::from(can_item && (p.craft.torch || (p.inv.grass_cnt >= 2 && p.inv.twigs_cnt >= 2)));
+        out_verb_mask[11] = u8::from(
+            can_item
+                && (p.craft.hat || (p.inv.skin_cnt >= 1 && (rope_cnt >= 1 || p.inv.grass_cnt >= 3))),
+        );
+        out_verb_mask[12] =
+            u8::from(can_item && (p.craft.torch || (p.inv.grass_cnt >= 2 && p.inv.twigs_cnt >= 2)));
         out_verb_mask[13] =
             u8::from(can_item && p.inv.bulb_cnt > 0 && (carried_needs_fuel || near_lit_gl_needs_fuel));
         out_verb_mask[14] = u8::from(can_item && p.inv.torch_cnt > 0);
@@ -2072,8 +2691,90 @@ fn is_meat_aggro_prefab(prefab: &str) -> bool {
     )
 }
 
+fn is_ag_head_armor_prefab(pref: &str) -> bool {
+    matches!(
+        pref,
+        "footballhat"
+            | "ruinshat"
+            | "dreadstonehat"
+            | "voidclothhat"
+            | "lunarplanthat"
+            | "slurtlehat"
+            | "wathgrithrhat"
+            | "wathgrithr_improvedhat"
+            | "hivehat"
+            | "eyemaskhat"
+            | "cookiecutterhat"
+            | "skeletonhat"
+    )
+}
+
+fn is_ag_body_armor_prefab(pref: &str) -> bool {
+    matches!(
+        pref,
+        "armorruins"
+            | "armorwood"
+            | "armordreadstone"
+            | "armor_voidcloth"
+            | "armor_lunarplant"
+            | "armorgrass"
+            | "armormarble"
+            | "armorsnurtleshell"
+            | "armordragonfly"
+            | "armor_bramble"
+            | "armorskeleton"
+            | "armor_sanity"
+    )
+}
+
+fn is_mob_edible_prefab(pref: &str) -> bool {
+    matches!(
+        pref,
+        "carrot"
+            | "cave_banana"
+            | "honey"
+            | "berries"
+            | "berries_juicy"
+            | "red_cap"
+            | "green_cap"
+            | "blue_cap"
+            | "trailmix"
+    )
+}
+
+fn is_live_animal_exclude(pref: &str) -> bool {
+    matches!(
+        pref,
+        "robin"
+            | "robin_winter"
+            | "crow"
+            | "canary"
+            | "puffin"
+            | "rabbit"
+            | "mole"
+            | "butterfly"
+            | "fireflies"
+            | "mosquito"
+            | "chester"
+            | "hutch"
+    )
+}
+
+/// Deterministic GUID tie-break matching `combat_lua_runtime.lua::H.guid_lt`:
+/// all-digit IDs sort before non-numeric IDs (`"rook_lane_..."`), numerically.
+fn combat_guid_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    let na = a.parse::<u64>().ok();
+    let nb = b.parse::<u64>().ok();
+    match (na, nb) {
+        (Some(va), Some(vb)) => va.cmp(&vb),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.cmp(b),
+    }
+}
+
 fn classify_combat_loot_kind(pref: &str) -> u8 {
-    // Matches `combat_lua_runtime.lua` default `loot_mode = "none"` (`0` = dropped gear, `3` = other).
+    // Matches `combat_lua_runtime.lua::T.DROPPED_GEAR_PREFABS` (default `loot_mode = "none"`).
     if matches!(
         pref,
         "footballhat"
@@ -2089,7 +2790,6 @@ fn classify_combat_loot_kind(pref: &str) -> u8 {
             | "cookiecutterhat"
             | "wathgrithr_improvedhat"
             | "skeletonhat"
-            | "eyebrellahat"
             | "armorgrass"
             | "armorwood"
             | "armormarble"
@@ -2102,29 +2802,40 @@ fn classify_combat_loot_kind(pref: &str) -> u8 {
             | "armor_bramble"
             | "armorskeleton"
             | "armor_sanity"
-            | "raincoat"
-            | "yellowamulet"
-            | "spear"
             | "hambat"
+            | "spear"
+            | "axe"
+            | "goldenaxe"
+            | "moonglassaxe"
+            | "pickaxe"
+            | "goldenpickaxe"
+            | "multitool_axe_pickaxe"
+            | "shovel"
+            | "hammer"
+            | "cane"
             | "tentaclespike"
             | "batbat"
             | "nightsword"
             | "ruins_bat"
             | "glasscutter"
             | "sword_lunarplant"
-            | "axe"
-            | "goldenaxe"
-            | "pickaxe"
-            | "goldenpickaxe"
-            | "cane"
-            | "orangestaff"
+            | "spear_wathgrithr_lightning"
+            | "spear_wathgrithr_lightning_charged"
+            | "trident"
+            | "whip"
+            | "shieldofterror"
+            | "pocketwatch_weapon"
             | "panflute"
             | "backpack"
             | "piggyback"
             | "krampus_sack"
             | "icepack"
-            | "seedpouch"
-            | "spicepack"
+            | "perogies"
+            | "trailmix"
+            | "butterflymuffin"
+            | "blue_cap"
+            | "meat_dried"
+            | "lightbulb"
     ) {
         0
     } else {

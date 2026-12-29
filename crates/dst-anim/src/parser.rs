@@ -22,7 +22,8 @@ const MAX_STRING_BYTES: usize = 4096;
 const MAX_HASH_TABLE_ENTRIES: usize = 250_000;
 const MAX_ANIMS_PER_BIN: usize = 100_000;
 const MAX_FRAMES_PER_CLIP: usize = 250_000;
-const MAX_ELEMENTS_PER_FRAME: usize = 100_000;
+pub const MAX_EVENTS_PER_FRAME: usize = 100_000;
+pub const MAX_ELEMENTS_PER_FRAME: usize = 100_000;
 const MAX_SYMBOLS_PER_BUILD: usize = 100_000;
 const MAX_ATLASES_PER_BUILD: usize = 4096;
 
@@ -360,10 +361,18 @@ pub(crate) fn parse_anim_bin_meta(
                 cur.skip(16)?;
             }
             let num_ev = cur.read_u32()?;
+            cur.validate_count("anim.bin", "num_events", num_ev, 4, MAX_EVENTS_PER_FRAME)?;
             if num_ev > 0 {
                 cur.skip_records(num_ev, 4)?;
             }
             let num_el = cur.read_u32()?;
+            cur.validate_count(
+                "anim.bin",
+                "num_elements",
+                num_el,
+                ANIM_ELEMENT_BYTES,
+                MAX_ELEMENTS_PER_FRAME,
+            )?;
             cur.skip_records(num_el, ANIM_ELEMENT_BYTES)?;
 
             parsed_frames = parsed_frames
@@ -467,9 +476,9 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
             expected: ANIM_VERSION,
         });
     }
-    let _total_elements = cur.read_u32()?;
-    let _total_frames = cur.read_u32()?;
-    let _total_events = cur.read_u32()?;
+    let total_elements = cur.read_u32()?;
+    let total_frames = cur.read_u32()?;
+    let total_events = cur.read_u32()?;
     let raw_num_anims = cur.read_u32()?;
     let num_anims = cur.validate_count(
         "anim.bin",
@@ -480,6 +489,10 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
     )?;
 
     let mut clips = try_vec_with_capacity("anim.bin", "clips", num_anims)?;
+    let mut parsed_frames: u32 = 0;
+    let mut parsed_elements: u32 = 0;
+    let mut parsed_events: u32 = 0;
+
     for _ in 0..num_anims {
         let name = cur.read_str("anim.bin", "clip_name")?;
         let anim_hash = klei_hash(&name);
@@ -499,6 +512,7 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
         for _ in 0..num_frames {
             cur.skip(16)?; // frame bbox
             let num_ev = cur.read_u32()?;
+            cur.validate_count("anim.bin", "num_events", num_ev, 4, MAX_EVENTS_PER_FRAME)?;
             if num_ev > 0 {
                 cur.skip_records(num_ev, 4)?;
             }
@@ -527,6 +541,31 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
                 });
             }
             frames.push(elems);
+
+            parsed_frames = parsed_frames
+                .checked_add(1)
+                .ok_or(AnimError::LimitExceeded {
+                    kind: "anim.bin",
+                    field: "total_frames",
+                    value: u32::MAX as u64,
+                    limit: u32::MAX as u64,
+                })?;
+            parsed_events = parsed_events
+                .checked_add(num_ev)
+                .ok_or(AnimError::LimitExceeded {
+                    kind: "anim.bin",
+                    field: "total_events",
+                    value: u32::MAX as u64,
+                    limit: u32::MAX as u64,
+                })?;
+            parsed_elements = parsed_elements
+                .checked_add(raw_num_el)
+                .ok_or(AnimError::LimitExceeded {
+                    kind: "anim.bin",
+                    field: "total_elements",
+                    value: u32::MAX as u64,
+                    limit: u32::MAX as u64,
+                })?;
         }
 
         clips.push(ParsedClipSymbols {
@@ -539,6 +578,31 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
 
     let _hashes = cur.read_hash_table("anim.bin")?;
     cur.finish("anim.bin")?;
+
+    if parsed_elements != total_elements {
+        return Err(AnimError::CountMismatch {
+            kind: "anim.bin",
+            field: "total_elements",
+            header: total_elements,
+            parsed: parsed_elements,
+        });
+    }
+    if parsed_frames != total_frames {
+        return Err(AnimError::CountMismatch {
+            kind: "anim.bin",
+            field: "total_frames",
+            header: total_frames,
+            parsed: parsed_frames,
+        });
+    }
+    if parsed_events != total_events {
+        return Err(AnimError::CountMismatch {
+            kind: "anim.bin",
+            field: "total_events",
+            header: total_events,
+            parsed: parsed_events,
+        });
+    }
     Ok(clips)
 }
 

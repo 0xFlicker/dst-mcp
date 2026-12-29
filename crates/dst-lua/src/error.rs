@@ -21,6 +21,14 @@ pub enum LuaHostError {
     #[error("duplicate normalized path in scripts archive: {path}")]
     DuplicateArchiveEntry { path: String },
 
+    #[error("missing animation clip on entity guid={guid} prefab={prefab:?}: {source}")]
+    MissingAnimation {
+        guid: u32,
+        prefab: String,
+        #[source]
+        source: dst_anim::AnimError,
+    },
+
     #[error("Lua error: {0}")]
     Lua(#[from] mlua::Error),
 

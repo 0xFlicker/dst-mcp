@@ -774,4 +774,137 @@ mod tests {
         let ktex_short = build_synthetic_ktex(KtexPixelFormat::Dxt5, 2048, 2048, &[0u8; 16]);
         assert!(matches!(decode_ktex(&ktex_short, 0), Err(KtexError::Malformed(_))));
     }
+
+    #[test]
+    fn f020_r2_diff_cumulative_tile_deltas_returned_for_split_pane() {
+        let dir = unique_tmp("f020_r2_split");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.dstreplay");
+        let cand_path = dir.join("cand.dstreplay");
+
+        let world = ReplayStaticWorld {
+            width: 16,
+            height: 16,
+            tile_scale: 4.0,
+            tiles: vec![6u16; 256],
+            ..ReplayStaticWorld::default()
+        };
+        let mut wr = ReplayWriter::create(&ref_path, ReplayMetadata::default(), world.clone()).unwrap();
+        let mut wc = ReplayWriter::create(&cand_path, ReplayMetadata::default(), world).unwrap();
+        for tick in 0..10u32 {
+            let mut fr = ReplayFrame {
+                tick,
+                sim_t: (tick as f64) * TICK_DT_F64,
+                player: Some(PlayerSnap::default()),
+                ..ReplayFrame::default()
+            };
+            let mut fc = fr.clone();
+            if tick == 2 {
+                fr.tile_deltas.push(dst_replay::TileDelta { tx: 1, ty: 1, new_tile: 2 });
+            }
+            if tick == 3 {
+                fc.tile_deltas.push(dst_replay::TileDelta { tx: 4, ty: 5, new_tile: 10 });
+            }
+            wr.push_frame(&fr).unwrap();
+            wc.push_frame(&fc).unwrap();
+        }
+        wr.finish().unwrap();
+        wc.finish().unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: ref_path,
+            diff_path: Some(cand_path),
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // At tick 7 (well after tick 3), BOTH primary AND candidate historical edits must be present!
+        let (st, body) = dispatch_get(&srv, "/api/frame?tick=7", &host);
+        assert_eq!(st, 200);
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j["cumulative_tile_deltas"][0]["new_tile"], 2);
+        assert_eq!(j["diff_cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j["diff_cumulative_tile_deltas"][0]["new_tile"], 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f022_r2_sparse_index_alignment_matches_summary_identically() {
+        // Primary ticks [0, 2, 6] vs candidate ticks [0, 4, 6] — identical outer tick range (0, 6)
+        // and same tick_rate_hz -> numeric index mode!
+        // Summary compares index 1 (tick 2 vs tick 4); `/api/frame?tick=2` MUST also pair tick 2 with tick 4!
+        let mk = |tick: u32, x: f32| ReplayFrame {
+            tick,
+            sim_t: (tick as f64) * TICK_DT_F64,
+            player: Some(PlayerSnap {
+                pos: Vec3::new(x, 0.0, 0.0),
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let r_pri = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(2, 1.0), mk(6, 3.0)],
+        );
+        let r_cand = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(4, 1.0), mk(6, 3.0)],
+        );
+        let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (_, mb) = dispatch_get(&srv, "/api/meta", &host);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["diff_align_by_sim_t"], false);
+        assert!(meta["divergence_summary"]["first_divergence_tick"].is_null());
+
+        // `/api/frame?tick=2` -> index 1 -> candidate index 1 (tick 4, x=1.0 -> Δpos=0.0)!
+        let (st, fb) = dispatch_get(&srv, "/api/frame?tick=2", &host);
+        assert_eq!(st, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["diff_align_mode"], "index");
+        assert_eq!(fr["tick"], 2);
+        assert_eq!(fr["diff_tick"], 4);
+        assert_eq!(fr["delta"]["diverged"], false);
+        assert!(fr["delta"]["player_pos_err"].as_f64().unwrap() < 1e-5);
+
+        // Explicit index offset (+1) shifts candidate index 1 -> index 2 (tick 6).
+        let (st2, fb2) = dispatch_get(&srv, "/api/frame?tick=2&diff_offset_ticks=1", &host);
+        assert_eq!(st2, 200);
+        let fr2: serde_json::Value = serde_json::from_slice(&fb2).unwrap();
+        assert_eq!(fr2["diff_tick"], 6);
+    }
+
+    #[test]
+    fn f059_f060_corrupt_candidate_chunk_fails_server_init_loudly() {
+        let dir = unique_tmp("f059_corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.dstreplay");
+        let cand_path = dir.join("cand.dstreplay");
+        generate_test_replay(&ref_path, 0.0);
+        generate_test_replay(&cand_path, 0.0);
+
+        // Corrupt a byte inside the candidate's compressed chunk payload (right after static world).
+        let mut raw = std::fs::read(&cand_path).unwrap();
+        let chunks_off = u64::from_le_bytes(raw[40..48].try_into().unwrap()) as usize;
+        raw[chunks_off + 2] ^= 0xFF;
+        std::fs::write(&cand_path, &raw).unwrap();
+
+        // ViewerServer::bind MUST fail loudly instead of skipping the unreadable candidate chunk!
+        let res = ViewerServer::bind(ViewerConfig {
+            replay_path: ref_path,
+            diff_path: Some(cand_path),
+            port: 0,
+            assets_dir: None,
+        });
+        assert!(res.is_err(), "expected ViewerServer::bind to fail on corrupt candidate chunk");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -135,77 +135,82 @@ pub struct WorldMap {
 pub const MAX_WORLD_MAP_DIM: u32 = 1024;
 pub const MAX_WORLD_MAP_CELLS: usize = 1024 * 1024;
 
+/// Validates map dimensions against per-axis (`1..=MAX_WORLD_MAP_DIM`) and total cell count
+/// (`<= MAX_WORLD_MAP_CELLS`) ceilings, returning the checked cell count (`F-031`, `F-057`, `F-058`).
+pub fn validate_map_dimensions(width: u32, height: u32) -> Result<usize, WorldError> {
+    if width == 0 || height == 0 || width > MAX_WORLD_MAP_DIM || height > MAX_WORLD_MAP_DIM {
+        return Err(WorldError::SaveParse(format!(
+            "unsupported map dimensions {width}x{height} (must be 1..={MAX_WORLD_MAP_DIM})"
+        )));
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
+        .ok_or_else(|| {
+            WorldError::SaveParse(format!(
+                "map cell count overflow/exceeds budget ({width}x{height} > {MAX_WORLD_MAP_CELLS})"
+            ))
+        })
+}
+
+fn try_vec_filled<T: Copy>(n: usize, val: T) -> Result<Vec<T>, WorldError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|e| WorldError::SaveParse(format!("failed allocating map buffer ({n} elems): {e}")))?;
+    v.resize(n, val);
+    Ok(v)
+}
+
 impl WorldMap {
     /// Checked constructor rejecting zero, oversized, or overflowing dimensions before allocation.
     pub fn try_new(width: u32, height: u32, default_tile: u16) -> Result<Self, WorldError> {
-        if width == 0 || height == 0 || width > MAX_WORLD_MAP_DIM || height > MAX_WORLD_MAP_DIM {
-            return Err(WorldError::SaveParse(format!(
-                "unsupported map dimensions {width}x{height} (must be 1..={MAX_WORLD_MAP_DIM})"
-            )));
-        }
-        let n = (width as usize)
-            .checked_mul(height as usize)
-            .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
-            .ok_or_else(|| {
-                WorldError::SaveParse(format!(
-                    "map cell count overflow/exceeds budget ({width}x{height} > {MAX_WORLD_MAP_CELLS})"
-                ))
-            })?;
+        let n = validate_map_dimensions(width, height)?;
         let bit_words = n.div_ceil(64);
         Ok(Self {
             width,
             height,
-            tiles: vec![default_tile; n],
-            tiledata: vec![0; n],
-            nav: vec![0x7FFF; n],
-            node_id_tilemap: vec![0; n],
+            tiles: try_vec_filled(n, default_tile)?,
+            tiledata: try_vec_filled(n, 0)?,
+            nav: try_vec_filled(n, 0x7FFF)?,
+            node_id_tilemap: try_vec_filled(n, 0)?,
             tile_groups: TileGroupManager::with_vanilla_defaults(),
             subtile_override: None,
             virtual_rooms: Vec::new(),
-            visited_tiles: vec![0; bit_words],
+            visited_tiles: try_vec_filled(bit_words, 0)?,
             instant_physics_rebuild: false,
             physics_wall_distance: 0.0,
         })
     }
 
     /// Allocates a `width x height` map filled with `default_tile` and vanilla `TileGroupManager`.
+    /// Enforces the exact same per-axis and total-cell ceilings as [`Self::try_new`].
     pub fn new(width: u32, height: u32, default_tile: u16) -> Self {
-        let n = (width as usize)
-            .checked_mul(height as usize)
-            .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
-            .expect("WorldMap::new dimensions exceed MAX_WORLD_MAP_CELLS");
+        Self::try_new(width, height, default_tile)
+            .expect("WorldMap::new dimensions violate MAX_WORLD_MAP_DIM/MAX_WORLD_MAP_CELLS")
+    }
+
+    /// Checked resize enforcing per-axis (`1..=MAX_WORLD_MAP_DIM`) and total-cell ceilings BEFORE
+    /// mutating any buffer so rejected resizes leave `self` completely unchanged (`F-057`).
+    pub fn try_set_size(&mut self, width: u32, height: u32) -> Result<(), WorldError> {
+        let n = validate_map_dimensions(width, height)?;
         let bit_words = n.div_ceil(64);
-        Self {
-            width,
-            height,
-            tiles: vec![default_tile; n],
-            tiledata: vec![0; n],
-            nav: vec![0x7FFF; n],
-            node_id_tilemap: vec![0; n],
-            tile_groups: TileGroupManager::with_vanilla_defaults(),
-            subtile_override: None,
-            virtual_rooms: Vec::new(),
-            visited_tiles: vec![0; bit_words],
-            instant_physics_rebuild: false,
-            physics_wall_distance: 0.0,
-        }
+        let tiles = try_vec_filled(n, world_tiles::IMPASSABLE)?;
+        let tiledata = try_vec_filled(n, 0)?;
+        let nav = try_vec_filled(n, 0x7FFF)?;
+        let node_id_tilemap = try_vec_filled(n, 0)?;
+        let visited_tiles = try_vec_filled(bit_words, 0)?;
+        self.width = width;
+        self.height = height;
+        self.tiles = tiles;
+        self.tiledata = tiledata;
+        self.nav = nav;
+        self.node_id_tilemap = node_id_tilemap;
+        self.visited_tiles = visited_tiles;
+        Ok(())
     }
 
     pub fn set_size(&mut self, width: u32, height: u32) {
-        let Some(n) = (width as usize)
-            .checked_mul(height as usize)
-            .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
-        else {
-            return;
-        };
-        let bit_words = n.div_ceil(64);
-        self.width = width;
-        self.height = height;
-        self.tiles.resize(n, world_tiles::IMPASSABLE);
-        self.tiledata.resize(n, 0);
-        self.nav.resize(n, 0x7FFF);
-        self.node_id_tilemap.resize(n, 0);
-        self.visited_tiles.resize(bit_words, 0);
+        let _ = self.try_set_size(width, height);
     }
 
     #[inline]

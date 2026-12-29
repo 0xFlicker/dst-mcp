@@ -437,7 +437,6 @@ pub fn extract_zero_cheat_view_with_memory(
                         if let Ok(item) = eq.raw_get::<Table>(slot_key) {
                             let pf = item.raw_get::<String>("prefab").unwrap_or_default();
                             let pct = read_item_percent(&item);
-                            let iguid = item.raw_get::<u32>("GUID").unwrap_or(0);
                             match slot_key {
                                 "hands" => {
                                     player.hands = Some(pf.clone());
@@ -458,14 +457,6 @@ pub fn extract_zero_cheat_view_with_memory(
                                     player.body_pct = pct;
                                 }
                                 _ => {}
-                            }
-                            if iguid > 0 {
-                                inv_snap.items.push(ClientInvItem {
-                                    guid: Some(iguid),
-                                    prefab: pf,
-                                    count: 1,
-                                    pct,
-                                });
                             }
                         }
                     }
@@ -559,8 +550,9 @@ pub fn extract_zero_cheat_view_with_memory(
         }
     }
 
-    // Collect client-visible entities within DEFAULT_ENTITY_OBS_RANGE (48.0u) in deterministic GUID order.
-    // F-004: Strictly exclude hidden (`!r.visible`), limbo (`r.in_limbo` / `INLIMBO`), and `CLASSIFIED` entities.
+    // Collect client-visible replicated entities within DEFAULT_ENTITY_OBS_RANGE in deterministic GUID order.
+    // F-004: Strictly require network replication (`r.has_network`) and exclude hidden (`!r.visible`),
+    // limbo (`r.in_limbo` / `INLIMBO`), and `CLASSIFIED` server-only records.
     let range_sq = DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE;
     let mut guids: Vec<Guid> = st
         .entities
@@ -568,6 +560,7 @@ pub fn extract_zero_cheat_view_with_memory(
         .filter(|r| {
             r.guid != player_guid
                 && r.valid
+                && r.has_network
                 && r.visible
                 && !r.in_limbo
                 && r.has_transform
@@ -1161,7 +1154,16 @@ pub fn run_ag_sim_trial(
         lat_sum += dec.latency_ms;
         steps_run += 1;
 
-        let rpc_batch = try_translate_ag_action(dec.move_dir, dec.verb, &obs)?;
+        let mut rpc_batch = try_translate_ag_action(dec.move_dir, dec.verb, &obs)?;
+        // #79: Do not send a cancelling `DirectWalking` while Wilson is still inside his pre-hit
+        // swing window (`atk_pre` or `atk` frame < 8), matching `ag_host.lua` attack-hold semantics.
+        let in_pre_hit_swing = obs.player.attacking
+            && dec.verb == 0
+            && (obs.player.anim == "atk_pre"
+                || (obs.player.anim == "atk" && obs.player.anim_frame < 8));
+        if in_pre_hit_swing {
+            rpc_batch.retain(|rpc| !matches!(rpc, ClientRpc::DirectWalking { .. }));
+        }
         recent_rpcs.clear();
         for rpc in rpc_batch {
             let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
@@ -1279,13 +1281,18 @@ pub fn run_mapunet_sim_trial(
             oracle_queries += 1;
             last_backend = resp.backend.clone();
             last_shard = resp.shard.clone();
-            if let Some(pred) = resp.predictions.get(target) {
-                if let Some(best) = pred.ranked_frontiers.first() {
-                    last_top_frontier = Some([best.x, best.z]);
-                } else if let Some(peak) = pred.peaks.first() {
-                    last_top_frontier = Some([peak.x, peak.z]);
-                }
-            }
+            // F-044: Require the requested target prediction to be present and never retain a
+            // stale frontier when the fresh prediction yields no frontier or peak.
+            let pred = resp.predictions.get(target).ok_or_else(|| {
+                RlError::MapOracle(format!(
+                    "oracle response missing requested target '{target}'"
+                ))
+            })?;
+            last_top_frontier = if let Some(best) = pred.ranked_frontiers.first() {
+                Some([best.x, best.z])
+            } else {
+                pred.peaks.first().map(|peak| [peak.x, peak.z])
+            };
         }
 
         if let Some([fx, fz]) = last_top_frontier {
@@ -1428,10 +1435,21 @@ fn populate_default_gameplay_anims(
                 ("walk_loop", 0xff, 30.0, 17),
                 ("walk_pst", 0xff, 30.0, 7),
                 ("atk", 0xff, 30.0, 43),
+                ("warrior_atk", 0xff, 30.0, 43),
+                ("jump", 0xff, 30.0, 20),
                 ("hit", 0xff, 30.0, 16),
                 ("death", 0xff, 30.0, 27),
                 ("taunt", 0xff, 30.0, 31),
+                ("cower", 0xff, 30.0, 20),
+                ("cower_pre", 0xff, 30.0, 8),
+                ("cower_loop", 0xff, 30.0, 20),
+                ("cower_pst", 0xff, 30.0, 8),
+                ("sleep_pre", 0xff, 30.0, 12),
+                ("sleep_loop", 0xff, 30.0, 24),
+                ("sleep_pst", 0xff, 30.0, 12),
                 ("eat", 0xff, 30.0, 12),
+                ("eat_pre", 0xff, 30.0, 8),
+                ("eat_pst", 0xff, 30.0, 8),
             ],
         ),
         (
@@ -1467,12 +1485,38 @@ fn populate_default_gameplay_anims(
             "evergreen_short",
             &[
                 ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
                 ("chop_short", 0xff, 30.0, 14),
                 ("fallleft_short", 0xff, 30.0, 37),
+                ("fallright_short", 0xff, 30.0, 37),
                 ("stump_short", 0xff, 30.0, 5),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 10),
             ],
         ),
+        ("lantern", &[("idle_off", 0xff, 30.0, 2), ("idle_on", 0xff, 30.0, 10)]),
+        ("axe", &[("idle", 0xff, 30.0, 2)]),
+        ("ham_bat", &[("idle", 0xff, 30.0, 2)]),
+        ("armor_wood", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        ("footballhat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        ("torch", &[("idle", 0xff, 30.0, 2)]),
         ("log", &[("idle", 0xff, 30.0, 4)]),
+        ("monster_meat", &[("idle", 0xff, 30.0, 4)]),
+        ("silk", &[("idle", 0xff, 30.0, 4)]),
+        ("spider_gland", &[("idle", 0xff, 30.0, 4)]),
+        ("groundpound_fx", &[("idle", 0xff, 30.0, 16)]),
+        ("minotaur_horn", &[("idle", 0xff, 30.0, 4)]),
+        ("chest", &[("closed", 0xff, 30.0, 4), ("open", 0xff, 30.0, 4)]),
+        ("grass", &[("idle", 0xff, 30.0, 30), ("picked", 0xff, 30.0, 4)]),
+        ("sapling", &[("sway", 0xff, 30.0, 30), ("empty", 0xff, 30.0, 4)]),
+        ("flint", &[("idle", 0xff, 30.0, 4)]),
+        ("rocks", &[("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4)]),
+        ("rock", &[("full", 0xff, 30.0, 4), ("med", 0xff, 30.0, 4), ("low", 0xff, 30.0, 4)]),
+        ("pig_house", &[("idle", 0xff, 30.0, 4), ("lit", 0xff, 30.0, 4)]),
+        ("pig_king", &[("idle", 0xff, 30.0, 40), ("sleep_loop", 0xff, 30.0, 40)]),
     ];
     for &(bank, clips) in banks {
         let bin = build_synthetic_anim_bin(bank, clips);

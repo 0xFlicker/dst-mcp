@@ -87,7 +87,7 @@ pub fn validate_world_env(
             0.0,
             0.0,
             "none",
-            0.0,
+            None,
             None,
         ),
     };
@@ -127,12 +127,32 @@ pub fn validate_world_env(
         }
     };
 
+    let segs_sum = clock
+        .map(|c| c.segs_day.saturating_add(c.segs_dusk).saturating_add(c.segs_night))
+        .unwrap_or(0);
+    let (segs_day, segs_dusk, segs_night) = match clock {
+        Some(c) if segs_sum > 0 => (c.segs_day, c.segs_dusk, c.segs_night),
+        _ => (8u32, 4u32, 4u32),
+    };
+    let total_segs = (segs_day + segs_dusk + segs_night) as f32;
+    let day_span = segs_day as f32 / total_segs;
+    let dusk_span = segs_dusk as f32 / total_segs;
+    let night_span = segs_night as f32 / total_segs;
+
     if !rem_time.is_finite() || rem_time < 0.0 || !total_time.is_finite() || total_time < 0.0 {
         return Err(SimError::InvalidConfig(format!(
             "invalid saved phase timing: total={total_time}, remaining={rem_time}"
         )));
     }
-    if !moisture.is_finite() || !wetness.is_finite() || !saved_temp.is_finite() {
+    if total_time > 0.0 && rem_time > total_time + 1e-3 {
+        return Err(SimError::InvalidConfig(format!(
+            "inconsistent saved phase timing: remaining ({rem_time}) > total ({total_time})"
+        )));
+    }
+    if !moisture.is_finite()
+        || !wetness.is_finite()
+        || saved_temp.is_some_and(|t| !t.is_finite())
+    {
         return Err(SimError::InvalidConfig(
             "non-finite weather values in saved WorldClockSnapshot".to_owned(),
         ));
@@ -140,20 +160,28 @@ pub fn validate_world_env(
 
     let phase_start_frac = match phase {
         "day" => 0.0f32,
-        "dusk" => 0.5f32,
-        "night" => 0.75f32,
+        "dusk" => day_span,
+        "night" => day_span + dusk_span,
         _ => 0.0f32,
     };
+    let phase_span = match phase {
+        "day" => day_span,
+        "dusk" => dusk_span,
+        _ => night_span,
+    };
+    let total_day_secs = (total_segs * 30.0).max(30.0);
     let time_frac = if total_time > 0.0 {
         let elapsed_in_phase = (total_time - rem_time).clamp(0.0, total_time) / total_time;
-        let phase_span = match phase {
-            "day" => 0.5f32,
-            "dusk" => 0.25f32,
-            _ => 0.25f32,
-        };
         (phase_start_frac + elapsed_in_phase * phase_span).clamp(0.0, 1.0)
     } else if rem_time > 0.0 {
-        (1.0 - (rem_time / 480.0)).clamp(0.0, 1.0)
+        if rem_time > total_day_secs + 1e-3 {
+            return Err(SimError::InvalidConfig(format!(
+                "inconsistent saved remaining_time_in_phase ({rem_time}) exceeds day length ({total_day_secs})"
+            )));
+        }
+        let phase_secs = (phase_span * total_day_secs).max(1.0);
+        let elapsed_in_phase = ((phase_secs - rem_time) / phase_secs).clamp(0.0, 1.0);
+        (phase_start_frac + elapsed_in_phase * phase_span).clamp(0.0, 1.0)
     } else {
         phase_start_frac
     };
@@ -172,11 +200,8 @@ pub fn validate_world_env(
             _ => 25.0,
         }
     };
-    let temperature = if clock.is_some() && saved_temp != 0.0 {
-        saved_temp
-    } else {
-        default_temp
-    };
+    // Preserve explicit saved temperatures including exact `0.0°` freezing (`F-016`)!
+    let temperature = saved_temp.unwrap_or(default_temp);
 
     let is_raining = precip_type == "rain" || precip_type == "acidrain";
     let is_snowing = precip_type == "snow";
@@ -260,7 +285,10 @@ pub fn boot_world_runtime(
             "CanEntitySeeTarget", "CanEntitySeePoint", "CanEntitySeeInDark",
             "FindEntity", "GetClosestInstWithTag", "FindWalkableOffset",
             "BufferedAction", "ACTIONS", "ACTION_MOD_IDS", "COMPONENT_ACTIONS",
-            "RPC", "SendRPCToServer", "GetWorld", "GetPlayer",
+            "RPC", "SendRPCToServer", "CLIENT_RPC", "SendRPCToClient",
+            "SHARD_RPC", "SendRPCToShard", "DeleteUserSession", "SerializeUserSession",
+            "GetNewDeathAnnouncementString", "GetNewRezAnnouncementString",
+            "GetNewRevivedAnnouncementString", "GetWorld", "GetPlayer",
             "MakeCharacterPhysics", "MakeGiantCharacterPhysics", "MakeObstaclePhysics",
             "MakeSmallObstaclePhysics", "MakeInventoryPhysics", "MakeProjectilePhysics",
             "MakeFlyingCharacterPhysics", "MakeGhostPhysics",
@@ -272,7 +300,7 @@ pub fn boot_world_runtime(
             "IsSpecialEventActive", "WORLD_SPECIAL_EVENT", "SPECIAL_EVENTS",
             "IsAny_YearOfThe_SpecialEventActive", "IsFestivalEventActive",
             "GetCurrentFestivalEvent", "IsDST", "IsMigrating",
-            "BRANCH", "PLATFORM", "CONFIGURATION", "APP_VERSION",
+            "BRANCH", "PLATFORM", "CONFIGURATION", "APP_VERSION", "DataDumper",
             "TheSkillTree", "SKILLTREE_DEFS", "SKILLTREE_METAINFO",
             "TheRecipeBook", "TheCookbook", "ThePlantRegistry", "TheGenericKV",
             "TheScrapbookPartitions", "TheCraftingMenuProfile", "TheLoadingTips",
@@ -392,6 +420,15 @@ pub fn boot_world_runtime(
         function NotifyPlayerPresence() end
         function NotifyProgress() end
         function NotifyLoadingState() end
+        CLIENT_RPC = CLIENT_RPC or setmetatable({}, { __index = function(_, k) return k end })
+        SHARD_RPC = SHARD_RPC or setmetatable({}, { __index = function(_, k) return k end })
+        function SendRPCToClient() end
+        function SendRPCToShard() end
+        function DeleteUserSession() end
+        function SerializeUserSession() end
+        function GetNewDeathAnnouncementString() return "" end
+        function GetNewRezAnnouncementString() return "" end
+        function GetNewRevivedAnnouncementString() return "" end
         PREFAB_SKINS = PREFAB_SKINS or {}
         PREFAB_SKINS_IDS = PREFAB_SKINS_IDS or {}
         PREFAB_SKINS_SHOULD_NOT_SELECT = PREFAB_SKINS_SHOULD_NOT_SELECT or {}
@@ -495,6 +532,7 @@ pub fn boot_world_runtime(
             evergreen_sparse_normal = "evergreens",
             evergreen_sparse_tall = "evergreens",
             berrybush2 = "berrybush",
+            rocks = "inv_rocks",
             rock1 = "rocks",
             rock2 = "rocks",
             rock_flintless = "rocks",
@@ -711,9 +749,39 @@ pub fn boot_world_runtime(
         }) do
             require(b)
         end
+        require("dumper")
+        TheSkillTree = require("skilltreedata")()
         require("update")
 
-        -- Ensure build-768999 Vault/VirtualRoomSet Map predicates exist on Lunar `Map` table.
+        -- Ensure build-768999 Vault/VirtualRoomSet Map predicates & Sim SaveString buffer exist.
+        if Sim ~= nil then
+            local _save_buf = {}
+            if Sim.InitSaveString == nil then
+                function Sim:InitSaveString() _save_buf = {} end
+            end
+            if Sim.AppendSaveString == nil then
+                function Sim:AppendSaveString(s)
+                    if s ~= nil then _save_buf[#_save_buf + 1] = tostring(s) end
+                end
+            end
+            if Sim.RemoveLastCommaSaveString == nil then
+                function Sim:RemoveLastCommaSaveString()
+                    local n = #_save_buf
+                    if n > 0 and _save_buf[n] == "," then
+                        _save_buf[n] = nil
+                    elseif n > 0 and string.sub(_save_buf[n], -1) == "," then
+                        _save_buf[n] = string.sub(_save_buf[n], 1, -2)
+                    end
+                end
+            end
+            if Sim.GetSaveString == nil then
+                function Sim:GetSaveString()
+                    local out = table.concat(_save_buf)
+                    _save_buf = {}
+                    return out
+                end
+            end
+        end
         if Map ~= nil then
             if Map.IsVirtualRoomSetInLobby == nil then
                 function Map:IsVirtualRoomSetInLobby() return false end
@@ -749,6 +817,14 @@ pub fn boot_world_runtime(
         world.ismastersim = true
         world.ismastershard = not is_caves
         world.has_ocean = has_ocean
+        world.cancrossbarriers_flying = false
+        world.CanFlyingCrossBarriers = function(w)
+            return w.has_ocean or w.cancrossbarriers_flying
+        end
+        world.PocketDimensionContainers = {}
+        world.GetPocketDimensionContainer = function(w, name)
+            return w.PocketDimensionContainers[name]
+        end
         world.minimap = { MiniMap = world.MiniMap }
         world.topology = { ids = {}, nodes = {}, edges = {}, overrides = {} }
         TheWorld = world

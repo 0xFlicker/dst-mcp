@@ -808,10 +808,16 @@ impl DstLuaHost {
             let mut evs = Vec::new();
             for g in guids {
                 if let Some(rec) = st.entities.get_mut(g) {
-                    let asleep = !rec.awake;
+                    let asleep = !rec.awake || rec.in_limbo;
+                    let prefab = rec.prefab.clone();
                     if let Some(anim) = rec.anim_state.as_mut() {
                         evs.clear();
-                        anim.step_with_sleep(&cat, dt, asleep, paused, &mut evs);
+                        anim.try_step_with_sleep(&cat, dt, asleep, paused, &mut evs)
+                            .map_err(|source| LuaHostError::MissingAnimation {
+                                guid: g.0,
+                                prefab,
+                                source,
+                            })?;
                         for &ev in &evs {
                             fired.push((g, ev));
                         }

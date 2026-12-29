@@ -108,6 +108,46 @@ impl UserData for NetworkCompProxy {
     }
 }
 
+/// Builds a DST `TheNet:GetClientTableForUser(userid)` record (`player_common.lua:1050`,
+/// `player_common_extensions.lua:231` expect `.userid`, `.name`, `.prefab`, `.colour`, `.admin`).
+fn build_client_table_entry(lua: &Lua, st: &HostState, uid: &str) -> mlua::Result<Table> {
+    let matched = st
+        .entities
+        .iter_valid()
+        .find(|r| !r.user_id.is_empty() && r.user_id == uid);
+    let name = matched
+        .filter(|r| !r.client_name.is_empty())
+        .map(|r| r.client_name.as_str())
+        .unwrap_or(st.net_config.local_user_name.as_str());
+    let prefab = matched
+        .filter(|r| !r.prefab.is_empty())
+        .map(|r| r.prefab.as_str())
+        .unwrap_or("wilson");
+    let colour = matched.map(|r| r.player_colour).unwrap_or([1.0, 1.0, 1.0, 1.0]);
+    let playerage = matched.map(|r| r.player_age).unwrap_or(1.0);
+    let userflags = matched.map(|r| r.user_flags).unwrap_or(0);
+    let netid = matched.map(|r| r.network_id).unwrap_or(1);
+
+    let colour_tbl = lua.create_table_with_capacity(4, 0)?;
+    for (i, v) in colour.iter().enumerate() {
+        colour_tbl.raw_set(i + 1, *v as f64)?;
+    }
+
+    let t = lua.create_table_with_capacity(0, 11)?;
+    t.raw_set("userid", uid)?;
+    t.raw_set("name", name)?;
+    t.raw_set("prefab", prefab)?;
+    t.raw_set("colour", colour_tbl)?;
+    t.raw_set("playerage", playerage)?;
+    t.raw_set("admin", true)?;
+    t.raw_set("friend", false)?;
+    t.raw_set("netid", netid.to_string())?;
+    t.raw_set("performance", 0)?;
+    t.raw_set("eventlevel", 0)?;
+    t.raw_set("userflags", userflags)?;
+    Ok(t)
+}
+
 /// `NetworkProxy` (`_G.TheNet`, 214 Mach-O methods — authoritative dedicated server mode).
 #[derive(Clone)]
 pub struct TheNetProxy {
@@ -164,9 +204,19 @@ impl UserData for TheNetProxy {
         });
         methods.add_method("IsOnlineMode", |_, _, ()| Ok(false));
         methods.add_method("IsDedicatedOfflineCluster", |_, _, ()| Ok(true));
-        methods.add_method("GetClientTable", |lua, _, ()| lua.create_table());
-        methods.add_method("GetClientTableForUser", |_, _, _uid: Option<String>| {
-            Ok(Value::Nil)
+        methods.add_method("GetClientTable", |lua, this, ()| {
+            let st = this.state.borrow();
+            let list = lua.create_table_with_capacity(1, 0)?;
+            let entry = build_client_table_entry(lua, &st, &st.net_config.local_user_id)?;
+            list.raw_set(1, entry)?;
+            Ok(list)
+        });
+        methods.add_method("GetClientTableForUser", |lua, this, uid: Option<String>| {
+            let Some(uid) = uid.filter(|s| !s.is_empty()) else {
+                return Ok(Value::Nil);
+            };
+            let st = this.state.borrow();
+            Ok(Value::Table(build_client_table_entry(lua, &st, &uid)?))
         });
         methods.add_method("GetServerModsEnabled", |_, _, ()| Ok(false));
         methods.add_method("GetWorldSessionFile", |_, _, ()| {

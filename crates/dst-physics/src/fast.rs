@@ -354,10 +354,11 @@ impl FastDstPhysics {
         }
     }
 
-    /// Computes horizontal contact threshold between two primitive shapes accounting for 3D vertical
-    /// hemisphere tucking (`LIVE_DST_MEASUREMENTS.md` §5.4).
+    /// Computes horizontal penetration (`min_d`), contact-detection (`contact_d`), and contact Y
+    /// between two primitive shapes accounting for 3D vertical hemisphere tucking
+    /// (`LIVE_DST_MEASUREMENTS.md` §5.4) and `CONTACT_TOL` vertical tangency.
     #[inline]
-    fn primitive_contact_dist(a: &FastBody, b: &FastBody) -> Option<(f32, f32)> {
+    fn primitive_contact_dist(a: &FastBody, b: &FastBody) -> Option<(f32, f32, f32)> {
         let r_sum = a.radius + b.radius;
         if r_sum <= 0.0 {
             return None;
@@ -368,42 +369,66 @@ impl FastDstPhysics {
         let is_cyl_a = matches!(a.shape, CollisionShape::Cylinder { .. });
         let is_cyl_b = matches!(b.shape, CollisionShape::Cylinder { .. });
 
-        let dy = if is_cyl_a && is_cyl_b {
-            // Cylinder-vs-cylinder: check vertical AABB overlap `[y, y+h]`
-            if a_hi < b_lo || b_hi < a_lo {
+        if is_cyl_a && is_cyl_b {
+            // Cylinder-vs-cylinder: allow exact vertical face tangency within CONTACT_TOL
+            let gap = (b_lo - a_hi).max(a_lo - b_hi).max(0.0);
+            if gap > CONTACT_TOL {
                 return None;
             }
-            0.0
-        } else if is_cyl_a {
+            let strictly_overlapping_y = a_hi > b_lo && b_hi > a_lo;
+            let min_d = if strictly_overlapping_y { r_sum } else { 0.0 };
+            let contact_d = r_sum + CONTACT_TOL;
+            let contact_y = 0.5 * (a_lo.max(b_lo) + a_hi.min(b_hi));
+            return Some((min_d, contact_d, contact_y));
+        }
+
+        if is_cyl_a {
             // Cylinder [a_lo, a_hi] vs Capsule/Sphere core [b_lo, b_hi] with cap radius b.radius
             let gap = (b_lo - a_hi).max(a_lo - b_hi).max(0.0);
-            if gap >= b.radius {
+            let rb_tol = b.radius + CONTACT_TOL;
+            if gap > rb_tol {
                 return None;
             }
-            // Cylinder rim edge is sharp vertically; horizontal clearance is full a.radius + sqrt(b.r^2 - gap^2)
-            let eff_rb = (b.radius * b.radius - gap * gap).sqrt();
+            let min_d = if gap < b.radius {
+                a.radius + (b.radius * b.radius - gap * gap).sqrt()
+            } else {
+                0.0
+            };
+            let contact_d = a.radius + (rb_tol * rb_tol - gap * gap).max(0.0).sqrt();
             let contact_y = b_lo.clamp(a_lo, a_hi);
-            return Some((a.radius + eff_rb, contact_y));
-        } else if is_cyl_b {
+            return Some((min_d, contact_d, contact_y));
+        }
+
+        if is_cyl_b {
             let gap = (a_lo - b_hi).max(b_lo - a_hi).max(0.0);
-            if gap >= a.radius {
+            let ra_tol = a.radius + CONTACT_TOL;
+            if gap > ra_tol {
                 return None;
             }
-            let eff_ra = (a.radius * a.radius - gap * gap).sqrt();
+            let min_d = if gap < a.radius {
+                b.radius + (a.radius * a.radius - gap * gap).sqrt()
+            } else {
+                0.0
+            };
+            let contact_d = b.radius + (ra_tol * ra_tol - gap * gap).max(0.0).sqrt();
             let contact_y = a_lo.clamp(b_lo, b_hi);
-            return Some((b.radius + eff_ra, contact_y));
-        } else {
-            // Capsule/Sphere vs Capsule/Sphere: exact closest vertical distance between core segments
-            (a_lo.max(b_lo) - a_hi.min(b_hi)).max(0.0)
-        };
+            return Some((min_d, contact_d, contact_y));
+        }
 
-        if dy >= r_sum {
+        // Capsule/Sphere vs Capsule/Sphere: exact 3D closest vertical gap between core segments
+        let dy = (a_lo.max(b_lo) - a_hi.min(b_hi)).max(0.0);
+        let r_tol = r_sum + CONTACT_TOL;
+        if dy > r_tol {
             return None;
         }
-        let d_horiz = (r_sum * r_sum - dy * dy).sqrt();
-        // Contact height lies in the overlap interval (or midpoint of vertical gap)
+        let min_d = if dy < r_sum {
+            (r_sum * r_sum - dy * dy).sqrt()
+        } else {
+            0.0
+        };
+        let contact_d = (r_tol * r_tol - dy * dy).max(0.0).sqrt();
         let contact_y = 0.5 * (a_lo.max(b_lo) + a_hi.min(b_hi));
-        Some((d_horiz, contact_y))
+        Some((min_d, contact_d, contact_y))
     }
 
     fn build_candidate_pairs(&mut self) {
@@ -558,11 +583,16 @@ impl FastDstPhysics {
         }
 
         // 3. Body-vs-body collisions (2 Gauss-Seidel iterations)
-        self.build_candidate_pairs();
+        // Refresh broadphase grid between passes when active_list exceeds BROADPHASE_THRESHOLD
+        // so first-pass positional corrections that push a body into a new neighbor cell are
+        // still detected and emit callbacks on pass 1.
         let mut sub_events: Vec<ContactEvent> = Vec::new();
-        let n_pairs = self.candidate_pairs.len();
 
-        for _iter in 0..2 {
+        for iter in 0..2 {
+            if iter == 0 || self.active_list.len() > BROADPHASE_THRESHOLD {
+                self.build_candidate_pairs();
+            }
+            let n_pairs = self.candidate_pairs.len();
             for p_idx in 0..n_pairs {
                 let (i, j) = self.candidate_pairs[p_idx];
                 let (ga, ma, ima, sh_a) = {
@@ -593,28 +623,37 @@ impl FastDstPhysics {
                     _ => {}
                 }
 
-                let Some((min_d, contact_y)) = Self::primitive_contact_dist(&self.bodies[i], &self.bodies[j]) else {
+                let Some((min_d, contact_d, contact_y)) =
+                    Self::primitive_contact_dist(&self.bodies[i], &self.bodies[j])
+                else {
                     continue;
                 };
 
                 let dx = self.bodies[i].pos.x - self.bodies[j].pos.x;
                 let dz = self.bodies[i].pos.z - self.bodies[j].pos.z;
                 let dsq = dx * dx + dz * dz;
-                let contact_d = min_d + CONTACT_TOL;
                 if dsq <= contact_d * contact_d {
                     let d = dsq.sqrt();
-                    let (nx, nz) = if d > 1e-6 {
-                        (dx / d, dz / d)
+                    let pure_vertical_tangent = min_d == 0.0;
+                    let (nx, ny, nz) = if pure_vertical_tangent {
+                        let sy = if self.bodies[i].pos.y >= self.bodies[j].pos.y {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        (0.0, sy, 0.0)
+                    } else if d > 1e-6 {
+                        (dx / d, 0.0, dz / d)
                     } else {
-                        (1.0, 0.0)
+                        (1.0, 0.0, 0.0)
                     };
                     let sum_im = ima + imb;
                     let wa = ima / sum_im;
                     let wb = imb / sum_im;
 
                     // Apply positional separation only when strictly penetrating; tangent
-                    // contacts (`min_d <= d <= min_d + CONTACT_TOL`) still block approach
-                    // velocity and emit callbacks cleanly across all solver passes.
+                    // contacts (`min_d <= d <= contact_d`) still block approach velocity
+                    // (for horizontal tangency) and emit callbacks cleanly across all passes.
                     if d < min_d {
                         let pen = min_d - d;
                         self.bodies[i].pos.x += nx * pen * wa;
@@ -624,31 +663,40 @@ impl FastDstPhysics {
                     }
 
                     // Normal velocity impulse (smooth sliding for e=0, elastic bounce for e>0)
-                    let rvx = self.bodies[i].vel.x - self.bodies[j].vel.x;
-                    let rvz = self.bodies[i].vel.z - self.bodies[j].vel.z;
-                    let vn = rvx * nx + rvz * nz;
+                    let rv = self.bodies[i].vel - self.bodies[j].vel;
+                    let vn = rv.x * nx + rv.y * ny + rv.z * nz;
                     if vn < 0.0 {
                         let e = (self.bodies[i].restitution * self.bodies[j].restitution).clamp(0.0, 1.0);
                         let impulse = -(1.0 + e) * vn;
                         self.bodies[i].vel.x += nx * impulse * wa;
+                        self.bodies[i].vel.y += ny * impulse * wa;
                         self.bodies[i].vel.z += nz * impulse * wa;
                         self.bodies[j].vel.x -= nx * impulse * wb;
+                        self.bodies[j].vel.y -= ny * impulse * wb;
                         self.bodies[j].vel.z -= nz * impulse * wb;
                     }
 
                     if self.bodies[i].has_callback || self.bodies[j].has_callback {
                         let ra = self.bodies[i].radius;
                         let rb = self.bodies[j].radius;
-                        let pos_a = Vec3::new(
-                            self.bodies[i].pos.x - nx * ra,
-                            contact_y,
-                            self.bodies[i].pos.z - nz * ra,
-                        );
-                        let pos_b = Vec3::new(
-                            self.bodies[j].pos.x + nx * rb,
-                            contact_y,
-                            self.bodies[j].pos.z + nz * rb,
-                        );
+                        let pos_a = if pure_vertical_tangent {
+                            Vec3::new(self.bodies[i].pos.x, contact_y, self.bodies[i].pos.z)
+                        } else {
+                            Vec3::new(
+                                self.bodies[i].pos.x - nx * ra,
+                                contact_y,
+                                self.bodies[i].pos.z - nz * ra,
+                            )
+                        };
+                        let pos_b = if pure_vertical_tangent {
+                            Vec3::new(self.bodies[j].pos.x, contact_y, self.bodies[j].pos.z)
+                        } else {
+                            Vec3::new(
+                                self.bodies[j].pos.x + nx * rb,
+                                contact_y,
+                                self.bodies[j].pos.z + nz * rb,
+                            )
+                        };
                         let guid_a = self.bodies[i].guid;
                         let guid_b = self.bodies[j].guid;
                         let pre_a = self.bodies[i].pre_vel;
@@ -661,7 +709,7 @@ impl FastDstPhysics {
                                 guid_b,
                                 pos_a,
                                 pos_b,
-                                normal_b: Vec3::new(nx, 0.0, nz),
+                                normal_b: Vec3::new(nx, ny, nz),
                                 pre_a,
                                 pre_b,
                                 post_a,

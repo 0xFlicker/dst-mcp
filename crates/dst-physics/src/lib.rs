@@ -1479,4 +1479,201 @@ mod tests {
             assert!((x - expected).abs() < 1e-3, "x={x} expected={expected}");
         }
     }
+
+    // --- Round 2 Codex Review Regression Tests (F-027 reopened, F-056) ---
+
+    fn run_f027_broadphase_chain_and_vertical_tangency_suite(
+        p: &mut dyn PhysicsBackend,
+        label: &str,
+        chain_ticks: usize,
+    ) {
+        let mut contacts = Vec::new();
+
+        // 1. >24-body broadphase cross-cell 2nd-pass chain (exact F-027 counterexample):
+        //    22 distant fillers + static A(7.25) + dynamic B(7.3) + static C(8.7), all r=0.5.
+        //    Before pass 0, B is strictly in grid cell 0 ([6.7, 7.9]) and C is strictly in
+        //    cell 1 ([8.1, 9.3]). On FastDst (100% positional projection), pass 0 pushes B
+        //    across x=8.0 into C -> pass 1 MUST emit (B, C) within a single substep!
+        //    On Bullet3 (ERP=0.2/substep), B reaches C across a few ticks.
+        for i in 0..22u32 {
+            spawn_pillar(p, 500 + i, 0.5, 1.0, Vec3::new(100.0 + (i as f32) * 20.0, 0.0, 100.0));
+        }
+        let a_stat = spawn_character(p, 1, 0.0, 0.5, 1.0, Vec3::new(7.25, 0.0, 0.0));
+        let b_dyn = spawn_character(p, 2, 75.0, 0.5, 1.0, Vec3::new(7.3, 0.0, 0.0));
+        let c_stat = spawn_character(p, 3, 0.0, 0.5, 1.0, Vec3::new(8.7, 0.0, 0.0));
+        p.set_has_collision_callback(a_stat, true);
+        p.set_has_collision_callback(b_dyn, true);
+        p.set_has_collision_callback(c_stat, true);
+
+        let mut pairs = std::collections::BTreeSet::new();
+        for _ in 0..chain_ticks {
+            p.step(TICK_DT_F32, &mut contacts);
+            for c in &contacts {
+                pairs.insert((c.guid_a, c.guid_b));
+            }
+        }
+        let expected_pairs: std::collections::BTreeSet<(Guid, Guid)> =
+            [(Guid(1), Guid(2)), (Guid(2), Guid(3))].into_iter().collect();
+        assert_eq!(
+            pairs, expected_pairs,
+            "{label}: >24-body 2nd-pass chain callback set mismatch"
+        );
+        p.remove_body(a_stat);
+        p.remove_body(b_dyn);
+        p.remove_body(c_stat);
+
+        // 2. Exact vertical tangency across all primitive combinations (zero horizontal shove):
+        let spawn_stacked = |p: &mut dyn PhysicsBackend, guid: u32, mass: f32, pos: Vec3| {
+            let h = p.create_body(Guid(guid));
+            p.set_mass(h, mass);
+            p.set_damping(h, 5.0);
+            p.set_collision_group(h, collision::CHARACTERS);
+            p.set_collision_mask(h, collision::CHARACTERS | collision::OBSTACLES);
+            p.set_has_collision_callback(h, true);
+            p.teleport(h, pos);
+            h
+        };
+
+        // 2a. Capsule(r=0.5, h=1.0) on Capsule(r=0.5, h=1.0) at y=0 and y=2.0 (exact pole tangency)
+        let cap_lo = spawn_stacked(p, 10, 0.0, Vec3::new(0.0, 0.0, -30.0));
+        p.set_capsule(cap_lo, 0.5, 1.0);
+        let cap_hi = spawn_stacked(p, 11, 75.0, Vec3::new(0.0, 2.0, -30.0));
+        p.set_capsule(cap_hi, 0.5, 1.0);
+
+        // 2b. Sphere(r=0.5) on Sphere(r=0.5) at y=0 and y=1.0
+        let sph_lo = spawn_stacked(p, 12, 0.0, Vec3::new(10.0, 0.0, -30.0));
+        p.set_sphere(sph_lo, 0.5);
+        let sph_hi = spawn_stacked(p, 13, 10.0, Vec3::new(10.0, 1.0, -30.0));
+        p.set_sphere(sph_hi, 0.5);
+
+        // 2c. Sphere(r=0.5) on Cylinder(r=1.0, h=2.0) at y=0 and y=2.0
+        let cyl_lo = spawn_stacked(p, 14, 0.0, Vec3::new(20.0, 0.0, -30.0));
+        p.set_cylinder(cyl_lo, 1.0, 2.0);
+        let sph_on_cyl = spawn_stacked(p, 15, 10.0, Vec3::new(20.0, 2.0, -30.0));
+        p.set_sphere(sph_on_cyl, 0.5);
+
+        // 2d. Cylinder(r=1.0, h=2.0) on Cylinder(r=1.0, h=2.0) at y=0 and y=2.0
+        let c2_lo = spawn_stacked(p, 16, 0.0, Vec3::new(30.0, 0.0, -30.0));
+        p.set_cylinder(c2_lo, 1.0, 2.0);
+        let c2_hi = spawn_stacked(p, 17, 10.0, Vec3::new(30.0, 2.0, -30.0));
+        p.set_cylinder(c2_hi, 1.0, 2.0);
+
+        p.step(TICK_DT_F32, &mut contacts);
+        let v_pairs: std::collections::BTreeSet<(Guid, Guid)> =
+            contacts.iter().map(|c| (c.guid_a, c.guid_b)).collect();
+        let expected_v: std::collections::BTreeSet<(Guid, Guid)> = [
+            (Guid(10), Guid(11)),
+            (Guid(12), Guid(13)),
+            (Guid(14), Guid(15)),
+            (Guid(16), Guid(17)),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            v_pairs, expected_v,
+            "{label}: exact vertical tangency callback set mismatch"
+        );
+        // None of the vertically stacked dynamic bodies should be shoved sideways
+        assert!(p.get_position(cap_hi).x.abs() < 1e-4, "{label}: cap_hi shoved in X");
+        assert!((p.get_position(sph_hi).x - 10.0).abs() < 1e-4, "{label}: sph_hi shoved in X");
+        assert!((p.get_position(sph_on_cyl).x - 20.0).abs() < 1e-4, "{label}: sph_on_cyl shoved in X");
+        assert!((p.get_position(c2_hi).x - 30.0).abs() < 1e-4, "{label}: c2_hi shoved in X");
+    }
+
+    fn run_f056_trimesh_height_and_nonzero_min_y_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        // Mesh with local Y strictly in [5.0, 9.0] -> height MUST be 4.0 (max_y - min_y)
+        let elevated_local_tris: [f32; 18] = [
+            5.0, 5.0, -4.0, 5.0, 5.0, 4.0, 5.0, 9.0, 4.0,
+            5.0, 5.0, -4.0, 5.0, 9.0, 4.0, 5.0, 9.0, -4.0,
+        ];
+        // Mesh with local Y strictly in [-6.0, -2.0] -> height MUST be 4.0 (max_y - min_y)
+        let negative_local_tris: [f32; 18] = [
+            5.0, -6.0, -4.0, 5.0, -6.0, 4.0, 5.0, -2.0, 4.0,
+            5.0, -6.0, -4.0, 5.0, -2.0, 4.0, 5.0, -2.0, -4.0,
+        ];
+
+        let m = p.create_body(Guid(80));
+        p.set_mass(m, 0.0);
+        p.set_collision_group(m, collision::OBSTACLES);
+        p.set_collision_mask(m, collision::CHARACTERS);
+        p.set_triangle_mesh(m, &elevated_local_tris);
+        assert!(
+            (p.get_height(m) - 4.0).abs() < 1e-5,
+            "{label}: [5,9] mesh height={} expected 4.0",
+            p.get_height(m)
+        );
+        let r_expected = (5.0f32 * 5.0 + 4.0 * 4.0).sqrt();
+        assert!(
+            (p.get_radius(m) - r_expected).abs() < 1e-4,
+            "{label}: [5,9] mesh radius={} expected {r_expected}",
+            p.get_radius(m)
+        );
+
+        // Collision at m_pos = (0, 0, 0): local [5, 9] blocks y=6 and lets y=0 pass underneath
+        p.teleport(m, Vec3::ZERO);
+        let c_lo = spawn_character(p, 81, 75.0, 0.5, 1.0, Vec3::new(3.0, 0.0, 0.0));
+        p.set_motor_vel(c_lo, Vec3::new(6.0, 0.0, 0.0));
+        let c_hi = spawn_character(p, 82, 75.0, 0.5, 1.0, Vec3::new(3.0, 6.0, 1.0));
+        p.set_collision_mask(c_hi, collision::OBSTACLES);
+        p.set_motor_vel(c_hi, Vec3::new(6.0, 1e-5, 0.0));
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(p.get_position(c_lo).x > 6.0, "{label}: y=0 must pass under [5,9] mesh");
+        assert!(
+            (p.get_position(c_hi).x - 4.5).abs() <= 0.04,
+            "{label}: y=6 must hit [5,9] mesh at x=4.5, got {}",
+            p.get_position(c_hi).x
+        );
+
+        // Translate [5, 9] mesh down by -5.0 -> world Y [0, 4]: now y=0 MUST collide!
+        p.teleport(m, Vec3::new(0.0, -5.0, 0.0));
+        p.teleport(c_lo, Vec3::new(3.0, 0.0, 0.0));
+        p.teleport(c_hi, Vec3::new(3.0, 6.0, 1.0));
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            (p.get_position(c_lo).x - 4.5).abs() <= 0.04,
+            "{label}: y=0 must hit [5,9]-5=[0,4] mesh at x=4.5, got {}",
+            p.get_position(c_lo).x
+        );
+        assert!(p.get_position(c_hi).x > 6.0, "{label}: y=6 must pass over [5,9]-5=[0,4] mesh");
+
+        // Negative local Y [-6, -2] -> height 4.0; empty mesh -> height 0.0, radius 0.0
+        p.set_triangle_mesh(m, &negative_local_tris);
+        assert!(
+            (p.get_height(m) - 4.0).abs() < 1e-5,
+            "{label}: [-6,-2] mesh height={} expected 4.0",
+            p.get_height(m)
+        );
+        p.set_triangle_mesh(m, &[]);
+        assert_eq!(p.get_height(m), 0.0, "{label}: empty mesh height must be 0");
+        assert_eq!(p.get_radius(m), 0.0, "{label}: empty mesh radius must be 0");
+    }
+
+    #[test]
+    fn fast_f027_and_f056_round2_regressions() {
+        // Explicit 1-substep test verifying pass-1 broadphase refresh emits BOTH (1,2) & (2,3)
+        let mut single = FastDstPhysics::new(PhysicsCalibration {
+            substeps_per_tick: 1,
+            ..PhysicsCalibration::default()
+        });
+        run_f027_broadphase_chain_and_vertical_tangency_suite(&mut single, "FastDst-1sub", 1);
+
+        let mut p1 = FastDstPhysics::default();
+        run_f027_broadphase_chain_and_vertical_tangency_suite(&mut p1, "FastDst", 1);
+        let mut p2 = FastDstPhysics::default();
+        run_f056_trimesh_height_and_nonzero_min_y_suite(&mut p2, "FastDst");
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f027_and_f056_round2_differential_parity() {
+        let mut b1 = Bullet3Backend::default();
+        run_f027_broadphase_chain_and_vertical_tangency_suite(&mut b1, "Bullet3", 5);
+        let mut b2 = Bullet3Backend::default();
+        run_f056_trimesh_height_and_nonzero_min_y_suite(&mut b2, "Bullet3");
+    }
 }

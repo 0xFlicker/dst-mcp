@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::mem::MaybeUninit;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::thread;
@@ -12,17 +13,33 @@ use dst_rl::{
     extract_zero_cheat_view, is_loopback_http_url, parse_map_predict_response, run_ag_sim_trial,
     run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world, spawn_combat_sim_world,
     spawn_mapunet_sim_world, translate_ag_action, translate_combat_action, try_translate_ag_action,
-    try_translate_combat_action, AgLuaPolicy, ClientEntitySnap, ClientHazardSnap, ClientLootSnap,
-    ClientPlayerSnap, ClientRpc, CombatLuaPolicy, HeuristicFrontierOracle, HttpMapUNetOracle,
-    LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle, MapPredictRequest, ObsDelayRing,
-    PoolMode, RlError, RpcDelayQueue, SimPool, SimPoolConfig, VisitedBranch, ZeroCheatView,
-    AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS,
-    COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS, MAX_CLICK_RANGE, MAX_POOL_ENVS,
+    try_translate_combat_action, AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap,
+    ClientLootSnap, ClientPlayerSnap, ClientRpc, CombatLuaPolicy, CombatV2ObsTracker,
+    HeuristicFrontierOracle, HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle,
+    MapOracle, MapPredictRequest, ObsDelayRing, PoolMode, RlError, RpcDelayQueue, SimPool,
+    SimPoolConfig, VisitedBranch, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM,
+    AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
+    MAX_CLICK_RANGE, MAX_POOL_ENVS,
 };
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
     RoadPolyline, ShardKind, WorldMap, TAXONOMY_HASH,
 };
+
+/// F-053: Honors `DST_REQUIRE_LIVE_TESTS=1` (or `true`) consistently with `dst-sim/tests/parity_suite.rs`
+/// so required-live verification fails loudly instead of silently skipping when prerequisites are missing.
+fn require_live_tests() -> bool {
+    std::env::var("DST_REQUIRE_LIVE_TESTS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
+fn skip_or_fail_live(reason: &str) {
+    if require_live_tests() {
+        panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping: {reason}");
+    }
+    eprintln!("SKIP {reason}");
+}
 
 fn sibling_dst_mcp_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -251,17 +268,17 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_rpc_translation() {
     view.player.craft.torch = true;
     view.mobs.push(ClientEntitySnap {
         guid: Guid(77),
-        prefab: "minotaur".to_string(),
+        prefab: "spider".to_string(),
         x: 5.0,
         y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
         rot_rad: 0.0,
-        phys_radius: 1.75,
+        phys_radius: 0.5,
         anim: "idle".to_string(),
         anim_frame: 0,
-        tags: vec!["epic".to_string()],
+        tags: vec!["hostile".to_string()],
         light_radius: 0.0,
         is_hostile: true,
         is_targeting_player: true,
@@ -272,12 +289,12 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_rpc_translation() {
         can_see: true,
         can_attack: true,
     });
-    let c_rpcs = translate_combat_action(1, 20, &view);
+    let c_rpcs = translate_combat_action(1, 20, &view).unwrap();
     assert_eq!(c_rpcs.len(), 2);
     assert_eq!(c_rpcs[0].rpc_name(), "DirectWalking");
     assert_eq!(c_rpcs[1].rpc_name(), "LeftClick");
 
-    let ag_rpcs = translate_ag_action(0, 12, &view);
+    let ag_rpcs = translate_ag_action(0, 12, &view).unwrap();
     assert_eq!(ag_rpcs.len(), 2);
     assert_eq!(ag_rpcs[0].rpc_name(), "StopWalking");
     assert_eq!(
@@ -506,7 +523,7 @@ fn test_unmodified_dst_mcp_combat_lua_runtime_surface_and_caves_when_present() {
     let wt_surf = dir.join("combat_surface_weights.lua");
     let wt_caves = dir.join("combat_caves_weights.lua");
     if !rt.is_file() || !wt_surf.is_file() || !wt_caves.is_file() {
-        eprintln!("skipping unmodified combat_lua_runtime.lua test (sibling scripts not present)");
+        skip_or_fail_live("unmodified combat_lua_runtime.lua test (sibling scripts not present)");
         return;
     }
 
@@ -576,7 +593,7 @@ fn test_unmodified_dst_mcp_ag_lua_runtime_when_present() {
     let rt = dir.join("ag_lua_runtime.lua");
     let wt = dir.join("ag_lua_weights.lua");
     if !rt.is_file() || !wt.is_file() {
-        eprintln!("skipping unmodified ag_lua_runtime.lua test (sibling scripts not present)");
+        skip_or_fail_live("unmodified ag_lua_runtime.lua test (sibling scripts not present)");
         return;
     }
 
@@ -686,7 +703,7 @@ fn test_unmodified_dst_mcp_lua_mobile_unet64_on_real_npz_when_present() {
         || !mod_dir.join("map_unet_surface.lua").is_file()
         || !npz_path.is_file()
     {
-        eprintln!("skipping unmodified MobileUNet-64 test (sibling files not present)");
+        skip_or_fail_live("unmodified MobileUNet-64 test (sibling files not present)");
         return;
     }
 
@@ -772,14 +789,14 @@ fn find_scripts_zip() -> Option<PathBuf> {
 #[test]
 fn test_gate_t6_real_sim_combat_lua_runtime_end_to_end() {
     let Some(zip_path) = find_scripts_zip() else {
-        eprintln!("SKIP Gate T6 combat: scripts.zip not found locally");
+        skip_or_fail_live("Gate T6 combat: scripts.zip not found locally");
         return;
     };
     let mod_dir = sibling_dst_mcp_root().join("mod/scripts/dst_mcp");
     let rt = mod_dir.join("combat_lua_runtime.lua");
     let wt = mod_dir.join("combat_surface_weights.lua");
     if !rt.is_file() || !wt.is_file() {
-        eprintln!("SKIP Gate T6 combat: sibling combat_lua_runtime.lua/weights not present");
+        skip_or_fail_live("Gate T6 combat: sibling combat_lua_runtime.lua/weights not present");
         return;
     }
 
@@ -842,14 +859,14 @@ fn test_gate_t6_real_sim_combat_lua_runtime_end_to_end() {
 #[test]
 fn test_gate_t6_real_sim_ag_lua_runtime_end_to_end() {
     let Some(zip_path) = find_scripts_zip() else {
-        eprintln!("SKIP Gate T6 AG: scripts.zip not found locally");
+        skip_or_fail_live("Gate T6 AG: scripts.zip not found locally");
         return;
     };
     let mod_dir = sibling_dst_mcp_root().join("mod/scripts/dst_mcp");
     let rt = mod_dir.join("ag_lua_runtime.lua");
     let wt = mod_dir.join("ag_lua_weights.lua");
     if !rt.is_file() || !wt.is_file() {
-        eprintln!("SKIP Gate T6 AG: sibling ag_lua_runtime.lua/weights not present");
+        skip_or_fail_live("Gate T6 AG: sibling ag_lua_runtime.lua/weights not present");
         return;
     }
 
@@ -908,7 +925,7 @@ fn test_gate_t6_real_sim_ag_lua_runtime_end_to_end() {
 #[test]
 fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
     let Some(zip_path) = find_scripts_zip() else {
-        eprintln!("SKIP Gate T6 MapUNet: scripts.zip not found locally");
+        skip_or_fail_live("Gate T6 MapUNet: scripts.zip not found locally");
         return;
     };
     let dst_mcp = sibling_dst_mcp_root();
@@ -918,7 +935,7 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
         || !mod_dir.join("map_unet_surface.lua").is_file()
         || !npz_path.is_file()
     {
-        eprintln!("SKIP Gate T6 MapUNet: sibling MobileUNet-64 or map_00000.npz not present");
+        skip_or_fail_live("Gate T6 MapUNet: sibling MobileUNet-64 or map_00000.npz not present");
         return;
     }
 
@@ -1066,7 +1083,7 @@ fn test_f002_f044_loopback_url_and_oracle_response_validation() {
 #[test]
 fn test_f004_f005_real_sim_hidden_entities_remote_pois_and_replica_target_only() {
     let Some(zip_path) = find_scripts_zip() else {
-        eprintln!("SKIP F-004/F-005 real-sim test: scripts.zip not found locally");
+        skip_or_fail_live("F-004/F-005 real-sim test: scripts.zip not found locally");
         return;
     };
 
@@ -1476,7 +1493,27 @@ fn test_f013_f014_canonical_verbs_and_policy_target_id_resolution() {
     assert!(try_translate_combat_action(0, 20, Some("30"), None, &view).is_err());
     assert!(try_translate_combat_action(0, 20, Some("999"), None, &view).is_err());
 
-    // Loot priority & explicit loot_target_id.
+    // Loot priority & strict F-014 eligibility:
+    // - Guid(60) footballhat at 4u (kind=0) IS eligible;
+    // - Guid(50) twigs at 2u (kind=3) MUST be rejected by F-014 eligibility predicate!
+    // - Adding Guid(61) hambat at 6u (kind=0) IS eligible via explicit loot_target_id!
+    // - Adding Guid(62) spear at 15u (kind=0, out of 8u pickup range) MUST be rejected!
+    view.loot.push(ClientLootSnap {
+        guid: Guid(61),
+        prefab: "hambat".to_owned(),
+        x: 6.0,
+        z: 0.0,
+        stack_size: 1,
+        can_see: true,
+    });
+    view.loot.push(ClientLootSnap {
+        guid: Guid(62),
+        prefab: "spear".to_owned(),
+        x: 15.0,
+        z: 0.0,
+        stack_size: 1,
+        can_see: true,
+    });
     let loot0 = try_translate_combat_action(0, 36, None, None, &view).unwrap();
     assert!(matches!(
         &loot0[1],
@@ -1486,23 +1523,29 @@ fn test_f013_f014_canonical_verbs_and_policy_target_id_resolution() {
             ..
         } if action == "PICKUP"
     ));
-    let explicit_loot = try_translate_combat_action(0, 36, None, Some("50"), &view).unwrap();
+    let explicit_loot = try_translate_combat_action(0, 36, None, Some("61"), &view).unwrap();
     assert!(matches!(
         &explicit_loot[1],
         ClientRpc::LeftClick {
             action,
-            target: Some(Guid(50)),
+            target: Some(Guid(61)),
             ..
         } if action == "PICKUP"
     ));
+    // Ineligible kind (twigs), out-of-range (15u spear), full inventory, and unseen ID MUST error!
+    assert!(try_translate_combat_action(0, 36, None, Some("50"), &view).is_err());
+    assert!(try_translate_combat_action(0, 36, None, Some("62"), &view).is_err());
     assert!(try_translate_combat_action(0, 36, None, Some("999"), &view).is_err());
+    let mut full_inv_view = view.clone();
+    full_inv_view.player.inv.free_slots = 0;
+    assert!(try_translate_combat_action(0, 36, None, Some("60"), &full_inv_view).is_err());
 }
 
 #[test]
 fn test_f011_combat_v2_full_vector_differential_against_sibling_lua_when_present() {
     let rt = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
     if !rt.is_file() {
-        eprintln!("SKIP F-011 differential test: sibling combat_lua_runtime.lua not present");
+        skip_or_fail_live("F-011 differential test: sibling combat_lua_runtime.lua not present");
         return;
     }
 
@@ -1692,7 +1735,7 @@ fn test_f011_combat_v2_full_vector_differential_against_sibling_lua_when_present
 fn test_f012_ag_v2_full_vector_differential_against_sibling_lua_when_present() {
     let rt = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
     if !rt.is_file() {
-        eprintln!("SKIP F-012 differential test: sibling ag_lua_runtime.lua not present");
+        skip_or_fail_live("F-012 differential test: sibling ag_lua_runtime.lua not present");
         return;
     }
 
@@ -2030,12 +2073,12 @@ fn test_f043_isolated_client_lua_sandbox_blocks_fs_and_bytecode() {
 #[test]
 fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present() {
     let Some(zip_path) = find_scripts_zip() else {
-        eprintln!("SKIP #61-Bug2 Caves MapUNet test: scripts.zip not found locally");
+        skip_or_fail_live("#61-Bug2 Caves MapUNet test: scripts.zip not found locally");
         return;
     };
     let npz_path = sibling_dst_mcp_root().join(".local/map_dataset/caves/map_00000.npz");
     if !npz_path.is_file() {
-        eprintln!("SKIP #61-Bug2 Caves MapUNet test: caves/map_00000.npz not present");
+        skip_or_fail_live("#61-Bug2 Caves MapUNet test: caves/map_00000.npz not present");
         return;
     }
 
@@ -2076,4 +2119,840 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
     .unwrap();
     assert!(sum.oracle_queries >= 2);
     assert!(sum.revealed_tiles_end >= sum.revealed_tiles_start);
+}
+
+
+// =========================================================================
+// 8. Round 2 Codex Regression Suite (F-041, F-004, F-011..F-014, F-044, #79)
+// =========================================================================
+
+#[test]
+fn test_f041_r2_c_abi_uninit_output_buffers_and_atomic_invalid_verb_rejection() {
+    unsafe {
+        let h = dst_pool_create(2, 0, 5150);
+        assert!(!h.is_null());
+
+        let moves = [1u8, 5u8];
+        let verbs = [0u8, 0u8];
+        let mut uninit_rews = [MaybeUninit::<f32>::uninit(); 2];
+        let mut uninit_dones = [MaybeUninit::<u8>::uninit(); 2];
+
+        // Genuine uninitialized output buffers (matching C malloc) MUST succeed without UB!
+        assert_eq!(
+            dst_pool_step(
+                h,
+                moves.as_ptr(),
+                verbs.as_ptr(),
+                uninit_rews.as_mut_ptr().cast::<f32>(),
+                uninit_dones.as_mut_ptr().cast::<u8>(),
+            ),
+            0
+        );
+        for r in &uninit_rews {
+            assert!(r.assume_init().is_finite());
+        }
+        for d in &uninit_dones {
+            assert!(d.assume_init() <= 1);
+        }
+
+        // Snapshot env 0's first observation float before issuing an invalid verb on env 1.
+        let obs_before: Vec<f32> =
+            std::slice::from_raw_parts(dst_pool_obs_ptr(h), 2 * COMBAT_V2_OBS_DIM).to_vec();
+        let bad_verbs = [0u8, 44u8]; // env 1 verb out of range!
+        let mut uninit_rews2 = [MaybeUninit::<f32>::uninit(); 2];
+        let mut uninit_dones2 = [MaybeUninit::<u8>::uninit(); 2];
+        assert_eq!(
+            dst_pool_step(
+                h,
+                moves.as_ptr(),
+                bad_verbs.as_ptr(),
+                uninit_rews2.as_mut_ptr().cast::<f32>(),
+                uninit_dones2.as_mut_ptr().cast::<u8>(),
+            ),
+            -1,
+            "F-013/F-041: invalid verb on env 1 must return -1"
+        );
+        let obs_after: Vec<f32> =
+            std::slice::from_raw_parts(dst_pool_obs_ptr(h), 2 * COMBAT_V2_OBS_DIM).to_vec();
+        assert_eq!(
+            obs_before, obs_after,
+            "F-013: failed step must not mutate any worker's observation buffer"
+        );
+
+        dst_pool_destroy(h);
+    }
+}
+
+#[test]
+fn test_f004_r2_server_only_non_network_entity_and_standalone_witnessed_poi_gating() {
+    // Part 1: Standalone `collect_witnessed_map_state` gates by vision range AND light AND fog.
+    let map = WorldMap::new(64, 64, world_tiles::TILES);
+    let roads = RoadManager::new();
+    let mut explorer = MapExplorer::new(64, 64);
+    // Reveal a huge area including both (4, 0) and (40, 0) and (-12, 0).
+    explorer.reveal_area(&map, Vec3::ZERO, 60.0);
+
+    let mut dark_lights = LightWorld::new_dark();
+    // Small lantern illuminating (0, 0) + (4, 0), NOT (-12, 0) or (40, 0).
+    dark_lights.upsert_emitter(LightEmitter {
+        guid: Guid(1),
+        enabled: true,
+        pos: Vec3::ZERO,
+        radius: 2.0,
+        intensity: 0.75,
+        falloff: 0.7,
+        colour: [1.0, 0.9, 0.75],
+        disable_on_scene_removal: true,
+    });
+
+    let all_pois = vec![
+        (Vec3::new(4.0, 0.0, 0.0), "pighouse"),    // lit + within vision + revealed -> INCLUDED
+        (Vec3::new(-12.0, 0.0, 0.0), "pigking"),   // revealed + within 30u, but DARK -> WITHHELD
+        (Vec3::new(40.0, 0.0, 0.0), "walrus_camp"), // revealed, but > 30u -> WITHHELD
+    ];
+    let (_rev, wit) = ZeroCheatView::collect_witnessed_map_state(
+        &map,
+        &roads,
+        &explorer,
+        &dark_lights,
+        Vec3::ZERO,
+        PLAYER_REVEAL_RADIUS,
+        &all_pois,
+    );
+    assert_eq!(
+        wit.len(),
+        1,
+        "F-004: standalone witnessed projection must exclude dark & distant POIs on revealed tiles: {wit:?}"
+    );
+    assert_eq!(wit[0].prefab, "pighouse");
+
+    // Part 2: Real `dst_sim::Simulation` excludes non-networked server-only records (`has_network == false`).
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-004 R2 server-only entity test: scripts.zip not found locally");
+        return;
+    };
+    let (mut sim, pg) = spawn_combat_sim_world(&zip_path, 768999, None).unwrap();
+    sim.step_tick().unwrap();
+
+    // Create a server-only entity right next to Wilson (`visible=true`, `has_network=false`).
+    sim.host()
+        .lua()
+        .load(
+            r#"
+            local e = CreateEntity()
+            e.prefab = "secret_server_ctrl"
+            e.entity:AddTransform()
+            e.Transform:SetPosition(1.0, 0, 0)
+            e:AddTag("hostile")
+            e:AddTag("_combat")
+            "#,
+        )
+        .exec()
+        .unwrap();
+
+    let v = extract_zero_cheat_view(&sim, pg).unwrap();
+    assert!(
+        !v.mobs.iter().any(|m| m.prefab == "secret_server_ctrl"),
+        "F-004: non-networked server-only entity must not leak into mobs"
+    );
+    assert!(
+        !v.hazards.iter().any(|h| h.prefab == "secret_server_ctrl"),
+        "F-004: non-networked server-only entity must not leak into hazards"
+    );
+    assert!(
+        !v.loot.iter().any(|l| l.prefab == "secret_server_ctrl"),
+        "F-004: non-networked server-only entity must not leak into loot"
+    );
+    assert!(
+        !v.witnessed_pois
+            .iter()
+            .any(|p| p.prefab == "secret_server_ctrl"),
+        "F-004: non-networked server-only entity must not leak into witnessed_pois"
+    );
+    // Networked spider MUST still be visible!
+    assert!(
+        v.mobs.iter().any(|m| m.prefab == "spider"),
+        "networked spider must remain visible"
+    );
+}
+
+#[test]
+fn test_f011_r2_combat_v2_multi_frame_stateful_differential_against_sibling_lua() {
+    let rt = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+    if !rt.is_file() {
+        skip_or_fail_live("F-011 R2 multi-frame differential test: combat_lua_runtime.lua absent");
+        return;
+    }
+
+    let lua = create_isolated_client_lua().unwrap();
+    let rt_bytes = std::fs::read(&rt).unwrap();
+    let rt_mod: mlua::Table = lua
+        .load(&rt_bytes)
+        .set_name("combat_lua_runtime.lua")
+        .set_mode(mlua::ChunkMode::Text)
+        .eval()
+        .unwrap();
+    let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+    let opts = lua.create_table().unwrap();
+    opts.set("live_craft_guard", false).unwrap();
+    let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+    let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+
+    let mut tracker = CombatV2ObsTracker::new();
+
+    let mut view = ZeroCheatView::default();
+    view.world.phase = "night".to_owned();
+    view.world.day = 4.0;
+    view.player.x = 0.0;
+    view.player.z = 0.0;
+    view.player.hp = 125.0;
+    view.player.hunger = 110.0;
+    view.player.sanity = 160.0;
+    view.player.hands = Some("axe".to_owned());
+    view.player.hands_pct = 0.8;
+    view.player.head = Some("footballhat".to_owned());
+    view.player.head_pct = 0.7;
+    view.player.inv.free_slots = 8;
+    view.player.inv.bulb_cnt = 4;
+    view.clr16 = [12.0; 16];
+    view.clr8 = [12.0; 8];
+
+    // Mobs: spider (slot 0, transitions walk -> atk_pre -> atk -> idle),
+    // rook (slot 1, enters atk_pre -> atk -> synthesizes derived `rook_lane_*`),
+    // burning slurtle (slot 2, synthesizes derived `burn_shell_*` fire hazard),
+    // monkey (slot 3, non-goal sp_id=24 -> verb_mask MUST be 0!),
+    // minotaur (excluded completely from combat_v2!).
+    view.mobs = vec![
+        ClientEntitySnap {
+            guid: Guid(601),
+            prefab: "spider".to_owned(),
+            x: 3.0,
+            y: 0.0,
+            z: 0.0,
+            vx: -1.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.5,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 1,
+            tags: vec!["hostile".to_owned(), "monster".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(602),
+            prefab: "rook".to_owned(),
+            x: 10.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: std::f32::consts::PI,
+            phys_radius: 1.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(603),
+            prefab: "slurtle".to_owned(),
+            x: 5.0,
+            y: 0.0,
+            z: 4.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.7,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["fire".to_owned()],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: true,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(604),
+            prefab: "monkey".to_owned(),
+            x: 6.0,
+            y: 0.0,
+            z: -3.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec![],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+        ClientEntitySnap {
+            guid: Guid(605),
+            prefab: "minotaur".to_owned(),
+            x: 4.0,
+            y: 0.0,
+            z: 1.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 1.75,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 0,
+            tags: vec!["epic".to_owned(), "hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        },
+    ];
+    // Ground lantern at 2.0u needing fuel (`gl_pct = (4.0 - 3.0)/2.0 = 0.5`)
+    view.hazards.push(ClientHazardSnap {
+        guid: Guid(610),
+        prefab: "lantern".to_owned(),
+        x: -2.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0,
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: true,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    });
+    // Meat near burning slurtle (4.0, 4.0 -> within 3.5u of burn_shell at (5, 4) -> in_fire_danger=1!)
+    // and contested by non-targeting monkey (within 10u of (6, -3) -> wait, dist(4,4 to 6,-3)=7.28 <= 10 -> contested=1!).
+    view.loot.push(ClientLootSnap {
+        guid: Guid(620),
+        prefab: "meat".to_owned(),
+        x: 4.0,
+        z: 4.0,
+        stack_size: 1,
+        can_see: true,
+    });
+    // Dropped footballhat in pickup range (kind=0).
+    view.loot.push(ClientLootSnap {
+        guid: Guid(621),
+        prefab: "footballhat".to_owned(),
+        x: 2.0,
+        z: 1.0,
+        stack_size: 1,
+        can_see: true,
+    });
+
+    let frames: [(f32, bool, bool, &str, bool, &str); 5] = [
+        (0.0, false, true, "walk_loop", false, "idle"),
+        (0.2, true, false, "walk_loop", false, "atk_pre"),
+        (0.5, true, false, "atk_pre", true, "atk"),
+        (0.9, false, false, "atk", true, "atk"),
+        (1.5, false, true, "idle", false, "idle"),
+    ];
+
+    let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+
+    for (f_idx, &(sim_t, p_atk, p_lit, sp_anim, sp_is_atk, rook_anim)) in frames.iter().enumerate() {
+        view.world.sim_t = sim_t;
+        view.world.tick = (sim_t * 30.0).round() as u64;
+        view.player.attacking = p_atk;
+        view.player.in_light = p_lit;
+        view.player.light_val = if p_lit { 0.8 } else { 0.0 };
+        view.mobs[0].anim = sp_anim.to_owned();
+        view.mobs[0].is_attacking = sp_is_atk;
+        view.mobs[1].anim = rook_anim.to_owned();
+
+        tracker.encode_frame(&view, &mut obs_r, &mut mm_r, &mut vm_r);
+
+        let frame_json = view.to_combat_frame_json(&[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &frame_json).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l_tbl: mlua::Table = res.get("obs").unwrap();
+        let mm_l_tbl: mlua::Table = res.get("move_mask").unwrap();
+        let vm_l_tbl: mlua::Table = res.get("verb_mask").unwrap();
+
+        let mut diffs = Vec::new();
+        for (i, &r_val) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l_tbl.raw_get(i + 1).unwrap();
+            let rv = f64::from(r_val);
+            if (lv - rv).abs() > 1e-3 {
+                diffs.push(format!("frame {f_idx} obs[{i}]: rust={rv:.5} lua={lv:.5}"));
+            }
+        }
+        for (i, &r_val) in mm_r.iter().enumerate() {
+            let lv: u8 = mm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != r_val {
+                diffs.push(format!("frame {f_idx} move_mask[{i}]: rust={r_val} lua={lv}"));
+            }
+        }
+        for (i, &r_val) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != r_val {
+                diffs.push(format!("frame {f_idx} verb_mask[{i}]: rust={r_val} lua={lv}"));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "F-011 R2 multi-frame CombatV2 mismatches on frame {f_idx} ({}):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    }
+
+    // Confirm non-trivial stateful features actually evolved (not stuck at 0.0!).
+    // Frame 4: spider entered idle at 1.5 (state_elapsed=0), last attack rising edge at 0.5 -> 1.0s elapsed -> 1.0/6.0!
+    assert!((obs_r[85 + 32] - (1.0 / 6.0)).abs() < 1e-3);
+    // Meat loot (slot 1, offset 805 + 12 = 817): contested=1, edible=1, in_fire=1, age=1.5/10=0.15!
+    assert_eq!(obs_r[817 + 8], 1.0, "meat contested_by_mob must be 1.0");
+    assert_eq!(obs_r[817 + 9], 1.0, "meat edible_by_mobs must be 1.0");
+    assert_eq!(obs_r[817 + 10], 1.0, "meat near burn_shell must have in_fire_danger=1.0");
+    assert!((obs_r[817 + 11] - 0.15).abs() < 1e-3, "meat age_s/10 must be 0.15");
+    // Monkey at mob slot 3 -> attack verb mask[23] MUST be 0!
+    assert_eq!(vm_r[23], 0, "non-goal monkey sp_id=24 must not be attackable");
+    // Minotaur excluded -> only 4 mob slots occupied (slot 4 empty)!
+    assert_eq!(obs_r[85 + 4 * 33], 0.0, "minotaur must be excluded from combat_v2");
+}
+
+#[test]
+fn test_f012_r2_ag_v2_multi_frame_leap_lock_and_equipment_differential_against_sibling_lua() {
+    let rt = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+    if !rt.is_file() {
+        skip_or_fail_live("F-012 R2 multi-frame differential test: ag_lua_runtime.lua absent");
+        return;
+    }
+
+    let lua = create_isolated_client_lua().unwrap();
+    let rt_bytes = std::fs::read(&rt).unwrap();
+    let rt_mod: mlua::Table = lua
+        .load(&rt_bytes)
+        .set_name("ag_lua_runtime.lua")
+        .set_mode(mlua::ChunkMode::Text)
+        .eval()
+        .unwrap();
+    let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+    let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+    let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+
+    let mut tracker = AgV2ObsTracker::new();
+
+    let mut view = ZeroCheatView::default();
+    view.world.is_caves = true;
+    view.world.shard = "caves".to_owned();
+    view.player.x = 0.0;
+    view.player.z = 0.0;
+    view.player.hp = 140.0;
+    view.player.hunger = 130.0;
+    view.player.sanity = 120.0;
+    view.player.in_light = true;
+    view.player.light_val = 0.7;
+    // Non-footballhat equipment: empty hands + stowed `ruins_bat` + equipped `ruinshat` & `armorwood` + stowed `armorruins`!
+    view.player.hands = None;
+    view.player.hands_pct = 0.0;
+    view.player.head = Some("ruinshat".to_owned());
+    view.player.head_pct = 0.90;
+    view.player.body = Some("armorwood".to_owned());
+    view.player.body_pct = 0.75;
+    view.player.inv.items = vec![
+        dst_rl::ClientInvItem {
+            guid: Some(10),
+            prefab: "ruins_bat".to_owned(),
+            count: 1,
+            pct: 0.80,
+        },
+        dst_rl::ClientInvItem {
+            guid: Some(11),
+            prefab: "armorruins".to_owned(),
+            count: 1,
+            pct: 0.95,
+        },
+    ];
+    view.player.inv.bulb_cnt = 3;
+    view.clr16 = [10.0; 16];
+    view.clr8 = [10.0; 8];
+
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(701),
+        prefab: "minotaur".to_owned(),
+        x: 8.0,
+        y: 0.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: std::f32::consts::PI,
+        phys_radius: 1.75,
+        anim: "jump_atk_pre".to_owned(),
+        anim_frame: 0,
+        tags: vec!["epic".to_owned(), "hostile".to_owned(), "phase2".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+    view.shadows.push(ClientEntitySnap {
+        guid: Guid(702),
+        prefab: "terrorbeak".to_owned(),
+        x: -4.0,
+        y: 0.0,
+        z: 3.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 0.5,
+        anim: "atk".to_owned(),
+        anim_frame: 2,
+        tags: vec!["hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: true,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+    view.hazards.push(ClientHazardSnap {
+        guid: Guid(703),
+        prefab: "lantern".to_owned(),
+        x: -1.5,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0,
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: true,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    });
+    view.hazards.push(ClientHazardSnap {
+        guid: Guid(704),
+        prefab: "dropperweb".to_owned(),
+        x: 0.0,
+        z: 10.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 2.5,
+        is_damaging: false,
+        is_light_source: false,
+        is_active_or_landed: true,
+        is_interactable: false,
+        is_destructible: false,
+        can_see: true,
+    });
+
+    // 6 frames covering leap windup -> 1.00s lock -> leap flight with Wilson moving -> stun_loop -> stun_hit (unified timer!).
+    let seq: [(f32, f32, f32, &str, bool); 6] = [
+        (0.00, 0.0, 0.0, "jump_atk_pre", true),
+        (0.60, 0.0, 0.0, "jump_atk_pre", true),
+        (1.05, 0.0, 0.0, "jump_atk_pre", true),  // triggers leap_lock at (-2.0, 0.0)!
+        (1.30, 0.0, 1.5, "jump_atk_loop", true), // Wilson dodges +Z; leap target stays (-2.0, 0.0)!
+        (1.60, 0.0, 1.5, "stun_loop", false),    // leap unlocks, stun timer starts at 1.60
+        (2.00, 0.0, 1.5, "stun_hit", false),     // unified with stun_loop -> ag_el = 0.40!
+    ];
+
+    let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+
+    let mut prev_t = 0.0f32;
+    let mut prev_px = 0.0f32;
+    let mut prev_pz = 0.0f32;
+
+    for (f_idx, &(sim_t, px, pz, ag_anim, sh_atk)) in seq.iter().enumerate() {
+        let dt = (sim_t - prev_t).max(0.0);
+        view.world.sim_t = sim_t;
+        view.player.vx = if f_idx > 0 && dt > 1e-3 {
+            (px - prev_px) / dt
+        } else {
+            0.0
+        };
+        view.player.vz = if f_idx > 0 && dt > 1e-3 {
+            (pz - prev_pz) / dt
+        } else {
+            0.0
+        };
+        view.player.x = px;
+        view.player.z = pz;
+        view.mobs[0].anim = ag_anim.to_owned();
+        view.shadows[0].is_attacking = sh_atk;
+
+        tracker.encode_frame(&view, &mut obs_r, &mut mm_r, &mut vm_r);
+
+        let frame_json = view.to_ag_frame_json("r2_diff", &[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &frame_json).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l_tbl: mlua::Table = res.get("obs").unwrap();
+        let mm_l_tbl: mlua::Table = res.get("move_mask").unwrap();
+        let vm_l_tbl: mlua::Table = res.get("verb_mask").unwrap();
+
+        let mut diffs = Vec::new();
+        for (i, &r_val) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l_tbl.raw_get(i + 1).unwrap();
+            let rv = f64::from(r_val);
+            if (lv - rv).abs() > 1e-3 {
+                diffs.push(format!("frame {f_idx} obs[{i}]: rust={rv:.5} lua={lv:.5}"));
+            }
+        }
+        for (i, &r_val) in mm_r.iter().enumerate() {
+            let lv: u8 = mm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != r_val {
+                diffs.push(format!("frame {f_idx} move_mask[{i}]: rust={r_val} lua={lv}"));
+            }
+        }
+        for (i, &r_val) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l_tbl.raw_get(i + 1).unwrap();
+            if lv != r_val {
+                diffs.push(format!("frame {f_idx} verb_mask[{i}]: rust={r_val} lua={lv}"));
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "F-012 R2 multi-frame AgV2 mismatches on frame {f_idx} ({}):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+
+        // Explicit assertions on critical frames:
+        if f_idx == 2 {
+            assert!((obs_r[56] - 0.105).abs() < 1e-3, "ag_el at 1.05s");
+            assert!((obs_r[57] - (-2.0 / 25.0)).abs() < 1e-3, "leap_tx locked at -2.0u");
+            assert!((obs_r[95 + 6] - (1.05 / 2.0)).abs() < 1e-3, "shadow atk_el at 1.05s");
+        } else if f_idx == 3 {
+            // Leap locked target (-2.0, 0.0) relative to Wilson at (0.0, 1.5): (-2.0/25, -1.5/25)
+            assert!((obs_r[57] - (-2.0 / 25.0)).abs() < 1e-3);
+            assert!((obs_r[58] - (-1.5 / 25.0)).abs() < 1e-3);
+        } else if f_idx == 5 {
+            // Unified stun_loop -> stun_hit timer continuity: 2.00 - 1.60 = 0.40s -> 0.04!
+            assert!((obs_r[56] - 0.04).abs() < 1e-3, "unified stun timer must continue");
+            assert_eq!(obs_r[57], 0.0, "leap lock must clear after leaving jump_atk");
+            assert_eq!(obs_r[58], 0.0);
+        }
+
+        prev_t = sim_t;
+        prev_px = px;
+        prev_pz = pz;
+    }
+
+    // Verify equipment normalization (ruins_bat 0.80, ruinshat 0.90, 3 total armor pieces = 0.75,
+    // dropperweb at (0, 10) vs Wilson at (0, 1.5) -> 8.5/25 = 0.34).
+    assert!((obs_r[14] - 0.80).abs() < 1e-3);
+    assert!((obs_r[16] - 0.90).abs() < 1e-3);
+    assert!((obs_r[17] - 0.75).abs() < 1e-3);
+    assert!((obs_r[195] - (8.5 / 25.0)).abs() < 1e-3);
+}
+
+#[test]
+fn test_f013_f014_r2_ground_lantern_refuel_pool_error_propagation_and_ag_attack_no_cancel() {
+    let mut view = ZeroCheatView::default();
+    view.player.inv.has_lantern_carried = false;
+    view.player.inv.bulb_cnt = 3;
+    view.hazards.push(ClientHazardSnap {
+        guid: Guid(888),
+        prefab: "lantern".to_owned(),
+        x: 1.5,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0, // gl_pct = (4.0 - 3.0) / 2.0 = 0.5 -> needs fuel!
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: true,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    });
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(889),
+        prefab: "minotaur".to_owned(),
+        x: 6.0,
+        y: 0.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 1.75,
+        anim: "idle".to_owned(),
+        anim_frame: 0,
+        tags: vec!["epic".to_owned(), "hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+
+    // F-013: Ground-lantern refuel emits `ControllerUseItemOnSceneFromInvTile` targeting Guid(888)
+    // in BOTH `combat_v2` (verb 12) and `ag_v2` (verb 13)!
+    let c_refuel =
+        try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view).unwrap();
+    assert_eq!(
+        c_refuel[1],
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action: "ADDFUEL".to_owned(),
+            item_prefab: "lightbulb".to_owned(),
+            target: Some(Guid(888)),
+        }
+    );
+    let ag_refuel = try_translate_ag_action(0, 13, &view).unwrap();
+    assert_eq!(
+        ag_refuel[1],
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action: "ADDFUEL".to_owned(),
+            item_prefab: "lightbulb".to_owned(),
+            target: Some(Guid(888)),
+        }
+    );
+
+    // Without any carried or nearby ground lantern needing fuel, REFUEL_LANTERN MUST return Err!
+    let mut no_lantern_view = view.clone();
+    no_lantern_view.hazards.clear();
+    assert!(
+        try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &no_lantern_view)
+            .is_err()
+    );
+    assert!(try_translate_ag_action(0, 13, &no_lantern_view).is_err());
+
+    // #79: AG attack verb 1 with visible minotaur MUST NOT emit a competing DirectWalking RPC!
+    let ag_atk = try_translate_ag_action(1, 1, &view).unwrap();
+    assert_eq!(ag_atk.len(), 1);
+    assert!(matches!(
+        &ag_atk[0],
+        ClientRpc::LeftClick {
+            action,
+            target: Some(Guid(889)),
+            ..
+        } if action == "ATTACK"
+    ));
+
+    // F-013: SimPool::step propagates invalid verb error BEFORE mutating ANY worker!
+    let mut pool = SimPool::new(SimPoolConfig {
+        num_envs: 2,
+        mode: PoolMode::CombatV2,
+        base_seed: 42,
+        ticks_per_step: 2,
+        max_episode_steps: 20,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    let pos0_before = pool.eval_player_pos(0).unwrap();
+    let mut rews = [0.0f32; 2];
+    let mut dones = [0u8; 2];
+    assert!(pool.step(&[1, 1], &[0, 44], &mut rews, &mut dones).is_err());
+    assert_eq!(
+        pool.eval_player_pos(0).unwrap(),
+        pos0_before,
+        "F-013: env 0 must remain unmutated when env 1 has invalid verb"
+    );
+}
+
+#[test]
+fn test_f044_r2_oracle_strict_schema_and_missing_target_rejection() {
+    // Empty per-target prediction `{}` MUST be rejected!
+    let empty_target_obj = serde_json::json!({
+        "backend": "pytorch_1to1",
+        "shard": "surface",
+        "taxonomy_hash": TAXONOMY_HASH,
+        "predictions": { "poi_pigking": {} }
+    });
+    assert!(parse_map_predict_response(&empty_target_obj, "http", "surface", 10).is_err());
+
+    // Non-array `peaks` MUST be rejected!
+    let bad_peaks_type = serde_json::json!({
+        "backend": "pytorch_1to1",
+        "shard": "surface",
+        "taxonomy_hash": TAXONOMY_HASH,
+        "predictions": {
+            "poi_pigking": { "peaks": "not_an_array", "ranked_frontiers": [] }
+        }
+    });
+    assert!(parse_map_predict_response(&bad_peaks_type, "http", "surface", 10).is_err());
+
+    // Non-array `ranked_frontiers` MUST be rejected!
+    let bad_frontiers_type = serde_json::json!({
+        "backend": "pytorch_1to1",
+        "shard": "surface",
+        "taxonomy_hash": TAXONOMY_HASH,
+        "predictions": {
+            "poi_pigking": { "peaks": [], "ranked_frontiers": 123 }
+        }
+    });
+    assert!(parse_map_predict_response(&bad_frontiers_type, "http", "surface", 10).is_err());
+
+    // Malformed 2-element heat cell MUST be rejected!
+    let bad_heat_cell = serde_json::json!({
+        "backend": "pytorch_1to1",
+        "shard": "surface",
+        "taxonomy_hash": TAXONOMY_HASH,
+        "predictions": {
+            "poi_pigking": {
+                "peaks": [],
+                "ranked_frontiers": [],
+                "oracle_overlay": { "heat": [[10.0, 20.0]] }
+            }
+        }
+    });
+    assert!(parse_map_predict_response(&bad_heat_cell, "http", "surface", 10).is_err());
+
+    // Valid response missing a requested target MUST fail `validate_requested_targets`!
+    let other_target_only = serde_json::json!({
+        "backend": "pytorch_1to1",
+        "shard": "surface",
+        "taxonomy_hash": TAXONOMY_HASH,
+        "predictions": {
+            "poi_walrus_camp": { "peaks": [], "ranked_frontiers": [] }
+        }
+    });
+    let parsed = parse_map_predict_response(&other_target_only, "http", "surface", 10).unwrap();
+    assert!(parsed
+        .validate_requested_targets(&["poi_pigking".to_owned()])
+        .is_err());
+    assert!(parsed
+        .validate_requested_targets(&["poi_walrus_camp".to_owned()])
+        .is_ok());
 }

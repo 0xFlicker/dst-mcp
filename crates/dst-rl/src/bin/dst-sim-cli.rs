@@ -10,15 +10,16 @@ use dst_rl::{
     combat_verb, create_isolated_client_lua, is_loopback_http_url, parse_map_predict_response,
     run_ag_sim_trial, run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world,
     spawn_combat_sim_world, spawn_mapunet_sim_world, try_translate_ag_action,
-    try_translate_combat_action, AgLuaPolicy, ClientEntitySnap, ClientHazardSnap, ClientLootSnap,
-    ClientRpc, CombatLuaPolicy, HeuristicFrontierOracle, HttpMapUNetOracle, LatencyConfig,
-    LocalObstacle, LuaMobileUNetOracle, MapOracle, MapPredictRequest, ObsDelayRing, PoolMode,
-    RpcDelayQueue, SimPool, SimPoolConfig, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM,
-    AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
+    try_translate_combat_action, AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap,
+    ClientLootSnap, ClientRpc, CombatLuaPolicy, CombatV2ObsTracker, HeuristicFrontierOracle,
+    HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle,
+    MapPredictRequest, ObsDelayRing, PoolMode, RpcDelayQueue, SimPool, SimPoolConfig,
+    ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS,
+    COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
 };
 use dst_world::{
-    world_tiles, GroundCreep, LightWorld, MapExplorer, NpzMapData, RoadManager, ShardKind,
-    WorldMap, WorldSource, TAXONOMY_HASH,
+    world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
+    ShardKind, WorldMap, WorldSource, TAXONOMY_HASH,
 };
 
 #[derive(Parser)]
@@ -298,15 +299,36 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             world
                 .map_explorer
                 .reveal_area(&world.map, world.spawn_pos, PLAYER_REVEAL_RADIUS);
+            let lights = if data.shard == ShardKind::Caves {
+                let mut lw = LightWorld::new_dark();
+                lw.upsert_emitter(LightEmitter {
+                    guid: Guid(1),
+                    enabled: true,
+                    pos: world.spawn_pos,
+                    radius: 4.5,
+                    intensity: 0.75,
+                    falloff: 0.5,
+                    colour: [1.0, 0.9, 0.75],
+                    disable_on_scene_removal: true,
+                });
+                lw
+            } else {
+                LightWorld::new()
+            };
             let pois_ref: Vec<(Vec3, &str)> = world
                 .entities
                 .iter()
                 .map(|e| (e.pos, e.prefab.as_str()))
                 .collect();
-            let (revealed_tiles, witnessed_pois) = ZeroCheatView::collect_fog_gated_map_state(
+            // F-004: Use strictly distance- + light- + fog-gated witnessed POI projection rather
+            // than projecting every authoritative world entity standing on a revealed tile.
+            let (revealed_tiles, witnessed_pois) = ZeroCheatView::collect_witnessed_map_state(
                 &world.map,
                 &world.roads,
                 &world.map_explorer,
+                &lights,
+                world.spawn_pos,
+                PLAYER_REVEAL_RADIUS,
                 &pois_ref,
             );
             let mut view = ZeroCheatView::default();
@@ -315,10 +337,10 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             view.revealed_tiles = revealed_tiles;
             view.witnessed_pois = witnessed_pois;
 
-            let req = MapPredictRequest::from_zero_cheat(
+            let req = MapPredictRequest::from_delayed_view(
                 data.shard,
-                &world.map,
-                &world.map_explorer,
+                world.map.width,
+                world.map.height,
                 &view,
                 vec![target.clone()],
             )
@@ -741,6 +763,29 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             can_attack: true,
         });
         view.mobs.push(ClientEntitySnap {
+            guid: Guid(150),
+            prefab: "tallbird".to_owned(),
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.6,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 1,
+            tags: vec!["hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        });
+        view.mobs.push(ClientEntitySnap {
             guid: Guid(200),
             prefab: "minotaur".to_owned(),
             x: 4.0,
@@ -750,7 +795,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             vz: 0.0,
             rot_rad: 0.0,
             phys_radius: 1.75,
-            anim: "walk_loop".to_owned(),
+            anim: "jump_atk_pre".to_owned(),
             anim_frame: 2,
             tags: vec!["epic".to_owned(), "hostile".to_owned()],
             light_radius: 0.0,
@@ -802,18 +847,23 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             can_see: true,
         });
 
+        let mut c_tracker = CombatV2ObsTracker::new();
         let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
         let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
         let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
-        view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
-        // Mob slot 0 starts at 85 (present=1.0), slot 1 starts at 85+33=118 (present=1.0), rays at 901.
+        view.world.sim_t = 0.0;
+        c_tracker.encode_frame(&view, &mut obs_c, &mut mm_c, &mut vm_c);
+        view.world.sim_t = 1.0;
+        c_tracker.encode_frame(&view, &mut obs_c, &mut mm_c, &mut vm_c);
+        // Mob slot 0 starts at 85 (tallbird, present=1.0, elapsed=1.0/4.0), slot 1 at 118 (spider; minotaur excluded!), rays at 901.
         if (obs_c[85] - 1.0).abs() > 1e-4
+            || (obs_c[85 + 26] - 0.25).abs() > 1e-4
             || (obs_c[118] - 1.0).abs() > 1e-4
             || (obs_c[901] - (12.0 / 20.0)).abs() > 1e-4
         {
             return Err(format!(
-                "combat_v2 offsets wrong: [85]={} [118]={} [901]={}",
-                obs_c[85], obs_c[118], obs_c[901]
+                "combat_v2 offsets/stateful elapsed wrong: [85]={} [111]={} [118]={} [901]={}",
+                obs_c[85], obs_c[111], obs_c[118], obs_c[901]
             ));
         }
         // Verbs 6/14/16 canonical dispatch & out-of-range rejection.
@@ -837,31 +887,41 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("out-of-range verb accepted".to_owned());
         }
-        // F-014: Explicit target_id must override GUID order and reject unseen IDs.
-        let r_tgt = try_translate_combat_action(0, 20, Some("200"), None, &view)
+        // F-014: Explicit target_id must override GUID order and reject unseen/minotaur IDs.
+        let r_tgt = try_translate_combat_action(0, 20, Some("150"), None, &view)
             .map_err(|e| e.to_string())?;
         if !matches!(
             r_tgt.get(1),
             Some(ClientRpc::LeftClick {
-                target: Some(Guid(200)),
+                target: Some(Guid(150)),
                 ..
             })
         ) {
             return Err(format!("target_id not preserved: {r_tgt:?}"));
         }
-        if try_translate_combat_action(0, 20, Some("9999"), None, &view).is_ok() {
-            return Err("ineligible target_id was accepted".to_owned());
+        if try_translate_combat_action(0, 20, Some("200"), None, &view).is_ok()
+            || try_translate_combat_action(0, 20, Some("9999"), None, &view).is_ok()
+        {
+            return Err("ineligible target_id (minotaur or unseen) was accepted".to_owned());
         }
 
-        // AgV2 canonical offsets: AG at 36, pillar 0 at 59 (stride 6).
+        // AgV2 canonical offsets + stateful 1.00s leap-lock verification: AG at 36, elapsed at 56, leap at 57..58, pillar 0 at 59.
+        let mut ag_tracker = AgV2ObsTracker::new();
         let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
         let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
         let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
-        view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
-        if (obs_a[36] - 1.0).abs() > 1e-4 || (obs_a[59] - 1.0).abs() > 1e-4 {
+        view.world.sim_t = 0.0;
+        ag_tracker.encode_frame(&view, &mut obs_a, &mut mm_a, &mut vm_a);
+        view.world.sim_t = 1.05;
+        ag_tracker.encode_frame(&view, &mut obs_a, &mut mm_a, &mut vm_a);
+        if (obs_a[36] - 1.0).abs() > 1e-4
+            || (obs_a[56] - 0.105).abs() > 1e-4
+            || (obs_a[57] - (-2.0 / 25.0)).abs() > 1e-4
+            || (obs_a[59] - 1.0).abs() > 1e-4
+        {
             return Err(format!(
-                "ag_v2 canonical offsets wrong: [36]={} [59]={}",
-                obs_a[36], obs_a[59]
+                "ag_v2 canonical offsets/leap-lock wrong: [36]={} [56]={} [57]={} [59]={}",
+                obs_a[36], obs_a[56], obs_a[57], obs_a[59]
             ));
         }
         Ok(())

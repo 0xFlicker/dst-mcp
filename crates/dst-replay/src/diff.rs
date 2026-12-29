@@ -123,6 +123,32 @@ pub fn match_sim_t_index(cand_times: &[f64], target_t: f64) -> Option<(usize, f6
     Some((idx, (cand_times[idx] - target_t).abs()))
 }
 
+/// Unified candidate frame index selector shared by BOTH [`diff_replays`] and `dst-viewer`
+/// `/api/frame` across BOTH `sim_t` alignment and index-based alignment modes.
+///
+/// - When `opts.align_by_sim_t == true`: matches nearest candidate timestamp to
+///   `ref_sim_t + opts.time_offset_secs` via [`match_sim_t_index`].
+/// - When `opts.align_by_sim_t == false`: pairs sample index `ref_index + index_offset`
+///   clamped to `0..cand_total` (exact 1:1 index pairing when `index_offset == 0`).
+pub fn resolve_candidate_index(
+    ref_index: usize,
+    ref_sim_t: f64,
+    cand_times: &[f64],
+    cand_total: usize,
+    opts: &DiffOpts,
+    index_offset: i64,
+) -> Option<usize> {
+    if cand_total == 0 {
+        return None;
+    }
+    if opts.align_by_sim_t {
+        match_sim_t_index(cand_times, ref_sim_t + opts.time_offset_secs).map(|(ci, _)| ci)
+    } else {
+        let shifted = (ref_index as i64).saturating_add(index_offset);
+        Some(shifted.clamp(0, (cand_total - 1) as i64) as usize)
+    }
+}
+
 /// Compares a single pair of frames `(reference, candidate)` under `opts`.
 pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> TickDivergence {
     let mut reasons: Vec<String> = Vec::new();
@@ -359,25 +385,75 @@ pub fn diff_replays(
         ref_n.min(cand_n)
     };
 
+    let mut matched_cand = if opts.align_by_sim_t {
+        vec![false; cand_times.len()]
+    } else {
+        Vec::new()
+    };
+    let mut ref_times: Vec<f64> = if opts.align_by_sim_t {
+        Vec::with_capacity(count as usize)
+    } else {
+        Vec::new()
+    };
+    let mut ref_ticks: Vec<u32> = if opts.align_by_sim_t {
+        Vec::with_capacity(count as usize)
+    } else {
+        Vec::new()
+    };
+
+    let mut first_ref_sim_t: Option<f64> = None;
+    let mut first_ref_tick: u32 = 0;
     let mut last_ref_sim_t = 0.0f64;
     let mut last_ref_tick = 0u32;
 
     for i in 0..count {
         let rf = reference.frame_by_index(i)?;
+        if first_ref_sim_t.is_none() {
+            first_ref_sim_t = Some(rf.sim_t);
+            first_ref_tick = rf.tick;
+            // Check unmatched leading candidate prefix BEFORE reporting later ticks so
+            // leading coverage mismatches surface as the first divergence!
+            if opts.align_by_sim_t {
+                if let Some(&cand_first_t) = cand_times.first() {
+                    let lead_excess = (rf.sim_t + opts.time_offset_secs) - cand_first_t;
+                    if lead_excess > opts.max_sim_t_gap_secs {
+                        report.coverage_mismatch = true;
+                        report.partial_comparison = !opts.require_full_coverage;
+                        if opts.require_full_coverage && report.first_divergence_tick.is_none() {
+                            report.first_divergence_tick = Some(rf.tick);
+                            report.reason = format!(
+                                "tick {}: candidate starts {lead_excess:.3}s before reference start (cand_start={cand_first_t:.3}s vs ref_start={:.3}s)",
+                                rf.tick, rf.sim_t
+                            );
+                        }
+                    }
+                }
+            }
+        }
         last_ref_sim_t = rf.sim_t;
         last_ref_tick = rf.tick;
+        if opts.align_by_sim_t {
+            ref_times.push(rf.sim_t);
+            ref_ticks.push(rf.tick);
+        }
 
-        let cf = if opts.align_by_sim_t {
-            let target_t = rf.sim_t + opts.time_offset_secs;
-            let (ci, gap) = match_sim_t_index(&cand_times, target_t)
-                .expect("non-empty candidate checked above");
+        let ci = resolve_candidate_index(
+            i as usize,
+            rf.sim_t,
+            &cand_times,
+            cand_n as usize,
+            &opts,
+            0,
+        )
+        .expect("non-empty candidate checked above");
+        if opts.align_by_sim_t {
+            matched_cand[ci] = true;
+            let gap = (cand_times[ci] - (rf.sim_t + opts.time_offset_secs)).abs();
             if gap > opts.max_sim_t_gap_secs {
                 report.coverage_mismatch = true;
             }
-            candidate.frame_by_index(ci as u32)?
-        } else {
-            candidate.frame_by_index(i)?
-        };
+        }
+        let cf = candidate.frame_by_index(ci as u32)?;
 
         let td = compare_frames(&rf, &cf, &opts);
         if td.player_pos_err > report.max_player_pos_err {
@@ -402,7 +478,7 @@ pub fn diff_replays(
         report.per_tick.push(td);
     }
 
-    // Check timeline length / tail coverage mismatches explicitly.
+    // Check timeline length / tail / unpaired interior coverage mismatches explicitly.
     if !opts.align_by_sim_t && ref_n != cand_n {
         report.coverage_mismatch = true;
         report.partial_comparison = !opts.require_full_coverage;
@@ -430,6 +506,31 @@ pub fn diff_replays(
             });
         }
     } else if opts.align_by_sim_t {
+        // Symmetric candidate-to-reference coverage check for any unpaired interior samples
+        // (e.g. reference skips a 2-second interior interval where candidate has samples).
+        for (ci, &was_matched) in matched_cand.iter().enumerate() {
+            if was_matched {
+                continue;
+            }
+            let cand_t = cand_times[ci];
+            if let Some((ri, rev_gap)) =
+                match_sim_t_index(&ref_times, cand_t - opts.time_offset_secs)
+            {
+                if rev_gap > opts.max_sim_t_gap_secs {
+                    report.coverage_mismatch = true;
+                    report.partial_comparison = !opts.require_full_coverage;
+                    if opts.require_full_coverage && report.first_divergence_tick.is_none() {
+                        let near_tick = ref_ticks.get(ri).copied().unwrap_or(first_ref_tick);
+                        report.first_divergence_tick = Some(near_tick);
+                        report.reason = format!(
+                            "tick {near_tick}: unpaired candidate sample at sim_t={cand_t:.3}s has gap {rev_gap:.3}s > {:.3}s from nearest reference sample",
+                            opts.max_sim_t_gap_secs
+                        );
+                    }
+                    break;
+                }
+            }
+        }
         if let Some(&cand_last_t) = cand_times.last() {
             let tail_excess = cand_last_t - (last_ref_sim_t + opts.time_offset_secs);
             if tail_excess > opts.max_sim_t_gap_secs {

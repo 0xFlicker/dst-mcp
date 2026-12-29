@@ -21,7 +21,10 @@ pub use facing::{
     BillboardBasis, Facing, FacingModel, ART_PIXELS_PER_WORLD_UNIT, DEFAULT_CAMERA_HEADING_DEG,
     DEFAULT_CAMERA_PITCH_DEG,
 };
-pub use parser::{SymbolTransform, MAX_ANIM_BIN_BYTES, MAX_BUILD_BIN_BYTES};
+pub use parser::{
+    SymbolTransform, MAX_ANIM_BIN_BYTES, MAX_BUILD_BIN_BYTES, MAX_ELEMENTS_PER_FRAME,
+    MAX_EVENTS_PER_FRAME,
+};
 pub use player::{AnimEventKind, AnimState, MissingClip, QueuedClip};
 
 #[cfg(test)]
@@ -999,31 +1002,139 @@ mod tests {
         assert_eq!(soft.queue.len(), 1);
         assert!(soft.is_current_animation(klei_hash("atk")));
 
-        // 5. Zero-frame / zero-fps clips never fabricate completion events either.
+        // 5. Zero-frame and non-positive/NaN frame_rate clips are rejected by resolve_clip,
+        //    require_clip, and try_step (never fabricating events or consuming queues).
         let mut zero_cat = AnimCatalog::empty();
         zero_cat
-            .insert_anim_bin(&build_synth_anim_bin(&[SynthClip {
-                bank: "broken",
-                name: "zero_len",
-                facing_mask: 0xff,
-                frame_rate: 30.0,
-                num_frames: 0,
-                bbox: [0.0; 4],
-                elements_per_frame: vec![],
-            }]))
+            .insert_anim_bin(&build_synth_anim_bin(&[
+                SynthClip {
+                    bank: "broken",
+                    name: "zero_len",
+                    facing_mask: 0xff,
+                    frame_rate: 30.0,
+                    num_frames: 0,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+                SynthClip {
+                    bank: "broken",
+                    name: "zero_fps",
+                    facing_mask: 0xff,
+                    frame_rate: 0.0,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+                SynthClip {
+                    bank: "broken",
+                    name: "nan_fps",
+                    facing_mask: 0xff,
+                    frame_rate: f32::NAN,
+                    num_frames: 5,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+            ]))
             .unwrap();
-        let mut z = AnimState::new();
-        z.set_bank_name("broken");
-        z.play_animation_name("zero_len", false);
+        for bad_name in ["zero_len", "zero_fps", "nan_fps"] {
+            assert!(
+                zero_cat
+                    .resolve_clip(klei_hash("broken"), klei_hash(bad_name), Facing::Right)
+                    .is_none(),
+                "{bad_name} must not resolve"
+            );
+            assert!(matches!(
+                zero_cat.require_clip(
+                    klei_hash("broken"),
+                    klei_hash(bad_name),
+                    Facing::Right,
+                    "test"
+                ),
+                Err(AnimError::MissingClip { .. })
+            ));
+            let mut z = AnimState::new();
+            z.set_bank_name("broken");
+            z.play_animation_name(bad_name, false);
+            evs.clear();
+            assert!(matches!(
+                z.try_step(&zero_cat, TICK_DT_F32, &mut evs),
+                Err(AnimError::MissingClip { .. })
+            ));
+            assert!(evs.is_empty());
+            assert!(!z.anim_done());
+        }
+
+        // 6. End-of-clip queue transition validates next queued clip BEFORE popping queue or
+        //    emitting AnimOver (F-017 Round 2).
+        let mut qstate = AnimState::new();
+        qstate.set_bank_name("rook");
+        qstate.facing = Facing::Right;
+        qstate.play_animation(klei_hash("atk_pre"), false); // 7f
+        qstate.push_animation(klei_hash("unresolved_next"), false);
+        for _ in 0..6 {
+            evs.clear();
+            qstate.try_step(&cat, TICK_DT_F32, &mut evs).unwrap();
+            assert!(evs.is_empty());
+        }
+        let pre_err_time = qstate.get_current_animation_time();
+        evs.clear();
+        let qerr = qstate
+            .try_step(&cat, TICK_DT_F32, &mut evs)
+            .expect_err("completing into an unresolved queued clip must error without popping");
+        assert!(matches!(
+            qerr,
+            AnimError::MissingClip { anim_hash, scenario: "step", .. }
+                if anim_hash == klei_hash("unresolved_next")
+        ));
+        assert!(evs.is_empty(), "must not emit AnimOver when queued clip is unresolved");
+        assert_eq!(qstate.queue.len(), 1, "queue must stay intact");
+        assert!(qstate.is_current_animation(klei_hash("atk_pre")));
+        assert!(!qstate.anim_done());
+        assert_eq!(qstate.get_current_animation_time(), pre_err_time);
+        assert!(qstate.last_missing_clip().is_some());
+
+        // Same check when the queued clip exists in the binary table with zero duration.
+        let mut cat_with_zero_next = AnimCatalog::empty();
+        cat_with_zero_next
+            .insert_anim_bin(&build_synth_anim_bin(&[
+                SynthClip {
+                    bank: "rook",
+                    name: "atk_pre",
+                    facing_mask: 0xff,
+                    frame_rate: 30.0,
+                    num_frames: 2,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+                SynthClip {
+                    bank: "rook",
+                    name: "bad_zero_next",
+                    facing_mask: 0xff,
+                    frame_rate: 30.0,
+                    num_frames: 0,
+                    bbox: [0.0; 4],
+                    elements_per_frame: vec![],
+                },
+            ]))
+            .unwrap();
+        let mut qz = AnimState::new();
+        qz.set_bank_name("rook");
+        qz.facing = Facing::Right;
+        qz.play_animation(klei_hash("atk_pre"), false);
+        qz.push_animation(klei_hash("bad_zero_next"), false);
+        evs.clear();
+        qz.try_step(&cat_with_zero_next, TICK_DT_F32, &mut evs)
+            .unwrap();
         evs.clear();
         assert!(matches!(
-            z.try_step(&zero_cat, TICK_DT_F32, &mut evs),
-            Err(AnimError::MissingClip { .. })
+            qz.try_step(&cat_with_zero_next, TICK_DT_F32, &mut evs),
+            Err(AnimError::MissingClip { anim_hash, .. }) if anim_hash == klei_hash("bad_zero_next")
         ));
         assert!(evs.is_empty());
-        assert!(!z.anim_done());
+        assert_eq!(qz.queue.len(), 1);
+        assert!(qz.is_current_animation(klei_hash("atk_pre")));
 
-        // 6. Catalog::require_clip returns structured MissingClip error.
+        // 7. Catalog::require_clip returns structured MissingClip error.
         assert!(cat
             .require_clip(klei_hash("rook"), klei_hash("atk"), Facing::Right, "test")
             .is_ok());
@@ -1241,6 +1352,187 @@ mod tests {
         assert!(
             matches!(entry_err, AnimError::DecompressionLimitExceeded { limit: 64, .. }),
             "entry_err={entry_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Regression test for F-062:
+    /// 1. Metadata pass and lazy symbol pass enforce the EXACT same `MAX_ELEMENTS_PER_FRAME`
+    ///    ceiling on a shared boundary fixture (`MAX` accepted by both, `MAX + 1` rejected by both).
+    /// 2. Lazy symbol load failures return `Err(AnimError)` via `try_symbol_transform` and never
+    ///    poison `symbol_cache` as missing symbols.
+    #[test]
+    fn metadata_and_symbol_passes_share_element_ceiling_and_never_poison_cache() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let build_many_el_anim = |n_elems: u32| -> Vec<u8> {
+            let bank_hash = klei_hash("many");
+            let sym_hash = klei_hash("marker");
+            let mut out = Vec::with_capacity(128 + (n_elems as usize) * 40);
+            out.extend_from_slice(b"ANIM");
+            out.write_u32::<LittleEndian>(4).unwrap();
+            out.write_u32::<LittleEndian>(n_elems).unwrap(); // total_elements
+            out.write_u32::<LittleEndian>(1).unwrap(); // total_frames
+            out.write_u32::<LittleEndian>(0).unwrap(); // total_events
+            out.write_u32::<LittleEndian>(1).unwrap(); // num_anims
+            out.write_u32::<LittleEndian>(4).unwrap();
+            out.extend_from_slice(b"idle");
+            out.push(0xff);
+            out.write_u32::<LittleEndian>(bank_hash).unwrap();
+            out.write_f32::<LittleEndian>(30.0).unwrap();
+            out.write_u32::<LittleEndian>(1).unwrap(); // num_frames
+            // frame bbox (16 bytes)
+            for _ in 0..4 {
+                out.write_f32::<LittleEndian>(0.0).unwrap();
+            }
+            out.write_u32::<LittleEndian>(0).unwrap(); // num_ev
+            out.write_u32::<LittleEndian>(n_elems).unwrap(); // num_el
+            for i in 0..n_elems {
+                out.write_u32::<LittleEndian>(if i == 0 { sym_hash } else { 0x1234_5678 })
+                    .unwrap();
+                out.write_u32::<LittleEndian>(0).unwrap();
+                out.write_u32::<LittleEndian>(0).unwrap();
+                out.write_f32::<LittleEndian>(1.0).unwrap();
+                out.write_f32::<LittleEndian>(0.0).unwrap();
+                out.write_f32::<LittleEndian>(0.0).unwrap();
+                out.write_f32::<LittleEndian>(1.0).unwrap();
+                out.write_f32::<LittleEndian>(42.0).unwrap();
+                out.write_f32::<LittleEndian>(-10.0).unwrap();
+                out.write_f32::<LittleEndian>(0.0).unwrap();
+            }
+            // hash table: 1 entry ("many")
+            out.write_u32::<LittleEndian>(1).unwrap();
+            out.write_u32::<LittleEndian>(bank_hash).unwrap();
+            out.write_u32::<LittleEndian>(4).unwrap();
+            out.extend_from_slice(b"many");
+            out
+        };
+
+        // Exact ceiling: BOTH metadata and lazy symbol passes accept it cleanly.
+        let at_limit = build_many_el_anim(MAX_ELEMENTS_PER_FRAME as u32);
+        let mut cat = AnimCatalog::empty();
+        cat.insert_anim_bin(&at_limit)
+            .expect("exact MAX_ELEMENTS_PER_FRAME must pass metadata scan");
+        let tf = cat
+            .try_symbol_transform(
+                klei_hash("many"),
+                klei_hash("idle"),
+                Facing::Right,
+                0,
+                klei_hash("marker"),
+            )
+            .expect("exact MAX_ELEMENTS_PER_FRAME must pass lazy symbol scan")
+            .expect("marker symbol must be found");
+        assert!((tf.m_tx - 42.0).abs() < 1e-6);
+
+        // Ceiling + 1: BOTH metadata and lazy symbol passes reject with LimitExceeded.
+        let over_limit = build_many_el_anim((MAX_ELEMENTS_PER_FRAME + 1) as u32);
+        assert!(matches!(
+            cat.insert_anim_bin(&over_limit),
+            Err(AnimError::LimitExceeded {
+                field: "num_elements",
+                ..
+            })
+        ));
+        assert!(matches!(
+            crate::parser::parse_anim_bin_symbols(&over_limit),
+            Err(AnimError::LimitExceeded {
+                field: "num_elements",
+                ..
+            })
+        ));
+
+        // Lazy load I/O error surfaces via try_symbol_transform and NEVER poisons symbol_cache.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dst_anim_lazy_err_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let anim_dir = root.join("anim");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+        let zip_path = anim_dir.join("lazy_bank.zip");
+
+        let anim_bytes = build_synth_anim_bin(&[SynthClip {
+            bank: "lazy_bank",
+            name: "shoot",
+            facing_mask: 0xff,
+            frame_rate: 30.0,
+            num_frames: 2,
+            bbox: [0.0; 4],
+            elements_per_frame: vec![(
+                "muzzle",
+                SymbolTransform {
+                    symbol_hash: klei_hash("muzzle"),
+                    symbol_frame: 0,
+                    layer_hash: 0,
+                    m_a: 1.0,
+                    m_b: 0.0,
+                    m_c: 0.0,
+                    m_d: 1.0,
+                    m_tx: 15.0,
+                    m_ty: -30.0,
+                    z_index: 0.0,
+                },
+            )],
+        }]);
+        let write_zip = |path: &Path, payload: &[u8]| {
+            let f = std::fs::File::create(path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file("anim.bin", opts).unwrap();
+            zw.write_all(payload).unwrap();
+            zw.finish().unwrap();
+        };
+        write_zip(&zip_path, &anim_bytes);
+
+        let disk_cat = AnimCatalog::load_from_dst_data_dir(&root, false).unwrap();
+
+        // Remove archive before first lazy symbol query -> must return Err(Io), NOT Ok(None).
+        std::fs::remove_file(&zip_path).unwrap();
+        let io_err = disk_cat
+            .try_symbol_transform(
+                klei_hash("lazy_bank"),
+                klei_hash("shoot"),
+                Facing::Right,
+                0,
+                klei_hash("muzzle"),
+            )
+            .expect_err("missing archive during lazy load must surface Err, not Ok(None)");
+        assert!(matches!(io_err, AnimError::Io { .. }), "io_err={io_err:?}");
+
+        // Restore archive -> retry must succeed (proving the cache was NOT poisoned by the error).
+        write_zip(&zip_path, &anim_bytes);
+        let found = disk_cat
+            .try_symbol_transform(
+                klei_hash("lazy_bank"),
+                klei_hash("shoot"),
+                Facing::Right,
+                0,
+                klei_hash("muzzle"),
+            )
+            .expect("retry after restoring archive must succeed")
+            .expect("muzzle transform must be returned");
+        assert!((found.m_tx - 15.0).abs() < 1e-6);
+
+        // Genuinely absent symbol on a valid bank still returns Ok(None).
+        assert_eq!(
+            disk_cat
+                .try_symbol_transform(
+                    klei_hash("lazy_bank"),
+                    klei_hash("shoot"),
+                    Facing::Right,
+                    0,
+                    klei_hash("no_such_symbol"),
+                )
+                .unwrap(),
+            None
         );
 
         let _ = std::fs::remove_dir_all(&root);

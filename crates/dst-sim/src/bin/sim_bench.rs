@@ -77,10 +77,15 @@ fn bench_anim_catalog() -> Arc<AnimCatalog> {
         "rook",
         &[
             ("idle", 0xff, 30.0, 68),
+            ("walk_pre", 0xff, 30.0, 4),
+            ("walk_loop", 0xff, 30.0, 20),
+            ("walk_pst", 0xff, 30.0, 9),
             ("atk", 0xff, 30.0, 7),
             ("atk_pre", 0xff, 30.0, 7),
             ("paw_loop", 0xff, 30.0, 19),
             ("gore", 0xff, 30.0, 18),
+            ("bite", 0xff, 30.0, 31),
+            ("hit", 0xff, 30.0, 11),
             ("taunt", 0xff, 30.0, 40),
             ("jump_atk_pre", 0xff, 30.0, 44),
             ("jump_atk_loop", 0xff, 30.0, 15),
@@ -88,6 +93,7 @@ fn bench_anim_catalog() -> Arc<AnimCatalog> {
             ("stun_pre", 0xff, 30.0, 15),
             ("stun_jump_pre", 0xff, 30.0, 14),
             ("stun_loop", 0xff, 30.0, 28),
+            ("stun_hit", 0xff, 30.0, 11),
             ("stun_pst", 0xff, 30.0, 74),
             ("death", 0xff, 30.0, 18),
         ],
@@ -97,14 +103,52 @@ fn bench_anim_catalog() -> Arc<AnimCatalog> {
         "wilson",
         &[
             ("idle_loop", 0xff, 30.0, 66),
+            ("idle_wilson", 0xff, 30.0, 66),
+            ("hungry", 0xff, 30.0, 42),
+            ("idle_sanity_pre", 0xff, 30.0, 16),
+            ("idle_sanity_loop", 0xff, 30.0, 77),
+            ("idle_sanity_pst", 0xff, 30.0, 14),
+            ("idle_inaction", 0xff, 30.0, 77),
+            ("idle_inaction_sanity", 0xff, 30.0, 77),
+            ("idle_inaction_lunacy", 0xff, 30.0, 77),
+            ("idle_shiver_pre", 0xff, 30.0, 10),
+            ("idle_shiver_loop", 0xff, 30.0, 40),
+            ("idle_shiver_pst", 0xff, 30.0, 10),
+            ("idle_hot_pre", 0xff, 30.0, 10),
+            ("idle_hot_loop", 0xff, 30.0, 40),
+            ("idle_hot_pst", 0xff, 30.0, 10),
+            ("idle_groggy01_pre", 0xff, 30.0, 10),
+            ("idle_groggy01_loop", 0xff, 30.0, 40),
+            ("idle_groggy01_pst", 0xff, 30.0, 10),
             ("run_pre", 0xff, 30.0, 4),
             ("run_loop", 0xff, 30.0, 16),
             ("run_pst", 0xff, 30.0, 8),
             ("atk_pre", 0xff, 30.0, 6),
             ("atk", 0xff, 30.0, 19),
+            ("punch", 0xff, 30.0, 31),
             ("item_hat", 0xff, 30.0, 16),
+            ("item_in", 0xff, 30.0, 16),
+            ("item_out", 0xff, 30.0, 16),
             ("hit", 0xff, 30.0, 21),
+            ("hit_darkness", 0xff, 30.0, 21),
+            ("dial_loop", 0xff, 30.0, 52),
             ("death", 0xff, 30.0, 55),
+            ("death2", 0xff, 30.0, 55),
+            ("death2_idle", 0xff, 30.0, 20),
+            ("corpse", 0xff, 30.0, 20),
+            ("yawn", 0xff, 30.0, 30),
+            ("spooked", 0xff, 30.0, 20),
+            ("shudder", 0xff, 30.0, 20),
+        ],
+    ))
+    .unwrap();
+    cat.insert_anim_bin(&build_synthetic_anim_bin(
+        "ghost",
+        &[
+            ("appear", 0xff, 30.0, 22),
+            ("idle", 0xff, 30.0, 40),
+            ("hit", 0xff, 30.0, 14),
+            ("dissipate", 0xff, 30.0, 20),
         ],
     ))
     .unwrap();
@@ -119,14 +163,77 @@ fn bench_anim_catalog() -> Arc<AnimCatalog> {
             ("hit", 0xff, 30.0, 16),
             ("death", 0xff, 30.0, 27),
             ("taunt", 0xff, 30.0, 31),
+            ("eat", 0xff, 30.0, 12),
+            ("eat_loop", 0xff, 30.0, 18),
+            ("cower", 0xff, 30.0, 14),
+            ("cower_loop", 0xff, 30.0, 20),
+            ("hide", 0xff, 30.0, 12),
+            ("hide_loop", 0xff, 30.0, 20),
+            ("unhide", 0xff, 30.0, 12),
         ],
     ))
     .unwrap();
-    cat.insert_anim_bin(&build_synthetic_anim_bin(
-        "pillar_ruins",
-        &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
-    ))
-    .unwrap();
+    for bank in ["evergreen_short", "evergreen_new", "evergreen_new_2"] {
+        cat.insert_anim_bin(&build_synthetic_anim_bin(
+            bank,
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 79),
+                ("grow_normal_to_tall", 0xff, 30.0, 20),
+                ("grow_old_to_short", 0xff, 30.0, 20),
+                ("grow_seed_to_short", 0xff, 30.0, 20),
+                ("grow_short_to_normal", 0xff, 30.0, 20),
+                ("grow_tall_to_old", 0xff, 30.0, 20),
+                ("chop_short", 0xff, 30.0, 14),
+                ("chop_normal", 0xff, 30.0, 14),
+                ("chop_tall", 0xff, 30.0, 14),
+                ("fallleft_short", 0xff, 30.0, 37),
+                ("fallright_short", 0xff, 30.0, 37),
+                ("stump_short", 0xff, 30.0, 5),
+                ("stump_normal", 0xff, 30.0, 5),
+                ("stump_tall", 0xff, 30.0, 5),
+            ],
+        ))
+        .unwrap();
+    }
+    for (bank, clips) in [
+        ("pillar_ruins", &[("idle", 3u32), ("hit", 40)][..]),
+        ("pillar_cave", &[("idle", 3), ("hit", 40)][..]),
+        ("pillar_cave_rock", &[("idle", 3), ("hit", 40)][..]),
+        ("pillar_algae", &[("idle", 3), ("hit", 40)][..]),
+        ("pillar_stalactite", &[("idle", 3), ("hit", 40)][..]),
+        ("lantern", &[("idle_off", 4), ("idle_on", 4)][..]),
+        ("log", &[("idle", 4)][..]),
+        ("axe", &[("idle", 4)][..]),
+        ("armor_wood", &[("anim", 4)][..]),
+        ("carrot", &[("idle", 4)][..]),
+        ("monstermeat", &[("idle", 4)][..]),
+        ("meat_monster", &[("idle", 4)][..]),
+        ("spider_gland", &[("idle", 4)][..]),
+        ("silk", &[("idle", 4)][..]),
+        ("twigs", &[("idle", 4)][..]),
+        ("cutgrass", &[("idle", 4)][..]),
+        ("flint", &[("idle", 4), ("sparkle", 12)][..]),
+        ("rocks", &[("f1", 4), ("f2", 4), ("f3", 4), ("idle", 4)][..]),
+        ("rock", &[("f1", 4), ("f2", 4), ("f3", 4), ("idle", 4)][..]),
+        ("goldnugget", &[("idle", 4), ("sparkle", 12)][..]),
+        ("pinecone", &[("idle", 4)][..]),
+        ("bearger_ring_fx", &[("idle", 16)][..]),
+        ("bearger_ground_fx", &[("idle", 12)][..]),
+        ("rook_rhino_blood_big_fx", &[("blood_drop", 12)][..]),
+        ("pine_needles", &[("chop", 12)][..]),
+        ("small_puff", &[("puff", 12)][..]),
+    ] {
+        let specs: Vec<(&str, u8, f32, u32)> =
+            clips.iter().map(|&(n, f)| (n, 0xff, 30.0, f)).collect();
+        cat.insert_anim_bin(&build_synthetic_anim_bin(bank, &specs))
+            .unwrap();
+    }
     Arc::new(cat)
 }
 
@@ -139,7 +246,92 @@ fn lua_heap_kib(sim: &Simulation, gc_first: bool) -> f64 {
     sim.host().lua().load(code).call(()).unwrap_or(0.0)
 }
 
-fn process_rss_mib() -> f64 {
+/// Returns `(current_live_mem_mib, lifetime_peak_rss_mib)` (`F-040`).
+///
+/// Current live physical footprint is queried via Mach `task_info(TASK_VM_INFO).phys_footprint`
+/// on macOS (tracking resident + compressed anonymous pages without losing pages compressed by
+/// macOS VM under multi-worker load) and `/proc/self/statm` RSS on Linux, so each benchmark
+/// configuration reports its actual live memory at the synchronized hold point rather than a
+/// stale process-lifetime high-water mark.
+fn sample_rss_mib() -> (f64, f64) {
+    let live_mib = current_live_rss_mib();
+    let peak_mib = lifetime_peak_rss_mib();
+    (live_mib, peak_mib)
+}
+
+fn current_live_rss_mib() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // Mach `task_vm_info` rev1 (`TASK_VM_INFO = 22`, `TASK_VM_INFO_REV1_COUNT = 38 natural_t = 152 bytes`).
+        #[repr(C)]
+        struct TaskVmInfoRev1 {
+            virtual_size: u64,
+            region_count: i32,
+            page_size: i32,
+            resident_size: u64,
+            resident_size_peak: u64,
+            device: u64,
+            device_peak: u64,
+            internal: u64,
+            internal_peak: u64,
+            external: u64,
+            external_peak: u64,
+            reusable: u64,
+            reusable_peak: u64,
+            purgeable_volatile_pmap: u64,
+            purgeable_volatile_resident: u64,
+            purgeable_volatile_virtual: u64,
+            compressed: u64,
+            compressed_peak: u64,
+            compressed_lifetime: u64,
+            phys_footprint: u64,
+        }
+        const TASK_VM_INFO: u32 = 22;
+        extern "C" {
+            static mach_task_self_: u32;
+            fn task_info(
+                target_task: u32,
+                flavor: u32,
+                task_info_out: *mut TaskVmInfoRev1,
+                task_info_out_cnt: *mut u32,
+            ) -> i32;
+        }
+        let mut info = std::mem::MaybeUninit::<TaskVmInfoRev1>::zeroed();
+        let mut count = (std::mem::size_of::<TaskVmInfoRev1>() / std::mem::size_of::<u32>()) as u32;
+        // SAFETY: `mach_task_self_` is the current process Mach task port and `info` has exact
+        // `TASK_VM_INFO_REV1_COUNT` (38 `natural_t` = 152 bytes) layout.
+        let kr = unsafe { task_info(mach_task_self_, TASK_VM_INFO, info.as_mut_ptr(), &mut count) };
+        if kr == 0 {
+            let v = unsafe { info.assume_init() };
+            let bytes = if v.phys_footprint > 0 {
+                v.phys_footprint
+            } else {
+                v.resident_size
+            };
+            return bytes as f64 / (1024.0 * 1024.0);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            if let Some(rss_pages) = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<f64>().ok())
+            {
+                extern "C" {
+                    fn sysconf(name: i32) -> isize;
+                }
+                // _SC_PAGESIZE = 30 on Linux
+                let page_bytes = unsafe { sysconf(30) }.max(4096) as f64;
+                return (rss_pages * page_bytes) / (1024.0 * 1024.0);
+            }
+        }
+    }
+    0.0
+}
+
+fn lifetime_peak_rss_mib() -> f64 {
     #[cfg(unix)]
     {
         #[repr(C)]
@@ -173,6 +365,32 @@ fn process_rss_mib() -> f64 {
         }
     }
     0.0
+}
+
+/// Hints the OS allocator to purge idle freed arenas between benchmark configurations so a
+/// preceding 16-thread row does not leave stale resident free-list pages in a subsequent 1-thread
+/// live RSS measurement (`F-040`).
+fn release_unused_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all default malloc zones.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: Releases top-of-heap free pages back to the kernel without touching live objects.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
 }
 
 fn spawn_ag_arena_sim(
@@ -363,16 +581,19 @@ impl CancellableSync {
         }
     }
 
-    fn wait_all_done_sample_and_release(&self, sample_fn: impl FnOnce() -> f64) -> Result<f64, ()> {
+    fn wait_all_done_sample_and_release<T>(
+        &self,
+        sample_fn: impl FnOnce() -> T,
+    ) -> Result<T, ()> {
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         while st.finished < self.total && !st.aborted {
             st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         let aborted = st.aborted;
-        let rss = if !aborted { sample_fn() } else { 0.0 };
+        let sample = if !aborted { Some(sample_fn()) } else { None };
         st.release_drop = true;
         self.cvar.notify_all();
-        if aborted { Err(()) } else { Ok(rss) }
+        sample.ok_or(())
     }
 }
 
@@ -434,8 +655,8 @@ fn run_parallel_bench<F>(
         }));
     }
 
-    let live_rss_mib = sync
-        .wait_all_done_sample_and_release(process_rss_mib)
+    let (live_rss_mib, peak_rss_mib) = sync
+        .wait_all_done_sample_and_release(sample_rss_mib)
         .expect("benchmark worker failed or panicked before completion");
 
     let mut max_secs = 0.0f64;
@@ -456,14 +677,16 @@ fn run_parallel_bench<F>(
     let ticks_per_sec = total_ticks as f64 / max_secs;
     let us_per_tick = (max_secs * 1e6) / (timed_ticks_per_thread as f64);
     println!(
-        "{label:32} | {threads:2}T | ents={min_ents:4} | {total_ticks:7} ticks in {:6.1} ms | {:9.0} ticks/s | {:7.1}x RT | {:6.1} us/tick/worker | Lua heap {:5.2} MiB/w | live peak RSS {:6.1} MiB",
+        "{label:32} | {threads:2}T | ents={min_ents:4} | {total_ticks:7} ticks in {:6.1} ms | {:9.0} ticks/s | {:7.1}x RT | {:6.1} us/tick/worker | Lua heap {:5.2} MiB/w | live RSS {:6.1} MiB (peak {:6.1} MiB)",
         max_secs * 1e3,
         ticks_per_sec,
         rt_mult,
         us_per_tick,
         (sum_heap_kib / threads as f64) / 1024.0,
-        live_rss_mib
+        live_rss_mib,
+        peak_rss_mib
     );
+    release_unused_allocator_memory();
 }
 
 fn main() {
@@ -516,15 +739,17 @@ fn main() {
     let reset_us = t_reset.elapsed().as_secs_f64() * 1e6 / 200.0;
     drop(sim0);
 
+    let (init_live_rss, init_peak_rss) = sample_rss_mib();
     println!(
-        "Startup: scripts.zip={:.1} ms | cold_boot_total={:.1} ms | warm_sim_boot={:.1} ms | in_vm_reset={:.1} us | Lua heap pre/post GC={:.2}/{:.2} MiB | RSS={:.1} MiB\n",
+        "Startup: scripts.zip={:.1} ms | cold_boot_total={:.1} ms | warm_sim_boot={:.1} ms | in_vm_reset={:.1} us | Lua heap pre/post GC={:.2}/{:.2} MiB | live RSS={:.1} MiB (peak={:.1} MiB)\n",
         t_zip.as_secs_f64() * 1e3,
         t_cold_total.as_secs_f64() * 1e3,
         t_warm_dt.as_secs_f64() * 1e3,
         reset_us,
         heap_pre_gc / 1024.0,
         heap_post_gc / 1024.0,
-        process_rss_mib(),
+        init_live_rss,
+        init_peak_rss,
     );
 
     // 4. Parallel throughput sweeps: 1 vs 8 vs 16 OS threads
@@ -577,9 +802,11 @@ fn main() {
                 };
                 let mut sim = Simulation::new(cfg, Arc::clone(&s), Arc::clone(&a)).expect("boot save bench");
                 assert!(
-                    sim.world_summary().hydrated_entity_count >= 50,
-                    "expected populated RoiCrop(64u) around spawn_pos, got {}",
-                    sim.world_summary().hydrated_entity_count
+                    sim.world_summary().hydrated_entity_count >= 50
+                        && sim.world_summary().hydrated_prefab_count > 0,
+                    "expected populated RoiCrop(64u) with full gameplay prefabs around spawn_pos, got total={} full_prefabs={}",
+                    sim.world_summary().hydrated_entity_count,
+                    sim.world_summary().hydrated_prefab_count
                 );
                 let wg: u32 = sim
                     .host()
@@ -589,6 +816,12 @@ fn main() {
                         local sx, sz = ...
                         local w = SpawnPrefab("wilson")
                         w.Transform:SetPosition(sx, 0, sz)
+                        -- Equip lit lantern so night-phase saved worlds benchmark live active exploration
+                        local lantern = SpawnPrefab("lantern")
+                        if lantern then
+                            w.components.inventory:GiveItem(lantern)
+                            w.components.inventory:Equip(lantern)
+                        end
                         table.insert(AllPlayers, w)
                         ThePlayer = w
                         return w.GUID

@@ -91,7 +91,8 @@ impl TileDeltaTracker {
         }
     }
 
-    fn collect_deltas(&mut self, map: &WorldMap) -> Vec<TileDelta> {
+    /// Computes tile mutations relative to the last committed baseline without mutating state.
+    fn peek_deltas(&self, map: &WorldMap) -> Vec<TileDelta> {
         let cur_checksum = map.tile_checksum();
         if cur_checksum == self.last_checksum && map.tiles == self.last_tiles {
             return Vec::new();
@@ -113,9 +114,13 @@ impl TileDeltaTracker {
                 }
             }
         }
-        self.last_tiles.clone_from(&map.tiles);
-        self.last_checksum = cur_checksum;
         deltas
+    }
+
+    /// Advances the committed baseline to `map` (called ONLY after output succeeds).
+    fn commit(&mut self, map: &WorldMap) {
+        self.last_tiles.clone_from(&map.tiles);
+        self.last_checksum = map.tile_checksum();
     }
 }
 
@@ -129,7 +134,11 @@ pub struct Simulation {
     summary: WorldSummary,
     hydrated_entities: Vec<HydratedEntity>,
     hydrated_guids: Vec<Guid>,
-    tile_tracker: RefCell<TileDeltaTracker>,
+    /// Independent committed tile baseline for the active `ReplayWriter` (`F-039`).
+    recorder_tile_tracker: TileDeltaTracker,
+    /// Separate tile baseline for manual `capture_replay_frame` calls so manual captures never
+    /// steal tile deltas from the active recorder (`F-039`).
+    manual_tile_tracker: RefCell<TileDeltaTracker>,
 }
 
 /// Summary returned by each [`Simulation::step_tick`] call.
@@ -236,7 +245,8 @@ impl Simulation {
         let tile_checksum = loaded.map.tile_checksum();
         let saved_clock = loaded.clock.clone();
         let hydrated_entities = loaded.entities.clone();
-        let tile_tracker = TileDeltaTracker::from_map(&loaded.map);
+        let recorder_tile_tracker = TileDeltaTracker::from_map(&loaded.map);
+        let manual_tile_tracker = recorder_tile_tracker.clone();
 
         let physics = make_physics_backend(cfg.physics_backend)?;
         let state = HostState::from_loaded_world(cfg.seed, loaded, shared_anims, physics);
@@ -297,7 +307,8 @@ impl Simulation {
             summary,
             hydrated_entities,
             hydrated_guids,
-            tile_tracker: RefCell::new(tile_tracker),
+            recorder_tile_tracker,
+            manual_tile_tracker: RefCell::new(manual_tile_tracker),
         })
     }
 
@@ -394,16 +405,19 @@ impl Simulation {
             }
         }
 
-        // Step 11: Capture & stream replay frame if recorder is active
+        // Step 11: Capture & stream replay frame if recorder is active; advance recorder
+        // tile baseline ONLY after `push_frame` succeeds (`F-039`).
         if self.recorder.is_some() {
             let events = self.drain_lua_traced_events(new_tick as u32, sim_time)?;
             let tile_deltas = {
                 let st = self.host.state().borrow();
-                self.tile_tracker.borrow_mut().collect_deltas(&st.map)
+                self.recorder_tile_tracker.peek_deltas(&st.map)
             };
             let frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
             if let Some(ref mut writer) = self.recorder {
                 writer.push_frame(&frame)?;
+                let st = self.host.state().borrow();
+                self.recorder_tile_tracker.commit(&st.map);
             }
         }
 
@@ -724,15 +738,19 @@ impl Simulation {
         Ok(())
     }
 
-    /// Captures a one-off [`ReplayFrame`] without requiring an active file recorder.
+    /// Captures a one-off [`ReplayFrame`] without mutating the active recorder's tile delta
+    /// baseline (`F-039`).
     pub fn capture_replay_frame(&self) -> Result<ReplayFrame, SimError> {
         let (tick, sim_t, tile_deltas) = {
             let st = self.host.state().borrow();
-            let deltas = self.tile_tracker.borrow_mut().collect_deltas(&st.map);
+            let deltas = self.manual_tile_tracker.borrow().peek_deltas(&st.map);
             (st.clock.tick as u32, st.clock.time(), deltas)
         };
         let events = self.drain_lua_traced_events(tick, sim_t)?;
-        capture_frame(&self.host, self.player_guid, events, tile_deltas)
+        let frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
+        let st = self.host.state().borrow();
+        self.manual_tile_tracker.borrow_mut().commit(&st.map);
+        Ok(frame)
     }
 
     /// Finalizes and flushes the `.dstreplay` footer seek index (must be called before dropping
@@ -875,13 +893,24 @@ fn hydrate_loaded_entities(
                 local inst = nil
                 local is_full = false
                 if s.try_full then
+                    -- Required active gameplay prefab (`F-015`): propagate any spawn failure cleanly!
                     local ok, spawned = pcall(SpawnPrefab, s.prefab)
-                    if ok and spawned ~= nil and spawned:IsValid() then
-                        inst = spawned
-                        is_full = true
+                    if not ok then
+                        error(string.format(
+                            "required gameplay prefab '%s' at (%.2f, %.2f, %.2f) failed to spawn: %s",
+                            tostring(s.prefab), s.x, s.y, s.z, tostring(spawned)
+                        ))
                     end
-                end
-                if inst == nil then
+                    if spawned == nil or not spawned:IsValid() then
+                        error(string.format(
+                            "required gameplay prefab '%s' at (%.2f, %.2f, %.2f) returned nil or invalid entity",
+                            tostring(s.prefab), s.x, s.y, s.z
+                        ))
+                    end
+                    inst = spawned
+                    is_full = true
+                else
+                    -- Deliberately lightweight background/unregistered entity record
                     inst = CreateEntity(s.prefab)
                     inst:SetPrefabName(s.prefab)
                     inst.entity:AddTransform()
@@ -925,4 +954,89 @@ fn hydrate_loaded_entities(
     }
 
     Ok((guids, full_count, rec_count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn find_local_scripts_zip() -> Option<PathBuf> {
+        let candidates = [
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/scripts.zip"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dst-mcp/.local/scripts.zip"),
+        ];
+        candidates.into_iter().find(|p| p.exists())
+    }
+
+    /// Regression for `F-015`: a required active gameplay prefab whose `SpawnPrefab` fails MUST
+    /// propagate `Err(SimError)` instead of silently falling back to an inert `CreateEntity` record.
+    #[test]
+    fn f015_required_gameplay_prefab_failure_propagates_without_fallback() {
+        let Some(zip_path) = find_local_scripts_zip() else {
+            if std::env::var("DST_REQUIRE_LIVE_TESTS")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false)
+            {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 requires scripts.zip for F-015 unit test");
+            }
+            return;
+        };
+        let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
+        let anims = Arc::new(AnimCatalog::empty());
+        let cfg = SimConfig {
+            world: WorldInput::EmptyFlat {
+                shard: ShardKind::Surface,
+                width: 16,
+                height: 16,
+                default_tile: dst_world::world_tiles::GRASS,
+            },
+            seed: 42,
+            ..SimConfig::default()
+        };
+        let sim = Simulation::new(cfg, scripts, anims).expect("boot F-015 test sim");
+
+        // Break `SpawnPrefab` for a required gameplay prefab (`pillar_ruins`)
+        sim.exec_lua(
+            r#"
+            local orig = SpawnPrefab
+            SpawnPrefab = function(name, ...)
+                if name == "pillar_ruins" then
+                    error("injected required prefab spawn failure")
+                end
+                return orig(name, ...)
+            end
+            "#,
+        )
+        .unwrap();
+
+        let ents_before = sim.host().state().borrow().entities.iter_valid().count();
+        let req = vec![HydratedEntity {
+            prefab: "pillar_ruins".to_owned(),
+            pos: Vec3::new(4.0, 0.0, 0.0),
+            save_id: Some(101),
+            radius: Some(2.35),
+            flags: 0,
+        }];
+        let err = hydrate_loaded_entities(
+            sim.host(),
+            &req,
+            Vec3::ZERO,
+            SimPopulationMode::RoiCrop {
+                center: Vec3::ZERO,
+                radius: 64.0,
+            },
+        )
+        .expect_err("required active gameplay prefab failure must propagate Err without fallback");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("pillar_ruins") && msg.contains("injected required prefab spawn failure"),
+            "error should report prefab name and root failure cause, got: {msg}"
+        );
+        let ents_after = sim.host().state().borrow().entities.iter_valid().count();
+        assert_eq!(
+            ents_after, ents_before,
+            "failed required prefab must not leave behind a fallback CreateEntity record"
+        );
+    }
 }

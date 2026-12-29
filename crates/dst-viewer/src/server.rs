@@ -20,7 +20,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use dst_replay::{
-    compare_frames, diff_replays, match_sim_t_index, DiffOpts, DivergenceReport, ReplayReader,
+    compare_frames, diff_replays, resolve_candidate_index, DiffOpts, DivergenceReport,
+    ReplayError, ReplayReader, MAX_TOTAL_FRAMES,
 };
 use serde::Serialize;
 use thiserror::Error;
@@ -85,8 +86,11 @@ impl From<&DivergenceReport> for DivergenceSummary {
 
 struct ViewerState {
     primary: ReplayReader,
+    /// Pre-indexed primary frame ticks (`index -> tick`) for O(log N) sample-index resolution
+    /// matching `diff_replays` index pairing identically.
+    primary_ticks: Vec<u32>,
     diff: Option<ReplayReader>,
-    /// Pre-indexed candidate `sim_t` values (index == `frame_by_index`) for exact shared
+    /// Pre-indexed candidate `sim_t` values (`index -> sim_t`) for exact shared
     /// alignment between `divergence_summary` and `/api/frame`.
     diff_sim_times: Vec<f64>,
     replay_path: Option<PathBuf>,
@@ -419,6 +423,19 @@ fn handle_request(
                 },
                 None => None,
             };
+            let diff_offset_ticks_param: Option<i64> = match params.get("diff_offset_ticks") {
+                Some(s) => match s.parse::<i64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return HttpResponse::error(
+                            400,
+                            "Bad Request",
+                            "invalid 'diff_offset_ticks'",
+                        )
+                    }
+                },
+                None => None,
+            };
 
             let t0 = Instant::now();
             let mut st = state.lock().unwrap();
@@ -426,40 +443,98 @@ fn handle_request(
                 Ok(f) => f,
                 Err(e) => return HttpResponse::error(404, "Not Found", &e.to_string()),
             };
-            let cumulative_tile_deltas = st.primary.tile_overrides_at(frame.tick).unwrap_or_default();
+            let cumulative_tile_deltas = match st.primary.tile_overrides_at(frame.tick) {
+                Ok(v) => v,
+                Err(e) => {
+                    return HttpResponse::error(
+                        500,
+                        "Internal Server Error",
+                        &format!("primary terrain reconstruction error: {e}"),
+                    );
+                }
+            };
+
+            let primary_idx = st
+                .primary_ticks
+                .binary_search(&frame.tick)
+                .unwrap_or_else(|ins| ins.saturating_sub(1));
 
             let mut frame_diff_opts = st.diff_opts.clone();
-            let use_sim_t = diff_offset_ms_param.is_some()
-                || (diff_tick_param.is_none() && frame_diff_opts.align_by_sim_t);
-            let diff_align_mode = if use_sim_t { "sim_t" } else { "tick" };
+            let explicit_diff_tick = diff_tick_param.is_some();
+            let use_sim_t = !explicit_diff_tick
+                && (diff_offset_ms_param.is_some()
+                    || (diff_offset_ticks_param.is_none() && frame_diff_opts.align_by_sim_t));
+            let diff_align_mode = if explicit_diff_tick {
+                "explicit_tick"
+            } else if use_sim_t {
+                "sim_t"
+            } else {
+                "index"
+            };
 
-            let diff_frame = if st.diff.is_some() {
-                if use_sim_t {
-                    let offset_secs = diff_offset_ms_param
-                        .map(|ms| ms / 1000.0)
-                        .unwrap_or(frame_diff_opts.time_offset_secs);
-                    frame_diff_opts.align_by_sim_t = true;
-                    frame_diff_opts.time_offset_secs = offset_secs;
-                    let target_t = frame.sim_t + offset_secs;
-                    let matched_idx = match_sim_t_index(&st.diff_sim_times, target_t).map(|(i, _)| i);
-                    match (matched_idx, st.diff.as_mut()) {
-                        (Some(ci), Some(diff_r)) => diff_r.frame_by_index(ci as u32).ok(),
-                        _ => None,
-                    }
-                } else {
+            let mut diff_frame = None;
+            let mut diff_cumulative_tile_deltas = Vec::new();
+            if st.diff.is_some() {
+                let candidate_res = if explicit_diff_tick {
                     frame_diff_opts.align_by_sim_t = false;
                     let diff_r = st.diff.as_mut().unwrap();
-                    let target_t = diff_tick_param.unwrap_or(tick);
+                    let target_t = diff_tick_param.unwrap();
                     let clamped = if let Some((lo, hi)) = diff_r.tick_range() {
                         target_t.clamp(lo, hi)
                     } else {
                         target_t
                     };
-                    diff_r.frame_at(clamped).ok()
+                    Some(diff_r.frame_at(clamped))
+                } else {
+                    if use_sim_t {
+                        let offset_secs = diff_offset_ms_param
+                            .map(|ms| ms / 1000.0)
+                            .unwrap_or(frame_diff_opts.time_offset_secs);
+                        frame_diff_opts.align_by_sim_t = true;
+                        frame_diff_opts.time_offset_secs = offset_secs;
+                    } else {
+                        frame_diff_opts.align_by_sim_t = false;
+                    }
+                    let cand_total = st.diff_sim_times.len();
+                    let idx_off = diff_offset_ticks_param.unwrap_or(0);
+                    let matched_idx = resolve_candidate_index(
+                        primary_idx,
+                        frame.sim_t,
+                        &st.diff_sim_times,
+                        cand_total,
+                        &frame_diff_opts,
+                        idx_off,
+                    );
+                    matched_idx.map(|ci| st.diff.as_mut().unwrap().frame_by_index(ci as u32))
+                };
+
+                if let Some(res) = candidate_res {
+                    match res {
+                        Ok(df) => {
+                            let d_tiles = match st.diff.as_mut().unwrap().tile_overrides_at(df.tick)
+                            {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return HttpResponse::error(
+                                        500,
+                                        "Internal Server Error",
+                                        &format!("candidate terrain reconstruction error: {e}"),
+                                    );
+                                }
+                            };
+                            diff_cumulative_tile_deltas = d_tiles;
+                            diff_frame = Some(df);
+                        }
+                        Err(e) => {
+                            return HttpResponse::error(
+                                500,
+                                "Internal Server Error",
+                                &format!("candidate frame decode error: {e}"),
+                            );
+                        }
+                    }
                 }
-            } else {
-                None
-            };
+            }
 
             let delta = diff_frame
                 .as_ref()
@@ -472,6 +547,7 @@ fn handle_request(
                 "diff_sim_t": diff_frame.as_ref().map(|df| df.sim_t),
                 "diff_align_mode": diff_align_mode,
                 "cumulative_tile_deltas": cumulative_tile_deltas,
+                "diff_cumulative_tile_deltas": diff_cumulative_tile_deltas,
                 "frame": frame.as_ref(),
                 "diff_frame": diff_frame.as_deref(),
                 "delta": delta,
@@ -955,27 +1031,52 @@ impl ViewerServer {
         replay_path: Option<PathBuf>,
         diff_path: Option<PathBuf>,
     ) -> Result<Self, ViewerError> {
+        let pn = primary.total_ticks();
+        if pn > MAX_TOTAL_FRAMES {
+            return Err(ViewerError::Replay(ReplayError::Malformed(format!(
+                "primary total_ticks {pn} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}"
+            ))));
+        }
+        let mut primary_ticks = Vec::new();
+        primary_ticks.try_reserve_exact(pn as usize).map_err(|_| {
+            ViewerError::Replay(ReplayError::Malformed(format!(
+                "failed to reserve primary_ticks for {pn} frames"
+            )))
+        })?;
+        for i in 0..pn {
+            let f = primary.frame_by_index(i)?;
+            primary_ticks.push(f.tick);
+        }
+
         let mut diff_opts = DiffOpts::default();
         let mut diff_sim_times = Vec::new();
         if let Some(d) = diff.as_mut() {
+            let dn = d.total_ticks();
+            if dn > MAX_TOTAL_FRAMES {
+                return Err(ViewerError::Replay(ReplayError::Malformed(format!(
+                    "candidate total_ticks {dn} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}"
+                ))));
+            }
             if primary.meta().is_live_trace != d.meta().is_live_trace
                 || primary.meta().tick_rate_hz != d.meta().tick_rate_hz
                 || primary.tick_range() != d.tick_range()
             {
                 diff_opts.align_by_sim_t = true;
             }
-            let dn = d.total_ticks();
-            diff_sim_times.reserve(dn as usize);
+            diff_sim_times.try_reserve_exact(dn as usize).map_err(|_| {
+                ViewerError::Replay(ReplayError::Malformed(format!(
+                    "failed to reserve diff_sim_times for {dn} frames"
+                )))
+            })?;
             for i in 0..dn {
-                if let Ok(f) = d.frame_by_index(i) {
-                    diff_sim_times.push(f.sim_t);
-                }
+                // Fail loudly on any corrupt candidate frame instead of silently shifting indices!
+                let f = d.frame_by_index(i)?;
+                diff_sim_times.push(f.sim_t);
             }
         }
         let divergence_summary = if let Some(d) = diff.as_mut() {
-            diff_replays(&mut primary, d, diff_opts.clone())
-                .ok()
-                .map(|r| DivergenceSummary::from(&r))
+            let rep = diff_replays(&mut primary, d, diff_opts.clone())?;
+            Some(DivergenceSummary::from(&rep))
         } else {
             None
         };
@@ -986,6 +1087,7 @@ impl ViewerServer {
 
         let state = Arc::new(Mutex::new(ViewerState {
             primary,
+            primary_ticks,
             diff,
             diff_sim_times,
             replay_path,

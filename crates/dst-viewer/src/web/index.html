@@ -655,9 +655,13 @@
       }
     }
 
-    // Layer 1b: MapUNet probability heatmap + frontiers.
-    if (showMapUNet && state.latestOverlay && !isDiffPane) {
-      const ov = state.latestOverlay;
+    // Layer 1b: MapUNet probability heatmap + frontiers (strictly bound to current tick & non-future sourceTick!).
+    const activeOverlay = (state.latestOverlay && state.latestOverlay.tick === state.tick
+      && (state.latestOverlay.sourceTick === null || state.latestOverlay.sourceTick <= state.tick))
+      ? state.latestOverlay.overlay
+      : null;
+    if (showMapUNet && activeOverlay && !isDiffPane) {
+      const ov = activeOverlay;
       if (ov.heat_cells) {
         for (const hc of ov.heat_cells) {
           const alpha = (hc.prob_u8 / 255) * 0.45;
@@ -695,8 +699,9 @@
       }
     }
 
-    // Layer 1c: Fog of war veil on unrevealed tiles (when fog words exist).
-    if (showFog && state.latestFog && state.latestFog.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
+    // Layer 1c: Fog of war veil on unrevealed tiles (strictly bound to current tick!).
+    const activeFog = (state.latestFog && state.latestFog.tick === state.tick) ? state.latestFog : null;
+    if (showFog && activeFog && activeFog.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
       const fw = tr.width, fh = tr.height, ts = tr.tile_scale || 4.0;
       const halfW = (fw * ts) / 2, halfH = (fh * ts) / 2;
       const [wx0, wz0] = screenToWorld(canvas, 0, 0);
@@ -709,7 +714,7 @@
       ctx.fillStyle = 'rgba(4, 6, 10, 0.62)';
       for (let ty = tyMin; ty <= tyMax; ty++) {
         for (let tx = txMin; tx <= txMax; tx++) {
-          if (!isBitSet(state.latestFog.words, ty * fw + tx)) {
+          if (!isBitSet(activeFog.words, ty * fw + tx)) {
             const [sx, sy] = worldToScreen(canvas, tx * ts - halfW, ty * ts - halfH);
             ctx.fillRect(sx, sy, cellW, cellW);
           }
@@ -902,8 +907,9 @@
       }
     }
 
-    // Fog-of-war veil on minimap (sampled cleanly at minimap resolution).
-    if ($('optFog').checked && state.latestFog && state.latestFog.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
+    // Fog-of-war veil on minimap (strictly bound to current tick).
+    const activeFogMini = (state.latestFog && state.latestFog.tick === state.tick) ? state.latestFog : null;
+    if ($('optFog').checked && activeFogMini && activeFogMini.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
       const fw = tr.width, fh = tr.height;
       const step = Math.max(1, Math.floor(Math.max(fw, fh) / 96));
       const cw = (step / fw) * w + 0.6;
@@ -911,16 +917,20 @@
       ctxMini.fillStyle = 'rgba(4, 6, 10, 0.72)';
       for (let ty = 0; ty < fh; ty += step) {
         for (let tx = 0; tx < fw; tx += step) {
-          if (!isBitSet(state.latestFog.words, ty * fw + tx)) {
+          if (!isBitSet(activeFogMini.words, ty * fw + tx)) {
             ctxMini.fillRect((tx / fw) * w, (ty / fh) * h, cw, ch);
           }
         }
       }
     }
 
-    // MapUNet overlay on minimap.
-    if ($('optMapUNet').checked && state.latestOverlay) {
-      const ov = state.latestOverlay;
+    // MapUNet overlay on minimap (strictly bound to current tick & non-future sourceTick).
+    const activeOvMini = (state.latestOverlay && state.latestOverlay.tick === state.tick
+      && (state.latestOverlay.sourceTick === null || state.latestOverlay.sourceTick <= state.tick))
+      ? state.latestOverlay.overlay
+      : null;
+    if ($('optMapUNet').checked && activeOvMini) {
+      const ov = activeOvMini;
       for (const hc of (ov.heat_cells || [])) {
         const a = (hc.prob_u8 / 255) * 0.6;
         ctxMini.fillStyle = `rgba(255, 107, 74, ${a.toFixed(3)})`;
@@ -1053,9 +1063,10 @@
     }
 
     const cumTiles = data && data.cumulative_tile_deltas;
+    const diffCumTiles = data && data.diff_cumulative_tile_deltas;
     drawWorldPane(canvasMain, ctxMain, frame, state.mode === 'ghost' ? diffFrame : null, false, cumTiles);
     if (state.mode === 'split') {
-      drawWorldPane(canvasDiff, ctxDiff, diffFrame, null, true, null);
+      drawWorldPane(canvasDiff, ctxDiff, diffFrame, null, true, diffCumTiles);
     }
     drawMinimap();
     updateInspector(frame);
@@ -1090,7 +1101,7 @@
         : `/api/frame?tick=${tick}`;
     }
     return diffOffset !== 0
-      ? `/api/frame?tick=${tick}&diff_tick=${Math.max(0, tick + diffOffset)}`
+      ? `/api/frame?tick=${tick}&diff_offset_ticks=${diffOffset}`
       : `/api/frame?tick=${tick}`;
   }
 
@@ -1125,12 +1136,75 @@
     }
   }
 
+  function refreshFogForTick(clamped) {
+    if (!$('optFog').checked || !state.terrain || state.terrain.width <= 0 || state.terrain.arena_grid) {
+      return;
+    }
+    if (state.fogCache.has(clamped)) {
+      state.latestFog = state.fogCache.get(clamped);
+      $('fogStat').textContent = `${state.latestFog.count} tiles revealed`;
+      renderFrame();
+      return;
+    }
+    apiJson(`/api/fog?tick=${clamped}`).then((fg) => {
+      const parsed = { tick: clamped, count: fg.seeable_count, words: decodeHexWords(fg.bitset_hex) };
+      if (state.fogCache.size > 128) state.fogCache.delete(state.fogCache.keys().next().value);
+      state.fogCache.set(clamped, parsed);
+      if (state.tick === clamped && $('optFog').checked) {
+        state.latestFog = parsed;
+        $('fogStat').textContent = `${fg.seeable_count} tiles revealed`;
+        renderFrame();
+      }
+    }).catch(() => {});
+  }
+
+  function refreshOverlayForTick(clamped) {
+    if (!$('optMapUNet').checked) {
+      return;
+    }
+    if (state.overlayCache.has(clamped)) {
+      const entry = state.overlayCache.get(clamped);
+      if (entry && (entry.sourceTick === null || entry.sourceTick <= clamped)) {
+        state.latestOverlay = entry;
+      } else {
+        state.latestOverlay = null;
+      }
+      renderFrame();
+      return;
+    }
+    apiJson(`/api/map_overlay?tick=${clamped}`).then((ov) => {
+      const sourceTick = (ov.source_tick === undefined) ? null : ov.source_tick;
+      const entry = {
+        tick: clamped,
+        sourceTick,
+        overlay: (sourceTick === null || sourceTick <= clamped) ? (ov.overlay || null) : null,
+      };
+      if (state.overlayCache.size > 256) {
+        state.overlayCache.delete(state.overlayCache.keys().next().value);
+      }
+      state.overlayCache.set(clamped, entry);
+      if (state.tick === clamped && $('optMapUNet').checked) {
+        state.latestOverlay = entry;
+        renderFrame();
+      }
+    }).catch(() => {});
+  }
+
   async function seekTo(tick) {
     const clamped = Math.max(state.minTick, Math.min(state.maxTick, Math.round(tick)));
     state.tick = clamped;
     $('scrubber').value = clamped;
     const reqOffset = state.diffOffset;
     const reqKey = cacheKey(clamped, reqOffset);
+
+    // Clear any stale fog/overlay from another tick immediately so toggling layers after
+    // rewinding can NEVER display a future prediction or stale fog mask!
+    if (state.latestFog && state.latestFog.tick !== clamped) {
+      state.latestFog = null;
+    }
+    if (state.latestOverlay && (state.latestOverlay.tick !== clamped || (state.latestOverlay.sourceTick !== null && state.latestOverlay.sourceTick > clamped))) {
+      state.latestOverlay = null;
+    }
 
     const cached = state.frameCache.get(reqKey);
     if (cached) {
@@ -1144,43 +1218,8 @@
       }
     }
     prefetchAround(clamped);
-
-    // Fetch fog & MapUNet overlay lazily if enabled (cached by exact requested tick, never bucketed!).
-    if ($('optFog').checked && state.terrain && state.terrain.width > 0 && !state.terrain.arena_grid) {
-      if (state.fogCache.has(clamped)) {
-        state.latestFog = state.fogCache.get(clamped);
-        renderFrame();
-      } else {
-        apiJson(`/api/fog?tick=${clamped}`).then((fg) => {
-          const parsed = { count: fg.seeable_count, words: decodeHexWords(fg.bitset_hex) };
-          if (state.fogCache.size > 128) state.fogCache.delete(state.fogCache.keys().next().value);
-          state.fogCache.set(clamped, parsed);
-          if (state.tick === clamped) {
-            state.latestFog = parsed;
-            $('fogStat').textContent = `${fg.seeable_count} tiles revealed`;
-            renderFrame();
-          }
-        }).catch(() => {});
-      }
-    }
-    if ($('optMapUNet').checked) {
-      if (state.overlayCache.has(clamped)) {
-        state.latestOverlay = state.overlayCache.get(clamped);
-        renderFrame();
-      } else {
-        apiJson(`/api/map_overlay?tick=${clamped}`).then((ov) => {
-          const val = ov.overlay || null;
-          if (state.overlayCache.size > 256) {
-            state.overlayCache.delete(state.overlayCache.keys().next().value);
-          }
-          state.overlayCache.set(clamped, val);
-          if (state.tick === clamped) {
-            state.latestOverlay = val;
-            renderFrame();
-          }
-        }).catch(() => {});
-      }
-    }
+    refreshFogForTick(clamped);
+    refreshOverlayForTick(clamped);
   }
 
   function populateEvents() {
@@ -1235,9 +1274,17 @@
       });
     });
 
-    // Toggles re-render immediately.
-    ['optTiles','optFog','optRoads','optCapsules','optRays','optLights','optCreep','optMapUNet','optEvalHp','optFollow'].forEach((id) => {
+    // Toggles re-render immediately (and re-fetch fog / MapUNet for current tick when re-enabled!).
+    ['optTiles','optRoads','optCapsules','optRays','optLights','optCreep','optEvalHp','optFollow'].forEach((id) => {
       $(id).addEventListener('change', () => renderFrame());
+    });
+    $('optFog').addEventListener('change', () => {
+      if ($('optFog').checked) refreshFogForTick(state.tick);
+      else renderFrame();
+    });
+    $('optMapUNet').addEventListener('change', () => {
+      if ($('optMapUNet').checked) refreshOverlayForTick(state.tick);
+      else renderFrame();
     });
     $('btnFit').addEventListener('click', () => { $('optFollow').checked = false; fitCamera(); renderFrame(); });
     $('evFilter').addEventListener('change', populateEvents);

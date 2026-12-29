@@ -27,10 +27,14 @@ impl UserData for AnimStateProxy {
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         // --- Bank / Build / Skin ---
         methods.add_method("SetBank", |_, this, bank: Value| {
-            let h = parse_hash_or_str(bank);
-            if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
+            let mut st = this.state.borrow_mut();
+            if let Some(rec) = st.entities.get_mut(this.guid) {
                 if let Some(anim) = rec.anim_state.as_mut() {
-                    anim.set_bank(h);
+                    if let Value::String(s) = bank {
+                        anim.set_bank_name(&s.to_string_lossy());
+                    } else {
+                        anim.set_bank(parse_hash_or_str(bank));
+                    }
                 }
             }
             Ok(())
@@ -116,11 +120,14 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "PlayAnimation",
             |_, this, (anim, looping): (Value, Option<bool>)| {
-                let ah = parse_hash_or_str(anim);
                 let lp = looping.unwrap_or(false);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
-                        a.play_animation(ah, lp);
+                        if let Value::String(s) = anim {
+                            a.play_animation_name(&s.to_string_lossy(), lp);
+                        } else {
+                            a.play_animation(parse_hash_or_str(anim), lp);
+                        }
                     }
                 }
                 Ok(())
@@ -130,11 +137,18 @@ impl UserData for AnimStateProxy {
         methods.add_method(
             "SetBankAndPlayAnimation",
             |_, this, (bank, anim): (Value, Value)| {
-                let bh = parse_hash_or_str(bank);
-                let ah = parse_hash_or_str(anim);
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
-                        a.set_bank_and_play_animation(bh, ah);
+                        if let Value::String(bs) = bank {
+                            a.set_bank_name(&bs.to_string_lossy());
+                        } else {
+                            a.set_bank(parse_hash_or_str(bank));
+                        }
+                        if let Value::String(as_) = anim {
+                            a.play_animation_name(&as_.to_string_lossy(), false);
+                        } else {
+                            a.play_animation(parse_hash_or_str(anim), false);
+                        }
                     }
                 }
                 Ok(())
@@ -201,7 +215,8 @@ impl UserData for AnimStateProxy {
                 let cat = std::sync::Arc::clone(&st.anim_catalog);
                 if let Some(rec) = st.entities.get_mut(this.guid) {
                     if let Some(a) = rec.anim_state.as_mut() {
-                        a.fast_forward(&cat, dt as f32, &mut evs);
+                        a.try_fast_forward(&cat, dt as f32, &mut evs)
+                            .map_err(mlua::Error::external)?;
                     }
                 }
             }
@@ -436,12 +451,13 @@ impl UserData for AnimStateProxy {
                     oy.unwrap_or(0.0) as f32,
                     oz.unwrap_or(0.0) as f32,
                 );
-                let p = st
-                    .entities
-                    .get(this.guid)
-                    .and_then(|r| r.anim_state.as_ref())
-                    .and_then(|a| a.get_symbol_position(&st.anim_catalog, sh, world_pos, offset))
-                    .unwrap_or(world_pos);
+                let p = match st.entities.get(this.guid).and_then(|r| r.anim_state.as_ref()) {
+                    Some(a) => a
+                        .try_get_symbol_position(&st.anim_catalog, sh, world_pos, offset)
+                        .map_err(mlua::Error::external)?
+                        .unwrap_or(world_pos),
+                    None => world_pos,
+                };
                 Ok((p.x as f64, p.y as f64, p.z as f64))
             },
         );

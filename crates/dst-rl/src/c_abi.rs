@@ -8,16 +8,24 @@
 //!   and [`dst_pool_move_mask_ptr`] remain valid for read-only inspection while the handle is alive
 //!   and not currently inside [`dst_pool_reset`] or [`dst_pool_step`]. They become invalid once
 //!   [`dst_pool_destroy`] is called.
-//! - **Alignment, initialization & non-overlap:** All non-null pointers passed to `dst_pool_reset`
-//!   and `dst_pool_step` must be properly aligned for their element type, point to `num_envs`
-//!   contiguous elements (`initialized` for input arrays, exclusively writable for output arrays),
-//!   and output buffers MUST NOT overlap each other, any input buffer, or the pool's own internal
-//!   observation/mask buffers. Computable alignment, range-overflow, and overlap violations are
-//!   rejected with `-1`.
+//! - **Alignment, initialization & non-overlap:**
+//!   - All non-null pointers passed to `dst_pool_reset` and `dst_pool_step` MUST be properly
+//!     aligned for their element type and point to a single allocated object spanning at least
+//!     `num_envs` contiguous elements.
+//!   - Input arrays (`env_mask_ptr`, `seeds_ptr`, `move_actions_ptr`, `verb_actions_ptr`) MUST be
+//!     fully initialized for all `num_envs` elements before entry.
+//!   - Output buffers (`rewards_out`, `dones_out`) MAY be uninitialized on entry (e.g. fresh
+//!     `malloc` allocations) and are written exclusively through `MaybeUninit<T>` — NEVER turned
+//!     into initialized `&mut [T]` slices prior to writing (`F-041`). On return `0`, all
+//!     `num_envs` elements of both output buffers are fully initialized; on return `-1`, outputs
+//!     may remain uninitialized and worker environments are left unmodified.
+//!   - Output buffers MUST NOT overlap each other, any input buffer, or the pool's own internal
+//!     observation/mask buffers. Computable alignment, range-overflow, and overlap violations are
+//!     rejected with `-1`.
 //! - **Panic containment:** Every `extern "C"` entry point catches Rust unwinds so panics never
 //!   cross the FFI boundary.
 
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, size_of, MaybeUninit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
@@ -144,14 +152,15 @@ pub unsafe extern "C" fn dst_pool_reset(
 }
 
 /// Steps all `num_envs` environments in parallel.
-/// Returns `0` on success, `-1` on null/misaligned/overlapping pointers or error.
+/// Returns `0` on success, `-1` on null/misaligned/overlapping pointers or invalid action/error.
 ///
 /// # Safety
 /// - `handle` must be a valid, aligned pointer from [`dst_pool_create`] with exclusive access.
 /// - `move_actions_ptr` and `verb_actions_ptr` must be non-null pointers to `num_envs` initialized `u8`s.
 /// - `rewards_out` (4-byte aligned `*mut f32`) and `dones_out` (`*mut u8`) must be non-null,
-///   exclusively writable buffers of `num_envs` elements that do not overlap each other,
-///   either input buffer, or the pool's internal buffers.
+///   exclusively writable buffers of `num_envs` elements (which MAY be uninitialized on entry,
+///   such as raw `malloc` storage) that do not overlap each other, either input buffer, or the
+///   pool's internal buffers. On `0` return, all `num_envs` elements are initialized.
 #[no_mangle]
 pub unsafe extern "C" fn dst_pool_step(
     handle: *mut DstPoolHandle,
@@ -205,11 +214,13 @@ pub unsafe extern "C" fn dst_pool_step(
                 return -1;
             }
         }
+        // F-041: Wrap caller output pointers in `&mut [MaybeUninit<T>]` (never `&mut [T]`) so
+        // uninitialized C buffers from `malloc` never violate Rust's slice validity invariant!
         let moves = slice::from_raw_parts(move_actions_ptr, n);
         let verbs = slice::from_raw_parts(verb_actions_ptr, n);
-        let rewards = slice::from_raw_parts_mut(rewards_out, n);
-        let dones = slice::from_raw_parts_mut(dones_out, n);
-        match h.pool.step(moves, verbs, rewards, dones) {
+        let rewards = slice::from_raw_parts_mut(rewards_out.cast::<MaybeUninit<f32>>(), n);
+        let dones = slice::from_raw_parts_mut(dones_out.cast::<MaybeUninit<u8>>(), n);
+        match h.pool.step_into_uninit(moves, verbs, rewards, dones) {
             Ok(()) => 0,
             Err(_) => -1,
         }

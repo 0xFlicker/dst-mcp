@@ -138,8 +138,23 @@ fn core_gameplay_anim_catalog() -> Arc<AnimCatalog> {
         "wilson",
         &[
             ("idle_loop", 0xff, 30.0, 66),
+            ("idle_wilson", 0xff, 30.0, 66),
+            ("hungry", 0xff, 30.0, 42),
             ("idle_sanity_pre", 0xff, 30.0, 16),
             ("idle_sanity_loop", 0xff, 30.0, 77),
+            ("idle_sanity_pst", 0xff, 30.0, 14),
+            ("idle_inaction", 0xff, 30.0, 77),
+            ("idle_inaction_sanity", 0xff, 30.0, 77),
+            ("idle_inaction_lunacy", 0xff, 30.0, 77),
+            ("idle_shiver_pre", 0xff, 30.0, 10),
+            ("idle_shiver_loop", 0xff, 30.0, 40),
+            ("idle_shiver_pst", 0xff, 30.0, 10),
+            ("idle_hot_pre", 0xff, 30.0, 10),
+            ("idle_hot_loop", 0xff, 30.0, 40),
+            ("idle_hot_pst", 0xff, 30.0, 10),
+            ("idle_groggy01_pre", 0xff, 30.0, 10),
+            ("idle_groggy01_loop", 0xff, 30.0, 40),
+            ("idle_groggy01_pst", 0xff, 30.0, 10),
             ("run_pre", 0xff, 30.0, 4),
             ("run_loop", 0xff, 30.0, 16),
             ("run_pst", 0xff, 30.0, 8),
@@ -153,12 +168,31 @@ fn core_gameplay_anim_catalog() -> Arc<AnimCatalog> {
             ("eat_pre", 0xff, 30.0, 8),
             ("eat", 0xff, 30.0, 98),
             ("item_hat", 0xff, 30.0, 16),
+            ("item_in", 0xff, 30.0, 16),
             ("item_out", 0xff, 30.0, 16),
             ("pickup", 0xff, 30.0, 5),
             ("pickup_pst", 0xff, 30.0, 10),
             ("hit", 0xff, 30.0, 21),
+            ("hit_darkness", 0xff, 30.0, 21),
             ("dial_loop", 0xff, 30.0, 52),
             ("death", 0xff, 30.0, 55),
+            ("death2", 0xff, 30.0, 55),
+            ("death2_idle", 0xff, 30.0, 20),
+            ("corpse", 0xff, 30.0, 20),
+            ("yawn", 0xff, 30.0, 30),
+            ("spooked", 0xff, 30.0, 20),
+            ("shudder", 0xff, 30.0, 20),
+        ],
+    ))
+    .unwrap();
+    // Wilson ghost clips (SGwilsonghost)
+    cat.insert_anim_bin(&build_synthetic_anim_bin(
+        "ghost",
+        &[
+            ("appear", 0xff, 30.0, 22),
+            ("idle", 0xff, 30.0, 40),
+            ("hit", 0xff, 30.0, 14),
+            ("dissipate", 0xff, 30.0, 20),
         ],
     ))
     .unwrap();
@@ -175,32 +209,79 @@ fn core_gameplay_anim_catalog() -> Arc<AnimCatalog> {
             ("death", 0xff, 30.0, 27),
             ("taunt", 0xff, 30.0, 31),
             ("eat", 0xff, 30.0, 12),
+            ("eat_loop", 0xff, 30.0, 18),
+            ("cower", 0xff, 30.0, 14),
+            ("cower_loop", 0xff, 30.0, 20),
+            ("hide", 0xff, 30.0, 12),
+            ("hide_loop", 0xff, 30.0, 20),
+            ("unhide", 0xff, 30.0, 12),
+            ("hit_shield", 0xff, 30.0, 10),
+            ("heal", 0xff, 30.0, 20),
         ],
     ))
     .unwrap();
-    // Exact build-768999 evergreen_short clips (§4.4)
-    cat.insert_anim_bin(&build_synthetic_anim_bin(
-        "evergreen_short",
-        &[
-            ("sway1_loop_short", 0xff, 30.0, 79),
-            ("sway2_loop_short", 0xff, 30.0, 79),
-            ("chop_short", 0xff, 30.0, 14),
-            ("fallleft_short", 0xff, 30.0, 37),
-            ("fallright_short", 0xff, 30.0, 37),
-            ("stump_short", 0xff, 30.0, 5),
-        ],
-    ))
-    .unwrap();
-    cat.insert_anim_bin(&build_synthetic_anim_bin(
-        "pillar_ruins",
-        &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
-    ))
-    .unwrap();
-    cat.insert_anim_bin(&build_synthetic_anim_bin(
-        "log",
-        &[("idle", 0xff, 30.0, 4)],
-    ))
-    .unwrap();
+    // Exact build-768999 evergreen clips (§4.4)
+    for bank in ["evergreen_short", "evergreen_new", "evergreen_new_2"] {
+        cat.insert_anim_bin(&build_synthetic_anim_bin(
+            bank,
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 79),
+                ("grow_normal_to_tall", 0xff, 30.0, 20),
+                ("grow_old_to_short", 0xff, 30.0, 20),
+                ("grow_seed_to_short", 0xff, 30.0, 20),
+                ("grow_short_to_normal", 0xff, 30.0, 20),
+                ("grow_tall_to_old", 0xff, 30.0, 20),
+                ("chop_short", 0xff, 30.0, 14),
+                ("chop_normal", 0xff, 30.0, 14),
+                ("chop_tall", 0xff, 30.0, 14),
+                ("fallleft_short", 0xff, 30.0, 37),
+                ("fallright_short", 0xff, 30.0, 37),
+                ("stump_short", 0xff, 30.0, 5),
+                ("stump_normal", 0xff, 30.0, 5),
+                ("stump_tall", 0xff, 30.0, 5),
+            ],
+        ))
+        .unwrap();
+    }
+    for (bank, clips) in [
+        ("pillar_ruins", &[("idle", 3u32), ("hit", 40)][..]),
+        ("pillar_cave", &[("idle", 3), ("hit", 40)][..]),
+        ("pillar_cave_rock", &[("idle", 3), ("hit", 40)][..]),
+        ("pillar_algae", &[("idle", 3), ("hit", 40)][..]),
+        ("pillar_stalactite", &[("idle", 3), ("hit", 40)][..]),
+        ("log", &[("idle", 4)][..]),
+        ("lantern", &[("idle_off", 4), ("idle_on", 4)][..]),
+        ("axe", &[("idle", 4)][..]),
+        ("armor_wood", &[("anim", 4)][..]),
+        ("carrot", &[("idle", 4)][..]),
+        ("monstermeat", &[("idle", 4)][..]),
+        ("meat_monster", &[("idle", 4)][..]),
+        ("spider_gland", &[("idle", 4)][..]),
+        ("silk", &[("idle", 4)][..]),
+        ("pinecone", &[("idle", 4)][..]),
+        ("twigs", &[("idle", 4)][..]),
+        ("cutgrass", &[("idle", 4)][..]),
+        ("flint", &[("idle", 4), ("sparkle", 12)][..]),
+        ("rocks", &[("f1", 4), ("f2", 4), ("f3", 4), ("idle", 4)][..]),
+        ("rock", &[("f1", 4), ("f2", 4), ("f3", 4), ("idle", 4)][..]),
+        ("goldnugget", &[("idle", 4), ("sparkle", 12)][..]),
+        ("bearger_ring_fx", &[("idle", 16)][..]),
+        ("bearger_ground_fx", &[("idle", 12)][..]),
+        ("rook_rhino_blood_big_fx", &[("blood_drop", 12)][..]),
+        ("pine_needles", &[("chop", 12)][..]),
+        ("small_puff", &[("puff", 12)][..]),
+    ] {
+        let specs: Vec<(&str, u8, f32, u32)> =
+            clips.iter().map(|&(n, f)| (n, 0xff, 30.0, f)).collect();
+        cat.insert_anim_bin(&build_synthetic_anim_bin(bank, &specs))
+            .unwrap();
+    }
     Arc::new(cat)
 }
 
@@ -230,6 +311,11 @@ fn load_anim_catalog() -> Arc<AnimCatalog> {
                 }
             }
         }
+    }
+    if require_live_tests() {
+        panic!(
+            "DST_REQUIRE_LIVE_TESTS=1 but no real DST data/anim directory was found (set DST_DATA_DIR); refusing fixture fallback"
+        );
     }
     core_gameplay_anim_catalog()
 }
@@ -540,6 +626,11 @@ fn g1_overworld_wilson_survival_parity() {
         );
         assert_eq!(rep.ticks_compared, 267);
         assert!(
+            !rep.coverage_mismatch,
+            "G1 diff_replays reported incomplete timeline coverage: {}",
+            rep.reason
+        );
+        assert!(
             rep.hp_mismatch_count <= 2,
             "G1 player HP must match live build-768999 (at most 2 ticks around carrot quickeat alignment), got {}",
             rep.hp_mismatch_count
@@ -788,6 +879,11 @@ fn g2_overworld_spider_combat_parity() {
         );
         assert_eq!(rep.ticks_compared, 228);
         assert!(
+            !rep.coverage_mismatch,
+            "G2 diff_replays reported incomplete timeline coverage: {}",
+            rep.reason
+        );
+        assert!(
             rep.max_player_pos_err < 1.0,
             "G2 max_player_pos_err={:.3}u exceeded 1.0u threshold",
             rep.max_player_pos_err
@@ -1024,6 +1120,7 @@ fn g3_overworld_live_save_and_npz_boot() {
             nsum.height
         );
     } else {
+        skip_or_fail_live("G3 surface .npz", "map_dataset/surface/map_00000.npz");
         eprintln!(
             "G3 RESULT: master save full_ents={} roi64_ents={} revealed_tiles={}->{} (sibling .npz skipped)",
             sum_full.hydrated_entity_count,
@@ -1395,6 +1492,11 @@ fn run_g4_ancient_guardian_parity(backend: PhysicsBackendKind, tag: &str) {
         );
         assert_eq!(rep.ticks_compared, 235);
         assert!(
+            !rep.coverage_mismatch,
+            "G4({tag}) diff_replays reported incomplete timeline coverage: {}",
+            rep.reason
+        );
+        assert!(
             rep.max_player_pos_err < 0.25,
             "G4({tag}) max_player_pos_err={:.3}u exceeded 0.25u threshold",
             rep.max_player_pos_err
@@ -1491,6 +1593,8 @@ fn g5_caves_live_save_npz_and_arena_boot() {
             "G5 Caves Save PASS: {}x{} ents={} has_nightmare={has_nightmare}",
             sum.width, sum.height, sum.hydrated_entity_count
         );
+    } else {
+        skip_or_fail_live("G5 Caves save", "saves/caves/0000000004");
     }
 
     // 2. Sibling Caves `.npz`
@@ -1512,6 +1616,8 @@ fn g5_caves_live_save_npz_and_arena_boot() {
             .unwrap();
         sim.step_ticks(15).unwrap();
         eprintln!("G5 Caves .npz PASS: {}x{}", sum.width, sum.height);
+    } else {
+        skip_or_fail_live("G5 Caves .npz", "map_dataset/caves/map_00000.npz");
     }
 
     // 3. Sibling `DSTCA001` Combat Arena (`val.bin`)
@@ -1540,6 +1646,8 @@ fn g5_caves_live_save_npz_and_arena_boot() {
         assert!(center_passable, "DSTCA001 arena center (0,0) must be passable");
         sim.step_ticks(30).unwrap();
         eprintln!("G5 DSTCA001 val.bin PASS: subtile_override=true center_passable=true");
+    } else {
+        skip_or_fail_live("G5 DSTCA001 val.bin", "combat_arenas/val.bin");
     }
 }
 
@@ -1595,7 +1703,7 @@ fn regression_f015_and_f016_hydration_and_saved_world_clock_restoration() {
         moisture: 125.0,
         wetness: 12.5,
         precip_type: "snow".to_owned(),
-        temperature: -8.5,
+        temperature: Some(-8.5),
         ..WorldClockSnapshot::default()
     });
 
@@ -1789,6 +1897,14 @@ fn regression_f039_replay_captures_world_env_and_tile_deltas() {
         "#,
     )
     .unwrap();
+    // F-039: calling manual `capture_replay_frame()` BEFORE `step_tick()` must NOT steal the
+    // tile delta from the active ReplayWriter!
+    let manual_frame = sim.capture_replay_frame().unwrap();
+    assert_eq!(manual_frame.tile_deltas.len(), 1);
+    assert_eq!(manual_frame.tile_deltas[0].tx, 10);
+    assert_eq!(manual_frame.tile_deltas[0].ty, 12);
+    assert_eq!(manual_frame.tile_deltas[0].new_tile, world_tiles::ROCKY);
+
     sim.step_tick().unwrap();
     // Second tick without tile change must emit 0 tile deltas
     sim.step_tick().unwrap();
@@ -1810,4 +1926,201 @@ fn regression_f039_replay_captures_world_env_and_tile_deltas() {
 
     let f2 = reader.frame_by_index(1).unwrap();
     assert!(f2.tile_deltas.is_empty(), "unchanged map tick must emit 0 tile deltas");
+}
+
+#[test]
+fn regression_f016_custom_segments_and_inconsistent_phase_timing() {
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-016 segments", "scripts.zip");
+        return;
+    };
+    let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
+    let anims = core_gameplay_anim_catalog();
+
+    // Custom winter segment layout: 5 day + 2 dusk + 9 night = 16 segs.
+    // Dusk starts at 5/16 = 0.3125, span 2/16 = 0.125; halfway through dusk (rem=30 of total=60) -> 0.375!
+    let mut loaded = LoadedWorld::from_parts(
+        ShardKind::Surface,
+        WorldMap::new(16, 16, world_tiles::GRASS),
+        RoadManager::new(),
+        TopologyGraph::default(),
+        GroundCreep::new(16, 16),
+        Vec3::ZERO,
+        Vec::new(),
+    );
+    loaded.clock = Some(WorldClockSnapshot {
+        cycles: 25,
+        phase: "dusk".to_owned(),
+        total_time_in_phase: 60.0,
+        remaining_time_in_phase: 30.0,
+        segs_day: 5,
+        segs_dusk: 2,
+        segs_night: 9,
+        season: "winter".to_owned(),
+        // Valid exact freezing temperature 0.0° must NOT be overwritten by seasonal default!
+        temperature: Some(0.0),
+        ..WorldClockSnapshot::default()
+    });
+    let sim = Simulation::from_loaded_world(
+        SimConfig::default(),
+        loaded,
+        Arc::clone(&scripts),
+        Arc::clone(&anims),
+    )
+    .expect("boot custom segment snapshot");
+    let (time_val, temp_val): (f64, f64) = sim
+        .host()
+        .lua()
+        .load("return TheWorld.state.time, TheWorld.state.temperature")
+        .call(())
+        .unwrap();
+    assert!(
+        (time_val - 0.375).abs() < 1e-4,
+        "custom segment dusk midpoint must be 5/16 + 0.5*(2/16) = 0.375, got {time_val}"
+    );
+    assert!(
+        temp_val.abs() < 1e-5,
+        "valid 0.0° freezing saved temperature must be preserved, got {temp_val}"
+    );
+
+    // Inconsistent phase timing (remaining > total) must fail fast!
+    let mut bad = LoadedWorld::from_parts(
+        ShardKind::Surface,
+        WorldMap::new(16, 16, world_tiles::GRASS),
+        RoadManager::new(),
+        TopologyGraph::default(),
+        GroundCreep::new(16, 16),
+        Vec3::ZERO,
+        Vec::new(),
+    );
+    bad.clock = Some(WorldClockSnapshot {
+        phase: "day".to_owned(),
+        total_time_in_phase: 60.0,
+        remaining_time_in_phase: 90.0,
+        ..WorldClockSnapshot::default()
+    });
+    let err = Simulation::from_loaded_world(SimConfig::default(), bad, scripts, anims)
+        .err()
+        .expect("remaining > total phase timing must be rejected");
+    assert!(matches!(err, SimError::InvalidConfig(_)));
+}
+
+#[test]
+fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("#79 player death", "scripts.zip");
+        return;
+    };
+    let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
+    let anims = core_gameplay_anim_catalog();
+
+    // Part A: Unlit Wilson killed by Charlie (`grue`) in pitch-black Caves + 30 ticks post-death!
+    {
+        let cfg = SimConfig {
+            world: WorldInput::EmptyFlat {
+                shard: ShardKind::Caves,
+                width: 32,
+                height: 32,
+                default_tile: world_tiles::MUD,
+            },
+            seed: 7901,
+            ambient_rgb: Some([0.0, 0.0, 0.0]),
+            ..SimConfig::default()
+        };
+        let mut sim = Simulation::new(cfg, Arc::clone(&scripts), Arc::clone(&anims))
+            .expect("boot Charlie death sim");
+        let wg: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                global("D_WILSON", "D_DIED")
+                local w = SpawnPrefab("wilson")
+                w.userid = "KU_TEST_WILSON"
+                w.Transform:SetPosition(0, 0, 0)
+                w.components.health:SetCurrentHealth(10)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+                D_DIED = false
+                w:ListenForEvent("death", function() D_DIED = true end)
+                D_WILSON = w
+                return w.GUID
+                "#,
+            )
+            .call(())
+            .unwrap();
+        sim.set_player_guid(Some(Guid(wg)));
+        sim.wake_entity(Guid(wg)).unwrap();
+
+        let mut died_tick = None;
+        for t in 1..=600 {
+            sim.step_tick().expect("Charlie death tick must not crash Lua");
+            let dead: bool = sim
+                .host()
+                .lua()
+                .load("return D_DIED or D_WILSON:HasTag('playerghost') or D_WILSON.components.health:IsDead()")
+                .call(())
+                .unwrap();
+            if dead {
+                died_tick = Some(t);
+                break;
+            }
+        }
+        assert!(
+            died_tick.is_some(),
+            "unlit 10-HP Wilson in pitch-black Caves must die to Charlie within 600 ticks"
+        );
+        // Step 60 more ticks post-death (covering death anim -> makeplayerghost -> ghost idle!)
+        sim.step_ticks(60)
+            .expect("post-death ghost lifecycle must run 60 ticks with zero Lua errors");
+    }
+
+    // Part B: Lethal combat hit death (`DoDelta` with afflicter) + 60 ticks post-death!
+    {
+        let cfg = SimConfig {
+            world: WorldInput::EmptyFlat {
+                shard: ShardKind::Surface,
+                width: 32,
+                height: 32,
+                default_tile: world_tiles::GRASS,
+            },
+            seed: 7902,
+            ..SimConfig::default()
+        };
+        let mut sim = Simulation::new(cfg, scripts, anims).expect("boot combat death sim");
+        let wg: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                global("C_WILSON", "C_SPIDER")
+                local w = SpawnPrefab("wilson")
+                w.userid = "KU_TEST_WILSON"
+                w.Transform:SetPosition(0, 0, 0)
+                w.components.health:SetCurrentHealth(15)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+                local s = SpawnPrefab("spider")
+                s.Transform:SetPosition(2, 0, 0)
+                C_WILSON, C_SPIDER = w, s
+                return w.GUID
+                "#,
+            )
+            .call(())
+            .unwrap();
+        sim.set_player_guid(Some(Guid(wg)));
+        sim.wake_entity(Guid(wg)).unwrap();
+        sim.step_ticks(5).unwrap();
+        sim.exec_lua(r#"C_WILSON.components.combat:GetAttacked(C_SPIDER, 100)"#)
+            .expect("lethal combat hit must not crash OnPlayerDeath/ShowPopUp");
+        sim.step_ticks(60)
+            .expect("post-combat-death ghost lifecycle must run 60 ticks cleanly");
+        let is_dead_or_ghost: bool = sim
+            .host()
+            .lua()
+            .load("return C_WILSON:HasTag('playerghost') or C_WILSON.components.health:IsDead()")
+            .call(())
+            .unwrap();
+        assert!(is_dead_or_ghost);
+    }
 }

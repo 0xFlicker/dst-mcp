@@ -809,7 +809,7 @@ fn test_arena_json_hydration() {
     }"#;
 
     let spec = ArenaJsonSpec::from_json_str(json).unwrap();
-    let world = spec.hydrate();
+    let world = spec.hydrate().unwrap();
     assert_eq!(world.shard, ShardKind::Caves);
     assert_eq!(world.map.get_tile(7, 7), world_tiles::TILES);
     assert_eq!(world.spawn_pos, Vec3::new(-4.0, 0.0, 0.0));
@@ -1138,7 +1138,28 @@ fn test_f016_f031_save_clock_validation_and_dimension_guards() {
     assert_eq!(clk.season, "winter");
     assert_eq!(clk.precip_type, "snow");
     assert!((clk.moisture - 42.5).abs() < 1e-4);
+    assert_eq!(clk.temperature, Some(-8.5));
     assert_eq!(loaded.lights.get_ambient_colour(), [0.0, 0.0, 0.0]);
+
+    // Valid 0.0° freezing winter temperature must be preserved as Some(0.0), distinct from None.
+    let zero_temp_save = night_save.replace("temperature=-8.5", "temperature=0.0");
+    let zero_parsed = parse_dst_save_bytes(
+        zero_temp_save.as_bytes(),
+        None,
+        Some(ShardKind::Surface),
+        PopulationMode::FullWorld,
+    )
+    .unwrap();
+    assert_eq!(zero_parsed.clock.temperature, Some(0.0));
+    let no_temp_save = night_save.replace("temperature=-8.5, ", "");
+    let no_temp_parsed = parse_dst_save_bytes(
+        no_temp_save.as_bytes(),
+        None,
+        Some(ShardKind::Surface),
+        PopulationMode::FullWorld,
+    )
+    .unwrap();
+    assert_eq!(no_temp_parsed.clock.temperature, None);
 
     // Unsupported phase rejected explicitly.
     let bad_phase = night_save.replace(r#"phase="night""#, r#"phase="eclipse_invalid""#);
@@ -1206,17 +1227,73 @@ fn test_f033_npz_rejects_truncated_biomes_and_pois() {
 
 #[test]
 fn test_f034_f038_road_corridor_budget_and_authoritative_subtile_mask() {
-    // F-034: huge/non-finite road coordinates rejected/clamped and long diagonal completes quickly.
+    // F-034: huge/non-finite road coordinates rejected by try_load_polylines and budget overflow
+    // returns Err atomically without truncating an existing valid spatial grid.
     let mut roads = RoadManager::new();
-    roads.begin_road();
-    roads.add_control_point(f32::NAN, 0.0);
-    roads.add_control_point(1e9, 1e9);
-    roads.add_control_point(-2000.0, -2000.0);
-    roads.add_control_point(2000.0, 2000.0);
-    roads.generate_vb(4, 2.0, 3.0, 0.5, 1.0, 0.5, true);
-    roads.generate_quad_tree();
+    roads
+        .try_load_polylines(&[RoadPolyline {
+            weight: 3,
+            control_points: vec![(-2000.0, -2000.0), (2000.0, 2000.0)],
+        }])
+        .unwrap();
     assert!(roads.is_on_spline_road(0.0, 0.0));
     assert!(!roads.is_on_spline_road(0.0, 50.0));
+
+    // Non-finite and out-of-range coordinates must return Err and leave existing road intact!
+    assert!(roads
+        .try_load_polylines(&[RoadPolyline {
+            weight: 3,
+            control_points: vec![(f32::NAN, 0.0), (10.0, 0.0)],
+        }])
+        .is_err());
+    assert!(roads
+        .try_load_polylines(&[RoadPolyline {
+            weight: 3,
+            control_points: vec![(1e9, 1e9), (0.0, 0.0)],
+        }])
+        .is_err());
+    // Oversized grid-insertion budget must fail loudly instead of silently truncating later roads.
+    let mut huge_roads = Vec::new();
+    for i in 0..300 {
+        let z = (i as f32) * 8.0 - 1200.0;
+        huge_roads.push(RoadPolyline {
+            weight: 3,
+            control_points: vec![(-3000.0, z), (3000.0, z)],
+        });
+    }
+    assert!(
+        roads.try_load_polylines(&huge_roads).is_err(),
+        "F-034: road grid budget exhaustion must return Err instead of silently truncating"
+    );
+    assert!(
+        roads.is_on_spline_road(0.0, 0.0),
+        "F-034: failed try_load_polylines must leave previous valid index intact"
+    );
+
+    // F-057 & F-058: WorldMap::try_set_size & ArenaJsonSpec reject oversized dimensions cleanly.
+    let mut m_resize = WorldMap::try_new(16, 16, world_tiles::GRASS).unwrap();
+    assert!(m_resize.try_set_size(0, 16).is_err());
+    assert!(m_resize.try_set_size(2048, 1).is_err());
+    assert!(m_resize.try_set_size(1025, 1025).is_err());
+    assert_eq!(m_resize.get_size(), (16, 16), "F-057: rejected try_set_size must leave map unchanged");
+    m_resize.try_set_size(24, 20).unwrap();
+    assert_eq!(m_resize.get_size(), (24, 20));
+
+    let bad_arena_json = r#"{ "schema": "dst_arena_v1", "width": 1025, "height": 1025 }"#;
+    assert!(
+        ArenaJsonSpec::from_json_str(bad_arena_json).is_err(),
+        "F-058: 1025x1025 arena JSON must return Err, never panic"
+    );
+    let mut manual_bad = ArenaJsonSpec::from_json_str(
+        r#"{ "schema": "dst_arena_v1", "width": 16, "height": 16 }"#,
+    )
+    .unwrap();
+    manual_bad.width = 2000;
+    manual_bad.height = 1;
+    assert!(
+        manual_bad.hydrate().is_err(),
+        "F-058: ArenaJsonSpec::hydrate must return Err on per-axis overflow"
+    );
 
     // F-038: subtile road mask is authoritative within its coverage — unmarked subtile cell inside
     // a coarse WORLD_TILES::ROAD tile must return false!
