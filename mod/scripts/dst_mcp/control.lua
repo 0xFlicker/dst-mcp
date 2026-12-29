@@ -418,6 +418,18 @@ local function eval_midfight_flee(frame)
         or (hp ~= nil and hp <= 45 and (targeting_non_bat >= 2 or (targeting_non_bat >= 1 and total_targeting >= 3)))
         or (hp ~= nil and hp <= 30 and total_targeting >= 2)
     if not should_flee then return false end
+    local w = frame.world
+    local dark_shard = (G.type(w) == "table") and (w.shard == "caves" or (w.phase == "night" and not w.full_moon))
+    if dark_shard and G.type(p.inv) == "table" then
+        local inv = p.inv
+        local has_portable_light = (p.hands == "lantern" or p.hands == "torch"
+            or p.head == "molehat" or p.body == "yellowamulet"
+            or (p.glow_rem or 0) > 5.0
+            or (inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0))
+            or (inv.torch_cnt or 0) > 0
+            or inv.can_craft_torch == true)
+        if not has_portable_light then return false end
+    end
     return true, tx_sum, tz_sum, t_n
 end
 

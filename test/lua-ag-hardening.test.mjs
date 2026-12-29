@@ -1199,6 +1199,23 @@ local slurper_frame = {
 }
 assert(ctrl_mod.eval_midfight_flee(slurper_frame) == true, "2 targeting slurpers must escalate immediately to evade_and_escape")
 
+-- 4. Never sprint into pitch-black Charlie death on a dark shard when carrying zero portable light and unable to craft a torch!
+local dark_nolight_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        x = 476, z = -50, hp = 35, head_absorb = 0.8, head_dur_pct = 0.6, hands = "hambat", glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 0, can_craft_torch = false },
+    },
+    mobs = {
+        { prefab = "crawlinghorror", x = 474, z = -50, targeting = true },
+        { prefab = "crawlinghorror", x = 479, z = -50, targeting = true },
+    },
+    hazards = {},
+}
+assert(ctrl_mod.eval_midfight_flee(dark_nolight_frame) == false, "Must NOT flee into Charlie darkness with 0 portable lights in Caves")
+dark_nolight_frame.p.inv.torch_cnt = 1
+assert(ctrl_mod.eval_midfight_flee(dark_nolight_frame) == true, "May flee in Caves once a portable torch is carried")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

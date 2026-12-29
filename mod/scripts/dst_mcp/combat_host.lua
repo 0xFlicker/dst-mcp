@@ -2995,7 +2995,7 @@ function M.bind(ctx)
                     local glow_ok = (frame.p and frame.p.glow_rem or 0) > 5.0
                     if hp_f ~= "lantern" and hp_f ~= "torch" and not glow_ok then
                         local light_it = rl_find_inv_item(player, "lantern", false, true)
-                            or (((frame.p and frame.p.lval or 1) < 0.55) and rl_find_inv_item(player, "torch", false, true) or nil)
+                            or rl_find_inv_item(player, "torch", false, true)
                         if light_it then
                             combat_rl.restore_hands = nil
                             pcall(G.SendRPCToServer, G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, light_it)
@@ -3409,6 +3409,22 @@ function M.bind(ctx)
             or (targeting_rook and targeting_non_bat >= 2)
             or (targeting_non_bat >= 4)
             or (hp_cur ~= nil and hp_cur <= 45 and targeting_non_bat >= 2)
+        if should_flee then
+            local dark_ambush = (crl_current_shard() == "caves")
+                or (G.TheWorld and G.TheWorld.state and G.TheWorld.state.isnight and not G.TheWorld.state.isfullmoon)
+            if dark_ambush then
+                local hands_eq = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HANDS) or nil
+                local has_light = (hands_eq and (hands_eq.prefab == "lantern" or hands_eq.prefab == "torch") and combat_item_pct(hands_eq) > 0)
+                    or (head_eq and head_eq.prefab == "molehat" and combat_item_pct(head_eq) > 0)
+                    or (body_eq and body_eq.prefab == "yellowamulet" and combat_item_pct(body_eq) > 0)
+                    or (rl_find_inv_item(player, "lantern", false, true) ~= nil)
+                    or (rl_find_inv_item(player, "torch", false, true) ~= nil)
+                    or (rl_find_inv_item(player, "molehat", false, true) ~= nil)
+                    or (rl_find_inv_item(player, "yellowamulet", false, true) ~= nil)
+                    or (player.replica and player.replica.builder and player.replica.builder.CanBuild and player.replica.builder:CanBuild("torch") == true)
+                if not has_light then should_flee = false end
+            end
+        end
         local flee_dx, flee_dz, has_flee = 0, 0, false
         if should_flee and threat_n > 0 then
             flee_dx, flee_dz, has_flee = crl_pick_flee_bearing(px, pz, threat_sum_x, threat_sum_z, threat_n, nil)
