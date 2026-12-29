@@ -55,19 +55,37 @@ fn dist_xz_f64(ax: f32, az: f32, bx: f32, bz: f32) -> f64 {
     dist_sq_xz_f64(ax, az, bx, bz).sqrt()
 }
 
-/// Order-independent nearest-target tie-breaker matching sibling `ag_host.lua:219-223,599-610`
-/// (`F-100`): finds `min_d2` across eligible candidates, then selects the lowest GUID among all
-/// candidates whose squared distance is within `1e-6` of `min_d2`.
+/// Nearest-target selector matching sibling `ag_host.lua:219-223,599-610` (`F-100`):
+/// sorts eligible candidates in `TheSim:FindEntities` nearest-first order `(d2, guid)` and runs
+/// `is_closer_ent`'s sequential winner-update scan, updating both the winning entity and
+/// `best_d2` whenever a replacement wins (`|d2 - best_d2| > 1e-6 ? d2 < best_d2 : guid < best_guid`).
 fn select_nearest_with_d2_tiebreak<'a, T>(
     candidates: &[(&'a T, f64)],
     guid_of: impl Fn(&T) -> u32,
 ) -> Option<&'a T> {
-    let min_d2 = candidates.iter().map(|&(_, d2)| d2).min_by(f64::total_cmp)?;
-    candidates
+    let mut ordered: Vec<(&'a T, f64, u32)> = candidates
         .iter()
-        .filter(|&&(_, d2)| (d2 - min_d2) <= 1e-6_f64)
-        .min_by_key(|&&(ent, _)| guid_of(ent))
-        .map(|&(ent, _)| ent)
+        .map(|&(ent, d2)| (ent, d2, guid_of(ent)))
+        .collect();
+    ordered.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+
+    let mut best: Option<(&'a T, f64, u32)> = None;
+    for (ent, d2, guid) in ordered {
+        let is_closer = match best {
+            None => true,
+            Some((_, best_d2, best_guid)) => {
+                if (d2 - best_d2).abs() > 1e-6_f64 {
+                    d2 < best_d2
+                } else {
+                    guid < best_guid
+                }
+            }
+        };
+        if is_closer {
+            best = Some((ent, d2, guid));
+        }
+    }
+    best.map(|(ent, _, _)| ent)
 }
 
 /// One client-visible item entry in Wilson's own replicated inventory.

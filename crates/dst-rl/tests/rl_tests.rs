@@ -4852,4 +4852,151 @@ fn test_f100_and_f101_r10_ag_rpc_d2_near_tie_and_stable_distance_obs_slot_parity
             skip_or_fail_live("F-101 R10 stable obs sort check: sibling ag_lua_runtime.lua absent");
         }
     }
+
+    // Part 3 (F-100 R11): Three-candidate chained near-tie matching `ag_host.lua:219-223,599-610`
+    // sequential winner-update scan (`x = 1, 1+3*2^-23, 1+6*2^-23` with GUIDs `3, 2, 1`):
+    // each consecutive squared-distance step is `~7.15e-7 <= 1e-6`, while the cumulative diff is
+    // `~1.43e-6 > 1e-6`. Sequential replacement picks `3 -> 2 -> 1` (selecting `Guid(1)`) across
+    // ALL three AG attack verbs (2, 3, 16) AND ground pickup selectors, in both input orders!
+    let step3 = 3.0_f32 * 2.0_f32.powi(-23);
+    let x_a: f32 = 1.0_f32;
+    let x_b: f32 = 1.0_f32 + step3;
+    let x_c: f32 = 1.0_f32 + 2.0_f32 * step3;
+    let d2_a = f64::from(x_a).powi(2);
+    let d2_b = f64::from(x_b).powi(2);
+    let d2_c = f64::from(x_c).powi(2);
+    assert!((d2_b - d2_a) <= 1e-6_f64 && (d2_c - d2_b) <= 1e-6_f64 && (d2_c - d2_a) > 1e-6_f64);
+
+    for (prefab, verb, in_mobs) in [
+        ("spider_dropper", 16u8, true),
+        ("terrorbeak", 2u8, false),
+        ("crawlinghorror", 3u8, false),
+    ] {
+        for reversed in [false, true] {
+            let mut view = ZeroCheatView::default();
+            let ents = if reversed {
+                vec![
+                    make_ent(prefab, 1, x_c),
+                    make_ent(prefab, 2, x_b),
+                    make_ent(prefab, 3, x_a),
+                ]
+            } else {
+                vec![
+                    make_ent(prefab, 3, x_a),
+                    make_ent(prefab, 2, x_b),
+                    make_ent(prefab, 1, x_c),
+                ]
+            };
+            if in_mobs {
+                view.mobs = ents;
+            } else {
+                view.shadows = ents;
+            }
+            let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+            assert!(
+                matches!(
+                    &rpcs[0],
+                    ClientRpc::LeftClick { action, target: Some(Guid(1)), .. } if action == "ATTACK"
+                ),
+                "F-100 R11 ({prefab}, reversed={reversed}): chained near-tie must pick Guid(1), got {rpcs:?}"
+            );
+        }
+    }
+
+    let make_haz = |prefab: &str, guid: u32, x: f32| ClientHazardSnap {
+        guid: Guid(guid),
+        prefab: prefab.to_owned(),
+        x,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0,
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: true,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    };
+    for (prefab, ag_verb, combat_v) in [
+        ("lantern", 8u8, combat_verb::PICKUP_LANTERN),
+        ("torch", 15u8, combat_verb::PICKUP_TORCH),
+    ] {
+        for reversed in [false, true] {
+            let view = ZeroCheatView {
+                hazards: if reversed {
+                    vec![
+                        make_haz(prefab, 1, x_c),
+                        make_haz(prefab, 2, x_b),
+                        make_haz(prefab, 3, x_a),
+                    ]
+                } else {
+                    vec![
+                        make_haz(prefab, 3, x_a),
+                        make_haz(prefab, 2, x_b),
+                        make_haz(prefab, 1, x_c),
+                    ]
+                },
+                ..ZeroCheatView::default()
+            };
+            let ag_rpcs = try_translate_ag_action(0, ag_verb, &view).unwrap();
+            assert!(
+                matches!(
+                    &ag_rpcs[1],
+                    ClientRpc::LeftClick { action, target: Some(Guid(1)), .. } if action == "PICKUP"
+                ),
+                "F-100 R11 AG pickup ({prefab}, reversed={reversed}): chained near-tie must pick Guid(1), got {ag_rpcs:?}"
+            );
+            let c_rpcs = try_translate_combat_action(0, combat_v, None, None, &view).unwrap();
+            assert!(
+                matches!(
+                    &c_rpcs[1],
+                    ClientRpc::LeftClick { action, target: Some(Guid(1)), .. } if action == "PICKUP"
+                ),
+                "F-100 R11 Combat pickup ({prefab}, reversed={reversed}): chained near-tie must pick Guid(1), got {c_rpcs:?}"
+            );
+        }
+    }
+
+    // Part 4 (F-100 R11): Pair strictly outside `1e-6` squared-distance tolerance
+    // (`x = 1.0` with `Guid(2)` vs `x = 1.0 + 5*2^-23` with `Guid(1)`, `d2_diff ≈ 1.192e-6 > 1e-6`):
+    // strictly closer `Guid(2)` MUST win in both input orders for BOTH attack and pickup!
+    let x_far: f32 = 1.0_f32 + 5.0_f32 * 2.0_f32.powi(-23);
+    assert!(f64::from(x_far).powi(2) - 1.0_f64 > 1e-6_f64);
+    for (prefab, verb, in_mobs) in [
+        ("spider_dropper", 16u8, true),
+        ("terrorbeak", 2u8, false),
+        ("crawlinghorror", 3u8, false),
+    ] {
+        for reversed in [false, true] {
+            let mut view = ZeroCheatView::default();
+            let ents = if reversed {
+                vec![make_ent(prefab, 1, x_far), make_ent(prefab, 2, 1.0)]
+            } else {
+                vec![make_ent(prefab, 2, 1.0), make_ent(prefab, 1, x_far)]
+            };
+            if in_mobs {
+                view.mobs = ents;
+            } else {
+                view.shadows = ents;
+            }
+            let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+            assert!(
+                matches!(
+                    &rpcs[0],
+                    ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "ATTACK"
+                ),
+                "F-100 R11 ({prefab}, reversed={reversed}): outside 1e-6 tolerance must pick closer Guid(2), got {rpcs:?}"
+            );
+        }
+    }
+    let haz_view = ZeroCheatView {
+        hazards: vec![make_haz("lantern", 1, x_far), make_haz("lantern", 2, 1.0)],
+        ..ZeroCheatView::default()
+    };
+    let haz_rpcs = try_translate_ag_action(0, 8, &haz_view).unwrap();
+    assert!(matches!(
+        &haz_rpcs[1],
+        ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "PICKUP"
+    ));
 }
