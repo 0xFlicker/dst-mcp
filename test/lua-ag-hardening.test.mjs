@@ -1207,14 +1207,31 @@ local dark_nolight_frame = {
         inv = { has_lantern = false, torch_cnt = 0, can_craft_torch = false },
     },
     mobs = {
-        { prefab = "crawlinghorror", x = 474, z = -50, targeting = true },
-        { prefab = "crawlinghorror", x = 479, z = -50, targeting = true },
+        { prefab = "spider_dropper", x = 474, z = -50, targeting = true },
+        { prefab = "spider_dropper", x = 479, z = -50, targeting = true },
     },
     hazards = {},
 }
 assert(ctrl_mod.eval_midfight_flee(dark_nolight_frame) == false, "Must NOT flee into Charlie darkness with 0 portable lights in Caves")
 dark_nolight_frame.p.inv.torch_cnt = 1
-assert(ctrl_mod.eval_midfight_flee(dark_nolight_frame) == true, "May flee in Caves once a portable torch is carried")
+assert(ctrl_mod.eval_midfight_flee(dark_nolight_frame) == true, "May flee escapable threats in Caves once a portable torch is carried")
+
+-- 5. Never enter infinite flee loop against 1-3 sanity shadows (crawlinghorror/terrorbeak) while armored!
+local shadow_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        x = 387, z = -244, hp = 39, head_absorb = 0.8, head_dur_pct = 0.7, hands = "hambat", glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 1, can_craft_torch = true },
+    },
+    mobs = {
+        { prefab = "crawlinghorror", x = 385, z = -244, targeting = true },
+        { prefab = "crawlinghorror", x = 389, z = -244, targeting = true },
+    },
+    hazards = {},
+}
+assert(ctrl_mod.eval_midfight_flee(shadow_frame) == false, "Armored Wilson must fight pure sanity shadows instead of entering an infinite flee loop")
+shadow_frame.p.head_absorb = 0
+assert(ctrl_mod.eval_midfight_flee(shadow_frame) == true, "Unarmored Wilson may still flee multiple sanity shadows when carrying light")
 
 TEST_RESULT = '{"ok":true}'
 `);

@@ -2261,10 +2261,11 @@ function M.bind(ctx)
         elseif combat_rl.allow_heal and not busy and not active_item and not player:HasTag("attack")
             and t >= (combat_rl.verb_cd[14] or 0)
             and not (verb == 3 or verb == 5 or verb == 13 or verb == 14 or verb == 15 or verb == 16 or verb == 17) then
-            -- Emergency survival floor: never die holding unused quick-heals (e.g. blue_cap/butterflywings/trailmix) at <= 35 HP.
+            -- Emergency survival floor: eat carried quick-heals (blue_cap/butterflywings/trailmix)
+            -- at <= 55 HP before low-HP flee thresholds spiral or kill Wilson mid-fight.
             local hp_rep = player.replica and player.replica.health
             local hp_now = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
-            if hp_now ~= nil and hp_now > 0 and hp_now <= 35 and combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20) ~= nil then
+            if hp_now ~= nil and hp_now > 0 and hp_now <= 55 and combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20) ~= nil then
                 verb = 14
             end
         end
@@ -3360,6 +3361,7 @@ function M.bind(ctx)
         local near_tentacle = false
         local danger_hostile = false
         local targeting_non_bat = 0
+        local targeting_non_shadow = 0
         local targeting_nightmare_monkeys = 0
         local targeting_slurpers = 0
         local targeting_rook = false
@@ -3382,7 +3384,12 @@ function M.bind(ctx)
                         if not ambush_target then ambush_target = ent end
                         threat_sum_x, threat_sum_z, threat_n = threat_sum_x + ex, threat_sum_z + ez, threat_n + 1
                         if unarmored_flee_prefabs[ent.prefab] then danger_hostile = true end
-                        if ent.prefab ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                        if ent.prefab ~= "bat" then
+                            targeting_non_bat = targeting_non_bat + 1
+                            if ent.prefab ~= "crawlinghorror" and ent.prefab ~= "terrorbeak" then
+                                targeting_non_shadow = targeting_non_shadow + 1
+                            end
+                        end
                         if ent.prefab == "slurper" then targeting_slurpers = targeting_slurpers + 1 end
                         if ent.prefab == "monkey" and ent:HasTag("nightmare") then
                             targeting_nightmare_monkeys = targeting_nightmare_monkeys + 1
@@ -3409,6 +3416,9 @@ function M.bind(ctx)
             or (targeting_rook and targeting_non_bat >= 2)
             or (targeting_non_bat >= 4)
             or (hp_cur ~= nil and hp_cur <= 45 and targeting_non_bat >= 2)
+        if should_flee and (not near_tentacle) and has_armor and targeting_non_shadow == 0 and targeting_non_bat <= 3 then
+            should_flee = false
+        end
         if should_flee then
             local dark_ambush = (crl_current_shard() == "caves")
                 or (G.TheWorld and G.TheWorld.state and G.TheWorld.state.isnight and not G.TheWorld.state.isfullmoon)

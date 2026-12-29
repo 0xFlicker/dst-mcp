@@ -6283,4 +6283,21 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   const travelPlan = planSurvival(travelState, travelGoal, createSurvivalMemory(travelState, travelGoal));
   assert.equal(travelPlan.command?.verb, 'move_to');
   assert.equal(travelPlan.command?.args?.x, 20, 'Caves travel must not hijack into blind food exploration when no local food is visible');
+
+  // Caves recover must eat carried blue_cap and forage cave heals instead of waiting for surface daylight butterflies.
+  const recState = caveScoutState();
+  recState.player.health = { current: 39, max: 150, percent: 39 / 150 };
+  recState.player.sanity = { current: 0, max: 200, percent: 0 };
+  recState.player.moving = true;
+  const recCap = addItem(recState, 'blue_cap', { count: 4, can_eat: true, hunger_value: 12.5, health_value: 20, sanity_value: -15 });
+  const recGoal = { type: 'recover', target_health: 100 };
+  const recEatPlan = planSurvival(recState, recGoal, createSurvivalMemory(recState, recGoal));
+  assert.deepEqual(recEatPlan.command, { verb: 'eat', args: { item_id: recCap.item_id } }, 'Caves recover must immediately eat carried blue_cap');
+  recState.inventory.items = recState.inventory.items.filter(i => i.prefab !== 'blue_cap');
+  recState.inventory.counts.blue_cap = 0;
+  recState.targets = [
+    { target_id: 'bm_rec', prefab: 'blue_mushroom', product: 'blue_cap', action: 'PICK', x: 10, z: 0, distance: 10, approach: { reachable: true } },
+  ];
+  const recForagePlan = planSurvival(recState, recGoal, createSurvivalMemory(recState, recGoal));
+  assert.deepEqual(recForagePlan.command, { verb: 'harvest', args: { target_id: 'bm_rec' } }, 'Caves recover must forage cave healing food instead of waiting for daylight butterflies');
 });

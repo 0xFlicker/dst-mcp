@@ -2935,6 +2935,20 @@ function planSurvivalStep(observation, goal, memory = {}) {
       || !Number.isFinite(observation.player.health?.current)) return blocked('Recovery requires a current health value and a target between 1 and 150.');
     if (observation.player.health.current >= targetHealth) return { status: 'succeeded', reason: `Observed health ${observation.player.health.current} reached the recovery target ${targetHealth}.` };
     if (passiveFood) return { ...command('eat', { item_id: String(passiveFood.item_id) }, `Eat ${passiveFood.prefab} during health recovery; verify the resulting vitals.`), safety: 'food' };
+    if (observation.world?.shard === 'caves' && observation.player.in_light !== false) {
+      const hpNow = observation.player.health.current;
+      const sanityNow = observation.player.sanity?.current ?? 200;
+      const budget = hpNow <= 35 ? spareSanity(observation, 0.05) : spareSanity(observation, 0.20);
+      const allowSanityCost = hpNow <= 65 || sanityNow <= 35;
+      const caveHeal = ['cave_banana', 'blue_cap', 'cutlichen'].map(prefab => items(observation).find(item => item.prefab === prefab
+        && item.item_id && item.can_eat === true && item.location !== 'equipped'
+        && item.health_value > 0 && item.perish_percent !== 0
+        && (prefab === 'cave_banana'
+          || (Number.isFinite(item.sanity_value) && (-item.sanity_value <= budget || allowSanityCost)
+            && (prefab !== 'cutlichen' || hpNow <= 60))))).find(Boolean);
+      if (caveHeal) return command('eat', { item_id: String(caveHeal.item_id) },
+        `Eat ${caveHeal.prefab} during cave health recovery; verify the resulting vitals.`, { safety: 'food' });
+    }
   }
 
   if (pursuer && !soloDefense) return combatEscape(pursuer);
@@ -3416,6 +3430,16 @@ function planSurvivalStep(observation, goal, memory = {}) {
     };
   } else if (goal.type === 'recover') {
     goalPlan = () => {
+      if (observation.world?.shard === 'caves') {
+        const caveForage = caveSupply('blue_cap', false, 24)
+          ?? caveSupply('carrot', false, 24)
+          ?? caveSupply('cave_banana', false, 24)
+          ?? caveSupply('cutlichen', false, 24);
+        if (caveForage) return collectCaveSupply(caveForage, `Collect observed ${caveForage.product} for cave health recovery.`);
+        const route = returnToResource(target => target.products.some(p => ['blue_cap', 'carrot', 'cave_banana', 'cutlichen'].includes(p)),
+          'cave healing food', [{ prefab: 'blue_cap', amount: 1 }]);
+        return route ?? explore('Look for open blue caps or cave healing food.', [{ prefab: 'blue_cap', amount: 1 }]);
+      }
       const healingDrop = targets.find(target => pickupActions.has(target.action)
         && ['butterflywings', 'butter'].includes(target.product));
       if (healingDrop) return command('harvest', { target_id: String(healingDrop.target_id) }, 'Collect observed butterfly food for health recovery.');

@@ -365,6 +365,9 @@ local MIDFIGHT_TENTACLE_PREFABS = {
     tentacle = true, tentacle_pillar_arm = true,
     bigshadowtentacle = true, shadowtentacle = true,
 }
+local MIDFIGHT_SHADOW_PREFABS = {
+    crawlinghorror = true, terrorbeak = true,
+}
 
 local function eval_midfight_flee(frame)
     if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
@@ -374,7 +377,8 @@ local function eval_midfight_flee(frame)
     local has_armor = ((p.head_absorb or 0) > 0 and (p.head_dur_pct or 0) > 0.01)
         or ((p.body_absorb or 0) > 0 and (p.body_dur_pct or 0) > 0.01)
     local near_tentacle, danger_hostile, targeting_rook = false, false, false
-    local targeting_non_bat, total_targeting, targeting_nightmare_monkeys, targeting_slurpers = 0, 0, 0, 0
+    local targeting_non_bat, targeting_non_shadow, total_targeting = 0, 0, 0
+    local targeting_nightmare_monkeys, targeting_slurpers = 0, 0
     local tx_sum, tz_sum, t_n = 0, 0, 0
     for _, m in ipairs(frame.mobs or {}) do
         if m and not m.dead and not m.sleeping then
@@ -388,7 +392,12 @@ local function eval_midfight_flee(frame)
                 total_targeting = total_targeting + 1
                 tx_sum, tz_sum, t_n = tx_sum + mx, tz_sum + mz, t_n + 1
                 if MIDFIGHT_DANGER_PREFABS[pr] then danger_hostile = true end
-                if pr ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                if pr ~= "bat" then
+                    targeting_non_bat = targeting_non_bat + 1
+                    if not MIDFIGHT_SHADOW_PREFABS[pr] then
+                        targeting_non_shadow = targeting_non_shadow + 1
+                    end
+                end
                 if pr == "slurper" then targeting_slurpers = targeting_slurpers + 1 end
                 if pr == "monkey" and m.nightmare == true then
                     targeting_nightmare_monkeys = targeting_nightmare_monkeys + 1
@@ -408,6 +417,13 @@ local function eval_midfight_flee(frame)
         end
     end
     if t_n == 0 then return false end
+    -- Sanity shadows (crawlinghorror/terrorbeak) never drop aggro when fleeing while insane;
+    -- running away drags Wilson off his dropped light and traps him in an infinite flee loop.
+    -- While armored against 1-3 pure sanity shadows (no tentacles or other non-bat threats),
+    -- fight under light with mid-fight quick-heals to kill them and restore sanity.
+    if (not near_tentacle) and has_armor and targeting_non_shadow == 0 and total_targeting <= 3 then
+        return false
+    end
     local should_flee = near_tentacle
         or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
         or (targeting_slurpers >= 2)
