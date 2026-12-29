@@ -39,6 +39,7 @@ mod tests {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         for rel in [
             "../../.local/scripts.zip",
+            "../../../../.local/scripts.zip",
             "../../../dst-mcp/.local/scripts.zip",
         ] {
             let candidate = manifest_dir.join(rel);

@@ -4733,9 +4733,10 @@ mod load_save_unit_tests {
             .parent()?
             .to_path_buf();
         let f1 = root.join(".local/scripts.zip");
-        let f2 = root.join("../dst-mcp/.local/scripts.zip");
+        let f2 = root.join("../../.local/scripts.zip");
+        let f3 = root.join("../dst-mcp/.local/scripts.zip");
         let explicit = std::env::var_os("DST_SCRIPTS_ZIP");
-        match resolve_explicit_scripts_zip(explicit, &[f1.as_path(), f2.as_path()]) {
+        match resolve_explicit_scripts_zip(explicit, &[f1.as_path(), f2.as_path(), f3.as_path()]) {
             Ok(opt) => opt,
             Err(msg) => panic!("F-043: {msg}"),
         }

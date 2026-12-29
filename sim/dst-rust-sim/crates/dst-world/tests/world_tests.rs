@@ -1013,9 +1013,19 @@ fn test_live_reference_saves_overworld_caves_and_player_when_present() {
     assert!(walls.len() > 500, "expected real Overworld coast wall segments, got {}", walls.len());
 }
 
+fn dst_mcp_root() -> PathBuf {
+    let root = repo_root();
+    if let Some(enclosing) = root.parent().and_then(|p| p.parent()) {
+        if enclosing.join("mod/scripts/dst_mcp").is_dir() || enclosing.join(".local").is_dir() {
+            return enclosing.to_path_buf();
+        }
+    }
+    root.parent().unwrap().join("dst-mcp")
+}
+
 #[test]
 fn test_sibling_map_dataset_npz_when_present() {
-    let base = repo_root().parent().unwrap().join("dst-mcp/.local/map_dataset");
+    let base = dst_mcp_root().join(".local/map_dataset");
     let surf_path = base.join("surface/map_00000.npz");
     let cave_path = base.join("caves/map_00000.npz");
     if !surf_path.is_file() || !cave_path.is_file() {
@@ -1055,10 +1065,7 @@ fn test_sibling_map_dataset_npz_when_present() {
 
 #[test]
 fn test_sibling_combat_arenas_dstca001_when_present() {
-    let val_path = repo_root()
-        .parent()
-        .unwrap()
-        .join("dst-mcp/.local/combat_arenas/val.bin");
+    let val_path = dst_mcp_root().join(".local/combat_arenas/val.bin");
     if !val_path.is_file() {
         skip_or_fail_live("sibling DSTCA001 test (combat_arenas/val.bin not present)");
         return;

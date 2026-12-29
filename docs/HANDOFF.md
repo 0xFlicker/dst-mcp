@@ -6,16 +6,10 @@ Live expedition trials are **closed down** and the repository is at a clean, ful
 
 ### Immediate Training & Integration Goals
 
-1. **New Full-Game DST Rust Simulator & `dst_native_v1` Integration (Available Soon):**
-   - Finalize the native action/observation spec (`docs/RL_NATIVE_V1_SPEC.md`, operator WIP — retiring legacy `combat_v2` 44-verb and `ag_v2` 18-verb schemas in favor of 8/9 engine-native pointer verbs, `playeractionpicker` masks, `klei_hash` IDs, and static numeric prefab properties).
-   - Incorporate the 6 accepted DST Build `768999` live-parity fixes into the spec before freezing v1.0:
-     1. Verified client `AnimState` extraction (DST client Lua lacks `GetCurrentAnimationName()` — use `IsCurrentAnimation` / verified parser so `ent_anim_hashes` never breaks or emits `0`).
-     2. Engine-native 2-tier entity priority sort (Tier 0: `has_combat`/`hostile`/`monster`/`epic`/`light_radius > 0`/`is_hazard_or_web`/`is_inventoryitem`; Tier 1: pickable/workable/structures) so Ruins clutter never evicts bosses, lights, or webs from `ent_obs[32]`.
-     3. Directional `light8` + `web8` rays (widened `clr8` to `16–20u` for chasms) and/or `effect_radius` in `ent_obs` so cave dark spots and `5.0u` `dropperweb` boundaries are directly observable.
-     4. Compact task/mode conditioning + explicit `is_aggroed`/`targeting_me` flag so one model cleanly separates **clear**, **`defend_only` (Standoff)**, and **`evade_and_escape`**.
-     5. Native `has_nightvision` (`HasTag("nightvision")`) in `self_obs`/`inv_obs`, accurate torch-toss handling (`DropItemFromInvTile` extinguishes torches in DST), and honest world `fuel_pct` (zero when unreplicated; rely on `light_radius`).
-     6. Causally clean `move_active` gating for instant `EQUIP`/`UNEQUIP` vs buffered `EAT`/`HEAL`/`PLAY` (split `InvEquip` vs `InvUse` or gate `move_active` on `inv_is_instant_use[arg1]`).
-   - Integrate the incoming full-game DST Rust sim (`libdst_rl`) and scale training out to thousands of parallel sims.
+1. **Full-Game DST Rust Simulator & `dst_native_v1` Spec (Merged at `sim/dst-rust-sim/`):**
+   - Merged the self-contained 10-crate full-game Rust DST simulator workspace (`dst-rust-sim`, commit `32bfd12`) into `sim/dst-rust-sim/` with full Git history preserved.
+   - Authoritative locked v1.0 contract is in `sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md` (9 native verbs splitting instant `InvEquip`/`InvDrop` from buffered `InvUse`, `obs[2313]` / `ids[120]` / `masks[2250]`, 52-byte `DstPoolObsSpec`, 8 `dst_pool_*` C-ABI symbols, and all Build `768999` live-parity fixes verified across 7 rounds of 5-agent Codex review: `64/64` prior findings resolved, `0` P0/P1, 3 operator-waived P2s + 2 P3s logged in `sim/dst-rust-sim/docs/HANDOFF.md`).
+   - Next milestone (paused for operator direction): run training-sim readiness profiling + real-Lua parity test, add the multi-process real-Lua `dst-sim` worker pool behind `DstNativePool` to scale across thousands of parallel sims, and update legacy sims / `dst-mcp` live mod to `dst_native_v1`. See `sim/dst-rust-sim/docs/HANDOFF.md` for full status, matrices, and logged TODOs.
 
 2. **Mob Combat RL Objectives (Surface + Caves; Defer AG Specialist RL for Now):**
    *Operator rule: fix tactical combat decisions in RL training rather than stacking Lua heuristic software gates; remove temporary Lua overrides (`eval_shadow_retarget`, `steer_around_dropperweb`) once learned natively and live-verified.*

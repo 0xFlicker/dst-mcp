@@ -63,7 +63,13 @@ fn repo_root() -> PathBuf {
 }
 
 fn sibling_dst_mcp_root() -> PathBuf {
-    repo_root().parent().unwrap().join("dst-mcp")
+    let root = repo_root();
+    if let Some(enclosing) = root.parent().and_then(|p| p.parent()) {
+        if enclosing.join("mod/scripts/dst_mcp").is_dir() || enclosing.join(".local").is_dir() {
+            return enclosing.to_path_buf();
+        }
+    }
+    root.parent().unwrap().join("dst-mcp")
 }
 
 fn find_scripts_zip() -> Option<PathBuf> {

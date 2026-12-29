@@ -4,8 +4,8 @@ Read [README.md](README.md), [the handoff](docs/HANDOFF.md), [findings](docs/FIN
 
 ## Repository discipline
 
-- This is a separate Git repository. Work on `main` by default. Inspect status first and preserve operator edits. Work directly unless the operator requests delegation.
-- Keep sibling `dst-mcp` read-only unless the operator requests changes there. Its combat simulators, mod and live clients have independent lifecycles.
+- Co-located under `dst-mcp/sim/dst-rust-sim/` as a self-contained Cargo workspace on `main`. Inspect status first and preserve operator edits. Work directly unless the operator requests delegation.
+- Keep `dst-mcp`'s legacy combat simulators (`sim/dst-ag-sim`, `sim/dst-combat-sim`), `mod/`, and live client lifecycles isolated unless the operator explicitly requests changes across them.
 - Restrict changes to the requested phase. Avoid premature Cargo scaffolding, speculative interfaces and new dependencies. When implementation begins, prefer a small reproducible experiment with a reference observation and a falsifiable prediction.
 - Review the staged file list and diff, run checks appropriate to the change, and report skipped or unavailable validation. Keep commits local unless sharing is requested.
 

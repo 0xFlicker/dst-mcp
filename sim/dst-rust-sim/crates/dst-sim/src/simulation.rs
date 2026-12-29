@@ -1409,6 +1409,7 @@ mod tests {
         let env_override = std::env::var_os("DST_SCRIPTS_ZIP");
         let candidates = [
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/scripts.zip"),
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../.local/scripts.zip"),
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dst-mcp/.local/scripts.zip"),
         ];
         resolve_scripts_zip_from(env_override.as_deref(), &candidates, require_live_tests())

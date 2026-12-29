@@ -49,6 +49,7 @@ fn find_scripts_zip() -> Option<PathBuf> {
     let root = repo_root();
     [
         root.join(".local/scripts.zip"),
+        root.join("../../.local/scripts.zip"),
         root.join("../dst-mcp/.local/scripts.zip"),
     ]
     .into_iter()
@@ -64,6 +65,10 @@ fn local_replay_path(name: &str) -> PathBuf {
 }
 
 fn sibling_dst_mcp_local(rel: &str) -> PathBuf {
+    let co_located = repo_root().join("../../.local").join(rel);
+    if co_located.exists() {
+        return co_located;
+    }
     repo_root().join("../dst-mcp/.local").join(rel)
 }
 
