@@ -5,7 +5,7 @@ use crate::bootstrap::boot_world_runtime;
 use crate::config::{PhysicsBackendKind, SimConfig, SimPopulationMode, WorldInput};
 use crate::error::SimError;
 use crate::replay_bridge::{build_static_world, capture_frame, classify_event_kind, shard_to_replay};
-use crate::rpc::{SimRpc, SimRpcQueue};
+use crate::rpc::{RpcHandlers, SimRpc, SimRpcQueue};
 use dst_anim::AnimCatalog;
 use dst_core::{
     Guid, Vec3, PLAYER_REVEAL_RADIUS, SLEEP_RADIUS_SQ, TICK_DT_F32, WAKE_RADIUS_SQ,
@@ -20,138 +20,6 @@ use dst_world::{
 use mlua::{Function, Table};
 use std::cell::RefCell;
 use std::sync::Arc;
-
-/// Shared Lua arrival-time eligibility guards matching DST Build `768999` `inventory.lua`,
-/// `simutil.lua` (`CanEntitySeeTarget`), and `actions.lua` (`F-006`).
-const INVENTORY_RPC_ELIGIBILITY_LUA: &str = r#"
-local function is_player_alive_and_acting(player)
-    if not (player and player:IsValid()) then
-        return false
-    end
-    if player:HasTag("playerghost") then
-        return false
-    end
-    if player.components == nil or player.components.inventory == nil then
-        return false
-    end
-    if player.components.health and player.components.health:IsDead() then
-        return false
-    end
-    if player.components.freezable and player.components.freezable:IsFrozen() then
-        return false
-    end
-    if player.sg and (player.sg:HasStateTag("dead") or player.sg:HasStateTag("sleeping") or player.sg:HasStateTag("frozen")) then
-        return false
-    end
-    return true
-end
-
-local function is_player_busy(player)
-    return player:HasTag("busy") or (player.sg ~= nil and player.sg:HasStateTag("busy"))
-end
-
-local function is_player_riding(player)
-    if player == nil then
-        return false
-    end
-    if player.replica and player.replica.rider and player.replica.rider.IsRiding
-        and player.replica.rider:IsRiding() == true
-    then
-        return true
-    end
-    if player.components and player.components.rider and player.components.rider.IsRiding
-        and player.components.rider:IsRiding() == true
-    then
-        return true
-    end
-    return false
-end
-
-local function is_player_heavy_lifting(player)
-    if player == nil then
-        return false
-    end
-    if player.replica and player.replica.inventory and player.replica.inventory.IsHeavyLifting
-        and player.replica.inventory:IsHeavyLifting() == true
-    then
-        return true
-    end
-    if player.components and player.components.inventory and player.components.inventory.IsHeavyLifting
-        and player.components.inventory:IsHeavyLifting() == true
-    then
-        return true
-    end
-    return false
-end
-
-local function is_accessible_item(player, obj, require_grand_owner)
-    if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
-        return false
-    end
-    local inv = player.components.inventory
-    if inv == nil or not inv:CanAccessItem(obj) then
-        return false
-    end
-    if require_grand_owner then
-        local ii = obj.components.inventoryitem
-        if not ii:IsHeldBy(player) and ii:GetGrandOwner() ~= player then
-            return false
-        end
-    end
-    return true
-end
-
-local function can_add_fuel_authoritative(player, target_ent, fuel_item, expect_wet)
-    local fueled = target_ent and target_ent.components and target_ent.components.fueled
-    if not (fueled and fueled.accepting) then
-        return false
-    end
-    if not (fuel_item and fuel_item.components and (fuel_item.components.fuel or fuel_item.components.fueler)) then
-        return false
-    end
-    if not fueled:CanAcceptFuelItem(fuel_item) then
-        return false
-    end
-    if fueled.cantakefuelitemfn and not fueled.cantakefuelitemfn(target_ent, fuel_item, player) then
-        return false
-    end
-    local is_wet = fuel_item.GetIsWet ~= nil and fuel_item:GetIsWet() == true
-    if is_wet ~= expect_wet then
-        return false
-    end
-    return true
-end
-
-local function can_repair_authoritative(target_ent, mat_item)
-    local rep = target_ent and target_ent.components and target_ent.components.repairable
-    local mat = mat_item and mat_item.components and mat_item.components.repairer
-    if not (rep and mat and rep.repairmaterial ~= nil and rep.repairmaterial == mat.repairmaterial) then
-        return false
-    end
-    local v = rep.repairmaterial
-    local mode_ok = (mat_item:HasTag("work_"..v) and target_ent:HasTag("workrepairable"))
-        or (mat_item:HasTag("health_"..v) and target_ent:HasTag("healthrepairable"))
-        or (mat_item:HasTag("freshen_"..v) and target_ent:HasAnyTag("fresh", "stale", "spoiled"))
-        or (mat_item:HasTag("finiteuses_"..v) and target_ent:HasTag("finiteusesrepairable"))
-    if not mode_ok then
-        return false
-    end
-    if rep.testvalidrepairfn and not rep.testvalidrepairfn(target_ent, mat_item) then
-        return false
-    end
-    return true
-end
-
-local function can_player_see_target(player, tgt)
-    if not (tgt and tgt:IsValid() and not tgt:IsInLimbo()) then
-        return false
-    end
-    if CanEntitySeeTarget ~= nil then
-        return CanEntitySeeTarget(player, tgt)
-    end
-    return true
-end
-"#;
 
 /// Curated set of headless-verified DST gameplay prefabs hydrated via full `SpawnPrefab`
 /// when inside the active radius of a loaded save/map/arena.
@@ -471,6 +339,7 @@ pub struct Simulation {
     config: SimConfig,
     host: DstLuaHost,
     rpc_queue: SimRpcQueue,
+    rpc_handlers: RpcHandlers,
     recorder: Option<ReplayWriter>,
     player_guid: Option<Guid>,
     summary: WorldSummary,
@@ -596,6 +465,7 @@ impl Simulation {
 
         let (world_guid, validated_env) =
             boot_world_runtime(&host, shard, saved_clock.as_ref(), cfg.ambient_rgb)?;
+        let rpc_handlers = RpcHandlers::compile(host.lua())?;
 
         // Actually populate `loaded.entities` into the live `HostState` (`EntityStore` +
         // `SpatialIndex` + Lua `Ents`) so loaded worlds are populated rather than empty (`F-015`).
@@ -644,6 +514,7 @@ impl Simulation {
             config: cfg,
             host,
             rpc_queue: SimRpcQueue::new(),
+            rpc_handlers,
             recorder,
             player_guid: None,
             summary,
@@ -850,386 +721,73 @@ impl Simulation {
         self.rpc_queue.push(deliver_tick, rpc)
     }
 
-    /// Dispatches a [`SimRpc`] immediately onto the active player entity in Lua.
+    /// Dispatches a typed client RPC using this VM's precompiled handlers.
     pub fn dispatch_rpc_now(&mut self, rpc: &SimRpc) -> Result<(), SimError> {
-        let lua = self.host.lua();
-        match rpc {
-            SimRpc::EvalLua(code) => {
-                lua.load(code.as_str()).set_name("@sim_rpc_eval").exec()?;
+        let h = &self.rpc_handlers;
+        match (self.player_guid, rpc) {
+            // Explicit parity-driver scripts are independent of the active player.
+            (_, SimRpc::EvalLua(code)) => return self.exec_lua(code),
+            (None, _) => return Ok(()),
+            (Some(pg), SimRpc::DirectWalking { dx, dz }) => h.walk.call::<()>((pg.0, *dx, *dz))?,
+            (Some(pg), SimRpc::StopWalking) => h.stop.call::<()>(pg.0)?,
+            (
+                Some(pg),
+                SimRpc::LeftClick {
+                    action_name,
+                    x,
+                    z,
+                    target,
+                }
+                | SimRpc::RightClick {
+                    action_name,
+                    x,
+                    z,
+                    target,
+                },
+            ) => {
+                h.click.call::<()>((
+                    pg.0,
+                    action_name.as_str(),
+                    *x,
+                    *z,
+                    target.map_or(0, |g| g.0),
+                ))?;
             }
-            SimRpc::DirectWalking { dx, dz } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                lua.load(
-                    r#"
-                    local pg, dx, dz = ...
-                    local p = Ents[pg]
-                    if p and p.components and p.components.locomotor then
-                        local angle = math.atan2(-dz, dx) * RADIANS
-                        p.components.locomotor:RunInDirection(angle)
-                    end
-                    "#,
-                )
-                .call::<()>((pg.0, *dx as f64, *dz as f64))?;
+            (Some(pg), SimRpc::AttackButton { target, force }) => {
+                h.attack
+                    .call::<()>((pg.0, target.map_or(0, |g| g.0), *force))?;
             }
-            SimRpc::StopWalking => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                lua.load(
-                    r#"
-                    local pg = ...
-                    local p = Ents[pg]
-                    if p and p.components and p.components.locomotor then
-                        p.components.locomotor:Stop()
-                    end
-                    "#,
-                )
-                .call::<()>(pg.0)?;
-            }
-            SimRpc::LeftClick {
-                action_name,
-                x,
-                z,
-                target,
-            } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let target_guid = target.map(|g| g.0).unwrap_or(0);
-                lua.load(
-                    r#"
-                    local pg, act_name, x, z, tguid = ...
-                    local p = Ents[pg]
-                    local act = ACTIONS and ACTIONS[act_name]
-                    if p and act and p.components and p.components.locomotor then
-                        local tgt = tguid > 0 and Ents[tguid] or nil
-                        local tool = p.components.inventory and p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) or nil
-                        local ba = BufferedAction(p, tgt, act, tool, Vector3(x, 0, z))
-                        p.components.locomotor:PushAction(ba, true)
-                    end
-                    "#,
-                )
-                .call::<()>((pg.0, action_name.as_str(), *x as f64, *z as f64, target_guid))?;
-            }
-            SimRpc::RightClick {
-                action_name,
-                x,
-                z,
-                target,
-            } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let target_guid = target.map(|g| g.0).unwrap_or(0);
-                lua.load(
-                    r#"
-                    local pg, act_name, x, z, tguid = ...
-                    local p = Ents[pg]
-                    local act = ACTIONS and ACTIONS[act_name]
-                    if p and act and p.components and p.components.locomotor then
-                        local tgt = tguid > 0 and Ents[tguid] or nil
-                        local tool = p.components.inventory and p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) or nil
-                        local ba = BufferedAction(p, tgt, act, tool, Vector3(x, 0, z))
-                        p.components.locomotor:PushAction(ba, true)
-                    end
-                    "#,
-                )
-                .call::<()>((pg.0, action_name.as_str(), *x as f64, *z as f64, target_guid))?;
-            }
-            SimRpc::AttackButton { target, force } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let target_guid = target.map(|g| g.0).unwrap_or(0);
-                lua.load(
-                    r#"
-                    local pg, tguid, force = ...
-                    local p = Ents[pg]
-                    local tgt = tguid > 0 and Ents[tguid] or nil
-                    if p and tgt and p.components and p.components.locomotor then
-                        local ba = BufferedAction(p, tgt, ACTIONS.ATTACK, nil, nil, nil, nil, force)
-                        p.components.locomotor:PushAction(ba, true)
-                    end
-                    "#,
-                )
-                .call::<()>((pg.0, target_guid, *force))?;
-            }
-            SimRpc::UseItemFromInvTile { action_name, item } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let script = format!(
-                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
-                    r#"
-                    local pg, act_name, iguid = ...
-                    local p = Ents[pg]
-                    local item = Ents[iguid]
-                    local act = ACTIONS and ACTIONS[act_name]
-                    if not (act and is_player_alive_and_acting(p) and not is_player_busy(p)) then
-                        return
-                    end
-                    if not is_accessible_item(p, item, true) then
-                        return
-                    end
-                    if act == ACTIONS.EQUIP then
-                        local eq = item.components.equippable
-                        if eq and not eq:IsEquipped() then
-                            local restricted = (eq.IsRestricted ~= nil and eq:IsRestricted(p))
-                                or (eq.restrictedtag ~= nil and not p:HasTag(eq.restrictedtag))
-                            local heavy_blocked = p.components.inventory.noheavylifting and item:HasTag("heavy")
-                            local old_item = p.components.inventory:GetEquippedItem(eq.equipslot)
-                            local old_locked = old_item ~= nil
-                                and old_item.components.equippable ~= nil
-                                and old_item.components.equippable:ShouldPreventUnequipping()
-                            if not restricted and not heavy_blocked and not old_locked then
-                                p.components.inventory:Equip(item)
-                            end
-                        end
-                    elseif act == ACTIONS.UNEQUIP then
-                        local eq = item.components.equippable
-                        if eq and eq:IsEquipped() and not eq:ShouldPreventUnequipping() then
-                            if item.components.inventoryitem.cangoincontainer
-                                and not (GetGameModeProperty and GetGameModeProperty("non_item_equips"))
-                            then
-                                p.components.inventory:GiveItem(item)
-                            else
-                                p.components.inventory:DropItem(item, true, true)
-                            end
-                        end
-                    elseif p.components.locomotor then
-                        local eligible = false
-                        if act == ACTIONS.EAT then
-                            eligible = item.components.edible ~= nil
-                                and p.components.eater ~= nil
-                                and p.components.eater:CanEat(item)
-                        elseif act == ACTIONS.HEAL then
-                            eligible = (item.components.healer ~= nil or item.components.maxhealer ~= nil)
-                                and p.components.health ~= nil
-                        elseif act == ACTIONS.PLAY then
-                            eligible = item.components.instrument ~= nil
-                        elseif act == ACTIONS.READ then
-                            eligible = (item.components.book ~= nil and p.components.reader ~= nil)
-                                or item.components.simplebook ~= nil
-                        elseif act == ACTIONS.CASTSPELL then
-                            eligible = item.components.spellcaster ~= nil
-                        elseif act == ACTIONS.TURNON or act == ACTIONS.TURNOFF then
-                            -- Build 768999 `componentactions.lua:2768-2781`: held equippable machines
-                            -- (e.g. lantern) MUST still be equipped at arrival time!
-                            local m = item.components.machine
-                            local eq = item.components.equippable
-                            local can_toggle_held = m ~= nil
-                                and m.enabled
-                                and not m.oncooldown
-                                and not item:HasTag("fueldepleted")
-                                and not item:HasTag("groundonlymachine")
-                                and (eq == nil or eq:IsEquipped())
-                            if can_toggle_held then
-                                if act == ACTIONS.TURNON then
-                                    eligible = not m:IsOn()
-                                else
-                                    eligible = m:IsOn()
-                                end
-                            end
-                        elseif act == ACTIONS.USEITEM then
-                            eligible = (item.components.toggleableitem ~= nil and item.components.toggleableitem:CanInteract(p))
-                                or (item.components.useableitem ~= nil and item.components.useableitem:CanInteract(p))
-                        end
-                        if eligible then
-                            local ba = BufferedAction(p, nil, act, item)
-                            p.components.locomotor:PushAction(ba, true)
-                        end
-                    end
-                    "#
-                );
-                lua.load(&script)
+            (Some(pg), SimRpc::UseItemFromInvTile { action_name, item }) => {
+                h.use_item
                     .call::<()>((pg.0, action_name.as_str(), item.0))?;
             }
-            SimRpc::DropItemFromInvTile { item, single } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let script = format!(
-                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
-                    r#"
-                    local pg, iguid, single = ...
-                    local p = Ents[pg]
-                    local item = Ents[iguid]
-                    if not (is_player_alive_and_acting(p) and not is_player_busy(p)) then
-                        return
-                    end
-                    if not is_accessible_item(p, item, true) then
-                        return
-                    end
-                    if item:HasTag("cannotdrop") then
-                        return
-                    end
-                    local eq = item.components.equippable
-                    if eq and eq:IsEquipped() and eq:ShouldPreventUnequipping() then
-                        return
-                    end
-                    local wholestack = (not single)
-                        and not (item.components.stackable and item.components.stackable.forcedropsingle)
-                    if item.components.inventoryitem.islockedinslot
-                        and (wholestack or not (item.components.stackable and item.components.stackable:IsStack()))
-                    then
-                        return
-                    end
-                    p.components.inventory:DropItem(item, wholestack)
-                    "#
-                );
-                lua.load(&script).call::<()>((pg.0, item.0, *single))?;
+            (Some(pg), SimRpc::DropItemFromInvTile { item, single }) => {
+                h.drop_item.call::<()>((pg.0, item.0, *single))?;
             }
-            SimRpc::ControllerUseItemOnItemFromInvTile {
-                action_name,
-                item,
-                active_item,
-            } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let script = format!(
-                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
-                    r#"
-                    local pg, act_name, iguid, aguid = ...
-                    local p = Ents[pg]
-                    local item = Ents[iguid]
-                    local active_item = Ents[aguid]
-                    local act = ACTIONS and ACTIONS[act_name]
-                    if not (act and p and p.components and p.components.locomotor
-                        and is_player_alive_and_acting(p) and not is_player_busy(p))
-                    then
-                        return
-                    end
-                    if item == active_item
-                        or not is_accessible_item(p, item, true)
-                        or not is_accessible_item(p, active_item, true)
-                    then
-                        return
-                    end
-                    local riding = is_player_riding(p)
-                    local heavy = is_player_heavy_lifting(p)
-                    local eligible = false
-                    if act == ACTIONS.ADDFUEL then
-                        eligible = can_add_fuel_authoritative(p, item, active_item, false)
-                    elseif act == ACTIONS.ADDWETFUEL then
-                        eligible = can_add_fuel_authoritative(p, item, active_item, true)
-                    elseif act == ACTIONS.REPAIR then
-                        -- Build 768999 componentactions.lua:1690-1696: mounted allows owned held
-                        -- targets; unmounted blocks REPAIR while heavy lifting.
-                        eligible = (riding or not heavy) and can_repair_authoritative(item, active_item)
-                    elseif act == ACTIONS.SEW then
-                        -- Build 768999 componentactions.lua:1717-1723: mounted allows owned held targets.
-                        eligible = active_item.components.sewing ~= nil and item:HasTag("needssewing")
-                    elseif act == ACTIONS.FEED then
-                        eligible = item.components.eater ~= nil
-                            and active_item.components.edible ~= nil
-                            and item.components.eater:CanEat(active_item)
-                    elseif act == ACTIONS.STORE or act == ACTIONS.GIVE then
-                        eligible = item.components.container ~= nil
-                            and item.components.container:CanTakeItemInSlot(active_item)
-                    end
-                    if eligible then
-                        local ba = BufferedAction(p, item, act, active_item)
-                        p.components.locomotor:PushAction(ba, true)
-                    end
-                    "#
-                );
-                lua.load(&script)
+            (
+                Some(pg),
+                SimRpc::ControllerUseItemOnItemFromInvTile {
+                    action_name,
+                    item,
+                    active_item,
+                },
+            ) => {
+                h.apply_to_item
                     .call::<()>((pg.0, action_name.as_str(), item.0, active_item.0))?;
             }
-            SimRpc::ControllerUseItemOnSceneFromInvTile {
-                action_name,
-                item,
-                target,
-            } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let script = format!(
-                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
-                    r#"
-                    local pg, act_name, iguid, tguid = ...
-                    local p = Ents[pg]
-                    local item = Ents[iguid]
-                    local tgt = Ents[tguid]
-                    local act = ACTIONS and ACTIONS[act_name]
-                    if not (act and p and p.components and p.components.locomotor
-                        and is_player_alive_and_acting(p) and not is_player_busy(p))
-                    then
-                        return
-                    end
-                    if not is_accessible_item(p, item, true) then
-                        return
-                    end
-                    if not can_player_see_target(p, tgt) then
-                        return
-                    end
-                    local riding = is_player_riding(p)
-                    local heavy = is_player_heavy_lifting(p)
-                    local eligible = false
-                    if act == ACTIONS.ADDFUEL then
-                        eligible = can_add_fuel_authoritative(p, tgt, item, false)
-                    elseif act == ACTIONS.ADDWETFUEL then
-                        eligible = can_add_fuel_authoritative(p, tgt, item, true)
-                    elseif act == ACTIONS.COOK then
-                        eligible = tgt.components.cooker ~= nil
-                            and item.components.cookable ~= nil
-                            and tgt.components.cooker:CanCook(item, p)
-                    elseif act == ACTIONS.REPAIR then
-                        -- Build 768999 componentactions.lua:1690-1696: world targets are not owned
-                        -- in inventory, so both riding and unmounted heavy lifting reject REPAIR.
-                        eligible = (not riding) and (not heavy) and can_repair_authoritative(tgt, item)
-                    elseif act == ACTIONS.SEW then
-                        -- Build 768999 componentactions.lua:1717-1723: riding rejects world SEW.
-                        eligible = (not riding) and item.components.sewing ~= nil and tgt:HasTag("needssewing")
-                    elseif act == ACTIONS.GIVE then
-                        eligible = tgt.components.trader ~= nil
-                            and tgt.components.trader:AbleToAccept(item, p)
-                    elseif act == ACTIONS.STORE then
-                        eligible = tgt.components.container ~= nil
-                            and tgt.components.container:CanTakeItemInSlot(item)
-                    elseif act == ACTIONS.DEPLOY then
-                        eligible = item.components.deployable ~= nil
-                            and item.components.deployable:CanDeploy(tgt:GetPosition(), nil, p)
-                    elseif act == ACTIONS.HEAL then
-                        eligible = (item.components.healer ~= nil or item.components.maxhealer ~= nil)
-                            and tgt.components.health ~= nil
-                            and not tgt.components.health:IsDead()
-                    elseif act == ACTIONS.FEED then
-                        eligible = tgt.components.eater ~= nil
-                            and item.components.edible ~= nil
-                            and tgt.components.eater:CanEat(item)
-                    end
-                    if eligible then
-                        local pos = (act == ACTIONS.DEPLOY) and tgt:GetPosition() or nil
-                        local ba = BufferedAction(p, tgt, act, item, pos)
-                        p.components.locomotor:PushAction(ba, true)
-                    end
-                    "#
-                );
-                lua.load(&script)
+            (
+                Some(pg),
+                SimRpc::ControllerUseItemOnSceneFromInvTile {
+                    action_name,
+                    item,
+                    target,
+                },
+            ) => {
+                h.apply_to_scene
                     .call::<()>((pg.0, action_name.as_str(), item.0, target.0))?;
             }
-            SimRpc::MakeRecipeFromMenu { recipe_name } => {
-                let Some(pg) = self.player_guid else {
-                    return Ok(());
-                };
-                let script = format!(
-                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
-                    r#"
-                    local pg, rname = ...
-                    local p = Ents[pg]
-                    local rec = AllRecipes and AllRecipes[rname]
-                    if is_player_alive_and_acting(p) and not is_player_busy(p)
-                        and rec and p.components and p.components.builder
-                    then
-                        p.components.builder:MakeRecipeFromMenu(rec)
-                    end
-                    "#
-                );
-                lua.load(&script).call::<()>((pg.0, recipe_name.as_str()))?;
+            (Some(pg), SimRpc::MakeRecipeFromMenu { recipe_name }) => {
+                h.craft.call::<()>((pg.0, recipe_name.as_str()))?;
             }
         }
         Ok(())
