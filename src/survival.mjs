@@ -575,10 +575,24 @@ export function retreatExits(observation, memory = {}) {
 /** Called during a child action so a long mining or walking command cannot hide
  * an urgent change. The runner stops that action and replans from a fresh frame. */
 // Native passage owns reactions to current mobile creatures. Fixed sites,
- // dangerous landings, hunger and equipment still constrain the strategic route.
+// dangerous landings, territorial/surface hazards, hunger and equipment still
+// constrain the strategic route so planSurvival and survivalInterrupt agree.
+const strategicHazardMobs = new Set([
+  'tallbird', 'merm', 'mermguard', 'tentacle', 'tentacle_pillar', 'tentacle_pillar_arm',
+  'pigguard', 'werepig', 'killerbee', 'walrus', 'bunnyman',
+]);
+
 export function strategicView(observation) {
   if (!observation?.local_control?.passage) return observation;
-  return { ...observation, threats: list(observation.threats).filter(t => t.disposition === 'safe') };
+  return {
+    ...observation,
+    threats: list(observation.threats).filter(t =>
+      t.disposition === 'safe'
+      || isSurfaceClockwork(observation, t)
+      || avoidedMobs.has(t.prefab)
+      || strategicHazardMobs.has(t.prefab)
+      || t.werepig === true),
+  };
 }
 
 export function survivalInterrupt(observation, { retreat = false, hunt = false, combatTarget, destination, retreatRoute, workspace,

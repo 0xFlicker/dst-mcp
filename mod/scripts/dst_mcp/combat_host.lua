@@ -3249,13 +3249,36 @@ function M.bind(ctx)
         local should_flee = near_tentacle or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
         local flee_dx, flee_dz, has_flee = 0, 0, false
         if should_flee and threat_n > 0 then
-            local dx = px - (threat_sum_x / threat_n)
-            local dz = pz - (threat_sum_z / threat_n)
-            local len = math.sqrt(dx * dx + dz * dz)
-            if len > 1e-3 then
-                flee_dx, flee_dz, has_flee = dx / len, dz / len, true
+            local away_x = px - (threat_sum_x / threat_n)
+            local away_z = pz - (threat_sum_z / threat_n)
+            local alen = math.sqrt(away_x * away_x + away_z * away_z)
+            if alen > 1e-3 then
+                away_x, away_z = away_x / alen, away_z / alen
             else
-                flee_dx, flee_dz, has_flee = 1.0, 0.0, true
+                away_x, away_z = 1.0, 0.0
+            end
+            local wmap = G.TheWorld and G.TheWorld.Map
+            if wmap and wmap.IsPassableAtPoint then
+                local best_score = -1e9
+                local best_dx, best_dz = away_x, away_z
+                for k = 0, 15 do
+                    local ang = k * (math.pi / 8.0)
+                    local rdx, rdz = math.cos(ang), math.sin(ang)
+                    local depth = 0
+                    for _, probe in ipairs({ 4, 8, 12, 16, 22 }) do
+                        local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, px + rdx * probe, 0, pz + rdz * probe)
+                        if ok_p and pass then depth = probe else break end
+                    end
+                    local dot = rdx * away_x + rdz * away_z
+                    local score = dot * 2.0 + (depth / 22.0) * 3.0 - (depth < 8 and 4.0 or 0.0)
+                    if score > best_score then
+                        best_score = score
+                        best_dx, best_dz = rdx, rdz
+                    end
+                end
+                flee_dx, flee_dz, has_flee = best_dx, best_dz, true
+            else
+                flee_dx, flee_dz, has_flee = away_x, away_z, true
             end
         end
         if combat_rl.backend == "lua" then

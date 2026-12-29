@@ -6083,4 +6083,24 @@ test('RL combat planner never proactively engages surface clockworks or unarmore
   const tallbirdAggroPlan = planSurvival(mermState, goal, mermMem);
   assert.notEqual(tallbirdAggroPlan.command?.verb, 'attack', 'Unarmored Wilson targeted by a tallbird must escape');
   assert.equal(tallbirdAggroPlan.emergency_escape, true);
+
+  // With local_control.passage active, strategicView must keep tallbirds/hazards so
+  // planSurvival never repeatedly dispatches work/harvest right next to a tallbird
+  // that survivalInterrupt will immediately cancel (pilot-04 regression).
+  const passageState = observation();
+  passageState.world.shard = 'surface';
+  passageState.local_control = { passage: { maneuver: 'idle', defense_owns_movement: false } };
+  passageState.targets = [
+    { target_id: 's1', prefab: 'seeds', product: 'seeds', action: 'PICKUP', x: 4.4, z: 0, distance: 4.4, approach: { reachable: true } },
+    { target_id: 'r1', prefab: 'rock2', products: ['rocks', 'goldnugget'], action: 'MINE', required_tool: 'pickaxe', x: 14, z: 0, distance: 14, approach: { reachable: true } },
+  ];
+  passageState.threats = [
+    { target_id: 'tb1', prefab: 'tallbird', disposition: 'ignore', x: 9.0, z: 0, distance: 9.0, attackable: true, targeting_player: false },
+  ];
+  passageState.exploration_points = [{ x: -12, z: 0, passable: true }];
+  addItem(passageState, 'pickaxe', { location: 'equipped', equipped: 'hands', percent: 1 });
+  const passageMem = createSurvivalMemory(passageState, { type: 'gather', product: 'rocks', count: 10 }, null, { combat_backend: 'lua' });
+  const passagePlan = planSurvival(passageState, { type: 'gather', product: 'rocks', count: 10 }, passageMem);
+  assert.notEqual(passagePlan.command?.verb, 'work', 'strategicView must not blind planSurvival to a tallbird next to rock2');
+  assert.notEqual(passagePlan.command?.verb, 'harvest', 'strategicView must not blind planSurvival to a tallbird next to seeds');
 });
