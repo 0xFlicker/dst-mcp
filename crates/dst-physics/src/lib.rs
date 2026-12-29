@@ -1833,4 +1833,257 @@ mod tests {
         let mut bt = Bullet3Backend::default();
         run_f027_rounding_and_f064_surface_coords_suite(&mut bt, "Bullet3");
     }
+
+    // --- Round 4 Codex Review Regression Tests (F-073, F-027 all-24 permutations, F-064 post-separation) ---
+
+    fn run_f073_sustained_cylinder_cap_support_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let cyl = p.create_body(Guid(10));
+        p.set_mass(cyl, 0.0);
+        p.set_collision_group(cyl, collision::OBSTACLES);
+        p.set_collision_mask(cyl, collision::ITEMS | collision::CHARACTERS);
+        p.set_cylinder(cyl, 1.0, 2.0);
+        p.teleport(cyl, Vec3::ZERO);
+
+        // 1. r=0.3 sphere resting at y=2.0 (x=0.4 off-axis) under normal g=-40, damping=0
+        let s_rest = p.create_body(Guid(11));
+        p.set_mass(s_rest, 1.0);
+        p.set_damping(s_rest, 0.0);
+        p.set_restitution(s_rest, 0.0);
+        p.set_collision_group(s_rest, collision::ITEMS);
+        p.set_collision_mask(s_rest, collision::GROUND | collision::OBSTACLES);
+        p.set_sphere(s_rest, 0.3);
+        p.teleport(s_rest, Vec3::new(0.4, 2.0, 0.0));
+
+        // 2. r=0.3 sphere falling from y=3.0 onto a second static cylinder at x=10, g=-40, damping=0
+        let cyl2 = p.create_body(Guid(12));
+        p.set_mass(cyl2, 0.0);
+        p.set_collision_group(cyl2, collision::OBSTACLES);
+        p.set_collision_mask(cyl2, collision::ITEMS | collision::CHARACTERS);
+        p.set_cylinder(cyl2, 1.0, 2.0);
+        p.teleport(cyl2, Vec3::new(10.0, 0.0, 0.0));
+
+        let s_fall = p.create_body(Guid(13));
+        p.set_mass(s_fall, 1.0);
+        p.set_damping(s_fall, 0.0);
+        p.set_restitution(s_fall, 0.0);
+        p.set_collision_group(s_fall, collision::ITEMS);
+        p.set_collision_mask(s_fall, collision::GROUND | collision::OBSTACLES);
+        p.set_sphere(s_fall, 0.3);
+        p.teleport(s_fall, Vec3::new(10.3, 3.0, 0.0));
+
+        // 3. Dynamic cylinder (r=0.5, h=1.0) resting on static cylinder (r=1.0, h=2.0) at x=20, g=-40, damping=0
+        let cyl3 = p.create_body(Guid(14));
+        p.set_mass(cyl3, 0.0);
+        p.set_collision_group(cyl3, collision::OBSTACLES);
+        p.set_collision_mask(cyl3, collision::ITEMS | collision::CHARACTERS);
+        p.set_cylinder(cyl3, 1.0, 2.0);
+        p.teleport(cyl3, Vec3::new(20.0, 0.0, 0.0));
+
+        let dyn_cyl = p.create_body(Guid(15));
+        p.set_mass(dyn_cyl, 1.0);
+        p.set_damping(dyn_cyl, 0.0);
+        p.set_restitution(dyn_cyl, 0.0);
+        p.set_collision_group(dyn_cyl, collision::ITEMS);
+        p.set_collision_mask(dyn_cyl, collision::GROUND | collision::OBSTACLES);
+        p.set_cylinder(dyn_cyl, 0.5, 1.0);
+        p.teleport(dyn_cyl, Vec3::new(20.3, 2.0, 0.0));
+
+        for t in 0..60 {
+            p.step(TICK_DT_F32, &mut contacts);
+            let p_rest = p.get_position(s_rest);
+            assert!(
+                (p_rest.y - 2.0).abs() <= 0.03 && (p_rest.x - 0.4).abs() <= 0.03,
+                "{label}: tick {t} resting r=0.3 sphere sank or ejected sideways: {p_rest:?}"
+            );
+            let p_dc = p.get_position(dyn_cyl);
+            assert!(
+                (p_dc.y - 2.0).abs() <= 0.03 && (p_dc.x - 20.3).abs() <= 0.03,
+                "{label}: tick {t} stacked dynamic cylinder sank or ejected: {p_dc:?}"
+            );
+        }
+        let p_fall = p.get_position(s_fall);
+        assert!(
+            (p_fall.y - 2.0).abs() <= 0.03 && (p_fall.x - 10.3).abs() <= 0.03,
+            "{label}: falling r=0.3 sphere failed to settle atop cylinder cap: {p_fall:?}"
+        );
+    }
+
+    #[test]
+    fn fast_f073_f027_permutations_and_f064_post_separation() {
+        // 1. F-073: Sustained zero-damping cylinder cap support under g=-40
+        let mut p_cap = FastDstPhysics::default();
+        run_f073_sustained_cylinder_cap_support_suite(&mut p_cap, "FastDst");
+
+        // 2. F-027: All 4! = 24 creation-order permutations of {A(6.15,static), B(6.2,m100),
+        //    C(7.3,m1), D(8.7,static)} MUST produce bit-identical callback sets & positions
+        //    between 0-filler exhaustive and 21-filler broadphase (incl. D/C/B/A)!
+        let specs: [(u32, f32, f32); 4] = [
+            (1, 0.0, 6.15),   // A static
+            (2, 100.0, 6.2),  // B m=100
+            (3, 1.0, 7.3),    // C m=1
+            (4, 0.0, 8.7),    // D static
+        ];
+        fn permute(items: &mut [usize], start: usize, out: &mut Vec<[usize; 4]>) {
+            if start == items.len() {
+                out.push([items[0], items[1], items[2], items[3]]);
+                return;
+            }
+            for i in start..items.len() {
+                items.swap(start, i);
+                permute(items, start + 1, out);
+                items.swap(start, i);
+            }
+        }
+        let mut perms = Vec::new();
+        permute(&mut [0, 1, 2, 3], 0, &mut perms);
+        assert_eq!(perms.len(), 24);
+
+        for perm in perms {
+            let run = |n_fillers: u32| {
+                let mut p = FastDstPhysics::new(PhysicsCalibration {
+                    substeps_per_tick: 1,
+                    ..PhysicsCalibration::default()
+                });
+                let mut handles = [BodyHandle(0); 4];
+                for &k in &perm {
+                    let (guid, mass, x) = specs[k];
+                    let h = spawn_character(&mut p, guid, mass, 0.5, 1.0, Vec3::new(x, 0.0, 0.0));
+                    p.set_has_collision_callback(h, true);
+                    handles[k] = h;
+                }
+                for i in 0..n_fillers {
+                    spawn_pillar(
+                        &mut p,
+                        500 + i,
+                        0.5,
+                        1.0,
+                        Vec3::new(100.0 + (i as f32) * 20.0, 0.0, 100.0),
+                    );
+                }
+                let mut contacts = Vec::new();
+                p.step(TICK_DT_F32, &mut contacts);
+                let pos: [Vec3; 4] = [
+                    p.get_position(handles[0]),
+                    p.get_position(handles[1]),
+                    p.get_position(handles[2]),
+                    p.get_position(handles[3]),
+                ];
+                (contacts, pos)
+            };
+            let (c_ex, p_ex) = run(0);
+            let (c_bp, p_bp) = run(21);
+            assert_eq!(
+                c_bp, c_ex,
+                "perm {perm:?}: 25-body broadphase callbacks diverged from exhaustive!"
+            );
+            for k in 0..4 {
+                assert_eq!(
+                    (p_bp[k].x.to_bits(), p_bp[k].y.to_bits(), p_bp[k].z.to_bits()),
+                    (p_ex[k].x.to_bits(), p_ex[k].y.to_bits(), p_ex[k].z.to_bits()),
+                    "perm {perm:?} body {k}: broadphase pos {:?} != exhaustive {:?}",
+                    p_bp[k],
+                    p_ex[k]
+                );
+            }
+        }
+
+        // 3. F-064: Post-separation contact witnesses on penetrating unequal-height spheres
+        //    Exact repro: r=1 static sphere at base (0,0,0) [center (0,1,0)] and r=1 dynamic
+        //    sphere at base (0,1,0) [center (0,2,0)] -> separates horizontally by sqrt(3),
+        //    and BOTH world_pos_on_a and world_pos_on_b MUST equal (sqrt(3)/2, 1.5, 0)!
+        let mut p_sep = FastDstPhysics::new(PhysicsCalibration {
+            substeps_per_tick: 1,
+            ..PhysicsCalibration::default()
+        });
+        let s1 = p_sep.create_body(Guid(1));
+        p_sep.set_mass(s1, 0.0);
+        p_sep.set_collision_group(s1, collision::OBSTACLES);
+        p_sep.set_collision_mask(s1, collision::CHARACTERS);
+        p_sep.set_sphere(s1, 1.0);
+        p_sep.set_has_collision_callback(s1, true);
+        p_sep.teleport(s1, Vec3::new(0.0, 0.0, 0.0));
+
+        let s2 = p_sep.create_body(Guid(2));
+        p_sep.set_mass(s2, 10.0);
+        p_sep.set_damping(s2, 5.0);
+        p_sep.set_collision_group(s2, collision::CHARACTERS);
+        p_sep.set_collision_mask(s2, collision::OBSTACLES);
+        p_sep.set_sphere(s2, 1.0);
+        p_sep.set_has_collision_callback(s2, true);
+        p_sep.teleport(s2, Vec3::new(0.0, 1.0, 0.0));
+
+        let mut contacts = Vec::new();
+        p_sep.step(TICK_DT_F32, &mut contacts);
+        let ev = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(1) && c.guid_b == Guid(2))
+            .expect("expected penetrating unequal-height sphere contact");
+        let p2 = p_sep.get_position(s2);
+        assert!(
+            (p2.x.abs() - 3.0_f32.sqrt()).abs() <= 1e-3,
+            "s2 should separate horizontally by sqrt(3): {p2:?}"
+        );
+        let expected_pt = Vec3::new(p2.x * 0.5, 1.5, 0.0);
+        assert!(
+            ev.world_pos_on_a.dist(expected_pt) <= 1e-3
+                && ev.world_pos_on_b.dist(expected_pt) <= 1e-3,
+            "post-separation witnesses must meet at {expected_pt:?}: a={:?} b={:?}",
+            ev.world_pos_on_a,
+            ev.world_pos_on_b
+        );
+        // Normal from B(Guid 2, center (p2.x, 2, 0)) toward A(Guid 1, center (0, 1, 0))
+        let expected_n = Vec3::new(-p2.x * 0.5, -0.5, 0.0);
+        assert!(
+            ev.world_normal_on_b.dist(expected_n) <= 1e-3,
+            "post-separation normal mismatch: got {:?} expected {expected_n:?}",
+            ev.world_normal_on_b
+        );
+
+        // 4. F-064: Penetrating rim contact (sphere r=0.5 at (1.2, 1.7, 0) against cylinder r=1, h=2)
+        //    After horizontal separation to x = 1.0 + sqrt(0.5^2 - 0.2^2) = 1.4583, both
+        //    witnesses MUST coincide at the cylinder rim (1.0, 2.0, 0)!
+        let mut p_rim = FastDstPhysics::new(PhysicsCalibration {
+            substeps_per_tick: 1,
+            ..PhysicsCalibration::default()
+        });
+        let rcyl = p_rim.create_body(Guid(10));
+        p_rim.set_mass(rcyl, 0.0);
+        p_rim.set_collision_group(rcyl, collision::OBSTACLES);
+        p_rim.set_collision_mask(rcyl, collision::CHARACTERS);
+        p_rim.set_cylinder(rcyl, 1.0, 2.0);
+        p_rim.set_has_collision_callback(rcyl, true);
+        p_rim.teleport(rcyl, Vec3::ZERO);
+
+        let rsph = p_rim.create_body(Guid(11));
+        p_rim.set_mass(rsph, 10.0);
+        p_rim.set_damping(rsph, 5.0);
+        p_rim.set_collision_group(rsph, collision::CHARACTERS);
+        p_rim.set_collision_mask(rsph, collision::OBSTACLES);
+        p_rim.set_sphere(rsph, 0.5);
+        p_rim.set_has_collision_callback(rsph, true);
+        // Base y=1.7 -> sphere center y=2.2 (dy = 0.2 above cylinder top y=2.0), radially x=1.2 (penetrating rim)
+        p_rim.teleport(rsph, Vec3::new(1.2, 1.7, 0.0));
+
+        p_rim.step(TICK_DT_F32, &mut contacts);
+        let ev_rim = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(10) && c.guid_b == Guid(11))
+            .expect("expected penetrating rim contact");
+        let rim_pt = Vec3::new(1.0, 2.0, 0.0);
+        assert!(
+            ev_rim.world_pos_on_a.dist(rim_pt) <= 1e-3
+                && ev_rim.world_pos_on_b.dist(rim_pt) <= 1e-3,
+            "post-separation rim witnesses must meet at {rim_pt:?}: a={:?} b={:?}",
+            ev_rim.world_pos_on_a,
+            ev_rim.world_pos_on_b
+        );
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f073_sustained_cylinder_cap_support_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f073_sustained_cylinder_cap_support_suite(&mut bt, "Bullet3");
+    }
 }

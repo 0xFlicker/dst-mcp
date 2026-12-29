@@ -3662,6 +3662,46 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
     );
 }
 
+/// Exclusively created temporary directory owned solely by a single test (`F-071`).
+/// Uses atomic `std::fs::create_dir` (never `create_dir_all`), panicking if creation fails,
+/// so `Drop` can only ever remove the exact directory created by this guard.
+struct OwnedTempDir(PathBuf);
+
+impl OwnedTempDir {
+    fn create_unique(prefix: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..64 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{seq}"));
+            match std::fs::create_dir(&candidate) {
+                Ok(()) => return Self(candidate),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!(
+                    "failed to exclusively create unique temp dir {}: {e}",
+                    candidate.display()
+                ),
+            }
+        }
+        panic!("exhausted unique temp dir attempts for prefix {prefix}");
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for OwnedTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 #[test]
 fn test_f053_and_104_anim_catalog_rejects_missing_or_empty_data_dir_and_covers_offline_wilson() {
     use dst_anim::Facing;
@@ -3669,8 +3709,12 @@ fn test_f053_and_104_anim_catalog_rejects_missing_or_empty_data_dir_and_covers_o
     use dst_rl::load_rl_anim_catalog;
     use dst_world::ShardKind;
 
-    // Missing directory must fail loudly rather than returning an empty catalog.
-    let missing = PathBuf::from("/tmp/dst_rl_definitely_missing_data_dir_999999");
+    // F-071: Exclusively created unique temp dir with scoped RAII cleanup; never touches any
+    // shared/pre-existing temp directory.
+    let owned_dir = OwnedTempDir::create_unique("dst_rl_empty_data_dir");
+
+    // Missing directory (nonexistent child inside exclusively owned parent) must fail loudly.
+    let missing = owned_dir.path().join("definitely_missing_subdir");
     let err = load_rl_anim_catalog(Some(&missing), false, 1, ShardKind::Surface).unwrap_err();
     assert!(
         err.to_string().contains("does not exist"),
@@ -3678,11 +3722,8 @@ fn test_f053_and_104_anim_catalog_rejects_missing_or_empty_data_dir_and_covers_o
     );
 
     // Existing empty directory (0 anim zips) must also fail loudly.
-    let empty_dir = std::env::temp_dir().join("dst_rl_empty_data_dir_test");
-    let _ = std::fs::create_dir_all(&empty_dir);
     let err_empty =
-        load_rl_anim_catalog(Some(&empty_dir), false, 1, ShardKind::Surface).unwrap_err();
-    let _ = std::fs::remove_dir_all(&empty_dir);
+        load_rl_anim_catalog(Some(owned_dir.path()), false, 1, ShardKind::Surface).unwrap_err();
     assert!(
         err_empty.to_string().contains("no DST animation clips found"),
         "expected empty anim catalog error, got: {err_empty}"
@@ -3708,6 +3749,391 @@ fn test_f053_and_104_anim_catalog_rejects_missing_or_empty_data_dir_and_covers_o
             cat.resolve_clip(klei_hash(bank), klei_hash(clip), Facing::Down)
                 .is_some(),
             "#104 anim catalog missing required clip {bank}/{clip}"
+        );
+    }
+}
+
+#[test]
+fn test_f013_r4_refuel_requires_bulbs_item_eligibility_and_normalized_equipped_lantern_ag_lua() {
+    let mut view = ZeroCheatView::default();
+    view.player.inv.has_lantern_carried = false;
+    view.player.inv.lantern_pct = 0.0;
+    view.player.inv.bulb_cnt = 0;
+    view.hazards.push(ClientHazardSnap {
+        guid: Guid(981),
+        prefab: "lantern".to_owned(),
+        x: 2.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        radius: 4.0, // gl_pct = 0.5 -> needs fuel, landed, within 3.2u
+        is_damaging: false,
+        is_light_source: true,
+        is_active_or_landed: true,
+        is_interactable: true,
+        is_destructible: false,
+        can_see: true,
+    });
+
+    let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+    let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
+
+    // 1. Zero bulbs: BOTH masks == 0 AND BOTH translators MUST fail loudly!
+    view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+    view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+    assert_eq!(vm_c[combat_verb::REFUEL_LANTERN as usize], 0);
+    assert_eq!(vm_a[13], 0);
+    assert!(try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view).is_err());
+    assert!(try_translate_ag_action(0, 13, &view).is_err());
+
+    // 2. With bulbs, blocked player item-use states (busy, attacking, crafting, dead) MUST also
+    // disable BOTH masks and fail BOTH translators!
+    view.player.inv.bulb_cnt = 2;
+    for mutate in [
+        (|v: &mut ZeroCheatView| v.player.busy = true) as fn(&mut ZeroCheatView),
+        |v| v.player.attacking = true,
+        |v| v.player.anim = "build_pre".to_owned(),
+        |v| v.player.alive = false,
+    ] {
+        let mut blocked = view.clone();
+        mutate(&mut blocked);
+        blocked.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+        blocked.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+        assert_eq!(vm_c[combat_verb::REFUEL_LANTERN as usize], 0);
+        assert_eq!(vm_a[13], 0);
+        assert!(
+            try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &blocked)
+                .is_err()
+        );
+        assert!(try_translate_ag_action(0, 13, &blocked).is_err());
+    }
+
+    // 3. Full equipped lantern (`hands = "lantern"`, `hands_pct = 1.0`) with raw `inv.lantern_pct = 0.0`
+    // and no ground lantern: carried state normalizes to `(true, 1.0)` across native encoder,
+    // translator, AND `to_ag_frame_json` + unmodified sibling `ag_lua_runtime.lua`!
+    let mut eq_full = ZeroCheatView::default();
+    eq_full.world.sim_t = 1.0;
+    eq_full.world.tick = 30;
+    eq_full.player.hands = Some("lantern".to_owned());
+    eq_full.player.hands_pct = 1.0;
+    eq_full.player.inv.has_lantern_carried = false;
+    eq_full.player.inv.lantern_pct = 0.0;
+    eq_full.player.inv.bulb_cnt = 3;
+
+    assert_eq!(eq_full.carried_lantern_state(), (true, 1.0));
+    eq_full.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+    assert!((obs_a[15] - 1.0).abs() < 1e-6);
+    assert_eq!(vm_a[13], 0);
+    assert!(try_translate_ag_action(0, 13, &eq_full).is_err());
+
+    let fj = eq_full.to_ag_frame_json("f013_r4", &[]);
+    assert_eq!(fj["p"]["has_lantern"], true);
+    assert!((fj["p"]["lantern_pct"].as_f64().unwrap() - 1.0).abs() < 1e-6);
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+    if rt_path.is_file() {
+        let lua = dst_rl::create_isolated_client_lua().unwrap();
+        let src = std::fs::read_to_string(&rt_path).unwrap();
+        let rt: mlua::Table = lua.load(&src).set_name("ag_lua_runtime.lua").eval().unwrap();
+        let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+        let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+        let lua_vm13: u8 = vm_l.raw_get(14).unwrap();
+        assert_eq!(
+            lua_vm13, 0,
+            "F-013: sibling ag_lua_runtime.lua must NOT advertise REFUEL_LANTERN for full equipped lantern"
+        );
+        for (i, &rv) in obs_a.iter().enumerate() {
+            let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+            assert!(
+                (lv - f64::from(rv)).abs() < 1e-3,
+                "F-013 obs[{i}] mismatch: rust={rv} lua={lv}"
+            );
+        }
+        for (i, &rv) in vm_a.iter().enumerate() {
+            let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+            assert_eq!(lv, rv, "F-013 vm[{i}] mismatch: rust={rv} lua={lv}");
+        }
+    } else {
+        skip_or_fail_live("F-013 R4 AG Lua check: sibling ag_lua_runtime.lua not found");
+    }
+}
+
+#[test]
+fn test_f014_r4_ag_lua_and_native_reject_noattack_and_invisible_guardian() {
+    for blocked_tag in ["noattack", "invisible"] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 2.0;
+        view.world.tick = 60;
+        view.player.in_light = true;
+        view.player.hands = Some("hambat".to_owned());
+        view.player.hands_pct = 1.0;
+        view.player.inv.hambat_cnt = 1;
+        view.player.inv.hambat_pct = 1.0;
+        view.mobs.push(ClientEntitySnap {
+            guid: Guid(991),
+            prefab: "minotaur".to_owned(),
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 1.75,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["epic".to_owned(), "hostile".to_owned(), blocked_tag.to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true, // canonical predicate MUST override on noattack/invisible!
+        });
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        let mut tracker = AgV2ObsTracker::new();
+        tracker.encode_frame(&view, &mut obs_r, &mut mm_r, &mut vm_r);
+
+        // Guardian stays visible in obs[36..59], while ATTACK_AG (verb 1) is masked off!
+        assert_eq!(obs_r[36], 1.0, "visible {blocked_tag} Guardian remains in obs[36]");
+        assert_eq!(vm_r[1], 0, "F-014: native ATTACK_AG must be 0 for {blocked_tag} Guardian");
+
+        // Translator must never emit LeftClick(ATTACK) for verb 1.
+        let rpcs = try_translate_ag_action(0, 1, &view).unwrap();
+        assert!(
+            !rpcs.iter().any(|r| matches!(r, ClientRpc::LeftClick { action, .. } if action == "ATTACK")),
+            "F-014: translator emitted ATTACK for {blocked_tag} Guardian: {rpcs:?}"
+        );
+
+        let fj = view.to_ag_frame_json("f014_r4", &[]);
+        assert_eq!(fj["ag"]["can_see"], false);
+        assert_eq!(fj["ag"]["can_hit"], false);
+
+        let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+        if rt_path.is_file() {
+            let lua = dst_rl::create_isolated_client_lua().unwrap();
+            let src = std::fs::read_to_string(&rt_path).unwrap();
+            let rt: mlua::Table = lua.load(&src).set_name("ag_lua_runtime.lua").eval().unwrap();
+            let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+            let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let obs_l: mlua::Table = res.get("obs").unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+            let lua_attack_ag: u8 = vm_l.raw_get(2).unwrap();
+            assert_eq!(
+                lua_attack_ag, 0,
+                "F-014: sibling ag_lua_runtime.lua must disable ATTACK_AG for {blocked_tag} Guardian"
+            );
+            for (i, &rv) in obs_r.iter().enumerate() {
+                let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+                assert!(
+                    (lv - f64::from(rv)).abs() < 1e-3,
+                    "F-014 ({blocked_tag}) obs[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+            for (i, &rv) in vm_r.iter().enumerate() {
+                let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+                assert_eq!(lv, rv, "F-014 ({blocked_tag}) vm[{i}] mismatch: rust={rv} lua={lv}");
+            }
+        } else {
+            skip_or_fail_live("F-014 R4 AG Lua check: sibling ag_lua_runtime.lua not found");
+        }
+    }
+}
+
+#[test]
+fn test_f072_r4_ag_tracker_same_frame_idempotent_and_masked_pool_reset_preserves_untouched_envs() {
+    // Part 1: Direct AgV2ObsTracker same-frame re-encode idempotency.
+    let mut tracker = AgV2ObsTracker::new();
+    let mut view = ZeroCheatView::default();
+    view.world.tick = 0;
+    view.world.sim_t = 0.0;
+    view.player.x = 0.0;
+    view.player.z = 0.0;
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(500),
+        prefab: "minotaur".to_owned(),
+        x: 10.0,
+        y: 0.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 1.75,
+        anim: "run_loop".to_owned(),
+        anim_frame: 0,
+        tags: vec!["epic".to_owned(), "hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+    let mut obs1 = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm1 = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm1 = [0u8; AG_V2_VERB_ACTIONS];
+    tracker.encode_frame(&view, &mut obs1, &mut mm1, &mut vm1);
+
+    // Advance one delivered frame (`dt = 0.1s`): player moves +0.5u in X (vx=+5.0), AG moves -1.0u (vx=-10.0).
+    view.world.tick = 3;
+    view.world.sim_t = 0.1;
+    view.player.x = 0.5;
+    view.mobs[0].x = 9.0;
+    tracker.encode_frame(&view, &mut obs1, &mut mm1, &mut vm1);
+    assert!((obs1[3] - (5.0 / 6.0)).abs() < 1e-4);
+    assert!((obs1[42] - (-10.0 / 18.0)).abs() < 1e-4);
+
+    // Re-encoding the exact same delivered frame MUST be bit-for-bit identical (no velocity zeroing!).
+    let mut obs2 = [0.0f32; AG_V2_OBS_DIM];
+    let mut mm2 = [0u8; AG_V2_MOVE_ACTIONS];
+    let mut vm2 = [0u8; AG_V2_VERB_ACTIONS];
+    tracker.encode_frame(&view, &mut obs2, &mut mm2, &mut vm2);
+    assert_eq!(obs1, obs2, "F-072: re-encoding same delivered frame mutated obs");
+    assert_eq!(mm1, mm2);
+    assert_eq!(vm1, vm2);
+
+    // Part 2: Rust SimPool::reset with partial mask [1, 0] preserves worker 1 bit-for-bit.
+    let mut pool = SimPool::new(SimPoolConfig {
+        num_envs: 2,
+        mode: PoolMode::AgV2,
+        base_seed: 123,
+        ticks_per_step: 2,
+        max_episode_steps: 200,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    let mut rews = [0.0f32; 2];
+    let mut dones = [0u8; 2];
+    for _ in 0..3 {
+        pool.step(&[1, 1], &[0, 0], &mut rews, &mut dones).unwrap();
+    }
+    let obs_dim = pool.obs_dim();
+    let move_dim = pool.move_dim();
+    let verb_dim = pool.verb_dim();
+    let worker1_obs_before = pool.obs_buffer()[obs_dim..2 * obs_dim].to_vec();
+    let worker1_mm_before = pool.move_mask_buffer()[move_dim..2 * move_dim].to_vec();
+    let worker1_vm_before = pool.verb_mask_buffer()[verb_dim..2 * verb_dim].to_vec();
+    assert!(
+        worker1_obs_before[3].abs() > 0.1 || worker1_obs_before[4].abs() > 0.1,
+        "expected non-zero finite-diff player velocity before partial reset, got ({}, {})",
+        worker1_obs_before[3],
+        worker1_obs_before[4]
+    );
+
+    pool.reset(Some(&[1, 0]), None).unwrap();
+    assert_eq!(pool.obs_buffer()[3], 0.0, "reset worker 0 must have zero velocity");
+    assert_eq!(
+        &pool.obs_buffer()[obs_dim..2 * obs_dim],
+        worker1_obs_before.as_slice(),
+        "F-072: partial reset altered untouched worker 1 observations!"
+    );
+    assert_eq!(
+        &pool.move_mask_buffer()[move_dim..2 * move_dim],
+        worker1_mm_before.as_slice()
+    );
+    assert_eq!(
+        &pool.verb_mask_buffer()[verb_dim..2 * verb_dim],
+        worker1_vm_before.as_slice()
+    );
+
+    // Part 3: C-ABI `dst_pool_reset` with partial mask [1, 0] preserves worker 1 bit-for-bit.
+    unsafe {
+        let handle = dst_pool_create(2, 1, 123);
+        assert!(!handle.is_null());
+        let moves = [1u8, 1u8];
+        let verbs = [0u8, 0u8];
+        let mut c_rews = [0.0f32; 2];
+        let mut c_dones = [0u8; 2];
+        for _ in 0..3 {
+            assert_eq!(
+                dst_pool_step(
+                    handle,
+                    moves.as_ptr(),
+                    verbs.as_ptr(),
+                    c_rews.as_mut_ptr(),
+                    c_dones.as_mut_ptr(),
+                ),
+                0
+            );
+        }
+        let c_obs_dim = dst_pool_obs_dim(handle) as usize;
+        let obs_ptr = dst_pool_obs_ptr(handle);
+        let mm_ptr = dst_pool_move_mask_ptr(handle);
+        let vm_ptr = dst_pool_mask_ptr(handle);
+        let w1_obs_before = std::slice::from_raw_parts(obs_ptr.add(c_obs_dim), c_obs_dim).to_vec();
+        let w1_mm_before =
+            std::slice::from_raw_parts(mm_ptr.add(AG_V2_MOVE_ACTIONS), AG_V2_MOVE_ACTIONS).to_vec();
+        let w1_vm_before =
+            std::slice::from_raw_parts(vm_ptr.add(AG_V2_VERB_ACTIONS), AG_V2_VERB_ACTIONS).to_vec();
+        assert!(w1_obs_before[3].abs() > 0.1 || w1_obs_before[4].abs() > 0.1);
+
+        let mask = [1u8, 0u8];
+        assert_eq!(dst_pool_reset(handle, mask.as_ptr(), std::ptr::null()), 0);
+        let w1_obs_after = std::slice::from_raw_parts(obs_ptr.add(c_obs_dim), c_obs_dim);
+        let w1_mm_after =
+            std::slice::from_raw_parts(mm_ptr.add(AG_V2_MOVE_ACTIONS), AG_V2_MOVE_ACTIONS);
+        let w1_vm_after =
+            std::slice::from_raw_parts(vm_ptr.add(AG_V2_VERB_ACTIONS), AG_V2_VERB_ACTIONS);
+        assert_eq!(w1_obs_after, w1_obs_before.as_slice());
+        assert_eq!(w1_mm_after, w1_mm_before.as_slice());
+        assert_eq!(w1_vm_after, w1_vm_before.as_slice());
+        dst_pool_destroy(handle);
+    }
+}
+
+#[test]
+fn test_f076_r4_cli_rejects_data_dir_without_scripts_zip() {
+    let bin = env!("CARGO_BIN_EXE_dst-sim-cli");
+    for args in [
+        &[
+            "combat-trial",
+            "--runtime",
+            "rt.lua",
+            "--weights",
+            "w.lua",
+            "--data-dir",
+            "/nonexistent",
+        ][..],
+        &[
+            "ag-trial",
+            "--runtime",
+            "rt.lua",
+            "--weights",
+            "w.lua",
+            "--data-dir",
+            "/nonexistent",
+        ][..],
+        &["mapunet-trial", "--npz", "map.npz", "--data-dir", "/nonexistent"][..],
+    ] {
+        let out = std::process::Command::new(bin).args(args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "F-076: dst-sim-cli {args:?} unexpectedly succeeded without --scripts-zip"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("--scripts-zip"),
+            "F-076: expected --scripts-zip error in stderr for {args:?}, got: {stderr}"
         );
     }
 }

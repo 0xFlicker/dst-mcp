@@ -58,6 +58,9 @@ pub struct EntityRecord {
 
     // Attached native component state & handles
     pub anim_state: Option<AnimState>,
+    /// Raw Lua byte strings for lossless `SetBuild`/`GetBuild` & `SetSkin`/`GetSkinBuild` round-trips (`F-075`).
+    pub anim_build_raw: Vec<u8>,
+    pub anim_skin_raw: Vec<u8>,
     pub physics_body: Option<BodyHandle>,
     pub has_light: bool,
     pub has_light_watcher: bool,
@@ -121,6 +124,8 @@ impl EntityRecord {
             classified_target: None,
             player_colour: [1.0, 1.0, 1.0, 1.0],
             anim_state: None,
+            anim_build_raw: Vec::new(),
+            anim_skin_raw: Vec::new(),
             physics_body: None,
             has_light: false,
             has_light_watcher: false,

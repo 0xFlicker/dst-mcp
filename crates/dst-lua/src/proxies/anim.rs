@@ -60,57 +60,88 @@ impl UserData for AnimStateProxy {
         });
 
         methods.add_method("SetBuild", |_, this, build: mlua::String| {
+            let raw = build.as_bytes().to_vec();
+            let h = klei_hash_bytes(&raw);
+            let display = build.to_string_lossy();
+            if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
+                rec.anim_build_raw = raw;
+                if let Some(anim) = rec.anim_state.as_mut() {
+                    anim.set_build(h, display);
+                }
+            }
+            Ok(())
+        });
+
+        methods.add_method("GetBuild", |lua, this, ()| {
+            let st = this.state.borrow();
+            let bytes = st
+                .entities
+                .get(this.guid)
+                .map(|r| {
+                    if !r.anim_build_raw.is_empty() {
+                        r.anim_build_raw.as_slice()
+                    } else {
+                        r.anim_state
+                            .as_ref()
+                            .map_or(&[][..], |a| a.get_build().as_bytes())
+                    }
+                })
+                .unwrap_or(&[]);
+            lua.create_string(bytes)
+        });
+
+        methods.add_method(
+            "SetSkin",
+            |_, this, (skin_build, _base_build): (mlua::String, Option<mlua::String>)| {
+                let raw = skin_build.as_bytes().to_vec();
+                let h = klei_hash_bytes(&raw);
+                let display = skin_build.to_string_lossy();
+                if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
+                    rec.anim_skin_raw = raw;
+                    if let Some(anim) = rec.anim_state.as_mut() {
+                        anim.skin_build_hash = h;
+                        anim.skin_build_name = display;
+                    }
+                }
+                Ok(())
+            },
+        );
+
+        methods.add_method("GetSkinBuild", |lua, this, ()| {
+            let st = this.state.borrow();
+            let bytes = st
+                .entities
+                .get(this.guid)
+                .map(|r| {
+                    if !r.anim_skin_raw.is_empty() {
+                        r.anim_skin_raw.as_slice()
+                    } else {
+                        r.anim_state
+                            .as_ref()
+                            .map_or(&[][..], |a| a.get_skin_build().as_bytes())
+                    }
+                })
+                .unwrap_or(&[]);
+            lua.create_string(bytes)
+        });
+
+        methods.add_method("IsSkinBuild", |_, this, build: mlua::String| {
             let h = klei_hash_bytes(&build.as_bytes());
-            let name = build.to_string_lossy();
-            if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
-                if let Some(anim) = rec.anim_state.as_mut() {
-                    anim.set_build(h, name);
-                }
-            }
-            Ok(())
-        });
-
-        methods.add_method("GetBuild", |_, this, ()| {
-            let b = this
-                .state
-                .borrow()
-                .entities
-                .get(this.guid)
-                .and_then(|r| r.anim_state.as_ref())
-                .map(|a| a.get_build().to_owned())
-                .unwrap_or_default();
-            Ok(b)
-        });
-
-        methods.add_method("SetSkin", |_, this, (skin_build, _base_build): (String, Option<String>)| {
-            if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
-                if let Some(anim) = rec.anim_state.as_mut() {
-                    anim.set_skin(skin_build);
-                }
-            }
-            Ok(())
-        });
-
-        methods.add_method("GetSkinBuild", |_, this, ()| {
-            let s = this
-                .state
-                .borrow()
-                .entities
-                .get(this.guid)
-                .and_then(|r| r.anim_state.as_ref())
-                .map(|a| a.get_skin_build().to_owned())
-                .unwrap_or_default();
-            Ok(s)
-        });
-
-        methods.add_method("IsSkinBuild", |_, this, build: String| {
             let eq = this
                 .state
                 .borrow()
                 .entities
                 .get(this.guid)
-                .and_then(|r| r.anim_state.as_ref())
-                .is_some_and(|a| a.is_skin_build(&build));
+                .is_some_and(|r| {
+                    let has_skin = !r.anim_skin_raw.is_empty()
+                        || r.anim_state
+                            .as_ref()
+                            .is_some_and(|a| !a.get_skin_build().is_empty());
+                    has_skin
+                        && r.anim_state
+                            .as_ref()
+                            .is_some_and(|a| a.skin_build_hash == h)
+                });
             Ok(eq)
         });
 

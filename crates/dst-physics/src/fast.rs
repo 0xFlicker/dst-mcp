@@ -14,6 +14,8 @@ use crate::{BodyHandle, CollisionShape, ContactEvent, PhysicsBackend, PhysicsCal
 use dst_core::{collision, Guid, TileWallSegment, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 
 const BROADPHASE_CELL: f32 = 8.0;
 const INV_BROADPHASE_CELL: f32 = 1.0 / BROADPHASE_CELL;
@@ -164,10 +166,14 @@ impl FastBody {
 
 #[derive(Clone, Copy)]
 struct PrimitiveContact {
-    /// Unit contact normal pointing from body B toward body A.
-    normal: Vec3,
-    /// Horizontal separation radius (`> 0` for side/slanted contacts; `0` for pure vertical-cap contacts).
+    /// Separation/impulse direction pointing from body B toward body A.
+    sep_normal: Vec3,
+    /// True 3D geometric surface normal pointing from body B toward body A (for callbacks).
+    contact_normal: Vec3,
+    /// Horizontal separation radius (`> 0` for side/slanted contacts; `0` for vertical-cap contacts).
     min_d_xz: f32,
+    /// Non-negative vertical penetration depth along `sep_normal.y` for penetrating cap contacts.
+    pen_y: f32,
     /// Exact 3D surface contact point on body A.
     pos_a: Vec3,
     /// Exact 3D surface contact point on body B.
@@ -253,8 +259,8 @@ pub struct FastDstPhysics {
     broad_grid: FxHashMap<(i32, i32), SmallVec<[usize; 8]>>,
     body_cells: Vec<(i32, i32, i32, i32)>,
     candidate_pairs: Vec<(usize, usize)>,
+    pair_heap: BinaryHeap<Reverse<(usize, usize)>>,
     pass_seen_pairs: FxHashSet<(usize, usize)>,
-    followup_pairs: Vec<(usize, usize)>,
 }
 
 impl Default for FastDstPhysics {
@@ -281,8 +287,8 @@ impl FastDstPhysics {
             broad_grid: FxHashMap::default(),
             body_cells: Vec::with_capacity(128),
             candidate_pairs: Vec::with_capacity(256),
+            pair_heap: BinaryHeap::with_capacity(256),
             pass_seen_pairs: FxHashSet::default(),
-            followup_pairs: Vec::with_capacity(64),
         }
     }
 
@@ -373,8 +379,8 @@ impl FastDstPhysics {
     }
 
     /// Helper for Cylinder `cyl` (body B) vs Capsule/Sphere `cap` (body A).
-    /// Returns contact normal pointing from `cyl` toward `cap`, exact 3D surface contact points
-    /// (`pos_a` on `cap`, `pos_b` on `cyl`), and tolerance-aware vertical vs horizontal separation.
+    /// Returns separation normal, 3D surface normal, vertical/horizontal penetration, and exact 3D
+    /// surface contact points (`pos_a` on `cap`, `pos_b` on `cyl`).
     #[inline]
     fn detect_cap_vs_cyl(cap: &FastBody, cyl: &FastBody) -> Option<PrimitiveContact> {
         let (c_lo, c_hi) = cyl.vertical_core_interval();
@@ -396,17 +402,22 @@ impl FastDstPhysics {
 
         if d_xz <= cyl.radius {
             if abs_dy > 0.0 {
-                // Directly above top cap or below bottom cap of cylinder: exact pure-vertical
-                // contact even if float rounding makes abs_dy slightly < cap.radius!
+                // Directly above top cap or below bottom cap of cylinder: pure vertical cap
+                // contact with signed vertical depenetration (`pen_y`) so spheres/capsules stay
+                // supported under normal zero-damping gravity instead of sinking into the barrel.
                 if abs_dy > cap.radius + CONTACT_TOL {
                     return None;
                 }
                 let ny = if dy > 0.0 { 1.0 } else { -1.0 };
+                let pen_y = (cap.radius - abs_dy).max(0.0);
                 let pos_cyl = Vec3::new(cap.pos.x, y_c, cap.pos.z);
                 let pos_cap = Vec3::new(cap.pos.x, y_s - ny * cap.radius, cap.pos.z);
+                let n = Vec3::new(0.0, ny, 0.0);
                 return Some(PrimitiveContact {
-                    normal: Vec3::new(0.0, ny, 0.0),
+                    sep_normal: n,
+                    contact_normal: n,
                     min_d_xz: 0.0,
+                    pen_y,
                     pos_a: pos_cap,
                     pos_b: pos_cyl,
                 });
@@ -419,9 +430,12 @@ impl FastDstPhysics {
             };
             let pos_cyl = Vec3::new(cyl.pos.x + nx * cyl.radius, y_c, cyl.pos.z + nz * cyl.radius);
             let pos_cap = Vec3::new(cap.pos.x - nx * cap.radius, y_s, cap.pos.z - nz * cap.radius);
+            let n = Vec3::new(nx, 0.0, nz);
             return Some(PrimitiveContact {
-                normal: Vec3::new(nx, 0.0, nz),
+                sep_normal: n,
+                contact_normal: n,
                 min_d_xz: cyl.radius + cap.radius,
+                pen_y: 0.0,
                 pos_a: pos_cap,
                 pos_b: pos_cyl,
             });
@@ -442,10 +456,14 @@ impl FastDstPhysics {
         if abs_dy >= cap.radius - CONTACT_TOL && rad_gap <= CONTACT_TOL {
             // Sphere/capsule sitting right on top/bottom cylinder rim within tolerance
             let ny = if dy >= 0.0 { 1.0 } else { -1.0 };
+            let pen_y = (cap.radius - abs_dy).max(0.0);
             let pos_cap = Vec3::new(cap.pos.x, y_s - ny * cap.radius, cap.pos.z);
+            let n = Vec3::new(0.0, ny, 0.0);
             return Some(PrimitiveContact {
-                normal: Vec3::new(0.0, ny, 0.0),
+                sep_normal: n,
+                contact_normal: n,
                 min_d_xz: 0.0,
+                pen_y,
                 pos_a: pos_cap,
                 pos_b: pos_cyl,
             });
@@ -459,16 +477,18 @@ impl FastDstPhysics {
         let pos_cap = Vec3::new(cap.pos.x, y_s, cap.pos.z) - n3 * cap.radius;
         let min_d_xz = cyl.radius + (cap.radius * cap.radius - dy * dy).max(0.0).sqrt();
         Some(PrimitiveContact {
-            normal: Vec3::new(ux, 0.0, uz),
+            sep_normal: Vec3::new(ux, 0.0, uz),
+            contact_normal: n3,
             min_d_xz,
+            pen_y: 0.0,
             pos_a: pos_cap,
             pos_b: pos_cyl,
         })
     }
 
     /// Exact 3D primitive contact detection accounting for vertical hemisphere tucking
-    /// (`LIVE_DST_MEASUREMENTS.md` §5.4), float-rounding-safe vertical tangency (`F-027`),
-    /// and true 3D surface contact points (`F-064`).
+    /// (`LIVE_DST_MEASUREMENTS.md` §5.4), signed vertical cap depenetration (`F-073`),
+    /// tolerance-aware vertical tangency (`F-027`), and true 3D surface contact points (`F-064`).
     #[inline]
     fn detect_primitive_contact(a: &FastBody, b: &FastBody) -> Option<PrimitiveContact> {
         let r_sum = a.radius + b.radius;
@@ -493,8 +513,11 @@ impl FastDstPhysics {
             if v_gap > CONTACT_TOL {
                 return None;
             }
-            if v_gap >= -CONTACT_TOL {
-                // Pure vertical cap contact (tolerance-aware against float rounding)
+            let pen_v = (-v_gap).max(0.0);
+            let pen_h = (r_sum - d_xz).max(0.0);
+            // Resolve vertically on cap tangency or when vertical overlap is strictly shallower
+            // than horizontal overlap (minimum-translation axis, supporting stacked cylinders under gravity).
+            if v_gap >= -CONTACT_TOL || (d_xz < r_sum && pen_v <= pen_h) {
                 let a_above = gap_ab >= gap_ba;
                 let ny = if a_above { 1.0 } else { -1.0 };
                 let (sx, sz) = if d_xz <= 1e-6 {
@@ -508,9 +531,12 @@ impl FastDstPhysics {
                     (b.pos.x + ux * t, b.pos.z + uz * t)
                 };
                 let (ya, yb) = if a_above { (a_lo, b_hi) } else { (a_hi, b_lo) };
+                let n = Vec3::new(0.0, ny, 0.0);
                 return Some(PrimitiveContact {
-                    normal: Vec3::new(0.0, ny, 0.0),
+                    sep_normal: n,
+                    contact_normal: n,
                     min_d_xz: 0.0,
+                    pen_y: pen_v,
                     pos_a: Vec3::new(sx, ya, sz),
                     pos_b: Vec3::new(sx, yb, sz),
                 });
@@ -521,9 +547,12 @@ impl FastDstPhysics {
                 (1.0, 0.0)
             };
             let cy = 0.5 * (a_lo.max(b_lo) + a_hi.min(b_hi));
+            let n = Vec3::new(nx, 0.0, nz);
             return Some(PrimitiveContact {
-                normal: Vec3::new(nx, 0.0, nz),
+                sep_normal: n,
+                contact_normal: n,
                 min_d_xz: r_sum,
+                pen_y: 0.0,
                 pos_a: Vec3::new(a.pos.x - nx * a.radius, cy, a.pos.z - nz * a.radius),
                 pos_b: Vec3::new(b.pos.x + nx * b.radius, cy, b.pos.z + nz * b.radius),
             });
@@ -534,8 +563,10 @@ impl FastDstPhysics {
         }
         if is_cyl_a {
             return Self::detect_cap_vs_cyl(b, a).map(|c| PrimitiveContact {
-                normal: -c.normal,
+                sep_normal: -c.sep_normal,
+                contact_normal: -c.contact_normal,
                 min_d_xz: c.min_d_xz,
+                pen_y: c.pen_y,
                 pos_a: c.pos_b,
                 pos_b: c.pos_a,
             });
@@ -570,9 +601,13 @@ impl FastDstPhysics {
 
         if dy.abs() >= r_sum - CONTACT_TOL && d_xz <= CONTACT_TOL {
             let ny = if dy >= 0.0 { 1.0 } else { -1.0 };
+            let pen_y = (r_sum - dy.abs()).max(0.0);
+            let n = Vec3::new(0.0, ny, 0.0);
             return Some(PrimitiveContact {
-                normal: Vec3::new(0.0, ny, 0.0),
+                sep_normal: n,
+                contact_normal: n,
                 min_d_xz: 0.0,
+                pen_y,
                 pos_a,
                 pos_b,
             });
@@ -584,8 +619,10 @@ impl FastDstPhysics {
             (1.0, 0.0)
         };
         Some(PrimitiveContact {
-            normal: Vec3::new(nx, 0.0, nz),
+            sep_normal: Vec3::new(nx, 0.0, nz),
+            contact_normal: n3,
             min_d_xz,
+            pen_y: 0.0,
             pos_a,
             pos_b,
         })
@@ -602,21 +639,21 @@ impl FastDstPhysics {
         )
     }
 
-    fn build_candidate_pairs(&mut self) {
+    fn build_exhaustive_pairs(&mut self) {
         self.candidate_pairs.clear();
         let n = self.active_list.len();
-        if n <= BROADPHASE_THRESHOLD {
-            for ai in 0..n {
-                let i = self.active_list[ai];
-                for bi in (ai + 1)..n {
-                    let j = self.active_list[bi];
-                    self.candidate_pairs.push((i, j));
-                }
+        for ai in 0..n {
+            let i = self.active_list[ai];
+            for bi in (ai + 1)..n {
+                let j = self.active_list[bi];
+                self.candidate_pairs.push((i, j));
             }
-            return;
         }
+    }
 
+    fn build_broadphase_heap(&mut self) {
         self.broad_grid.clear();
+        self.pair_heap.clear();
         self.pass_seen_pairs.clear();
         self.body_cells.resize(self.bodies.len(), (0, -1, 0, -1));
         for &idx in &self.active_list {
@@ -636,46 +673,37 @@ impl FastDstPhysics {
                 for bi in (ai + 1)..m {
                     let j = bucket[bi];
                     let pair = if i < j { (i, j) } else { (j, i) };
-                    self.candidate_pairs.push(pair);
+                    if self.pass_seen_pairs.insert(pair) {
+                        self.pair_heap.push(Reverse(pair));
+                    }
                 }
             }
         }
-        self.candidate_pairs.sort_unstable();
-        self.candidate_pairs.dedup();
-        for &pair in &self.candidate_pairs {
-            self.pass_seen_pairs.insert(pair);
-        }
     }
 
-    /// Updates `broad_grid` when a solver positional correction moves `idx` into new grid cells,
-    /// queuing any newly co-celled pairs for same-pass resolution so broadphase matches exhaustive.
-    fn refresh_broadphase_body(&mut self, idx: usize) {
+    /// Updates `broad_grid` when a solver positional correction moves `idx` into new grid cells.
+    /// Any newly co-celled pair strictly AFTER `current_pair` in lexicographic order is inserted
+    /// into `pair_heap`, guaranteeing 100% identical pair-visit order to the exhaustive solver.
+    fn refresh_broadphase_body(&mut self, idx: usize, current_pair: (usize, usize)) {
         let new_rect = Self::cell_rect(&self.bodies[idx]);
-        let old_rect = self.body_cells[idx];
-        if new_rect == old_rect {
+        if new_rect == self.body_cells[idx] {
             return;
         }
         self.body_cells[idx] = new_rect;
-        let (omin_x, omax_x, omin_z, omax_z) = old_rect;
         let (nmin_x, nmax_x, nmin_z, nmax_z) = new_rect;
         for cz in nmin_z..=nmax_z {
             for cx in nmin_x..=nmax_x {
-                if cx >= omin_x && cx <= omax_x && cz >= omin_z && cz <= omax_z {
+                let bucket = self.broad_grid.entry((cx, cz)).or_default();
+                if bucket.contains(&idx) {
                     continue;
                 }
-                let bucket = self.broad_grid.entry((cx, cz)).or_default();
                 for &other in bucket.iter() {
-                    if other == idx {
-                        continue;
-                    }
                     let pair = if idx < other { (idx, other) } else { (other, idx) };
-                    if self.pass_seen_pairs.insert(pair) {
-                        self.followup_pairs.push(pair);
+                    if pair > current_pair && self.pass_seen_pairs.insert(pair) {
+                        self.pair_heap.push(Reverse(pair));
                     }
                 }
-                if !bucket.contains(&idx) {
-                    bucket.push(idx);
-                }
+                bucket.push(idx);
             }
         }
     }
@@ -708,7 +736,7 @@ impl FastDstPhysics {
                 let prev = self.bodies[j].pos;
                 self.resolve_body_vs_trimesh(j, i, mesh_id as usize, sub_events);
                 if use_broadphase && self.bodies[j].pos != prev {
-                    self.refresh_broadphase_body(j);
+                    self.refresh_broadphase_body(j, (i, j));
                 }
                 return;
             }
@@ -716,7 +744,7 @@ impl FastDstPhysics {
                 let prev = self.bodies[i].pos;
                 self.resolve_body_vs_trimesh(i, j, mesh_id as usize, sub_events);
                 if use_broadphase && self.bodies[i].pos != prev {
-                    self.refresh_broadphase_body(i);
+                    self.refresh_broadphase_body(i, (i, j));
                 }
                 return;
             }
@@ -733,8 +761,6 @@ impl FastDstPhysics {
 
         let mut moved_i = false;
         let mut moved_j = false;
-        let mut pos_a = c.pos_a;
-        let mut pos_b = c.pos_b;
 
         if c.min_d_xz > 0.0 {
             let dx = self.bodies[i].pos.x - self.bodies[j].pos.x;
@@ -742,42 +768,54 @@ impl FastDstPhysics {
             let d = dx.hypot(dz);
             if d < c.min_d_xz {
                 let pen = c.min_d_xz - d;
-                let shift_i_x = c.normal.x * pen * wa;
-                let shift_i_z = c.normal.z * pen * wa;
-                let shift_j_x = -c.normal.x * pen * wb;
-                let shift_j_z = -c.normal.z * pen * wb;
                 if wa > 0.0 {
-                    self.bodies[i].pos.x += shift_i_x;
-                    self.bodies[i].pos.z += shift_i_z;
-                    pos_a.x += shift_i_x;
-                    pos_a.z += shift_i_z;
+                    self.bodies[i].pos.x += c.sep_normal.x * pen * wa;
+                    self.bodies[i].pos.z += c.sep_normal.z * pen * wa;
                     moved_i = true;
                 }
                 if wb > 0.0 {
-                    self.bodies[j].pos.x += shift_j_x;
-                    self.bodies[j].pos.z += shift_j_z;
-                    pos_b.x += shift_j_x;
-                    pos_b.z += shift_j_z;
+                    self.bodies[j].pos.x -= c.sep_normal.x * pen * wb;
+                    self.bodies[j].pos.z -= c.sep_normal.z * pen * wb;
                     moved_j = true;
                 }
+            }
+        } else if c.pen_y > 0.0 {
+            // Vertical cap/pole depenetration along `sep_normal.y` (`F-073`)
+            if wa > 0.0 {
+                self.bodies[i].pos.y += c.sep_normal.y * c.pen_y * wa;
+                moved_i = true;
+            }
+            if wb > 0.0 {
+                self.bodies[j].pos.y -= c.sep_normal.y * c.pen_y * wb;
+                moved_j = true;
             }
         }
 
         // Normal velocity impulse (smooth sliding for e=0, elastic bounce for e>0)
         let rv = self.bodies[i].vel - self.bodies[j].vel;
-        let vn = rv.x * c.normal.x + rv.y * c.normal.y + rv.z * c.normal.z;
+        let vn = rv.x * c.sep_normal.x + rv.y * c.sep_normal.y + rv.z * c.sep_normal.z;
         if vn < 0.0 {
-            let e = (self.bodies[i].restitution * self.bodies[j].restitution).clamp(0.0, 1.0);
+            let mut e = (self.bodies[i].restitution * self.bodies[j].restitution).clamp(0.0, 1.0);
+            // Small resting threshold on vertical cap support prevents micro-bounces forever
+            if c.sep_normal.y != 0.0 && (-vn * e) <= 0.25 {
+                e = 0.0;
+            }
             let impulse = -(1.0 + e) * vn;
-            self.bodies[i].vel.x += c.normal.x * impulse * wa;
-            self.bodies[i].vel.y += c.normal.y * impulse * wa;
-            self.bodies[i].vel.z += c.normal.z * impulse * wa;
-            self.bodies[j].vel.x -= c.normal.x * impulse * wb;
-            self.bodies[j].vel.y -= c.normal.y * impulse * wb;
-            self.bodies[j].vel.z -= c.normal.z * impulse * wb;
+            self.bodies[i].vel.x += c.sep_normal.x * impulse * wa;
+            self.bodies[i].vel.y += c.sep_normal.y * impulse * wa;
+            self.bodies[i].vel.z += c.sep_normal.z * impulse * wa;
+            self.bodies[j].vel.x -= c.sep_normal.x * impulse * wb;
+            self.bodies[j].vel.y -= c.sep_normal.y * impulse * wb;
+            self.bodies[j].vel.z -= c.sep_normal.z * impulse * wb;
         }
 
         if self.bodies[i].has_callback || self.bodies[j].has_callback {
+            // Recompute exact surface witnesses & 3D normal from post-separation positions (`F-064`)
+            let cb_c = if moved_i || moved_j {
+                Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j]).unwrap_or(c)
+            } else {
+                c
+            };
             let guid_a = self.bodies[i].guid;
             let guid_b = self.bodies[j].guid;
             let pre_a = self.bodies[i].pre_vel;
@@ -788,9 +826,9 @@ impl FastDstPhysics {
                 RawContact {
                     guid_a,
                     guid_b,
-                    pos_a,
-                    pos_b,
-                    normal_b: c.normal,
+                    pos_a: cb_c.pos_a,
+                    pos_b: cb_c.pos_b,
+                    normal_b: cb_c.contact_normal,
                     pre_a,
                     pre_b,
                     post_a,
@@ -802,10 +840,10 @@ impl FastDstPhysics {
 
         if use_broadphase {
             if moved_i {
-                self.refresh_broadphase_body(i);
+                self.refresh_broadphase_body(i, (i, j));
             }
             if moved_j {
-                self.refresh_broadphase_body(j);
+                self.refresh_broadphase_body(j, (i, j));
             }
         }
     }
@@ -919,32 +957,27 @@ impl FastDstPhysics {
         }
 
         // 3. Body-vs-body collisions (2 Gauss-Seidel iterations)
-        // When broadphase is active (> BROADPHASE_THRESHOLD), rebuild between passes AND live-update
-        // moved bodies' grid cells during each pass so multi-hop chain contacts created mid-pass
-        // (including pass 1!) match the exhaustive path's exact callback set.
+        // When broadphase is active (> BROADPHASE_THRESHOLD), traverse candidate pairs via a
+        // lexicographic min-heap (`pair_heap`). Whenever a correction moves a body into a new grid
+        // cell, newly discovered pairs strictly greater than `current_pair` enter the heap at their
+        // exact lexicographic position — mathematically identical to exhaustive traversal (`F-027`).
         let mut sub_events: Vec<ContactEvent> = Vec::new();
         let use_broadphase = self.active_list.len() > BROADPHASE_THRESHOLD;
 
-        for iter in 0..2 {
-            if iter == 0 || use_broadphase {
-                self.build_candidate_pairs();
-            }
-            self.followup_pairs.clear();
+        if !use_broadphase {
+            self.build_exhaustive_pairs();
             let n_pairs = self.candidate_pairs.len();
-            for p_idx in 0..n_pairs {
-                let (i, j) = self.candidate_pairs[p_idx];
-                self.resolve_pair(i, j, use_broadphase, &mut sub_events);
+            for _iter in 0..2 {
+                for p_idx in 0..n_pairs {
+                    let (i, j) = self.candidate_pairs[p_idx];
+                    self.resolve_pair(i, j, false, &mut sub_events);
+                }
             }
-            if use_broadphase {
-                let mut wave = 0usize;
-                while !self.followup_pairs.is_empty() && wave < 8 {
-                    wave += 1;
-                    let mut batch = std::mem::take(&mut self.followup_pairs);
-                    batch.sort_unstable();
-                    batch.dedup();
-                    for (i, j) in batch {
-                        self.resolve_pair(i, j, true, &mut sub_events);
-                    }
+        } else {
+            for _iter in 0..2 {
+                self.build_broadphase_heap();
+                while let Some(Reverse((i, j))) = self.pair_heap.pop() {
+                    self.resolve_pair(i, j, true, &mut sub_events);
                 }
             }
         }

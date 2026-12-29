@@ -1,8 +1,10 @@
 use crate::error::LuaHostError;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cell::Cell;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
+use std::rc::Rc;
 use zip::ZipArchive;
 
 /// Maximum number of raw ZIP central-directory entries permitted in a loaded `scripts.zip`.
@@ -20,8 +22,46 @@ const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
 const ZIP64_LOC_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x07];
 const ZIP64_EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x06, 0x06];
 const CD_FILE_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+/// ZIP64 Extended Information Extra Field tag (APPNOTE 4.5.3).
+const EXTRA_TAG_ZIP64: u16 = 0x0001;
 /// Info-ZIP Unicode Path Extra Field tag (APPNOTE 4.6.9, applied by `zip 7.4.0` `read.rs:1681`).
 const EXTRA_TAG_UNICODE_PATH: u16 = 0x7075;
+/// General purpose bit 11: filename & comment are UTF-8 (otherwise IBM CP437, `zip 7.4.0 read.rs:1452`).
+const FLAG_UTF8_ENCODING: u16 = 1 << 11;
+
+/// Exact IBM CP437 upper-half table (`0x80..=0xFF`) matching `zip 7.4.0` `cp437.rs:33-165` (`F-074`).
+const CP437_HIGH: [char; 128] = [
+    '\u{00c7}', '\u{00fc}', '\u{00e9}', '\u{00e2}', '\u{00e4}', '\u{00e0}', '\u{00e5}', '\u{00e7}',
+    '\u{00ea}', '\u{00eb}', '\u{00e8}', '\u{00ef}', '\u{00ee}', '\u{00ec}', '\u{00c4}', '\u{00c5}',
+    '\u{00c9}', '\u{00e6}', '\u{00c6}', '\u{00f4}', '\u{00f6}', '\u{00f2}', '\u{00fb}', '\u{00f9}',
+    '\u{00ff}', '\u{00d6}', '\u{00dc}', '\u{00a2}', '\u{00a3}', '\u{00a5}', '\u{20a7}', '\u{0192}',
+    '\u{00e1}', '\u{00ed}', '\u{00f3}', '\u{00fa}', '\u{00f1}', '\u{00d1}', '\u{00aa}', '\u{00ba}',
+    '\u{00bf}', '\u{2310}', '\u{00ac}', '\u{00bd}', '\u{00bc}', '\u{00a1}', '\u{00ab}', '\u{00bb}',
+    '\u{2591}', '\u{2592}', '\u{2593}', '\u{2502}', '\u{2524}', '\u{2561}', '\u{2562}', '\u{2556}',
+    '\u{2555}', '\u{2563}', '\u{2551}', '\u{2557}', '\u{255d}', '\u{255c}', '\u{255b}', '\u{2510}',
+    '\u{2514}', '\u{2534}', '\u{252c}', '\u{251c}', '\u{2500}', '\u{253c}', '\u{255e}', '\u{255f}',
+    '\u{255a}', '\u{2554}', '\u{2569}', '\u{2566}', '\u{2560}', '\u{2550}', '\u{256c}', '\u{2567}',
+    '\u{2568}', '\u{2564}', '\u{2565}', '\u{2559}', '\u{2558}', '\u{2552}', '\u{2553}', '\u{256b}',
+    '\u{256a}', '\u{2518}', '\u{250c}', '\u{2588}', '\u{2584}', '\u{258c}', '\u{2590}', '\u{2580}',
+    '\u{03b1}', '\u{00df}', '\u{0393}', '\u{03c0}', '\u{03a3}', '\u{03c3}', '\u{00b5}', '\u{03c4}',
+    '\u{03a6}', '\u{0398}', '\u{03a9}', '\u{03b4}', '\u{221e}', '\u{03c6}', '\u{03b5}', '\u{2229}',
+    '\u{2261}', '\u{00b1}', '\u{2265}', '\u{2264}', '\u{2320}', '\u{2321}', '\u{00f7}', '\u{2248}',
+    '\u{00b0}', '\u{2219}', '\u{00b7}', '\u{221a}', '\u{207f}', '\u{00b2}', '\u{25a0}', '\u{00a0}',
+];
+
+#[inline]
+fn decode_cp437(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| {
+            if b < 0x80 {
+                b as char
+            } else {
+                CP437_HIGH[(b - 0x80) as usize]
+            }
+        })
+        .collect()
+}
 
 #[inline]
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -63,12 +103,22 @@ fn ieee_crc32(bytes: &[u8]) -> u32 {
     crc ^ 0xFFFF_FFFF
 }
 
-/// Resolves the effective filename for a Central Directory entry matching `zip 7.4.0`
-/// (`read.rs:1681-1688`), applying valid Info-ZIP Unicode Path (`0x7075`) extra fields when
-/// their version == 1 and CRC32 matches `raw_name`.
-fn resolve_effective_cd_name(raw_name: &[u8], extra: &[u8]) -> Result<String, LuaHostError> {
+/// Resolves both the effective filename and the relative local-header offset for a Central Directory
+/// entry matching `zip 7.4.0` (`read.rs:1452-1462, 1681-1688`):
+/// - Applies Info-ZIP Unicode Path (`0x7075`) when version == 1 and CRC32 matches `raw_name`.
+/// - Otherwise decodes as lossy UTF-8 if `FLAG_UTF8_ENCODING` is set, or exact IBM CP437 if clear.
+/// - Resolves ZIP64 (`0x0001`) 64-bit local-header offset when `rel_local_off_32 == 0xFFFF_FFFF`.
+fn resolve_cd_entry_metadata(
+    raw_name: &[u8],
+    flags: u16,
+    comp_size_32: u32,
+    uncomp_size_32: u32,
+    rel_local_off_32: u32,
+    extra: &[u8],
+) -> Result<(String, u64), LuaHostError> {
     let mut pos = 0usize;
     let mut unicode_override: Option<String> = None;
+    let mut rel_local_off = rel_local_off_32 as u64;
 
     while pos + 4 <= extra.len() {
         let tag = read_u16_le(extra, pos);
@@ -105,31 +155,143 @@ fn resolve_effective_cd_name(raw_name: &[u8], extra: &[u8]) -> Result<String, Lu
                     unicode_override = Some(s.to_owned());
                 }
             }
+        } else if tag == EXTRA_TAG_ZIP64 && rel_local_off_32 == 0xFFFF_FFFF {
+            let mut zpos = 0usize;
+            if uncomp_size_32 == 0xFFFF_FFFF {
+                zpos += 8;
+            }
+            if comp_size_32 == 0xFFFF_FFFF {
+                zpos += 8;
+            }
+            if zpos + 8 <= data.len() {
+                rel_local_off = read_u64_le(data, zpos);
+            }
         }
     }
 
-    if let Some(name) = unicode_override {
-        return Ok(name);
-    }
-    Ok(String::from_utf8_lossy(raw_name).into_owned())
+    let effective_name = if let Some(name) = unicode_override {
+        name
+    } else if (flags & FLAG_UTF8_ENCODING) != 0 {
+        String::from_utf8_lossy(raw_name).into_owned()
+    } else {
+        decode_cp437(raw_name)
+    };
+    Ok((effective_name, rel_local_off))
+}
+
+struct RawCdEntry {
+    effective_name: String,
+    central_header_start: u64,
+    local_header_start: u64,
 }
 
 struct RawCdSummary {
+    cd_start: u64,
+    archive_offset: u64,
+    min_cd_region_start: u64,
+    zip_end: u64,
     total_entries: usize,
-    effective_names: Vec<String>,
+    entries: Vec<RawCdEntry>,
+}
+
+/// Reader wrapper that pins `ZipArchive::new` strictly to the pre-validated Central Directory
+/// region `[min_cd_region_start .. zip_end)` while `cd_only_phase` is `true` (`F-025`).
+///
+/// Any bytes below `min_cd_region_start` read as `0x00` during `ZipArchive::new` (and `SeekFrom::End`
+/// stops at `zip_end`), making it physically impossible for `zip 7.4.0`'s retry loop (`read.rs:683`)
+/// to locate or allocate an earlier unvalidated directory! Once `ZipArchive::new` succeeds and its
+/// `central_directory_start()` and per-entry offsets are cross-checked, `cd_only_phase` is flipped
+/// to `false` so local file payloads read normally.
+struct CdPinnedReader {
+    inner: File,
+    min_cd_region_start: u64,
+    zip_end: u64,
+    file_len: u64,
+    pos: u64,
+    cd_only_phase: Rc<Cell<bool>>,
+}
+
+impl CdPinnedReader {
+    fn new(
+        mut inner: File,
+        min_cd_region_start: u64,
+        zip_end: u64,
+        file_len: u64,
+        cd_only_phase: Rc<Cell<bool>>,
+    ) -> io::Result<Self> {
+        inner.seek(SeekFrom::Start(0))?;
+        Ok(Self {
+            inner,
+            min_cd_region_start,
+            zip_end,
+            file_len,
+            pos: 0,
+            cd_only_phase,
+        })
+    }
+
+    #[inline]
+    fn active_len(&self) -> u64 {
+        if self.cd_only_phase.get() {
+            self.zip_end
+        } else {
+            self.file_len
+        }
+    }
+}
+
+impl Read for CdPinnedReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let limit = self.active_len();
+        if self.pos >= limit || buf.is_empty() {
+            return Ok(0);
+        }
+        let max_n = ((limit - self.pos) as usize).min(buf.len());
+        let start_pos = self.pos;
+        let n = self.inner.read(&mut buf[..max_n])?;
+        self.pos += n as u64;
+
+        if self.cd_only_phase.get() && start_pos < self.min_cd_region_start {
+            let mask_len = ((self.min_cd_region_start - start_pos) as usize).min(n);
+            buf[..mask_len].fill(0);
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for CdPinnedReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let base_len = self.active_len();
+        let target: i128 = match style {
+            SeekFrom::Start(off) => off as i128,
+            SeekFrom::End(off) => (base_len as i128) + (off as i128),
+            SeekFrom::Current(off) => (self.pos as i128) + (off as i128),
+        };
+        if target < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "seek before start of ZIP archive",
+            ));
+        }
+        let new_pos = self.inner.seek(SeekFrom::Start(target as u64))?;
+        self.pos = new_pos;
+        Ok(new_pos)
+    }
 }
 
 /// Validates the raw ZIP Central Directory BEFORE `zip::ZipArchive::new` materializes a
-/// name-keyed map (which in `zip 7.4.0` applies Unicode Path `0x7075` overrides, collapses
-/// identical effective filenames in `read.rs:71`, and may retry earlier EOCD directories on
-/// parse failure — `F-025`).
+/// name-keyed map (`F-025`, `F-074`).
 ///
-/// Returns a [`RawCdSummary`] that is cross-checked 1-to-1 against the materialized `ZipArchive`
-/// immediately after `ZipArchive::new(file)` so no directory fallback or silent collapse can occur.
+/// - Locates the final EOCD record (permitting trailing bytes per `zip 7.4.0 spec.rs:664`).
+/// - Enforces raw CD entry count (`<= max_entries`) and CD byte size (`<= MAX_CENTRAL_DIR_BYTES`).
+/// - Decodes every filename with exact `zip 7.4.0` rules (UTF-8 flag, IBM CP437, Info-ZIP `0x7075`).
+/// - Rejects exact duplicate effective names and normalized duplicate `.lua` paths.
+/// - Records exact `cd_start`, `archive_offset`, `central_header_start`, and `local_header_start`
+///   for 1-to-1 verification against `ZipArchive`.
 fn validate_raw_zip_central_directory(
     file: &mut File,
     max_entries: usize,
-) -> Result<RawCdSummary, LuaHostError> {
+) -> Result<(RawCdSummary, u64), LuaHostError> {
     let file_len = file.seek(SeekFrom::End(0))?;
     if file_len < 22 {
         return Err(LuaHostError::InvalidState(
@@ -143,30 +305,24 @@ fn validate_raw_zip_central_directory(
     let mut tail = vec![0u8; tail_len];
     file.read_exact(&mut tail)?;
 
-    // Locate End of Central Directory (EOCD) scanning backwards from the end of the file.
-    // Also detect multiple EOCD candidates matching file end to prevent ambiguous fallback directories.
-    let mut eocd_candidates: Vec<usize> = Vec::new();
+    // Match `zip 7.4.0 spec.rs:650-667`: find the LAST EOCD whose comment fits within `file_len`.
+    let mut eocd_rel: Option<usize> = None;
     for pos in (0..=(tail.len() - 22)).rev() {
         if tail[pos..pos + 4] == EOCD_SIG {
             let comment_len = read_u16_le(&tail, pos + 20) as usize;
-            if pos + 22 + comment_len == tail.len() {
-                eocd_candidates.push(pos);
+            if pos + 22 + comment_len <= tail.len() {
+                eocd_rel = Some(pos);
+                break;
             }
         }
     }
-    if eocd_candidates.is_empty() {
-        return Err(LuaHostError::InvalidState(
-            "missing ZIP End of Central Directory record".to_owned(),
-        ));
-    }
-    if eocd_candidates.len() > 1 {
-        return Err(LuaHostError::InvalidState(
-            "ambiguous ZIP archive contains multiple End of Central Directory records".to_owned(),
-        ));
-    }
-    let eocd_rel = eocd_candidates[0];
+    let eocd_rel = eocd_rel.ok_or_else(|| {
+        LuaHostError::InvalidState("missing ZIP End of Central Directory record".to_owned())
+    })?;
     let eocd = &tail[eocd_rel..eocd_rel + 22];
     let eocd_abs = tail_start + eocd_rel as u64;
+    let comment_len = read_u16_le(eocd, 20) as u64;
+    let zip_end = eocd_abs + 22 + comment_len;
 
     let disk_num = read_u16_le(eocd, 4);
     let cd_disk = read_u16_le(eocd, 6);
@@ -182,13 +338,14 @@ fn validate_raw_zip_central_directory(
         || cd_size_32 == 0xFFFF_FFFF
         || cd_offset_32 == 0xFFFF_FFFF;
 
-    let (total_entries, cd_size, cd_offset) = if needs_zip64 {
+    let (total_entries, cd_size, rel_cd_offset, cd_end_anchor, min_meta_start) = if needs_zip64 {
         if eocd_abs < 20 {
             return Err(LuaHostError::InvalidState(
                 "truncated ZIP64 EOCD locator".to_owned(),
             ));
         }
-        file.seek(SeekFrom::Start(eocd_abs - 20))?;
+        let loc_off = eocd_abs - 20;
+        file.seek(SeekFrom::Start(loc_off))?;
         let mut loc = [0u8; 20];
         file.read_exact(&mut loc)?;
         if loc[0..4] != ZIP64_LOC_SIG {
@@ -196,13 +353,20 @@ fn validate_raw_zip_central_directory(
                 "missing ZIP64 EOCD locator signature".to_owned(),
             ));
         }
-        let z64_off = read_u64_le(&loc, 8);
-        if z64_off.checked_add(56).is_none_or(|end| end > file_len) {
+        let loc_disk = read_u32_le(&loc, 4);
+        let z64_rel_off = read_u64_le(&loc, 8);
+        let loc_total_disks = read_u32_le(&loc, 16);
+        if loc_disk != 0 || loc_total_disks > 1 {
+            return Err(LuaHostError::InvalidState(
+                "multi-disk ZIP64 archives are not supported".to_owned(),
+            ));
+        }
+        if z64_rel_off.checked_add(56).is_none_or(|end| end > loc_off) {
             return Err(LuaHostError::InvalidState(
                 "ZIP64 EOCD offset out of bounds".to_owned(),
             ));
         }
-        file.seek(SeekFrom::Start(z64_off))?;
+        file.seek(SeekFrom::Start(z64_rel_off))?;
         let mut z64 = [0u8; 56];
         file.read_exact(&mut z64)?;
         if z64[0..4] != ZIP64_EOCD_SIG {
@@ -210,20 +374,30 @@ fn validate_raw_zip_central_directory(
                 "missing ZIP64 EOCD signature".to_owned(),
             ));
         }
+        let disk_num_64 = read_u32_le(&z64, 16);
+        let cd_disk_64 = read_u32_le(&z64, 20);
+        let entries_disk_64 = read_u64_le(&z64, 24);
         let total = read_u64_le(&z64, 32);
         let size = read_u64_le(&z64, 40);
         let offset = read_u64_le(&z64, 48);
-        (total, size, offset)
-    } else {
-        if disk_num != 0 || cd_disk != 0 {
+        if disk_num_64 != 0 || cd_disk_64 != 0 || entries_disk_64 != total {
             return Err(LuaHostError::InvalidState(
-                "multi-disk ZIP archives are not supported".to_owned(),
+                "multi-disk or inconsistent ZIP64 archives are not supported".to_owned(),
+            ));
+        }
+        (total, size, offset, z64_rel_off, z64_rel_off)
+    } else {
+        if disk_num != 0 || cd_disk != 0 || entries_disk_16 != total_entries_16 {
+            return Err(LuaHostError::InvalidState(
+                "multi-disk or inconsistent ZIP archives are not supported".to_owned(),
             ));
         }
         (
             total_entries_16 as u64,
             cd_size_32 as u64,
             cd_offset_32 as u64,
+            eocd_abs,
+            eocd_abs,
         )
     };
 
@@ -237,13 +411,17 @@ fn validate_raw_zip_central_directory(
             "ZIP central directory size {cd_size} exceeds limit of {MAX_CENTRAL_DIR_BYTES} bytes"
         )));
     }
-    if cd_offset.checked_add(cd_size).is_none_or(|end| end > file_len) {
-        return Err(LuaHostError::InvalidState(
-            "ZIP central directory exceeds file length".to_owned(),
-        ));
-    }
 
-    file.seek(SeekFrom::Start(cd_offset))?;
+    // Derive exact absolute `cd_start` and `archive_offset` (handles both normal offset=0 archives
+    // and self-extracting / prepended-prefix archives consistently with `zip 7.4.0`).
+    let cd_start = cd_end_anchor.checked_sub(cd_size).ok_or_else(|| {
+        LuaHostError::InvalidState("ZIP central directory size exceeds EOCD offset".to_owned())
+    })?;
+    let archive_offset = cd_start.checked_sub(rel_cd_offset).ok_or_else(|| {
+        LuaHostError::InvalidState("ZIP central directory offset inconsistent with EOCD".to_owned())
+    })?;
+
+    file.seek(SeekFrom::Start(cd_start))?;
     let mut cd_buf = vec![0u8; cd_size as usize];
     file.read_exact(&mut cd_buf)?;
 
@@ -252,7 +430,7 @@ fn validate_raw_zip_central_directory(
         FxHashSet::with_capacity_and_hasher(expected_cap, Default::default());
     let mut seen_lua_norm: FxHashSet<String> =
         FxHashSet::with_capacity_and_hasher(expected_cap, Default::default());
-    let mut effective_names = Vec::with_capacity(expected_cap);
+    let mut entries = Vec::with_capacity(expected_cap);
     let mut cursor = 0usize;
     let mut walked = 0u64;
 
@@ -268,9 +446,15 @@ fn validate_raw_zip_central_directory(
                 "corrupt ZIP central directory header at offset {cursor}"
             )));
         }
+        let central_header_start = cd_start + cursor as u64;
+        let flags = read_u16_le(&cd_buf, cursor + 8);
+        let comp_size_32 = read_u32_le(&cd_buf, cursor + 20);
+        let uncomp_size_32 = read_u32_le(&cd_buf, cursor + 24);
         let name_len = read_u16_le(&cd_buf, cursor + 28) as usize;
         let extra_len = read_u16_le(&cd_buf, cursor + 30) as usize;
-        let comment_len = read_u16_le(&cd_buf, cursor + 32) as usize;
+        let comment_len_entry = read_u16_le(&cd_buf, cursor + 32) as usize;
+        let rel_local_off_32 = read_u32_le(&cd_buf, cursor + 42);
+
         let name_start = cursor + 46;
         let extra_start = name_start.checked_add(name_len).ok_or_else(|| {
             LuaHostError::InvalidState("ZIP central directory header length overflow".to_owned())
@@ -278,7 +462,7 @@ fn validate_raw_zip_central_directory(
         let extra_end = extra_start.checked_add(extra_len).ok_or_else(|| {
             LuaHostError::InvalidState("ZIP central directory header length overflow".to_owned())
         })?;
-        let header_end = extra_end.checked_add(comment_len).ok_or_else(|| {
+        let header_end = extra_end.checked_add(comment_len_entry).ok_or_else(|| {
             LuaHostError::InvalidState("ZIP central directory header length overflow".to_owned())
         })?;
         if header_end > cd_buf.len() {
@@ -289,7 +473,22 @@ fn validate_raw_zip_central_directory(
 
         let raw_name = &cd_buf[name_start..extra_start];
         let extra = &cd_buf[extra_start..extra_end];
-        let effective_name = resolve_effective_cd_name(raw_name, extra)?;
+        let (effective_name, rel_local_off) = resolve_cd_entry_metadata(
+            raw_name,
+            flags,
+            comp_size_32,
+            uncomp_size_32,
+            rel_local_off_32,
+            extra,
+        )?;
+        let local_header_start = archive_offset.checked_add(rel_local_off).ok_or_else(|| {
+            LuaHostError::InvalidState("ZIP local header offset overflow".to_owned())
+        })?;
+        if local_header_start >= cd_start && total_entries > 0 {
+            return Err(LuaHostError::InvalidState(
+                "ZIP local header offset points past central directory start".to_owned(),
+            ));
+        }
         cursor = header_end;
 
         if !seen_exact.insert(effective_name.clone()) {
@@ -303,7 +502,11 @@ fn validate_raw_zip_central_directory(
                 return Err(LuaHostError::DuplicateArchiveEntry { path: key });
             }
         }
-        effective_names.push(effective_name);
+        entries.push(RawCdEntry {
+            effective_name,
+            central_header_start,
+            local_header_start,
+        });
     }
 
     if walked != total_entries {
@@ -312,11 +515,18 @@ fn validate_raw_zip_central_directory(
         )));
     }
 
-    file.seek(SeekFrom::Start(0))?;
-    Ok(RawCdSummary {
-        total_entries: expected_cap,
-        effective_names,
-    })
+    let min_cd_region_start = cd_start.min(min_meta_start);
+    Ok((
+        RawCdSummary {
+            cd_start,
+            archive_offset,
+            min_cd_region_start,
+            zip_end,
+            total_entries: expected_cap,
+            entries,
+        },
+        file_len,
+    ))
 }
 
 /// Immutable in-memory `scripts.zip` archive shared across parallel simulation workers via `Arc`.
@@ -345,10 +555,10 @@ impl ScriptsArchive {
         }
     }
 
-    /// Loads `.lua` scripts from a DST `scripts.zip` archive into memory while validating the
-    /// exact raw Central Directory (including Info-ZIP `0x7075` Unicode Path effective names),
-    /// cross-checking 1-to-1 against the materialized `ZipArchive` (so zero entries are silently
-    /// collapsed or loaded from an alternate directory), and enforcing bounded byte budgets.
+    /// Loads `.lua` scripts from a DST `scripts.zip` archive into memory while pinning the ZIP
+    /// reader strictly to the pre-validated Central Directory (with exact CP437 / UTF-8 / `0x7075`
+    /// effective-name decoding, `central_directory_start()` and per-entry offset verification,
+    /// zero duplicate collapse, and bounded per-file & aggregate byte budgets).
     pub fn load_zip(path: &Path) -> Result<Self, LuaHostError> {
         Self::load_zip_with_limits(
             path,
@@ -365,9 +575,34 @@ impl ScriptsArchive {
         max_total_bytes: u64,
     ) -> Result<Self, LuaHostError> {
         let mut file = File::open(path)?;
-        let raw_cd = validate_raw_zip_central_directory(&mut file, max_entries)?;
+        let (raw_cd, file_len) = validate_raw_zip_central_directory(&mut file, max_entries)?;
 
-        let mut archive = ZipArchive::new(file)?;
+        // Pin `ZipArchive::new` strictly to `[min_cd_region_start .. zip_end)` so it can NEVER
+        // fall back to an earlier unvalidated directory before resource limits are checked (`F-025`).
+        let cd_only_phase = Rc::new(Cell::new(true));
+        let pinned = CdPinnedReader::new(
+            file,
+            raw_cd.min_cd_region_start,
+            raw_cd.zip_end,
+            file_len,
+            Rc::clone(&cd_only_phase),
+        )?;
+        let mut archive = ZipArchive::new(pinned)?;
+
+        if archive.central_directory_start() != raw_cd.cd_start {
+            return Err(LuaHostError::InvalidState(format!(
+                "ZIP reader central_directory_start {} disagreed with validated {}",
+                archive.central_directory_start(),
+                raw_cd.cd_start
+            )));
+        }
+        if archive.offset() != raw_cd.archive_offset {
+            return Err(LuaHostError::InvalidState(format!(
+                "ZIP reader archive offset {} disagreed with validated {}",
+                archive.offset(),
+                raw_cd.archive_offset
+            )));
+        }
         let entry_count = archive.len();
         if entry_count != raw_cd.total_entries {
             return Err(LuaHostError::InvalidState(format!(
@@ -381,16 +616,31 @@ impl ScriptsArchive {
             )));
         }
 
+        // Now that the exact Central Directory has been verified 1-to-1, unlock local payload reads.
+        cd_only_phase.set(false);
+
         let mut entries =
             FxHashMap::with_capacity_and_hasher(entry_count.min(max_entries), Default::default());
         let mut total_bytes: u64 = 0;
 
-        for (i, expected_name) in raw_cd.effective_names.iter().enumerate() {
+        for (i, expected) in raw_cd.entries.iter().enumerate() {
             let entry = archive.by_index(i)?;
-            if entry.name() != expected_name.as_str() {
+            if entry.name() != expected.effective_name.as_str() {
                 return Err(LuaHostError::InvalidState(format!(
-                    "ZIP reader entry {i} name `{}` disagreed with validated central directory `{expected_name}`",
-                    entry.name()
+                    "ZIP reader entry {i} name `{}` disagreed with validated central directory `{}`",
+                    entry.name(),
+                    expected.effective_name
+                )));
+            }
+            if entry.central_header_start() != expected.central_header_start
+                || entry.header_start() != expected.local_header_start
+            {
+                return Err(LuaHostError::InvalidState(format!(
+                    "ZIP reader entry {i} offsets (cd={}, lfh={}) disagreed with validated (cd={}, lfh={})",
+                    entry.central_header_start(),
+                    entry.header_start(),
+                    expected.central_header_start,
+                    expected.local_header_start
                 )));
             }
             if entry.is_dir() {

@@ -561,23 +561,21 @@ impl ZeroCheatView {
         entity_can_attack_canonical(ent)
     }
 
-    /// Shared carried & ground lantern refuel eligibility helper (`F-013`), used identically by
-    /// `CombatV2ObsTracker`, `AgV2ObsTracker`, `try_translate_combat_action`, and
-    /// `try_translate_ag_action` so legality masks and RPC dispatch NEVER disagree.
-    ///
-    /// Returns:
-    /// - `Some(None)` if a carried (equipped or stowed) lantern needs fuel (`< 0.995`),
-    /// - `Some(Some(guid))` if an eligible landed, visible, lit ground lantern within
-    ///   `max_ground_dist` needs fuel (`radius > min_ground_radius` and `0.015 <= gl_pct < 0.995`),
-    ///   checking either the primary (nearest landed visible) lantern (`primary_only = true`, AG)
-    ///   or any eligible landed visible lantern (`primary_only = false`, Combat),
-    /// - `None` if no eligible lantern needs fuel.
-    pub fn resolve_refuelable_lantern(
-        &self,
-        max_ground_dist: f32,
-        min_ground_radius: f32,
-        primary_only: bool,
-    ) -> Option<Option<Guid>> {
+    /// Returns `true` when Wilson is alive, non-ghost, and eligible to perform item-use verbs
+    /// (`!busy`, not crafting `build_pre`/`build_loop`, and `!attacking`), shared identically by
+    /// `CombatV2ObsTracker`, `AgV2ObsTracker`, and `latency.rs` (`F-013`).
+    #[inline]
+    pub fn can_use_item(&self) -> bool {
+        let p = &self.player;
+        let p_crafting = p.anim == "build_pre" || p.anim == "build_loop";
+        p.alive && !p.is_ghost && !p.busy && !p_crafting && !p.attacking
+    }
+
+    /// Returns canonical `(has_carried_lantern, carried_lantern_pct)` normalized consistently
+    /// across `resolve_refuelable_lantern`, `CombatV2ObsTracker`, `AgV2ObsTracker`,
+    /// `to_combat_frame_json`, and `to_ag_frame_json` (`F-013`).
+    #[inline]
+    pub fn carried_lantern_state(&self) -> (bool, f32) {
         let p = &self.player;
         let hands = p.hands.as_deref().unwrap_or("");
         let has_carried = p.inv.has_lantern_carried || hands == "lantern";
@@ -586,6 +584,32 @@ impl ZeroCheatView {
         } else {
             p.inv.lantern_pct.clamp(0.0, 1.0)
         };
+        (has_carried, carried_pct)
+    }
+
+    /// Complete shared lantern refuel eligibility helper (`F-013`), used identically by
+    /// `CombatV2ObsTracker`, `AgV2ObsTracker`, `try_translate_combat_action`, and
+    /// `try_translate_ag_action` so legality masks and RPC dispatch NEVER disagree.
+    ///
+    /// Enforces item-use eligibility (`can_use_item()`) and lightbulb availability (`bulb_cnt > 0`),
+    /// then resolves:
+    /// - `Some(None)` if a carried (equipped or stowed) lantern needs fuel (`< 0.995`),
+    /// - `Some(Some(guid))` if an eligible landed, visible, lit ground lantern within
+    ///   `max_ground_dist` needs fuel (`radius > min_ground_radius` and `0.015 <= gl_pct < 0.995`),
+    ///   checking either the primary (nearest landed visible) lantern (`primary_only = true`, AG)
+    ///   or any eligible landed visible lantern (`primary_only = false`, Combat),
+    /// - `None` if item use is blocked, no bulbs are carried, or no eligible lantern needs fuel.
+    pub fn resolve_refuelable_lantern(
+        &self,
+        max_ground_dist: f32,
+        min_ground_radius: f32,
+        primary_only: bool,
+    ) -> Option<Option<Guid>> {
+        let p = &self.player;
+        if !self.can_use_item() || p.inv.bulb_cnt == 0 {
+            return None;
+        }
+        let (has_carried, carried_pct) = self.carried_lantern_state();
         if has_carried && carried_pct < 0.995 {
             return Some(None);
         }
@@ -891,6 +915,7 @@ impl ZeroCheatView {
             "full_moon": self.world.is_fullmoon,
             "needs_light": needs_light,
         });
+        let (has_carried_lantern, carried_lantern_pct) = self.carried_lantern_state();
         let inv_val = json!({
             "items": inv_items,
             "free_slots": p.inv.free_slots,
@@ -901,8 +926,8 @@ impl ZeroCheatView {
             "pickaxe_cnt": p.inv.pickaxe_cnt,
             "hat_cnt": p.inv.hat_cnt,
             "armorwood_cnt": p.inv.armorwood_cnt,
-            "has_lantern_carried": p.inv.has_lantern_carried,
-            "lantern_pct": p.inv.lantern_pct,
+            "has_lantern_carried": has_carried_lantern,
+            "lantern_pct": carried_lantern_pct,
             "torch_cnt": p.inv.torch_cnt,
             "glow_cnt": p.inv.glow_cnt,
             "bulb_cnt": p.inv.bulb_cnt,
@@ -983,6 +1008,12 @@ impl ZeroCheatView {
             .iter()
             .find(|m| m.prefab == "minotaur" && m.can_see)
             .map(|m| {
+                // F-014: Unmodified `ag_lua_runtime.lua:2232-2238` inspects `ag.can_see` ONLY to
+                // gate `ATTACK_AG` (`vm[2]`), while encoding `obs[37..59]` directly from `ag.x/z`.
+                // Binding `can_see` to `entity_can_attack_canonical(m)` keeps a visible
+                // `noattack`/`invisible` Guardian present in `obs[37..59]` while disabling
+                // `ATTACK_AG` identically across Lua, native verb masks, and RPC translation.
+                let can_attack_ag = entity_can_attack_canonical(m);
                 json!({
                     "id": m.guid.0.to_string(),
                     "x": m.x,
@@ -993,7 +1024,8 @@ impl ZeroCheatView {
                     "atk": m.is_attacking,
                     "burning": m.is_burning,
                     "dead": m.is_dead,
-                    "can_see": m.can_see,
+                    "can_see": can_attack_ag,
+                    "can_hit": can_attack_ag,
                     "p2": m.tags.iter().any(|t| t == "phase2" || t == "p2"),
                 })
             })
@@ -1118,6 +1150,7 @@ impl ZeroCheatView {
         let clr8_norm: [f32; 8] = std::array::from_fn(|i| (self.clr8[i] / 20.0).clamp(0.0, 1.0));
         let (has_melee, melee_pct) = self.resolve_ag_melee();
         let (_armor_pct, armor_cnt) = self.resolve_ag_armor();
+        let (has_carried_lantern, carried_lantern_pct) = self.carried_lantern_state();
         let rope_cnt: u32 = p
             .inv
             .items
@@ -1146,8 +1179,8 @@ impl ZeroCheatView {
             "has_melee": has_melee,
             "melee_pct": melee_pct,
             "hambat_pct": p.inv.hambat_pct,
-            "has_lantern": p.inv.has_lantern_carried,
-            "lantern_pct": p.inv.lantern_pct,
+            "has_lantern": has_carried_lantern,
+            "lantern_pct": carried_lantern_pct,
             "head": p.head,
             "head_pct": p.head_pct,
             "body": p.body,
@@ -1597,12 +1630,8 @@ impl CombatV2ObsTracker {
         out_obs[50] = best_spare_body_abs.clamp(0.0, 1.0);
         out_obs[51] = f32::from(slurper_on_head);
         out_obs[52] = f32::from(wearing_backpack);
-        out_obs[53] = f32::from(p.inv.has_lantern_carried || hands == "lantern");
-        let lantern_pct = if hands == "lantern" && p.inv.lantern_pct <= 0.0 {
-            p.hands_pct.clamp(0.0, 1.0)
-        } else {
-            p.inv.lantern_pct.clamp(0.0, 1.0)
-        };
+        let (has_lantern, lantern_pct) = view.carried_lantern_state();
+        out_obs[53] = f32::from(has_lantern);
         out_obs[54] = lantern_pct;
         out_obs[55] = (p.inv.torch_cnt as f32 / 4.0).clamp(0.0, 2.0);
         out_obs[56] = f32::from(p.has_torch_toss);
@@ -2023,7 +2052,6 @@ impl CombatV2ObsTracker {
         if can_inst && slurper_on_head {
             out_verb_mask[combat_verb::DETACH_HEAD as usize] = 1;
         }
-        let has_lantern = p.inv.has_lantern_carried || hands == "lantern";
         if can_inst && has_lantern && lantern_pct > 0.0 && hands != "lantern" {
             out_verb_mask[combat_verb::EQUIP_LANTERN as usize] = 1;
         }
@@ -2042,10 +2070,7 @@ impl CombatV2ObsTracker {
         if can_item && near_vis_torch {
             out_verb_mask[combat_verb::PICKUP_TORCH as usize] = 1;
         }
-        if can_item
-            && p.inv.bulb_cnt > 0
-            && view.resolve_refuelable_lantern(3.5, 0.2, false).is_some()
-        {
+        if view.resolve_refuelable_lantern(3.5, 0.2, false).is_some() {
             out_verb_mask[combat_verb::REFUEL_LANTERN as usize] = 1;
         }
         if can_item && p.inv.glow_cnt > 0 {
@@ -2091,10 +2116,15 @@ impl CombatV2ObsTracker {
 #[derive(Clone, Debug, Default)]
 pub struct AgV2ObsTracker {
     prev_t: Option<f32>,
+    prev_tick: Option<u64>,
     prev_px: Option<f32>,
     prev_pz: Option<f32>,
     prev_ag_x: Option<f32>,
     prev_ag_z: Option<f32>,
+    last_pvx: f32,
+    last_pvz: f32,
+    last_ag_vx: f32,
+    last_ag_vz: f32,
     prev_ag_anim: String,
     ag_anim_start_t: Option<f32>,
     leap_locked: bool,
@@ -2114,6 +2144,9 @@ impl AgV2ObsTracker {
 
     /// Encodes one strictly client-observable frame into canonical `ag_v2` buffers and advances
     /// Guardian/shadow per-episode timers and finite-difference velocities (`F-006`, `F-012`).
+    ///
+    /// Re-encoding the same delivered `(tick, sim_t)` frame is idempotent (`F-072`), preserving
+    /// the previously derived finite-difference velocities instead of zeroing them.
     pub fn encode_frame(
         &mut self,
         view: &ZeroCheatView,
@@ -2127,19 +2160,30 @@ impl AgV2ObsTracker {
 
         let p = &view.player;
         let t = view.world.sim_t;
+        let tick = view.world.tick;
         if self.ag_anim_start_t.is_none() {
             self.ag_anim_start_t = Some(t);
         }
+        let same_delivered_frame = self.prev_t.is_some_and(|pt| (t - pt).abs() <= 1e-6)
+            && self.prev_tick == Some(tick);
         let dt = self.prev_t.map_or(0.05, |pt| (t - pt).max(0.0));
 
-        // F-012: Compute player and Guardian velocities strictly via finite difference from
-        // consecutive delivered positions (matching `ag_lua_runtime.lua:1350-1367,1535-1536,1607-1608`).
-        let (pvx, pvz) = match (self.prev_px, self.prev_pz) {
-            (Some(ppx), Some(ppz)) if dt > 1e-3 => (
-                ((p.x - ppx) / dt).clamp(-6.0, 6.0),
-                ((p.z - ppz) / dt).clamp(-6.0, 6.0),
-            ),
-            _ => (0.0, 0.0),
+        // F-012 & F-072: Compute player and Guardian velocities strictly via finite difference
+        // from consecutive delivered positions (`ag_lua_runtime.lua:1350-1367`), while keeping
+        // repeated encodings of the exact same delivered `(tick, sim_t)` frame idempotent.
+        let (pvx, pvz) = if same_delivered_frame {
+            (self.last_pvx, self.last_pvz)
+        } else {
+            let v = match (self.prev_px, self.prev_pz) {
+                (Some(ppx), Some(ppz)) if dt > 1e-3 => (
+                    ((p.x - ppx) / dt).clamp(-6.0, 6.0),
+                    ((p.z - ppz) / dt).clamp(-6.0, 6.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            self.last_pvx = v.0;
+            self.last_pvz = v.1;
+            v
         };
 
         // Update Guardian animation elapsed & Phase-2 1.00s leap-lock state even if player dies.
@@ -2147,12 +2191,23 @@ impl AgV2ObsTracker {
             .mobs
             .iter()
             .find(|m| m.prefab == "minotaur" && m.can_see);
-        let (ag_vx, ag_vz) = match (visible_ag, self.prev_ag_x, self.prev_ag_z) {
-            (Some(ag), Some(pax), Some(paz)) if dt > 1e-3 => (
-                ((ag.x - pax) / dt).clamp(-18.0, 18.0),
-                ((ag.z - paz) / dt).clamp(-18.0, 18.0),
-            ),
-            _ => (0.0, 0.0),
+        let (ag_vx, ag_vz) = if same_delivered_frame {
+            if visible_ag.is_some() {
+                (self.last_ag_vx, self.last_ag_vz)
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            let v = match (visible_ag, self.prev_ag_x, self.prev_ag_z) {
+                (Some(ag), Some(pax), Some(paz)) if dt > 1e-3 => (
+                    ((ag.x - pax) / dt).clamp(-18.0, 18.0),
+                    ((ag.z - paz) / dt).clamp(-18.0, 18.0),
+                ),
+                _ => (0.0, 0.0),
+            };
+            self.last_ag_vx = v.0;
+            self.last_ag_vz = v.1;
+            v
         };
 
         let ag_anim = visible_ag.map(|m| m.anim.as_str()).unwrap_or("");
@@ -2185,12 +2240,15 @@ impl AgV2ObsTracker {
         }
 
         if !p.alive || p.is_ghost {
-            self.prev_px = Some(p.x);
-            self.prev_pz = Some(p.z);
-            self.prev_t = Some(t);
-            if let Some(ag) = visible_ag {
-                self.prev_ag_x = Some(ag.x);
-                self.prev_ag_z = Some(ag.z);
+            if !same_delivered_frame {
+                self.prev_px = Some(p.x);
+                self.prev_pz = Some(p.z);
+                self.prev_t = Some(t);
+                self.prev_tick = Some(tick);
+                if let Some(ag) = visible_ag {
+                    self.prev_ag_x = Some(ag.x);
+                    self.prev_ag_z = Some(ag.z);
+                }
             }
             return;
         }
@@ -2201,6 +2259,7 @@ impl AgV2ObsTracker {
         let is_holding_melee = is_ag_melee_prefab(hands);
         let (has_melee, melee_pct) = view.resolve_ag_melee();
         let (armor_pct, armor_cnt) = view.resolve_ag_armor();
+        let (has_carried_lantern, carried_lantern_pct) = view.carried_lantern_state();
         let p_crafting = p.anim == "build_pre" || p.anim == "build_loop";
         let p_busy = p.busy || p_crafting;
 
@@ -2220,7 +2279,7 @@ impl AgV2ObsTracker {
         out_obs[12] = f32::from(hands == "lantern");
         out_obs[13] = f32::from(hands == "torch");
         out_obs[14] = melee_pct;
-        out_obs[15] = p.inv.lantern_pct.clamp(0.0, 1.0);
+        out_obs[15] = carried_lantern_pct;
         out_obs[16] = armor_pct;
         out_obs[17] = (armor_cnt as f32) / 4.0;
         out_obs[18] = (p.inv.torch_cnt as f32) / 3.0;
@@ -2490,7 +2549,6 @@ impl AgV2ObsTracker {
         // Exact canonical 18-verb mask (`ag_lua_runtime.lua` lines 2240..2325)
         let can_inv = !p_busy;
         let can_item = !p_busy && !p.attacking;
-        let has_carried_lantern = p.inv.has_lantern_carried || hands == "lantern";
         let near_gl = lanterns.iter().any(|(_, d)| *d <= 3.2);
         let rope_cnt: u32 = p
             .inv
@@ -2504,7 +2562,7 @@ impl AgV2ObsTracker {
         out_verb_mask[3] = u8::from(can_attack && has_vis_crawler);
         out_verb_mask[4] = u8::from(can_inv && !is_holding_melee && has_melee && melee_pct > 0.0);
         out_verb_mask[5] =
-            u8::from(can_inv && has_carried_lantern && p.inv.lantern_pct > 0.0 && hands != "lantern");
+            u8::from(can_inv && has_carried_lantern && carried_lantern_pct > 0.0 && hands != "lantern");
         out_verb_mask[6] = u8::from(can_inv && p.inv.torch_cnt > 0 && hands != "torch");
         out_verb_mask[7] = u8::from(can_inv && has_carried_lantern);
         out_verb_mask[8] = u8::from(can_inv && near_gl);
@@ -2516,23 +2574,23 @@ impl AgV2ObsTracker {
         );
         out_verb_mask[12] =
             u8::from(can_item && (p.craft.torch || (p.inv.grass_cnt >= 2 && p.inv.twigs_cnt >= 2)));
-        // F-013: Share exact carried/ground refuel predicate with `try_translate_ag_action`.
-        out_verb_mask[13] = u8::from(
-            can_item
-                && p.inv.bulb_cnt > 0
-                && view.resolve_refuelable_lantern(3.2, 0.5, true).is_some(),
-        );
+        // F-013: Share complete refuel eligibility (can_use_item + bulbs + carried/landed lantern)
+        // with `try_translate_ag_action`.
+        out_verb_mask[13] = u8::from(view.resolve_refuelable_lantern(3.2, 0.5, true).is_some());
         out_verb_mask[14] = u8::from(can_item && p.inv.torch_cnt > 0);
         out_verb_mask[15] = u8::from(can_item && has_near_torch);
         out_verb_mask[16] = u8::from(can_attack && has_vis_spider);
         out_verb_mask[17] = u8::from(can_item && can_open_chest);
 
-        self.prev_px = Some(p.x);
-        self.prev_pz = Some(p.z);
-        self.prev_t = Some(t);
-        if let Some(ag) = visible_ag {
-            self.prev_ag_x = Some(ag.x);
-            self.prev_ag_z = Some(ag.z);
+        if !same_delivered_frame {
+            self.prev_px = Some(p.x);
+            self.prev_pz = Some(p.z);
+            self.prev_t = Some(t);
+            self.prev_tick = Some(tick);
+            if let Some(ag) = visible_ag {
+                self.prev_ag_x = Some(ag.x);
+                self.prev_ag_z = Some(ag.z);
+            }
         }
     }
 }

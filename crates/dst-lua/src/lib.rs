@@ -1272,6 +1272,51 @@ mod tests {
         );
     }
 
+    /// Exclusively created temporary test directory (`F-071`): allocates a unique directory using
+    /// `std::fs::create_dir` (never reusing an existing directory or symlink) and removes ONLY
+    /// that directory when dropped.
+    struct ExclusiveTempDir {
+        path: PathBuf,
+    }
+
+    impl ExclusiveTempDir {
+        fn new(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let base = std::env::temp_dir();
+            let pid = std::process::id();
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+
+            for _ in 0..1024 {
+                let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+                let candidate = base.join(format!("{prefix}_{pid}_{nanos}_{seq}"));
+                match std::fs::create_dir(&candidate) {
+                    Ok(()) => return Self { path: candidate },
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!(
+                        "failed to create exclusive temp dir {}: {e}",
+                        candidate.display()
+                    ),
+                }
+            }
+            panic!("failed to allocate unique temp dir after 1024 attempts");
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for ExclusiveTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     /// Regression test for `F-025`: `ScriptsArchive::load_zip` skips non-`.lua` files, rejects
     /// colliding normalized paths, and enforces entry-count, per-file, and aggregate byte budgets
     /// independent of untrusted ZIP metadata.
@@ -1280,8 +1325,8 @@ mod tests {
         use std::io::Write;
         use zip::write::SimpleFileOptions;
 
-        let tmp_dir = std::env::temp_dir().join(format!("dst_lua_f025_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp = ExclusiveTempDir::new("dst_lua_f025");
+        let tmp_dir = tmp.path();
 
         let make_zip = |name: &str, files: &[(&str, &[u8])]| -> PathBuf {
             let p = tmp_dir.join(name);
@@ -1465,8 +1510,6 @@ mod tests {
             ScriptsArchive::load_zip_with_limits(&p_raw_cnt, 2, 1024, 4096),
             Err(LuaHostError::ArchiveLimitExceeded(_))
         ));
-
-        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     /// Regression test for `F-055`: repeated netvar redeclarations with large payloads immediately
@@ -1738,8 +1781,8 @@ mod tests {
     /// (even though `zip 7.4.0` internally collapses them to `len() == 1`).
     #[test]
     fn f025_unicode_path_extra_field_collision_rejected() {
-        let tmp_dir = std::env::temp_dir().join(format!("dst_lua_f025_upath_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp = ExclusiveTempDir::new("dst_lua_f025_upath");
+        let tmp_dir = tmp.path();
 
         let crc32 = |data: &[u8]| -> u32 {
             let mut crc = 0xFFFF_FFFFu32;
@@ -1844,8 +1887,389 @@ mod tests {
             ScriptsArchive::load_zip(&zip_path),
             Err(LuaHostError::DuplicateArchiveEntry { ref path }) if path == "scripts/target.lua"
         ));
+    }
 
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+    /// Regression test for `F-065` (Round 4): rebinding an admin `userid` from entity A to
+    /// entity B clears entity A's cached `user_id`/`client_name`, revokes A's `IsServerAdmin()`,
+    /// and prevents a stale `user_id` on A from inheriting B's administrator privileges.
+    #[test]
+    fn f065_client_rebind_and_unregister_revoke_displaced_entity_authority() {
+        let host = bare_host();
+        let (guid_a, guid_b): (u32, u32) = host
+            .lua()
+            .load(
+                r#"
+                local a = TheSim:CreateEntity()
+                local ga = a:GetGUID()
+                Ents[ga] = { entity = a, GUID = ga }
+                a:SetPrefabName("wilson")
+                a:AddNetwork()
+
+                local b = TheSim:CreateEntity()
+                local gb = b:GetGUID()
+                Ents[gb] = { entity = b, GUID = gb }
+                b:SetPrefabName("wilson")
+                b:AddNetwork()
+
+                _G._ent_a = a
+                _G._ent_b = b
+                return ga, gb
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        // Bind admin userid to entity A.
+        host.state()
+            .borrow_mut()
+            .register_client_user(ClientUserRecord::new(
+                "KU_ADMIN",
+                "HostA",
+                "wilson",
+                true,
+                Some(dst_core::Guid(guid_a)),
+            ));
+
+        let a_was_admin: bool = host
+            .lua()
+            .load(
+                r#"
+                local na = Ents[_G._ent_a:GetGUID()].Network
+                local nb = Ents[_G._ent_b:GetGUID()].Network
+                assert(na:GetUserID() == "KU_ADMIN")
+                assert(na:IsServerAdmin() == true)
+                assert(nb:GetUserID() == "")
+                assert(nb:IsServerAdmin() == false)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(a_was_admin);
+
+        // Rebind KU_ADMIN from entity A to entity B.
+        host.state()
+            .borrow_mut()
+            .register_client_user(ClientUserRecord::new(
+                "KU_ADMIN",
+                "HostB",
+                "wilson",
+                true,
+                Some(dst_core::Guid(guid_b)),
+            ));
+
+        let rebind_ok: bool = host
+            .lua()
+            .load(
+                r#"
+                local na = Ents[_G._ent_a:GetGUID()].Network
+                local nb = Ents[_G._ent_b:GetGUID()].Network
+                assert(na:GetUserID() == "", "displaced entity A must have cleared user_id")
+                assert(na:GetClientName() == "", "displaced entity A must have cleared client_name")
+                assert(na:IsServerAdmin() == false, "displaced entity A must lose admin")
+                assert(nb:GetUserID() == "KU_ADMIN")
+                assert(nb:GetClientName() == "HostB")
+                assert(nb:IsServerAdmin() == true)
+                assert(#TheNet:GetClientTable() == 1)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(rebind_ok);
+
+        // Defense-in-depth: even if entity A's `user_id` somehow still held "KU_ADMIN", the
+        // reverse `c.entity_guid == Some(this.guid)` check must still deny admin on A.
+        host.state()
+            .borrow_mut()
+            .entities
+            .get_mut(dst_core::Guid(guid_a))
+            .unwrap()
+            .user_id = "KU_ADMIN".to_owned();
+        let forged_a_admin: bool = host
+            .lua()
+            .load("return Ents[_G._ent_a:GetGUID()].Network:IsServerAdmin()")
+            .eval()
+            .unwrap();
+        assert!(
+            !forged_a_admin,
+            "stale user_id on displaced entity must never inherit bound entity's admin status"
+        );
+
+        // Unregistering KU_ADMIN clears entity B's binding and removes the client table entry.
+        assert!(host
+            .state()
+            .borrow_mut()
+            .unregister_client_user("KU_ADMIN"));
+        let unreg_ok: bool = host
+            .lua()
+            .load(
+                r#"
+                local nb = Ents[_G._ent_b:GetGUID()].Network
+                assert(nb:GetUserID() == "")
+                assert(nb:IsServerAdmin() == false)
+                assert(TheNet:GetClientTableForUser("KU_ADMIN") == nil)
+                assert(#TheNet:GetClientTable() == 0)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(unreg_ok);
+    }
+
+    /// Regression test for `F-025` (Round 4) + `F-074`:
+    /// - Valid non-ASCII CP437 filenames (flag bit 11 clear) decode identically to `zip 7.4.0`
+    ///   and pass the 1-to-1 Central Directory cross-check; CP437 + `0x7075` alias collisions fail.
+    /// - Valid ZIPs with trailing bytes after EOCD still load cleanly.
+    /// - Crafted archives with an earlier valid ZIP followed by a trailing EOCD/CD whose entries
+    ///   fail `zip 7.4.0` parsing CANNOT fall back to the earlier unvalidated directory.
+    #[test]
+    fn f025_and_f074_cp437_decoding_trailing_bytes_and_cd_fallback_pinning() {
+        let tmp = ExclusiveTempDir::new("dst_lua_f025_f074");
+        let tmp_dir = tmp.path();
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        };
+
+        type RawZipEntry<'a> = (&'a [u8], u16, &'a [u8], &'a [u8]);
+        let build_zip_bytes = |entries: &[RawZipEntry<'_>]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut cd = Vec::new();
+            for (raw_name, flags, extra, data) in entries {
+                let lfh_off = out.len() as u32;
+                let len = data.len() as u32;
+                let crc = crc32(data);
+                out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+                out.extend_from_slice(&20u16.to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes()); // Stored
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&0u16.to_le_bytes());
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+                out.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                out.extend_from_slice(raw_name);
+                out.extend_from_slice(extra);
+                out.extend_from_slice(data);
+
+                cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&20u16.to_le_bytes());
+                cd.extend_from_slice(&flags.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&crc.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&len.to_le_bytes());
+                cd.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u16.to_le_bytes());
+                cd.extend_from_slice(&0u32.to_le_bytes());
+                cd.extend_from_slice(&lfh_off.to_le_bytes());
+                cd.extend_from_slice(raw_name);
+                cd.extend_from_slice(extra);
+            }
+            let cd_off = out.len() as u32;
+            let cd_size = cd.len() as u32;
+            out.extend_from_slice(&cd);
+            out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            out.extend_from_slice(&cd_size.to_le_bytes());
+            out.extend_from_slice(&cd_off.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out
+        };
+
+        // 1. Valid non-ASCII CP437 filenames (`0x82` -> 'é', `0x87` -> 'ç') with flags == 0
+        //    plus trailing garbage bytes after EOCD MUST load cleanly!
+        let mut cp437_zip = build_zip_bytes(&[
+            (b"scripts/caf\x82.lua", 0, b"", b"return 'cafe'"),
+            (b"Cura\x87ao.txt", 0, b"", b"ignored non-lua"),
+        ]);
+        cp437_zip.extend_from_slice(b"TRAILING_BYTES_NO_EOCD");
+        let p_cp437 = tmp_dir.join("cp437_trailing.zip");
+        std::fs::write(&p_cp437, &cp437_zip).unwrap();
+
+        let arc = ScriptsArchive::load_zip(&p_cp437).unwrap();
+        assert_eq!(arc.len(), 1);
+        assert_eq!(
+            arc.get("scripts/caf\u{00e9}.lua"),
+            Some(&b"return 'cafe'"[..])
+        );
+
+        // 2. CP437 filename colliding with a UTF-8-flagged entry of the same decoded name fails!
+        let cp437_dup = build_zip_bytes(&[
+            (b"scripts/caf\x82.lua", 0, b"", b"return 1"),
+            ("scripts/caf\u{00e9}.lua".as_bytes(), 1 << 11, b"", b"return 2"),
+        ]);
+        let p_cp437_dup = tmp_dir.join("cp437_dup.zip");
+        std::fs::write(&p_cp437_dup, &cp437_dup).unwrap();
+        assert!(matches!(
+            ScriptsArchive::load_zip(&p_cp437_dup),
+            Err(LuaHostError::DuplicateArchiveEntry { ref path }) if path == "scripts/caf\u{00e9}.lua"
+        ));
+
+        // 3. Fallback-pinning test (`F-025`): concatenate an earlier valid 3-entry ZIP with a
+        //    trailing 1-entry ZIP whose CD header carries a malformed ZIP64 extra field (so our
+        //    raw pre-scan parses the trailing 1-entry CD under `max_entries=1`, while `zip 7.4.0`
+        //    rejects that trailing CD and would otherwise fall back to the earlier 3-entry ZIP!).
+        let earlier_zip = build_zip_bytes(&[
+            (b"scripts/a.lua", 0, b"", b"return 1"),
+            (b"scripts/b.lua", 0, b"", b"return 2"),
+            (b"scripts/c.lua", 0, b"", b"return 3"),
+        ]);
+        // Craft a trailing 1-entry ZIP with an unsupported ZIP64 extra field (length=2) so
+        // `zip 7.4.0`'s `read_central_header` rejects it and retries earlier directories.
+        let bad_z64_extra: [u8; 6] = [0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB];
+        let mut combined = earlier_zip.clone();
+        let trailing_base = combined.len() as u32;
+        let raw_name = b"scripts/x.lua";
+        let data = b"return 9";
+        let crc = crc32(data);
+        let lfh_off = trailing_base;
+        combined.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        combined.extend_from_slice(&20u16.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(&crc.to_le_bytes());
+        combined.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        combined.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        combined.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(raw_name);
+        combined.extend_from_slice(data);
+
+        let cd_off = combined.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        // Sentinel 0xFFFF_FFFF triggers zip 7.4.0 ZIP64 extra parsing on the truncated 2-byte
+        // 0x0001 field, forcing unpinned zip 7.4.0 to fall back to the earlier 3-entry directory!
+        cd.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        cd.extend_from_slice(&(raw_name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&(bad_z64_extra.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&lfh_off.to_le_bytes());
+        cd.extend_from_slice(raw_name);
+        cd.extend_from_slice(&bad_z64_extra);
+        let cd_size = cd.len() as u32;
+        combined.extend_from_slice(&cd);
+        combined.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+        combined.extend_from_slice(&1u16.to_le_bytes());
+        combined.extend_from_slice(&1u16.to_le_bytes());
+        combined.extend_from_slice(&cd_size.to_le_bytes());
+        combined.extend_from_slice(&cd_off.to_le_bytes());
+        combined.extend_from_slice(&0u16.to_le_bytes());
+
+        let p_fallback = tmp_dir.join("fallback_trap.zip");
+        std::fs::write(&p_fallback, &combined).unwrap();
+
+        // Confirm raw `zip::ZipArchive::new` DOES fall back to the earlier 3-entry directory!
+        {
+            let raw_za = zip::ZipArchive::new(std::fs::File::open(&p_fallback).unwrap()).unwrap();
+            assert_eq!(
+                raw_za.len(),
+                3,
+                "unpinned zip 7.4.0 should fall back to the earlier 3-entry directory"
+            );
+        }
+        // Our pinned loader MUST reject it instead of falling back to the earlier 3-entry ZIP!
+        assert!(
+            ScriptsArchive::load_zip_with_limits(&p_fallback, 1, 4096, 16384).is_err(),
+            "pinned loader must refuse fallback to an earlier unvalidated directory"
+        );
+    }
+
+    /// Regression test for `F-075`: `AnimState:GetBuild()` and `AnimState:GetSkinBuild()` return
+    /// exact raw Lua byte strings so `SetBuild(GetBuild())` and `SetSkin(GetSkinBuild())` round-trip
+    /// non-UTF-8 strings losslessly without mutating `build_hash` / `skin_build_hash`.
+    #[test]
+    fn f075_anim_state_get_build_and_skin_roundtrip_raw_non_utf8_bytes() {
+        let host = bare_host();
+        let guid: u32 = host
+            .lua()
+            .load(
+                r#"
+                local e = TheSim:CreateEntity()
+                local g = e:GetGUID()
+                local inst = { entity = e, GUID = g }
+                Ents[g] = inst
+                e:AddAnimState()
+
+                local raw_build = "\255\254_build"
+                local other_build = "\128\129_build"
+                inst.AnimState:SetBuild(raw_build)
+                local got_build = inst.AnimState:GetBuild()
+                assert(got_build == raw_build, "GetBuild must return exact raw bytes")
+                assert(got_build ~= other_build)
+                -- Round-tripping GetBuild() back into SetBuild() preserves identical raw bytes!
+                inst.AnimState:SetBuild(got_build)
+                assert(inst.AnimState:GetBuild() == raw_build)
+
+                local raw_skin = "\255\254_skin"
+                local other_skin = "\128\129_skin"
+                inst.AnimState:SetSkin(raw_skin)
+                local got_skin = inst.AnimState:GetSkinBuild()
+                assert(got_skin == raw_skin, "GetSkinBuild must return exact raw bytes")
+                assert(inst.AnimState:IsSkinBuild(raw_skin) == true)
+                assert(inst.AnimState:IsSkinBuild(other_skin) == false)
+                inst.AnimState:SetSkin(got_skin)
+                assert(inst.AnimState:GetSkinBuild() == raw_skin)
+                assert(inst.AnimState:IsSkinBuild(raw_skin) == true)
+                return g
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        let st = host.state().borrow();
+        let rec = st.entities.get(dst_core::Guid(guid)).unwrap();
+        let anim = rec.anim_state.as_ref().unwrap();
+        assert_eq!(anim.build_hash, dst_core::klei_hash_bytes(b"\xff\xfe_build"));
+        assert_ne!(anim.build_hash, dst_core::klei_hash_bytes(b"\x80\x81_build"));
+        assert_eq!(
+            anim.skin_build_hash,
+            dst_core::klei_hash_bytes(b"\xff\xfe_skin")
+        );
+        assert_ne!(
+            anim.skin_build_hash,
+            dst_core::klei_hash_bytes(b"\x80\x81_skin")
+        );
     }
 
     /// Regression test for `F-068`: non-UTF-8 Lua byte strings are hashed identically from raw

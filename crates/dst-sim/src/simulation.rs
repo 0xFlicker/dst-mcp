@@ -797,6 +797,10 @@ impl Simulation {
         if let Some(prev) = self.player_guid {
             if Some(prev) != guid {
                 let prev_uid = st.entities.get(prev).map(|r| r.user_id.clone());
+                if let Some(rec) = st.entities.get_mut(prev) {
+                    rec.user_id.clear();
+                    rec.client_name.clear();
+                }
                 if let Some(uid) = prev_uid.filter(|u| !u.is_empty()) {
                     st.unregister_client_user(&uid);
                 }

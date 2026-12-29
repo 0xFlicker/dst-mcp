@@ -60,6 +60,9 @@ pub struct ReplayWriter {
     running_tile_overrides: BTreeMap<(u16, u16), u16>,
     /// Decoded heap budget already committed to `chunk_buf` (matches `decode_chunk` exactly).
     chunk_decoded_heap_bytes: usize,
+    /// Estimated heap bytes of the most recently pushed frame in `chunk_buf` (accounts for
+    /// `decode_chunk`'s simultaneous working-copy peak when another frame follows it).
+    last_frame_heap_bytes: usize,
     /// Per-chunk decoded heap cap (defaults to `MAX_CHUNK_DECODED_BYTES`).
     max_chunk_decoded_bytes: usize,
     /// Per-chunk raw serialized cap (defaults to `MAX_CHUNK_DECOMPRESSED_BYTES`).
@@ -154,6 +157,7 @@ impl ReplayWriter {
             chunk_start_tile_overrides: Vec::new(),
             running_tile_overrides: BTreeMap::new(),
             chunk_decoded_heap_bytes: 0,
+            last_frame_heap_bytes: 0,
             max_chunk_decoded_bytes: MAX_CHUNK_DECODED_BYTES,
             max_chunk_raw_bytes: MAX_CHUNK_DECOMPRESSED_BYTES,
             failed: false,
@@ -224,12 +228,12 @@ impl ReplayWriter {
         }
 
         // Auto-flush the current chunk BEFORE appending `frame` so every chunk written to disk
-        // strictly fits within the reader's `MAX_CHUNK_DECODED_BYTES` budget (even on huge
-        // 425x425 FullShard worlds with thousands of entities per tick).
-        if !self.chunk_buf.is_empty()
-            && self.chunk_decoded_heap_bytes.saturating_add(frame_heap)
-                > self.max_chunk_decoded_bytes
-        {
+        // strictly fits within `decode_chunk`'s peak live heap budget (including the simultaneous
+        // working copy when `chunk_buf.last()` becomes a non-final cloned frame!).
+        let needed_peak = self
+            .chunk_decoded_heap_bytes
+            .saturating_add(self.last_frame_heap_bytes.max(frame_heap));
+        if !self.chunk_buf.is_empty() && needed_peak > self.max_chunk_decoded_bytes {
             if let Err(err) = self.flush_chunk() {
                 self.failed = true;
                 return Err(err);
@@ -269,6 +273,7 @@ impl ReplayWriter {
 
         self.chunk_buf.push(frame.clone());
         self.chunk_decoded_heap_bytes = self.chunk_decoded_heap_bytes.saturating_add(frame_heap);
+        self.last_frame_heap_bytes = frame_heap;
         self.last_tick = Some(frame.tick);
         self.total_ticks = next_total;
 
@@ -289,6 +294,7 @@ impl ReplayWriter {
         let base_fog = std::mem::take(&mut self.chunk_start_fog);
         let base_tiles = std::mem::take(&mut self.chunk_start_tile_overrides);
         self.chunk_decoded_heap_bytes = 0;
+        self.last_frame_heap_bytes = 0;
         self.write_chunk_slice(&frames, base_fog, base_tiles)
     }
 

@@ -616,12 +616,13 @@ fn g1_overworld_wilson_survival_parity() {
         )
         .unwrap();
         eprintln!(
-            "G1 diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} unmatched_ents={} reason={}",
+            "G1 diff_replays vs live build-768999: ticks={} first_div={:?} max_player_pos_err={:.3}u max_mob_pos_err={:.3}u hp_mismatches={} player_missing={} unmatched_ents={} reason={}",
             rep.ticks_compared,
             rep.first_divergence_tick,
             rep.max_player_pos_err,
             rep.max_mob_pos_err,
             rep.hp_mismatch_count,
+            rep.player_presence_mismatch_count,
             rep.unmatched_entity_count,
             rep.reason
         );
@@ -629,6 +630,11 @@ fn g1_overworld_wilson_survival_parity() {
         assert!(
             !rep.coverage_mismatch,
             "G1 diff_replays reported incomplete timeline coverage: {}",
+            rep.reason
+        );
+        assert_eq!(
+            rep.player_presence_mismatch_count, 0,
+            "G1 must never have a missing player snapshot: {}",
             rep.reason
         );
         assert!(
@@ -642,13 +648,24 @@ fn g1_overworld_wilson_survival_parity() {
             rep.max_player_pos_err
         );
         assert!(
+            rep.max_mob_pos_err <= 3.0,
+            "G1 max_mob_pos_err={:.3}u exceeded dropped-log RNG fling diameter (3.0u)",
+            rep.max_mob_pos_err
+        );
+        assert!(
             rep.unmatched_entity_count <= 25,
             "G1 unmatched_entity_count={} exceeded log-drop chop-completion alignment window (25)",
             rep.unmatched_entity_count
         );
-        // F-018: inspect EVERY diverged tick explicitly so no unapproved divergence category
-        // (unexpected missing/extra entity, out-of-window HP mismatch, or unapproved pos error) passes!
-        for td in rep.per_tick.iter().filter(|t| t.diverged) {
+        // F-018: inspect EVERY tick explicitly so no unapproved divergence category
+        // (missing player, matched-entity drift, unexpected entity, or out-of-window HP) passes!
+        for td in &rep.per_tick {
+            assert!(
+                !td.player_presence_mismatch,
+                "G1 tick {} had player presence mismatch ({})",
+                td.ref_tick,
+                td.detail
+            );
             assert!(
                 td.player_pos_err < 0.25,
                 "G1 tick {} had unapproved player pos error {:.3}u ({})",
@@ -656,6 +673,23 @@ fn g1_overworld_wilson_survival_parity() {
                 td.player_pos_err,
                 td.detail
             );
+            if td.ref_tick < 161 {
+                assert!(
+                    td.max_mob_pos_err < 0.25,
+                    "G1 pre-chop tick {} had unapproved matched-entity drift {:.3}u ({})",
+                    td.ref_tick,
+                    td.max_mob_pos_err,
+                    td.detail
+                );
+            } else {
+                assert!(
+                    td.max_mob_pos_err <= 3.0,
+                    "G1 post-chop tick {} matched-entity drift {:.3}u exceeded dropped-log scatter bound (3.0u) ({})",
+                    td.ref_tick,
+                    td.max_mob_pos_err,
+                    td.detail
+                );
+            }
             if !td.hp_match {
                 assert!(
                     (75..=80).contains(&td.ref_tick) && td.player_hp_err <= 1.05,
@@ -686,28 +720,6 @@ fn g1_overworld_wilson_survival_parity() {
                 rep.reason
             );
         }
-
-        // Player-position trajectory check across all 267 ticks (ignoring the 2-tick carrot eat alignment and dropped log RNG scatter):
-        let mut r_live2 = ReplayReader::open(&live_rpl).unwrap();
-        let mut r_sim2 = ReplayReader::open(&replay_out).unwrap();
-        let rep_pos = diff_replays(
-            &mut r_live2,
-            &mut r_sim2,
-            DiffOpts {
-                pos_epsilon: 0.25,
-                mob_pos_epsilon: 5.0,
-                hp_epsilon: 1.0,
-                check_anim: false,
-                check_sg: false,
-                ..DiffOpts::default()
-            },
-        )
-        .unwrap();
-        assert!(
-            rep_pos.max_player_pos_err < 0.25,
-            "G1 player position error exceeded 0.25u: {}",
-            rep_pos.reason
-        );
     } else {
         skip_or_fail_live("G1 diff_replays", "wilson_survival.dstreplay");
     }
@@ -922,6 +934,11 @@ fn g2_overworld_spider_combat_parity() {
             "G2 diff_replays reported incomplete timeline coverage: {}",
             rep.reason
         );
+        assert_eq!(
+            rep.player_presence_mismatch_count, 0,
+            "G2 must never have a missing player snapshot: {}",
+            rep.reason
+        );
         assert!(
             rep.max_player_pos_err < 1.0,
             "G2 max_player_pos_err={:.3}u exceeded 1.0u threshold",
@@ -942,14 +959,22 @@ fn g2_overworld_spider_combat_parity() {
             "G2 unmatched_entity_count={} exceeded spider death/drop alignment window (25)",
             rep.unmatched_entity_count
         );
-        // F-018: audit every diverged tick by category & permitted timing window!
-        for td in rep.per_tick.iter().filter(|t| t.diverged) {
+        // F-018: audit every tick by category & permitted timing window!
+        for td in &rep.per_tick {
             assert!(
-                td.ref_tick >= 70,
-                "G2 tick {} diverged before spiderbrain aggro onset: {}",
+                !td.player_presence_mismatch,
+                "G2 tick {} had player presence mismatch ({})",
                 td.ref_tick,
                 td.detail
             );
+            if td.diverged {
+                assert!(
+                    td.ref_tick >= 70,
+                    "G2 tick {} diverged before spiderbrain aggro onset: {}",
+                    td.ref_tick,
+                    td.detail
+                );
+            }
             assert!(
                 td.player_pos_err < 1.0 && td.max_mob_pos_err < 3.5,
                 "G2 tick {} exceeded pos bounds (p={:.3}u, m={:.3}u): {}",
@@ -1586,6 +1611,11 @@ fn run_g4_ancient_guardian_parity(backend: PhysicsBackendKind, tag: &str) {
             "G4({tag}) diff_replays reported incomplete timeline coverage: {}",
             rep.reason
         );
+        assert_eq!(
+            rep.player_presence_mismatch_count, 0,
+            "G4({tag}) must never have a missing player snapshot: {}",
+            rep.reason
+        );
         assert!(
             rep.max_player_pos_err < 0.25,
             "G4({tag}) max_player_pos_err={:.3}u exceeded 0.25u threshold",
@@ -1606,14 +1636,22 @@ fn run_g4_ancient_guardian_parity(backend: PhysicsBackendKind, tag: &str) {
             "G4({tag}) must have 0 unmatched entities across all 235 ticks: {}",
             rep.reason
         );
-        // F-018: inspect EVERY diverged tick explicitly so unapproved entity/pos/HP mismatches fail!
-        for td in rep.per_tick.iter().filter(|t| t.diverged) {
+        // F-018: inspect EVERY tick explicitly so unapproved entity/pos/HP/player mismatches fail!
+        for td in &rep.per_tick {
             assert!(
-                td.ref_tick >= 48,
-                "G4({tag}) tick {} diverged before leap phase: {}",
+                !td.player_presence_mismatch,
+                "G4({tag}) tick {} had player presence mismatch ({})",
                 td.ref_tick,
                 td.detail
             );
+            if td.diverged {
+                assert!(
+                    td.ref_tick >= 48,
+                    "G4({tag}) tick {} diverged before leap phase: {}",
+                    td.ref_tick,
+                    td.detail
+                );
+            }
             assert!(
                 td.player_pos_err < 0.25 && td.max_mob_pos_err < 1.65,
                 "G4({tag}) tick {} exceeded pos bounds (p={:.3}u, m={:.3}u): {}",
@@ -2216,7 +2254,7 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         let mut sim = Simulation::new(cfg, Arc::clone(&scripts), Arc::clone(&anims))
             .expect("boot Charlie death sim");
 
-        // F-070: verify unsupported client/shard RPCs fail loudly instead of silently returning!
+        // F-070: verify unsupported client/shard RPCs AND missing/unregistered session operations fail loudly!
         sim.exec_lua(
             r#"
             assert(not pcall(function() return CLIENT_RPC.UnsupportedGameplayRpc end),
@@ -2231,6 +2269,21 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
                 "DeleteUserSession(nil) must error")
             assert(not pcall(function() SerializeUserSession(nil) end),
                 "SerializeUserSession(nil) must error")
+            local no_uid = CreateEntity("no_uid_ent")
+            assert(not pcall(function() DeleteUserSession(no_uid) end),
+                "DeleteUserSession on entity without userid must error")
+            assert(not pcall(function() SerializeUserSession(no_uid) end),
+                "SerializeUserSession on entity without userid must error")
+            no_uid.userid = "KU_UNREGISTERED_999"
+            assert(not pcall(function() DeleteUserSession(no_uid) end),
+                "DeleteUserSession on unregistered userid must error")
+            assert(not pcall(function() SerializeUserSession(no_uid) end),
+                "SerializeUserSession on unregistered userid must error")
+            assert(not pcall(function() TheNet:SerializeUserSession("KU_UNREGISTERED_999", "return {}", false, nil, "") end),
+                "TheNet:SerializeUserSession on unregistered userid must error")
+            assert(not pcall(function() TheNet:DeleteUserSession("KU_UNREGISTERED_999") end),
+                "TheNet:DeleteUserSession on unregistered userid must error")
+            no_uid:Remove()
             "#,
         )
         .expect("F-070 unsupported RPC/session guards must reject unsupported calls");
@@ -2310,10 +2363,18 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
             became_ghost_tick.is_some(),
             "F-067: Charlie-killed Wilson must complete death anim and transition to playerghost (ms_becameghost)"
         );
-        // Step 30 more ticks as a live ghost and verify ghost SG + tag + recorded ShowPopup RPC!
+        // Step 30 more ticks as a live ghost and verify ghost SG + tag + recorded ShowPopup RPC
+        // AND real in-memory session serialize/delete persistence (`F-070`)!
         sim.step_ticks(30)
             .expect("Charlie post-ghost lifecycle must run 30 ticks with zero Lua errors");
-        let (has_ghost_tag, sg_name, saw_popup): (bool, String, bool) = sim
+        let (has_ghost_tag, sg_name, saw_popup, saw_serialize, saved_bytes, deleted_ok): (
+            bool,
+            String,
+            bool,
+            bool,
+            usize,
+            bool,
+        ) = sim
             .host()
             .lua()
             .load(
@@ -2325,7 +2386,26 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
                         saw_popup = true
                     end
                 end
-                return D_WILSON:HasTag("playerghost"), sg_name, saw_popup
+                local saw_ser = false
+                for _, entry in ipairs(_DST_SIM_SESSION_LOG) do
+                    if entry.op == "serialize" and entry.userid == D_WILSON.userid and entry.bytes > 50 then
+                        saw_ser = true
+                    end
+                end
+                local saved = _DST_SIM_USER_SESSIONS[D_WILSON.userid]
+                local saved_len = (saved and type(saved.data) == "string") and #saved.data or 0
+                assert(not pcall(function() TheNet:SerializeUserSession(D_WILSON.userid, "", false, nil, "") end),
+                    "empty payload must be rejected by TheNet:SerializeUserSession")
+                -- Also verify DeleteUserSession removes the persisted in-memory record for the registered player!
+                DeleteUserSession(D_WILSON)
+                local saw_del = false
+                for _, entry in ipairs(_DST_SIM_SESSION_LOG) do
+                    if entry.op == "delete" and entry.userid == D_WILSON.userid then
+                        saw_del = true
+                    end
+                end
+                local deleted_ok = saw_del and (_DST_SIM_USER_SESSIONS[D_WILSON.userid] == nil)
+                return D_WILSON:HasTag("playerghost"), sg_name, saw_popup, saw_ser, saved_len, deleted_ok
                 "#,
             )
             .call(())
@@ -2333,6 +2413,36 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         assert!(has_ghost_tag, "Wilson must remain tagged playerghost post-transition");
         assert_eq!(sg_name, "wilsonghost", "Wilson must run SGwilsonghost post-death");
         assert!(saw_popup, "F-070: real death path must emit allowlisted CLIENT_RPC.ShowPopup diagnostic");
+        assert!(saw_serialize && saved_bytes > 50, "F-070: real OnMakePlayerGhost must persist non-empty serialized session payload (got {saved_bytes} bytes)");
+        assert!(deleted_ok, "F-070: DeleteUserSession must remove the persisted session entry and log deletion");
+
+        // F-065: verify rebinding `set_player_guid` from Wilson A to Wilson B strips A's admin & userid!
+        let wg2: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                global("D_WILSON_B")
+                local w2 = SpawnPrefab("wilson")
+                w2.Transform:SetPosition(4, 0, 0)
+                D_WILSON_B = w2
+                return w2.GUID
+                "#,
+            )
+            .call(())
+            .unwrap();
+        sim.set_player_guid(Some(Guid(wg2)));
+        sim.exec_lua(
+            r#"
+            assert(D_WILSON.Network:IsServerAdmin() == false,
+                "F-065: displaced player A must lose admin authority on rebind")
+            assert(D_WILSON.Network:GetUserID() == "",
+                "F-065: displaced player A must have cached userid cleared on rebind")
+            assert(D_WILSON_B.Network:IsServerAdmin() == true,
+                "F-065: replacement player B must hold admin authority after rebind")
+            "#,
+        )
+        .expect("F-065 Simulation::set_player_guid rebind strips displaced player authority");
     }
 
     // Part B: Lethal combat hit death (`DoDelta` with afflicter) -> full ghost transition (`F-067`)!

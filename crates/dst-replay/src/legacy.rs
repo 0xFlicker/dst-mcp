@@ -70,7 +70,32 @@ fn val_f64(v: &Value, key: &str) -> Option<f64> {
 }
 
 fn val_u32(v: &Value, key: &str) -> Option<u32> {
-    v.get(key).and_then(Value::as_u64).map(|x| x as u32)
+    v.get(key)
+        .and_then(Value::as_u64)
+        .and_then(|x| u32::try_from(x).ok())
+}
+
+fn parse_meta_dim_u16(
+    val: &Value,
+    key: &str,
+    line_no: usize,
+) -> Result<Option<u16>, ReplayError> {
+    let Some(raw) = val.get(key) else {
+        return Ok(None);
+    };
+    let n = raw.as_u64().ok_or_else(|| {
+        ReplayError::LegacyImport(format!(
+            "line {}: meta '{key}' must be a non-negative integer (got {raw})",
+            line_no + 1
+        ))
+    })?;
+    if n > MAX_WORLD_DIM as u64 {
+        return Err(ReplayError::LegacyImport(format!(
+            "line {}: meta '{key}' {n} exceeds MAX_WORLD_DIM {MAX_WORLD_DIM}",
+            line_no + 1
+        )));
+    }
+    Ok(Some(n as u16))
 }
 
 fn val_bool(v: &Value, key: &str) -> Option<bool> {
@@ -1045,6 +1070,7 @@ fn has_native_frame_markers(v: &Value) -> bool {
         || v.get("events").is_some()
         || v.get("rl_step").is_some()
         || v.get("map_overlay").is_some()
+        || (v.get("type").is_none() && v.get("tick").is_some() && v.get("sim_t").is_some())
 }
 
 fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, ReplayError> {
@@ -1098,22 +1124,17 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
                     line_no + 1
                 ))
             })?;
-            if let (Some(w), Some(h)) = (val_u32(&val, "width"), val_u32(&val, "height")) {
-                let w16 = u16::try_from(w).map_err(|_| {
-                    ReplayError::LegacyImport(format!(
-                        "line {}: meta width {w} exceeds MAX_WORLD_DIM {MAX_WORLD_DIM}",
-                        line_no + 1
-                    ))
-                })?;
-                let h16 = u16::try_from(h).map_err(|_| {
-                    ReplayError::LegacyImport(format!(
-                        "line {}: meta height {h} exceeds MAX_WORLD_DIM {MAX_WORLD_DIM}",
-                        line_no + 1
-                    ))
-                })?;
+            let meta_w = parse_meta_dim_u16(&val, "width", line_no)?;
+            let meta_h = parse_meta_dim_u16(&val, "height", line_no)?;
+            if let (Some(w16), Some(h16)) = (meta_w, meta_h) {
                 validate_world_dims(w16, h16)?;
                 static_world.width = w16;
                 static_world.height = h16;
+            } else if meta_w.is_some() || meta_h.is_some() {
+                return Err(ReplayError::LegacyImport(format!(
+                    "line {}: meta record must specify both 'width' and 'height' together",
+                    line_no + 1
+                )));
             }
             is_native_jsonl = true;
             continue;

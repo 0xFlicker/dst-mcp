@@ -41,8 +41,9 @@ enum Commands {
         /// Optional DST `scripts.zip` to run against full authoritative `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
-        /// Optional installed DST `data/` directory (defaults to `DST_DATA_DIR` env var if set).
-        #[arg(long)]
+        /// Optional installed DST `data/` directory (requires `--scripts-zip`; falls back to
+        /// `DST_DATA_DIR` env var when `--scripts-zip` is provided without `--data-dir`).
+        #[arg(long, requires = "scripts_zip")]
         data_dir: Option<PathBuf>,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
@@ -63,8 +64,9 @@ enum Commands {
         /// Optional DST `scripts.zip` to run against full authoritative `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
-        /// Optional installed DST `data/` directory (defaults to `DST_DATA_DIR` env var if set).
-        #[arg(long)]
+        /// Optional installed DST `data/` directory (requires `--scripts-zip`; falls back to
+        /// `DST_DATA_DIR` env var when `--scripts-zip` is provided without `--data-dir`).
+        #[arg(long, requires = "scripts_zip")]
         data_dir: Option<PathBuf>,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
@@ -83,8 +85,9 @@ enum Commands {
         /// Optional DST `scripts.zip` to walk real Wilson via `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
-        /// Optional installed DST `data/` directory (defaults to `DST_DATA_DIR` env var if set).
-        #[arg(long)]
+        /// Optional installed DST `data/` directory (requires `--scripts-zip`; falls back to
+        /// `DST_DATA_DIR` env var when `--scripts-zip` is provided without `--data-dir`).
+        #[arg(long, requires = "scripts_zip")]
         data_dir: Option<PathBuf>,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
@@ -1036,4 +1039,95 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
     }
     println!("truth-gate: all 8 independent invariants PASSED");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f076_cli_rejects_data_dir_without_scripts_zip_for_all_trial_subcommands() {
+        for args in [
+            vec![
+                "dst-sim-cli",
+                "combat-trial",
+                "--runtime",
+                "rt.lua",
+                "--weights",
+                "w.lua",
+                "--data-dir",
+                "/nonexistent",
+            ],
+            vec![
+                "dst-sim-cli",
+                "ag-trial",
+                "--runtime",
+                "rt.lua",
+                "--weights",
+                "w.lua",
+                "--data-dir",
+                "/nonexistent",
+            ],
+            vec![
+                "dst-sim-cli",
+                "mapunet-trial",
+                "--npz",
+                "map.npz",
+                "--data-dir",
+                "/nonexistent",
+            ],
+        ] {
+            let err = Cli::try_parse_from(&args)
+                .err()
+                .expect("F-076: --data-dir without --scripts-zip must fail CLI parsing");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("--scripts-zip"),
+                "expected --scripts-zip requirement error for {args:?}, got: {msg}"
+            );
+        }
+
+        // Passing --data-dir together with --scripts-zip parses cleanly across all 3 subcommands.
+        for args in [
+            vec![
+                "dst-sim-cli",
+                "combat-trial",
+                "--runtime",
+                "rt.lua",
+                "--weights",
+                "w.lua",
+                "--scripts-zip",
+                "scripts.zip",
+                "--data-dir",
+                "/some/data",
+            ],
+            vec![
+                "dst-sim-cli",
+                "ag-trial",
+                "--runtime",
+                "rt.lua",
+                "--weights",
+                "w.lua",
+                "--scripts-zip",
+                "scripts.zip",
+                "--data-dir",
+                "/some/data",
+            ],
+            vec![
+                "dst-sim-cli",
+                "mapunet-trial",
+                "--npz",
+                "map.npz",
+                "--scripts-zip",
+                "scripts.zip",
+                "--data-dir",
+                "/some/data",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_ok(),
+                "F-076: --data-dir with --scripts-zip must parse cleanly for {args:?}"
+            );
+        }
+    }
 }

@@ -35,14 +35,21 @@ pub use writer::ReplayWriter;
 mod tests {
     use super::*;
     use dst_core::{Guid, Vec3, TICK_DT_F64};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     fn tmp_path(name: &str) -> std::path::PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("dst_replay_{name}_{nanos}.dstreplay"))
+        std::env::temp_dir().join(format!(
+            "dst_replay_{name}_{}_{}_{id}.dstreplay",
+            std::process::id(),
+            nanos
+        ))
     }
 
     fn make_synthetic_world(w: u16, h: u16) -> ReplayStaticWorld {
@@ -1769,5 +1776,217 @@ mod tests {
             ReplayReader::from_frames_with_checkpoint_budget(meta, world, frames, 512),
             Err(ReplayError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn f019_r4_out_of_tolerance_nearest_candidate_does_not_mask_earlier_gap() {
+        // Exact Round 4 repro: ref [0, 2, 4] vs cand [0, 1, 4] with tol 0.15.
+        // Ref at t=2 selects cand at t=1 (gap 1.0 > 0.15) — must NOT mark cand[1] matched,
+        // so the earlier uncovered candidate at t=1 (tick 30) supersedes the t=2 divergence!
+        let mk = |tick: u32, sim_t: f64| ReplayFrame {
+            tick,
+            sim_t,
+            player: Some(PlayerSnap {
+                pos: Vec3::new(sim_t as f32, 0.0, 0.0),
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(60, 2.0), mk(120, 4.0)],
+        )
+        .unwrap();
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(30, 1.0), mk(120, 4.0)],
+        )
+        .unwrap();
+        let opts = DiffOpts {
+            align_by_sim_t: true,
+            max_sim_t_gap_secs: 0.15,
+            ..DiffOpts::default()
+        };
+        let rep = diff_replays(&mut r_ref, &mut r_cand, opts.clone()).unwrap();
+        assert!(rep.coverage_mismatch);
+        assert_eq!(rep.first_divergence_tick, Some(30));
+        assert!(
+            rep.reason.contains("unpaired candidate sample") && rep.reason.contains("1.000s"),
+            "expected earlier t=1.0 uncovered candidate to supersede t=2.0 ref gap, got: {}",
+            rep.reason
+        );
+
+        // Symmetric check: ref [0, 1, 4] vs cand [0, 2, 4] -> earlier ref gap at t=1.0 (tick 30) wins!
+        let mut r_ref2 = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(30, 1.0), mk(120, 4.0)],
+        )
+        .unwrap();
+        let mut r_cand2 = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(60, 2.0), mk(120, 4.0)],
+        )
+        .unwrap();
+        let rep2 = diff_replays(&mut r_ref2, &mut r_cand2, opts).unwrap();
+        assert!(rep2.coverage_mismatch);
+        assert_eq!(rep2.first_divergence_tick, Some(30));
+    }
+
+    #[test]
+    fn f018_r4_missing_player_flagged_distinctly_from_hp_delta() {
+        let mk_player = |tick: u32, hp: f32| ReplayFrame {
+            tick,
+            sim_t: tick as f64 / 30.0,
+            player: Some(PlayerSnap {
+                hp,
+                hp_max: 150.0,
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let mk_no_player = |tick: u32| ReplayFrame {
+            tick,
+            sim_t: tick as f64 / 30.0,
+            player: None,
+            ..ReplayFrame::default()
+        };
+
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk_player(0, 150.0), mk_player(1, 0.0)],
+        )
+        .unwrap();
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk_no_player(0), mk_no_player(1)],
+        )
+        .unwrap();
+        let rep = diff_replays(&mut r_ref, &mut r_cand, DiffOpts::default()).unwrap();
+        assert_eq!(rep.player_presence_mismatch_count, 2);
+        assert!(rep.per_tick[0].player_presence_mismatch);
+        assert!(!rep.per_tick[0].hp_match);
+        assert!((rep.per_tick[0].player_hp_err - 150.0).abs() < 1e-4);
+        // Even when player HP was 0.0, presence mismatch is unambiguously flagged!
+        assert!(rep.per_tick[1].player_presence_mismatch);
+        assert!(!rep.per_tick[1].hp_match);
+    }
+
+    #[test]
+    fn f046_r4_peak_live_decode_budget_and_json_u64_width_wrapping() {
+        // 1. Single-frame 800 KiB chunk decodes cleanly under a 1 MiB cap because final frame is MOVED.
+        let mut tables = StringTables::default();
+        let mut interner = crate::types::StringTableBuilder::default();
+        let f0 = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                tags: vec!["A".repeat(700 * 1024)],
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let f1 = ReplayFrame {
+            tick: 1,
+            sim_t: 0.033,
+            player: Some(PlayerSnap {
+                tags: vec!["B".repeat(100 * 1024)],
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let (raw_one, h_one) = crate::codec::encode_chunk(
+            std::slice::from_ref(&f0),
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        let decoded_one = crate::codec::decode_chunk_with_budget(
+            &raw_one,
+            &tables,
+            Some((h_one & 0xFFFF_FFFF) as u32),
+            (16, 16),
+            1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(decoded_one.frames.len(), 1);
+
+        // 2. Two-frame chunk [700 KiB, 100 KiB]: final sum is 800 KiB <= 1 MiB, BUT cloning f0
+        //    peaks at 1.4 MiB > 1 MiB -> decode_chunk_with_budget MUST reject BEFORE cloning!
+        let (raw_two, h_two) = crate::codec::encode_chunk(
+            &[f0.clone(), f1.clone()],
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        let err_peak = crate::codec::decode_chunk_with_budget(
+            &raw_two,
+            &tables,
+            Some((h_two & 0xFFFF_FFFF) as u32),
+            (16, 16),
+            1024 * 1024,
+        )
+        .unwrap_err();
+        assert!(matches!(err_peak, ReplayError::Malformed(_)));
+        assert!(err_peak.to_string().contains("peak heap"));
+
+        // 3. ReplayWriter with the exact same 1 MiB cap auto-flushes [f0] into chunk 0 and [f1]
+        //    into chunk 1 so peak live memory during decode stays strictly <= 1 MiB!
+        let path = tmp_path("f046_r4_peak_split");
+        let mut w = ReplayWriter::create(
+            &path,
+            ReplayMetadata {
+                keyframe_interval: 150,
+                ..ReplayMetadata::default()
+            },
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
+        w.set_max_chunk_decoded_bytes_for_test(1024 * 1024);
+        w.push_frame(&f0).unwrap();
+        w.push_frame(&f1).unwrap();
+        w.finish().unwrap();
+        let mut r = ReplayReader::open(&path).unwrap();
+        assert_eq!(r.chunk_count(), 2);
+        assert_eq!(r.frame_at(0).unwrap().tick, 0);
+        assert_eq!(r.frame_at(1).unwrap().tick, 1);
+        let _ = std::fs::remove_file(&path);
+
+        // 4. Legacy JSONL `type:"meta"` with wrapped u32 width `4294967312` (`2^32 + 16`)
+        //    must be rejected cleanly instead of narrowing to 16!
+        let wrapped_meta = concat!(
+            "{\"type\":\"meta\",\"meta\":{\"label\":\"bad\",\"world_source\":\"sim\"},\"width\":4294967312,\"height\":16}\n",
+            "{\"tick\":0,\"sim_t\":0.0}\n"
+        );
+        let err_wrap = import_legacy_str(wrapped_meta, "wrapped_width").err().unwrap();
+        assert!(matches!(err_wrap, ReplayError::LegacyImport(_)));
+        assert!(err_wrap.to_string().contains("4294967312"), "got: {err_wrap}");
+    }
+
+    #[test]
+    fn f049_r4_headerless_minimal_tick_sim_t_first_frame_preserved_and_latches() {
+        // Exact Round 4 repro: minimal `{tick: 0, sim_t: 0.0}` followed by tick 1 with events
+        // must preserve BOTH tick 0 and tick 1 (never silently drop tick 0)!
+        let minimal_then_marked =
+            "{\"tick\":0,\"sim_t\":0.0}\n{\"tick\":1,\"sim_t\":0.033,\"events\":[]}\n";
+        let mut r = import_legacy_str(minimal_then_marked, "minimal_native").unwrap();
+        assert_eq!(r.total_ticks(), 2);
+        assert_eq!(r.frame_by_index(0).unwrap().tick, 0);
+        assert_eq!(r.frame_by_index(1).unwrap().tick, 1);
+
+        // Minimal initial frame also latches native mode so a following malformed line fails at line 2!
+        let minimal_then_bad = "{\"tick\":0,\"sim_t\":0.0}\n{\"broken\":true}\n";
+        let err = import_legacy_str(minimal_then_bad, "minimal_bad").err().unwrap();
+        assert!(matches!(err, ReplayError::LegacyImport(_)));
+        assert!(err.to_string().contains("line 2"), "got: {err}");
     }
 }

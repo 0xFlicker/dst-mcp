@@ -647,20 +647,28 @@ impl SimPool {
                 )));
             }
         }
+        let obs_dim = self.obs_dim();
+        let move_dim = self.move_dim();
+        let verb_dim = self.verb_dim();
         let base_seed = self.cfg.base_seed;
+        // F-072: Only reset and re-encode environments selected by `mask` so untouched workers
+        // keep their exact observation/mask rows and stateful tracker histories bit-for-bit.
         self.envs
             .par_iter_mut()
+            .zip(self.obs_buf.par_chunks_exact_mut(obs_dim))
+            .zip(self.move_mask_buf.par_chunks_exact_mut(move_dim))
+            .zip(self.verb_mask_buf.par_chunks_exact_mut(verb_dim))
             .enumerate()
-            .for_each(|(i, env)| {
+            .for_each(|(i, (((env, obs), mm), vm))| {
                 let do_reset = mask.map(|m| m[i] != 0).unwrap_or(true);
                 if do_reset {
                     let s = seeds
                         .map(|arr| arr[i])
                         .unwrap_or_else(|| base_seed.wrapping_add(i as u64).wrapping_add(env.tick));
                     env.reset(s);
+                    env.write_encoded(obs, mm, vm);
                 }
             });
-        self.refresh_buffers();
         Ok(())
     }
 

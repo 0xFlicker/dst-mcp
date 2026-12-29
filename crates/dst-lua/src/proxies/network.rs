@@ -109,9 +109,9 @@ impl UserData for NetworkCompProxy {
             let is_admin = st
                 .entities
                 .get(this.guid)
-                .filter(|r| !r.user_id.is_empty())
+                .filter(|r| r.valid && !r.user_id.is_empty())
                 .and_then(|r| st.registered_clients.get(&r.user_id))
-                .is_some_and(|c| c.is_admin);
+                .is_some_and(|c| c.is_admin && c.entity_guid == Some(this.guid));
             Ok(is_admin)
         });
     }
@@ -161,9 +161,16 @@ fn build_client_table_entry(
 }
 
 fn is_client_active(st: &HostState, client: &ClientUserRecord) -> bool {
-    client
-        .entity_guid
-        .is_none_or(|g| st.entities.is_valid(g))
+    if client.userid.is_empty() {
+        return false;
+    }
+    match client.entity_guid {
+        None => true,
+        Some(g) => st
+            .entities
+            .get(g)
+            .is_some_and(|r| r.valid && r.user_id == client.userid),
+    }
 }
 
 /// `NetworkProxy` (`_G.TheNet`, 214 Mach-O methods — authoritative dedicated server mode).

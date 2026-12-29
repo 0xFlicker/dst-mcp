@@ -76,6 +76,8 @@ pub struct TickDivergence {
     pub sg_match: bool,
     pub hp_match: bool,
     #[serde(default)]
+    pub player_presence_mismatch: bool,
+    #[serde(default)]
     pub missing_entities: Vec<String>,
     #[serde(default)]
     pub extra_entities: Vec<String>,
@@ -92,6 +94,8 @@ pub struct DivergenceReport {
     pub max_mob_pos_err: f32,
     pub anim_mismatch_count: u32,
     pub hp_mismatch_count: u32,
+    #[serde(default)]
+    pub player_presence_mismatch_count: u32,
     pub unmatched_entity_count: u32,
     pub coverage_mismatch: bool,
     pub partial_comparison: bool,
@@ -158,6 +162,7 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
     let mut anim_match = true;
     let mut sg_match = true;
     let mut hp_match = true;
+    let mut player_presence_mismatch = false;
     let time_gap_secs = (c.sim_t - (r.sim_t + opts.time_offset_secs)).abs();
 
     match (&r.player, &c.player) {
@@ -197,11 +202,15 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
                 reasons.push(format!("player SG '{}' vs '{}'", rp.sg_state, cp.sg_state));
             }
         }
-        (Some(_), None) => {
+        (Some(rp), None) => {
+            player_presence_mismatch = true;
+            player_hp_err = rp.hp.abs();
             hp_match = false;
             reasons.push("candidate missing player".to_string());
         }
-        (None, Some(_)) => {
+        (None, Some(cp)) => {
+            player_presence_mismatch = true;
+            player_hp_err = cp.hp.abs();
             hp_match = false;
             reasons.push("reference missing player".to_string());
         }
@@ -330,6 +339,7 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
         anim_match,
         sg_match,
         hp_match,
+        player_presence_mismatch,
         missing_entities,
         extra_entities,
         diverged,
@@ -454,9 +464,10 @@ pub fn diff_replays(
         )
         .expect("non-empty candidate checked above");
         if opts.align_by_sim_t {
-            matched_cand[ci] = true;
             let gap = (cand_times[ci] - (rf.sim_t + opts.time_offset_secs)).abs();
-            if gap > opts.max_sim_t_gap_secs {
+            if gap <= opts.max_sim_t_gap_secs {
+                matched_cand[ci] = true;
+            } else {
                 report.coverage_mismatch = true;
             }
         }
@@ -474,6 +485,9 @@ pub fn diff_replays(
         }
         if !td.hp_match {
             report.hp_mismatch_count += 1;
+        }
+        if td.player_presence_mismatch {
+            report.player_presence_mismatch_count += 1;
         }
         report.unmatched_entity_count +=
             (td.missing_entities.len() + td.extra_entities.len()) as u32;

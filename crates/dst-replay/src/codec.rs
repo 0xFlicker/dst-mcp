@@ -237,6 +237,11 @@ impl ChunkHeapBudget {
     }
 
     #[inline]
+    fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    #[inline]
     fn charge_slice<T>(&mut self, count: usize) -> Result<(), ReplayError> {
         let bytes = count.saturating_mul(std::mem::size_of::<T>());
         self.charge(bytes)
@@ -260,45 +265,60 @@ pub(crate) fn chunk_base_heap_bytes(
         .saturating_add(base_tile_overrides_len.saturating_mul(6))
 }
 
+fn estimate_tags_heap_bytes(tags: &[String]) -> usize {
+    let mut bytes = 0usize;
+    for tag in tags {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<String>())
+            .saturating_add(tag.len());
+    }
+    bytes
+}
+
+fn estimate_player_heap_bytes(p: &PlayerSnap) -> usize {
+    let mut bytes = std::mem::size_of::<PlayerSnap>()
+        .saturating_add(p.prefab.len() + p.sg_state.len() + p.anim.len())
+        .saturating_add(p.clr_rays.len().saturating_mul(4))
+        .saturating_add(estimate_tags_heap_bytes(&p.tags));
+    for eq in p.equip.iter().flatten() {
+        bytes = bytes.saturating_add(eq.prefab.len());
+    }
+    for item in &p.inventory {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<InventoryItemSnap>())
+            .saturating_add(item.prefab.len());
+    }
+    bytes
+}
+
+fn estimate_entity_heap_bytes(e: &EntitySnap) -> usize {
+    std::mem::size_of::<EntitySnap>()
+        .saturating_add(e.prefab.len() + e.sg_state.len() + e.anim.len())
+        .saturating_add(estimate_tags_heap_bytes(&e.tags))
+}
+
+fn estimate_lights_heap_bytes(lights: &[LightSnap]) -> usize {
+    let mut bytes = 0usize;
+    for l in lights {
+        bytes = bytes
+            .saturating_add(std::mem::size_of::<LightSnap>())
+            .saturating_add(l.prefab.len());
+    }
+    bytes
+}
+
 pub(crate) fn estimate_frame_heap_bytes(f: &ReplayFrame) -> usize {
     let mut bytes = std::mem::size_of::<ReplayFrame>()
         + f.world_env.phase.len()
         + f.world_env.nightmare_phase.len();
     if let Some(p) = &f.player {
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<PlayerSnap>())
-            .saturating_add(p.prefab.len() + p.sg_state.len() + p.anim.len())
-            .saturating_add(p.clr_rays.len().saturating_mul(4));
-        for eq in p.equip.iter().flatten() {
-            bytes = bytes.saturating_add(eq.prefab.len());
-        }
-        for item in &p.inventory {
-            bytes = bytes
-                .saturating_add(std::mem::size_of::<InventoryItemSnap>())
-                .saturating_add(item.prefab.len());
-        }
-        for tag in &p.tags {
-            bytes = bytes
-                .saturating_add(std::mem::size_of::<String>())
-                .saturating_add(tag.len());
-        }
+        bytes = bytes.saturating_add(estimate_player_heap_bytes(p));
     }
     for e in &f.entities {
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<EntitySnap>())
-            .saturating_add(e.prefab.len() + e.sg_state.len() + e.anim.len());
-        for tag in &e.tags {
-            bytes = bytes
-                .saturating_add(std::mem::size_of::<String>())
-                .saturating_add(tag.len());
-        }
-    }
-    for l in &f.lights {
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<LightSnap>())
-            .saturating_add(l.prefab.len());
+        bytes = bytes.saturating_add(estimate_entity_heap_bytes(e));
     }
     bytes = bytes
+        .saturating_add(estimate_lights_heap_bytes(&f.lights))
         .saturating_add(f.tile_deltas.len().saturating_mul(std::mem::size_of::<TileDelta>()))
         .saturating_add(f.fog_deltas.len().saturating_mul(4));
     for ev in &f.events {
@@ -1278,6 +1298,9 @@ fn apply_player_delta(
         p.vis_radius = c.read_f32::<LittleEndian>()?;
     }
     if mask & PD_SG_ANIM != 0 {
+        budget.release(p.sg_state.len() + p.anim.len());
+        p.sg_state.clear();
+        p.anim.clear();
         p.sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
         p.sg_elapsed = c.read_f32::<LittleEndian>()?;
         p.anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
@@ -1288,6 +1311,9 @@ fn apply_player_delta(
     }
     if mask & PD_EQUIP != 0 {
         for slot in &mut p.equip {
+            if let Some(old_eq) = slot.take() {
+                budget.release(old_eq.prefab.len());
+            }
             if c.read_u8()? != 0 {
                 let id = c.read_u32::<LittleEndian>()?;
                 let pct = c.read_f32::<LittleEndian>()?;
@@ -1295,14 +1321,18 @@ fn apply_player_delta(
                     prefab: budget.resolve_str(&tables.prefabs, id)?,
                     pct,
                 });
-            } else {
-                *slot = None;
             }
         }
     }
     if mask & PD_INV != 0 {
         let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
+        let old_inv_bytes: usize = p
+            .inventory
+            .iter()
+            .map(|it| std::mem::size_of::<InventoryItemSnap>().saturating_add(it.prefab.len()))
+            .sum();
         p.inventory.clear();
+        budget.release(old_inv_bytes);
         budget.charge_slice::<InventoryItemSnap>(inv_cnt)?;
         reserve_checked_vec(&mut p.inventory, c, inv_cnt, 11, u16::MAX as usize, "player.inventory")?;
         for _ in 0..inv_cnt {
@@ -1320,7 +1350,9 @@ fn apply_player_delta(
     }
     if mask & PD_RAYS != 0 {
         let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
+        let old_rays = p.clr_rays.len().saturating_mul(4);
         p.clr_rays.clear();
+        budget.release(old_rays);
         budget.charge_slice::<f32>(ray_cnt)?;
         reserve_checked_vec(&mut p.clr_rays, c, ray_cnt, 4, u16::MAX as usize, "player.clr_rays")?;
         for _ in 0..ray_cnt {
@@ -1328,10 +1360,14 @@ fn apply_player_delta(
         }
     }
     if mask & PD_TAGS != 0 {
+        let old_tags = estimate_tags_heap_bytes(&p.tags);
         p.tags.clear();
+        budget.release(old_tags);
         p.tags = read_tag_ids(c, tables, budget)?;
     }
     if mask & PD_META != 0 {
+        budget.release(p.prefab.len());
+        p.prefab.clear();
         p.guid = Guid(c.read_u32::<LittleEndian>()?);
         p.prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
         p.phys_radius = c.read_f32::<LittleEndian>()?;
@@ -1541,15 +1577,21 @@ fn apply_entity_delta(
         e.phys_radius = c.read_f32::<LittleEndian>()?;
     }
     if mask & ED_SG != 0 {
+        budget.release(e.sg_state.len());
+        e.sg_state.clear();
         e.sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
         e.sg_elapsed = c.read_f32::<LittleEndian>()?;
     }
     if mask & ED_ANIM != 0 {
+        budget.release(e.anim.len());
+        e.anim.clear();
         e.anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
         e.anim_frame = c.read_i32::<LittleEndian>()?;
     }
     if mask & ED_TAGS != 0 {
+        let old_tags = estimate_tags_heap_bytes(&e.tags);
         e.tags.clear();
+        budget.release(old_tags);
         e.tags = read_tag_ids(c, tables, budget)?;
     }
     if mask & ED_LIGHT != 0 {
@@ -1570,6 +1612,8 @@ fn apply_entity_delta(
         };
     }
     if mask & ED_PREFAB != 0 {
+        budget.release(e.prefab.len());
+        e.prefab.clear();
         e.prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
     }
     Ok(())
@@ -2205,10 +2249,27 @@ pub(crate) fn decode_chunk_with_budget(
         map_overlay: None,
     };
     decode_frame_extras(&mut c, &mut cur, tables, world_dims, &mut kf_budget)?;
-    decoded_heap_bytes = decoded_heap_bytes.saturating_add(estimate_frame_heap_bytes(&cur));
-    if decoded_heap_bytes > max_decoded_bytes {
+    let kf_bytes = estimate_frame_heap_bytes(&cur);
+    decoded_heap_bytes = decoded_heap_bytes.saturating_add(kf_bytes);
+    if tick_count == 1 {
+        // Move the sole frame directly into `frames` (ZERO clone -> peak stays `base + kf_bytes`)!
+        if decoded_heap_bytes > max_decoded_bytes {
+            return Err(ReplayError::Malformed(format!(
+                "decoded chunk heap {decoded_heap_bytes} exceeds budget {max_decoded_bytes}"
+            )));
+        }
+        frames.push(std::sync::Arc::new(cur));
+        return Ok(DecodedChunk {
+            frames,
+            base_fog,
+            base_tile_overrides,
+        });
+    }
+    // Non-final frame: cloning retains both `frames[0]` and working `cur` simultaneously!
+    let kf_clone_peak = decoded_heap_bytes.saturating_add(kf_bytes);
+    if kf_clone_peak > max_decoded_bytes {
         return Err(ReplayError::Malformed(format!(
-            "decoded chunk heap {decoded_heap_bytes} exceeds budget {max_decoded_bytes}"
+            "decoded chunk peak heap {kf_clone_peak} (including working copy) exceeds budget {max_decoded_bytes}"
         )));
     }
     frames.push(std::sync::Arc::new(cur.clone()));
@@ -2221,18 +2282,40 @@ pub(crate) fn decode_chunk_with_budget(
         .map(|(i, e)| (e.guid, i))
         .collect();
 
-    for _ in 1..tick_count {
-        let mut frame_budget = ChunkHeapBudget::with_used(decoded_heap_bytes, max_decoded_bytes)?;
+    for frame_idx in 1..tick_count {
+        // Drop previous tick's transient fields BEFORE accounting for working `cur` live heap!
+        cur.tile_deltas.clear();
+        cur.fog_deltas.clear();
+        cur.events.clear();
+        cur.rl_step = None;
+        cur.map_overlay = None;
+
+        let working_live = estimate_frame_heap_bytes(&cur);
+        let mut frame_budget = ChunkHeapBudget::with_used(
+            decoded_heap_bytes.saturating_add(working_live),
+            max_decoded_bytes,
+        )?;
         cur.tick = c.read_u32::<LittleEndian>()?;
         cur.sim_t = c.read_f64::<LittleEndian>()?;
 
         if c.read_u8()? != 0 {
+            frame_budget.release(cur.world_env.phase.len() + cur.world_env.nightmare_phase.len());
+            cur.world_env = WorldEnv::default();
             cur.world_env = decode_world_env(&mut c, &mut frame_budget)?;
         }
 
         match c.read_u8()? {
-            0 => cur.player = None,
-            1 => cur.player = Some(decode_player_full(&mut c, tables, &mut frame_budget)?),
+            0 => {
+                if let Some(old_p) = cur.player.take() {
+                    frame_budget.release(estimate_player_heap_bytes(&old_p));
+                }
+            }
+            1 => {
+                if let Some(old_p) = cur.player.take() {
+                    frame_budget.release(estimate_player_heap_bytes(&old_p));
+                }
+                cur.player = Some(decode_player_full(&mut c, tables, &mut frame_budget)?);
+            }
             2 => {
                 let p = cur.player.as_mut().ok_or_else(|| {
                     ReplayError::Malformed("player delta without previous player".to_string())
@@ -2253,7 +2336,16 @@ pub(crate) fn decode_chunk_with_budget(
             for _ in 0..rem_cnt {
                 removed_set.push(Guid(c.read_u32::<LittleEndian>()?));
             }
-            cur.entities.retain(|e| !removed_set.contains(&e.guid));
+            let mut removed_bytes = 0usize;
+            cur.entities.retain(|e| {
+                if removed_set.contains(&e.guid) {
+                    removed_bytes = removed_bytes.saturating_add(estimate_entity_heap_bytes(e));
+                    false
+                } else {
+                    true
+                }
+            });
+            frame_budget.release(removed_bytes);
             ent_idx.clear();
             for (i, e) in cur.entities.iter().enumerate() {
                 ent_idx.insert(e.guid, i);
@@ -2299,22 +2391,31 @@ pub(crate) fn decode_chunk_with_budget(
         }
 
         if c.read_u8()? != 0 {
+            let old_lights = estimate_lights_heap_bytes(&cur.lights);
             cur.lights.clear();
+            frame_budget.release(old_lights);
             cur.lights = decode_lights(&mut c, tables, &mut frame_budget)?;
         }
 
-        cur.tile_deltas.clear();
-        cur.fog_deltas.clear();
-        cur.events.clear();
-        cur.rl_step = None;
-        cur.map_overlay = None;
         decode_frame_extras(&mut c, &mut cur, tables, world_dims, &mut frame_budget)?;
 
-        // Check cumulative decoded heap budget BEFORE cloning expanded frame!
-        decoded_heap_bytes = decoded_heap_bytes.saturating_add(estimate_frame_heap_bytes(&cur));
-        if decoded_heap_bytes > max_decoded_bytes {
+        let cur_bytes = estimate_frame_heap_bytes(&cur);
+        decoded_heap_bytes = decoded_heap_bytes.saturating_add(cur_bytes);
+        if frame_idx + 1 == tick_count {
+            // Final frame: MOVE `cur` directly without cloning!
+            if decoded_heap_bytes > max_decoded_bytes {
+                return Err(ReplayError::Malformed(format!(
+                    "decoded chunk heap {decoded_heap_bytes} exceeds budget {max_decoded_bytes}"
+                )));
+            }
+            frames.push(std::sync::Arc::new(cur));
+            break;
+        }
+        // Non-final frame: account for both committed `frames` AND retained working `cur` BEFORE cloning!
+        let clone_peak = decoded_heap_bytes.saturating_add(cur_bytes);
+        if clone_peak > max_decoded_bytes {
             return Err(ReplayError::Malformed(format!(
-                "decoded chunk heap {decoded_heap_bytes} exceeds budget {max_decoded_bytes}"
+                "decoded chunk peak heap {clone_peak} (including working copy) exceeds budget {max_decoded_bytes}"
             )));
         }
         frames.push(std::sync::Arc::new(cur.clone()));

@@ -763,6 +763,17 @@ fn resolve_lantern_refuel_rpc(
     min_ground_radius: f32,
     primary_only: bool,
 ) -> Result<ClientRpc, RlError> {
+    if !view.can_use_item() {
+        return Err(RlError::InvalidArg(
+            "REFUEL_LANTERN requested while player is unable to use items (dead, busy, crafting, or attacking)"
+                .to_string(),
+        ));
+    }
+    if view.player.inv.bulb_cnt == 0 {
+        return Err(RlError::InvalidArg(
+            "REFUEL_LANTERN requested with zero lightbulbs in inventory".to_string(),
+        ));
+    }
     match view.resolve_refuelable_lantern(max_ground_dist, min_ground_radius, primary_only) {
         Some(None) => Ok(ClientRpc::ControllerUseItemOnItemFromInvTile {
             action: "ADDFUEL".to_string(),

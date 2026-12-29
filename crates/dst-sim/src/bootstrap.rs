@@ -337,7 +337,8 @@ pub fn boot_world_runtime(
             "NotifyLoadingState", "GetSkinData", "PREFAB_SKINS",
             "PREFAB_SKINS_IDS", "PREFAB_SKINS_SHOULD_NOT_SELECT", "WORLDSTATETAGS",
             "POPULATING",
-            "_DST_SIM_EVENTS", "_DST_SIM_TRACE_EVENT", "_DST_SIM_DRAIN_EVENTS"
+            "_DST_SIM_EVENTS", "_DST_SIM_TRACE_EVENT", "_DST_SIM_DRAIN_EVENTS",
+            "_DST_SIM_USER_SESSIONS", "_DST_SIM_SESSION_LOG"
         )
 
         CAN_USE_DBUI = false
@@ -440,6 +441,8 @@ pub fn boot_world_runtime(
         function NotifyLoadingState() end
         -- Strict allowlist for cosmetic/UI client RPCs (`F-070`): record verified cosmetic RPCs
         -- for evaluator diagnostics and fail loudly on any unverified client or shard RPC.
+        _DST_SIM_USER_SESSIONS = {}
+        _DST_SIM_SESSION_LOG = {}
         local ALLOWED_CLIENT_RPCS = {
             ShowPopup = "ShowPopup",
             PostActivateHandshake = "PostActivateHandshake",
@@ -469,27 +472,76 @@ pub fn boot_world_runtime(
         function SendRPCToShard(code, ...)
             error("unsupported SendRPCToShard(" .. tostring(code) .. ") in single-shard dst-sim")
         end
+
+        local function require_registered_userid(op_name, userid)
+            if type(userid) ~= "string" or #userid == 0 then
+                error(op_name .. " requires a non-empty registered player userid in headless dst-sim")
+            end
+            if TheNet == nil or TheNet:GetClientTableForUser(userid) == nil then
+                error(op_name .. " rejected unregistered userid '" .. userid .. "' in headless dst-sim")
+            end
+            return userid
+        end
+
+        -- Back `TheNet:SerializeUserSession` / `TheNet:DeleteUserSession` with real in-memory
+        -- per-user session persistence so both direct calls and `scripts/networking.lua` persist
+        -- non-empty serialized save records and fail loudly on invalid/unregistered identities (`F-070`).
+        if NetworkProxy ~= nil then
+            function NetworkProxy:SerializeUserSession(userid, data, isnewspawn, _classified_ent, meta)
+                require_registered_userid("TheNet:SerializeUserSession", userid)
+                if type(data) ~= "string" or #data == 0 then
+                    error("TheNet:SerializeUserSession requires non-empty serialized save data in headless dst-sim")
+                end
+                _DST_SIM_USER_SESSIONS[userid] = {
+                    data = data,
+                    meta = type(meta) == "string" and meta or "",
+                    isnewspawn = isnewspawn == true,
+                    tick = TheSim:GetTick(),
+                }
+                _DST_SIM_SESSION_LOG[#_DST_SIM_SESSION_LOG + 1] = {
+                    op = "serialize",
+                    userid = userid,
+                    bytes = #data,
+                    tick = TheSim:GetTick(),
+                }
+                if _DST_SIM_TRACE_EVENT ~= nil then
+                    _DST_SIM_TRACE_EVENT(0, "session", "serialize_user_session", userid)
+                end
+            end
+            function NetworkProxy:DeleteUserSession(userid)
+                require_registered_userid("TheNet:DeleteUserSession", userid)
+                _DST_SIM_USER_SESSIONS[userid] = nil
+                _DST_SIM_SESSION_LOG[#_DST_SIM_SESSION_LOG + 1] = {
+                    op = "delete",
+                    userid = userid,
+                    bytes = 0,
+                    tick = TheSim:GetTick(),
+                }
+                if _DST_SIM_TRACE_EVENT ~= nil then
+                    _DST_SIM_TRACE_EVENT(0, "session", "delete_user_session", userid)
+                end
+            end
+        end
+
         function DeleteUserSession(player)
             if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
                 error("DeleteUserSession called with invalid player entity in headless dst-sim")
             end
-            if _DST_SIM_TRACE_EVENT ~= nil then
-                _DST_SIM_TRACE_EVENT(player.GUID or 0, player.prefab or "player", "delete_user_session", tostring(player.userid or ""))
-            end
-            if player.userid ~= nil and #tostring(player.userid) > 0 and TheNet ~= nil and TheNet.DeleteUserSession ~= nil then
-                TheNet:DeleteUserSession(player.userid)
-            end
+            local uid = require_registered_userid("DeleteUserSession", player.userid)
+            TheNet:DeleteUserSession(uid)
         end
         function SerializeUserSession(player, isnewspawn)
             if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
                 error("SerializeUserSession called with invalid player entity in headless dst-sim")
             end
-            if _DST_SIM_TRACE_EVENT ~= nil then
-                _DST_SIM_TRACE_EVENT(player.GUID or 0, player.prefab or "player", "serialize_user_session", tostring(player.userid or ""))
+            local uid = require_registered_userid("SerializeUserSession", player.userid)
+            local record = player:GetSaveRecord()
+            local data = DataDumper(record, nil, BRANCH ~= "dev")
+            if type(data) ~= "string" or #data == 0 then
+                error("SerializeUserSession failed to produce non-empty player save payload")
             end
-            if player.userid ~= nil and #tostring(player.userid) > 0 and TheNet ~= nil and TheNet.SerializeUserSession ~= nil then
-                TheNet:SerializeUserSession(player.userid, "", isnewspawn == true, player.player_classified and player.player_classified.entity or nil, "")
-            end
+            local meta = DataDumper({ character = player.prefab }, nil, BRANCH ~= "dev")
+            TheNet:SerializeUserSession(uid, data, isnewspawn == true, player.player_classified and player.player_classified.entity or nil, meta)
         end
         function GetNewDeathAnnouncementString() return "" end
         function GetNewRezAnnouncementString() return "" end

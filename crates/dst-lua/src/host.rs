@@ -219,10 +219,31 @@ impl HostState {
         }
     }
 
-    /// Registers (or updates) a connected client user exposed by `TheNet:GetClientTable()` and
+    /// Registers (or rebinds) a connected client user exposed by `TheNet:GetClientTable()` and
     /// `TheNet:GetClientTableForUser(userid)` (`F-065`).
+    ///
+    /// Maintains a strict 1-to-1 invariant between `registered_clients` and live entity `user_id`s:
+    /// - If `record.userid` was previously bound to a different entity A, clears A's cached
+    ///   `user_id`/`client_name` so displaced entity A loses administrator authority immediately.
+    /// - If `record.entity_guid` was previously bound to a different user ID, removes that stale
+    ///   user entry from `registered_clients`.
     pub fn register_client_user(&mut self, record: ClientUserRecord) {
+        if let Some(prev) = self.registered_clients.remove(&record.userid) {
+            if let Some(old_guid) = prev.entity_guid {
+                if Some(old_guid) != record.entity_guid {
+                    if let Some(old_ent) = self.entities.get_mut(old_guid) {
+                        if old_ent.user_id == record.userid {
+                            old_ent.user_id.clear();
+                            old_ent.client_name.clear();
+                        }
+                    }
+                }
+            }
+        }
         if let Some(guid) = record.entity_guid {
+            // Ensure no other user record still points at `guid`.
+            self.registered_clients
+                .retain(|uid, c| c.entity_guid != Some(guid) || uid == &record.userid);
             if let Some(ent) = self.entities.get_mut(guid) {
                 ent.user_id = record.userid.clone();
                 ent.client_name = record.name.clone();
@@ -234,9 +255,22 @@ impl HostState {
         self.registered_clients.insert(record.userid.clone(), record);
     }
 
-    /// Removes a connected client user registration by `userid`.
+    /// Removes a connected client user registration by `userid` and clears any bound entity's
+    /// cached `user_id` / `client_name` (`F-065`).
     pub fn unregister_client_user(&mut self, userid: &str) -> bool {
-        self.registered_clients.remove(userid).is_some()
+        if let Some(removed) = self.registered_clients.remove(userid) {
+            if let Some(guid) = removed.entity_guid {
+                if let Some(ent) = self.entities.get_mut(guid) {
+                    if ent.user_id == userid {
+                        ent.user_id.clear();
+                        ent.client_name.clear();
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        }
     }
 
     /// Inserts or refreshes `guid` in `SpatialIndex` (called when `AddTransform` attaches).
