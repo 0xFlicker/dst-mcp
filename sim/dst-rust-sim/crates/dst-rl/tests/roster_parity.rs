@@ -109,7 +109,26 @@ fn boot_loaded(loaded: LoadedWorld, ambient: [f32; 3]) -> Option<(Simulation, Gu
         let st = sim.host().state().borrow();
         let rec = st.entities.get(guid).unwrap();
         assert!(rec.valid && rec.awake, "{}", rec.prefab);
-        assert_eq!(rec.prefab, sim.hydrated_entities()[index].prefab);
+        let requested = sim.hydrated_entities()[index].prefab.as_str();
+        // The evergreen factories set the canonical prefab name and select a growth stage.
+        let expected_stage = match requested {
+            "evergreen_short" => Some(1),
+            "evergreen_normal" => Some(2),
+            "evergreen_tall" => Some(3),
+            _ => None,
+        };
+        if let Some(stage) = expected_stage {
+            assert_eq!(rec.prefab, "evergreen");
+            let actual: u8 = sim
+                .host()
+                .lua()
+                .load("return Ents[...].components.growable.stage")
+                .call(guid.0)
+                .unwrap();
+            assert_eq!(actual, stage, "{requested}");
+        } else {
+            assert_eq!(rec.prefab, requested);
+        }
     }
     Some((sim, pg))
 }
@@ -311,6 +330,47 @@ fn cave_landmarks() {
             "flower_cave_double_withered",
             "flower_cave_triple_withered",
             "cave_fern",
+        ],
+    );
+}
+
+#[test]
+fn forest_resources() {
+    exercise(
+        ShardKind::Surface,
+        &[
+            "evergreen",
+            "evergreen_normal",
+            "evergreen_short",
+            "evergreen_sparse",
+            "evergreen_tall",
+            "pinecone",
+            "log",
+            "axe",
+            "armorwood",
+            "cutgrass",
+            "flint",
+            "goldnugget",
+            "rocks",
+            "twigs",
+            "silk",
+            "spidergland",
+        ],
+    );
+}
+
+#[test]
+fn ruins() {
+    exercise(
+        ShardKind::Caves,
+        &[
+            "minotaur",
+            "pillar_algae",
+            "pillar_cave",
+            "pillar_cave_rock",
+            "pillar_ruins",
+            "pillar_stalactite",
+            "lantern",
         ],
     );
 }
