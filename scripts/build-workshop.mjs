@@ -24,6 +24,10 @@ const END_MARK = '-- [[MCP_BRIDGE_END]]';
 
 const CORE_SCRIPTS = [
   'control.lua',
+  'catalog_data.lua',
+  'ruins_actions.lua',
+  'ag_host.lua',
+  'combat_host.lua',
   'cooking.lua',
   'boss_router.lua',
   'ui_map_oracle.lua',

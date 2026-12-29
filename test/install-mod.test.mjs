@@ -27,6 +27,10 @@ async function fixture(t, platform) {
   await writeFile(join(sourceDir, 'modicon.tex'), Buffer.concat([Buffer.from('KTEX', 'ascii'), Buffer.alloc(16)]));
   await writeFile(join(sourceDir, 'scripts', 'helper.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'catalog_data.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ruins_actions.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_host.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_host.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'recorder.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'boss_router.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_map_oracle.lua'), 'return {}\n');
@@ -62,6 +66,10 @@ for (const platform of ['win32', 'darwin']) {
       'modicon.tex',
       join('scripts', 'helper.lua'),
       join('scripts', 'dst_mcp', 'control.lua'),
+      join('scripts', 'dst_mcp', 'catalog_data.lua'),
+      join('scripts', 'dst_mcp', 'ruins_actions.lua'),
+      join('scripts', 'dst_mcp', 'ag_host.lua'),
+      join('scripts', 'dst_mcp', 'combat_host.lua'),
       join('scripts', 'dst_mcp', 'recorder.lua'),
       join('scripts', 'dst_mcp', 'boss_router.lua'),
       join('scripts', 'dst_mcp', 'ui_map_oracle.lua'),

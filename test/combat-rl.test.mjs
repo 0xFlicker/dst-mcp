@@ -52,6 +52,14 @@ function runLuaSandbox(jsonSource, script) {
   lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')));
   lua.lua_setglobal(L, to_luastring('CONTROL_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('CATALOG_DATA_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('RUINS_ACTIONS_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('AG_HOST_SOURCE'));
+  lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')));
+  lua.lua_setglobal(L, to_luastring('COMBAT_HOST_SOURCE'));
   lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
   lua.lua_setglobal(L, to_luastring('COOKING_SOURCE'));
 
@@ -325,7 +333,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -335,7 +343,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.28.1", "Expected adapter version 0.28.1")
+assert(last_exchange_obs.observation.adapter.version == "0.29.0", "Expected adapter version 0.29.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -386,7 +394,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.28.1');
+  assert.equal(out.adapter_version, '0.29.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -902,7 +910,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -2067,7 +2075,7 @@ local G = {
 local modenv
 modenv = {
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
-    modimport = function(path) local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
+    modimport = function(path) local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE; assert(load(src, "@" .. path, "t", modenv))() end,
 }
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
@@ -3181,7 +3189,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -3668,7 +3676,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -3940,6 +3948,14 @@ test('Adapter 0.22.0 combat_backend="lua": 15 Hz in-frame int8 RK E2E (0 HTTP ca
       lua.lua_setglobal(L, to_luastring('MODMAIN_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')));
       lua.lua_setglobal(L, to_luastring('CONTROL_SOURCE'));
+      lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')));
+      lua.lua_setglobal(L, to_luastring('CATALOG_DATA_SOURCE'));
+      lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')));
+      lua.lua_setglobal(L, to_luastring('RUINS_ACTIONS_SOURCE'));
+      lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')));
+      lua.lua_setglobal(L, to_luastring('AG_HOST_SOURCE'));
+      lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')));
+      lua.lua_setglobal(L, to_luastring('COMBAT_HOST_SOURCE'));
       lua.lua_pushstring(L, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')));
       lua.lua_setglobal(L, to_luastring('COOKING_SOURCE'));
       lua.lua_pushstring(L, to_luastring(runtimeSource));
@@ -4119,7 +4135,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -4338,7 +4354,7 @@ local G = {
     },
 }
 local modenv
-modenv = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end, modimport = function(p) assert(load(p:find("control") and CONTROL_SOURCE or COOKING_SOURCE, "@"..p, "t", modenv))() end}
+modenv = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end, modimport = function(p) assert(load(p:find("control") and CONTROL_SOURCE or p:find("catalog_data") and CATALOG_DATA_SOURCE or p:find("ruins_actions") and RUINS_ACTIONS_SOURCE or p:find("ag_host") and AG_HOST_SOURCE or p:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE, "@"..p, "t", modenv))() end}
 assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
 postinit()
 exchange_tick()
@@ -4560,7 +4576,7 @@ modenv = setmetatable({
             }
             return nil -- Build 768999 modimport discards return values!
         end
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }, {
@@ -4790,7 +4806,7 @@ assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.28.1' },
+      lifecycle: 'in_game', adapter: { version: '0.29.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -4946,7 +4962,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -5019,7 +5035,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.28.1' },
+      lifecycle: 'in_game', adapter: { version: '0.29.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5261,6 +5277,18 @@ modenv = setmetatable({
         if path:find("control%.lua$") then
             assert(load(CONTROL_SOURCE, "@" .. path, "t", modenv))()
             return nil -- Build 768999 modimport discards return values!
+        elseif path:find("catalog_data%.lua$") then
+            assert(load(CATALOG_DATA_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("ruins_actions%.lua$") then
+            assert(load(RUINS_ACTIONS_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("ag_host%.lua$") then
+            assert(load(AG_HOST_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("combat_host%.lua$") then
+            assert(load(COMBAT_HOST_SOURCE, "@" .. path, "t", modenv))()
+            return nil
         end
         assert(load(COOKING_SOURCE, "@" .. path, "t", modenv))()
     end,
@@ -5523,7 +5551,7 @@ local modenv
 modenv = {
     GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -5662,6 +5690,18 @@ modenv = {
     modimport = function(path)
         if path:find("control%.lua$") then
             assert(load(CONTROL_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("catalog_data%.lua$") then
+            assert(load(CATALOG_DATA_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("ruins_actions%.lua$") then
+            assert(load(RUINS_ACTIONS_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("ag_host%.lua$") then
+            assert(load(AG_HOST_SOURCE, "@" .. path, "t", modenv))()
+            return nil
+        elseif path:find("combat_host%.lua$") then
+            assert(load(COMBAT_HOST_SOURCE, "@" .. path, "t", modenv))()
             return nil
         end
         assert(load(COOKING_SOURCE, "@" .. path, "t", modenv))()
@@ -5938,7 +5978,7 @@ modenv = {
     GLOBAL = G,
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(path)
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -6193,7 +6233,7 @@ modenv = {
             modenv.DST_MCP_CombatLuaWeights = {obs_schema_version = "combat_v2", weights_sha256 = string.rep("c", 64), policy_hz = 15}
             return nil
         end
-        local src = path:find("control") and CONTROL_SOURCE or COOKING_SOURCE
+        local src = path:find("control") and CONTROL_SOURCE or path:find("catalog_data") and CATALOG_DATA_SOURCE or path:find("ruins_actions") and RUINS_ACTIONS_SOURCE or path:find("ag_host") and AG_HOST_SOURCE or path:find("combat_host") and COMBAT_HOST_SOURCE or COOKING_SOURCE
         assert(load(src, "@" .. path, "t", modenv))()
     end,
 }
@@ -6559,6 +6599,10 @@ modenv = {
     AddGamePostInit = function(fn) postinit = fn end,
     modimport = function(p)
         if p:find("control", 1, true) then assert(load(CONTROL_SOURCE, "@" .. p, "t", modenv))()
+        elseif p:find("catalog_data", 1, true) then assert(load(CATALOG_DATA_SOURCE, "@" .. p, "t", modenv))()
+        elseif p:find("ruins_actions", 1, true) then assert(load(RUINS_ACTIONS_SOURCE, "@" .. p, "t", modenv))()
+        elseif p:find("ag_host", 1, true) then assert(load(AG_HOST_SOURCE, "@" .. p, "t", modenv))()
+        elseif p:find("combat_host", 1, true) then assert(load(COMBAT_HOST_SOURCE, "@" .. p, "t", modenv))()
         elseif p:find("cooking", 1, true) then assert(load(COOKING_SOURCE, "@" .. p, "t", modenv))() end
     end,
 }

@@ -409,3 +409,19 @@ test('native failed revocation preserves death and controller fault outcomes ins
     assert.equal(response.control.intent, 'release');
   }
 });
+
+test('Pilot #1 surface Alchemy Engine defaults do not block Wilson on livinglog:3', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { autumnMilestones } = await import('../src/play.mjs');
+  const ids = autumnMilestones.map(m => m.id);
+  assert.ok(ids.includes('alchemy_engine'), 'Surface Alchemy Engine milestone must stay in autumnMilestones');
+  assert.ok(ids.indexOf('alchemy_engine') < ids.indexOf('helmet'), 'Surface Alchemy Engine precedes footballhat');
+  assert.ok(ids.indexOf('helmet') < ids.indexOf('hambat'), 'Helmet precedes hambat');
+  assert.equal(ids.includes('living_logs'), false, 'Wilson must not block on livinglog:3 milestone');
+  assert.equal(autumnMilestones.some(m => m.goal?.product === 'livinglog'), false);
+
+  const cfg = JSON.parse(readFileSync(new URL('../config/guardian-opening.json', import.meta.url), 'utf8'));
+  const shop = cfg.shopping_list;
+  assert.ok(shop.some(s => s.type === 'craft' && s.recipe === 'researchlab2'), 'guardian-opening.json must retain surface researchlab2');
+  assert.equal(shop.some(s => s.product === 'livinglog'), false, 'guardian-opening.json shopping_list must not block on livinglog:3');
+});

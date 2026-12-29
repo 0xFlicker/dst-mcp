@@ -487,8 +487,16 @@ local G = {
 
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-  local modules = {["scripts/dst_mcp/recorder.lua"] = RECORDER_SOURCE, ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
-  assert(load(assert(modules[path], path), "@mod/" .. path, "t", env))()
+  local modules = {
+    ["scripts/dst_mcp/recorder.lua"] = RECORDER_SOURCE,
+    ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE,
+    ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE,
+    ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE,
+    ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE,
+    ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE,
+    ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
+  }
+  return assert(load(assert(modules[path], path), "@mod/" .. path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
 postinit()
@@ -519,6 +527,10 @@ TEST_COMBAT_DEMO_BATCH = demo_batches[1]
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['RECORDER_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/recorder.lua'), 'utf8')],
       ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+      ['DST_CATALOG_DATA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['DST_RUINS_ACTIONS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['DST_AG_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
+      ['DST_COMBAT_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));

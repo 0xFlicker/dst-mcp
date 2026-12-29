@@ -44,7 +44,7 @@ description = L({
 })
 
 author = "Constant Mind Contributors"
-version = "0.28.1"
+version = "0.29.0"
 forumthread = ""
 
 api_version = 10

@@ -1,8 +1,44 @@
 -- Passive recorder, loaded only by the development adapter on first use.
 local G = GLOBAL
-local pcall, type, tostring, tonumber, math, json = G.pcall, G.type, G.tostring, G.tonumber, G.math, G.json
-function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error, rl_policy)
+local pcall, pairs, type, tostring, tonumber, math, table, json = G.pcall, G.pairs, G.type, G.tostring, G.tonumber, G.math, G.table, G.json
+function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error, rl_policy, summarize_beard)
     local demo_endpoint = "http://127.0.0.1:8766/demo"
+    local BEARD_SACKS = {beard_sack_1 = true, beard_sack_2 = true, beard_sack_3 = true}
+    local function read_beard_summary(player)
+        if not (player and player:IsValid()) then return nil end
+        if type(summarize_beard) == "function" then
+            local ok_b, res_b = pcall(summarize_beard, G, player)
+            if ok_b then return res_b end
+        end
+        local inv = player.replica and player.replica.inventory
+        if not inv then return nil end
+        local slot = G.EQUIPSLOTS and G.EQUIPSLOTS.BEARD
+        local sack = slot and inv.GetEquippedItem and inv:GetEquippedItem(slot) or nil
+        if not sack and inv.GetEquips then
+            for _, eq in pairs(inv:GetEquips() or {}) do
+                if eq and eq:IsValid() and BEARD_SACKS[eq.prefab] then sack = eq; break end
+            end
+        end
+        local container = sack and sack.replica and sack.replica.container
+        if not (container and container.GetItems) then return nil end
+        local counts, items = {}, {}
+        for s, ent in pairs(container:GetItems() or {}) do
+            if ent and ent:IsValid() then
+                local stk = ent.replica and ent.replica.stackable
+                local cnt = (stk and stk.StackSize and stk:StackSize()) or 1
+                items[#items + 1] = {item_id = tostring(ent.GUID), slot = s, prefab = ent.prefab, count = cnt}
+                counts[ent.prefab] = (counts[ent.prefab] or 0) + cnt
+            end
+        end
+        table.sort(items, function(a, b) return (tonumber(a.slot) or 0) < (tonumber(b.slot) or 0) end)
+        return {
+            sack_id = tostring(sack.GUID),
+            sack_prefab = sack.prefab,
+            slots = (container.GetNumSlots and container:GetNumSlots()) or 0,
+            counts = counts,
+            items = items,
+        }
+    end
     local function failed(reason)
         if not demo_rec.failure then report_error("Recording incomplete: " .. reason) end
         demo_rec.failure = reason
@@ -100,6 +136,13 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
             frame = build_arena_frame(lc, rpcs, demo_rec.seq)
         end
         if not frame then return end
+        local beard_data = read_beard_summary(G.ThePlayer)
+        if beard_data ~= nil then
+            frame.beard = beard_data
+            if type(frame.p) == "table" and frame.p.beard == nil then
+                frame.p.beard = beard_data
+            end
+        end
         local expedition = demo_rec.schema == "expedition"
         if expedition then
             frame.schema = "expedition"

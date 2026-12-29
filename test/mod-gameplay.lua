@@ -201,7 +201,7 @@ do
     bishop.animation, shadow_monkey.animation, charge = "sleep_loop", "sleep_loop", 10
     local receipt = result(exchange(nil), play.id)
     assert(receipt.status == "succeeded" and receipt.result.percent_after == 0.1)
-    assert(#receipt.result.slept_target_ids == 1 and receipt.result.slept_target_ids[1] == "2084")
+    assert(#receipt.result.slept_target_ids == 2 and receipt.result.slept_target_ids[1] == "2084" and receipt.result.slept_target_ids[2] == "2085")
     local reserve = {id = "flute-reserve", verb = "play_pan_flute", args = {item_id = "2083"}}
     exchange(reserve)
     assert(result(exchange(nil), reserve.id).status == "failed")

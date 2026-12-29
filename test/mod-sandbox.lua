@@ -73,9 +73,13 @@ local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
     local modules = {
         ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE,
+        ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE,
+        ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE,
+        ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE,
+        ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE,
         ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
     }
-    assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
+    return assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
 assert(postinit, "Mod did not register a startup hook")

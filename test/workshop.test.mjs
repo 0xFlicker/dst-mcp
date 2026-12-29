@@ -48,6 +48,10 @@ test('build-workshop emits a zero-HTTP standalone bundle with transparency heade
   const ktexTopRow0 = iconTex.subarray(hdr.headerSize + 255 * 1024, hdr.headerSize + 255 * 1024 + 4);
   const pngTopRow0 = srcPng.rgba.subarray(0, 4);
   assert.deepEqual(Array.from(ktexTopRow0), Array.from(pngTopRow0), 'KTEX top row must match top row of PNG');
+  assert.ok(res.files.includes('scripts/dst_mcp/catalog_data.lua'));
+  assert.ok(res.files.includes('scripts/dst_mcp/ruins_actions.lua'));
+  assert.ok(res.files.includes('scripts/dst_mcp/ag_host.lua'));
+  assert.ok(res.files.includes('scripts/dst_mcp/combat_host.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/boss_router.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ui_map_oracle.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ui_combat_hud.lua'));
@@ -92,7 +96,7 @@ test('modinfo.lua validates in both DST modindex sandbox (EN & ZH) and empty env
       local empty = {}
       assert(load(MODINFO_SRC, "@modinfo-empty", "t", empty))()
       assert(empty.name == "Constant Mind — Neural Map & Combat")
-      assert(empty.version == "0.28.1")
+      assert(empty.version == "0.29.0")
       assert(empty.api_version == 10)
       assert(empty.dst_compatible == true)
       assert(empty.dont_starve_compatible == false)
@@ -274,6 +278,10 @@ G = {
 }
 local srcs = {
   ["scripts/dst_mcp/control.lua"] = DEV_CONTROL,
+  ["scripts/dst_mcp/catalog_data.lua"] = DEV_CATALOG_DATA,
+  ["scripts/dst_mcp/ruins_actions.lua"] = DEV_RUINS_ACTIONS,
+  ["scripts/dst_mcp/ag_host.lua"] = DEV_AG_HOST,
+  ["scripts/dst_mcp/combat_host.lua"] = DEV_COMBAT_HOST,
   ["scripts/dst_mcp/boss_router.lua"] = DEV_BOSS,
   ["scripts/dst_mcp/ui_map_oracle.lua"] = DEV_MAP,
   ["scripts/dst_mcp/ui_combat_hud.lua"] = DEV_HUD,
@@ -306,6 +314,10 @@ DEV_COEXIST_OK = true
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DEV_MODMAIN', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['DEV_CONTROL', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+      ['DEV_CATALOG_DATA', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['DEV_RUINS_ACTIONS', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['DEV_AG_HOST', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
+      ['DEV_COMBAT_HOST', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
       ['DEV_BOSS', readFileSync(join(project, 'mod/scripts/dst_mcp/boss_router.lua'), 'utf8')],
       ['DEV_MAP', readFileSync(join(project, 'mod/scripts/dst_mcp/ui_map_oracle.lua'), 'utf8')],
       ['DEV_HUD', readFileSync(join(project, 'mod/scripts/dst_mcp/ui_combat_hud.lua'), 'utf8')],
@@ -744,6 +756,10 @@ local mod_config = {
 
 local mod_sources = {
     ["scripts/dst_mcp/control.lua"] = WS_CONTROL,
+    ["scripts/dst_mcp/catalog_data.lua"] = WS_CATALOG_DATA,
+    ["scripts/dst_mcp/ruins_actions.lua"] = WS_RUINS_ACTIONS,
+    ["scripts/dst_mcp/ag_host.lua"] = WS_AG_HOST,
+    ["scripts/dst_mcp/combat_host.lua"] = WS_COMBAT_HOST,
     ["scripts/dst_mcp/cooking.lua"] = WS_COOKING,
     ["scripts/dst_mcp/boss_router.lua"] = WS_BOSS_ROUTER,
     ["scripts/dst_mcp/ui_map_oracle.lua"] = WS_UI_MAP,
@@ -1448,6 +1464,10 @@ TEST_WORKSHOP_SANDBOX_OK = true
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['WS_MODMAIN', readFileSync(join(outDir, 'modmain.lua'), 'utf8')],
       ['WS_CONTROL', readFileSync(join(outDir, 'scripts/dst_mcp/control.lua'), 'utf8')],
+      ['WS_CATALOG_DATA', readFileSync(join(outDir, 'scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['WS_RUINS_ACTIONS', readFileSync(join(outDir, 'scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['WS_AG_HOST', readFileSync(join(outDir, 'scripts/dst_mcp/ag_host.lua'), 'utf8')],
+      ['WS_COMBAT_HOST', readFileSync(join(outDir, 'scripts/dst_mcp/combat_host.lua'), 'utf8')],
       ['WS_COOKING', readFileSync(join(outDir, 'scripts/dst_mcp/cooking.lua'), 'utf8')],
       ['WS_BOSS_ROUTER', readFileSync(join(outDir, 'scripts/dst_mcp/boss_router.lua'), 'utf8')],
       ['WS_UI_MAP', readFileSync(join(outDir, 'scripts/dst_mcp/ui_map_oracle.lua'), 'utf8')],

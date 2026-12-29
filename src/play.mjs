@@ -19,7 +19,6 @@ export const autumnMilestones = [
   { id: 'hambat', goal: craft('hambat') },
   { id: 'gold_pickaxe', goal: craft('goldenpickaxe') },
   { id: 'gold_axe', goal: craft('goldenaxe') },
-  { id: 'living_logs', goal: { type: 'gather', product: 'livinglog', count: 3 } },
 ];
 
 // Ignore unrelated food/animation changes when deciding whether a blocked

@@ -43,7 +43,6 @@
     {"type":"craft","recipe":"hambat","count":1},
     {"type":"craft","recipe":"goldenpickaxe","count":1},
     {"type":"craft","recipe":"goldenaxe","count":1},
-    {"type":"gather","product":"livinglog","count":3},
     {"type":"provision","hunger":165}
   ]
 }

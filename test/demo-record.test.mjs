@@ -214,7 +214,7 @@ local G = {
 -- Deliberately omit bare stdlib globals like next() to mirror DST's CreateEnvironment.
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/recorder.lua"] = RECORDER_SOURCE, ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {["scripts/dst_mcp/recorder.lua"] = RECORDER_SOURCE, ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE, ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE, ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE, ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
@@ -310,6 +310,10 @@ TEST_DEMO_BATCHES = demo_batches
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['RECORDER_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/recorder.lua'), 'utf8')],
       ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+      ['DST_CATALOG_DATA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['DST_RUINS_ACTIONS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['DST_AG_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
+      ['DST_COMBAT_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
@@ -636,7 +640,7 @@ local G = {
 
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE, ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE, ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE, ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
@@ -872,6 +876,10 @@ TEST_RL_RPCS = jsonenv.encode_compliant(sent_rpcs)
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+      ['DST_CATALOG_DATA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['DST_RUINS_ACTIONS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['DST_AG_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
+      ['DST_COMBAT_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
@@ -1082,7 +1090,7 @@ local G = {
 
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 env.modimport = function(path)
-    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
+    local modules = {["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE, ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE, ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE, ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE, ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE, ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE}
     assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()
 end
 assert(load(DST_MOD_SOURCE, "@mod/modmain.lua", "t", env))()
@@ -1393,6 +1401,10 @@ assert(math.abs(hug_frame.p.clr8[7] - 0.70) < 0.02, "Escape South ray away from 
       ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
       ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
       ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+      ['DST_CATALOG_DATA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['DST_RUINS_ACTIONS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['DST_AG_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
+      ['DST_COMBAT_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));
@@ -1709,6 +1721,10 @@ G.ThePlayer = {
 local env = {GLOBAL = G, AddGamePostInit = function(fn) postinit = fn end}
 local mod_sources = {
     ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE,
+    ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE,
+    ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE,
+    ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE,
+    ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE,
     ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
     ["scripts/dst_mcp/ag_lua_runtime.lua"] = DST_AG_LUA_SOURCE,
     ["scripts/dst_mcp/ag_lua_weights.lua"] = DST_AG_WEIGHTS_SOURCE,
@@ -1738,7 +1754,7 @@ end
 do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
 local ob1 = do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-1"}})
 assert(not ob1.observation.observation_failed, "observe() failed: " .. tostring(ob1.observation.last_error))
-assert(ob1.observation.adapter.version == "0.28.1", "Expected adapter 0.28.1")
+assert(ob1.observation.adapter.version == "0.29.0", "Expected adapter 0.29.0")
 assert(ob1.observation.rl_policy.lua.engine_fingerprint == "0xc3d98e4764b013f8", "Expected AG rev 14 fingerprint")
 assert(ob1.observation.rl_policy.lua.actor_params == 387939, "Expected Dense HardGRU-256 387939 params")
 assert(ob1.observation.rl_policy.lua.weights_sha256 == "825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a", "Expected AG rev 14 QAT weights_sha256")
@@ -1883,6 +1899,10 @@ TEST_ADAPTER_0240_OK = true
     ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
     ['DST_MOD_SOURCE', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
     ['DST_CONTROL_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+    ['DST_CATALOG_DATA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+    ['DST_RUINS_ACTIONS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+    ['DST_AG_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
+    ['DST_COMBAT_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
     ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ['DST_AG_LUA_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_lua_runtime.lua'), 'utf8')],
     ['DST_AG_WEIGHTS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_lua_weights.lua'), 'utf8')],
