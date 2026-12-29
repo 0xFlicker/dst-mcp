@@ -46,6 +46,35 @@ fn format_entity_preview(prefab: &str, guid: u32) -> String {
     }
 }
 
+/// Charges a single diagnostic detail string against `budget.detail_remaining_bytes`,
+/// enforcing both `MAX_TICK_DETAIL_BYTES` and exact remaining byte budget (`F-089`).
+/// Returns `(bounded_detail, was_truncated)`. When the budget is exhausted (`0` bytes
+/// remaining), returns `(String::new(), true)` with zero heap allocation (`capacity() == 0`).
+fn allocate_budgeted_detail(full: &str, budget: &mut DiffReportBudget) -> (String, bool) {
+    if budget.detail_remaining_bytes == 0 {
+        budget.diagnostics_truncated = true;
+        return (String::new(), true);
+    }
+    let cap = MAX_TICK_DETAIL_BYTES.min(budget.detail_remaining_bytes);
+    if full.len() > cap {
+        budget.diagnostics_truncated = true;
+        let bounded = if cap >= 3 {
+            let prefix = truncate_preview(full, cap - 3);
+            let mut s = String::with_capacity(prefix.len() + 3);
+            s.push_str(prefix);
+            s.push_str("...");
+            s
+        } else {
+            truncate_preview(full, cap).to_owned()
+        };
+        budget.detail_remaining_bytes = budget.detail_remaining_bytes.saturating_sub(bounded.len());
+        (bounded, true)
+    } else {
+        budget.detail_remaining_bytes = budget.detail_remaining_bytes.saturating_sub(full.len());
+        (full.to_owned(), false)
+    }
+}
+
 /// Shared memory & count budget enforced BEFORE cloning strings into [`DivergenceReport`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DiffReportBudget {
@@ -155,11 +184,17 @@ pub struct TickDivergence {
     #[serde(default)]
     pub invalid_entity_count: u32,
     #[serde(default)]
+    pub unmatched_entity_count: u32,
+    #[serde(default)]
     pub matched_entity_drifts: Vec<MatchedEntityDrift>,
     #[serde(default)]
     pub missing_entities: Vec<String>,
     #[serde(default)]
     pub extra_entities: Vec<String>,
+    #[serde(default)]
+    pub diagnostics_truncated: bool,
+    #[serde(default)]
+    pub matched_drifts_truncated: bool,
     pub diverged: bool,
     pub detail: String,
 }
@@ -176,8 +211,8 @@ pub struct DivergenceReport {
     #[serde(default)]
     pub player_presence_mismatch_count: u32,
     #[serde(default)]
-    pub invalid_entity_count: u32,
-    pub unmatched_entity_count: u32,
+    pub invalid_entity_count: u64,
+    pub unmatched_entity_count: u64,
     pub coverage_mismatch: bool,
     pub partial_comparison: bool,
     #[serde(default)]
@@ -241,17 +276,18 @@ pub fn resolve_candidate_index(
 /// Compares a single pair of frames `(reference, candidate)` under `opts`.
 pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> TickDivergence {
     let mut budget = DiffReportBudget::default();
-    compare_frames_with_budget(r, c, opts, &mut budget).0
+    compare_frames_with_budget(r, c, opts, &mut budget)
 }
 
-/// Budgeted single-frame comparison returning `(TickDivergence, exact_unmatched_entity_count)`.
-/// Enforces byte & count caps BEFORE cloning prefab strings (`F-084`, `F-089`).
+/// Budgeted single-frame comparison returning `TickDivergence` with exact `unmatched_entity_count`
+/// and per-tick `diagnostics_truncated` / `matched_drifts_truncated` flags (`F-084`, `F-089`,
+/// `F-091`, `F-093`). Enforces byte & count caps BEFORE cloning prefab strings.
 pub(crate) fn compare_frames_with_budget(
     r: &ReplayFrame,
     c: &ReplayFrame,
     opts: &DiffOpts,
     budget: &mut DiffReportBudget,
-) -> (TickDivergence, u32) {
+) -> TickDivergence {
     let mut reasons: Vec<String> = Vec::new();
     let mut player_pos_err = 0.0f32;
     let mut player_rot_err = 0.0f32;
@@ -335,6 +371,8 @@ pub(crate) fn compare_frames_with_budget(
     let mut extra_entities: Vec<String> = Vec::new();
     let mut missing_total: u32 = 0;
     let mut extra_total: u32 = 0;
+    let mut diagnostics_truncated = false;
+    let mut matched_drifts_truncated = false;
 
     for re in &r.entities {
         if let Some(&ci) = cand_by_guid.get(&re.guid) {
@@ -371,9 +409,11 @@ pub(crate) fn compare_frames_with_budget(
                     budget.detail_remaining_bytes -= label.len();
                     missing_entities.push(label);
                 } else {
+                    diagnostics_truncated = true;
                     budget.diagnostics_truncated = true;
                 }
             } else {
+                diagnostics_truncated = true;
                 budget.diagnostics_truncated = true;
             }
         }
@@ -390,9 +430,11 @@ pub(crate) fn compare_frames_with_budget(
                     budget.detail_remaining_bytes -= label.len();
                     extra_entities.push(label);
                 } else {
+                    diagnostics_truncated = true;
                     budget.diagnostics_truncated = true;
                 }
             } else {
+                diagnostics_truncated = true;
                 budget.diagnostics_truncated = true;
             }
         }
@@ -406,7 +448,9 @@ pub(crate) fn compare_frames_with_budget(
                 .map(String::as_str)
                 .collect();
             let extra_more = (missing_total as usize).saturating_sub(shown.len());
-            if extra_more > 0 {
+            if shown.is_empty() {
+                reasons.push(format!("missing entities in candidate ({missing_total})"));
+            } else if extra_more > 0 {
                 reasons.push(format!(
                     "missing entities in candidate ({missing_total}): [{}, ... (+{extra_more} more)]",
                     shown.join(", ")
@@ -422,7 +466,9 @@ pub(crate) fn compare_frames_with_budget(
                 .map(String::as_str)
                 .collect();
             let extra_more = (extra_total as usize).saturating_sub(shown.len());
-            if extra_more > 0 {
+            if shown.is_empty() {
+                reasons.push(format!("extra entities in candidate ({extra_total})"));
+            } else if extra_more > 0 {
                 reasons.push(format!(
                     "extra entities in candidate ({extra_total}): [{}, ... (+{extra_more} more)]",
                     shown.join(", ")
@@ -455,6 +501,7 @@ pub(crate) fn compare_frames_with_budget(
                     pos_err: d,
                 });
             } else {
+                matched_drifts_truncated = true;
                 budget.drifts_truncated = true;
             }
         }
@@ -535,48 +582,79 @@ pub(crate) fn compare_frames_with_budget(
 
     let diverged = !reasons.is_empty() || mob_hp_mismatch || invalid_entity_count > 0;
     let detail = if !diverged {
-        "ok".to_string()
-    } else if budget.detail_remaining_bytes == 0 {
-        budget.diagnostics_truncated = true;
-        "diverged (diagnostic budget exhausted)".to_string()
+        String::new()
     } else {
         let full = format!("tick {} ({:.2}s): {}", r.tick, r.sim_t, reasons.join("; "));
-        let cap = MAX_TICK_DETAIL_BYTES.min(budget.detail_remaining_bytes);
-        let bounded = if full.len() > cap {
-            budget.diagnostics_truncated = true;
-            format!("{}...", truncate_preview(&full, cap.saturating_sub(3)))
-        } else {
-            full
-        };
-        budget.detail_remaining_bytes = budget.detail_remaining_bytes.saturating_sub(bounded.len());
+        let (bounded, detail_truncated) = allocate_budgeted_detail(&full, budget);
+        if detail_truncated {
+            diagnostics_truncated = true;
+        }
         bounded
     };
 
-    let unmatched_total = missing_total.saturating_add(extra_total);
-    (
-        TickDivergence {
-            ref_tick: r.tick,
-            cand_tick: c.tick,
-            sim_t: r.sim_t,
-            cand_sim_t: c.sim_t,
-            time_gap_secs,
-            player_pos_err,
-            player_rot_err,
-            player_hp_err,
-            max_mob_pos_err,
-            anim_match,
-            sg_match,
-            hp_match,
-            player_presence_mismatch,
-            invalid_entity_count,
-            matched_entity_drifts,
-            missing_entities,
-            extra_entities,
-            diverged,
-            detail,
-        },
-        unmatched_total,
-    )
+    let unmatched_entity_count = missing_total.saturating_add(extra_total);
+    TickDivergence {
+        ref_tick: r.tick,
+        cand_tick: c.tick,
+        sim_t: r.sim_t,
+        cand_sim_t: c.sim_t,
+        time_gap_secs,
+        player_pos_err,
+        player_rot_err,
+        player_hp_err,
+        max_mob_pos_err,
+        anim_match,
+        sg_match,
+        hp_match,
+        player_presence_mismatch,
+        invalid_entity_count,
+        unmatched_entity_count,
+        matched_entity_drifts,
+        missing_entities,
+        extra_entities,
+        diagnostics_truncated,
+        matched_drifts_truncated,
+        diverged,
+        detail,
+    }
+}
+
+/// Accumulates one tick's counters, peak errors, and truncation flags into `report`.
+/// Aggregate entity counters use `u64` so valid replay dimensions (`10M frames * 65,536 entities`)
+/// never saturate (`F-094`).
+pub(crate) fn accumulate_tick_into_report(report: &mut DivergenceReport, td: &TickDivergence) {
+    if !td.player_pos_err.is_finite()
+        || (!report.max_player_pos_err.is_nan() && td.player_pos_err > report.max_player_pos_err)
+    {
+        report.max_player_pos_err = td.player_pos_err;
+    }
+    if !td.max_mob_pos_err.is_finite()
+        || (!report.max_mob_pos_err.is_nan() && td.max_mob_pos_err > report.max_mob_pos_err)
+    {
+        report.max_mob_pos_err = td.max_mob_pos_err;
+    }
+    if !td.anim_match {
+        report.anim_mismatch_count += 1;
+    }
+    if !td.hp_match {
+        report.hp_mismatch_count += 1;
+    }
+    if td.player_presence_mismatch {
+        report.player_presence_mismatch_count += 1;
+    }
+    report.invalid_entity_count = report
+        .invalid_entity_count
+        .saturating_add(u64::from(td.invalid_entity_count));
+    report.unmatched_entity_count = report
+        .unmatched_entity_count
+        .saturating_add(u64::from(td.unmatched_entity_count));
+    if td.matched_drifts_truncated {
+        report.matched_drifts_truncated = true;
+    }
+    if td.diagnostics_truncated {
+        report.diagnostics_truncated = true;
+    }
+    report.ticks_compared += 1;
 }
 
 /// Runs an automated first-divergence comparison across two replays (`ARCHITECTURE_SPEC.md` §5.7).
@@ -714,43 +792,22 @@ pub(crate) fn diff_replays_with_budget(
         }
         let cf = candidate.frame_by_index(ci as u32)?;
 
-        let (td, unmatched_this_tick) =
-            compare_frames_with_budget(&rf, &cf, &opts, &mut budget);
-        if !td.player_pos_err.is_finite()
-            || (!report.max_player_pos_err.is_nan() && td.player_pos_err > report.max_player_pos_err)
-        {
-            report.max_player_pos_err = td.player_pos_err;
-        }
-        if !td.max_mob_pos_err.is_finite()
-            || (!report.max_mob_pos_err.is_nan() && td.max_mob_pos_err > report.max_mob_pos_err)
-        {
-            report.max_mob_pos_err = td.max_mob_pos_err;
-        }
-        if !td.anim_match {
-            report.anim_mismatch_count += 1;
-        }
-        if !td.hp_match {
-            report.hp_mismatch_count += 1;
-        }
-        if td.player_presence_mismatch {
-            report.player_presence_mismatch_count += 1;
-        }
-        report.invalid_entity_count = report
-            .invalid_entity_count
-            .saturating_add(td.invalid_entity_count);
-        report.unmatched_entity_count = report
-            .unmatched_entity_count
-            .saturating_add(unmatched_this_tick);
+        let td = compare_frames_with_budget(&rf, &cf, &opts, &mut budget);
+        accumulate_tick_into_report(&mut report, &td);
         if td.diverged && first_div_aligned_t.is_none_or(|prev| rf.sim_t < prev) {
             first_div_aligned_t = Some(rf.sim_t);
             report.first_divergence_tick = Some(td.ref_tick);
-            report.reason = td.detail.clone();
+            report.reason = if td.detail.is_empty() {
+                format!(
+                    "tick {} ({:.2}s): diverged (diagnostics truncated)",
+                    td.ref_tick, td.sim_t
+                )
+            } else {
+                td.detail.clone()
+            };
         }
-        report.ticks_compared += 1;
         report.per_tick.push(td);
     }
-    report.matched_drifts_truncated = budget.drifts_truncated;
-    report.diagnostics_truncated = budget.diagnostics_truncated;
 
     // Check timeline length / tail / unpaired interior coverage mismatches explicitly.
     if !opts.align_by_sim_t && ref_n != cand_n {
@@ -769,13 +826,15 @@ pub(crate) fn diff_replays_with_budget(
                 report.first_divergence_tick = Some(first_uncovered_tick);
                 report.reason = msg.clone();
             }
+            let (detail, detail_truncated) = allocate_budgeted_detail(&msg, &mut budget);
             report.per_tick.push(TickDivergence {
                 ref_tick: first_uncovered_tick,
                 cand_tick: first_uncovered_tick,
                 sim_t: last_ref_sim_t,
                 cand_sim_t: last_ref_sim_t,
+                diagnostics_truncated: detail_truncated,
                 diverged: true,
-                detail: msg,
+                detail,
                 ..TickDivergence::default()
             });
         }
@@ -835,6 +894,9 @@ pub(crate) fn diff_replays_with_budget(
             report.partial_comparison = true;
         }
     }
+
+    report.matched_drifts_truncated |= budget.drifts_truncated;
+    report.diagnostics_truncated |= budget.diagnostics_truncated;
 
     if report.first_divergence_tick.is_none() {
         let prefix = if report.partial_comparison {

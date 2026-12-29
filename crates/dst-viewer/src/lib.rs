@@ -959,6 +959,10 @@ mod tests {
         assert_eq!(ms, 200);
         let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
         assert_eq!(meta["divergence_summary"]["first_divergence_tick"], 0);
+        assert_eq!(meta["divergence_summary"]["invalid_entity_count"], 1);
+        assert_eq!(meta["divergence_summary"]["unmatched_entity_count"], 0);
+        assert_eq!(meta["divergence_summary"]["diagnostics_truncated"], false);
+        assert_eq!(meta["divergence_summary"]["matched_drifts_truncated"], false);
         assert!(meta["divergence_summary"]["max_mob_pos_err"].is_null());
 
         let (fs, fb) = dispatch_get(&srv, "/api/frame?tick=0", &host);
@@ -966,18 +970,83 @@ mod tests {
         let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
         assert_eq!(fr["delta"]["diverged"], true);
         assert_eq!(fr["delta"]["invalid_entity_count"], 1);
+        assert_eq!(fr["delta"]["unmatched_entity_count"], 0);
+        assert_eq!(fr["delta"]["diagnostics_truncated"], false);
+        assert_eq!(fr["delta"]["matched_drifts_truncated"], false);
         assert!(fr["delta"]["max_mob_pos_err"].is_null());
         assert!(fr["delta"]["detail"]
             .as_str()
             .unwrap()
             .contains("non-finite pos"));
 
-        // Verify HTML uses finite-safe `fmtUnit`/`fmtNum` rather than raw `max_mob_pos_err.toFixed`.
+        // Verify HTML uses finite-safe `fmtUnit`/`fmtNum`/`hasFinitePos` across canvas, minimap,
+        // and hit-testing (`F-090`, `F-095`).
         let (_, html_b) = dispatch_get(&srv, "/", &host);
         let html = std::str::from_utf8(&html_b).unwrap();
         assert!(!html.contains("max_mob_pos_err.toFixed"));
         assert!(!html.contains("player_pos_err.toFixed"));
         assert!(html.contains("fmtUnit(d.max_mob_pos_err"));
         assert!(html.contains("fmtUnit(d.player_pos_err"));
+        assert!(html.contains("function hasFinitePos(obj)"));
+        assert!(html.contains("if (!hasFinitePos(e)) continue;"));
+        assert!(html.contains("if (hasFinitePos(frame.player))"));
+        assert!(html.contains("if (!hasFinitePos(obj)) return;"));
+    }
+
+    #[test]
+    fn f093_f094_r8_viewer_frame_endpoint_exposes_truncation_and_exact_unmatched_count() {
+        let mut rf = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                guid: Guid(1),
+                prefab: "wilson".to_string(),
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 150.0,
+                hp_max: 150.0,
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        rf.entities = (0..17u32)
+            .map(|i| EntitySnap {
+                guid: Guid(100 + i),
+                prefab: if i < 16 { "log" } else { "spider" }.to_string(),
+                pos: Vec3::new(i as f32, 0.0, 0.0),
+                ..EntitySnap::default()
+            })
+            .collect();
+        let mut cf = rf.clone();
+        cf.entities.clear();
+
+        let r_pri = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![rf],
+        )
+        .unwrap();
+        let r_cand = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![cf],
+        )
+        .unwrap();
+        let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (ms, mb) = dispatch_get(&srv, "/api/meta", &host);
+        assert_eq!(ms, 200);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["divergence_summary"]["unmatched_entity_count"], 17);
+        assert_eq!(meta["divergence_summary"]["diagnostics_truncated"], true);
+
+        let (fs, fb) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        assert_eq!(fs, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["delta"]["diverged"], true);
+        assert_eq!(fr["delta"]["unmatched_entity_count"], 17);
+        assert_eq!(fr["delta"]["missing_entities"].as_array().unwrap().len(), 16);
+        assert_eq!(fr["delta"]["diagnostics_truncated"], true);
+        assert_eq!(fr["delta"]["matched_drifts_truncated"], false);
     }
 }

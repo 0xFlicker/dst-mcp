@@ -325,6 +325,23 @@ fn load_anim_catalog() -> Arc<AnimCatalog> {
 /// early divergence while exact `0.25_f32` is both flagged and recorded in `matched_entity_drifts`.
 const G1_STRICT_MOB_POS_EPSILON: f32 = 0.25_f32.next_down();
 
+fn validate_unmatched_entities_complete(gate: &str, td: &TickDivergence) -> Result<(), String> {
+    if td.diagnostics_truncated {
+        return Err(format!(
+            "{gate} tick {} had truncated entity diagnostics (unmatched_entity_count={})",
+            td.ref_tick, td.unmatched_entity_count
+        ));
+    }
+    let retained = td.missing_entities.len().saturating_add(td.extra_entities.len());
+    if retained != td.unmatched_entity_count as usize {
+        return Err(format!(
+            "{gate} tick {} retained {retained} unmatched entity labels but unmatched_entity_count={}",
+            td.ref_tick, td.unmatched_entity_count
+        ));
+    }
+    Ok(())
+}
+
 fn validate_g1_matched_entity_drifts(per_tick: &[TickDivergence]) -> Result<(), String> {
     for td in per_tick {
         if !td.max_mob_pos_err.is_finite() {
@@ -696,13 +713,19 @@ fn g1_overworld_wilson_survival_parity() {
             "G1 matched_entity_drifts must not be truncated"
         );
         assert!(
+            !rep.diagnostics_truncated,
+            "G1 diagnostics must not be truncated"
+        );
+        assert!(
             rep.unmatched_entity_count <= 25,
             "G1 unmatched_entity_count={} exceeded log-drop chop-completion alignment window (25)",
             rep.unmatched_entity_count
         );
-        // F-018: inspect EVERY tick explicitly so no unapproved divergence category
-        // (missing player, matched-entity drift, unexpected entity, or out-of-window HP) passes!
+        // F-018 & F-091: inspect EVERY tick explicitly so no unapproved divergence category
+        // or truncated unmatched-entity list passes silently!
         for td in &rep.per_tick {
+            validate_unmatched_entities_complete("G1", td)
+                .unwrap_or_else(|msg| panic!("{msg}"));
             assert!(
                 !td.player_presence_mismatch,
                 "G1 tick {} had player presence mismatch ({})",
@@ -1002,12 +1025,18 @@ fn g2_overworld_spider_combat_parity() {
             rep.hp_mismatch_count
         );
         assert!(
+            !rep.diagnostics_truncated,
+            "G2 diagnostics must not be truncated"
+        );
+        assert!(
             rep.unmatched_entity_count <= 25,
             "G2 unmatched_entity_count={} exceeded spider death/drop alignment window (25)",
             rep.unmatched_entity_count
         );
-        // F-018: audit every tick by category & permitted timing window!
+        // F-018 & F-091: audit every tick by category & permitted timing window!
         for td in &rep.per_tick {
+            validate_unmatched_entities_complete("G2", td)
+                .unwrap_or_else(|msg| panic!("{msg}"));
             assert!(
                 !td.player_presence_mismatch,
                 "G2 tick {} had player presence mismatch ({})",
@@ -1678,13 +1707,19 @@ fn run_g4_ancient_guardian_parity(backend: PhysicsBackendKind, tag: &str) {
             "G4({tag}) hp_mismatch_count={} exceeded 2-tick phase alignment bound",
             rep.hp_mismatch_count
         );
+        assert!(
+            !rep.diagnostics_truncated,
+            "G4({tag}) diagnostics must not be truncated"
+        );
         assert_eq!(
             rep.unmatched_entity_count, 0,
             "G4({tag}) must have 0 unmatched entities across all 235 ticks: {}",
             rep.reason
         );
-        // F-018: inspect EVERY tick explicitly so unapproved entity/pos/HP/player mismatches fail!
+        // F-018 & F-091: inspect EVERY tick explicitly so unapproved entity/pos/HP/player mismatches fail!
         for td in &rep.per_tick {
+            validate_unmatched_entities_complete(&format!("G4({tag})"), td)
+                .unwrap_or_else(|msg| panic!("{msg}"));
             assert!(
                 !td.player_presence_mismatch,
                 "G4({tag}) tick {} had player presence mismatch ({})",
@@ -2806,4 +2841,52 @@ fn regression_f018_g1_matched_entity_audit_rejects_unrelated_post_chop_drift() {
             "F-088: displacement == 0.25 must be rejected by validate_g1_matched_entity_drifts"
         );
     }
+
+    // F-091: truncated unmatched-entity diagnostics (e.g. 17 missing entities with only 16 retained
+    // labels) MUST fail the gate audit instead of letting a 17th forbidden entity pass silently!
+    let make_many_entities_reader = |count: u32| {
+        let meta = dst_replay::ReplayMetadata::default();
+        let world = dst_replay::ReplayStaticWorld {
+            width: 16,
+            height: 16,
+            ..dst_replay::ReplayStaticWorld::default()
+        };
+        let entities = (1..=count)
+            .map(|i| dst_replay::EntitySnap {
+                guid: Guid(100 + i),
+                prefab: if i <= 16 {
+                    "log".to_owned()
+                } else {
+                    "forbidden_entity".to_owned()
+                },
+                pos: Vec3::new(i as f32, 0.0, 0.0),
+                ..dst_replay::EntitySnap::default()
+            })
+            .collect();
+        let frame = dst_replay::ReplayFrame {
+            tick: 170,
+            sim_t: 170.0 / 30.0,
+            player: Some(dst_replay::PlayerSnap {
+                guid: Guid(1),
+                hp: 150.0,
+                hp_max: 150.0,
+                ..dst_replay::PlayerSnap::default()
+            }),
+            entities,
+            ..dst_replay::ReplayFrame::default()
+        };
+        ReplayReader::from_frames(meta, world, vec![frame]).unwrap()
+    };
+    let mut r_many = make_many_entities_reader(17);
+    let mut r_none = make_many_entities_reader(0);
+    let rep_trunc = diff_replays(&mut r_many, &mut r_none, DiffOpts::default()).unwrap();
+    assert!(
+        rep_trunc.diagnostics_truncated,
+        "F-091: 17 missing entities must set report.diagnostics_truncated"
+    );
+    assert_eq!(rep_trunc.unmatched_entity_count, 17);
+    assert!(
+        validate_unmatched_entities_complete("G1", &rep_trunc.per_tick[0]).is_err(),
+        "F-091: truncated unmatched-entity list hiding a 17th forbidden entity must fail audit"
+    );
 }

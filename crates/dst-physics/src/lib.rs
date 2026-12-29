@@ -2608,4 +2608,203 @@ mod tests {
         let mut bt = Bullet3Backend::default();
         run_f080_rounded_dynamic_stacks_suite(&mut bt, "Bullet3");
     }
+
+    // --- Round 8 Codex Review Regression Tests (F-080 small-radius stacks, F-096 grounded unequal overlaps) ---
+
+    fn run_f080_small_radius_rounded_stacks_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let make_small_sph = |p: &mut dyn PhysicsBackend, guid: u32, r: f32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_sphere(b, r);
+            p.teleport(b, pos);
+            b
+        };
+        let make_small_cap = |p: &mut dyn PhysicsBackend, guid: u32, r: f32, h: f32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_capsule(b, r, h);
+            p.teleport(b, pos);
+            b
+        };
+
+        // Exact F-080 Round 8 repro: r = 0.015 dynamic spheres at y = 0 and y = 0.03 (both orders)
+        let s_lo_a = make_small_sph(p, 1, 0.015, Vec3::new(0.0, 0.0, 0.0));
+        let s_hi_a = make_small_sph(p, 2, 0.015, Vec3::new(0.0, 0.03, 0.0));
+
+        let s_hi_b = make_small_sph(p, 3, 0.015, Vec3::new(5.0, 0.03, 0.0));
+        let s_lo_b = make_small_sph(p, 4, 0.015, Vec3::new(5.0, 0.0, 0.0));
+
+        // Small-radius dynamic capsules: r = 0.015, h = 0.03 at y = 0 and y = 0.06 (both orders)
+        let c_lo_a = make_small_cap(p, 5, 0.015, 0.03, Vec3::new(10.0, 0.0, 0.0));
+        let c_hi_a = make_small_cap(p, 6, 0.015, 0.03, Vec3::new(10.0, 0.06, 0.0));
+
+        let c_hi_b = make_small_cap(p, 7, 0.015, 0.03, Vec3::new(15.0, 0.06, 0.0));
+        let c_lo_b = make_small_cap(p, 8, 0.015, 0.03, Vec3::new(15.0, 0.0, 0.0));
+
+        for t in 0..45 {
+            p.step(TICK_DT_F32, &mut contacts);
+            for &(name, lo, hi, base_x, exp_y) in &[
+                ("smallSphA", s_lo_a, s_hi_a, 0.0_f32, 0.03_f32),
+                ("smallSphB", s_lo_b, s_hi_b, 5.0_f32, 0.03_f32),
+                ("smallCapA", c_lo_a, c_hi_a, 10.0_f32, 0.06_f32),
+                ("smallCapB", c_lo_b, c_hi_b, 15.0_f32, 0.06_f32),
+            ] {
+                let pl = p.get_position(lo);
+                let ph = p.get_position(hi);
+                assert!(
+                    pl.y.abs() <= 0.005
+                        && (ph.y - exp_y).abs() <= 0.005
+                        && (pl.x - base_x).abs() <= 0.005
+                        && (ph.x - base_x).abs() <= 0.005,
+                    "{label}: tick {t} {name} ejected/collapsed: lo={pl:?} hi={ph:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_f080_small_radius_stacks_and_f096_grounded_unequal_overlaps() {
+        // 1. F-080: Small-radius (r = 0.015) sphere and capsule dynamic stacks under g = -40
+        let mut p1 = FastDstPhysics::default();
+        run_f080_small_radius_rounded_stacks_suite(&mut p1, "FastDst");
+
+        // 2. F-080 stress: ultra-tiny r = 0.005 spheres (gravity step 0.0111u > r_sum = 0.01u!),
+        //    3-body tiny r = 0.015 stack in reverse creation order (C, B, A), and r = 0.005 sphere
+        //    on a dynamic cylinder — all MUST stay vertically stacked without sideways ejection.
+        let mut p2 = FastDstPhysics::default();
+        let mut contacts = Vec::new();
+        let spawn_sph = |p: &mut FastDstPhysics, guid: u32, r: f32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_sphere(b, r);
+            p.teleport(b, pos);
+            b
+        };
+        let t_hi = spawn_sph(&mut p2, 1, 0.005, Vec3::new(0.0, 0.01, 0.0));
+        let t_lo = spawn_sph(&mut p2, 2, 0.005, Vec3::new(0.0, 0.0, 0.0));
+
+        let s3_top = spawn_sph(&mut p2, 3, 0.015, Vec3::new(5.0, 0.06, 0.0));
+        let s3_mid = spawn_sph(&mut p2, 4, 0.015, Vec3::new(5.0, 0.03, 0.0));
+        let s3_bot = spawn_sph(&mut p2, 5, 0.015, Vec3::new(5.0, 0.0, 0.0));
+
+        let cyl_base = p2.create_body(Guid(6));
+        p2.set_mass(cyl_base, 10.0);
+        p2.set_damping(cyl_base, 0.0);
+        p2.set_restitution(cyl_base, 0.0);
+        p2.set_collision_group(cyl_base, collision::CHARACTERS);
+        p2.set_collision_mask(cyl_base, collision::GROUND | collision::CHARACTERS);
+        p2.set_cylinder(cyl_base, 0.5, 1.0);
+        p2.teleport(cyl_base, Vec3::new(10.0, 0.0, 0.0));
+        let tiny_on_cyl = spawn_sph(&mut p2, 7, 0.005, Vec3::new(10.0, 1.0, 0.0));
+
+        for t in 0..45 {
+            p2.step(TICK_DT_F32, &mut contacts);
+            let p_tlo = p2.get_position(t_lo);
+            let p_thi = p2.get_position(t_hi);
+            assert!(
+                p_tlo.y.abs() <= 1e-4
+                    && (p_thi.y - 0.01).abs() <= 1e-4
+                    && p_tlo.x.abs() <= 1e-4
+                    && p_thi.x.abs() <= 1e-4,
+                "tick {t} ultra-tiny r=0.005 stack failed: lo={p_tlo:?} hi={p_thi:?}"
+            );
+            let pb = p2.get_position(s3_bot);
+            let pm = p2.get_position(s3_mid);
+            let pt = p2.get_position(s3_top);
+            assert!(
+                pb.y.abs() <= 1e-3
+                    && (pm.y - 0.03).abs() <= 1e-2
+                    && (pt.y - 0.06).abs() <= 1.5e-2
+                    && (pb.x - 5.0).abs() <= 1e-4
+                    && (pm.x - 5.0).abs() <= 1e-4
+                    && (pt.x - 5.0).abs() <= 1e-4,
+                "tick {t} 3-body tiny stack ejected: bot={pb:?} mid={pm:?} top={pt:?}"
+            );
+            let pc = p2.get_position(tiny_on_cyl);
+            assert!(
+                (pc.y - 1.0).abs() <= 1e-4 && (pc.x - 10.0).abs() <= 1e-4,
+                "tick {t} tiny sphere on cylinder ejected: {pc:?}"
+            );
+        }
+
+        // 3. F-096: Two grounded dynamic unequal spheres (r = 1.0 and r = 0.1) at the same base
+        //    `(0, 0, 0)` MUST separate horizontally (`d_xz == sqrt(1.1^2 - 0.9^2) == sqrt(0.4)`)
+        //    and BOTH remain strictly grounded at `y == 0.0` (never lifted to `y = 0.2`), in BOTH
+        //    creation orders, and likewise for grounded unequal Capsule(1.0, 1.0) vs Sphere(0.1).
+        let expected_dxz = (1.1_f32 * 1.1 - 0.9 * 0.9).sqrt();
+        for big_first in [true, false] {
+            let mut p = FastDstPhysics::default();
+            let (big, small) = if big_first {
+                (
+                    spawn_sph(&mut p, 1, 1.0, Vec3::ZERO),
+                    spawn_sph(&mut p, 2, 0.1, Vec3::ZERO),
+                )
+            } else {
+                let small = spawn_sph(&mut p, 1, 0.1, Vec3::ZERO);
+                let big = spawn_sph(&mut p, 2, 1.0, Vec3::ZERO);
+                (big, small)
+            };
+            p.step(TICK_DT_F32, &mut contacts);
+            let pb = p.get_position(big);
+            let ps = p.get_position(small);
+            let sep_xz = (pb.x - ps.x).hypot(pb.z - ps.z);
+            assert!(
+                pb.y.abs() <= 1e-5 && ps.y.abs() <= 1e-5,
+                "F-096 big_first={big_first}: grounded unequal spheres lifted vertically: big={pb:?} small={ps:?}"
+            );
+            assert!(
+                (sep_xz - expected_dxz).abs() <= 1e-3,
+                "F-096 big_first={big_first}: expected horizontal separation {expected_dxz}, got {sep_xz} (big={pb:?}, small={ps:?})"
+            );
+
+            // Also verify Capsule(r=1.0, h=1.0) vs Sphere(r=0.1) both grounded at `(0, 0, 0)`
+            let mut pc = FastDstPhysics::default();
+            let make_big_cap = |p: &mut FastDstPhysics, guid: u32| {
+                let b = p.create_body(Guid(guid));
+                p.set_mass(b, 10.0);
+                p.set_damping(b, 0.0);
+                p.set_restitution(b, 0.0);
+                p.set_collision_group(b, collision::CHARACTERS);
+                p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+                p.set_capsule(b, 1.0, 1.0);
+                p.teleport(b, Vec3::ZERO);
+                b
+            };
+            let (cap_b, sph_s) = if big_first {
+                (make_big_cap(&mut pc, 1), spawn_sph(&mut pc, 2, 0.1, Vec3::ZERO))
+            } else {
+                let sph_s = spawn_sph(&mut pc, 1, 0.1, Vec3::ZERO);
+                let cap_b = make_big_cap(&mut pc, 2);
+                (cap_b, sph_s)
+            };
+            pc.step(TICK_DT_F32, &mut contacts);
+            let pcb = pc.get_position(cap_b);
+            let pcs = pc.get_position(sph_s);
+            let csep_xz = (pcb.x - pcs.x).hypot(pcb.z - pcs.z);
+            assert!(
+                pcb.y.abs() <= 1e-5 && pcs.y.abs() <= 1e-5 && (csep_xz - expected_dxz).abs() <= 1e-3,
+                "F-096 capsule/sphere big_first={big_first}: cap={pcb:?} sph={pcs:?} sep={csep_xz}"
+            );
+        }
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f080_small_radius_rounded_stacks_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f080_small_radius_rounded_stacks_suite(&mut bt, "Bullet3");
+    }
 }

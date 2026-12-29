@@ -4465,3 +4465,97 @@ fn test_f087_r7_rook_charge_lane_f64_boundary_parity_vs_combat_lua() {
         skip_or_fail_live("F-087 R7 rook boundary check: sibling combat_lua_runtime.lua absent");
     }
 }
+
+#[test]
+fn test_f092_r8_source_mob_f64_cutoff_excludes_rook_and_derived_lane_vs_combat_lua() {
+    // F-092: Player at `x = -0.000000476837158203125` (-2^-21) and attacking rook at `x = 32.0`,
+    // `rot_rad = 1.6646842956542969`. Exact `f64` source distance is `32.00000047683716 > 32.0`
+    // (whereas `f32` rounds to `32.0`), so BOTH Rust and sibling `combat_lua_runtime.lua:2161-2169`
+    // MUST exclude the rook (emitting NEITHER a mob token NOR a derived `rook_lane_*` hazard!).
+    let player_x: f32 = -0.000_000_476_837_158_203_125_f64 as f32;
+    let rook_x: f32 = 32.0_f32;
+    let rook_rot: f32 = 1.664_684_295_654_296_9_f64 as f32;
+    assert_eq!(rook_x - player_x, 32.0_f32, "f32 subtraction rounds to 32.0");
+    assert!(
+        f64::from(rook_x) - f64::from(player_x) > 32.0_f64,
+        "f64 distance must exceed 32.0"
+    );
+
+    let mut view = ZeroCheatView::default();
+    view.world.sim_t = 1.0;
+    view.world.tick = 30;
+    view.player.x = player_x;
+    view.player.z = 0.0;
+    view.player.hands = Some("axe".to_owned());
+    view.clr16 = [12.0; 16];
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(998),
+        prefab: "rook".to_owned(),
+        x: rook_x,
+        y: 0.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: rook_rot,
+        phys_radius: 1.0,
+        anim: "atk".to_owned(),
+        anim_frame: 0,
+        tags: vec!["hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: true,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+
+    let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+    view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+    // Neither mob token (`obs[85]`) nor derived rook_lane hazard (`obs[613]`) may be emitted!
+    assert_eq!(obs_r[85], 0.0, "F-092: out-of-range rook must NOT emit mob token");
+    assert_eq!(obs_r[613], 0.0, "F-092: out-of-range rook must NOT emit derived rook_lane hazard");
+    assert_eq!(vm_r[20], 0, "F-092: out-of-range rook must NOT enable ATTACK_SLOT_0");
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+    if rt_path.is_file() {
+        let lua = create_isolated_client_lua().unwrap();
+        let rt_bytes = std::fs::read(&rt_path).unwrap();
+        let rt_mod: mlua::Table = lua
+            .load(&rt_bytes)
+            .set_name("combat_lua_runtime.lua")
+            .set_mode(mlua::ChunkMode::Text)
+            .eval()
+            .unwrap();
+        let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("live_craft_guard", false).unwrap();
+        opts.set("live_glowberry_guard", false).unwrap();
+        let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_combat_frame_json(&[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+            assert!(
+                (lv - f64::from(rv)).abs() < 1e-4,
+                "F-092 obs[{i}] mismatch: rust={rv} lua={lv}"
+            );
+        }
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+            assert_eq!(lv, rv, "F-092 vm[{i}] mismatch: rust={rv} lua={lv}");
+        }
+    } else {
+        skip_or_fail_live("F-092 R8 source-mob cutoff check: sibling combat_lua_runtime.lua absent");
+    }
+}

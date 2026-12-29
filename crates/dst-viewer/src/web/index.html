@@ -737,7 +737,9 @@
         }
       }
       for (const l of allLights) {
-        if (!l.radius || l.radius <= 0.05) continue;
+        if (typeof l.radius !== 'number' || !Number.isFinite(l.radius) || l.radius <= 0.05
+            || typeof l.x !== 'number' || !Number.isFinite(l.x)
+            || typeof l.z !== 'number' || !Number.isFinite(l.z)) continue;
         const [sx, sy] = worldToScreen(canvas, l.x, l.z);
         const sr = l.radius * state.cam.scale;
         const grad = ctx.createRadialGradient(sx, sy, 1, sx, sy, sr);
@@ -751,7 +753,7 @@
 
     // Layer 3: Entities.
     for (const ent of (frame.entities || [])) {
-      if (!ent.pos || !Number.isFinite(ent.pos.x) || !Number.isFinite(ent.pos.z)) continue;
+      if (!hasFinitePos(ent)) continue;
       const [sx, sy] = worldToScreen(canvas, ent.pos.x, ent.pos.z);
       const rPx = Math.max(4, (ent.phys_radius || 0.5) * state.cam.scale);
       const col = roleColor(ent.prefab, ent.flags || 0);
@@ -804,7 +806,7 @@
 
     // Layer 3b: Player (Wilson).
     const p = frame.player;
-    if (p && p.pos && Number.isFinite(p.pos.x) && Number.isFinite(p.pos.z)) {
+    if (hasFinitePos(p)) {
       const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
       const pr = Math.max(5, (p.phys_radius || 0.5) * state.cam.scale);
 
@@ -855,12 +857,11 @@
 
     // Layer 4: Ghost Diff Overlay (cyan translucent candidate + Δpos error vectors).
     if (ghostFrame && !isDiffPane) {
-      if (ghostFrame.player && ghostFrame.player.pos
-          && Number.isFinite(ghostFrame.player.pos.x) && Number.isFinite(ghostFrame.player.pos.z)) {
+      if (hasFinitePos(ghostFrame.player)) {
         const gp = ghostFrame.player;
         const [gx, gy] = worldToScreen(canvas, gp.pos.x, gp.pos.z);
         const gr = Math.max(5, (gp.phys_radius || 0.5) * state.cam.scale);
-        if (p && p.pos && Number.isFinite(p.pos.x) && Number.isFinite(p.pos.z)) {
+        if (hasFinitePos(p)) {
           const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
           ctx.strokeStyle = '#ff5b62';
           ctx.lineWidth = 1.6;
@@ -874,7 +875,7 @@
         ctx.beginPath(); ctx.arc(gx, gy, gr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
       for (const ge of (ghostFrame.entities || [])) {
-        if (!ge.pos || !Number.isFinite(ge.pos.x) || !Number.isFinite(ge.pos.z)) continue;
+        if (!hasFinitePos(ge)) continue;
         const [gx, gy] = worldToScreen(canvas, ge.pos.x, ge.pos.z);
         const gr = Math.max(4, (ge.phys_radius || 0.5) * state.cam.scale);
         ctx.strokeStyle = 'rgba(82, 229, 255, 0.75)';
@@ -952,10 +953,11 @@
     const frame = state.latestFrameData && state.latestFrameData.frame;
     if (frame) {
       for (const e of (frame.entities || [])) {
+        if (!hasFinitePos(e)) continue;
         ctxMini.fillStyle = roleColor(e.prefab, e.flags || 0);
         ctxMini.fillRect(mapX(e.pos.x) - 1.5, mapZ(e.pos.z) - 1.5, 3, 3);
       }
-      if (frame.player) {
+      if (hasFinitePos(frame.player)) {
         ctxMini.fillStyle = '#ffe5a3';
         ctxMini.beginPath();
         ctxMini.arc(mapX(frame.player.pos.x), mapZ(frame.player.pos.z), 3.5, 0, Math.PI * 2);
@@ -990,6 +992,11 @@
       ctxMark.fillStyle = '#ff3b5c';
       ctxMark.fillRect(dx - 2, 0, 4, h);
     }
+  }
+
+  function hasFinitePos(obj) {
+    return !!(obj && obj.pos && typeof obj.pos.x === 'number' && Number.isFinite(obj.pos.x)
+      && typeof obj.pos.z === 'number' && Number.isFinite(obj.pos.z));
   }
 
   function fmtNum(v, digits = 2) {
@@ -1070,8 +1077,7 @@
     const frame = data && data.frame;
     const diffFrame = data && data.diff_frame;
 
-    if (frame && frame.player && frame.player.pos && $('optFollow').checked
-        && Number.isFinite(frame.player.pos.x) && Number.isFinite(frame.player.pos.z)) {
+    if (frame && hasFinitePos(frame.player) && $('optFollow').checked) {
       state.cam.x = frame.player.pos.x;
       state.cam.z = frame.player.pos.z;
     }
@@ -1097,7 +1103,8 @@
         const mobInvalid = !(typeof d.max_mob_pos_err === 'number' && Number.isFinite(d.max_mob_pos_err));
         const matchInfo = `T${d.ref_tick}@${fmtNum(d.sim_t, 2)}s vs T${d.cand_tick}@${fmtNum(d.cand_sim_t ?? d.sim_t, 2)}s`;
         $('statDiff').innerHTML = `Δpos <span class="${cls}">${fmtUnit(d.player_pos_err, 3, 'u')}</span> · mobΔ <span class="${mobInvalid ? 'bad' : cls}">${fmtUnit(d.max_mob_pos_err, 3, 'u')}</span> · anim ${d.anim_match ? 'OK' : 'DIFF'}`;
-        $('chipDiffDelta').textContent = `${matchInfo} · ${d.detail}`;
+        const detailText = d.detail || (d.diverged ? 'diverged (diagnostics truncated)' : 'ok');
+        $('chipDiffDelta').textContent = `${matchInfo} · ${detailText}`;
       }
     }
   }
@@ -1268,6 +1275,7 @@
     const [wx, wz] = screenToWorld(canvas, sx, sy);
     let best = null, bestD = 2.0;
     const check = (obj) => {
+      if (!hasFinitePos(obj)) return;
       const d = Math.hypot(obj.pos.x - wx, obj.pos.z - wz);
       const rad = Math.max(0.9, (obj.phys_radius || 0.5) * 1.4);
       if (d <= rad && d < bestD) { best = obj; bestD = d; }

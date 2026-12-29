@@ -61,9 +61,12 @@ struct DivergenceSummary {
     max_mob_pos_err: f32,
     anim_mismatch_count: u32,
     hp_mismatch_count: u32,
-    unmatched_entity_count: u32,
+    unmatched_entity_count: u64,
+    invalid_entity_count: u64,
     coverage_mismatch: bool,
     partial_comparison: bool,
+    diagnostics_truncated: bool,
+    matched_drifts_truncated: bool,
     ticks_compared: u32,
 }
 
@@ -77,8 +80,11 @@ impl From<&DivergenceReport> for DivergenceSummary {
             anim_mismatch_count: r.anim_mismatch_count,
             hp_mismatch_count: r.hp_mismatch_count,
             unmatched_entity_count: r.unmatched_entity_count,
+            invalid_entity_count: r.invalid_entity_count,
             coverage_mismatch: r.coverage_mismatch,
             partial_comparison: r.partial_comparison,
+            diagnostics_truncated: r.diagnostics_truncated,
+            matched_drifts_truncated: r.matched_drifts_truncated,
             ticks_compared: r.ticks_compared,
         }
     }

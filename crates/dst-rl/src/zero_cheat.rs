@@ -37,6 +37,15 @@ pub const AG_V2_VERB_ACTIONS: usize = 18;
 pub const DEFAULT_ENTITY_OBS_RANGE: f32 = 34.0;
 pub const CLEARANCE_MAX_DIST: f32 = 12.0;
 
+/// Exact IEEE-754 `f64` Euclidean XZ distance matching Lua `math.sqrt((ax - bx)^2 + (az - bz)^2)`
+/// (`F-013`, `F-083`, `F-087`, `F-092`).
+#[inline]
+fn dist_xz_f64(ax: f32, az: f32, bx: f32, bz: f32) -> f64 {
+    let dx = f64::from(ax) - f64::from(bx);
+    let dz = f64::from(az) - f64::from(bz);
+    (dx * dx + dz * dz).sqrt()
+}
+
 /// One client-visible item entry in Wilson's own replicated inventory.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClientInvItem {
@@ -694,7 +703,7 @@ impl ZeroCheatView {
         }
         self.sorted_combat_v2_loot()
             .into_iter()
-            .any(|(l, kind, dist)| l.guid == loot_guid && l.can_see && dist <= 8.0 && kind == 0)
+            .any(|(l, kind, dist)| l.guid == loot_guid && l.can_see && dist <= 8.0_f64 && kind == 0)
     }
 
     /// Canonical `ag_v2` melee weapon resolution matching `ag_lua_runtime.lua::H.resolve_melee`
@@ -760,15 +769,17 @@ impl ZeroCheatView {
         (armor_pct, stowed_armor.saturating_add(eq_armor))
     }
 
-    fn sorted_combat_v2_mobs(&self) -> Vec<(&ClientEntitySnap, f32)> {
+    fn sorted_combat_v2_mobs(&self) -> Vec<(&ClientEntitySnap, f64)> {
         let p = &self.player;
-        let mut recs: Vec<(&ClientEntitySnap, f32)> = self
+        // F-092: Compute source-mob distances in exact `f64` matching Lua IEEE-754 doubles
+        // (`combat_lua_runtime.lua:2161-2169`) before 32.0u cutoff and sorting.
+        let mut recs: Vec<(&ClientEntitySnap, f64)> = self
             .mobs
             .iter()
             .filter(|m| m.can_see && !m.is_dead && m.prefab != "minotaur")
             .filter_map(|m| {
-                let d = (m.x - p.x).hypot(m.z - p.z);
-                (d <= 32.0).then_some((m, d))
+                let d = dist_xz_f64(m.x, m.z, p.x, p.z);
+                (d <= 32.0_f64).then_some((m, d))
             })
             .collect();
         recs.sort_by(|(a, da), (b, db)| {
@@ -776,8 +787,8 @@ impl ZeroCheatView {
             let bt = !(b.is_targeting_player || b.is_attacking);
             let ah = !a.is_hostile;
             let bh = !b.is_hostile;
-            let rda = (da * 1e6).round() as i64;
-            let rdb = (db * 1e6).round() as i64;
+            let rda = (da * 1e6 + 0.5).floor() as i64;
+            let rdb = (db * 1e6 + 0.5).floor() as i64;
             at.cmp(&bt)
                 .then_with(|| ah.cmp(&bh))
                 .then_with(|| rda.cmp(&rdb))
@@ -787,9 +798,9 @@ impl ZeroCheatView {
         recs
     }
 
-    fn sorted_combat_v2_loot(&self) -> Vec<(&ClientLootSnap, u8, f32)> {
+    fn sorted_combat_v2_loot(&self) -> Vec<(&ClientLootSnap, u8, f64)> {
         let p = &self.player;
-        let mut recs: Vec<(&ClientLootSnap, u8, f32)> = self
+        let mut recs: Vec<(&ClientLootSnap, u8, f64)> = self
             .loot
             .iter()
             .filter(|l| {
@@ -799,8 +810,8 @@ impl ZeroCheatView {
                     && !is_live_animal_exclude(&l.prefab)
             })
             .filter_map(|l| {
-                let d = (l.x - p.x).hypot(l.z - p.z);
-                if d > 32.0 {
+                let d = dist_xz_f64(l.x, l.z, p.x, p.z);
+                if d > 32.0_f64 {
                     return None;
                 }
                 let kind = classify_combat_loot_kind(&l.prefab);
@@ -808,8 +819,8 @@ impl ZeroCheatView {
             })
             .collect();
         recs.sort_by(|(a, ka, da), (b, kb, db)| {
-            let rda = (da * 1e6).round() as i64;
-            let rdb = (db * 1e6).round() as i64;
+            let rda = (da * 1e6 + 0.5).floor() as i64;
+            let rdb = (db * 1e6 + 0.5).floor() as i64;
             ka.cmp(kb)
                 .then_with(|| rda.cmp(&rdb))
                 .then_with(|| a.guid.0.cmp(&b.guid.0))
@@ -1570,9 +1581,9 @@ impl CombatV2ObsTracker {
         for m in view.mobs.iter().filter(|m| m.can_see && m.prefab != "minotaur") {
             let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
             if sp_id == 12 {
-                let dist = (m.x - p.x).hypot(m.z - p.z);
+                let dist = dist_xz_f64(m.x, m.z, p.x, p.z);
                 if m.is_dead {
-                    if dist <= 4.0 {
+                    if dist <= 4.0_f64 {
                         self.cold_chill_until_t = self.cold_chill_until_t.max(t + 3.0);
                     }
                 } else {
@@ -1580,8 +1591,8 @@ impl CombatV2ObsTracker {
                 }
             }
         }
-        for (old_g, (ox, oz)) in &self.prev_icehounds {
-            if !cur_icehounds.contains_key(old_g) && (ox - p.x).hypot(oz - p.z) <= 4.0 {
+        for (old_g, &(ox, oz)) in &self.prev_icehounds {
+            if !cur_icehounds.contains_key(old_g) && dist_xz_f64(ox, oz, p.x, p.z) <= 4.0_f64 {
                 self.cold_chill_until_t = self.cold_chill_until_t.max(t + 3.0);
             }
         }
@@ -1667,8 +1678,8 @@ impl CombatV2ObsTracker {
             .iter()
             .filter(|m| m.can_see && !m.is_dead && m.prefab != "minotaur")
         {
-            let dist = (m.x - p.x).hypot(m.z - p.z);
-            if dist > 32.0 {
+            let dist = dist_xz_f64(m.x, m.z, p.x, p.z);
+            if dist > 32.0_f64 {
                 continue;
             }
             seen_mob_guids.insert(m.guid);
@@ -1741,12 +1752,14 @@ impl CombatV2ObsTracker {
             let m_rot_f64 = -f64::from(m.rot_rad.to_degrees()).to_radians();
             let (fcos_f64, fsin_f64) = (m_rot_f64.cos(), m_rot_f64.sin());
             let (fcos, fsin) = (fcos_f64 as f32, fsin_f64 as f32);
-            let fdot = if dist > 1e-4 {
-                (((p.x - m.x) * fcos + (p.z - m.z) * fsin) / dist).clamp(-1.0, 1.0)
+            let fdot = if dist > 1e-4_f64 {
+                (((px_f64 - f64::from(m.x)) * fcos_f64 + (pz_f64 - f64::from(m.z)) * fsin_f64)
+                    / dist)
+                    .clamp(-1.0, 1.0) as f32
             } else {
                 1.0
             };
-            let in_melee = dist <= (eq_range + m.phys_radius + 0.1);
+            let in_melee = dist <= (f64::from(eq_range) + f64::from(m.phys_radius) + 0.1_f64);
             let state_elapsed = self
                 .mob_anim_state
                 .get(&m.guid)
@@ -1767,7 +1780,7 @@ impl CombatV2ObsTracker {
                 || matches!(sp_id, 8 | 20 | 27 | 29 | 31 | 41)
                 || m.prefab == "mermguard";
 
-            if !is_sleeping && dist <= 15.0 && is_panflute_susceptible(sp_id, &m.tags) {
+            if !is_sleeping && dist <= 15.0_f64 && is_panflute_susceptible(sp_id, &m.tags) {
                 any_panflute_target = true;
             }
 
@@ -1821,9 +1834,9 @@ impl CombatV2ObsTracker {
 
             out_obs[b] = 1.0;
             out_obs[b + 1] = sp_id as f32;
-            out_obs[b + 2] = (m.x - p.x) / 25.0;
-            out_obs[b + 3] = (m.z - p.z) / 25.0;
-            out_obs[b + 4] = dist / 25.0;
+            out_obs[b + 2] = ((mx_f64 - px_f64) / 25.0_f64) as f32;
+            out_obs[b + 3] = ((mz_f64 - pz_f64) / 25.0_f64) as f32;
+            out_obs[b + 4] = (dist / 25.0_f64) as f32;
             out_obs[b + 5] = (m.vx / 18.0).clamp(-1.0, 1.0);
             out_obs[b + 6] = (m.vz / 18.0).clamp(-1.0, 1.0);
             out_obs[b + 7] = fcos;
@@ -1890,7 +1903,7 @@ impl CombatV2ObsTracker {
         haz_recs.extend(derived_hazards);
 
         let mut seen_haz_ids: HashSet<String> = HashSet::with_capacity(haz_recs.len());
-        let mut fire_positions: Vec<(f32, f32)> = Vec::new();
+        let mut fire_positions: Vec<(f64, f64)> = Vec::new();
         let mut has_ground_lantern_any = false;
         let mut near_vis_lantern = false;
         let mut near_vis_torch = false;
@@ -1899,7 +1912,7 @@ impl CombatV2ObsTracker {
             seen_haz_ids.insert(h.id.clone());
             self.haz_first_seen.entry(h.id.clone()).or_insert(t);
             if h.kid == 6 {
-                fire_positions.push((h.x as f32, h.z as f32));
+                fire_positions.push((h.x, h.z));
             } else if h.kid == 10 {
                 has_ground_lantern_any = true;
                 if h.dist <= 3.5_f64 {
@@ -1956,7 +1969,7 @@ impl CombatV2ObsTracker {
                 && l.prefab != "torch"
                 && !is_live_animal_exclude(&l.prefab)
         }) {
-            if (l.x - p.x).hypot(l.z - p.z) <= 32.0 {
+            if dist_xz_f64(l.x, l.z, p.x, p.z) <= 32.0_f64 {
                 seen_loot_guids.insert(l.guid);
                 self.loot_first_seen.entry(l.guid).or_insert(t);
             }
@@ -1973,7 +1986,7 @@ impl CombatV2ObsTracker {
             if is_urgent || is_wanted {
                 wanted_loot_rem += 1;
             }
-            let can_pickup_now = dist <= 8.0 && p.inv.free_slots > 0;
+            let can_pickup_now = dist <= 8.0_f64 && p.inv.free_slots > 0;
             let meat_edible = is_meat_aggro_prefab(&l.prefab);
             let edible = meat_edible || is_mob_edible_prefab(&l.prefab);
             let mut contested = false;
@@ -1981,23 +1994,27 @@ impl CombatV2ObsTracker {
                 if m.is_sleeping {
                     continue;
                 }
-                let md = (m.x - l.x).hypot(m.z - l.z);
-                if (sp == 24 && !m.is_targeting_player && md <= 10.0)
-                    || (sp == 7 && edible && md <= 10.0)
-                    || (sp == 9 && edible && !m.is_targeting_player && md <= 10.0)
-                    || (sp <= 4 && meat_edible && !m.is_targeting_player && md <= 10.0)
+                let md = dist_xz_f64(m.x, m.z, l.x, l.z);
+                if (sp == 24 && !m.is_targeting_player && md <= 10.0_f64)
+                    || (sp == 7 && edible && md <= 10.0_f64)
+                    || (sp == 9 && edible && !m.is_targeting_player && md <= 10.0_f64)
+                    || (sp <= 4 && meat_edible && !m.is_targeting_player && md <= 10.0_f64)
                     || ((10..=12).contains(&sp)
                         && meat_edible
                         && !m.is_targeting_player
-                        && md <= 30.0)
+                        && md <= 30.0_f64)
                 {
                     contested = true;
                     break;
                 }
             }
-            let in_fire = fire_positions
-                .iter()
-                .any(|&(fx, fz)| (fx - l.x).hypot(fz - l.z) <= 3.5);
+            let lx_f64 = f64::from(l.x);
+            let lz_f64 = f64::from(l.z);
+            let in_fire = fire_positions.iter().any(|&(fx, fz)| {
+                let dfx = fx - lx_f64;
+                let dfz = fz - lz_f64;
+                (dfx * dfx + dfz * dfz).sqrt() <= 3.5_f64
+            });
             let age_s = self
                 .loot_first_seen
                 .get(&l.guid)
@@ -2007,9 +2024,9 @@ impl CombatV2ObsTracker {
             let b = 805 + slot * 12;
             out_obs[b] = 1.0;
             out_obs[b + 1] = kind as f32;
-            out_obs[b + 2] = (l.x - p.x) / 25.0;
-            out_obs[b + 3] = (l.z - p.z) / 25.0;
-            out_obs[b + 4] = dist / 25.0;
+            out_obs[b + 2] = ((lx_f64 - px_f64) / 25.0_f64) as f32;
+            out_obs[b + 3] = ((lz_f64 - pz_f64) / 25.0_f64) as f32;
+            out_obs[b + 4] = (dist / 25.0_f64) as f32;
             out_obs[b + 5] = f32::from(is_urgent);
             out_obs[b + 6] = f32::from(is_wanted);
             out_obs[b + 7] = f32::from(can_pickup_now);
@@ -2327,11 +2344,11 @@ impl AgV2ObsTracker {
         // 2. Ancient Guardian (`36..59`, 23 floats) — STRICTLY visible only, ZERO boss HP!
         let can_attack = !p_busy;
         if let Some(ag) = visible_ag {
-            let dx = ag.x - p.x;
-            let dz = ag.z - p.z;
-            let gd = dx.hypot(dz);
-            if gd <= 48.0 {
-                let ag_rot = -ag.rot_rad;
+            let dx_f64 = f64::from(ag.x) - f64::from(p.x);
+            let dz_f64 = f64::from(ag.z) - f64::from(p.z);
+            let gd = (dx_f64 * dx_f64 + dz_f64 * dz_f64).sqrt();
+            if gd <= 48.0_f64 {
+                let ag_rot = -f64::from(ag.rot_rad.to_degrees()).to_radians();
                 let is_p2 = ag.tags.iter().any(|t| t == "phase2" || t == "p2");
                 let oh = if ag.is_dead {
                     10
@@ -2339,11 +2356,11 @@ impl AgV2ObsTracker {
                     ag_anim_onehot_index(&ag.anim)
                 };
                 out_obs[36] = 1.0;
-                out_obs[37] = dx / 25.0;
-                out_obs[38] = dz / 25.0;
-                out_obs[39] = gd / 25.0;
-                out_obs[40] = ag_rot.cos();
-                out_obs[41] = ag_rot.sin();
+                out_obs[37] = (dx_f64 / 25.0_f64) as f32;
+                out_obs[38] = (dz_f64 / 25.0_f64) as f32;
+                out_obs[39] = (gd / 25.0_f64) as f32;
+                out_obs[40] = ag_rot.cos() as f32;
+                out_obs[41] = ag_rot.sin() as f32;
                 out_obs[42] = ag_vx / 18.0;
                 out_obs[43] = ag_vz / 18.0;
                 out_obs[44] = f32::from(is_p2);
@@ -2360,14 +2377,14 @@ impl AgV2ObsTracker {
         }
 
         // 3. Pillars K=6 × 6 (`59..95`) — visible non-breaking only, sorted (falling first, dist)
-        let mut pillar_recs: Vec<(&ClientEntitySnap, bool, bool, f32)> = view
+        let mut pillar_recs: Vec<(&ClientEntitySnap, bool, bool, f64)> = view
             .pillars
             .iter()
             .filter(|pl| pl.can_see && !pl.anim.starts_with("break"))
             .map(|pl| {
                 let perm = pl.prefab == "pillar_ruins";
                 let falling = pl.y > 0.3 || pl.anim.starts_with("fall");
-                let d = (pl.x - p.x).hypot(pl.z - p.z);
+                let d = dist_xz_f64(pl.x, pl.z, p.x, p.z);
                 (pl, perm, falling, d)
             })
             .collect();
@@ -2385,12 +2402,12 @@ impl AgV2ObsTracker {
         }
 
         // 4. Shadows K=4 × 9 (`95..131`) & 8. Spiders K=3 × 6 (`172..190`) — visible within 30u
-        let mut sh_recs: Vec<(&ClientEntitySnap, f32)> = Vec::new();
-        let mut spdr_recs: Vec<(&ClientEntitySnap, f32)> = Vec::new();
+        let mut sh_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
+        let mut spdr_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
         let mut active_shadow_atks: HashSet<Guid> = HashSet::new();
         for s in view.shadows.iter().filter(|s| s.can_see && !s.is_dead) {
-            let d = (s.x - p.x).hypot(s.z - p.z);
-            if d > 30.0 {
+            let d = dist_xz_f64(s.x, s.z, p.x, p.z);
+            if d > 30.0_f64 {
                 continue;
             }
             if s.prefab == "spider_dropper" {
@@ -2415,8 +2432,8 @@ impl AgV2ObsTracker {
             .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper")
         {
             if !spdr_recs.iter().any(|(s, _)| s.guid == m.guid) {
-                let d = (m.x - p.x).hypot(m.z - p.z);
-                if d <= 30.0 {
+                let d = dist_xz_f64(m.x, m.z, p.x, p.z);
+                if d <= 30.0_f64 {
                     spdr_recs.push((m, d));
                 }
             }
@@ -2456,14 +2473,17 @@ impl AgV2ObsTracker {
             out_obs[base + 5] = f32::from(sh.is_attacking);
             out_obs[base + 6] = (atk_el / 2.0).min(2.0);
             out_obs[base + 7] = f32::from(entity_can_attack_canonical(sh));
-            out_obs[base + 8] = sd / 25.0;
+            out_obs[base + 8] = (sd / 25.0_f64) as f32;
         }
         let has_vis_spider = spdr_recs.iter().any(|(s, _)| entity_can_attack_canonical(s));
         for (slot, &(sp, sd)) in spdr_recs.iter().take(3).enumerate() {
             let base = 172 + slot * 6;
-            let s_rot = -sp.rot_rad;
-            let fdot = if sd > 1e-4 {
-                (((p.x - sp.x) * s_rot.cos() + (p.z - sp.z) * s_rot.sin()) / sd).clamp(-1.0, 1.0)
+            let s_rot = -f64::from(sp.rot_rad.to_degrees()).to_radians();
+            let fdot = if sd > 1e-4_f64 {
+                (((f64::from(p.x) - f64::from(sp.x)) * s_rot.cos()
+                    + (f64::from(p.z) - f64::from(sp.z)) * s_rot.sin())
+                    / sd)
+                    .clamp(-1.0, 1.0) as f32
             } else {
                 0.0
             };
@@ -2476,11 +2496,11 @@ impl AgV2ObsTracker {
         }
 
         // 5. Tentacles K=4 × 4 (`131..147`) — visible active only
-        let mut te_recs: Vec<(&ClientEntitySnap, f32)> = view
+        let mut te_recs: Vec<(&ClientEntitySnap, f64)> = view
             .tentacles
             .iter()
             .filter(|tn| tn.can_see && tn.anim != "breach_pst" && tn.anim != "atk_pst")
-            .map(|tn| (tn, (tn.x - p.x).hypot(tn.z - p.z)))
+            .map(|tn| (tn, dist_xz_f64(tn.x, tn.z, p.x, p.z)))
             .collect();
         te_recs.sort_by(|(_, da), (_, db)| da.total_cmp(db));
         for (slot, &(tn, _)) in te_recs.iter().take(4).enumerate() {
@@ -2568,14 +2588,12 @@ impl AgV2ObsTracker {
         {
             let chest_clear = te_recs
                 .iter()
-                .all(|(tn, _)| (tn.x - chest.x).hypot(tn.z - chest.z) > 4.0);
+                .all(|(tn, _)| dist_xz_f64(tn.x, tn.z, chest.x, chest.z) > 4.0_f64);
             out_obs[190] = 1.0;
             out_obs[191] = (chest.x - p.x) / 25.0;
             out_obs[192] = (chest.z - p.z) / 25.0;
             out_obs[193] = f32::from(chest_clear);
-            let cdx = f64::from(chest.x) - px_f64;
-            let cdz = f64::from(chest.z) - pz_f64;
-            if chest_clear && (cdx * cdx + cdz * cdz).sqrt() <= 2.8_f64 {
+            if chest_clear && dist_xz_f64(chest.x, chest.z, p.x, p.z) <= 2.8_f64 {
                 can_open_chest = true;
             }
         }
@@ -2584,7 +2602,7 @@ impl AgV2ObsTracker {
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "dropperweb")
-            .map(|h| (h.x - p.x).hypot(h.z - p.z) / 25.0)
+            .map(|h| (dist_xz_f64(h.x, h.z, p.x, p.z) / 25.0_f64) as f32)
             .fold(2.0f32, f32::min);
         out_obs[195] = nearest_dweb;
 

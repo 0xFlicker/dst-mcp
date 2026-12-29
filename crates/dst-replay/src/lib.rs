@@ -2573,12 +2573,14 @@ mod tests {
         assert!(total_drift_bytes > 0);
 
         // 2. F-089: Default path (`record_matched_drifts: false`) on 240 ticks * 20 NaN entities
-        //    with 8 KiB prefabs MUST keep total detail bytes strictly bounded while counting all
-        //    4,800 invalid entities and preserving NaN max & first divergence!
-        let mut r_ref2 = mk_reader(ref_frames);
+        //    with 8 KiB prefabs MUST keep total retained diagnostic bytes (detail + entity labels)
+        //    STRICTLY <= the exact 8 KiB budget while counting all 4,800 invalid entities and
+        //    leaving exhausted ticks with zero-capacity empty detail strings!
+        let mut r_ref2 = mk_reader(ref_frames.clone());
         let mut r_nan = mk_reader(cand_nan_frames);
+        const DIAG_CAP: usize = 8 * 1024;
         let diag_budget = crate::diff::DiffReportBudget {
-            detail_remaining_bytes: 8 * 1024,
+            detail_remaining_bytes: DIAG_CAP,
             ..crate::diff::DiffReportBudget::default()
         };
         let rep_nan = crate::diff::diff_replays_with_budget(
@@ -2599,11 +2601,190 @@ mod tests {
         // Prefab names in first tick's detail were truncated (NOT full 8 KiB!).
         assert!(rep_nan.per_tick[0].detail.len() <= 2048);
         assert!(rep_nan.reason.contains("non-finite pos on 20 entity(s)"));
-        let total_detail_bytes: usize = rep_nan.per_tick.iter().map(|td| td.detail.len()).sum();
-        // 8 KiB budget + small static fallback markers across remaining ticks << 20 KiB (vs 38+ MiB uncapped!).
+        let total_diag_bytes: usize = rep_nan
+            .per_tick
+            .iter()
+            .map(|td| {
+                td.detail.len()
+                    + td.missing_entities.iter().map(String::len).sum::<usize>()
+                    + td.extra_entities.iter().map(String::len).sum::<usize>()
+            })
+            .sum();
         assert!(
-            total_detail_bytes < 24 * 1024,
-            "total detail bytes {total_detail_bytes} unexpectedly large"
+            total_diag_bytes <= DIAG_CAP,
+            "total retained diagnostic bytes {total_diag_bytes} exceeded exact budget {DIAG_CAP}"
         );
+        assert!(total_diag_bytes > 0);
+        // Exhausted tail ticks MUST have zero-allocation empty `detail` AND `diagnostics_truncated == true`.
+        let exhausted_ticks: Vec<&TickDivergence> = rep_nan
+            .per_tick
+            .iter()
+            .filter(|td| td.detail.is_empty())
+            .collect();
+        assert!(!exhausted_ticks.is_empty());
+        assert!(exhausted_ticks
+            .iter()
+            .all(|td| td.detail.capacity() == 0 && td.diagnostics_truncated));
+
+        // 3. Matching ticks allocate 0 bytes for `detail` (`capacity() == 0`).
+        let mut r_same_a = mk_reader(ref_frames.clone());
+        let mut r_same_b = mk_reader(ref_frames);
+        let rep_same = diff_replays(&mut r_same_a, &mut r_same_b, DiffOpts::default()).unwrap();
+        assert!(rep_same.first_divergence_tick.is_none());
+        assert!(!rep_same.diagnostics_truncated);
+        assert!(rep_same
+            .per_tick
+            .iter()
+            .all(|td| td.detail.is_empty() && td.detail.capacity() == 0 && !td.diagnostics_truncated));
+    }
+
+    #[test]
+    fn f089_f091_f093_f094_r8_diff_budget_truncation_and_u64_counts() {
+        // 1. F-089 edge cases: remaining detail budget < 3 bytes (`1` and `2`) MUST NOT append
+        //    `"..."` past the cap; index-length-mismatch appended TickDivergence is ALSO budgeted!
+        let f_ok = make_frame(0, 0.0);
+        let mut f_bad = f_ok.clone();
+        f_bad.player.as_mut().unwrap().hp = 10.0;
+
+        for tiny_cap in [0usize, 1, 2, 3] {
+            let mut b = crate::diff::DiffReportBudget {
+                detail_remaining_bytes: tiny_cap,
+                ..crate::diff::DiffReportBudget::default()
+            };
+            let td = crate::diff::compare_frames_with_budget(
+                &f_ok,
+                &f_bad,
+                &DiffOpts::default(),
+                &mut b,
+            );
+            assert!(td.diverged);
+            assert!(td.diagnostics_truncated);
+            assert!(b.diagnostics_truncated);
+            assert!(
+                td.detail.len() <= tiny_cap,
+                "tiny_cap={tiny_cap} overflowed with detail={:?} (len={})",
+                td.detail,
+                td.detail.len()
+            );
+            if tiny_cap == 0 {
+                assert_eq!(td.detail.capacity(), 0);
+            }
+        }
+
+        // Index-length-mismatch appended TickDivergence respects exact budget too!
+        let mut r_long = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![make_frame(0, 0.0), make_frame(1, 0.033)],
+        )
+        .unwrap();
+        let mut r_short = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![make_frame(0, 0.0)],
+        )
+        .unwrap();
+        let rep_len = crate::diff::diff_replays_with_budget(
+            &mut r_long,
+            &mut r_short,
+            DiffOpts::default(),
+            crate::diff::DiffReportBudget {
+                detail_remaining_bytes: 2,
+                ..crate::diff::DiffReportBudget::default()
+            },
+        )
+        .unwrap();
+        assert!(rep_len.diagnostics_truncated);
+        assert_eq!(rep_len.per_tick.len(), 2);
+        let appended = &rep_len.per_tick[1];
+        assert!(appended.diverged);
+        assert!(appended.diagnostics_truncated);
+        assert!(appended.detail.len() <= 2);
+
+        // 2. F-091 & F-093: Public `compare_frames` exposes exact `unmatched_entity_count` and
+        //    both `diagnostics_truncated` (17 unmatched entities > 16 cap) and
+        //    `matched_drifts_truncated` (17 drifted 1 MiB prefabs > 16 MiB default cap)!
+        let mut f_ref_17 = make_frame(10, 0.33);
+        f_ref_17.entities = (0..17u32)
+            .map(|i| EntitySnap {
+                guid: Guid(500 + i),
+                prefab: if i < 16 { "log" } else { "spider" }.to_string(),
+                pos: Vec3::new(i as f32, 0.0, 0.0),
+                ..EntitySnap::default()
+            })
+            .collect();
+        let mut f_cand_empty = make_frame(10, 0.33);
+        f_cand_empty.entities.clear();
+
+        let td_unmatched = compare_frames(&f_ref_17, &f_cand_empty, &DiffOpts::default());
+        assert_eq!(td_unmatched.unmatched_entity_count, 17);
+        assert_eq!(td_unmatched.missing_entities.len(), 16);
+        assert!(td_unmatched.diagnostics_truncated);
+        assert!(!td_unmatched.matched_drifts_truncated);
+
+        // Same 17 unmatched entities through `diff_replays` MUST propagate `diagnostics_truncated`
+        // AND exact `unmatched_entity_count == 17` to both `per_tick[0]` and `report` (`F-091`).
+        let mut r_17 = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![f_ref_17.clone()],
+        )
+        .unwrap();
+        let mut r_empty = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![f_cand_empty],
+        )
+        .unwrap();
+        let rep_17 = diff_replays(&mut r_17, &mut r_empty, DiffOpts::default()).unwrap();
+        assert_eq!(rep_17.unmatched_entity_count, 17);
+        assert!(rep_17.diagnostics_truncated);
+        assert_eq!(rep_17.per_tick[0].unmatched_entity_count, 17);
+        assert!(rep_17.per_tick[0].diagnostics_truncated);
+
+        // Public `compare_frames` hitting `MAX_RECORDED_DRIFT_BYTES` (16 MiB) sets
+        // `matched_drifts_truncated == true`!
+        let one_mib_prefab = "M".repeat(1024 * 1024);
+        let mut f_big_ref = make_frame(11, 0.36);
+        f_big_ref.entities = (0..17u32)
+            .map(|i| EntitySnap {
+                guid: Guid(800 + i),
+                prefab: one_mib_prefab.clone(),
+                pos: Vec3::new(i as f32, 0.0, 0.0),
+                ..EntitySnap::default()
+            })
+            .collect();
+        let mut f_big_cand = f_big_ref.clone();
+        for e in &mut f_big_cand.entities {
+            e.pos.x += 2.0;
+        }
+        let td_drifts = compare_frames(
+            &f_big_ref,
+            &f_big_cand,
+            &DiffOpts {
+                record_matched_drifts: true,
+                mob_pos_epsilon: 0.25,
+                ..DiffOpts::default()
+            },
+        );
+        assert!(td_drifts.matched_drifts_truncated);
+        assert!(td_drifts.matched_entity_drifts.len() < 17);
+        assert!(!td_drifts.matched_entity_drifts.is_empty());
+
+        // 3. F-094: Focused accumulation test crossing `u32::MAX` (`65_536 * 65_536 = 4_294_967_296`).
+        let mut big_report = DivergenceReport::default();
+        let heavy_tick = TickDivergence {
+            invalid_entity_count: 65_536,
+            unmatched_entity_count: 65_536,
+            anim_match: true,
+            hp_match: true,
+            ..TickDivergence::default()
+        };
+        for _ in 0..65_536u32 {
+            crate::diff::accumulate_tick_into_report(&mut big_report, &heavy_tick);
+        }
+        assert_eq!(big_report.invalid_entity_count, 4_294_967_296u64);
+        assert_eq!(big_report.unmatched_entity_count, 4_294_967_296u64);
+        assert_eq!(big_report.ticks_compared, 65_536);
     }
 }

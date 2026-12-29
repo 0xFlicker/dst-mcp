@@ -52,6 +52,8 @@ struct FastBody {
     local_mask: Option<u32>,
 
     pos: Vec3,
+    /// Pre-integration Y base coordinate snapshotted at the start of each substep (`F-080`, `F-096`).
+    prev_y: f32,
     yaw_rad: f32,
     vel: Vec3,
     pre_vel: Vec3,
@@ -90,6 +92,7 @@ impl FastBody {
             mask: 0,
             local_mask: None,
             pos: Vec3::ZERO,
+            prev_y: 0.0,
             yaw_rad: 0.0,
             vel: Vec3::ZERO,
             pre_vel: Vec3::ZERO,
@@ -146,21 +149,27 @@ impl FastBody {
         }
     }
 
+    /// Ground-aligned vertical core segment `[y_lo, y_hi]` at an arbitrary base Y coordinate.
+    #[inline]
+    fn vertical_core_interval_at(&self, base_y: f32) -> (f32, f32) {
+        match self.shape {
+            CollisionShape::Capsule { radius, height } => {
+                (base_y + radius, base_y + radius + height)
+            }
+            CollisionShape::Sphere { radius } => (base_y + radius, base_y + radius),
+            CollisionShape::Cylinder { height, .. } => (base_y, base_y + height),
+            CollisionShape::TriangleMesh { .. } => (base_y, base_y + self.height),
+            CollisionShape::None => (base_y, base_y),
+        }
+    }
+
     /// Ground-aligned vertical core segment `[y_lo, y_hi]` matching Bullet's upright primitives:
     /// - Capsule(r, h): hemisphere centers at `[y + r, y + r + h]`
     /// - Sphere(r): center at `[y + r, y + r]`
     /// - Cylinder(r, h): body height `[y, y + h]` (cylinder vs capsule uses flat top/bottom caps)
     #[inline]
     fn vertical_core_interval(&self) -> (f32, f32) {
-        match self.shape {
-            CollisionShape::Capsule { radius, height } => {
-                (self.pos.y + radius, self.pos.y + radius + height)
-            }
-            CollisionShape::Sphere { radius } => (self.pos.y + radius, self.pos.y + radius),
-            CollisionShape::Cylinder { height, .. } => (self.pos.y, self.pos.y + height),
-            CollisionShape::TriangleMesh { .. } => (self.pos.y, self.pos.y + self.height),
-            CollisionShape::None => (self.pos.y, self.pos.y),
-        }
+        self.vertical_core_interval_at(self.pos.y)
     }
 }
 
@@ -182,6 +191,8 @@ struct PrimitiveContact {
     pos_a: Vec3,
     /// Exact 3D surface contact point on body B.
     pos_b: Vec3,
+    /// True when this contact resolved a Capsule/Sphere vs Capsule/Sphere vertical polar stack.
+    is_polar_stack: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +269,10 @@ pub struct FastDstPhysics {
     tile_walls: FxHashMap<u32, TileWallLayer>,
     contacts_prev: FxHashMap<u64, i32>,
     contacts_curr: FxHashMap<u64, i32>,
+    /// Active rounded vertical polar-stack orientations (`+1.0` if smaller handle index is on top,
+    /// `-1.0` if larger handle index is on top) persisted across substeps for multi-body tiny stacks.
+    polar_stacks_prev: FxHashMap<u64, f32>,
+    polar_stacks_curr: FxHashMap<u64, f32>,
     // Reusable scratch buffers to keep step() allocation-free on steady state
     active_list: Vec<usize>,
     broad_grid: FxHashMap<(i32, i32), SmallVec<[usize; 8]>>,
@@ -287,6 +302,8 @@ impl FastDstPhysics {
             tile_walls: FxHashMap::default(),
             contacts_prev: FxHashMap::default(),
             contacts_curr: FxHashMap::default(),
+            polar_stacks_prev: FxHashMap::default(),
+            polar_stacks_curr: FxHashMap::default(),
             active_list: Vec::with_capacity(128),
             broad_grid: FxHashMap::default(),
             body_cells: Vec::with_capacity(128),
@@ -342,6 +359,21 @@ impl FastDstPhysics {
             (a << 32) | b
         } else {
             (b << 32) | a
+        }
+    }
+
+    #[inline]
+    fn handle_pair_key(i: usize, j: usize) -> u64 {
+        let (lo, hi) = if i <= j { (i as u64, j as u64) } else { (j as u64, i as u64) };
+        (lo << 32) | hi
+    }
+
+    #[inline]
+    fn clear_polar_stack_history(&mut self, h: BodyHandle) {
+        if !self.polar_stacks_prev.is_empty() {
+            let id = h.0 as u64;
+            self.polar_stacks_prev
+                .retain(|&k, _| (k >> 32) != id && (k & 0xFFFF_FFFF) != id);
         }
     }
 
@@ -481,7 +513,50 @@ impl FastDstPhysics {
                         pen_y,
                         pos_a: pos_cap,
                         pos_b: pos_cyl,
+                        is_polar_stack: false,
                     });
+                }
+            } else {
+                // Tiny sphere/capsule stacked on cylinder cap whose center penetrated inside
+                // `[c_lo, c_hi]` during a single gravity substep: recover vertically if it was
+                // separated/tangent on the cap BEFORE this substep's motion (`F-080`).
+                let (pc_lo, pc_hi) = cyl.vertical_core_interval_at(cyl.prev_y);
+                let (ps_lo, ps_hi) = cap.vertical_core_interval_at(cap.prev_y);
+                let cap_tol = CONTACT_TOL.min(0.5 * cap.radius);
+                let prev_ny = if ps_lo >= pc_hi + cap.radius - cap_tol {
+                    Some(1.0)
+                } else if ps_hi <= pc_lo - cap.radius + cap_tol {
+                    Some(-1.0)
+                } else {
+                    None
+                };
+                if let Some(ny) = prev_ny {
+                    let pen_y = if ny > 0.0 {
+                        (c_hi + cap.radius - s_lo).max(0.0)
+                    } else {
+                        (s_hi + cap.radius - c_lo).max(0.0)
+                    };
+                    if let Some((eff_w_cap, eff_w_cyl)) =
+                        Self::resolve_vertical_floor_weights(cap, cyl, w_cap, w_cyl, ny, pen_y)
+                    {
+                        let (cap_y, cyl_y) = if ny > 0.0 {
+                            (s_lo - cap.radius, c_hi)
+                        } else {
+                            (s_hi + cap.radius, c_lo)
+                        };
+                        let n = Vec3::new(0.0, ny, 0.0);
+                        return Some(PrimitiveContact {
+                            sep_normal: n,
+                            contact_normal: n,
+                            weight_a: eff_w_cap,
+                            weight_b: eff_w_cyl,
+                            min_d_xz: 0.0,
+                            pen_y,
+                            pos_a: Vec3::new(cap.pos.x, cap_y, cap.pos.z),
+                            pos_b: Vec3::new(cap.pos.x, cyl_y, cap.pos.z),
+                            is_polar_stack: false,
+                        });
+                    }
                 }
             }
             // Core segment sits vertically inside cylinder barrel OR vertical push was blocked by
@@ -506,6 +581,7 @@ impl FastDstPhysics {
                 pen_y: 0.0,
                 pos_a: pos_cap,
                 pos_b: pos_cyl,
+                is_polar_stack: false,
             });
         }
 
@@ -539,6 +615,7 @@ impl FastDstPhysics {
                     pen_y,
                     pos_a: pos_cap,
                     pos_b: pos_cyl,
+                    is_polar_stack: false,
                 });
             }
         }
@@ -559,12 +636,14 @@ impl FastDstPhysics {
             pen_y: 0.0,
             pos_a: pos_cap,
             pos_b: pos_cyl,
+            is_polar_stack: false,
         })
     }
 
     /// Exact 3D primitive contact detection accounting for vertical hemisphere tucking
     /// (`LIVE_DST_MEASUREMENTS.md` §5.4), signed vertical cap depenetration (`F-073`),
     /// ground-constraint-safe cylinder separation & floor-weight transfer (`F-078`, `F-080`, `F-081`),
+    /// pre-integration polar-stack classification (`F-080`, `F-096`),
     /// tolerance-aware vertical tangency (`F-027`), and true 3D surface contact points (`F-064`).
     #[inline]
     fn detect_primitive_contact(
@@ -572,6 +651,7 @@ impl FastDstPhysics {
         b: &FastBody,
         wa: f32,
         wb: f32,
+        prev_polar_ny: Option<f32>,
     ) -> Option<PrimitiveContact> {
         let r_sum = a.radius + b.radius;
         if r_sum <= 0.0 {
@@ -634,6 +714,7 @@ impl FastDstPhysics {
                         pen_y: pen_v,
                         pos_a: Vec3::new(sx, ya, sz),
                         pos_b: Vec3::new(sx, yb, sz),
+                        is_polar_stack: false,
                     });
                 }
             }
@@ -653,6 +734,7 @@ impl FastDstPhysics {
                 pen_y: 0.0,
                 pos_a: Vec3::new(a.pos.x - nx * a.radius, cy, a.pos.z - nz * a.radius),
                 pos_b: Vec3::new(b.pos.x + nx * b.radius, cy, b.pos.z + nz * b.radius),
+                is_polar_stack: false,
             });
         }
 
@@ -669,6 +751,7 @@ impl FastDstPhysics {
                 pen_y: c.pen_y,
                 pos_a: c.pos_b,
                 pos_b: c.pos_a,
+                is_polar_stack: false,
             });
         }
 
@@ -699,16 +782,59 @@ impl FastDstPhysics {
         let pos_a = Vec3::new(a.pos.x, ya, a.pos.z) - n3 * a.radius;
         let pos_b = Vec3::new(b.pos.x, yb, b.pos.z) + n3 * b.radius;
 
-        let is_polar_stack = d_xz <= CONTACT_TOL
-            && dy.abs() > 0.0
-            && (dy.abs() >= r_sum - CONTACT_TOL || dy.abs() * dy.abs() >= 0.5 * r_sum * r_sum);
-        if is_polar_stack {
-            let ny = if dy >= 0.0 { 1.0 } else { -1.0 };
-            let pen_y = (r_sum - dy.abs()).max(0.0);
+        // Pre-integration polar-stack classification (`F-080`, `F-096`):
+        // Classify a vertically aligned (`d_xz <= CONTACT_TOL`) rounded pair as a polar stack iff:
+        // 1. Currently vertically tangent (`|dy| >= r_sum - polar_tol`), OR
+        // 2. Vertically separated/tangent BEFORE this substep's motion (`|prev_dy| >= r_sum - polar_tol`), OR
+        // 3. Continuing an active vertical polar stack from the prior substep (`prev_polar_ny`).
+        // Works for arbitrarily tiny spheres/capsules (even when a single `g = -40` substep exceeds
+        // `r_sum`) AND preserves horizontal separation for initially grounded coincident unequal-radius
+        // bodies (`F-096`, where `r_sum - |dy| >= 2 * min(r_a, r_b) > polar_tol`) and deep overlaps (`F-064`).
+        let polar_tol = CONTACT_TOL.min(0.5 * a.radius.min(b.radius));
+        let polar_ny: Option<f32> = if d_xz <= polar_tol {
+            let (pa_lo, pa_hi) = a.vertical_core_interval_at(a.prev_y);
+            let (pb_lo, pb_hi) = b.vertical_core_interval_at(b.prev_y);
+            let prev_dy = if pa_lo > pb_hi {
+                pa_lo - pb_hi
+            } else if pb_lo > pa_hi {
+                pa_hi - pb_lo
+            } else {
+                0.0
+            };
+            if prev_dy.abs() >= r_sum - polar_tol {
+                Some(if prev_dy >= 0.0 { 1.0 } else { -1.0 })
+            } else if prev_polar_ny.is_some() {
+                prev_polar_ny
+            } else if dy.abs() >= r_sum - polar_tol {
+                Some(if dy >= 0.0 { 1.0 } else { -1.0 })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ny) = polar_ny {
+            let pen_y = if ny > 0.0 {
+                (b_hi + r_sum - a_lo).max(0.0)
+            } else {
+                (a_hi + r_sum - b_lo).max(0.0)
+            };
             if let Some((eff_wa, eff_wb)) =
                 Self::resolve_vertical_floor_weights(a, b, wa, wb, ny, pen_y)
             {
                 let n = Vec3::new(0.0, ny, 0.0);
+                let (pole_a, pole_b) = if ny > 0.0 {
+                    (
+                        Vec3::new(a.pos.x, a_lo - a.radius, a.pos.z),
+                        Vec3::new(b.pos.x, b_hi + b.radius, b.pos.z),
+                    )
+                } else {
+                    (
+                        Vec3::new(a.pos.x, a_hi + a.radius, a.pos.z),
+                        Vec3::new(b.pos.x, b_lo - b.radius, b.pos.z),
+                    )
+                };
                 return Some(PrimitiveContact {
                     sep_normal: n,
                     contact_normal: n,
@@ -716,8 +842,9 @@ impl FastDstPhysics {
                     weight_b: eff_wb,
                     min_d_xz: 0.0,
                     pen_y,
-                    pos_a,
-                    pos_b,
+                    pos_a: pole_a,
+                    pos_b: pole_b,
+                    is_polar_stack: true,
                 });
             }
         }
@@ -736,6 +863,7 @@ impl FastDstPhysics {
             pen_y: 0.0,
             pos_a,
             pos_b,
+            is_polar_stack: false,
         })
     }
 
@@ -866,10 +994,23 @@ impl FastDstPhysics {
         let wa = ima / sum_im;
         let wb = imb / sum_im;
 
-        let Some(c) = Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j], wa, wb)
+        let pair_k = Self::handle_pair_key(i, j);
+        let prev_polar_ny = self
+            .polar_stacks_curr
+            .get(&pair_k)
+            .or_else(|| self.polar_stacks_prev.get(&pair_k))
+            .copied()
+            .map(|ny| if i <= j { ny } else { -ny });
+
+        let Some(c) =
+            Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j], wa, wb, prev_polar_ny)
         else {
             return;
         };
+        if c.is_polar_stack {
+            let canon_ny = if i <= j { c.sep_normal.y } else { -c.sep_normal.y };
+            self.polar_stacks_curr.insert(pair_k, canon_ny);
+        }
 
         let eff_wa = c.weight_a;
         let eff_wb = c.weight_b;
@@ -971,8 +1112,20 @@ impl FastDstPhysics {
 
         if self.bodies[i].has_callback || self.bodies[j].has_callback {
             // Recompute exact surface witnesses & 3D normal from post-separation positions (`F-064`)
+            let cb_polar_ny = if c.is_polar_stack {
+                Some(c.sep_normal.y)
+            } else {
+                prev_polar_ny
+            };
             let cb_c = if moved_i || moved_j {
-                Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j], wa, wb).unwrap_or(c)
+                Self::detect_primitive_contact(
+                    &self.bodies[i],
+                    &self.bodies[j],
+                    wa,
+                    wb,
+                    cb_polar_ny,
+                )
+                .unwrap_or(c)
             } else {
                 c
             };
@@ -1010,14 +1163,16 @@ impl FastDstPhysics {
 
     fn step_one_substep(&mut self, sub_dt: f32, out_contacts: &mut Vec<ContactEvent>) {
         self.contacts_curr.clear();
+        self.polar_stacks_curr.clear();
         self.active_list.clear();
 
-        // 1. Gather active bodies & advance motors / gravity / Bullet damping
+        // 1. Gather active bodies, snapshot pre-integration `prev_y`, & advance motors / gravity / damping
         for idx in 1..self.bodies.len() {
             let b = &mut self.bodies[idx];
             if !b.alive || !b.active {
                 continue;
             }
+            b.prev_y = b.pos.y;
             if b.has_shape() && b.collides {
                 self.active_list.push(idx);
             }
@@ -1203,6 +1358,7 @@ impl FastDstPhysics {
         });
         out_contacts.extend(sub_events);
         std::mem::swap(&mut self.contacts_prev, &mut self.contacts_curr);
+        std::mem::swap(&mut self.polar_stacks_prev, &mut self.polar_stacks_curr);
     }
 
     fn resolve_body_vs_trimesh(
@@ -1429,6 +1585,7 @@ impl PhysicsBackend for FastDstPhysics {
 
     fn remove_body(&mut self, handle: BodyHandle) {
         self.release_mesh_if_any(handle);
+        self.clear_polar_stack_history(handle);
         for b in &mut self.bodies {
             if !b.alive {
                 continue;
@@ -1450,6 +1607,7 @@ impl PhysicsBackend for FastDstPhysics {
 
     fn set_capsule(&mut self, h: BodyHandle, radius: f32, height: f32) {
         self.release_mesh_if_any(h);
+        self.clear_polar_stack_history(h);
         if let Some(b) = self.body_mut(h) {
             let r = radius.max(0.001);
             let ht = height.max(0.0);
@@ -1464,6 +1622,7 @@ impl PhysicsBackend for FastDstPhysics {
 
     fn set_cylinder(&mut self, h: BodyHandle, radius: f32, height: f32) {
         self.release_mesh_if_any(h);
+        self.clear_polar_stack_history(h);
         if let Some(b) = self.body_mut(h) {
             let r = radius.max(0.001);
             let ht = height.max(0.001);
@@ -1478,6 +1637,7 @@ impl PhysicsBackend for FastDstPhysics {
 
     fn set_sphere(&mut self, h: BodyHandle, radius: f32) {
         self.release_mesh_if_any(h);
+        self.clear_polar_stack_history(h);
         if let Some(b) = self.body_mut(h) {
             let r = radius.max(0.001);
             b.shape = CollisionShape::Sphere { radius: r };
@@ -1491,6 +1651,7 @@ impl PhysicsBackend for FastDstPhysics {
             return;
         }
         self.release_mesh_if_any(h);
+        self.clear_polar_stack_history(h);
         let tris = flat_xyz.as_chunks::<9>().0;
         if tris.is_empty() {
             if let Some(b) = self.body_mut(h) {
@@ -1698,8 +1859,10 @@ impl PhysicsBackend for FastDstPhysics {
     }
 
     fn teleport(&mut self, h: BodyHandle, pos: Vec3) {
+        self.clear_polar_stack_history(h);
         if let Some(b) = self.body_mut(h) {
             b.pos = pos;
+            b.prev_y = pos.y;
         }
     }
 
