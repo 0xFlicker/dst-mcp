@@ -604,7 +604,10 @@ class TestCombatModel(unittest.TestCase):
 
     def test_mps_bf16_autocast_helpers(self) -> None:
         from contextlib import nullcontext
+        from types import SimpleNamespace
         from unittest import mock
+
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
 
         mps_dev = torch.device("mps")
         cpu_dev = torch.device("cpu")
@@ -613,15 +616,74 @@ class TestCombatModel(unittest.TestCase):
         self.assertIsInstance(make_autocast(cpu_dev, True), nullcontext)
         self.assertIsInstance(make_autocast(mps_dev, False), nullcontext)
 
-        with mock.patch.object(torch.backends.mps, "is_available", return_value=True):
-            self.assertTrue(configure_torch_fast(mps_dev))
-        with mock.patch.object(torch.backends.mps, "is_available", return_value=False):
+        # Missing torch.backends.mps backend
+        with mock.patch.object(torch.backends, "mps", None):
             self.assertFalse(configure_torch_fast(mps_dev))
+            self.assertIsInstance(make_autocast(mps_dev, True), nullcontext)
 
-        ctx = make_autocast(mps_dev, True)
-        self.assertIsInstance(ctx, torch.amp.autocast)
-        self.assertEqual(ctx.device, "mps")
-        self.assertEqual(ctx.fast_dtype, torch.bfloat16)
+        # Unavailable MPS hardware
+        unavail_mps = SimpleNamespace(is_available=lambda: False, is_macos_or_newer=lambda *_: True)
+        with mock.patch.object(torch.backends, "mps", unavail_mps):
+            self.assertFalse(configure_torch_fast(mps_dev))
+            self.assertIsInstance(make_autocast(mps_dev, True), nullcontext)
+
+        # macOS < 14 (no Metal BF16)
+        old_macos_mps = SimpleNamespace(is_available=lambda: True, is_macos_or_newer=lambda *_: False)
+        with mock.patch.object(torch.backends, "mps", old_macos_mps):
+            self.assertFalse(configure_torch_fast(mps_dev))
+            self.assertIsInstance(make_autocast(mps_dev, True), nullcontext)
+
+        ready_mps = SimpleNamespace(is_available=lambda: True, is_macos_or_newer=lambda maj, min_=0: (maj, min_) <= (14, 0))
+
+        # PyTorch without MPS AMP support
+        with (
+            mock.patch.object(torch.backends, "mps", ready_mps),
+            mock.patch.object(torch.amp, "is_autocast_available", return_value=False),
+        ):
+            self.assertFalse(configure_torch_fast(mps_dev))
+            self.assertIsInstance(make_autocast(mps_dev, True), nullcontext)
+
+        # PyTorch build that disables BF16 MPS autocast (_enabled=False)
+        disabled_ctx = SimpleNamespace(device="mps", fast_dtype=torch.bfloat16, _enabled=False)
+        with (
+            mock.patch.object(torch.backends, "mps", ready_mps),
+            mock.patch.object(torch.amp, "is_autocast_available", return_value=True),
+            mock.patch.object(torch.amp, "autocast", return_value=disabled_ctx),
+        ):
+            self.assertFalse(configure_torch_fast(mps_dev))
+            self.assertIsInstance(make_autocast(mps_dev, True), nullcontext)
+
+        # PyTorch build that raises on MPS autocast construction
+        with (
+            mock.patch.object(torch.backends, "mps", ready_mps),
+            mock.patch.object(torch.amp, "is_autocast_available", return_value=True),
+            mock.patch.object(torch.amp, "autocast", side_effect=RuntimeError("unsupported")),
+        ):
+            self.assertFalse(configure_torch_fast(mps_dev))
+            self.assertIsInstance(make_autocast(mps_dev, True), nullcontext)
+
+        # Full supported MPS BF16 path
+        enabled_ctx = SimpleNamespace(device="mps", fast_dtype=torch.bfloat16, _enabled=True)
+        with (
+            mock.patch.object(torch.backends, "mps", ready_mps),
+            mock.patch.object(torch.amp, "is_autocast_available", return_value=True),
+            mock.patch.object(torch.amp, "autocast", return_value=enabled_ctx) as mock_ac,
+        ):
+            self.assertTrue(configure_torch_fast(mps_dev))
+            self.assertIs(make_autocast(mps_dev, True), enabled_ctx)
+            mock_ac.assert_called_with("mps", dtype=torch.bfloat16)
+
+    def test_mps_bf16_autocast_live_matmul(self) -> None:
+        self.addCleanup(torch.set_float32_matmul_precision, torch.get_float32_matmul_precision())
+        mps_dev = torch.device("mps")
+        if not configure_torch_fast(mps_dev):
+            self.skipTest("MPS BF16 autocast not available")
+        a = torch.randn((4, 4), device=mps_dev, dtype=torch.float32)
+        b = torch.randn((4, 4), device=mps_dev, dtype=torch.float32)
+        with make_autocast(mps_dev, True):
+            self.assertTrue(torch.is_autocast_enabled("mps"))
+            out = a @ b
+        self.assertEqual(out.dtype, torch.bfloat16)
 
 
 class TestCombatFrameObsTracker(unittest.TestCase):

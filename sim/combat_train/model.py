@@ -73,6 +73,30 @@ from . import (
 # ---------------------------------------------------------------------------
 
 
+def _try_make_mps_bf16_autocast():
+    mps_backend = getattr(torch.backends, "mps", None)
+    is_available = getattr(mps_backend, "is_available", None)
+    if not callable(is_available) or not is_available():
+        return None
+    is_macos_or_newer = getattr(mps_backend, "is_macos_or_newer", None)
+    if not callable(is_macos_or_newer) or not is_macos_or_newer(14, 0):
+        return None
+    amp_mod = getattr(torch, "amp", None)
+    is_amp_available = getattr(amp_mod, "is_autocast_available", None)
+    autocast_cls = getattr(amp_mod, "autocast", None)
+    if not callable(is_amp_available) or not callable(autocast_cls):
+        return None
+    if not is_amp_available("mps"):
+        return None
+    try:
+        ctx = autocast_cls("mps", dtype=torch.bfloat16)
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if not getattr(ctx, "_enabled", False):
+        return None
+    return ctx
+
+
 def configure_torch_fast(device: torch.device) -> bool:
     """Enable TF32, cuDNN autotuning, and return whether CUDA/MPS BF16 is supported."""
     torch.set_float32_matmul_precision("high")
@@ -82,14 +106,19 @@ def configure_torch_fast(device: torch.device) -> bool:
         torch.backends.cudnn.benchmark = True
         return bool(torch.cuda.is_bf16_supported())
     if device.type == "mps":
-        mps_backend = getattr(torch.backends, "mps", None)
-        return bool(mps_backend is not None and mps_backend.is_available())
+        return _try_make_mps_bf16_autocast() is not None
     return False
 
 
 def make_autocast(device: torch.device, use_bf16: bool):
-    if device.type in ("cuda", "mps") and use_bf16:
-        return torch.amp.autocast(device.type, dtype=torch.bfloat16)
+    if not use_bf16:
+        return nullcontext()
+    if device.type == "cuda":
+        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    if device.type == "mps":
+        ctx = _try_make_mps_bf16_autocast()
+        if ctx is not None:
+            return ctx
     return nullcontext()
 
 
