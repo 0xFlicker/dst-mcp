@@ -66,7 +66,15 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
   z.object({ type: z.literal('recover'), target_health: z.number().int().min(1).max(150).default(100) }),
   z.object({ type: z.literal('survive'), until_day: z.number().int().min(1).max(10000).optional() }),
   z.object({ type: z.literal('travel'), waypoints: z.array(z.object({ x: coordinate, z: coordinate })).min(1).max(16) }),
-  z.object({ type: z.literal('labyrinth'), x: coordinate.optional(), z: coordinate.optional() })
+  z.object({
+    type: z.literal('labyrinth'),
+    x: coordinate.optional(),
+    z: coordinate.optional(),
+    on_guardian: z.enum(['stop', 'handoff']).optional()
+      .describe('Action on living Guardian sighting: "stop" (default paired-save stop) or "handoff" (finish succeeded with handoff_ready=true for dst_rl_policy).'),
+    guardian_handoff: z.boolean().optional()
+      .describe('Boolean alias for on_guardian="handoff".'),
+  })
     .refine(g => (g.x === undefined) === (g.z === undefined), 'Provide both coordinates or neither.')
     .describe('Scout connected brick branches for the Guardian. Provide x and z together to reach a specific revealed lane or narrow connector instead. Check light and footing on each step.'),
   z.object({ type: z.literal('find_poi'), target: z.string().trim().min(1).max(128)
@@ -99,6 +107,9 @@ async function waitForStatus(bridge, read, waitMs, { hpThreshold = 50 } = {}) {
   const initialAg = hasLivingAg(bridge.observation) || value?.guardian_sighted?.sighted === true;
   const initialHp = bridge.observation?.player?.health?.current;
   const initialBlocked = blockedMilestones(value);
+  const initialRevokedOwner = bridge.observation?.local_control?.revoked_owner_id ?? null;
+  const initialRevokedCombat = bridge.observation?.combat_rl?.revoked_activation_id ?? null;
+  const initialRevokedRl = bridge.observation?.rl_policy?.revoked_activation_id ?? null;
 
   while (Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -120,7 +131,12 @@ async function waitForStatus(bridge, read, waitMs, { hpThreshold = 50 } = {}) {
     if (bridge.lifecycle === 'ghost' || obs?.player?.health?.current === 0) {
       return { value, wakeReason: 'player_died' };
     }
-    if (obs?.local_control?.revoked_owner_id || obs?.combat_rl?.revoked_activation_id || obs?.rl_policy?.revoked_activation_id) {
+    const curRevokedOwner = obs?.local_control?.revoked_owner_id ?? null;
+    const curRevokedCombat = obs?.combat_rl?.revoked_activation_id ?? null;
+    const curRevokedRl = obs?.rl_policy?.revoked_activation_id ?? null;
+    if ((curRevokedOwner && curRevokedOwner !== initialRevokedOwner)
+      || (curRevokedCombat && curRevokedCombat !== initialRevokedCombat)
+      || (curRevokedRl && curRevokedRl !== initialRevokedRl)) {
       return { value, wakeReason: 'control_revoked' };
     }
     if ((initialSession && bridge.session !== initialSession)

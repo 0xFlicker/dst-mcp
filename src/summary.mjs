@@ -576,6 +576,8 @@ export function summarizeSnapshot(bridge, snapshot, { rawLogs = 0 } = {}) {
     ...(snapshot.active_task.failure_kind ? { failure_kind: snapshot.active_task.failure_kind } : {}),
     ...(snapshot.active_task.guardian_sighted ? { guardian_sighted: snapshot.active_task.guardian_sighted } : {}),
     ...(snapshot.active_task.labyrinth_contact ? { labyrinth_contact: snapshot.active_task.labyrinth_contact } : {}),
+    ...(snapshot.active_task.handoff_ready ? { handoff_ready: true } : {}),
+    ...(snapshot.active_task.next_goal_hint ? { next_goal_hint: snapshot.active_task.next_goal_hint } : {}),
   } : null;
 
   const activePlay = snapshot.active_play ? {

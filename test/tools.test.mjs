@@ -628,7 +628,52 @@ test('status tools wake early on AG sighting, combat/rl receipts, low HP, and sh
     const combatRes = await combatWait;
     assert.equal(combatRes.structuredContent.wake_reason, 'combat_receipt');
 
-    // 4. dst_predict_map backend="auto" passes "auto" directly even if oracle.slot.result is populated
+    // 4. Sticky revoked_owner_id / revoked_activation_id from an earlier owner must NOT spuriously wake wait_ms,
+    // while a fresh revocation change wakes immediately with control_revoked.
+    tick({
+      player: { ...baseObs.player, health: { current: 120 } },
+      local_control: { revoked_owner_id: 'stale-owner-1' },
+      combat_rl: { active: false, revoked_activation_id: 'stale-combat-1', last_receipt: { receipt_seq: 1, outcome: 'cleared' } },
+      rl_policy: { active: false, revoked_activation_id: 'stale-rl-1' },
+    });
+    const tSticky = Date.now();
+    const stickyRes = await client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 180 } });
+    assert.equal(stickyRes.structuredContent.wake_reason, undefined, 'sticky prior revocation must not wake wait_ms early');
+    assert.ok(Date.now() - tSticky >= 140, 'wait_ms must not short-circuit on sticky revocation');
+
+    const freshRevokeWait = client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 3000 } });
+    setTimeout(() => tick({
+      player: { ...baseObs.player, health: { current: 120 } },
+      local_control: { revoked_owner_id: 'fresh-owner-2' },
+      combat_rl: { active: false, revoked_activation_id: 'stale-combat-1', last_receipt: { receipt_seq: 1, outcome: 'cleared' } },
+      rl_policy: { active: false, revoked_activation_id: 'stale-rl-1' },
+    }), 60);
+    const freshRevokeRes = await freshRevokeWait;
+    assert.equal(freshRevokeRes.structuredContent.wake_reason, 'control_revoked');
+
+    // 5. labyrinth goal schema preserves on_guardian and guardian_handoff on dst_task_start & dst_plan
+    await client.callTool({ name: 'dst_stop', arguments: {} });
+    const stopCmd = tick({ local_control: {} }).command;
+    bridge.exchange({ session: 's-wake', seq: ++seq, lifecycle: 'in_game', observation: { ...baseObs, local_control: {} }, results: [{ id: stopCmd.id, status: 'succeeded', result: {} }] });
+    const planLab = await client.callTool({
+      name: 'dst_plan',
+      arguments: { goal: { type: 'labyrinth', on_guardian: 'handoff', guardian_handoff: true } },
+    });
+    assert.equal(planLab.isError, undefined);
+    const labTask = await client.callTool({
+      name: 'dst_task_start',
+      arguments: { goal: { type: 'labyrinth', on_guardian: 'handoff', guardian_handoff: true } },
+    });
+    assert.equal(labTask.isError, undefined);
+    assert.equal(labTask.structuredContent.goal.on_guardian, 'handoff');
+    assert.equal(labTask.structuredContent.goal.guardian_handoff, true);
+    const badLab = await client.callTool({
+      name: 'dst_task_start',
+      arguments: { goal: { type: 'labyrinth', on_guardian: 'invalid_mode' } },
+    });
+    assert.equal(badLab.isError, true);
+
+    // 6. dst_predict_map backend="auto" passes "auto" directly even if oracle.slot.result is populated
     let seenBackend = null;
     bridge.oracle = { slot: { result: { id: 'oracle-1' } } };
     bridge.tasks.mapPredictor.predict = async req => { seenBackend = req.backend; return { backend: 'mock', predictions: {} }; };
