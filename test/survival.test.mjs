@@ -6128,4 +6128,39 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   const movePlan = planSurvival(state, goal, createSurvivalMemory(state, goal));
   assert.equal(movePlan.command?.verb, 'move_to', 'find_poi in caves must not loop picking uncountable blue_caps at low sanity');
   assert.doesNotMatch(movePlan.reason ?? '', /Replenish the food reserve/);
+
+  // Dropped combat lantern >8u away (e.g. 15u after kiting) must still be recovered,
+  // even when hunger is <= 35 (pilot-05 attempt-2 regression).
+  const dropState = caveScoutState();
+  dropState.inventory.items = [];
+  dropState.inventory.counts = { torch: 1, meat: 4 };
+  dropState.inventory.equipped = {};
+  const torch = addItem(dropState, 'torch', { percent: 0.28, location: 'equipped', equipped: 'hands' });
+  addItem(dropState, 'meat', { count: 4, can_eat: true, hunger_value: 25, health_value: 1, sanity_value: -10 });
+  dropState.player.hunger.current = 29;
+  dropState.player.sanity = { current: 44, percent: 0.22 };
+  dropState.targets = [
+    { target_id: 'lan1', prefab: 'lantern', product: 'lantern', action: 'PICKUP', x: 0, z: -15, distance: 15, approach: { reachable: true } },
+  ];
+  dropState.lights = [{ target_id: 'lan1', prefab: 'lantern', x: 0, z: -15, radius: 12.5, min_radius: 0 }];
+  dropState.exploration_points = [{ x: -12, z: 0, passable: true }];
+  const dropMem = createSurvivalMemory(dropState, goal);
+  dropMem.placed_lights = [{ target_id: 'lan1', prefab: 'lantern', x: 0, z: -15 }];
+  const recoverPlan = planSurvival(dropState, goal, dropMem);
+  assert.deepEqual(recoverPlan.command, { verb: 'harvest', args: { target_id: 'lan1' } },
+    'Must recover dropped combat lantern at 15u even when hunger is 29');
+
+  // If kiting carried Wilson 42u away (outside target vision), walk back to reacquire the dropped lantern.
+  dropState.targets = [];
+  dropMem.placed_lights = [{ target_id: 'lan1', prefab: 'lantern', x: 0, z: -42 }];
+  const walkBackPlan = planSurvival(dropState, goal, dropMem);
+  assert.equal(walkBackPlan.command?.verb, 'move_to');
+  assert.equal(walkBackPlan.command?.args?.z, -42);
+
+  // With meat carried in Caves at hunger 29 and sanity 44 (no dropped lantern), find_poi must NOT hijack into aimless food wandering.
+  dropMem.placed_lights = [];
+  const noHijackPlan = planSurvival(dropState, goal, dropMem);
+  assert.equal(noHijackPlan.command?.verb, 'move_to');
+  assert.doesNotMatch(noHijackPlan.reason ?? '', /Hunger is low/);
+  assert.ok(torch.item_id);
 });

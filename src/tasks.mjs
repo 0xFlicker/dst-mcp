@@ -138,15 +138,21 @@ export class SurvivalTasks {
     const addLight = entry => {
       if (!entry || entry.target_id == null) return;
       const id = String(entry.target_id);
-      if (lights.some(existing => String(existing.target_id) === id)) return;
-      lights.push({ target_id: id, x: entry.x ?? player.x, z: entry.z ?? player.z });
+      const existing = lights.find(item => String(item.target_id) === id);
+      if (existing) {
+        if (entry.prefab && !existing.prefab) existing.prefab = entry.prefab;
+        if (Number.isFinite(entry.x) && Number.isFinite(entry.z)) { existing.x = entry.x; existing.z = entry.z; }
+        return;
+      }
+      lights.push({ target_id: id, ...(entry.prefab ? { prefab: entry.prefab } : {}), x: entry.x ?? player.x, z: entry.z ?? player.z });
     };
     if (Array.isArray(receipt.dropped_light)) {
       for (const light of receipt.dropped_light) addLight(light);
     }
     if (receipt.ground_lantern_id) {
-      const gl = (obs.lights ?? []).find(l => String(l.target_id) === String(receipt.ground_lantern_id));
-      addLight({ target_id: receipt.ground_lantern_id, x: gl?.x ?? player.x, z: gl?.z ?? player.z });
+      const gl = (obs.lights ?? []).find(l => String(l.target_id) === String(receipt.ground_lantern_id))
+        ?? (obs.targets ?? []).find(t => String(t.target_id) === String(receipt.ground_lantern_id));
+      addLight({ target_id: receipt.ground_lantern_id, prefab: 'lantern', x: gl?.x ?? player.x, z: gl?.z ?? player.z });
     }
     for (const tid of receipt.ground_torch_ids ?? []) {
       const gt = (obs.lights ?? []).find(l => String(l.target_id) === String(tid));

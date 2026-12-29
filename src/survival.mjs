@@ -765,7 +765,8 @@ export function recordSurvivalResult(memory, action, observation) {
   };
   if (action.status === 'succeeded' && (action.verb === 'toss_torch' || action.verb === 'drop_light' && action.result?.prefab === 'lantern')
     && action.result?.lit === true && action.result.target_id != null && validPoint(action.result)) {
-    const torch = { target_id: String(action.result.target_id), x: action.result.x, z: action.result.z };
+    const torch = { target_id: String(action.result.target_id), ...(action.result.prefab ? { prefab: action.result.prefab } : {}),
+      x: action.result.x, z: action.result.z };
     next.placed_lights = [...next.placed_lights.filter(existing => existing.target_id !== torch.target_id), torch].slice(-4);
   }
   if (action.status === 'succeeded' && action.verb === 'work' && action.args?.pack_station
@@ -1011,25 +1012,54 @@ function passPursuers(observation, goal, memory, plan, passSpiders) {
 
 function recoverPlacedLight(observation, goal, memory, plan) {
   if (!observation?.player || observation.player.busy || (plan.status === 'blocked' && !plan.needs_portable_light) || goal?.type === 'retreat'
-    || plan.combat_target != null || plan.safety === 'stow_light' || (plan.safety === 'food' && hungry(observation, 35))) return plan;
+    || plan.combat_target != null || plan.safety === 'stow_light' || (plan.safety === 'food' && hungry(observation, 10))) return plan;
   const daylight = surfaceDaylight(observation);
   const destination = plan.command?.verb === 'move_to' ? plan.command.args
     : plan.command?.verb === 'harvest' ? list(observation.targets).find(target =>
       String(target.target_id) === String(plan.command.args.target_id)) : null;
-  if (!daylight && plan.status !== 'succeeded' && !plan.needs_portable_light && !validPoint(destination)) return plan;
-  const owned = new Set(list(memory.placed_lights).map(torch => torch.target_id));
-  const target = list(observation.targets).filter(target => portablePrefab(target.prefab) && target.action === 'PICKUP' && reachableTarget(target)
+  const placedEntries = list(memory.placed_lights);
+  const owned = new Set(placedEntries.map(torch => String(torch.target_id)));
+  const lanternOwned = new Set(placedEntries.filter(entry => entry.prefab === 'lantern').map(entry => String(entry.target_id)));
+  const carriedIds = new Set(items(observation).map(item => String(item.item_id)));
+  const target = list(observation.targets).filter(target => portablePrefab(target.prefab) && target.action === 'PICKUP'
+    && (reachableTarget(target) || (target.prefab === 'lantern' && validPoint(target.route_landing)))
     && owned.has(String(target.target_id)) && validPoint(target) && validPoint(observation.player)
-    && distance(target, observation.player) <= opportunisticRadius
-    && !items(observation).some(item => String(item.item_id) === String(target.target_id)))
-    .sort((a, b) => distance(a, observation.player) - distance(b, observation.player))
+    && distance(target, observation.player) <= (target.prefab === 'lantern' ? 35 : opportunisticRadius)
+    && !carriedIds.has(String(target.target_id)))
+    .sort((a, b) => Number(b.prefab === 'lantern') - Number(a.prefab === 'lantern')
+      || distance(a, observation.player) - distance(b, observation.player))
     .find(target => {
+      const isLantern = target.prefab === 'lantern';
+      if (!isLantern && plan.safety === 'food' && hungry(observation, 35)) return false;
+      if (!daylight && plan.status !== 'succeeded' && !plan.needs_portable_light && !validPoint(destination)) {
+        return isLantern && distance(target, observation.player) > opportunisticRadius;
+      }
       if (daylight || plan.status === 'succeeded' || plan.needs_portable_light) return true;
       const light = list(observation.lights).find(light => String(light.target_id) === String(target.target_id));
       return !light || !validPoint(light) || !(light.radius > 0)
         || distance(destination, light) > Math.min(light.radius, opportunisticRadius);
     });
-  if (!target) return plan;
+  if (!target) {
+    // If combat kiting moved Wilson just outside immediate target vision of a
+    // tracked dropped lantern (35-64u), walk back to reacquire and recover it
+    // before leaving the area.
+    const remoteLantern = placedEntries.find(entry => (entry.prefab === 'lantern' || lanternOwned.has(String(entry.target_id)))
+      && !carriedIds.has(String(entry.target_id)) && !list(memory.failed_targets).includes(String(entry.target_id))
+      && validPoint(entry) && validPoint(observation.player)
+      && distance(entry, observation.player) > 3 && distance(entry, observation.player) <= 64
+      && !list(memory.failed_moves).some(f => distance(f, entry) < 5)
+      && !(threatOnApproach(observation, entry) ?? guardSiteOnApproach(memory.navigation, observation.player, entry)));
+    if (remoteLantern && canCarry(observation, 'lantern') && (!needsLight(observation) || heldLight(observation) || travelLight(observation))) {
+      if (needsLight(observation) && !heldLight(observation)) {
+        const spare = travelLight(observation);
+        if (spare) return issue('equip', { item_id: String(spare.item_id) },
+          'Equip carried light to return and recover the dropped lantern.', { recovering_light: String(remoteLantern.target_id), safety: 'light' });
+      }
+      return issue('move_to', { x: remoteLantern.x, z: remoteLantern.z, native_route: true },
+        'Return to the tracked dropped lantern before leaving the combat area.', { recovering_light: String(remoteLantern.target_id) });
+    }
+    return plan;
+  }
   const targetId = String(target.target_id);
   const extra = { recovering_light: targetId };
   if (list(memory.failed_targets).includes(targetId)) {
@@ -1051,6 +1081,10 @@ function recoverPlacedLight(observation, goal, memory, plan) {
       return issue('equip', { item_id: String(spare.item_id) },
         'Equip the spare torch before recovering the placed light, so pickup cannot leave darkness.', { ...extra, safety: 'light' });
     }
+  }
+  if (!reachableTarget(target) && validPoint(target.route_landing) && distance(observation.player, target.route_landing) > 1) {
+    return issue('move_to', { x: target.route_landing.x, z: target.route_landing.z, native_route: true },
+      `Approach the dropped ${target.prefab} along passable ground before recovering it.`, extra);
   }
   return issue('harvest', { target_id: targetId },
     `Recover the nearby ${target.prefab} placed by this task before leaving the finished workspace.`, extra);
@@ -2931,7 +2965,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (routeThreat(plan.command.args)) return blocked('The next Labyrinth step leads into an observed threat.');
     return command(plan.command.verb, plan.command.args, plan.reason);
   }
-  if (hungry(observation, 35) && !hungryForPackedFood && !carriedFoodHunger(observation)) {
+  const hasCaveFallbackRations = caveExpedition && (
+    items(observation).some(item => item.item_id && item.can_eat !== false && item.perish_percent !== 0
+      && item.hunger_value > 0 && item.prefab !== 'monstermeat' && !(item.health_value < 0))
+    || list(observation.inventory?.beard?.items).some(item => item.item_id && item.perish_percent !== 0
+      && item.hunger_value > 0 && item.prefab !== 'monstermeat' && !(item.health_value < 0))
+  );
+  if (hungry(observation, 35) && !hungryForPackedFood && !carriedFoodHunger(observation) && !hasCaveFallbackRations) {
     if (goal.type !== 'forage_near_stairs') return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
   }
   const transmutation = !passing && meatTransmutation(observation, recipes);
