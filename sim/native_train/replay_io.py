@@ -1,0 +1,102 @@
+"""dst-viewer JSONL sidecars. Step t describes the decision at tick 2*t.
+
+The reward belongs to the ensuing transition. Nothing in the actor observation
+identifies hidden GUIDs, the server's Charlie timer, or the RPC queue.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import numpy as np
+
+from . import ARG_SLICES, ENT_END, IDS, INV_END, MASKS, OBS, VERB_NAMES
+
+TELEMETRY_SCHEMA = "dst_native_v1_telemetry"
+TELEMETRY_VERSION = 1
+
+
+def _probs(values, mask):
+    p = np.asarray(values, dtype=np.float64)
+    if p.shape != (9,) or not np.isfinite(p).all() or (p < 0).any() or not np.isclose(p.sum(), 1.0):
+        raise ValueError("expected nine finite normalized probabilities")
+    if p[mask == 0].any():
+        raise ValueError("policy assigns probability to a masked choice")
+    return p.tolist()
+
+
+def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
+                   entropy, log_prob, move_probs, verb_probs, tick=None):
+    """Convert a single client observation + decision to the viewer's wire units."""
+    if obs.shape != (OBS,) or ids.shape != (IDS,) or masks.shape != (MASKS,) or not np.isfinite(obs).all():
+        raise ValueError("invalid native observation for telemetry")
+    move, verb, first, second = map(int, action)
+    act = dict(move_dir=move, verb=verb, arg1=first, arg2=second)
+    policy = dict(reward=float(reward), cum_reward=float(cum_reward), value=float(value),
+                  entropy=float(entropy), log_prob=float(log_prob),
+                  move_probs=_probs(move_probs, masks[:9]), verb_probs=_probs(verb_probs, masks[9:18]))
+    rays = dict(clr8=obs[49:57].tolist(), light8=obs[57:65].tolist(), web8=obs[65:73].tolist())
+    vision = dict(in_light=bool(obs[25]), light_val=float(obs[26]) * 2,
+                  vis_radius=float(obs[27]) * 20, darkness_ticks=round(float(obs[28]) * 30),
+                  has_nightvision=bool(obs[29]))
+    task = dict(mode=int(obs[41:45].argmax()), waypoint_active=bool(obs[45]),
+                dx=float(obs[46]) * 32, dz=float(obs[47]) * 32, dist=float(obs[48]) * 32)
+    # Sparse indices retain the complete hierarchy without 2,048 mostly-zero bytes.
+    slots = {}
+    for v, sl in enumerate(ARG_SLICES, 1):
+        sub = masks[sl]
+        slots[VERB_NAMES[v]] = (np.argwhere(sub.reshape(32, 32)).tolist() if v in (6, 7)
+                                else np.flatnonzero(sub).tolist())
+    legal = dict(move_mask=masks[:9].tolist(), verb_mask=masks[9:18].tolist(),
+                 legal_counts=[int(masks[:9].sum()), *(len(x) for x in slots.values())])
+    recipes = [
+        dict(slot=i, name=f"{int(ids[96+i]):08x}", name_hash=int(ids[96+i]),
+             can_build=bool(r[1]), knows=bool(r[2]), num_ingredients_norm=float(r[3]),
+             categories=r[4:].tolist())
+        for i, r in enumerate(obs[ENT_END:].reshape(24, 8)) if r[0]
+    ]
+    entities = [
+        dict(slot=i, prefab_hash=int(ids[32+i]), anim_hash=int(ids[64+i]),
+             dx=float(e[1]) * 32, dz=float(e[2]) * 32, dist=float(e[3]) * 32,
+             cos_rot=float(e[6]), sin_rot=float(e[7]), anim_frame=round(float(e[9]) * 30),
+             is_aggroed=bool(e[14]), effect_radius=float(e[27]) * 10,
+             is_hazard_or_web=bool(e[29]))
+        for i, e in enumerate(obs[INV_END:ENT_END].reshape(32, 32)) if e[0]
+    ]
+    # dst-viewer's typed frame and sparkline index read the scalar fields at
+    # the top level. Derive them from the same structured decision record.
+    return dict(type="step", tick=2 * step if tick is None else tick, step=step,
+                action=act, policy=policy, rays=rays, vision=vision, task=task,
+                masks=dict(**legal, arg_slots=slots), recipes=recipes, entities_obs=entities,
+                **act, **rays, **vision, **legal,
+                **{k: policy[k] for k in ("reward", "cum_reward", "value", "entropy")})
+
+
+def export_episode_telemetry(path, rows, *, scenario=None, seed=None, checkpoint_step=None,
+                             rtt_ms=None, obs_delay_ticks=None) -> Path:
+    """Write one complete, ordered episode beside a replay or to a .rl.jsonl path."""
+    path = Path(path)
+    if not path.name.endswith(".rl.jsonl"):
+        path = path.with_suffix(".rl.jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    header = dict(type="header", schema=TELEMETRY_SCHEMA, version=TELEMETRY_VERSION,
+                  tick_rate_hz=30, ticks_per_step=2, scenario=scenario, seed=seed,
+                  checkpoint_step=checkpoint_step, rtt_ms=rtt_ms, obs_delay_ticks=obs_delay_ticks)
+    tmp = path.with_suffix(".jsonl.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(header, allow_nan=False) + "\n")
+            prev_step = prev_tick = -1
+            for record in rows:
+                if record["tick"] <= prev_tick or record["step"] <= prev_step:
+                    raise ValueError("telemetry ticks and steps must be strictly increasing")
+                prev_tick, prev_step = record["tick"], record["step"]
+                f.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
+            if prev_tick < 0:
+                raise ValueError("cannot export an empty episode")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return path
