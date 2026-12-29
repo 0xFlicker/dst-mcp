@@ -1407,6 +1407,23 @@ heal_clear_frame.mobs[1].x = 347.0
 heal_clear_frame.mobs[1].anim = "atk_pre"
 assert(ctrl_mod.can_safe_quick_heal(heal_clear_frame, 38) == false, "Must wait if a mob within 6.5u is already winding up atk_pre")
 
+-- 14. Anti-ping-pong dark_dur >= 2.2s gate in defend_only + TOSS_TORCH last-light guard (Attempt-22 exact bugs!)
+local defend_dark_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        hands = "hambat", hands_pct = 0.95, in_light = false, light_val = 0.0, glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 1, can_craft_torch = false },
+    },
+}
+assert(ctrl_mod.eval_dark_escape_light(defend_dark_frame, "defend_only", true, 0.2) == nil, "Must NOT hijack hambat with torch on frame 1 of defend_only darkness")
+assert(ctrl_mod.eval_dark_escape_light(defend_dark_frame, "defend_only", true, 2.3) == 7, "Must equip torch after >=2.2s continuous darkness before Charlie strikes")
+assert(ctrl_mod.eval_dark_escape_light(defend_dark_frame, "evade_and_escape", true, 0.0) == 7, "Must still equip torch immediately (0s) during evade_and_escape")
+assert(ctrl_mod.can_toss_torch(defend_dark_frame, "defend_only") == false, "Must NEVER toss Wilson's last torch with no lantern and unable to craft another")
+assert(ctrl_mod.can_toss_torch(defend_dark_frame, "evade_and_escape") == false, "Must NEVER toss torch while fleeing in evade_and_escape")
+defend_dark_frame.p.inv.can_craft_torch = true
+assert(ctrl_mod.can_toss_torch(defend_dark_frame, "defend_only") == true, "May toss torch during fight when able to craft a replacement")
+assert(ctrl_mod.can_toss_torch(defend_dark_frame, "evade_and_escape") == false, "Must still NEVER toss torch during evade_and_escape")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

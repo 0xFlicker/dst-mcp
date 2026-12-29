@@ -500,7 +500,7 @@ local function has_sleepable_panflute_target(frame, max_dist)
     return false
 end
 
-local function eval_dark_escape_light(frame, mode, allow_craft)
+local function eval_dark_escape_light(frame, mode, allow_craft, dark_dur)
     if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" or G.type(frame.world) ~= "table" then return nil end
     local w = frame.world
     local dark_shard = (w.shard == "caves") or (w.phase == "night" and not w.full_moon)
@@ -521,12 +521,30 @@ local function eval_dark_escape_light(frame, mode, allow_craft)
     if held_light then return nil end
     local in_darkness = (p.in_light == false)
     local dim_flee = (mode == "evade_and_escape") and (in_darkness or (p.light_val ~= nil and p.light_val <= 0.25))
-    if mode == "evade_and_escape" or in_darkness then
+    -- In fight modes (defend_only / clear_hostiles / engage_target), require >= 2.2s continuous darkness
+    -- before overriding weapon hands with a torch so we never ping-pong hambat<->torch every 130ms.
+    local sustained_dark = in_darkness and (dark_dur == nil or dark_dur >= 2.2)
+    if mode == "evade_and_escape" or sustained_dark then
         if has_usable_lantern then return 6 end
         if (inv.torch_cnt or 0) > 0 then return 7 end
-        if allow_craft ~= false and inv.can_craft_torch == true and (in_darkness or dim_flee) then return 17 end
+        if allow_craft ~= false and inv.can_craft_torch == true and (sustained_dark or dim_flee) then return 17 end
     end
     return nil
+end
+
+local function can_toss_torch(frame, mode)
+    if mode == "evade_and_escape" then return false end
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return true end
+    local inv = G.type(frame.p.inv) == "table" and frame.p.inv or nil
+    if not inv then return true end
+    local has_usable_lantern = inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0.01)
+    local has_spare_torch = (inv.torch_cnt or 0) >= 2
+    local can_craft = inv.can_craft_torch == true
+    -- Never throw away Wilson's only remaining portable light source with zero lantern and zero twigs/grass.
+    if not has_usable_lantern and not has_spare_torch and not can_craft then
+        return false
+    end
+    return true
 end
 
 local function pick_passable_flee_bearing(px, pz, away_x, away_z, passable_fn, web_fn, web_pts, mobs, prev_dx, prev_dz)
@@ -731,6 +749,7 @@ DST_MCP_Control = {
     eval_emergency_panflute = eval_emergency_panflute,
     has_sleepable_panflute_target = has_sleepable_panflute_target,
     eval_dark_escape_light = eval_dark_escape_light,
+    can_toss_torch = can_toss_torch,
     pick_passable_flee_bearing = pick_passable_flee_bearing,
     new = create_control,
     update_non_combat = update_non_combat,

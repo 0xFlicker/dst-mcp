@@ -2171,6 +2171,13 @@ function M.bind(ctx)
         local busy = (ctrl and ctrl.IsBusy and ctrl:IsBusy() == true) or panim == "build_pre" or panim == "build_loop"
         local is_electrocuted = (panim == "shock" or panim == "shock_pst" or panim == "electrocute" or player:HasTag("electrocute") == true)
         local is_frozen = (player:HasTag("frozen") == true or panim == "frozen" or panim == "frozen_loop_pst")
+        local in_light_live = (not player.IsInLight) or player:IsInLight() == true
+        if in_light_live then
+            combat_rl.dark_since = nil
+        elseif combat_rl.dark_since == nil then
+            combat_rl.dark_since = t
+        end
+        local dark_dur = combat_rl.dark_since and (t - combat_rl.dark_since) or 0.0
         local hands = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
         local head = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD)
         local body = inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.BODY)
@@ -2288,9 +2295,9 @@ function M.bind(ctx)
         elseif not busy and not active_item and not player:HasTag("attack")
             and not (verb == 3 or verb == 5 or verb == 6 or verb == 7 or verb == 13 or verb == 17) then
             -- Charlie prevention & emergency survival floor:
-            -- 1. Never flee or fight into pitch darkness without portable light (equip lantern/torch or craft torch).
-            -- 2. Eat carried quick-heals at <= 55 HP, or play Pan Flute when swarmed by sleepable Ruins packs.
-            local light_verb = control_mod.eval_dark_escape_light(combat_rl.last_frame, combat_rl.mode, combat_rl.allow_craft)
+            -- 1. Never flee into darkness without portable light; in fight modes allow >= 2.2s before overriding weapon hands.
+            -- 2. Eat carried quick-heals at <= 55 HP once clear of melee stunlock, or play Pan Flute against sleepable swarms.
+            local light_verb = control_mod.eval_dark_escape_light(combat_rl.last_frame, combat_rl.mode, combat_rl.allow_craft, dark_dur)
             if light_verb ~= nil and t >= (combat_rl.verb_cd[light_verb] or 0) then
                 verb = light_verb
             elseif (combat_rl.allow_heal or combat_rl.allow_panflute)
@@ -2702,6 +2709,10 @@ function M.bind(ctx)
                 end
             end
         elseif verb == 10 and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[10] or 0) then
+            if not control_mod.can_toss_torch(combat_rl.last_frame, combat_rl.mode) then
+                crl_apply_move(player, px, pz, move, dx, dz, req_id)
+                return
+            end
             local ux, uz, dist = dx, dz, 4.0
             if move <= 0 or (ux * ux + uz * uz) < 0.01 then
                 local rot_rad = -math.rad(player.Transform:GetRotation() or 0)
@@ -3309,6 +3320,7 @@ function M.bind(ctx)
         combat_rl.refuel_completed_req_id = nil
         combat_rl.move_hold_req_id = nil
         combat_rl.pending_toss = nil
+        combat_rl.dark_since = nil
         combat_rl.restore_hands = nil
         combat_rl.action_hold_until = 0
         combat_rl.active_clear_cd = 0
@@ -3674,6 +3686,7 @@ function M.bind(ctx)
         combat_rl.pending_refuel = nil
         combat_rl.pending_panflute = nil
         combat_rl.pending_craft = nil
+        combat_rl.dark_since = nil
         combat_rl.frog_seen_at = nil
         combat_rl.frog_stolen_ids = {}
         combat_rl.recent_inv_losses = {}
