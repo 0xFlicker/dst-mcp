@@ -507,13 +507,22 @@ local function eval_dark_escape_light(frame, mode, allow_craft)
     if not dark_shard then return nil end
     local p = frame.p
     local inv = G.type(p.inv) == "table" and p.inv or {}
+    local has_usable_lantern = inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0.01)
+    -- Proactively craft a backup torch while the last burning torch still has <= 3% fuel (~2-4s)
+    -- so Wilson finishes crafting in torchlight and swaps on the run with zero Charlie darkness.
+    if p.hands == "torch" and p.hands_pct ~= nil and p.hands_pct <= 0.03
+        and not has_usable_lantern
+        and (inv.torch_cnt or 0) <= 1
+        and allow_craft ~= false and inv.can_craft_torch == true then
+        return 17
+    end
     local held_light = ((p.hands == "lantern" or p.hands == "torch") and (p.hands_pct == nil or p.hands_pct > 0.01))
         or p.head == "molehat" or p.body == "yellowamulet" or (p.glow_rem or 0) > 5.0
     if held_light then return nil end
     local in_darkness = (p.in_light == false)
     local dim_flee = (mode == "evade_and_escape") and (in_darkness or (p.light_val ~= nil and p.light_val <= 0.25))
     if mode == "evade_and_escape" or in_darkness then
-        if inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0.01) then return 6 end
+        if has_usable_lantern then return 6 end
         if (inv.torch_cnt or 0) > 0 then return 7 end
         if allow_craft ~= false and inv.can_craft_torch == true and (in_darkness or dim_flee) then return 17 end
     end

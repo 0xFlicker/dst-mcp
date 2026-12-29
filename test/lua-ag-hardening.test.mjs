@@ -1347,6 +1347,44 @@ local small_bats = {
 }
 assert(ctrl_mod.has_sleepable_panflute_target(small_bats, 14.5) == false, "Must NOT burn Pan Flute on 1-3 ordinary bats")
 
+-- 12. Proactive backup torch crafting at <= 3% fuel on last torch (Attempt-20 fix) + 15 Hz craft-lock
+local dying_torch_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        hands = "torch", hands_pct = 0.02, in_light = true, light_val = 0.7, glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 1, can_craft_torch = true },
+    },
+}
+assert(ctrl_mod.eval_dark_escape_light(dying_torch_frame, "evade_and_escape", true) == 17, "Must proactively craft backup torch when last torch <= 3% fuel")
+dying_torch_frame.p.inv.torch_cnt = 2
+assert(ctrl_mod.eval_dark_escape_light(dying_torch_frame, "evade_and_escape", true) == nil, "Must NOT craft another torch once backup torch is in inventory")
+
+local ruins_mod = assert(load(RUINS_ACTIONS_SOURCE, "ruins_actions.lua", "t", _G))()
+local crl_craft = {
+    started_at = 100.0,
+    step = 10,
+    crafts_performed = {},
+    pending_craft = {
+        recipe = "torch", prev_count = 0, step = 10,
+        started_at = 100.0, start_deadline = 100.40, deadline = 101.60,
+        saw_busy = false, busy_ended_at = nil,
+    },
+}
+assert(ruins_mod.reconcile_pending_craft(_G, crl_craft, 100.07, false, "run_loop", false, false, 0) == true, "Must lock movement during startup grace before build_pre replicates")
+assert(ruins_mod.reconcile_pending_craft(_G, crl_craft, 100.20, true, "build_pre", false, false, 0) == true, "Must lock movement during build_pre so DirectWalking cannot cancel torch craft")
+assert(ruins_mod.reconcile_pending_craft(_G, crl_craft, 100.65, true, "build_loop", false, false, 0) == true, "Must stay locked during build_loop")
+assert(ruins_mod.reconcile_pending_craft(_G, crl_craft, 100.80, false, "idle", false, false, 1) == false, "Must unlock immediately once torch count increases")
+assert(crl_craft.pending_craft == nil and #crl_craft.crafts_performed == 1 and crl_craft.crafts_performed[1].recipe == "torch", "Must record confirmed craft")
+
+-- Hitstun must immediately release craft-lock so Wilson can dodge!
+crl_craft.pending_craft = {
+    recipe = "torch", prev_count = 1, step = 20,
+    started_at = 105.0, start_deadline = 105.40, deadline = 106.60,
+    saw_busy = true, busy_ended_at = nil,
+}
+assert(ruins_mod.reconcile_pending_craft(_G, crl_craft, 105.30, true, "hit", false, false, 1) == false, "Hitstun must release craft-lock immediately")
+assert(crl_craft.pending_craft == nil, "Hitstun must clear pending_craft")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

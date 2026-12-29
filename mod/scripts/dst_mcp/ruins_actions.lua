@@ -430,6 +430,52 @@ function M.reconcile_panflute_cast(G, combat_rl, t, busy, panim, is_electrocuted
     return true
 end
 
+-- Reconcile an in-flight combat_rl CRAFT (torch / armor / weapon) cast.
+-- Returns `true` while the craft-lock is active so 15 Hz DirectWalking ticks
+-- cannot self-cancel MakeRecipeFromMenu during build_pre / build_loop.
+function M.reconcile_pending_craft(G, combat_rl, t, busy, panim, is_electrocuted, is_frozen, cur_count)
+    local pc = combat_rl.pending_craft
+    if not pc then return false end
+
+    if (cur_count or 0) > (pc.prev_count or 0) then
+        combat_rl.crafts_performed = combat_rl.crafts_performed or {}
+        combat_rl.crafts_performed[#combat_rl.crafts_performed + 1] = {
+            recipe = pc.recipe,
+            step = combat_rl.step or pc.step or 0,
+            t = r2(G.math, t - (combat_rl.started_at or t)),
+        }
+        combat_rl.pending_craft = nil
+        return false
+    end
+
+    if panim == "hit" or panim == "hit_darkness" or is_electrocuted or is_frozen then
+        combat_rl.pending_craft = nil
+        return false
+    end
+
+    local building = busy or panim == "build_pre" or panim == "build_loop"
+    if building then
+        pc.saw_busy = true
+        pc.busy_ended_at = nil
+    elseif pc.saw_busy then
+        if not pc.busy_ended_at then pc.busy_ended_at = t end
+        if (t - pc.busy_ended_at) >= 0.15 then
+            combat_rl.pending_craft = nil
+            return false
+        end
+    elseif pc.start_deadline and t >= pc.start_deadline then
+        combat_rl.pending_craft = nil
+        return false
+    end
+
+    if pc.deadline and t >= pc.deadline then
+        combat_rl.pending_craft = nil
+        return false
+    end
+
+    return true
+end
+
 -- Fresh weapon floor check for combat_rl `live_craft_guard`:
 -- A stale/spoiled Ham Bat (< 50% freshness or < 44 dmg) must NOT block CRAFT_WEAPON!
 function M.is_weapon_good_for_craft_guard(prefab, pct, dmg, hits, is_light, is_speed_tool)

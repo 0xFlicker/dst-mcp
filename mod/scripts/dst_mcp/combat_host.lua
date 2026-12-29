@@ -2217,6 +2217,17 @@ function M.bind(ctx)
             return
         end
 
+        -- 15 Hz Craft cast-lock: prevents DirectWalking from self-cancelling MakeRecipeFromMenu
+        -- (especially emergency CRAFT_TORCH during evade_and_escape) before build_pre finishes!
+        if combat_rl.pending_craft then
+            local pc = combat_rl.pending_craft
+            local inv_ok_c, inv_d_c = pcall(inventory)
+            local cur_cnt = (inv_ok_c and inv_d_c and inv_d_c.counts and inv_d_c.counts[pc.recipe]) or 0
+            if ruins.reconcile_pending_craft(G, combat_rl, t, busy, panim, is_electrocuted, is_frozen, cur_cnt) then
+                return
+            end
+        end
+
         if active_item then
             if t >= (combat_rl.active_clear_cd or 0) then
                 local a_arm = COMBAT_ARMOR_STATS[active_item.prefab]
@@ -2264,15 +2275,15 @@ function M.bind(ctx)
             if combat_rl.pursuing_verb == 9 and tostring(combat_rl.pursuing_id) == recovery_id
                 and t < (combat_rl.pursuing_deadline or 0) then return end
             verb, move = 9, 0
-        elseif combat_rl.mode == "evade_and_escape" and (verb == 0 or (verb >= 20 and verb <= 43))
+        elseif (verb == 0 or (combat_rl.mode == "evade_and_escape" and verb >= 20 and verb <= 43))
             and head and (head.prefab == "slurper" or head.prefab == "bat_boss" or head.prefab == "bat_boss_shadow")
             and not busy and not active_item and t >= (combat_rl.verb_cd[5] or 0) then
-            -- Instant slurper-head survival reflex: strip latched head-mob while keeping full escape movement.
+            -- Instant slurper-head survival reflex in ALL combat modes: strip latched head-mob on the run.
             verb = 5
-        elseif combat_rl.mode == "evade_and_escape" and (verb == 0 or (verb >= 20 and verb <= 43))
+        elseif (verb == 0 or (combat_rl.mode == "evade_and_escape" and verb >= 20 and verb <= 43))
             and not head and not busy and not active_item and t >= (combat_rl.verb_cd[3] or 0)
             and combat_find_best_armor(player, "head") ~= nil then
-            -- Re-equip spare helmet on the run after a Slurper knocks off or breaks worn headgear.
+            -- Instant spare-helmet re-equip in ALL combat modes after a Slurper knocks off or breaks worn headgear.
             verb = 3
         elseif not busy and not active_item and not player:HasTag("attack")
             and not (verb == 3 or verb == 5 or verb == 6 or verb == 7 or verb == 13 or verb == 17) then
@@ -2903,7 +2914,9 @@ function M.bind(ctx)
                     crl_commit_non_loco(false)
                     combat_rl.pending_craft = {
                         recipe = rec_name, prev_count = counts[rec_name] or 0,
-                        step = combat_rl.step or 0, started_at = t, deadline = t + 3.0,
+                        step = combat_rl.step or 0, started_at = t,
+                        start_deadline = t + 0.40, deadline = t + 1.60,
+                        saw_busy = false, busy_ended_at = nil,
                     }
                     G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, rec_to_make.rpc_id)
                     combat_rl.move_hold_req_id = combat_rl.req_id
@@ -3502,8 +3515,9 @@ function M.bind(ctx)
         if not ambush_target then return false end
         local inv = player.replica and player.replica.inventory
         local head_eq = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD) or nil
+        local head_latched = head_eq ~= nil and (head_eq.prefab == "slurper" or head_eq.prefab == "bat_boss" or head_eq.prefab == "bat_boss_shadow")
         local body_eq = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.BODY) or nil
-        local has_armor = (head_eq and COMBAT_ARMOR_STATS[head_eq.prefab] ~= nil and combat_item_pct(head_eq) > 0.01)
+        local has_armor = (not head_latched and head_eq and COMBAT_ARMOR_STATS[head_eq.prefab] ~= nil and combat_item_pct(head_eq) > 0.01)
             or (body_eq and not COMBAT_BACKPACK_PREFABS[body_eq.prefab] and COMBAT_ARMOR_STATS[body_eq.prefab] ~= nil and combat_item_pct(body_eq) > 0.01)
         local hp_rep = player.replica and player.replica.health
         local hp_cur = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
