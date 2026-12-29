@@ -1,2 +1,1063 @@
-//! Stage 1 crate stub — owned by `physics-researcher` / `builder-physics`.
+//! Dual-backend DST physics (`FastDstPhysics` + optional `--features bullet3` `Bullet3Backend`)
+//! and exact 3D Euclidean [`SpatialIndex`], calibrated to live macOS DST build `768999`.
+//!
 //! See `docs/research/ARCHITECTURE_SPEC.md` §5.3 and `docs/research/PHYSICS_AND_SPATIAL.md`.
+
+pub mod fast;
+pub mod spatial;
+
+#[cfg(feature = "bullet3")]
+pub mod bullet;
+
+pub use fast::FastDstPhysics;
+pub use spatial::{SpatialIndex, TagFilter, SPATIAL_CELL_SIZE};
+
+#[cfg(feature = "bullet3")]
+pub use bullet::Bullet3Backend;
+
+use dst_core::{Guid, TileWallSegment, Vec3};
+use serde::{Deserialize, Serialize};
+
+/// Opaque per-world handle referencing a physics body in a [`PhysicsBackend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BodyHandle(pub u32);
+
+/// Primitive or mesh collision shape attached to a physics body.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum CollisionShape {
+    None,
+    Capsule { radius: f32, height: f32 },
+    Cylinder { radius: f32, height: f32 },
+    Sphere { radius: f32 },
+    TriangleMesh { mesh_id: u32 },
+}
+
+/// Deterministic contact manifold event emitted by [`PhysicsBackend::step`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContactEvent {
+    pub guid_a: Guid,
+    pub guid_b: Guid,
+    pub world_pos_on_a: Vec3,
+    pub world_pos_on_b: Vec3,
+    pub world_normal_on_b: Vec3,
+    pub lifetime_in_frames: i32,
+    /// Live-verified (`#17` §5.4): `lifetime_in_frames == 1` carries PRE-IMPACT velocity
+    /// (so `minotaur`/`rook` `v^2 >= 42` triggers reliably); `lifetime_in_frames >= 2` carries
+    /// post-impulse velocity.
+    pub pre_vel_a: Vec3,
+    pub pre_vel_b: Vec3,
+}
+
+/// Live-calibrated physics parameters locked from macOS DST build `768999` (`#17` §5).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicsCalibration {
+    pub gravity_y: f32,
+    pub substeps_per_tick: u32,
+    pub ground_restitution: f32,
+    pub ground_friction: f32,
+    pub collision_margin: f32,
+}
+
+impl Default for PhysicsCalibration {
+    fn default() -> Self {
+        Self {
+            gravity_y: -40.0,
+            substeps_per_tick: 2,
+            ground_restitution: 0.5,
+            ground_friction: 1.0,
+            collision_margin: 0.04,
+        }
+    }
+}
+
+/// Unified physics backend trait implemented by both [`FastDstPhysics`] (default pure-Rust)
+/// and `Bullet3Backend` (`--features bullet3`).
+pub trait PhysicsBackend: Send {
+    fn create_body(&mut self, guid: Guid) -> BodyHandle;
+    fn remove_body(&mut self, handle: BodyHandle);
+
+    // Shape & material
+    fn set_capsule(&mut self, h: BodyHandle, radius: f32, height: f32);
+    fn set_cylinder(&mut self, h: BodyHandle, radius: f32, height: f32);
+    fn set_sphere(&mut self, h: BodyHandle, radius: f32);
+    fn set_triangle_mesh(&mut self, h: BodyHandle, flat_xyz: &[f32]);
+    fn get_radius(&self, h: BodyHandle) -> f32;
+    fn get_height(&self, h: BodyHandle) -> f32;
+    fn set_mass(&mut self, h: BodyHandle, mass: f32);
+    fn get_mass(&self, h: BodyHandle) -> f32;
+    fn set_temp_mass0(&mut self, h: BodyHandle, temp_zero: bool);
+    fn set_friction(&mut self, h: BodyHandle, friction: f32);
+    fn set_damping(&mut self, h: BodyHandle, damping: f32);
+    fn set_restitution(&mut self, h: BodyHandle, restitution: f32);
+
+    // Filtering & lifecycle (symmetric `(gA & mB) != 0 && (gB & mA) != 0`)
+    fn set_collision_group(&mut self, h: BodyHandle, group: u32);
+    fn get_collision_group(&self, h: BodyHandle) -> u32;
+    fn set_collision_mask(&mut self, h: BodyHandle, mask: u32);
+    fn get_collision_mask(&self, h: BodyHandle) -> u32;
+    fn set_local_collision_mask(&mut self, h: BodyHandle, mask: Option<u32>);
+    fn set_collides(&mut self, h: BodyHandle, collides: bool);
+    fn set_active(&mut self, h: BodyHandle, active: bool);
+    fn is_active(&self, h: BodyHandle) -> bool;
+    fn set_dont_remove_on_sleep(&mut self, h: BodyHandle, keep: bool);
+    fn set_has_collision_callback(&mut self, h: BodyHandle, enabled: bool);
+    fn disable_sleep_deactivation(&mut self, h: BodyHandle);
+
+    // Transform, motor & velocity
+    fn set_rotation_rad(&mut self, h: BodyHandle, yaw_rad: f32);
+    fn teleport(&mut self, h: BodyHandle, pos: Vec3);
+    fn get_position(&self, h: BodyHandle) -> Vec3;
+    fn set_motor_vel(&mut self, h: BodyHandle, local_vel: Vec3);
+    fn get_motor_vel(&self, h: BodyHandle) -> Vec3;
+    fn get_motor_speed(&self, h: BodyHandle) -> f32;
+    fn set_motor_vel_override(&mut self, h: BodyHandle, local_vel: Vec3);
+    fn clear_motor_vel_override(&mut self, h: BodyHandle);
+    fn set_motor_vel_external(&mut self, h: BodyHandle, world_vel: Vec3);
+    fn set_vel(&mut self, h: BodyHandle, world_vel: Vec3);
+    fn get_velocity(&self, h: BodyHandle) -> Vec3;
+    fn stop(&mut self, h: BodyHandle);
+
+    // Constraints & world tile-edge walls
+    fn constrain_to(&mut self, h: BodyHandle, target: Option<BodyHandle>);
+    fn p2p_constrain_to(&mut self, h: BodyHandle, target: Option<BodyHandle>);
+    fn set_p2p_pivots(&mut self, h: BodyHandle, pivot_a: Vec3, pivot_b: Vec3);
+    fn set_world_tile_walls(
+        &mut self,
+        world_guid: Guid,
+        collision_group: u32,
+        segments: &[TileWallSegment],
+    );
+
+    /// Advances physics by `dt` (typically `TICK_DT_F32 = 1/30s`, internally `2 × 1/60s` substeps)
+    /// and writes deterministic contact events into `out_contacts`.
+    fn step(&mut self, dt: f32, out_contacts: &mut Vec<ContactEvent>);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dst_core::{collision, DeterministicRng, TagInterner, TagSet, TICK_DT_F32};
+
+    fn spawn_character(p: &mut dyn PhysicsBackend, guid: u32, mass: f32, r: f32, h: f32, pos: Vec3) -> BodyHandle {
+        let bh = p.create_body(Guid(guid));
+        p.set_mass(bh, mass);
+        p.set_friction(bh, 0.0);
+        p.set_damping(bh, 5.0);
+        p.set_collision_group(bh, collision::CHARACTERS);
+        p.set_collision_mask(
+            bh,
+            collision::WORLD
+                | collision::OBSTACLES
+                | collision::SMALLOBSTACLES
+                | collision::CHARACTERS
+                | collision::GIANTS,
+        );
+        p.set_capsule(bh, r, h);
+        p.teleport(bh, pos);
+        bh
+    }
+
+    fn spawn_pillar(p: &mut dyn PhysicsBackend, guid: u32, r: f32, h: f32, pos: Vec3) -> BodyHandle {
+        let bh = p.create_body(Guid(guid));
+        p.set_mass(bh, 0.0);
+        p.set_collision_group(bh, collision::OBSTACLES);
+        p.set_collision_mask(
+            bh,
+            collision::ITEMS | collision::CHARACTERS | collision::GIANTS,
+        );
+        p.set_capsule(bh, r, h);
+        p.teleport(bh, pos);
+        bh
+    }
+
+    fn spawn_inventory_item(p: &mut dyn PhysicsBackend, guid: u32, pos: Vec3) -> BodyHandle {
+        let bh = p.create_body(Guid(guid));
+        p.set_mass(bh, 1.0);
+        p.set_friction(bh, 0.1);
+        p.set_damping(bh, 0.0);
+        p.set_restitution(bh, 0.5);
+        p.set_collision_group(bh, collision::ITEMS);
+        p.set_collision_mask(
+            bh,
+            collision::WORLD | collision::OBSTACLES | collision::SMALLOBSTACLES,
+        );
+        p.set_sphere(bh, 0.5);
+        p.teleport(bh, pos);
+        bh
+    }
+
+    fn run_motor_and_damping_suite(p: &mut dyn PhysicsBackend) {
+        let mut contacts = Vec::new();
+        // 1. Local-to-world rotation test at 0°, 90°, 45°
+        let b = spawn_character(p, 1, 75.0, 0.5, 1.0, Vec3::ZERO);
+        p.set_rotation_rad(b, 0.0);
+        p.set_motor_vel(b, Vec3::new(6.0, 0.0, 0.0));
+        p.step(TICK_DT_F32, &mut contacts);
+        let pos = p.get_position(b);
+        assert!((pos.x - 0.2).abs() < 1e-4, "rot 0 dx={}", pos.x);
+        assert!(pos.z.abs() < 1e-4);
+
+        p.teleport(b, Vec3::ZERO);
+        p.set_rotation_rad(b, std::f32::consts::FRAC_PI_2); // +90° -> -Z
+        p.step(TICK_DT_F32, &mut contacts);
+        let pos = p.get_position(b);
+        assert!(pos.x.abs() < 1e-4, "rot 90 dx={}", pos.x);
+        assert!((pos.z + 0.2).abs() < 1e-4, "rot 90 dz={}", pos.z);
+
+        // 2. Override + External additive composition (live #17 §5.1)
+        p.teleport(b, Vec3::ZERO);
+        p.set_rotation_rad(b, 0.0);
+        p.set_motor_vel(b, Vec3::new(3.0, 0.0, 0.0));
+        p.set_motor_vel_override(b, Vec3::new(8.0, 0.0, 0.0));
+        p.set_motor_vel_external(b, Vec3::new(4.0, 0.0, 0.0));
+        assert!((p.get_motor_vel(b).x - 8.0).abs() < 1e-5);
+        assert!((p.get_motor_speed(b) - 8.0).abs() < 1e-5);
+        p.step(TICK_DT_F32, &mut contacts);
+        assert!((p.get_velocity(b).x - 12.0).abs() < 1e-3, "vx={}", p.get_velocity(b).x);
+        assert!((p.get_position(b).x - 0.4).abs() < 1e-3);
+
+        p.clear_motor_vel_override(b);
+        p.set_motor_vel_external(b, Vec3::ZERO);
+        p.stop(b);
+        assert_eq!(p.get_velocity(b), Vec3::ZERO);
+
+        // 3. Exact Bullet [0, 1] damping law (live #17 §5.2):
+        // damping = 5.0 -> clamped to 1.0 -> zeroes SetVel in 1 substep (dx == 0)!
+        p.teleport(b, Vec3::ZERO);
+        p.set_damping(b, 5.0);
+        p.set_vel(b, Vec3::new(17.0, 0.0, 0.0));
+        p.step(TICK_DT_F32, &mut contacts);
+        assert!(p.get_velocity(b).x.abs() < 1e-5, "d=5 should zero vel: {:?}", p.get_velocity(b));
+        assert!(p.get_position(b).x.abs() < 1e-5, "d=5 should have dx=0: {:?}", p.get_position(b));
+
+        // damping = 0.9 -> 2 substeps of 1/60s -> vx = 6.0 * 0.1^(2/60)
+        p.teleport(b, Vec3::ZERO);
+        p.set_damping(b, 0.9);
+        p.set_vel(b, Vec3::new(6.0, 0.0, 0.0));
+        p.step(TICK_DT_F32, &mut contacts);
+        let expected_vx = 6.0 * 0.1_f32.powf(2.0 / 60.0);
+        assert!(
+            (p.get_velocity(b).x - expected_vx).abs() < 1e-3,
+            "d=0.9 vx={} expected={}",
+            p.get_velocity(b).x,
+            expected_vx
+        );
+    }
+
+    #[test]
+    fn fast_motor_and_damping_live_calibrated() {
+        let mut fast = FastDstPhysics::default();
+        run_motor_and_damping_suite(&mut fast);
+    }
+
+    #[test]
+    fn fast_gravity_bounce_and_falling_rock() {
+        let mut p = FastDstPhysics::default();
+        let mut contacts = Vec::new();
+        // Dropped item: y=1.0, SetVel(5, 10, 0), g=-40, ground e=0.5 * 0.5 = 0.25, friction=0.1
+        let item = spawn_inventory_item(&mut p, 10, Vec3::new(0.0, 1.0, 0.0));
+        p.set_vel(item, Vec3::new(5.0, 10.0, 0.0));
+        // After 1 tick (2 substeps of 1/60s): vy drops by 40/30 = 1.333333
+        p.step(TICK_DT_F32, &mut contacts);
+        assert!((p.get_velocity(item).y - (10.0 - 40.0 / 30.0)).abs() < 1e-3);
+
+        let mut saw_bounce = false;
+        let mut prev_vy = p.get_velocity(item).y;
+        for _ in 0..45 {
+            p.step(TICK_DT_F32, &mut contacts);
+            let vy = p.get_velocity(item).y;
+            if prev_vy < -5.0 && vy > 1.0 {
+                saw_bounce = true;
+            }
+            prev_vy = vy;
+        }
+        assert!(saw_bounce, "expected ground bounce with combined e=0.25");
+        assert!(p.get_position(item).y >= 0.0);
+
+        // Falling quaker rock from y=35 with damping=0.9 converges toward ~-16.92 u/s (live #17 §5.3)
+        let rock = p.create_body(Guid(11));
+        p.set_mass(rock, 1.0);
+        p.set_damping(rock, 0.9);
+        p.set_collision_group(rock, collision::ITEMS);
+        p.set_collision_mask(rock, collision::GROUND);
+        p.set_sphere(rock, 0.5);
+        p.teleport(rock, Vec3::new(10.0, 35.0, 0.0));
+        for _ in 0..40 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        let vy = p.get_velocity(rock).y;
+        assert!(
+            (vy - (-16.92)).abs() < 0.8,
+            "falling rock terminal vy={vy} (expected ~-16.92)"
+        );
+    }
+
+    #[test]
+    fn fast_3d_capsule_tucking_and_guardian_pillar_charge() {
+        let mut p = FastDstPhysics::default();
+        let mut contacts = Vec::new();
+
+        // 1. Short Wilson (r=0.5, h=1) vs tall pillar_ruins (r=2.35, h=2):
+        // 3D hemisphere tucking -> sqrt(2.85^2 - 0.85^2) = 2.7203 (NOT 2.85!)
+        let wilson = spawn_character(&mut p, 1, 75.0, 0.5, 1.0, Vec3::new(-4.0, 0.0, 0.0));
+        let _pillar = spawn_pillar(&mut p, 2, 2.35, 2.0, Vec3::new(0.0, 0.0, 0.0));
+        p.set_motor_vel(wilson, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        let dist_w = p.get_position(wilson).dist_xz(Vec3::ZERO);
+        assert!(
+            (dist_w - 2.7203).abs() < 0.04,
+            "Wilson vs pillar 3D capsule tuck dist={dist_w} (expected ~2.72-2.75)"
+        );
+
+        // 2. Tall Ancient Guardian (r=1.75, h=4, v=17 u/s) vs pillar_ruins (r=2.35, h=2):
+        // Cylindrical waist contact -> exact 4.10u, life==1 callback sees pre-impact v^2 = 289 >= 42!
+        let mut p2 = FastDstPhysics::default();
+        let ag = p2.create_body(Guid(100));
+        p2.set_mass(ag, 1000.0);
+        p2.set_friction(ag, 0.0);
+        p2.set_damping(ag, 5.0);
+        p2.set_collision_group(ag, collision::GIANTS);
+        p2.set_collision_mask(
+            ag,
+            collision::WORLD | collision::OBSTACLES | collision::CHARACTERS | collision::GIANTS,
+        );
+        p2.set_capsule(ag, 1.75, 4.0);
+        p2.set_has_collision_callback(ag, true);
+        p2.teleport(ag, Vec3::new(-10.0, 0.0, 0.0));
+        p2.set_motor_vel(ag, Vec3::new(17.0, 0.0, 0.0));
+
+        let _pillar2 = spawn_pillar(&mut p2, 200, 2.35, 2.0, Vec3::ZERO);
+
+        let mut life1_pre_vsq = None;
+        let mut saw_life2 = false;
+        for _ in 0..30 {
+            p2.step(TICK_DT_F32, &mut contacts);
+            for c in &contacts {
+                if c.guid_a == Guid(100) && c.guid_b == Guid(200) {
+                    if c.lifetime_in_frames == 1 {
+                        life1_pre_vsq = Some(c.pre_vel_a.length_sq());
+                    } else if c.lifetime_in_frames >= 2 {
+                        saw_life2 = true;
+                    }
+                }
+            }
+        }
+        let vsq = life1_pre_vsq.expect("expected life==1 pillar charge contact");
+        assert!(vsq >= 42.0 && (vsq - 289.0).abs() < 1.0, "life=1 pre_vel^2={vsq}");
+        assert!(saw_life2, "expected persistent manifold life>=2");
+        let dist_ag = p2.get_position(ag).dist_xz(Vec3::ZERO);
+        assert!((dist_ag - 4.10).abs() < 0.02, "AG resting dist={dist_ag}");
+    }
+
+    #[test]
+    fn fast_filtering_temp_mass0_walls_and_clone_reset() {
+        let mut p = FastDstPhysics::default();
+        let mut contacts = Vec::new();
+
+        // Small obstacle blocks CHARACTERS but NOT GIANTS
+        let small_obs = p.create_body(Guid(5));
+        p.set_mass(small_obs, 0.0);
+        p.set_collision_group(small_obs, collision::SMALLOBSTACLES);
+        p.set_collision_mask(small_obs, collision::ITEMS | collision::CHARACTERS);
+        p.set_capsule(small_obs, 1.0, 2.0);
+        p.teleport(small_obs, Vec3::new(3.0, 0.0, 0.0));
+
+        let giant = p.create_body(Guid(6));
+        p.set_mass(giant, 1000.0);
+        p.set_damping(giant, 5.0);
+        p.set_collision_group(giant, collision::GIANTS);
+        p.set_collision_mask(giant, collision::WORLD | collision::OBSTACLES | collision::GIANTS);
+        p.set_capsule(giant, 1.5, 4.0);
+        p.teleport(giant, Vec3::ZERO);
+        p.set_motor_vel(giant, Vec3::new(10.0, 0.0, 0.0));
+        for _ in 0..18 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(p.get_position(giant).x > 5.5, "giant must pass through small obstacle");
+
+        // Coastline tile wall at x = 75.0 -> r=0.5 character stops at x = 74.5 and reports other == world_guid
+        let world_guid = Guid(999);
+        p.set_world_tile_walls(
+            world_guid,
+            collision::LAND_OCEAN_LIMITS,
+            &[TileWallSegment {
+                ax: 75.0,
+                az: -20.0,
+                bx: 75.0,
+                bz: 20.0,
+                height: 64.0,
+            }],
+        );
+        let wilson = spawn_character(&mut p, 7, 75.0, 0.5, 1.0, Vec3::new(73.0, 0.0, 0.0));
+        p.set_has_collision_callback(wilson, true);
+        p.set_motor_vel(wilson, Vec3::new(6.0, 0.0, 0.0));
+        let snap = p.clone();
+        let mut hit_world = false;
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+            if contacts.iter().any(|c| c.guid_a == Guid(7) && c.guid_b == world_guid) {
+                hit_world = true;
+            }
+        }
+        assert!((p.get_position(wilson).x - 74.5).abs() < 1e-3, "x={}", p.get_position(wilson).x);
+        assert!(hit_world, "tile wall collision must report world_guid");
+
+        // TempMass0 immobilizes target without overwriting GetMass()
+        let rooted = spawn_character(&mut p, 8, 75.0, 0.5, 1.0, Vec3::new(10.0, 0.0, 0.0));
+        p.set_temp_mass0(rooted, true);
+        assert_eq!(p.get_mass(rooted), 75.0);
+        p.set_motor_vel(rooted, Vec3::new(6.0, 0.0, 0.0));
+        p.step(TICK_DT_F32, &mut contacts);
+        assert_eq!(p.get_position(rooted), Vec3::new(10.0, 0.0, 0.0));
+
+        // Snapshot clone restores exact earlier state
+        let mut p_restored = snap.clone();
+        assert_eq!(p_restored.get_position(wilson), Vec3::new(73.0, 0.0, 0.0));
+        p_restored.step(TICK_DT_F32, &mut contacts);
+        assert!((p_restored.get_position(wilson).x - 73.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn spatial_index_live_semantics_and_3d_fuzz_parity() {
+        let mut interner = TagInterner::new();
+        let mut idx = SpatialIndex::new();
+        let mut out = Vec::new();
+
+        // 1. 3D Euclidean & inclusive boundary (live #17 §4)
+        let mut tags_a = TagSet::new();
+        tags_a.insert(interner.intern("Probe_Tag_M")); // case-insensitive
+        idx.upsert(Guid(1), Vec3::new(0.0, 10.0, 0.0), &tags_a);
+        idx.upsert(Guid(2), Vec3::new(0.0, 10.001, 0.0), &tags_a);
+        idx.upsert(Guid(3), Vec3::new(8.0, 6.0, 0.0), &tags_a); // dist = 10.0 exact
+        idx.upsert(Guid(4), Vec3::new(8.0, 6.1, 0.0), &tags_a); // dist = 10.06
+
+        let f_case = TagFilter::from_names(&mut interner, &["probe_tag_m"], &[], &[]);
+        idx.find_entities(Vec3::ZERO, 10.0, &f_case, &mut out);
+        assert_eq!(out, vec![Guid(1), Guid(3)]);
+        assert_eq!(idx.count_entities(Vec3::ZERO, 10.0, &f_case), 2);
+
+        // 2. Empty mustoneof matches ALL; cant wins over must & oneof
+        let f_conflict = TagFilter::from_names(&mut interner, &["probe_tag_m"], &["PROBE_TAG_M"], &[]);
+        assert_eq!(idx.count_entities(Vec3::ZERO, 10.0, &f_conflict), 0);
+
+        // 3. Bucket move-recency tie-break: [1,2,3,4,5,6] -> move #2 away & back -> [1,3,4,5,6,2]
+        let mut tie_idx = SpatialIndex::new();
+        let empty_tags = TagSet::new();
+        for g in 1..=6u32 {
+            tie_idx.upsert(Guid(g), Vec3::new(5.0, 0.0, 0.0), &empty_tags);
+        }
+        tie_idx.find_entities(Vec3::ZERO, 10.0, &TagFilter::match_all(), &mut out);
+        assert_eq!(out, (1..=6).map(Guid).collect::<Vec<_>>());
+
+        // Move #2 to another cell (cell_size = 16 -> x=40) then back to (5,0,0)
+        tie_idx.update_position(Guid(2), Vec3::new(40.0, 0.0, 0.0));
+        tie_idx.update_position(Guid(2), Vec3::new(5.0, 0.0, 0.0));
+        tie_idx.find_entities(Vec3::ZERO, 10.0, &TagFilter::match_all(), &mut out);
+        assert_eq!(out, vec![Guid(1), Guid(3), Guid(4), Guid(5), Guid(6), Guid(2)]);
+
+        // Remove #3, spawn #7 -> [1,4,5,6,2,7]
+        tie_idx.remove(Guid(3));
+        tie_idx.upsert(Guid(7), Vec3::new(5.0, 0.0, 0.0), &empty_tags);
+        tie_idx.find_entities(Vec3::ZERO, 10.0, &TagFilter::match_all(), &mut out);
+        assert_eq!(out, vec![Guid(1), Guid(4), Guid(5), Guid(6), Guid(2), Guid(7)]);
+
+        // 4. Randomized 3D fuzz test: 100% identical ordered results vs exhaustive scan (incl. overflow tags >128!)
+        let mut rng = DeterministicRng::seed_from_u64(0xCAFE_BABE_1234_5678);
+        let mut f_interner = TagInterner::new();
+        let tag_ids: Vec<dst_core::TagId> = (0..145)
+            .map(|i| f_interner.intern(&format!("tag_{i}")))
+            .collect();
+        let mut f_idx = SpatialIndex::new();
+
+        for g in 1..=400u32 {
+            let x = (rng.next_f64() as f32 - 0.5) * 160.0;
+            let y = (rng.next_f64() as f32 - 0.5) * 20.0;
+            let z = (rng.next_f64() as f32 - 0.5) * 160.0;
+            let mut ts = TagSet::new();
+            for _ in 0..4 {
+                let tid = tag_ids[(rng.next_u64() as usize) % tag_ids.len()];
+                ts.insert(tid);
+            }
+            f_idx.upsert(Guid(g), Vec3::new(x, y, z), &ts);
+        }
+        // Apply random moves, tag updates, and removals
+        for _ in 0..100 {
+            let g = Guid(1 + (rng.next_u64() as u32 % 400));
+            if rng.next_u64().is_multiple_of(5) {
+                f_idx.remove(g);
+            } else {
+                let x = (rng.next_f64() as f32 - 0.5) * 160.0;
+                let y = (rng.next_f64() as f32 - 0.5) * 20.0;
+                let z = (rng.next_f64() as f32 - 0.5) * 160.0;
+                f_idx.update_position(g, Vec3::new(x, y, z));
+            }
+        }
+
+        let mut grid_out = Vec::new();
+        let mut ref_out = Vec::new();
+        let mut reg_out = Vec::new();
+        for _ in 0..250 {
+            let c = Vec3::new(
+                (rng.next_f64() as f32 - 0.5) * 140.0,
+                (rng.next_f64() as f32 - 0.5) * 12.0,
+                (rng.next_f64() as f32 - 0.5) * 140.0,
+            );
+            let r = (rng.next_f64() as f32) * 35.0;
+            let must = if rng.next_u64().is_multiple_of(3) {
+                vec![tag_ids[(rng.next_u64() as usize) % tag_ids.len()]]
+            } else {
+                vec![]
+            };
+            let cant = if rng.next_u64().is_multiple_of(2) {
+                vec![tag_ids[(rng.next_u64() as usize) % tag_ids.len()]]
+            } else {
+                vec![]
+            };
+            let oneof = if rng.next_u64().is_multiple_of(3) {
+                vec![
+                    tag_ids[(rng.next_u64() as usize) % tag_ids.len()],
+                    tag_ids[(rng.next_u64() as usize) % tag_ids.len()],
+                ]
+            } else {
+                vec![]
+            };
+            let flt = TagFilter::from_tag_ids(&must, &cant, &oneof);
+            let handle = f_idx.register_filter(flt.clone());
+
+            f_idx.find_entities(c, r, &flt, &mut grid_out);
+            f_idx.find_entities_exhaustive_ref(c, r, &flt, &mut ref_out);
+            f_idx.find_entities_registered(c, r, handle, &mut reg_out);
+            let cnt = f_idx.count_entities(c, r, &flt);
+
+            assert_eq!(grid_out, ref_out, "SpatialIndex mismatch vs exhaustive ref!");
+            assert_eq!(reg_out, ref_out, "FindEntities_Registered mismatch!");
+            assert_eq!(cnt, ref_out.len(), "CountEntities mismatch!");
+        }
+
+        // 5. find_first_with_tag, unregister_filter, update_tags same-tick, radius=0 & huge radius
+        let mut s_int = TagInterner::new();
+        let t_boss = s_int.intern("epic");
+        let t_limbo = s_int.intern("INLIMBO");
+        let mut s_idx = SpatialIndex::new();
+        let mut ts1 = TagSet::new();
+        ts1.insert(t_boss);
+        s_idx.upsert(Guid(50), Vec3::new(100.0, 0.0, -50.0), &ts1);
+        s_idx.upsert(Guid(51), Vec3::new(100.0, 0.0, -50.0), &ts1);
+        assert_eq!(s_idx.find_first_with_tag(t_boss), Some(Guid(50)));
+        assert_eq!(s_idx.find_first_with_tag(t_limbo), None);
+
+        // Same-tick update_tags adds INLIMBO -> excluded immediately
+        let mut ts1_limbo = ts1.clone();
+        ts1_limbo.insert(t_limbo);
+        s_idx.update_tags(Guid(50), &ts1_limbo);
+        let flt_no_limbo = TagFilter::from_tag_ids(&[t_boss], &[t_limbo], &[]);
+        let h_reg = s_idx.register_filter(flt_no_limbo.clone());
+        s_idx.find_entities_registered(Vec3::new(100.0, 0.0, -50.0), 0.0, h_reg, &mut out);
+        assert_eq!(out, vec![Guid(51)]);
+        s_idx.unregister_filter(h_reg);
+        s_idx.find_entities_registered(Vec3::new(100.0, 0.0, -50.0), 1e6, h_reg, &mut out);
+        assert!(out.is_empty());
+        assert_eq!(s_idx.count_entities(Vec3::ZERO, 1e6, &flt_no_limbo), 1);
+    }
+
+    fn run_constraints_trimesh_and_lifecycle_suite(p: &mut dyn PhysicsBackend) {
+        let mut contacts = Vec::new();
+
+        // 1. Multiple world tile wall layers + clearing layer
+        let world_guid = Guid(900);
+        p.set_world_tile_walls(
+            world_guid,
+            collision::LAND_OCEAN_LIMITS,
+            &[TileWallSegment {
+                ax: 75.0,
+                az: -20.0,
+                bx: 75.0,
+                bz: 20.0,
+                height: 64.0,
+            }],
+        );
+        p.set_world_tile_walls(
+            world_guid,
+            collision::GROUND,
+            &[TileWallSegment {
+                ax: -75.0,
+                az: -20.0,
+                bx: -75.0,
+                bz: 20.0,
+                height: 64.0,
+            }],
+        );
+        let w = spawn_character(p, 10, 75.0, 0.5, 1.0, Vec3::new(73.0, 0.0, 0.0));
+        p.set_has_collision_callback(w, true);
+        p.set_motor_vel(w, Vec3::new(6.0, 0.0, 0.0));
+        let mut saw_world_cb = false;
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+            if contacts.iter().any(|c| {
+                (c.guid_a == Guid(10) && c.guid_b == world_guid)
+                    || (c.guid_a == world_guid && c.guid_b == Guid(10))
+            }) {
+                saw_world_cb = true;
+            }
+        }
+        assert!(
+            (p.get_position(w).x - 74.5).abs() <= 0.03,
+            "coast wall stop x={} (expected 74.5)",
+            p.get_position(w).x
+        );
+        assert!(saw_world_cb, "expected world_guid contact event on coastline wall");
+        // Clearing LAND_OCEAN_LIMITS lets character walk past x=75
+        p.set_world_tile_walls(world_guid, collision::LAND_OCEAN_LIMITS, &[]);
+        for _ in 0..10 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(p.get_position(w).x > 75.5, "clearing wall should allow passage");
+        p.remove_body(w);
+
+        // 2. SetTriangleMesh vertical wall at x=5.0
+        let mesh_b = p.create_body(Guid(20));
+        p.set_mass(mesh_b, 0.0);
+        p.set_collision_group(mesh_b, collision::OBSTACLES);
+        p.set_collision_mask(mesh_b, collision::CHARACTERS);
+        // Two triangles forming vertical quad along x=5.0, z in [-4, 4], y in [0, 4]
+        let wall_tris: [f32; 18] = [
+            5.0, 0.0, -4.0, 5.0, 0.0, 4.0, 5.0, 4.0, 4.0,
+            5.0, 0.0, -4.0, 5.0, 4.0, 4.0, 5.0, 4.0, -4.0,
+        ];
+        p.set_triangle_mesh(mesh_b, &wall_tris);
+        p.teleport(mesh_b, Vec3::ZERO);
+
+        let runner = spawn_character(p, 21, 75.0, 0.5, 1.0, Vec3::new(3.0, 0.0, 0.0));
+        p.set_motor_vel(runner, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            (p.get_position(runner).x - 4.5).abs() <= 0.03,
+            "trimesh wall stop x={} (expected 4.5)",
+            p.get_position(runner).x
+        );
+
+        // 3. SetLocalCollisionMask bypasses obstacle temporarily, None restores it
+        p.set_local_collision_mask(runner, Some(collision::WORLD));
+        for _ in 0..15 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(p.get_position(runner).x > 6.0, "local mask should bypass trimesh obstacle");
+        p.set_local_collision_mask(runner, None);
+        p.remove_body(mesh_b);
+        p.remove_body(runner);
+
+        // 4. SetCylinder obstacle (r=1.0, h=2.0) vs character capsule (r=0.5, h=1.0)
+        let cyl = p.create_body(Guid(30));
+        p.set_mass(cyl, 0.0);
+        p.set_collision_group(cyl, collision::OBSTACLES);
+        p.set_collision_mask(cyl, collision::CHARACTERS);
+        p.set_cylinder(cyl, 1.0, 2.0);
+        p.teleport(cyl, Vec3::new(20.0, 0.0, 0.0));
+        assert!((p.get_radius(cyl) - 1.0).abs() < 1e-5);
+        assert!((p.get_height(cyl) - 2.0).abs() < 1e-5);
+
+        let c_walk = spawn_character(p, 31, 75.0, 0.5, 1.0, Vec3::new(17.0, 0.0, 0.0));
+        p.set_motor_vel(c_walk, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        let d_cyl = p.get_position(c_walk).dist_xz(Vec3::new(20.0, 0.0, 0.0));
+        assert!(
+            (d_cyl - 1.5).abs() <= 0.05,
+            "cylinder stop dist={d_cyl} (expected ~1.50)"
+        );
+
+        // SetCollides(false) passes right through cylinder
+        p.set_collides(cyl, false);
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(p.get_position(c_walk).x > 21.0, "SetCollides(false) should disable collision");
+
+        // SetActive(false) freezes body motion
+        p.set_active(c_walk, false);
+        assert!(!p.is_active(c_walk));
+        let frozen_pos = p.get_position(c_walk);
+        for _ in 0..5 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert_eq!(p.get_position(c_walk), frozen_pos);
+        p.remove_body(cyl);
+        p.remove_body(c_walk);
+
+        // 5. ConstrainTo rigid follow + safe removal + P2PConstrainTo
+        let leader = spawn_character(p, 40, 75.0, 0.5, 1.0, Vec3::new(-20.0, 0.0, 0.0));
+        let follower = spawn_character(p, 41, 1.0, 0.25, 0.5, Vec3::new(-25.0, 0.0, 0.0));
+        p.set_collides(follower, false);
+        p.constrain_to(follower, Some(leader));
+        p.set_motor_vel(leader, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..5 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            p.get_position(follower).dist_xz(p.get_position(leader)) < 0.25,
+            "ConstrainTo must track leader: follower={:?} leader={:?}",
+            p.get_position(follower),
+            p.get_position(leader)
+        );
+        // Removing leader must cleanly detach constraint and reuse handle safely
+        p.remove_body(leader);
+        let reused = spawn_character(p, 42, 75.0, 0.5, 1.0, Vec3::new(50.0, 0.0, 50.0));
+        let pos_before = p.get_position(follower);
+        p.step(TICK_DT_F32, &mut contacts);
+        assert!(
+            p.get_position(follower).dist_xz(pos_before) < 0.1,
+            "removed target constraint must not jump to reused handle!"
+        );
+        p.remove_body(follower);
+        p.remove_body(reused);
+
+        // P2PConstrainTo tethers dynamic anchor + satellite together
+        let anchor = spawn_character(p, 50, 0.0, 0.5, 1.0, Vec3::new(0.0, 0.0, 30.0));
+        let tether = spawn_character(p, 51, 10.0, 0.5, 1.0, Vec3::new(2.0, 0.0, 30.0));
+        p.set_damping(tether, 0.0);
+        p.p2p_constrain_to(tether, Some(anchor));
+        p.set_p2p_pivots(tether, Vec3::new(-1.5, 0.0, 0.0), Vec3::ZERO);
+        for _ in 0..10 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            p.get_position(tether).dist_xz(Vec3::new(1.5, 0.0, 30.0)) < 0.35,
+            "P2P tether pos={:?} expected near (1.5, 0, 30)",
+            p.get_position(tether)
+        );
+        p.remove_body(anchor);
+        p.remove_body(tether);
+
+        // 6. SetMotorVelExternal without active motor: constant drift even with damping=0
+        let wind_item = spawn_character(p, 60, 10.0, 0.5, 1.0, Vec3::new(0.0, 0.0, -30.0));
+        p.set_damping(wind_item, 0.0);
+        p.set_motor_vel_external(wind_item, Vec3::new(3.0, 0.0, 0.0));
+        for _ in 0..10 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            (p.get_velocity(wind_item).x - 3.0).abs() < 0.05,
+            "external wind without motor must not accelerate infinitely: vx={}",
+            p.get_velocity(wind_item).x
+        );
+        assert!(
+            (p.get_position(wind_item).x - 1.0).abs() < 0.05,
+            "10 ticks at 3 u/s should move 1.0u: x={}",
+            p.get_position(wind_item).x
+        );
+    }
+
+    #[test]
+    fn fast_constraints_trimesh_and_lifecycle() {
+        let mut fast = FastDstPhysics::default();
+        run_constraints_trimesh_and_lifecycle_suite(&mut fast);
+    }
+
+    #[test]
+    fn fast_broadphase_stress_and_determinism() {
+        let mut base = FastDstPhysics::default();
+        let mut rng = DeterministicRng::seed_from_u64(0x1337_BEEF_4242);
+        let mut handles = Vec::new();
+        // 40 static pillars + 60 dynamic moving characters (> BROADPHASE_THRESHOLD = 24)
+        for i in 0..40u32 {
+            let x = (rng.next_f64() as f32 - 0.5) * 40.0;
+            let z = (rng.next_f64() as f32 - 0.5) * 40.0;
+            spawn_pillar(&mut base, 1000 + i, 1.2, 2.0, Vec3::new(x, 0.0, z));
+        }
+        for i in 0..60u32 {
+            let x = (rng.next_f64() as f32 - 0.5) * 35.0;
+            let z = (rng.next_f64() as f32 - 0.5) * 35.0;
+            let h = spawn_character(&mut base, 2000 + i, 75.0, 0.5, 1.0, Vec3::new(x, 0.0, z));
+            base.set_has_collision_callback(h, true);
+            base.set_rotation_rad(h, (rng.next_f64() as f32) * std::f32::consts::TAU);
+            base.set_motor_vel(h, Vec3::new(6.0, 0.0, 0.0));
+            handles.push(h);
+        }
+
+        let mut run_a = base.clone();
+        let mut run_b = base.clone();
+        let mut ca = Vec::new();
+        let mut cb = Vec::new();
+        for _ in 0..40 {
+            run_a.step(TICK_DT_F32, &mut ca);
+            run_b.step(TICK_DT_F32, &mut cb);
+            assert_eq!(ca, cb, "broadphase contact stream must be bit-deterministic");
+        }
+        for &h in &handles {
+            let pa = run_a.get_position(h);
+            let pb = run_b.get_position(h);
+            assert_eq!(pa.x.to_bits(), pb.x.to_bits());
+            assert_eq!(pa.y.to_bits(), pb.y.to_bits());
+            assert_eq!(pa.z.to_bits(), pb.z.to_bits());
+            assert!(pa.x.is_finite() && pa.z.is_finite());
+        }
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_motor_and_damping_live_calibrated() {
+        let mut bt = Bullet3Backend::default();
+        run_motor_and_damping_suite(&mut bt);
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_constraints_trimesh_and_lifecycle() {
+        let mut bt = Bullet3Backend::default();
+        run_constraints_trimesh_and_lifecycle_suite(&mut bt);
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn differential_parity_fast_vs_bullet3() {
+        // 1. Free motion & damping = 0.9 decay parity
+        let mut fast = FastDstPhysics::default();
+        let mut bt = Bullet3Backend::default();
+        let mut cf = Vec::new();
+        let mut cb = Vec::new();
+
+        let bf = spawn_character(&mut fast, 1, 75.0, 0.5, 1.0, Vec3::ZERO);
+        let bb = spawn_character(&mut bt, 1, 75.0, 0.5, 1.0, Vec3::ZERO);
+        fast.set_damping(bf, 0.9);
+        bt.set_damping(bb, 0.9);
+        fast.set_vel(bf, Vec3::new(6.0, 0.0, 0.0));
+        bt.set_vel(bb, Vec3::new(6.0, 0.0, 0.0));
+        for t in 0..15 {
+            fast.step(TICK_DT_F32, &mut cf);
+            bt.step(TICK_DT_F32, &mut cb);
+            let pf = fast.get_position(bf);
+            let pb = bt.get_position(bb);
+            assert!(
+                pf.dist(pb) <= 0.02,
+                "tick {t} damping=0.9 pos mismatch: fast={pf:?} bullet={pb:?}"
+            );
+        }
+
+        // 2. Airborne item launch + ground bounce parity (g=-40, ground e=0.5, f=1.0)
+        // Airborne flight (ticks 0..16, before ground touch) matches to <= 0.02u;
+        // post-bounce settling X & Y also agree cleanly (transient 1-substep impact dip in Bullet).
+        let mut fast2 = FastDstPhysics::default();
+        let mut bt2 = Bullet3Backend::default();
+        let if_h = spawn_inventory_item(&mut fast2, 10, Vec3::new(0.0, 1.0, 0.0));
+        let ib_h = spawn_inventory_item(&mut bt2, 10, Vec3::new(0.0, 1.0, 0.0));
+        fast2.set_vel(if_h, Vec3::new(5.0, 10.0, 0.0));
+        bt2.set_vel(ib_h, Vec3::new(5.0, 10.0, 0.0));
+        let mut fast_bounced = false;
+        let mut bt_bounced = false;
+        let mut prev_vy_f = 10.0f32;
+        let mut prev_vy_b = 10.0f32;
+        for t in 0..40 {
+            fast2.step(TICK_DT_F32, &mut cf);
+            bt2.step(TICK_DT_F32, &mut cb);
+            let pf = fast2.get_position(if_h);
+            let pb = bt2.get_position(ib_h);
+            if t < 16 {
+                assert!(
+                    pf.dist(pb) <= 0.02,
+                    "tick {t} airborne arc mismatch: fast={pf:?} bullet={pb:?}"
+                );
+            }
+            let vyf = fast2.get_velocity(if_h).y;
+            let vyb = bt2.get_velocity(ib_h).y;
+            if prev_vy_f < -5.0 && vyf > 1.0 {
+                fast_bounced = true;
+            }
+            if prev_vy_b < -5.0 && vyb > 1.0 {
+                bt_bounced = true;
+            }
+            prev_vy_f = vyf;
+            prev_vy_b = vyb;
+        }
+        assert!(fast_bounced && bt_bounced, "both backends must bounce on Y=0 ground");
+        let final_pf = fast2.get_position(if_h);
+        let final_pb = bt2.get_position(ib_h);
+        assert!(
+            (final_pf.y - final_pb.y).abs() <= 0.02,
+            "settled Y mismatch: fast={final_pf:?} bullet={final_pb:?}"
+        );
+
+        // 2b. Falling rock with damping=0.9 parity (g=-40, terminal vy ~ -16.92)
+        let mut fast2b = FastDstPhysics::default();
+        let mut bt2b = Bullet3Backend::default();
+        let setup_rock = |p: &mut dyn PhysicsBackend| {
+            let r = p.create_body(Guid(11));
+            p.set_mass(r, 1.0);
+            p.set_damping(r, 0.9);
+            p.set_collision_group(r, collision::ITEMS);
+            p.set_collision_mask(r, collision::GROUND);
+            p.set_sphere(r, 0.5);
+            p.teleport(r, Vec3::new(0.0, 35.0, 0.0));
+            r
+        };
+        let rf = setup_rock(&mut fast2b);
+        let rb = setup_rock(&mut bt2b);
+        for t in 0..30 {
+            fast2b.step(TICK_DT_F32, &mut cf);
+            bt2b.step(TICK_DT_F32, &mut cb);
+            let pf = fast2b.get_position(rf);
+            let pb = bt2b.get_position(rb);
+            assert!(
+                (pf.y - pb.y).abs() <= 0.02,
+                "tick {t} falling rock parity mismatch: fast={:.4} bullet={:.4}",
+                pf.y,
+                pb.y
+            );
+        }
+
+        // 3. Wilson (r=0.5, h=1) vs pillar_ruins (r=2.35, h=2) 3D capsule tucking parity
+        let mut fast3 = FastDstPhysics::default();
+        let mut bt3 = Bullet3Backend::default();
+        let wf = spawn_character(&mut fast3, 1, 75.0, 0.5, 1.0, Vec3::new(-4.0, 0.0, 0.0));
+        let wb = spawn_character(&mut bt3, 1, 75.0, 0.5, 1.0, Vec3::new(-4.0, 0.0, 0.0));
+        spawn_pillar(&mut fast3, 2, 2.35, 2.0, Vec3::ZERO);
+        spawn_pillar(&mut bt3, 2, 2.35, 2.0, Vec3::ZERO);
+        fast3.set_motor_vel(wf, Vec3::new(6.0, 0.0, 0.0));
+        bt3.set_motor_vel(wb, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..25 {
+            fast3.step(TICK_DT_F32, &mut cf);
+            bt3.step(TICK_DT_F32, &mut cb);
+        }
+        let df = fast3.get_position(wf).dist_xz(Vec3::ZERO);
+        let db = bt3.get_position(wb).dist_xz(Vec3::ZERO);
+        assert!(
+            (df - db).abs() <= 0.02,
+            "Wilson-vs-pillar resting parity failed: fast={df:.4} bullet={db:.4}"
+        );
+
+        // 4. Ancient Guardian 17 u/s pillar charge parity (resting 4.10u & life=1 v^2 >= 42!)
+        let mut fast4 = FastDstPhysics::default();
+        let mut bt4 = Bullet3Backend::default();
+        let setup_ag = |p: &mut dyn PhysicsBackend| {
+            let ag = p.create_body(Guid(100));
+            p.set_mass(ag, 1000.0);
+            p.set_friction(ag, 0.0);
+            p.set_damping(ag, 5.0);
+            p.set_collision_group(ag, collision::GIANTS);
+            p.set_collision_mask(
+                ag,
+                collision::WORLD | collision::OBSTACLES | collision::CHARACTERS | collision::GIANTS,
+            );
+            p.set_capsule(ag, 1.75, 4.0);
+            p.set_has_collision_callback(ag, true);
+            p.teleport(ag, Vec3::new(-10.0, 0.0, 0.0));
+            p.set_motor_vel(ag, Vec3::new(17.0, 0.0, 0.0));
+            spawn_pillar(p, 200, 2.35, 2.0, Vec3::ZERO);
+            ag
+        };
+        let agf = setup_ag(&mut fast4);
+        let agb = setup_ag(&mut bt4);
+
+        let mut hit_tick_f = None;
+        let mut hit_tick_b = None;
+        let mut vsq_f = 0.0f32;
+        let mut vsq_b = 0.0f32;
+        for t in 0..25 {
+            fast4.step(TICK_DT_F32, &mut cf);
+            bt4.step(TICK_DT_F32, &mut cb);
+            if hit_tick_f.is_none() {
+                if let Some(ev) = cf.iter().find(|c| c.guid_a == Guid(100) && c.guid_b == Guid(200) && c.lifetime_in_frames == 1) {
+                    hit_tick_f = Some(t);
+                    vsq_f = ev.pre_vel_a.length_sq();
+                }
+            }
+            if hit_tick_b.is_none() {
+                if let Some(ev) = cb.iter().find(|c| c.guid_a == Guid(100) && c.guid_b == Guid(200) && c.lifetime_in_frames == 1) {
+                    hit_tick_b = Some(t);
+                    vsq_b = ev.pre_vel_a.length_sq();
+                }
+            }
+        }
+        assert_eq!(hit_tick_f, hit_tick_b, "AG impact tick mismatch: fast={hit_tick_f:?} bullet={hit_tick_b:?}");
+        assert!(vsq_f >= 42.0 && vsq_b >= 42.0, "life=1 v^2 mismatch: fast={vsq_f} bullet={vsq_b}");
+        let ag_df = fast4.get_position(agf).dist_xz(Vec3::ZERO);
+        let ag_db = bt4.get_position(agb).dist_xz(Vec3::ZERO);
+        assert!(
+            (ag_df - ag_db).abs() <= 0.02 && (ag_df - 4.10).abs() <= 0.02,
+            "AG resting parity failed: fast={ag_df:.4} bullet={ag_db:.4}"
+        );
+
+        // 5. Glancing slide around pillar (+1.5u Z offset, 6 u/s +X; live #17 §5.4)
+        let mut fast5 = FastDstPhysics::default();
+        let mut bt5 = Bullet3Backend::default();
+        let gf = spawn_character(&mut fast5, 1, 75.0, 0.5, 1.0, Vec3::new(-4.0, 0.0, 1.5));
+        let gb = spawn_character(&mut bt5, 1, 75.0, 0.5, 1.0, Vec3::new(-4.0, 0.0, 1.5));
+        spawn_pillar(&mut fast5, 2, 2.35, 2.0, Vec3::ZERO);
+        spawn_pillar(&mut bt5, 2, 2.35, 2.0, Vec3::ZERO);
+        fast5.set_motor_vel(gf, Vec3::new(6.0, 0.0, 0.0));
+        bt5.set_motor_vel(gb, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..35 {
+            fast5.step(TICK_DT_F32, &mut cf);
+            bt5.step(TICK_DT_F32, &mut cb);
+        }
+        let pgf = fast5.get_position(gf);
+        let pgb = bt5.get_position(gb);
+        assert!(pgf.z > 2.2 && pgb.z > 2.2, "both must slide smoothly in +Z: fast={pgf:?} bullet={pgb:?}");
+        assert!(
+            (pgf.dist_xz(Vec3::ZERO) - pgb.dist_xz(Vec3::ZERO)).abs() <= 0.05,
+            "glancing slide radial parity mismatch: fast={pgf:?} bullet={pgb:?}"
+        );
+
+        // 6. Character-vs-character pushing & SetTempMass0 parity (live #17 §5.4)
+        let mut fast6 = FastDstPhysics::default();
+        let mut bt6 = Bullet3Backend::default();
+        let pf_a = spawn_character(&mut fast6, 1, 75.0, 0.5, 1.0, Vec3::new(-2.0, 0.0, 0.0));
+        let pf_b = spawn_character(&mut fast6, 2, 75.0, 0.5, 1.0, Vec3::ZERO);
+        let pb_a = spawn_character(&mut bt6, 1, 75.0, 0.5, 1.0, Vec3::new(-2.0, 0.0, 0.0));
+        let pb_b = spawn_character(&mut bt6, 2, 75.0, 0.5, 1.0, Vec3::ZERO);
+        fast6.set_motor_vel(pf_a, Vec3::new(6.0, 0.0, 0.0));
+        bt6.set_motor_vel(pb_a, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..25 {
+            fast6.step(TICK_DT_F32, &mut cf);
+            bt6.step(TICK_DT_F32, &mut cb);
+        }
+        // Both pushers shove target forward and maintain ~1.0u contact separation
+        assert!(fast6.get_position(pf_b).x > 1.5 && bt6.get_position(pb_b).x > 1.5);
+        assert!(
+            (fast6.get_position(pf_a).dist_xz(fast6.get_position(pf_b)) - 1.0).abs() <= 0.05
+                && (bt6.get_position(pb_a).dist_xz(bt6.get_position(pb_b)) - 1.0).abs() <= 0.05
+        );
+        // SetTempMass0(true) makes target immovable in both backends
+        fast6.set_temp_mass0(pf_b, true);
+        bt6.set_temp_mass0(pb_b, true);
+        let lock_f = fast6.get_position(pf_b);
+        let lock_b = bt6.get_position(pb_b);
+        for _ in 0..10 {
+            fast6.step(TICK_DT_F32, &mut cf);
+            bt6.step(TICK_DT_F32, &mut cb);
+        }
+        assert_eq!(fast6.get_position(pf_b), lock_f);
+        assert_eq!(bt6.get_position(pb_b), lock_b);
+
+        // 7. Static world coastline tile wall parity (x = 75.0 -> stops at 74.50 ± 0.02)
+        let mut fast7 = FastDstPhysics::default();
+        let mut bt7 = Bullet3Backend::default();
+        let wall_seg = [TileWallSegment {
+            ax: 75.0,
+            az: -20.0,
+            bx: 75.0,
+            bz: 20.0,
+            height: 64.0,
+        }];
+        fast7.set_world_tile_walls(Guid(999), collision::LAND_OCEAN_LIMITS, &wall_seg);
+        bt7.set_world_tile_walls(Guid(999), collision::LAND_OCEAN_LIMITS, &wall_seg);
+        let cf7 = spawn_character(&mut fast7, 7, 75.0, 0.5, 1.0, Vec3::new(73.0, 0.0, 0.0));
+        let cb7 = spawn_character(&mut bt7, 7, 75.0, 0.5, 1.0, Vec3::new(73.0, 0.0, 0.0));
+        fast7.set_motor_vel(cf7, Vec3::new(6.0, 0.0, 0.0));
+        bt7.set_motor_vel(cb7, Vec3::new(6.0, 0.0, 0.0));
+        for _ in 0..20 {
+            fast7.step(TICK_DT_F32, &mut cf);
+            bt7.step(TICK_DT_F32, &mut cb);
+        }
+        let xf7 = fast7.get_position(cf7).x;
+        let xb7 = bt7.get_position(cb7).x;
+        assert!(
+            (xf7 - 74.5).abs() <= 0.02 && (xb7 - 74.5).abs() <= 0.02 && (xf7 - xb7).abs() <= 0.02,
+            "coast wall parity mismatch: fast={xf7:.4} bullet={xb7:.4}"
+        );
+    }
+}

@@ -1,0 +1,1218 @@
+//! Pure-Rust DST-calibrated `FastDstPhysics` backend (`Clone`-able `<1 us` resets).
+//!
+//! Calibrated against live macOS DST build `768999` (`LIVE_DST_MEASUREMENTS.md` §5):
+//! - Fixed `2 × (1/60 s)` substeps per 30 Hz sim tick (`substeps_per_tick = 2`)
+//! - Exact gravity `g = -40.0 u/s^2`, ground `Y = 0` (`restitution = 0.5`, `friction = 1.0`)
+//! - Exact upstream Bullet linear damping: `v *= (1 - damping.clamp(0, 1))^(1/60)`
+//! - Exact local-to-world motor transform + `SetMotorVelOverride` + additive `SetMotorVelExternal`
+//! - Exact 3D vertical capsule-interval gap:
+//!   `dy = max(0, max(y1_lo, y2_lo) - min(y1_hi, y2_hi))`, `d_horiz = sqrt((r1+r2)^2 - dy^2)`
+//!   reproducing BOTH Wilson-vs-pillar (`~2.75u`) AND minotaur-vs-pillar (`4.10u`)!
+//! - Persistent manifold `lifetime_in_frames` with `life == 1` pre-impact velocity capture.
+
+use crate::{BodyHandle, CollisionShape, ContactEvent, PhysicsBackend, PhysicsCalibration};
+use dst_core::{collision, Guid, TileWallSegment, Vec3};
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+const BROADPHASE_CELL: f32 = 8.0;
+const INV_BROADPHASE_CELL: f32 = 1.0 / BROADPHASE_CELL;
+const WALL_CELL: f32 = 8.0;
+const INV_WALL_CELL: f32 = 1.0 / WALL_CELL;
+/// Small scenes skip broadphase hashing completely for sub-microsecond combat/AG rollouts.
+const BROADPHASE_THRESHOLD: usize = 24;
+
+#[derive(Clone, Debug)]
+struct FastBody {
+    guid: Guid,
+    alive: bool,
+    active: bool,
+    collides: bool,
+    dont_remove_on_sleep: bool,
+    disable_sleep_deactivation: bool,
+    has_callback: bool,
+
+    shape: CollisionShape,
+    radius: f32,
+    height: f32,
+
+    mass: f32,
+    inv_mass: f32,
+    temp_mass0: bool,
+    friction: f32,
+    damping: f32,
+    restitution: f32,
+
+    group: u32,
+    mask: u32,
+    local_mask: Option<u32>,
+
+    pos: Vec3,
+    yaw_rad: f32,
+    vel: Vec3,
+    pre_vel: Vec3,
+
+    motor_active: bool,
+    motor_local: Vec3,
+    motor_override: Option<Vec3>,
+    motor_external: Vec3,
+
+    constrain_to: Option<BodyHandle>,
+    p2p_target: Option<BodyHandle>,
+    p2p_pivot_a: Vec3,
+    p2p_pivot_b: Vec3,
+}
+
+impl FastBody {
+    fn new(guid: Guid) -> Self {
+        Self {
+            guid,
+            alive: true,
+            active: true,
+            collides: true,
+            dont_remove_on_sleep: false,
+            disable_sleep_deactivation: false,
+            has_callback: false,
+            shape: CollisionShape::None,
+            radius: 0.0,
+            height: 0.0,
+            mass: 0.0,
+            inv_mass: 0.0,
+            temp_mass0: false,
+            friction: 0.0,
+            damping: 0.0,
+            restitution: 0.0,
+            group: 0,
+            mask: 0,
+            local_mask: None,
+            pos: Vec3::ZERO,
+            yaw_rad: 0.0,
+            vel: Vec3::ZERO,
+            pre_vel: Vec3::ZERO,
+            motor_active: false,
+            motor_local: Vec3::ZERO,
+            motor_override: None,
+            motor_external: Vec3::ZERO,
+            constrain_to: None,
+            p2p_target: None,
+            p2p_pivot_a: Vec3::ZERO,
+            p2p_pivot_b: Vec3::ZERO,
+        }
+    }
+
+    #[inline]
+    fn eff_mask(&self) -> u32 {
+        self.local_mask.unwrap_or(self.mask)
+    }
+
+    #[inline]
+    fn eff_inv_mass(&self) -> f32 {
+        if self.temp_mass0 || self.mass <= 0.0 {
+            0.0
+        } else {
+            self.inv_mass
+        }
+    }
+
+    #[inline]
+    fn has_shape(&self) -> bool {
+        !matches!(self.shape, CollisionShape::None)
+    }
+
+    /// Ground-aligned vertical core segment `[y_lo, y_hi]` matching Bullet's upright primitives:
+    /// - Capsule(r, h): hemisphere centers at `[y + r, y + r + h]`
+    /// - Sphere(r): center at `[y + r, y + r]`
+    /// - Cylinder(r, h): body height `[y, y + h]` (cylinder vs capsule uses flat top/bottom caps)
+    #[inline]
+    fn vertical_core_interval(&self) -> (f32, f32) {
+        match self.shape {
+            CollisionShape::Capsule { radius, height } => {
+                (self.pos.y + radius, self.pos.y + radius + height)
+            }
+            CollisionShape::Sphere { radius } => (self.pos.y + radius, self.pos.y + radius),
+            CollisionShape::Cylinder { height, .. } => (self.pos.y, self.pos.y + height),
+            CollisionShape::TriangleMesh { .. } => (self.pos.y, self.pos.y + self.height),
+            CollisionShape::None => (self.pos.y, self.pos.y),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RawContact {
+    guid_a: Guid,
+    guid_b: Guid,
+    pos_a: Vec3,
+    pos_b: Vec3,
+    normal_b: Vec3,
+    pre_a: Vec3,
+    pre_b: Vec3,
+    post_a: Vec3,
+    post_b: Vec3,
+}
+
+#[derive(Clone, Debug)]
+struct TriMeshCollider {
+    /// Deduplicated 2D wall segments extracted from triangle edges for fast XZ collision.
+    segments: Vec<TileWallSegment>,
+    max_radius: f32,
+    max_height: f32,
+}
+
+#[derive(Clone, Debug)]
+struct TileWallLayer {
+    world_guid: Guid,
+    segments: Vec<TileWallSegment>,
+    grid: FxHashMap<(i32, i32), SmallVec<[u32; 4]>>,
+}
+
+impl TileWallLayer {
+    fn new(world_guid: Guid, segments: Vec<TileWallSegment>) -> Self {
+        let mut grid: FxHashMap<(i32, i32), SmallVec<[u32; 4]>> =
+            FxHashMap::with_capacity_and_hasher(segments.len(), Default::default());
+        for (idx, s) in segments.iter().enumerate() {
+            let min_cx = (s.ax.min(s.bx) * INV_WALL_CELL).floor() as i32;
+            let max_cx = (s.ax.max(s.bx) * INV_WALL_CELL).floor() as i32;
+            let min_cz = (s.az.min(s.bz) * INV_WALL_CELL).floor() as i32;
+            let max_cz = (s.az.max(s.bz) * INV_WALL_CELL).floor() as i32;
+            for cz in min_cz..=max_cz {
+                for cx in min_cx..=max_cx {
+                    grid.entry((cx, cz)).or_default().push(idx as u32);
+                }
+            }
+        }
+        Self {
+            world_guid,
+            segments,
+            grid,
+        }
+    }
+}
+
+/// Fast, bit-deterministic, `Clone`-able pure-Rust physics backend calibrated to live DST build `768999`.
+#[derive(Clone, Debug)]
+pub struct FastDstPhysics {
+    cal: PhysicsCalibration,
+    bodies: Vec<FastBody>, // index 0 reserved so BodyHandle(1..) is always non-zero
+    free_handles: Vec<u32>,
+    meshes: Vec<TriMeshCollider>,
+    tile_walls: FxHashMap<u32, TileWallLayer>,
+    contacts_prev: FxHashMap<u64, i32>,
+    contacts_curr: FxHashMap<u64, i32>,
+    // Reusable scratch buffers to keep step() allocation-free on steady state
+    active_list: Vec<usize>,
+    broad_grid: FxHashMap<(i32, i32), SmallVec<[usize; 8]>>,
+    candidate_pairs: Vec<(usize, usize)>,
+}
+
+impl Default for FastDstPhysics {
+    fn default() -> Self {
+        Self::new(PhysicsCalibration::default())
+    }
+}
+
+impl FastDstPhysics {
+    pub fn new(cal: PhysicsCalibration) -> Self {
+        Self {
+            cal,
+            bodies: vec![FastBody {
+                alive: false,
+                ..FastBody::new(Guid::INVALID)
+            }],
+            free_handles: Vec::new(),
+            meshes: Vec::new(),
+            tile_walls: FxHashMap::default(),
+            contacts_prev: FxHashMap::default(),
+            contacts_curr: FxHashMap::default(),
+            active_list: Vec::with_capacity(128),
+            broad_grid: FxHashMap::default(),
+            candidate_pairs: Vec::with_capacity(256),
+        }
+    }
+
+    pub fn calibration(&self) -> PhysicsCalibration {
+        self.cal
+    }
+
+    #[inline]
+    fn body(&self, h: BodyHandle) -> Option<&FastBody> {
+        self.bodies.get(h.0 as usize).filter(|b| b.alive)
+    }
+
+    #[inline]
+    fn body_mut(&mut self, h: BodyHandle) -> Option<&mut FastBody> {
+        self.bodies.get_mut(h.0 as usize).filter(|b| b.alive)
+    }
+
+    #[inline]
+    fn pair_key(ga: Guid, gb: Guid) -> u64 {
+        let a = ga.raw() as u64;
+        let b = gb.raw() as u64;
+        if a <= b {
+            (a << 32) | b
+        } else {
+            (b << 32) | a
+        }
+    }
+
+    fn record_contact(&mut self, c: RawContact, out_sub: &mut Vec<ContactEvent>) {
+        let key = Self::pair_key(c.guid_a, c.guid_b);
+        if self.contacts_curr.contains_key(&key) {
+            return;
+        }
+        let life = self.contacts_prev.get(&key).copied().unwrap_or(0) + 1;
+        self.contacts_curr.insert(key, life);
+        let (va, vb) = if life == 1 {
+            (c.pre_a, c.pre_b)
+        } else {
+            (c.post_a, c.post_b)
+        };
+        if c.guid_a <= c.guid_b {
+            out_sub.push(ContactEvent {
+                guid_a: c.guid_a,
+                guid_b: c.guid_b,
+                world_pos_on_a: c.pos_a,
+                world_pos_on_b: c.pos_b,
+                world_normal_on_b: c.normal_b,
+                lifetime_in_frames: life,
+                pre_vel_a: va,
+                pre_vel_b: vb,
+            });
+        } else {
+            out_sub.push(ContactEvent {
+                guid_a: c.guid_b,
+                guid_b: c.guid_a,
+                world_pos_on_a: c.pos_b,
+                world_pos_on_b: c.pos_a,
+                world_normal_on_b: -c.normal_b,
+                lifetime_in_frames: life,
+                pre_vel_a: vb,
+                pre_vel_b: va,
+            });
+        }
+    }
+
+    /// Computes horizontal contact threshold between two primitive shapes accounting for 3D vertical
+    /// hemisphere tucking (`LIVE_DST_MEASUREMENTS.md` §5.4).
+    #[inline]
+    fn primitive_contact_dist(a: &FastBody, b: &FastBody) -> Option<(f32, f32)> {
+        let r_sum = a.radius + b.radius;
+        if r_sum <= 0.0 {
+            return None;
+        }
+        let (a_lo, a_hi) = a.vertical_core_interval();
+        let (b_lo, b_hi) = b.vertical_core_interval();
+
+        let is_cyl_a = matches!(a.shape, CollisionShape::Cylinder { .. });
+        let is_cyl_b = matches!(b.shape, CollisionShape::Cylinder { .. });
+
+        let dy = if is_cyl_a && is_cyl_b {
+            // Cylinder-vs-cylinder: check vertical AABB overlap `[y, y+h]`
+            if a_hi < b_lo || b_hi < a_lo {
+                return None;
+            }
+            0.0
+        } else if is_cyl_a {
+            // Cylinder [a_lo, a_hi] vs Capsule/Sphere core [b_lo, b_hi] with cap radius b.radius
+            let gap = (b_lo - a_hi).max(a_lo - b_hi).max(0.0);
+            if gap >= b.radius {
+                return None;
+            }
+            // Cylinder rim edge is sharp vertically; horizontal clearance is full a.radius + sqrt(b.r^2 - gap^2)
+            let eff_rb = (b.radius * b.radius - gap * gap).sqrt();
+            let contact_y = b_lo.clamp(a_lo, a_hi);
+            return Some((a.radius + eff_rb, contact_y));
+        } else if is_cyl_b {
+            let gap = (a_lo - b_hi).max(b_lo - a_hi).max(0.0);
+            if gap >= a.radius {
+                return None;
+            }
+            let eff_ra = (a.radius * a.radius - gap * gap).sqrt();
+            let contact_y = a_lo.clamp(b_lo, b_hi);
+            return Some((b.radius + eff_ra, contact_y));
+        } else {
+            // Capsule/Sphere vs Capsule/Sphere: exact closest vertical distance between core segments
+            (a_lo.max(b_lo) - a_hi.min(b_hi)).max(0.0)
+        };
+
+        if dy >= r_sum {
+            return None;
+        }
+        let d_horiz = (r_sum * r_sum - dy * dy).sqrt();
+        // Contact height lies in the overlap interval (or midpoint of vertical gap)
+        let contact_y = 0.5 * (a_lo.max(b_lo) + a_hi.min(b_hi));
+        Some((d_horiz, contact_y))
+    }
+
+    fn build_candidate_pairs(&mut self) {
+        self.candidate_pairs.clear();
+        let n = self.active_list.len();
+        if n <= BROADPHASE_THRESHOLD {
+            for ai in 0..n {
+                let i = self.active_list[ai];
+                for bi in (ai + 1)..n {
+                    let j = self.active_list[bi];
+                    self.candidate_pairs.push((i, j));
+                }
+            }
+            return;
+        }
+
+        self.broad_grid.clear();
+        for &idx in &self.active_list {
+            let b = &self.bodies[idx];
+            let r = b.radius + 0.1;
+            let min_cx = ((b.pos.x - r) * INV_BROADPHASE_CELL).floor() as i32;
+            let max_cx = ((b.pos.x + r) * INV_BROADPHASE_CELL).floor() as i32;
+            let min_cz = ((b.pos.z - r) * INV_BROADPHASE_CELL).floor() as i32;
+            let max_cz = ((b.pos.z + r) * INV_BROADPHASE_CELL).floor() as i32;
+            for cz in min_cz..=max_cz {
+                for cx in min_cx..=max_cx {
+                    self.broad_grid.entry((cx, cz)).or_default().push(idx);
+                }
+            }
+        }
+        for bucket in self.broad_grid.values() {
+            let m = bucket.len();
+            for ai in 0..m {
+                let i = bucket[ai];
+                for bi in (ai + 1)..m {
+                    let j = bucket[bi];
+                    let pair = if i < j { (i, j) } else { (j, i) };
+                    self.candidate_pairs.push(pair);
+                }
+            }
+        }
+        self.candidate_pairs.sort_unstable();
+        self.candidate_pairs.dedup();
+    }
+
+    fn step_one_substep(&mut self, sub_dt: f32, out_contacts: &mut Vec<ContactEvent>) {
+        self.contacts_curr.clear();
+        self.active_list.clear();
+
+        // 1. Gather active bodies & advance motors / gravity / Bullet damping
+        for idx in 1..self.bodies.len() {
+            let b = &mut self.bodies[idx];
+            if !b.alive || !b.active {
+                continue;
+            }
+            if b.has_shape() && b.collides {
+                self.active_list.push(idx);
+            }
+            let inv_m = b.eff_inv_mass();
+            if inv_m == 0.0 {
+                b.vel = Vec3::ZERO;
+                b.pre_vel = Vec3::ZERO;
+                continue;
+            }
+
+            let has_ext = b.motor_external.length_sq() > 0.0;
+            if let Some(ov) = b.motor_override {
+                let vw = ov.local_to_world_vel(b.yaw_rad) + b.motor_external;
+                b.vel.x = vw.x;
+                b.vel.z = vw.z;
+                if ov.y != 0.0 || b.motor_external.y != 0.0 || b.pos.y <= 0.001 {
+                    b.vel.y = vw.y;
+                } else {
+                    b.vel.y += self.cal.gravity_y * sub_dt;
+                }
+            } else if b.motor_active {
+                let vw = b.motor_local.local_to_world_vel(b.yaw_rad) + b.motor_external;
+                b.vel.x = vw.x;
+                b.vel.z = vw.z;
+                if b.motor_local.y != 0.0 || b.motor_external.y != 0.0 || b.pos.y <= 0.001 {
+                    b.vel.y = vw.y;
+                } else {
+                    b.vel.y += self.cal.gravity_y * sub_dt;
+                }
+            } else if has_ext {
+                b.vel.x = b.motor_external.x;
+                b.vel.z = b.motor_external.z;
+                if b.motor_external.y != 0.0 || b.pos.y <= 0.001 {
+                    b.vel.y = b.motor_external.y;
+                } else {
+                    b.vel.y += self.cal.gravity_y * sub_dt;
+                }
+            } else {
+                // Free dynamics: gravity + unmodified Bullet [0, 1] linear damping!
+                let on_ground = (b.eff_mask() & collision::GROUND) != 0 && b.pos.y <= 0.0 && b.vel.y <= 0.0;
+                if !on_ground {
+                    b.vel.y += self.cal.gravity_y * sub_dt;
+                }
+                let d_clamped = b.damping.clamp(0.0, 1.0);
+                if d_clamped >= 1.0 {
+                    b.vel = Vec3::ZERO;
+                } else if d_clamped > 0.0 {
+                    let f = (1.0 - d_clamped).powf(sub_dt);
+                    b.vel.x *= f;
+                    b.vel.y *= f;
+                    b.vel.z *= f;
+                }
+            }
+
+            // Capture pre-impact velocity BEFORE collision impulse resolution (live #17 §5.4)
+            b.pre_vel = b.vel;
+            b.pos += b.vel * sub_dt;
+
+            // Ground plane Y = 0
+            if (b.eff_mask() & collision::GROUND) != 0 && b.pos.y <= 0.0 {
+                b.pos.y = 0.0;
+                if b.vel.y < 0.0 {
+                    let e = self.cal.ground_restitution * b.restitution;
+                    let bounce = -b.vel.y * e;
+                    // Small resting threshold prevents micro-bounces forever
+                    b.vel.y = if bounce > 0.25 { bounce } else { 0.0 };
+                }
+                // Ground friction when sliding freely (no motor/override)
+                if !b.motor_active && b.motor_override.is_none() && b.friction > 0.0 {
+                    let spd_xz = b.vel.length_xz();
+                    if spd_xz > 0.0 {
+                        let decel = self.cal.ground_friction * b.friction * (-self.cal.gravity_y) * sub_dt;
+                        if spd_xz <= decel {
+                            b.vel.x = 0.0;
+                            b.vel.z = 0.0;
+                        } else {
+                            let scale = (spd_xz - decel) / spd_xz;
+                            b.vel.x *= scale;
+                            b.vel.z *= scale;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Apply ConstrainTo rigid follow locks
+        for idx in 1..self.bodies.len() {
+            let Some(target_h) = self.bodies[idx].constrain_to else {
+                continue;
+            };
+            if !self.bodies[idx].alive || !self.bodies[idx].active {
+                continue;
+            }
+            if let Some(tpos) = self.body(target_h).map(|t| t.pos) {
+                self.bodies[idx].pos = tpos;
+            }
+        }
+
+        // 3. Body-vs-body collisions (2 Gauss-Seidel iterations)
+        self.build_candidate_pairs();
+        let mut sub_events: Vec<ContactEvent> = Vec::new();
+        let n_pairs = self.candidate_pairs.len();
+
+        for iter in 0..2 {
+            for p_idx in 0..n_pairs {
+                let (i, j) = self.candidate_pairs[p_idx];
+                let (ga, ma, ima, sh_a) = {
+                    let a = &self.bodies[i];
+                    (a.group, a.eff_mask(), a.eff_inv_mass(), a.shape)
+                };
+                let (gb, mb, imb, sh_b) = {
+                    let b = &self.bodies[j];
+                    (b.group, b.eff_mask(), b.eff_inv_mass(), b.shape)
+                };
+                if ima == 0.0 && imb == 0.0 {
+                    continue;
+                }
+                if !collision::should_collide(ga, ma, gb, mb) {
+                    continue;
+                }
+
+                // Handle TriangleMesh vs primitive body
+                match (sh_a, sh_b) {
+                    (CollisionShape::TriangleMesh { mesh_id }, _) => {
+                        self.resolve_body_vs_trimesh(j, i, mesh_id as usize, iter == 0, &mut sub_events);
+                        continue;
+                    }
+                    (_, CollisionShape::TriangleMesh { mesh_id }) => {
+                        self.resolve_body_vs_trimesh(i, j, mesh_id as usize, iter == 0, &mut sub_events);
+                        continue;
+                    }
+                    _ => {}
+                }
+
+                let Some((min_d, contact_y)) = Self::primitive_contact_dist(&self.bodies[i], &self.bodies[j]) else {
+                    continue;
+                };
+
+                let dx = self.bodies[i].pos.x - self.bodies[j].pos.x;
+                let dz = self.bodies[i].pos.z - self.bodies[j].pos.z;
+                let dsq = dx * dx + dz * dz;
+                if dsq < min_d * min_d {
+                    let d = dsq.sqrt();
+                    let (nx, nz) = if d > 1e-6 {
+                        (dx / d, dz / d)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let pen = min_d - d;
+                    let sum_im = ima + imb;
+                    let wa = ima / sum_im;
+                    let wb = imb / sum_im;
+
+                    self.bodies[i].pos.x += nx * pen * wa;
+                    self.bodies[i].pos.z += nz * pen * wa;
+                    self.bodies[j].pos.x -= nx * pen * wb;
+                    self.bodies[j].pos.z -= nz * pen * wb;
+
+                    // Normal velocity impulse (smooth sliding for e=0, elastic bounce for e>0)
+                    let rvx = self.bodies[i].vel.x - self.bodies[j].vel.x;
+                    let rvz = self.bodies[i].vel.z - self.bodies[j].vel.z;
+                    let vn = rvx * nx + rvz * nz;
+                    if vn < 0.0 {
+                        let e = (self.bodies[i].restitution * self.bodies[j].restitution).clamp(0.0, 1.0);
+                        let impulse = -(1.0 + e) * vn;
+                        self.bodies[i].vel.x += nx * impulse * wa;
+                        self.bodies[i].vel.z += nz * impulse * wa;
+                        self.bodies[j].vel.x -= nx * impulse * wb;
+                        self.bodies[j].vel.z -= nz * impulse * wb;
+                    }
+
+                    if iter == 0 && (self.bodies[i].has_callback || self.bodies[j].has_callback) {
+                        let ra = self.bodies[i].radius;
+                        let rb = self.bodies[j].radius;
+                        let pos_a = Vec3::new(
+                            self.bodies[i].pos.x - nx * ra,
+                            contact_y,
+                            self.bodies[i].pos.z - nz * ra,
+                        );
+                        let pos_b = Vec3::new(
+                            self.bodies[j].pos.x + nx * rb,
+                            contact_y,
+                            self.bodies[j].pos.z + nz * rb,
+                        );
+                        let guid_a = self.bodies[i].guid;
+                        let guid_b = self.bodies[j].guid;
+                        let pre_a = self.bodies[i].pre_vel;
+                        let pre_b = self.bodies[j].pre_vel;
+                        let post_a = self.bodies[i].vel;
+                        let post_b = self.bodies[j].vel;
+                        self.record_contact(
+                            RawContact {
+                                guid_a,
+                                guid_b,
+                                pos_a,
+                                pos_b,
+                                normal_b: Vec3::new(nx, 0.0, nz),
+                                pre_a,
+                                pre_b,
+                                post_a,
+                                post_b,
+                            },
+                            &mut sub_events,
+                        );
+                    }
+                }
+            }
+        }
+
+        // 4. Dynamic body vs static world tile-edge walls
+        if !self.tile_walls.is_empty() {
+            // Collect keys in deterministic sorted order
+            let mut wall_groups: SmallVec<[u32; 4]> = self.tile_walls.keys().copied().collect();
+            wall_groups.sort_unstable();
+            let active_copy_len = self.active_list.len();
+            for ai in 0..active_copy_len {
+                let idx = self.active_list[ai];
+                if self.bodies[idx].eff_inv_mass() == 0.0 {
+                    continue;
+                }
+                let b_group = self.bodies[idx].group;
+                let b_mask = self.bodies[idx].eff_mask();
+                for &wg in &wall_groups {
+                    if !collision::should_collide(b_group, b_mask, wg, 0x7FFF_FFFF) {
+                        continue;
+                    }
+                    self.resolve_body_vs_wall_layer(idx, wg, &mut sub_events);
+                }
+            }
+        }
+
+        // 5. P2P distance constraints
+        for idx in 1..self.bodies.len() {
+            let Some(target_h) = self.bodies[idx].p2p_target else {
+                continue;
+            };
+            let t_idx = target_h.0 as usize;
+            if t_idx == 0 || t_idx >= self.bodies.len() || t_idx == idx {
+                continue;
+            }
+            if !self.bodies[idx].alive
+                || !self.bodies[idx].active
+                || !self.bodies[t_idx].alive
+                || !self.bodies[t_idx].active
+            {
+                continue;
+            }
+            let ima = self.bodies[idx].eff_inv_mass();
+            let imb = self.bodies[t_idx].eff_inv_mass();
+            let sum_im = ima + imb;
+            if sum_im == 0.0 {
+                continue;
+            }
+            let pa = self.bodies[idx].pos + self.bodies[idx].p2p_pivot_a;
+            let pb = self.bodies[t_idx].pos + self.bodies[idx].p2p_pivot_b;
+            let err = pb - pa;
+            let wa = ima / sum_im;
+            let wb = imb / sum_im;
+            self.bodies[idx].pos += err * wa;
+            self.bodies[t_idx].pos -= err * wb;
+        }
+
+        // Deterministic sort of emitted contact events
+        sub_events.sort_unstable_by(|a, b| {
+            a.guid_a
+                .cmp(&b.guid_a)
+                .then_with(|| a.guid_b.cmp(&b.guid_b))
+        });
+        out_contacts.extend(sub_events);
+        std::mem::swap(&mut self.contacts_prev, &mut self.contacts_curr);
+    }
+
+    fn resolve_body_vs_trimesh(
+        &mut self,
+        dyn_idx: usize,
+        mesh_idx: usize,
+        mesh_id: usize,
+        emit_cb: bool,
+        out_sub: &mut Vec<ContactEvent>,
+    ) {
+        if self.bodies[dyn_idx].eff_inv_mass() == 0.0 || mesh_id >= self.meshes.len() {
+            return;
+        }
+        let m_pos = self.bodies[mesh_idx].pos;
+        let b_pos = self.bodies[dyn_idx].pos;
+        if b_pos.y > m_pos.y + self.meshes[mesh_id].max_height + self.bodies[dyn_idx].radius {
+            return;
+        }
+        let r = self.bodies[dyn_idx].radius;
+        let max_r = self.meshes[mesh_id].max_radius + r + 0.1;
+        let dsq_c = (b_pos.x - m_pos.x).powi(2) + (b_pos.z - m_pos.z).powi(2);
+        if dsq_c > max_r * max_r {
+            return;
+        }
+        let mesh_rest = self.bodies[mesh_idx].restitution;
+        let seg_count = self.meshes[mesh_id].segments.len();
+        for s_idx in 0..seg_count {
+            let s = self.meshes[mesh_id].segments[s_idx];
+            if b_pos.y > s.height {
+                continue;
+            }
+            let ax = m_pos.x + s.ax;
+            let az = m_pos.z + s.az;
+            let bx = m_pos.x + s.bx;
+            let bz = m_pos.z + s.bz;
+            if let Some((nx, nz, cx, cz)) =
+                Self::resolve_circle_vs_segment(&mut self.bodies[dyn_idx], ax, az, bx, bz, mesh_rest)
+            {
+                if emit_cb && (self.bodies[dyn_idx].has_callback || self.bodies[mesh_idx].has_callback) {
+                    let guid_a = self.bodies[dyn_idx].guid;
+                    let guid_b = self.bodies[mesh_idx].guid;
+                    let pos_a = Vec3::new(
+                        self.bodies[dyn_idx].pos.x - nx * r,
+                        self.bodies[dyn_idx].pos.y,
+                        self.bodies[dyn_idx].pos.z - nz * r,
+                    );
+                    let pos_b = Vec3::new(cx, self.bodies[dyn_idx].pos.y, cz);
+                    let pre_a = self.bodies[dyn_idx].pre_vel;
+                    let pre_b = self.bodies[mesh_idx].pre_vel;
+                    let post_a = self.bodies[dyn_idx].vel;
+                    let post_b = self.bodies[mesh_idx].vel;
+                    self.record_contact(
+                        RawContact {
+                            guid_a,
+                            guid_b,
+                            pos_a,
+                            pos_b,
+                            normal_b: Vec3::new(nx, 0.0, nz),
+                            pre_a,
+                            pre_b,
+                            post_a,
+                            post_b,
+                        },
+                        out_sub,
+                    );
+                }
+            }
+        }
+    }
+
+    fn resolve_body_vs_wall_layer(
+        &mut self,
+        idx: usize,
+        wall_group: u32,
+        out_sub: &mut Vec<ContactEvent>,
+    ) {
+        let r = self.bodies[idx].radius;
+        let px = self.bodies[idx].pos.x;
+        let pz = self.bodies[idx].pos.z;
+        let min_cx = ((px - r) * INV_WALL_CELL).floor() as i32;
+        let max_cx = ((px + r) * INV_WALL_CELL).floor() as i32;
+        let min_cz = ((pz - r) * INV_WALL_CELL).floor() as i32;
+        let max_cz = ((pz + r) * INV_WALL_CELL).floor() as i32;
+
+        // Collect candidate segment indices without holding an immutable borrow on self.tile_walls
+        let mut seg_ids: SmallVec<[u32; 16]> = SmallVec::new();
+        let world_guid = {
+            let Some(layer) = self.tile_walls.get(&wall_group) else {
+                return;
+            };
+            for cz in min_cz..=max_cz {
+                for cx in min_cx..=max_cx {
+                    if let Some(bucket) = layer.grid.get(&(cx, cz)) {
+                        seg_ids.extend_from_slice(bucket);
+                    }
+                }
+            }
+            layer.world_guid
+        };
+        if seg_ids.is_empty() {
+            return;
+        }
+        seg_ids.sort_unstable();
+        seg_ids.dedup();
+
+        let mut hit: Option<(f32, f32, f32, f32)> = None;
+        for seg_id in seg_ids {
+            let seg = self.tile_walls[&wall_group].segments[seg_id as usize];
+            if self.bodies[idx].pos.y > seg.height {
+                continue;
+            }
+            if let Some(res) =
+                Self::resolve_circle_vs_segment(&mut self.bodies[idx], seg.ax, seg.az, seg.bx, seg.bz, 0.0)
+            {
+                hit = Some(res);
+            }
+        }
+
+        if let Some((nx, nz, cx, cz)) = hit {
+            if self.bodies[idx].has_callback {
+                let guid_a = self.bodies[idx].guid;
+                let pos_a = Vec3::new(
+                    self.bodies[idx].pos.x - nx * r,
+                    self.bodies[idx].pos.y,
+                    self.bodies[idx].pos.z - nz * r,
+                );
+                let pos_b = Vec3::new(cx, self.bodies[idx].pos.y, cz);
+                let pre_a = self.bodies[idx].pre_vel;
+                let post_a = self.bodies[idx].vel;
+                self.record_contact(
+                    RawContact {
+                        guid_a,
+                        guid_b: world_guid,
+                        pos_a,
+                        pos_b,
+                        normal_b: Vec3::new(nx, 0.0, nz),
+                        pre_a,
+                        pre_b: Vec3::ZERO,
+                        post_a,
+                        post_b: Vec3::ZERO,
+                    },
+                    out_sub,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    fn resolve_circle_vs_segment(
+        b: &mut FastBody,
+        ax: f32,
+        az: f32,
+        bx: f32,
+        bz: f32,
+        wall_restitution: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let abx = bx - ax;
+        let abz = bz - az;
+        let ab_sq = abx * abx + abz * abz;
+        let t = if ab_sq > 1e-12 {
+            (((b.pos.x - ax) * abx + (b.pos.z - az) * abz) / ab_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cx = ax + t * abx;
+        let cz = az + t * abz;
+        let dx = b.pos.x - cx;
+        let dz = b.pos.z - cz;
+        let dsq = dx * dx + dz * dz;
+        let r = b.radius;
+        if dsq >= r * r {
+            return None;
+        }
+        let d = dsq.sqrt();
+        let (nx, nz) = if d > 1e-6 {
+            (dx / d, dz / d)
+        } else {
+            let len = ab_sq.sqrt().max(1e-6);
+            (-abz / len, abx / len)
+        };
+        let pen = r - d;
+        b.pos.x += nx * pen;
+        b.pos.z += nz * pen;
+        let vn = b.vel.x * nx + b.vel.z * nz;
+        if vn < 0.0 {
+            let e = (b.restitution * wall_restitution).clamp(0.0, 1.0);
+            let j = -(1.0 + e) * vn;
+            b.vel.x += nx * j;
+            b.vel.z += nz * j;
+        }
+        Some((nx, nz, cx, cz))
+    }
+}
+
+impl PhysicsBackend for FastDstPhysics {
+    fn create_body(&mut self, guid: Guid) -> BodyHandle {
+        if let Some(h) = self.free_handles.pop() {
+            self.bodies[h as usize] = FastBody::new(guid);
+            BodyHandle(h)
+        } else {
+            let h = self.bodies.len() as u32;
+            self.bodies.push(FastBody::new(guid));
+            BodyHandle(h)
+        }
+    }
+
+    fn remove_body(&mut self, handle: BodyHandle) {
+        for b in &mut self.bodies {
+            if !b.alive {
+                continue;
+            }
+            if b.constrain_to == Some(handle) {
+                b.constrain_to = None;
+            }
+            if b.p2p_target == Some(handle) {
+                b.p2p_target = None;
+            }
+        }
+        if let Some(b) = self.body_mut(handle) {
+            b.alive = false;
+            b.active = false;
+            self.free_handles.push(handle.0);
+        }
+    }
+
+    fn set_capsule(&mut self, h: BodyHandle, radius: f32, height: f32) {
+        if let Some(b) = self.body_mut(h) {
+            let r = radius.max(0.001);
+            let ht = height.max(0.0);
+            b.shape = CollisionShape::Capsule {
+                radius: r,
+                height: ht,
+            };
+            b.radius = r;
+            b.height = ht;
+        }
+    }
+
+    fn set_cylinder(&mut self, h: BodyHandle, radius: f32, height: f32) {
+        if let Some(b) = self.body_mut(h) {
+            let r = radius.max(0.001);
+            let ht = height.max(0.001);
+            b.shape = CollisionShape::Cylinder {
+                radius: r,
+                height: ht,
+            };
+            b.radius = r;
+            b.height = ht;
+        }
+    }
+
+    fn set_sphere(&mut self, h: BodyHandle, radius: f32) {
+        if let Some(b) = self.body_mut(h) {
+            let r = radius.max(0.001);
+            b.shape = CollisionShape::Sphere { radius: r };
+            b.radius = r;
+            b.height = 2.0 * r;
+        }
+    }
+
+    fn set_triangle_mesh(&mut self, h: BodyHandle, flat_xyz: &[f32]) {
+        let mut segments = Vec::new();
+        let mut max_r2 = 0.0_f32;
+        let mut max_y = 0.0_f32;
+        for tri in flat_xyz.as_chunks::<9>().0 {
+            let pts = [
+                (tri[0], tri[1], tri[2]),
+                (tri[3], tri[4], tri[5]),
+                (tri[6], tri[7], tri[8]),
+            ];
+            for &(x, y, z) in &pts {
+                max_r2 = max_r2.max(x * x + z * z);
+                max_y = max_y.max(y);
+            }
+            let tri_h = pts[0].1.max(pts[1].1).max(pts[2].1);
+            // Extract non-degenerate horizontal edges (representing wall strips)
+            for &(i0, i1) in &[(0, 1), (1, 2), (2, 0)] {
+                let (ax, ay, az) = pts[i0];
+                let (bx, by, bz) = pts[i1];
+                let len2 = (bx - ax).powi(2) + (bz - az).powi(2);
+                if len2 > 1e-6 && (ay - by).abs() < 0.05 {
+                    let dup = segments.iter().any(|s: &TileWallSegment| {
+                        let same = (s.ax - ax).abs() < 1e-3
+                            && (s.az - az).abs() < 1e-3
+                            && (s.bx - bx).abs() < 1e-3
+                            && (s.bz - bz).abs() < 1e-3;
+                        let rev = (s.ax - bx).abs() < 1e-3
+                            && (s.az - bz).abs() < 1e-3
+                            && (s.bx - ax).abs() < 1e-3
+                            && (s.bz - az).abs() < 1e-3;
+                        same || rev
+                    });
+                    if !dup {
+                        segments.push(TileWallSegment {
+                            ax,
+                            az,
+                            bx,
+                            bz,
+                            height: tri_h.max(1.0),
+                        });
+                    }
+                }
+            }
+        }
+        let max_radius = max_r2.sqrt();
+        let mesh_id = self.meshes.len() as u32;
+        self.meshes.push(TriMeshCollider {
+            segments,
+            max_radius,
+            max_height: max_y,
+        });
+        if let Some(b) = self.body_mut(h) {
+            b.shape = CollisionShape::TriangleMesh { mesh_id };
+            b.radius = max_radius;
+            b.height = max_y;
+        }
+    }
+
+    fn get_radius(&self, h: BodyHandle) -> f32 {
+        self.body(h).map_or(0.0, |b| b.radius)
+    }
+
+    fn get_height(&self, h: BodyHandle) -> f32 {
+        self.body(h).map_or(0.0, |b| b.height)
+    }
+
+    fn set_mass(&mut self, h: BodyHandle, mass: f32) {
+        if let Some(b) = self.body_mut(h) {
+            let m = mass.max(0.0);
+            b.mass = m;
+            b.inv_mass = if m > 0.0 { 1.0 / m } else { 0.0 };
+            if m == 0.0 {
+                b.vel = Vec3::ZERO;
+            }
+        }
+    }
+
+    fn get_mass(&self, h: BodyHandle) -> f32 {
+        self.body(h).map_or(0.0, |b| b.mass)
+    }
+
+    fn set_temp_mass0(&mut self, h: BodyHandle, temp_zero: bool) {
+        if let Some(b) = self.body_mut(h) {
+            b.temp_mass0 = temp_zero;
+            if temp_zero {
+                b.vel = Vec3::ZERO;
+            }
+        }
+    }
+
+    fn set_friction(&mut self, h: BodyHandle, friction: f32) {
+        if let Some(b) = self.body_mut(h) {
+            b.friction = friction;
+        }
+    }
+
+    fn set_damping(&mut self, h: BodyHandle, damping: f32) {
+        if let Some(b) = self.body_mut(h) {
+            b.damping = damping;
+        }
+    }
+
+    fn set_restitution(&mut self, h: BodyHandle, restitution: f32) {
+        if let Some(b) = self.body_mut(h) {
+            b.restitution = restitution;
+        }
+    }
+
+    fn set_collision_group(&mut self, h: BodyHandle, group: u32) {
+        if let Some(b) = self.body_mut(h) {
+            b.group = group;
+        }
+    }
+
+    fn get_collision_group(&self, h: BodyHandle) -> u32 {
+        self.body(h).map_or(0, |b| b.group)
+    }
+
+    fn set_collision_mask(&mut self, h: BodyHandle, mask: u32) {
+        if let Some(b) = self.body_mut(h) {
+            b.mask = mask;
+        }
+    }
+
+    fn get_collision_mask(&self, h: BodyHandle) -> u32 {
+        self.body(h).map_or(0, |b| b.mask)
+    }
+
+    fn set_local_collision_mask(&mut self, h: BodyHandle, mask: Option<u32>) {
+        if let Some(b) = self.body_mut(h) {
+            b.local_mask = mask;
+        }
+    }
+
+    fn set_collides(&mut self, h: BodyHandle, collides: bool) {
+        if let Some(b) = self.body_mut(h) {
+            b.collides = collides;
+        }
+    }
+
+    fn set_active(&mut self, h: BodyHandle, active: bool) {
+        if let Some(b) = self.body_mut(h) {
+            b.active = active;
+        }
+    }
+
+    fn is_active(&self, h: BodyHandle) -> bool {
+        self.body(h).is_some_and(|b| b.active)
+    }
+
+    fn set_dont_remove_on_sleep(&mut self, h: BodyHandle, keep: bool) {
+        if let Some(b) = self.body_mut(h) {
+            b.dont_remove_on_sleep = keep;
+        }
+    }
+
+    fn set_has_collision_callback(&mut self, h: BodyHandle, enabled: bool) {
+        if let Some(b) = self.body_mut(h) {
+            b.has_callback = enabled;
+        }
+    }
+
+    fn disable_sleep_deactivation(&mut self, h: BodyHandle) {
+        if let Some(b) = self.body_mut(h) {
+            b.disable_sleep_deactivation = true;
+        }
+    }
+
+    fn set_rotation_rad(&mut self, h: BodyHandle, yaw_rad: f32) {
+        if let Some(b) = self.body_mut(h) {
+            b.yaw_rad = yaw_rad;
+        }
+    }
+
+    fn teleport(&mut self, h: BodyHandle, pos: Vec3) {
+        if let Some(b) = self.body_mut(h) {
+            b.pos = pos;
+        }
+    }
+
+    fn get_position(&self, h: BodyHandle) -> Vec3 {
+        self.body(h).map_or(Vec3::ZERO, |b| b.pos)
+    }
+
+    fn set_motor_vel(&mut self, h: BodyHandle, local_vel: Vec3) {
+        if let Some(b) = self.body_mut(h) {
+            b.motor_local = local_vel;
+            b.motor_active = local_vel.x != 0.0 || local_vel.y != 0.0 || local_vel.z != 0.0;
+        }
+    }
+
+    fn get_motor_vel(&self, h: BodyHandle) -> Vec3 {
+        self.body(h).map_or(Vec3::ZERO, |b| {
+            if let Some(ov) = b.motor_override {
+                ov
+            } else if b.motor_active {
+                b.motor_local
+            } else {
+                Vec3::ZERO
+            }
+        })
+    }
+
+    fn get_motor_speed(&self, h: BodyHandle) -> f32 {
+        self.get_motor_vel(h).length()
+    }
+
+    fn set_motor_vel_override(&mut self, h: BodyHandle, local_vel: Vec3) {
+        if let Some(b) = self.body_mut(h) {
+            b.motor_override = Some(local_vel);
+        }
+    }
+
+    fn clear_motor_vel_override(&mut self, h: BodyHandle) {
+        if let Some(b) = self.body_mut(h) {
+            b.motor_override = None;
+        }
+    }
+
+    fn set_motor_vel_external(&mut self, h: BodyHandle, world_vel: Vec3) {
+        if let Some(b) = self.body_mut(h) {
+            b.motor_external = world_vel;
+        }
+    }
+
+    fn set_vel(&mut self, h: BodyHandle, world_vel: Vec3) {
+        if let Some(b) = self.body_mut(h) {
+            if b.eff_inv_mass() > 0.0 {
+                b.vel = world_vel;
+            }
+        }
+    }
+
+    fn get_velocity(&self, h: BodyHandle) -> Vec3 {
+        self.body(h).map_or(Vec3::ZERO, |b| b.vel)
+    }
+
+    fn stop(&mut self, h: BodyHandle) {
+        if let Some(b) = self.body_mut(h) {
+            b.motor_active = false;
+            b.motor_local = Vec3::ZERO;
+            b.motor_override = None;
+            b.vel = Vec3::ZERO;
+        }
+    }
+
+    fn constrain_to(&mut self, h: BodyHandle, target: Option<BodyHandle>) {
+        if let Some(b) = self.body_mut(h) {
+            b.constrain_to = target;
+        }
+    }
+
+    fn p2p_constrain_to(&mut self, h: BodyHandle, target: Option<BodyHandle>) {
+        if let Some(b) = self.body_mut(h) {
+            b.p2p_target = target;
+        }
+    }
+
+    fn set_p2p_pivots(&mut self, h: BodyHandle, pivot_a: Vec3, pivot_b: Vec3) {
+        if let Some(b) = self.body_mut(h) {
+            b.p2p_pivot_a = pivot_a;
+            b.p2p_pivot_b = pivot_b;
+        }
+    }
+
+    fn set_world_tile_walls(
+        &mut self,
+        world_guid: Guid,
+        collision_group: u32,
+        segments: &[TileWallSegment],
+    ) {
+        if segments.is_empty() {
+            self.tile_walls.remove(&collision_group);
+        } else {
+            self.tile_walls.insert(
+                collision_group,
+                TileWallLayer::new(world_guid, segments.to_vec()),
+            );
+        }
+    }
+
+    fn step(&mut self, dt: f32, out_contacts: &mut Vec<ContactEvent>) {
+        out_contacts.clear();
+        let n_sub = self.cal.substeps_per_tick.max(1);
+        let sub_dt = dt / (n_sub as f32);
+        for _ in 0..n_sub {
+            self.step_one_substep(sub_dt, out_contacts);
+        }
+    }
+}

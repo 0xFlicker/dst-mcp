@@ -1,0 +1,1660 @@
+//! Binary encoding and decoding for `DSTRPL01` headers, static world, delta-compressed
+//! chunks, and footer seek index.
+
+use std::collections::HashMap;
+use std::io::{Cursor, Read, Write};
+
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use dst_core::{Guid, Vec3};
+
+use crate::types::{
+    ArenaSubtileGrid, EntitySnap, EquipSlotSnap, EventKind, FileHeader, FooterSeekEntry, HeatCell,
+    InventoryItemSnap, LightSnap, MapOverlaySnap, MapPeak, PlayerSnap, RankedFrontier, ReplayError,
+    ReplayEvent, ReplayFrame, ReplayShard, ReplayStaticWorld, RlStepSnap, RoadPolyline,
+    StaticLight, StaticObstacle, StaticWeb, StringTableBuilder, StringTables, TileDelta,
+    TopologyNodeSummary, WorldEnv, HEADER_SIZE, INDEX_ENTRY_SIZE, REPLAY_MAGIC, REPLAY_VERSION,
+};
+
+// Player delta field bitmask.
+const PD_POS: u16 = 1 << 0;
+const PD_VEL: u16 = 1 << 1;
+const PD_ROT: u16 = 1 << 2;
+const PD_VITALS: u16 = 1 << 3;
+const PD_ENV_LIGHT: u16 = 1 << 4;
+const PD_SG_ANIM: u16 = 1 << 5;
+const PD_FLAGS: u16 = 1 << 6;
+const PD_EQUIP: u16 = 1 << 7;
+const PD_INV: u16 = 1 << 8;
+const PD_RAYS: u16 = 1 << 9;
+const PD_TAGS: u16 = 1 << 10;
+const PD_META: u16 = 1 << 11; // guid, prefab, phys_radius
+
+// Entity delta field bitmask.
+const ED_POS: u16 = 1 << 0;
+const ED_VEL: u16 = 1 << 1;
+const ED_ROT: u16 = 1 << 2;
+const ED_RADIUS: u16 = 1 << 3;
+const ED_SG: u16 = 1 << 4;
+const ED_ANIM: u16 = 1 << 5;
+const ED_TAGS: u16 = 1 << 6;
+const ED_LIGHT: u16 = 1 << 7;
+const ED_HP: u16 = 1 << 8;
+const ED_FLAGS: u16 = 1 << 9;
+const ED_SLOT: u16 = 1 << 10;
+const ED_PREFAB: u16 = 1 << 11;
+
+pub(crate) fn encode_header(h: &FileHeader) -> [u8; HEADER_SIZE] {
+    let mut buf = [0u8; HEADER_SIZE];
+    {
+        let mut w = &mut buf[..];
+        w.write_all(&h.magic).unwrap();
+        w.write_u16::<LittleEndian>(h.version).unwrap();
+        w.write_u16::<LittleEndian>(h.flags).unwrap();
+        w.write_u16::<LittleEndian>(h.tick_rate_hz).unwrap();
+        w.write_u16::<LittleEndian>(h.keyframe_interval).unwrap();
+        w.write_u64::<LittleEndian>(h.seed).unwrap();
+        w.write_u32::<LittleEndian>(h.total_ticks).unwrap();
+        w.write_u8(h.shard.as_u8()).unwrap();
+        w.write_all(&[0u8; 3]).unwrap();
+        w.write_u64::<LittleEndian>(h.static_offset).unwrap();
+        w.write_u64::<LittleEndian>(h.chunks_offset).unwrap();
+        w.write_u64::<LittleEndian>(h.index_offset).unwrap();
+        w.write_u64::<LittleEndian>(h.meta_json_offset).unwrap();
+    }
+    buf
+}
+
+pub(crate) fn decode_header(buf: &[u8; HEADER_SIZE]) -> Result<FileHeader, ReplayError> {
+    let mut c = Cursor::new(&buf[..]);
+    let mut magic = [0u8; 8];
+    c.read_exact(&mut magic)?;
+    if magic != REPLAY_MAGIC {
+        return Err(ReplayError::InvalidMagic);
+    }
+    let version = c.read_u16::<LittleEndian>()?;
+    if version != REPLAY_VERSION {
+        return Err(ReplayError::UnsupportedVersion(version));
+    }
+    let flags = c.read_u16::<LittleEndian>()?;
+    let tick_rate_hz = c.read_u16::<LittleEndian>()?;
+    let keyframe_interval = c.read_u16::<LittleEndian>()?;
+    let seed = c.read_u64::<LittleEndian>()?;
+    let total_ticks = c.read_u32::<LittleEndian>()?;
+    let shard = ReplayShard::from_u8(c.read_u8()?);
+    let mut pad = [0u8; 3];
+    c.read_exact(&mut pad)?;
+    let static_offset = c.read_u64::<LittleEndian>()?;
+    let chunks_offset = c.read_u64::<LittleEndian>()?;
+    let index_offset = c.read_u64::<LittleEndian>()?;
+    let meta_json_offset = c.read_u64::<LittleEndian>()?;
+    Ok(FileHeader {
+        magic,
+        version,
+        flags,
+        tick_rate_hz,
+        keyframe_interval,
+        seed,
+        total_ticks,
+        shard,
+        static_offset,
+        chunks_offset,
+        index_offset,
+        meta_json_offset,
+    })
+}
+
+pub(crate) fn encode_index_entry(e: &FooterSeekEntry, out: &mut Vec<u8>) {
+    out.write_u32::<LittleEndian>(e.start_tick).unwrap();
+    out.write_u32::<LittleEndian>(e.end_tick).unwrap();
+    out.write_u64::<LittleEndian>(e.file_offset).unwrap();
+    out.write_u32::<LittleEndian>(e.byte_len).unwrap();
+    out.write_u32::<LittleEndian>(e.state_hash_lo).unwrap();
+}
+
+pub(crate) fn decode_index_entries(bytes: &[u8], count: usize) -> Result<Vec<FooterSeekEntry>, ReplayError> {
+    if bytes.len() < count * INDEX_ENTRY_SIZE {
+        return Err(ReplayError::Malformed("truncated footer index".to_string()));
+    }
+    let mut c = Cursor::new(bytes);
+    let mut entries = Vec::with_capacity(count);
+    for _ in 0..count {
+        entries.push(FooterSeekEntry {
+            start_tick: c.read_u32::<LittleEndian>()?,
+            end_tick: c.read_u32::<LittleEndian>()?,
+            file_offset: c.read_u64::<LittleEndian>()?,
+            byte_len: c.read_u32::<LittleEndian>()?,
+            state_hash_lo: c.read_u32::<LittleEndian>()?,
+        });
+    }
+    Ok(entries)
+}
+
+fn write_str(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.write_u32::<LittleEndian>(b.len() as u32).unwrap();
+    out.extend_from_slice(b);
+}
+
+fn read_str(c: &mut Cursor<&[u8]>) -> Result<String, ReplayError> {
+    let len = c.read_u32::<LittleEndian>()? as usize;
+    let pos = c.position() as usize;
+    let slice = c.get_ref();
+    if pos + len > slice.len() {
+        return Err(ReplayError::Malformed("string overflows buffer".to_string()));
+    }
+    let s = std::str::from_utf8(&slice[pos..pos + len])
+        .map_err(|e| ReplayError::Malformed(format!("invalid UTF-8: {e}")))?
+        .to_owned();
+    c.set_position((pos + len) as u64);
+    Ok(s)
+}
+
+fn write_vec3(out: &mut Vec<u8>, v: Vec3) {
+    out.write_f32::<LittleEndian>(v.x).unwrap();
+    out.write_f32::<LittleEndian>(v.y).unwrap();
+    out.write_f32::<LittleEndian>(v.z).unwrap();
+}
+
+fn read_vec3(c: &mut Cursor<&[u8]>) -> Result<Vec3, ReplayError> {
+    Ok(Vec3::new(
+        c.read_f32::<LittleEndian>()?,
+        c.read_f32::<LittleEndian>()?,
+        c.read_f32::<LittleEndian>()?,
+    ))
+}
+
+fn write_opt_guid(out: &mut Vec<u8>, g: Option<Guid>) {
+    match g {
+        Some(v) => {
+            out.push(1);
+            out.write_u32::<LittleEndian>(v.0).unwrap();
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_opt_guid(c: &mut Cursor<&[u8]>) -> Result<Option<Guid>, ReplayError> {
+    match c.read_u8()? {
+        0 => Ok(None),
+        _ => Ok(Some(Guid(c.read_u32::<LittleEndian>()?))),
+    }
+}
+
+fn write_opt_f32(out: &mut Vec<u8>, v: Option<f32>) {
+    match v {
+        Some(f) => {
+            out.push(1);
+            out.write_f32::<LittleEndian>(f).unwrap();
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_opt_f32(c: &mut Cursor<&[u8]>) -> Result<Option<f32>, ReplayError> {
+    match c.read_u8()? {
+        0 => Ok(None),
+        _ => Ok(Some(c.read_f32::<LittleEndian>()?)),
+    }
+}
+
+fn write_tag_ids(
+    out: &mut Vec<u8>,
+    tags: &[String],
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    out.write_u16::<LittleEndian>(tags.len() as u16).unwrap();
+    for t in tags {
+        let id = interner.intern_tag(tables, t);
+        out.write_u32::<LittleEndian>(id).unwrap();
+    }
+}
+
+fn read_tag_ids(c: &mut Cursor<&[u8]>, tables: &StringTables) -> Result<Vec<String>, ReplayError> {
+    let n = c.read_u16::<LittleEndian>()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = c.read_u32::<LittleEndian>()?;
+        out.push(StringTables::resolve(&tables.tags, id).to_owned());
+    }
+    Ok(out)
+}
+
+/// Encodes [`ReplayStaticWorld`] into raw binary bytes (caller zstd-compresses).
+pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Vec<u8> {
+    let mut out = Vec::with_capacity(world.tiles.len() * 2 + 1024);
+    out.write_u16::<LittleEndian>(world.width).unwrap();
+    out.write_u16::<LittleEndian>(world.height).unwrap();
+    out.write_f32::<LittleEndian>(world.tile_scale).unwrap();
+
+    // RLE-encode tiles (count: u16, tile: u16) for compact storage even before zstd.
+    out.write_u32::<LittleEndian>(world.tiles.len() as u32).unwrap();
+    let mut i = 0;
+    while i < world.tiles.len() {
+        let val = world.tiles[i];
+        let mut run = 1u32;
+        while i + (run as usize) < world.tiles.len()
+            && world.tiles[i + (run as usize)] == val
+            && run < u16::MAX as u32
+        {
+            run += 1;
+        }
+        out.write_u16::<LittleEndian>(run as u16).unwrap();
+        out.write_u16::<LittleEndian>(val).unwrap();
+        i += run as usize;
+    }
+
+    // Optional arena sub-tile grid.
+    match &world.arena_grid {
+        Some(ag) => {
+            out.push(1);
+            out.write_f32::<LittleEndian>(ag.size_u).unwrap();
+            out.write_f32::<LittleEndian>(ag.grid_res).unwrap();
+            out.write_f32::<LittleEndian>(ag.origin_x).unwrap();
+            out.write_f32::<LittleEndian>(ag.origin_z).unwrap();
+            for grid in [&ag.passable_grid, &ag.road_grid, &ag.web_grid] {
+                out.write_u32::<LittleEndian>(grid.len() as u32).unwrap();
+                for &w in grid {
+                    out.write_u64::<LittleEndian>(w).unwrap();
+                }
+            }
+        }
+        None => out.push(0),
+    }
+
+    // Roads.
+    out.write_u32::<LittleEndian>(world.roads.len() as u32).unwrap();
+    for r in &world.roads {
+        out.push(r.weight);
+        out.write_u32::<LittleEndian>(r.points.len() as u32).unwrap();
+        for p in &r.points {
+            out.write_f32::<LittleEndian>(p[0]).unwrap();
+            out.write_f32::<LittleEndian>(p[1]).unwrap();
+        }
+    }
+
+    // Topology summaries.
+    out.write_u32::<LittleEndian>(world.topology.len() as u32).unwrap();
+    for node in &world.topology {
+        out.write_u16::<LittleEndian>(node.id).unwrap();
+        write_str(&mut out, &node.name);
+        out.write_u16::<LittleEndian>(node.tags.len() as u16).unwrap();
+        for t in &node.tags {
+            write_str(&mut out, t);
+        }
+        out.write_f32::<LittleEndian>(node.centroid[0]).unwrap();
+        out.write_f32::<LittleEndian>(node.centroid[1]).unwrap();
+        out.write_u32::<LittleEndian>(node.poly.len() as u32).unwrap();
+        for pt in &node.poly {
+            out.write_f32::<LittleEndian>(pt[0]).unwrap();
+            out.write_f32::<LittleEndian>(pt[1]).unwrap();
+        }
+    }
+
+    // Initial fog bitset.
+    out.write_u32::<LittleEndian>(world.initial_fog_bitset.len() as u32)
+        .unwrap();
+    for &w in &world.initial_fog_bitset {
+        out.write_u64::<LittleEndian>(w).unwrap();
+    }
+
+    // Static obstacles.
+    out.write_u32::<LittleEndian>(world.static_obstacles.len() as u32)
+        .unwrap();
+    for o in &world.static_obstacles {
+        out.write_u32::<LittleEndian>(o.id).unwrap();
+        write_str(&mut out, &o.prefab);
+        out.write_f32::<LittleEndian>(o.x).unwrap();
+        out.write_f32::<LittleEndian>(o.z).unwrap();
+        out.write_f32::<LittleEndian>(o.radius).unwrap();
+        out.push(o.kind);
+        out.push(o.flags);
+    }
+
+    // Static lights.
+    out.write_u32::<LittleEndian>(world.static_lights.len() as u32)
+        .unwrap();
+    for l in &world.static_lights {
+        out.write_f32::<LittleEndian>(l.x).unwrap();
+        out.write_f32::<LittleEndian>(l.z).unwrap();
+        out.write_f32::<LittleEndian>(l.radius).unwrap();
+        out.push(l.kind);
+        out.push(l.flags);
+    }
+
+    // Static webs.
+    out.write_u32::<LittleEndian>(world.static_webs.len() as u32)
+        .unwrap();
+    for w in &world.static_webs {
+        out.write_f32::<LittleEndian>(w.x).unwrap();
+        out.write_f32::<LittleEndian>(w.z).unwrap();
+        out.write_f32::<LittleEndian>(w.radius).unwrap();
+        out.push(w.kind);
+        out.push(w.flags);
+    }
+
+    out
+}
+
+pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, ReplayError> {
+    let mut c = Cursor::new(bytes);
+    let width = c.read_u16::<LittleEndian>()?;
+    let height = c.read_u16::<LittleEndian>()?;
+    let tile_scale = c.read_f32::<LittleEndian>()?;
+
+    let tile_count = c.read_u32::<LittleEndian>()? as usize;
+    let mut tiles = Vec::with_capacity(tile_count);
+    while tiles.len() < tile_count {
+        let run = c.read_u16::<LittleEndian>()? as usize;
+        let val = c.read_u16::<LittleEndian>()?;
+        if run == 0 || tiles.len() + run > tile_count {
+            return Err(ReplayError::Malformed("corrupt tile RLE run".to_string()));
+        }
+        tiles.resize(tiles.len() + run, val);
+    }
+
+    let arena_grid = if c.read_u8()? != 0 {
+        let size_u = c.read_f32::<LittleEndian>()?;
+        let grid_res = c.read_f32::<LittleEndian>()?;
+        let origin_x = c.read_f32::<LittleEndian>()?;
+        let origin_z = c.read_f32::<LittleEndian>()?;
+        let mut read_grid = || -> Result<Vec<u64>, ReplayError> {
+            let n = c.read_u32::<LittleEndian>()? as usize;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(c.read_u64::<LittleEndian>()?);
+            }
+            Ok(v)
+        };
+        Some(ArenaSubtileGrid {
+            size_u,
+            grid_res,
+            origin_x,
+            origin_z,
+            passable_grid: read_grid()?,
+            road_grid: read_grid()?,
+            web_grid: read_grid()?,
+        })
+    } else {
+        None
+    };
+
+    let road_cnt = c.read_u32::<LittleEndian>()? as usize;
+    let mut roads = Vec::with_capacity(road_cnt);
+    for _ in 0..road_cnt {
+        let weight = c.read_u8()?;
+        let pt_cnt = c.read_u32::<LittleEndian>()? as usize;
+        let mut points = Vec::with_capacity(pt_cnt);
+        for _ in 0..pt_cnt {
+            points.push([c.read_f32::<LittleEndian>()?, c.read_f32::<LittleEndian>()?]);
+        }
+        roads.push(RoadPolyline { weight, points });
+    }
+
+    let topo_cnt = c.read_u32::<LittleEndian>()? as usize;
+    let mut topology = Vec::with_capacity(topo_cnt);
+    for _ in 0..topo_cnt {
+        let id = c.read_u16::<LittleEndian>()?;
+        let name = read_str(&mut c)?;
+        let tag_cnt = c.read_u16::<LittleEndian>()? as usize;
+        let mut tags = Vec::with_capacity(tag_cnt);
+        for _ in 0..tag_cnt {
+            tags.push(read_str(&mut c)?);
+        }
+        let centroid = [c.read_f32::<LittleEndian>()?, c.read_f32::<LittleEndian>()?];
+        let poly_cnt = c.read_u32::<LittleEndian>()? as usize;
+        let mut poly = Vec::with_capacity(poly_cnt);
+        for _ in 0..poly_cnt {
+            poly.push([c.read_f32::<LittleEndian>()?, c.read_f32::<LittleEndian>()?]);
+        }
+        topology.push(TopologyNodeSummary {
+            id,
+            name,
+            tags,
+            centroid,
+            poly,
+        });
+    }
+
+    let fog_len = c.read_u32::<LittleEndian>()? as usize;
+    let mut initial_fog_bitset = Vec::with_capacity(fog_len);
+    for _ in 0..fog_len {
+        initial_fog_bitset.push(c.read_u64::<LittleEndian>()?);
+    }
+
+    let obs_cnt = c.read_u32::<LittleEndian>()? as usize;
+    let mut static_obstacles = Vec::with_capacity(obs_cnt);
+    for _ in 0..obs_cnt {
+        static_obstacles.push(StaticObstacle {
+            id: c.read_u32::<LittleEndian>()?,
+            prefab: read_str(&mut c)?,
+            x: c.read_f32::<LittleEndian>()?,
+            z: c.read_f32::<LittleEndian>()?,
+            radius: c.read_f32::<LittleEndian>()?,
+            kind: c.read_u8()?,
+            flags: c.read_u8()?,
+        });
+    }
+
+    let light_cnt = c.read_u32::<LittleEndian>()? as usize;
+    let mut static_lights = Vec::with_capacity(light_cnt);
+    for _ in 0..light_cnt {
+        static_lights.push(StaticLight {
+            x: c.read_f32::<LittleEndian>()?,
+            z: c.read_f32::<LittleEndian>()?,
+            radius: c.read_f32::<LittleEndian>()?,
+            kind: c.read_u8()?,
+            flags: c.read_u8()?,
+        });
+    }
+
+    let web_cnt = c.read_u32::<LittleEndian>()? as usize;
+    let mut static_webs = Vec::with_capacity(web_cnt);
+    for _ in 0..web_cnt {
+        static_webs.push(StaticWeb {
+            x: c.read_f32::<LittleEndian>()?,
+            z: c.read_f32::<LittleEndian>()?,
+            radius: c.read_f32::<LittleEndian>()?,
+            kind: c.read_u8()?,
+            flags: c.read_u8()?,
+        });
+    }
+
+    Ok(ReplayStaticWorld {
+        width,
+        height,
+        tile_scale,
+        tiles,
+        arena_grid,
+        roads,
+        topology,
+        initial_fog_bitset,
+        static_obstacles,
+        static_lights,
+        static_webs,
+    })
+}
+
+fn encode_world_env(out: &mut Vec<u8>, env: &WorldEnv) {
+    out.write_u32::<LittleEndian>(env.cycles).unwrap();
+    write_str(out, &env.phase);
+    out.write_f32::<LittleEndian>(env.seg_frac).unwrap();
+    write_str(out, &env.nightmare_phase);
+    out.push(u8::from(env.is_full_moon));
+    for c in env.ambient_rgb {
+        out.write_f32::<LittleEndian>(c).unwrap();
+    }
+    out.write_f32::<LittleEndian>(env.weather_moisture).unwrap();
+}
+
+fn decode_world_env(c: &mut Cursor<&[u8]>) -> Result<WorldEnv, ReplayError> {
+    let cycles = c.read_u32::<LittleEndian>()?;
+    let phase = read_str(c)?;
+    let seg_frac = c.read_f32::<LittleEndian>()?;
+    let nightmare_phase = read_str(c)?;
+    let is_full_moon = c.read_u8()? != 0;
+    let ambient_rgb = [
+        c.read_f32::<LittleEndian>()?,
+        c.read_f32::<LittleEndian>()?,
+        c.read_f32::<LittleEndian>()?,
+    ];
+    let weather_moisture = c.read_f32::<LittleEndian>()?;
+    Ok(WorldEnv {
+        cycles,
+        phase,
+        seg_frac,
+        nightmare_phase,
+        is_full_moon,
+        ambient_rgb,
+        weather_moisture,
+    })
+}
+
+fn encode_player_full(
+    out: &mut Vec<u8>,
+    p: &PlayerSnap,
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    out.write_u32::<LittleEndian>(p.guid.0).unwrap();
+    let pf_id = interner.intern_prefab(tables, &p.prefab);
+    out.write_u32::<LittleEndian>(pf_id).unwrap();
+    write_vec3(out, p.pos);
+    write_vec3(out, p.vel);
+    out.write_f32::<LittleEndian>(p.rot_deg).unwrap();
+    out.write_f32::<LittleEndian>(p.phys_radius).unwrap();
+    out.write_f32::<LittleEndian>(p.hp).unwrap();
+    out.write_f32::<LittleEndian>(p.hp_max).unwrap();
+    out.write_f32::<LittleEndian>(p.hunger).unwrap();
+    out.write_f32::<LittleEndian>(p.hunger_max).unwrap();
+    out.write_f32::<LittleEndian>(p.sanity).unwrap();
+    out.write_f32::<LittleEndian>(p.sanity_max).unwrap();
+    out.write_f32::<LittleEndian>(p.temperature).unwrap();
+    out.write_f32::<LittleEndian>(p.moisture).unwrap();
+    out.push(u8::from(p.in_light));
+    out.write_f32::<LittleEndian>(p.light_val).unwrap();
+    out.write_f32::<LittleEndian>(p.vis_radius).unwrap();
+    let sg_id = interner.intern_sg(tables, &p.sg_state);
+    out.write_u32::<LittleEndian>(sg_id).unwrap();
+    out.write_f32::<LittleEndian>(p.sg_elapsed).unwrap();
+    let anim_id = interner.intern_anim(tables, &p.anim);
+    out.write_u32::<LittleEndian>(anim_id).unwrap();
+    out.write_i32::<LittleEndian>(p.anim_frame).unwrap();
+    out.write_u32::<LittleEndian>(p.flags).unwrap();
+    for slot in &p.equip {
+        match slot {
+            Some(eq) => {
+                out.push(1);
+                let id = interner.intern_prefab(tables, &eq.prefab);
+                out.write_u32::<LittleEndian>(id).unwrap();
+                out.write_f32::<LittleEndian>(eq.pct).unwrap();
+            }
+            None => out.push(0),
+        }
+    }
+    out.write_u16::<LittleEndian>(p.inventory.len() as u16).unwrap();
+    for item in &p.inventory {
+        out.push(item.slot);
+        let id = interner.intern_prefab(tables, &item.prefab);
+        out.write_u32::<LittleEndian>(id).unwrap();
+        out.write_u16::<LittleEndian>(item.count).unwrap();
+        out.write_f32::<LittleEndian>(item.pct).unwrap();
+    }
+    out.write_u16::<LittleEndian>(p.clr_rays.len() as u16).unwrap();
+    for &r in &p.clr_rays {
+        out.write_f32::<LittleEndian>(r).unwrap();
+    }
+    write_tag_ids(out, &p.tags, tables, interner);
+}
+
+fn decode_player_full(
+    c: &mut Cursor<&[u8]>,
+    tables: &StringTables,
+) -> Result<PlayerSnap, ReplayError> {
+    let guid = Guid(c.read_u32::<LittleEndian>()?);
+    let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+    let pos = read_vec3(c)?;
+    let vel = read_vec3(c)?;
+    let rot_deg = c.read_f32::<LittleEndian>()?;
+    let phys_radius = c.read_f32::<LittleEndian>()?;
+    let hp = c.read_f32::<LittleEndian>()?;
+    let hp_max = c.read_f32::<LittleEndian>()?;
+    let hunger = c.read_f32::<LittleEndian>()?;
+    let hunger_max = c.read_f32::<LittleEndian>()?;
+    let sanity = c.read_f32::<LittleEndian>()?;
+    let sanity_max = c.read_f32::<LittleEndian>()?;
+    let temperature = c.read_f32::<LittleEndian>()?;
+    let moisture = c.read_f32::<LittleEndian>()?;
+    let in_light = c.read_u8()? != 0;
+    let light_val = c.read_f32::<LittleEndian>()?;
+    let vis_radius = c.read_f32::<LittleEndian>()?;
+    let sg_state =
+        StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+    let sg_elapsed = c.read_f32::<LittleEndian>()?;
+    let anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+    let anim_frame = c.read_i32::<LittleEndian>()?;
+    let flags = c.read_u32::<LittleEndian>()?;
+    let mut equip: [Option<EquipSlotSnap>; 3] = [None, None, None];
+    for slot in &mut equip {
+        if c.read_u8()? != 0 {
+            let id = c.read_u32::<LittleEndian>()?;
+            let pct = c.read_f32::<LittleEndian>()?;
+            *slot = Some(EquipSlotSnap {
+                prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+                pct,
+            });
+        }
+    }
+    let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
+    let mut inventory = Vec::with_capacity(inv_cnt);
+    for _ in 0..inv_cnt {
+        let slot = c.read_u8()?;
+        let id = c.read_u32::<LittleEndian>()?;
+        let count = c.read_u16::<LittleEndian>()?;
+        let pct = c.read_f32::<LittleEndian>()?;
+        inventory.push(InventoryItemSnap {
+            slot,
+            prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+            count,
+            pct,
+        });
+    }
+    let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
+    let mut clr_rays = Vec::with_capacity(ray_cnt);
+    for _ in 0..ray_cnt {
+        clr_rays.push(c.read_f32::<LittleEndian>()?);
+    }
+    let tags = read_tag_ids(c, tables)?;
+    Ok(PlayerSnap {
+        guid,
+        prefab,
+        pos,
+        vel,
+        rot_deg,
+        phys_radius,
+        hp,
+        hp_max,
+        hunger,
+        hunger_max,
+        sanity,
+        sanity_max,
+        temperature,
+        moisture,
+        in_light,
+        light_val,
+        vis_radius,
+        sg_state,
+        sg_elapsed,
+        anim,
+        anim_frame,
+        flags,
+        equip,
+        inventory,
+        clr_rays,
+        tags,
+    })
+}
+
+fn encode_player_delta(
+    out: &mut Vec<u8>,
+    prev: &PlayerSnap,
+    cur: &PlayerSnap,
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    let mut mask = 0u16;
+    if prev.pos != cur.pos {
+        mask |= PD_POS;
+    }
+    if prev.vel != cur.vel {
+        mask |= PD_VEL;
+    }
+    if prev.rot_deg.to_bits() != cur.rot_deg.to_bits() {
+        mask |= PD_ROT;
+    }
+    if prev.hp.to_bits() != cur.hp.to_bits()
+        || prev.hp_max.to_bits() != cur.hp_max.to_bits()
+        || prev.hunger.to_bits() != cur.hunger.to_bits()
+        || prev.hunger_max.to_bits() != cur.hunger_max.to_bits()
+        || prev.sanity.to_bits() != cur.sanity.to_bits()
+        || prev.sanity_max.to_bits() != cur.sanity_max.to_bits()
+    {
+        mask |= PD_VITALS;
+    }
+    if prev.temperature.to_bits() != cur.temperature.to_bits()
+        || prev.moisture.to_bits() != cur.moisture.to_bits()
+        || prev.in_light != cur.in_light
+        || prev.light_val.to_bits() != cur.light_val.to_bits()
+        || prev.vis_radius.to_bits() != cur.vis_radius.to_bits()
+    {
+        mask |= PD_ENV_LIGHT;
+    }
+    if prev.sg_state != cur.sg_state
+        || prev.sg_elapsed.to_bits() != cur.sg_elapsed.to_bits()
+        || prev.anim != cur.anim
+        || prev.anim_frame != cur.anim_frame
+    {
+        mask |= PD_SG_ANIM;
+    }
+    if prev.flags != cur.flags {
+        mask |= PD_FLAGS;
+    }
+    if prev.equip != cur.equip {
+        mask |= PD_EQUIP;
+    }
+    if prev.inventory != cur.inventory {
+        mask |= PD_INV;
+    }
+    if prev.clr_rays != cur.clr_rays {
+        mask |= PD_RAYS;
+    }
+    if prev.tags != cur.tags {
+        mask |= PD_TAGS;
+    }
+    if prev.guid != cur.guid
+        || prev.prefab != cur.prefab
+        || prev.phys_radius.to_bits() != cur.phys_radius.to_bits()
+    {
+        mask |= PD_META;
+    }
+
+    out.write_u16::<LittleEndian>(mask).unwrap();
+    if mask & PD_POS != 0 {
+        write_vec3(out, cur.pos);
+    }
+    if mask & PD_VEL != 0 {
+        write_vec3(out, cur.vel);
+    }
+    if mask & PD_ROT != 0 {
+        out.write_f32::<LittleEndian>(cur.rot_deg).unwrap();
+    }
+    if mask & PD_VITALS != 0 {
+        out.write_f32::<LittleEndian>(cur.hp).unwrap();
+        out.write_f32::<LittleEndian>(cur.hp_max).unwrap();
+        out.write_f32::<LittleEndian>(cur.hunger).unwrap();
+        out.write_f32::<LittleEndian>(cur.hunger_max).unwrap();
+        out.write_f32::<LittleEndian>(cur.sanity).unwrap();
+        out.write_f32::<LittleEndian>(cur.sanity_max).unwrap();
+    }
+    if mask & PD_ENV_LIGHT != 0 {
+        out.write_f32::<LittleEndian>(cur.temperature).unwrap();
+        out.write_f32::<LittleEndian>(cur.moisture).unwrap();
+        out.push(u8::from(cur.in_light));
+        out.write_f32::<LittleEndian>(cur.light_val).unwrap();
+        out.write_f32::<LittleEndian>(cur.vis_radius).unwrap();
+    }
+    if mask & PD_SG_ANIM != 0 {
+        let sg_id = interner.intern_sg(tables, &cur.sg_state);
+        out.write_u32::<LittleEndian>(sg_id).unwrap();
+        out.write_f32::<LittleEndian>(cur.sg_elapsed).unwrap();
+        let anim_id = interner.intern_anim(tables, &cur.anim);
+        out.write_u32::<LittleEndian>(anim_id).unwrap();
+        out.write_i32::<LittleEndian>(cur.anim_frame).unwrap();
+    }
+    if mask & PD_FLAGS != 0 {
+        out.write_u32::<LittleEndian>(cur.flags).unwrap();
+    }
+    if mask & PD_EQUIP != 0 {
+        for slot in &cur.equip {
+            match slot {
+                Some(eq) => {
+                    out.push(1);
+                    let id = interner.intern_prefab(tables, &eq.prefab);
+                    out.write_u32::<LittleEndian>(id).unwrap();
+                    out.write_f32::<LittleEndian>(eq.pct).unwrap();
+                }
+                None => out.push(0),
+            }
+        }
+    }
+    if mask & PD_INV != 0 {
+        out.write_u16::<LittleEndian>(cur.inventory.len() as u16).unwrap();
+        for item in &cur.inventory {
+            out.push(item.slot);
+            let id = interner.intern_prefab(tables, &item.prefab);
+            out.write_u32::<LittleEndian>(id).unwrap();
+            out.write_u16::<LittleEndian>(item.count).unwrap();
+            out.write_f32::<LittleEndian>(item.pct).unwrap();
+        }
+    }
+    if mask & PD_RAYS != 0 {
+        out.write_u16::<LittleEndian>(cur.clr_rays.len() as u16).unwrap();
+        for &r in &cur.clr_rays {
+            out.write_f32::<LittleEndian>(r).unwrap();
+        }
+    }
+    if mask & PD_TAGS != 0 {
+        write_tag_ids(out, &cur.tags, tables, interner);
+    }
+    if mask & PD_META != 0 {
+        out.write_u32::<LittleEndian>(cur.guid.0).unwrap();
+        let pf_id = interner.intern_prefab(tables, &cur.prefab);
+        out.write_u32::<LittleEndian>(pf_id).unwrap();
+        out.write_f32::<LittleEndian>(cur.phys_radius).unwrap();
+    }
+}
+
+fn apply_player_delta(
+    c: &mut Cursor<&[u8]>,
+    p: &mut PlayerSnap,
+    tables: &StringTables,
+) -> Result<(), ReplayError> {
+    let mask = c.read_u16::<LittleEndian>()?;
+    if mask & PD_POS != 0 {
+        p.pos = read_vec3(c)?;
+    }
+    if mask & PD_VEL != 0 {
+        p.vel = read_vec3(c)?;
+    }
+    if mask & PD_ROT != 0 {
+        p.rot_deg = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & PD_VITALS != 0 {
+        p.hp = c.read_f32::<LittleEndian>()?;
+        p.hp_max = c.read_f32::<LittleEndian>()?;
+        p.hunger = c.read_f32::<LittleEndian>()?;
+        p.hunger_max = c.read_f32::<LittleEndian>()?;
+        p.sanity = c.read_f32::<LittleEndian>()?;
+        p.sanity_max = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & PD_ENV_LIGHT != 0 {
+        p.temperature = c.read_f32::<LittleEndian>()?;
+        p.moisture = c.read_f32::<LittleEndian>()?;
+        p.in_light = c.read_u8()? != 0;
+        p.light_val = c.read_f32::<LittleEndian>()?;
+        p.vis_radius = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & PD_SG_ANIM != 0 {
+        p.sg_state =
+            StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+        p.sg_elapsed = c.read_f32::<LittleEndian>()?;
+        p.anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+        p.anim_frame = c.read_i32::<LittleEndian>()?;
+    }
+    if mask & PD_FLAGS != 0 {
+        p.flags = c.read_u32::<LittleEndian>()?;
+    }
+    if mask & PD_EQUIP != 0 {
+        for slot in &mut p.equip {
+            if c.read_u8()? != 0 {
+                let id = c.read_u32::<LittleEndian>()?;
+                let pct = c.read_f32::<LittleEndian>()?;
+                *slot = Some(EquipSlotSnap {
+                    prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+                    pct,
+                });
+            } else {
+                *slot = None;
+            }
+        }
+    }
+    if mask & PD_INV != 0 {
+        let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
+        p.inventory.clear();
+        p.inventory.reserve(inv_cnt);
+        for _ in 0..inv_cnt {
+            let slot = c.read_u8()?;
+            let id = c.read_u32::<LittleEndian>()?;
+            let count = c.read_u16::<LittleEndian>()?;
+            let pct = c.read_f32::<LittleEndian>()?;
+            p.inventory.push(InventoryItemSnap {
+                slot,
+                prefab: StringTables::resolve(&tables.prefabs, id).to_owned(),
+                count,
+                pct,
+            });
+        }
+    }
+    if mask & PD_RAYS != 0 {
+        let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
+        p.clr_rays.clear();
+        p.clr_rays.reserve(ray_cnt);
+        for _ in 0..ray_cnt {
+            p.clr_rays.push(c.read_f32::<LittleEndian>()?);
+        }
+    }
+    if mask & PD_TAGS != 0 {
+        p.tags = read_tag_ids(c, tables)?;
+    }
+    if mask & PD_META != 0 {
+        p.guid = Guid(c.read_u32::<LittleEndian>()?);
+        p.prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+        p.phys_radius = c.read_f32::<LittleEndian>()?;
+    }
+    Ok(())
+}
+
+fn encode_entity_full(
+    out: &mut Vec<u8>,
+    e: &EntitySnap,
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    out.write_u32::<LittleEndian>(e.guid.0).unwrap();
+    let pf_id = interner.intern_prefab(tables, &e.prefab);
+    out.write_u32::<LittleEndian>(pf_id).unwrap();
+    write_vec3(out, e.pos);
+    write_vec3(out, e.vel);
+    out.write_f32::<LittleEndian>(e.rot_deg).unwrap();
+    out.write_f32::<LittleEndian>(e.phys_radius).unwrap();
+    let sg_id = interner.intern_sg(tables, &e.sg_state);
+    out.write_u32::<LittleEndian>(sg_id).unwrap();
+    out.write_f32::<LittleEndian>(e.sg_elapsed).unwrap();
+    let anim_id = interner.intern_anim(tables, &e.anim);
+    out.write_u32::<LittleEndian>(anim_id).unwrap();
+    out.write_i32::<LittleEndian>(e.anim_frame).unwrap();
+    write_tag_ids(out, &e.tags, tables, interner);
+    out.write_f32::<LittleEndian>(e.light_radius).unwrap();
+    write_opt_f32(out, e.hp);
+    write_opt_f32(out, e.hp_max);
+    out.write_u32::<LittleEndian>(e.flags).unwrap();
+    match e.slot {
+        Some(s) => {
+            out.push(1);
+            out.push(s);
+        }
+        None => out.push(0),
+    }
+}
+
+fn decode_entity_full(
+    c: &mut Cursor<&[u8]>,
+    tables: &StringTables,
+) -> Result<EntitySnap, ReplayError> {
+    let guid = Guid(c.read_u32::<LittleEndian>()?);
+    let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+    let pos = read_vec3(c)?;
+    let vel = read_vec3(c)?;
+    let rot_deg = c.read_f32::<LittleEndian>()?;
+    let phys_radius = c.read_f32::<LittleEndian>()?;
+    let sg_state =
+        StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+    let sg_elapsed = c.read_f32::<LittleEndian>()?;
+    let anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+    let anim_frame = c.read_i32::<LittleEndian>()?;
+    let tags = read_tag_ids(c, tables)?;
+    let light_radius = c.read_f32::<LittleEndian>()?;
+    let hp = read_opt_f32(c)?;
+    let hp_max = read_opt_f32(c)?;
+    let flags = c.read_u32::<LittleEndian>()?;
+    let slot = if c.read_u8()? != 0 {
+        Some(c.read_u8()?)
+    } else {
+        None
+    };
+    Ok(EntitySnap {
+        guid,
+        prefab,
+        pos,
+        vel,
+        rot_deg,
+        phys_radius,
+        sg_state,
+        sg_elapsed,
+        anim,
+        anim_frame,
+        tags,
+        light_radius,
+        hp,
+        hp_max,
+        flags,
+        slot,
+    })
+}
+
+fn entity_diff_mask(prev: &EntitySnap, cur: &EntitySnap) -> u16 {
+    let mut m = 0u16;
+    if prev.pos != cur.pos {
+        m |= ED_POS;
+    }
+    if prev.vel != cur.vel {
+        m |= ED_VEL;
+    }
+    if prev.rot_deg.to_bits() != cur.rot_deg.to_bits() {
+        m |= ED_ROT;
+    }
+    if prev.phys_radius.to_bits() != cur.phys_radius.to_bits() {
+        m |= ED_RADIUS;
+    }
+    if prev.sg_state != cur.sg_state || prev.sg_elapsed.to_bits() != cur.sg_elapsed.to_bits() {
+        m |= ED_SG;
+    }
+    if prev.anim != cur.anim || prev.anim_frame != cur.anim_frame {
+        m |= ED_ANIM;
+    }
+    if prev.tags != cur.tags {
+        m |= ED_TAGS;
+    }
+    if prev.light_radius.to_bits() != cur.light_radius.to_bits() {
+        m |= ED_LIGHT;
+    }
+    if prev.hp.map(f32::to_bits) != cur.hp.map(f32::to_bits)
+        || prev.hp_max.map(f32::to_bits) != cur.hp_max.map(f32::to_bits)
+    {
+        m |= ED_HP;
+    }
+    if prev.flags != cur.flags {
+        m |= ED_FLAGS;
+    }
+    if prev.slot != cur.slot {
+        m |= ED_SLOT;
+    }
+    if prev.prefab != cur.prefab {
+        m |= ED_PREFAB;
+    }
+    m
+}
+
+fn encode_entity_delta(
+    out: &mut Vec<u8>,
+    cur: &EntitySnap,
+    mask: u16,
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    out.write_u32::<LittleEndian>(cur.guid.0).unwrap();
+    out.write_u16::<LittleEndian>(mask).unwrap();
+    if mask & ED_POS != 0 {
+        write_vec3(out, cur.pos);
+    }
+    if mask & ED_VEL != 0 {
+        write_vec3(out, cur.vel);
+    }
+    if mask & ED_ROT != 0 {
+        out.write_f32::<LittleEndian>(cur.rot_deg).unwrap();
+    }
+    if mask & ED_RADIUS != 0 {
+        out.write_f32::<LittleEndian>(cur.phys_radius).unwrap();
+    }
+    if mask & ED_SG != 0 {
+        let sg_id = interner.intern_sg(tables, &cur.sg_state);
+        out.write_u32::<LittleEndian>(sg_id).unwrap();
+        out.write_f32::<LittleEndian>(cur.sg_elapsed).unwrap();
+    }
+    if mask & ED_ANIM != 0 {
+        let anim_id = interner.intern_anim(tables, &cur.anim);
+        out.write_u32::<LittleEndian>(anim_id).unwrap();
+        out.write_i32::<LittleEndian>(cur.anim_frame).unwrap();
+    }
+    if mask & ED_TAGS != 0 {
+        write_tag_ids(out, &cur.tags, tables, interner);
+    }
+    if mask & ED_LIGHT != 0 {
+        out.write_f32::<LittleEndian>(cur.light_radius).unwrap();
+    }
+    if mask & ED_HP != 0 {
+        write_opt_f32(out, cur.hp);
+        write_opt_f32(out, cur.hp_max);
+    }
+    if mask & ED_FLAGS != 0 {
+        out.write_u32::<LittleEndian>(cur.flags).unwrap();
+    }
+    if mask & ED_SLOT != 0 {
+        match cur.slot {
+            Some(s) => {
+                out.push(1);
+                out.push(s);
+            }
+            None => out.push(0),
+        }
+    }
+    if mask & ED_PREFAB != 0 {
+        let pf_id = interner.intern_prefab(tables, &cur.prefab);
+        out.write_u32::<LittleEndian>(pf_id).unwrap();
+    }
+}
+
+fn apply_entity_delta(
+    c: &mut Cursor<&[u8]>,
+    e: &mut EntitySnap,
+    mask: u16,
+    tables: &StringTables,
+) -> Result<(), ReplayError> {
+    if mask & ED_POS != 0 {
+        e.pos = read_vec3(c)?;
+    }
+    if mask & ED_VEL != 0 {
+        e.vel = read_vec3(c)?;
+    }
+    if mask & ED_ROT != 0 {
+        e.rot_deg = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & ED_RADIUS != 0 {
+        e.phys_radius = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & ED_SG != 0 {
+        e.sg_state =
+            StringTables::resolve(&tables.sg_states, c.read_u32::<LittleEndian>()?).to_owned();
+        e.sg_elapsed = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & ED_ANIM != 0 {
+        e.anim = StringTables::resolve(&tables.anims, c.read_u32::<LittleEndian>()?).to_owned();
+        e.anim_frame = c.read_i32::<LittleEndian>()?;
+    }
+    if mask & ED_TAGS != 0 {
+        e.tags = read_tag_ids(c, tables)?;
+    }
+    if mask & ED_LIGHT != 0 {
+        e.light_radius = c.read_f32::<LittleEndian>()?;
+    }
+    if mask & ED_HP != 0 {
+        e.hp = read_opt_f32(c)?;
+        e.hp_max = read_opt_f32(c)?;
+    }
+    if mask & ED_FLAGS != 0 {
+        e.flags = c.read_u32::<LittleEndian>()?;
+    }
+    if mask & ED_SLOT != 0 {
+        e.slot = if c.read_u8()? != 0 {
+            Some(c.read_u8()?)
+        } else {
+            None
+        };
+    }
+    if mask & ED_PREFAB != 0 {
+        e.prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+    }
+    Ok(())
+}
+
+fn encode_lights(
+    out: &mut Vec<u8>,
+    lights: &[LightSnap],
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    out.write_u32::<LittleEndian>(lights.len() as u32).unwrap();
+    for l in lights {
+        out.write_u32::<LittleEndian>(l.guid.0).unwrap();
+        let pf_id = interner.intern_prefab(tables, &l.prefab);
+        out.write_u32::<LittleEndian>(pf_id).unwrap();
+        out.write_f32::<LittleEndian>(l.x).unwrap();
+        out.write_f32::<LittleEndian>(l.z).unwrap();
+        out.write_f32::<LittleEndian>(l.radius).unwrap();
+        out.write_f32::<LittleEndian>(l.intensity).unwrap();
+        for ch in l.colour {
+            out.write_f32::<LittleEndian>(ch).unwrap();
+        }
+    }
+}
+
+fn decode_lights(
+    c: &mut Cursor<&[u8]>,
+    tables: &StringTables,
+) -> Result<Vec<LightSnap>, ReplayError> {
+    let n = c.read_u32::<LittleEndian>()? as usize;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let guid = Guid(c.read_u32::<LittleEndian>()?);
+        let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
+        let x = c.read_f32::<LittleEndian>()?;
+        let z = c.read_f32::<LittleEndian>()?;
+        let radius = c.read_f32::<LittleEndian>()?;
+        let intensity = c.read_f32::<LittleEndian>()?;
+        let colour = [
+            c.read_f32::<LittleEndian>()?,
+            c.read_f32::<LittleEndian>()?,
+            c.read_f32::<LittleEndian>()?,
+        ];
+        out.push(LightSnap {
+            guid,
+            prefab,
+            x,
+            z,
+            radius,
+            intensity,
+            colour,
+        });
+    }
+    Ok(out)
+}
+
+fn encode_frame_extras(
+    out: &mut Vec<u8>,
+    frame: &ReplayFrame,
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) {
+    // Tile deltas.
+    out.write_u32::<LittleEndian>(frame.tile_deltas.len() as u32)
+        .unwrap();
+    for td in &frame.tile_deltas {
+        out.write_u16::<LittleEndian>(td.tx).unwrap();
+        out.write_u16::<LittleEndian>(td.ty).unwrap();
+        out.write_u16::<LittleEndian>(td.new_tile).unwrap();
+    }
+
+    // Fog deltas.
+    out.write_u32::<LittleEndian>(frame.fog_deltas.len() as u32)
+        .unwrap();
+    for &(tx, ty) in &frame.fog_deltas {
+        out.write_u16::<LittleEndian>(tx).unwrap();
+        out.write_u16::<LittleEndian>(ty).unwrap();
+    }
+
+    // Events.
+    out.write_u32::<LittleEndian>(frame.events.len() as u32).unwrap();
+    for ev in &frame.events {
+        out.write_u32::<LittleEndian>(ev.tick).unwrap();
+        out.write_f64::<LittleEndian>(ev.sim_t).unwrap();
+        out.push(ev.kind.as_u8());
+        write_opt_guid(out, ev.actor);
+        write_opt_guid(out, ev.target);
+        out.write_f32::<LittleEndian>(ev.value).unwrap();
+        write_str(out, &ev.detail);
+    }
+
+    // RL step.
+    match &frame.rl_step {
+        Some(rl) => {
+            out.push(1);
+            out.push(rl.move_dir);
+            out.write_f32::<LittleEndian>(rl.move_dx).unwrap();
+            out.write_f32::<LittleEndian>(rl.move_dz).unwrap();
+            out.write_u16::<LittleEndian>(rl.verb_id).unwrap();
+            let vid = interner.intern_verb(tables, &rl.verb_name);
+            out.write_u32::<LittleEndian>(vid).unwrap();
+            write_opt_guid(out, rl.target_guid);
+            out.write_u64::<LittleEndian>(rl.obs_hash).unwrap();
+            out.write_f32::<LittleEndian>(rl.reward).unwrap();
+            out.write_f32::<LittleEndian>(rl.cum_reward).unwrap();
+            out.write_u8(rl.action_probs_top4.len() as u8).unwrap();
+            for &(act, prob) in &rl.action_probs_top4 {
+                out.write_u16::<LittleEndian>(act).unwrap();
+                out.write_f32::<LittleEndian>(prob).unwrap();
+            }
+            out.write_u64::<LittleEndian>(rl.verb_mask).unwrap();
+        }
+        None => out.push(0),
+    }
+
+    // MapUNet overlay.
+    match &frame.map_overlay {
+        Some(ov) => {
+            out.push(1);
+            write_str(out, &ov.target);
+            out.write_u16::<LittleEndian>(ov.peaks.len() as u16).unwrap();
+            for pk in &ov.peaks {
+                out.write_f32::<LittleEndian>(pk.wx).unwrap();
+                out.write_f32::<LittleEndian>(pk.wz).unwrap();
+                out.write_f32::<LittleEndian>(pk.prob).unwrap();
+            }
+            out.write_u16::<LittleEndian>(ov.ranked_frontiers.len() as u16)
+                .unwrap();
+            for fr in &ov.ranked_frontiers {
+                out.write_f32::<LittleEndian>(fr.wx).unwrap();
+                out.write_f32::<LittleEndian>(fr.wz).unwrap();
+                out.write_f32::<LittleEndian>(fr.score).unwrap();
+                out.write_f32::<LittleEndian>(fr.expected_time).unwrap();
+            }
+            out.write_u32::<LittleEndian>(ov.heat_cells.len() as u32)
+                .unwrap();
+            for hc in &ov.heat_cells {
+                out.write_f32::<LittleEndian>(hc.wx).unwrap();
+                out.write_f32::<LittleEndian>(hc.wz).unwrap();
+                out.push(hc.prob_u8);
+            }
+        }
+        None => out.push(0),
+    }
+}
+
+fn decode_frame_extras(
+    c: &mut Cursor<&[u8]>,
+    frame: &mut ReplayFrame,
+    tables: &StringTables,
+) -> Result<(), ReplayError> {
+    let td_cnt = c.read_u32::<LittleEndian>()? as usize;
+    frame.tile_deltas.reserve(td_cnt);
+    for _ in 0..td_cnt {
+        frame.tile_deltas.push(TileDelta {
+            tx: c.read_u16::<LittleEndian>()?,
+            ty: c.read_u16::<LittleEndian>()?,
+            new_tile: c.read_u16::<LittleEndian>()?,
+        });
+    }
+
+    let fd_cnt = c.read_u32::<LittleEndian>()? as usize;
+    frame.fog_deltas.reserve(fd_cnt);
+    for _ in 0..fd_cnt {
+        frame
+            .fog_deltas
+            .push((c.read_u16::<LittleEndian>()?, c.read_u16::<LittleEndian>()?));
+    }
+
+    let ev_cnt = c.read_u32::<LittleEndian>()? as usize;
+    frame.events.reserve(ev_cnt);
+    for _ in 0..ev_cnt {
+        frame.events.push(ReplayEvent {
+            tick: c.read_u32::<LittleEndian>()?,
+            sim_t: c.read_f64::<LittleEndian>()?,
+            kind: EventKind::from_u8(c.read_u8()?),
+            actor: read_opt_guid(c)?,
+            target: read_opt_guid(c)?,
+            value: c.read_f32::<LittleEndian>()?,
+            detail: read_str(c)?,
+        });
+    }
+
+    frame.rl_step = if c.read_u8()? != 0 {
+        let move_dir = c.read_u8()?;
+        let move_dx = c.read_f32::<LittleEndian>()?;
+        let move_dz = c.read_f32::<LittleEndian>()?;
+        let verb_id = c.read_u16::<LittleEndian>()?;
+        let verb_name =
+            StringTables::resolve(&tables.verbs, c.read_u32::<LittleEndian>()?).to_owned();
+        let target_guid = read_opt_guid(c)?;
+        let obs_hash = c.read_u64::<LittleEndian>()?;
+        let reward = c.read_f32::<LittleEndian>()?;
+        let cum_reward = c.read_f32::<LittleEndian>()?;
+        let top_n = c.read_u8()? as usize;
+        let mut action_probs_top4 = Vec::with_capacity(top_n);
+        for _ in 0..top_n {
+            action_probs_top4.push((c.read_u16::<LittleEndian>()?, c.read_f32::<LittleEndian>()?));
+        }
+        let verb_mask = c.read_u64::<LittleEndian>()?;
+        Some(RlStepSnap {
+            move_dir,
+            move_dx,
+            move_dz,
+            verb_id,
+            verb_name,
+            target_guid,
+            obs_hash,
+            reward,
+            cum_reward,
+            action_probs_top4,
+            verb_mask,
+        })
+    } else {
+        None
+    };
+
+    frame.map_overlay = if c.read_u8()? != 0 {
+        let target = read_str(c)?;
+        let pk_cnt = c.read_u16::<LittleEndian>()? as usize;
+        let mut peaks = Vec::with_capacity(pk_cnt);
+        for _ in 0..pk_cnt {
+            peaks.push(MapPeak {
+                wx: c.read_f32::<LittleEndian>()?,
+                wz: c.read_f32::<LittleEndian>()?,
+                prob: c.read_f32::<LittleEndian>()?,
+            });
+        }
+        let fr_cnt = c.read_u16::<LittleEndian>()? as usize;
+        let mut ranked_frontiers = Vec::with_capacity(fr_cnt);
+        for _ in 0..fr_cnt {
+            ranked_frontiers.push(RankedFrontier {
+                wx: c.read_f32::<LittleEndian>()?,
+                wz: c.read_f32::<LittleEndian>()?,
+                score: c.read_f32::<LittleEndian>()?,
+                expected_time: c.read_f32::<LittleEndian>()?,
+            });
+        }
+        let hc_cnt = c.read_u32::<LittleEndian>()? as usize;
+        let mut heat_cells = Vec::with_capacity(hc_cnt);
+        for _ in 0..hc_cnt {
+            heat_cells.push(HeatCell {
+                wx: c.read_f32::<LittleEndian>()?,
+                wz: c.read_f32::<LittleEndian>()?,
+                prob_u8: c.read_u8()?,
+            });
+        }
+        Some(MapOverlaySnap {
+            target,
+            peaks,
+            ranked_frontiers,
+            heat_cells,
+        })
+    } else {
+        None
+    };
+
+    Ok(())
+}
+
+/// Decoded chunk held in the [`crate::ReplayReader`] LRU cache.
+#[derive(Clone, Debug)]
+pub(crate) struct DecodedChunk {
+    pub frames: Vec<std::sync::Arc<ReplayFrame>>,
+    /// Fog bitset immediately BEFORE `frames[0].fog_deltas` are applied.
+    pub base_fog: Vec<u64>,
+}
+
+/// Encodes a chunk of `1..=KEYFRAME_INTERVAL` frames (1 keyframe + delta frames)
+/// alongside the chunk's starting fog bitset checkpoint. Returns `(raw_bytes, state_hash)`.
+pub(crate) fn encode_chunk(
+    frames: &[ReplayFrame],
+    base_fog: &[u64],
+    tables: &mut StringTables,
+    interner: &mut StringTableBuilder,
+) -> (Vec<u8>, u64) {
+    assert!(!frames.is_empty());
+    let mut body = Vec::with_capacity(frames.len() * 256 + base_fog.len() * 8);
+
+    // Base fog bitset checkpoint (prior to frame 0's fog_deltas).
+    body.write_u32::<LittleEndian>(base_fog.len() as u32).unwrap();
+    for &w in base_fog {
+        body.write_u64::<LittleEndian>(w).unwrap();
+    }
+
+    // Keyframe (frames[0]).
+    let kf = &frames[0];
+    body.write_u32::<LittleEndian>(kf.tick).unwrap();
+    body.write_f64::<LittleEndian>(kf.sim_t).unwrap();
+    encode_world_env(&mut body, &kf.world_env);
+    match &kf.player {
+        Some(p) => {
+            body.push(1);
+            encode_player_full(&mut body, p, tables, interner);
+        }
+        None => body.push(0),
+    }
+    body.write_u32::<LittleEndian>(kf.entities.len() as u32).unwrap();
+    for e in &kf.entities {
+        encode_entity_full(&mut body, e, tables, interner);
+    }
+    encode_lights(&mut body, &kf.lights, tables, interner);
+    encode_frame_extras(&mut body, kf, tables, interner);
+
+    // Delta frames (frames[1..]).
+    for win in frames.windows(2) {
+        let prev = &win[0];
+        let cur = &win[1];
+        body.write_u32::<LittleEndian>(cur.tick).unwrap();
+        body.write_f64::<LittleEndian>(cur.sim_t).unwrap();
+
+        if cur.world_env != prev.world_env {
+            body.push(1);
+            encode_world_env(&mut body, &cur.world_env);
+        } else {
+            body.push(0);
+        }
+
+        // Player state transition: 0=None, 1=Full, 2=Delta.
+        match (&prev.player, &cur.player) {
+            (_, None) => body.push(0),
+            (None, Some(cp)) => {
+                body.push(1);
+                encode_player_full(&mut body, cp, tables, interner);
+            }
+            (Some(pp), Some(cp)) => {
+                body.push(2);
+                encode_player_delta(&mut body, pp, cp, tables, interner);
+            }
+        }
+
+        // Entities diff by GUID.
+        let prev_map: HashMap<Guid, &EntitySnap> =
+            prev.entities.iter().map(|e| (e.guid, e)).collect();
+        let cur_map: HashMap<Guid, &EntitySnap> =
+            cur.entities.iter().map(|e| (e.guid, e)).collect();
+
+        let mut removed = Vec::new();
+        for pe in &prev.entities {
+            if !cur_map.contains_key(&pe.guid) {
+                removed.push(pe.guid.0);
+            }
+        }
+        let mut spawned = Vec::new();
+        let mut updated = Vec::new();
+        for ce in &cur.entities {
+            match prev_map.get(&ce.guid) {
+                None => spawned.push(ce),
+                Some(pe) => {
+                    let m = entity_diff_mask(pe, ce);
+                    if m != 0 {
+                        updated.push((ce, m));
+                    }
+                }
+            }
+        }
+
+        body.write_u32::<LittleEndian>(removed.len() as u32).unwrap();
+        for g in removed {
+            body.write_u32::<LittleEndian>(g).unwrap();
+        }
+        body.write_u32::<LittleEndian>(spawned.len() as u32).unwrap();
+        for se in spawned {
+            encode_entity_full(&mut body, se, tables, interner);
+        }
+        body.write_u32::<LittleEndian>(updated.len() as u32).unwrap();
+        for (ue, m) in updated {
+            encode_entity_delta(&mut body, ue, m, tables, interner);
+        }
+
+        if cur.lights != prev.lights {
+            body.push(1);
+            encode_lights(&mut body, &cur.lights, tables, interner);
+        } else {
+            body.push(0);
+        }
+
+        encode_frame_extras(&mut body, cur, tables, interner);
+    }
+
+    let crc = crc32fast::hash(&body);
+    let mut fnv: u64 = 0xcbf29ce484222325;
+    for &b in &body {
+        fnv ^= b as u64;
+        fnv = fnv.wrapping_mul(0x100000001b3);
+    }
+    let state_hash = (fnv & 0xFFFF_FFFF_0000_0000) | (crc as u64);
+
+    let mut full = Vec::with_capacity(14 + body.len());
+    full.write_u32::<LittleEndian>(frames[0].tick).unwrap();
+    full.write_u16::<LittleEndian>(frames.len() as u16).unwrap();
+    full.write_u64::<LittleEndian>(state_hash).unwrap();
+    full.extend_from_slice(&body);
+    (full, state_hash)
+}
+
+pub(crate) fn decode_chunk(
+    raw: &[u8],
+    tables: &StringTables,
+    expected_hash_lo: Option<u32>,
+) -> Result<DecodedChunk, ReplayError> {
+    if raw.len() < 14 {
+        return Err(ReplayError::Malformed("chunk shorter than 14-byte header".to_string()));
+    }
+    let mut c = Cursor::new(raw);
+    let _start_tick = c.read_u32::<LittleEndian>()?;
+    let tick_count = c.read_u16::<LittleEndian>()? as usize;
+    let state_hash = c.read_u64::<LittleEndian>()?;
+    if tick_count == 0 {
+        return Err(ReplayError::Malformed("chunk has 0 frames".to_string()));
+    }
+    let body_crc = crc32fast::hash(&raw[14..]);
+    let header_crc = (state_hash & 0xFFFF_FFFF) as u32;
+    if body_crc != header_crc {
+        return Err(ReplayError::ChecksumMismatch {
+            section: "chunk_body",
+            expected: header_crc,
+            actual: body_crc,
+        });
+    }
+    if let Some(exp) = expected_hash_lo {
+        if exp != header_crc {
+            return Err(ReplayError::ChecksumMismatch {
+                section: "chunk_index",
+                expected: exp,
+                actual: header_crc,
+            });
+        }
+    }
+
+    let fog_len = c.read_u32::<LittleEndian>()? as usize;
+    let mut base_fog = Vec::with_capacity(fog_len);
+    for _ in 0..fog_len {
+        base_fog.push(c.read_u64::<LittleEndian>()?);
+    }
+
+    let mut frames = Vec::with_capacity(tick_count);
+
+    // Keyframe.
+    let mut cur = ReplayFrame {
+        tick: c.read_u32::<LittleEndian>()?,
+        sim_t: c.read_f64::<LittleEndian>()?,
+        world_env: decode_world_env(&mut c)?,
+        player: if c.read_u8()? != 0 {
+            Some(decode_player_full(&mut c, tables)?)
+        } else {
+            None
+        },
+        entities: {
+            let n = c.read_u32::<LittleEndian>()? as usize;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                v.push(decode_entity_full(&mut c, tables)?);
+            }
+            v
+        },
+        lights: decode_lights(&mut c, tables)?,
+        tile_deltas: Vec::new(),
+        fog_deltas: Vec::new(),
+        events: Vec::new(),
+        rl_step: None,
+        map_overlay: None,
+    };
+    decode_frame_extras(&mut c, &mut cur, tables)?;
+    frames.push(std::sync::Arc::new(cur.clone()));
+
+    // Maintain index map of guid -> position in cur.entities for O(1) delta updates.
+    let mut ent_idx: HashMap<Guid, usize> = cur
+        .entities
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (e.guid, i))
+        .collect();
+
+    for _ in 1..tick_count {
+        cur.tick = c.read_u32::<LittleEndian>()?;
+        cur.sim_t = c.read_f64::<LittleEndian>()?;
+
+        if c.read_u8()? != 0 {
+            cur.world_env = decode_world_env(&mut c)?;
+        }
+
+        match c.read_u8()? {
+            0 => cur.player = None,
+            1 => cur.player = Some(decode_player_full(&mut c, tables)?),
+            2 => {
+                let p = cur.player.as_mut().ok_or_else(|| {
+                    ReplayError::Malformed("player delta without previous player".to_string())
+                })?;
+                apply_player_delta(&mut c, p, tables)?;
+            }
+            other => {
+                return Err(ReplayError::Malformed(format!(
+                    "unknown player delta tag {other}"
+                )))
+            }
+        }
+
+        let rem_cnt = c.read_u32::<LittleEndian>()? as usize;
+        if rem_cnt > 0 {
+            let mut removed_set = Vec::with_capacity(rem_cnt);
+            for _ in 0..rem_cnt {
+                removed_set.push(Guid(c.read_u32::<LittleEndian>()?));
+            }
+            cur.entities.retain(|e| !removed_set.contains(&e.guid));
+            ent_idx.clear();
+            for (i, e) in cur.entities.iter().enumerate() {
+                ent_idx.insert(e.guid, i);
+            }
+        }
+
+        let spawn_cnt = c.read_u32::<LittleEndian>()? as usize;
+        for _ in 0..spawn_cnt {
+            let e = decode_entity_full(&mut c, tables)?;
+            let idx = cur.entities.len();
+            ent_idx.insert(e.guid, idx);
+            cur.entities.push(e);
+        }
+
+        let upd_cnt = c.read_u32::<LittleEndian>()? as usize;
+        for _ in 0..upd_cnt {
+            let guid = Guid(c.read_u32::<LittleEndian>()?);
+            let mask = c.read_u16::<LittleEndian>()?;
+            let &idx = ent_idx.get(&guid).ok_or_else(|| {
+                ReplayError::Malformed(format!("delta update for missing {guid}"))
+            })?;
+            apply_entity_delta(&mut c, &mut cur.entities[idx], mask, tables)?;
+        }
+
+        if c.read_u8()? != 0 {
+            cur.lights = decode_lights(&mut c, tables)?;
+        }
+
+        cur.tile_deltas.clear();
+        cur.fog_deltas.clear();
+        cur.events.clear();
+        cur.rl_step = None;
+        cur.map_overlay = None;
+        decode_frame_extras(&mut c, &mut cur, tables)?;
+
+        frames.push(std::sync::Arc::new(cur.clone()));
+    }
+
+    Ok(DecodedChunk { frames, base_fog })
+}

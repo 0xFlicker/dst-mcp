@@ -1,0 +1,1079 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use dst_core::{Guid, Vec3, PLAYER_REVEAL_RADIUS};
+use dst_world::save_codec;
+use dst_world::{
+    load_dst_save, load_world, parse_dst_save_bytes, world_tiles, ArenaJsonSpec, CombatArenaBank,
+    CreepCircle, GroundCreep, LightEmitter, LightWatcher, LightWorld, MapExplorer, NpzMapData,
+    PathCaps, Pathfinder, PopulationMode, RoadManager, RoadPolyline, ShardKind, TileGroupManager,
+    TopologyEdge, TopologyGraph, TopologyNode, WorldMap, WorldSource, STATUS_CALCULATING,
+    STATUS_FOUNDPATH, STATUS_NOPATH, TAXONOMY_HASH,
+};
+
+// =========================================================================
+// 1. save_codec tests (KLEI envelope, 16B Klei zlib, VRSN, GroundCreep, RakNet UserSession)
+// =========================================================================
+
+#[test]
+fn test_klei_zlib_and_envelope_roundtrip() {
+    let payload = b"return { test = 42, label = \"wilson\" }";
+    let encoded_z = save_codec::encode_klei_zlib(payload).unwrap();
+    assert_eq!(&encoded_z[0..4], &1u32.to_le_bytes());
+    assert_eq!(&encoded_z[4..8], &16u32.to_le_bytes());
+    assert_eq!(&encoded_z[8..12], &(payload.len() as u32).to_le_bytes());
+    let decoded_z = save_codec::decode_klei_zlib(&encoded_z).unwrap();
+    assert_eq!(decoded_z, payload);
+
+    let env = save_codec::encode_envelope(payload).unwrap();
+    assert_eq!(&env[0..11], b"KLEI     1D");
+    let env_dec = save_codec::decode_envelope(&env).unwrap();
+    assert_eq!(env_dec, payload);
+
+    // Plaintext passthrough preserves Latin-1 bytes unchanged.
+    let latin1 = b"-- \xa9 Klei\nreturn {}";
+    let plain_dec = save_codec::decode_envelope(latin1).unwrap();
+    assert_eq!(plain_dec, latin1);
+}
+
+#[test]
+fn test_vrsn_u16_grid_and_ground_creep_codecs() {
+    let grid: Vec<u16> = vec![1, 6, 7, 201, 202, 257, 0x7FFF, 0, 18];
+    let b64 = save_codec::encode_vrsn_u16_grid(&grid);
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &b64).unwrap();
+    // Exact 9-byte live build 768999 VRSN header: 5652534e 00 01000000
+    assert_eq!(&raw[0..9], b"VRSN\x00\x01\x00\x00\x00");
+    assert_eq!(raw.len(), 9 + 9 * 2);
+
+    let decoded = save_codec::decode_vrsn_u16_grid(&b64, 3, 3).unwrap();
+    assert_eq!(decoded, grid);
+
+    // GroundCreep has NO VRSN header: raw 2 * W * H bytes.
+    let gc_b64 = save_codec::encode_ground_creep_raw(&grid);
+    let gc_raw =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &gc_b64).unwrap();
+    assert_eq!(gc_raw.len(), 9 * 2);
+    let gc_dec = save_codec::decode_ground_creep_raw(&gc_b64, 3, 3).unwrap();
+    assert_eq!(gc_dec, grid);
+}
+
+#[test]
+fn test_user_session_raknet_header_vectors_and_map_explorer_tail() {
+    // Verify exact live #17 §8.3 length bit-packing vectors:
+    //   lua_len = 650  -> b1=0x45, b2=0x02
+    //   lua_len = 713  -> b1=0x64, b2=0x82
+    //   lua_len = 1030 -> b1=0x03, b2=0x04
+    for &(len, exp_b1, exp_b2) in &[(650usize, 0x45u8, 0x02u8), (713, 0x64, 0x82), (1030, 0x03, 0x04)] {
+        let lua_src = "a".repeat(len);
+        let enc = save_codec::encode_user_session(&lua_src, None).unwrap();
+        assert_eq!(enc[0], 0x03);
+        assert_eq!(enc[1], exp_b1, "b1 mismatch for len={len}");
+        assert_eq!(enc[2], exp_b2, "b2 mismatch for len={len}");
+        let (dec_lua, tail) = save_codec::decode_user_session(&enc).unwrap();
+        assert_eq!(dec_lua.len(), len);
+        assert!(tail.is_none());
+    }
+
+    // Build a synthetic non-empty MapExplorer tail matching live #17 §8.3:
+    //   01 00 <u8 sid_len=16> <SID> <u32 BE payload_len> <16B Klei zlib hdr + zlib>
+    let fake_rle = vec![0x03, 0x02, 0xFF, 0x00, 0x01, 0x02, 0x03, 0x04];
+    let klei_blob = save_codec::encode_klei_zlib(&fake_rle).unwrap();
+    let sid = b"0790DA0FE5A8ADAD";
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&[0x01, 0x00, sid.len() as u8]);
+    tail.extend_from_slice(sid);
+    tail.extend_from_slice(&(klei_blob.len() as u32).to_be_bytes());
+    tail.extend_from_slice(&klei_blob);
+
+    let lua_src = r#"return {x=-12.5,z=8.25,prefab="wilson",data={health={health=150}}}"#;
+    let enc = save_codec::encode_user_session(lua_src, Some(&tail)).unwrap();
+    let det = save_codec::decode_user_session_detailed(&enc).unwrap();
+    assert_eq!(det.format_version, 3);
+    assert!(!det.is_compressed);
+    assert_eq!(det.lua_source, lua_src);
+    assert_eq!(det.recorded_maps.len(), 1);
+    assert_eq!(det.recorded_maps[0].session_id, "0790DA0FE5A8ADAD");
+    assert_eq!(
+        det.recorded_maps[0].inflated_payload.as_deref(),
+        Some(fake_rle.as_slice())
+    );
+}
+
+// =========================================================================
+// 2. WorldMap, TileGroupManager, Coastline Overhang & Collision Walls
+// =========================================================================
+
+#[test]
+fn test_tile_group_manager_17_methods_and_inheritance() {
+    let mut mgr = TileGroupManager::empty();
+    let parent = mgr.add_tile_group(None);
+    mgr.set_valid_tile_range(parent, 2, 10);
+    mgr.add_valid_tile(parent, 42);
+    mgr.add_invalid_tile(parent, 8);
+    assert!(mgr.contains(parent, 6));
+    assert!(mgr.contains(parent, 42));
+    assert!(!mgr.contains(parent, 8));
+
+    let child = mgr.add_tile_group(Some(parent));
+    mgr.add_invalid_tile(child, 6);
+    assert!(!mgr.contains(child, 6));
+    assert!(mgr.contains(child, 42));
+    mgr.remove_invalid_tile(child, 6);
+    assert!(mgr.contains(child, 6));
+    mgr.remove_valid_tile(parent, 42);
+    assert!(!mgr.contains(child, 42));
+
+    mgr.set_is_land_tile_group(parent);
+    mgr.set_invalid_tile(65535);
+    mgr.set_default_impassable_tile(1);
+    mgr.set_fake_ground_tile(200);
+    mgr.set_no_ground_overlays(10);
+    mgr.set_invisible_tile(47);
+    assert!(mgr.is_land_tile(6));
+    assert!(mgr.is_invalid_tile(65535));
+    assert!(mgr.is_no_ground_overlays(10));
+    assert!(mgr.is_invisible_tile(47));
+}
+
+#[test]
+fn test_world_map_coords_coast_overhang_and_walls_live_vectors() {
+    // Live #17 §5.5 Overworld 426x426 exact coordinate vectors:
+    let mut map = WorldMap::new(426, 426, world_tiles::OCEAN_COASTAL_SHORE);
+    assert_eq!(map.point_to_tile_xy(0.0, 0.0), (213, 213));
+    assert_eq!(map.point_to_tile_xy(-2.0, 0.0), (213, 213));
+    assert_eq!(map.point_to_tile_xy(-2.01, 0.0), (212, 213));
+    assert_eq!(map.point_to_tile_xy(1.99, 0.0), (213, 213));
+    assert_eq!(map.point_to_tile_xy(2.0, 0.0), (214, 213));
+    assert_eq!(map.tile_center(213, 213), Vec3::new(0.0, 0.0, 0.0));
+    assert_eq!(map.tile_center(214, 213), Vec3::new(4.0, 0.0, 0.0));
+    assert_eq!(map.tile_center(231, 213), Vec3::new(72.0, 0.0, 0.0));
+    assert_eq!(map.tile_center(232, 213), Vec3::new(76.0, 0.0, 0.0));
+
+    // Exact coastline scenario from #17 §5.5:
+    // gx=231 (cx=72) is land (PEBBLEBEACH=42), gx=232 (cx=76) is ocean (202), tile edge x=74.0.
+    for ty in 210..=216 {
+        map.set_tile(231, ty, world_tiles::PEBBLEBEACH);
+    }
+    assert!(map.is_above_ground_at_point(73.9, 0.0, 0.0, false));
+    assert!(!map.is_above_ground_at_point(74.0, 0.0, 0.0, false));
+    // Exact +1.0u visual & passable overhang on x in [74.0, 75.0]:
+    assert!(map.is_visual_ground_at_point(74.0, 0.0, 0.0));
+    assert!(map.is_visual_ground_at_point(74.5, 0.0, 0.0));
+    assert!(map.is_visual_ground_at_point(75.0, 0.0, 0.0));
+    assert!(map.is_passable_at_point(75.0, 0.0, 0.0, false));
+    assert!(!map.is_visual_ground_at_point(75.1, 0.0, 0.0));
+    assert!(!map.is_passable_at_point(75.1, 0.0, 0.0, false));
+
+    // Collision walls with offset=0.25 tiles (+1.0u) place the east coast wall at exact x=75.0
+    // so a r=0.5 character walking +X stops at x = 75.0 - 0.5 = 74.50u (live: 74.500099)!
+    let land_group = map.tile_groups.land_tile_group().unwrap();
+    let walls = map.build_tile_collision_walls(land_group, false, land_group, true, 0.25, 64.0);
+    let east_wall = walls
+        .iter()
+        .find(|s| (s.ax - 75.0).abs() < 1e-4 && (s.bx - 75.0).abs() < 1e-4);
+    assert!(east_wall.is_some(), "expected merged east coast wall at x=75.0");
+    let ew = east_wall.unwrap();
+    assert!((ew.bz - ew.az - 7.0 * 4.0).abs() < 1e-4, "expected 7 contiguous tiles merged");
+
+    // Dynamic tile conversion test.
+    let mut remap = HashMap::new();
+    remap.insert(world_tiles::PEBBLEBEACH, world_tiles::GRASS);
+    map.do_dynamic_tile_conversion(&remap);
+    assert_eq!(map.get_tile(231, 213), world_tiles::GRASS);
+
+    // VirtualRoomSet test.
+    let h = map.declare_virtual_room_set("atrium_vault");
+    {
+        let vr = map.virtual_room_mut("atrium_vault").unwrap();
+        vr.origin_tx = 100;
+        vr.origin_ty = 100;
+        vr.width = 10;
+        vr.height = 10;
+    }
+    assert!(map.is_tile_in_virtual_room_set("atrium_vault", 105, 105));
+    assert!(!map.is_tile_in_virtual_room_set("atrium_vault", 99, 105));
+    assert_eq!(
+        map.get_virtual_room_set_hash_at_point(
+            map.tile_center(105, 105).x,
+            map.tile_center(105, 105).z
+        ),
+        Some(h)
+    );
+}
+
+// =========================================================================
+// 3. RoadManager, TopologyGraph & GroundCreep
+// =========================================================================
+
+#[test]
+fn test_roads_topology_and_ground_creep() {
+    let mut map = WorldMap::new(32, 32, world_tiles::GRASS);
+    let mut roads = RoadManager::new();
+    roads.load_polylines(&[RoadPolyline {
+        weight: 3,
+        control_points: vec![(-20.0, 0.0), (0.0, 0.0), (20.0, 0.0)],
+    }]);
+    assert!(roads.is_on_road(&map, 0.0, 0.0));
+    assert!(roads.is_on_cobblestone_road(0.0, 0.0));
+    assert!(roads.is_on_road(&map, 10.0, 1.0));
+    assert!(!roads.is_on_road(&map, 10.0, 10.0));
+
+    // Topology: strip LOOP_BLANK_SUB + repopulate node_id_tilemap.
+    let mut topo = TopologyGraph::new();
+    topo.ids = vec![
+        "TaskA:0:RoomA".to_string(),
+        "LOOP_BLANK_SUB_0:1:Blank".to_string(),
+        "TaskB:2:RoomB".to_string(),
+    ];
+    topo.nodes = vec![
+        TopologyNode {
+            id_name: "TaskA:0:RoomA".to_string(),
+            poly: vec![(-12.0, -12.0), (12.0, -12.0), (12.0, 12.0), (-12.0, 12.0)],
+            tags: vec!["Nightmare".to_string()],
+            ..Default::default()
+        },
+        TopologyNode {
+            id_name: "LOOP_BLANK_SUB_0:1:Blank".to_string(),
+            ..Default::default()
+        },
+        TopologyNode {
+            id_name: "TaskB:2:RoomB".to_string(),
+            poly: vec![(12.0, -12.0), (36.0, -12.0), (36.0, 12.0), (12.0, 12.0)],
+            tags: vec!["lunacyarea".to_string()],
+            ..Default::default()
+        },
+    ];
+    topo.edges = vec![
+        TopologyEdge { n1: 1, n2: 2, colour: 1 },
+        TopologyEdge { n1: 1, n2: 3, colour: 2 },
+    ];
+    assert!(topo.strip_loop_blank_sub());
+    assert_eq!(topo.ids.len(), 2);
+    assert_eq!(topo.edges.len(), 1);
+    assert_eq!((topo.edges[0].n1, topo.edges[0].n2), (1, 2));
+
+    topo.repopulate_node_id_tilemap(&mut map);
+    assert!(topo.node_at_point_has_tag(&map, 0.0, 0.0, "nightmare"));
+    assert!(topo.node_at_point_has_tag(&map, 24.0, 0.0, "lunacyarea"));
+    assert_eq!(topo.get_topology_id_at_point(&map, 0.0, 0.0), Some("TaskA:0:RoomA"));
+
+    // GroundCreep circle + spawner query.
+    let mut creep = GroundCreep::new(32, 32);
+    creep.upsert_circle(CreepCircle {
+        guid: Guid(500),
+        x: 10.0,
+        z: 10.0,
+        radius: 5.0,
+        spawner_guid: Some(Guid(501)),
+    });
+    assert!(creep.on_creep(&map, 13.0, 10.0));
+    assert!(!creep.on_creep(&map, 20.0, 10.0));
+    assert_eq!(creep.get_triggered_creep_spawners(13.0, 10.0), vec![Guid(501)]);
+}
+
+// =========================================================================
+// 4. Pathfinder (Exact Live 1.0u Grid, Supercover IsClear & Octile A*)
+// =========================================================================
+
+#[test]
+fn test_pathfinder_live_grid_is_clear_and_astar() {
+    // Exact #17 §5.5 live pathfinder cell indices on 426x426:
+    let pf_live = Pathfinder::new(426, 426);
+    assert_eq!(pf_live.path_tile_index(0.0, 0.0), (854, 854));
+    assert_eq!(pf_live.path_tile_index(0.5, 0.0), (854, 854));
+    assert_eq!(pf_live.path_tile_index(1.0, 0.0), (855, 854));
+    assert_eq!(pf_live.path_tile_index(2.0, 0.0), (856, 854));
+    assert_eq!(pf_live.path_tile_index(4.0, 0.0), (858, 854));
+    assert_eq!(pf_live.path_tile_index(-0.01, 0.0), (853, 854));
+    assert_eq!(pf_live.path_tile_index(0.0, 1.0), (854, 855));
+
+    // A* + wall refcount + supercover corner blocking + caps on a 16x16 land map:
+    let map = WorldMap::new(16, 16, world_tiles::GRASS);
+    let creep = GroundCreep::new(16, 16);
+    let mut pf = Pathfinder::new(16, 16);
+    let caps = PathCaps::default();
+
+    // Build a vertical wall along x=0.5 for z in [-3.5..=3.5] with double refcount at z=0.5.
+    for z in -3..=3 {
+        pf.add_wall(0.5, z as f32 + 0.5);
+    }
+    pf.add_wall(0.5, 0.5);
+    assert!(pf.has_wall(0.5, 0.5));
+    pf.remove_wall(0.5, 0.5);
+    assert!(pf.has_wall(0.5, 0.5), "refcounted wall should remain after first remove");
+
+    let start = Vec3::new(-4.5, 0.0, 0.5);
+    let goal = Vec3::new(4.5, 0.0, 0.5);
+    assert!(!pf.is_clear(&map, &creep, start, goal, caps));
+    assert!(pf.is_clear(
+        &map,
+        &creep,
+        start,
+        goal,
+        PathCaps {
+            ignore_walls: true,
+            ..caps
+        }
+    ));
+
+    // Supercover diagonal corner test: two corner-adjacent walls at (10.5, 10.5) and (11.5, 11.5)
+    // must block diagonal line-of-sight from (10.5, 11.5) to (11.5, 10.5).
+    pf.add_wall(10.5, 10.5);
+    pf.add_wall(11.5, 11.5);
+    assert!(!pf.is_clear(
+        &map,
+        &creep,
+        Vec3::new(10.5, 0.0, 11.5),
+        Vec3::new(11.5, 0.0, 10.5),
+        caps
+    ));
+
+    // A* routes cleanly around the vertical barrier.
+    pf.completion_delay_ticks = 1;
+    let h = pf.submit_search(&map, &creep, start, goal, caps);
+    assert_eq!(pf.status(h), STATUS_CALCULATING);
+    pf.step_tick();
+    assert_eq!(pf.status(h), STATUS_FOUNDPATH);
+    let steps = pf.result(h).unwrap();
+    assert!(steps.len() >= 3, "expected detour around barrier, got {steps:?}");
+    assert_eq!(steps[0], start);
+    assert_eq!(*steps.last().unwrap(), goal);
+    // Every consecutive smoothed segment must be clear.
+    for w in steps.windows(2) {
+        assert!(pf.is_clear(&map, &creep, w[0], w[1], caps));
+    }
+    pf.kill_search(h);
+    assert_eq!(pf.status(h), STATUS_NOPATH);
+}
+
+#[test]
+fn test_pathfinder_all_7_pathcaps_and_nopath() {
+    // 1. Creep avoidance when ignore_creep=false vs straight path when ignore_creep=true:
+    let map = WorldMap::new(16, 16, world_tiles::GRASS);
+    let mut creep = GroundCreep::new(16, 16);
+    creep.upsert_circle(CreepCircle {
+        guid: Guid(1),
+        x: 0.0,
+        z: 0.0,
+        radius: 3.0,
+        spawner_guid: None,
+    });
+    let mut pf = Pathfinder::new(16, 16);
+    // Block direct line with a single wall at (0.5, 0.5) so A* runs instead of IsClear shortcut:
+    pf.add_wall(0.5, 0.5);
+    let a = Vec3::new(-5.5, 0.0, 0.5);
+    let b = Vec3::new(5.5, 0.0, 0.5);
+    let h_avoid = pf.submit_search(&map, &creep, a, b, PathCaps { ignore_creep: false, ..Default::default() });
+    let h_ignore = pf.submit_search(&map, &creep, a, b, PathCaps { ignore_creep: true, ..Default::default() });
+    assert_eq!(pf.status(h_avoid), STATUS_FOUNDPATH);
+    assert_eq!(pf.status(h_ignore), STATUS_FOUNDPATH);
+    let p_avoid = pf.result(h_avoid).unwrap();
+    let p_ignore = pf.result(h_ignore).unwrap();
+    // Avoidance path swings farther in |z| around the radius-3 web than ignore_creep path.
+    let max_z_avoid = p_avoid.iter().map(|p| p.z.abs()).fold(0.0f32, f32::max);
+    let max_z_ignore = p_ignore.iter().map(|p| p.z.abs()).fold(0.0f32, f32::max);
+    assert!(max_z_avoid > max_z_ignore, "expected creep detour ({max_z_avoid} > {max_z_ignore})");
+
+    // 2. Ocean-only (allow_ocean + ignore_land), bridge toggle (ignore_bridges), and hoppable platform:
+    let mut ocean_map = WorldMap::new(16, 16, world_tiles::OCEAN_COASTAL);
+    ocean_map.set_tile(8, 8, 257); // MONKEY_DOCK temporary bridge tile
+    let c_dock = ocean_map.tile_center(8, 8);
+    let pf_o = Pathfinder::new(16, 16);
+    let empty_creep = GroundCreep::new(16, 16);
+    assert!(pf_o.is_cell_passable(
+        &ocean_map,
+        &empty_creep,
+        pf_o.path_tile_index(c_dock.x, c_dock.z),
+        PathCaps { ignore_bridges: false, ..Default::default() }
+    ));
+    assert!(!pf_o.is_cell_passable(
+        &ocean_map,
+        &empty_creep,
+        pf_o.path_tile_index(c_dock.x, c_dock.z),
+        PathCaps { ignore_bridges: true, ..Default::default() }
+    ));
+    let ocean_pt = ocean_map.tile_center(4, 4);
+    assert!(!pf_o.is_cell_passable(
+        &ocean_map,
+        &empty_creep,
+        pf_o.path_tile_index(ocean_pt.x, ocean_pt.z),
+        PathCaps::default()
+    ));
+    assert!(pf_o.is_cell_passable(
+        &ocean_map,
+        &empty_creep,
+        pf_o.path_tile_index(ocean_pt.x, ocean_pt.z),
+        PathCaps { allow_ocean: true, ignore_land: true, ..Default::default() }
+    ));
+    let mut pf_hop = Pathfinder::new(16, 16);
+    pf_hop.add_static_hoppable_platform(ocean_pt.x, ocean_pt.z);
+    assert!(pf_hop.has_static_hoppable_platform(ocean_pt.x, ocean_pt.z));
+    assert!(pf_hop.is_cell_passable(
+        &ocean_map,
+        &empty_creep,
+        pf_hop.path_tile_index(ocean_pt.x, ocean_pt.z),
+        PathCaps { allow_platform_hopping: true, ..Default::default() }
+    ));
+
+    // 3. Enclosed box -> STATUS_NOPATH cleanly:
+    let mut pf_box = Pathfinder::new(16, 16);
+    for dx in -2..=2 {
+        pf_box.add_wall(dx as f32 + 0.5, -2.5);
+        pf_box.add_wall(dx as f32 + 0.5, 2.5);
+    }
+    for dz in -2..=2 {
+        pf_box.add_wall(-2.5, dz as f32 + 0.5);
+        pf_box.add_wall(2.5, dz as f32 + 0.5);
+    }
+    let h_no = pf_box.submit_search(
+        &map,
+        &empty_creep,
+        Vec3::new(0.5, 0.0, 0.5),
+        Vec3::new(8.5, 0.0, 8.5),
+        PathCaps::default(),
+    );
+    assert_eq!(pf_box.status(h_no), STATUS_NOPATH);
+    assert!(pf_box.result(h_no).is_none());
+}
+
+#[test]
+fn test_world_map_odd_parity_all_4_overhangs_and_serialization() {
+    // Odd 425x425 parity: tile (212, 212) centered at (-2.0, -2.0), (213, 213) at (+2.0, +2.0).
+    let mut odd = WorldMap::new(425, 425, world_tiles::IMPASSABLE);
+    assert_eq!(odd.tile_center(212, 212), Vec3::new(-2.0, 0.0, -2.0));
+    assert_eq!(odd.tile_center(213, 213), Vec3::new(2.0, 0.0, 2.0));
+    assert_eq!(odd.point_to_tile_xy(-2.0, -2.0), (212, 212));
+    assert_eq!(odd.point_to_tile_xy(2.0, 2.0), (213, 213));
+
+    // Single land tile at (212, 212) covering [-4, 0) x [-4, 0):
+    // +1.0u overhang extends visual ground to [-5, +1] on cardinal edges.
+    odd.set_tile(212, 212, world_tiles::CAVE);
+    assert!(odd.is_visual_ground_at_point(-4.95, 0.0, -2.0)); // west
+    assert!(odd.is_visual_ground_at_point(0.95, 0.0, -2.0));  // east
+    assert!(odd.is_visual_ground_at_point(-2.0, 0.0, -4.95)); // south
+    assert!(odd.is_visual_ground_at_point(-2.0, 0.0, 0.95));  // north
+    assert!(!odd.is_visual_ground_at_point(-5.05, 0.0, -2.0));
+    assert!(!odd.is_visual_ground_at_point(1.05, 0.0, -2.0));
+    assert!(odd.is_not_valid_ground_at_point(1.05, 0.0, -2.0));
+    assert!(!odd.is_not_valid_ground_at_point(0.95, 0.0, -2.0));
+
+    // WorldMap VRSN string encode/decode round-trip.
+    let mut small = WorldMap::new(4, 4, world_tiles::GRASS);
+    small.set_tile(1, 2, world_tiles::MARSH);
+    small.set_tile_node_id(1, 2, 7);
+    let enc_t = small.get_string_encode();
+    let enc_nid = small.get_node_id_tile_map_string_encode();
+    let mut restored = WorldMap::new(4, 4, world_tiles::IMPASSABLE);
+    restored.set_from_string(&enc_t).unwrap();
+    restored.set_node_id_tile_map_from_string(&enc_nid).unwrap();
+    assert_eq!(restored.get_tile(1, 2), world_tiles::MARSH);
+    assert_eq!(restored.get_tile_node_id(1, 2), 7);
+    assert_eq!(restored.tile_checksum(), small.tile_checksum());
+}
+
+// =========================================================================
+// 5. LightWorld & LightWatcher — ALL 56 Live Probe Points (max_err <= 1e-6!)
+// =========================================================================
+
+#[test]
+fn test_light_world_all_56_live_probe_points() {
+    struct Curve {
+        r: f32,
+        i: f32,
+        f: f32,
+        col: [f32; 3],
+        calc_radius: f64,
+        pts: &'static [(f32, f64)],
+    }
+
+    // Exact live measurements from build 768999 probe_03.jsonl (#17 §5.6):
+    const CURVES: &[Curve] = &[
+        Curve {
+            r: 2.0,
+            i: 0.75,
+            f: 0.5,
+            col: [1.0, 1.0, 1.0],
+            calc_radius: 9.861886,
+            pts: &[
+                (0.0, 1.0),
+                (0.5, 0.97447813),
+                (1.0, 0.91737312),
+                (2.0, 0.75),
+                (3.0, 0.55874848),
+                (4.0, 0.38302776),
+                (5.0, 0.24309348),
+                (6.0, 0.14347166),
+                (8.0, 0.04071387),
+                (10.0, 0.0),
+                (15.0, 0.0),
+                (20.0, 0.0),
+                (30.0, 0.0),
+                (40.0, 0.0),
+            ],
+        },
+        Curve {
+            r: 5.0,
+            i: 0.8,
+            f: 0.33,
+            col: [1.0, 1.0, 1.0],
+            calc_radius: 38.719894,
+            pts: &[
+                (0.0, 1.0),
+                (0.5, 0.9926191),
+                (1.0, 0.9795627),
+                (2.0, 0.94406992),
+                (3.0, 0.90047467),
+                (4.0, 0.85178328),
+                (5.0, 0.80000001),
+                (6.0, 0.74661779),
+                (8.0, 0.63944948),
+                (10.0, 0.53688669),
+                (15.0, 0.32210416),
+                (20.0, 0.1766451),
+                (30.0, 0.04252433),
+                (40.0, 0.0),
+            ],
+        },
+        Curve {
+            r: 5.0,
+            i: 0.6,
+            f: 0.9,
+            col: [1.0, 1.0, 1.0],
+            calc_radius: 17.417965,
+            pts: &[
+                (0.0, 1.0),
+                (0.5, 0.99119961),
+                (1.0, 0.97046775),
+                (2.0, 0.90333444),
+                (3.0, 0.81246197),
+                (4.0, 0.70838219),
+                (5.0, 0.60000002),
+                (6.0, 0.49443793),
+                (8.0, 0.31060413),
+                (10.0, 0.17686276),
+                (15.0, 0.02904),
+                (20.0, 0.0),
+                (30.0, 0.0),
+                (40.0, 0.0),
+            ],
+        },
+        Curve {
+            r: 5.0,
+            i: 0.8,
+            f: 0.33,
+            col: [180.0 / 255.0, 195.0 / 255.0, 150.0 / 255.0],
+            calc_radius: 38.719894,
+            pts: &[
+                (0.0, 0.73945886),
+                (0.5, 0.73400098),
+                (1.0, 0.72434634),
+                (2.0, 0.69810086),
+                (3.0, 0.66586399),
+                (4.0, 0.62985867),
+                (5.0, 0.5915671),
+                (6.0, 0.55209315),
+                (8.0, 0.47284657),
+                (10.0, 0.39700562),
+                (15.0, 0.23818277),
+                (20.0, 0.13062179),
+                (30.0, 0.031445),
+                (40.0, 0.0),
+            ],
+        },
+    ];
+
+    let mut max_err = 0.0f64;
+    let mut count = 0usize;
+
+    for curve in CURVES {
+        let mut lw = LightWorld::new_dark();
+        let em = LightEmitter {
+            guid: Guid(1),
+            enabled: true,
+            pos: Vec3::ZERO,
+            radius: curve.r,
+            intensity: curve.i,
+            falloff: curve.f,
+            colour: curve.col,
+            disable_on_scene_removal: true,
+        };
+        assert!(
+            ((em.calculated_radius() as f64) - curve.calc_radius).abs() < 1e-4,
+            "calc_radius mismatch: {} vs {}",
+            em.calculated_radius(),
+            curve.calc_radius
+        );
+        lw.upsert_emitter(em);
+
+        for &(d, expected) in curve.pts {
+            let got = lw.get_light_at_point(Vec3::new(d, 0.0, 0.0)) as f64;
+            let err = (got - expected).abs();
+            max_err = max_err.max(err);
+            count += 1;
+            assert!(
+                err <= 1e-6,
+                "light err={err} at d={d} (R={},I={},F={}): got={got}, expected={expected}",
+                curve.r,
+                curve.i,
+                curve.f
+            );
+        }
+    }
+    assert_eq!(count, 56);
+    println!("LightWorld 56-point live max_err = {max_err:.3e}");
+    assert!(max_err <= 1e-6, "max_err across 56 points = {max_err}");
+
+    // Ambient quantization + additive light + overlap + LightWatcher angles (#17 §5.6):
+    let mut lw = LightWorld::new_dark();
+    lw.set_ambient_colour(1.0, 1.0, 1.0);
+    assert!(((lw.get_light_at_point(Vec3::ZERO) as f64) - 1.7320508).abs() < 1e-5);
+    lw.set_ambient_colour(0.5, 0.4, 0.3);
+    assert!(((lw.get_light_at_point(Vec3::ZERO) as f64) - 0.7093271).abs() < 1e-6);
+
+    lw.upsert_emitter(LightEmitter {
+        guid: Guid(10),
+        enabled: true,
+        pos: Vec3::ZERO,
+        radius: 5.0,
+        intensity: 0.8,
+        falloff: 0.33,
+        colour: [1.0, 1.0, 1.0],
+        disable_on_scene_removal: true,
+    });
+    assert!(((lw.get_light_at_point(Vec3::ZERO) as f64) - 1.7093271).abs() < 1e-6);
+    assert!(((lw.get_light_at_point(Vec3::new(2.0, 0.0, 0.0)) as f64) - 1.6533971).abs() < 1e-6);
+    assert!(((lw.get_light_at_point(Vec3::new(5.0, 0.0, 0.0)) as f64) - 1.5093271).abs() < 1e-6);
+
+    // Two overlapping lights in darkness.
+    lw.set_ambient_colour(0.0, 0.0, 0.0);
+    lw.upsert_emitter(LightEmitter {
+        guid: Guid(11),
+        enabled: true,
+        pos: Vec3::ZERO,
+        radius: 5.0,
+        intensity: 0.8,
+        falloff: 0.33,
+        colour: [1.0, 1.0, 1.0],
+        disable_on_scene_removal: true,
+    });
+    assert!(((lw.get_light_at_point(Vec3::ZERO) as f64) - 1.0).abs() < 1e-6);
+    assert!(((lw.get_light_at_point(Vec3::new(2.0, 0.0, 0.0)) as f64) - 1.8881398).abs() < 1e-6);
+
+    // Exact LightWatcher quadrant angles (#17 §5.6):
+    assert!((lw.get_light_angle(Vec3::new(2.0, 0.0, 0.0)).unwrap() - 180.0).abs() < 1e-4);
+    assert!((lw.get_light_angle(Vec3::new(-2.0, 0.0, 0.0)).unwrap() - 0.0).abs() < 1e-4);
+    assert!((lw.get_light_angle(Vec3::new(0.0, 0.0, 2.0)).unwrap() - (-90.0)).abs() < 1e-4);
+    assert!((lw.get_light_angle(Vec3::new(0.0, 0.0, -2.0)).unwrap() - 90.0).abs() < 1e-4);
+
+    // LightWatcher enterdark / enterlight hysteresis transitions:
+    lw.upsert_watcher(LightWatcher::new(Guid(99)));
+    let mut events = Vec::new();
+    lw.step_watchers(1.0 / 30.0, |_| Some(Vec3::new(50.0, 0.0, 0.0)), &mut events);
+    assert_eq!(events, vec![(Guid(99), false)]);
+    events.clear();
+    lw.step_watchers(1.0 / 30.0, |_| Some(Vec3::new(2.0, 0.0, 0.0)), &mut events);
+    assert_eq!(events, vec![(Guid(99), true)]);
+}
+
+// =========================================================================
+// 6. MapExplorer Fog-of-War & Incremental Dirty Ring
+// =========================================================================
+
+#[test]
+fn test_map_explorer_reveal_and_dirty_deltas() {
+    let map = WorldMap::new(64, 64, world_tiles::GRASS);
+    let mut exp = MapExplorer::new(64, 64);
+    assert_eq!(exp.get_seeable_tile_count(), 0);
+
+    exp.reveal_area(&map, Vec3::ZERO, PLAYER_REVEAL_RADIUS);
+    let count1 = exp.get_seeable_tile_count();
+    assert!(count1 > 150 && count1 < 220, "expected ~pi*(30/4)^2=177 tiles, got {count1}");
+    assert!(exp.is_point_seeable(&map, Vec3::new(28.0, 0.0, 0.0)));
+    assert!(!exp.is_point_seeable(&map, Vec3::new(36.0, 0.0, 0.0)));
+
+    let mut dirty = Vec::new();
+    exp.drain_dirty_revealed(&mut dirty);
+    assert_eq!(dirty.len() as u32, count1);
+
+    // Re-revealing same point yields zero new dirty tiles.
+    dirty.clear();
+    exp.reveal_area(&map, Vec3::ZERO, PLAYER_REVEAL_RADIUS);
+    exp.drain_dirty_revealed(&mut dirty);
+    assert!(dirty.is_empty());
+
+    // Moving 8 units east reveals a fresh crescent.
+    exp.reveal_area(&map, Vec3::new(8.0, 0.0, 0.0), PLAYER_REVEAL_RADIUS);
+    exp.drain_dirty_revealed(&mut dirty);
+    assert!(!dirty.is_empty());
+    assert_eq!(exp.get_seeable_tile_count(), count1 + dirty.len() as u32);
+
+    // RecordMap / LearnRecordedMap round-trip into a fresh MapExplorer:
+    let blob = exp.record_map().unwrap();
+    let mut exp2 = MapExplorer::new(64, 64);
+    assert!(exp2.learn_recorded_map(&blob).unwrap());
+    assert_eq!(exp2.get_seeable_tile_count(), exp.get_seeable_tile_count());
+    assert!(exp2.is_point_seeable(&map, Vec3::new(28.0, 0.0, 0.0)));
+}
+
+// =========================================================================
+// 7. Synthetic DST Save, ArenaJson & DSTCA001 Bank Tests
+// =========================================================================
+
+#[test]
+fn test_synthetic_dst_save_handles_nested_overrides_and_region_crop() {
+    let tiles_b64 = save_codec::encode_vrsn_u16_grid(&[world_tiles::GRASS; 16]);
+    let td_b64 = save_codec::encode_vrsn_u16_grid(&[0u16; 16]);
+    let nav_b64 = save_codec::encode_vrsn_u16_grid(&[0u16; 16]);
+    let nid_b64 = save_codec::encode_vrsn_u16_grid(&[1u16; 16]);
+    let creep_b64 = save_codec::encode_ground_creep_raw(&[0u16; 16]);
+
+    // Deliberately place nested `prefab="wormhole"` & `roads="default"` INSIDE `topology.overrides`
+    // BEFORE top-level `prefab="forest"` & `roads={{3,{-4,0},{4,0}}}` to verify top-level scoping!
+    let save_lua = format!(
+        r#"local savedata = {{}}
+local tablefunctions = {{}}
+tablefunctions["meta_fn"] = function()
+return {{build_version="768999",level_id="SURVIVAL_TOGETHER",seed=12345,session_identifier="AABBCCDDEEFF0011"}}
+end
+savedata["meta"] = tablefunctions["meta_fn"]()
+tablefunctions["map_fn"] = function()
+return {{
+  tiles="{tiles_b64}",
+  tiledata="{td_b64}",
+  nav="{nav_b64}",
+  nodeidtilemap="{nid_b64}",
+  width=4,
+  height=4,
+  has_ocean=true,
+  topology={{
+    overrides={{prefab="wormhole",roads="default"}},
+    ids={{"Make a pick:0:Start"}},
+    nodes={{{{x=0,y=0,cent={{0,0}},poly={{{{-8,-8}},{{8,-8}},{{8,8}},{{-8,8}}}},tags={{"RoadPoison"}}}}}},
+    edges={{}}
+  }},
+  persistdata={{groundcreep="{creep_b64}"}},
+  roads={{{{3,{{-6,0}},{{0,0}},{{6,0}}}}}},
+  prefab="forest"
+}}
+end
+savedata["map"] = tablefunctions["map_fn"]()
+tablefunctions["ents_multiplayer_portal_fn"] = function()
+return {{{{x=0,z=0}}}}
+end
+tablefunctions["ents_evergreen_fn"] = function()
+return {{{{x=2,z=2}},{{x=100,z=100}}}}
+end
+return savedata
+"#
+    );
+
+    let full = parse_dst_save_bytes(save_lua.as_bytes(), None, Some(ShardKind::Surface), PopulationMode::FullWorld).unwrap();
+    assert_eq!(full.map_prefab, "forest");
+    assert_eq!(full.shard, ShardKind::Surface);
+    assert_eq!(full.meta.seed, 12345);
+    assert!(full.roads.is_on_road(&full.map, 0.0, 0.0));
+    assert_eq!(full.entities.len(), 3);
+
+    let cropped = parse_dst_save_bytes(
+        save_lua.as_bytes(),
+        None,
+        Some(ShardKind::Surface),
+        PopulationMode::RegionCropped {
+            center: Vec3::ZERO,
+            radius: 10.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(cropped.entities.len(), 2, "far evergreen at (100,100) must be cropped");
+}
+
+#[test]
+fn test_arena_json_hydration() {
+    let json = r#"{
+        "schema": "dst_arena_v1",
+        "shard": "caves",
+        "width": 16,
+        "height": 16,
+        "default_tile": 18,
+        "tile_rects": [{ "x0": 6, "y0": 6, "x1": 9, "y1": 9, "tile": 20 }],
+        "roads": [{ "weight": 3, "points": [[-8, 0], [0, 0], [8, 0]] }],
+        "webs": [{ "x": 4.0, "z": 4.0, "radius": 3.0 }],
+        "lights": [{ "x": 0.0, "z": 0.0, "radius": 5.0, "intensity": 0.8, "falloff": 0.33 }],
+        "clock": { "cycles": 5, "phase": "day", "remainingtimeinphase": 200.0 },
+        "nightmare_phase": "calm",
+        "player": { "prefab": "wilson", "x": -4.0, "z": 0.0 },
+        "entities": [
+            { "prefab": "minotaur", "x": 8.0, "z": 0.0 },
+            { "prefab": "pillar_ruins", "x": 0.0, "z": 6.0, "radius": 2.35 }
+        ]
+    }"#;
+
+    let spec = ArenaJsonSpec::from_json_str(json).unwrap();
+    let world = spec.hydrate();
+    assert_eq!(world.shard, ShardKind::Caves);
+    assert_eq!(world.map.get_tile(7, 7), world_tiles::TILES);
+    assert_eq!(world.spawn_pos, Vec3::new(-4.0, 0.0, 0.0));
+    assert_eq!(world.entities.len(), 2);
+    assert!(world.roads.is_on_road(&world.map, 0.0, 0.0));
+    assert!(world.creep.on_creep(&world.map, 5.0, 4.0));
+    // Default warm colour [1.0, 0.9, 0.75] has Rec.709 luma 0.91043; at d=2 with R=5,I=0.8,F=0.33 -> ~0.8595.
+    let lv = world.lights.get_light_at_point(Vec3::new(2.0, 0.0, 0.0));
+    assert!(lv > 0.85 && lv < 0.87, "expected ~0.8595 warm light at d=2, got {lv}");
+}
+
+#[test]
+fn test_synthetic_dstca001_bank_roundtrip() {
+    let mut buf = Vec::new();
+    // 64B header: 1 arena, 1 obstacle, 1 light, 1 web, 1 spawn.
+    buf.extend_from_slice(b"DSTCA001");
+    for v in [1u32, 1, 1, 1, 1, 1, 1, 1600, 16, 16, 16, 16] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&[0u8; 8]);
+    assert_eq!(buf.len(), 64);
+
+    // 1600B ArenaRecord: 64B header + 3 * 512B bitgrids.
+    buf.extend_from_slice(&42u32.to_le_bytes()); // id
+    buf.extend_from_slice(&[1u8, 0, 2, 0]); // split=val, shard=surface, source=proc, archetype=open
+    for f in [64.0f32, 1.0, -32.0, -32.0, 1.0] {
+        buf.extend_from_slice(&f.to_le_bytes());
+    }
+    buf.extend_from_slice(&70000u32.to_le_bytes()); // source_world_id
+    for v in [0u32, 1, 0, 1, 0, 1, 0, 1] {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    for _ in 0..64 {
+        buf.extend_from_slice(&u64::MAX.to_le_bytes()); // passable_grid = all passable
+    }
+    for iz in 0..64 {
+        let row = if iz == 32 { u64::MAX } else { 0u64 }; // road along z = 0..1
+        buf.extend_from_slice(&row.to_le_bytes());
+    }
+    for _ in 0..64 {
+        buf.extend_from_slice(&0u64.to_le_bytes()); // web_grid = empty
+    }
+    // 1 Obstacle, 1 Light, 1 Web, 1 Spawn (16B each).
+    for &(a, b, c, k, fl) in &[
+        (6.0f32, 6.0f32, 1.0f32, 2u8, 2u8),   // pillar_ruins
+        (-5.0, 0.0, 4.0, 4, 1),                // campfire
+        (10.0, -10.0, 4.0, 0, 1),              // spiderden
+        (0.0, 0.0, 4.0, 0, 1),                 // player spawn
+    ] {
+        buf.extend_from_slice(&a.to_le_bytes());
+        buf.extend_from_slice(&b.to_le_bytes());
+        buf.extend_from_slice(&c.to_le_bytes());
+        buf.push(k);
+        buf.push(fl);
+        buf.extend_from_slice(&0u16.to_le_bytes());
+    }
+
+    let bank = CombatArenaBank::from_bytes(&buf).unwrap();
+    assert_eq!(bank.arenas.len(), 1);
+    let world = bank.hydrate_arena(0, 99).unwrap();
+    assert!(world.map.is_passable_at_point(0.0, 0.0, 0.0, false));
+    assert!(!world.map.is_passable_at_point(40.0, 0.0, 0.0, false));
+    assert!(world.roads.is_on_road(&world.map, 0.0, 0.5));
+    assert!(!world.roads.is_on_road(&world.map, 0.0, 5.5));
+    assert!(world.creep.on_creep(&world.map, 10.0, -10.0));
+    assert!(world.lights.get_light_at_point(Vec3::new(-5.0, 0.0, 0.0)) > 0.5);
+    assert_eq!(world.entities.len(), 3);
+}
+
+// =========================================================================
+// 8. Live-Data Integration Tests (auto-run when local files exist, skip cleanly on CI)
+// =========================================================================
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn test_live_reference_saves_overworld_caves_and_player_when_present() {
+    let saves_dir = repo_root().join(".local/live_harness/references/saves");
+    let master_path = saves_dir.join("master/0000000012");
+    let caves_path = saves_dir.join("caves/0000000004");
+    let player_path = saves_dir.join("player/wilson_session");
+    if !master_path.is_file() || !caves_path.is_file() || !player_path.is_file() {
+        eprintln!("skipping live reference save test (files not present)");
+        return;
+    }
+
+    // 1. Overworld live build-768999 save + Wilson UserSession:
+    let master = load_dst_save(
+        &master_path,
+        Some(&player_path),
+        Some(ShardKind::Surface),
+        PopulationMode::FullWorld,
+    )
+    .unwrap();
+    assert_eq!(master.map_prefab, "forest");
+    assert_eq!((master.map.width, master.map.height), (426, 426));
+    assert_eq!(master.meta.build_version, "768999");
+    assert!(master.has_ocean);
+    assert!(master.entities.len() > 10_000, "expected >10k overworld ents, got {}", master.entities.len());
+    assert_eq!(master.roads.polylines.len(), 14, "expected all 14 sparse overworld roads");
+    assert!(!master.topology.nodes.is_empty(), "expected overworld topology nodes");
+    let ps = master.player_session.as_ref().unwrap();
+    assert!(ps.lua_source.contains("prefab=\"wilson\""));
+    assert_eq!(ps.recorded_maps.len(), 1, "expected 1 live MapExplorer recorded session map");
+    assert_eq!(ps.recorded_maps[0].session_id, master.meta.session_identifier);
+    assert_eq!(
+        ps.recorded_maps[0].inflated_payload.as_ref().map(|v| v.len()),
+        Some(22_788),
+        "expected exact 22,788B inflated live MapExplorer fog payload"
+    );
+    assert!(
+        master.map.is_passable_at_point(master.spawn_pos.x, 0.0, master.spawn_pos.z, false),
+        "expected Wilson saved position {:?} on passable ground",
+        master.spawn_pos
+    );
+
+    // Verify RegionCropped dramatically reduces entity count around Wilson:
+    let master_cropped = load_dst_save(
+        &master_path,
+        Some(&player_path),
+        Some(ShardKind::Surface),
+        PopulationMode::RegionCropped {
+            center: master.spawn_pos,
+            radius: 64.0,
+        },
+    )
+    .unwrap();
+    assert!(master_cropped.entities.len() < master.entities.len() / 10);
+
+    // 2. Caves live build-768999 save:
+    let caves = load_dst_save(
+        &caves_path,
+        None,
+        Some(ShardKind::Caves),
+        PopulationMode::FullWorld,
+    )
+    .unwrap();
+    assert_eq!(caves.map_prefab, "cave");
+    assert_eq!((caves.map.width, caves.map.height), (425, 425));
+    assert_eq!(caves.meta.build_version, "768999");
+    assert!(caves.entities.len() > 5_000, "expected >5k caves ents, got {}", caves.entities.len());
+    assert!(!caves.topology.nodes.is_empty());
+    assert!(
+        caves.topology.nodes.iter().any(|n| n.has_tag("Nightmare")),
+        "expected Caves topology to contain Ruins Nightmare-tagged nodes"
+    );
+    assert!(
+        master.map.get_island_at_point(master.spawn_pos.x, master.spawn_pos.z) != 0x7FFF,
+        "expected Wilson spawn on a navigable Overworld island"
+    );
+    println!(
+        "Live saves parsed: Overworld {}x{} ({} ents, {} roads, {} nodes, cropped={}); Caves {}x{} ({} ents, {} nodes)",
+        master.map.width,
+        master.map.height,
+        master.entities.len(),
+        master.roads.polylines.len(),
+        master.topology.nodes.len(),
+        master_cropped.entities.len(),
+        caves.map.width,
+        caves.map.height,
+        caves.entities.len(),
+        caves.topology.nodes.len()
+    );
+
+    // Verify unified WorldSource::DstSave entry point + collision walls + tile checksum.
+    let loaded = load_world(&WorldSource::DstSave {
+        snapshot_path: master_path,
+        user_session_path: Some(player_path),
+        shard: ShardKind::Surface,
+    })
+    .unwrap();
+    assert_eq!(loaded.shard, ShardKind::Surface);
+    assert_eq!(loaded.map.width, 426);
+    assert_ne!(loaded.map.tile_checksum(), 0);
+    let lg = loaded.map.tile_groups.land_tile_group().unwrap();
+    let walls = loaded
+        .map
+        .build_tile_collision_walls(lg, false, lg, true, 0.25, 64.0);
+    assert!(walls.len() > 500, "expected real Overworld coast wall segments, got {}", walls.len());
+}
+
+#[test]
+fn test_sibling_map_dataset_npz_when_present() {
+    let base = repo_root().parent().unwrap().join("dst-mcp/.local/map_dataset");
+    let surf_path = base.join("surface/map_00000.npz");
+    let cave_path = base.join("caves/map_00000.npz");
+    if !surf_path.is_file() || !cave_path.is_file() {
+        eprintln!("skipping sibling map_dataset .npz test (files not present)");
+        return;
+    }
+
+    let surf = NpzMapData::load(&surf_path).unwrap();
+    assert_eq!(surf.shard, ShardKind::Surface);
+    assert_eq!(surf.taxonomy_hash, TAXONOMY_HASH);
+    assert_eq!((surf.width, surf.height), (425, 425));
+    assert_eq!(surf.biomes.len(), 17);
+    assert!(!surf.poi_coords.is_empty());
+    assert!(!surf.spawn_tiles.is_empty());
+
+    let surf_world = surf.hydrate(42);
+    assert_eq!(surf_world.shard, ShardKind::Surface);
+    assert_eq!(surf_world.entities.len(), surf.poi_coords.len() + surf.spawn_tiles.len());
+    assert!(surf_world.map.is_passable_at_point(
+        surf_world.spawn_pos.x,
+        0.0,
+        surf_world.spawn_pos.z,
+        false
+    ));
+
+    let cave = NpzMapData::load(&cave_path).unwrap();
+    assert_eq!(cave.shard, ShardKind::Caves);
+    assert_eq!(cave.biomes.len(), 18);
+    let cave_world = load_world(&WorldSource::MapDatasetNpz {
+        npz_path: cave_path,
+        seed: 7,
+    })
+    .unwrap();
+    assert_eq!(cave_world.shard, ShardKind::Caves);
+    assert_eq!(cave_world.lights.ambient_luminance(), 0.0);
+}
+
+#[test]
+fn test_sibling_combat_arenas_dstca001_when_present() {
+    let val_path = repo_root()
+        .parent()
+        .unwrap()
+        .join("dst-mcp/.local/combat_arenas/val.bin");
+    if !val_path.is_file() {
+        eprintln!("skipping sibling DSTCA001 test (val.bin not present)");
+        return;
+    }
+
+    let bank = CombatArenaBank::open(&val_path).unwrap();
+    assert_eq!(bank.arenas.len(), 673);
+    assert_eq!(bank.obstacles.len(), 16_500);
+    assert_eq!(bank.lights.len(), 4_327);
+    assert_eq!(bank.webs.len(), 508);
+    assert_eq!(bank.spawns.len(), 10_751);
+
+    // Hydrate every single arena in val.bin to verify zero panics / invalid slices across all 673 arenas!
+    for idx in 0..bank.arenas.len() {
+        let w = bank.hydrate_arena(idx, idx as u64).unwrap();
+        assert!(w.map.subtile_override.is_some());
+    }
+
+    let world = load_world(&WorldSource::CombatArenaBin {
+        bin_path: val_path,
+        arena_index: 0,
+        scenario_id: "bench_open_field".to_string(),
+        seed: 123,
+    })
+    .unwrap();
+    assert!(world.map.subtile_override.is_some());
+    assert!(world.map.is_passable_at_point(
+        world.spawn_pos.x,
+        0.0,
+        world.spawn_pos.z,
+        false
+    ));
+}

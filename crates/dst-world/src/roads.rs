@@ -1,0 +1,294 @@
+//! Native DST `RoadManager` spline subdivision + spatial grid for O(1) `IsOnRoad(x, 0, z)`.
+//!
+//! Supports both DST save road polylines (`weight == 3` cobblestone vs dirt trail, subdivided via
+//! Catmull-Rom) and rasterized tile/sub-tile masks (`.npz` `roads_packed`, `DSTCA001` `road_grid`,
+//! and `WORLD_TILES.ROAD` tile ID 2).
+
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+
+use crate::tile_groups::world_tiles;
+use crate::world_map::WorldMap;
+
+const ROAD_GRID_CELL: f32 = 16.0;
+
+/// Raw road polyline record from `savedata.map.roads`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoadPolyline {
+    /// `3` = cobblestone road; other values (`1`, `2`) = dirt trail.
+    pub weight: u8,
+    pub control_points: Vec<(f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RoadSegment {
+    ax: f32,
+    az: f32,
+    bx: f32,
+    bz: f32,
+    half_width_sq: f32,
+    is_cobblestone: bool,
+}
+
+/// Spatial road query engine mirroring DST's `RoadManager`.
+#[derive(Clone, Debug, Default)]
+pub struct RoadManager {
+    pub polylines: Vec<RoadPolyline>,
+    pending_points: Vec<(f32, f32)>,
+    segments: Vec<RoadSegment>,
+    spatial_grid: FxHashMap<(i32, i32), SmallVec<[u32; 4]>>,
+    /// Optional tile-level road bitmask (used when loading `.npz` `roads_packed`).
+    tile_mask_w: u32,
+    tile_mask_h: u32,
+    tile_mask: Vec<u64>,
+}
+
+impl RoadManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.polylines.clear();
+        self.pending_points.clear();
+        self.segments.clear();
+        self.spatial_grid.clear();
+        self.tile_mask_w = 0;
+        self.tile_mask_h = 0;
+        self.tile_mask.clear();
+    }
+
+    /// Mirrors `RoadManager:BeginRoad()`.
+    pub fn begin_road(&mut self) {
+        self.pending_points.clear();
+    }
+
+    /// Mirrors `RoadManager:AddControlPoint(x, z)`.
+    pub fn add_control_point(&mut self, x: f32, z: f32) {
+        self.pending_points.push((x, z));
+    }
+
+    /// Mirrors `RoadManager:GenerateVB(...)`: subdivides pending control points into ribbon capsules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_vb(
+        &mut self,
+        num_subdivisions: u32,
+        min_width: f32,
+        max_width: f32,
+        min_edge_width: f32,
+        max_edge_width: f32,
+        _width_jitter_scale: f32,
+        is_cobblestone: bool,
+    ) {
+        if self.pending_points.len() < 2 {
+            self.pending_points.clear();
+            return;
+        }
+        let weight = if is_cobblestone { 3 } else { 1 };
+        let pts = std::mem::take(&mut self.pending_points);
+        self.polylines.push(RoadPolyline {
+            weight,
+            control_points: pts.clone(),
+        });
+
+        let subdivs = num_subdivisions.clamp(1, 16) as usize;
+        // Effective ribbon half-width matching DST's `ROAD_PARAMETERS` (`constants.lua`):
+        // Cobblestone: MIN_WIDTH=2, MAX_WIDTH=3 + edge 0.5..1.0 -> ~2.0u half-width.
+        // Dirt trail: width=0, edge=4*0.5..4*1.0 -> ~1.5u half-width.
+        let center_w = 0.5 * (min_width + max_width);
+        let edge_w = 0.5 * (min_edge_width + max_edge_width);
+        let half_width = (0.5 * center_w + 0.5 * edge_w).max(1.25);
+        let half_width_sq = half_width * half_width;
+
+        let n = pts.len();
+        let mut prev = pts[0];
+        for i in 0..(n - 1) {
+            let p0 = pts[i.saturating_sub(1)];
+            let p1 = pts[i];
+            let p2 = pts[i + 1];
+            let p3 = pts[(i + 2).min(n - 1)];
+            for s in 1..=subdivs {
+                let t = (s as f32) / (subdivs as f32);
+                let cur = catmull_rom(p0, p1, p2, p3, t);
+                self.segments.push(RoadSegment {
+                    ax: prev.0,
+                    az: prev.1,
+                    bx: cur.0,
+                    bz: cur.1,
+                    half_width_sq,
+                    is_cobblestone,
+                });
+                prev = cur;
+            }
+        }
+    }
+
+    /// Mirrors `RoadManager:GenerateQuadTree()`: builds the 2D spatial lookup grid over all segments.
+    pub fn generate_quad_tree(&mut self) {
+        self.spatial_grid.clear();
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let pad = seg.half_width_sq.sqrt() + 0.5;
+            let min_x = seg.ax.min(seg.bx) - pad;
+            let max_x = seg.ax.max(seg.bx) + pad;
+            let min_z = seg.az.min(seg.bz) - pad;
+            let max_z = seg.az.max(seg.bz) + pad;
+
+            let cx0 = (min_x / ROAD_GRID_CELL).floor() as i32;
+            let cx1 = (max_x / ROAD_GRID_CELL).floor() as i32;
+            let cz0 = (min_z / ROAD_GRID_CELL).floor() as i32;
+            let cz1 = (max_z / ROAD_GRID_CELL).floor() as i32;
+
+            for cz in cz0..=cz1 {
+                for cx in cx0..=cx1 {
+                    self.spatial_grid
+                        .entry((cx, cz))
+                        .or_default()
+                        .push(idx as u32);
+                }
+            }
+        }
+    }
+
+    /// Bulk-loads parsed `savedata.map.roads` polylines using standard DST `ROAD_PARAMETERS`.
+    pub fn load_polylines(&mut self, roads: &[RoadPolyline]) {
+        self.polylines.clear();
+        self.segments.clear();
+        for r in roads {
+            self.begin_road();
+            for &(x, z) in &r.control_points {
+                self.add_control_point(x, z);
+            }
+            if r.weight == 3 {
+                // ROAD_PARAMETERS defaults (constants.lua): subdivs=4, min_w=2, max_w=3, edge=0.5..1.0.
+                self.generate_vb(4, 2.0, 3.0, 0.5, 1.0, 0.5, true);
+            } else {
+                self.generate_vb(4, 0.0, 0.0, 2.0, 4.0, 0.0, false);
+            }
+        }
+        self.generate_quad_tree();
+    }
+
+    /// Seeds a rasterized per-tile road bitmask (from `.npz` `roads_packed`).
+    pub fn set_tile_road_mask(&mut self, width: u32, height: u32, road_tiles: &[u8]) {
+        let n = (width as usize) * (height as usize);
+        let words = n.div_ceil(64);
+        self.tile_mask_w = width;
+        self.tile_mask_h = height;
+        self.tile_mask.clear();
+        self.tile_mask.resize(words, 0);
+        for (idx, &v) in road_tiles.iter().take(n).enumerate() {
+            if v != 0 {
+                self.tile_mask[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+
+    /// Mirrors `RoadManager:IsOnRoad(x, 0, z)` (also checks `WORLD_TILES.ROAD` & `DSTCA001` road grid).
+    pub fn is_on_road(&self, map: &WorldMap, x: f32, z: f32) -> bool {
+        if let Some(mask) = &map.subtile_override {
+            if mask.is_on_road(x, z) {
+                return true;
+            }
+        }
+        if map.get_tile_at_point(x, z) == world_tiles::ROAD {
+            return true;
+        }
+        if !self.tile_mask.is_empty()
+            && self.tile_mask_w == map.width
+            && self.tile_mask_h == map.height
+        {
+            let (tx, ty) = map.point_to_tile_xy(x, z);
+            if let Some(idx) = map.tile_index(tx, ty) {
+                if ((self.tile_mask[idx >> 6] >> (idx & 63)) & 1) != 0 {
+                    return true;
+                }
+            }
+        }
+        self.is_on_spline_road(x, z)
+    }
+
+    /// Pure spline-ribbon query (for direct `RoadManager:IsOnRoad` calls without a `WorldMap`).
+    pub fn is_on_spline_road(&self, x: f32, z: f32) -> bool {
+        if self.segments.is_empty() {
+            return false;
+        }
+        let cx = (x / ROAD_GRID_CELL).floor() as i32;
+        let cz = (z / ROAD_GRID_CELL).floor() as i32;
+        let Some(bucket) = self.spatial_grid.get(&(cx, cz)) else {
+            return false;
+        };
+        for &seg_idx in bucket {
+            let seg = self.segments[seg_idx as usize];
+            if point_to_segment_dist_sq(x, z, seg.ax, seg.az, seg.bx, seg.bz) <= seg.half_width_sq {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if `(x, z)` lies specifically on a cobblestone (`weight == 3`) spline road.
+    pub fn is_on_cobblestone_road(&self, x: f32, z: f32) -> bool {
+        if self.segments.is_empty() {
+            return false;
+        }
+        let cx = (x / ROAD_GRID_CELL).floor() as i32;
+        let cz = (z / ROAD_GRID_CELL).floor() as i32;
+        let Some(bucket) = self.spatial_grid.get(&(cx, cz)) else {
+            return false;
+        };
+        for &seg_idx in bucket {
+            let seg = self.segments[seg_idx as usize];
+            if seg.is_cobblestone
+                && point_to_segment_dist_sq(x, z, seg.ax, seg.az, seg.bx, seg.bz) <= seg.half_width_sq
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.segments.len()
+    }
+}
+
+#[inline]
+fn catmull_rom(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+) -> (f32, f32) {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let x = 0.5
+        * ((2.0 * p1.0)
+            + (-p0.0 + p2.0) * t
+            + (2.0 * p0.0 - 5.0 * p1.0 + 4.0 * p2.0 - p3.0) * t2
+            + (-p0.0 + 3.0 * p1.0 - 3.0 * p2.0 + p3.0) * t3);
+    let z = 0.5
+        * ((2.0 * p1.1)
+            + (-p0.1 + p2.1) * t
+            + (2.0 * p0.1 - 5.0 * p1.1 + 4.0 * p2.1 - p3.1) * t2
+            + (-p0.1 + 3.0 * p1.1 - 3.0 * p2.1 + p3.1) * t3);
+    (x, z)
+}
+
+#[inline]
+fn point_to_segment_dist_sq(px: f32, pz: f32, ax: f32, az: f32, bx: f32, bz: f32) -> f32 {
+    let abx = bx - ax;
+    let abz = bz - az;
+    let len_sq = abx * abx + abz * abz;
+    if len_sq <= 1e-10 {
+        let dx = px - ax;
+        let dz = pz - az;
+        return dx * dx + dz * dz;
+    }
+    let t = (((px - ax) * abx + (pz - az) * abz) / len_sq).clamp(0.0, 1.0);
+    let cx = ax + t * abx;
+    let cz = az + t * abz;
+    let dx = px - cx;
+    let dz = pz - cz;
+    dx * dx + dz * dz
+}

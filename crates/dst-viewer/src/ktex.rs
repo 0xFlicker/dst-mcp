@@ -1,0 +1,681 @@
+//! Pure-Rust Klei KTEX (BC3/DXT5, BC1/DXT1, BC2/DXT3, RGBA8, RGB8) decoder and XML atlas
+//! extractor (`ARCHITECTURE_SPEC.md` §5.8, `MAPS_SAVES_AND_INTEGRATION.md` §4.3).
+//!
+//! Strictly writes extracted PNGs and `manifest.json` ONLY to the operator-specified output
+//! directory (typically gitignored `.local/textures/`). Zero Klei assets are ever shipped here.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{BufWriter, Cursor, Read};
+use std::path::{Path, PathBuf};
+
+use byteorder::{LittleEndian, ReadBytesExt};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const KTEX_MAGIC: [u8; 4] = *b"KTEX";
+
+#[derive(Debug, Error)]
+pub enum KtexError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("PNG encode error: {0}")]
+    Png(#[from] png::EncodingError),
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid KTEX magic")]
+    InvalidMagic,
+    #[error("unsupported KTEX pixel format {0}")]
+    UnsupportedPixelFormat(u8),
+    #[error("malformed KTEX file: {0}")]
+    Malformed(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KtexPixelFormat {
+    Dxt1 = 0,
+    Dxt3 = 1,
+    Dxt5 = 2,
+    Rgba8 = 4,
+    Rgb8 = 5,
+}
+
+impl KtexPixelFormat {
+    pub fn from_u8(v: u8) -> Result<Self, KtexError> {
+        match v {
+            0 => Ok(Self::Dxt1),
+            1 => Ok(Self::Dxt3),
+            2 => Ok(Self::Dxt5),
+            4 => Ok(Self::Rgba8),
+            5 => Ok(Self::Rgb8),
+            other => Err(KtexError::UnsupportedPixelFormat(other)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KtexMipHeader {
+    pub width: u16,
+    pub height: u16,
+    pub pitch: u16,
+    pub data_size: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KtexHeader {
+    pub platform: u8,
+    pub pixel_format: KtexPixelFormat,
+    pub texture_type: u8,
+    pub num_mips: u8,
+    pub flags: u8,
+    pub mips: Vec<KtexMipHeader>,
+}
+
+/// Decoded top-down RGBA8 image (already flipped from OpenGL bottom-left KTEX orientation).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RgbaImage {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl RgbaImage {
+    pub fn crop(&self, x0: u32, y0: u32, x1: u32, y1: u32) -> Self {
+        let x0 = x0.min(self.width);
+        let y0 = y0.min(self.height);
+        let x1 = x1.clamp(x0, self.width);
+        let y1 = y1.clamp(y0, self.height);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
+        for row in 0..h {
+            let src_off = (((y0 + row) as usize) * (self.width as usize) + (x0 as usize)) * 4;
+            let dst_off = ((row as usize) * (w as usize)) * 4;
+            let len = (w as usize) * 4;
+            out[dst_off..dst_off + len].copy_from_slice(&self.data[src_off..src_off + len]);
+        }
+        Self {
+            width: w,
+            height: h,
+            data: out,
+        }
+    }
+
+    pub fn write_png(&self, path: &Path) -> Result<(), KtexError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        let w = BufWriter::new(file);
+        let mut encoder = png::Encoder::new(w, self.width.max(1), self.height.max(1));
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        if self.width == 0 || self.height == 0 {
+            writer.write_image_data(&[0, 0, 0, 0])?;
+        } else {
+            writer.write_image_data(&self.data)?;
+        }
+        Ok(())
+    }
+}
+
+/// Parses the KTEX header and mip descriptors.
+pub fn parse_ktex_header(bytes: &[u8]) -> Result<(KtexHeader, usize), KtexError> {
+    if bytes.len() < 8 {
+        return Err(KtexError::Malformed("file shorter than 8 bytes".to_string()));
+    }
+    if bytes[0..4] != KTEX_MAGIC {
+        return Err(KtexError::InvalidMagic);
+    }
+    let mut c = Cursor::new(&bytes[4..]);
+    let packed = c.read_u32::<LittleEndian>()?;
+    let platform = (packed & 0xF) as u8;
+    let pixel_format = KtexPixelFormat::from_u8(((packed >> 4) & 0x1F) as u8)?;
+    let texture_type = ((packed >> 9) & 0xF) as u8;
+    let num_mips = ((packed >> 13) & 0x1F) as u8;
+    let flags = ((packed >> 18) & 0x3) as u8;
+
+    if num_mips == 0 {
+        return Err(KtexError::Malformed("num_mips is 0".to_string()));
+    }
+    let header_end = 8 + (num_mips as usize) * 10;
+    if bytes.len() < header_end {
+        return Err(KtexError::Malformed("truncated mip header table".to_string()));
+    }
+    let mut mips = Vec::with_capacity(num_mips as usize);
+    for _ in 0..num_mips {
+        let width = c.read_u16::<LittleEndian>()?;
+        let height = c.read_u16::<LittleEndian>()?;
+        let pitch = c.read_u16::<LittleEndian>()?;
+        let data_size = c.read_u32::<LittleEndian>()?;
+        mips.push(KtexMipHeader {
+            width,
+            height,
+            pitch,
+            data_size,
+        });
+    }
+    Ok((
+        KtexHeader {
+            platform,
+            pixel_format,
+            texture_type,
+            num_mips,
+            flags,
+            mips,
+        },
+        header_end,
+    ))
+}
+
+#[inline]
+fn decode_rgb565(c: u16) -> [u8; 3] {
+    let r5 = ((c >> 11) & 0x1F) as u8;
+    let g6 = ((c >> 5) & 0x3F) as u8;
+    let b5 = (c & 0x1F) as u8;
+    [
+        (r5 << 3) | (r5 >> 2),
+        (g6 << 2) | (g6 >> 4),
+        (b5 << 3) | (b5 >> 2),
+    ]
+}
+
+/// Decodes a single 4x4 BC1/DXT1 8-byte color block into 16 RGBA pixels.
+/// When `four_color_only` is true (BC2/BC3), always uses 4-color interpolation regardless of `c0 <= c1`.
+pub fn decode_bc1_block(block: &[u8; 8], four_color_only: bool) -> [[u8; 4]; 16] {
+    let c0 = u16::from_le_bytes([block[0], block[1]]);
+    let c1 = u16::from_le_bytes([block[2], block[3]]);
+    let rgb0 = decode_rgb565(c0);
+    let rgb1 = decode_rgb565(c1);
+
+    let mut palette = [[0u8; 4]; 4];
+    palette[0] = [rgb0[0], rgb0[1], rgb0[2], 255];
+    palette[1] = [rgb1[0], rgb1[1], rgb1[2], 255];
+
+    if four_color_only || c0 > c1 {
+        palette[2] = [
+            ((2 * (rgb0[0] as u16) + (rgb1[0] as u16) + 1) / 3) as u8,
+            ((2 * (rgb0[1] as u16) + (rgb1[1] as u16) + 1) / 3) as u8,
+            ((2 * (rgb0[2] as u16) + (rgb1[2] as u16) + 1) / 3) as u8,
+            255,
+        ];
+        palette[3] = [
+            (((rgb0[0] as u16) + 2 * (rgb1[0] as u16) + 1) / 3) as u8,
+            (((rgb0[1] as u16) + 2 * (rgb1[1] as u16) + 1) / 3) as u8,
+            (((rgb0[2] as u16) + 2 * (rgb1[2] as u16) + 1) / 3) as u8,
+            255,
+        ];
+    } else {
+        palette[2] = [
+            (((rgb0[0] as u16) + (rgb1[0] as u16)) / 2) as u8,
+            (((rgb0[1] as u16) + (rgb1[1] as u16)) / 2) as u8,
+            (((rgb0[2] as u16) + (rgb1[2] as u16)) / 2) as u8,
+            255,
+        ];
+        palette[3] = [0, 0, 0, 0];
+    }
+
+    let indices = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+    let mut out = [[0u8; 4]; 16];
+    for (i, px) in out.iter_mut().enumerate() {
+        let idx = ((indices >> (2 * i)) & 0x3) as usize;
+        *px = palette[idx];
+    }
+    out
+}
+
+/// Decodes a single 4x4 BC3/DXT5 16-byte block into 16 RGBA pixels.
+pub fn decode_bc3_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
+    let a0 = block[0] as u16;
+    let a1 = block[1] as u16;
+    let mut alphas = [0u8; 8];
+    alphas[0] = a0 as u8;
+    alphas[1] = a1 as u8;
+    if a0 > a1 {
+        alphas[2] = ((6 * a0 + a1 + 3) / 7) as u8;
+        alphas[3] = ((5 * a0 + 2 * a1 + 3) / 7) as u8;
+        alphas[4] = ((4 * a0 + 3 * a1 + 3) / 7) as u8;
+        alphas[5] = ((3 * a0 + 4 * a1 + 3) / 7) as u8;
+        alphas[6] = ((2 * a0 + 5 * a1 + 3) / 7) as u8;
+        alphas[7] = ((a0 + 6 * a1 + 3) / 7) as u8;
+    } else {
+        alphas[2] = ((4 * a0 + a1 + 2) / 5) as u8;
+        alphas[3] = ((3 * a0 + 2 * a1 + 2) / 5) as u8;
+        alphas[4] = ((2 * a0 + 3 * a1 + 2) / 5) as u8;
+        alphas[5] = ((a0 + 4 * a1 + 2) / 5) as u8;
+        alphas[6] = 0;
+        alphas[7] = 255;
+    }
+
+    let alpha_bits: u64 = (block[2] as u64)
+        | ((block[3] as u64) << 8)
+        | ((block[4] as u64) << 16)
+        | ((block[5] as u64) << 24)
+        | ((block[6] as u64) << 32)
+        | ((block[7] as u64) << 40);
+
+    let color_block: [u8; 8] = block[8..16].try_into().unwrap();
+    let mut pixels = decode_bc1_block(&color_block, true);
+    for (i, px) in pixels.iter_mut().enumerate() {
+        let ai = ((alpha_bits >> (3 * i)) & 0x7) as usize;
+        px[3] = alphas[ai];
+    }
+    pixels
+}
+
+/// Decodes a single 4x4 BC2/DXT3 16-byte block into 16 RGBA pixels.
+pub fn decode_bc2_block(block: &[u8; 16]) -> [[u8; 4]; 16] {
+    let color_block: [u8; 8] = block[8..16].try_into().unwrap();
+    let mut pixels = decode_bc1_block(&color_block, true);
+    for i in 0..16 {
+        let byte = block[i / 2];
+        let nibble = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+        pixels[i][3] = (nibble << 4) | nibble;
+    }
+    pixels
+}
+
+/// Decodes a full KTEX buffer at `mip_index` (0 = full resolution) into a top-down [`RgbaImage`].
+pub fn decode_ktex(bytes: &[u8], mip_index: usize) -> Result<RgbaImage, KtexError> {
+    let (hdr, mut offset) = parse_ktex_header(bytes)?;
+    if mip_index >= hdr.mips.len() {
+        return Err(KtexError::Malformed(format!(
+            "mip_index {mip_index} out of range (num_mips={})",
+            hdr.mips.len()
+        )));
+    }
+    for m in &hdr.mips[..mip_index] {
+        offset = offset
+            .checked_add(m.data_size as usize)
+            .ok_or_else(|| KtexError::Malformed("mip offset overflow".to_string()))?;
+    }
+    let mip = hdr.mips[mip_index];
+    let end = offset
+        .checked_add(mip.data_size as usize)
+        .ok_or_else(|| KtexError::Malformed("mip data end overflow".to_string()))?;
+    if end > bytes.len() {
+        return Err(KtexError::Malformed(format!(
+            "mip {mip_index} payload [{offset}..{end}] exceeds file size {}",
+            bytes.len()
+        )));
+    }
+    let payload = &bytes[offset..end];
+    let w = mip.width as usize;
+    let h = mip.height as usize;
+    if w == 0 || h == 0 {
+        return Err(KtexError::Malformed("zero-sized mip".to_string()));
+    }
+
+    let mut rgba = vec![0u8; w * h * 4];
+    let flip_y = |sy: usize| h - 1 - sy;
+
+    match hdr.pixel_format {
+        KtexPixelFormat::Dxt1 | KtexPixelFormat::Dxt3 | KtexPixelFormat::Dxt5 => {
+            let block_bytes = match hdr.pixel_format {
+                KtexPixelFormat::Dxt1 => 8usize,
+                _ => 16usize,
+            };
+            let bw = w.div_ceil(4);
+            let bh = h.div_ceil(4);
+            let needed = bw * bh * block_bytes;
+            if payload.len() < needed {
+                return Err(KtexError::Malformed(format!(
+                    "block payload too small: need {needed}, have {}",
+                    payload.len()
+                )));
+            }
+            for by in 0..bh {
+                for bx in 0..bw {
+                    let b_off = (by * bw + bx) * block_bytes;
+                    let pixels = match hdr.pixel_format {
+                        KtexPixelFormat::Dxt1 => {
+                            let blk: [u8; 8] = payload[b_off..b_off + 8].try_into().unwrap();
+                            decode_bc1_block(&blk, false)
+                        }
+                        KtexPixelFormat::Dxt3 => {
+                            let blk: [u8; 16] = payload[b_off..b_off + 16].try_into().unwrap();
+                            decode_bc2_block(&blk)
+                        }
+                        KtexPixelFormat::Dxt5 => {
+                            let blk: [u8; 16] = payload[b_off..b_off + 16].try_into().unwrap();
+                            decode_bc3_block(&blk)
+                        }
+                        _ => unreachable!(),
+                    };
+                    for py in 0..4 {
+                        let sy = by * 4 + py;
+                        if sy >= h {
+                            continue;
+                        }
+                        let dy = flip_y(sy);
+                        for px in 0..4 {
+                            let sx = bx * 4 + px;
+                            if sx >= w {
+                                continue;
+                            }
+                            let dst = (dy * w + sx) * 4;
+                            rgba[dst..dst + 4].copy_from_slice(&pixels[py * 4 + px]);
+                        }
+                    }
+                }
+            }
+        }
+        KtexPixelFormat::Rgba8 => {
+            if payload.len() < w * h * 4 {
+                return Err(KtexError::Malformed("RGBA8 payload truncated".to_string()));
+            }
+            for sy in 0..h {
+                let dy = flip_y(sy);
+                let src = sy * w * 4;
+                let dst = dy * w * 4;
+                rgba[dst..dst + w * 4].copy_from_slice(&payload[src..src + w * 4]);
+            }
+        }
+        KtexPixelFormat::Rgb8 => {
+            if payload.len() < w * h * 3 {
+                return Err(KtexError::Malformed("RGB8 payload truncated".to_string()));
+            }
+            for sy in 0..h {
+                let dy = flip_y(sy);
+                for sx in 0..w {
+                    let src = (sy * w + sx) * 3;
+                    let dst = (dy * w + sx) * 4;
+                    rgba[dst] = payload[src];
+                    rgba[dst + 1] = payload[src + 1];
+                    rgba[dst + 2] = payload[src + 2];
+                    rgba[dst + 3] = 255;
+                }
+            }
+        }
+    }
+
+    Ok(RgbaImage {
+        width: w as u32,
+        height: h as u32,
+        data: rgba,
+    })
+}
+
+/// Parsed Klei XML atlas element with OpenGL bottom-left normalized UVs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtlasElement {
+    pub name: String,
+    pub u1: f32,
+    pub u2: f32,
+    pub v1: f32,
+    pub v2: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AtlasXml {
+    pub texture_filename: String,
+    pub elements: Vec<AtlasElement>,
+}
+
+fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
+    // Matches `attr="value"` or `attr='value'`.
+    let bytes = tag.as_bytes();
+    let needle = attr.as_bytes();
+    let mut i = 0;
+    while i + needle.len() + 2 < bytes.len() {
+        if bytes[i..].starts_with(needle) {
+            let prev_ok = i == 0
+                || bytes[i - 1].is_ascii_whitespace()
+                || bytes[i - 1] == b'<';
+            let mut j = i + needle.len();
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if prev_ok && j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let start = j + 1;
+                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
+                        return Some(tag[start..start + rel_end].to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Minimal zero-dependency parser for Klei `<Atlas>` XML files.
+pub fn parse_atlas_xml(xml: &str) -> Result<AtlasXml, KtexError> {
+    let mut texture_filename = String::new();
+    let mut elements = Vec::new();
+
+    let mut rest = xml;
+    while let Some(open) = rest.find('<') {
+        let after = &rest[open + 1..];
+        let Some(close) = after.find('>') else {
+            break;
+        };
+        let tag = after[..close].trim();
+        if tag.starts_with("Texture") {
+            if let Some(f) = extract_xml_attr(tag, "filename") {
+                texture_filename = f;
+            }
+        } else if tag.starts_with("Element") && !tag.starts_with("Elements") {
+            if let (Some(name), Some(u1), Some(u2), Some(v1), Some(v2)) = (
+                extract_xml_attr(tag, "name"),
+                extract_xml_attr(tag, "u1").and_then(|s| s.parse::<f32>().ok()),
+                extract_xml_attr(tag, "u2").and_then(|s| s.parse::<f32>().ok()),
+                extract_xml_attr(tag, "v1").and_then(|s| s.parse::<f32>().ok()),
+                extract_xml_attr(tag, "v2").and_then(|s| s.parse::<f32>().ok()),
+            ) {
+                elements.push(AtlasElement {
+                    name,
+                    u1,
+                    u2,
+                    v1,
+                    v2,
+                });
+            }
+        }
+        rest = &after[close + 1..];
+    }
+
+    if texture_filename.is_empty() {
+        return Err(KtexError::Malformed(
+            "XML atlas missing <Texture filename=\"...\" />".to_string(),
+        ));
+    }
+    Ok(AtlasXml {
+        texture_filename,
+        elements,
+    })
+}
+
+/// Extracts all sub-sprites in an atlas XML + decoded texture image into `out_subdir`,
+/// returning a map of logical sprite name -> relative asset path.
+pub fn extract_atlas_sprites(
+    img: &RgbaImage,
+    atlas: &AtlasXml,
+    out_root: &Path,
+    subdir: &str,
+) -> Result<BTreeMap<String, String>, KtexError> {
+    let dir = out_root.join(subdir);
+    fs::create_dir_all(&dir)?;
+    let mut map = BTreeMap::new();
+    let wf = img.width as f32;
+    let hf = img.height as f32;
+
+    for el in &atlas.elements {
+        // OpenGL bottom-left UV origin -> top-down PNG coordinates: y = (1 - v) * H.
+        let x0 = (el.u1.clamp(0.0, 1.0) * wf).round() as u32;
+        let x1 = (el.u2.clamp(0.0, 1.0) * wf).round() as u32;
+        let y0 = ((1.0 - el.v2.clamp(0.0, 1.0)) * hf).round() as u32;
+        let y1 = ((1.0 - el.v1.clamp(0.0, 1.0)) * hf).round() as u32;
+        if x1 <= x0 || y1 <= y0 {
+            continue;
+        }
+        let stem = el
+            .name
+            .trim_end_matches(".tex")
+            .trim_end_matches(".png")
+            .replace(['/', '\\', ' '], "_");
+        if stem.is_empty() || stem.contains("..") {
+            continue;
+        }
+        let filename = format!("{stem}.png");
+        let sprite = img.crop(x0, y0, x1, y1);
+        sprite.write_png(&dir.join(&filename))?;
+        map.insert(stem, format!("{subdir}/{filename}"));
+    }
+    Ok(map)
+}
+
+/// Asset manifest written to `<out>/manifest.json` and served at `/api/assets/manifest`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AssetManifest {
+    pub available: bool,
+    #[serde(default)]
+    pub tiles: BTreeMap<String, String>,
+    #[serde(default)]
+    pub minimap: BTreeMap<String, String>,
+    #[serde(default)]
+    pub inventory: BTreeMap<String, String>,
+}
+
+fn resolve_dst_data_dir(dst_dir: &Path) -> PathBuf {
+    let direct_tiles = dst_dir.join("levels").join("tiles");
+    if direct_tiles.is_dir() {
+        return dst_dir.to_path_buf();
+    }
+    let nested_data = dst_dir.join("data");
+    if nested_data.join("levels").join("tiles").is_dir() {
+        return nested_data;
+    }
+    let mac_contents = dst_dir.join("Contents").join("data");
+    if mac_contents.join("levels").join("tiles").is_dir() {
+        return mac_contents;
+    }
+    dst_dir.to_path_buf()
+}
+
+fn extract_atlas_group(
+    src_dir: &Path,
+    xml_prefix: &str,
+    out_root: &Path,
+    subdir: &str,
+    mip_level: usize,
+) -> Result<BTreeMap<String, String>, KtexError> {
+    let mut combined = BTreeMap::new();
+    if !src_dir.is_dir() {
+        return Ok(combined);
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(src_dir)?
+        .filter_map(|e| e.ok().map(|d| d.path()))
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("xml")
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(xml_prefix))
+        })
+        .collect();
+    entries.sort();
+
+    for xml_path in entries {
+        let xml_text = fs::read_to_string(&xml_path)?;
+        let Ok(atlas) = parse_atlas_xml(&xml_text) else {
+            continue;
+        };
+        let tex_path = src_dir.join(&atlas.texture_filename);
+        if !tex_path.is_file() {
+            continue;
+        }
+        let tex_bytes = fs::read(&tex_path)?;
+        let (hdr, _) = parse_ktex_header(&tex_bytes)?;
+        let chosen_mip = mip_level.min(hdr.mips.len().saturating_sub(1));
+        let img = decode_ktex(&tex_bytes, chosen_mip)?;
+        let extracted = extract_atlas_sprites(&img, &atlas, out_root, subdir)?;
+        combined.extend(extracted);
+    }
+    Ok(combined)
+}
+
+/// Extracts ground tiles, minimap icons, and inventory icons from a local DST installation
+/// strictly into `out_dir` (e.g. `.local/textures/`). Never modifies the source directory.
+pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifest, KtexError> {
+    let data_dir = resolve_dst_data_dir(dst_dir);
+    fs::create_dir_all(out_dir)?;
+
+    let mut manifest = AssetManifest {
+        available: true,
+        ..AssetManifest::default()
+    };
+
+    // 1. Ground tiles (`levels/tiles/*.tex` — decode mip 1 or 0 for fast canvas pattern blitting).
+    let tiles_dir = data_dir.join("levels").join("tiles");
+    if tiles_dir.is_dir() {
+        let out_tiles = out_dir.join("tiles");
+        fs::create_dir_all(&out_tiles)?;
+        let mut tex_paths: Vec<PathBuf> = fs::read_dir(&tiles_dir)?
+            .filter_map(|e| e.ok().map(|d| d.path()))
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tex"))
+            .collect();
+        tex_paths.sort();
+
+        for tex_path in tex_paths {
+            let Some(stem) = tex_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let bytes = fs::read(&tex_path)?;
+            let Ok((hdr, _)) = parse_ktex_header(&bytes) else {
+                continue;
+            };
+            // Prefer a compact tile size (~128px or 256px) if mips exist.
+            let mip = if hdr.mips.len() > 2 && hdr.mips[0].width >= 512 {
+                2
+            } else {
+                0
+            };
+            if let Ok(img) = decode_ktex(&bytes, mip) {
+                let filename = format!("{stem}.png");
+                img.write_png(&out_tiles.join(&filename))?;
+                manifest
+                    .tiles
+                    .insert(stem.to_string(), format!("tiles/{filename}"));
+            }
+        }
+    }
+
+    // 2. Minimap atlas sprites (`minimap/minimap_data*.xml`).
+    manifest.minimap = extract_atlas_group(
+        &data_dir.join("minimap"),
+        "minimap_data",
+        out_dir,
+        "minimap",
+        0,
+    )?;
+
+    // 3. Inventory item icons (`images/inventoryimages*.xml`).
+    manifest.inventory = extract_atlas_group(
+        &data_dir.join("images"),
+        "inventoryimages",
+        out_dir,
+        "inventory",
+        0,
+    )?;
+
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    fs::write(out_dir.join("manifest.json"), manifest_bytes)?;
+    Ok(manifest)
+}
+
+/// Helper to read a little-endian KTEX buffer from a file path and decode mip 0.
+pub fn decode_ktex_file(path: &Path) -> Result<RgbaImage, KtexError> {
+    let mut f = File::open(path)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    decode_ktex(&bytes, 0)
+}
