@@ -1713,7 +1713,7 @@ impl CombatV2ObsTracker {
             tier: u8,
             x: f32,
             z: f32,
-            dist: f32,
+            dist: f64,
             vx: f32,
             vz: f32,
             radius: f32,
@@ -1723,6 +1723,8 @@ impl CombatV2ObsTracker {
             is_destructible: bool,
         }
 
+        let px_f64 = f64::from(p.x);
+        let pz_f64 = f64::from(p.z);
         let sorted_mobs = view.sorted_combat_v2_mobs();
         let mut any_panflute_target = false;
         let mut top_mob_meta: Vec<(&ClientEntitySnap, u8)> = Vec::with_capacity(sorted_mobs.len());
@@ -1769,8 +1771,10 @@ impl CombatV2ObsTracker {
             if (sp_id == 30 || sp_id == 31) && (u_anim == 2 || u_anim == 3) {
                 let hx = m.x + 6.0 * fcos;
                 let hz = m.z + 6.0 * fsin;
-                let hdist = (hx - p.x).hypot(hz - p.z);
-                if hdist <= 32.0 {
+                let hdx = f64::from(hx) - px_f64;
+                let hdz = f64::from(hz) - pz_f64;
+                let hdist = (hdx * hdx + hdz * hdz).sqrt();
+                if hdist <= 32.0_f64 {
                     derived_hazards.push(CombatHazardEntry {
                         id: format!("rook_lane_{}", m.guid.0),
                         kid: 5,
@@ -1788,14 +1792,17 @@ impl CombatV2ObsTracker {
                     });
                 }
             }
-            if (sp_id == 21 || sp_id == 22) && is_burning && dist <= 32.0 {
+            let mdx_f64 = f64::from(m.x) - px_f64;
+            let mdz_f64 = f64::from(m.z) - pz_f64;
+            let mdist_f64 = (mdx_f64 * mdx_f64 + mdz_f64 * mdz_f64).sqrt();
+            if (sp_id == 21 || sp_id == 22) && is_burning && mdist_f64 <= 32.0_f64 {
                 derived_hazards.push(CombatHazardEntry {
                     id: format!("burn_shell_{}", m.guid.0),
                     kid: 6,
                     tier: 1,
                     x: m.x,
                     z: m.z,
-                    dist,
+                    dist: mdist_f64,
                     vx: m.vx,
                     vz: m.vz,
                     radius: 3.0,
@@ -1836,14 +1843,13 @@ impl CombatV2ObsTracker {
         }
 
         // Block 4: hazard_tokens[12, 16] (613..805) — visible + derived hazards with tracked age!
-        let px_f64 = f64::from(p.x);
-        let pz_f64 = f64::from(p.z);
+        // F-083: Keep `CombatHazardEntry.dist` in exact `f64` through sorting and threshold checks
+        // (`<= 3.5_f64`) matching Lua IEEE-754 doubles, narrowing to `f32` only for `out_obs`.
         let mut haz_recs: Vec<CombatHazardEntry> = Vec::new();
         for h in view.hazards.iter().filter(|h| h.can_see) {
             let dx = f64::from(h.x) - px_f64;
             let dz = f64::from(h.z) - pz_f64;
             let d_f64 = (dx * dx + dz * dz).sqrt();
-            let d = d_f64 as f32;
             let (kid, tier) = classify_combat_hazard(&h.prefab, h.is_damaging, h.is_light_source);
             if kid == 12 && d_f64 > 18.0_f64 {
                 continue;
@@ -1865,7 +1871,7 @@ impl CombatV2ObsTracker {
                 tier,
                 x: h.x,
                 z: h.z,
-                dist: d,
+                dist: d_f64,
                 vx: h.vx,
                 vz: h.vz,
                 radius: h.radius,
@@ -1886,27 +1892,22 @@ impl CombatV2ObsTracker {
         for h in &haz_recs {
             seen_haz_ids.insert(h.id.clone());
             self.haz_first_seen.entry(h.id.clone()).or_insert(t);
-            let hd_f64 = {
-                let dx = f64::from(h.x) - px_f64;
-                let dz = f64::from(h.z) - pz_f64;
-                (dx * dx + dz * dz).sqrt()
-            };
             if h.kid == 6 {
                 fire_positions.push((h.x, h.z));
             } else if h.kid == 10 {
                 has_ground_lantern_any = true;
-                if hd_f64 <= 3.5_f64 {
+                if h.dist <= 3.5_f64 {
                     near_vis_lantern = true;
                 }
-            } else if h.kid == 11 && h.is_active_or_landed && hd_f64 <= 3.5_f64 {
+            } else if h.kid == 11 && h.is_active_or_landed && h.dist <= 3.5_f64 {
                 near_vis_torch = true;
             }
         }
         self.haz_first_seen.retain(|k, _| seen_haz_ids.contains(k));
 
         haz_recs.sort_by(|a, b| {
-            let rda = (a.dist * 1e6).round() as i64;
-            let rdb = (b.dist * 1e6).round() as i64;
+            let rda = (a.dist * 1e6 + 0.5).floor() as i64;
+            let rdb = (b.dist * 1e6 + 0.5).floor() as i64;
             a.tier
                 .cmp(&b.tier)
                 .then_with(|| rda.cmp(&rdb))
@@ -1916,7 +1917,8 @@ impl CombatV2ObsTracker {
 
         for (slot, h) in haz_recs.iter().enumerate() {
             let b = 613 + slot * 16;
-            let is_inter = h.dist <= 3.5 && (h.kid == 10 || (h.kid == 11 && h.is_active_or_landed));
+            let is_inter =
+                h.dist <= 3.5_f64 && (h.kid == 10 || (h.kid == 11 && h.is_active_or_landed));
             let age_secs = self
                 .haz_first_seen
                 .get(&h.id)
@@ -1926,7 +1928,7 @@ impl CombatV2ObsTracker {
             out_obs[b + 1] = h.kid as f32;
             out_obs[b + 2] = (h.x - p.x) / 25.0;
             out_obs[b + 3] = (h.z - p.z) / 25.0;
-            out_obs[b + 4] = h.dist / 25.0;
+            out_obs[b + 4] = (h.dist as f32) / 25.0;
             out_obs[b + 5] = (h.vx / 30.0).clamp(-1.0, 1.0);
             out_obs[b + 6] = (h.vz / 30.0).clamp(-1.0, 1.0);
             out_obs[b + 7] = (h.radius / 10.0).clamp(0.0, 2.0);

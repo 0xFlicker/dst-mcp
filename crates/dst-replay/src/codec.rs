@@ -5,7 +5,7 @@
 //! decoded collections validate counts against remaining payload bytes and use fallible
 //! reservations (`try_reserve_exact`) so corrupt inputs never trigger OOM aborts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{Cursor, Read, Write};
 
@@ -33,6 +33,7 @@ impl Hasher for GuidHasher {
 }
 
 type GuidMap<V> = HashMap<Guid, V, BuildHasherDefault<GuidHasher>>;
+type GuidSet = HashSet<Guid, BuildHasherDefault<GuidHasher>>;
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use dst_core::{Guid, Vec3};
@@ -139,6 +140,20 @@ pub(crate) fn validate_frame_wire_limits(
             "entities length {} exceeds max {MAX_ENTITIES_PER_FRAME}",
             frame.entities.len()
         )));
+    }
+    if frame.entities.len() > 1 {
+        let mut seen = GuidSet::with_capacity_and_hasher(
+            frame.entities.len(),
+            BuildHasherDefault::<GuidHasher>::default(),
+        );
+        for e in &frame.entities {
+            if !seen.insert(e.guid) {
+                return Err(ReplayError::Malformed(format!(
+                    "duplicate entity {} in frame tick {}",
+                    e.guid, frame.tick
+                )));
+            }
+        }
     }
     if frame.lights.len() > MAX_LIGHTS_PER_FRAME {
         return Err(ReplayError::Malformed(format!(
@@ -2259,6 +2274,21 @@ pub(crate) fn decode_chunk_with_budget(
         map_overlay: None,
     };
     decode_frame_extras(&mut c, &mut cur, tables, world_dims, &mut kf_budget)?;
+
+    // Reject duplicate entity GUIDs on decode as well (even for 1-frame chunks — `F-077`).
+    let mut ent_idx: GuidMap<usize> = GuidMap::with_capacity_and_hasher(
+        cur.entities.len(),
+        BuildHasherDefault::<GuidHasher>::default(),
+    );
+    for (i, e) in cur.entities.iter().enumerate() {
+        if ent_idx.insert(e.guid, i).is_some() {
+            return Err(ReplayError::Malformed(format!(
+                "duplicate entity {} in chunk keyframe tick {}",
+                e.guid, cur.tick
+            )));
+        }
+    }
+
     let kf_bytes = estimate_frame_heap_bytes(&cur);
     decoded_heap_bytes = decoded_heap_bytes.saturating_add(kf_bytes);
     if tick_count == 1 {
@@ -2283,14 +2313,6 @@ pub(crate) fn decode_chunk_with_budget(
         )));
     }
     frames.push(std::sync::Arc::new(cur.clone()));
-
-    // Maintain index map of guid -> position in cur.entities for O(1) delta updates.
-    let mut ent_idx: GuidMap<usize> = cur
-        .entities
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.guid, i))
-        .collect();
 
     for frame_idx in 1..tick_count {
         // Drop and deallocate previous tick's transient Vecs completely (NEVER `.clear()`,
@@ -2413,7 +2435,12 @@ pub(crate) fn decode_chunk_with_budget(
         for _ in 0..spawn_cnt {
             let e = decode_entity_full(&mut c, tables, &mut frame_budget)?;
             let idx = cur.entities.len();
-            ent_idx.insert(e.guid, idx);
+            if ent_idx.insert(e.guid, idx).is_some() {
+                return Err(ReplayError::Malformed(format!(
+                    "duplicate spawned entity {} in chunk tick {}",
+                    e.guid, cur.tick
+                )));
+            }
             cur.entities.push(e);
         }
 

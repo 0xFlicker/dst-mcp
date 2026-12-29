@@ -2208,4 +2208,191 @@ mod tests {
         let mut bt = Bullet3Backend::default();
         run_f078_grounded_short_cylinders_suite(&mut bt, "Bullet3");
     }
+
+    // --- Round 6 Codex Review Regression Tests (F-080 dynamic stacks, F-081 floor-blocked rim) ---
+
+    fn run_f080_dynamic_on_dynamic_stacks_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let make_dyn_cyl = |p: &mut dyn PhysicsBackend, guid: u32, r: f32, h: f32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_cylinder(b, r, h);
+            p.teleport(b, pos);
+            b
+        };
+        let make_dyn_sph = |p: &mut dyn PhysicsBackend, guid: u32, r: f32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_sphere(b, r);
+            p.teleport(b, pos);
+            b
+        };
+
+        // 1. Order A: lower dynamic cylinder (r=1, h=0.25) at y=0 created FIRST, upper at y=0.25 SECOND
+        let lo_a = make_dyn_cyl(p, 1, 1.0, 0.25, Vec3::new(0.0, 0.0, 0.0));
+        let hi_a = make_dyn_cyl(p, 2, 1.0, 0.25, Vec3::new(0.0, 0.25, 0.0));
+
+        // 2. Order B: upper dynamic cylinder created FIRST, lower created SECOND (isolated at x=20)
+        let hi_b = make_dyn_cyl(p, 3, 1.0, 0.25, Vec3::new(20.0, 0.25, 0.0));
+        let lo_b = make_dyn_cyl(p, 4, 1.0, 0.25, Vec3::new(20.0, 0.0, 0.0));
+
+        // 3. Dynamic sphere (r=0.3) stacked on grounded dynamic cylinder (r=1, h=1.0) in both orders
+        let cyl_c = make_dyn_cyl(p, 5, 1.0, 1.0, Vec3::new(40.0, 0.0, 0.0));
+        let sph_c = make_dyn_sph(p, 6, 0.3, Vec3::new(40.2, 1.0, 0.0));
+
+        let sph_d = make_dyn_sph(p, 7, 0.3, Vec3::new(60.2, 1.0, 0.0));
+        let cyl_d = make_dyn_cyl(p, 8, 1.0, 1.0, Vec3::new(60.0, 0.0, 0.0));
+
+        for t in 0..45 {
+            p.step(TICK_DT_F32, &mut contacts);
+            let pa_lo = p.get_position(lo_a);
+            let pa_hi = p.get_position(hi_a);
+            assert!(
+                pa_lo.y.abs() <= 0.03
+                    && (pa_hi.y - 0.25).abs() <= 0.03
+                    && pa_lo.dist_xz(pa_hi) <= 0.03,
+                "{label}: tick {t} orderA dyn-dyn cyl stack collapsed/ejected: lo={pa_lo:?} hi={pa_hi:?}"
+            );
+            let pb_lo = p.get_position(lo_b);
+            let pb_hi = p.get_position(hi_b);
+            assert!(
+                pb_lo.y.abs() <= 0.03
+                    && (pb_hi.y - 0.25).abs() <= 0.03
+                    && pb_lo.dist_xz(pb_hi) <= 0.03,
+                "{label}: tick {t} orderB dyn-dyn cyl stack collapsed/ejected: lo={pb_lo:?} hi={pb_hi:?}"
+            );
+            let pc_lo = p.get_position(cyl_c);
+            let pc_hi = p.get_position(sph_c);
+            assert!(
+                pc_lo.y.abs() <= 0.03
+                    && (pc_hi.y - 1.0).abs() <= 0.03
+                    && (pc_hi.x - 40.2).abs() <= 0.03,
+                "{label}: tick {t} orderA sph-on-dyn-cyl collapsed/ejected: cyl={pc_lo:?} sph={pc_hi:?}"
+            );
+            let pd_lo = p.get_position(cyl_d);
+            let pd_hi = p.get_position(sph_d);
+            assert!(
+                pd_lo.y.abs() <= 0.03
+                    && (pd_hi.y - 1.0).abs() <= 0.03
+                    && (pd_hi.x - 60.2).abs() <= 0.03,
+                "{label}: tick {t} orderB sph-on-dyn-cyl collapsed/ejected: cyl={pd_lo:?} sph={pd_hi:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fast_f080_dynamic_stacks_and_f081_floor_blocked_rim() {
+        // 1. F-080: Dynamic-on-dynamic vertical stacks stay cleanly stacked in BOTH creation orders
+        let mut p1 = FastDstPhysics::default();
+        run_f080_dynamic_on_dynamic_stacks_suite(&mut p1, "FastDst");
+
+        // 2. F-081: Floor-blocked grounded r=1 sphere at (0.5, 0, 0) under static r=1 cylinder
+        //    at base y=1.8 (vertical core gap dy = -0.8): MUST separate horizontally to exact rim
+        //    distance 1.0 + sqrt(1^2 - 0.8^2) = 1.6 (NOT 2.0!) and emit exact rim witnesses (1.0, 1.8, 0)!
+        let mut p2 = FastDstPhysics::new(PhysicsCalibration {
+            substeps_per_tick: 1,
+            ..PhysicsCalibration::default()
+        });
+        let cyl = p2.create_body(Guid(10));
+        p2.set_mass(cyl, 0.0);
+        p2.set_collision_group(cyl, collision::OBSTACLES);
+        p2.set_collision_mask(cyl, collision::CHARACTERS);
+        p2.set_cylinder(cyl, 1.0, 1.0);
+        p2.set_has_collision_callback(cyl, true);
+        p2.teleport(cyl, Vec3::new(0.0, 1.8, 0.0));
+
+        let sph = p2.create_body(Guid(11));
+        p2.set_mass(sph, 10.0);
+        p2.set_damping(sph, 5.0);
+        p2.set_collision_group(sph, collision::CHARACTERS);
+        p2.set_collision_mask(sph, collision::GROUND | collision::OBSTACLES);
+        p2.set_sphere(sph, 1.0);
+        p2.set_has_collision_callback(sph, true);
+        p2.teleport(sph, Vec3::new(0.5, 0.0, 0.0));
+
+        let mut contacts = Vec::new();
+        p2.step(TICK_DT_F32, &mut contacts);
+        let sp = p2.get_position(sph);
+        assert!(
+            (sp.x - 1.6).abs() <= 1e-3 && sp.y.abs() <= 1e-5,
+            "F-081 sphere must land on exact rim x=1.6, y=0.0: got {sp:?}"
+        );
+        let ev_sph = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(10) && c.guid_b == Guid(11))
+            .expect("expected floor-blocked sphere rim contact");
+        let rim = Vec3::new(1.0, 1.8, 0.0);
+        assert!(
+            ev_sph.world_pos_on_a.dist(rim) <= 1e-3 && ev_sph.world_pos_on_b.dist(rim) <= 1e-3,
+            "F-081 sphere rim witnesses must meet at {rim:?}: a={:?} b={:?}",
+            ev_sph.world_pos_on_a,
+            ev_sph.world_pos_on_b
+        );
+        // Normal from B(sphere, core (1.6, 1.0, 0)) toward A(cyl rim (1.0, 1.8, 0)) is (-0.6, +0.8, 0)
+        assert!(
+            ev_sph.world_normal_on_b.dist(Vec3::new(-0.6, 0.8, 0.0)) <= 1e-3,
+            "F-081 sphere rim normal mismatch: {:?}",
+            ev_sph.world_normal_on_b
+        );
+
+        // 3. F-081 capsule fixture: grounded r=0.5, h=1.0 capsule (top core y=1.5) at (0.5, 0, 0)
+        //    under static r=1.0 cylinder at base y=1.8 (dy = -0.3) -> exact rim x = 1.0 + sqrt(0.5^2 - 0.3^2) = 1.4!
+        let mut p3 = FastDstPhysics::new(PhysicsCalibration {
+            substeps_per_tick: 1,
+            ..PhysicsCalibration::default()
+        });
+        let cyl2 = p3.create_body(Guid(20));
+        p3.set_mass(cyl2, 0.0);
+        p3.set_collision_group(cyl2, collision::OBSTACLES);
+        p3.set_collision_mask(cyl2, collision::CHARACTERS);
+        p3.set_cylinder(cyl2, 1.0, 1.0);
+        p3.set_has_collision_callback(cyl2, true);
+        p3.teleport(cyl2, Vec3::new(0.0, 1.8, 0.0));
+
+        let cap = p3.create_body(Guid(21));
+        p3.set_mass(cap, 10.0);
+        p3.set_damping(cap, 5.0);
+        p3.set_collision_group(cap, collision::CHARACTERS);
+        p3.set_collision_mask(cap, collision::GROUND | collision::OBSTACLES);
+        p3.set_capsule(cap, 0.5, 1.0);
+        p3.set_has_collision_callback(cap, true);
+        p3.teleport(cap, Vec3::new(0.5, 0.0, 0.0));
+
+        p3.step(TICK_DT_F32, &mut contacts);
+        let cp = p3.get_position(cap);
+        assert!(
+            (cp.x - 1.4).abs() <= 1e-3 && cp.y.abs() <= 1e-5,
+            "F-081 capsule must land on exact rim x=1.4, y=0.0: got {cp:?}"
+        );
+        let ev_cap = contacts
+            .iter()
+            .find(|c| c.guid_a == Guid(20) && c.guid_b == Guid(21))
+            .expect("expected floor-blocked capsule rim contact");
+        assert!(
+            ev_cap.world_pos_on_a.dist(rim) <= 1e-3 && ev_cap.world_pos_on_b.dist(rim) <= 1e-3,
+            "F-081 capsule rim witnesses must meet at {rim:?}: a={:?} b={:?}",
+            ev_cap.world_pos_on_a,
+            ev_cap.world_pos_on_b
+        );
+        assert!(
+            ev_cap.world_normal_on_b.dist(Vec3::new(-0.8, 0.6, 0.0)) <= 1e-3,
+            "F-081 capsule rim normal mismatch: {:?}",
+            ev_cap.world_normal_on_b
+        );
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f080_dynamic_on_dynamic_stacks_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f080_dynamic_on_dynamic_stacks_suite(&mut bt, "Bullet3");
+    }
 }

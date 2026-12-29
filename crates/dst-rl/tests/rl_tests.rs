@@ -4242,3 +4242,120 @@ fn test_f013_r5_f64_distance_boundary_parity_around_3_2_vs_ag_lua() {
         }
     }
 }
+
+#[test]
+fn test_f083_r6_combat_hazard_f64_distance_interaction_token_parity_vs_combat_lua() {
+    // F-083: For player at `(0.1f32, 0.0f32)` and landed lantern at `(2.1300001f32, 2.8511577f32)`,
+    // exact f64 distance is `~3.5000000701 > 3.5` while narrowing to f32 rounds to `3.5f32`.
+    // Interaction token `obs[623]`, pickup mask, refuel mask, translator, and unmodified sibling
+    // `combat_lua_runtime.lua` MUST all agree (`0` outside, `1` strictly inside)!
+    let cases: [(f32, f32, u8); 2] = [
+        (2.13_f32, 2.851_157_7_f32, 0),    // f64 dist ~3.5000000701 > 3.5 (f32 rounds to 3.5!)
+        (2.129_9_f32, 2.851_157_7_f32, 1), // f64 dist < 3.5 -> strictly interactable/pickup/refuel
+    ];
+    let exact_edge_d = ((f64::from(2.13_f32) - f64::from(0.1_f32)).powi(2)
+        + f64::from(2.851_157_7_f32).powi(2))
+    .sqrt();
+    assert!(
+        exact_edge_d > 3.5_f64 && (exact_edge_d as f32) <= 3.5_f32,
+        "F-083 fixture must sit strictly in the f64>3.5 / f32<=3.5 gap, got {exact_edge_d}"
+    );
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+
+    for (hx, hz, expected) in cases {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.x = 0.1_f32;
+        view.player.z = 0.0_f32;
+        view.player.hands = Some("axe".to_owned());
+        view.player.inv.free_slots = 10;
+        view.player.inv.has_lantern_carried = false;
+        view.player.inv.lantern_pct = 0.0;
+        view.player.inv.bulb_cnt = 1;
+        view.clr16 = [12.0; 16];
+        view.hazards.push(ClientHazardSnap {
+            guid: Guid(996),
+            prefab: "lantern".to_owned(),
+            x: hx,
+            z: hz,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 4.0, // gl_pct = 0.5 -> needs fuel
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        });
+
+        let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+        view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(
+            obs_r[613 + 10],
+            f32::from(expected),
+            "F-083: obs[623] interaction token mismatch at ({hx:?}, {hz:?})"
+        );
+        assert_eq!(
+            vm_r[combat_verb::PICKUP_LANTERN as usize], expected,
+            "F-083: PICKUP_LANTERN mask mismatch at ({hx:?}, {hz:?})"
+        );
+        assert_eq!(
+            vm_r[combat_verb::REFUEL_LANTERN as usize], expected,
+            "F-083: REFUEL_LANTERN mask mismatch at ({hx:?}, {hz:?})"
+        );
+        let rpc_res =
+            try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view);
+        assert_eq!(rpc_res.is_ok(), expected == 1);
+
+        if rt_path.is_file() {
+            let lua = create_isolated_client_lua().unwrap();
+            let rt_bytes = std::fs::read(&rt_path).unwrap();
+            let rt_mod: mlua::Table = lua
+                .load(&rt_bytes)
+                .set_name("combat_lua_runtime.lua")
+                .set_mode(mlua::ChunkMode::Text)
+                .eval()
+                .unwrap();
+            let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+            let opts = lua.create_table().unwrap();
+            opts.set("live_craft_guard", false).unwrap();
+            opts.set("live_glowberry_guard", false).unwrap();
+            let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let fj = view.to_combat_frame_json(&[]);
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let obs_l: mlua::Table = res.get("obs").unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+
+            let lua_inter: f64 = obs_l.raw_get(613 + 10 + 1).unwrap();
+            assert_eq!(
+                lua_inter,
+                f64::from(expected),
+                "F-083: sibling combat_lua_runtime.lua obs[623] mismatch at ({hx:?}, {hz:?})"
+            );
+            for (i, &rv) in obs_r.iter().enumerate() {
+                let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+                assert!(
+                    (lv - f64::from(rv)).abs() < 1e-3,
+                    "F-083 ({hx:?},{hz:?}) obs[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+            for (i, &rv) in vm_r.iter().enumerate() {
+                let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+                assert_eq!(
+                    lv, rv,
+                    "F-083 ({hx:?},{hz:?}) vm[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+        } else {
+            skip_or_fail_live("F-083 R6 combat hazard check: sibling combat_lua_runtime.lua absent");
+        }
+    }
+}

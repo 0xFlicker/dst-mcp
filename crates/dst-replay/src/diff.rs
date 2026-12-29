@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 use crate::reader::ReplayReader;
 use crate::types::{EntitySnap, ReplayError, ReplayFrame};
 
+/// Maximum total `MatchedEntityDrift` records retained across a single [`DivergenceReport`]
+/// when `DiffOpts::record_matched_drifts` is enabled (prevents multi-GB reports on huge replays).
+pub const MAX_RECORDED_MATCHED_DRIFTS: usize = 100_000;
+
 /// Configuration options for [`diff_replays`] and [`compare_frames`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiffOpts {
@@ -38,6 +42,12 @@ pub struct DiffOpts {
     pub time_offset_secs: f64,
     /// Align frames by nearest `sim_t` instead of frame index (useful for 15 Hz live vs 30 Hz sim).
     pub align_by_sim_t: bool,
+    /// Opt-in per-entity drift recording (`F-084`). When `false` (default), `matched_entity_drifts`
+    /// is never populated (zero per-entity string allocations). When `true`, only entities with
+    /// `!pos_err.is_finite() || pos_err > mob_pos_epsilon` are recorded (bounded across the report
+    /// by `MAX_RECORDED_MATCHED_DRIFTS`).
+    #[serde(default)]
+    pub record_matched_drifts: bool,
 }
 
 impl Default for DiffOpts {
@@ -56,6 +66,7 @@ impl Default for DiffOpts {
             max_sim_t_gap_secs: 0.15,
             time_offset_secs: 0.0,
             align_by_sim_t: false,
+            record_matched_drifts: false,
         }
     }
 }
@@ -109,6 +120,8 @@ pub struct DivergenceReport {
     pub unmatched_entity_count: u32,
     pub coverage_mismatch: bool,
     pub partial_comparison: bool,
+    #[serde(default)]
+    pub matched_drifts_truncated: bool,
     pub ref_total_ticks: u32,
     pub cand_total_ticks: u32,
     pub ticks_compared: u32,
@@ -178,21 +191,24 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
     match (&r.player, &c.player) {
         (Some(rp), Some(cp)) => {
             player_pos_err = rp.pos.dist_xz(cp.pos);
-            if player_pos_err > opts.pos_epsilon {
+            if !player_pos_err.is_finite() {
+                reasons.push(format!("player pos non-finite ({player_pos_err})"));
+            } else if player_pos_err > opts.pos_epsilon {
                 reasons.push(format!(
                     "player pos Δ={player_pos_err:.3}u > {:.3}u",
                     opts.pos_epsilon
                 ));
             }
             player_rot_err = anglediff_f32(rp.rot_deg, cp.rot_deg).abs();
-            if opts.check_rot && player_rot_err > opts.rot_epsilon_deg {
+            if opts.check_rot && (!player_rot_err.is_finite() || player_rot_err > opts.rot_epsilon_deg)
+            {
                 reasons.push(format!(
                     "player rot Δ={player_rot_err:.1}° > {:.1}°",
                     opts.rot_epsilon_deg
                 ));
             }
             player_hp_err = (rp.hp - cp.hp).abs();
-            if player_hp_err > opts.hp_epsilon {
+            if !player_hp_err.is_finite() || player_hp_err > opts.hp_epsilon {
                 hp_match = false;
                 reasons.push(format!(
                     "player HP {:.1} vs {:.1} (Δ={player_hp_err:.2})",
@@ -262,7 +278,7 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
                 continue;
             }
             let d = re.pos.dist_xz(ce.pos);
-            if best.is_none_or(|(_, bd)| d < bd) {
+            if best.is_none_or(|(_, bd)| d.is_finite() && (!bd.is_finite() || d < bd)) {
                 best = Some((ci, d));
             }
         }
@@ -295,21 +311,32 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
         }
     }
 
-    let mut matched_entity_drifts = Vec::with_capacity(pairs.len());
+    let mut matched_entity_drifts = Vec::new();
     for (re, ce) in pairs {
         let d = re.pos.dist_xz(ce.pos);
-        matched_entity_drifts.push(MatchedEntityDrift {
-            prefab: re.prefab.clone(),
-            guid: re.guid.0,
-            pos_err: d,
-        });
-        if d > max_mob_pos_err {
+        let non_finite = !d.is_finite();
+        let exceeded = non_finite || d > opts.mob_pos_epsilon;
+        if opts.record_matched_drifts && exceeded {
+            matched_entity_drifts.push(MatchedEntityDrift {
+                prefab: re.prefab.clone(),
+                guid: re.guid.0,
+                pos_err: d,
+            });
+        }
+        if non_finite {
+            max_mob_pos_err = f32::NAN;
+            reasons.push(format!(
+                "mob {}({}) non-finite pos error ({d})",
+                re.prefab, re.guid.0
+            ));
+        } else if !max_mob_pos_err.is_nan() && d > max_mob_pos_err {
             max_mob_pos_err = d;
             worst_mob_desc = format!("{}({})", re.prefab, re.guid.0);
         }
         if opts.check_mob_hp {
             if let (Some(rhp), Some(chp)) = (re.hp, ce.hp) {
-                if (rhp - chp).abs() > opts.hp_epsilon {
+                let hp_diff = (rhp - chp).abs();
+                if !hp_diff.is_finite() || hp_diff > opts.hp_epsilon {
                     mob_hp_mismatch = true;
                     hp_match = false;
                     reasons.push(format!("{} HP {:.1} vs {:.1}", re.prefab, rhp, chp));
@@ -318,14 +345,16 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
         }
     }
 
-    if max_mob_pos_err > opts.mob_pos_epsilon {
+    if max_mob_pos_err.is_finite() && max_mob_pos_err > opts.mob_pos_epsilon {
         reasons.push(format!(
             "mob {worst_mob_desc} pos Δ={max_mob_pos_err:.3}u > {:.3}u",
             opts.mob_pos_epsilon
         ));
     }
 
-    if opts.align_by_sim_t && opts.require_full_coverage && time_gap_secs > opts.max_sim_t_gap_secs
+    if opts.align_by_sim_t
+        && opts.require_full_coverage
+        && (!time_gap_secs.is_finite() || time_gap_secs > opts.max_sim_t_gap_secs)
     {
         reasons.push(format!(
             "sim_t coverage gap Δt={time_gap_secs:.3}s > {:.3}s (cand_t={:.3}s vs target={:.3}s)",
@@ -436,6 +465,8 @@ pub fn diff_replays(
     // gameplay mismatches merge strictly in chronological order (`F-019`).
     let mut first_div_aligned_t: Option<f64> = None;
 
+    let mut recorded_drifts_total: usize = 0;
+
     for i in 0..count {
         let rf = reference.frame_by_index(i)?;
         if first_ref_sim_t.is_none() {
@@ -490,11 +521,25 @@ pub fn diff_replays(
         }
         let cf = candidate.frame_by_index(ci as u32)?;
 
-        let td = compare_frames(&rf, &cf, &opts);
-        if td.player_pos_err > report.max_player_pos_err {
+        let mut td = compare_frames(&rf, &cf, &opts);
+        if !td.matched_entity_drifts.is_empty() {
+            let rem = MAX_RECORDED_MATCHED_DRIFTS.saturating_sub(recorded_drifts_total);
+            if td.matched_entity_drifts.len() > rem {
+                td.matched_entity_drifts.truncate(rem);
+                td.matched_entity_drifts.shrink_to_fit();
+                report.matched_drifts_truncated = true;
+            }
+            recorded_drifts_total =
+                recorded_drifts_total.saturating_add(td.matched_entity_drifts.len());
+        }
+        if !td.player_pos_err.is_finite()
+            || (!report.max_player_pos_err.is_nan() && td.player_pos_err > report.max_player_pos_err)
+        {
             report.max_player_pos_err = td.player_pos_err;
         }
-        if td.max_mob_pos_err > report.max_mob_pos_err {
+        if !td.max_mob_pos_err.is_finite()
+            || (!report.max_mob_pos_err.is_nan() && td.max_mob_pos_err > report.max_mob_pos_err)
+        {
             report.max_mob_pos_err = td.max_mob_pos_err;
         }
         if !td.anim_match {

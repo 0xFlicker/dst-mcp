@@ -10,7 +10,7 @@ pub mod writer;
 
 pub use diff::{
     compare_frames, diff_replays, match_sim_t_index, resolve_candidate_index, DiffOpts,
-    DivergenceReport, MatchedEntityDrift, TickDivergence,
+    DivergenceReport, MatchedEntityDrift, TickDivergence, MAX_RECORDED_MATCHED_DRIFTS,
 };
 pub use legacy::import_legacy_str;
 pub use reader::ReplayReader;
@@ -2004,6 +2004,7 @@ mod tests {
             entities: vec![
                 mk_e(10, "log", 1.0),
                 mk_e(20, "evergreen_short", 5.0),
+                mk_e(30, "carrot", 9.0),
             ],
             ..ReplayFrame::default()
         };
@@ -2013,11 +2014,28 @@ mod tests {
             entities: vec![
                 mk_e(10, "log", 3.5),             // 2.5u log fling
                 mk_e(20, "evergreen_short", 7.0), // 2.0u non-log drift!
+                mk_e(30, "carrot", 9.0),          // 0.0u unchanged -> must NOT be recorded!
             ],
             ..ReplayFrame::default()
         };
-        let td = compare_frames(&rf, &cf, &DiffOpts::default());
-        assert_eq!(td.matched_entity_drifts.len(), 2);
+
+        // F-084: default `record_matched_drifts == false` records ZERO drift structs!
+        let td_default = compare_frames(&rf, &cf, &DiffOpts::default());
+        assert!(td_default.matched_entity_drifts.is_empty());
+        assert!(td_default.diverged);
+
+        // Opt-in `record_matched_drifts == true` records ONLY drifted entities (> mob_pos_epsilon).
+        let opts = DiffOpts {
+            mob_pos_epsilon: 0.25,
+            record_matched_drifts: true,
+            ..DiffOpts::default()
+        };
+        let td = compare_frames(&rf, &cf, &opts);
+        assert_eq!(
+            td.matched_entity_drifts.len(),
+            2,
+            "unchanged 0-drift carrot must not be retained in matched_entity_drifts"
+        );
         let log_drift = td
             .matched_entity_drifts
             .iter()
@@ -2030,6 +2048,42 @@ mod tests {
             .unwrap();
         assert!((log_drift.pos_err - 2.5).abs() < 1e-4);
         assert!((tree_drift.pos_err - 2.0).abs() < 1e-4);
+
+        // F-018: NaN entity coordinates MUST flag divergence AND record NaN drift!
+        let cf_nan = ReplayFrame {
+            tick: 170,
+            sim_t: 170.0 / 30.0,
+            entities: vec![
+                mk_e(10, "log", 1.0),
+                mk_e(20, "evergreen_short", f32::NAN),
+                mk_e(30, "carrot", 9.0),
+            ],
+            ..ReplayFrame::default()
+        };
+        let td_nan = compare_frames(&rf, &cf_nan, &opts);
+        assert!(td_nan.diverged, "NaN entity coordinate must flag divergence");
+        assert!(td_nan.max_mob_pos_err.is_nan());
+        assert!(td_nan.detail.contains("non-finite"));
+        assert_eq!(td_nan.matched_entity_drifts.len(), 1);
+        assert_eq!(td_nan.matched_entity_drifts[0].prefab, "evergreen_short");
+        assert!(td_nan.matched_entity_drifts[0].pos_err.is_nan());
+
+        // End-to-end `diff_replays` also surfaces NaN as first_divergence_tick!
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![rf],
+        )
+        .unwrap();
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![cf_nan],
+        )
+        .unwrap();
+        let rep_nan = diff_replays(&mut r_ref, &mut r_cand, opts).unwrap();
+        assert_eq!(rep_nan.first_divergence_tick, Some(170));
+        assert!(rep_nan.max_mob_pos_err.is_nan());
     }
 
     #[test]
@@ -2114,11 +2168,9 @@ mod tests {
         assert_eq!(r.frame_at(1).unwrap().player.as_ref().unwrap().tags.len(), 30);
         let _ = std::fs::remove_file(&path_77);
 
-        // 2. F-046 shrinking-collection & replacement-field test near tight decoded budget:
-        //    frame 0 has large events + large entity Vec + large player strings;
-        //    frame 1 shrinks events to empty, removes all entities, and replaces player strings;
-        //    frame 2 adds new events near the budget. Verify owned buffers are actually dropped
-        //    (zero retained capacity leak) and decode stays strictly within budget!
+        // 2. F-085: inspect ACTUAL working `cur` capacities on the FINAL MOVED frame (not a
+        //    cloned intermediate frame!) for both full shrink AND partial shrink, plus a tight
+        //    3-frame budget that FAILS if retained working Vec capacity were left unfreed!
         let mut tables = StringTables::default();
         let mut interner = crate::types::StringTableBuilder::default();
         let t0 = ReplayFrame {
@@ -2130,14 +2182,14 @@ mod tests {
                 tags: vec!["X".repeat(64 * 1024)],
                 ..PlayerSnap::default()
             }),
-            entities: (0..200u32)
+            entities: (0..2_000u32)
                 .map(|i| EntitySnap {
                     guid: Guid(100 + i),
                     prefab: "spider".to_string(),
                     ..EntitySnap::default()
                 })
                 .collect(),
-            events: (0..500u32)
+            events: (0..2_000u32)
                 .map(|i| ReplayEvent {
                     tick: 0,
                     sim_t: 0.0,
@@ -2148,7 +2200,7 @@ mod tests {
                 .collect(),
             ..ReplayFrame::default()
         };
-        let t1 = ReplayFrame {
+        let t1_empty = ReplayFrame {
             tick: 1,
             sim_t: 0.033,
             player: Some(PlayerSnap {
@@ -2161,22 +2213,91 @@ mod tests {
             events: Vec::new(),
             ..ReplayFrame::default()
         };
-        let t2 = ReplayFrame {
+
+        // 2a. Final MOVED frame after full shrink -> working `cur.{events,entities}` MUST have capacity == 0!
+        let (raw_full_shrink, h_fs) = crate::codec::encode_chunk(
+            &[t0.clone(), t1_empty.clone()],
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        let dec_fs = crate::codec::decode_chunk(
+            &raw_full_shrink,
+            &tables,
+            Some((h_fs & 0xFFFF_FFFF) as u32),
+            (16, 16),
+        )
+        .unwrap();
+        assert_eq!(dec_fs.frames.len(), 2);
+        assert_eq!(
+            dec_fs.frames[1].events.capacity(),
+            0,
+            "final moved frame must have dropped working events capacity"
+        );
+        assert_eq!(
+            dec_fs.frames[1].entities.capacity(),
+            0,
+            "final moved frame must have dropped working entities capacity"
+        );
+
+        // 2b. Final MOVED frame after partial shrink (2000 -> 10 entities, 2000 -> 0 events)
+        //     -> working `cur.entities` MUST shrink from 2000 down to 10!
+        let t1_partial = ReplayFrame {
+            tick: 1,
+            sim_t: 0.033,
+            player: t1_empty.player.clone(),
+            entities: t0.entities[..10].to_vec(),
+            events: Vec::new(),
+            ..ReplayFrame::default()
+        };
+        let (raw_part, h_part) = crate::codec::encode_chunk(
+            &[t0.clone(), t1_partial.clone()],
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        let dec_part = crate::codec::decode_chunk(
+            &raw_part,
+            &tables,
+            Some((h_part & 0xFFFF_FFFF) as u32),
+            (16, 16),
+        )
+        .unwrap();
+        assert_eq!(dec_part.frames[1].entities.len(), 10);
+        assert_eq!(
+            dec_part.frames[1].entities.capacity(),
+            10,
+            "final moved frame must shrink working entities capacity from 2000 to 10"
+        );
+        assert_eq!(dec_part.frames[1].events.capacity(), 0);
+
+        // 2c. Tight 3-frame budget distinguishing released vs retained storage:
+        //     p0 = ~640 KiB (2000 ents ~288 KiB + 2000 events ~176 KiB + 192 KiB player strings)
+        //     p1 = ~2 KiB (partial shrink to 10 ents, 0 events, tiny strings)
+        //     p2 = ~480 KiB (10 ents + 480 KiB new event detail)
+        //     True peak at p0 clone = 2 * b0 (~1280 KiB); peak at p2 decode = b0 + b1 + b1 + b2 (~1124 KiB).
+        //     If p0's 288 KiB entity Vec OR 176 KiB event Vec capacity were retained across p1 -> p2,
+        //     p2 decode would hit ~1412 KiB (or ~1300 KiB) > `tight_cap` (`2 * b0 + 4096`) and FAIL!
+        let t2_grow = ReplayFrame {
             tick: 2,
             sim_t: 0.066,
-            player: t1.player.clone(),
-            entities: Vec::new(),
+            player: t1_partial.player.clone(),
+            entities: t1_partial.entities.clone(),
             events: vec![ReplayEvent {
                 tick: 2,
                 sim_t: 0.066,
                 kind: EventKind::Note,
-                detail: "Z".repeat(64 * 1024),
+                detail: "Z".repeat(480 * 1024),
                 ..ReplayEvent::default()
             }],
             ..ReplayFrame::default()
         };
-        let (raw, hash) = crate::codec::encode_chunk(
-            &[t0.clone(), t1.clone(), t2.clone()],
+        let (raw_3, h_3) = crate::codec::encode_chunk(
+            &[t0.clone(), t1_partial.clone(), t2_grow.clone()],
             &[],
             &[],
             &mut tables,
@@ -2184,22 +2305,188 @@ mod tests {
         )
         .unwrap();
         let b0 = crate::codec::estimate_frame_heap_bytes(&t0);
-        let b1 = crate::codec::estimate_frame_heap_bytes(&t1);
-        let b2 = crate::codec::estimate_frame_heap_bytes(&t2);
-        // Tight cap: fits the legitimate peak `2 * b0 + b1 + b2` cleanly, and proves transient
-        // `events` / removed `entities` capacities on `t1` are dropped (capacity() == 0).
-        let tight_cap = (b0 * 2).saturating_add(b1).saturating_add(b2).saturating_add(4096);
-        let decoded = crate::codec::decode_chunk_with_budget(
-            &raw,
+        let b1 = crate::codec::estimate_frame_heap_bytes(&t1_partial);
+        let b2 = crate::codec::estimate_frame_heap_bytes(&t2_grow);
+        let tight_cap = (b0 * 2).saturating_add(4096);
+        assert!(
+            b0 + b1 + b1 + b2 < tight_cap,
+            "clean released peak must fit under tight_cap"
+        );
+        let unfreed_ents_bytes = 1990 * std::mem::size_of::<EntitySnap>();
+        assert!(
+            b0 + b1 + b1 + b2 + unfreed_ents_bytes > tight_cap,
+            "test budget must reject unfreed entity backing capacity"
+        );
+        let dec_3 = crate::codec::decode_chunk_with_budget(
+            &raw_3,
             &tables,
-            Some((hash & 0xFFFF_FFFF) as u32),
+            Some((h_3 & 0xFFFF_FFFF) as u32),
             (16, 16),
             tight_cap,
         )
         .unwrap();
-        assert_eq!(decoded.frames.len(), 3);
-        assert_eq!(decoded.frames[1].events.capacity(), 0);
-        assert_eq!(decoded.frames[1].entities.capacity(), 0);
-        assert_eq!(decoded.frames[2].events.len(), 1);
+        assert_eq!(dec_3.frames.len(), 3);
+        assert_eq!(dec_3.frames[2].entities.capacity(), 10);
+        assert_eq!(dec_3.frames[2].events.len(), 1);
+    }
+
+    #[test]
+    fn f077_r6_duplicate_entity_guids_rejected_in_writer_reader_and_from_frames() {
+        // 1. Small duplicate-GUID fixture rejected BEFORE committing state in ReplayWriter,
+        //    in ReplayReader::from_frames, AND in decode_chunk!
+        let dup_frame = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            entities: vec![
+                EntitySnap {
+                    guid: Guid(42),
+                    prefab: "spider".to_string(),
+                    tags: vec!["heavy".repeat(1024)],
+                    ..EntitySnap::default()
+                },
+                EntitySnap {
+                    guid: Guid(42),
+                    prefab: "spider".to_string(),
+                    ..EntitySnap::default()
+                },
+            ],
+            ..ReplayFrame::default()
+        };
+
+        // Writer rejects before committing state (prior valid tick stays intact).
+        let path = tmp_path("f077_dup_guid");
+        let mut w = ReplayWriter::create(
+            &path,
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
+        let mut dup_t1 = dup_frame.clone();
+        dup_t1.tick = 1;
+        dup_t1.sim_t = 0.033;
+        w.push_frame(&make_frame(0, 0.0)).unwrap();
+        let err_w = w.push_frame(&dup_t1).unwrap_err();
+        assert!(matches!(err_w, ReplayError::Malformed(_)));
+        assert!(err_w.to_string().contains("duplicate entity"), "got: {err_w}");
+        w.finish().unwrap();
+        assert_eq!(ReplayReader::open(&path).unwrap().total_ticks(), 1);
+        let _ = std::fs::remove_file(&path);
+
+        // `ReplayReader::from_frames` rejects duplicate GUIDs.
+        let err_mem = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            make_synthetic_world(16, 16),
+            vec![dup_frame.clone()],
+        )
+        .err()
+        .unwrap();
+        assert!(matches!(err_mem, ReplayError::Malformed(_)));
+        assert!(err_mem.to_string().contains("duplicate entity"));
+
+        // `decode_chunk` rejects a crafted binary chunk with duplicate GUIDs (both 1-frame and 3-frame!).
+        let light_frame = |tick: u32| ReplayFrame {
+            tick,
+            sim_t: tick as f64 / 30.0,
+            entities: vec![EntitySnap {
+                guid: Guid(42),
+                prefab: "spider".to_string(),
+                ..EntitySnap::default()
+            }],
+            ..ReplayFrame::default()
+        };
+        let mut tables = StringTables::default();
+        let mut interner = crate::types::StringTableBuilder::default();
+        let (raw_dup3, h_dup3) = crate::codec::encode_chunk(
+            &[dup_frame, light_frame(1), light_frame(2)],
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        let err_dec = crate::codec::decode_chunk(
+            &raw_dup3,
+            &tables,
+            Some((h_dup3 & 0xFFFF_FFFF) as u32),
+            (16, 16),
+        )
+        .unwrap_err();
+        assert!(matches!(err_dec, ReplayError::Malformed(_)));
+        assert!(err_dec.to_string().contains("duplicate entity"));
+    }
+
+    #[test]
+    fn f084_r6_multi_chunk_diff_drifts_opt_in_and_bounded() {
+        // Multi-chunk 320-tick replay with 50 unchanged entities + 1 drifted entity on tick 200:
+        // default diff retains 0 drift structs; opt-in retains ONLY the 1 drifted entity!
+        let mut ref_frames = Vec::with_capacity(320);
+        let mut cand_frames = Vec::with_capacity(320);
+        for t in 0..320u32 {
+            let entities: Vec<EntitySnap> = (0..50u32)
+                .map(|i| EntitySnap {
+                    guid: Guid(1000 + i),
+                    prefab: "evergreen".to_string(),
+                    pos: Vec3::new(i as f32, 0.0, 0.0),
+                    ..EntitySnap::default()
+                })
+                .collect();
+            let rf = ReplayFrame {
+                tick: t,
+                sim_t: t as f64 / 30.0,
+                entities: entities.clone(),
+                ..ReplayFrame::default()
+            };
+            let mut cf = rf.clone();
+            if t == 200 {
+                cf.entities[7].pos.x += 1.5;
+            }
+            ref_frames.push(rf);
+            cand_frames.push(cf);
+        }
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata {
+                keyframe_interval: 100,
+                ..ReplayMetadata::default()
+            },
+            ReplayStaticWorld::default(),
+            ref_frames,
+        )
+        .unwrap();
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata {
+                keyframe_interval: 100,
+                ..ReplayMetadata::default()
+            },
+            ReplayStaticWorld::default(),
+            cand_frames,
+        )
+        .unwrap();
+        assert_eq!(r_ref.chunk_count(), 4);
+
+        let rep_default = diff_replays(&mut r_ref, &mut r_cand, DiffOpts::default()).unwrap();
+        assert_eq!(rep_default.first_divergence_tick, Some(200));
+        assert!(rep_default
+            .per_tick
+            .iter()
+            .all(|td| td.matched_entity_drifts.is_empty()));
+
+        let rep_opt = diff_replays(
+            &mut r_ref,
+            &mut r_cand,
+            DiffOpts {
+                record_matched_drifts: true,
+                mob_pos_epsilon: 0.25,
+                ..DiffOpts::default()
+            },
+        )
+        .unwrap();
+        let total_recorded: usize = rep_opt
+            .per_tick
+            .iter()
+            .map(|td| td.matched_entity_drifts.len())
+            .sum();
+        assert_eq!(total_recorded, 1);
+        assert_eq!(rep_opt.per_tick[200].matched_entity_drifts[0].guid, 1007);
+        assert!(!rep_opt.matched_drifts_truncated);
     }
 }

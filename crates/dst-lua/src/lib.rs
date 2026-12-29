@@ -2564,6 +2564,118 @@ mod tests {
         let z64_arc = ScriptsArchive::load_zip(&p_z64_ok).unwrap();
         assert_eq!(z64_arc.len(), 1);
         assert_eq!(z64_arc.get("scripts/z64.lua"), Some(&b"return 64"[..]));
+
+        // 5. `F-025` Round 6: non-sentinel classic EOCD fields (`total_entries_16 = 65534`,
+        //    `cd_offset_32 = 70000`) alongside a ZIP64 locator claiming `total = 1` MUST be
+        //    rejected before `ZipArchive::new` (never allowing `zip 7.4.0` to reserve 65,534
+        //    entries on the classic path while preflight checks the ZIP64 count!).
+        let mut z64_conflict = vec![0u8; 70_000];
+        let (off_c64, crc_c64) =
+            append_stored_lfh(&mut z64_conflict, b"scripts/c64.lua", b"return 1");
+        let cd_off_c64 = z64_conflict.len() as u64;
+        let mut cd_c64 = Vec::new();
+        append_cd_header(
+            &mut cd_c64,
+            off_c64,
+            crc_c64,
+            8,
+            8,
+            b"scripts/c64.lua",
+            b"",
+            b"",
+        );
+        z64_conflict.extend_from_slice(&cd_c64);
+        let z64_c_off = z64_conflict.len() as u64;
+        z64_conflict.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&44u64.to_le_bytes());
+        z64_conflict.extend_from_slice(&45u16.to_le_bytes());
+        z64_conflict.extend_from_slice(&45u16.to_le_bytes());
+        z64_conflict.extend_from_slice(&0u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&0u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&1u64.to_le_bytes());
+        z64_conflict.extend_from_slice(&1u64.to_le_bytes());
+        z64_conflict.extend_from_slice(&(cd_c64.len() as u64).to_le_bytes());
+        z64_conflict.extend_from_slice(&cd_off_c64.to_le_bytes());
+        // ZIP64 locator
+        z64_conflict.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&0u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&z64_c_off.to_le_bytes());
+        z64_conflict.extend_from_slice(&1u32.to_le_bytes());
+        // Classic EOCD with conflicting non-sentinel count 65,534 and offset 70,000!
+        z64_conflict.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&0u16.to_le_bytes());
+        z64_conflict.extend_from_slice(&0u16.to_le_bytes());
+        z64_conflict.extend_from_slice(&65_534u16.to_le_bytes());
+        z64_conflict.extend_from_slice(&65_534u16.to_le_bytes());
+        z64_conflict.extend_from_slice(&(cd_c64.len() as u32).to_le_bytes());
+        z64_conflict.extend_from_slice(&70_000u32.to_le_bytes());
+        z64_conflict.extend_from_slice(&0u16.to_le_bytes());
+        let p_z64_conflict = tmp_dir.join("z64_non_sentinel_conflict.zip");
+        std::fs::write(&p_z64_conflict, &z64_conflict).unwrap();
+        assert!(matches!(
+            ScriptsArchive::load_zip_with_limits(&p_z64_conflict, 16, 4096, 16384),
+            Err(LuaHostError::InvalidState(_))
+        ));
+
+        // Also test sentinel offset (`0xFFFF_FFFF`) paired with conflicting non-sentinel classic
+        // count (`65534` vs ZIP64 `1`) -> MUST be rejected before `ZipArchive::new`!
+        let mut z64_partial_conflict = z64_conflict.clone();
+        let eocd_start = z64_partial_conflict.len() - 22;
+        z64_partial_conflict[eocd_start + 16..eocd_start + 20]
+            .copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        let p_z64_partial = tmp_dir.join("z64_partial_sentinel_conflict.zip");
+        std::fs::write(&p_z64_partial, &z64_partial_conflict).unwrap();
+        assert!(matches!(
+            ScriptsArchive::load_zip_with_limits(&p_z64_partial, 16, 4096, 16384),
+            Err(LuaHostError::InvalidState(_))
+        ));
+
+        // 6. `F-082` Round 6: valid entry with a non-empty CD comment AND matching Info-ZIP
+        //    Unicode Comment extra field (`0x6375`) MUST preserve comment bytes verbatim so
+        //    `zip 7.4.0` CRC validation succeeds!
+        let raw_comment = b"benign entry comment";
+        let unicode_comment = "benign Unicode comment \u{00e9}".as_bytes();
+        let ucom_data_len = (1 + 4 + unicode_comment.len()) as u16;
+        let mut ucom_extra = Vec::with_capacity(4 + ucom_data_len as usize);
+        ucom_extra.extend_from_slice(&0x6375u16.to_le_bytes()); // Info-ZIP Unicode Comment
+        ucom_extra.extend_from_slice(&ucom_data_len.to_le_bytes());
+        ucom_extra.push(1u8); // version 1
+        ucom_extra.extend_from_slice(&crc32(raw_comment).to_le_bytes());
+        ucom_extra.extend_from_slice(unicode_comment);
+
+        let mut ucom_zip = Vec::new();
+        let (off_u, crc_u) =
+            append_stored_lfh(&mut ucom_zip, b"scripts/commented.lua", b"return 82");
+        let cd_off_u = ucom_zip.len() as u32;
+        let mut cd_u = Vec::new();
+        append_cd_header(
+            &mut cd_u,
+            off_u,
+            crc_u,
+            9,
+            9,
+            b"scripts/commented.lua",
+            &ucom_extra,
+            raw_comment,
+        );
+        ucom_zip.extend_from_slice(&cd_u);
+        ucom_zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        ucom_zip.extend_from_slice(&0u16.to_le_bytes());
+        ucom_zip.extend_from_slice(&0u16.to_le_bytes());
+        ucom_zip.extend_from_slice(&1u16.to_le_bytes());
+        ucom_zip.extend_from_slice(&1u16.to_le_bytes());
+        ucom_zip.extend_from_slice(&(cd_u.len() as u32).to_le_bytes());
+        ucom_zip.extend_from_slice(&cd_off_u.to_le_bytes());
+        ucom_zip.extend_from_slice(&0u16.to_le_bytes());
+        let p_ucom = tmp_dir.join("valid_unicode_comment.zip");
+        std::fs::write(&p_ucom, &ucom_zip).unwrap();
+
+        let ucom_arc = ScriptsArchive::load_zip(&p_ucom).unwrap();
+        assert_eq!(ucom_arc.len(), 1);
+        assert_eq!(
+            ucom_arc.get("scripts/commented.lua"),
+            Some(&b"return 82"[..])
+        );
     }
 
     /// Regression test for `F-079`: calling `Entity:AddAnimState()` repeatedly clears cached raw

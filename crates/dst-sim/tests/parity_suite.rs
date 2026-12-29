@@ -322,7 +322,19 @@ fn load_anim_catalog() -> Arc<AnimCatalog> {
 
 fn validate_g1_matched_entity_drifts(per_tick: &[TickDivergence]) -> Result<(), String> {
     for td in per_tick {
+        if !td.max_mob_pos_err.is_finite() {
+            return Err(format!(
+                "G1 tick {} had non-finite max_mob_pos_err ({})",
+                td.ref_tick, td.max_mob_pos_err
+            ));
+        }
         for d in &td.matched_entity_drifts {
+            if !d.pos_err.is_finite() {
+                return Err(format!(
+                    "G1 tick {} matched entity '{}'(guid={}) had non-finite drift ({})",
+                    td.ref_tick, d.prefab, d.guid, d.pos_err
+                ));
+            }
             if d.prefab == "log" && td.ref_tick >= 161 {
                 if d.pos_err > 3.0 {
                     return Err(format!(
@@ -628,10 +640,11 @@ fn g1_overworld_wilson_survival_parity() {
             &mut r_sim,
             DiffOpts {
                 pos_epsilon: 0.25,
-                mob_pos_epsilon: 1.0,
+                mob_pos_epsilon: 0.249,
                 hp_epsilon: 0.05,
                 check_anim: false,
                 check_sg: false,
+                record_matched_drifts: true,
                 ..DiffOpts::default()
             },
         )
@@ -669,9 +682,13 @@ fn g1_overworld_wilson_survival_parity() {
             rep.max_player_pos_err
         );
         assert!(
-            rep.max_mob_pos_err <= 3.0,
+            rep.max_mob_pos_err.is_finite() && rep.max_mob_pos_err <= 3.0,
             "G1 max_mob_pos_err={:.3}u exceeded dropped-log RNG fling diameter (3.0u)",
             rep.max_mob_pos_err
+        );
+        assert!(
+            !rep.matched_drifts_truncated,
+            "G1 matched_entity_drifts must not be truncated"
         );
         assert!(
             rep.unmatched_entity_count <= 25,
@@ -2490,6 +2507,14 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
                 "F-070: spoofed Lua userid on displaced player A must not overwrite B's session")
             assert(not pcall(function() DeleteUserSession(D_WILSON) end),
                 "F-070: spoofed Lua userid on displaced player A must not delete B's session")
+            -- Even swapping mutable Network / GUID / entity fields on displaced player A MUST fail!
+            local orig_net = D_WILSON.Network
+            D_WILSON.Network = D_WILSON_B.Network
+            assert(not pcall(function() SerializeUserSession(D_WILSON) end),
+                "F-070: displaced player A carrying B.Network proxy must not serialize B's session")
+            assert(not pcall(function() DeleteUserSession(D_WILSON) end),
+                "F-070: displaced player A carrying B.Network proxy must not delete B's session")
+            D_WILSON.Network = orig_net
             assert(_DST_SIM_USER_SESSIONS[active_uid] ~= nil and _DST_SIM_USER_SESSIONS[active_uid].data == snapshot_b,
                 "F-070: replacement player B's persisted session must remain intact after rejected stale-entity calls")
             "#,
@@ -2664,5 +2689,52 @@ fn regression_f018_g1_matched_entity_audit_rejects_unrelated_post_chop_drift() {
     assert!(
         validate_g1_matched_entity_drifts(&bad_oversized_log).is_err(),
         "post-chop log drift > 3.0u must be rejected"
+    );
+
+    // F-018: non-finite displacement (`NaN` / `Inf`) MUST be rejected for BOTH ordinary entities
+    // and post-chop logs!
+    let bad_nan_ordinary = vec![TickDivergence {
+        ref_tick: 182,
+        matched_entity_drifts: vec![MatchedEntityDrift {
+            prefab: "lantern".to_owned(),
+            guid: 11,
+            pos_err: f32::NAN,
+        }],
+        ..TickDivergence::default()
+    }];
+    assert!(
+        validate_g1_matched_entity_drifts(&bad_nan_ordinary)
+            .expect_err("NaN drift on ordinary entity must be rejected")
+            .contains("non-finite")
+    );
+
+    let bad_nan_log = vec![TickDivergence {
+        ref_tick: 182,
+        matched_entity_drifts: vec![MatchedEntityDrift {
+            prefab: "log".to_owned(),
+            guid: 20,
+            pos_err: f32::NAN,
+        }],
+        ..TickDivergence::default()
+    }];
+    assert!(
+        validate_g1_matched_entity_drifts(&bad_nan_log)
+            .expect_err("NaN drift on post-chop log must be rejected")
+            .contains("non-finite")
+    );
+
+    let bad_inf_log = vec![TickDivergence {
+        ref_tick: 182,
+        matched_entity_drifts: vec![MatchedEntityDrift {
+            prefab: "log".to_owned(),
+            guid: 20,
+            pos_err: f32::INFINITY,
+        }],
+        ..TickDivergence::default()
+    }];
+    assert!(
+        validate_g1_matched_entity_drifts(&bad_inf_log)
+            .expect_err("Inf drift on post-chop log must be rejected")
+            .contains("non-finite")
     );
 }

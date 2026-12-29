@@ -204,8 +204,9 @@ struct RawCdSummary {
 /// - Virtual EOF is clamped to `zip_end`.
 /// - All bytes below `min_cd_region_start` read as `0x00`.
 /// - Bytes in `[min_cd_region_start .. zip_end)` are served directly from the validated in-memory
-///   `masked_cd_region` (where all CD entry comments, ZIP64 extensible data sectors, and EOCD
-///   archive comments have been zeroed and verified to contain `EOCD_SIG` at `eocd_abs` ONLY).
+///   `masked_cd_region` (preserving benign CD entry comments verbatim for `0x6375` Unicode Comment
+///   CRC validation per `F-082`, zeroing ZIP64 extensible data sectors and EOCD archive comments,
+///   and verifying `EOCD_SIG` appears at `eocd_abs` ONLY across the entire region).
 ///
 /// This makes it impossible for `zip 7.4.0`'s retry loop (`read.rs:683-741`) to discover or
 /// allocate any earlier or embedded End of Central Directory before our identity checks run.
@@ -377,15 +378,17 @@ fn validate_raw_zip_central_directory(
     let cd_size_32 = read_u32_le(eocd, 12);
     let cd_offset_32 = read_u32_le(eocd, 16);
 
-    let needs_zip64 = disk_num == 0xFFFF
+    // Match `zip 7.4.0` `spec.rs:386-388, 669`: `zip` activates ZIP64 EOCD parsing ONLY when the
+    // classic EOCD total entry count (`0xFFFF`) or central directory offset (`0xFFFF_FFFF`) uses
+    // its sentinel value.
+    let zip_crate_uses_zip64 = total_entries_16 == 0xFFFF || cd_offset_32 == 0xFFFF_FFFF;
+    let any_classic_sentinel = zip_crate_uses_zip64
+        || disk_num == 0xFFFF
         || cd_disk == 0xFFFF
         || entries_disk_16 == 0xFFFF
-        || total_entries_16 == 0xFFFF
-        || cd_size_32 == 0xFFFF_FFFF
-        || cd_offset_32 == 0xFFFF_FFFF;
+        || cd_size_32 == 0xFFFF_FFFF;
 
-    // Peek for an optional ZIP64 EOCD Locator immediately preceding EOCD (since `zip 7.4.0`
-    // checks `eocd_abs - 20` for `ZIP64_LOC_SIG` even when 16/32-bit EOCD sentinels are not set).
+    // Peek for an optional ZIP64 EOCD Locator immediately preceding EOCD.
     let mut peek_loc = [0u8; 20];
     let has_z64_locator = if eocd_abs >= 20 {
         file.seek(SeekFrom::Start(eocd_abs - 20))?;
@@ -396,7 +399,14 @@ fn validate_raw_zip_central_directory(
     };
 
     let (total_entries, cd_size, rel_cd_offset, cd_end_anchor, z64_meta) =
-        if needs_zip64 || has_z64_locator {
+        if any_classic_sentinel || has_z64_locator {
+            // Reject any archive where preflight and `zip 7.4.0` would disagree on whether
+            // classic EOCD or ZIP64 EOCD metadata governs (`F-025`).
+            if !zip_crate_uses_zip64 {
+                return Err(LuaHostError::InvalidState(
+                    "ZIP64 locator or sentinel present without classic EOCD count/offset ZIP64 sentinel".to_owned(),
+                ));
+            }
             if eocd_abs < 20 || !has_z64_locator {
                 return Err(LuaHostError::InvalidState(
                     "missing or truncated ZIP64 EOCD locator".to_owned(),
@@ -459,6 +469,18 @@ fn validate_raw_zip_central_directory(
                     "multi-disk or inconsistent ZIP64 archives are not supported".to_owned(),
                 ));
             }
+            // Every non-sentinel classic EOCD field MUST agree with ZIP64 EOCD metadata (`F-025`).
+            let classic_matches_z64 = (disk_num == 0xFFFF || disk_num as u32 == disk_num_64)
+                && (cd_disk == 0xFFFF || cd_disk as u32 == cd_disk_64)
+                && (entries_disk_16 == 0xFFFF || entries_disk_16 as u64 == entries_disk_64)
+                && (total_entries_16 == 0xFFFF || total_entries_16 as u64 == total)
+                && (cd_size_32 == 0xFFFF_FFFF || cd_size_32 as u64 == size)
+                && (cd_offset_32 == 0xFFFF_FFFF || cd_offset_32 as u64 == offset);
+            if !classic_matches_z64 {
+                return Err(LuaHostError::InvalidState(
+                    "classic EOCD fields disagree with ZIP64 EOCD metadata".to_owned(),
+                ));
+            }
             let extensible_len = (z64_total_len - 56) as usize;
             (
                 total,
@@ -501,6 +523,11 @@ fn validate_raw_zip_central_directory(
     let archive_offset = cd_start.checked_sub(rel_cd_offset).ok_or_else(|| {
         LuaHostError::InvalidState("ZIP central directory offset inconsistent with EOCD".to_owned())
     })?;
+    if z64_meta.is_some() && archive_offset != 0 {
+        return Err(LuaHostError::InvalidState(
+            "prepended-offset ZIP64 archives are not supported".to_owned(),
+        ));
+    }
 
     file.seek(SeekFrom::Start(cd_start))?;
     let mut cd_buf = vec![0u8; cd_size as usize];
@@ -570,9 +597,9 @@ fn validate_raw_zip_central_directory(
                 "ZIP local header offset points past central directory start".to_owned(),
             ));
         }
-        // Mask CD entry comments to `0x00` in the pinned view so an embedded EOCD signature inside
-        // an entry comment can never be discovered by `zip 7.4.0`'s retry scanner (`F-025`).
-        cd_buf[extra_end..header_end].fill(0);
+        // Preserve benign CD entry comments verbatim so Info-ZIP Unicode Comment (`0x6375`) CRC
+        // validation in `zip 7.4.0` succeeds (`F-082`); embedded `EOCD_SIG` anywhere inside the
+        // central directory region (including comments) is rejected below before `ZipArchive::new`.
         cursor = header_end;
 
         if !seen_exact.insert(effective_name.clone()) {
@@ -600,10 +627,12 @@ fn validate_raw_zip_central_directory(
     }
 
     // Build the exact contiguous sanitized metadata region `[cd_start .. zip_end)` served to
-    // `ZipArchive::new` during `cd_only_phase` (`F-025`):
-    // - CD entry comments, ZIP64 extensible data sector, and EOCD archive comment are zeroed.
-    // - Verify `EOCD_SIG` occurs at `eocd_abs` ONLY across the entire sanitized region so
-    //   `zip 7.4.0`'s retry loop can never discover or allocate an embedded/nested directory.
+    // `ZipArchive::new` during `cd_only_phase` (`F-025`, `F-082`):
+    // - Benign CD entry comments are preserved verbatim for `0x6375` Unicode Comment CRC checks;
+    //   ZIP64 extensible data sector and EOCD archive comment are zeroed.
+    // - Verify `EOCD_SIG` occurs at `eocd_abs` ONLY across the entire region (including CD entry
+    //   comments, extra fields, filenames, and headers) so `zip 7.4.0`'s retry loop can never
+    //   discover or allocate an embedded/nested directory.
     let z64_bytes = z64_meta
         .as_ref()
         .map_or(0usize, |(_, ext_len, _)| 56 + *ext_len + 20);

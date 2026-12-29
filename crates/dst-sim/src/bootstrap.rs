@@ -6,7 +6,8 @@ use crate::error::SimError;
 use dst_core::Guid;
 use dst_lua::{BootProfile, DstLuaHost};
 use dst_world::{ShardKind, WorldClockSnapshot};
-use mlua::Table;
+use mlua::{AnyUserData, ObjectLike, Table, Value};
+use std::rc::Rc;
 
 /// Validated initial world clock, season, nightmare phase, weather, and default ambient lighting
 /// derived from a saved [`WorldClockSnapshot`] (or shard defaults when no snapshot clock exists).
@@ -270,13 +271,96 @@ pub fn boot_world_runtime(
     let is_caves = matches!(shard, ShardKind::Caves);
     let has_ocean = matches!(shard, ShardKind::Surface);
 
+    // Rust-backed canonical entity-ownership validator for `SerializeUserSession` /
+    // `DeleteUserSession` (`F-070`): resolves `HostState.registered_clients` by `userid` directly
+    // in Rust, requires exact Lua table pointer identity with `Ents[canonical_guid]`, and checks
+    // both `player.GUID` and native `EntityProxy:GetGUID()`. Immune to spoofing mutable Lua fields
+    // (`A.userid = B.userid; A.Network = B.Network`).
+    let state_for_session = Rc::clone(host.state());
+    let verify_session_owner =
+        host.lua()
+            .create_function(move |lua, (op_name, player_val): (String, Value)| {
+                let Value::Table(player_tbl) = player_val else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{op_name} called with non-table player entity in headless dst-sim"
+                    )));
+                };
+                let lua_uid: String = player_tbl.raw_get::<String>("userid").map_err(|_| {
+                    mlua::Error::RuntimeError(format!(
+                        "{op_name} requires a non-empty string player.userid in headless dst-sim"
+                    ))
+                })?;
+                if lua_uid.is_empty() {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{op_name} requires a non-empty string player.userid in headless dst-sim"
+                    )));
+                }
+                let canonical_guid = {
+                    let st = state_for_session.borrow();
+                    let client = st.registered_clients.get(&lua_uid).ok_or_else(|| {
+                        mlua::Error::RuntimeError(format!(
+                            "{op_name} rejected unregistered userid '{lua_uid}' in headless dst-sim"
+                        ))
+                    })?;
+                    let guid = client.entity_guid.ok_or_else(|| {
+                        mlua::Error::RuntimeError(format!(
+                            "{op_name} rejected client '{lua_uid}' with no live bound entity"
+                        ))
+                    })?;
+                    let rec = st.entities.get(guid).ok_or_else(|| {
+                        mlua::Error::RuntimeError(format!(
+                            "{op_name} rejected retired entity for userid '{lua_uid}'"
+                        ))
+                    })?;
+                    if rec.user_id != lua_uid {
+                        return Err(mlua::Error::RuntimeError(format!(
+                            "{op_name} rejected stale entity binding for userid '{lua_uid}'"
+                        )));
+                    }
+                    guid
+                };
+                let ents: Table = lua.globals().raw_get("Ents")?;
+                let canonical_ent: Table = ents.raw_get(canonical_guid.0).map_err(|_| {
+                    mlua::Error::RuntimeError(format!(
+                        "{op_name} rejected userid '{lua_uid}': canonical entity {} missing from Ents",
+                        canonical_guid.0
+                    ))
+                })?;
+                if canonical_ent.to_pointer() != player_tbl.to_pointer() {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{op_name} rejected entity that is not the canonical registered player table for '{lua_uid}' (canonical guid={})",
+                        canonical_guid.0
+                    )));
+                }
+                let table_guid: u32 = player_tbl.raw_get("GUID").unwrap_or(0);
+                if table_guid != canonical_guid.0 {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{op_name} rejected entity with mismatched GUID {table_guid} != {}",
+                        canonical_guid.0
+                    )));
+                }
+                let ent_ud: AnyUserData = player_tbl.raw_get("entity").map_err(|_| {
+                    mlua::Error::RuntimeError(format!(
+                        "{op_name} rejected entity with missing native EntityProxy handle"
+                    ))
+                })?;
+                let native_guid: u32 = ent_ud.call_method("GetGUID", ())?;
+                if native_guid != canonical_guid.0 {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "{op_name} rejected entity whose native GetGUID()={native_guid} != {}",
+                        canonical_guid.0
+                    )));
+                }
+                Ok(lua_uid)
+            })?;
+
     // 1. Install auto-vivifying `STRINGS`, `Profile`, `TheCamera`, `EmitterManager`, `Prefabs`,
     //    `CreateEntity`, `SpawnPrefab`, `RegisterPrefabs`, `OnRemoveEntity`, `OnEntityWake`,
     //    `OnEntitySleep`, `OnPhysicsWake`, `OnPhysicsSleep`, `PushEntityEvent`, and load real
     //    DST `simutil`, `bufferedaction`, `actions`, `equipslotutil`, `techtree`,
     //    `standardcomponents`, `components/lootdropper`, `update`!
     let boot_lua = r##"
-        local is_caves, has_ocean, init_cycles, init_time, init_phase, init_cavephase, init_season, init_temp, init_nm, init_fullmoon, init_raining, init_snowing, init_wetness, init_moisture = ...
+        local is_caves, has_ocean, init_cycles, init_time, init_phase, init_cavephase, init_season, init_temp, init_nm, init_fullmoon, init_raining, init_snowing, init_wetness, init_moisture, verify_session_owner = ...
 
         -- Declare additional globals required by DST gameplay scripts under `strict.lua`
         -- (mirroring real `scripts/main.lua` startup declarations).
@@ -484,27 +568,7 @@ pub fn boot_world_runtime(
         end
 
         local function require_owned_player_userid(op_name, player)
-            if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
-                error(op_name .. " called with invalid player entity in headless dst-sim")
-            end
-            if player.Network == nil or player.Network.GetUserID == nil then
-                error(op_name .. " requires a networked player entity in headless dst-sim")
-            end
-            local native_uid = player.Network:GetUserID()
-            if type(native_uid) ~= "string" or #native_uid == 0 then
-                error(op_name .. " rejected player entity with no active native userid binding in headless dst-sim")
-            end
-            if player.userid ~= native_uid then
-                error(op_name .. " rejected stale or mismatched Lua player.userid '" .. tostring(player.userid) .. "' (native='" .. native_uid .. "')")
-            end
-            local client = TheNet ~= nil and TheNet:GetClientTableForUser(native_uid) or nil
-            if client == nil then
-                error(op_name .. " rejected unregistered userid '" .. native_uid .. "' in headless dst-sim")
-            end
-            if tostring(client.netid) ~= tostring(player.Network:GetNetworkID()) then
-                error(op_name .. " rejected entity whose NetworkID does not own active registration for '" .. native_uid .. "'")
-            end
-            return native_uid
+            return verify_session_owner(op_name, player)
         end
 
         -- Back `TheNet:SerializeUserSession` / `TheNet:DeleteUserSession` with real in-memory
@@ -1094,6 +1158,7 @@ pub fn boot_world_runtime(
             env.is_snowing,
             env.wetness as f64,
             env.moisture as f64,
+            verify_session_owner,
         ))?;
 
     // Set initial gameplay ambient colour in LightWorld and sync TheWorld collision wall owner.
