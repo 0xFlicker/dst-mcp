@@ -1481,6 +1481,120 @@ fn test_f007_user_session_strict_map_explorer_tail_rejects_truncation_and_traili
             "expected InvalidUserSession for trailing {trailing:02x?}, got: {err:?}"
         );
     }
+
+    // 4. F-007 (R2): Outer declared payload_len incremented with junk appended INSIDE the record
+    // beyond inner `header_size + comp_len` MUST be rejected!
+    {
+        let mut padded_blob = klei_blob.clone();
+        padded_blob.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let mut inner_junk_tail = Vec::new();
+        inner_junk_tail.extend_from_slice(&[0x01, 0x00, sid1.len() as u8]);
+        inner_junk_tail.extend_from_slice(sid1);
+        inner_junk_tail.extend_from_slice(&(padded_blob.len() as u32).to_be_bytes());
+        inner_junk_tail.extend_from_slice(&padded_blob);
+        let enc_inner_junk =
+            save_codec::encode_user_session(lua_src, Some(&inner_junk_tail)).unwrap();
+        let err = save_codec::decode_user_session_detailed(&enc_inner_junk).unwrap_err();
+        assert!(
+            matches!(err, dst_world::WorldError::InvalidUserSession(ref m) if m.contains("unconsumed trailing byte")),
+            "F-007: expected unconsumed interior trailing byte rejection, got: {err:?}"
+        );
+    }
+
+    // 5. F-007 (R2): Incrementing BOTH outer payload_len AND inner comp_len with junk appended
+    // after the zlib stream MUST ALSO be rejected via `total_in != comp_len`!
+    {
+        let mut inflated_comp_blob = klei_blob.clone();
+        let old_comp = u32::from_le_bytes(inflated_comp_blob[12..16].try_into().unwrap());
+        let new_comp = old_comp + 4;
+        inflated_comp_blob[12..16].copy_from_slice(&new_comp.to_le_bytes());
+        inflated_comp_blob.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let mut inner_comp_tail = Vec::new();
+        inner_comp_tail.extend_from_slice(&[0x01, 0x00, sid1.len() as u8]);
+        inner_comp_tail.extend_from_slice(sid1);
+        inner_comp_tail.extend_from_slice(&(inflated_comp_blob.len() as u32).to_be_bytes());
+        inner_comp_tail.extend_from_slice(&inflated_comp_blob);
+        let enc_comp_junk =
+            save_codec::encode_user_session(lua_src, Some(&inner_comp_tail)).unwrap();
+        let err = save_codec::decode_user_session_detailed(&enc_comp_junk).unwrap_err();
+        assert!(
+            matches!(err, dst_world::WorldError::InvalidUserSession(ref m) if m.contains("unconsumed compressed byte")),
+            "F-007: expected unconsumed compressed byte rejection, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_f017_shared_f64_tile_boundary_agreement_on_even_and_odd_maps() {
+    // Verify adjacent representable f32 values around internal and outer boundaries on BOTH
+    // even (426x426) and odd (425x425) DST maps agree across point_to_tile_xy,
+    // point_to_tile_xy_checked, reveal_area, and is_point_seeable!
+    for dim in [426u32, 425u32] {
+        let map = WorldMap::new(dim, dim, world_tiles::GRASS);
+        // Exact outer boundaries:
+        //   min_x where tx == 0:   (-dim/2 - 0.5) * 4.0  (= -854.0 for 426, -852.0 for 425)
+        //   max_x where tx == dim: (+dim/2 - 0.5) * 4.0  (= +850.0 for 426, +848.0 for 425)
+        let min_edge = -((dim as f32) * 0.5 + 0.5) * 4.0;
+        let max_edge = ((dim as f32) * 0.5 - 0.5) * 4.0;
+        let internal_edges = [min_edge, min_edge + 4.0, -2.0f32, 2.0f32, max_edge - 4.0, max_edge];
+
+        for &edge in &internal_edges {
+            let bits = edge.to_bits();
+            let prev_f32 = if edge >= 0.0 {
+                f32::from_bits(bits.saturating_sub(1))
+            } else {
+                f32::from_bits(bits + 1)
+            };
+            let next_f32 = if edge >= 0.0 {
+                f32::from_bits(bits + 1)
+            } else {
+                f32::from_bits(bits.saturating_sub(1))
+            };
+            for x in [prev_f32, edge, next_f32] {
+                let checked = map.point_to_tile_xy_checked(x, 0.0);
+                let (raw_tx, raw_ty) = map.point_to_tile_xy(x, 0.0);
+                let mut explorer = MapExplorer::new(dim, dim);
+                explorer.reveal_area(&map, Vec3::new(x, 0.0, 0.0), 4.0);
+
+                match checked {
+                    Some((cx, cy)) => {
+                        assert_eq!(
+                            (raw_tx, raw_ty),
+                            (cx as i32, cy as i32),
+                            "F-017 dim={dim} x={x:?}: point_to_tile_xy disagreed with checked"
+                        );
+                        assert!(
+                            explorer.is_point_seeable(&map, Vec3::new(x, 0.0, 0.0)),
+                            "F-017 dim={dim} x={x:?} (tile {cx},{cy}): accepted position must be seeable after reveal_area"
+                        );
+                        assert!(explorer.is_tile_visited(cx as i32, cy as i32));
+                    }
+                    None => {
+                        assert!(
+                            raw_tx < 0 || raw_tx >= dim as i32,
+                            "F-017 dim={dim} x={x:?}: out-of-bounds checked must match out-of-bounds raw_tx={raw_tx}"
+                        );
+                        assert!(
+                            !explorer.is_point_seeable(&map, Vec3::new(x, 0.0, 0.0)),
+                            "F-017 dim={dim} x={x:?}: out-of-bounds point must not be seeable"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit Round 2 F-017 reproducer: 426-wide map at x = 849.99994f32 (one ULP below 850.0)!
+    let map426 = WorldMap::new(426, 426, world_tiles::GRASS);
+    let x_edge = f32::from_bits(850.0f32.to_bits() - 1);
+    assert!((x_edge - 849.99994f32).abs() < 1e-6);
+    assert_eq!(map426.point_to_tile_xy_checked(x_edge, 0.0), Some((425, 213)));
+    assert_eq!(map426.point_to_tile_xy(x_edge, 0.0), (425, 213));
+    let mut exp426 = MapExplorer::new(426, 426);
+    exp426.reveal_area(&map426, Vec3::new(x_edge, 0.0, 0.0), 4.0);
+    assert!(exp426.is_point_seeable(&map426, Vec3::new(x_edge, 0.0, 0.0)));
+    assert_eq!(map426.point_to_tile_xy_checked(850.0, 0.0), None);
+    assert_eq!(map426.point_to_tile_xy(850.0, 0.0), (426, 213));
 }
 
 #[test]

@@ -7511,7 +7511,6 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
         ("direct --save", synth_save.clone(), "aliases read-only input --save"),
         ("direct --player", synth_player.clone(), "aliases read-only input --player"),
         ("direct --scripts-zip", dummy_zip.clone(), "aliases read-only input --scripts-zip"),
-        ("hardlink to --save", hardlink_save.clone(), "aliases read-only input --save"),
         ("existing replay", existing_replay.clone(), "already exists"),
     ] {
         let mut cfg = base_cfg.clone();
@@ -7520,6 +7519,24 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
         assert!(
             matches!(err, RlError::InvalidArg(ref m) if m.contains(expected_substr)),
             "F-001 ({label}): expected InvalidArg containing {expected_substr:?}, got {err:?}"
+        );
+    }
+
+    // F-001 / F-020: Hard-link destination MUST always reject with no-clobber & preserve input
+    // bytes cross-platform; Unix additionally detects the (dev, ino) input alias diagnostic.
+    {
+        let mut cfg_hl = base_cfg.clone();
+        cfg_hl.replay_path = Some(hardlink_save.clone());
+        let err_hl = run_dst_save_session(&cfg_hl).unwrap_err();
+        #[cfg(unix)]
+        assert!(
+            matches!(err_hl, RlError::InvalidArg(ref m) if m.contains("aliases read-only input --save")),
+            "F-001/F-020 hardlink (unix): expected alias diagnostic, got {err_hl:?}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            matches!(err_hl, RlError::InvalidArg(ref m) if m.contains("already exists") || m.contains("aliases read-only input --save")),
+            "F-001/F-020 hardlink (non-unix): expected no-clobber rejection, got {err_hl:?}"
         );
     }
 
@@ -7581,18 +7598,27 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
     // F-006 + F-014: Strict player Lua structural validation (all fail BEFORE scripts loading!)
     let malformed_player_cases: &[(&str, &str, &str)] = &[
         ("blank lua", "   ", "empty Lua payload"),
+        ("comment only", "-- only a comment\n--[[ block ]]", "empty Lua payload"),
+        ("unterminated block comment", r#"return { prefab="wilson" --[[ unclosed }"#, "unterminated block comment"),
         ("empty table", "return {}", "Lua table is empty"),
         ("unrelated braces", "hello { prefab=\"wilson\" }", "must start with 'return { ... }'"),
         ("trailing tokens", r#"return { prefab="wilson" } extra()"#, "unexpected trailing tokens"),
-        ("positional array", r#"return { "wilson", 1, 2 }"#, "only key=value fields"),
+        ("positional array", r#"return { "wilson", 1, 2 }"#, "malformed entry"),
+        ("concatenated prefab string", r#"return { prefab="wilson" .. "extra", x=0, z=0 }"#, "unexpected trailing tokens after string literal"),
+        ("concatenated prefab with comment", r#"return { prefab="wilson" --[[c]] .. "extra" }"#, "unexpected trailing tokens after string literal"),
         ("missing prefab", "return { x=0, z=0 }", "missing required string field 'prefab'"),
-        ("non-string prefab", "return { prefab=123, x=0, z=0 }", "'prefab' must be a non-empty string"),
+        ("non-string prefab", "return { prefab=123, x=0, z=0 }", "must be a quoted string literal"),
+        ("empty prefab string", r#"return { prefab="", x=0, z=0 }"#, "non-empty string literal"),
         ("partial x without z", r#"return { prefab="wilson", x=4.0 }"#, "both 'x' and 'z'"),
         ("y without x/z", r#"return { prefab="wilson", y=1.0 }"#, "both 'x' and 'z'"),
         ("non-numeric x", r#"return { prefab="wilson", x="bad", z=0 }"#, "'x' must be a finite number"),
         ("table z", r#"return { prefab="wilson", x=0, z={} }"#, "'z' must be a finite number"),
         ("non-table data", r#"return { prefab="wilson", data=42 }"#, "'data' must be a table"),
+        ("data trailing expr", r#"return { prefab="wilson", data={} + {} }"#, "unexpected trailing tokens after table literal"),
+        ("malformed nested data entry", r#"return { prefab="wilson", data={ bogus_entry, health={ health=97 } } }"#, "malformed entry"),
         ("non-table data.health", r#"return { prefab="wilson", data={ health=42 } }"#, "'data.health' must be a table"),
+        ("malformed nested health entry", r#"return { prefab="wilson", data={ health={ health } } }"#, "malformed entry"),
+        ("data.health trailing expr", r#"return { prefab="wilson", data={ health={} + {} } }"#, "unexpected trailing tokens after table literal"),
         ("non-numeric health", r#"return { prefab="wilson", data={ health={ health="bad" } } }"#, "'data.health.health' must be a finite number"),
         ("overflow health 1e100", r#"return { prefab="wilson", data={ health={ health=1e100 } } }"#, "'data.health.health' must be a finite number"),
         ("NaN health", r#"return { prefab="wilson", data={ health={ health=NaN } } }"#, "'data.health.health' must be a finite number"),
@@ -7609,6 +7635,36 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
         assert!(
             matches!(err, RlError::InvalidArg(ref m) if m.contains(expect_msg)),
             "F-006 ({label}): expected InvalidArg containing {expect_msg:?}, got {err:?}"
+        );
+    }
+
+    // F-006 (R2): Valid Lua comments & escaped quotes in player Lua pass validation cleanly
+    // (failing later on dummy scripts.zip rather than player validation!).
+    for (idx, &(label, lua_src)) in [
+        (
+            "escaped quote in prefab",
+            r#"return { prefab="wil\"son", x=4.0, z=4.0, data={ health={ health=90 } } }"#,
+        ),
+        (
+            "line and block comments",
+            "-- saved survivor\nreturn { prefab=\"wilson\", --[[ pos ]] x=4.0, z=4.0 -- ok\n, data={ health={ health=90 } } }",
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = owned_dir.path().join(format!("valid_lex_player_{idx}"));
+        std::fs::write(
+            &p,
+            build_synthetic_user_session_with_recorded_map(session_id, lua_src, &fog_blob),
+        )
+        .unwrap();
+        let mut cfg = base_cfg.clone();
+        cfg.player_path = Some(p);
+        let err = run_dst_save_session(&cfg).unwrap_err();
+        assert!(
+            matches!(err, RlError::Sim(_)),
+            "F-006 ({label}): valid player Lua should pass validation and reach scripts.zip load, got {err:?}"
         );
     }
 
@@ -7664,7 +7720,8 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
         ));
     }
 
-    // Corrupt Klei zlib inside otherwise valid MapExplorer tail frame
+    // Corrupt Klei zlib inside otherwise valid MapExplorer tail frame (`F-007`: rejected directly
+    // during strict MapExplorer tail decoding!).
     let corrupt_zlib_player = owned_dir.path().join("corrupt_zlib_player");
     std::fs::write(
         &corrupt_zlib_player,
@@ -7679,7 +7736,24 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
     bad_player_zlib.player_path = Some(corrupt_zlib_player);
     assert!(matches!(
         run_dst_save_session(&bad_player_zlib),
-        Err(RlError::InvalidArg(ref m)) if m.contains("Klei zlib")
+        Err(RlError::World(dst_world::WorldError::InvalidUserSession(ref m))) if m.contains("Klei zlib")
+    ));
+
+    // F-007 (R2): Valid Klei zlib record with extra unconsumed trailing junk inside its declared
+    // outer payload length MUST ALSO fail fast during user-session decode!
+    let mut padded_fog_blob = fog_blob.clone();
+    padded_fog_blob.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let junk_inside_player = owned_dir.path().join("junk_inside_record_player");
+    std::fs::write(
+        &junk_inside_player,
+        build_synthetic_user_session_with_recorded_map(session_id, player_lua, &padded_fog_blob),
+    )
+    .unwrap();
+    let mut bad_player_junk = base_cfg.clone();
+    bad_player_junk.player_path = Some(junk_inside_player);
+    assert!(matches!(
+        run_dst_save_session(&bad_player_junk),
+        Err(RlError::World(dst_world::WorldError::InvalidUserSession(ref m))) if m.contains("unconsumed trailing byte")
     ));
 
     // F-004: Definite player session mismatch MUST fail fast BEFORE accepting pos/HP/scripts!

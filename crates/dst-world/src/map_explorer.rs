@@ -100,31 +100,21 @@ impl MapExplorer {
 
     /// Mirrors `MapExplorer:RevealArea(x, 0, z)` using `radius` (default `PLAYER_REVEAL_RADIUS = 30.0`).
     ///
-    /// Computes tile bounds in `f64` clamped strictly to `[0, width - 1] × [0, height - 1]` so
-    /// non-finite or extreme finite coordinates (e.g. `1e30`) can never overflow signed `i32`
-    /// arithmetic (`F-002`).
+    /// Uses [`WorldMap::point_to_tile_xy_f64`] and clamps iteration strictly to
+    /// `[0, width - 1] × [0, height - 1]` so boundary rounding matches `WorldMap::point_to_tile_xy`
+    /// identically (`F-017`) and extreme coordinates can never overflow signed `i32` arithmetic (`F-002`).
     pub fn reveal_area(&mut self, map: &WorldMap, world_pos: Vec3, radius: f32) {
-        if !self.enabled
-            || self.width == 0
-            || self.height == 0
-            || !world_pos.x.is_finite()
-            || !world_pos.z.is_finite()
-        {
+        if !self.enabled || self.width == 0 || self.height == 0 {
             return;
         }
+        let Some((cx_f, cy_f)) = map.point_to_tile_xy_f64(world_pos.x, world_pos.z) else {
+            return;
+        };
         let r = if radius.is_finite() && radius > 0.0 {
             radius
         } else {
             PLAYER_REVEAL_RADIUS
         };
-        let cx_f = (f64::from(world_pos.x) / f64::from(TILE_SCALE)
-            + 0.5
-            + f64::from(map.width) * 0.5)
-            .floor();
-        let cy_f = (f64::from(world_pos.z) / f64::from(TILE_SCALE)
-            + 0.5
-            + f64::from(map.height) * 0.5)
-            .floor();
         let r_tiles = (f64::from(r) / f64::from(TILE_SCALE)).ceil();
 
         let w_max = (self.width - 1) as f64;
@@ -174,11 +164,13 @@ impl MapExplorer {
             .unwrap_or(false)
     }
 
-    /// Mirrors `player:CanSeePointOnMiniMap(x, 0, z)`.
+    /// Mirrors `player:CanSeePointOnMiniMap(x, 0, z)` via [`WorldMap::point_to_tile_xy_checked`] (`F-017`).
     #[inline]
     pub fn is_point_seeable(&self, map: &WorldMap, world_pos: Vec3) -> bool {
-        let (tx, ty) = map.point_to_tile_xy(world_pos.x, world_pos.z);
-        self.is_tile_seeable(tx, ty)
+        let Some((tx, ty)) = map.point_to_tile_xy_checked(world_pos.x, world_pos.z) else {
+            return false;
+        };
+        self.is_tile_seeable(tx as i32, ty as i32)
     }
 
     #[inline]

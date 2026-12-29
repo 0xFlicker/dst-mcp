@@ -38,6 +38,20 @@ pub fn decode_klei_zlib(raw: &[u8]) -> Result<Vec<u8>, WorldError> {
 
 /// Decodes a 16-byte Klei zlib block with an explicit caller-supplied maximum decompressed size.
 pub fn decode_klei_zlib_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, WorldError> {
+    decode_klei_zlib_impl(raw, max_bytes, false)
+}
+
+/// Decodes a 16-byte Klei zlib block strictly requiring exact agreement between the outer slice
+/// length, `header_size + comp_len`, and the bytes actually consumed by zlib decompression (`F-007`).
+pub fn decode_klei_zlib_exact_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, WorldError> {
+    decode_klei_zlib_impl(raw, max_bytes, true)
+}
+
+fn decode_klei_zlib_impl(
+    raw: &[u8],
+    max_bytes: usize,
+    require_exact_consumption: bool,
+) -> Result<Vec<u8>, WorldError> {
     if raw.len() < KLEI_ZLIB_HEADER_LEN {
         return Err(WorldError::InvalidEnvelope(format!(
             "Klei zlib block truncated: {} bytes (need >= {KLEI_ZLIB_HEADER_LEN})",
@@ -72,11 +86,20 @@ pub fn decode_klei_zlib_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>,
             body.len()
         )));
     }
+    if require_exact_consumption && body.len() != comp_len {
+        return Err(WorldError::InvalidEnvelope(format!(
+            "Klei zlib block has {} unconsumed trailing byte(s): outer length {} != header_size ({header_size}) + comp_len ({comp_len})",
+            body.len() - comp_len,
+            raw.len()
+        )));
+    }
 
     let limit = (raw_len as u64).saturating_add(1);
-    let mut decoder = ZlibDecoder::new(&body[..comp_len]).take(limit);
+    let mut decoder = ZlibDecoder::new(&body[..comp_len]);
     let mut out = Vec::with_capacity(raw_len.min(MAX_ZLIB_PREALLOC_HINT));
     decoder
+        .by_ref()
+        .take(limit)
         .read_to_end(&mut out)
         .map_err(|e| WorldError::Zlib(e.to_string()))?;
 
@@ -84,6 +107,12 @@ pub fn decode_klei_zlib_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>,
         return Err(WorldError::InvalidEnvelope(format!(
             "Klei zlib inflated length mismatch: got {}, header expected {raw_len}",
             out.len()
+        )));
+    }
+    if require_exact_consumption && decoder.total_in() != comp_len as u64 {
+        return Err(WorldError::InvalidEnvelope(format!(
+            "Klei zlib stream left {} unconsumed compressed byte(s) within comp_len={comp_len}",
+            (comp_len as u64).saturating_sub(decoder.total_in())
         )));
     }
     Ok(out)
@@ -461,11 +490,18 @@ fn parse_map_explorer_tail(tail: &[u8]) -> Result<Vec<RecordedSessionMap>, World
         }
         let raw_payload = tail[pos..payload_end].to_vec();
         pos = payload_end;
-        let inflated_payload = decode_klei_zlib(&raw_payload).ok();
+        // F-007: Require exact agreement between outer record payload length, inner Klei header +
+        // comp_len, and full zlib stream consumption (zero unconsumed interior trailing bytes).
+        let inflated = decode_klei_zlib_exact_bounded(&raw_payload, MAX_SAVE_DECOMPRESSED_BYTES)
+            .map_err(|e| {
+                WorldError::InvalidUserSession(format!(
+                    "MapExplorer record {rec_idx} ({session_id:?}) invalid Klei zlib payload: {e}"
+                ))
+            })?;
         maps.push(RecordedSessionMap {
             session_id,
             raw_payload,
-            inflated_payload,
+            inflated_payload: Some(inflated),
         });
     }
     Ok(maps)

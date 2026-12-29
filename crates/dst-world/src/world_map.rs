@@ -296,15 +296,46 @@ impl WorldMap {
         Some((ty as usize) * (self.width as usize) + (tx as usize))
     }
 
+    /// Single source-of-truth `f64` coordinate-to-tile transform (`F-017`):
+    /// `tx = floor(x / 4.0 + 0.5 + width / 2.0)`, `ty = floor(z / 4.0 + 0.5 + height / 2.0)`.
+    ///
+    /// Computing in `f64` avoids single-precision boundary drift (e.g., `x = 849.99994f32` on a
+    /// `426`-wide map remains in tile `425` rather than rounding to `426`) and keeps spawn
+    /// validation, `MapExplorer::reveal_area`, and `point_to_tile_xy` / `is_point_seeable` in
+    /// exact agreement.
+    #[inline]
+    pub fn point_to_tile_xy_f64(&self, x: f32, z: f32) -> Option<(f64, f64)> {
+        if !x.is_finite() || !z.is_finite() {
+            return None;
+        }
+        let tx = (f64::from(x) / f64::from(TILE_SCALE) + 0.5 + f64::from(self.width) * 0.5).floor();
+        let ty =
+            (f64::from(z) / f64::from(TILE_SCALE) + 0.5 + f64::from(self.height) * 0.5).floor();
+        Some((tx, ty))
+    }
+
+    /// Checked in-bounds tile coordinate lookup using [`Self::point_to_tile_xy_f64`] (`F-017`).
+    /// Returns `Some((tx, ty))` iff `(x, z)` are finite and lie within `[0..width) × [0..height)`.
+    #[inline]
+    pub fn point_to_tile_xy_checked(&self, x: f32, z: f32) -> Option<(usize, usize)> {
+        let (tx, ty) = self.point_to_tile_xy_f64(x, z)?;
+        if tx < 0.0 || ty < 0.0 || tx >= f64::from(self.width) || ty >= f64::from(self.height) {
+            return None;
+        }
+        Some((tx as usize, ty as usize))
+    }
+
     /// Exact live coordinate transform (`LIVE_DST_MEASUREMENTS.md` §5.5):
     /// `tx = floor(x / 4.0 + 0.5 + width / 2.0)`, `ty = floor(z / 4.0 + 0.5 + height / 2.0)`.
     ///
-    /// Verified for both even (`426x426`: `x in [-2.0, +2.0) -> tx=213`) and odd (`425x425`) grids.
+    /// Verified for both even (`426x426`: `x in [-2.0, +2.0) -> tx=213`) and odd (`425x425`) grids,
+    /// using [`Self::point_to_tile_xy_f64`] so boundary rounding matches checked queries (`F-017`).
     #[inline]
     pub fn point_to_tile_xy(&self, x: f32, z: f32) -> (i32, i32) {
-        let tx = (x / TILE_SCALE + 0.5 + (self.width as f32) * 0.5).floor() as i32;
-        let ty = (z / TILE_SCALE + 0.5 + (self.height as f32) * 0.5).floor() as i32;
-        (tx, ty)
+        match self.point_to_tile_xy_f64(x, z) {
+            Some((tx, ty)) => (tx as i32, ty as i32),
+            None => (i32::MIN, i32::MIN),
+        }
     }
 
     /// World-space center of tile `(tx, ty)` (`GetTileCenterPoint(tx, ty)`).

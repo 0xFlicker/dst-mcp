@@ -2262,14 +2262,360 @@ fn parse_strict_finite_lua_f32(val: &str, field: &str) -> Result<f32, RlError> {
     Ok(parsed)
 }
 
+/// Strips Lua line (`-- ...`) and long-bracket (`--[[ ... ]]`, `--[=[ ... ]=]`) comments outside
+/// string literals while rejecting unterminated block comments (`F-006`).
+fn strip_lua_comments(src: &str) -> Result<String, RlError> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut quote = b'"';
+    let mut esc = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = true;
+            quote = b;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let after_dashes = i + 2;
+            // Check for long-bracket block comment `--[=[ ... ]=]`.
+            if bytes.get(after_dashes) == Some(&b'[') {
+                let mut eq_count = 0usize;
+                let mut k = after_dashes + 1;
+                while bytes.get(k) == Some(&b'=') {
+                    eq_count += 1;
+                    k += 1;
+                }
+                if bytes.get(k) == Some(&b'[') {
+                    let close_pat = format!("]{}]", "=".repeat(eq_count));
+                    let body_start = k + 1;
+                    let Some(rel_end) = src[body_start..].find(&close_pat) else {
+                        return Err(RlError::InvalidArg(
+                            "player session Lua payload contains an unterminated block comment"
+                                .to_owned(),
+                        ));
+                    };
+                    out.push(' ');
+                    i = body_start + rel_end + close_pat.len();
+                    continue;
+                }
+            }
+            // Single-line comment: consume until newline (preserving `\n`).
+            i = after_dashes;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+/// Strictly parses a single quoted Lua string literal (`"..."` or `'...'`), handling standard
+/// escapes and rejecting unclosed quotes, unescaped newlines, or ANY trailing tokens such as
+/// concatenation (`"wilson" .. "extra"`) (`F-006`).
+fn parse_strict_lua_string(val: &str, field: &str) -> Result<String, RlError> {
+    let t = val.trim();
+    let bytes = t.as_bytes();
+    let Some(&quote) = bytes.first() else {
+        return Err(RlError::InvalidArg(format!(
+            "{field} must be a quoted string literal, got empty value"
+        )));
+    };
+    if quote != b'"' && quote != b'\'' {
+        return Err(RlError::InvalidArg(format!(
+            "{field} must be a quoted string literal, got {val:?}"
+        )));
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return Err(RlError::InvalidArg(format!(
+                "{field} string literal contains an unescaped newline"
+            )));
+        }
+        if b == b'\\' {
+            i += 1;
+            let Some(&next_b) = bytes.get(i) else {
+                return Err(RlError::InvalidArg(format!(
+                    "{field} string literal has a dangling escape"
+                )));
+            };
+            match next_b {
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'\\' => out.push('\\'),
+                b'"' => out.push('"'),
+                b'\'' => out.push('\''),
+                b'a' => out.push('\x07'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'v' => out.push('\x0b'),
+                b'0' => out.push('\0'),
+                _ => {
+                    return Err(RlError::InvalidArg(format!(
+                        "{field} string literal contains unsupported escape '\\{}'",
+                        next_b as char
+                    )));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            let trailing = t[i + 1..].trim();
+            if !trailing.is_empty() {
+                return Err(RlError::InvalidArg(format!(
+                    "{field} has unexpected trailing tokens after string literal: {trailing:?}"
+                )));
+            }
+            return Ok(out);
+        }
+        let ch = t[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Err(RlError::InvalidArg(format!(
+        "{field} contains an unterminated string literal"
+    )))
+}
+
+/// Extracts the inner body of a single balanced `{ ... }` table literal, rejecting trailing tokens
+/// (e.g. `{} + {}` or `{} .. "x"`) (`F-006`).
+fn strip_balanced_table_exact<'a>(val: &'a str, ctx: &str) -> Result<&'a str, RlError> {
+    let t = val.trim();
+    if !t.starts_with('{') {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx} must be a table literal"
+        )));
+    }
+    let (inner, close_idx) = lua_table::extract_balanced_braces(t, 0).ok_or_else(|| {
+        RlError::InvalidArg(format!("{ctx} has unbalanced table braces"))
+    })?;
+    let trailing = t[close_idx + 1..].trim();
+    if !trailing.is_empty() {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx} has unexpected trailing tokens after table literal: {trailing:?}"
+        )));
+    }
+    Ok(inner)
+}
+
+fn is_valid_lua_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Strictly splits a Lua key-value table body into `(key, value)` pairs without silently dropping
+/// malformed entries, positional entries without `=`, or empty separators (`F-006`).
+fn parse_strict_kv_table<'a>(
+    table_inner: &'a str,
+    ctx: &str,
+) -> Result<Vec<(String, &'a str)>, RlError> {
+    let trimmed = table_inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut entries: Vec<&'a str> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_str = false;
+    let mut quote = b'"';
+    let mut esc = false;
+    let mut start = 0usize;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_str = true;
+                quote = b;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected closing brace"
+                    )));
+                }
+                brace_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected closing bracket"
+                    )));
+                }
+                bracket_depth -= 1;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected closing parenthesis"
+                    )));
+                }
+                paren_depth -= 1;
+            }
+            b',' | b';' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                let seg = trimmed[start..i].trim();
+                if seg.is_empty() {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: malformed empty table entry near separator"
+                    )));
+                }
+                entries.push(seg);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_str || brace_depth != 0 || bracket_depth != 0 || paren_depth != 0 {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: unbalanced delimiters or unterminated string literal"
+        )));
+    }
+    let last = trimmed[start..].trim();
+    if !last.is_empty() {
+        entries.push(last);
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        // Find the first top-level `=` (not `==`).
+        let eb = entry.as_bytes();
+        let mut bd = 0usize;
+        let mut brd = 0usize;
+        let mut pd = 0usize;
+        let mut instr = false;
+        let mut q = b'"';
+        let mut es = false;
+        let mut eq_pos: Option<usize> = None;
+
+        for (i, &b) in eb.iter().enumerate() {
+            if instr {
+                if es {
+                    es = false;
+                } else if b == b'\\' {
+                    es = true;
+                } else if b == q {
+                    instr = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' | b'\'' => {
+                    instr = true;
+                    q = b;
+                }
+                b'{' => bd += 1,
+                b'}' => bd = bd.saturating_sub(1),
+                b'[' => brd += 1,
+                b']' => brd = brd.saturating_sub(1),
+                b'(' => pd += 1,
+                b')' => pd = pd.saturating_sub(1),
+                b'=' if bd == 0 && brd == 0 && pd == 0 => {
+                    if eb.get(i + 1) == Some(&b'=') {
+                        return Err(RlError::InvalidArg(format!(
+                            "{ctx}: malformed entry {entry:?} (expected key=value)"
+                        )));
+                    }
+                    eq_pos = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(eq_idx) = eq_pos else {
+            return Err(RlError::InvalidArg(format!(
+                "{ctx}: malformed entry {entry:?} (expected key=value)"
+            )));
+        };
+        let raw_k = entry[..eq_idx].trim();
+        let raw_v = entry[eq_idx + 1..].trim();
+        if raw_v.is_empty() {
+            return Err(RlError::InvalidArg(format!(
+                "{ctx}: missing value for key {raw_k:?}"
+            )));
+        }
+        let key = if raw_k.starts_with('[') && raw_k.ends_with(']') && raw_k.len() >= 2 {
+            let inner_k = raw_k[1..raw_k.len() - 1].trim();
+            if inner_k.starts_with('"') || inner_k.starts_with('\'') {
+                parse_strict_lua_string(inner_k, ctx)?
+            } else if inner_k.parse::<i64>().is_ok() {
+                inner_k.to_owned()
+            } else {
+                return Err(RlError::InvalidArg(format!(
+                    "{ctx}: unsupported bracketed key {raw_k:?}"
+                )));
+            }
+        } else if is_valid_lua_ident(raw_k) {
+            raw_k.to_owned()
+        } else {
+            return Err(RlError::InvalidArg(format!(
+                "{ctx}: invalid table key {raw_k:?}"
+            )));
+        };
+        out.push((key, raw_v));
+    }
+    Ok(out)
+}
+
 /// Strictly validates a `SerializeUserSession` Lua player record WITHOUT executing Lua (`F-006`).
 ///
-/// Requires a single top-level `return { ... }` key-value table with no unexpected trailing
-/// tokens, a required non-empty string `prefab`, optional finite `(x, z)` (and optional `y`)
-/// coordinates (rejecting partial or malformed coordinate fields), optional boolean `is_ghost`,
-/// and optional finite `data.health.health`.
+/// Strips Lua comments cleanly outside string literals, requires a single top-level
+/// `return { ... }` key-value table with no unexpected trailing tokens, strictly parses nested
+/// `data` and `data.health` tables without dropping malformed entries, requires a non-empty
+/// complete string literal `prefab`, paired finite `(x, z)` (and optional `y`), optional boolean
+/// `is_ghost`, and optional finite `data.health.health`.
 fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlError> {
-    let trimmed = lua_src.trim();
+    if lua_src.trim().is_empty() {
+        return Err(RlError::InvalidArg(
+            "player session file contains an empty Lua payload".to_owned(),
+        ));
+    }
+    let cleaned = strip_lua_comments(lua_src)?;
+    let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return Err(RlError::InvalidArg(
             "player session file contains an empty Lua payload".to_owned(),
@@ -2308,16 +2654,10 @@ fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlEr
         ));
     }
 
-    let items = lua_table::iter_top_level_array_items(inner);
-    if items.is_empty() {
+    let fields = parse_strict_kv_table(inner, "player session Lua table")?;
+    if fields.is_empty() {
         return Err(RlError::InvalidArg(
             "player session Lua table is empty".to_owned(),
-        ));
-    }
-    let fields = lua_table::iter_top_level_fields(inner);
-    if fields.len() != items.len() {
-        return Err(RlError::InvalidArg(
-            "player session Lua table must contain only key=value fields".to_owned(),
         ));
     }
 
@@ -2329,15 +2669,15 @@ fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlEr
     let mut is_ghost = false;
 
     for (k, v) in fields {
-        match k {
+        match k.as_str() {
             "prefab" => {
-                let s = lua_table::parse_lua_string(v)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        RlError::InvalidArg(format!(
-                            "player session field 'prefab' must be a non-empty string literal, got {v:?}"
-                        ))
-                    })?;
+                let s = parse_strict_lua_string(v, "player session field 'prefab'")?;
+                if s.is_empty() {
+                    return Err(RlError::InvalidArg(
+                        "player session field 'prefab' must be a non-empty string literal"
+                            .to_owned(),
+                    ));
+                }
                 prefab = Some(s);
             }
             "x" => x_val = Some(parse_strict_finite_lua_f32(v, "x")?),
@@ -2351,20 +2691,21 @@ fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlEr
                 })?;
             }
             "data" if v.trim() != "nil" => {
-                let data_inner = lua_table::strip_braces(v).ok_or_else(|| {
-                    RlError::InvalidArg(
-                        "player session field 'data' must be a table or nil".to_owned(),
-                    )
-                })?;
-                for (dk, dv) in lua_table::iter_top_level_fields(data_inner) {
+                let data_inner =
+                    strip_balanced_table_exact(v, "player session field 'data'")?;
+                let data_fields =
+                    parse_strict_kv_table(data_inner, "player session field 'data'")?;
+                for (dk, dv) in data_fields {
                     if dk == "health" && dv.trim() != "nil" {
-                        let hp_inner = lua_table::strip_braces(dv).ok_or_else(|| {
-                            RlError::InvalidArg(
-                                "player session field 'data.health' must be a table or nil"
-                                    .to_owned(),
-                            )
-                        })?;
-                        for (hk, hv) in lua_table::iter_top_level_fields(hp_inner) {
+                        let hp_inner = strip_balanced_table_exact(
+                            dv,
+                            "player session field 'data.health'",
+                        )?;
+                        let hp_fields = parse_strict_kv_table(
+                            hp_inner,
+                            "player session field 'data.health'",
+                        )?;
+                        for (hk, hv) in hp_fields {
                             if hk == "health" && hv.trim() != "nil" {
                                 health =
                                     Some(parse_strict_finite_lua_f32(hv, "data.health.health")?);
@@ -2404,7 +2745,8 @@ fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlEr
 }
 
 /// Validates that a world spawn position has finite `(x, y, z)` and lies within the map's
-/// `[0..width) × [0..height)` tile bounds (`F-002`).
+/// `[0..width) × [0..height)` tile bounds via the shared [`dst_world::WorldMap::point_to_tile_xy_checked`]
+/// transform (`F-002`, `F-017`).
 fn validate_spawn_pos_in_map(
     pos: Vec3,
     map: &dst_world::WorldMap,
@@ -2416,19 +2758,7 @@ fn validate_spawn_pos_in_map(
             pos.x, pos.y, pos.z
         )));
     }
-    let tx_f = (f64::from(pos.x) / f64::from(dst_core::TILE_SCALE)
-        + 0.5
-        + f64::from(map.width) * 0.5)
-        .floor();
-    let ty_f = (f64::from(pos.z) / f64::from(dst_core::TILE_SCALE)
-        + 0.5
-        + f64::from(map.height) * 0.5)
-        .floor();
-    if tx_f < 0.0
-        || ty_f < 0.0
-        || tx_f >= f64::from(map.width)
-        || ty_f >= f64::from(map.height)
-    {
+    if map.point_to_tile_xy_checked(pos.x, pos.z).is_none() {
         return Err(RlError::InvalidArg(format!(
             "{origin} spawn position ({:.3}, {:.3}, {:.3}) lies outside {}x{} world map bounds",
             pos.x, pos.y, pos.z, map.width, map.height
@@ -2664,14 +2994,15 @@ fn sync_enabled_light_emitters(sim: &Simulation) {
 /// `--steps 0` capturing the initial tick-0 snapshot frame), and atomically publishes any
 /// `DSTRPL01` v2 `.dstreplay` without clobbering existing files or inputs.
 pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary, RlError> {
-    run_dst_save_session_inner(cfg, None)
+    run_dst_save_session_inner(cfg, None, None)
 }
 
-type PostBootHook<'a> = &'a dyn Fn(&mut Simulation) -> Result<(), RlError>;
+type StagingHook<'a> = &'a dyn Fn(&mut Simulation, Option<&Path>) -> Result<(), RlError>;
 
 fn run_dst_save_session_inner(
     cfg: &DstSaveRunConfig,
-    post_boot_hook: Option<PostBootHook<'_>>,
+    post_boot_hook: Option<StagingHook<'_>>,
+    post_observe_hook: Option<StagingHook<'_>>,
 ) -> Result<DstSaveRunSummary, RlError> {
     if !matches!(cfg.shard, ShardKind::Surface | ShardKind::Caves) {
         return Err(RlError::InvalidArg(format!(
@@ -2882,7 +3213,7 @@ fn run_dst_save_session_inner(
 
     let mut sim = Simulation::from_loaded_world(sim_cfg, loaded, scripts, anim_catalog)?;
     if let Some(hook) = post_boot_hook {
-        hook(&mut sim)?;
+        hook(&mut sim, staging_guard.as_ref().map(|g| g.staged_path()))?;
     }
 
     let initial_static_world = if cfg.steps == 0 && staging_guard.is_some() {
@@ -2978,9 +3309,7 @@ fn run_dst_save_session_inner(
                 map_explorer.reveal_area(map, pos, PLAYER_REVEAL_RADIUS);
             }
         }
-        if let (Some(guard), Some(dest), Some(static_world)) =
-            (staging_guard, cfg.replay_path.as_deref(), initial_static_world)
-        {
+        if let (Some(guard), Some(static_world)) = (staging_guard.as_ref(), initial_static_world) {
             let frame0 = sim.capture_replay_frame()?;
             let meta = ReplayMetadata {
                 label: replay_label,
@@ -2993,24 +3322,25 @@ fn run_dst_save_session_inner(
             let mut writer = ReplayWriter::create(guard.staged_path(), meta, static_world)?;
             writer.push_frame(&frame0)?;
             writer.finish()?;
-            guard.publish_no_clobber(dest)?;
         }
     } else {
         for _ in 0..cfg.steps {
             sim.step_tick()?;
         }
         sim.finish_replay()?;
-        if let (Some(guard), Some(dest)) = (staging_guard, cfg.replay_path.as_deref()) {
-            guard.publish_no_clobber(dest)?;
-        }
     }
 
+    // F-018: Keep `staging_guard` alive through ALL fallible final observations & summary prep
+    // and publish ONCE at the very end only after every fallible operation has succeeded.
     let (player_end_pos, player_end_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
     let (lantern_equipped, lantern_light_guid) = observe_wilson_lantern_state(&sim, pg)?;
     let seeable_tiles_end = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
     let ws = sim.world_summary().clone();
+    if let Some(hook) = post_observe_hook {
+        hook(&mut sim, staging_guard.as_ref().map(|g| g.staged_path()))?;
+    }
 
-    Ok(DstSaveRunSummary {
+    let summary = DstSaveRunSummary {
         shard: ws.shard,
         width: ws.width,
         height: ws.height,
@@ -3045,7 +3375,13 @@ fn run_dst_save_session_inner(
         lantern_light_guid,
         ticks_run: cfg.steps,
         replay_path: cfg.replay_path.clone(),
-    })
+    };
+
+    if let (Some(guard), Some(dest)) = (staging_guard, cfg.replay_path.as_deref()) {
+        guard.publish_no_clobber(dest)?;
+    }
+
+    Ok(summary)
 }
 
 #[cfg(test)]
@@ -3082,7 +3418,20 @@ mod load_save_unit_tests {
         }
     }
 
-    fn find_local_scripts_zip() -> Option<PathBuf> {
+    /// F-019: Matches `rl_tests.rs` strict live-test policy (`DST_REQUIRE_LIVE_TESTS=1` forbids skip).
+    fn require_live_tests() -> bool {
+        std::env::var("DST_REQUIRE_LIVE_TESTS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    fn find_scripts_zip() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("DST_SCRIPTS_ZIP") {
+            let pb = PathBuf::from(p);
+            if pb.is_file() {
+                return Some(pb);
+            }
+        }
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()?
             .parent()?
@@ -3092,11 +3441,52 @@ mod load_save_unit_tests {
             root.join("../dst-mcp/.local/scripts.zip"),
         ]
         .into_iter()
-        .find(|p| p.exists())
+        .find(|p| p.is_file())
     }
 
-    /// Regression for `F-005`: an error occurring AFTER `Simulation::from_loaded_world` opens and
-    /// flushes the streaming replay header MUST NOT create `dest` or leave behind any staging dir.
+    fn write_minimal_synth_save(dir: &Path, name: &str, sid: &str) -> PathBuf {
+        let tiles = vec![world_tiles::GRASS; 16 * 16];
+        let tiles_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&tiles);
+        let td_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&vec![0u16; 16 * 16]);
+        let lua = format!(
+            r#"local tablefunctions = {{}}
+tablefunctions["meta_fn"] = function() return {{ session_identifier="{sid}" }} end
+tablefunctions["map_fn"] = function() return {{
+    prefab="forest", width=16, height=16, has_ocean=true, hideminimap=false,
+    tiles="{tiles_b64}", tiledata="{td_b64}", roads={{}},
+    topology={{ ids={{}}, nodes={{}}, edges={{}}, overrides={{}} }},
+}} end
+tablefunctions["ents_multiplayer_portal_fn"] = function() return {{ {{ x=0.0, y=0.0, z=0.0, id=1 }} }} end
+return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
+"#
+        );
+        let save_path = dir.join(name);
+        std::fs::write(
+            &save_path,
+            dst_world::save_codec::encode_envelope(lua.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        save_path
+    }
+
+    fn assert_no_leftover_staging_dirs(dir: &Path, context: &str) {
+        let leftover: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".dst_replay_stage_")
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "{context}: staging directory must be cleaned up on failure, found: {leftover:?}"
+        );
+    }
+
+    /// Regression for `F-005` + `F-019`: an error occurring AFTER `Simulation::from_loaded_world`
+    /// opens and flushes the streaming replay header MUST NOT create `dest` or leave staging dirs.
     #[test]
     fn f005_streaming_failure_after_recorder_open_publishes_nothing_and_cleans_staging() {
         let tmp = UnitTempDir::create("dst_rl_f005_stage");
@@ -3120,38 +3510,20 @@ mod load_save_unit_tests {
         }
 
         // 2. Full streaming `Simulation::from_loaded_world` failure right after ReplayWriter::create!
-        let Some(zip_path) = find_local_scripts_zip() else {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-005 streaming failure test: scripts.zip not found");
+            }
             return;
         };
-        let tiles = vec![world_tiles::GRASS; 16 * 16];
-        let tiles_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&tiles);
-        let td_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&vec![0u16; 16 * 16]);
-        let lua = format!(
-            r#"local tablefunctions = {{}}
-tablefunctions["meta_fn"] = function() return {{ session_identifier="F005TESTSID00001" }} end
-tablefunctions["map_fn"] = function() return {{
-    prefab="forest", width=16, height=16, has_ocean=true, hideminimap=false,
-    tiles="{tiles_b64}", tiledata="{td_b64}", roads={{}},
-    topology={{ ids={{}}, nodes={{}}, edges={{}}, overrides={{}} }},
-}} end
-tablefunctions["ents_multiplayer_portal_fn"] = function() return {{ {{ x=0.0, y=0.0, z=0.0, id=1 }} }} end
-return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
-"#
-        );
-        let save_path = tmp.0.join("f005_save");
-        std::fs::write(
-            &save_path,
-            dst_world::save_codec::encode_envelope(lua.as_bytes()).unwrap(),
-        )
-        .unwrap();
-
+        let save_path = write_minimal_synth_save(&tmp.0, "f005_save", "F005TESTSID00001");
         let cfg = DstSaveRunConfig {
             save_path,
             player_path: None,
             shard: ShardKind::Surface,
             scripts_zip: zip_path,
             data_dir: None,
-            require_real_anims: false,
+            require_real_anims: require_live_tests(),
             population: SavePopulationMode::Roi,
             roi_radius: 32.0,
             steps: 5,
@@ -3160,10 +3532,20 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             replay_path: Some(dest.clone()),
         };
 
-        let hook = |_sim: &mut Simulation| -> Result<(), RlError> {
-            Err(RlError::Sim("injected post-recorder streaming init failure".to_owned()))
+        let hook = |_sim: &mut Simulation, staged: Option<&Path>| -> Result<(), RlError> {
+            let sp = staged.expect("F-019: staged replay path must be present");
+            let meta = std::fs::metadata(sp)
+                .expect("F-019: streaming ReplayWriter must create staged file before hook");
+            assert!(
+                meta.is_file() && meta.len() >= 64,
+                "F-019: staged streaming replay must contain flushed header (>=64B), got {}B",
+                meta.len()
+            );
+            Err(RlError::Sim(
+                "injected post-recorder streaming init failure".to_owned(),
+            ))
         };
-        let err = run_dst_save_session_inner(&cfg, Some(&hook)).unwrap_err();
+        let err = run_dst_save_session_inner(&cfg, Some(&hook), None).unwrap_err();
         assert!(
             matches!(err, RlError::Sim(ref m) if m.contains("injected post-recorder")),
             "expected injected failure, got {err:?}"
@@ -3172,18 +3554,65 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             !dest.exists(),
             "F-005: destination replay must NOT exist after post-recorder streaming failure"
         );
-        let leftover_stages: Vec<_> = std::fs::read_dir(&tmp.0)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with(".dst_replay_stage_")
-            })
-            .collect();
-        assert!(
-            leftover_stages.is_empty(),
-            "F-005: staging directory must be cleaned up on streaming failure, found: {leftover_stages:?}"
-        );
+        assert_no_leftover_staging_dirs(&tmp.0, "F-005");
+    }
+
+    /// Regression for `F-018` + `F-019`: a failure during final player/lantern observation AFTER
+    /// replay finalization MUST leave `dest` absent and clean up the staging dir for BOTH
+    /// streaming (`steps > 0`) and tick-0 (`steps == 0`) branches so retries stay no-clobber!
+    #[test]
+    fn f018_final_observation_failure_after_replay_finalize_publishes_nothing_and_cleans_staging() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-018 final observation test: scripts.zip not found");
+            }
+            return;
+        };
+        let tmp = UnitTempDir::create("dst_rl_f018_final_obs");
+        let save_path = write_minimal_synth_save(&tmp.0, "f018_save", "F018TESTSID00001");
+
+        for steps in [0u32, 3u32] {
+            let dest = tmp.0.join(format!("f018_steps_{steps}.dstreplay"));
+            let dest_for_hook = dest.clone();
+            let cfg = DstSaveRunConfig {
+                save_path: save_path.clone(),
+                player_path: None,
+                shard: ShardKind::Surface,
+                scripts_zip: zip_path.clone(),
+                data_dir: None,
+                require_real_anims: require_live_tests(),
+                population: SavePopulationMode::Roi,
+                roi_radius: 32.0,
+                steps,
+                seed: 42,
+                equip_lantern: false,
+                replay_path: Some(dest.clone()),
+            };
+
+            let obs_hook = |_sim: &mut Simulation, staged: Option<&Path>| -> Result<(), RlError> {
+                let sp = staged.expect("F-018: staged path must remain alive until after final observations");
+                let rdr = dst_replay::ReplayReader::open(sp)
+                    .expect("F-018: staged replay must already be finalized before final observation hook");
+                assert!(rdr.total_ticks() >= 1);
+                assert!(
+                    !dest_for_hook.exists(),
+                    "F-018 (steps={steps}): dest must NOT be published before final observations finish"
+                );
+                Err(RlError::Lua(format!(
+                    "injected final observation failure at steps={steps}"
+                )))
+            };
+
+            let err = run_dst_save_session_inner(&cfg, None, Some(&obs_hook)).unwrap_err();
+            assert!(
+                matches!(err, RlError::Lua(ref m) if m.contains("injected final observation failure")),
+                "F-018 (steps={steps}): expected injected final observation error, got {err:?}"
+            );
+            assert!(
+                !dest.exists(),
+                "F-018 (steps={steps}): destination replay must NOT exist after final observation failure"
+            );
+            assert_no_leftover_staging_dirs(&tmp.0, &format!("F-018 steps={steps}"));
+        }
     }
 }
