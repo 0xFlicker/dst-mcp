@@ -11,8 +11,9 @@
 `dst_native_v1` retires all scenario-specific hardcoded action vocabularies (`combat_v2` 44 verbs, `ag_v2` 18 verbs) and hardcoded item/food/mob whitelists (`COMBAT_QUICK_HEALS`, `COMBAT_MEAT_HEALS`, `COMBAT_GLOW_FOODS`, `SPECIES_NAME_TO_ID`, fixed per-item inventory counters). Every observation, hash identifier, legal action mask, and outgoing RPC maps directly onto native Don't Starve Together Build `768999` client semantics:
 
 1. **Zero-Cheat Client Parity (`ZeroCheatView`)**:
-   - Entities are strictly limited to client-replicated, visible, non-limbo, non-`CLASSIFIED` world entities within light/darkness visibility (`LightWorld` / client visibility, or full `DEFAULT_ENTITY_OBS_RANGE` when `has_nightvision` is active, e.g. `molehat`).
-   - **Never exposed to the actor:** hidden mob HP, hidden mob max HP, mob attack cooldowns, server brain state, chase timers, PRNG state, unrevealed map tiles, hidden container contents, or unreplicated ground-entity `fuel_pct` (`percentused` is only replicated on carried `inventoryitem_classified`, never on ground structures/items; ground `light_radius` and `<FUELTYPE>_fueled` tags are the honest client signals).
+   - Entities are strictly limited to client-replicated, visible, non-limbo, non-`CLASSIFIED`, non-`NOCLICK`, non-`FX`, non-`DECOR` world entities within **`34.0u`** XZ Euclidean range (`DEFAULT_ENTITY_OBS_RANGE = 34.0`) that satisfy Build `768999`'s exact client visibility predicate (`CanEntitySeePoint` in `simutil.lua:541-550`: visible iff `has_nightvision || is_ghost || is_day || light_at_point > 0.05` — **zero** unconditional dark proximity exception!).
+   - **Replicated quantization parity:** Player vitals match Build `768999` `player_classified` integer buckets (`ceil` clamped `0..=65535` for hp/maxhp/hunger/maxhunger/sanity/maxsanity/moisture/maxmoisture; rounded integer degrees for temperature), and carried-item condition `pct` matches `inventoryitem_classified` buckets (`percentused` quantized to 100 buckets `[0..=100]/100`; `perish` quantized to 62 buckets `[0..=62]/62`) **before** feature encoding and before `ADDFUEL` `pct < 1.0` mask evaluation.
+   - **Never exposed to the actor:** hidden mob HP, hidden mob max HP, mob attack cooldowns, server brain state, chase timers, PRNG state, unrevealed map tiles, hidden container contents, unquantized sub-bucket vitals/condition, or unreplicated ground-entity `fuel_pct` (`percentused` is only replicated on carried `inventoryitem_classified`, never on ground structures/items; ground `light_radius` and replicated `<FUELTYPE>_fueled` tags are the honest client signals).
    - `is_aggroed` (`replica.combat:GetTarget() == ThePlayer`) IS strictly client-legal on Build `768999` (backed by the replicated `net_entity "combat._target"` netvar in `combat_replica.lua`).
    - Map exploration and POI queries remain strictly fog-gated (`MapExplorer` / `CanSeePointOnMiniMap` + witnessed-POI memory).
 2. **Engine-Native Item & Entity Properties (Zero Hardcoded Whitelists)**:
@@ -73,13 +74,15 @@ Formula for `move_dir` in `1..=8`: `angle = (move_dir - 1) * (pi / 4)`, `dx = co
 | `3` | `InvEquip` | **Instant (move active)** | `arg1 = inv_slot` (`0..32`) | `UseItemFromInvTile { action, item_guid }` | `EQUIP`, `UNEQUIP` |
 | `4` | `InvUse` | Buffered (move inactive) | `arg1 = inv_slot` (`0..32`) | `UseItemFromInvTile { action, item_guid }` | `EAT`, `HEAL`, `PLAY`, `READ`, `CASTSPELL`, `TURNON`, `TURNOFF` |
 | `5` | `InvDrop` | **Instant (move active)** | `arg1 = inv_slot` (`0..32`) | `DropItemFromInvTile { item_guid, single: true }` | Drops 1 item from held or equipped slot |
-| `6` | `InvApplyInv` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_inv_slot` (`0..32`) | `ControllerUseItemOnItemFromInvTile { action, dst_guid, src_guid }` | `ADDFUEL`, `ADDWETFUEL`, `REPAIR`, `FEED`, `COMBINESTACK` (`src != dst`) |
+| `6` | `InvApplyInv` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_inv_slot` (`0..32`) | `ControllerUseItemOnItemFromInvTile { action, dst_guid, src_guid }` | `ADDFUEL`, `ADDWETFUEL`, `REPAIR`, `FEED` (`src != dst`; held-to-held `COMBINESTACK` is omitted because DST's client action requires an unheld target) |
 | `7` | `InvApplyWorld` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_ent_slot` (`0..32`) | `ControllerUseItemOnSceneFromInvTile { action, src_guid, target_guid }` | `ADDFUEL`, `ADDWETFUEL`, `COOK`, `GIVE`, `DEPLOY`, `STORE` |
-| `8` | `Craft` | Buffered (move inactive) | `arg1 = rec_slot` (`0..24`) | `MakeRecipeFromMenu { recipe: rec.name }` | Any buildable recipe in `rec_obs[0..24]` |
+| `8` | `Craft` | Buffered (move inactive) | `arg1 = rec_slot` (`0..24`) | `MakeRecipeFromMenu { recipe: rec.name }` | Any menu-craftable (`rec.placer == nil`) known or prototypeable buildable recipe in `rec_obs[0..24]` |
 
 > **Argument ordering note for `ControllerUseItemOn*` (native DST `networkclientrpc.lua` parity):**
 > - `ControllerUseItemOnItemFromInvTile(action_code, dst_item, src_active_item)` passes the **destination** item (`arg2`) first and the **source/consumable** item (`arg1`) second (e.g. `ADDFUEL(lantern, lightbulb)`).
 > - `ControllerUseItemOnSceneFromInvTile(action_code, src_item, target_world_ent)` passes the **source** inventory item (`arg1`) first and the **world target** entity (`arg2`) second (e.g. `ADDFUEL(lightbulb, ground_lantern)` or `COOK(carrot, firepit)`).
+
+> **Strict unused-byte rule:** Unused argument bytes MUST be `0`: `verb == 0 (NONE)` MUST have `arg1 == 0 && arg2 == 0`; 1-argument verbs (`1, 2, 3, 4, 5, 8`) MUST have `arg2 == 0`. Nonzero unused bytes are rejected atomically (`RlError::InvalidArg` / `-1` in `dst_pool_step`).
 
 ### 2.3 Move-vs-Verb Interaction Rule
 
@@ -122,7 +125,7 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 
 | Enum | Encoding | Exact Values |
 |---|---|---|
-| `FuelTypeKind` | Scalar `f32` (`fuel_type_norm`, `accepts_fuel_type_norm`) | `0.00 = None`, `0.25 = Burnable`, `0.50 = Cave`, `0.75 = Nightmare`, `1.00 = Other` |
+| `FuelTypeKind` | Scalar `f32` (`fuel_type_norm`, `accepts_fuel_type_norm`) — **feature encoding only** *(legality uses exact replicated `<FUELTYPE>_fueled` tags & wet-fuel rules)* | `0.00 = None`, `0.25 = Burnable`, `0.50 = Cave`, `0.75 = Nightmare`, `1.00 = Other` |
 | `EquipSlotKind` | Scalar `f32` (`equip_slot_norm`) | `0.00 = None`, `0.25 = Hands`, `0.50 = Head`, `0.75 = Body`, `1.00 = Other` |
 | `PrimaryActionKind` | Scalar `f32` (`primary_action_kind_norm`) | `0.0 = None`, `0.2 = Attack`, `0.4 = Pickup`, `0.6 = PickOrHarvest`, `0.8 = Work`, `1.0 = Other` |
 | `FoodTypeKind` | 4-bit one-hot (`inv_obs[9..13]`) | `None` = `[0,0,0,0]`, `Veggie` = `[1,0,0,0]`, `Meat` = `[0,1,0,0]`, `Goodies` = `[0,0,1,0]`, `Other` = `[0,0,0,1]` |
@@ -143,9 +146,9 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 | `25..30` | 5 | Lighting, Charlie & nightvision | `in_light` (`25`), `light_val.clamp(0, 2) / 2` (`26`), `vis_radius / 20` (`27`), `min(darkness_ticks, 30) / 30` (`28`), `has_nightvision` (`29`, from `HasTag("nightvision")` on player or equipped head item such as `molehat`) |
 | `30..41` | 11 | World clock, season & weather | `is_day` (`30`), `is_dusk` (`31`), `is_night` (`32`), `time_in_phase` (`33`, `0..1`), `min(cycles / 100, 2)` (`34`), `is_caves` (`35`), `season_autumn` (`36`), `season_winter` (`37`), `season_spring` (`38`), `season_summer` (`39`), `is_raining` (`40`) |
 | `41..49` | 8 | `task_mode[8]` conditioning | `mode_fight_clear` (`41`), `mode_defend_only` (`42`, Standoff), `mode_evade_escape` (`43`, Evade), `mode_forage_survive` (`44`), `waypoint_active` (`45`), `((wx - px) / 32).clamp(-2, 2)` (`46`), `((wz - pz) / 32).clamp(-2, 2)` (`47`), `(wdist / 32).clamp(0, 2)` (`48`) *(last 3 are `0` when `waypoint_active == 0`)* |
-| `49..57` | 8 | `clr8[0..8]` (`20.0u`) | 8-ray passable/obstacle clearance along compass rays `E, NE, N, NW, W, SW, S, SE` normalized `dist_clear / 20.0` (`[0, 1]`) |
-| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray sampled at `s = 1..=20` with weights `w_s = 1 / (1 + 0.1 * s)`, strictly `[0, 1]`, computed from client-observable `LightWorld` + ambient light (`1.0` everywhere under daylight or `has_nightvision`) |
-| `65..73` | 8 | `web8[0..8]` (`20.0u`) | 8-ray normalized clearance `dist_clear / 20.0` (`[0, 1]`) until `GroundCreep` or any visible `is_hazard_or_web` entity's `effect_radius` |
+| `49..57` | 8 | `clr8[0..8]` (`20.0u`) | 8-ray passable/obstacle clearance along compass rays `E, NE, N, NW, W, SW, S, SE`: **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `IsPassableAtPoint` and visible obstacle circles with radius `max(phys_radius, 0.5)` (no `+0.5` inflation); returns `dist_clear / 20.0` (`[0, 1]`) |
+| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and `is_lit = (has_nightvision || is_ghost || is_day || light_at_point > 0.05)`, strictly `[0, 1]` |
+| `65..73` | 8 | `web8[0..8]` (`20.0u`) | 8-ray normalized clearance: returns `0.0` immediately if player stands on `GroundCreep` or within a visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0` (`[0, 1]`) |
 
 #### Block B — `inv_obs[32, 32]` at `obs[73..1097]`
 
@@ -166,7 +169,7 @@ Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `73 + slot
 
 #### Block C — `ent_obs[32, 32]` at `obs[1097..2121]`
 
-Contains up to 32 strictly client-visible replicated world entities (excluding the local player, `in_limbo` items, non-networked FX, `CLASSIFIED` helpers, and entities outside light visibility in darkness unless `has_nightvision` is active). Row offset `1097 + slot * 32`.
+Contains up to 32 strictly client-visible replicated world entities within **`34.0u` XZ Euclidean** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, `dx*dx + dz*dz <= 34.0*34.0`), excluding the local player, `!has_network`, `!visible`, tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing `CanEntitySeePoint` (`has_nightvision || is_ghost || is_day || light > 0.05` — **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
 
 **2-Tier Engine-Native Entity Priority Sort (Zero Prefab Whitelists):**
 1. **Tier 0 (tactical/interactive priority):** Any entity satisfying `has_combat || is_hostile || is_aggroed || is_monster || is_epic || light_radius > 0.0 || is_hazard_or_web || is_inventoryitem || accepts_fuel_type != None || is_cooker_or_fire`, sorted by ascending 3D Euclidean distance (`f64`), tie-broken by ascending `GUID` (`u32`).
@@ -181,13 +184,13 @@ Contains up to 32 strictly client-visible replicated world entities (excluding t
 
 #### Block D — `rec_obs[24, 8]` at `obs[2121..2313]`
 
-Contains up to 24 dynamic recipes discovered from `AllRecipes` and `builder`.
-**Deterministic sort order:** `can_build desc` (currently buildable recipes always occupy the leading slots), then `knows_recipe desc`, then recipe `sortkey asc` (or lexicographic `name asc`). Row offset `2121 + slot * 8`.
+Contains up to 24 dynamic menu-craftable recipes (`rec.placer == nil`) discovered from `AllRecipes` and `builder`, filtered to recipes that are known (`builder:KnowsRecipe(rec)`) or currently learnable/prototypeable (`builder:CanLearn(rec.name) && builder:CanPrototypeRecipe(rec.level)`). Category bits (`4..8`) derive from Build `768999` `CRAFTING_FILTERS` (`LIGHT`/`FIRES`, `TOOLS`/`WEAPONS`, `ARMOUR`, `STRUCTURES`/`SURVIVAL`/`RESTORATION`).
+**Deterministic sort order:** `can_build desc` (currently menu-craftable recipes always occupy the leading slots), then `knows_recipe desc`, then recipe `sortkey asc` (or lexicographic `name asc`). Row offset `2121 + slot * 8`.
 
 | Local Idx | Feature | Formula / Domain |
 |---:|---|---|
 | `0` | `present` | `0` or `1` |
-| `1` | `can_build` | `1` if `builder:CanBuild(name)` (ingredients + tech + not busy) |
+| `1` | `can_build` | `1` iff `rec.placer == nil`, `!busy`, `builder:CanBuild(name)` (ingredients), AND (`KnowsRecipe(rec)` or `CanLearn(name) && CanPrototypeRecipe(rec.level)`) |
 | `2` | `knows_recipe` | `1` if `builder:KnowsRecipe(name)` |
 | `3` | `num_ingredients_norm` | `(num_ingredients / 4).clamp(0, 2)` |
 | `4` | `is_light_or_fire` | `1` if recipe belongs to light/fire category |
@@ -215,14 +218,20 @@ Contains up to 24 dynamic recipes discovered from `AllRecipes` and `builder`.
 | `masks[82..114]` | 32 | `[32]` | `inv_equip_mask[inv_slot]` (`verb = 3`, instant `EQUIP`/`UNEQUIP`) |
 | `masks[114..146]` | 32 | `[32]` | `inv_use_mask[inv_slot]` (`verb = 4`, buffered `EAT`/`HEAL`/`PLAY`/`READ`/`CASTSPELL`/`TURNON`/`TURNOFF`) |
 | `masks[146..178]` | 32 | `[32]` | `inv_drop_mask[inv_slot]` (`verb = 5`, instant `DropItemFromInvTile`) |
-| `masks[178..1202]` | 1024 | `[32, 32]` | `inv_apply_inv_mask[src * 32 + dst]` (`verb = 6`; diagonal `src == dst` is strictly `0`) |
-| `masks[1202..2226]` | 1024 | `[32, 32]` | `inv_apply_world_mask[src * 32 + ent]` (`verb = 7`; `ADDFUEL` gated strictly on replicated `<FUELTYPE>_fueled` tag matching `src.fuel_type`, never hidden ground `fuel_pct`!) |
-| `masks[2226..2250]` | 24 | `[24]` | `craft_mask[rec_slot]` (`verb = 8`) |
+| `masks[178..1202]` | 1024 | `[32, 32]` | `inv_apply_inv_mask[src * 32 + dst]` (`verb = 6`; diagonal `src == dst` is strictly `0`; `ADDFUEL`/`ADDWETFUEL` gated on exact replicated fuel tags & quantized `dst.pct < 1.0`; held-to-held `COMBINESTACK` omitted) |
+| `masks[1202..2226]` | 1024 | `[32, 32]` | `inv_apply_world_mask[src * 32 + ent]` (`verb = 7`; `ADDFUEL`/`ADDWETFUEL` gated strictly on exact replicated `<FUELTYPE>_fueled` tag matching `src`'s exact fuel tag, never lossy `FuelTypeKind` or hidden ground `fuel_pct`!) |
+| `masks[2226..2250]` | 24 | `[24]` | `craft_mask[rec_slot]` (`verb = 8`; menu-craftable `rec.placer == nil` recipes only) |
 
-**Strict Mask Invariants:**
-1. Every element is `0u8` or `1u8`.
-2. `inv_equip_mask[i]` and `inv_use_mask[i]` are mutually distinct in action kind (`EQUIP`/`UNEQUIP` vs buffered use); an equippable item that also supports toggling (e.g., `lantern` `TURNON`/`TURNOFF` while held) may legally set `inv_equip_mask[i] = 1` and `inv_use_mask[i] = 1` with their respective `ACTIONS.*` bindings.
-3. For 2-argument verbs (`6 = INV_APPLY_INV`, `7 = INV_APPLY_WORLD`):
+**Strict Mask Invariants (Unified Across Extraction, Encoding & Translation):**
+1. Every element is strictly `0u8` or `1u8` (values `> 1` fail fast in both encoding and translation).
+2. `verb_mask[v]` and its submask bits MUST agree 100%: `verb_mask[v] == 1` iff `any(submask_v == 1)` for `v = 1..8`, and every enabled slot/pair MUST have a non-empty native action string.
+3. **Player-state & protected-item rules:**
+   - **Dead (`!alive && !is_ghost`)**: ONLY `move_mask[0] = 1` (`STOP`) and `verb_mask[0] = 1` (`NONE`); all other move/verb/slot bits are `0`.
+   - **Ghost (`is_ghost`)**: `move_mask[0..9] = 1` (or `move_mask[0] = 1` only if frozen/electrocuted), ONLY `verb_mask[0] = 1` (`NONE`); all item/world/craft verbs `1..8` are `0`.
+   - **Busy / Frozen / Electrocuted**: all verbs `1..8` and their submasks are `0`; frozen or electrocuted also zeroes `move_mask[1..9]`.
+   - **Protected items**: `item:HasTag("cannotdrop")` sets `inv_drop_mask[i] = 0`; an equipped item with `equippable:ShouldPreventUnequipping()` sets both `inv_equip_mask[i] = 0` and `inv_drop_mask[i] = 0`.
+4. `inv_equip_mask[i]` and `inv_use_mask[i]` are mutually distinct in action kind (`EQUIP`/`UNEQUIP` vs buffered use); an equippable item that also supports toggling (e.g., `lantern` `TURNON`/`TURNOFF` while held) may legally set `inv_equip_mask[i] = 1` and `inv_use_mask[i] = 1` with their respective `ACTIONS.*` bindings.
+5. For 2-argument verbs (`6 = INV_APPLY_INV`, `7 = INV_APPLY_WORLD`):
    - Legal `arg1` (`src`) mask is `row_any[src] = any_dst(matrix[src, dst])`.
    - Legal `arg2` (`dst`) mask conditioned on `arg1` is `matrix[arg1, :]` (guaranteed non-empty whenever `row_any[arg1] == 1`).
 
@@ -296,6 +305,7 @@ int32_t dst_pool_reset(
 );
 
 // Steps all `num_envs` workers in parallel using `actions_ptr[0..num_envs]`.
+// Atomically validates all actions (legal masks + zero unused bytes) before mutating any worker.
 // Writes `rewards_out[0..num_envs]` and `dones_out[0..num_envs]` (0 or 1).
 // Returns 0 on success, -1 on null/misaligned/overlapping pointers or illegal action.
 int32_t dst_pool_step(
@@ -437,15 +447,15 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
 
 1. **`self_obs[73]`**:
    - Kinematics: `ThePlayer.Transform:GetWorldPosition()`, `GetRotation()`, `Physics:GetVelocity()` (or finite-difference `(x - prev_x) / dt` when client prediction is OFF).
-   - Vitals: `ThePlayer.replica.health` (`GetPercent()`, `Max()`), `replica.hunger:GetPercent()`, `replica.sanity:GetPercent()`, `replica.moisture:GetMoisturePercent()`, `ThePlayer:GetTemperature()`, `not ThePlayer:HasTag("playerghost") and not ThePlayer:HasTag("corpse")`.
+   - Vitals: `ThePlayer.replica.health` (`GetPercent()`, `Max()`), `replica.hunger:GetPercent()`, `replica.sanity:GetPercent()`, verified Build `768999` moisture accessors `local max_m = (ThePlayer.GetMaxMoisture and ThePlayer:GetMaxMoisture()) or 0; local wet_pct = (max_m > 0 and ThePlayer.GetMoisture) and (ThePlayer:GetMoisture() / max_m) or 0` (`player_common.lua:234,244` — `replica.moisture:GetMoisturePercent()` does NOT exist!), `ThePlayer:GetTemperature()`, `not ThePlayer:HasTag("playerghost") and not ThePlayer:HasTag("corpse")`.
    - State tags: `moving`, `busy` (`ThePlayer:HasTag("busy") or inv_classified:IsBusy()`), `attacking` (`ThePlayer:HasTag("attack")`), `electrocuted` / `frozen` / `on_web` (`TheWorld.GroundCreep:OnCreep(px, 0, pz)`), `on_road` (`RoadManager:IsOnRoad(px, pz)`), `fire_dmg` (`ThePlayer:HasTag("fire")`), `has_active_item` (`inv:GetActiveItem() ~= nil`).
    - Lighting & nightvision: `ThePlayer.LightWatcher:IsInLight()`, `LightWatcher:GetLightValue()`, calculated visibility radius, client `darkness_ticks` counter incremented while `not in_light`, `has_nightvision` (`ThePlayer:HasTag("nightvision") or (head ~= nil and head:HasTag("nightvision"))`).
    - World phase/season/weather: `TheWorld.state` (`isday`, `isdusk`, `isnight`, `timeinphase`, `cycles`, `season`, `israining`, `TheWorld:HasTag("cave")`).
    - `task_mode[8]` (`41..49`): supplied by the active MCP autonomy/encounter mode (`FightClear`, `DefendOnly`, `EvadeEscape`, `ForageSurvive`) and optional target waypoint.
-   - `clr8[0..8]`, `light8[0..8]`, `web8[0..8]` (`49..73`, all **`20.0u`**): sampled along the 8 compass rays at `s = 1..=20`:
-     - `clr8`: passable/obstacle clearance via `TheWorld.Map:IsPassableAtPoint(x, 0, z)` and visible obstacle radii.
-     - `light8`: distance-weighted lit fraction (`w_s = 1 / (1 + 0.1 * s)`) testing client ambient light (`isday`, full moon, `has_nightvision`) and visible `Light:GetCalculatedRadius()` emitters.
-     - `web8`: clearance until `TheWorld.GroundCreep:OnCreep(x, 0, z)` or any visible `is_hazard_or_web` entity's `effect_radius`.
+   - `clr8[0..8]`, `light8[0..8]`, `web8[0..8]` (`49..73`, all **`20.0u`** — matching Rust geometry identically):
+     - `clr8`: **40 samples** along each compass ray at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `TheWorld.Map:IsPassableAtPoint(x, 0, z)` and visible obstacle circles using radius `math.max(phys_radius, 0.5)` (no `+0.5` inflation!).
+     - `light8`: **20 samples** along each compass ray at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`), distance weights `w_s = 1 / (1 + 0.1 * s)`, lit predicate `has_nightvision or is_ghost or is_day or light_at_point > 0.05`.
+     - `web8`: returns `0.0` immediately if player is on `GroundCreep` or inside any visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0`.
 
 2. **`inv_obs[32, 32]` & `ids[0..32]`**:
    - `inv = ThePlayer.replica.inventory`
@@ -459,8 +469,8 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
    - Record `slot_ent[slot] = item` (Lua entity ref / `item.GUID`) for RPC dispatch.
 
 3. **`ent_obs[32, 32]` & `ids[32..96]`**:
-   - Query `TheSim:FindEntities(px, 0, pz, 34, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`).
-   - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, and client light visibility (`has_nightvision`, daylight, or within lit radius of any visible emitter).
+   - Query `TheSim:FindEntities(px, 0, pz, 34, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`) and enforce `dx*dx + dz*dz <= 34.0*34.0` XZ Euclidean (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, matching Rust bridge & pool identically!).
+   - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, and Build `768999` `CanEntitySeePoint` visibility (`has_nightvision or is_ghost or is_day or light_at_ent > 0.05` — **no** 2u dark proximity exception!).
    - Apply the **2-Tier Engine-Native Entity Priority Sort** (Section 3.3 Block C) and take the first 32.
    - **Animation name extraction (Build `768999` client-safe):** `AnimState:GetCurrentAnimationName()` **does NOT exist** on DST's client `AnimState` C++ proxy! Extract the animation name cleanly using:
      1. Primary: parse `ent:GetDebugString()` with pattern `"anim:%s+([%w_%-%.]+)"` (present on networked entities in DST client builds).
@@ -493,12 +503,12 @@ Use `picker = ThePlayer.components.playeractionpicker` directly so client legal 
 |---|---:|---|---|
 | `world_primary_mask[e]` | `1` | `picker:GetLeftClickActions(ent_pos, ent)` (with `force_attack` check when hostile/combat) | First non-`WALKTO`/`LOOKAT` legal action; record `primary_act[e]` and map to `PrimaryActionKind` |
 | `world_secondary_mask[e]` | `2` | `picker:GetRightClickActions(ent_pos, ent)` | First legal action distinct from `primary_act[e]` and not `LOOKAT`/`WALKTO`; record `secondary_act[e]` |
-| `inv_equip_mask[i]` | `3` | `picker:GetInventoryActions(item)` | Legal when `!busy` and action is `EQUIP` or `UNEQUIP` (slots `0..2` allow `UNEQUIP`; slots `3..31` allow `EQUIP`); record `inv_equip_act[i]` |
-| `inv_use_mask[i]` | `4` | `picker:GetInventoryActions(item)` | Legal when `!busy` and action is in `{EAT, HEAL, PLAY, READ, CASTSPELL, TURNON, TURNOFF}`; record `inv_use_act[i]` |
-| `inv_drop_mask[i]` | `5` | Any occupied slot `0..32` when `!busy` and not `cannotdrop` | Sets `inv_drop_mask[i] = 1` |
-| `inv_apply_inv_mask[src, dst]` | `6` | `picker:GetUseItemActions(dst_item, src_item, false)` (and right-click `true`) for `src != dst` | Gate pre-check by `src.fuel_type == dst.accepts_fuel_type` (with `dst.pct < 0.999`), repair, feed, or stack-combine; record `apply_inv_act[src, dst]` |
-| `inv_apply_world_mask[src, e]` | `7` | `picker:GetUseItemActions(ent, src_item, false)` (and right-click `true`) | Gate `ADDFUEL` strictly on replicated `<FUELTYPE>_fueled` tag (`ent.accepts_fuel_type == src.fuel_type`, never hidden ground `fuel_pct`!), plus `cookable` on `cooker`, `trader`, `deployable`, or `container`; record `apply_world_act[src, e]` |
-| `craft_mask[r]` | `8` | `builder:CanBuild(rec.name)` and `not builder:IsBusy()` and `not busy` | Sets `craft_mask[r] = 1` |
+| `inv_equip_mask[i]` | `3` | `picker:GetInventoryActions(item)` | Legal when alive, `!ghost`, `!busy`, `!frozen`, `!electrocuted`, action is `EQUIP`/`UNEQUIP`, and equipped slot does NOT trigger `ShouldPreventUnequipping()`; record `inv_equip_act[i]` |
+| `inv_use_mask[i]` | `4` | `picker:GetInventoryActions(item)` | Legal when alive, `!ghost`, `!busy`, `!frozen`, `!electrocuted`, and action is in `{EAT, HEAL, PLAY, READ, CASTSPELL, TURNON, TURNOFF}`; record `inv_use_act[i]` |
+| `inv_drop_mask[i]` | `5` | Any occupied slot `0..32` when alive, `!ghost`, `!busy`, `!frozen`, `!electrocuted`, not `cannotdrop`, and (if equipped) not `ShouldPreventUnequipping()` | Sets `inv_drop_mask[i] = 1` |
+| `inv_apply_inv_mask[src, dst]` | `6` | `picker:GetUseItemActions(dst_item, src_item, false)` (and right-click `true`) for `src != dst` | Gate `ADDFUEL`/`ADDWETFUEL` on exact replicated fuel-tag compatibility + quantized `dst.pct < 1.0`, plus repair/feed (omit held-to-held `COMBINESTACK`); record `apply_inv_act[src, dst]` |
+| `inv_apply_world_mask[src, e]` | `7` | `picker:GetUseItemActions(ent, src_item, false)` (and right-click `true`) | Gate `ADDFUEL`/`ADDWETFUEL` strictly on exact replicated `<FUELTYPE>_fueled` tag matching `src`'s exact fuel tag (never hidden ground `fuel_pct`!), plus `cookable` on `cooker`, `trader`, `deployable`, or `container`; record `apply_world_act[src, e]` |
+| `craft_mask[r]` | `8` | `rec.placer == nil`, `builder:CanBuild(rec.name)`, `(KnowsRecipe(rec) or (CanLearn(rec.name) and CanPrototypeRecipe(rec.level)))`, `!builder:IsBusy()`, `!busy`, alive, `!ghost` | Sets `craft_mask[r] = 1` |
 
 ### 6.4 Exact `SendRPCToServer` Wire Dispatch (Lag Compensation OFF)
 
@@ -590,7 +600,7 @@ Keep the same loopback security posture as `combat_train/serve.py` (`127.0.0.1` 
 
 ## 7. Ready-to-Train PyTorch Reference Implementation
 
-Drop-in code to start training immediately against `libdst_rl` (zero dependencies beyond `numpy` and `torch`).
+Drop-in code to start training immediately against `libdst_rl` (zero dependencies beyond `numpy` and `torch`; 100% safe under both `python3` and optimized `python3 -O`).
 
 ### 7.1 `ctypes` `libdst_rl` Vectorized Environment Wrapper
 
@@ -602,6 +612,10 @@ from pathlib import Path
 from typing import Optional
 
 import numpy as np
+
+MAX_POOL_ENVS = 4096
+EXPECTED_OBS_SPEC_SIZE = 52
+EXPECTED_ACTION_SIZE = 4
 
 
 class NativeAction(ctypes.Structure):
@@ -631,8 +645,16 @@ class DstPoolObsSpec(ctypes.Structure):
     ]
 
 
+def _require_int_in_range(name: str, value: object, lo: int, hi: int) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}")
+    if value < lo or value > hi:
+        raise ValueError(f"{name}={value} out of valid range [{lo}, {hi}]")
+    return value
+
+
 class DstNativePool:
-    """Zero-copy ctypes wrapper over `libdst_rl` (`dst_native_v1` v1.0 Final)."""
+    """Zero-copy `python -O`-safe ctypes wrapper over `libdst_rl` (`dst_native_v1` v1.0 Final)."""
 
     # PoolScenario enum values
     OVERWORLD_SURVIVAL = 0
@@ -647,24 +669,51 @@ class DstNativePool:
         scenario: int = SPIDER_COMBAT,
         seed: int = 42,
     ) -> None:
+        self._handle = None
+        if ctypes.sizeof(DstPoolObsSpec) != EXPECTED_OBS_SPEC_SIZE:
+            raise RuntimeError(
+                f"DstPoolObsSpec ABI size mismatch: {ctypes.sizeof(DstPoolObsSpec)} != {EXPECTED_OBS_SPEC_SIZE}"
+            )
+        if ctypes.sizeof(NativeAction) != EXPECTED_ACTION_SIZE:
+            raise RuntimeError(
+                f"NativeAction ABI size mismatch: {ctypes.sizeof(NativeAction)} != {EXPECTED_ACTION_SIZE}"
+            )
+
+        num_envs = _require_int_in_range("num_envs", num_envs, 1, MAX_POOL_ENVS)
+        scenario = _require_int_in_range("scenario", scenario, 0, 3)
+        seed = _require_int_in_range("seed", seed, 0, (1 << 64) - 1)
+
         self.lib = ctypes.CDLL(str(lib_path))
         self._bind_signatures()
 
         self.spec = DstPoolObsSpec()
         rc = self.lib.dst_pool_obs_spec(ctypes.byref(self.spec))
         if rc != 0:
-            raise RuntimeError("dst_pool_obs_spec failed")
-        assert (
-            self.spec.schema_version == 1
-            and self.spec.move_actions == 9
-            and self.spec.verb_actions == 9
-            and self.spec.self_dim == 73
-            and self.spec.flat_obs_dim == 2313
-            and self.spec.flat_id_dim == 120
-            and self.spec.flat_mask_dim == 2250
-        ), f"unexpected dst_native_v1 spec: {self.spec}"
+            raise RuntimeError(f"dst_pool_obs_spec failed with code {rc}")
 
-        self.num_envs = int(num_envs)
+        expected_spec = {
+            "schema_version": 1,
+            "move_actions": 9,
+            "verb_actions": 9,
+            "self_dim": 73,
+            "max_inv_slots": 32,
+            "inv_feat_dim": 32,
+            "max_ent_slots": 32,
+            "ent_feat_dim": 32,
+            "max_rec_slots": 24,
+            "rec_feat_dim": 8,
+            "flat_obs_dim": 2313,
+            "flat_id_dim": 120,
+            "flat_mask_dim": 2250,
+        }
+        for field_name, expected_val in expected_spec.items():
+            actual_val = getattr(self.spec, field_name)
+            if actual_val != expected_val:
+                raise RuntimeError(
+                    f"dst_native_v1 ABI mismatch on {field_name}: got {actual_val}, expected {expected_val}"
+                )
+
+        self.num_envs = num_envs
         self._handle = self.lib.dst_pool_create(
             ctypes.c_uint32(self.num_envs),
             ctypes.c_uint32(scenario),
@@ -682,6 +731,12 @@ class DstNativePool:
         if not (obs_ptr and id_ptr and mask_ptr):
             self.close()
             raise RuntimeError("pool buffer pointer returned NULL")
+        if (ctypes.cast(obs_ptr, ctypes.c_void_p).value % 4) != 0 or (
+            ctypes.cast(id_ptr, ctypes.c_void_p).value % 4
+        ) != 0:
+            self.close()
+            raise RuntimeError("pool buffer pointer misaligned")
+
         self._obs_view = np.ctypeslib.as_array(
             obs_ptr, shape=(self.num_envs, self.spec.flat_obs_dim)
         )
@@ -737,32 +792,66 @@ class DstNativePool:
         self.lib.dst_pool_destroy.argtypes = [c_void_p]
         self.lib.dst_pool_destroy.restype = None
 
+    def _require_open(self) -> None:
+        if not self._handle:
+            raise RuntimeError("DstNativePool handle is closed")
+
     def reset(
         self,
         env_mask: Optional[np.ndarray] = None,
         seeds: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        self._require_open()
         m_ptr = None
+        m_arr = None
         if env_mask is not None:
-            env_mask = np.ascontiguousarray(env_mask, dtype=np.uint8)
-            assert env_mask.shape == (self.num_envs,)
-            m_ptr = env_mask.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+            if not isinstance(env_mask, np.ndarray) or env_mask.dtype != np.uint8:
+                raise TypeError("env_mask must be a numpy.ndarray with dtype=np.uint8")
+            if env_mask.shape != (self.num_envs,):
+                raise ValueError(
+                    f"env_mask shape must be {(self.num_envs,)}, got {env_mask.shape}"
+                )
+            m_arr = np.ascontiguousarray(env_mask, dtype=np.uint8)
+            if not m_arr.flags.c_contiguous or m_arr.nbytes != self.num_envs:
+                raise ValueError("env_mask must be C-contiguous with num_envs bytes")
+            m_ptr = m_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
+
         s_ptr = None
+        s_arr = None
         if seeds is not None:
-            seeds = np.ascontiguousarray(seeds, dtype=np.uint64)
-            assert seeds.shape == (self.num_envs,)
-            s_ptr = seeds.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+            if not isinstance(seeds, np.ndarray) or seeds.dtype != np.uint64:
+                raise TypeError("seeds must be a numpy.ndarray with dtype=np.uint64")
+            if seeds.shape != (self.num_envs,):
+                raise ValueError(f"seeds shape must be {(self.num_envs,)}, got {seeds.shape}")
+            s_arr = np.ascontiguousarray(seeds, dtype=np.uint64)
+            if not s_arr.flags.c_contiguous or s_arr.nbytes != self.num_envs * 8:
+                raise ValueError("seeds must be C-contiguous with num_envs * 8 bytes")
+            if (s_arr.ctypes.data % 8) != 0:
+                raise ValueError("seeds buffer must be 8-byte aligned")
+            s_ptr = s_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
+
         rc = self.lib.dst_pool_reset(self._handle, m_ptr, s_ptr)
         if rc != 0:
-            raise RuntimeError("dst_pool_reset failed")
+            raise RuntimeError(f"dst_pool_reset failed with code {rc}")
         return self._obs_view.copy(), self._id_view.copy(), self._mask_view.copy()
 
     def step(
         self, actions_u8: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """Step with `actions_u8` of shape `(num_envs, 4)` (`[move_dir, verb, arg1, arg2]`)."""
+        """Step with `actions_u8`: `np.ndarray` of dtype `np.uint8` and shape `(num_envs, 4)`."""
+        self._require_open()
+        if not isinstance(actions_u8, np.ndarray) or actions_u8.dtype != np.uint8:
+            raise TypeError("actions_u8 must be a numpy.ndarray with dtype=np.uint8")
+        if actions_u8.shape != (self.num_envs, 4):
+            raise ValueError(
+                f"actions_u8 shape must be {(self.num_envs, 4)}, got {actions_u8.shape}"
+            )
         act = np.ascontiguousarray(actions_u8, dtype=np.uint8)
-        assert act.shape == (self.num_envs, 4)
+        if not act.flags.c_contiguous or act.nbytes != self.num_envs * 4:
+            raise ValueError("actions_u8 must be C-contiguous with num_envs * 4 bytes")
+        if (self._rewards.ctypes.data % 4) != 0:
+            raise RuntimeError("internal rewards buffer misaligned")
+
         rc = self.lib.dst_pool_step(
             self._handle,
             act.ctypes.data_as(ctypes.POINTER(NativeAction)),
@@ -770,7 +859,9 @@ class DstNativePool:
             self._dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
         )
         if rc != 0:
-            raise RuntimeError("dst_pool_step failed (check legal action masks)")
+            raise RuntimeError(
+                f"dst_pool_step failed with code {rc} (check legal action masks & unused zero bytes)"
+            )
         return (
             self._obs_view.copy(),
             self._id_view.copy(),
@@ -788,7 +879,7 @@ class DstNativePool:
         self.close()
 ```
 
-### 7.2 9-Verb Autoregressive Pointer-Head PPO Policy & Exact Masked Joint `log_prob`
+### 7.2 9-Verb Autoregressive Pointer-Head PPO Policy & Exact Masked Joint `log_prob` / `entropy`
 
 ```python
 from __future__ import annotations
@@ -835,15 +926,57 @@ def klei_hash_to_bucket(ids_u32: torch.Tensor, num_buckets: int) -> torch.Tensor
     return torch.where(nonzero, mixed, torch.zeros_like(mixed))
 
 
-def masked_categorical(logits: torch.Tensor, mask_bool: torch.Tensor) -> Categorical:
-    """NaN-safe Categorical (fp32/bf16/fp16 safe): falls back to index 0 on all-False rows."""
-    has_any = mask_bool.any(dim=-1, keepdim=True)
-    fallback = F.one_hot(
-        torch.zeros_like(mask_bool[..., 0], dtype=torch.long), mask_bool.shape[-1]
+def masked_log_probs_and_entropy(
+    logits: torch.Tensor,
+    mask_bool: torch.Tensor,
+    active_rows: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Float32 `-inf`-masked log-probs, probabilities, and exact Shannon entropy (fp16/bf16/fp32 safe).
+
+    - Always promotes logits to `torch.float32` and masks illegal slots with `float("-inf")` so
+      extreme finite legal logits can never lose to illegal actions.
+    - Rejects any non-finite (`NaN`/`±Inf`) legal logit on active rows with `ValueError`.
+    - Substitutes a detached zero-gradient fallback distribution on inactive all-False rows and
+      avoids `0 * (-inf) = NaN` in both forward and backward passes.
+    """
+    logits_f32 = logits.to(torch.float32)
+    mask_b = mask_bool.to(torch.bool)
+    has_any = mask_b.any(dim=-1)
+
+    if active_rows is not None:
+        active_b = active_rows.to(torch.bool)
+        if bool((active_b & ~has_any).any().item()):
+            raise ValueError("active row has an all-False legal action mask")
+        effective_valid = has_any & active_b
+    else:
+        if not bool(has_any.all().item()):
+            raise ValueError("row has an all-False legal action mask")
+        effective_valid = has_any
+
+    check_mask = mask_b & effective_valid.unsqueeze(-1)
+    if bool(check_mask.any().item()) and not bool(
+        torch.isfinite(logits_f32[check_mask]).all().item()
+    ):
+        raise ValueError("non-finite logit on legal action entry")
+
+    row_valid = effective_valid.unsqueeze(-1)
+    fallback_mask = F.one_hot(
+        torch.zeros_like(effective_valid, dtype=torch.long), logits_f32.shape[-1]
     ).bool()
-    safe_mask = torch.where(has_any, mask_bool, fallback)
-    neg_fill = -1e4 if logits.dtype == torch.float16 else -1e9
-    return Categorical(logits=logits.masked_fill(~safe_mask, neg_fill))
+    safe_mask = torch.where(row_valid, mask_b, fallback_mask)
+    safe_logits = torch.where(check_mask, logits_f32, torch.zeros_like(logits_f32))
+    masked_logits = safe_logits.masked_fill(~safe_mask, float("-inf"))
+
+    log_probs = F.log_softmax(masked_logits, dim=-1)
+    probs = log_probs.exp()
+    # Zero out -inf entries BEFORE multiplying by probs so MulBackward never forms 0 * (-inf) = NaN
+    safe_lp = torch.where(safe_mask, log_probs, torch.zeros_like(log_probs))
+    entropy = torch.where(
+        effective_valid,
+        -(probs * safe_lp).sum(dim=-1),
+        torch.zeros_like(effective_valid, dtype=torch.float32),
+    )
+    return safe_lp, probs, entropy
 
 
 class DstNativeV1Policy(nn.Module):
@@ -882,7 +1015,7 @@ class DstNativeV1Policy(nn.Module):
             batch_first=True,
             norm_first=True,
         )
-        self.trunk = nn.TransformerEncoder(enc_layer, num_layers=2)
+        self.trunk = nn.TransformerEncoder(enc_layer, num_layers=2, enable_nested_tensor=False)
         self.gru = nn.GRUCell(d_model, d_model)
 
         # Heads: 9 verbs, 9 moves, dedicated pointer arg1 keys (incl. distinct inv_equip vs inv_use), pointer arg2
@@ -955,8 +1088,19 @@ class DstNativeV1Policy(nn.Module):
         actions: Optional[torch.Tensor] = None,
         deterministic: bool = False,
     ) -> dict[str, torch.Tensor]:
-        """Samples (when `actions is None`) or evaluates exact PPO joint log-prob & entropy."""
+        """Samples (when `actions is None`) or evaluates exact PPO joint `log_prob` & exact chain-rule `entropy`.
+
+        Exact autoregressive joint entropy (independent of sampled rollout actions, full gradient flow):
+            H_joint = H(V)
+                    + sum_{v in {0,3,5}} P(V=v) * H(M | V=v)
+                    + sum_{v=1..8}       P(V=v) * H(A1 | V=v)
+                    + sum_{v in {6,7}}   P(V=v) * sum_{s=0..31} P(A1=s | V=v) * H(A2 | V=v, A1=s)
+        """
         B = obs.shape[0]
+        D = self.d_model
+        dev = obs.device
+        b_idx = torch.arange(B, device=dev)
+
         m = masks > 0
         move_m = m[:, MASK_MOVE_SL]                  # (B, 9)
         verb_m = m[:, MASK_VERB_SL]                  # (B, 9)
@@ -968,113 +1112,158 @@ class DstNativeV1Policy(nn.Module):
         iai_m = m[:, MASK_IAI_SL].view(B, 32, 32)    # (B, 32, 32)
         iaw_m = m[:, MASK_IAW_SL].view(B, 32, 32)    # (B, 32, 32)
         crft_m = m[:, MASK_CRFT_SL]                  # (B, 24)
+        iai_src_m = iai_m.any(dim=-1)                # (B, 32)
+        iaw_src_m = iaw_m.any(dim=-1)                # (B, 32)
 
         ctx, inv_tok, ent_tok, rec_tok, next_hx = self.encode(obs, ids, hx)
-        scale = self.d_model ** -0.5
+        scale = D ** -0.5
 
-        # 1. Verb head (always active, 9 verbs 0..=8)
-        verb_dist = masked_categorical(self.verb_head(ctx), verb_m)
+        # 1. Verb distribution over all 9 verbs (0..=8)
+        verb_lp, verb_p, ent_verb = masked_log_probs_and_entropy(self.verb_head(ctx), verb_m)
         if actions is None:
-            verb = verb_dist.probs.argmax(dim=-1) if deterministic else verb_dist.sample()
+            verb = verb_p.argmax(dim=-1) if deterministic else Categorical(probs=verb_p).sample()
         else:
+            if actions.ndim != 2 or actions.shape != (B, 4):
+                raise ValueError(f"actions shape must be {(B, 4)}, got {tuple(actions.shape)}")
             verb = actions[:, 1].long()
-        lp_verb = verb_dist.log_prob(verb)
-        ent_verb = verb_dist.entropy()
-        v_emb = self.verb_emb(verb)
+            if bool(((verb < 0) | (verb >= 9)).any().item()) or not bool(
+                verb_m[b_idx, verb.clamp(0, 8)].all().item()
+            ):
+                raise ValueError("supplied verb violates verb_mask")
+        lp_verb = verb_lp[b_idx, verb]
 
-        # 2. Move head — 100% exact by verb ID alone: NONE=0, INV_EQUIP=3, INV_DROP=5
+        # 2. Move distributions for ALL 3 move-active verbs: NONE=0, INV_EQUIP=3, INV_DROP=5
+        move_verbs = torch.tensor([0, 3, 5], dtype=torch.long, device=dev)
+        mv_v_emb = self.verb_emb(move_verbs).unsqueeze(0).expand(B, 3, D)
+        mv_ctx = ctx.unsqueeze(1).expand(B, 3, D)
+        mv_logits_all = self.move_head(torch.cat([mv_ctx, mv_v_emb], dim=-1))  # (B, 3, 9)
+        mv_mask_all = move_m.unsqueeze(1).expand(B, 3, 9)
+        mv_active_all = verb_m[:, move_verbs]                                  # (B, 3)
+        mv_lp_all, mv_p_all, mv_ent_all = masked_log_probs_and_entropy(
+            mv_logits_all, mv_mask_all, active_rows=mv_active_all
+        )
+        expected_ent_move = (verb_p[:, move_verbs] * mv_ent_all).sum(dim=-1)
+
         move_active = (verb == 0) | (verb == 3) | (verb == 5)
-        move_dist = masked_categorical(self.move_head(torch.cat([ctx, v_emb], dim=-1)), move_m)
+        mv_slot = torch.where(verb == 0, 0, torch.where(verb == 3, 1, 2))
+        sel_mv_p = mv_p_all[b_idx, mv_slot]
+        sel_mv_lp = mv_lp_all[b_idx, mv_slot]
         if actions is None:
-            move_raw = move_dist.probs.argmax(dim=-1) if deterministic else move_dist.sample()
+            move_raw = sel_mv_p.argmax(dim=-1) if deterministic else Categorical(probs=sel_mv_p).sample()
             move_dir = torch.where(move_active, move_raw, torch.zeros_like(move_raw))
         else:
             move_dir = actions[:, 0].long()
-        safe_move = torch.where(move_active, move_dir, move_m.float().argmax(dim=-1))
-        lp_move = torch.where(move_active, move_dist.log_prob(safe_move), torch.zeros_like(lp_verb))
-        ent_move = torch.where(move_active, move_dist.entropy(), torch.zeros_like(ent_verb))
-
-        # 3. Pointer arg1 head (conditioned on ctx + verb_emb; distinct inv_equip vs inv_use keys)
-        q1 = self.arg1_q(torch.cat([ctx, v_emb], dim=-1)).unsqueeze(1)  # (B, 1, D)
-        ent1_logits = torch.bmm(q1, self.arg1_ent_k(ent_tok).transpose(1, 2)).squeeze(1) * scale
-        ieqp_logits = torch.bmm(q1, self.inv_equip_head(inv_tok).transpose(1, 2)).squeeze(1) * scale
-        iuse_logits = torch.bmm(q1, self.inv_use_head(inv_tok).transpose(1, 2)).squeeze(1) * scale
-        inv1_logits = torch.bmm(q1, self.arg1_inv_k(inv_tok).transpose(1, 2)).squeeze(1) * scale
-        rec1_logits = torch.bmm(q1, self.arg1_rec_k(rec_tok).transpose(1, 2)).squeeze(1) * scale
-
-        rec1_logits_32 = F.pad(rec1_logits, (0, 8), value=0.0)
-        rec1_m_32 = F.pad(crft_m, (0, 8), value=False)
-        iai_src_m = iai_m.any(dim=-1)  # (B, 32)
-        iaw_src_m = iaw_m.any(dim=-1)  # (B, 32)
-
-        is_ent1 = (verb == 1) | (verb == 2)
-        is_ieqp = verb == 3
-        is_iuse = verb == 4
-        is_inv_other = (verb == 5) | (verb == 6) | (verb == 7)
-        has_arg1 = verb != 0
-
-        arg1_logits = torch.where(
-            is_ent1.unsqueeze(-1),
-            ent1_logits,
-            torch.where(
-                is_ieqp.unsqueeze(-1),
-                ieqp_logits,
-                torch.where(
-                    is_iuse.unsqueeze(-1),
-                    iuse_logits,
-                    torch.where(is_inv_other.unsqueeze(-1), inv1_logits, rec1_logits_32),
-                ),
-            ),
+            if bool(((move_dir < 0) | (move_dir >= 9)).any().item()) or bool(
+                (move_active & ~move_m[b_idx, move_dir.clamp(0, 8)]).any().item()
+            ):
+                raise ValueError("supplied move_dir violates move_mask")
+        lp_move = torch.where(
+            move_active,
+            sel_mv_lp[b_idx, move_dir.clamp(0, 8)],
+            torch.zeros_like(lp_verb),
         )
-        arg1_mask = torch.zeros(B, 32, dtype=torch.bool, device=obs.device)
-        arg1_mask = torch.where((verb == 1).unsqueeze(-1), wpri_m, arg1_mask)
-        arg1_mask = torch.where((verb == 2).unsqueeze(-1), wsec_m, arg1_mask)
-        arg1_mask = torch.where((verb == 3).unsqueeze(-1), ieqp_m, arg1_mask)
-        arg1_mask = torch.where((verb == 4).unsqueeze(-1), iuse_m, arg1_mask)
-        arg1_mask = torch.where((verb == 5).unsqueeze(-1), idrp_m, arg1_mask)
-        arg1_mask = torch.where((verb == 6).unsqueeze(-1), iai_src_m, arg1_mask)
-        arg1_mask = torch.where((verb == 7).unsqueeze(-1), iaw_src_m, arg1_mask)
-        arg1_mask = torch.where((verb == 8).unsqueeze(-1), rec1_m_32, arg1_mask)
 
-        arg1_dist = masked_categorical(arg1_logits, arg1_mask)
+        # 3. Pointer arg1 distributions for ALL 8 non-zero verbs (1..=8)
+        arg1_verbs = torch.arange(1, 9, dtype=torch.long, device=dev)
+        a1_v_emb = self.verb_emb(arg1_verbs).unsqueeze(0).expand(B, 8, D)
+        a1_ctx = ctx.unsqueeze(1).expand(B, 8, D)
+        q1_all = self.arg1_q(torch.cat([a1_ctx, a1_v_emb], dim=-1))  # (B, 8, D)
+
+        ent_k = self.arg1_ent_k(ent_tok)           # (B, 32, D)
+        ieqp_k = self.inv_equip_head(inv_tok)      # (B, 32, D)
+        iuse_k = self.inv_use_head(inv_tok)        # (B, 32, D)
+        inv_k = self.arg1_inv_k(inv_tok)           # (B, 32, D)
+        rec_k = self.arg1_rec_k(rec_tok)           # (B, 24, D)
+
+        l_wpri = torch.bmm(q1_all[:, 0:1], ent_k.transpose(1, 2)).squeeze(1) * scale
+        l_wsec = torch.bmm(q1_all[:, 1:2], ent_k.transpose(1, 2)).squeeze(1) * scale
+        l_ieqp = torch.bmm(q1_all[:, 2:3], ieqp_k.transpose(1, 2)).squeeze(1) * scale
+        l_iuse = torch.bmm(q1_all[:, 3:4], iuse_k.transpose(1, 2)).squeeze(1) * scale
+        l_idrp = torch.bmm(q1_all[:, 4:5], inv_k.transpose(1, 2)).squeeze(1) * scale
+        l_iai1 = torch.bmm(q1_all[:, 5:6], inv_k.transpose(1, 2)).squeeze(1) * scale
+        l_iaw1 = torch.bmm(q1_all[:, 6:7], inv_k.transpose(1, 2)).squeeze(1) * scale
+        l_crft = F.pad(torch.bmm(q1_all[:, 7:8], rec_k.transpose(1, 2)).squeeze(1) * scale, (0, 8), value=0.0)
+
+        a1_logits_all = torch.stack(
+            [l_wpri, l_wsec, l_ieqp, l_iuse, l_idrp, l_iai1, l_iaw1, l_crft], dim=1
+        )  # (B, 8, 32)
+        a1_mask_all = torch.stack(
+            [wpri_m, wsec_m, ieqp_m, iuse_m, idrp_m, iai_src_m, iaw_src_m, F.pad(crft_m, (0, 8), value=False)],
+            dim=1,
+        )  # (B, 8, 32)
+        a1_lp_all, a1_p_all, a1_ent_all = masked_log_probs_and_entropy(
+            a1_logits_all, a1_mask_all, active_rows=verb_m[:, 1:9]
+        )
+        expected_ent_arg1 = (verb_p[:, 1:9] * a1_ent_all).sum(dim=-1)
+
+        has_arg1 = verb != 0
+        a1_slot = (verb - 1).clamp(0, 7)
+        sel_a1_p = a1_p_all[b_idx, a1_slot]
+        sel_a1_lp = a1_lp_all[b_idx, a1_slot]
+        sel_a1_m = a1_mask_all[b_idx, a1_slot]
         if actions is None:
-            a1_raw = arg1_dist.probs.argmax(dim=-1) if deterministic else arg1_dist.sample()
+            a1_raw = sel_a1_p.argmax(dim=-1) if deterministic else Categorical(probs=sel_a1_p).sample()
             arg1 = torch.where(has_arg1, a1_raw, torch.zeros_like(a1_raw))
         else:
             arg1 = actions[:, 2].long()
-        safe_arg1 = torch.where(has_arg1, arg1, arg1_mask.float().argmax(dim=-1))
-        lp_arg1 = torch.where(has_arg1, arg1_dist.log_prob(safe_arg1), torch.zeros_like(lp_verb))
-        ent_arg1 = torch.where(has_arg1, arg1_dist.entropy(), torch.zeros_like(ent_verb))
-
-        # 4. Pointer arg2 head (verbs 6=INV_APPLY_INV & 7=INV_APPLY_WORLD, conditioned on src inv_tok[arg1])
-        has_arg2 = (verb == 6) | (verb == 7)
-        b_idx = torch.arange(B, device=obs.device)
-        src_tok = inv_tok[b_idx, arg1.clamp(0, 31)]  # (B, D)
-        q2 = self.arg2_q(torch.cat([ctx, v_emb, src_tok], dim=-1)).unsqueeze(1)
-        inv2_logits = torch.bmm(q2, self.arg2_inv_k(inv_tok).transpose(1, 2)).squeeze(1) * scale
-        ent2_logits = torch.bmm(q2, self.arg2_ent_k(ent_tok).transpose(1, 2)).squeeze(1) * scale
-
-        arg2_logits = torch.where((verb == 6).unsqueeze(-1), inv2_logits, ent2_logits)
-        arg2_mask = torch.where(
-            (verb == 6).unsqueeze(-1),
-            iai_m[b_idx, arg1.clamp(0, 31)],
-            iaw_m[b_idx, arg1.clamp(0, 31)],
+            if bool(((arg1 < 0) | (arg1 >= 32)).any().item()) or bool(
+                (has_arg1 & ~sel_a1_m[b_idx, arg1.clamp(0, 31)]).any().item()
+            ) or bool((~has_arg1 & (arg1 != 0)).any().item()):
+                raise ValueError("supplied arg1 violates legal mask or nonzero-unused rule")
+        lp_arg1 = torch.where(
+            has_arg1,
+            sel_a1_lp[b_idx, arg1.clamp(0, 31)],
+            torch.zeros_like(lp_verb),
         )
-        arg2_dist = masked_categorical(arg2_logits, arg2_mask)
+
+        # 4. Pointer arg2 distributions for ALL (v in {6,7}, src in 0..31)
+        a2_verbs = torch.tensor([6, 7], dtype=torch.long, device=dev)
+        a2_v_emb = self.verb_emb(a2_verbs).view(1, 2, 1, D).expand(B, 2, 32, D)
+        a2_ctx = ctx.view(B, 1, 1, D).expand(B, 2, 32, D)
+        a2_src = inv_tok.unsqueeze(1).expand(B, 2, 32, D)
+        q2_all = self.arg2_q(torch.cat([a2_ctx, a2_v_emb, a2_src], dim=-1))  # (B, 2, 32, D)
+
+        inv2_k = self.arg2_inv_k(inv_tok)  # (B, 32, D)
+        ent2_k = self.arg2_ent_k(ent_tok)  # (B, 32, D)
+        l_a2_v6 = torch.bmm(q2_all[:, 0], inv2_k.transpose(1, 2)) * scale    # (B, 32, 32)
+        l_a2_v7 = torch.bmm(q2_all[:, 1], ent2_k.transpose(1, 2)) * scale    # (B, 32, 32)
+        a2_logits_all = torch.stack([l_a2_v6, l_a2_v7], dim=1)               # (B, 2, 32, 32)
+        a2_mask_all = torch.stack([iai_m, iaw_m], dim=1)                     # (B, 2, 32, 32)
+        a2_active_all = torch.stack(
+            [verb_m[:, 6:7] & iai_src_m, verb_m[:, 7:8] & iaw_src_m], dim=1
+        )  # (B, 2, 32)
+        a2_lp_all, a2_p_all, a2_ent_all = masked_log_probs_and_entropy(
+            a2_logits_all, a2_mask_all, active_rows=a2_active_all
+        )
+        # Weight H(A2 | V=v, A1=s) by P(A1=s | V=v) and P(V=v)
+        expected_ent_arg2_given_v = (a1_p_all[:, 5:7, :] * a2_ent_all).sum(dim=-1)  # (B, 2)
+        expected_ent_arg2 = (verb_p[:, 6:8] * expected_ent_arg2_given_v).sum(dim=-1)
+
+        has_arg2 = (verb == 6) | (verb == 7)
+        a2_slot = (verb - 6).clamp(0, 1)
+        sel_a2_p = a2_p_all[b_idx, a2_slot, arg1.clamp(0, 31)]
+        sel_a2_lp = a2_lp_all[b_idx, a2_slot, arg1.clamp(0, 31)]
+        sel_a2_m = a2_mask_all[b_idx, a2_slot, arg1.clamp(0, 31)]
         if actions is None:
-            a2_raw = arg2_dist.probs.argmax(dim=-1) if deterministic else arg2_dist.sample()
+            a2_raw = sel_a2_p.argmax(dim=-1) if deterministic else Categorical(probs=sel_a2_p).sample()
             arg2 = torch.where(has_arg2, a2_raw, torch.zeros_like(a2_raw))
         else:
             arg2 = actions[:, 3].long()
-        safe_arg2 = torch.where(has_arg2, arg2, arg2_mask.float().argmax(dim=-1))
-        lp_arg2 = torch.where(has_arg2, arg2_dist.log_prob(safe_arg2), torch.zeros_like(lp_verb))
-        ent_arg2 = torch.where(has_arg2, arg2_dist.entropy(), torch.zeros_like(ent_verb))
+            if bool(((arg2 < 0) | (arg2 >= 32)).any().item()) or bool(
+                (has_arg2 & ~sel_a2_m[b_idx, arg2.clamp(0, 31)]).any().item()
+            ) or bool((~has_arg2 & (arg2 != 0)).any().item()):
+                raise ValueError("supplied arg2 violates legal mask or nonzero-unused rule")
+        lp_arg2 = torch.where(
+            has_arg2,
+            sel_a2_lp[b_idx, arg2.clamp(0, 31)],
+            torch.zeros_like(lp_verb),
+        )
 
-        # Exact masked autoregressive joint log-probability & entropy
+        # Exact masked autoregressive joint log-probability & exact action-independent joint entropy
         joint_log_prob = lp_verb + lp_move + lp_arg1 + lp_arg2
-        joint_entropy = ent_verb + ent_move + ent_arg1 + ent_arg2
+        joint_entropy = ent_verb + expected_ent_move + expected_ent_arg1 + expected_ent_arg2
         out_actions = torch.stack([move_dir, verb, arg1, arg2], dim=-1).to(torch.uint8)
-        value = self.value_head(ctx).squeeze(-1)
+        value = self.value_head(ctx).to(torch.float32).squeeze(-1)
 
         return {
             "actions": out_actions,
@@ -1085,10 +1274,12 @@ class DstNativeV1Policy(nn.Module):
         }
 ```
 
-### 7.3 Minimal PPO Rollout Sanity Check
+### 7.3 Minimal Rollout Collection Skeleton
+
+The snippet below is a **minimal inference/rollout collection skeleton** for `SpiderCombat` under `torch.no_grad()` (it omits GAE advantage computation, PPO importance-sampling ratio / clipping, value-loss scaling, optimizer updates, and multi-scenario evaluation harnesses, which belong in the trainer script):
 
 ```python
-# Example training loop skeleton (reset hidden state on done == 1)
+# Minimal rollout collection skeleton (reset hidden state on done == 1)
 pool = DstNativePool("target/release/libdst_rl.dylib", num_envs=64, scenario=DstNativePool.SPIDER_COMBAT, seed=42)
 policy = DstNativeV1Policy()
 obs_np, ids_np, mask_np = pool.reset()

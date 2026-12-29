@@ -108,12 +108,15 @@ pub const NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET: usize =
 pub const NATIVE_V1_MASK_CRAFT_OFFSET: usize =
     NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET + NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_MAX_ENT_SLOTS;
 
-/// Client-visible entity observation horizon (world units).
-pub const DEFAULT_ENTITY_OBS_RANGE: f32 = 48.0;
+/// Client-visible entity observation horizon (world units, XZ Euclidean, locked with Build 768999
+/// live `FindEntities` query `F-024`).
+pub const DEFAULT_ENTITY_OBS_RANGE: f32 = 34.0;
 /// Range probed by directional 8-ray sensors (`clr8`, `light8`, `web8`, world units).
 pub const NATIVE_V1_RAY_RANGE: f32 = 20.0;
 /// Alias for [`NATIVE_V1_RAY_RANGE`] (`20.0u`).
 pub const CLEARANCE_MAX_DIST: f32 = NATIVE_V1_RAY_RANGE;
+/// Strict client visibility luminance threshold (`F-004`, `F-023`, locked with `RL_NATIVE_V1_SPEC.md`).
+pub const NATIVE_V1_LIGHT_CUTOFF: f32 = 0.05;
 
 // Compile-time assertions locking the exact `dst_native_v1` v1.0 Final tensor dimensions.
 const _: () = {
@@ -335,6 +338,18 @@ pub struct ClientInvSlot {
     pub fuel_type: FuelTypeKind,
     pub fuel_value: f32,
     pub accepts_fuel_type: FuelTypeKind,
+    /// Exact DST `FUELTYPE` string tag carried by this item (`<V>_fuel`, e.g. `"BURNABLE"`,
+    /// `"CHEMICAL"`, `"CAVE"`, `"NIGHTMARE"`, `"WORMLIGHT"`) for lossless `ADDFUEL` matching (`F-018`).
+    pub fuel_tag: Option<String>,
+    /// All exact DST `FUELTYPE` tags accepted by this item (`<V>_fueled`, including secondary
+    /// fuel types) for lossless `ADDFUEL` matching (`F-018`).
+    pub accepts_fuel_tags: Vec<String>,
+    /// `true` iff DST `inst:GetIsWet()` is true (selects `ADDWETFUEL` over `ADDFUEL`, `F-018`).
+    pub is_wet_fuel: bool,
+    /// `true` iff item carries `"cannotdrop"` tag (`inv_drop_mask = 0`, `F-008`).
+    pub cannot_drop: bool,
+    /// `true` iff equipped item returns `equippable:ShouldPreventUnequipping() == true` (`F-008`).
+    pub prevent_unequipping: bool,
     /// `true` if item carries DST's `"nightvision"` tag (e.g. `molehat`, `inv_obs` idx `31`).
     pub has_nightvision: bool,
     /// Instant equipment action for `INV_EQUIP` (`"EQUIP"` or `"UNEQUIP"`).
@@ -342,6 +357,30 @@ pub struct ClientInvSlot {
     /// Buffered inventory action for `INV_USE` (`"EAT"`, `"HEAL"`, `"PLAY"`, `"READ"`,
     /// `"CASTSPELL"`, `"TURNON"`, `"TURNOFF"`).
     pub use_action: Option<String>,
+}
+
+impl ClientInvSlot {
+    /// Returns the exact Build 768999 fuel action (`"ADDFUEL"` or `"ADDWETFUEL"`) when this item's
+    /// exact `fuel_tag` matches one of `target_accepts_tags` (`F-018`). Never uses lossy
+    /// `FuelTypeKind` categories when exact tags are present.
+    pub fn fuel_action_for_tags(&self, target_accepts_tags: &[String]) -> Option<&'static str> {
+        let ftag = self.fuel_tag.as_deref()?.trim();
+        if ftag.is_empty() {
+            return None;
+        }
+        if target_accepts_tags
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(ftag))
+        {
+            Some(if self.is_wet_fuel {
+                "ADDWETFUEL"
+            } else {
+                "ADDFUEL"
+            })
+        } else {
+            None
+        }
+    }
 }
 
 /// Strictly client-observable replicated world entity (`0..32`, 2-tier priority sorted).
@@ -380,8 +419,11 @@ pub struct ClientEntitySnap {
     pub is_structure: bool,
     pub is_container: bool,
     pub is_cooker_or_fire: bool,
-    /// Replicated `<FUELTYPE>_fueled` tag classification (ZERO ground `fuel_pct`!).
+    /// Normalized `<FUELTYPE>_fueled` tag classification strictly for `ent_obs[25]` (ZERO ground `fuel_pct`!).
     pub accepts_fuel_type: FuelTypeKind,
+    /// Exact replicated `<FUELTYPE>_fueled` tags on this entity (including secondary fuel types)
+    /// for lossless `INV_APPLY_WORLD` `ADDFUEL`/`ADDWETFUEL` legality (`F-018`).
+    pub accepts_fuel_tags: Vec<String>,
     pub light_radius: f32,
     /// Client-observable hazard/web/AoE radius (`5.0u` tier-1 web/den, `9.0u` tier-2/3 den,
     /// hazard AoE when known, else `phys_radius`; `ent_obs` idx `27`).
@@ -604,6 +646,41 @@ impl Default for NativeActionMasks {
 }
 
 impl NativeActionMasks {
+    /// Enforces the canonical Build 768999 player-state action mask contract (`F-008`):
+    /// - Dead (`!alive && !is_ghost`): only `move_mask[0]=1` (`STOP`) and `verb_mask[0]=1` (`NONE`);
+    ///   all other move/verb/slot bits cleared to `0`.
+    /// - Ghost (`is_ghost`): movement allowed unless `frozen || electrocuted`; all verbs `1..=8`
+    ///   and slot/pair masks cleared to `0`.
+    /// - `frozen || electrocuted`: only `move_mask[0]=1` (`STOP`); all verbs `1..=8` cleared to `0`.
+    /// - `busy`: movement allowed unless dead/frozen/electrocuted; all verbs `1..=8` and slot/pair
+    ///   masks cleared to `0`.
+    pub fn apply_player_state_gates(&mut self, player: &ClientPlayerSnap) {
+        let can_move = (player.alive || player.is_ghost) && !player.frozen && !player.electrocuted;
+        if can_move {
+            self.move_mask = [1u8; NATIVE_V1_MOVE_ACTIONS];
+        } else {
+            self.move_mask = [0u8; NATIVE_V1_MOVE_ACTIONS];
+            self.move_mask[0] = 1;
+        }
+
+        let can_act =
+            player.alive && !player.is_ghost && !player.busy && !player.frozen && !player.electrocuted;
+        if !can_act {
+            self.world_primary_mask = [0u8; NATIVE_V1_MAX_ENT_SLOTS];
+            self.world_secondary_mask = [0u8; NATIVE_V1_MAX_ENT_SLOTS];
+            self.inv_equip_mask = [0u8; NATIVE_V1_MAX_INV_SLOTS];
+            self.inv_equip_actions = std::array::from_fn(|_| None);
+            self.inv_use_mask = [0u8; NATIVE_V1_MAX_INV_SLOTS];
+            self.inv_use_actions = std::array::from_fn(|_| None);
+            self.inv_drop_mask = [0u8; NATIVE_V1_MAX_INV_SLOTS];
+            self.inv_apply_inv_mask = [0u8; NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_MAX_INV_SLOTS];
+            self.inv_apply_inv_actions.clear();
+            self.inv_apply_world_mask = [0u8; NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_MAX_ENT_SLOTS];
+            self.inv_apply_world_actions.clear();
+            self.craft_mask = [0u8; NATIVE_V1_MAX_REC_SLOTS];
+        }
+    }
+
     /// Recomputes `verb_mask[0..9]` directly from the per-slot masks and guarantees `move_mask[0] = 1`
     /// and `verb_mask[0] = 1` with every byte strictly normalized to `0` or `1`.
     pub fn recompute_verb_mask(&mut self) {
@@ -721,6 +798,7 @@ impl ZeroCheatView {
             || ent.is_hazard_or_web
             || ent.is_inventoryitem
             || ent.accepts_fuel_type != FuelTypeKind::None
+            || !ent.accepts_fuel_tags.is_empty()
             || ent.is_cooker_or_fire
         {
             0
@@ -729,39 +807,44 @@ impl ZeroCheatView {
         }
     }
 
-    /// Computes client-equivalent `CanEntitySeeTarget` visibility for a world point `target_pos`
-    /// without nightvision.
+    /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`) without
+    /// nightvision/ghost dark vision.
     ///
-    /// Visible if ambient + emitter luminance at `target_pos` exceeds `0.01`, or within Wilson's
-    /// immediate darkness sight radius (`<= 2.0u`, i.e. `distsq <= 4.0`).
+    /// Visible iff within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean) AND
+    /// `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.05`).
+    /// **Zero dark proximity exception:** entities at `<= 2.0u` in pitch darkness are NOT visible.
     pub fn can_see_point(lights: &LightWorld, player_pos: Vec3, target_pos: Vec3) -> bool {
         Self::can_see_point_with_nv(lights, player_pos, target_pos, false)
     }
 
-    /// Same as [`Self::can_see_point`], honoring DST `playervision` nightvision (`molehat`):
-    /// when `has_nightvision` is `true`, all points within [`DEFAULT_ENTITY_OBS_RANGE`] (`48.0u`)
-    /// are visible regardless of darkness.
+    /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`, `F-024`):
+    /// - Target MUST lie within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean).
+    /// - Visible iff `can_see_in_dark` (`has_nightvision || is_ghost`) OR
+    ///   `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.05`).
+    /// - **Zero dark proximity exception:** in pitch dark without dark vision, even a `1.0u` entity
+    ///   returns `false`.
     pub fn can_see_point_with_nv(
         lights: &LightWorld,
         player_pos: Vec3,
         target_pos: Vec3,
-        has_nightvision: bool,
+        can_see_in_dark: bool,
     ) -> bool {
         let dx = target_pos.x - player_pos.x;
         let dz = target_pos.z - player_pos.z;
         let d2 = dx * dx + dz * dz;
-        if has_nightvision {
-            return d2 <= DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE;
+        if !d2.is_finite() || d2 > DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE {
+            return false;
         }
-        if lights.get_light_at_point(target_pos) > 0.01 {
+        if can_see_in_dark {
             return true;
         }
-        d2 <= 4.0
+        lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF
     }
 
-    /// Computes exact 8-ray solid/terrain clearance distances (`0°, 45°, ..., 315°`, stepped every
-    /// `0.5u` up to [`NATIVE_V1_RAY_RANGE`] = `20.0u`) against `WorldMap::is_passable_at_point`
-    /// and visible [`LocalObstacle`] capsules. Ray `k` aligns with `move_dir = k + 1` (`E..SE`).
+    /// Computes exact 8-ray solid/terrain clearance distances (`0°, 45°, ..., 315°`, 40 half-unit
+    /// samples at `0.5, 1.0, ..., 20.0u`) against `WorldMap::is_passable_at_point` and visible
+    /// [`LocalObstacle`] capsules with effective hit radius `max(o.radius, 0.5)` (`F-023`).
+    /// Ray `k` aligns with `move_dir = k + 1` (`E..SE`).
     pub fn compute_clr8(
         map: &WorldMap,
         px: f32,
@@ -785,9 +868,10 @@ impl ZeroCheatView {
                 }
                 let mut blocked = false;
                 for o in obstacles {
+                    let r = o.radius.max(0.5);
                     let dx = sx - o.x;
                     let dz = sz - o.z;
-                    if dx * dx + dz * dz < o.radius * o.radius {
+                    if dx * dx + dz * dz < r * r {
                         blocked = true;
                         break;
                     }
@@ -802,8 +886,9 @@ impl ZeroCheatView {
         out
     }
 
-    /// Computes 8-ray distance-weighted lit fraction along `s = 1..=20u` (`w_s = 1 / (1 + 0.1*s)`)
-    /// strictly from client-observable `LightWorld` + `has_nightvision`, returning values in `[0, 1]`.
+    /// Computes 8-ray distance-weighted lit fraction along 20 one-unit samples `s = 1..=20u`
+    /// (`w_s = 1 / (1 + 0.1*s)`, `is_lit = light > 0.05`, `F-023`) strictly from client-observable
+    /// `LightWorld` + `has_nightvision`, returning values in `[0, 1]`.
     pub fn compute_light8(
         lights: &LightWorld,
         px: f32,
@@ -825,7 +910,9 @@ impl ZeroCheatView {
                 let d = s as f32;
                 let w = 1.0 / (1.0 + 0.1 * d);
                 total_w += w;
-                if lights.get_light_at_point(Vec3::new(px + ux * d, 0.0, pz + uz * d)) > 0.01 {
+                if lights.get_light_at_point(Vec3::new(px + ux * d, 0.0, pz + uz * d))
+                    > NATIVE_V1_LIGHT_CUTOFF
+                {
                     lit_w += w;
                 }
             }
@@ -838,8 +925,10 @@ impl ZeroCheatView {
         out
     }
 
-    /// Computes 8-ray normalized clearance (`0..=20u / 20.0`, strictly `[0, 1]`) until `GroundCreep`
-    /// OR any visible `is_hazard_or_web` circle `(x, z, effect_radius)`.
+    /// Computes 8-ray normalized clearance (`0..=20u / 20.0`, strictly `[0, 1]`, 40 half-unit
+    /// samples `0.5..=20.0u`, `F-023`) until `GroundCreep` OR any visible `is_hazard_or_web`
+    /// circle `(x, z, effect_radius)`. Returns `[0.0; 8]` immediately if `(px, pz)` is already on
+    /// creep or inside a visible hazard (`s = 0`).
     pub fn compute_web8(
         map: &WorldMap,
         creep: &GroundCreep,
@@ -847,6 +936,24 @@ impl ZeroCheatView {
         pz: f32,
         hazard_circles: &[(f32, f32, f32)],
     ) -> [f32; 8] {
+        let point_hits = |sx: f32, sz: f32| -> bool {
+            if creep.on_creep(map, sx, sz) {
+                return true;
+            }
+            for &(hx, hz, hr) in hazard_circles {
+                if hr > 0.0 {
+                    let dx = sx - hx;
+                    let dz = sz - hz;
+                    if dx * dx + dz * dz <= hr * hr {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        if point_hits(px, pz) {
+            return [0.0; 8];
+        }
         let mut out = [1.0f32; 8];
         let step_ang = std::f32::consts::FRAC_PI_4;
         for (i, slot) in out.iter_mut().enumerate() {
@@ -856,22 +963,7 @@ impl ZeroCheatView {
             let mut dist = NATIVE_V1_RAY_RANGE;
             for step in 1..=40 {
                 let d = (step as f32) * 0.5;
-                let sx = px + ux * d;
-                let sz = pz + uz * d;
-                let mut hit = creep.on_creep(map, sx, sz);
-                if !hit {
-                    for &(hx, hz, hr) in hazard_circles {
-                        if hr > 0.0 {
-                            let dx = sx - hx;
-                            let dz = sz - hz;
-                            if dx * dx + dz * dz <= hr * hr {
-                                hit = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if hit {
+                if point_hits(px + ux * d, pz + uz * d) {
                     dist = (d - 0.5).max(0.0);
                     break;
                 }
@@ -987,18 +1079,260 @@ impl ZeroCheatView {
     }
 }
 
+fn check_mask_bits_01(slice: &[u8], name: &str) -> Result<(), RlError> {
+    for (idx, &b) in slice.iter().enumerate() {
+        if b > 1 {
+            return Err(RlError::InvalidArg(format!(
+                "mask {name}[{idx}] must be strictly 0 or 1, got {b}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Strictly validates all [`NativeActionMasks`] invariants (`F-008`, `F-016`) shared by both
+/// [`encode_native_v1_into`] and [`crate::latency::translate_native_action`]:
+/// 1. Every mask byte across all 10 mask arrays is strictly `0` or `1`.
+/// 2. `move_mask[0] == 1` (`STOP`) and `verb_mask[0] == 1` (`NONE`).
+/// 3. Player-state legality gates (`F-008`):
+///    - Dead (`!alive && !is_ghost`) or `frozen || electrocuted`: `move_mask[1..9]` MUST be `0`.
+///    - Dead, ghost, `busy`, `frozen`, or `electrocuted`: `verb_mask[1..9]` and all submasks MUST be `0`.
+/// 4. Every enabled slot/pair has a valid backing entity/item/recipe, non-empty trimmed action
+///    string, `secondary != primary`, `src != dst`, and honors `cannot_drop`/`prevent_unequipping`.
+/// 5. Every verb `v in 1..=8` agrees 100% with its submask (`verb_mask[v] == any(submask_v)`).
+pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
+    let p = &view.player;
+    let m = &view.masks;
+
+    check_mask_bits_01(&m.move_mask, "move_mask")?;
+    check_mask_bits_01(&m.verb_mask, "verb_mask")?;
+    check_mask_bits_01(&m.world_primary_mask, "world_primary_mask")?;
+    check_mask_bits_01(&m.world_secondary_mask, "world_secondary_mask")?;
+    check_mask_bits_01(&m.inv_equip_mask, "inv_equip_mask")?;
+    check_mask_bits_01(&m.inv_use_mask, "inv_use_mask")?;
+    check_mask_bits_01(&m.inv_drop_mask, "inv_drop_mask")?;
+    check_mask_bits_01(&m.inv_apply_inv_mask, "inv_apply_inv_mask")?;
+    check_mask_bits_01(&m.inv_apply_world_mask, "inv_apply_world_mask")?;
+    check_mask_bits_01(&m.craft_mask, "craft_mask")?;
+
+    if m.move_mask[0] != 1 {
+        return Err(RlError::InvalidArg(
+            "move_mask[0] (STOP) must always be 1".to_owned(),
+        ));
+    }
+    if m.verb_mask[0] != 1 {
+        return Err(RlError::InvalidArg(
+            "verb_mask[0] (NONE) must always be 1".to_owned(),
+        ));
+    }
+
+    let can_move = (p.alive || p.is_ghost) && !p.frozen && !p.electrocuted;
+    if !can_move && m.move_mask[1..].iter().any(|&v| v != 0) {
+        return Err(RlError::InvalidArg(
+            "move_mask[1..9] must be 0 when player is dead, frozen, or electrocuted".to_owned(),
+        ));
+    }
+
+    let can_act = p.alive && !p.is_ghost && !p.busy && !p.frozen && !p.electrocuted;
+    if !can_act && m.verb_mask[1..].iter().any(|&v| v != 0) {
+        return Err(RlError::InvalidArg(
+            "verb_mask[1..9] must be 0 when player is dead, ghost, busy, frozen, or electrocuted"
+                .to_owned(),
+        ));
+    }
+
+    let ent_count = view.entities.len().min(NATIVE_V1_MAX_ENT_SLOTS);
+    let mut any_world_primary = false;
+    let mut any_world_secondary = false;
+    for j in 0..NATIVE_V1_MAX_ENT_SLOTS {
+        if m.world_primary_mask[j] == 1 {
+            if j >= ent_count {
+                return Err(RlError::InvalidArg(format!(
+                    "world_primary_mask[{j}] enabled for missing entity slot"
+                )));
+            }
+            let ok = view.entities[j]
+                .primary_action
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+            if !ok {
+                return Err(RlError::InvalidArg(format!(
+                    "world_primary_mask[{j}] enabled with missing or empty primary_action"
+                )));
+            }
+            any_world_primary = true;
+        }
+        if m.world_secondary_mask[j] == 1 {
+            if j >= ent_count {
+                return Err(RlError::InvalidArg(format!(
+                    "world_secondary_mask[{j}] enabled for missing entity slot"
+                )));
+            }
+            let ent = &view.entities[j];
+            let ok = ent
+                .secondary_action
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+                && ent.secondary_action != ent.primary_action;
+            if !ok {
+                return Err(RlError::InvalidArg(format!(
+                    "world_secondary_mask[{j}] enabled with missing, empty, or duplicate secondary_action"
+                )));
+            }
+            any_world_secondary = true;
+        }
+    }
+
+    let mut inv_occupied = [false; NATIVE_V1_MAX_INV_SLOTS];
+    let mut any_inv_equip = false;
+    let mut any_inv_use = false;
+    let mut any_inv_drop = false;
+    for (i, occ) in inv_occupied.iter_mut().enumerate() {
+        let slot_opt = view.inv.get(i).and_then(|o| o.as_ref());
+        *occ = slot_opt.is_some();
+        if m.inv_equip_mask[i] == 1 {
+            let slot = slot_opt.ok_or_else(|| {
+                RlError::InvalidArg(format!("inv_equip_mask[{i}] enabled for empty slot"))
+            })?;
+            if i < 3 && slot.prevent_unequipping {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_equip_mask[{i}] enabled on equipped item with prevent_unequipping"
+                )));
+            }
+            let act = m.inv_equip_actions[i]
+                .as_deref()
+                .or(slot.equip_action.as_deref());
+            if !act.is_some_and(|s| !s.trim().is_empty()) {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_equip_mask[{i}] enabled with missing or empty equip_action"
+                )));
+            }
+            any_inv_equip = true;
+        }
+        if m.inv_use_mask[i] == 1 {
+            let slot = slot_opt.ok_or_else(|| {
+                RlError::InvalidArg(format!("inv_use_mask[{i}] enabled for empty slot"))
+            })?;
+            let act = m.inv_use_actions[i]
+                .as_deref()
+                .or(slot.use_action.as_deref());
+            if !act.is_some_and(|s| !s.trim().is_empty()) {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_use_mask[{i}] enabled with missing or empty use_action"
+                )));
+            }
+            any_inv_use = true;
+        }
+        if m.inv_drop_mask[i] == 1 {
+            let slot = slot_opt.ok_or_else(|| {
+                RlError::InvalidArg(format!("inv_drop_mask[{i}] enabled for empty slot"))
+            })?;
+            if slot.cannot_drop || (i < 3 && slot.prevent_unequipping) {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_drop_mask[{i}] enabled on protected item (cannot_drop or prevent_unequipping)"
+                )));
+            }
+            any_inv_drop = true;
+        }
+    }
+
+    let mut any_inv_apply_inv = false;
+    for (src, &src_occ) in inv_occupied.iter().enumerate() {
+        for (dst, &dst_occ) in inv_occupied.iter().enumerate() {
+            let flat_idx = src * NATIVE_V1_MAX_INV_SLOTS + dst;
+            if m.inv_apply_inv_mask[flat_idx] == 1 {
+                if src == dst || !src_occ || !dst_occ {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_inv_mask[{src},{dst}] enabled for diagonal or empty slot"
+                    )));
+                }
+                let ok = m
+                    .inv_apply_inv_actions
+                    .get(&(src as u8, dst as u8))
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !ok {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_inv_mask[{src},{dst}] enabled with missing or empty action"
+                    )));
+                }
+                any_inv_apply_inv = true;
+            }
+        }
+    }
+
+    let mut any_inv_apply_world = false;
+    for (src, &src_occ) in inv_occupied.iter().enumerate() {
+        for ent_idx in 0..NATIVE_V1_MAX_ENT_SLOTS {
+            let flat_idx = src * NATIVE_V1_MAX_ENT_SLOTS + ent_idx;
+            if m.inv_apply_world_mask[flat_idx] == 1 {
+                if !src_occ || ent_idx >= ent_count {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_world_mask[{src},{ent_idx}] enabled for empty slot or missing entity"
+                    )));
+                }
+                let ok = m
+                    .inv_apply_world_actions
+                    .get(&(src as u8, ent_idx as u8))
+                    .is_some_and(|s| !s.trim().is_empty());
+                if !ok {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_world_mask[{src},{ent_idx}] enabled with missing or empty action"
+                    )));
+                }
+                any_inv_apply_world = true;
+            }
+        }
+    }
+
+    let rec_count = view.recipes.len().min(NATIVE_V1_MAX_REC_SLOTS);
+    let mut any_craft = false;
+    for r in 0..NATIVE_V1_MAX_REC_SLOTS {
+        if m.craft_mask[r] == 1 {
+            if r >= rec_count || !view.recipes[r].can_build || view.recipes[r].name.trim().is_empty()
+            {
+                return Err(RlError::InvalidArg(format!(
+                    "craft_mask[{r}] enabled for missing, unbuildable, or empty-name recipe"
+                )));
+            }
+            any_craft = true;
+        }
+    }
+
+    let expected_verbs = [
+        1u8,
+        u8::from(any_world_primary),
+        u8::from(any_world_secondary),
+        u8::from(any_inv_equip),
+        u8::from(any_inv_use),
+        u8::from(any_inv_drop),
+        u8::from(any_inv_apply_inv),
+        u8::from(any_inv_apply_world),
+        u8::from(any_craft),
+    ];
+    for v in 1..NATIVE_V1_VERB_ACTIONS {
+        if m.verb_mask[v] != expected_verbs[v] {
+            return Err(RlError::InvalidArg(format!(
+                "verb_mask[{v}]={} disagrees with submask occupancy {}",
+                m.verb_mask[v], expected_verbs[v]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Encodes `view` into freshly allocated `dst_native_v1` flat tensors (`obs[2313]`, `ids[120]`, `masks[2250]`).
 pub fn encode_native_v1(view: &ZeroCheatView) -> NativeV1Encoded {
     let mut obs = vec![0.0f32; NATIVE_V1_FLAT_OBS_DIM];
     let mut ids = vec![0u32; NATIVE_V1_FLAT_ID_DIM];
     let mut masks = vec![0u8; NATIVE_V1_FLAT_MASK_DIM];
     encode_native_v1_into(view, &mut obs, &mut ids, &mut masks)
-        .expect("freshly allocated dst_native_v1 buffers always match exact dimensions");
+        .expect("freshly allocated dst_native_v1 buffers with valid masks");
     NativeV1Encoded { obs, ids, masks }
 }
 
 /// Encodes `view` into pre-allocated `dst_native_v1` flat buffers, enforcing exact buffer sizes,
-/// strict finiteness on every `f32`, strict `0`/`1` mask values, and verb-vs-slot mask agreement.
+/// strict finiteness on every `f32`, strict `0`/`1` mask values, player-state gates, non-empty
+/// action bindings, and 100% verb-vs-slot mask agreement (`F-008`, `F-016`).
 pub fn encode_native_v1_into(
     view: &ZeroCheatView,
     obs_out: &mut [f32],
@@ -1024,117 +1358,51 @@ pub fn encode_native_v1_into(
         )));
     }
 
+    // Fail fast BEFORE writing any output buffer if masks are malformed (`F-016`).
+    validate_native_masks(view)?;
+
     obs_out.fill(0.0);
     ids_out.fill(0);
     masks_out.fill(0);
 
     // -------------------------------------------------------------------------
-    // 1. Canonicalized flat masks (`[0..2250]`) — strictly 0/1 & slot-bound!
+    // 1. Copy strictly validated `0`/`1` flat masks (`[0..2250]`)
     // -------------------------------------------------------------------------
     let p = &view.player;
     let e = &view.env;
     let m = &view.masks;
-
-    // Move mask (`[0..9]`): STOP (`0`) is always legal.
-    for i in 0..NATIVE_V1_MOVE_ACTIONS {
-        masks_out[NATIVE_V1_MASK_MOVE_OFFSET + i] = u8::from(m.move_mask[i] != 0);
-    }
-    masks_out[NATIVE_V1_MASK_MOVE_OFFSET] = 1;
-
     let ent_count = view.entities.len().min(NATIVE_V1_MAX_ENT_SLOTS);
-    let mut any_world_primary = false;
-    let mut any_world_secondary = false;
-    for j in 0..ent_count {
-        let ent = &view.entities[j];
-        let wp = u8::from(m.world_primary_mask[j] != 0 && ent.primary_action.is_some());
-        let ws = u8::from(
-            m.world_secondary_mask[j] != 0
-                && ent.secondary_action.is_some()
-                && ent.secondary_action != ent.primary_action,
-        );
-        masks_out[NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET + j] = wp;
-        masks_out[NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET + j] = ws;
-        any_world_primary |= wp != 0;
-        any_world_secondary |= ws != 0;
-    }
-
-    let mut inv_occupied = [false; NATIVE_V1_MAX_INV_SLOTS];
-    let mut any_inv_equip = false;
-    let mut any_inv_use = false;
-    let mut any_inv_drop = false;
-    for (i, occ) in inv_occupied.iter_mut().enumerate() {
-        if let Some(slot) = view.inv.get(i).and_then(|o| o.as_ref()) {
-            *occ = true;
-            let has_eq_act = m.inv_equip_actions[i].is_some() || slot.equip_action.is_some();
-            let has_use_act = m.inv_use_actions[i].is_some() || slot.use_action.is_some();
-            let ie = u8::from(m.inv_equip_mask[i] != 0 && has_eq_act);
-            let iu = u8::from(m.inv_use_mask[i] != 0 && has_use_act);
-            let idr = u8::from(m.inv_drop_mask[i] != 0);
-            masks_out[NATIVE_V1_MASK_INV_EQUIP_OFFSET + i] = ie;
-            masks_out[NATIVE_V1_MASK_INV_USE_OFFSET + i] = iu;
-            masks_out[NATIVE_V1_MASK_INV_DROP_OFFSET + i] = idr;
-            any_inv_equip |= ie != 0;
-            any_inv_use |= iu != 0;
-            any_inv_drop |= idr != 0;
-        }
-    }
-
-    let mut any_inv_apply_inv = false;
-    for (src, &src_occ) in inv_occupied.iter().enumerate() {
-        if !src_occ {
-            continue;
-        }
-        for (dst, &dst_occ) in inv_occupied.iter().enumerate() {
-            if src == dst || !dst_occ {
-                continue;
-            }
-            let flat_idx = src * NATIVE_V1_MAX_INV_SLOTS + dst;
-            if m.inv_apply_inv_mask[flat_idx] != 0
-                && m.inv_apply_inv_actions.contains_key(&(src as u8, dst as u8))
-            {
-                masks_out[NATIVE_V1_MASK_INV_APPLY_INV_OFFSET + flat_idx] = 1;
-                any_inv_apply_inv = true;
-            }
-        }
-    }
-
-    let mut any_inv_apply_world = false;
-    for (src, &src_occ) in inv_occupied.iter().enumerate() {
-        if !src_occ {
-            continue;
-        }
-        for ent_idx in 0..ent_count {
-            let flat_idx = src * NATIVE_V1_MAX_ENT_SLOTS + ent_idx;
-            if m.inv_apply_world_mask[flat_idx] != 0
-                && m.inv_apply_world_actions
-                    .contains_key(&(src as u8, ent_idx as u8))
-            {
-                masks_out[NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET + flat_idx] = 1;
-                any_inv_apply_world = true;
-            }
-        }
-    }
-
     let rec_count = view.recipes.len().min(NATIVE_V1_MAX_REC_SLOTS);
-    let mut any_craft = false;
-    for r in 0..rec_count {
-        let cr = u8::from(m.craft_mask[r] != 0 && view.recipes[r].can_build);
-        masks_out[NATIVE_V1_MASK_CRAFT_OFFSET + r] = cr;
-        any_craft |= cr != 0;
-    }
 
-    // Verb mask (`[9..18]`): consistent with slot masks AND `m.verb_mask` (`NONE` always 1).
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET] = 1;
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 1] = u8::from(m.verb_mask[1] != 0 && any_world_primary);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 2] =
-        u8::from(m.verb_mask[2] != 0 && any_world_secondary);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 3] = u8::from(m.verb_mask[3] != 0 && any_inv_equip);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 4] = u8::from(m.verb_mask[4] != 0 && any_inv_use);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 5] = u8::from(m.verb_mask[5] != 0 && any_inv_drop);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 6] = u8::from(m.verb_mask[6] != 0 && any_inv_apply_inv);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 7] =
-        u8::from(m.verb_mask[7] != 0 && any_inv_apply_world);
-    masks_out[NATIVE_V1_MASK_VERB_OFFSET + 8] = u8::from(m.verb_mask[8] != 0 && any_craft);
+    masks_out[NATIVE_V1_MASK_MOVE_OFFSET..NATIVE_V1_MASK_MOVE_OFFSET + NATIVE_V1_MOVE_ACTIONS]
+        .copy_from_slice(&m.move_mask);
+    masks_out[NATIVE_V1_MASK_VERB_OFFSET..NATIVE_V1_MASK_VERB_OFFSET + NATIVE_V1_VERB_ACTIONS]
+        .copy_from_slice(&m.verb_mask);
+    masks_out[NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET
+        ..NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET + NATIVE_V1_MAX_ENT_SLOTS]
+        .copy_from_slice(&m.world_primary_mask);
+    masks_out[NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET
+        ..NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET + NATIVE_V1_MAX_ENT_SLOTS]
+        .copy_from_slice(&m.world_secondary_mask);
+    masks_out[NATIVE_V1_MASK_INV_EQUIP_OFFSET
+        ..NATIVE_V1_MASK_INV_EQUIP_OFFSET + NATIVE_V1_MAX_INV_SLOTS]
+        .copy_from_slice(&m.inv_equip_mask);
+    masks_out
+        [NATIVE_V1_MASK_INV_USE_OFFSET..NATIVE_V1_MASK_INV_USE_OFFSET + NATIVE_V1_MAX_INV_SLOTS]
+        .copy_from_slice(&m.inv_use_mask);
+    masks_out
+        [NATIVE_V1_MASK_INV_DROP_OFFSET..NATIVE_V1_MASK_INV_DROP_OFFSET + NATIVE_V1_MAX_INV_SLOTS]
+        .copy_from_slice(&m.inv_drop_mask);
+    masks_out[NATIVE_V1_MASK_INV_APPLY_INV_OFFSET
+        ..NATIVE_V1_MASK_INV_APPLY_INV_OFFSET
+            + NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_MAX_INV_SLOTS]
+        .copy_from_slice(&m.inv_apply_inv_mask);
+    masks_out[NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET
+        ..NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET
+            + NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_MAX_ENT_SLOTS]
+        .copy_from_slice(&m.inv_apply_world_mask);
+    masks_out[NATIVE_V1_MASK_CRAFT_OFFSET..NATIVE_V1_MASK_CRAFT_OFFSET + NATIVE_V1_MAX_REC_SLOTS]
+        .copy_from_slice(&m.craft_mask);
 
     // -------------------------------------------------------------------------
     // 2. `self_obs[0..73]`
@@ -1387,4 +1655,130 @@ pub fn encode_native_v1_into(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dst_world::{world_tiles, LightEmitter};
+
+    #[test]
+    fn f004_f023_f024_visibility_and_ray_geometry_strict_without_dark_proximity_exception() {
+        let mut lights = LightWorld::new();
+        lights.set_ambient_colour(0.0, 0.0, 0.0);
+        let p = Vec3::ZERO;
+        // 1.0u away in pitch darkness WITHOUT nightvision MUST NOT be visible (`F-004`).
+        assert!(!ZeroCheatView::can_see_point(&lights, p, Vec3::new(1.0, 0.0, 0.0)));
+        assert!(!ZeroCheatView::can_see_point_with_nv(
+            &lights,
+            p,
+            Vec3::new(1.0, 0.0, 0.0),
+            false
+        ));
+        // With nightvision or ghost dark vision: visible <= 34.0u, NOT visible at 35.0u (`F-024`).
+        assert!(ZeroCheatView::can_see_point_with_nv(
+            &lights,
+            p,
+            Vec3::new(34.0, 0.0, 0.0),
+            true
+        ));
+        assert!(!ZeroCheatView::can_see_point_with_nv(
+            &lights,
+            p,
+            Vec3::new(35.0, 0.0, 0.0),
+            true
+        ));
+        // Add light illuminating 1.0u -> now visible without nightvision.
+        lights.upsert_emitter(LightEmitter {
+            guid: Guid(1),
+            enabled: true,
+            pos: Vec3::ZERO,
+            radius: 4.0,
+            intensity: 0.8,
+            falloff: 0.5,
+            colour: [1.0, 1.0, 1.0],
+            disable_on_scene_removal: true,
+        });
+        assert!(ZeroCheatView::can_see_point(&lights, p, Vec3::new(1.0, 0.0, 0.0)));
+
+        // `web8` returns 0.0 immediately across all 8 rays when standing inside a hazard (`s = 0`).
+        let map = WorldMap::new(32, 32, world_tiles::GRASS);
+        let creep = GroundCreep::new(32, 32);
+        assert_eq!(
+            ZeroCheatView::compute_web8(&map, &creep, 0.0, 0.0, &[(0.0, 0.0, 5.0)]),
+            [0.0; 8]
+        );
+    }
+
+    #[test]
+    fn f008_f016_f018_strict_mask_validator_and_exact_fuel_tag_matching() {
+        let mut view = ZeroCheatView::default();
+        view.inv[0] = Some(ClientInvSlot {
+            guid: Guid(10),
+            slot_kind: InvSlotKind::Hands,
+            prefab: "lantern".to_owned(),
+            fuel_type: FuelTypeKind::None,
+            accepts_fuel_type: FuelTypeKind::Cave,
+            accepts_fuel_tags: vec!["CAVE".to_owned()],
+            equip_action: Some("UNEQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[3] = Some(ClientInvSlot {
+            guid: Guid(11),
+            slot_kind: InvSlotKind::Main,
+            prefab: "nitre".to_owned(),
+            fuel_type: FuelTypeKind::Burnable, // lossy category matches BURNABLE...
+            fuel_tag: Some("CHEMICAL".to_owned()), // ...but exact tag is CHEMICAL!
+            is_wet_fuel: true,
+            ..ClientInvSlot::default()
+        });
+        // F-018: CHEMICAL must NOT match BURNABLE, MUST match CHEMICAL with ADDWETFUEL when wet.
+        assert_eq!(
+            view.inv[3]
+                .as_ref()
+                .unwrap()
+                .fuel_action_for_tags(&["BURNABLE".to_owned()]),
+            None
+        );
+        assert_eq!(
+            view.inv[3]
+                .as_ref()
+                .unwrap()
+                .fuel_action_for_tags(&["BURNABLE".to_owned(), "CHEMICAL".to_owned()]),
+            Some("ADDWETFUEL")
+        );
+
+        // F-016: Non-0/1 mask byte rejected.
+        view.masks.move_mask[1] = 2;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.move_mask[1] = 1;
+
+        // F-016: verb_mask[3] = 0 with inv_equip_mask[0] = 1 disagrees -> rejected!
+        view.masks.inv_equip_mask[0] = 1;
+        view.masks.verb_mask[3] = 0;
+        assert!(validate_native_masks(&view).is_err());
+
+        // F-016: empty action string rejected even when verb_mask agrees!
+        view.inv[0].as_mut().unwrap().equip_action = Some("   ".to_owned());
+        view.masks.verb_mask[3] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.inv[0].as_mut().unwrap().equip_action = Some("UNEQUIP".to_owned());
+        assert!(validate_native_masks(&view).is_ok());
+
+        // F-008: busy player with verb enabled fails validation, cleared by apply_player_state_gates.
+        view.player.busy = true;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.apply_player_state_gates(&view.player);
+        view.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&view).is_ok());
+
+        // F-008: dead player only gets STOP & NONE.
+        view.player.busy = false;
+        view.player.alive = false;
+        view.masks.apply_player_state_gates(&view.player);
+        view.masks.recompute_verb_mask();
+        assert_eq!(view.masks.move_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(view.masks.verb_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(validate_native_masks(&view).is_ok());
+    }
 }

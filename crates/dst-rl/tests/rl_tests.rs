@@ -14,16 +14,17 @@ use dst_rl::{
     extract_native_zero_cheat_view, is_loopback_http_url, parse_map_predict_response,
     run_dst_save_session, run_mapunet_sim_trial, run_native_sim_trial,
     spawn_mapunet_sim_world_with_options, spawn_native_sim_world, translate_native_action,
-    ClientEntitySnap, ClientInvSlot, ClientRecipeSnap, ClientRpc, DstPoolObsSpec, DstSaveRunConfig,
-    EquipSlotKind, FoodTypeKind, FuelTypeKind, HeuristicFrontierOracle, HttpMapUNetOracle,
-    InvSlotKind, LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle, MapPredictRequest,
-    MapPredictResponse, NativeAction, NativeScenario, NativeVerb, ObsDelayRing, PoolScenario,
-    PrimaryActionKind, RankedFrontier, RlError, RpcDelayQueue, SavePopulationMode, SimPool,
-    SimPoolConfig, TargetPrediction, TaskConditioning, TaskMode, VisitedBranch, WitnessedPoiMemory,
-    ZeroCheatView, MAX_CLICK_RANGE, MAX_POOL_ENVS, NATIVE_V1_ENT_FEAT_DIM, NATIVE_V1_FLAT_ID_DIM,
-    NATIVE_V1_FLAT_MASK_DIM, NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_ID_ENT_ANIM_OFFSET,
-    NATIVE_V1_ID_ENT_PREFAB_OFFSET, NATIVE_V1_ID_INV_PREFAB_OFFSET, NATIVE_V1_ID_REC_NAME_OFFSET,
-    NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_MASK_CRAFT_OFFSET, NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
+    validate_native_masks, ClientEntitySnap, ClientInvSlot, ClientRecipeSnap, ClientRpc,
+    DstPoolObsSpec, DstSaveRunConfig, EquipSlotKind, FoodTypeKind, FuelTypeKind,
+    HeuristicFrontierOracle, HttpMapUNetOracle, InvSlotKind, LatencyConfig, LocalObstacle,
+    LuaMobileUNetOracle, MapOracle, MapPredictRequest, MapPredictResponse, NativeAction,
+    NativeScenario, NativeVerb, ObsDelayRing, PoolScenario, PrimaryActionKind, RankedFrontier,
+    RlError, RpcDelayQueue, SavePopulationMode, SimPool, SimPoolConfig, TargetPrediction,
+    TaskConditioning, TaskMode, VisitedBranch, WitnessedPoiMemory, ZeroCheatView,
+    DEFAULT_ENTITY_OBS_RANGE, MAX_CLICK_RANGE, MAX_POOL_ENVS, NATIVE_V1_ENT_FEAT_DIM,
+    NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM, NATIVE_V1_FLAT_OBS_DIM,
+    NATIVE_V1_ID_ENT_ANIM_OFFSET, NATIVE_V1_ID_ENT_PREFAB_OFFSET, NATIVE_V1_ID_INV_PREFAB_OFFSET,
+    NATIVE_V1_ID_REC_NAME_OFFSET, NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_MASK_CRAFT_OFFSET, NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
     NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET, NATIVE_V1_MASK_INV_DROP_OFFSET,
     NATIVE_V1_MASK_INV_EQUIP_OFFSET, NATIVE_V1_MASK_INV_USE_OFFSET, NATIVE_V1_MASK_MOVE_OFFSET,
     NATIVE_V1_MASK_VERB_OFFSET, NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET,
@@ -157,7 +158,13 @@ fn test_zero_cheat_fog_gating_darkness_nv_and_20u_rays() {
     assert_eq!(wit_pois.len(), 1);
     assert_eq!(wit_pois[0].prefab, "pighouse");
 
-    // Darkness vs molehat nightvision visibility.
+    // Darkness vs molehat nightvision visibility (`F-004`: NO 2u dark proximity exception; `F-024`: 34u cap).
+    let pitch_dark = LightWorld::new_dark();
+    assert!(!ZeroCheatView::can_see_point(
+        &pitch_dark,
+        Vec3::ZERO,
+        Vec3::new(1.0, 0.0, 0.0)
+    ));
     assert!(ZeroCheatView::can_see_point(
         &lights,
         Vec3::ZERO,
@@ -177,7 +184,7 @@ fn test_zero_cheat_fog_gating_darkness_nv_and_20u_rays() {
     assert!(!ZeroCheatView::can_see_point_with_nv(
         &lights,
         Vec3::ZERO,
-        Vec3::new(-60.0, 0.0, 0.0),
+        Vec3::new(-(DEFAULT_ENTITY_OBS_RANGE + 2.0), 0.0, 0.0),
         true
     ));
 
@@ -512,6 +519,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         slot_kind: InvSlotKind::Hands,
         prefab: "lantern".to_owned(),
         accepts_fuel_type: FuelTypeKind::Cave,
+        accepts_fuel_tags: vec!["CAVE".to_owned()],
         pct: 0.5,
         is_equippable: true,
         equip_slot: EquipSlotKind::Hands,
@@ -523,6 +531,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         slot_kind: InvSlotKind::Head,
         prefab: "minerhat".to_owned(),
         accepts_fuel_type: FuelTypeKind::Cave,
+        accepts_fuel_tags: vec!["CAVE".to_owned()],
         pct: 0.5,
         is_equippable: true,
         equip_slot: EquipSlotKind::Head,
@@ -534,6 +543,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         slot_kind: InvSlotKind::Main,
         prefab: "lightbulb".to_owned(),
         fuel_type: FuelTypeKind::Cave,
+        fuel_tag: Some("CAVE".to_owned()),
         is_edible: true,
         use_action: Some("EAT".to_owned()),
         ..ClientInvSlot::default()
@@ -543,6 +553,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         slot_kind: InvSlotKind::Main,
         prefab: "log".to_owned(),
         fuel_type: FuelTypeKind::Burnable,
+        fuel_tag: Some("BURNABLE".to_owned()),
         ..ClientInvSlot::default()
     });
     view.inv[5] = Some(ClientInvSlot {
@@ -560,6 +571,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         x: 2.0,
         z: 0.0,
         accepts_fuel_type: FuelTypeKind::Cave,
+        accepts_fuel_tags: vec!["CAVE".to_owned()],
         light_radius: 5.5,
         primary_action: Some("PICKUP".to_owned()),
         primary_kind: PrimaryActionKind::Pickup,
@@ -572,6 +584,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         x: -2.0,
         z: 0.0,
         accepts_fuel_type: FuelTypeKind::Burnable,
+        accepts_fuel_tags: vec!["BURNABLE".to_owned()],
         light_radius: 4.5,
         ..ClientEntitySnap::default()
     });
@@ -809,7 +822,7 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
         }]
     );
 
-    // Reject illegal move_dir, verb 9, cross-verb misuse (axe in INV_USE, bulb in INV_EQUIP), diagonal self-apply!
+    // Reject illegal move_dir, verb 9, cross-verb misuse, diagonal self-apply, AND `F-017` nonzero unused bytes!
     for bad in [
         NativeAction::move_only(9),
         NativeAction {
@@ -817,6 +830,36 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
             verb: 9,
             arg1: 0,
             arg2: 0,
+        },
+        NativeAction {
+            move_dir: 1,
+            verb: NativeVerb::None as u8,
+            arg1: 1, // F-017: unused arg1 must be 0
+            arg2: 0,
+        },
+        NativeAction {
+            move_dir: 1,
+            verb: NativeVerb::None as u8,
+            arg1: 0,
+            arg2: 2, // F-017: unused arg2 must be 0
+        },
+        NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::WorldPrimary as u8,
+            arg1: 0,
+            arg2: 1, // F-017: unused arg2 must be 0
+        },
+        NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: 5,
+            arg2: 3, // F-017: unused arg2 must be 0
+        },
+        NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::Craft as u8,
+            arg1: 0,
+            arg2: 1, // F-017: unused arg2 must be 0
         },
         NativeAction {
             move_dir: 0,
@@ -848,6 +891,33 @@ fn test_lag_comp_off_fifo_queue_obs_ring_and_native_9_verb_translator() {
             "expected illegal action {bad:?} to fail fast"
         );
     }
+
+    // `F-016` & `F-008`: strict mask validation rejects bytes > 1, verb/submask mismatch, empty action strings, and dead/busy violations!
+    assert!(validate_native_masks(&view).is_ok());
+    let mut bad_byte_view = view.clone();
+    bad_byte_view.masks.world_primary_mask[0] = 2;
+    assert!(validate_native_masks(&bad_byte_view).is_err());
+    let mut obs = vec![0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+    let mut ids = vec![0u32; NATIVE_V1_FLAT_ID_DIM];
+    let mut msk = vec![0u8; NATIVE_V1_FLAT_MASK_DIM];
+    assert!(encode_native_v1_into(&bad_byte_view, &mut obs, &mut ids, &mut msk).is_err());
+
+    let mut mismatch_view = view.clone();
+    mismatch_view.masks.verb_mask[NativeVerb::WorldPrimary as usize] = 0;
+    assert!(validate_native_masks(&mismatch_view).is_err());
+
+    let mut empty_act_view = view.clone();
+    empty_act_view.masks.inv_use_actions[3] = Some(String::new());
+    assert!(validate_native_masks(&empty_act_view).is_err());
+
+    let mut dead_view = view.clone();
+    dead_view.player.alive = false;
+    assert!(validate_native_masks(&dead_view).is_err());
+    dead_view.masks.apply_player_state_gates(&dead_view.player);
+    dead_view.masks.recompute_verb_mask();
+    assert!(validate_native_masks(&dead_view).is_ok());
+    assert_eq!(dead_view.masks.move_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(dead_view.masks.verb_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 // =========================================================================
@@ -1079,8 +1149,8 @@ fn test_f006_f007_f008_f009_f010_pool_darkness_auth_separation_and_tick_boundari
         assert!((pos0.0 - pos3.0).abs() < 1e-5 && (pos0.1 - pos3.1).abs() < 1e-5);
     }
 
-    // F-010: Exact tick-boundary delivery for delays 0, 1, 2 ticks.
-    let mut first_move_tick = [0usize; 3];
+    // F-010 & F-035: Exact tick-boundary delivery for delays 0, 1, 2 ticks (Option sentinel catches non-movement!).
+    let mut first_move_tick: [Option<usize>; 3] = [None; 3];
     for (delay_ticks, slot) in first_move_tick.iter_mut().enumerate() {
         let rtt_ms = (delay_ticks as f32) * (1000.0 / 30.0);
         let mut p = SimPool::new(SimPoolConfig {
@@ -1100,12 +1170,12 @@ fn test_f006_f007_f008_f009_f010_pool_darkness_auth_separation_and_tick_boundari
             p.step(&[NativeAction::move_only(1)], &mut r, &mut d)
                 .unwrap();
             if p.eval_player_pos(0).unwrap().0 > 1e-4 {
-                *slot = s;
+                *slot = Some(s);
                 break;
             }
         }
     }
-    assert_eq!(first_move_tick, [0, 1, 2]);
+    assert_eq!(first_move_tick, [Some(0), Some(1), Some(2)]);
 }
 
 #[test]
@@ -1692,11 +1762,39 @@ fn test_f076_r4_cli_rejects_data_dir_without_scripts_zip() {
             "/nonexistent",
         ][..],
         &["mapunet-trial", "--npz", "map.npz", "--data-dir", "/nonexistent"][..],
+        // `F-028`: `--replay` without `--scripts-zip` must also fail fast!
+        &[
+            "native-trial",
+            "--scenario",
+            "overworld-survival",
+            "--replay",
+            "out.dstreplay",
+        ][..],
+        &["mapunet-trial", "--npz", "map.npz", "--replay", "out.dstreplay"][..],
     ] {
         let out = std::process::Command::new(bin).args(args).output().unwrap();
-        assert!(!out.status.success());
+        assert!(
+            !out.status.success(),
+            "expected CLI rejection for {args:?}"
+        );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(stderr.contains("--scripts-zip"));
+        assert!(stderr.contains("--scripts-zip"), "stderr={stderr}");
+    }
+
+    // `F-029`: non-finite and negative latencies rejected cleanly by CLI subprocess!
+    for args in [
+        &["native-trial", "--latency-ms", "NaN"][..],
+        &["native-trial", "--latency-ms", "inf"][..],
+        &["native-trial", "--latency-ms", "-5.0"][..],
+        &["mapunet-trial", "--npz", "map.npz", "--rtt-ms", "NaN"][..],
+        &["mapunet-trial", "--npz", "map.npz", "--rtt-ms", "inf"][..],
+        &["mapunet-trial", "--npz", "map.npz", "--rtt-ms", "-1.0"][..],
+    ] {
+        let out = std::process::Command::new(bin).args(args).output().unwrap();
+        assert!(
+            !out.status.success(),
+            "F-029: expected CLI rejection for {args:?}"
+        );
     }
 }
 
@@ -1710,7 +1808,7 @@ fn test_native_v1_real_dst_component_inventory_overflow_and_molehat_nv() {
         skip_or_fail_live("native_v1 component inventory extraction: scripts.zip not found");
         return;
     };
-    let (mut sim, pg) = spawn_native_sim_world(
+    let (mut sim, pg, _staged) = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -1856,7 +1954,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         skip_or_fail_live("native_v1 all 9 verbs real DST Lua test: scripts.zip not found");
         return;
     };
-    let (mut sim, pg) = spawn_native_sim_world(
+    let (mut sim, pg, _staged) = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -2300,7 +2398,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     // A. 2-Tier Ruins Entity Eviction Immunity + `is_aggroed` vs dormant `is_hostile`
     //    + `effect_radius` + Zero Ground `fuel_pct` Leak!
     // -------------------------------------------------------------------------
-    let (mut sim, pg) = spawn_native_sim_world(
+    let (mut sim, pg, _staged) = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -2400,28 +2498,82 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
         v.env.web8[6]
     );
 
-    // Trap 5 (Zero ground `fuel_pct` leak): 95% full campfire vs 15% low campfire BOTH expose
-    // `accepts_fuel_type == Burnable` and legal `INV_APPLY_WORLD` `ADDFUEL` purely from replicated tags!
-    let log_slot = v
+    // Trap 5 & `F-034` (Zero ground `fuel_pct` leak): observe the SAME campfire at BOTH 95% AND
+    // 15% fuel with identical replicated `BURNABLE_fueled` tag — MUST produce identical `ADDFUEL`
+    // mask, registered action, and identical `accepts_fuel_type` / `accepts_fuel_tags`!
+    let log_slot_95 = v
         .inv
         .iter()
         .position(|o| o.as_ref().is_some_and(|s| s.prefab == "log"))
         .unwrap();
-    let fire_idx = v
+    let fire_idx_95 = v
         .entities
         .iter()
         .position(|e| e.guid == Guid(fire_guid))
         .unwrap();
-    assert_eq!(v.entities[fire_idx].accepts_fuel_type, FuelTypeKind::Burnable);
     assert_eq!(
-        v.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + fire_idx],
+        v.entities[fire_idx_95].accepts_fuel_type,
+        FuelTypeKind::Burnable
+    );
+    assert_eq!(
+        v.entities[fire_idx_95].accepts_fuel_tags,
+        vec!["BURNABLE".to_owned()]
+    );
+    assert_eq!(
+        v.masks.inv_apply_world_mask[log_slot_95 * NATIVE_V1_MAX_ENT_SLOTS + fire_idx_95],
         1
+    );
+    assert_eq!(
+        v.masks
+            .inv_apply_world_actions
+            .get(&(log_slot_95 as u8, fire_idx_95 as u8))
+            .map(String::as_str),
+        Some("ADDFUEL")
+    );
+
+    // Now drop the SAME campfire down to 15% fuel and re-extract!
+    sim.host()
+        .lua()
+        .load("local g = ...; Ents[g].components.fueled:SetPercent(0.15)")
+        .call::<()>(fire_guid)
+        .unwrap();
+    sim.step_tick().unwrap();
+    let v_15 =
+        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let log_slot_15 = v_15
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "log"))
+        .unwrap();
+    let fire_idx_15 = v_15
+        .entities
+        .iter()
+        .position(|e| e.guid == Guid(fire_guid))
+        .unwrap();
+    assert_eq!(
+        v_15.entities[fire_idx_15].accepts_fuel_type,
+        v.entities[fire_idx_95].accepts_fuel_type
+    );
+    assert_eq!(
+        v_15.entities[fire_idx_15].accepts_fuel_tags,
+        v.entities[fire_idx_95].accepts_fuel_tags
+    );
+    assert_eq!(
+        v_15.masks.inv_apply_world_mask[log_slot_15 * NATIVE_V1_MAX_ENT_SLOTS + fire_idx_15],
+        1
+    );
+    assert_eq!(
+        v_15.masks
+            .inv_apply_world_actions
+            .get(&(log_slot_15 as u8, fire_idx_15 as u8))
+            .map(String::as_str),
+        Some("ADDFUEL")
     );
 
     // -------------------------------------------------------------------------
-    // B. Caves Darkness + `molehat` `has_nightvision` + `light8` + Non-Networked/Limbo/Classified
+    // B. Caves Darkness + `molehat` `has_nightvision` + `light8` + Non-Networked/Limbo/Classified/NOCLICK (`F-033`)
     // -------------------------------------------------------------------------
-    let (mut cave_sim, cpg) = spawn_native_sim_world(
+    let (mut cave_sim, cpg, _c_staged) = spawn_native_sim_world(
         NativeScenario::CavesSurvival,
         &zip_path,
         None,
@@ -2430,34 +2582,46 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
         None,
     )
     .unwrap();
-    cave_sim
-        .host()
-        .lua()
-        .load(
-            r#"
-            local p = Ents[...]
-            LoadPrefabFile("hats")
-            local sp = SpawnPrefab("spider_warrior")
-            assert(sp, "spawn dark spider_warrior")
-            sp.Transform:SetPosition(24.0, 0, 0)
+    let (pos_ctrl_guid, non_net_guid, cls_guid, limbo_guid, noclick_guid): (u32, u32, u32, u32, u32) =
+        cave_sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local p = Ents[...]
+                LoadPrefabFile("hats")
+                local sp = SpawnPrefab("spider_warrior")
+                assert(sp, "spawn dark spider_warrior")
+                sp.Transform:SetPosition(24.0, 0, 0)
 
-            local mh = SpawnPrefab("molehat")
-            assert(mh, "spawn molehat")
-            p.components.inventory:GiveItem(mh)
+                local mh = SpawnPrefab("molehat")
+                assert(mh, "spawn molehat")
+                p.components.inventory:GiveItem(mh)
 
-            -- Non-networked, CLASSIFIED, and INLIMBO entities right beside Wilson MUST NOT leak!
-            local e1 = CreateEntity()
-            e1.prefab = "secret_server_ctrl"; e1.entity:AddTransform(); e1.Transform:SetPosition(1, 0, 0)
-            local e2 = CreateEntity()
-            e2.prefab = "secret_classified"; e2.entity:AddTransform(); e2.entity:AddNetwork()
-            e2.Transform:SetPosition(1.5, 0, 0); e2:AddTag("CLASSIFIED")
-            local e3 = CreateEntity()
-            e3.prefab = "secret_limbo"; e3.entity:AddTransform(); e3.entity:AddNetwork()
-            e3.Transform:SetPosition(2.0, 0, 0); e3:AddTag("INLIMBO")
-            "#,
-        )
-        .call::<()>(cpg.0)
-        .unwrap();
+                -- `F-033`: Explicitly set native Rust entity prefab names AND spawn a positive visible
+                -- control entity with identical setup BEFORE adding exclusion flags/tags!
+                local function make_probe(name, x, with_net)
+                    local e = CreateEntity()
+                    e.prefab = name
+                    e.entity:SetPrefabName(name)
+                    e.entity:AddTransform()
+                    if with_net then e.entity:AddNetwork() end
+                    e.Transform:SetPosition(x, 0, 0)
+                    return e
+                end
+                local e_pos = make_probe("visible_probe_ctrl", 1.0, true)
+                local e1 = make_probe("secret_server_ctrl", 1.1, false)
+                local e2 = make_probe("secret_classified", 1.2, true)
+                e2:AddTag("CLASSIFIED")
+                local e3 = make_probe("secret_limbo", 1.3, true)
+                e3:AddTag("INLIMBO")
+                local e4 = make_probe("secret_noclick", 1.4, true)
+                e4:AddTag("NOCLICK")
+                return e_pos.GUID, e1.GUID, e2.GUID, e3.GUID, e4.GUID
+                "#,
+            )
+            .call(cpg.0)
+            .unwrap();
     cave_sim.step_tick().unwrap();
 
     let mut mem = WitnessedPoiMemory::default();
@@ -2471,9 +2635,29 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     .unwrap();
     assert!(vc_dark.env.is_caves);
     assert!(!vc_dark.player.has_nightvision);
-    for forbidden in ["secret_server_ctrl", "secret_classified", "secret_limbo"] {
-        assert!(!vc_dark.entities.iter().any(|e| e.prefab == forbidden));
-        assert!(!vc_dark.witnessed_pois.iter().any(|p| p.prefab == forbidden));
+    // `F-033` positive control MUST appear in BOTH `entities` AND `witnessed_pois`!
+    assert!(
+        vc_dark.entities.iter().any(|e| e.guid == Guid(pos_ctrl_guid) && e.prefab == "visible_probe_ctrl"),
+        "F-033 positive visible control must appear in extracted entities"
+    );
+    assert!(
+        vc_dark.witnessed_pois.iter().any(|p| p.prefab == "visible_probe_ctrl"),
+        "F-033 positive visible control must appear in witnessed_pois"
+    );
+    for (forbidden_guid, forbidden) in [
+        (non_net_guid, "secret_server_ctrl"),
+        (cls_guid, "secret_classified"),
+        (limbo_guid, "secret_limbo"),
+        (noclick_guid, "secret_noclick"),
+    ] {
+        assert!(
+            !vc_dark.entities.iter().any(|e| e.guid == Guid(forbidden_guid) || e.prefab == forbidden),
+            "F-033/F-024: {forbidden} must be excluded from entities"
+        );
+        assert!(
+            !vc_dark.witnessed_pois.iter().any(|p| p.prefab == forbidden),
+            "F-033/F-024: {forbidden} must be excluded from witnessed_pois"
+        );
     }
     assert!(
         !vc_dark.entities.iter().any(|e| e.prefab == "spider_warrior"),
@@ -2522,7 +2706,7 @@ fn test_native_v1_real_sim_trial_and_replay_export() {
     };
     let owned_dir = OwnedTempDir::create_unique("dst_rl_native_v1_trial");
     let replay_out = owned_dir.path().join("native_v1_spider.dstreplay");
-    let (mut sim, pg) = spawn_native_sim_world(
+    let (mut sim, pg, staged) = spawn_native_sim_world(
         NativeScenario::SpiderCombat,
         &zip_path,
         None,
@@ -2540,9 +2724,10 @@ fn test_native_v1_real_sim_trial_and_replay_export() {
         30,
         2,
         TaskConditioning {
-            mode: TaskMode::FightClear,
+            mode: NativeScenario::SpiderCombat.default_task_mode(),
             waypoint: None,
         },
+        staged,
         |view| {
             if let Some((idx, ent)) = view
                 .entities
@@ -2597,7 +2782,7 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
 
     let owned_dir = OwnedTempDir::create_unique("dst_rl_t6_mapunet");
     let replay_out = owned_dir.path().join("rl_t6_mapunet_surface.dstreplay");
-    let (mut sim, pg) = spawn_mapunet_sim_world_with_options(
+    let (mut sim, pg, staged) = spawn_mapunet_sim_world_with_options(
         &zip_path,
         None,
         require_live_tests(),
@@ -2618,6 +2803,7 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
         20,
         6,
         10,
+        staged,
     )
     .unwrap();
     assert_eq!(sum.oracle_queries, 2);
@@ -2642,7 +2828,7 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
         return;
     }
 
-    let (mut sim, pg) = spawn_mapunet_sim_world_with_options(
+    let (mut sim, pg, staged) = spawn_mapunet_sim_world_with_options(
         &zip_path,
         None,
         require_live_tests(),
@@ -2678,6 +2864,7 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
         10,
         6,
         5,
+        staged,
     )
     .unwrap();
     assert!(sum.oracle_queries >= 2);
@@ -2690,7 +2877,7 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
         skip_or_fail_live("F-069 empty MapUNet replan test: scripts.zip not found locally");
         return;
     };
-    let (mut sim, pg) = spawn_native_sim_world(
+    let (mut sim, pg, staged) = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -2753,6 +2940,7 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
         10,
         4,
         5,
+        staged,
     )
     .unwrap();
     assert!(sum.oracle_queries >= 2);
@@ -2765,6 +2953,1131 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
             && end_view.player.vz.abs() < 0.05
     );
     assert!(sum.travel_distance_u > 2.0 && sum.travel_distance_u < 6.0);
+}
+
+// =========================================================================
+// 13b. Round 1 Codex Regression Suite (Pool Dynamics, Anti-Farm, Backpack,
+//      Lights, Split-Stack Craft, Yaw, F-001/F-004/F-005/F-007/F-008/F-018/F-019/F-020)
+// =========================================================================
+
+fn step_compass_toward(dx: f32, dz: f32) -> u8 {
+    if dx.hypot(dz) < 1e-4 {
+        return 0;
+    }
+    let mut ang = dz.atan2(dx);
+    if ang < 0.0 {
+        ang += std::f32::consts::TAU;
+    }
+    (((ang / std::f32::consts::FRAC_PI_4).round() as usize) % 8) as u8 + 1
+}
+
+#[test]
+fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_unused_bytes() {
+    let mut r = [0.0f32; 1];
+    let mut d = [0u8; 1];
+
+    // -------------------------------------------------------------------------
+    // A. `F-009`: SpiderCombat — aggroed spider chases Wilson, telegraphs attack,
+    //    deals armor-mitigated damage, degrades armor; killing spider triggers `done == 1`!
+    // -------------------------------------------------------------------------
+    let mut sp_pool = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::SpiderCombat,
+        base_seed: 42,
+        ticks_per_step: 1,
+        max_episode_steps: 400,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    let armor_pct_0 = sp_pool.env_view(0).unwrap().inv[1].as_ref().unwrap().pct;
+    let mut saw_telegraph = false;
+    let mut took_damage = false;
+    for _ in 0..160 {
+        sp_pool
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+        let v = sp_pool.env_view(0).unwrap();
+        if v.entities.iter().any(|e| e.prefab == "spider" && e.attacking) {
+            saw_telegraph = true;
+        }
+        if sp_pool.eval_player_hp(0).unwrap() < 150.0 {
+            took_damage = true;
+            break;
+        }
+    }
+    assert!(saw_telegraph, "F-009: aggroed spider must telegraph attack in ent_obs");
+    assert!(took_damage, "F-009: aggroed spider must deal real damage to standing Wilson");
+    let armor_pct_after = sp_pool.env_view(0).unwrap().inv[1].as_ref().unwrap().pct;
+    assert!(
+        armor_pct_after <= armor_pct_0,
+        "F-009: taking damage must degrade or not increase armor pct"
+    );
+
+    // Fight spider to death -> SpiderCombat terminates on combat victory (`done == 1`)!
+    let mut combat_won = false;
+    for _ in 0..120 {
+        let v = sp_pool.env_view(0).unwrap();
+        let act = if let Some((idx, ent)) = v
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(i, e)| e.prefab == "spider" && v.masks.world_primary_mask[*i] != 0)
+        {
+            let dist = (ent.x - v.player.x).hypot(ent.z - v.player.z);
+            if dist <= 2.8 {
+                NativeAction {
+                    move_dir: 0,
+                    verb: NativeVerb::WorldPrimary as u8,
+                    arg1: idx as u8,
+                    arg2: 0,
+                }
+            } else {
+                NativeAction::move_only(step_compass_toward(ent.x - v.player.x, ent.z - v.player.z))
+            }
+        } else {
+            NativeAction::move_only(0)
+        };
+        sp_pool.step(&[act], &mut r, &mut d).unwrap();
+        if d[0] == 1 {
+            combat_won = true;
+            break;
+        }
+    }
+    assert!(combat_won, "F-009: killing encounter spider must terminate SpiderCombat");
+
+    // -------------------------------------------------------------------------
+    // B. `F-009` + `F-013`: AncientGuardian — stowed lantern & picked-up ground lantern BOTH
+    //    illuminate Wilson; turning off light in pitch dark triggers Charlie strike at 120 ticks!
+    // -------------------------------------------------------------------------
+    let mut ag_pool = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::AncientGuardian,
+        base_seed: 9,
+        ticks_per_step: 1,
+        max_episode_steps: 500,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    // Equip stowed lantern (slot 3 -> hands slot 0), then turn off ground lantern -> STILL lit!
+    ag_pool
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 3, // stowed lantern
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    assert!(
+        ag_pool.env_view(0).unwrap().inv[0]
+            .as_ref()
+            .is_some_and(|s| s.prefab == "lantern" && s.light_active && s.light_radius > 0.0),
+        "F-013: equipping stowed Guardian lantern must activate light with positive radius"
+    );
+    let gl_idx = ag_pool
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "lantern")
+        .unwrap() as u8;
+    ag_pool
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: gl_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    assert!(
+        ag_pool.env_view(0).unwrap().player.in_light,
+        "F-013: Wilson wearing stowed Guardian lantern must remain in_light after turning off ground lantern"
+    );
+
+    // Now test picking up the ground lantern on a fresh AG env & equipping it (`F-013`)!
+    let mut ag_pick = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::AncientGuardian,
+        base_seed: 9,
+        ticks_per_step: 1,
+        max_episode_steps: 500,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    let gl_idx2 = ag_pick
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "lantern")
+        .unwrap() as u8;
+    ag_pick
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldPrimary as u8,
+                arg1: gl_idx2,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    // Picked-up lantern landed in a main slot (distinct from stowed lantern in slot 3).
+    let picked_slot = ag_pick
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .enumerate()
+        .find(|(i, o)| *i > 3 && o.as_ref().is_some_and(|s| s.prefab == "lantern"))
+        .map(|(i, _)| i as u8)
+        .expect("picked up ground lantern must be in main slot > 3");
+    ag_pick
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: picked_slot,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    assert!(
+        ag_pick.env_view(0).unwrap().player.in_light,
+        "F-013: equipping picked-up Guardian ground lantern must illuminate Wilson"
+    );
+
+    // `F-010` (CavesSurvival single-harvest `flower_cave` extinguishes light & removes `PICK` mask)
+    // + `F-009` (Charlie darkness strike after 120 continuous pitch-dark ticks)!
+    let mut cave_dark = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::CavesSurvival,
+        base_seed: 19,
+        ticks_per_step: 1,
+        max_episode_steps: 400,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    // Walk close to flower_cave (3.5, 1.5) and PICK it once -> gains +0.15, yields lightbulb, extinguishes light!
+    for _ in 0..40 {
+        let v = cave_dark.env_view(0).unwrap();
+        let Some(flw) = v.entities.iter().find(|e| e.prefab == "flower_cave") else {
+            break;
+        };
+        if (flw.x - v.player.x).hypot(flw.z - v.player.z) <= 2.5 {
+            break;
+        }
+        cave_dark
+            .step(
+                &[NativeAction::move_only(step_compass_toward(
+                    flw.x - v.player.x,
+                    flw.z - v.player.z,
+                ))],
+                &mut r,
+                &mut d,
+            )
+            .unwrap();
+    }
+    let flw_idx = cave_dark
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "flower_cave")
+        .unwrap() as u8;
+    cave_dark
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldPrimary as u8,
+                arg1: flw_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    assert!((r[0] - 0.15).abs() < 1e-4, "F-010: first PICK flower_cave should grant +0.15");
+    // Repeat PICK must be masked illegal!
+    if let Some(flw_after_idx) = cave_dark
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "flower_cave")
+    {
+        assert_eq!(
+            cave_dark.env_view(0).unwrap().masks.world_primary_mask[flw_after_idx],
+            0,
+            "F-010: already-picked flower_cave must mask out PICK"
+        );
+    }
+
+    // Unequip lantern (slot 0) -> instant pitch darkness (`!in_light`) -> wait 125 ticks for Charlie!
+    cave_dark
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 0, // UNEQUIP lantern
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    assert!(!cave_dark.env_view(0).unwrap().player.in_light);
+    let mut charlie_hit = false;
+    for _ in 0..130 {
+        cave_dark
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+        if cave_dark.eval_player_hp(0).unwrap() <= 55.0 {
+            charlie_hit = true;
+            break;
+        }
+    }
+    assert!(
+        charlie_hit,
+        "F-009: standing in continuous pitch darkness >= 120 ticks must trigger Charlie 100-dmg hit (hp={:?})",
+        cave_dark.eval_player_hp(0)
+    );
+
+    // -------------------------------------------------------------------------
+    // C. `F-009` (Hunger + survival non-termination on mob clear) + `F-010` (anti-farming)
+    //    + `F-011` (GUID-bound backpack) + `F-012` (buffered stop) + `F-013` (crafted torch)
+    //    + `F-021` (split-stack craft) + `F-022` (native yaw) + `F-023` (obstacle radius)
+    // -------------------------------------------------------------------------
+    let mut ow = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::OverworldSurvival,
+        base_seed: 7,
+        ticks_per_step: 1,
+        max_episode_steps: 500,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+
+    // `F-023`: evergreen (`phys_radius = 0.5`) has `local_obstacles` radius == `0.5` (NOT `1.0`).
+    assert!(
+        ow.env_view(0)
+            .unwrap()
+            .local_obstacles
+            .iter()
+            .all(|o| (o.radius - 0.5).abs() < 1e-4),
+        "F-023: pool obstacle radius must use max(phys_radius, 0.5), got {:?}",
+        ow.env_view(0).unwrap().local_obstacles
+    );
+
+    // `F-022`: Native yaw parity (`atan2(-dz, dx)` matching `simulation.rs:527`) across all 8 dirs!
+    for dir in 1..=8u8 {
+        ow.step(&[NativeAction::move_only(dir)], &mut r, &mut d)
+            .unwrap();
+        let (dx, dz) = dst_rl::move_dir_to_vec(dir);
+        let expected_deg = (-dz).atan2(dx).to_degrees();
+        let got_deg = ow.env_view(0).unwrap().player.rot_deg;
+        let diff = (got_deg - expected_deg).abs();
+        assert!(
+            diff < 1e-3 || (diff - 360.0).abs() < 1e-3,
+            "F-022: dir {dir} expected rot_deg={expected_deg}, got={got_deg}"
+        );
+    }
+
+    // `F-009`: Hunger drains steadily every tick!
+    assert!(
+        ow.eval_player_hunger(0).unwrap() < 150.0,
+        "F-009: Wilson hunger must drain over ticks"
+    );
+
+    // `F-012`: DirectWalking East, then buffered INV_USE (EAT carrot) MUST zero player velocity!
+    ow.step(&[NativeAction::move_only(1)], &mut r, &mut d)
+        .unwrap();
+    assert!(ow.env_view(0).unwrap().player.vx > 1.0);
+    let carrot_slot = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "carrot"))
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 1, // ignored on buffered INV_USE
+            verb: NativeVerb::InvUse as u8,
+            arg1: carrot_slot,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    let v_after_eat = ow.env_view(0).unwrap();
+    assert!(
+        v_after_eat.player.vx.abs() < 1e-5
+            && v_after_eat.player.vz.abs() < 1e-5
+            && !v_after_eat.player.moving,
+        "F-012: buffered INV_USE must stop prior direct walking velocity"
+    );
+
+    // `F-011`: Backpack GUID-bound overflow storage!
+    assert_eq!(
+        ow.env_view(0).unwrap().inv[18]
+            .as_ref()
+            .map(|s| s.prefab.as_str()),
+        Some("dragonpie")
+    );
+    // 1. Unequip backpack (slot 2) -> slot 18 dragonpie becomes inaccessible!
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: 2,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    assert!(
+        ow.env_view(0).unwrap().inv[18].is_none()
+            && ow.env_view(0).unwrap().masks.inv_use_mask[18] == 0,
+        "F-011: unequipping backpack must hide overflow slot 18 dragonpie"
+    );
+    // 2. Drop backpack from main slot -> pick up -> re-equip -> dragonpie RESTORED!
+    let bp_main_slot = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "backpack"))
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvDrop as u8,
+            arg1: bp_main_slot,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    let bp_ent_idx = ow
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "backpack")
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::WorldPrimary as u8,
+            arg1: bp_ent_idx,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    // `F-010`: picking up player-dropped backpack MUST yield 0.0 reward!
+    assert_eq!(
+        r[0], 0.0,
+        "F-010: picking up a player-dropped item must grant 0.0 reward, got {}",
+        r[0]
+    );
+    let bp_main_slot2 = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "backpack"))
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: bp_main_slot2,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    assert_eq!(
+        ow.env_view(0).unwrap().inv[18]
+            .as_ref()
+            .map(|s| s.prefab.as_str()),
+        Some("dragonpie"),
+        "F-011: re-equipping dropped backpack must restore dragonpie"
+    );
+    // 3. Drop backpack DIRECTLY from body slot 2 -> pick up -> re-equip -> STILL restored!
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvDrop as u8,
+            arg1: 2,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    assert!(ow.env_view(0).unwrap().inv[18].is_none());
+    let bp_ent_idx2 = ow
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "backpack")
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::WorldPrimary as u8,
+            arg1: bp_ent_idx2,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    let bp_main_slot3 = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "backpack"))
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: bp_main_slot3,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    assert_eq!(
+        ow.env_view(0).unwrap().inv[18]
+            .as_ref()
+            .map(|s| s.prefab.as_str()),
+        Some("dragonpie"),
+        "F-011: dropping equipped backpack directly from slot 2 must preserve contents"
+    );
+
+    // `F-021` + `F-013`: Split twigs(2) into two twigs(1) stacks via single drop + pickup, then CRAFT torch + EQUIP!
+    let twigs_slot = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "twigs"))
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvDrop as u8,
+            arg1: twigs_slot,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    let twigs_ent = ow
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "twigs")
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::WorldPrimary as u8,
+            arg1: twigs_ent,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    // Confirm we truly have 2 separate single-item twig stacks AND craft_mask[0] == 1!
+    let twig_stacks: Vec<u32> = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .flatten()
+        .filter(|s| s.prefab == "twigs")
+        .map(|s| s.count)
+        .collect();
+    assert_eq!(twig_stacks, vec![1, 1], "expected two split single-twig stacks");
+    assert_eq!(ow.env_view(0).unwrap().masks.craft_mask[0], 1);
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::Craft as u8,
+            arg1: 0,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    let torch_slot = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "torch"))
+        .expect("F-021: crafting torch across split twig stacks must succeed") as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: torch_slot,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+    assert!(
+        ow.env_view(0).unwrap().inv[0]
+            .as_ref()
+            .is_some_and(|s| s.prefab == "torch" && s.light_active && s.light_radius >= 2.5),
+        "F-013: equipping crafted torch must activate light (radius >= 2.5)"
+    );
+    // Re-equip axe for chopping test!
+    let axe_slot = ow
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "axe"))
+        .unwrap() as u8;
+    ow.step(
+        &[NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: axe_slot,
+            arg2: 0,
+        }],
+        &mut r,
+        &mut d,
+    )
+    .unwrap();
+
+    // `F-010`: Walk to evergreen, chop until depleted -> intermediate swings yield 0.0, final hit
+    // removes tree (+0.2) and spawns log; unequipping axe hides CHOP action!
+    for _ in 0..80 {
+        let v = ow.env_view(0).unwrap();
+        let Some(tree) = v.entities.iter().find(|e| e.prefab == "evergreen") else {
+            break;
+        };
+        let dist = (tree.x - v.player.x).hypot(tree.z - v.player.z);
+        if dist <= 2.5 {
+            break;
+        }
+        ow.step(
+            &[NativeAction::move_only(step_compass_toward(
+                tree.x - v.player.x,
+                tree.z - v.player.z,
+            ))],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    }
+    let mut tree_chops = 0u32;
+    let mut tree_completion_reward = 0.0f32;
+    while let Some(tree_idx) = ow
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "evergreen")
+    {
+        ow.step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldPrimary as u8,
+                arg1: tree_idx as u8,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+        tree_chops += 1;
+        tree_completion_reward += r[0];
+        if tree_chops < 5 {
+            assert_eq!(r[0], 0.0, "F-010: partial chop swing must not farm reward");
+        }
+        assert!(tree_chops <= 6, "F-010: evergreen must deplete in finite hits");
+    }
+    assert_eq!(tree_chops, 5);
+    assert!((tree_completion_reward - 0.2).abs() < 1e-4);
+    assert!(ow
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .any(|e| e.prefab == "log"));
+
+    // `F-009`: Kill spider in OverworldSurvival -> MUST NOT terminate survival episode (`d[0] == 0`)!
+    let mut killed_ow_spider = false;
+    for _ in 0..200 {
+        let v = ow.env_view(0).unwrap();
+        if ow.eval_alive_mob_count(0) == Some(0) {
+            killed_ow_spider = true;
+            break;
+        }
+        let act = if let Some((idx, sp)) = v
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(i, e)| e.prefab == "spider" && v.masks.world_primary_mask[*i] != 0)
+        {
+            let dist = (sp.x - v.player.x).hypot(sp.z - v.player.z);
+            if dist <= 2.8 {
+                NativeAction {
+                    move_dir: 0,
+                    verb: NativeVerb::WorldPrimary as u8,
+                    arg1: idx as u8,
+                    arg2: 0,
+                }
+            } else {
+                NativeAction::move_only(step_compass_toward(sp.x - v.player.x, sp.z - v.player.z))
+            }
+        } else {
+            NativeAction::move_only(0)
+        };
+        ow.step(&[act], &mut r, &mut d).unwrap();
+        assert_eq!(
+            d[0], 0,
+            "F-009: OverworldSurvival must NOT terminate when all mobs die!"
+        );
+    }
+    assert!(killed_ow_spider && ow.eval_alive_mob_count(0) == Some(0));
+
+    // `F-017`: Atomic batch rejection on nonzero unused action byte leaves env 0 unmutated!
+    let mut batch_pool = SimPool::new(SimPoolConfig {
+        num_envs: 2,
+        scenario: PoolScenario::OverworldSurvival,
+        base_seed: 101,
+        ticks_per_step: 1,
+        max_episode_steps: 50,
+        latency: LatencyConfig::headless_zero(),
+    })
+    .unwrap();
+    let pos0_before = batch_pool.eval_player_pos(0);
+    let mut br = [0.0f32; 2];
+    let mut bd = [0u8; 2];
+    let bad_batch = [
+        NativeAction::move_only(1),
+        NativeAction {
+            move_dir: 1,
+            verb: NativeVerb::None as u8,
+            arg1: 1, // illegal nonzero unused arg1
+            arg2: 0,
+        },
+    ];
+    assert!(batch_pool.step(&bad_batch, &mut br, &mut bd).is_err());
+    assert_eq!(batch_pool.eval_player_pos(0), pos0_before);
+}
+
+#[test]
+fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("R1 real DST regressions: scripts.zip not found");
+        return;
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. `F-001`: `native-trial` & `mapunet-trial` replay no-clobber protection
+    //    (direct scripts_zip alias, existing file, hard link, Unix symlink, post-start drop cleanup)
+    // -------------------------------------------------------------------------
+    let owned_dir = OwnedTempDir::create_unique("dst_rl_f001_noclobber");
+    let zip_len_before = std::fs::metadata(&zip_path).unwrap().len();
+    assert!(
+        spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            42,
+            Some(zip_path.clone()),
+        )
+        .is_err(),
+        "F-001: --replay aliasing --scripts-zip must fail before opening recorder"
+    );
+    assert_eq!(std::fs::metadata(&zip_path).unwrap().len(), zip_len_before);
+
+    let existing = owned_dir.path().join("existing.dstreplay");
+    let sentinel = b"DO_NOT_TRUNCATE_SENTINEL_BYTES";
+    std::fs::write(&existing, sentinel).unwrap();
+    let hardlink = owned_dir.path().join("hardlink.dstreplay");
+    std::fs::hard_link(&existing, &hardlink).unwrap();
+
+    for forbidden in [&existing, &hardlink] {
+        assert!(
+            spawn_native_sim_world(
+                NativeScenario::OverworldSurvival,
+                &zip_path,
+                None,
+                require_live_tests(),
+                42,
+                Some(forbidden.clone()),
+            )
+            .is_err(),
+            "F-001: --replay pointing to existing file/hardlink must fail"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+    }
+
+    #[cfg(unix)]
+    {
+        let symlink_dst = owned_dir.path().join("symlink_out.dstreplay");
+        std::os::unix::fs::symlink(&existing, &symlink_dst).unwrap();
+        assert!(
+            spawn_native_sim_world(
+                NativeScenario::OverworldSurvival,
+                &zip_path,
+                None,
+                require_live_tests(),
+                42,
+                Some(symlink_dst),
+            )
+            .is_err(),
+            "F-001: --replay symlink must fail"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+    }
+
+    // Drop staged replay without publishing -> destination must NOT exist & no leftover staging!
+    let unpublished = owned_dir.path().join("unpublished.dstreplay");
+    {
+        let (_sim, _pg, _staged) = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            42,
+            Some(unpublished.clone()),
+        )
+        .unwrap();
+    }
+    assert!(
+        !unpublished.exists(),
+        "F-001: dropping StagedReplay without publish must leave destination absent"
+    );
+
+    // `mapunet-trial` replay no-clobber: reject aliasing `.npz` and existing files without mutating bytes!
+    let npz_path = sibling_dst_mcp_root().join(".local/map_dataset/surface/map_00000.npz");
+    if npz_path.is_file() {
+        let npz_len_before = std::fs::metadata(&npz_path).unwrap().len();
+        assert!(
+            spawn_mapunet_sim_world_with_options(
+                &zip_path,
+                None,
+                require_live_tests(),
+                &npz_path,
+                42,
+                Some(npz_path.clone()),
+            )
+            .is_err(),
+            "F-001: mapunet-trial --replay aliasing .npz must fail before opening recorder"
+        );
+        assert_eq!(std::fs::metadata(&npz_path).unwrap().len(), npz_len_before);
+        assert!(
+            spawn_mapunet_sim_world_with_options(
+                &zip_path,
+                None,
+                require_live_tests(),
+                &npz_path,
+                42,
+                Some(existing.clone()),
+            )
+            .is_err(),
+            "F-001: mapunet-trial --replay pointing to existing file must fail"
+        );
+        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. `F-004`: Pitch dark 1.0u spider is INVISIBLE without nightvision (NO 2u dark exception!)
+    // -------------------------------------------------------------------------
+    let (mut cave_sim, cpg, _) = spawn_native_sim_world(
+        NativeScenario::CavesSurvival,
+        &zip_path,
+        None,
+        require_live_tests(),
+        768999,
+        None,
+    )
+    .unwrap();
+    let dark_sp_guid: u32 = cave_sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            LoadPrefabFile("hats")
+            -- Remove all carried lights and world lights so Wilson stands in pitch darkness!
+            local eq = p.components.inventory:Unequip(EQUIPSLOTS.HANDS)
+            if eq then eq:Remove() end
+            for _, e in pairs(Ents) do
+                if e ~= p and e:IsValid() and (e.prefab == "flower_cave" or e.prefab == "lantern") then
+                    e:Remove()
+                end
+            end
+            local px, _, pz = p.Transform:GetWorldPosition()
+            local sp = SpawnPrefab("spider")
+            assert(sp, "spawn close dark spider")
+            sp.Transform:SetPosition(px + 1.0, 0, pz)
+            local mh = SpawnPrefab("molehat")
+            assert(mh, "spawn molehat")
+            p.components.inventory:GiveItem(mh)
+            return sp.GUID
+            "#,
+        )
+        .call(cpg.0)
+        .unwrap();
+    cave_sim.step_tick().unwrap();
+    let mut dark_mem = WitnessedPoiMemory::default();
+    let v_pitch_dark = extract_native_zero_cheat_view(
+        &cave_sim,
+        cpg,
+        Some(&mut dark_mem),
+        0,
+        TaskConditioning::default(),
+    )
+    .unwrap();
+    assert!(!v_pitch_dark.player.in_light);
+    assert!(
+        !v_pitch_dark.entities.iter().any(|e| e.guid == Guid(dark_sp_guid)),
+        "F-004: unlit spider at 1.0u in pitch darkness MUST NOT be visible without nightvision!"
+    );
+    assert!(
+        !v_pitch_dark.witnessed_pois.iter().any(|p| p.prefab == "spider"),
+        "F-004: unlit spider at 1.0u in pitch darkness MUST NOT leak into witnessed_pois!"
+    );
+    // Equip molehat -> 1.0u spider becomes visible!
+    let mh_slot = v_pitch_dark
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "molehat"))
+        .unwrap() as u8;
+    let eq_rpcs = translate_native_action(
+        &NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvEquip as u8,
+            arg1: mh_slot,
+            arg2: 0,
+        },
+        &v_pitch_dark,
+    )
+    .unwrap();
+    for rpc in &eq_rpcs {
+        dispatch_client_rpc(&mut cave_sim, rpc).unwrap();
+    }
+    cave_sim.step_tick().unwrap();
+    let v_nv =
+        extract_native_zero_cheat_view(&cave_sim, cpg, None, 0, TaskConditioning::default())
+            .unwrap();
+    assert!(v_nv.player.has_nightvision);
+    assert!(
+        v_nv.entities.iter().any(|e| e.guid == Guid(dark_sp_guid)),
+        "F-004: equipping molehat must reveal 1.0u spider in Caves darkness"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. `F-005` (100-bucket quantization), `F-007` & `F-020` (CRAFT menu + CRAFTING_FILTERS),
+    //    `F-008` (`cannotdrop` & `busy`), `F-018` (`CHEMICAL` vs `BURNABLE`), `F-019` (no COMBINESTACK)
+    // -------------------------------------------------------------------------
+    let (mut sim, pg, _) = spawn_native_sim_world(
+        NativeScenario::OverworldSurvival,
+        &zip_path,
+        None,
+        require_live_tests(),
+        768999,
+        None,
+    )
+    .unwrap();
+    let (lan_guid, fire_guid, nodrop_guid): (u32, u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            local inv = p.components.inventory
+            for k = 1, inv.maxslots do
+                local it = inv.itemslots[k]
+                if it then inv:RemoveItemBySlot(k); it:Remove() end
+            end
+            local function give(pref, count)
+                local e = SpawnPrefab(pref)
+                assert(e, "spawn " .. pref)
+                if count and e.components.stackable then e.components.stackable:SetStackSize(count) end
+                inv:GiveItem(e)
+                return e
+            end
+            -- Two separate twigs stacks (`F-019`: must NOT advertise held-to-held COMBINESTACK)
+            -- + cutgrass + flint + rope ingredients (enough for torch, campfire, AND locked spear!)
+            local t1 = SpawnPrefab("twigs"); inv.itemslots[1] = t1; t1.components.inventoryitem:OnPutInInventory(p)
+            local t2 = SpawnPrefab("twigs"); inv.itemslots[2] = t2; t2.components.inventoryitem:OnPutInInventory(p)
+            give("cutgrass", 4)
+            give("flint", 4)
+            give("rope", 2)
+            give("log", 3)
+            give("lightbulb", 2)
+            give("nitre", 2) -- CHEMICAL fuel (`F-018`: must NOT fuel BURNABLE campfire!)
+            local lan = give("lantern")
+            lan.components.fueled:SetPercent(0.998)
+            local nd = give("pickaxe")
+            nd:AddTag("cannotdrop")
+            local fire = SpawnPrefab("campfire")
+            fire.Transform:SetPosition(2.0, 0, 0.0)
+            return lan.GUID, fire.GUID, nd.GUID
+            "#,
+        )
+        .call(pg.0)
+        .unwrap();
+    sim.step_tick().unwrap();
+
+    let v_998 =
+        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let enc_998 = encode_native_v1(&v_998);
+
+    // Update the SAME lantern from 0.998 to 0.9995 (both quantize to bucket 100 = 1.00 -> `F-005`!)
+    sim.host()
+        .lua()
+        .load("local g = ...; Ents[g].components.fueled:SetPercent(0.9995)")
+        .call::<()>(lan_guid)
+        .unwrap();
+    let v_9995 =
+        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let enc_9995 = encode_native_v1(&v_9995);
+    assert_eq!(
+        enc_998.obs, enc_9995.obs,
+        "F-005: 0.998 vs 0.9995 lantern fuel must quantize identically in encoded obs"
+    );
+    assert_eq!(
+        enc_998.masks, enc_9995.masks,
+        "F-005: 0.998 vs 0.9995 lantern fuel must produce identical ADDFUEL masks"
+    );
+    let lan_slot = v_998
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(lan_guid)))
+        .unwrap();
+    let bulb_slot = v_998
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "lightbulb"))
+        .unwrap();
+    assert_eq!(
+        v_998.masks.inv_apply_inv_mask[bulb_slot * NATIVE_V1_MAX_INV_SLOTS + lan_slot],
+        0,
+        "F-005: 0.998 quantized to 1.00 must NOT advertise ADDFUEL"
+    );
+
+    // `F-007` & `F-020`: `torch` is menu-buildable with `is_light_or_fire == true` from `CRAFTING_FILTERS`,
+    // whereas placement-only `campfire` and locked `spear` (requires Science Machine) MUST NOT have craft_mask=1!
+    let torch_idx = v_998
+        .recipes
+        .iter()
+        .position(|r| r.name == "torch")
+        .expect("expected torch in dynamic recipes");
+    assert!(v_998.recipes[torch_idx].can_build);
+    assert!(
+        v_998.recipes[torch_idx].is_light_or_fire,
+        "F-020: Recipe2 `torch` must have `is_light_or_fire == true` from Build 768999 CRAFTING_FILTERS"
+    );
+    assert_eq!(v_998.masks.craft_mask[torch_idx], 1);
+    for forbidden_craft in ["campfire", "spear"] {
+        if let Some(idx) = v_998.recipes.iter().position(|r| r.name == forbidden_craft) {
+            assert_eq!(
+                v_998.masks.craft_mask[idx], 0,
+                "F-007: {forbidden_craft} must NOT be menu-craftable"
+            );
+        }
+    }
+
+    // `F-018`: `nitre` (CHEMICAL fuel) MUST NOT fuel `campfire` (BURNABLE_fueled), while `log` DOES!
+    let nitre_slot = v_998
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "nitre"))
+        .unwrap();
+    let log_slot = v_998
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "log"))
+        .unwrap();
+    let fire_idx = v_998
+        .entities
+        .iter()
+        .position(|e| e.guid == Guid(fire_guid))
+        .unwrap();
+    assert_eq!(
+        v_998.masks.inv_apply_world_mask[nitre_slot * NATIVE_V1_MAX_ENT_SLOTS + fire_idx],
+        0,
+        "F-018: CHEMICAL fuel (nitre) must NOT advertise ADDFUEL on BURNABLE campfire"
+    );
+    assert_eq!(
+        v_998.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + fire_idx],
+        1
+    );
+
+    // `F-019`: No held-to-held `COMBINESTACK` advertised anywhere in `inv_apply_inv_actions`!
+    assert!(
+        !v_998
+            .masks
+            .inv_apply_inv_actions
+            .values()
+            .any(|a| a == "COMBINESTACK"),
+        "F-019: unsupported held-to-held COMBINESTACK must not be advertised"
+    );
+
+    // `F-008`: `cannotdrop` item has `inv_drop_mask == 0`; `busy` player disables all verbs `1..=8`!
+    let nd_slot = v_998
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(nodrop_guid)))
+        .unwrap();
+    assert_eq!(
+        v_998.masks.inv_drop_mask[nd_slot], 0,
+        "F-008: item tagged cannotdrop must have inv_drop_mask == 0"
+    );
+
+    sim.host()
+        .lua()
+        .load("local p = Ents[...]; p:AddTag('busy')")
+        .call::<()>(pg.0)
+        .unwrap();
+    let v_busy =
+        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    assert_eq!(
+        v_busy.masks.verb_mask,
+        [1, 0, 0, 0, 0, 0, 0, 0, 0],
+        "F-008: busy player must have verbs 1..=8 masked out"
+    );
 }
 
 // =========================================================================
@@ -3065,14 +4378,14 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
         ("table z", r#"return { prefab="wilson", x=0, z={} }"#, "'z' must be a finite number"),
         ("non-table data", r#"return { prefab="wilson", data=42 }"#, "'data' must be a table"),
         ("data trailing expr", r#"return { prefab="wilson", data={} + {} }"#, "unexpected trailing tokens after table literal"),
-        ("malformed nested data entry", r#"return { prefab="wilson", data={ bogus_entry, health={ health=97 } } }"#, "malformed entry"),
+        ("malformed nested data entry", r#"return { prefab="wilson", data={ bogus_entry, health={ health=97 } } }"#, "malformed"),
         ("non-table data.health", r#"return { prefab="wilson", data={ health=42 } }"#, "'data.health' must be a table"),
-        ("malformed nested health entry", r#"return { prefab="wilson", data={ health={ health } } }"#, "malformed entry"),
+        ("malformed nested health entry", r#"return { prefab="wilson", data={ health={ health } } }"#, "malformed"),
         ("data.health trailing expr", r#"return { prefab="wilson", data={ health={} + {} } }"#, "unexpected trailing tokens after table literal"),
         ("non-numeric health", r#"return { prefab="wilson", data={ health={ health="bad" } } }"#, "'data.health.health' must be a finite number"),
         ("overflow health 1e100", r#"return { prefab="wilson", data={ health={ health=1e100 } } }"#, "'data.health.health' must be a finite number"),
-        ("NaN health", r#"return { prefab="wilson", data={ health={ health=NaN } } }"#, "'data.health.health' must be a finite number"),
-        ("inf health", r#"return { prefab="wilson", data={ health={ health=inf } } }"#, "'data.health.health' must be a finite number"),
+        ("NaN health", r#"return { prefab="wilson", data={ health={ health=NaN } } }"#, "malformed or non-literal Lua value"),
+        ("inf health", r#"return { prefab="wilson", data={ health={ health=inf } } }"#, "malformed or non-literal Lua value"),
         ("non-bool is_ghost", r#"return { prefab="wilson", is_ghost="yes" }"#, "'is_ghost' must be a boolean"),
     ];
     for (idx, &(label, lua_src, expect_msg)) in malformed_player_cases.iter().enumerate() {
@@ -3229,8 +4542,8 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
     // out-of-bounds XZ spawn coordinates for BOTH player-supplied coords AND fallback portal anchors!
     for (idx, &(label, x_expr, z_expr, expect_substr)) in [
         ("player 1e100 overflow", "1e100", "0.0", "finite number"),
-        ("player NaN", "NaN", "0.0", "finite number"),
-        ("player inf", "inf", "0.0", "finite number"),
+        ("player NaN", "NaN", "0.0", "malformed or non-literal Lua value"),
+        ("player inf", "inf", "0.0", "malformed or non-literal Lua value"),
         ("player extreme finite 1e30", "1e30", "-1e30", "outside 32x32 world map bounds"),
         ("player ordinary OOB", "200.0", "0.0", "outside 32x32 world map bounds"),
     ]

@@ -1633,3 +1633,48 @@ fn test_f008_world_source_sanitized_desc_never_exposes_paths_or_account_ids() {
         "dst_save(shard=surface,has_player_session=true)"
     );
 }
+
+#[test]
+fn test_f027_map_explorer_cumulative_decompression_budget_enforced() {
+    let lua_src = r#"return { prefab="wilson", x=0, y=0, z=0 }"#;
+    // Each valid Klei-zlib record inflates to 20 MiB (well under the 64 MiB single-record cap).
+    // 3 records = 60 MiB <= 64 MiB (allowed); 4 records = 80 MiB > 64 MiB (MUST fail fast!).
+    let chunk_20_mib = vec![0u8; 20 * 1024 * 1024];
+    let blob_20_mib = save_codec::encode_klei_zlib(&chunk_20_mib).unwrap();
+    assert!(
+        blob_20_mib.len() < 128 * 1024,
+        "20 MiB zero payload should compress tightly, got {}B",
+        blob_20_mib.len()
+    );
+
+    let build_tail = |count: usize| -> Vec<u8> {
+        let mut tail = vec![0x01, 0x00];
+        for i in 0..count {
+            let sid = format!("SID_{i:02}");
+            tail.push(sid.len() as u8);
+            tail.extend_from_slice(sid.as_bytes());
+            tail.extend_from_slice(&(blob_20_mib.len() as u32).to_be_bytes());
+            tail.extend_from_slice(&blob_20_mib);
+        }
+        tail
+    };
+
+    let enc_ok = save_codec::encode_user_session(lua_src, Some(&build_tail(3))).unwrap();
+    let dec_ok = save_codec::decode_user_session_detailed(&enc_ok).unwrap();
+    assert_eq!(dec_ok.recorded_maps.len(), 3);
+    assert_eq!(
+        dec_ok
+            .recorded_maps
+            .iter()
+            .map(|m| m.inflated_payload.as_ref().map_or(0, Vec::len))
+            .sum::<usize>(),
+        60 * 1024 * 1024
+    );
+
+    let enc_over = save_codec::encode_user_session(lua_src, Some(&build_tail(4))).unwrap();
+    let err = save_codec::decode_user_session_detailed(&enc_over).unwrap_err();
+    assert!(
+        matches!(err, dst_world::WorldError::InvalidUserSession(ref m) if m.contains("MapExplorer record 3") && (m.contains("limit") || m.contains("budget"))),
+        "F-027: expected cumulative 64 MiB session budget rejection on record 3, got: {err:?}"
+    );
+}

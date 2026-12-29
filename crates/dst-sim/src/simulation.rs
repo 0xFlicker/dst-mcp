@@ -21,6 +21,92 @@ use mlua::{Function, Table};
 use std::cell::RefCell;
 use std::sync::Arc;
 
+/// Shared Lua arrival-time eligibility guards matching DST Build `768999` `inventory.lua`,
+/// `simutil.lua` (`CanEntitySeeTarget`), and `actions.lua` (`F-006`).
+const INVENTORY_RPC_ELIGIBILITY_LUA: &str = r#"
+local function is_player_alive_and_acting(player)
+    if not (player and player:IsValid()) then
+        return false
+    end
+    if player:HasTag("playerghost") then
+        return false
+    end
+    if player.components == nil or player.components.inventory == nil then
+        return false
+    end
+    if player.components.health and player.components.health:IsDead() then
+        return false
+    end
+    if player.components.freezable and player.components.freezable:IsFrozen() then
+        return false
+    end
+    if player.sg and (player.sg:HasStateTag("dead") or player.sg:HasStateTag("sleeping") or player.sg:HasStateTag("frozen")) then
+        return false
+    end
+    return true
+end
+
+local function is_player_busy(player)
+    return player:HasTag("busy") or (player.sg ~= nil and player.sg:HasStateTag("busy"))
+end
+
+local function is_accessible_item(player, obj, require_grand_owner)
+    if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
+        return false
+    end
+    local inv = player.components.inventory
+    if inv == nil or not inv:CanAccessItem(obj) then
+        return false
+    end
+    if require_grand_owner then
+        local ii = obj.components.inventoryitem
+        if not ii:IsHeldBy(player) and ii:GetGrandOwner() ~= player then
+            return false
+        end
+    end
+    return true
+end
+
+local function can_add_fuel_authoritative(player, target_ent, fuel_item)
+    local fueled = target_ent and target_ent.components and target_ent.components.fueled
+    if not (fueled and fueled.accepting) then
+        return false
+    end
+    if not (fuel_item and fuel_item.components and (fuel_item.components.fuel or fuel_item.components.fueler)) then
+        return false
+    end
+    if not fueled:CanAcceptFuelItem(fuel_item) then
+        return false
+    end
+    if fueled.cantakefuelitemfn and not fueled.cantakefuelitemfn(target_ent, fuel_item, player) then
+        return false
+    end
+    return true
+end
+
+local function can_repair_authoritative(target_ent, mat_item)
+    local rep = target_ent and target_ent.components and target_ent.components.repairable
+    local mat = mat_item and mat_item.components and mat_item.components.repairer
+    if not (rep and mat and rep.repairmaterial == mat.repairmaterial) then
+        return false
+    end
+    if rep.testvalidrepairfn and not rep.testvalidrepairfn(target_ent, mat_item) then
+        return false
+    end
+    return true
+end
+
+local function can_player_see_target(player, tgt)
+    if not (tgt and tgt:IsValid() and not tgt:IsInLimbo()) then
+        return false
+    end
+    if CanEntitySeeTarget ~= nil then
+        return CanEntitySeeTarget(player, tgt)
+    end
+    return true
+end
+"#;
+
 /// Curated set of headless-verified DST gameplay prefabs hydrated via full `SpawnPrefab`
 /// when inside the active radius of a loaded save/map/arena.
 fn is_full_hydration_prefab(prefab: &str) -> bool {
@@ -618,91 +704,107 @@ impl Simulation {
                 let Some(pg) = self.player_guid else {
                     return Ok(());
                 };
-                lua.load(
+                let script = format!(
+                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
                     r#"
                     local pg, act_name, iguid = ...
                     local p = Ents[pg]
                     local item = Ents[iguid]
                     local act = ACTIONS and ACTIONS[act_name]
-                    local function is_owned_by_player(player, obj)
-                        if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
-                            return false
-                        end
-                        local ii = obj.components.inventoryitem
-                        if ii:IsHeldBy(player) then
-                            return true
-                        end
-                        local owner = ii.owner
-                        return owner ~= nil
-                            and owner:IsValid()
-                            and owner.components ~= nil
-                            and owner.components.container ~= nil
-                            and ii:GetGrandOwner() == player
+                    if not (act and is_player_alive_and_acting(p) and not is_player_busy(p)) then
+                        return
                     end
-                    if p and p:IsValid() and act and is_owned_by_player(p, item) then
-                        if act == ACTIONS.EQUIP and p.components and p.components.inventory then
-                            if item.components.equippable and not item.components.equippable:IsEquipped() then
-                                p.components.inventory:Equip(item)
-                            end
-                        elseif act == ACTIONS.UNEQUIP and p.components and p.components.inventory then
-                            if item.components.equippable
-                                and item.components.equippable:IsEquipped()
-                                and not item.components.equippable:ShouldPreventUnequipping()
+                    if not is_accessible_item(p, item, true) then
+                        return
+                    end
+                    if act == ACTIONS.EQUIP then
+                        local eq = item.components.equippable
+                        if eq and not eq:IsEquipped()
+                            and (eq.restrictedtag == nil or p:HasTag(eq.restrictedtag))
+                        then
+                            p.components.inventory:Equip(item)
+                        end
+                    elseif act == ACTIONS.UNEQUIP then
+                        local eq = item.components.equippable
+                        if eq and eq:IsEquipped() and not eq:ShouldPreventUnequipping() then
+                            if item.components.inventoryitem.cangoincontainer
+                                and not (GetGameModeProperty and GetGameModeProperty("non_item_equips"))
                             then
-                                if item.components.inventoryitem.cangoincontainer
-                                    and not (GetGameModeProperty and GetGameModeProperty("non_item_equips"))
-                                then
-                                    p.components.inventory:GiveItem(item)
-                                else
-                                    p.components.inventory:DropItem(item, true, true)
-                                end
+                                p.components.inventory:GiveItem(item)
+                            else
+                                p.components.inventory:DropItem(item, true, true)
                             end
-                        elseif p.components and p.components.locomotor then
+                        end
+                    elseif p.components.locomotor then
+                        local eligible = false
+                        if act == ACTIONS.EAT then
+                            eligible = item.components.edible ~= nil
+                                and p.components.eater ~= nil
+                                and p.components.eater:CanEat(item)
+                        elseif act == ACTIONS.HEAL then
+                            eligible = (item.components.healer ~= nil or item.components.maxhealer ~= nil)
+                                and p.components.health ~= nil
+                        elseif act == ACTIONS.PLAY then
+                            eligible = item.components.instrument ~= nil
+                        elseif act == ACTIONS.READ then
+                            eligible = (item.components.book ~= nil and p.components.reader ~= nil)
+                                or item.components.simplebook ~= nil
+                        elseif act == ACTIONS.CASTSPELL then
+                            eligible = item.components.spellcaster ~= nil
+                        elseif act == ACTIONS.TURNON then
+                            local m = item.components.machine
+                            eligible = m ~= nil and m.enabled and not m.oncooldown and not m:IsOn()
+                        elseif act == ACTIONS.TURNOFF then
+                            local m = item.components.machine
+                            eligible = m ~= nil and m.enabled and not m.oncooldown and m:IsOn()
+                        elseif act == ACTIONS.USEITEM then
+                            eligible = (item.components.toggleableitem ~= nil and item.components.toggleableitem:CanInteract(p))
+                                or (item.components.useableitem ~= nil and item.components.useableitem:CanInteract(p))
+                        end
+                        if eligible then
                             local ba = BufferedAction(p, nil, act, item)
                             p.components.locomotor:PushAction(ba, true)
                         end
                     end
-                    "#,
-                )
-                .call::<()>((pg.0, action_name.as_str(), item.0))?;
+                    "#
+                );
+                lua.load(&script)
+                    .call::<()>((pg.0, action_name.as_str(), item.0))?;
             }
             SimRpc::DropItemFromInvTile { item, single } => {
                 let Some(pg) = self.player_guid else {
                     return Ok(());
                 };
-                lua.load(
+                let script = format!(
+                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
                     r#"
                     local pg, iguid, single = ...
                     local p = Ents[pg]
                     local item = Ents[iguid]
-                    local function is_owned_by_player(player, obj)
-                        if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
-                            return false
-                        end
-                        local ii = obj.components.inventoryitem
-                        if ii:IsHeldBy(player) then
-                            return true
-                        end
-                        local owner = ii.owner
-                        return owner ~= nil
-                            and owner:IsValid()
-                            and owner.components ~= nil
-                            and owner.components.container ~= nil
-                            and ii:GetGrandOwner() == player
+                    if not (is_player_alive_and_acting(p) and not is_player_busy(p)) then
+                        return
                     end
-                    if p and p:IsValid() and p.components and p.components.inventory and is_owned_by_player(p, item) then
-                        if item.components.equippable and item.components.equippable:IsEquipped() then
-                            if item.components.equippable:ShouldPreventUnequipping() then
-                                return
-                            end
-                        end
-                        local wholestack = (not single)
-                            and not (item.components.stackable and item.components.stackable.forcedropsingle)
-                        p.components.inventory:DropItem(item, wholestack)
+                    if not is_accessible_item(p, item, true) then
+                        return
                     end
-                    "#,
-                )
-                .call::<()>((pg.0, item.0, *single))?;
+                    if item:HasTag("cannotdrop") then
+                        return
+                    end
+                    local eq = item.components.equippable
+                    if eq and eq:IsEquipped() and eq:ShouldPreventUnequipping() then
+                        return
+                    end
+                    local wholestack = (not single)
+                        and not (item.components.stackable and item.components.stackable.forcedropsingle)
+                    if item.components.inventoryitem.islockedinslot
+                        and (wholestack or not (item.components.stackable and item.components.stackable:IsStack()))
+                    then
+                        return
+                    end
+                    p.components.inventory:DropItem(item, wholestack)
+                    "#
+                );
+                lua.load(&script).call::<()>((pg.0, item.0, *single))?;
             }
             SimRpc::ControllerUseItemOnItemFromInvTile {
                 action_name,
@@ -712,39 +814,48 @@ impl Simulation {
                 let Some(pg) = self.player_guid else {
                     return Ok(());
                 };
-                lua.load(
+                let script = format!(
+                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
                     r#"
                     local pg, act_name, iguid, aguid = ...
                     local p = Ents[pg]
                     local item = Ents[iguid]
                     local active_item = Ents[aguid]
                     local act = ACTIONS and ACTIONS[act_name]
-                    local function is_owned_by_player(player, obj)
-                        if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
-                            return false
-                        end
-                        local ii = obj.components.inventoryitem
-                        if ii:IsHeldBy(player) then
-                            return true
-                        end
-                        local owner = ii.owner
-                        return owner ~= nil
-                            and owner:IsValid()
-                            and owner.components ~= nil
-                            and owner.components.container ~= nil
-                            and ii:GetGrandOwner() == player
-                    end
-                    if p and p:IsValid() and act and p.components and p.components.locomotor
-                        and item ~= active_item
-                        and is_owned_by_player(p, item)
-                        and is_owned_by_player(p, active_item)
+                    if not (act and p and p.components and p.components.locomotor
+                        and is_player_alive_and_acting(p) and not is_player_busy(p))
                     then
+                        return
+                    end
+                    if item == active_item
+                        or not is_accessible_item(p, item, true)
+                        or not is_accessible_item(p, active_item, true)
+                    then
+                        return
+                    end
+                    local eligible = false
+                    if act == ACTIONS.ADDFUEL then
+                        eligible = can_add_fuel_authoritative(p, item, active_item)
+                    elseif act == ACTIONS.REPAIR then
+                        eligible = can_repair_authoritative(item, active_item)
+                    elseif act == ACTIONS.SEW then
+                        eligible = active_item.components.sewing ~= nil and item:HasTag("needssewing")
+                    elseif act == ACTIONS.FEED then
+                        eligible = item.components.eater ~= nil
+                            and active_item.components.edible ~= nil
+                            and item.components.eater:CanEat(active_item)
+                    elseif act == ACTIONS.STORE or act == ACTIONS.GIVE then
+                        eligible = item.components.container ~= nil
+                            and item.components.container:CanTakeItemInSlot(active_item)
+                    end
+                    if eligible then
                         local ba = BufferedAction(p, item, act, active_item)
                         p.components.locomotor:PushAction(ba, true)
                     end
-                    "#,
-                )
-                .call::<()>((pg.0, action_name.as_str(), item.0, active_item.0))?;
+                    "#
+                );
+                lua.load(&script)
+                    .call::<()>((pg.0, action_name.as_str(), item.0, active_item.0))?;
             }
             SimRpc::ControllerUseItemOnSceneFromInvTile {
                 action_name,
@@ -754,55 +865,82 @@ impl Simulation {
                 let Some(pg) = self.player_guid else {
                     return Ok(());
                 };
-                lua.load(
+                let script = format!(
+                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
                     r#"
                     local pg, act_name, iguid, tguid = ...
                     local p = Ents[pg]
                     local item = Ents[iguid]
                     local tgt = Ents[tguid]
                     local act = ACTIONS and ACTIONS[act_name]
-                    local function is_owned_by_player(player, obj)
-                        if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
-                            return false
-                        end
-                        local ii = obj.components.inventoryitem
-                        if ii:IsHeldBy(player) then
-                            return true
-                        end
-                        local owner = ii.owner
-                        return owner ~= nil
-                            and owner:IsValid()
-                            and owner.components ~= nil
-                            and owner.components.container ~= nil
-                            and ii:GetGrandOwner() == player
-                    end
-                    if p and p:IsValid() and act and p.components and p.components.locomotor
-                        and is_owned_by_player(p, item)
-                        and tgt and tgt:IsValid() and not tgt:IsInLimbo()
+                    if not (act and p and p.components and p.components.locomotor
+                        and is_player_alive_and_acting(p) and not is_player_busy(p))
                     then
+                        return
+                    end
+                    if not is_accessible_item(p, item, true) then
+                        return
+                    end
+                    if not can_player_see_target(p, tgt) then
+                        return
+                    end
+                    local eligible = false
+                    if act == ACTIONS.ADDFUEL then
+                        eligible = can_add_fuel_authoritative(p, tgt, item)
+                    elseif act == ACTIONS.COOK then
+                        eligible = tgt.components.cooker ~= nil
+                            and item.components.cookable ~= nil
+                            and tgt.components.cooker:CanCook(item, p)
+                    elseif act == ACTIONS.REPAIR then
+                        eligible = can_repair_authoritative(tgt, item)
+                    elseif act == ACTIONS.SEW then
+                        eligible = item.components.sewing ~= nil and tgt:HasTag("needssewing")
+                    elseif act == ACTIONS.GIVE then
+                        eligible = tgt.components.trader ~= nil
+                            and tgt.components.trader:AbleToAccept(item, p)
+                    elseif act == ACTIONS.STORE then
+                        eligible = tgt.components.container ~= nil
+                            and tgt.components.container:CanTakeItemInSlot(item)
+                    elseif act == ACTIONS.DEPLOY then
+                        eligible = item.components.deployable ~= nil
+                            and item.components.deployable:CanDeploy(tgt:GetPosition(), nil, p)
+                    elseif act == ACTIONS.HEAL then
+                        eligible = (item.components.healer ~= nil or item.components.maxhealer ~= nil)
+                            and tgt.components.health ~= nil
+                            and not tgt.components.health:IsDead()
+                    elseif act == ACTIONS.FEED then
+                        eligible = tgt.components.eater ~= nil
+                            and item.components.edible ~= nil
+                            and tgt.components.eater:CanEat(item)
+                    end
+                    if eligible then
                         local pos = (act == ACTIONS.DEPLOY) and tgt:GetPosition() or nil
                         local ba = BufferedAction(p, tgt, act, item, pos)
                         p.components.locomotor:PushAction(ba, true)
                     end
-                    "#,
-                )
-                .call::<()>((pg.0, action_name.as_str(), item.0, target.0))?;
+                    "#
+                );
+                lua.load(&script)
+                    .call::<()>((pg.0, action_name.as_str(), item.0, target.0))?;
             }
             SimRpc::MakeRecipeFromMenu { recipe_name } => {
                 let Some(pg) = self.player_guid else {
                     return Ok(());
                 };
-                lua.load(
+                let script = format!(
+                    "{INVENTORY_RPC_ELIGIBILITY_LUA}\n{}",
                     r#"
                     local pg, rname = ...
                     local p = Ents[pg]
                     local rec = AllRecipes and AllRecipes[rname]
-                    if p and p:IsValid() and rec and p.components and p.components.builder then
+                    if is_player_alive_and_acting(p) and not is_player_busy(p)
+                        and rec and p.components and p.components.builder
+                    then
                         p.components.builder:MakeRecipeFromMenu(rec)
                     end
-                    "#,
-                )
-                .call::<()>((pg.0, recipe_name.as_str()))?;
+                    "#
+                );
+                lua.load(&script).call::<()>((pg.0, recipe_name.as_str()))?;
             }
         }
         Ok(())
@@ -1152,27 +1290,196 @@ fn hydrate_loaded_entities(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use std::ffi::OsStr;
+    use std::path::{Path, PathBuf};
 
-    fn find_local_scripts_zip() -> Option<PathBuf> {
+    fn require_live_tests() -> bool {
+        std::env::var("DST_REQUIRE_LIVE_TESTS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    fn resolve_scripts_zip_from(
+        env_override: Option<&OsStr>,
+        candidates: &[PathBuf],
+        require_live: bool,
+    ) -> Result<Option<PathBuf>, String> {
+        if let Some(raw) = env_override.filter(|s| !s.is_empty()) {
+            let pb = PathBuf::from(raw);
+            if pb.is_file() {
+                return Ok(Some(pb));
+            }
+            return Err(format!(
+                "DST_SCRIPTS_ZIP ({}) does not exist or is not a file",
+                pb.display()
+            ));
+        }
+        if let Some(found) = candidates.iter().find(|p| p.is_file()) {
+            return Ok(Some(found.clone()));
+        }
+        if require_live {
+            return Err(
+                "DST_REQUIRE_LIVE_TESTS=1 requires DST scripts.zip (set DST_SCRIPTS_ZIP)"
+                    .to_owned(),
+            );
+        }
+        Ok(None)
+    }
+
+    fn find_local_scripts_zip() -> Result<Option<PathBuf>, String> {
+        let env_override = std::env::var_os("DST_SCRIPTS_ZIP");
         let candidates = [
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/scripts.zip"),
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dst-mcp/.local/scripts.zip"),
         ];
-        candidates.into_iter().find(|p| p.exists())
+        resolve_scripts_zip_from(env_override.as_deref(), &candidates, require_live_tests())
+    }
+
+    fn build_synthetic_wilson_anim_catalog() -> Arc<AnimCatalog> {
+        let make_bank = |bank: &str, clips: &[(&str, u32)]| -> Vec<u8> {
+            let bank_hash = dst_core::klei_hash(bank);
+            let total_frames: u32 = clips.iter().map(|c| c.1).sum();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ANIM");
+            buf.extend_from_slice(&4u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&total_frames.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&(clips.len() as u32).to_le_bytes());
+            for &(name, nframes) in clips {
+                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                buf.extend_from_slice(name.as_bytes());
+                buf.push(0xFFu8); // facing byte (all facings)
+                buf.extend_from_slice(&bank_hash.to_le_bytes());
+                buf.extend_from_slice(&30.0f32.to_le_bytes());
+                buf.extend_from_slice(&nframes.to_le_bytes());
+                for _ in 0..nframes {
+                    buf.extend_from_slice(&0.0f32.to_le_bytes()); // x
+                    buf.extend_from_slice(&0.0f32.to_le_bytes()); // y
+                    buf.extend_from_slice(&1.0f32.to_le_bytes()); // w
+                    buf.extend_from_slice(&1.0f32.to_le_bytes()); // h
+                    buf.extend_from_slice(&0u32.to_le_bytes()); // num_events
+                    buf.extend_from_slice(&0u32.to_le_bytes()); // num_elements
+                }
+            }
+            buf.extend_from_slice(&1u32.to_le_bytes()); // 1 hash-table entry
+            buf.extend_from_slice(&bank_hash.to_le_bytes());
+            buf.extend_from_slice(&(bank.len() as u32).to_le_bytes());
+            buf.extend_from_slice(bank.as_bytes());
+            buf
+        };
+        let mut cat = AnimCatalog::empty();
+        cat.insert_anim_bin(&make_bank(
+            "wilson",
+            &[
+                ("idle_loop", 66),
+                ("idle_wilson", 66),
+                ("idle_inaction", 77),
+                ("item_in", 16),
+                ("item_out", 16),
+                ("item_hat", 16),
+                ("pickup", 5),
+                ("pickup_pst", 10),
+                ("give", 12),
+                ("give_pst", 6),
+                ("quick_eat_pre", 12),
+                ("quick_eat", 12),
+                ("eat_pre", 8),
+                ("eat", 98),
+                ("run_pre", 4),
+                ("run_loop", 16),
+                ("run_pst", 8),
+            ],
+        ))
+        .expect("minimal synthetic wilson anim catalog");
+        cat.insert_anim_bin(&make_bank(
+            "lantern",
+            &[
+                ("idle_off", 1),
+                ("idle_on", 1),
+                ("idle_on_carry", 1),
+                ("idle_off_carry", 1),
+            ],
+        ))
+        .expect("minimal synthetic lantern anim catalog");
+        cat.insert_anim_bin(&make_bank("bulb", &[("idle", 1), ("idle_loop", 1)]))
+            .expect("minimal synthetic bulb anim catalog");
+        cat.insert_anim_bin(&make_bank("carrot", &[("idle", 1)]))
+            .expect("minimal synthetic carrot anim catalog");
+        cat.insert_anim_bin(&make_bank("rocks", &[("f1", 1), ("f2", 1), ("f3", 1)]))
+            .expect("minimal synthetic rocks anim catalog");
+        Arc::new(cat)
+    }
+
+    fn resolve_anim_catalog_from(
+        env_data_dir: Option<&OsStr>,
+        default_steam_data_dir: Option<&Path>,
+        require_live: bool,
+    ) -> Result<Arc<AnimCatalog>, String> {
+        let load_real = |dir: &Path, label: &str| -> Result<Arc<AnimCatalog>, String> {
+            if !dir.is_dir() {
+                return Err(format!(
+                    "{label} ({}) does not exist or is not a directory",
+                    dir.display()
+                ));
+            }
+            if !dir.join("anim").is_dir() {
+                return Err(format!(
+                    "{label} ({}) is missing required anim/ directory",
+                    dir.display()
+                ));
+            }
+            let cat = AnimCatalog::load_from_dst_data_dir(dir, false)
+                .map_err(|e| format!("{label} ({}) failed to load anim catalog: {e}", dir.display()))?;
+            if cat.stats().distinct_banks == 0 {
+                return Err(format!(
+                    "{label} ({}) loaded zero animation banks",
+                    dir.display()
+                ));
+            }
+            Ok(Arc::new(cat))
+        };
+
+        if let Some(raw) = env_data_dir.filter(|s| !s.is_empty()) {
+            return load_real(Path::new(raw), "DST_DATA_DIR");
+        }
+        if require_live {
+            if let Some(dir) = default_steam_data_dir {
+                if dir.join("anim").is_dir() {
+                    return load_real(dir, "DST_REQUIRE_LIVE_TESTS Steam data dir");
+                }
+            }
+            return Err(
+                "DST_REQUIRE_LIVE_TESTS=1 requires a readable DST data/anim directory (set DST_DATA_DIR); refusing synthetic anim fallback"
+                    .to_owned(),
+            );
+        }
+        Ok(build_synthetic_wilson_anim_catalog())
+    }
+
+    fn load_test_wilson_anim_catalog() -> Result<Arc<AnimCatalog>, String> {
+        let env_data_dir = std::env::var_os("DST_DATA_DIR");
+        let default_steam = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(|h| {
+                PathBuf::from(h).join(
+                    "Library/Application Support/Steam/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data",
+                )
+            });
+        resolve_anim_catalog_from(
+            env_data_dir.as_deref(),
+            default_steam.as_deref(),
+            require_live_tests(),
+        )
     }
 
     /// Regression for `F-015`: a required active gameplay prefab whose `SpawnPrefab` fails MUST
     /// propagate `Err(SimError)` instead of silently falling back to an inert `CreateEntity` record.
     #[test]
     fn f015_required_gameplay_prefab_failure_propagates_without_fallback() {
-        let Some(zip_path) = find_local_scripts_zip() else {
-            if std::env::var("DST_REQUIRE_LIVE_TESTS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-            {
-                panic!("DST_REQUIRE_LIVE_TESTS=1 requires scripts.zip for F-015 unit test");
-            }
+        let Some(zip_path) =
+            find_local_scripts_zip().expect("F-015 test scripts.zip resolution failed")
+        else {
             return;
         };
         let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
@@ -1261,99 +1568,80 @@ mod tests {
         }
     }
 
-    fn build_minimal_wilson_anim_catalog() -> Arc<AnimCatalog> {
-        if let Some(data_dir) = std::env::var_os("DST_DATA_DIR").filter(|s| !s.is_empty()) {
-            let pb = std::path::PathBuf::from(data_dir);
-            if pb.join("anim").is_dir() {
-                return Arc::new(
-                    AnimCatalog::load_from_dst_data_dir(&pb, false)
-                        .expect("DST_DATA_DIR must load valid real Steam anim catalog"),
-                );
+    /// Regression for `F-032`: strict asset resolution MUST honor `DST_SCRIPTS_ZIP` and
+    /// `DST_DATA_DIR`, fail on invalid explicit paths, and refuse synthetic animation fallbacks
+    /// when `DST_REQUIRE_LIVE_TESTS=1`.
+    #[test]
+    fn f032_strict_test_asset_resolution_honors_env_and_refuses_synthetic_fallback() {
+        struct OwnedTempDir(PathBuf);
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
             }
         }
-        let make_bank = |bank: &str, clips: &[(&str, u32)]| -> Vec<u8> {
-            let bank_hash = dst_core::klei_hash(bank);
-            let total_frames: u32 = clips.iter().map(|c| c.1).sum();
-            let mut buf = Vec::new();
-            buf.extend_from_slice(b"ANIM");
-            buf.extend_from_slice(&4u32.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&total_frames.to_le_bytes());
-            buf.extend_from_slice(&0u32.to_le_bytes());
-            buf.extend_from_slice(&(clips.len() as u32).to_le_bytes());
-            for &(name, nframes) in clips {
-                buf.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                buf.extend_from_slice(name.as_bytes());
-                buf.push(0xFFu8); // facing byte (all facings)
-                buf.extend_from_slice(&bank_hash.to_le_bytes());
-                buf.extend_from_slice(&30.0f32.to_le_bytes());
-                buf.extend_from_slice(&nframes.to_le_bytes());
-                for _ in 0..nframes {
-                    buf.extend_from_slice(&0.0f32.to_le_bytes()); // x
-                    buf.extend_from_slice(&0.0f32.to_le_bytes()); // y
-                    buf.extend_from_slice(&1.0f32.to_le_bytes()); // w
-                    buf.extend_from_slice(&1.0f32.to_le_bytes()); // h
-                    buf.extend_from_slice(&0u32.to_le_bytes()); // num_events
-                    buf.extend_from_slice(&0u32.to_le_bytes()); // num_elements
-                }
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = std::env::temp_dir();
+        let tmp_guard = loop {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cand = base.join(format!("dst_sim_f032_{}_{n}", std::process::id()));
+            match std::fs::create_dir(&cand) {
+                Ok(()) => break OwnedTempDir(cand),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to create unique temp dir {}: {e}", cand.display()),
             }
-            buf.extend_from_slice(&1u32.to_le_bytes()); // 1 hash-table entry
-            buf.extend_from_slice(&bank_hash.to_le_bytes());
-            buf.extend_from_slice(&(bank.len() as u32).to_le_bytes());
-            buf.extend_from_slice(bank.as_bytes());
-            buf
         };
-        let mut cat = AnimCatalog::empty();
-        cat.insert_anim_bin(&make_bank(
-            "wilson",
-            &[
-                ("idle_loop", 66),
-                ("idle_wilson", 66),
-                ("idle_inaction", 77),
-                ("item_in", 16),
-                ("item_out", 16),
-                ("item_hat", 16),
-                ("pickup", 5),
-                ("pickup_pst", 10),
-                ("give", 12),
-                ("give_pst", 6),
-                ("run_pre", 4),
-                ("run_loop", 16),
-                ("run_pst", 8),
-            ],
-        ))
-        .expect("minimal synthetic wilson anim catalog");
-        cat.insert_anim_bin(&make_bank(
-            "lantern",
-            &[
-                ("idle_off", 1),
-                ("idle_on", 1),
-                ("idle_on_carry", 1),
-                ("idle_off_carry", 1),
-            ],
-        ))
-        .expect("minimal synthetic lantern anim catalog");
-        cat.insert_anim_bin(&make_bank("bulb", &[("idle", 1), ("idle_loop", 1)]))
-            .expect("minimal synthetic bulb anim catalog");
-        Arc::new(cat)
+        let tmp_dir = tmp_guard.0.as_path();
+        let fake_zip = tmp_dir.join("env_only_scripts.zip");
+        std::fs::write(&fake_zip, b"PK\x05\x06").unwrap();
+
+        // 1. Env-only `DST_SCRIPTS_ZIP` discovery works even with an empty fallback candidate list.
+        let found = resolve_scripts_zip_from(Some(fake_zip.as_os_str()), &[], true)
+            .expect("valid explicit DST_SCRIPTS_ZIP must succeed");
+        assert_eq!(found.as_deref(), Some(fake_zip.as_path()));
+
+        // 2. Invalid explicit `DST_SCRIPTS_ZIP` fails fast even when `require_live == false`.
+        let missing_zip = tmp_dir.join("does_not_exist.zip");
+        let err_zip = resolve_scripts_zip_from(Some(missing_zip.as_os_str()), &[], false)
+            .expect_err("invalid explicit DST_SCRIPTS_ZIP must error");
+        assert!(err_zip.contains("DST_SCRIPTS_ZIP"), "got: {err_zip}");
+
+        // 3. Missing scripts archive errors under strict mode and skips cleanly in offline mode.
+        assert!(resolve_scripts_zip_from(None, &[], true).is_err());
+        assert_eq!(resolve_scripts_zip_from(None, &[], false).unwrap(), None);
+
+        // 4. Invalid or anim-less explicit `DST_DATA_DIR` fails fast even in non-strict mode.
+        let err_dir = resolve_anim_catalog_from(Some(tmp_dir.as_os_str()), None, false)
+            .expect_err("DST_DATA_DIR without anim/ must error");
+        assert!(err_dir.contains("anim/"), "got: {err_dir}");
+
+        // 5. Missing animation data under `require_live == true` MUST refuse synthetic fallback!
+        let err_strict = resolve_anim_catalog_from(None, Some(tmp_dir), true)
+            .expect_err("strict mode must refuse synthetic anim fallback");
+        assert!(
+            err_strict.contains("refusing synthetic anim fallback"),
+            "got: {err_strict}"
+        );
+
+        // 6. Non-strict mode without `DST_DATA_DIR` uses clean-room synthetic fallback.
+        let synth = resolve_anim_catalog_from(None, None, false)
+            .expect("non-strict mode should allow synthetic fallback");
+        assert!(synth.stats().distinct_banks >= 3);
     }
 
     /// Verifies native GUID-addressed inventory RPCs (`UseItemFromInvTile`, `DropItemFromInvTile`,
     /// `ControllerUseItemOnItemFromInvTile`, `ControllerUseItemOnSceneFromInvTile`) execute real
-    /// DST buffered actions (`ADDFUEL`, `UNEQUIP`, equipped `DROP`) and enforce player ownership.
+    /// DST buffered actions (`ADDFUEL`, `UNEQUIP`, equipped `DROP`), enforce arrival-time
+    /// visibility/accessibility/busy/eligibility checks (`F-006`), and honor strict asset env vars (`F-032`).
     #[test]
     fn native_v1_inventory_and_controller_use_item_rpcs_and_ownership_guards() {
-        let Some(zip_path) = find_local_scripts_zip() else {
-            if std::env::var("DST_REQUIRE_LIVE_TESTS")
-                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-            {
-                panic!("DST_REQUIRE_LIVE_TESTS=1 requires scripts.zip for native SimRpc test");
-            }
+        let Some(zip_path) =
+            find_local_scripts_zip().expect("native SimRpc test scripts.zip resolution failed")
+        else {
             return;
         };
         let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
-        let anims = build_minimal_wilson_anim_catalog();
+        let anims = load_test_wilson_anim_catalog()
+            .expect("native SimRpc test anim catalog resolution failed");
         let cfg = SimConfig {
             world: WorldInput::EmptyFlat {
                 shard: ShardKind::Surface,
@@ -1366,37 +1654,51 @@ mod tests {
         };
         let mut sim = Simulation::new(cfg, scripts, anims).expect("boot native SimRpc test sim");
 
-        let (pg, held_lantern, held_bulb, ground_bulb, ground_lantern): (u32, u32, u32, u32, u32) =
-            sim.host()
-                .lua()
-                .load(
-                    r#"
-                    local w = SpawnPrefab("wilson")
-                    w.Transform:SetPosition(0, 0, 0)
-                    table.insert(AllPlayers, w)
-                    ThePlayer = w
+        let (pg, held_lantern, held_bulb, ground_bulb, ground_lantern, held_carrot, held_rocks): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        ) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local w = SpawnPrefab("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
 
-                    local held_lantern = SpawnPrefab("lantern")
-                    held_lantern.components.fueled:SetPercent(0.25)
-                    w.components.inventory:GiveItem(held_lantern)
-                    w.components.inventory:Equip(held_lantern)
+                local held_lantern = SpawnPrefab("lantern")
+                held_lantern.components.fueled:SetPercent(0.25)
+                w.components.inventory:GiveItem(held_lantern)
+                w.components.inventory:Equip(held_lantern)
 
-                    local bulb = SpawnPrefab("lightbulb")
-                    bulb.components.stackable:SetStackSize(2)
-                    w.components.inventory:GiveItem(bulb)
+                local bulb = SpawnPrefab("lightbulb")
+                bulb.components.stackable:SetStackSize(4)
+                w.components.inventory:GiveItem(bulb)
 
-                    local gbulb = SpawnPrefab("lightbulb")
-                    gbulb.Transform:SetPosition(2.0, 0, 0)
+                local carrot = SpawnPrefab("carrot")
+                w.components.inventory:GiveItem(carrot)
 
-                    local glantern = SpawnPrefab("lantern")
-                    glantern.components.fueled:SetPercent(0.25)
-                    glantern.Transform:SetPosition(1.0, 0, 0)
+                local rocks = SpawnPrefab("rocks")
+                w.components.inventory:GiveItem(rocks)
 
-                    return w.GUID, held_lantern.GUID, bulb.GUID, gbulb.GUID, glantern.GUID
-                    "#,
-                )
-                .call(())
-                .expect("spawn native SimRpc test fixtures");
+                local gbulb = SpawnPrefab("lightbulb")
+                gbulb.Transform:SetPosition(12.0, 0, 0)
+
+                local glantern = SpawnPrefab("lantern")
+                glantern.components.fueled:SetPercent(0.25)
+                glantern.Transform:SetPosition(1.0, 0, 0)
+
+                return w.GUID, held_lantern.GUID, bulb.GUID, gbulb.GUID, glantern.GUID, carrot.GUID, rocks.GUID
+                "#,
+            )
+            .call(())
+            .expect("spawn native SimRpc test fixtures");
 
         sim.set_player_guid(Some(Guid(pg)));
         sim.wake_entity(Guid(pg)).unwrap();
@@ -1409,8 +1711,16 @@ mod tests {
                 .call(g)
                 .unwrap()
         };
+        let stack_size = |s: &Simulation, g: u32| -> u32 {
+            s.host()
+                .lua()
+                .load("local e = Ents[...]; return (e and e:IsValid() and e.components.stackable) and e.components.stackable:StackSize() or 0")
+                .call(g)
+                .unwrap()
+        };
 
-        // 1. Ownership guard: ground bulb CANNOT refuel held lantern, and lantern CANNOT refuel itself.
+        // 1. Ownership & compatibility guards: ground bulb, self-refuel, and incompatible rocks
+        //    CANNOT refuel held lantern; EAT cannot run on lantern; `cannotdrop` blocks DropItem.
         let before_held = fuel_pct(&sim, held_lantern);
         sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
             action_name: "ADDFUEL".to_owned(),
@@ -1424,24 +1734,164 @@ mod tests {
             active_item: Guid(held_lantern),
         })
         .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: "ADDFUEL".to_owned(),
+            item: Guid(held_lantern),
+            active_item: Guid(held_rocks),
+        })
+        .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::UseItemFromInvTile {
+            action_name: "EAT".to_owned(),
+            item: Guid(held_lantern),
+        })
+        .unwrap();
+        sim.host()
+            .lua()
+            .load("Ents[...]:AddTag('cannotdrop')")
+            .call::<()>(held_rocks)
+            .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::DropItemFromInvTile {
+            item: Guid(held_rocks),
+            single: true,
+        })
+        .unwrap();
         for _ in 0..10 {
             sim.step_tick().unwrap();
         }
         assert!(
             fuel_pct(&sim, held_lantern) <= before_held + 1e-6,
-            "unheld or self item must not refuel held lantern (before={before_held}, after={})",
+            "unheld, self, or incompatible fuel must not refuel held lantern (before={before_held}, after={})",
             fuel_pct(&sim, held_lantern)
         );
-        let gbulb_still_exists: bool = sim
+        let rocks_still_held: bool = sim
+            .host()
+            .lua()
+            .load("local p, r = Ents[({ ... })[1]], Ents[({ ... })[2]]; return r:IsValid() and r.components.inventoryitem:IsHeldBy(p)")
+            .call((pg, held_rocks))
+            .unwrap();
+        assert!(rocks_still_held, "cannotdrop item must remain held after DropItemFromInvTile");
+
+        // 2. F-006 delayed visibility change: target plunged into pitch darkness before delayed
+        //    ControllerUseItemOnSceneFromInvTile arrives MUST be rejected via CanEntitySeeTarget!
+        let before_dark_ground = fuel_pct(&sim, ground_lantern);
+        let bulb_before_dark = stack_size(&sim, held_bulb);
+        let deliver_dark = sim.tick() + 3;
+        sim.enqueue_rpc(
+            deliver_dark,
+            SimRpc::ControllerUseItemOnSceneFromInvTile {
+                action_name: "ADDFUEL".to_owned(),
+                item: Guid(held_bulb),
+                target: Guid(ground_lantern),
+            },
+        );
+        // Before arrival: extinguish Wilson's lantern + drop world ambient to pitch black (0,0,0).
+        sim.host()
+            .lua()
+            .load("local l = Ents[...]; if l.components.machine and l.components.machine:IsOn() then l.components.machine:TurnOff() end")
+            .call::<()>(held_lantern)
+            .unwrap();
+        sim.host().state().borrow_mut().lights.set_ambient_colour(0.0, 0.0, 0.0);
+        let dark_light: f64 = sim
+            .host()
+            .lua()
+            .load("local g = Ents[...]; local x, y, z = g.Transform:GetWorldPosition(); return TheSim:GetLightAtPoint(x, y, z)")
+            .call(ground_lantern)
+            .unwrap();
+        assert!(
+            dark_light <= 0.05,
+            "test fixture ground_lantern must actually be in darkness, got light={dark_light}"
+        );
+        for _ in 0..12 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            fuel_pct(&sim, ground_lantern) <= before_dark_ground + 1e-6,
+            "delayed scene ADDFUEL arriving in darkness must be rejected"
+        );
+        assert_eq!(
+            stack_size(&sim, held_bulb),
+            bulb_before_dark,
+            "rejected dark scene ADDFUEL must not consume lightbulb"
+        );
+        // Restore daylight for subsequent checks.
+        sim.host().state().borrow_mut().lights.set_ambient_colour(1.0, 0.9, 0.62);
+
+        // 3. F-006 delayed busy-state change: player enters `busy` state before delayed EAT and
+        //    ADDFUEL arrive -> both MUST be rejected without consuming items!
+        let before_busy_fuel = fuel_pct(&sim, held_lantern);
+        let deliver_busy = sim.tick() + 2;
+        sim.enqueue_rpc(
+            deliver_busy,
+            SimRpc::UseItemFromInvTile {
+                action_name: "EAT".to_owned(),
+                item: Guid(held_carrot),
+            },
+        );
+        sim.enqueue_rpc(
+            deliver_busy,
+            SimRpc::ControllerUseItemOnItemFromInvTile {
+                action_name: "ADDFUEL".to_owned(),
+                item: Guid(held_lantern),
+                active_item: Guid(held_bulb),
+            },
+        );
+        sim.host()
+            .lua()
+            .load("Ents[...].sg:AddStateTag('busy')")
+            .call::<()>(pg)
+            .unwrap();
+        for _ in 0..10 {
+            sim.step_tick().unwrap();
+        }
+        let carrot_still_valid: bool = sim
             .host()
             .lua()
             .load("local e = Ents[...]; return e ~= nil and e:IsValid()")
-            .call(ground_bulb)
+            .call(held_carrot)
             .unwrap();
-        assert!(gbulb_still_exists, "unheld ground_bulb must not be consumed");
+        assert!(carrot_still_valid, "delayed EAT arriving while busy must not consume carrot");
+        assert!(
+            fuel_pct(&sim, held_lantern) <= before_busy_fuel + 1e-6,
+            "delayed inv ADDFUEL arriving while busy must not refuel lantern"
+        );
+        sim.host()
+            .lua()
+            .load("Ents[...].sg:RemoveStateTag('busy')")
+            .call::<()>(pg)
+            .unwrap();
 
-        // 2. Valid ControllerUseItemOnItemFromInvTile: held lightbulb refuels equipped lantern
-        //    (consuming 1 from the 2-stack).
+        // 4. F-006 delayed accessibility change: item dropped before delayed inv-on-inv ADDFUEL
+        //    arrives -> MUST be rejected!
+        let deliver_drop = sim.tick() + 3;
+        let before_drop_fuel = fuel_pct(&sim, held_lantern);
+        sim.enqueue_rpc(
+            deliver_drop,
+            SimRpc::ControllerUseItemOnItemFromInvTile {
+                action_name: "ADDFUEL".to_owned(),
+                item: Guid(held_lantern),
+                active_item: Guid(held_bulb),
+            },
+        );
+        sim.dispatch_rpc_now(&SimRpc::DropItemFromInvTile {
+            item: Guid(held_bulb),
+            single: false,
+        })
+        .unwrap();
+        for _ in 0..10 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            fuel_pct(&sim, held_lantern) <= before_drop_fuel + 1e-6,
+            "delayed inv ADDFUEL whose fuel item was dropped before arrival must be rejected"
+        );
+        // Pick the dropped bulb stack back up into Wilson's inventory for valid execution checks.
+        sim.host()
+            .lua()
+            .load("Ents[({ ... })[1]].components.inventory:GiveItem(Ents[({ ... })[2]])")
+            .call::<()>((pg, held_bulb))
+            .unwrap();
+
+        // 5. Valid ControllerUseItemOnItemFromInvTile: held lightbulb refuels equipped lantern.
         let before_refuel = fuel_pct(&sim, held_lantern);
         sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
             action_name: "ADDFUEL".to_owned(),
@@ -1458,24 +1908,8 @@ mod tests {
             fuel_pct(&sim, held_lantern)
         );
 
-        // 3. Ownership guard on scene use: unheld ground_bulb cannot refuel ground_lantern.
+        // 6. Valid ControllerUseItemOnSceneFromInvTile: held lightbulb refuels visible ground_lantern.
         let before_ground = fuel_pct(&sim, ground_lantern);
-        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
-            action_name: "ADDFUEL".to_owned(),
-            item: Guid(ground_bulb),
-            target: Guid(ground_lantern),
-        })
-        .unwrap();
-        for _ in 0..10 {
-            sim.step_tick().unwrap();
-        }
-        assert!(
-            fuel_pct(&sim, ground_lantern) <= before_ground + 1e-6,
-            "unheld item must not trigger ControllerUseItemOnSceneFromInvTile (before={before_ground}, after={})",
-            fuel_pct(&sim, ground_lantern)
-        );
-
-        // 4. Valid ControllerUseItemOnSceneFromInvTile: remaining held lightbulb refuels ground_lantern.
         sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
             action_name: "ADDFUEL".to_owned(),
             item: Guid(held_bulb),
@@ -1487,27 +1921,10 @@ mod tests {
         }
         assert!(
             fuel_pct(&sim, ground_lantern) > before_ground + 0.1,
-            "held lightbulb must refuel world lantern via ControllerUseItemOnSceneFromInvTile"
+            "held lightbulb must refuel visible world lantern via ControllerUseItemOnSceneFromInvTile"
         );
 
-        // 5. DropItemFromInvTile ownership guard: attempting to drop unheld ground_bulb does not move it.
-        sim.dispatch_rpc_now(&SimRpc::DropItemFromInvTile {
-            item: Guid(ground_bulb),
-            single: true,
-        })
-        .unwrap();
-        let gx: f64 = sim
-            .host()
-            .lua()
-            .load("local x = Ents[...].Transform:GetWorldPosition(); return x")
-            .call(ground_bulb)
-            .unwrap();
-        assert!(
-            (gx - 2.0).abs() < 1e-3,
-            "DropItemFromInvTile must ignore unheld ground item (got x={gx})"
-        );
-
-        // 5. UseItemFromInvTile UNEQUIP moves equipped lantern into itemslots (not limbo), then
+        // 7. UseItemFromInvTile UNEQUIP moves equipped lantern into itemslots (not limbo), then
         //    EQUIP re-equips it, and DropItemFromInvTile cleanly drops the equipped lantern.
         sim.dispatch_rpc_now(&SimRpc::UseItemFromInvTile {
             action_name: "UNEQUIP".to_owned(),

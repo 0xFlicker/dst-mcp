@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RlError;
 use crate::zero_cheat::{
-    ZeroCheatView, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
-    NATIVE_V1_MOVE_ACTIONS, NATIVE_V1_VERB_ACTIONS,
+    validate_native_masks, ZeroCheatView, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS,
+    NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_MOVE_ACTIONS, NATIVE_V1_VERB_ACTIONS,
 };
 
 /// Maximum click distance enforced by DST `networkclientrpc.lua:IsPointInRange` (`distsq <= 4096`).
@@ -427,6 +427,9 @@ pub fn translate_native_action(
     action: &NativeAction,
     view: &ZeroCheatView,
 ) -> Result<Vec<ClientRpc>, RlError> {
+    // Share exact canonical mask validation with `encode_native_v1_into` (`F-016`).
+    validate_native_masks(view)?;
+
     let move_idx = usize::from(action.move_dir);
     if move_idx >= NATIVE_V1_MOVE_ACTIONS {
         return Err(RlError::InvalidArg(format!(
@@ -455,6 +458,33 @@ pub fn translate_native_action(
         )));
     }
 
+    // F-017: Strictly require zero for all unused argument bytes per locked 4-byte NativeAction ABI.
+    match verb {
+        NativeVerb::None => {
+            if action.arg1 != 0 || action.arg2 != 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "verb NONE requires arg1 == 0 and arg2 == 0, got ({}, {})",
+                    action.arg1, action.arg2
+                )));
+            }
+        }
+        NativeVerb::WorldPrimary
+        | NativeVerb::WorldSecondary
+        | NativeVerb::InvEquip
+        | NativeVerb::InvUse
+        | NativeVerb::InvDrop
+        | NativeVerb::Craft => {
+            if action.arg2 != 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "verb {} requires unused arg2 == 0, got {}",
+                    verb.name(),
+                    action.arg2
+                )));
+            }
+        }
+        NativeVerb::InvApplyInv | NativeVerb::InvApplyWorld => {}
+    }
+
     let mut rpcs = Vec::with_capacity(2);
     match verb {
         NativeVerb::None => {
@@ -474,12 +504,16 @@ pub fn translate_native_action(
                     action.arg1
                 ))
             })?;
-            let act = ent.primary_action.as_deref().ok_or_else(|| {
-                RlError::InvalidArg(format!(
-                    "WORLD_PRIMARY entity slot {} has no primary_action",
-                    action.arg1
-                ))
-            })?;
+            let act = ent
+                .primary_action
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "WORLD_PRIMARY entity slot {} has no primary_action",
+                        action.arg1
+                    ))
+                })?;
             let (cx, cz) = clamp_click_to_range(view.player.x, view.player.z, ent.x, ent.z);
             rpcs.push(ClientRpc::LeftClick {
                 action: act.to_owned(),
@@ -502,12 +536,16 @@ pub fn translate_native_action(
                     action.arg1
                 ))
             })?;
-            let act = ent.secondary_action.as_deref().ok_or_else(|| {
-                RlError::InvalidArg(format!(
-                    "WORLD_SECONDARY entity slot {} has no secondary_action",
-                    action.arg1
-                ))
-            })?;
+            let act = ent
+                .secondary_action
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "WORLD_SECONDARY entity slot {} has no secondary_action",
+                        action.arg1
+                    ))
+                })?;
             let (cx, cz) = clamp_click_to_range(view.player.x, view.player.z, ent.x, ent.z);
             rpcs.push(ClientRpc::RightClick {
                 action: act.to_owned(),
@@ -537,6 +575,7 @@ pub fn translate_native_action(
             let act = view.masks.inv_equip_actions[slot]
                 .as_deref()
                 .or(item.equip_action.as_deref())
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
                         "INV_EQUIP inventory slot {} has no equip_action",
@@ -570,6 +609,7 @@ pub fn translate_native_action(
             let act = view.masks.inv_use_actions[slot]
                 .as_deref()
                 .or(item.use_action.as_deref())
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
                         "INV_USE inventory slot {} has no use_action",
@@ -646,6 +686,7 @@ pub fn translate_native_action(
                 .masks
                 .inv_apply_inv_actions
                 .get(&(action.arg1, action.arg2))
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
                         "INV_APPLY_INV pair ({}, {}) has no registered action",
@@ -694,6 +735,7 @@ pub fn translate_native_action(
                 .masks
                 .inv_apply_world_actions
                 .get(&(action.arg1, action.arg2))
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
                         "INV_APPLY_WORLD pair ({}, {}) has no registered action",
@@ -720,7 +762,7 @@ pub fn translate_native_action(
                     action.arg1
                 ))
             })?;
-            if !rec.can_build {
+            if !rec.can_build || rec.name.trim().is_empty() {
                 return Err(RlError::InvalidArg(format!(
                     "CRAFT recipe slot {} ({}) is not currently buildable",
                     action.arg1, rec.name
@@ -733,4 +775,72 @@ pub fn translate_native_action(
     }
 
     Ok(rpcs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zero_cheat::{ClientInvSlot, InvSlotKind};
+
+    #[test]
+    fn f017_translate_rejects_nonzero_unused_action_bytes() {
+        let mut view = ZeroCheatView::default();
+        view.inv[0] = Some(ClientInvSlot {
+            guid: Guid(50),
+            slot_kind: InvSlotKind::Hands,
+            prefab: "axe".to_owned(),
+            equip_action: Some("UNEQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.masks.inv_equip_mask[0] = 1;
+        view.masks.inv_equip_actions[0] = Some("UNEQUIP".to_owned());
+        view.masks.recompute_verb_mask();
+
+        // NONE with nonzero arg1 or arg2 MUST fail (`F-017`).
+        assert!(translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: 0,
+                arg1: 1,
+                arg2: 0,
+            },
+            &view
+        )
+        .is_err());
+        assert!(translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: 0,
+                arg1: 0,
+                arg2: 255,
+            },
+            &view
+        )
+        .is_err());
+
+        // 1-arg verb (INV_EQUIP) with nonzero arg2 MUST fail (`F-017`).
+        assert!(translate_native_action(
+            &NativeAction {
+                move_dir: 1,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 0,
+                arg2: 7,
+            },
+            &view
+        )
+        .is_err());
+
+        // Exact zero unused bytes succeed!
+        let rpcs = translate_native_action(
+            &NativeAction {
+                move_dir: 1,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 0,
+                arg2: 0,
+            },
+            &view,
+        )
+        .unwrap();
+        assert_eq!(rpcs.len(), 2);
+    }
 }

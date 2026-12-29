@@ -436,6 +436,7 @@ fn parse_map_explorer_tail(tail: &[u8]) -> Result<Vec<RecordedSessionMap>, World
         )));
     }
     let mut maps = Vec::new();
+    let mut total_inflated: usize = 0;
     let mut pos = 2usize; // skip 2-byte header (01 00)
     while pos < tail.len() {
         let rec_idx = maps.len();
@@ -490,14 +491,32 @@ fn parse_map_explorer_tail(tail: &[u8]) -> Result<Vec<RecordedSessionMap>, World
         }
         let raw_payload = tail[pos..payload_end].to_vec();
         pos = payload_end;
+        // F-027: Enforce a cumulative 64 MiB decompressed session budget across ALL retained
+        // MapExplorer records using checked arithmetic (not an independent 64 MiB cap per record).
+        let remaining_budget = MAX_SAVE_DECOMPRESSED_BYTES.saturating_sub(total_inflated);
+        if remaining_budget == 0 {
+            return Err(WorldError::InvalidUserSession(format!(
+                "MapExplorer record {rec_idx} ({session_id:?}) exceeds cumulative session decompression limit of {MAX_SAVE_DECOMPRESSED_BYTES} bytes"
+            )));
+        }
         // F-007: Require exact agreement between outer record payload length, inner Klei header +
         // comp_len, and full zlib stream consumption (zero unconsumed interior trailing bytes).
-        let inflated = decode_klei_zlib_exact_bounded(&raw_payload, MAX_SAVE_DECOMPRESSED_BYTES)
+        let inflated = decode_klei_zlib_exact_bounded(&raw_payload, remaining_budget)
             .map_err(|e| {
                 WorldError::InvalidUserSession(format!(
-                    "MapExplorer record {rec_idx} ({session_id:?}) invalid Klei zlib payload: {e}"
+                    "MapExplorer record {rec_idx} ({session_id:?}) invalid Klei zlib payload (cumulative budget remaining={remaining_budget}): {e}"
                 ))
             })?;
+        total_inflated = total_inflated.checked_add(inflated.len()).ok_or_else(|| {
+            WorldError::InvalidUserSession(format!(
+                "MapExplorer record {rec_idx} ({session_id:?}) cumulative decompressed byte count overflow"
+            ))
+        })?;
+        if total_inflated > MAX_SAVE_DECOMPRESSED_BYTES {
+            return Err(WorldError::InvalidUserSession(format!(
+                "MapExplorer cumulative decompressed bytes {total_inflated} exceed session limit {MAX_SAVE_DECOMPRESSED_BYTES}"
+            )));
+        }
         maps.push(RecordedSessionMap {
             session_id,
             raw_payload,

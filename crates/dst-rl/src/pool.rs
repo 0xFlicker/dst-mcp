@@ -1,24 +1,31 @@
 //! Multi-threaded vectorized `SimPool` (backed by `rayon` + flat contiguous `dst_native_v1`
 //! **v1.0 Final** `obs[2313]`, `ids[120]`, `masks[2250]` buffers) with Lag-Comp-OFF FIFO
 //! `RpcDelayQueue`, sim-tick `ObsDelayRing`, 2-tier Ruins entity priority sorting, 20u directional
-//! `clr8`/`light8`/`web8` sensors, and strict `ZeroCheatView` projection.
+//! `clr8`/`light8`/`web8` sensors, real combat/survival dynamics, and strict `ZeroCheatView`
+//! projection.
 //!
-//! # Structural Separation (`F-006`, `F-007`, `F-008`, `F-009`, `F-010`, `F-013`, `F-042`, `F-072`)
-//! - **Authoritative state (`auth_player`, `auth_inv`, `auth_entities`, `auth_recipes`)** is
-//!   completely separate from the client-visible delayed observation (`delivered_view`). Walking
-//!   beyond [`DEFAULT_ENTITY_OBS_RANGE`] (`48.0u`) hides a mob from `delivered_view` without
-//!   deleting it from `auth_entities` or prematurely ending the episode.
+//! # Structural Separation (`F-004`–`F-013`, `F-018`, `F-021`–`F-024`, `F-030`, `F-042`, `F-072`)
+//! - **Authoritative state (`auth_player`, `auth_inv`, `auth_entities`, `auth_recipes`,
+//!   `overflow_storage`)** is completely separate from the client-visible delayed observation
+//!   (`delivered_view`). Walking beyond [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u`) hides a mob from
+//!   `delivered_view` without deleting it from `auth_entities` or prematurely ending the episode.
 //! - **Zero unreplicated ground state:** Ground entities NEVER expose `fuel_pct` or mob HP to the
 //!   actor (`ClientEntitySnap`); authoritative `AuthEntity::{hp, fuel_pct}` stays strictly inside
 //!   evaluator/server simulation state.
+//! - **Build 768999 client quantization (`F-005`) & zero dark proximity exception (`F-004`):**
+//!   Player vitals and carried item condition percentages are quantized in `project_live_view`
+//!   before encoding and before `ADDFUEL` eligibility checks; pitch-dark targets (`light <= 0.05`
+//!   without nightvision/ghost) are strictly invisible at ANY distance.
 //! - **Tick-boundary alignment:** Commands queued at `tick` drain at `deliver_tick <= tick`
-//!   BEFORE motion integration and BEFORE `tick += 1`, matching `dst_sim::Simulation::step_tick`.
+//!   BEFORE motion/combat/survival integration and BEFORE `tick += 1`, matching
+//!   `dst_sim::Simulation::step_tick`.
 //! - **Sim-tick observation delay:** `ObsDelayRing` records snapshots on EVERY simulation tick so
 //!   `obs_delay_ticks = D` is always measured in exact 30 Hz simulation ticks regardless of
 //!   `ticks_per_step`.
 //! - **Bounded allocation:** `MAX_POOL_ENVS` + checked buffer sizes + `try_reserve_exact` reject
 //!   excessive `num_envs` cleanly without aborting.
 
+use std::collections::HashMap;
 use std::mem::MaybeUninit;
 
 use dst_core::{klei_hash, DeterministicRng, Guid, Vec3, PLAYER_REVEAL_RADIUS, TICK_DT_F32};
@@ -38,14 +45,21 @@ use crate::zero_cheat::{
     ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
     NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
     DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM,
-    NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS,
-    NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_MOVE_ACTIONS,
+    NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_LIGHT_CUTOFF, NATIVE_V1_MAX_ENT_SLOTS,
+    NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
 };
 
 /// Hard ceiling on parallel environments per `SimPool` (`F-042`).
 pub const MAX_POOL_ENVS: usize = 4096;
 /// Hard ceiling on total contiguous flat buffer memory per `SimPool` (`256 MiB`, `F-042`).
 pub const MAX_POOL_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+/// Number of continuous pitch-dark ticks (4.0 s at 30 Hz) before Charlie deals 100 damage (`F-009`).
+const CHARLIE_DARK_STRIKE_TICKS: u32 = 120;
+/// DST Wilson hunger drain rate (`75.0 / 480.0` hunger/sec).
+const WILSON_HUNGER_DRAIN_PER_SEC: f32 = 75.0 / 480.0;
+/// DST starvation health drain rate (`1.25` HP/sec at 0 hunger).
+const STARVATION_HP_DRAIN_PER_SEC: f32 = 1.25;
 
 /// Built-in training & evaluation scenarios for [`SimPool`] (`docs/RL_NATIVE_V1_SPEC.md` §4.1).
 #[repr(u32)]
@@ -86,6 +100,15 @@ impl PoolScenario {
             Self::AncientGuardian => "ancient_guardian",
         }
     }
+
+    /// Canonical default [`TaskMode`] matching [`crate::NativeScenario::default_task_mode`] (`F-030`).
+    #[inline]
+    pub const fn default_task_mode(self) -> TaskMode {
+        match self {
+            Self::OverworldSurvival | Self::CavesSurvival => TaskMode::ForageSurvive,
+            Self::SpiderCombat | Self::AncientGuardian => TaskMode::FightClear,
+        }
+    }
 }
 
 /// Configuration for creating a parallel [`SimPool`].
@@ -120,12 +143,95 @@ struct AuthEntity {
     hp: Option<f32>,
     /// Evaluator-only authoritative ground fuel percentage (NEVER replicated into `ClientEntitySnap`).
     fuel_pct: Option<f32>,
-    /// Marks encounter combat targets tracked for episode victory & `eval_alive_mob_count`.
+    /// Marks encounter combat targets tracked for combat victory & `eval_alive_mob_count`.
     is_mob: bool,
+    /// Authoritative combat/AI stats (`0.0`/`0` for non-mobs).
+    move_speed: f32,
+    aggro_range: f32,
+    attack_dmg: f32,
+    attack_range: f32,
+    attack_period_ticks: u32,
+    attack_cd_ticks: u32,
+    attack_telegraph_ticks: u32,
+    /// Remaining work hits for workable nodes (`CHOP`/`MINE`, `0` for non-workables; `F-010`).
+    work_left: u8,
+    /// Required `tool_mask` bit (`0x01`=CHOP, `0x02`=MINE) for workable nodes (`F-010`).
+    required_tool_bit: u8,
+    /// Item prefab yielded when a workable or pickable node completes (`F-010`).
+    harvest_yield: Option<&'static str>,
+    /// True iff dropped by Wilson (`F-010`: re-picking grants `0.0` reward!).
+    player_dropped: bool,
     /// Optional authoritative light emitter synchronized into `LightWorld`.
     light_emitter: Option<LightEmitter>,
     /// Optional inventory item template recovered when picked up (`PICKUP`).
     pickup_item: Option<ClientInvSlot>,
+}
+
+impl AuthEntity {
+    fn new(snap: ClientEntitySnap) -> Self {
+        Self {
+            snap,
+            hp: None,
+            fuel_pct: None,
+            is_mob: false,
+            move_speed: 0.0,
+            aggro_range: 0.0,
+            attack_dmg: 0.0,
+            attack_range: 0.0,
+            attack_period_ticks: 0,
+            attack_cd_ticks: 0,
+            attack_telegraph_ticks: 0,
+            work_left: 0,
+            required_tool_bit: 0,
+            harvest_yield: None,
+            player_dropped: false,
+            light_emitter: None,
+            pickup_item: None,
+        }
+    }
+}
+
+#[inline]
+fn is_backpack_prefab(prefab: &str) -> bool {
+    prefab == "backpack" || prefab == "krampus_sack"
+}
+
+#[inline]
+fn default_item_light_radius(prefab: &str) -> f32 {
+    match prefab {
+        "lantern" | "minerhat" => 5.0,
+        "torch" => 2.5,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn quantize_ushort_vital(v: f32) -> f32 {
+    if !v.is_finite() || v <= 0.0 {
+        0.0
+    } else if v >= 65_535.0 {
+        65_535.0
+    } else {
+        v.ceil()
+    }
+}
+
+#[inline]
+fn quantize_percentused(frac: f32) -> f32 {
+    if !frac.is_finite() || frac <= 0.0 {
+        0.0
+    } else {
+        ((frac * 100.0 + 0.5).floor().clamp(1.0, 100.0)) / 100.0
+    }
+}
+
+#[inline]
+fn quantize_perish(frac: f32) -> f32 {
+    if !frac.is_finite() || frac <= 0.0 {
+        0.0
+    } else {
+        ((frac * 62.0 + 0.5).floor().clamp(0.0, 62.0)) / 62.0
+    }
 }
 
 fn mk_inv_slot(guid: Guid, slot_kind: InvSlotKind, prefab: &str) -> ClientInvSlot {
@@ -138,6 +244,7 @@ fn mk_inv_slot(guid: Guid, slot_kind: InvSlotKind, prefab: &str) -> ClientInvSlo
         max_stack: 1,
         pct: 1.0,
         speed_mult: 1.0,
+        light_radius: default_item_light_radius(prefab),
         ..ClientInvSlot::default()
     }
 }
@@ -157,6 +264,39 @@ fn mk_entity_snap(guid: Guid, prefab: &str, x: f32, z: f32, phys_radius: f32) ->
     }
 }
 
+fn mk_harvest_item(guid: Guid, slot_kind: InvSlotKind, prefab: &str) -> ClientInvSlot {
+    let mut item = mk_inv_slot(guid, slot_kind, prefab);
+    match prefab {
+        "log" => {
+            item.max_stack = 20;
+            item.fuel_type = FuelTypeKind::Burnable;
+            item.fuel_tag = Some("BURNABLE".to_owned());
+            item.fuel_value = 45.0;
+        }
+        "lightbulb" => {
+            item.max_stack = 40;
+            item.is_edible = true;
+            item.food_type = FoodTypeKind::Veggie;
+            item.eat_hp = 1.0;
+            item.fuel_type = FuelTypeKind::Cave;
+            item.fuel_tag = Some("CAVE".to_owned());
+            item.fuel_value = 90.0;
+        }
+        "flint" | "twigs" | "cutgrass" => {
+            item.max_stack = 40;
+            if prefab == "twigs" || prefab == "cutgrass" {
+                item.fuel_type = FuelTypeKind::Burnable;
+                item.fuel_tag = Some("BURNABLE".to_owned());
+                item.fuel_value = 15.0;
+            }
+        }
+        _ => {
+            item.max_stack = 40;
+        }
+    }
+    item
+}
+
 fn inv_slot_kind_for_index(idx: usize) -> InvSlotKind {
     match idx {
         0 => InvSlotKind::Hands,
@@ -171,7 +311,11 @@ fn refresh_inv_actions(slot: &mut ClientInvSlot, idx: usize) {
     slot.slot_kind = inv_slot_kind_for_index(idx);
     slot.equip_action = if slot.is_equippable {
         if idx < 3 {
-            Some("UNEQUIP".to_owned())
+            if slot.prevent_unequipping {
+                None
+            } else {
+                Some("UNEQUIP".to_owned())
+            }
         } else {
             Some("EQUIP".to_owned())
         }
@@ -185,6 +329,14 @@ fn refresh_inv_actions(slot: &mut ClientInvSlot, idx: usize) {
     } else {
         None
     };
+}
+
+/// Recipe ingredient specification shared between `can_build` mask checks and `MakeRecipeFromMenu` (`F-021`).
+fn recipe_ingredients(recipe_name: &str) -> Option<&'static [(&'static str, u32)]> {
+    match recipe_name {
+        "torch" => Some(&[("twigs", 2), ("cutgrass", 2)]),
+        _ => None,
+    }
 }
 
 /// One isolated RL worker environment enforcing strict `ZeroCheatView` and Lag-Comp-OFF RPCs.
@@ -213,6 +365,9 @@ struct WorkerEnv {
     // Authoritative simulation state (NEVER overwritten by ObsDelayRing, NEVER pruned by obs range!).
     auth_player: ClientPlayerSnap,
     auth_inv: Vec<Option<ClientInvSlot>>,
+    /// GUID-keyed overflow container storage (`14` slots per backpack) so unequipping or dropping
+    /// a backpack hides its contents without destroying them (`F-011`).
+    overflow_storage: HashMap<Guid, [Option<ClientInvSlot>; 14]>,
     auth_entities: Vec<AuthEntity>,
     auth_recipes: Vec<ClientRecipeSnap>,
 
@@ -270,6 +425,7 @@ impl WorkerEnv {
             next_guid: 500,
             auth_player: ClientPlayerSnap::default(),
             auth_inv: vec![None; NATIVE_V1_MAX_INV_SLOTS],
+            overflow_storage: HashMap::new(),
             auth_entities: Vec::new(),
             auth_recipes: Vec::new(),
             delivered_view: ZeroCheatView::default(),
@@ -285,6 +441,28 @@ impl WorkerEnv {
         g
     }
 
+    fn stash_overflow(&mut self, backpack_guid: Guid) {
+        let mut slots: [Option<ClientInvSlot>; 14] = std::array::from_fn(|_| None);
+        for (k, dst) in slots.iter_mut().enumerate() {
+            *dst = self.auth_inv[18 + k].take();
+        }
+        self.overflow_storage.insert(backpack_guid, slots);
+    }
+
+    fn restore_overflow(&mut self, backpack_guid: Guid) {
+        for ov in &mut self.auth_inv[18..32] {
+            *ov = None;
+        }
+        if let Some(slots) = self.overflow_storage.remove(&backpack_guid) {
+            for (k, opt_item) in slots.into_iter().enumerate() {
+                if let Some(mut item) = opt_item {
+                    refresh_inv_actions(&mut item, 18 + k);
+                    self.auth_inv[18 + k] = Some(item);
+                }
+            }
+        }
+    }
+
     fn reset(&mut self, seed: u64) {
         self.rng = DeterministicRng::seed_from_u64(seed);
         self.rpc_queue = RpcDelayQueue::new(self.rpc_queue.config(), seed ^ 0x9E37_79B9_7F4A_7C15);
@@ -296,15 +474,10 @@ impl WorkerEnv {
         self.darkness_ticks = 0;
         self.next_guid = 500;
         self.auth_inv = vec![None; NATIVE_V1_MAX_INV_SLOTS];
+        self.overflow_storage.clear();
         self.auth_entities.clear();
         self.auth_recipes.clear();
 
-        let default_mode = match self.scenario {
-            PoolScenario::SpiderCombat | PoolScenario::AncientGuardian => TaskMode::FightClear,
-            PoolScenario::OverworldSurvival | PoolScenario::CavesSurvival => {
-                TaskMode::ForageSurvive
-            }
-        };
         self.auth_player = ClientPlayerSnap {
             guid: Guid(1),
             alive: true,
@@ -313,7 +486,7 @@ impl WorkerEnv {
             vis_radius: 20.0,
             has_nightvision: false,
             task: TaskConditioning {
-                mode: default_mode,
+                mode: self.scenario.default_task_mode(),
                 waypoint: None,
             },
             ..ClientPlayerSnap::default()
@@ -349,6 +522,7 @@ impl WorkerEnv {
                 twigs.count = 2;
                 twigs.max_stack = 40;
                 twigs.fuel_type = FuelTypeKind::Burnable;
+                twigs.fuel_tag = Some("BURNABLE".to_owned());
                 twigs.fuel_value = 15.0;
                 self.auth_inv[3] = Some(twigs);
 
@@ -356,6 +530,7 @@ impl WorkerEnv {
                 grass.count = 2;
                 grass.max_stack = 40;
                 grass.fuel_type = FuelTypeKind::Burnable;
+                grass.fuel_tag = Some("BURNABLE".to_owned());
                 grass.fuel_value = 15.0;
                 self.auth_inv[4] = Some(grass);
 
@@ -385,6 +560,7 @@ impl WorkerEnv {
                 log.count = 2;
                 log.max_stack = 20;
                 log.fuel_type = FuelTypeKind::Burnable;
+                log.fuel_tag = Some("BURNABLE".to_owned());
                 log.fuel_value = 45.0;
                 self.auth_inv[7] = Some(log);
 
@@ -408,51 +584,46 @@ impl WorkerEnv {
                 spider.is_monster = true;
                 spider.primary_action = Some("ATTACK".to_owned());
                 spider.primary_kind = PrimaryActionKind::Attack;
-                self.auth_entities.push(AuthEntity {
-                    snap: spider,
-                    hp: Some(100.0),
-                    fuel_pct: None,
-                    is_mob: true,
-                    light_emitter: None,
-                    pickup_item: None,
-                });
+                let mut sp_ae = AuthEntity::new(spider);
+                sp_ae.hp = Some(100.0);
+                sp_ae.is_mob = true;
+                sp_ae.move_speed = 3.0;
+                sp_ae.aggro_range = 5.5;
+                sp_ae.attack_dmg = 20.0;
+                sp_ae.attack_range = 2.5;
+                sp_ae.attack_period_ticks = 90;
+                self.auth_entities.push(sp_ae);
 
                 let mut tree = mk_entity_snap(Guid(101), "evergreen", 5.0, 2.0, 0.5);
                 tree.is_workable = true;
                 tree.is_obstacle = true;
                 tree.primary_action = Some("CHOP".to_owned());
                 tree.primary_kind = PrimaryActionKind::Work;
-                self.auth_entities.push(AuthEntity {
-                    snap: tree,
-                    hp: None,
-                    fuel_pct: None,
-                    is_mob: false,
-                    light_emitter: None,
-                    pickup_item: None,
-                });
+                let mut tree_ae = AuthEntity::new(tree);
+                tree_ae.work_left = 5;
+                tree_ae.required_tool_bit = 0x01; // CHOP
+                tree_ae.harvest_yield = Some("log");
+                self.auth_entities.push(tree_ae);
 
                 let mut fire = mk_entity_snap(Guid(102), "campfire", -2.5, 1.0, 0.4);
                 fire.is_structure = true;
                 fire.is_cooker_or_fire = true;
                 fire.accepts_fuel_type = FuelTypeKind::Burnable;
+                fire.accepts_fuel_tags = vec!["BURNABLE".to_owned()];
                 fire.light_radius = 4.5;
-                self.auth_entities.push(AuthEntity {
-                    snap: fire,
-                    hp: None,
-                    fuel_pct: Some(0.5),
-                    is_mob: false,
-                    light_emitter: Some(LightEmitter {
-                        guid: Guid(102),
-                        enabled: true,
-                        pos: Vec3::new(-2.5, 0.0, 1.0),
-                        radius: 2.0,
-                        intensity: 0.75,
-                        falloff: 0.5,
-                        colour: [1.0, 0.85, 0.6],
-                        disable_on_scene_removal: true,
-                    }),
-                    pickup_item: None,
+                let mut fire_ae = AuthEntity::new(fire);
+                fire_ae.fuel_pct = Some(0.5);
+                fire_ae.light_emitter = Some(LightEmitter {
+                    guid: Guid(102),
+                    enabled: true,
+                    pos: Vec3::new(-2.5, 0.0, 1.0),
+                    radius: 2.0,
+                    intensity: 0.75,
+                    falloff: 0.5,
+                    colour: [1.0, 0.85, 0.6],
+                    disable_on_scene_removal: true,
                 });
+                self.auth_entities.push(fire_ae);
 
                 let mut flint_item = mk_inv_slot(Guid(103), InvSlotKind::Main, "flint");
                 flint_item.max_stack = 40;
@@ -460,14 +631,9 @@ impl WorkerEnv {
                 flint.is_inventoryitem = true;
                 flint.primary_action = Some("PICKUP".to_owned());
                 flint.primary_kind = PrimaryActionKind::Pickup;
-                self.auth_entities.push(AuthEntity {
-                    snap: flint,
-                    hp: None,
-                    fuel_pct: None,
-                    is_mob: false,
-                    light_emitter: None,
-                    pickup_item: Some(flint_item),
-                });
+                let mut fl_ae = AuthEntity::new(flint);
+                fl_ae.pickup_item = Some(flint_item);
+                self.auth_entities.push(fl_ae);
 
                 self.auth_recipes.push(ClientRecipeSnap {
                     name: "torch".to_owned(),
@@ -533,23 +699,25 @@ impl WorkerEnv {
                 spider.is_monster = true;
                 spider.primary_action = Some("ATTACK".to_owned());
                 spider.primary_kind = PrimaryActionKind::Attack;
-                self.auth_entities.push(AuthEntity {
-                    snap: spider,
-                    hp: Some(100.0),
-                    fuel_pct: None,
-                    is_mob: true,
-                    light_emitter: None,
-                    pickup_item: None,
-                });
+                let mut sp_ae = AuthEntity::new(spider);
+                sp_ae.hp = Some(100.0);
+                sp_ae.is_mob = true;
+                sp_ae.move_speed = 3.0;
+                sp_ae.aggro_range = 12.0;
+                sp_ae.attack_dmg = 20.0;
+                sp_ae.attack_range = 2.5;
+                sp_ae.attack_period_ticks = 90;
+                self.auth_entities.push(sp_ae);
             }
             PoolScenario::CavesSurvival => {
-                // Lit lantern in hands + minerhat + molehat (nightvision!) + lightbulb fuel (`Cave`).
+                // Lit lantern in hands + minerhat + molehat (nightvision!) + lightbulb fuel (`CAVE`).
                 let mut lantern = mk_inv_slot(Guid(10), InvSlotKind::Hands, "lantern");
                 lantern.is_equippable = true;
                 lantern.equip_slot = EquipSlotKind::Hands;
                 lantern.light_active = true;
-                lantern.light_radius = 5.5;
+                lantern.light_radius = 5.0;
                 lantern.accepts_fuel_type = FuelTypeKind::Cave;
+                lantern.accepts_fuel_tags = vec!["CAVE".to_owned()];
                 lantern.pct = 0.5;
                 refresh_inv_actions(&mut lantern, 0);
                 self.auth_inv[0] = Some(lantern);
@@ -559,6 +727,7 @@ impl WorkerEnv {
                 minerhat.equip_slot = EquipSlotKind::Head;
                 minerhat.light_radius = 5.0;
                 minerhat.accepts_fuel_type = FuelTypeKind::Cave;
+                minerhat.accepts_fuel_tags = vec!["CAVE".to_owned()];
                 minerhat.pct = 0.4;
                 refresh_inv_actions(&mut minerhat, 3);
                 self.auth_inv[3] = Some(minerhat);
@@ -570,6 +739,7 @@ impl WorkerEnv {
                 bulb.food_type = FoodTypeKind::Veggie;
                 bulb.eat_hp = 1.0;
                 bulb.fuel_type = FuelTypeKind::Cave;
+                bulb.fuel_tag = Some("CAVE".to_owned());
                 bulb.fuel_value = 90.0;
                 refresh_inv_actions(&mut bulb, 4);
                 self.auth_inv[4] = Some(bulb);
@@ -579,6 +749,7 @@ impl WorkerEnv {
                 molehat.equip_slot = EquipSlotKind::Head;
                 molehat.has_nightvision = true;
                 molehat.accepts_fuel_type = FuelTypeKind::Other;
+                molehat.accepts_fuel_tags = vec!["WORMLIGHT".to_owned()];
                 molehat.pct = 0.8;
                 refresh_inv_actions(&mut molehat, 5);
                 self.auth_inv[5] = Some(molehat);
@@ -590,40 +761,37 @@ impl WorkerEnv {
                 spider.is_monster = true;
                 spider.primary_action = Some("ATTACK".to_owned());
                 spider.primary_kind = PrimaryActionKind::Attack;
-                self.auth_entities.push(AuthEntity {
-                    snap: spider,
-                    hp: Some(225.0),
-                    fuel_pct: None,
-                    is_mob: true,
-                    light_emitter: None,
-                    pickup_item: None,
-                });
+                let mut sp_ae = AuthEntity::new(spider);
+                sp_ae.hp = Some(225.0);
+                sp_ae.is_mob = true;
+                sp_ae.move_speed = 3.2;
+                sp_ae.aggro_range = 5.5;
+                sp_ae.attack_dmg = 20.0;
+                sp_ae.attack_range = 2.5;
+                sp_ae.attack_period_ticks = 90;
+                self.auth_entities.push(sp_ae);
 
                 let mut flower = mk_entity_snap(Guid(101), "flower_cave", 3.5, 1.5, 0.3);
                 flower.is_pickable = true;
                 flower.light_radius = 2.5;
                 flower.primary_action = Some("PICK".to_owned());
                 flower.primary_kind = PrimaryActionKind::PickOrHarvest;
-                self.auth_entities.push(AuthEntity {
-                    snap: flower,
-                    hp: None,
-                    fuel_pct: None,
-                    is_mob: false,
-                    light_emitter: Some(LightEmitter {
-                        guid: Guid(101),
-                        enabled: true,
-                        pos: Vec3::new(3.5, 0.0, 1.5),
-                        radius: 1.2,
-                        intensity: 0.6,
-                        falloff: 0.7,
-                        colour: [0.85, 0.95, 1.0],
-                        disable_on_scene_removal: true,
-                    }),
-                    pickup_item: None,
+                let mut flw_ae = AuthEntity::new(flower);
+                flw_ae.harvest_yield = Some("lightbulb");
+                flw_ae.light_emitter = Some(LightEmitter {
+                    guid: Guid(101),
+                    enabled: true,
+                    pos: Vec3::new(3.5, 0.0, 1.5),
+                    radius: 1.2,
+                    intensity: 0.6,
+                    falloff: 0.7,
+                    colour: [0.85, 0.95, 1.0],
+                    disable_on_scene_removal: true,
                 });
+                self.auth_entities.push(flw_ae);
             }
             PoolScenario::AncientGuardian => {
-                // Hambat + footballhat + stowed lantern + lightbulb fuel.
+                // Hambat + footballhat + stowed lantern (light_radius=5.0, `F-013`) + lightbulb fuel.
                 let mut hambat = mk_inv_slot(Guid(10), InvSlotKind::Hands, "hambat");
                 hambat.is_equippable = true;
                 hambat.equip_slot = EquipSlotKind::Hands;
@@ -642,7 +810,9 @@ impl WorkerEnv {
                 let mut stowed_lantern = mk_inv_slot(Guid(12), InvSlotKind::Main, "lantern");
                 stowed_lantern.is_equippable = true;
                 stowed_lantern.equip_slot = EquipSlotKind::Hands;
+                stowed_lantern.light_radius = 5.0;
                 stowed_lantern.accepts_fuel_type = FuelTypeKind::Cave;
+                stowed_lantern.accepts_fuel_tags = vec!["CAVE".to_owned()];
                 stowed_lantern.pct = 0.6;
                 refresh_inv_actions(&mut stowed_lantern, 3);
                 self.auth_inv[3] = Some(stowed_lantern);
@@ -654,6 +824,7 @@ impl WorkerEnv {
                 bulb.food_type = FoodTypeKind::Veggie;
                 bulb.eat_hp = 1.0;
                 bulb.fuel_type = FuelTypeKind::Cave;
+                bulb.fuel_tag = Some("CAVE".to_owned());
                 bulb.fuel_value = 90.0;
                 refresh_inv_actions(&mut bulb, 4);
                 self.auth_inv[4] = Some(bulb);
@@ -664,35 +835,35 @@ impl WorkerEnv {
                 let mut ground_lantern = mk_entity_snap(Guid(200), "lantern", -1.0, 0.0, 0.3);
                 ground_lantern.is_inventoryitem = true;
                 ground_lantern.accepts_fuel_type = FuelTypeKind::Cave;
-                ground_lantern.light_radius = 6.0;
+                ground_lantern.accepts_fuel_tags = vec!["CAVE".to_owned()];
+                ground_lantern.light_radius = 5.0;
                 ground_lantern.primary_action = Some("PICKUP".to_owned());
                 ground_lantern.primary_kind = PrimaryActionKind::Pickup;
                 ground_lantern.secondary_action = Some("TURNOFF".to_owned());
-                self.auth_entities.push(AuthEntity {
-                    snap: ground_lantern,
-                    hp: None,
-                    fuel_pct: Some(0.5),
-                    is_mob: false,
-                    light_emitter: Some(LightEmitter {
-                        guid: Guid(200),
-                        enabled: true,
-                        pos: Vec3::new(-1.0, 0.0, 0.0),
-                        radius: 1.4,
-                        intensity: 0.65,
-                        falloff: 0.7,
-                        colour: [1.0, 0.9, 0.75],
-                        disable_on_scene_removal: true,
-                    }),
-                    pickup_item: Some({
-                        let mut l = mk_inv_slot(Guid(200), InvSlotKind::Main, "lantern");
-                        l.is_equippable = true;
-                        l.equip_slot = EquipSlotKind::Hands;
-                        l.accepts_fuel_type = FuelTypeKind::Cave;
-                        l.pct = 0.5;
-                        refresh_inv_actions(&mut l, 3);
-                        l
-                    }),
+                let mut gl_ae = AuthEntity::new(ground_lantern);
+                gl_ae.fuel_pct = Some(0.5);
+                gl_ae.light_emitter = Some(LightEmitter {
+                    guid: Guid(200),
+                    enabled: true,
+                    pos: Vec3::new(-1.0, 0.0, 0.0),
+                    radius: 1.4,
+                    intensity: 0.65,
+                    falloff: 0.7,
+                    colour: [1.0, 0.9, 0.75],
+                    disable_on_scene_removal: true,
                 });
+                gl_ae.pickup_item = Some({
+                    let mut l = mk_inv_slot(Guid(200), InvSlotKind::Main, "lantern");
+                    l.is_equippable = true;
+                    l.equip_slot = EquipSlotKind::Hands;
+                    l.light_radius = 5.0;
+                    l.accepts_fuel_type = FuelTypeKind::Cave;
+                    l.accepts_fuel_tags = vec!["CAVE".to_owned()];
+                    l.pct = 0.5;
+                    refresh_inv_actions(&mut l, 3);
+                    l
+                });
+                self.auth_entities.push(gl_ae);
 
                 let mut minotaur = mk_entity_snap(Guid(100), "minotaur", mob_x, mob_z, 1.75);
                 minotaur.is_hostile = true;
@@ -702,14 +873,15 @@ impl WorkerEnv {
                 minotaur.is_epic = true;
                 minotaur.primary_action = Some("ATTACK".to_owned());
                 minotaur.primary_kind = PrimaryActionKind::Attack;
-                self.auth_entities.push(AuthEntity {
-                    snap: minotaur,
-                    hp: Some(10_000.0),
-                    fuel_pct: None,
-                    is_mob: true,
-                    light_emitter: None,
-                    pickup_item: None,
-                });
+                let mut ag_ae = AuthEntity::new(minotaur);
+                ag_ae.hp = Some(10_000.0);
+                ag_ae.is_mob = true;
+                ag_ae.move_speed = 4.2;
+                ag_ae.aggro_range = 14.0;
+                ag_ae.attack_dmg = 100.0;
+                ag_ae.attack_range = 3.5;
+                ag_ae.attack_period_ticks = 60;
+                self.auth_entities.push(ag_ae);
             }
         }
 
@@ -727,11 +899,12 @@ impl WorkerEnv {
         let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
         for slot in self.auth_inv.iter().take(3).flatten() {
             if slot.light_active && slot.light_radius > 0.0 && slot.pct > 0.0 {
+                let emitter_radius = if slot.light_radius >= 4.0 { 1.4 } else { 1.0 };
                 self.lights.upsert_emitter(LightEmitter {
                     guid: slot.guid,
                     enabled: true,
                     pos: ppos,
-                    radius: 1.4,
+                    radius: emitter_radius,
                     intensity: 0.65,
                     falloff: 0.7,
                     colour: [1.0, 0.9, 0.75],
@@ -741,17 +914,51 @@ impl WorkerEnv {
         }
         for ae in &self.auth_entities {
             if let Some(mut em) = ae.light_emitter {
-                em.pos = Vec3::new(ae.snap.x, 0.0, ae.snap.z);
-                self.lights.upsert_emitter(em);
+                if em.enabled {
+                    em.pos = Vec3::new(ae.snap.x, 0.0, ae.snap.z);
+                    self.lights.upsert_emitter(em);
+                }
             }
         }
+    }
+
+    /// Unified ingredient + output-slot planner shared by `can_build` mask AND `MakeRecipeFromMenu` (`F-021`).
+    fn can_craft_recipe(&self, recipe_name: &str) -> bool {
+        let Some(reqs) = recipe_ingredients(recipe_name) else {
+            return false;
+        };
+        let mut will_free_main_slot = false;
+        for &(pref, needed) in reqs {
+            let mut total = 0u32;
+            let mut rem = needed;
+            for (idx, opt) in self.auth_inv.iter().enumerate() {
+                if let Some(slot) = opt.as_ref() {
+                    if slot.prefab == pref {
+                        total = total.saturating_add(slot.count);
+                        if rem > 0 {
+                            let take = slot.count.min(rem);
+                            rem -= take;
+                            if take == slot.count && idx >= 3 {
+                                will_free_main_slot = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if total < needed {
+                return false;
+            }
+        }
+        self.find_free_main_slot().is_some()
+            || self.find_free_overflow_slot().is_some()
+            || will_free_main_slot
     }
 
     fn recompute_slot_counts_and_recipes(&mut self) {
         let free_main = self.auth_inv[3..18].iter().filter(|s| s.is_none()).count() as u8;
         let has_ov = self.auth_inv[2]
             .as_ref()
-            .is_some_and(|b| b.prefab == "backpack" || b.prefab == "krampus_sack");
+            .is_some_and(|b| is_backpack_prefab(&b.prefab));
         let free_ov = if has_ov {
             self.auth_inv[18..32].iter().filter(|s| s.is_none()).count() as u8
         } else {
@@ -767,51 +974,265 @@ impl WorkerEnv {
             .flatten()
             .any(|s| s.has_nightvision && s.pct > 0.0);
 
-        let mut twigs_cnt = 0u32;
-        let mut grass_cnt = 0u32;
-        for slot in self.auth_inv.iter().flatten() {
-            if slot.prefab == "twigs" {
-                twigs_cnt = twigs_cnt.saturating_add(slot.count);
-            } else if slot.prefab == "cutgrass" {
-                grass_cnt = grass_cnt.saturating_add(slot.count);
-            }
-        }
-        for rec in &mut self.auth_recipes {
-            if rec.name == "torch" {
-                rec.can_build = twigs_cnt >= 2 && grass_cnt >= 2;
-            }
+        let buildable: Vec<bool> = self
+            .auth_recipes
+            .iter()
+            .map(|rec| self.can_craft_recipe(&rec.name))
+            .collect();
+        for (rec, ok) in self.auth_recipes.iter_mut().zip(buildable) {
+            rec.can_build = ok;
         }
     }
 
-    /// Derives a fresh strict zero-cheat client projection from authoritative state (`F-006`/`F-007`/`F-008`).
+    /// Applies armor-mitigated damage to Wilson, degrading equipped head/body armor (`F-009`).
+    fn apply_damage_to_player(&mut self, raw_dmg: f32, reward: &mut f32) {
+        if !self.auth_player.alive || raw_dmg <= 0.0 {
+            return;
+        }
+        let mut remaining = raw_dmg;
+        // DST applies equipped armor absorption multiplicatively across head/body slots.
+        for slot_idx in [1usize, 2usize] {
+            if let Some(armor) = self.auth_inv[slot_idx].as_mut() {
+                if armor.armor_absorb > 0.0 && armor.pct > 0.0 {
+                    let absorb = armor.armor_absorb.clamp(0.0, 0.99);
+                    let absorbed = remaining * absorb;
+                    remaining -= absorbed;
+                    armor.pct = (armor.pct - (absorbed / 450.0)).max(0.0);
+                    if armor.pct <= 0.0 {
+                        self.auth_inv[slot_idx] = None;
+                    }
+                }
+            }
+        }
+        self.auth_player.hp = (self.auth_player.hp - remaining).max(0.0);
+        *reward -= remaining * 0.01;
+        if self.auth_player.hp <= 0.0 {
+            self.auth_player.hp = 0.0;
+            self.auth_player.alive = false;
+            self.player_vel = Vec3::ZERO;
+            self.auth_player.moving = false;
+            *reward -= 5.0;
+        }
+    }
+
+    /// Advances 1 authoritative 30 Hz tick of enemy AI/combat, hunger, fuel drain, and darkness (`F-009`).
+    fn advance_combat_and_survival_tick(&mut self, reward: &mut f32) {
+        if !self.auth_player.alive {
+            return;
+        }
+
+        // 1. Hunger & starvation.
+        self.auth_player.hunger =
+            (self.auth_player.hunger - WILSON_HUNGER_DRAIN_PER_SEC * TICK_DT_F32).max(0.0);
+        if self.auth_player.hunger <= 0.0 {
+            let starve_dmg = STARVATION_HP_DRAIN_PER_SEC * TICK_DT_F32;
+            self.auth_player.hp = (self.auth_player.hp - starve_dmg).max(0.0);
+            if self.auth_player.hp <= 0.0 {
+                self.auth_player.alive = false;
+                self.player_vel = Vec3::ZERO;
+                self.auth_player.moving = false;
+                *reward -= 5.0;
+                return;
+            }
+        }
+
+        // 2. Fuel drain on active equipped lights/nightvision and lit ground emitters.
+        for slot in self.auth_inv.iter_mut().take(3).flatten() {
+            if (slot.light_active && slot.light_radius > 0.0) || slot.has_nightvision {
+                slot.pct = (slot.pct - 0.002 * TICK_DT_F32).max(0.0);
+                if slot.pct <= 0.0 {
+                    slot.light_active = false;
+                }
+            }
+        }
+        for ae in &mut self.auth_entities {
+            if let Some(fp) = ae.fuel_pct.as_mut() {
+                if ae.light_emitter.as_ref().is_some_and(|e| e.enabled) {
+                    *fp = (*fp - 0.0015 * TICK_DT_F32).max(0.0);
+                    if *fp <= 0.0 {
+                        if let Some(em) = ae.light_emitter.as_mut() {
+                            em.enabled = false;
+                        }
+                        ae.snap.light_radius = 0.0;
+                    }
+                }
+            }
+        }
+
+        // 3. Darkness & Charlie strike (`100` HP damage every `120` continuous pitch-dark ticks).
+        self.rebuild_lights();
+        let has_nv = self
+            .auth_inv
+            .iter()
+            .take(3)
+            .flatten()
+            .any(|s| s.has_nightvision && s.pct > 0.0);
+        let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
+        let in_light = self.lights.get_light_at_point(ppos) > NATIVE_V1_LIGHT_CUTOFF;
+        if in_light || has_nv {
+            self.darkness_ticks = 0;
+        } else {
+            self.darkness_ticks = self.darkness_ticks.saturating_add(1);
+            if self.darkness_ticks >= CHARLIE_DARK_STRIKE_TICKS {
+                self.darkness_ticks = 0;
+                self.auth_player.sanity = (self.auth_player.sanity - 20.0).max(0.0);
+                self.apply_damage_to_player(100.0, reward);
+                if !self.auth_player.alive {
+                    return;
+                }
+            }
+        }
+
+        // 4. Mob AI: proximity aggro, pursuit, telegraphed attack windup, and cooldown attacks!
+        let mut pending_damage = 0.0f32;
+        for ae in &mut self.auth_entities {
+            if !ae.is_mob || ae.hp.unwrap_or(0.0) <= 0.0 {
+                continue;
+            }
+            ae.attack_cd_ticks = ae.attack_cd_ticks.saturating_sub(1);
+            let dx = ppos.x - ae.snap.x;
+            let dz = ppos.z - ae.snap.z;
+            let dist = dx.hypot(dz);
+
+            if !ae.snap.is_aggroed && dist <= ae.aggro_range {
+                ae.snap.is_aggroed = true;
+            } else if ae.snap.is_aggroed && dist > 26.0 {
+                ae.snap.is_aggroed = false;
+                ae.attack_telegraph_ticks = 0;
+            }
+
+            if ae.attack_telegraph_ticks > 0 {
+                ae.attack_telegraph_ticks -= 1;
+                ae.snap.moving = false;
+                ae.snap.vx = 0.0;
+                ae.snap.vz = 0.0;
+                ae.snap.attacking = true;
+                ae.snap.anim = "atk".to_owned();
+                ae.snap.anim_hash = klei_hash("atk");
+                ae.snap.anim_frame = 6 - ae.attack_telegraph_ticks;
+                if ae.attack_telegraph_ticks == 0 {
+                    ae.snap.attacking = false;
+                    ae.snap.anim = "idle_loop".to_owned();
+                    ae.snap.anim_hash = klei_hash("idle_loop");
+                    ae.attack_cd_ticks = ae.attack_period_ticks;
+                    if dist <= ae.attack_range + 0.75 {
+                        pending_damage += ae.attack_dmg;
+                    }
+                }
+                continue;
+            }
+
+            if ae.snap.is_aggroed {
+                if dist > 1e-4 {
+                    ae.snap.rot_deg = (-dz).atan2(dx).to_degrees();
+                }
+                if dist <= ae.attack_range && ae.attack_cd_ticks == 0 {
+                    ae.attack_telegraph_ticks = 6; // 0.2s visible attack telegraph
+                    ae.snap.attacking = true;
+                    ae.snap.moving = false;
+                    ae.snap.vx = 0.0;
+                    ae.snap.vz = 0.0;
+                    ae.snap.anim = "atk".to_owned();
+                    ae.snap.anim_hash = klei_hash("atk");
+                    ae.snap.anim_frame = 0;
+                } else if dist > ae.attack_range * 0.85 {
+                    let inv_d = 1.0 / dist.max(1e-4);
+                    let vx = dx * inv_d * ae.move_speed;
+                    let vz = dz * inv_d * ae.move_speed;
+                    let nx = ae.snap.x + vx * TICK_DT_F32;
+                    let nz = ae.snap.z + vz * TICK_DT_F32;
+                    if self.map.is_passable_at_point(nx, 0.0, nz, false) {
+                        ae.snap.x = nx;
+                        ae.snap.z = nz;
+                        ae.snap.vx = vx;
+                        ae.snap.vz = vz;
+                        ae.snap.moving = true;
+                        ae.snap.anim = "run_loop".to_owned();
+                        ae.snap.anim_hash = klei_hash("run_loop");
+                    } else {
+                        ae.snap.vx = 0.0;
+                        ae.snap.vz = 0.0;
+                        ae.snap.moving = false;
+                    }
+                } else {
+                    ae.snap.vx = 0.0;
+                    ae.snap.vz = 0.0;
+                    ae.snap.moving = false;
+                    ae.snap.anim = "idle_loop".to_owned();
+                    ae.snap.anim_hash = klei_hash("idle_loop");
+                }
+            } else {
+                ae.snap.vx = 0.0;
+                ae.snap.vz = 0.0;
+                ae.snap.moving = false;
+                ae.snap.attacking = false;
+                ae.snap.anim = "idle_loop".to_owned();
+                ae.snap.anim_hash = klei_hash("idle_loop");
+            }
+        }
+        if pending_damage > 0.0 {
+            self.apply_damage_to_player(pending_damage, reward);
+        }
+    }
+
+    /// Derives a fresh strict zero-cheat client projection from authoritative state (`F-004`–`F-008`, `F-018`, `F-023`, `F-024`).
     fn project_live_view(&mut self) -> ZeroCheatView {
         self.rebuild_lights();
         self.recompute_slot_counts_and_recipes();
 
         let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
         let has_nv = self.auth_player.has_nightvision;
+        let dark_vision = has_nv || self.auth_player.is_ghost;
         self.explorer
             .reveal_area(&self.map, ppos, PLAYER_REVEAL_RADIUS);
 
         self.auth_player.on_web = self.creep.on_creep(&self.map, ppos.x, ppos.z);
         self.auth_player.on_road = self.roads.is_on_road(&self.map, ppos.x, ppos.z);
         self.auth_player.light_val = self.lights.get_light_at_point(ppos);
-        self.auth_player.in_light = self.auth_player.light_val > 0.05;
-        if self.auth_player.in_light || has_nv {
-            self.darkness_ticks = 0;
-        } else {
-            self.darkness_ticks = self.darkness_ticks.saturating_add(1);
-        }
+        self.auth_player.in_light = self.auth_player.light_val > NATIVE_V1_LIGHT_CUTOFF;
         self.auth_player.darkness_ticks = self.darkness_ticks;
-        self.auth_player.vis_radius = if has_nv {
+        self.auth_player.vis_radius = if dark_vision {
             20.0
         } else if self.auth_player.in_light {
             (self.auth_player.light_val.clamp(0.0, 2.0) * 10.0).max(4.0)
         } else {
-            2.0
+            0.0
         };
 
-        // Filter authoritative entities by range + darkness/nightvision, then sort by 2-tier priority!
+        // Quantize projected player vitals matching Build 768999 `player_classified.lua` (`F-005`).
+        let mut proj_player = self.auth_player.clone();
+        proj_player.hp = if proj_player.alive {
+            quantize_ushort_vital(proj_player.hp)
+        } else {
+            0.0
+        };
+        proj_player.hp_max = quantize_ushort_vital(proj_player.hp_max).max(1.0);
+        proj_player.hunger = quantize_ushort_vital(proj_player.hunger);
+        proj_player.hunger_max = quantize_ushort_vital(proj_player.hunger_max).max(1.0);
+        proj_player.sanity = quantize_ushort_vital(proj_player.sanity);
+        proj_player.sanity_max = quantize_ushort_vital(proj_player.sanity_max).max(1.0);
+
+        // Quantize projected inventory condition fractions matching `inventoryitem_classified.lua` (`F-005`).
+        let proj_inv: Vec<Option<ClientInvSlot>> = self
+            .auth_inv
+            .iter()
+            .map(|opt| {
+                opt.as_ref().map(|slot| {
+                    let mut s = slot.clone();
+                    s.pct = if s.is_edible && !s.is_equippable && s.accepts_fuel_tags.is_empty() {
+                        quantize_perish(s.pct)
+                    } else {
+                        quantize_percentused(s.pct)
+                    };
+                    s
+                })
+            })
+            .collect();
+
+        let equipped_tool_mask = proj_inv[0].as_ref().map(|w| w.tool_mask).unwrap_or(0);
+
+        // Filter authoritative entities by locked `34.0u` XZ range + darkness/nightvision (`F-004`, `F-024`),
+        // then sort by engine-native 2-tier priority BEFORE truncating to 32 slots!
         let max_range_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE);
         let mut visible: Vec<(u8, f64, u32, ClientEntitySnap)> = Vec::new();
         let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
@@ -824,21 +1245,28 @@ impl WorkerEnv {
             if dist > max_range_f64 {
                 continue;
             }
-            if !ZeroCheatView::can_see_point_with_nv(&self.lights, ppos, epos, has_nv) {
+            if !ZeroCheatView::can_see_point_with_nv(&self.lights, ppos, epos, dark_vision) {
                 continue;
             }
             if ae.snap.is_obstacle {
+                // Locked `F-023` parity: `max(phys_radius, 0.5)` matching `sim_bridge.rs` & Spec §3.3.
                 local_obstacles.push(LocalObstacle {
                     x: ae.snap.x,
                     z: ae.snap.z,
-                    radius: ae.snap.phys_radius + 0.5,
+                    radius: ae.snap.phys_radius.max(0.5),
                 });
             }
             if ae.snap.is_hazard_or_web && ae.snap.effect_radius > 0.0 {
                 hazard_circles.push((ae.snap.x, ae.snap.z, ae.snap.effect_radius));
             }
-            let tier = ZeroCheatView::entity_priority_tier(&ae.snap);
-            visible.push((tier, dist, ae.snap.guid.0, ae.snap.clone()));
+            let mut snap = ae.snap.clone();
+            // Gate workable `CHOP`/`MINE` primary action on equipped compatible tool (`F-010`).
+            if ae.required_tool_bit != 0 && (equipped_tool_mask & ae.required_tool_bit) == 0 {
+                snap.primary_action = None;
+                snap.primary_kind = PrimaryActionKind::None;
+            }
+            let tier = ZeroCheatView::entity_priority_tier(&snap);
+            visible.push((tier, dist, snap.guid.0, snap));
         }
         visible.sort_by(|a, b| {
             a.0.cmp(&b.0)
@@ -849,7 +1277,7 @@ impl WorkerEnv {
         let entities: Vec<ClientEntitySnap> = visible.into_iter().map(|(_, _, _, e)| e).collect();
 
         let clr8 = ZeroCheatView::compute_clr8(&self.map, ppos.x, ppos.z, &local_obstacles);
-        let light8 = ZeroCheatView::compute_light8(&self.lights, ppos.x, ppos.z, has_nv);
+        let light8 = ZeroCheatView::compute_light8(&self.lights, ppos.x, ppos.z, dark_vision);
         let web8 = ZeroCheatView::compute_web8(
             &self.map,
             &self.creep,
@@ -872,74 +1300,78 @@ impl WorkerEnv {
         };
 
         let mut masks = NativeActionMasks::default();
-        if !self.auth_player.alive {
-            masks.move_mask = [0u8; NATIVE_V1_MOVE_ACTIONS];
-            masks.move_mask[0] = 1;
-        } else {
-            for (j, ent) in entities.iter().enumerate() {
-                if ent.primary_action.is_some() {
-                    masks.world_primary_mask[j] = 1;
-                }
-                if ent.secondary_action.is_some() && ent.secondary_action != ent.primary_action {
-                    masks.world_secondary_mask[j] = 1;
-                }
+        for (j, ent) in entities.iter().enumerate() {
+            if ent.primary_action.is_some() {
+                masks.world_primary_mask[j] = 1;
             }
-            for (i, opt_slot) in self.auth_inv.iter().enumerate() {
-                let Some(slot) = opt_slot.as_ref() else {
-                    continue;
-                };
-                if let Some(ref eq_act) = slot.equip_action {
+            if ent.secondary_action.is_some() && ent.secondary_action != ent.primary_action {
+                masks.world_secondary_mask[j] = 1;
+            }
+        }
+        for (i, opt_slot) in proj_inv.iter().enumerate() {
+            let Some(slot) = opt_slot.as_ref() else {
+                continue;
+            };
+            if let Some(ref eq_act) = slot.equip_action {
+                if !(i < 3 && slot.prevent_unequipping) {
                     masks.inv_equip_mask[i] = 1;
                     masks.inv_equip_actions[i] = Some(eq_act.clone());
                 }
-                if let Some(ref use_act) = slot.use_action {
-                    masks.inv_use_mask[i] = 1;
-                    masks.inv_use_actions[i] = Some(use_act.clone());
-                }
+            }
+            if let Some(ref use_act) = slot.use_action {
+                masks.inv_use_mask[i] = 1;
+                masks.inv_use_actions[i] = Some(use_act.clone());
+            }
+            if !slot.cannot_drop && !(i < 3 && slot.prevent_unequipping) {
                 masks.inv_drop_mask[i] = 1;
-                if slot.fuel_type != FuelTypeKind::None {
-                    for (dst_idx, dst_opt) in self.auth_inv.iter().enumerate() {
-                        if i == dst_idx {
-                            continue;
-                        }
-                        if let Some(dst) = dst_opt.as_ref() {
-                            if dst.accepts_fuel_type == slot.fuel_type && dst.pct < 0.999 {
+            }
+            if slot.fuel_tag.is_some() {
+                for (dst_idx, dst_opt) in proj_inv.iter().enumerate() {
+                    if i == dst_idx {
+                        continue;
+                    }
+                    if let Some(dst) = dst_opt.as_ref() {
+                        if dst.pct < 1.0 {
+                            if let Some(fuel_act) = slot.fuel_action_for_tags(&dst.accepts_fuel_tags)
+                            {
                                 masks.inv_apply_inv_mask[i * NATIVE_V1_MAX_INV_SLOTS + dst_idx] = 1;
                                 masks
                                     .inv_apply_inv_actions
-                                    .insert((i as u8, dst_idx as u8), "ADDFUEL".to_owned());
+                                    .insert((i as u8, dst_idx as u8), fuel_act.to_owned());
                             }
                         }
                     }
-                    // Ground `ADDFUEL` gated strictly on replicated `<FUELTYPE>_fueled` tag (NO hidden ground `fuel_pct`!).
-                    for (ent_idx, ent) in entities.iter().enumerate() {
-                        if ent.accepts_fuel_type == slot.fuel_type {
-                            masks.inv_apply_world_mask[i * NATIVE_V1_MAX_ENT_SLOTS + ent_idx] = 1;
-                            masks
-                                .inv_apply_world_actions
-                                .insert((i as u8, ent_idx as u8), "ADDFUEL".to_owned());
-                        }
+                }
+                // Ground `ADDFUEL` gated strictly on exact replicated `<FUELTYPE>_fueled` tags
+                // (ZERO hidden ground `fuel_pct` leak, `F-018`).
+                for (ent_idx, ent) in entities.iter().enumerate() {
+                    if let Some(fuel_act) = slot.fuel_action_for_tags(&ent.accepts_fuel_tags) {
+                        masks.inv_apply_world_mask[i * NATIVE_V1_MAX_ENT_SLOTS + ent_idx] = 1;
+                        masks
+                            .inv_apply_world_actions
+                            .insert((i as u8, ent_idx as u8), fuel_act.to_owned());
                     }
                 }
             }
-            for (r, rec) in self
-                .auth_recipes
-                .iter()
-                .take(NATIVE_V1_MAX_REC_SLOTS)
-                .enumerate()
-            {
-                if rec.can_build {
-                    masks.craft_mask[r] = 1;
-                }
+        }
+        for (r, rec) in self
+            .auth_recipes
+            .iter()
+            .take(NATIVE_V1_MAX_REC_SLOTS)
+            .enumerate()
+        {
+            if rec.can_build {
+                masks.craft_mask[r] = 1;
             }
         }
+        masks.apply_player_state_gates(&proj_player);
         masks.recompute_verb_mask();
 
         ZeroCheatView {
             tick: self.tick,
-            player: self.auth_player.clone(),
+            player: proj_player,
             env,
-            inv: self.auth_inv.clone(),
+            inv: proj_inv,
             entities,
             recipes: self.auth_recipes.clone(),
             masks,
@@ -951,6 +1383,22 @@ impl WorkerEnv {
 
     fn find_free_main_slot(&self) -> Option<usize> {
         (3..18).find(|&i| self.auth_inv[i].is_none())
+    }
+
+    fn find_free_overflow_slot(&self) -> Option<usize> {
+        let has_ov = self.auth_inv[2]
+            .as_ref()
+            .is_some_and(|b| is_backpack_prefab(&b.prefab));
+        if has_ov {
+            (18..32).find(|&i| self.auth_inv[i].is_none())
+        } else {
+            None
+        }
+    }
+
+    fn find_free_storage_slot(&self) -> Option<usize> {
+        self.find_free_main_slot()
+            .or_else(|| self.find_free_overflow_slot())
     }
 
     fn find_inv_slot_by_guid(&self, guid: Guid) -> Option<usize> {
@@ -969,7 +1417,15 @@ impl WorkerEnv {
         }
     }
 
+    fn stop_direct_walking(&mut self) {
+        self.player_vel = Vec3::ZERO;
+        self.auth_player.moving = false;
+    }
+
     fn apply_rpc(&mut self, rpc: ClientRpc, reward: &mut f32) {
+        if !self.auth_player.alive {
+            return;
+        }
         match rpc {
             ClientRpc::DirectWalking { dx, dz } => {
                 let spd = if self.auth_player.on_web {
@@ -982,18 +1438,20 @@ impl WorkerEnv {
                 self.player_vel = Vec3::new(dx * spd, 0.0, dz * spd);
                 self.auth_player.moving = true;
                 if dx != 0.0 || dz != 0.0 {
-                    self.auth_player.rot_deg = dz.atan2(dx).to_degrees();
+                    // Exact native DST yaw convention (`simulation.rs:527`: `atan2(-dz, dx)`, `F-022`).
+                    self.auth_player.rot_deg = (-dz).atan2(dx).to_degrees();
                 }
             }
             ClientRpc::StopWalking => {
-                self.player_vel = Vec3::ZERO;
-                self.auth_player.moving = false;
+                self.stop_direct_walking();
             }
             ClientRpc::LeftClick {
                 action,
                 target: Some(tgt),
                 ..
             } => {
+                // Buffered world action stops any active direct walking (`F-012`).
+                self.stop_direct_walking();
                 if action == "ATTACK" {
                     let weapon_dmg = self.auth_inv[0]
                         .as_ref()
@@ -1007,12 +1465,18 @@ impl WorkerEnv {
                         let d = (ae.snap.x - self.auth_player.x)
                             .hypot(ae.snap.z - self.auth_player.z);
                         if d <= 2.5 + ae.snap.phys_radius {
+                            ae.snap.is_aggroed = true;
                             let new_hp = (ae.hp.unwrap() - weapon_dmg).max(0.0);
                             ae.hp = Some(new_hp);
                             *reward += weapon_dmg * 0.01;
                             if new_hp <= 0.0 {
                                 ae.snap.is_dead_or_corpse = true;
                                 ae.snap.is_aggroed = false;
+                                ae.snap.attacking = false;
+                                ae.snap.moving = false;
+                                ae.snap.vx = 0.0;
+                                ae.snap.vz = 0.0;
+                                ae.attack_telegraph_ticks = 0;
                                 ae.snap.primary_action = None;
                                 ae.snap.primary_kind = PrimaryActionKind::None;
                                 *reward += 5.0;
@@ -1028,25 +1492,111 @@ impl WorkerEnv {
                         let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
                             .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                         if d <= 3.5 {
-                            if let Some(free_idx) = self.find_free_main_slot() {
+                            if let Some(free_idx) = self.find_free_storage_slot() {
                                 let removed = self.auth_entities.remove(pos);
                                 if let Some(mut item) = removed.pickup_item {
                                     if let Some(fp) = removed.fuel_pct {
                                         item.pct = fp;
                                     }
+                                    if item.light_radius <= 0.0 {
+                                        item.light_radius = default_item_light_radius(&item.prefab);
+                                    }
+                                    item.light_active = false;
                                     refresh_inv_actions(&mut item, free_idx);
                                     self.auth_inv[free_idx] = Some(item);
-                                    *reward += 0.1;
+                                    // `F-010`: re-picking player-dropped items grants 0.0 reward!
+                                    if !removed.player_dropped {
+                                        *reward += 0.1;
+                                    }
                                 }
                             }
                         }
                     }
-                } else if action == "CHOP" || action == "PICK" || action == "MINE" {
-                    if let Some(ae) = self.auth_entities.iter().find(|e| e.snap.guid == tgt) {
-                        let d = (ae.snap.x - self.auth_player.x)
-                            .hypot(ae.snap.z - self.auth_player.z);
+                } else if action == "CHOP" || action == "MINE" {
+                    let tool_mask = self.auth_inv[0].as_ref().map(|w| w.tool_mask).unwrap_or(0);
+                    let required_bit = if action == "CHOP" { 0x01 } else { 0x02 };
+                    if (tool_mask & required_bit) != 0 {
+                        if let Some(pos) = self.auth_entities.iter().position(|e| {
+                            e.snap.guid == tgt
+                                && e.work_left > 0
+                                && (e.required_tool_bit & required_bit) != 0
+                        }) {
+                            let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
+                                .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
+                            if d <= 3.5 {
+                                self.auth_entities[pos].work_left -= 1;
+                                if self.auth_entities[pos].work_left == 0 {
+                                    let done_node = self.auth_entities.remove(pos);
+                                    if let Some(yield_pref) = done_node.harvest_yield {
+                                        let drop_guid = self.alloc_guid();
+                                        let mut item =
+                                            mk_harvest_item(drop_guid, InvSlotKind::Main, yield_pref);
+                                        refresh_inv_actions(&mut item, 3);
+                                        let mut drop_snap = mk_entity_snap(
+                                            drop_guid,
+                                            yield_pref,
+                                            done_node.snap.x,
+                                            done_node.snap.z,
+                                            0.25,
+                                        );
+                                        drop_snap.is_inventoryitem = true;
+                                        drop_snap.primary_action = Some("PICKUP".to_owned());
+                                        drop_snap.primary_kind = PrimaryActionKind::Pickup;
+                                        let mut drop_ae = AuthEntity::new(drop_snap);
+                                        drop_ae.pickup_item = Some(item);
+                                        self.auth_entities.push(drop_ae);
+                                    }
+                                    *reward += 0.2;
+                                }
+                            }
+                        }
+                    }
+                } else if action == "PICK" {
+                    if let Some(pos) = self
+                        .auth_entities
+                        .iter()
+                        .position(|e| e.snap.guid == tgt && e.snap.is_pickable)
+                    {
+                        let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
+                            .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                         if d <= 3.5 {
-                            *reward += 0.05;
+                            self.auth_entities[pos].snap.is_pickable = false;
+                            self.auth_entities[pos].snap.primary_action = None;
+                            self.auth_entities[pos].snap.primary_kind = PrimaryActionKind::None;
+                            if let Some(em) = self.auth_entities[pos].light_emitter.as_mut() {
+                                em.enabled = false;
+                            }
+                            self.auth_entities[pos].snap.light_radius = 0.0;
+                            if let Some(yield_pref) = self.auth_entities[pos].harvest_yield {
+                                let g = self.alloc_guid();
+                                if let Some(free) = self.find_free_storage_slot() {
+                                    let mut item = mk_harvest_item(
+                                        g,
+                                        inv_slot_kind_for_index(free),
+                                        yield_pref,
+                                    );
+                                    refresh_inv_actions(&mut item, free);
+                                    self.auth_inv[free] = Some(item);
+                                } else {
+                                    let mut item = mk_harvest_item(g, InvSlotKind::Main, yield_pref);
+                                    refresh_inv_actions(&mut item, 3);
+                                    let mut drop_snap = mk_entity_snap(
+                                        g,
+                                        yield_pref,
+                                        self.auth_player.x,
+                                        self.auth_player.z,
+                                        0.25,
+                                    );
+                                    drop_snap.is_inventoryitem = true;
+                                    drop_snap.primary_action = Some("PICKUP".to_owned());
+                                    drop_snap.primary_kind = PrimaryActionKind::Pickup;
+                                    let mut drop_ae = AuthEntity::new(drop_snap);
+                                    drop_ae.player_dropped = true;
+                                    drop_ae.pickup_item = Some(item);
+                                    self.auth_entities.push(drop_ae);
+                                }
+                            }
+                            *reward += 0.15;
                         }
                     }
                 }
@@ -1056,6 +1606,8 @@ impl WorkerEnv {
                 target: Some(tgt),
                 ..
             } => {
+                // Buffered world secondary action stops any active direct walking (`F-012`).
+                self.stop_direct_walking();
                 if action == "TURNOFF" {
                     if let Some(ae) = self.auth_entities.iter_mut().find(|e| e.snap.guid == tgt) {
                         if let Some(em) = ae.light_emitter.as_mut() {
@@ -1066,15 +1618,22 @@ impl WorkerEnv {
                     }
                 } else if action == "TURNON" {
                     if let Some(ae) = self.auth_entities.iter_mut().find(|e| e.snap.guid == tgt) {
-                        if let Some(em) = ae.light_emitter.as_mut() {
-                            em.enabled = true;
+                        if ae.fuel_pct.unwrap_or(1.0) > 0.0 {
+                            if let Some(em) = ae.light_emitter.as_mut() {
+                                em.enabled = true;
+                            }
+                            ae.snap.light_radius = 5.0;
+                            ae.snap.secondary_action = Some("TURNOFF".to_owned());
                         }
-                        ae.snap.light_radius = 6.0;
-                        ae.snap.secondary_action = Some("TURNOFF".to_owned());
                     }
                 }
             }
             ClientRpc::UseItemFromInvTile { action, item_guid } => {
+                let is_instant = matches!(action.as_str(), "EQUIP" | "UNEQUIP");
+                if !is_instant {
+                    // Buffered `INV_USE` stops any active direct walking (`F-012`).
+                    self.stop_direct_walking();
+                }
                 let Some(idx) = self.find_inv_slot_by_guid(item_guid) else {
                     return;
                 };
@@ -1092,9 +1651,28 @@ impl WorkerEnv {
                         };
                         if let Some(dst) = target_idx {
                             if dst != idx {
+                                // Prevent swapping out a locked equipped item (`F-008`).
+                                if self.auth_inv[dst]
+                                    .as_ref()
+                                    .is_some_and(|cur| cur.prevent_unequipping)
+                                {
+                                    return;
+                                }
+                                // Stash currently worn backpack contents before swapping (`F-011`).
+                                if dst == 2 {
+                                    if let Some(old_bp_guid) = self.auth_inv[2]
+                                        .as_ref()
+                                        .filter(|b| is_backpack_prefab(&b.prefab))
+                                        .map(|b| b.guid)
+                                    {
+                                        self.stash_overflow(old_bp_guid);
+                                    }
+                                }
                                 self.auth_inv.swap(dst, idx);
                                 if let Some(s) = self.auth_inv[dst].as_mut() {
-                                    if s.prefab == "lantern" || s.prefab == "minerhat" {
+                                    // `F-013`: any light-emitting item (`lantern`, `minerhat`, `torch`)
+                                    // activates on equip when `pct > 0`!
+                                    if s.light_radius > 0.0 {
                                         s.light_active = s.pct > 0.0;
                                     }
                                     refresh_inv_actions(s, dst);
@@ -1103,13 +1681,34 @@ impl WorkerEnv {
                                     s.light_active = false;
                                     refresh_inv_actions(s, idx);
                                 }
+                                // Restore newly equipped backpack's saved overflow slots (`F-011`).
+                                if dst == 2 {
+                                    if let Some(new_bp_guid) = self.auth_inv[2]
+                                        .as_ref()
+                                        .filter(|b| is_backpack_prefab(&b.prefab))
+                                        .map(|b| b.guid)
+                                    {
+                                        self.restore_overflow(new_bp_guid);
+                                    }
+                                }
                             }
                         }
                     }
                     "UNEQUIP" => {
                         if idx < 3 {
+                            if self.auth_inv[idx]
+                                .as_ref()
+                                .is_some_and(|s| s.prevent_unequipping)
+                            {
+                                return;
+                            }
                             if let Some(free) = self.find_free_main_slot() {
                                 let mut item = self.auth_inv[idx].take().unwrap();
+                                // `F-011`: unequipping a backpack stashes its overflow slots so they
+                                // become immediately inaccessible until re-equipped!
+                                if idx == 2 && is_backpack_prefab(&item.prefab) {
+                                    self.stash_overflow(item.guid);
+                                }
                                 item.light_active = false;
                                 refresh_inv_actions(&mut item, free);
                                 self.auth_inv[free] = Some(item);
@@ -1118,8 +1717,8 @@ impl WorkerEnv {
                     }
                     "EAT" => {
                         if let Some(slot) = self.auth_inv[idx].as_ref() {
-                            self.auth_player.hp =
-                                (self.auth_player.hp + slot.eat_hp).clamp(0.0, self.auth_player.hp_max);
+                            self.auth_player.hp = (self.auth_player.hp + slot.eat_hp)
+                                .clamp(0.0, self.auth_player.hp_max);
                             self.auth_player.hunger = (self.auth_player.hunger + slot.eat_hunger)
                                 .clamp(0.0, self.auth_player.hunger_max);
                             self.auth_player.sanity = (self.auth_player.sanity + slot.eat_sanity)
@@ -1141,12 +1740,16 @@ impl WorkerEnv {
                 }
             }
             ClientRpc::DropItemFromInvTile { item_guid, single } => {
+                // `INV_DROP` is instant (`move_active = true`), preserving `player_vel`.
                 let Some(idx) = self.find_inv_slot_by_guid(item_guid) else {
                     return;
                 };
                 let Some(slot) = self.auth_inv[idx].clone() else {
                     return;
                 };
+                if slot.cannot_drop || (idx < 3 && slot.prevent_unequipping) {
+                    return;
+                }
                 let drop_one = single && slot.count > 1;
                 let dropped_guid = if drop_one {
                     self.alloc_guid()
@@ -1157,16 +1760,20 @@ impl WorkerEnv {
                     self.decrement_inv_slot(idx);
                 } else {
                     self.auth_inv[idx] = None;
-                    if idx == 2 && (slot.prefab == "backpack" || slot.prefab == "krampus_sack") {
-                        for ov in &mut self.auth_inv[18..32] {
-                            *ov = None;
-                        }
+                    // `F-011`: dropping an equipped backpack stashes (preserves!) its contents
+                    // under `slot.guid` instead of deleting them!
+                    if idx == 2 && is_backpack_prefab(&slot.prefab) {
+                        self.stash_overflow(slot.guid);
                     }
                 }
                 let mut dropped_item = slot.clone();
                 dropped_item.guid = dropped_guid;
                 dropped_item.count = if drop_one { 1 } else { slot.count };
                 dropped_item.light_active = false;
+                if dropped_item.light_radius <= 0.0 {
+                    dropped_item.light_radius = default_item_light_radius(&dropped_item.prefab);
+                }
+
                 let mut ent = mk_entity_snap(
                     dropped_guid,
                     &slot.prefab,
@@ -1176,12 +1783,13 @@ impl WorkerEnv {
                 );
                 ent.is_inventoryitem = true;
                 ent.accepts_fuel_type = slot.accepts_fuel_type;
+                ent.accepts_fuel_tags = slot.accepts_fuel_tags.clone();
                 ent.primary_action = Some("PICKUP".to_owned());
                 ent.primary_kind = PrimaryActionKind::Pickup;
-                // Note: In DST, dropping a torch extinguishes it (`DropItemFromInvTile`);
-                // a lit lantern continues shining on the ground!
+                // In DST, dropping a torch extinguishes it; a fueled lantern stays lit on ground!
                 let emitter = if slot.prefab == "lantern" && slot.pct > 0.0 {
-                    ent.light_radius = 6.0;
+                    ent.light_radius = 5.0;
+                    ent.secondary_action = Some("TURNOFF".to_owned());
                     Some(LightEmitter {
                         guid: dropped_guid,
                         enabled: true,
@@ -1195,53 +1803,59 @@ impl WorkerEnv {
                 } else {
                     None
                 };
-                self.auth_entities.push(AuthEntity {
-                    snap: ent,
-                    hp: None,
-                    fuel_pct: (slot.accepts_fuel_type != FuelTypeKind::None).then_some(slot.pct),
-                    is_mob: false,
-                    light_emitter: emitter,
-                    pickup_item: Some(dropped_item),
-                });
+                let mut drop_ae = AuthEntity::new(ent);
+                drop_ae.fuel_pct = (!slot.accepts_fuel_tags.is_empty()).then_some(slot.pct);
+                drop_ae.player_dropped = true; // `F-010`: no drop/pickup farming!
+                drop_ae.light_emitter = emitter;
+                drop_ae.pickup_item = Some(dropped_item);
+                self.auth_entities.push(drop_ae);
             }
             ClientRpc::ControllerUseItemOnItemFromInvTile {
                 action,
                 dst_guid,
                 src_guid,
-            } if action == "ADDFUEL" && dst_guid != src_guid => {
-                let Some(src_idx) = self.find_inv_slot_by_guid(src_guid) else {
-                    return;
-                };
-                let Some(dst_idx) = self.find_inv_slot_by_guid(dst_guid) else {
-                    return;
-                };
-                let compat = match (&self.auth_inv[src_idx], &self.auth_inv[dst_idx]) {
-                    (Some(s), Some(d)) => {
-                        s.fuel_type != FuelTypeKind::None && s.fuel_type == d.accepts_fuel_type
+            } => {
+                // Buffered inventory-on-inventory action stops any active direct walking (`F-012`).
+                self.stop_direct_walking();
+                if (action == "ADDFUEL" || action == "ADDWETFUEL") && dst_guid != src_guid {
+                    let Some(src_idx) = self.find_inv_slot_by_guid(src_guid) else {
+                        return;
+                    };
+                    let Some(dst_idx) = self.find_inv_slot_by_guid(dst_guid) else {
+                        return;
+                    };
+                    let compat = match (&self.auth_inv[src_idx], &self.auth_inv[dst_idx]) {
+                        (Some(s), Some(d)) => {
+                            s.fuel_action_for_tags(&d.accepts_fuel_tags) == Some(action.as_str())
+                        }
+                        _ => false,
+                    };
+                    if compat {
+                        if let Some(dst) = self.auth_inv[dst_idx].as_mut() {
+                            dst.pct = (dst.pct + 0.35).min(1.0);
+                            if dst_idx < 3 && dst.light_radius > 0.0 && dst.pct > 0.0 {
+                                dst.light_active = true;
+                            }
+                        }
+                        self.decrement_inv_slot(src_idx);
+                        *reward += 0.1;
                     }
-                    _ => false,
-                };
-                if compat {
-                    if let Some(dst) = self.auth_inv[dst_idx].as_mut() {
-                        dst.pct = (dst.pct + 0.35).min(1.0);
-                    }
-                    self.decrement_inv_slot(src_idx);
-                    *reward += 0.1;
                 }
             }
             ClientRpc::ControllerUseItemOnSceneFromInvTile {
                 action,
                 src_guid,
                 target_guid,
-            } if action == "ADDFUEL" => {
-                let Some(src_idx) = self.find_inv_slot_by_guid(src_guid) else {
-                    return;
-                };
-                let fuel_type = self.auth_inv[src_idx]
-                    .as_ref()
-                    .map(|s| s.fuel_type)
-                    .unwrap_or(FuelTypeKind::None);
-                if fuel_type != FuelTypeKind::None {
+            } => {
+                // Buffered inventory-on-world action stops any active direct walking (`F-012`).
+                self.stop_direct_walking();
+                if action == "ADDFUEL" || action == "ADDWETFUEL" {
+                    let Some(src_idx) = self.find_inv_slot_by_guid(src_guid) else {
+                        return;
+                    };
+                    let Some(src_clone) = self.auth_inv[src_idx].clone() else {
+                        return;
+                    };
                     if let Some(ae) = self
                         .auth_entities
                         .iter_mut()
@@ -1249,7 +1863,10 @@ impl WorkerEnv {
                     {
                         let d = (ae.snap.x - self.auth_player.x)
                             .hypot(ae.snap.z - self.auth_player.z);
-                        if d <= 4.0 && ae.snap.accepts_fuel_type == fuel_type {
+                        if d <= 4.0
+                            && src_clone.fuel_action_for_tags(&ae.snap.accepts_fuel_tags)
+                                == Some(action.as_str())
+                        {
                             if let Some(fp) = ae.fuel_pct.as_mut() {
                                 *fp = (*fp + 0.35).min(1.0);
                             }
@@ -1259,36 +1876,51 @@ impl WorkerEnv {
                     }
                 }
             }
-            ClientRpc::MakeRecipeFromMenu { recipe } if recipe == "torch" => {
-                let mut twigs_idx = None;
-                let mut grass_idx = None;
-                for (i, o) in self.auth_inv.iter().enumerate() {
-                    if let Some(s) = o.as_ref() {
-                        if s.prefab == "twigs" && s.count >= 2 && twigs_idx.is_none() {
-                            twigs_idx = Some(i);
-                        } else if s.prefab == "cutgrass" && s.count >= 2 && grass_idx.is_none() {
-                            grass_idx = Some(i);
+            ClientRpc::MakeRecipeFromMenu { recipe } => {
+                // Buffered `CRAFT` stops any active direct walking (`F-012`).
+                self.stop_direct_walking();
+                if !self.can_craft_recipe(&recipe) {
+                    return;
+                }
+                let Some(reqs) = recipe_ingredients(&recipe) else {
+                    return;
+                };
+                // `F-021`: atomically consume ingredients across multiple partial stacks!
+                for &(pref, needed) in reqs {
+                    let mut rem = needed;
+                    for slot_opt in &mut self.auth_inv {
+                        if rem == 0 {
+                            break;
+                        }
+                        if let Some(slot) = slot_opt.as_mut() {
+                            if slot.prefab == pref {
+                                let take = slot.count.min(rem);
+                                slot.count -= take;
+                                rem -= take;
+                                if slot.count == 0 {
+                                    *slot_opt = None;
+                                }
+                            }
                         }
                     }
                 }
-                if let (Some(ti), Some(gi)) = (twigs_idx, grass_idx) {
-                    self.decrement_inv_slot(ti);
-                    self.decrement_inv_slot(ti);
-                    self.decrement_inv_slot(gi);
-                    self.decrement_inv_slot(gi);
-                    if let Some(free) = self.find_free_main_slot() {
+                if recipe == "torch" {
+                    if let Some(free) = self.find_free_storage_slot() {
                         let mut torch =
                             mk_inv_slot(self.alloc_guid(), inv_slot_kind_for_index(free), "torch");
                         torch.is_equippable = true;
                         torch.equip_slot = EquipSlotKind::Hands;
-                        torch.light_radius = 4.0;
+                        torch.light_radius = default_item_light_radius("torch"); // 2.5u (`F-013`)
                         refresh_inv_actions(&mut torch, free);
                         self.auth_inv[free] = Some(torch);
                         *reward += 0.2;
                     }
                 }
             }
-            _ => {}
+            ClientRpc::LeftClick { target: None, .. }
+            | ClientRpc::RightClick { target: None, .. } => {
+                self.stop_direct_walking();
+            }
         }
     }
 
@@ -1307,17 +1939,24 @@ impl WorkerEnv {
             }
             self.due_buf = due_list;
 
-            let nx = self.auth_player.x + self.player_vel.x * TICK_DT_F32;
-            let nz = self.auth_player.z + self.player_vel.z * TICK_DT_F32;
-            if self.map.is_passable_at_point(nx, 0.0, nz, false) {
-                self.auth_player.x = nx;
-                self.auth_player.z = nz;
-                self.auth_player.vx = self.player_vel.x;
-                self.auth_player.vz = self.player_vel.z;
+            if self.auth_player.alive {
+                let nx = self.auth_player.x + self.player_vel.x * TICK_DT_F32;
+                let nz = self.auth_player.z + self.player_vel.z * TICK_DT_F32;
+                if self.map.is_passable_at_point(nx, 0.0, nz, false) {
+                    self.auth_player.x = nx;
+                    self.auth_player.z = nz;
+                    self.auth_player.vx = self.player_vel.x;
+                    self.auth_player.vz = self.player_vel.z;
+                } else {
+                    self.auth_player.vx = 0.0;
+                    self.auth_player.vz = 0.0;
+                }
             } else {
                 self.auth_player.vx = 0.0;
                 self.auth_player.vz = 0.0;
             }
+
+            self.advance_combat_and_survival_tick(&mut reward);
 
             self.tick += 1;
             let live_snap = self.project_live_view();
@@ -1329,15 +1968,19 @@ impl WorkerEnv {
             self.delivered_view = delayed.clone();
         }
 
-        let has_mobs = self.auth_entities.iter().any(|e| e.is_mob);
-        let all_mobs_dead = has_mobs
+        // `F-009`: Only combat scenarios terminate early when all encounter mobs die; survival
+        // scenarios continue until Wilson dies or `max_episode_steps` is reached!
+        let combat_victory = matches!(
+            self.scenario,
+            PoolScenario::SpiderCombat | PoolScenario::AncientGuardian
+        ) && self.auth_entities.iter().any(|e| e.is_mob)
             && self
                 .auth_entities
                 .iter()
                 .filter(|e| e.is_mob)
                 .all(|e| e.hp.unwrap_or(0.0) <= 0.0);
         let done =
-            all_mobs_dead || !self.auth_player.alive || self.step_count >= self.max_episode_steps;
+            combat_victory || !self.auth_player.alive || self.step_count >= self.max_episode_steps;
         if done {
             self.episode_seq = self.episode_seq.wrapping_add(1);
             let next_seed = self
@@ -1495,6 +2138,10 @@ impl SimPool {
 
     pub fn eval_player_hp(&self, idx: usize) -> Option<f32> {
         self.envs.get(idx).map(|e| e.auth_player.hp)
+    }
+
+    pub fn eval_player_hunger(&self, idx: usize) -> Option<f32> {
+        self.envs.get(idx).map(|e| e.auth_player.hunger)
     }
 
     pub fn eval_alive_mob_count(&self, idx: usize) -> Option<usize> {

@@ -100,6 +100,18 @@ fn parse_positive_finite_f32(raw: &str) -> Result<f32, String> {
     Ok(val)
 }
 
+fn parse_non_negative_finite_latency_ms(raw: &str) -> Result<f32, String> {
+    let val: f32 = raw
+        .parse()
+        .map_err(|e| format!("invalid float {raw:?}: {e}"))?;
+    if !val.is_finite() || !(0.0..=60_000.0).contains(&val) {
+        return Err(format!(
+            "latency must be finite and in 0.0..=60000.0 ms, got {val}"
+        ));
+    }
+    Ok(val)
+}
+
 #[derive(Parser)]
 #[command(
     name = "dst-sim-cli",
@@ -131,10 +143,10 @@ enum Commands {
         #[arg(long, default_value_t = 42)]
         seed: u64,
         /// Mean Lag-Comp-OFF command RTT latency in milliseconds (`0.0` = zero-latency headless).
-        #[arg(long, default_value_t = 0.0)]
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true, value_parser = parse_non_negative_finite_latency_ms)]
         latency_ms: f32,
-        /// Optional `.dstreplay` output path (used with `--scripts-zip`).
-        #[arg(long)]
+        /// Optional `.dstreplay` output path (requires `--scripts-zip`, `F-028`).
+        #[arg(long, requires = "scripts_zip")]
         replay: Option<PathBuf>,
     },
     /// Run a fog-gated MapUNet frontier prediction trial on a `.npz` map.
@@ -148,8 +160,8 @@ enum Commands {
         /// `DST_DATA_DIR` env var when `--scripts-zip` is provided without `--data-dir`).
         #[arg(long, requires = "scripts_zip")]
         data_dir: Option<PathBuf>,
-        /// Optional `.dstreplay` output path (used with `--scripts-zip`).
-        #[arg(long)]
+        /// Optional `.dstreplay` output path (requires `--scripts-zip`, `F-028`).
+        #[arg(long, requires = "scripts_zip")]
         replay: Option<PathBuf>,
         /// Optional directory containing `map_unet_client.lua` + `map_unet_{surface,caves}.lua`.
         #[arg(long)]
@@ -163,7 +175,8 @@ enum Commands {
         steps: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
-        #[arg(long, default_value_t = 0.0)]
+        /// Mean Lag-Comp-OFF command RTT latency in milliseconds (`0.0` = zero-latency headless).
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true, value_parser = parse_non_negative_finite_latency_ms)]
         rtt_ms: f32,
     },
     /// Load a real DST Overworld or Caves save snapshot (read-only), step simulation, and
@@ -355,7 +368,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(zip_path) = scripts_zip {
                 let native_scenario: NativeScenario = scenario.into();
-                let (mut sim, pg) = spawn_native_sim_world(
+                let (mut sim, pg, staged_replay) = spawn_native_sim_world(
                     native_scenario,
                     &zip_path,
                     data_dir.as_deref(),
@@ -370,7 +383,11 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     seed,
                     steps,
                     2,
-                    TaskConditioning::default(),
+                    TaskConditioning {
+                        mode: native_scenario.default_task_mode(),
+                        waypoint: None,
+                    },
+                    staged_replay,
                     baseline_native_policy,
                 )?;
                 println!(
@@ -435,7 +452,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             rtt_ms,
         } => {
             if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg) = spawn_mapunet_sim_world_with_options(
+                let (mut sim, pg, staged_replay) = spawn_mapunet_sim_world_with_options(
                     &zip_path,
                     data_dir.as_deref(),
                     false,
@@ -465,6 +482,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     steps,
                     6,
                     5,
+                    staged_replay,
                 )?;
                 println!(
                     "mapunet-trial [dst-sim] complete: backend={} shard={} queries={} revealed={}->{} travel={:.2}u",
@@ -756,16 +774,28 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         failures.push(e);
     }
 
-    // 2. Zero-cheat darkness + nightvision + 2-tier priority sort + is_aggroed + F-007 separation
+    // 2. Zero-cheat darkness + nightvision + 2-tier priority sort + is_aggroed + F-004/F-007 separation
     if let Err(e) = check_gate("zero_cheat_darkness_2tier_and_nightvision", || {
         let dark = LightWorld::new_dark();
-        if ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), false)
+        // `F-004`: ZERO 2u dark proximity exception! Even 1.0u unlit point must be invisible!
+        if ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), false)
+            || ZeroCheatView::can_see_point_with_nv(
+                &dark,
+                Vec3::ZERO,
+                Vec3::new(10.0, 0.0, 0.0),
+                false,
+            )
         {
-            return Err("unlit 10u point visible without nightvision".to_owned());
+            return Err("unlit dark point visible without nightvision (F-004)".to_owned());
         }
         if !ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(25.0, 0.0, 0.0), true)
         {
             return Err("molehat nightvision failed to see 25u point in darkness".to_owned());
+        }
+        // `F-024`: beyond locked 34u range must be invisible even with nightvision!
+        if ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(36.0, 0.0, 0.0), true)
+        {
+            return Err("point beyond 34u obs range visible (F-024)".to_owned());
         }
 
         // 2-tier priority classifier: fern is Tier 1, combat/light/hazard/item is Tier 0!
@@ -992,6 +1022,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             slot_kind: InvSlotKind::Hands,
             prefab: "lantern".to_owned(),
             accepts_fuel_type: FuelTypeKind::Cave,
+            accepts_fuel_tags: vec!["CAVE".to_owned()],
             pct: 0.4,
             is_equippable: true,
             equip_slot: EquipSlotKind::Hands,
@@ -1003,6 +1034,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             slot_kind: InvSlotKind::Head,
             prefab: "minerhat".to_owned(),
             accepts_fuel_type: FuelTypeKind::Cave,
+            accepts_fuel_tags: vec!["CAVE".to_owned()],
             pct: 0.3,
             is_equippable: true,
             equip_slot: EquipSlotKind::Head,
@@ -1014,6 +1046,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             slot_kind: InvSlotKind::Main,
             prefab: "lightbulb".to_owned(),
             fuel_type: FuelTypeKind::Cave,
+            fuel_tag: Some("CAVE".to_owned()),
             is_edible: true,
             use_action: Some("EAT".to_owned()),
             ..ClientInvSlot::default()
@@ -1023,6 +1056,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             slot_kind: InvSlotKind::Main,
             prefab: "log".to_owned(),
             fuel_type: FuelTypeKind::Burnable,
+            fuel_tag: Some("BURNABLE".to_owned()),
             ..ClientInvSlot::default()
         });
         view.inv[5] = Some(ClientInvSlot {
@@ -1040,6 +1074,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             x: 1.0,
             z: 0.0,
             accepts_fuel_type: FuelTypeKind::Cave,
+            accepts_fuel_tags: vec!["CAVE".to_owned()],
             light_radius: 5.0,
             primary_action: Some("PICKUP".to_owned()),
             primary_kind: PrimaryActionKind::Pickup,
@@ -1053,6 +1088,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             z: 0.0,
             is_cooker_or_fire: true,
             accepts_fuel_type: FuelTypeKind::Burnable,
+            accepts_fuel_tags: vec!["BURNABLE".to_owned()],
             light_radius: 4.5,
             ..ClientEntitySnap::default()
         });
@@ -1168,6 +1204,30 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("out-of-range verb 9 was erroneously accepted".to_owned());
         }
+        // `F-017`: nonzero unused action bytes MUST be rejected!
+        if translate_native_action(
+            &NativeAction {
+                move_dir: 1,
+                verb: NativeVerb::None as u8,
+                arg1: 1,
+                arg2: 0,
+            },
+            &view,
+        )
+        .is_ok()
+            || translate_native_action(
+                &NativeAction {
+                    move_dir: 0,
+                    verb: NativeVerb::WorldPrimary as u8,
+                    arg1: 0,
+                    arg2: 1,
+                },
+                &view,
+            )
+            .is_ok()
+        {
+            return Err("F-017: nonzero unused action byte was accepted".to_owned());
+        }
         Ok(())
     }) {
         failures.push(e);
@@ -1202,7 +1262,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        let mut first_move_tick = [0usize; 3];
+        let mut first_move_tick: [Option<usize>; 3] = [None; 3];
         let mut r = [0.0f32; 1];
         let mut d = [0u8; 1];
         for (delay_ticks, slot) in first_move_tick.iter_mut().enumerate() {
@@ -1224,14 +1284,14 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
                 p.step(&[NativeAction::move_only(1)], &mut r, &mut d)
                     .map_err(|e| e.to_string())?;
                 if p.eval_player_pos(0).unwrap().0 > 1e-4 {
-                    *slot = s;
+                    *slot = Some(s);
                     break;
                 }
             }
         }
-        if first_move_tick != [0, 1, 2] {
+        if first_move_tick != [Some(0), Some(1), Some(2)] {
             return Err(format!(
-                "RPC tick-boundary mismatch for delays 0/1/2: got {first_move_tick:?}"
+                "RPC tick-boundary mismatch for delays 0/1/2 (F-035): got {first_move_tick:?}"
             ));
         }
         Ok(())
@@ -1720,6 +1780,95 @@ mod tests {
                 Cli::try_parse_from(args).is_err(),
                 "load-save CLI must reject {label}: {args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn f028_f029_f030_trial_cli_rejects_replay_without_scripts_invalid_latency_and_matches_task_modes()
+    {
+        // `F-028`: `--replay` without `--scripts-zip` must fail CLI parsing for BOTH trial subcommands.
+        for args in [
+            vec![
+                "dst-sim-cli",
+                "native-trial",
+                "--scenario",
+                "overworld-survival",
+                "--replay",
+                "out.dstreplay",
+            ],
+            vec![
+                "dst-sim-cli",
+                "mapunet-trial",
+                "--npz",
+                "map.npz",
+                "--replay",
+                "out.dstreplay",
+            ],
+        ] {
+            let err = Cli::try_parse_from(&args)
+                .err()
+                .expect("F-028: --replay without --scripts-zip must fail CLI parsing");
+            assert!(
+                err.to_string().contains("--scripts-zip"),
+                "expected --scripts-zip error for {args:?}, got: {err}"
+            );
+        }
+        // With `--scripts-zip`, `--replay` parses cleanly.
+        assert!(Cli::try_parse_from([
+            "dst-sim-cli",
+            "native-trial",
+            "--scenario",
+            "spider-combat",
+            "--scripts-zip",
+            "scripts.zip",
+            "--replay",
+            "out.dstreplay",
+        ])
+        .is_ok());
+        assert!(Cli::try_parse_from([
+            "dst-sim-cli",
+            "mapunet-trial",
+            "--npz",
+            "map.npz",
+            "--scripts-zip",
+            "scripts.zip",
+            "--replay",
+            "out.dstreplay",
+        ])
+        .is_ok());
+
+        // `F-029`: reject NaN, inf, -inf, negative, and huge saturating latency values on BOTH commands.
+        for bad_val in ["NaN", "inf", "-inf", "-1.0", "-0.01", "1e9"] {
+            assert!(
+                Cli::try_parse_from(["dst-sim-cli", "native-trial", "--latency-ms", bad_val])
+                    .is_err(),
+                "F-029: native-trial must reject --latency-ms {bad_val}"
+            );
+            assert!(
+                Cli::try_parse_from([
+                    "dst-sim-cli",
+                    "mapunet-trial",
+                    "--npz",
+                    "map.npz",
+                    "--rtt-ms",
+                    bad_val,
+                ])
+                .is_err(),
+                "F-029: mapunet-trial must reject --rtt-ms {bad_val}"
+            );
+        }
+
+        // `F-030`: NativeScenario and PoolScenario share identical default TaskModes across all 4 scenarios.
+        for (cli_sc, want) in [
+            (CliScenario::OverworldSurvival, TaskMode::ForageSurvive),
+            (CliScenario::CavesSurvival, TaskMode::ForageSurvive),
+            (CliScenario::SpiderCombat, TaskMode::FightClear),
+            (CliScenario::AncientGuardian, TaskMode::FightClear),
+        ] {
+            let native: NativeScenario = cli_sc.into();
+            let pool: PoolScenario = cli_sc.into();
+            assert_eq!(native.default_task_mode(), want);
+            assert_eq!(pool.default_task_mode(), want);
         }
     }
 }
