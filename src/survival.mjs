@@ -400,6 +400,9 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     const cap = target.action === 'DIG' && mushroomProducts[target.prefab];
     let product = tree ? 'livinglog' : target.product;
     if (pigHead) {
+      const hasArmor = items(observation).some(item => ['footballhat', 'armorwood', 'ruinshat', 'armorruins'].includes(item.prefab) && item.percent !== 0);
+      const nearMermHouse = list(observation.structures).some(s => s.prefab === 'mermhouse' && validPoint(s) && distance(s, target) <= 18);
+      if (!hasArmor && nearMermHouse) continue;
       product = ['pigskin', 'twigs'].find(drop => canCarry(observation, drop, 2, true)
         && (belowStandingLimit(orders.standing_orders, drop, count(observation, drop), 2)
           || wanted.has(drop)));
@@ -623,7 +626,7 @@ export function survivalInterrupt(observation, { retreat = false, hunt = false, 
   }
   if (opportunisticLoot && !passers.length && !retreat && !combatTarget && !emergencyEscape && !immediateThreat(observation)) {
     const loot = nearbySupply(observation, navigation, new Set(failedTargets), destination, orders, { caveScout });
-    if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot',
+    if (loot) return { reason: `Stop walking to collect nearby ${loot.product}.`, kind: 'loot', action: loot.action,
       ...(destination?.native_route || caveScout ? { pickup: { prefab: loot.prefab, product: loot.product, action: loot.action, x: loot.x, z: loot.z } } : {}) };
   }
   return null;
@@ -2483,8 +2486,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const goals = list(memory.pending_gathers);
     let source, bestScore = -Infinity, bestOrder = Infinity;
     for (const target of targets) {
-      if (!pickupActions.has(target.action) || count(observation, target.product) >= (wanted.get(target.product) ?? 0)
-        || !canCarry(observation, target.product, target.count ?? 1, true)
+      const held = count(observation, target.product);
+      const qty = target.count ?? 1;
+      const standingDrop = target.action === 'PICKUP'
+        && (belowStandingLimit(memory.standing_orders, target.product, held, qty)
+          || target.product === 'butterflywings' || target.product === 'butter');
+      if (!pickupActions.has(target.action) || (held >= (wanted.get(target.product) ?? 0) && !standingDrop)
+        || !canCarry(observation, target.product, qty, true)
         || atNight && !holdingLight && !workspaceLit(observation, target)) continue;
       const index = goals.findIndex(g => g.product === target.product);
       const order = index < 0 ? Infinity : index;

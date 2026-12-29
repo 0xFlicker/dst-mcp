@@ -3201,23 +3201,63 @@ function M.bind(ctx)
             tentacle = true, tentacle_pillar = true, tentacle_pillar_arm = true,
             bigshadowtentacle = true, shadowtentacle = true,
         }
+        local tentacle_hazards = {
+            tentacle = true, tentacle_pillar_arm = true,
+            bigshadowtentacle = true, shadowtentacle = true,
+        }
+        local unarmored_flee_prefabs = {
+            merm = true, tallbird = true, beefalo = true, pigguard = true, werepig = true,
+            knight = true, bishop = true, rook = true, knight_nightmare = true,
+            bishop_nightmare = true, rook_nightmare = true, spider_warrior = true,
+            spider_dropper = true, spider_spitter = true, worm = true, hound = true,
+            firehound = true, icehound = true,
+        }
         local ambush_target = nil
+        local near_tentacle = false
+        local danger_hostile = false
+        local targeting_non_bat = 0
+        local threat_sum_x, threat_sum_z, threat_n = 0, 0, 0
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
-            if ent and ent:IsValid() and ent ~= player and ent.Transform and not ambush_never[ent.prefab]
-                and (ent.prefab ~= "monkey" or ent:HasTag("nightmare"))
+            if ent and ent:IsValid() and ent ~= player and ent.Transform
                 and not ent:HasTag("INLIMBO") and not ent:HasTag("player") and not ent:HasTag("isdead")
                 and not ent:HasTag("invisible") and not ent:HasTag("sleeping") then
-                local mc = ent.replica and ent.replica.combat
-                local targeting = mc and mc.GetTarget and mc:GetTarget() == player
-                local stance = crl_mob_stance(tostring(ent.GUID), ent.prefab)
-                if targeting and stance ~= "ignore" and stance ~= "safe"
-                    and (ent:HasTag("attack") or ent:HasTag("hostile") or stance == "hostile" or COMBAT_AGGRESSIVE_PREFABS[ent.prefab] or ent:HasTag("werepig") or ent:HasTag("monster")) then
-                    ambush_target = ent
-                    break
+                local ex, _, ez = ent.Transform:GetWorldPosition()
+                local d2 = (ex - px) * (ex - px) + (ez - pz) * (ez - pz)
+                if tentacle_hazards[ent.prefab] and d2 <= 81.0 then
+                    near_tentacle = true
+                    threat_sum_x, threat_sum_z, threat_n = threat_sum_x + ex, threat_sum_z + ez, threat_n + 1
+                elseif not ambush_never[ent.prefab] and (ent.prefab ~= "monkey" or ent:HasTag("nightmare")) then
+                    local mc = ent.replica and ent.replica.combat
+                    local targeting = mc and mc.GetTarget and mc:GetTarget() == player
+                    local stance = crl_mob_stance(tostring(ent.GUID), ent.prefab)
+                    if targeting and stance ~= "ignore" and stance ~= "safe"
+                        and (ent:HasTag("attack") or ent:HasTag("hostile") or stance == "hostile" or COMBAT_AGGRESSIVE_PREFABS[ent.prefab] or ent:HasTag("werepig") or ent:HasTag("monster")) then
+                        if not ambush_target then ambush_target = ent end
+                        threat_sum_x, threat_sum_z, threat_n = threat_sum_x + ex, threat_sum_z + ez, threat_n + 1
+                        if unarmored_flee_prefabs[ent.prefab] then danger_hostile = true end
+                        if ent.prefab ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                    end
                 end
             end
         end
         if not ambush_target then return false end
+        local inv = player.replica and player.replica.inventory
+        local head_eq = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HEAD) or nil
+        local body_eq = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.BODY) or nil
+        local has_armor = (head_eq and COMBAT_ARMOR_STATS[head_eq.prefab] ~= nil and combat_item_pct(head_eq) > 0.01)
+            or (body_eq and not COMBAT_BACKPACK_PREFABS[body_eq.prefab] and COMBAT_ARMOR_STATS[body_eq.prefab] ~= nil and combat_item_pct(body_eq) > 0.01)
+        local should_flee = near_tentacle or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
+        local flee_dx, flee_dz, has_flee = 0, 0, false
+        if should_flee and threat_n > 0 then
+            local dx = px - (threat_sum_x / threat_n)
+            local dz = pz - (threat_sum_z / threat_n)
+            local len = math.sqrt(dx * dx + dz * dz)
+            if len > 1e-3 then
+                flee_dx, flee_dz, has_flee = dx / len, dz / len, true
+            else
+                flee_dx, flee_dz, has_flee = 1.0, 0.0, true
+            end
+        end
         if combat_rl.backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
             if not eng then
@@ -3234,8 +3274,11 @@ function M.bind(ctx)
             pcall(stop_player)
         end
         local ok_s, serr = crl_start_loop({
-            mode = "defend_only",
+            mode = should_flee and "evade_and_escape" or "defend_only",
             target_ids = {},
+            flee_dx = flee_dx,
+            flee_dz = flee_dz,
+            has_flee_bearing = has_flee,
             allow_heal = combat_rl.allow_heal,
             allow_craft = combat_rl.allow_craft,
             allow_panflute = combat_rl.allow_panflute,
@@ -3244,7 +3287,7 @@ function M.bind(ctx)
             loot_mode = combat_rl.loot_mode,
             want_loot_urgent = combat_rl.want_loot_urgent,
             want_loot_optional = combat_rl.want_loot_optional,
-            timeout_seconds = 90,
+            timeout_seconds = should_flee and 20 or 90,
             url = combat_rl.url,
             hz = combat_rl.hz,
             activation_id = "ambush:" .. tostring((combat_rl.gen or 0) + 1),

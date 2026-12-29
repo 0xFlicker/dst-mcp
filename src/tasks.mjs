@@ -407,9 +407,10 @@ export class SurvivalTasks {
             }
           }
         }
-        if (interrupt && interrupt.kind === 'loot' && child.verb === 'move_to') {
-          // Only interrupt an active walk for opportunistic loot when the planner will
+        if (interrupt && interrupt.kind === 'loot' && interrupt.action !== 'PICKUP' && child.verb === 'move_to') {
+          // Only interrupt an active walk for opportunistic plant PICK/work when the planner will
           // immediately harvest/work it rather than re-issuing another move_to (stutter loop).
+          // Ground PICKUP drops (gold, pigskin, meat, butterflywings, etc.) always interrupt cleanly.
           const previewMemory = interrupt.pickup
             ? { ...job.memory, interrupted_walk: { plan: { ...job.plan, command: { verb: 'move_to', args: destination } }, pickup: interrupt.pickup } }
             : job.memory;
