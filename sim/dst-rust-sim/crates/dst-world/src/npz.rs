@@ -1,10 +1,10 @@
 //! Pure-Rust ZIP + NumPy `.npy` reader and deterministic playable-world hydrator for `dst-mcp`'s
 //! 1:1 native-tile MapUNet dataset (`<dst-mcp>/.local/map_dataset/{surface,caves}/*.npz`).
 //!
-//! Zero Python dependency. Verifies `TAXONOMY_HASH = "3ad1b680272899b5"` and `width/height <= 512`.
+//! Zero Python dependency. Checks the v2/v3 taxonomy hash, channel layout and `width/height <= 512`.
 
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use byteorder::{ByteOrder, LittleEndian};
@@ -20,6 +20,7 @@ use crate::world_map::WorldMap;
 use crate::{HydratedEntity, LoadedWorld, ShardKind};
 
 pub const TAXONOMY_HASH: &str = "3ad1b680272899b5";
+pub const TAXONOMY_HASH_V3: &str = "f45853067b132027";
 pub const MAX_MAP_DIM: u32 = 512;
 const MAX_NPZ_ENTRY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NPZ_AGGREGATE_BYTES: usize = 64 * 1024 * 1024;
@@ -121,6 +122,96 @@ pub const CAVES_POI_PREFABS: [&str; 20] = [
     "cave_fern",
 ];
 
+// The v3 biome order differs from v2 even for shared names. Keep channel order
+// aligned with map_model/v3/taxonomy.py rather than appending new labels to v2.
+const SURFACE_BIOMES_V3: [&str; 22] = [
+    "biome_spawn_grassland",
+    "biome_pig_king",
+    "biome_deciduous_other",
+    "biome_moonstone_forest",
+    "biome_mandrake_forest",
+    "biome_pig_village",
+    "biome_triple_mactusk",
+    "biome_forest_all",
+    "biome_deep_forest",
+    "biome_rocky_gold",
+    "biome_savanna",
+    "biome_swamp",
+    "biome_dragonfly_desert",
+    "biome_oasis_desert",
+    "biome_bees",
+    "biome_spider_quarry",
+    "biome_mosaic_meadow",
+    "biome_lunar_island",
+    "biome_ocean_waterlogged",
+    "biome_ocean_coastal",
+    "biome_ocean_deep",
+    "biome_land_passable",
+];
+
+const CAVES_BIOMES_V3: [&str; 21] = [
+    "biome_mud",
+    "biome_ruins_all",
+    "biome_ruins_wilds",
+    "biome_ruins_village",
+    "biome_ruins_military",
+    "biome_ruins_sacred",
+    "biome_labyrinth",
+    "biome_labyrinth_approach",
+    "biome_atrium",
+    "biome_blue_mushtree",
+    "biome_green_mushtree",
+    "biome_red_mushtree",
+    "biome_lunar_grotto",
+    "biome_archive",
+    "biome_bat_cave",
+    "biome_rocky_spillagmite",
+    "biome_sinkhole_forest",
+    "biome_cave_swamp_bunny",
+    "biome_toadstool_mud",
+    "biome_toadstool_cave",
+    "biome_land_passable",
+];
+
+const EXTRA_SURFACE_POIS_V3: [&str; 8] = [
+    "livingtree",
+    "mandrake_planted",
+    "junk_pile_big",
+    "terrariumchest",
+    "crabking_spawner",
+    "hermithouse_construction1",
+    "monkeyqueen",
+    "watertree_pillar",
+];
+
+fn biome_names(shard: ShardKind, hash: &str) -> &'static [&'static str] {
+    match (shard, hash) {
+        (ShardKind::Surface, TAXONOMY_HASH) => &SURFACE_BIOMES,
+        (ShardKind::Caves, TAXONOMY_HASH) => &CAVES_BIOMES,
+        (ShardKind::Surface, TAXONOMY_HASH_V3) => &SURFACE_BIOMES_V3,
+        (ShardKind::Caves, TAXONOMY_HASH_V3) => &CAVES_BIOMES_V3,
+        _ => &[],
+    }
+}
+
+// A v3 Caves gateway is a derived training label, never a world entity.
+fn poi_prefabs(shard: ShardKind, hash: &str) -> Vec<Option<&'static str>> {
+    let base: &[&str] = match shard {
+        ShardKind::Surface => &SURFACE_POI_PREFABS,
+        ShardKind::Caves => &CAVES_POI_PREFABS,
+        ShardKind::Arena => &[],
+    };
+    let mut channels: Vec<_> = base.iter().copied().map(Some).collect();
+    if hash == TAXONOMY_HASH_V3 {
+        match shard {
+            ShardKind::Surface => channels.extend(EXTRA_SURFACE_POIS_V3.map(Some)),
+            ShardKind::Caves => channels.insert(4, None),
+            ShardKind::Arena => {}
+        }
+    }
+    channels
+}
+
 /// Decoded contents of a single `.npz` file from `map_dataset`.
 #[derive(Clone, Debug)]
 pub struct NpzMapData {
@@ -144,14 +235,16 @@ impl NpzMapData {
     /// Loads and validates a compressed `.npz` file using pure-Rust ZIP + `.npy` parsing.
     pub fn load(path: &Path) -> Result<Self, WorldError> {
         let file = File::open(path).map_err(|e| WorldError::io(path, e))?;
-        let mut archive = ZipArchive::new(file)?;
+        Self::read_archive(ZipArchive::new(file)?)
+    }
 
+    fn read_archive(mut archive: ZipArchive<impl Read + Seek>) -> Result<Self, WorldError> {
         let mut total_read = 0usize;
         let shard_str = read_npy_string(&mut archive, "shard.npy", &mut total_read)?;
         let taxonomy_hash = read_npy_string(&mut archive, "taxonomy_hash.npy", &mut total_read)?;
-        if taxonomy_hash != TAXONOMY_HASH {
+        if !matches!(taxonomy_hash.as_str(), TAXONOMY_HASH | TAXONOMY_HASH_V3) {
             return Err(WorldError::Npz(format!(
-                "taxonomy_hash mismatch: got {taxonomy_hash:?}, expected {TAXONOMY_HASH:?}"
+                "taxonomy_hash mismatch: got {taxonomy_hash:?}, expected v2 {TAXONOMY_HASH:?} or v3 {TAXONOMY_HASH_V3:?}"
             )));
         }
 
@@ -205,11 +298,7 @@ impl NpzMapData {
         }
         let num_biomes = biomes_shape[0];
         let packed_stride = biomes_shape[1];
-        let expected_biomes = match shard {
-            ShardKind::Surface => SURFACE_BIOMES.len(),
-            ShardKind::Caves => CAVES_BIOMES.len(),
-            ShardKind::Arena => num_biomes,
-        };
+        let expected_biomes = biome_names(shard, &taxonomy_hash).len();
         if num_biomes != expected_biomes {
             return Err(WorldError::Npz(format!(
                 "biomes_packed channel count {num_biomes} != expected {expected_biomes} for {shard:?}"
@@ -251,9 +340,15 @@ impl NpzMapData {
                 poi_flat.len()
             )));
         }
+        let num_pois = poi_prefabs(shard, &taxonomy_hash).len();
         let mut poi_coords = Vec::with_capacity(poi_shape[0]);
-        for row in poi_flat.as_chunks::<3>().0 {
-            poi_coords.push((row[0], row[1], row[2]));
+        for &[index, ty, tx] in poi_flat.as_chunks::<3>().0 {
+            if index as usize >= num_pois {
+                return Err(WorldError::Npz(format!(
+                    "POI channel {index} outside 0..{num_pois} for {shard:?} taxonomy {taxonomy_hash}"
+                )));
+            }
+            poi_coords.push((index, ty, tx));
         }
 
         let (spawn_shape, spawn_flat) =
@@ -302,16 +397,13 @@ impl NpzMapData {
 
         // Synthesize minimal biome topology nodes and fill `node_id_tilemap` per biome channel.
         let mut topology = TopologyGraph::new();
-        let biome_names: &[&str] = match self.shard {
-            ShardKind::Surface => &SURFACE_BIOMES,
-            ShardKind::Caves => &CAVES_BIOMES,
-            ShardKind::Arena => &[],
-        };
+        let biome_names = biome_names(self.shard, &self.taxonomy_hash);
         for (b_idx, &b_name) in biome_names.iter().enumerate() {
             // Skip aggregate passable/ocean mask channels as node labels so land biomes win.
             if matches!(
                 b_name,
-                "biome_land_passable" | "biome_ocean_coastal" | "biome_ocean_deep" | "biome_ruins_all"
+                "biome_land_passable" | "biome_ocean_coastal" | "biome_ocean_deep"
+                | "biome_ocean_waterlogged" | "biome_ruins_all" | "biome_forest_all"
             ) {
                 continue;
             }
@@ -332,15 +424,11 @@ impl NpzMapData {
             }
         }
 
-        let poi_table: &[&str] = match self.shard {
-            ShardKind::Surface => &SURFACE_POI_PREFABS,
-            ShardKind::Caves => &CAVES_POI_PREFABS,
-            ShardKind::Arena => &[],
-        };
+        let poi_table = poi_prefabs(self.shard, &self.taxonomy_hash);
 
         let mut entities = Vec::with_capacity(self.poi_coords.len() + self.spawn_tiles.len());
         for &(poi_idx, ty, tx) in &self.poi_coords {
-            let Some(&prefab) = poi_table.get(poi_idx as usize) else {
+            let Some(&Some(prefab)) = poi_table.get(poi_idx as usize) else {
                 continue;
             };
             let base = map.tile_center(tx as i32, ty as i32);
@@ -443,7 +531,7 @@ fn checked_shape_elems(shape: &[usize], entry_name: &str) -> Result<usize, World
 }
 
 fn read_npy_raw(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     entry_name: &str,
     total_read: &mut usize,
 ) -> Result<NpyRaw, WorldError> {
@@ -539,7 +627,7 @@ fn parse_npy_header_shape(hdr: &str) -> Option<Vec<usize>> {
 }
 
 fn read_npy_string(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     name: &str,
     total_read: &mut usize,
 ) -> Result<String, WorldError> {
@@ -560,14 +648,12 @@ fn read_npy_string(
         let mut s = String::new();
         for chunk in raw.data.as_chunks::<4>().0 {
             let cp = LittleEndian::read_u32(chunk);
-            if cp == 0 {
-                break;
-            }
-            if let Some(ch) = char::from_u32(cp) {
-                s.push(ch);
-            }
+            let ch = char::from_u32(cp).ok_or_else(|| {
+                WorldError::Npz(format!("{name}: invalid unicode scalar {cp}"))
+            })?;
+            s.push(ch);
         }
-        Ok(s)
+        Ok(s.trim_end_matches('\0').to_owned())
     } else if let Some(rest) = raw.descr.strip_prefix("|S").or_else(|| raw.descr.strip_prefix('S')) {
         let expected: usize = rest
             .parse()
@@ -578,12 +664,9 @@ fn read_npy_string(
                 raw.data.len()
             )));
         }
-        let end = raw
-            .data
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(raw.data.len());
-        Ok(String::from_utf8_lossy(&raw.data[..end]).into_owned())
+        let s = std::str::from_utf8(&raw.data)
+            .map_err(|e| WorldError::Npz(format!("{name}: invalid UTF-8: {e}")))?;
+        Ok(s.trim_end_matches('\0').to_owned())
     } else {
         Err(WorldError::Npz(format!(
             "{name}: expected unicode/bytes dtype, got {}",
@@ -593,7 +676,7 @@ fn read_npy_string(
 }
 
 fn read_npy_i32_scalar(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     name: &str,
     total_read: &mut usize,
 ) -> Result<i32, WorldError> {
@@ -621,7 +704,7 @@ fn read_npy_i32_scalar(
 }
 
 fn read_npy_u8(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     name: &str,
     total_read: &mut usize,
 ) -> Result<(Vec<usize>, Vec<u8>), WorldError> {
@@ -644,7 +727,7 @@ fn read_npy_u8(
 }
 
 fn read_npy_u16(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     name: &str,
     total_read: &mut usize,
 ) -> Result<(Vec<usize>, Vec<u16>), WorldError> {
@@ -672,7 +755,7 @@ fn read_npy_u16(
 }
 
 fn read_npy_i16(
-    archive: &mut ZipArchive<File>,
+    archive: &mut ZipArchive<impl Read + Seek>,
     name: &str,
     total_read: &mut usize,
 ) -> Result<(Vec<usize>, Vec<i16>), WorldError> {
@@ -697,4 +780,137 @@ fn read_npy_i16(
     let mut out = vec![0i16; expected_elems];
     LittleEndian::read_i16_into(&raw.data, &mut out);
     Ok((raw.shape, out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Write};
+
+    fn fixture(
+        shard: &str,
+        hash: &str,
+        channels: usize,
+        active: usize,
+        pois: &[i16],
+    ) -> Result<NpzMapData, WorldError> {
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut add = |name: &str, dtype: &str, shape: &str, data: &[u8]| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            let mut header =
+                format!("{{'descr': '{dtype}', 'fortran_order': False, 'shape': {shape}, }}");
+            header.push_str(&" ".repeat((16 - (header.len() + 11) % 16) % 16));
+            header.push('\n');
+            zip.write_all(b"\x93NUMPY\x01\x00").unwrap();
+            zip.write_all(&(header.len() as u16).to_le_bytes()).unwrap();
+            zip.write_all(header.as_bytes()).unwrap();
+            zip.write_all(data).unwrap();
+        };
+        add(
+            "shard.npy",
+            &format!("|S{}", shard.len()),
+            "()",
+            shard.as_bytes(),
+        );
+        let unicode: Vec<_> = hash
+            .chars()
+            .flat_map(|ch| (ch as u32).to_le_bytes())
+            .collect();
+        add(
+            "taxonomy_hash.npy",
+            &format!("<U{}", hash.len()),
+            "()",
+            &unicode,
+        );
+        for name in ["width.npy", "height.npy"] {
+            add(name, "<i4", "()", &1i32.to_le_bytes());
+        }
+        add(
+            "tiles.npy",
+            "<u2",
+            "(1, 1)",
+            &world_tiles::GRASS.to_le_bytes(),
+        );
+        add("roads_packed.npy", "|u1", "(1,)", &[0]);
+        let mut masks = vec![0; channels];
+        masks[active] = 0x80;
+        add(
+            "biomes_packed.npy",
+            "|u1",
+            &format!("({channels}, 1)"),
+            &masks,
+        );
+        let coords: Vec<_> = pois
+            .iter()
+            .flat_map(|&i| [i, 0, 0])
+            .flat_map(i16::to_le_bytes)
+            .collect();
+        add(
+            "poi_coords.npy",
+            "<i2",
+            &format!("({}, 3)", pois.len()),
+            &coords,
+        );
+        add("spawn_tiles.npy", "<i2", "(0, 2)", &[]);
+        NpzMapData::read_archive(ZipArchive::new(zip.finish().unwrap())?)
+    }
+
+    #[test]
+    fn v2_and_v3_select_correct_biomes_and_pois() {
+        for (shard, hash, count, active, name, indices, expected) in [
+            (
+                "surface",
+                TAXONOMY_HASH,
+                17,
+                3,
+                "biome_rocky_gold",
+                &[25][..],
+                &["resurrectionstone"][..],
+            ),
+            (
+                "surface",
+                TAXONOMY_HASH_V3,
+                22,
+                3,
+                "biome_moonstone_forest",
+                &[26, 33],
+                &["livingtree", "watertree_pillar"],
+            ),
+            (
+                "caves",
+                TAXONOMY_HASH,
+                18,
+                7,
+                "biome_atrium",
+                &[4],
+                &["lichen"],
+            ),
+            (
+                "caves",
+                TAXONOMY_HASH_V3,
+                21,
+                7,
+                "biome_labyrinth_approach",
+                &[4, 5, 10, 20],
+                &["lichen", "dropperweb", "cave_fern"],
+            ),
+        ] {
+            let data = fixture(shard, hash, count, active, indices).unwrap();
+            let w = data.hydrate(42);
+            assert_eq!(w.topology.ids[w.map.node_id_tilemap[0] as usize - 1], name);
+            let prefabs: Vec<_> = w.entities.iter().map(|e| e.prefab.as_str()).collect();
+            assert_eq!(prefabs, expected);
+            assert!(w.arena_spawns.is_empty() && w.arena_archetype.is_none());
+        }
+    }
+
+    #[test]
+    fn reject_unknown_hash_and_inconsistent_channel_indices() {
+        let err = fixture("surface", "0123456789abcdef", 17, 0, &[]).unwrap_err();
+        assert!(err.to_string().contains("taxonomy_hash mismatch"));
+        assert!(fixture("surface", TAXONOMY_HASH_V3, 17, 0, &[]).is_err());
+        assert!(fixture("caves", TAXONOMY_HASH, 18, 0, &[20]).is_err());
+        assert!(fixture("caves", TAXONOMY_HASH_V3, 21, 0, &[-1]).is_err());
+    }
 }

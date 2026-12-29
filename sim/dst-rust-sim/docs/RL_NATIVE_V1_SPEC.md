@@ -188,7 +188,7 @@ Contains up to 32 strictly client-visible replicated world entities within a com
 Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` and `builder`, **pre-filtered BEFORE sorting/truncation** strictly to `rec.placer == nil && (builder:KnowsRecipe(rec) || (builder:CanLearn(rec.name) && CanPrototypeRecipe(rec.level, builder:GetTechTrees())))` (using Build `768999`'s global `CanPrototypeRecipe(level, techtrees)` per `builder_replica.lua:141,396-414` — `ThePlayer.replica.builder` has no `:CanPrototypeRecipe` method!). Category bits (`4..8`) derive strictly from Build `768999` `CRAFTING_FILTERS`: `LIGHT` | `FIRES` -> `is_light_or_fire` (`4`), `TOOLS` | `WEAPONS` -> `is_tool_or_weapon` (`5`), **`ARMOUR` ONLY** -> `is_armor` (`6`), **`STRUCTURES` | `SURVIVAL` | `RESTORATION` ONLY** -> `is_structure_or_survival` (`7`, never `CLOTHING`, `RAIN`, `WINTER`, or `SUMMER`).
 **Deterministic 2-stage sort, truncation & pending-op overlay:**
 1. **Rank & truncate to 24 on pre-overlay eligibility:** Compute `pre_overlay_can_build = menu_eligible && can_act && inv_open && has_ingredients` strictly **before** pending-op state (`replica.builder:IsBusy()` and client-local `has_pending_inv_rpc`), sort deterministically by `pre_overlay_can_build desc`, `knows_recipe desc`, `sortkey asc`, `name asc`, and truncate to the top 24 slots.
-2. **Post-selection pending overlay (stable slot identities):** Apply `pending_busy = builder_busy || has_pending_inv_rpc` (`replica.builder:IsBusy()` / pending classified inventory/overflow ops per `builder_replica.lua:440-451`, plus client-local in-flight inventory/craft RPCs applied **after** `ObsDelayRing` delivery) strictly **after** top-24 selection — clearing `rec_obs[:, 1]`, `craft_mask`, and `verb_mask[8]` without re-sorting or altering the 24 recipe slot identities (`rec_name_hashes`). Row offset `2121 + slot * 8`.
+2. **Apply two gates after selection.** Stage 2a samples `builder_busy` at extraction time (`replica.builder:IsBusy()` and pending classified inventory or overflow operations per `builder_replica.lua:440-451`) before inserting the snapshot into `ObsDelayRing`. Stage 2b checks client-local `has_pending_inv_rpc` at decision time after delivery from the ring. Either gate clears `rec_obs[:, 1]`, `craft_mask`, and `verb_mask[8]`. Both preserve the selected 24 recipe identities and order. Row offset `2121 + slot * 8`.
 
 | Local Idx | Feature | Formula / Domain |
 |---:|---|---|
@@ -523,10 +523,11 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
      -- Stage 1: rank & truncate to 24 strictly BEFORE pending-op state!
      local pre_overlay_can_build = menu_eligible and can_act and inv_open and has_ing
      -- Sort candidates by (pre_overlay_can_build desc, knows_recipe desc, sortkey asc, name asc); keep top 24.
-     -- Stage 2: post-selection overlay (after ObsDelayRing delivery in simulators) — NEVER re-sorts!
+     -- Stage 2a at extraction, before ObsDelayRing insertion. Keep the top 24 in order.
      local builder_busy = builder.IsBusy ~= nil and builder:IsBusy()
-     local pending_busy = builder_busy or has_pending_inv_rpc
-     -- For each selected slot 0..23: can_build = pre_overlay_can_build and (not pending_busy)
+     local snapshot_can_build = pre_overlay_can_build and not builder_busy
+     -- Stage 2b at decision time, after ObsDelayRing delivery. Use the delivered slot as is.
+     local can_build = snapshot_can_build and not has_pending_inv_rpc
      -- Write `can_build` identically to `rec_obs[slot, 1]` and `craft_mask[slot]`, and sync `verb_mask[8]`.
      ```
    - Classify category bits (`4..8`) strictly from Build `768999` `CRAFTING_FILTERS`: `LIGHT` | `FIRES` (`4`), `TOOLS` | `WEAPONS` (`5`), `ARMOUR` ONLY (`6`), `STRUCTURES` | `SURVIVAL` | `RESTORATION` ONLY (`7`, never `CLOTHING`/`RAIN`/`WINTER`/`SUMMER`).
@@ -534,18 +535,18 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
 
 ### 6.3 Native Client `ActionPicker` Legal Mask Generation
 
-Use `picker = ThePlayer.components.playeractionpicker` directly so client legal masks stay 100% faithful to server action validation:
+Use `picker = ThePlayer.components.playeractionpicker` directly. For each inventory verb, take the first matching action in RMB-first order, as in `PlayerController:GetItemSelfAction`. Build `768999` advertises equipped lantern `TURNON` and `TURNOFF` only on RMB (`componentactions.lua:2768-2781`).
 
 | Mask | Verb | Client Lua `ActionPicker` Source | Filtering Rule |
 |---|---:|---|---|
 | `world_primary_mask[e]` | `1` | `picker:GetLeftClickActions(ent_pos, ent)` (with `force_attack` check when hostile/combat) | First legal untrimmed ASCII world action (not `WALKTO`/`LOOKAT`, rejecting inventory-only actions `EQUIP`/`UNEQUIP`/`ADDFUEL`/`ADDWETFUEL`/`EAT`/`HEAL`/`PLAY`/`READ`/`COMBINESTACK` and `ATTACK` on dead/corpse entities); record `primary_act[e]` and map to `PrimaryActionKind` |
 | `world_secondary_mask[e]` | `2` | `picker:GetRightClickActions(ent_pos, ent)` | First legal untrimmed ASCII world action distinct from `primary_act[e]` and not `LOOKAT`/`WALKTO`, inventory-only, or dead `ATTACK`; record `secondary_act[e]` |
-| `inv_equip_mask[i]` | `3` | `picker:GetInventoryActions(item)` | Legal when `can_act`, action is exact `UNEQUIP` (`i < 3`, `!ShouldPreventUnequipping()`) or exact `EQUIP` (`i >= 3`, equippable, `!equip_restricted`, destination equipped slot `!ShouldPreventUnequipping()`); record `inv_equip_act[i]` |
-| `inv_use_mask[i]` | `4` | `picker:GetInventoryActions(item)` | Legal when `can_act`, action is strictly in `{EAT, HEAL, PLAY, READ, CASTSPELL, TURNON, TURNOFF}` and matches `slot.use_action` (`is_edible` for `EAT`, `healer_hp > 0` for `HEAL`, equipped `i < 3` for `TURNON`/`TURNOFF` on an equippable machine); record `inv_use_act[i]` |
+| `inv_equip_mask[i]` | `3` | `picker:GetInventoryActions(item, true)` (RMB) then `picker:GetInventoryActions(item, false)` (LMB) | Legal when `can_act`, action is exact `UNEQUIP` (`i < 3`, `!ShouldPreventUnequipping()`) or exact `EQUIP` (`i >= 3`, equippable, `!equip_restricted`, destination equipped slot `!ShouldPreventUnequipping()`); record `inv_equip_act[i]` |
+| `inv_use_mask[i]` | `4` | `picker:GetInventoryActions(item, true)` (RMB) then `picker:GetInventoryActions(item, false)` (LMB) | Legal when `can_act`, action is strictly in `{EAT, HEAL, PLAY, READ, CASTSPELL, TURNON, TURNOFF}` and matches `slot.use_action` (`is_edible` for `EAT`, `healer_hp > 0` for `HEAL`, equipped `i < 3` for `TURNON`/`TURNOFF` on an equippable machine); record `inv_use_act[i]` |
 | `inv_drop_mask[i]` | `5` | Any occupied slot `0..32` when `can_act`, not `cannotdrop`, and (if equipped) not `ShouldPreventUnequipping()` | Sets `inv_drop_mask[i] = 1` |
 | `inv_apply_inv_mask[src, dst]` | `6` | `picker:GetUseItemActions(dst_item, src_item, false)` (and right-click `true`) for `src != dst` | Permit ONLY `{ADDFUEL, ADDWETFUEL, REPAIR, SEW}` (reject `COMBINESTACK`, `EQUIP`, `FEED`, etc.), all requiring finite `0.0 <= dst.pct < 1.0`; gate `ADDFUEL`/`ADDWETFUEL` on `src_item:GetIsWet()` + exact replicated fuel-tag compatibility, `REPAIR` on canonical Build `768999` 4-mode × 18-material `componentactions.lua:1688-1709` tag match AND `not ((not is_riding) and is_heavy_lifting)`, `SEW` on `can_sew && dst:HasTag("needssewing")` (both `REPAIR` and `SEW` remain allowed while `is_riding` on owned inventory items); record `apply_inv_act[src, dst]` |
 | `inv_apply_world_mask[src, e]` | `7` | `picker:GetUseItemActions(ent, src_item, false)` (and right-click `true`) | Permit ONLY `{ADDFUEL, ADDWETFUEL, COOK, GIVE, STORE, DEPLOY, REPAIR, SEW}`; gate `ADDFUEL`/`ADDWETFUEL` strictly on `src_item:GetIsWet()` + exact replicated `<FUELTYPE>_fueled` tag matching `src`'s exact fuel tag (never hidden ground `fuel_pct`!), `COOK` on `can_cook_item && is_cooker_or_fire`, `STORE` on stowed `src >= 3 && is_container`, `DEPLOY` on stowed `src >= 3 && can_deploy`, `REPAIR` on canonical Build `768999` 4-mode × 18-material `componentactions.lua:1688-1709` tag match against `ent` AND `(not is_riding) and (not is_heavy_lifting)`, `SEW` on `can_sew && ent:HasTag("needssewing") && (not is_riding)`; record `apply_world_act[src, e]` |
-| `craft_mask[r]` | `8` | Pre-overlay top-24 selected recipe (`pre_overlay_can_build`) with post-selection overlay `(not replica.builder:IsBusy()) and (not has_pending_inv_rpc)` (post-`ObsDelayRing`) | Sets `craft_mask[r] = 1` (identical to `rec_obs[r, 1]` and synchronized with `verb_mask[8]`) |
+| `craft_mask[r]` | `8` | Keep the top 24 in order. Apply `!builder_busy` at extraction before `ObsDelayRing` (2a), then `!has_pending_inv_rpc` at decision time after delivery (2b) | Sets `craft_mask[r] = 1` (identical to `rec_obs[r, 1]` and synchronized with `verb_mask[8]`) |
 
 ### 6.4 Exact `SendRPCToServer` Wire Dispatch (Lag Compensation OFF)
 

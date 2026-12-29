@@ -738,7 +738,54 @@ pub fn boot_world_runtime(
             meat = "meats",
             smallmeat = "meats",
             carrot = "veggies",
-            berries = "berries",
+            berries = "veggies",
+            red_cap = "mushrooms",
+            green_cap = "mushrooms",
+            blue_cap = "mushrooms",
+            perogies = "preparedfoods",
+            trailmix = "preparedfoods",
+            butterflymuffin = "preparedfoods",
+            armormarble = "armor_marble",
+            molehat = "hats",
+            minerhat = "hats",
+            minerhatlight = "hats",
+            slurtlehat = "hats",
+            ruinshat = "hats",
+            eyebrellahat = "hats",
+            yellowamulet = "amulet",
+            yellowamuletlight = "amulet",
+            backpack_swap_fx = "backpack",
+            crawlinghorror = "shadowcreature",
+            terrorbeak = "shadowcreature",
+            crawlingnightmare = "nightmarecreature",
+            nightmarebeak = "nightmarecreature",
+            ruinsnightmare = "nightmarecreature",
+            shadow_despawn = "shadowwaxwell",
+            rook_nightmare = "rook",
+            bishop_nightmare = "bishop",
+            knight_nightmare = "knight",
+            bishop_charge_hit = "bishop_charge",
+            slurperlight = "slurper",
+            slurper_respawn = "fx",
+            snurtle = "slurtle",
+            spider_warrior = "spider",
+            spider_hider = "spider",
+            spider_spitter = "spider",
+            spider_dropper = "spider",
+            spider_spit = "spider_web_spit",
+            spiderhole_rock = "spiderhole",
+            mushtree_tall_webbed = "mushtree_webbed",
+            killerbee = "bee",
+            firehound = "hound",
+            icehound = "hound",
+            houndfire = "hound",
+            minotaurchest = "treasurechest",
+            flower_cave_double = "flower_cave",
+            flower_cave_triple = "flower_cave",
+            flower_cave_withered = "flower_cave",
+            flower_cave_double_withered = "flower_cave",
+            flower_cave_triple_withered = "flower_cave",
+            berrybush_juicy = "berrybush",
             evergreen = "evergreens",
             evergreen_short = "evergreens",
             evergreen_normal = "evergreens",
@@ -766,6 +813,12 @@ pub fn boot_world_runtime(
             statue_transition = "fx",
             statue_transition_2 = "fx",
             small_puff = "fx",
+            shadow_teleport_in = "fx",
+            shadow_teleport_out = "fx",
+            round_puff_fx_sm = "fx",
+            mining_fx = "fx",
+            frogsplash = "fx",
+            splash_green = "fx",
             splash_ocean = "fx",
             torchfire = "torchfire",
             footballhat = "hats",
@@ -782,8 +835,8 @@ pub fn boot_world_runtime(
             if not fn then
                 error("LoadPrefabFile(" .. tostring(filename) .. "): " .. tostring(err))
             end
-            loaded_prefab_files[path] = true
             local res = { fn() }
+            loaded_prefab_files[path] = true
             for i = 1, #res do
                 local p = res[i]
                 if type(p) == "table" and p.name then
@@ -796,14 +849,16 @@ pub fn boot_world_runtime(
             local p = Prefabs[name]
             if not p then
                 local file = PREFAB_FILE_ALIASES[name] or name
-                local ok = pcall(LoadPrefabFile, file)
-                if ok then
+                -- A file can define several prefabs. Preserve initialization failures instead
+                -- of misreporting a broken module as an unknown prefab.
+                if PREFAB_FILE_ALIASES[name] or kleifileexists("scripts/prefabs/" .. file .. ".lua") then
+                    LoadPrefabFile(file)
                     p = Prefabs[name]
                 end
             end
             -- Fallback for FX prefabs defined dynamically in scripts/prefabs/fx.lua
             if not p and not loaded_prefab_files["scripts/prefabs/fx.lua"] then
-                pcall(LoadPrefabFile, "fx")
+                LoadPrefabFile("fx")
                 p = Prefabs[name]
             end
             if not p then
@@ -938,6 +993,7 @@ pub fn boot_world_runtime(
         if GroundTiles.Initialize then
             pcall(GroundTiles.Initialize)
         end
+        require("fonts")
         require("gamemodes")
         require("techtree")
         require("bufferedaction")
@@ -963,6 +1019,10 @@ pub fn boot_world_runtime(
             "behaviours/attackwall",
             "behaviours/useshield",
             "behaviours/chaseandram",
+            "behaviours/chattynode",
+            "behaviours/avoidelectricfence",
+            "behaviours/minperiod",
+            "behaviours/findflower",
         }) do
             require(b)
         end
@@ -1077,6 +1137,7 @@ pub fn boot_world_runtime(
 
         -- Load real `components/worldstate` onto `TheWorld` + single-shard `charlie_tracker`
         world:AddComponent("worldstate")
+        world:AddComponent("uniqueprefabids")
         world.components.charlie_tracker = {
             IsCharlieDefeated = function() return false end,
         }
@@ -1103,6 +1164,11 @@ pub fn boot_world_runtime(
         world.state.issummer = (init_season == "summer")
         world.state.temperature = init_temp
         world.state.israining = init_raining
+        world.state.precipitationrate = 0
+        world.state.iswet = false
+        world.state.iscave = is_caves
+        world.state.startrain = false
+        world.state.stopday = false
         world.state.issnowing = init_snowing
         world.state.isacidraining = false
         world.state.wetness = init_wetness
@@ -1113,6 +1179,13 @@ pub fn boot_world_runtime(
         world.state.isnightmarewarn = (init_nm == "warn")
         world.state.isnightmarewild = (init_nm == "wild")
         world.state.isnightmaredawn = (init_nm == "dawn")
+
+        -- PeriodicSpawner checks registration at construction, before its first spawn.
+        for _, file in ipairs({ "poop", "guano", "slurtleslime" }) do
+            LoadPrefabFile(file)
+        end
+        -- Defines FindClosestQueenTorch and FindClosestQueenTorchAtXZ for shadow brains.
+        LoadPrefabFile("queen_torch")
 
         world.components.ambientlighting = {
             GetVisualAmbientValue = function()

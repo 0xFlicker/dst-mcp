@@ -137,10 +137,10 @@ impl LightWatcher {
             light_thresh: 0.075,
             dark_thresh: 0.05,
             min_light_thresh: 0.0,
-            in_light: true,
+            in_light: false,
             time_in_light: 0.0,
             time_in_dark: 0.0,
-            last_light_value: 1.0,
+            last_light_value: 0.0,
             last_light_angle: None,
         }
     }
@@ -241,7 +241,26 @@ impl LightWorld {
             *existing = watcher;
         } else {
             self.watchers.push(watcher);
+            // AddLightWatcher runs during prefab construction, before SetPosition.
+            self.initialize_watcher_at(watcher.guid, Vec3::ZERO);
         }
+    }
+
+    /// Sample spawn lighting without firing an event or advancing hysteresis timers.
+    /// Once a watcher has stepped, only step_watchers may change its light state.
+    pub fn initialize_watcher_at(&mut self, guid: Guid, pos: Vec3) {
+        let Some(i) = self.watchers.iter().position(|w| w.guid == guid) else {
+            return;
+        };
+        if self.watchers[i].time_in_light > 0.0 || self.watchers[i].time_in_dark > 0.0 {
+            return;
+        }
+        let value = self.get_light_at_point(pos);
+        let angle = self.get_light_angle(pos);
+        let watcher = &mut self.watchers[i];
+        watcher.in_light = value >= watcher.light_thresh;
+        watcher.last_light_value = value;
+        watcher.last_light_angle = angle;
     }
 
     pub fn watcher(&self, guid: Guid) -> Option<&LightWatcher> {
@@ -345,4 +364,44 @@ impl LightWorld {
 fn quantize_u8(c: f32) -> f32 {
     let q = (c.clamp(0.0, 1.0) * 255.0).round();
     (q as f64 / 255.0) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_lighting_has_no_synthetic_transition() {
+        let guid = Guid(1);
+        let mut lights = LightWorld::new_dark();
+        lights.upsert_watcher(LightWatcher::new(guid));
+        assert!(!lights.watcher(guid).unwrap().in_light);
+        let mut events = Vec::new();
+        let dt = 1.0 / 30.0;
+        lights.step_watchers(dt, |_| Some(Vec3::ZERO), &mut events);
+        assert!(events.is_empty());
+        assert_eq!(lights.watcher(guid).unwrap().time_in_dark, dt);
+
+        lights.set_ambient_colour(1.0, 1.0, 1.0);
+        lights.upsert_watcher(LightWatcher::new(Guid(2)));
+        assert!(lights.watcher(Guid(2)).unwrap().in_light);
+        lights.initialize_watcher_at(guid, Vec3::ZERO);
+        lights.step_watchers(dt, |_| Some(Vec3::ZERO), &mut events);
+        assert_eq!(events, [(guid, true)]);
+
+        let mut lights = LightWorld::new_dark();
+        let mut light = LightEmitter::new(Guid(3));
+        light.enabled = true;
+        light.pos = Vec3::new(30.0, 0.0, 0.0);
+        lights.upsert_emitter(light);
+        lights.upsert_watcher(LightWatcher::new(guid));
+        assert!(!lights.watcher(guid).unwrap().in_light);
+        lights.initialize_watcher_at(guid, light.pos);
+        let watcher = lights.watcher(guid).unwrap();
+        assert!(watcher.in_light);
+        assert_eq!(watcher.last_light_value, lights.get_light_at_point(light.pos));
+        events.clear();
+        lights.step_watchers(dt, |_| Some(light.pos), &mut events);
+        assert!(events.is_empty());
+    }
 }

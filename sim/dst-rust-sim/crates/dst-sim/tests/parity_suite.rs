@@ -263,7 +263,6 @@ fn core_gameplay_anim_catalog() -> Arc<AnimCatalog> {
         ("log", &[("idle", 4)][..]),
         ("lantern", &[("idle_off", 4), ("idle_on", 4)][..]),
         ("axe", &[("idle", 4)][..]),
-        ("armor_wood", &[("anim", 4)][..]),
         ("carrot", &[("idle", 4)][..]),
         ("monstermeat", &[("idle", 4)][..]),
         ("meat_monster", &[("idle", 4)][..]),
@@ -274,7 +273,6 @@ fn core_gameplay_anim_catalog() -> Arc<AnimCatalog> {
         ("cutgrass", &[("idle", 4)][..]),
         ("flint", &[("idle", 4), ("sparkle", 12)][..]),
         ("rocks", &[("f1", 4), ("f2", 4), ("f3", 4), ("idle", 4)][..]),
-        ("rock", &[("f1", 4), ("f2", 4), ("f3", 4), ("idle", 4)][..]),
         ("goldnugget", &[("idle", 4), ("sparkle", 12)][..]),
         ("bearger_ring_fx", &[("idle", 16)][..]),
         ("bearger_ground_fx", &[("idle", 12)][..]),
@@ -286,6 +284,9 @@ fn core_gameplay_anim_catalog() -> Arc<AnimCatalog> {
             clips.iter().map(|&(n, f)| (n, 0xff, 30.0, f)).collect();
         cat.insert_anim_bin(&build_synthetic_anim_bin(bank, &specs))
             .unwrap();
+    }
+    for &(bank, clips) in dst_sim::simulation::ROSTER_ANIM_BANKS {
+        cat.insert_anim_bin(&build_synthetic_anim_bin(bank, clips)).unwrap();
     }
     Arc::new(cat)
 }

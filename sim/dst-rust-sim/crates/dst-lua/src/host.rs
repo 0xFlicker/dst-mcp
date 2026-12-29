@@ -307,12 +307,13 @@ impl HostState {
         if depth >= 16 {
             return;
         }
-        let Some((valid, has_transform, has_light, has_creep, physics_body, children)) =
+        let Some((valid, has_transform, has_light, has_watcher, has_creep, physics_body, children)) =
             self.entities.get(guid).map(|r| {
                 (
                     r.valid,
                     r.has_transform,
                     r.has_light,
+                    r.has_light_watcher,
                     r.has_ground_creep_entity,
                     r.physics_body,
                     r.children.clone(),
@@ -341,6 +342,9 @@ impl HostState {
         }
         for child in children {
             self.sync_entity_position_depth(child, sync_physics, depth + 1);
+        }
+        if sync_physics && has_watcher {
+            self.lights.initialize_watcher_at(guid, pos);
         }
     }
 
@@ -824,9 +828,16 @@ impl DstLuaHost {
     }
 
     pub fn call_on_entity_wake(&self, guid: Guid) -> Result<(), LuaHostError> {
-        if let Some(rec) = self.state.borrow_mut().entities.get_mut(guid) {
-            rec.awake = true;
-            rec.sleep_state_pending = false;
+        {
+            let mut st = self.state.borrow_mut();
+            if let Some(rec) = st.entities.get_mut(guid) {
+                rec.awake = true;
+                rec.sleep_state_pending = false;
+                if rec.has_light_watcher {
+                    let pos = st.entities.world_position(guid);
+                    st.lights.initialize_watcher_at(guid, pos);
+                }
+            }
         }
         if let Some(f) = self.callbacks.borrow().on_entity_wake.clone() {
             f.call::<()>(guid.0)?;

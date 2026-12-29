@@ -689,6 +689,8 @@ pub fn register_anim_state(lua: &Lua, state: &Rc<RefCell<HostState>>) -> mlua::R
             "MakeFacingDirty",
             "AssignItemSkins",
             "SetHatOffset",
+            "UseHeadHatExchange",
+            "OverrideSkinSymbol",
             "OverrideShade",
             "SetFloatParams",
         ],
