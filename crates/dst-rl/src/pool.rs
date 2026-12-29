@@ -56,6 +56,10 @@ pub const MAX_POOL_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Number of continuous pitch-dark ticks (4.0 s at 30 Hz) before Charlie deals 100 damage (`F-009`).
 const CHARLIE_DARK_STRIKE_TICKS: u32 = 120;
+/// Build `768999` `TUNING.WILSON_ATTACK_PERIOD = 0.4s` -> `12` ticks at 30 Hz (`F-009`).
+const WILSON_ATTACK_PERIOD_TICKS: u32 = 12;
+/// Build `768999` `SGwilson` melee swing busy/windup window (`6` ticks at 30 Hz, `F-009`).
+const WILSON_ATTACK_BUSY_TICKS: u32 = 6;
 /// DST Wilson hunger drain rate (`75.0 / 480.0` hunger/sec).
 const WILSON_HUNGER_DRAIN_PER_SEC: f32 = 75.0 / 480.0;
 /// DST starvation health drain rate (`1.25` HP/sec at 0 hunger).
@@ -191,9 +195,33 @@ impl AuthEntity {
     }
 }
 
+/// Actual Build `768999` container slot capacity for worn body containers (`F-047`).
+#[inline]
+fn container_capacity(prefab: &str) -> usize {
+    match prefab {
+        "backpack" | "icepack" | "spicepack" | "seedpouch" => 8,
+        "piggyback" => 12,
+        "krampus_sack" => 14,
+        _ => 0,
+    }
+}
+
 #[inline]
 fn is_backpack_prefab(prefab: &str) -> bool {
-    prefab == "backpack" || prefab == "krampus_sack"
+    container_capacity(prefab) > 0
+}
+
+/// Build `768999` `tuning.lua:1827-1865` max armor durability (`150 * N * 0.7`, `F-039`).
+#[inline]
+fn armor_max_durability(prefab: &str) -> f32 {
+    match prefab {
+        "armorwood" | "footballhat" => 315.0,
+        "armorgrass" => 157.5,
+        "armormarble" => 735.0,
+        "armorruins" => 1260.0,
+        "ruinshat" => 840.0,
+        _ => 315.0,
+    }
 }
 
 #[inline]
@@ -359,7 +387,16 @@ struct WorkerEnv {
     max_episode_steps: u32,
     ticks_per_step: u32,
     player_vel: Vec3,
-    darkness_ticks: u32,
+    /// Continuous unlit observation counter exported in `self_obs[28]` (`F-040`).
+    observed_darkness_ticks: u32,
+    /// Charlie strike scheduler (`F-040`; resets on light, nightvision, or strike).
+    charlie_timer_ticks: u32,
+    /// Remaining Wilson attack cooldown ticks (`TUNING.WILSON_ATTACK_PERIOD = 12`, `F-009`).
+    player_attack_cd_ticks: u32,
+    /// Remaining Wilson attack swing busy window ticks (`6` ticks, `F-009`).
+    player_attack_busy_ticks: u32,
+    /// Target GUID locked for the current attack swing (`F-009`).
+    player_attack_target: Option<Guid>,
     next_guid: u32,
 
     // Authoritative simulation state (NEVER overwritten by ObsDelayRing, NEVER pruned by obs range!).
@@ -421,7 +458,11 @@ impl WorkerEnv {
             max_episode_steps,
             ticks_per_step: ticks_per_step.max(1),
             player_vel: Vec3::ZERO,
-            darkness_ticks: 0,
+            observed_darkness_ticks: 0,
+            charlie_timer_ticks: 0,
+            player_attack_cd_ticks: 0,
+            player_attack_busy_ticks: 0,
+            player_attack_target: None,
             next_guid: 500,
             auth_player: ClientPlayerSnap::default(),
             auth_inv: vec![None; NATIVE_V1_MAX_INV_SLOTS],
@@ -449,12 +490,13 @@ impl WorkerEnv {
         self.overflow_storage.insert(backpack_guid, slots);
     }
 
-    fn restore_overflow(&mut self, backpack_guid: Guid) {
+    fn restore_overflow(&mut self, backpack_guid: Guid, capacity: usize) {
+        let cap = capacity.min(14);
         for ov in &mut self.auth_inv[18..32] {
             *ov = None;
         }
         if let Some(slots) = self.overflow_storage.remove(&backpack_guid) {
-            for (k, opt_item) in slots.into_iter().enumerate() {
+            for (k, opt_item) in slots.into_iter().take(cap).enumerate() {
                 if let Some(mut item) = opt_item {
                     refresh_inv_actions(&mut item, 18 + k);
                     self.auth_inv[18 + k] = Some(item);
@@ -471,7 +513,11 @@ impl WorkerEnv {
         self.tick = 0;
         self.step_count = 0;
         self.player_vel = Vec3::ZERO;
-        self.darkness_ticks = 0;
+        self.observed_darkness_ticks = 0;
+        self.charlie_timer_ticks = 0;
+        self.player_attack_cd_ticks = 0;
+        self.player_attack_busy_ticks = 0;
+        self.player_attack_target = None;
         self.next_guid = 500;
         self.auth_inv = vec![None; NATIVE_V1_MAX_INV_SLOTS];
         self.overflow_storage.clear();
@@ -954,13 +1000,22 @@ impl WorkerEnv {
             || will_free_main_slot
     }
 
+    fn current_overflow_capacity(&self) -> usize {
+        self.auth_inv[2]
+            .as_ref()
+            .map(|b| container_capacity(&b.prefab))
+            .unwrap_or(0)
+    }
+
     fn recompute_slot_counts_and_recipes(&mut self) {
         let free_main = self.auth_inv[3..18].iter().filter(|s| s.is_none()).count() as u8;
-        let has_ov = self.auth_inv[2]
-            .as_ref()
-            .is_some_and(|b| is_backpack_prefab(&b.prefab));
+        let ov_cap = self.current_overflow_capacity();
+        let has_ov = ov_cap > 0;
         let free_ov = if has_ov {
-            self.auth_inv[18..32].iter().filter(|s| s.is_none()).count() as u8
+            self.auth_inv[18..18 + ov_cap]
+                .iter()
+                .filter(|s| s.is_none())
+                .count() as u8
         } else {
             0
         };
@@ -974,51 +1029,119 @@ impl WorkerEnv {
             .flatten()
             .any(|s| s.has_nightvision && s.pct > 0.0);
 
+        let can_act = self.auth_player.alive
+            && !self.auth_player.is_ghost
+            && !self.auth_player.busy
+            && !self.auth_player.frozen
+            && !self.auth_player.electrocuted;
         let buildable: Vec<bool> = self
             .auth_recipes
             .iter()
-            .map(|rec| self.can_craft_recipe(&rec.name))
+            .map(|rec| can_act && self.can_craft_recipe(&rec.name))
             .collect();
         for (rec, ok) in self.auth_recipes.iter_mut().zip(buildable) {
             rec.can_build = ok;
         }
     }
 
-    /// Applies armor-mitigated damage to Wilson, degrading equipped head/body armor (`F-009`).
+    /// Applies Build `768999` `components/inventory.lua:433-453` armor stacking (`F-039`):
+    /// - Absorbed fraction = `max(absorb_i)` across active equipped armor pieces (NOT multiplicative!).
+    /// - HP damage = `raw_dmg * (1.0 - max_absorb)`.
+    /// - Total absorbed wear (`raw_dmg * max_absorb`) is split proportionally across active pieces:
+    ///   `wear_i = total_absorbed * (absorb_i / sum_absorb)`.
     fn apply_damage_to_player(&mut self, raw_dmg: f32, reward: &mut f32) {
         if !self.auth_player.alive || raw_dmg <= 0.0 {
             return;
         }
-        let mut remaining = raw_dmg;
-        // DST applies equipped armor absorption multiplicatively across head/body slots.
+        let mut active: Vec<(usize, f32)> = Vec::with_capacity(2);
+        let mut max_absorb = 0.0f32;
+        let mut sum_absorb = 0.0f32;
         for slot_idx in [1usize, 2usize] {
-            if let Some(armor) = self.auth_inv[slot_idx].as_mut() {
+            if let Some(armor) = self.auth_inv[slot_idx].as_ref() {
                 if armor.armor_absorb > 0.0 && armor.pct > 0.0 {
                     let absorb = armor.armor_absorb.clamp(0.0, 0.99);
-                    let absorbed = remaining * absorb;
-                    remaining -= absorbed;
-                    armor.pct = (armor.pct - (absorbed / 450.0)).max(0.0);
+                    active.push((slot_idx, absorb));
+                    max_absorb = max_absorb.max(absorb);
+                    sum_absorb += absorb;
+                }
+            }
+        }
+        let total_absorbed = raw_dmg * max_absorb;
+        let hp_dmg = raw_dmg - total_absorbed;
+        if sum_absorb > 0.0 {
+            for (slot_idx, absorb) in active {
+                let wear = total_absorbed * (absorb / sum_absorb);
+                if let Some(armor) = self.auth_inv[slot_idx].as_mut() {
+                    let max_cond = armor_max_durability(&armor.prefab);
+                    armor.pct = (armor.pct - (wear / max_cond)).max(0.0);
                     if armor.pct <= 0.0 {
                         self.auth_inv[slot_idx] = None;
                     }
                 }
             }
         }
-        self.auth_player.hp = (self.auth_player.hp - remaining).max(0.0);
-        *reward -= remaining * 0.01;
+        self.auth_player.hp = (self.auth_player.hp - hp_dmg).max(0.0);
+        *reward -= hp_dmg * 0.01;
         if self.auth_player.hp <= 0.0 {
             self.auth_player.hp = 0.0;
             self.auth_player.alive = false;
             self.player_vel = Vec3::ZERO;
             self.auth_player.moving = false;
+            self.player_attack_busy_ticks = 0;
+            self.player_attack_target = None;
+            self.auth_player.attacking = false;
+            self.auth_player.busy = false;
             *reward -= 5.0;
         }
     }
 
-    /// Advances 1 authoritative 30 Hz tick of enemy AI/combat, hunger, fuel drain, and darkness (`F-009`).
+    /// Advances 1 authoritative 30 Hz tick of player attack swing/cooldown, enemy AI/combat,
+    /// hunger, fuel drain, and darkness/Charlie (`F-009`, `F-039`, `F-040`).
     fn advance_combat_and_survival_tick(&mut self, reward: &mut f32) {
         if !self.auth_player.alive {
             return;
+        }
+
+        // 0. Player melee attack cooldown & 6-tick attack swing resolution (`F-009`).
+        self.player_attack_cd_ticks = self.player_attack_cd_ticks.saturating_sub(1);
+        if self.player_attack_busy_ticks > 0 {
+            self.player_attack_busy_ticks -= 1;
+            if self.player_attack_busy_ticks == 0 {
+                self.auth_player.attacking = false;
+                self.auth_player.busy = false;
+                if let Some(tgt) = self.player_attack_target.take() {
+                    let weapon_dmg = self.auth_inv[0]
+                        .as_ref()
+                        .map(|w| w.weapon_dmg.max(10.0))
+                        .unwrap_or(10.0);
+                    if let Some(ae) = self
+                        .auth_entities
+                        .iter_mut()
+                        .find(|e| e.snap.guid == tgt && e.hp.is_some_and(|hp| hp > 0.0))
+                    {
+                        let d = (ae.snap.x - self.auth_player.x)
+                            .hypot(ae.snap.z - self.auth_player.z);
+                        if d <= 2.5 + ae.snap.phys_radius + 0.5 {
+                            ae.snap.is_aggroed = true;
+                            let new_hp = (ae.hp.unwrap() - weapon_dmg).max(0.0);
+                            ae.hp = Some(new_hp);
+                            *reward += weapon_dmg * 0.01;
+                            if new_hp <= 0.0 {
+                                ae.snap.is_dead_or_corpse = true;
+                                ae.snap.is_aggroed = false;
+                                ae.snap.attacking = false;
+                                ae.snap.moving = false;
+                                ae.snap.vx = 0.0;
+                                ae.snap.vz = 0.0;
+                                ae.attack_telegraph_ticks = 0;
+                                ae.snap.primary_action = None;
+                                ae.snap.primary_kind = PrimaryActionKind::None;
+                                *reward += 5.0;
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // 1. Hunger & starvation.
@@ -1031,6 +1154,10 @@ impl WorkerEnv {
                 self.auth_player.alive = false;
                 self.player_vel = Vec3::ZERO;
                 self.auth_player.moving = false;
+                self.player_attack_busy_ticks = 0;
+                self.player_attack_target = None;
+                self.auth_player.attacking = false;
+                self.auth_player.busy = false;
                 *reward -= 5.0;
                 return;
             }
@@ -1059,7 +1186,7 @@ impl WorkerEnv {
             }
         }
 
-        // 3. Darkness & Charlie strike (`100` HP damage every `120` continuous pitch-dark ticks).
+        // 3. Darkness observation (`F-040` continuous unlit ticks) & Charlie scheduler (`120` ticks).
         self.rebuild_lights();
         let has_nv = self
             .auth_inv
@@ -1069,12 +1196,17 @@ impl WorkerEnv {
             .any(|s| s.has_nightvision && s.pct > 0.0);
         let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
         let in_light = self.lights.get_light_at_point(ppos) > NATIVE_V1_LIGHT_CUTOFF;
-        if in_light || has_nv {
-            self.darkness_ticks = 0;
+        if in_light {
+            self.observed_darkness_ticks = 0;
         } else {
-            self.darkness_ticks = self.darkness_ticks.saturating_add(1);
-            if self.darkness_ticks >= CHARLIE_DARK_STRIKE_TICKS {
-                self.darkness_ticks = 0;
+            self.observed_darkness_ticks = self.observed_darkness_ticks.saturating_add(1);
+        }
+        if in_light || has_nv {
+            self.charlie_timer_ticks = 0;
+        } else {
+            self.charlie_timer_ticks = self.charlie_timer_ticks.saturating_add(1);
+            if self.charlie_timer_ticks >= CHARLIE_DARK_STRIKE_TICKS {
+                self.charlie_timer_ticks = 0;
                 self.auth_player.sanity = (self.auth_player.sanity - 20.0).max(0.0);
                 self.apply_damage_to_player(100.0, reward);
                 if !self.auth_player.alive {
@@ -1190,8 +1322,10 @@ impl WorkerEnv {
         self.auth_player.on_road = self.roads.is_on_road(&self.map, ppos.x, ppos.z);
         self.auth_player.light_val = self.lights.get_light_at_point(ppos);
         self.auth_player.in_light = self.auth_player.light_val > NATIVE_V1_LIGHT_CUTOFF;
-        self.auth_player.darkness_ticks = self.darkness_ticks;
-        self.auth_player.vis_radius = if dark_vision {
+        self.auth_player.darkness_ticks = self.observed_darkness_ticks;
+        self.auth_player.vis_radius = if self.auth_player.inked {
+            0.0
+        } else if dark_vision {
             20.0
         } else if self.auth_player.in_light {
             (self.auth_player.light_val.clamp(0.0, 2.0) * 10.0).max(4.0)
@@ -1212,11 +1346,17 @@ impl WorkerEnv {
         proj_player.sanity = quantize_ushort_vital(proj_player.sanity);
         proj_player.sanity_max = quantize_ushort_vital(proj_player.sanity_max).max(1.0);
 
-        // Quantize projected inventory condition fractions matching `inventoryitem_classified.lua` (`F-005`).
+        // Quantize projected inventory condition fractions matching `inventoryitem_classified.lua` (`F-005`),
+        // enforcing actual container slot capacity `18..18+ov_cap` (`F-047`).
+        let ov_cap = self.current_overflow_capacity();
         let proj_inv: Vec<Option<ClientInvSlot>> = self
             .auth_inv
             .iter()
-            .map(|opt| {
+            .enumerate()
+            .map(|(slot_idx, opt)| {
+                if slot_idx >= 18 + ov_cap {
+                    return None;
+                }
                 opt.as_ref().map(|slot| {
                     let mut s = slot.clone();
                     s.pct = if s.is_edible && !s.is_equippable && s.accepts_fuel_tags.is_empty() {
@@ -1231,8 +1371,8 @@ impl WorkerEnv {
 
         let equipped_tool_mask = proj_inv[0].as_ref().map(|w| w.tool_mask).unwrap_or(0);
 
-        // Filter authoritative entities by locked `34.0u` XZ range + darkness/nightvision (`F-004`, `F-024`),
-        // then sort by engine-native 2-tier priority BEFORE truncating to 32 slots!
+        // Filter authoritative entities by locked `34.0u` XZ range + Build 768999 `CanEntitySeePoint`
+        // (`F-004`, `F-024`), then sort by engine-native 2-tier priority BEFORE truncating to 32 slots!
         let max_range_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE);
         let mut visible: Vec<(u8, f64, u32, ClientEntitySnap)> = Vec::new();
         let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
@@ -1245,7 +1385,7 @@ impl WorkerEnv {
             if dist > max_range_f64 {
                 continue;
             }
-            if !ZeroCheatView::can_see_point_with_nv(&self.lights, ppos, epos, dark_vision) {
+            if !ZeroCheatView::can_see_point_for_player(&self.lights, &self.auth_player, epos) {
                 continue;
             }
             if ae.snap.is_obstacle {
@@ -1277,7 +1417,7 @@ impl WorkerEnv {
         let entities: Vec<ClientEntitySnap> = visible.into_iter().map(|(_, _, _, e)| e).collect();
 
         let clr8 = ZeroCheatView::compute_clr8(&self.map, ppos.x, ppos.z, &local_obstacles);
-        let light8 = ZeroCheatView::compute_light8(&self.lights, ppos.x, ppos.z, dark_vision);
+        let light8 = ZeroCheatView::compute_light8_for_player(&self.lights, &self.auth_player);
         let web8 = ZeroCheatView::compute_web8(
             &self.map,
             &self.creep,
@@ -1313,7 +1453,20 @@ impl WorkerEnv {
                 continue;
             };
             if let Some(ref eq_act) = slot.equip_action {
-                if !(i < 3 && slot.prevent_unequipping) {
+                let allowed = if i < 3 {
+                    !slot.prevent_unequipping
+                } else if slot.equip_restricted {
+                    false
+                } else {
+                    slot.equip_slot
+                        .equipped_slot_index()
+                        .is_none_or(|dst| {
+                            !proj_inv[dst]
+                                .as_ref()
+                                .is_some_and(|cur| cur.prevent_unequipping)
+                        })
+                };
+                if allowed {
                     masks.inv_equip_mask[i] = 1;
                     masks.inv_equip_actions[i] = Some(eq_act.clone());
                 }
@@ -1386,14 +1539,54 @@ impl WorkerEnv {
     }
 
     fn find_free_overflow_slot(&self) -> Option<usize> {
-        let has_ov = self.auth_inv[2]
-            .as_ref()
-            .is_some_and(|b| is_backpack_prefab(&b.prefab));
-        if has_ov {
-            (18..32).find(|&i| self.auth_inv[i].is_none())
+        let ov_cap = self.current_overflow_capacity();
+        if ov_cap > 0 {
+            (18..18 + ov_cap).find(|&i| self.auth_inv[i].is_none())
         } else {
             None
         }
+    }
+
+    fn spawn_dropped_item_entity(&mut self, mut dropped_item: ClientInvSlot, dropped_guid: Guid) {
+        dropped_item.guid = dropped_guid;
+        dropped_item.light_active = false;
+        if dropped_item.light_radius <= 0.0 {
+            dropped_item.light_radius = default_item_light_radius(&dropped_item.prefab);
+        }
+        let mut ent = mk_entity_snap(
+            dropped_guid,
+            &dropped_item.prefab,
+            self.auth_player.x,
+            self.auth_player.z,
+            0.3,
+        );
+        ent.is_inventoryitem = true;
+        ent.accepts_fuel_type = dropped_item.accepts_fuel_type;
+        ent.accepts_fuel_tags = dropped_item.accepts_fuel_tags.clone();
+        ent.primary_action = Some("PICKUP".to_owned());
+        ent.primary_kind = PrimaryActionKind::Pickup;
+        let emitter = if dropped_item.prefab == "lantern" && dropped_item.pct > 0.0 {
+            ent.light_radius = 5.0;
+            ent.secondary_action = Some("TURNOFF".to_owned());
+            Some(LightEmitter {
+                guid: dropped_guid,
+                enabled: true,
+                pos: Vec3::new(self.auth_player.x, 0.0, self.auth_player.z),
+                radius: 1.4,
+                intensity: 0.65,
+                falloff: 0.7,
+                colour: [1.0, 0.9, 0.75],
+                disable_on_scene_removal: true,
+            })
+        } else {
+            None
+        };
+        let mut drop_ae = AuthEntity::new(ent);
+        drop_ae.fuel_pct = (!dropped_item.accepts_fuel_tags.is_empty()).then_some(dropped_item.pct);
+        drop_ae.player_dropped = true; // `F-010`: no drop/pickup farming!
+        drop_ae.light_emitter = emitter;
+        drop_ae.pickup_item = Some(dropped_item);
+        self.auth_entities.push(drop_ae);
     }
 
     fn find_free_storage_slot(&self) -> Option<usize> {
@@ -1428,6 +1621,13 @@ impl WorkerEnv {
         }
         match rpc {
             ClientRpc::DirectWalking { dx, dz } => {
+                // Walk-canceling an active melee swing aborts windup without resetting cooldown (`F-009`).
+                if self.player_attack_busy_ticks > 0 {
+                    self.player_attack_busy_ticks = 0;
+                    self.player_attack_target = None;
+                    self.auth_player.attacking = false;
+                    self.auth_player.busy = false;
+                }
                 let spd = if self.auth_player.on_web {
                     3.6
                 } else if self.auth_player.on_road {
@@ -1453,34 +1653,30 @@ impl WorkerEnv {
                 // Buffered world action stops any active direct walking (`F-012`).
                 self.stop_direct_walking();
                 if action == "ATTACK" {
-                    let weapon_dmg = self.auth_inv[0]
-                        .as_ref()
-                        .map(|w| w.weapon_dmg.max(10.0))
-                        .unwrap_or(10.0);
+                    // `F-009`: Enforce Build 768999 `WILSON_ATTACK_PERIOD` (12 ticks) and 6-tick swing window!
+                    if self.player_attack_cd_ticks > 0
+                        || self.player_attack_busy_ticks > 0
+                        || self.auth_player.busy
+                    {
+                        return;
+                    }
                     if let Some(ae) = self
                         .auth_entities
-                        .iter_mut()
+                        .iter()
                         .find(|e| e.snap.guid == tgt && e.hp.is_some_and(|hp| hp > 0.0))
                     {
-                        let d = (ae.snap.x - self.auth_player.x)
-                            .hypot(ae.snap.z - self.auth_player.z);
+                        let dx = ae.snap.x - self.auth_player.x;
+                        let dz = ae.snap.z - self.auth_player.z;
+                        let d = dx.hypot(dz);
                         if d <= 2.5 + ae.snap.phys_radius {
-                            ae.snap.is_aggroed = true;
-                            let new_hp = (ae.hp.unwrap() - weapon_dmg).max(0.0);
-                            ae.hp = Some(new_hp);
-                            *reward += weapon_dmg * 0.01;
-                            if new_hp <= 0.0 {
-                                ae.snap.is_dead_or_corpse = true;
-                                ae.snap.is_aggroed = false;
-                                ae.snap.attacking = false;
-                                ae.snap.moving = false;
-                                ae.snap.vx = 0.0;
-                                ae.snap.vz = 0.0;
-                                ae.attack_telegraph_ticks = 0;
-                                ae.snap.primary_action = None;
-                                ae.snap.primary_kind = PrimaryActionKind::None;
-                                *reward += 5.0;
+                            if d > 1e-4 {
+                                self.auth_player.rot_deg = (-dz).atan2(dx).to_degrees();
                             }
+                            self.player_attack_cd_ticks = WILSON_ATTACK_PERIOD_TICKS;
+                            self.player_attack_busy_ticks = WILSON_ATTACK_BUSY_TICKS;
+                            self.player_attack_target = Some(tgt);
+                            self.auth_player.attacking = true;
+                            self.auth_player.busy = true;
                         }
                     }
                 } else if action == "PICKUP" {
@@ -1608,17 +1804,24 @@ impl WorkerEnv {
             } => {
                 // Buffered world secondary action stops any active direct walking (`F-012`).
                 self.stop_direct_walking();
+                // `F-041`: Require interaction range (`<= 3.5u`) at arrival time for ground machine toggles!
                 if action == "TURNOFF" {
                     if let Some(ae) = self.auth_entities.iter_mut().find(|e| e.snap.guid == tgt) {
-                        if let Some(em) = ae.light_emitter.as_mut() {
-                            em.enabled = false;
+                        let d = (ae.snap.x - self.auth_player.x)
+                            .hypot(ae.snap.z - self.auth_player.z);
+                        if d <= 3.5 {
+                            if let Some(em) = ae.light_emitter.as_mut() {
+                                em.enabled = false;
+                            }
+                            ae.snap.light_radius = 0.0;
+                            ae.snap.secondary_action = Some("TURNON".to_owned());
                         }
-                        ae.snap.light_radius = 0.0;
-                        ae.snap.secondary_action = Some("TURNON".to_owned());
                     }
                 } else if action == "TURNON" {
                     if let Some(ae) = self.auth_entities.iter_mut().find(|e| e.snap.guid == tgt) {
-                        if ae.fuel_pct.unwrap_or(1.0) > 0.0 {
+                        let d = (ae.snap.x - self.auth_player.x)
+                            .hypot(ae.snap.z - self.auth_player.z);
+                        if d <= 3.5 && ae.fuel_pct.unwrap_or(1.0) > 0.0 {
                             if let Some(em) = ae.light_emitter.as_mut() {
                                 em.enabled = true;
                             }
@@ -1639,58 +1842,73 @@ impl WorkerEnv {
                 };
                 match action.as_str() {
                     "EQUIP" => {
-                        let eq_slot = self.auth_inv[idx]
+                        let (eq_slot, restricted) = self.auth_inv[idx]
                             .as_ref()
-                            .map(|s| s.equip_slot)
-                            .unwrap_or(EquipSlotKind::None);
-                        let target_idx = match eq_slot {
-                            EquipSlotKind::Hands => Some(0),
-                            EquipSlotKind::Head => Some(1),
-                            EquipSlotKind::Body => Some(2),
-                            _ => None,
+                            .map(|s| (s.equip_slot, s.equip_restricted))
+                            .unwrap_or((EquipSlotKind::None, false));
+                        if restricted {
+                            return;
+                        }
+                        let Some(dst) = eq_slot.equipped_slot_index() else {
+                            return;
                         };
-                        if let Some(dst) = target_idx {
-                            if dst != idx {
-                                // Prevent swapping out a locked equipped item (`F-008`).
-                                if self.auth_inv[dst]
-                                    .as_ref()
-                                    .is_some_and(|cur| cur.prevent_unequipping)
-                                {
-                                    return;
-                                }
-                                // Stash currently worn backpack contents before swapping (`F-011`).
-                                if dst == 2 {
-                                    if let Some(old_bp_guid) = self.auth_inv[2]
-                                        .as_ref()
-                                        .filter(|b| is_backpack_prefab(&b.prefab))
-                                        .map(|b| b.guid)
-                                    {
-                                        self.stash_overflow(old_bp_guid);
-                                    }
-                                }
-                                self.auth_inv.swap(dst, idx);
-                                if let Some(s) = self.auth_inv[dst].as_mut() {
-                                    // `F-013`: any light-emitting item (`lantern`, `minerhat`, `torch`)
-                                    // activates on equip when `pct > 0`!
-                                    if s.light_radius > 0.0 {
-                                        s.light_active = s.pct > 0.0;
-                                    }
-                                    refresh_inv_actions(s, dst);
-                                }
-                                if let Some(s) = self.auth_inv[idx].as_mut() {
-                                    s.light_active = false;
-                                    refresh_inv_actions(s, idx);
-                                }
-                                // Restore newly equipped backpack's saved overflow slots (`F-011`).
-                                if dst == 2 {
-                                    if let Some(new_bp_guid) = self.auth_inv[2]
-                                        .as_ref()
-                                        .filter(|b| is_backpack_prefab(&b.prefab))
-                                        .map(|b| b.guid)
-                                    {
-                                        self.restore_overflow(new_bp_guid);
-                                    }
-                                }
+                        if dst == idx {
+                            return;
+                        }
+                        // Prevent swapping out a locked equipped item (`F-008`).
+                        if self.auth_inv[dst]
+                            .as_ref()
+                            .is_some_and(|cur| cur.prevent_unequipping)
+                        {
+                            return;
+                        }
+                        // `F-011`: Extract incoming item FIRST BEFORE stashing old backpack overflow,
+                        // so body items stored inside overflow (`idx >= 18`) are never swallowed!
+                        let Some(mut incoming) = self.auth_inv[idx].take() else {
+                            return;
+                        };
+                        let prev_opt = self.auth_inv[dst].take();
+                        if dst == 2 {
+                            if let Some(old_bp_guid) = prev_opt
+                                .as_ref()
+                                .filter(|b| is_backpack_prefab(&b.prefab))
+                                .map(|b| b.guid)
+                            {
+                                self.stash_overflow(old_bp_guid);
+                            }
+                        }
+                        // `F-013`: Any light-emitting item (`lantern`, `minerhat`, `torch`)
+                        // activates on equip when `pct > 0`!
+                        if incoming.light_radius > 0.0 {
+                            incoming.light_active = incoming.pct > 0.0;
+                        }
+                        refresh_inv_actions(&mut incoming, dst);
+                        let new_bp_restore = if dst == 2 && is_backpack_prefab(&incoming.prefab) {
+                            Some((incoming.guid, container_capacity(&incoming.prefab)))
+                        } else {
+                            None
+                        };
+                        self.auth_inv[dst] = Some(incoming);
+                        if let Some((new_bp_guid, cap)) = new_bp_restore {
+                            self.restore_overflow(new_bp_guid, cap);
+                        }
+                        if let Some(mut prev) = prev_opt {
+                            prev.light_active = false;
+                            let dest_slot = if idx < 18 && self.auth_inv[idx].is_none() {
+                                Some(idx)
+                            } else if let Some(main_free) = self.find_free_main_slot() {
+                                Some(main_free)
+                            } else if !is_backpack_prefab(&prev.prefab) {
+                                self.find_free_overflow_slot()
+                            } else {
+                                None
+                            };
+                            if let Some(s_idx) = dest_slot {
+                                refresh_inv_actions(&mut prev, s_idx);
+                                self.auth_inv[s_idx] = Some(prev);
+                            } else {
+                                let p_guid = prev.guid;
+                                self.spawn_dropped_item_entity(prev, p_guid);
                             }
                         }
                     }
@@ -1767,48 +1985,8 @@ impl WorkerEnv {
                     }
                 }
                 let mut dropped_item = slot.clone();
-                dropped_item.guid = dropped_guid;
                 dropped_item.count = if drop_one { 1 } else { slot.count };
-                dropped_item.light_active = false;
-                if dropped_item.light_radius <= 0.0 {
-                    dropped_item.light_radius = default_item_light_radius(&dropped_item.prefab);
-                }
-
-                let mut ent = mk_entity_snap(
-                    dropped_guid,
-                    &slot.prefab,
-                    self.auth_player.x,
-                    self.auth_player.z,
-                    0.3,
-                );
-                ent.is_inventoryitem = true;
-                ent.accepts_fuel_type = slot.accepts_fuel_type;
-                ent.accepts_fuel_tags = slot.accepts_fuel_tags.clone();
-                ent.primary_action = Some("PICKUP".to_owned());
-                ent.primary_kind = PrimaryActionKind::Pickup;
-                // In DST, dropping a torch extinguishes it; a fueled lantern stays lit on ground!
-                let emitter = if slot.prefab == "lantern" && slot.pct > 0.0 {
-                    ent.light_radius = 5.0;
-                    ent.secondary_action = Some("TURNOFF".to_owned());
-                    Some(LightEmitter {
-                        guid: dropped_guid,
-                        enabled: true,
-                        pos: Vec3::new(self.auth_player.x, 0.0, self.auth_player.z),
-                        radius: 1.4,
-                        intensity: 0.65,
-                        falloff: 0.7,
-                        colour: [1.0, 0.9, 0.75],
-                        disable_on_scene_removal: true,
-                    })
-                } else {
-                    None
-                };
-                let mut drop_ae = AuthEntity::new(ent);
-                drop_ae.fuel_pct = (!slot.accepts_fuel_tags.is_empty()).then_some(slot.pct);
-                drop_ae.player_dropped = true; // `F-010`: no drop/pickup farming!
-                drop_ae.light_emitter = emitter;
-                drop_ae.pickup_item = Some(dropped_item);
-                self.auth_entities.push(drop_ae);
+                self.spawn_dropped_item_entity(dropped_item, dropped_guid);
             }
             ClientRpc::ControllerUseItemOnItemFromInvTile {
                 action,
@@ -2282,5 +2460,254 @@ impl SimPool {
             .for_each(|(((env, obs), ids), mask_row)| {
                 env.write_encoded(obs, ids, mask_row);
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn f009_player_attack_cooldown_and_busy_window_block_multi_hit_in_same_tick() {
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::SpiderCombat,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        // Move spider adjacent to Wilson at (1.5, 0) for immediate melee range.
+        env.auth_entities[0].snap.x = 1.5;
+        env.auth_entities[0].snap.z = 0.0;
+        let sp_guid = env.auth_entities[0].snap.guid;
+        let mut rew = 0.0f32;
+
+        // Dispatch 4 ATTACK RPCs on the SAME tick -> ONLY the 1st starts a 6-tick swing;
+        // HP stays 100.0 until swing finishes, and only 1 hit (27.2 dmg) lands!
+        for _ in 0..4 {
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 1.5,
+                    z: 0.0,
+                    target: Some(sp_guid),
+                },
+                &mut rew,
+            );
+        }
+        assert!(env.auth_player.attacking && env.auth_player.busy);
+        assert_eq!(env.player_attack_cd_ticks, WILSON_ATTACK_PERIOD_TICKS);
+        assert_eq!(env.player_attack_busy_ticks, WILSON_ATTACK_BUSY_TICKS);
+        assert_eq!(env.auth_entities[0].hp, Some(100.0));
+
+        // After 5 ticks, swing still hasn't landed; after tick 6, exactly ONE 27.2-dmg hit lands!
+        for _ in 0..5 {
+            env.advance_combat_and_survival_tick(&mut rew);
+            assert_eq!(env.auth_entities[0].hp, Some(100.0));
+        }
+        env.advance_combat_and_survival_tick(&mut rew);
+        let hp_after_1 = env.auth_entities[0].hp.unwrap();
+        assert!((hp_after_1 - (100.0 - 27.2)).abs() < 1e-4);
+        assert!(!env.auth_player.attacking && !env.auth_player.busy);
+        assert!(env.player_attack_cd_ticks > 0);
+
+        // Attempt another attack immediately while still on cooldown -> MUST be ignored!
+        env.apply_rpc(
+            ClientRpc::LeftClick {
+                action: "ATTACK".to_owned(),
+                x: 1.5,
+                z: 0.0,
+                target: Some(sp_guid),
+            },
+            &mut rew,
+        );
+        assert_eq!(env.player_attack_busy_ticks, 0);
+        assert!(!env.auth_player.attacking);
+    }
+
+    #[test]
+    fn f011_overflow_origin_body_swap_preserves_both_items_and_backpack_contents() {
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::OverworldSurvival,
+            7,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        let bp_guid = env.auth_inv[2].as_ref().unwrap().guid;
+        assert_eq!(env.auth_inv[18].as_ref().unwrap().prefab, "dragonpie");
+
+        // Place an `armorwood` inside backpack overflow slot 19!
+        let armor_guid = env.alloc_guid();
+        let mut armor = mk_inv_slot(armor_guid, InvSlotKind::Overflow, "armorwood");
+        armor.is_equippable = true;
+        armor.equip_slot = EquipSlotKind::Body;
+        armor.armor_absorb = 0.8;
+        refresh_inv_actions(&mut armor, 19);
+        env.auth_inv[19] = Some(armor);
+
+        // Case 1: Equip `armorwood` from overflow slot 19 while main has free slots.
+        let mut rew = 0.0f32;
+        env.apply_rpc(
+            ClientRpc::UseItemFromInvTile {
+                action: "EQUIP".to_owned(),
+                item_guid: armor_guid,
+            },
+            &mut rew,
+        );
+        assert_eq!(
+            env.auth_inv[2].as_ref().map(|s| s.guid),
+            Some(armor_guid),
+            "F-011: armorwood from overflow must occupy body slot 2"
+        );
+        let bp_main_idx = env
+            .auth_inv[3..18]
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.guid == bp_guid))
+            .map(|k| k + 3)
+            .expect("F-011: old backpack must move to a free main slot");
+        assert!(env.auth_inv[18].is_none() && env.auth_inv[19].is_none());
+
+        // Re-equip backpack from main -> armorwood moves to main, dragonpie restored, NO duplicate armorwood!
+        env.apply_rpc(
+            ClientRpc::UseItemFromInvTile {
+                action: "EQUIP".to_owned(),
+                item_guid: bp_guid,
+            },
+            &mut rew,
+        );
+        assert_eq!(env.auth_inv[2].as_ref().map(|s| s.guid), Some(bp_guid));
+        assert_eq!(env.auth_inv[bp_main_idx].as_ref().map(|s| s.guid), Some(armor_guid));
+        assert_eq!(
+            env.auth_inv[18].as_ref().map(|s| s.prefab.as_str()),
+            Some("dragonpie")
+        );
+        assert!(env.auth_inv[19].is_none());
+
+        // Case 2: Fill ALL main slots 3..18, move armorwood back to overflow slot 19, and equip it ->
+        // armorwood equips cleanly into slot 2, old backpack drops cleanly at player feet preserving dragonpie!
+        let armor_back = env.auth_inv[bp_main_idx].take().unwrap();
+        env.auth_inv[19] = Some(armor_back);
+        for slot_i in 3..18 {
+            if env.auth_inv[slot_i].is_none() {
+                let g = env.alloc_guid();
+                env.auth_inv[slot_i] = Some(mk_inv_slot(g, InvSlotKind::Main, "flint"));
+            }
+        }
+        env.apply_rpc(
+            ClientRpc::UseItemFromInvTile {
+                action: "EQUIP".to_owned(),
+                item_guid: armor_guid,
+            },
+            &mut rew,
+        );
+        assert_eq!(env.auth_inv[2].as_ref().map(|s| s.guid), Some(armor_guid));
+        assert!(
+            env.auth_entities.iter().any(|e| e.snap.guid == bp_guid),
+            "F-011: displaced backpack with full main inv must drop cleanly on ground"
+        );
+        assert!(
+            env.overflow_storage
+                .get(&bp_guid)
+                .is_some_and(|slots| slots[0].as_ref().is_some_and(|i| i.prefab == "dragonpie")),
+            "F-011: dropped backpack must preserve dragonpie in GUID-keyed overflow_storage"
+        );
+    }
+
+    #[test]
+    fn f039_armor_stacking_matches_build_768999_max_absorb_and_proportional_wear() {
+        // 2-piece stacking (footballhat 80% + armorwood 80%) on 20 dmg -> 4.0 HP dmg & 8.0 wear each!
+        let mut env2 = WorkerEnv::new(
+            0,
+            PoolScenario::SpiderCombat,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        let mut rew = 0.0f32;
+        env2.apply_damage_to_player(20.0, &mut rew);
+        assert!((env2.auth_player.hp - 146.0).abs() < 1e-4, "expected 4.0 HP dmg, got {}", 150.0 - env2.auth_player.hp);
+        let expected_pct_2 = 1.0 - (8.0 / 315.0);
+        assert!((env2.auth_inv[1].as_ref().unwrap().pct - expected_pct_2).abs() < 1e-5);
+        assert!((env2.auth_inv[2].as_ref().unwrap().pct - expected_pct_2).abs() < 1e-5);
+
+        // 1-piece (footballhat 80% only) on 20 dmg -> 4.0 HP dmg & full 16.0 wear on head!
+        let mut env1 = WorkerEnv::new(
+            0,
+            PoolScenario::SpiderCombat,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        env1.auth_inv[2] = None;
+        env1.apply_damage_to_player(20.0, &mut rew);
+        assert!((env1.auth_player.hp - 146.0).abs() < 1e-4);
+        let expected_pct_1 = 1.0 - (16.0 / 315.0);
+        assert!((env1.auth_inv[1].as_ref().unwrap().pct - expected_pct_1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn f047_backpack_enforces_exact_8_slot_capacity_and_rejects_9th_item() {
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::OverworldSurvival,
+            7,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        // 8-slot backpack with 1 dragonpie in slot 18 -> exact 7 free overflow slots!
+        assert_eq!(env.delivered_view.player.free_overflow_slots, 7);
+
+        // Fill all remaining main slots 3..18 and remaining 7 backpack slots 19..26.
+        for i in 3..18 {
+            if env.auth_inv[i].is_none() {
+                let g = env.alloc_guid();
+                env.auth_inv[i] = Some(mk_inv_slot(g, InvSlotKind::Main, "flint"));
+            }
+        }
+        for i in 19..26 {
+            let g = env.alloc_guid();
+            env.auth_inv[i] = Some(mk_inv_slot(g, InvSlotKind::Overflow, "flint"));
+        }
+        let view = env.project_live_view();
+        assert_eq!(view.player.free_main_slots, 0);
+        assert_eq!(view.player.free_overflow_slots, 0);
+        assert!(env.find_free_storage_slot().is_none());
+
+        // Attempt to PICKUP nearby flint (9th overflow item!) -> MUST NOT occupy slot 26..32!
+        let fl_guid = env
+            .auth_entities
+            .iter()
+            .find(|e| e.snap.prefab == "flint")
+            .unwrap()
+            .snap
+            .guid;
+        let fl_ae = env
+            .auth_entities
+            .iter_mut()
+            .find(|e| e.snap.guid == fl_guid)
+            .unwrap();
+        fl_ae.snap.x = 0.5;
+        fl_ae.snap.z = 0.0;
+        let mut rew = 0.0f32;
+        env.apply_rpc(
+            ClientRpc::LeftClick {
+                action: "PICKUP".to_owned(),
+                x: 0.5,
+                z: 0.0,
+                target: Some(fl_guid),
+            },
+            &mut rew,
+        );
+        assert!(
+            env.auth_entities.iter().any(|e| e.snap.guid == fl_guid),
+            "F-047: 9th item must remain on ground when 8-slot backpack + main are full"
+        );
+        assert!(env.auth_inv[26..32].iter().all(|s| s.is_none()));
     }
 }

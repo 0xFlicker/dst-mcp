@@ -11,9 +11,9 @@
 `dst_native_v1` retires all scenario-specific hardcoded action vocabularies (`combat_v2` 44 verbs, `ag_v2` 18 verbs) and hardcoded item/food/mob whitelists (`COMBAT_QUICK_HEALS`, `COMBAT_MEAT_HEALS`, `COMBAT_GLOW_FOODS`, `SPECIES_NAME_TO_ID`, fixed per-item inventory counters). Every observation, hash identifier, legal action mask, and outgoing RPC maps directly onto native Don't Starve Together Build `768999` client semantics:
 
 1. **Zero-Cheat Client Parity (`ZeroCheatView`)**:
-   - Entities are strictly limited to client-replicated, visible, non-limbo, non-`CLASSIFIED`, non-`NOCLICK`, non-`FX`, non-`DECOR` world entities within **`34.0u`** XZ Euclidean range (`DEFAULT_ENTITY_OBS_RANGE = 34.0`) that satisfy Build `768999`'s exact client visibility predicate (`CanEntitySeePoint` in `simutil.lua:541-550`: visible iff `has_nightvision || is_ghost || is_day || light_at_point > 0.05` — **zero** unconditional dark proximity exception!).
-   - **Replicated quantization parity:** Player vitals match Build `768999` `player_classified` integer buckets (`ceil` clamped `0..=65535` for hp/maxhp/hunger/maxhunger/sanity/maxsanity/moisture/maxmoisture; rounded integer degrees for temperature), and carried-item condition `pct` matches `inventoryitem_classified` buckets (`percentused` quantized to 100 buckets `[0..=100]/100`; `perish` quantized to 62 buckets `[0..=62]/62`) **before** feature encoding and before `ADDFUEL` `pct < 1.0` mask evaluation.
-   - **Never exposed to the actor:** hidden mob HP, hidden mob max HP, mob attack cooldowns, server brain state, chase timers, PRNG state, unrevealed map tiles, hidden container contents, unquantized sub-bucket vitals/condition, or unreplicated ground-entity `fuel_pct` (`percentused` is only replicated on carried `inventoryitem_classified`, never on ground structures/items; ground `light_radius` and replicated `<FUELTYPE>_fueled` tags are the honest client signals).
+   - Entities are strictly limited to client-replicated, visible (`entity:IsVisible()`), unparented (`entity:GetParent() == nil`), non-limbo, non-`CLASSIFIED`, non-`NOCLICK`, non-`FX`, non-`DECOR` world entities within **`34.0u`** XZ Euclidean range (`DEFAULT_ENTITY_OBS_RANGE = 34.0`) that satisfy Build `768999`'s exact client visibility predicate (`CanEntitySeePoint` in `simutil.lua:541-549`, `tuning.lua:105` `DARK_CUTOFF = 0`, `NATIVE_V1_LIGHT_CUTOFF = 0.0`): returns `false` if `inked` (`inkable.inked`); returns `false` if in sandstorm/moonstorm without storm-vision goggles (`in_storm_without_vision`) and `dist_sq >= 25.0` (`>= 5.0u`, Build `768999` `tuning.lua:3341` `SANDSTORM_VISION_RANGE_SQ = 25`); otherwise visible iff `has_nightvision || is_ghost || light_at_point > 0.0` — **zero** unconditional dark proximity exception!
+   - **Replicated quantization parity:** Player vitals match Build `768999` `player_classified` integer buckets (`ceil` clamped `0..=65535` for hp/maxhp/hunger/maxhunger/sanity/maxsanity/moisture/maxmoisture; rounded integer degrees for temperature), carried-item condition `pct` matches `inventoryitem_classified` buckets (`percentused` quantized to 100 buckets `[0..=100]/100`; `perish` quantized to 62 buckets `[0..=62]/62`) **before** feature encoding and before `ADDFUEL`/`ADDWETFUEL` `pct < 1.0` mask evaluation, and perishable weapon damage (e.g. `hambat`) is computed from client-observable base damage and the quantized 62-bucket `slot.pct` (never exact server perish).
+   - **Never exposed to the actor:** hidden mob HP, hidden mob max HP, mob attack cooldowns, server brain state, chase timers, PRNG state, unrevealed map tiles, hidden container contents, unquantized sub-bucket vitals/condition/damage, unresolved internal animation hashes (`ent_anim_hash` is `0` whenever no resolved animation name exists), or unreplicated ground-entity `fuel_pct` (`percentused` is only replicated on carried `inventoryitem_classified`, never on ground structures/items; ground `light_radius` and replicated `<FUELTYPE>_fueled` tags are the honest client signals).
    - `is_aggroed` (`replica.combat:GetTarget() == ThePlayer`) IS strictly client-legal on Build `768999` (backed by the replicated `net_entity "combat._target"` netvar in `combat_replica.lua`).
    - Map exploration and POI queries remain strictly fog-gated (`MapExplorer` / `CanSeePointOnMiniMap` + witnessed-POI memory).
 2. **Engine-Native Item & Entity Properties (Zero Hardcoded Whitelists)**:
@@ -147,7 +147,7 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 | `30..41` | 11 | World clock, season & weather | `is_day` (`30`), `is_dusk` (`31`), `is_night` (`32`), `time_in_phase` (`33`, `0..1`), `min(cycles / 100, 2)` (`34`), `is_caves` (`35`), `season_autumn` (`36`), `season_winter` (`37`), `season_spring` (`38`), `season_summer` (`39`), `is_raining` (`40`) |
 | `41..49` | 8 | `task_mode[8]` conditioning | `mode_fight_clear` (`41`), `mode_defend_only` (`42`, Standoff), `mode_evade_escape` (`43`, Evade), `mode_forage_survive` (`44`), `waypoint_active` (`45`), `((wx - px) / 32).clamp(-2, 2)` (`46`), `((wz - pz) / 32).clamp(-2, 2)` (`47`), `(wdist / 32).clamp(0, 2)` (`48`) *(last 3 are `0` when `waypoint_active == 0`)* |
 | `49..57` | 8 | `clr8[0..8]` (`20.0u`) | 8-ray passable/obstacle clearance along compass rays `E, NE, N, NW, W, SW, S, SE`: **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `IsPassableAtPoint` and visible obstacle circles with radius `max(phys_radius, 0.5)` (no `+0.5` inflation); returns `dist_clear / 20.0` (`[0, 1]`) |
-| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and `is_lit = (has_nightvision || is_ghost || is_day || light_at_point > 0.05)`, strictly `[0, 1]` |
+| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and unified predicate `is_lit(pt) = !inked && (has_nightvision || is_ghost || light_at_point(pt) > 0.0)`, strictly `[0, 1]` |
 | `65..73` | 8 | `web8[0..8]` (`20.0u`) | 8-ray normalized clearance: returns `0.0` immediately if player stands on `GroundCreep` or within a visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0` (`[0, 1]`) |
 
 #### Block B — `inv_obs[32, 32]` at `obs[73..1097]`
@@ -169,7 +169,7 @@ Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `73 + slot
 
 #### Block C — `ent_obs[32, 32]` at `obs[1097..2121]`
 
-Contains up to 32 strictly client-visible replicated world entities within **`34.0u` XZ Euclidean** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, `dx*dx + dz*dz <= 34.0*34.0`), excluding the local player, `!has_network`, `!visible`, tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing `CanEntitySeePoint` (`has_nightvision || is_ghost || is_day || light > 0.05` — **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
+Contains up to 32 strictly client-visible replicated world entities within **`34.0u` XZ Euclidean** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, `dx*dx + dz*dz <= 34.0*34.0`), excluding the local player, `!has_network`, `!entity:IsVisible()`, parented entities (`entity:GetParent() ~= nil`), tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing Build `768999` `CanEntitySeePoint` (`!inked && (!in_storm_without_vision || dist_sq < 25.0) && (has_nightvision || is_ghost || light_at_point > 0.0)` — **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
 
 **2-Tier Engine-Native Entity Priority Sort (Zero Prefab Whitelists):**
 1. **Tier 0 (tactical/interactive priority):** Any entity satisfying `has_combat || is_hostile || is_aggroed || is_monster || is_epic || light_radius > 0.0 || is_hazard_or_web || is_inventoryitem || accepts_fuel_type != None || is_cooker_or_fire`, sorted by ascending 3D Euclidean distance (`f64`), tie-broken by ascending `GUID` (`u32`).
@@ -184,13 +184,13 @@ Contains up to 32 strictly client-visible replicated world entities within **`34
 
 #### Block D — `rec_obs[24, 8]` at `obs[2121..2313]`
 
-Contains up to 24 dynamic menu-craftable recipes (`rec.placer == nil`) discovered from `AllRecipes` and `builder`, filtered to recipes that are known (`builder:KnowsRecipe(rec)`) or currently learnable/prototypeable (`builder:CanLearn(rec.name) && builder:CanPrototypeRecipe(rec.level)`). Category bits (`4..8`) derive from Build `768999` `CRAFTING_FILTERS` (`LIGHT`/`FIRES`, `TOOLS`/`WEAPONS`, `ARMOUR`, `STRUCTURES`/`SURVIVAL`/`RESTORATION`).
+Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` and `builder`, **pre-filtered BEFORE sorting/truncation** strictly to `rec.placer == nil && (builder:KnowsRecipe(rec) || (builder:CanLearn(rec.name) && builder:CanPrototypeRecipe(rec.level)))`. Category bits (`4..8`) derive from Build `768999` `CRAFTING_FILTERS`: `LIGHT`/`FIRES` -> `is_light_or_fire`, `TOOLS`/`WEAPONS` -> `is_tool_or_weapon`, **`ARMOUR` ONLY** -> `is_armor` (never `RAIN`/`WINTER`/`SUMMER`/`CLOTHING`), `STRUCTURES`/`SURVIVAL`/`RESTORATION` -> `is_structure_or_survival`.
 **Deterministic sort order:** `can_build desc` (currently menu-craftable recipes always occupy the leading slots), then `knows_recipe desc`, then recipe `sortkey asc` (or lexicographic `name asc`). Row offset `2121 + slot * 8`.
 
 | Local Idx | Feature | Formula / Domain |
 |---:|---|---|
 | `0` | `present` | `0` or `1` |
-| `1` | `can_build` | `1` iff `rec.placer == nil`, `!busy`, `builder:CanBuild(name)` (ingredients), AND (`KnowsRecipe(rec)` or `CanLearn(name) && CanPrototypeRecipe(rec.level)`) |
+| `1` | `can_build` | `1` iff `menu_eligible && !player_busy` (computed ONCE identically for `rec_obs[:, 1]` and `craft_mask`: `rec.placer == nil`, `!busy`, `builder:CanBuild(name)` ingredients, AND `KnowsRecipe` or `CanLearn && CanPrototypeRecipe`) |
 | `2` | `knows_recipe` | `1` if `builder:KnowsRecipe(name)` |
 | `3` | `num_ingredients_norm` | `(num_ingredients / 4).clamp(0, 2)` |
 | `4` | `is_light_or_fire` | `1` if recipe belongs to light/fire category |
@@ -204,7 +204,7 @@ Contains up to 24 dynamic menu-craftable recipes (`rec.placer == nil`) discovere
 |---|---:|---|---|
 | `ids[0..32]` | 32 | `inv_prefab_hashes` | `klei_hash(inv[s].prefab)` (`0` if empty) |
 | `ids[32..64]` | 32 | `ent_prefab_hashes` | `klei_hash(ent[s].prefab)` (`0` if empty) |
-| `ids[64..96]` | 32 | `ent_anim_hashes` | `klei_hash(ent[s].anim)` (`0` if empty / unknown) |
+| `ids[64..96]` | 32 | `ent_anim_hashes` | `klei_hash(ent[s].anim)` iff a non-empty resolved animation name string is available, else `0` (shared client & bridge rule — never emit unresolved internal hashes) |
 | `ids[96..120]` | 24 | `rec_name_hashes` | `klei_hash(rec[s].name)` (`0` if empty) |
 
 ### 3.5 Flat Legal Action Mask Tensor `masks[2250]` (`u8`, strictly `0`/`1`)
@@ -229,8 +229,8 @@ Contains up to 24 dynamic menu-craftable recipes (`rec.placer == nil`) discovere
    - **Dead (`!alive && !is_ghost`)**: ONLY `move_mask[0] = 1` (`STOP`) and `verb_mask[0] = 1` (`NONE`); all other move/verb/slot bits are `0`.
    - **Ghost (`is_ghost`)**: `move_mask[0..9] = 1` (or `move_mask[0] = 1` only if frozen/electrocuted), ONLY `verb_mask[0] = 1` (`NONE`); all item/world/craft verbs `1..8` are `0`.
    - **Busy / Frozen / Electrocuted**: all verbs `1..8` and their submasks are `0`; frozen or electrocuted also zeroes `move_mask[1..9]`.
-   - **Protected items**: `item:HasTag("cannotdrop")` sets `inv_drop_mask[i] = 0`; an equipped item with `equippable:ShouldPreventUnequipping()` sets both `inv_equip_mask[i] = 0` and `inv_drop_mask[i] = 0`.
-4. `inv_equip_mask[i]` and `inv_use_mask[i]` are mutually distinct in action kind (`EQUIP`/`UNEQUIP` vs buffered use); an equippable item that also supports toggling (e.g., `lantern` `TURNON`/`TURNOFF` while held) may legally set `inv_equip_mask[i] = 1` and `inv_use_mask[i] = 1` with their respective `ACTIONS.*` bindings.
+   - **Protected & restricted items**: `item:HasTag("cannotdrop")` sets `inv_drop_mask[i] = 0`; an equipped item with `equippable:ShouldPreventUnequipping()` sets both `inv_equip_mask[i] = 0` and `inv_drop_mask[i] = 0` AND blocks stowed items targeting that same equip slot from advertising `EQUIP` (`inventory.lua:1279`); stowed equippables with `restrictedtag` require `player:HasTag(restrictedtag)`.
+4. **Verb-specific action-kind enforcement**: `inv_equip_mask[i]` (`verb = 3`) permits ONLY `EQUIP` (stowed `i >= 3`) or `UNEQUIP` (equipped `i < 3`); `inv_use_mask[i]` (`verb = 4`) NEVER permits `EQUIP`/`UNEQUIP` (only buffered self-use actions such as `EAT`, `HEAL`, `PLAY`, `READ`, `CASTSPELL`, `TURNON`, `TURNOFF`, where `TURNON`/`TURNOFF` on an equippable machine requires `IsEquipped()`). For `ADDFUEL`/`ADDWETFUEL`, wet source items require `ADDWETFUEL` and dry source items require `ADDFUEL`, matching exact replicated `<TYPE>_fuel`/`<TYPE>_fueled` tags (`dst.pct < 1.0` for `INV_APPLY_INV`).
 5. For 2-argument verbs (`6 = INV_APPLY_INV`, `7 = INV_APPLY_WORLD`):
    - Legal `arg1` (`src`) mask is `row_any[src] = any_dst(matrix[src, dst])`.
    - Legal `arg2` (`dst`) mask conditioned on `arg1` is `matrix[arg1, :]` (guaranteed non-empty whenever `row_any[arg1] == 1`).
@@ -454,7 +454,7 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
    - `task_mode[8]` (`41..49`): supplied by the active MCP autonomy/encounter mode (`FightClear`, `DefendOnly`, `EvadeEscape`, `ForageSurvive`) and optional target waypoint.
    - `clr8[0..8]`, `light8[0..8]`, `web8[0..8]` (`49..73`, all **`20.0u`** — matching Rust geometry identically):
      - `clr8`: **40 samples** along each compass ray at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `TheWorld.Map:IsPassableAtPoint(x, 0, z)` and visible obstacle circles using radius `math.max(phys_radius, 0.5)` (no `+0.5` inflation!).
-     - `light8`: **20 samples** along each compass ray at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`), distance weights `w_s = 1 / (1 + 0.1 * s)`, lit predicate `has_nightvision or is_ghost or is_day or light_at_point > 0.05`.
+     - `light8`: **20 samples** along each compass ray at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`), distance weights `w_s = 1 / (1 + 0.1 * s)`, unified predicate `not inked and (has_nightvision or is_ghost or light_at_point > 0.0)` (no separate daylight override — daylight already yields `light_at_point > 0.0`, matching Rust bridge & pool identically!).
      - `web8`: returns `0.0` immediately if player is on `GroundCreep` or inside any visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0`.
 
 2. **`inv_obs[32, 32]` & `ids[0..32]`**:
@@ -469,10 +469,10 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
    - Record `slot_ent[slot] = item` (Lua entity ref / `item.GUID`) for RPC dispatch.
 
 3. **`ent_obs[32, 32]` & `ids[32..96]`**:
-   - Query `TheSim:FindEntities(px, 0, pz, 34, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`) and enforce `dx*dx + dz*dz <= 34.0*34.0` XZ Euclidean (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, matching Rust bridge & pool identically!).
-   - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, and Build `768999` `CanEntitySeePoint` visibility (`has_nightvision or is_ghost or is_day or light_at_ent > 0.05` — **no** 2u dark proximity exception!).
+   - Broad-phase query with a conservative **`38.0u` 3D sphere**: `TheSim:FindEntities(px, 0, pz, 38, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`) so elevated boundary entities such as `(34, 1, 0)` are never dropped before XZ filtering, then enforce exact **XZ Euclidean `dx*dx + dz*dz <= 34.0*34.0`** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, matching Rust bridge & pool identically!).
+   - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, `ent.entity:IsVisible()`, `ent.entity:GetParent() == nil`, and Build `768999` `CanEntitySeePoint` visibility (`not inked`, storm `dist_sq < 25.0` when `in_storm_without_vision`, and `has_nightvision or is_ghost or light_at_ent > 0.0` — **no** 2u dark proximity exception!).
    - Apply the **2-Tier Engine-Native Entity Priority Sort** (Section 3.3 Block C) and take the first 32.
-   - **Animation name extraction (Build `768999` client-safe):** `AnimState:GetCurrentAnimationName()` **does NOT exist** on DST's client `AnimState` C++ proxy! Extract the animation name cleanly using:
+   - **Animation name & hash extraction (Build `768999` shared client/bridge rule):** `AnimState:GetCurrentAnimationName()` **does NOT exist** on DST's client `AnimState` C++ proxy! Extract the animation name cleanly using:
      1. Primary: parse `ent:GetDebugString()` with pattern `"anim:%s+([%w_%-%.]+)"` (present on networked entities in DST client builds).
      2. Fallback (if `GetDebugString()` is unavailable or returns no `anim:` token): probe `ent.AnimState:IsCurrentAnimation(name)` against the curated combat/locomotion probe table:
         ```lua
@@ -483,7 +483,7 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
             "idle_loop", "idle",
         }
         ```
-     - Set `ids[64 + slot] = (anim_name and G.hash(anim_name)) or 0`.
+     - **Shared unknown-animation rule:** `ids[64 + slot] = (anim_name and anim_name ~= "" and G.hash(anim_name)) or 0`. Both the live client and the Rust bridge emit `0` whenever no resolved non-empty animation name string exists.
    - Extract `is_aggroed` (`ent_obs[slot, 14]`): `ent.replica and ent.replica.combat and ent.replica.combat.GetTarget and (ent.replica.combat:GetTarget() == ThePlayer)`.
    - Extract `accepts_fuel_type` (`ent_obs[slot, 25]`): inspect replicated `<FUELTYPE>_fueled` tags (`BURNABLE_fueled`, `CAVE_fueled`, `NIGHTMARE_fueled`, etc.). **Never read or invent ground `fuel_pct`.**
    - Extract `effect_radius` (`ent_obs[slot, 27]`): static catalog AoE/web radius (`5.0` for `dropperweb`/`spiderden`, `9.0` for tier 2/3 dens) falling back to `Physics:GetRadius()`.
@@ -491,7 +491,8 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
 
 4. **`rec_obs[24, 8]` & `ids[96..120]`**:
    - Query `builder = ThePlayer.replica.builder` and `G.AllRecipes`.
-   - Include recipes where `builder:CanBuild(name)` or `builder:KnowsRecipe(name)` (skipping hidden/character-locked recipes the player cannot craft).
+   - **Pre-filter BEFORE sorting and truncation** strictly to menu-craftable eligible recipes: `rec.placer == nil and (builder:KnowsRecipe(rec) or (builder:CanLearn(rec.name) and builder:CanPrototypeRecipe(rec.level)))` (never admit placement-only or locked recipes into the 24 candidate slots!).
+   - Compute `can_build = menu_eligible and (not player_busy) and (not (builder.IsBusy and builder:IsBusy())) and builder:CanBuild(rec.name)` **once** and write it identically to `rec_obs[slot, 1]` and `craft_mask[slot]`.
    - Sort by `can_build desc`, `knows_recipe desc`, `sortkey asc`, `name asc`; keep top 24.
    - `ids[96 + slot] = G.hash(rec.name)` and record `rec_name[slot] = rec.name`, `rec_rpc_id[slot] = rec.rpc_id`.
 
@@ -654,7 +655,20 @@ def _require_int_in_range(name: str, value: object, lo: int, hi: int) -> int:
 
 
 class DstNativePool:
-    """Zero-copy `python -O`-safe ctypes wrapper over `libdst_rl` (`dst_native_v1` v1.0 Final)."""
+    """Zero-copy `python -O`-safe, non-copyable ctypes wrapper over `libdst_rl` (`dst_native_v1` v1.0 Final)."""
+
+    __slots__ = (
+        "_lib",
+        "_spec",
+        "_num_envs",
+        "_scenario",
+        "_handle",
+        "_obs_view",
+        "_id_view",
+        "_mask_view",
+        "_rewards",
+        "_dones",
+    )
 
     # PoolScenario enum values
     OVERWORLD_SURVIVAL = 0
@@ -669,7 +683,7 @@ class DstNativePool:
         scenario: int = SPIDER_COMBAT,
         seed: int = 42,
     ) -> None:
-        self._handle = None
+        object.__setattr__(self, "_handle", None)
         if ctypes.sizeof(DstPoolObsSpec) != EXPECTED_OBS_SPEC_SIZE:
             raise RuntimeError(
                 f"DstPoolObsSpec ABI size mismatch: {ctypes.sizeof(DstPoolObsSpec)} != {EXPECTED_OBS_SPEC_SIZE}"
@@ -683,11 +697,12 @@ class DstNativePool:
         scenario = _require_int_in_range("scenario", scenario, 0, 3)
         seed = _require_int_in_range("seed", seed, 0, (1 << 64) - 1)
 
-        self.lib = ctypes.CDLL(str(lib_path))
+        lib = ctypes.CDLL(str(lib_path))
+        object.__setattr__(self, "_lib", lib)
         self._bind_signatures()
 
-        self.spec = DstPoolObsSpec()
-        rc = self.lib.dst_pool_obs_spec(ctypes.byref(self.spec))
+        spec = DstPoolObsSpec()
+        rc = lib.dst_pool_obs_spec(ctypes.byref(spec))
         if rc != 0:
             raise RuntimeError(f"dst_pool_obs_spec failed with code {rc}")
 
@@ -707,27 +722,31 @@ class DstNativePool:
             "flat_mask_dim": 2250,
         }
         for field_name, expected_val in expected_spec.items():
-            actual_val = getattr(self.spec, field_name)
+            actual_val = getattr(spec, field_name)
             if actual_val != expected_val:
                 raise RuntimeError(
                     f"dst_native_v1 ABI mismatch on {field_name}: got {actual_val}, expected {expected_val}"
                 )
 
-        self.num_envs = num_envs
-        self._handle = self.lib.dst_pool_create(
-            ctypes.c_uint32(self.num_envs),
+        handle = lib.dst_pool_create(
+            ctypes.c_uint32(num_envs),
             ctypes.c_uint32(scenario),
             ctypes.c_uint64(seed),
         )
-        if not self._handle:
+        if not handle:
             raise RuntimeError(
                 f"dst_pool_create(num_envs={num_envs}, scenario={scenario}) returned NULL"
             )
 
+        object.__setattr__(self, "_spec", spec)
+        object.__setattr__(self, "_num_envs", num_envs)
+        object.__setattr__(self, "_scenario", scenario)
+        object.__setattr__(self, "_handle", handle)
+
         # Zero-copy read-only NumPy views over pool-owned contiguous buffers
-        obs_ptr = self.lib.dst_pool_obs_ptr(self._handle)
-        id_ptr = self.lib.dst_pool_id_ptr(self._handle)
-        mask_ptr = self.lib.dst_pool_mask_ptr(self._handle)
+        obs_ptr = lib.dst_pool_obs_ptr(handle)
+        id_ptr = lib.dst_pool_id_ptr(handle)
+        mask_ptr = lib.dst_pool_mask_ptr(handle)
         if not (obs_ptr and id_ptr and mask_ptr):
             self.close()
             raise RuntimeError("pool buffer pointer returned NULL")
@@ -737,82 +756,110 @@ class DstNativePool:
             self.close()
             raise RuntimeError("pool buffer pointer misaligned")
 
-        self._obs_view = np.ctypeslib.as_array(
-            obs_ptr, shape=(self.num_envs, self.spec.flat_obs_dim)
-        )
-        self._id_view = np.ctypeslib.as_array(
-            id_ptr, shape=(self.num_envs, self.spec.flat_id_dim)
-        )
-        self._mask_view = np.ctypeslib.as_array(
-            mask_ptr, shape=(self.num_envs, self.spec.flat_mask_dim)
-        )
-        self._obs_view.setflags(write=False)
-        self._id_view.setflags(write=False)
-        self._mask_view.setflags(write=False)
+        obs_view = np.ctypeslib.as_array(obs_ptr, shape=(num_envs, spec.flat_obs_dim))
+        id_view = np.ctypeslib.as_array(id_ptr, shape=(num_envs, spec.flat_id_dim))
+        mask_view = np.ctypeslib.as_array(mask_ptr, shape=(num_envs, spec.flat_mask_dim))
+        obs_view.setflags(write=False)
+        id_view.setflags(write=False)
+        mask_view.setflags(write=False)
 
-        self._rewards = np.empty(self.num_envs, dtype=np.float32)
-        self._dones = np.empty(self.num_envs, dtype=np.uint8)
+        object.__setattr__(self, "_obs_view", obs_view)
+        object.__setattr__(self, "_id_view", id_view)
+        object.__setattr__(self, "_mask_view", mask_view)
+        object.__setattr__(self, "_rewards", np.empty(num_envs, dtype=np.float32))
+        object.__setattr__(self, "_dones", np.empty(num_envs, dtype=np.uint8))
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"DstNativePool attributes are immutable (cannot set {name!r})")
+
+    def __delattr__(self, name: str) -> None:
+        raise AttributeError(f"DstNativePool attributes are immutable (cannot delete {name!r})")
+
+    def __copy__(self) -> DstNativePool:
+        raise TypeError("DstNativePool owns a native handle and cannot be copied or pickled")
+
+    def __deepcopy__(self, memo: object) -> DstNativePool:
+        raise TypeError("DstNativePool owns a native handle and cannot be copied or pickled")
+
+    def __reduce__(self) -> object:
+        raise TypeError("DstNativePool owns a native handle and cannot be copied or pickled")
+
+    def __reduce_ex__(self, protocol: object) -> object:
+        raise TypeError("DstNativePool owns a native handle and cannot be copied or pickled")
+
+    @property
+    def num_envs(self) -> int:
+        return self._num_envs
+
+    @property
+    def scenario(self) -> int:
+        return self._scenario
+
+    @property
+    def spec(self) -> DstPoolObsSpec:
+        return self._spec
 
     def _bind_signatures(self) -> None:
         c_void_p = ctypes.c_void_p
-        self.lib.dst_pool_obs_spec.argtypes = [ctypes.POINTER(DstPoolObsSpec)]
-        self.lib.dst_pool_obs_spec.restype = ctypes.c_int32
+        self._lib.dst_pool_obs_spec.argtypes = [ctypes.POINTER(DstPoolObsSpec)]
+        self._lib.dst_pool_obs_spec.restype = ctypes.c_int32
 
-        self.lib.dst_pool_create.argtypes = [
+        self._lib.dst_pool_create.argtypes = [
             ctypes.c_uint32,
             ctypes.c_uint32,
             ctypes.c_uint64,
         ]
-        self.lib.dst_pool_create.restype = c_void_p
+        self._lib.dst_pool_create.restype = c_void_p
 
-        self.lib.dst_pool_reset.argtypes = [
+        self._lib.dst_pool_reset.argtypes = [
             c_void_p,
             ctypes.POINTER(ctypes.c_uint8),
             ctypes.POINTER(ctypes.c_uint64),
         ]
-        self.lib.dst_pool_reset.restype = ctypes.c_int32
+        self._lib.dst_pool_reset.restype = ctypes.c_int32
 
-        self.lib.dst_pool_step.argtypes = [
+        self._lib.dst_pool_step.argtypes = [
             c_void_p,
             ctypes.POINTER(NativeAction),
             ctypes.POINTER(ctypes.c_float),
             ctypes.POINTER(ctypes.c_uint8),
         ]
-        self.lib.dst_pool_step.restype = ctypes.c_int32
+        self._lib.dst_pool_step.restype = ctypes.c_int32
 
-        self.lib.dst_pool_obs_ptr.argtypes = [c_void_p]
-        self.lib.dst_pool_obs_ptr.restype = ctypes.POINTER(ctypes.c_float)
+        self._lib.dst_pool_obs_ptr.argtypes = [c_void_p]
+        self._lib.dst_pool_obs_ptr.restype = ctypes.POINTER(ctypes.c_float)
 
-        self.lib.dst_pool_id_ptr.argtypes = [c_void_p]
-        self.lib.dst_pool_id_ptr.restype = ctypes.POINTER(ctypes.c_uint32)
+        self._lib.dst_pool_id_ptr.argtypes = [c_void_p]
+        self._lib.dst_pool_id_ptr.restype = ctypes.POINTER(ctypes.c_uint32)
 
-        self.lib.dst_pool_mask_ptr.argtypes = [c_void_p]
-        self.lib.dst_pool_mask_ptr.restype = ctypes.POINTER(ctypes.c_uint8)
+        self._lib.dst_pool_mask_ptr.argtypes = [c_void_p]
+        self._lib.dst_pool_mask_ptr.restype = ctypes.POINTER(ctypes.c_uint8)
 
-        self.lib.dst_pool_destroy.argtypes = [c_void_p]
-        self.lib.dst_pool_destroy.restype = None
+        self._lib.dst_pool_destroy.argtypes = [c_void_p]
+        self._lib.dst_pool_destroy.restype = None
 
-    def _require_open(self) -> None:
-        if not self._handle:
+    def _require_open(self) -> int:
+        handle = self._handle
+        if not handle:
             raise RuntimeError("DstNativePool handle is closed")
+        return handle
 
     def reset(
         self,
         env_mask: Optional[np.ndarray] = None,
         seeds: Optional[np.ndarray] = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self._require_open()
+        handle = self._require_open()
+        n = self._num_envs
         m_ptr = None
         m_arr = None
         if env_mask is not None:
             if not isinstance(env_mask, np.ndarray) or env_mask.dtype != np.uint8:
                 raise TypeError("env_mask must be a numpy.ndarray with dtype=np.uint8")
-            if env_mask.shape != (self.num_envs,):
-                raise ValueError(
-                    f"env_mask shape must be {(self.num_envs,)}, got {env_mask.shape}"
-                )
+            if env_mask.shape != (n,):
+                raise ValueError(f"env_mask shape must be {(n,)}, got {env_mask.shape}")
             m_arr = np.ascontiguousarray(env_mask, dtype=np.uint8)
-            if not m_arr.flags.c_contiguous or m_arr.nbytes != self.num_envs:
+            if not m_arr.flags.c_contiguous or m_arr.nbytes != n:
                 raise ValueError("env_mask must be C-contiguous with num_envs bytes")
             m_ptr = m_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
 
@@ -821,16 +868,16 @@ class DstNativePool:
         if seeds is not None:
             if not isinstance(seeds, np.ndarray) or seeds.dtype != np.uint64:
                 raise TypeError("seeds must be a numpy.ndarray with dtype=np.uint64")
-            if seeds.shape != (self.num_envs,):
-                raise ValueError(f"seeds shape must be {(self.num_envs,)}, got {seeds.shape}")
+            if seeds.shape != (n,):
+                raise ValueError(f"seeds shape must be {(n,)}, got {seeds.shape}")
             s_arr = np.ascontiguousarray(seeds, dtype=np.uint64)
-            if not s_arr.flags.c_contiguous or s_arr.nbytes != self.num_envs * 8:
+            if not s_arr.flags.c_contiguous or s_arr.nbytes != n * 8:
                 raise ValueError("seeds must be C-contiguous with num_envs * 8 bytes")
             if (s_arr.ctypes.data % 8) != 0:
                 raise ValueError("seeds buffer must be 8-byte aligned")
             s_ptr = s_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_uint64))
 
-        rc = self.lib.dst_pool_reset(self._handle, m_ptr, s_ptr)
+        rc = self._lib.dst_pool_reset(handle, m_ptr, s_ptr)
         if rc != 0:
             raise RuntimeError(f"dst_pool_reset failed with code {rc}")
         return self._obs_view.copy(), self._id_view.copy(), self._mask_view.copy()
@@ -839,21 +886,20 @@ class DstNativePool:
         self, actions_u8: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Step with `actions_u8`: `np.ndarray` of dtype `np.uint8` and shape `(num_envs, 4)`."""
-        self._require_open()
+        handle = self._require_open()
+        n = self._num_envs
         if not isinstance(actions_u8, np.ndarray) or actions_u8.dtype != np.uint8:
             raise TypeError("actions_u8 must be a numpy.ndarray with dtype=np.uint8")
-        if actions_u8.shape != (self.num_envs, 4):
-            raise ValueError(
-                f"actions_u8 shape must be {(self.num_envs, 4)}, got {actions_u8.shape}"
-            )
+        if actions_u8.shape != (n, 4):
+            raise ValueError(f"actions_u8 shape must be {(n, 4)}, got {actions_u8.shape}")
         act = np.ascontiguousarray(actions_u8, dtype=np.uint8)
-        if not act.flags.c_contiguous or act.nbytes != self.num_envs * 4:
+        if not act.flags.c_contiguous or act.nbytes != n * 4:
             raise ValueError("actions_u8 must be C-contiguous with num_envs * 4 bytes")
         if (self._rewards.ctypes.data % 4) != 0:
             raise RuntimeError("internal rewards buffer misaligned")
 
-        rc = self.lib.dst_pool_step(
-            self._handle,
+        rc = self._lib.dst_pool_step(
+            handle,
             act.ctypes.data_as(ctypes.POINTER(NativeAction)),
             self._rewards.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             self._dones.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
@@ -871,9 +917,10 @@ class DstNativePool:
         )
 
     def close(self) -> None:
-        if getattr(self, "_handle", None):
-            self.lib.dst_pool_destroy(self._handle)
-            self._handle = None
+        handle = getattr(self, "_handle", None)
+        if handle:
+            object.__setattr__(self, "_handle", None)
+            self._lib.dst_pool_destroy(handle)
 
     def __del__(self) -> None:
         self.close()
@@ -926,20 +973,31 @@ def klei_hash_to_bucket(ids_u32: torch.Tensor, num_buckets: int) -> torch.Tensor
     return torch.where(nonzero, mixed, torch.zeros_like(mixed))
 
 
+_ACCEPTED_ACTION_INT_DTYPES = (
+    torch.uint8,
+    torch.int8,
+    torch.int16,
+    torch.int32,
+    torch.int64,
+)
+
+
 def masked_log_probs_and_entropy(
     logits: torch.Tensor,
     mask_bool: torch.Tensor,
     active_rows: Optional[torch.Tensor] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Float32 `-inf`-masked log-probs, probabilities, and exact Shannon entropy (fp16/bf16/fp32 safe).
+    """Float64 `-inf`-masked log-probs, float32 probs, and float32 exact Shannon entropy (`F-015`).
 
-    - Always promotes logits to `torch.float32` and masks illegal slots with `float("-inf")` so
-      extreme finite legal logits can never lose to illegal actions.
-    - Rejects any non-finite (`NaN`/`±Inf`) legal logit on active rows with `ValueError`.
-    - Substitutes a detached zero-gradient fallback distribution on inactive all-False rows and
-      avoids `0 * (-inf) = NaN` in both forward and backward passes.
+    - Promotes logits to `torch.float64` before `log_softmax` so opposite-sign extreme finite
+      `float32`/`bf16`/`fp16` logits (e.g. `[3e38, -3e38]`) never overflow normalization to `-inf`.
+    - Rejects non-finite input logits OR non-finite normalized log-probabilities on legal active
+      entries with `ValueError`.
+    - Returns `safe_lp` in `torch.float64` (preserving finite `-6e38` log-probs without float32
+      cast overflow) and `probs`/`entropy` in `torch.float32` (always bounded in `[0, 1]` / `[0, ln K]`),
+      zeroing `-inf` entries before `probs * safe_lp` so `MulBackward` never forms `0 * (-inf) = NaN`.
     """
-    logits_f32 = logits.to(torch.float32)
+    logits_f64 = logits.to(torch.float64)
     mask_b = mask_bool.to(torch.bool)
     has_any = mask_b.any(dim=-1)
 
@@ -955,28 +1013,33 @@ def masked_log_probs_and_entropy(
 
     check_mask = mask_b & effective_valid.unsqueeze(-1)
     if bool(check_mask.any().item()) and not bool(
-        torch.isfinite(logits_f32[check_mask]).all().item()
+        torch.isfinite(logits_f64[check_mask]).all().item()
     ):
         raise ValueError("non-finite logit on legal action entry")
 
     row_valid = effective_valid.unsqueeze(-1)
     fallback_mask = F.one_hot(
-        torch.zeros_like(effective_valid, dtype=torch.long), logits_f32.shape[-1]
+        torch.zeros_like(effective_valid, dtype=torch.long), logits_f64.shape[-1]
     ).bool()
     safe_mask = torch.where(row_valid, mask_b, fallback_mask)
-    safe_logits = torch.where(check_mask, logits_f32, torch.zeros_like(logits_f32))
+    safe_logits = torch.where(check_mask, logits_f64, torch.zeros_like(logits_f64))
     masked_logits = safe_logits.masked_fill(~safe_mask, float("-inf"))
 
     log_probs = F.log_softmax(masked_logits, dim=-1)
+    if bool(check_mask.any().item()) and not bool(
+        torch.isfinite(log_probs[check_mask]).all().item()
+    ):
+        raise ValueError("non-finite normalized log-probability on legal action entry")
+
     probs = log_probs.exp()
     # Zero out -inf entries BEFORE multiplying by probs so MulBackward never forms 0 * (-inf) = NaN
     safe_lp = torch.where(safe_mask, log_probs, torch.zeros_like(log_probs))
     entropy = torch.where(
         effective_valid,
         -(probs * safe_lp).sum(dim=-1),
-        torch.zeros_like(effective_valid, dtype=torch.float32),
+        torch.zeros_like(effective_valid, dtype=torch.float64),
     )
-    return safe_lp, probs, entropy
+    return safe_lp, probs.to(torch.float32), entropy.to(torch.float32)
 
 
 class DstNativeV1Policy(nn.Module):
@@ -1118,14 +1181,25 @@ class DstNativeV1Policy(nn.Module):
         ctx, inv_tok, ent_tok, rec_tok, next_hx = self.encode(obs, ids, hx)
         scale = D ** -0.5
 
-        # 1. Verb distribution over all 9 verbs (0..=8)
-        verb_lp, verb_p, ent_verb = masked_log_probs_and_entropy(self.verb_head(ctx), verb_m)
-        if actions is None:
-            verb = verb_p.argmax(dim=-1) if deterministic else Categorical(probs=verb_p).sample()
-        else:
+        # Validate supplied actions strictly BEFORE integer conversion (`F-046`)
+        act_i64: Optional[torch.Tensor] = None
+        if actions is not None:
+            if not isinstance(actions, torch.Tensor):
+                raise TypeError(f"actions must be a torch.Tensor, got {type(actions).__name__}")
+            if actions.dtype not in _ACCEPTED_ACTION_INT_DTYPES:
+                raise TypeError(
+                    f"actions must have an integer dtype (not bool/float), got {actions.dtype}"
+                )
             if actions.ndim != 2 or actions.shape != (B, 4):
                 raise ValueError(f"actions shape must be {(B, 4)}, got {tuple(actions.shape)}")
-            verb = actions[:, 1].long()
+            act_i64 = actions.to(torch.int64)
+
+        # 1. Verb distribution over all 9 verbs (0..=8)
+        verb_lp, verb_p, ent_verb = masked_log_probs_and_entropy(self.verb_head(ctx), verb_m)
+        if act_i64 is None:
+            verb = verb_p.argmax(dim=-1) if deterministic else Categorical(probs=verb_p).sample()
+        else:
+            verb = act_i64[:, 1]
             if bool(((verb < 0) | (verb >= 9)).any().item()) or not bool(
                 verb_m[b_idx, verb.clamp(0, 8)].all().item()
             ):
@@ -1148,11 +1222,11 @@ class DstNativeV1Policy(nn.Module):
         mv_slot = torch.where(verb == 0, 0, torch.where(verb == 3, 1, 2))
         sel_mv_p = mv_p_all[b_idx, mv_slot]
         sel_mv_lp = mv_lp_all[b_idx, mv_slot]
-        if actions is None:
+        if act_i64 is None:
             move_raw = sel_mv_p.argmax(dim=-1) if deterministic else Categorical(probs=sel_mv_p).sample()
             move_dir = torch.where(move_active, move_raw, torch.zeros_like(move_raw))
         else:
-            move_dir = actions[:, 0].long()
+            move_dir = act_i64[:, 0]
             if bool(((move_dir < 0) | (move_dir >= 9)).any().item()) or bool(
                 (move_active & ~move_m[b_idx, move_dir.clamp(0, 8)]).any().item()
             ):
@@ -1201,11 +1275,11 @@ class DstNativeV1Policy(nn.Module):
         sel_a1_p = a1_p_all[b_idx, a1_slot]
         sel_a1_lp = a1_lp_all[b_idx, a1_slot]
         sel_a1_m = a1_mask_all[b_idx, a1_slot]
-        if actions is None:
+        if act_i64 is None:
             a1_raw = sel_a1_p.argmax(dim=-1) if deterministic else Categorical(probs=sel_a1_p).sample()
             arg1 = torch.where(has_arg1, a1_raw, torch.zeros_like(a1_raw))
         else:
-            arg1 = actions[:, 2].long()
+            arg1 = act_i64[:, 2]
             if bool(((arg1 < 0) | (arg1 >= 32)).any().item()) or bool(
                 (has_arg1 & ~sel_a1_m[b_idx, arg1.clamp(0, 31)]).any().item()
             ) or bool((~has_arg1 & (arg1 != 0)).any().item()):
@@ -1244,11 +1318,11 @@ class DstNativeV1Policy(nn.Module):
         sel_a2_p = a2_p_all[b_idx, a2_slot, arg1.clamp(0, 31)]
         sel_a2_lp = a2_lp_all[b_idx, a2_slot, arg1.clamp(0, 31)]
         sel_a2_m = a2_mask_all[b_idx, a2_slot, arg1.clamp(0, 31)]
-        if actions is None:
+        if act_i64 is None:
             a2_raw = sel_a2_p.argmax(dim=-1) if deterministic else Categorical(probs=sel_a2_p).sample()
             arg2 = torch.where(has_arg2, a2_raw, torch.zeros_like(a2_raw))
         else:
-            arg2 = actions[:, 3].long()
+            arg2 = act_i64[:, 3]
             if bool(((arg2 < 0) | (arg2 >= 32)).any().item()) or bool(
                 (has_arg2 & ~sel_a2_m[b_idx, arg2.clamp(0, 31)]).any().item()
             ) or bool((~has_arg2 & (arg2 != 0)).any().item()):

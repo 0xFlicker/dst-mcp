@@ -115,8 +115,12 @@ pub const DEFAULT_ENTITY_OBS_RANGE: f32 = 34.0;
 pub const NATIVE_V1_RAY_RANGE: f32 = 20.0;
 /// Alias for [`NATIVE_V1_RAY_RANGE`] (`20.0u`).
 pub const CLEARANCE_MAX_DIST: f32 = NATIVE_V1_RAY_RANGE;
-/// Strict client visibility luminance threshold (`F-004`, `F-023`, locked with `RL_NATIVE_V1_SPEC.md`).
-pub const NATIVE_V1_LIGHT_CUTOFF: f32 = 0.05;
+/// Strict Build `768999` `tuning.lua:105` `DARK_CUTOFF = 0` visibility luminance threshold
+/// (`light > 0.0`, `F-004`, `F-023`).
+pub const NATIVE_V1_LIGHT_CUTOFF: f32 = 0.0;
+/// Build `768999` `tuning.lua:3341` `SANDSTORM_VISION_RANGE_SQ = 25` (`5.0u` radius) used by
+/// `simutil.lua:549` when in a sandstorm/moonstorm/miasma cloud without goggles (`F-004`).
+pub const SANDSTORM_VISION_RANGE_SQ: f32 = 25.0;
 
 // Compile-time assertions locking the exact `dst_native_v1` v1.0 Final tensor dimensions.
 const _: () = {
@@ -262,6 +266,17 @@ impl EquipSlotKind {
             _ => Self::Other,
         }
     }
+
+    /// Maps an `EquipSlotKind` to the fixed inventory equipped slot index (`0=Hands, 1=Head, 2=Body`).
+    #[inline]
+    pub const fn equipped_slot_index(self) -> Option<usize> {
+        match self {
+            Self::Hands => Some(0),
+            Self::Head => Some(1),
+            Self::Body => Some(2),
+            Self::None | Self::Other => None,
+        }
+    }
 }
 
 /// Normalized coarse category of an entity's `WORLD_PRIMARY` action.
@@ -350,6 +365,8 @@ pub struct ClientInvSlot {
     pub cannot_drop: bool,
     /// `true` iff equipped item returns `equippable:ShouldPreventUnequipping() == true` (`F-008`).
     pub prevent_unequipping: bool,
+    /// `true` iff stowed item fails `equippable:IsRestricted(ThePlayer)` (`restrictedtag`, `F-008`).
+    pub equip_restricted: bool,
     /// `true` if item carries DST's `"nightvision"` tag (e.g. `molehat`, `inv_obs` idx `31`).
     pub has_nightvision: bool,
     /// Instant equipment action for `INV_EQUIP` (`"EQUIP"` or `"UNEQUIP"`).
@@ -489,6 +506,11 @@ pub struct ClientPlayerSnap {
     pub darkness_ticks: u32,
     /// `true` when survivor or equipped head gear carries `"nightvision"` (`molehat`, `self_obs` idx `29`).
     pub has_nightvision: bool,
+    /// `true` when survivor is blinded by squid ink (`components.inkable.inked`, `simutil.lua:544`, `F-004`).
+    pub inked: bool,
+    /// `true` when survivor is inside sandstorm/moonstorm/miasma without storm-vision goggles
+    /// (`simutil.lua:547-549`, restricts vision to `dist_sq < SANDSTORM_VISION_RANGE_SQ = 25.0`, `F-004`).
+    pub in_storm_without_vision: bool,
     /// Planner task mode & optional `(x, z)` waypoint (`self_obs[41..49]`).
     pub task: TaskConditioning,
 }
@@ -529,6 +551,8 @@ impl Default for ClientPlayerSnap {
             vis_radius: 20.0,
             darkness_ticks: 0,
             has_nightvision: false,
+            inked: false,
+            in_storm_without_vision: false,
             task: TaskConditioning::default(),
         }
     }
@@ -808,37 +832,81 @@ impl ZeroCheatView {
     }
 
     /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`) without
-    /// nightvision/ghost dark vision.
+    /// nightvision/ghost dark vision, ink blindness, or storm restriction.
     ///
     /// Visible iff within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean) AND
-    /// `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.05`).
+    /// `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.0`, Build `768999`
+    /// `TUNING.DARK_CUTOFF = 0`).
     /// **Zero dark proximity exception:** entities at `<= 2.0u` in pitch darkness are NOT visible.
     pub fn can_see_point(lights: &LightWorld, player_pos: Vec3, target_pos: Vec3) -> bool {
-        Self::can_see_point_with_nv(lights, player_pos, target_pos, false)
+        Self::can_see_point_with_vision(lights, player_pos, target_pos, false, false, false)
     }
 
-    /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`, `F-024`):
-    /// - Target MUST lie within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean).
-    /// - Visible iff `can_see_in_dark` (`has_nightvision || is_ghost`) OR
-    ///   `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.05`).
-    /// - **Zero dark proximity exception:** in pitch dark without dark vision, even a `1.0u` entity
-    ///   returns `false`.
+    /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`, `F-024`) with
+    /// dark-vision flag (`has_nightvision || is_ghost`).
     pub fn can_see_point_with_nv(
         lights: &LightWorld,
         player_pos: Vec3,
         target_pos: Vec3,
         can_see_in_dark: bool,
     ) -> bool {
+        Self::can_see_point_with_vision(
+            lights,
+            player_pos,
+            target_pos,
+            can_see_in_dark,
+            false,
+            false,
+        )
+    }
+
+    /// Full Build `768999` `simutil.lua:541-549` (`CanEntitySeePoint`) visibility predicate (`F-004`):
+    /// - Returns `false` if `inked` (`components.inkable.inked`).
+    /// - Target MUST lie within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean).
+    /// - Returns `false` if `in_storm_without_vision` AND `dist_sq_xz >= SANDSTORM_VISION_RANGE_SQ`
+    ///   (`25.0`, i.e. `5.0u` radius per `tuning.lua:3341`).
+    /// - Otherwise visible iff `can_see_in_dark` (`has_nightvision || is_ghost`) OR
+    ///   `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.0`).
+    pub fn can_see_point_with_vision(
+        lights: &LightWorld,
+        player_pos: Vec3,
+        target_pos: Vec3,
+        can_see_in_dark: bool,
+        inked: bool,
+        in_storm_without_vision: bool,
+    ) -> bool {
+        if inked {
+            return false;
+        }
         let dx = target_pos.x - player_pos.x;
         let dz = target_pos.z - player_pos.z;
         let d2 = dx * dx + dz * dz;
         if !d2.is_finite() || d2 > DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE {
             return false;
         }
+        if in_storm_without_vision && d2 >= SANDSTORM_VISION_RANGE_SQ {
+            return false;
+        }
         if can_see_in_dark {
             return true;
         }
         lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF
+    }
+
+    /// Convenience wrapper invoking [`Self::can_see_point_with_vision`] directly from `player`.
+    pub fn can_see_point_for_player(
+        lights: &LightWorld,
+        player: &ClientPlayerSnap,
+        target_pos: Vec3,
+    ) -> bool {
+        Self::can_see_point_with_vision(
+            lights,
+            Vec3::new(player.x, 0.0, player.z),
+            target_pos,
+            player.has_nightvision || player.is_ghost,
+            player.inked,
+            player.in_storm_without_vision,
+        )
     }
 
     /// Computes exact 8-ray solid/terrain clearance distances (`0°, 45°, ..., 315°`, 40 half-unit
@@ -887,15 +955,31 @@ impl ZeroCheatView {
     }
 
     /// Computes 8-ray distance-weighted lit fraction along 20 one-unit samples `s = 1..=20u`
-    /// (`w_s = 1 / (1 + 0.1*s)`, `is_lit = light > 0.05`, `F-023`) strictly from client-observable
-    /// `LightWorld` + `has_nightvision`, returning values in `[0, 1]`.
+    /// (`w_s = 1 / (1 + 0.1*s)`, `is_lit = !inked && (can_see_in_dark || light > 0.0)`, `F-023`)
+    /// strictly from client-observable `LightWorld` + dark vision (`has_nightvision || is_ghost`),
+    /// returning values in `[0, 1]`.
     pub fn compute_light8(
         lights: &LightWorld,
         px: f32,
         pz: f32,
-        has_nightvision: bool,
+        can_see_in_dark: bool,
     ) -> [f32; 8] {
-        if has_nightvision {
+        Self::compute_light8_with_vision(lights, px, pz, can_see_in_dark, false)
+    }
+
+    /// Unified `light8` predicate shared across bridge, pool, and spec (`F-023`):
+    /// `is_lit(pt) = !inked && (can_see_in_dark || light_at_point(pt) > 0.0)`.
+    pub fn compute_light8_with_vision(
+        lights: &LightWorld,
+        px: f32,
+        pz: f32,
+        can_see_in_dark: bool,
+        inked: bool,
+    ) -> [f32; 8] {
+        if inked {
+            return [0.0; 8];
+        }
+        if can_see_in_dark {
             return [1.0; 8];
         }
         let mut out = [0.0f32; 8];
@@ -923,6 +1007,17 @@ impl ZeroCheatView {
             };
         }
         out
+    }
+
+    /// Convenience wrapper computing [`Self::compute_light8_with_vision`] from `player`.
+    pub fn compute_light8_for_player(lights: &LightWorld, player: &ClientPlayerSnap) -> [f32; 8] {
+        Self::compute_light8_with_vision(
+            lights,
+            player.x,
+            player.z,
+            player.has_nightvision || player.is_ghost,
+            player.inked,
+        )
     }
 
     /// Computes 8-ray normalized clearance (`0..=20u / 20.0`, strictly `[0, 1]`, 40 half-unit
@@ -1194,18 +1289,52 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             let slot = slot_opt.ok_or_else(|| {
                 RlError::InvalidArg(format!("inv_equip_mask[{i}] enabled for empty slot"))
             })?;
-            if i < 3 && slot.prevent_unequipping {
-                return Err(RlError::InvalidArg(format!(
-                    "inv_equip_mask[{i}] enabled on equipped item with prevent_unequipping"
-                )));
-            }
             let act = m.inv_equip_actions[i]
                 .as_deref()
-                .or(slot.equip_action.as_deref());
-            if !act.is_some_and(|s| !s.trim().is_empty()) {
-                return Err(RlError::InvalidArg(format!(
-                    "inv_equip_mask[{i}] enabled with missing or empty equip_action"
-                )));
+                .or(slot.equip_action.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "inv_equip_mask[{i}] enabled with missing or empty equip_action"
+                    ))
+                })?;
+            // F-016 & F-008: INV_EQUIP only permits UNEQUIP on equipped slots (0..3) and EQUIP on
+            // stowed slots (3..32), strictly respecting prevent_unequipping and equip_restricted.
+            if i < 3 {
+                if act != "UNEQUIP" {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_equip_mask[{i}] on equipped slot must bind UNEQUIP, got {act:?}"
+                    )));
+                }
+                if slot.prevent_unequipping {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_equip_mask[{i}] enabled on equipped item with prevent_unequipping"
+                    )));
+                }
+            } else {
+                if act != "EQUIP" {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_equip_mask[{i}] on stowed slot must bind EQUIP, got {act:?}"
+                    )));
+                }
+                if !slot.is_equippable || slot.equip_restricted {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_equip_mask[{i}] enabled on non-equippable or restricted item"
+                    )));
+                }
+                if let Some(dst_eq) = slot.equip_slot.equipped_slot_index() {
+                    if view
+                        .inv
+                        .get(dst_eq)
+                        .and_then(|o| o.as_ref())
+                        .is_some_and(|cur| cur.prevent_unequipping)
+                    {
+                        return Err(RlError::InvalidArg(format!(
+                            "inv_equip_mask[{i}] would replace locked equipped slot {dst_eq}"
+                        )));
+                    }
+                }
             }
             any_inv_equip = true;
         }
@@ -1215,10 +1344,30 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             })?;
             let act = m.inv_use_actions[i]
                 .as_deref()
-                .or(slot.use_action.as_deref());
-            if !act.is_some_and(|s| !s.trim().is_empty()) {
+                .or(slot.use_action.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "inv_use_mask[{i}] enabled with missing or empty use_action"
+                    ))
+                })?;
+            // F-016: INV_USE is strictly buffered self-use; NEVER permits EQUIP/UNEQUIP!
+            if !matches!(
+                act,
+                "EAT"
+                    | "HEAL"
+                    | "PLAY"
+                    | "READ"
+                    | "CASTSPELL"
+                    | "TURNON"
+                    | "TURNOFF"
+                    | "ACTIVATE"
+                    | "FEED"
+                    | "USEITEM"
+            ) {
                 return Err(RlError::InvalidArg(format!(
-                    "inv_use_mask[{i}] enabled with missing or empty use_action"
+                    "inv_use_mask[{i}] carries unsupported or cross-verb action {act:?}"
                 )));
             }
             any_inv_use = true;
@@ -1246,14 +1395,32 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         "inv_apply_inv_mask[{src},{dst}] enabled for diagonal or empty slot"
                     )));
                 }
-                let ok = m
+                let act = m
                     .inv_apply_inv_actions
                     .get(&(src as u8, dst as u8))
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !ok {
-                    return Err(RlError::InvalidArg(format!(
-                        "inv_apply_inv_mask[{src},{dst}] enabled with missing or empty action"
-                    )));
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RlError::InvalidArg(format!(
+                            "inv_apply_inv_mask[{src},{dst}] enabled with missing or empty action"
+                        ))
+                    })?;
+                // F-016: Fuel pairs MUST verify exact matching fuel tags AND non-full held capacity.
+                if act == "ADDFUEL" || act == "ADDWETFUEL" {
+                    let src_slot = view.inv[src].as_ref().unwrap();
+                    let dst_slot = view.inv[dst].as_ref().unwrap();
+                    if dst_slot.pct >= 0.999 {
+                        return Err(RlError::InvalidArg(format!(
+                            "inv_apply_inv_mask[{src},{dst}] {act} enabled on already-full slot (pct={})",
+                            dst_slot.pct
+                        )));
+                    }
+                    if src_slot.fuel_action_for_tags(&dst_slot.accepts_fuel_tags) != Some(act) {
+                        return Err(RlError::InvalidArg(format!(
+                            "inv_apply_inv_mask[{src},{dst}] {act} does not match replicated fuel tags (src={:?}, wet={}, dst={:?})",
+                            src_slot.fuel_tag, src_slot.is_wet_fuel, dst_slot.accepts_fuel_tags
+                        )));
+                    }
                 }
                 any_inv_apply_inv = true;
             }
@@ -1270,14 +1437,26 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         "inv_apply_world_mask[{src},{ent_idx}] enabled for empty slot or missing entity"
                     )));
                 }
-                let ok = m
+                let act = m
                     .inv_apply_world_actions
                     .get(&(src as u8, ent_idx as u8))
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !ok {
-                    return Err(RlError::InvalidArg(format!(
-                        "inv_apply_world_mask[{src},{ent_idx}] enabled with missing or empty action"
-                    )));
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RlError::InvalidArg(format!(
+                            "inv_apply_world_mask[{src},{ent_idx}] enabled with missing or empty action"
+                        ))
+                    })?;
+                // F-016: World fuel pairs MUST verify exact replicated fuel tag + wetness agreement.
+                if act == "ADDFUEL" || act == "ADDWETFUEL" {
+                    let src_slot = view.inv[src].as_ref().unwrap();
+                    let ent = &view.entities[ent_idx];
+                    if src_slot.fuel_action_for_tags(&ent.accepts_fuel_tags) != Some(act) {
+                        return Err(RlError::InvalidArg(format!(
+                            "inv_apply_world_mask[{src},{ent_idx}] {act} does not match replicated fuel tags (src={:?}, wet={}, ent={:?})",
+                            src_slot.fuel_tag, src_slot.is_wet_fuel, ent.accepts_fuel_tags
+                        )));
+                    }
                 }
                 any_inv_apply_world = true;
             }
@@ -1688,6 +1867,40 @@ mod tests {
             Vec3::new(35.0, 0.0, 0.0),
             true
         ));
+        // Add dim light (0.02 > DARK_CUTOFF=0.0) -> now visible without nightvision (`F-004`).
+        lights.set_ambient_colour(0.02, 0.02, 0.02);
+        assert!(ZeroCheatView::can_see_point(&lights, p, Vec3::new(1.0, 0.0, 0.0)));
+        // Inked blinds everything even when illuminated (`F-004`).
+        assert!(!ZeroCheatView::can_see_point_with_vision(
+            &lights,
+            p,
+            Vec3::new(1.0, 0.0, 0.0),
+            true,
+            true,
+            false
+        ));
+        assert_eq!(
+            ZeroCheatView::compute_light8_with_vision(&lights, 0.0, 0.0, true, true),
+            [0.0; 8]
+        );
+        // Sandstorm without goggles restricts visibility to dist_sq < 25.0 (`< 5.0u`, `tuning.lua:3341`).
+        assert!(ZeroCheatView::can_see_point_with_vision(
+            &lights,
+            p,
+            Vec3::new(4.9, 0.0, 0.0),
+            false,
+            false,
+            true
+        ));
+        assert!(!ZeroCheatView::can_see_point_with_vision(
+            &lights,
+            p,
+            Vec3::new(5.0, 0.0, 0.0),
+            false,
+            false,
+            true
+        ));
+        lights.set_ambient_colour(0.0, 0.0, 0.0);
         // Add light illuminating 1.0u -> now visible without nightvision.
         lights.upsert_emitter(LightEmitter {
             guid: Guid(1),
@@ -1758,12 +1971,62 @@ mod tests {
         view.masks.verb_mask[3] = 0;
         assert!(validate_native_masks(&view).is_err());
 
+        // F-016: cross-verb overrides (`INV_EQUIP` -> `EAT`, `INV_USE` -> `UNEQUIP`) rejected!
+        view.masks.inv_equip_mask[0] = 1;
+        view.masks.inv_equip_actions[0] = Some("EAT".to_owned());
+        view.masks.verb_mask[3] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.inv_equip_actions[0] = None;
+        view.masks.inv_equip_mask[0] = 0;
+        view.masks.verb_mask[3] = 0;
+
+        view.masks.inv_use_mask[0] = 1;
+        view.masks.inv_use_actions[0] = Some("UNEQUIP".to_owned());
+        view.masks.verb_mask[4] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.inv_use_actions[0] = None;
+        view.masks.inv_use_mask[0] = 0;
+        view.masks.verb_mask[4] = 0;
+
+        // F-016: mismatched or full-target ADDFUEL pair rejected!
+        view.inv[0].as_mut().unwrap().pct = 1.0;
+        view.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS] = 1;
+        view.masks
+            .inv_apply_inv_actions
+            .insert((3, 0), "ADDFUEL".to_owned());
+        view.masks.verb_mask[6] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS] = 0;
+        view.masks.inv_apply_inv_actions.clear();
+        view.masks.verb_mask[6] = 0;
+
         // F-016: empty action string rejected even when verb_mask agrees!
+        view.masks.inv_equip_mask[0] = 1;
         view.inv[0].as_mut().unwrap().equip_action = Some("   ".to_owned());
         view.masks.verb_mask[3] = 1;
         assert!(validate_native_masks(&view).is_err());
         view.inv[0].as_mut().unwrap().equip_action = Some("UNEQUIP".to_owned());
         assert!(validate_native_masks(&view).is_ok());
+
+        // F-008: stowed EQUIP targeting a locked equipped slot is rejected!
+        view.inv[0].as_mut().unwrap().prevent_unequipping = true;
+        view.masks.inv_equip_mask[0] = 0;
+        view.inv[4] = Some(ClientInvSlot {
+            guid: Guid(12),
+            slot_kind: InvSlotKind::Main,
+            prefab: "axe".to_owned(),
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Hands,
+            equip_action: Some("EQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.masks.inv_equip_mask[4] = 1;
+        view.masks.verb_mask[3] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.inv[0].as_mut().unwrap().prevent_unequipping = false;
+        assert!(validate_native_masks(&view).is_ok());
+        view.masks.inv_equip_mask[4] = 0;
+        view.masks.inv_equip_mask[0] = 1;
 
         // F-008: busy player with verb enabled fails validation, cleared by apply_player_state_gates.
         view.player.busy = true;

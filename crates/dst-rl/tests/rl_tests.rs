@@ -65,20 +65,31 @@ fn sibling_dst_mcp_root() -> PathBuf {
     repo_root().parent().unwrap().join("dst-mcp")
 }
 
-fn find_scripts_zip() -> Option<PathBuf> {
-    if let Ok(p) = std::env::var("DST_SCRIPTS_ZIP") {
-        let pb = PathBuf::from(p);
+fn resolve_scripts_zip_from(
+    explicit: Option<&str>,
+    fallback_candidates: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    if let Some(raw) = explicit {
+        let pb = PathBuf::from(raw);
         if pb.is_file() {
-            return Some(pb);
+            return Ok(Some(pb));
         }
+        return Err(format!(
+            "F-043: explicit DST_SCRIPTS_ZIP={raw:?} does not exist or is not a file"
+        ));
     }
+    Ok(fallback_candidates.iter().find(|cand| cand.is_file()).cloned())
+}
+
+fn find_scripts_zip() -> Option<PathBuf> {
+    let explicit = std::env::var("DST_SCRIPTS_ZIP").ok();
     let root = repo_root();
-    [
+    let fallbacks = [
         root.join(".local/scripts.zip"),
         sibling_dst_mcp_root().join(".local/scripts.zip"),
-    ]
-    .into_iter()
-    .find(|cand| cand.is_file())
+    ];
+    resolve_scripts_zip_from(explicit.as_deref(), &fallbacks)
+        .unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// Exclusively created temporary directory owned solely by a single test (`F-071`).
@@ -1808,7 +1819,7 @@ fn test_native_v1_real_dst_component_inventory_overflow_and_molehat_nv() {
         skip_or_fail_live("native_v1 component inventory extraction: scripts.zip not found");
         return;
     };
-    let (mut sim, pg, _staged) = spawn_native_sim_world(
+    let mut world = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -1817,6 +1828,8 @@ fn test_native_v1_real_dst_component_inventory_overflow_and_molehat_nv() {
         None,
     )
     .unwrap();
+    let pg = world.player_guid();
+    let sim = world.sim_mut();
 
     sim.host()
         .lua()
@@ -1867,7 +1880,7 @@ fn test_native_v1_real_dst_component_inventory_overflow_and_molehat_nv() {
     sim.step_tick().unwrap();
 
     let view = extract_native_zero_cheat_view(
-        &sim,
+        sim,
         pg,
         None,
         0,
@@ -1954,7 +1967,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         skip_or_fail_live("native_v1 all 9 verbs real DST Lua test: scripts.zip not found");
         return;
     };
-    let (mut sim, pg, _staged) = spawn_native_sim_world(
+    let mut world = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -1963,6 +1976,8 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         None,
     )
     .unwrap();
+    let pg = world.player_guid();
+    let sim = world.sim_mut();
 
     let (lan_guid, hat_guid, fire_guid, flint_guid): (u32, u32, u32, u32) = sim
         .host()
@@ -2021,13 +2036,13 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
     };
 
     // Verb 0: NONE — DirectWalking East moves Wilson +X!
-    let x0 = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default())
+    let x0 = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
         .unwrap()
         .player
         .x;
-    exec_native(&mut sim, NativeAction::move_only(1), 6);
-    exec_native(&mut sim, NativeAction::move_only(0), 2);
-    let x1 = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default())
+    exec_native(sim, NativeAction::move_only(1), 6);
+    exec_native(sim, NativeAction::move_only(0), 2);
+    let x1 = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
         .unwrap()
         .player
         .x;
@@ -2035,7 +2050,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
 
     // Verb 3: INV_EQUIP (instant, move-active!) — UNEQUIP axe + EQUIP axe!
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::InvEquip as u8,
@@ -2045,7 +2060,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         2,
     );
     let v_un =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     assert!(v_un.inv[0].is_none());
     let axe_slot = v_un
         .inv
@@ -2053,7 +2068,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         .position(|o| o.as_ref().is_some_and(|s| s.prefab == "axe"))
         .expect("unequipped axe must stay in inventory") as u8;
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::InvEquip as u8,
@@ -2063,7 +2078,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         2,
     );
     let v_eq =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     assert_eq!(v_eq.inv[0].as_ref().map(|s| s.prefab.as_str()), Some("axe"));
 
     // Verb 4: INV_USE (buffered, move-inactive!) — EAT perogies restores HP > 100!
@@ -2074,7 +2089,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         .unwrap() as u8;
     let hp_before = v_eq.player.hp;
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 1, // ignored because INV_USE is buffered!
             verb: NativeVerb::InvUse as u8,
@@ -2083,7 +2098,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         },
         35,
     );
-    let hp_after = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default())
+    let hp_after = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
         .unwrap()
         .player
         .hp;
@@ -2091,7 +2106,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
 
     // Verb 6: INV_APPLY_INV — refuel BOTH carried lantern AND minerhat with lightbulb!
     for (label, target_guid) in [("lantern", lan_guid), ("minerhat", hat_guid)] {
-        let v = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default())
+        let v = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
             .unwrap();
         let src = v
             .inv
@@ -2105,7 +2120,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
             .unwrap() as u8;
         let pct_before = v.inv[usize::from(dst)].as_ref().unwrap().pct;
         exec_native(
-            &mut sim,
+            sim,
             NativeAction {
                 move_dir: 0,
                 verb: NativeVerb::InvApplyInv as u8,
@@ -2128,14 +2143,14 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
 
     // Verb 5: INV_DROP (instant, move-active!) — drop carried lantern onto the ground!
     let v_pre_drop =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let lan_slot = v_pre_drop
         .inv
         .iter()
         .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(lan_guid)))
         .unwrap() as u8;
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::InvDrop as u8,
@@ -2151,7 +2166,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         .unwrap();
     sim.step_tick().unwrap();
     let v_post_drop =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     assert!(v_post_drop.entities.iter().any(|e| e.guid == Guid(lan_guid)));
 
     // Verb 7: INV_APPLY_WORLD — refuel dropped ground lantern (lightbulb) AND campfire (log)!
@@ -2166,7 +2181,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
             .load("local g = ...; return Ents[g].components.fueled:GetPercent()")
             .call(target_guid)
             .unwrap();
-        let v = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default())
+        let v = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
             .unwrap();
         let src = v
             .inv
@@ -2179,7 +2194,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
             .position(|e| e.guid == Guid(target_guid))
             .unwrap_or_else(|| panic!("expected {label} visible in world")) as u8;
         exec_native(
-            &mut sim,
+            sim,
             NativeAction {
                 move_dir: 0,
                 verb: NativeVerb::InvApplyWorld as u8,
@@ -2202,7 +2217,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
 
     // Verb 2: WORLD_SECONDARY — toggle ground lantern machine state (`TURNON`/`TURNOFF`)!
     let v_sec =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let lan_ent_idx = v_sec
         .entities
         .iter()
@@ -2215,7 +2230,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         .call(lan_guid)
         .unwrap();
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::WorldSecondary as u8,
@@ -2234,14 +2249,14 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
 
     // Verb 1: WORLD_PRIMARY — PICKUP flint AND ATTACK spider!
     let v_pick =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let fl_idx = v_pick
         .entities
         .iter()
         .position(|e| e.guid == Guid(flint_guid))
         .unwrap() as u8;
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::WorldPrimary as u8,
@@ -2251,7 +2266,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         45,
     );
     let v_after_pick =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     assert!(v_after_pick
         .inv
         .iter()
@@ -2275,7 +2290,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         .unwrap();
     sim.step_tick().unwrap();
     let v_pre_atk =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let sp_hp_before: f64 = sim
         .host()
         .lua()
@@ -2289,7 +2304,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         .unwrap() as u8;
     let sp_snap = v_pre_atk.entities[usize::from(sp_idx)].clone();
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::WorldPrimary as u8,
@@ -2336,14 +2351,14 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
 
     // Verb 8: CRAFT — build dynamic `torch` recipe from `AllRecipes`!
     let v_craft =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let torch_rec_slot = v_craft
         .recipes
         .iter()
         .position(|r| r.name == "torch" && r.can_build)
         .expect("expected buildable 'torch' recipe in dynamic rec_obs") as u8;
     exec_native(
-        &mut sim,
+        sim,
         NativeAction {
             move_dir: 0,
             verb: NativeVerb::Craft as u8,
@@ -2353,7 +2368,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
         35,
     );
     let v_after_craft =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let craft_dbg: String = sim
         .host()
         .lua()
@@ -2398,7 +2413,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     // A. 2-Tier Ruins Entity Eviction Immunity + `is_aggroed` vs dormant `is_hostile`
     //    + `effect_radius` + Zero Ground `fuel_pct` Leak!
     // -------------------------------------------------------------------------
-    let (mut sim, pg, _staged) = spawn_native_sim_world(
+    let mut world = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -2407,6 +2422,8 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
         None,
     )
     .unwrap();
+    let pg = world.player_guid();
+    let sim = world.sim_mut();
 
     let (aggro_sp_guid, dormant_sp_guid, far_lan_guid, den_guid, fire_guid): (
         u32,
@@ -2459,7 +2476,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
         .unwrap();
     sim.step_tick().unwrap();
 
-    let v = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let v = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     assert_eq!(v.entities.len(), NATIVE_V1_MAX_ENT_SLOTS);
     // Trap 2: ALL Tier-0 distant threats/lights/dens MUST survive despite 40 closer Tier-1 saplings!
     let e_aggro = v
@@ -2539,7 +2556,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
         .unwrap();
     sim.step_tick().unwrap();
     let v_15 =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let log_slot_15 = v_15
         .inv
         .iter()
@@ -2573,7 +2590,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     // -------------------------------------------------------------------------
     // B. Caves Darkness + `molehat` `has_nightvision` + `light8` + Non-Networked/Limbo/Classified/NOCLICK (`F-033`)
     // -------------------------------------------------------------------------
-    let (mut cave_sim, cpg, _c_staged) = spawn_native_sim_world(
+    let mut cave_world = spawn_native_sim_world(
         NativeScenario::CavesSurvival,
         &zip_path,
         None,
@@ -2582,6 +2599,8 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
         None,
     )
     .unwrap();
+    let cpg = cave_world.player_guid();
+    let cave_sim = cave_world.sim_mut();
     let (pos_ctrl_guid, non_net_guid, cls_guid, limbo_guid, noclick_guid): (u32, u32, u32, u32, u32) =
         cave_sim
             .host()
@@ -2626,7 +2645,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
 
     let mut mem = WitnessedPoiMemory::default();
     let vc_dark = extract_native_zero_cheat_view(
-        &cave_sim,
+        cave_sim,
         cpg,
         Some(&mut mem),
         0,
@@ -2681,11 +2700,11 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     )
     .unwrap();
     for rpc in &rpcs {
-        dispatch_client_rpc(&mut cave_sim, rpc).unwrap();
+        dispatch_client_rpc(cave_sim, rpc).unwrap();
     }
     cave_sim.step_tick().unwrap();
     let vc_nv =
-        extract_native_zero_cheat_view(&cave_sim, cpg, None, 0, TaskConditioning::default())
+        extract_native_zero_cheat_view(cave_sim, cpg, None, 0, TaskConditioning::default())
             .unwrap();
     assert!(
         vc_nv.player.has_nightvision,
@@ -2706,7 +2725,7 @@ fn test_native_v1_real_sim_trial_and_replay_export() {
     };
     let owned_dir = OwnedTempDir::create_unique("dst_rl_native_v1_trial");
     let replay_out = owned_dir.path().join("native_v1_spider.dstreplay");
-    let (mut sim, pg, staged) = spawn_native_sim_world(
+    let world = spawn_native_sim_world(
         NativeScenario::SpiderCombat,
         &zip_path,
         None,
@@ -2717,8 +2736,7 @@ fn test_native_v1_real_sim_trial_and_replay_export() {
     .unwrap();
 
     let sum = run_native_sim_trial(
-        &mut sim,
-        pg,
+        world,
         LatencyConfig::live_lag_comp_off(),
         768999,
         30,
@@ -2727,7 +2745,6 @@ fn test_native_v1_real_sim_trial_and_replay_export() {
             mode: NativeScenario::SpiderCombat.default_task_mode(),
             waypoint: None,
         },
-        staged,
         |view| {
             if let Some((idx, ent)) = view
                 .entities
@@ -2782,7 +2799,7 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
 
     let owned_dir = OwnedTempDir::create_unique("dst_rl_t6_mapunet");
     let replay_out = owned_dir.path().join("rl_t6_mapunet_surface.dstreplay");
-    let (mut sim, pg, staged) = spawn_mapunet_sim_world_with_options(
+    let world = spawn_mapunet_sim_world_with_options(
         &zip_path,
         None,
         require_live_tests(),
@@ -2794,8 +2811,7 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
     let mut oracle = LuaMobileUNetOracle::load(&mod_dir).unwrap();
 
     let sum = run_mapunet_sim_trial(
-        &mut sim,
-        pg,
+        world,
         &mut oracle,
         "poi_pigking",
         LatencyConfig::live_lag_comp_off(),
@@ -2803,7 +2819,6 @@ fn test_gate_t6_real_sim_mapunet_exploration_end_to_end() {
         20,
         6,
         10,
-        staged,
     )
     .unwrap();
     assert_eq!(sum.oracle_queries, 2);
@@ -2828,7 +2843,7 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
         return;
     }
 
-    let (mut sim, pg, staged) = spawn_mapunet_sim_world_with_options(
+    let mut world = spawn_mapunet_sim_world_with_options(
         &zip_path,
         None,
         require_live_tests(),
@@ -2837,10 +2852,18 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
         None,
     )
     .unwrap();
+    let pg = world.player_guid();
     for _ in 0..5 {
-        sim.step_tick().unwrap();
+        world.sim_mut().step_tick().unwrap();
     }
-    let v = extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let v = extract_native_zero_cheat_view(
+        world.sim(),
+        pg,
+        None,
+        0,
+        TaskConditioning::default(),
+    )
+    .unwrap();
     assert!(v.env.is_caves);
     assert_eq!(
         v.inv[0].as_ref().map(|s| s.prefab.as_str()),
@@ -2851,8 +2874,7 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
 
     let mut heur = HeuristicFrontierOracle;
     let sum = run_mapunet_sim_trial(
-        &mut sim,
-        pg,
+        world,
         &mut heur,
         "poi_ruins_sacred",
         LatencyConfig {
@@ -2864,7 +2886,6 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
         10,
         6,
         5,
-        staged,
     )
     .unwrap();
     assert!(sum.oracle_queries >= 2);
@@ -2877,13 +2898,15 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
         skip_or_fail_live("F-069 empty MapUNet replan test: scripts.zip not found locally");
         return;
     };
-    let (mut sim, pg, staged) = spawn_native_sim_world(
+    let owned_dir = OwnedTempDir::create_unique("dst_rl_f069_stop_walk");
+    let replay_out = owned_dir.path().join("f069_empty_replan.dstreplay");
+    let world = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
         require_live_tests(),
         768999,
-        None,
+        Some(replay_out.clone()),
     )
     .unwrap();
 
@@ -2931,8 +2954,7 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
 
     let mut oracle = OneShotThenEmptyOracle { calls: 0 };
     let sum = run_mapunet_sim_trial(
-        &mut sim,
-        pg,
+        world,
         &mut oracle,
         "poi_pigking",
         LatencyConfig::headless_zero(),
@@ -2940,17 +2962,18 @@ fn test_f069_r3_empty_mapunet_replan_enqueues_stop_walking() {
         10,
         4,
         5,
-        staged,
     )
     .unwrap();
     assert!(sum.oracle_queries >= 2);
     assert!(sum.last_top_frontier.is_none());
-    let end_view =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let mut rdr = ReplayReader::open(&replay_out).unwrap();
+    let (_t0, t1) = rdr.tick_range().unwrap();
+    let frame_end = rdr.frame_at(t1).unwrap();
+    let end_p = frame_end.player.as_ref().unwrap();
     assert!(
-        !end_view.player.moving
-            && end_view.player.vx.abs() < 0.05
-            && end_view.player.vz.abs() < 0.05
+        end_p.vel.x.abs() < 0.05 && end_p.vel.z.abs() < 0.05,
+        "F-069: empty replan must stop Wilson, got vel={:?}",
+        end_p.vel
     );
     assert!(sum.travel_distance_u > 2.0 && sum.travel_distance_u < 6.0);
 }
@@ -3007,16 +3030,30 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
     }
     assert!(saw_telegraph, "F-009: aggroed spider must telegraph attack in ent_obs");
     assert!(took_damage, "F-009: aggroed spider must deal real damage to standing Wilson");
-    let armor_pct_after = sp_pool.env_view(0).unwrap().inv[1].as_ref().unwrap().pct;
+    // `F-039`: Build 768999 2-piece 80% armor stacking on 20 dmg -> exact 4.0 HP dmg (`150 -> 146`)
+    // and proportional 8.0 durability wear each (`8/315 ≈ 0.0254`, quantized to `<= 0.98`)!
+    let hp_after_bite = sp_pool.eval_player_hp(0).unwrap();
     assert!(
-        armor_pct_after <= armor_pct_0,
-        "F-009: taking damage must degrade or not increase armor pct"
+        (hp_after_bite - 146.0).abs() < 1e-3,
+        "F-039: 2x80% armor on 20-dmg spider bite must deal exact 4.0 HP dmg (146.0), got {hp_after_bite}"
+    );
+    let armor_pct_after = sp_pool.env_view(0).unwrap().inv[1].as_ref().unwrap().pct;
+    let body_pct_after = sp_pool.env_view(0).unwrap().inv[2].as_ref().unwrap().pct;
+    assert!(
+        armor_pct_after < armor_pct_0 && (armor_pct_after - body_pct_after).abs() < 1e-5,
+        "F-039: both 80% armor pieces must lose equal proportional durability ({armor_pct_0} -> head={armor_pct_after}, body={body_pct_after})"
     );
 
     // Fight spider to death -> SpiderCombat terminates on combat victory (`done == 1`)!
+    // `F-009`: With 12-tick `WILSON_ATTACK_PERIOD` & 6-tick swing window, 4 axe swings MUST take >= 36 ticks!
     let mut combat_won = false;
-    for _ in 0..120 {
+    let mut kill_ticks = 0u32;
+    let mut saw_player_attack_state = false;
+    for _ in 0..240 {
         let v = sp_pool.env_view(0).unwrap();
+        if v.player.attacking && v.player.busy {
+            saw_player_attack_state = true;
+        }
         let act = if let Some((idx, ent)) = v
             .entities
             .iter()
@@ -3038,12 +3075,18 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
             NativeAction::move_only(0)
         };
         sp_pool.step(&[act], &mut r, &mut d).unwrap();
+        kill_ticks += 1;
         if d[0] == 1 {
             combat_won = true;
             break;
         }
     }
     assert!(combat_won, "F-009: killing encounter spider must terminate SpiderCombat");
+    assert!(saw_player_attack_state, "F-009: Wilson must enter visible attacking/busy swing state");
+    assert!(
+        kill_ticks >= 36,
+        "F-009: 4 axe swings with 12-tick attack period must take >= 36 ticks, took {kill_ticks}"
+    );
 
     // -------------------------------------------------------------------------
     // B. `F-009` + `F-013`: AncientGuardian — stowed lantern & picked-up ground lantern BOTH
@@ -3100,6 +3143,116 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
         ag_pool.env_view(0).unwrap().player.in_light,
         "F-013: Wilson wearing stowed Guardian lantern must remain in_light after turning off ground lantern"
     );
+
+    // `F-041`: Ground lantern `RightClick` (`TURNON`/`TURNOFF`) MUST require `<= 3.5u` at arrival!
+    // Walk 12u East away from ground lantern at (-1, 0) (so dist = 13u > 3.5u, still within 34u),
+    // try `WORLD_SECONDARY` (`TURNON`) -> MUST be ignored!
+    for _ in 0..65 {
+        ag_pool
+            .step(&[NativeAction::move_only(1)], &mut r, &mut d)
+            .unwrap();
+    }
+    if let Some(far_gl_idx) = ag_pool
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "lantern" && e.secondary_action.as_deref() == Some("TURNON"))
+    {
+        ag_pool
+            .step(
+                &[NativeAction {
+                    move_dir: 0,
+                    verb: NativeVerb::WorldSecondary as u8,
+                    arg1: far_gl_idx as u8,
+                    arg2: 0,
+                }],
+                &mut r,
+                &mut d,
+            )
+            .unwrap();
+        let still_off = ag_pool
+            .env_view(0)
+            .unwrap()
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .is_some_and(|e| e.light_radius == 0.0 && e.secondary_action.as_deref() == Some("TURNON"));
+        assert!(
+            still_off,
+            "F-041: distant ground lantern (>3.5u) must NOT toggle remotely via RightClick"
+        );
+    }
+
+    // `F-041` delayed arrival check: enqueue TURNOFF while at dist ~3.3u, walk East past 3.5u
+    // before delayed RPC arrives -> lantern stays ON!
+    let mut ag_delay = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::AncientGuardian,
+        base_seed: 9,
+        ticks_per_step: 1,
+        max_episode_steps: 200,
+        latency: LatencyConfig {
+            rtt_mean_ms: 100.0, // 3 ticks delay
+            rtt_jitter_ms: 0.0,
+            obs_delay_ticks: 0,
+        },
+    })
+    .unwrap();
+    // Equip stowed lantern so ground lantern stays visible after moving away, then walk East 12 ticks (~2.4u -> dist 3.4u).
+    ag_delay
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 3,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    for _ in 0..16 {
+        ag_delay
+            .step(&[NativeAction::move_only(1)], &mut r, &mut d)
+            .unwrap();
+    }
+    if let Some(gl_i) = ag_delay
+        .env_view(0)
+        .unwrap()
+        .entities
+        .iter()
+        .position(|e| e.prefab == "lantern" && e.secondary_action.as_deref() == Some("TURNOFF"))
+    {
+        // Enqueue TURNOFF (delivers in 3 ticks), then keep walking East past 3.5u!
+        ag_delay
+            .step(
+                &[NativeAction {
+                    move_dir: 0,
+                    verb: NativeVerb::WorldSecondary as u8,
+                    arg1: gl_i as u8,
+                    arg2: 0,
+                }],
+                &mut r,
+                &mut d,
+            )
+            .unwrap();
+        for _ in 0..6 {
+            ag_delay
+                .step(&[NativeAction::move_only(1)], &mut r, &mut d)
+                .unwrap();
+        }
+        let gl_after = ag_delay
+            .env_view(0)
+            .unwrap()
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern");
+        assert!(
+            gl_after.is_some_and(|e| e.light_radius > 0.0),
+            "F-041: delayed TURNOFF arriving after moving beyond 3.5u must be ignored"
+        );
+    }
 
     // Now test picking up the ground lantern on a fresh AG env & equipping it (`F-013`)!
     let mut ag_pick = SimPool::new(SimPoolConfig {
@@ -3252,11 +3405,59 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
         "F-009: standing in continuous pitch darkness >= 120 ticks must trigger Charlie 100-dmg hit (hp={:?})",
         cave_dark.eval_player_hp(0)
     );
+    // `F-040`: Continuous `observed_darkness_ticks` (`self_obs[28]`) MUST stay saturated (`1.0`)
+    // even right AFTER Charlie's strike (NOT reset to 0!) AND also keep advancing under molehat!
+    assert!(
+        cave_dark.env_view(0).unwrap().player.darkness_ticks >= 120
+            && (cave_dark.obs_flat()[28] - 1.0).abs() < 1e-5,
+        "F-040: self_obs[28] must remain saturated at 1.0 after surviving Charlie strike (got ticks={}, obs={})",
+        cave_dark.env_view(0).unwrap().player.darkness_ticks,
+        cave_dark.obs_flat()[28]
+    );
+    // Equip molehat (nightvision ON) in pitch darkness: Wilson stays safe from Charlie, while
+    // `observed_darkness_ticks` (`self_obs[28]`) remains continuously saturated (`1.0`)!
+    let mh_slot_c = cave_dark
+        .env_view(0)
+        .unwrap()
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.prefab == "molehat"))
+        .unwrap() as u8;
+    let hp_before_nv = cave_dark.eval_player_hp(0).unwrap();
+    cave_dark
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: mh_slot_c,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    for _ in 0..130 {
+        cave_dark
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+    }
+    assert!(cave_dark.env_view(0).unwrap().player.has_nightvision);
+    assert!(
+        (cave_dark.eval_player_hp(0).unwrap() - hp_before_nv).abs() < 1e-3,
+        "F-040: molehat nightvision must prevent Charlie strikes"
+    );
+    assert!(
+        cave_dark.env_view(0).unwrap().player.darkness_ticks >= 250
+            && (cave_dark.obs_flat()[28] - 1.0).abs() < 1e-5,
+        "F-040: unlit molehat wearer must preserve continuous observed_darkness_ticks (got {})",
+        cave_dark.env_view(0).unwrap().player.darkness_ticks
+    );
 
     // -------------------------------------------------------------------------
     // C. `F-009` (Hunger + survival non-termination on mob clear) + `F-010` (anti-farming)
     //    + `F-011` (GUID-bound backpack) + `F-012` (buffered stop) + `F-013` (crafted torch)
     //    + `F-021` (split-stack craft) + `F-022` (native yaw) + `F-023` (obstacle radius)
+    //    + `F-047` (exact 8-slot backpack capacity)
     // -------------------------------------------------------------------------
     let mut ow = SimPool::new(SimPoolConfig {
         num_envs: 1,
@@ -3267,6 +3468,13 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
         latency: LatencyConfig::headless_zero(),
     })
     .unwrap();
+
+    // `F-047`: Build 768999 8-slot backpack with 1 dragonpie MUST report exact `7` free overflow slots!
+    assert_eq!(
+        ow.env_view(0).unwrap().player.free_overflow_slots,
+        7,
+        "F-047: 8-slot backpack with 1 dragonpie must report 7 free overflow slots"
+    );
 
     // `F-023`: evergreen (`phys_radius = 0.5`) has `local_obstacles` radius == `0.5` (NOT `1.0`).
     assert!(
@@ -3641,7 +3849,7 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
 
     // `F-009`: Kill spider in OverworldSurvival -> MUST NOT terminate survival episode (`d[0] == 0`)!
     let mut killed_ow_spider = false;
-    for _ in 0..200 {
+    for _ in 0..320 {
         let v = ow.env_view(0).unwrap();
         if ow.eval_alive_mob_count(0) == Some(0) {
             killed_ow_spider = true;
@@ -3709,24 +3917,32 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     };
 
     // -------------------------------------------------------------------------
-    // 1. `F-001`: `native-trial` & `mapunet-trial` replay no-clobber protection
-    //    (direct scripts_zip alias, existing file, hard link, Unix symlink, post-start drop cleanup)
+    // 1. `F-001` & `F-044`: `native-trial` & `mapunet-trial` replay no-clobber protection
+    //    strictly using DISPOSABLE copies inside `OwnedTempDir` (NEVER passing real operator
+    //    `scripts.zip` or real sibling `.npz` as `--replay` destinations!), with full byte-equality checks!
     // -------------------------------------------------------------------------
-    let owned_dir = OwnedTempDir::create_unique("dst_rl_f001_noclobber");
-    let zip_len_before = std::fs::metadata(&zip_path).unwrap().len();
-    assert!(
-        spawn_native_sim_world(
-            NativeScenario::OverworldSurvival,
-            &zip_path,
-            None,
-            require_live_tests(),
-            42,
-            Some(zip_path.clone()),
-        )
-        .is_err(),
-        "F-001: --replay aliasing --scripts-zip must fail before opening recorder"
-    );
-    assert_eq!(std::fs::metadata(&zip_path).unwrap().len(), zip_len_before);
+    let owned_dir = OwnedTempDir::create_unique("dst_rl_f001_f044_noclobber");
+    let disposable_zip = owned_dir.path().join("disposable_scripts.zip");
+    std::fs::copy(&zip_path, &disposable_zip).unwrap();
+    let zip_bytes_before = std::fs::read(&disposable_zip).unwrap();
+    let zip_hardlink = owned_dir.path().join("zip_hardlink.dstreplay");
+    std::fs::hard_link(&disposable_zip, &zip_hardlink).unwrap();
+
+    for forbidden in [&disposable_zip, &zip_hardlink] {
+        assert!(
+            spawn_native_sim_world(
+                NativeScenario::OverworldSurvival,
+                &disposable_zip,
+                None,
+                require_live_tests(),
+                42,
+                Some(forbidden.clone()),
+            )
+            .is_err(),
+            "F-001/F-044: --replay aliasing disposable scripts.zip or hardlink must fail"
+        );
+        assert_eq!(std::fs::read(&disposable_zip).unwrap(), zip_bytes_before);
+    }
 
     let existing = owned_dir.path().join("existing.dstreplay");
     let sentinel = b"DO_NOT_TRUNCATE_SENTINEL_BYTES";
@@ -3738,7 +3954,7 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
         assert!(
             spawn_native_sim_world(
                 NativeScenario::OverworldSurvival,
-                &zip_path,
+                &disposable_zip,
                 None,
                 require_live_tests(),
                 42,
@@ -3753,28 +3969,28 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     #[cfg(unix)]
     {
         let symlink_dst = owned_dir.path().join("symlink_out.dstreplay");
-        std::os::unix::fs::symlink(&existing, &symlink_dst).unwrap();
+        std::os::unix::fs::symlink(&disposable_zip, &symlink_dst).unwrap();
         assert!(
             spawn_native_sim_world(
                 NativeScenario::OverworldSurvival,
-                &zip_path,
+                &disposable_zip,
                 None,
                 require_live_tests(),
                 42,
                 Some(symlink_dst),
             )
             .is_err(),
-            "F-001: --replay symlink must fail"
+            "F-001/F-044: --replay symlink to disposable scripts.zip must fail"
         );
-        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+        assert_eq!(std::fs::read(&disposable_zip).unwrap(), zip_bytes_before);
     }
 
-    // Drop staged replay without publishing -> destination must NOT exist & no leftover staging!
+    // Drop StagedTrialWorld without running/publishing -> destination must NOT exist!
     let unpublished = owned_dir.path().join("unpublished.dstreplay");
     {
-        let (_sim, _pg, _staged) = spawn_native_sim_world(
+        let _world = spawn_native_sim_world(
             NativeScenario::OverworldSurvival,
-            &zip_path,
+            &disposable_zip,
             None,
             require_live_tests(),
             42,
@@ -3784,45 +4000,59 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     }
     assert!(
         !unpublished.exists(),
-        "F-001: dropping StagedReplay without publish must leave destination absent"
+        "F-001: dropping StagedTrialWorld without completion must leave destination absent"
     );
 
-    // `mapunet-trial` replay no-clobber: reject aliasing `.npz` and existing files without mutating bytes!
-    let npz_path = sibling_dst_mcp_root().join(".local/map_dataset/surface/map_00000.npz");
-    if npz_path.is_file() {
-        let npz_len_before = std::fs::metadata(&npz_path).unwrap().len();
-        assert!(
-            spawn_mapunet_sim_world_with_options(
-                &zip_path,
-                None,
-                require_live_tests(),
-                &npz_path,
-                42,
-                Some(npz_path.clone()),
-            )
-            .is_err(),
-            "F-001: mapunet-trial --replay aliasing .npz must fail before opening recorder"
-        );
-        assert_eq!(std::fs::metadata(&npz_path).unwrap().len(), npz_len_before);
-        assert!(
-            spawn_mapunet_sim_world_with_options(
-                &zip_path,
-                None,
-                require_live_tests(),
-                &npz_path,
-                42,
-                Some(existing.clone()),
-            )
-            .is_err(),
-            "F-001: mapunet-trial --replay pointing to existing file must fail"
-        );
-        assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+    // `F-044`: `mapunet-trial` replay no-clobber using disposable NPZ copy (required in strict mode!).
+    let src_npz = sibling_dst_mcp_root().join(".local/map_dataset/surface/map_00000.npz");
+    if src_npz.is_file() {
+        let disposable_npz = owned_dir.path().join("disposable_map.npz");
+        std::fs::copy(&src_npz, &disposable_npz).unwrap();
+        let npz_bytes_before = std::fs::read(&disposable_npz).unwrap();
+        let npz_hardlink = owned_dir.path().join("npz_hardlink.dstreplay");
+        std::fs::hard_link(&disposable_npz, &npz_hardlink).unwrap();
+        for forbidden in [&disposable_npz, &npz_hardlink, &existing] {
+            assert!(
+                spawn_mapunet_sim_world_with_options(
+                    &disposable_zip,
+                    None,
+                    require_live_tests(),
+                    &disposable_npz,
+                    42,
+                    Some(forbidden.clone()),
+                )
+                .is_err(),
+                "F-001/F-044: mapunet-trial --replay alias/existing must fail"
+            );
+            assert_eq!(std::fs::read(&disposable_npz).unwrap(), npz_bytes_before);
+            assert_eq!(std::fs::read(&existing).unwrap(), sentinel);
+        }
+        #[cfg(unix)]
+        {
+            let npz_symlink = owned_dir.path().join("npz_symlink.dstreplay");
+            std::os::unix::fs::symlink(&disposable_npz, &npz_symlink).unwrap();
+            assert!(
+                spawn_mapunet_sim_world_with_options(
+                    &disposable_zip,
+                    None,
+                    require_live_tests(),
+                    &disposable_npz,
+                    42,
+                    Some(npz_symlink),
+                )
+                .is_err(),
+                "F-001/F-044: mapunet-trial --replay symlink to disposable .npz must fail"
+            );
+            assert_eq!(std::fs::read(&disposable_npz).unwrap(), npz_bytes_before);
+        }
+    } else {
+        skip_or_fail_live("F-044 mapunet-trial NPZ alias check: surface/map_00000.npz not found");
     }
 
     // -------------------------------------------------------------------------
     // 2. `F-004`: Pitch dark 1.0u spider is INVISIBLE without nightvision (NO 2u dark exception!)
     // -------------------------------------------------------------------------
-    let (mut cave_sim, cpg, _) = spawn_native_sim_world(
+    let mut cave_world = spawn_native_sim_world(
         NativeScenario::CavesSurvival,
         &zip_path,
         None,
@@ -3831,6 +4061,8 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
         None,
     )
     .unwrap();
+    let cpg = cave_world.player_guid();
+    let cave_sim = cave_world.sim_mut();
     let dark_sp_guid: u32 = cave_sim
         .host()
         .lua()
@@ -3861,7 +4093,7 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     cave_sim.step_tick().unwrap();
     let mut dark_mem = WitnessedPoiMemory::default();
     let v_pitch_dark = extract_native_zero_cheat_view(
-        &cave_sim,
+        cave_sim,
         cpg,
         Some(&mut dark_mem),
         0,
@@ -3894,11 +4126,11 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     )
     .unwrap();
     for rpc in &eq_rpcs {
-        dispatch_client_rpc(&mut cave_sim, rpc).unwrap();
+        dispatch_client_rpc(cave_sim, rpc).unwrap();
     }
     cave_sim.step_tick().unwrap();
     let v_nv =
-        extract_native_zero_cheat_view(&cave_sim, cpg, None, 0, TaskConditioning::default())
+        extract_native_zero_cheat_view(cave_sim, cpg, None, 0, TaskConditioning::default())
             .unwrap();
     assert!(v_nv.player.has_nightvision);
     assert!(
@@ -3910,7 +4142,7 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     // 3. `F-005` (100-bucket quantization), `F-007` & `F-020` (CRAFT menu + CRAFTING_FILTERS),
     //    `F-008` (`cannotdrop` & `busy`), `F-018` (`CHEMICAL` vs `BURNABLE`), `F-019` (no COMBINESTACK)
     // -------------------------------------------------------------------------
-    let (mut sim, pg, _) = spawn_native_sim_world(
+    let mut world = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -3919,6 +4151,8 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
         None,
     )
     .unwrap();
+    let pg = world.player_guid();
+    let sim = world.sim_mut();
     let (lan_guid, fire_guid, nodrop_guid): (u32, u32, u32) = sim
         .host()
         .lua()
@@ -3961,7 +4195,7 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     sim.step_tick().unwrap();
 
     let v_998 =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let enc_998 = encode_native_v1(&v_998);
 
     // Update the SAME lantern from 0.998 to 0.9995 (both quantize to bucket 100 = 1.00 -> `F-005`!)
@@ -3971,7 +4205,7 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
         .call::<()>(lan_guid)
         .unwrap();
     let v_9995 =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     let enc_9995 = encode_native_v1(&v_9995);
     assert_eq!(
         enc_998.obs, enc_9995.obs,
@@ -4072,12 +4306,491 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
         .call::<()>(pg.0)
         .unwrap();
     let v_busy =
-        extract_native_zero_cheat_view(&sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
     assert_eq!(
         v_busy.masks.verb_mask,
         [1, 0, 0, 0, 0, 0, 0, 0, 0],
         "F-008: busy player must have verbs 1..=8 masked out"
     );
+    // `F-007`: while busy, BOTH `rec.can_build` (`rec_obs[:, 1]`) AND `craft_mask` MUST be false/0!
+    assert!(
+        v_busy.recipes.iter().all(|r| !r.can_build),
+        "F-007: busy player must have rec.can_build == false on every recipe"
+    );
+    assert!(v_busy.masks.craft_mask.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() {
+    // -------------------------------------------------------------------------
+    // 1. `F-043`: Explicit invalid `DST_SCRIPTS_ZIP` MUST fail fast even when a valid fallback exists!
+    // -------------------------------------------------------------------------
+    let owned_dir = OwnedTempDir::create_unique("dst_rl_r2_f043_f042");
+    let valid_fallback = owned_dir.path().join("fallback_scripts.zip");
+    std::fs::write(&valid_fallback, b"PK\x05\x06").unwrap();
+    let missing_explicit = owned_dir.path().join("does_not_exist.zip");
+    assert!(
+        resolve_scripts_zip_from(
+            Some(missing_explicit.to_str().unwrap()),
+            std::slice::from_ref(&valid_fallback)
+        )
+        .is_err(),
+        "F-043: missing explicit DST_SCRIPTS_ZIP must fail fast instead of falling back"
+    );
+    assert_eq!(
+        resolve_scripts_zip_from(None, std::slice::from_ref(&valid_fallback)).unwrap(),
+        Some(valid_fallback)
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. `F-004` & `F-023`: Dim `0.02` light visible (`NATIVE_V1_LIGHT_CUTOFF = 0.0`), `0.0` dark
+    //    invisible, `inked` hides targets & zeros `light8`, `in_storm_without_vision` caps at `< 5.0u`,
+    //    and unified ghost / daytime / dim `light8` agreement!
+    // -------------------------------------------------------------------------
+    let mut dim_world = LightWorld::new_dark();
+    dim_world.set_ambient_colour(0.02, 0.02, 0.02);
+    let mut p_vis = dst_rl::ClientPlayerSnap {
+        x: 0.0,
+        z: 0.0,
+        ..Default::default()
+    };
+    assert!(
+        ZeroCheatView::can_see_point_for_player(&dim_world, &p_vis, Vec3::new(10.0, 0.0, 0.0)),
+        "F-004: dim 0.02 light (> 0.0 DARK_CUTOFF) must be visible"
+    );
+    let dim_l8 = ZeroCheatView::compute_light8_for_player(&dim_world, &p_vis);
+    assert!(
+        dim_l8.iter().all(|&v| (v - 1.0).abs() < 1e-5),
+        "F-023: uniform dim 0.02 ambient light must illuminate all light8 rays"
+    );
+
+    // Inked player sees NOTHING even in daylight and gets all-0 light8!
+    let day_world = LightWorld::new();
+    p_vis.inked = true;
+    p_vis.has_nightvision = true;
+    assert!(!ZeroCheatView::can_see_point_for_player(
+        &day_world,
+        &p_vis,
+        Vec3::new(1.0, 0.0, 0.0)
+    ));
+    assert!(ZeroCheatView::compute_light8_for_player(&day_world, &p_vis)
+        .iter()
+        .all(|&v| v == 0.0));
+
+    // Storm without goggles: visible at 4.0u (`dist_sq = 16 < 25`), hidden at 5.5u (`30.25 >= 25`)!
+    p_vis.inked = false;
+    p_vis.has_nightvision = false;
+    p_vis.in_storm_without_vision = true;
+    assert!(ZeroCheatView::can_see_point_for_player(
+        &day_world,
+        &p_vis,
+        Vec3::new(4.0, 0.0, 0.0)
+    ));
+    assert!(!ZeroCheatView::can_see_point_for_player(
+        &day_world,
+        &p_vis,
+        Vec3::new(5.5, 0.0, 0.0)
+    ));
+
+    // Ghost in pitch darkness: sees points within 34u AND gets all-1.0 `light8`!
+    let pitch_dark = LightWorld::new_dark();
+    p_vis.in_storm_without_vision = false;
+    p_vis.is_ghost = true;
+    assert!(ZeroCheatView::can_see_point_for_player(
+        &pitch_dark,
+        &p_vis,
+        Vec3::new(20.0, 0.0, 0.0)
+    ));
+    assert!(
+        ZeroCheatView::compute_light8_for_player(&pitch_dark, &p_vis)
+            .iter()
+            .all(|&v| (v - 1.0).abs() < 1e-5)
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. `F-016`: Strict `validate_native_masks` rejects cross-verb action overrides
+    //    (`INV_EQUIP: "EAT"`, `INV_USE: "UNEQUIP"`) and incompatible/full `ADDFUEL` pairs!
+    // -------------------------------------------------------------------------
+    let mut base_view = ZeroCheatView::default();
+    base_view.inv[0] = Some(ClientInvSlot {
+        guid: Guid(1),
+        slot_kind: InvSlotKind::Hands,
+        prefab: "lantern".to_owned(),
+        accepts_fuel_type: FuelTypeKind::Cave,
+        accepts_fuel_tags: vec!["CAVE".to_owned()],
+        pct: 1.0, // full!
+        is_equippable: true,
+        equip_slot: EquipSlotKind::Hands,
+        equip_action: Some("UNEQUIP".to_owned()),
+        ..ClientInvSlot::default()
+    });
+    base_view.inv[3] = Some(ClientInvSlot {
+        guid: Guid(2),
+        slot_kind: InvSlotKind::Main,
+        prefab: "lightbulb".to_owned(),
+        fuel_type: FuelTypeKind::Cave,
+        fuel_tag: Some("CAVE".to_owned()),
+        is_edible: true,
+        use_action: Some("EAT".to_owned()),
+        ..ClientInvSlot::default()
+    });
+    base_view.inv[4] = Some(ClientInvSlot {
+        guid: Guid(3),
+        slot_kind: InvSlotKind::Main,
+        prefab: "log".to_owned(),
+        fuel_type: FuelTypeKind::Burnable,
+        fuel_tag: Some("BURNABLE".to_owned()),
+        ..ClientInvSlot::default()
+    });
+
+    let mut bad_eq_eat = base_view.clone();
+    bad_eq_eat.masks.inv_equip_mask[3] = 1;
+    bad_eq_eat.masks.inv_equip_actions[3] = Some("EAT".to_owned());
+    bad_eq_eat.masks.recompute_verb_mask();
+    assert!(
+        validate_native_masks(&bad_eq_eat).is_err(),
+        "F-016: INV_EQUIP carrying EAT must be rejected"
+    );
+
+    let mut bad_use_uneq = base_view.clone();
+    bad_use_uneq.masks.inv_use_mask[0] = 1;
+    bad_use_uneq.masks.inv_use_actions[0] = Some("UNEQUIP".to_owned());
+    bad_use_uneq.masks.recompute_verb_mask();
+    assert!(
+        validate_native_masks(&bad_use_uneq).is_err(),
+        "F-016: INV_USE carrying UNEQUIP must be rejected"
+    );
+
+    let mut bad_full_fuel = base_view.clone();
+    bad_full_fuel.masks.inv_apply_inv_mask[3 * 32] = 1;
+    bad_full_fuel
+        .masks
+        .inv_apply_inv_actions
+        .insert((3, 0), "ADDFUEL".to_owned());
+    bad_full_fuel.masks.recompute_verb_mask();
+    assert!(
+        validate_native_masks(&bad_full_fuel).is_err(),
+        "F-016: ADDFUEL targeting full (pct == 1.0) held lantern must be rejected"
+    );
+
+    let mut bad_mismatch_fuel = base_view.clone();
+    bad_mismatch_fuel.inv[0].as_mut().unwrap().pct = 0.5;
+    bad_mismatch_fuel.masks.inv_apply_inv_mask[4 * 32] = 1;
+    bad_mismatch_fuel
+        .masks
+        .inv_apply_inv_actions
+        .insert((4, 0), "ADDFUEL".to_owned());
+    bad_mismatch_fuel.masks.recompute_verb_mask();
+    assert!(
+        validate_native_masks(&bad_mismatch_fuel).is_err(),
+        "F-016: BURNABLE log ADDFUEL targeting CAVE lantern must be rejected"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Real DST Lua regressions: `F-005` (hambat 62-bucket perish), `F-008` (protected-slot
+    //    replacement + equip_restricted), `F-018` (wet ADDWETFUEL end-to-end), `F-020` (ARMOUR
+    //    filter excludes grass_umbrella/heatrock), `F-042` (simultaneous StagedTrialWorld), `F-048`!
+    // -------------------------------------------------------------------------
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("R2 real DST regressions: scripts.zip not found");
+        return;
+    };
+
+    // `F-005`: Two hambats in the SAME 62-bucket perish bin (`0.701` vs `0.704`) produce
+    // BIT-FOR-BIT IDENTICAL complete `NativeV1Encoded` (including `inv_obs[21]` `weapon_dmg`)!
+    let mut world = spawn_native_sim_world(
+        NativeScenario::OverworldSurvival,
+        &zip_path,
+        None,
+        require_live_tests(),
+        768999,
+        None,
+    )
+    .unwrap();
+    let pg = world.player_guid();
+    let sim = world.sim_mut();
+    let (hambat_guid, wet_log_guid, fire_guid, spear_guid, restricted_guid, unknown_anim_guid): (
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+    ) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            LoadPrefabFile("hambat")
+            LoadPrefabFile("spear")
+            LoadPrefabFile("armor_wood")
+            local inv = p.components.inventory
+            for k = 1, inv.maxslots do
+                local it = inv.itemslots[k]
+                if it then inv:RemoveItemBySlot(k); it:Remove() end
+            end
+            local hb = SpawnPrefab("hambat")
+            assert(hb and hb.components.perishable, "spawn hambat")
+            -- Both 0.705 and 0.714 map strictly into 62-bucket bin 44/62 (`[0.7016, 0.7177)`).
+            hb.components.perishable:SetPercent(0.705)
+            inv:GiveItem(hb)
+
+            local wlog = SpawnPrefab("boards")
+            assert(wlog, "spawn wet boards")
+            inv:GiveItem(wlog)
+            if wlog.components.inventoryitem and wlog.components.inventoryitem.InheritMoisture then
+                wlog.components.inventoryitem:InheritMoisture(100, true)
+            end
+            wlog:AddTag("wet")
+
+            local fire = SpawnPrefab("campfire")
+            assert(fire, "spawn campfire")
+            fire.Transform:SetPosition(1.5, 0, 0)
+            fire.components.fueled:SetPercent(0.35)
+
+            local sp = SpawnPrefab("spear")
+            assert(sp, "spawn spear")
+            inv:GiveItem(sp)
+
+            local r_hat = SpawnPrefab("footballhat")
+            assert(r_hat, "spawn restricted footballhat")
+            r_hat.components.equippable.restrictedtag = "not_wilson_restricted_tag"
+            inv:GiveItem(r_hat)
+
+            -- `F-048`: Networked visible entity with unresolved/empty anim name must yield anim_hash == 0!
+            local e_noanim = CreateEntity()
+            e_noanim.prefab = "probe_noanim"
+            e_noanim.entity:SetPrefabName("probe_noanim")
+            e_noanim.entity:AddTransform()
+            e_noanim.entity:AddNetwork()
+            e_noanim.Transform:SetPosition(1.2, 0, 1.2)
+
+            -- Add ingredients for torch, axe, armorwood, grass_umbrella, and heatrock (`F-020`)!
+            local function give(pref, n)
+                local e = SpawnPrefab(pref)
+                if e then
+                    if n and e.components.stackable then e.components.stackable:SetStackSize(n) end
+                    inv:GiveItem(e)
+                end
+            end
+            give("twigs", 4); give("cutgrass", 4); give("flint", 4); give("log", 8); give("rope", 4)
+            return hb.GUID, wlog.GUID, fire.GUID, sp.GUID, r_hat.GUID, e_noanim.GUID
+            "#,
+        )
+        .call(pg.0)
+        .unwrap();
+    sim.step_tick().unwrap();
+
+    let v_hb1 =
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let enc_hb1 = encode_native_v1(&v_hb1);
+
+    sim.host()
+        .lua()
+        .load("local g = ...; Ents[g].components.perishable:SetPercent(0.714)")
+        .call::<()>(hambat_guid)
+        .unwrap();
+    let v_hb2 =
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let enc_hb2 = encode_native_v1(&v_hb2);
+    assert_eq!(
+        enc_hb1.obs, enc_hb2.obs,
+        "F-005: two hambats in the same 62-bucket perish bin MUST produce identical obs (zero weapon_dmg sub-bucket leak!)"
+    );
+    assert_eq!(enc_hb1.masks, enc_hb2.masks);
+
+    // `F-048`: Entity with unresolved/empty anim name MUST have `anim_hash == 0`!
+    let noanim_idx = v_hb1
+        .entities
+        .iter()
+        .position(|e| e.guid == Guid(unknown_anim_guid))
+        .expect("probe_noanim must be visible");
+    assert_eq!(
+        v_hb1.entities[noanim_idx].anim_hash, 0,
+        "F-048: unresolved empty anim must produce anim_hash == 0"
+    );
+    assert_eq!(
+        enc_hb1.ids[NATIVE_V1_ID_ENT_ANIM_OFFSET + noanim_idx], 0,
+        "F-048: encoded ent_anim_id must be 0 when anim name is unresolved"
+    );
+
+    // `F-008`: `restrictedtag` item MUST NOT advertise `EQUIP` (`inv_equip_mask == 0`)!
+    let r_slot = v_hb1
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(restricted_guid)))
+        .unwrap();
+    assert!(v_hb1.inv[r_slot].as_ref().unwrap().equip_restricted);
+    assert_eq!(
+        v_hb1.masks.inv_equip_mask[r_slot], 0,
+        "F-008: restrictedtag equippable must have inv_equip_mask == 0"
+    );
+
+    // `F-008`: Locking currently equipped hands item (`ShouldPreventUnequipping`) MUST block stowed `spear` EQUIP!
+    let sp_slot_before = v_hb1
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(spear_guid)))
+        .unwrap();
+    assert_eq!(v_hb1.masks.inv_equip_mask[sp_slot_before], 1);
+    sim.host()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            local eq = p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+            assert(eq and eq.components.equippable, "expected equipped hands item")
+            eq.components.equippable.preventunequipping = true
+            "#,
+        )
+        .call::<()>(pg.0)
+        .unwrap();
+    let v_locked_hand =
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let sp_slot_locked = v_locked_hand
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(spear_guid)))
+        .unwrap();
+    assert_eq!(
+        v_locked_hand.masks.inv_equip_mask[0], 0,
+        "F-008: locked hands item must block UNEQUIP"
+    );
+    assert_eq!(
+        v_locked_hand.masks.inv_equip_mask[sp_slot_locked], 0,
+        "F-008: locked hands slot must block replacing it via stowed spear EQUIP"
+    );
+
+    // `F-020`: Unlock `armorwood`, `grass_umbrella`, `heatrock` in builder -> verify `CRAFTING_FILTERS`:
+    // `torch` light, `axe` tool, `armorwood` armor, AND `!is_armor` on `grass_umbrella` & `heatrock`!
+    sim.host()
+        .lua()
+        .load(
+            r#"
+            local p = Ents[...]
+            for _, rname in ipairs({"torch", "axe", "armorwood", "grass_umbrella", "heatrock"}) do
+                if AllRecipes and AllRecipes[rname] then
+                    p.components.builder:AddRecipe(rname)
+                end
+            end
+            "#,
+        )
+        .call::<()>(pg.0)
+        .unwrap();
+    let v_rec =
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let find_rec = |name: &str| {
+        v_rec
+            .recipes
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap_or_else(|| panic!("F-020: expected recipe {name} in dynamic recipes"))
+    };
+    assert!(find_rec("torch").is_light_or_fire);
+    assert!(find_rec("axe").is_tool_or_weapon);
+    assert!(find_rec("armorwood").is_armor);
+    assert!(
+        !find_rec("grass_umbrella").is_armor,
+        "F-020: grass_umbrella must NOT be misclassified as armor"
+    );
+    if let Some(hr) = v_rec.recipes.iter().find(|r| r.name == "heatrock") {
+        assert!(!hr.is_armor, "F-020: heatrock must NOT be misclassified as armor");
+    }
+
+    // `F-018`: Real-DST wet fuel `ADDWETFUEL` end-to-end refuels campfire!
+    let wlog_slot = v_rec
+        .inv
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(wet_log_guid)))
+        .unwrap();
+    let fire_idx = v_rec
+        .entities
+        .iter()
+        .position(|e| e.guid == Guid(fire_guid))
+        .unwrap();
+    assert!(v_rec.inv[wlog_slot].as_ref().unwrap().is_wet_fuel);
+    assert_eq!(
+        v_rec
+            .masks
+            .inv_apply_world_actions
+            .get(&(wlog_slot as u8, fire_idx as u8))
+            .map(String::as_str),
+        Some("ADDWETFUEL"),
+        "F-018: wet log must advertise ADDWETFUEL on campfire"
+    );
+    let fire_pct_before: f64 = sim
+        .host()
+        .lua()
+        .load("local g = ...; return Ents[g].components.fueled:GetPercent()")
+        .call(fire_guid)
+        .unwrap();
+    let wet_rpcs = translate_native_action(
+        &NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvApplyWorld as u8,
+            arg1: wlog_slot as u8,
+            arg2: fire_idx as u8,
+        },
+        &v_rec,
+    )
+    .unwrap();
+    for rpc in &wet_rpcs {
+        dispatch_client_rpc(sim, rpc).unwrap();
+    }
+    for _ in 0..35 {
+        sim.step_tick().unwrap();
+    }
+    let fire_pct_after: f64 = sim
+        .host()
+        .lua()
+        .load("local g = ...; return Ents[g].components.fueled:GetPercent()")
+        .call(fire_guid)
+        .unwrap();
+    assert!(
+        fire_pct_after > fire_pct_before + 0.05,
+        "F-018: real-DST ADDWETFUEL must refuel campfire ({fire_pct_before:.3} -> {fire_pct_after:.3})"
+    );
+
+    // `F-042`: Two simultaneous `StagedTrialWorld` instances own their own bound replay destinations
+    // and publish independently without any swappable public `StagedReplay` handle!
+    let r_a = owned_dir.path().join("trial_a.dstreplay");
+    let r_b = owned_dir.path().join("trial_b.dstreplay");
+    let w_a = spawn_native_sim_world(
+        NativeScenario::OverworldSurvival,
+        &zip_path,
+        None,
+        require_live_tests(),
+        101,
+        Some(r_a.clone()),
+    )
+    .unwrap();
+    let w_b = spawn_native_sim_world(
+        NativeScenario::SpiderCombat,
+        &zip_path,
+        None,
+        require_live_tests(),
+        202,
+        Some(r_b.clone()),
+    )
+    .unwrap();
+    assert_eq!(w_a.replay_dest(), Some(r_a.as_path()));
+    assert_eq!(w_b.replay_dest(), Some(r_b.as_path()));
+    let sum_a = run_native_sim_trial(
+        w_a,
+        LatencyConfig::headless_zero(),
+        101,
+        5,
+        2,
+        TaskConditioning::default(),
+        |_| NativeAction::move_only(0),
+    )
+    .unwrap();
+    assert_eq!(sum_a.replay_path.as_deref(), Some(r_a.as_path()));
+    assert!(r_a.is_file() && !r_b.exists());
+    // Dropping unfinished `w_b` cleans up staging without publishing `r_b`!
+    drop(w_b);
+    assert!(!r_b.exists());
 }
 
 // =========================================================================
@@ -4362,7 +5075,7 @@ fn test_load_save_fail_fast_validation_and_player_fog_restoration() {
     let malformed_player_cases: &[(&str, &str, &str)] = &[
         ("blank lua", "   ", "empty Lua payload"),
         ("comment only", "-- only a comment\n--[[ block ]]", "empty Lua payload"),
-        ("unterminated block comment", r#"return { prefab="wilson" --[[ unclosed }"#, "unterminated block comment"),
+        ("unterminated block comment", r#"return { prefab="wilson" --[[ unclosed }"#, "block comment"),
         ("empty table", "return {}", "Lua table is empty"),
         ("unrelated braces", "hello { prefab=\"wilson\" }", "must start with 'return { ... }'"),
         ("trailing tokens", r#"return { prefab="wilson" } extra()"#, "unexpected trailing tokens"),

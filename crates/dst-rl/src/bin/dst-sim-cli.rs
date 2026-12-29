@@ -368,7 +368,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(zip_path) = scripts_zip {
                 let native_scenario: NativeScenario = scenario.into();
-                let (mut sim, pg, staged_replay) = spawn_native_sim_world(
+                let world = spawn_native_sim_world(
                     native_scenario,
                     &zip_path,
                     data_dir.as_deref(),
@@ -377,8 +377,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     replay,
                 )?;
                 let sum = run_native_sim_trial(
-                    &mut sim,
-                    pg,
+                    world,
                     latency,
                     seed,
                     steps,
@@ -387,7 +386,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                         mode: native_scenario.default_task_mode(),
                         waypoint: None,
                     },
-                    staged_replay,
                     baseline_native_policy,
                 )?;
                 println!(
@@ -452,7 +450,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             rtt_ms,
         } => {
             if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg, staged_replay) = spawn_mapunet_sim_world_with_options(
+                let world = spawn_mapunet_sim_world_with_options(
                     &zip_path,
                     data_dir.as_deref(),
                     false,
@@ -473,8 +471,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     Box::new(HeuristicFrontierOracle)
                 };
                 let sum = run_mapunet_sim_trial(
-                    &mut sim,
-                    pg,
+                    world,
                     oracle.as_mut(),
                     &target,
                     latency,
@@ -482,7 +479,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     steps,
                     6,
                     5,
-                    staged_replay,
                 )?;
                 println!(
                     "mapunet-trial [dst-sim] complete: backend={} shard={} queries={} revealed={}->{} travel={:.2}u",
@@ -796,6 +792,35 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         if ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(36.0, 0.0, 0.0), true)
         {
             return Err("point beyond 34u obs range visible (F-024)".to_owned());
+        }
+        // `F-004`: inked actor sees nothing; storm without goggles caps range to < 5.0u (`dist_sq < 25`)!
+        let day = LightWorld::new();
+        if ZeroCheatView::can_see_point_with_vision(
+            &day,
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            true,
+            true,
+            false,
+        ) {
+            return Err("inked player must not see nearby target (F-004)".to_owned());
+        }
+        if !ZeroCheatView::can_see_point_with_vision(
+            &day,
+            Vec3::ZERO,
+            Vec3::new(4.0, 0.0, 0.0),
+            false,
+            false,
+            true,
+        ) || ZeroCheatView::can_see_point_with_vision(
+            &day,
+            Vec3::ZERO,
+            Vec3::new(5.5, 0.0, 0.0),
+            false,
+            false,
+            true,
+        ) {
+            return Err("storm vision range check failed (< 5.0u visible, >= 5.0u hidden, F-004)".to_owned());
         }
 
         // 2-tier priority classifier: fern is Tier 1, combat/light/hazard/item is Tier 0!

@@ -37,7 +37,7 @@ pub use sim_bridge::{
     run_mapunet_sim_trial, run_native_sim_trial, spawn_mapunet_sim_world,
     spawn_mapunet_sim_world_with_options, spawn_native_sim_world, DstSaveRunConfig,
     DstSaveRunSummary, MapUNetSimSummary, NativeScenario, NativeSimTrialSummary,
-    SavePopulationMode, StagedReplay, WitnessedPoiMemory,
+    SavePopulationMode, StagedTrialWorld, WitnessedPoiMemory,
 };
 pub use zero_cheat::{
     encode_native_v1, encode_native_v1_into, validate_native_masks, ClientEntitySnap,
@@ -56,5 +56,5 @@ pub use zero_cheat::{
     NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_MOVE_ACTIONS, NATIVE_V1_OBS_ENT_OFFSET,
     NATIVE_V1_OBS_INV_OFFSET, NATIVE_V1_OBS_REC_OFFSET, NATIVE_V1_OBS_SELF_OFFSET,
     NATIVE_V1_RAY_RANGE, NATIVE_V1_REC_FEAT_DIM, NATIVE_V1_SCHEMA_VERSION, NATIVE_V1_SELF_DIM,
-    NATIVE_V1_VERB_ACTIONS,
+    NATIVE_V1_VERB_ACTIONS, SANDSTORM_VISION_RANGE_SQ,
 };

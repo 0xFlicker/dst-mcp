@@ -67,7 +67,7 @@ local function is_accessible_item(player, obj, require_grand_owner)
     return true
 end
 
-local function can_add_fuel_authoritative(player, target_ent, fuel_item)
+local function can_add_fuel_authoritative(player, target_ent, fuel_item, expect_wet)
     local fueled = target_ent and target_ent.components and target_ent.components.fueled
     if not (fueled and fueled.accepting) then
         return false
@@ -79,6 +79,10 @@ local function can_add_fuel_authoritative(player, target_ent, fuel_item)
         return false
     end
     if fueled.cantakefuelitemfn and not fueled.cantakefuelitemfn(target_ent, fuel_item, player) then
+        return false
+    end
+    local is_wet = fuel_item.GetIsWet ~= nil and fuel_item:GetIsWet() == true
+    if is_wet ~= expect_wet then
         return false
     end
     return true
@@ -719,10 +723,17 @@ impl Simulation {
                     end
                     if act == ACTIONS.EQUIP then
                         local eq = item.components.equippable
-                        if eq and not eq:IsEquipped()
-                            and (eq.restrictedtag == nil or p:HasTag(eq.restrictedtag))
-                        then
-                            p.components.inventory:Equip(item)
+                        if eq and not eq:IsEquipped() then
+                            local restricted = (eq.IsRestricted ~= nil and eq:IsRestricted(p))
+                                or (eq.restrictedtag ~= nil and not p:HasTag(eq.restrictedtag))
+                            local heavy_blocked = p.components.inventory.noheavylifting and item:HasTag("heavy")
+                            local old_item = p.components.inventory:GetEquippedItem(eq.equipslot)
+                            local old_locked = old_item ~= nil
+                                and old_item.components.equippable ~= nil
+                                and old_item.components.equippable:ShouldPreventUnequipping()
+                            if not restricted and not heavy_blocked and not old_locked then
+                                p.components.inventory:Equip(item)
+                            end
                         end
                     elseif act == ACTIONS.UNEQUIP then
                         local eq = item.components.equippable
@@ -751,12 +762,24 @@ impl Simulation {
                                 or item.components.simplebook ~= nil
                         elseif act == ACTIONS.CASTSPELL then
                             eligible = item.components.spellcaster ~= nil
-                        elseif act == ACTIONS.TURNON then
+                        elseif act == ACTIONS.TURNON or act == ACTIONS.TURNOFF then
+                            -- Build 768999 `componentactions.lua:2768-2781`: held equippable machines
+                            -- (e.g. lantern) MUST still be equipped at arrival time!
                             local m = item.components.machine
-                            eligible = m ~= nil and m.enabled and not m.oncooldown and not m:IsOn()
-                        elseif act == ACTIONS.TURNOFF then
-                            local m = item.components.machine
-                            eligible = m ~= nil and m.enabled and not m.oncooldown and m:IsOn()
+                            local eq = item.components.equippable
+                            local can_toggle_held = m ~= nil
+                                and m.enabled
+                                and not m.oncooldown
+                                and not item:HasTag("fueldepleted")
+                                and not item:HasTag("groundonlymachine")
+                                and (eq == nil or eq:IsEquipped())
+                            if can_toggle_held then
+                                if act == ACTIONS.TURNON then
+                                    eligible = not m:IsOn()
+                                else
+                                    eligible = m:IsOn()
+                                end
+                            end
                         elseif act == ACTIONS.USEITEM then
                             eligible = (item.components.toggleableitem ~= nil and item.components.toggleableitem:CanInteract(p))
                                 or (item.components.useableitem ~= nil and item.components.useableitem:CanInteract(p))
@@ -835,7 +858,9 @@ impl Simulation {
                     end
                     local eligible = false
                     if act == ACTIONS.ADDFUEL then
-                        eligible = can_add_fuel_authoritative(p, item, active_item)
+                        eligible = can_add_fuel_authoritative(p, item, active_item, false)
+                    elseif act == ACTIONS.ADDWETFUEL then
+                        eligible = can_add_fuel_authoritative(p, item, active_item, true)
                     elseif act == ACTIONS.REPAIR then
                         eligible = can_repair_authoritative(item, active_item)
                     elseif act == ACTIONS.SEW then
@@ -886,7 +911,9 @@ impl Simulation {
                     end
                     local eligible = false
                     if act == ACTIONS.ADDFUEL then
-                        eligible = can_add_fuel_authoritative(p, tgt, item)
+                        eligible = can_add_fuel_authoritative(p, tgt, item, false)
+                    elseif act == ACTIONS.ADDWETFUEL then
+                        eligible = can_add_fuel_authoritative(p, tgt, item, true)
                     elseif act == ACTIONS.COOK then
                         eligible = tgt.components.cooker ~= nil
                             and item.components.cookable ~= nil
@@ -1408,6 +1435,8 @@ mod tests {
             .expect("minimal synthetic carrot anim catalog");
         cat.insert_anim_bin(&make_bank("rocks", &[("f1", 1), ("f2", 1), ("f3", 1)]))
             .expect("minimal synthetic rocks anim catalog");
+        cat.insert_anim_bin(&make_bank("axe", &[("idle", 1)]))
+            .expect("minimal synthetic axe anim catalog");
         Arc::new(cat)
     }
 
@@ -1678,7 +1707,7 @@ mod tests {
                 w.components.inventory:Equip(held_lantern)
 
                 local bulb = SpawnPrefab("lightbulb")
-                bulb.components.stackable:SetStackSize(4)
+                bulb.components.stackable:SetStackSize(8)
                 w.components.inventory:GiveItem(bulb)
 
                 local carrot = SpawnPrefab("carrot")
@@ -1922,6 +1951,278 @@ mod tests {
         assert!(
             fuel_pct(&sim, ground_lantern) > before_ground + 0.1,
             "held lightbulb must refuel visible world lantern via ControllerUseItemOnSceneFromInvTile"
+        );
+
+        // 6b. F-018: Wet fuel (`ADDWETFUEL`) succeeds on both inv-on-inv and inv-on-scene, while
+        //     delayed dry `ADDFUEL` arriving wet AND delayed wet `ADDWETFUEL` arriving dry are rejected!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local hl, gl, b = Ents[({ ... })[1]], Ents[({ ... })[2]], Ents[({ ... })[3]]
+                hl.components.fueled:SetPercent(0.25)
+                gl.components.fueled:SetPercent(0.25)
+                b:AddTag("wet")
+                "#,
+            )
+            .call::<()>((held_lantern, ground_lantern, held_bulb))
+            .unwrap();
+        let before_wet_inv = fuel_pct(&sim, held_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: "ADDWETFUEL".to_owned(),
+            item: Guid(held_lantern),
+            active_item: Guid(held_bulb),
+        })
+        .unwrap();
+        for _ in 0..20 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            fuel_pct(&sim, held_lantern) > before_wet_inv + 0.05,
+            "F-018: wet lightbulb must refuel equipped lantern via ADDWETFUEL"
+        );
+
+        let before_wet_scene = fuel_pct(&sim, ground_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: "ADDWETFUEL".to_owned(),
+            item: Guid(held_bulb),
+            target: Guid(ground_lantern),
+        })
+        .unwrap();
+        for _ in 0..25 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            fuel_pct(&sim, ground_lantern) > before_wet_scene + 0.05,
+            "F-018: wet lightbulb must refuel world lantern via ADDWETFUEL"
+        );
+
+        // Delayed dry ADDFUEL -> source becomes wet before arrival -> MUST be rejected!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local hl, gl, b = Ents[({ ... })[1]], Ents[({ ... })[2]], Ents[({ ... })[3]]
+                hl.components.fueled:SetPercent(0.25)
+                gl.components.fueled:SetPercent(0.25)
+                b:RemoveTag("wet")
+                "#,
+            )
+            .call::<()>((held_lantern, ground_lantern, held_bulb))
+            .unwrap();
+        let stack_before_dry_to_wet = stack_size(&sim, held_bulb);
+        let deliver_wet = sim.tick() + 3;
+        sim.enqueue_rpc(
+            deliver_wet,
+            SimRpc::ControllerUseItemOnItemFromInvTile {
+                action_name: "ADDFUEL".to_owned(),
+                item: Guid(held_lantern),
+                active_item: Guid(held_bulb),
+            },
+        );
+        sim.enqueue_rpc(
+            deliver_wet,
+            SimRpc::ControllerUseItemOnSceneFromInvTile {
+                action_name: "ADDFUEL".to_owned(),
+                item: Guid(held_bulb),
+                target: Guid(ground_lantern),
+            },
+        );
+        sim.host()
+            .lua()
+            .load("Ents[...]:AddTag('wet')")
+            .call::<()>(held_bulb)
+            .unwrap();
+        for _ in 0..12 {
+            sim.step_tick().unwrap();
+        }
+        assert_eq!(
+            stack_size(&sim, held_bulb),
+            stack_before_dry_to_wet,
+            "F-018: delayed dry ADDFUEL arriving after source became wet must be rejected"
+        );
+
+        // Delayed wet ADDWETFUEL -> source dries before arrival -> MUST be rejected!
+        let deliver_dry = sim.tick() + 3;
+        sim.enqueue_rpc(
+            deliver_dry,
+            SimRpc::ControllerUseItemOnItemFromInvTile {
+                action_name: "ADDWETFUEL".to_owned(),
+                item: Guid(held_lantern),
+                active_item: Guid(held_bulb),
+            },
+        );
+        sim.enqueue_rpc(
+            deliver_dry,
+            SimRpc::ControllerUseItemOnSceneFromInvTile {
+                action_name: "ADDWETFUEL".to_owned(),
+                item: Guid(held_bulb),
+                target: Guid(ground_lantern),
+            },
+        );
+        sim.host()
+            .lua()
+            .load("Ents[...]:RemoveTag('wet')")
+            .call::<()>(held_bulb)
+            .unwrap();
+        for _ in 0..12 {
+            sim.step_tick().unwrap();
+        }
+        assert_eq!(
+            stack_size(&sim, held_bulb),
+            stack_before_dry_to_wet,
+            "F-018: delayed wet ADDWETFUEL arriving after source dried must be rejected"
+        );
+
+        // 6c. F-006: Delayed unequip-before-toggle (`TURNON`/`TURNOFF`) on an equippable machine
+        //     (lantern) MUST be rejected when no longer equipped at arrival time!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local l = Ents[...]
+                l.components.machine.oncooldown = false
+                if not l.components.machine:IsOn() then l.components.machine:TurnOn() end
+                "#,
+            )
+            .call::<()>(held_lantern)
+            .unwrap();
+        let deliver_toggle = sim.tick() + 3;
+        sim.enqueue_rpc(
+            deliver_toggle,
+            SimRpc::UseItemFromInvTile {
+                action_name: "TURNOFF".to_owned(),
+                item: Guid(held_lantern),
+            },
+        );
+        sim.enqueue_rpc(
+            deliver_toggle + 1,
+            SimRpc::UseItemFromInvTile {
+                action_name: "TURNON".to_owned(),
+                item: Guid(held_lantern),
+            },
+        );
+        // Unequip lantern before delayed TURNOFF/TURNON arrive!
+        sim.dispatch_rpc_now(&SimRpc::UseItemFromInvTile {
+            action_name: "UNEQUIP".to_owned(),
+            item: Guid(held_lantern),
+        })
+        .unwrap();
+        for _ in 0..12 {
+            sim.step_tick().unwrap();
+        }
+        let lantern_on_after_unequipped_toggle: bool = sim
+            .host()
+            .lua()
+            .load("return Ents[...].components.machine:IsOn()")
+            .call(held_lantern)
+            .unwrap();
+        assert!(
+            !lantern_on_after_unequipped_toggle,
+            "F-006: delayed TURNON on unequipped lantern must be rejected"
+        );
+        // Also verify delayed TURNOFF is rejected on an unequipped equippable machine even if ON!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local l = Ents[...]
+                l.components.machine.oncooldown = false
+                l.components.machine:TurnOn()
+                l.components.machine.oncooldown = false
+                "#,
+            )
+            .call::<()>(held_lantern)
+            .unwrap();
+        let deliver_off = sim.tick() + 2;
+        sim.enqueue_rpc(
+            deliver_off,
+            SimRpc::UseItemFromInvTile {
+                action_name: "TURNOFF".to_owned(),
+                item: Guid(held_lantern),
+            },
+        );
+        for _ in 0..8 {
+            sim.step_tick().unwrap();
+        }
+        let still_on_after_unequipped_turnoff: bool = sim
+            .host()
+            .lua()
+            .load("return Ents[...].components.machine:IsOn()")
+            .call(held_lantern)
+            .unwrap();
+        assert!(
+            still_on_after_unequipped_turnoff,
+            "F-006: delayed TURNOFF on unequipped lantern must be rejected"
+        );
+        sim.host()
+            .lua()
+            .load("Ents[...].components.machine:TurnOff()")
+            .call::<()>(held_lantern)
+            .unwrap();
+
+        // Re-equip lantern and verify F-006 EQUIP guards: protected-slot replacement AND restrictedtag!
+        sim.dispatch_rpc_now(&SimRpc::UseItemFromInvTile {
+            action_name: "EQUIP".to_owned(),
+            item: Guid(held_lantern),
+        })
+        .unwrap();
+        let axe_guid: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local p, l = Ents[({ ... })[1]], Ents[({ ... })[2]]
+                local axe = SpawnPrefab("axe")
+                p.components.inventory:GiveItem(axe)
+                l.components.equippable:SetPreventUnequipping(true)
+                return axe.GUID
+                "#,
+            )
+            .call((pg, held_lantern))
+            .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::UseItemFromInvTile {
+            action_name: "EQUIP".to_owned(),
+            item: Guid(axe_guid),
+        })
+        .unwrap();
+        let equipped_guid_1: u32 = sim
+            .host()
+            .lua()
+            .load("local eq = Ents[...].components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS); return eq and eq.GUID or 0")
+            .call(pg)
+            .unwrap();
+        assert_eq!(
+            equipped_guid_1, held_lantern,
+            "F-006: EQUIP must not replace an equipped item with ShouldPreventUnequipping() == true"
+        );
+
+        // Unlock lantern, restrict axe via `restrictedtag`, and verify EQUIP is still rejected.
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local l, a = Ents[({ ... })[1]], Ents[({ ... })[2]]
+                l.components.equippable:SetPreventUnequipping(false)
+                a.components.equippable.restrictedtag = "not_wilson_restricted"
+                "#,
+            )
+            .call::<()>((held_lantern, axe_guid))
+            .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::UseItemFromInvTile {
+            action_name: "EQUIP".to_owned(),
+            item: Guid(axe_guid),
+        })
+        .unwrap();
+        let equipped_guid_2: u32 = sim
+            .host()
+            .lua()
+            .load("local eq = Ents[...].components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS); return eq and eq.GUID or 0")
+            .call(pg)
+            .unwrap();
+        assert_eq!(
+            equipped_guid_2, held_lantern,
+            "F-006: EQUIP must reject items whose restrictedtag the player lacks"
         );
 
         // 7. UseItemFromInvTile UNEQUIP moves equipped lantern into itemslots (not limbo), then

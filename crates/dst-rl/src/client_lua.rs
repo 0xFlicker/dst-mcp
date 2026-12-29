@@ -15,6 +15,9 @@ use crate::error::RlError;
 
 /// Maximum nested Lua table depth allowed during [`lua_to_json`] conversion (`F-036`).
 pub const MAX_LUA_JSON_DEPTH: usize = 64;
+/// Aggregate visited-node budget across an entire [`lua_to_json`] conversion to prevent
+/// exponential memory/CPU blowup on shared acyclic Lua DAG tables (`F-045`).
+pub const MAX_LUA_JSON_NODES: usize = 65_536;
 
 /// Creates a physically isolated client-sandboxed Lua VM (no `io`, no `os`, no `package`,
 /// no `debug`, no `loadfile`, no `dofile`, no bytecode `loadstring`, no `TheWorld`).
@@ -109,17 +112,27 @@ pub fn json_to_lua(lua: &Lua, val: &JsonValue) -> mlua::Result<LuaValue> {
 }
 
 /// Converts a Lua value back to `serde_json::Value` (detecting 1-indexed sequential arrays),
-/// rejecting cyclic tables and excessive nesting depth (`F-036`) without exhausting the Rust stack.
+/// rejecting cyclic tables, excessive nesting depth (`F-036`), and exponential shared-DAG
+/// expansion (`F-045`) without exhausting the Rust stack or heap.
 pub(crate) fn lua_to_json(val: LuaValue) -> Result<JsonValue, RlError> {
     let mut active_tables = HashSet::new();
-    lua_to_json_inner(val, 0, &mut active_tables)
+    let mut node_budget = MAX_LUA_JSON_NODES;
+    lua_to_json_inner(val, 0, &mut active_tables, &mut node_budget)
 }
 
 fn lua_to_json_inner(
     val: LuaValue,
     depth: usize,
     active_tables: &mut HashSet<usize>,
+    node_budget: &mut usize,
 ) -> Result<JsonValue, RlError> {
+    if *node_budget == 0 {
+        return Err(RlError::Lua(format!(
+            "Lua value exceeded max JSON conversion node budget ({MAX_LUA_JSON_NODES})"
+        )));
+    }
+    *node_budget -= 1;
+
     match val {
         LuaValue::Nil => Ok(JsonValue::Null),
         LuaValue::Boolean(b) => Ok(JsonValue::Bool(b)),
@@ -148,6 +161,11 @@ fn lua_to_json_inner(
                 for pair in tbl.clone().pairs::<LuaValue, LuaValue>() {
                     let (k, _) = pair?;
                     count += 1;
+                    if count > MAX_LUA_JSON_NODES {
+                        return Err(RlError::Lua(format!(
+                            "Lua table exceeded max JSON conversion node budget ({MAX_LUA_JSON_NODES})"
+                        )));
+                    }
                     match k {
                         LuaValue::Integer(i) if i >= 1 && (i as usize) <= len => {}
                         LuaValue::Number(n)
@@ -159,9 +177,14 @@ fn lua_to_json_inner(
                     }
                 }
                 if is_array && count == len {
-                    let mut arr = Vec::with_capacity(len);
+                    let mut arr = Vec::with_capacity(len.min(*node_budget));
                     for i in 1..=len {
-                        arr.push(lua_to_json_inner(tbl.raw_get(i)?, depth + 1, active_tables)?);
+                        arr.push(lua_to_json_inner(
+                            tbl.raw_get(i)?,
+                            depth + 1,
+                            active_tables,
+                            node_budget,
+                        )?);
                     }
                     Ok(JsonValue::Array(arr))
                 } else {
@@ -174,7 +197,10 @@ fn lua_to_json_inner(
                             LuaValue::Number(n) => n.to_string(),
                             _ => continue,
                         };
-                        map.insert(key_str, lua_to_json_inner(v, depth + 1, active_tables)?);
+                        map.insert(
+                            key_str,
+                            lua_to_json_inner(v, depth + 1, active_tables, node_budget)?,
+                        );
                     }
                     Ok(JsonValue::Object(map))
                 }
@@ -192,7 +218,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn f036_lua_to_json_rejects_direct_and_indirect_cycles_and_excess_depth() {
+    fn f036_f045_lua_to_json_rejects_cycles_excess_depth_and_exponential_shared_dags() {
         let lua = create_isolated_client_lua().unwrap();
 
         let self_cycle: LuaValue = lua
@@ -233,7 +259,26 @@ mod tests {
             "expected max depth error, got {err:?}"
         );
 
-        // Shared non-cyclic DAG subtables remain valid.
+        // F-045: Depth-30 shared acyclic diamond DAG (`2^30` leaves) MUST fail cleanly on node budget!
+        let dag_bomb: LuaValue = lua
+            .load(
+                r#"
+                local t = { leaf = 1 }
+                for i = 1, 30 do
+                    t = { a = t, b = t }
+                end
+                return t
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let err = lua_to_json(dag_bomb).unwrap_err();
+        assert!(
+            matches!(err, RlError::Lua(ref m) if m.contains("node budget")),
+            "F-045: expected aggregate node budget rejection on shared DAG bomb, got {err:?}"
+        );
+
+        // Small shared non-cyclic DAG subtables remain valid.
         let dag: LuaValue = lua
             .load("local shared = { x = 7 }; return { a = shared, b = shared }")
             .eval()
