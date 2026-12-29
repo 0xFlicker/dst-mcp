@@ -288,6 +288,61 @@ fn accepts_fuel_tags_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> V
     out
 }
 
+/// Exact Build `768999` `MATERIALS` values (`scripts/constants.lua:1939-1959`) for strictly
+/// client-replicated world repair target tags (`componentactions.lua:1697-1707`, `F-016`).
+const DST_REPAIR_MATERIALS: &[&str] = &[
+    "wood",
+    "stone",
+    "hay",
+    "thulecite",
+    "gem",
+    "gears",
+    "moonrock",
+    "ice",
+    "carrot",
+    "sculpture",
+    "fossil",
+    "moon_altar",
+    "kelp",
+    "shell",
+    "nightmare",
+    "dreadstone",
+    "salt",
+    "vitae",
+];
+
+/// Strictly client-replicated compatible repair tags (`<mode>_<material>`) accepted by a world
+/// entity, mirroring Build `768999` `componentactions.lua:1697-1707` purely from public tags (`F-016`).
+fn repair_target_tags_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> Vec<String> {
+    let work = has_tag_fast(st, rec_tags, "workrepairable");
+    let health = has_tag_fast(st, rec_tags, "healthrepairable");
+    let freshen = has_tag_fast(st, rec_tags, "fresh")
+        || has_tag_fast(st, rec_tags, "stale")
+        || has_tag_fast(st, rec_tags, "spoiled");
+    let finiteuses = has_tag_fast(st, rec_tags, "finiteusesrepairable");
+    if !(work || health || freshen || finiteuses) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &mat in DST_REPAIR_MATERIALS {
+        if has_tag_fast(st, rec_tags, &format!("repairable_{mat}")) {
+            if work {
+                out.push(format!("work_{mat}"));
+            }
+            if health {
+                out.push(format!("health_{mat}"));
+            }
+            if freshen {
+                out.push(format!("freshen_{mat}"));
+            }
+            if finiteuses {
+                out.push(format!("finiteuses_{mat}"));
+            }
+        }
+    }
+    out
+}
+
 /// Strictly client-replicated ground machine toggle action (`TURNON`/`TURNOFF`) mirroring
 /// `scripts/componentactions.lua:535-552` purely from public network tags.
 #[inline]
@@ -403,20 +458,9 @@ fn is_verified_light_owner_prefab(prefab: &str) -> bool {
 pub fn extract_native_zero_cheat_view(
     sim: &Simulation,
     player_guid: Guid,
-    poi_memory: Option<&mut WitnessedPoiMemory>,
-    darkness_ticks: u32,
-    task: TaskConditioning,
-) -> Result<ZeroCheatView, RlError> {
-    extract_native_zero_cheat_view_inner(sim, player_guid, poi_memory, darkness_ticks, task, false)
-}
-
-fn extract_native_zero_cheat_view_inner(
-    sim: &Simulation,
-    player_guid: Guid,
     mut poi_memory: Option<&mut WitnessedPoiMemory>,
     darkness_ticks: u32,
     task: TaskConditioning,
-    pending_inv_op: bool,
 ) -> Result<ZeroCheatView, RlError> {
     let lua = sim.host().lua();
     let st = sim.host().state().borrow();
@@ -822,6 +866,31 @@ fn extract_native_zero_cheat_view_inner(
                     use_action = it:HasTag("turnedon") and "TURNOFF" or "TURNON"
                 end
 
+                -- Build 768999 `componentactions.lua:1697-1707` exact replicated repair material
+                -- and mode tags (`F-016`: prevents `WOOD` log advertising `REPAIR` on `ICE` icehat!).
+                local repair_source_tags = {}
+                local repair_target_tags = {}
+                if it.HasTag and MATERIALS then
+                    local t_work = it:HasTag("workrepairable")
+                    local t_health = it:HasTag("healthrepairable")
+                    local t_fresh = it:HasTag("fresh") or it:HasTag("stale") or it:HasTag("spoiled")
+                    local t_finite = it:HasTag("finiteusesrepairable")
+                    for _, mat in pairs(MATERIALS) do
+                        if type(mat) == "string" and mat ~= "" then
+                            if it:HasTag("work_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "work_" .. mat end
+                            if it:HasTag("health_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "health_" .. mat end
+                            if it:HasTag("freshen_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "freshen_" .. mat end
+                            if it:HasTag("finiteuses_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "finiteuses_" .. mat end
+                            if it:HasTag("repairable_" .. mat) then
+                                if t_work then repair_target_tags[#repair_target_tags + 1] = "work_" .. mat end
+                                if t_health then repair_target_tags[#repair_target_tags + 1] = "health_" .. mat end
+                                if t_fresh then repair_target_tags[#repair_target_tags + 1] = "freshen_" .. mat end
+                                if t_finite then repair_target_tags[#repair_target_tags + 1] = "finiteuses_" .. mat end
+                            end
+                        end
+                    end
+                end
+
                 return {
                     slot = slot_idx,
                     slot_kind = slot_kind_u8,
@@ -860,7 +929,9 @@ fn extract_native_zero_cheat_view_inner(
                     use_action = use_action,
                     can_cook_item = (ic.cookable ~= nil),
                     can_repair = (ic.repairer ~= nil),
+                    repair_source_tags = repair_source_tags,
                     is_repairable = (ic.repairable ~= nil),
+                    repair_target_tags = repair_target_tags,
                     can_sew = (ic.sewing ~= nil),
                     is_sewable = (it.HasTag and it:HasTag("needssewing") == true) or false,
                     can_deploy = (ic.deployable ~= nil),
@@ -1109,6 +1180,28 @@ fn extract_native_zero_cheat_view_inner(
                     }
                 }
             }
+            let mut repair_source_tags = Vec::new();
+            if let Ok(rst_tbl) = row.raw_get::<Table>("repair_source_tags") {
+                for rt in rst_tbl.sequence_values::<String>() {
+                    let s = rt?;
+                    if !s.is_empty() {
+                        repair_source_tags.push(s);
+                    }
+                }
+            }
+            repair_source_tags.sort();
+            repair_source_tags.dedup();
+            let mut repair_target_tags = Vec::new();
+            if let Ok(rtt_tbl) = row.raw_get::<Table>("repair_target_tags") {
+                for rt in rtt_tbl.sequence_values::<String>() {
+                    let s = rt?;
+                    if !s.is_empty() {
+                        repair_target_tags.push(s);
+                    }
+                }
+            }
+            repair_target_tags.sort();
+            repair_target_tags.dedup();
             let accepts_fuel_raw = row.raw_get::<String>("accepts_fuel_type").unwrap_or_default();
             inv_slots[slot_idx] = Some(ClientInvSlot {
                 guid: Guid(row.raw_get::<u32>("guid").unwrap_or(0)),
@@ -1150,7 +1243,9 @@ fn extract_native_zero_cheat_view_inner(
                 equip_restricted: row.raw_get::<bool>("equip_restricted").unwrap_or(false),
                 has_nightvision: row.raw_get::<bool>("has_nightvision").unwrap_or(false),
                 can_repair: row.raw_get::<bool>("can_repair").unwrap_or(false),
+                repair_source_tags,
                 is_repairable: row.raw_get::<bool>("is_repairable").unwrap_or(false),
+                repair_target_tags,
                 can_sew: row.raw_get::<bool>("can_sew").unwrap_or(false),
                 is_sewable: row.raw_get::<bool>("is_sewable").unwrap_or(false),
                 can_cook_item: row.raw_get::<bool>("can_cook_item").unwrap_or(false),
@@ -1200,8 +1295,7 @@ fn extract_native_zero_cheat_view_inner(
             if name.is_empty() {
                 continue;
             }
-            let can_build =
-                row.raw_get::<bool>("can_build").unwrap_or(false) && can_act && !pending_inv_op;
+            let can_build = row.raw_get::<bool>("can_build").unwrap_or(false) && can_act;
             let knows_recipe = row.raw_get::<bool>("knows").unwrap_or(false);
             let sortkey = (row.raw_get::<f64>("sortkey").unwrap_or(0.0) * 1000.0) as i64;
             let snap = ClientRecipeSnap {
@@ -1516,6 +1610,8 @@ fn extract_native_zero_cheat_view_inner(
             .first()
             .map(|s| FuelTypeKind::from_dst_name(s))
             .unwrap_or(FuelTypeKind::None);
+        let repair_target_tags = repair_target_tags_from_tags(&st, &rec.tags);
+        let is_sewable = has_tag_fast(&st, &rec.tags, "needssewing");
 
         // Client-observable hazard / GroundCreep / AoE effect radius (`ent_obs` idx `27`).
         let effect_radius = if let Some(&cr) = creep_radius_by_guid.get(&g) {
@@ -1612,6 +1708,8 @@ fn extract_native_zero_cheat_view_inner(
             is_cooker_or_fire,
             accepts_fuel_type,
             accepts_fuel_tags,
+            repair_target_tags,
+            is_sewable,
             light_radius,
             effect_radius,
             is_obstacle,
@@ -1700,10 +1798,12 @@ fn extract_native_zero_cheat_view_inner(
                     continue;
                 };
 
-                let action: Option<&'static str> = if dst_it.pct < 0.999 {
+                let action: Option<&'static str> = if (0.0..1.0).contains(&dst_it.pct) {
                     if let Some(fuel_act) = src_it.fuel_action_for_tags(&dst_it.accepts_fuel_tags) {
                         Some(fuel_act)
-                    } else if src_it.can_repair && dst_it.is_repairable {
+                    } else if dst_it.is_repairable
+                        && src_it.can_repair_target_tags(&dst_it.repair_target_tags)
+                    {
                         Some("REPAIR")
                     } else if src_it.can_sew && dst_it.is_sewable {
                         Some("SEW")
@@ -1745,6 +1845,10 @@ fn extract_native_zero_cheat_view_inner(
                         Some(fuel_act)
                     } else if src_it.can_cook_item && ent.is_cooker_or_fire {
                         Some("COOK")
+                    } else if src_it.can_repair_target_tags(&ent.repair_target_tags) {
+                        Some("REPAIR")
+                    } else if src_it.can_sew && ent.is_sewable {
+                        Some("SEW")
                     } else if !src_equipped && ent.is_container {
                         Some("STORE")
                     } else if ent_aux[j].is_trader {
@@ -1994,10 +2098,14 @@ where
 
     for _ in 0..steps {
         let cur_tick = sim.tick();
-        let obs = obs_ring
+        let mut obs = obs_ring
             .read_at(cur_tick)
             .cloned()
             .unwrap_or_else(|| latest_live_view.clone());
+        // F-007 (R5): Apply current client-local pending inventory/craft RPC gating AFTER
+        // popping from `ObsDelayRing`, keeping `rec.can_build`, `craft_mask`, and `verb_mask[8]`
+        // synchronized under both 0-tick and nonzero observation delay!
+        obs.apply_client_pending_inventory_gate(rpc_queue.has_pending_inventory_rpc());
 
         let t0 = Instant::now();
         let action = policy_fn(&obs);
@@ -2034,13 +2142,12 @@ where
             } else {
                 darkness_ticks = darkness_ticks.saturating_add(1);
             }
-            latest_live_view = extract_native_zero_cheat_view_inner(
+            latest_live_view = extract_native_zero_cheat_view(
                 sim,
                 player_guid,
                 Some(&mut poi_memory),
                 darkness_ticks,
                 task,
-                rpc_queue.has_pending_inventory_rpc(),
             )?;
             obs_ring.push(sim.tick(), latest_live_view.clone());
         }
@@ -5344,19 +5451,6 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 .any(|r| r.name == "torch" && r.can_build),
             "F-007 (R4): clearing pending classified op restores torch can_build == true"
         );
-        // Also verify `pending_inv_op = true` (in-flight Lag-Comp-OFF inventory RPC) gates crafting!
-        let inflight_view = extract_native_zero_cheat_view_inner(
-            sim,
-            pg,
-            None,
-            0,
-            TaskConditioning::default(),
-            true,
-        )
-        .unwrap();
-        crate::zero_cheat::validate_native_masks(&inflight_view).unwrap();
-        assert!(inflight_view.recipes.iter().all(|r| !r.can_build));
-        assert_eq!(inflight_view.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
 
         // F-007 & F-008: `busy` tag clears all verbs 1..=8 AND sets every `rec.can_build = false`!
         sim.host().lua().load(r#"ThePlayer:AddTag("busy")"#).exec().unwrap();
@@ -5812,6 +5906,280 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         assert!(
             sp.anim.is_empty() && sp.anim_hash == 0,
             "F-048 (R4): dynamic-bundle-only clip from bank 'rook' must emit 0 on bank 'spider'"
+        );
+    }
+
+    /// Real-DST regression for `F-007` (R5): exercises ACTUAL `run_native_sim_trial`
+    /// (`RpcDelayQueue` + `ObsDelayRing`) under BOTH `obs_delay_ticks = 0` AND `obs_delay_ticks = 2`
+    /// with 180 ms uplink RTT (6-tick delay, `ticks_per_step = 2`). A torch craft submitted at
+    /// tick 0 MUST immediately suppress `rec.can_build`, `craft_mask`, and `verb_mask[Craft]`
+    /// on ticks 2 & 4 while in-flight (even when `ObsDelayRing` delivers a pre-send snapshot!),
+    /// and MUST recover to buildable once delivered with spare ingredients!
+    #[test]
+    fn f007_run_native_sim_trial_pending_craft_gate_zero_and_nonzero_obs_delay() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-007 queued craft regression");
+            }
+            return;
+        };
+
+        for obs_delay_ticks in [0u32, 2u32] {
+            let world = spawn_native_sim_world(
+                NativeScenario::OverworldSurvival,
+                &zip_path,
+                None,
+                require_live_tests(),
+                707 + u64::from(obs_delay_ticks),
+                None,
+            )
+            .unwrap();
+            // Give 4 twigs + 4 cutgrass so Wilson can build TWO torches (spares remain after craft #1).
+            world
+                .sim()
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local tw = SpawnPrefab("twigs"); tw.components.stackable:SetStackSize(4)
+                    assert(ThePlayer.components.inventory:GiveItem(tw))
+                    local cg = SpawnPrefab("cutgrass"); cg.components.stackable:SetStackSize(4)
+                    assert(ThePlayer.components.inventory:GiveItem(cg))
+                    "#,
+                )
+                .exec()
+                .unwrap();
+
+            let latency = LatencyConfig {
+                rtt_mean_ms: 180.0, // round(180 / 33.333) == 5 ticks -> delivers at tick 5
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks,
+            };
+            let mut step_idx = 0usize;
+            let mut saw_suppressed_while_inflight = false;
+            let mut saw_recovered_after_delivery = false;
+            let mut crafted_torch_observed = false;
+            let summary = run_native_sim_trial(
+                world,
+                latency,
+                42,
+                25,
+                2,
+                TaskConditioning::default(),
+                |obs| {
+                    crate::zero_cheat::validate_native_masks(obs)
+                        .expect("F-007: delivered obs masks must always be self-consistent");
+                    let cur = step_idx;
+                    step_idx += 1;
+                    if obs.inv.iter().flatten().any(|s| s.prefab == "torch") {
+                        crafted_torch_observed = true;
+                    }
+                    if cur == 0 {
+                        let torch_slot = obs
+                            .recipes
+                            .iter()
+                            .position(|r| r.name == "torch" && r.can_build)
+                            .expect("F-007: torch must be buildable on step 0");
+                        assert_eq!(obs.masks.craft_mask[torch_slot], 1);
+                        assert_eq!(obs.masks.verb_mask[crate::latency::NativeVerb::Craft as usize], 1);
+                        return NativeAction {
+                            move_dir: 0,
+                            verb: crate::latency::NativeVerb::Craft as u8,
+                            arg1: torch_slot as u8,
+                            arg2: 0,
+                        };
+                    }
+                    // Steps 1 & 2 (ticks 2 & 4): RPC delivering at tick 5 is STILL in flight!
+                    if cur == 1 || cur == 2 {
+                        assert!(
+                            obs.recipes.iter().all(|r| !r.can_build),
+                            "F-007 (obs_delay={obs_delay_ticks}, step={cur}): in-flight craft must set rec.can_build=false"
+                        );
+                        assert_eq!(
+                            obs.masks.craft_mask,
+                            [0u8; NATIVE_V1_MAX_REC_SLOTS],
+                            "F-007 (obs_delay={obs_delay_ticks}, step={cur}): in-flight craft must zero craft_mask"
+                        );
+                        assert_eq!(
+                            obs.masks.verb_mask[crate::latency::NativeVerb::Craft as usize],
+                            0,
+                            "F-007 (obs_delay={obs_delay_ticks}, step={cur}): in-flight craft must zero verb_mask[Craft]"
+                        );
+                        saw_suppressed_while_inflight = true;
+                    } else if cur >= 5 {
+                        // Delivered at tick 5; by tick 10+ even 2-tick delayed obs sees recovery!
+                        if obs.recipes.iter().any(|r| r.name == "torch" && r.can_build)
+                            && obs.masks.verb_mask[crate::latency::NativeVerb::Craft as usize] == 1
+                        {
+                            saw_recovered_after_delivery = true;
+                        }
+                    }
+                    NativeAction::move_only(0)
+                },
+            )
+            .unwrap();
+            assert!(summary.rpcs_delivered >= 1);
+            assert!(
+                saw_suppressed_while_inflight,
+                "F-007 (obs_delay={obs_delay_ticks}): must observe suppression while craft RPC in flight"
+            );
+            assert!(
+                saw_recovered_after_delivery,
+                "F-007 (obs_delay={obs_delay_ticks}): must observe craft recovery after delivery"
+            );
+            assert!(
+                crafted_torch_observed,
+                "F-007 (obs_delay={obs_delay_ticks}): crafted torch must actually appear in inventory"
+            );
+        }
+    }
+
+    /// Real-DST regression for `F-016` (R5): Build `768999` exact repair material & mode tag
+    /// matching (`componentactions.lua:1697-1707`). A `WOOD` `log` MUST NOT advertise or pass
+    /// validation for `REPAIR` on a damaged `ICE` `icehat`, while `ICE` `ice` MUST advertise
+    /// `REPAIR`, pass validation, translate, and actually repair the `icehat` on execution!
+    #[test]
+    fn f016_real_dst_repair_material_log_vs_ice_on_damaged_icehat() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-016 repair material regression");
+            }
+            return;
+        };
+
+        let mut world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            1616,
+            None,
+        )
+        .unwrap();
+        let pg = world.player_guid();
+        let sim = world.sim_mut().expect("non-recording world allows setup");
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                if not Prefabs["ice"] and LoadPrefabFile then
+                    RegisterPrefabs(LoadPrefabFile("prefabs/inv_rocks_ice"))
+                end
+                if not Prefabs["icehat"] and LoadPrefabFile then
+                    RegisterPrefabs(LoadPrefabFile("prefabs/hats"))
+                end
+                local w = ThePlayer
+                local log_item = SpawnPrefab("log")
+                local ice_item = SpawnPrefab("ice")
+                local hat = SpawnPrefab("icehat")
+                assert(log_item, "spawn log")
+                assert(ice_item, "spawn ice")
+                assert(hat, "spawn icehat")
+                hat.components.perishable:SetPercent(0.5)
+                assert(w.components.inventory:GiveItem(log_item))
+                assert(w.components.inventory:GiveItem(ice_item))
+                assert(w.components.inventory:GiveItem(hat))
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&view).unwrap();
+
+        let log_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "log"))
+            .expect("log slot");
+        let ice_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "ice"))
+            .expect("ice slot");
+        let hat_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "icehat"))
+            .expect("icehat slot");
+        let hat_pct_before = view.inv[hat_slot].as_ref().unwrap().pct;
+        assert!((0.0..1.0).contains(&hat_pct_before));
+
+        // Incompatible `log` (WOOD `health_wood`) -> `icehat` (ICE `freshen_ice`) MUST NOT be advertised!
+        assert_eq!(
+            view.masks.inv_apply_inv_mask[log_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            0,
+            "F-016: WOOD log must NOT advertise REPAIR on ICE icehat"
+        );
+        // Forcing log -> icehat REPAIR into masks MUST be rejected by `validate_native_masks`!
+        let mut forced_bad = view.clone();
+        forced_bad.masks.inv_apply_inv_mask[log_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot] = 1;
+        forced_bad
+            .masks
+            .inv_apply_inv_actions
+            .insert((log_slot as u8, hat_slot as u8), "REPAIR".to_owned());
+        forced_bad.masks.recompute_verb_mask();
+        assert!(
+            crate::zero_cheat::validate_native_masks(&forced_bad).is_err(),
+            "F-016: validate_native_masks must reject WOOD log REPAIR on ICE icehat"
+        );
+
+        // Compatible `ice` (ICE `freshen_ice`) -> `icehat` (ICE `freshen_ice`) MUST be advertised,
+        // pass validation, translate, and actually increase `icehat` perish pct when executed!
+        assert_eq!(
+            view.masks.inv_apply_inv_mask[ice_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            1,
+            "F-016: ICE ice must advertise REPAIR on damaged ICE icehat"
+        );
+        assert_eq!(
+            view.masks
+                .inv_apply_inv_actions
+                .get(&(ice_slot as u8, hat_slot as u8))
+                .map(String::as_str),
+            Some("REPAIR")
+        );
+        let rpcs = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: crate::latency::NativeVerb::InvApplyInv as u8,
+                arg1: ice_slot as u8,
+                arg2: hat_slot as u8,
+            },
+            &view,
+        )
+        .unwrap();
+        for rpc in &rpcs {
+            dispatch_client_rpc(sim, rpc).unwrap();
+        }
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        let after = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let hat_after = after
+            .inv
+            .iter()
+            .flatten()
+            .find(|s| s.prefab == "icehat")
+            .expect("icehat still present after repair");
+        assert!(
+            hat_after.pct > hat_pct_before,
+            "F-016: executing ICE->icehat REPAIR must increase icehat condition ({} -> {})",
+            hat_pct_before,
+            hat_after.pct
         );
     }
 }

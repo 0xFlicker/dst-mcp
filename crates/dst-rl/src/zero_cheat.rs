@@ -372,9 +372,17 @@ pub struct ClientInvSlot {
     /// `true` if item has DST `components.repairer` (`INV_APPLY_INV`/`INV_APPLY_WORLD` `REPAIR`, `F-016`).
     #[serde(default)]
     pub can_repair: bool,
+    /// Exact Build `768999` replicated source repair tags (`work_<m>`, `health_<m>`, `freshen_<m>`,
+    /// `finiteuses_<m>`, per `components/repairer.lua:11-21` & `componentactions.lua:1697-1707`, `F-016`).
+    #[serde(default)]
+    pub repair_source_tags: Vec<String>,
     /// `true` if item has DST `components.repairable` (`INV_APPLY_INV` `REPAIR` destination, `F-016`).
     #[serde(default)]
     pub is_repairable: bool,
+    /// Exact compatible source repair tags accepted by this target (`<mode>_<material>`, derived
+    /// strictly from replicated `repairable_<m>` + mode tags per `componentactions.lua:1697-1707`, `F-016`).
+    #[serde(default)]
+    pub repair_target_tags: Vec<String>,
     /// `true` if item has DST `components.sewing` (`INV_APPLY_INV`/`INV_APPLY_WORLD` `SEW`, `F-016`).
     #[serde(default)]
     pub can_sew: bool,
@@ -415,6 +423,17 @@ impl ClientInvSlot {
         } else {
             None
         }
+    }
+
+    /// Returns `true` iff this item can legally repair a target advertising `target_repair_tags`
+    /// under Build `768999` `componentactions.lua:1697-1707` (`<mode>_<material>` tag intersection, `F-016`).
+    pub fn can_repair_target_tags(&self, target_repair_tags: &[String]) -> bool {
+        self.can_repair
+            && !self.repair_source_tags.is_empty()
+            && self
+                .repair_source_tags
+                .iter()
+                .any(|src_t| !src_t.is_empty() && target_repair_tags.contains(src_t))
     }
 }
 
@@ -459,6 +478,13 @@ pub struct ClientEntitySnap {
     /// Exact replicated `<FUELTYPE>_fueled` tags on this entity (including secondary fuel types)
     /// for lossless `INV_APPLY_WORLD` `ADDFUEL`/`ADDWETFUEL` legality (`F-018`).
     pub accepts_fuel_tags: Vec<String>,
+    /// Exact compatible source repair tags (`<mode>_<material>`) accepted by this world entity
+    /// under Build `768999` `componentactions.lua:1697-1707` (`F-016`).
+    #[serde(default)]
+    pub repair_target_tags: Vec<String>,
+    /// `true` iff this world entity carries `"needssewing"` (`INV_APPLY_WORLD` `SEW`, `F-016`).
+    #[serde(default)]
+    pub is_sewable: bool,
     pub light_radius: f32,
     /// Client-observable hazard/web/AoE radius (`5.0u` tier-1 web/den, `9.0u` tier-2/3 den,
     /// hazard AoE when known, else `phys_radius`; `ent_obs` idx `27`).
@@ -1248,6 +1274,50 @@ impl ZeroCheatView {
         (revealed, witnessed)
     }
 
+    /// Applies client-local pending inventory/craft RPC gating (`F-007`, mirroring Build `768999`
+    /// `builder_replica.lua:440-452`) AFTER observation-delay delivery (`ObsDelayRing`) so an
+    /// in-flight client inventory/craft RPC immediately suppresses `rec.can_build`, `craft_mask`,
+    /// and `verb_mask[Craft]` even when delivering a pre-send delayed snapshot!
+    pub fn apply_client_pending_inventory_gate(&mut self, has_pending_inv_rpc: bool) {
+        if !has_pending_inv_rpc {
+            return;
+        }
+        for rec in &mut self.recipes {
+            rec.can_build = false;
+        }
+        self.masks.craft_mask = [0u8; NATIVE_V1_MAX_REC_SLOTS];
+        self.masks.verb_mask[8] = 0; // NativeVerb::Craft == 8
+    }
+
+    /// Reference implementation of `docs/RL_NATIVE_V1_SPEC.md` §6.2 #3 client-side bank-scoped
+    /// animation resolution (`F-048`): parses an optional `anim:` debug-string candidate, verifies
+    /// BOTH bank membership AND `is_current_anim(candidate)` (preventing truncated-token false hits
+    /// on clips containing spaces/colons/backslashes), and falls back to probing `bank_clips` via
+    /// `is_current_anim` whenever the debug string is unavailable OR the candidate fails validation.
+    pub fn resolve_client_anim_name_in_bank<'a>(
+        debug_str: Option<&str>,
+        bank_clips: &'a [&'a str],
+        is_current_anim: impl Fn(&str) -> bool,
+    ) -> Option<&'a str> {
+        if let Some(dbg) = debug_str {
+            if let Some(pos) = dbg.find("anim:") {
+                let rest = dbg[pos + 5..].trim_start();
+                let token_end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+                    .unwrap_or(rest.len());
+                let cand = &rest[..token_end];
+                if !cand.is_empty() {
+                    if let Some(&matched) = bank_clips.iter().find(|&&c| c == cand) {
+                        if is_current_anim(matched) {
+                            return Some(matched);
+                        }
+                    }
+                }
+            }
+        }
+        bank_clips.iter().copied().find(|&clip| is_current_anim(clip))
+    }
+
     /// Encodes this [`ZeroCheatView`] into fresh owned `dst_native_v1` flat buffers.
     pub fn encode_native_v1(&self) -> NativeV1Encoded {
         encode_native_v1(self)
@@ -1537,7 +1607,8 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                             "inv_apply_inv_mask[{src},{dst}] enabled with missing action"
                         ))
                     })?;
-                // F-016 (R4): Explicit permitted INV_APPLY_INV set + capability predicates!
+                // F-016 & F-056 (R5): Explicit permitted INV_APPLY_INV set + exact Build 768999
+                // capability/material-tag predicates + strict finite normalized `(0.0..1.0)` check!
                 if !matches!(act, "ADDFUEL" | "ADDWETFUEL" | "REPAIR" | "SEW") {
                     return Err(RlError::InvalidArg(format!(
                         "inv_apply_inv_mask[{src},{dst}] carries unsupported action {act:?}"
@@ -1545,14 +1616,14 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                 }
                 let src_slot = view.inv[src].as_ref().unwrap();
                 let dst_slot = view.inv[dst].as_ref().unwrap();
+                if !(0.0..1.0).contains(&dst_slot.pct) {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_inv_mask[{src},{dst}] {act} requires finite 0.0 <= dst.pct < 1.0, got {}",
+                        dst_slot.pct
+                    )));
+                }
                 match act {
                     "ADDFUEL" | "ADDWETFUEL" => {
-                        if dst_slot.pct >= 0.999 {
-                            return Err(RlError::InvalidArg(format!(
-                                "inv_apply_inv_mask[{src},{dst}] {act} enabled on already-full slot (pct={})",
-                                dst_slot.pct
-                            )));
-                        }
                         if src_slot.fuel_action_for_tags(&dst_slot.accepts_fuel_tags) != Some(act) {
                             return Err(RlError::InvalidArg(format!(
                                 "inv_apply_inv_mask[{src},{dst}] {act} does not match replicated fuel tags (src={:?}, wet={}, dst={:?})",
@@ -1561,17 +1632,19 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         }
                     }
                     "REPAIR" => {
-                        if !src_slot.can_repair || !dst_slot.is_repairable || dst_slot.pct >= 0.999
+                        if !dst_slot.is_repairable
+                            || !src_slot.can_repair_target_tags(&dst_slot.repair_target_tags)
                         {
                             return Err(RlError::InvalidArg(format!(
-                                "inv_apply_inv_mask[{src},{dst}] REPAIR requires src.can_repair && dst.is_repairable && dst.pct < 1.0"
+                                "inv_apply_inv_mask[{src},{dst}] REPAIR requires compatible material/mode tags (src_can={}, src={:?}, dst_rep={}, dst={:?})",
+                                src_slot.can_repair, src_slot.repair_source_tags, dst_slot.is_repairable, dst_slot.repair_target_tags
                             )));
                         }
                     }
                     "SEW" => {
-                        if !src_slot.can_sew || !dst_slot.is_sewable || dst_slot.pct >= 0.999 {
+                        if !src_slot.can_sew || !dst_slot.is_sewable {
                             return Err(RlError::InvalidArg(format!(
-                                "inv_apply_inv_mask[{src},{dst}] SEW requires src.can_sew && dst.is_sewable && dst.pct < 1.0"
+                                "inv_apply_inv_mask[{src},{dst}] SEW requires src.can_sew && dst.is_sewable"
                             )));
                         }
                     }
@@ -1660,16 +1733,17 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         }
                     }
                     "REPAIR" => {
-                        if !src_slot.can_repair {
+                        if !src_slot.can_repair_target_tags(&ent.repair_target_tags) {
                             return Err(RlError::InvalidArg(format!(
-                                "inv_apply_world_mask[{src},{ent_idx}] REPAIR requires src.can_repair"
+                                "inv_apply_world_mask[{src},{ent_idx}] REPAIR requires compatible material/mode tags (src_can={}, src={:?}, ent={:?})",
+                                src_slot.can_repair, src_slot.repair_source_tags, ent.repair_target_tags
                             )));
                         }
                     }
                     "SEW" => {
-                        if !src_slot.can_sew {
+                        if !src_slot.can_sew || !ent.is_sewable {
                             return Err(RlError::InvalidArg(format!(
-                                "inv_apply_world_mask[{src},{ent_idx}] SEW requires src.can_sew"
+                                "inv_apply_world_mask[{src},{ent_idx}] SEW requires src.can_sew && ent.is_sewable"
                             )));
                         }
                     }
@@ -2429,6 +2503,272 @@ mod tests {
         view.masks.inv_apply_world_actions.clear();
         view.masks.verb_mask[7] = 0;
         view.entities.clear();
+
+        // F-016, F-056 & F-057 (R5): Isolated single-predicate source/destination capability
+        // checks, Build 768999 material+mode repair tag matching, strict `(0.0..1.0)` finite pct
+        // checks (`NaN`, `±inf`, negative, `0.9995`, `1.0`), stowed/equipped DEPLOY, and world
+        // REPAIR/SEW positive + single-mutation negative controls!
+        {
+            // 1. `INV_APPLY_INV` `REPAIR`: positive ice->icehat, then isolate each predicate.
+            let mut rv = ZeroCheatView::default();
+            rv.inv[3] = Some(ClientInvSlot {
+                guid: Guid(30),
+                slot_kind: InvSlotKind::Main,
+                prefab: "ice".to_owned(),
+                can_repair: true,
+                repair_source_tags: vec!["freshen_ice".to_owned()],
+                ..ClientInvSlot::default()
+            });
+            rv.inv[1] = Some(ClientInvSlot {
+                guid: Guid(31),
+                slot_kind: InvSlotKind::Head,
+                prefab: "icehat".to_owned(),
+                pct: 0.5,
+                is_repairable: true,
+                repair_target_tags: vec!["freshen_ice".to_owned()],
+                ..ClientInvSlot::default()
+            });
+            rv.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS + 1] = 1;
+            rv.masks
+                .inv_apply_inv_actions
+                .insert((3, 1), "REPAIR".to_owned());
+            rv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&rv).is_ok(), "F-057: valid ice->icehat REPAIR must pass");
+
+            // F-056: strict `(0.0..1.0)` condition range on REPAIR (0.0 & 0.9995 pass; NaN/±inf/neg/1.0 fail!)
+            for ok_pct in [0.0f32, 0.9995f32] {
+                let mut v = rv.clone();
+                v.inv[1].as_mut().unwrap().pct = ok_pct;
+                assert!(validate_native_masks(&v).is_ok(), "F-056: pct={ok_pct} must pass");
+            }
+            for bad_pct in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01f32, 1.0f32] {
+                let mut v = rv.clone();
+                v.inv[1].as_mut().unwrap().pct = bad_pct;
+                assert!(
+                    validate_native_masks(&v).is_err(),
+                    "F-056: REPAIR dst.pct={bad_pct} must fail"
+                );
+            }
+            // Isolate source `can_repair == false` only.
+            let mut m = rv.clone();
+            m.inv[3].as_mut().unwrap().can_repair = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: src.can_repair=false alone must fail");
+            // Isolate incompatible material (`health_wood` log vs `freshen_ice` icehat).
+            let mut m = rv.clone();
+            m.inv[3].as_mut().unwrap().repair_source_tags = vec!["health_wood".to_owned()];
+            assert!(validate_native_masks(&m).is_err(), "F-016: WOOD log on ICE icehat must fail");
+            // Isolate destination `is_repairable == false` only.
+            let mut m = rv.clone();
+            m.inv[1].as_mut().unwrap().is_repairable = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: dst.is_repairable=false alone must fail");
+            // Isolate destination empty `repair_target_tags` only.
+            let mut m = rv.clone();
+            m.inv[1].as_mut().unwrap().repair_target_tags.clear();
+            assert!(validate_native_masks(&m).is_err(), "F-057: empty dst.repair_target_tags alone must fail");
+
+            // 2. `INV_APPLY_INV` `SEW`: positive + isolated source, dest, and F-056 pct checks.
+            let mut sv = ZeroCheatView::default();
+            sv.inv[3] = Some(ClientInvSlot {
+                guid: Guid(32),
+                slot_kind: InvSlotKind::Main,
+                prefab: "sewing_kit".to_owned(),
+                can_sew: true,
+                ..ClientInvSlot::default()
+            });
+            sv.inv[1] = Some(ClientInvSlot {
+                guid: Guid(33),
+                slot_kind: InvSlotKind::Head,
+                prefab: "winterhat".to_owned(),
+                pct: 0.9995,
+                is_sewable: true,
+                ..ClientInvSlot::default()
+            });
+            sv.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS + 1] = 1;
+            sv.masks
+                .inv_apply_inv_actions
+                .insert((3, 1), "SEW".to_owned());
+            sv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&sv).is_ok(), "F-057: valid sewing_kit->winterhat SEW must pass");
+            let mut m = sv.clone();
+            m.inv[3].as_mut().unwrap().can_sew = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: src.can_sew=false alone must fail");
+            let mut m = sv.clone();
+            m.inv[1].as_mut().unwrap().is_sewable = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: dst.is_sewable=false alone must fail");
+            for bad_pct in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.05f32, 1.0f32] {
+                let mut m = sv.clone();
+                m.inv[1].as_mut().unwrap().pct = bad_pct;
+                assert!(validate_native_masks(&m).is_err(), "F-056: SEW dst.pct={bad_pct} must fail");
+            }
+
+            // 3. `INV_APPLY_INV` `ADDFUEL`: F-056 `NaN`, `±inf`, negative, `0.9995`, `1.0`.
+            let mut fv = ZeroCheatView::default();
+            fv.inv[3] = Some(ClientInvSlot {
+                guid: Guid(34),
+                slot_kind: InvSlotKind::Main,
+                prefab: "lightbulb".to_owned(),
+                fuel_tag: Some("CAVE".to_owned()),
+                ..ClientInvSlot::default()
+            });
+            fv.inv[0] = Some(ClientInvSlot {
+                guid: Guid(35),
+                slot_kind: InvSlotKind::Hands,
+                prefab: "lantern".to_owned(),
+                pct: 0.9995,
+                accepts_fuel_tags: vec!["CAVE".to_owned()],
+                ..ClientInvSlot::default()
+            });
+            fv.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS] = 1;
+            fv.masks
+                .inv_apply_inv_actions
+                .insert((3, 0), "ADDFUEL".to_owned());
+            fv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&fv).is_ok(), "F-056: ADDFUEL pct=0.9995 must pass");
+            for bad_pct in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01f32, 1.0f32] {
+                let mut m = fv.clone();
+                m.inv[0].as_mut().unwrap().pct = bad_pct;
+                assert!(validate_native_masks(&m).is_err(), "F-056: ADDFUEL dst.pct={bad_pct} must fail");
+            }
+
+            // 4. `INV_APPLY_WORLD` isolated DEPLOY, COOK, STORE, REPAIR, SEW controls (`F-057`).
+            let mut wv = ZeroCheatView::default();
+            wv.inv[0] = Some(ClientInvSlot {
+                guid: Guid(40),
+                slot_kind: InvSlotKind::Hands,
+                prefab: "equipped_deploy".to_owned(),
+                can_deploy: true,
+                ..ClientInvSlot::default()
+            });
+            wv.inv[3] = Some(ClientInvSlot {
+                guid: Guid(41),
+                slot_kind: InvSlotKind::Main,
+                prefab: "stowed_item".to_owned(),
+                can_deploy: true,
+                can_cook_item: true,
+                can_repair: true,
+                repair_source_tags: vec!["work_wood".to_owned()],
+                can_sew: true,
+                ..ClientInvSlot::default()
+            });
+            wv.entities.push(ClientEntitySnap {
+                guid: Guid(42),
+                prefab: "target_struct".to_owned(),
+                is_cooker_or_fire: true,
+                is_container: true,
+                repair_target_tags: vec!["work_wood".to_owned()],
+                is_sewable: true,
+                ..ClientEntitySnap::default()
+            });
+            // DEPLOY: stowed passes; equipped fails; stowed without can_deploy fails!
+            let mut dv = wv.clone();
+            dv.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
+            dv.masks.inv_apply_world_actions.insert((3, 0), "DEPLOY".to_owned());
+            dv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&dv).is_ok(), "F-057: stowed DEPLOY must pass");
+            let mut m = dv.clone();
+            m.inv[3].as_mut().unwrap().can_deploy = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: DEPLOY with can_deploy=false must fail");
+            let mut edv = wv.clone();
+            edv.masks.inv_apply_world_mask[0] = 1;
+            edv.masks.inv_apply_world_actions.insert((0, 0), "DEPLOY".to_owned());
+            edv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&edv).is_err(), "F-057: equipped DEPLOY must fail");
+
+            // COOK: positive passes; src.can_cook_item=false fails; ent.is_cooker_or_fire=false fails!
+            let mut cv = wv.clone();
+            cv.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
+            cv.masks.inv_apply_world_actions.insert((3, 0), "COOK".to_owned());
+            cv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&cv).is_ok(), "F-057: valid world COOK must pass");
+            let mut m = cv.clone();
+            m.inv[3].as_mut().unwrap().can_cook_item = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: COOK with can_cook_item=false alone must fail");
+            let mut m = cv.clone();
+            m.entities[0].is_cooker_or_fire = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: COOK with is_cooker_or_fire=false alone must fail");
+
+            // World REPAIR: positive passes; disable src.can_repair / mismatch material / empty ent tags!
+            let mut wrv = wv.clone();
+            wrv.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
+            wrv.masks.inv_apply_world_actions.insert((3, 0), "REPAIR".to_owned());
+            wrv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&wrv).is_ok(), "F-057: valid world REPAIR must pass");
+            let mut m = wrv.clone();
+            m.inv[3].as_mut().unwrap().can_repair = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: world REPAIR src.can_repair=false alone must fail");
+            let mut m = wrv.clone();
+            m.inv[3].as_mut().unwrap().repair_source_tags = vec!["freshen_ice".to_owned()];
+            assert!(validate_native_masks(&m).is_err(), "F-016: world REPAIR mismatched material must fail");
+            let mut m = wrv.clone();
+            m.entities[0].repair_target_tags.clear();
+            assert!(validate_native_masks(&m).is_err(), "F-057: world REPAIR empty ent.repair_target_tags alone must fail");
+
+            // World SEW: positive passes; disable src.can_sew alone fails; disable ent.is_sewable alone fails!
+            let mut wsv = wv.clone();
+            wsv.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
+            wsv.masks.inv_apply_world_actions.insert((3, 0), "SEW".to_owned());
+            wsv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&wsv).is_ok(), "F-057: valid world SEW must pass");
+            let mut m = wsv.clone();
+            m.inv[3].as_mut().unwrap().can_sew = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: world SEW src.can_sew=false alone must fail");
+            let mut m = wsv.clone();
+            m.entities[0].is_sewable = false;
+            assert!(validate_native_masks(&m).is_err(), "F-057: world SEW ent.is_sewable=false alone must fail");
+
+            // F-007: `apply_client_pending_inventory_gate(true)` zeroes rec.can_build, craft_mask & verb_mask[8].
+            let mut pv = ZeroCheatView::default();
+            pv.recipes.push(ClientRecipeSnap {
+                name: "torch".to_owned(),
+                name_hash: klei_hash("torch"),
+                can_build: true,
+                knows_recipe: true,
+                ..ClientRecipeSnap::default()
+            });
+            pv.masks.craft_mask[0] = 1;
+            pv.masks.recompute_verb_mask();
+            assert!(validate_native_masks(&pv).is_ok());
+            assert_eq!(pv.masks.verb_mask[8], 1);
+            pv.apply_client_pending_inventory_gate(true);
+            assert!(!pv.recipes[0].can_build);
+            assert_eq!(pv.masks.craft_mask[0], 0);
+            assert_eq!(pv.masks.verb_mask[8], 0);
+            assert!(validate_native_masks(&pv).is_ok());
+
+            // F-048 (R5): Client bank-scoped anim lookup handles interior space/colon/backslash
+            // clips under unavailable debug string, truncated debug token, and prefix collision!
+            let bank_clips = ["atk", "atk: phase 2", "atk\\slash 1", "idle"];
+            let cur = "atk: phase 2";
+            assert_eq!(
+                ZeroCheatView::resolve_client_anim_name_in_bank(None, &bank_clips, |c| c == cur),
+                Some("atk: phase 2")
+            );
+            assert_eq!(
+                ZeroCheatView::resolve_client_anim_name_in_bank(
+                    Some("AnimState: bank: test anim: atk: phase 2 frame: 4"),
+                    &bank_clips,
+                    |c| c == cur
+                ),
+                Some("atk: phase 2")
+            );
+            let slash = "atk\\slash 1";
+            assert_eq!(
+                ZeroCheatView::resolve_client_anim_name_in_bank(
+                    Some("anim: atk\\slash 1 frame: 2"),
+                    &bank_clips,
+                    |c| c == slash
+                ),
+                Some("atk\\slash 1")
+            );
+            assert_eq!(
+                ZeroCheatView::resolve_client_anim_name_in_bank(
+                    Some("anim: unknown_clip"),
+                    &bank_clips,
+                    |_| false
+                ),
+                None
+            );
+        }
 
         // Arbitrary/forbidden INV_APPLY_INV action (`EQUIP`, `COMBINESTACK`, `" REPAIR "`) rejected!
         for bad_pair in ["EQUIP", "COMBINESTACK", " REPAIR "] {

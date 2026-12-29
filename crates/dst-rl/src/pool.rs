@@ -1107,6 +1107,7 @@ impl WorkerEnv {
         }
         let total_absorbed = raw_dmg * max_absorb;
         let hp_dmg = raw_dmg - total_absorbed;
+        let mut armor_broke = false;
         if sum_absorb > 0.0 {
             for (slot_idx, absorb) in active {
                 let wear = total_absorbed * (absorb / sum_absorb);
@@ -1115,9 +1116,16 @@ impl WorkerEnv {
                     armor.pct = (armor.pct - (wear / max_cond)).max(0.0);
                     if armor.pct <= 0.0 {
                         self.auth_inv[slot_idx] = None;
+                        armor_broke = true;
                     }
                 }
             }
+        }
+        if armor_broke {
+            // `F-009`: Build 768999 `armor.lua:111 -> inventory.lua:1241,1424 -> SGwilson.lua:11113-11129`:
+            // breaking equipped armor emits `unequip`, immediately exiting `attack` & canceling any
+            // pending tick-8 impact while preserving the remaining 12-tick combat cooldown!
+            self.cancel_active_attack();
         }
         self.auth_player.hp = (self.auth_player.hp - hp_dmg).max(0.0);
         *reward -= hp_dmg * 0.01;
@@ -1527,7 +1535,7 @@ impl WorkerEnv {
                         continue;
                     }
                     if let Some(dst) = dst_opt.as_ref() {
-                        if dst.pct < 1.0 {
+                        if (0.0..1.0).contains(&dst.pct) {
                             if let Some(fuel_act) = slot.fuel_action_for_tags(&dst.accepts_fuel_tags)
                             {
                                 masks.inv_apply_inv_mask[i * NATIVE_V1_MAX_INV_SLOTS + dst_idx] = 1;
@@ -2195,7 +2203,12 @@ impl WorkerEnv {
 
         self.step_count += 1;
         if let Some(delayed) = self.obs_ring.read_at(self.tick) {
-            self.delivered_view = delayed.clone();
+            let mut view = delayed.clone();
+            // `F-007`: Apply current client-local pending inventory/craft RPC gate AFTER popping
+            // out of `ObsDelayRing` so `rec.can_build`, `craft_mask`, and `verb_mask[Craft]` stay
+            // synchronized under BOTH 0-tick and nonzero observation delay!
+            view.apply_client_pending_inventory_gate(self.rpc_queue.has_pending_inventory_rpc());
+            self.delivered_view = view;
         }
 
         // `F-009`: Only combat scenarios terminate early when all encounter mobs die; survival
@@ -2829,6 +2842,238 @@ mod tests {
             );
             assert!(env.auth_player.attacking && !env.auth_player.busy);
             assert_eq!(env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+        }
+    }
+
+    #[test]
+    fn f009_nonlethal_armor_break_cancels_active_attack_preserving_cooldown() {
+        // Test BOTH head (`footballhat` in AncientGuardian) and body (`armorwood` in SpiderCombat)
+        // nonlethal armor destruction at tick 2 before tick-8 impact!
+        for (label, scenario, armor_slot, raw_hit, expected_hp_after) in [
+            (
+                "AncientGuardian footballhat break",
+                PoolScenario::AncientGuardian,
+                1usize,
+                100.0f32,
+                130.0f32,
+            ),
+            (
+                "SpiderCombat armorwood break",
+                PoolScenario::SpiderCombat,
+                2usize,
+                20.0f32,
+                146.0f32,
+            ),
+        ] {
+            let mut env = WorkerEnv::new(
+                0,
+                scenario,
+                42,
+                1,
+                200,
+                LatencyConfig::headless_zero(),
+            );
+            // For body-only test, remove head armor so full 80% wear breaks slot 2 cleanly.
+            if armor_slot == 2 {
+                env.auth_inv[1] = None;
+            }
+            // Set equipped armor nearly depleted so the single nonlethal hit breaks it cleanly.
+            env.auth_inv[armor_slot].as_mut().unwrap().pct = 0.04;
+            let mob_idx = env
+                .auth_entities
+                .iter()
+                .position(|e| e.is_mob)
+                .expect("scenario has combat mob");
+            env.auth_entities[mob_idx].snap.x = 2.0;
+            env.auth_entities[mob_idx].snap.z = 0.0;
+            env.auth_entities[mob_idx].attack_cd_ticks = 999; // isolate scheduled hit
+            let mob_guid = env.auth_entities[mob_idx].snap.guid;
+            let mob_hp_start = env.auth_entities[mob_idx].hp.unwrap();
+
+            let mut combat_rew = 0.0f32;
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 2.0,
+                    z: 0.0,
+                    target: Some(mob_guid),
+                },
+                &mut combat_rew,
+            );
+            assert!(env.auth_player.attacking && !env.auth_player.busy);
+            for _ in 0..2 {
+                env.advance_combat_and_survival_tick(&mut combat_rew);
+            }
+            assert_eq!(env.player_attack_cd_ticks, 10, "{label}: cd=10 at tick 2");
+            assert_eq!(env.auth_entities[mob_idx].hp, Some(mob_hp_start));
+
+            // Nonlethal enemy hit breaks equipped armor at tick 2 -> cancels active swing!
+            let mut hit_rew = 0.0f32;
+            env.apply_damage_to_player(raw_hit, &mut hit_rew);
+            assert!(
+                env.auth_inv[armor_slot].is_none(),
+                "F-009 ({label}): equipped armor slot {armor_slot} must break and clear to None"
+            );
+            assert!(
+                env.auth_player.alive && (env.auth_player.hp - expected_hp_after).abs() < 1e-3,
+                "F-009 ({label}): hit must be nonlethal (expected hp {expected_hp_after}, got {})",
+                env.auth_player.hp
+            );
+            assert!(
+                !env.auth_player.attacking && !env.auth_player.busy,
+                "F-009 ({label}): nonlethal armor break must exit attack state immediately"
+            );
+            assert_eq!(env.player_attack_impact_ticks, 0);
+            assert_eq!(env.player_attack_state_ticks, 0);
+            assert_eq!(
+                env.player_attack_cd_ticks, 10,
+                "F-009 ({label}): nonlethal armor break must preserve 12-tick combat cooldown"
+            );
+
+            // Follow-up ATTACK during remaining cooldown MUST be rejected!
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 2.0,
+                    z: 0.0,
+                    target: Some(mob_guid),
+                },
+                &mut combat_rew,
+            );
+            assert!(!env.auth_player.attacking && env.player_attack_impact_ticks == 0);
+
+            // Advance remaining 10 ticks (strictly past tick 8!): 0 mob damage, 0 combat reward!
+            for _ in 0..10 {
+                env.advance_combat_and_survival_tick(&mut combat_rew);
+            }
+            assert_eq!(
+                env.auth_entities[mob_idx].hp,
+                Some(mob_hp_start),
+                "F-009 ({label}): broken-armor canceled swing must deal 0 damage at tick 8+"
+            );
+            assert_eq!(
+                combat_rew, 0.0,
+                "F-009 ({label}): broken-armor canceled swing must yield 0.0 combat reward"
+            );
+            assert_eq!(env.player_attack_cd_ticks, 0);
+
+            // Once 12-tick cooldown finishes, a fresh ATTACK succeeds cleanly!
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 2.0,
+                    z: 0.0,
+                    target: Some(mob_guid),
+                },
+                &mut combat_rew,
+            );
+            assert!(env.auth_player.attacking && !env.auth_player.busy);
+            assert_eq!(env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+        }
+    }
+
+    #[test]
+    fn f007_queued_craft_suppressed_while_in_flight_zero_and_nonzero_obs_delay() {
+        use crate::latency::NativeVerb;
+        use crate::zero_cheat::validate_native_masks;
+
+        for obs_delay_ticks in [0u32, 2u32] {
+            let mut env = WorkerEnv::new(
+                0,
+                PoolScenario::OverworldSurvival,
+                42,
+                2,
+                200,
+                LatencyConfig {
+                    rtt_mean_ms: 180.0, // 5 ticks in-flight RPC latency at 30 Hz
+                    rtt_jitter_ms: 0.0,
+                    obs_delay_ticks,
+                },
+            );
+            // Provide ingredients for 2 torches (4 twigs + 4 cutgrass) so craft can recover after
+            // torch #1 finishes crafting!
+            env.auth_inv[3].as_mut().unwrap().count = 4;
+            env.auth_inv[4].as_mut().unwrap().count = 4;
+            let init_view = env.project_live_view();
+            env.obs_ring.clear();
+            env.obs_ring.push(0, init_view.clone());
+            env.delivered_view = init_view;
+
+            assert!(env.delivered_view.recipes[0].can_build);
+            assert_eq!(env.delivered_view.masks.craft_mask[0], 1);
+            assert_eq!(
+                env.delivered_view.masks.verb_mask[NativeVerb::Craft as usize],
+                1
+            );
+            assert!(!env.delivered_view.player.busy);
+
+            // Step 1 (ticks 0 -> 2): submit CRAFT torch (`MakeRecipeFromMenu` due at tick 5).
+            let craft_act = NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::Craft as u8,
+                arg1: 0,
+                arg2: 0,
+            };
+            let rpcs = translate_native_action(&craft_act, &env.delivered_view).unwrap();
+            let (_r1, d1) = env.step_with_rpcs(rpcs);
+            assert!(!d1);
+
+            // At tick 2 (even when `obs_delay_ticks == 2` returns pre-send tick 0 from `ObsDelayRing`!),
+            // client-local pending gate MUST suppress `rec.can_build`, `craft_mask`, and `verb_mask[Craft]`,
+            // while keeping `player.busy == false`!
+            assert!(
+                env.rpc_queue.has_pending_inventory_rpc(),
+                "F-007 (obs_delay={obs_delay_ticks}): craft RPC must still be in-flight at tick 2"
+            );
+            assert!(
+                !env.delivered_view.recipes[0].can_build,
+                "F-007 (obs_delay={obs_delay_ticks}): rec.can_build must be false while craft is in-flight"
+            );
+            assert_eq!(env.delivered_view.masks.craft_mask[0], 0);
+            assert_eq!(
+                env.delivered_view.masks.verb_mask[NativeVerb::Craft as usize],
+                0
+            );
+            assert!(
+                !env.delivered_view.player.busy,
+                "F-007 (obs_delay={obs_delay_ticks}): player.busy must remain stategraph/entity busy only"
+            );
+            validate_native_masks(&env.delivered_view).unwrap();
+            assert!(
+                translate_native_action(&craft_act, &env.delivered_view).is_err(),
+                "F-007 (obs_delay={obs_delay_ticks}): duplicate queued craft must be rejected while in-flight"
+            );
+
+            // Step 2 (ticks 2 -> 4): still in-flight (due at tick 5) -> still suppressed!
+            let (_r2, d2) = env.step_with_rpcs(vec![]);
+            assert!(!d2);
+            assert!(!env.delivered_view.recipes[0].can_build);
+            assert_eq!(env.delivered_view.masks.craft_mask[0], 0);
+            assert_eq!(
+                env.delivered_view.masks.verb_mask[NativeVerb::Craft as usize],
+                0
+            );
+
+            // Step 3 (ticks 4 -> 6): craft executes at tick 5; Step 4 (ticks 6 -> 8): post-craft obs arrives!
+            let (_r3, d3) = env.step_with_rpcs(vec![]);
+            let (_r4, d4) = env.step_with_rpcs(vec![]);
+            assert!(!d3 && !d4);
+            assert!(!env.rpc_queue.has_pending_inventory_rpc());
+            assert!(
+                env.delivered_view
+                    .inv
+                    .iter()
+                    .flatten()
+                    .any(|s| s.prefab == "torch"),
+                "F-007 (obs_delay={obs_delay_ticks}): delivered torch must appear after craft completes"
+            );
+            assert!(
+                env.delivered_view.recipes[0].can_build
+                    && env.delivered_view.masks.craft_mask[0] == 1
+                    && env.delivered_view.masks.verb_mask[NativeVerb::Craft as usize] == 1,
+                "F-007 (obs_delay={obs_delay_ticks}): craft availability must recover cleanly after delivery"
+            );
+            validate_native_masks(&env.delivered_view).unwrap();
         }
     }
 

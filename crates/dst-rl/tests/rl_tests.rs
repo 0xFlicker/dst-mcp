@@ -4825,33 +4825,261 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         );
     }
 
-    // `F-016` (R4): Arbitrary REPAIR/SEW on unrelated occupied items & equipped STORE (`src < 3`) rejected!
-    for bad_cap_act in ["REPAIR", "SEW"] {
-        let mut bad_cap = base_view.clone();
-        bad_cap.inv[0].as_mut().unwrap().pct = 0.5;
-        bad_cap.masks.inv_apply_inv_mask[4 * 32] = 1;
-        bad_cap
+    // `F-016`, `F-056`, `F-057` (R5): Isolated single-mutation source & destination capability
+    // predicates (positive control + disabling ONLY source OR ONLY destination) for held REPAIR/SEW,
+    // world STORE/DEPLOY/REPAIR/SEW, material-tag parity (`log` vs `ice` on damaged `icehat`), and
+    // strict finite `(0.0..1.0)` destination condition bounds (`NaN`, `±inf`, negative, `0.9995`, `1.0`)!
+    {
+        // 1. Held `REPAIR` (`INV_APPLY_INV`): `ice` -> damaged `icehat` (`freshen_ice`)
+        let mut repair_view = base_view.clone();
+        repair_view.inv[6] = Some(ClientInvSlot {
+            guid: Guid(60),
+            slot_kind: InvSlotKind::Main,
+            prefab: "ice".to_owned(),
+            can_repair: true,
+            repair_source_tags: vec!["freshen_ice".to_owned()],
+            ..ClientInvSlot::default()
+        });
+        repair_view.inv[7] = Some(ClientInvSlot {
+            guid: Guid(61),
+            slot_kind: InvSlotKind::Main,
+            prefab: "icehat".to_owned(),
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Head,
+            is_repairable: true,
+            repair_target_tags: vec!["freshen_ice".to_owned()],
+            pct: 0.5,
+            ..ClientInvSlot::default()
+        });
+        repair_view.masks.inv_apply_inv_mask[6 * 32 + 7] = 1;
+        repair_view
             .masks
             .inv_apply_inv_actions
-            .insert((4, 0), bad_cap_act.to_owned());
-        bad_cap.masks.recompute_verb_mask();
+            .insert((6, 7), "REPAIR".to_owned());
+        repair_view.masks.recompute_verb_mask();
         assert!(
-            validate_native_masks(&bad_cap).is_err(),
-            "F-016: INV_APPLY_INV {bad_cap_act} on unrelated non-capable items must be rejected"
+            validate_native_masks(&repair_view).is_ok(),
+            "F-016/F-057 positive control: matching ice -> damaged icehat REPAIR must pass"
         );
-    }
-    {
-        let mut bad_eq_store = base_view.clone();
-        bad_eq_store.masks.inv_apply_world_mask[1] = 1; // src=0 (equipped hands!), ent=1 (treasurechest)
-        bad_eq_store
+
+        // Disable ONLY source `can_repair`
+        let mut no_src_rep = repair_view.clone();
+        no_src_rep.inv[6].as_mut().unwrap().can_repair = false;
+        assert!(validate_native_masks(&no_src_rep).is_err());
+
+        // Mismatch ONLY source material tag (`work_wood` log vs `freshen_ice` icehat!)
+        let mut wrong_mat = repair_view.clone();
+        wrong_mat.inv[6].as_mut().unwrap().repair_source_tags = vec!["work_wood".to_owned()];
+        assert!(
+            validate_native_masks(&wrong_mat).is_err(),
+            "F-016/F-057: WOOD repairer must be rejected against ICE icehat"
+        );
+
+        // Disable ONLY destination `is_repairable`
+        let mut no_dst_rep = repair_view.clone();
+        no_dst_rep.inv[7].as_mut().unwrap().is_repairable = false;
+        assert!(validate_native_masks(&no_dst_rep).is_err());
+
+        // Empty ONLY destination `repair_target_tags`
+        let mut no_dst_tags = repair_view.clone();
+        no_dst_tags.inv[7].as_mut().unwrap().repair_target_tags.clear();
+        assert!(validate_native_masks(&no_dst_tags).is_err());
+
+        // `F-056`: Destination `pct` strict finite `[0.0, 1.0)` check on `REPAIR`!
+        for (pct, expect_ok) in [
+            (0.0f32, true),
+            (0.9995, true),
+            (1.0, false),
+            (-0.01, false),
+            (f32::NAN, false),
+            (f32::INFINITY, false),
+            (f32::NEG_INFINITY, false),
+        ] {
+            let mut v_pct = repair_view.clone();
+            v_pct.inv[7].as_mut().unwrap().pct = pct;
+            assert_eq!(
+                validate_native_masks(&v_pct).is_ok(),
+                expect_ok,
+                "F-056: REPAIR dst pct={pct:?} expected is_ok={expect_ok}"
+            );
+        }
+
+        // 2. Held `SEW` (`INV_APPLY_INV`): `sewing_kit` -> damaged `beefalohat`
+        let mut sew_view = base_view.clone();
+        sew_view.inv[6] = Some(ClientInvSlot {
+            guid: Guid(62),
+            slot_kind: InvSlotKind::Main,
+            prefab: "sewing_kit".to_owned(),
+            can_sew: true,
+            ..ClientInvSlot::default()
+        });
+        sew_view.inv[7] = Some(ClientInvSlot {
+            guid: Guid(63),
+            slot_kind: InvSlotKind::Main,
+            prefab: "beefalohat".to_owned(),
+            is_sewable: true,
+            pct: 0.4,
+            ..ClientInvSlot::default()
+        });
+        sew_view.masks.inv_apply_inv_mask[6 * 32 + 7] = 1;
+        sew_view
+            .masks
+            .inv_apply_inv_actions
+            .insert((6, 7), "SEW".to_owned());
+        sew_view.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&sew_view).is_ok());
+        let mut no_src_sew = sew_view.clone();
+        no_src_sew.inv[6].as_mut().unwrap().can_sew = false;
+        assert!(validate_native_masks(&no_src_sew).is_err());
+        let mut no_dst_sew = sew_view.clone();
+        no_dst_sew.inv[7].as_mut().unwrap().is_sewable = false;
+        assert!(validate_native_masks(&no_dst_sew).is_err());
+        let mut full_sew = sew_view.clone();
+        full_sew.inv[7].as_mut().unwrap().pct = 1.0;
+        assert!(validate_native_masks(&full_sew).is_err());
+
+        // 3. World `STORE`: stowed `src >= 3` positive vs equipped `src < 3` & non-container target
+        let mut store_ok = base_view.clone();
+        store_ok.masks.inv_apply_world_mask[4 * 32 + 1] = 1; // stowed log -> treasurechest
+        store_ok
+            .masks
+            .inv_apply_world_actions
+            .insert((4, 1), "STORE".to_owned());
+        store_ok.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&store_ok).is_ok());
+        let mut store_non_container = base_view.clone();
+        store_non_container.masks.inv_apply_world_mask[4 * 32] = 1; // stowed log -> campfire
+        store_non_container
+            .masks
+            .inv_apply_world_actions
+            .insert((4, 0), "STORE".to_owned());
+        store_non_container.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&store_non_container).is_err());
+        let mut store_equipped = base_view.clone();
+        store_equipped.masks.inv_apply_world_mask[1] = 1; // equipped slot 0 -> treasurechest
+        store_equipped
             .masks
             .inv_apply_world_actions
             .insert((0, 1), "STORE".to_owned());
-        bad_eq_store.masks.recompute_verb_mask();
-        assert!(
-            validate_native_masks(&bad_eq_store).is_err(),
-            "F-016: INV_APPLY_WORLD STORE from equipped slot 0 must be rejected"
-        );
+        store_equipped.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&store_equipped).is_err());
+
+        // 4. World `DEPLOY`: stowed deployable positive vs non-deployable & equipped `src < 3`
+        let mut deploy_ok = base_view.clone();
+        deploy_ok.inv[6] = Some(ClientInvSlot {
+            guid: Guid(64),
+            slot_kind: InvSlotKind::Main,
+            prefab: "pinecone".to_owned(),
+            can_deploy: true,
+            ..ClientInvSlot::default()
+        });
+        deploy_ok.masks.inv_apply_world_mask[6 * 32] = 1;
+        deploy_ok
+            .masks
+            .inv_apply_world_actions
+            .insert((6, 0), "DEPLOY".to_owned());
+        deploy_ok.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&deploy_ok).is_ok());
+        let mut deploy_no_cap = deploy_ok.clone();
+        deploy_no_cap.inv[6].as_mut().unwrap().can_deploy = false;
+        assert!(validate_native_masks(&deploy_no_cap).is_err());
+        let mut deploy_equipped = base_view.clone();
+        deploy_equipped.inv[0].as_mut().unwrap().can_deploy = true;
+        deploy_equipped.masks.inv_apply_world_mask[0] = 1;
+        deploy_equipped
+            .masks
+            .inv_apply_world_actions
+            .insert((0, 0), "DEPLOY".to_owned());
+        deploy_equipped.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&deploy_equipped).is_err());
+
+        // 5. World `REPAIR` & `SEW`: positive controls + isolated source & world-target mutations
+        let mut world_rep_ok = base_view.clone();
+        world_rep_ok.inv[6] = Some(ClientInvSlot {
+            guid: Guid(65),
+            slot_kind: InvSlotKind::Main,
+            prefab: "boards".to_owned(),
+            can_repair: true,
+            repair_source_tags: vec!["health_wood".to_owned()],
+            ..ClientInvSlot::default()
+        });
+        world_rep_ok.entities.push(ClientEntitySnap {
+            guid: Guid(52),
+            prefab: "wall_wood".to_owned(),
+            repair_target_tags: vec!["health_wood".to_owned()],
+            is_sewable: false,
+            x: 2.0,
+            z: 0.0,
+            ..ClientEntitySnap::default()
+        });
+        world_rep_ok.masks.inv_apply_world_mask[6 * 32 + 2] = 1;
+        world_rep_ok
+            .masks
+            .inv_apply_world_actions
+            .insert((6, 2), "REPAIR".to_owned());
+        world_rep_ok.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&world_rep_ok).is_ok());
+        let mut world_rep_no_src = world_rep_ok.clone();
+        world_rep_no_src.inv[6].as_mut().unwrap().can_repair = false;
+        assert!(validate_native_masks(&world_rep_no_src).is_err());
+        let mut world_rep_wrong_dst = world_rep_ok.clone();
+        world_rep_wrong_dst.entities[2].repair_target_tags = vec!["health_stone".to_owned()];
+        assert!(validate_native_masks(&world_rep_wrong_dst).is_err());
+
+        let mut world_sew_ok = base_view.clone();
+        world_sew_ok.inv[6] = Some(ClientInvSlot {
+            guid: Guid(66),
+            slot_kind: InvSlotKind::Main,
+            prefab: "sewing_kit".to_owned(),
+            can_sew: true,
+            ..ClientInvSlot::default()
+        });
+        world_sew_ok.entities.push(ClientEntitySnap {
+            guid: Guid(53),
+            prefab: "beefalohat".to_owned(),
+            is_sewable: true,
+            x: 2.0,
+            z: 0.0,
+            ..ClientEntitySnap::default()
+        });
+        world_sew_ok.masks.inv_apply_world_mask[6 * 32 + 2] = 1;
+        world_sew_ok
+            .masks
+            .inv_apply_world_actions
+            .insert((6, 2), "SEW".to_owned());
+        world_sew_ok.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&world_sew_ok).is_ok());
+        let mut world_sew_no_src = world_sew_ok.clone();
+        world_sew_no_src.inv[6].as_mut().unwrap().can_sew = false;
+        assert!(validate_native_masks(&world_sew_no_src).is_err());
+        let mut world_sew_no_dst = world_sew_ok.clone();
+        world_sew_no_dst.entities[2].is_sewable = false;
+        assert!(validate_native_masks(&world_sew_no_dst).is_err());
+
+        // 6. `F-056`: Held `ADDFUEL` strict finite `[0.0, 1.0)` destination pct bounds
+        for (pct, expect_ok) in [
+            (0.0f32, true),
+            (0.9995, true),
+            (1.0, false),
+            (-0.01, false),
+            (f32::NAN, false),
+            (f32::INFINITY, false),
+            (f32::NEG_INFINITY, false),
+        ] {
+            let mut fuel_pct_v = base_view.clone();
+            fuel_pct_v.inv[0].as_mut().unwrap().pct = pct;
+            fuel_pct_v.masks.inv_apply_inv_mask[3 * 32] = 1;
+            fuel_pct_v
+                .masks
+                .inv_apply_inv_actions
+                .insert((3, 0), "ADDFUEL".to_owned());
+            fuel_pct_v.masks.recompute_verb_mask();
+            assert_eq!(
+                validate_native_masks(&fuel_pct_v).is_ok(),
+                expect_ok,
+                "F-056: ADDFUEL dst pct={pct:?} expected is_ok={expect_ok}"
+            );
+        }
     }
 
     let mut bad_stowed_turnon = base_view.clone();
