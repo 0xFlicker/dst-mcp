@@ -6207,4 +6207,41 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   const craftPlan = planSurvival(craftState, craftGoal, createSurvivalMemory(craftState, craftGoal));
   assert.equal(craftPlan.command?.verb, 'craft', `Should craft rope prerequisite directly instead of food wandering: ${JSON.stringify(craftPlan)}`);
   assert.equal(craftPlan.command?.args?.recipe, 'rope');
+
+  // When Wilson is already within 7.5u of a dropperweb, explore() must still allow stepping AWAY instead of blocking 360 degrees.
+  const insideWebState = caveScoutState();
+  insideWebState.terrain = { terrain_type: 'FUNGUS', passable: true };
+  insideWebState.structures = [{ prefab: 'dropperweb', target_id: 'dw1', x: 4.5, z: 0 }];
+  insideWebState.exploration_points = [
+    { x: 10, z: 0, passable: true },
+    { x: -16, z: 0, passable: true },
+  ];
+  const awayPlan = planSurvival(insideWebState, goal, createSurvivalMemory(insideWebState, goal));
+  assert.equal(awayPlan.command?.verb, 'move_to', 'Must allow stepping away from dropperweb when origin is inside 7.5u halo');
+  assert.equal(awayPlan.command?.args?.x, -16);
+
+  // In Caves at low HP + low sanity, Wilson must collect nearby open blue_mushrooms (skipping webbed ones) and eat blue_caps to heal.
+  const capForageState = caveScoutState();
+  capForageState.terrain = { terrain_type: 'FUNGUS', passable: true };
+  capForageState.player.health.current = 45;
+  capForageState.player.sanity = { current: 22, percent: 0.11 };
+  capForageState.structures = [{ prefab: 'dropperweb', target_id: 'dw2', x: 10, z: 0 }];
+  capForageState.targets = [
+    { target_id: 'bm_web', prefab: 'blue_mushroom', product: 'blue_cap', action: 'PICK', x: 8, z: 0, distance: 8, approach: { reachable: true } },
+    { target_id: 'bm_safe', prefab: 'blue_mushroom', product: 'blue_cap', action: 'PICK', x: -14, z: 0, distance: 14, approach: { reachable: true } },
+  ];
+  const capForagePlan = planSurvival(capForageState, goal, createSurvivalMemory(capForageState, goal));
+  assert.deepEqual(capForagePlan.command, { verb: 'harvest', args: { target_id: 'bm_safe' } }, 'Should harvest safe open blue_mushroom at low HP');
+  const carriedCap = addItem(capForageState, 'blue_cap', { count: 1, can_eat: true, hunger_value: 12.5, health_value: 20, sanity_value: -15 });
+  capForageState.local_control = { passage: { defense_owns_movement: false } };
+  const capHealPlan = planSurvival(capForageState, goal, createSurvivalMemory(capForageState, goal));
+  assert.deepEqual(capHealPlan.command, { verb: 'eat', args: { item_id: carriedCap.item_id } }, 'Should eat blue_cap at HP <= 65 when sanity is already <= 35');
+
+  // Loose meat in Caves must be re-stowed into beard_sack_2 when slots are available so Bunnymen do not aggro.
+  const beardState = caveScoutState();
+  beardState.player.hunger.current = 40;
+  beardState.inventory.beard = { slots: 2, items: [] };
+  const looseMeat = addItem(beardState, 'meat', { count: 3, can_eat: true, hunger_value: 25, sanity_value: -10, perish_percent: 0.5 });
+  const stowPlan = planSurvival(beardState, goal, createSurvivalMemory(beardState, goal));
+  assert.deepEqual(stowPlan.command, { verb: 'beard_transfer', args: { direction: 'store', item_id: looseMeat.item_id } });
 });

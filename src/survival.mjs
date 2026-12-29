@@ -19,7 +19,7 @@ export const resourceNeed = prefab => prefab === 'food_hunger' || safeFoods.has(
 const caveFoods = new Set(['blue_cap', 'cutlichen']);
 const forageFood = (observation, prefab) => safeFoods.has(prefab)
   || observation.world?.shard === 'caves' && caveFoods.has(prefab)
-    && (prefab !== 'blue_cap' || (count(observation, 'blue_cap') < 8 && (canSpendSanity(observation, -15) || hungry(observation, 15))));
+    && (prefab !== 'blue_cap' || (count(observation, 'blue_cap') < 8 && (canSpendSanity(observation, -15) || hungry(observation, 15) || (observation.player?.health?.current ?? 150) <= 105)));
 const recoveryFoods = ['butter', 'butterflywings', 'carrot_cooked', 'carrot'];
 const workActions = new Set(['CHOP', 'MINE', 'DIG', 'HAMMER']);
 const pickupActions = new Set(['PICK', 'PICKUP']);
@@ -892,7 +892,7 @@ export function recordSurvivalResult(memory, action, observation) {
       const failure = { x: action.args.x, z: action.args.z };
       if (observation.world?.shard === 'caves' && observation.terrain?.overhang && validPoint(observation.player)
         && action.error?.includes('Movement stalled without')) failure.rim = { x: observation.player.x, z: observation.player.z };
-      if (action.error?.includes('webbed ground') && validPoint(observation.player)) {
+      if (/Walking route (?:reaches|entered) visible webbed ground/.test(action.error ?? '') && validPoint(observation.player)) {
         failure.web = true;
         failure.from = { x: observation.player.x, z: observation.player.z };
       }
@@ -1839,11 +1839,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
       ? list(observation.structures).filter(s => s.prefab === 'dropperweb' && validPoint(s))
       : [];
     const crossesDropperWeb = target => avoidDropperWebs.some(w => {
+      const originDist = Math.hypot(w.x - origin.x, w.z - origin.z);
       const vx = target.x - origin.x, vz = target.z - origin.z;
       const len2 = vx * vx + vz * vz;
       const u = len2 > 1e-6 ? Math.max(0, Math.min(1, ((w.x - origin.x) * vx + (w.z - origin.z) * vz) / len2)) : 0;
       const cx = origin.x + vx * u, cz = origin.z + vz * u;
-      return Math.hypot(w.x - cx, w.z - cz) <= 7.5;
+      const minDist = Math.hypot(w.x - cx, w.z - cz);
+      if (originDist <= 7.5) {
+        const endDist = Math.hypot(w.x - target.x, w.z - target.z);
+        return (u > 1e-4 && minDist < originDist - 0.25) || endDist < originDist;
+      }
+      return minDist <= 7.5;
     });
     const localSearches = searched.filter(entry => distance(entry, origin) <= 40).reduce((sum, entry) => sum + entry.visits, 0);
     const localRoutes = [...banks, ...list(observation.exploration_points)].filter(candidate => validPoint(candidate)
@@ -2801,10 +2807,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
         'Refuel the lantern with carried fuel before travelling farther.', { safety: 'light' });
     }
   }
-  function caveSupply(product, preferYield = false) {
+  function caveSupply(product, preferYield = false, maxDistance = 12) {
     if (!canCarry(observation, product)) return;
+    const webs = observation.world?.shard === 'caves' && !/^BRICK(?:_GLOW)?$/.test(observation.terrain?.terrain_type ?? '')
+      ? list(observation.structures).filter(s => s.prefab === 'dropperweb' && validPoint(s))
+      : [];
     const sources = targets.filter(t => t.product === product && pickupActions.has(t.action) && t.approach?.reachable === true
-      && validPoint(t) && distance(t, observation.player) <= 12);
+      && validPoint(t) && distance(t, observation.player) <= maxDistance && !routeThreat(t)
+      && !webs.some(w => distance(w, t) <= 7.5));
     if (preferYield) sources.sort((a, b) => bulbYield(b) - bulbYield(a));
     return sources[0];
   }
@@ -2930,18 +2940,19 @@ function planSurvivalStep(observation, goal, memory = {}) {
     && !list(observation.mobs).some(m => !m.dead && (m.targeting_player || m.attacking && m.distance <= 10))) {
     const hpNow = observation.player.health.current;
     const criticalHp = hpNow <= 35;
+    const lowSanityEmergency = hpNow <= 65 && (observation.player.sanity?.current ?? 200) <= 35;
     const budget = criticalHp ? spareSanity(observation, 0.05) : spareSanity(observation, 0.20);
     const freeHeal = ['butter', 'butterflywings', 'cave_banana', 'carrot'].map(prefab => items(observation).find(
       item => item.prefab === prefab && item.item_id && item.can_eat === true && item.location !== 'equipped'
         && item.health_value > 0 && item.perish_percent !== 0 && (item.sanity_value ?? 0) >= 0)).find(Boolean);
     if (freeHeal) return command('eat', { item_id: String(freeHeal.item_id) }, `Eat ${freeHeal.prefab} at a clear cave stop to recover health without losing sanity.`, { safety: 'food' });
     const cap = items(observation).find(item => item.prefab === 'blue_cap' && item.item_id && item.can_eat
-      && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value) && (-item.sanity_value <= budget || criticalHp));
+      && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value) && (-item.sanity_value <= budget || criticalHp || lowSanityEmergency));
     if (cap) return command('eat', {item_id: String(cap.item_id)}, 'Heal at a clear cave stop while retaining a fifth of maximum sanity.', { safety: 'food' });
     if (hpNow <= 60) {
       const lichenHeal = items(observation).find(item => item.prefab === 'cutlichen' && item.item_id && item.can_eat === true
         && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value)
-        && (-item.sanity_value <= budget || criticalHp));
+        && (-item.sanity_value <= budget || criticalHp || lowSanityEmergency));
       if (lichenHeal) return command('eat', { item_id: String(lichenHeal.item_id) }, 'Eat cutlichen at a clear cave stop to recover low health.', { safety: 'food' });
     }
   }
@@ -2988,6 +2999,18 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (meal && (!stocked || hungry(observation, 35))) return command('eat', { item_id: String(meal.item_id) }, spoilsSoon(meal)
     ? `Eat the perishing ${meal.prefab} while it still supplies hunger.`
     : `Eat ${meal.prefab} to maintain hunger.`, { safety: 'food' });
+  if (observation.world?.shard === 'caves' && goal.type !== 'labyrinth' && goal.recipe !== 'hambat'
+    && !hungry(observation, 15) && !immediateThreat(observation) && observation.inventory?.beard?.slots > 0) {
+    const beardItems = list(observation.inventory.beard.items);
+    const beardHasRoom = beardItems.length < observation.inventory.beard.slots
+      || beardItems.some(item => item.prefab === 'meat');
+    const looseMeatStack = beardHasRoom && items(observation).find(item => item.prefab === 'meat' && item.item_id
+      && ['inventory', 'backpack'].includes(item.location) && item.perish_percent !== 0);
+    if (looseMeatStack) {
+      return command('beard_transfer', { direction: 'store', item_id: String(looseMeatStack.item_id) },
+        'Re-stow loose meat inside Wilson’s beard in Caves to prevent Bunnyman aggro.', { safety: 'food' });
+    }
+  }
   if (goal.type === 'labyrinth') {
     if (hungry(observation, 35) && !carriedFoodHunger(observation)) return blocked('Resupply before the next Labyrinth crossing.');
     if (!holdingLight) {
@@ -3012,6 +3035,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const transmutation = !passing && meatTransmutation(observation, recipes);
   if (transmutation) return transmutation;
   if (safeCaveSupplies) {
+    const hpCave = observation.player.health?.current ?? 150;
+    const blueCapTarget = hpCave <= 105 ? 6 : 3;
+    if (count(observation, 'blue_cap') < blueCapTarget) {
+      const forage = collectCaveSupply(caveSupply('blue_cap', false, hpCave <= 75 ? 18 : 12),
+        'Collect nearby open blue caps for cave healing.');
+      if (forage) return forage;
+    }
     if (count(observation, 'wormlight_lesser') < 2) {
       const forage = collectCaveSupply(caveSupply('wormlight_lesser'), 'Collect a dry glow berry for temporary emergency light.');
       if (forage) return forage;
