@@ -1,0 +1,713 @@
+//! Authoritative DST Lua gameplay bootstrap (`Stage B2-B5`) loading unmodified `scripts.zip`
+//! core modules (`simutil`, `actions`, `bufferedaction`, `standardcomponents`, `update`, etc.)
+//! and constructing the authoritative `TheWorld` singleton wired to `dst-world` + `dst-physics`.
+
+use crate::error::SimError;
+use dst_core::Guid;
+use dst_lua::{BootProfile, DstLuaHost};
+use dst_world::ShardKind;
+use mlua::Table;
+
+/// Boots the full authoritative DST server gameplay Lua runtime on top of `BootProfile::GameplayCore`
+/// and spawns the authoritative `TheWorld` singleton with `Map`, `Pathfinder`, `GroundCreep`,
+/// `RoadManager`, `topology`, `state`, and tile-edge physics walls.
+///
+/// Returns the [`Guid`] of the created `TheWorld` singleton entity.
+pub fn boot_world_runtime(
+    host: &DstLuaHost,
+    shard: ShardKind,
+    ambient_rgb: [f32; 3],
+) -> Result<Guid, SimError> {
+    host.boot_gameplay_runtime(BootProfile::GameplayCore)?;
+
+    let is_caves = matches!(shard, ShardKind::Caves);
+    let has_ocean = matches!(shard, ShardKind::Surface);
+
+    // 1. Install auto-vivifying `STRINGS`, `Profile`, `TheCamera`, `EmitterManager`, `Prefabs`,
+    //    `CreateEntity`, `SpawnPrefab`, `RegisterPrefabs`, `OnRemoveEntity`, `OnEntityWake`,
+    //    `OnEntitySleep`, `OnPhysicsWake`, `OnPhysicsSleep`, `PushEntityEvent`, and load real
+    //    DST `simutil`, `bufferedaction`, `actions`, `equipslotutil`, `techtree`,
+    //    `standardcomponents`, `components/lootdropper`, `update`!
+    let boot_lua = r##"
+        local is_caves, has_ocean = ...
+
+        -- Declare additional globals required by DST gameplay scripts under `strict.lua`
+        -- (mirroring real `scripts/main.lua` startup declarations).
+        global(
+            "CAN_USE_DBUI", "CHEATS_ENABLED", "SOUNDDEBUG_ENABLED",
+            "WORLDSTATEDEBUG_ENABLED", "DEBUG_MENU_ENABLED", "DEBUGGER_ENABLED",
+            "ENCODE_SAVES", "MODS_ENABLED", "CREATING_SCRAPBOOK_DATA",
+            "SERVER_TERMINATION_TIMER", "IsIntegrityChecking",
+            "IsConsole", "IsNotConsole", "IsSteam", "IsPS4", "IsPS5",
+            "IsXB1", "IsSwitch", "IsWin32", "IsLinux", "IsRail", "IsOSX",
+            "CreateEntity", "SpawnPrefab", "ReplacePrefab", "RegisterPrefabs", "LoadPrefabFile",
+            "OnRemoveEntity", "RemoveEntity", "PushEntityEvent",
+            "OnEntityWake", "OnEntitySleep", "OnPhysicsWake", "OnPhysicsSleep",
+            "Update", "StaticUpdate", "PostUpdate", "WallUpdate", "PostPhysicsWallUpdate",
+            "RunScheduler", "RunStaticScheduler", "SpawnSaveRecord",
+            "AllRecipes", "TECH", "CHARACTER_INGREDIENT", "IsRecipeValid",
+            "GetRandomItem", "GetRandomKey", "GetRandomWithVariance",
+            "WeightedRandomChoice", "FunctionOrValue", "GetGameModeProperty",
+            "TheFocalPoint", "TheMixer", "TheInput", "TheInputProxy", "TheFrontEnd",
+            "TheInventory", "TheItems", "TheShard", "TheNet", "TheSim",
+            "TheGlobalInstance", "WORLD_TILES", "GROUND", "TILE_SCALE",
+            "FRAMES", "TUNING", "COLLISION", "EQUIPSLOTS", "FACING_RIGHT",
+            "Prefabs", "PREFABDEFINITIONS", "Prefab", "Asset",
+            "CanEntitySeeTarget", "CanEntitySeePoint", "CanEntitySeeInDark",
+            "FindEntity", "GetClosestInstWithTag", "FindWalkableOffset",
+            "BufferedAction", "ACTIONS", "ACTION_MOD_IDS", "COMPONENT_ACTIONS",
+            "RPC", "SendRPCToServer", "GetWorld", "GetPlayer",
+            "MakeCharacterPhysics", "MakeGiantCharacterPhysics", "MakeObstaclePhysics",
+            "MakeSmallObstaclePhysics", "MakeInventoryPhysics", "MakeProjectilePhysics",
+            "MakeFlyingCharacterPhysics", "MakeGhostPhysics",
+            "RemovePhysicsColliders", "ChangeToObstaclePhysics", "ChangeToCharacterPhysics",
+            "ChangeToInventoryPhysics", "ChangeToGhostPhysics", "ChangeToInventoryItemPhysics",
+            "Launch", "Launch2", "LaunchAt", "LaunchAndClearArea",
+            "SetDebugEntity", "GetDebugEntity", "dprint", "print",
+            "c_find", "c_findnext", "c_spawn", "c_give", "c_gonext",
+            "IsSpecialEventActive", "WORLD_SPECIAL_EVENT", "SPECIAL_EVENTS",
+            "IsAny_YearOfThe_SpecialEventActive", "IsFestivalEventActive",
+            "GetCurrentFestivalEvent", "IsDST", "IsMigrating",
+            "BRANCH", "PLATFORM", "CONFIGURATION", "APP_VERSION",
+            "TheSkillTree", "SKILLTREE_DEFS", "SKILLTREE_METAINFO",
+            "TheRecipeBook", "TheCookbook", "ThePlantRegistry", "TheGenericKV",
+            "TheScrapbookPartitions", "TheCraftingMenuProfile", "TheLoadingTips",
+            "EventAchievements", "SaveGameIndex", "ShardGameIndex", "ShardSaveGameIndex",
+            "ShadowManager", "RoadManager", "EnvelopeManager", "PostProcessor",
+            "FontManager", "MapLayerManager", "Roads", "EmitterManager",
+            "TheWorld", "ThePlayer", "AllPlayers", "STRINGS", "Profile", "TheCamera",
+            "TheRawImgui", "LOC", "CLIENT_REQUESTED_ACTION", "ACTIONS_MAP_REMAP",
+            "HandleRPCQueue", "TickRPCQueue", "HandleUserCmdQueue",
+            "CheckForUpsellTimeout", "CheckDemoTimeout", "ShadeEffectUpdate",
+            "HandleClassInstanceTracking", "ShowBadHashUI", "dbg_IsInPool",
+            "SimTearingDown", "SimShuttingDown", "HashesMessageState", "global_error_widget",
+            "num_updating_ents", "num_wallupdating_ents", "GetMaxItemSlots",
+            "PerformingRestart", "known_error_key", "DEBUG_MODE",
+            "NotifyPlayerProgress", "NotifyPlayerPresence", "NotifyProgress",
+            "NotifyLoadingState", "GetSkinData", "PREFAB_SKINS",
+            "PREFAB_SKINS_IDS", "PREFAB_SKINS_SHOULD_NOT_SELECT", "WORLDSTATETAGS",
+            "POPULATING",
+            "_DST_SIM_EVENTS", "_DST_SIM_TRACE_EVENT", "_DST_SIM_DRAIN_EVENTS"
+        )
+
+        CAN_USE_DBUI = false
+        CHEATS_ENABLED = false
+        SOUNDDEBUG_ENABLED = false
+        WORLDSTATEDEBUG_ENABLED = false
+        DEBUG_MENU_ENABLED = false
+        DEBUGGER_ENABLED = false
+        ENCODE_SAVES = true
+        MODS_ENABLED = false
+        CREATING_SCRAPBOOK_DATA = false
+        function IsConsole() return false end
+        function IsNotConsole() return true end
+        function IsSteam() return true end
+        function IsPS4() return false end
+        function IsPS5() return false end
+        function IsXB1() return false end
+        function IsSwitch() return false end
+        function IsWin32() return false end
+        function IsLinux() return false end
+        function IsRail() return false end
+        function IsOSX() return true end
+
+        -- Auto-vivifying STRINGS proxy so any prefab/component indexing STRINGS.NAMES.* etc. succeeds.
+        local function make_strings_node()
+            return setmetatable({}, {
+                __index = function(t, k)
+                    local child = make_strings_node()
+                    rawset(t, k, child)
+                    return child
+                end,
+                __tostring = function() return "" end,
+            })
+        end
+        STRINGS = make_strings_node()
+
+        Profile = {
+            GetMovementPredictionEnabled = function() return false end,
+            GetAutoLoginEnabled = function() return false end,
+            GetValue = function() return nil end,
+            SetValue = function() end,
+            GetSkillTree = function() return {} end,
+        }
+        TheCamera = {
+            GetHeading = function() return 45 end,
+            GetHeadingTarget = function() return 45 end,
+            GetDownVec = function() return Vector3(0.70710678, 0, 0.70710678) end,
+            GetRightVec = function() return Vector3(0.70710678, 0, -0.70710678) end,
+            Shake = function() end,
+            SetTarget = function() end,
+            Snap = function() end,
+            Update = function() end,
+        }
+        TheMixer = {
+            PushMix = function() end,
+            PopMix = function() end,
+            SetLevel = function() end,
+            Update = function() end,
+        }
+        TheInput = {
+            ControllerAttached = function() return false end,
+            IsControlPressed = function() return false end,
+            IsKeyDown = function() return false end,
+            GetWorldPosition = function() return Vector3(0, 0, 0) end,
+            OnUpdate = function() end,
+            PlatformUsesVirtualKeyboard = function() return false end,
+            AddGeneralControlHandler = function() return { Remove = function() end } end,
+            AddControlHandler = function() return { Remove = function() end } end,
+            AddKeyDownHandler = function() return { Remove = function() end } end,
+            AddKeyUpHandler = function() return { Remove = function() end } end,
+            AddMoveHandler = function() return { Remove = function() end } end,
+        }
+        TheInputProxy = {}
+        TheFrontEnd = {
+            Update = function() end,
+            OnRenderImGui = function() end,
+        }
+        ShardGameIndex = {
+            GetSlot = function() return 1 end,
+            GetGameMode = function() return "survival" end,
+            GetSlotGameMode = function() return "survival" end,
+            GetSlotServerData = function() return {} end,
+            GetSlotGenOptions = function() return {} end,
+            GetServerData = function() return {} end,
+            GetGenOptions = function() return {} end,
+        }
+        SaveGameIndex = ShardGameIndex
+        ShardSaveGameIndex = ShardGameIndex
+        num_updating_ents = 0
+        num_wallupdating_ents = 0
+        PerformingRestart = false
+        known_error_key = nil
+        DEBUG_MODE = false
+        POPULATING = false
+        function GetDebugEntity() return nil end
+        function SetDebugEntity() end
+        function NotifyPlayerProgress() end
+        function NotifyPlayerPresence() end
+        function NotifyProgress() end
+        function NotifyLoadingState() end
+        PREFAB_SKINS = PREFAB_SKINS or {}
+        PREFAB_SKINS_IDS = PREFAB_SKINS_IDS or {}
+        PREFAB_SKINS_SHOULD_NOT_SELECT = PREFAB_SKINS_SHOULD_NOT_SELECT or {}
+        function GetSkinData() return nil end
+        WORLDSTATETAGS = {
+            GetTagEnabled = function() return false end,
+            SetTagEnabled = function() end,
+        }
+        TheInventory = {
+            GetClientGiftCount = function() return 0 end,
+            HasSupportForOfflineSkins = function() return false end,
+            CheckClientOwnership = function() return false end,
+            CheckOwnership = function() return false end,
+            GetLocalUsers = function() return {} end,
+        }
+        HandleRPCQueue = function() end
+        TickRPCQueue = function() end
+        HandleUserCmdQueue = function() end
+        CheckForUpsellTimeout = function() end
+        CheckDemoTimeout = function() end
+        ShadeEffectUpdate = function() end
+        HandleClassInstanceTracking = function() end
+        ShowBadHashUI = function() end
+        dbg_IsInPool = function() return false end
+        SimTearingDown = false
+        SimShuttingDown = false
+        HashesMessageState = nil
+        global_error_widget = nil
+        EmitterManager = {
+            PostUpdate = function() end,
+            AddEmitter = function() end,
+            RemoveEmitter = function() end,
+            Hibernate = function() end,
+            Wake = function() end,
+        }
+        function IsSpecialEventActive() return false end
+        function IsAny_YearOfThe_SpecialEventActive() return false end
+        function IsFestivalEventActive() return false end
+        function IsDST() return true end
+
+        -- Lightweight event ring captured for Rust parity & replay assertions.
+        _DST_SIM_EVENTS = {}
+        function _DST_SIM_TRACE_EVENT(guid, prefab, ev, detail)
+            _DST_SIM_EVENTS[#_DST_SIM_EVENTS + 1] = {
+                tick = TheSim:GetTick(),
+                guid = guid or 0,
+                prefab = prefab or "",
+                event = ev or "",
+                detail = detail or "",
+            }
+        end
+        function _DST_SIM_DRAIN_EVENTS()
+            local out = _DST_SIM_EVENTS
+            _DST_SIM_EVENTS = {}
+            return out
+        end
+
+        -- Authoritative entity lifecycle & prefab registry (matching mainfunctions.lua).
+        Prefabs = Prefabs or {}
+        PREFABDEFINITIONS = PREFABDEFINITIONS or {}
+        function CreateEntity(name)
+            local ent = TheSim:CreateEntity()
+            local guid = ent:GetGUID()
+            local scr = EntityScript(ent)
+            if name ~= nil then
+                scr.name = name
+                ent:SetName(name)
+            end
+            Ents[guid] = scr
+            NumEnts = NumEnts + 1
+            return scr
+        end
+
+        function RegisterPrefabs(...)
+            for i = 1, select("#", ...) do
+                local p = select(i, ...)
+                if type(p) == "table" and p.name then
+                    Prefabs[p.name] = p
+                    PREFABDEFINITIONS[p.name] = p
+                end
+            end
+        end
+
+        local PREFAB_FILE_ALIASES = {
+            lantern = "mininglantern",
+            lanternlight = "mininglantern",
+            armorwood = "armor_wood",
+            monstermeat = "meats",
+            cookedmonstermeat = "meats",
+            meat = "meats",
+            smallmeat = "meats",
+            carrot = "veggies",
+            berries = "berries",
+            evergreen = "evergreens",
+            evergreen_short = "evergreens",
+            evergreen_normal = "evergreens",
+            evergreen_tall = "evergreens",
+            evergreen_stump = "evergreens",
+            evergreen_sparse = "evergreens",
+            pillar_ruins = "pillar",
+            pillar_cave = "pillar",
+            pillar_cave_rock = "pillar",
+            pillar_algae = "pillar",
+            pillar_stalactite = "pillar",
+            groundpoundring_fx = "groundpoundringfx",
+            groundpound_fx = "fx",
+            pine_needles_chop = "fx",
+            collapse_small = "fx",
+            collapse_big = "fx",
+            statue_transition = "fx",
+            statue_transition_2 = "fx",
+            small_puff = "fx",
+            splash_ocean = "fx",
+            torchfire = "torchfire",
+            footballhat = "hats",
+        }
+
+        local loaded_prefab_files = {}
+        function LoadPrefabFile(filename)
+            local mod = filename:gsub("^scripts/", ""):gsub("^prefabs/", ""):gsub("%.lua$", "")
+            local path = "scripts/prefabs/" .. mod .. ".lua"
+            if loaded_prefab_files[path] then
+                return
+            end
+            local fn, err = loadfile(path)
+            if not fn then
+                error("LoadPrefabFile(" .. tostring(filename) .. "): " .. tostring(err))
+            end
+            loaded_prefab_files[path] = true
+            local res = { fn() }
+            for i = 1, #res do
+                local p = res[i]
+                if type(p) == "table" and p.name then
+                    RegisterPrefabs(p)
+                end
+            end
+        end
+
+        function SpawnPrefab(name, skin, skin_id, creator)
+            local p = Prefabs[name]
+            if not p then
+                local file = PREFAB_FILE_ALIASES[name] or name
+                local ok = pcall(LoadPrefabFile, file)
+                if ok then
+                    p = Prefabs[name]
+                end
+            end
+            -- Fallback for FX prefabs defined dynamically in scripts/prefabs/fx.lua
+            if not p and not loaded_prefab_files["scripts/prefabs/fx.lua"] then
+                pcall(LoadPrefabFile, "fx")
+                p = Prefabs[name]
+            end
+            if not p then
+                return nil
+            end
+            local inst = p.fn(TheSim)
+            if inst then
+                if inst.SetPrefabName then
+                    inst:SetPrefabName(inst.prefab or name)
+                else
+                    inst.prefab = inst.prefab or name
+                    inst.entity:SetPrefabName(inst.prefab)
+                end
+                if inst.entity.CallPrefabConstructionComplete then
+                    inst.entity:CallPrefabConstructionComplete()
+                end
+            end
+            return inst
+        end
+
+        function ReplacePrefab(original_inst, name, skin, skin_id, creator)
+            local x, y, z = original_inst.Transform:GetWorldPosition()
+            local replacement_inst = SpawnPrefab(name, skin, skin_id, creator)
+            if replacement_inst and replacement_inst.Transform then
+                replacement_inst.Transform:SetPosition(x, y, z)
+            end
+            original_inst:Remove()
+            return replacement_inst
+        end
+
+        function PushEntityEvent(guid, event, data)
+            local inst = Ents[guid]
+            if inst then
+                inst:PushEvent(event, data)
+            end
+        end
+
+        function OnRemoveEntity(entityguid)
+            PhysicsCollisionCallbacks[entityguid] = nil
+            local ent = Ents[entityguid]
+            if ent then
+                if BrainManager then BrainManager:OnRemoveEntity(ent) end
+                if SGManager then SGManager:OnRemoveEntity(ent) end
+                ent:KillTasks()
+                NumEnts = NumEnts - 1
+                Ents[entityguid] = nil
+                AwakeEnts[entityguid] = nil
+                UpdatingEnts[entityguid] = nil
+                NewUpdatingEnts[entityguid] = nil
+                StaticUpdatingEnts[entityguid] = nil
+                NewStaticUpdatingEnts[entityguid] = nil
+                WallUpdatingEnts[entityguid] = nil
+                NewWallUpdatingEnts[entityguid] = nil
+            end
+        end
+
+        function RemoveEntity(guid)
+            local ent = Ents[guid]
+            if ent then ent:Remove() end
+        end
+
+        function OnEntitySleep(guid)
+            local inst = Ents[guid]
+            if inst then
+                AwakeEnts[guid] = nil
+                inst:PushEvent("entitysleep")
+                if inst.OnEntitySleep then inst:OnEntitySleep() end
+                if inst._DisableBrain_Internal then
+                    inst:_DisableBrain_Internal()
+                elseif inst.brain then
+                    BrainManager:Hibernate(inst)
+                end
+                if inst.sg then SGManager:Hibernate(inst.sg) end
+                inst.sleepstatepending = nil
+                if inst.emitter then EmitterManager:Hibernate(inst.emitter) end
+                if inst.components then
+                    for _, cmp in pairs(inst.components) do
+                        if cmp.OnEntitySleep then cmp:OnEntitySleep() end
+                    end
+                end
+            end
+        end
+
+        function OnEntityWake(guid)
+            local inst = Ents[guid]
+            if inst then
+                AwakeEnts[guid] = inst
+                inst:PushEvent("entitywake")
+                if inst.OnEntityWake then inst:OnEntityWake() end
+                if not inst:IsInLimbo() then
+                    if inst._EnableBrain_Internal then
+                        inst:_EnableBrain_Internal()
+                    elseif inst.brain then
+                        BrainManager:Wake(inst)
+                    end
+                    if inst.sg then SGManager:Wake(inst.sg) end
+                end
+                inst.sleepstatepending = nil
+                if inst.emitter then EmitterManager:Wake(inst.emitter) end
+                if inst.components then
+                    for _, cmp in pairs(inst.components) do
+                        if cmp.OnEntityWake then cmp:OnEntityWake() end
+                    end
+                end
+            end
+        end
+
+        function OnPhysicsWake(guid)
+            local inst = Ents[guid]
+            if inst and inst.OnPhysicsWake then inst:OnPhysicsWake() end
+        end
+
+        function OnPhysicsSleep(guid)
+            local inst = Ents[guid]
+            if inst and inst.OnPhysicsSleep then inst:OnPhysicsSleep() end
+        end
+
+        -- Load real unmodified DST core gameplay modules in `main.lua` order!
+        require("stringutil")
+        require("vecutil")
+        require("vec3util")
+        require("mathutil")
+        require("math2d")
+        require("datagrid")
+        require("ocean_util")
+        require("util/sourcemodifierlist")
+        local EquipSlot = require("equipslotutil")
+        if EquipSlot.Count() == nil then
+            EquipSlot.Initialize()
+        end
+        local GroundTiles = require("worldtiledefs")
+        if GroundTiles.Initialize then
+            pcall(GroundTiles.Initialize)
+        end
+        require("gamemodes")
+        require("techtree")
+        require("bufferedaction")
+        require("actions")
+        require("simutil")
+        require("physics")
+        require("standardcomponents")
+        require("componentutil")
+        require("recipes")
+        require("components/lootdropper")
+        -- Preload standard DST behaviour tree nodes expected globally by brains (`spiderbrain`, `minotaurbrain`, etc.)
+        for _, b in ipairs({
+            "behaviours/chaseandattack",
+            "behaviours/faceentity",
+            "behaviours/follow",
+            "behaviours/wander",
+            "behaviours/runaway",
+            "behaviours/doaction",
+            "behaviours/standstill",
+            "behaviours/panic",
+            "behaviours/leash",
+            "behaviours/avoidlight",
+            "behaviours/attackwall",
+            "behaviours/useshield",
+            "behaviours/chaseandram",
+        }) do
+            require(b)
+        end
+        require("update")
+
+        -- Ensure build-768999 Vault/VirtualRoomSet Map predicates exist on Lunar `Map` table.
+        if Map ~= nil then
+            if Map.IsVirtualRoomSetInLobby == nil then
+                function Map:IsVirtualRoomSetInLobby() return false end
+            end
+            if Map.IsPointInVirtualRoomSet == nil then
+                function Map:IsPointInVirtualRoomSet() return false end
+            end
+            if Map.GetVirtualRoomSetHashAtPoint == nil then
+                function Map:GetVirtualRoomSetHashAtPoint() return 0 end
+            end
+            if Map.GetVirtualRoomSetOriginInTiles == nil then
+                function Map:GetVirtualRoomSetOriginInTiles() return nil, nil end
+            end
+        end
+
+        -- Build authoritative TheWorld singleton wired to Rust Map / Pathfinder / GroundCreep / RoadManager!
+        local world = CreateEntity("world")
+        world.prefab = is_caves and "cave" or "forest"
+        world.entity:SetPrefabName(world.prefab)
+        world.entity:AddTransform()
+        world.entity:AddMap()
+        world.entity:AddPathfinder()
+        world.entity:AddGroundCreep()
+        world.entity:AddRoadManager()
+        world.entity:AddMiniMap()
+        world.entity:AddTag("world")
+        if is_caves then
+            world.entity:AddTag("cave")
+        else
+            world.entity:AddTag("forest")
+        end
+
+        world.ismastersim = true
+        world.ismastershard = not is_caves
+        world.has_ocean = has_ocean
+        world.minimap = { MiniMap = world.MiniMap }
+        world.topology = { ids = {}, nodes = {}, edges = {}, overrides = {} }
+        TheWorld = world
+        world.net = CreateEntity(is_caves and "cave_network" or "forest_network")
+        world.net.entity:AddNetwork()
+        world.net.components = world.net.components or {}
+        world.shard = CreateEntity("shard_network")
+        world.shard.entity:AddNetwork()
+        world.shard.components = world.shard.components or {}
+        world.shard.components.shard_players = {
+            GetNumPlayers = function() return #AllPlayers end,
+            GetNumGhosts = function()
+                local g = 0
+                for _, p in ipairs(AllPlayers) do
+                    if p:HasTag("playerghost") then g = g + 1 end
+                end
+                return g
+            end,
+            GetNumAlive = function()
+                local a = 0
+                for _, p in ipairs(AllPlayers) do
+                    if not p:HasTag("playerghost") then a = a + 1 end
+                end
+                return a
+            end,
+        }
+
+        -- Load real `components/worldstate` onto `TheWorld` + single-shard `charlie_tracker`
+        world:AddComponent("worldstate")
+        world.components.charlie_tracker = {
+            IsCharlieDefeated = function() return false end,
+        }
+        local ws = world.components.worldstate
+        world.state = ws.data
+        world.state.cycles = 0
+        world.state.time = 0
+        world.state.phase = is_caves and "night" or "day"
+        world.state.cavephase = "day"
+        world.state.isday = not is_caves
+        world.state.isdusk = false
+        world.state.isnight = is_caves
+        world.state.iscaveday = true
+        world.state.iscavedusk = false
+        world.state.iscavenight = false
+        world.state.isfullmoon = false
+        world.state.isnewmoon = false
+        world.state.iswaxingmoon = false
+        world.state.isalterawake = false
+        world.state.season = "autumn"
+        world.state.isautumn = true
+        world.state.iswinter = false
+        world.state.isspring = false
+        world.state.issummer = false
+        world.state.temperature = is_caves and 15 or 25
+        world.state.israining = false
+        world.state.issnowing = false
+        world.state.isacidraining = false
+        world.state.wetness = 0
+        world.state.moisture = 0
+        world.state.pop = 0
+        world.state.nightmarephase = "calm"
+        world.state.isnightmarecalm = true
+        world.state.isnightmarewarn = false
+        world.state.isnightmarewild = false
+        world.state.isnightmaredawn = false
+
+        world.components.ambientlighting = {
+            GetVisualAmbientValue = function()
+                local r, g, b = TheSim:GetAmbientColour()
+                return math.sqrt(r*r + g*g + b*b)
+            end,
+        }
+        TheWorld = world
+        TheFocalPoint = CreateEntity("focalpoint")
+        TheFocalPoint.entity:AddTransform()
+
+        -- Register tile-edge physics collision walls on TheWorld.Map (live #17 §5.5: offset=0.25 tiles = +1.0u)!
+        if has_ocean then
+            world.Map:AddTileCollisionSet(
+                COLLISION.LAND_OCEAN_LIMITS,
+                TileGroups.LandTiles, false,
+                TileGroups.LandTiles, true,
+                0.25, 64
+            )
+            world.Map:AddTileCollisionSet(
+                COLLISION.GROUND,
+                TileGroups.ImpassableTiles, true,
+                TileGroups.ImpassableTiles, false,
+                0.25, 128
+            )
+        else
+            world.Map:AddTileCollisionSet(
+                COLLISION.LAND_OCEAN_LIMITS,
+                TileGroups.ImpassableTiles, true,
+                TileGroups.ImpassableTiles, false,
+                0.25, 64
+            )
+        end
+
+        return world.GUID
+    "##;
+
+    let world_guid_raw: u32 = host
+        .lua()
+        .load(boot_lua)
+        .set_name("@dst_sim_boot_world")
+        .call((is_caves, has_ocean))?;
+
+    // Set initial gameplay ambient colour in LightWorld and sync TheWorld collision wall owner.
+    {
+        let mut st = host.state().borrow_mut();
+        st.lights
+            .set_ambient_colour(ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]);
+    }
+
+    // Re-cache host-to-Lua closures now that real `update.lua` & `OnEntityWake`/`Sleep` are defined!
+    host.refresh_cached_callbacks();
+
+    // Wake TheWorld so it is active.
+    let world_guid = Guid(world_guid_raw);
+    host.call_on_entity_wake(world_guid)?;
+
+    // Mirror topology tags/ids into `TheWorld.topology` for Lua `AreaAware` / `Map:GetTopologyIDAtPoint`.
+    sync_topology_to_lua(host)?;
+
+    Ok(world_guid)
+}
+
+/// Populates `TheWorld.topology.{ids, nodes, edges}` in Lua from `HostState.topology` so
+/// unmodified DST `components/map.lua` topology queries (`GetTopologyIDAtPoint`, `NodeAtPointHasTag`,
+/// `FindNodeAtPoint`) work identically to a live server!
+pub fn sync_topology_to_lua(host: &DstLuaHost) -> Result<(), SimError> {
+    let lua = host.lua();
+    let world: Table = lua.globals().raw_get("TheWorld")?;
+    let topo: Table = world.raw_get("topology")?;
+    let ids_tbl = lua.create_table()?;
+    let nodes_tbl = lua.create_table()?;
+
+    let st = host.state().borrow();
+    for (i, id) in st.topology.ids.iter().enumerate() {
+        ids_tbl.raw_set(i + 1, id.as_str())?;
+    }
+    for (i, node) in st.topology.nodes.iter().enumerate() {
+        let nt = lua.create_table()?;
+        nt.raw_set("x", node.x as f64)?;
+        nt.raw_set("y", node.y as f64)?;
+        nt.raw_set("area", node.area as f64)?;
+        let cent = lua.create_table()?;
+        cent.raw_set(1, node.cent.0 as f64)?;
+        cent.raw_set(2, node.cent.1 as f64)?;
+        nt.raw_set("cent", cent)?;
+
+        let tags = lua.create_table()?;
+        for (ti, tag) in node.tags.iter().enumerate() {
+            tags.raw_set(ti + 1, tag.as_str())?;
+        }
+        nt.raw_set("tags", tags)?;
+
+        let poly = lua.create_table()?;
+        for (pi, &(px, pz)) in node.poly.iter().enumerate() {
+            let pt = lua.create_table()?;
+            pt.raw_set(1, px as f64)?;
+            pt.raw_set(2, pz as f64)?;
+            poly.raw_set(pi + 1, pt)?;
+        }
+        nt.raw_set("poly", poly)?;
+        nodes_tbl.raw_set(i + 1, nt)?;
+    }
+
+    topo.raw_set("ids", ids_tbl)?;
+    topo.raw_set("nodes", nodes_tbl)?;
+    Ok(())
+}

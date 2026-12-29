@@ -320,6 +320,7 @@ dependencies = [
  "dst-physics",
  "dst-replay",
  "dst-world",
+ "mlua",
  "rustc-hash",
  "serde",
  "serde_json",
