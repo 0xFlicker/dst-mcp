@@ -2807,4 +2807,156 @@ mod tests {
         let mut bt = Bullet3Backend::default();
         run_f080_small_radius_rounded_stacks_suite(&mut bt, "Bullet3");
     }
+
+    // --- Round 9 Codex Review Regression Tests (F-080 mixed 3-body cyl+tiny-spheres, F-097 shallow compression) ---
+
+    fn run_f080_mixed_cyl_tiny_spheres_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let make_cyl = |p: &mut dyn PhysicsBackend, guid: u32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_cylinder(b, 0.5, 1.0);
+            p.teleport(b, pos);
+            b
+        };
+        let make_sph = |p: &mut dyn PhysicsBackend, guid: u32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_sphere(b, 0.005);
+            p.teleport(b, pos);
+            b
+        };
+
+        // Exact F-080 Round 9 repro: equal-mass grounded dynamic cylinder (r=0.5, h=1.0) +
+        // two r=0.005 spheres at y=1.0 and y=1.01, in BOTH bottom-up and top-down creation orders.
+        let cyl_a = make_cyl(p, 1, Vec3::new(0.0, 0.0, 0.0));
+        let s1_a = make_sph(p, 2, Vec3::new(0.0, 1.0, 0.0));
+        let s2_a = make_sph(p, 3, Vec3::new(0.0, 1.01, 0.0));
+
+        let s2_b = make_sph(p, 4, Vec3::new(10.0, 1.01, 0.0));
+        let s1_b = make_sph(p, 5, Vec3::new(10.0, 1.0, 0.0));
+        let cyl_b = make_cyl(p, 6, Vec3::new(10.0, 0.0, 0.0));
+
+        for t in 0..45 {
+            p.step(TICK_DT_F32, &mut contacts);
+            for &(name, cyl, s1, s2, base_x) in &[
+                ("bottomUp", cyl_a, s1_a, s2_a, 0.0_f32),
+                ("topDown", cyl_b, s1_b, s2_b, 10.0_f32),
+            ] {
+                let pc = p.get_position(cyl);
+                let p1 = p.get_position(s1);
+                let p2 = p.get_position(s2);
+                assert!(
+                    pc.y.abs() <= 0.01
+                        && (p1.y - 1.0).abs() <= 0.015
+                        && (p2.y - 1.01).abs() <= 0.02
+                        && (pc.x - base_x).abs() <= 0.01
+                        && (p1.x - base_x).abs() <= 0.01
+                        && (p2.x - base_x).abs() <= 0.01,
+                    "{label}: tick {t} {name} mixed cyl+2*tiny-sph ejected: cyl={pc:?} s1={p1:?} s2={p2:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_f080_mixed_cyl_tiny_stack_and_f097_shallow_compressed_stacks() {
+        // 1. F-080: Mixed 3-body cylinder + two r=0.005 spheres in BOTH creation orders
+        let mut p1 = FastDstPhysics::default();
+        run_f080_mixed_cyl_tiny_spheres_suite(&mut p1, "FastDst");
+
+        // 2. F-097: Slightly compressed aligned sphere stacks (r = 0.5 at y = 0 and y = 0.99,
+        //    0.01 initial penetration with NO prior contact history) in BOTH creation orders AND
+        //    after teleporting into compressed placement -> MUST resolve vertically to y = 1.0
+        //    with zero sideways drift, while near-grounded unequal overlap (`r=1.0` at `y=0.002`
+        //    vs `r=0.1` at `y=0.0`, and swapped) STILL resolves horizontally!
+        let mut contacts = Vec::new();
+        let spawn_sph = |p: &mut FastDstPhysics, guid: u32, r: f32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_sphere(b, r);
+            p.teleport(b, pos);
+            b
+        };
+
+        for lower_first in [true, false] {
+            let mut p = FastDstPhysics::default();
+            let (lo, hi) = if lower_first {
+                (
+                    spawn_sph(&mut p, 1, 0.5, Vec3::new(0.0, 0.0, 0.0)),
+                    spawn_sph(&mut p, 2, 0.5, Vec3::new(0.0, 0.99, 0.0)),
+                )
+            } else {
+                let hi = spawn_sph(&mut p, 1, 0.5, Vec3::new(0.0, 0.99, 0.0));
+                let lo = spawn_sph(&mut p, 2, 0.5, Vec3::new(0.0, 0.0, 0.0));
+                (lo, hi)
+            };
+            for t in 0..30 {
+                p.step(TICK_DT_F32, &mut contacts);
+                let pl = p.get_position(lo);
+                let ph = p.get_position(hi);
+                assert!(
+                    pl.y.abs() <= 1e-4
+                        && (ph.y - 1.0).abs() <= 0.015
+                        && pl.x.abs() <= 1e-4
+                        && ph.x.abs() <= 1e-4,
+                    "F-097 lower_first={lower_first} tick {t}: compressed stack ejected: lo={pl:?} hi={ph:?}"
+                );
+            }
+
+            // Teleport hi away (clearing stack history) then teleport right back into compressed
+            // y = 0.99 placement -> MUST again resolve vertically!
+            p.teleport(hi, Vec3::new(10.0, 0.0, 0.0));
+            p.step(TICK_DT_F32, &mut contacts);
+            p.teleport(hi, Vec3::new(0.0, 0.99, 0.0));
+            p.set_vel(hi, Vec3::ZERO);
+            for t in 0..30 {
+                p.step(TICK_DT_F32, &mut contacts);
+                let pl = p.get_position(lo);
+                let ph = p.get_position(hi);
+                assert!(
+                    pl.y.abs() <= 1e-4
+                        && (ph.y - 1.0).abs() <= 0.015
+                        && pl.x.abs() <= 1e-4
+                        && ph.x.abs() <= 1e-4,
+                    "F-097 teleport lower_first={lower_first} tick {t}: lo={pl:?} hi={ph:?}"
+                );
+            }
+        }
+
+        // Near-grounded unequal overlaps (`r = 1.0` at `y = 0.002` vs `r = 0.1` at `y = 0.0`, and
+        // `r = 1.0` at `y = 0.0` vs `r = 0.1` at `y = 0.002`) MUST still separate horizontally!
+        for &(y_big, y_small) in &[(0.002_f32, 0.0_f32), (0.0_f32, 0.002_f32)] {
+            let mut p = FastDstPhysics::default();
+            let big = spawn_sph(&mut p, 1, 1.0, Vec3::new(0.0, y_big, 0.0));
+            let small = spawn_sph(&mut p, 2, 0.1, Vec3::new(0.0, y_small, 0.0));
+            p.step(TICK_DT_F32, &mut contacts);
+            let pb = p.get_position(big);
+            let ps = p.get_position(small);
+            let sep_xz = (pb.x - ps.x).hypot(pb.z - ps.z);
+            assert!(
+                pb.y <= 0.01 && ps.y <= 0.01 && sep_xz > 0.5,
+                "near-grounded unequal overlap ({y_big}, {y_small}) should separate horizontally: big={pb:?} small={ps:?}"
+            );
+        }
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f080_mixed_cyl_tiny_stack_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f080_mixed_cyl_tiny_spheres_suite(&mut bt, "Bullet3");
+    }
 }

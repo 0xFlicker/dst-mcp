@@ -37,6 +37,8 @@ pub const AG_V2_VERB_ACTIONS: usize = 18;
 pub const DEFAULT_ENTITY_OBS_RANGE: f32 = 34.0;
 pub const CLEARANCE_MAX_DIST: f32 = 12.0;
 
+pub(crate) type RankedEntityList<'a> = Vec<(&'a ClientEntitySnap, f64)>;
+
 /// Exact IEEE-754 `f64` Euclidean XZ distance matching Lua `math.sqrt((ax - bx)^2 + (az - bz)^2)`
 /// (`F-013`, `F-083`, `F-087`, `F-092`).
 #[inline]
@@ -704,6 +706,128 @@ impl ZeroCheatView {
         self.sorted_combat_v2_loot()
             .into_iter()
             .any(|(l, kind, dist)| l.guid == loot_guid && l.can_see && dist <= 8.0_f64 && kind == 0)
+    }
+
+    /// Canonical `ag_v2` visible shadows (`<= 30.0u`) and `spider_dropper` mobs (`<= 30.0u`,
+    /// deduplicated across `shadows` and `mobs`), computed in exact `f64` and sorted by
+    /// `(dist_f64, guid)` (`F-012`, `F-098`).
+    ///
+    /// Shared identically by [`AgV2ObsTracker::encode_frame`] and
+    /// [`ZeroCheatView::resolve_ag_attack_target`] so AG observation slots, verb masks, and RPC
+    /// target selection never disagree at the 30.0-unit boundary.
+    pub(crate) fn ag_visible_shadows_and_spiders(
+        &self,
+    ) -> (RankedEntityList<'_>, RankedEntityList<'_>) {
+        let p = &self.player;
+        let mut sh_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
+        let mut spdr_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
+        for s in self.shadows.iter().filter(|s| s.can_see && !s.is_dead) {
+            let d = dist_xz_f64(s.x, s.z, p.x, p.z);
+            if d > 30.0_f64 {
+                continue;
+            }
+            if s.prefab == "spider_dropper" {
+                spdr_recs.push((s, d));
+            } else if matches!(
+                s.prefab.as_str(),
+                "crawlinghorror"
+                    | "terrorbeak"
+                    | "ruinsnightmare"
+                    | "crawlingnightmare"
+                    | "nightmarebeak"
+            ) {
+                sh_recs.push((s, d));
+            }
+        }
+        for m in self
+            .mobs
+            .iter()
+            .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper")
+        {
+            if !spdr_recs.iter().any(|(s, _)| s.guid == m.guid) {
+                let d = dist_xz_f64(m.x, m.z, p.x, p.z);
+                if d <= 30.0_f64 {
+                    spdr_recs.push((m, d));
+                }
+            }
+        }
+        sh_recs.sort_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)));
+        spdr_recs.sort_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)));
+        (sh_recs, spdr_recs)
+    }
+
+    /// Resolves the canonical AG attack target for verbs `1` (`ATTACK_AG`), `2` (`ATTACK_BEAK`),
+    /// `3` (`ATTACK_CRAWLER`), and `16` (`ATTACK_SPIDER`) using the exact same `f64` range cutoffs
+    /// (`48.0u` Guardian, `30.0u` shadows/spiders) and ordering as [`AgV2ObsTracker`] (`F-098`).
+    pub fn resolve_ag_attack_target(&self, verb: u8) -> Option<&ClientEntitySnap> {
+        let p = &self.player;
+        match verb {
+            1 => self.mobs.iter().find(|m| {
+                m.prefab == "minotaur"
+                    && entity_can_attack_canonical(m)
+                    && dist_xz_f64(m.x, m.z, p.x, p.z) <= 48.0_f64
+            }),
+            2 => {
+                let (sh_recs, _) = self.ag_visible_shadows_and_spiders();
+                sh_recs.into_iter().find_map(|(s, _)| {
+                    (entity_can_attack_canonical(s)
+                        && matches!(
+                            s.prefab.as_str(),
+                            "terrorbeak" | "ruinsnightmare" | "nightmarebeak"
+                        ))
+                    .then_some(s)
+                })
+            }
+            3 => {
+                let (sh_recs, _) = self.ag_visible_shadows_and_spiders();
+                sh_recs.into_iter().find_map(|(s, _)| {
+                    (entity_can_attack_canonical(s)
+                        && matches!(s.prefab.as_str(), "crawlinghorror" | "crawlingnightmare"))
+                    .then_some(s)
+                })
+            }
+            16 => {
+                let (_, spdr_recs) = self.ag_visible_shadows_and_spiders();
+                spdr_recs
+                    .into_iter()
+                    .find_map(|(s, _)| entity_can_attack_canonical(s).then_some(s))
+            }
+            _ => None,
+        }
+    }
+
+    /// Resolves the nearest visible pickupable ground hazard (`lantern` or `torch`) within
+    /// `max_dist` (in exact `f64`, tie-broken by GUID) matching observation masks (`F-098`).
+    pub fn resolve_pickup_hazard(
+        &self,
+        prefab: &str,
+        max_dist: f64,
+        require_landed: bool,
+    ) -> Option<&ClientHazardSnap> {
+        let p = &self.player;
+        self.hazards
+            .iter()
+            .filter(|h| {
+                h.can_see
+                    && h.prefab == prefab
+                    && (!require_landed || h.is_active_or_landed)
+            })
+            .filter_map(|h| {
+                let d = dist_xz_f64(h.x, h.z, p.x, p.z);
+                (d <= max_dist).then_some((h, d))
+            })
+            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)))
+            .map(|(h, _)| h)
+    }
+
+    /// Resolves a visible `minotaurchest` within `<= 2.8u` (`f64`) matching AG verb 17 (`F-098`).
+    pub fn resolve_ag_chest(&self) -> Option<&ClientLootSnap> {
+        let p = &self.player;
+        self.loot.iter().find(|l| {
+            l.can_see
+                && l.prefab == "minotaurchest"
+                && dist_xz_f64(l.x, l.z, p.x, p.z) <= 2.8_f64
+        })
     }
 
     /// Canonical `ag_v2` melee weapon resolution matching `ag_lua_runtime.lua::H.resolve_melee`
@@ -2402,44 +2526,17 @@ impl AgV2ObsTracker {
         }
 
         // 4. Shadows K=4 × 9 (`95..131`) & 8. Spiders K=3 × 6 (`172..190`) — visible within 30u
-        let mut sh_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
-        let mut spdr_recs: Vec<(&ClientEntitySnap, f64)> = Vec::new();
+        // F-098: Reuse `ag_visible_shadows_and_spiders()` shared with `resolve_ag_attack_target`.
+        let (sh_recs, spdr_recs) = view.ag_visible_shadows_and_spiders();
         let mut active_shadow_atks: HashSet<Guid> = HashSet::new();
-        for s in view.shadows.iter().filter(|s| s.can_see && !s.is_dead) {
-            let d = dist_xz_f64(s.x, s.z, p.x, p.z);
-            if d > 30.0_f64 {
-                continue;
-            }
-            if s.prefab == "spider_dropper" {
-                spdr_recs.push((s, d));
-            } else if matches!(
-                s.prefab.as_str(),
-                "crawlinghorror" | "terrorbeak" | "ruinsnightmare" | "crawlingnightmare" | "nightmarebeak"
-            ) {
-                if s.is_attacking {
-                    active_shadow_atks.insert(s.guid);
-                    self.shadow_atk_start.entry(s.guid).or_insert(t);
-                }
-                sh_recs.push((s, d));
+        for &(s, _) in &sh_recs {
+            if s.is_attacking {
+                active_shadow_atks.insert(s.guid);
+                self.shadow_atk_start.entry(s.guid).or_insert(t);
             }
         }
         self.shadow_atk_start
             .retain(|g, _| active_shadow_atks.contains(g));
-
-        for m in view
-            .mobs
-            .iter()
-            .filter(|m| m.can_see && !m.is_dead && m.prefab == "spider_dropper")
-        {
-            if !spdr_recs.iter().any(|(s, _)| s.guid == m.guid) {
-                let d = dist_xz_f64(m.x, m.z, p.x, p.z);
-                if d <= 30.0_f64 {
-                    spdr_recs.push((m, d));
-                }
-            }
-        }
-        sh_recs.sort_by(|(_, da), (_, db)| da.total_cmp(db));
-        spdr_recs.sort_by(|(_, da), (_, db)| da.total_cmp(db));
 
         let mut has_vis_beak = false;
         let mut has_vis_crawler = false;

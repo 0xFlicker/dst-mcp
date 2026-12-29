@@ -1,5 +1,6 @@
 //! Automated first-divergence comparator (`diff_replays`) for live-vs-sim and regression verification.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use dst_core::{anglediff_f32, Guid};
@@ -35,6 +36,15 @@ fn truncate_preview(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+fn format_str_preview(s: &str) -> Cow<'_, str> {
+    let p = truncate_preview(s, MAX_PREFAB_PREVIEW_BYTES);
+    if p.len() < s.len() {
+        Cow::Owned(format!("{p}..."))
+    } else {
+        Cow::Borrowed(p)
+    }
 }
 
 fn format_entity_preview(prefab: &str, guid: u32) -> String {
@@ -289,6 +299,7 @@ pub(crate) fn compare_frames_with_budget(
     budget: &mut DiffReportBudget,
 ) -> TickDivergence {
     let mut reasons: Vec<String> = Vec::new();
+    let mut diverged = false;
     let mut player_pos_err = 0.0f32;
     let mut player_rot_err = 0.0f32;
     let mut player_hp_err = 0.0f32;
@@ -302,53 +313,85 @@ pub(crate) fn compare_frames_with_budget(
         (Some(rp), Some(cp)) => {
             player_pos_err = rp.pos.dist_xz(cp.pos);
             if !player_pos_err.is_finite() {
-                reasons.push(format!("player pos non-finite ({player_pos_err})"));
+                diverged = true;
+                if budget.detail_remaining_bytes > 0 {
+                    reasons.push(format!("player pos non-finite ({player_pos_err})"));
+                }
             } else if player_pos_err > opts.pos_epsilon {
-                reasons.push(format!(
-                    "player pos Δ={player_pos_err:.3}u > {:.3}u",
-                    opts.pos_epsilon
-                ));
+                diverged = true;
+                if budget.detail_remaining_bytes > 0 {
+                    reasons.push(format!(
+                        "player pos Δ={player_pos_err:.3}u > {:.3}u",
+                        opts.pos_epsilon
+                    ));
+                }
             }
             player_rot_err = anglediff_f32(rp.rot_deg, cp.rot_deg).abs();
             if opts.check_rot && (!player_rot_err.is_finite() || player_rot_err > opts.rot_epsilon_deg)
             {
-                reasons.push(format!(
-                    "player rot Δ={player_rot_err:.1}° > {:.1}°",
-                    opts.rot_epsilon_deg
-                ));
+                diverged = true;
+                if budget.detail_remaining_bytes > 0 {
+                    reasons.push(format!(
+                        "player rot Δ={player_rot_err:.1}° > {:.1}°",
+                        opts.rot_epsilon_deg
+                    ));
+                }
             }
             player_hp_err = (rp.hp - cp.hp).abs();
             if !player_hp_err.is_finite() || player_hp_err > opts.hp_epsilon {
+                diverged = true;
                 hp_match = false;
-                reasons.push(format!(
-                    "player HP {:.1} vs {:.1} (Δ={player_hp_err:.2})",
-                    rp.hp, cp.hp
-                ));
+                if budget.detail_remaining_bytes > 0 {
+                    reasons.push(format!(
+                        "player HP {:.1} vs {:.1} (Δ={player_hp_err:.2})",
+                        rp.hp, cp.hp
+                    ));
+                }
             }
             if opts.check_anim && !rp.anim.is_empty() && !cp.anim.is_empty() && rp.anim != cp.anim {
+                diverged = true;
                 anim_match = false;
-                reasons.push(format!("player anim '{}' vs '{}'", rp.anim, cp.anim));
+                if budget.detail_remaining_bytes > 0 {
+                    reasons.push(format!(
+                        "player anim '{}' vs '{}'",
+                        format_str_preview(&rp.anim),
+                        format_str_preview(&cp.anim)
+                    ));
+                }
             }
             if opts.check_sg
                 && !rp.sg_state.is_empty()
                 && !cp.sg_state.is_empty()
                 && rp.sg_state != cp.sg_state
             {
+                diverged = true;
                 sg_match = false;
-                reasons.push(format!("player SG '{}' vs '{}'", rp.sg_state, cp.sg_state));
+                if budget.detail_remaining_bytes > 0 {
+                    reasons.push(format!(
+                        "player SG '{}' vs '{}'",
+                        format_str_preview(&rp.sg_state),
+                        format_str_preview(&cp.sg_state)
+                    ));
+                }
             }
         }
         (Some(rp), None) => {
+            diverged = true;
             player_presence_mismatch = true;
             player_hp_err = rp.hp.abs();
             hp_match = false;
-            reasons.push("candidate missing player".to_string());
+            if budget.detail_remaining_bytes > 0 {
+                reasons.push("candidate missing player".to_string());
+            }
         }
         (None, Some(cp)) => {
+            diverged = true;
             player_presence_mismatch = true;
             player_hp_err = cp.hp.abs();
             hp_match = false;
-            reasons.push("reference missing player".to_string());
+            if budget.detail_remaining_bytes > 0 {
+                reasons.push("reference missing player".to_string());
+            }
         }
         (None, None) => {}
     }
@@ -362,8 +405,7 @@ pub(crate) fn compare_frames_with_budget(
         .collect();
     let mut used_cand: HashSet<usize> = HashSet::new();
     let mut max_mob_pos_err = 0.0f32;
-    let mut worst_mob_desc = String::new();
-    let mut mob_hp_mismatch = false;
+    let mut worst_mob: Option<(&str, u32)> = None;
 
     let mut pairs: Vec<(&EntitySnap, &EntitySnap)> = Vec::new();
     let mut unmatched_refs: Vec<&EntitySnap> = Vec::new();
@@ -442,39 +484,45 @@ pub(crate) fn compare_frames_with_budget(
 
     if opts.check_entity_presence {
         if missing_total > 0 {
-            let shown: Vec<&str> = missing_entities
-                .iter()
-                .take(MAX_DETAIL_EXAMPLES_PER_TICK)
-                .map(String::as_str)
-                .collect();
-            let extra_more = (missing_total as usize).saturating_sub(shown.len());
-            if shown.is_empty() {
-                reasons.push(format!("missing entities in candidate ({missing_total})"));
-            } else if extra_more > 0 {
-                reasons.push(format!(
-                    "missing entities in candidate ({missing_total}): [{}, ... (+{extra_more} more)]",
-                    shown.join(", ")
-                ));
-            } else {
-                reasons.push(format!("missing entities in candidate: [{}]", shown.join(", ")));
+            diverged = true;
+            if budget.detail_remaining_bytes > 0 {
+                let shown: Vec<&str> = missing_entities
+                    .iter()
+                    .take(MAX_DETAIL_EXAMPLES_PER_TICK)
+                    .map(String::as_str)
+                    .collect();
+                let extra_more = (missing_total as usize).saturating_sub(shown.len());
+                if shown.is_empty() {
+                    reasons.push(format!("missing entities in candidate ({missing_total})"));
+                } else if extra_more > 0 {
+                    reasons.push(format!(
+                        "missing entities in candidate ({missing_total}): [{}, ... (+{extra_more} more)]",
+                        shown.join(", ")
+                    ));
+                } else {
+                    reasons.push(format!("missing entities in candidate: [{}]", shown.join(", ")));
+                }
             }
         }
         if extra_total > 0 {
-            let shown: Vec<&str> = extra_entities
-                .iter()
-                .take(MAX_DETAIL_EXAMPLES_PER_TICK)
-                .map(String::as_str)
-                .collect();
-            let extra_more = (extra_total as usize).saturating_sub(shown.len());
-            if shown.is_empty() {
-                reasons.push(format!("extra entities in candidate ({extra_total})"));
-            } else if extra_more > 0 {
-                reasons.push(format!(
-                    "extra entities in candidate ({extra_total}): [{}, ... (+{extra_more} more)]",
-                    shown.join(", ")
-                ));
-            } else {
-                reasons.push(format!("extra entities in candidate: [{}]", shown.join(", ")));
+            diverged = true;
+            if budget.detail_remaining_bytes > 0 {
+                let shown: Vec<&str> = extra_entities
+                    .iter()
+                    .take(MAX_DETAIL_EXAMPLES_PER_TICK)
+                    .map(String::as_str)
+                    .collect();
+                let extra_more = (extra_total as usize).saturating_sub(shown.len());
+                if shown.is_empty() {
+                    reasons.push(format!("extra entities in candidate ({extra_total})"));
+                } else if extra_more > 0 {
+                    reasons.push(format!(
+                        "extra entities in candidate ({extra_total}): [{}, ... (+{extra_more} more)]",
+                        shown.join(", ")
+                    ));
+                } else {
+                    reasons.push(format!("extra entities in candidate: [{}]", shown.join(", ")));
+                }
             }
         }
     }
@@ -506,26 +554,31 @@ pub(crate) fn compare_frames_with_budget(
             }
         }
         if non_finite {
+            diverged = true;
             max_mob_pos_err = f32::NAN;
             invalid_entity_count = invalid_entity_count.saturating_add(1);
-            if invalid_examples.len() < MAX_DETAIL_EXAMPLES_PER_TICK {
+            if budget.detail_remaining_bytes > 0
+                && invalid_examples.len() < MAX_DETAIL_EXAMPLES_PER_TICK
+            {
                 invalid_examples.push(format_entity_preview(&re.prefab, re.guid.0));
             }
         } else if !max_mob_pos_err.is_nan() && d > max_mob_pos_err {
             max_mob_pos_err = d;
-            worst_mob_desc = format_entity_preview(&re.prefab, re.guid.0);
+            worst_mob = Some((&re.prefab, re.guid.0));
         }
         if opts.check_mob_hp {
             if let (Some(rhp), Some(chp)) = (re.hp, ce.hp) {
                 let hp_diff = (rhp - chp).abs();
                 if !hp_diff.is_finite() || hp_diff > opts.hp_epsilon {
-                    mob_hp_mismatch = true;
+                    diverged = true;
                     hp_match = false;
                     mob_hp_mismatch_count = mob_hp_mismatch_count.saturating_add(1);
-                    if mob_hp_examples.len() < MAX_DETAIL_EXAMPLES_PER_TICK {
+                    if budget.detail_remaining_bytes > 0
+                        && mob_hp_examples.len() < MAX_DETAIL_EXAMPLES_PER_TICK
+                    {
                         mob_hp_examples.push(format!(
                             "{} HP {:.1} vs {:.1}",
-                            truncate_preview(&re.prefab, MAX_PREFAB_PREVIEW_BYTES),
+                            format_str_preview(&re.prefab),
                             rhp,
                             chp
                         ));
@@ -535,7 +588,7 @@ pub(crate) fn compare_frames_with_budget(
         }
     }
 
-    if invalid_entity_count > 0 {
+    if invalid_entity_count > 0 && budget.detail_remaining_bytes > 0 {
         let more = (invalid_entity_count as usize).saturating_sub(invalid_examples.len());
         if more > 0 {
             reasons.push(format!(
@@ -549,7 +602,7 @@ pub(crate) fn compare_frames_with_budget(
             ));
         }
     }
-    if mob_hp_mismatch_count > 0 {
+    if mob_hp_mismatch_count > 0 && budget.detail_remaining_bytes > 0 {
         let more = (mob_hp_mismatch_count as usize).saturating_sub(mob_hp_examples.len());
         if more > 0 {
             reasons.push(format!(
@@ -562,26 +615,38 @@ pub(crate) fn compare_frames_with_budget(
     }
 
     if max_mob_pos_err.is_finite() && max_mob_pos_err > opts.mob_pos_epsilon {
-        reasons.push(format!(
-            "mob {worst_mob_desc} pos Δ={max_mob_pos_err:.3}u > {:.3}u",
-            opts.mob_pos_epsilon
-        ));
+        diverged = true;
+        if budget.detail_remaining_bytes > 0 {
+            let worst_mob_desc = worst_mob
+                .map(|(prefab, guid)| format_entity_preview(prefab, guid))
+                .unwrap_or_default();
+            reasons.push(format!(
+                "mob {worst_mob_desc} pos Δ={max_mob_pos_err:.3}u > {:.3}u",
+                opts.mob_pos_epsilon
+            ));
+        }
     }
 
     if opts.align_by_sim_t
         && opts.require_full_coverage
         && (!time_gap_secs.is_finite() || time_gap_secs > opts.max_sim_t_gap_secs)
     {
-        reasons.push(format!(
-            "sim_t coverage gap Δt={time_gap_secs:.3}s > {:.3}s (cand_t={:.3}s vs target={:.3}s)",
-            opts.max_sim_t_gap_secs,
-            c.sim_t,
-            r.sim_t + opts.time_offset_secs
-        ));
+        diverged = true;
+        if budget.detail_remaining_bytes > 0 {
+            reasons.push(format!(
+                "sim_t coverage gap Δt={time_gap_secs:.3}s > {:.3}s (cand_t={:.3}s vs target={:.3}s)",
+                opts.max_sim_t_gap_secs,
+                c.sim_t,
+                r.sim_t + opts.time_offset_secs
+            ));
+        }
     }
 
-    let diverged = !reasons.is_empty() || mob_hp_mismatch || invalid_entity_count > 0;
     let detail = if !diverged {
+        String::new()
+    } else if budget.detail_remaining_bytes == 0 {
+        diagnostics_truncated = true;
+        budget.diagnostics_truncated = true;
         String::new()
     } else {
         let full = format!("tick {} ({:.2}s): {}", r.tick, r.sim_t, reasons.join("; "));

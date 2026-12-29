@@ -2787,4 +2787,93 @@ mod tests {
         assert_eq!(big_report.unmatched_entity_count, 4_294_967_296u64);
         assert_eq!(big_report.ticks_compared, 65_536);
     }
+
+    #[test]
+    fn f099_r9_anim_sg_previews_bounded_and_exhausted_budget_short_circuits() {
+        // 64 KiB anim & stategraph mismatch strings across 20 ticks:
+        // 1) First tick's detail MUST preview-truncate both anim and sg to <= 64 bytes + "..."
+        //    so even the first diverging tick stays compact (< 400 bytes, not 256 KiB!).
+        // 2) Once `detail_remaining_bytes == 0`, subsequent ticks short-circuit all reason
+        //    formatting, return `detail.capacity() == 0`, and set both `td.diagnostics_truncated`
+        //    and `report.diagnostics_truncated`, while keeping exact `anim_mismatch_count`.
+        let huge_anim_a = "A".repeat(64 * 1024);
+        let huge_anim_b = "B".repeat(64 * 1024);
+        let huge_sg_a = "S".repeat(64 * 1024);
+        let huge_sg_b = "T".repeat(64 * 1024);
+
+        let mut ref_frames = Vec::with_capacity(20);
+        let mut cand_frames = Vec::with_capacity(20);
+        for t in 0..20u32 {
+            let mut rf = make_frame(t, 0.0);
+            rf.player.as_mut().unwrap().anim = huge_anim_a.clone();
+            rf.player.as_mut().unwrap().sg_state = huge_sg_a.clone();
+            let mut cf = rf.clone();
+            cf.player.as_mut().unwrap().anim = huge_anim_b.clone();
+            cf.player.as_mut().unwrap().sg_state = huge_sg_b.clone();
+            ref_frames.push(rf);
+            cand_frames.push(cf);
+        }
+
+        // Single-tick check via public `compare_frames`: compact preview, NOT truncated to 2048!
+        let opts = DiffOpts {
+            check_anim: true,
+            check_sg: true,
+            ..DiffOpts::default()
+        };
+        let td0 = compare_frames(&ref_frames[0], &cand_frames[0], &opts);
+        assert!(td0.diverged);
+        assert!(!td0.anim_match);
+        assert!(!td0.sg_match);
+        assert!(!td0.diagnostics_truncated);
+        assert!(
+            td0.detail.len() < 400,
+            "expected bounded <=64B previews for 64 KiB anim/sg, got {} bytes: {}",
+            td0.detail.len(),
+            td0.detail
+        );
+        assert!(td0.detail.contains(&format!("'{}...'", "A".repeat(64))));
+        assert!(td0.detail.contains(&format!("'{}...'", "B".repeat(64))));
+        assert!(td0.detail.contains(&format!("'{}...'", "S".repeat(64))));
+        assert!(td0.detail.contains(&format!("'{}...'", "T".repeat(64))));
+
+        // Multi-tick check with tight budget (fits only tick 0 cleanly, exhausts on ticks 1..20):
+        let tight_cap = td0.detail.len();
+        let mut r_ref = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            ref_frames,
+        )
+        .unwrap();
+        let mut r_cand = ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            cand_frames,
+        )
+        .unwrap();
+        let rep = crate::diff::diff_replays_with_budget(
+            &mut r_ref,
+            &mut r_cand,
+            opts,
+            crate::diff::DiffReportBudget {
+                detail_remaining_bytes: tight_cap,
+                ..crate::diff::DiffReportBudget::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep.first_divergence_tick, Some(0));
+        assert_eq!(rep.anim_mismatch_count, 20);
+        assert!(rep.diagnostics_truncated);
+        assert_eq!(rep.per_tick[0].detail.len(), tight_cap);
+        assert!(!rep.per_tick[0].diagnostics_truncated);
+        for td in &rep.per_tick[1..] {
+            assert!(td.diverged);
+            assert!(!td.anim_match);
+            assert!(!td.sg_match);
+            assert!(td.diagnostics_truncated);
+            assert!(td.detail.is_empty());
+            assert_eq!(td.detail.capacity(), 0);
+        }
+        let total_diag_bytes: usize = rep.per_tick.iter().map(|td| td.detail.len()).sum();
+        assert_eq!(total_diag_bytes, tight_cap);
+    }
 }

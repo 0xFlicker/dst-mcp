@@ -4559,3 +4559,147 @@ fn test_f092_r8_source_mob_f64_cutoff_excludes_rook_and_derived_lane_vs_combat_l
         skip_or_fail_live("F-092 R8 source-mob cutoff check: sibling combat_lua_runtime.lua absent");
     }
 }
+
+#[test]
+fn test_f098_r9_ag_attack_selectors_share_f64_30u_cutoff_with_obs_masks_and_lua() {
+    // F-098: Player at `x = -2^-21` (`-0.000000476837158203125`), GUID 1 at `x = 30.0` (f64 dist
+    // `30.00000047683716 > 30.0` -> excluded!), GUID 2 at `x = -30.0` (f64 dist
+    // `29.99999952316284 <= 30.0` -> included!). In `f32`, BOTH distances round to `30.0f32`!
+    // Verify across ALL three 30u AG attack verbs (`16` spider_dropper, `2` terrorbeak, `3`
+    // crawlinghorror) that native AG obs/mask, unmodified sibling `ag_lua_runtime.lua`, AND
+    // `try_translate_ag_action` all exclude GUID 1 and target GUID 2!
+    let player_x: f32 = -2.0_f32.powi(-21);
+    assert_eq!(30.0_f32 - player_x, 30.0_f32);
+    assert_eq!((-30.0_f32 - player_x).abs(), 30.0_f32);
+    assert!(f64::from(30.0_f32) - f64::from(player_x) > 30.0_f64);
+    assert!((f64::from(-30.0_f32) - f64::from(player_x)).abs() <= 30.0_f64);
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+
+    let cases: [(&str, u8, usize, bool); 3] = [
+        ("spider_dropper", 16, 172, true), // placed in `view.mobs` matching `sim_bridge.rs`
+        ("terrorbeak", 2, 95, false),
+        ("crawlinghorror", 3, 95, false),
+    ];
+
+    for (prefab, verb, slot0_obs_idx, in_mobs) in cases {
+        let make_ent = |guid: u32, x: f32| ClientEntitySnap {
+            guid: Guid(guid),
+            prefab: prefab.to_owned(),
+            x,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        };
+
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.x = player_x;
+        view.player.z = 0.0;
+        view.player.hands = Some("hambat".to_owned());
+        view.player.hands_pct = 1.0;
+        view.player.inv.hambat_cnt = 1;
+        view.player.inv.hambat_pct = 1.0;
+        if in_mobs {
+            view.mobs = vec![make_ent(1, 30.0), make_ent(2, -30.0)];
+        } else {
+            view.shadows = vec![make_ent(1, 30.0), make_ent(2, -30.0)];
+        }
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        // Only GUID 2 (`x = -30.0`, dx < 0) may populate slot 0, and verb mask MUST be 1.
+        assert_eq!(obs_r[slot0_obs_idx], 1.0, "F-098 ({prefab}): slot 0 must be occupied");
+        assert!(
+            obs_r[slot0_obs_idx + 1] < 0.0,
+            "F-098 ({prefab}): slot 0 must be GUID 2 at x=-30, got dx_norm={}",
+            obs_r[slot0_obs_idx + 1]
+        );
+        let slot1_stride = if verb == 16 { 6 } else { 9 };
+        assert_eq!(
+            obs_r[slot0_obs_idx + slot1_stride],
+            0.0,
+            "F-098 ({prefab}): excluded GUID 1 at x=+30 must NOT populate slot 1"
+        );
+        assert_eq!(vm_r[verb as usize], 1);
+
+        // Translator MUST attack GUID 2 (NEVER excluded GUID 1)!
+        let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+        assert_eq!(rpcs.len(), 1);
+        assert!(
+            matches!(
+                &rpcs[0],
+                ClientRpc::LeftClick { action, target: Some(Guid(2)), .. } if action == "ATTACK"
+            ),
+            "F-098 ({prefab}): expected ATTACK targeting Guid(2), got {rpcs:?}"
+        );
+
+        // Unmodified sibling `ag_lua_runtime.lua` must match 196D obs & 18v mask identically.
+        if rt_path.is_file() {
+            let lua = create_isolated_client_lua().unwrap();
+            let src = std::fs::read_to_string(&rt_path).unwrap();
+            let rt: mlua::Table = lua
+                .load(&src)
+                .set_name("ag_lua_runtime.lua")
+                .eval()
+                .unwrap();
+            let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+            let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let fj = view.to_ag_frame_json("f098_r9", &[]);
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let obs_l: mlua::Table = res.get("obs").unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+            for (i, &rv) in obs_r.iter().enumerate() {
+                let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+                assert!(
+                    (lv - f64::from(rv)).abs() < 1e-4,
+                    "F-098 ({prefab}) obs[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+            for (i, &rv) in vm_r.iter().enumerate() {
+                let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+                assert_eq!(lv, rv, "F-098 ({prefab}) vm[{i}] mismatch: rust={rv} lua={lv}");
+            }
+        } else {
+            skip_or_fail_live("F-098 R9 AG selector check: sibling ag_lua_runtime.lua absent");
+        }
+
+        // Remove GUID 2 leaving ONLY out-of-range GUID 1 (`x = 30.0`): mask == 0 and NO ATTACK RPC!
+        if in_mobs {
+            view.mobs.retain(|e| e.guid == Guid(1));
+        } else {
+            view.shadows.retain(|e| e.guid == Guid(1));
+        }
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+        assert_eq!(obs_r[slot0_obs_idx], 0.0);
+        assert_eq!(vm_r[verb as usize], 0);
+        let rpcs_oob = try_translate_ag_action(0, verb, &view).unwrap();
+        assert!(
+            !rpcs_oob
+                .iter()
+                .any(|r| matches!(r, ClientRpc::LeftClick { action, .. } if action == "ATTACK")),
+            "F-098 ({prefab}): out-of-range Guid(1) must NOT produce ATTACK RPC: {rpcs_oob:?}"
+        );
+    }
+}

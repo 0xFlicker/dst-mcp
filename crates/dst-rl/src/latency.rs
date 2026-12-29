@@ -541,16 +541,7 @@ pub fn try_translate_combat_action(
             single: false,
         }),
         combat_verb::PICKUP_LANTERN => {
-            if let Some(l) = view
-                .hazards
-                .iter()
-                .filter(|h| h.can_see && h.prefab == "lantern")
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                })
-            {
+            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.5_f64, false) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -573,16 +564,7 @@ pub fn try_translate_combat_action(
             });
         }
         combat_verb::PICKUP_TORCH => {
-            if let Some(l) = view
-                .hazards
-                .iter()
-                .filter(|h| h.can_see && h.prefab == "torch" && h.is_active_or_landed)
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                })
-            {
+            if let Some(l) = view.resolve_pickup_hazard("torch", 3.5_f64, true) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -809,51 +791,11 @@ fn translate_ag_action_inner(
         }
     };
 
-    // #79: Match `ag_host.lua:1100-1114` — when an AG attack verb (1, 2, 3, 16) resolves a live
-    // visible target, emit ONLY `LeftClick(ATTACK)` so a paired `DirectWalking` cannot cancel
-    // Wilson's attack approach or swing. Fall back to movement only if no target is found.
+    // #79 & F-098: Match `ag_host.lua:1100-1114` — resolve AG attack verbs (1, 2, 3, 16) via the
+    // canonical `f64` range-gated selector shared with `AgV2ObsTracker` (`48u` Guardian, `30u`
+    // shadows/spiders), emitting ONLY `LeftClick(ATTACK)` so `DirectWalking` cannot cancel swings.
     if matches!(verb, 1 | 2 | 3 | 16) {
-        let target_ent = match verb {
-            1 => view
-                .mobs
-                .iter()
-                .find(|m| m.prefab == "minotaur" && ZeroCheatView::is_entity_attackable(m)),
-            2 => view
-                .shadows
-                .iter()
-                .filter(|s| {
-                    ZeroCheatView::is_entity_attackable(s)
-                        && (s.prefab == "terrorbeak"
-                            || s.prefab == "ruinsnightmare"
-                            || s.prefab == "nightmarebeak")
-                })
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                }),
-            3 => view
-                .shadows
-                .iter()
-                .filter(|s| ZeroCheatView::is_entity_attackable(s) && s.prefab.contains("crawling"))
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                }),
-            16 => view
-                .shadows
-                .iter()
-                .chain(view.mobs.iter())
-                .filter(|s| ZeroCheatView::is_entity_attackable(s) && s.prefab == "spider_dropper")
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                }),
-            _ => None,
-        };
-        if let Some(tgt) = target_ent {
+        if let Some(tgt) = view.resolve_ag_attack_target(verb) {
             let (cx, cz) = clamp_click_to_range(p.x, p.z, tgt.x, tgt.z);
             rpcs.push(ClientRpc::LeftClick {
                 action: "ATTACK".to_string(),
@@ -893,16 +835,7 @@ fn translate_ag_action_inner(
             single: false,
         }),
         8 => {
-            if let Some(l) = view
-                .hazards
-                .iter()
-                .filter(|h| h.can_see && h.prefab == "lantern")
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                })
-            {
+            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.2_f64, true) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -944,16 +877,7 @@ fn translate_ag_action_inner(
             });
         }
         15 => {
-            if let Some(l) = view
-                .hazards
-                .iter()
-                .filter(|h| h.can_see && h.prefab == "torch" && h.is_active_or_landed)
-                .min_by(|a, b| {
-                    let da = (a.x - p.x).hypot(a.z - p.z);
-                    let db = (b.x - p.x).hypot(b.z - p.z);
-                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
-                })
-            {
+            if let Some(l) = view.resolve_pickup_hazard("torch", 3.2_f64, true) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -965,11 +889,7 @@ fn translate_ag_action_inner(
             }
         }
         17 => {
-            if let Some(c) = view
-                .loot
-                .iter()
-                .find(|l| l.can_see && l.prefab == "minotaurchest")
-            {
+            if let Some(c) = view.resolve_ag_chest() {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, c.x, c.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "RUMMAGE".to_string(),
