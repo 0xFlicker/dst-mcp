@@ -1,22 +1,29 @@
-//! `dst-sim-cli`: CLI runner for Combat RL trials, Ancient Guardian trials, MapUNet frontier
-//! exploration trials, vectorized pool benchmarks, and truth-gate checks.
+//! `dst-sim-cli`: CLI runner for **DST Native RL v1** (`dst_native_v1` v1.0 Final) trials,
+//! MapUNet frontier exploration trials, real DST save loading (`load-save`), vectorized `SimPool`
+//! benchmarks, and offline truth-gate self-checks.
 
+use std::mem::MaybeUninit;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use dst_core::{Guid, Vec3, PLAYER_REVEAL_RADIUS};
+use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_rl::{
-    combat_verb, create_isolated_client_lua, is_loopback_http_url, parse_map_predict_response,
-    run_ag_sim_trial, run_combat_sim_trial, run_dst_save_session, run_mapunet_sim_trial,
-    spawn_ag_sim_world_with_options, spawn_combat_sim_world_with_options,
-    spawn_mapunet_sim_world_with_options, try_translate_ag_action, try_translate_combat_action,
-    AgLuaPolicy, AgV2ObsTracker, ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientRpc,
-    CombatLuaPolicy, CombatV2ObsTracker, DstSaveRunConfig, HeuristicFrontierOracle,
-    HttpMapUNetOracle, LatencyConfig, LocalObstacle, LuaMobileUNetOracle, MapOracle,
-    MapPredictRequest, ObsDelayRing, PoolMode, RpcDelayQueue, SavePopulationMode, SimPool,
-    SimPoolConfig, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS,
-    COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
+    create_isolated_client_lua, dst_pool_create, dst_pool_destroy, dst_pool_id_ptr,
+    dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_step, encode_native_v1,
+    is_loopback_http_url, parse_map_predict_response, run_dst_save_session, run_mapunet_sim_trial,
+    run_native_sim_trial, spawn_mapunet_sim_world_with_options, spawn_native_sim_world,
+    translate_native_action, ClientEntitySnap, ClientInvSlot, ClientRecipeSnap, ClientRpc,
+    DstPoolObsSpec, DstSaveRunConfig, EquipSlotKind, FoodTypeKind, FuelTypeKind,
+    HeuristicFrontierOracle, HttpMapUNetOracle, InvSlotKind, LatencyConfig, LocalObstacle,
+    LuaMobileUNetOracle, MapOracle, MapPredictRequest, NativeAction, NativeScenario, NativeVerb,
+    ObsDelayRing, PoolScenario, PrimaryActionKind, RpcDelayQueue, SavePopulationMode, SimPool,
+    SimPoolConfig, TaskConditioning, TaskMode, ZeroCheatView, NATIVE_V1_ENT_FEAT_DIM,
+    NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM, NATIVE_V1_FLAT_OBS_DIM,
+    NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
+    NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET, NATIVE_V1_MASK_MOVE_OFFSET, NATIVE_V1_MASK_VERB_OFFSET,
+    NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_OBS_ENT_OFFSET,
+    NATIVE_V1_OBS_INV_OFFSET, NATIVE_V1_RAY_RANGE, NATIVE_V1_SCHEMA_VERSION,
 };
 use dst_world::{
     world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, NpzMapData, RoadManager,
@@ -53,6 +60,36 @@ impl From<CliPopulation> for SavePopulationMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliScenario {
+    OverworldSurvival,
+    SpiderCombat,
+    CavesSurvival,
+    AncientGuardian,
+}
+
+impl From<CliScenario> for NativeScenario {
+    fn from(value: CliScenario) -> Self {
+        match value {
+            CliScenario::OverworldSurvival => NativeScenario::OverworldSurvival,
+            CliScenario::SpiderCombat => NativeScenario::SpiderCombat,
+            CliScenario::CavesSurvival => NativeScenario::CavesSurvival,
+            CliScenario::AncientGuardian => NativeScenario::AncientGuardian,
+        }
+    }
+}
+
+impl From<CliScenario> for PoolScenario {
+    fn from(value: CliScenario) -> Self {
+        match value {
+            CliScenario::OverworldSurvival => PoolScenario::OverworldSurvival,
+            CliScenario::SpiderCombat => PoolScenario::SpiderCombat,
+            CliScenario::CavesSurvival => PoolScenario::CavesSurvival,
+            CliScenario::AncientGuardian => PoolScenario::AncientGuardian,
+        }
+    }
+}
+
 fn parse_positive_finite_f32(raw: &str) -> Result<f32, String> {
     let val: f32 = raw
         .parse()
@@ -64,7 +101,10 @@ fn parse_positive_finite_f32(raw: &str) -> Result<f32, String> {
 }
 
 #[derive(Parser)]
-#[command(name = "dst-sim-cli", about = "DST Rust Sim RL & MapUNet Trial Runner")]
+#[command(
+    name = "dst-sim-cli",
+    about = "DST Rust Sim Native RL v1, MapUNet & Save Runner"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -72,12 +112,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run a zero-cheat `combat_v2` trial using unmodified `combat_lua_runtime.lua`.
-    CombatTrial {
-        #[arg(long)]
-        runtime: PathBuf,
-        #[arg(long)]
-        weights: PathBuf,
+    /// Run a zero-cheat `dst_native_v1` trial using strictly `NativeAction` & legal `ZeroCheatView` masks.
+    NativeTrial {
+        /// Built-in training/evaluation scenario.
+        #[arg(long, value_enum, default_value_t = CliScenario::OverworldSurvival)]
+        scenario: CliScenario,
         /// Optional DST `scripts.zip` to run against full authoritative `dst_sim::Simulation`.
         #[arg(long)]
         scripts_zip: Option<PathBuf>,
@@ -85,38 +124,18 @@ enum Commands {
         /// `DST_DATA_DIR` env var when `--scripts-zip` is provided without `--data-dir`).
         #[arg(long, requires = "scripts_zip")]
         data_dir: Option<PathBuf>,
+        /// Number of 15 Hz policy steps (`ticks_per_step = 2`).
+        #[arg(long, default_value_t = 60)]
+        steps: u32,
+        /// Deterministic seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        /// Mean Lag-Comp-OFF command RTT latency in milliseconds (`0.0` = zero-latency headless).
+        #[arg(long, default_value_t = 0.0)]
+        latency_ms: f32,
         /// Optional `.dstreplay` output path (used with `--scripts-zip`).
         #[arg(long)]
         replay: Option<PathBuf>,
-        #[arg(long, default_value_t = 30)]
-        steps: u32,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 0.0)]
-        rtt_ms: f32,
-    },
-    /// Run a zero-cheat `ag_v2` trial using unmodified `ag_lua_runtime.lua`.
-    AgTrial {
-        #[arg(long)]
-        runtime: PathBuf,
-        #[arg(long)]
-        weights: PathBuf,
-        /// Optional DST `scripts.zip` to run against full authoritative `dst_sim::Simulation`.
-        #[arg(long)]
-        scripts_zip: Option<PathBuf>,
-        /// Optional installed DST `data/` directory (requires `--scripts-zip`; falls back to
-        /// `DST_DATA_DIR` env var when `--scripts-zip` is provided without `--data-dir`).
-        #[arg(long, requires = "scripts_zip")]
-        data_dir: Option<PathBuf>,
-        /// Optional `.dstreplay` output path (used with `--scripts-zip`).
-        #[arg(long)]
-        replay: Option<PathBuf>,
-        #[arg(long, default_value_t = 30)]
-        steps: u32,
-        #[arg(long, default_value_t = 42)]
-        seed: u64,
-        #[arg(long, default_value_t = 0.0)]
-        rtt_ms: f32,
     },
     /// Run a fog-gated MapUNet frontier prediction trial on a `.npz` map.
     MapunetTrial {
@@ -184,17 +203,130 @@ enum Commands {
         #[arg(long)]
         replay: Option<PathBuf>,
     },
-    /// Benchmark multi-threaded `SimPool` throughput.
+    /// Benchmark multi-threaded `dst_native_v1` `SimPool` throughput.
     Bench {
         #[arg(long, default_value_t = 16)]
         envs: usize,
         #[arg(long, default_value_t = 500)]
         steps: u32,
-        #[arg(long, default_value = "combat")]
-        mode: String,
+        #[arg(long, value_enum, default_value_t = CliScenario::OverworldSurvival)]
+        scenario: CliScenario,
     },
-    /// Run offline truth-gate self-checks (zero-cheat projection, Lag-Comp-OFF FIFO, encoders).
+    /// Run offline `dst_native_v1` (v1.0 Final) truth-gate self-checks.
     TruthGate,
+}
+
+fn compass_dir_toward(dx: f32, dz: f32) -> u8 {
+    if dx.hypot(dz) < 1e-4 {
+        return 0;
+    }
+    let mut ang = dz.atan2(dx);
+    if ang < 0.0 {
+        ang += std::f32::consts::TAU;
+    }
+    let sector = ((ang / std::f32::consts::FRAC_PI_4).round() as usize) % 8;
+    (sector as u8) + 1
+}
+
+/// Simple baseline policy operating strictly on `ZeroCheatView` properties and `view.masks`.
+/// Zero hardcoded item/food/mob whitelists — selects legal `NativeAction`s solely from
+/// engine-derived component properties and masks.
+fn baseline_native_policy(view: &ZeroCheatView) -> NativeAction {
+    let m = &view.masks;
+    if !view.player.alive {
+        return NativeAction::move_only(0);
+    }
+
+    // 1. Refuel any low-condition carried fueled item if a legal fuel pair exists.
+    if m.verb_mask[NativeVerb::InvApplyInv as usize] != 0 {
+        for src in 0..NATIVE_V1_MAX_INV_SLOTS {
+            for dst in 0..NATIVE_V1_MAX_INV_SLOTS {
+                if m.inv_apply_inv_mask[src * NATIVE_V1_MAX_INV_SLOTS + dst] != 0 {
+                    let low_dst = view.inv[dst].as_ref().is_some_and(|d| d.pct < 0.55);
+                    if low_dst {
+                        return NativeAction {
+                            move_dir: 0,
+                            verb: NativeVerb::InvApplyInv as u8,
+                            arg1: src as u8,
+                            arg2: dst as u8,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Refuel any dim visible world light/fire (strictly via client-visible `light_radius`!).
+    if m.verb_mask[NativeVerb::InvApplyWorld as usize] != 0 {
+        for src in 0..NATIVE_V1_MAX_INV_SLOTS {
+            for (ent_idx, ent) in view.entities.iter().enumerate() {
+                if m.inv_apply_world_mask[src * NATIVE_V1_MAX_ENT_SLOTS + ent_idx] != 0
+                    && ent.light_radius < 2.0
+                {
+                    return NativeAction {
+                        move_dir: 0,
+                        verb: NativeVerb::InvApplyWorld as u8,
+                        arg1: src as u8,
+                        arg2: ent_idx as u8,
+                    };
+                }
+            }
+        }
+    }
+
+    // 3. Heal via positive-HP edible/healer slot when hurt.
+    if view.player.hp < view.player.hp_max * 0.7 && m.verb_mask[NativeVerb::InvUse as usize] != 0 {
+        if let Some((slot, _)) = view.inv.iter().enumerate().find(|(i, opt)| {
+            m.inv_use_mask[*i] != 0
+                && opt
+                    .as_ref()
+                    .is_some_and(|s| s.eat_hp > 0.0 || s.healer_hp > 0.0)
+        }) {
+            return NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvUse as u8,
+                arg1: slot as u8,
+                arg2: 0,
+            };
+        }
+    }
+
+    // 4. Interact with nearest priority visible entity that has a legal primary action (within 3.5u),
+    //    or walk toward it via compass locomotion.
+    if let Some((idx, ent)) = view
+        .entities
+        .iter()
+        .enumerate()
+        .find(|(i, _)| m.world_primary_mask[*i] != 0)
+    {
+        let dx = ent.x - view.player.x;
+        let dz = ent.z - view.player.z;
+        let dist = dx.hypot(dz);
+        if dist <= 3.5 && m.verb_mask[NativeVerb::WorldPrimary as usize] != 0 {
+            return NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldPrimary as u8,
+                arg1: idx as u8,
+                arg2: 0,
+            };
+        }
+        let dir = compass_dir_toward(dx, dz);
+        if m.move_mask[usize::from(dir)] != 0 {
+            return NativeAction::move_only(dir);
+        }
+    }
+
+    // 5. Fallback: walk along the clearest legal 8-way compass direction.
+    let mut best_dir = 0u8;
+    let mut best_clr = 0.0f32;
+    for (k, &clr) in view.env.clr8.iter().enumerate() {
+        let dir = (k as u8) + 1;
+        if m.move_mask[usize::from(dir)] != 0 && clr > best_clr {
+            best_clr = clr;
+            best_dir = dir;
+        }
+    }
+    NativeAction::move_only(best_dir)
 }
 
 fn main() {
@@ -207,34 +339,44 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
-        Commands::CombatTrial {
-            runtime,
-            weights,
+        Commands::NativeTrial {
+            scenario,
             scripts_zip,
             data_dir,
-            replay,
             steps,
             seed,
-            rtt_ms,
+            latency_ms,
+            replay,
         } => {
-            let policy = CombatLuaPolicy::load(&runtime, &weights)?;
             let latency = LatencyConfig {
-                rtt_mean_ms: rtt_ms,
-                rtt_jitter_ms: if rtt_ms > 0.0 { 25.0 } else { 0.0 },
+                rtt_mean_ms: latency_ms.max(0.0),
+                rtt_jitter_ms: if latency_ms > 0.0 { 25.0 } else { 0.0 },
                 obs_delay_ticks: 0,
             };
             if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg) = spawn_combat_sim_world_with_options(
+                let native_scenario: NativeScenario = scenario.into();
+                let (mut sim, pg) = spawn_native_sim_world(
+                    native_scenario,
                     &zip_path,
                     data_dir.as_deref(),
                     false,
                     seed,
                     replay,
                 )?;
-                let sum = run_combat_sim_trial(&mut sim, pg, &policy, latency, seed, steps, 2)?;
+                let sum = run_native_sim_trial(
+                    &mut sim,
+                    pg,
+                    latency,
+                    seed,
+                    steps,
+                    2,
+                    TaskConditioning::default(),
+                    baseline_native_policy,
+                )?;
                 println!(
-                    "combat-trial [dst-sim] complete: schema={} steps={} ticks={} rpcs={}/{} hp={:.1}->{:.1} pos=({:.2},{:.2}) mean_policy={:.2}ms",
-                    sum.policy_schema,
+                    "native-trial [dst-sim] complete: schema={} scenario={} steps={} ticks={} rpcs={}/{} hp={:.1}->{:.1} pos=({:.2},{:.2}) vis_ents={}->{} mean_policy={:.3}ms",
+                    sum.schema_version,
+                    native_scenario.id(),
                     sum.steps_run,
                     sum.ticks_run,
                     sum.rpcs_delivered,
@@ -243,109 +385,41 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     sum.player_end_hp,
                     sum.player_end_pos[0],
                     sum.player_end_pos[1],
+                    sum.visible_entities_start,
+                    sum.visible_entities_end,
                     sum.mean_policy_ms
                 );
                 return Ok(());
             }
+            let pool_scenario: PoolScenario = scenario.into();
             let mut pool = SimPool::new(SimPoolConfig {
                 num_envs: 1,
-                mode: PoolMode::CombatV2,
+                scenario: pool_scenario,
                 base_seed: seed,
                 ticks_per_step: 2,
-                max_episode_steps: steps,
+                max_episode_steps: steps.max(1),
                 latency,
             })?;
-            policy.reset()?;
             let mut total_reward = 0.0f32;
-            let mut moves = [0u8; 1];
-            let mut verbs = [0u8; 1];
             let mut rews = [0.0f32; 1];
             let mut dones = [0u8; 1];
+            let mut steps_done = 0u32;
             for _ in 0..steps {
                 let view = pool.env_view(0).unwrap();
-                let dec = policy.step_frame(view, &[])?;
-                moves[0] = dec.move_dir;
-                verbs[0] = dec.verb;
-                pool.step(&moves, &verbs, &mut rews, &mut dones)?;
+                let act = baseline_native_policy(view);
+                pool.step(&[act], &mut rews, &mut dones)?;
                 total_reward += rews[0];
+                steps_done += 1;
                 if dones[0] != 0 {
                     break;
                 }
             }
             println!(
-                "combat-trial complete: schema={} steps={} reward={:.3}",
-                policy.info().schema_version,
-                steps,
+                "native-trial [pool] complete: schema={} scenario={} steps={} reward={:.3}",
+                NATIVE_V1_SCHEMA_VERSION,
+                pool_scenario.id(),
+                steps_done,
                 total_reward
-            );
-        }
-        Commands::AgTrial {
-            runtime,
-            weights,
-            scripts_zip,
-            data_dir,
-            replay,
-            steps,
-            seed,
-            rtt_ms,
-        } => {
-            let policy = AgLuaPolicy::load(&runtime, &weights)?;
-            let latency = LatencyConfig {
-                rtt_mean_ms: rtt_ms,
-                rtt_jitter_ms: if rtt_ms > 0.0 { 25.0 } else { 0.0 },
-                obs_delay_ticks: 0,
-            };
-            if let Some(zip_path) = scripts_zip {
-                let (mut sim, pg) = spawn_ag_sim_world_with_options(
-                    &zip_path,
-                    data_dir.as_deref(),
-                    false,
-                    seed,
-                    replay,
-                )?;
-                let sum = run_ag_sim_trial(&mut sim, pg, &policy, latency, seed, steps, 2)?;
-                println!(
-                    "ag-trial [dst-sim] complete: schema={} steps={} ticks={} rpcs={}/{} hp={:.1}->{:.1} pos=({:.2},{:.2}) mean_policy={:.2}ms",
-                    sum.policy_schema,
-                    sum.steps_run,
-                    sum.ticks_run,
-                    sum.rpcs_delivered,
-                    sum.rpcs_enqueued,
-                    sum.player_start_hp,
-                    sum.player_end_hp,
-                    sum.player_end_pos[0],
-                    sum.player_end_pos[1],
-                    sum.mean_policy_ms
-                );
-                return Ok(());
-            }
-            let mut pool = SimPool::new(SimPoolConfig {
-                num_envs: 1,
-                mode: PoolMode::AgV2,
-                base_seed: seed,
-                ticks_per_step: 2,
-                max_episode_steps: steps,
-                latency,
-            })?;
-            policy.reset()?;
-            let mut moves = [0u8; 1];
-            let mut verbs = [0u8; 1];
-            let mut rews = [0.0f32; 1];
-            let mut dones = [0u8; 1];
-            for _ in 0..steps {
-                let view = pool.env_view(0).unwrap();
-                let dec = policy.step_frame(view, &[])?;
-                moves[0] = dec.move_dir;
-                verbs[0] = dec.verb;
-                pool.step(&moves, &verbs, &mut rews, &mut dones)?;
-                if dones[0] != 0 {
-                    break;
-                }
-            }
-            println!(
-                "ag-trial complete: schema={} steps={}",
-                policy.info().schema_version,
-                steps
             );
         }
         Commands::MapunetTrial {
@@ -432,8 +506,6 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .map(|e| (e.pos, e.prefab.as_str()))
                 .collect();
-            // F-004: Use strictly distance- + light- + fog-gated witnessed POI projection rather
-            // than projecting every authoritative world entity standing on a revealed tile.
             let (revealed_tiles, witnessed_pois) = ZeroCheatView::collect_witnessed_map_state(
                 &world.map,
                 &world.roads,
@@ -575,33 +647,33 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("  replay: {}", rpath.display());
             }
         }
-        Commands::Bench { envs, steps, mode } => {
-            let pool_mode = if mode.eq_ignore_ascii_case("ag") {
-                PoolMode::AgV2
-            } else {
-                PoolMode::CombatV2
-            };
+        Commands::Bench {
+            envs,
+            steps,
+            scenario,
+        } => {
+            let pool_scenario: PoolScenario = scenario.into();
             let mut pool = SimPool::new(SimPoolConfig {
                 num_envs: envs,
-                mode: pool_mode,
+                scenario: pool_scenario,
                 base_seed: 1,
                 ticks_per_step: 2,
                 max_episode_steps: steps + 10,
                 latency: LatencyConfig::headless_zero(),
             })?;
-            let moves = vec![1u8; envs];
-            let verbs = vec![0u8; envs];
+            let actions = vec![NativeAction::move_only(1); envs];
             let mut rews = vec![0.0f32; envs];
             let mut dones = vec![0u8; envs];
             let t0 = Instant::now();
             for _ in 0..steps {
-                pool.step(&moves, &verbs, &mut rews, &mut dones)?;
+                pool.step(&actions, &mut rews, &mut dones)?;
             }
             let elapsed = t0.elapsed().as_secs_f64();
             let total_ticks = (envs as f64) * (steps as f64) * 2.0;
             let sim_secs = total_ticks / 30.0;
             println!(
-                "bench: envs={} steps={} wall={:.4}s throughput={:.0} ticks/s ({:.1}x RT)",
+                "bench [{}]: envs={} steps={} wall={:.4}s throughput={:.0} ticks/s ({:.1}x RT)",
+                pool_scenario.id(),
                 envs,
                 steps,
                 elapsed,
@@ -632,175 +704,476 @@ fn check_gate(name: &str, f: impl FnOnce() -> Result<(), String>) -> Result<(), 
 fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
     let mut failures = Vec::new();
 
-    // 1. 16-ray clearance open + obstacle occlusion
-    if let Err(e) = check_gate("clearance_rays", || {
-        let map = WorldMap::new(16, 16, world_tiles::GRASS);
-        let open = ZeroCheatView::compute_clr16(&map, 0.0, 0.0, &[]);
-        if !open.iter().all(|&d| (d - 12.0).abs() < 1e-4) {
-            return Err(format!("open grass clearance != 12.0: {open:?}"));
+    // 1. 20u directional 8-ray sensors: clr8, light8 (with nightvision), and web8
+    if let Err(e) = check_gate("rays_20u_clr8_light8_web8", || {
+        let map = WorldMap::new(32, 32, world_tiles::GRASS);
+        let creep = GroundCreep::new(32, 32);
+        let open = ZeroCheatView::compute_clr8(&map, 0.0, 0.0, &[]);
+        if !open.iter().all(|&d| (d - NATIVE_V1_RAY_RANGE).abs() < 1e-4) {
+            return Err(format!("open grass clr8 != 20.0: {open:?}"));
         }
         let obs = [LocalObstacle {
             x: 3.0,
             z: 0.0,
             radius: 1.0,
         }];
-        let blocked = ZeroCheatView::compute_clr16(&map, 0.0, 0.0, &obs);
-        if blocked[0] > 2.0 || (blocked[8] - 12.0).abs() > 1e-4 {
+        let blocked = ZeroCheatView::compute_clr8(&map, 0.0, 0.0, &obs);
+        if blocked[0] > 2.0 || (blocked[4] - 20.0).abs() > 1e-4 {
             return Err(format!(
-                "obstacle ray mismatch: +X={} -X={}",
-                blocked[0], blocked[8]
+                "clr8 obstacle ray mismatch: E={} W={}",
+                blocked[0], blocked[4]
             ));
         }
+
+        // Light8: emitter at (+10, 0) lights E ray > W ray in pitch black; nightvision sets all 1.0!
+        let mut dark = LightWorld::new_dark();
+        dark.upsert_emitter(LightEmitter {
+            guid: Guid(50),
+            enabled: true,
+            pos: Vec3::new(10.0, 0.0, 0.0),
+            radius: 2.0,
+            intensity: 0.65,
+            falloff: 0.7,
+            colour: [1.0, 0.9, 0.75],
+            disable_on_scene_removal: true,
+        });
+        let l8 = ZeroCheatView::compute_light8(&dark, 0.0, 0.0, false);
+        if l8[0] <= l8[4] || l8[0] <= 0.1 || l8[4] > 0.05 {
+            return Err(format!("light8 directional gradient failed: E={} W={}", l8[0], l8[4]));
+        }
+        let l8_nv = ZeroCheatView::compute_light8(&dark, 0.0, 0.0, true);
+        if !l8_nv.iter().all(|&v| (v - 1.0).abs() < 1e-5) {
+            return Err(format!("light8 with nightvision != 1.0: {l8_nv:?}"));
+        }
+
+        // Web8: hazard circle `(10, 0, r=5)` blocks E ray near 5u/20u = 0.25 while W stays 1.0!
+        let w8 = ZeroCheatView::compute_web8(&map, &creep, 0.0, 0.0, &[(10.0, 0.0, 5.0)]);
+        if w8[0] >= 0.30 || (w8[4] - 1.0).abs() > 1e-5 {
+            return Err(format!("web8 hazard circle clearance failed: E={} W={}", w8[0], w8[4]));
+        }
         Ok(())
     }) {
         failures.push(e);
     }
 
-    // 2. Zero-cheat darkness & invisible entity exclusion across encoders & JSON frames (F-006)
-    if let Err(e) = check_gate("zero_cheat_darkness_exclusion", || {
-        let map = WorldMap::new(32, 32, world_tiles::TILES);
-        let roads = RoadManager::new();
-        let creep = GroundCreep::new(32, 32);
+    // 2. Zero-cheat darkness + nightvision + 2-tier priority sort + is_aggroed + F-007 separation
+    if let Err(e) = check_gate("zero_cheat_darkness_2tier_and_nightvision", || {
         let dark = LightWorld::new_dark();
-        let mut view = ZeroCheatView::default();
-        view.world.is_caves = true;
-        view.world.shard = "caves".to_owned();
-        view.mobs.push(ClientEntitySnap {
-            guid: Guid(501),
-            prefab: "minotaur".to_owned(),
-            x: 8.0,
-            y: 0.0,
-            z: 2.0,
-            vx: -3.0,
-            vz: 1.0,
-            rot_rad: 1.0,
-            phys_radius: 1.75,
-            anim: "walk_loop".to_owned(),
-            anim_frame: 4,
-            tags: vec!["epic".to_owned(), "hostile".to_owned()],
-            light_radius: 0.0,
-            is_hostile: true,
-            is_targeting_player: true,
-            is_attacking: true,
-            is_burning: false,
-            is_sleeping: false,
-            is_dead: false,
-            can_see: false,
-            can_attack: true,
-        });
-        view.pillars.push(ClientEntitySnap {
-            guid: Guid(502),
-            prefab: "pillar_ruins".to_owned(),
-            x: 6.0,
-            y: 0.0,
-            z: 6.0,
-            vx: 0.0,
-            vz: 0.0,
-            rot_rad: 0.0,
-            phys_radius: 1.5,
-            anim: "idle".to_owned(),
-            anim_frame: 0,
-            tags: vec!["pillar".to_owned()],
-            light_radius: 0.0,
-            is_hostile: false,
-            is_targeting_player: false,
-            is_attacking: false,
-            is_burning: false,
-            is_sleeping: false,
-            is_dead: false,
-            can_see: false,
-            can_attack: false,
-        });
-        view.loot.push(ClientLootSnap {
-            guid: Guid(503),
-            prefab: "pigskin".to_owned(),
-            x: 5.0,
-            y: 0.0,
-            z: 0.0,
-            stack_size: 1,
-            can_see: false,
-        });
-
-        // Direct encoding of a view with `can_see == false` MUST zero all mob/pillar/loot slots.
-        let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
-        let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
-        let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
-        view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
-        if obs_c[85..901].iter().any(|&v| v != 0.0) {
-            return Err("combat_v2 leaked invisible mob/hazard/loot into obs[85..901]".to_owned());
-        }
-        if vm_c[20..44].iter().any(|&m| m != 0) {
-            return Err("combat_v2 enabled attack/loot mask for invisible entities".to_owned());
-        }
-        let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
-        let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
-        let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
-        view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
-        if obs_a[36..194].iter().any(|&v| v != 0.0) || (obs_a[195] - 2.0).abs() > 1e-4 {
-            return Err("ag_v2 leaked invisible AG/pillar/entity into obs[36..196]".to_owned());
-        }
-        let cj = view.to_combat_frame_json(&[]);
-        if !cj["mobs"].as_array().is_none_or(|a| a.is_empty())
-            || !cj["loot"].as_array().is_none_or(|a| a.is_empty())
+        if ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), false)
         {
-            return Err("to_combat_frame_json leaked invisible entities".to_owned());
+            return Err("unlit 10u point visible without nightvision".to_owned());
         }
-        let aj = view.to_ag_frame_json("gate", &[]);
-        if !aj["ag"].is_null()
-            || !aj["pillars"].as_array().is_none_or(|a| a.is_empty())
+        if !ZeroCheatView::can_see_point_with_nv(&dark, Vec3::ZERO, Vec3::new(25.0, 0.0, 0.0), true)
         {
-            return Err("to_ag_frame_json leaked invisible AG or pillar".to_owned());
+            return Err("molehat nightvision failed to see 25u point in darkness".to_owned());
         }
 
-        // Refresh against dark LightWorld also drops all unlit entities.
-        view.mobs[0].can_see = true;
-        view.refresh_world_sensors(ShardKind::Caves, &map, &roads, &creep, &dark, &[]);
-        if !view.mobs.is_empty() || !view.pillars.is_empty() || !view.loot.is_empty() {
-            return Err("refresh_world_sensors retained unlit entities in darkness".to_owned());
-        }
-        Ok(())
-    }) {
-        failures.push(e);
-    }
-
-    // 3. Fog-of-war gating (MapExplorer + MapPredictRequest::from_delayed_view)
-    if let Err(e) = check_gate("fog_of_war_gating", || {
-        let map = WorldMap::new(32, 32, world_tiles::GRASS);
-        let roads = RoadManager::new();
-        let mut explorer = MapExplorer::new(32, 32);
-        explorer.reveal_area(&map, Vec3::ZERO, 12.0);
-        let pois = vec![
-            (Vec3::new(4.0, 0.0, 0.0), "pighouse"),
-            (Vec3::new(48.0, 0.0, 0.0), "pigking"),
-        ];
-        let (rev, wit) = ZeroCheatView::collect_fog_gated_map_state(&map, &roads, &explorer, &pois);
-        if wit.len() != 1 || wit[0].prefab != "pighouse" {
-            return Err(format!("fog leaked hidden POI: {wit:?}"));
-        }
-        if rev.iter().any(|t| !explorer.is_tile_seeable(i32::from(t.tx), i32::from(t.ty))) {
-            return Err("unrevealed tile leaked into revealed_tiles".to_owned());
-        }
-        let view = ZeroCheatView {
-            revealed_tiles: rev,
-            witnessed_pois: wit,
-            ..Default::default()
+        // 2-tier priority classifier: fern is Tier 1, combat/light/hazard/item is Tier 0!
+        let fern = ClientEntitySnap {
+            prefab: "cave_fern".to_owned(),
+            is_pickable: true,
+            ..ClientEntitySnap::default()
         };
-        let req = MapPredictRequest::from_delayed_view(
-            ShardKind::Surface,
-            map.width,
-            map.height,
-            &view,
-            vec!["poi_pigking".to_owned()],
-        );
-        if req.frontiers.is_empty() {
-            return Err("expected boundary frontiers from delayed revealed tiles".to_owned());
+        let spider = ClientEntitySnap {
+            prefab: "spider".to_owned(),
+            has_combat: true,
+            is_hostile: true,
+            is_aggroed: true,
+            ..ClientEntitySnap::default()
+        };
+        let lantern = ClientEntitySnap {
+            prefab: "lantern".to_owned(),
+            light_radius: 5.0,
+            accepts_fuel_type: FuelTypeKind::Cave,
+            ..ClientEntitySnap::default()
+        };
+        if ZeroCheatView::entity_priority_tier(&fern) != 1
+            || ZeroCheatView::entity_priority_tier(&spider) != 0
+            || ZeroCheatView::entity_priority_tier(&lantern) != 0
+        {
+            return Err("2-tier entity priority classifier mismatch".to_owned());
+        }
+
+        // AncientGuardian dark pool hides unlit minotaur at 8u (`F-006`).
+        let pool_ag = SimPool::new(SimPoolConfig {
+            num_envs: 1,
+            scenario: PoolScenario::AncientGuardian,
+            base_seed: 7,
+            ticks_per_step: 2,
+            max_episode_steps: 50,
+            latency: LatencyConfig::headless_zero(),
+        })
+        .map_err(|e| e.to_string())?;
+        let v_ag = pool_ag.env_view(0).unwrap();
+        if !v_ag.player.in_light || v_ag.entities.iter().any(|ent| ent.prefab == "minotaur") {
+            return Err("F-006: darkness gating violated in AncientGuardian pool".to_owned());
+        }
+
+        // Walking > 48u away hides living spider without terminating episode (`F-007`).
+        let mut pool_far = SimPool::new(SimPoolConfig {
+            num_envs: 1,
+            scenario: PoolScenario::SpiderCombat,
+            base_seed: 11,
+            ticks_per_step: 2,
+            max_episode_steps: 300,
+            latency: LatencyConfig::headless_zero(),
+        })
+        .map_err(|e| e.to_string())?;
+        let mut r = [0.0f32; 1];
+        let mut d = [0u8; 1];
+        for _ in 0..160 {
+            pool_far
+                .step(&[NativeAction::move_only(1)], &mut r, &mut d)
+                .map_err(|e| e.to_string())?;
+            if d[0] != 0 {
+                return Err("F-007: episode terminated when walking out of mob sight".to_owned());
+            }
+        }
+        if pool_far
+            .env_view(0)
+            .unwrap()
+            .entities
+            .iter()
+            .any(|ent| ent.prefab == "spider")
+            || pool_far.eval_alive_mob_count(0) != Some(1)
+        {
+            return Err("F-007: authoritative-vs-view separation violated".to_owned());
         }
         Ok(())
     }) {
         failures.push(e);
     }
 
-    // 4. Lag-Comp-OFF FIFO monotonicity + sim-tick ObsDelayRing scheduling (F-009)
+    // 3. Engine-derived inventory + TaskConditioning + is_aggroed/effect_radius + molehat NV
+    if let Err(e) = check_gate("engine_derived_inventory_task_and_nightvision", || {
+        let mut view = ZeroCheatView::default();
+        view.player.has_nightvision = true;
+        view.player.has_overflow_container = true;
+        view.player.task = TaskConditioning {
+            mode: TaskMode::DefendOnly,
+            waypoint: Some([16.0, 0.0]),
+        };
+        view.inv[1] = Some(ClientInvSlot {
+            guid: Guid(10),
+            slot_kind: InvSlotKind::Head,
+            prefab: "molehat".to_owned(),
+            prefab_hash: klei_hash("molehat"),
+            count: 1,
+            max_stack: 1,
+            pct: 0.8,
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Head,
+            has_nightvision: true,
+            speed_mult: 1.0,
+            equip_action: Some("UNEQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[4] = Some(ClientInvSlot {
+            guid: Guid(11),
+            slot_kind: InvSlotKind::Main,
+            prefab: "blue_cap_cooked".to_owned(),
+            prefab_hash: klei_hash("blue_cap_cooked"),
+            count: 1,
+            max_stack: 40,
+            pct: 1.0,
+            is_edible: true,
+            food_type: FoodTypeKind::Veggie,
+            eat_hp: -3.0,
+            eat_sanity: 10.0,
+            speed_mult: 1.0,
+            use_action: Some("EAT".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[5] = Some(ClientInvSlot {
+            guid: Guid(12),
+            slot_kind: InvSlotKind::Main,
+            prefab: "perogies".to_owned(),
+            prefab_hash: klei_hash("perogies"),
+            count: 2,
+            max_stack: 40,
+            pct: 1.0,
+            is_edible: true,
+            food_type: FoodTypeKind::Meat,
+            is_meat_aggro: true,
+            eat_hp: 40.0,
+            speed_mult: 1.0,
+            use_action: Some("EAT".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[18] = Some(ClientInvSlot {
+            guid: Guid(13),
+            slot_kind: InvSlotKind::Overflow,
+            prefab: "dragonpie".to_owned(),
+            prefab_hash: klei_hash("dragonpie"),
+            count: 1,
+            max_stack: 40,
+            pct: 1.0,
+            is_edible: true,
+            food_type: FoodTypeKind::Veggie,
+            eat_hp: 40.0,
+            eat_hunger: 75.0,
+            speed_mult: 1.0,
+            use_action: Some("EAT".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.entities.push(ClientEntitySnap {
+            guid: Guid(200),
+            prefab: "spiderden".to_owned(),
+            prefab_hash: klei_hash("spiderden"),
+            x: 6.0,
+            z: 0.0,
+            phys_radius: 1.0,
+            effect_radius: 5.0,
+            is_hostile: true,
+            is_aggroed: false,
+            is_hazard_or_web: true,
+            ..ClientEntitySnap::default()
+        });
+        view.entities.push(ClientEntitySnap {
+            guid: Guid(201),
+            prefab: "spider".to_owned(),
+            prefab_hash: klei_hash("spider"),
+            x: 3.0,
+            z: 0.0,
+            phys_radius: 0.5,
+            effect_radius: 0.5,
+            is_hostile: true,
+            is_aggroed: true,
+            has_combat: true,
+            ..ClientEntitySnap::default()
+        });
+
+        let enc = encode_native_v1(&view);
+        if enc.obs.len() != NATIVE_V1_FLAT_OBS_DIM
+            || enc.ids.len() != NATIVE_V1_FLAT_ID_DIM
+            || enc.masks.len() != NATIVE_V1_FLAT_MASK_DIM
+        {
+            return Err("v1.0 Final encoded tensor dimensions mismatch".to_owned());
+        }
+        // self_obs[29] = has_nightvision, [42] = DefendOnly, [45..49] = waypoint (1, 0.5, 0, 0.5)
+        if enc.obs[29] != 1.0
+            || enc.obs[42] != 1.0
+            || enc.obs[45] != 1.0
+            || (enc.obs[46] - 0.5).abs() > 1e-5
+            || (enc.obs[48] - 0.5).abs() > 1e-5
+        {
+            return Err("self_obs nightvision/task_mode/waypoint encoding mismatch".to_owned());
+        }
+        let inv_row = |slot: usize| -> &[f32] {
+            let off = NATIVE_V1_OBS_INV_OFFSET + slot * NATIVE_V1_INV_FEAT_DIM;
+            &enc.obs[off..off + NATIVE_V1_INV_FEAT_DIM]
+        };
+        if inv_row(1)[31] != 1.0
+            || (inv_row(4)[15] - (-3.0 / 50.0)).abs() > 1e-5
+            || inv_row(5)[13] != 1.0
+            || inv_row(18)[5] != 1.0
+            || enc.ids[18] != klei_hash("dragonpie")
+        {
+            return Err("inv_obs molehat/blue_cap/perogies/overflow mismatch".to_owned());
+        }
+        let ent0 = &enc.obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_ENT_OFFSET + NATIVE_V1_ENT_FEAT_DIM];
+        let ent1 = &enc.obs[NATIVE_V1_OBS_ENT_OFFSET + NATIVE_V1_ENT_FEAT_DIM
+            ..NATIVE_V1_OBS_ENT_OFFSET + 2 * NATIVE_V1_ENT_FEAT_DIM];
+        // ent0 (spiderden): is_aggroed=0 (idx 14), effect_radius=5/10=0.5 (idx 27)
+        // ent1 (spider): is_aggroed=1 (idx 14)
+        if ent0[14] != 0.0 || (ent0[27] - 0.5).abs() > 1e-5 || ent1[14] != 1.0 {
+            return Err("ent_obs is_aggroed/effect_radius mismatch".to_owned());
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 4. Native 9-verb legal masks & translator (`InvEquip=3` instant vs `InvUse=4` buffered!)
+    if let Err(e) = check_gate("native_9_verb_masks_and_translator", || {
+        let mut view = ZeroCheatView::default();
+        view.inv[0] = Some(ClientInvSlot {
+            guid: Guid(100),
+            slot_kind: InvSlotKind::Hands,
+            prefab: "lantern".to_owned(),
+            accepts_fuel_type: FuelTypeKind::Cave,
+            pct: 0.4,
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Hands,
+            equip_action: Some("UNEQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[1] = Some(ClientInvSlot {
+            guid: Guid(101),
+            slot_kind: InvSlotKind::Head,
+            prefab: "minerhat".to_owned(),
+            accepts_fuel_type: FuelTypeKind::Cave,
+            pct: 0.3,
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Head,
+            equip_action: Some("UNEQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[3] = Some(ClientInvSlot {
+            guid: Guid(103),
+            slot_kind: InvSlotKind::Main,
+            prefab: "lightbulb".to_owned(),
+            fuel_type: FuelTypeKind::Cave,
+            is_edible: true,
+            use_action: Some("EAT".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.inv[4] = Some(ClientInvSlot {
+            guid: Guid(104),
+            slot_kind: InvSlotKind::Main,
+            prefab: "log".to_owned(),
+            fuel_type: FuelTypeKind::Burnable,
+            ..ClientInvSlot::default()
+        });
+        view.inv[5] = Some(ClientInvSlot {
+            guid: Guid(105),
+            slot_kind: InvSlotKind::Main,
+            prefab: "axe".to_owned(),
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Hands,
+            equip_action: Some("EQUIP".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.entities.push(ClientEntitySnap {
+            guid: Guid(200),
+            prefab: "lantern".to_owned(),
+            x: 1.0,
+            z: 0.0,
+            accepts_fuel_type: FuelTypeKind::Cave,
+            light_radius: 5.0,
+            primary_action: Some("PICKUP".to_owned()),
+            primary_kind: PrimaryActionKind::Pickup,
+            secondary_action: Some("TURNOFF".to_owned()),
+            ..ClientEntitySnap::default()
+        });
+        view.entities.push(ClientEntitySnap {
+            guid: Guid(201),
+            prefab: "campfire".to_owned(),
+            x: -1.0,
+            z: 0.0,
+            is_cooker_or_fire: true,
+            accepts_fuel_type: FuelTypeKind::Burnable,
+            light_radius: 4.5,
+            ..ClientEntitySnap::default()
+        });
+        view.recipes.push(ClientRecipeSnap {
+            name: "torch".to_owned(),
+            name_hash: klei_hash("torch"),
+            can_build: true,
+            knows_recipe: true,
+            num_ingredients: 2,
+            is_light_or_fire: true,
+            ..ClientRecipeSnap::default()
+        });
+
+        view.masks.world_primary_mask[0] = 1;
+        view.masks.world_secondary_mask[0] = 1;
+        view.masks.inv_equip_mask[5] = 1;
+        view.masks.inv_equip_actions[5] = Some("EQUIP".to_owned());
+        view.masks.inv_use_mask[3] = 1;
+        view.masks.inv_use_actions[3] = Some("EAT".to_owned());
+        view.masks.inv_drop_mask[0] = 1;
+        view.masks.inv_apply_inv_mask[3 * 32] = 1;
+        view.masks.inv_apply_inv_actions.insert((3, 0), "ADDFUEL".to_owned());
+        view.masks.inv_apply_inv_mask[3 * 32 + 1] = 1;
+        view.masks.inv_apply_inv_actions.insert((3, 1), "ADDFUEL".to_owned());
+        view.masks.inv_apply_world_mask[3 * 32] = 1;
+        view.masks.inv_apply_world_actions.insert((3, 0), "ADDFUEL".to_owned());
+        view.masks.inv_apply_world_mask[4 * 32 + 1] = 1;
+        view.masks.inv_apply_world_actions.insert((4, 1), "ADDFUEL".to_owned());
+        view.masks.craft_mask[0] = 1;
+        view.masks.recompute_verb_mask();
+
+        // InvEquip (verb=3) is move-active; InvUse (verb=4) is buffered (move-inactive); InvDrop (verb=5) is move-active!
+        if !NativeVerb::InvEquip.is_move_active()
+            || NativeVerb::InvUse.is_move_active()
+            || !NativeVerb::InvDrop.is_move_active()
+        {
+            return Err("NativeVerb::is_move_active split mismatch".to_owned());
+        }
+        let r_eq = translate_native_action(
+            &NativeAction {
+                move_dir: 1,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 5,
+                arg2: 0,
+            },
+            &view,
+        )
+        .map_err(|e| e.to_string())?;
+        if r_eq.len() != 2 || r_eq[0].rpc_name() != "DirectWalking" || r_eq[1].rpc_name() != "UseItemFromInvTile" {
+            return Err(format!("InvEquip must emit move + UseItemFromInvTile: {r_eq:?}"));
+        }
+        let r_eat = translate_native_action(
+            &NativeAction {
+                move_dir: 1,
+                verb: NativeVerb::InvUse as u8,
+                arg1: 3,
+                arg2: 0,
+            },
+            &view,
+        )
+        .map_err(|e| e.to_string())?;
+        if r_eat.len() != 1 || r_eat[0].rpc_name() != "UseItemFromInvTile" {
+            return Err(format!("InvUse must suppress DirectWalking: {r_eat:?}"));
+        }
+        let r_inv_hat = translate_native_action(
+            &NativeAction {
+                move_dir: 2,
+                verb: NativeVerb::InvApplyInv as u8,
+                arg1: 3,
+                arg2: 1,
+            },
+            &view,
+        )
+        .map_err(|e| e.to_string())?;
+        if r_inv_hat
+            != vec![ClientRpc::ControllerUseItemOnItemFromInvTile {
+                action: "ADDFUEL".to_owned(),
+                dst_guid: Guid(101),
+                src_guid: Guid(103),
+            }]
+        {
+            return Err(format!("lightbulb->minerhat RPC mismatch: {r_inv_hat:?}"));
+        }
+        let r_w_fire = translate_native_action(
+            &NativeAction {
+                move_dir: 1,
+                verb: NativeVerb::InvApplyWorld as u8,
+                arg1: 4,
+                arg2: 1,
+            },
+            &view,
+        )
+        .map_err(|e| e.to_string())?;
+        if r_w_fire
+            != vec![ClientRpc::ControllerUseItemOnSceneFromInvTile {
+                action: "ADDFUEL".to_owned(),
+                src_guid: Guid(104),
+                target_guid: Guid(201),
+            }]
+        {
+            return Err(format!("log->campfire RPC mismatch: {r_w_fire:?}"));
+        }
+        if translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: 9,
+                arg1: 0,
+                arg2: 0,
+            },
+            &view,
+        )
+        .is_ok()
+        {
+            return Err("out-of-range verb 9 was erroneously accepted".to_owned());
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 5. Lag-Comp-OFF FIFO monotonicity + sim-tick ObsDelayRing + tick-boundary delivery (F-008..F-010)
     if let Err(e) = check_gate("lag_comp_off_fifo_and_obs_ring", || {
         let mut q = RpcDelayQueue::new(
             LatencyConfig {
@@ -818,7 +1191,6 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             }
             prev = d;
         }
-        // Odd delay 3 at decision stride 2 must return exact `tick - 3`.
         let mut ring = ObsDelayRing::new(3);
         for t in 0..=10u64 {
             ring.push(t, t);
@@ -830,87 +1202,14 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        Ok(())
-    }) {
-        failures.push(e);
-    }
-
-    // 5. Pool authoritative-vs-delayed separation & exact tick-boundary delivery (F-007, F-008, F-010)
-    if let Err(e) = check_gate("pool_auth_separation_and_tick_boundary", || {
-        // Walking > 34u away hides mob from view without falsely terminating episode.
-        let mut pool_far = SimPool::new(SimPoolConfig {
-            num_envs: 1,
-            mode: PoolMode::CombatV2,
-            base_seed: 11,
-            ticks_per_step: 2,
-            max_episode_steps: 200,
-            latency: LatencyConfig::headless_zero(),
-        })
-        .map_err(|e| e.to_string())?;
+        let mut first_move_tick = [0usize; 3];
         let mut r = [0.0f32; 1];
         let mut d = [0u8; 1];
-        for _ in 0..105 {
-            pool_far
-                .step(&[9], &[0], &mut r, &mut d)
-                .map_err(|e| e.to_string())?;
-            if d[0] != 0 {
-                return Err("episode terminated prematurely when walking away from living mob".to_owned());
-            }
-        }
-        if !pool_far.env_view(0).unwrap().mobs.is_empty() {
-            return Err("mob beyond 34u should not remain in visible env_view".to_owned());
-        }
-        if pool_far.eval_alive_mob_count(0) != Some(1) {
-            return Err("authoritative living mob should still be alive when out of sight".to_owned());
-        }
-
-        // Fixed command stream produces identical authoritative trajectory for obs_delay=0 vs 3.
-        let mut p0 = SimPool::new(SimPoolConfig {
-            num_envs: 1,
-            mode: PoolMode::CombatV2,
-            base_seed: 22,
-            ticks_per_step: 2,
-            max_episode_steps: 50,
-            latency: LatencyConfig {
-                rtt_mean_ms: 0.0,
-                rtt_jitter_ms: 0.0,
-                obs_delay_ticks: 0,
-            },
-        })
-        .map_err(|e| e.to_string())?;
-        let mut p3 = SimPool::new(SimPoolConfig {
-            num_envs: 1,
-            mode: PoolMode::CombatV2,
-            base_seed: 22,
-            ticks_per_step: 2,
-            max_episode_steps: 50,
-            latency: LatencyConfig {
-                rtt_mean_ms: 0.0,
-                rtt_jitter_ms: 0.0,
-                obs_delay_ticks: 3,
-            },
-        })
-        .map_err(|e| e.to_string())?;
-        for step in 0..10u8 {
-            let mv = [1 + (step % 4)];
-            p0.step(&mv, &[0], &mut r, &mut d).map_err(|e| e.to_string())?;
-            p3.step(&mv, &[0], &mut r, &mut d).map_err(|e| e.to_string())?;
-            let pos0 = p0.eval_player_pos(0).unwrap();
-            let pos3 = p3.eval_player_pos(0).unwrap();
-            if (pos0.0 - pos3.0).abs() > 1e-5 || (pos0.1 - pos3.1).abs() > 1e-5 {
-                return Err(format!(
-                    "obs_delay corrupted authoritative trajectory at step {step}: {pos0:?} vs {pos3:?}"
-                ));
-            }
-        }
-
-        // Exact tick-boundary delivery for delays 0, 1, 2 ticks (1 tick per step).
-        let mut first_move_tick = [0usize; 3];
         for (delay_ticks, slot) in first_move_tick.iter_mut().enumerate() {
             let rtt_ms = (delay_ticks as f32) * (1000.0 / 30.0);
             let mut p = SimPool::new(SimPoolConfig {
                 num_envs: 1,
-                mode: PoolMode::CombatV2,
+                scenario: PoolScenario::OverworldSurvival,
                 base_seed: 33,
                 ticks_per_step: 1,
                 max_episode_steps: 20,
@@ -922,7 +1221,8 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
             })
             .map_err(|e| e.to_string())?;
             for s in 0..5usize {
-                p.step(&[1], &[0], &mut r, &mut d).map_err(|e| e.to_string())?;
+                p.step(&[NativeAction::move_only(1)], &mut r, &mut d)
+                    .map_err(|e| e.to_string())?;
                 if p.eval_player_pos(0).unwrap().0 > 1e-4 {
                     *slot = s;
                     break;
@@ -939,201 +1239,71 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         failures.push(e);
     }
 
-    // 6. Canonical CombatV2 (965D) + AgV2 (196D) layouts, verbs, and target_id validation (F-011..F-014)
-    if let Err(e) = check_gate("canonical_encoders_and_verbs", || {
-        let mut view = ZeroCheatView::default();
-        view.player.hands = Some("axe".to_owned());
-        view.player.inv.has_lantern_carried = true;
-        view.player.inv.lantern_pct = 0.8;
-        view.player.inv.quick_heal_cnt = 1;
-        view.player.inv.panflute_uses = 3;
-        view.clr16 = [12.0; 16];
-        view.clr8 = [12.0; 8];
-        view.mobs.push(ClientEntitySnap {
-            guid: Guid(100),
-            prefab: "spider".to_owned(),
-            x: 10.0,
-            y: 0.0,
-            z: 0.0,
-            vx: 0.0,
-            vz: 0.0,
-            rot_rad: 0.0,
-            phys_radius: 0.5,
-            anim: "idle".to_owned(),
-            anim_frame: 0,
-            tags: vec!["hostile".to_owned()],
-            light_radius: 0.0,
-            is_hostile: true,
-            is_targeting_player: false,
-            is_attacking: false,
-            is_burning: false,
-            is_sleeping: false,
-            is_dead: false,
-            can_see: true,
-            can_attack: true,
-        });
-        view.mobs.push(ClientEntitySnap {
-            guid: Guid(150),
-            prefab: "tallbird".to_owned(),
-            x: 5.0,
-            y: 0.0,
-            z: 0.0,
-            vx: 0.0,
-            vz: 0.0,
-            rot_rad: 0.0,
-            phys_radius: 0.6,
-            anim: "walk_loop".to_owned(),
-            anim_frame: 1,
-            tags: vec!["hostile".to_owned()],
-            light_radius: 0.0,
-            is_hostile: true,
-            is_targeting_player: true,
-            is_attacking: false,
-            is_burning: false,
-            is_sleeping: false,
-            is_dead: false,
-            can_see: true,
-            can_attack: true,
-        });
-        view.mobs.push(ClientEntitySnap {
-            guid: Guid(200),
-            prefab: "minotaur".to_owned(),
-            x: 4.0,
-            y: 0.0,
-            z: 0.0,
-            vx: 0.0,
-            vz: 0.0,
-            rot_rad: 0.0,
-            phys_radius: 1.75,
-            anim: "jump_atk_pre".to_owned(),
-            anim_frame: 2,
-            tags: vec!["epic".to_owned(), "hostile".to_owned()],
-            light_radius: 0.0,
-            is_hostile: true,
-            is_targeting_player: true,
-            is_attacking: false,
-            is_burning: false,
-            is_sleeping: false,
-            is_dead: false,
-            can_see: true,
-            can_attack: true,
-        });
-        view.pillars.push(ClientEntitySnap {
-            guid: Guid(300),
-            prefab: "pillar_ruins".to_owned(),
-            x: 6.0,
-            y: 0.0,
-            z: 6.0,
-            vx: 0.0,
-            vz: 0.0,
-            rot_rad: 0.0,
-            phys_radius: 1.5,
-            anim: "idle".to_owned(),
-            anim_frame: 0,
-            tags: vec!["pillar".to_owned()],
-            light_radius: 0.0,
-            is_hostile: false,
-            is_targeting_player: false,
-            is_attacking: false,
-            is_burning: false,
-            is_sleeping: false,
-            is_dead: false,
-            can_see: true,
-            can_attack: false,
-        });
-        view.hazards.push(ClientHazardSnap {
-            guid: Guid(301),
-            prefab: "lantern".to_owned(),
-            x: -2.0,
-            y: 0.0,
-            z: 0.0,
-            vx: 0.0,
-            vz: 0.0,
-            radius: 5.5,
-            is_damaging: false,
-            is_light_source: true,
-            is_active_or_landed: true,
-            is_interactable: true,
-            is_destructible: false,
-            can_see: true,
-        });
-
-        let mut c_tracker = CombatV2ObsTracker::new();
-        let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
-        let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
-        let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
-        view.world.sim_t = 0.0;
-        c_tracker.encode_frame(&view, &mut obs_c, &mut mm_c, &mut vm_c);
-        view.world.sim_t = 1.0;
-        c_tracker.encode_frame(&view, &mut obs_c, &mut mm_c, &mut vm_c);
-        // Mob slot 0 starts at 85 (tallbird, present=1.0, elapsed=1.0/4.0), slot 1 at 118 (spider; minotaur excluded!), rays at 901.
-        if (obs_c[85] - 1.0).abs() > 1e-4
-            || (obs_c[85 + 26] - 0.25).abs() > 1e-4
-            || (obs_c[118] - 1.0).abs() > 1e-4
-            || (obs_c[901] - (12.0 / 20.0)).abs() > 1e-4
-        {
-            return Err(format!(
-                "combat_v2 offsets/stateful elapsed wrong: [85]={} [111]={} [118]={} [901]={}",
-                obs_c[85], obs_c[111], obs_c[118], obs_c[901]
-            ));
+    // 6. Fog-of-war gating + loopback URL & MapUNet response guards (F-002, F-004, F-044)
+    if let Err(e) = check_gate("fog_of_war_and_map_oracle_guards", || {
+        let map = WorldMap::new(32, 32, world_tiles::GRASS);
+        let roads = RoadManager::new();
+        let mut explorer = MapExplorer::new(32, 32);
+        explorer.reveal_area(&map, Vec3::ZERO, 12.0);
+        let pois = vec![
+            (Vec3::new(4.0, 0.0, 0.0), "pighouse"),
+            (Vec3::new(48.0, 0.0, 0.0), "pigking"),
+        ];
+        let (rev, wit) = ZeroCheatView::collect_fog_gated_map_state(&map, &roads, &explorer, &pois);
+        if wit.len() != 1 || wit[0].prefab != "pighouse" {
+            return Err(format!("fog leaked hidden POI: {wit:?}"));
         }
-        // Verbs 6/14/16 canonical dispatch & out-of-range rejection.
-        let r6 = try_translate_combat_action(0, combat_verb::EQUIP_LANTERN, None, None, &view)
-            .map_err(|e| e.to_string())?;
-        let r16 = try_translate_combat_action(0, combat_verb::PLAY_PANFLUTE, None, None, &view)
-            .map_err(|e| e.to_string())?;
-        if !matches!(
-            r6.get(1),
-            Some(ClientRpc::UseItemFromInvTile { action, item_prefab, .. })
-                if action == "EQUIP" && item_prefab == "lantern"
-        ) || !matches!(
-            r16.get(1),
-            Some(ClientRpc::UseItemFromInvTile { action, item_prefab, .. })
-                if action == "PLAY" && item_prefab == "panflute"
-        ) {
-            return Err(format!("canonical verb mapping mismatch: r6={r6:?} r16={r16:?}"));
+        let view = ZeroCheatView {
+            revealed_tiles: rev,
+            witnessed_pois: wit,
+            ..Default::default()
+        };
+        let req = MapPredictRequest::from_delayed_view(
+            ShardKind::Surface,
+            map.width,
+            map.height,
+            &view,
+            vec!["poi_pigking".to_owned()],
+        );
+        if req.frontiers.is_empty() {
+            return Err("expected boundary frontiers from delayed revealed tiles".to_owned());
         }
-        if try_translate_combat_action(0, 44, None, None, &view).is_ok()
-            || try_translate_ag_action(0, 18, &view).is_ok()
-        {
-            return Err("out-of-range verb accepted".to_owned());
+        for bad in [
+            "http://127.0.0.1@evil.example:8768",
+            "http://localhost:80@1.2.3.4:8768",
+            "http://127.0.0.1:0",
+            "http://[::1/",
+            "https://127.0.0.1:8768",
+        ] {
+            if is_loopback_http_url(bad) {
+                return Err(format!("loopback guard accepted forbidden URL: {bad}"));
+            }
         }
-        // F-014: Explicit target_id must override GUID order and reject unseen/minotaur IDs.
-        let r_tgt = try_translate_combat_action(0, 20, Some("150"), None, &view)
-            .map_err(|e| e.to_string())?;
-        if !matches!(
-            r_tgt.get(1),
-            Some(ClientRpc::LeftClick {
-                target: Some(Guid(150)),
-                ..
-            })
-        ) {
-            return Err(format!("target_id not preserved: {r_tgt:?}"));
+        let bad_resp = serde_json::json!({
+            "backend": "pytorch_1to1",
+            "shard": "surface",
+            "taxonomy_hash": "WRONG_HASH",
+            "predictions": { "poi_pigking": { "peaks": [], "ranked_frontiers": [] } }
+        });
+        if parse_map_predict_response(&bad_resp, "http", "surface", 10).is_ok() {
+            return Err("oracle parser accepted mismatched taxonomy_hash".to_owned());
         }
-        if try_translate_combat_action(0, 20, Some("200"), None, &view).is_ok()
-            || try_translate_combat_action(0, 20, Some("9999"), None, &view).is_ok()
-        {
-            return Err("ineligible target_id (minotaur or unseen) was accepted".to_owned());
-        }
-
-        // AgV2 canonical offsets + stateful 1.00s leap-lock verification: AG at 36, elapsed at 56, leap at 57..58, pillar 0 at 59.
-        let mut ag_tracker = AgV2ObsTracker::new();
-        let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
-        let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
-        let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
-        view.world.sim_t = 0.0;
-        ag_tracker.encode_frame(&view, &mut obs_a, &mut mm_a, &mut vm_a);
-        view.world.sim_t = 1.05;
-        ag_tracker.encode_frame(&view, &mut obs_a, &mut mm_a, &mut vm_a);
-        if (obs_a[36] - 1.0).abs() > 1e-4
-            || (obs_a[56] - 0.105).abs() > 1e-4
-            || (obs_a[57] - (-2.0 / 25.0)).abs() > 1e-4
-            || (obs_a[59] - 1.0).abs() > 1e-4
-        {
-            return Err(format!(
-                "ag_v2 canonical offsets/leap-lock wrong: [36]={} [56]={} [57]={} [59]={}",
-                obs_a[36], obs_a[56], obs_a[57], obs_a[59]
-            ));
+        let overflow_resp = serde_json::json!({
+            "backend": "pytorch_1to1",
+            "shard": "surface",
+            "taxonomy_hash": TAXONOMY_HASH,
+            "predictions": {
+                "poi_pigking": {
+                    "channel": "poi_pigking",
+                    "kind": "poi",
+                    "max_fog_prob": 0.8,
+                    "peaks": [{"x": 1e300, "z": 0.0, "tile_x": 1, "tile_y": 1, "probability": 0.8}],
+                    "ranked_frontiers": []
+                }
+            }
+        });
+        if parse_map_predict_response(&overflow_resp, "http", "surface", 10).is_ok() {
+            return Err("oracle parser accepted f32-overflowing peak coordinate".to_owned());
         }
         Ok(())
     }) {
@@ -1141,7 +1311,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // 7. Isolated Lua sandbox strips filesystem loaders & rejects bytecode (F-043)
-    if let Err(e) = check_gate("isolated_lua_policy_sandbox", || {
+    if let Err(e) = check_gate("isolated_client_lua_sandbox", || {
         let lua = create_isolated_client_lua().map_err(|e| e.to_string())?;
         let leaked: bool = lua
             .load("return loadfile ~= nil or dofile ~= nil or io ~= nil or os ~= nil or package ~= nil or debug ~= nil")
@@ -1166,44 +1336,87 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         failures.push(e);
     }
 
-    // 8. Loopback URL & MapUNet response validation (F-002, F-044)
-    if let Err(e) = check_gate("loopback_and_oracle_response_guard", || {
-        for bad in [
-            "http://127.0.0.1@evil.example:8768",
-            "http://localhost:80@1.2.3.4:8768",
-            "http://127.0.0.1:0",
-            "http://[::1/",
-            "https://127.0.0.1:8768",
-        ] {
-            if is_loopback_http_url(bad) {
-                return Err(format!("loopback guard accepted forbidden URL: {bad}"));
-            }
+    // 8. `SimPool` & `C-ABI` `dst_pool_*` round-trip (`DstPoolObsSpec` v1.0 Final, 4 scenarios)
+    if let Err(e) = check_gate("sim_pool_and_c_abi_native_v1", || unsafe {
+        let mut spec_uninit = MaybeUninit::<DstPoolObsSpec>::uninit();
+        if dst_pool_obs_spec(spec_uninit.as_mut_ptr()) != 0 {
+            return Err("dst_pool_obs_spec failed on valid pointer".to_owned());
         }
-        let bad_resp = serde_json::json!({
-            "backend": "pytorch_1to1",
-            "shard": "surface",
-            "taxonomy_hash": "WRONG_HASH",
-            "predictions": { "poi_pigking": { "peaks": [], "ranked_frontiers": [] } }
-        });
-        if parse_map_predict_response(&bad_resp, "http", "surface", 10).is_ok() {
-            return Err("oracle parser accepted mismatched taxonomy_hash".to_owned());
+        let spec = spec_uninit.assume_init();
+        if spec != DstPoolObsSpec::native_v1()
+            || spec.verb_actions != 9
+            || spec.self_dim != 73
+            || spec.flat_obs_dim != 2313
+            || spec.flat_id_dim != 120
+            || spec.flat_mask_dim != 2250
+        {
+            return Err(format!("DstPoolObsSpec v1.0 Final mismatch: {spec:?}"));
         }
-        let good_resp = serde_json::json!({
-            "backend": "pytorch_1to1",
-            "shard": "surface",
-            "taxonomy_hash": TAXONOMY_HASH,
-            "predictions": {
-                "poi_pigking": {
-                    "channel": "poi_pigking",
-                    "kind": "poi",
-                    "max_fog_prob": 0.8,
-                    "peaks": [{"x": 1e300, "z": 0.0, "tile_x": 1, "tile_y": 1, "probability": 0.8}],
-                    "ranked_frontiers": []
-                }
+        if dst_pool_obs_spec(std::ptr::null_mut()) != -1 {
+            return Err("dst_pool_obs_spec accepted null pointer".to_owned());
+        }
+        for scenario_id in 0..4u32 {
+            let h = dst_pool_create(2, scenario_id, 42 + u64::from(scenario_id));
+            if h.is_null() {
+                return Err(format!(
+                    "dst_pool_create returned null for scenario {scenario_id}"
+                ));
             }
-        });
-        if parse_map_predict_response(&good_resp, "http", "surface", 10).is_ok() {
-            return Err("oracle parser accepted f32-overflowing peak coordinate".to_owned());
+            let obs_p = dst_pool_obs_ptr(h);
+            let id_p = dst_pool_id_ptr(h);
+            let mask_p = dst_pool_mask_ptr(h);
+            if obs_p.is_null() || id_p.is_null() || mask_p.is_null() {
+                dst_pool_destroy(h);
+                return Err("null buffer pointer from live DstPoolHandle".to_owned());
+            }
+            let acts = [NativeAction::move_only(1), NativeAction::move_only(0)];
+            let mut rews = [MaybeUninit::<f32>::uninit(); 2];
+            let mut dones = [MaybeUninit::<u8>::uninit(); 2];
+            if dst_pool_step(h, acts.as_ptr(), obs_p.cast_mut(), dones.as_mut_ptr().cast()) != -1 {
+                dst_pool_destroy(h);
+                return Err("dst_pool_step accepted aliased internal obs_ptr".to_owned());
+            }
+            if dst_pool_step(
+                h,
+                acts.as_ptr(),
+                rews.as_mut_ptr().cast(),
+                dones.as_mut_ptr().cast(),
+            ) != 0
+            {
+                dst_pool_destroy(h);
+                return Err(format!("dst_pool_step failed on scenario {scenario_id}"));
+            }
+            let obs = std::slice::from_raw_parts(obs_p, 2 * NATIVE_V1_FLAT_OBS_DIM);
+            let masks = std::slice::from_raw_parts(mask_p, 2 * NATIVE_V1_FLAT_MASK_DIM);
+            if !obs.iter().all(|v| v.is_finite()) {
+                dst_pool_destroy(h);
+                return Err("non-finite float in C-ABI obs buffer".to_owned());
+            }
+            if !masks.iter().all(|&b| b <= 1) {
+                dst_pool_destroy(h);
+                return Err("mask byte outside {0, 1} in C-ABI mask buffer".to_owned());
+            }
+            if masks[NATIVE_V1_MASK_MOVE_OFFSET] != 1 || masks[NATIVE_V1_MASK_VERB_OFFSET] != 1 {
+                dst_pool_destroy(h);
+                return Err("STOP/NONE mask not 1 in C-ABI mask buffer".to_owned());
+            }
+            if scenario_id == 2
+                && !masks[NATIVE_V1_MASK_INV_APPLY_INV_OFFSET
+                    ..NATIVE_V1_MASK_INV_APPLY_INV_OFFSET + 1024]
+                    .contains(&1)
+            {
+                dst_pool_destroy(h);
+                return Err("CavesSurvival missing legal INV_APPLY_INV fuel pair".to_owned());
+            }
+            if scenario_id == 3
+                && !masks[NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET
+                    ..NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET + 1024]
+                    .contains(&1)
+            {
+                dst_pool_destroy(h);
+                return Err("AncientGuardian missing legal INV_APPLY_WORLD fuel pair".to_owned());
+            }
+            dst_pool_destroy(h);
         }
         Ok(())
     }) {
@@ -1213,7 +1426,7 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
     if !failures.is_empty() {
         return Err(format!("{} truth-gate check(s) failed", failures.len()).into());
     }
-    println!("truth-gate: all 8 independent invariants PASSED");
+    println!("truth-gate: all 8 independent dst_native_v1 (v1.0 Final) invariants PASSED");
     Ok(())
 }
 
@@ -1226,21 +1439,9 @@ mod tests {
         for args in [
             vec![
                 "dst-sim-cli",
-                "combat-trial",
-                "--runtime",
-                "rt.lua",
-                "--weights",
-                "w.lua",
-                "--data-dir",
-                "/nonexistent",
-            ],
-            vec![
-                "dst-sim-cli",
-                "ag-trial",
-                "--runtime",
-                "rt.lua",
-                "--weights",
-                "w.lua",
+                "native-trial",
+                "--scenario",
+                "spider-combat",
                 "--data-dir",
                 "/nonexistent",
             ],
@@ -1263,27 +1464,12 @@ mod tests {
             );
         }
 
-        // Passing --data-dir together with --scripts-zip parses cleanly across all 3 subcommands.
         for args in [
             vec![
                 "dst-sim-cli",
-                "combat-trial",
-                "--runtime",
-                "rt.lua",
-                "--weights",
-                "w.lua",
-                "--scripts-zip",
-                "scripts.zip",
-                "--data-dir",
-                "/some/data",
-            ],
-            vec![
-                "dst-sim-cli",
-                "ag-trial",
-                "--runtime",
-                "rt.lua",
-                "--weights",
-                "w.lua",
+                "native-trial",
+                "--scenario",
+                "ancient-guardian",
                 "--scripts-zip",
                 "scripts.zip",
                 "--data-dir",
@@ -1304,6 +1490,45 @@ mod tests {
                 Cli::try_parse_from(&args).is_ok(),
                 "F-076: --data-dir with --scripts-zip must parse cleanly for {args:?}"
             );
+        }
+    }
+
+    #[test]
+    fn native_trial_cli_parses_all_scenarios() {
+        for (raw, expected) in [
+            ("overworld-survival", CliScenario::OverworldSurvival),
+            ("spider-combat", CliScenario::SpiderCombat),
+            ("caves-survival", CliScenario::CavesSurvival),
+            ("ancient-guardian", CliScenario::AncientGuardian),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "dst-sim-cli",
+                "native-trial",
+                "--scenario",
+                raw,
+                "--steps",
+                "25",
+                "--seed",
+                "99",
+                "--latency-ms",
+                "120.5",
+            ])
+            .unwrap_or_else(|e| panic!("failed parsing native-trial --scenario {raw}: {e}"));
+            match parsed.command {
+                Commands::NativeTrial {
+                    scenario,
+                    steps,
+                    seed,
+                    latency_ms,
+                    ..
+                } => {
+                    assert_eq!(scenario, expected);
+                    assert_eq!(steps, 25);
+                    assert_eq!(seed, 99);
+                    assert!((latency_ms - 120.5).abs() < 1e-4);
+                }
+                _ => panic!("expected Commands::NativeTrial"),
+            }
         }
     }
 

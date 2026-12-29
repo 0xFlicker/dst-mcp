@@ -1,19 +1,26 @@
-//! Real-simulation zero-cheat adapter bridging `dst_sim::Simulation` to `dst-rl`:
+//! Real-simulation zero-cheat adapter bridging `dst_sim::Simulation` to **DST Native RL v1**
+//! (`dst_native_v1` **v1.0 Final**):
 //!
-//! 1. [`extract_zero_cheat_view`]: projects live authoritative `Simulation` state into a strict
-//!    client-observable [`ZeroCheatView`] (enforcing `CanEntitySeeTarget` darkness/vision gating,
-//!    `MapExplorer` fog-of-war gating, and structural omission of mob HP, combat cooldowns, and
-//!    internal StateGraph/Brain state).
-//! 2. [`dispatch_client_rpc`]: converts client-originated [`ClientRpc`] commands (after
-//!    Lag-Comp-OFF FIFO [`RpcDelayQueue`] delivery and `64.0u` click clamping) into native
-//!    `dst_sim::SimRpc` / DST `BufferedAction` calls on `ThePlayer`.
-//! 3. End-to-end Gate T6 rollout runners driving unmodified `dst-mcp` `combat_lua_runtime.lua`,
-//!    `ag_lua_runtime.lua`, and `MapOracle` (`LuaMobileUNetOracle` / `HttpMapUNetOracle`) against
-//!    real `dst_sim::Simulation` instances with optional `DSTRPL01` `.dstreplay` export.
+//! 1. [`extract_native_zero_cheat_view`]: projects live authoritative `Simulation` state into a
+//!    strict client-observable [`ZeroCheatView`] with 32 engine-derived inventory slots
+//!    (`hands`/`head`/`body` + 15 main + 14 overflow), 2-tier priority-sorted up to 32 strictly
+//!    client-visible replicated entities (darkness/light-radius + `has_nightvision` gated, zero
+//!    hidden mob HP/timers/brain state/unreplicated ground `fuel_pct`), up to 24 dynamic
+//!    `AllRecipes`/`builder` recipes, 9-verb legal [`NativeActionMasks`] (splitting instant
+//!    `InvEquip` from buffered `InvUse`), `TaskConditioning`, 20u `clr8`/`light8`/`web8` rays,
+//!    and fog-gated `MapExplorer` tiles/POIs.
+//! 2. [`client_rpc_to_sim_rpc`] & [`dispatch_client_rpc`]: converts typed, GUID-addressed
+//!    [`ClientRpc`] commands (after Lag-Comp-OFF FIFO [`RpcDelayQueue`] delivery and `64.0u`
+//!    click clamping) directly into native `dst_sim::SimRpc` commands (ZERO `EvalLua` hacks!).
+//! 3. Scenario spawners ([`spawn_native_sim_world`], [`spawn_mapunet_sim_world_with_options`]),
+//!    native rollout driver ([`run_native_sim_trial`]), MapUNet exploration driver
+//!    ([`run_mapunet_sim_trial`]), and real DST Overworld/Caves save loader
+//!    ([`run_dst_save_session`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
 use dst_anim::AnimCatalog;
 use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
@@ -23,19 +30,20 @@ use dst_sim::replay_bridge::{build_static_world, shard_to_replay};
 use dst_sim::{PhysicsBackendKind, SimConfig, SimPopulationMode, SimRpc, Simulation, WorldInput};
 use dst_world::{load_dst_save, lua_table, world_tiles, PopulationMode, ShardKind, WorldSource};
 use mlua::Table;
-use serde_json::Value as JsonValue;
+use serde::{Deserialize, Serialize};
 
 use crate::error::RlError;
 use crate::latency::{
-    clamp_click_to_range, try_translate_ag_action, try_translate_combat_action, ClientRpc,
-    LatencyConfig, ObsDelayRing, RpcDelayQueue,
+    translate_native_action, ClientRpc, LatencyConfig, NativeAction, ObsDelayRing, RpcDelayQueue,
+    MAX_CLICK_RANGE,
 };
-use crate::lua_policy::{AgLuaPolicy, CombatLuaPolicy};
 use crate::map_oracle::{MapOracle, MapPredictRequest, VisitedBranch};
 use crate::zero_cheat::{
-    ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem, ClientInventorySnap,
-    ClientLootSnap, ClientPlayerSnap, ClientWitnessedPoi, ClientWorldEnv, LocalObstacle,
-    ZeroCheatView, DEFAULT_ENTITY_OBS_RANGE,
+    ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap, ClientWitnessedPoi,
+    ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
+    NativeActionMasks, PrimaryActionKind, TaskConditioning, ZeroCheatView,
+    DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS,
+    NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_SCHEMA_VERSION,
 };
 
 /// Client-side memory of static POIs that Wilson actually observed within client vision range
@@ -64,10 +72,52 @@ impl WitnessedPoiMemory {
     }
 }
 
-/// Summary metrics returned by [`run_combat_sim_trial`] and [`run_ag_sim_trial`].
+/// Canonical built-in training & evaluation scenarios for `dst_native_v1`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NativeScenario {
+    #[default]
+    OverworldSurvival = 0,
+    SpiderCombat = 1,
+    CavesSurvival = 2,
+    AncientGuardian = 3,
+}
+
+impl NativeScenario {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::OverworldSurvival),
+            1 => Some(Self::SpiderCombat),
+            2 => Some(Self::CavesSurvival),
+            3 => Some(Self::AncientGuardian),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OverworldSurvival => "overworld_survival",
+            Self::SpiderCombat => "spider_combat",
+            Self::CavesSurvival => "caves_survival",
+            Self::AncientGuardian => "ancient_guardian",
+        }
+    }
+
+    #[inline]
+    pub const fn shard(self) -> ShardKind {
+        match self {
+            Self::OverworldSurvival | Self::SpiderCombat => ShardKind::Surface,
+            Self::CavesSurvival | Self::AncientGuardian => ShardKind::Caves,
+        }
+    }
+}
+
+/// Summary metrics returned by [`run_native_sim_trial`].
 #[derive(Clone, Debug)]
-pub struct SimTrialSummary {
-    pub policy_schema: String,
+pub struct NativeSimTrialSummary {
+    pub schema_version: String,
     pub steps_run: u32,
     pub ticks_run: u64,
     pub rpcs_enqueued: usize,
@@ -77,9 +127,8 @@ pub struct SimTrialSummary {
     pub player_start_pos: [f32; 2],
     pub player_end_pos: [f32; 2],
     pub player_alive: bool,
-    pub visible_mobs_start: usize,
-    pub visible_mobs_end: usize,
-    pub overlap_threat_steps: u32,
+    pub visible_entities_start: usize,
+    pub visible_entities_end: usize,
     pub mean_policy_ms: f64,
     pub replay_path: Option<PathBuf>,
 }
@@ -103,120 +152,79 @@ pub struct MapUNetSimSummary {
     pub replay_path: Option<PathBuf>,
 }
 
-fn read_item_percent(item: &Table) -> f32 {
-    let Ok(cmps) = item.raw_get::<Table>("components") else {
-        return 1.0;
-    };
-    if let Ok(armor) = cmps.raw_get::<Table>("armor") {
-        if let (Ok(c), Ok(m)) = (armor.get::<f64>("condition"), armor.get::<f64>("maxcondition")) {
-            if m > 0.0 {
-                return (c / m).clamp(0.0, 1.0) as f32;
-            }
-        }
-    }
-    if let Ok(fu) = cmps.raw_get::<Table>("finiteuses") {
-        if let (Ok(c), Ok(t)) = (fu.get::<f64>("current"), fu.get::<f64>("total")) {
-            if t > 0.0 {
-                return (c / t).clamp(0.0, 1.0) as f32;
-            }
-        }
-    }
-    if let Ok(fueled) = cmps.raw_get::<Table>("fueled") {
-        if let (Ok(c), Ok(m)) = (fueled.get::<f64>("currentfuel"), fueled.get::<f64>("maxfuel")) {
-            if m > 0.0 {
-                return (c / m).clamp(0.0, 1.0) as f32;
-            }
-        }
-    }
-    if let Ok(perish) = cmps.raw_get::<Table>("perishable") {
-        if let (Ok(c), Ok(m)) = (
-            perish.get::<f64>("perishremainingtime"),
-            perish.get::<f64>("perishtime"),
-        ) {
-            if m > 0.0 {
-                return (c / m).clamp(0.0, 1.0) as f32;
-            }
-        }
-    }
-    1.0
-}
-
-fn read_stack_size(item: &Table) -> u32 {
-    item.raw_get::<Table>("components")
-        .ok()
-        .and_then(|c| c.raw_get::<Table>("stackable").ok())
-        .and_then(|s| s.get::<u32>("stacksize").ok())
-        .unwrap_or(1)
-}
-
+#[inline]
 fn has_tag_fast(st: &HostState, rec_tags: &dst_core::TagSet, name: &str) -> bool {
     st.tags.lookup(name).is_some_and(|tid| rec_tags.contains(tid))
 }
 
-fn is_pillar_prefab(prefab: &str) -> bool {
-    matches!(
-        prefab,
-        "pillar_ruins"
-            | "pillar_cave"
-            | "pillar_cave_rock"
-            | "pillar_algae"
-            | "pillar_stalactite"
-            | "ruins_statue_head"
-            | "ruins_statue_mage"
-    )
+/// Strictly client-replicated fuel acceptance derived SOLELY from DST `<FUELTYPE>_fueled`
+/// network tags (`scripts/components/fueled.lua:45-60`), NEVER reading unreplicated ground
+/// `components.fueled` fields (`currentfuel`/`maxfuel`).
+#[inline]
+fn accepts_fuel_type_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> FuelTypeKind {
+    if has_tag_fast(st, rec_tags, "BURNABLE_fueled")
+        || has_tag_fast(st, rec_tags, "CHEMICAL_fueled")
+    {
+        FuelTypeKind::Burnable
+    } else if has_tag_fast(st, rec_tags, "CAVE_fueled") {
+        FuelTypeKind::Cave
+    } else if has_tag_fast(st, rec_tags, "NIGHTMARE_fueled") {
+        FuelTypeKind::Nightmare
+    } else if has_tag_fast(st, rec_tags, "WORMLIGHT_fueled")
+        || has_tag_fast(st, rec_tags, "ONEMANBAND_fueled")
+        || has_tag_fast(st, rec_tags, "PIGTORCH_fueled")
+        || has_tag_fast(st, rec_tags, "LIGHTER_fueled")
+        || has_tag_fast(st, rec_tags, "MAGIC_fueled")
+    {
+        FuelTypeKind::Other
+    } else {
+        FuelTypeKind::None
+    }
 }
 
-fn is_shadow_prefab(prefab: &str) -> bool {
-    matches!(
-        prefab,
-        "crawlinghorror" | "terrorbeak" | "crawlingnightmare" | "nightmarebeak"
-    )
+/// Strictly client-replicated ground machine toggle action (`TURNON`/`TURNOFF`) mirroring
+/// `scripts/componentactions.lua:535-552` purely from public network tags.
+#[inline]
+fn machine_toggle_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> Option<&'static str> {
+    if has_tag_fast(st, rec_tags, "enabled")
+        && !has_tag_fast(st, rec_tags, "cooldown")
+        && !has_tag_fast(st, rec_tags, "fueldepleted")
+        && !has_tag_fast(st, rec_tags, "alwayson")
+        && !has_tag_fast(st, rec_tags, "emergency")
+    {
+        if has_tag_fast(st, rec_tags, "turnedon") {
+            Some("TURNOFF")
+        } else {
+            Some("TURNON")
+        }
+    } else {
+        None
+    }
 }
 
-fn is_tentacle_prefab(prefab: &str) -> bool {
-    matches!(prefab, "tentacle" | "bigshadowtentacle")
+#[inline]
+fn is_client_attack_anim(anim: &str) -> bool {
+    anim.starts_with("atk")
+        || anim.starts_with("jump_atk")
+        || anim == "gore"
+        || anim == "bite"
+        || anim == "leap_attack"
 }
 
-fn is_known_mob_prefab(prefab: &str) -> bool {
-    matches!(
-        prefab,
-        "minotaur"
-            | "spider"
-            | "spider_warrior"
-            | "spider_hider"
-            | "spider_spitter"
-            | "spider_dropper"
-            | "spider_moon"
-            | "spiderqueen"
-            | "hound"
-            | "firehound"
-            | "icehound"
-            | "beefalo"
-            | "tallbird"
-            | "rook"
-            | "rook_nightmare"
-            | "knight"
-            | "knight_nightmare"
-            | "bishop"
-            | "bishop_nightmare"
-            | "pigman"
-            | "bunnyman"
-            | "merm"
-            | "monkey"
-            | "slurper"
-            | "bat"
-            | "frog"
-            | "mosquito"
-            | "bee"
-            | "killerbee"
-            | "koalefant_summer"
-            | "koalefant_winter"
-            | "deerclops"
-            | "bearger"
-            | "dragonfly"
-            | "moose"
-            | "klaus"
-    )
+/// Auxiliary engine-derived item capabilities used strictly to compute exact legal `INV_APPLY_*`
+/// masks without hardcoding item names or leaking extra observation dimensions.
+#[derive(Clone, Copy, Debug, Default)]
+struct InvAuxCaps {
+    is_cookable: bool,
+    can_repair: bool,
+    can_be_repaired: bool,
+}
+
+/// Auxiliary engine-derived world entity capabilities used strictly to compute exact legal
+/// `WORLD_*` / `INV_APPLY_WORLD` masks.
+#[derive(Clone, Copy, Debug, Default)]
+struct EntAuxCaps {
+    is_trader: bool,
 }
 
 fn is_verified_light_owner_prefab(prefab: &str) -> bool {
@@ -263,84 +271,35 @@ fn is_verified_light_owner_prefab(prefab: &str) -> bool {
         || prefab.starts_with("cavelight")
 }
 
-fn is_light_or_hazard_prefab(prefab: &str) -> bool {
-    matches!(
-        prefab,
-        "lantern"
-            | "torch"
-            | "campfire"
-            | "firepit"
-            | "coldfire"
-            | "coldfirepit"
-            | "nightlight"
-            | "starstaff_light"
-            | "stafflight"
-            | "staffcoldlight"
-            | "sporecloud"
-            | "eyeturret"
-            | "shadowmeteor"
-            | "groundpoundring_fx"
-    )
-}
-
-fn is_solid_obstacle_prefab(prefab: &str) -> bool {
-    is_pillar_prefab(prefab)
-        || prefab.starts_with("evergreen")
-        || prefab.starts_with("deciduoustree")
-        || prefab.starts_with("twiggytree")
-        || prefab.starts_with("rock")
-        || prefab.starts_with("wall_")
-        || prefab.starts_with("statue")
-}
-
-fn is_client_attack_anim(anim: &str) -> bool {
-    anim.starts_with("atk")
-        || anim.starts_with("jump_atk")
-        || anim == "gore"
-        || anim == "bite"
-        || anim == "leap_attack"
-}
-
-fn client_can_build(builder: &Table, recipe_name: &str) -> bool {
-    builder
-        .get::<mlua::Function>("CanBuild")
-        .ok()
-        .and_then(|f| f.call::<bool>((builder.clone(), recipe_name)).ok())
-        .unwrap_or(false)
-}
-
 /// Projects authoritative `dst_sim::Simulation` state into a strict zero-cheat [`ZeroCheatView`]
-/// for `player_guid`.
+/// conforming 100% to **DST Native RL v1 (`dst_native_v1` v1.0 Final)**.
 ///
 /// # Anti-Cheat Guarantees
-/// - Only reads Wilson's own replicated state (position, velocity, vitals, equipment, inventory,
-///   craftability, own animation, own light exposure).
-/// - Excludes `Entity:Hide()` (`!rec.visible`), `INLIMBO`, and `CLASSIFIED` entities before any
-///   actor record or POI is produced (`F-004`).
-/// - Every nearby entity is filtered through [`ZeroCheatView::can_see_point`] (`CanEntitySeeTarget`
-///   darkness/vision formula) and truncated to [`DEFAULT_ENTITY_OBS_RANGE`] (`48.0u`).
-/// - Reads `is_targeting_player` exclusively from `replica.combat:GetTarget()`, never falling back
-///   to authoritative `components.combat.target` (`F-005`).
-/// - **NEVER** reads mob `components.health`, combat cooldowns, internal StateGraph names/timers,
-///   Brain state, or raw `sim.hydrated_entities()`.
-/// - `revealed_tiles` and `witnessed_pois` are gated strictly by `st.map_explorer.is_tile_seeable`
+/// - Only reads Wilson's own vitals, status flags, `has_nightvision` (`molehat`), 32 inventory
+///   slots (`hands`/`head`/`body` + 15 main + 14 overflow), and dynamic recipe buildability
+///   (`AllRecipes` + `builder`).
+/// - Excludes non-networked (`!rec.has_network`), hidden (`!rec.visible`), `INLIMBO`, `CLASSIFIED`,
+///   `FX`, and `DECOR` entities before any entity record or POI is produced (`F-004`).
+/// - Every world entity is gated strictly by [`DEFAULT_ENTITY_OBS_RANGE`] (`48.0u`) AND
+///   [`ZeroCheatView::can_see_point_with_nv`] (`CanEntitySeeTarget` darkness/vision + nightvision
+///   formula), ranked by 2-tier engine-native priority (`ZeroCheatView::entity_priority_tier`),
+///   then ascending 3D distance and deterministic GUID tie-break, before truncating to `32`.
+/// - `is_aggroed` comes strictly from replicated `replica.combat:GetTarget() == ThePlayer`
+///   (`combat._target` net_entity), and ground `accepts_fuel_type` comes strictly from replicated
+///   `<FUELTYPE>_fueled` network tags.
+/// - **NEVER** reads mob `components.health`, combat cooldowns, `components.combat.target`,
+///   ground `components.fueled` (`fuel_pct`), internal StateGraph timers, Brain state, or raw
+///   `sim.hydrated_entities()`.
+/// - `revealed_tiles` and `witnessed_pois` are gated strictly by `MapExplorer::is_tile_seeable`
 ///   and actual client entity visibility (`F-004`).
-pub fn extract_zero_cheat_view(
-    sim: &Simulation,
-    player_guid: Guid,
-) -> Result<ZeroCheatView, RlError> {
-    extract_zero_cheat_view_with_memory(sim, player_guid, None)
-}
-
-/// Same as [`extract_zero_cheat_view`], optionally updating and merging a client-side
-/// [`WitnessedPoiMemory`] of static POIs that Wilson actually saw inside vision range.
-pub fn extract_zero_cheat_view_with_memory(
+pub fn extract_native_zero_cheat_view(
     sim: &Simulation,
     player_guid: Guid,
     mut poi_memory: Option<&mut WitnessedPoiMemory>,
+    darkness_ticks: u32,
+    task: TaskConditioning,
 ) -> Result<ZeroCheatView, RlError> {
     let lua = sim.host().lua();
-    let ents_tbl: Table = lua.globals().raw_get("Ents")?;
     let st = sim.host().state().borrow();
 
     let Some(p_rec) = st.entities.get(player_guid).filter(|r| r.valid) else {
@@ -350,312 +309,516 @@ pub fn extract_zero_cheat_view_with_memory(
         )));
     };
 
+    let tick = st.clock.tick;
+    let world_guid = sim.world_summary().world_guid;
     let player_pos = st.entities.world_position(player_guid);
     let player_vel = p_rec
         .physics_body
         .map(|bh| st.physics.get_velocity(bh))
         .unwrap_or(Vec3::ZERO);
-    let (p_anim, p_anim_frame) = match p_rec.anim_state.as_ref() {
-        Some(a) => (
-            st.anim_catalog
-                .anim_name(a.current_anim_hash)
-                .unwrap_or("")
-                .to_owned(),
-            a.get_current_animation_frame(&st.anim_catalog),
-        ),
-        None => (String::new(), 0),
-    };
-
-    let light_val = st.lights.get_light_at_point(player_pos);
-    let in_light = st
+    let player_rot_deg = p_rec.rotation_deg;
+    let player_light_val = st.lights.get_light_at_point(player_pos);
+    let player_in_light = st
         .lights
         .watcher(player_guid)
         .map(|w| w.in_light)
-        .unwrap_or(light_val > 0.075);
-    let on_road = st.roads.is_on_road(&st.map, player_pos.x, player_pos.z);
-    let on_web = st.creep.on_creep(&st.map, player_pos.x, player_pos.z);
+        .unwrap_or(player_light_val > 0.05);
+    let player_on_web = st.creep.on_creep(&st.map, player_pos.x, player_pos.z);
+    let player_on_road = st.roads.is_on_road(&st.map, player_pos.x, player_pos.z);
+    let player_moving = player_vel.length_sq_xz() > 0.04;
+    let player_busy = has_tag_fast(&st, &p_rec.tags, "busy");
+    let player_attacking = has_tag_fast(&st, &p_rec.tags, "attack");
+    let player_is_ghost = has_tag_fast(&st, &p_rec.tags, "playerghost");
+    let player_frozen = has_tag_fast(&st, &p_rec.tags, "frozen");
+    let player_fire_dmg = has_tag_fast(&st, &p_rec.tags, "fire");
+    let player_electrocuted = has_tag_fast(&st, &p_rec.tags, "electrocuted");
+    let is_caves = sim.world_summary().shard == ShardKind::Caves;
 
-    let shard_kind = sim.world_summary().shard;
-    let is_caves = matches!(shard_kind, ShardKind::Caves);
-    let shard_name = match shard_kind {
-        ShardKind::Caves => "caves",
-        ShardKind::Surface | ShardKind::Arena => "surface",
-    };
+    // -------------------------------------------------------------------------
+    // 1. Batch-extract local player vitals, 32 inventory slots, world env, and up to 24 recipes
+    //    directly from DST Lua components (ZERO hardcoded food/item whitelists!).
+    // -------------------------------------------------------------------------
+    let lua_batch: Table = lua
+        .load(
+            r#"
+            local pguid = ...
+            local p = Ents[pguid]
+            local out = {
+                hp = 150, hp_max = 150, alive = true,
+                hunger = 150, hunger_max = 150,
+                sanity = 200, sanity_max = 200,
+                wet_pct = 0, temp = 25,
+                has_active_item = false,
+                free_main = 15, free_overflow = 0, has_overflow = false,
+                is_day = true, is_dusk = false, is_night = false,
+                time_in_phase = 0, cycles = 0, season_idx = 0, is_raining = false,
+                inv = {},
+                recipes = {},
+            }
 
-    let (day, phase, nightmare_phase, is_fullmoon) = lua
-        .globals()
-        .raw_get::<Table>("TheWorld")
-        .ok()
-        .and_then(|w| w.raw_get::<Table>("state").ok())
-        .map(|ws| {
-            let cycles = ws.raw_get::<u32>("cycles").unwrap_or(0);
-            let ph = ws
-                .raw_get::<String>("phase")
-                .unwrap_or_else(|_| if is_caves { "night" } else { "day" }.to_owned());
-            let nm = ws
-                .raw_get::<String>("nightmarephase")
-                .unwrap_or_else(|_| "calm".to_owned());
-            let fm = ws.raw_get::<bool>("isfullmoon").unwrap_or(false);
-            (cycles + 1, ph, nm, fm)
-        })
-        .unwrap_or_else(|| {
-            (
-                1,
-                if is_caves { "night" } else { "day" }.to_owned(),
-                "calm".to_owned(),
-                false,
-            )
-        });
+            if TheWorld and TheWorld.state then
+                local ws = TheWorld.state
+                local phase = tostring(ws.phase or "day")
+                out.is_day = (phase == "day" or phase == "caveday")
+                out.is_dusk = (phase == "dusk" or phase == "cavedusk")
+                out.is_night = (phase == "night" or phase == "cavenight")
+                out.time_in_phase = tonumber(ws.timeinphase) or 0
+                out.cycles = tonumber(ws.cycles) or 0
+                local season = tostring(ws.season or "autumn")
+                if season == "winter" then out.season_idx = 1
+                elseif season == "spring" then out.season_idx = 2
+                elseif season == "summer" then out.season_idx = 3
+                else out.season_idx = 0 end
+                out.is_raining = (ws.israining == true)
+            end
 
-    let world_env = ClientWorldEnv {
-        sim_t: st.clock.time() as f32,
-        tick: st.clock.tick,
-        day: day as f32,
-        shard: shard_name.to_owned(),
-        is_caves,
-        phase,
-        nightmare_phase,
-        is_fullmoon,
-    };
+            if not (p and p:IsValid()) then
+                return out
+            end
 
-    let mut player = ClientPlayerSnap {
-        guid: player_guid,
-        x: player_pos.x,
-        z: player_pos.z,
-        vx: player_vel.x,
-        vz: player_vel.z,
-        rot_deg: p_rec.rotation_deg,
-        in_light,
-        light_val,
-        on_road,
-        on_web,
-        anim: p_anim,
-        anim_frame: p_anim_frame,
-        moving: player_vel.length_sq_xz() > 0.04,
-        ..ClientPlayerSnap::default()
-    };
+            local cmps = p.components or {}
+            if cmps.health then
+                out.hp = tonumber(cmps.health.currenthealth) or 0
+                out.hp_max = tonumber(cmps.health.maxhealth) or 150
+                out.alive = not (cmps.health.IsDead and cmps.health:IsDead() or out.hp <= 0)
+            end
+            if cmps.hunger then
+                out.hunger = tonumber(cmps.hunger.current) or 0
+                out.hunger_max = tonumber(cmps.hunger.max) or 150
+            end
+            if cmps.sanity then
+                out.sanity = tonumber(cmps.sanity.current) or 0
+                out.sanity_max = tonumber(cmps.sanity.max) or 200
+            end
+            if cmps.moisture then
+                local m = tonumber(cmps.moisture.moisture) or 0
+                local mm = tonumber(cmps.moisture.maxmoisture) or 100
+                if mm > 0 then out.wet_pct = math.max(0, math.min(1, m / mm)) end
+            end
+            if cmps.temperature then
+                out.temp = tonumber(cmps.temperature.current) or 25
+            end
 
-    // Player's own client-replicated vitals, tags, equipment, inventory, and craftability.
-    let mut player_lua_inst: Option<Table> = None;
-    if let Ok(inst) = ents_tbl.raw_get::<Table>(player_guid.0) {
-        if let Ok(sg) = inst.raw_get::<Table>("sg") {
-            if let Ok(has_st) = sg.get::<mlua::Function>("HasStateTag") {
-                player.busy = has_st.call::<bool>((sg.clone(), "busy")).unwrap_or(false);
-                player.attacking = has_st.call::<bool>((sg.clone(), "attack")).unwrap_or(false);
-                if has_st.call::<bool>((sg.clone(), "moving")).unwrap_or(false) {
-                    player.moving = true;
+            local function read_pct(it)
+                local ic = it.components or {}
+                if ic.armor and ic.armor.maxcondition and ic.armor.maxcondition > 0 then
+                    return math.max(0, math.min(1, (ic.armor.condition or 0) / ic.armor.maxcondition))
+                end
+                if ic.finiteuses and ic.finiteuses.total and ic.finiteuses.total > 0 then
+                    return math.max(0, math.min(1, (ic.finiteuses.current or 0) / ic.finiteuses.total))
+                end
+                if ic.fueled and ic.fueled.maxfuel and ic.fueled.maxfuel > 0 then
+                    return math.max(0, math.min(1, (ic.fueled.currentfuel or 0) / ic.fueled.maxfuel))
+                end
+                if ic.perishable and ic.perishable.perishtime and ic.perishable.perishtime > 0 then
+                    return math.max(0, math.min(1, (ic.perishable.perishremainingtime or 0) / ic.perishable.perishtime))
+                end
+                return 1.0
+            end
+
+            local function extract_item(it, slot_idx, slot_kind_u8)
+                if not (it and it:IsValid()) then return nil end
+                local ic = it.components or {}
+                local count = 1
+                local max_stack = 1
+                if ic.stackable then
+                    count = tonumber(ic.stackable.stacksize) or 1
+                    max_stack = tonumber(ic.stackable.maxsize) or 1
+                end
+
+                local is_edible = false
+                local food_type = ""
+                local is_meat_aggro = false
+                local is_fast_eat = false
+                local eat_hp, eat_hunger, eat_sanity = 0, 0, 0
+                local can_eat = false
+                if ic.edible then
+                    is_edible = true
+                    local ed = ic.edible
+                    food_type = tostring(ed.foodtype or "")
+                    is_meat_aggro = (FOODTYPE and ed.foodtype == FOODTYPE.MEAT) or (food_type == "MEAT")
+                    is_fast_eat = (it.HasTag and it:HasTag("quickeat"))
+                        or (FOODTYPE and ed.foodtype == FOODTYPE.GOODIES)
+                        or (food_type == "GOODIES")
+                    local ok_h, vh = pcall(function() return ed.GetHealth and ed:GetHealth(p) or ed.healthvalue end)
+                    local ok_u, vu = pcall(function() return ed.GetHunger and ed:GetHunger(p) or ed.hungervalue end)
+                    local ok_s, vs = pcall(function() return ed.GetSanity and ed:GetSanity(p) or ed.sanityvalue end)
+                    eat_hp = (ok_h and tonumber(vh)) or tonumber(ed.healthvalue) or 0
+                    eat_hunger = (ok_u and tonumber(vu)) or tonumber(ed.hungervalue) or 0
+                    eat_sanity = (ok_s and tonumber(vs)) or tonumber(ed.sanityvalue) or 0
+                    if cmps.eater and cmps.eater.CanEat then
+                        local ok_ce, ce = pcall(function() return cmps.eater:CanEat(it) end)
+                        can_eat = ok_ce and (ce == true)
+                    else
+                        can_eat = true
+                    end
+                end
+
+                local healer_hp = 0
+                if ic.healer then
+                    healer_hp = tonumber(ic.healer.health) or 0
+                end
+
+                local is_equippable = false
+                local equip_slot = ""
+                local speed_mult = 1.0
+                if ic.equippable then
+                    is_equippable = true
+                    equip_slot = tostring(ic.equippable.equipslot or "")
+                    speed_mult = tonumber(ic.equippable.walkspeedmult) or 1.0
+                end
+
+                local weapon_dmg, weapon_range = 0, 0
+                if ic.weapon then
+                    if type(ic.weapon.damage) == "number" then
+                        weapon_dmg = ic.weapon.damage
+                    elseif ic.weapon.GetDamage then
+                        local ok_d, vd = pcall(function() return ic.weapon:GetDamage(p, nil) end)
+                        if ok_d and type(vd) == "number" then weapon_dmg = vd end
+                    end
+                    weapon_range = tonumber(ic.weapon.hitrange or ic.weapon.attackrange) or 0
+                end
+
+                local armor_absorb = 0
+                if ic.armor then
+                    armor_absorb = tonumber(ic.armor.absorb_percent) or 0
+                end
+
+                local tool_mask = 0
+                if ic.tool and ic.tool.actions and ACTIONS then
+                    if ACTIONS.CHOP and ic.tool.actions[ACTIONS.CHOP] then tool_mask = tool_mask + 1 end
+                    if ACTIONS.MINE and ic.tool.actions[ACTIONS.MINE] then tool_mask = tool_mask + 2 end
+                    if ACTIONS.DIG and ic.tool.actions[ACTIONS.DIG] then tool_mask = tool_mask + 4 end
+                    if ACTIONS.HAMMER and ic.tool.actions[ACTIONS.HAMMER] then tool_mask = tool_mask + 8 end
+                    if ACTIONS.NET and ic.tool.actions[ACTIONS.NET] then tool_mask = tool_mask + 16 end
+                end
+
+                local light_active = false
+                local light_radius = 0
+                local l_comp = it.Light
+                if (not l_comp or not l_comp:IsEnabled()) and it._light and it._light:IsValid() and it._light.Light then
+                    l_comp = it._light.Light
+                end
+                if l_comp and l_comp:IsEnabled() then
+                    light_active = true
+                    light_radius = tonumber(l_comp:GetCalculatedRadius()) or 0
+                end
+
+                local fuel_type = ""
+                local fuel_value = 0
+                if ic.fuel then
+                    fuel_type = tostring(ic.fuel.fueltype or "")
+                    fuel_value = tonumber(ic.fuel.fuelvalue) or 0
+                end
+                local accepts_fuel_type = ""
+                if ic.fueled and ic.fueled.accepting then
+                    accepts_fuel_type = tostring(ic.fueled.fueltype or "")
+                end
+
+                local has_nightvision = (it.HasTag and it:HasTag("nightvision")) == true
+
+                -- Instant equip/unequip action (`INV_EQUIP`, move active).
+                local equip_action = ""
+                if slot_idx < 3 and is_equippable then
+                    equip_action = "UNEQUIP"
+                elseif is_equippable then
+                    equip_action = "EQUIP"
+                end
+
+                -- Buffered item use/toggle action (`INV_USE`, move inactive), mirroring
+                -- `componentactions.lua:2768-2781` for toggleable held machines (`lantern`).
+                local use_action = ""
+                if is_edible and can_eat then
+                    use_action = "EAT"
+                elseif healer_hp > 0 then
+                    use_action = "HEAL"
+                elseif ic.instrument then
+                    use_action = "PLAY"
+                elseif ic.book then
+                    use_action = "READ"
+                elseif ic.spellcaster then
+                    use_action = "CASTSPELL"
+                elseif ic.machine and it.HasTag
+                    and it:HasTag("enabled")
+                    and not it:HasTag("cooldown")
+                    and not it:HasTag("fueldepleted")
+                    and not it:HasTag("alwayson")
+                    and not it:HasTag("emergency")
+                    and not it:HasTag("groundonlymachine")
+                    and (not is_equippable or slot_idx < 3)
+                then
+                    use_action = it:HasTag("turnedon") and "TURNOFF" or "TURNON"
+                end
+
+                return {
+                    slot = slot_idx,
+                    slot_kind = slot_kind_u8,
+                    guid = it.GUID,
+                    prefab = tostring(it.prefab or ""),
+                    count = count,
+                    max_stack = max_stack,
+                    pct = read_pct(it),
+                    is_edible = is_edible,
+                    food_type = food_type,
+                    is_meat_aggro = is_meat_aggro,
+                    is_fast_eat = is_fast_eat,
+                    eat_hp = eat_hp,
+                    eat_hunger = eat_hunger,
+                    eat_sanity = eat_sanity,
+                    healer_hp = healer_hp,
+                    is_equippable = is_equippable,
+                    equip_slot = equip_slot,
+                    weapon_dmg = weapon_dmg,
+                    weapon_range = weapon_range,
+                    armor_absorb = armor_absorb,
+                    speed_mult = speed_mult,
+                    tool_mask = tool_mask,
+                    light_active = light_active,
+                    light_radius = light_radius,
+                    fuel_type = fuel_type,
+                    fuel_value = fuel_value,
+                    accepts_fuel_type = accepts_fuel_type,
+                    has_nightvision = has_nightvision,
+                    equip_action = equip_action,
+                    use_action = use_action,
+                    is_cookable = (ic.cookable ~= nil),
+                    can_repair = (ic.repairer ~= nil),
+                    can_be_repaired = (ic.repairable ~= nil),
                 }
-            }
-        }
-        player.is_ghost = has_tag_fast(&st, &p_rec.tags, "playerghost");
-        if has_tag_fast(&st, &p_rec.tags, "busy") {
-            player.busy = true;
-        }
-        if has_tag_fast(&st, &p_rec.tags, "attack") {
-            player.attacking = true;
-        }
+            end
 
-        if let Ok(cmps) = inst.raw_get::<Table>("components") {
-            if let Ok(hp) = cmps.raw_get::<Table>("health") {
-                player.hp = hp.get::<f64>("currenthealth").unwrap_or(150.0) as f32;
-                player.hp_max = hp.get::<f64>("maxhealth").unwrap_or(150.0) as f32;
-                player.alive = player.hp > 0.0 && !player.is_ghost;
-            }
-            if let Ok(hun) = cmps.raw_get::<Table>("hunger") {
-                player.hunger = hun.get::<f64>("current").unwrap_or(150.0) as f32;
-            }
-            if let Ok(san) = cmps.raw_get::<Table>("sanity") {
-                player.sanity = san.get::<f64>("current").unwrap_or(200.0) as f32;
-                player.sanity_max = san.get::<f64>("max").unwrap_or(200.0) as f32;
-            }
-            if let Ok(moist) = cmps.raw_get::<Table>("moisture") {
-                let m = moist.get::<f64>("moisture").unwrap_or(0.0);
-                let mm = moist.get::<f64>("maxmoisture").unwrap_or(100.0);
-                if mm > 0.0 {
-                    player.wet_pct = (m / mm).clamp(0.0, 1.0) as f32;
-                }
-            }
-            if let Ok(inv) = cmps.raw_get::<Table>("inventory") {
-                let mut inv_snap = ClientInventorySnap::default();
-                let mut occupied_slots = 0u32;
+            local inv = cmps.inventory
+            if inv then
+                out.has_active_item = (inv.GetActiveItem and inv:GetActiveItem() ~= nil) or false
+                local eq = inv.equipslots or {}
+                local hands_key = (EQUIPSLOTS and EQUIPSLOTS.HANDS) or "hands"
+                local head_key = (EQUIPSLOTS and EQUIPSLOTS.HEAD) or "head"
+                local body_key = (EQUIPSLOTS and EQUIPSLOTS.BODY) or "body"
+                local h_rec = extract_item(eq[hands_key], 0, 0)
+                if h_rec then out.inv[#out.inv + 1] = h_rec end
+                local hd_rec = extract_item(eq[head_key], 1, 1)
+                if hd_rec then out.inv[#out.inv + 1] = hd_rec end
+                local bd_rec = extract_item(eq[body_key], 2, 2)
+                if bd_rec then out.inv[#out.inv + 1] = bd_rec end
 
-                if let Ok(eq) = inv.raw_get::<Table>("equipslots") {
-                    for slot_key in ["hands", "head", "body"] {
-                        if let Ok(item) = eq.raw_get::<Table>(slot_key) {
-                            let pf = item.raw_get::<String>("prefab").unwrap_or_default();
-                            let pct = read_item_percent(&item);
-                            match slot_key {
-                                "hands" => {
-                                    player.hands = Some(pf.clone());
-                                    player.hands_pct = pct;
-                                    if pf == "lantern" {
-                                        inv_snap.has_lantern_carried = true;
-                                        inv_snap.lantern_pct = inv_snap.lantern_pct.max(pct);
-                                    } else if pf == "hambat" {
-                                        inv_snap.hambat_pct = inv_snap.hambat_pct.max(pct);
-                                    }
-                                }
-                                "head" => {
-                                    player.head = Some(pf.clone());
-                                    player.head_pct = pct;
-                                }
-                                "body" => {
-                                    player.body = Some(pf.clone());
-                                    player.body_pct = pct;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+                local max_main = math.min(tonumber(inv.maxslots) or 15, 15)
+                local items = inv.itemslots or {}
+                local free_main = 0
+                for s = 1, max_main do
+                    local it = items[s]
+                    if it and it:IsValid() then
+                        local rec = extract_item(it, 2 + s, 3)
+                        if rec then out.inv[#out.inv + 1] = rec end
+                    else
+                        free_main = free_main + 1
+                    end
+                end
+                out.free_main = free_main
 
-                if let Ok(items) = inv.raw_get::<Table>("itemslots") {
-                    for slot in 1u8..=15 {
-                        if let Ok(item) = items.raw_get::<Table>(slot) {
-                            occupied_slots += 1;
-                            let pf = item.raw_get::<String>("prefab").unwrap_or_default();
-                            let count = read_stack_size(&item);
-                            let pct = read_item_percent(&item);
-                            let iguid = item.raw_get::<u32>("GUID").unwrap_or(0);
-                            match pf.as_str() {
-                                "hambat" => {
-                                    inv_snap.hambat_cnt += count;
-                                    inv_snap.hambat_pct = inv_snap.hambat_pct.max(pct);
+                local ov = inv.GetOverflowContainer and inv:GetOverflowContainer() or nil
+                if ov and ov.slots then
+                    out.has_overflow = true
+                    local ov_max = math.min(tonumber(ov.numslots) or 14, 14)
+                    local free_ov = 0
+                    for s = 1, ov_max do
+                        local it = ov.slots[s]
+                        if it and it:IsValid() then
+                            local rec = extract_item(it, 17 + s, 4)
+                            if rec then out.inv[#out.inv + 1] = rec end
+                        else
+                            free_ov = free_ov + 1
+                        end
+                    end
+                    out.free_overflow = free_ov
+                end
+            end
+
+            local builder = cmps.builder
+            if builder and AllRecipes then
+                local function classify_recipe(rec)
+                    local light_fire, tool_weap, armor, struct_surv = false, false, false, (rec.placer ~= nil)
+                    local function check_cat(cat)
+                        local s = string.upper(tostring(cat or ""))
+                        if s == "LIGHT" or s == "FIRE" or s == "COOKING" then light_fire = true end
+                        if s == "TOOLS" or s == "WEAPONS" or s == "WAR" then tool_weap = true end
+                        if s == "ARMOUR" or s == "CLOTHING" or s == "RAIN" or s == "WINTER" or s == "SUMMER" then armor = true end
+                        if s == "STRUCTURES" or s == "SURVIVAL" or s == "SCIENCE" or s == "MAGIC" or s == "CONTAINERS" or s == "REFINE" then struct_surv = true end
+                    end
+                    if rec.tab and type(rec.tab) == "table" and rec.tab.str then
+                        check_cat(rec.tab.str)
+                    end
+                    if rec.filter_defs and type(rec.filter_defs) == "table" then
+                        for _, fd in ipairs(rec.filter_defs) do
+                            if type(fd) == "table" and fd.name then check_cat(fd.name)
+                            else check_cat(fd) end
+                        end
+                    end
+                    return light_fire, tool_weap, armor, struct_surv
+                end
+
+                for rname, rec in pairs(AllRecipes) do
+                    if type(rec) == "table" and rec.name then
+                        local btag = rec.builder_tag
+                        if btag == nil or (p.HasTag and p:HasTag(btag)) then
+                            local ok_k, knows = pcall(function() return builder:KnowsRecipe(rec.name) end)
+                            local knows_b = ok_k and (knows == true)
+                            local ok_c, can_b = pcall(function() return builder:CanBuild(rec.name) end)
+                            local can_build = ok_c and (can_b == true)
+                            if can_build or knows_b or not rec.nounlock then
+                                local lf, tw, ar, ss = classify_recipe(rec)
+                                local n_ing = (rec.ingredients and #rec.ingredients) or 0
+                                out.recipes[#out.recipes + 1] = {
+                                    name = tostring(rec.name),
+                                    can_build = can_build,
+                                    knows = knows_b,
+                                    num_ingredients = n_ing,
+                                    is_light_or_fire = lf,
+                                    is_tool_or_weapon = tw,
+                                    is_armor = ar,
+                                    is_structure_or_survival = ss,
+                                    sortkey = tonumber(rec.sortkey) or 0,
                                 }
-                                "spear" => inv_snap.spear_cnt += count,
-                                "axe" => inv_snap.axe_cnt += count,
-                                "pickaxe" => inv_snap.pickaxe_cnt += count,
-                                "footballhat" | "ruinshat" | "wathgrithrhat" => {
-                                    inv_snap.hat_cnt += count;
-                                }
-                                "armorwood" | "armorruins" | "armormarble" => {
-                                    inv_snap.armorwood_cnt += count;
-                                }
-                                "lantern" => {
-                                    inv_snap.has_lantern_carried = true;
-                                    inv_snap.lantern_pct = inv_snap.lantern_pct.max(pct);
-                                }
-                                "torch" => inv_snap.torch_cnt += count,
-                                "wormlight" | "wormlight_lesser" => inv_snap.glow_cnt += count,
-                                "lightbulb" => inv_snap.bulb_cnt += count,
-                                "blue_cap" | "blue_cap_cooked" | "pierogi" | "healingsalve"
-                                | "spidergland" | "bandage" | "butter" | "butterflywings" => {
-                                    inv_snap.quick_heal_cnt += count;
-                                }
-                                "meat" | "cookedmeat" | "meat_dried" | "bonestew" | "meatballs" => {
-                                    inv_snap.meat_heal_cnt += count;
-                                }
-                                "panflute" => {
-                                    inv_snap.panflute_uses += ((pct * 10.0).round() as u32).max(1);
-                                }
-                                "cutgrass" => inv_snap.grass_cnt += count,
-                                "twigs" => inv_snap.twigs_cnt += count,
-                                "pigskin" => inv_snap.skin_cnt += count,
-                                _ => {}
-                            }
-                            if iguid > 0 {
-                                inv_snap.items.push(ClientInvItem {
-                                    guid: Some(iguid),
-                                    prefab: pf,
-                                    count,
-                                    pct,
-                                });
-                            }
-                        }
-                    }
-                }
-                inv_snap.free_slots = 15u32.saturating_sub(occupied_slots);
-                player.inv = inv_snap;
+                            end
+                        end
+                    end
+                end
+            end
+
+            return out
+            "#,
+        )
+        .call(player_guid.0)?;
+
+    let mut inv_slots: Vec<Option<ClientInvSlot>> = vec![None; NATIVE_V1_MAX_INV_SLOTS];
+    let mut inv_aux: [InvAuxCaps; NATIVE_V1_MAX_INV_SLOTS] =
+        [InvAuxCaps::default(); NATIVE_V1_MAX_INV_SLOTS];
+
+    if let Ok(inv_tbl) = lua_batch.raw_get::<Table>("inv") {
+        for row in inv_tbl.sequence_values::<Table>() {
+            let row = row?;
+            let slot_idx = row.raw_get::<usize>("slot").unwrap_or(NATIVE_V1_MAX_INV_SLOTS);
+            if slot_idx >= NATIVE_V1_MAX_INV_SLOTS {
+                continue;
             }
-            if let Ok(builder) = cmps.raw_get::<Table>("builder") {
-                player.craft = ClientCraftSnap {
-                    torch: client_can_build(&builder, "torch"),
-                    hat: client_can_build(&builder, "footballhat"),
-                    armorwood: client_can_build(&builder, "armorwood"),
-                    armorgrass: client_can_build(&builder, "armorgrass"),
-                    hambat: client_can_build(&builder, "hambat"),
-                    spear: client_can_build(&builder, "spear"),
-                    axe: client_can_build(&builder, "axe"),
-                    pickaxe: client_can_build(&builder, "pickaxe"),
-                };
-            }
+            let slot_kind = match row.raw_get::<u8>("slot_kind").unwrap_or(3) {
+                0 => InvSlotKind::Hands,
+                1 => InvSlotKind::Head,
+                2 => InvSlotKind::Body,
+                4 => InvSlotKind::Overflow,
+                _ => InvSlotKind::Main,
+            };
+            let prefab = row.raw_get::<String>("prefab").unwrap_or_default();
+            let prefab_hash = if prefab.is_empty() {
+                0
+            } else {
+                klei_hash(&prefab)
+            };
+            let equip_act_str = row.raw_get::<String>("equip_action").unwrap_or_default();
+            let equip_action = (!equip_act_str.is_empty()).then_some(equip_act_str);
+            let use_act_str = row.raw_get::<String>("use_action").unwrap_or_default();
+            let use_action = (!use_act_str.is_empty()).then_some(use_act_str);
+            inv_slots[slot_idx] = Some(ClientInvSlot {
+                guid: Guid(row.raw_get::<u32>("guid").unwrap_or(0)),
+                slot_kind,
+                prefab,
+                prefab_hash,
+                count: row.raw_get::<u32>("count").unwrap_or(1),
+                max_stack: row.raw_get::<u32>("max_stack").unwrap_or(1),
+                pct: row.raw_get::<f64>("pct").unwrap_or(1.0) as f32,
+                is_edible: row.raw_get::<bool>("is_edible").unwrap_or(false),
+                food_type: FoodTypeKind::from_dst_name(
+                    &row.raw_get::<String>("food_type").unwrap_or_default(),
+                ),
+                is_meat_aggro: row.raw_get::<bool>("is_meat_aggro").unwrap_or(false),
+                is_fast_eat: row.raw_get::<bool>("is_fast_eat").unwrap_or(false),
+                eat_hp: row.raw_get::<f64>("eat_hp").unwrap_or(0.0) as f32,
+                eat_hunger: row.raw_get::<f64>("eat_hunger").unwrap_or(0.0) as f32,
+                eat_sanity: row.raw_get::<f64>("eat_sanity").unwrap_or(0.0) as f32,
+                healer_hp: row.raw_get::<f64>("healer_hp").unwrap_or(0.0) as f32,
+                is_equippable: row.raw_get::<bool>("is_equippable").unwrap_or(false),
+                equip_slot: EquipSlotKind::from_dst_name(
+                    &row.raw_get::<String>("equip_slot").unwrap_or_default(),
+                ),
+                weapon_dmg: row.raw_get::<f64>("weapon_dmg").unwrap_or(0.0) as f32,
+                weapon_range: row.raw_get::<f64>("weapon_range").unwrap_or(0.0) as f32,
+                armor_absorb: row.raw_get::<f64>("armor_absorb").unwrap_or(0.0) as f32,
+                speed_mult: row.raw_get::<f64>("speed_mult").unwrap_or(1.0) as f32,
+                tool_mask: row.raw_get::<u8>("tool_mask").unwrap_or(0),
+                light_active: row.raw_get::<bool>("light_active").unwrap_or(false),
+                light_radius: row.raw_get::<f64>("light_radius").unwrap_or(0.0) as f32,
+                fuel_type: FuelTypeKind::from_dst_name(
+                    &row.raw_get::<String>("fuel_type").unwrap_or_default(),
+                ),
+                fuel_value: row.raw_get::<f64>("fuel_value").unwrap_or(0.0) as f32,
+                accepts_fuel_type: FuelTypeKind::from_dst_name(
+                    &row.raw_get::<String>("accepts_fuel_type").unwrap_or_default(),
+                ),
+                has_nightvision: row.raw_get::<bool>("has_nightvision").unwrap_or(false),
+                equip_action,
+                use_action,
+            });
+            inv_aux[slot_idx] = InvAuxCaps {
+                is_cookable: row.raw_get::<bool>("is_cookable").unwrap_or(false),
+                can_repair: row.raw_get::<bool>("can_repair").unwrap_or(false),
+                can_be_repaired: row.raw_get::<bool>("can_be_repaired").unwrap_or(false),
+            };
         }
-        player_lua_inst = Some(inst);
     }
 
-    // Also include own attached light radius in player.vis_radius (e.g. equipped lantern/torch!).
-    for em in st.lights.emitters() {
-        if !em.enabled {
-            continue;
-        }
-        let attached_to_player = st
-            .entities
-            .get(em.guid)
-            .is_some_and(|r| r.guid == player_guid || r.parent == Some(player_guid));
-        if attached_to_player {
-            player.vis_radius = player.vis_radius.max(em.calculated_radius());
+    let equipped_tool_mask = inv_slots[0].as_ref().map(|s| s.tool_mask).unwrap_or(0);
+    // Build 768999 `hats.lua` (`mole_custom_init`) places `"nightvision"` on the equipped hat
+    // itself while `playervision.lua` checks player tag or equipped item tag.
+    let player_has_nightvision = has_tag_fast(&st, &p_rec.tags, "nightvision")
+        || inv_slots[0..3]
+            .iter()
+            .any(|slot| slot.as_ref().is_some_and(|s| s.has_nightvision));
+
+    // Sort dynamic recipes deterministically: buildable first, then known, then sortkey, then name.
+    let mut recipe_rows: Vec<(bool, bool, i64, ClientRecipeSnap)> = Vec::new();
+    if let Ok(rec_tbl) = lua_batch.raw_get::<Table>("recipes") {
+        for row in rec_tbl.sequence_values::<Table>() {
+            let row = row?;
+            let name = row.raw_get::<String>("name").unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let can_build = row.raw_get::<bool>("can_build").unwrap_or(false);
+            let knows_recipe = row.raw_get::<bool>("knows").unwrap_or(false);
+            let sortkey = (row.raw_get::<f64>("sortkey").unwrap_or(0.0) * 1000.0) as i64;
+            let snap = ClientRecipeSnap {
+                name_hash: klei_hash(&name),
+                name,
+                can_build,
+                knows_recipe,
+                num_ingredients: row.raw_get::<u8>("num_ingredients").unwrap_or(0),
+                is_light_or_fire: row.raw_get::<bool>("is_light_or_fire").unwrap_or(false),
+                is_tool_or_weapon: row.raw_get::<bool>("is_tool_or_weapon").unwrap_or(false),
+                is_armor: row.raw_get::<bool>("is_armor").unwrap_or(false),
+                is_structure_or_survival: row
+                    .raw_get::<bool>("is_structure_or_survival")
+                    .unwrap_or(false),
+            };
+            recipe_rows.push((!can_build, !knows_recipe, sortkey, snap));
         }
     }
-
-    // Collect client-visible replicated entities within DEFAULT_ENTITY_OBS_RANGE preserving the
-    // exact `SpatialHash::find_entities(px, 0, pz, range)` `(d2_f32, bucket_seq)` traversal order
-    // (`F-100`, with deterministic GUID fallback for any non-spatial entity).
-    // F-004: Strictly require network replication (`r.has_network`) and exclude hidden (`!r.visible`),
-    // limbo (`r.in_limbo` / `INLIMBO`), and `CLASSIFIED` server-only records.
-    let mut spatial_guids = Vec::new();
-    st.spatial.find_entities(
-        Vec3::new(player_pos.x, 0.0, player_pos.z),
-        DEFAULT_ENTITY_OBS_RANGE + 16.0,
-        &Default::default(),
-        &mut spatial_guids,
-    );
-    let spatial_rank: std::collections::HashMap<Guid, usize> = spatial_guids
+    recipe_rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then_with(|| a.3.name.cmp(&b.3.name))
+    });
+    let recipes: Vec<ClientRecipeSnap> = recipe_rows
         .into_iter()
-        .enumerate()
-        .map(|(idx, g)| (g, idx))
+        .take(NATIVE_V1_MAX_REC_SLOTS)
+        .map(|(_, _, _, r)| r)
         .collect();
 
-    let range_sq = DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE;
-    let mut guids: Vec<Guid> = st
-        .entities
-        .iter_valid()
-        .filter(|r| {
-            r.guid != player_guid
-                && r.valid
-                && r.has_network
-                && r.visible
-                && !r.in_limbo
-                && r.has_transform
-                && r.parent.is_none()
-                && !has_tag_fast(&st, &r.tags, "INLIMBO")
-                && !has_tag_fast(&st, &r.tags, "CLASSIFIED")
-                && !matches!(
-                    r.prefab.as_str(),
-                    "world" | "forest" | "cave" | "forest_network" | "cave_network" | "shard_network"
-                )
-        })
-        .map(|r| r.guid)
-        .collect();
-    guids.sort_unstable_by_key(|g| (spatial_rank.get(g).copied().unwrap_or(usize::MAX), g.0));
-
-    let mut mobs = Vec::new();
-    let mut hazards = Vec::new();
-    let mut loot = Vec::new();
-    let mut pillars = Vec::new();
-    let mut shadows = Vec::new();
-    let mut tentacles = Vec::new();
-    let mut local_obstacles = Vec::new();
-    let mut witnessed_poi_set: BTreeSet<(u16, u16, String)> = BTreeSet::new();
-
-    // F-111, F-113 & F-115: Track own-GUID emitted light radii separately from co-located
-    // child-emitter inheritance (restricted strictly to verified light-owner prefabs whose child
-    // emitter sits within `<= 0.5u` AND genuinely illuminates the parent above the `0.01`
-    // visibility threshold, e.g. `lanternlight`/`torchfire`/`firefx_light`). Visibility itself is
-    // ALWAYS governed strictly by `ZeroCheatView::can_see_point(&st.lights, player_pos, pos)`.
-    let mut own_light_radius: std::collections::HashMap<Guid, f32> =
-        std::collections::HashMap::new();
-    let mut owner_child_light_radius: std::collections::HashMap<Guid, f32> =
-        std::collections::HashMap::new();
+    // -------------------------------------------------------------------------
+    // 2. Collect strictly client-visible replicated entities (ZERO hidden server state!),
+    //    apply 2-tier engine-native priority sort BEFORE truncating to 32!
+    // -------------------------------------------------------------------------
+    let mut own_light_radius: HashMap<Guid, f32> = HashMap::new();
+    let mut owner_child_light_radius: HashMap<Guid, f32> = HashMap::new();
     for em in st.lights.emitters() {
         if !em.enabled {
             continue;
@@ -687,28 +850,151 @@ pub fn extract_zero_cheat_view_with_memory(
         }
     }
 
-    for g in guids {
+    let mut creep_radius_by_guid: HashMap<Guid, f32> = HashMap::new();
+    for circle in &st.creep.circles {
+        if circle.radius > 0.0 {
+            creep_radius_by_guid
+                .entry(circle.guid)
+                .and_modify(|cur| *cur = cur.max(circle.radius))
+                .or_insert(circle.radius);
+            if let Some(spawner) = circle.spawner_guid {
+                creep_radius_by_guid
+                    .entry(spawner)
+                    .and_modify(|cur| *cur = cur.max(circle.radius))
+                    .or_insert(circle.radius);
+            }
+        }
+    }
+
+    let range_sq_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE) * f64::from(DEFAULT_ENTITY_OBS_RANGE);
+    let mut visible_candidates: Vec<(u64, Guid, Vec3)> = Vec::new();
+    let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
+    let mut witnessed_poi_set: BTreeSet<(u16, u16, String)> = BTreeSet::new();
+
+    for rec in st.entities.iter_valid() {
+        if rec.guid == player_guid
+            || rec.guid == world_guid
+            || !rec.has_transform
+            || !rec.has_network
+            || !rec.visible
+            || rec.parent.is_some()
+            || has_tag_fast(&st, &rec.tags, "INLIMBO")
+            || has_tag_fast(&st, &rec.tags, "CLASSIFIED")
+            || has_tag_fast(&st, &rec.tags, "FX")
+            || has_tag_fast(&st, &rec.tags, "DECOR")
+            || matches!(
+                rec.prefab.as_str(),
+                "" | "world" | "forest" | "cave" | "forest_network" | "cave_network" | "shard_network"
+            )
+        {
+            continue;
+        }
+        let pos = st.entities.world_position(rec.guid);
+        let dx = f64::from(pos.x) - f64::from(player_pos.x);
+        let dy = f64::from(pos.y) - f64::from(player_pos.y);
+        let dz = f64::from(pos.z) - f64::from(player_pos.z);
+        let d2_xz = dx * dx + dz * dz;
+        if !d2_xz.is_finite() || d2_xz > range_sq_f64 {
+            continue;
+        }
+        // Strict CanEntitySeeTarget darkness/vision + nightvision check (`F-113`)!
+        if !ZeroCheatView::can_see_point_with_nv(&st.lights, player_pos, pos, player_has_nightvision)
+        {
+            continue;
+        }
+
+        let phys_radius = rec
+            .physics_body
+            .map(|bh| st.physics.get_radius(bh))
+            .unwrap_or(0.0);
+        let is_obstacle = has_tag_fast(&st, &rec.tags, "blocker")
+            || has_tag_fast(&st, &rec.tags, "wall")
+            || has_tag_fast(&st, &rec.tags, "pillar")
+            || has_tag_fast(&st, &rec.tags, "tree")
+            || has_tag_fast(&st, &rec.tags, "boulder");
+        if is_obstacle && phys_radius > 0.0 {
+            local_obstacles.push(LocalObstacle {
+                x: pos.x,
+                z: pos.z,
+                radius: phys_radius.max(0.5),
+            });
+        }
+
+        // F-004: Record client-witnessed POI ONLY for currently visible entities on a seeable tile.
+        if let Some((tx, ty)) = st.map.point_to_tile_xy_checked(pos.x, pos.z) {
+            if st.map_explorer.is_tile_seeable(tx as i32, ty as i32) {
+                let tx_u16 = tx as u16;
+                let ty_u16 = ty as u16;
+                witnessed_poi_set.insert((tx_u16, ty_u16, rec.prefab.clone()));
+                let is_mobile = has_tag_fast(&st, &rec.tags, "_combat")
+                    || has_tag_fast(&st, &rec.tags, "character")
+                    || has_tag_fast(&st, &rec.tags, "monster")
+                    || has_tag_fast(&st, &rec.tags, "shadowcreature");
+                if !is_mobile {
+                    if let Some(mem) = poi_memory.as_deref_mut() {
+                        mem.record(tx_u16, ty_u16, rec.prefab.clone());
+                    }
+                }
+            }
+        }
+
+        let d3 = (d2_xz + dy * dy).sqrt();
+        visible_candidates.push((d3.to_bits(), rec.guid, pos));
+    }
+
+    // Batch-query strictly client-replicated `replica.combat:GetTarget() == ThePlayer`
+    // (`combat._target` net_entity) for visible `_combat` entities ONLY. NEVER falls back to
+    // server-private `components.combat.target` or reads ground `components.fueled`!
+    let combat_guids: Vec<u32> = visible_candidates
+        .iter()
+        .filter_map(|&(_, g, _)| {
+            st.entities
+                .get(g)
+                .filter(|rec| has_tag_fast(&st, &rec.tags, "_combat"))
+                .map(|_| g.0)
+        })
+        .collect();
+    let mut aggro_set: HashSet<Guid> = HashSet::new();
+    if !combat_guids.is_empty() {
+        let aggro_tbl: Table = lua
+            .load(
+                r#"
+                local pguid, guids = ...
+                local p = Ents[pguid]
+                local res = {}
+                if p and p:IsValid() then
+                    for i = 1, #guids do
+                        local ent = Ents[guids[i]]
+                        if ent and ent:IsValid()
+                            and ent.replica and ent.replica.combat
+                            and ent.replica.combat.GetTarget
+                        then
+                            local ok, tgt = pcall(function() return ent.replica.combat:GetTarget() end)
+                            if ok and tgt == p then
+                                res[#res + 1] = guids[i]
+                            end
+                        end
+                    end
+                end
+                return res
+                "#,
+            )
+            .call((player_guid.0, combat_guids))?;
+        for g_raw in aggro_tbl.sequence_values::<u32>() {
+            aggro_set.insert(Guid(g_raw?));
+        }
+    }
+
+    let mut ranked_entities: Vec<(u8, u64, Guid, ClientEntitySnap, EntAuxCaps)> =
+        Vec::with_capacity(visible_candidates.len());
+    let mut hazard_circles: Vec<(f32, f32, f32)> = Vec::new();
+
+    for &(d3_bits, g, pos) in &visible_candidates {
         let Some(rec) = st.entities.get(g) else {
             continue;
         };
-        let pos = st.entities.world_position(g);
-
-        // F-004: Distance and darkness visibility MUST gate ALL actor records AND witnessed POIs.
-        if pos.dist_sq_xz(player_pos) > range_sq {
-            continue;
-        }
-
-        // Strict CanEntitySeeTarget darkness/vision check — NO calculated_radius bypass (`F-113`)!
-        // Any genuinely lit entity (own emitter or co-located child light) illuminates `pos`
-        // directly in `st.lights` (`get_light_at_point(pos) > 0.01`).
-        let visible = ZeroCheatView::can_see_point(&st.lights, player_pos, pos);
-        if !visible {
-            continue;
-        }
-        let own_r = own_light_radius.get(&g).copied().unwrap_or(0.0);
-        let light_radius = own_r.max(owner_child_light_radius.get(&g).copied().unwrap_or(0.0));
-
         let prefab = rec.prefab.clone();
+        let prefab_hash = klei_hash(&prefab);
         let vel = rec
             .physics_body
             .map(|bh| st.physics.get_velocity(bh))
@@ -717,230 +1003,348 @@ pub fn extract_zero_cheat_view_with_memory(
             .physics_body
             .map(|bh| st.physics.get_radius(bh))
             .unwrap_or(0.5);
-        let (anim, anim_frame) = match rec.anim_state.as_ref() {
+        let (anim, anim_hash, anim_frame) = match rec.anim_state.as_ref() {
             Some(a) => (
                 st.anim_catalog
                     .anim_name(a.current_anim_hash)
                     .unwrap_or("")
                     .to_owned(),
-                a.get_current_animation_frame(&st.anim_catalog),
+                a.current_anim_hash,
+                a.get_current_animation_frame(&st.anim_catalog).max(0) as u32,
             ),
-            None => (String::new(), 0),
+            None => (String::new(), 0, 0),
         };
+        let light_radius = own_light_radius
+            .get(&g)
+            .copied()
+            .unwrap_or(0.0)
+            .max(owner_child_light_radius.get(&g).copied().unwrap_or(0.0));
 
-        // Solid obstacles contribute to local 16-ray clearance.
-        if is_solid_obstacle_prefab(&prefab)
-            || has_tag_fast(&st, &rec.tags, "blocker")
-            || has_tag_fast(&st, &rec.tags, "wall")
-        {
-            local_obstacles.push(LocalObstacle {
-                x: pos.x,
-                z: pos.z,
-                radius: phys_radius.max(0.5),
-            });
-        }
-
-        // Public network tags only (ZERO mob HP / cooldown / internal SG reads!).
-        let is_hostile = has_tag_fast(&st, &rec.tags, "hostile")
-            || has_tag_fast(&st, &rec.tags, "monster")
-            || has_tag_fast(&st, &rec.tags, "epic");
-        let is_dead = has_tag_fast(&st, &rec.tags, "isdead") || anim == "death";
-        let is_attacking = has_tag_fast(&st, &rec.tags, "attack") || is_client_attack_anim(&anim);
-        let is_burning = has_tag_fast(&st, &rec.tags, "fire");
-        let is_sleeping = has_tag_fast(&st, &rec.tags, "sleeping");
+        let moving = vel.length_sq_xz() > 0.04;
+        let attacking = has_tag_fast(&st, &rec.tags, "attack") || is_client_attack_anim(&anim);
+        let is_dead_or_corpse = has_tag_fast(&st, &rec.tags, "isdead")
+            || has_tag_fast(&st, &rec.tags, "corpse")
+            || anim == "death";
+        let is_monster = has_tag_fast(&st, &rec.tags, "monster");
+        let is_epic = has_tag_fast(&st, &rec.tags, "epic");
+        let is_hostile = has_tag_fast(&st, &rec.tags, "hostile") || is_monster || is_epic;
+        let is_aggroed = aggro_set.contains(&g);
         let has_combat = has_tag_fast(&st, &rec.tags, "_combat");
-        let is_inv_item = has_tag_fast(&st, &rec.tags, "_inventoryitem");
-
-        // F-005: Client-replicated combat target ONLY (`replica.combat:GetTarget() == ThePlayer`).
-        // Uses `Table::get` (invoking `replica_mt.__index`) and NEVER consults authoritative
-        // `components.combat.target` when replica is absent or nil.
-        let is_targeting_player = if let (Some(p_inst), Ok(ent_inst)) =
-            (player_lua_inst.as_ref(), ents_tbl.raw_get::<Table>(g.0))
-        {
-            ent_inst
-                .raw_get::<Table>("replica")
-                .ok()
-                .and_then(|rep| rep.get::<Table>("combat").ok())
-                .and_then(|rc| {
-                    rc.get::<mlua::Function>("GetTarget")
-                        .ok()
-                        .and_then(|f| f.call::<mlua::Value>(rc.clone()).ok())
-                })
-                .and_then(|v| match v {
-                    mlua::Value::Table(t) => t.raw_get::<u32>("GUID").ok(),
-                    _ => None,
-                })
-                .is_some_and(|tguid| tguid == p_inst.raw_get::<u32>("GUID").unwrap_or(0))
-        } else {
-            false
-        };
-
-        // F-004: Record client-witnessed POI ONLY for currently visible entities standing on a
-        // seeable tile. Static non-mobile POIs are optionally persisted in `WitnessedPoiMemory`.
-        if !prefab.is_empty() {
-            let (tx, ty) = st.map.point_to_tile_xy(pos.x, pos.z);
-            if st.map_explorer.is_tile_seeable(tx, ty) {
-                let tx_u16 = tx as u16;
-                let ty_u16 = ty as u16;
-                witnessed_poi_set.insert((tx_u16, ty_u16, prefab.clone()));
-                let is_mobile_actor = has_combat
-                    || is_known_mob_prefab(&prefab)
-                    || is_shadow_prefab(&prefab)
-                    || is_tentacle_prefab(&prefab);
-                if !is_mobile_actor {
-                    if let Some(mem) = poi_memory.as_deref_mut() {
-                        mem.record(tx_u16, ty_u16, prefab.clone());
-                    }
-                }
-            }
-        }
-
-        // F-014: Preserve canonical client-observable tags including `noattack`, `invisible`,
-        // `hiding`, `shell`, `sleeping`, and variant flags, and enforce `!noattack && !invisible`
-        // when deriving `can_attack` (matching `combat_lua_runtime.lua:2191-2195`).
+        let is_character_or_player = has_tag_fast(&st, &rec.tags, "character")
+            || has_tag_fast(&st, &rec.tags, "player");
+        let is_inventoryitem = has_tag_fast(&st, &rec.tags, "_inventoryitem");
+        let is_pickable = has_tag_fast(&st, &rec.tags, "pickable");
+        let ready_harvest = has_tag_fast(&st, &rec.tags, "harvestable")
+            || has_tag_fast(&st, &rec.tags, "donecooking")
+            || has_tag_fast(&st, &rec.tags, "dried");
+        let can_chop = has_tag_fast(&st, &rec.tags, "CHOP_workable");
+        let can_mine = has_tag_fast(&st, &rec.tags, "MINE_workable");
+        let can_dig = has_tag_fast(&st, &rec.tags, "DIG_workable");
+        let can_hammer = has_tag_fast(&st, &rec.tags, "HAMMER_workable");
+        let is_workable = can_chop || can_mine || can_dig || can_hammer;
+        let is_structure = has_tag_fast(&st, &rec.tags, "structure");
+        let is_container = has_tag_fast(&st, &rec.tags, "chest")
+            || has_tag_fast(&st, &rec.tags, "container");
+        let is_cooker_or_fire = has_tag_fast(&st, &rec.tags, "cooker")
+            || has_tag_fast(&st, &rec.tags, "campfire")
+            || has_tag_fast(&st, &rec.tags, "fire");
+        let is_obstacle = has_tag_fast(&st, &rec.tags, "blocker")
+            || has_tag_fast(&st, &rec.tags, "wall")
+            || has_tag_fast(&st, &rec.tags, "pillar")
+            || has_tag_fast(&st, &rec.tags, "tree")
+            || has_tag_fast(&st, &rec.tags, "boulder");
+        let is_hazard_or_web = has_tag_fast(&st, &rec.tags, "web")
+            || has_tag_fast(&st, &rec.tags, "spiderden")
+            || has_tag_fast(&st, &rec.tags, "hazard")
+            || prefab == "dropperweb"
+            || prefab == "sporecloud"
+            || (has_tag_fast(&st, &rec.tags, "fire")
+                && !has_tag_fast(&st, &rec.tags, "campfire")
+                && !has_tag_fast(&st, &rec.tags, "cooker"));
         let has_noattack = has_tag_fast(&st, &rec.tags, "noattack");
         let has_invisible = has_tag_fast(&st, &rec.tags, "invisible");
-        let mut public_tags = Vec::new();
-        for t in [
-            "hostile",
-            "monster",
-            "epic",
-            "shadowcreature",
-            "pillar",
-            "workable",
-            "noattack",
-            "invisible",
-            "hiding",
-            "shell",
-            "sleeping",
-            "scarytoprey",
-            "vampire_bunny",
-            "nightmare",
-            "werepig",
-            "beardlord",
-            "charged",
-            "electricdamageimmune",
-            "phase2",
-            "p2",
-        ] {
-            if has_tag_fast(&st, &rec.tags, t) {
-                public_tags.push(t.to_owned());
-            }
+        let is_trader = has_tag_fast(&st, &rec.tags, "trader");
+        let is_activatable = has_tag_fast(&st, &rec.tags, "activatable");
+
+        let accepts_fuel_type = accepts_fuel_type_from_tags(&st, &rec.tags);
+
+        // Client-observable hazard / GroundCreep / AoE effect radius (`ent_obs` idx `27`).
+        let effect_radius = if let Some(&cr) = creep_radius_by_guid.get(&g) {
+            cr
+        } else if prefab == "sporecloud" {
+            3.5
+        } else if anim.starts_with("cocoon_medium")
+            || anim.starts_with("cocoon_large")
+            || prefab == "spiderden_2"
+            || prefab == "spiderden_3"
+        {
+            9.0
+        } else if has_tag_fast(&st, &rec.tags, "spiderden")
+            || has_tag_fast(&st, &rec.tags, "web")
+            || prefab == "dropperweb"
+        {
+            5.0
+        } else {
+            phys_radius
+        };
+
+        if is_hazard_or_web && effect_radius > 0.0 {
+            hazard_circles.push((pos.x, pos.z, effect_radius));
         }
 
-        let make_entity_snap = || ClientEntitySnap {
+        // Derive native WORLD_PRIMARY (`LeftClick`) action from entity tags + equipped tool.
+        let attackable = has_combat && !is_dead_or_corpse && !has_noattack && !has_invisible;
+        let (primary_action, primary_kind) = if attackable && (is_hostile || is_aggroed) {
+            (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
+        } else if is_inventoryitem && !is_structure {
+            (Some("PICKUP".to_owned()), PrimaryActionKind::Pickup)
+        } else if is_pickable {
+            (Some("PICK".to_owned()), PrimaryActionKind::PickOrHarvest)
+        } else if ready_harvest {
+            (Some("HARVEST".to_owned()), PrimaryActionKind::PickOrHarvest)
+        } else if can_chop && (equipped_tool_mask & 1) != 0 {
+            (Some("CHOP".to_owned()), PrimaryActionKind::Work)
+        } else if can_mine && (equipped_tool_mask & 2) != 0 {
+            (Some("MINE".to_owned()), PrimaryActionKind::Work)
+        } else if can_dig && (equipped_tool_mask & 4) != 0 {
+            (Some("DIG".to_owned()), PrimaryActionKind::Work)
+        } else if can_hammer && (equipped_tool_mask & 8) != 0 {
+            (Some("HAMMER".to_owned()), PrimaryActionKind::Work)
+        } else if is_container {
+            (Some("RUMMAGE".to_owned()), PrimaryActionKind::Other)
+        } else if attackable {
+            (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
+        } else {
+            (None, PrimaryActionKind::None)
+        };
+
+        // Derive native WORLD_SECONDARY (`RightClick`) action (only if non-empty & != primary).
+        let raw_secondary = if can_hammer && (equipped_tool_mask & 8) != 0 {
+            Some("HAMMER".to_owned())
+        } else if can_dig && (equipped_tool_mask & 4) != 0 {
+            Some("DIG".to_owned())
+        } else if let Some(toggle_act) = machine_toggle_from_tags(&st, &rec.tags) {
+            Some(toggle_act.to_owned())
+        } else if is_activatable {
+            Some("ACTIVATE".to_owned())
+        } else {
+            None
+        };
+        let secondary_action =
+            raw_secondary.filter(|s| primary_action.as_deref() != Some(s.as_str()));
+
+        let snap = ClientEntitySnap {
             guid: g,
-            prefab: prefab.clone(),
+            prefab,
+            prefab_hash,
+            anim,
+            anim_hash,
+            anim_frame,
             x: pos.x,
-            y: pos.y,
             z: pos.z,
             vx: vel.x,
             vz: vel.z,
-            rot_rad: rec.rotation_deg.to_radians(),
+            rot_deg: rec.rotation_deg,
             phys_radius,
-            anim: anim.clone(),
-            anim_frame,
-            tags: public_tags.clone(),
-            light_radius,
+            moving,
+            attacking,
+            is_dead_or_corpse,
             is_hostile,
-            is_targeting_player,
-            is_attacking,
-            is_burning,
-            is_sleeping,
-            is_dead,
-            can_see: visible,
-            can_attack: !is_dead
-                && !has_noattack
-                && !has_invisible
-                && (has_combat || is_hostile || is_known_mob_prefab(&prefab)),
+            is_aggroed,
+            has_combat,
+            is_monster,
+            is_epic,
+            is_character_or_player,
+            is_inventoryitem,
+            is_pickable,
+            is_workable,
+            is_structure,
+            is_container,
+            is_cooker_or_fire,
+            accepts_fuel_type,
+            light_radius,
+            effect_radius,
+            is_obstacle,
+            is_hazard_or_web,
+            primary_action,
+            primary_kind,
+            secondary_action,
         };
+        let tier = ZeroCheatView::entity_priority_tier(&snap);
+        ranked_entities.push((tier, d3_bits, g, snap, EntAuxCaps { is_trader }));
+    }
 
-        if is_pillar_prefab(&prefab) {
-            pillars.push(make_entity_snap());
-        } else if is_shadow_prefab(&prefab) {
-            let snap = make_entity_snap();
-            shadows.push(snap.clone());
-            mobs.push(snap);
-        } else if is_tentacle_prefab(&prefab) {
-            let snap = make_entity_snap();
-            tentacles.push(snap.clone());
-            mobs.push(snap);
-        } else if is_known_mob_prefab(&prefab) || (is_hostile && has_combat) {
-            mobs.push(make_entity_snap());
-        } else if is_light_or_hazard_prefab(&prefab)
-            || light_radius > 0.5
-            || (is_verified_light_owner_prefab(&prefab) && light_radius > 0.0)
-        {
-            let hazard_radius = if light_radius > 0.0 || is_verified_light_owner_prefab(&prefab) {
-                // F-111: Preserve actual emitted light radius (`0.0` when emitter is disabled or
-                // absent) instead of falling back to `phys_radius.max(1.0)`, preventing unlit
-                // elevated lanterns from injecting phantom illumination into AG/Combat Lua frames.
-                light_radius
-            } else {
-                phys_radius.max(1.0)
-            };
-            hazards.push(ClientHazardSnap {
-                guid: g,
-                prefab: prefab.clone(),
-                x: pos.x,
-                y: pos.y,
-                z: pos.z,
-                vx: vel.x,
-                vz: vel.z,
-                radius: hazard_radius,
-                is_damaging: matches!(prefab.as_str(), "sporecloud" | "shadowmeteor" | "groundpoundring_fx"),
-                is_light_source: light_radius > 0.0,
-                is_active_or_landed: pos.y <= 0.5,
-                is_interactable: is_inv_item || matches!(prefab.as_str(), "lantern" | "torch"),
-                is_destructible: false,
-                can_see: visible,
-            });
-            if is_inv_item {
-                let stack_size = ents_tbl
-                    .raw_get::<Table>(g.0)
-                    .ok()
-                    .map(|t| read_stack_size(&t))
-                    .unwrap_or(1);
-                loot.push(ClientLootSnap {
-                    guid: g,
-                    prefab,
-                    x: pos.x,
-                    y: pos.y,
-                    z: pos.z,
-                    stack_size,
-                    can_see: visible,
-                });
+    // 2-Tier Engine-Native Entity Priority Sort: Tier 0 (threats/lights/hazards/loot/fuel/cookers)
+    // before Tier 1 (background clutter), each sorted by ascending 3D distance then GUID,
+    // strictly BEFORE truncating to 32 slots!
+    ranked_entities.sort_unstable_by_key(|(tier, d3_bits, g, _, _)| (*tier, *d3_bits, g.0));
+    ranked_entities.truncate(NATIVE_V1_MAX_ENT_SLOTS);
+
+    let mut entities: Vec<ClientEntitySnap> = Vec::with_capacity(ranked_entities.len());
+    let mut ent_aux: Vec<EntAuxCaps> = Vec::with_capacity(ranked_entities.len());
+    for (_, _, _, snap, aux) in ranked_entities {
+        entities.push(snap);
+        ent_aux.push(aux);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Compute exact 9-verb legal `NativeActionMasks`, 20u rays & fog-gated map state
+    // -------------------------------------------------------------------------
+    let alive = lua_batch.raw_get::<bool>("alive").unwrap_or(true);
+    let mut masks = NativeActionMasks::default();
+    if (alive || player_is_ghost) && !player_frozen {
+        masks.move_mask = [1u8; 9];
+    } else {
+        masks.move_mask = [1, 0, 0, 0, 0, 0, 0, 0, 0];
+    }
+
+    let click_range_sq = MAX_CLICK_RANGE * MAX_CLICK_RANGE;
+    for (j, ent) in entities.iter().enumerate() {
+        let dx = ent.x - player_pos.x;
+        let dz = ent.z - player_pos.z;
+        if dx * dx + dz * dz <= click_range_sq {
+            if ent.primary_action.is_some() {
+                masks.world_primary_mask[j] = 1;
             }
-        } else if is_inv_item {
-            let stack_size = ents_tbl
-                .raw_get::<Table>(g.0)
-                .ok()
-                .map(|t| read_stack_size(&t))
-                .unwrap_or(1);
-            loot.push(ClientLootSnap {
-                guid: g,
-                prefab,
-                x: pos.x,
-                y: pos.y,
-                z: pos.z,
-                stack_size,
-                can_see: visible,
-            });
+            if ent.secondary_action.is_some() && ent.secondary_action != ent.primary_action {
+                masks.world_secondary_mask[j] = 1;
+            }
         }
     }
 
-    // Fog-gated MapExplorer revealed tiles (ZERO unrevealed leakage, ZERO raw hydrated_entities,
-    // ZERO out-of-vision live positions — `F-004`).
-    let (revealed_tiles, _) = ZeroCheatView::collect_fog_gated_map_state(
-        &st.map,
-        &st.roads,
-        &st.map_explorer,
-        &[],
+    for (i, slot_opt) in inv_slots.iter().enumerate() {
+        let Some(slot) = slot_opt.as_ref() else {
+            continue;
+        };
+        if let Some(ref eq_act) = slot.equip_action {
+            masks.inv_equip_mask[i] = 1;
+            masks.inv_equip_actions[i] = Some(eq_act.clone());
+        }
+        if let Some(ref u_act) = slot.use_action {
+            masks.inv_use_mask[i] = 1;
+            masks.inv_use_actions[i] = Some(u_act.clone());
+        }
+        masks.inv_drop_mask[i] = 1;
+    }
+
+    // `INV_APPLY_INV` legal pairs (`src != dst`): ADDFUEL, REPAIR, COMBINESTACK.
+    for src in 0..NATIVE_V1_MAX_INV_SLOTS {
+        let Some(src_it) = inv_slots[src].as_ref() else {
+            continue;
+        };
+        let src_caps = inv_aux[src];
+        let src_equipped = matches!(
+            src_it.slot_kind,
+            InvSlotKind::Hands | InvSlotKind::Head | InvSlotKind::Body
+        );
+        for dst in 0..NATIVE_V1_MAX_INV_SLOTS {
+            if src == dst {
+                continue;
+            }
+            let Some(dst_it) = inv_slots[dst].as_ref() else {
+                continue;
+            };
+            let dst_caps = inv_aux[dst];
+            let dst_equipped = matches!(
+                dst_it.slot_kind,
+                InvSlotKind::Hands | InvSlotKind::Head | InvSlotKind::Body
+            );
+
+            let action: Option<&'static str> = if src_it.fuel_type != FuelTypeKind::None
+                && src_it.fuel_type == dst_it.accepts_fuel_type
+                && dst_it.pct < 0.999
+            {
+                Some("ADDFUEL")
+            } else if src_caps.can_repair && dst_caps.can_be_repaired && dst_it.pct < 0.999 {
+                Some("REPAIR")
+            } else if !src_equipped
+                && !dst_equipped
+                && src_it.prefab_hash != 0
+                && src_it.prefab_hash == dst_it.prefab_hash
+                && dst_it.max_stack > 1
+                && dst_it.count < dst_it.max_stack
+            {
+                Some("COMBINESTACK")
+            } else {
+                None
+            };
+            if let Some(act) = action {
+                masks.inv_apply_inv_mask[src * NATIVE_V1_MAX_INV_SLOTS + dst] = 1;
+                masks
+                    .inv_apply_inv_actions
+                    .insert((src as u8, dst as u8), act.to_owned());
+            }
+        }
+    }
+
+    // `INV_APPLY_WORLD` legal pairs (`src_inv × dst_ent`): ADDFUEL (gated STRICTLY on replicated
+    // `<FUELTYPE>_fueled` tag — ZERO unreplicated ground `fuel_pct` reads!), COOK, STORE, GIVE.
+    for src in 0..NATIVE_V1_MAX_INV_SLOTS {
+        let Some(src_it) = inv_slots[src].as_ref() else {
+            continue;
+        };
+        let src_caps = inv_aux[src];
+        let src_equipped = matches!(
+            src_it.slot_kind,
+            InvSlotKind::Hands | InvSlotKind::Head | InvSlotKind::Body
+        );
+        for (j, ent) in entities.iter().enumerate() {
+            let dx = ent.x - player_pos.x;
+            let dz = ent.z - player_pos.z;
+            if dx * dx + dz * dz > click_range_sq {
+                continue;
+            }
+            let action: Option<&'static str> = if src_it.fuel_type != FuelTypeKind::None
+                && src_it.fuel_type == ent.accepts_fuel_type
+            {
+                Some("ADDFUEL")
+            } else if src_caps.is_cookable && ent.is_cooker_or_fire {
+                Some("COOK")
+            } else if !src_equipped && ent.is_container {
+                Some("STORE")
+            } else if ent_aux[j].is_trader {
+                Some("GIVE")
+            } else {
+                None
+            };
+            if let Some(act) = action {
+                masks.inv_apply_world_mask[src * NATIVE_V1_MAX_ENT_SLOTS + j] = 1;
+                masks
+                    .inv_apply_world_actions
+                    .insert((src as u8, j as u8), act.to_owned());
+            }
+        }
+    }
+
+    for (r, rec) in recipes.iter().enumerate() {
+        if rec.can_build {
+            masks.craft_mask[r] = 1;
+        }
+    }
+    masks.recompute_verb_mask();
+
+    let clr8 = ZeroCheatView::compute_clr8(&st.map, player_pos.x, player_pos.z, &local_obstacles);
+    let light8 = ZeroCheatView::compute_light8(
+        &st.lights,
+        player_pos.x,
+        player_pos.z,
+        player_has_nightvision,
     );
+    let web8 = ZeroCheatView::compute_web8(
+        &st.map,
+        &st.creep,
+        player_pos.x,
+        player_pos.z,
+        &hazard_circles,
+    );
+
+    // Strictly fog-gated revealed tiles + witnessed POIs (for MapOracle compatibility).
+    let (revealed_tiles, _) =
+        ZeroCheatView::collect_fog_gated_map_state(&st.map, &st.roads, &st.map_explorer, &[]);
     if let Some(mem) = poi_memory.as_deref() {
-        for &(tx, ty, ref pf) in &mem.static_pois {
-            if st.map_explorer.is_tile_seeable(i32::from(tx), i32::from(ty)) {
-                witnessed_poi_set.insert((tx, ty, pf.clone()));
+        for (tx, ty, pf) in &mem.static_pois {
+            if st.map_explorer.is_tile_seeable(i32::from(*tx), i32::from(*ty)) {
+                witnessed_poi_set.insert((*tx, *ty, pf.clone()));
             }
         }
     }
@@ -949,250 +1353,206 @@ pub fn extract_zero_cheat_view_with_memory(
         .map(|(tx, ty, prefab)| ClientWitnessedPoi { tx, ty, prefab })
         .collect();
 
-    let clr16 = ZeroCheatView::compute_clr16(&st.map, player_pos.x, player_pos.z, &local_obstacles);
-    let clr8 = ZeroCheatView::clr8_from_clr16(&clr16);
+    let vis_radius = if player_has_nightvision {
+        20.0
+    } else if player_in_light {
+        (player_light_val.clamp(0.0, 2.0) * 10.0).max(4.0)
+    } else {
+        2.0
+    };
+
+    let player = ClientPlayerSnap {
+        guid: player_guid,
+        x: player_pos.x,
+        z: player_pos.z,
+        vx: player_vel.x,
+        vz: player_vel.z,
+        rot_deg: player_rot_deg,
+        hp: lua_batch.raw_get::<f64>("hp").unwrap_or(150.0) as f32,
+        hp_max: lua_batch.raw_get::<f64>("hp_max").unwrap_or(150.0) as f32,
+        hunger: lua_batch.raw_get::<f64>("hunger").unwrap_or(150.0) as f32,
+        hunger_max: lua_batch.raw_get::<f64>("hunger_max").unwrap_or(150.0) as f32,
+        sanity: lua_batch.raw_get::<f64>("sanity").unwrap_or(200.0) as f32,
+        sanity_max: lua_batch.raw_get::<f64>("sanity_max").unwrap_or(200.0) as f32,
+        wet_pct: lua_batch.raw_get::<f64>("wet_pct").unwrap_or(0.0) as f32,
+        temperature: lua_batch.raw_get::<f64>("temp").unwrap_or(25.0) as f32,
+        alive,
+        is_ghost: player_is_ghost,
+        moving: player_moving,
+        busy: player_busy,
+        attacking: player_attacking,
+        electrocuted: player_electrocuted,
+        frozen: player_frozen,
+        on_web: player_on_web,
+        on_road: player_on_road,
+        fire_dmg: player_fire_dmg,
+        has_active_item: lua_batch.raw_get::<bool>("has_active_item").unwrap_or(false),
+        free_main_slots: lua_batch.raw_get::<u8>("free_main").unwrap_or(0),
+        free_overflow_slots: lua_batch.raw_get::<u8>("free_overflow").unwrap_or(0),
+        has_overflow_container: lua_batch.raw_get::<bool>("has_overflow").unwrap_or(false),
+        in_light: player_in_light,
+        light_val: player_light_val,
+        vis_radius,
+        darkness_ticks,
+        has_nightvision: player_has_nightvision,
+        task,
+    };
+
+    let env = ClientWorldEnv {
+        is_day: lua_batch.raw_get::<bool>("is_day").unwrap_or(true),
+        is_dusk: lua_batch.raw_get::<bool>("is_dusk").unwrap_or(false),
+        is_night: lua_batch.raw_get::<bool>("is_night").unwrap_or(false),
+        time_in_phase: lua_batch.raw_get::<f64>("time_in_phase").unwrap_or(0.0) as f32,
+        cycles: lua_batch.raw_get::<u32>("cycles").unwrap_or(0),
+        is_caves,
+        season_index: lua_batch.raw_get::<u8>("season_idx").unwrap_or(0),
+        is_raining: lua_batch.raw_get::<bool>("is_raining").unwrap_or(false),
+        clr8,
+        light8,
+        web8,
+    };
 
     Ok(ZeroCheatView {
-        world: world_env,
+        tick,
         player,
-        clr16,
-        clr8,
-        mobs,
-        hazards,
-        loot,
-        pillars,
-        shadows,
-        tentacles,
+        env,
+        inv: inv_slots,
+        entities,
+        recipes,
+        masks,
         revealed_tiles,
         witnessed_pois,
+        local_obstacles,
     })
 }
 
-/// Converts a client-originated [`ClientRpc`] into an authoritative [`dst_sim::SimRpc`],
-/// enforcing DST's `64.0u` client click clamp relative to `player_pos`.
-pub fn client_rpc_to_sim_rpc(rpc: &ClientRpc, player_pos: Vec3) -> SimRpc {
+/// Converts a typed, GUID-addressed [`ClientRpc`] into its exact 1:1 authoritative
+/// `dst_sim::SimRpc` command (ZERO `SimRpc::EvalLua` string hacks!).
+pub fn client_rpc_to_sim_rpc(rpc: &ClientRpc) -> SimRpc {
     match rpc {
         ClientRpc::DirectWalking { dx, dz } => SimRpc::DirectWalking { dx: *dx, dz: *dz },
-        ClientRpc::StopWalking | ClientRpc::StopControl { .. } => SimRpc::StopWalking,
+        ClientRpc::StopWalking => SimRpc::StopWalking,
         ClientRpc::LeftClick {
             action,
             x,
             z,
             target,
-            ..
-        } => {
-            let (cx, cz) = clamp_click_to_range(player_pos.x, player_pos.z, *x, *z);
-            SimRpc::LeftClick {
-                action_name: action.clone(),
-                x: cx,
-                z: cz,
-                target: *target,
-            }
-        }
+        } => SimRpc::LeftClick {
+            action_name: action.clone(),
+            x: *x,
+            z: *z,
+            target: *target,
+        },
         ClientRpc::RightClick {
             action,
             x,
             z,
             target,
-            ..
-        } => {
-            let (cx, cz) = clamp_click_to_range(player_pos.x, player_pos.z, *x, *z);
-            SimRpc::RightClick {
-                action_name: action.clone(),
-                x: cx,
-                z: cz,
-                target: *target,
-            }
-        }
-        ClientRpc::AttackButton { target, force, .. } => SimRpc::AttackButton {
+        } => SimRpc::RightClick {
+            action_name: action.clone(),
+            x: *x,
+            z: *z,
             target: *target,
-            force: *force,
         },
-        ClientRpc::UseItemFromInvTile {
+        ClientRpc::UseItemFromInvTile { action, item_guid } => SimRpc::UseItemFromInvTile {
+            action_name: action.clone(),
+            item: *item_guid,
+        },
+        ClientRpc::DropItemFromInvTile { item_guid, single } => SimRpc::DropItemFromInvTile {
+            item: *item_guid,
+            single: *single,
+        },
+        ClientRpc::ControllerUseItemOnItemFromInvTile {
             action,
-            item_prefab,
-            item_guid,
-        } => {
-            if let Some(ig) = *item_guid {
-                SimRpc::UseItemFromInvTile {
-                    action_name: action.clone(),
-                    item: ig,
-                }
-            } else {
-                SimRpc::EvalLua(format!(
-                    "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-                     local inv = ThePlayer.components.inventory; \
-                     local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
-                     local act = ACTIONS and ACTIONS[{:?}]; \
-                     if item and act then \
-                       if act == ACTIONS.EQUIP then inv:Equip(item) \
-                       elseif act == ACTIONS.UNEQUIP then inv:Unequip(item.components.equippable and item.components.equippable.equipslot or EQUIPSLOTS.HANDS) \
-                       elseif ThePlayer.components.locomotor then ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, nil, act, item), true) end \
-                     end end",
-                    item_prefab, action
-                ))
-            }
-        }
-        ClientRpc::DropItemFromInvTile {
-            item_prefab,
-            item_guid,
-            single,
-        } => {
-            if let Some(ig) = *item_guid {
-                SimRpc::DropItemFromInvTile {
-                    item: ig,
-                    single: *single,
-                }
-            } else {
-                let whole_stack = !single;
-                SimRpc::EvalLua(format!(
-                    "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-                     local inv = ThePlayer.components.inventory; \
-                     local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
-                     if not item then \
-                       for _, eq in pairs(inv.equipslots) do if eq and eq.prefab == {:?} then item = eq; break end end \
-                     end; \
-                     if item then inv:DropItem(item, {whole_stack}) end end",
-                    item_prefab, item_prefab
-                ))
-            }
-        }
-        ClientRpc::EquipActiveItem => SimRpc::EvalLua(
-            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-             local inv = ThePlayer.components.inventory; \
-             if inv.activeitem then inv:Equip(inv.activeitem) end end"
-                .to_owned(),
-        ),
-        ClientRpc::ReturnActiveItem => SimRpc::EvalLua(
-            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-             ThePlayer.components.inventory:ReturnActiveItem() end"
-                .to_owned(),
-        ),
+            dst_guid,
+            src_guid,
+        } => SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: action.clone(),
+            item: *dst_guid,
+            active_item: *src_guid,
+        },
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action,
+            src_guid,
+            target_guid,
+        } => SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: action.clone(),
+            item: *src_guid,
+            target: *target_guid,
+        },
         ClientRpc::MakeRecipeFromMenu { recipe } => SimRpc::MakeRecipeFromMenu {
             recipe_name: recipe.clone(),
         },
-        ClientRpc::ControllerUseItemOnSelfFromInvTile {
-            action,
-            item_prefab,
-        } => SimRpc::EvalLua(format!(
-            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-             local inv = ThePlayer.components.inventory; \
-             local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
-             local act = ACTIONS and ACTIONS[{:?}]; \
-             if item and act then \
-               if act == ACTIONS.EQUIP then inv:Equip(item) \
-               elseif ThePlayer.components.locomotor then ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, nil, act, item), true) end \
-             end end",
-            item_prefab, action
-        )),
-        ClientRpc::ControllerUseItemOnItemFromInvTile {
-            action,
-            item_prefab,
-            active_prefab,
-        } => SimRpc::EvalLua(format!(
-            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-             local inv = ThePlayer.components.inventory; \
-             local tgt = inv:FindItem(function(it) return it.prefab == {:?} end); \
-             if not tgt then for _, eq in pairs(inv.equipslots) do if eq and eq.prefab == {:?} then tgt = eq; break end end end; \
-             local act_item = inv:FindItem(function(it) return it.prefab == {:?} end); \
-             local act = ACTIONS and ACTIONS[{:?}]; \
-             if tgt and act_item and act and ThePlayer.components.locomotor then \
-               ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, tgt, act, act_item), true) \
-             end end",
-            item_prefab, item_prefab, active_prefab, action
-        )),
-        ClientRpc::ControllerUseItemOnSceneFromInvTile {
-            action,
-            item_prefab,
-            target,
-        } => {
-            let tguid = target.map(|g| g.0).unwrap_or(0);
-            SimRpc::EvalLua(format!(
-                "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
-                 local inv = ThePlayer.components.inventory; \
-                 local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
-                 local tgt = ({tguid} > 0) and Ents[{tguid}] or nil; \
-                 local act = ACTIONS and ACTIONS[{:?}]; \
-                 if item and act and ThePlayer.components.locomotor then \
-                   ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, tgt, act, item), true) \
-                 end end",
-                item_prefab, action
-            ))
-        }
-        ClientRpc::SetMovementPredictionEnabled { .. } => SimRpc::EvalLua(String::new()),
     }
 }
 
-/// Immediately dispatches a due [`ClientRpc`] onto `sim` for its active `player_guid`.
+/// Immediately dispatches a due [`ClientRpc`] onto `sim` via its exact typed `dst_sim::SimRpc`.
 pub fn dispatch_client_rpc(sim: &mut Simulation, rpc: &ClientRpc) -> Result<(), RlError> {
-    let player_pos = sim
-        .player_guid()
-        .map(|pg| sim.host().state().borrow().entities.world_position(pg))
-        .unwrap_or(Vec3::ZERO);
-    let sim_rpc = client_rpc_to_sim_rpc(rpc, player_pos);
+    let sim_rpc = client_rpc_to_sim_rpc(rpc);
     sim.dispatch_rpc_now(&sim_rpc)
         .map_err(|e| RlError::Sim(e.to_string()))
 }
 
-/// Drives an authoritative `dst_sim::Simulation` with unmodified `dst-mcp` `combat_lua_runtime.lua`
-/// through strict [`ZeroCheatView`] observation, [`ObsDelayRing`], and Lag-Comp-OFF FIFO
-/// [`RpcDelayQueue`] delivery.
-pub fn run_combat_sim_trial(
+/// Runs a zero-cheat **DST Native RL v1** rollout on any live `dst_sim::Simulation` using a
+/// caller-supplied policy closure `FnMut(&ZeroCheatView) -> NativeAction`, Lag-Comp-OFF FIFO
+/// [`RpcDelayQueue`] + [`ObsDelayRing`], optional [`TaskConditioning`], and `.dstreplay`
+/// finalization.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_sim_trial<F>(
     sim: &mut Simulation,
     player_guid: Guid,
-    policy: &CombatLuaPolicy,
     latency: LatencyConfig,
     seed: u64,
     steps: u32,
     ticks_per_step: u64,
-) -> Result<SimTrialSummary, RlError> {
+    task: TaskConditioning,
+    mut policy_fn: F,
+) -> Result<NativeSimTrialSummary, RlError>
+where
+    F: FnMut(&ZeroCheatView) -> NativeAction,
+{
     sim.set_player_guid(Some(player_guid));
-    policy.reset()?;
-
     let ticks_per_step = ticks_per_step.max(1);
-    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
-    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
 
-    let init_view = extract_zero_cheat_view(sim, player_guid)?;
+    let mut poi_memory = WitnessedPoiMemory::default();
+    let mut darkness_ticks = 0u32;
+    let init_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        darkness_ticks,
+        task,
+    )?;
     let player_start_hp = init_view.player.hp;
     let player_start_pos = [init_view.player.x, init_view.player.z];
-    let visible_mobs_start = init_view.mobs.len();
+    let visible_entities_start = init_view.entities.len();
+
+    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
     obs_ring.push(sim.tick(), init_view.clone());
     let mut latest_live_view = init_view;
-
     let mut rpcs_enqueued = 0usize;
     let mut rpcs_delivered = 0usize;
-    let mut steps_run = 0u32;
     let mut ticks_run = 0u64;
-    let mut lat_sum = 0.0f64;
-    let mut recent_rpcs: Vec<JsonValue> = Vec::new();
+    let mut steps_run = 0u32;
+    let mut lat_sum_ms = 0.0f64;
     let mut due_buf = Vec::new();
 
     for _ in 0..steps {
-        if !latest_live_view.player.alive || latest_live_view.player.is_ghost {
-            break;
-        }
         let cur_tick = sim.tick();
         let obs = obs_ring
             .read_at(cur_tick)
             .cloned()
             .unwrap_or_else(|| latest_live_view.clone());
-        let dec = policy.step_frame(&obs, &recent_rpcs)?;
-        lat_sum += dec.latency_ms;
+
+        let t0 = Instant::now();
+        let action = policy_fn(&obs);
+        lat_sum_ms += t0.elapsed().as_secs_f64() * 1000.0;
         steps_run += 1;
 
-        // F-014: Preserve policy-selected `target_id`/`loot_target_id` verified against `obs`.
-        let rpc_batch = try_translate_combat_action(
-            dec.move_dir,
-            dec.verb,
-            dec.target_id.as_deref(),
-            dec.loot_target_id.as_deref(),
-            &obs,
-        )?;
-        recent_rpcs.clear();
-        for rpc in rpc_batch {
-            let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
-            recent_rpcs.push(rpc.to_trace_json(obs.world.sim_t));
+        let rpcs = translate_native_action(&action, &obs)?;
+        for rpc in rpcs {
+            rpc_queue.enqueue(cur_tick, rpc);
             rpcs_enqueued += 1;
         }
 
@@ -1206,129 +1566,47 @@ pub fn run_combat_sim_trial(
             }
             sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
             ticks_run += 1;
-            // F-009: Timestamp and record snapshots on EVERY simulation tick.
-            latest_live_view = extract_zero_cheat_view(sim, player_guid)?;
+
+            let in_light_now = {
+                let st = sim.host().state().borrow();
+                let ppos = st.entities.world_position(player_guid);
+                st.lights
+                    .watcher(player_guid)
+                    .map(|w| w.in_light)
+                    .unwrap_or_else(|| st.lights.get_light_at_point(ppos) > 0.05)
+            };
+            if in_light_now {
+                darkness_ticks = 0;
+            } else {
+                darkness_ticks = darkness_ticks.saturating_add(1);
+            }
+            latest_live_view = extract_native_zero_cheat_view(
+                sim,
+                player_guid,
+                Some(&mut poi_memory),
+                darkness_ticks,
+                task,
+            )?;
             obs_ring.push(sim.tick(), latest_live_view.clone());
         }
-    }
 
-    let end_view = extract_zero_cheat_view(sim, player_guid)?;
-    let replay_path = sim.config().record_replay.clone();
-    sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
-
-    Ok(SimTrialSummary {
-        policy_schema: policy.info().schema_version.clone(),
-        steps_run,
-        ticks_run,
-        rpcs_enqueued,
-        rpcs_delivered,
-        player_start_hp,
-        player_end_hp: end_view.player.hp,
-        player_start_pos,
-        player_end_pos: [end_view.player.x, end_view.player.z],
-        player_alive: end_view.player.alive && !end_view.player.is_ghost,
-        visible_mobs_start,
-        visible_mobs_end: end_view.mobs.len(),
-        overlap_threat_steps: 0,
-        mean_policy_ms: if steps_run > 0 {
-            lat_sum / f64::from(steps_run)
-        } else {
-            0.0
-        },
-        replay_path,
-    })
-}
-
-/// Drives an authoritative Caves/Ruins `dst_sim::Simulation` with unmodified `dst-mcp`
-/// `ag_lua_runtime.lua` through strict [`ZeroCheatView`], [`ObsDelayRing`], and Lag-Comp-OFF FIFO
-/// [`RpcDelayQueue`] delivery.
-pub fn run_ag_sim_trial(
-    sim: &mut Simulation,
-    player_guid: Guid,
-    policy: &AgLuaPolicy,
-    latency: LatencyConfig,
-    seed: u64,
-    steps: u32,
-    ticks_per_step: u64,
-) -> Result<SimTrialSummary, RlError> {
-    sim.set_player_guid(Some(player_guid));
-    policy.reset()?;
-
-    let ticks_per_step = ticks_per_step.max(1);
-    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
-    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
-
-    let init_view = extract_zero_cheat_view(sim, player_guid)?;
-    let player_start_hp = init_view.player.hp;
-    let player_start_pos = [init_view.player.x, init_view.player.z];
-    let visible_mobs_start = init_view.mobs.len();
-    obs_ring.push(sim.tick(), init_view.clone());
-    let mut latest_live_view = init_view;
-
-    let mut rpcs_enqueued = 0usize;
-    let mut rpcs_delivered = 0usize;
-    let mut steps_run = 0u32;
-    let mut ticks_run = 0u64;
-    let mut overlap_threat_steps = 0u32;
-    let mut lat_sum = 0.0f64;
-    let mut recent_rpcs: Vec<JsonValue> = Vec::new();
-    let mut due_buf = Vec::new();
-
-    for _ in 0..steps {
         if !latest_live_view.player.alive || latest_live_view.player.is_ghost {
             break;
         }
-        let cur_tick = sim.tick();
-        let obs = obs_ring
-            .read_at(cur_tick)
-            .cloned()
-            .unwrap_or_else(|| latest_live_view.clone());
-        if AgLuaPolicy::check_overlap_threat(&obs) {
-            overlap_threat_steps += 1;
-        }
-        let dec = policy.step_frame(&obs, &recent_rpcs)?;
-        lat_sum += dec.latency_ms;
-        steps_run += 1;
-
-        let mut rpc_batch = try_translate_ag_action(dec.move_dir, dec.verb, &obs)?;
-        // #79: Do not send a cancelling `DirectWalking` while Wilson is still inside his pre-hit
-        // swing window (`atk_pre` or `atk` frame < 8), matching `ag_host.lua` attack-hold semantics.
-        let in_pre_hit_swing = obs.player.attacking
-            && dec.verb == 0
-            && (obs.player.anim == "atk_pre"
-                || (obs.player.anim == "atk" && obs.player.anim_frame < 8));
-        if in_pre_hit_swing {
-            rpc_batch.retain(|rpc| !matches!(rpc, ClientRpc::DirectWalking { .. }));
-        }
-        recent_rpcs.clear();
-        for rpc in rpc_batch {
-            let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
-            recent_rpcs.push(rpc.to_trace_json(obs.world.sim_t));
-            rpcs_enqueued += 1;
-        }
-
-        for _ in 0..ticks_per_step {
-            let t = sim.tick();
-            due_buf.clear();
-            rpc_queue.drain_due(t, &mut due_buf);
-            for queued in due_buf.drain(..) {
-                dispatch_client_rpc(sim, &queued.rpc)?;
-                rpcs_delivered += 1;
-            }
-            sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
-            ticks_run += 1;
-            // F-009: Timestamp and record snapshots on EVERY simulation tick.
-            latest_live_view = extract_zero_cheat_view(sim, player_guid)?;
-            obs_ring.push(sim.tick(), latest_live_view.clone());
-        }
     }
 
-    let end_view = extract_zero_cheat_view(sim, player_guid)?;
+    let end_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        darkness_ticks,
+        task,
+    )?;
     let replay_path = sim.config().record_replay.clone();
     sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
 
-    Ok(SimTrialSummary {
-        policy_schema: policy.info().schema_version.clone(),
+    Ok(NativeSimTrialSummary {
+        schema_version: NATIVE_V1_SCHEMA_VERSION.to_owned(),
         steps_run,
         ticks_run,
         rpcs_enqueued,
@@ -1338,11 +1616,10 @@ pub fn run_ag_sim_trial(
         player_start_pos,
         player_end_pos: [end_view.player.x, end_view.player.z],
         player_alive: end_view.player.alive && !end_view.player.is_ghost,
-        visible_mobs_start,
-        visible_mobs_end: end_view.mobs.len(),
-        overlap_threat_steps,
+        visible_entities_start,
+        visible_entities_end: end_view.entities.len(),
         mean_policy_ms: if steps_run > 0 {
-            lat_sum / f64::from(steps_run)
+            lat_sum_ms / f64::from(steps_run)
         } else {
             0.0
         },
@@ -1380,7 +1657,13 @@ pub fn run_mapunet_sim_trial(
     sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
 
     let mut poi_memory = WitnessedPoiMemory::default();
-    let init_view = extract_zero_cheat_view_with_memory(sim, player_guid, Some(&mut poi_memory))?;
+    let init_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        0,
+        TaskConditioning::default(),
+    )?;
     let revealed_tiles_start = init_view.revealed_tiles.len();
     let player_start_pos = [init_view.player.x, init_view.player.z];
 
@@ -1399,7 +1682,6 @@ pub fn run_mapunet_sim_trial(
 
     for step in 0..steps {
         let cur_tick = sim.tick();
-        // F-009: Deliver sim-tick-delayed observation for exploration too!
         let obs = obs_ring
             .read_at(cur_tick)
             .cloned()
@@ -1418,8 +1700,6 @@ pub fn run_mapunet_sim_trial(
             oracle_queries += 1;
             last_backend = resp.backend.clone();
             last_shard = resp.shard.clone();
-            // F-044: Require the requested target prediction to be present and never retain a
-            // stale frontier when the fresh prediction yields no frontier or peak.
             let pred = resp.predictions.get(target).ok_or_else(|| {
                 RlError::MapOracle(format!(
                     "oracle response missing requested target '{target}'"
@@ -1458,8 +1738,6 @@ pub fn run_mapunet_sim_trial(
                 rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
             }
         } else if walking_to_frontier {
-            // F-069: An empty replan cleared the active destination; stop locomotion immediately
-            // so Wilson does not keep walking indefinitely toward a discarded waypoint.
             walking_to_frontier = false;
             rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
         }
@@ -1473,13 +1751,24 @@ pub fn run_mapunet_sim_trial(
             }
             sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
             ticks_run += 1;
-            latest_live_view =
-                extract_zero_cheat_view_with_memory(sim, player_guid, Some(&mut poi_memory))?;
+            latest_live_view = extract_native_zero_cheat_view(
+                sim,
+                player_guid,
+                Some(&mut poi_memory),
+                0,
+                TaskConditioning::default(),
+            )?;
             obs_ring.push(sim.tick(), latest_live_view.clone());
         }
     }
 
-    let end_view = extract_zero_cheat_view_with_memory(sim, player_guid, Some(&mut poi_memory))?;
+    let end_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        0,
+        TaskConditioning::default(),
+    )?;
     let player_end_pos = [end_view.player.x, end_view.player.z];
     let travel_distance_u = (player_end_pos[0] - player_start_pos[0])
         .hypot(player_end_pos[1] - player_start_pos[1]);
@@ -1784,7 +2073,57 @@ fn populate_default_gameplay_anims(
         ("ham_bat", &[("idle", 0xff, 30.0, 2)]),
         ("armor_wood", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
         ("footballhat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        ("molehat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        (
+            "spider_cocoon",
+            &[
+                ("grow_sac_to_small", 0xff, 30.0, 12),
+                ("grow_small_to_medium", 0xff, 30.0, 12),
+                ("grow_medium_to_large", 0xff, 30.0, 12),
+                ("grow_small_to_med", 0xff, 30.0, 12),
+                ("grow_med_to_large", 0xff, 30.0, 12),
+                ("cocoon_small", 0xff, 30.0, 4),
+                ("cocoon_medium", 0xff, 30.0, 4),
+                ("cocoon_large", 0xff, 30.0, 4),
+                ("cocoon_small_hit", 0xff, 30.0, 8),
+                ("cocoon_medium_hit", 0xff, 30.0, 8),
+                ("cocoon_large_hit", 0xff, 30.0, 8),
+                ("cocoon_small_hit_combat", 0xff, 30.0, 8),
+                ("cocoon_medium_hit_combat", 0xff, 30.0, 8),
+                ("cocoon_large_hit_combat", 0xff, 30.0, 8),
+                ("cocoon_enter", 0xff, 30.0, 8),
+                ("cocoon_sleep_loop", 0xff, 30.0, 12),
+                ("cocoon_dead", 0xff, 30.0, 4),
+            ],
+        ),
+        (
+            "campfire_fire",
+            &[
+                ("level1", 0xff, 30.0, 12),
+                ("level2", 0xff, 30.0, 12),
+                ("level3", 0xff, 30.0, 12),
+                ("level4", 0xff, 30.0, 12),
+            ],
+        ),
+        (
+            "ferns",
+            &[
+                ("f1", 0xff, 30.0, 4),
+                ("f2", 0xff, 30.0, 4),
+                ("f3", 0xff, 30.0, 4),
+                ("f4", 0xff, 30.0, 4),
+                ("f5", 0xff, 30.0, 4),
+                ("f6", 0xff, 30.0, 4),
+                ("f7", 0xff, 30.0, 4),
+                ("f8", 0xff, 30.0, 4),
+                ("f9", 0xff, 30.0, 4),
+                ("f10", 0xff, 30.0, 4),
+            ],
+        ),
         ("torch", &[("idle", 0xff, 30.0, 2)]),
+        ("bulb", &[("idle", 0xff, 30.0, 4)]),
+        ("pickaxe", &[("idle", 0xff, 30.0, 2)]),
+        ("campfire", &[("idle", 0xff, 30.0, 4), ("dead", 0xff, 30.0, 2)]),
         ("log", &[("idle", 0xff, 30.0, 4)]),
         ("carrot", &[("idle", 0xff, 30.0, 4)]),
         ("monstermeat", &[("idle", 0xff, 30.0, 4)]),
@@ -1889,201 +2228,231 @@ pub fn load_rl_anim_catalog(
     Ok(anim_holder.anim_catalog)
 }
 
-/// Boots a real Overworld combat `dst_sim::Simulation` (`wilson` with `axe` + `armorwood` +
-/// `footballhat` vs aggroed `spider`) from unmodified `scripts.zip`.
-pub fn spawn_combat_sim_world(
-    scripts_zip: &Path,
-    seed: u64,
-    replay_path: Option<PathBuf>,
-) -> Result<(Simulation, Guid), RlError> {
-    spawn_combat_sim_world_with_options(scripts_zip, None, false, seed, replay_path)
-}
-
-/// Same as [`spawn_combat_sim_world`], accepting an optional real DST `data/` directory and
-/// strict `require_real_anims` flag (`#104`, `F-053`).
-pub fn spawn_combat_sim_world_with_options(
+/// Boots a real authoritative `dst_sim::Simulation` for one of the four built-in
+/// [`NativeScenario`] environments (`OverworldSurvival`, `SpiderCombat`, `CavesSurvival`,
+/// `AncientGuardian`) from unmodified `scripts.zip`.
+pub fn spawn_native_sim_world(
+    scenario: NativeScenario,
     scripts_zip: &Path,
     data_dir: Option<&Path>,
     require_real_anims: bool,
     seed: u64,
     replay_path: Option<PathBuf>,
 ) -> Result<(Simulation, Guid), RlError> {
+    let shard = scenario.shard();
     let scripts = Arc::new(
         ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
     );
-    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, ShardKind::Surface)?;
+    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, shard)?;
 
+    let (default_tile, ambient_rgb) = match shard {
+        ShardKind::Caves => (world_tiles::TILES, Some([0.0, 0.0, 0.0])),
+        _ => (world_tiles::GRASS, Some([0.84524, 0.84524, 0.84524])),
+    };
     let cfg = SimConfig {
         world: WorldInput::EmptyFlat {
-            shard: ShardKind::Surface,
+            shard,
             width: 128,
             height: 128,
-            default_tile: world_tiles::GRASS,
+            default_tile,
         },
         seed,
         physics_backend: PhysicsBackendKind::FastDst,
-        ambient_rgb: Some([0.84524, 0.84524, 0.84524]),
+        ambient_rgb,
+        auto_reveal_minimap: true,
         record_replay: replay_path,
-        replay_label: "rl_combat_surface".to_owned(),
-        scenario_id: "combat_v2_spider".to_owned(),
+        replay_label: format!("native_v1_{}", scenario.id()),
+        scenario_id: scenario.id().to_owned(),
         ..SimConfig::default()
     };
 
     let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
-    let (wilson_guid, spider_guid): (u32, u32) = sim
-        .host()
-        .lua()
-        .load(
-            r#"
-            local w = SpawnPrefab("wilson")
-            assert(w, "failed to spawn wilson")
-            w.Transform:SetPosition(0, 0, 0)
-            w.components.health:SetCurrentHealth(150)
-            w.components.hunger:SetCurrent(150)
-            w.components.sanity:SetCurrent(200)
-            table.insert(AllPlayers, w)
-            ThePlayer = w
+    let (wilson_guid, wake_guids): (u32, Vec<u32>) = match scenario {
+        NativeScenario::OverworldSurvival => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local w = SpawnPrefab("wilson")
+                assert(w, "failed to spawn wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
 
-            local axe = SpawnPrefab("axe")
-            local armor = SpawnPrefab("armorwood")
-            local hat = SpawnPrefab("footballhat")
-            if axe then w.components.inventory:GiveItem(axe); w.components.inventory:Equip(axe) end
-            if armor then w.components.inventory:GiveItem(armor); w.components.inventory:Equip(armor) end
-            if hat then w.components.inventory:GiveItem(hat); w.components.inventory:Equip(hat) end
+                local axe = SpawnPrefab("axe")
+                if axe then w.components.inventory:GiveItem(axe); w.components.inventory:Equip(axe) end
+                local twigs = SpawnPrefab("twigs")
+                if twigs then w.components.inventory:GiveItem(twigs) end
+                local grass = SpawnPrefab("cutgrass")
+                if grass then w.components.inventory:GiveItem(grass) end
 
-            local spider = SpawnPrefab("spider")
-            assert(spider, "failed to spawn spider")
-            spider.Transform:SetPosition(7.0, 0, 0.5)
-            spider.components.combat:SetTarget(w)
+                local wake = {}
+                local function put(pref, x, z)
+                    local e = SpawnPrefab(pref)
+                    if e then
+                        e.Transform:SetPosition(x, 0, z)
+                        wake[#wake + 1] = e.GUID
+                    end
+                    return e
+                end
+                put("evergreen", 6.0, 2.0)
+                put("sapling", -5.0, 3.0)
+                put("grass", -4.0, -4.0)
+                put("flint", 3.0, -3.0)
+                put("carrot", 2.5, 2.5)
+                put("rocks", -8.0, 1.0)
+                put("spider", 18.0, 6.0)
+                return w.GUID, wake
+                "#,
+            )
+            .call(())?,
+        NativeScenario::SpiderCombat => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local w = SpawnPrefab("wilson")
+                assert(w, "failed to spawn wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
 
-            w:ListenForEvent("attacked", function(_, data)
-                _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
-            end)
-            spider:ListenForEvent("attacked", function(_, data)
-                _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "attacked", string.format("hp=%.1f", spider.components.health.currenthealth))
-            end)
-            spider:ListenForEvent("death", function()
-                _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "death", "")
-            end)
+                local axe = SpawnPrefab("axe")
+                local armor = SpawnPrefab("armorwood")
+                local hat = SpawnPrefab("footballhat")
+                local carrot = SpawnPrefab("carrot")
+                if axe then w.components.inventory:GiveItem(axe); w.components.inventory:Equip(axe) end
+                if armor then w.components.inventory:GiveItem(armor); w.components.inventory:Equip(armor) end
+                if hat then w.components.inventory:GiveItem(hat); w.components.inventory:Equip(hat) end
+                if carrot then w.components.inventory:GiveItem(carrot) end
 
-            return w.GUID, spider.GUID
-            "#,
-        )
-        .call(())?;
+                local spider = SpawnPrefab("spider")
+                assert(spider, "failed to spawn spider")
+                spider.Transform:SetPosition(7.0, 0, 0.5)
+                spider.components.combat:SetTarget(w)
 
-    let pg = Guid(wilson_guid);
-    sim.set_player_guid(Some(pg));
-    sim.wake_entity(pg)?;
-    sim.wake_entity(Guid(spider_guid))?;
-    Ok((sim, pg))
-}
+                w:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
+                end)
+                spider:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "attacked", string.format("hp=%.1f", spider.components.health.currenthealth))
+                end)
+                spider:ListenForEvent("death", function()
+                    _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "death", "")
+                end)
+                return w.GUID, { spider.GUID }
+                "#,
+            )
+            .call(())?,
+        NativeScenario::CavesSurvival => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local w = SpawnPrefab("wilson")
+                assert(w, "failed to spawn wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
 
-/// Boots a real Caves/Ruins Ancient Guardian `dst_sim::Simulation` (`wilson` with `hambat` +
-/// `footballhat` + ground `lantern` vs real `minotaur` + 4 `pillar_ruins`) from unmodified
-/// `scripts.zip`.
-pub fn spawn_ag_sim_world(
-    scripts_zip: &Path,
-    seed: u64,
-    replay_path: Option<PathBuf>,
-) -> Result<(Simulation, Guid), RlError> {
-    spawn_ag_sim_world_with_options(scripts_zip, None, false, seed, replay_path)
-}
+                local lantern = SpawnPrefab("lantern")
+                if lantern then
+                    w.components.inventory:GiveItem(lantern)
+                    w.components.inventory:Equip(lantern)
+                    if lantern.components.machine and not lantern.components.machine:IsOn() then
+                        lantern.components.machine:TurnOn()
+                    end
+                end
+                local bulb = SpawnPrefab("lightbulb")
+                if bulb then w.components.inventory:GiveItem(bulb) end
+                local axe = SpawnPrefab("axe")
+                if axe then w.components.inventory:GiveItem(axe) end
 
-/// Same as [`spawn_ag_sim_world`], accepting an optional real DST `data/` directory and strict
-/// `require_real_anims` flag (`#104`, `F-053`).
-pub fn spawn_ag_sim_world_with_options(
-    scripts_zip: &Path,
-    data_dir: Option<&Path>,
-    require_real_anims: bool,
-    seed: u64,
-    replay_path: Option<PathBuf>,
-) -> Result<(Simulation, Guid), RlError> {
-    let scripts = Arc::new(
-        ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
-    );
-    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, ShardKind::Caves)?;
+                local wake = {}
+                for _, spec in ipairs({ {"pillar_cave", 7.0, 7.0}, {"rocks", -6.0, 2.0}, {"spider", 16.0, 0.0} }) do
+                    local e = SpawnPrefab(spec[1])
+                    if e then
+                        e.Transform:SetPosition(spec[2], 0, spec[3])
+                        wake[#wake + 1] = e.GUID
+                    end
+                end
+                return w.GUID, wake
+                "#,
+            )
+            .call(())?,
+        NativeScenario::AncientGuardian => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local w = SpawnPrefab("wilson")
+                assert(w, "failed to spawn wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
 
-    let cfg = SimConfig {
-        world: WorldInput::EmptyFlat {
-            shard: ShardKind::Caves,
-            width: 128,
-            height: 128,
-            default_tile: world_tiles::TILES,
-        },
-        seed,
-        physics_backend: PhysicsBackendKind::FastDst,
-        ambient_rgb: Some([0.0, 0.0, 0.0]),
-        record_replay: replay_path,
-        replay_label: "rl_ag_caves".to_owned(),
-        scenario_id: "ag_v2_minotaur".to_owned(),
-        ..SimConfig::default()
+                local hambat = SpawnPrefab("hambat")
+                local hat = SpawnPrefab("footballhat")
+                local lantern_inv = SpawnPrefab("lantern")
+                local bulb = SpawnPrefab("lightbulb")
+                if hambat then w.components.inventory:GiveItem(hambat); w.components.inventory:Equip(hambat) end
+                if hat then w.components.inventory:GiveItem(hat); w.components.inventory:Equip(hat) end
+                if lantern_inv then w.components.inventory:GiveItem(lantern_inv) end
+                if bulb then w.components.inventory:GiveItem(bulb) end
+
+                local ground_lantern = SpawnPrefab("lantern")
+                if ground_lantern then
+                    ground_lantern.Transform:SetPosition(-2.0, 0, 0)
+                    if ground_lantern.components.machine and not ground_lantern.components.machine:IsOn() then
+                        ground_lantern.components.machine:TurnOn()
+                    end
+                end
+
+                local ag = SpawnPrefab("minotaur")
+                assert(ag, "failed to spawn minotaur")
+                ag.Transform:SetPosition(11.0, 0, 0)
+                ag.components.combat:SetTarget(w)
+
+                local wake = { ag.GUID }
+                for _, pt in ipairs({ {8, 8}, {8, -8}, {-8, 8}, {-8, -8} }) do
+                    local p = SpawnPrefab("pillar_ruins")
+                    if p then
+                        p.Transform:SetPosition(pt[1], 0, pt[2])
+                        wake[#wake + 1] = p.GUID
+                    end
+                end
+
+                w:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
+                end)
+                ag:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(ag.GUID, "minotaur", "attacked", string.format("hp=%.1f", ag.components.health.currenthealth))
+                end)
+                return w.GUID, wake
+                "#,
+            )
+            .call(())?,
     };
 
-    let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
-    let (wilson_guid, ag_guid, pillar_guids): (u32, u32, Vec<u32>) = sim
-        .host()
-        .lua()
-        .load(
-            r#"
-            local w = SpawnPrefab("wilson")
-            assert(w, "failed to spawn wilson")
-            w.Transform:SetPosition(0, 0, 0)
-            w.components.health:SetCurrentHealth(150)
-            w.components.hunger:SetCurrent(150)
-            w.components.sanity:SetCurrent(200)
-            table.insert(AllPlayers, w)
-            ThePlayer = w
-
-            local hambat = SpawnPrefab("hambat")
-            local hat = SpawnPrefab("footballhat")
-            local lantern_inv = SpawnPrefab("lantern")
-            if hambat then w.components.inventory:GiveItem(hambat); w.components.inventory:Equip(hambat) end
-            if hat then w.components.inventory:GiveItem(hat); w.components.inventory:Equip(hat) end
-            if lantern_inv then w.components.inventory:GiveItem(lantern_inv) end
-
-            -- Lit ground lantern illuminating the Ruins arena around Wilson (standard AG strategy).
-            local ground_lantern = SpawnPrefab("lantern")
-            if ground_lantern then
-                ground_lantern.Transform:SetPosition(-2.0, 0, 0)
-                if ground_lantern.components.machine and not ground_lantern.components.machine:IsOn() then
-                    ground_lantern.components.machine:TurnOn()
-                end
-            end
-
-            local ag = SpawnPrefab("minotaur")
-            assert(ag, "failed to spawn minotaur")
-            ag.Transform:SetPosition(11.0, 0, 0)
-            ag.components.combat:SetTarget(w)
-
-            local p_coords = { {8, 8}, {8, -8}, {-8, 8}, {-8, -8} }
-            local p_guids = {}
-            for i = 1, #p_coords do
-                local p = SpawnPrefab("pillar_ruins")
-                if p then
-                    p.Transform:SetPosition(p_coords[i][1], 0, p_coords[i][2])
-                    p_guids[#p_guids + 1] = p.GUID
-                end
-            end
-
-            w:ListenForEvent("attacked", function()
-                _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
-            end)
-            ag:ListenForEvent("attacked", function()
-                _DST_SIM_TRACE_EVENT(ag.GUID, "minotaur", "attacked", string.format("hp=%.1f", ag.components.health.currenthealth))
-            end)
-
-            return w.GUID, ag.GUID, p_guids
-            "#,
-        )
-        .call(())?;
-
     let pg = Guid(wilson_guid);
     sim.set_player_guid(Some(pg));
     sim.wake_entity(pg)?;
-    sim.wake_entity(Guid(ag_guid))?;
-    for p in pillar_guids {
-        sim.wake_entity(Guid(p))?;
+    for g in wake_guids {
+        sim.wake_entity(Guid(g))?;
     }
+    sync_enabled_light_emitters(&sim);
     Ok((sim, pg))
 }
 

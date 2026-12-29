@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as JsonValue};
 
 use crate::error::RlError;
-use crate::lua_policy::{create_isolated_client_lua, json_to_lua, lua_to_json};
+use crate::client_lua::{create_isolated_client_lua, json_to_lua, lua_to_json};
 use crate::zero_cheat::{ClientRevealedTile, ClientWitnessedPoi, ZeroCheatView};
 
 pub const MAX_TARGETS: usize = 16;

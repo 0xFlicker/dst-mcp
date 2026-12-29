@@ -18,7 +18,7 @@ Can we run a Don't Starve Together Wilson expedition faster than real time while
 | `crates/dst-sim` | Authoritative 11-step 30 Hz `Simulation` tick loop, Overworld/Caves/Arena bootstrap & save entity hydration, G1–G5 real-DST parity suite, and `sim_bench` |
 | `crates/dst-replay` | Deterministic zstd-compressed `DSTRPL01` replay recorder/reader with seekable chunks and `diff_replays` first-divergence comparator |
 | `crates/dst-viewer` | Loopback-only (`127.0.0.1`) HTTP/1.1 server + zero-dependency HTML5 Canvas replay/diff viewer + pure-Rust KTEX BC3/DXT5 texture extractor |
-| `crates/dst-rl` | Strict zero-cheat client observation adapter (`ZeroCheatView`), Lag-Comp-OFF monotonic FIFO RPC/observation delay queues, isolated client-sandboxed Lua policy runtimes (`combat_v2`, `ag_v2`, `MobileUNet-64`), loopback HTTP MapUNet oracle, Rayon `SimPool`, `libdst_rl` C-ABI (`dst_pool_*`), and `dst-sim-cli` |
+| `crates/dst-rl` | **DST Native RL v1.0** (`dst_native_v1`, [spec](docs/RL_NATIVE_V1_SPEC.md)): strict zero-cheat client observation adapter (`ZeroCheatView`, 9 verbs, 32-slot component-driven inventory, 2-tier priority-sorted entities, 20u `clr8`/`light8`/`web8`, `TaskMode`, `has_nightvision`), Lag-Comp-OFF monotonic FIFO RPC/observation delay queues, `MapOracle` (`MobileUNet-64` & loopback HTTP), Rayon `SimPool`, `libdst_rl` C-ABI (`dst_pool_*`), and `dst-sim-cli` |
 | `crates/dst-bullet3-src` | Workspace member bundling upstream zlib Bullet3 C++ core compiled offline via `cc` (no CMake required) |
 | `crates/dst-{luajit,lua51}-src` | Excluded `[patch.crates-io]` vendored MIT LuaJIT 2.1 (`LJ_MAX_UPVAL = 120`) and PUC Lua 5.1.5 (`LUAI_MAXUPVALUES = 160`) source crates built offline via `cc` |
 
@@ -33,10 +33,17 @@ cargo test --workspace --offline
 cargo test -p dst-physics -p dst-sim --features bullet3 --offline
 cargo test -p dst-lua -p dst-sim --no-default-features --features lua51 --offline
 
-# 3. Release binaries (CLI, HTML5 replay viewer, throughput benchmark)
+# 3. Release binaries (CLI, libdst_rl C-ABI shared library, HTML5 replay viewer, throughput benchmark)
 cargo build --release -p dst-viewer -p dst-rl -p dst-sim --offline
 ./target/release/dst-sim-cli truth-gate
-./target/release/dst-viewer serve --replay .local/replays/sim_g4_guardian_fastdst.dstreplay --port 8779
+./target/release/dst-sim-cli bench --envs 16 --steps 100 --scenario spider-combat
+./target/release/dst-sim-cli native-trial \
+  --scenario overworld-survival \
+  --scripts-zip "/path/to/DST/data/databundles/scripts.zip" \
+  --data-dir "/path/to/DST/data" \
+  --steps 30 \
+  --replay ".local/replays/native_overworld.dstreplay"
+./target/release/dst-viewer serve --replay ".local/replays/sim_g4_guardian_fastdst.dstreplay" --port 8779
 
 # 4. Open a real DST Overworld or Caves save snapshot directly (read-only) and view its replay
 #    (--replay uses strict no-clobber creation and refuses to overwrite an existing destination)
@@ -56,6 +63,7 @@ cargo build --release -p dst-viewer -p dst-rl -p dst-sim --offline
 
 | Document | What it answers |
 | --- | --- |
+| [DST Native RL v1.0 spec](docs/RL_NATIVE_V1_SPEC.md) | Locked `dst_native_v1` tensor/mask/9-verb/C-ABI spec, legacy migration tables, live Steam MCP upgrade guide, and ready-to-train PyTorch PPO code |
 | [Session handoff](docs/HANDOFF.md) | Current verified build state, test verdicts, benchmark numbers, and remaining gaps |
 | [Architecture blueprint](docs/research/ARCHITECTURE_SPEC.md) | Frozen crate interfaces, data types, and ownership boundaries |
 | [Live build-768999 measurements](docs/research/LIVE_DST_MEASUREMENTS.md) | Authoritative tick order, physics, animation, light, and spatial ground truth |

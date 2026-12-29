@@ -1,20 +1,19 @@
-//! Deterministic Lag-Comp-OFF FIFO RPC delay queue and real DST `networkclientrpc.lua` `ClientRpc`
-//! action translator.
+//! Deterministic Lag-Comp-OFF FIFO RPC delay queue, sim-tick observation delay ring, and
+//! **DST Native RL v1 (`dst_native_v1` v1.0 Final)** 9-verb GUID-addressed `ClientRpc` translator.
 //!
 //! Preserves exact operator requirement: **Lag Compensation OFF** (`SetMovementPredictionEnabled(false)`),
 //! monotonic FIFO delivery (`deliver_tick = max(last_deliver_tick, tick + sample_ticks)`), and
-//! `IsPointInRange` (`distsq <= 4096`, i.e., `<= 64.0u`) click validation matching `networkclientrpc.lua:43`.
+//! `IsPointInRange` (`distsq <= 4096`, i.e., `<= 64.0u`) click clamping matching `networkclientrpc.lua:43`.
 
 use std::collections::VecDeque;
 
 use dst_core::{DeterministicRng, Guid, TICK_DT_F32};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 
 use crate::error::RlError;
 use crate::zero_cheat::{
-    ZeroCheatView, AG_V2_VERB_ACTIONS, COMBAT_V2_ATTACK_SLOT_OFFSET, COMBAT_V2_LOOT_SLOT_OFFSET,
-    COMBAT_V2_VERB_ACTIONS,
+    ZeroCheatView, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
+    NATIVE_V1_MOVE_ACTIONS, NATIVE_V1_VERB_ACTIONS,
 };
 
 /// Maximum click distance enforced by DST `networkclientrpc.lua:IsPointInRange` (`distsq <= 4096`).
@@ -46,7 +45,7 @@ impl LatencyConfig {
         }
     }
 
-    /// Live-matched Lag-Comp-OFF profile matching `dst-combat-sim` / `dst-ag-sim` (`180 ± 25 ms`).
+    /// Live-matched Lag-Comp-OFF profile (`180 ± 25 ms`).
     pub const fn live_lag_comp_off() -> Self {
         Self {
             rtt_mean_ms: 180.0,
@@ -56,7 +55,92 @@ impl LatencyConfig {
     }
 }
 
-/// Real DST client-to-server RPCs (`scripts/networkclientrpc.lua` `RPC_HANDLERS`).
+/// Canonical `dst_native_v1` (v1.0 Final) high-level action verbs (`0..9`).
+///
+/// Move-active verbs (`move_dir` emitted): `None` (`0`), `InvEquip` (`3`), `InvDrop` (`5`).
+/// Buffered verbs (`move_dir` ignored so `DirectWalking` never cancels the action):
+/// `WorldPrimary` (`1`), `WorldSecondary` (`2`), `InvUse` (`4`), `InvApplyInv` (`6`),
+/// `InvApplyWorld` (`7`), `Craft` (`8`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NativeVerb {
+    #[default]
+    None = 0,
+    WorldPrimary = 1,
+    WorldSecondary = 2,
+    InvEquip = 3,
+    InvUse = 4,
+    InvDrop = 5,
+    InvApplyInv = 6,
+    InvApplyWorld = 7,
+    Craft = 8,
+}
+
+impl NativeVerb {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::WorldPrimary),
+            2 => Some(Self::WorldSecondary),
+            3 => Some(Self::InvEquip),
+            4 => Some(Self::InvUse),
+            5 => Some(Self::InvDrop),
+            6 => Some(Self::InvApplyInv),
+            7 => Some(Self::InvApplyWorld),
+            8 => Some(Self::Craft),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::WorldPrimary => "WORLD_PRIMARY",
+            Self::WorldSecondary => "WORLD_SECONDARY",
+            Self::InvEquip => "INV_EQUIP",
+            Self::InvUse => "INV_USE",
+            Self::InvDrop => "INV_DROP",
+            Self::InvApplyInv => "INV_APPLY_INV",
+            Self::InvApplyWorld => "INV_APPLY_WORLD",
+            Self::Craft => "CRAFT",
+        }
+    }
+
+    /// `true` iff `move_dir` is active for this verb (`NONE`, `INV_EQUIP`, `INV_DROP`).
+    #[inline]
+    pub const fn is_move_active(self) -> bool {
+        matches!(self, Self::None | Self::InvEquip | Self::InvDrop)
+    }
+}
+
+/// Fixed 4-byte C-ABI `dst_native_v1` action tuple (`move_dir`, `verb`, `arg1`, `arg2`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct NativeAction {
+    /// `0 = STOP`, `1..=8 = E, NE, N, NW, W, SW, S, SE`.
+    pub move_dir: u8,
+    /// `NativeVerb` discriminant (`0..9`).
+    pub verb: u8,
+    /// Primary pointer argument (`ent_slot`, `inv_slot`, `src_inv_slot`, or `rec_slot`).
+    pub arg1: u8,
+    /// Secondary pointer argument (`dst_inv_slot` or `dst_ent_slot` for `INV_APPLY_*`).
+    pub arg2: u8,
+}
+
+impl NativeAction {
+    pub const fn move_only(move_dir: u8) -> Self {
+        Self {
+            move_dir,
+            verb: NativeVerb::None as u8,
+            arg1: 0,
+            arg2: 0,
+        }
+    }
+}
+
+/// Typed, GUID-addressed real DST client-to-server RPCs (`scripts/networkclientrpc.lua`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ClientRpc {
     DirectWalking {
@@ -64,60 +148,38 @@ pub enum ClientRpc {
         dz: f32,
     },
     StopWalking,
-    StopControl {
-        control: u32,
-    },
     LeftClick {
         action: String,
         x: f32,
         z: f32,
         target: Option<Guid>,
-        released: bool,
     },
     RightClick {
         action: String,
         x: f32,
         z: f32,
         target: Option<Guid>,
-        rot_deg: Option<f32>,
-        released: bool,
-    },
-    AttackButton {
-        target: Option<Guid>,
-        force: bool,
-        noforce: bool,
     },
     UseItemFromInvTile {
         action: String,
-        item_prefab: String,
-        item_guid: Option<Guid>,
+        item_guid: Guid,
     },
     DropItemFromInvTile {
-        item_prefab: String,
-        item_guid: Option<Guid>,
+        item_guid: Guid,
         single: bool,
-    },
-    EquipActiveItem,
-    ReturnActiveItem,
-    MakeRecipeFromMenu {
-        recipe: String,
-    },
-    ControllerUseItemOnSelfFromInvTile {
-        action: String,
-        item_prefab: String,
     },
     ControllerUseItemOnItemFromInvTile {
         action: String,
-        item_prefab: String,
-        active_prefab: String,
+        dst_guid: Guid,
+        src_guid: Guid,
     },
     ControllerUseItemOnSceneFromInvTile {
         action: String,
-        item_prefab: String,
-        target: Option<Guid>,
+        src_guid: Guid,
+        target_guid: Guid,
     },
-    SetMovementPredictionEnabled {
-        enabled: bool,
+    MakeRecipeFromMenu {
+        recipe: String,
     },
 }
 
@@ -127,121 +189,15 @@ impl ClientRpc {
         match self {
             Self::DirectWalking { .. } => "DirectWalking",
             Self::StopWalking => "StopWalking",
-            Self::StopControl { .. } => "StopControl",
             Self::LeftClick { .. } => "LeftClick",
             Self::RightClick { .. } => "RightClick",
-            Self::AttackButton { .. } => "AttackButton",
             Self::UseItemFromInvTile { .. } => "UseItemFromInvTile",
             Self::DropItemFromInvTile { .. } => "DropItemFromInvTile",
-            Self::EquipActiveItem => "EquipActiveItem",
-            Self::ReturnActiveItem => "ReturnActiveItem",
-            Self::MakeRecipeFromMenu { .. } => "MakeRecipeFromMenu",
-            Self::ControllerUseItemOnSelfFromInvTile { .. } => "ControllerUseItemOnSelfFromInvTile",
             Self::ControllerUseItemOnItemFromInvTile { .. } => "ControllerUseItemOnItemFromInvTile",
             Self::ControllerUseItemOnSceneFromInvTile { .. } => {
                 "ControllerUseItemOnSceneFromInvTile"
             }
-            Self::SetMovementPredictionEnabled { .. } => "SetMovementPredictionEnabled",
-        }
-    }
-
-    /// Formats this RPC into the exact JSON record consumed by `combat_lua_runtime.lua` &
-    /// `ag_lua_runtime.lua`'s `encoder.observe_rpcs(frame.rpcs, ...)`.
-    pub fn to_trace_json(&self, sim_t: f32) -> Value {
-        match self {
-            Self::DirectWalking { dx, dz } => {
-                json!({ "sim_t": sim_t, "rpc": "DirectWalking", "x": dx, "z": dz })
-            }
-            Self::StopWalking => json!({ "sim_t": sim_t, "rpc": "StopWalking" }),
-            Self::LeftClick {
-                action,
-                x,
-                z,
-                target,
-                released,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "LeftClick",
-                "action": action,
-                "x": x,
-                "z": z,
-                "target": target.map(|g| json!({ "id": g.0.to_string() })),
-                "released": released,
-            }),
-            Self::RightClick {
-                action,
-                x,
-                z,
-                target,
-                rot_deg,
-                released,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "RightClick",
-                "action": action,
-                "x": x,
-                "z": z,
-                "target": target.map(|g| json!({ "id": g.0.to_string() })),
-                "rot": rot_deg,
-                "released": released,
-            }),
-            Self::AttackButton {
-                target,
-                force,
-                noforce,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "AttackButton",
-                "target": target.map(|g| json!({ "id": g.0.to_string() })),
-                "force": force,
-                "noforce": noforce,
-            }),
-            Self::UseItemFromInvTile {
-                action,
-                item_prefab,
-                item_guid,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "UseItemFromInvTile",
-                "action": action,
-                "item": { "prefab": item_prefab, "id": item_guid.map(|g| g.0.to_string()) },
-            }),
-            Self::DropItemFromInvTile {
-                item_prefab,
-                item_guid,
-                single,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "DropItemFromInvTile",
-                "item": { "prefab": item_prefab, "id": item_guid.map(|g| g.0.to_string()) },
-                "single": single,
-            }),
-            Self::MakeRecipeFromMenu { recipe } => {
-                json!({ "sim_t": sim_t, "rpc": "MakeRecipeFromMenu", "recipe": recipe })
-            }
-            Self::ControllerUseItemOnItemFromInvTile {
-                action,
-                item_prefab,
-                active_prefab,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "ControllerUseItemOnItemFromInvTile",
-                "action": action,
-                "item": { "prefab": item_prefab },
-                "active": { "prefab": active_prefab },
-            }),
-            Self::ControllerUseItemOnSceneFromInvTile {
-                action,
-                item_prefab,
-                target,
-            } => json!({
-                "sim_t": sim_t,
-                "rpc": "ControllerUseItemOnSceneFromInvTile",
-                "action": action,
-                "item": { "prefab": item_prefab },
-                "target": target.map(|g| json!({ "id": g.0.to_string() })),
-            }),
-            _ => json!({ "sim_t": sim_t, "rpc": self.rpc_name() }),
+            Self::MakeRecipeFromMenu { .. } => "MakeRecipeFromMenu",
         }
     }
 }
@@ -319,7 +275,6 @@ impl RpcDelayQueue {
             return 0;
         }
         let jitter = if self.cfg.rtt_jitter_ms > 0.0 {
-            // Box-Muller standard normal using DeterministicRng.
             let u1 = (self.rng.next_f64()).max(1e-12);
             let u2 = self.rng.next_f64();
             let z0 = (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos();
@@ -331,30 +286,6 @@ impl RpcDelayQueue {
         let tick_ms = TICK_DT_F32 * 1000.0;
         (ms / tick_ms).round().max(0.0) as u64
     }
-}
-
-/// Canonical `combat_v2` utility verb indices matching `combat_lua_runtime.lua::T.VERB_NAMES` (`F-013`).
-pub mod combat_verb {
-    pub const NONE: u8 = 0;
-    pub const EQUIP_BEST_WEAPON: u8 = 1;
-    pub const EQUIP_SPEED_ITEM: u8 = 2;
-    pub const EQUIP_BEST_HEAD_ARMOR: u8 = 3;
-    pub const EQUIP_BEST_BODY_ARMOR: u8 = 4;
-    pub const DETACH_HEAD: u8 = 5;
-    pub const EQUIP_LANTERN: u8 = 6;
-    pub const EQUIP_TORCH: u8 = 7;
-    pub const DROP_LANTERN: u8 = 8;
-    pub const PICKUP_LANTERN: u8 = 9;
-    pub const TOSS_TORCH: u8 = 10;
-    pub const PICKUP_TORCH: u8 = 11;
-    pub const REFUEL_LANTERN: u8 = 12;
-    pub const EAT_GLOWBERRY: u8 = 13;
-    pub const EAT_HEAL_QUICK: u8 = 14;
-    pub const EAT_HEAL_MEAT: u8 = 15;
-    pub const PLAY_PANFLUTE: u8 = 16;
-    pub const CRAFT_TORCH: u8 = 17;
-    pub const CRAFT_ARMOR: u8 = 18;
-    pub const CRAFT_WEAPON: u8 = 19;
 }
 
 /// Symmetric server->client observation delay ring indexed by **authoritative simulation tick** (`F-009`).
@@ -444,536 +375,362 @@ impl<T: Clone> ObsDelayRing<T> {
     }
 }
 
-/// Converts a 17-way move index (`0 = STOP`, `1..=16` every `22.5°`) to `(dx, dz)` unit vector.
+/// Converts a 9-way `dst_native_v1` movement index (`0 = STOP`, `1..=8 = E, NE, N, NW, W, SW, S, SE`)
+/// to a unit `(dx, dz)` vector aligned with `clr8[move_dir - 1]`.
 pub fn move_dir_to_vec(move_dir: u8) -> (f32, f32) {
-    if !(1..=16).contains(&move_dir) {
-        return (0.0, 0.0);
+    const DIAG: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    match move_dir {
+        1 => (1.0, 0.0),     // E  (0 deg)
+        2 => (DIAG, DIAG),   // NE (45 deg)
+        3 => (0.0, 1.0),     // N  (90 deg)
+        4 => (-DIAG, DIAG),  // NW (135 deg)
+        5 => (-1.0, 0.0),    // W  (180 deg)
+        6 => (-DIAG, -DIAG), // SW (225 deg)
+        7 => (0.0, -1.0),    // S  (270 deg)
+        8 => (DIAG, -DIAG),  // SE (315 deg)
+        _ => (0.0, 0.0),     // STOP or out-of-range
     }
-    let ang = ((move_dir - 1) as f32) * (std::f32::consts::TAU / 16.0);
-    (ang.cos(), ang.sin())
 }
 
-/// Clamps a target click `(tx, tz)` to `networkclientrpc.lua:IsPointInRange` (`<= 64.0u` from player).
-pub fn clamp_click_to_range(px: f32, pz: f32, tx: f32, tz: f32) -> (f32, f32) {
-    let dx = tx - px;
-    let dz = tz - pz;
+/// Clamps click coordinates `(x, z)` inside DST's `IsPointInRange` `64.0u` radius of `(px, pz)`.
+pub fn clamp_click_to_range(px: f32, pz: f32, x: f32, z: f32) -> (f32, f32) {
+    let dx = x - px;
+    let dz = z - pz;
     let d2 = dx * dx + dz * dz;
-    if d2 <= MAX_CLICK_RANGE * MAX_CLICK_RANGE {
-        (tx, tz)
+    let max_d = MAX_CLICK_RANGE - 0.5;
+    if d2 <= max_d * max_d || d2 <= 1e-12 {
+        (x, z)
     } else {
-        let scale = (MAX_CLICK_RANGE - 0.5) / d2.sqrt();
+        let scale = max_d / d2.sqrt();
         (px + dx * scale, pz + dz * scale)
     }
 }
 
-/// Strictly validates and translates a `combat_v2` `(move_dir, verb)` decision + optional
-/// policy-selected `target_id` / `loot_target_id` into normal Wilson DST client RPCs (`F-013`, `F-014`).
-///
-/// Rejects unsupported verb indices (`>= 44`) or out-of-range move directions (`>= 17`).
-pub fn try_translate_combat_action(
-    move_dir: u8,
-    verb: u8,
-    target_id: Option<&str>,
-    loot_target_id: Option<&str>,
-    view: &ZeroCheatView,
-) -> Result<Vec<ClientRpc>, RlError> {
-    if (move_dir as usize) >= 17 {
-        return Err(RlError::InvalidArg(format!(
-            "unsupported combat_v2 move_dir {move_dir} (valid 0..=16)"
-        )));
-    }
-    if (verb as usize) >= COMBAT_V2_VERB_ACTIONS {
-        return Err(RlError::InvalidArg(format!(
-            "unsupported combat_v2 verb {verb} (valid 0..={})",
-            COMBAT_V2_VERB_ACTIONS - 1
-        )));
-    }
-    let mut rpcs = Vec::with_capacity(2);
-    let p = &view.player;
-
+fn push_move_rpc(move_dir: u8, rpcs: &mut Vec<ClientRpc>) {
     if move_dir == 0 {
         rpcs.push(ClientRpc::StopWalking);
     } else {
         let (dx, dz) = move_dir_to_vec(move_dir);
         rpcs.push(ClientRpc::DirectWalking { dx, dz });
     }
-
-    match verb {
-        combat_verb::NONE => {}
-        combat_verb::EQUIP_BEST_WEAPON => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: best_stowed_weapon_prefab(view),
-            item_guid: None,
-        }),
-        combat_verb::EQUIP_SPEED_ITEM => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: best_stowed_speed_prefab(view),
-            item_guid: None,
-        }),
-        combat_verb::EQUIP_BEST_HEAD_ARMOR => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: best_stowed_head_armor_prefab(view),
-            item_guid: None,
-        }),
-        combat_verb::EQUIP_BEST_BODY_ARMOR => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: best_stowed_body_armor_prefab(view),
-            item_guid: None,
-        }),
-        combat_verb::DETACH_HEAD => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "UNEQUIP".to_string(),
-            item_prefab: p.head.clone().unwrap_or_else(|| "slurper".to_string()),
-            item_guid: None,
-        }),
-        combat_verb::EQUIP_LANTERN => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: "lantern".to_string(),
-            item_guid: None,
-        }),
-        combat_verb::EQUIP_TORCH => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: "torch".to_string(),
-            item_guid: None,
-        }),
-        combat_verb::DROP_LANTERN => rpcs.push(ClientRpc::DropItemFromInvTile {
-            item_prefab: "lantern".to_string(),
-            item_guid: None,
-            single: false,
-        }),
-        combat_verb::PICKUP_LANTERN => {
-            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.5_f64, 3.5_f32, false) {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "PICKUP".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(l.guid),
-                    released: false,
-                });
-            }
-        }
-        combat_verb::TOSS_TORCH => {
-            let (tx, tz) = clamp_click_to_range(p.x, p.z, p.x + 2.0, p.z);
-            rpcs.push(ClientRpc::RightClick {
-                action: "TOSS".to_string(),
-                x: tx,
-                z: tz,
-                target: None,
-                rot_deg: None,
-                released: false,
-            });
-        }
-        combat_verb::PICKUP_TORCH => {
-            if let Some(l) = view.resolve_pickup_hazard("torch", 3.5_f64, 3.5_f32, true) {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "PICKUP".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(l.guid),
-                    released: false,
-                });
-            }
-        }
-        combat_verb::REFUEL_LANTERN => {
-            rpcs.push(resolve_lantern_refuel_rpc(view, 3.5, 0.2, false)?);
-        }
-        combat_verb::EAT_GLOWBERRY => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: "wormlight_lesser".to_string(),
-            item_guid: None,
-        }),
-        combat_verb::EAT_HEAL_QUICK => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: best_quick_heal_prefab(view),
-            item_guid: None,
-        }),
-        combat_verb::EAT_HEAL_MEAT => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: best_slow_heal_prefab(view),
-            item_guid: None,
-        }),
-        combat_verb::PLAY_PANFLUTE => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "PLAY".to_string(),
-            item_prefab: "panflute".to_string(),
-            item_guid: None,
-        }),
-        combat_verb::CRAFT_TORCH => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: "torch".to_string(),
-        }),
-        combat_verb::CRAFT_ARMOR => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: if p.craft.hat {
-                "footballhat".to_string()
-            } else if p.craft.armorwood {
-                "armorwood".to_string()
-            } else {
-                "armorgrass".to_string()
-            },
-        }),
-        combat_verb::CRAFT_WEAPON => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: if p.craft.hambat {
-                "hambat".to_string()
-            } else if p.craft.spear {
-                "spear".to_string()
-            } else if p.craft.axe {
-                "axe".to_string()
-            } else {
-                "pickaxe".to_string()
-            },
-        }),
-        v if (v as usize) >= COMBAT_V2_ATTACK_SLOT_OFFSET
-            && (v as usize) < COMBAT_V2_LOOT_SLOT_OFFSET =>
-        {
-            // F-014: Resolve policy-selected `target_id` against the canonical attack eligibility
-            // predicate shared with `CombatV2ObsTracker` (visible, non-dead, non-minotaur,
-            // non-monkey, in canonical top-16 slots, player not busy).
-            let target_mob = if let Some(tid) = target_id {
-                let parsed_guid = tid.parse::<u32>().map_err(|_| {
-                    RlError::InvalidArg(format!("invalid combat_v2 target_id '{tid}'"))
-                })?;
-                let g = Guid(parsed_guid);
-                if !view.is_combat_v2_attack_eligible(g) {
-                    return Err(RlError::InvalidArg(format!(
-                        "combat_v2 target_id '{tid}' is not an eligible attack target in delivered observation"
-                    )));
-                }
-                view.mobs.iter().find(|m| m.guid == g)
-            } else {
-                let slot = (v as usize) - COMBAT_V2_ATTACK_SLOT_OFFSET;
-                let sorted = view.combat_v2_mob_slots();
-                sorted
-                    .get(slot)
-                    .copied()
-                    .filter(|&g| view.is_combat_v2_attack_eligible(g))
-                    .and_then(|g| view.mobs.iter().find(|m| m.guid == g))
-            };
-            if let Some(m) = target_mob {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, m.x, m.z);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "ATTACK".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(m.guid),
-                    released: false,
-                });
-            }
-        }
-        v if (v as usize) >= COMBAT_V2_LOOT_SLOT_OFFSET => {
-            // F-014 & F-118: Resolve `loot_target_id` against the canonical pickup eligibility
-            // predicate shared with `CombatV2ObsTracker` (canonical top-8 including redirected
-            // `kind == 13` dropped-gear hazards, <= 8.0u, kind == 0, free_slots > 0, player
-            // neither busy nor attacking). Reject illegal targets loudly!
-            let target_loot = if let Some(lid) = loot_target_id {
-                let parsed_guid = lid.parse::<u32>().map_err(|_| {
-                    RlError::InvalidArg(format!("invalid combat_v2 loot_target_id '{lid}'"))
-                })?;
-                let g = Guid(parsed_guid);
-                if !view.is_combat_v2_loot_pickup_eligible(g) {
-                    return Err(RlError::InvalidArg(format!(
-                        "combat_v2 loot_target_id '{lid}' is not an eligible pickup target in delivered observation"
-                    )));
-                }
-                view.resolve_combat_v2_loot_target(g)
-            } else {
-                let slot = (v as usize) - COMBAT_V2_LOOT_SLOT_OFFSET;
-                let sorted = view.combat_v2_loot_slots();
-                sorted
-                    .get(slot)
-                    .copied()
-                    .filter(|&g| view.is_combat_v2_loot_pickup_eligible(g))
-                    .and_then(|g| view.resolve_combat_v2_loot_target(g))
-            };
-            if let Some((guid, lx, lz)) = target_loot {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, lx, lz);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "PICKUP".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(guid),
-                    released: false,
-                });
-            }
-        }
-        _ => unreachable!("checked verb < COMBAT_V2_VERB_ACTIONS"),
-    }
-
-    Ok(rpcs)
 }
 
-/// Strictly validates and translates a `combat_v2` `(move_dir, verb)` decision into normal Wilson
-/// DST client RPCs using canonical sorted slot order (`F-013`, `F-014`).
-pub fn translate_combat_action(
-    move_dir: u8,
-    verb: u8,
+/// Strictly validates `action` against `view.masks` and translates it into typed, GUID-addressed
+/// real DST [`ClientRpc`] commands following the locked `dst_native_v1` v1.0 Final 9-verb rules:
+/// - `NONE` (`0`): emits `DirectWalking` / `StopWalking` only.
+/// - `INV_EQUIP` (`3`) & `INV_DROP` (`5`): instant inventory RPCs — emit movement RPC plus
+///   inventory RPC (`move_active = true`).
+/// - Buffered verbs (`WORLD_PRIMARY=1`, `WORLD_SECONDARY=2`, `INV_USE=4`, `INV_APPLY_INV=6`,
+///   `INV_APPLY_WORLD=7`, `CRAFT=8`): emit ONLY the buffered-action RPC (ignoring `move_dir` on
+///   that tick so `DirectWalking` never cancels the action; `move_active = false`).
+pub fn translate_native_action(
+    action: &NativeAction,
     view: &ZeroCheatView,
 ) -> Result<Vec<ClientRpc>, RlError> {
-    try_translate_combat_action(move_dir, verb, None, None, view)
-}
-
-/// Strictly validates and translates an `ag_v2` `(move_dir, verb)` decision into normal Wilson RPCs.
-pub fn try_translate_ag_action(
-    move_dir: u8,
-    verb: u8,
-    view: &ZeroCheatView,
-) -> Result<Vec<ClientRpc>, RlError> {
-    if (move_dir as usize) >= 17 {
+    let move_idx = usize::from(action.move_dir);
+    if move_idx >= NATIVE_V1_MOVE_ACTIONS {
         return Err(RlError::InvalidArg(format!(
-            "unsupported ag_v2 move_dir {move_dir} (valid 0..=16)"
+            "move_dir {} out of range 0..{NATIVE_V1_MOVE_ACTIONS}",
+            action.move_dir
         )));
     }
-    if (verb as usize) >= AG_V2_VERB_ACTIONS {
+    if view.masks.move_mask[move_idx] == 0 {
         return Err(RlError::InvalidArg(format!(
-            "unsupported ag_v2 verb {verb} (valid 0..={})",
-            AG_V2_VERB_ACTIONS - 1
+            "move_dir {} is masked illegal",
+            action.move_dir
         )));
     }
-    translate_ag_action_inner(move_dir, verb, view)
-}
 
-/// Strictly validates and translates an `ag_v2` `(move_dir, verb)` decision into normal Wilson
-/// DST client RPCs (`F-013`).
-pub fn translate_ag_action(
-    move_dir: u8,
-    verb: u8,
-    view: &ZeroCheatView,
-) -> Result<Vec<ClientRpc>, RlError> {
-    try_translate_ag_action(move_dir, verb, view)
-}
+    let verb = NativeVerb::from_u8(action.verb).ok_or_else(|| {
+        RlError::InvalidArg(format!(
+            "verb {} out of range 0..{NATIVE_V1_VERB_ACTIONS}",
+            action.verb
+        ))
+    })?;
+    if view.masks.verb_mask[verb as usize] == 0 {
+        return Err(RlError::InvalidArg(format!(
+            "verb {} ({}) is masked illegal",
+            verb.name(),
+            action.verb
+        )));
+    }
 
-fn resolve_lantern_refuel_rpc(
-    view: &ZeroCheatView,
-    max_ground_dist: f64,
-    min_ground_radius: f64,
-    primary_only: bool,
-) -> Result<ClientRpc, RlError> {
-    if !view.can_use_item() {
-        return Err(RlError::InvalidArg(
-            "REFUEL_LANTERN requested while player is unable to use items (dead, busy, crafting, or attacking)"
-                .to_string(),
-        ));
-    }
-    if view.player.inv.bulb_cnt == 0 {
-        return Err(RlError::InvalidArg(
-            "REFUEL_LANTERN requested with zero lightbulbs in inventory".to_string(),
-        ));
-    }
-    match view.resolve_refuelable_lantern(max_ground_dist, min_ground_radius, primary_only) {
-        Some(None) => Ok(ClientRpc::ControllerUseItemOnItemFromInvTile {
-            action: "ADDFUEL".to_string(),
-            item_prefab: "lantern".to_string(),
-            active_prefab: "lightbulb".to_string(),
-        }),
-        Some(Some(ground_guid)) => Ok(ClientRpc::ControllerUseItemOnSceneFromInvTile {
-            action: "ADDFUEL".to_string(),
-            item_prefab: "lightbulb".to_string(),
-            target: Some(ground_guid),
-        }),
-        None => Err(RlError::InvalidArg(
-            "REFUEL_LANTERN requested with no carried or nearby landed ground lantern needing fuel"
-                .to_string(),
-        )),
-    }
-}
-
-fn translate_ag_action_inner(
-    move_dir: u8,
-    verb: u8,
-    view: &ZeroCheatView,
-) -> Result<Vec<ClientRpc>, RlError> {
     let mut rpcs = Vec::with_capacity(2);
-    let p = &view.player;
-
-    let push_move = |out: &mut Vec<ClientRpc>| {
-        if move_dir == 0 {
-            out.push(ClientRpc::StopWalking);
-        } else {
-            let (dx, dz) = move_dir_to_vec(move_dir);
-            out.push(ClientRpc::DirectWalking { dx, dz });
+    match verb {
+        NativeVerb::None => {
+            push_move_rpc(action.move_dir, &mut rpcs);
         }
-    };
-
-    // #79 & F-098: Match `ag_host.lua:1100-1114` — resolve AG attack verbs (1, 2, 3, 16) via the
-    // canonical `f64` range-gated selector shared with `AgV2ObsTracker` (`48u` Guardian, `30u`
-    // shadows/spiders), emitting ONLY `LeftClick(ATTACK)` so `DirectWalking` cannot cancel swings.
-    if matches!(verb, 1 | 2 | 3 | 16) {
-        if let Some(tgt) = view.resolve_ag_attack_target(verb) {
-            let (cx, cz) = clamp_click_to_range(p.x, p.z, tgt.x, tgt.z);
+        NativeVerb::WorldPrimary => {
+            let slot = usize::from(action.arg1);
+            if slot >= NATIVE_V1_MAX_ENT_SLOTS || view.masks.world_primary_mask[slot] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "WORLD_PRIMARY entity slot {} is illegal or masked out",
+                    action.arg1
+                )));
+            }
+            let ent = view.entities.get(slot).ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "WORLD_PRIMARY entity slot {} is empty",
+                    action.arg1
+                ))
+            })?;
+            let act = ent.primary_action.as_deref().ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "WORLD_PRIMARY entity slot {} has no primary_action",
+                    action.arg1
+                ))
+            })?;
+            let (cx, cz) = clamp_click_to_range(view.player.x, view.player.z, ent.x, ent.z);
             rpcs.push(ClientRpc::LeftClick {
-                action: "ATTACK".to_string(),
+                action: act.to_owned(),
                 x: cx,
                 z: cz,
-                target: Some(tgt.guid),
-                released: false,
+                target: Some(ent.guid),
             });
-        } else {
-            push_move(&mut rpcs);
         }
-        return Ok(rpcs);
-    }
-
-    push_move(&mut rpcs);
-
-    match verb {
-        0 => {}
-        4 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: best_stowed_weapon_prefab(view),
-            item_guid: None,
-        }),
-        5 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: "lantern".to_string(),
-            item_guid: None,
-        }),
-        6 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: "torch".to_string(),
-            item_guid: None,
-        }),
-        7 => rpcs.push(ClientRpc::DropItemFromInvTile {
-            item_prefab: "lantern".to_string(),
-            item_guid: None,
-            single: false,
-        }),
-        8 => {
-            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.2_f64, 3.5_f32, true) {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "PICKUP".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(l.guid),
-                    released: false,
-                });
+        NativeVerb::WorldSecondary => {
+            let slot = usize::from(action.arg1);
+            if slot >= NATIVE_V1_MAX_ENT_SLOTS || view.masks.world_secondary_mask[slot] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "WORLD_SECONDARY entity slot {} is illegal or masked out",
+                    action.arg1
+                )));
             }
-        }
-        9 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: "wormlight_lesser".to_string(),
-            item_guid: None,
-        }),
-        10 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: "blue_cap".to_string(),
-            item_guid: None,
-        }),
-        11 => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: "footballhat".to_string(),
-        }),
-        12 => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: "torch".to_string(),
-        }),
-        13 => {
-            rpcs.push(resolve_lantern_refuel_rpc(view, 3.2, 0.5, true)?);
-        }
-        14 => {
-            let (tx, tz) = clamp_click_to_range(p.x, p.z, p.x + 2.0, p.z);
+            let ent = view.entities.get(slot).ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "WORLD_SECONDARY entity slot {} is empty",
+                    action.arg1
+                ))
+            })?;
+            let act = ent.secondary_action.as_deref().ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "WORLD_SECONDARY entity slot {} has no secondary_action",
+                    action.arg1
+                ))
+            })?;
+            let (cx, cz) = clamp_click_to_range(view.player.x, view.player.z, ent.x, ent.z);
             rpcs.push(ClientRpc::RightClick {
-                action: "TOSS".to_string(),
-                x: tx,
-                z: tz,
-                target: None,
-                rot_deg: None,
-                released: false,
+                action: act.to_owned(),
+                x: cx,
+                z: cz,
+                target: Some(ent.guid),
             });
         }
-        15 => {
-            if let Some(l) = view.resolve_ag_torch_pickup() {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "PICKUP".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(l.guid),
-                    released: false,
-                });
+        NativeVerb::InvEquip => {
+            let slot = usize::from(action.arg1);
+            if slot >= NATIVE_V1_MAX_INV_SLOTS || view.masks.inv_equip_mask[slot] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_EQUIP inventory slot {} is illegal or masked out",
+                    action.arg1
+                )));
             }
+            let item = view
+                .inv
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_EQUIP inventory slot {} is empty",
+                        action.arg1
+                    ))
+                })?;
+            let act = view.masks.inv_equip_actions[slot]
+                .as_deref()
+                .or(item.equip_action.as_deref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_EQUIP inventory slot {} has no equip_action",
+                        action.arg1
+                    ))
+                })?;
+            push_move_rpc(action.move_dir, &mut rpcs);
+            rpcs.push(ClientRpc::UseItemFromInvTile {
+                action: act.to_owned(),
+                item_guid: item.guid,
+            });
         }
-        17 => {
-            if let Some(c) = view.resolve_ag_chest() {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, c.x, c.z);
-                rpcs.push(ClientRpc::LeftClick {
-                    action: "RUMMAGE".to_string(),
-                    x: cx,
-                    z: cz,
-                    target: Some(c.guid),
-                    released: false,
-                });
+        NativeVerb::InvUse => {
+            let slot = usize::from(action.arg1);
+            if slot >= NATIVE_V1_MAX_INV_SLOTS || view.masks.inv_use_mask[slot] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_USE inventory slot {} is illegal or masked out",
+                    action.arg1
+                )));
             }
+            let item = view
+                .inv
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_USE inventory slot {} is empty",
+                        action.arg1
+                    ))
+                })?;
+            let act = view.masks.inv_use_actions[slot]
+                .as_deref()
+                .or(item.use_action.as_deref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_USE inventory slot {} has no use_action",
+                        action.arg1
+                    ))
+                })?;
+            // Buffered inventory action — NEVER emit movement RPC on this tick!
+            rpcs.push(ClientRpc::UseItemFromInvTile {
+                action: act.to_owned(),
+                item_guid: item.guid,
+            });
         }
-        _ => {}
+        NativeVerb::InvDrop => {
+            let slot = usize::from(action.arg1);
+            if slot >= NATIVE_V1_MAX_INV_SLOTS || view.masks.inv_drop_mask[slot] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_DROP inventory slot {} is illegal or masked out",
+                    action.arg1
+                )));
+            }
+            let item = view
+                .inv
+                .get(slot)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_DROP inventory slot {} is empty",
+                        action.arg1
+                    ))
+                })?;
+            push_move_rpc(action.move_dir, &mut rpcs);
+            rpcs.push(ClientRpc::DropItemFromInvTile {
+                item_guid: item.guid,
+                single: true,
+            });
+        }
+        NativeVerb::InvApplyInv => {
+            let src = usize::from(action.arg1);
+            let dst = usize::from(action.arg2);
+            if src >= NATIVE_V1_MAX_INV_SLOTS || dst >= NATIVE_V1_MAX_INV_SLOTS || src == dst {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_APPLY_INV pair ({}, {}) is invalid",
+                    action.arg1, action.arg2
+                )));
+            }
+            let flat_idx = src * NATIVE_V1_MAX_INV_SLOTS + dst;
+            if view.masks.inv_apply_inv_mask[flat_idx] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_APPLY_INV pair ({}, {}) is masked out",
+                    action.arg1, action.arg2
+                )));
+            }
+            let src_item = view
+                .inv
+                .get(src)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_APPLY_INV src slot {} is empty",
+                        action.arg1
+                    ))
+                })?;
+            let dst_item = view
+                .inv
+                .get(dst)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_APPLY_INV dst slot {} is empty",
+                        action.arg2
+                    ))
+                })?;
+            let act = view
+                .masks
+                .inv_apply_inv_actions
+                .get(&(action.arg1, action.arg2))
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_APPLY_INV pair ({}, {}) has no registered action",
+                        action.arg1, action.arg2
+                    ))
+                })?;
+            rpcs.push(ClientRpc::ControllerUseItemOnItemFromInvTile {
+                action: act.clone(),
+                dst_guid: dst_item.guid,
+                src_guid: src_item.guid,
+            });
+        }
+        NativeVerb::InvApplyWorld => {
+            let src = usize::from(action.arg1);
+            let ent_idx = usize::from(action.arg2);
+            if src >= NATIVE_V1_MAX_INV_SLOTS || ent_idx >= NATIVE_V1_MAX_ENT_SLOTS {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_APPLY_WORLD pair ({}, {}) is out of bounds",
+                    action.arg1, action.arg2
+                )));
+            }
+            let flat_idx = src * NATIVE_V1_MAX_ENT_SLOTS + ent_idx;
+            if view.masks.inv_apply_world_mask[flat_idx] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "INV_APPLY_WORLD pair ({}, {}) is masked out",
+                    action.arg1, action.arg2
+                )));
+            }
+            let src_item = view
+                .inv
+                .get(src)
+                .and_then(|o| o.as_ref())
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_APPLY_WORLD src slot {} is empty",
+                        action.arg1
+                    ))
+                })?;
+            let ent = view.entities.get(ent_idx).ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "INV_APPLY_WORLD entity slot {} is empty",
+                    action.arg2
+                ))
+            })?;
+            let act = view
+                .masks
+                .inv_apply_world_actions
+                .get(&(action.arg1, action.arg2))
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_APPLY_WORLD pair ({}, {}) has no registered action",
+                        action.arg1, action.arg2
+                    ))
+                })?;
+            rpcs.push(ClientRpc::ControllerUseItemOnSceneFromInvTile {
+                action: act.clone(),
+                src_guid: src_item.guid,
+                target_guid: ent.guid,
+            });
+        }
+        NativeVerb::Craft => {
+            let slot = usize::from(action.arg1);
+            if slot >= NATIVE_V1_MAX_REC_SLOTS || view.masks.craft_mask[slot] == 0 {
+                return Err(RlError::InvalidArg(format!(
+                    "CRAFT recipe slot {} is illegal or masked out",
+                    action.arg1
+                )));
+            }
+            let rec = view.recipes.get(slot).ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "CRAFT recipe slot {} is empty",
+                    action.arg1
+                ))
+            })?;
+            if !rec.can_build {
+                return Err(RlError::InvalidArg(format!(
+                    "CRAFT recipe slot {} ({}) is not currently buildable",
+                    action.arg1, rec.name
+                )));
+            }
+            rpcs.push(ClientRpc::MakeRecipeFromMenu {
+                recipe: rec.name.clone(),
+            });
+        }
     }
 
     Ok(rpcs)
-}
-
-fn best_stowed_weapon_prefab(view: &ZeroCheatView) -> String {
-    let inv = &view.player.inv;
-    for pref in [
-        "nightsword",
-        "glasscutter",
-        "hambat",
-        "ruins_bat",
-        "tentaclespike",
-        "spear",
-        "axe",
-        "pickaxe",
-    ] {
-        if inv.items.iter().any(|it| it.prefab == pref) {
-            return pref.to_string();
-        }
-    }
-    if inv.hambat_cnt > 0 {
-        "hambat".to_string()
-    } else if inv.spear_cnt > 0 {
-        "spear".to_string()
-    } else if inv.axe_cnt > 0 {
-        "axe".to_string()
-    } else {
-        "pickaxe".to_string()
-    }
-}
-
-fn best_stowed_speed_prefab(view: &ZeroCheatView) -> String {
-    if view.player.inv.items.iter().any(|it| it.prefab == "orangestaff") {
-        "orangestaff".to_string()
-    } else {
-        "cane".to_string()
-    }
-}
-
-fn best_stowed_head_armor_prefab(view: &ZeroCheatView) -> String {
-    for pref in ["ruinshat", "slurtlehat", "footballhat", "wathgrithrhat"] {
-        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
-            return pref.to_string();
-        }
-    }
-    "footballhat".to_string()
-}
-
-fn best_stowed_body_armor_prefab(view: &ZeroCheatView) -> String {
-    for pref in ["armorruins", "armormarble", "armorwood", "armorgrass"] {
-        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
-            return pref.to_string();
-        }
-    }
-    "armorwood".to_string()
-}
-
-fn best_quick_heal_prefab(view: &ZeroCheatView) -> String {
-    for pref in ["trailmix", "butterflymuffin", "blue_cap", "butterflywings"] {
-        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
-            return pref.to_string();
-        }
-    }
-    "blue_cap".to_string()
-}
-
-fn best_slow_heal_prefab(view: &ZeroCheatView) -> String {
-    for pref in ["perogies", "meat_dried", "smallmeat_dried"] {
-        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
-            return pref.to_string();
-        }
-    }
-    "perogies".to_string()
 }

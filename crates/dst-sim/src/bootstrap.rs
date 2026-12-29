@@ -530,6 +530,8 @@ pub fn boot_world_runtime(
         local ALLOWED_CLIENT_RPCS = {
             ShowPopup = "ShowPopup",
             PostActivateHandshake = "PostActivateHandshake",
+            LearnFoodStats = "LearnFoodStats",
+            LearnRecipe = "LearnRecipe",
         }
         CLIENT_RPC = setmetatable({}, {
             __index = function(_, k)
@@ -1006,6 +1008,12 @@ pub fn boot_world_runtime(
             end
             if Map.GetVirtualRoomSetOriginInTiles == nil then
                 function Map:GetVirtualRoomSetOriginInTiles() return nil, nil end
+            end
+            if Map.GetVirtualRoomSetHashes == nil then
+                function Map:GetVirtualRoomSetHashes() return {} end
+            end
+            if Map.GetVirtualRoomSetNameAtPoint == nil then
+                function Map:GetVirtualRoomSetNameAtPoint() return nil end
             end
         end
 

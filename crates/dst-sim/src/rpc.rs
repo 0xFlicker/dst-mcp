@@ -34,6 +34,16 @@ pub enum SimRpc {
         item: Guid,
         single: bool,
     },
+    ControllerUseItemOnItemFromInvTile {
+        action_name: String,
+        item: Guid,
+        active_item: Guid,
+    },
+    ControllerUseItemOnSceneFromInvTile {
+        action_name: String,
+        item: Guid,
+        target: Guid,
+    },
     MakeRecipeFromMenu {
         recipe_name: String,
     },
