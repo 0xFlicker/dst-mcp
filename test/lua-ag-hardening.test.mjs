@@ -1189,6 +1189,16 @@ local monkey_frame = {
 }
 assert(ctrl_mod.eval_midfight_flee(monkey_frame) == true, "2 nightmare monkeys mid-fight must escalate to evade_and_escape")
 
+local slurper_frame = {
+    p = { x = -111, z = -192, hp = 79, head_absorb = 0.8, head_dur_pct = 0.78 },
+    mobs = {
+        { prefab = "slurper", x = -111, z = -194, targeting = true },
+        { prefab = "slurper", x = -113, z = -192, targeting = true },
+    },
+    hazards = {},
+}
+assert(ctrl_mod.eval_midfight_flee(slurper_frame) == true, "2 targeting slurpers must escalate immediately to evade_and_escape")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

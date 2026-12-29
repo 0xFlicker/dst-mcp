@@ -2248,6 +2248,16 @@ function M.bind(ctx)
             if combat_rl.pursuing_verb == 9 and tostring(combat_rl.pursuing_id) == recovery_id
                 and t < (combat_rl.pursuing_deadline or 0) then return end
             verb, move = 9, 0
+        elseif combat_rl.mode == "evade_and_escape" and (verb == 0 or (verb >= 20 and verb <= 43))
+            and head and (head.prefab == "slurper" or head.prefab == "bat_boss" or head.prefab == "bat_boss_shadow")
+            and not busy and not active_item and t >= (combat_rl.verb_cd[5] or 0) then
+            -- Instant slurper-head survival reflex: strip latched head-mob while keeping full escape movement.
+            verb = 5
+        elseif combat_rl.mode == "evade_and_escape" and (verb == 0 or (verb >= 20 and verb <= 43))
+            and not head and not busy and not active_item and t >= (combat_rl.verb_cd[3] or 0)
+            and combat_find_best_armor(player, "head") ~= nil then
+            -- Re-equip spare helmet on the run after a Slurper knocks off or breaks worn headgear.
+            verb = 3
         elseif combat_rl.allow_heal and not busy and not active_item and not player:HasTag("attack")
             and t >= (combat_rl.verb_cd[14] or 0)
             and not (verb == 3 or verb == 5 or verb == 13 or verb == 14 or verb == 15 or verb == 16 or verb == 17) then
@@ -2504,6 +2514,16 @@ function M.bind(ctx)
             crl_clear_pursuit()
         end
 
+        if verb >= 36 and verb <= 43 then
+            if combat_rl.mode == "evade_and_escape" then
+                crl_apply_move(player, px, pz, move, dx, dz, req_id)
+                return
+            end
+        end
+        if (verb == 9 or verb == 11) and combat_rl.mode == "evade_and_escape" and not recovery_id then
+            crl_apply_move(player, px, pz, move, dx, dz, req_id)
+            return
+        end
         if verb >= 36 and verb <= 43 and not busy and not player:HasTag("attack") and t >= (combat_rl.verb_cd[verb] or 0) then
             local loot_idx = verb - 35
             local lid = (type(resp.loot_target_id) == "string" or type(resp.loot_target_id) == "number") and tostring(resp.loot_target_id)
@@ -3333,14 +3353,15 @@ function M.bind(ctx)
             merm = true, tallbird = true, beefalo = true, pigguard = true, werepig = true,
             knight = true, bishop = true, rook = true, knight_nightmare = true,
             bishop_nightmare = true, rook_nightmare = true, spider_warrior = true,
-            spider_dropper = true, spider_spitter = true, worm = true, hound = true,
-            firehound = true, icehound = true,
+            spider_dropper = true, spider_spitter = true, slurper = true, worm = true,
+            hound = true, firehound = true, icehound = true,
         }
         local ambush_target = nil
         local near_tentacle = false
         local danger_hostile = false
         local targeting_non_bat = 0
         local targeting_nightmare_monkeys = 0
+        local targeting_slurpers = 0
         local targeting_rook = false
         local threat_sum_x, threat_sum_z, threat_n = 0, 0, 0
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
@@ -3362,6 +3383,7 @@ function M.bind(ctx)
                         threat_sum_x, threat_sum_z, threat_n = threat_sum_x + ex, threat_sum_z + ez, threat_n + 1
                         if unarmored_flee_prefabs[ent.prefab] then danger_hostile = true end
                         if ent.prefab ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                        if ent.prefab == "slurper" then targeting_slurpers = targeting_slurpers + 1 end
                         if ent.prefab == "monkey" and ent:HasTag("nightmare") then
                             targeting_nightmare_monkeys = targeting_nightmare_monkeys + 1
                         end
@@ -3382,6 +3404,7 @@ function M.bind(ctx)
         local hp_cur = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
         local should_flee = near_tentacle
             or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
+            or (targeting_slurpers >= 2)
             or (targeting_nightmare_monkeys >= 2)
             or (targeting_rook and targeting_non_bat >= 2)
             or (targeting_non_bat >= 4)

@@ -358,8 +358,8 @@ local MIDFIGHT_DANGER_PREFABS = {
     merm = true, tallbird = true, beefalo = true, pigguard = true, werepig = true,
     knight = true, bishop = true, rook = true, knight_nightmare = true,
     bishop_nightmare = true, rook_nightmare = true, spider_warrior = true,
-    spider_dropper = true, spider_spitter = true, worm = true, hound = true,
-    firehound = true, icehound = true,
+    spider_dropper = true, spider_spitter = true, slurper = true, worm = true,
+    hound = true, firehound = true, icehound = true,
 }
 local MIDFIGHT_TENTACLE_PREFABS = {
     tentacle = true, tentacle_pillar_arm = true,
@@ -374,7 +374,7 @@ local function eval_midfight_flee(frame)
     local has_armor = ((p.head_absorb or 0) > 0 and (p.head_dur_pct or 0) > 0.01)
         or ((p.body_absorb or 0) > 0 and (p.body_dur_pct or 0) > 0.01)
     local near_tentacle, danger_hostile, targeting_rook = false, false, false
-    local targeting_non_bat, total_targeting, targeting_nightmare_monkeys = 0, 0, 0
+    local targeting_non_bat, total_targeting, targeting_nightmare_monkeys, targeting_slurpers = 0, 0, 0, 0
     local tx_sum, tz_sum, t_n = 0, 0, 0
     for _, m in ipairs(frame.mobs or {}) do
         if m and not m.dead and not m.sleeping then
@@ -389,6 +389,7 @@ local function eval_midfight_flee(frame)
                 tx_sum, tz_sum, t_n = tx_sum + mx, tz_sum + mz, t_n + 1
                 if MIDFIGHT_DANGER_PREFABS[pr] then danger_hostile = true end
                 if pr ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                if pr == "slurper" then targeting_slurpers = targeting_slurpers + 1 end
                 if pr == "monkey" and m.nightmare == true then
                     targeting_nightmare_monkeys = targeting_nightmare_monkeys + 1
                 end
@@ -409,6 +410,7 @@ local function eval_midfight_flee(frame)
     if t_n == 0 then return false end
     local should_flee = near_tentacle
         or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
+        or (targeting_slurpers >= 2)
         or (targeting_nightmare_monkeys >= 2)
         or (targeting_rook and targeting_non_bat >= 2)
         or (targeting_non_bat >= 4)
