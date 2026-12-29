@@ -417,6 +417,7 @@ pub fn boot_world_runtime(
             "SimTearingDown", "SimShuttingDown", "HashesMessageState", "global_error_widget",
             "num_updating_ents", "num_wallupdating_ents", "GetMaxItemSlots",
             "PerformingRestart", "known_error_key", "DEBUG_MODE",
+            "AwardPlayerAchievement", "AwardRadialAchievement",
             "NotifyPlayerProgress", "NotifyPlayerPresence", "NotifyProgress",
             "NotifyLoadingState", "GetSkinData", "PREFAB_SKINS",
             "PREFAB_SKINS_IDS", "PREFAB_SKINS_SHOULD_NOT_SELECT", "WORLDSTATETAGS",
@@ -519,6 +520,8 @@ pub fn boot_world_runtime(
         POPULATING = false
         function GetDebugEntity() return nil end
         function SetDebugEntity() end
+        function AwardPlayerAchievement() end
+        function AwardRadialAchievement() end
         function NotifyPlayerProgress() end
         function NotifyPlayerPresence() end
         function NotifyProgress() end

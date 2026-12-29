@@ -50,6 +50,40 @@ local function is_player_busy(player)
     return player:HasTag("busy") or (player.sg ~= nil and player.sg:HasStateTag("busy"))
 end
 
+local function is_player_riding(player)
+    if player == nil then
+        return false
+    end
+    if player.replica and player.replica.rider and player.replica.rider.IsRiding
+        and player.replica.rider:IsRiding() == true
+    then
+        return true
+    end
+    if player.components and player.components.rider and player.components.rider.IsRiding
+        and player.components.rider:IsRiding() == true
+    then
+        return true
+    end
+    return false
+end
+
+local function is_player_heavy_lifting(player)
+    if player == nil then
+        return false
+    end
+    if player.replica and player.replica.inventory and player.replica.inventory.IsHeavyLifting
+        and player.replica.inventory:IsHeavyLifting() == true
+    then
+        return true
+    end
+    if player.components and player.components.inventory and player.components.inventory.IsHeavyLifting
+        and player.components.inventory:IsHeavyLifting() == true
+    then
+        return true
+    end
+    return false
+end
+
 local function is_accessible_item(player, obj, require_grand_owner)
     if not (obj and obj:IsValid() and obj.components and obj.components.inventoryitem) then
         return false
@@ -91,7 +125,15 @@ end
 local function can_repair_authoritative(target_ent, mat_item)
     local rep = target_ent and target_ent.components and target_ent.components.repairable
     local mat = mat_item and mat_item.components and mat_item.components.repairer
-    if not (rep and mat and rep.repairmaterial == mat.repairmaterial) then
+    if not (rep and mat and rep.repairmaterial ~= nil and rep.repairmaterial == mat.repairmaterial) then
+        return false
+    end
+    local v = rep.repairmaterial
+    local mode_ok = (mat_item:HasTag("work_"..v) and target_ent:HasTag("workrepairable"))
+        or (mat_item:HasTag("health_"..v) and target_ent:HasTag("healthrepairable"))
+        or (mat_item:HasTag("freshen_"..v) and target_ent:HasAnyTag("fresh", "stale", "spoiled"))
+        or (mat_item:HasTag("finiteuses_"..v) and target_ent:HasTag("finiteusesrepairable"))
+    if not mode_ok then
         return false
     end
     if rep.testvalidrepairfn and not rep.testvalidrepairfn(target_ent, mat_item) then
@@ -856,14 +898,19 @@ impl Simulation {
                     then
                         return
                     end
+                    local riding = is_player_riding(p)
+                    local heavy = is_player_heavy_lifting(p)
                     local eligible = false
                     if act == ACTIONS.ADDFUEL then
                         eligible = can_add_fuel_authoritative(p, item, active_item, false)
                     elseif act == ACTIONS.ADDWETFUEL then
                         eligible = can_add_fuel_authoritative(p, item, active_item, true)
                     elseif act == ACTIONS.REPAIR then
-                        eligible = can_repair_authoritative(item, active_item)
+                        -- Build 768999 componentactions.lua:1690-1696: mounted allows owned held
+                        -- targets; unmounted blocks REPAIR while heavy lifting.
+                        eligible = (riding or not heavy) and can_repair_authoritative(item, active_item)
                     elseif act == ACTIONS.SEW then
+                        -- Build 768999 componentactions.lua:1717-1723: mounted allows owned held targets.
                         eligible = active_item.components.sewing ~= nil and item:HasTag("needssewing")
                     elseif act == ACTIONS.FEED then
                         eligible = item.components.eater ~= nil
@@ -909,6 +956,8 @@ impl Simulation {
                     if not can_player_see_target(p, tgt) then
                         return
                     end
+                    local riding = is_player_riding(p)
+                    local heavy = is_player_heavy_lifting(p)
                     local eligible = false
                     if act == ACTIONS.ADDFUEL then
                         eligible = can_add_fuel_authoritative(p, tgt, item, false)
@@ -919,9 +968,12 @@ impl Simulation {
                             and item.components.cookable ~= nil
                             and tgt.components.cooker:CanCook(item, p)
                     elseif act == ACTIONS.REPAIR then
-                        eligible = can_repair_authoritative(tgt, item)
+                        -- Build 768999 componentactions.lua:1690-1696: world targets are not owned
+                        -- in inventory, so both riding and unmounted heavy lifting reject REPAIR.
+                        eligible = (not riding) and (not heavy) and can_repair_authoritative(tgt, item)
                     elseif act == ACTIONS.SEW then
-                        eligible = item.components.sewing ~= nil and tgt:HasTag("needssewing")
+                        -- Build 768999 componentactions.lua:1717-1723: riding rejects world SEW.
+                        eligible = (not riding) and item.components.sewing ~= nil and tgt:HasTag("needssewing")
                     elseif act == ACTIONS.GIVE then
                         eligible = tgt.components.trader ~= nil
                             and tgt.components.trader:AbleToAccept(item, p)
@@ -1416,6 +1468,15 @@ mod tests {
                 ("run_pre", 4),
                 ("run_loop", 16),
                 ("run_pst", 8),
+                ("build_pre", 4),
+                ("build_loop", 16),
+                ("build_pst", 8),
+                ("heavy_idle", 20),
+                ("heavy_pickup", 5),
+                ("heavy_pickup_pst", 10),
+                ("heavy_walk_pre", 4),
+                ("heavy_walk", 16),
+                ("heavy_walk_pst", 8),
             ],
         ))
         .expect("minimal synthetic wilson anim catalog");
@@ -1437,6 +1498,8 @@ mod tests {
             .expect("minimal synthetic rocks anim catalog");
         cat.insert_anim_bin(&make_bank("axe", &[("idle", 1)]))
             .expect("minimal synthetic axe anim catalog");
+        cat.insert_anim_bin(&make_bank("armor_wood", &[("anim", 1)]))
+            .expect("minimal synthetic armor_wood anim catalog");
         Arc::new(cat)
     }
 
@@ -2223,6 +2286,203 @@ mod tests {
         assert_eq!(
             equipped_guid_2, held_lantern,
             "F-006: EQUIP must reject items whose restrictedtag the player lacks"
+        );
+
+        // 6d. F-060: Build 768999 componentactions.lua:1690-1696,1717-1723 mounted (`is_riding`)
+        //     and unmounted heavy-lifting (`is_heavy_lifting`) REPAIR / SEW arrival guards!
+        let (sew_guid, heavy_guid): (u32, u32) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local pg, hl_g, gl_g, rocks_g = ...
+                local p, hl, gl, rocks = Ents[pg], Ents[hl_g], Ents[gl_g], Ents[rocks_g]
+                -- Configure held & ground lanterns as workable+repairable (STONE) and sewable.
+                for _, tgt in ipairs({ hl, gl }) do
+                    if tgt.components.workable == nil then
+                        tgt:AddComponent("workable")
+                    end
+                    tgt.components.workable:SetMaxWork(10)
+                    tgt.components.workable:SetWorkLeft(2)
+                    if tgt.components.repairable == nil then
+                        tgt:AddComponent("repairable")
+                    end
+                    tgt.components.repairable.repairmaterial = MATERIALS.STONE
+                    tgt.components.repairable:SetWorkRepairable(true)
+                    tgt:AddTag("needssewing")
+                    tgt.components.fueled:SetPercent(0.25)
+                end
+                if rocks.components.repairer == nil then
+                    rocks:AddComponent("repairer")
+                end
+                rocks.components.repairer.repairmaterial = MATERIALS.STONE
+                rocks.components.repairer.workrepairvalue = 1
+                rocks.components.stackable:SetStackSize(6)
+                assert(rocks:HasTag("work_stone"), "rocks repairer must carry work_stone tag")
+                -- Reuse an axe as a real sewing kit (finiteuses + sewing) so no extra anim clip is needed.
+                local sew = SpawnPrefab("axe")
+                sew:AddComponent("sewing")
+                sew.components.sewing.repair_value = 40
+                p.components.inventory:GiveItem(sew)
+                -- Heavy body item to toggle authentic `inventory:IsHeavyLifting()`.
+                local heavy = SpawnPrefab("armorwood")
+                heavy:AddTag("heavy")
+                p.components.inventory:GiveItem(heavy)
+                return sew.GUID, heavy.GUID
+                "#,
+            )
+            .call((pg, held_lantern, ground_lantern, held_rocks))
+            .unwrap();
+        let work_left = |s: &Simulation, g: u32| -> f64 {
+            s.host()
+                .lua()
+                .load("return Ents[...].components.workable.workleft")
+                .call(g)
+                .unwrap()
+        };
+
+        // (a) Mounted (`replica.rider:SetRiding(true)`): blocks world REPAIR & world SEW,
+        //     but ALLOWS owned held REPAIR & held SEW!
+        sim.host()
+            .lua()
+            .load("Ents[...].replica.rider:SetRiding(true)")
+            .call::<()>(pg)
+            .unwrap();
+        let gl_work_before_mount = work_left(&sim, ground_lantern);
+        let gl_fuel_before_mount = fuel_pct(&sim, ground_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: "REPAIR".to_owned(),
+            item: Guid(held_rocks),
+            target: Guid(ground_lantern),
+        })
+        .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: "SEW".to_owned(),
+            item: Guid(sew_guid),
+            target: Guid(ground_lantern),
+        })
+        .unwrap();
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            (work_left(&sim, ground_lantern) - gl_work_before_mount).abs() < 1e-6,
+            "F-060: mounted world REPAIR must be rejected"
+        );
+        assert!(
+            fuel_pct(&sim, ground_lantern) <= gl_fuel_before_mount + 1e-6,
+            "F-060: mounted world SEW must be rejected"
+        );
+
+        let hl_work_before_mount = work_left(&sim, held_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: "REPAIR".to_owned(),
+            item: Guid(held_lantern),
+            active_item: Guid(held_rocks),
+        })
+        .unwrap();
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            work_left(&sim, held_lantern) > hl_work_before_mount + 0.1,
+            "F-060: mounted held REPAIR on owned item must succeed"
+        );
+
+        let hl_fuel_before_mount_sew = fuel_pct(&sim, held_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: "SEW".to_owned(),
+            item: Guid(held_lantern),
+            active_item: Guid(sew_guid),
+        })
+        .unwrap();
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            fuel_pct(&sim, held_lantern) > hl_fuel_before_mount_sew + 0.05,
+            "F-060: mounted held SEW on owned item must succeed"
+        );
+
+        // (b) Unmounted heavy lifting (`!riding && is_heavy_lifting`): blocks REPAIR on BOTH
+        //     held and world targets!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local p, h = Ents[({ ... })[1]], Ents[({ ... })[2]]
+                p.replica.rider:SetRiding(false)
+                p.components.inventory:Equip(h)
+                assert(p.replica.inventory:IsHeavyLifting(), "heavy equip must enable IsHeavyLifting()")
+                "#,
+            )
+            .call::<()>((pg, heavy_guid))
+            .unwrap();
+        let hl_work_before_heavy = work_left(&sim, held_lantern);
+        let gl_work_before_heavy = work_left(&sim, ground_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: "REPAIR".to_owned(),
+            item: Guid(held_lantern),
+            active_item: Guid(held_rocks),
+        })
+        .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: "REPAIR".to_owned(),
+            item: Guid(held_rocks),
+            target: Guid(ground_lantern),
+        })
+        .unwrap();
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            (work_left(&sim, held_lantern) - hl_work_before_heavy).abs() < 1e-6,
+            "F-060: unmounted heavy-lifting held REPAIR must be rejected"
+        );
+        assert!(
+            (work_left(&sim, ground_lantern) - gl_work_before_heavy).abs() < 1e-6,
+            "F-060: unmounted heavy-lifting world REPAIR must be rejected"
+        );
+
+        // (c) Positive control: unmounted & not heavy lifting -> world REPAIR & world SEW succeed!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local p = Ents[...]
+                local body = p.components.inventory:Unequip(EQUIPSLOTS.BODY)
+                if body then p.components.inventory:GiveItem(body) end
+                assert(not p.replica.inventory:IsHeavyLifting())
+                "#,
+            )
+            .call::<()>(pg)
+            .unwrap();
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: "REPAIR".to_owned(),
+            item: Guid(held_rocks),
+            target: Guid(ground_lantern),
+        })
+        .unwrap();
+        for _ in 0..55 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            work_left(&sim, ground_lantern) > gl_work_before_heavy + 0.1,
+            "F-060: unmounted non-heavy world REPAIR must succeed"
+        );
+        let gl_fuel_before_sew = fuel_pct(&sim, ground_lantern);
+        sim.dispatch_rpc_now(&SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: "SEW".to_owned(),
+            item: Guid(sew_guid),
+            target: Guid(ground_lantern),
+        })
+        .unwrap();
+        for _ in 0..55 {
+            sim.step_tick().unwrap();
+        }
+        assert!(
+            fuel_pct(&sim, ground_lantern) > gl_fuel_before_sew + 0.05,
+            "F-060: unmounted non-heavy world SEW must succeed"
         );
 
         // 7. UseItemFromInvTile UNEQUIP moves equipped lantern into itemslots (not limbo), then

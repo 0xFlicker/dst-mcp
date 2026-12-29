@@ -40,11 +40,12 @@ use crate::latency::{
 };
 use crate::map_oracle::{MapOracle, MapPredictRequest, VisitedBranch};
 use crate::zero_cheat::{
-    ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap, ClientWitnessedPoi,
-    ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
-    NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
-    DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_LIGHT_CUTOFF, NATIVE_V1_MAX_ENT_SLOTS,
-    NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_SCHEMA_VERSION,
+    is_canonical_repair_tag, ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap,
+    ClientWitnessedPoi, ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind,
+    LocalObstacle, NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
+    DEFAULT_ENTITY_OBS_RANGE, DST_REPAIR_MATERIALS, NATIVE_V1_LIGHT_CUTOFF,
+    NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
+    NATIVE_V1_SCHEMA_VERSION,
 };
 
 /// Client-side memory of static POIs that Wilson actually observed within client vision range
@@ -288,31 +289,9 @@ fn accepts_fuel_tags_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> V
     out
 }
 
-/// Exact Build `768999` `MATERIALS` values (`scripts/constants.lua:1939-1959`) for strictly
-/// client-replicated world repair target tags (`componentactions.lua:1697-1707`, `F-016`).
-const DST_REPAIR_MATERIALS: &[&str] = &[
-    "wood",
-    "stone",
-    "hay",
-    "thulecite",
-    "gem",
-    "gears",
-    "moonrock",
-    "ice",
-    "carrot",
-    "sculpture",
-    "fossil",
-    "moon_altar",
-    "kelp",
-    "shell",
-    "nightmare",
-    "dreadstone",
-    "salt",
-    "vitae",
-];
-
 /// Strictly client-replicated compatible repair tags (`<mode>_<material>`) accepted by a world
-/// entity, mirroring Build `768999` `componentactions.lua:1697-1707` purely from public tags (`F-016`).
+/// entity, mirroring Build `768999` `componentactions.lua:1697-1707` purely from public tags
+/// using the shared canonical [`DST_REPAIR_MATERIALS`] domain (`F-016`, `F-058`).
 fn repair_target_tags_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> Vec<String> {
     let work = has_tag_fast(st, rec_tags, "workrepairable");
     let health = has_tag_fast(st, rec_tags, "healthrepairable");
@@ -513,6 +492,8 @@ pub fn extract_native_zero_cheat_view(
                 wet_pct = 0, temp = 25,
                 has_nightvision = false,
                 inked = false, in_storm_without_vision = false,
+                is_riding = false, is_heavy_lifting = false,
+                builder_busy = false,
                 has_active_item = false,
                 free_main = 15, free_overflow = 0, has_overflow = false,
                 is_day = true, is_dusk = false, is_night = false,
@@ -634,6 +615,21 @@ pub fn extract_native_zero_cheat_view(
                 can_see_storm = ok_gt and (gt == true)
             end
             out.in_storm_without_vision = in_storm and not can_see_storm
+            -- Build 768999 `componentactions.lua:1690-1696, 1719-1720` mounted & heavy-lifting state (`F-060`).
+            if p.replica and p.replica.rider and p.replica.rider.IsRiding then
+                local ok_r, r_val = pcall(function() return p.replica.rider:IsRiding() end)
+                out.is_riding = ok_r and (r_val == true)
+            elseif cmps.rider and cmps.rider.IsRiding then
+                local ok_r, r_val = pcall(function() return cmps.rider:IsRiding() end)
+                out.is_riding = ok_r and (r_val == true)
+            end
+            if p.replica and p.replica.inventory and p.replica.inventory.IsHeavyLifting then
+                local ok_hl, hl_val = pcall(function() return p.replica.inventory:IsHeavyLifting() end)
+                out.is_heavy_lifting = ok_hl and (hl_val == true)
+            elseif cmps.inventory and cmps.inventory.IsHeavyLifting then
+                local ok_hl, hl_val = pcall(function() return cmps.inventory:IsHeavyLifting() end)
+                out.is_heavy_lifting = ok_hl and (hl_val == true)
+            end
 
             -- Build 768999 `inventoryitem_classified.lua:23-46` quantization (`F-005`):
             -- 100 buckets for `percentused` (`armor`/`finiteuses`/`fueled`), 62 buckets for `perish`.
@@ -1086,10 +1082,12 @@ pub fn extract_native_zero_cheat_view(
                     end
                 end
 
-                -- Build 768999 `MakeRecipeFromMenu` eligibility (`F-007`): menu craft requires
-                -- `rec.placer == nil`, `KnowsRecipe(rec)` or (`CanLearn` && `CanPrototypeRecipe`),
-                -- open inventory, `!builder_busy` (pending classified inventory/overflow ops),
-                -- and ingredients. Never admit locked recipes!
+                out.builder_busy = builder_busy
+
+                -- Build 768999 `MakeRecipeFromMenu` eligibility (`F-007`, `F-059`): rank and
+                -- truncate top-24 strictly on pre-overlay menu eligibility (`inv_open and has_ing`,
+                -- BEFORE applying `builder_busy` / pending client ops), then apply `builder_busy`
+                -- strictly as a post-selection overlay keeping all 24 recipe IDs & ordering stable!
                 for _, rec in pairs(AllRecipes) do
                     if type(rec) == "table" and rec.name and rec.placer == nil then
                         local btag = rec.builder_tag
@@ -1118,7 +1116,7 @@ pub fn extract_native_zero_cheat_view(
                                     local ok_cb, cb = pcall(function() return builder:CanBuild(rec.name) end)
                                     has_ing = ok_cb and (cb == true)
                                 end
-                                local can_build = inv_open and (not builder_busy) and has_ing
+                                local can_build = inv_open and has_ing
                                 local lf, tw, ar, ss = classify_recipe(rec)
                                 local n_ing = (rec.ingredients and #rec.ingredients) or 0
                                 out.recipes[#out.recipes + 1] = {
@@ -1184,7 +1182,7 @@ pub fn extract_native_zero_cheat_view(
             if let Ok(rst_tbl) = row.raw_get::<Table>("repair_source_tags") {
                 for rt in rst_tbl.sequence_values::<String>() {
                     let s = rt?;
-                    if !s.is_empty() {
+                    if is_canonical_repair_tag(&s) {
                         repair_source_tags.push(s);
                     }
                 }
@@ -1195,7 +1193,7 @@ pub fn extract_native_zero_cheat_view(
             if let Ok(rtt_tbl) = row.raw_get::<Table>("repair_target_tags") {
                 for rt in rtt_tbl.sequence_values::<String>() {
                     let s = rt?;
-                    if !s.is_empty() {
+                    if is_canonical_repair_tag(&s) {
                         repair_target_tags.push(s);
                     }
                 }
@@ -1280,6 +1278,11 @@ pub fn extract_native_zero_cheat_view(
     let player_in_storm_without_vision = lua_batch
         .raw_get::<bool>("in_storm_without_vision")
         .unwrap_or(false);
+    let player_is_riding = lua_batch.raw_get::<bool>("is_riding").unwrap_or(false);
+    let player_is_heavy_lifting = lua_batch
+        .raw_get::<bool>("is_heavy_lifting")
+        .unwrap_or(false);
+    let builder_busy = lua_batch.raw_get::<bool>("builder_busy").unwrap_or(false);
     let alive = lua_batch.raw_get::<bool>("alive").unwrap_or(true);
     let can_act =
         alive && !player_is_ghost && !player_busy && !player_frozen && !player_electrocuted;
@@ -1801,7 +1804,8 @@ pub fn extract_native_zero_cheat_view(
                 let action: Option<&'static str> = if (0.0..1.0).contains(&dst_it.pct) {
                     if let Some(fuel_act) = src_it.fuel_action_for_tags(&dst_it.accepts_fuel_tags) {
                         Some(fuel_act)
-                    } else if dst_it.is_repairable
+                    } else if (player_is_riding || !player_is_heavy_lifting)
+                        && dst_it.is_repairable
                         && src_it.can_repair_target_tags(&dst_it.repair_target_tags)
                     {
                         Some("REPAIR")
@@ -1845,9 +1849,12 @@ pub fn extract_native_zero_cheat_view(
                         Some(fuel_act)
                     } else if src_it.can_cook_item && ent.is_cooker_or_fire {
                         Some("COOK")
-                    } else if src_it.can_repair_target_tags(&ent.repair_target_tags) {
+                    } else if !player_is_riding
+                        && !player_is_heavy_lifting
+                        && src_it.can_repair_target_tags(&ent.repair_target_tags)
+                    {
                         Some("REPAIR")
-                    } else if src_it.can_sew && ent.is_sewable {
+                    } else if !player_is_riding && src_it.can_sew && ent.is_sewable {
                         Some("SEW")
                     } else if !src_equipped && ent.is_container {
                         Some("STORE")
@@ -1950,6 +1957,8 @@ pub fn extract_native_zero_cheat_view(
         has_nightvision: player_has_nightvision,
         inked: player_inked,
         in_storm_without_vision: player_in_storm_without_vision,
+        is_riding: player_is_riding,
+        is_heavy_lifting: player_is_heavy_lifting,
         task,
     };
     masks.apply_player_state_gates(&player);
@@ -1969,7 +1978,7 @@ pub fn extract_native_zero_cheat_view(
         web8,
     };
 
-    Ok(ZeroCheatView {
+    let mut view = ZeroCheatView {
         tick,
         player,
         env,
@@ -1980,7 +1989,11 @@ pub fn extract_native_zero_cheat_view(
         revealed_tiles,
         witnessed_pois,
         local_obstacles,
-    })
+    };
+    // F-059: Apply pending classified inventory/overflow busy state strictly as a post-selection
+    // overlay AFTER ranking & truncating top-24 recipes so slot identities & order stay stable!
+    view.apply_client_pending_inventory_gate(builder_busy);
+    Ok(view)
 }
 
 /// Converts a typed, GUID-addressed [`ClientRpc`] into its exact 1:1 authoritative
@@ -6109,7 +6122,23 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             .iter()
             .position(|o| o.as_ref().is_some_and(|s| s.prefab == "icehat"))
             .expect("icehat slot");
-        let hat_pct_before = view.inv[hat_slot].as_ref().unwrap().pct;
+        // F-064 (R6): Explicitly assert real `log`'s extracted repair capability and canonical
+        // source tags (`health_wood`) BEFORE testing `log` -> `icehat` rejection!
+        let log_rec = view.inv[log_slot].as_ref().unwrap();
+        assert!(
+            log_rec.can_repair,
+            "F-064: real Build 768999 log must extract can_repair == true"
+        );
+        assert!(
+            log_rec.repair_source_tags.iter().any(|t| t == "health_wood"),
+            "F-064: real Build 768999 log must extract health_wood tag, got {:?}",
+            log_rec.repair_source_tags
+        );
+        let ice_rec = view.inv[ice_slot].as_ref().unwrap();
+        assert!(ice_rec.can_repair && ice_rec.repair_source_tags.iter().any(|t| t == "freshen_ice"));
+        let hat_rec = view.inv[hat_slot].as_ref().unwrap();
+        assert!(hat_rec.is_repairable && hat_rec.repair_target_tags.iter().any(|t| t == "freshen_ice"));
+        let hat_pct_before = hat_rec.pct;
         assert!((0.0..1.0).contains(&hat_pct_before));
 
         // Incompatible `log` (WOOD `health_wood`) -> `icehat` (ICE `freshen_ice`) MUST NOT be advertised!
@@ -6144,6 +6173,123 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 .get(&(ice_slot as u8, hat_slot as u8))
                 .map(String::as_str),
             Some("REPAIR")
+        );
+
+        // F-060 (R6): Real-DST mounted (`is_riding`) & unmounted heavy-lifting (`is_heavy_lifting`)
+        // extraction & mask gating against a world `repairable_wood`+`healthrepairable` target!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                local wt = SpawnPrefab("rocks")
+                wt.Transform:SetPosition(2.0, 0, 0.0)
+                wt:AddTag("repairable_wood")
+                wt:AddTag("healthrepairable")
+                wt:AddTag("needssewing")
+                -- 1) Unmounted heavy lifting suppresses BOTH held ice->icehat & world log->wt REPAIR!
+                w._orig_hl = w.replica.inventory.IsHeavyLifting
+                w.replica.inventory.IsHeavyLifting = function() return true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let heavy_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&heavy_view).unwrap();
+        assert!(heavy_view.player.is_heavy_lifting && !heavy_view.player.is_riding);
+        let wt_idx_h = heavy_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "rocks" && (e.x - 2.0).abs() < 0.5)
+            .expect("repairable world rock at (2,0)");
+        assert_eq!(
+            heavy_view.masks.inv_apply_inv_mask[ice_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            0,
+            "F-060: unmounted heavy lifting must suppress held ice->icehat REPAIR"
+        );
+        assert_eq!(
+            heavy_view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + wt_idx_h],
+            0,
+            "F-060: unmounted heavy lifting must suppress world log->rock REPAIR"
+        );
+
+        // 2) Mounted (`is_riding=true`, not heavy): held ice->icehat REPAIR ALLOWED, world log->wt REPAIR BLOCKED!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                w.replica.inventory.IsHeavyLifting = w._orig_hl
+                w._orig_riding = w.replica.rider and w.replica.rider.IsRiding
+                if w.replica.rider then
+                    w.replica.rider.IsRiding = function() return true end
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let riding_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&riding_view).unwrap();
+        assert!(riding_view.player.is_riding && !riding_view.player.is_heavy_lifting);
+        let wt_idx_r = riding_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "rocks" && (e.x - 2.0).abs() < 0.5)
+            .expect("repairable world rock at (2,0)");
+        assert_eq!(
+            riding_view.masks.inv_apply_inv_mask[ice_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            1,
+            "F-060: mounted actor must still permit held owned ice->icehat REPAIR"
+        );
+        assert_eq!(
+            riding_view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + wt_idx_r],
+            0,
+            "F-060: mounted actor must suppress world log->rock REPAIR"
+        );
+
+        // 3) Unmounted normal: world log->wt REPAIR IS advertised!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                if w.replica.rider then w.replica.rider.IsRiding = w._orig_riding end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let normal_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&normal_view).unwrap();
+        let wt_idx_n = normal_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "rocks" && (e.x - 2.0).abs() < 0.5)
+            .expect("repairable world rock at (2,0)");
+        assert_eq!(
+            normal_view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + wt_idx_n],
+            1,
+            "F-060: unmounted normal actor must advertise world log->rock REPAIR"
         );
         let rpcs = translate_native_action(
             &NativeAction {
@@ -6181,5 +6327,73 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             hat_pct_before,
             hat_after.pct
         );
+
+        // F-059 (R6): Multi-recipe (>24 known menu candidates) ordering & truncation stability
+        // under pending classified op overlay: unlock >=30 menu recipes and verify ALL 24 recipe
+        // slot IDs & ordering remain 100% IDENTICAL when `builder_busy` toggles true!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                local tw = SpawnPrefab("twigs"); tw.components.stackable:SetStackSize(4); w.components.inventory:GiveItem(tw)
+                local cg = SpawnPrefab("cutgrass"); cg.components.stackable:SetStackSize(4); w.components.inventory:GiveItem(cg)
+                local added = 0
+                for name, rec in pairs(AllRecipes) do
+                    if type(rec) == "table" and rec.name and rec.placer == nil and rec.builder_tag == nil then
+                        w.components.builder:AddRecipe(rec.name)
+                        added = added + 1
+                        if added >= 35 then break end
+                    end
+                end
+                assert(added >= 30, "F-059: expected >=30 unlocked menu recipes, got " .. tostring(added))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let before_busy = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert_eq!(before_busy.recipes.len(), NATIVE_V1_MAX_REC_SLOTS);
+        assert!(before_busy.recipes.iter().any(|r| r.can_build));
+        let names_before: Vec<String> = before_busy.recipes.iter().map(|r| r.name.clone()).collect();
+        let hashes_before: Vec<u32> = before_busy.recipes.iter().map(|r| r.name_hash).collect();
+
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local rinv = ThePlayer.replica and ThePlayer.replica.inventory
+                assert(rinv and rinv.classified)
+                rinv.classified._busy = true
+                rinv.classified.IsBusy = function(inst) return inst._busy == true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let during_busy = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&during_busy).unwrap();
+        let names_during: Vec<String> = during_busy.recipes.iter().map(|r| r.name.clone()).collect();
+        let hashes_during: Vec<u32> = during_busy.recipes.iter().map(|r| r.name_hash).collect();
+        assert_eq!(
+            names_during, names_before,
+            "F-059: pending overlay must NOT permute or drop any of the 24 recipe slots!"
+        );
+        assert_eq!(hashes_during, hashes_before);
+        assert!(during_busy.recipes.iter().all(|r| !r.can_build));
+        assert_eq!(during_busy.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
+        assert_eq!(during_busy.masks.verb_mask[crate::latency::NativeVerb::Craft as usize], 0);
     }
 }

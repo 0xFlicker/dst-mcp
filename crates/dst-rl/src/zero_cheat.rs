@@ -318,6 +318,44 @@ pub enum InvSlotKind {
     Overflow = 4,
 }
 
+/// Exact Build `768999` `MATERIALS` values (`scripts/constants.lua:1939-1959`) shared between
+/// extraction (`sim_bridge.rs`) and strict mask validation (`zero_cheat.rs`, `F-058`).
+pub const DST_REPAIR_MATERIALS: &[&str] = &[
+    "wood",
+    "stone",
+    "hay",
+    "thulecite",
+    "gem",
+    "gears",
+    "moonrock",
+    "ice",
+    "carrot",
+    "sculpture",
+    "fossil",
+    "moon_altar",
+    "kelp",
+    "shell",
+    "nightmare",
+    "dreadstone",
+    "salt",
+    "vitae",
+];
+
+/// Exact Build `768999` repair modes (`scripts/componentactions.lua:1699-1702`, `F-058`).
+pub const DST_REPAIR_MODES: &[&str] = &["work", "health", "freshen", "finiteuses"];
+
+/// Returns `true` iff `tag` belongs to the canonical Build `768999` 4-mode × 18-material
+/// `<mode>_<material>` repair domain (`F-058`: splits on the FIRST `'_'` so underscore
+/// materials like `"moon_altar"` validate cleanly while fabricated `"bogus_wood"` or
+/// `"work_unobtanium"` are rejected!).
+#[inline]
+pub fn is_canonical_repair_tag(tag: &str) -> bool {
+    let Some((mode, mat)) = tag.split_once('_') else {
+        return false;
+    };
+    DST_REPAIR_MODES.contains(&mode) && DST_REPAIR_MATERIALS.contains(&mat)
+}
+
 /// Engine-derived properties of one occupied inventory slot (`0..32`).
 ///
 /// Zero hardcoded food/item whitelists: every field is read directly from DST item components
@@ -426,14 +464,15 @@ impl ClientInvSlot {
     }
 
     /// Returns `true` iff this item can legally repair a target advertising `target_repair_tags`
-    /// under Build `768999` `componentactions.lua:1697-1707` (`<mode>_<material>` tag intersection, `F-016`).
+    /// under Build `768999` `componentactions.lua:1697-1707` — requiring BOTH canonical
+    /// 4-mode × 18-material `<mode>_<material>` tag membership (`is_canonical_repair_tag`, `F-058`)
+    /// AND exact intersection (`F-016`).
     pub fn can_repair_target_tags(&self, target_repair_tags: &[String]) -> bool {
         self.can_repair
-            && !self.repair_source_tags.is_empty()
             && self
                 .repair_source_tags
                 .iter()
-                .any(|src_t| !src_t.is_empty() && target_repair_tags.contains(src_t))
+                .any(|src_t| is_canonical_repair_tag(src_t) && target_repair_tags.contains(src_t))
     }
 }
 
@@ -555,6 +594,12 @@ pub struct ClientPlayerSnap {
     /// `true` when survivor is inside sandstorm/moonstorm/miasma without storm-vision goggles
     /// (`simutil.lua:547-549`, restricts vision to `dist_sq < SANDSTORM_VISION_RANGE_SQ = 25.0`, `F-004`).
     pub in_storm_without_vision: bool,
+    /// `true` when survivor is mounted (`replica.rider:IsRiding()`, `componentactions.lua:1690,1719`, `F-060`).
+    #[serde(default)]
+    pub is_riding: bool,
+    /// `true` when survivor is carrying a heavy body item (`replica.inventory:IsHeavyLifting()`, `componentactions.lua:1694`, `F-060`).
+    #[serde(default)]
+    pub is_heavy_lifting: bool,
     /// Planner task mode & optional `(x, z)` waypoint (`self_obs[41..49]`).
     pub task: TaskConditioning,
 }
@@ -597,6 +642,8 @@ impl Default for ClientPlayerSnap {
             has_nightvision: false,
             inked: false,
             in_storm_without_vision: false,
+            is_riding: false,
+            is_heavy_lifting: false,
             task: TaskConditioning::default(),
         }
     }
@@ -1632,11 +1679,16 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         }
                     }
                     "REPAIR" => {
+                        if !p.is_riding && p.is_heavy_lifting {
+                            return Err(RlError::InvalidArg(format!(
+                                "inv_apply_inv_mask[{src},{dst}] REPAIR is forbidden while unmounted and heavy lifting"
+                            )));
+                        }
                         if !dst_slot.is_repairable
                             || !src_slot.can_repair_target_tags(&dst_slot.repair_target_tags)
                         {
                             return Err(RlError::InvalidArg(format!(
-                                "inv_apply_inv_mask[{src},{dst}] REPAIR requires compatible material/mode tags (src_can={}, src={:?}, dst_rep={}, dst={:?})",
+                                "inv_apply_inv_mask[{src},{dst}] REPAIR requires canonical compatible material/mode tags (src_can={}, src={:?}, dst_rep={}, dst={:?})",
                                 src_slot.can_repair, src_slot.repair_source_tags, dst_slot.is_repairable, dst_slot.repair_target_tags
                             )));
                         }
@@ -1733,14 +1785,29 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         }
                     }
                     "REPAIR" => {
+                        if p.is_riding {
+                            return Err(RlError::InvalidArg(format!(
+                                "inv_apply_world_mask[{src},{ent_idx}] REPAIR on world target is forbidden while riding"
+                            )));
+                        }
+                        if p.is_heavy_lifting {
+                            return Err(RlError::InvalidArg(format!(
+                                "inv_apply_world_mask[{src},{ent_idx}] REPAIR is forbidden while heavy lifting"
+                            )));
+                        }
                         if !src_slot.can_repair_target_tags(&ent.repair_target_tags) {
                             return Err(RlError::InvalidArg(format!(
-                                "inv_apply_world_mask[{src},{ent_idx}] REPAIR requires compatible material/mode tags (src_can={}, src={:?}, ent={:?})",
+                                "inv_apply_world_mask[{src},{ent_idx}] REPAIR requires canonical compatible material/mode tags (src_can={}, src={:?}, ent={:?})",
                                 src_slot.can_repair, src_slot.repair_source_tags, ent.repair_target_tags
                             )));
                         }
                     }
                     "SEW" => {
+                        if p.is_riding {
+                            return Err(RlError::InvalidArg(format!(
+                                "inv_apply_world_mask[{src},{ent_idx}] SEW on world target is forbidden while riding"
+                            )));
+                        }
                         if !src_slot.can_sew || !ent.is_sewable {
                             return Err(RlError::InvalidArg(format!(
                                 "inv_apply_world_mask[{src},{ent_idx}] SEW requires src.can_sew && ent.is_sewable"
@@ -2687,12 +2754,82 @@ mod tests {
             m.entities[0].is_cooker_or_fire = false;
             assert!(validate_native_masks(&m).is_err(), "F-057: COOK with is_cooker_or_fire=false alone must fail");
 
+            // F-058 & F-064 (R6): Canonical 4-mode x 18-material repair domain (including
+            // underscore material `work_moon_altar`), matching-fabricated-tag rejection
+            // (`bogus_wood`, `work_unobtanium`), AND same-material different-mode rejection
+            // (`work_wood` vs `work_wood` PASS, `health_wood` vs `work_wood` FAIL) for BOTH held & world!
+            assert!(is_canonical_repair_tag("work_moon_altar"));
+            assert!(is_canonical_repair_tag("freshen_ice"));
+            assert!(!is_canonical_repair_tag("bogus_wood"));
+            assert!(!is_canonical_repair_tag("work_unobtanium"));
+            assert!(!is_canonical_repair_tag("wood"));
+
+            // Underscore material `work_moon_altar` passes in both held and world!
+            let mut m = rv.clone();
+            m.inv[3].as_mut().unwrap().repair_source_tags = vec!["work_moon_altar".to_owned()];
+            m.inv[1].as_mut().unwrap().repair_target_tags = vec!["work_moon_altar".to_owned()];
+            assert!(validate_native_masks(&m).is_ok(), "F-058: valid underscore material work_moon_altar must pass");
+            // Matching fabricated tags rejected on held REPAIR!
+            for fabricated in ["bogus_wood", "work_unobtanium"] {
+                let mut f = rv.clone();
+                f.inv[3].as_mut().unwrap().repair_source_tags = vec![fabricated.to_owned()];
+                f.inv[1].as_mut().unwrap().repair_target_tags = vec![fabricated.to_owned()];
+                assert!(
+                    validate_native_masks(&f).is_err(),
+                    "F-058: matching fabricated held repair tag {fabricated:?} must fail"
+                );
+            }
+            // Same-material, same-mode (`work_wood` vs `work_wood`) PASSES; same-material,
+            // different-mode (`health_wood` vs `work_wood`) FAILS on held REPAIR (`F-064`)!
+            let mut mode_ok = rv.clone();
+            mode_ok.inv[3].as_mut().unwrap().repair_source_tags = vec!["work_wood".to_owned()];
+            mode_ok.inv[1].as_mut().unwrap().repair_target_tags = vec!["work_wood".to_owned()];
+            assert!(validate_native_masks(&mode_ok).is_ok(), "F-064: held work_wood vs work_wood must pass");
+            let mut mode_bad = mode_ok.clone();
+            mode_bad.inv[3].as_mut().unwrap().repair_source_tags = vec!["health_wood".to_owned()];
+            assert!(validate_native_masks(&mode_bad).is_err(), "F-064: held health_wood vs work_wood must fail");
+
+            // F-060 (R6): Mounted (`is_riding=true`) STILL permits held REPAIR & SEW on owned items,
+            // whereas unmounted `is_heavy_lifting=true` FORBIDS held REPAIR (and mounted + heavy allows it per componentactions.lua:1690-1696)!
+            let mut mounted_held_rep = rv.clone();
+            mounted_held_rep.player.is_riding = true;
+            assert!(validate_native_masks(&mounted_held_rep).is_ok(), "F-060: mounted held REPAIR must pass");
+            let mut heavy_held_rep = rv.clone();
+            heavy_held_rep.player.is_riding = false;
+            heavy_held_rep.player.is_heavy_lifting = true;
+            assert!(validate_native_masks(&heavy_held_rep).is_err(), "F-060: unmounted heavy-lifting held REPAIR must fail");
+
             // World REPAIR: positive passes; disable src.can_repair / mismatch material / empty ent tags!
             let mut wrv = wv.clone();
             wrv.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
             wrv.masks.inv_apply_world_actions.insert((3, 0), "REPAIR".to_owned());
             wrv.masks.recompute_verb_mask();
-            assert!(validate_native_masks(&wrv).is_ok(), "F-057: valid world REPAIR must pass");
+            assert!(validate_native_masks(&wrv).is_ok(), "F-057/F-064: valid world work_wood vs work_wood REPAIR must pass");
+            // F-064: same-material different-mode (`health_wood` vs `work_wood`) fails on world REPAIR!
+            let mut m = wrv.clone();
+            m.inv[3].as_mut().unwrap().repair_source_tags = vec!["health_wood".to_owned()];
+            assert!(validate_native_masks(&m).is_err(), "F-064: world health_wood vs work_wood must fail");
+            // F-058: underscore material passes & matching fabricated tags fail on world REPAIR!
+            let mut m = wrv.clone();
+            m.inv[3].as_mut().unwrap().repair_source_tags = vec!["work_moon_altar".to_owned()];
+            m.entities[0].repair_target_tags = vec!["work_moon_altar".to_owned()];
+            assert!(validate_native_masks(&m).is_ok(), "F-058: world work_moon_altar must pass");
+            for fabricated in ["bogus_wood", "work_unobtanium"] {
+                let mut f = wrv.clone();
+                f.inv[3].as_mut().unwrap().repair_source_tags = vec![fabricated.to_owned()];
+                f.entities[0].repair_target_tags = vec![fabricated.to_owned()];
+                assert!(
+                    validate_native_masks(&f).is_err(),
+                    "F-058: matching fabricated world repair tag {fabricated:?} must fail"
+                );
+            }
+            // F-060: mounted OR heavy-lifting forbids world REPAIR!
+            let mut m = wrv.clone();
+            m.player.is_riding = true;
+            assert!(validate_native_masks(&m).is_err(), "F-060: mounted world REPAIR must fail");
+            let mut m = wrv.clone();
+            m.player.is_heavy_lifting = true;
+            assert!(validate_native_masks(&m).is_err(), "F-060: heavy-lifting world REPAIR must fail");
             let mut m = wrv.clone();
             m.inv[3].as_mut().unwrap().can_repair = false;
             assert!(validate_native_masks(&m).is_err(), "F-057: world REPAIR src.can_repair=false alone must fail");
@@ -2703,12 +2840,19 @@ mod tests {
             m.entities[0].repair_target_tags.clear();
             assert!(validate_native_masks(&m).is_err(), "F-057: world REPAIR empty ent.repair_target_tags alone must fail");
 
-            // World SEW: positive passes; disable src.can_sew alone fails; disable ent.is_sewable alone fails!
+            // World SEW: positive passes; mounted (`is_riding`) forbids world SEW (while held SEW passes!);
+            // disable src.can_sew alone fails; disable ent.is_sewable alone fails!
+            let mut mounted_held_sew = sv.clone();
+            mounted_held_sew.player.is_riding = true;
+            assert!(validate_native_masks(&mounted_held_sew).is_ok(), "F-060: mounted held SEW must pass");
             let mut wsv = wv.clone();
             wsv.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
             wsv.masks.inv_apply_world_actions.insert((3, 0), "SEW".to_owned());
             wsv.masks.recompute_verb_mask();
             assert!(validate_native_masks(&wsv).is_ok(), "F-057: valid world SEW must pass");
+            let mut m = wsv.clone();
+            m.player.is_riding = true;
+            assert!(validate_native_masks(&m).is_err(), "F-060: mounted world SEW must fail");
             let mut m = wsv.clone();
             m.inv[3].as_mut().unwrap().can_sew = false;
             assert!(validate_native_masks(&m).is_err(), "F-057: world SEW src.can_sew=false alone must fail");

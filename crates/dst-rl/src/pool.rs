@@ -1213,14 +1213,31 @@ impl WorkerEnv {
             }
         }
 
-        // 2. Fuel drain on active equipped lights/nightvision and lit ground emitters.
-        for slot in self.auth_inv.iter_mut().take(3).flatten() {
-            if (slot.light_active && slot.light_radius > 0.0) || slot.has_nightvision {
-                slot.pct = (slot.pct - 0.002 * TICK_DT_F32).max(0.0);
-                if slot.pct <= 0.0 {
-                    slot.light_active = false;
+        // 2. Fuel drain on active equipped lights/nightvision and lit ground emitters (`F-062`).
+        let mut burned_out_torch = false;
+        for slot_opt in self.auth_inv.iter_mut().take(3) {
+            let mut remove_torch = false;
+            if let Some(slot) = slot_opt.as_mut() {
+                if (slot.light_active && slot.light_radius > 0.0) || slot.has_nightvision {
+                    slot.pct = (slot.pct - 0.002 * TICK_DT_F32).max(0.0);
+                    if slot.pct <= 0.0 {
+                        slot.light_active = false;
+                        if slot.prefab == "torch" {
+                            remove_torch = true;
+                        }
+                    }
                 }
             }
+            if remove_torch {
+                *slot_opt = None;
+                burned_out_torch = true;
+            }
+        }
+        if burned_out_torch {
+            // `F-062`: Build 768999 `prefabs/torch.lua:232-252,510`: depleted equipped torch is
+            // removed (`unequip`), canceling any active attack swing while preserving cooldown!
+            self.cancel_active_attack();
+            self.recompute_slot_counts_and_recipes();
         }
         for ae in &mut self.auth_entities {
             if let Some(fp) = ae.fuel_pct.as_mut() {
@@ -1666,6 +1683,29 @@ impl WorkerEnv {
         self.auth_player.moving = false;
     }
 
+    /// Synchronizes `has_nightvision` and `LightWorld` immediately after any lighting- or
+    /// vision-changing RPC so subsequent same-tick or delayed target-bound RPCs evaluate exact
+    /// arrival-time `CanEntitySeePoint` visibility (`F-061`).
+    fn sync_vision_state(&mut self) {
+        self.auth_player.has_nightvision = self
+            .auth_inv
+            .iter()
+            .take(3)
+            .flatten()
+            .any(|s| s.has_nightvision && s.pct > 0.0);
+        self.rebuild_lights();
+    }
+
+    /// Rechecks Build `768999` `CanEntitySeePoint` visibility for a target entity at RPC arrival
+    /// time (`F-061`, matching `simulation.rs:909-911`).
+    fn can_see_entity_at_arrival(&self, ae: &AuthEntity) -> bool {
+        ZeroCheatView::can_see_point_for_player(
+            &self.lights,
+            &self.auth_player,
+            Vec3::new(ae.snap.x, 0.0, ae.snap.z),
+        )
+    }
+
     fn apply_rpc(&mut self, rpc: ClientRpc, reward: &mut f32) {
         if !self.auth_player.alive {
             return;
@@ -1715,6 +1755,9 @@ impl WorkerEnv {
                         .iter()
                         .find(|e| e.snap.guid == tgt && e.hp.is_some_and(|hp| hp > 0.0))
                     {
+                        if !self.can_see_entity_at_arrival(ae) {
+                            return;
+                        }
                         let dx = ae.snap.x - self.auth_player.x;
                         let dz = ae.snap.z - self.auth_player.z;
                         let d = dx.hypot(dz);
@@ -1735,6 +1778,9 @@ impl WorkerEnv {
                         .iter()
                         .position(|e| e.snap.guid == tgt && e.pickup_item.is_some())
                     {
+                        if !self.can_see_entity_at_arrival(&self.auth_entities[pos]) {
+                            return;
+                        }
                         let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
                             .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                         if d <= 3.5 {
@@ -1755,6 +1801,7 @@ impl WorkerEnv {
                                         *reward += 0.1;
                                     }
                                 }
+                                self.sync_vision_state();
                             }
                         }
                     }
@@ -1767,6 +1814,9 @@ impl WorkerEnv {
                                 && e.work_left > 0
                                 && (e.required_tool_bit & required_bit) != 0
                         }) {
+                            if !self.can_see_entity_at_arrival(&self.auth_entities[pos]) {
+                                return;
+                            }
                             let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
                                 .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                             if d <= 3.5 {
@@ -1803,6 +1853,9 @@ impl WorkerEnv {
                         .iter()
                         .position(|e| e.snap.guid == tgt && e.snap.is_pickable)
                     {
+                        if !self.can_see_entity_at_arrival(&self.auth_entities[pos]) {
+                            return;
+                        }
                         let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
                             .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                         if d <= 3.5 {
@@ -1843,6 +1896,7 @@ impl WorkerEnv {
                                 }
                             }
                             *reward += 0.15;
+                            self.sync_vision_state();
                         }
                     }
                 }
@@ -1854,29 +1908,39 @@ impl WorkerEnv {
             } => {
                 // Buffered world secondary action stops any active direct walking (`F-012`).
                 self.stop_direct_walking();
-                // `F-041`: Require interaction range (`<= 3.5u`) at arrival time for ground machine toggles!
+                // `F-041` & `F-061`: Require visibility + interaction range (`<= 3.5u`) at arrival time!
                 if action == "TURNOFF" {
-                    if let Some(ae) = self.auth_entities.iter_mut().find(|e| e.snap.guid == tgt) {
-                        let d = (ae.snap.x - self.auth_player.x)
-                            .hypot(ae.snap.z - self.auth_player.z);
+                    if let Some(pos) = self.auth_entities.iter().position(|e| e.snap.guid == tgt) {
+                        if !self.can_see_entity_at_arrival(&self.auth_entities[pos]) {
+                            return;
+                        }
+                        let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
+                            .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                         if d <= 3.5 {
-                            if let Some(em) = ae.light_emitter.as_mut() {
+                            if let Some(em) = self.auth_entities[pos].light_emitter.as_mut() {
                                 em.enabled = false;
                             }
-                            ae.snap.light_radius = 0.0;
-                            ae.snap.secondary_action = Some("TURNON".to_owned());
+                            self.auth_entities[pos].snap.light_radius = 0.0;
+                            self.auth_entities[pos].snap.secondary_action =
+                                Some("TURNON".to_owned());
+                            self.sync_vision_state();
                         }
                     }
                 } else if action == "TURNON" {
-                    if let Some(ae) = self.auth_entities.iter_mut().find(|e| e.snap.guid == tgt) {
-                        let d = (ae.snap.x - self.auth_player.x)
-                            .hypot(ae.snap.z - self.auth_player.z);
-                        if d <= 3.5 && ae.fuel_pct.unwrap_or(1.0) > 0.0 {
-                            if let Some(em) = ae.light_emitter.as_mut() {
+                    if let Some(pos) = self.auth_entities.iter().position(|e| e.snap.guid == tgt) {
+                        if !self.can_see_entity_at_arrival(&self.auth_entities[pos]) {
+                            return;
+                        }
+                        let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
+                            .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
+                        if d <= 3.5 && self.auth_entities[pos].fuel_pct.unwrap_or(1.0) > 0.0 {
+                            if let Some(em) = self.auth_entities[pos].light_emitter.as_mut() {
                                 em.enabled = true;
                             }
-                            ae.snap.light_radius = 5.0;
-                            ae.snap.secondary_action = Some("TURNOFF".to_owned());
+                            self.auth_entities[pos].snap.light_radius = 5.0;
+                            self.auth_entities[pos].snap.secondary_action =
+                                Some("TURNOFF".to_owned());
+                            self.sync_vision_state();
                         }
                     }
                 }
@@ -1964,6 +2028,7 @@ impl WorkerEnv {
                                 self.spawn_dropped_item_entity(prev, p_guid);
                             }
                         }
+                        self.sync_vision_state();
                     }
                     "UNEQUIP" => {
                         if idx < 3 {
@@ -1985,6 +2050,7 @@ impl WorkerEnv {
                                 self.auth_inv[free] = Some(item);
                                 // `F-009`: `SGwilson.lua:11114-11129` `unequip` exits `attack` & cancels impact.
                                 self.cancel_active_attack();
+                                self.sync_vision_state();
                             }
                         }
                     }
@@ -2047,6 +2113,7 @@ impl WorkerEnv {
                 if idx < 3 {
                     self.cancel_active_attack();
                 }
+                self.sync_vision_state();
             }
             ClientRpc::ControllerUseItemOnItemFromInvTile {
                 action,
@@ -2062,21 +2129,31 @@ impl WorkerEnv {
                     let Some(dst_idx) = self.find_inv_slot_by_guid(dst_guid) else {
                         return;
                     };
+                    // `F-063`: Treat already-full destination (`pct >= 1.0`) as a no-op: do NOT
+                    // consume source fuel and award `+0.1` ONLY when fuel strictly increases!
                     let compat = match (&self.auth_inv[src_idx], &self.auth_inv[dst_idx]) {
                         (Some(s), Some(d)) => {
-                            s.fuel_action_for_tags(&d.accepts_fuel_tags) == Some(action.as_str())
+                            (0.0..1.0).contains(&d.pct)
+                                && s.fuel_action_for_tags(&d.accepts_fuel_tags)
+                                    == Some(action.as_str())
                         }
                         _ => false,
                     };
                     if compat {
+                        let mut increased = false;
                         if let Some(dst) = self.auth_inv[dst_idx].as_mut() {
+                            let before_pct = dst.pct;
                             dst.pct = (dst.pct + 0.35).min(1.0);
+                            increased = dst.pct > before_pct;
                             if dst_idx < 3 && dst.light_radius > 0.0 && dst.pct > 0.0 {
                                 dst.light_active = true;
                             }
                         }
-                        self.decrement_inv_slot(src_idx);
-                        *reward += 0.1;
+                        if increased {
+                            self.decrement_inv_slot(src_idx);
+                            *reward += 0.1;
+                            self.sync_vision_state();
+                        }
                     }
                 }
             }
@@ -2094,22 +2171,35 @@ impl WorkerEnv {
                     let Some(src_clone) = self.auth_inv[src_idx].clone() else {
                         return;
                     };
-                    if let Some(ae) = self
+                    if let Some(pos) = self
                         .auth_entities
-                        .iter_mut()
-                        .find(|e| e.snap.guid == target_guid)
+                        .iter()
+                        .position(|e| e.snap.guid == target_guid)
                     {
-                        let d = (ae.snap.x - self.auth_player.x)
-                            .hypot(ae.snap.z - self.auth_player.z);
+                        // `F-061`: Recheck arrival-time `CanEntitySeePoint` visibility (matching
+                        // `simulation.rs:909-911`) so stale delayed refueling of an extinguished
+                        // dark ground emitter is rejected with unchanged fuel, bulb, & `0.0` reward!
+                        if !self.can_see_entity_at_arrival(&self.auth_entities[pos]) {
+                            return;
+                        }
+                        let d = (self.auth_entities[pos].snap.x - self.auth_player.x)
+                            .hypot(self.auth_entities[pos].snap.z - self.auth_player.z);
                         if d <= 4.0
-                            && src_clone.fuel_action_for_tags(&ae.snap.accepts_fuel_tags)
+                            && src_clone
+                                .fuel_action_for_tags(&self.auth_entities[pos].snap.accepts_fuel_tags)
                                 == Some(action.as_str())
                         {
-                            if let Some(fp) = ae.fuel_pct.as_mut() {
+                            let mut increased = false;
+                            if let Some(fp) = self.auth_entities[pos].fuel_pct.as_mut() {
+                                let before_fp = *fp;
                                 *fp = (*fp + 0.35).min(1.0);
+                                increased = *fp > before_fp;
                             }
                             self.decrement_inv_slot(src_idx);
-                            *reward += 0.1;
+                            if increased {
+                                *reward += 0.1;
+                            }
+                            self.sync_vision_state();
                         }
                     }
                 }
@@ -3075,6 +3165,309 @@ mod tests {
             );
             validate_native_masks(&env.delivered_view).unwrap();
         }
+    }
+
+    #[test]
+    fn f061_delayed_world_refuel_rejected_when_target_turns_dark_and_visible_succeeds() {
+        use crate::latency::NativeVerb;
+
+        // 1. Negative case: AncientGuardian with `obs_delay_ticks = 2`: turn off ground lantern
+        //    on step 1 (world becomes pitch dark immediately), then submit a stale world refuel
+        //    from the 2-tick-delayed snapshot on step 2 -> MUST be rejected (unchanged fuel,
+        //    unchanged bulb count, 0.0 reward)!
+        let mut env_dark = WorkerEnv::new(
+            0,
+            PoolScenario::AncientGuardian,
+            9,
+            1,
+            200,
+            LatencyConfig {
+                rtt_mean_ms: 0.0,
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks: 2,
+            },
+        );
+        let gl_idx = env_dark
+            .delivered_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "lantern")
+            .expect("ground lantern visible at tick 0") as u8;
+        let bulb_slot = env_dark
+            .delivered_view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "lightbulb"))
+            .expect("lightbulb present in AncientGuardian") as u8;
+        assert_eq!(env_dark.auth_inv[usize::from(bulb_slot)].as_ref().unwrap().count, 3);
+        let gl_guid = env_dark.delivered_view.entities[usize::from(gl_idx)].guid;
+        let fuel_before = env_dark
+            .auth_entities
+            .iter()
+            .find(|e| e.snap.guid == gl_guid)
+            .unwrap()
+            .fuel_pct
+            .unwrap();
+
+        // Step 1: Turn off ground lantern -> world goes pitch dark immediately!
+        let rpcs_off = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: gl_idx,
+                arg2: 0,
+            },
+            &env_dark.delivered_view,
+        )
+        .unwrap();
+        let (_r1, d1) = env_dark.step_with_rpcs(rpcs_off);
+        assert!(!d1);
+        assert!(!env_dark.auth_player.in_light);
+
+        // Stale delayed obs still advertises ground lantern & ADDFUEL at tick 1 (`obs_delay = 2`)!
+        assert_eq!(
+            env_dark.delivered_view.masks.inv_apply_world_mask
+                [usize::from(bulb_slot) * NATIVE_V1_MAX_ENT_SLOTS + usize::from(gl_idx)],
+            1
+        );
+        let rpcs_stale_refuel = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvApplyWorld as u8,
+                arg1: bulb_slot,
+                arg2: gl_idx,
+            },
+            &env_dark.delivered_view,
+        )
+        .unwrap();
+        let (r_stale, d2) = env_dark.step_with_rpcs(rpcs_stale_refuel);
+        assert!(!d2);
+        assert_eq!(
+            r_stale, 0.0,
+            "F-061: stale world refuel on darkened ground lantern must yield 0.0 reward"
+        );
+        assert_eq!(
+            env_dark.auth_inv[usize::from(bulb_slot)]
+                .as_ref()
+                .unwrap()
+                .count,
+            3,
+            "F-061: rejected dark world refuel must NOT consume lightbulb"
+        );
+        let fuel_after_dark = env_dark
+            .auth_entities
+            .iter()
+            .find(|e| e.snap.guid == gl_guid)
+            .unwrap()
+            .fuel_pct
+            .unwrap();
+        assert!(
+            fuel_after_dark <= fuel_before + 1e-6,
+            "F-061: rejected dark world refuel must NOT increase ground lantern fuel ({fuel_before} -> {fuel_after_dark})"
+        );
+
+        // 2. Positive control: identical scenario with visible lit ground lantern succeeds!
+        let mut env_lit = WorkerEnv::new(
+            0,
+            PoolScenario::AncientGuardian,
+            9,
+            1,
+            200,
+            LatencyConfig {
+                rtt_mean_ms: 0.0,
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks: 2,
+            },
+        );
+        let gl_idx_lit = env_lit
+            .delivered_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "lantern")
+            .unwrap() as u8;
+        let gl_guid_lit = env_lit.delivered_view.entities[usize::from(gl_idx_lit)].guid;
+        let rpcs_lit_refuel = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvApplyWorld as u8,
+                arg1: bulb_slot,
+                arg2: gl_idx_lit,
+            },
+            &env_lit.delivered_view,
+        )
+        .unwrap();
+        let (r_lit, d_lit) = env_lit.step_with_rpcs(rpcs_lit_refuel);
+        assert!(!d_lit);
+        assert!(
+            (r_lit - 0.1).abs() < 1e-5,
+            "F-061 positive control: visible ground lantern refuel must yield +0.1 reward, got {r_lit}"
+        );
+        assert_eq!(
+            env_lit.auth_inv[usize::from(bulb_slot)]
+                .as_ref()
+                .unwrap()
+                .count,
+            2
+        );
+        let fuel_after_lit = env_lit
+            .auth_entities
+            .iter()
+            .find(|e| e.snap.guid == gl_guid_lit)
+            .unwrap()
+            .fuel_pct
+            .unwrap();
+        assert!(
+            fuel_after_lit > 0.80,
+            "F-061 positive control: visible ground lantern fuel must increase (~0.85, got {fuel_after_lit})"
+        );
+    }
+
+    #[test]
+    fn f062_burned_out_torch_removed_and_cancels_attack_while_depleted_lantern_remains() {
+        // 1. Equipped near-empty `torch`: burning out at tick 2 removes slot 0 AND cancels
+        //    pending tick-8 attack impact while preserving the 12-tick combat cooldown!
+        let mut env_torch = WorkerEnv::new(
+            0,
+            PoolScenario::SpiderCombat,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        let torch_guid = env_torch.alloc_guid();
+        let mut torch = mk_inv_slot(torch_guid, InvSlotKind::Hands, "torch");
+        torch.is_equippable = true;
+        torch.equip_slot = EquipSlotKind::Hands;
+        torch.weapon_dmg = 17.0;
+        torch.weapon_range = 2.0;
+        torch.light_active = true;
+        torch.light_radius = 2.5;
+        // Drains `0.002 / 30 ≈ 0.0000667` per tick -> hits `0.0` strictly on tick 2!
+        torch.pct = 0.0001;
+        refresh_inv_actions(&mut torch, 0);
+        env_torch.auth_inv[0] = Some(torch);
+        env_torch.auth_entities[0].snap.x = 1.5;
+        env_torch.auth_entities[0].snap.z = 0.0;
+        env_torch.auth_entities[0].attack_cd_ticks = 999;
+        let sp_guid = env_torch.auth_entities[0].snap.guid;
+
+        let mut rew = 0.0f32;
+        env_torch.apply_rpc(
+            ClientRpc::LeftClick {
+                action: "ATTACK".to_owned(),
+                x: 1.5,
+                z: 0.0,
+                target: Some(sp_guid),
+            },
+            &mut rew,
+        );
+        assert!(env_torch.auth_player.attacking && !env_torch.auth_player.busy);
+
+        // Tick 1: torch still burning (> 0), swing still active.
+        env_torch.advance_combat_and_survival_tick(&mut rew);
+        assert!(env_torch.auth_inv[0].is_some());
+        assert!(env_torch.auth_player.attacking);
+
+        // Tick 2: torch burns out -> removed from slot 0 & cancels active swing preserving cd == 10!
+        env_torch.advance_combat_and_survival_tick(&mut rew);
+        assert!(
+            env_torch.auth_inv[0].is_none(),
+            "F-062: burned-out torch must be removed from hands slot 0"
+        );
+        assert!(
+            !env_torch.auth_player.attacking && !env_torch.auth_player.busy,
+            "F-062: burned-out torch removal must cancel active attack swing"
+        );
+        assert_eq!(env_torch.player_attack_impact_ticks, 0);
+        assert_eq!(env_torch.player_attack_state_ticks, 0);
+        assert_eq!(env_torch.player_attack_cd_ticks, 10);
+
+        // Advance past former tick 8 -> 0 damage, 0 combat reward!
+        for _ in 0..10 {
+            env_torch.advance_combat_and_survival_tick(&mut rew);
+        }
+        assert_eq!(env_torch.auth_entities[0].hp, Some(100.0));
+        assert_eq!(rew, 0.0);
+
+        // 2. Equipped near-empty rechargeable `lantern`: stays equipped in slot 0 with `light_active = false`!
+        let mut env_lan = WorkerEnv::new(
+            0,
+            PoolScenario::CavesSurvival,
+            19,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        env_lan.auth_inv[0].as_mut().unwrap().pct = 0.0001;
+        let mut lrew = 0.0f32;
+        for _ in 0..2 {
+            env_lan.advance_combat_and_survival_tick(&mut lrew);
+        }
+        let lan = env_lan.auth_inv[0]
+            .as_ref()
+            .expect("F-062: depleted rechargeable lantern must remain equipped in slot 0");
+        assert_eq!(lan.prefab, "lantern");
+        assert_eq!(lan.pct, 0.0);
+        assert!(!lan.light_active);
+    }
+
+    #[test]
+    fn f063_stale_delayed_refuel_on_full_destination_gives_zero_reward() {
+        use crate::latency::NativeVerb;
+
+        // CavesSurvival starts with stowed `minerhat` (slot 3, `pct = 0.40`) and `lightbulb` x3 (slot 4).
+        // With `obs_delay_ticks = 4`, 3 consecutive refuels from the stale tick-0 obs:
+        // - Refuel 1: `0.40 -> 0.75`, bulb 3 -> 2, `+0.1`
+        // - Refuel 2: `0.75 -> 1.00`, bulb 2 -> 1, `+0.1`
+        // - Refuel 3 (stale on full `1.00`): no-op, bulb stays 1, `0.0` reward!
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::CavesSurvival,
+            19,
+            1,
+            200,
+            LatencyConfig {
+                rtt_mean_ms: 0.0,
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks: 4,
+            },
+        );
+        assert!((env.auth_inv[3].as_ref().unwrap().pct - 0.40).abs() < 1e-5);
+        assert_eq!(env.auth_inv[4].as_ref().unwrap().count, 3);
+
+        let refuel_act = NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvApplyInv as u8,
+            arg1: 4, // lightbulb
+            arg2: 3, // minerhat
+        };
+
+        let rpcs1 = translate_native_action(&refuel_act, &env.delivered_view).unwrap();
+        let (r1, d1) = env.step_with_rpcs(rpcs1);
+        assert!(!d1 && (r1 - 0.1).abs() < 1e-5);
+        assert!((env.auth_inv[3].as_ref().unwrap().pct - 0.75).abs() < 1e-5);
+        assert_eq!(env.auth_inv[4].as_ref().unwrap().count, 2);
+
+        let rpcs2 = translate_native_action(&refuel_act, &env.delivered_view).unwrap();
+        let (r2, d2) = env.step_with_rpcs(rpcs2);
+        assert!(!d2 && (r2 - 0.1).abs() < 1e-5);
+        assert!((env.auth_inv[3].as_ref().unwrap().pct - 1.0).abs() < 1e-5);
+        assert_eq!(env.auth_inv[4].as_ref().unwrap().count, 1);
+
+        // 3rd stale refuel while delayed obs still shows `minerhat` at `0.40`: MUST be a 0.0-reward no-op!
+        let rpcs3 = translate_native_action(&refuel_act, &env.delivered_view).unwrap();
+        let (r3, d3) = env.step_with_rpcs(rpcs3);
+        assert!(!d3);
+        assert_eq!(
+            r3, 0.0,
+            "F-063: stale held refuel on already-full destination must yield 0.0 reward"
+        );
+        assert_eq!(
+            env.auth_inv[4].as_ref().unwrap().count,
+            1,
+            "F-063: stale held refuel on full destination must NOT consume source lightbulb"
+        );
+        assert!((env.auth_inv[3].as_ref().unwrap().pct - 1.0).abs() < 1e-5);
     }
 
     #[test]
