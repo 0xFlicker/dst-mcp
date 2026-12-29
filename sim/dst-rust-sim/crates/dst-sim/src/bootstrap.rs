@@ -994,6 +994,9 @@ pub fn boot_world_runtime(
             pcall(GroundTiles.Initialize)
         end
         require("fonts")
+        -- Skinner resolves Wilson's default normal and ghost builds through Prefabs.
+        require("prefabskin")
+        LoadPrefabFile("skinprefabs")
         require("gamemodes")
         require("techtree")
         require("bufferedaction")

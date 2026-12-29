@@ -453,6 +453,23 @@ fn arena_subtiles_reach_locomotor_and_native_view() {
 }
 
 #[test]
+fn wilson_default_builds_survive_skin_mode_changes() {
+    let Some((sim, _)) = boot(ShardKind::Surface, &[]) else {
+        return;
+    };
+    sim.exec_lua(
+        r#"
+        local skinner = ThePlayer.components.skinner
+        skinner:SetSkinMode("ghost_skin")
+        assert(skinner.skin_data.ghost_skin == "ghost_wilson_build")
+        skinner:SetSkinMode("normal_skin")
+        assert(skinner.skin_data.normal_skin == "wilson")
+        "#,
+    )
+    .unwrap();
+}
+
+#[test]
 fn dark_spawn_has_no_spurious_enterdark() {
     let Some((mut sim, pg)) = boot_loaded(narrow_road_arena(), [0.0; 3]) else {
         return;
