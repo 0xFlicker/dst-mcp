@@ -1,33 +1,58 @@
 # dst-rust-sim
 
-Can we run a Wilson expedition faster than real time while preserving the decisions that matter in Don't Starve Together?
+Can we run a Don't Starve Together Wilson expedition faster than real time while preserving the decisions, timings, and cross-system interactions that matter?
 
-This is an exploratory project for a headless Rust runtime. The working idea is to run gameplay Lua from an operator's installed copy of DST, supply the native services it expects, and start from pregenerated worlds. The first test of that idea is whether we can reproduce a short interaction tick by tick.
+`dst-rust-sim` is a headless, authoritative 30 Hz Rust runtime that executes unmodified gameplay Lua from an operator's locally installed copy of Don't Starve Together (`data/databundles/scripts.zip`, verified against build **768999**) alongside native Rust/C++ host services for animation clocks, physics/collisions, spatial queries, world maps/saves, compact replays, an interactive HTML5 viewer, and a zero-cheat RL/policy adapter.
 
-**Status — documentation only.** There is no Cargo project, executable, build step, dependency selection or benchmark harness here. Early offline Lua probes are documented in the findings. No game files are included. This is an independent research project with no affiliation with Klei.
+**Status — working 12-crate Cargo workspace.** All 9 core runtime crates and 3 vendored open-source C/C++ runtime source crates (`dst-luajit-src`, `dst-lua51-src`, `dst-bullet3-src`) build and pass tests offline (`--offline`). No Klei game files, archives, textures, saves, or private paths are included in this repository. This is an independent research project with no affiliation with Klei.
 
-## Start here
+## Workspace layout
+
+| Crate | Role |
+| --- | --- |
+| `crates/dst-core` | Entity `Guid`, 30 Hz `SimClock` (`GetTickTime() = f64(1.0f32/30.0f32)`), `TagInterner`/`TagSet`, Klei SDBM `hash`/`smallhash`, Ken Perlin 2002 `perlin`, deterministic PRNG, collision masks |
+| `crates/dst-anim` | Zero-texture `anim.bin` / `build.bin` binary parser, `AnimCatalog`, virtual `AnimState` playback/queue clock |
+| `crates/dst-physics` | `PhysicsBackend` trait with calibrated `FastDstPhysics` (default) and optional upstream C++ `Bullet3Backend` (`--features bullet3`) + 3D Euclidean `SpatialIndex` |
+| `crates/dst-world` | DST save parser (`0000000012` / `0000000004` + `user_session`), Overworld/Caves `.npz` loader, `DSTCA001` combat arena loader, `WorldMap`, `RoadManager`, `TopologyGraph`, `GroundCreep`, `Pathfinder` A*, `LightWorld`, `MapExplorer` |
+| `crates/dst-lua` | `mlua` host embedding patched LuaJIT 2.1 (`LJ_MAX_UPVAL = 120`, default) or PUC Lua 5.1.5 (`--no-default-features --features lua51`), zero-`unsafe` `Lunar<T>` bindings, 15 `net_*` types, in-memory `scripts.zip` loader (`ChunkMode::Text`) |
+| `crates/dst-sim` | Authoritative 11-step 30 Hz `Simulation` tick loop, Overworld/Caves/Arena bootstrap & save entity hydration, G1–G5 real-DST parity suite, and `sim_bench` |
+| `crates/dst-replay` | Deterministic zstd-compressed `DSTRPL01` replay recorder/reader with seekable chunks and `diff_replays` first-divergence comparator |
+| `crates/dst-viewer` | Loopback-only (`127.0.0.1`) HTTP/1.1 server + zero-dependency HTML5 Canvas replay/diff viewer + pure-Rust KTEX BC3/DXT5 texture extractor |
+| `crates/dst-rl` | Strict zero-cheat client observation adapter (`ZeroCheatView`), Lag-Comp-OFF monotonic FIFO RPC/observation delay queues, isolated client-sandboxed Lua policy runtimes (`combat_v2`, `ag_v2`, `MobileUNet-64`), loopback HTTP MapUNet oracle, Rayon `SimPool`, `libdst_rl` C-ABI (`dst_pool_*`), and `dst-sim-cli` |
+| `crates/dst-{luajit,lua51,bullet3}-src` | Vendored MIT/zlib open-source C/C++ sources built offline via `cc` (no CMake required) |
+
+## Quick start
+
+```bash
+# 1. Run unit tests (auto-skips local-archive tests if scripts.zip is absent;
+#    set DST_SCRIPTS_ZIP=/path/to/scripts.zip or DST_REQUIRE_LIVE_TESTS=1 for full live gates)
+cargo test --workspace --offline
+
+# 2. Optional Bullet3 parity backend & PUC Lua 5.1.5 fallback VM
+cargo test -p dst-physics -p dst-sim --features bullet3 --offline
+cargo test -p dst-lua -p dst-sim --no-default-features --features lua51 --offline
+
+# 3. Release binaries (CLI, HTML5 replay viewer, throughput benchmark)
+cargo build --release -p dst-viewer -p dst-rl -p dst-sim --offline
+./target/release/dst-sim-cli truth-gate
+./target/release/dst-viewer serve --replay .local/replays/sim_g4_guardian_fastdst.dstreplay --port 8779
+```
+
+## Documentation
 
 | Document | What it answers |
 | --- | --- |
-| [Session handoff](docs/HANDOFF.md) | Where did we leave off and what should we investigate next? |
-| [Lua runtime feasibility plan](docs/RUNTIME_PLAN.md) | Which native bindings do we need, and how will we measure speed and memory? |
-| [Research findings](docs/FINDINGS.md) | What did the installed Lua, animation metadata and existing trials tell us? |
-| [Runtime design](docs/ARCHITECTURE.md) | What belongs in Lua, Rust and the evaluation harness? |
-| [Measurement plan](docs/VALIDATION.md) | How will we distinguish competing explanations and detect drift? |
-| [Agent instructions](AGENTS.md) | How should contributors handle evidence, local files and changes? |
+| [Session handoff](docs/HANDOFF.md) | Current verified build state, test verdicts, benchmark numbers, and remaining gaps |
+| [Architecture blueprint](docs/research/ARCHITECTURE_SPEC.md) | Frozen crate interfaces, data types, and ownership boundaries |
+| [Live build-768999 measurements](docs/research/LIVE_DST_MEASUREMENTS.md) | Authoritative tick order, physics, animation, light, and spatial ground truth |
+| [Lua runtime feasibility plan](docs/RUNTIME_PLAN.md) | Native dependency strategy and throughput/memory benchmarking criteria |
+| [Research findings](docs/FINDINGS.md) | Pre-implementation Lua/animation/physics observations and live updates |
+| [Runtime design](docs/ARCHITECTURE.md) | Layer boundaries between Rust host, embedded Lua, actor adapter, and evaluator |
+| [Measurement plan](docs/VALIDATION.md) | Controlled comparison methodology and progression gates |
+| [Agent instructions](AGENTS.md) | Evidence discipline and strict public-repo data boundaries |
 
-## Why this project exists
+## Scope & data boundaries
 
-The sibling project `dst-mcp` already has fast Rust simulators for the Ancient Guardian and general combat. Each specialized simulator encodes selected mechanics independently. This project asks whether a shared runtime could cover many more interactions, particularly ones that cross systems.
-
-Consider a Guardian leap. Lua picks the destination, uses animation length to set speed, schedules a ground pound and checks nearby entities on landing. Timing, movement or query membership can each change whether Wilson gets a damage window. [That leap](docs/FINDINGS.md#the-guardian-leap) is our first end-to-end diagnostic.
-
-The eventual use cases are replaying decisions, comparing alternative routes from the same starting state, and training small policies on many expeditions. Real Steam gameplay remains the acceptance test. Keep the existing fast simulators and the live expedition work moving independently.
-
-## Scope
-
-- Begin with single-player Wilson under authoritative server rules. Use existing world generation and import selected scenarios. Reimplementing world generation is low priority.
-- Prioritize time, lifecycle, spatial queries, movement, collisions and virtual animations. Avoid rendering, audio output, Steam services and multiplayer transport in the first experiments.
-- Report coverage by scenario, outcome and source build. A percentage of scripts loaded is a poor measure of gameplay fidelity.
-- Keep local installations, assets, saves, recordings and raw results outside Git. See [data boundaries](AGENTS.md#data-boundaries).
+- Single-player Wilson under authoritative server rules, importing pregenerated DST saves, Overworld/Caves `.npz` maps, and `DSTCA001` combat arenas. World generation remains delegated to DST.
+- Strict zero-cheat separation: evaluator state (full world snapshots, mob HP, SG internals, unrevealed POIs) never enters actor observations (`ZeroCheatView`).
+- Keep local installations, game scripts/assets, saves, recordings, and raw captures outside Git (under gitignored `.local/`). See [data boundaries](AGENTS.md#data-boundaries).

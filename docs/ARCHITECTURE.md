@@ -1,6 +1,6 @@
-# Proposed runtime design
+# Runtime architecture
 
-**Status — design hypotheses.** No runtime, programming interface or dependency has been selected. The question is how small a host can reproduce gameplay decisions across many scenarios. Start with one authoritative world and one actor.
+**Status — implemented across 12 Cargo crates.** The hypotheses originally framed below were evaluated against live build-`768999` server measurements and frozen into the implemented workspace specification in [docs/research/ARCHITECTURE_SPEC.md](research/ARCHITECTURE_SPEC.md). See [docs/HANDOFF.md](HANDOFF.md) for current verification verdicts, crate inventory, and remaining gaps. The design principles below remain the governing architectural invariants.
 
 ## Boundaries
 

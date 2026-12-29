@@ -1,8 +1,8 @@
-# Evidence from the first investigation
+# Evidence from the investigation
 
-Windows DST build **768999**. The named Lua paths below are relative to `scripts/` inside the installed `data/databundles/scripts.zip`. The sibling `dst-mcp` checkout at bootstrap was `c6b461bd1e808eccbcfb603c1ea47600b299838f`. Existing measurements predate this repo. No live experiments were run for this bootstrap.
+**Historical baseline + live runtime updates.** The sections below preserve the original pre-implementation inspection of Windows DST build **768999** (`scripts.zip` relative paths, sibling `dst-mcp` baseline `c6b461bd1e808eccbcfb603c1ea47600b299838f`). Subsequent **live macOS dedicated-server build `768999` measurements** and implemented Rust runtime verifications are documented in [docs/research/LIVE_DST_MEASUREMENTS.md](research/LIVE_DST_MEASUREMENTS.md), [docs/research/ARCHITECTURE_SPEC.md](research/ARCHITECTURE_SPEC.md), and [docs/HANDOFF.md](HANDOFF.md).
 
-**Evidence key.** Lua establishes what scripts request. Metadata suggests nominal values. Client observations include sampling and replication effects. Sibling Rust constants are modeling choices. Native behavior remains unverified until a server experiment distinguishes the alternatives.
+**Evidence key.** Lua establishes what scripts request. Metadata suggests nominal values. Client observations include sampling and replication effects. Sibling Rust constants are modeling choices. Authoritative server measurements (now captured in `docs/research/LIVE_DST_MEASUREMENTS.md`) resolve the native ordering, Guardian leap 15f/16t timing, Bullet collision velocity lifetime, light falloff, and 2D XZ sleep/wake hysteresis questions listed below.
 
 ## Lua and host boundary
 
