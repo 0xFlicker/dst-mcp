@@ -366,7 +366,8 @@ export function observeNavigation(memory, observation) {
     && !(distance(next.nodes.find(node => node.id === candidate.anchor), player) <= 2
       && !currentFrontiers.some(current => distance(current, candidate) < 3)));
   for (const candidate of currentFrontiers) {
-    if (!next.nodes.some(node => distance(node, candidate) < 3)) {
+    if (!next.nodes.some(node => distance(node, candidate) < 3)
+      && !next.frontiers.some(existing => existing.anchor === anchor.id && distance(existing, candidate) < 4)) {
       const extras = {};
       for (const name of ['heading_x', 'heading_z', 'unknown_x', 'unknown_z', 'approach_x', 'approach_z']) {
         if (Number.isFinite(candidate[name])) extras[name] = candidate[name];
@@ -374,7 +375,7 @@ export function observeNavigation(memory, observation) {
       next.frontiers.push({ ...point(candidate), ...terrain(candidate), ...extras, anchor: anchor.id });
     }
   }
-  next.frontiers = next.frontiers.slice(-512);
+  next.frontiers = retainDiverseFrontiers(next.frontiers, 512);
   next.destinations = memory.destinations.map(destination => {
     const fresh = destination.kind === 'frontier' && currentFrontier(destination, currentFrontiers, player);
     return fresh ? { ...destination, ...point(fresh), anchor: anchor.id } : destination;
@@ -387,6 +388,37 @@ export function observeNavigation(memory, observation) {
     next.destinations = next.destinations.filter(entry => entry !== destination);
   }
   return next;
+}
+
+/**
+ * Retain up to `limit` frontiers without FIFO-evicting older untested side forks.
+ * Keeps at least one representative per distinct spatial sector first, then
+ * fills remaining capacity with the most recent frontiers in order.
+ */
+export function retainDiverseFrontiers(frontiers, limit = 512, sectorSize = 32) {
+  if (!Array.isArray(frontiers) || frontiers.length <= limit) return frontiers;
+  const sectorOf = f => `${Math.floor(f.x / sectorSize)}:${Math.floor(f.z / sectorSize)}`;
+  // Record the most recent index for every distinct spatial sector (preserving early side forks).
+  const latestBySector = new Map();
+  for (let i = 0; i < frontiers.length; i += 1) {
+    latestBySector.set(sectorOf(frontiers[i]), i);
+  }
+  const keptIndices = new Set();
+  const sectorIndices = [...latestBySector.values()].sort((a, b) => a - b);
+  if (sectorIndices.length <= limit) {
+    for (const idx of sectorIndices) keptIndices.add(idx);
+    // Fill remaining slots with the most recent unselected frontiers.
+    for (let i = frontiers.length - 1; i >= 0 && keptIndices.size < limit; i -= 1) {
+      if (!keptIndices.has(i)) keptIndices.add(i);
+    }
+  } else {
+    // Preserve both oldest trunk forks (first quarter) and newest active branches (three quarters).
+    const trunkCount = Math.floor(limit / 4);
+    const recentCount = limit - trunkCount;
+    for (const idx of sectorIndices.slice(0, trunkCount)) keptIndices.add(idx);
+    for (const idx of sectorIndices.slice(-recentCount)) keptIndices.add(idx);
+  }
+  return frontiers.filter((_, idx) => keptIndices.has(idx));
 }
 
 /** Rebase a local discovery intent onto fresh forward fog. Boundaries move as

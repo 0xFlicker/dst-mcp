@@ -757,11 +757,15 @@ test('map-python launcher propagates exit codes and forwards launcher terminatio
   }
 });
 
-test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapUNet and falls back to HTTP for render_png or explicit http', async () => {
-  const bridge = new GameBridge();
+test('dst_predict_map prefers healthy HTTP :8768 in auto mode, falls back to in-client Lua when HTTP is down, and honors explicit lua/http', async () => {
+  let clock = 1000;
+  const bridge = new GameBridge({ clock: () => clock });
+  bridge.tasks.mapPredictor.now = () => clock;
   const httpCalls = [];
+  let httpOnline = true;
   bridge.tasks.mapPredictor.fetchImpl = async (url, opts) => {
     httpCalls.push({ url, body: JSON.parse(opts.body) });
+    if (!httpOnline) throw new Error('ECONNREFUSED');
     return {
       ok: true,
       async json() {
@@ -791,15 +795,23 @@ test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapU
     };
     bridge.exchange({ session: 's-map-1', seq: 1, lifecycle: 'in_game', observation: baseObs, results: [] });
 
-    // 1. Default backend='auto' dispatches map_predict_query to the client mod without touching HTTP :8768
-    const autoPromise = client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], top_k: 3 } });
+    // 1. Default backend='auto' prefers healthy local HTTP :8768 even without bridge.oracle.slot.result
+    const autoHttpRes = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], top_k: 3 } });
+    assert.equal(autoHttpRes.isError, undefined);
+    assert.equal(autoHttpRes.structuredContent.backend, 'http');
+    assert.equal(autoHttpRes.structuredContent.predictions.poi_pigking.max_fog_prob, 0.77);
+    assert.equal(httpCalls.length, 1);
+
+    // 2. When HTTP :8768 is offline, backend='auto' seamlessly falls back to in-client pure-Lua MapUNet
+    httpOnline = false;
+    const fallbackPromise = client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], top_k: 3 } });
     await new Promise(r => setImmediate(r));
     const exQ = bridge.exchange({ session: 's-map-1', seq: 2, lifecycle: 'in_game', observation: baseObs, results: [] });
-    assert.ok(exQ.map_predict_query && exQ.map_predict_query.id, 'bridge must emit map_predict_query to client');
+    assert.ok(exQ.map_predict_query && exQ.map_predict_query.id, 'bridge must emit map_predict_query to client on HTTP fallback');
     assert.equal(exQ.map_predict_query.shard, 'surface');
     assert.deepEqual(exQ.map_predict_query.targets, ['poi_pigking']);
     assert.equal(exQ.map_predict_query.top_k, 3);
-    assert.equal(httpCalls.length, 0, 'auto mode on active map_lua shard must not call HTTP :8768');
+    assert.equal(httpCalls.length, 2);
 
     bridge.exchange({
       session: 's-map-1',
@@ -830,34 +842,35 @@ test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapU
       },
       results: [],
     });
-    const autoRes = await autoPromise;
-    assert.equal(autoRes.isError, undefined);
-    assert.equal(autoRes.structuredContent.backend, 'lua');
-    assert.equal(autoRes.structuredContent.predictions.poi_pigking.max_fog_prob, 0.88);
+    const fallbackRes = await fallbackPromise;
+    assert.equal(fallbackRes.isError, undefined);
+    assert.equal(fallbackRes.structuredContent.backend, 'lua');
+    assert.equal(fallbackRes.structuredContent.predictions.poi_pigking.max_fog_prob, 0.88);
     assert.equal(bridge.snapshot().observation.map_predict_result, undefined, 'map_predict_result must be stripped from stored observation');
     assert.equal(bridge.snapshot().map_unet?.loaded_shard, 'surface');
 
-    // 2. render_png=true routes to HTTP :8768 in auto mode, and rejects cleanly under explicit backend='lua'
+    // 3. render_png=true routes to HTTP :8768 in auto mode, and rejects cleanly under explicit backend='lua'
+    httpOnline = true;
     const pngLuaErr = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], render_png: true, backend: 'lua' } });
     assert.equal(pngLuaErr.isError, true);
     const pngAuto = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], render_png: true } });
     assert.equal(pngAuto.isError, undefined);
-    assert.equal(httpCalls.length, 1);
-    assert.equal(httpCalls[0].body.render_png, true);
+    assert.equal(httpCalls.length, 3);
+    assert.equal(httpCalls[2].body.render_png, true);
 
-    // 3. Explicit backend='http' bypasses client Lua
+    // 4. Explicit backend='http' bypasses client Lua and succeeds directly
     const httpRes = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], backend: 'http' } });
     assert.equal(httpRes.isError, undefined);
-    assert.equal(httpCalls.length, 2);
+    assert.equal(httpCalls.length, 4);
 
-    // 4. Session change rejects any in-flight Lua map_predict_query cleanly (explicit backend='lua' fails fast)
+    // 5. Session change rejects any in-flight Lua map_predict_query cleanly (explicit backend='lua' fails fast)
     const abortedPromise = client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'], backend: 'lua' } });
     await new Promise(r => setImmediate(r));
     bridge.exchange({ session: 's-map-2', seq: 1, lifecycle: 'in_game', observation: baseObs, results: [] });
     const abortedRes = await abortedPromise;
     assert.equal(abortedRes.isError, true);
 
-    // 5. P1-4: observation.map_unet.error disables Lua routing in canUseLuaMapPredict so backend='auto' falls back to HTTP
+    // 6. observation.map_unet.error disables Lua routing in canUseLuaMapPredict
     bridge.exchange({
       session: 's-map-2',
       seq: 2,
@@ -869,10 +882,11 @@ test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapU
     const errAutoRes = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'] } });
     assert.equal(errAutoRes.isError, undefined);
     assert.equal(errAutoRes.structuredContent.backend, 'http');
-    assert.equal(httpCalls.length, 3);
+    assert.equal(httpCalls.length, 5);
 
-    // 6. P1-4: runtime Lua failure under backend='auto' also falls back cleanly to HTTP :8768
+    // 7. During HTTP cooldown, runtime Lua failure under backend='auto' falls back cleanly to HTTP :8768
     bridge.exchange({ session: 's-map-2', seq: 3, lifecycle: 'in_game', observation: baseObs, results: [] });
+    bridge.tasks.mapPredictor.httpFailedAt = clock; // enter HTTP cooldown so auto starts on Lua
     const runtimeAutoPromise = client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'] } });
     await new Promise(r => setImmediate(r));
     const exFail = bridge.exchange({ session: 's-map-2', seq: 4, lifecycle: 'in_game', observation: baseObs, results: [] });
@@ -886,7 +900,14 @@ test('dst_predict_map routes default auto/lua queries to in-client pure-Lua MapU
     const runtimeAutoRes = await runtimeAutoPromise;
     assert.equal(runtimeAutoRes.isError, undefined);
     assert.equal(runtimeAutoRes.structuredContent.backend, 'http');
-    assert.equal(httpCalls.length, 4);
+    assert.equal(httpCalls.length, 6);
+
+    // 8. After cooldown expires and HTTP is online again, auto stays on HTTP :8768
+    clock += 15_000;
+    const recoveredRes = await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_pigking'] } });
+    assert.equal(recoveredRes.isError, undefined);
+    assert.equal(recoveredRes.structuredContent.backend, 'http');
+    assert.equal(httpCalls.length, 7);
   } finally {
     await client.close();
     await server.close();

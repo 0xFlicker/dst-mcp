@@ -41,14 +41,16 @@ from map_model.generate_maps import _host_port_lock, generate_shard, resolve_dst
 
 from map_model.fog_sim import build_input_tensors, simulate_fog_of_war
 from map_model.frontier_planner import (
+    branch_id_for_world,
     compute_geodesic_distance,
     extract_top_peaks,
     rank_frontiers_for_target,
     reconstruct_path,
     render_prediction_preview,
+    select_alternative_frontiers,
 )
 from map_model.parse_save import ParsedMap, _parse_entities, save_parsed_map
-from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MapPredictionEngine, make_handler
+from map_model.serve import MAX_FRONTIERS, MAX_TARGETS, MAX_VISITED_BRANCHES, MapPredictionEngine, make_handler
 from map_model.taxonomy import (
     CAVES_BIOMES,
     CAVES_POIS,
@@ -1447,9 +1449,197 @@ with tempfile.TemporaryDirectory() as td:
                     self.assertEqual(resp.status, 200)
                     parsed = json.loads(resp.read().decode("utf-8"))
                     self.assertIn("grass", parsed["predictions"])
+                    self.assertEqual(parsed["backend"], "http")
+                    self.assertIn("alternative_frontiers", parsed["predictions"]["grass"])
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_frontier_branch_decay_void_penalty_and_return_cost(self) -> None:
+        # Run 3-style 3-region / chasm scenario:
+        # Player at (60, 60) with two frontiers:
+        #   - Frontier A (east peninsula, x=80, y=60): faces a strong peak at (110, 60)
+        #     DIRECTLY ACROSS a wide revealed void/chasm (x=82..102), pinched by void on 3 sides.
+        #   - Frontier B (north side fork, x=60, y=48): open fog path without revealed void crossing
+        #     toward a slightly closer/comparable northern peak at (60, 20).
+        h, w = 128, 128
+        passable = np.ones((h, w), dtype=np.uint8)
+        revealed = np.zeros((h, w), dtype=np.uint8)
+        revealed[55:66, 55:82] = 1   # east corridor to peninsula tip
+        revealed[46:66, 55:66] = 1   # north side fork
+        # Wide revealed void chasm east of peninsula (x=82..102) and flanking void walls
+        revealed[48:72, 82:102] = 1
+        passable[48:72, 82:102] = 0
+        revealed[52:55, 72:82] = 1
+        passable[52:55, 72:82] = 0
+        revealed[66:69, 72:82] = 1
+        passable[66:69, 72:82] = 0
+
+        roads = np.zeros((h, w), dtype=np.uint8)
+        dist = compute_geodesic_distance(passable & revealed, roads, (60, 60))
+        fog = (1 - revealed).astype(np.float32)
+
+        prob = np.zeros((h, w), dtype=np.float32)
+        prob[56:64, 104:112] = 0.85  # peak behind revealed chasm east of peninsula
+        prob[16:24, 56:64] = 0.80    # peak in open fog north of side fork
+
+        fa_x, fa_z = tile_to_world(80, 60, w, h)
+        fb_x, fb_z = tile_to_world(60, 48, w, h)
+        frontiers = [
+            {"x": fa_x, "z": fa_z, "heading_x": 1.0, "heading_z": 0.0},
+            {"x": fb_x, "z": fb_z, "heading_x": 0.0, "heading_z": -1.0},
+        ]
+
+        ranked = rank_frontiers_for_target(
+            prob,
+            fog,
+            dist,
+            (60, 60),
+            frontiers,
+            width=w,
+            height=h,
+            passable=passable,
+            revealed=revealed,
+        )
+        self.assertEqual(len(ranked), 2)
+        # Open side fork (index 1) MUST beat chasm-facing dead-end peninsula (index 0)
+        self.assertEqual(ranked[0]["index"], 1)
+        peninsula = next(r for r in ranked if r["index"] == 0)
+        side_fork = next(r for r in ranked if r["index"] == 1)
+        self.assertGreater(peninsula["void_crossed"], 0.25)
+        self.assertEqual(side_fork["void_crossed"], 0.0)
+        self.assertGreater(peninsula["backtrack_risk"], side_fork["backtrack_risk"])
+        self.assertIn("void gap", peninsula["rationale"])
+        # Verify rich Agent-summary metadata keys
+        for item in ranked:
+            for key in ("x", "z", "dir", "dist", "score", "walk_tiles", "backtrack_risk", "branch_id", "rationale"):
+                self.assertIn(key, item)
+        self.assertEqual(peninsula["dir"], "E")
+        self.assertEqual(side_fork["dir"], "S")
+
+        # Explored-branch decay: marking the winning north branch as visited/exhausted flips preference cleanly
+        bid_north = side_fork["branch_id"]
+        self.assertEqual(bid_north, branch_id_for_world(fb_x, fb_z))
+        # Equal symmetric open peaks to isolate dead-branch decay cleanly
+        sym_pass = np.ones((h, w), dtype=np.uint8)
+        sym_rev = np.zeros((h, w), dtype=np.uint8)
+        sym_rev[46:75, 46:75] = 1
+        sym_dist = compute_geodesic_distance(sym_pass & sym_rev, roads, (60, 60))
+        sym_fog = (1 - sym_rev).astype(np.float32)
+        sym_prob = np.zeros((h, w), dtype=np.float32)
+        sym_prob[56:64, 96:104] = 0.80  # east peak
+        sym_prob[56:64, 16:24] = 0.80   # west peak
+        fe_x, fe_z = tile_to_world(73, 60, w, h)
+        fw_x, fw_z = tile_to_world(47, 60, w, h)
+        sym_frontiers = [{"x": fe_x, "z": fe_z}, {"x": fw_x, "z": fw_z}]
+
+        before_decay = rank_frontiers_for_target(
+            sym_prob, sym_fog, sym_dist, (60, 60), sym_frontiers, width=w, height=h, passable=sym_pass, revealed=sym_rev
+        )
+        self.assertAlmostEqual(before_decay[0]["score"], before_decay[1]["score"], delta=0.05)
+
+        after_decay = rank_frontiers_for_target(
+            sym_prob,
+            sym_fog,
+            sym_dist,
+            (60, 60),
+            sym_frontiers,
+            width=w,
+            height=h,
+            passable=sym_pass,
+            revealed=sym_rev,
+            visited_branches=[{"x": fe_x, "z": fe_z, "visits": 2, "exhausted": True}],
+        )
+        self.assertEqual(after_decay[0]["index"], 1, "unvisited west fork must beat decayed east branch")
+        decayed_east = next(r for r in after_decay if r["index"] == 0)
+        self.assertGreaterEqual(decayed_east["branch_decay"], 0.15)
+        self.assertLess(decayed_east["branch_decay"], 0.40)
+        self.assertIn("explored decay", decayed_east["rationale"])
+
+        # select_alternative_frontiers deduplicates clustered points on the same branch
+        clustered = [
+            {"index": 0, "x": 100.0, "z": 0.0, "score": 10.0, "branch_id": "b:1:0"},
+            {"index": 1, "x": 108.0, "z": 4.0, "score": 9.8, "branch_id": "b:1:0"},
+            {"index": 2, "x": -120.0, "z": 10.0, "score": 6.0, "branch_id": "b:-2:0"},
+            {"index": 3, "x": 0.0, "z": 140.0, "score": 5.0, "branch_id": "b:0:1"},
+        ]
+        alts = select_alternative_frontiers(clustered, max_items=3)
+        self.assertEqual([a["index"] for a in alts], [0, 2, 3])
+
+    def test_serve_v2_aliases_visited_branches_and_taxonomy_hash_locked(self) -> None:
+        # TAXONOMY_HASH MUST remain locked to MapUNet v2 checkpoints!
+        self.assertEqual(TAXONOMY_HASH, "3ad1b680272899b5")
+        with tempfile.TemporaryDirectory() as td:
+            s_model = MapUNet(
+                cont_channels=6 + len(SURFACE_POIS),
+                num_biomes=len(SURFACE_BIOMES),
+                num_pois=len(SURFACE_POIS),
+                channels=(8, 16, 32, 48, 64),
+                bottleneck_layers=1,
+            )
+            c_model = MapUNet(
+                cont_channels=6 + len(CAVES_POIS),
+                num_biomes=len(CAVES_BIOMES),
+                num_pois=len(CAVES_POIS),
+                channels=(8, 16, 32, 48, 64),
+                bottleneck_layers=1,
+            )
+            save_checkpoint(Path(td) / "surface_unet.pt", s_model, "surface", 1, {"val_loss": 1.0})
+            save_checkpoint(Path(td) / "caves_unet.pt", c_model, "caves", 1, {"val_loss": 1.0})
+            eng = MapPredictionEngine(model_dir=Path(td), device="cpu")
+
+            # Surface newly exposed v2 channel: biome_pig_village
+            s_res = eng.predict({
+                "shard": "surface",
+                "revealed_tiles": [[256, 256, 6, 1, 0], [257, 256, 6, 1, 0]],
+                "witnessed_pois": [],
+                "player": {"x": 0.0, "z": 0.0},
+                "frontiers": [{"x": 4.0, "z": 0.0}],
+                "visited_branches": [{"x": 4.0, "z": 0.0, "visits": 2}],
+                "targets": ["pig village"],
+            })
+            self.assertEqual(s_res["backend"], "http")
+            self.assertEqual(s_res["predictions"]["pig village"]["channel"], "biome_pig_village")
+            self.assertEqual(len(s_res["predictions"]["pig village"]["alternative_frontiers"]), 1)
+
+            # Caves newly exposed v2 channels
+            c_res = eng.predict({
+                "shard": "caves",
+                "revealed_tiles": [[256, 256, 17, 1, 0], [257, 256, 17, 1, 0]],
+                "witnessed_pois": [],
+                "player": {"x": 0.0, "z": 0.0},
+                "frontiers": [{"x": 4.0, "z": 0.0}],
+                "targets": [
+                    "ruins sacred",
+                    "ruins military",
+                    "ruins wilds",
+                    "ruins village",
+                    "blue mushroom",
+                ],
+            })
+            self.assertEqual(c_res["predictions"]["ruins sacred"]["channel"], "biome_ruins_sacred")
+            self.assertEqual(c_res["predictions"]["ruins military"]["channel"], "biome_ruins_military")
+            self.assertEqual(c_res["predictions"]["ruins wilds"]["channel"], "biome_ruins_wilds")
+            self.assertEqual(c_res["predictions"]["ruins village"]["channel"], "biome_ruins_village")
+            self.assertEqual(c_res["predictions"]["blue mushroom"]["channel"], "biome_blue_mushtree")
+
+            # Bounds validation on visited_branches
+            with self.assertRaisesRegex(ValueError, "visited_branches"):
+                eng.predict({
+                    "shard": "caves",
+                    "revealed_tiles": [],
+                    "witnessed_pois": [],
+                    "visited_branches": [{"x": 0.0, "z": 0.0}] * (MAX_VISITED_BRANCHES + 1),
+                    "targets": ["biome_mud"],
+                })
+            with self.assertRaisesRegex(ValueError, "visited_branches"):
+                eng.predict({
+                    "shard": "caves",
+                    "revealed_tiles": [],
+                    "witnessed_pois": [],
+                    "visited_branches": [{"visits": 1}],
+                    "targets": ["biome_mud"],
+                })
 
 
 if __name__ == "__main__":

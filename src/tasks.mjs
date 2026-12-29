@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { caveScoutSighting } from './cave-forage.mjs';
-import { guardianOnApproach } from './labyrinth.mjs';
+import { guardianContact, guardianOnApproach } from './labyrinth.mjs';
 import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, rlManageableMobs, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog } from './navigation.mjs';
 import { MapPredictorClient, targetForGoal } from './map-predictor.mjs';
@@ -35,6 +35,8 @@ export class SurvivalTasks {
       observation_age_ms: this.bridge.clock() - (job.finalObservation ?? this.bridge.lastSeen),
       emergency_retreat: Boolean(job.emergency_retreat),
       failure_kind: job.failure_kind ?? null,
+      ...(job.guardian_sighted ? { guardian_sighted: job.guardian_sighted } : {}),
+      ...(job.labyrinth_contact ? { labyrinth_contact: job.labyrinth_contact } : {}),
     };
   }
 
@@ -227,6 +229,19 @@ export class SurvivalTasks {
     const shard = b.observation?.world?.shard;
     const poiWatchCustom = typeof b.explicitCustomPoiWatch === 'function' ? b.explicitCustomPoiWatch() : [];
     const predSpec = targetForGoal(shard, job.goal, undefined, poiWatchCustom);
+    const visitedBranches = predSpec
+      ? [
+          ...(this.navigation.searched ?? [])
+            .filter(entry => entry && Number.isFinite(entry.x) && Number.isFinite(entry.z)
+              && (!entry.need || entry.need === predSpec.need || entry.need === predSpec.target))
+            .slice(-96)
+            .map(entry => ({ x: entry.x, z: entry.z, visits: entry.visits ?? 1 })),
+          ...(job.memory.inspected_frontiers ?? [])
+            .filter(entry => entry && Number.isFinite(entry.x) && Number.isFinite(entry.z))
+            .slice(-32)
+            .map(entry => ({ x: entry.x, z: entry.z, visits: 1, exhausted: true })),
+        ]
+      : null;
     if (predSpec && this.navigationKey) {
       this.mapPredictor.refreshAsync({
         worldKey: this.navigationKey,
@@ -234,6 +249,7 @@ export class SurvivalTasks {
         player: b.observation?.player,
         frontiers: this.navigation.frontiers,
         target: predSpec.target,
+        visitedBranches,
       });
     }
     const cachedPred = predSpec && this.navigationKey
@@ -242,6 +258,11 @@ export class SurvivalTasks {
           frontiers: this.navigation.frontiers,
         })
       : null;
+    if (cachedPred || !predSpec || job.mapWaitTarget !== predSpec.target
+      || (this.navigationKey && !this.mapPredictor.isInflight(this.navigationKey, predSpec.target))) {
+      job.mapWaitStartedAt = null;
+      job.mapWaitTarget = null;
+    }
     const mapPrediction = cachedPred ? { target: predSpec.target, need: predSpec.need, prediction: cachedPred } : null;
     const poiWatch = typeof b.activePoiWatch === 'function' ? b.activePoiWatch(shard) : [];
     job.memory = { ...job.memory, navigation: this.navigation, observed_at: b.clock(), map_prediction: mapPrediction, poi_watch: poiWatch, poi_watch_custom: poiWatchCustom };
@@ -277,6 +298,15 @@ export class SurvivalTasks {
       return;
     }
     if (job.goal.type === 'labyrinth' && guardianOnApproach(b.observation)) {
+      const ag = guardianContact(b.observation);
+      job.guardian_sighted = ag;
+      if (job.goal.on_guardian === 'handoff' || job.memory.guardian_handoff === true) {
+        const reason = 'Living Guardian sighted on the connected approach; ready for paired checkpoint and AG RL handoff.';
+        job.plan = { status: 'succeeded', guardian_sighted: ag, handoff_ready: true, reason };
+        b.cancelNative(reason);
+        this.finish(job, 'succeeded', reason);
+        return;
+      }
       const reason = 'Living Guardian on the connected approach. Stop for the paired save.';
       b.cancelNative(reason);
       this.finish(job, 'failed', reason, 'blocked');
@@ -434,6 +464,25 @@ export class SurvivalTasks {
       job.emergency_retreat = false;
       plan = planSurvival(b.observation, job.goal, job.memory);
     }
+    // At exploration leg boundaries when local CUDA MapUNet (:8768) is confirmed healthy
+    // and a fresh prediction is in-flight for a cold cache, briefly defer unguided movement
+    // (capped at 250ms) so planSurvival receives real MapUNet guidance instead of null.
+    if (!retreating && !nearbyThreat && !pursuingNearby && predSpec && this.navigationKey
+      && !cachedPred && plan?.exploration && !plan.safety && plan.command?.verb === 'move_to'
+      && this.mapPredictor.httpHealthy === true
+      && this.mapPredictor.isInflight(this.navigationKey, predSpec.target)) {
+      if (job.mapWaitStartedAt == null) {
+        job.mapWaitStartedAt = b.clock();
+        job.mapWaitTarget = predSpec.target;
+      }
+      if (b.clock() - job.mapWaitStartedAt < 250) {
+        job.plan = { status: 'waiting', reason: `Waiting briefly for MapUNet prediction (${predSpec.target}).` };
+        job.reason = job.plan.reason;
+        return;
+      }
+    }
+    if (plan.guardian_sighted) job.guardian_sighted = plan.guardian_sighted;
+    if (plan.labyrinth_contact) job.labyrinth_contact = plan.labyrinth_contact;
     job.memory.work_light_materials_day = plan.work_light_materials_day;
     job.memory.passage_destination = plan.passage_destination;
     if (plan.returning_to_stairs) job.memory.returning_to_stairs = true;

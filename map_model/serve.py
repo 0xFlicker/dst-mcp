@@ -34,6 +34,7 @@ from .frontier_planner import (
     extract_top_peaks,
     rank_frontiers_for_target,
     render_prediction_preview,
+    select_alternative_frontiers,
 )
 from .taxonomy import (
     NATIVE_SIZE,
@@ -53,9 +54,41 @@ MAX_BODY_BYTES = 8 * 1024 * 1024  # 8 MB max payload for full revealed tile map
 MAX_REVEALED_TILES = PAD_SIZE * PAD_SIZE
 MAX_WITNESSED_POIS = 50_000
 MAX_FRONTIERS = 512
+MAX_VISITED_BRANCHES = 256
 MAX_TARGETS = 16
 REQUEST_TIMEOUT_SEC = 5.0
 DEFAULT_PREVIEW_DIR = DEFAULT_MODEL_DIR / "previews"
+
+# Additional human aliases for already-trained MapUNet v2 channels without modifying taxonomy.py / TAXONOMY_HASH.
+EXTRA_TARGET_ALIASES: Dict[str, Dict[str, str]] = {
+    "surface": {
+        "pig village": "biome_pig_village",
+        "pig village biome": "biome_pig_village",
+    },
+    "caves": {
+        "ruins sacred": "biome_ruins_sacred",
+        "sacred ruins": "biome_ruins_sacred",
+        "ruins military": "biome_ruins_military",
+        "military ruins": "biome_ruins_military",
+        "ruins wilds": "biome_ruins_wilds",
+        "lichen land": "biome_ruins_wilds",
+        "ruins village": "biome_ruins_village",
+        "ruins residential": "biome_ruins_village",
+        "monkey village": "biome_ruins_village",
+        "blue mushroom": "biome_blue_mushtree",
+        "blue cap": "biome_blue_mushtree",
+        "blue forest": "biome_blue_mushtree",
+        "the labyrinth": "biome_labyrinth",
+    },
+}
+
+
+def _resolve_serve_target(shard: str, query: str) -> Optional[str]:
+    canon = resolve_target_alias(shard, query)
+    if canon is not None:
+        return canon
+    normalized = query.strip().lower().replace("-", " ").replace("_", " ").strip()
+    return EXTRA_TARGET_ALIASES.get(shard, {}).get(normalized)
 
 
 def _is_finite_num(v: Any) -> bool:
@@ -204,12 +237,28 @@ class MapPredictionEngine:
         raw_tiles = payload.get("revealed_tiles", [])
         raw_pois = payload.get("witnessed_pois", [])
         frontiers = payload.get("frontiers") or []
+        visited_branches = payload.get("visited_branches")
+        if visited_branches is None:
+            visited_branches = payload.get("explored_branches") or []
         if not isinstance(raw_tiles, list) or len(raw_tiles) > MAX_REVEALED_TILES:
             raise ValueError(f"revealed_tiles must be a list of at most {MAX_REVEALED_TILES} entries.")
         if not isinstance(raw_pois, list) or len(raw_pois) > MAX_WITNESSED_POIS:
             raise ValueError(f"witnessed_pois must be a list of at most {MAX_WITNESSED_POIS} entries.")
         if not isinstance(frontiers, list) or len(frontiers) > MAX_FRONTIERS:
             raise ValueError(f"frontiers must be a list of at most {MAX_FRONTIERS} entries.")
+        if not isinstance(visited_branches, list) or len(visited_branches) > MAX_VISITED_BRANCHES:
+            raise ValueError(f"visited_branches must be a list of at most {MAX_VISITED_BRANCHES} entries.")
+        for vb in visited_branches:
+            if not isinstance(vb, dict):
+                raise ValueError("Every visited_branches entry must be an object.")
+            has_id = isinstance(vb.get("branch_id"), str) and bool(vb["branch_id"].strip())
+            has_xy = _is_finite_num(vb.get("x")) and _is_finite_num(vb.get("z"))
+            if not (has_id or has_xy):
+                raise ValueError("Every visited_branches entry must provide finite x/z or non-empty branch_id.")
+            if "visits" in vb and vb["visits"] is not None and (not _is_finite_num(vb["visits"]) or float(vb["visits"]) < 0):
+                raise ValueError("visited_branches visits must be finite and >= 0.")
+            if "radius" in vb and vb["radius"] is not None and (not _is_finite_num(vb["radius"]) or float(vb["radius"]) <= 0):
+                raise ValueError("visited_branches radius must be finite and > 0.")
         for f in frontiers:
             if not isinstance(f, dict) or not (_is_finite_num(f.get("x")) and _is_finite_num(f.get("z"))):
                 raise ValueError("Every frontier must contain finite x and z coordinates.")
@@ -315,7 +364,7 @@ class MapPredictionEngine:
             raise ValueError(f"targets must be a list of 1..{MAX_TARGETS} target names.")
         resolved_targets: List[Tuple[str, str]] = []
         for q in raw_targets:
-            canon = resolve_target_alias(shard, str(q))
+            canon = _resolve_serve_target(shard, str(q))
             if canon is None:
                 raise ValueError(f"Unknown target {q!r} for shard {shard!r}.")
             resolved_targets.append((str(q), canon))
@@ -364,7 +413,16 @@ class MapPredictionEngine:
             peaks = extract_top_peaks(prob_map, fog_mask, width=width, height=height, top_k=top_k)
             ranked = (
                 rank_frontiers_for_target(
-                    prob_map, fog_mask, geodesic, player_yx, frontiers, width=width, height=height
+                    prob_map,
+                    fog_mask,
+                    geodesic,
+                    player_yx,
+                    frontiers,
+                    width=width,
+                    height=height,
+                    passable=passable,
+                    revealed=revealed,
+                    visited_branches=visited_branches,
                 )
                 if (geodesic is not None and player_yx is not None)
                 else []
@@ -375,6 +433,7 @@ class MapPredictionEngine:
                 "max_fog_prob": round(float((prob_map * fog_mask).max()), 4),
                 "peaks": peaks,
                 "ranked_frontiers": ranked[:12],
+                "alternative_frontiers": select_alternative_frontiers(ranked, max_items=5),
             }
             if payload.get("oracle_overlay") is True:
                 entry["peaks"], entry["heat"] = oracle_overlay(prob_map, fog_mask, width, height, kind == "biome")
@@ -394,6 +453,7 @@ class MapPredictionEngine:
 
         return {
             "shard": shard,
+            "backend": "http",
             "taxonomy_hash": TAXONOMY_HASH,
             "latency_ms": round(dt_ms, 1),
             "revealed_tiles": int(revealed.sum()),

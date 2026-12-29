@@ -54,6 +54,7 @@ local CATALOG = {
         },
         biomes = {
             {channel = "biome_pig_king", label = "Pig King Forest", prefabs = {"pigking", "statueglommer"}},
+            {channel = "biome_pig_village", label = "Pig Village", prefabs = {"pighouse"}},
             {channel = "biome_swamp", label = "Swamp / Marsh", terrains = {"MARSH"}},
             {channel = "biome_savanna", label = "Savanna", terrains = {"SAVANNA"}},
             {channel = "biome_rocky_gold", label = "Rocky Goldlands", terrains = {"ROCKY"}},
@@ -86,16 +87,16 @@ local CATALOG = {
         },
         biomes = {
             {channel = "biome_ruins_all", label = "The Ruins", terrains = {"TILES", "TILES_GLOW", "TRIM", "TRIM_GLOW", "BRICK", "BRICK_GLOW"}},
-            {channel = "biome_labyrinth", label = "Labyrinth", prefabs = {"minotaur"}, terrains = {"BRICK", "BRICK_GLOW"}},
+            {channel = "biome_labyrinth", label = "Labyrinth", prefabs = {"minotaur", "minotaurchest"}, confirmed_labyrinth = true},
             {channel = "biome_mud", label = "Mud / Light Bulbs", terrains = {"MUD"}},
-            {channel = "biome_ruins_sacred", label = "Ruins Sacred", prefabs = {"ancient_altar"}},
-            {channel = "biome_ruins_military", label = "Ruins Military"},
-            {channel = "biome_ruins_village", label = "Ruins Village"},
-            {channel = "biome_ruins_wilds", label = "Ruins Wilds"},
+            {channel = "biome_ruins_sacred", label = "Ruins Sacred", prefabs = {"ancient_altar", "ancient_altar_broken"}},
+            {channel = "biome_ruins_military", label = "Ruins Military", prefabs = {"rook_nightmare", "bishop_nightmare", "knight_nightmare"}},
+            {channel = "biome_ruins_village", label = "Ruins Village", prefabs = {"monkeybarrel"}},
+            {channel = "biome_ruins_wilds", label = "Ruins Wilds", prefabs = {"lichen", "cave_banana_tree"}},
             {channel = "biome_atrium", label = "Atrium", icon = "atrium_gate_active.png", atlas = "minimap/minimap_data3.xml"},
             {channel = "biome_lunar_grotto", label = "Lunar Grotto"},
             {channel = "biome_archive", label = "Archive Biome", prefabs = {"archive_orchestrina_main"}},
-            {channel = "biome_blue_mushtree", label = "Blue Mushtree"},
+            {channel = "biome_blue_mushtree", label = "Blue Mushtree", prefabs = {"mushtree_tall"}},
             {channel = "biome_green_mushtree", label = "Green Mushtree"},
             {channel = "biome_red_mushtree", label = "Red Mushtree"},
         },
@@ -377,7 +378,37 @@ function M.new(G, hooks)
         return st.selected_target
     end
 
-    local function record_witnessed_from_survey(shard, terrain, structures, targets, watched_pois, mobs, threats)
+    local function confirmed_labyrinth_survey(terrain, map_samples, dropperweb)
+        -- Raw BRICK/BRICK_GLOW occurs outside the Labyrinth on 100% of worlds (Sacred/Military/Atrium).
+        -- Require a witnessed dropperweb beside void-bounded brick samples to confirm Labyrinth contact.
+        if not dropperweb then return nil end
+        local dx0, dz0 = dropperweb.x or 0, dropperweb.z or 0
+        local saw_brick, saw_void = false, false
+        local bx, bz = dx0, dz0
+        local function inspect_sample(s)
+            if not s or not s.terrain_type then return end
+            local sx, sz = s.x or 0, s.z or 0
+            local d2 = (sx - dx0) * (sx - dx0) + (sz - dz0) * (sz - dz0)
+            if d2 > 576.0 then return end -- within 24u of dropperweb
+            local tt = s.terrain_type
+            if (tt == "BRICK" or tt == "BRICK_GLOW") and s.passable ~= false then
+                saw_brick = true
+                bx, bz = sx, sz
+            elseif tt == "IMPASSABLE" and s.passable == false then
+                saw_void = true
+            end
+        end
+        inspect_sample(terrain)
+        if map_samples then
+            for _, s in env.ipairs(map_samples) do inspect_sample(s) end
+        end
+        if saw_brick and saw_void then
+            return {x = bx, z = bz}
+        end
+        return nil
+    end
+
+    local function record_witnessed_from_survey(shard, terrain, map_samples, structures, targets, watched_pois, mobs, threats)
         local sc = H.CATALOG[shard]
         if not sc then return end
         local t = now_time()
@@ -402,6 +433,13 @@ function M.new(G, hooks)
                                 newly_seen = true
                                 break
                             end
+                        end
+                    end
+                    if not st.witnessed[entry.channel] and entry.confirmed_labyrinth == true then
+                        local lab_hit = confirmed_labyrinth_survey(terrain, map_samples, seen_prefab["dropperweb"])
+                        if lab_hit then
+                            st.witnessed[entry.channel] = {x = lab_hit.x, z = lab_hit.z, at = t}
+                            newly_seen = true
                         end
                     end
                     if not st.witnessed[entry.channel] and cur_terrain and entry.terrains then
@@ -668,7 +706,7 @@ function M.new(G, hooks)
             st.last_player = {x = px, z = pz}
         end
         st.last_frontiers = frontiers or {}
-        record_witnessed_from_survey(shard, terrain, structures, targets, watched_pois, mobs, threats)
+        record_witnessed_from_survey(shard, terrain, map_samples, structures, targets, watched_pois, mobs, threats)
         if not hooks.is_combat_active or not hooks.is_combat_active() then
             local near_fr = false
             local res = st.latest_result

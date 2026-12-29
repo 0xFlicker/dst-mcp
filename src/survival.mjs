@@ -6,7 +6,7 @@ import { crossesCollider, landmarkSearchNeed, rememberedRoute, stationRoute } fr
 import { choosePrototyper, fitsPrototypeTrip, fundedStationTrip, packForDeparture, planStationTrip, prototypers, scienceVisit } from './station-policy.mjs';
 import { surveyBaseSites, surveyScienceSites } from './base-site.mjs';
 import { chooseDropApproach } from './drop-route.mjs';
-import { guardianOnApproach, labyrinthStep } from './labyrinth.mjs';
+import { confirmedLabyrinthContact, guardianContact, guardianOnApproach, labyrinthStep } from './labyrinth.mjs';
 import { searchSector, surveyRegion, currentFrontier, guardSiteOnApproach, guardSiteAt, hazardAtLanding, isIdleFrog, idleFrogClearance, isIdleResidentPig, mobileHazardOnApproach, recentMermHitOnApproach, isSurfaceClockwork, surfaceClockworkOnApproach, activeSurfaceSpiderDens, spiderDenOnApproach, worldNavigationKey, meatPrey } from './navigation.mjs';
 
 // Goal planning runs beside the MCP server. Every action still goes through the
@@ -997,7 +997,22 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (observation.player.controls_enabled === false) return blocked('Player controls are unavailable; close blocking menus.');
   if (observation.inventory?.active_item) return blocked('Put away the active cursor item before autonomous play.');
   if (goal?.type === 'labyrinth' && observation.world?.shard !== 'caves') return blocked('Start the Labyrinth task in the caves.');
-  if (goal?.type === 'labyrinth' && guardianOnApproach(observation)) return blocked('Living Guardian on the connected approach. Stop for the paired save.');
+  if (goal?.type === 'labyrinth' && guardianOnApproach(observation)) {
+    const ag = guardianContact(observation);
+    if (goal.on_guardian === 'handoff' || memory.guardian_handoff === true) {
+      return {
+        status: 'succeeded',
+        guardian_sighted: ag,
+        handoff_ready: true,
+        reason: 'Living Guardian sighted on the connected approach; ready for paired checkpoint and AG RL handoff.',
+      };
+    }
+    return {
+      ...blocked('Living Guardian on the connected approach. Stop for the paired save.'),
+      guardian_sighted: ag,
+      handoff_ready: true,
+    };
+  }
   const head = observation.inventory?.equipped?.head;
   if (observation.world?.shard === 'caves' && !observation.player.busy
     && ['slurper', 'bat_boss', 'bat_boss_shadow'].includes(head?.prefab) && head.item_id) {
@@ -1727,16 +1742,25 @@ function planSurvivalStep(observation, goal, memory = {}) {
         { kind: 'frontier', x: candidate.x, z: candidate.z });
       return route && { ...route, ...metadata(destination, true) };
     };
+    const activeMapPrediction = memory.map_prediction && (
+      memory.map_prediction.need === wanted || memory.map_prediction.need === need
+      || memory.map_prediction.target === wanted || memory.map_prediction.target === need
+    ) ? (memory.map_prediction.prediction ?? memory.map_prediction) : null;
     // Keep the selected lookout/endpoint through food, light and task changes.
     // Every leg still needs fresh native visibility or a witnessed graph edge.
     const held = list(navigation?.destinations).find(entry => entry.need === need)
       ?? (!list(navigation?.destinations).length && memory.return_target?.kind === 'frontier' ? memory.return_target : null);
+    const mapOverridesHeld = Boolean(
+      goal.type === 'find_poi' && held?.kind === 'frontier' && activeMapPrediction?.ranked_frontiers?.length
+      && lookupFrontierBonus(activeMapPrediction, held) < 12
+      && frontiers.some(c => lookupFrontierBonus(activeMapPrediction, c) >= 24),
+    );
     // Rerank a cave fork when another outing has left the survey behind,
     // or a moving fog edge now leads the lichen search toward visible stairs.
     // The old fork still competes if the new exits are worse or unsafe.
-    const reconsiderFork = caveScout && held?.kind === 'frontier' && freshFrontiers.length > 0
+    const reconsiderFork = mapOverridesHeld || (caveScout && held?.kind === 'frontier' && freshFrontiers.length > 0
       && (distance(held, origin) > 48 || need === 'lichen' && list(observation.structures).some(s =>
-        s.prefab === 'cave_exit' && validPoint(s) && distance(s, held) < distance(s, origin)));
+        s.prefab === 'cave_exit' && validPoint(s) && distance(s, held) < distance(s, origin))));
     if (held && !reconsiderFork && distance(held, origin) > 3) {
       if (held.kind === 'frontier') {
         const candidate = frontiers.find(candidate => distance(candidate, held) < 3);
@@ -1785,10 +1809,6 @@ function planSurvivalStep(observation, goal, memory = {}) {
       };
       return ((preferences[wanted] ?? preferences[need])?.[terrain] ?? 0) + (candidate.road === true ? 6 : 0);
     };
-    const activeMapPrediction = memory.map_prediction && (
-      memory.map_prediction.need === wanted || memory.map_prediction.need === need
-      || memory.map_prediction.target === wanted || memory.map_prediction.target === need
-    ) ? (memory.map_prediction.prediction ?? memory.map_prediction) : null;
     const rank = (candidate, discovery, cost) => {
       const searchedCount = searched.filter(entry => entry.sector === searchSector(candidate)).reduce((sum, entry) => sum + entry.visits, 0);
       const novelty = discovery ? 32 : visited.length ? Math.min(16, ...visited.map(previous => distance(candidate, previous))) : 12;
@@ -3113,7 +3133,25 @@ function planSurvivalStep(observation, goal, memory = {}) {
           .find(e => validPoint(e) && spec.prefabs.includes(e.prefab))
       : null;
     if (seenEntity) {
-      return { status: 'succeeded', reason: `Observed ${seenEntity.prefab} at (${Math.round(seenEntity.x)}, ${Math.round(seenEntity.z)}).` };
+      return {
+        status: 'succeeded',
+        reason: `Observed ${seenEntity.prefab} at (${Math.round(seenEntity.x)}, ${Math.round(seenEntity.z)}).`,
+        ...(spec.confirmedLabyrinth ? {
+          labyrinth_contact: { confirmed: true, source: seenEntity.prefab, x: seenEntity.x, z: seenEntity.z, ready_for_labyrinth_task: true },
+          next_goal_hint: { type: 'labyrinth' },
+        } : {}),
+      };
+    }
+    if (spec.confirmedLabyrinth) {
+      const contact = confirmedLabyrinthContact(observation, memory.navigation);
+      if (contact) {
+        return {
+          status: 'succeeded',
+          reason: `Confirmed Labyrinth contact (${contact.source}) at (${Math.round(contact.x)}, ${Math.round(contact.z)}).`,
+          labyrinth_contact: contact,
+          next_goal_hint: { type: 'labyrinth' },
+        };
+      }
     }
     const seenTerrain = spec.terrainTypes?.length
       ? [observation.terrain, ...list(observation.map_samples)]

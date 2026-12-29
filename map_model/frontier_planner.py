@@ -150,6 +150,166 @@ def extract_top_peaks(
     return peaks
 
 
+def _compass_dir(dx: float, dz: float) -> str:
+    """8-way compass bearing matching DST world axes (+x=E, +z=N)."""
+    if math.hypot(dx, dz) < 1.0:
+        return "HERE"
+    dirs = ("E", "NE", "N", "NW", "W", "SW", "S", "SE")
+    angle = math.atan2(dz, dx)
+    idx = int(math.floor((angle + math.pi / 8.0) / (math.pi / 4.0))) % 8
+    return dirs[idx]
+
+
+def branch_id_for_world(wx: float, wz: float, bucket_world: float = 96.0) -> str:
+    """Coarse spatial branch bucket (~24 tiles) grouping frontiers on the same arm."""
+    bx = int(math.floor(wx / bucket_world))
+    bz = int(math.floor(wz / bucket_world))
+    return f"b:{bx}:{bz}"
+
+
+def _compute_branch_decay(
+    fx_w: float,
+    fz_w: float,
+    branch_id: str,
+    visited_branches: Optional[Sequence[Dict[str, Any]]],
+) -> float:
+    """Smooth exponential decay in [0.15, 1.0] for previously explored/exhausted branches."""
+    if not visited_branches:
+        return 1.0
+    total_visits = 0.0
+    for vb in visited_branches:
+        if not isinstance(vb, dict):
+            continue
+        visits = float(vb.get("visits", 1.0))
+        if not math.isfinite(visits) or visits < 0.0:
+            visits = 0.0
+        if vb.get("exhausted") is True:
+            visits += 3.0
+        if visits <= 0.0:
+            continue
+        vb_id = vb.get("branch_id")
+        if vb_id is not None and str(vb_id) == branch_id:
+            total_visits += visits
+            continue
+        vx = vb.get("x")
+        vz = vb.get("z")
+        if vx is None or vz is None:
+            continue
+        radius = float(vb.get("radius", 48.0))
+        if not math.isfinite(radius) or radius <= 0.0:
+            radius = 48.0
+        dist = math.hypot(fx_w - float(vx), fz_w - float(vz))
+        if dist <= radius:
+            weight = 1.0 if dist <= radius * 0.5 else max(0.0, 1.0 - (dist - radius * 0.5) / (radius * 0.5))
+            total_visits += visits * weight
+    if total_visits <= 0.0:
+        return 1.0
+    return max(0.15, math.exp(-0.45 * total_visits))
+
+
+def _void_cross_fraction(
+    fty: int,
+    ftx: int,
+    cell_y: np.ndarray,
+    cell_x: np.ndarray,
+    revealed_void: np.ndarray,
+    n_samples: int = 8,
+) -> np.ndarray:
+    """Vectorized fraction of interior samples along frontier->cell segments hitting revealed void."""
+    h, w = revealed_void.shape
+    ts = np.linspace(1.0 / (n_samples + 1), n_samples / (n_samples + 1), n_samples, dtype=np.float32)
+    # Shapes: [N, K]
+    ys = np.rint(fty + (cell_y[:, None] - fty) * ts[None, :]).astype(np.int32)
+    xs = np.rint(ftx + (cell_x[:, None] - ftx) * ts[None, :]).astype(np.int32)
+    np.clip(ys, 0, h - 1, out=ys)
+    np.clip(xs, 0, w - 1, out=xs)
+    hits = revealed_void[ys, xs]
+    return hits.mean(axis=1).astype(np.float32)
+
+
+def _local_enclosure_risk(
+    fty: int,
+    ftx: int,
+    revealed_void: np.ndarray,
+    fog_f: np.ndarray,
+    radius: int = 6,
+) -> float:
+    """Estimate dead-end enclosure around a frontier from local revealed void vs remaining fog."""
+    h, w = revealed_void.shape
+    y0, y1 = max(0, fty - radius), min(h, fty + radius + 1)
+    x0, x1 = max(0, ftx - radius), min(w, ftx + radius + 1)
+    void_cnt = float(revealed_void[y0:y1, x0:x1].sum())
+    fog_cnt = float(fog_f[y0:y1, x0:x1].sum())
+    denom = void_cnt + fog_cnt
+    if denom <= 1e-6:
+        return 0.0
+    return min(1.0, max(0.0, void_cnt / denom))
+
+
+def _frontier_rationale(
+    *,
+    best_prob: float,
+    est_total_world: float,
+    walk_tiles: float,
+    void_crossed: float,
+    branch_decay: float,
+    backtrack_risk: float,
+    has_signal: bool,
+) -> str:
+    if not has_signal:
+        return f"no peak signal; walk {walk_tiles:.0f}t"
+    parts = [f"{int(round(best_prob * 100))}% peak ~{est_total_world:.0f}u (walk {walk_tiles:.0f}t)"]
+    if void_crossed >= 0.15:
+        parts.append(f"void gap {int(round(void_crossed * 100))}%")
+    if branch_decay < 0.90:
+        parts.append(f"explored decay {branch_decay:.2f}x")
+    if backtrack_risk >= 0.55:
+        parts.append("high backtrack risk")
+    elif walk_tiles <= 18.0 and backtrack_risk <= 0.25:
+        parts.append("low-cost fork")
+    return "; ".join(parts)
+
+
+def select_alternative_frontiers(
+    ranked: Sequence[Dict[str, Any]],
+    *,
+    max_items: int = 5,
+    min_branch_spacing_world: float = 48.0,
+) -> List[Dict[str, Any]]:
+    """Select top-N distinct branch alternatives for Agent decision-making."""
+    if not ranked or max_items <= 0:
+        return []
+    chosen: List[Dict[str, Any]] = []
+    seen_branches = set()
+    used_indices = set()
+
+    # Pass 1: top frontier from each distinct spatial branch (spaced >= min_branch_spacing_world)
+    for item in ranked:
+        if len(chosen) >= max_items:
+            break
+        bid = item.get("branch_id")
+        if bid in seen_branches:
+            continue
+        if any(math.hypot(item["x"] - c["x"], item["z"] - c["z"]) < min_branch_spacing_world for c in chosen):
+            continue
+        chosen.append(item)
+        seen_branches.add(bid)
+        used_indices.add(item["index"])
+
+    # Pass 2: fill remaining slots with next highest-scoring frontiers >= 24u apart
+    for item in ranked:
+        if len(chosen) >= max_items:
+            break
+        if item["index"] in used_indices:
+            continue
+        if any(math.hypot(item["x"] - c["x"], item["z"] - c["z"]) < 24.0 for c in chosen):
+            continue
+        chosen.append(item)
+        used_indices.add(item["index"])
+
+    return chosen
+
+
 def rank_frontiers_for_target(
     prob_map: np.ndarray,
     fog_mask: np.ndarray,
@@ -163,13 +323,21 @@ def rank_frontiers_for_target(
     beta: float = 1.8,
     top_q: float = 0.30,
     soft_dist: float = 12.0,
+    passable: Optional[np.ndarray] = None,
+    revealed: Optional[np.ndarray] = None,
+    visited_branches: Optional[Sequence[Dict[str, Any]]] = None,
+    return_weight: float = 0.25,
+    void_penalty_per_tile: float = 2.5,
 ) -> List[Dict[str, Any]]:
     """Rank fog frontiers to minimize expected travel time to a predicted target.
 
     Subtracts the uniform fog background floor (median probability across dense
     fog blocks) while keeping every block containing any unrevealed fog eligible
     for peak scoring, then scores each reachable frontier by expected inverse
-    squared total travel cost (`walk + beta * d_fog + soft_dist`).
+    squared total travel cost incorporating:
+      - revealed void/chasm crossing penalties along frontier->peak segments,
+      - expected backtrack/return cost if the branch proves fruitless, and
+      - smooth exponential decay on previously explored or exhausted branches.
     """
     if prob_map.shape != fog_mask.shape:
         raise ValueError(f"prob_map shape {prob_map.shape} != fog_mask shape {fog_mask.shape}.")
@@ -183,6 +351,14 @@ def rank_frontiers_for_target(
     h, w = prob_map.shape
     fog_f = np.clip(fog_mask.astype(np.float32), 0.0, 1.0)
     fog_prob = np.clip(prob_map.astype(np.float32), 0.0, 1.0) * fog_f
+
+    revealed_void: Optional[np.ndarray] = None
+    if passable is not None and revealed is not None:
+        if passable.shape != prob_map.shape or revealed.shape != prob_map.shape:
+            raise ValueError("passable and revealed shapes must match prob_map shape.")
+        revealed_void = (revealed > 0) & (passable == 0)
+
+    px_w, pz_w = tile_to_world(float(player_yx[1]), float(player_yx[0]), width, height)
 
     # Pool 4x4 blocks over fog tiles (mean+max blend) so partially revealed edge
     # blocks and sharp singleton peaks are never diluted or dropped.
@@ -251,10 +427,25 @@ def rank_frontiers_for_target(
             continue
         walk_tiles = max(d_geo, 0.5)
 
+        branch_id = str(f.get("branch_id") or branch_id_for_world(fx_w, fz_w))
+        branch_decay = _compute_branch_decay(fx_w, fz_w, branch_id, visited_branches)
+        enclosure_risk = (
+            _local_enclosure_risk(fty_c, ftx_c, revealed_void, fog_f)
+            if revealed_void is not None
+            else 0.0
+        )
+
         if len(cell_w) > 0:
             dy = cell_y - fty_c
             dx = cell_x - ftx_c
             d_fog = np.hypot(dy, dx) + 1e-3
+
+            if revealed_void is not None and void_penalty_per_tile > 0.0:
+                void_fracs = _void_cross_fraction(fty_c, ftx_c, cell_y, cell_x, revealed_void)
+                eff_d_fog = d_fog * (1.0 + void_penalty_per_tile * void_fracs)
+            else:
+                void_fracs = None
+                eff_d_fog = d_fog
 
             # Directional alignment bonus if frontier carries an outward fog heading
             hx = f.get("heading_x")
@@ -266,38 +457,83 @@ def rank_frontiers_for_target(
             else:
                 dir_weight = 1.0
 
+            # Expected return cost if this branch fails to contain the target
+            empty_prob_cells = 1.0 - np.minimum(0.85, cell_p)
+            return_cost = return_weight * empty_prob_cells * walk_tiles * (1.0 + 0.5 * enclosure_risk)
+
             # Expected inverse squared total travel cost: rewards moving directly
-            # toward elevated target peaks over cheap dead-end steps
-            total_cost = walk_tiles + beta * d_fog + soft_dist
+            # toward elevated target peaks over cheap dead-end steps or chasm walls
+            total_cost = walk_tiles + return_cost + beta * eff_d_fog + soft_dist
             inv_cost_sq = (100.0 / total_cost) ** 2
             contrib = cell_w * dir_weight * inv_cost_sq
-            score = float(contrib.sum())
+            score = float(contrib.sum()) * branch_decay
             info_gain = float((cell_p * cell_w * dir_weight).sum())
 
             best_c = int(np.argmax(contrib))
             best_ty = float(cell_y[best_c])
             best_tx = float(cell_x[best_c])
             best_prob = float(cell_p[best_c])
-            est_fog_tiles = float(d_fog[best_c])
+            est_fog_tiles = float(eff_d_fog[best_c])
+            if void_fracs is not None:
+                geo_contrib = cell_w * dir_weight * ((100.0 / (walk_tiles + beta * d_fog + soft_dist)) ** 2)
+                geo_best_c = int(np.argmax(geo_contrib))
+                best_void = max(float(void_fracs[best_c]), float(void_fracs[geo_best_c]))
+            else:
+                best_void = 0.0
             best_wx, best_wz = tile_to_world(best_tx, best_ty, width, height)
+
+            walk_commit = min(1.0, walk_tiles / 80.0)
+            empty_prob = max(0.0, 1.0 - min(1.0, info_gain * 1.4))
+            backtrack_risk = min(
+                1.0,
+                max(
+                    0.0,
+                    0.45 * walk_commit * empty_prob
+                    + 0.35 * enclosure_risk
+                    + 0.20 * best_void
+                    + (0.20 if branch_decay < 0.70 else 0.0),
+                ),
+            )
+            has_signal = True
         else:
             score = 0.0
             info_gain = 0.0
             best_prob = 0.0
             est_fog_tiles = 100.0
+            best_void = 0.0
             best_wx, best_wz = fx_w, fz_w
+            backtrack_risk = min(1.0, 0.45 * min(1.0, walk_tiles / 80.0) + 0.35 * enclosure_risk)
+            has_signal = False
 
+        est_total_world = (walk_tiles + est_fog_tiles) * TILE_SIZE_WORLD
+        dist_world = math.hypot(fx_w - px_w, fz_w - pz_w)
         ranked.append(
             {
                 "index": idx,
                 "x": round(fx_w, 2),
                 "z": round(fz_w, 2),
+                "dir": _compass_dir(fx_w - px_w, fz_w - pz_w),
+                "dist": round(dist_world, 1),
                 "score": round(score, 5),
                 "info_gain": round(info_gain, 4),
+                "walk_tiles": round(walk_tiles, 1),
                 "walk_dist_world": round(walk_tiles * TILE_SIZE_WORLD, 1),
-                "est_total_dist_world": round((walk_tiles + est_fog_tiles) * TILE_SIZE_WORLD, 1),
+                "est_total_dist_world": round(est_total_world, 1),
+                "backtrack_risk": round(backtrack_risk, 3),
+                "branch_id": branch_id,
+                "branch_decay": round(branch_decay, 3),
+                "void_crossed": round(best_void, 3),
                 "target_peak_prob": round(best_prob, 4),
                 "target_peak_world": {"x": round(best_wx, 1), "z": round(best_wz, 1)},
+                "rationale": _frontier_rationale(
+                    best_prob=best_prob,
+                    est_total_world=est_total_world,
+                    walk_tiles=walk_tiles,
+                    void_crossed=best_void,
+                    branch_decay=branch_decay,
+                    backtrack_risk=backtrack_risk,
+                    has_signal=has_signal,
+                ),
             }
         )
 

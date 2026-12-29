@@ -15,8 +15,27 @@ const TILE_SIZE = 4;
 const DEFAULT_URL = 'http://127.0.0.1:8768';
 const DEFAULT_TIMEOUT_MS = 2500;
 const CACHE_TTL_MS = 15_000;
+const DEFAULT_HTTP_RETRY_COOLDOWN_MS = 10_000;
+const DEFAULT_MAX_TILE_DELTA = 6;
+const DEFAULT_MAX_REVISION_DELTA = 24;
+const DEFAULT_FRONTIER_MATCH_RADIUS = 6.0;
 
 const validPoint = p => Number.isFinite(p?.x) && Number.isFinite(p?.z);
+
+export function compassDir(origin, target) {
+  if (!validPoint(origin) || !validPoint(target)) return null;
+  const dx = target.x - origin.x;
+  const dz = target.z - origin.z;
+  if (Math.hypot(dx, dz) < 1.0) return 'HERE';
+  const dirs = ['E', 'NE', 'N', 'NW', 'W', 'SW', 'S', 'SE'];
+  const idx = ((Math.floor((Math.atan2(dz, dx) + Math.PI / 8) / (Math.PI / 4)) % 8) + 8) % 8;
+  return dirs[idx];
+}
+
+export function branchIdForPoint(x, z, bucketWorld = 96) {
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+  return `b:${Math.floor(x / bucketWorld)}:${Math.floor(z / bucketWorld)}`;
+}
 
 /**
  * Native DST world-to-tile conversion matching `GetTileCoordsAtPoint` for both
@@ -86,6 +105,7 @@ const FIND_POI_SPECS = {
   surface: {
     poi_pigking: { channel: 'poi_pigking', prefabs: ['pigking'], aliases: ['pig_king', 'pig king', 'pigking'] },
     biome_pig_king: { channel: 'biome_pig_king', prefabs: ['pigking', 'statueglommer'], aliases: ['pig_king_biome', 'pig king biome'] },
+    biome_pig_village: { channel: 'biome_pig_village', prefabs: ['pighouse'], aliases: ['pig_village', 'pig village', 'pig_village_biome', 'pig village biome'] },
     poi_pighouse: { channel: 'poi_pighouse', prefabs: ['pighouse'], aliases: ['pighouse', 'pig_house', 'pig_houses', 'pig houses', 'pigskin'] },
     poi_pigtorch: { channel: 'poi_pigtorch', prefabs: ['pigtorch'], requiresWatch: true, aliases: ['pigtorch', 'pig_torch', 'pig torch'] },
     poi_grass: { channel: 'poi_grass', prefabs: ['grass'], aliases: ['grass', 'cutgrass'] },
@@ -118,7 +138,12 @@ const FIND_POI_SPECS = {
     biome_mud: { channel: 'biome_mud', prefabs: [], terrainTypes: ['MUD'], aliases: ['mud', 'mud_biome', 'mud biome'] },
     poi_glowberry: { channel: 'poi_glowberry', prefabs: ['wormlight_plant'], aliases: ['glowberries', 'glowberry', 'wormlight', 'wormlight_plant'] },
     biome_ruins_all: { channel: 'biome_ruins_all', prefabs: ['ancient_altar', 'ancient_altar_broken', 'nightmarelight'], terrainTypes: ['TILES', 'TILES_GLOW', 'TRIM', 'TRIM_GLOW', 'BRICK', 'BRICK_GLOW'], aliases: ['ruins', 'the_ruins', 'the ruins'] },
-    biome_labyrinth: { channel: 'biome_labyrinth', prefabs: ['minotaur'], terrainTypes: ['BRICK', 'BRICK_GLOW'], aliases: ['labyrinth'] },
+    biome_ruins_sacred: { channel: 'biome_ruins_sacred', prefabs: ['ancient_altar', 'ancient_altar_broken'], aliases: ['ruins_sacred', 'ruins sacred', 'sacred', 'sacred_ruins', 'sacred ruins'] },
+    biome_ruins_military: { channel: 'biome_ruins_military', prefabs: ['rook_nightmare', 'bishop_nightmare', 'knight_nightmare'], aliases: ['ruins_military', 'ruins military', 'military', 'military_ruins', 'military ruins'] },
+    biome_ruins_wilds: { channel: 'biome_ruins_wilds', prefabs: ['lichen', 'cave_banana_tree'], aliases: ['ruins_wilds', 'ruins wilds', 'wilds', 'lichen_land'] },
+    biome_ruins_village: { channel: 'biome_ruins_village', prefabs: ['monkeybarrel'], aliases: ['ruins_village', 'ruins village', 'ruins_residential', 'monkey_village'] },
+    biome_blue_mushtree: { channel: 'biome_blue_mushtree', prefabs: ['mushtree_tall'], aliases: ['blue_mushtree', 'blue mushtree', 'blue_mushroom', 'blue mushroom', 'blue_forest', 'blue forest', 'blue_cap'] },
+    biome_labyrinth: { channel: 'biome_labyrinth', prefabs: ['minotaur', 'minotaurchest'], confirmedLabyrinth: true, aliases: ['labyrinth', 'the_labyrinth', 'the labyrinth'] },
     poi_ancient_altar: { channel: 'poi_ancient_altar', prefabs: ['ancient_altar', 'ancient_altar_broken'], aliases: ['ancient_altar', 'altar', 'pseudoscience', 'ancient_pseudo_science_station', 'ancient pseudo science station', 'ancient_pseudoscience_station', 'ancient psuedo sciene station'] },
     poi_ancient_guardian: { channel: 'poi_ancient_guardian', prefabs: ['minotaur', 'minotaurchest'], aliases: ['ancient_guardian', 'ancient guardian', 'the_ancient_guardian', 'the ancient guardian', 'guardian', 'minotaur'] },
     poi_lichen: { channel: 'poi_lichen', prefabs: ['lichen'], aliases: ['lichen'] },
@@ -138,6 +163,41 @@ const FIND_POI_SPECS = {
     poi_archive_poi: { channel: 'poi_archive_poi', prefabs: ['archive_orchestrina_main', 'archive_moon_statue', 'archive_switch'], requiresWatch: true, aliases: ['archive', 'archive_poi', 'orchestrina'] },
   },
 };
+
+export const TARGET_ALIASES = Object.freeze({
+  surface: Object.freeze({
+    ...Object.fromEntries(Object.values(FIND_POI_SPECS.surface).flatMap(s => [
+      [s.channel, s.channel],
+      ...s.aliases.map(a => [a, s.channel]),
+    ])),
+    'lunar island': 'biome_lunar_island',
+    lunar_island: 'biome_lunar_island',
+  }),
+  caves: Object.freeze({
+    ...Object.fromEntries(Object.values(FIND_POI_SPECS.caves).flatMap(s => [
+      [s.channel, s.channel],
+      ...s.aliases.map(a => [a, s.channel]),
+    ])),
+    atrium: 'biome_atrium',
+    biome_atrium: 'biome_atrium',
+    green_mushtree: 'biome_green_mushtree',
+    red_mushtree: 'biome_red_mushtree',
+    lunar_grotto: 'biome_lunar_grotto',
+  }),
+});
+
+export function resolveTargetChannel(shard, query) {
+  if (!shard || !Object.hasOwn(TARGET_ALIASES, shard) || typeof query !== 'string') return null;
+  const raw = query.trim().toLowerCase();
+  if (!raw) return null;
+  const map = TARGET_ALIASES[shard];
+  if (Object.hasOwn(map, raw)) return map[raw];
+  const normSpace = raw.replace(/[-_]+/g, ' ').trim();
+  if (Object.hasOwn(map, normSpace)) return map[normSpace];
+  const normUnder = normSpace.replace(/\s+/g, '_');
+  if (Object.hasOwn(map, normUnder)) return map[normUnder];
+  return null;
+}
 
 export function resolveFindPoiSpec(shard, query, watchedPrefabs = null, explicitCustomPrefabs = null) {
   if (!shard || !Object.hasOwn(FIND_POI_SPECS, shard) || typeof query !== 'string') return null;
@@ -368,10 +428,90 @@ function frontierFingerprint(frontiers) {
     .join(';');
 }
 
+function normalizeBranches(branches) {
+  if (!Array.isArray(branches) || !branches.length) return [];
+  const out = [];
+  for (const entry of branches) {
+    if (!entry || typeof entry !== 'object') continue;
+    const hasId = typeof entry.branch_id === 'string' && entry.branch_id.trim().length > 0;
+    const hasXy = validPoint(entry);
+    if (!hasId && !hasXy) continue;
+    const visits = Number.isFinite(entry.visits) && entry.visits >= 0 ? entry.visits : 1;
+    out.push({
+      ...(hasXy ? { x: entry.x, z: entry.z } : {}),
+      ...(hasId ? { branch_id: entry.branch_id.trim() } : {}),
+      visits,
+      ...(Number.isFinite(entry.radius) && entry.radius > 0 ? { radius: entry.radius } : {}),
+      ...(entry.exhausted === true ? { exhausted: true } : {}),
+    });
+    if (out.length >= 256) break;
+  }
+  return out;
+}
+
+function summarizePrediction(worldKey, shard, player, result, at) {
+  const preds = result?.predictions;
+  if (!preds || typeof preds !== 'object') return null;
+  const targets = {};
+  for (const [label, pred] of Object.entries(preds)) {
+    if (!pred || typeof pred !== 'object') continue;
+    const sourceFrontiers = Array.isArray(pred.alternative_frontiers) && pred.alternative_frontiers.length
+      ? pred.alternative_frontiers
+      : (Array.isArray(pred.ranked_frontiers) ? pred.ranked_frontiers : []);
+    const peak = pred.peaks?.[0];
+    targets[label] = {
+      channel: pred.channel ?? label,
+      kind: pred.kind ?? null,
+      max_fog_prob: pred.max_fog_prob ?? null,
+      top_peak: peak && validPoint(peak)
+        ? {
+            x: peak.x,
+            z: peak.z,
+            prob: peak.probability ?? peak.prob ?? null,
+            dir: compassDir(player, peak),
+            dist: validPoint(player) ? Math.round(Math.hypot(peak.x - player.x, peak.z - player.z) * 10) / 10 : null,
+          }
+        : null,
+      frontiers: sourceFrontiers.slice(0, 5).map(f => ({
+        x: f.x,
+        z: f.z,
+        dir: f.dir ?? compassDir(player, f),
+        dist: Number.isFinite(f.dist)
+          ? f.dist
+          : (validPoint(player) ? Math.round(Math.hypot(f.x - player.x, f.z - player.z) * 10) / 10 : null),
+        score: f.score ?? null,
+        walk_tiles: Number.isFinite(f.walk_tiles)
+          ? f.walk_tiles
+          : (Number.isFinite(f.walk_dist_world) ? Math.round((f.walk_dist_world / TILE_SIZE) * 10) / 10 : null),
+        backtrack_risk: Number.isFinite(f.backtrack_risk) ? f.backtrack_risk : null,
+        branch_id: f.branch_id ?? branchIdForPoint(f.x, f.z),
+        rationale: typeof f.rationale === 'string' ? f.rationale : null,
+      })),
+    };
+  }
+  return {
+    world_key: worldKey,
+    shard,
+    backend: result.backend ?? 'http',
+    at,
+    revealed_tiles: result.revealed_tiles ?? null,
+    targets,
+  };
+}
+
 export class MapPredictorClient {
-  constructor({ baseUrl = process.env.DST_MAP_PREDICTOR_URL ?? DEFAULT_URL, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch, now = () => Date.now(), luaPredictFn = null, canUseLuaFn = null } = {}) {
+  constructor({
+    baseUrl = process.env.DST_MAP_PREDICTOR_URL ?? DEFAULT_URL,
+    timeoutMs = DEFAULT_TIMEOUT_MS,
+    httpRetryCooldownMs = DEFAULT_HTTP_RETRY_COOLDOWN_MS,
+    fetchImpl = fetch,
+    now = () => Date.now(),
+    luaPredictFn = null,
+    canUseLuaFn = null,
+  } = {}) {
     this.baseUrl = baseUrl.replace(/\/$/, '');
     this.timeoutMs = timeoutMs;
+    this.httpRetryCooldownMs = httpRetryCooldownMs;
     this.fetchImpl = fetchImpl;
     this.now = now;
     this.luaPredictFn = typeof luaPredictFn === 'function' ? luaPredictFn : null;
@@ -380,11 +520,51 @@ export class MapPredictorClient {
     this.cache = new Map();
     this.seqBySlot = new Map();
     this.inflightKey = new Map();
+    this.branchHistory = new Map();
+    this.lastSummaries = new Map();
+    this.latestSummary = null;
     this.lastFailureAt = -Infinity;
+    this.httpHealthy = null;
+    this.httpFailedAt = -Infinity;
   }
 
   observe(worldKey, observation, navigation) {
     this.tileMap.observe(worldKey, observation, navigation);
+    if (worldKey && Array.isArray(navigation?.searched)) {
+      const branches = navigation.searched
+        .filter(entry => validPoint(entry))
+        .slice(-128)
+        .map(entry => ({
+          x: entry.x,
+          z: entry.z,
+          visits: Number.isFinite(entry.visits) ? entry.visits : 1,
+          branch_id: branchIdForPoint(entry.x, entry.z),
+        }));
+      this.branchHistory.set(worldKey, branches);
+    }
+  }
+
+  isHttpCoolingDown() {
+    return (this.now() - this.httpFailedAt) < this.httpRetryCooldownMs;
+  }
+
+  isInflight(worldKey, target) {
+    if (!worldKey || !target) return false;
+    return this.inflightKey.has(`${worldKey}|${target}`);
+  }
+
+  getLastSummary(worldKey = null, { maxAgeMs = 60_000 } = {}) {
+    const summary = worldKey ? this.lastSummaries.get(worldKey) : this.latestSummary;
+    if (!summary) return null;
+    if (this.now() - summary.at > maxAgeMs) return null;
+    return summary;
+  }
+
+  _recordSummary(worldKey, shard, player, result) {
+    const summary = summarizePrediction(worldKey, shard, player, result, this.now());
+    if (!summary) return;
+    if (worldKey) this.lastSummaries.set(worldKey, summary);
+    this.latestSummary = summary;
   }
 
   _cacheKey(worldKey, target, player, frontiers) {
@@ -394,7 +574,19 @@ export class MapPredictorClient {
     return `${worldKey}|${target}|${ptx}:${pty}|r${rev}|${frontierFingerprint(frontiers)}`;
   }
 
-  getCached(worldKey, target, { player, frontiers, maxAgeMs = CACHE_TTL_MS } = {}) {
+  getCached(
+    worldKey,
+    target,
+    {
+      player,
+      frontiers,
+      maxAgeMs = CACHE_TTL_MS,
+      maxTileDelta = DEFAULT_MAX_TILE_DELTA,
+      maxRevisionDelta = DEFAULT_MAX_REVISION_DELTA,
+      frontierMatchRadius = DEFAULT_FRONTIER_MATCH_RADIUS,
+      strict = false,
+    } = {},
+  ) {
     const slot = `${worldKey}|${target}`;
     const entry = this.cache.get(slot);
     if (!entry) return null;
@@ -404,15 +596,81 @@ export class MapPredictorClient {
     }
     if (player && frontiers) {
       const expected = this._cacheKey(worldKey, target, player, frontiers);
-      if (entry.key !== expected) return null;
+      if (entry.key === expected) return entry.prediction;
+      if (strict) return null;
+      const gs = this.tileMap.gridSize(worldKey);
+      const [ptx, pty] = validPoint(player) ? worldToTile(player.x, player.z, gs, gs) : [-1, -1];
+      const rev = this.tileMap.revision(worldKey);
+      const tileDelta = Array.isArray(entry.playerTile)
+        ? Math.hypot(ptx - entry.playerTile[0], pty - entry.playerTile[1])
+        : Infinity;
+      const revDelta = Number.isFinite(entry.revision) ? Math.abs(rev - entry.revision) : Infinity;
+      if (tileDelta > maxTileDelta || revDelta > maxRevisionDelta) return null;
+      const ranked = entry.prediction?.ranked_frontiers;
+      if (!Array.isArray(ranked) || !ranked.length || !Array.isArray(frontiers) || !frontiers.length) {
+        return null;
+      }
+      const hasFrontierOverlap = ranked.some(r =>
+        validPoint(r) && frontiers.some(f => validPoint(f) && Math.hypot(r.x - f.x, r.z - f.z) <= frontierMatchRadius),
+      );
+      if (!hasFrontierOverlap) return null;
     }
     return entry.prediction;
   }
 
-  predict({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, backend = 'auto', oracleOverlay = false }) {
+  _canUseLua(shard) {
+    return Boolean(this.luaPredictFn && (!this.canUseLuaFn || this.canUseLuaFn(shard)));
+  }
+
+  _prepareTargets(shard, targets) {
+    if (!Array.isArray(targets) || !targets.length) return { wireTargets: targets, remap: null };
+    const wireTargets = [];
+    const remap = [];
+    let changed = false;
+    for (const q of targets) {
+      const canon = resolveTargetChannel(shard, q);
+      if (canon && canon !== q) {
+        wireTargets.push(canon);
+        remap.push([q, canon]);
+        changed = true;
+      } else {
+        wireTargets.push(q);
+        remap.push([q, q]);
+      }
+    }
+    return { wireTargets, remap: changed ? remap : null };
+  }
+
+  _restoreTargetLabels(result, remap) {
+    if (!remap || !result?.predictions || typeof result.predictions !== 'object') return result;
+    const restored = {};
+    for (const [orig, canon] of remap) {
+      if (Object.hasOwn(result.predictions, orig)) restored[orig] = result.predictions[orig];
+      else if (Object.hasOwn(result.predictions, canon)) restored[orig] = result.predictions[canon];
+    }
+    for (const [k, v] of Object.entries(result.predictions)) {
+      if (!Object.hasOwn(restored, k) && !remap.some(([, canon]) => canon === k)) restored[k] = v;
+    }
+    return { ...result, predictions: restored };
+  }
+
+  predict({
+    worldKey,
+    shard,
+    player,
+    frontiers = [],
+    targets,
+    topK = 5,
+    renderPng = false,
+    backend = 'auto',
+    oracleOverlay = false,
+    visitedBranches = null,
+    timeoutMs = null,
+  }) {
     if (!['auto', 'lua', 'http'].includes(backend)) {
       return Promise.reject(new Error(`Unsupported MapUNet backend: ${backend}; use "auto", "lua", or "http".`));
     }
+    const { wireTargets, remap } = this._prepareTargets(shard, targets);
     if (backend === 'lua') {
       if (renderPng) {
         return Promise.reject(new Error('render_png requires backend="http" (127.0.0.1:8768) because PNG rendering runs in Python.'));
@@ -420,30 +678,78 @@ export class MapPredictorClient {
       if (!this.luaPredictFn) {
         return Promise.reject(new Error('In-client pure-Lua MapUNet is not wired in this MapPredictorClient instance.'));
       }
-      return Promise.resolve().then(() => this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK }));
+      return this._predictLuaOnly({ worldKey, shard, player, frontiers, targets: wireTargets, topK, remap });
     }
-    if (backend === 'auto' && !renderPng && this.luaPredictFn && (!this.canUseLuaFn || this.canUseLuaFn(shard))) {
-      return this._predictLuaWithHttpFallback({ worldKey, shard, player, frontiers, targets, topK, renderPng });
+    if (backend === 'http' || renderPng) {
+      return this._predictHttp({
+        worldKey, shard, player, frontiers, targets: wireTargets, topK, renderPng, oracleOverlay, visitedBranches, timeoutMs, remap,
+        fallbackToLua: false,
+      });
     }
-    return this._predictHttp({ worldKey, shard, player, frontiers, targets, topK, renderPng, oracleOverlay });
+    // backend === 'auto': prefer local CUDA 9.76M HTTP :8768 when healthy/eligible,
+    // falling back cleanly to in-client pure-Lua MobileUNet-64 when HTTP is unavailable.
+    if (!this.isHttpCoolingDown()) {
+      return this._predictHttp({
+        worldKey, shard, player, frontiers, targets: wireTargets, topK, renderPng, oracleOverlay, visitedBranches, timeoutMs, remap,
+        fallbackToLua: this._canUseLua(shard),
+      });
+    }
+    if (this._canUseLua(shard)) {
+      return this._predictLuaWithHttpFallback({
+        worldKey, shard, player, frontiers, targets: wireTargets, topK, renderPng, oracleOverlay, visitedBranches, timeoutMs, remap,
+      });
+    }
+    return this._predictHttp({
+      worldKey, shard, player, frontiers, targets: wireTargets, topK, renderPng, oracleOverlay, visitedBranches, timeoutMs, remap,
+      fallbackToLua: false,
+    });
   }
 
-  async _predictLuaWithHttpFallback({ worldKey, shard, player, frontiers, targets, topK, renderPng }) {
+  async _predictLuaOnly({ worldKey, shard, player, frontiers, targets, topK, remap }) {
+    const luaRes = await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+    const mapped = this._restoreTargetLabels({ backend: 'lua', ...luaRes }, remap);
+    this._recordSummary(worldKey, shard, player, mapped);
+    return mapped;
+  }
+
+  async _predictLuaWithHttpFallback(args) {
     try {
-      return await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+      const luaRes = await this.luaPredictFn({
+        worldKey: args.worldKey,
+        shard: args.shard,
+        player: args.player,
+        frontiers: args.frontiers,
+        targets: args.targets,
+        topK: args.topK,
+      });
+      const mapped = this._restoreTargetLabels({ backend: 'lua', ...luaRes }, args.remap);
+      this._recordSummary(args.worldKey, args.shard, args.player, mapped);
+      return mapped;
     } catch (luaErr) {
-      // Under backend="auto", gracefully fall back to loopback HTTP :8768 if available;
-      // if HTTP is also unavailable, surface the primary Lua error cleanly.
       try {
-        return await this._predictHttp({ worldKey, shard, player, frontiers, targets, topK, renderPng });
+        return await this._predictHttp({ ...args, fallbackToLua: false });
       } catch {
         throw luaErr;
       }
     }
   }
 
-  async _predictHttp({ worldKey, shard, player, frontiers = [], targets, topK = 5, renderPng = false, oracleOverlay = false }) {
+  async _predictHttp({
+    worldKey,
+    shard,
+    player,
+    frontiers = [],
+    targets,
+    topK = 5,
+    renderPng = false,
+    oracleOverlay = false,
+    visitedBranches = null,
+    timeoutMs = null,
+    remap = null,
+    fallbackToLua = false,
+  }) {
     const exported = this.tileMap.exportForWorld(worldKey);
+    const branches = normalizeBranches(visitedBranches ?? this.branchHistory.get(worldKey));
     const body = {
       shard,
       width: exported.width,
@@ -456,14 +762,18 @@ export class MapPredictorClient {
         z: f.z,
         ...(Number.isFinite(f.heading_x) ? { heading_x: f.heading_x } : {}),
         ...(Number.isFinite(f.heading_z) ? { heading_z: f.heading_z } : {}),
+        ...(typeof f.branch_id === 'string' && f.branch_id ? { branch_id: f.branch_id } : {}),
       })),
+      ...(branches.length ? { visited_branches: branches } : {}),
       ...(Array.isArray(targets) && targets.length ? { targets } : {}),
       top_k: topK,
       render_png: Boolean(renderPng),
       ...(oracleOverlay ? { oracle_overlay: true } : {}),
     };
+    const effectiveTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : this.timeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const timer = setTimeout(() => controller.abort(), effectiveTimeout);
+    let httpErr;
     try {
       const res = await this.fetchImpl(`${this.baseUrl}/predict`, {
         method: 'POST',
@@ -475,34 +785,71 @@ export class MapPredictorClient {
         const err = await res.text().catch(() => '');
         throw new Error(`Map predictor HTTP ${res.status}: ${err}`);
       }
-      return await res.json();
+      const parsed = await res.json();
+      this.httpHealthy = true;
+      this.httpFailedAt = -Infinity;
+      const mapped = this._restoreTargetLabels({ backend: 'http', ...parsed }, remap);
+      this._recordSummary(worldKey, shard, player, mapped);
+      return mapped;
+    } catch (error) {
+      this.httpHealthy = false;
+      this.httpFailedAt = this.now();
+      httpErr = error;
     } finally {
       clearTimeout(timer);
     }
+    if (fallbackToLua && this._canUseLua(shard)) {
+      try {
+        const luaRes = await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
+        const mapped = this._restoreTargetLabels({ backend: 'lua', ...luaRes }, remap);
+        this._recordSummary(worldKey, shard, player, mapped);
+        return mapped;
+      } catch {
+        throw httpErr;
+      }
+    }
+    throw httpErr;
   }
 
   /** Non-blocking background refresh used by SurvivalTasks.update(). */
-  refreshAsync({ worldKey, shard, player, frontiers, target }) {
+  refreshAsync({ worldKey, shard, player, frontiers, target, visitedBranches = null, timeoutMs = null }) {
     if (!worldKey || !shard || !target || !validPoint(player) || !frontiers?.length) return;
     if (this.now() - this.lastFailureAt < 10_000) return;
     if (this.tileMap.size(worldKey) < 8) return;
     const slot = `${worldKey}|${target}`;
     const ck = this._cacheKey(worldKey, target, player, frontiers);
+    const gs = this.tileMap.gridSize(worldKey);
+    const playerTile = worldToTile(player.x, player.z, gs, gs);
+    const rev = this.tileMap.revision(worldKey);
     const latest = this.cache.get(slot);
     if (latest?.key === ck && this.now() - latest.at <= CACHE_TTL_MS) return;
     if (this.inflightKey.get(slot) === ck) return;
+    // Avoid redundant refreshes on tiny 1-tile jitters while a fresh bounded prediction is still warm.
+    if (latest && this.now() - latest.at <= 1500 && Array.isArray(latest.playerTile)
+      && Math.hypot(playerTile[0] - latest.playerTile[0], playerTile[1] - latest.playerTile[1]) < 2
+      && Math.abs(rev - (latest.revision ?? rev)) < 4) {
+      const stillValid = this.getCached(worldKey, target, { player, frontiers });
+      if (stillValid) return;
+    }
 
     const seq = (this.seqBySlot.get(slot) ?? 0) + 1;
     this.seqBySlot.set(slot, seq);
     this.inflightKey.set(slot, ck);
 
-    void this.predict({ worldKey, shard, player, frontiers, targets: [target], topK: 3 })
+    void this.predict({ worldKey, shard, player, frontiers, targets: [target], topK: 3, visitedBranches, timeoutMs })
       .then(result => {
         // Discard out-of-order responses superseded by a newer request
         if (this.seqBySlot.get(slot) !== seq) return;
         const pred = result?.predictions?.[target];
         if (pred) {
-          this.cache.set(slot, { key: ck, prediction: pred, at: this.now() });
+          this.cache.set(slot, {
+            key: ck,
+            prediction: pred,
+            at: this.now(),
+            playerTile,
+            revision: rev,
+            backend: result.backend ?? 'http',
+          });
         } else {
           this.cache.delete(slot);
         }
@@ -517,5 +864,44 @@ export class MapPredictorClient {
           this.inflightKey.delete(slot);
         }
       });
+  }
+
+  /**
+   * Short bounded-timeout warm fetch for async callers at leg boundaries
+   * (returns cached prediction immediately if warm, else awaits fast :8768 / Lua up to `timeoutMs`).
+   */
+  async awaitWarmPrediction({ worldKey, shard, player, frontiers, target, visitedBranches = null, timeoutMs = 150 }) {
+    if (!worldKey || !shard || !target || !validPoint(player) || !frontiers?.length) return null;
+    const warm = this.getCached(worldKey, target, { player, frontiers });
+    if (warm) return warm;
+    if (this.tileMap.size(worldKey) < 8) return null;
+    try {
+      const res = await this.predict({
+        worldKey,
+        shard,
+        player,
+        frontiers,
+        targets: [target],
+        topK: 3,
+        visitedBranches,
+        timeoutMs,
+      });
+      const pred = res?.predictions?.[target] ?? null;
+      if (pred) {
+        const gs = this.tileMap.gridSize(worldKey);
+        const slot = `${worldKey}|${target}`;
+        this.cache.set(slot, {
+          key: this._cacheKey(worldKey, target, player, frontiers),
+          prediction: pred,
+          at: this.now(),
+          playerTile: worldToTile(player.x, player.z, gs, gs),
+          revision: this.tileMap.revision(worldKey),
+          backend: res.backend ?? 'http',
+        });
+      }
+      return pred;
+    } catch {
+      return null;
+    }
   }
 }

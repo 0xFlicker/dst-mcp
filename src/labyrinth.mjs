@@ -9,6 +9,82 @@ const brick = p => /^BRICK(?:_GLOW)?$/.test(p.terrain_type);
 export const guardianOnApproach = o => o.world?.shard === 'caves' && list(o.mobs).some(m =>
   m.prefab === 'minotaur' && m.target_id && m.dead === false && m.guardian_approach === true);
 
+export function guardianContact(o) {
+  if (o?.world?.shard !== 'caves') return null;
+  const mob = list(o.mobs).find(m => m.prefab === 'minotaur' && m.target_id != null && m.dead === false);
+  if (!mob) return null;
+  return {
+    sighted: true,
+    on_approach: mob.guardian_approach === true,
+    target_id: String(mob.target_id),
+    ...(point(mob) ? { x: mob.x, z: mob.z } : {}),
+    ...(point(mob) && point(o.player) ? { distance: Math.round(Math.hypot(mob.x - o.player.x, mob.z - o.player.z) * 10) / 10 } : {}),
+  };
+}
+
+/**
+ * Confirm genuine Labyrinth contact without falling for the raw-BRICK trap
+ * (Military/Sacred/Residential/Atrium Ruins contain BRICK on 100% of worlds).
+ * Requires either a witnessed minotaur/minotaurchest OR void-bounded revealed
+ * maze brick corridors paired with dropperweb / brick-lane web evidence.
+ */
+export function confirmedLabyrinthContact(o, map) {
+  if (o?.world?.shard !== 'caves' || !point(o.player)) return null;
+  const ag = guardianContact(o);
+  if (ag) {
+    return {
+      confirmed: true,
+      source: 'guardian',
+      x: ag.x ?? o.player.x,
+      z: ag.z ?? o.player.z,
+      on_lane: false,
+      ready_for_labyrinth_task: true,
+      guardian_sighted: ag,
+    };
+  }
+  const chest = [...list(o.structures), ...list(o.targets), ...list(o.watched_pois)]
+    .find(e => e.prefab === 'minotaurchest' && point(e));
+  if (chest) {
+    return {
+      confirmed: true,
+      source: 'chest',
+      x: chest.x,
+      z: chest.z,
+      on_lane: false,
+      ready_for_labyrinth_task: true,
+    };
+  }
+  const grid = revealedMaze(o, map);
+  if (!grid.maze.length) return null;
+  const voidSides = c => directions.filter(([, dx, dz]) => {
+    const nbr = grid.cells.get(grid.key(c.x + dx, c.z + dz));
+    return nbr?.blocked === true;
+  }).length;
+  const voidEdgeCells = grid.maze.filter(c => voidSides(c) >= 1);
+  if (!voidEdgeCells.length) return null;
+  const corridorCells = voidEdgeCells.filter(c => voidSides(c) >= 2);
+  const dropperwebs = [
+    ...list(o.structures),
+    ...list(o.targets),
+    ...list(o.watched_pois),
+    ...list(map?.structures),
+  ].filter(s => s.prefab === 'dropperweb' && point(s));
+  const nearDropperCell = voidEdgeCells.find(c => dropperwebs.some(dw => Math.hypot(dw.x - c.x, dw.z - c.z) <= 24));
+  const webbedVoidCell = voidEdgeCells.find(c => c.web === true || c.hazards.size > 0);
+  const anchor = nearDropperCell ?? webbedVoidCell;
+  if (!anchor) return null;
+  return {
+    confirmed: true,
+    source: nearDropperCell ? 'corridor_dropperweb' : 'corridor_web',
+    x: anchor.x,
+    z: anchor.z,
+    on_lane: Boolean(grid.here),
+    corridor_cells: corridorCells.length,
+    void_edge_cells: voidEdgeCells.length,
+    ready_for_labyrinth_task: true,
+  };
+}
+
 function mazeGrid(foot, samples) {
   const origin = tileOrigin(foot);
   const tileCenter = p => [Math.floor((p.x - origin.x) / 4) * 4 + origin.x + 2,
@@ -433,13 +509,16 @@ function inwardBearing({ cells, key, foot }) {
 // Survey from the current passage, not from the nearest bit of brick across
 // a chasm. A fully seen dead end has no frontier, even if it is unwalked.
 // Rerank after each landing so an arm can close before the next web.
-export function mazeFrontiers(grid, observation) {
+export function mazeFrontiers(grid, observation, mapPrediction = null) {
   const { cells, here, foot, key } = grid;
   if (!here) return [];
   const graves = list(observation.structures).filter(s => point(s) && ['gravestone','mound'].includes(s.prefab));
   const guardian = list(observation.mobs).find(m => point(m) && m.prefab === 'minotaur' && m.dead === false);
   const clue = guardian ?? list(observation.medallion_markers).find(point) ?? (graves.length >= 2 ? graves[0] : null);
   const bearing = !clue && inwardBearing(grid);
+  const pred = mapPrediction?.prediction ?? mapPrediction;
+  const agPeak = !clue && !bearing && point(pred?.peaks?.[0]) ? pred.peaks[0]
+    : (!clue && !bearing && point(pred?.ranked_frontiers?.[0]?.target_peak_world) ? pred.ranked_frontiers[0].target_peak_world : null);
   const remaining = p => Math.abs(p.x-bearing.x) + Math.abs(p.z-bearing.z);
   const seen = new Set([here]), queue = [{ cell: here, cost: 0 }];
   const candidates = [];
@@ -466,8 +545,9 @@ export function mazeFrontiers(grid, observation) {
     // A broad gap helps break ties, but should not buy a long detour
     // when a nearer fork still has a single unsurveyed side.
     // Graves and a medallion icon can guide travel but cannot finish the run.
+    const mapBias = agPeak ? Math.max(-4, Math.min(4, (distance(cell, agPeak) - distance(foot, agPeak)) / 24)) : 0;
     const score = cost - 0.5 * open + (clue ? (distance(cell,clue) - distance(foot,clue)) / 6
-      : crossing ? -14 : corners ? -12 - corners : bearing ? Math.max(-8, Math.min(8, (remaining(cell)-remaining(foot))/4)) : 0);
+      : crossing ? -14 : corners ? -12 - corners : bearing ? Math.max(-8, Math.min(8, (remaining(cell)-remaining(foot))/4)) : mapBias);
     candidates.push({ x: cell.x, z: cell.z, score });
   }
   return candidates.sort((a,b) => a.score-b.score).map(({x,z}) => ({x,z}));
@@ -600,9 +680,40 @@ export function labyrinthStep(observation, goal, memory = {}) {
     return blocked('Choose a revealed Labyrinth lane while in the caves.');
   if (p.movement_prediction === true) return blocked('Cave edge walking requires Lag Compensation off.');
   if (p.moving) return { status: 'waiting', reason: 'Check the stopped position before the next edge step.' };
-  if (!p.in_light || observation.terrain?.web !== false || !observation.terrain.passable
-    || !/^(BRICK(_GLOW)?|IMPASSABLE)$/.test(observation.terrain.terrain_type))
+  if (!p.in_light || observation.terrain?.web !== false || !observation.terrain.passable)
     return blocked('Check the current light and web-free footing before advancing.');
+  if (!/^(BRICK(_GLOW)?|IMPASSABLE)$/.test(observation.terrain.terrain_type)) {
+    // Allow smooth handoff from find_poi("labyrinth") when Wilson stands on dry threshold
+    // mud/ruins immediately beside a confirmed Labyrinth entrance brick.
+    if (search && list(observation.map_samples).length) {
+      const entryGrid = revealedMaze(observation, memory.navigation);
+      if (entryGrid.maze.length) {
+        const failed = list(memory.failed_moves);
+        let bestEntry = null;
+        let bestDist = Infinity;
+        for (const c of entryGrid.cells.values()) {
+          if (!c.brick && !c.transition) continue;
+          for (const [k4, t] of c.tiles.entries()) {
+            if (t.kind !== 'brick' || t.web !== false || c.hazards.has(k4)) continue;
+            const landing = { x: t.tile[0], z: t.tile[1] };
+            const d = distance(p, landing);
+            if (d < 1.1 || d > 12 || d >= bestDist) continue;
+            if (failed.some(m => distance(m, landing) < 0.5)) continue;
+            bestDist = d;
+            bestEntry = landing;
+          }
+        }
+        if (bestEntry) {
+          return {
+            status: 'running',
+            command: { verb: 'move_to', args: { ...bestEntry, avoid_webs: true } },
+            reason: 'Step onto the confirmed Labyrinth entrance brick.',
+          };
+        }
+      }
+    }
+    return blocked('Check the current light and web-free footing before advancing.');
+  }
   if (!list(observation.map_samples).length)
     return { status: 'waiting', reason: 'Wait for the first local terrain survey before choosing a brick lane.' };
   const grid = revealedMaze(observation, memory.navigation);
@@ -619,7 +730,7 @@ export function labyrinthStep(observation, goal, memory = {}) {
     if (next) return next;
   }
   if (search && grid.here) {
-    const fronts = mazeFrontiers(grid, observation);
+    const fronts = mazeFrontiers(grid, observation, memory.map_prediction);
     if (!fronts.length && !grid.here.links.length && grid.here.transitions.length) {
       const next = connectorBank(grid, list(memory.failed_moves)) ?? connectorStep(grid, null, list(memory.failed_moves));
       if (next) return next;
