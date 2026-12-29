@@ -1,0 +1,10 @@
+[package]
+name = "dst-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core deterministic IDs, clock, math, PRNG, Klei SDBM hash, Perlin noise, and case-insensitive TagInterner"
+
+[dependencies]
+rustc-hash.workspace = true
+serde.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "dst-lua"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "mlua host with DST-patched LuaJIT 2.1 (LJ_MAX_UPVAL=120) / optional Lua 5.1.5, Lunar<T> bindings, and in-memory scripts.zip loader"
+
+[features]
+default = ["luajit"]
+luajit = ["mlua/luajit", "mlua/vendored"]
+lua51 = ["mlua/lua51", "mlua/vendored"]
+
+[dependencies]
+dst-anim.workspace = true
+dst-core.workspace = true
+dst-physics.workspace = true
+dst-world.workspace = true
+mlua.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true

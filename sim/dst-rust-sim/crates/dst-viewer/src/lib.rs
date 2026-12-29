@@ -1,0 +1,1052 @@
+//! Zero-dependency local HTTP/1.1 replay viewer server, embedded vanilla HTML5 Canvas UI,
+//! and pure-Rust local KTEX BC3/DXT5 + XML atlas extractor (`ARCHITECTURE_SPEC.md` §5.8).
+
+pub mod ktex;
+pub mod server;
+
+pub use ktex::{
+    decode_bc1_block, decode_bc2_block, decode_bc3_block, decode_ktex, decode_ktex_file,
+    extract_atlas_sprites, extract_dst_assets, parse_atlas_xml, parse_ktex_header, AssetManifest,
+    AtlasElement, AtlasXml, KtexError, KtexHeader, KtexMipHeader, KtexPixelFormat, RgbaImage,
+    KTEX_MAGIC, MAX_KTEX_DIM, MAX_KTEX_PIXELS,
+};
+pub use server::{
+    is_loopback_host, resolve_sandboxed_asset, AssetPathError, ViewerConfig, ViewerError,
+    ViewerHandle, ViewerServer, DEFAULT_REQUEST_DEADLINE, MAX_CONCURRENT_CONNECTIONS,
+    MAX_HEADER_BYTES, MAX_KEEPALIVE_REQUESTS,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use byteorder::{LittleEndian, WriteBytesExt};
+    use dst_core::{Guid, Vec3, TICK_DT_F64};
+    use dst_replay::{
+        fog_set_tile, EntitySnap, EventKind, HeatCell, MapOverlaySnap, MapPeak, PlayerSnap,
+        RankedFrontier, ReplayEvent, ReplayFrame, ReplayMetadata, ReplayShard, ReplayStaticWorld,
+        ReplayWriter,
+    };
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_tmp(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("dst_viewer_{name}_{nanos}"))
+    }
+
+    fn parse_http_response(raw: &[u8]) -> (u16, String, Vec<u8>) {
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("HTTP header separator");
+        let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, head, raw[sep + 4..].to_vec())
+    }
+
+    fn dispatch_get(srv: &ViewerServer, path: &str, host: &str) -> (u16, Vec<u8>) {
+        let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        let raw = srv.dispatch_raw_http(req.as_bytes());
+        let (st, _, body) = parse_http_response(&raw);
+        (st, body)
+    }
+
+    fn generate_test_replay(path: &std::path::Path, x_shift: f32) {
+        let w = 16u16;
+        let h = 16u16;
+        let mut init_fog = vec![0u64; ((w as usize) * (h as usize)).div_ceil(64)];
+        fog_set_tile(&mut init_fog, w, h, 8, 8);
+        let world = ReplayStaticWorld {
+            width: w,
+            height: h,
+            tile_scale: 4.0,
+            tiles: vec![6u16; (w as usize) * (h as usize)],
+            initial_fog_bitset: init_fog,
+            ..ReplayStaticWorld::default()
+        };
+        let meta = ReplayMetadata {
+            label: if x_shift == 0.0 { "ref_run" } else { "cand_run" }.to_string(),
+            world_source: "unit_test".to_string(),
+            shard: ReplayShard::Surface,
+            seed: 1337,
+            outcome: "won".to_string(),
+            ..ReplayMetadata::default()
+        };
+        let mut writer = ReplayWriter::create(path, meta, world).unwrap();
+        for tick in 0..20u32 {
+            let mut f = ReplayFrame {
+                tick,
+                sim_t: (tick as f64) * TICK_DT_F64,
+                player: Some(PlayerSnap {
+                    guid: Guid(1),
+                    pos: Vec3::new(
+                        tick as f32 * 0.5 + if tick >= 10 { x_shift } else { 0.0 },
+                        0.0,
+                        0.0,
+                    ),
+                    hp: 150.0,
+                    anim: "run_loop".to_string(),
+                    ..PlayerSnap::default()
+                }),
+                entities: vec![EntitySnap {
+                    guid: Guid(2),
+                    prefab: "spider".to_string(),
+                    pos: Vec3::new(6.0, 0.0, 2.0),
+                    phys_radius: 0.5,
+                    hp: Some(100.0),
+                    hp_max: Some(100.0),
+                    ..EntitySnap::default()
+                }],
+                ..ReplayFrame::default()
+            };
+            if tick == 5 {
+                f.fog_deltas.push((9, 8));
+                f.events.push(ReplayEvent {
+                    tick: 5,
+                    sim_t: f.sim_t,
+                    kind: EventKind::Hit,
+                    actor: Some(Guid(1)),
+                    target: Some(Guid(2)),
+                    value: 34.0,
+                    detail: "hit spider".to_string(),
+                });
+                f.map_overlay = Some(MapOverlaySnap {
+                    target: "pigking".to_string(),
+                    peaks: vec![MapPeak { wx: 12.0, wz: -8.0, prob: 0.9 }],
+                    ranked_frontiers: vec![RankedFrontier {
+                        wx: 4.0,
+                        wz: -4.0,
+                        score: 0.85,
+                        expected_time: 8.0,
+                    }],
+                    heat_cells: vec![HeatCell { wx: 12.0, wz: -8.0, prob_u8: 230 }],
+                });
+            }
+            writer.push_frame(&f).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    fn build_synthetic_ktex(fmt: KtexPixelFormat, w: u16, h: u16, payload: &[u8]) -> Vec<u8> {
+        let mut ktex = Vec::new();
+        ktex.extend_from_slice(&KTEX_MAGIC);
+        let packed: u32 = ((fmt as u32) << 4) | (1u32 << 9) | (1u32 << 13) | (3u32 << 18);
+        ktex.write_u32::<LittleEndian>(packed).unwrap();
+        ktex.write_u16::<LittleEndian>(w).unwrap();
+        ktex.write_u16::<LittleEndian>(h).unwrap();
+        ktex.write_u16::<LittleEndian>(w.saturating_mul(4)).unwrap();
+        ktex.write_u32::<LittleEndian>(payload.len() as u32).unwrap();
+        ktex.extend_from_slice(payload);
+        ktex
+    }
+
+    #[test]
+    fn loopback_host_validation_rules() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("127.0.0.1:8770"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("LOCALHOST:8080"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(is_loopback_host("[::1]:8770"));
+
+        assert!(!is_loopback_host(""));
+        assert!(!is_loopback_host("evil.com"));
+        assert!(!is_loopback_host("127.0.0.1.evil.com"));
+        assert!(!is_loopback_host("localhost.evil.com:8770"));
+        assert!(!is_loopback_host("192.168.1.5:8770"));
+        assert!(!is_loopback_host("0.0.0.0:8770"));
+        assert!(!is_loopback_host("127.0.0.1:notaport"));
+        assert!(!is_loopback_host("[::2]:8770"));
+    }
+
+    #[test]
+    fn sandboxed_asset_path_rejects_traversal_and_symlink_escape() {
+        let dir = unique_tmp("assets_sandbox");
+        let sub = dir.join("tiles");
+        std::fs::create_dir_all(&sub).unwrap();
+        let good_file = sub.join("grass.png");
+        std::fs::write(&good_file, b"PNGDATA").unwrap();
+
+        let outside_file = unique_tmp("outside_secret.txt");
+        std::fs::write(&outside_file, b"SECRET").unwrap();
+
+        assert_eq!(
+            resolve_sandboxed_asset(&dir, "tiles/grass.png").unwrap(),
+            std::fs::canonicalize(&good_file).unwrap()
+        );
+        assert_eq!(
+            resolve_sandboxed_asset(&dir, "tiles/missing.png"),
+            Err(AssetPathError::NotFound)
+        );
+        for bad in [
+            "../outside_secret.txt",
+            "tiles/../../etc/passwd",
+            "%2e%2e/outside_secret.txt",
+            "tiles/%2e%2e/%2e%2e/etc/passwd",
+            "/etc/passwd",
+            "tiles\\grass.png",
+            "tiles/grass.png%00.txt",
+            "",
+        ] {
+            assert_eq!(
+                resolve_sandboxed_asset(&dir, bad),
+                Err(AssetPathError::Forbidden),
+                "expected Forbidden for {bad}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let link_path = dir.join("escape.png");
+            std::os::unix::fs::symlink(&outside_file, &link_path).unwrap();
+            assert_eq!(
+                resolve_sandboxed_asset(&dir, "escape.png"),
+                Err(AssetPathError::Forbidden)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&outside_file);
+    }
+
+    #[test]
+    fn http_server_endpoints_security_and_diff_integration() {
+        let dir = unique_tmp("http_e2e");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.dstreplay");
+        let cand_path = dir.join("cand.dstreplay");
+        let assets_dir = dir.join("textures");
+        std::fs::create_dir_all(assets_dir.join("tiles")).unwrap();
+        std::fs::write(assets_dir.join("tiles/grass.png"), b"\x89PNGFAKE").unwrap();
+        std::fs::write(
+            assets_dir.join("manifest.json"),
+            r#"{"available":true,"tiles":{"grass":"tiles/grass.png"},"minimap":{},"inventory":{}}"#,
+        )
+        .unwrap();
+
+        generate_test_replay(&ref_path, 0.0);
+        generate_test_replay(&cand_path, 0.75);
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: ref_path.clone(),
+            diff_path: Some(cand_path.clone()),
+            port: 0,
+            assets_dir: Some(assets_dir.clone()),
+        })
+        .unwrap();
+        assert_eq!(srv.local_addr().ip(), std::net::Ipv4Addr::LOCALHOST);
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // 1. Reject non-loopback & missing Host headers (403) and POST (405).
+        let (st, _) = dispatch_get(&srv, "/api/meta", "evil.example.com:8770");
+        assert_eq!(st, 403);
+        let raw_no_host = srv.dispatch_raw_http(b"GET /api/meta HTTP/1.1\r\nConnection: close\r\n\r\n");
+        assert_eq!(parse_http_response(&raw_no_host).0, 403);
+        let raw_post = srv.dispatch_raw_http(
+            format!("POST /api/meta HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        assert_eq!(parse_http_response(&raw_post).0, 405);
+
+        // 2. HTML UI at `/`.
+        let (st, body) = dispatch_get(&srv, "/", &host);
+        assert_eq!(st, 200);
+        let html = String::from_utf8(body).unwrap();
+        assert!(html.contains("DST-VIEWER") && html.contains("canvasMain"));
+
+        // 3. `/api/meta` reports diff & exact first divergence at tick 10.
+        let (st, body) = dispatch_get(&srv, "/api/meta", &host);
+        assert_eq!(st, 200);
+        let meta: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(meta["total_ticks"], 20);
+        assert_eq!(meta["has_diff"], true);
+        assert_eq!(meta["assets_available"], true);
+        assert_eq!(meta["divergence_summary"]["first_divergence_tick"], 10);
+
+        // 4. `/api/terrain`
+        let (st, body) = dispatch_get(&srv, "/api/terrain", &host);
+        assert_eq!(st, 200);
+        let tr: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(tr["width"], 16);
+        assert_eq!(tr["tiles"].as_array().unwrap().len(), 256);
+
+        // 5. `/api/frame?tick=12&diff_tick=12`
+        let (st, body) = dispatch_get(&srv, "/api/frame?tick=12&diff_tick=12", &host);
+        assert_eq!(st, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(fr["tick"], 12);
+        assert_eq!(fr["delta"]["diverged"], true);
+        let err = fr["delta"]["player_pos_err"].as_f64().unwrap();
+        assert!((err - 0.75).abs() < 1e-4);
+
+        // 6. `/api/fog?tick=5`
+        let (st, body) = dispatch_get(&srv, "/api/fog?tick=5", &host);
+        assert_eq!(st, 200);
+        let fg: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(fg["seeable_count"], 2); // initial (8,8) + tick 5 (9,8)
+
+        // 7. `/api/events?from=0&to=19`
+        let (st, body) = dispatch_get(&srv, "/api/events?from=0&to=19", &host);
+        assert_eq!(st, 200);
+        let ev: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ev["events"].as_array().unwrap().len(), 1);
+        assert_eq!(ev["events"][0]["tick"], 5);
+
+        // 8. `/api/map_overlay?tick=10&target=pigking`
+        let (st, body) = dispatch_get(&srv, "/api/map_overlay?tick=10&target=pigking", &host);
+        assert_eq!(st, 200);
+        let ov: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(ov["overlay"]["target"], "pigking");
+        assert_eq!(ov["overlay"]["peaks"].as_array().unwrap().len(), 1);
+
+        // 9. `/api/assets/manifest`, `/assets/<safe>`, and traversal rejection!
+        let (st, body) = dispatch_get(&srv, "/api/assets/manifest", &host);
+        assert_eq!(st, 200);
+        let mf: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mf["available"], true);
+        let (st, body) = dispatch_get(&srv, "/assets/tiles/grass.png", &host);
+        assert_eq!(st, 200);
+        assert_eq!(body, b"\x89PNGFAKE");
+        let (st, _) = dispatch_get(&srv, "/assets/../../etc/passwd", &host);
+        assert_eq!(st, 403);
+        let (st, _) = dispatch_get(&srv, "/assets/%2e%2e/ref.dstreplay", &host);
+        assert_eq!(st, 403);
+        let (st, _) = dispatch_get(&srv, "/assets/tiles/missing.png", &host);
+        assert_eq!(st, 404);
+
+        // 10. `/api/version` + HTTP/1.1 keep-alive pipelining of 2 requests in one stream.
+        let pipelined = format!(
+            "GET /api/version HTTP/1.1\r\nHost: {host}\r\n\r\nGET /api/frame?tick=0 HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        );
+        let raw_pipe = srv.dispatch_raw_http(pipelined.as_bytes());
+        let pipe_str = String::from_utf8_lossy(&raw_pipe);
+        assert_eq!(pipe_str.matches("HTTP/1.1 200 OK").count(), 2);
+        assert!(pipe_str.contains("\"total_ticks\":20"));
+        assert!(pipe_str.contains("\"tick\":0"));
+
+        // 11. Spawn real TCP listener & verify clean non-blocking shutdown (and real TCP roundtrip when permitted).
+        let handle = srv.spawn().unwrap();
+        let addr = handle.addr();
+        if let Ok(mut tcp) = TcpStream::connect(addr) {
+            let req = format!(
+                "GET /api/version HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                addr.port()
+            );
+            tcp.write_all(req.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            tcp.read_to_end(&mut resp).unwrap();
+            assert_eq!(parse_http_response(&resp).0, 200);
+        }
+        handle.shutdown();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ktex_bc3_bc1_bc2_rgba_decoders_and_directory_extractor() {
+        // Test BC3 block alpha interpolation mode 1 (a0 > a1) & RGB565 endpoints:
+        let mut blk1 = [0u8; 16];
+        blk1[0] = 210;
+        blk1[1] = 0;
+        let alpha_bits: u64 = (2u64 << 3) | (1u64 << 6);
+        for i in 0..6 {
+            blk1[2 + i] = ((alpha_bits >> (8 * i)) & 0xFF) as u8;
+        }
+        blk1[8..10].copy_from_slice(&0xF800u16.to_le_bytes()); // red (255,0,0)
+        blk1[10..12].copy_from_slice(&0x001Fu16.to_le_bytes()); // blue (0,0,255)
+        let color_bits: u32 = (1u32 << 2) | (2u32 << 4);
+        blk1[12..16].copy_from_slice(&color_bits.to_le_bytes());
+
+        let px1 = decode_bc3_block(&blk1);
+        assert_eq!(px1[0], [255, 0, 0, 210]);
+        assert_eq!(px1[1], [0, 0, 255, 180]);
+        assert_eq!(px1[2], [170, 0, 85, 0]);
+
+        // Test BC3 block alpha interpolation mode 2 (a0 <= a1): idx 6 = 0, idx 7 = 255.
+        let mut blk2 = [0u8; 16];
+        blk2[0] = 50;
+        blk2[1] = 200;
+        let alpha_bits2: u64 = 6u64 | (7u64 << 3) | (2u64 << 6);
+        for i in 0..6 {
+            blk2[2 + i] = ((alpha_bits2 >> (8 * i)) & 0xFF) as u8;
+        }
+        blk2[8..10].copy_from_slice(&0x07E0u16.to_le_bytes()); // pure green
+        blk2[10..12].copy_from_slice(&0x07E0u16.to_le_bytes());
+        let px2 = decode_bc3_block(&blk2);
+        assert_eq!(px2[0], [0, 255, 0, 0]);
+        assert_eq!(px2[1], [0, 255, 0, 255]);
+        assert_eq!(px2[2], [0, 255, 0, 80]);
+
+        // Test BC1 3-color + transparent mode (c0 <= c1 -> idx 3 = [0,0,0,0]).
+        let mut bc1 = [0u8; 8];
+        bc1[0..2].copy_from_slice(&0x001Fu16.to_le_bytes()); // blue
+        bc1[2..4].copy_from_slice(&0xF800u16.to_le_bytes()); // red (c0 < c1)
+        let bc1_idx: u32 = 3u32; // pixel 0 -> transparent
+        bc1[4..8].copy_from_slice(&bc1_idx.to_le_bytes());
+        assert_eq!(decode_bc1_block(&bc1, false)[0], [0, 0, 0, 0]);
+
+        // Test BC2 explicit 4-bit alpha (nibble 0xA -> 0xAA).
+        let mut bc2 = [0u8; 16];
+        bc2[0] = 0xFA; // px0 alpha=0xAA, px1 alpha=0xFF
+        bc2[8..10].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        bc2[10..12].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let px_bc2 = decode_bc2_block(&bc2);
+        assert_eq!(px_bc2[0], [255, 255, 255, 0xAA]);
+        assert_eq!(px_bc2[1], [255, 255, 255, 0xFF]);
+
+        // End-to-end `extract_dst_assets` on a synthetic DST `data/` tree.
+        let fake_dst = unique_tmp("fake_dst_data");
+        let out_dir = unique_tmp("fake_tex_out");
+        std::fs::create_dir_all(fake_dst.join("levels/tiles")).unwrap();
+        std::fs::create_dir_all(fake_dst.join("minimap")).unwrap();
+        std::fs::create_dir_all(fake_dst.join("images")).unwrap();
+
+        let ktex_bc3 = build_synthetic_ktex(KtexPixelFormat::Dxt5, 4, 4, &blk1);
+        std::fs::write(fake_dst.join("levels/tiles/grass.tex"), &ktex_bc3).unwrap();
+        std::fs::write(fake_dst.join("minimap/minimap_atlas1.tex"), &ktex_bc3).unwrap();
+        std::fs::write(
+            fake_dst.join("minimap/minimap_data1.xml"),
+            r#"<Atlas><Texture filename="minimap_atlas1.tex" /><Elements><Element name="pigking.tex" u1="0.0" u2="0.5" v1="0.0" v2="0.5" /></Elements></Atlas>"#,
+        )
+        .unwrap();
+
+        let manifest = extract_dst_assets(&fake_dst, &out_dir).unwrap();
+        assert!(manifest.available);
+        assert_eq!(manifest.tiles.get("grass").map(String::as_str), Some("tiles/grass.png"));
+        assert_eq!(manifest.minimap.get("pigking").map(String::as_str), Some("minimap/pigking.png"));
+        assert!(out_dir.join("manifest.json").is_file());
+
+        // Verify extracted PNG vertical OpenGL flip: bottom_left (u=[0,0.5], v=[0,0.5]) row 1 col 0 is sy=0,sx=0 = red [255,0,0,210].
+        let f = std::fs::File::open(out_dir.join("minimap/pigking.png")).unwrap();
+        let decoder = png::Decoder::new(f);
+        let mut reader = decoder.read_info().unwrap();
+        let mut out_px = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut out_px).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        let p_off = 2 * 4;
+        assert_eq!(&out_px[p_off..p_off + 4], &[255, 0, 0, 210]);
+
+        let _ = std::fs::remove_dir_all(&fake_dst);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn ktex_rgba8_rgb8_multimip_and_error_handling() {
+        // RGBA8 2x2 texture with OpenGL vertical flip: bottom row (sy=0) = red, top row (sy=1) = blue.
+        let rgba_payload: Vec<u8> = vec![
+            255, 0, 0, 255, 255, 0, 0, 128, // sy = 0 (bottom)
+            0, 0, 255, 255, 0, 255, 0, 255, // sy = 1 (top)
+        ];
+        let ktex_rgba = build_synthetic_ktex(KtexPixelFormat::Rgba8, 2, 2, &rgba_payload);
+        let img = decode_ktex(&ktex_rgba, 0).unwrap();
+        assert_eq!(&img.data[0..4], &[0, 0, 255, 255]); // dy=0 gets sy=1
+        assert_eq!(&img.data[8..12], &[255, 0, 0, 255]); // dy=1 gets sy=0
+
+        // RGB8 2x1 texture -> alpha forced to 255.
+        let rgb_payload: Vec<u8> = vec![10, 20, 30, 40, 50, 60];
+        let ktex_rgb = build_synthetic_ktex(KtexPixelFormat::Rgb8, 2, 1, &rgb_payload);
+        let img_rgb = decode_ktex(&ktex_rgb, 0).unwrap();
+        assert_eq!(&img_rgb.data, &[10, 20, 30, 255, 40, 50, 60, 255]);
+
+        // Invalid magic & unsupported pixel format rejected cleanly.
+        assert!(matches!(decode_ktex(b"NOPE0000", 0), Err(KtexError::InvalidMagic)));
+        let mut bad_fmt = Vec::new();
+        bad_fmt.extend_from_slice(&KTEX_MAGIC);
+        let packed_bad: u32 = (31u32 << 4) | (1u32 << 13);
+        bad_fmt.write_u32::<LittleEndian>(packed_bad).unwrap();
+        assert!(matches!(
+            decode_ktex(&bad_fmt, 0),
+            Err(KtexError::UnsupportedPixelFormat(31))
+        ));
+    }
+
+    #[test]
+    fn http_error_codes_head_and_missing_assets_fallback() {
+        let dir = unique_tmp("http_edge");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.dstreplay");
+        generate_test_replay(&ref_path, 0.0);
+
+        // No assets_dir configured -> manifest must report `available: false` (vector fallback).
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: ref_path.clone(),
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (st, body) = dispatch_get(&srv, "/api/assets/manifest", &host);
+        assert_eq!(st, 200);
+        let mf: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(mf["available"], false);
+
+        // Missing/invalid tick -> 400; out-of-range tick -> 404; unknown path -> 404.
+        assert_eq!(dispatch_get(&srv, "/api/frame", &host).0, 400);
+        assert_eq!(dispatch_get(&srv, "/api/frame?tick=abc", &host).0, 400);
+        assert_eq!(dispatch_get(&srv, "/api/frame?tick=9999", &host).0, 404);
+        assert_eq!(dispatch_get(&srv, "/api/fog?tick=9999", &host).0, 404);
+        assert_eq!(dispatch_get(&srv, "/does/not/exist", &host).0, 404);
+        assert_eq!(dispatch_get(&srv, "/assets/tiles/grass.png", &host).0, 404);
+
+        // HEAD / returns 200 with empty body.
+        let head_raw = srv.dispatch_raw_http(
+            format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes(),
+        );
+        let (st, _, body) = parse_http_response(&head_raw);
+        assert_eq!(st, 200);
+        assert!(body.is_empty());
+
+        // Oversized headers (>16 KiB) -> 431.
+        let huge = format!(
+            "GET /api/meta HTTP/1.1\r\nHost: {host}\r\nX-Pad: {}\r\n\r\n",
+            "a".repeat(20_000)
+        );
+        let (st, _, _) = parse_http_response(&srv.dispatch_raw_http(huge.as_bytes()));
+        assert_eq!(st, 431);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f020_f021_f052_cumulative_tile_deltas_overlay_source_tick_and_ui_invariants() {
+        let dir = unique_tmp("f020_ui");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpl_path = dir.join("tiles.dstreplay");
+
+        let world = ReplayStaticWorld {
+            width: 16,
+            height: 16,
+            tile_scale: 4.0,
+            tiles: vec![6u16; 256],
+            ..ReplayStaticWorld::default()
+        };
+        let mut w = ReplayWriter::create(&rpl_path, ReplayMetadata::default(), world).unwrap();
+        for tick in 0..16u32 {
+            let mut f = ReplayFrame {
+                tick,
+                sim_t: (tick as f64) * TICK_DT_F64,
+                player: Some(PlayerSnap::default()),
+                ..ReplayFrame::default()
+            };
+            if tick == 2 {
+                f.map_overlay = Some(MapOverlaySnap {
+                    target: "pigking".to_string(),
+                    peaks: vec![MapPeak { wx: 2.0, wz: 2.0, prob: 0.4 }],
+                    ..MapOverlaySnap::default()
+                });
+            }
+            if tick == 4 {
+                f.tile_deltas.push(dst_replay::TileDelta { tx: 3, ty: 4, new_tile: 2 });
+            }
+            if tick == 7 {
+                f.map_overlay = Some(MapOverlaySnap {
+                    target: "pigking".to_string(),
+                    peaks: vec![MapPeak { wx: 9.0, wz: 9.0, prob: 0.95 }],
+                    ..MapOverlaySnap::default()
+                });
+            }
+            if tick == 10 {
+                f.tile_deltas.push(dst_replay::TileDelta { tx: 5, ty: 6, new_tile: 10 });
+            }
+            if tick == 14 {
+                f.tile_deltas.push(dst_replay::TileDelta { tx: 3, ty: 4, new_tile: 11 });
+            }
+            w.push_frame(&f).unwrap();
+        }
+        w.finish().unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_path,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // Cumulative tile deltas: empty at tick 3, edit 1 at tick 6, both (overwritten) at tick 15, reverted on rewind to tick 6!
+        let (_, b3) = dispatch_get(&srv, "/api/frame?tick=3", &host);
+        let j3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
+        assert_eq!(j3["cumulative_tile_deltas"].as_array().unwrap().len(), 0);
+
+        let (_, b6) = dispatch_get(&srv, "/api/frame?tick=6", &host);
+        let j6: serde_json::Value = serde_json::from_slice(&b6).unwrap();
+        assert_eq!(j6["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j6["cumulative_tile_deltas"][0]["new_tile"], 2);
+
+        let (_, b15) = dispatch_get(&srv, "/api/frame?tick=15", &host);
+        let j15: serde_json::Value = serde_json::from_slice(&b15).unwrap();
+        let edits15 = j15["cumulative_tile_deltas"].as_array().unwrap();
+        assert_eq!(edits15.len(), 2);
+        assert_eq!(edits15[0]["new_tile"], 11);
+        assert_eq!(edits15[1]["new_tile"], 10);
+
+        // Rewind to tick 6 still reflects only tick 4's edit.
+        let (_, b6_again) = dispatch_get(&srv, "/api/frame?tick=6", &host);
+        let j6_again: serde_json::Value = serde_json::from_slice(&b6_again).unwrap();
+        assert_eq!(j6_again["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j6_again["cumulative_tile_deltas"][0]["new_tile"], 2);
+
+        // F-052: Map overlay source_tick tracks exact rewind within 10-tick window (ticks 9 -> 5).
+        let (_, ov9) = dispatch_get(&srv, "/api/map_overlay?tick=9", &host);
+        let jov9: serde_json::Value = serde_json::from_slice(&ov9).unwrap();
+        assert_eq!(jov9["source_tick"], 7);
+        assert_eq!(jov9["overlay"]["peaks"][0]["wx"], 9.0);
+
+        let (_, ov5) = dispatch_get(&srv, "/api/map_overlay?tick=5", &host);
+        let jov5: serde_json::Value = serde_json::from_slice(&ov5).unwrap();
+        assert_eq!(jov5["source_tick"], 2);
+        assert_eq!(jov5["overlay"]["peaks"][0]["wx"], 2.0);
+
+        // Verify HTML invariants: tr declared before tile_deltas use, inflight Map promise sharing, no 10-tick overlay bucket.
+        let (_, html_bytes) = dispatch_get(&srv, "/", &host);
+        let html = String::from_utf8(html_bytes).unwrap();
+        let draw_fn = html.find("function drawWorldPane").unwrap();
+        let tr_decl = html[draw_fn..].find("const tr = state.terrain;").unwrap();
+        let tile_use = html[draw_fn..].find("tileEdits").unwrap();
+        assert!(tr_decl < tile_use, "tr must be declared before tile_deltas branch");
+        assert!(html.contains("inflight: new Map()"));
+        assert!(!html.contains("Math.floor(clamped / 10) * 10"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f022_mixed_rate_sim_t_frame_alignment_matches_summary() {
+        // Live reference at 15 Hz (ticks 0, 1, 2, ... spaced by 2*DT) vs Sim candidate at 30 Hz (ticks 0, 1, 2, ... spaced by 1*DT).
+        let mut live_frames = Vec::new();
+        let mut sim_frames = Vec::new();
+        for i in 0..20u32 {
+            let sim_t = (i as f64) * TICK_DT_F64;
+            let x = (sim_t as f32) * 6.0;
+            sim_frames.push(ReplayFrame {
+                tick: i,
+                sim_t,
+                player: Some(PlayerSnap {
+                    pos: Vec3::new(x, 0.0, 0.0),
+                    ..PlayerSnap::default()
+                }),
+                ..ReplayFrame::default()
+            });
+            if i % 2 == 0 {
+                live_frames.push(ReplayFrame {
+                    tick: i / 2, // deliberately different tick numbering!
+                    sim_t,
+                    player: Some(PlayerSnap {
+                        pos: Vec3::new(x, 0.0, 0.0),
+                        ..PlayerSnap::default()
+                    }),
+                    ..ReplayFrame::default()
+                });
+            }
+        }
+        let r_live = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata {
+                label: "live_15hz".to_string(),
+                is_live_trace: true,
+                tick_rate_hz: 15,
+                ..ReplayMetadata::default()
+            },
+            ReplayStaticWorld::default(),
+            live_frames,
+        )
+        .unwrap();
+        let r_sim = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata {
+                label: "sim_30hz".to_string(),
+                is_live_trace: false,
+                tick_rate_hz: 30,
+                ..ReplayMetadata::default()
+            },
+            ReplayStaticWorld::default(),
+            sim_frames,
+        )
+        .unwrap();
+
+        let srv = ViewerServer::from_readers(r_live, Some(r_sim), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (_, mb) = dispatch_get(&srv, "/api/meta", &host);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["diff_align_by_sim_t"], true);
+        assert!(meta["divergence_summary"]["first_divergence_tick"].is_null());
+
+        // Request live tick 5 (sim_t = 10 * DT): must align to sim tick 10 (NOT sim tick 5!).
+        let (st, fb) = dispatch_get(&srv, "/api/frame?tick=5", &host);
+        assert_eq!(st, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["diff_align_mode"], "sim_t");
+        assert_eq!(fr["tick"], 5);
+        assert_eq!(fr["diff_tick"], 10);
+        assert_eq!(fr["delta"]["diverged"], false);
+        assert!(fr["delta"]["player_pos_err"].as_f64().unwrap() < 1e-4);
+
+        // Explicit user millisecond offset (+100 ms = +3 ticks @ 30 Hz -> sim tick 13).
+        let (st2, fb2) = dispatch_get(&srv, "/api/frame?tick=5&diff_offset_ms=100", &host);
+        assert_eq!(st2, 200);
+        let fr2: serde_json::Value = serde_json::from_slice(&fb2).unwrap();
+        assert_eq!(fr2["diff_tick"], 13);
+    }
+
+    #[test]
+    fn f050_bounded_unterminated_header_slow_client_and_keepalive_cap() {
+        let dir = unique_tmp("f050_http");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpl_path = dir.join("r.dstreplay");
+        generate_test_replay(&rpl_path, 0.0);
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_path,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // 1. Unterminated 64 KiB request line (no `\n`) rejected immediately with 414 without buffering all 64 KiB.
+        let mut unterminated_req = b"GET /".to_vec();
+        unterminated_req.resize(64 * 1024, b'x');
+        let (st, _, _) = parse_http_response(&srv.dispatch_raw_http(&unterminated_req));
+        assert_eq!(st, 414);
+
+        // 2. Unterminated 32 KiB header line (no `\n`) rejected immediately with 431.
+        let mut unterminated_hdr = format!("GET /api/meta HTTP/1.1\r\nHost: {host}\r\nX-Big: ").into_bytes();
+        unterminated_hdr.resize(32 * 1024, b'y');
+        let (st, _, _) = parse_http_response(&srv.dispatch_raw_http(&unterminated_hdr));
+        assert_eq!(st, 431);
+
+        // 3. Slow-dripping client exceeding absolute request header deadline -> 408 Request Timeout.
+        struct SlowDripReader {
+            data: Vec<u8>,
+            pos: usize,
+            delay: std::time::Duration,
+        }
+        impl Read for SlowDripReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                std::thread::sleep(self.delay);
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        let slow = SlowDripReader {
+            data: format!("GET /api/meta HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes(),
+            pos: 0,
+            delay: std::time::Duration::from_millis(8),
+        };
+        let raw_slow = srv.dispatch_raw_http_reader(slow, Some(std::time::Duration::from_millis(25)));
+        assert_eq!(parse_http_response(&raw_slow).0, 408);
+
+        // 4. Keep-alive cap stops at MAX_KEEPALIVE_REQUESTS with `Connection: close`.
+        let one_req = format!("GET /api/version HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let many = one_req.repeat(MAX_KEEPALIVE_REQUESTS + 5);
+        let raw_many = srv.dispatch_raw_http(many.as_bytes());
+        let many_str = String::from_utf8_lossy(&raw_many);
+        assert_eq!(many_str.matches("HTTP/1.1 200 OK").count(), MAX_KEEPALIVE_REQUESTS);
+        assert!(many_str.contains("Connection: close"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f051_ktex_rejects_oversized_dimensions_and_short_payload_before_alloc() {
+        // Tiny 16-byte payload claiming 65535x65535 BC3 (~16 GiB RGBA) must fail cleanly without OOM!
+        let ktex_huge = build_synthetic_ktex(KtexPixelFormat::Dxt5, u16::MAX, u16::MAX, &[0u8; 16]);
+        assert!(matches!(decode_ktex(&ktex_huge, 0), Err(KtexError::Malformed(_))));
+
+        // Valid 2048x2048 dimensions claiming only 16 bytes of BC3 payload must fail BEFORE allocating 16 MiB RGBA!
+        let ktex_short = build_synthetic_ktex(KtexPixelFormat::Dxt5, 2048, 2048, &[0u8; 16]);
+        assert!(matches!(decode_ktex(&ktex_short, 0), Err(KtexError::Malformed(_))));
+    }
+
+    #[test]
+    fn f020_r2_diff_cumulative_tile_deltas_returned_for_split_pane() {
+        let dir = unique_tmp("f020_r2_split");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.dstreplay");
+        let cand_path = dir.join("cand.dstreplay");
+
+        let world = ReplayStaticWorld {
+            width: 16,
+            height: 16,
+            tile_scale: 4.0,
+            tiles: vec![6u16; 256],
+            ..ReplayStaticWorld::default()
+        };
+        let mut wr = ReplayWriter::create(&ref_path, ReplayMetadata::default(), world.clone()).unwrap();
+        let mut wc = ReplayWriter::create(&cand_path, ReplayMetadata::default(), world).unwrap();
+        for tick in 0..10u32 {
+            let mut fr = ReplayFrame {
+                tick,
+                sim_t: (tick as f64) * TICK_DT_F64,
+                player: Some(PlayerSnap::default()),
+                ..ReplayFrame::default()
+            };
+            let mut fc = fr.clone();
+            if tick == 2 {
+                fr.tile_deltas.push(dst_replay::TileDelta { tx: 1, ty: 1, new_tile: 2 });
+            }
+            if tick == 3 {
+                fc.tile_deltas.push(dst_replay::TileDelta { tx: 4, ty: 5, new_tile: 10 });
+            }
+            wr.push_frame(&fr).unwrap();
+            wc.push_frame(&fc).unwrap();
+        }
+        wr.finish().unwrap();
+        wc.finish().unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: ref_path,
+            diff_path: Some(cand_path),
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // At tick 7 (well after tick 3), BOTH primary AND candidate historical edits must be present!
+        let (st, body) = dispatch_get(&srv, "/api/frame?tick=7", &host);
+        assert_eq!(st, 200);
+        let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(j["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j["cumulative_tile_deltas"][0]["new_tile"], 2);
+        assert_eq!(j["diff_cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j["diff_cumulative_tile_deltas"][0]["new_tile"], 10);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f022_r2_sparse_index_alignment_matches_summary_identically() {
+        // Primary ticks [0, 2, 6] vs candidate ticks [0, 4, 6] — identical outer tick range (0, 6)
+        // and same tick_rate_hz -> numeric index mode!
+        // Summary compares index 1 (tick 2 vs tick 4); `/api/frame?tick=2` MUST also pair tick 2 with tick 4!
+        let mk = |tick: u32, x: f32| ReplayFrame {
+            tick,
+            sim_t: (tick as f64) * TICK_DT_F64,
+            player: Some(PlayerSnap {
+                pos: Vec3::new(x, 0.0, 0.0),
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        let r_pri = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(2, 1.0), mk(6, 3.0)],
+        )
+        .unwrap();
+        let r_cand = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![mk(0, 0.0), mk(4, 1.0), mk(6, 3.0)],
+        )
+        .unwrap();
+        let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (_, mb) = dispatch_get(&srv, "/api/meta", &host);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["diff_align_by_sim_t"], false);
+        assert!(meta["divergence_summary"]["first_divergence_tick"].is_null());
+
+        // `/api/frame?tick=2` -> index 1 -> candidate index 1 (tick 4, x=1.0 -> Δpos=0.0)!
+        let (st, fb) = dispatch_get(&srv, "/api/frame?tick=2", &host);
+        assert_eq!(st, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["diff_align_mode"], "index");
+        assert_eq!(fr["tick"], 2);
+        assert_eq!(fr["diff_tick"], 4);
+        assert_eq!(fr["delta"]["diverged"], false);
+        assert!(fr["delta"]["player_pos_err"].as_f64().unwrap() < 1e-5);
+
+        // Explicit index offset (+1) shifts candidate index 1 -> index 2 (tick 6).
+        let (st2, fb2) = dispatch_get(&srv, "/api/frame?tick=2&diff_offset_ticks=1", &host);
+        assert_eq!(st2, 200);
+        let fr2: serde_json::Value = serde_json::from_slice(&fb2).unwrap();
+        assert_eq!(fr2["diff_tick"], 6);
+    }
+
+    #[test]
+    fn f059_f060_corrupt_candidate_chunk_fails_server_init_loudly() {
+        let dir = unique_tmp("f059_corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let ref_path = dir.join("ref.dstreplay");
+        let cand_path = dir.join("cand.dstreplay");
+        generate_test_replay(&ref_path, 0.0);
+        generate_test_replay(&cand_path, 0.0);
+
+        // Corrupt a byte inside the candidate's compressed chunk payload (right after static world).
+        let mut raw = std::fs::read(&cand_path).unwrap();
+        let chunks_off = u64::from_le_bytes(raw[40..48].try_into().unwrap()) as usize;
+        raw[chunks_off + 2] ^= 0xFF;
+        std::fs::write(&cand_path, &raw).unwrap();
+
+        // ViewerServer::bind MUST fail loudly instead of skipping the unreadable candidate chunk!
+        let res = ViewerServer::bind(ViewerConfig {
+            replay_path: ref_path,
+            diff_path: Some(cand_path),
+            port: 0,
+            assets_dir: None,
+        });
+        assert!(res.is_err(), "expected ViewerServer::bind to fail on corrupt candidate chunk");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f090_r7_non_finite_candidate_displacement_api_and_ui_rendering() {
+        // Finite reference frame + candidate with matched NaN entity coordinate ->
+        // `/api/meta` and `/api/frame` return HTTP 200 with valid JSON (`max_mob_pos_err: null`,
+        // `diverged: true`, `invalid_entity_count: 1`, `detail` explaining non-finite entity),
+        // AND embedded UI guards non-finite/null numeric diffs with `fmtUnit`/`fmtNum`.
+        let rf = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                guid: Guid(1),
+                prefab: "wilson".to_string(),
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 150.0,
+                hp_max: 150.0,
+                ..PlayerSnap::default()
+            }),
+            entities: vec![EntitySnap {
+                guid: Guid(2),
+                prefab: "spider".to_string(),
+                pos: Vec3::new(3.0, 0.0, 0.0),
+                ..EntitySnap::default()
+            }],
+            ..ReplayFrame::default()
+        };
+        let mut cf = rf.clone();
+        cf.entities[0].pos.x = f32::NAN;
+
+        let r_pri = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![rf],
+        )
+        .unwrap();
+        let r_cand = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![cf],
+        )
+        .unwrap();
+        let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (ms, mb) = dispatch_get(&srv, "/api/meta", &host);
+        assert_eq!(ms, 200);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["divergence_summary"]["first_divergence_tick"], 0);
+        assert_eq!(meta["divergence_summary"]["invalid_entity_count"], 1);
+        assert_eq!(meta["divergence_summary"]["unmatched_entity_count"], 0);
+        assert_eq!(meta["divergence_summary"]["diagnostics_truncated"], false);
+        assert_eq!(meta["divergence_summary"]["matched_drifts_truncated"], false);
+        assert!(meta["divergence_summary"]["max_mob_pos_err"].is_null());
+
+        let (fs, fb) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        assert_eq!(fs, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["delta"]["diverged"], true);
+        assert_eq!(fr["delta"]["invalid_entity_count"], 1);
+        assert_eq!(fr["delta"]["unmatched_entity_count"], 0);
+        assert_eq!(fr["delta"]["diagnostics_truncated"], false);
+        assert_eq!(fr["delta"]["matched_drifts_truncated"], false);
+        assert!(fr["delta"]["max_mob_pos_err"].is_null());
+        assert!(fr["delta"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("non-finite pos"));
+
+        // Verify HTML uses finite-safe `fmtUnit`/`fmtNum`/`hasFinitePos` across canvas, minimap,
+        // and hit-testing (`F-090`, `F-095`).
+        let (_, html_b) = dispatch_get(&srv, "/", &host);
+        let html = std::str::from_utf8(&html_b).unwrap();
+        assert!(!html.contains("max_mob_pos_err.toFixed"));
+        assert!(!html.contains("player_pos_err.toFixed"));
+        assert!(html.contains("fmtUnit(d.max_mob_pos_err"));
+        assert!(html.contains("fmtUnit(d.player_pos_err"));
+        assert!(html.contains("function hasFinitePos(obj)"));
+        assert!(html.contains("if (!hasFinitePos(e)) continue;"));
+        assert!(html.contains("if (hasFinitePos(frame.player))"));
+        assert!(html.contains("if (!hasFinitePos(obj)) return;"));
+    }
+
+    #[test]
+    fn f093_f094_r8_viewer_frame_endpoint_exposes_truncation_and_exact_unmatched_count() {
+        let mut rf = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                guid: Guid(1),
+                prefab: "wilson".to_string(),
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 150.0,
+                hp_max: 150.0,
+                ..PlayerSnap::default()
+            }),
+            ..ReplayFrame::default()
+        };
+        rf.entities = (0..17u32)
+            .map(|i| EntitySnap {
+                guid: Guid(100 + i),
+                prefab: if i < 16 { "log" } else { "spider" }.to_string(),
+                pos: Vec3::new(i as f32, 0.0, 0.0),
+                ..EntitySnap::default()
+            })
+            .collect();
+        let mut cf = rf.clone();
+        cf.entities.clear();
+
+        let r_pri = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![rf],
+        )
+        .unwrap();
+        let r_cand = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![cf],
+        )
+        .unwrap();
+        let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (ms, mb) = dispatch_get(&srv, "/api/meta", &host);
+        assert_eq!(ms, 200);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["divergence_summary"]["unmatched_entity_count"], 17);
+        assert_eq!(meta["divergence_summary"]["diagnostics_truncated"], true);
+
+        let (fs, fb) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        assert_eq!(fs, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["delta"]["diverged"], true);
+        assert_eq!(fr["delta"]["unmatched_entity_count"], 17);
+        assert_eq!(fr["delta"]["missing_entities"].as_array().unwrap().len(), 16);
+        assert_eq!(fr["delta"]["diagnostics_truncated"], true);
+        assert_eq!(fr["delta"]["matched_drifts_truncated"], false);
+    }
+}

@@ -1,0 +1,6399 @@
+//! Real-simulation zero-cheat adapter bridging `dst_sim::Simulation` to **DST Native RL v1**
+//! (`dst_native_v1` **v1.0 Final**):
+//!
+//! 1. [`extract_native_zero_cheat_view`]: projects live authoritative `Simulation` state into a
+//!    strict client-observable [`ZeroCheatView`] with 32 engine-derived inventory slots
+//!    (`hands`/`head`/`body` + 15 main + 14 overflow, Build `768999` `player_classified` &
+//!    `inventoryitem_classified` quantization), 2-tier priority-sorted up to 32 strictly
+//!    client-visible replicated entities (`<= 34.0u`, excluding `NOCLICK`, strict `CanEntitySeePoint`
+//!    visibility with zero dark proximity exception, zero hidden mob HP/timers/brain state/ground
+//!    `fuel_pct`), up to 24 menu-craftable dynamic `AllRecipes`/`CRAFTING_FILTERS`/`builder`
+//!    recipes, unified 9-verb legal [`NativeActionMasks`], `TaskConditioning`, 20u
+//!    `clr8`/`light8`/`web8` rays, and fog-gated `MapExplorer` tiles/POIs.
+//! 2. [`client_rpc_to_sim_rpc`] & [`dispatch_client_rpc`]: converts typed, GUID-addressed
+//!    [`ClientRpc`] commands (after Lag-Comp-OFF FIFO [`RpcDelayQueue`] delivery and `64.0u`
+//!    click clamping) directly into native `dst_sim::SimRpc` commands (ZERO `EvalLua` hacks!).
+//! 3. Scenario spawners ([`spawn_native_sim_world`], [`spawn_mapunet_sim_world_with_options`]) with
+//!    failure-safe atomic no-clobber [`StagedReplay`] publishing (`F-001`), native rollout driver
+//!    ([`run_native_sim_trial`]), MapUNet exploration driver ([`run_mapunet_sim_trial`]), and real
+//!    DST Overworld/Caves save loader ([`run_dst_save_session`]).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use dst_anim::AnimCatalog;
+use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
+use dst_lua::{HostState, ScriptsArchive};
+use dst_replay::{ReplayMetadata, ReplayWriter};
+use dst_sim::replay_bridge::{build_static_world, shard_to_replay};
+use dst_sim::{PhysicsBackendKind, SimConfig, SimPopulationMode, SimRpc, Simulation, WorldInput};
+use dst_world::{load_dst_save, lua_table, world_tiles, PopulationMode, ShardKind, WorldSource};
+use mlua::Table;
+use serde::{Deserialize, Serialize};
+
+use crate::error::RlError;
+use crate::latency::{
+    translate_native_action, ClientRpc, LatencyConfig, NativeAction, ObsDelayRing, RpcDelayQueue,
+    MAX_CLICK_RANGE,
+};
+use crate::map_oracle::{MapOracle, MapPredictRequest, VisitedBranch};
+use crate::zero_cheat::{
+    is_canonical_repair_tag, ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap,
+    ClientWitnessedPoi, ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind,
+    LocalObstacle, NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
+    DEFAULT_ENTITY_OBS_RANGE, DST_REPAIR_MATERIALS, NATIVE_V1_LIGHT_CUTOFF,
+    NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
+    NATIVE_V1_SCHEMA_VERSION,
+};
+
+/// Client-side memory of static POIs that Wilson actually observed within client vision range
+/// on a revealed tile (`F-004`). Never consults authoritative server entity tables outside current
+/// client vision and never updates out-of-sight moving entities.
+#[derive(Clone, Debug, Default)]
+pub struct WitnessedPoiMemory {
+    static_pois: BTreeSet<(u16, u16, String)>,
+}
+
+impl WitnessedPoiMemory {
+    pub fn record(&mut self, tx: u16, ty: u16, prefab: String) {
+        self.static_pois.insert((tx, ty, prefab));
+    }
+
+    pub fn len(&self) -> usize {
+        self.static_pois.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.static_pois.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.static_pois.clear();
+    }
+}
+
+/// Canonical built-in training & evaluation scenarios for `dst_native_v1`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum NativeScenario {
+    #[default]
+    OverworldSurvival = 0,
+    SpiderCombat = 1,
+    CavesSurvival = 2,
+    AncientGuardian = 3,
+}
+
+impl NativeScenario {
+    #[inline]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::OverworldSurvival),
+            1 => Some(Self::SpiderCombat),
+            2 => Some(Self::CavesSurvival),
+            3 => Some(Self::AncientGuardian),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::OverworldSurvival => "overworld_survival",
+            Self::SpiderCombat => "spider_combat",
+            Self::CavesSurvival => "caves_survival",
+            Self::AncientGuardian => "ancient_guardian",
+        }
+    }
+
+    #[inline]
+    pub const fn shard(self) -> ShardKind {
+        match self {
+            Self::OverworldSurvival | Self::SpiderCombat => ShardKind::Surface,
+            Self::CavesSurvival | Self::AncientGuardian => ShardKind::Caves,
+        }
+    }
+
+    /// Canonical default [`TaskMode`] shared across `SimPool` and authoritative `native-trial` (`F-030`).
+    #[inline]
+    pub const fn default_task_mode(self) -> TaskMode {
+        match self {
+            Self::OverworldSurvival | Self::CavesSurvival => TaskMode::ForageSurvive,
+            Self::SpiderCombat | Self::AncientGuardian => TaskMode::FightClear,
+        }
+    }
+}
+
+/// Failure-safe, atomic, no-clobber private replay staging handle bound inside [`StagedTrialWorld`] (`F-001`, `F-042`).
+struct StagedReplay {
+    dest: PathBuf,
+    guard: ReplayStagingGuard,
+}
+
+impl StagedReplay {
+    fn create(dest: PathBuf, protected_inputs: &[(&str, &Path)]) -> Result<Self, RlError> {
+        check_replay_destination_no_clobber(&dest, protected_inputs)?;
+        let guard = ReplayStagingGuard::create_for_dest(&dest)?;
+        Ok(Self { dest, guard })
+    }
+
+    fn staged_path(&self) -> &Path {
+        self.guard.staged_path()
+    }
+
+    fn dest_path(&self) -> &Path {
+        &self.dest
+    }
+
+    fn publish(self) -> Result<PathBuf, RlError> {
+        let dest = self.dest;
+        self.guard.publish_no_clobber(&dest)?;
+        Ok(dest)
+    }
+}
+
+/// Owning handle binding a spawned `dst_sim::Simulation`, its player `Guid`, and any
+/// failure-safe private replay staging directory into one non-swappable lifecycle (`F-042`).
+///
+/// Dropping a [`StagedTrialWorld`] before completion automatically deletes its private staging
+/// directory without creating or clobbering the destination replay path. Only
+/// [`run_native_sim_trial`] and [`run_mapunet_sim_trial`] consume the handle, finalize the
+/// simulation's replay, and atomically publish the bound destination.
+pub struct StagedTrialWorld {
+    sim: Simulation,
+    player_guid: Guid,
+    staged_replay: Option<StagedReplay>,
+}
+
+impl StagedTrialWorld {
+    /// Immutable access to the underlying authoritative `Simulation`.
+    pub fn sim(&self) -> &Simulation {
+        &self.sim
+    }
+
+    /// Mutable access to the underlying authoritative `Simulation` for pre-trial setup or
+    /// inspection — strictly **disabled (`None`)** whenever this world owns an active
+    /// `staged_replay` (`F-042`), preventing safe-Rust `std::mem::swap` or premature
+    /// `finish_replay()` from desynchronizing recorder ownership or publishing unfinished replays.
+    pub fn sim_mut(&mut self) -> Option<&mut Simulation> {
+        self.staged_replay.is_none().then_some(&mut self.sim)
+    }
+
+    /// The spawned Wilson survivor's `Guid`.
+    pub fn player_guid(&self) -> Guid {
+        self.player_guid
+    }
+
+    /// The bound final `.dstreplay` destination path, if recording was requested.
+    pub fn replay_dest(&self) -> Option<&Path> {
+        self.staged_replay.as_ref().map(|s| s.dest_path())
+    }
+}
+
+/// Strictly resolves `DST_SCRIPTS_ZIP` using lossless `OsString` semantics (`F-043`):
+/// - When `explicit` is `Some(raw)` (from `std::env::var_os("DST_SCRIPTS_ZIP")`), the exact OS
+///   bytes are preserved without `.trim()` — empty `""`, whitespace-padded, missing, or non-Unicode
+///   paths that do not name an existing file ALWAYS fail fast instead of falling back!
+/// - Only when `explicit` is `None` (env var unset) are `fallbacks` checked in order.
+pub fn resolve_explicit_scripts_zip(
+    explicit: Option<std::ffi::OsString>,
+    fallbacks: &[&Path],
+) -> Result<Option<PathBuf>, String> {
+    if let Some(raw) = explicit {
+        if raw.is_empty() {
+            return Err("explicit DST_SCRIPTS_ZIP is set to an empty value".to_owned());
+        }
+        let pb = PathBuf::from(&raw);
+        if pb.is_file() {
+            return Ok(Some(pb));
+        }
+        return Err(format!(
+            "explicit DST_SCRIPTS_ZIP={} does not exist or is not a readable file",
+            pb.display()
+        ));
+    }
+    Ok(fallbacks
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_path_buf()))
+}
+
+/// Summary metrics returned by [`run_native_sim_trial`].
+#[derive(Clone, Debug)]
+pub struct NativeSimTrialSummary {
+    pub schema_version: String,
+    pub steps_run: u32,
+    pub ticks_run: u64,
+    pub rpcs_enqueued: usize,
+    pub rpcs_delivered: usize,
+    pub player_start_hp: f32,
+    pub player_end_hp: f32,
+    pub player_start_pos: [f32; 2],
+    pub player_end_pos: [f32; 2],
+    pub player_alive: bool,
+    pub visible_entities_start: usize,
+    pub visible_entities_end: usize,
+    pub mean_policy_ms: f64,
+    pub replay_path: Option<PathBuf>,
+}
+
+/// Summary metrics returned by [`run_mapunet_sim_trial`].
+#[derive(Clone, Debug)]
+pub struct MapUNetSimSummary {
+    pub backend: String,
+    pub shard: String,
+    pub target: String,
+    pub steps_run: u32,
+    pub ticks_run: u64,
+    pub oracle_queries: u32,
+    pub revealed_tiles_start: usize,
+    pub revealed_tiles_end: usize,
+    pub witnessed_pois_end: usize,
+    pub player_start_pos: [f32; 2],
+    pub player_end_pos: [f32; 2],
+    pub travel_distance_u: f32,
+    pub last_top_frontier: Option<[f32; 2]>,
+    pub replay_path: Option<PathBuf>,
+}
+
+#[inline]
+fn has_tag_fast(st: &HostState, rec_tags: &dst_core::TagSet, name: &str) -> bool {
+    st.tags.lookup(name).is_some_and(|tid| rec_tags.contains(tid))
+}
+
+/// Exact Build `768999` `FUELTYPE` pairs `(fuel_type_name, replicated_fueled_tag)` excluding
+/// `USAGE` (`scripts/constants.lua:1994-2006`, `scripts/components/fueled.lua:45-60`).
+const DST_FUEL_TAG_PAIRS: &[(&str, &str)] = &[
+    ("BURNABLE", "BURNABLE_fueled"),
+    ("CHEMICAL", "CHEMICAL_fueled"),
+    ("CAVE", "CAVE_fueled"),
+    ("NIGHTMARE", "NIGHTMARE_fueled"),
+    ("WORMLIGHT", "WORMLIGHT_fueled"),
+    ("ONEMANBAND", "ONEMANBAND_fueled"),
+    ("PIGTORCH", "PIGTORCH_fueled"),
+    ("LIGHTER", "LIGHTER_fueled"),
+    ("MAGIC", "MAGIC_fueled"),
+];
+
+/// Strictly client-replicated accepted fuel tags derived SOLELY from DST `<FUELTYPE>_fueled`
+/// network tags (`scripts/components/fueled.lua:45-60`), retaining secondary fuel types and
+/// NEVER reading unreplicated ground `components.fueled` fields (`F-018`).
+fn accepts_fuel_tags_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> Vec<String> {
+    let mut out = Vec::new();
+    for &(name, tag) in DST_FUEL_TAG_PAIRS {
+        if has_tag_fast(st, rec_tags, tag) {
+            out.push(name.to_owned());
+        }
+    }
+    out
+}
+
+/// Strictly client-replicated compatible repair tags (`<mode>_<material>`) accepted by a world
+/// entity, mirroring Build `768999` `componentactions.lua:1697-1707` purely from public tags
+/// using the shared canonical [`DST_REPAIR_MATERIALS`] domain (`F-016`, `F-058`).
+fn repair_target_tags_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> Vec<String> {
+    let work = has_tag_fast(st, rec_tags, "workrepairable");
+    let health = has_tag_fast(st, rec_tags, "healthrepairable");
+    let freshen = has_tag_fast(st, rec_tags, "fresh")
+        || has_tag_fast(st, rec_tags, "stale")
+        || has_tag_fast(st, rec_tags, "spoiled");
+    let finiteuses = has_tag_fast(st, rec_tags, "finiteusesrepairable");
+    if !(work || health || freshen || finiteuses) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &mat in DST_REPAIR_MATERIALS {
+        if has_tag_fast(st, rec_tags, &format!("repairable_{mat}")) {
+            if work {
+                out.push(format!("work_{mat}"));
+            }
+            if health {
+                out.push(format!("health_{mat}"));
+            }
+            if freshen {
+                out.push(format!("freshen_{mat}"));
+            }
+            if finiteuses {
+                out.push(format!("finiteuses_{mat}"));
+            }
+        }
+    }
+    out
+}
+
+/// Strictly client-replicated ground machine toggle action (`TURNON`/`TURNOFF`) mirroring
+/// `scripts/componentactions.lua:535-552` purely from public network tags.
+#[inline]
+fn machine_toggle_from_tags(st: &HostState, rec_tags: &dst_core::TagSet) -> Option<&'static str> {
+    if has_tag_fast(st, rec_tags, "enabled")
+        && !has_tag_fast(st, rec_tags, "cooldown")
+        && !has_tag_fast(st, rec_tags, "fueldepleted")
+        && !has_tag_fast(st, rec_tags, "alwayson")
+        && !has_tag_fast(st, rec_tags, "emergency")
+    {
+        if has_tag_fast(st, rec_tags, "turnedon") {
+            Some("TURNOFF")
+        } else {
+            Some("TURNON")
+        }
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn is_client_attack_anim(anim: &str) -> bool {
+    anim.starts_with("atk")
+        || anim.starts_with("jump_atk")
+        || anim == "gore"
+        || anim == "bite"
+        || anim == "leap_attack"
+}
+
+/// Auxiliary engine-derived world entity capabilities used strictly to compute exact legal
+/// `WORLD_*` / `INV_APPLY_WORLD` masks.
+#[derive(Clone, Copy, Debug, Default)]
+struct EntAuxCaps {
+    is_trader: bool,
+}
+
+fn is_verified_light_owner_prefab(prefab: &str) -> bool {
+    matches!(
+        prefab,
+        "lantern"
+            | "torch"
+            | "campfire"
+            | "firepit"
+            | "coldfire"
+            | "coldfirepit"
+            | "nightlight"
+            | "pigtorch"
+            | "deluxe_firepit"
+            | "cotl_tabernacle_level1"
+            | "cotl_tabernacle_level2"
+            | "cotl_tabernacle_level3"
+            | "mushlight"
+            | "mushroom_light"
+            | "mushroom_light2"
+            | "dragonflyfurnace"
+            | "endothermic_fire"
+            | "endothermic_firepit"
+            | "minerhat"
+            | "molehat"
+            | "pumpkin_lantern"
+            | "yellowamulet"
+            | "redlantern"
+            | "lighter"
+            | "starstaff_light"
+            | "stafflight"
+            | "staffcoldlight"
+            | "yellowstaff_light"
+            | "opalstaff_light"
+            | "wormlight_plant"
+            | "fireflies"
+            | "fissure"
+            | "fissure_lower"
+            | "nightmarefissure"
+            | "nightmarelight"
+            | "lava_pond"
+    ) || prefab.starts_with("flower_cave")
+        || prefab.starts_with("mushtree_")
+        || prefab.starts_with("cavelight")
+}
+
+/// Projects authoritative `dst_sim::Simulation` state into a strict zero-cheat [`ZeroCheatView`]
+/// conforming 100% to **DST Native RL v1 (`dst_native_v1` v1.0 Final)**.
+///
+/// # Anti-Cheat Guarantees
+/// - Only reads Wilson's own Build `768999` quantized vitals (`player_classified` integer/temp
+///   buckets, `F-005`), status flags, `has_nightvision` (`playervision:HasNightVision()`), 32
+///   inventory slots (`hands`/`head`/`body` + 15 main + 14 overflow, 100-bucket `percentused` /
+///   62-bucket `perish` quantization), and menu-craftable dynamic recipes (`AllRecipes` +
+///   `CRAFTING_FILTERS` + `builder`, `F-007`, `F-020`, `F-052`).
+///   Because authoritative mastersim `inventory_classified`/`container_classified` leave their
+///   construction-time `_busy = true` unset by client net listeners and omit `:IsBusy()`, the
+///   adapter checks `replica.builder:IsBusy()`, `inventory.classified:IsBusy()`,
+///   `overflow.classified:IsBusy()`, and (inside [`run_native_sim_trial`]) in-flight client
+///   inventory/craft RPCs in [`RpcDelayQueue`] (`F-007`).
+/// - Excludes non-networked (`!rec.has_network`), hidden (`!rec.visible`), `INLIMBO`, `CLASSIFIED`,
+///   `NOCLICK`, `FX`, and `DECOR` entities before any entity record or POI is produced (`F-004`,
+///   `F-024`).
+/// - Every world entity is gated strictly by [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` 3D Euclidean
+///   sphere matching `TheSim:FindEntities`, `F-024`) AND [`ZeroCheatView::can_see_point_with_vision`]
+///   (`CanEntitySeePoint`: `!inked`, storm `dist_sq < 25.0`, and `has_nightvision || light > 0.0`
+///   via Build `768999` `playervision:HasNightVision()`, ZERO dark proximity exception and ZERO
+///   unconditional ghost dark sight, `F-004`), ranked by 2-tier engine-native priority
+///   (`ZeroCheatView::entity_priority_tier`), then ascending 3D distance and deterministic GUID
+///   tie-break, before truncating to `32`.
+/// - `is_aggroed` comes strictly from replicated `replica.combat:GetTarget() == ThePlayer`
+///   (`combat._target` net_entity), and ground `accepts_fuel_tags` comes strictly from replicated
+///   `<FUELTYPE>_fueled` network tags (`F-018`).
+/// - **NEVER** reads mob `components.health`, combat cooldowns, `components.combat.target`,
+///   ground `components.fueled` (`fuel_pct`), internal StateGraph timers, Brain state, or raw
+///   `sim.hydrated_entities()`.
+/// - `revealed_tiles` and `witnessed_pois` are gated strictly by `MapExplorer::is_tile_seeable`
+///   and actual client entity visibility (`F-004`).
+pub fn extract_native_zero_cheat_view(
+    sim: &Simulation,
+    player_guid: Guid,
+    mut poi_memory: Option<&mut WitnessedPoiMemory>,
+    darkness_ticks: u32,
+    task: TaskConditioning,
+) -> Result<ZeroCheatView, RlError> {
+    let lua = sim.host().lua();
+    let st = sim.host().state().borrow();
+
+    let Some(p_rec) = st.entities.get(player_guid).filter(|r| r.valid) else {
+        return Err(RlError::InvalidArg(format!(
+            "player guid {} is invalid or removed",
+            player_guid.0
+        )));
+    };
+
+    let tick = st.clock.tick;
+    let world_guid = sim.world_summary().world_guid;
+    let player_pos = st.entities.world_position(player_guid);
+    let player_vel = p_rec
+        .physics_body
+        .map(|bh| st.physics.get_velocity(bh))
+        .unwrap_or(Vec3::ZERO);
+    let player_rot_deg = p_rec.rotation_deg;
+    let player_light_val = st.lights.get_light_at_point(player_pos);
+    let player_in_light = st
+        .lights
+        .watcher(player_guid)
+        .map(|w| w.in_light)
+        .unwrap_or(player_light_val > NATIVE_V1_LIGHT_CUTOFF);
+    let player_on_web = st.creep.on_creep(&st.map, player_pos.x, player_pos.z);
+    let player_on_road = st.roads.is_on_road(&st.map, player_pos.x, player_pos.z);
+    let player_moving = player_vel.length_sq_xz() > 0.04;
+    let player_busy = has_tag_fast(&st, &p_rec.tags, "busy");
+    let player_attacking = has_tag_fast(&st, &p_rec.tags, "attack");
+    let player_is_ghost = has_tag_fast(&st, &p_rec.tags, "playerghost");
+    let player_frozen = has_tag_fast(&st, &p_rec.tags, "frozen");
+    let player_fire_dmg = has_tag_fast(&st, &p_rec.tags, "fire");
+    let player_electrocuted = has_tag_fast(&st, &p_rec.tags, "electrocuted");
+    let is_caves = sim.world_summary().shard == ShardKind::Caves;
+
+    // -------------------------------------------------------------------------
+    // 1. Batch-extract local player vitals, 32 inventory slots, world env, and up to 24 recipes
+    //    directly from DST Lua components (ZERO hardcoded food/item whitelists!).
+    // -------------------------------------------------------------------------
+    let lua_batch: Table = lua
+        .load(
+            r#"
+            local pguid = ...
+            local p = Ents[pguid]
+            local out = {
+                hp = 150, hp_max = 150, alive = true,
+                hunger = 150, hunger_max = 150,
+                sanity = 200, sanity_max = 200,
+                wet_pct = 0, temp = 25,
+                has_nightvision = false,
+                inked = false, in_storm_without_vision = false,
+                is_riding = false, is_heavy_lifting = false,
+                builder_busy = false,
+                has_active_item = false,
+                free_main = 15, free_overflow = 0, has_overflow = false,
+                is_day = true, is_dusk = false, is_night = false,
+                time_in_phase = 0, cycles = 0, season_idx = 0, is_raining = false,
+                inv = {},
+                recipes = {},
+            }
+
+            if TheWorld and TheWorld.state then
+                local ws = TheWorld.state
+                local phase = tostring(ws.phase or "day")
+                out.is_day = (phase == "day" or phase == "caveday")
+                out.is_dusk = (phase == "dusk" or phase == "cavedusk")
+                out.is_night = (phase == "night" or phase == "cavenight")
+                out.time_in_phase = tonumber(ws.timeinphase) or 0
+                out.cycles = tonumber(ws.cycles) or 0
+                local season = tostring(ws.season or "autumn")
+                if season == "winter" then out.season_idx = 1
+                elseif season == "spring" then out.season_idx = 2
+                elseif season == "summer" then out.season_idx = 3
+                else out.season_idx = 0 end
+                out.is_raining = (ws.israining == true)
+            end
+
+            if not (p and p:IsValid()) then
+                return out
+            end
+
+            local cmps = p.components or {}
+            -- Build 768999 `player_classified.lua:11-14, 197-245` client vital quantization (`F-005`).
+            local function q_ushort(v)
+                v = tonumber(v) or 0
+                if v <= 0 then return 0 end
+                if v >= 65535 then return 65535 end
+                return math.ceil(v)
+            end
+            local function q_temp(t)
+                t = tonumber(t) or 25
+                local max_p, min_p, pf, cf = 6, -11, 4, 1
+                local pivot = math.floor((256 - (max_p + min_p) * pf) / 2)
+                local raw
+                if t >= max_p then
+                    raw = pivot + max_p * pf + math.floor((t - max_p) * cf + 0.5)
+                elseif t <= min_p then
+                    raw = pivot + min_p * pf + math.floor((t - min_p) * cf + 0.5)
+                else
+                    raw = pivot + math.floor(t * pf + 0.5)
+                end
+                raw = math.max(0, math.min(255, raw))
+                if raw >= pivot + max_p * pf then
+                    return (raw - pivot - max_p * pf) / cf + max_p
+                elseif raw <= pivot + min_p * pf then
+                    return (raw - pivot - min_p * pf) / cf + min_p
+                else
+                    return (raw - pivot) / pf
+                end
+            end
+
+            if cmps.health then
+                local raw_hp = tonumber(cmps.health.currenthealth) or 0
+                local is_dead = (cmps.health.IsDead and cmps.health:IsDead()) or raw_hp <= 0
+                out.alive = not is_dead
+                out.hp = is_dead and 0 or q_ushort(raw_hp)
+                out.hp_max = math.max(1, q_ushort(cmps.health.maxhealth or 150))
+            end
+            if cmps.hunger then
+                out.hunger = q_ushort(cmps.hunger.current or 0)
+                out.hunger_max = math.max(1, q_ushort(cmps.hunger.max or 150))
+            end
+            if cmps.sanity then
+                out.sanity = q_ushort(cmps.sanity.current or 0)
+                out.sanity_max = math.max(1, q_ushort(cmps.sanity.max or 200))
+            end
+            if cmps.moisture then
+                local m = q_ushort(cmps.moisture.moisture or 0)
+                local mm = q_ushort(cmps.moisture.maxmoisture or 100)
+                if mm > 0 then out.wet_pct = math.max(0, math.min(1, m / mm)) end
+            end
+            if cmps.temperature then
+                out.temp = q_temp(cmps.temperature.current or 25)
+            end
+
+            -- Build 768999 `simutil.lua:502-549` (`CanEntitySeeInDark` / `CanEntitySeePoint`, `F-004`):
+            -- Use `playervision:HasNightVision()` whenever `components.playervision` exists (covers
+            -- `molehat` AND forced buffs like `ancienttree_fruits`, while NOT granting ghosts dark sight),
+            -- reproducing the native fallback ONLY when `components.playervision == nil`!
+            if cmps.playervision and cmps.playervision.HasNightVision then
+                local ok_nv, nv = pcall(function() return cmps.playervision:HasNightVision() end)
+                out.has_nightvision = ok_nv and (nv == true)
+            else
+                local has_eq_nv = false
+                if p.replica and p.replica.inventory and p.replica.inventory.EquipHasTag then
+                    local ok_en, en = pcall(function() return p.replica.inventory:EquipHasTag("nightvision") end)
+                    has_eq_nv = ok_en and (en == true)
+                end
+                out.has_nightvision = ((p.HasTag and p:HasTag("canseeindark")) == true) or has_eq_nv
+            end
+            out.inked = ((cmps.inkable and cmps.inkable.inked == true)
+                or (p.HasTag and p:HasTag("inked") == true))
+            local in_storm = false
+            if p.IsInAnyStormOrCloud then
+                local ok_st, st_val = pcall(function() return p:IsInAnyStormOrCloud() end)
+                in_storm = ok_st and (st_val == true)
+            elseif cmps.stormwatcher and cmps.stormwatcher.GetStormLevel then
+                local ok_sl, sl = pcall(function() return cmps.stormwatcher:GetStormLevel() end)
+                local full_lvl = (TUNING and TUNING.SANDSTORM_FULL_LEVEL) or 0.7
+                in_storm = ok_sl and type(sl) == "number" and sl >= full_lvl
+            end
+            if not in_storm and cmps.miasmawatcher and cmps.miasmawatcher.IsInMiasma then
+                local ok_m, m_val = pcall(function() return cmps.miasmawatcher:IsInMiasma() end)
+                in_storm = ok_m and (m_val == true)
+            end
+            local can_see_storm = false
+            if cmps.playervision and cmps.playervision.HasGoggleVision then
+                local ok_gv, gv = pcall(function() return cmps.playervision:HasGoggleVision() end)
+                can_see_storm = ok_gv and (gv == true)
+            elseif p.replica and p.replica.inventory and p.replica.inventory.EquipHasTag then
+                local ok_gt, gt = pcall(function() return p.replica.inventory:EquipHasTag("goggles") end)
+                can_see_storm = ok_gt and (gt == true)
+            end
+            out.in_storm_without_vision = in_storm and not can_see_storm
+            -- Build 768999 `componentactions.lua:1690-1696, 1719-1720` mounted & heavy-lifting state (`F-060`).
+            if p.replica and p.replica.rider and p.replica.rider.IsRiding then
+                local ok_r, r_val = pcall(function() return p.replica.rider:IsRiding() end)
+                out.is_riding = ok_r and (r_val == true)
+            elseif cmps.rider and cmps.rider.IsRiding then
+                local ok_r, r_val = pcall(function() return cmps.rider:IsRiding() end)
+                out.is_riding = ok_r and (r_val == true)
+            end
+            if p.replica and p.replica.inventory and p.replica.inventory.IsHeavyLifting then
+                local ok_hl, hl_val = pcall(function() return p.replica.inventory:IsHeavyLifting() end)
+                out.is_heavy_lifting = ok_hl and (hl_val == true)
+            elseif cmps.inventory and cmps.inventory.IsHeavyLifting then
+                local ok_hl, hl_val = pcall(function() return cmps.inventory:IsHeavyLifting() end)
+                out.is_heavy_lifting = ok_hl and (hl_val == true)
+            end
+
+            -- Build 768999 `inventoryitem_classified.lua:23-46` quantization (`F-005`):
+            -- 100 buckets for `percentused` (`armor`/`finiteuses`/`fueled`), 62 buckets for `perish`.
+            local function q_percentused(frac)
+                if frac <= 0 then return 0.0 end
+                local b = math.floor(frac * 100 + 0.5)
+                if b < 1 then b = 1 elseif b > 100 then b = 100 end
+                return b / 100.0
+            end
+            local function q_perish(frac)
+                local b = math.floor(frac * 62 + 0.5)
+                if b < 0 then b = 0 elseif b > 62 then b = 62 end
+                return b / 62.0
+            end
+
+            local function read_pct(it)
+                local ic = it.components or {}
+                if ic.armor and ic.armor.maxcondition and ic.armor.maxcondition > 0 then
+                    return q_percentused((ic.armor.condition or 0) / ic.armor.maxcondition)
+                end
+                if ic.finiteuses and ic.finiteuses.total and ic.finiteuses.total > 0 then
+                    return q_percentused((ic.finiteuses.current or 0) / ic.finiteuses.total)
+                end
+                if ic.fueled and ic.fueled.maxfuel and ic.fueled.maxfuel > 0 then
+                    return q_percentused((ic.fueled.currentfuel or 0) / ic.fueled.maxfuel)
+                end
+                if ic.perishable and ic.perishable.perishtime and ic.perishable.perishtime > 0 then
+                    return q_perish((ic.perishable.perishremainingtime or 0) / ic.perishable.perishtime)
+                end
+                return 1.0
+            end
+
+            local all_fuel_types = {
+                "BURNABLE", "CHEMICAL", "CAVE", "NIGHTMARE",
+                "WORMLIGHT", "ONEMANBAND", "PIGTORCH", "LIGHTER", "MAGIC",
+            }
+
+            local function extract_item(it, slot_idx, slot_kind_u8)
+                if not (it and it:IsValid()) then return nil end
+                local ic = it.components or {}
+                local count = 1
+                local max_stack = 1
+                if ic.stackable then
+                    count = tonumber(ic.stackable.stacksize) or 1
+                    max_stack = tonumber(ic.stackable.maxsize) or 1
+                end
+
+                local is_edible = false
+                local food_type = ""
+                local is_meat_aggro = false
+                local is_fast_eat = false
+                local eat_hp, eat_hunger, eat_sanity = 0, 0, 0
+                local can_eat = false
+                if ic.edible then
+                    is_edible = true
+                    local ed = ic.edible
+                    food_type = tostring(ed.foodtype or "")
+                    is_meat_aggro = (FOODTYPE and ed.foodtype == FOODTYPE.MEAT) or (food_type == "MEAT")
+                    is_fast_eat = (it.HasTag and it:HasTag("quickeat"))
+                        or (FOODTYPE and ed.foodtype == FOODTYPE.GOODIES)
+                        or (food_type == "GOODIES")
+                    local ok_h, vh = pcall(function() return ed.GetHealth and ed:GetHealth(p) or ed.healthvalue end)
+                    local ok_u, vu = pcall(function() return ed.GetHunger and ed:GetHunger(p) or ed.hungervalue end)
+                    local ok_s, vs = pcall(function() return ed.GetSanity and ed:GetSanity(p) or ed.sanityvalue end)
+                    eat_hp = (ok_h and tonumber(vh)) or tonumber(ed.healthvalue) or 0
+                    eat_hunger = (ok_u and tonumber(vu)) or tonumber(ed.hungervalue) or 0
+                    eat_sanity = (ok_s and tonumber(vs)) or tonumber(ed.sanityvalue) or 0
+                    if cmps.eater and cmps.eater.CanEat then
+                        local ok_ce, ce = pcall(function() return cmps.eater:CanEat(it) end)
+                        can_eat = ok_ce and (ce == true)
+                    else
+                        can_eat = true
+                    end
+                end
+
+                local healer_hp = 0
+                if ic.healer then
+                    healer_hp = tonumber(ic.healer.health) or 0
+                end
+
+                local item_pct = read_pct(it)
+                local is_equippable = false
+                local equip_slot = ""
+                local speed_mult = 1.0
+                local prevent_unequipping = false
+                local equip_restricted = false
+                if ic.equippable then
+                    is_equippable = true
+                    equip_slot = tostring(ic.equippable.equipslot or "")
+                    speed_mult = tonumber(ic.equippable.walkspeedmult) or 1.0
+                    if ic.equippable.ShouldPreventUnequipping then
+                        local ok_pu, pu = pcall(function() return ic.equippable:ShouldPreventUnequipping() end)
+                        prevent_unequipping = ok_pu and (pu == true)
+                    elseif ic.equippable.preventunequipping == true then
+                        prevent_unequipping = true
+                    end
+                    -- Build 768999 `inventory.lua:1270` & `equippable.lua:147-161` (`F-008`).
+                    if ic.equippable.IsRestricted then
+                        local ok_r, r_val = pcall(function() return ic.equippable:IsRestricted(p) end)
+                        equip_restricted = ok_r and (r_val == true)
+                    elseif ic.equippable.restrictedtag and ic.equippable.restrictedtag ~= "" then
+                        equip_restricted = not (p.HasTag and p:HasTag(ic.equippable.restrictedtag))
+                    end
+                    if cmps.inventory and cmps.inventory.noheavylifting and it.HasTag and it:HasTag("heavy") then
+                        equip_restricted = true
+                    end
+                end
+                local cannot_drop = (it.HasTag and it:HasTag("cannotdrop")) == true
+
+                local weapon_dmg, weapon_range = 0, 0
+                if ic.weapon then
+                    -- F-005: `hambat` scales damage continuously with perish on server (`prefabs/hambat.lua:9-10`);
+                    -- reconstruct strictly from client-observable 62-bucket quantized `item_pct` so two
+                    -- hambats in the same replicated perish bin produce bit-identical `inv_obs[21]`.
+                    if it.prefab == "hambat" and TUNING and TUNING.HAMBAT_DAMAGE and TUNING.HAMBAT_MIN_DAMAGE_MODIFIER then
+                        local min_mod = tonumber(TUNING.HAMBAT_MIN_DAMAGE_MODIFIER) or 0.5
+                        local max_dmg = tonumber(TUNING.HAMBAT_DAMAGE) or 59.5
+                        weapon_dmg = max_dmg * (min_mod + (1.0 - min_mod) * item_pct)
+                    elseif type(ic.weapon.damage) == "number" then
+                        weapon_dmg = ic.weapon.damage
+                    elseif ic.weapon.GetDamage then
+                        local ok_d, vd = pcall(function() return ic.weapon:GetDamage(p, nil) end)
+                        if ok_d and type(vd) == "number" then weapon_dmg = vd end
+                    end
+                    weapon_range = tonumber(ic.weapon.hitrange or ic.weapon.attackrange) or 0
+                end
+
+                local armor_absorb = 0
+                if ic.armor then
+                    armor_absorb = tonumber(ic.armor.absorb_percent) or 0
+                end
+
+                local tool_mask = 0
+                if ic.tool and ic.tool.actions and ACTIONS then
+                    if ACTIONS.CHOP and ic.tool.actions[ACTIONS.CHOP] then tool_mask = tool_mask + 1 end
+                    if ACTIONS.MINE and ic.tool.actions[ACTIONS.MINE] then tool_mask = tool_mask + 2 end
+                    if ACTIONS.DIG and ic.tool.actions[ACTIONS.DIG] then tool_mask = tool_mask + 4 end
+                    if ACTIONS.HAMMER and ic.tool.actions[ACTIONS.HAMMER] then tool_mask = tool_mask + 8 end
+                    if ACTIONS.NET and ic.tool.actions[ACTIONS.NET] then tool_mask = tool_mask + 16 end
+                end
+
+                local light_active = false
+                local light_radius = 0
+                local l_comp = it.Light
+                if (not l_comp or not l_comp:IsEnabled()) and it._light and it._light:IsValid() and it._light.Light then
+                    l_comp = it._light.Light
+                end
+                if l_comp and l_comp:IsEnabled() then
+                    light_active = true
+                    light_radius = tonumber(l_comp:GetCalculatedRadius()) or 0
+                end
+
+                -- Exact Build 768999 replicated fuel tags ONLY (`F-018`, `fuel.lua:1-8`,
+                -- `fueled.lua:45-60`, `componentactions.lua:1320-1326`) — NEVER reconstruct missing
+                -- tags from server-private `components.fuel`/`components.fueled`!
+                local fuel_type = ""
+                local fuel_value = 0
+                if it.HasTag then
+                    for _, ft in ipairs(all_fuel_types) do
+                        if it:HasTag(ft .. "_fuel") then
+                            fuel_type = ft
+                            break
+                        end
+                    end
+                end
+                if fuel_type ~= "" and ic.fuel then
+                    fuel_value = tonumber(ic.fuel.fuelvalue) or 0
+                end
+                -- F-018 (R3): Match Build 768999 `EntityScript:GetIsWet()` (`entityscript.lua:794-805`)
+                -- identically with engine arrival checks (`wet` and `moistureimmunity` tags take
+                -- precedence over `replica.inventoryitem:IsWet()`!).
+                local is_wet_fuel = false
+                if it.GetIsWet then
+                    local ok_w, wet = pcall(function() return it:GetIsWet() end)
+                    is_wet_fuel = ok_w and (wet == true)
+                elseif it.HasTag and it:HasTag("wet") then
+                    is_wet_fuel = true
+                elseif it.HasTag and it:HasTag("moistureimmunity") then
+                    is_wet_fuel = false
+                elseif it.replica and it.replica.inventoryitem and it.replica.inventoryitem.IsWet then
+                    local ok_w, wet = pcall(function() return it.replica.inventoryitem:IsWet() end)
+                    is_wet_fuel = ok_w and (wet == true)
+                end
+
+                local accepts_fuel_tags = {}
+                if it.HasTag then
+                    for _, ft in ipairs(all_fuel_types) do
+                        if it:HasTag(ft .. "_fueled") then
+                            accepts_fuel_tags[#accepts_fuel_tags + 1] = ft
+                        end
+                    end
+                end
+                local accepts_fuel_type = accepts_fuel_tags[1] or ""
+
+                local has_nightvision = (it.HasTag and it:HasTag("nightvision")) == true
+
+                -- Instant equip/unequip action (`INV_EQUIP`, move active; respects `ShouldPreventUnequipping`
+                -- & `IsRestricted`; destination slot lock is checked after all slots are extracted).
+                local equip_action = ""
+                if slot_idx < 3 and is_equippable then
+                    if not prevent_unequipping then
+                        equip_action = "UNEQUIP"
+                    end
+                elseif is_equippable and not equip_restricted then
+                    equip_action = "EQUIP"
+                end
+
+                -- Buffered item use/toggle action (`INV_USE`, move inactive), mirroring
+                -- `componentactions.lua:2768-2781` for toggleable held machines (`lantern`).
+                local use_action = ""
+                if is_edible and can_eat then
+                    use_action = "EAT"
+                elseif healer_hp > 0 then
+                    use_action = "HEAL"
+                elseif ic.instrument then
+                    use_action = "PLAY"
+                elseif ic.book then
+                    use_action = "READ"
+                elseif ic.spellcaster then
+                    use_action = "CASTSPELL"
+                elseif ic.machine and it.HasTag
+                    and it:HasTag("enabled")
+                    and not it:HasTag("cooldown")
+                    and not it:HasTag("fueldepleted")
+                    and not it:HasTag("alwayson")
+                    and not it:HasTag("emergency")
+                    and not it:HasTag("groundonlymachine")
+                    and (not is_equippable or slot_idx < 3)
+                then
+                    use_action = it:HasTag("turnedon") and "TURNOFF" or "TURNON"
+                end
+
+                -- Build 768999 `componentactions.lua:1697-1707` exact replicated repair material
+                -- and mode tags (`F-016`: prevents `WOOD` log advertising `REPAIR` on `ICE` icehat!).
+                local repair_source_tags = {}
+                local repair_target_tags = {}
+                if it.HasTag and MATERIALS then
+                    local t_work = it:HasTag("workrepairable")
+                    local t_health = it:HasTag("healthrepairable")
+                    local t_fresh = it:HasTag("fresh") or it:HasTag("stale") or it:HasTag("spoiled")
+                    local t_finite = it:HasTag("finiteusesrepairable")
+                    for _, mat in pairs(MATERIALS) do
+                        if type(mat) == "string" and mat ~= "" then
+                            if it:HasTag("work_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "work_" .. mat end
+                            if it:HasTag("health_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "health_" .. mat end
+                            if it:HasTag("freshen_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "freshen_" .. mat end
+                            if it:HasTag("finiteuses_" .. mat) then repair_source_tags[#repair_source_tags + 1] = "finiteuses_" .. mat end
+                            if it:HasTag("repairable_" .. mat) then
+                                if t_work then repair_target_tags[#repair_target_tags + 1] = "work_" .. mat end
+                                if t_health then repair_target_tags[#repair_target_tags + 1] = "health_" .. mat end
+                                if t_fresh then repair_target_tags[#repair_target_tags + 1] = "freshen_" .. mat end
+                                if t_finite then repair_target_tags[#repair_target_tags + 1] = "finiteuses_" .. mat end
+                            end
+                        end
+                    end
+                end
+
+                return {
+                    slot = slot_idx,
+                    slot_kind = slot_kind_u8,
+                    guid = it.GUID,
+                    prefab = tostring(it.prefab or ""),
+                    count = count,
+                    max_stack = max_stack,
+                    pct = item_pct,
+                    is_edible = is_edible,
+                    food_type = food_type,
+                    is_meat_aggro = is_meat_aggro,
+                    is_fast_eat = is_fast_eat,
+                    eat_hp = eat_hp,
+                    eat_hunger = eat_hunger,
+                    eat_sanity = eat_sanity,
+                    healer_hp = healer_hp,
+                    is_equippable = is_equippable,
+                    equip_slot = equip_slot,
+                    weapon_dmg = weapon_dmg,
+                    weapon_range = weapon_range,
+                    armor_absorb = armor_absorb,
+                    speed_mult = speed_mult,
+                    tool_mask = tool_mask,
+                    light_active = light_active,
+                    light_radius = light_radius,
+                    fuel_type = fuel_type,
+                    fuel_value = fuel_value,
+                    accepts_fuel_type = accepts_fuel_type,
+                    accepts_fuel_tags = accepts_fuel_tags,
+                    is_wet_fuel = is_wet_fuel,
+                    cannot_drop = cannot_drop,
+                    prevent_unequipping = prevent_unequipping,
+                    equip_restricted = equip_restricted,
+                    has_nightvision = has_nightvision,
+                    equip_action = equip_action,
+                    use_action = use_action,
+                    can_cook_item = (ic.cookable ~= nil),
+                    can_repair = (ic.repairer ~= nil),
+                    repair_source_tags = repair_source_tags,
+                    is_repairable = (ic.repairable ~= nil),
+                    repair_target_tags = repair_target_tags,
+                    can_sew = (ic.sewing ~= nil),
+                    is_sewable = (it.HasTag and it:HasTag("needssewing") == true) or false,
+                    can_deploy = (ic.deployable ~= nil),
+                }
+            end
+
+            local inv = cmps.inventory
+            local inv_open = false
+            if inv then
+                inv_open = true
+                if inv.IsOpenedBy then
+                    local ok_io, io_res = pcall(function() return inv:IsOpenedBy(p) end)
+                    if ok_io then inv_open = (io_res == true) end
+                end
+                out.has_active_item = (inv.GetActiveItem and inv:GetActiveItem() ~= nil) or false
+                local eq = inv.equipslots or {}
+                local hands_key = (EQUIPSLOTS and EQUIPSLOTS.HANDS) or "hands"
+                local head_key = (EQUIPSLOTS and EQUIPSLOTS.HEAD) or "head"
+                local body_key = (EQUIPSLOTS and EQUIPSLOTS.BODY) or "body"
+                local h_rec = extract_item(eq[hands_key], 0, 0)
+                if h_rec then out.inv[#out.inv + 1] = h_rec end
+                local hd_rec = extract_item(eq[head_key], 1, 1)
+                if hd_rec then out.inv[#out.inv + 1] = hd_rec end
+                local bd_rec = extract_item(eq[body_key], 2, 2)
+                if bd_rec then out.inv[#out.inv + 1] = bd_rec end
+
+                local max_main = math.min(tonumber(inv.maxslots) or 15, 15)
+                local items = inv.itemslots or {}
+                local free_main = 0
+                for s = 1, max_main do
+                    local it = items[s]
+                    if it and it:IsValid() then
+                        local rec = extract_item(it, 2 + s, 3)
+                        if rec then out.inv[#out.inv + 1] = rec end
+                    else
+                        free_main = free_main + 1
+                    end
+                end
+                out.free_main = free_main
+
+                local ov = inv.GetOverflowContainer and inv:GetOverflowContainer() or nil
+                if ov and ov.slots then
+                    out.has_overflow = true
+                    local ov_max = math.min(tonumber(ov.numslots) or 14, 14)
+                    local free_ov = 0
+                    for s = 1, ov_max do
+                        local it = ov.slots[s]
+                        if it and it:IsValid() then
+                            local rec = extract_item(it, 17 + s, 4)
+                            if rec then out.inv[#out.inv + 1] = rec end
+                        else
+                            free_ov = free_ov + 1
+                        end
+                    end
+                    out.free_overflow = free_ov
+                end
+            end
+
+            local builder = cmps.builder
+            if builder and AllRecipes then
+                -- Build 768999 `CRAFTING_FILTERS` category membership (`F-020`).
+                local recipe_cats = {}
+                if CRAFTING_FILTERS and type(CRAFTING_FILTERS) == "table" then
+                    for fname, fdef in pairs(CRAFTING_FILTERS) do
+                        if type(fdef) == "table" and type(fdef.recipes) == "table" then
+                            local uname = string.upper(tostring(fname))
+                            for _, rn in ipairs(fdef.recipes) do
+                                local cats = recipe_cats[rn]
+                                if not cats then
+                                    cats = {}
+                                    recipe_cats[rn] = cats
+                                end
+                                cats[uname] = true
+                            end
+                        end
+                    end
+                end
+
+                local function classify_recipe(rec)
+                    local light_fire, tool_weap, armor, struct_surv = false, false, false, false
+                    local function check_cat(cat)
+                        local s = string.upper(tostring(cat or ""))
+                        -- F-020 & F-052: Exact locked 4-bit Build 768999 `CRAFTING_FILTERS` mapping
+                        -- matching `docs/RL_NATIVE_V1_SPEC.md` §3.3 Block D identically!
+                        if s == "LIGHT" or s == "FIRES" then light_fire = true end
+                        if s == "TOOLS" or s == "WEAPONS" then tool_weap = true end
+                        if s == "ARMOUR" then armor = true end
+                        if s == "STRUCTURES" or s == "SURVIVAL" or s == "RESTORATION" then
+                            struct_surv = true
+                        end
+                    end
+                    local fcats = recipe_cats[rec.name]
+                    if fcats then
+                        for cname, _ in pairs(fcats) do
+                            check_cat(cname)
+                        end
+                    else
+                        if rec.tab and type(rec.tab) == "table" and rec.tab.str then
+                            check_cat(rec.tab.str)
+                        end
+                        if rec.filter_defs and type(rec.filter_defs) == "table" then
+                            for _, fd in ipairs(rec.filter_defs) do
+                                if type(fd) == "table" and fd.name then check_cat(fd.name)
+                                else check_cat(fd) end
+                            end
+                        end
+                    end
+                    return light_fire, tool_weap, armor, struct_surv
+                end
+
+                -- F-007 (R4): Match Build 768999 `builder_replica.lua:440-452` pending classified
+                -- inventory/overflow busy gate (`components/builder.lua` has no `IsBusy` method;
+                -- on mastersim `inventory_classified`/`container_classified` leave raw `_busy=true`
+                -- without registering client `:IsBusy()`, so call `:IsBusy()` ONLY when present
+                -- on `replica.builder`, `inventory.classified`, or `overflow.classified`!).
+                local function is_classified_busy(cl)
+                    if cl == nil then return false end
+                    if cl.IsBusy then
+                        local ok_b, b = pcall(function() return cl:IsBusy() end)
+                        return ok_b and (b == true)
+                    end
+                    return false
+                end
+                local builder_busy = false
+                if p.replica and p.replica.builder and p.replica.builder.IsBusy then
+                    local ok_bb, bb = pcall(function() return p.replica.builder:IsBusy() end)
+                    if ok_bb and bb == true then builder_busy = true end
+                end
+                if not builder_busy then
+                    local rinv = p.replica and p.replica.inventory or nil
+                    local icl = rinv and rinv.classified or nil
+                    if is_classified_busy(icl) then
+                        builder_busy = true
+                    else
+                        local ov = nil
+                        if icl and icl.GetOverflowContainer then
+                            local ok_ov, o = pcall(function() return icl:GetOverflowContainer() end)
+                            if ok_ov then ov = o end
+                        end
+                        if ov == nil and rinv and rinv.GetOverflowContainer then
+                            local ok_ov, o = pcall(function() return rinv:GetOverflowContainer() end)
+                            if ok_ov then ov = o end
+                        end
+                        if ov == nil and inv and inv.GetOverflowContainer then
+                            local ok_ov, o = pcall(function() return inv:GetOverflowContainer() end)
+                            if ok_ov then ov = o end
+                        end
+                        local ocl = ov and (ov.classified or (ov.replica and ov.replica.container and ov.replica.container.classified)) or nil
+                        if is_classified_busy(ocl) then
+                            builder_busy = true
+                        end
+                    end
+                end
+
+                out.builder_busy = builder_busy
+
+                -- Build 768999 `MakeRecipeFromMenu` eligibility (`F-007`, `F-059`): rank and
+                -- truncate top-24 strictly on pre-overlay menu eligibility (`inv_open and has_ing`,
+                -- BEFORE applying `builder_busy` / pending client ops), then apply `builder_busy`
+                -- strictly as a post-selection overlay keeping all 24 recipe IDs & ordering stable!
+                for _, rec in pairs(AllRecipes) do
+                    if type(rec) == "table" and rec.name and rec.placer == nil then
+                        local btag = rec.builder_tag
+                        if btag == nil or (p.HasTag and p:HasTag(btag)) then
+                            local ok_k, knows = pcall(function() return builder:KnowsRecipe(rec) end)
+                            local knows_b = ok_k and (knows == true)
+                            local can_learn = true
+                            if builder.CanLearn then
+                                local ok_cl, cl = pcall(function() return builder:CanLearn(rec.name) end)
+                                can_learn = ok_cl and (cl == true)
+                            end
+                            local can_proto = false
+                            if CanPrototypeRecipe and builder.accessible_tech_trees then
+                                local ok_cp, cp = pcall(function()
+                                    return CanPrototypeRecipe(rec.level, builder.accessible_tech_trees)
+                                end)
+                                can_proto = ok_cp and (cp == true)
+                            end
+                            local unlocked_or_proto = knows_b or (can_learn and can_proto)
+                            if unlocked_or_proto then
+                                local has_ing = false
+                                if builder.HasIngredients then
+                                    local ok_hi, hi = pcall(function() return builder:HasIngredients(rec) end)
+                                    has_ing = ok_hi and (hi == true)
+                                elseif builder.CanBuild then
+                                    local ok_cb, cb = pcall(function() return builder:CanBuild(rec.name) end)
+                                    has_ing = ok_cb and (cb == true)
+                                end
+                                local can_build = inv_open and has_ing
+                                local lf, tw, ar, ss = classify_recipe(rec)
+                                local n_ing = (rec.ingredients and #rec.ingredients) or 0
+                                out.recipes[#out.recipes + 1] = {
+                                    name = tostring(rec.name),
+                                    can_build = can_build,
+                                    knows = knows_b,
+                                    num_ingredients = n_ing,
+                                    is_light_or_fire = lf,
+                                    is_tool_or_weapon = tw,
+                                    is_armor = ar,
+                                    is_structure_or_survival = ss,
+                                    sortkey = tonumber(rec.sortkey) or 0,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+
+            return out
+            "#,
+        )
+        .call(player_guid.0)?;
+
+    let mut inv_slots: Vec<Option<ClientInvSlot>> = vec![None; NATIVE_V1_MAX_INV_SLOTS];
+
+    if let Ok(inv_tbl) = lua_batch.raw_get::<Table>("inv") {
+        for row in inv_tbl.sequence_values::<Table>() {
+            let row = row?;
+            let slot_idx = row.raw_get::<usize>("slot").unwrap_or(NATIVE_V1_MAX_INV_SLOTS);
+            if slot_idx >= NATIVE_V1_MAX_INV_SLOTS {
+                continue;
+            }
+            let slot_kind = match row.raw_get::<u8>("slot_kind").unwrap_or(3) {
+                0 => InvSlotKind::Hands,
+                1 => InvSlotKind::Head,
+                2 => InvSlotKind::Body,
+                4 => InvSlotKind::Overflow,
+                _ => InvSlotKind::Main,
+            };
+            let prefab = row.raw_get::<String>("prefab").unwrap_or_default();
+            let prefab_hash = if prefab.is_empty() {
+                0
+            } else {
+                klei_hash(&prefab)
+            };
+            let equip_act_str = row.raw_get::<String>("equip_action").unwrap_or_default();
+            let equip_action = (!equip_act_str.is_empty()).then_some(equip_act_str);
+            let use_act_str = row.raw_get::<String>("use_action").unwrap_or_default();
+            let use_action = (!use_act_str.is_empty()).then_some(use_act_str);
+            let fuel_type_raw = row.raw_get::<String>("fuel_type").unwrap_or_default();
+            let fuel_tag = (!fuel_type_raw.trim().is_empty()).then_some(fuel_type_raw.clone());
+            let mut accepts_fuel_tags = Vec::new();
+            if let Ok(aft_tbl) = row.raw_get::<Table>("accepts_fuel_tags") {
+                for ft in aft_tbl.sequence_values::<String>() {
+                    let s = ft?;
+                    if !s.trim().is_empty() {
+                        accepts_fuel_tags.push(s);
+                    }
+                }
+            }
+            let mut repair_source_tags = Vec::new();
+            if let Ok(rst_tbl) = row.raw_get::<Table>("repair_source_tags") {
+                for rt in rst_tbl.sequence_values::<String>() {
+                    let s = rt?;
+                    if is_canonical_repair_tag(&s) {
+                        repair_source_tags.push(s);
+                    }
+                }
+            }
+            repair_source_tags.sort();
+            repair_source_tags.dedup();
+            let mut repair_target_tags = Vec::new();
+            if let Ok(rtt_tbl) = row.raw_get::<Table>("repair_target_tags") {
+                for rt in rtt_tbl.sequence_values::<String>() {
+                    let s = rt?;
+                    if is_canonical_repair_tag(&s) {
+                        repair_target_tags.push(s);
+                    }
+                }
+            }
+            repair_target_tags.sort();
+            repair_target_tags.dedup();
+            let accepts_fuel_raw = row.raw_get::<String>("accepts_fuel_type").unwrap_or_default();
+            inv_slots[slot_idx] = Some(ClientInvSlot {
+                guid: Guid(row.raw_get::<u32>("guid").unwrap_or(0)),
+                slot_kind,
+                prefab,
+                prefab_hash,
+                count: row.raw_get::<u32>("count").unwrap_or(1),
+                max_stack: row.raw_get::<u32>("max_stack").unwrap_or(1),
+                pct: row.raw_get::<f64>("pct").unwrap_or(1.0) as f32,
+                is_edible: row.raw_get::<bool>("is_edible").unwrap_or(false),
+                food_type: FoodTypeKind::from_dst_name(
+                    &row.raw_get::<String>("food_type").unwrap_or_default(),
+                ),
+                is_meat_aggro: row.raw_get::<bool>("is_meat_aggro").unwrap_or(false),
+                is_fast_eat: row.raw_get::<bool>("is_fast_eat").unwrap_or(false),
+                eat_hp: row.raw_get::<f64>("eat_hp").unwrap_or(0.0) as f32,
+                eat_hunger: row.raw_get::<f64>("eat_hunger").unwrap_or(0.0) as f32,
+                eat_sanity: row.raw_get::<f64>("eat_sanity").unwrap_or(0.0) as f32,
+                healer_hp: row.raw_get::<f64>("healer_hp").unwrap_or(0.0) as f32,
+                is_equippable: row.raw_get::<bool>("is_equippable").unwrap_or(false),
+                equip_slot: EquipSlotKind::from_dst_name(
+                    &row.raw_get::<String>("equip_slot").unwrap_or_default(),
+                ),
+                weapon_dmg: row.raw_get::<f64>("weapon_dmg").unwrap_or(0.0) as f32,
+                weapon_range: row.raw_get::<f64>("weapon_range").unwrap_or(0.0) as f32,
+                armor_absorb: row.raw_get::<f64>("armor_absorb").unwrap_or(0.0) as f32,
+                speed_mult: row.raw_get::<f64>("speed_mult").unwrap_or(1.0) as f32,
+                tool_mask: row.raw_get::<u8>("tool_mask").unwrap_or(0),
+                light_active: row.raw_get::<bool>("light_active").unwrap_or(false),
+                light_radius: row.raw_get::<f64>("light_radius").unwrap_or(0.0) as f32,
+                fuel_type: FuelTypeKind::from_dst_name(&fuel_type_raw),
+                fuel_value: row.raw_get::<f64>("fuel_value").unwrap_or(0.0) as f32,
+                accepts_fuel_type: FuelTypeKind::from_dst_name(&accepts_fuel_raw),
+                fuel_tag,
+                accepts_fuel_tags,
+                is_wet_fuel: row.raw_get::<bool>("is_wet_fuel").unwrap_or(false),
+                cannot_drop: row.raw_get::<bool>("cannot_drop").unwrap_or(false),
+                prevent_unequipping: row.raw_get::<bool>("prevent_unequipping").unwrap_or(false),
+                equip_restricted: row.raw_get::<bool>("equip_restricted").unwrap_or(false),
+                has_nightvision: row.raw_get::<bool>("has_nightvision").unwrap_or(false),
+                can_repair: row.raw_get::<bool>("can_repair").unwrap_or(false),
+                repair_source_tags,
+                is_repairable: row.raw_get::<bool>("is_repairable").unwrap_or(false),
+                repair_target_tags,
+                can_sew: row.raw_get::<bool>("can_sew").unwrap_or(false),
+                is_sewable: row.raw_get::<bool>("is_sewable").unwrap_or(false),
+                can_cook_item: row.raw_get::<bool>("can_cook_item").unwrap_or(false),
+                can_deploy: row.raw_get::<bool>("can_deploy").unwrap_or(false),
+                equip_action,
+                use_action,
+            });
+        }
+    }
+
+    // F-008: Clear stowed `EQUIP` if destination equipped slot is locked (`ShouldPreventUnequipping`).
+    let locked_equip_slots = [
+        inv_slots[0].as_ref().is_some_and(|s| s.prevent_unequipping),
+        inv_slots[1].as_ref().is_some_and(|s| s.prevent_unequipping),
+        inv_slots[2].as_ref().is_some_and(|s| s.prevent_unequipping),
+    ];
+    for slot in inv_slots.iter_mut().skip(3).flatten() {
+        if slot.equip_restricted
+            || slot
+                .equip_slot
+                .equipped_slot_index()
+                .is_some_and(|dst_idx| locked_equip_slots[dst_idx])
+        {
+            slot.equip_action = None;
+        }
+    }
+
+    let equipped_tool_mask = inv_slots[0].as_ref().map(|s| s.tool_mask).unwrap_or(0);
+    // Build 768999 `simutil.lua:502-515` (`playervision:HasNightVision()`, `F-004`).
+    let player_has_nightvision = lua_batch.raw_get::<bool>("has_nightvision").unwrap_or(false);
+    let player_inked = lua_batch.raw_get::<bool>("inked").unwrap_or(false);
+    let player_in_storm_without_vision = lua_batch
+        .raw_get::<bool>("in_storm_without_vision")
+        .unwrap_or(false);
+    let player_is_riding = lua_batch.raw_get::<bool>("is_riding").unwrap_or(false);
+    let player_is_heavy_lifting = lua_batch
+        .raw_get::<bool>("is_heavy_lifting")
+        .unwrap_or(false);
+    let builder_busy = lua_batch.raw_get::<bool>("builder_busy").unwrap_or(false);
+    let alive = lua_batch.raw_get::<bool>("alive").unwrap_or(true);
+    let can_act =
+        alive && !player_is_ghost && !player_busy && !player_frozen && !player_electrocuted;
+
+    // Sort dynamic recipes deterministically: buildable first, then known, then sortkey, then name.
+    // F-007: Apply `can_act` (`!player_busy && alive && !is_ghost && !frozen && !electrocuted`) to
+    // `can_build` ONCE here so `rec_obs[:, 1]` and `craft_mask` NEVER disagree while busy!
+    let mut recipe_rows: Vec<(bool, bool, i64, ClientRecipeSnap)> = Vec::new();
+    if let Ok(rec_tbl) = lua_batch.raw_get::<Table>("recipes") {
+        for row in rec_tbl.sequence_values::<Table>() {
+            let row = row?;
+            let name = row.raw_get::<String>("name").unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let can_build = row.raw_get::<bool>("can_build").unwrap_or(false) && can_act;
+            let knows_recipe = row.raw_get::<bool>("knows").unwrap_or(false);
+            let sortkey = (row.raw_get::<f64>("sortkey").unwrap_or(0.0) * 1000.0) as i64;
+            let snap = ClientRecipeSnap {
+                name_hash: klei_hash(&name),
+                name,
+                can_build,
+                knows_recipe,
+                num_ingredients: row.raw_get::<u8>("num_ingredients").unwrap_or(0),
+                is_light_or_fire: row.raw_get::<bool>("is_light_or_fire").unwrap_or(false),
+                is_tool_or_weapon: row.raw_get::<bool>("is_tool_or_weapon").unwrap_or(false),
+                is_armor: row.raw_get::<bool>("is_armor").unwrap_or(false),
+                is_structure_or_survival: row
+                    .raw_get::<bool>("is_structure_or_survival")
+                    .unwrap_or(false),
+            };
+            recipe_rows.push((!can_build, !knows_recipe, sortkey, snap));
+        }
+    }
+    recipe_rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then_with(|| a.3.name.cmp(&b.3.name))
+    });
+    let recipes: Vec<ClientRecipeSnap> = recipe_rows
+        .into_iter()
+        .take(NATIVE_V1_MAX_REC_SLOTS)
+        .map(|(_, _, _, r)| r)
+        .collect();
+
+    // -------------------------------------------------------------------------
+    // 2. Collect strictly client-visible replicated entities (ZERO hidden server state!),
+    //    apply 2-tier engine-native priority sort BEFORE truncating to 32!
+    // -------------------------------------------------------------------------
+    let mut own_light_radius: HashMap<Guid, f32> = HashMap::new();
+    let mut owner_child_light_radius: HashMap<Guid, f32> = HashMap::new();
+    for em in st.lights.emitters() {
+        if !em.enabled {
+            continue;
+        }
+        let r = em.calculated_radius();
+        if r <= 0.0 {
+            continue;
+        }
+        if em.luminance_at_dist(0.0) > 0.01 {
+            own_light_radius
+                .entry(em.guid)
+                .and_modify(|cur| *cur = cur.max(r))
+                .or_insert(r);
+        }
+        if let Some(parent_guid) = st.entities.get(em.guid).and_then(|rec| rec.parent) {
+            if let Some(parent_rec) = st.entities.get(parent_guid) {
+                if is_verified_light_owner_prefab(&parent_rec.prefab) {
+                    let child_pos = st.entities.world_position(em.guid);
+                    let parent_pos = st.entities.world_position(parent_guid);
+                    let d_xz = child_pos.dist_sq_xz(parent_pos).sqrt();
+                    if child_pos.dist_sq(parent_pos) <= 0.25 && em.luminance_at_dist(d_xz) > 0.01 {
+                        owner_child_light_radius
+                            .entry(parent_guid)
+                            .and_modify(|cur| *cur = cur.max(r))
+                            .or_insert(r);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut creep_radius_by_guid: HashMap<Guid, f32> = HashMap::new();
+    for circle in &st.creep.circles {
+        if circle.radius > 0.0 {
+            creep_radius_by_guid
+                .entry(circle.guid)
+                .and_modify(|cur| *cur = cur.max(circle.radius))
+                .or_insert(circle.radius);
+            if let Some(spawner) = circle.spawner_guid {
+                creep_radius_by_guid
+                    .entry(spawner)
+                    .and_modify(|cur| *cur = cur.max(circle.radius))
+                    .or_insert(circle.radius);
+            }
+        }
+    }
+
+    let range_sq_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE) * f64::from(DEFAULT_ENTITY_OBS_RANGE);
+    let mut visible_candidates: Vec<(u64, Guid, Vec3)> = Vec::new();
+    let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
+    let mut witnessed_poi_set: BTreeSet<(u16, u16, String)> = BTreeSet::new();
+
+    for rec in st.entities.iter_valid() {
+        if rec.guid == player_guid
+            || rec.guid == world_guid
+            || !rec.has_transform
+            || !rec.has_network
+            || !rec.visible
+            || rec.parent.is_some()
+            || has_tag_fast(&st, &rec.tags, "INLIMBO")
+            || has_tag_fast(&st, &rec.tags, "CLASSIFIED")
+            || has_tag_fast(&st, &rec.tags, "NOCLICK")
+            || has_tag_fast(&st, &rec.tags, "FX")
+            || has_tag_fast(&st, &rec.tags, "DECOR")
+            || matches!(
+                rec.prefab.as_str(),
+                "" | "world" | "forest" | "cave" | "forest_network" | "cave_network" | "shard_network"
+            )
+        {
+            continue;
+        }
+        let pos = st.entities.world_position(rec.guid);
+        // F-024 (R4): Shared `f64` 3D Euclidean sphere `<= 34.0u` matching `TheSim:FindEntities`.
+        let d2_3d = ZeroCheatView::dist_sq_3d_f64(
+            player_pos.x,
+            player_pos.y,
+            player_pos.z,
+            pos.x,
+            pos.y,
+            pos.z,
+        );
+        if !d2_3d.is_finite() || d2_3d > range_sq_f64 {
+            continue;
+        }
+        // Strict Build 768999 `CanEntitySeePoint` visibility (`F-004`, `F-024`, `F-054`):
+        // zero dark proximity exception, `playervision:HasNightVision()` (NO unconditional ghost
+        // dark sight!), `light > 0.0`, ink blindness & horizontal XZ storm gate (`< 5.0u`).
+        if !ZeroCheatView::can_see_point_with_vision(
+            &st.lights,
+            player_pos,
+            pos,
+            player_has_nightvision,
+            player_inked,
+            player_in_storm_without_vision,
+        ) {
+            continue;
+        }
+
+        let phys_radius = rec
+            .physics_body
+            .map(|bh| st.physics.get_radius(bh))
+            .unwrap_or(0.0);
+        let is_obstacle = has_tag_fast(&st, &rec.tags, "blocker")
+            || has_tag_fast(&st, &rec.tags, "wall")
+            || has_tag_fast(&st, &rec.tags, "pillar")
+            || has_tag_fast(&st, &rec.tags, "tree")
+            || has_tag_fast(&st, &rec.tags, "boulder");
+        if is_obstacle && phys_radius > 0.0 {
+            local_obstacles.push(LocalObstacle {
+                x: pos.x,
+                z: pos.z,
+                radius: phys_radius.max(0.5),
+            });
+        }
+
+        // F-004: Record client-witnessed POI ONLY for currently visible entities on a seeable tile.
+        if let Some((tx, ty)) = st.map.point_to_tile_xy_checked(pos.x, pos.z) {
+            if st.map_explorer.is_tile_seeable(tx as i32, ty as i32) {
+                let tx_u16 = tx as u16;
+                let ty_u16 = ty as u16;
+                witnessed_poi_set.insert((tx_u16, ty_u16, rec.prefab.clone()));
+                let is_mobile = has_tag_fast(&st, &rec.tags, "_combat")
+                    || has_tag_fast(&st, &rec.tags, "character")
+                    || has_tag_fast(&st, &rec.tags, "monster")
+                    || has_tag_fast(&st, &rec.tags, "shadowcreature");
+                if !is_mobile {
+                    if let Some(mem) = poi_memory.as_deref_mut() {
+                        mem.record(tx_u16, ty_u16, rec.prefab.clone());
+                    }
+                }
+            }
+        }
+
+        let d3 = d2_3d.sqrt();
+        visible_candidates.push((d3.to_bits(), rec.guid, pos));
+    }
+
+    // Batch-query strictly client-replicated `replica.combat:GetTarget() == ThePlayer`
+    // (`combat._target` net_entity) for visible `_combat` entities ONLY. NEVER falls back to
+    // server-private `components.combat.target` or reads ground `components.fueled`!
+    let combat_guids: Vec<u32> = visible_candidates
+        .iter()
+        .filter_map(|&(_, g, _)| {
+            st.entities
+                .get(g)
+                .filter(|rec| has_tag_fast(&st, &rec.tags, "_combat"))
+                .map(|_| g.0)
+        })
+        .collect();
+    let mut aggro_set: HashSet<Guid> = HashSet::new();
+    if !combat_guids.is_empty() {
+        let aggro_tbl: Table = lua
+            .load(
+                r#"
+                local pguid, guids = ...
+                local p = Ents[pguid]
+                local res = {}
+                if p and p:IsValid() then
+                    for i = 1, #guids do
+                        local ent = Ents[guids[i]]
+                        if ent and ent:IsValid()
+                            and ent.replica and ent.replica.combat
+                            and ent.replica.combat.GetTarget
+                        then
+                            local ok, tgt = pcall(function() return ent.replica.combat:GetTarget() end)
+                            if ok and tgt == p then
+                                res[#res + 1] = guids[i]
+                            end
+                        end
+                    end
+                end
+                return res
+                "#,
+            )
+            .call((player_guid.0, combat_guids))?;
+        for g_raw in aggro_tbl.sequence_values::<u32>() {
+            aggro_set.insert(Guid(g_raw?));
+        }
+    }
+
+    let mut ranked_entities: Vec<(u8, u64, Guid, ClientEntitySnap, EntAuxCaps)> =
+        Vec::with_capacity(visible_candidates.len());
+    let mut hazard_circles: Vec<(f32, f32, f32)> = Vec::new();
+
+    for &(d3_bits, g, pos) in &visible_candidates {
+        let Some(rec) = st.entities.get(g) else {
+            continue;
+        };
+        let prefab = rec.prefab.clone();
+        let prefab_hash = klei_hash(&prefab);
+        let vel = rec
+            .physics_body
+            .map(|bh| st.physics.get_velocity(bh))
+            .unwrap_or(Vec3::ZERO);
+        let phys_radius = rec
+            .physics_body
+            .map(|bh| st.physics.get_radius(bh))
+            .unwrap_or(0.5);
+        let (anim, anim_hash, anim_frame) = match rec.anim_state.as_ref() {
+            Some(a) => {
+                // F-048 (R4): Strictly bank-scoped `AnimCatalog` lookup matching live client
+                // `catalog.anim_names_by_bank_hash[ent.AnimState:GetBankHash()]` across BOTH
+                // `data/anim/*.zip` and `data/databundles/anim_dynamic.zip`!
+                let name = st
+                    .anim_catalog
+                    .resolve_clip_name_in_bank(a.bank_hash, a.current_anim_hash)
+                    .unwrap_or("")
+                    .to_owned();
+                let hash = if name.is_empty() {
+                    0
+                } else {
+                    klei_hash(&name)
+                };
+                (
+                    name,
+                    hash,
+                    a.get_current_animation_frame(&st.anim_catalog).max(0) as u32,
+                )
+            }
+            None => (String::new(), 0, 0),
+        };
+        let light_radius = own_light_radius
+            .get(&g)
+            .copied()
+            .unwrap_or(0.0)
+            .max(owner_child_light_radius.get(&g).copied().unwrap_or(0.0));
+
+        let moving = vel.length_sq_xz() > 0.04;
+        let attacking = has_tag_fast(&st, &rec.tags, "attack") || is_client_attack_anim(&anim);
+        let is_dead_or_corpse = has_tag_fast(&st, &rec.tags, "isdead")
+            || has_tag_fast(&st, &rec.tags, "corpse")
+            || anim == "death";
+        let is_monster = has_tag_fast(&st, &rec.tags, "monster");
+        let is_epic = has_tag_fast(&st, &rec.tags, "epic");
+        let is_hostile = has_tag_fast(&st, &rec.tags, "hostile") || is_monster || is_epic;
+        let is_aggroed = aggro_set.contains(&g);
+        let has_combat = has_tag_fast(&st, &rec.tags, "_combat");
+        let is_character_or_player = has_tag_fast(&st, &rec.tags, "character")
+            || has_tag_fast(&st, &rec.tags, "player");
+        let is_inventoryitem = has_tag_fast(&st, &rec.tags, "_inventoryitem");
+        let is_pickable = has_tag_fast(&st, &rec.tags, "pickable");
+        let ready_harvest = has_tag_fast(&st, &rec.tags, "harvestable")
+            || has_tag_fast(&st, &rec.tags, "donecooking")
+            || has_tag_fast(&st, &rec.tags, "dried");
+        let can_chop = has_tag_fast(&st, &rec.tags, "CHOP_workable");
+        let can_mine = has_tag_fast(&st, &rec.tags, "MINE_workable");
+        let can_dig = has_tag_fast(&st, &rec.tags, "DIG_workable");
+        let can_hammer = has_tag_fast(&st, &rec.tags, "HAMMER_workable");
+        let is_workable = can_chop || can_mine || can_dig || can_hammer;
+        let is_structure = has_tag_fast(&st, &rec.tags, "structure");
+        let is_container = has_tag_fast(&st, &rec.tags, "chest")
+            || has_tag_fast(&st, &rec.tags, "container");
+        let is_cooker_or_fire = has_tag_fast(&st, &rec.tags, "cooker")
+            || has_tag_fast(&st, &rec.tags, "campfire")
+            || has_tag_fast(&st, &rec.tags, "fire");
+        let is_obstacle = has_tag_fast(&st, &rec.tags, "blocker")
+            || has_tag_fast(&st, &rec.tags, "wall")
+            || has_tag_fast(&st, &rec.tags, "pillar")
+            || has_tag_fast(&st, &rec.tags, "tree")
+            || has_tag_fast(&st, &rec.tags, "boulder");
+        let is_hazard_or_web = has_tag_fast(&st, &rec.tags, "web")
+            || has_tag_fast(&st, &rec.tags, "spiderden")
+            || has_tag_fast(&st, &rec.tags, "hazard")
+            || prefab == "dropperweb"
+            || prefab == "sporecloud"
+            || (has_tag_fast(&st, &rec.tags, "fire")
+                && !has_tag_fast(&st, &rec.tags, "campfire")
+                && !has_tag_fast(&st, &rec.tags, "cooker"));
+        let has_noattack = has_tag_fast(&st, &rec.tags, "noattack");
+        let has_invisible = has_tag_fast(&st, &rec.tags, "invisible");
+        let is_trader = has_tag_fast(&st, &rec.tags, "trader");
+        let is_activatable = has_tag_fast(&st, &rec.tags, "activatable");
+
+        let accepts_fuel_tags = accepts_fuel_tags_from_tags(&st, &rec.tags);
+        let accepts_fuel_type = accepts_fuel_tags
+            .first()
+            .map(|s| FuelTypeKind::from_dst_name(s))
+            .unwrap_or(FuelTypeKind::None);
+        let repair_target_tags = repair_target_tags_from_tags(&st, &rec.tags);
+        let is_sewable = has_tag_fast(&st, &rec.tags, "needssewing");
+
+        // Client-observable hazard / GroundCreep / AoE effect radius (`ent_obs` idx `27`).
+        let effect_radius = if let Some(&cr) = creep_radius_by_guid.get(&g) {
+            cr
+        } else if prefab == "sporecloud" {
+            3.5
+        } else if anim.starts_with("cocoon_medium")
+            || anim.starts_with("cocoon_large")
+            || prefab == "spiderden_2"
+            || prefab == "spiderden_3"
+        {
+            9.0
+        } else if has_tag_fast(&st, &rec.tags, "spiderden")
+            || has_tag_fast(&st, &rec.tags, "web")
+            || prefab == "dropperweb"
+        {
+            5.0
+        } else {
+            phys_radius
+        };
+
+        if is_hazard_or_web && effect_radius > 0.0 {
+            hazard_circles.push((pos.x, pos.z, effect_radius));
+        }
+
+        // Derive native WORLD_PRIMARY (`LeftClick`) action from entity tags + equipped tool.
+        let attackable = has_combat && !is_dead_or_corpse && !has_noattack && !has_invisible;
+        let (primary_action, primary_kind) = if attackable && (is_hostile || is_aggroed) {
+            (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
+        } else if is_inventoryitem && !is_structure {
+            (Some("PICKUP".to_owned()), PrimaryActionKind::Pickup)
+        } else if is_pickable {
+            (Some("PICK".to_owned()), PrimaryActionKind::PickOrHarvest)
+        } else if ready_harvest {
+            (Some("HARVEST".to_owned()), PrimaryActionKind::PickOrHarvest)
+        } else if can_chop && (equipped_tool_mask & 1) != 0 {
+            (Some("CHOP".to_owned()), PrimaryActionKind::Work)
+        } else if can_mine && (equipped_tool_mask & 2) != 0 {
+            (Some("MINE".to_owned()), PrimaryActionKind::Work)
+        } else if can_dig && (equipped_tool_mask & 4) != 0 {
+            (Some("DIG".to_owned()), PrimaryActionKind::Work)
+        } else if can_hammer && (equipped_tool_mask & 8) != 0 {
+            (Some("HAMMER".to_owned()), PrimaryActionKind::Work)
+        } else if is_container {
+            (Some("RUMMAGE".to_owned()), PrimaryActionKind::Other)
+        } else if attackable {
+            (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
+        } else {
+            (None, PrimaryActionKind::None)
+        };
+
+        // Derive native WORLD_SECONDARY (`RightClick`) action (only if non-empty & != primary).
+        let raw_secondary = if can_hammer && (equipped_tool_mask & 8) != 0 {
+            Some("HAMMER".to_owned())
+        } else if can_dig && (equipped_tool_mask & 4) != 0 {
+            Some("DIG".to_owned())
+        } else if let Some(toggle_act) = machine_toggle_from_tags(&st, &rec.tags) {
+            Some(toggle_act.to_owned())
+        } else if is_activatable {
+            Some("ACTIVATE".to_owned())
+        } else {
+            None
+        };
+        let secondary_action =
+            raw_secondary.filter(|s| primary_action.as_deref() != Some(s.as_str()));
+
+        let snap = ClientEntitySnap {
+            guid: g,
+            prefab,
+            prefab_hash,
+            anim,
+            anim_hash,
+            anim_frame,
+            x: pos.x,
+            z: pos.z,
+            vx: vel.x,
+            vz: vel.z,
+            rot_deg: rec.rotation_deg,
+            phys_radius,
+            moving,
+            attacking,
+            is_dead_or_corpse,
+            is_hostile,
+            is_aggroed,
+            has_combat,
+            is_monster,
+            is_epic,
+            is_character_or_player,
+            is_inventoryitem,
+            is_pickable,
+            is_workable,
+            is_structure,
+            is_container,
+            is_cooker_or_fire,
+            accepts_fuel_type,
+            accepts_fuel_tags,
+            repair_target_tags,
+            is_sewable,
+            light_radius,
+            effect_radius,
+            is_obstacle,
+            is_hazard_or_web,
+            primary_action,
+            primary_kind,
+            secondary_action,
+        };
+        let tier = ZeroCheatView::entity_priority_tier(&snap);
+        ranked_entities.push((tier, d3_bits, g, snap, EntAuxCaps { is_trader }));
+    }
+
+    // 2-Tier Engine-Native Entity Priority Sort: Tier 0 (threats/lights/hazards/loot/fuel/cookers)
+    // before Tier 1 (background clutter), each sorted by ascending 3D distance then GUID,
+    // strictly BEFORE truncating to 32 slots!
+    ranked_entities.sort_unstable_by_key(|(tier, d3_bits, g, _, _)| (*tier, *d3_bits, g.0));
+    ranked_entities.truncate(NATIVE_V1_MAX_ENT_SLOTS);
+
+    let mut entities: Vec<ClientEntitySnap> = Vec::with_capacity(ranked_entities.len());
+    let mut ent_aux: Vec<EntAuxCaps> = Vec::with_capacity(ranked_entities.len());
+    for (_, _, _, snap, aux) in ranked_entities {
+        entities.push(snap);
+        ent_aux.push(aux);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Compute exact 9-verb legal `NativeActionMasks`, 20u rays & fog-gated map state
+    // -------------------------------------------------------------------------
+    let mut masks = NativeActionMasks::default();
+
+    let click_range_sq = MAX_CLICK_RANGE * MAX_CLICK_RANGE;
+    if can_act {
+        for (j, ent) in entities.iter().enumerate() {
+            let dx = ent.x - player_pos.x;
+            let dz = ent.z - player_pos.z;
+            if dx * dx + dz * dz <= click_range_sq {
+                if ent.primary_action.is_some() {
+                    masks.world_primary_mask[j] = 1;
+                }
+                if ent.secondary_action.is_some() && ent.secondary_action != ent.primary_action {
+                    masks.world_secondary_mask[j] = 1;
+                }
+            }
+        }
+
+        for (i, slot_opt) in inv_slots.iter().enumerate() {
+            let Some(slot) = slot_opt.as_ref() else {
+                continue;
+            };
+            let equip_blocked = if i < 3 {
+                slot.prevent_unequipping
+            } else {
+                slot.equip_restricted
+                    || slot
+                        .equip_slot
+                        .equipped_slot_index()
+                        .is_some_and(|dst_idx| locked_equip_slots[dst_idx])
+            };
+            if !equip_blocked {
+                if let Some(ref eq_act) = slot.equip_action {
+                    masks.inv_equip_mask[i] = 1;
+                    masks.inv_equip_actions[i] = Some(eq_act.clone());
+                }
+            }
+            if let Some(ref u_act) = slot.use_action {
+                masks.inv_use_mask[i] = 1;
+                masks.inv_use_actions[i] = Some(u_act.clone());
+            }
+            if !slot.cannot_drop && !(i < 3 && slot.prevent_unequipping) {
+                masks.inv_drop_mask[i] = 1;
+            }
+        }
+
+        // `INV_APPLY_INV` legal pairs (`src != dst`): exact fuel-tag `ADDFUEL`/`ADDWETFUEL`
+        // (`F-018`) on Build 768999 quantized `dst_it.pct < 1.0` (`F-005`), `REPAIR`, and `SEW`.
+        // Held-to-held `COMBINESTACK` is omitted (`F-019`).
+        for src in 0..NATIVE_V1_MAX_INV_SLOTS {
+            let Some(src_it) = inv_slots[src].as_ref() else {
+                continue;
+            };
+            for dst in 0..NATIVE_V1_MAX_INV_SLOTS {
+                if src == dst {
+                    continue;
+                }
+                let Some(dst_it) = inv_slots[dst].as_ref() else {
+                    continue;
+                };
+
+                let action: Option<&'static str> = if (0.0..1.0).contains(&dst_it.pct) {
+                    if let Some(fuel_act) = src_it.fuel_action_for_tags(&dst_it.accepts_fuel_tags) {
+                        Some(fuel_act)
+                    } else if (player_is_riding || !player_is_heavy_lifting)
+                        && dst_it.is_repairable
+                        && src_it.can_repair_target_tags(&dst_it.repair_target_tags)
+                    {
+                        Some("REPAIR")
+                    } else if src_it.can_sew && dst_it.is_sewable {
+                        Some("SEW")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(act) = action {
+                    masks.inv_apply_inv_mask[src * NATIVE_V1_MAX_INV_SLOTS + dst] = 1;
+                    masks
+                        .inv_apply_inv_actions
+                        .insert((src as u8, dst as u8), act.to_owned());
+                }
+            }
+        }
+
+        // `INV_APPLY_WORLD` legal pairs (`src_inv × dst_ent`): exact replicated fuel-tag
+        // `ADDFUEL`/`ADDWETFUEL` (`F-018`, ZERO unreplicated ground `fuel_pct` reads!), COOK,
+        // STORE (stowed `src >= 3` only), GIVE.
+        for src in 0..NATIVE_V1_MAX_INV_SLOTS {
+            let Some(src_it) = inv_slots[src].as_ref() else {
+                continue;
+            };
+            let src_equipped = src < 3
+                || matches!(
+                    src_it.slot_kind,
+                    InvSlotKind::Hands | InvSlotKind::Head | InvSlotKind::Body
+                );
+            for (j, ent) in entities.iter().enumerate() {
+                let dx = ent.x - player_pos.x;
+                let dz = ent.z - player_pos.z;
+                if dx * dx + dz * dz > click_range_sq {
+                    continue;
+                }
+                let action: Option<&'static str> =
+                    if let Some(fuel_act) = src_it.fuel_action_for_tags(&ent.accepts_fuel_tags) {
+                        Some(fuel_act)
+                    } else if src_it.can_cook_item && ent.is_cooker_or_fire {
+                        Some("COOK")
+                    } else if !player_is_riding
+                        && !player_is_heavy_lifting
+                        && src_it.can_repair_target_tags(&ent.repair_target_tags)
+                    {
+                        Some("REPAIR")
+                    } else if !player_is_riding && src_it.can_sew && ent.is_sewable {
+                        Some("SEW")
+                    } else if !src_equipped && ent.is_container {
+                        Some("STORE")
+                    } else if ent_aux[j].is_trader {
+                        Some("GIVE")
+                    } else {
+                        None
+                    };
+                if let Some(act) = action {
+                    masks.inv_apply_world_mask[src * NATIVE_V1_MAX_ENT_SLOTS + j] = 1;
+                    masks
+                        .inv_apply_world_actions
+                        .insert((src as u8, j as u8), act.to_owned());
+                }
+            }
+        }
+
+        for (r, rec) in recipes.iter().enumerate() {
+            if rec.can_build {
+                masks.craft_mask[r] = 1;
+            }
+        }
+    }
+
+    let clr8 = ZeroCheatView::compute_clr8(&st.map, player_pos.x, player_pos.z, &local_obstacles);
+    // F-004 & F-023: Unified light8 predicate shared identically across bridge, pool, and spec:
+    // `is_lit = !inked && (has_nightvision || light > 0.0)` (no unconditional ghost dark sight!).
+    let light8 = ZeroCheatView::compute_light8_with_vision(
+        &st.lights,
+        player_pos.x,
+        player_pos.z,
+        player_has_nightvision,
+        player_inked,
+    );
+    let web8 = ZeroCheatView::compute_web8(
+        &st.map,
+        &st.creep,
+        player_pos.x,
+        player_pos.z,
+        &hazard_circles,
+    );
+
+    // Strictly fog-gated revealed tiles + witnessed POIs (for MapOracle compatibility).
+    let (revealed_tiles, _) =
+        ZeroCheatView::collect_fog_gated_map_state(&st.map, &st.roads, &st.map_explorer, &[]);
+    if let Some(mem) = poi_memory.as_deref() {
+        for (tx, ty, pf) in &mem.static_pois {
+            if st.map_explorer.is_tile_seeable(i32::from(*tx), i32::from(*ty)) {
+                witnessed_poi_set.insert((*tx, *ty, pf.clone()));
+            }
+        }
+    }
+    let witnessed_pois: Vec<ClientWitnessedPoi> = witnessed_poi_set
+        .into_iter()
+        .map(|(tx, ty, prefab)| ClientWitnessedPoi { tx, ty, prefab })
+        .collect();
+
+    // F-050: Shared vis_radius calculation across bridge, pool & spec (inked -> 0.0, storm -> <= 5.0).
+    let vis_radius = ZeroCheatView::compute_vis_radius(
+        player_inked,
+        player_in_storm_without_vision,
+        player_has_nightvision,
+        player_in_light,
+        player_light_val,
+    );
+
+    let player = ClientPlayerSnap {
+        guid: player_guid,
+        x: player_pos.x,
+        z: player_pos.z,
+        vx: player_vel.x,
+        vz: player_vel.z,
+        rot_deg: player_rot_deg,
+        hp: lua_batch.raw_get::<f64>("hp").unwrap_or(150.0) as f32,
+        hp_max: lua_batch.raw_get::<f64>("hp_max").unwrap_or(150.0) as f32,
+        hunger: lua_batch.raw_get::<f64>("hunger").unwrap_or(150.0) as f32,
+        hunger_max: lua_batch.raw_get::<f64>("hunger_max").unwrap_or(150.0) as f32,
+        sanity: lua_batch.raw_get::<f64>("sanity").unwrap_or(200.0) as f32,
+        sanity_max: lua_batch.raw_get::<f64>("sanity_max").unwrap_or(200.0) as f32,
+        wet_pct: lua_batch.raw_get::<f64>("wet_pct").unwrap_or(0.0) as f32,
+        temperature: lua_batch.raw_get::<f64>("temp").unwrap_or(25.0) as f32,
+        alive,
+        is_ghost: player_is_ghost,
+        moving: player_moving,
+        busy: player_busy,
+        attacking: player_attacking,
+        electrocuted: player_electrocuted,
+        frozen: player_frozen,
+        on_web: player_on_web,
+        on_road: player_on_road,
+        fire_dmg: player_fire_dmg,
+        has_active_item: lua_batch.raw_get::<bool>("has_active_item").unwrap_or(false),
+        free_main_slots: lua_batch.raw_get::<u8>("free_main").unwrap_or(0),
+        free_overflow_slots: lua_batch.raw_get::<u8>("free_overflow").unwrap_or(0),
+        has_overflow_container: lua_batch.raw_get::<bool>("has_overflow").unwrap_or(false),
+        in_light: player_in_light,
+        light_val: player_light_val,
+        vis_radius,
+        darkness_ticks,
+        has_nightvision: player_has_nightvision,
+        inked: player_inked,
+        in_storm_without_vision: player_in_storm_without_vision,
+        is_riding: player_is_riding,
+        is_heavy_lifting: player_is_heavy_lifting,
+        task,
+    };
+    masks.apply_player_state_gates(&player);
+    masks.recompute_verb_mask();
+
+    let env = ClientWorldEnv {
+        is_day: lua_batch.raw_get::<bool>("is_day").unwrap_or(true),
+        is_dusk: lua_batch.raw_get::<bool>("is_dusk").unwrap_or(false),
+        is_night: lua_batch.raw_get::<bool>("is_night").unwrap_or(false),
+        time_in_phase: lua_batch.raw_get::<f64>("time_in_phase").unwrap_or(0.0) as f32,
+        cycles: lua_batch.raw_get::<u32>("cycles").unwrap_or(0),
+        is_caves,
+        season_index: lua_batch.raw_get::<u8>("season_idx").unwrap_or(0),
+        is_raining: lua_batch.raw_get::<bool>("is_raining").unwrap_or(false),
+        clr8,
+        light8,
+        web8,
+    };
+
+    let mut view = ZeroCheatView {
+        tick,
+        player,
+        env,
+        inv: inv_slots,
+        entities,
+        recipes,
+        masks,
+        revealed_tiles,
+        witnessed_pois,
+        local_obstacles,
+    };
+    // F-059: Apply pending classified inventory/overflow busy state strictly as a post-selection
+    // overlay AFTER ranking & truncating top-24 recipes so slot identities & order stay stable!
+    view.apply_client_pending_inventory_gate(builder_busy);
+    Ok(view)
+}
+
+/// Converts a typed, GUID-addressed [`ClientRpc`] into its exact 1:1 authoritative
+/// `dst_sim::SimRpc` command (ZERO `SimRpc::EvalLua` string hacks!).
+pub fn client_rpc_to_sim_rpc(rpc: &ClientRpc) -> SimRpc {
+    match rpc {
+        ClientRpc::DirectWalking { dx, dz } => SimRpc::DirectWalking { dx: *dx, dz: *dz },
+        ClientRpc::StopWalking => SimRpc::StopWalking,
+        ClientRpc::LeftClick {
+            action,
+            x,
+            z,
+            target,
+        } => SimRpc::LeftClick {
+            action_name: action.clone(),
+            x: *x,
+            z: *z,
+            target: *target,
+        },
+        ClientRpc::RightClick {
+            action,
+            x,
+            z,
+            target,
+        } => SimRpc::RightClick {
+            action_name: action.clone(),
+            x: *x,
+            z: *z,
+            target: *target,
+        },
+        ClientRpc::UseItemFromInvTile { action, item_guid } => SimRpc::UseItemFromInvTile {
+            action_name: action.clone(),
+            item: *item_guid,
+        },
+        ClientRpc::DropItemFromInvTile { item_guid, single } => SimRpc::DropItemFromInvTile {
+            item: *item_guid,
+            single: *single,
+        },
+        ClientRpc::ControllerUseItemOnItemFromInvTile {
+            action,
+            dst_guid,
+            src_guid,
+        } => SimRpc::ControllerUseItemOnItemFromInvTile {
+            action_name: action.clone(),
+            item: *dst_guid,
+            active_item: *src_guid,
+        },
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action,
+            src_guid,
+            target_guid,
+        } => SimRpc::ControllerUseItemOnSceneFromInvTile {
+            action_name: action.clone(),
+            item: *src_guid,
+            target: *target_guid,
+        },
+        ClientRpc::MakeRecipeFromMenu { recipe } => SimRpc::MakeRecipeFromMenu {
+            recipe_name: recipe.clone(),
+        },
+    }
+}
+
+/// Immediately dispatches a due [`ClientRpc`] onto `sim` via its exact typed `dst_sim::SimRpc`.
+pub fn dispatch_client_rpc(sim: &mut Simulation, rpc: &ClientRpc) -> Result<(), RlError> {
+    let sim_rpc = client_rpc_to_sim_rpc(rpc);
+    sim.dispatch_rpc_now(&sim_rpc)
+        .map_err(|e| RlError::Sim(e.to_string()))
+}
+
+/// Runs a zero-cheat **DST Native RL v1** rollout on an owned [`StagedTrialWorld`] using a
+/// caller-supplied policy closure `FnMut(&ZeroCheatView) -> NativeAction`, Lag-Comp-OFF FIFO
+/// [`RpcDelayQueue`] + [`ObsDelayRing`], optional [`TaskConditioning`], and atomic no-clobber
+/// publishing of the bound replay (`F-001`, `F-042`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_sim_trial<F>(
+    mut world: StagedTrialWorld,
+    latency: LatencyConfig,
+    seed: u64,
+    steps: u32,
+    ticks_per_step: u64,
+    task: TaskConditioning,
+    mut policy_fn: F,
+) -> Result<NativeSimTrialSummary, RlError>
+where
+    F: FnMut(&ZeroCheatView) -> NativeAction,
+{
+    let player_guid = world.player_guid;
+    let sim = &mut world.sim;
+    sim.set_player_guid(Some(player_guid));
+    let ticks_per_step = ticks_per_step.max(1);
+
+    let mut poi_memory = WitnessedPoiMemory::default();
+    let mut darkness_ticks = 0u32;
+    let init_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        darkness_ticks,
+        task,
+    )?;
+    let player_start_hp = init_view.player.hp;
+    let player_start_pos = [init_view.player.x, init_view.player.z];
+    let visible_entities_start = init_view.entities.len();
+
+    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
+    obs_ring.push(sim.tick(), init_view.clone());
+    let mut latest_live_view = init_view;
+    let mut rpcs_enqueued = 0usize;
+    let mut rpcs_delivered = 0usize;
+    let mut ticks_run = 0u64;
+    let mut steps_run = 0u32;
+    let mut lat_sum_ms = 0.0f64;
+    let mut due_buf = Vec::new();
+
+    for _ in 0..steps {
+        let cur_tick = sim.tick();
+        let mut obs = obs_ring
+            .read_at(cur_tick)
+            .cloned()
+            .unwrap_or_else(|| latest_live_view.clone());
+        // F-007 (R5): Apply current client-local pending inventory/craft RPC gating AFTER
+        // popping from `ObsDelayRing`, keeping `rec.can_build`, `craft_mask`, and `verb_mask[8]`
+        // synchronized under both 0-tick and nonzero observation delay!
+        obs.apply_client_pending_inventory_gate(rpc_queue.has_pending_inventory_rpc());
+
+        let t0 = Instant::now();
+        let action = policy_fn(&obs);
+        lat_sum_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        steps_run += 1;
+
+        let rpcs = translate_native_action(&action, &obs)?;
+        for rpc in rpcs {
+            rpc_queue.enqueue(cur_tick, rpc);
+            rpcs_enqueued += 1;
+        }
+
+        for _ in 0..ticks_per_step {
+            let t = sim.tick();
+            due_buf.clear();
+            rpc_queue.drain_due(t, &mut due_buf);
+            for queued in due_buf.drain(..) {
+                dispatch_client_rpc(sim, &queued.rpc)?;
+                rpcs_delivered += 1;
+            }
+            sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+            ticks_run += 1;
+
+            let in_light_now = {
+                let st = sim.host().state().borrow();
+                let ppos = st.entities.world_position(player_guid);
+                st.lights
+                    .watcher(player_guid)
+                    .map(|w| w.in_light)
+                    .unwrap_or_else(|| st.lights.get_light_at_point(ppos) > NATIVE_V1_LIGHT_CUTOFF)
+            };
+            if in_light_now {
+                darkness_ticks = 0;
+            } else {
+                darkness_ticks = darkness_ticks.saturating_add(1);
+            }
+            latest_live_view = extract_native_zero_cheat_view(
+                sim,
+                player_guid,
+                Some(&mut poi_memory),
+                darkness_ticks,
+                task,
+            )?;
+            obs_ring.push(sim.tick(), latest_live_view.clone());
+        }
+
+        if !latest_live_view.player.alive || latest_live_view.player.is_ghost {
+            break;
+        }
+    }
+
+    let end_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        darkness_ticks,
+        task,
+    )?;
+    sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
+    let replay_path = match world.staged_replay {
+        Some(staged) => Some(staged.publish()?),
+        None => None,
+    };
+
+    Ok(NativeSimTrialSummary {
+        schema_version: NATIVE_V1_SCHEMA_VERSION.to_owned(),
+        steps_run,
+        ticks_run,
+        rpcs_enqueued,
+        rpcs_delivered,
+        player_start_hp,
+        player_end_hp: end_view.player.hp,
+        player_start_pos,
+        player_end_pos: [end_view.player.x, end_view.player.z],
+        player_alive: end_view.player.alive && !end_view.player.is_ghost,
+        visible_entities_start,
+        visible_entities_end: end_view.entities.len(),
+        mean_policy_ms: if steps_run > 0 {
+            lat_sum_ms / f64::from(steps_run)
+        } else {
+            0.0
+        },
+        replay_path,
+    })
+}
+
+/// Drives Wilson through an owned [`StagedTrialWorld`] Overworld or Caves shard using strictly
+/// fog-gated [`MapOracle`] frontier predictions (`LuaMobileUNetOracle` / `HttpMapUNetOracle` /
+/// `HeuristicFrontierOracle`), steering solely via [`ClientRpc::DirectWalking`] through the
+/// Lag-Comp-OFF [`RpcDelayQueue`] and atomically publishing any bound replay (`F-001`, `F-042`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_mapunet_sim_trial(
+    mut world: StagedTrialWorld,
+    oracle: &mut dyn MapOracle,
+    target: &str,
+    latency: LatencyConfig,
+    seed: u64,
+    steps: u32,
+    ticks_per_step: u64,
+    replan_every_steps: u32,
+) -> Result<MapUNetSimSummary, RlError> {
+    let player_guid = world.player_guid;
+    let sim = &mut world.sim;
+    sim.set_player_guid(Some(player_guid));
+    let ticks_per_step = ticks_per_step.max(1);
+    let replan_every = replan_every_steps.max(1);
+    let shard = sim.world_summary().shard;
+
+    let (map_w, map_h) = {
+        let st = sim.host().state().borrow();
+        (st.map.width, st.map.height)
+    };
+
+    // Step 1 initial tick so `MapExplorer::reveal_area(spawn, 30.0)` populates Wilson's spawn vision.
+    sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+
+    let mut poi_memory = WitnessedPoiMemory::default();
+    let init_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        0,
+        TaskConditioning::default(),
+    )?;
+    let revealed_tiles_start = init_view.revealed_tiles.len();
+    let player_start_pos = [init_view.player.x, init_view.player.z];
+
+    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
+    obs_ring.push(sim.tick(), init_view.clone());
+    let mut latest_live_view = init_view;
+    let mut visited_branches: Vec<VisitedBranch> = Vec::new();
+    let mut last_backend = String::new();
+    let mut last_shard = String::new();
+    let mut last_top_frontier: Option<[f32; 2]> = None;
+    let mut walking_to_frontier = false;
+    let mut oracle_queries = 0u32;
+    let mut ticks_run = 1u64;
+    let mut due_buf = Vec::new();
+
+    for step in 0..steps {
+        let cur_tick = sim.tick();
+        let obs = obs_ring
+            .read_at(cur_tick)
+            .cloned()
+            .unwrap_or_else(|| latest_live_view.clone());
+        if step % replan_every == 0 || last_top_frontier.is_none() {
+            let req = MapPredictRequest::from_delayed_view(
+                shard,
+                map_w,
+                map_h,
+                &obs,
+                vec![target.to_owned()],
+            )
+            .with_visited_branches(visited_branches.clone())
+            .with_top_k(5);
+            let resp = oracle.predict(&req)?;
+            oracle_queries += 1;
+            last_backend = resp.backend.clone();
+            last_shard = resp.shard.clone();
+            let pred = resp.predictions.get(target).ok_or_else(|| {
+                RlError::MapOracle(format!(
+                    "oracle response missing requested target '{target}'"
+                ))
+            })?;
+            last_top_frontier = if let Some(best) = pred.ranked_frontiers.first() {
+                Some([best.x, best.z])
+            } else {
+                pred.peaks.first().map(|peak| [peak.x, peak.z])
+            };
+        }
+
+        if let Some([fx, fz]) = last_top_frontier {
+            let dx = fx - obs.player.x;
+            let dz = fz - obs.player.z;
+            let dist = dx.hypot(dz);
+            if dist > 1.5 {
+                rpc_queue.enqueue(
+                    cur_tick,
+                    ClientRpc::DirectWalking {
+                        dx: dx / dist,
+                        dz: dz / dist,
+                    },
+                );
+                walking_to_frontier = true;
+            } else {
+                visited_branches.push(VisitedBranch {
+                    branch_id: None,
+                    x: Some(fx),
+                    z: Some(fz),
+                    visits: Some(1.0),
+                    radius: Some(12.0),
+                });
+                last_top_frontier = None;
+                walking_to_frontier = false;
+                rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
+            }
+        } else if walking_to_frontier {
+            walking_to_frontier = false;
+            rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
+        }
+
+        for _ in 0..ticks_per_step {
+            let t = sim.tick();
+            due_buf.clear();
+            rpc_queue.drain_due(t, &mut due_buf);
+            for queued in due_buf.drain(..) {
+                dispatch_client_rpc(sim, &queued.rpc)?;
+            }
+            sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+            ticks_run += 1;
+            latest_live_view = extract_native_zero_cheat_view(
+                sim,
+                player_guid,
+                Some(&mut poi_memory),
+                0,
+                TaskConditioning::default(),
+            )?;
+            obs_ring.push(sim.tick(), latest_live_view.clone());
+        }
+    }
+
+    let end_view = extract_native_zero_cheat_view(
+        sim,
+        player_guid,
+        Some(&mut poi_memory),
+        0,
+        TaskConditioning::default(),
+    )?;
+    let player_end_pos = [end_view.player.x, end_view.player.z];
+    let travel_distance_u = (player_end_pos[0] - player_start_pos[0])
+        .hypot(player_end_pos[1] - player_start_pos[1]);
+    sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
+    let replay_path = match world.staged_replay {
+        Some(staged) => Some(staged.publish()?),
+        None => None,
+    };
+
+    Ok(MapUNetSimSummary {
+        backend: last_backend,
+        shard: last_shard,
+        target: target.to_owned(),
+        steps_run: steps,
+        ticks_run,
+        oracle_queries,
+        revealed_tiles_start,
+        revealed_tiles_end: end_view.revealed_tiles.len(),
+        witnessed_pois_end: end_view.witnessed_pois.len(),
+        player_start_pos,
+        player_end_pos,
+        travel_distance_u,
+        last_top_frontier,
+        replay_path,
+    })
+}
+
+/// Clean-room synthetic `anim.bin` v4 builder encoding exact build-`768999` clip durations
+/// (no Klei assets or textures) for real `dst_sim::Simulation` rollouts without Steam data dirs.
+pub fn build_synthetic_anim_bin(bank: &str, clips: &[(&str, u8, f32, u32)]) -> Vec<u8> {
+    let bank_hash = klei_hash(bank);
+    let total_frames: u32 = clips.iter().map(|c| c.3).sum();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"ANIM");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&total_frames.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(clips.len() as u32).to_le_bytes());
+    for &(name, facing_mask, fps, num_frames) in clips {
+        let nb = name.as_bytes();
+        buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.push(facing_mask);
+        buf.extend_from_slice(&bank_hash.to_le_bytes());
+        buf.extend_from_slice(&fps.to_le_bytes());
+        buf.extend_from_slice(&num_frames.to_le_bytes());
+        for _ in 0..num_frames {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&100.0f32.to_le_bytes());
+            buf.extend_from_slice(&100.0f32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&bank_hash.to_le_bytes());
+    buf.extend_from_slice(&(bank.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bank.as_bytes());
+    buf
+}
+
+fn populate_default_gameplay_anims(
+    host_state: &mut HostState,
+) -> Result<(), RlError> {
+    let cat = Arc::get_mut(&mut host_state.anim_catalog)
+        .ok_or_else(|| RlError::Sim("unique AnimCatalog expected".to_owned()))?;
+    type ClipDef = (&'static str, u8, f32, u32);
+    // Clean-room build-768999 clip durations covering SGwilson, SGwilsonghost, SGspider,
+    // SGminotaur, and ground items/FX for offline mode without Steam `data/anim/` (#104).
+    let banks: &[(&str, &[ClipDef])] = &[
+        (
+            "wilson",
+            &[
+                ("idle_loop", 0xff, 30.0, 66),
+                ("idle_wilson", 0xff, 30.0, 66),
+                ("hungry", 0xff, 30.0, 42),
+                ("idle_sanity_pre", 0xff, 30.0, 16),
+                ("idle_sanity_loop", 0xff, 30.0, 77),
+                ("idle_sanity_pst", 0xff, 30.0, 14),
+                ("idle_inaction", 0xff, 30.0, 77),
+                ("idle_inaction_sanity", 0xff, 30.0, 77),
+                ("idle_inaction_lunacy", 0xff, 30.0, 77),
+                ("idle_shiver_pre", 0xff, 30.0, 10),
+                ("idle_shiver_loop", 0xff, 30.0, 40),
+                ("idle_shiver_pst", 0xff, 30.0, 10),
+                ("idle_hot_pre", 0xff, 30.0, 10),
+                ("idle_hot_loop", 0xff, 30.0, 40),
+                ("idle_hot_pst", 0xff, 30.0, 10),
+                ("idle_groggy01_pre", 0xff, 30.0, 10),
+                ("idle_groggy01_loop", 0xff, 30.0, 40),
+                ("idle_groggy01_pst", 0xff, 30.0, 10),
+                ("yawn", 0xff, 30.0, 30),
+                ("spooked", 0xff, 30.0, 20),
+                ("shudder", 0xff, 30.0, 20),
+                ("run_pre", 0xff, 30.0, 4),
+                ("run_loop", 0xff, 30.0, 16),
+                ("run_pst", 0xff, 30.0, 8),
+                ("walk_pre", 0xff, 30.0, 4),
+                ("walk_loop", 0xff, 30.0, 16),
+                ("walk_pst", 0xff, 30.0, 8),
+                ("atk_pre", 0xff, 30.0, 6),
+                ("atk", 0xff, 30.0, 19),
+                ("atk_recoil", 0xff, 30.0, 12),
+                ("punch", 0xff, 30.0, 31),
+                ("punch_a", 0xff, 30.0, 18),
+                ("punch_b", 0xff, 30.0, 18),
+                ("punch_c", 0xff, 30.0, 18),
+                ("toolpunch", 0xff, 30.0, 18),
+                ("chop_pre", 0xff, 30.0, 14),
+                ("chop_loop", 0xff, 30.0, 26),
+                ("pickaxe_pre", 0xff, 30.0, 14),
+                ("pickaxe_loop", 0xff, 30.0, 20),
+                ("pickaxe_pst", 0xff, 30.0, 10),
+                ("pickaxe_recoil", 0xff, 30.0, 12),
+                ("shovel_pre", 0xff, 30.0, 12),
+                ("shovel_loop", 0xff, 30.0, 20),
+                ("shovel_pst", 0xff, 30.0, 10),
+                ("whip_pre", 0xff, 30.0, 6),
+                ("whip", 0xff, 30.0, 20),
+                ("quick_eat_pre", 0xff, 30.0, 12),
+                ("quick_eat", 0xff, 30.0, 12),
+                ("eat_pre", 0xff, 30.0, 8),
+                ("eat", 0xff, 30.0, 98),
+                ("item_hat", 0xff, 30.0, 16),
+                ("item_in", 0xff, 30.0, 16),
+                ("item_out", 0xff, 30.0, 16),
+                ("pickup", 0xff, 30.0, 5),
+                ("pickup_pst", 0xff, 30.0, 10),
+                ("give", 0xff, 30.0, 10),
+                ("give_pst", 0xff, 30.0, 10),
+                ("give_equipped", 0xff, 30.0, 10),
+                ("give_equipped_pst", 0xff, 30.0, 10),
+                ("doshortaction", 0xff, 30.0, 12),
+                ("dolongaction", 0xff, 30.0, 24),
+                ("action_uniqueitem_pre", 0xff, 30.0, 8),
+                ("useitem_pre", 0xff, 30.0, 8),
+                ("useitem_pst", 0xff, 30.0, 10),
+                ("useitem_dir_pre", 0xff, 30.0, 8),
+                ("useitem_dir_pst", 0xff, 30.0, 10),
+                ("build_pre", 0xff, 30.0, 10),
+                ("build_loop", 0xff, 30.0, 24),
+                ("build_pst", 0xff, 30.0, 12),
+                ("dial_loop", 0xff, 30.0, 52),
+                ("flute", 0xff, 30.0, 36),
+                ("throw_pre", 0xff, 30.0, 8),
+                ("throw", 0xff, 30.0, 16),
+                ("deploytoss_pre", 0xff, 30.0, 8),
+                ("deploytoss", 0xff, 30.0, 16),
+                ("light_fire", 0xff, 30.0, 16),
+                ("light_fire_pst", 0xff, 30.0, 12),
+                ("research", 0xff, 30.0, 24),
+                ("hit", 0xff, 30.0, 21),
+                ("hit_darkness", 0xff, 30.0, 21),
+                ("hit_goo", 0xff, 30.0, 20),
+                ("frozen", 0xff, 30.0, 20),
+                ("frozen_loop_pst", 0xff, 30.0, 12),
+                ("shock", 0xff, 30.0, 16),
+                ("shock_pst", 0xff, 30.0, 12),
+                ("death", 0xff, 30.0, 55),
+                ("death2", 0xff, 30.0, 55),
+                ("death2_idle", 0xff, 30.0, 20),
+                ("corpse", 0xff, 30.0, 20),
+                ("corpse_hit", 0xff, 30.0, 12),
+                ("corpse_revive", 0xff, 30.0, 24),
+                ("wakeup", 0xff, 30.0, 24),
+                ("rebirth", 0xff, 30.0, 30),
+            ],
+        ),
+        (
+            "ghost",
+            &[
+                ("appear", 0xff, 30.0, 22),
+                ("idle", 0xff, 30.0, 40),
+                ("hit", 0xff, 30.0, 14),
+                ("dissipate", 0xff, 30.0, 20),
+            ],
+        ),
+        (
+            "spider",
+            &[
+                ("idle", 0xff, 30.0, 2),
+                ("walk_pre", 0xff, 30.0, 6),
+                ("walk_loop", 0xff, 30.0, 17),
+                ("walk_pst", 0xff, 30.0, 7),
+                ("atk", 0xff, 30.0, 43),
+                ("warrior_atk", 0xff, 30.0, 43),
+                ("jump", 0xff, 30.0, 20),
+                ("hit", 0xff, 30.0, 16),
+                ("death", 0xff, 30.0, 27),
+                ("taunt", 0xff, 30.0, 31),
+                ("cower", 0xff, 30.0, 20),
+                ("cower_pre", 0xff, 30.0, 8),
+                ("cower_loop", 0xff, 30.0, 20),
+                ("cower_pst", 0xff, 30.0, 8),
+                ("hide", 0xff, 30.0, 12),
+                ("hide_loop", 0xff, 30.0, 20),
+                ("unhide", 0xff, 30.0, 12),
+                ("hit_shield", 0xff, 30.0, 10),
+                ("heal", 0xff, 30.0, 20),
+                ("sleep_pre", 0xff, 30.0, 12),
+                ("sleep_loop", 0xff, 30.0, 24),
+                ("sleep_pst", 0xff, 30.0, 12),
+                ("eat", 0xff, 30.0, 12),
+                ("eat_pre", 0xff, 30.0, 8),
+                ("eat_loop", 0xff, 30.0, 18),
+                ("eat_pst", 0xff, 30.0, 8),
+            ],
+        ),
+        (
+            "rook",
+            &[
+                ("idle", 0xff, 30.0, 68),
+                ("walk_pre", 0xff, 30.0, 4),
+                ("walk_loop", 0xff, 30.0, 20),
+                ("walk_pst", 0xff, 30.0, 9),
+                ("run_pre", 0xff, 30.0, 4),
+                ("run_loop", 0xff, 30.0, 16),
+                ("run_pst", 0xff, 30.0, 8),
+                ("atk_pre", 0xff, 30.0, 7),
+                ("paw_loop", 0xff, 30.0, 19),
+                ("atk", 0xff, 30.0, 7),
+                ("gore", 0xff, 30.0, 18),
+                ("bite", 0xff, 30.0, 31),
+                ("hit", 0xff, 30.0, 11),
+                ("taunt", 0xff, 30.0, 40),
+                ("jump_atk_pre", 0xff, 30.0, 44),
+                ("jump_atk_loop", 0xff, 30.0, 15),
+                ("jump_atk_pst", 0xff, 30.0, 22),
+                ("stun_pre", 0xff, 30.0, 15),
+                ("stun_jump_pre", 0xff, 30.0, 14),
+                ("stun_loop", 0xff, 30.0, 28),
+                ("stun_hit", 0xff, 30.0, 11),
+                ("stun_pst", 0xff, 30.0, 74),
+                ("sleep_pre", 0xff, 30.0, 12),
+                ("sleep_loop", 0xff, 30.0, 24),
+                ("sleep_pst", 0xff, 30.0, 12),
+                ("death", 0xff, 30.0, 18),
+            ],
+        ),
+        (
+            "pillar_ruins",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_cave",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_cave_rock",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_algae",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "pillar_stalactite",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "evergreen_short",
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("chop_short", 0xff, 30.0, 14),
+                ("fallleft_short", 0xff, 30.0, 37),
+                ("fallright_short", 0xff, 30.0, 37),
+                ("stump_short", 0xff, 30.0, 5),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 10),
+            ],
+        ),
+        (
+            "evergreen_new",
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 10),
+            ],
+        ),
+        (
+            "evergreen_new_2",
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("sway2_loop_short", 0xff, 30.0, 79),
+                ("sway1_loop_normal", 0xff, 30.0, 79),
+                ("sway2_loop_normal", 0xff, 30.0, 79),
+                ("sway1_loop_tall", 0xff, 30.0, 79),
+                ("sway2_loop_tall", 0xff, 30.0, 79),
+                ("idle_old", 0xff, 30.0, 10),
+            ],
+        ),
+        ("lantern", &[("idle_off", 0xff, 30.0, 2), ("idle_on", 0xff, 30.0, 10)]),
+        ("axe", &[("idle", 0xff, 30.0, 2)]),
+        ("spear", &[("idle", 0xff, 30.0, 2)]),
+        ("ham_bat", &[("idle", 0xff, 30.0, 2)]),
+        ("armor_wood", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        ("footballhat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        ("molehat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
+        (
+            "spider_cocoon",
+            &[
+                ("grow_sac_to_small", 0xff, 30.0, 12),
+                ("grow_small_to_medium", 0xff, 30.0, 12),
+                ("grow_medium_to_large", 0xff, 30.0, 12),
+                ("grow_small_to_med", 0xff, 30.0, 12),
+                ("grow_med_to_large", 0xff, 30.0, 12),
+                ("cocoon_small", 0xff, 30.0, 4),
+                ("cocoon_medium", 0xff, 30.0, 4),
+                ("cocoon_large", 0xff, 30.0, 4),
+                ("cocoon_small_hit", 0xff, 30.0, 8),
+                ("cocoon_medium_hit", 0xff, 30.0, 8),
+                ("cocoon_large_hit", 0xff, 30.0, 8),
+                ("cocoon_small_hit_combat", 0xff, 30.0, 8),
+                ("cocoon_medium_hit_combat", 0xff, 30.0, 8),
+                ("cocoon_large_hit_combat", 0xff, 30.0, 8),
+                ("cocoon_enter", 0xff, 30.0, 8),
+                ("cocoon_sleep_loop", 0xff, 30.0, 12),
+                ("cocoon_dead", 0xff, 30.0, 4),
+            ],
+        ),
+        (
+            "campfire_fire",
+            &[
+                ("level1", 0xff, 30.0, 12),
+                ("level2", 0xff, 30.0, 12),
+                ("level3", 0xff, 30.0, 12),
+                ("level4", 0xff, 30.0, 12),
+            ],
+        ),
+        (
+            "ferns",
+            &[
+                ("f1", 0xff, 30.0, 4),
+                ("f2", 0xff, 30.0, 4),
+                ("f3", 0xff, 30.0, 4),
+                ("f4", 0xff, 30.0, 4),
+                ("f5", 0xff, 30.0, 4),
+                ("f6", 0xff, 30.0, 4),
+                ("f7", 0xff, 30.0, 4),
+                ("f8", 0xff, 30.0, 4),
+                ("f9", 0xff, 30.0, 4),
+                ("f10", 0xff, 30.0, 4),
+            ],
+        ),
+        ("torch", &[("idle", 0xff, 30.0, 2)]),
+        ("bulb", &[("idle", 0xff, 30.0, 4)]),
+        ("pickaxe", &[("idle", 0xff, 30.0, 2)]),
+        ("campfire", &[("idle", 0xff, 30.0, 4), ("dead", 0xff, 30.0, 2)]),
+        ("log", &[("idle", 0xff, 30.0, 4)]),
+        ("carrot", &[("idle", 0xff, 30.0, 4)]),
+        ("monstermeat", &[("idle", 0xff, 30.0, 4)]),
+        ("monster_meat", &[("idle", 0xff, 30.0, 4)]),
+        ("meat_monster", &[("idle", 0xff, 30.0, 4)]),
+        ("silk", &[("idle", 0xff, 30.0, 4)]),
+        ("spider_gland", &[("idle", 0xff, 30.0, 4)]),
+        ("pinecone", &[("idle", 0xff, 30.0, 4)]),
+        ("twigs", &[("idle", 0xff, 30.0, 4)]),
+        ("cutgrass", &[("idle", 0xff, 30.0, 4)]),
+        ("goldnugget", &[("idle", 0xff, 30.0, 4), ("sparkle", 0xff, 30.0, 12)]),
+        ("groundpound_fx", &[("idle", 0xff, 30.0, 16)]),
+        ("bearger_ring_fx", &[("idle", 0xff, 30.0, 16)]),
+        ("bearger_ground_fx", &[("idle", 0xff, 30.0, 12)]),
+        ("rook_rhino_blood_big_fx", &[("blood_drop", 0xff, 30.0, 12)]),
+        ("pine_needles", &[("chop", 0xff, 30.0, 12)]),
+        ("small_puff", &[("puff", 0xff, 30.0, 12)]),
+        ("minotaur_horn", &[("idle", 0xff, 30.0, 4)]),
+        ("chest", &[("closed", 0xff, 30.0, 4), ("open", 0xff, 30.0, 4)]),
+        ("grass", &[("idle", 0xff, 30.0, 30), ("picked", 0xff, 30.0, 4)]),
+        ("sapling", &[("sway", 0xff, 30.0, 30), ("empty", 0xff, 30.0, 4)]),
+        ("flint", &[("idle", 0xff, 30.0, 4), ("sparkle", 0xff, 30.0, 12)]),
+        ("rocks", &[("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4), ("idle", 0xff, 30.0, 4)]),
+        ("rock", &[("full", 0xff, 30.0, 4), ("med", 0xff, 30.0, 4), ("low", 0xff, 30.0, 4), ("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4), ("idle", 0xff, 30.0, 4)]),
+        ("pig_house", &[("idle", 0xff, 30.0, 4), ("lit", 0xff, 30.0, 4)]),
+        ("pig_king", &[("idle", 0xff, 30.0, 40), ("sleep_loop", 0xff, 30.0, 40)]),
+    ];
+    for &(bank, clips) in banks {
+        let bin = build_synthetic_anim_bin(bank, clips);
+        cat.insert_anim_bin(&bin)
+            .map_err(|e| RlError::Sim(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn load_real_anim_catalog_from_dir(dir: &Path, label: &str) -> Result<Arc<AnimCatalog>, RlError> {
+    if !dir.is_dir() {
+        return Err(RlError::Sim(format!(
+            "{label} ({}) does not exist or is not a directory",
+            dir.display()
+        )));
+    }
+    let cat = AnimCatalog::load_from_dst_data_dir(dir, false).map_err(|e| {
+        RlError::Sim(format!(
+            "failed loading real DST anim catalog from {label} ({}): {e}",
+            dir.display()
+        ))
+    })?;
+    if cat.stats().total_clips == 0 {
+        return Err(RlError::Sim(format!(
+            "no DST animation clips found under {label} ({}) — expected <data_dir>/anim/*.zip or databundles/anim_dynamic.zip",
+            dir.display()
+        )));
+    }
+    Ok(Arc::new(cat))
+}
+
+/// Resolves an [`AnimCatalog`] for `dst-rl` simulation trials (`#104`, `F-053`).
+///
+/// Priority:
+/// 1. Explicit `data_dir` (`--data-dir`) — loads real Steam `data/anim/` and fails loudly on error
+///    or if zero animation clips are found.
+/// 2. `DST_DATA_DIR` environment variable — loads real Steam `data/anim/` and fails loudly on error
+///    or if zero animation clips are found.
+/// 3. If `require_real_anims` is `true` (e.g., `DST_REQUIRE_LIVE_TESTS=1`), tries the standard
+///    macOS Steam install directory under `HOME`, and returns `Err` instead of falling back to
+///    synthetic fixtures if no readable `data/anim/` directory is available.
+/// 4. Offline clean-room fixture catalog covering `SGwilson`, `SGwilsonghost`, `SGspider`,
+///    `SGminotaur`, and common items/FX.
+pub fn load_rl_anim_catalog(
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    seed: u64,
+    shard: ShardKind,
+) -> Result<Arc<AnimCatalog>, RlError> {
+    if let Some(dir) = data_dir {
+        return load_real_anim_catalog_from_dir(dir, "--data-dir");
+    }
+    if let Some(env_dir) = std::env::var_os("DST_DATA_DIR").filter(|s| !s.is_empty()) {
+        let pb = PathBuf::from(env_dir);
+        return load_real_anim_catalog_from_dir(&pb, "DST_DATA_DIR");
+    }
+    if require_real_anims {
+        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+            let mac_data = PathBuf::from(home).join(
+                "Library/Application Support/Steam/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data",
+            );
+            if mac_data.join("anim").is_dir() {
+                return load_real_anim_catalog_from_dir(
+                    &mac_data,
+                    "DST_REQUIRE_LIVE_TESTS Steam data dir",
+                );
+            }
+        }
+        return Err(RlError::Sim(
+            "DST_REQUIRE_LIVE_TESTS=1 requires a readable DST data/anim directory (set DST_DATA_DIR); refusing synthetic anim fallback"
+                .to_owned(),
+        ));
+    }
+    let mut anim_holder = HostState::new(seed, shard);
+    populate_default_gameplay_anims(&mut anim_holder)?;
+    Ok(anim_holder.anim_catalog)
+}
+
+/// Boots a real authoritative `dst_sim::Simulation` for one of the four built-in
+/// [`NativeScenario`] environments (`OverworldSurvival`, `SpiderCombat`, `CavesSurvival`,
+/// `AncientGuardian`) from unmodified `scripts.zip`, returning an owning [`StagedTrialWorld`]
+/// that binds replay staging to this exact simulation lifecycle (`F-001`, `F-031`, `F-042`).
+pub fn spawn_native_sim_world(
+    scenario: NativeScenario,
+    scripts_zip: &Path,
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<StagedTrialWorld, RlError> {
+    // F-001: Validate replay destination BEFORE opening/loading anything or creating staging dirs.
+    let mut protected_inputs: Vec<(&str, &Path)> = vec![("--scripts-zip", scripts_zip)];
+    if let Some(dd) = data_dir {
+        protected_inputs.push(("--data-dir", dd));
+    }
+    if let Some(ref dest) = replay_path {
+        check_replay_destination_no_clobber(dest, &protected_inputs)?;
+    }
+
+    let shard = scenario.shard();
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, shard)?;
+
+    let staged_replay = match replay_path {
+        Some(dest) => Some(StagedReplay::create(dest, &protected_inputs)?),
+        None => None,
+    };
+
+    let (default_tile, ambient_rgb) = match shard {
+        ShardKind::Caves => (world_tiles::TILES, Some([0.0, 0.0, 0.0])),
+        _ => (world_tiles::GRASS, Some([0.84524, 0.84524, 0.84524])),
+    };
+    let cfg = SimConfig {
+        world: WorldInput::EmptyFlat {
+            shard,
+            width: 128,
+            height: 128,
+            default_tile,
+        },
+        seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        ambient_rgb,
+        auto_reveal_minimap: true,
+        record_replay: staged_replay.as_ref().map(|s| s.staged_path().to_path_buf()),
+        replay_label: format!("native_v1_{}", scenario.id()),
+        scenario_id: scenario.id().to_owned(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
+    let (wilson_guid, wake_guids, ground_light_guid): (u32, Vec<u32>, u32) = match scenario {
+        NativeScenario::OverworldSurvival => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local function req(pref)
+                    local e = SpawnPrefab(pref)
+                    assert(e and e:IsValid(), "overworld_survival failed to spawn required prefab '" .. pref .. "'")
+                    return e
+                end
+                local w = req("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                if w.components.inventory and not w.components.inventory.isopen then
+                    w.components.inventory:Open()
+                end
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+
+                local axe = req("axe")
+                assert(w.components.inventory:GiveItem(axe), "overworld_survival failed to give axe")
+                w.components.inventory:Equip(axe)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == axe, "overworld_survival failed to equip axe")
+                assert(w.components.inventory:GiveItem(req("twigs")), "overworld_survival failed to give twigs")
+                assert(w.components.inventory:GiveItem(req("cutgrass")), "overworld_survival failed to give cutgrass")
+
+                local wake = {}
+                local function put(pref, x, z)
+                    local e = req(pref)
+                    e.Transform:SetPosition(x, 0, z)
+                    wake[#wake + 1] = e.GUID
+                    return e
+                end
+                put("evergreen", 6.0, 2.0)
+                put("sapling", -5.0, 3.0)
+                put("grass", -4.0, -4.0)
+                put("flint", 3.0, -3.0)
+                put("carrot", 2.5, 2.5)
+                put("rocks", -8.0, 1.0)
+                put("spider", 18.0, 6.0)
+                return w.GUID, wake, 0
+                "#,
+            )
+            .call(())?,
+        NativeScenario::SpiderCombat => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local function req(pref)
+                    local e = SpawnPrefab(pref)
+                    assert(e and e:IsValid(), "spider_combat failed to spawn required prefab '" .. pref .. "'")
+                    return e
+                end
+                local w = req("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                if w.components.inventory and not w.components.inventory.isopen then
+                    w.components.inventory:Open()
+                end
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+
+                local axe = req("axe")
+                local armor = req("armorwood")
+                local hat = req("footballhat")
+                local carrot = req("carrot")
+                assert(w.components.inventory:GiveItem(axe), "spider_combat failed to give axe")
+                w.components.inventory:Equip(axe)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == axe, "spider_combat failed to equip axe")
+                assert(w.components.inventory:GiveItem(armor), "spider_combat failed to give armorwood")
+                w.components.inventory:Equip(armor)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.BODY) == armor, "spider_combat failed to equip armorwood")
+                assert(w.components.inventory:GiveItem(hat), "spider_combat failed to give footballhat")
+                w.components.inventory:Equip(hat)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.HEAD) == hat, "spider_combat failed to equip footballhat")
+                assert(w.components.inventory:GiveItem(carrot), "spider_combat failed to give carrot")
+
+                local spider = req("spider")
+                spider.Transform:SetPosition(7.0, 0, 0.5)
+                spider.components.combat:SetTarget(w)
+
+                w:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
+                end)
+                spider:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "attacked", string.format("hp=%.1f", spider.components.health.currenthealth))
+                end)
+                spider:ListenForEvent("death", function()
+                    _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "death", "")
+                end)
+                return w.GUID, { spider.GUID }, 0
+                "#,
+            )
+            .call(())?,
+        NativeScenario::CavesSurvival => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local function req(pref)
+                    local e = SpawnPrefab(pref)
+                    assert(e and e:IsValid(), "caves_survival failed to spawn required prefab '" .. pref .. "'")
+                    return e
+                end
+                local w = req("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                if w.components.inventory and not w.components.inventory.isopen then
+                    w.components.inventory:Open()
+                end
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+
+                local lantern = req("lantern")
+                assert(w.components.inventory:GiveItem(lantern), "caves_survival failed to give lantern")
+                w.components.inventory:Equip(lantern)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == lantern, "caves_survival failed to equip lantern")
+                assert(lantern.components.machine, "caves_survival lantern missing machine component")
+                if not lantern.components.machine:IsOn() then
+                    lantern.components.machine:TurnOn()
+                end
+                assert(w.components.inventory:GiveItem(req("lightbulb")), "caves_survival failed to give lightbulb")
+                assert(w.components.inventory:GiveItem(req("axe")), "caves_survival failed to give axe")
+
+                local wake = {}
+                for _, spec in ipairs({ {"pillar_cave", 7.0, 7.0}, {"rocks", -6.0, 2.0}, {"spider", 16.0, 0.0} }) do
+                    local e = req(spec[1])
+                    e.Transform:SetPosition(spec[2], 0, spec[3])
+                    wake[#wake + 1] = e.GUID
+                end
+                return w.GUID, wake, 0
+                "#,
+            )
+            .call(())?,
+        NativeScenario::AncientGuardian => sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local function req(pref)
+                    local e = SpawnPrefab(pref)
+                    assert(e and e:IsValid(), "ancient_guardian failed to spawn required prefab '" .. pref .. "'")
+                    return e
+                end
+                local w = req("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                if w.components.inventory and not w.components.inventory.isopen then
+                    w.components.inventory:Open()
+                end
+                w.components.health:SetCurrentHealth(150)
+                w.components.hunger:SetCurrent(150)
+                w.components.sanity:SetCurrent(200)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+
+                local hambat = req("hambat")
+                local hat = req("footballhat")
+                local lantern_inv = req("lantern")
+                local bulb = req("lightbulb")
+                assert(w.components.inventory:GiveItem(hambat), "ancient_guardian failed to give hambat")
+                w.components.inventory:Equip(hambat)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == hambat, "ancient_guardian failed to equip hambat")
+                assert(w.components.inventory:GiveItem(hat), "ancient_guardian failed to give footballhat")
+                w.components.inventory:Equip(hat)
+                assert(w.components.inventory:GetEquippedItem(EQUIPSLOTS.HEAD) == hat, "ancient_guardian failed to equip footballhat")
+                assert(w.components.inventory:GiveItem(lantern_inv), "ancient_guardian failed to give lantern")
+                assert(w.components.inventory:GiveItem(bulb), "ancient_guardian failed to give lightbulb")
+
+                local ground_lantern = req("lantern")
+                ground_lantern.Transform:SetPosition(-2.0, 0, 0)
+                assert(ground_lantern.components.machine, "ancient_guardian ground lantern missing machine component")
+                if not ground_lantern.components.machine:IsOn() then
+                    ground_lantern.components.machine:TurnOn()
+                end
+                local gl_light = (ground_lantern._light and ground_lantern._light:IsValid() and ground_lantern._light.GUID) or ground_lantern.GUID
+
+                local ag = req("minotaur")
+                ag.Transform:SetPosition(11.0, 0, 0)
+                ag.components.combat:SetTarget(w)
+
+                local wake = { ag.GUID, ground_lantern.GUID }
+                for _, pt in ipairs({ {8, 8}, {8, -8}, {-8, 8}, {-8, -8} }) do
+                    local p = req("pillar_ruins")
+                    p.Transform:SetPosition(pt[1], 0, pt[2])
+                    wake[#wake + 1] = p.GUID
+                end
+
+                w:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
+                end)
+                ag:ListenForEvent("attacked", function()
+                    _DST_SIM_TRACE_EVENT(ag.GUID, "minotaur", "attacked", string.format("hp=%.1f", ag.components.health.currenthealth))
+                end)
+                return w.GUID, wake, gl_light
+                "#,
+            )
+            .call(())?,
+    };
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    for g in wake_guids {
+        sim.wake_entity(Guid(g))?;
+    }
+    sync_enabled_light_emitters(&sim);
+
+    // F-031: Verify essential scenario light emitters are genuinely enabled in Rust LightWorld.
+    if scenario == NativeScenario::CavesSurvival {
+        let (lit, lguid) = observe_wilson_lantern_state(&sim, pg)?;
+        if !lit || lguid.is_none() {
+            return Err(RlError::Sim(
+                "caves_survival equipped lantern failed to enable a positive-radius Rust light emitter"
+                    .to_owned(),
+            ));
+        }
+    } else if scenario == NativeScenario::AncientGuardian {
+        let glg = Guid(ground_light_guid);
+        let st = sim.host().state().borrow();
+        let has_gl = st.lights.emitters().iter().any(|em| {
+            em.enabled
+                && em.calculated_radius() > 0.0
+                && (em.guid == glg
+                    || st
+                        .entities
+                        .get(em.guid)
+                        .is_some_and(|r| r.valid && r.parent == Some(glg)))
+        });
+        if !has_gl {
+            return Err(RlError::Sim(
+                "ancient_guardian ground lantern failed to enable a positive-radius Rust light emitter"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    Ok(StagedTrialWorld {
+        sim,
+        player_guid: pg,
+        staged_replay,
+    })
+}
+
+/// Boots a real Overworld/Caves `.npz` `dst_sim::Simulation` with `wilson` at world spawn and
+/// `auto_reveal_minimap = true` for fog-gated MapUNet exploration trials (`F-001`, `F-042`).
+pub fn spawn_mapunet_sim_world(
+    scripts_zip: &Path,
+    npz_path: &Path,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<StagedTrialWorld, RlError> {
+    spawn_mapunet_sim_world_with_options(scripts_zip, None, false, npz_path, seed, replay_path)
+}
+
+/// Same as [`spawn_mapunet_sim_world`], accepting an optional real DST `data/` directory and
+/// strict `require_real_anims` flag (`#104`, `F-053`, `F-001`, `F-042`).
+pub fn spawn_mapunet_sim_world_with_options(
+    scripts_zip: &Path,
+    data_dir: Option<&Path>,
+    require_real_anims: bool,
+    npz_path: &Path,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<StagedTrialWorld, RlError> {
+    // F-001: Protect --scripts-zip, --npz, optional --data-dir, and any existing destination BEFORE opening anything.
+    let mut protected_inputs: Vec<(&str, &Path)> = vec![
+        ("--scripts-zip", scripts_zip),
+        ("--npz", npz_path),
+    ];
+    if let Some(dd) = data_dir {
+        protected_inputs.push(("--data-dir", dd));
+    }
+    if let Some(ref dest) = replay_path {
+        check_replay_destination_no_clobber(dest, &protected_inputs)?;
+    }
+
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let anim_catalog = load_rl_anim_catalog(data_dir, require_real_anims, seed, ShardKind::Surface)?;
+
+    let staged_replay = match replay_path {
+        Some(dest) => Some(StagedReplay::create(dest, &protected_inputs)?),
+        None => None,
+    };
+
+    let cfg = SimConfig {
+        world: WorldInput::Source(WorldSource::MapDatasetNpz {
+            npz_path: npz_path.to_path_buf(),
+            seed,
+        }),
+        seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        population_mode: SimPopulationMode::FullShard,
+        auto_reveal_minimap: true,
+        record_replay: staged_replay.as_ref().map(|s| s.staged_path().to_path_buf()),
+        replay_label: "rl_mapunet_explore".to_owned(),
+        scenario_id: "mapunet_frontier".to_owned(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::new(cfg, scripts, anim_catalog)?;
+    let spawn = sim.world_summary().spawn_pos;
+    let is_caves = matches!(sim.world_summary().shard, ShardKind::Caves);
+    let wilson_guid: u32 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local sx, sz, is_caves = ...
+            local w = SpawnPrefab("wilson")
+            assert(w, "failed to spawn wilson")
+            w.Transform:SetPosition(sx, 0, sz)
+            if w.components.inventory and not w.components.inventory.isopen then
+                w.components.inventory:Open()
+            end
+            table.insert(AllPlayers, w)
+            ThePlayer = w
+            -- #61 Bug #2: Equip a lit lantern in Caves exploration so Charlie does not kill Wilson.
+            if is_caves then
+                local lantern = SpawnPrefab("lantern")
+                assert(lantern and lantern:IsValid(), "mapunet caves exploration failed to spawn lantern")
+                assert(w.components.inventory:GiveItem(lantern), "mapunet caves exploration failed to give lantern")
+                w.components.inventory:Equip(lantern)
+                assert(lantern.components.machine, "mapunet caves lantern missing machine component")
+                if not lantern.components.machine:IsOn() then
+                    lantern.components.machine:TurnOn()
+                end
+            end
+            return w.GUID
+            "#,
+        )
+        .call((spawn.x as f64, spawn.z as f64, is_caves))?;
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    sync_enabled_light_emitters(&sim);
+    Ok(StagedTrialWorld {
+        sim,
+        player_guid: pg,
+        staged_replay,
+    })
+}
+
+/// Entity hydration scope when loading a real DST Overworld or Caves session save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SavePopulationMode {
+    /// Crop saved entities to a circular bubble of `roi_radius` around the spawn/player anchor.
+    Roi,
+    /// Hydrate all saved entities across the entire shard.
+    Full,
+}
+
+/// Configuration for [`run_dst_save_session`], opening a real DST world snapshot (and optional
+/// `SerializeUserSession` player file) strictly read-only inside `dst_sim::Simulation`.
+#[derive(Clone, Debug)]
+pub struct DstSaveRunConfig {
+    pub save_path: PathBuf,
+    pub player_path: Option<PathBuf>,
+    pub shard: ShardKind,
+    pub scripts_zip: PathBuf,
+    pub data_dir: Option<PathBuf>,
+    pub require_real_anims: bool,
+    pub population: SavePopulationMode,
+    pub roi_radius: f32,
+    pub steps: u32,
+    pub seed: u64,
+    pub equip_lantern: bool,
+    pub replay_path: Option<PathBuf>,
+}
+
+/// Structured report returned by [`run_dst_save_session`].
+#[derive(Clone, Debug)]
+pub struct DstSaveRunSummary {
+    pub shard: ShardKind,
+    pub width: u32,
+    pub height: u32,
+    pub session_identifier: String,
+    pub world_cycles: u32,
+    pub world_phase: String,
+    pub world_season: String,
+    pub total_source_entities: usize,
+    pub cropped_source_entities: usize,
+    pub hydrated_entities: usize,
+    pub full_prefabs: usize,
+    pub lightweight_records: usize,
+    pub player_session_loaded: bool,
+    /// `true` only when the world snapshot has a non-empty `session_identifier` AND at least one
+    /// `MapExplorer` record in the player file matched it (`F-003`, `F-004`).
+    pub player_session_identity_verified: bool,
+    /// Decoded source prefab from the player session Lua record (e.g. `"wilson"`, `"wendy"`).
+    pub player_prefab: Option<String>,
+    /// Actual actor prefab spawned in `Simulation` for read-only inspection (currently `"wilson"`).
+    pub spawned_prefab: String,
+    /// Finite `data.health.health` value decoded from the player session, if present.
+    pub player_saved_hp: Option<f32>,
+    /// `true` when the player session indicates a dead/ghost survivor (`is_ghost == true` or
+    /// `player_saved_hp <= 0.0`). Inspection falls back to a fresh alive Wilson and sets
+    /// `player_hp_restored = false` (`F-012`).
+    pub player_saved_is_ghost: bool,
+    /// `true` when a positive finite saved HP was applied to Wilson (clamped to `maxhealth`).
+    pub player_hp_restored: bool,
+    pub recorded_maps_total: usize,
+    pub recorded_maps_matched: usize,
+    pub recorded_maps_unmatched: usize,
+    pub recorded_map_inflated_bytes: usize,
+    pub restored_fog_tiles: u32,
+    pub seeable_tiles_start: u32,
+    pub seeable_tiles_end: u32,
+    pub player_start_pos: [f32; 3],
+    pub player_end_pos: [f32; 3],
+    pub player_start_hp: f32,
+    pub player_end_hp: f32,
+    /// Final observed state at the end of the run: `true` iff Wilson's `EQUIPSLOTS.HANDS` holds a
+    /// valid `"lantern"` AND an enabled Rust light emitter with positive radius is attached to
+    /// that lantern (`F-009`).
+    pub lantern_equipped: bool,
+    /// Final observed GUID of Wilson's active lantern light emitter (the lantern itself or its
+    /// attached `_light` child), if active (`F-009`).
+    pub lantern_light_guid: Option<Guid>,
+    pub ticks_run: u32,
+    pub replay_path: Option<PathBuf>,
+}
+
+struct ParsedPlayerMeta {
+    prefab: String,
+    pos: Option<Vec3>,
+    health: Option<f32>,
+    is_ghost: bool,
+}
+
+fn parse_strict_finite_lua_f32(val: &str, field: &str) -> Result<f32, RlError> {
+    let parsed = lua_table::parse_lua_f32(val)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            RlError::InvalidArg(format!(
+                "player session field '{field}' must be a finite number, got {val:?}"
+            ))
+        })?;
+    Ok(parsed)
+}
+
+/// If `src[start..]` begins with a Lua long-bracket string opener (`[[` or `[=[`...), returns
+/// `Ok(Some(end_index))` right after the matching closing bracket, or `Err` if unterminated.
+/// Returns `Ok(None)` if `src[start..]` is not a long-bracket opener (e.g. `[1]` or `["k"]`) (`F-026`).
+fn skip_lua_long_string(src: &str, start: usize, ctx: &str) -> Result<Option<usize>, RlError> {
+    let bytes = src.as_bytes();
+    if bytes.get(start) != Some(&b'[') {
+        return Ok(None);
+    }
+    let mut eq_count = 0usize;
+    let mut k = start + 1;
+    while bytes.get(k) == Some(&b'=') {
+        eq_count += 1;
+        k += 1;
+    }
+    if bytes.get(k) != Some(&b'[') {
+        return Ok(None);
+    }
+    let close_pat = format!("]{}]", "=".repeat(eq_count));
+    let body_start = k + 1;
+    let Some(rel_end) = src[body_start..].find(&close_pat) else {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: unterminated long-bracket string literal"
+        )));
+    };
+    Ok(Some(body_start + rel_end + close_pat.len()))
+}
+
+/// Strips Lua line (`-- ...`) and long-bracket (`--[[ ... ]]`, `--[=[ ... ]=]`) comments outside
+/// BOTH quoted string literals AND long-bracket string literals (`[[...]]`, `[=[...]=]`), while
+/// rejecting unterminated block comments or long-bracket strings (`F-006`, `F-026`).
+fn strip_lua_comments(src: &str) -> Result<String, RlError> {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_str = false;
+    let mut quote = b'"';
+    let mut esc = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                in_str = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = true;
+            quote = b;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        // F-026: Preserve Lua long-bracket strings verbatim so `--` inside `[[...]]` never
+        // starts a comment and swallows subsequent fields!
+        if b == b'[' {
+            if let Some(end_idx) =
+                skip_lua_long_string(src, i, "player session Lua payload")?
+            {
+                out.push_str(&src[i..end_idx]);
+                i = end_idx;
+                continue;
+            }
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let after_dashes = i + 2;
+            // Check for long-bracket block comment `--[=[ ... ]=]`.
+            if bytes.get(after_dashes) == Some(&b'[') {
+                if let Some(end_idx) =
+                    skip_lua_long_string(src, after_dashes, "player session Lua block comment")?
+                {
+                    out.push(' ');
+                    i = end_idx;
+                    continue;
+                }
+            }
+            // Single-line comment: consume until newline (preserving `\n`).
+            i = after_dashes;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+/// Maximum nested Lua table depth allowed in non-executing player session validation (`F-026`).
+const MAX_PLAYER_LUA_DEPTH: usize = 64;
+
+/// Strictly parses a single quoted Lua string literal (`"..."` or `'...'`), handling standard
+/// escapes and Lua `%q` 1-3 digit decimal escapes (`\0`..`\255`), while rejecting unclosed quotes,
+/// unescaped newlines, or ANY trailing tokens such as concatenation (`"wilson" .. "extra"`) (`F-006`).
+fn parse_strict_lua_string(val: &str, field: &str) -> Result<String, RlError> {
+    let t = val.trim();
+    let bytes = t.as_bytes();
+    let Some(&quote) = bytes.first() else {
+        return Err(RlError::InvalidArg(format!(
+            "{field} must be a quoted string literal, got empty value"
+        )));
+    };
+    if quote != b'"' && quote != b'\'' {
+        return Err(RlError::InvalidArg(format!(
+            "{field} must be a quoted string literal, got {val:?}"
+        )));
+    }
+    let mut out = String::new();
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return Err(RlError::InvalidArg(format!(
+                "{field} string literal contains an unescaped newline"
+            )));
+        }
+        if b == b'\\' {
+            i += 1;
+            let Some(&next_b) = bytes.get(i) else {
+                return Err(RlError::InvalidArg(format!(
+                    "{field} string literal has a dangling escape"
+                )));
+            };
+            if next_b.is_ascii_digit() {
+                let mut code: u32 = u32::from(next_b - b'0');
+                i += 1;
+                for _ in 0..2 {
+                    if let Some(&d) = bytes.get(i) {
+                        if d.is_ascii_digit() {
+                            code = code * 10 + u32::from(d - b'0');
+                            i += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if code > 255 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{field} string literal contains out-of-range decimal escape '\\{code}'"
+                    )));
+                }
+                out.push(char::from(code as u8));
+                continue;
+            }
+            match next_b {
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'\\' => out.push('\\'),
+                b'"' => out.push('"'),
+                b'\'' => out.push('\''),
+                b'a' => out.push('\x07'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                b'v' => out.push('\x0b'),
+                b'\n' => out.push('\n'),
+                _ => {
+                    return Err(RlError::InvalidArg(format!(
+                        "{field} string literal contains unsupported escape '\\{}'",
+                        next_b as char
+                    )));
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if b == quote {
+            let trailing = t[i + 1..].trim();
+            if !trailing.is_empty() {
+                return Err(RlError::InvalidArg(format!(
+                    "{field} has unexpected trailing tokens after string literal: {trailing:?}"
+                )));
+            }
+            return Ok(out);
+        }
+        let ch = t[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Err(RlError::InvalidArg(format!(
+        "{field} contains an unterminated string literal"
+    )))
+}
+
+fn is_valid_lua_number_literal(raw: &str) -> bool {
+    let t = raw.trim();
+    if t.is_empty() {
+        return false;
+    }
+    let s = t
+        .strip_prefix('-')
+        .or_else(|| t.strip_prefix('+'))
+        .unwrap_or(t);
+    if s.is_empty() {
+        return false;
+    }
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut int_digits = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        int_digits += 1;
+        i += 1;
+    }
+    let mut frac_digits = 0usize;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            frac_digits += 1;
+            i += 1;
+        }
+    }
+    if int_digits == 0 && frac_digits == 0 {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let mut exp_digits = 0usize;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            exp_digits += 1;
+            i += 1;
+        }
+        if exp_digits == 0 {
+            return false;
+        }
+    }
+    i == bytes.len() && t.parse::<f64>().is_ok_and(|v| v.is_finite())
+}
+
+fn validate_strict_lua_long_string(val: &str, ctx: &str) -> Result<(), RlError> {
+    let t = val.trim();
+    let bytes = t.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return Err(RlError::InvalidArg(format!("{ctx}: invalid long string")));
+    }
+    let mut eq_count = 0usize;
+    let mut k = 1usize;
+    while bytes.get(k) == Some(&b'=') {
+        eq_count += 1;
+        k += 1;
+    }
+    if bytes.get(k) != Some(&b'[') {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: malformed long-bracket string opener"
+        )));
+    }
+    let close_pat = format!("]{}]", "=".repeat(eq_count));
+    let body_start = k + 1;
+    let Some(rel_end) = t[body_start..].find(&close_pat) else {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: unterminated long-bracket string literal"
+        )));
+    };
+    let trailing = t[body_start + rel_end + close_pat.len()..].trim();
+    if !trailing.is_empty() {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: unexpected trailing tokens after long-bracket string: {trailing:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Splits top-level comma/semicolon-separated entries of a Lua table body, skipping both quoted
+/// strings AND long-bracket strings (`[[...]]`, `[=[...]=]`), while rejecting unbalanced
+/// delimiters and empty separators (`F-006`, `F-026`).
+fn split_strict_lua_table_entries<'a>(
+    table_inner: &'a str,
+    ctx: &str,
+) -> Result<Vec<&'a str>, RlError> {
+    let trimmed = table_inner.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut entries: Vec<&'a str> = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_str = false;
+    let mut quote = b'"';
+    let mut esc = false;
+    let mut start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            if let Some(end_idx) = skip_lua_long_string(trimmed, i, ctx)? {
+                i = end_idx;
+                continue;
+            }
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_str = true;
+                quote = b;
+            }
+            b'{' => brace_depth += 1,
+            b'}' => {
+                if brace_depth == 0 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected closing brace"
+                    )));
+                }
+                brace_depth -= 1;
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected closing bracket"
+                    )));
+                }
+                bracket_depth -= 1;
+            }
+            b'(' => paren_depth += 1,
+            b')' => {
+                if paren_depth == 0 {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected closing parenthesis"
+                    )));
+                }
+                paren_depth -= 1;
+            }
+            b',' | b';' if brace_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                let seg = trimmed[start..i].trim();
+                if seg.is_empty() {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: malformed empty table entry near separator"
+                    )));
+                }
+                entries.push(seg);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if in_str || brace_depth != 0 || bracket_depth != 0 || paren_depth != 0 {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: unbalanced delimiters or unterminated string literal"
+        )));
+    }
+    let last = trimmed[start..].trim();
+    if !last.is_empty() {
+        entries.push(last);
+    }
+    Ok(entries)
+}
+
+fn find_top_level_assign(entry: &str, ctx: &str) -> Result<Option<usize>, RlError> {
+    let eb = entry.as_bytes();
+    let mut bd = 0usize;
+    let mut brd = 0usize;
+    let mut pd = 0usize;
+    let mut instr = false;
+    let mut q = b'"';
+    let mut es = false;
+    let mut i = 0usize;
+
+    while i < eb.len() {
+        let b = eb[i];
+        if instr {
+            if es {
+                es = false;
+            } else if b == b'\\' {
+                es = true;
+            } else if b == q {
+                instr = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            if let Some(end_idx) = skip_lua_long_string(entry, i, ctx)? {
+                i = end_idx;
+                continue;
+            }
+        }
+        match b {
+            b'"' | b'\'' => {
+                instr = true;
+                q = b;
+            }
+            b'{' => bd += 1,
+            b'}' => bd = bd.saturating_sub(1),
+            b'[' => brd += 1,
+            b']' => brd = brd.saturating_sub(1),
+            b'(' => pd += 1,
+            b')' => pd = pd.saturating_sub(1),
+            b'=' if bd == 0 && brd == 0 && pd == 0 => {
+                if eb.get(i + 1) == Some(&b'=') {
+                    return Err(RlError::InvalidArg(format!(
+                        "{ctx}: unexpected '==' operator in literal entry {entry:?}"
+                    )));
+                }
+                return Ok(Some(i));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn parse_strict_lua_table_key(raw_k: &str, ctx: &str) -> Result<String, RlError> {
+    if raw_k.starts_with('[') && raw_k.ends_with(']') && raw_k.len() >= 2 {
+        let inner_k = raw_k[1..raw_k.len() - 1].trim();
+        if inner_k.starts_with('"') || inner_k.starts_with('\'') {
+            parse_strict_lua_string(inner_k, ctx)
+        } else if inner_k.parse::<i64>().is_ok() || is_valid_lua_number_literal(inner_k) {
+            Ok(inner_k.to_owned())
+        } else {
+            Err(RlError::InvalidArg(format!(
+                "{ctx}: unsupported bracketed key {raw_k:?}"
+            )))
+        }
+    } else if is_valid_lua_ident(raw_k) {
+        Ok(raw_k.to_owned())
+    } else {
+        Err(RlError::InvalidArg(format!(
+            "{ctx}: invalid table key {raw_k:?}"
+        )))
+    }
+}
+
+/// Validates complete non-executing Lua literal value grammar (`nil`, `true`, `false`, finite
+/// number literal, quoted/long string literal, or recursively valid table literal) for EVERY
+/// field — including ignored fields — so missing commas like `data={other=1 health={health=12}}`
+/// fail fast instead of swallowing adjacent fields (`F-026`).
+fn validate_strict_lua_value(val: &str, ctx: &str, depth: usize) -> Result<(), RlError> {
+    if depth > MAX_PLAYER_LUA_DEPTH {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx}: Lua literal nesting exceeded max depth {MAX_PLAYER_LUA_DEPTH}"
+        )));
+    }
+    let t = val.trim();
+    if t.is_empty() {
+        return Err(RlError::InvalidArg(format!("{ctx}: empty Lua literal value")));
+    }
+    if matches!(t, "nil" | "true" | "false") {
+        return Ok(());
+    }
+    if is_valid_lua_number_literal(t) {
+        return Ok(());
+    }
+    if t.starts_with('"') || t.starts_with('\'') {
+        let _ = parse_strict_lua_string(t, ctx)?;
+        return Ok(());
+    }
+    if t.starts_with('[') {
+        return validate_strict_lua_long_string(t, ctx);
+    }
+    if t.starts_with('{') {
+        let inner = strip_balanced_table_exact(t, ctx)?;
+        let entries = split_strict_lua_table_entries(inner, ctx)?;
+        for entry in entries {
+            if let Some(eq_idx) = find_top_level_assign(entry, ctx)? {
+                let raw_k = entry[..eq_idx].trim();
+                let raw_v = entry[eq_idx + 1..].trim();
+                let _ = parse_strict_lua_table_key(raw_k, ctx)?;
+                validate_strict_lua_value(raw_v, ctx, depth + 1)?;
+            } else {
+                validate_strict_lua_value(entry, ctx, depth + 1)?;
+            }
+        }
+        return Ok(());
+    }
+    Err(RlError::InvalidArg(format!(
+        "{ctx}: malformed or non-literal Lua value {t:?}"
+    )))
+}
+
+/// Extracts the inner body of a single balanced `{ ... }` table literal, skipping both quoted
+/// strings AND long-bracket strings (`[[...]]`, `[=[...]=]`), and rejecting trailing tokens (`F-006`, `F-026`).
+fn strip_balanced_table_exact<'a>(val: &'a str, ctx: &str) -> Result<&'a str, RlError> {
+    let t = val.trim();
+    if !t.starts_with('{') {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx} must be a table literal"
+        )));
+    }
+    let bytes = t.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut quote = b'"';
+    let mut esc = false;
+    let mut i = 0usize;
+    let mut close_idx: Option<usize> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == quote {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            if let Some(end_idx) = skip_lua_long_string(t, i, ctx)? {
+                i = end_idx;
+                continue;
+            }
+        }
+        match b {
+            b'"' | b'\'' => {
+                in_str = true;
+                quote = b;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(end_brace) = close_idx else {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx} has unbalanced table braces"
+        )));
+    };
+    let trailing = t[end_brace + 1..].trim();
+    if !trailing.is_empty() {
+        return Err(RlError::InvalidArg(format!(
+            "{ctx} has unexpected trailing tokens after table literal: {trailing:?}"
+        )));
+    }
+    Ok(&t[1..end_brace])
+}
+
+fn is_valid_lua_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Strictly splits a Lua key-value table body into `(key, value)` pairs AND validates complete
+/// non-executing Lua literal value grammar on EVERY entry (`F-006`, `F-026`).
+fn parse_strict_kv_table<'a>(
+    table_inner: &'a str,
+    ctx: &str,
+) -> Result<Vec<(String, &'a str)>, RlError> {
+    let entries = split_strict_lua_table_entries(table_inner, ctx)?;
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(eq_idx) = find_top_level_assign(entry, ctx)? else {
+            return Err(RlError::InvalidArg(format!(
+                "{ctx}: malformed entry {entry:?} (expected key=value)"
+            )));
+        };
+        let raw_k = entry[..eq_idx].trim();
+        let raw_v = entry[eq_idx + 1..].trim();
+        if raw_v.is_empty() {
+            return Err(RlError::InvalidArg(format!(
+                "{ctx}: missing value for key {raw_k:?}"
+            )));
+        }
+        let key = parse_strict_lua_table_key(raw_k, ctx)?;
+        validate_strict_lua_value(raw_v, ctx, 0)?;
+        out.push((key, raw_v));
+    }
+    Ok(out)
+}
+
+/// Strictly validates a `SerializeUserSession` Lua player record WITHOUT executing Lua (`F-006`).
+///
+/// Strips Lua comments cleanly outside string literals, requires a single top-level
+/// `return { ... }` key-value table with no unexpected trailing tokens, strictly parses nested
+/// `data` and `data.health` tables without dropping malformed entries, requires a non-empty
+/// complete string literal `prefab`, paired finite `(x, z)` (and optional `y`), optional boolean
+/// `is_ghost`, and optional finite `data.health.health`.
+fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlError> {
+    if lua_src.trim().is_empty() {
+        return Err(RlError::InvalidArg(
+            "player session file contains an empty Lua payload".to_owned(),
+        ));
+    }
+    let cleaned = strip_lua_comments(lua_src)?;
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err(RlError::InvalidArg(
+            "player session file contains an empty Lua payload".to_owned(),
+        ));
+    }
+    let Some(after_kw) = trimmed.strip_prefix("return") else {
+        return Err(RlError::InvalidArg(
+            "player session Lua payload must start with 'return { ... }'".to_owned(),
+        ));
+    };
+    if !after_kw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+    {
+        return Err(RlError::InvalidArg(
+            "player session Lua payload must start with 'return { ... }'".to_owned(),
+        ));
+    }
+    let table_src = after_kw.trim_start();
+    let table_trimmed = table_src.trim_end();
+    let table_no_semi = table_trimmed.strip_suffix(';').unwrap_or(table_trimmed);
+    let inner = strip_balanced_table_exact(table_no_semi, "player session Lua payload")?;
+
+    let fields = parse_strict_kv_table(inner, "player session Lua table")?;
+    if fields.is_empty() {
+        return Err(RlError::InvalidArg(
+            "player session Lua table is empty".to_owned(),
+        ));
+    }
+
+    let mut prefab: Option<String> = None;
+    let mut x_val: Option<f32> = None;
+    let mut y_val: Option<f32> = None;
+    let mut z_val: Option<f32> = None;
+    let mut health: Option<f32> = None;
+    let mut is_ghost = false;
+
+    for (k, v) in fields {
+        match k.as_str() {
+            "prefab" => {
+                let s = parse_strict_lua_string(v, "player session field 'prefab'")?;
+                if s.is_empty() {
+                    return Err(RlError::InvalidArg(
+                        "player session field 'prefab' must be a non-empty string literal"
+                            .to_owned(),
+                    ));
+                }
+                prefab = Some(s);
+            }
+            "x" => x_val = Some(parse_strict_finite_lua_f32(v, "x")?),
+            "y" => y_val = Some(parse_strict_finite_lua_f32(v, "y")?),
+            "z" => z_val = Some(parse_strict_finite_lua_f32(v, "z")?),
+            "is_ghost" => {
+                is_ghost = lua_table::parse_lua_bool(v).ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "player session field 'is_ghost' must be a boolean, got {v:?}"
+                    ))
+                })?;
+            }
+            "data" if v.trim() != "nil" => {
+                let data_inner =
+                    strip_balanced_table_exact(v, "player session field 'data'")?;
+                let data_fields =
+                    parse_strict_kv_table(data_inner, "player session field 'data'")?;
+                for (dk, dv) in data_fields {
+                    if dk == "health" && dv.trim() != "nil" {
+                        let hp_inner = strip_balanced_table_exact(
+                            dv,
+                            "player session field 'data.health'",
+                        )?;
+                        let hp_fields = parse_strict_kv_table(
+                            hp_inner,
+                            "player session field 'data.health'",
+                        )?;
+                        for (hk, hv) in hp_fields {
+                            if hk == "health" && hv.trim() != "nil" {
+                                health =
+                                    Some(parse_strict_finite_lua_f32(hv, "data.health.health")?);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let prefab = prefab.ok_or_else(|| {
+        RlError::InvalidArg(
+            "player session Lua table is missing required string field 'prefab'".to_owned(),
+        )
+    })?;
+
+    let pos = match (x_val, y_val, z_val) {
+        (Some(x), y, Some(z)) => Some(Vec3::new(x, y.unwrap_or(0.0), z)),
+        (None, None, None) => None,
+        _ => {
+            return Err(RlError::InvalidArg(
+                "player session must supply both 'x' and 'z' coordinates together (and never 'y' alone)"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let is_ghost = is_ghost || health.is_some_and(|h| h <= 0.0);
+    Ok(ParsedPlayerMeta {
+        prefab,
+        pos,
+        health,
+        is_ghost,
+    })
+}
+
+/// Validates that a world spawn position has finite `(x, y, z)` and lies within the map's
+/// `[0..width) × [0..height)` tile bounds via the shared [`dst_world::WorldMap::point_to_tile_xy_checked`]
+/// transform (`F-002`, `F-017`).
+fn validate_spawn_pos_in_map(
+    pos: Vec3,
+    map: &dst_world::WorldMap,
+    origin: &str,
+) -> Result<(), RlError> {
+    if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+        return Err(RlError::InvalidArg(format!(
+            "{origin} spawn position has non-finite coordinate(s): ({}, {}, {})",
+            pos.x, pos.y, pos.z
+        )));
+    }
+    if map.point_to_tile_xy_checked(pos.x, pos.z).is_none() {
+        return Err(RlError::InvalidArg(format!(
+            "{origin} spawn position ({:.3}, {:.3}, {:.3}) lies outside {}x{} world map bounds",
+            pos.x, pos.y, pos.z, map.width, map.height
+        )));
+    }
+    Ok(())
+}
+
+fn paths_alias_existing_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pre-flight no-clobber & read-only input alias protection for `--replay` (`F-001`).
+fn check_replay_destination_no_clobber(
+    dest: &Path,
+    protected_inputs: &[(&str, &Path)],
+) -> Result<(), RlError> {
+    if dest.as_os_str().is_empty() {
+        return Err(RlError::InvalidArg(
+            "replay output path must not be empty".to_owned(),
+        ));
+    }
+    match std::fs::symlink_metadata(dest) {
+        Ok(_) => {
+            for &(label, inp) in protected_inputs {
+                if paths_alias_existing_file(dest, inp) {
+                    return Err(RlError::InvalidArg(format!(
+                        "replay output path {} aliases read-only input {label} ({}); refusing to overwrite",
+                        dest.display(),
+                        inp.display()
+                    )));
+                }
+            }
+            Err(RlError::InvalidArg(format!(
+                "replay output path {} already exists (refusing to overwrite; choose a new path)",
+                dest.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(RlError::io(dest, e)),
+    }
+}
+
+/// Exclusively created private staging directory for failure-safe, atomic, no-clobber replay
+/// publishing (`F-001`, `F-005`). Always deletes itself + any unfinalized staged replay on `Drop`.
+struct ReplayStagingGuard {
+    dir: PathBuf,
+    staged_file: PathBuf,
+}
+
+impl ReplayStagingGuard {
+    fn create_for_dest(dest: &Path) -> Result<Self, RlError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| RlError::io(parent, e))?;
+        }
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        for _ in 0..64 {
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".dst_replay_stage_{pid}_{nanos}_{seq}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    let staged_file = candidate.join("replay.dstreplay");
+                    return Ok(Self {
+                        dir: candidate,
+                        staged_file,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(RlError::io(candidate, e)),
+            }
+        }
+        Err(RlError::InvalidArg(format!(
+            "exhausted unique staging directory names under {}",
+            parent.display()
+        )))
+    }
+
+    fn staged_path(&self) -> &Path {
+        &self.staged_file
+    }
+
+    /// Publishes the finalized staged replay at `dest` atomically without clobbering any existing
+    /// file, directory, symlink, or dangling symlink (`hard_link` returns `AlreadyExists`).
+    fn publish_no_clobber(self, dest: &Path) -> Result<(), RlError> {
+        std::fs::hard_link(&self.staged_file, dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                RlError::InvalidArg(format!(
+                    "replay output path {} already exists (refusing to overwrite)",
+                    dest.display()
+                ))
+            } else {
+                RlError::io(dest, e)
+            }
+        })
+        // `self` drops here and deletes `self.dir` + `self.staged_file`, leaving only `dest`.
+    }
+}
+
+impl Drop for ReplayStagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn read_sim_player_pos_and_hp(sim: &Simulation, pg: Guid) -> Result<([f32; 3], f32), RlError> {
+    let pos = sim.host().state().borrow().entities.world_position(pg);
+    let hp: f64 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local g = ...
+            local p = Ents[g]
+            if p and p.components and p.components.health and p.components.health.currenthealth then
+                return tonumber(p.components.health.currenthealth) or 0.0
+            end
+            return 0.0
+            "#,
+        )
+        .call(pg.0)?;
+    Ok(([pos.x, pos.y, pos.z], hp as f32))
+}
+
+/// Observes Wilson's real equipped `"lantern"` in `EQUIPSLOTS.HANDS` AND verifies an enabled Rust
+/// light emitter with positive radius belongs to that lantern (either `lantern.Light`, its
+/// `lantern._light` entity which DST reparents onto `owner` while equipped, or any valid child of
+/// `lantern`) (`F-009`).
+fn observe_wilson_lantern_state(
+    sim: &Simulation,
+    pg: Guid,
+) -> Result<(bool, Option<Guid>), RlError> {
+    let (lantern_guid_raw, child_light_guid_raw): (u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local g = ...
+            local p = Ents[g]
+            if not (p and p:IsValid() and p.components and p.components.inventory) then
+                return 0, 0
+            end
+            local eq = p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+            if eq and eq:IsValid() and eq.prefab == "lantern" then
+                local lg = (eq._light and eq._light:IsValid() and eq._light.GUID) or 0
+                return eq.GUID, lg
+            end
+            return 0, 0
+            "#,
+        )
+        .call(pg.0)?;
+    if lantern_guid_raw == 0 {
+        return Ok((false, None));
+    }
+    let lantern_guid = Guid(lantern_guid_raw);
+    let child_light_guid = (child_light_guid_raw != 0).then_some(Guid(child_light_guid_raw));
+    let st = sim.host().state().borrow();
+    let light_guid = st
+        .lights
+        .emitters()
+        .iter()
+        .find(|em| {
+            em.enabled
+                && em.calculated_radius() > 0.0
+                && (em.guid == lantern_guid
+                    || child_light_guid == Some(em.guid)
+                    || st
+                        .entities
+                        .get(em.guid)
+                        .is_some_and(|r| r.valid && r.parent == Some(lantern_guid)))
+        })
+        .map(|em| em.guid);
+    Ok((light_guid.is_some(), light_guid))
+}
+
+fn sync_enabled_light_emitters(sim: &Simulation) {
+    let mut st = sim.host().state().borrow_mut();
+    let em_positions: Vec<(Guid, Vec3)> = st
+        .lights
+        .emitters()
+        .iter()
+        .filter(|e| e.enabled)
+        .filter_map(|e| {
+            st.entities
+                .get(e.guid)
+                .filter(|r| r.valid)
+                .map(|_| (e.guid, st.entities.world_position(e.guid)))
+        })
+        .collect();
+    for (g, pos) in em_positions {
+        st.lights.set_emitter_pos(g, pos);
+    }
+}
+
+/// Opens a real DST Overworld or Caves save snapshot (and optional `SerializeUserSession` player
+/// file) strictly read-only, validates player & session identity, restores session- and
+/// dimension-matching `MapExplorer` fog tiles, hydrates the world inside `dst_sim::Simulation`,
+/// spawns Wilson (with optional verified lit lantern), advances `cfg.steps` 30 Hz ticks (with
+/// `--steps 0` capturing the initial tick-0 snapshot frame), and atomically publishes any
+/// `DSTRPL01` v2 `.dstreplay` without clobbering existing files or inputs.
+pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary, RlError> {
+    run_dst_save_session_inner(cfg, None, None)
+}
+
+type StagingHook<'a> = &'a dyn Fn(&mut Simulation, Option<&Path>) -> Result<(), RlError>;
+
+fn run_dst_save_session_inner(
+    cfg: &DstSaveRunConfig,
+    post_boot_hook: Option<StagingHook<'_>>,
+    post_observe_hook: Option<StagingHook<'_>>,
+) -> Result<DstSaveRunSummary, RlError> {
+    if !matches!(cfg.shard, ShardKind::Surface | ShardKind::Caves) {
+        return Err(RlError::InvalidArg(format!(
+            "load-save only supports surface or caves shards, got {:?}",
+            cfg.shard
+        )));
+    }
+    if !cfg.roi_radius.is_finite() || cfg.roi_radius <= 0.0 {
+        return Err(RlError::InvalidArg(format!(
+            "roi_radius must be finite and > 0.0, got {}",
+            cfg.roi_radius
+        )));
+    }
+
+    // F-001: Enforce no-clobber & read-only input alias protection BEFORE opening/creating anything.
+    if let Some(ref replay_dest) = cfg.replay_path {
+        let mut protected: Vec<(&str, &Path)> = vec![
+            ("--save", cfg.save_path.as_path()),
+            ("--scripts-zip", cfg.scripts_zip.as_path()),
+        ];
+        if let Some(ref p) = cfg.player_path {
+            protected.push(("--player", p.as_path()));
+        }
+        check_replay_destination_no_clobber(replay_dest, &protected)?;
+    }
+
+    // Read snapshot (+ optional player save) strictly read-only once to obtain exact pre-crop
+    // entity count, spawn/player anchor position, and validated player session metadata.
+    let mut parsed = load_dst_save(
+        &cfg.save_path,
+        cfg.player_path.as_deref(),
+        Some(cfg.shard),
+        PopulationMode::FullWorld,
+    )
+    .map_err(RlError::World)?;
+
+    let session_identifier = parsed.meta.session_identifier.trim().to_owned();
+    let has_snap_sid = !session_identifier.is_empty();
+
+    let mut player_prefab: Option<String> = None;
+    let mut player_saved_hp: Option<f32> = None;
+    let mut player_saved_is_ghost = false;
+    let mut player_session_identity_verified = false;
+    let mut player_supplied_pos = false;
+
+    if cfg.player_path.is_some() {
+        let ps = parsed.player_session.as_ref().ok_or_else(|| {
+            RlError::InvalidArg("player session could not be decoded".to_owned())
+        })?;
+        // F-006: Strict non-executing validation of player Lua structure & fields.
+        let meta = parse_and_validate_player_lua(&ps.lua_source)?;
+        if ps.raw_tail.is_some() && ps.recorded_maps.is_empty() {
+            return Err(RlError::InvalidArg(
+                "player session contains an unreadable MapExplorer tail".to_owned(),
+            ));
+        }
+        for rec in &ps.recorded_maps {
+            if rec.inflated_payload.is_none() {
+                return Err(RlError::InvalidArg(format!(
+                    "player session MapExplorer record {:?} failed Klei zlib decompression",
+                    rec.session_id
+                )));
+            }
+        }
+
+        // F-003 / F-004: Strict session identity check BEFORE accepting player pos/HP/fog!
+        // Never treat an empty snapshot `session_identifier` as matching any fog record.
+        let matched_count = if has_snap_sid {
+            ps.recorded_maps
+                .iter()
+                .filter(|r| !r.session_id.is_empty() && r.session_id == session_identifier)
+                .count()
+        } else {
+            0
+        };
+        if has_snap_sid && !ps.recorded_maps.is_empty() && matched_count == 0 {
+            let found_ids: Vec<&str> = ps
+                .recorded_maps
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect();
+            return Err(RlError::InvalidArg(format!(
+                "player session mismatch: snapshot session_identifier is {:?}, but player MapExplorer records belong to {:?} (0 matching records)",
+                session_identifier, found_ids
+            )));
+        }
+        player_session_identity_verified = has_snap_sid && matched_count > 0;
+        player_prefab = Some(meta.prefab);
+        player_saved_hp = meta.health;
+        player_saved_is_ghost = meta.is_ghost;
+        if let Some(ppos) = meta.pos {
+            parsed.spawn_pos = ppos;
+            player_supplied_pos = true;
+        }
+    }
+
+    // F-002: Validate final spawn position (player-supplied OR fallback portal/world anchor) for
+    // finiteness and XZ tile bounds BEFORE cropping, loading scripts, or creating staging dirs.
+    let anchor_pos = parsed.spawn_pos;
+    let spawn_origin = if player_supplied_pos {
+        "player session"
+    } else {
+        "world snapshot anchor"
+    };
+    validate_spawn_pos_in_map(anchor_pos, &parsed.map, spawn_origin)?;
+
+    let total_source_entities = parsed.entities.len();
+    let sim_population_mode = match cfg.population {
+        SavePopulationMode::Roi => {
+            let r2 = f64::from(cfg.roi_radius) * f64::from(cfg.roi_radius);
+            parsed.entities.retain(|e| {
+                let dx = f64::from(e.x) - f64::from(anchor_pos.x);
+                let dz = f64::from(e.z) - f64::from(anchor_pos.z);
+                dx.is_finite() && dz.is_finite() && dx * dx + dz * dz <= r2
+            });
+            SimPopulationMode::RoiCrop {
+                center: anchor_pos,
+                radius: cfg.roi_radius,
+            }
+        }
+        SavePopulationMode::Full => SimPopulationMode::FullShard,
+    };
+    let cropped_source_entities = parsed.entities.len();
+
+    let mut loaded = parsed.into_loaded_world();
+
+    // F-003: Import a `MapExplorer` fog record ONLY when snapshot `session_identifier` is
+    // non-empty AND strictly equals `rec.session_id` AND dimensions match. Clear `dirty_revealed`
+    // after restoration so initial fog lives solely in `ReplayStaticWorld.initial_fog_bitset`
+    // (never duplicated in tick-0 or tick-1 `fog_deltas`).
+    let mut recorded_maps_total = 0usize;
+    let mut recorded_maps_matched = 0usize;
+    let mut recorded_maps_unmatched = 0usize;
+    let mut recorded_map_inflated_bytes = 0usize;
+    if let Some(ref ps) = loaded.player_session {
+        recorded_maps_total = ps.recorded_maps.len();
+        for rec in &ps.recorded_maps {
+            let session_matches =
+                has_snap_sid && !rec.session_id.is_empty() && rec.session_id == session_identifier;
+            if !session_matches {
+                recorded_maps_unmatched += 1;
+                continue;
+            }
+            recorded_maps_matched += 1;
+            if let Some(ref inf) = rec.inflated_payload {
+                recorded_map_inflated_bytes =
+                    recorded_map_inflated_bytes.saturating_add(inf.len());
+            }
+            let _learned = loaded
+                .map_explorer
+                .learn_recorded_map(&rec.raw_payload)
+                .map_err(RlError::World)?;
+        }
+        loaded.map_explorer.dirty_revealed.clear();
+    }
+    let restored_fog_tiles = loaded.map_explorer.get_seeable_tile_count();
+
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(&cfg.scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let anim_catalog = load_rl_anim_catalog(
+        cfg.data_dir.as_deref(),
+        cfg.require_real_anims,
+        cfg.seed,
+        cfg.shard,
+    )?;
+
+    // F-001 / F-005: Create exclusively owned private staging directory ONLY after all input
+    // validations & script/anim loads pass; publish atomically with no-clobber ONLY after full
+    // simulation + replay finalization succeeds.
+    let staging_guard = match cfg.replay_path {
+        Some(ref dest) => Some(ReplayStagingGuard::create_for_dest(dest)?),
+        None => None,
+    };
+
+    let world_source = WorldSource::DstSave {
+        snapshot_path: cfg.save_path.clone(),
+        user_session_path: cfg.player_path.clone(),
+        shard: cfg.shard,
+    };
+    // F-008: Path-free descriptor safe to store in replay metadata (zero paths / usernames / KU_ IDs).
+    let world_source_desc = world_source.sanitized_desc();
+    let world_input = WorldInput::Source(world_source);
+    let replay_label = match cfg.shard {
+        ShardKind::Caves => "dst_save_caves".to_owned(),
+        _ => "dst_save_surface".to_owned(),
+    };
+    let scenario_id = "load_save".to_owned();
+
+    let sim_cfg = SimConfig {
+        world: world_input,
+        seed: cfg.seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        population_mode: sim_population_mode,
+        ambient_rgb: None,
+        auto_reveal_minimap: true,
+        // For `steps > 0`, stream into the private staged file via Simulation's native
+        // ReplayWriter; for `steps == 0`, snapshot tick 0 into the staged file after Wilson spawn.
+        record_replay: if cfg.steps > 0 {
+            staging_guard.as_ref().map(|g| g.staged_path().to_path_buf())
+        } else {
+            None
+        },
+        replay_label: replay_label.clone(),
+        scenario_id: scenario_id.clone(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::from_loaded_world(sim_cfg, loaded, scripts, anim_catalog)?;
+    if let Some(hook) = post_boot_hook {
+        hook(&mut sim, staging_guard.as_ref().map(|g| g.staged_path()))?;
+    }
+
+    let initial_static_world = if cfg.steps == 0 && staging_guard.is_some() {
+        Some(build_static_world(&sim.host().state().borrow()))
+    } else {
+        None
+    };
+
+    let spawn = sim.world_summary().spawn_pos;
+    // F-012: Only restore positive saved HP for alive survivors; dead/ghost saves fall back cleanly
+    // to fresh Wilson (150 HP) while transparently reporting `player_saved_is_ghost = true` and
+    // `player_hp_restored = false`.
+    let apply_saved_hp = if !player_saved_is_ghost {
+        player_saved_hp.filter(|h| h.is_finite() && *h > 0.0)
+    } else {
+        None
+    };
+    let saved_hp_arg: f64 = apply_saved_hp.map(f64::from).unwrap_or(-1.0);
+
+    let (wilson_guid, hp_applied): (u32, bool) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local sx, sy, sz, saved_hp, equip_lantern = ...
+            local w = SpawnPrefab("wilson")
+            assert(w, "failed to spawn wilson")
+            w.Transform:SetPosition(sx, sy, sz)
+            local hp_applied = false
+            if saved_hp > 0 and w.components and w.components.health then
+                local max_hp = w.components.health.maxhealth or 150
+                w.components.health:SetCurrentHealth(math.min(saved_hp, max_hp))
+                hp_applied = true
+            end
+            table.insert(AllPlayers, w)
+            ThePlayer = w
+            if equip_lantern then
+                local lantern = SpawnPrefab("lantern")
+                assert(lantern, "failed to spawn lantern")
+                assert(w.components.inventory:GiveItem(lantern), "failed to add lantern to Wilson inventory")
+                w.components.inventory:Equip(lantern)
+                local eq = w.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+                assert(eq == lantern and eq.prefab == "lantern", "failed to equip lantern in Wilson hands slot")
+                if lantern.components.machine and not lantern.components.machine:IsOn() then
+                    lantern.components.machine:TurnOn()
+                end
+                local lit = (lantern.Light and lantern.Light:IsEnabled())
+                    or (lantern._light and lantern._light:IsValid() and lantern._light.Light and lantern._light.Light:IsEnabled())
+                assert(lit, "equipped lantern failed to enable its light emitter")
+            end
+            return w.GUID, hp_applied
+            "#,
+        )
+        .call((
+            spawn.x as f64,
+            spawn.y as f64,
+            spawn.z as f64,
+            saved_hp_arg,
+            cfg.equip_lantern,
+        ))?;
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    sync_enabled_light_emitters(&sim);
+
+    // F-009: Independently verify equipped lantern + active Rust light emitter right after init.
+    if cfg.equip_lantern {
+        let (init_lit, init_guid) = observe_wilson_lantern_state(&sim, pg)?;
+        if !init_lit || init_guid.is_none() {
+            return Err(RlError::Sim(
+                "equipped lantern does not have an active enabled Rust light emitter after initialization"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    let (player_start_pos, player_start_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
+    let seeable_tiles_start = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
+
+    if cfg.steps == 0 {
+        // Reveal Wilson's initial vision radius at tick 0 so inspection + initial snapshot match
+        // live spawn visibility even without advancing simulation ticks.
+        {
+            let mut st = sim.host().state().borrow_mut();
+            if st.entities.is_valid(pg) && st.map_explorer.enabled {
+                let pos = st.entities.world_position(pg);
+                let HostState {
+                    ref map,
+                    ref mut map_explorer,
+                    ..
+                } = *st;
+                map_explorer.reveal_area(map, pos, PLAYER_REVEAL_RADIUS);
+            }
+        }
+        if let (Some(guard), Some(static_world)) = (staging_guard.as_ref(), initial_static_world) {
+            let frame0 = sim.capture_replay_frame()?;
+            let meta = ReplayMetadata {
+                label: replay_label,
+                world_source: world_source_desc,
+                shard: shard_to_replay(cfg.shard),
+                scenario_id,
+                seed: cfg.seed,
+                ..ReplayMetadata::default()
+            };
+            let mut writer = ReplayWriter::create(guard.staged_path(), meta, static_world)?;
+            writer.push_frame(&frame0)?;
+            writer.finish()?;
+        }
+    } else {
+        for _ in 0..cfg.steps {
+            sim.step_tick()?;
+        }
+        sim.finish_replay()?;
+    }
+
+    // F-018: Keep `staging_guard` alive through ALL fallible final observations & summary prep
+    // and publish ONCE at the very end only after every fallible operation has succeeded.
+    let (player_end_pos, player_end_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
+    let (lantern_equipped, lantern_light_guid) = observe_wilson_lantern_state(&sim, pg)?;
+    let seeable_tiles_end = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
+    let ws = sim.world_summary().clone();
+    if let Some(hook) = post_observe_hook {
+        hook(&mut sim, staging_guard.as_ref().map(|g| g.staged_path()))?;
+    }
+
+    let summary = DstSaveRunSummary {
+        shard: ws.shard,
+        width: ws.width,
+        height: ws.height,
+        session_identifier,
+        world_cycles: ws.world_cycles,
+        world_phase: ws.world_phase,
+        world_season: ws.world_season,
+        total_source_entities,
+        cropped_source_entities,
+        hydrated_entities: ws.hydrated_entity_count,
+        full_prefabs: ws.hydrated_prefab_count,
+        lightweight_records: ws.hydrated_record_count,
+        player_session_loaded: cfg.player_path.is_some(),
+        player_session_identity_verified,
+        player_prefab,
+        spawned_prefab: "wilson".to_owned(),
+        player_saved_hp,
+        player_saved_is_ghost,
+        player_hp_restored: hp_applied,
+        recorded_maps_total,
+        recorded_maps_matched,
+        recorded_maps_unmatched,
+        recorded_map_inflated_bytes,
+        restored_fog_tiles,
+        seeable_tiles_start,
+        seeable_tiles_end,
+        player_start_pos,
+        player_end_pos,
+        player_start_hp,
+        player_end_hp,
+        lantern_equipped,
+        lantern_light_guid,
+        ticks_run: cfg.steps,
+        replay_path: cfg.replay_path.clone(),
+    };
+
+    if let (Some(guard), Some(dest)) = (staging_guard, cfg.replay_path.as_deref()) {
+        guard.publish_no_clobber(dest)?;
+    }
+
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod load_save_unit_tests {
+    use super::*;
+
+    struct UnitTempDir(PathBuf);
+
+    impl UnitTempDir {
+        fn create(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for _ in 0..64 {
+                let s = SEQ.fetch_add(1, Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{s}"));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("failed creating unit temp dir {}: {e}", p.display()),
+                }
+            }
+            panic!("exhausted unit temp dir names");
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// F-019: Matches `rl_tests.rs` strict live-test policy (`DST_REQUIRE_LIVE_TESTS=1` forbids skip).
+    fn require_live_tests() -> bool {
+        std::env::var("DST_REQUIRE_LIVE_TESTS")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+    }
+
+    fn find_scripts_zip() -> Option<PathBuf> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .parent()?
+            .to_path_buf();
+        let f1 = root.join(".local/scripts.zip");
+        let f2 = root.join("../dst-mcp/.local/scripts.zip");
+        let explicit = std::env::var_os("DST_SCRIPTS_ZIP");
+        match resolve_explicit_scripts_zip(explicit, &[f1.as_path(), f2.as_path()]) {
+            Ok(opt) => opt,
+            Err(msg) => panic!("F-043: {msg}"),
+        }
+    }
+
+    fn write_minimal_synth_save(dir: &Path, name: &str, sid: &str) -> PathBuf {
+        let tiles = vec![world_tiles::GRASS; 16 * 16];
+        let tiles_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&tiles);
+        let td_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&vec![0u16; 16 * 16]);
+        let lua = format!(
+            r#"local tablefunctions = {{}}
+tablefunctions["meta_fn"] = function() return {{ session_identifier="{sid}" }} end
+tablefunctions["map_fn"] = function() return {{
+    prefab="forest", width=16, height=16, has_ocean=true, hideminimap=false,
+    tiles="{tiles_b64}", tiledata="{td_b64}", roads={{}},
+    topology={{ ids={{}}, nodes={{}}, edges={{}}, overrides={{}} }},
+}} end
+tablefunctions["ents_multiplayer_portal_fn"] = function() return {{ {{ x=0.0, y=0.0, z=0.0, id=1 }} }} end
+return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
+"#
+        );
+        let save_path = dir.join(name);
+        std::fs::write(
+            &save_path,
+            dst_world::save_codec::encode_envelope(lua.as_bytes()).unwrap(),
+        )
+        .unwrap();
+        save_path
+    }
+
+    fn assert_no_leftover_staging_dirs(dir: &Path, context: &str) {
+        let leftover: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".dst_replay_stage_")
+            })
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "{context}: staging directory must be cleaned up on failure, found: {leftover:?}"
+        );
+    }
+
+    /// Regression for `F-005` + `F-019`: an error occurring AFTER `Simulation::from_loaded_world`
+    /// opens and flushes the streaming replay header MUST NOT create `dest` or leave staging dirs.
+    #[test]
+    fn f005_streaming_failure_after_recorder_open_publishes_nothing_and_cleans_staging() {
+        let tmp = UnitTempDir::create("dst_rl_f005_stage");
+        let dest = tmp.0.join("must_not_be_published.dstreplay");
+
+        // 1. Offline staging guard drop-on-error / panic check (always runs).
+        {
+            let guard = ReplayStagingGuard::create_for_dest(&dest).unwrap();
+            let stage_dir = guard.dir.clone();
+            std::fs::write(guard.staged_path(), b"partial unfinalized header").unwrap();
+            assert!(stage_dir.is_dir());
+            drop(guard);
+            assert!(
+                !stage_dir.exists(),
+                "ReplayStagingGuard Drop must remove staging directory"
+            );
+            assert!(
+                !dest.exists(),
+                "dropping ReplayStagingGuard without publish must not create dest"
+            );
+        }
+
+        // 2. Full streaming `Simulation::from_loaded_world` failure right after ReplayWriter::create!
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-005 streaming failure test: scripts.zip not found");
+            }
+            return;
+        };
+        let save_path = write_minimal_synth_save(&tmp.0, "f005_save", "F005TESTSID00001");
+        let cfg = DstSaveRunConfig {
+            save_path,
+            player_path: None,
+            shard: ShardKind::Surface,
+            scripts_zip: zip_path,
+            data_dir: None,
+            require_real_anims: require_live_tests(),
+            population: SavePopulationMode::Roi,
+            roi_radius: 32.0,
+            steps: 5,
+            seed: 42,
+            equip_lantern: false,
+            replay_path: Some(dest.clone()),
+        };
+
+        let hook = |_sim: &mut Simulation, staged: Option<&Path>| -> Result<(), RlError> {
+            let sp = staged.expect("F-019: staged replay path must be present");
+            let meta = std::fs::metadata(sp)
+                .expect("F-019: streaming ReplayWriter must create staged file before hook");
+            assert!(
+                meta.is_file() && meta.len() >= 64,
+                "F-019: staged streaming replay must contain flushed header (>=64B), got {}B",
+                meta.len()
+            );
+            Err(RlError::Sim(
+                "injected post-recorder streaming init failure".to_owned(),
+            ))
+        };
+        let err = run_dst_save_session_inner(&cfg, Some(&hook), None).unwrap_err();
+        assert!(
+            matches!(err, RlError::Sim(ref m) if m.contains("injected post-recorder")),
+            "expected injected failure, got {err:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "F-005: destination replay must NOT exist after post-recorder streaming failure"
+        );
+        assert_no_leftover_staging_dirs(&tmp.0, "F-005");
+    }
+
+    /// Regression for `F-018` + `F-019`: a failure during final player/lantern observation AFTER
+    /// replay finalization MUST leave `dest` absent and clean up the staging dir for BOTH
+    /// streaming (`steps > 0`) and tick-0 (`steps == 0`) branches so retries stay no-clobber!
+    #[test]
+    fn f018_final_observation_failure_after_replay_finalize_publishes_nothing_and_cleans_staging() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-018 final observation test: scripts.zip not found");
+            }
+            return;
+        };
+        let tmp = UnitTempDir::create("dst_rl_f018_final_obs");
+        let save_path = write_minimal_synth_save(&tmp.0, "f018_save", "F018TESTSID00001");
+
+        for steps in [0u32, 3u32] {
+            let dest = tmp.0.join(format!("f018_steps_{steps}.dstreplay"));
+            let dest_for_hook = dest.clone();
+            let cfg = DstSaveRunConfig {
+                save_path: save_path.clone(),
+                player_path: None,
+                shard: ShardKind::Surface,
+                scripts_zip: zip_path.clone(),
+                data_dir: None,
+                require_real_anims: require_live_tests(),
+                population: SavePopulationMode::Roi,
+                roi_radius: 32.0,
+                steps,
+                seed: 42,
+                equip_lantern: false,
+                replay_path: Some(dest.clone()),
+            };
+
+            let obs_hook = |_sim: &mut Simulation, staged: Option<&Path>| -> Result<(), RlError> {
+                let sp = staged.expect("F-018: staged path must remain alive until after final observations");
+                let rdr = dst_replay::ReplayReader::open(sp)
+                    .expect("F-018: staged replay must already be finalized before final observation hook");
+                assert!(rdr.total_ticks() >= 1);
+                assert!(
+                    !dest_for_hook.exists(),
+                    "F-018 (steps={steps}): dest must NOT be published before final observations finish"
+                );
+                Err(RlError::Lua(format!(
+                    "injected final observation failure at steps={steps}"
+                )))
+            };
+
+            let err = run_dst_save_session_inner(&cfg, None, Some(&obs_hook)).unwrap_err();
+            assert!(
+                matches!(err, RlError::Lua(ref m) if m.contains("injected final observation failure")),
+                "F-018 (steps={steps}): expected injected final observation error, got {err:?}"
+            );
+            assert!(
+                !dest.exists(),
+                "F-018 (steps={steps}): destination replay must NOT exist after final observation failure"
+            );
+            assert_no_leftover_staging_dirs(&tmp.0, &format!("F-018 steps={steps}"));
+        }
+    }
+
+    /// Regression for `F-026`: malformed values in ignored player fields (such as missing commas
+    /// `data={other=1 health={health=12}}`) MUST fail fast instead of swallowing adjacent fields.
+    #[test]
+    fn f026_player_lua_parser_rejects_malformed_ignored_field_values_and_accepts_valid_tables() {
+        let missing_comma = r#"return { prefab="wilson", x=0, z=0, data={ other=1 health={ health=12 } } }"#;
+        let err = parse_and_validate_player_lua(missing_comma).err().unwrap();
+        assert!(
+            matches!(err, RlError::InvalidArg(_)),
+            "F-026: missing comma swallowing health must be rejected, got {err:?}"
+        );
+
+        let expr_val = r#"return { prefab="wilson", x=0, z=0, extra=1+2 }"#;
+        assert!(parse_and_validate_player_lua(expr_val).is_err());
+
+        let call_val = r#"return { prefab="wilson", x=0, z=0, extra=os.execute("x") }"#;
+        assert!(parse_and_validate_player_lua(call_val).is_err());
+
+        let valid = r#"return {
+            prefab="wilson", x=1.5, y=0, z=-2.25,
+            data={
+                other=1,
+                recipes={"torch", "axe"},
+                inventory={ items={ [1]={ prefab="twigs", count=2 } }, desc="ok\065" },
+                health={ health=88.5 },
+            },
+        }"#;
+        let parsed = parse_and_validate_player_lua(valid).unwrap();
+        assert_eq!(parsed.prefab, "wilson");
+        assert_eq!(parsed.health, Some(88.5));
+        assert!(!parsed.is_ghost);
+
+        // F-026 (R2): `--` inside a long-bracket string MUST NOT start a comment or swallow `health`!
+        let long_str_dash = "return { prefab=\"wilson\", x=0, z=0, data={ a=[[x--]], health={ health=12 }, b=[[\n]] } }";
+        let parsed_ls = parse_and_validate_player_lua(long_str_dash).unwrap();
+        assert_eq!(
+            parsed_ls.health,
+            Some(12.0),
+            "F-026: long-bracket string containing '--' must not swallow adjacent health field"
+        );
+        // Unterminated long-bracket string rejected cleanly.
+        assert!(parse_and_validate_player_lua(
+            r#"return { prefab="wilson", x=0, z=0, data={ a=[[unterminated } }"#
+        )
+        .is_err());
+
+        // F-043 (R3): Lossless OS-string `resolve_explicit_scripts_zip` with an existing fallback
+        // archive MUST reject empty `""`, whitespace-padded `" <valid> "`, missing UTF-8, AND
+        // non-Unicode explicit paths instead of silently falling through to the fallback!
+        let tmp = UnitTempDir::create("dst_rl_f043_explicit");
+        let fallback_zip = tmp.0.join("fallback_scripts.zip");
+        std::fs::write(&fallback_zip, b"FALLBACK_SENTINEL").unwrap();
+        let fallbacks = [fallback_zip.as_path()];
+
+        // Unset env (`None`) resolves to fallback.
+        assert_eq!(
+            resolve_explicit_scripts_zip(None, &fallbacks).unwrap(),
+            Some(fallback_zip.clone())
+        );
+        // Exact valid explicit path succeeds.
+        assert_eq!(
+            resolve_explicit_scripts_zip(Some(fallback_zip.as_os_str().to_os_string()), &fallbacks)
+                .unwrap(),
+            Some(fallback_zip.clone())
+        );
+        // Empty `""` fails fast!
+        assert!(resolve_explicit_scripts_zip(Some(std::ffi::OsString::new()), &fallbacks).is_err());
+        // Whitespace-only `"   "` fails fast!
+        assert!(
+            resolve_explicit_scripts_zip(Some(std::ffi::OsString::from("   ")), &fallbacks)
+                .is_err()
+        );
+        // Padded valid path `" <fallback> "` MUST fail fast (no trimming!).
+        let padded = format!(" {} ", fallback_zip.display());
+        assert!(
+            resolve_explicit_scripts_zip(Some(std::ffi::OsString::from(padded)), &fallbacks)
+                .is_err()
+        );
+        // Missing UTF-8 path fails fast!
+        let missing = tmp.0.join("does_not_exist.zip");
+        let err = resolve_explicit_scripts_zip(
+            Some(missing.as_os_str().to_os_string()),
+            &fallbacks,
+        )
+        .unwrap_err();
+        assert!(err.contains("explicit DST_SCRIPTS_ZIP"));
+        // Non-Unicode OS string fails fast (NEVER discarded via `.ok()`!).
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF, 0xFE]);
+            assert!(resolve_explicit_scripts_zip(Some(non_utf8), &fallbacks).is_err());
+        }
+    }
+
+    /// Regression for `F-001`: `spawn_native_sim_world` and `spawn_mapunet_sim_world_with_options`
+    /// MUST reject `--replay` aliasing `--scripts-zip`, `.npz`, existing files, hard links, or
+    /// symlinks BEFORE opening/truncating any file, and drop-on-error MUST clean up staging dirs.
+    #[test]
+    fn f001_trial_replay_staging_blocks_aliases_existing_files_and_symlinks() {
+        let tmp = UnitTempDir::create("dst_rl_f001_trial_replay");
+        let fake_zip = tmp.0.join("scripts.zip");
+        let fake_npz = tmp.0.join("map.npz");
+        let existing = tmp.0.join("existing.dstreplay");
+        std::fs::write(&fake_zip, b"SENTINEL_SCRIPTS_ZIP").unwrap();
+        std::fs::write(&fake_npz, b"SENTINEL_MAP_NPZ").unwrap();
+        std::fs::write(&existing, b"SENTINEL_EXISTING_REPLAY").unwrap();
+
+        let hardlink_zip = tmp.0.join("scripts_hardlink.dstreplay");
+        std::fs::hard_link(&fake_zip, &hardlink_zip).unwrap();
+
+        #[cfg(unix)]
+        let symlink_npz = {
+            let p = tmp.0.join("npz_symlink.dstreplay");
+            std::os::unix::fs::symlink(&fake_npz, &p).unwrap();
+            p
+        };
+
+        for bad_dest in [fake_zip.clone(), hardlink_zip.clone(), existing.clone()] {
+            let err = spawn_native_sim_world(
+                NativeScenario::OverworldSurvival,
+                &fake_zip,
+                None,
+                false,
+                42,
+                Some(bad_dest),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, RlError::InvalidArg(_)),
+                "F-001 native-trial must reject protected/existing replay path, got {err:?}"
+            );
+        }
+
+        let mut mapunet_bad = vec![fake_zip.clone(), fake_npz.clone(), existing.clone()];
+        #[cfg(unix)]
+        mapunet_bad.push(symlink_npz);
+        for bad_dest in mapunet_bad {
+            let err = spawn_mapunet_sim_world_with_options(
+                &fake_zip,
+                None,
+                false,
+                &fake_npz,
+                42,
+                Some(bad_dest),
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, RlError::InvalidArg(_)),
+                "F-001 mapunet-trial must reject protected/existing/symlink replay path, got {err:?}"
+            );
+        }
+
+        // Verify ALL sentinel inputs remained byte-for-byte intact and zero staging dirs leaked.
+        assert_eq!(std::fs::read(&fake_zip).unwrap(), b"SENTINEL_SCRIPTS_ZIP");
+        assert_eq!(std::fs::read(&fake_npz).unwrap(), b"SENTINEL_MAP_NPZ");
+        assert_eq!(
+            std::fs::read(&existing).unwrap(),
+            b"SENTINEL_EXISTING_REPLAY"
+        );
+        assert_no_leftover_staging_dirs(&tmp.0, "F-001");
+    }
+
+    /// Real-DST-Lua regression for `F-004`, `F-005`, `F-007`, `F-008`, `F-018`, `F-019`, `F-020`, `F-024`:
+    /// verifies quantization, menu-only CRAFT (`torch` light filter, no locked/placer recipes),
+    /// zero 2u dark visibility, 34u/`NOCLICK` exclusion, exact fuel-tag matching (`ADDWETFUEL` &
+    /// `CHEMICAL` vs `BURNABLE`), no held-to-held `COMBINESTACK`, and busy/cannotdrop mask gates.
+    #[test]
+    fn f004_to_f024_real_dst_zero_cheat_contract_regression() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping real-DST zero-cheat regression");
+            }
+            return;
+        };
+
+        // 1. Overworld: CRAFTING_FILTERS (`torch` light=true, no placer `campfire`, no locked recipes),
+        //    F-005 quantization parity (0.998 vs 0.9995 lantern -> identical pct=1.0 & no ADDFUEL),
+        //    F-018 exact fuel tags (`CHEMICAL` vs `BURNABLE` & wet fuel `ADDWETFUEL`),
+        //    F-019 no held-to-held `COMBINESTACK`, F-024 34u cutoff + `NOCLICK` exclusion,
+        //    F-008 `cannotdrop` + `busy` mask gating.
+        let world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            42,
+            None,
+        )
+        .unwrap();
+        let sim = world.sim();
+        let pg = world.player_guid();
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                -- Give 2 twigs + 2 cutgrass so `torch` is buildable, plus 2 separate log stacks
+                -- (to prove F-019 omits held-to-held COMBINESTACK).
+                local tw2 = SpawnPrefab("twigs"); tw2.components.stackable:SetStackSize(2); w.components.inventory:GiveItem(tw2)
+                local cg2 = SpawnPrefab("cutgrass"); cg2.components.stackable:SetStackSize(2); w.components.inventory:GiveItem(cg2)
+                local log1 = SpawnPrefab("log"); w.components.inventory:GiveItem(log1, 6)
+                local log2 = SpawnPrefab("log"); w.components.inventory:GiveItem(log2, 7)
+                local locked_spear = SpawnPrefab("spear")
+                locked_spear:AddTag("cannotdrop")
+                w.components.inventory:GiveItem(locked_spear, 8)
+                -- Give 2 lanterns at 0.998 and 0.9995 + lightbulb (`CAVE_fuel`).
+                local l1 = SpawnPrefab("lantern")
+                l1.components.fueled:SetPercent(0.998)
+                w.components.inventory:GiveItem(l1)
+                local l2 = SpawnPrefab("lantern")
+                l2.components.fueled:SetPercent(0.9995)
+                w.components.inventory:GiveItem(l2)
+                local bulb = SpawnPrefab("lightbulb")
+                w.components.inventory:GiveItem(bulb)
+                -- F-005 (R2): Two hambats in the same 62-bucket perish bin (0.998 vs 0.994 -> bucket 62)
+                -- MUST produce identical `weapon_dmg`!
+                local hb1 = SpawnPrefab("hambat")
+                hb1.components.perishable:SetPercent(0.998)
+                hb1.components.weapon:SetDamage(59.5 * (0.5 + 0.5 * 0.998))
+                w.components.inventory:GiveItem(hb1)
+                local hb2 = SpawnPrefab("hambat")
+                hb2.components.perishable:SetPercent(0.994)
+                hb2.components.weapon:SetDamage(59.5 * (0.5 + 0.5 * 0.994))
+                w.components.inventory:GiveItem(hb2)
+                -- Spawn NOCLICK spider at 5u, far spider at 40u, and elevated 3D-outside spider at
+                -- (34.0, 1.0, 0.0) (`d2_3d = 1157 > 1156` -> MUST be excluded by F-024 R3!).
+                local nc = SpawnPrefab("spider"); nc.Transform:SetPosition(5.0, 0, 0.0); nc:AddTag("NOCLICK")
+                local far = SpawnPrefab("spider"); far.Transform:SetPosition(40.0, 0, 0.0)
+                local high_edge = SpawnPrefab("spider"); high_edge.Transform:SetPosition(34.0, 1.0, 0.0)
+                -- Spawn campfire at 4u (`BURNABLE_fueled`) and give nitre (`CHEMICAL_fuel` only -> MUST NOT match campfire!).
+                local cf = SpawnPrefab("campfire"); cf.Transform:SetPosition(4.0, 0, 0.0)
+                local nitre = SpawnPrefab("nitre"); w.components.inventory:GiveItem(nitre)
+                -- Unlock armorwood, grass_umbrella, heatrock, and healingsalve to verify F-020 & F-052!
+                w.components.builder:AddRecipe("armorwood")
+                w.components.builder:AddRecipe("grass_umbrella")
+                w.components.builder:AddRecipe("heatrock")
+                w.components.builder:AddRecipe("healingsalve")
+                -- Set non-integer health 141.2 to verify Build 768999 ceil quantization -> 142.
+                w.components.health.currenthealth = 141.2
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&view).unwrap();
+        assert_eq!(view.player.hp, 142.0, "F-005: health must quantize via ceil");
+
+        // F-005 (R2): Two hambats in the same 62-bucket perish bin MUST produce identical weapon_dmg!
+        let hambats: Vec<_> = view
+            .inv
+            .iter()
+            .filter_map(|o| o.as_ref().filter(|s| s.prefab == "hambat"))
+            .collect();
+        assert_eq!(hambats.len(), 2);
+        assert_eq!(hambats[0].pct, hambats[1].pct);
+        assert_eq!(
+            hambats[0].weapon_dmg, hambats[1].weapon_dmg,
+            "F-005 (R2): two hambats in same 62-bucket perish bin must not leak sub-bucket weapon_dmg"
+        );
+
+        // F-007, F-020 & F-052: Assert ALL 4 category bits `(lf, tw, ar, ss)` on `torch`, `axe`,
+        // `armorwood`, `grass_umbrella`, `heatrock`, and `healingsalve` (`RESTORATION`)!
+        let rec_bits = |name: &str| -> (bool, bool, bool, bool) {
+            let r = view
+                .recipes
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("expected menu recipe {name:?}"));
+            (
+                r.is_light_or_fire,
+                r.is_tool_or_weapon,
+                r.is_armor,
+                r.is_structure_or_survival,
+            )
+        };
+        let torch_rec = view
+            .recipes
+            .iter()
+            .find(|r| r.name == "torch")
+            .expect("torch must appear in buildable menu recipes");
+        assert!(torch_rec.can_build);
+        assert_eq!(rec_bits("torch"), (true, false, false, false), "F-052: torch bits");
+        assert_eq!(rec_bits("axe"), (false, true, false, false), "F-052: axe bits");
+        assert_eq!(rec_bits("armorwood"), (false, false, true, false), "F-052: armorwood bits");
+        assert_eq!(
+            rec_bits("grass_umbrella"),
+            (false, false, false, false),
+            "F-020/F-052: grass_umbrella (CLOTHING/RAIN/SUMMER) must set all 4 bits false"
+        );
+        assert_eq!(
+            rec_bits("heatrock"),
+            (false, false, false, false),
+            "F-020/F-052: heatrock (WINTER/SUMMER) must set all 4 bits false"
+        );
+        assert_eq!(
+            rec_bits("healingsalve"),
+            (false, false, false, true),
+            "F-052: healingsalve (RESTORATION) must set is_structure_or_survival only"
+        );
+        assert!(
+            !view.recipes.iter().any(|r| r.name == "campfire" || r.name == "firepit"),
+            "F-007: placement-only structures must not appear in MakeRecipeFromMenu recipes"
+        );
+
+        // F-005: both lanterns (0.998 & 0.9995) quantize to 1.00 and neither enables ADDFUEL.
+        let lanterns: Vec<_> = view
+            .inv
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| o.as_ref().filter(|s| s.prefab == "lantern").map(|s| (i, s)))
+            .collect();
+        assert_eq!(lanterns.len(), 2);
+        assert_eq!(lanterns[0].1.pct, 1.0);
+        assert_eq!(lanterns[1].1.pct, 1.0);
+        let bulb_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "lightbulb"))
+            .unwrap();
+        for &(li, _) in &lanterns {
+            assert_eq!(
+                view.masks.inv_apply_inv_mask[bulb_slot * NATIVE_V1_MAX_INV_SLOTS + li],
+                0,
+                "F-005: 0.998/0.9995 quantized-full lanterns must not enable ADDFUEL"
+            );
+        }
+
+        // F-019: zero COMBINESTACK entries in inv_apply_inv_actions.
+        assert!(
+            !view
+                .masks
+                .inv_apply_inv_actions
+                .values()
+                .any(|a| a == "COMBINESTACK"),
+            "F-019: held-to-held COMBINESTACK must be omitted"
+        );
+
+        // F-008: `cannotdrop` spear has inv_drop_mask == 0.
+        let locked_log_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.cannot_drop))
+            .unwrap();
+        assert_eq!(view.masks.inv_drop_mask[locked_log_slot], 0);
+
+        // F-018: `nitre` (`CHEMICAL`) must NOT fuel `campfire` (`BURNABLE`), while `log` (`BURNABLE`) MUST!
+        let cf_idx = view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "campfire")
+            .unwrap();
+        let nitre_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "nitre"))
+            .unwrap();
+        let log_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "log"))
+            .unwrap();
+        assert_eq!(
+            view.masks.inv_apply_world_mask[nitre_slot * NATIVE_V1_MAX_ENT_SLOTS + cf_idx],
+            0,
+            "F-018: CHEMICAL fuel must not match BURNABLE campfire"
+        );
+        assert_eq!(
+            view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + cf_idx],
+            1,
+            "F-018: BURNABLE log must match BURNABLE campfire"
+        );
+
+        // F-024 (R3): NOCLICK spider at 5u, far spider at 40u, AND elevated 3D-outside spider at
+        // (34.0, 1.0, 0.0) MUST all be absent!
+        assert!(
+            !view.entities.iter().any(|e| e.prefab == "spider"
+                && ((e.x - 5.0).abs() < 0.5
+                    || (e.x - 40.0).abs() < 0.5
+                    || (e.x - 34.0).abs() < 0.5)),
+            "F-024 (R3): NOCLICK, >34u XZ, and >34u 3D-sphere (34,1,0) entities must be excluded"
+        );
+
+        // F-018 & F-055 (R4): Conflicting `wet`/`moistureimmunity` tags vs `replica.inventoryitem:IsWet()`
+        // MUST unconditionally require `replica.inventoryitem:SetIsWet`, verify raw `IsWet()` opposes
+        // `GetIsWet()` BEFORE extraction, and obey Build 768999 `EntityScript:GetIsWet()` precedence!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local log_wet_tag = ThePlayer.components.inventory.itemslots[6]
+                local log_immune = ThePlayer.components.inventory.itemslots[7]
+                assert(log_wet_tag and log_wet_tag.prefab == "log")
+                assert(log_immune and log_immune.prefab == "log")
+                assert(log_wet_tag.replica and log_wet_tag.replica.inventoryitem and log_wet_tag.replica.inventoryitem.SetIsWet,
+                    "F-055: log_wet_tag must expose replica.inventoryitem:SetIsWet")
+                assert(log_immune.replica and log_immune.replica.inventoryitem and log_immune.replica.inventoryitem.SetIsWet,
+                    "F-055: log_immune must expose replica.inventoryitem:SetIsWet")
+                -- Case A: replica reports dry (false), `"wet"` tag set -> GetIsWet() == true -> ADDWETFUEL!
+                log_wet_tag.replica.inventoryitem:SetIsWet(false)
+                log_wet_tag:AddTag("wet")
+                assert(log_wet_tag.replica.inventoryitem:IsWet() == false, "F-055: raw replica IsWet must be false")
+                assert(log_wet_tag:GetIsWet() == true, "F-055: GetIsWet must oppose dry replica when wet tag is set")
+                -- Case B: replica reports wet (true), `"moistureimmunity"` tag set -> GetIsWet() == false -> ADDFUEL!
+                log_immune.replica.inventoryitem:SetIsWet(true)
+                log_immune:RemoveTag("wet")
+                log_immune:AddTag("moistureimmunity")
+                assert(log_immune.replica.inventoryitem:IsWet() == true, "F-055: raw replica IsWet must be true")
+                assert(log_immune:GetIsWet() == false, "F-055: GetIsWet must oppose wet replica when moistureimmunity is set")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let wet_conflict_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&wet_conflict_view).unwrap();
+        let cf_w_idx = wet_conflict_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "campfire")
+            .unwrap() as u8;
+        let slot6 = wet_conflict_view.inv[8].as_ref().expect("main tile 6 at inv[8]");
+        let slot7 = wet_conflict_view.inv[9].as_ref().expect("main tile 7 at inv[9]");
+        assert!(slot6.is_wet_fuel, "F-018 (R3): wet tag overrides dry replica");
+        assert!(!slot7.is_wet_fuel, "F-018 (R3): moistureimmunity tag overrides wet replica");
+        assert_eq!(
+            wet_conflict_view
+                .masks
+                .inv_apply_world_actions
+                .get(&(8, cf_w_idx))
+                .map(String::as_str),
+            Some("ADDWETFUEL")
+        );
+        assert_eq!(
+            wet_conflict_view
+                .masks
+                .inv_apply_world_actions
+                .get(&(9, cf_w_idx))
+                .map(String::as_str),
+            Some("ADDFUEL")
+        );
+
+        // F-007 (R4): Idle player with sufficient torch ingredients + pending classified inventory
+        // or overflow busy op (mirroring client `inventory_classified.lua:89,1647` /
+        // `container_classified.lua:78,1096`) MUST suppress BOTH `rec.can_build` AND `craft_mask`!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                assert(not ThePlayer:HasTag("busy"), "F-007 (R4): player must be idle")
+                local rinv = ThePlayer.replica and ThePlayer.replica.inventory
+                assert(rinv and rinv.classified, "F-007 (R4): replica.inventory.classified required")
+                rinv.classified._busy = true
+                rinv.classified.IsBusy = function(inst) return inst._busy == true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let pending_inv_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&pending_inv_view).unwrap();
+        assert!(!pending_inv_view.player.busy);
+        assert!(
+            pending_inv_view.recipes.iter().all(|r| !r.can_build),
+            "F-007 (R4): pending inventory classified op must set every rec.can_build == false"
+        );
+        assert_eq!(
+            pending_inv_view.masks.craft_mask,
+            [0u8; NATIVE_V1_MAX_REC_SLOTS],
+            "F-007 (R4): pending inventory classified op must zero craft_mask"
+        );
+        // Clear inventory pending op & verify overflow classified pending op also gates crafting!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer.replica.inventory.classified._busy = false
+                local bp = SpawnPrefab("backpack")
+                assert(bp and ThePlayer.components.inventory:GiveItem(bp))
+                ThePlayer.components.inventory:Equip(bp)
+                assert(bp.replica and bp.replica.container and bp.replica.container.classified,
+                    "F-007 (R4): equipped backpack must expose replica.container.classified")
+                bp.replica.container.classified._busy = true
+                bp.replica.container.classified.IsBusy = function(inst) return inst._busy == true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let pending_ov_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&pending_ov_view).unwrap();
+        assert!(
+            pending_ov_view.recipes.iter().all(|r| !r.can_build),
+            "F-007 (R4): pending overflow classified op must set every rec.can_build == false"
+        );
+        assert_eq!(pending_ov_view.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
+        // Clear overflow pending op -> torch becomes buildable again!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local bp = ThePlayer.components.inventory:GetEquippedItem(EQUIPSLOTS.BODY)
+                if bp and bp.replica and bp.replica.container and bp.replica.container.classified then
+                    bp.replica.container.classified._busy = false
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let cleared_ov_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert!(
+            cleared_ov_view
+                .recipes
+                .iter()
+                .any(|r| r.name == "torch" && r.can_build),
+            "F-007 (R4): clearing pending classified op restores torch can_build == true"
+        );
+
+        // F-007 & F-008: `busy` tag clears all verbs 1..=8 AND sets every `rec.can_build = false`!
+        sim.host().lua().load(r#"ThePlayer:AddTag("busy")"#).exec().unwrap();
+        let busy_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&busy_view).unwrap();
+        assert_eq!(busy_view.masks.verb_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(
+            busy_view.recipes.iter().all(|r| !r.can_build),
+            "F-007 (R2): busy player must have rec.can_build == false matching craft_mask == 0"
+        );
+
+        // F-008 (R2): restrictedtag and locked equipped slot prevent stowed EQUIP!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer:RemoveTag("busy")
+                local eq = ThePlayer.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+                if eq and eq.components.equippable then eq.components.equippable.preventunequipping = true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let locked_eq_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&locked_eq_view).unwrap();
+        assert_eq!(locked_eq_view.masks.inv_equip_mask[0], 0);
+        for (i, slot_opt) in locked_eq_view.inv.iter().enumerate().skip(3) {
+            if slot_opt
+                .as_ref()
+                .is_some_and(|s| s.equip_slot == EquipSlotKind::Hands)
+            {
+                assert_eq!(
+                    locked_eq_view.masks.inv_equip_mask[i], 0,
+                    "F-008 (R2): stowed HANDS item must not advertise EQUIP when HANDS is locked"
+                );
+            }
+        }
+
+        // F-048 (R4): Bank-scoped `AnimCatalog` lookup resolves `minotaur` (`bank="rook"`)
+        // `"jump_atk_loop"` to `klei_hash("jump_atk_loop")`, while an out-of-bank clip (playing
+        // `"jump_atk_loop"` on `spider` whose bank is `"spider"`) AND an unknown clip emit `0`!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local sp = SpawnPrefab("spider")
+                sp.Transform:SetPosition(3.0, 0, 0.0)
+                sp.AnimState:PlayAnimation("nonexistent_unresolved_clip_xyz")
+                local sp_oob = SpawnPrefab("spider")
+                sp_oob.Transform:SetPosition(3.0, 0, 3.0)
+                sp_oob.AnimState:PlayAnimation("jump_atk_loop", true)
+                local ag = SpawnPrefab("minotaur")
+                ag.Transform:SetPosition(-3.0, 0, 0.0)
+                ag.AnimState:PlayAnimation("jump_atk_loop", true)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let unk_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let unk_sp = unk_view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "spider" && (e.x - 3.0).abs() < 0.5 && e.z.abs() < 0.5)
+            .expect("unresolved-anim spider at (3,0) must be visible");
+        assert!(unk_sp.anim.is_empty());
+        assert_eq!(
+            unk_sp.anim_hash, 0,
+            "F-048: unresolved animation must emit anim_hash == 0 matching live client"
+        );
+        let oob_sp = unk_view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "spider" && (e.x - 3.0).abs() < 0.5 && (e.z - 3.0).abs() < 0.5)
+            .expect("out-of-bank-anim spider at (3,3) must be visible");
+        assert!(
+            oob_sp.anim.is_empty() && oob_sp.anim_hash == 0,
+            "F-048 (R4): clip from bank 'rook' played on bank 'spider' must emit 0 (bank-scoped parity)"
+        );
+        let ag_ent = unk_view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "minotaur")
+            .expect("minotaur at -3u must be visible");
+        assert_eq!(ag_ent.anim, "jump_atk_loop");
+        assert_eq!(
+            ag_ent.anim_hash,
+            klei_hash("jump_atk_loop"),
+            "F-048 (R4): in-bank clip outside short probe list must resolve to klei_hash"
+        );
+
+        // F-018 (R2): Removing replicated `BURNABLE_fuel` tag clears `fuel_tag` & ADDFUEL (no server-component reconstruction!).
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                for _, it in pairs(ThePlayer.components.inventory.itemslots) do
+                    if it and it.prefab == "log" then it:RemoveTag("BURNABLE_fuel") end
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let stripped_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        for slot in stripped_view
+            .inv
+            .iter()
+            .flatten()
+            .filter(|s| s.prefab == "log")
+        {
+            assert!(
+                slot.fuel_tag.is_none(),
+                "F-018 (R2): held fuel_tag must not be reconstructed from server components when tag is absent"
+            );
+        }
+
+        // F-004 & F-050 (R3): Inked daylight player sees 0 entities, light8 == [0.0; 8], AND vis_radius == 0.0!
+        sim.host()
+            .lua()
+            .load(r#"ThePlayer:AddTag("inked")"#)
+            .exec()
+            .unwrap();
+        let inked_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let inked_enc = crate::zero_cheat::encode_native_v1(&inked_view);
+        assert!(inked_view.entities.is_empty(), "F-004: inked player must see 0 entities");
+        assert_eq!(inked_view.env.light8, [0.0; 8], "F-004/F-023: inked player must have light8 == [0.0; 8]");
+        assert_eq!(inked_view.player.vis_radius, 0.0, "F-050: inked player must have vis_radius == 0.0");
+        assert_eq!(inked_enc.obs[27], 0.0, "F-050: encoded self_obs[27] must be 0.0 when inked");
+
+        // F-042 (R3): Recording `StagedTrialWorld` MUST return `None` from `sim_mut()`, preventing
+        // safe-Rust `std::mem::swap` or premature `finish_replay()`, while non-recording returns `Some`.
+        let mut non_rec_world = world;
+        assert!(non_rec_world.sim_mut().is_some());
+        let tmp_rec = UnitTempDir::create("dst_rl_f042_rec_sim_mut");
+        let rec_dest = tmp_rec.0.join("recording_locked.dstreplay");
+        let mut rec_world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            43,
+            Some(rec_dest.clone()),
+        )
+        .unwrap();
+        assert!(
+            rec_world.sim_mut().is_none(),
+            "F-042 (R3): recording StagedTrialWorld must deny mutable Simulation access"
+        );
+        drop(rec_world);
+        assert!(!rec_dest.exists());
+        assert_no_leftover_staging_dirs(&tmp_rec.0, "F-042");
+
+        // 2. Caves pitch darkness (`F-004` R3): turn off lantern & place spider at 1.0u -> MUST be invisible!
+        let cave_world = spawn_native_sim_world(
+            NativeScenario::CavesSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            77,
+            None,
+        )
+        .unwrap();
+        let cave_sim = cave_world.sim();
+        let cpg = cave_world.player_guid();
+        cave_sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local eq = ThePlayer.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+                if eq and eq.components.machine then eq.components.machine:TurnOff() end
+                local sp = SpawnPrefab("spider")
+                sp.Transform:SetPosition(1.0, 0, 0.0)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let dark_view = extract_native_zero_cheat_view(
+            cave_sim,
+            cpg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert!(!dark_view.player.has_nightvision);
+        assert!(
+            dark_view.entities.is_empty(),
+            "F-004: pitch-dark 1.0u spider without nightvision must be invisible, saw: {:?}",
+            dark_view.entities.iter().map(|e| &e.prefab).collect::<Vec<_>>()
+        );
+        // F-004 (R3): Ghost WITHOUT nightvision (`playerghost` + `SetGhostVision(true)`) does NOT
+        // get dark sight in Build 768999 (`playervision:HasNightVision() == false`)!
+        cave_sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer:AddTag("playerghost")
+                if ThePlayer.components.playervision then
+                    ThePlayer.components.playervision:SetGhostVision(true)
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let ghost_view = extract_native_zero_cheat_view(
+            cave_sim,
+            cpg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert!(!ghost_view.player.has_nightvision, "F-004 (R3): ghost without nightvision has_nightvision == false");
+        assert!(
+            ghost_view.entities.is_empty(),
+            "F-004 (R3): ghost without nightvision must NOT see pitch-dark 1.0u spider"
+        );
+        assert_eq!(
+            ghost_view.env.light8,
+            [0.0; 8],
+            "F-004 (R3): ghost without nightvision must receive light8 == [0.0; 8]"
+        );
+
+        // F-004 (R3): Forced nightvision (`PushForcedNightVision`, e.g. `ancienttree_fruits` buff)
+        // MUST grant `has_nightvision == true`, `light8 == [1.0; 8]`, `vis_radius == 34.0`, AND reveal dark spider!
+        cave_sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer:RemoveTag("playerghost")
+                if ThePlayer.components.playervision then
+                    ThePlayer.components.playervision:SetGhostVision(false)
+                    ThePlayer.components.playervision:PushForcedNightVision("ancientfruit_test", 1)
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let forced_nv_view = extract_native_zero_cheat_view(
+            cave_sim,
+            cpg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert!(forced_nv_view.player.has_nightvision, "F-004 (R3): PushForcedNightVision sets has_nightvision == true");
+        assert_eq!(forced_nv_view.env.light8, [1.0; 8], "F-004 (R3): forced nightvision sets light8 == [1.0; 8]");
+        assert_eq!(forced_nv_view.player.vis_radius, DEFAULT_ENTITY_OBS_RANGE, "F-050: forced NV vis_radius == 34.0");
+        assert!(
+            forced_nv_view.entities.iter().any(|e| e.prefab == "spider"),
+            "F-004 (R3): forced nightvision must reveal 1.0u pitch-dark spider"
+        );
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let nb = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let offset = out.len() as u32;
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        let count = entries.len() as u16;
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Regression for `F-048` (R4): A clip present ONLY inside nested
+    /// `data/databundles/anim_dynamic.zip` resolves in-bank via `extract_native_zero_cheat_view`
+    /// and emits `0` when played on an entity with a different bank!
+    #[test]
+    fn f048_dynamic_bundle_only_clip_resolves_in_bank_and_emits_zero_out_of_bank() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-048 dynamic bundle regression");
+            }
+            return;
+        };
+
+        let tmp = UnitTempDir::create("dst_rl_f048_dyn_bundle");
+        let anim_dir = tmp.0.join("anim");
+        let bundles_dir = tmp.0.join("databundles");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+        std::fs::create_dir_all(&bundles_dir).unwrap();
+
+        // Put `wilson` + `spider` in `anim/`, and put `"dyn_bundle_only_clip"` ONLY inside
+        // nested `databundles/anim_dynamic.zip` under bank `"rook"`!
+        let wilson_bin = build_synthetic_anim_bin("wilson", &[("idle_loop", 0xff, 30.0, 10)]);
+        let spider_bin = build_synthetic_anim_bin("spider", &[("idle", 0xff, 30.0, 10)]);
+        let rook_dyn_bin = build_synthetic_anim_bin(
+            "rook",
+            &[("idle", 0xff, 30.0, 10), ("dyn_bundle_only_clip", 0xff, 30.0, 12)],
+        );
+        std::fs::write(
+            anim_dir.join("wilson.zip"),
+            make_stored_zip(&[("anim.bin", &wilson_bin)]),
+        )
+        .unwrap();
+        std::fs::write(
+            anim_dir.join("spider.zip"),
+            make_stored_zip(&[("anim.bin", &spider_bin)]),
+        )
+        .unwrap();
+        let nested_rook_zip = make_stored_zip(&[("anim.bin", &rook_dyn_bin)]);
+        let anim_dynamic_zip = make_stored_zip(&[("rook_dyn_pack.zip", &nested_rook_zip)]);
+        std::fs::write(bundles_dir.join("anim_dynamic.zip"), &anim_dynamic_zip).unwrap();
+
+        let world = spawn_native_sim_world(
+            NativeScenario::SpiderCombat,
+            &zip_path,
+            Some(&tmp.0),
+            false,
+            99,
+            None,
+        )
+        .unwrap();
+        let sim = world.sim();
+        let pg = world.player_guid();
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local ag = SpawnPrefab("minotaur")
+                ag.Transform:SetPosition(4.0, 0, 0.0)
+                ag.AnimState:PlayAnimation("dyn_bundle_only_clip", true)
+                local sp = SpawnPrefab("spider")
+                sp.Transform:SetPosition(-4.0, 0, 0.0)
+                sp.AnimState:PlayAnimation("dyn_bundle_only_clip", true)
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let ag = view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "minotaur")
+            .expect("minotaur must be visible");
+        assert_eq!(ag.anim, "dyn_bundle_only_clip");
+        assert_eq!(
+            ag.anim_hash,
+            klei_hash("dyn_bundle_only_clip"),
+            "F-048 (R4): dynamic-bundle-only clip must resolve in-bank for minotaur (bank 'rook')"
+        );
+        let sp = view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "spider" && (e.x + 4.0).abs() < 0.5)
+            .expect("spider at -4u must be visible");
+        assert!(
+            sp.anim.is_empty() && sp.anim_hash == 0,
+            "F-048 (R4): dynamic-bundle-only clip from bank 'rook' must emit 0 on bank 'spider'"
+        );
+    }
+
+    /// Real-DST regression for `F-007` (R5): exercises ACTUAL `run_native_sim_trial`
+    /// (`RpcDelayQueue` + `ObsDelayRing`) under BOTH `obs_delay_ticks = 0` AND `obs_delay_ticks = 2`
+    /// with 180 ms uplink RTT (6-tick delay, `ticks_per_step = 2`). A torch craft submitted at
+    /// tick 0 MUST immediately suppress `rec.can_build`, `craft_mask`, and `verb_mask[Craft]`
+    /// on ticks 2 & 4 while in-flight (even when `ObsDelayRing` delivers a pre-send snapshot!),
+    /// and MUST recover to buildable once delivered with spare ingredients!
+    #[test]
+    fn f007_run_native_sim_trial_pending_craft_gate_zero_and_nonzero_obs_delay() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-007 queued craft regression");
+            }
+            return;
+        };
+
+        for obs_delay_ticks in [0u32, 2u32] {
+            let world = spawn_native_sim_world(
+                NativeScenario::OverworldSurvival,
+                &zip_path,
+                None,
+                require_live_tests(),
+                707 + u64::from(obs_delay_ticks),
+                None,
+            )
+            .unwrap();
+            // Give 4 twigs + 4 cutgrass so Wilson can build TWO torches (spares remain after craft #1).
+            world
+                .sim()
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local tw = SpawnPrefab("twigs"); tw.components.stackable:SetStackSize(4)
+                    assert(ThePlayer.components.inventory:GiveItem(tw))
+                    local cg = SpawnPrefab("cutgrass"); cg.components.stackable:SetStackSize(4)
+                    assert(ThePlayer.components.inventory:GiveItem(cg))
+                    "#,
+                )
+                .exec()
+                .unwrap();
+
+            let latency = LatencyConfig {
+                rtt_mean_ms: 180.0, // round(180 / 33.333) == 5 ticks -> delivers at tick 5
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks,
+            };
+            let mut step_idx = 0usize;
+            let mut saw_suppressed_while_inflight = false;
+            let mut saw_recovered_after_delivery = false;
+            let mut crafted_torch_observed = false;
+            let summary = run_native_sim_trial(
+                world,
+                latency,
+                42,
+                25,
+                2,
+                TaskConditioning::default(),
+                |obs| {
+                    crate::zero_cheat::validate_native_masks(obs)
+                        .expect("F-007: delivered obs masks must always be self-consistent");
+                    let cur = step_idx;
+                    step_idx += 1;
+                    if obs.inv.iter().flatten().any(|s| s.prefab == "torch") {
+                        crafted_torch_observed = true;
+                    }
+                    if cur == 0 {
+                        let torch_slot = obs
+                            .recipes
+                            .iter()
+                            .position(|r| r.name == "torch" && r.can_build)
+                            .expect("F-007: torch must be buildable on step 0");
+                        assert_eq!(obs.masks.craft_mask[torch_slot], 1);
+                        assert_eq!(obs.masks.verb_mask[crate::latency::NativeVerb::Craft as usize], 1);
+                        return NativeAction {
+                            move_dir: 0,
+                            verb: crate::latency::NativeVerb::Craft as u8,
+                            arg1: torch_slot as u8,
+                            arg2: 0,
+                        };
+                    }
+                    // Steps 1 & 2 (ticks 2 & 4): RPC delivering at tick 5 is STILL in flight!
+                    if cur == 1 || cur == 2 {
+                        assert!(
+                            obs.recipes.iter().all(|r| !r.can_build),
+                            "F-007 (obs_delay={obs_delay_ticks}, step={cur}): in-flight craft must set rec.can_build=false"
+                        );
+                        assert_eq!(
+                            obs.masks.craft_mask,
+                            [0u8; NATIVE_V1_MAX_REC_SLOTS],
+                            "F-007 (obs_delay={obs_delay_ticks}, step={cur}): in-flight craft must zero craft_mask"
+                        );
+                        assert_eq!(
+                            obs.masks.verb_mask[crate::latency::NativeVerb::Craft as usize],
+                            0,
+                            "F-007 (obs_delay={obs_delay_ticks}, step={cur}): in-flight craft must zero verb_mask[Craft]"
+                        );
+                        saw_suppressed_while_inflight = true;
+                    } else if cur >= 5 {
+                        // Delivered at tick 5; by tick 10+ even 2-tick delayed obs sees recovery!
+                        if obs.recipes.iter().any(|r| r.name == "torch" && r.can_build)
+                            && obs.masks.verb_mask[crate::latency::NativeVerb::Craft as usize] == 1
+                        {
+                            saw_recovered_after_delivery = true;
+                        }
+                    }
+                    NativeAction::move_only(0)
+                },
+            )
+            .unwrap();
+            assert!(summary.rpcs_delivered >= 1);
+            assert!(
+                saw_suppressed_while_inflight,
+                "F-007 (obs_delay={obs_delay_ticks}): must observe suppression while craft RPC in flight"
+            );
+            assert!(
+                saw_recovered_after_delivery,
+                "F-007 (obs_delay={obs_delay_ticks}): must observe craft recovery after delivery"
+            );
+            assert!(
+                crafted_torch_observed,
+                "F-007 (obs_delay={obs_delay_ticks}): crafted torch must actually appear in inventory"
+            );
+        }
+    }
+
+    /// Real-DST regression for `F-016` (R5): Build `768999` exact repair material & mode tag
+    /// matching (`componentactions.lua:1697-1707`). A `WOOD` `log` MUST NOT advertise or pass
+    /// validation for `REPAIR` on a damaged `ICE` `icehat`, while `ICE` `ice` MUST advertise
+    /// `REPAIR`, pass validation, translate, and actually repair the `icehat` on execution!
+    #[test]
+    fn f016_real_dst_repair_material_log_vs_ice_on_damaged_icehat() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-016 repair material regression");
+            }
+            return;
+        };
+
+        let mut world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            1616,
+            None,
+        )
+        .unwrap();
+        let pg = world.player_guid();
+        let sim = world.sim_mut().expect("non-recording world allows setup");
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                if not Prefabs["ice"] and LoadPrefabFile then
+                    RegisterPrefabs(LoadPrefabFile("prefabs/inv_rocks_ice"))
+                end
+                if not Prefabs["icehat"] and LoadPrefabFile then
+                    RegisterPrefabs(LoadPrefabFile("prefabs/hats"))
+                end
+                local w = ThePlayer
+                local log_item = SpawnPrefab("log")
+                local ice_item = SpawnPrefab("ice")
+                local hat = SpawnPrefab("icehat")
+                assert(log_item, "spawn log")
+                assert(ice_item, "spawn ice")
+                assert(hat, "spawn icehat")
+                hat.components.perishable:SetPercent(0.5)
+                assert(w.components.inventory:GiveItem(log_item))
+                assert(w.components.inventory:GiveItem(ice_item))
+                assert(w.components.inventory:GiveItem(hat))
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&view).unwrap();
+
+        let log_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "log"))
+            .expect("log slot");
+        let ice_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "ice"))
+            .expect("ice slot");
+        let hat_slot = view
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.prefab == "icehat"))
+            .expect("icehat slot");
+        // F-064 (R6): Explicitly assert real `log`'s extracted repair capability and canonical
+        // source tags (`health_wood`) BEFORE testing `log` -> `icehat` rejection!
+        let log_rec = view.inv[log_slot].as_ref().unwrap();
+        assert!(
+            log_rec.can_repair,
+            "F-064: real Build 768999 log must extract can_repair == true"
+        );
+        assert!(
+            log_rec.repair_source_tags.iter().any(|t| t == "health_wood"),
+            "F-064: real Build 768999 log must extract health_wood tag, got {:?}",
+            log_rec.repair_source_tags
+        );
+        let ice_rec = view.inv[ice_slot].as_ref().unwrap();
+        assert!(ice_rec.can_repair && ice_rec.repair_source_tags.iter().any(|t| t == "freshen_ice"));
+        let hat_rec = view.inv[hat_slot].as_ref().unwrap();
+        assert!(hat_rec.is_repairable && hat_rec.repair_target_tags.iter().any(|t| t == "freshen_ice"));
+        let hat_pct_before = hat_rec.pct;
+        assert!((0.0..1.0).contains(&hat_pct_before));
+
+        // Incompatible `log` (WOOD `health_wood`) -> `icehat` (ICE `freshen_ice`) MUST NOT be advertised!
+        assert_eq!(
+            view.masks.inv_apply_inv_mask[log_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            0,
+            "F-016: WOOD log must NOT advertise REPAIR on ICE icehat"
+        );
+        // Forcing log -> icehat REPAIR into masks MUST be rejected by `validate_native_masks`!
+        let mut forced_bad = view.clone();
+        forced_bad.masks.inv_apply_inv_mask[log_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot] = 1;
+        forced_bad
+            .masks
+            .inv_apply_inv_actions
+            .insert((log_slot as u8, hat_slot as u8), "REPAIR".to_owned());
+        forced_bad.masks.recompute_verb_mask();
+        assert!(
+            crate::zero_cheat::validate_native_masks(&forced_bad).is_err(),
+            "F-016: validate_native_masks must reject WOOD log REPAIR on ICE icehat"
+        );
+
+        // Compatible `ice` (ICE `freshen_ice`) -> `icehat` (ICE `freshen_ice`) MUST be advertised,
+        // pass validation, translate, and actually increase `icehat` perish pct when executed!
+        assert_eq!(
+            view.masks.inv_apply_inv_mask[ice_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            1,
+            "F-016: ICE ice must advertise REPAIR on damaged ICE icehat"
+        );
+        assert_eq!(
+            view.masks
+                .inv_apply_inv_actions
+                .get(&(ice_slot as u8, hat_slot as u8))
+                .map(String::as_str),
+            Some("REPAIR")
+        );
+
+        // F-060 (R6): Real-DST mounted (`is_riding`) & unmounted heavy-lifting (`is_heavy_lifting`)
+        // extraction & mask gating against a world `repairable_wood`+`healthrepairable` target!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                local wt = SpawnPrefab("rocks")
+                wt.Transform:SetPosition(2.0, 0, 0.0)
+                wt:AddTag("repairable_wood")
+                wt:AddTag("healthrepairable")
+                wt:AddTag("needssewing")
+                -- 1) Unmounted heavy lifting suppresses BOTH held ice->icehat & world log->wt REPAIR!
+                w._orig_hl = w.replica.inventory.IsHeavyLifting
+                w.replica.inventory.IsHeavyLifting = function() return true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let heavy_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&heavy_view).unwrap();
+        assert!(heavy_view.player.is_heavy_lifting && !heavy_view.player.is_riding);
+        let wt_idx_h = heavy_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "rocks" && (e.x - 2.0).abs() < 0.5)
+            .expect("repairable world rock at (2,0)");
+        assert_eq!(
+            heavy_view.masks.inv_apply_inv_mask[ice_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            0,
+            "F-060: unmounted heavy lifting must suppress held ice->icehat REPAIR"
+        );
+        assert_eq!(
+            heavy_view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + wt_idx_h],
+            0,
+            "F-060: unmounted heavy lifting must suppress world log->rock REPAIR"
+        );
+
+        // 2) Mounted (`is_riding=true`, not heavy): held ice->icehat REPAIR ALLOWED, world log->wt REPAIR BLOCKED!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                w.replica.inventory.IsHeavyLifting = w._orig_hl
+                w._orig_riding = w.replica.rider and w.replica.rider.IsRiding
+                if w.replica.rider then
+                    w.replica.rider.IsRiding = function() return true end
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let riding_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&riding_view).unwrap();
+        assert!(riding_view.player.is_riding && !riding_view.player.is_heavy_lifting);
+        let wt_idx_r = riding_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "rocks" && (e.x - 2.0).abs() < 0.5)
+            .expect("repairable world rock at (2,0)");
+        assert_eq!(
+            riding_view.masks.inv_apply_inv_mask[ice_slot * NATIVE_V1_MAX_INV_SLOTS + hat_slot],
+            1,
+            "F-060: mounted actor must still permit held owned ice->icehat REPAIR"
+        );
+        assert_eq!(
+            riding_view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + wt_idx_r],
+            0,
+            "F-060: mounted actor must suppress world log->rock REPAIR"
+        );
+
+        // 3) Unmounted normal: world log->wt REPAIR IS advertised!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                if w.replica.rider then w.replica.rider.IsRiding = w._orig_riding end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let normal_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&normal_view).unwrap();
+        let wt_idx_n = normal_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "rocks" && (e.x - 2.0).abs() < 0.5)
+            .expect("repairable world rock at (2,0)");
+        assert_eq!(
+            normal_view.masks.inv_apply_world_mask[log_slot * NATIVE_V1_MAX_ENT_SLOTS + wt_idx_n],
+            1,
+            "F-060: unmounted normal actor must advertise world log->rock REPAIR"
+        );
+        let rpcs = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: crate::latency::NativeVerb::InvApplyInv as u8,
+                arg1: ice_slot as u8,
+                arg2: hat_slot as u8,
+            },
+            &view,
+        )
+        .unwrap();
+        for rpc in &rpcs {
+            dispatch_client_rpc(sim, rpc).unwrap();
+        }
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        let after = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let hat_after = after
+            .inv
+            .iter()
+            .flatten()
+            .find(|s| s.prefab == "icehat")
+            .expect("icehat still present after repair");
+        assert!(
+            hat_after.pct > hat_pct_before,
+            "F-016: executing ICE->icehat REPAIR must increase icehat condition ({} -> {})",
+            hat_pct_before,
+            hat_after.pct
+        );
+
+        // F-059 (R6): Multi-recipe (>24 known menu candidates) ordering & truncation stability
+        // under pending classified op overlay: unlock >=30 menu recipes and verify ALL 24 recipe
+        // slot IDs & ordering remain 100% IDENTICAL when `builder_busy` toggles true!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local w = ThePlayer
+                local tw = SpawnPrefab("twigs"); tw.components.stackable:SetStackSize(4); w.components.inventory:GiveItem(tw)
+                local cg = SpawnPrefab("cutgrass"); cg.components.stackable:SetStackSize(4); w.components.inventory:GiveItem(cg)
+                local added = 0
+                for name, rec in pairs(AllRecipes) do
+                    if type(rec) == "table" and rec.name and rec.placer == nil and rec.builder_tag == nil then
+                        w.components.builder:AddRecipe(rec.name)
+                        added = added + 1
+                        if added >= 35 then break end
+                    end
+                end
+                assert(added >= 30, "F-059: expected >=30 unlocked menu recipes, got " .. tostring(added))
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let before_busy = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert_eq!(before_busy.recipes.len(), NATIVE_V1_MAX_REC_SLOTS);
+        assert!(before_busy.recipes.iter().any(|r| r.can_build));
+        let names_before: Vec<String> = before_busy.recipes.iter().map(|r| r.name.clone()).collect();
+        let hashes_before: Vec<u32> = before_busy.recipes.iter().map(|r| r.name_hash).collect();
+
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local rinv = ThePlayer.replica and ThePlayer.replica.inventory
+                assert(rinv and rinv.classified)
+                rinv.classified._busy = true
+                rinv.classified.IsBusy = function(inst) return inst._busy == true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let during_busy = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&during_busy).unwrap();
+        let names_during: Vec<String> = during_busy.recipes.iter().map(|r| r.name.clone()).collect();
+        let hashes_during: Vec<u32> = during_busy.recipes.iter().map(|r| r.name_hash).collect();
+        assert_eq!(
+            names_during, names_before,
+            "F-059: pending overlay must NOT permute or drop any of the 24 recipe slots!"
+        );
+        assert_eq!(hashes_during, hashes_before);
+        assert!(during_busy.recipes.iter().all(|r| !r.can_build));
+        assert_eq!(during_busy.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
+        assert_eq!(during_busy.masks.verb_mask[crate::latency::NativeVerb::Craft as usize], 0);
+    }
+}

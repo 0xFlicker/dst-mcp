@@ -1,0 +1,25 @@
+[package]
+name = "dst-rl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Strict ZeroCheatView client adapter, Lag-Comp-OFF RPC queue, Combat/AG/MapUNet policy runner, and C-ABI SimPool"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+clap.workspace = true
+dst-anim.workspace = true
+dst-core.workspace = true
+dst-lua.workspace = true
+dst-replay.workspace = true
+dst-sim.workspace = true
+dst-world.workspace = true
+mlua.workspace = true
+rayon.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true

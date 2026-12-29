@@ -1,0 +1,33 @@
+# Local experiments and private data
+/.local/
+/target/
+.env
+.env.*
+*.log
+*.jsonl
+*.mkv
+*.mp4
+*.npy
+*.npz
+*.pt
+*.pth
+*.onnx
+*.dmp
+
+# Installed game content and server data
+/scripts.zip
+/databundles/
+/game-data/
+/worlds/
+/saves/
+/recordings/
+cluster_token.txt
+*.tex
+anim.bin
+build.bin
+
+# Local editor and platform state
+.DS_Store
+Thumbs.db
+/.idea/
+/.vscode/

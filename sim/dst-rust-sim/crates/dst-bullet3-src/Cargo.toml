@@ -1,0 +1,9 @@
+[package]
+name = "dst-bullet3-src"
+version.workspace = true
+edition.workspace = true
+license = "Zlib"
+description = "Minimal vendored Bullet3 core C++ subset (LinearMath, BulletCollision, BulletDynamics) built via unity files"
+
+[dependencies]
+cc.workspace = true
