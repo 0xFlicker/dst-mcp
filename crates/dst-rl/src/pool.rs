@@ -12,10 +12,12 @@
 //! - **Zero unreplicated ground state:** Ground entities NEVER expose `fuel_pct` or mob HP to the
 //!   actor (`ClientEntitySnap`); authoritative `AuthEntity::{hp, fuel_pct}` stays strictly inside
 //!   evaluator/server simulation state.
-//! - **Build 768999 client quantization (`F-005`) & zero dark proximity exception (`F-004`):**
-//!   Player vitals and carried item condition percentages are quantized in `project_live_view`
-//!   before encoding and before `ADDFUEL` eligibility checks; pitch-dark targets (`light <= 0.05`
-//!   without nightvision/ghost) are strictly invisible at ANY distance.
+//! - **Build 768999 client quantization (`F-005`), zero dark proximity/ghost exception (`F-004`),
+//!   and `LightWatcher` hysteresis (`F-049`):** Player vitals and carried item condition
+//!   percentages are quantized in `project_live_view` before encoding and before `ADDFUEL`
+//!   eligibility checks; `CanEntitySeePoint`/`light8` use `NATIVE_V1_LIGHT_CUTOFF = 0.0` with
+//!   strict `has_nightvision` (never unconditional `is_ghost`), while `in_light`/darkness/Charlie
+//!   use Build `768999` `LightWatcher` hysteresis (`<= 0.05` dark / `>= 0.075` light).
 //! - **Tick-boundary alignment:** Commands queued at `tick` drain at `deliver_tick <= tick`
 //!   BEFORE motion/combat/survival integration and BEFORE `tick += 1`, matching
 //!   `dst_sim::Simulation::step_tick`.
@@ -45,8 +47,8 @@ use crate::zero_cheat::{
     ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
     NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
     DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM,
-    NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_LIGHT_CUTOFF, NATIVE_V1_MAX_ENT_SLOTS,
-    NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
+    NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS,
+    NATIVE_V1_MAX_REC_SLOTS,
 };
 
 /// Hard ceiling on parallel environments per `SimPool` (`F-042`).
@@ -54,16 +56,33 @@ pub const MAX_POOL_ENVS: usize = 4096;
 /// Hard ceiling on total contiguous flat buffer memory per `SimPool` (`256 MiB`, `F-042`).
 pub const MAX_POOL_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
-/// Number of continuous pitch-dark ticks (4.0 s at 30 Hz) before Charlie deals 100 damage (`F-009`).
+/// Number of continuous dark ticks (4.0 s at 30 Hz) before Charlie deals 100 damage (`F-009`, `F-049`).
 const CHARLIE_DARK_STRIKE_TICKS: u32 = 120;
+/// Build `768999` `player_common.lua:2447-2449` / `LightWatcher` hysteresis dark threshold (`<= 0.05`, `F-049`).
+/// Kept strictly separate from [`NATIVE_V1_LIGHT_CUTOFF`] (`0.0`), which governs `CanEntitySeePoint` & `light8`.
+const LIGHT_WATCHER_DARK_THRESH: f32 = 0.05;
+/// Build `768999` `player_common.lua:2447-2449` / `LightWatcher` hysteresis light threshold (`>= 0.075`, `F-049`).
+const LIGHT_WATCHER_LIGHT_THRESH: f32 = 0.075;
 /// Build `768999` `TUNING.WILSON_ATTACK_PERIOD = 0.4s` -> `12` ticks at 30 Hz (`F-009`).
 const WILSON_ATTACK_PERIOD_TICKS: u32 = 12;
-/// Build `768999` `SGwilson` melee swing busy/windup window (`6` ticks at 30 Hz, `F-009`).
-const WILSON_ATTACK_BUSY_TICKS: u32 = 6;
+/// Build `768999` `SGwilson.lua:11021-11027` normal weapon attack impact (`TimeEvent(8 * FRAMES)`, `F-009`).
+const WILSON_ATTACK_IMPACT_TICKS: u32 = 8;
+/// Build `768999` `SGwilson.lua:10941, 11106-11109` minimum `attack` state timeout (`13 * FRAMES`, `F-009`).
+const WILSON_ATTACK_STATE_TICKS: u32 = 13;
 /// DST Wilson hunger drain rate (`75.0 / 480.0` hunger/sec).
 const WILSON_HUNGER_DRAIN_PER_SEC: f32 = 75.0 / 480.0;
 /// DST starvation health drain rate (`1.25` HP/sec at 0 hunger).
 const STARVATION_HP_DRAIN_PER_SEC: f32 = 1.25;
+
+/// Evaluates Build `768999` `LightWatcher` hysteresis (`crates/dst-world/src/light.rs:323-336`, `F-049`).
+#[inline]
+fn step_light_watcher_hysteresis(was_in_light: bool, light_val: f32) -> bool {
+    if was_in_light {
+        light_val > LIGHT_WATCHER_DARK_THRESH
+    } else {
+        light_val >= LIGHT_WATCHER_LIGHT_THRESH
+    }
+}
 
 /// Built-in training & evaluation scenarios for [`SimPool`] (`docs/RL_NATIVE_V1_SPEC.md` §4.1).
 #[repr(u32)]
@@ -195,11 +214,11 @@ impl AuthEntity {
     }
 }
 
-/// Actual Build `768999` container slot capacity for worn body containers (`F-047`).
+/// Actual Build `768999` container slot capacity for worn body containers (`F-047`, `F-053`).
 #[inline]
 fn container_capacity(prefab: &str) -> usize {
     match prefab {
-        "backpack" | "icepack" | "spicepack" | "seedpouch" => 8,
+        "backpack" => 8,
         "piggyback" => 12,
         "krampus_sack" => 14,
         _ => 0,
@@ -393,10 +412,14 @@ struct WorkerEnv {
     charlie_timer_ticks: u32,
     /// Remaining Wilson attack cooldown ticks (`TUNING.WILSON_ATTACK_PERIOD = 12`, `F-009`).
     player_attack_cd_ticks: u32,
-    /// Remaining Wilson attack swing busy window ticks (`6` ticks, `F-009`).
-    player_attack_busy_ticks: u32,
+    /// Remaining ticks until normal weapon attack damage impact resolves (`8` ticks, `F-009`).
+    player_attack_impact_ticks: u32,
+    /// Remaining ticks in `SGwilson` `attack` state (`13` ticks, `attacking = true`, `busy = false`, `F-009`).
+    player_attack_state_ticks: u32,
     /// Target GUID locked for the current attack swing (`F-009`).
     player_attack_target: Option<Guid>,
+    /// Optional ambient RGB luminance override used by hysteresis/dim-light dynamics (`F-049`).
+    ambient_rgb_override: Option<[f32; 3]>,
     next_guid: u32,
 
     // Authoritative simulation state (NEVER overwritten by ObsDelayRing, NEVER pruned by obs range!).
@@ -461,8 +484,10 @@ impl WorkerEnv {
             observed_darkness_ticks: 0,
             charlie_timer_ticks: 0,
             player_attack_cd_ticks: 0,
-            player_attack_busy_ticks: 0,
+            player_attack_impact_ticks: 0,
+            player_attack_state_ticks: 0,
             player_attack_target: None,
+            ambient_rgb_override: None,
             next_guid: 500,
             auth_player: ClientPlayerSnap::default(),
             auth_inv: vec![None; NATIVE_V1_MAX_INV_SLOTS],
@@ -516,8 +541,10 @@ impl WorkerEnv {
         self.observed_darkness_ticks = 0;
         self.charlie_timer_ticks = 0;
         self.player_attack_cd_ticks = 0;
-        self.player_attack_busy_ticks = 0;
+        self.player_attack_impact_ticks = 0;
+        self.player_attack_state_ticks = 0;
         self.player_attack_target = None;
+        self.ambient_rgb_override = None;
         self.next_guid = 500;
         self.auth_inv = vec![None; NATIVE_V1_MAX_INV_SLOTS];
         self.overflow_storage.clear();
@@ -527,9 +554,9 @@ impl WorkerEnv {
         self.auth_player = ClientPlayerSnap {
             guid: Guid(1),
             alive: true,
-            in_light: true,
-            light_val: 1.0,
-            vis_radius: 20.0,
+            in_light: false,
+            light_val: 0.0,
+            vis_radius: 0.0,
             has_nightvision: false,
             task: TaskConditioning {
                 mode: self.scenario.default_task_mode(),
@@ -937,7 +964,11 @@ impl WorkerEnv {
     }
 
     fn rebuild_lights(&mut self) {
-        self.lights = if self.shard == ShardKind::Caves {
+        self.lights = if let Some([r, g, b]) = self.ambient_rgb_override {
+            let mut lw = LightWorld::new_dark();
+            lw.set_ambient_colour(r, g, b);
+            lw
+        } else if self.shard == ShardKind::Caves {
             LightWorld::new_dark()
         } else {
             LightWorld::new()
@@ -1044,6 +1075,14 @@ impl WorkerEnv {
         }
     }
 
+    /// Cancels any active `SGwilson` `attack` swing without resetting `player_attack_cd_ticks` (`F-009`).
+    fn cancel_active_attack(&mut self) {
+        self.player_attack_impact_ticks = 0;
+        self.player_attack_state_ticks = 0;
+        self.player_attack_target = None;
+        self.auth_player.attacking = false;
+    }
+
     /// Applies Build `768999` `components/inventory.lua:433-453` armor stacking (`F-039`):
     /// - Absorbed fraction = `max(absorb_i)` across active equipped armor pieces (NOT multiplicative!).
     /// - HP damage = `raw_dmg * (1.0 - max_absorb)`.
@@ -1087,28 +1126,27 @@ impl WorkerEnv {
             self.auth_player.alive = false;
             self.player_vel = Vec3::ZERO;
             self.auth_player.moving = false;
-            self.player_attack_busy_ticks = 0;
-            self.player_attack_target = None;
-            self.auth_player.attacking = false;
+            self.cancel_active_attack();
             self.auth_player.busy = false;
             *reward -= 5.0;
         }
     }
 
     /// Advances 1 authoritative 30 Hz tick of player attack swing/cooldown, enemy AI/combat,
-    /// hunger, fuel drain, and darkness/Charlie (`F-009`, `F-039`, `F-040`).
+    /// hunger, fuel drain, and `LightWatcher` hysteresis darkness/Charlie (`F-009`, `F-039`, `F-040`, `F-049`).
     fn advance_combat_and_survival_tick(&mut self, reward: &mut f32) {
         if !self.auth_player.alive {
             return;
         }
 
-        // 0. Player melee attack cooldown & 6-tick attack swing resolution (`F-009`).
+        // 0. Build 768999 `SGwilson` normal weapon attack timeline (`F-009`):
+        //    - `min_attack_period = 12` ticks cooldown (`player_attack_cd_ticks`).
+        //    - Impact fires at frame 8 (`player_attack_impact_ticks`).
+        //    - `attack` state timeout at frame 13 (`player_attack_state_ticks`, `attacking = true`, `busy = false`).
         self.player_attack_cd_ticks = self.player_attack_cd_ticks.saturating_sub(1);
-        if self.player_attack_busy_ticks > 0 {
-            self.player_attack_busy_ticks -= 1;
-            if self.player_attack_busy_ticks == 0 {
-                self.auth_player.attacking = false;
-                self.auth_player.busy = false;
+        if self.player_attack_impact_ticks > 0 {
+            self.player_attack_impact_ticks -= 1;
+            if self.player_attack_impact_ticks == 0 {
                 if let Some(tgt) = self.player_attack_target.take() {
                     let weapon_dmg = self.auth_inv[0]
                         .as_ref()
@@ -1143,6 +1181,12 @@ impl WorkerEnv {
                 }
             }
         }
+        if self.player_attack_state_ticks > 0 {
+            self.player_attack_state_ticks -= 1;
+            if self.player_attack_state_ticks == 0 {
+                self.auth_player.attacking = false;
+            }
+        }
 
         // 1. Hunger & starvation.
         self.auth_player.hunger =
@@ -1154,9 +1198,7 @@ impl WorkerEnv {
                 self.auth_player.alive = false;
                 self.player_vel = Vec3::ZERO;
                 self.auth_player.moving = false;
-                self.player_attack_busy_ticks = 0;
-                self.player_attack_target = None;
-                self.auth_player.attacking = false;
+                self.cancel_active_attack();
                 self.auth_player.busy = false;
                 *reward -= 5.0;
                 return;
@@ -1186,7 +1228,8 @@ impl WorkerEnv {
             }
         }
 
-        // 3. Darkness observation (`F-040` continuous unlit ticks) & Charlie scheduler (`120` ticks).
+        // 3. Build 768999 `LightWatcher` hysteresis (`0.05`/`0.075`, `F-049`), darkness counter
+        //    (`F-040`), & Charlie scheduler (`120` ticks).
         self.rebuild_lights();
         let has_nv = self
             .auth_inv
@@ -1195,7 +1238,10 @@ impl WorkerEnv {
             .flatten()
             .any(|s| s.has_nightvision && s.pct > 0.0);
         let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
-        let in_light = self.lights.get_light_at_point(ppos) > NATIVE_V1_LIGHT_CUTOFF;
+        let light_val = self.lights.get_light_at_point(ppos);
+        let in_light = step_light_watcher_hysteresis(self.auth_player.in_light, light_val);
+        self.auth_player.light_val = light_val;
+        self.auth_player.in_light = in_light;
         if in_light {
             self.observed_darkness_ticks = 0;
         } else {
@@ -1313,25 +1359,20 @@ impl WorkerEnv {
         self.recompute_slot_counts_and_recipes();
 
         let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
-        let has_nv = self.auth_player.has_nightvision;
-        let dark_vision = has_nv || self.auth_player.is_ghost;
         self.explorer
             .reveal_area(&self.map, ppos, PLAYER_REVEAL_RADIUS);
 
         self.auth_player.on_web = self.creep.on_creep(&self.map, ppos.x, ppos.z);
         self.auth_player.on_road = self.roads.is_on_road(&self.map, ppos.x, ppos.z);
         self.auth_player.light_val = self.lights.get_light_at_point(ppos);
-        self.auth_player.in_light = self.auth_player.light_val > NATIVE_V1_LIGHT_CUTOFF;
+        self.auth_player.in_light = step_light_watcher_hysteresis(
+            self.auth_player.in_light,
+            self.auth_player.light_val,
+        );
         self.auth_player.darkness_ticks = self.observed_darkness_ticks;
-        self.auth_player.vis_radius = if self.auth_player.inked {
-            0.0
-        } else if dark_vision {
-            20.0
-        } else if self.auth_player.in_light {
-            (self.auth_player.light_val.clamp(0.0, 2.0) * 10.0).max(4.0)
-        } else {
-            0.0
-        };
+        // `F-050` & `F-004`: Shared `ZeroCheatView::compute_vis_radius_for_player` (inked == 0.0,
+        // storm cap <= 5.0, strict `has_nightvision` without unconditional `is_ghost` dark sight).
+        self.auth_player.vis_radius = ZeroCheatView::compute_vis_radius_for_player(&self.auth_player);
 
         // Quantize projected player vitals matching Build 768999 `player_classified.lua` (`F-005`).
         let mut proj_player = self.auth_player.clone();
@@ -1371,8 +1412,9 @@ impl WorkerEnv {
 
         let equipped_tool_mask = proj_inv[0].as_ref().map(|w| w.tool_mask).unwrap_or(0);
 
-        // Filter authoritative entities by locked `34.0u` XZ range + Build 768999 `CanEntitySeePoint`
-        // (`F-004`, `F-024`), then sort by engine-native 2-tier priority BEFORE truncating to 32 slots!
+        // Filter authoritative entities by locked `34.0u` 3D Euclidean sphere + Build 768999
+        // `CanEntitySeePoint` (`F-004`, `F-024`), then sort by engine-native 2-tier priority BEFORE
+        // truncating to 32 slots!
         let max_range_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE);
         let mut visible: Vec<(u8, f64, u32, ClientEntitySnap)> = Vec::new();
         let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
@@ -1380,8 +1422,9 @@ impl WorkerEnv {
         for ae in &self.auth_entities {
             let epos = Vec3::new(ae.snap.x, 0.0, ae.snap.z);
             let dx = f64::from(epos.x) - f64::from(ppos.x);
+            let dy = f64::from(epos.y) - f64::from(ppos.y);
             let dz = f64::from(epos.z) - f64::from(ppos.z);
-            let dist = (dx * dx + dz * dz).sqrt();
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
             if dist > max_range_f64 {
                 continue;
             }
@@ -1621,12 +1664,10 @@ impl WorkerEnv {
         }
         match rpc {
             ClientRpc::DirectWalking { dx, dz } => {
-                // Walk-canceling an active melee swing aborts windup without resetting cooldown (`F-009`).
-                if self.player_attack_busy_ticks > 0 {
-                    self.player_attack_busy_ticks = 0;
-                    self.player_attack_target = None;
-                    self.auth_player.attacking = false;
-                    self.auth_player.busy = false;
+                // Walk-canceling an active melee swing aborts pending impact & clears `attacking`
+                // WITHOUT resetting the 12-tick combat cooldown (`F-009`, `SGwilson.lua:10801`).
+                if self.player_attack_state_ticks > 0 || self.player_attack_impact_ticks > 0 {
+                    self.cancel_active_attack();
                 }
                 let spd = if self.auth_player.on_web {
                     3.6
@@ -1653,9 +1694,10 @@ impl WorkerEnv {
                 // Buffered world action stops any active direct walking (`F-012`).
                 self.stop_direct_walking();
                 if action == "ATTACK" {
-                    // `F-009`: Enforce Build 768999 `WILSON_ATTACK_PERIOD` (12 ticks) and 6-tick swing window!
+                    // `F-009`: Build 768999 `SGwilson.lua:10800-10819, 10941, 11021-11027, 11106-11109`:
+                    // 12-tick combat cooldown, 8-tick impact, 13-tick `attack` state timeout, NO `busy` tag!
                     if self.player_attack_cd_ticks > 0
-                        || self.player_attack_busy_ticks > 0
+                        || self.player_attack_state_ticks > 0
                         || self.auth_player.busy
                     {
                         return;
@@ -1673,10 +1715,10 @@ impl WorkerEnv {
                                 self.auth_player.rot_deg = (-dz).atan2(dx).to_degrees();
                             }
                             self.player_attack_cd_ticks = WILSON_ATTACK_PERIOD_TICKS;
-                            self.player_attack_busy_ticks = WILSON_ATTACK_BUSY_TICKS;
+                            self.player_attack_impact_ticks = WILSON_ATTACK_IMPACT_TICKS;
+                            self.player_attack_state_ticks = WILSON_ATTACK_STATE_TICKS;
                             self.player_attack_target = Some(tgt);
                             self.auth_player.attacking = true;
-                            self.auth_player.busy = true;
                         }
                     }
                 } else if action == "PICKUP" {
@@ -2466,9 +2508,10 @@ impl SimPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zero_cheat::NATIVE_V1_LIGHT_CUTOFF;
 
     #[test]
-    fn f009_player_attack_cooldown_and_busy_window_block_multi_hit_in_same_tick() {
+    fn f009_player_attack_timeline_8_frame_impact_13_frame_state_no_busy_and_walk_cancel() {
         let mut env = WorkerEnv::new(
             0,
             PoolScenario::SpiderCombat,
@@ -2483,8 +2526,8 @@ mod tests {
         let sp_guid = env.auth_entities[0].snap.guid;
         let mut rew = 0.0f32;
 
-        // Dispatch 4 ATTACK RPCs on the SAME tick -> ONLY the 1st starts a 6-tick swing;
-        // HP stays 100.0 until swing finishes, and only 1 hit (27.2 dmg) lands!
+        // Dispatch 4 ATTACK RPCs on tick 0 -> ONLY the 1st starts the Build 768999 normal weapon
+        // attack timeline (cd=12, impact=8, state=13, attacking=true, busy=false)!
         for _ in 0..4 {
             env.apply_rpc(
                 ClientRpc::LeftClick {
@@ -2496,23 +2539,58 @@ mod tests {
                 &mut rew,
             );
         }
-        assert!(env.auth_player.attacking && env.auth_player.busy);
+        assert!(env.auth_player.attacking && !env.auth_player.busy);
         assert_eq!(env.player_attack_cd_ticks, WILSON_ATTACK_PERIOD_TICKS);
-        assert_eq!(env.player_attack_busy_ticks, WILSON_ATTACK_BUSY_TICKS);
+        assert_eq!(env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+        assert_eq!(env.player_attack_state_ticks, WILSON_ATTACK_STATE_TICKS);
         assert_eq!(env.auth_entities[0].hp, Some(100.0));
 
-        // After 5 ticks, swing still hasn't landed; after tick 6, exactly ONE 27.2-dmg hit lands!
-        for _ in 0..5 {
+        // Ticks 1..=7: NO damage yet; Wilson stays `attacking == true && busy == false`!
+        for t in 1..=7 {
             env.advance_combat_and_survival_tick(&mut rew);
-            assert_eq!(env.auth_entities[0].hp, Some(100.0));
+            assert_eq!(
+                env.auth_entities[0].hp,
+                Some(100.0),
+                "F-009: no weapon damage before frame 8 (tick {t})"
+            );
+            assert!(
+                env.auth_player.attacking && !env.auth_player.busy,
+                "F-009: tick {t} must have attacking=true and busy=false"
+            );
         }
+
+        // Tick 8: exact ONE 27.2-dmg impact resolves; `attack` state continues (`attacking=true, busy=false`)!
         env.advance_combat_and_survival_tick(&mut rew);
         let hp_after_1 = env.auth_entities[0].hp.unwrap();
         assert!((hp_after_1 - (100.0 - 27.2)).abs() < 1e-4);
-        assert!(!env.auth_player.attacking && !env.auth_player.busy);
-        assert!(env.player_attack_cd_ticks > 0);
+        assert!(env.auth_player.attacking && !env.auth_player.busy);
+        assert_eq!(env.player_attack_cd_ticks, 4);
+        assert_eq!(env.player_attack_state_ticks, 5);
 
-        // Attempt another attack immediately while still on cooldown -> MUST be ignored!
+        // Ticks 9..=12: `attack` state still active (`ontimeout` at 13 frames); follow-up ATTACK ignored!
+        for t in 9..=12 {
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 1.5,
+                    z: 0.0,
+                    target: Some(sp_guid),
+                },
+                &mut rew,
+            );
+            assert_eq!(env.player_attack_impact_ticks, 0);
+            env.advance_combat_and_survival_tick(&mut rew);
+            assert!(
+                env.auth_player.attacking && !env.auth_player.busy,
+                "F-009: tick {t} must remain in 13-frame attack state"
+            );
+        }
+
+        // Tick 13: `attack` state timeout expires (`attacking=false`), cooldown is 0 -> next ATTACK accepted!
+        env.advance_combat_and_survival_tick(&mut rew);
+        assert!(!env.auth_player.attacking && !env.auth_player.busy);
+        assert_eq!(env.player_attack_cd_ticks, 0);
+        assert_eq!(env.player_attack_state_ticks, 0);
         env.apply_rpc(
             ClientRpc::LeftClick {
                 action: "ATTACK".to_owned(),
@@ -2522,8 +2600,272 @@ mod tests {
             },
             &mut rew,
         );
-        assert_eq!(env.player_attack_busy_ticks, 0);
-        assert!(!env.auth_player.attacking);
+        assert!(env.auth_player.attacking && !env.auth_player.busy);
+        assert_eq!(env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+
+        // Walk-cancel regression: start fresh swing, walk-cancel at tick 4 -> aborts impact WITHOUT
+        // resetting the 12-tick combat cooldown!
+        let mut cancel_env = WorkerEnv::new(
+            0,
+            PoolScenario::SpiderCombat,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        cancel_env.auth_entities[0].snap.x = 1.5;
+        cancel_env.auth_entities[0].snap.z = 0.0;
+        let cancel_sp = cancel_env.auth_entities[0].snap.guid;
+        let mut crew = 0.0f32;
+        cancel_env.apply_rpc(
+            ClientRpc::LeftClick {
+                action: "ATTACK".to_owned(),
+                x: 1.5,
+                z: 0.0,
+                target: Some(cancel_sp),
+            },
+            &mut crew,
+        );
+        for _ in 0..4 {
+            cancel_env.advance_combat_and_survival_tick(&mut crew);
+        }
+        assert_eq!(cancel_env.player_attack_cd_ticks, 8);
+        assert_eq!(cancel_env.auth_entities[0].hp, Some(100.0));
+
+        // Walk-cancel at tick 4: clears `attacking` & pending impact, preserves `cd == 8`!
+        cancel_env.apply_rpc(ClientRpc::DirectWalking { dx: 1.0, dz: 0.0 }, &mut crew);
+        assert!(!cancel_env.auth_player.attacking && !cancel_env.auth_player.busy);
+        assert_eq!(cancel_env.player_attack_impact_ticks, 0);
+        assert_eq!(cancel_env.player_attack_state_ticks, 0);
+        assert_eq!(
+            cancel_env.player_attack_cd_ticks, 8,
+            "F-009: walk-cancel must NOT reset the 12-tick combat cooldown"
+        );
+
+        // Immediate follow-up ATTACK during remaining 8-tick cooldown MUST be rejected!
+        cancel_env.apply_rpc(
+            ClientRpc::LeftClick {
+                action: "ATTACK".to_owned(),
+                x: 1.5,
+                z: 0.0,
+                target: Some(cancel_sp),
+            },
+            &mut crew,
+        );
+        assert!(!cancel_env.auth_player.attacking && cancel_env.player_attack_impact_ticks == 0);
+
+        // Advance 4 more ticks (through former impact tick 8): HP stays 100.0!
+        for _ in 0..4 {
+            cancel_env.advance_combat_and_survival_tick(&mut crew);
+        }
+        assert_eq!(
+            cancel_env.auth_entities[0].hp,
+            Some(100.0),
+            "F-009: walk-canceled swing at tick 4 must deal 0 damage at tick 8"
+        );
+        assert_eq!(cancel_env.player_attack_cd_ticks, 4);
+
+        // Advance remaining 4 cooldown ticks -> cooldown reaches 0 -> next ATTACK now accepted!
+        for _ in 0..4 {
+            cancel_env.advance_combat_and_survival_tick(&mut crew);
+        }
+        assert_eq!(cancel_env.player_attack_cd_ticks, 0);
+        cancel_env.apply_rpc(
+            ClientRpc::LeftClick {
+                action: "ATTACK".to_owned(),
+                x: 1.5,
+                z: 0.0,
+                target: Some(cancel_sp),
+            },
+            &mut crew,
+        );
+        assert!(cancel_env.auth_player.attacking && !cancel_env.auth_player.busy);
+        assert_eq!(cancel_env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+    }
+
+    #[test]
+    fn f049_light_watcher_hysteresis_transitions_and_dim_002_charlie() {
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::CavesSurvival,
+            19,
+            1,
+            400,
+            LatencyConfig::headless_zero(),
+        );
+        // Strip carried lantern and cave flower emitters so ambient override controls exact luminance.
+        env.auth_inv[0] = None;
+        for ae in &mut env.auth_entities {
+            ae.light_emitter = None;
+        }
+        // Keep spider dormant far enough not to attack Wilson while staying within 34u observation range.
+        env.auth_entities[0].snap.x = 12.0;
+        env.auth_entities[0].snap.z = 0.0;
+        env.auth_entities[0].snap.is_aggroed = false;
+        env.auth_entities[0].aggro_range = 1.0;
+
+        let mut rew = 0.0f32;
+        // 1. Ascending hysteresis: `0.02 -> 0.06 -> 0.08`
+        //    (dark at 0.02, stays dark at 0.06, enters light at 0.08!)
+        env.ambient_rgb_override = Some([0.02, 0.0, 0.0]);
+        env.advance_combat_and_survival_tick(&mut rew);
+        let v_002 = env.project_live_view();
+        assert!(
+            v_002.player.light_val > NATIVE_V1_LIGHT_CUTOFF
+                && v_002.player.light_val <= LIGHT_WATCHER_DARK_THRESH,
+            "expected dim 0.02 luminance in (0.0, 0.05], got {}",
+            v_002.player.light_val
+        );
+        assert!(!v_002.player.in_light, "F-049: 0.02 ambient must be dark in LightWatcher");
+        assert_eq!(v_002.player.vis_radius, 0.0);
+        // Meanwhile, `CanEntitySeePoint` & `light8` strictly use `NATIVE_V1_LIGHT_CUTOFF = 0.0`!
+        assert!(
+            v_002.entities.iter().any(|e| e.prefab == "spider_hider"),
+            "F-049/F-004: 0.02 > 0.0 DARK_CUTOFF must still allow CanEntitySeePoint visibility"
+        );
+        assert!(v_002.env.light8.iter().all(|&x| (x - 1.0).abs() < 1e-5));
+
+        env.ambient_rgb_override = Some([0.06, 0.0, 0.0]);
+        env.advance_combat_and_survival_tick(&mut rew);
+        let v_006_up = env.project_live_view();
+        assert!(
+            v_006_up.player.light_val > LIGHT_WATCHER_DARK_THRESH
+                && v_006_up.player.light_val < LIGHT_WATCHER_LIGHT_THRESH
+        );
+        assert!(
+            !v_006_up.player.in_light,
+            "F-049: rising 0.02 -> 0.06 must stay dark inside LightWatcher hysteresis band"
+        );
+
+        env.ambient_rgb_override = Some([0.08, 0.0, 0.0]);
+        env.advance_combat_and_survival_tick(&mut rew);
+        let v_008_up = env.project_live_view();
+        assert!(v_008_up.player.light_val >= LIGHT_WATCHER_LIGHT_THRESH);
+        assert!(
+            v_008_up.player.in_light,
+            "F-049: rising 0.06 -> 0.08 must enter light (>= 0.075)"
+        );
+        assert_eq!(env.observed_darkness_ticks, 0);
+
+        // 2. Descending hysteresis: `0.08 -> 0.06 -> 0.02`
+        //    (lit at 0.08, stays lit at 0.06, enters dark at 0.02!)
+        env.ambient_rgb_override = Some([0.06, 0.0, 0.0]);
+        env.advance_combat_and_survival_tick(&mut rew);
+        let v_006_down = env.project_live_view();
+        assert!(
+            v_006_down.player.in_light,
+            "F-049: falling 0.08 -> 0.06 must stay lit inside LightWatcher hysteresis band"
+        );
+        assert_eq!(env.observed_darkness_ticks, 0);
+
+        env.ambient_rgb_override = Some([0.02, 0.0, 0.0]);
+        let hp_before = env.auth_player.hp;
+        for _ in 0..CHARLIE_DARK_STRIKE_TICKS {
+            env.advance_combat_and_survival_tick(&mut rew);
+        }
+        assert!(
+            !env.auth_player.in_light,
+            "F-049: falling 0.06 -> 0.02 must enter dark (<= 0.05)"
+        );
+        assert!(
+            env.observed_darkness_ticks >= CHARLIE_DARK_STRIKE_TICKS,
+            "F-049: dim 0.02 light must advance observed_darkness_ticks (got {})",
+            env.observed_darkness_ticks
+        );
+        assert!(
+            env.auth_player.hp <= hp_before - 99.0,
+            "F-049: 120 ticks of dim 0.02 light must trigger Charlie 100-dmg strike (hp {} -> {})",
+            hp_before,
+            env.auth_player.hp
+        );
+    }
+
+    #[test]
+    fn f050_f004_pool_vis_radius_inked_storm_and_ghost_without_nightvision() {
+        let mut ow = WorkerEnv::new(
+            0,
+            PoolScenario::OverworldSurvival,
+            7,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        let mut obs = vec![0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![0u32; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = vec![0u8; NATIVE_V1_FLAT_MASK_DIM];
+
+        // Daylight inked: `vis_radius == 0.0`, `self_obs[27] == 0.0`, 0 entities, `light8 == 0.0`!
+        let v_day = ow.project_live_view();
+        assert!(v_day.player.vis_radius > 0.0 && !v_day.entities.is_empty());
+        ow.auth_player.inked = true;
+        let v_inked = ow.project_live_view();
+        encode_native_v1_into(&v_inked, &mut obs, &mut ids, &mut masks).unwrap();
+        assert_eq!(v_inked.player.vis_radius, 0.0, "F-050: inked pool vis_radius must be 0.0");
+        assert_eq!(obs[27], 0.0, "F-050: inked pool self_obs[27] must be 0.0");
+        assert!(v_inked.entities.is_empty(), "F-004: inked pool must see 0 entities");
+        assert_eq!(v_inked.env.light8, [0.0; 8], "F-004: inked pool must zero light8");
+
+        // Daylight storm without goggles: `vis_radius` capped to `<= 5.0` (`self_obs[27] <= 0.25`)!
+        ow.auth_player.inked = false;
+        ow.auth_player.in_storm_without_vision = true;
+        let v_storm = ow.project_live_view();
+        encode_native_v1_into(&v_storm, &mut obs, &mut ids, &mut masks).unwrap();
+        assert!((v_storm.player.vis_radius - 5.0).abs() < 1e-5);
+        assert!((obs[27] - 0.25).abs() < 1e-5);
+
+        // Pitch-dark ghost WITHOUT nightvision: zero dark sight (`entities` empty, `light8 == 0`, `vis_radius == 0`)!
+        let mut cave = WorkerEnv::new(
+            0,
+            PoolScenario::CavesSurvival,
+            19,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        cave.auth_inv[0] = None;
+        for ae in &mut cave.auth_entities {
+            ae.light_emitter = None;
+        }
+        cave.auth_player.is_ghost = true;
+        let v_ghost_dark = cave.project_live_view();
+        encode_native_v1_into(&v_ghost_dark, &mut obs, &mut ids, &mut masks).unwrap();
+        assert!(!v_ghost_dark.player.has_nightvision);
+        assert!(
+            v_ghost_dark.entities.is_empty(),
+            "F-004: ghost without nightvision must NOT see unlit entities in pitch darkness"
+        );
+        assert_eq!(v_ghost_dark.env.light8, [0.0; 8]);
+        assert_eq!(v_ghost_dark.player.vis_radius, 0.0);
+        assert_eq!(obs[27], 0.0);
+
+        // Equipping molehat (`has_nightvision == true`) restores 34.0u vision radius!
+        let mh = cave.auth_inv[5].take().unwrap();
+        cave.auth_inv[1] = Some(mh);
+        let v_nv = cave.project_live_view();
+        encode_native_v1_into(&v_nv, &mut obs, &mut ids, &mut masks).unwrap();
+        assert!(v_nv.player.has_nightvision);
+        assert!((v_nv.player.vis_radius - DEFAULT_ENTITY_OBS_RANGE).abs() < 1e-5);
+        assert!((obs[27] - (DEFAULT_ENTITY_OBS_RANGE / 20.0)).abs() < 1e-5);
+        assert!(v_nv.env.light8.iter().all(|&x| (x - 1.0).abs() < 1e-5));
+    }
+
+    #[test]
+    fn f053_container_capacity_table_verified_backpacks_only() {
+        for (prefab, expected) in [
+            ("backpack", 8usize),
+            ("piggyback", 12),
+            ("krampus_sack", 14),
+            ("spicepack", 0),
+            ("seedpouch", 0),
+            ("icepack", 0),
+            ("armorwood", 0),
+        ] {
+            assert_eq!(
+                container_capacity(prefab),
+                expected,
+                "F-053: container_capacity({prefab:?}) mismatch"
+            );
+        }
     }
 
     #[test]

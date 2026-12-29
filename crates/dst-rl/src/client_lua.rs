@@ -18,6 +18,9 @@ pub const MAX_LUA_JSON_DEPTH: usize = 64;
 /// Aggregate visited-node budget across an entire [`lua_to_json`] conversion to prevent
 /// exponential memory/CPU blowup on shared acyclic Lua DAG tables (`F-045`).
 pub const MAX_LUA_JSON_NODES: usize = 65_536;
+/// Aggregate output byte budget (`16 MiB`) across an entire [`lua_to_json`] conversion checked
+/// BEFORE allocating/copying any string value or object key (`F-045`).
+pub const MAX_LUA_JSON_BYTES: usize = 16 * 1024 * 1024;
 
 /// Creates a physically isolated client-sandboxed Lua VM (no `io`, no `os`, no `package`,
 /// no `debug`, no `loadfile`, no `dofile`, no bytecode `loadstring`, no `TheWorld`).
@@ -112,12 +115,32 @@ pub fn json_to_lua(lua: &Lua, val: &JsonValue) -> mlua::Result<LuaValue> {
 }
 
 /// Converts a Lua value back to `serde_json::Value` (detecting 1-indexed sequential arrays),
-/// rejecting cyclic tables, excessive nesting depth (`F-036`), and exponential shared-DAG
-/// expansion (`F-045`) without exhausting the Rust stack or heap.
+/// rejecting cyclic tables, excessive nesting depth (`F-036`), and exponential shared-DAG node
+/// or byte expansion (`F-045`) without exhausting the Rust stack or heap.
 pub(crate) fn lua_to_json(val: LuaValue) -> Result<JsonValue, RlError> {
+    lua_to_json_with_limits(val, MAX_LUA_JSON_NODES, MAX_LUA_JSON_BYTES)
+}
+
+pub(crate) fn lua_to_json_with_limits(
+    val: LuaValue,
+    max_nodes: usize,
+    max_bytes: usize,
+) -> Result<JsonValue, RlError> {
     let mut active_tables = HashSet::new();
-    let mut node_budget = MAX_LUA_JSON_NODES;
-    lua_to_json_inner(val, 0, &mut active_tables, &mut node_budget)
+    let mut node_budget = max_nodes;
+    let mut byte_budget = max_bytes;
+    lua_to_json_inner(val, 0, &mut active_tables, &mut node_budget, &mut byte_budget)
+}
+
+fn charge_bytes(byte_budget: &mut usize, amount: usize) -> Result<(), RlError> {
+    if amount > *byte_budget {
+        return Err(RlError::Lua(format!(
+            "Lua value exceeded max JSON conversion byte budget (remaining={}, needed={amount}, default_max={MAX_LUA_JSON_BYTES})",
+            *byte_budget
+        )));
+    }
+    *byte_budget -= amount;
+    Ok(())
 }
 
 fn lua_to_json_inner(
@@ -125,6 +148,7 @@ fn lua_to_json_inner(
     depth: usize,
     active_tables: &mut HashSet<usize>,
     node_budget: &mut usize,
+    byte_budget: &mut usize,
 ) -> Result<JsonValue, RlError> {
     if *node_budget == 0 {
         return Err(RlError::Lua(format!(
@@ -132,6 +156,7 @@ fn lua_to_json_inner(
         )));
     }
     *node_budget -= 1;
+    charge_bytes(byte_budget, 16)?;
 
     match val {
         LuaValue::Nil => Ok(JsonValue::Null),
@@ -140,7 +165,14 @@ fn lua_to_json_inner(
         LuaValue::Number(n) => Ok(serde_json::Number::from_f64(n)
             .map(JsonValue::Number)
             .unwrap_or(JsonValue::Null)),
-        LuaValue::String(s) => Ok(JsonValue::String(s.to_str()?.to_string())),
+        LuaValue::String(s) => {
+            let raw = s.as_bytes();
+            charge_bytes(byte_budget, raw.len())?;
+            let owned = std::str::from_utf8(&raw)
+                .map_err(|e| RlError::Lua(format!("non-UTF-8 Lua string: {e}")))?
+                .to_owned();
+            Ok(JsonValue::String(owned))
+        }
         LuaValue::Table(tbl) => {
             if depth >= MAX_LUA_JSON_DEPTH {
                 return Err(RlError::Lua(format!(
@@ -161,9 +193,10 @@ fn lua_to_json_inner(
                 for pair in tbl.clone().pairs::<LuaValue, LuaValue>() {
                     let (k, _) = pair?;
                     count += 1;
-                    if count > MAX_LUA_JSON_NODES {
+                    if count > *node_budget {
                         return Err(RlError::Lua(format!(
-                            "Lua table exceeded max JSON conversion node budget ({MAX_LUA_JSON_NODES})"
+                            "Lua table exceeded remaining JSON conversion node budget ({})",
+                            *node_budget
                         )));
                     }
                     match k {
@@ -177,13 +210,14 @@ fn lua_to_json_inner(
                     }
                 }
                 if is_array && count == len {
-                    let mut arr = Vec::with_capacity(len.min(*node_budget));
+                    let mut arr = Vec::with_capacity(len.min(*node_budget).min(*byte_budget / 16));
                     for i in 1..=len {
                         arr.push(lua_to_json_inner(
                             tbl.raw_get(i)?,
                             depth + 1,
                             active_tables,
                             node_budget,
+                            byte_budget,
                         )?);
                     }
                     Ok(JsonValue::Array(arr))
@@ -192,14 +226,38 @@ fn lua_to_json_inner(
                     for pair in tbl.pairs::<LuaValue, LuaValue>() {
                         let (k, v) = pair?;
                         let key_str = match k {
-                            LuaValue::String(s) => s.to_str()?.to_string(),
-                            LuaValue::Integer(i) => i.to_string(),
-                            LuaValue::Number(n) => n.to_string(),
-                            _ => continue,
+                            LuaValue::String(s) => {
+                                let raw = s.as_bytes();
+                                charge_bytes(byte_budget, raw.len())?;
+                                std::str::from_utf8(&raw)
+                                    .map_err(|e| {
+                                        RlError::Lua(format!("non-UTF-8 Lua key: {e}"))
+                                    })?
+                                    .to_owned()
+                            }
+                            LuaValue::Integer(i) => {
+                                charge_bytes(byte_budget, 24)?;
+                                i.to_string()
+                            }
+                            LuaValue::Number(n) => {
+                                charge_bytes(byte_budget, 32)?;
+                                n.to_string()
+                            }
+                            _ => {
+                                // Charge skipped non-string/non-numeric keys against both budgets (`F-045`).
+                                if *node_budget == 0 {
+                                    return Err(RlError::Lua(format!(
+                                        "Lua table exceeded max JSON conversion node budget ({MAX_LUA_JSON_NODES})"
+                                    )));
+                                }
+                                *node_budget -= 1;
+                                charge_bytes(byte_budget, 16)?;
+                                continue;
+                            }
                         };
                         map.insert(
                             key_str,
-                            lua_to_json_inner(v, depth + 1, active_tables, node_budget)?,
+                            lua_to_json_inner(v, depth + 1, active_tables, node_budget, byte_budget)?,
                         );
                     }
                     Ok(JsonValue::Object(map))
@@ -276,6 +334,27 @@ mod tests {
         assert!(
             matches!(err, RlError::Lua(ref m) if m.contains("node budget")),
             "F-045: expected aggregate node budget rejection on shared DAG bomb, got {err:?}"
+        );
+
+        // F-045 (R3): Repeated large string in a shallow depth-10 binary DAG (~2048 nodes << 65536,
+        // ~64 MiB >> 16 MiB) MUST fail fast on cumulative byte budget BEFORE large allocation!
+        let byte_bomb: LuaValue = lua
+            .load(
+                r#"
+                local big = string.rep("x", 65536)
+                local t = { s = big }
+                for i = 1, 10 do
+                    t = { a = t, b = t }
+                end
+                return t
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let err = lua_to_json(byte_bomb).unwrap_err();
+        assert!(
+            matches!(err, RlError::Lua(ref m) if m.contains("byte budget")),
+            "F-045 (R3): expected cumulative byte budget rejection on large-string DAG, got {err:?}"
         );
 
         // Small shared non-cyclic DAG subtables remain valid.

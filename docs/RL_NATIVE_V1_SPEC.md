@@ -11,7 +11,8 @@
 `dst_native_v1` retires all scenario-specific hardcoded action vocabularies (`combat_v2` 44 verbs, `ag_v2` 18 verbs) and hardcoded item/food/mob whitelists (`COMBAT_QUICK_HEALS`, `COMBAT_MEAT_HEALS`, `COMBAT_GLOW_FOODS`, `SPECIES_NAME_TO_ID`, fixed per-item inventory counters). Every observation, hash identifier, legal action mask, and outgoing RPC maps directly onto native Don't Starve Together Build `768999` client semantics:
 
 1. **Zero-Cheat Client Parity (`ZeroCheatView`)**:
-   - Entities are strictly limited to client-replicated, visible (`entity:IsVisible()`), unparented (`entity:GetParent() == nil`), non-limbo, non-`CLASSIFIED`, non-`NOCLICK`, non-`FX`, non-`DECOR` world entities within **`34.0u`** XZ Euclidean range (`DEFAULT_ENTITY_OBS_RANGE = 34.0`) that satisfy Build `768999`'s exact client visibility predicate (`CanEntitySeePoint` in `simutil.lua:541-549`, `tuning.lua:105` `DARK_CUTOFF = 0`, `NATIVE_V1_LIGHT_CUTOFF = 0.0`): returns `false` if `inked` (`inkable.inked`); returns `false` if in sandstorm/moonstorm without storm-vision goggles (`in_storm_without_vision`) and `dist_sq >= 25.0` (`>= 5.0u`, Build `768999` `tuning.lua:3341` `SANDSTORM_VISION_RANGE_SQ = 25`); otherwise visible iff `has_nightvision || is_ghost || light_at_point > 0.0` — **zero** unconditional dark proximity exception!
+   - Entities are strictly limited to client-replicated, visible (`entity:IsVisible()`), unparented (`entity:GetParent() == nil`), non-limbo, non-`CLASSIFIED`, non-`NOCLICK`, non-`FX`, non-`DECOR` world entities within a common **`34.0u` 3D Euclidean sphere** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, `dx*dx + dy*dy + dz*dz <= 34.0*34.0`, matching native `TheSim:FindEntities(px, py, pz, 34.0, ...)` across live client, Rust bridge, and `SimPool`) that satisfy Build `768999`'s exact client visibility predicate (`CanEntitySeePoint` & `CanEntitySeeInDark` in `simutil.lua:502-549`, `playervision.lua:135-145,229-244`, `tuning.lua:105` `DARK_CUTOFF = 0`, `NATIVE_V1_LIGHT_CUTOFF = 0.0`): returns `false` if `inked` (`inkable.inked`); returns `false` if in sandstorm/moonstorm without storm-vision goggles (`in_storm_without_vision`) and 3D `dist_sq >= 25.0` (`>= 5.0u`, Build `768999` `tuning.lua:3341` `SANDSTORM_VISION_RANGE_SQ = 25`); otherwise visible iff `has_nightvision || light_at_point > 0.0` — **zero** unconditional `is_ghost` dark sight and **zero** unconditional dark proximity exception! `has_nightvision` follows `CanEntitySeeInDark`: `playervision:HasNightVision()` (capturing both `molehat` and forced nightvision buffs such as `ancienttree_fruits`) when `components.playervision` is present, falling back to `HasTag("canseeindark")` or `inventory:EquipHasTag("nightvision")` only when `playervision` is absent.
+   - **Distinct `LightWatcher` darkness hysteresis & vision radius parity:** While `0.0` (`DARK_CUTOFF`) governs `CanEntitySeePoint` and `light8`, actor illumination (`self_obs[25]` `in_light`), continuous darkness (`self_obs[28]` `darkness_ticks`), and Charlie scheduling follow Build `768999` `LightWatcher` hysteresis (`<= 0.05` enter dark, `>= 0.075` enter light, `player_common.lua:2447-2449`). `self_obs[27]` (`vis_radius / 20`) uses one shared calculation across bridge, pool, and live client: `0.0` when `inked`, else `base = 34.0` if `has_nightvision` else `(light_val.clamp(0, 2) * 10.0).max(4.0)` if `in_light` else `0.0`, capped to `<= 5.0` (`SANDSTORM_VISION_RANGE_SQ.sqrt()`) when `in_storm_without_vision`.
    - **Replicated quantization parity:** Player vitals match Build `768999` `player_classified` integer buckets (`ceil` clamped `0..=65535` for hp/maxhp/hunger/maxhunger/sanity/maxsanity/moisture/maxmoisture; rounded integer degrees for temperature), carried-item condition `pct` matches `inventoryitem_classified` buckets (`percentused` quantized to 100 buckets `[0..=100]/100`; `perish` quantized to 62 buckets `[0..=62]/62`) **before** feature encoding and before `ADDFUEL`/`ADDWETFUEL` `pct < 1.0` mask evaluation, and perishable weapon damage (e.g. `hambat`) is computed from client-observable base damage and the quantized 62-bucket `slot.pct` (never exact server perish).
    - **Never exposed to the actor:** hidden mob HP, hidden mob max HP, mob attack cooldowns, server brain state, chase timers, PRNG state, unrevealed map tiles, hidden container contents, unquantized sub-bucket vitals/condition/damage, unresolved internal animation hashes (`ent_anim_hash` is `0` whenever no resolved animation name exists), or unreplicated ground-entity `fuel_pct` (`percentused` is only replicated on carried `inventoryitem_classified`, never on ground structures/items; ground `light_radius` and replicated `<FUELTYPE>_fueled` tags are the honest client signals).
    - `is_aggroed` (`replica.combat:GetTarget() == ThePlayer`) IS strictly client-legal on Build `768999` (backed by the replicated `net_entity "combat._target"` netvar in `combat_replica.lua`).
@@ -74,8 +75,8 @@ Formula for `move_dir` in `1..=8`: `angle = (move_dir - 1) * (pi / 4)`, `dx = co
 | `3` | `InvEquip` | **Instant (move active)** | `arg1 = inv_slot` (`0..32`) | `UseItemFromInvTile { action, item_guid }` | `EQUIP`, `UNEQUIP` |
 | `4` | `InvUse` | Buffered (move inactive) | `arg1 = inv_slot` (`0..32`) | `UseItemFromInvTile { action, item_guid }` | `EAT`, `HEAL`, `PLAY`, `READ`, `CASTSPELL`, `TURNON`, `TURNOFF` |
 | `5` | `InvDrop` | **Instant (move active)** | `arg1 = inv_slot` (`0..32`) | `DropItemFromInvTile { item_guid, single: true }` | Drops 1 item from held or equipped slot |
-| `6` | `InvApplyInv` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_inv_slot` (`0..32`) | `ControllerUseItemOnItemFromInvTile { action, dst_guid, src_guid }` | `ADDFUEL`, `ADDWETFUEL`, `REPAIR`, `FEED` (`src != dst`; held-to-held `COMBINESTACK` is omitted because DST's client action requires an unheld target) |
-| `7` | `InvApplyWorld` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_ent_slot` (`0..32`) | `ControllerUseItemOnSceneFromInvTile { action, src_guid, target_guid }` | `ADDFUEL`, `ADDWETFUEL`, `COOK`, `GIVE`, `DEPLOY`, `STORE` |
+| `6` | `InvApplyInv` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_inv_slot` (`0..32`) | `ControllerUseItemOnItemFromInvTile { action, dst_guid, src_guid }` | Strictly `ADDFUEL`, `ADDWETFUEL`, `REPAIR`, `SEW` (`src != dst`; held-to-held `COMBINESTACK` is omitted because DST's client action requires an unheld target) |
+| `7` | `InvApplyWorld` | Buffered (move inactive) | `arg1 = src_inv_slot` (`0..32`), `arg2 = dst_ent_slot` (`0..32`) | `ControllerUseItemOnSceneFromInvTile { action, src_guid, target_guid }` | Strictly `ADDFUEL`, `ADDWETFUEL`, `COOK`, `GIVE`, `STORE`, `DEPLOY`, `REPAIR`, `SEW` |
 | `8` | `Craft` | Buffered (move inactive) | `arg1 = rec_slot` (`0..24`) | `MakeRecipeFromMenu { recipe: rec.name }` | Any menu-craftable (`rec.placer == nil`) known or prototypeable buildable recipe in `rec_obs[0..24]` |
 
 > **Argument ordering note for `ControllerUseItemOn*` (native DST `networkclientrpc.lua` parity):**
@@ -143,11 +144,11 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 | `0..5` | 5 | Ego kinematics | `vx / 10`, `vz / 10`, `cos(rot_rad)`, `sin(rot_rad)`, `hypot(vx, vz) / 10` |
 | `5..13` | 8 | Client-visible vitals | `hp / hp_max`, `hp_max / 300`, `hunger / hunger_max`, `sanity / sanity_max`, `wet_pct` (`0..1`), `(temperature - 25) / 50`, `alive` (`0/1`), `is_ghost` (`0/1`) |
 | `13..25` | 12 | State & inventory capacity | `moving`, `busy`, `attacking`, `electrocuted`, `frozen`, `on_web`, `on_road`, `fire_dmg`, `has_active_item`, `free_main_slots / 15`, `free_overflow_slots / 14`, `has_overflow_container` |
-| `25..30` | 5 | Lighting, Charlie & nightvision | `in_light` (`25`), `light_val.clamp(0, 2) / 2` (`26`), `vis_radius / 20` (`27`), `min(darkness_ticks, 30) / 30` (`28`), `has_nightvision` (`29`, from `HasTag("nightvision")` on player or equipped head item such as `molehat`) |
+| `25..30` | 5 | Lighting, Charlie & nightvision | `in_light` (`25`, `LightWatcher` hysteresis `<= 0.05` dark / `>= 0.075` light), `light_val.clamp(0, 2) / 2` (`26`), `vis_radius / 20` (`27`, `0.0` if `inked`, else `min(base, 5.0)` if `in_storm_without_vision` else `base`, where `base = 34.0` if `has_nightvision` else `(light_val.clamp(0, 2) * 10).max(4.0)` if `in_light` else `0.0`), `min(darkness_ticks, 30) / 30` (`28`, `LightWatcher`-gated continuous darkness counter, separate from Charlie strike reset), `has_nightvision` (`29`, Build `768999` `CanEntitySeeInDark`: `playervision:HasNightVision()` when present — including `molehat` and forced buffs like `ancienttree_fruits` — else fallback `HasTag("canseeindark")` or `inventory:EquipHasTag("nightvision")`; never unconditional `is_ghost`) |
 | `30..41` | 11 | World clock, season & weather | `is_day` (`30`), `is_dusk` (`31`), `is_night` (`32`), `time_in_phase` (`33`, `0..1`), `min(cycles / 100, 2)` (`34`), `is_caves` (`35`), `season_autumn` (`36`), `season_winter` (`37`), `season_spring` (`38`), `season_summer` (`39`), `is_raining` (`40`) |
 | `41..49` | 8 | `task_mode[8]` conditioning | `mode_fight_clear` (`41`), `mode_defend_only` (`42`, Standoff), `mode_evade_escape` (`43`, Evade), `mode_forage_survive` (`44`), `waypoint_active` (`45`), `((wx - px) / 32).clamp(-2, 2)` (`46`), `((wz - pz) / 32).clamp(-2, 2)` (`47`), `(wdist / 32).clamp(0, 2)` (`48`) *(last 3 are `0` when `waypoint_active == 0`)* |
 | `49..57` | 8 | `clr8[0..8]` (`20.0u`) | 8-ray passable/obstacle clearance along compass rays `E, NE, N, NW, W, SW, S, SE`: **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `IsPassableAtPoint` and visible obstacle circles with radius `max(phys_radius, 0.5)` (no `+0.5` inflation); returns `dist_clear / 20.0` (`[0, 1]`) |
-| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and unified predicate `is_lit(pt) = !inked && (has_nightvision || is_ghost || light_at_point(pt) > 0.0)`, strictly `[0, 1]` |
+| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and unified predicate `is_lit(pt) = !inked && (has_nightvision || light_at_point(pt) > 0.0)` (no unconditional `is_ghost` override), strictly `[0, 1]` |
 | `65..73` | 8 | `web8[0..8]` (`20.0u`) | 8-ray normalized clearance: returns `0.0` immediately if player stands on `GroundCreep` or within a visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0` (`[0, 1]`) |
 
 #### Block B — `inv_obs[32, 32]` at `obs[73..1097]`
@@ -169,7 +170,7 @@ Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `73 + slot
 
 #### Block C — `ent_obs[32, 32]` at `obs[1097..2121]`
 
-Contains up to 32 strictly client-visible replicated world entities within **`34.0u` XZ Euclidean** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, `dx*dx + dz*dz <= 34.0*34.0`), excluding the local player, `!has_network`, `!entity:IsVisible()`, parented entities (`entity:GetParent() ~= nil`), tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing Build `768999` `CanEntitySeePoint` (`!inked && (!in_storm_without_vision || dist_sq < 25.0) && (has_nightvision || is_ghost || light_at_point > 0.0)` — **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
+Contains up to 32 strictly client-visible replicated world entities within a common **`34.0u` 3D Euclidean sphere** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, `dx*dx + dy*dy + dz*dz <= 34.0*34.0`, matching `TheSim:FindEntities(px, py, pz, 34.0, ...)` across live client, Rust bridge, and `SimPool`), excluding the local player, `!has_network`, `!entity:IsVisible()`, parented entities (`entity:GetParent() ~= nil`), tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing Build `768999` `CanEntitySeePoint` (`!inked && (!in_storm_without_vision || dist_sq < 25.0) && (has_nightvision || light_at_point > 0.0)` — **no** unconditional `is_ghost` dark sight and **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
 
 **2-Tier Engine-Native Entity Priority Sort (Zero Prefab Whitelists):**
 1. **Tier 0 (tactical/interactive priority):** Any entity satisfying `has_combat || is_hostile || is_aggroed || is_monster || is_epic || light_radius > 0.0 || is_hazard_or_web || is_inventoryitem || accepts_fuel_type != None || is_cooker_or_fire`, sorted by ascending 3D Euclidean distance (`f64`), tie-broken by ascending `GUID` (`u32`).
@@ -184,13 +185,13 @@ Contains up to 32 strictly client-visible replicated world entities within **`34
 
 #### Block D — `rec_obs[24, 8]` at `obs[2121..2313]`
 
-Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` and `builder`, **pre-filtered BEFORE sorting/truncation** strictly to `rec.placer == nil && (builder:KnowsRecipe(rec) || (builder:CanLearn(rec.name) && builder:CanPrototypeRecipe(rec.level)))`. Category bits (`4..8`) derive from Build `768999` `CRAFTING_FILTERS`: `LIGHT`/`FIRES` -> `is_light_or_fire`, `TOOLS`/`WEAPONS` -> `is_tool_or_weapon`, **`ARMOUR` ONLY** -> `is_armor` (never `RAIN`/`WINTER`/`SUMMER`/`CLOTHING`), `STRUCTURES`/`SURVIVAL`/`RESTORATION` -> `is_structure_or_survival`.
+Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` and `builder`, **pre-filtered BEFORE sorting/truncation** strictly to `rec.placer == nil && (builder:KnowsRecipe(rec) || (builder:CanLearn(rec.name) && CanPrototypeRecipe(rec.level, builder:GetTechTrees())))` (using Build `768999`'s global `CanPrototypeRecipe(level, techtrees)` per `builder_replica.lua:141,396-414` — `ThePlayer.replica.builder` has no `:CanPrototypeRecipe` method!). Category bits (`4..8`) derive strictly from Build `768999` `CRAFTING_FILTERS`: `LIGHT` | `FIRES` -> `is_light_or_fire` (`4`), `TOOLS` | `WEAPONS` -> `is_tool_or_weapon` (`5`), **`ARMOUR` ONLY** -> `is_armor` (`6`), **`STRUCTURES` | `SURVIVAL` | `RESTORATION` ONLY** -> `is_structure_or_survival` (`7`, never `CLOTHING`, `RAIN`, `WINTER`, or `SUMMER`).
 **Deterministic sort order:** `can_build desc` (currently menu-craftable recipes always occupy the leading slots), then `knows_recipe desc`, then recipe `sortkey asc` (or lexicographic `name asc`). Row offset `2121 + slot * 8`.
 
 | Local Idx | Feature | Formula / Domain |
 |---:|---|---|
 | `0` | `present` | `0` or `1` |
-| `1` | `can_build` | `1` iff `menu_eligible && !player_busy` (computed ONCE identically for `rec_obs[:, 1]` and `craft_mask`: `rec.placer == nil`, `!busy`, `builder:CanBuild(name)` ingredients, AND `KnowsRecipe` or `CanLearn && CanPrototypeRecipe`) |
+| `1` | `can_build` | `1` iff `menu_eligible && can_act && inv_open && !builder_busy && has_ingredients` (computed ONCE identically for `rec_obs[:, 1]` and `craft_mask`: `rec.placer == nil`, `KnowsRecipe || (CanLearn && CanPrototypeRecipe(rec.level, tech_trees))`, `can_act = alive && !is_ghost && !busy && !frozen && !electrocuted`, `inv_open = inv ~= nil && inv:IsOpenedBy(ThePlayer)`, `!builder:IsBusy()`, and `builder:HasIngredients(rec)` / `builder:CanBuild(rec.name)`) |
 | `2` | `knows_recipe` | `1` if `builder:KnowsRecipe(name)` |
 | `3` | `num_ingredients_norm` | `(num_ingredients / 4).clamp(0, 2)` |
 | `4` | `is_light_or_fire` | `1` if recipe belongs to light/fire category |
@@ -230,7 +231,13 @@ Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` an
    - **Ghost (`is_ghost`)**: `move_mask[0..9] = 1` (or `move_mask[0] = 1` only if frozen/electrocuted), ONLY `verb_mask[0] = 1` (`NONE`); all item/world/craft verbs `1..8` are `0`.
    - **Busy / Frozen / Electrocuted**: all verbs `1..8` and their submasks are `0`; frozen or electrocuted also zeroes `move_mask[1..9]`.
    - **Protected & restricted items**: `item:HasTag("cannotdrop")` sets `inv_drop_mask[i] = 0`; an equipped item with `equippable:ShouldPreventUnequipping()` sets both `inv_equip_mask[i] = 0` and `inv_drop_mask[i] = 0` AND blocks stowed items targeting that same equip slot from advertising `EQUIP` (`inventory.lua:1279`); stowed equippables with `restrictedtag` require `player:HasTag(restrictedtag)`.
-4. **Verb-specific action-kind enforcement**: `inv_equip_mask[i]` (`verb = 3`) permits ONLY `EQUIP` (stowed `i >= 3`) or `UNEQUIP` (equipped `i < 3`); `inv_use_mask[i]` (`verb = 4`) NEVER permits `EQUIP`/`UNEQUIP` (only buffered self-use actions such as `EAT`, `HEAL`, `PLAY`, `READ`, `CASTSPELL`, `TURNON`, `TURNOFF`, where `TURNON`/`TURNOFF` on an equippable machine requires `IsEquipped()`). For `ADDFUEL`/`ADDWETFUEL`, wet source items require `ADDWETFUEL` and dry source items require `ADDFUEL`, matching exact replicated `<TYPE>_fuel`/`<TYPE>_fueled` tags (`dst.pct < 1.0` for `INV_APPLY_INV`).
+4. **Exact untrimmed verb-specific action-kind enforcement**: Every dispatched action string (and craft recipe name) is validated verbatim with **zero trimming** (leading/trailing whitespace is rejected):
+   - `1 = WORLD_PRIMARY` & `2 = WORLD_SECONDARY`: non-empty ASCII `[A-Z0-9_]+`, rejecting inventory-only actions (`EQUIP`, `UNEQUIP`, `ADDFUEL`, `ADDWETFUEL`, `EAT`, `HEAL`, `PLAY`, `READ`, `COMBINESTACK`); `secondary` must be distinct from `primary`.
+   - `3 = INV_EQUIP`: ONLY `UNEQUIP` on equipped slots (`0..3`, `!ShouldPreventUnequipping()`) or `EQUIP` on stowed slots (`3..32`, `is_equippable && !equip_restricted` && destination equipped slot `!ShouldPreventUnequipping()`).
+   - `4 = INV_USE`: ONLY `EAT`, `HEAL`, `PLAY`, `READ`, `CASTSPELL`, `TURNON`, `TURNOFF` (never `EQUIP`, `UNEQUIP`, `FEED`, `ACTIVATE`, or `USEITEM`); for `TURNON`/`TURNOFF` on an equippable machine, requires equipped `slot < 3`.
+   - `6 = INV_APPLY_INV`: ONLY `ADDFUEL`, `ADDWETFUEL`, `REPAIR`, `SEW` (`src != dst`, rejecting `EQUIP`, `COMBINESTACK`, or arbitrary strings).
+   - `7 = INV_APPLY_WORLD`: ONLY `ADDFUEL`, `ADDWETFUEL`, `COOK`, `GIVE`, `STORE`, `DEPLOY`, `REPAIR`, `SEW` (rejecting `EQUIP`, `COMBINESTACK`, or arbitrary strings).
+   - **Fuel & wetness parity:** For `ADDFUEL`/`ADDWETFUEL`, wetness follows Build `768999` `item:GetIsWet()` (`entityscript.lua:794-805`, where `wet` and `moistureimmunity` tags take precedence over `replica.inventoryitem:IsWet()`): wet source items require `ADDWETFUEL` and dry source items require `ADDFUEL`, matching exact replicated `<TYPE>_fuel`/`<TYPE>_fueled` tags (plus quantized `dst.pct < 1.0` for `INV_APPLY_INV`).
 5. For 2-argument verbs (`6 = INV_APPLY_INV`, `7 = INV_APPLY_WORLD`):
    - Legal `arg1` (`src`) mask is `row_any[src] = any_dst(matrix[src, dst])`.
    - Legal `arg2` (`dst`) mask conditioned on `arg1` is `matrix[arg1, :]` (guaranteed non-empty whenever `row_any[arg1] == 1`).
@@ -437,9 +444,11 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
   - Healer: `healer_hp`
   - Equipment: `equippable`, `equipslot` (`hands`/`head`/`body`/`other`), `weapon_dmg`, `weapon_range`, `armor_absorb`, `speed_mult`, `tool_mask`, `nightvision`
   - Fuel/Light/AoE: `fuel_type`, `fuel_value`, `accepts_fuel_type`, `base_light_radius`, `effect_radius` (e.g. `5.0` for `spiderden`/`dropperweb`, `9.0` for tier 2/3 dens)
+  - Animation catalog parity (generated from the exact same installed `data/anim/*.zip` archives consumed by Rust's `AnimCatalog`): `catalog.anim_names_set[clip] = true` (all valid clip names in the installed catalog) and `catalog.anim_names_by_bank_hash[bank_hash]` (sorted clip list per bank keyed by `klei_hash(bank_name) == ent.AnimState:GetBankHash()`, also indexable by bank name via `catalog.anim_names_by_bank[bank]`)
 - Live client code overlays **dynamic replicated state** on top of the static catalog at 15 Hz:
   - Stack count: `item.replica.stackable:StackSize()` and `:MaxSize()`
   - Carried item condition `pct`: `item.replica.inventoryitem.classified.percentused:value() / 100` (falling back to `perish:value() / 62` for perishable foods, or `1.0` if neither exists)
+  - Item wetness (for `ADDFUEL` vs `ADDWETFUEL`): Build `768999` `item:GetIsWet()` (`entityscript.lua:794-805`, where `wet` and `moistureimmunity` tags take precedence over `item.replica.inventoryitem:IsWet()`)
   - Live light radius: `ent.Light and ent.Light:IsEnabled() and ent.Light:GetCalculatedRadius() or 0`
   - Replicated fuel-acceptance tags on world entities (`BURNABLE_fueled`, `CAVE_fueled`, `NIGHTMARE_fueled`, etc., set automatically by `fueled.lua:45-60` whenever a ground entity accepts fuel)
 
@@ -449,12 +458,24 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
    - Kinematics: `ThePlayer.Transform:GetWorldPosition()`, `GetRotation()`, `Physics:GetVelocity()` (or finite-difference `(x - prev_x) / dt` when client prediction is OFF).
    - Vitals: `ThePlayer.replica.health` (`GetPercent()`, `Max()`), `replica.hunger:GetPercent()`, `replica.sanity:GetPercent()`, verified Build `768999` moisture accessors `local max_m = (ThePlayer.GetMaxMoisture and ThePlayer:GetMaxMoisture()) or 0; local wet_pct = (max_m > 0 and ThePlayer.GetMoisture) and (ThePlayer:GetMoisture() / max_m) or 0` (`player_common.lua:234,244` — `replica.moisture:GetMoisturePercent()` does NOT exist!), `ThePlayer:GetTemperature()`, `not ThePlayer:HasTag("playerghost") and not ThePlayer:HasTag("corpse")`.
    - State tags: `moving`, `busy` (`ThePlayer:HasTag("busy") or inv_classified:IsBusy()`), `attacking` (`ThePlayer:HasTag("attack")`), `electrocuted` / `frozen` / `on_web` (`TheWorld.GroundCreep:OnCreep(px, 0, pz)`), `on_road` (`RoadManager:IsOnRoad(px, pz)`), `fire_dmg` (`ThePlayer:HasTag("fire")`), `has_active_item` (`inv:GetActiveItem() ~= nil`).
-   - Lighting & nightvision: `ThePlayer.LightWatcher:IsInLight()`, `LightWatcher:GetLightValue()`, calculated visibility radius, client `darkness_ticks` counter incremented while `not in_light`, `has_nightvision` (`ThePlayer:HasTag("nightvision") or (head ~= nil and head:HasTag("nightvision"))`).
+   - Lighting, `LightWatcher` hysteresis & nightvision:
+     - `in_light` (`25`): `ThePlayer.LightWatcher:IsInLight()` (follows Build `768999` `LightWatcher` hysteresis: `<= 0.05` enter dark, `>= 0.075` enter light, `player_common.lua:2447-2449`, distinct from `0.0` `DARK_CUTOFF` used by point visibility and `light8`).
+     - `light_val` (`26`): `ThePlayer.LightWatcher:GetLightValue()`.
+     - `darkness_ticks` (`28`): client counter incremented while `not in_light` (reset only when `in_light` becomes true, never cleared by nightvision or Charlie strikes).
+     - `has_nightvision` (`29`): exact Build `768999` `CanEntitySeeInDark` (`simutil.lua:502-515`, `playervision.lua:135-145,229-244`):
+       ```lua
+       local pv = ThePlayer.components.playervision
+       local has_nightvision = (pv ~= nil and pv:HasNightVision())
+           or (pv == nil and (ThePlayer:HasTag("canseeindark")
+               or (inv ~= nil and inv:EquipHasTag("nightvision"))))
+       ```
+       (Captures both `molehat` and forced nightvision buffs like `ancienttree_fruits`; ghosts without nightvision return `false`.)
+     - `vis_radius` (`27`, encoded as `vis_radius / 20`): shared formula across live client, bridge, and pool — `0.0` when `inked`; else `base = 34.0` if `has_nightvision` else `(math.max(0.0, math.min(light_val, 2.0)) * 10.0)` clamped `>= 4.0` if `in_light` else `0.0`; capped to `math.min(base, 5.0)` when `in_storm_without_vision`.
    - World phase/season/weather: `TheWorld.state` (`isday`, `isdusk`, `isnight`, `timeinphase`, `cycles`, `season`, `israining`, `TheWorld:HasTag("cave")`).
    - `task_mode[8]` (`41..49`): supplied by the active MCP autonomy/encounter mode (`FightClear`, `DefendOnly`, `EvadeEscape`, `ForageSurvive`) and optional target waypoint.
    - `clr8[0..8]`, `light8[0..8]`, `web8[0..8]` (`49..73`, all **`20.0u`** — matching Rust geometry identically):
      - `clr8`: **40 samples** along each compass ray at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `TheWorld.Map:IsPassableAtPoint(x, 0, z)` and visible obstacle circles using radius `math.max(phys_radius, 0.5)` (no `+0.5` inflation!).
-     - `light8`: **20 samples** along each compass ray at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`), distance weights `w_s = 1 / (1 + 0.1 * s)`, unified predicate `not inked and (has_nightvision or is_ghost or light_at_point > 0.0)` (no separate daylight override — daylight already yields `light_at_point > 0.0`, matching Rust bridge & pool identically!).
+     - `light8`: **20 samples** along each compass ray at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`), distance weights `w_s = 1 / (1 + 0.1 * s)`, unified predicate `not inked and (has_nightvision or light_at_point > 0.0)` (no unconditional `is_ghost` override and no separate daylight override — daylight already yields `light_at_point > 0.0`, matching Rust bridge & pool identically!).
      - `web8`: returns `0.0` immediately if player is on `GroundCreep` or inside any visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0`.
 
 2. **`inv_obs[32, 32]` & `ids[0..32]`**:
@@ -466,33 +487,38 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
    - Slots `18..32`: `ov = inv:GetOverflowContainer()`; if present, `ov:GetItems()` indexed `1..=14` (tile `k` maps to `slot = 17 + k`)
    - `inv_obs[slot, 31] = item:HasTag("nightvision") and 1 or 0`
    - `ids[slot] = item and G.hash(item.prefab) or 0`
-   - Record `slot_ent[slot] = item` (Lua entity ref / `item.GUID`) for RPC dispatch.
+   - Record `slot_ent[slot] = item` (Lua entity ref / `item.GUID`) and `slot_wet[slot] = item:GetIsWet()` (Build `768999` `entityscript.lua:794-805`) for mask evaluation & RPC dispatch.
 
 3. **`ent_obs[32, 32]` & `ids[32..96]`**:
-   - Broad-phase query with a conservative **`38.0u` 3D sphere**: `TheSim:FindEntities(px, 0, pz, 38, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`) so elevated boundary entities such as `(34, 1, 0)` are never dropped before XZ filtering, then enforce exact **XZ Euclidean `dx*dx + dz*dz <= 34.0*34.0`** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, matching Rust bridge & pool identically!).
-   - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, `ent.entity:IsVisible()`, `ent.entity:GetParent() == nil`, and Build `768999` `CanEntitySeePoint` visibility (`not inked`, storm `dist_sq < 25.0` when `in_storm_without_vision`, and `has_nightvision or is_ghost or light_at_ent > 0.0` — **no** 2u dark proximity exception!).
+   - Query using the exact common **`34.0u` 3D Euclidean sphere** around `(px, py, pz)`: `TheSim:FindEntities(px, py, pz, 34.0, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`), matching Rust bridge & `SimPool`'s exact `dx*dx + dy*dy + dz*dz <= 34.0*34.0` (`DEFAULT_ENTITY_OBS_RANGE = 34.0`) domain 1:1 with zero XZ-cylinder vs 3D-sphere mismatch.
+   - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, `ent.entity:IsVisible()`, `ent.entity:GetParent() == nil`, `dx*dx + dy*dy + dz*dz <= 34.0*34.0`, and Build `768999` `CanEntitySeePoint` visibility (`not inked`, 3D `dist_sq < 25.0` when `in_storm_without_vision`, and `has_nightvision or light_at_ent > 0.0` — **no** unconditional `is_ghost` dark sight and **no** 2u dark proximity exception!).
    - Apply the **2-Tier Engine-Native Entity Priority Sort** (Section 3.3 Block C) and take the first 32.
-   - **Animation name & hash extraction (Build `768999` shared client/bridge rule):** `AnimState:GetCurrentAnimationName()` **does NOT exist** on DST's client `AnimState` C++ proxy! Extract the animation name cleanly using:
-     1. Primary: parse `ent:GetDebugString()` with pattern `"anim:%s+([%w_%-%.]+)"` (present on networked entities in DST client builds).
-     2. Fallback (if `GetDebugString()` is unavailable or returns no `anim:` token): probe `ent.AnimState:IsCurrentAnimation(name)` against the curated combat/locomotion probe table:
-        ```lua
-        local ANIM_PROBES = {
-            "atk_pre", "atk", "atk_pst", "appear", "disappear",
-            "leap_pre", "leap", "charge_pre", "charge", "taunt",
-            "hit", "death", "sleep_loop", "run_loop", "walk_loop",
-            "idle_loop", "idle",
-        }
-        ```
-     - **Shared unknown-animation rule:** `ids[64 + slot] = (anim_name and anim_name ~= "" and G.hash(anim_name)) or 0`. Both the live client and the Rust bridge emit `0` whenever no resolved non-empty animation name string exists.
+   - **Animation name & hash extraction (Build `768999` 100% equivalent catalog domain):** `AnimState:GetCurrentAnimationName()` **does NOT exist** on DST's client `AnimState` C++ proxy (and `AnimState:GetCurrentBankName()` is documented unreliable by Klei). Both Rust's `AnimCatalog` and the live client resolve strictly over the exact same installed `data/anim/*.zip` clip catalog (Section 6.1):
+     1. Primary: parse `ent:GetDebugString()` with pattern `"anim:%s+([%w_%-%.]+)"`; accept `anim_name` iff `catalog.anim_names_set[anim_name]` is true.
+     2. Fallback (when `GetDebugString()` is unavailable or yields no `anim:` token): look up `local bank_hash = ent.AnimState:GetBankHash()` and probe `ent.AnimState:IsCurrentAnimation(clip)` across `catalog.anim_names_by_bank_hash[bank_hash]` (resolving every catalog-known clip for that bank, including Ancient Guardian `jump_atk_loop`, in deterministic order).
+     - **Shared domain & unknown-animation rule:** `ids[64 + slot] = (anim_name and anim_name ~= "" and G.hash(anim_name)) or 0`. Both the live client and the Rust bridge produce the identical hash for every clip in `data/anim/*.zip` and emit `0` identically for any clip outside the catalog / unresolved.
    - Extract `is_aggroed` (`ent_obs[slot, 14]`): `ent.replica and ent.replica.combat and ent.replica.combat.GetTarget and (ent.replica.combat:GetTarget() == ThePlayer)`.
    - Extract `accepts_fuel_type` (`ent_obs[slot, 25]`): inspect replicated `<FUELTYPE>_fueled` tags (`BURNABLE_fueled`, `CAVE_fueled`, `NIGHTMARE_fueled`, etc.). **Never read or invent ground `fuel_pct`.**
    - Extract `effect_radius` (`ent_obs[slot, 27]`): static catalog AoE/web radius (`5.0` for `dropperweb`/`spiderden`, `9.0` for tier 2/3 dens) falling back to `Physics:GetRadius()`.
    - Record `ent_ref[slot] = ent` for RPC dispatch.
 
 4. **`rec_obs[24, 8]` & `ids[96..120]`**:
-   - Query `builder = ThePlayer.replica.builder` and `G.AllRecipes`.
-   - **Pre-filter BEFORE sorting and truncation** strictly to menu-craftable eligible recipes: `rec.placer == nil and (builder:KnowsRecipe(rec) or (builder:CanLearn(rec.name) and builder:CanPrototypeRecipe(rec.level)))` (never admit placement-only or locked recipes into the 24 candidate slots!).
-   - Compute `can_build = menu_eligible and (not player_busy) and (not (builder.IsBusy and builder:IsBusy())) and builder:CanBuild(rec.name)` **once** and write it identically to `rec_obs[slot, 1]` and `craft_mask[slot]`.
+   - Query `builder = ThePlayer.replica.builder`, `inv = ThePlayer.replica.inventory`, `tech_trees = builder:GetTechTrees()`, and `G.AllRecipes`.
+   - **Pre-filter BEFORE sorting and truncation** strictly to menu-craftable eligible recipes using Build `768999`'s global `G.CanPrototypeRecipe(rec.level, tech_trees)` (`builder_replica.lua:141,396-414` — `ThePlayer.replica.builder` does NOT have `:CanPrototypeRecipe`):
+     ```lua
+     local menu_eligible = rec.placer == nil
+         and (builder:KnowsRecipe(rec)
+             or (builder:CanLearn(rec.name) and G.CanPrototypeRecipe(rec.level, tech_trees)))
+     ```
+     (Never admit placement-only or locked recipes into the 24 candidate slots!)
+   - Compute the full shared gates **once** and write `can_build` identically to `rec_obs[slot, 1]` and `craft_mask[slot]`:
+     ```lua
+     local can_act = alive and (not is_ghost) and (not player_busy) and (not frozen) and (not electrocuted)
+     local inv_open = inv ~= nil and (inv.IsOpenedBy == nil or inv:IsOpenedBy(ThePlayer))
+     local has_ing = (builder.HasIngredients and builder:HasIngredients(rec)) or builder:CanBuild(rec.name)
+     local can_build = menu_eligible and can_act and inv_open and (not (builder.IsBusy and builder:IsBusy())) and has_ing
+     ```
+   - Classify category bits (`4..8`) strictly from Build `768999` `CRAFTING_FILTERS`: `LIGHT` | `FIRES` (`4`), `TOOLS` | `WEAPONS` (`5`), `ARMOUR` ONLY (`6`), `STRUCTURES` | `SURVIVAL` | `RESTORATION` ONLY (`7`, never `CLOTHING`/`RAIN`/`WINTER`/`SUMMER`).
    - Sort by `can_build desc`, `knows_recipe desc`, `sortkey asc`, `name asc`; keep top 24.
    - `ids[96 + slot] = G.hash(rec.name)` and record `rec_name[slot] = rec.name`, `rec_rpc_id[slot] = rec.rpc_id`.
 
@@ -502,14 +528,14 @@ Use `picker = ThePlayer.components.playeractionpicker` directly so client legal 
 
 | Mask | Verb | Client Lua `ActionPicker` Source | Filtering Rule |
 |---|---:|---|---|
-| `world_primary_mask[e]` | `1` | `picker:GetLeftClickActions(ent_pos, ent)` (with `force_attack` check when hostile/combat) | First non-`WALKTO`/`LOOKAT` legal action; record `primary_act[e]` and map to `PrimaryActionKind` |
-| `world_secondary_mask[e]` | `2` | `picker:GetRightClickActions(ent_pos, ent)` | First legal action distinct from `primary_act[e]` and not `LOOKAT`/`WALKTO`; record `secondary_act[e]` |
-| `inv_equip_mask[i]` | `3` | `picker:GetInventoryActions(item)` | Legal when alive, `!ghost`, `!busy`, `!frozen`, `!electrocuted`, action is `EQUIP`/`UNEQUIP`, and equipped slot does NOT trigger `ShouldPreventUnequipping()`; record `inv_equip_act[i]` |
-| `inv_use_mask[i]` | `4` | `picker:GetInventoryActions(item)` | Legal when alive, `!ghost`, `!busy`, `!frozen`, `!electrocuted`, and action is in `{EAT, HEAL, PLAY, READ, CASTSPELL, TURNON, TURNOFF}`; record `inv_use_act[i]` |
-| `inv_drop_mask[i]` | `5` | Any occupied slot `0..32` when alive, `!ghost`, `!busy`, `!frozen`, `!electrocuted`, not `cannotdrop`, and (if equipped) not `ShouldPreventUnequipping()` | Sets `inv_drop_mask[i] = 1` |
-| `inv_apply_inv_mask[src, dst]` | `6` | `picker:GetUseItemActions(dst_item, src_item, false)` (and right-click `true`) for `src != dst` | Gate `ADDFUEL`/`ADDWETFUEL` on exact replicated fuel-tag compatibility + quantized `dst.pct < 1.0`, plus repair/feed (omit held-to-held `COMBINESTACK`); record `apply_inv_act[src, dst]` |
-| `inv_apply_world_mask[src, e]` | `7` | `picker:GetUseItemActions(ent, src_item, false)` (and right-click `true`) | Gate `ADDFUEL`/`ADDWETFUEL` strictly on exact replicated `<FUELTYPE>_fueled` tag matching `src`'s exact fuel tag (never hidden ground `fuel_pct`!), plus `cookable` on `cooker`, `trader`, `deployable`, or `container`; record `apply_world_act[src, e]` |
-| `craft_mask[r]` | `8` | `rec.placer == nil`, `builder:CanBuild(rec.name)`, `(KnowsRecipe(rec) or (CanLearn(rec.name) and CanPrototypeRecipe(rec.level)))`, `!builder:IsBusy()`, `!busy`, alive, `!ghost` | Sets `craft_mask[r] = 1` |
+| `world_primary_mask[e]` | `1` | `picker:GetLeftClickActions(ent_pos, ent)` (with `force_attack` check when hostile/combat) | First legal untrimmed ASCII world action (not `WALKTO`/`LOOKAT`, rejecting inventory-only actions `EQUIP`/`UNEQUIP`/`ADDFUEL`/`ADDWETFUEL`/`EAT`/`HEAL`/`PLAY`/`READ`/`COMBINESTACK`); record `primary_act[e]` and map to `PrimaryActionKind` |
+| `world_secondary_mask[e]` | `2` | `picker:GetRightClickActions(ent_pos, ent)` | First legal untrimmed ASCII world action distinct from `primary_act[e]` and not `LOOKAT`/`WALKTO` or inventory-only; record `secondary_act[e]` |
+| `inv_equip_mask[i]` | `3` | `picker:GetInventoryActions(item)` | Legal when `can_act`, action is exact `UNEQUIP` (`i < 3`, `!ShouldPreventUnequipping()`) or exact `EQUIP` (`i >= 3`, equippable, `!equip_restricted`, destination equipped slot `!ShouldPreventUnequipping()`); record `inv_equip_act[i]` |
+| `inv_use_mask[i]` | `4` | `picker:GetInventoryActions(item)` | Legal when `can_act` and action is strictly in `{EAT, HEAL, PLAY, READ, CASTSPELL, TURNON, TURNOFF}` (for `TURNON`/`TURNOFF` on an equippable machine, require equipped `i < 3`); record `inv_use_act[i]` |
+| `inv_drop_mask[i]` | `5` | Any occupied slot `0..32` when `can_act`, not `cannotdrop`, and (if equipped) not `ShouldPreventUnequipping()` | Sets `inv_drop_mask[i] = 1` |
+| `inv_apply_inv_mask[src, dst]` | `6` | `picker:GetUseItemActions(dst_item, src_item, false)` (and right-click `true`) for `src != dst` | Permit ONLY `{ADDFUEL, ADDWETFUEL, REPAIR, SEW}` (reject `COMBINESTACK`, `EQUIP`, `FEED`, etc.); gate `ADDFUEL`/`ADDWETFUEL` on `src_item:GetIsWet()` + exact replicated fuel-tag compatibility + quantized `dst.pct < 1.0`; record `apply_inv_act[src, dst]` |
+| `inv_apply_world_mask[src, e]` | `7` | `picker:GetUseItemActions(ent, src_item, false)` (and right-click `true`) | Permit ONLY `{ADDFUEL, ADDWETFUEL, COOK, GIVE, STORE, DEPLOY, REPAIR, SEW}`; gate `ADDFUEL`/`ADDWETFUEL` strictly on `src_item:GetIsWet()` + exact replicated `<FUELTYPE>_fueled` tag matching `src`'s exact fuel tag (never hidden ground `fuel_pct`!); record `apply_world_act[src, e]` |
+| `craft_mask[r]` | `8` | `rec.placer == nil`, `can_act`, `inv ~= nil and inv:IsOpenedBy(ThePlayer)`, `(KnowsRecipe(rec) or (CanLearn(rec.name) and G.CanPrototypeRecipe(rec.level, builder:GetTechTrees())))`, `!builder:IsBusy()`, and `builder:HasIngredients(rec)` / `builder:CanBuild(rec.name)` | Sets `craft_mask[r] = 1` (identical to `rec_obs[r, 1]`) |
 
 ### 6.4 Exact `SendRPCToServer` Wire Dispatch (Lag Compensation OFF)
 

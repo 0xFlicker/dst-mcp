@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::mem::MaybeUninit;
 use std::net::TcpListener;
@@ -12,7 +13,7 @@ use dst_rl::{
     dst_pool_id_ptr, dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_reset,
     dst_pool_step, encode_native_v1, encode_native_v1_into, extract_frontiers_from_explorer,
     extract_native_zero_cheat_view, is_loopback_http_url, parse_map_predict_response,
-    run_dst_save_session, run_mapunet_sim_trial, run_native_sim_trial,
+    resolve_explicit_scripts_zip, run_dst_save_session, run_mapunet_sim_trial, run_native_sim_trial,
     spawn_mapunet_sim_world_with_options, spawn_native_sim_world, translate_native_action,
     validate_native_masks, ClientEntitySnap, ClientInvSlot, ClientRecipeSnap, ClientRpc,
     DstPoolObsSpec, DstSaveRunConfig, EquipSlotKind, FoodTypeKind, FuelTypeKind,
@@ -65,30 +66,12 @@ fn sibling_dst_mcp_root() -> PathBuf {
     repo_root().parent().unwrap().join("dst-mcp")
 }
 
-fn resolve_scripts_zip_from(
-    explicit: Option<&str>,
-    fallback_candidates: &[PathBuf],
-) -> Result<Option<PathBuf>, String> {
-    if let Some(raw) = explicit {
-        let pb = PathBuf::from(raw);
-        if pb.is_file() {
-            return Ok(Some(pb));
-        }
-        return Err(format!(
-            "F-043: explicit DST_SCRIPTS_ZIP={raw:?} does not exist or is not a file"
-        ));
-    }
-    Ok(fallback_candidates.iter().find(|cand| cand.is_file()).cloned())
-}
-
 fn find_scripts_zip() -> Option<PathBuf> {
-    let explicit = std::env::var("DST_SCRIPTS_ZIP").ok();
+    let explicit = std::env::var_os("DST_SCRIPTS_ZIP");
     let root = repo_root();
-    let fallbacks = [
-        root.join(".local/scripts.zip"),
-        sibling_dst_mcp_root().join(".local/scripts.zip"),
-    ];
-    resolve_scripts_zip_from(explicit.as_deref(), &fallbacks)
+    let fb0 = root.join(".local/scripts.zip");
+    let fb1 = sibling_dst_mcp_root().join(".local/scripts.zip");
+    resolve_explicit_scripts_zip(explicit, &[fb0.as_path(), fb1.as_path()])
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -1829,7 +1812,7 @@ fn test_native_v1_real_dst_component_inventory_overflow_and_molehat_nv() {
     )
     .unwrap();
     let pg = world.player_guid();
-    let sim = world.sim_mut();
+    let sim = world.sim_mut().expect("non-recording world exposes sim_mut");
 
     sim.host()
         .lua()
@@ -1977,7 +1960,7 @@ fn test_native_v1_real_dst_all_9_verbs_end_to_end() {
     )
     .unwrap();
     let pg = world.player_guid();
-    let sim = world.sim_mut();
+    let sim = world.sim_mut().expect("non-recording world exposes sim_mut");
 
     let (lan_guid, hat_guid, fire_guid, flint_guid): (u32, u32, u32, u32) = sim
         .host()
@@ -2423,7 +2406,7 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     )
     .unwrap();
     let pg = world.player_guid();
-    let sim = world.sim_mut();
+    let sim = world.sim_mut().expect("non-recording world exposes sim_mut");
 
     let (aggro_sp_guid, dormant_sp_guid, far_lan_guid, den_guid, fire_guid): (
         u32,
@@ -2600,7 +2583,9 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
     )
     .unwrap();
     let cpg = cave_world.player_guid();
-    let cave_sim = cave_world.sim_mut();
+    let cave_sim = cave_world
+        .sim_mut()
+        .expect("non-recording cave_world exposes sim_mut");
     let (pos_ctrl_guid, non_net_guid, cls_guid, limbo_guid, noclick_guid): (u32, u32, u32, u32, u32) =
         cave_sim
             .host()
@@ -2854,7 +2839,11 @@ fn test_bug2_caves_mapunet_equips_lit_lantern_and_honors_obs_delay_when_present(
     .unwrap();
     let pg = world.player_guid();
     for _ in 0..5 {
-        world.sim_mut().step_tick().unwrap();
+        world
+            .sim_mut()
+            .expect("non-recording world exposes sim_mut")
+            .step_tick()
+            .unwrap();
     }
     let v = extract_native_zero_cheat_view(
         world.sim(),
@@ -3045,13 +3034,18 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
     );
 
     // Fight spider to death -> SpiderCombat terminates on combat victory (`done == 1`)!
-    // `F-009`: With 12-tick `WILSON_ATTACK_PERIOD` & 6-tick swing window, 4 axe swings MUST take >= 36 ticks!
+    // `F-009`: Build 768999 `SGwilson` normal weapon attack: 12-tick cooldown, 8-tick impact,
+    // 13-tick `attack` state (`attacking == true`, NO `busy` tag -> `busy == false`!), so 4 axe swings take >= 40 ticks!
     let mut combat_won = false;
     let mut kill_ticks = 0u32;
     let mut saw_player_attack_state = false;
     for _ in 0..240 {
         let v = sp_pool.env_view(0).unwrap();
-        if v.player.attacking && v.player.busy {
+        if v.player.attacking {
+            assert!(
+                !v.player.busy,
+                "F-009: normal weapon attack state must NOT set busy tag (`SGwilson.lua:10801`)"
+            );
             saw_player_attack_state = true;
         }
         let act = if let Some((idx, ent)) = v
@@ -3082,10 +3076,13 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
         }
     }
     assert!(combat_won, "F-009: killing encounter spider must terminate SpiderCombat");
-    assert!(saw_player_attack_state, "F-009: Wilson must enter visible attacking/busy swing state");
     assert!(
-        kill_ticks >= 36,
-        "F-009: 4 axe swings with 12-tick attack period must take >= 36 ticks, took {kill_ticks}"
+        saw_player_attack_state,
+        "F-009: Wilson must enter visible attacking (!busy) swing state"
+    );
+    assert!(
+        kill_ticks >= 40,
+        "F-009: 4 axe swings with 13-tick attack state / 8-tick impact must take >= 40 ticks, took {kill_ticks}"
     );
 
     // -------------------------------------------------------------------------
@@ -3144,48 +3141,167 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
         "F-013: Wilson wearing stowed Guardian lantern must remain in_light after turning off ground lantern"
     );
 
-    // `F-041`: Ground lantern `RightClick` (`TURNON`/`TURNOFF`) MUST require `<= 3.5u` at arrival!
-    // Walk 12u East away from ground lantern at (-1, 0) (so dist = 13u > 3.5u, still within 34u),
-    // try `WORLD_SECONDARY` (`TURNON`) -> MUST be ignored!
-    for _ in 0..65 {
+    // `F-041` & `F-051`: Ground lantern `RightClick` (`TURNON`/`TURNOFF`) MUST require `<= 3.5u` at
+    // arrival! Every lookup uses `.expect(...)` (NEVER `if let Some` silently skipping!), with
+    // explicit distance assertions and positive controls at `<= 3.5u` for BOTH `TURNOFF` and `TURNON`!
+    {
+        // Positive control 1: `TURNOFF` above at `dist = 1.0u <= 3.5u` already turned ground lantern OFF.
+        let v_off = ag_pool.env_view(0).unwrap();
+        let gl_off = v_off
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051: ground lantern must remain visible after TURNOFF under carried lantern");
+        assert!(
+            gl_off.light_radius == 0.0 && gl_off.secondary_action.as_deref() == Some("TURNON"),
+            "F-051 positive control: in-range TURNOFF must extinguish ground lantern"
+        );
+    }
+
+    // Immediate out-of-range `TURNON` rejection: walk East 16 ticks (`x = 3.2`, `dist = 4.2u > 3.5u`,
+    // still strictly inside Wilson's `~6.01u` carried lantern light so unlit ground lantern stays visible!).
+    for _ in 0..16 {
         ag_pool
             .step(&[NativeAction::move_only(1)], &mut r, &mut d)
             .unwrap();
     }
-    if let Some(far_gl_idx) = ag_pool
-        .env_view(0)
-        .unwrap()
-        .entities
-        .iter()
-        .position(|e| e.prefab == "lantern" && e.secondary_action.as_deref() == Some("TURNON"))
+    let far_gl_idx = {
+        let v = ag_pool.env_view(0).unwrap();
+        let (idx, gl) = v
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.prefab == "lantern")
+            .expect("F-051: unlit ground lantern at ~4.2u must remain visible under carried lantern");
+        let dist = (gl.x - v.player.x).hypot(gl.z - v.player.z);
+        assert!(
+            dist > 3.5 && dist < 5.5,
+            "F-051: expected ground lantern distance in (3.5, 5.5), got {dist:.2}"
+        );
+        assert_eq!(gl.light_radius, 0.0);
+        assert_eq!(gl.secondary_action.as_deref(), Some("TURNON"));
+        idx as u8
+    };
+    ag_pool
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: far_gl_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
     {
-        ag_pool
-            .step(
-                &[NativeAction {
-                    move_dir: 0,
-                    verb: NativeVerb::WorldSecondary as u8,
-                    arg1: far_gl_idx as u8,
-                    arg2: 0,
-                }],
-                &mut r,
-                &mut d,
-            )
-            .unwrap();
-        let still_off = ag_pool
-            .env_view(0)
-            .unwrap()
+        let v = ag_pool.env_view(0).unwrap();
+        let gl = v
             .entities
             .iter()
             .find(|e| e.prefab == "lantern")
-            .is_some_and(|e| e.light_radius == 0.0 && e.secondary_action.as_deref() == Some("TURNON"));
+            .expect("F-051: unlit ground lantern must remain visible after rejected remote TURNON");
         assert!(
-            still_off,
-            "F-041: distant ground lantern (>3.5u) must NOT toggle remotely via RightClick"
+            gl.light_radius == 0.0 && gl.secondary_action.as_deref() == Some("TURNON"),
+            "F-041/F-051: distant ground lantern (>3.5u) must NOT toggle ON remotely via RightClick"
         );
     }
 
-    // `F-041` delayed arrival check: enqueue TURNOFF while at dist ~3.3u, walk East past 3.5u
-    // before delayed RPC arrives -> lantern stays ON!
+    // Positive control 2 (`TURNON` at `<= 3.5u`): walk West 8 ticks (`x = 1.6`, `dist = 2.6u <= 3.5u`).
+    for _ in 0..8 {
+        ag_pool
+            .step(&[NativeAction::move_only(5)], &mut r, &mut d)
+            .unwrap();
+    }
+    let near_gl_idx = {
+        let v = ag_pool.env_view(0).unwrap();
+        let (idx, gl) = v
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.prefab == "lantern")
+            .expect("F-051: ground lantern must be visible at ~2.6u");
+        let dist = (gl.x - v.player.x).hypot(gl.z - v.player.z);
+        assert!(
+            dist <= 3.5,
+            "F-051 positive control: expected dist <= 3.5 before TURNON, got {dist:.2}"
+        );
+        idx as u8
+    };
+    ag_pool
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: near_gl_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    {
+        let v = ag_pool.env_view(0).unwrap();
+        let gl = v
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051: ground lantern must be visible after in-range TURNON");
+        assert!(
+            gl.light_radius > 0.0 && gl.secondary_action.as_deref() == Some("TURNOFF"),
+            "F-051 positive control: in-range TURNON (<=3.5u) must ignite ground lantern"
+        );
+    }
+
+    // Immediate out-of-range `TURNOFF` rejection: walk East 8 ticks back to `dist ≈ 4.2u > 3.5u`.
+    for _ in 0..8 {
+        ag_pool
+            .step(&[NativeAction::move_only(1)], &mut r, &mut d)
+            .unwrap();
+    }
+    let far_lit_idx = {
+        let v = ag_pool.env_view(0).unwrap();
+        let (idx, gl) = v
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.prefab == "lantern")
+            .expect("F-051: lit ground lantern at ~4.2u must be visible");
+        let dist = (gl.x - v.player.x).hypot(gl.z - v.player.z);
+        assert!(
+            dist > 3.5 && dist < 5.5,
+            "F-051: expected dist in (3.5, 5.5) before remote TURNOFF, got {dist:.2}"
+        );
+        assert!(gl.light_radius > 0.0 && gl.secondary_action.as_deref() == Some("TURNOFF"));
+        idx as u8
+    };
+    ag_pool
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: far_lit_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    {
+        let v = ag_pool.env_view(0).unwrap();
+        let gl = v
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051: lit ground lantern must remain visible after rejected remote TURNOFF");
+        assert!(
+            gl.light_radius > 0.0 && gl.secondary_action.as_deref() == Some("TURNOFF"),
+            "F-041/F-051: distant ground lantern (>3.5u) must NOT toggle OFF remotely via RightClick"
+        );
+    }
+
+    // `F-041` & `F-051` delayed arrival check: assert `dist <= 3.5u` strictly BEFORE enqueuing
+    // `TURNOFF` while walking East, then assert `dist > 3.5u` AT arrival (3 ticks later) -> stays ON!
     let mut ag_delay = SimPool::new(SimPoolConfig {
         num_envs: 1,
         scenario: PoolScenario::AncientGuardian,
@@ -3193,13 +3309,13 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
         ticks_per_step: 1,
         max_episode_steps: 200,
         latency: LatencyConfig {
-            rtt_mean_ms: 100.0, // 3 ticks delay
+            rtt_mean_ms: 100.0, // exact 3-tick RPC delay
             rtt_jitter_ms: 0.0,
             obs_delay_ticks: 0,
         },
     })
     .unwrap();
-    // Equip stowed lantern so ground lantern stays visible after moving away, then walk East 12 ticks (~2.4u -> dist 3.4u).
+    // Equip stowed lantern and let delayed InvEquip arrive before walking.
     ag_delay
         .step(
             &[NativeAction {
@@ -3212,45 +3328,166 @@ fn test_r1_pool_combat_survival_antifarm_backpack_lights_craft_yaw_and_atomic_un
             &mut d,
         )
         .unwrap();
-    for _ in 0..16 {
+    for _ in 0..4 {
+        ag_delay
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+    }
+    // Walk East until measured distance reaches `[2.95, 3.35]` (strictly `<= 3.5u` BEFORE enqueue!).
+    for _ in 0..24 {
+        let v = ag_delay.env_view(0).unwrap();
+        let gl = v
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051 delayed: ground lantern must be visible while approaching threshold");
+        if (gl.x - v.player.x).hypot(gl.z - v.player.z) >= 2.95 {
+            break;
+        }
         ag_delay
             .step(&[NativeAction::move_only(1)], &mut r, &mut d)
             .unwrap();
     }
-    if let Some(gl_i) = ag_delay
-        .env_view(0)
-        .unwrap()
-        .entities
-        .iter()
-        .position(|e| e.prefab == "lantern" && e.secondary_action.as_deref() == Some("TURNOFF"))
-    {
-        // Enqueue TURNOFF (delivers in 3 ticks), then keep walking East past 3.5u!
-        ag_delay
-            .step(
-                &[NativeAction {
-                    move_dir: 0,
-                    verb: NativeVerb::WorldSecondary as u8,
-                    arg1: gl_i as u8,
-                    arg2: 0,
-                }],
-                &mut r,
-                &mut d,
-            )
-            .unwrap();
-        for _ in 0..6 {
-            ag_delay
-                .step(&[NativeAction::move_only(1)], &mut r, &mut d)
-                .unwrap();
-        }
-        let gl_after = ag_delay
-            .env_view(0)
-            .unwrap()
+    let gl_delay_idx = {
+        let v = ag_delay.env_view(0).unwrap();
+        let (idx, gl) = v
             .entities
             .iter()
-            .find(|e| e.prefab == "lantern");
+            .enumerate()
+            .find(|(_, e)| e.prefab == "lantern")
+            .expect("F-051 delayed: ground lantern must be visible immediately before enqueuing TURNOFF");
+        let dist_before = (gl.x - v.player.x).hypot(gl.z - v.player.z);
         assert!(
-            gl_after.is_some_and(|e| e.light_radius > 0.0),
-            "F-041: delayed TURNOFF arriving after moving beyond 3.5u must be ignored"
+            (2.95..=3.5).contains(&dist_before),
+            "F-051 delayed: MUST enqueue TURNOFF while strictly <= 3.5u (got {dist_before:.2}u)"
+        );
+        assert!(gl.light_radius > 0.0 && gl.secondary_action.as_deref() == Some("TURNOFF"));
+        idx as u8
+    };
+    // Enqueue TURNOFF (delivers in 3 ticks); Wilson's active East walk carries him past 3.5u before arrival!
+    ag_delay
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: gl_delay_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    for _ in 0..2 {
+        ag_delay
+            .step(&[NativeAction::move_only(1)], &mut r, &mut d)
+            .unwrap();
+    }
+    // Right at arrival boundary (3 ticks elapsed): confirm Wilson crossed `> 3.5u` BEFORE `TURNOFF` delivers!
+    {
+        let v = ag_delay.env_view(0).unwrap();
+        let gl = v
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051 delayed: ground lantern must remain visible at arrival tick");
+        let dist_at_arrival = (gl.x - v.player.x).hypot(gl.z - v.player.z);
+        assert!(
+            dist_at_arrival > 3.5 && dist_at_arrival < 5.5,
+            "F-051 delayed: expected dist > 3.5u at TURNOFF arrival tick, got {dist_at_arrival:.2}u"
+        );
+    }
+    // Step 2 more ticks so delayed `TURNOFF` is guaranteed delivered & settled.
+    for _ in 0..2 {
+        ag_delay
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+    }
+    {
+        let v = ag_delay.env_view(0).unwrap();
+        let gl_after = v
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051 delayed: ground lantern must remain visible after delayed TURNOFF delivery");
+        let dist_after = (gl_after.x - v.player.x).hypot(gl_after.z - v.player.z);
+        assert!(dist_after > 3.5 && dist_after < 5.5);
+        assert!(
+            gl_after.light_radius > 0.0 && gl_after.secondary_action.as_deref() == Some("TURNOFF"),
+            "F-041/F-051: delayed TURNOFF arriving after moving beyond 3.5u must leave lantern ON"
+        );
+    }
+
+    // Positive delayed control: identical 3-tick RTT, Wilson stops at `<= 3.5u` before enqueuing
+    // `TURNOFF` and stays `<= 3.5u` at arrival -> ground lantern MUST turn OFF!
+    let mut ag_delay_ok = SimPool::new(SimPoolConfig {
+        num_envs: 1,
+        scenario: PoolScenario::AncientGuardian,
+        base_seed: 9,
+        ticks_per_step: 1,
+        max_episode_steps: 200,
+        latency: LatencyConfig {
+            rtt_mean_ms: 100.0,
+            rtt_jitter_ms: 0.0,
+            obs_delay_ticks: 0,
+        },
+    })
+    .unwrap();
+    ag_delay_ok
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 3,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        ag_delay_ok
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+    }
+    let gl_ok_idx = {
+        let v = ag_delay_ok.env_view(0).unwrap();
+        let (idx, gl) = v
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.prefab == "lantern")
+            .expect("F-051 positive delayed control: ground lantern must be visible");
+        let dist = (gl.x - v.player.x).hypot(gl.z - v.player.z);
+        assert!(dist <= 3.5);
+        idx as u8
+    };
+    ag_delay_ok
+        .step(
+            &[NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::WorldSecondary as u8,
+                arg1: gl_ok_idx,
+                arg2: 0,
+            }],
+            &mut r,
+            &mut d,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        ag_delay_ok
+            .step(&[NativeAction::move_only(0)], &mut r, &mut d)
+            .unwrap();
+    }
+    {
+        let v = ag_delay_ok.env_view(0).unwrap();
+        let gl_ok = v
+            .entities
+            .iter()
+            .find(|e| e.prefab == "lantern")
+            .expect("F-051 positive delayed control: ground lantern must remain visible after TURNOFF");
+        assert!(
+            gl_ok.light_radius == 0.0 && gl_ok.secondary_action.as_deref() == Some("TURNON"),
+            "F-051 positive delayed control: delayed TURNOFF arriving at <= 3.5u must extinguish lantern"
         );
     }
 
@@ -4062,7 +4299,9 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     )
     .unwrap();
     let cpg = cave_world.player_guid();
-    let cave_sim = cave_world.sim_mut();
+    let cave_sim = cave_world
+        .sim_mut()
+        .expect("non-recording cave_world exposes sim_mut");
     let dark_sp_guid: u32 = cave_sim
         .host()
         .lua()
@@ -4152,7 +4391,7 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
     )
     .unwrap();
     let pg = world.player_guid();
-    let sim = world.sim_mut();
+    let sim = world.sim_mut().expect("non-recording world exposes sim_mut");
     let (lan_guid, fire_guid, nodrop_guid): (u32, u32, u32) = sim
         .host()
         .lua()
@@ -4323,22 +4562,41 @@ fn test_r1_real_dst_f001_f004_f005_f007_f008_f018_f019_f020_regressions() {
 #[test]
 fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() {
     // -------------------------------------------------------------------------
-    // 1. `F-043`: Explicit invalid `DST_SCRIPTS_ZIP` MUST fail fast even when a valid fallback exists!
+    // 1. `F-043`: Explicit invalid/empty/padded/non-Unicode `DST_SCRIPTS_ZIP` MUST fail fast
+    //    via exported `resolve_explicit_scripts_zip` even when a valid fallback exists!
     // -------------------------------------------------------------------------
     let owned_dir = OwnedTempDir::create_unique("dst_rl_r2_f043_f042");
     let valid_fallback = owned_dir.path().join("fallback_scripts.zip");
     std::fs::write(&valid_fallback, b"PK\x05\x06").unwrap();
     let missing_explicit = owned_dir.path().join("does_not_exist.zip");
-    assert!(
-        resolve_scripts_zip_from(
-            Some(missing_explicit.to_str().unwrap()),
-            std::slice::from_ref(&valid_fallback)
-        )
-        .is_err(),
-        "F-043: missing explicit DST_SCRIPTS_ZIP must fail fast instead of falling back"
+    let padded_explicit = OsString::from(format!(" {} ", valid_fallback.display()));
+    let fallbacks = [valid_fallback.as_path()];
+    for (label, bad_explicit) in [
+        ("empty", OsString::from("")),
+        ("whitespace-padded", padded_explicit),
+        ("missing UTF-8", missing_explicit.into_os_string()),
+    ] {
+        assert!(
+            resolve_explicit_scripts_zip(Some(bad_explicit), &fallbacks).is_err(),
+            "F-043: {label} explicit DST_SCRIPTS_ZIP must fail fast instead of falling back"
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let non_utf8 = OsString::from_vec(vec![0xff, b'/', b's', b'c', b'r', b'i', b'p', b't', b's']);
+        assert!(
+            resolve_explicit_scripts_zip(Some(non_utf8), &fallbacks).is_err(),
+            "F-043: non-Unicode explicit DST_SCRIPTS_ZIP must fail fast instead of falling back"
+        );
+    }
+    assert_eq!(
+        resolve_explicit_scripts_zip(Some(valid_fallback.clone().into_os_string()), &fallbacks)
+            .unwrap(),
+        Some(valid_fallback.clone())
     );
     assert_eq!(
-        resolve_scripts_zip_from(None, std::slice::from_ref(&valid_fallback)).unwrap(),
+        resolve_explicit_scripts_zip(None, &fallbacks).unwrap(),
         Some(valid_fallback)
     );
 
@@ -4392,10 +4650,27 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         Vec3::new(5.5, 0.0, 0.0)
     ));
 
-    // Ghost in pitch darkness: sees points within 34u AND gets all-1.0 `light8`!
+    // `F-004` & `F-050`: Ghost WITHOUT `has_nightvision` gets ZERO dark sight in pitch darkness
+    // (`can_see_point == false`, `light8 == [0.0; 8]`, `vis_radius == 0.0`); dark sight requires
+    // `has_nightvision == true` (which restores 34.0u vision radius & `light8 == [1.0; 8]`)!
     let pitch_dark = LightWorld::new_dark();
     p_vis.in_storm_without_vision = false;
+    p_vis.in_light = false;
+    p_vis.light_val = 0.0;
     p_vis.is_ghost = true;
+    p_vis.has_nightvision = false;
+    assert!(
+        !ZeroCheatView::can_see_point_for_player(&pitch_dark, &p_vis, Vec3::new(20.0, 0.0, 0.0)),
+        "F-004: ghost without nightvision must NOT see unlit point in pitch darkness"
+    );
+    assert_eq!(
+        ZeroCheatView::compute_light8_for_player(&pitch_dark, &p_vis),
+        [0.0; 8],
+        "F-004: ghost without nightvision must get zero light8 in pitch darkness"
+    );
+    assert_eq!(ZeroCheatView::compute_vis_radius_for_player(&p_vis), 0.0);
+
+    p_vis.has_nightvision = true;
     assert!(ZeroCheatView::can_see_point_for_player(
         &pitch_dark,
         &p_vis,
@@ -4406,10 +4681,25 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
             .iter()
             .all(|&v| (v - 1.0).abs() < 1e-5)
     );
+    assert_eq!(
+        ZeroCheatView::compute_vis_radius_for_player(&p_vis),
+        DEFAULT_ENTITY_OBS_RANGE
+    );
+    assert_eq!(
+        ZeroCheatView::compute_vis_radius(true, false, true, true, 1.0),
+        0.0,
+        "F-050: inked vision radius must be 0.0 even in daylight with nightvision"
+    );
+    assert_eq!(
+        ZeroCheatView::compute_vis_radius(false, true, true, true, 1.0),
+        5.0,
+        "F-050: storm vision radius must cap at 5.0u"
+    );
 
     // -------------------------------------------------------------------------
-    // 3. `F-016`: Strict `validate_native_masks` rejects cross-verb action overrides
-    //    (`INV_EQUIP: "EAT"`, `INV_USE: "UNEQUIP"`) and incompatible/full `ADDFUEL` pairs!
+    // 3. `F-016`: Strict `validate_native_masks` rejects cross-verb action overrides,
+    //    whitespace-padded strings, unsupported INV_USE/INV_APPLY_* actions, stowed equippable
+    //    TURNON/TURNOFF, and incompatible/full `ADDFUEL` pairs!
     // -------------------------------------------------------------------------
     let mut base_view = ZeroCheatView::default();
     base_view.inv[0] = Some(ClientInvSlot {
@@ -4442,6 +4732,25 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         fuel_tag: Some("BURNABLE".to_owned()),
         ..ClientInvSlot::default()
     });
+    base_view.inv[5] = Some(ClientInvSlot {
+        guid: Guid(4),
+        slot_kind: InvSlotKind::Main,
+        prefab: "lantern".to_owned(),
+        is_equippable: true,
+        equip_slot: EquipSlotKind::Hands,
+        equip_action: Some("EQUIP".to_owned()),
+        pct: 0.5,
+        ..ClientInvSlot::default()
+    });
+    base_view.entities.push(ClientEntitySnap {
+        guid: Guid(50),
+        prefab: "campfire".to_owned(),
+        accepts_fuel_type: FuelTypeKind::Burnable,
+        accepts_fuel_tags: vec!["BURNABLE".to_owned()],
+        x: 1.0,
+        z: 0.0,
+        ..ClientEntitySnap::default()
+    });
 
     let mut bad_eq_eat = base_view.clone();
     bad_eq_eat.masks.inv_equip_mask[3] = 1;
@@ -4452,6 +4761,15 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         "F-016: INV_EQUIP carrying EAT must be rejected"
     );
 
+    let mut bad_eq_ws = base_view.clone();
+    bad_eq_ws.masks.inv_equip_mask[5] = 1;
+    bad_eq_ws.masks.inv_equip_actions[5] = Some(" EQUIP ".to_owned());
+    bad_eq_ws.masks.recompute_verb_mask();
+    assert!(
+        validate_native_masks(&bad_eq_ws).is_err(),
+        "F-016: whitespace-padded INV_EQUIP action must be rejected"
+    );
+
     let mut bad_use_uneq = base_view.clone();
     bad_use_uneq.masks.inv_use_mask[0] = 1;
     bad_use_uneq.masks.inv_use_actions[0] = Some("UNEQUIP".to_owned());
@@ -4459,6 +4777,26 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
     assert!(
         validate_native_masks(&bad_use_uneq).is_err(),
         "F-016: INV_USE carrying UNEQUIP must be rejected"
+    );
+
+    for bad_use_act in [" EAT ", "FEED", "ACTIVATE"] {
+        let mut bad_use = base_view.clone();
+        bad_use.masks.inv_use_mask[3] = 1;
+        bad_use.masks.inv_use_actions[3] = Some(bad_use_act.to_owned());
+        bad_use.masks.recompute_verb_mask();
+        assert!(
+            validate_native_masks(&bad_use).is_err(),
+            "F-016: INV_USE carrying {bad_use_act:?} must be rejected"
+        );
+    }
+
+    let mut bad_stowed_turnon = base_view.clone();
+    bad_stowed_turnon.masks.inv_use_mask[5] = 1;
+    bad_stowed_turnon.masks.inv_use_actions[5] = Some("TURNON".to_owned());
+    bad_stowed_turnon.masks.recompute_verb_mask();
+    assert!(
+        validate_native_masks(&bad_stowed_turnon).is_err(),
+        "F-016: stowed equippable lantern TURNON on INV_USE must be rejected"
     );
 
     let mut bad_full_fuel = base_view.clone();
@@ -4486,6 +4824,33 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         "F-016: BURNABLE log ADDFUEL targeting CAVE lantern must be rejected"
     );
 
+    for bad_pair_act in [" ADDFUEL ", "EQUIP", "COMBINESTACK"] {
+        let mut bad_inv_pair = base_view.clone();
+        bad_inv_pair.inv[0].as_mut().unwrap().pct = 0.5;
+        bad_inv_pair.masks.inv_apply_inv_mask[3 * 32] = 1;
+        bad_inv_pair
+            .masks
+            .inv_apply_inv_actions
+            .insert((3, 0), bad_pair_act.to_owned());
+        bad_inv_pair.masks.recompute_verb_mask();
+        assert!(
+            validate_native_masks(&bad_inv_pair).is_err(),
+            "F-016: INV_APPLY_INV carrying {bad_pair_act:?} must be rejected"
+        );
+
+        let mut bad_world_pair = base_view.clone();
+        bad_world_pair.masks.inv_apply_world_mask[4 * 32] = 1;
+        bad_world_pair
+            .masks
+            .inv_apply_world_actions
+            .insert((4, 0), bad_pair_act.to_owned());
+        bad_world_pair.masks.recompute_verb_mask();
+        assert!(
+            validate_native_masks(&bad_world_pair).is_err(),
+            "F-016: INV_APPLY_WORLD carrying {bad_pair_act:?} must be rejected"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // 4. Real DST Lua regressions: `F-005` (hambat 62-bucket perish), `F-008` (protected-slot
     //    replacement + equip_restricted), `F-018` (wet ADDWETFUEL end-to-end), `F-020` (ARMOUR
@@ -4508,7 +4873,7 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
     )
     .unwrap();
     let pg = world.player_guid();
-    let sim = world.sim_mut();
+    let sim = world.sim_mut().expect("non-recording world exposes sim_mut");
     let (hambat_guid, wet_log_guid, fire_guid, spear_guid, restricted_guid, unknown_anim_guid): (
         u32,
         u32,
@@ -4752,11 +5117,147 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         "F-018: real-DST ADDWETFUEL must refuel campfire ({fire_pct_before:.3} -> {fire_pct_after:.3})"
     );
 
-    // `F-042`: Two simultaneous `StagedTrialWorld` instances own their own bound replay destinations
-    // and publish independently without any swappable public `StagedReplay` handle!
+    // `F-018` (R3): Real-DST end-to-end conflicting tag-vs-replica wetness execution:
+    // - Dry replica (`SetIsWet(false)`) + `"wet"` tag -> `ADDWETFUEL` refuels campfire!
+    // - Wet replica (`SetIsWet(true)`) + `"moistureimmunity"` tag -> `ADDFUEL` refuels campfire!
+    for (label, rep_wet, add_wet_tag, add_immune_tag, expected_wet, expected_act) in [
+        ("dry replica + wet tag", false, true, false, true, "ADDWETFUEL"),
+        (
+            "wet replica + moistureimmunity tag",
+            true,
+            false,
+            true,
+            false,
+            "ADDFUEL",
+        ),
+    ] {
+        let fuel_guid: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local pguid, fguid, rep_wet, add_wet, add_imm = ...
+                local p = Ents[pguid]
+                local inv = p.components.inventory
+                Ents[fguid].components.fueled:SetPercent(0.20)
+                -- Remove any leftover boards so the fresh test item cannot auto-stack!
+                for k = 1, inv.maxslots do
+                    local it = inv.itemslots[k]
+                    if it and it.prefab == "boards" then
+                        inv:RemoveItemBySlot(k)
+                        it:Remove()
+                    end
+                end
+                local item = SpawnPrefab("boards")
+                assert(item, "spawn conflicting-wetness boards")
+                inv:GiveItem(item)
+                if item.replica and item.replica.inventoryitem and item.replica.inventoryitem.SetIsWet then
+                    item.replica.inventoryitem:SetIsWet(rep_wet)
+                end
+                item:RemoveTag("wet")
+                item:RemoveTag("moistureimmunity")
+                if add_wet then item:AddTag("wet") end
+                if add_imm then item:AddTag("moistureimmunity") end
+                return item.GUID
+                "#,
+            )
+            .call((pg.0, fire_guid, rep_wet, add_wet_tag, add_immune_tag))
+            .unwrap();
+        let v_c =
+            extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        validate_native_masks(&v_c).unwrap();
+        let slot_i = v_c
+            .inv
+            .iter()
+            .position(|o| o.as_ref().is_some_and(|s| s.guid == Guid(fuel_guid)))
+            .unwrap_or_else(|| panic!("F-018 ({label}): spawned boards not found in view.inv"));
+        let f_i = v_c
+            .entities
+            .iter()
+            .position(|e| e.guid == Guid(fire_guid))
+            .unwrap();
+        assert_eq!(
+            v_c.inv[slot_i].as_ref().unwrap().is_wet_fuel,
+            expected_wet,
+            "F-018 ({label}): unexpected is_wet_fuel"
+        );
+        assert_eq!(
+            v_c.masks
+                .inv_apply_world_actions
+                .get(&(slot_i as u8, f_i as u8))
+                .map(String::as_str),
+            Some(expected_act),
+            "F-018 ({label}): expected {expected_act}"
+        );
+        let pct0: f64 = sim
+            .host()
+            .lua()
+            .load("local g = ...; return Ents[g].components.fueled:GetPercent()")
+            .call(fire_guid)
+            .unwrap();
+        let rpcs_c = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvApplyWorld as u8,
+                arg1: slot_i as u8,
+                arg2: f_i as u8,
+            },
+            &v_c,
+        )
+        .unwrap();
+        for rpc in &rpcs_c {
+            dispatch_client_rpc(sim, rpc).unwrap();
+        }
+        for _ in 0..35 {
+            sim.step_tick().unwrap();
+        }
+        let pct1: f64 = sim
+            .host()
+            .lua()
+            .load("local g = ...; return Ents[g].components.fueled:GetPercent()")
+            .call(fire_guid)
+            .unwrap();
+        assert!(
+            pct1 > pct0 + 0.05,
+            "F-018 ({label}): real-DST {expected_act} must refuel campfire ({pct0:.3} -> {pct1:.3})"
+        );
+    }
+
+    // `F-050`: Paired daylight `inked` test on real-DST bridge asserting `self_obs[27] == 0.0`,
+    // `vis_radius == 0.0`, 0 visible entities, and `light8 == [0.0; 8]` (paired with `pool::tests`)!
+    let v_pre_ink =
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let enc_pre_ink = encode_native_v1(&v_pre_ink);
+    assert!(
+        v_pre_ink.player.vis_radius > 0.0 && enc_pre_ink.obs[27] > 0.0 && !v_pre_ink.entities.is_empty(),
+        "F-050 precondition: daylight un-inked bridge must have positive vis_radius and visible entities"
+    );
+    sim.host()
+        .lua()
+        .load(r#"local g = ...; Ents[g]:AddTag("inked")"#)
+        .call::<()>(pg.0)
+        .unwrap();
+    let v_inked_bridge =
+        extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+    let enc_inked_bridge = encode_native_v1(&v_inked_bridge);
+    assert_eq!(
+        v_inked_bridge.player.vis_radius, 0.0,
+        "F-050: daylight inked bridge vis_radius must be 0.0"
+    );
+    assert_eq!(
+        enc_inked_bridge.obs[27], 0.0,
+        "F-050: daylight inked bridge self_obs[27] must be 0.0"
+    );
+    assert!(v_inked_bridge.entities.is_empty());
+    assert_eq!(v_inked_bridge.env.light8, [0.0; 8]);
+
+    // `F-042`: Recording `StagedTrialWorld` returns `sim_mut().is_none()` (preventing safe-Rust
+    // `std::mem::swap` or premature `finish_replay()`), while non-recording returns `Some`; two
+    // simultaneous recording worlds own their own bound replay destinations!
+    assert!(world.sim_mut().is_some());
     let r_a = owned_dir.path().join("trial_a.dstreplay");
     let r_b = owned_dir.path().join("trial_b.dstreplay");
-    let w_a = spawn_native_sim_world(
+    let mut w_a = spawn_native_sim_world(
         NativeScenario::OverworldSurvival,
         &zip_path,
         None,
@@ -4765,7 +5266,7 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         Some(r_a.clone()),
     )
     .unwrap();
-    let w_b = spawn_native_sim_world(
+    let mut w_b = spawn_native_sim_world(
         NativeScenario::SpiderCombat,
         &zip_path,
         None,
@@ -4774,6 +5275,10 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         Some(r_b.clone()),
     )
     .unwrap();
+    assert!(
+        w_a.sim_mut().is_none() && w_b.sim_mut().is_none(),
+        "F-042: recording StagedTrialWorld must disable sim_mut() to protect replay ownership"
+    );
     assert_eq!(w_a.replay_dest(), Some(r_a.as_path()));
     assert_eq!(w_b.replay_dest(), Some(r_b.as_path()));
     let sum_a = run_native_sim_trial(

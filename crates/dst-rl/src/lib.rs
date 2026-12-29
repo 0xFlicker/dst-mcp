@@ -33,8 +33,8 @@ pub use map_oracle::{
 pub use pool::{PoolScenario, SimPool, SimPoolConfig, MAX_POOL_BUFFER_BYTES, MAX_POOL_ENVS};
 pub use sim_bridge::{
     build_synthetic_anim_bin, client_rpc_to_sim_rpc, dispatch_client_rpc,
-    extract_native_zero_cheat_view, load_rl_anim_catalog, run_dst_save_session,
-    run_mapunet_sim_trial, run_native_sim_trial, spawn_mapunet_sim_world,
+    extract_native_zero_cheat_view, load_rl_anim_catalog, resolve_explicit_scripts_zip,
+    run_dst_save_session, run_mapunet_sim_trial, run_native_sim_trial, spawn_mapunet_sim_world,
     spawn_mapunet_sim_world_with_options, spawn_native_sim_world, DstSaveRunConfig,
     DstSaveRunSummary, MapUNetSimSummary, NativeScenario, NativeSimTrialSummary,
     SavePopulationMode, StagedTrialWorld, WitnessedPoiMemory,

@@ -108,8 +108,8 @@ pub const NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET: usize =
 pub const NATIVE_V1_MASK_CRAFT_OFFSET: usize =
     NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET + NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_MAX_ENT_SLOTS;
 
-/// Client-visible entity observation horizon (world units, XZ Euclidean, locked with Build 768999
-/// live `FindEntities` query `F-024`).
+/// Client-visible entity observation horizon (world units, exact 3D Euclidean sphere matching
+/// Build `768999` `TheSim:FindEntities(px, py, pz, 34.0, ...)` `F-024`).
 pub const DEFAULT_ENTITY_OBS_RANGE: f32 = 34.0;
 /// Range probed by directional 8-ray sensors (`clr8`, `light8`, `web8`, world units).
 pub const NATIVE_V1_RAY_RANGE: f32 = 20.0;
@@ -831,10 +831,10 @@ impl ZeroCheatView {
         }
     }
 
-    /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`) without
-    /// nightvision/ghost dark vision, ink blindness, or storm restriction.
+    /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`, `F-024`) without
+    /// nightvision, ink blindness, or storm restriction.
     ///
-    /// Visible iff within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean) AND
+    /// Visible iff within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` 3D Euclidean) AND
     /// `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.0`, Build `768999`
     /// `TUNING.DARK_CUTOFF = 0`).
     /// **Zero dark proximity exception:** entities at `<= 2.0u` in pitch darkness are NOT visible.
@@ -843,35 +843,36 @@ impl ZeroCheatView {
     }
 
     /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`, `F-024`) with
-    /// dark-vision flag (`has_nightvision || is_ghost`).
+    /// `has_nightvision` (`playervision:HasNightVision()`).
     pub fn can_see_point_with_nv(
         lights: &LightWorld,
         player_pos: Vec3,
         target_pos: Vec3,
-        can_see_in_dark: bool,
+        has_nightvision: bool,
     ) -> bool {
         Self::can_see_point_with_vision(
             lights,
             player_pos,
             target_pos,
-            can_see_in_dark,
+            has_nightvision,
             false,
             false,
         )
     }
 
-    /// Full Build `768999` `simutil.lua:541-549` (`CanEntitySeePoint`) visibility predicate (`F-004`):
+    /// Full Build `768999` `simutil.lua:541-549` (`CanEntitySeePoint`) visibility predicate (`F-004`, `F-024`):
     /// - Returns `false` if `inked` (`components.inkable.inked`).
-    /// - Target MUST lie within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean).
-    /// - Returns `false` if `in_storm_without_vision` AND `dist_sq_xz >= SANDSTORM_VISION_RANGE_SQ`
+    /// - Target MUST lie within [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` 3D Euclidean sphere matching
+    ///   `TheSim:FindEntities`).
+    /// - Returns `false` if `in_storm_without_vision` AND `dist_sq_3d >= SANDSTORM_VISION_RANGE_SQ`
     ///   (`25.0`, i.e. `5.0u` radius per `tuning.lua:3341`).
-    /// - Otherwise visible iff `can_see_in_dark` (`has_nightvision || is_ghost`) OR
-    ///   `lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF` (`0.0`).
+    /// - Otherwise visible iff `has_nightvision` (`playervision:HasNightVision()` — ghosts do NOT
+    ///   get dark sight without nightvision!) OR `lights.get_light_at_point(target_pos) > 0.0`.
     pub fn can_see_point_with_vision(
         lights: &LightWorld,
         player_pos: Vec3,
         target_pos: Vec3,
-        can_see_in_dark: bool,
+        has_nightvision: bool,
         inked: bool,
         in_storm_without_vision: bool,
     ) -> bool {
@@ -879,21 +880,23 @@ impl ZeroCheatView {
             return false;
         }
         let dx = target_pos.x - player_pos.x;
+        let dy = target_pos.y - player_pos.y;
         let dz = target_pos.z - player_pos.z;
-        let d2 = dx * dx + dz * dz;
+        let d2 = dx * dx + dy * dy + dz * dz;
         if !d2.is_finite() || d2 > DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE {
             return false;
         }
         if in_storm_without_vision && d2 >= SANDSTORM_VISION_RANGE_SQ {
             return false;
         }
-        if can_see_in_dark {
+        if has_nightvision {
             return true;
         }
         lights.get_light_at_point(target_pos) > NATIVE_V1_LIGHT_CUTOFF
     }
 
-    /// Convenience wrapper invoking [`Self::can_see_point_with_vision`] directly from `player`.
+    /// Convenience wrapper invoking [`Self::can_see_point_with_vision`] directly from `player`
+    /// (`F-004`: strictly `player.has_nightvision`, never unconditional `is_ghost`!).
     pub fn can_see_point_for_player(
         lights: &LightWorld,
         player: &ClientPlayerSnap,
@@ -903,9 +906,49 @@ impl ZeroCheatView {
             lights,
             Vec3::new(player.x, 0.0, player.z),
             target_pos,
-            player.has_nightvision || player.is_ghost,
+            player.has_nightvision,
             player.inked,
             player.in_storm_without_vision,
+        )
+    }
+
+    /// Shared client-observable vision radius (`self_obs[27]`, `F-050`) across bridge, pool & spec:
+    /// - `0.0` when `inked`.
+    /// - Base radius: `DEFAULT_ENTITY_OBS_RANGE` (`34.0`) if `has_nightvision`, else
+    ///   `(light_val.clamp(0.0, 2.0) * 10.0).max(4.0)` if `in_light`, else `0.0`.
+    /// - Capped to `SANDSTORM_VISION_RANGE_SQ.sqrt()` (`5.0u`) when `in_storm_without_vision`.
+    pub fn compute_vis_radius(
+        inked: bool,
+        in_storm_without_vision: bool,
+        has_nightvision: bool,
+        in_light: bool,
+        light_val: f32,
+    ) -> f32 {
+        if inked {
+            return 0.0;
+        }
+        let base = if has_nightvision {
+            DEFAULT_ENTITY_OBS_RANGE
+        } else if in_light {
+            (sanitize_f32(light_val).clamp(0.0, 2.0) * 10.0).max(4.0)
+        } else {
+            0.0
+        };
+        if in_storm_without_vision {
+            base.min(SANDSTORM_VISION_RANGE_SQ.sqrt())
+        } else {
+            base
+        }
+    }
+
+    /// Convenience wrapper computing [`Self::compute_vis_radius`] from `player`.
+    pub fn compute_vis_radius_for_player(player: &ClientPlayerSnap) -> f32 {
+        Self::compute_vis_radius(
+            player.inked,
+            player.in_storm_without_vision,
+            player.has_nightvision,
+            player.in_light,
+            player.light_val,
         )
     }
 
@@ -955,31 +998,30 @@ impl ZeroCheatView {
     }
 
     /// Computes 8-ray distance-weighted lit fraction along 20 one-unit samples `s = 1..=20u`
-    /// (`w_s = 1 / (1 + 0.1*s)`, `is_lit = !inked && (can_see_in_dark || light > 0.0)`, `F-023`)
-    /// strictly from client-observable `LightWorld` + dark vision (`has_nightvision || is_ghost`),
-    /// returning values in `[0, 1]`.
+    /// (`w_s = 1 / (1 + 0.1*s)`, `is_lit = !inked && (has_nightvision || light > 0.0)`, `F-004`, `F-023`)
+    /// strictly from client-observable `LightWorld` + `has_nightvision`, returning values in `[0, 1]`.
     pub fn compute_light8(
         lights: &LightWorld,
         px: f32,
         pz: f32,
-        can_see_in_dark: bool,
+        has_nightvision: bool,
     ) -> [f32; 8] {
-        Self::compute_light8_with_vision(lights, px, pz, can_see_in_dark, false)
+        Self::compute_light8_with_vision(lights, px, pz, has_nightvision, false)
     }
 
-    /// Unified `light8` predicate shared across bridge, pool, and spec (`F-023`):
-    /// `is_lit(pt) = !inked && (can_see_in_dark || light_at_point(pt) > 0.0)`.
+    /// Unified `light8` predicate shared across bridge, pool, and spec (`F-004`, `F-023`):
+    /// `is_lit(pt) = !inked && (has_nightvision || light_at_point(pt) > 0.0)`.
     pub fn compute_light8_with_vision(
         lights: &LightWorld,
         px: f32,
         pz: f32,
-        can_see_in_dark: bool,
+        has_nightvision: bool,
         inked: bool,
     ) -> [f32; 8] {
         if inked {
             return [0.0; 8];
         }
-        if can_see_in_dark {
+        if has_nightvision {
             return [1.0; 8];
         }
         let mut out = [0.0f32; 8];
@@ -1009,13 +1051,14 @@ impl ZeroCheatView {
         out
     }
 
-    /// Convenience wrapper computing [`Self::compute_light8_with_vision`] from `player`.
+    /// Convenience wrapper computing [`Self::compute_light8_with_vision`] from `player`
+    /// (`F-004`: strictly `player.has_nightvision`, never unconditional `is_ghost`!).
     pub fn compute_light8_for_player(lights: &LightWorld, player: &ClientPlayerSnap) -> [f32; 8] {
         Self::compute_light8_with_vision(
             lights,
             player.x,
             player.z,
-            player.has_nightvision || player.is_ghost,
+            player.has_nightvision,
             player.inked,
         )
     }
@@ -1174,6 +1217,27 @@ impl ZeroCheatView {
     }
 }
 
+fn is_valid_world_action(act: &str) -> bool {
+    !act.is_empty()
+        && act
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        && !matches!(
+            act,
+            "EQUIP"
+                | "UNEQUIP"
+                | "ADDFUEL"
+                | "ADDWETFUEL"
+                | "EAT"
+                | "HEAL"
+                | "PLAY"
+                | "READ"
+                | "COMBINESTACK"
+                | "WALKTO"
+                | "LOOKAT"
+        )
+}
+
 fn check_mask_bits_01(slice: &[u8], name: &str) -> Result<(), RlError> {
     for (idx, &b) in slice.iter().enumerate() {
         if b > 1 {
@@ -1246,13 +1310,22 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                     "world_primary_mask[{j}] enabled for missing entity slot"
                 )));
             }
-            let ok = view.entities[j]
+            let act = view.entities[j]
                 .primary_action
                 .as_deref()
-                .is_some_and(|s| !s.trim().is_empty());
-            if !ok {
+                .ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "world_primary_mask[{j}] enabled with missing primary_action"
+                    ))
+                })?;
+            if !is_valid_world_action(act) {
                 return Err(RlError::InvalidArg(format!(
-                    "world_primary_mask[{j}] enabled with missing or empty primary_action"
+                    "world_primary_mask[{j}] has invalid or non-world primary_action {act:?}"
+                )));
+            }
+            if act == "ATTACK" && view.entities[j].is_dead_or_corpse {
+                return Err(RlError::InvalidArg(format!(
+                    "world_primary_mask[{j}] ATTACK cannot target dead/corpse entity"
                 )));
             }
             any_world_primary = true;
@@ -1264,14 +1337,19 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                 )));
             }
             let ent = &view.entities[j];
-            let ok = ent
-                .secondary_action
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                && ent.secondary_action != ent.primary_action;
-            if !ok {
+            let act = ent.secondary_action.as_deref().ok_or_else(|| {
+                RlError::InvalidArg(format!(
+                    "world_secondary_mask[{j}] enabled with missing secondary_action"
+                ))
+            })?;
+            if !is_valid_world_action(act) || ent.secondary_action == ent.primary_action {
                 return Err(RlError::InvalidArg(format!(
-                    "world_secondary_mask[{j}] enabled with missing, empty, or duplicate secondary_action"
+                    "world_secondary_mask[{j}] has invalid, non-world, or duplicate secondary_action {act:?}"
+                )));
+            }
+            if act == "ATTACK" && ent.is_dead_or_corpse {
+                return Err(RlError::InvalidArg(format!(
+                    "world_secondary_mask[{j}] ATTACK cannot target dead/corpse entity"
                 )));
             }
             any_world_secondary = true;
@@ -1289,22 +1367,19 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             let slot = slot_opt.ok_or_else(|| {
                 RlError::InvalidArg(format!("inv_equip_mask[{i}] enabled for empty slot"))
             })?;
+            // F-016: Validate EXACT dispatched string (NEVER trim whitespace!).
             let act = m.inv_equip_actions[i]
                 .as_deref()
                 .or(slot.equip_action.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "inv_equip_mask[{i}] enabled with missing or empty equip_action"
+                        "inv_equip_mask[{i}] enabled with missing equip_action"
                     ))
                 })?;
-            // F-016 & F-008: INV_EQUIP only permits UNEQUIP on equipped slots (0..3) and EQUIP on
-            // stowed slots (3..32), strictly respecting prevent_unequipping and equip_restricted.
             if i < 3 {
                 if act != "UNEQUIP" {
                     return Err(RlError::InvalidArg(format!(
-                        "inv_equip_mask[{i}] on equipped slot must bind UNEQUIP, got {act:?}"
+                        "inv_equip_mask[{i}] on equipped slot must bind exact \"UNEQUIP\", got {act:?}"
                     )));
                 }
                 if slot.prevent_unequipping {
@@ -1315,7 +1390,7 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             } else {
                 if act != "EQUIP" {
                     return Err(RlError::InvalidArg(format!(
-                        "inv_equip_mask[{i}] on stowed slot must bind EQUIP, got {act:?}"
+                        "inv_equip_mask[{i}] on stowed slot must bind exact \"EQUIP\", got {act:?}"
                     )));
                 }
                 if !slot.is_equippable || slot.equip_restricted {
@@ -1345,29 +1420,33 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             let act = m.inv_use_actions[i]
                 .as_deref()
                 .or(slot.use_action.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "inv_use_mask[{i}] enabled with missing or empty use_action"
+                        "inv_use_mask[{i}] enabled with missing use_action"
                     ))
                 })?;
-            // F-016: INV_USE is strictly buffered self-use; NEVER permits EQUIP/UNEQUIP!
+            // F-016 (R3): Exact permitted buffered self-use actions + backing predicates!
             if !matches!(
                 act,
-                "EAT"
-                    | "HEAL"
-                    | "PLAY"
-                    | "READ"
-                    | "CASTSPELL"
-                    | "TURNON"
-                    | "TURNOFF"
-                    | "ACTIVATE"
-                    | "FEED"
-                    | "USEITEM"
+                "EAT" | "HEAL" | "PLAY" | "READ" | "CASTSPELL" | "TURNON" | "TURNOFF"
             ) {
                 return Err(RlError::InvalidArg(format!(
                     "inv_use_mask[{i}] carries unsupported or cross-verb action {act:?}"
+                )));
+            }
+            if act == "EAT" && !slot.is_edible {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_use_mask[{i}] EAT requires slot.is_edible == true"
+                )));
+            }
+            if act == "HEAL" && (!slot.healer_hp.is_finite() || slot.healer_hp <= 0.0) {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_use_mask[{i}] HEAL requires slot.healer_hp > 0.0"
+                )));
+            }
+            if matches!(act, "TURNON" | "TURNOFF") && slot.is_equippable && i >= 3 {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_use_mask[{i}] {act} requires equippable machine to be equipped (slot 0..3)"
                 )));
             }
             any_inv_use = true;
@@ -1398,14 +1477,18 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                 let act = m
                     .inv_apply_inv_actions
                     .get(&(src as u8, dst as u8))
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
                     .ok_or_else(|| {
                         RlError::InvalidArg(format!(
-                            "inv_apply_inv_mask[{src},{dst}] enabled with missing or empty action"
+                            "inv_apply_inv_mask[{src},{dst}] enabled with missing action"
                         ))
                     })?;
-                // F-016: Fuel pairs MUST verify exact matching fuel tags AND non-full held capacity.
+                // F-016 (R3): Explicit exact permitted INV_APPLY_INV action set!
+                if !matches!(act, "ADDFUEL" | "ADDWETFUEL" | "REPAIR" | "SEW") {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_inv_mask[{src},{dst}] carries unsupported action {act:?}"
+                    )));
+                }
                 if act == "ADDFUEL" || act == "ADDWETFUEL" {
                     let src_slot = view.inv[src].as_ref().unwrap();
                     let dst_slot = view.inv[dst].as_ref().unwrap();
@@ -1440,14 +1523,28 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                 let act = m
                     .inv_apply_world_actions
                     .get(&(src as u8, ent_idx as u8))
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
+                    .map(String::as_str)
                     .ok_or_else(|| {
                         RlError::InvalidArg(format!(
-                            "inv_apply_world_mask[{src},{ent_idx}] enabled with missing or empty action"
+                            "inv_apply_world_mask[{src},{ent_idx}] enabled with missing action"
                         ))
                     })?;
-                // F-016: World fuel pairs MUST verify exact replicated fuel tag + wetness agreement.
+                // F-016 (R3): Explicit exact permitted INV_APPLY_WORLD action set!
+                if !matches!(
+                    act,
+                    "ADDFUEL"
+                        | "ADDWETFUEL"
+                        | "COOK"
+                        | "GIVE"
+                        | "STORE"
+                        | "DEPLOY"
+                        | "REPAIR"
+                        | "SEW"
+                ) {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_world_mask[{src},{ent_idx}] carries unsupported action {act:?}"
+                    )));
+                }
                 if act == "ADDFUEL" || act == "ADDWETFUEL" {
                     let src_slot = view.inv[src].as_ref().unwrap();
                     let ent = &view.entities[ent_idx];
@@ -1457,6 +1554,14 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                             src_slot.fuel_tag, src_slot.is_wet_fuel, ent.accepts_fuel_tags
                         )));
                     }
+                } else if act == "COOK" && !view.entities[ent_idx].is_cooker_or_fire {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_world_mask[{src},{ent_idx}] COOK requires target is_cooker_or_fire"
+                    )));
+                } else if act == "STORE" && !view.entities[ent_idx].is_container {
+                    return Err(RlError::InvalidArg(format!(
+                        "inv_apply_world_mask[{src},{ent_idx}] STORE requires target is_container"
+                    )));
                 }
                 any_inv_apply_world = true;
             }
@@ -1467,10 +1572,13 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
     let mut any_craft = false;
     for r in 0..NATIVE_V1_MAX_REC_SLOTS {
         if m.craft_mask[r] == 1 {
-            if r >= rec_count || !view.recipes[r].can_build || view.recipes[r].name.trim().is_empty()
+            if r >= rec_count
+                || !view.recipes[r].can_build
+                || view.recipes[r].name.is_empty()
+                || view.recipes[r].name != view.recipes[r].name.trim()
             {
                 return Err(RlError::InvalidArg(format!(
-                    "craft_mask[{r}] enabled for missing, unbuildable, or empty-name recipe"
+                    "craft_mask[{r}] enabled for missing, unbuildable, or invalid-name recipe"
                 )));
             }
             any_craft = true;
@@ -1854,7 +1962,7 @@ mod tests {
             Vec3::new(1.0, 0.0, 0.0),
             false
         ));
-        // With nightvision or ghost dark vision: visible <= 34.0u, NOT visible at 35.0u (`F-024`).
+        // With nightvision: visible <= 34.0u 3D sphere, NOT visible at (34, 1, 0) or (35, 0, 0) (`F-024`).
         assert!(ZeroCheatView::can_see_point_with_nv(
             &lights,
             p,
@@ -1864,9 +1972,45 @@ mod tests {
         assert!(!ZeroCheatView::can_see_point_with_nv(
             &lights,
             p,
+            Vec3::new(34.0, 1.0, 0.0),
+            true
+        ));
+        assert!(!ZeroCheatView::can_see_point_with_nv(
+            &lights,
+            p,
             Vec3::new(35.0, 0.0, 0.0),
             true
         ));
+        // F-004 (R3): Ghost WITHOUT nightvision does NOT get dark sight!
+        let ghost_dark = ClientPlayerSnap {
+            is_ghost: true,
+            has_nightvision: false,
+            in_light: false,
+            light_val: 0.0,
+            ..ClientPlayerSnap::default()
+        };
+        assert!(!ZeroCheatView::can_see_point_for_player(
+            &lights,
+            &ghost_dark,
+            Vec3::new(1.0, 0.0, 0.0)
+        ));
+        assert_eq!(
+            ZeroCheatView::compute_light8_for_player(&lights, &ghost_dark),
+            [0.0; 8]
+        );
+        // F-050: Shared vis_radius helper handles inked -> 0.0, storm -> <= 5.0, nightvision -> 34.0.
+        assert_eq!(
+            ZeroCheatView::compute_vis_radius(true, false, true, true, 1.0),
+            0.0
+        );
+        assert_eq!(
+            ZeroCheatView::compute_vis_radius(false, true, true, true, 1.0),
+            5.0
+        );
+        assert_eq!(
+            ZeroCheatView::compute_vis_radius(false, false, true, false, 0.0),
+            DEFAULT_ENTITY_OBS_RANGE
+        );
         // Add dim light (0.02 > DARK_CUTOFF=0.0) -> now visible without nightvision (`F-004`).
         lights.set_ambient_colour(0.02, 0.02, 0.02);
         assert!(ZeroCheatView::can_see_point(&lights, p, Vec3::new(1.0, 0.0, 0.0)));
@@ -1980,13 +2124,100 @@ mod tests {
         view.masks.inv_equip_mask[0] = 0;
         view.masks.verb_mask[3] = 0;
 
+        // F-016 (R3): Unsupported INV_USE (`FEED`/`ACTIVATE`), padded whitespace (`" UNEQUIP "`),
+        // stowed equippable machine `TURNON`, and arbitrary pair verbs (`EQUIP`/`COMBINESTACK`)
+        // MUST all be rejected!
         view.masks.inv_use_mask[0] = 1;
-        view.masks.inv_use_actions[0] = Some("UNEQUIP".to_owned());
-        view.masks.verb_mask[4] = 1;
-        assert!(validate_native_masks(&view).is_err());
+        for bad_use in ["UNEQUIP", "FEED", "ACTIVATE", "USEITEM", " EAT "] {
+            view.masks.inv_use_actions[0] = Some(bad_use.to_owned());
+            view.masks.verb_mask[4] = 1;
+            assert!(
+                validate_native_masks(&view).is_err(),
+                "F-016 (R3): INV_USE action {bad_use:?} must be rejected"
+            );
+        }
         view.masks.inv_use_actions[0] = None;
         view.masks.inv_use_mask[0] = 0;
         view.masks.verb_mask[4] = 0;
+
+        // Stowed equippable lantern cannot bind TURNON on INV_USE.
+        view.inv[5] = Some(ClientInvSlot {
+            guid: Guid(15),
+            slot_kind: InvSlotKind::Main,
+            prefab: "lantern".to_owned(),
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Hands,
+            use_action: Some("TURNON".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.masks.inv_use_mask[5] = 1;
+        view.masks.verb_mask[4] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.inv_use_mask[5] = 0;
+        view.masks.verb_mask[4] = 0;
+        view.inv[5] = None;
+
+        // F-016 (R3): Backing predicates on INV_USE (`EAT` requires `is_edible`, `HEAL` requires `healer_hp > 0`),
+        // plus INV_APPLY_WORLD malformed/non-cooker/non-container/padded actions MUST be rejected!
+        view.masks.inv_use_mask[0] = 1;
+        for bad_backing in ["EAT", "HEAL"] {
+            view.masks.inv_use_actions[0] = Some(bad_backing.to_owned());
+            view.masks.verb_mask[4] = 1;
+            assert!(
+                validate_native_masks(&view).is_err(),
+                "F-016 (R3): INV_USE {bad_backing} on non-edible/non-healer slot must fail"
+            );
+        }
+        view.masks.inv_use_actions[0] = None;
+        view.masks.inv_use_mask[0] = 0;
+        view.masks.verb_mask[4] = 0;
+
+        view.entities.push(ClientEntitySnap {
+            guid: Guid(99),
+            prefab: "rock".to_owned(),
+            primary_action: Some("MINE".to_owned()),
+            ..ClientEntitySnap::default()
+        });
+        for bad_w in ["EQUIP", "COMBINESTACK", " COOK ", "COOK", "STORE"] {
+            view.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 1;
+            view.masks
+                .inv_apply_world_actions
+                .insert((3, 0), bad_w.to_owned());
+            view.masks.verb_mask[7] = 1;
+            assert!(
+                validate_native_masks(&view).is_err(),
+                "F-016 (R3): INV_APPLY_WORLD {bad_w:?} on plain rock must fail"
+            );
+        }
+        view.masks.inv_apply_world_mask[3 * NATIVE_V1_MAX_ENT_SLOTS] = 0;
+        view.masks.inv_apply_world_actions.clear();
+        view.masks.verb_mask[7] = 0;
+        view.entities.clear();
+
+        // Arbitrary/forbidden INV_APPLY_INV action (`EQUIP`, `COMBINESTACK`, `" REPAIR "`) rejected!
+        for bad_pair in ["EQUIP", "COMBINESTACK", " REPAIR "] {
+            view.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS] = 1;
+            view.masks
+                .inv_apply_inv_actions
+                .insert((3, 0), bad_pair.to_owned());
+            view.masks.verb_mask[6] = 1;
+            assert!(
+                validate_native_masks(&view).is_err(),
+                "F-016 (R3): INV_APPLY_INV action {bad_pair:?} must be rejected"
+            );
+        }
+        view.masks.inv_apply_inv_mask[3 * NATIVE_V1_MAX_INV_SLOTS] = 0;
+        view.masks.inv_apply_inv_actions.clear();
+        view.masks.verb_mask[6] = 0;
+
+        // Leading/trailing whitespace on INV_EQUIP (`" UNEQUIP "`) rejected!
+        view.masks.inv_equip_mask[0] = 1;
+        view.masks.inv_equip_actions[0] = Some(" UNEQUIP ".to_owned());
+        view.masks.verb_mask[3] = 1;
+        assert!(validate_native_masks(&view).is_err());
+        view.masks.inv_equip_actions[0] = None;
+        view.masks.inv_equip_mask[0] = 0;
+        view.masks.verb_mask[3] = 0;
 
         // F-016: mismatched or full-target ADDFUEL pair rejected!
         view.inv[0].as_mut().unwrap().pct = 1.0;

@@ -171,9 +171,12 @@ impl StagedTrialWorld {
         &self.sim
     }
 
-    /// Mutable access to the underlying authoritative `Simulation` for pre-trial setup or inspection.
-    pub fn sim_mut(&mut self) -> &mut Simulation {
-        &mut self.sim
+    /// Mutable access to the underlying authoritative `Simulation` for pre-trial setup or
+    /// inspection — strictly **disabled (`None`)** whenever this world owns an active
+    /// `staged_replay` (`F-042`), preventing safe-Rust `std::mem::swap` or premature
+    /// `finish_replay()` from desynchronizing recorder ownership or publishing unfinished replays.
+    pub fn sim_mut(&mut self) -> Option<&mut Simulation> {
+        self.staged_replay.is_none().then_some(&mut self.sim)
     }
 
     /// The spawned Wilson survivor's `Guid`.
@@ -185,6 +188,34 @@ impl StagedTrialWorld {
     pub fn replay_dest(&self) -> Option<&Path> {
         self.staged_replay.as_ref().map(|s| s.dest_path())
     }
+}
+
+/// Strictly resolves `DST_SCRIPTS_ZIP` using lossless `OsString` semantics (`F-043`):
+/// - When `explicit` is `Some(raw)` (from `std::env::var_os("DST_SCRIPTS_ZIP")`), the exact OS
+///   bytes are preserved without `.trim()` — empty `""`, whitespace-padded, missing, or non-Unicode
+///   paths that do not name an existing file ALWAYS fail fast instead of falling back!
+/// - Only when `explicit` is `None` (env var unset) are `fallbacks` checked in order.
+pub fn resolve_explicit_scripts_zip(
+    explicit: Option<std::ffi::OsString>,
+    fallbacks: &[&Path],
+) -> Result<Option<PathBuf>, String> {
+    if let Some(raw) = explicit {
+        if raw.is_empty() {
+            return Err("explicit DST_SCRIPTS_ZIP is set to an empty value".to_owned());
+        }
+        let pb = PathBuf::from(&raw);
+        if pb.is_file() {
+            return Ok(Some(pb));
+        }
+        return Err(format!(
+            "explicit DST_SCRIPTS_ZIP={} does not exist or is not a readable file",
+            pb.display()
+        ));
+    }
+    Ok(fallbacks
+        .iter()
+        .find(|p| p.is_file())
+        .map(|p| p.to_path_buf()))
 }
 
 /// Summary metrics returned by [`run_native_sim_trial`].
@@ -358,11 +389,13 @@ fn is_verified_light_owner_prefab(prefab: &str) -> bool {
 /// - Excludes non-networked (`!rec.has_network`), hidden (`!rec.visible`), `INLIMBO`, `CLASSIFIED`,
 ///   `NOCLICK`, `FX`, and `DECOR` entities before any entity record or POI is produced (`F-004`,
 ///   `F-024`).
-/// - Every world entity is gated strictly by [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` XZ Euclidean)
-///   AND [`ZeroCheatView::can_see_point_with_nv`] (`CanEntitySeePoint` `light > 0.05` or
-///   `has_nightvision || is_ghost`, ZERO dark proximity exception!), ranked by 2-tier engine-native
-///   priority (`ZeroCheatView::entity_priority_tier`), then ascending 3D distance and deterministic
-///   GUID tie-break, before truncating to `32`.
+/// - Every world entity is gated strictly by [`DEFAULT_ENTITY_OBS_RANGE`] (`34.0u` 3D Euclidean
+///   sphere matching `TheSim:FindEntities`, `F-024`) AND [`ZeroCheatView::can_see_point_with_vision`]
+///   (`CanEntitySeePoint`: `!inked`, storm `dist_sq < 25.0`, and `has_nightvision || light > 0.0`
+///   via Build `768999` `playervision:HasNightVision()`, ZERO dark proximity exception and ZERO
+///   unconditional ghost dark sight, `F-004`), ranked by 2-tier engine-native priority
+///   (`ZeroCheatView::entity_priority_tier`), then ascending 3D distance and deterministic GUID
+///   tie-break, before truncating to `32`.
 /// - `is_aggroed` comes strictly from replicated `replica.combat:GetTarget() == ThePlayer`
 ///   (`combat._target` net_entity), and ground `accepts_fuel_tags` comes strictly from replicated
 ///   `<FUELTYPE>_fueled` network tags (`F-018`).
@@ -427,6 +460,7 @@ pub fn extract_native_zero_cheat_view(
                 hunger = 150, hunger_max = 150,
                 sanity = 200, sanity_max = 200,
                 wet_pct = 0, temp = 25,
+                has_nightvision = false,
                 inked = false, in_storm_without_vision = false,
                 has_active_item = false,
                 free_main = 15, free_overflow = 0, has_overflow = false,
@@ -510,7 +544,21 @@ pub fn extract_native_zero_cheat_view(
                 out.temp = q_temp(cmps.temperature.current or 25)
             end
 
-            -- Build 768999 `simutil.lua:517-549` ink & storm/cloud vision restrictions (`F-004`).
+            -- Build 768999 `simutil.lua:502-549` (`CanEntitySeeInDark` / `CanEntitySeePoint`, `F-004`):
+            -- Use `playervision:HasNightVision()` whenever `components.playervision` exists (covers
+            -- `molehat` AND forced buffs like `ancienttree_fruits`, while NOT granting ghosts dark sight),
+            -- reproducing the native fallback ONLY when `components.playervision == nil`!
+            if cmps.playervision and cmps.playervision.HasNightVision then
+                local ok_nv, nv = pcall(function() return cmps.playervision:HasNightVision() end)
+                out.has_nightvision = ok_nv and (nv == true)
+            else
+                local has_eq_nv = false
+                if p.replica and p.replica.inventory and p.replica.inventory.EquipHasTag then
+                    local ok_en, en = pcall(function() return p.replica.inventory:EquipHasTag("nightvision") end)
+                    has_eq_nv = ok_en and (en == true)
+                end
+                out.has_nightvision = ((p.HasTag and p:HasTag("canseeindark")) == true) or has_eq_nv
+            end
             out.inked = ((cmps.inkable and cmps.inkable.inked == true)
                 or (p.HasTag and p:HasTag("inked") == true))
             local in_storm = false
@@ -703,12 +751,20 @@ pub fn extract_native_zero_cheat_view(
                 if fuel_type ~= "" and ic.fuel then
                     fuel_value = tonumber(ic.fuel.fuelvalue) or 0
                 end
+                -- F-018 (R3): Match Build 768999 `EntityScript:GetIsWet()` (`entityscript.lua:794-805`)
+                -- identically with engine arrival checks (`wet` and `moistureimmunity` tags take
+                -- precedence over `replica.inventoryitem:IsWet()`!).
                 local is_wet_fuel = false
-                if it.replica and it.replica.inventoryitem and it.replica.inventoryitem.IsWet then
+                if it.GetIsWet then
+                    local ok_w, wet = pcall(function() return it:GetIsWet() end)
+                    is_wet_fuel = ok_w and (wet == true)
+                elseif it.HasTag and it:HasTag("wet") then
+                    is_wet_fuel = true
+                elseif it.HasTag and it:HasTag("moistureimmunity") then
+                    is_wet_fuel = false
+                elseif it.replica and it.replica.inventoryitem and it.replica.inventoryitem.IsWet then
                     local ok_w, wet = pcall(function() return it.replica.inventoryitem:IsWet() end)
                     is_wet_fuel = ok_w and (wet == true)
-                elseif it.HasTag then
-                    is_wet_fuel = (it:HasTag("wet") == true)
                 end
 
                 local accepts_fuel_tags = {}
@@ -802,8 +858,9 @@ pub fn extract_native_zero_cheat_view(
             end
 
             local inv = cmps.inventory
-            local inv_open = true
+            local inv_open = false
             if inv then
+                inv_open = true
                 if inv.IsOpenedBy then
                     local ok_io, io_res = pcall(function() return inv:IsOpenedBy(p) end)
                     if ok_io then inv_open = (io_res == true) end
@@ -873,18 +930,15 @@ pub fn extract_native_zero_cheat_view(
                 end
 
                 local function classify_recipe(rec)
-                    local light_fire, tool_weap, armor, struct_surv = false, false, false, (rec.placer ~= nil)
+                    local light_fire, tool_weap, armor, struct_surv = false, false, false, false
                     local function check_cat(cat)
                         local s = string.upper(tostring(cat or ""))
-                        if s == "LIGHT" or s == "FIRES" or s == "FIRE" or s == "COOKING" then light_fire = true end
-                        if s == "TOOLS" or s == "WEAPONS" or s == "WAR" then tool_weap = true end
-                        -- F-020: Map `is_armor` strictly from `ARMOUR` only (NOT RAIN/WINTER/SUMMER/CLOTHING!).
+                        -- F-020 & F-052: Exact locked 4-bit Build 768999 `CRAFTING_FILTERS` mapping
+                        -- matching `docs/RL_NATIVE_V1_SPEC.md` §3.3 Block D identically!
+                        if s == "LIGHT" or s == "FIRES" then light_fire = true end
+                        if s == "TOOLS" or s == "WEAPONS" then tool_weap = true end
                         if s == "ARMOUR" then armor = true end
-                        if s == "STRUCTURES" or s == "SURVIVAL" or s == "RESTORATION" or s == "PROTOTYPERS"
-                            or s == "SCIENCE" or s == "MAGIC" or s == "CONTAINERS" or s == "REFINE"
-                            or s == "GARDENING" or s == "FISHING" or s == "SEAFARING"
-                            or s == "CLOTHING" or s == "RAIN" or s == "WINTER" or s == "SUMMER"
-                        then
+                        if s == "STRUCTURES" or s == "SURVIVAL" or s == "RESTORATION" then
                             struct_surv = true
                         end
                     end
@@ -907,9 +961,15 @@ pub fn extract_native_zero_cheat_view(
                     return light_fire, tool_weap, armor, struct_surv
                 end
 
+                local builder_busy = false
+                if builder.IsBusy then
+                    local ok_bb, bb = pcall(function() return builder:IsBusy() end)
+                    builder_busy = ok_bb and (bb == true)
+                end
+
                 -- Build 768999 `MakeRecipeFromMenu` eligibility (`F-007`): menu craft requires
                 -- `rec.placer == nil`, `KnowsRecipe(rec)` or (`CanLearn` && `CanPrototypeRecipe`),
-                -- open inventory, and ingredients. Never admit unknown/locked recipes via `nounlock`.
+                -- open inventory, `!builder:IsBusy()`, and ingredients. Never admit locked recipes!
                 for _, rec in pairs(AllRecipes) do
                     if type(rec) == "table" and rec.name and rec.placer == nil then
                         local btag = rec.builder_tag
@@ -938,7 +998,7 @@ pub fn extract_native_zero_cheat_view(
                                     local ok_cb, cb = pcall(function() return builder:CanBuild(rec.name) end)
                                     has_ing = ok_cb and (cb == true)
                                 end
-                                local can_build = inv_open and has_ing
+                                local can_build = inv_open and (not builder_busy) and has_ing
                                 local lf, tw, ar, ss = classify_recipe(rec)
                                 local n_ing = (rec.ingredients and #rec.ingredients) or 0
                                 out.recipes[#out.recipes + 1] = {
@@ -1071,12 +1131,8 @@ pub fn extract_native_zero_cheat_view(
     }
 
     let equipped_tool_mask = inv_slots[0].as_ref().map(|s| s.tool_mask).unwrap_or(0);
-    // Build 768999 `hats.lua` (`mole_custom_init`) places `"nightvision"` on the equipped hat
-    // itself while `playervision.lua` checks player tag or equipped item tag.
-    let player_has_nightvision = has_tag_fast(&st, &p_rec.tags, "nightvision")
-        || inv_slots[0..3]
-            .iter()
-            .any(|slot| slot.as_ref().is_some_and(|s| s.has_nightvision));
+    // Build 768999 `simutil.lua:502-515` (`playervision:HasNightVision()`, `F-004`).
+    let player_has_nightvision = lua_batch.raw_get::<bool>("has_nightvision").unwrap_or(false);
     let player_inked = lua_batch.raw_get::<bool>("inked").unwrap_or(false);
     let player_in_storm_without_vision = lua_batch
         .raw_get::<bool>("in_storm_without_vision")
@@ -1180,7 +1236,6 @@ pub fn extract_native_zero_cheat_view(
         }
     }
 
-    let can_see_in_dark = player_has_nightvision || player_is_ghost;
     let range_sq_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE) * f64::from(DEFAULT_ENTITY_OBS_RANGE);
     let mut visible_candidates: Vec<(u64, Guid, Vec3)> = Vec::new();
     let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
@@ -1209,17 +1264,19 @@ pub fn extract_native_zero_cheat_view(
         let dx = f64::from(pos.x) - f64::from(player_pos.x);
         let dy = f64::from(pos.y) - f64::from(player_pos.y);
         let dz = f64::from(pos.z) - f64::from(player_pos.z);
-        let d2_xz = dx * dx + dz * dz;
-        if !d2_xz.is_finite() || d2_xz > range_sq_f64 {
+        // F-024 (R3): Common 3D Euclidean sphere `<= 34.0u` matching `TheSim:FindEntities(px, py, pz, 34.0, ...)`.
+        let d2_3d = dx * dx + dy * dy + dz * dz;
+        if !d2_3d.is_finite() || d2_3d > range_sq_f64 {
             continue;
         }
         // Strict Build 768999 `CanEntitySeePoint` visibility (`F-004`, `F-024`):
-        // zero dark proximity exception, `light > 0.0`, ink blindness & storm range enforced.
+        // zero dark proximity exception, `playervision:HasNightVision()` (NO unconditional ghost
+        // dark sight!), `light > 0.0`, ink blindness & storm range (`< 5.0u`) enforced.
         if !ZeroCheatView::can_see_point_with_vision(
             &st.lights,
             player_pos,
             pos,
-            can_see_in_dark,
+            player_has_nightvision,
             player_inked,
             player_in_storm_without_vision,
         ) {
@@ -1261,7 +1318,7 @@ pub fn extract_native_zero_cheat_view(
             }
         }
 
-        let d3 = (d2_xz + dy * dy).sqrt();
+        let d3 = d2_3d.sqrt();
         visible_candidates.push((d3.to_bits(), rec.guid, pos));
     }
 
@@ -1657,13 +1714,13 @@ pub fn extract_native_zero_cheat_view(
     }
 
     let clr8 = ZeroCheatView::compute_clr8(&st.map, player_pos.x, player_pos.z, &local_obstacles);
-    // F-023: Unified light8 predicate shared identically across bridge, pool, and spec:
-    // `is_lit = !inked && (has_nightvision || is_ghost || light > 0.0)`.
+    // F-004 & F-023: Unified light8 predicate shared identically across bridge, pool, and spec:
+    // `is_lit = !inked && (has_nightvision || light > 0.0)` (no unconditional ghost dark sight!).
     let light8 = ZeroCheatView::compute_light8_with_vision(
         &st.lights,
         player_pos.x,
         player_pos.z,
-        can_see_in_dark,
+        player_has_nightvision,
         player_inked,
     );
     let web8 = ZeroCheatView::compute_web8(
@@ -1689,13 +1746,14 @@ pub fn extract_native_zero_cheat_view(
         .map(|(tx, ty, prefab)| ClientWitnessedPoi { tx, ty, prefab })
         .collect();
 
-    let vis_radius = if can_see_in_dark {
-        20.0
-    } else if player_in_light {
-        (player_light_val.clamp(0.0, 2.0) * 10.0).max(4.0)
-    } else {
-        0.0
-    };
+    // F-050: Shared vis_radius calculation across bridge, pool & spec (inked -> 0.0, storm -> <= 5.0).
+    let vis_radius = ZeroCheatView::compute_vis_radius(
+        player_inked,
+        player_in_storm_without_vision,
+        player_has_nightvision,
+        player_in_light,
+        player_light_val,
+    );
 
     let player = ClientPlayerSnap {
         guid: player_guid,
@@ -4493,36 +4551,15 @@ mod load_save_unit_tests {
             .unwrap_or(false)
     }
 
-    /// F-043: Explicit `DST_SCRIPTS_ZIP` is authoritative — if set and missing/invalid, fail fast
-    /// instead of silently falling through to repo/sibling fallback archives!
-    fn resolve_scripts_zip_from(
-        explicit_env: Option<&str>,
-        root: &Path,
-    ) -> Result<Option<PathBuf>, String> {
-        if let Some(raw) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
-            let pb = PathBuf::from(raw);
-            if pb.is_file() {
-                return Ok(Some(pb));
-            }
-            return Err(format!(
-                "explicit DST_SCRIPTS_ZIP={raw:?} does not exist or is not a readable file"
-            ));
-        }
-        Ok([
-            root.join(".local/scripts.zip"),
-            root.join("../dst-mcp/.local/scripts.zip"),
-        ]
-        .into_iter()
-        .find(|p| p.is_file()))
-    }
-
     fn find_scripts_zip() -> Option<PathBuf> {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()?
             .parent()?
             .to_path_buf();
-        let explicit = std::env::var("DST_SCRIPTS_ZIP").ok();
-        match resolve_scripts_zip_from(explicit.as_deref(), &root) {
+        let f1 = root.join(".local/scripts.zip");
+        let f2 = root.join("../dst-mcp/.local/scripts.zip");
+        let explicit = std::env::var_os("DST_SCRIPTS_ZIP");
+        match resolve_explicit_scripts_zip(explicit, &[f1.as_path(), f2.as_path()]) {
             Ok(opt) => opt,
             Err(msg) => panic!("F-043: {msg}"),
         }
@@ -4745,11 +4782,53 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         )
         .is_err());
 
-        // F-043: Explicit invalid DST_SCRIPTS_ZIP fails fast instead of falling back!
+        // F-043 (R3): Lossless OS-string `resolve_explicit_scripts_zip` with an existing fallback
+        // archive MUST reject empty `""`, whitespace-padded `" <valid> "`, missing UTF-8, AND
+        // non-Unicode explicit paths instead of silently falling through to the fallback!
         let tmp = UnitTempDir::create("dst_rl_f043_explicit");
+        let fallback_zip = tmp.0.join("fallback_scripts.zip");
+        std::fs::write(&fallback_zip, b"FALLBACK_SENTINEL").unwrap();
+        let fallbacks = [fallback_zip.as_path()];
+
+        // Unset env (`None`) resolves to fallback.
+        assert_eq!(
+            resolve_explicit_scripts_zip(None, &fallbacks).unwrap(),
+            Some(fallback_zip.clone())
+        );
+        // Exact valid explicit path succeeds.
+        assert_eq!(
+            resolve_explicit_scripts_zip(Some(fallback_zip.as_os_str().to_os_string()), &fallbacks)
+                .unwrap(),
+            Some(fallback_zip.clone())
+        );
+        // Empty `""` fails fast!
+        assert!(resolve_explicit_scripts_zip(Some(std::ffi::OsString::new()), &fallbacks).is_err());
+        // Whitespace-only `"   "` fails fast!
+        assert!(
+            resolve_explicit_scripts_zip(Some(std::ffi::OsString::from("   ")), &fallbacks)
+                .is_err()
+        );
+        // Padded valid path `" <fallback> "` MUST fail fast (no trimming!).
+        let padded = format!(" {} ", fallback_zip.display());
+        assert!(
+            resolve_explicit_scripts_zip(Some(std::ffi::OsString::from(padded)), &fallbacks)
+                .is_err()
+        );
+        // Missing UTF-8 path fails fast!
         let missing = tmp.0.join("does_not_exist.zip");
-        let err = resolve_scripts_zip_from(Some(missing.to_str().unwrap()), &tmp.0).unwrap_err();
+        let err = resolve_explicit_scripts_zip(
+            Some(missing.as_os_str().to_os_string()),
+            &fallbacks,
+        )
+        .unwrap_err();
         assert!(err.contains("explicit DST_SCRIPTS_ZIP"));
+        // Non-Unicode OS string fails fast (NEVER discarded via `.ok()`!).
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let non_utf8 = std::ffi::OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xFF, 0xFE]);
+            assert!(resolve_explicit_scripts_zip(Some(non_utf8), &fallbacks).is_err());
+        }
     }
 
     /// Regression for `F-001`: `spawn_native_sim_world` and `spawn_mapunet_sim_world_with_options`
@@ -4884,16 +4963,19 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 hb2.components.perishable:SetPercent(0.994)
                 hb2.components.weapon:SetDamage(59.5 * (0.5 + 0.5 * 0.994))
                 w.components.inventory:GiveItem(hb2)
-                -- Spawn NOCLICK spider at 5u and far spider at 40u (both MUST be excluded by F-024!).
+                -- Spawn NOCLICK spider at 5u, far spider at 40u, and elevated 3D-outside spider at
+                -- (34.0, 1.0, 0.0) (`d2_3d = 1157 > 1156` -> MUST be excluded by F-024 R3!).
                 local nc = SpawnPrefab("spider"); nc.Transform:SetPosition(5.0, 0, 0.0); nc:AddTag("NOCLICK")
                 local far = SpawnPrefab("spider"); far.Transform:SetPosition(40.0, 0, 0.0)
+                local high_edge = SpawnPrefab("spider"); high_edge.Transform:SetPosition(34.0, 1.0, 0.0)
                 -- Spawn campfire at 4u (`BURNABLE_fueled`) and give nitre (`CHEMICAL_fuel` only -> MUST NOT match campfire!).
                 local cf = SpawnPrefab("campfire"); cf.Transform:SetPosition(4.0, 0, 0.0)
                 local nitre = SpawnPrefab("nitre"); w.components.inventory:GiveItem(nitre)
-                -- Unlock armorwood, grass_umbrella, and heatrock to verify F-020 strict ARMOUR filter!
+                -- Unlock armorwood, grass_umbrella, heatrock, and healingsalve to verify F-020 & F-052!
                 w.components.builder:AddRecipe("armorwood")
                 w.components.builder:AddRecipe("grass_umbrella")
                 w.components.builder:AddRecipe("heatrock")
+                w.components.builder:AddRecipe("healingsalve")
                 -- Set non-integer health 141.2 to verify Build 768999 ceil quantization -> 142.
                 w.components.health.currenthealth = 141.2
                 "#,
@@ -4925,42 +5007,45 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             "F-005 (R2): two hambats in same 62-bucket perish bin must not leak sub-bucket weapon_dmg"
         );
 
-        // F-007 & F-020: `torch` buildable & light, `axe` tool, `armorwood` armor,
-        // `grass_umbrella`/`heatrock` NOT armor, and placement-only `campfire`/`firepit` excluded!
+        // F-007, F-020 & F-052: Assert ALL 4 category bits `(lf, tw, ar, ss)` on `torch`, `axe`,
+        // `armorwood`, `grass_umbrella`, `heatrock`, and `healingsalve` (`RESTORATION`)!
+        let rec_bits = |name: &str| -> (bool, bool, bool, bool) {
+            let r = view
+                .recipes
+                .iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("expected menu recipe {name:?}"));
+            (
+                r.is_light_or_fire,
+                r.is_tool_or_weapon,
+                r.is_armor,
+                r.is_structure_or_survival,
+            )
+        };
         let torch_rec = view
             .recipes
             .iter()
             .find(|r| r.name == "torch")
             .expect("torch must appear in buildable menu recipes");
         assert!(torch_rec.can_build);
-        assert!(
-            torch_rec.is_light_or_fire,
-            "F-020: torch must get is_light_or_fire from CRAFTING_FILTERS"
+        assert_eq!(rec_bits("torch"), (true, false, false, false), "F-052: torch bits");
+        assert_eq!(rec_bits("axe"), (false, true, false, false), "F-052: axe bits");
+        assert_eq!(rec_bits("armorwood"), (false, false, true, false), "F-052: armorwood bits");
+        assert_eq!(
+            rec_bits("grass_umbrella"),
+            (false, false, false, false),
+            "F-020/F-052: grass_umbrella (CLOTHING/RAIN/SUMMER) must set all 4 bits false"
         );
-        let axe_rec = view
-            .recipes
-            .iter()
-            .find(|r| r.name == "axe")
-            .expect("F-020: axe must appear in menu recipes");
-        assert!(axe_rec.is_tool_or_weapon, "F-020: axe must be tool/weapon");
-        let arm_rec = view
-            .recipes
-            .iter()
-            .find(|r| r.name == "armorwood")
-            .expect("F-020: unlocked armorwood must appear in menu recipes");
-        assert!(arm_rec.is_armor, "F-020: armorwood must be armor");
-        let gu_rec = view
-            .recipes
-            .iter()
-            .find(|r| r.name == "grass_umbrella")
-            .expect("F-020: unlocked grass_umbrella must appear in menu recipes");
-        assert!(!gu_rec.is_armor, "F-020: grass_umbrella must NOT be classified as armor");
-        let hr_rec = view
-            .recipes
-            .iter()
-            .find(|r| r.name == "heatrock")
-            .expect("F-020: unlocked heatrock must appear in menu recipes");
-        assert!(!hr_rec.is_armor, "F-020: heatrock must NOT be classified as armor");
+        assert_eq!(
+            rec_bits("heatrock"),
+            (false, false, false, false),
+            "F-020/F-052: heatrock (WINTER/SUMMER) must set all 4 bits false"
+        );
+        assert_eq!(
+            rec_bits("healingsalve"),
+            (false, false, false, true),
+            "F-052: healingsalve (RESTORATION) must set is_structure_or_survival only"
+        );
         assert!(
             !view.recipes.iter().any(|r| r.name == "campfire" || r.name == "firepit"),
             "F-007: placement-only structures must not appear in MakeRecipeFromMenu recipes"
@@ -5034,13 +5119,74 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             "F-018: BURNABLE log must match BURNABLE campfire"
         );
 
-        // F-024: NOCLICK spider at 5u AND far spider at 40u must BOTH be absent!
+        // F-024 (R3): NOCLICK spider at 5u, far spider at 40u, AND elevated 3D-outside spider at
+        // (34.0, 1.0, 0.0) MUST all be absent!
         assert!(
-            !view
-                .entities
-                .iter()
-                .any(|e| e.prefab == "spider" && ((e.x - 5.0).abs() < 0.5 || (e.x - 40.0).abs() < 0.5)),
-            "F-024: NOCLICK and >34u entities must be excluded"
+            !view.entities.iter().any(|e| e.prefab == "spider"
+                && ((e.x - 5.0).abs() < 0.5
+                    || (e.x - 40.0).abs() < 0.5
+                    || (e.x - 34.0).abs() < 0.5)),
+            "F-024 (R3): NOCLICK, >34u XZ, and >34u 3D-sphere (34,1,0) entities must be excluded"
+        );
+
+        // F-018 (R3): Conflicting `wet`/`moistureimmunity` tags vs `replica.inventoryitem:IsWet()`
+        // MUST obey Build 768999 `EntityScript:GetIsWet()` precedence identically to engine RPCs!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local log_wet_tag = ThePlayer.components.inventory.itemslots[6]
+                local log_immune = ThePlayer.components.inventory.itemslots[7]
+                assert(log_wet_tag and log_wet_tag.prefab == "log")
+                assert(log_immune and log_immune.prefab == "log")
+                -- Case A: replica reports dry, but `"wet"` tag is set -> GetIsWet() == true -> ADDWETFUEL!
+                if log_wet_tag.replica and log_wet_tag.replica.inventoryitem and log_wet_tag.replica.inventoryitem.SetIsWet then
+                    log_wet_tag.replica.inventoryitem:SetIsWet(false)
+                end
+                log_wet_tag:AddTag("wet")
+                -- Case B: replica reports wet, but `"moistureimmunity"` tag is set -> GetIsWet() == false -> ADDFUEL!
+                if log_immune.replica and log_immune.replica.inventoryitem and log_immune.replica.inventoryitem.SetIsWet then
+                    log_immune.replica.inventoryitem:SetIsWet(true)
+                end
+                log_immune:RemoveTag("wet")
+                log_immune:AddTag("moistureimmunity")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let wet_conflict_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&wet_conflict_view).unwrap();
+        let cf_w_idx = wet_conflict_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "campfire")
+            .unwrap() as u8;
+        let slot6 = wet_conflict_view.inv[8].as_ref().expect("main tile 6 at inv[8]");
+        let slot7 = wet_conflict_view.inv[9].as_ref().expect("main tile 7 at inv[9]");
+        assert!(slot6.is_wet_fuel, "F-018 (R3): wet tag overrides dry replica");
+        assert!(!slot7.is_wet_fuel, "F-018 (R3): moistureimmunity tag overrides wet replica");
+        assert_eq!(
+            wet_conflict_view
+                .masks
+                .inv_apply_world_actions
+                .get(&(8, cf_w_idx))
+                .map(String::as_str),
+            Some("ADDWETFUEL")
+        );
+        assert_eq!(
+            wet_conflict_view
+                .masks
+                .inv_apply_world_actions
+                .get(&(9, cf_w_idx))
+                .map(String::as_str),
+            Some("ADDFUEL")
         );
 
         // F-007 & F-008: `busy` tag clears all verbs 1..=8 AND sets every `rec.can_build = false`!
@@ -5094,7 +5240,8 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             }
         }
 
-        // F-004 & F-048 (R2): Unresolved animation emits `anim_hash == 0`; `inked` blinds even in daylight!
+        // F-048 (R3): Catalog-known clip outside any short probe list (`minotaur` `"jump_atk_loop"`)
+        // resolves to `klei_hash("jump_atk_loop")`, while an unresolved clip emits `0`!
         sim.host()
             .lua()
             .load(
@@ -5102,6 +5249,9 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 local sp = SpawnPrefab("spider")
                 sp.Transform:SetPosition(3.0, 0, 0.0)
                 sp.AnimState:PlayAnimation("nonexistent_unresolved_clip_xyz")
+                local ag = SpawnPrefab("minotaur")
+                ag.Transform:SetPosition(-3.0, 0, 0.0)
+                ag.AnimState:PlayAnimation("jump_atk_loop", true)
                 "#,
             )
             .exec()
@@ -5123,6 +5273,17 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         assert_eq!(
             unk_sp.anim_hash, 0,
             "F-048: unresolved animation must emit anim_hash == 0 matching live client"
+        );
+        let ag_ent = unk_view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "minotaur")
+            .expect("minotaur at -3u must be visible");
+        assert_eq!(ag_ent.anim, "jump_atk_loop");
+        assert_eq!(
+            ag_ent.anim_hash,
+            klei_hash("jump_atk_loop"),
+            "F-048 (R3): catalog-known clip outside short probe list must resolve to klei_hash"
         );
 
         // F-018 (R2): Removing replicated `BURNABLE_fuel` tag clears `fuel_tag` & ADDFUEL (no server-component reconstruction!).
@@ -5157,7 +5318,7 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             );
         }
 
-        // F-004 (R2): Inked player sees 0 entities and light8 == [0.0; 8] even in daylight!
+        // F-004 & F-050 (R3): Inked daylight player sees 0 entities, light8 == [0.0; 8], AND vis_radius == 0.0!
         sim.host()
             .lua()
             .load(r#"ThePlayer:AddTag("inked")"#)
@@ -5171,10 +5332,36 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             TaskConditioning::default(),
         )
         .unwrap();
+        let inked_enc = crate::zero_cheat::encode_native_v1(&inked_view);
         assert!(inked_view.entities.is_empty(), "F-004: inked player must see 0 entities");
         assert_eq!(inked_view.env.light8, [0.0; 8], "F-004/F-023: inked player must have light8 == [0.0; 8]");
+        assert_eq!(inked_view.player.vis_radius, 0.0, "F-050: inked player must have vis_radius == 0.0");
+        assert_eq!(inked_enc.obs[27], 0.0, "F-050: encoded self_obs[27] must be 0.0 when inked");
 
-        // 2. Caves pitch darkness (`F-004`): turn off lantern & place spider at 1.0u -> MUST be invisible!
+        // F-042 (R3): Recording `StagedTrialWorld` MUST return `None` from `sim_mut()`, preventing
+        // safe-Rust `std::mem::swap` or premature `finish_replay()`, while non-recording returns `Some`.
+        let mut non_rec_world = world;
+        assert!(non_rec_world.sim_mut().is_some());
+        let tmp_rec = UnitTempDir::create("dst_rl_f042_rec_sim_mut");
+        let rec_dest = tmp_rec.0.join("recording_locked.dstreplay");
+        let mut rec_world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            43,
+            Some(rec_dest.clone()),
+        )
+        .unwrap();
+        assert!(
+            rec_world.sim_mut().is_none(),
+            "F-042 (R3): recording StagedTrialWorld must deny mutable Simulation access"
+        );
+        drop(rec_world);
+        assert!(!rec_dest.exists());
+        assert_no_leftover_staging_dirs(&tmp_rec.0, "F-042");
+
+        // 2. Caves pitch darkness (`F-004` R3): turn off lantern & place spider at 1.0u -> MUST be invisible!
         let cave_world = spawn_native_sim_world(
             NativeScenario::CavesSurvival,
             &zip_path,
@@ -5207,16 +5394,25 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             TaskConditioning::default(),
         )
         .unwrap();
+        assert!(!dark_view.player.has_nightvision);
         assert!(
             dark_view.entities.is_empty(),
             "F-004: pitch-dark 1.0u spider without nightvision must be invisible, saw: {:?}",
             dark_view.entities.iter().map(|e| &e.prefab).collect::<Vec<_>>()
         );
-        // F-023 (R2): Ghost in darkness sees light8 == [1.0; 8] consistently with pool & spec!
+        // F-004 (R3): Ghost WITHOUT nightvision (`playerghost` + `SetGhostVision(true)`) does NOT
+        // get dark sight in Build 768999 (`playervision:HasNightVision() == false`)!
         cave_sim
             .host()
             .lua()
-            .load(r#"ThePlayer:AddTag("playerghost")"#)
+            .load(
+                r#"
+                ThePlayer:AddTag("playerghost")
+                if ThePlayer.components.playervision then
+                    ThePlayer.components.playervision:SetGhostVision(true)
+                end
+                "#,
+            )
             .exec()
             .unwrap();
         let ghost_view = extract_native_zero_cheat_view(
@@ -5227,10 +5423,47 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             TaskConditioning::default(),
         )
         .unwrap();
+        assert!(!ghost_view.player.has_nightvision, "F-004 (R3): ghost without nightvision has_nightvision == false");
+        assert!(
+            ghost_view.entities.is_empty(),
+            "F-004 (R3): ghost without nightvision must NOT see pitch-dark 1.0u spider"
+        );
         assert_eq!(
             ghost_view.env.light8,
-            [1.0; 8],
-            "F-023 (R2): ghost in darkness must receive light8 == [1.0; 8] matching pool & spec"
+            [0.0; 8],
+            "F-004 (R3): ghost without nightvision must receive light8 == [0.0; 8]"
+        );
+
+        // F-004 (R3): Forced nightvision (`PushForcedNightVision`, e.g. `ancienttree_fruits` buff)
+        // MUST grant `has_nightvision == true`, `light8 == [1.0; 8]`, `vis_radius == 34.0`, AND reveal dark spider!
+        cave_sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer:RemoveTag("playerghost")
+                if ThePlayer.components.playervision then
+                    ThePlayer.components.playervision:SetGhostVision(false)
+                    ThePlayer.components.playervision:PushForcedNightVision("ancientfruit_test", 1)
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let forced_nv_view = extract_native_zero_cheat_view(
+            cave_sim,
+            cpg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert!(forced_nv_view.player.has_nightvision, "F-004 (R3): PushForcedNightVision sets has_nightvision == true");
+        assert_eq!(forced_nv_view.env.light8, [1.0; 8], "F-004 (R3): forced nightvision sets light8 == [1.0; 8]");
+        assert_eq!(forced_nv_view.player.vis_radius, DEFAULT_ENTITY_OBS_RANGE, "F-050: forced NV vis_radius == 34.0");
+        assert!(
+            forced_nv_view.entities.iter().any(|e| e.prefab == "spider"),
+            "F-004 (R3): forced nightvision must reveal 1.0u pitch-dark spider"
         );
     }
 }

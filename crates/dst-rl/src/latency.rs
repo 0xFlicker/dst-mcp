@@ -507,10 +507,10 @@ pub fn translate_native_action(
             let act = ent
                 .primary_action
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty() && *s == s.trim())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "WORLD_PRIMARY entity slot {} has no primary_action",
+                        "WORLD_PRIMARY entity slot {} has no valid primary_action",
                         action.arg1
                     ))
                 })?;
@@ -539,10 +539,10 @@ pub fn translate_native_action(
             let act = ent
                 .secondary_action
                 .as_deref()
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty() && *s == s.trim())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "WORLD_SECONDARY entity slot {} has no secondary_action",
+                        "WORLD_SECONDARY entity slot {} has no valid secondary_action",
                         action.arg1
                     ))
                 })?;
@@ -575,10 +575,10 @@ pub fn translate_native_action(
             let act = view.masks.inv_equip_actions[slot]
                 .as_deref()
                 .or(item.equip_action.as_deref())
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty() && *s == s.trim())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "INV_EQUIP inventory slot {} has no equip_action",
+                        "INV_EQUIP inventory slot {} has no valid equip_action",
                         action.arg1
                     ))
                 })?;
@@ -609,10 +609,10 @@ pub fn translate_native_action(
             let act = view.masks.inv_use_actions[slot]
                 .as_deref()
                 .or(item.use_action.as_deref())
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty() && *s == s.trim())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "INV_USE inventory slot {} has no use_action",
+                        "INV_USE inventory slot {} has no valid use_action",
                         action.arg1
                     ))
                 })?;
@@ -686,10 +686,10 @@ pub fn translate_native_action(
                 .masks
                 .inv_apply_inv_actions
                 .get(&(action.arg1, action.arg2))
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty() && s.as_str() == s.trim())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "INV_APPLY_INV pair ({}, {}) has no registered action",
+                        "INV_APPLY_INV pair ({}, {}) has no valid registered action",
                         action.arg1, action.arg2
                     ))
                 })?;
@@ -735,10 +735,10 @@ pub fn translate_native_action(
                 .masks
                 .inv_apply_world_actions
                 .get(&(action.arg1, action.arg2))
-                .filter(|s| !s.trim().is_empty())
+                .filter(|s| !s.is_empty() && s.as_str() == s.trim())
                 .ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "INV_APPLY_WORLD pair ({}, {}) has no registered action",
+                        "INV_APPLY_WORLD pair ({}, {}) has no valid registered action",
                         action.arg1, action.arg2
                     ))
                 })?;
@@ -762,9 +762,9 @@ pub fn translate_native_action(
                     action.arg1
                 ))
             })?;
-            if !rec.can_build || rec.name.trim().is_empty() {
+            if !rec.can_build || rec.name.is_empty() || rec.name != rec.name.trim() {
                 return Err(RlError::InvalidArg(format!(
-                    "CRAFT recipe slot {} ({}) is not currently buildable",
+                    "CRAFT recipe slot {} ({:?}) is not currently buildable",
                     action.arg1, rec.name
                 )));
             }
@@ -842,5 +842,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rpcs.len(), 2);
+
+        // F-016 (R3): Whitespace-padded action string MUST NOT pass translation!
+        let mut padded = view.clone();
+        padded.masks.inv_equip_actions[0] = Some(" UNEQUIP ".to_owned());
+        assert!(translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvEquip as u8,
+                arg1: 0,
+                arg2: 0,
+            },
+            &padded,
+        )
+        .is_err());
     }
 }
