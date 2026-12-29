@@ -3000,7 +3000,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (routeThreat(plan.command.args)) return blocked('The next Labyrinth step leads into an observed threat.');
     return command(plan.command.verb, plan.command.args, plan.reason);
   }
-  const hasCaveFallbackRations = caveExpedition && (
+  const hasCaveFallbackRations = observation.world?.shard === 'caves' && (
     items(observation).some(item => item.item_id && item.can_eat !== false && item.perish_percent !== 0
       && item.hunger_value > 0 && item.prefab !== 'monstermeat' && !(item.health_value < 0))
     || list(observation.inventory?.beard?.items).some(item => item.item_id && item.perish_percent !== 0
@@ -3595,7 +3595,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const foodHunger = carriedFoodHunger(observation);
   if (foodHunger < foodReserveHunger) {
     const hunger = observation.player.hunger?.current;
-    const needsOutingFood = !caveExpedition && Number.isFinite(hunger) && hunger + foodHunger <= 90;
+    const needsOutingFood = !caveExpedition && !hasCaveFallbackRations && Number.isFinite(hunger) && hunger + foodHunger <= 90;
     const food = collectFood(`Replenish the food reserve (${foodHunger.toFixed(1)} of ${foodReserveHunger} hunger carried).`, needsOutingFood, preferredPlan);
     if (food && !(food === preferredPlan && preferredPlan.needs_portable_light && placedLight))
       return baitAtWork(beforeDeparture(foodOuting(food)));

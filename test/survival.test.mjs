@@ -6188,4 +6188,23 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   const webPlan = planSurvival(webState, goal, createSurvivalMemory(webState, goal));
   assert.equal(webPlan.command?.verb, 'move_to');
   assert.equal(webPlan.command?.args?.x, -16, 'Must avoid exploration leg crossing dropperweb at (10, 0)');
+
+  // Caves craft(lantern) must not hijack into low-hunger wandering when Wilson already carries fallback rations (blue_cap/meat).
+  const craftState = caveScoutState();
+  craftState.inventory.items = craftState.inventory.items.filter(i => i.prefab !== 'lantern');
+  craftState.inventory.counts.lantern = 0;
+  craftState.inventory.equipped.hands = addItem(craftState, 'torch', { percent: 0.9, location: 'equipped', equipped: 'hands' });
+  craftState.lights = [{ target_id: 'fc1', prefab: 'flower_cave', x: 0, z: 0, radius: 8, min_radius: 0 }];
+  craftState.player.hunger.current = 26;
+  craftState.player.sanity = { current: 24, percent: 0.12 };
+  addItem(craftState, 'blue_cap', { count: 7, can_eat: true, hunger_value: 12.5, health_value: 20, sanity_value: -15 });
+  addItem(craftState, 'cutgrass', { count: 8 });
+  addItem(craftState, 'twigs', { count: 6 });
+  addItem(craftState, 'lightbulb', { count: 10 });
+  craftState.recipes.rope = recipe('rope', { cutgrass: 3 });
+  craftState.recipes.lantern = recipe('lantern', { lightbulb: 2, twigs: 3, rope: 2 }, { can_build: false });
+  const craftGoal = { type: 'craft', recipe: 'lantern', count: 1 };
+  const craftPlan = planSurvival(craftState, craftGoal, createSurvivalMemory(craftState, craftGoal));
+  assert.equal(craftPlan.command?.verb, 'craft', `Should craft rope prerequisite directly instead of food wandering: ${JSON.stringify(craftPlan)}`);
+  assert.equal(craftPlan.command?.args?.recipe, 'rope');
 });
