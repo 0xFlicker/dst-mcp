@@ -253,6 +253,16 @@ impl ChunkHeapBudget {
         self.charge(s.len())?;
         Ok(s.to_owned())
     }
+
+    /// Drops `s`'s owned heap buffer completely (replacing with empty `String::new()`)
+    /// BEFORE crediting its byte length back to the budget (`F-046`).
+    #[inline]
+    fn drop_string(&mut self, s: &mut String) {
+        let old = std::mem::take(s);
+        let len = old.len();
+        drop(old);
+        self.release(len);
+    }
 }
 
 #[inline]
@@ -399,7 +409,7 @@ fn reserve_checked_vec<T>(
             "{label} count {count} requires at least {min_bytes} bytes, only {rem} remaining"
         )));
     }
-    v.try_reserve(count)
+    v.try_reserve_exact(count)
         .map_err(|_| ReplayError::Malformed(format!("{label} reservation failed for {count}")))?;
     Ok(())
 }
@@ -1298,9 +1308,8 @@ fn apply_player_delta(
         p.vis_radius = c.read_f32::<LittleEndian>()?;
     }
     if mask & PD_SG_ANIM != 0 {
-        budget.release(p.sg_state.len() + p.anim.len());
-        p.sg_state.clear();
-        p.anim.clear();
+        budget.drop_string(&mut p.sg_state);
+        budget.drop_string(&mut p.anim);
         p.sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
         p.sg_elapsed = c.read_f32::<LittleEndian>()?;
         p.anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
@@ -1312,7 +1321,9 @@ fn apply_player_delta(
     if mask & PD_EQUIP != 0 {
         for slot in &mut p.equip {
             if let Some(old_eq) = slot.take() {
-                budget.release(old_eq.prefab.len());
+                let len = old_eq.prefab.len();
+                drop(old_eq);
+                budget.release(len);
             }
             if c.read_u8()? != 0 {
                 let id = c.read_u32::<LittleEndian>()?;
@@ -1326,12 +1337,12 @@ fn apply_player_delta(
     }
     if mask & PD_INV != 0 {
         let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
-        let old_inv_bytes: usize = p
-            .inventory
+        let old_inv = std::mem::take(&mut p.inventory);
+        let old_inv_bytes: usize = old_inv
             .iter()
             .map(|it| std::mem::size_of::<InventoryItemSnap>().saturating_add(it.prefab.len()))
             .sum();
-        p.inventory.clear();
+        drop(old_inv);
         budget.release(old_inv_bytes);
         budget.charge_slice::<InventoryItemSnap>(inv_cnt)?;
         reserve_checked_vec(&mut p.inventory, c, inv_cnt, 11, u16::MAX as usize, "player.inventory")?;
@@ -1350,8 +1361,9 @@ fn apply_player_delta(
     }
     if mask & PD_RAYS != 0 {
         let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
-        let old_rays = p.clr_rays.len().saturating_mul(4);
-        p.clr_rays.clear();
+        let old_rays_vec = std::mem::take(&mut p.clr_rays);
+        let old_rays = old_rays_vec.len().saturating_mul(4);
+        drop(old_rays_vec);
         budget.release(old_rays);
         budget.charge_slice::<f32>(ray_cnt)?;
         reserve_checked_vec(&mut p.clr_rays, c, ray_cnt, 4, u16::MAX as usize, "player.clr_rays")?;
@@ -1360,14 +1372,14 @@ fn apply_player_delta(
         }
     }
     if mask & PD_TAGS != 0 {
-        let old_tags = estimate_tags_heap_bytes(&p.tags);
-        p.tags.clear();
+        let old_tags_vec = std::mem::take(&mut p.tags);
+        let old_tags = estimate_tags_heap_bytes(&old_tags_vec);
+        drop(old_tags_vec);
         budget.release(old_tags);
         p.tags = read_tag_ids(c, tables, budget)?;
     }
     if mask & PD_META != 0 {
-        budget.release(p.prefab.len());
-        p.prefab.clear();
+        budget.drop_string(&mut p.prefab);
         p.guid = Guid(c.read_u32::<LittleEndian>()?);
         p.prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
         p.phys_radius = c.read_f32::<LittleEndian>()?;
@@ -1577,20 +1589,19 @@ fn apply_entity_delta(
         e.phys_radius = c.read_f32::<LittleEndian>()?;
     }
     if mask & ED_SG != 0 {
-        budget.release(e.sg_state.len());
-        e.sg_state.clear();
+        budget.drop_string(&mut e.sg_state);
         e.sg_state = budget.resolve_str(&tables.sg_states, c.read_u32::<LittleEndian>()?)?;
         e.sg_elapsed = c.read_f32::<LittleEndian>()?;
     }
     if mask & ED_ANIM != 0 {
-        budget.release(e.anim.len());
-        e.anim.clear();
+        budget.drop_string(&mut e.anim);
         e.anim = budget.resolve_str(&tables.anims, c.read_u32::<LittleEndian>()?)?;
         e.anim_frame = c.read_i32::<LittleEndian>()?;
     }
     if mask & ED_TAGS != 0 {
-        let old_tags = estimate_tags_heap_bytes(&e.tags);
-        e.tags.clear();
+        let old_tags_vec = std::mem::take(&mut e.tags);
+        let old_tags = estimate_tags_heap_bytes(&old_tags_vec);
+        drop(old_tags_vec);
         budget.release(old_tags);
         e.tags = read_tag_ids(c, tables, budget)?;
     }
@@ -1612,8 +1623,7 @@ fn apply_entity_delta(
         };
     }
     if mask & ED_PREFAB != 0 {
-        budget.release(e.prefab.len());
-        e.prefab.clear();
+        budget.drop_string(&mut e.prefab);
         e.prefab = budget.resolve_str(&tables.prefabs, c.read_u32::<LittleEndian>()?)?;
     }
     Ok(())
@@ -2283,14 +2293,21 @@ pub(crate) fn decode_chunk_with_budget(
         .collect();
 
     for frame_idx in 1..tick_count {
-        // Drop previous tick's transient fields BEFORE accounting for working `cur` live heap!
-        cur.tile_deltas.clear();
-        cur.fog_deltas.clear();
-        cur.events.clear();
+        // Drop and deallocate previous tick's transient Vecs completely (NEVER `.clear()`,
+        // which would retain backing Vec capacity uncharged across the next decode — `F-046`)!
+        cur.tile_deltas = Vec::new();
+        cur.fog_deltas = Vec::new();
+        cur.events = Vec::new();
         cur.rl_step = None;
         cur.map_overlay = None;
 
-        let working_live = estimate_frame_heap_bytes(&cur);
+        // Account for any retained Vec backing capacity on `cur.entities` alongside `len()`.
+        let entities_excess_cap = cur
+            .entities
+            .capacity()
+            .saturating_sub(cur.entities.len())
+            .saturating_mul(std::mem::size_of::<EntitySnap>());
+        let working_live = estimate_frame_heap_bytes(&cur).saturating_add(entities_excess_cap);
         let mut frame_budget = ChunkHeapBudget::with_used(
             decoded_heap_bytes.saturating_add(working_live),
             max_decoded_bytes,
@@ -2299,20 +2316,26 @@ pub(crate) fn decode_chunk_with_budget(
         cur.sim_t = c.read_f64::<LittleEndian>()?;
 
         if c.read_u8()? != 0 {
-            frame_budget.release(cur.world_env.phase.len() + cur.world_env.nightmare_phase.len());
-            cur.world_env = WorldEnv::default();
+            let old_env = std::mem::take(&mut cur.world_env);
+            let old_env_bytes = old_env.phase.len().saturating_add(old_env.nightmare_phase.len());
+            drop(old_env);
+            frame_budget.release(old_env_bytes);
             cur.world_env = decode_world_env(&mut c, &mut frame_budget)?;
         }
 
         match c.read_u8()? {
             0 => {
                 if let Some(old_p) = cur.player.take() {
-                    frame_budget.release(estimate_player_heap_bytes(&old_p));
+                    let old_bytes = estimate_player_heap_bytes(&old_p);
+                    drop(old_p);
+                    frame_budget.release(old_bytes);
                 }
             }
             1 => {
                 if let Some(old_p) = cur.player.take() {
-                    frame_budget.release(estimate_player_heap_bytes(&old_p));
+                    let old_bytes = estimate_player_heap_bytes(&old_p);
+                    drop(old_p);
+                    frame_budget.release(old_bytes);
                 }
                 cur.player = Some(decode_player_full(&mut c, tables, &mut frame_budget)?);
             }
@@ -2336,16 +2359,35 @@ pub(crate) fn decode_chunk_with_budget(
             for _ in 0..rem_cnt {
                 removed_set.push(Guid(c.read_u32::<LittleEndian>()?));
             }
-            let mut removed_bytes = 0usize;
+            let old_cap_bytes = cur
+                .entities
+                .capacity()
+                .saturating_mul(std::mem::size_of::<EntitySnap>());
+            let mut removed_inner_bytes = 0usize;
             cur.entities.retain(|e| {
                 if removed_set.contains(&e.guid) {
-                    removed_bytes = removed_bytes.saturating_add(estimate_entity_heap_bytes(e));
+                    removed_inner_bytes = removed_inner_bytes
+                        .saturating_add(e.prefab.len() + e.sg_state.len() + e.anim.len())
+                        .saturating_add(estimate_tags_heap_bytes(&e.tags));
                     false
                 } else {
                     true
                 }
             });
-            frame_budget.release(removed_bytes);
+            if cur.entities.is_empty() {
+                // Guaranteed full deallocation of backing buffer when all entities are removed.
+                cur.entities = Vec::new();
+            } else {
+                cur.entities.shrink_to_fit();
+            }
+            let new_cap_bytes = cur
+                .entities
+                .capacity()
+                .saturating_mul(std::mem::size_of::<EntitySnap>());
+            // Only credit actually freed backing capacity alongside dropped inner String/Vec data.
+            frame_budget.release(
+                removed_inner_bytes.saturating_add(old_cap_bytes.saturating_sub(new_cap_bytes)),
+            );
             ent_idx.clear();
             for (i, e) in cur.entities.iter().enumerate() {
                 ent_idx.insert(e.guid, i);
@@ -2391,8 +2433,9 @@ pub(crate) fn decode_chunk_with_budget(
         }
 
         if c.read_u8()? != 0 {
-            let old_lights = estimate_lights_heap_bytes(&cur.lights);
-            cur.lights.clear();
+            let old_lights_vec = std::mem::take(&mut cur.lights);
+            let old_lights = estimate_lights_heap_bytes(&old_lights_vec);
+            drop(old_lights_vec);
             frame_budget.release(old_lights);
             cur.lights = decode_lights(&mut c, tables, &mut frame_budget)?;
         }

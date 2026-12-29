@@ -10,7 +10,7 @@ pub mod writer;
 
 pub use diff::{
     compare_frames, diff_replays, match_sim_t_index, resolve_candidate_index, DiffOpts,
-    DivergenceReport, TickDivergence,
+    DivergenceReport, MatchedEntityDrift, TickDivergence,
 };
 pub use legacy::import_legacy_str;
 pub use reader::ReplayReader;
@@ -1988,5 +1988,218 @@ mod tests {
         let err = import_legacy_str(minimal_then_bad, "minimal_bad").err().unwrap();
         assert!(matches!(err, ReplayError::LegacyImport(_)));
         assert!(err.to_string().contains("line 2"), "got: {err}");
+    }
+
+    #[test]
+    fn f018_r5_matched_entity_drifts_recorded_per_prefab() {
+        let mk_e = |guid: u32, prefab: &str, x: f32| EntitySnap {
+            guid: Guid(guid),
+            prefab: prefab.to_string(),
+            pos: Vec3::new(x, 0.0, 0.0),
+            ..EntitySnap::default()
+        };
+        let rf = ReplayFrame {
+            tick: 170,
+            sim_t: 170.0 / 30.0,
+            entities: vec![
+                mk_e(10, "log", 1.0),
+                mk_e(20, "evergreen_short", 5.0),
+            ],
+            ..ReplayFrame::default()
+        };
+        let cf = ReplayFrame {
+            tick: 170,
+            sim_t: 170.0 / 30.0,
+            entities: vec![
+                mk_e(10, "log", 3.5),             // 2.5u log fling
+                mk_e(20, "evergreen_short", 7.0), // 2.0u non-log drift!
+            ],
+            ..ReplayFrame::default()
+        };
+        let td = compare_frames(&rf, &cf, &DiffOpts::default());
+        assert_eq!(td.matched_entity_drifts.len(), 2);
+        let log_drift = td
+            .matched_entity_drifts
+            .iter()
+            .find(|d| d.prefab == "log" && d.guid == 10)
+            .unwrap();
+        let tree_drift = td
+            .matched_entity_drifts
+            .iter()
+            .find(|d| d.prefab == "evergreen_short" && d.guid == 20)
+            .unwrap();
+        assert!((log_drift.pos_err - 2.5).abs() < 1e-4);
+        assert!((tree_drift.pos_err - 2.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn f077_and_f046_r5_shrinking_entities_growing_player_and_dropped_vec_capacity() {
+        // 1. Exact F-077 ratio (48/48/128 -> scaled 480 KiB / 480 KiB / 1280 KiB for fast zero-churn
+        //    unit tests): frame 0 has 480 KiB repeated interned entity tags and no player; frame 1
+        //    removes all entities and adds 480 KiB repeated interned player tags.
+        let cap_bytes = 1280 * 1024;
+        let unit_tag = "T".repeat(16 * 1024); // 16 KiB interned once -> tiny wire size!
+        let f0 = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: None,
+            entities: vec![EntitySnap {
+                guid: Guid(1),
+                prefab: "spider".to_string(),
+                tags: vec![unit_tag.clone(); 30], // 480 KiB
+                ..EntitySnap::default()
+            }],
+            ..ReplayFrame::default()
+        };
+        let f1 = ReplayFrame {
+            tick: 1,
+            sim_t: 1.0 / 30.0,
+            player: Some(PlayerSnap {
+                tags: vec![unit_tag; 30], // 480 KiB
+                ..PlayerSnap::default()
+            }),
+            entities: Vec::new(),
+            ..ReplayFrame::default()
+        };
+
+        // First confirm an unsplit 2-frame chunk would indeed exceed the simultaneous 1280 KiB peak!
+        let mut raw_tables = StringTables::default();
+        let mut raw_interner = crate::types::StringTableBuilder::default();
+        let (unsplit_raw, unsplit_hash) = crate::codec::encode_chunk(
+            &[f0.clone(), f1.clone()],
+            &[],
+            &[],
+            &mut raw_tables,
+            &mut raw_interner,
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::codec::decode_chunk_with_budget(
+                &unsplit_raw,
+                &raw_tables,
+                Some((unsplit_hash & 0xFFFF_FFFF) as u32),
+                (16, 16),
+                cap_bytes,
+            ),
+            Err(ReplayError::Malformed(_))
+        ));
+
+        // Now verify ReplayWriter with the exact same 1280 KiB budget auto-splits [f0, f1] into
+        // 2 single-frame chunks so ReplayReader::open decodes BOTH ticks cleanly!
+        let path_77 = tmp_path("f077_shrink_grow");
+        let mut w = ReplayWriter::create(
+            &path_77,
+            ReplayMetadata {
+                keyframe_interval: 150,
+                ..ReplayMetadata::default()
+            },
+            make_synthetic_world(16, 16),
+        )
+        .unwrap();
+        w.set_max_chunk_decoded_bytes_for_test(cap_bytes);
+        w.push_frame(&f0).unwrap();
+        w.push_frame(&f1).unwrap();
+        w.finish().unwrap();
+
+        let mut r = ReplayReader::open(&path_77).unwrap();
+        assert_eq!(r.total_ticks(), 2);
+        assert_eq!(
+            r.chunk_count(),
+            2,
+            "writer must auto-split 480KiB-ent -> 480KiB-player into 2 chunks under 1280 KiB cap"
+        );
+        assert_eq!(r.frame_at(0).unwrap().entities.len(), 1);
+        assert!(r.frame_at(0).unwrap().player.is_none());
+        assert!(r.frame_at(1).unwrap().entities.is_empty());
+        assert_eq!(r.frame_at(1).unwrap().player.as_ref().unwrap().tags.len(), 30);
+        let _ = std::fs::remove_file(&path_77);
+
+        // 2. F-046 shrinking-collection & replacement-field test near tight decoded budget:
+        //    frame 0 has large events + large entity Vec + large player strings;
+        //    frame 1 shrinks events to empty, removes all entities, and replaces player strings;
+        //    frame 2 adds new events near the budget. Verify owned buffers are actually dropped
+        //    (zero retained capacity leak) and decode stays strictly within budget!
+        let mut tables = StringTables::default();
+        let mut interner = crate::types::StringTableBuilder::default();
+        let t0 = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                sg_state: "S".repeat(64 * 1024),
+                anim: "A".repeat(64 * 1024),
+                tags: vec!["X".repeat(64 * 1024)],
+                ..PlayerSnap::default()
+            }),
+            entities: (0..200u32)
+                .map(|i| EntitySnap {
+                    guid: Guid(100 + i),
+                    prefab: "spider".to_string(),
+                    ..EntitySnap::default()
+                })
+                .collect(),
+            events: (0..500u32)
+                .map(|i| ReplayEvent {
+                    tick: 0,
+                    sim_t: 0.0,
+                    kind: EventKind::Note,
+                    detail: format!("ev_{i}"),
+                    ..ReplayEvent::default()
+                })
+                .collect(),
+            ..ReplayFrame::default()
+        };
+        let t1 = ReplayFrame {
+            tick: 1,
+            sim_t: 0.033,
+            player: Some(PlayerSnap {
+                sg_state: "idle".to_string(),
+                anim: "idle_loop".to_string(),
+                tags: vec!["player".to_string()],
+                ..PlayerSnap::default()
+            }),
+            entities: Vec::new(),
+            events: Vec::new(),
+            ..ReplayFrame::default()
+        };
+        let t2 = ReplayFrame {
+            tick: 2,
+            sim_t: 0.066,
+            player: t1.player.clone(),
+            entities: Vec::new(),
+            events: vec![ReplayEvent {
+                tick: 2,
+                sim_t: 0.066,
+                kind: EventKind::Note,
+                detail: "Z".repeat(64 * 1024),
+                ..ReplayEvent::default()
+            }],
+            ..ReplayFrame::default()
+        };
+        let (raw, hash) = crate::codec::encode_chunk(
+            &[t0.clone(), t1.clone(), t2.clone()],
+            &[],
+            &[],
+            &mut tables,
+            &mut interner,
+        )
+        .unwrap();
+        let b0 = crate::codec::estimate_frame_heap_bytes(&t0);
+        let b1 = crate::codec::estimate_frame_heap_bytes(&t1);
+        let b2 = crate::codec::estimate_frame_heap_bytes(&t2);
+        // Tight cap: fits the legitimate peak `2 * b0 + b1 + b2` cleanly, and proves transient
+        // `events` / removed `entities` capacities on `t1` are dropped (capacity() == 0).
+        let tight_cap = (b0 * 2).saturating_add(b1).saturating_add(b2).saturating_add(4096);
+        let decoded = crate::codec::decode_chunk_with_budget(
+            &raw,
+            &tables,
+            Some((hash & 0xFFFF_FFFF) as u32),
+            (16, 16),
+            tight_cap,
+        )
+        .unwrap();
+        assert_eq!(decoded.frames.len(), 3);
+        assert_eq!(decoded.frames[1].events.capacity(), 0);
+        assert_eq!(decoded.frames[1].entities.capacity(), 0);
+        assert_eq!(decoded.frames[2].events.len(), 1);
     }
 }

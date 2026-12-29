@@ -8,7 +8,7 @@
 use dst_anim::AnimCatalog;
 use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_lua::ScriptsArchive;
-use dst_replay::{diff_replays, DiffOpts, ReplayReader};
+use dst_replay::{diff_replays, DiffOpts, MatchedEntityDrift, ReplayReader, TickDivergence};
 use dst_sim::{
     PhysicsBackendKind, SimConfig, SimError, SimPopulationMode, Simulation, WorldInput,
 };
@@ -318,6 +318,27 @@ fn load_anim_catalog() -> Arc<AnimCatalog> {
         );
     }
     core_gameplay_anim_catalog()
+}
+
+fn validate_g1_matched_entity_drifts(per_tick: &[TickDivergence]) -> Result<(), String> {
+    for td in per_tick {
+        for d in &td.matched_entity_drifts {
+            if d.prefab == "log" && td.ref_tick >= 161 {
+                if d.pos_err > 3.0 {
+                    return Err(format!(
+                        "G1 post-chop tick {} dropped log(guid={}) drift {:.3}u exceeded 3.0u fling bound",
+                        td.ref_tick, d.guid, d.pos_err
+                    ));
+                }
+            } else if d.pos_err >= 0.25 {
+                return Err(format!(
+                    "G1 tick {} matched entity '{}'(guid={}) had unapproved drift {:.3}u (max 0.25u)",
+                    td.ref_tick, d.prefab, d.guid, d.pos_err
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 // ================================================================================================
@@ -712,6 +733,10 @@ fn g1_overworld_wilson_survival_parity() {
                 );
             }
         }
+        // F-018: enforce prefab-specific per-entity displacement bounds so ONLY dropped `log`
+        // (t >= 161) may use the 3.0u fling scatter bound, while EVERY other matched entity stays < 0.25u!
+        validate_g1_matched_entity_drifts(&rep.per_tick)
+            .unwrap_or_else(|msg| panic!("{msg}"));
         // Before carrot quickeat timing boundary (t=76..78), zero divergence!
         if let Some(div_t) = rep.first_divergence_tick {
             assert!(
@@ -2416,7 +2441,9 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         assert!(saw_serialize && saved_bytes > 50, "F-070: real OnMakePlayerGhost must persist non-empty serialized session payload (got {saved_bytes} bytes)");
         assert!(deleted_ok, "F-070: DeleteUserSession must remove the persisted session entry and log deletion");
 
-        // F-065: verify rebinding `set_player_guid` from Wilson A to Wilson B strips A's admin & userid!
+        // F-065 & F-070: verify rebinding `set_player_guid` from Wilson A to Wilson B strips A's
+        // admin & Lua/native userid, auto-syncs B's userid WITHOUT manual Lua assignment, allows
+        // ordinary replacement-player persistence, and rejects displaced/spoofed entity A!
         let wg2: u32 = sim
             .host()
             .lua()
@@ -2434,15 +2461,40 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         sim.set_player_guid(Some(Guid(wg2)));
         sim.exec_lua(
             r#"
+            local active_uid = TheNet:GetUserID()
             assert(D_WILSON.Network:IsServerAdmin() == false,
                 "F-065: displaced player A must lose admin authority on rebind")
             assert(D_WILSON.Network:GetUserID() == "",
-                "F-065: displaced player A must have cached userid cleared on rebind")
+                "F-065: displaced player A must have native userid cleared on rebind")
+            assert(D_WILSON.userid == "",
+                "F-070: displaced player A must have Lua userid cleared on rebind")
             assert(D_WILSON_B.Network:IsServerAdmin() == true,
                 "F-065: replacement player B must hold admin authority after rebind")
+            assert(D_WILSON_B.userid == active_uid and D_WILSON_B.Network:GetUserID() == active_uid,
+                "F-070: replacement player B must receive active userid without manual Lua assignment")
+
+            -- Ordinary replacement-player persistence succeeds without manually setting B.userid:
+            SerializeUserSession(D_WILSON_B)
+            local saved_b = _DST_SIM_USER_SESSIONS[active_uid]
+            assert(saved_b ~= nil and type(saved_b.data) == "string" and #saved_b.data > 50,
+                "F-070: replacement player B session serialization must persist non-empty payload")
+            local snapshot_b = saved_b.data
+
+            -- Displaced player A cannot serialize or delete B's session (neither cleared nor spoofed):
+            assert(not pcall(function() SerializeUserSession(D_WILSON) end),
+                "F-070: displaced player A must not serialize session")
+            assert(not pcall(function() DeleteUserSession(D_WILSON) end),
+                "F-070: displaced player A must not delete session")
+            D_WILSON.userid = active_uid -- attempt Lua-field spoofing of B's userid!
+            assert(not pcall(function() SerializeUserSession(D_WILSON) end),
+                "F-070: spoofed Lua userid on displaced player A must not overwrite B's session")
+            assert(not pcall(function() DeleteUserSession(D_WILSON) end),
+                "F-070: spoofed Lua userid on displaced player A must not delete B's session")
+            assert(_DST_SIM_USER_SESSIONS[active_uid] ~= nil and _DST_SIM_USER_SESSIONS[active_uid].data == snapshot_b,
+                "F-070: replacement player B's persisted session must remain intact after rejected stale-entity calls")
             "#,
         )
-        .expect("F-065 Simulation::set_player_guid rebind strips displaced player authority");
+        .expect("F-065/F-070 rebind strips displaced authority and protects replacement session");
     }
 
     // Part B: Lethal combat hit death (`DoDelta` with afflicter) -> full ghost transition (`F-067`)!
@@ -2534,4 +2586,83 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
         assert!(has_ghost_tag, "combat-killed Wilson must hold playerghost tag");
         assert_eq!(sg_name, "wilsonghost", "combat-killed Wilson must transition to SGwilsonghost");
     }
+}
+
+/// Negative fixture test (`F-018`): proves G1's prefab-specific matched-entity audit permits
+/// `<= 3.0u` RNG fling scatter strictly for dropped `log` entities at `t >= 161`, while rejecting
+/// post-chop drift on unrelated entities (`evergreen_short`, `lantern`, `carrot`), pre-chop `log`
+/// drift, and oversized `log` drift (`> 3.0u`).
+#[test]
+fn regression_f018_g1_matched_entity_audit_rejects_unrelated_post_chop_drift() {
+    let ok_post_chop_log = vec![TickDivergence {
+        ref_tick: 182,
+        matched_entity_drifts: vec![
+            MatchedEntityDrift {
+                prefab: "log".to_owned(),
+                guid: 20,
+                pos_err: 2.74,
+            },
+            MatchedEntityDrift {
+                prefab: "lantern".to_owned(),
+                guid: 11,
+                pos_err: 0.05,
+            },
+        ],
+        ..TickDivergence::default()
+    }];
+    assert!(
+        validate_g1_matched_entity_drifts(&ok_post_chop_log).is_ok(),
+        "approved post-chop dropped log scatter (2.74u <= 3.0u) with stationary lantern must pass"
+    );
+
+    let bad_unrelated_post_chop = vec![TickDivergence {
+        ref_tick: 182,
+        matched_entity_drifts: vec![
+            MatchedEntityDrift {
+                prefab: "log".to_owned(),
+                guid: 20,
+                pos_err: 2.74,
+            },
+            MatchedEntityDrift {
+                prefab: "evergreen_short".to_owned(),
+                guid: 9,
+                pos_err: 0.80,
+            },
+        ],
+        ..TickDivergence::default()
+    }];
+    let err = validate_g1_matched_entity_drifts(&bad_unrelated_post_chop)
+        .expect_err("unrelated matched entity drifting 0.80u after tick 160 must be rejected");
+    assert!(
+        err.contains("evergreen_short"),
+        "error must identify drifting unrelated prefab, got: {err}"
+    );
+
+    let bad_pre_chop_log = vec![TickDivergence {
+        ref_tick: 100,
+        matched_entity_drifts: vec![MatchedEntityDrift {
+            prefab: "log".to_owned(),
+            guid: 20,
+            pos_err: 0.80,
+        }],
+        ..TickDivergence::default()
+    }];
+    assert!(
+        validate_g1_matched_entity_drifts(&bad_pre_chop_log).is_err(),
+        "pre-chop log drift >= 0.25u must be rejected"
+    );
+
+    let bad_oversized_log = vec![TickDivergence {
+        ref_tick: 182,
+        matched_entity_drifts: vec![MatchedEntityDrift {
+            prefab: "log".to_owned(),
+            guid: 20,
+            pos_err: 3.50,
+        }],
+        ..TickDivergence::default()
+    }];
+    assert!(
+        validate_g1_matched_entity_drifts(&bad_oversized_log).is_err(),
+        "post-chop log drift > 3.0u must be rejected"
+    );
 }

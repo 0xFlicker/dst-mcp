@@ -2086,4 +2086,126 @@ mod tests {
         let mut bt = Bullet3Backend::default();
         run_f073_sustained_cylinder_cap_support_suite(&mut bt, "Bullet3");
     }
+
+    // --- Round 5 Codex Review Regression Tests (F-078 grounded short cylinders) ---
+
+    fn run_f078_grounded_short_cylinders_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let make_short_cyl = |p: &mut dyn PhysicsBackend, guid: u32, mass: f32, x: f32, y: f32, z: f32| {
+            let h = p.create_body(Guid(guid));
+            p.set_mass(h, mass);
+            p.set_damping(h, 0.0);
+            p.set_restitution(h, 0.0);
+            p.set_collision_group(h, if mass == 0.0 { collision::OBSTACLES } else { collision::CHARACTERS });
+            p.set_collision_mask(h, collision::GROUND | collision::OBSTACLES | collision::CHARACTERS);
+            p.set_cylinder(h, 1.0, 0.25);
+            p.teleport(h, Vec3::new(x, y, z));
+            h
+        };
+
+        // 1. Grounded walking side-approach in BOTH creation orders (stat-first & dyn-first)
+        let _w_stat1 = make_short_cyl(p, 10, 0.0, 0.0, 0.0, -20.0);
+        let w_dyn1 = make_short_cyl(p, 11, 10.0, 2.5, 0.0, -20.0);
+        p.set_motor_vel(w_dyn1, Vec3::new(-6.0, 0.0, 0.0));
+
+        let w_dyn2 = make_short_cyl(p, 12, 10.0, 2.5, 0.0, -40.0);
+        let _w_stat2 = make_short_cyl(p, 13, 0.0, 0.0, 0.0, -40.0);
+        p.set_motor_vel(w_dyn2, Vec3::new(-6.0, 0.0, 0.0));
+
+        // 2. Deeply-overlapped grounded short cylinders (exact F-078 repro: r=1, h=0.25, dx=1.6)
+        //    Order A: static A created FIRST, dynamic B created SECOND
+        let _stat_a1 = make_short_cyl(p, 1, 0.0, 0.0, 0.0, 0.0);
+        let dyn_b1 = make_short_cyl(p, 2, 10.0, 1.6, 0.0, 0.0);
+
+        //    Order B: dynamic B created FIRST, static A created SECOND
+        let dyn_b2 = make_short_cyl(p, 3, 10.0, 1.6, 0.0, 20.0);
+        let _stat_a2 = make_short_cyl(p, 4, 0.0, 0.0, 0.0, 20.0);
+
+        //    Dynamic-vs-dynamic ground-aligned short cylinders
+        let dyn_a3 = make_short_cyl(p, 5, 10.0, 0.0, 0.0, 40.0);
+        let dyn_b3 = make_short_cyl(p, 6, 10.0, 1.6, 0.0, 40.0);
+
+        //    Slightly elevated static A (y=0.05) vs grounded dynamic B (y=0.0)
+        let _stat_a4 = make_short_cyl(p, 7, 0.0, 0.0, 0.05, 60.0);
+        let dyn_b4 = make_short_cyl(p, 8, 10.0, 1.6, 0.0, 60.0);
+
+        for t in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+            // Walking side-approach stays at y == 0 on EVERY tick in BOTH backends & BOTH orders
+            for &(name, h) in &[("walkOrderA", w_dyn1), ("walkOrderB", w_dyn2)] {
+                let pos = p.get_position(h);
+                assert!(
+                    pos.y.abs() <= 0.02,
+                    "{label}: tick {t} {name} drifted vertically: {pos:?}"
+                );
+            }
+            if label == "FastDst" {
+                for &(name, h) in &[
+                    ("orderA", dyn_b1),
+                    ("orderB", dyn_b2),
+                    ("dynA", dyn_a3),
+                    ("dynB", dyn_b3),
+                    ("elevStatic", dyn_b4),
+                ] {
+                    let pos = p.get_position(h);
+                    assert!(
+                        pos.y >= -1e-5,
+                        "FastDst: tick {t} {name} pushed below floor! pos={pos:?}"
+                    );
+                }
+            }
+        }
+
+        // Walking approach stops cleanly at x == 2.0, y == 0.0 in BOTH backends & BOTH orders
+        for &(name, h) in &[("walkOrderA", w_dyn1), ("walkOrderB", w_dyn2)] {
+            let pos = p.get_position(h);
+            assert!(
+                (pos.x - 2.0).abs() <= 0.04 && pos.y.abs() <= 0.02,
+                "{label}: {name} final pos={pos:?} (expected x=2.0, y=0.0)"
+            );
+        }
+
+        // Settled ground-aligned cylinders never remain underground in EITHER backend
+        for &(name, h) in &[
+            ("orderA", dyn_b1),
+            ("orderB", dyn_b2),
+            ("dynA", dyn_a3),
+            ("dynB", dyn_b3),
+        ] {
+            let pos = p.get_position(h);
+            assert!(
+                pos.y >= -0.02,
+                "{label}: settled {name} remains below floor! pos={pos:?}"
+            );
+        }
+
+        // For FastDst, verify exact creation-order symmetry and clean horizontal separation at y==0
+        if label == "FastDst" {
+            let p1 = p.get_position(dyn_b1);
+            let p2 = p.get_position(dyn_b2);
+            let p3a = p.get_position(dyn_a3);
+            let p3b = p.get_position(dyn_b3);
+            let p4 = p.get_position(dyn_b4);
+            assert!(p1.y.abs() < 1e-5 && (p1.x - 2.0).abs() < 1e-3, "FastDst orderA={p1:?}");
+            assert!(p2.y.abs() < 1e-5 && (p2.x - 2.0).abs() < 1e-3, "FastDst orderB={p2:?}");
+            assert!(
+                p3a.y.abs() < 1e-5 && p3b.y.abs() < 1e-5 && (p3b.x - p3a.x - 2.0).abs() < 1e-3,
+                "FastDst dyn-dyn: a={p3a:?} b={p3b:?}"
+            );
+            assert!(p4.y.abs() < 1e-5 && (p4.x - 2.0).abs() < 1e-3, "FastDst elevStatic={p4:?}");
+        }
+    }
+
+    #[test]
+    fn fast_f078_grounded_short_cylinders() {
+        let mut p = FastDstPhysics::default();
+        run_f078_grounded_short_cylinders_suite(&mut p, "FastDst");
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f078_grounded_short_cylinders_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f078_grounded_short_cylinders_suite(&mut bt, "Bullet3");
+    }
 }

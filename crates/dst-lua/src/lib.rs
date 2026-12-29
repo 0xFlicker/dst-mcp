@@ -2313,4 +2313,341 @@ mod tests {
             .unwrap();
         assert!(ok);
     }
+
+    /// Regression test for `F-025` (Round 5):
+    /// 1. An earlier valid 3-entry ZIP + EOCD embedded INSIDE a Central Directory entry comment
+    ///    triggers `zip 7.4.0`'s retry fallback (`read.rs:683-741`) on an unpinned reader, but is
+    ///    completely blocked by `CdPinnedReader` masking CD entry comments to `0x00`.
+    /// 2. An embedded `EOCD_SIG` inside a non-comment CD region (e.g. unknown extra field) is
+    ///    rejected before `ZipArchive::new` is called.
+    /// 3. An oversized ZIP64 EOCD `record_size` (`> 64 KiB`) is rejected with
+    ///    `ArchiveLimitExceeded` before `zip 7.4.0` allocates the extensible data sector.
+    /// 4. A valid ZIP64 archive with a bounded extensible data sector (`record_size == 64`)
+    ///    loads cleanly even if its extensible sector contains `"PK\x05\x06"`.
+    #[test]
+    fn f025_r5_embedded_eocd_in_cd_comment_and_zip64_extensible_bounds() {
+        let tmp = ExclusiveTempDir::new("dst_lua_f025_r5");
+        let tmp_dir = tmp.path();
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if (crc & 1) != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        };
+
+        let append_stored_lfh = |out: &mut Vec<u8>, name: &[u8], data: &[u8]| -> (u32, u32) {
+            let lfh_off = out.len() as u32;
+            let crc = crc32(data);
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(data);
+            (lfh_off, crc)
+        };
+
+        let append_cd_header = |cd: &mut Vec<u8>,
+                                lfh_off: u32,
+                                crc: u32,
+                                comp_sz: u32,
+                                uncomp_sz: u32,
+                                name: &[u8],
+                                extra: &[u8],
+                                comment: &[u8]| {
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&comp_sz.to_le_bytes());
+            cd.extend_from_slice(&uncomp_sz.to_le_bytes());
+            cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&(comment.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&lfh_off.to_le_bytes());
+            cd.extend_from_slice(name);
+            cd.extend_from_slice(extra);
+            cd.extend_from_slice(comment);
+        };
+
+        // 1. Nested 3-entry CD + EOCD embedded INSIDE an outer CD entry's comment!
+        //    Outer CD entry has a truncated ZIP64 extra field so `zip 7.4.0` fails on the outer
+        //    EOCD and retries backward into the CD comment!
+        let mut nested_zip = Vec::new();
+        let (off_a, crc_a) = append_stored_lfh(&mut nested_zip, b"scripts/a.lua", b"return 1");
+        let (off_b, crc_b) = append_stored_lfh(&mut nested_zip, b"scripts/b.lua", b"return 2");
+        let (off_c, crc_c) = append_stored_lfh(&mut nested_zip, b"scripts/c.lua", b"return 3");
+        let (off_outer, crc_outer) =
+            append_stored_lfh(&mut nested_zip, b"scripts/outer.lua", b"return 0");
+
+        let outer_cd_off = nested_zip.len() as u32;
+        let bad_z64_extra: [u8; 6] = [0x01, 0x00, 0x02, 0x00, 0xAA, 0xBB];
+        let outer_name = b"scripts/outer.lua";
+        // Compute exact absolute offset where the outer CD entry's comment will start!
+        let comment_abs_start =
+            outer_cd_off + 46 + outer_name.len() as u32 + bad_z64_extra.len() as u32;
+
+        // Build an inner 3-entry CD + inner EOCD INSIDE the outer CD entry's comment!
+        let mut inner_cd = Vec::new();
+        append_cd_header(&mut inner_cd, off_a, crc_a, 8, 8, b"scripts/a.lua", b"", b"");
+        append_cd_header(&mut inner_cd, off_b, crc_b, 8, 8, b"scripts/b.lua", b"", b"");
+        append_cd_header(&mut inner_cd, off_c, crc_c, 8, 8, b"scripts/c.lua", b"", b"");
+        let mut comment_payload = inner_cd.clone();
+        comment_payload.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        comment_payload.extend_from_slice(&0u16.to_le_bytes());
+        comment_payload.extend_from_slice(&0u16.to_le_bytes());
+        comment_payload.extend_from_slice(&3u16.to_le_bytes());
+        comment_payload.extend_from_slice(&3u16.to_le_bytes());
+        comment_payload.extend_from_slice(&(inner_cd.len() as u32).to_le_bytes());
+        comment_payload.extend_from_slice(&comment_abs_start.to_le_bytes());
+        comment_payload.extend_from_slice(&0u16.to_le_bytes());
+
+        let mut outer_cd = Vec::new();
+        append_cd_header(
+            &mut outer_cd,
+            off_outer,
+            crc_outer,
+            8,
+            0xFFFF_FFFF, // triggers zip 7.4.0 ZIP64 extra parse failure -> retry scan!
+            outer_name,
+            &bad_z64_extra,
+            &comment_payload,
+        );
+        nested_zip.extend_from_slice(&outer_cd);
+        nested_zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        nested_zip.extend_from_slice(&0u16.to_le_bytes());
+        nested_zip.extend_from_slice(&0u16.to_le_bytes());
+        nested_zip.extend_from_slice(&1u16.to_le_bytes());
+        nested_zip.extend_from_slice(&1u16.to_le_bytes());
+        nested_zip.extend_from_slice(&(outer_cd.len() as u32).to_le_bytes());
+        nested_zip.extend_from_slice(&outer_cd_off.to_le_bytes());
+        nested_zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let p_nested = tmp_dir.join("nested_comment_eocd.zip");
+        std::fs::write(&p_nested, &nested_zip).unwrap();
+
+        // Prove unpinned `zip 7.4.0` falls back into the CD-comment-embedded EOCD (len == 3)!
+        {
+            let raw_za = zip::ZipArchive::new(std::fs::File::open(&p_nested).unwrap()).unwrap();
+            assert_eq!(
+                raw_za.len(),
+                3,
+                "unpinned zip 7.4.0 should fall back to the 3-entry EOCD inside the CD comment"
+            );
+        }
+        // Our pinned loader masks CD entry comments to 0x00 and MUST reject without fallback!
+        assert!(
+            ScriptsArchive::load_zip_with_limits(&p_nested, 1, 4096, 16384).is_err(),
+            "pinned loader must block fallback to EOCD embedded inside a CD entry comment"
+        );
+
+        // 2. Embedded EOCD_SIG inside a non-comment CD extra field is rejected pre-ZipArchive!
+        let mut extra_trap = Vec::new();
+        let (off_e, crc_e) = append_stored_lfh(&mut extra_trap, b"scripts/ok.lua", b"return 1");
+        let cd_off_e = extra_trap.len() as u32;
+        let fake_extra: [u8; 8] = [0xEF, 0xBE, 0x04, 0x00, 0x50, 0x4B, 0x05, 0x06];
+        let mut cd_e = Vec::new();
+        append_cd_header(
+            &mut cd_e,
+            off_e,
+            crc_e,
+            8,
+            8,
+            b"scripts/ok.lua",
+            &fake_extra,
+            b"",
+        );
+        extra_trap.extend_from_slice(&cd_e);
+        extra_trap.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        extra_trap.extend_from_slice(&0u16.to_le_bytes());
+        extra_trap.extend_from_slice(&0u16.to_le_bytes());
+        extra_trap.extend_from_slice(&1u16.to_le_bytes());
+        extra_trap.extend_from_slice(&1u16.to_le_bytes());
+        extra_trap.extend_from_slice(&(cd_e.len() as u32).to_le_bytes());
+        extra_trap.extend_from_slice(&cd_off_e.to_le_bytes());
+        extra_trap.extend_from_slice(&0u16.to_le_bytes());
+        let p_extra_trap = tmp_dir.join("extra_eocd_trap.zip");
+        std::fs::write(&p_extra_trap, &extra_trap).unwrap();
+        assert!(matches!(
+            ScriptsArchive::load_zip(&p_extra_trap),
+            Err(LuaHostError::InvalidState(_))
+        ));
+
+        // Helper to build a ZIP64 archive with a given extensible data sector payload.
+        let build_zip64_with_extensible = |extensible: &[u8]| -> Vec<u8> {
+            let mut z = Vec::new();
+            let (off_z, crc_z) = append_stored_lfh(&mut z, b"scripts/z64.lua", b"return 64");
+            let cd_off_z = z.len() as u64;
+            let mut cd_z = Vec::new();
+            append_cd_header(
+                &mut cd_z,
+                off_z,
+                crc_z,
+                9,
+                9,
+                b"scripts/z64.lua",
+                b"",
+                b"",
+            );
+            z.extend_from_slice(&cd_z);
+
+            let z64_off = z.len() as u64;
+            let z64_record_size = 44u64 + extensible.len() as u64;
+            // ZIP64 EOCD record (56 bytes fixed + extensible sector)
+            z.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+            z.extend_from_slice(&z64_record_size.to_le_bytes());
+            z.extend_from_slice(&45u16.to_le_bytes()); // version made by
+            z.extend_from_slice(&45u16.to_le_bytes()); // version needed
+            z.extend_from_slice(&0u32.to_le_bytes()); // disk_num
+            z.extend_from_slice(&0u32.to_le_bytes()); // cd_disk
+            z.extend_from_slice(&1u64.to_le_bytes()); // entries on disk
+            z.extend_from_slice(&1u64.to_le_bytes()); // total entries
+            z.extend_from_slice(&(cd_z.len() as u64).to_le_bytes());
+            z.extend_from_slice(&cd_off_z.to_le_bytes());
+            z.extend_from_slice(extensible);
+
+            // ZIP64 EOCD locator (20 bytes)
+            z.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+            z.extend_from_slice(&0u32.to_le_bytes());
+            z.extend_from_slice(&z64_off.to_le_bytes());
+            z.extend_from_slice(&1u32.to_le_bytes());
+
+            // Standard EOCD with ZIP64 sentinels (22 bytes)
+            z.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            z.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            z.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            z.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            z.extend_from_slice(&0u16.to_le_bytes());
+            z
+        };
+
+        // 3. Oversized ZIP64 EOCD `record_size` (> 64 KiB) rejected with ArchiveLimitExceeded!
+        let oversized_ext = vec![0u8; 70 * 1024];
+        let p_z64_big = tmp_dir.join("z64_oversized_ext.zip");
+        std::fs::write(&p_z64_big, build_zip64_with_extensible(&oversized_ext)).unwrap();
+        assert!(matches!(
+            ScriptsArchive::load_zip(&p_z64_big),
+            Err(LuaHostError::ArchiveLimitExceeded(_))
+        ));
+
+        // 4. Valid ZIP64 archive with bounded extensible sector (even containing EOCD_SIG) loads!
+        let mut small_ext = vec![0x41u8; 20];
+        small_ext[4..8].copy_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        let p_z64_ok = tmp_dir.join("z64_valid_small_ext.zip");
+        std::fs::write(&p_z64_ok, build_zip64_with_extensible(&small_ext)).unwrap();
+        let z64_arc = ScriptsArchive::load_zip(&p_z64_ok).unwrap();
+        assert_eq!(z64_arc.len(), 1);
+        assert_eq!(z64_arc.get("scripts/z64.lua"), Some(&b"return 64"[..]));
+    }
+
+    /// Regression test for `F-079`: calling `Entity:AddAnimState()` repeatedly clears cached raw
+    /// build/skin bytes so `GetBuild()`, `GetSkinBuild()`, `IsSkinBuild()`, and `AnimState`
+    /// hashes remain 100% consistent after component replacement (including direct Rust resets).
+    #[test]
+    fn f079_repeated_add_anim_state_clears_raw_build_and_skin_caches() {
+        let host = bare_host();
+        let guid: u32 = host
+            .lua()
+            .load(
+                r#"
+                local e = TheSim:CreateEntity()
+                local g = e:GetGUID()
+                local inst = { entity = e, GUID = g }
+                Ents[g] = inst
+                e:AddAnimState()
+
+                local old_build = "\255\254_old_build"
+                local old_skin = "\255\254_old_skin"
+                inst.AnimState:SetBuild(old_build)
+                inst.AnimState:SetSkin(old_skin)
+                assert(inst.AnimState:GetBuild() == old_build)
+                assert(inst.AnimState:GetSkinBuild() == old_skin)
+                assert(inst.AnimState:IsSkinBuild(old_skin) == true)
+
+                -- Replace AnimState via repeated AddAnimState() -> must reset build & skin!
+                e:AddAnimState()
+                assert(inst.AnimState:GetBuild() == "", "GetBuild must reset on AddAnimState")
+                assert(inst.AnimState:GetSkinBuild() == "", "GetSkinBuild must reset on AddAnimState")
+                assert(inst.AnimState:IsSkinBuild(old_skin) == false)
+                assert(inst.AnimState:IsSkinBuild("") == false)
+                return g
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        {
+            let st = host.state().borrow();
+            let rec = st.entities.get(dst_core::Guid(guid)).unwrap();
+            let anim = rec.anim_state.as_ref().unwrap();
+            assert!(rec.anim_build_raw.is_empty());
+            assert!(rec.anim_skin_raw.is_empty());
+            assert_eq!(anim.build_hash, 0);
+            assert_eq!(anim.skin_build_hash, 0);
+        }
+
+        // Verify setting a fresh non-UTF-8 build/skin works and defense-in-depth hash cross-check
+        // still returns empty even if `rec.anim_state` is replaced directly from Rust.
+        host.lua()
+            .load(
+                r#"
+                local inst = Ents[1]
+                inst.AnimState:SetBuild("\128\129_new_build")
+                inst.AnimState:SetSkin("\128\129_new_skin")
+                assert(inst.AnimState:GetBuild() == "\128\129_new_build")
+                assert(inst.AnimState:GetSkinBuild() == "\128\129_new_skin")
+                assert(inst.AnimState:IsSkinBuild("\128\129_new_skin") == true)
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        host.state()
+            .borrow_mut()
+            .entities
+            .get_mut(dst_core::Guid(guid))
+            .unwrap()
+            .anim_state = Some(dst_anim::AnimState::new());
+
+        let consistent: bool = host
+            .lua()
+            .load(
+                r#"
+                local inst = Ents[1]
+                assert(inst.AnimState:GetBuild() == "")
+                assert(inst.AnimState:GetSkinBuild() == "")
+                assert(inst.AnimState:IsSkinBuild("\128\129_new_skin") == false)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(consistent);
+    }
 }

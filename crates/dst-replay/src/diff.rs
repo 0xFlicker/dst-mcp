@@ -60,6 +60,14 @@ impl Default for DiffOpts {
     }
 }
 
+/// Per-entity matched displacement record for prefab-scoped parity checks (`F-018`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MatchedEntityDrift {
+    pub prefab: String,
+    pub guid: u32,
+    pub pos_err: f32,
+}
+
 /// Per-tick differential measurements between a reference frame and candidate frame.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TickDivergence {
@@ -77,6 +85,8 @@ pub struct TickDivergence {
     pub hp_match: bool,
     #[serde(default)]
     pub player_presence_mismatch: bool,
+    #[serde(default)]
+    pub matched_entity_drifts: Vec<MatchedEntityDrift>,
     #[serde(default)]
     pub missing_entities: Vec<String>,
     #[serde(default)]
@@ -285,8 +295,14 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
         }
     }
 
+    let mut matched_entity_drifts = Vec::with_capacity(pairs.len());
     for (re, ce) in pairs {
         let d = re.pos.dist_xz(ce.pos);
+        matched_entity_drifts.push(MatchedEntityDrift {
+            prefab: re.prefab.clone(),
+            guid: re.guid.0,
+            pos_err: d,
+        });
         if d > max_mob_pos_err {
             max_mob_pos_err = d;
             worst_mob_desc = format!("{}({})", re.prefab, re.guid.0);
@@ -340,6 +356,7 @@ pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> Tick
         sg_match,
         hp_match,
         player_presence_mismatch,
+        matched_entity_drifts,
         missing_entities,
         extra_entities,
         diverged,

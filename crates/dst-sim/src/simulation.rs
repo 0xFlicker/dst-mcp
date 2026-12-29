@@ -793,9 +793,10 @@ impl Simulation {
     }
 
     pub fn set_player_guid(&mut self, guid: Option<Guid>) {
-        let mut st = self.host.state().borrow_mut();
-        if let Some(prev) = self.player_guid {
-            if Some(prev) != guid {
+        let prev_to_clear = self.player_guid.filter(|&prev| Some(prev) != guid);
+        let bound_uid: Option<(Guid, String)> = {
+            let mut st = self.host.state().borrow_mut();
+            if let Some(prev) = prev_to_clear {
                 let prev_uid = st.entities.get(prev).map(|r| r.user_id.clone());
                 if let Some(rec) = st.entities.get_mut(prev) {
                     rec.user_id.clear();
@@ -805,31 +806,52 @@ impl Simulation {
                     st.unregister_client_user(&uid);
                 }
             }
-        }
-        self.player_guid = guid;
-        if let Some(pg) = guid {
-            let uid = st.net_config.local_user_id.clone();
-            let name = st.net_config.local_user_name.clone();
-            let prefab = st
-                .entities
-                .get(pg)
-                .map(|r| {
-                    if r.prefab.is_empty() {
-                        "wilson".to_owned()
-                    } else {
-                        r.prefab.clone()
-                    }
-                })
-                .unwrap_or_else(|| "wilson".to_owned());
-            if let Some(rec) = st.entities.get_mut(pg) {
-                if rec.user_id.is_empty() {
+            self.player_guid = guid;
+            if let Some(pg) = guid {
+                let uid = st.net_config.local_user_id.clone();
+                let name = st.net_config.local_user_name.clone();
+                let prefab = st
+                    .entities
+                    .get(pg)
+                    .map(|r| {
+                        if r.prefab.is_empty() {
+                            "wilson".to_owned()
+                        } else {
+                            r.prefab.clone()
+                        }
+                    })
+                    .unwrap_or_else(|| "wilson".to_owned());
+                if let Some(rec) = st.entities.get_mut(pg) {
                     rec.user_id = uid.clone();
-                }
-                if rec.client_name.is_empty() {
                     rec.client_name = name.clone();
                 }
+                st.register_client_user(ClientUserRecord::new(
+                    uid.clone(),
+                    name,
+                    prefab,
+                    true,
+                    Some(pg),
+                ));
+                Some((pg, uid))
+            } else {
+                None
             }
-            st.register_client_user(ClientUserRecord::new(uid, name, prefab, true, Some(pg)));
+        };
+        // Synchronize Lua `Ents[guid].userid` on both displaced and newly bound player entities
+        // so `SerializeUserSession` / `DeleteUserSession` native-ownership checks stay 1:1 with
+        // Rust `HostState::registered_clients` without requiring manual Lua assignment (`F-070`).
+        let lua = self.host.lua();
+        if let Ok(ents) = lua.globals().raw_get::<Table>("Ents") {
+            if let Some(prev) = prev_to_clear {
+                if let Ok(ent_tbl) = ents.raw_get::<Table>(prev.0) {
+                    let _ = ent_tbl.raw_set("userid", "");
+                }
+            }
+            if let Some((pg, uid)) = bound_uid {
+                if let Ok(ent_tbl) = ents.raw_get::<Table>(pg.0) {
+                    let _ = ent_tbl.raw_set("userid", uid.as_str());
+                }
+            }
         }
     }
 

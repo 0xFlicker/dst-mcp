@@ -4137,3 +4137,108 @@ fn test_f076_r4_cli_rejects_data_dir_without_scripts_zip() {
         );
     }
 }
+
+#[test]
+fn test_f013_r5_f64_distance_boundary_parity_around_3_2_vs_ag_lua() {
+    // F-013: `3.2f32` widens in IEEE-754 `f64` (and Lua doubles) to `3.2000000476837158 > 3.2`,
+    // whereas `3.1999998f32` widens to `3.1999998092651367 <= 3.2`. Native masks, RPC translation,
+    // and unmodified sibling `ag_lua_runtime.lua` MUST agree 100% at every boundary value!
+    let cases: [(f32, u8); 3] = [
+        (3.199_999_8_f32, 1), // strictly <= 3.2_f64 -> refuel & pickup enabled
+        (3.2_f32, 0),         // widens to 3.2000000476837158 > 3.2_f64 -> disabled everywhere!
+        (3.200_1_f32, 0),     // strictly > 3.2_f64 -> disabled everywhere
+    ];
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+
+    for (lx, expected_mask) in cases {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.inv.has_lantern_carried = false;
+        view.player.inv.lantern_pct = 0.0;
+        view.player.inv.bulb_cnt = 1;
+        view.hazards.push(ClientHazardSnap {
+            guid: Guid(995),
+            prefab: "lantern".to_owned(),
+            x: lx,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 4.0, // gl_pct = 0.5 -> needs fuel
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        });
+
+        let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+
+        assert_eq!(
+            vm_a[13], expected_mask,
+            "F-013 R5: native AG REFUEL_LANTERN mask mismatch at x={lx:?}"
+        );
+        assert_eq!(
+            vm_a[8], expected_mask,
+            "F-013 R5: native AG PICKUP_LANTERN mask mismatch at x={lx:?}"
+        );
+        let rpc_res = try_translate_ag_action(0, 13, &view);
+        if expected_mask == 1 {
+            let rpcs = rpc_res.expect("expected refuel RPC to succeed at x <= 3.2_f64");
+            assert_eq!(
+                rpcs[1],
+                ClientRpc::ControllerUseItemOnSceneFromInvTile {
+                    action: "ADDFUEL".to_owned(),
+                    item_prefab: "lightbulb".to_owned(),
+                    target: Some(Guid(995)),
+                }
+            );
+        } else {
+            assert!(
+                rpc_res.is_err(),
+                "F-013 R5: translator MUST reject AG refuel at x={lx:?} (widened f64={})",
+                f64::from(lx)
+            );
+        }
+
+        if rt_path.is_file() {
+            let lua = create_isolated_client_lua().unwrap();
+            let src = std::fs::read_to_string(&rt_path).unwrap();
+            let rt: mlua::Table = lua
+                .load(&src)
+                .set_name("ag_lua_runtime.lua")
+                .eval()
+                .unwrap();
+            let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+            let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let fj = view.to_ag_frame_json("f013_r5", &[]);
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let obs_l: mlua::Table = res.get("obs").unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+
+            for (i, &rv) in obs_a.iter().enumerate() {
+                let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+                assert!(
+                    (lv - f64::from(rv)).abs() < 1e-3,
+                    "F-013 R5 (x={lx:?}) obs[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+            for (i, &rv) in vm_a.iter().enumerate() {
+                let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+                assert_eq!(
+                    lv, rv,
+                    "F-013 R5 (x={lx:?}) vm[{i}] mismatch between Rust ({rv}) and Lua ({lv})"
+                );
+            }
+        } else {
+            skip_or_fail_live("F-013 R5 AG boundary check: sibling ag_lua_runtime.lua not found");
+        }
+    }
+}

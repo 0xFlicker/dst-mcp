@@ -64,8 +64,8 @@ impl UserData for AnimStateProxy {
             let h = klei_hash_bytes(&raw);
             let display = build.to_string_lossy();
             if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
-                rec.anim_build_raw = raw;
                 if let Some(anim) = rec.anim_state.as_mut() {
+                    rec.anim_build_raw = raw;
                     anim.set_build(h, display);
                 }
             }
@@ -77,13 +77,14 @@ impl UserData for AnimStateProxy {
             let bytes = st
                 .entities
                 .get(this.guid)
-                .map(|r| {
-                    if !r.anim_build_raw.is_empty() {
-                        r.anim_build_raw.as_slice()
+                .and_then(|r| {
+                    let anim = r.anim_state.as_ref()?;
+                    if !r.anim_build_raw.is_empty()
+                        && klei_hash_bytes(&r.anim_build_raw) == anim.build_hash
+                    {
+                        Some(r.anim_build_raw.as_slice())
                     } else {
-                        r.anim_state
-                            .as_ref()
-                            .map_or(&[][..], |a| a.get_build().as_bytes())
+                        Some(anim.get_build().as_bytes())
                     }
                 })
                 .unwrap_or(&[]);
@@ -97,8 +98,8 @@ impl UserData for AnimStateProxy {
                 let h = klei_hash_bytes(&raw);
                 let display = skin_build.to_string_lossy();
                 if let Some(rec) = this.state.borrow_mut().entities.get_mut(this.guid) {
-                    rec.anim_skin_raw = raw;
                     if let Some(anim) = rec.anim_state.as_mut() {
+                        rec.anim_skin_raw = raw;
                         anim.skin_build_hash = h;
                         anim.skin_build_name = display;
                     }
@@ -112,13 +113,14 @@ impl UserData for AnimStateProxy {
             let bytes = st
                 .entities
                 .get(this.guid)
-                .map(|r| {
-                    if !r.anim_skin_raw.is_empty() {
-                        r.anim_skin_raw.as_slice()
+                .and_then(|r| {
+                    let anim = r.anim_state.as_ref()?;
+                    if !r.anim_skin_raw.is_empty()
+                        && klei_hash_bytes(&r.anim_skin_raw) == anim.skin_build_hash
+                    {
+                        Some(r.anim_skin_raw.as_slice())
                     } else {
-                        r.anim_state
-                            .as_ref()
-                            .map_or(&[][..], |a| a.get_skin_build().as_bytes())
+                        Some(anim.get_skin_build().as_bytes())
                     }
                 })
                 .unwrap_or(&[]);
@@ -132,16 +134,14 @@ impl UserData for AnimStateProxy {
                 .borrow()
                 .entities
                 .get(this.guid)
-                .is_some_and(|r| {
-                    let has_skin = !r.anim_skin_raw.is_empty()
-                        || r.anim_state
-                            .as_ref()
-                            .is_some_and(|a| !a.get_skin_build().is_empty());
-                    has_skin
-                        && r.anim_state
-                            .as_ref()
-                            .is_some_and(|a| a.skin_build_hash == h)
-                });
+                .and_then(|r| {
+                    let anim = r.anim_state.as_ref()?;
+                    let has_skin = (!r.anim_skin_raw.is_empty()
+                        && klei_hash_bytes(&r.anim_skin_raw) == anim.skin_build_hash)
+                        || !anim.get_skin_build().is_empty();
+                    Some(has_skin && anim.skin_build_hash == h)
+                })
+                .unwrap_or(false);
             Ok(eq)
         });
 

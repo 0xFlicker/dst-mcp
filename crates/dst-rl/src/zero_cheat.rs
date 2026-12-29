@@ -601,8 +601,8 @@ impl ZeroCheatView {
     /// - `None` if item use is blocked, no bulbs are carried, or no eligible lantern needs fuel.
     pub fn resolve_refuelable_lantern(
         &self,
-        max_ground_dist: f32,
-        min_ground_radius: f32,
+        max_ground_dist: f64,
+        min_ground_radius: f64,
         primary_only: bool,
     ) -> Option<Option<Guid>> {
         let p = &self.player;
@@ -610,28 +610,38 @@ impl ZeroCheatView {
             return None;
         }
         let (has_carried, carried_pct) = self.carried_lantern_state();
-        if has_carried && carried_pct < 0.995 {
+        if has_carried && f64::from(carried_pct) < 0.995_f64 {
             return Some(None);
         }
 
-        let mut landed_lanterns: Vec<(&ClientHazardSnap, f32)> = self
+        // F-013: Use exact `f64` coordinate widening & Euclidean distance matching Lua IEEE-754
+        // doubles (`lua_policy.rs:117`, `ag_lua_runtime.lua:1870-1878,2297`) so boundary values
+        // like `3.2f32` (`3.2000000476837158 > 3.2`) never disagree across Rust and Lua.
+        let px = f64::from(p.x);
+        let pz = f64::from(p.z);
+        let mut landed_lanterns: Vec<(&ClientHazardSnap, f64)> = self
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
-            .map(|h| (h, (h.x - p.x).hypot(h.z - p.z)))
+            .map(|h| {
+                let dx = f64::from(h.x) - px;
+                let dz = f64::from(h.z) - pz;
+                (h, (dx * dx + dz * dz).sqrt())
+            })
             .collect();
         landed_lanterns.sort_by(|(a, da), (b, db)| {
-            let rda = (da * 1e6).round() as i64;
-            let rdb = (db * 1e6).round() as i64;
+            let rda = (da * 1e6 + 0.5).floor() as i64;
+            let rdb = (db * 1e6 + 0.5).floor() as i64;
             rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
         });
 
-        let needs_fuel = |h: &ClientHazardSnap, d: f32| -> bool {
-            if d > max_ground_dist || h.radius <= min_ground_radius {
+        let needs_fuel = |h: &ClientHazardSnap, d: f64| -> bool {
+            let gl_r = f64::from(h.radius);
+            if d > max_ground_dist || gl_r <= min_ground_radius {
                 return false;
             }
-            let gl_pct = ((h.radius - 3.0) / 2.0).clamp(0.0, 1.0);
-            (0.015..0.995).contains(&gl_pct)
+            let gl_pct = ((gl_r - 3.0_f64) / 2.0_f64).clamp(0.0, 1.0);
+            (0.015_f64..0.995_f64).contains(&gl_pct)
         };
 
         if primary_only {
@@ -1826,21 +1836,26 @@ impl CombatV2ObsTracker {
         }
 
         // Block 4: hazard_tokens[12, 16] (613..805) — visible + derived hazards with tracked age!
+        let px_f64 = f64::from(p.x);
+        let pz_f64 = f64::from(p.z);
         let mut haz_recs: Vec<CombatHazardEntry> = Vec::new();
         for h in view.hazards.iter().filter(|h| h.can_see) {
-            let d = (h.x - p.x).hypot(h.z - p.z);
+            let dx = f64::from(h.x) - px_f64;
+            let dz = f64::from(h.z) - pz_f64;
+            let d_f64 = (dx * dx + dz * dz).sqrt();
+            let d = d_f64 as f32;
             let (kid, tier) = classify_combat_hazard(&h.prefab, h.is_damaging, h.is_light_source);
-            if kid == 12 && d > 18.0 {
+            if kid == 12 && d_f64 > 18.0_f64 {
                 continue;
             }
-            if matches!(kid, 14..=16) && d > 14.0 {
+            if matches!(kid, 14..=16) && d_f64 > 14.0_f64 {
                 continue;
             }
-            if d > 32.0 {
+            if d_f64 > 32.0_f64 {
                 continue;
             }
             let is_light = if kid == 10 {
-                h.is_active_or_landed && h.radius > 0.2
+                h.is_active_or_landed && f64::from(h.radius) > 0.2_f64
             } else {
                 h.is_light_source
             };
@@ -1871,14 +1886,19 @@ impl CombatV2ObsTracker {
         for h in &haz_recs {
             seen_haz_ids.insert(h.id.clone());
             self.haz_first_seen.entry(h.id.clone()).or_insert(t);
+            let hd_f64 = {
+                let dx = f64::from(h.x) - px_f64;
+                let dz = f64::from(h.z) - pz_f64;
+                (dx * dx + dz * dz).sqrt()
+            };
             if h.kid == 6 {
                 fire_positions.push((h.x, h.z));
             } else if h.kid == 10 {
                 has_ground_lantern_any = true;
-                if h.dist <= 3.5 {
+                if hd_f64 <= 3.5_f64 {
                     near_vis_lantern = true;
                 }
-            } else if h.kid == 11 && h.is_active_or_landed && h.dist <= 3.5 {
+            } else if h.kid == 11 && h.is_active_or_landed && hd_f64 <= 3.5_f64 {
                 near_vis_torch = true;
             }
         }
@@ -2465,15 +2485,21 @@ impl AgV2ObsTracker {
         }
 
         // 6. Lights (`147..156`): nearest landed visible ground lantern (`147..150`) + 2 flower_cave* (`150..156`)
-        let mut lanterns: Vec<(&ClientHazardSnap, f32)> = view
+        let px_f64 = f64::from(p.x);
+        let pz_f64 = f64::from(p.z);
+        let mut lanterns: Vec<(&ClientHazardSnap, f64)> = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
-            .map(|h| (h, (h.x - p.x).hypot(h.z - p.z)))
+            .map(|h| {
+                let dx = f64::from(h.x) - px_f64;
+                let dz = f64::from(h.z) - pz_f64;
+                (h, (dx * dx + dz * dz).sqrt())
+            })
             .collect();
         lanterns.sort_by(|(a, da), (b, db)| {
-            let rda = (da * 1e6).round() as i64;
-            let rdb = (db * 1e6).round() as i64;
+            let rda = (da * 1e6 + 0.5).floor() as i64;
+            let rdb = (db * 1e6 + 0.5).floor() as i64;
             rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
         });
         if let Some(&(l, _)) = lanterns.first() {
@@ -2481,14 +2507,16 @@ impl AgV2ObsTracker {
             out_obs[148] = (l.x - p.x) / 25.0;
             out_obs[149] = (l.z - p.z) / 25.0;
         }
-        let mut flowers: Vec<(&ClientHazardSnap, f32, f32)> = view
+        let mut flowers: Vec<(&ClientHazardSnap, f64, f32)> = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab.starts_with("flower_cave"))
             .filter_map(|h| {
                 let vis_r = (h.radius * 0.75 - 0.5).max(0.0);
-                let d = (h.x - p.x).hypot(h.z - p.z);
-                (vis_r > 0.5 && d <= 18.0).then_some((h, d, vis_r))
+                let dx = f64::from(h.x) - px_f64;
+                let dz = f64::from(h.z) - pz_f64;
+                let d = (dx * dx + dz * dz).sqrt();
+                (f64::from(vis_r) > 0.5_f64 && d <= 18.0_f64).then_some((h, d, vis_r))
             })
             .collect();
         flowers.sort_by(|(_, da, _), (_, db, _)| da.total_cmp(db));
@@ -2500,16 +2528,20 @@ impl AgV2ObsTracker {
         }
 
         // 7. Ground torches K=4 × 4 (`156..172`)
-        let mut torches: Vec<(&ClientHazardSnap, f32)> = view
+        let mut torches: Vec<(&ClientHazardSnap, f64)> = view
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "torch")
-            .map(|h| (h, (h.x - p.x).hypot(h.z - p.z)))
+            .map(|h| {
+                let dx = f64::from(h.x) - px_f64;
+                let dz = f64::from(h.z) - pz_f64;
+                (h, (dx * dx + dz * dz).sqrt())
+            })
             .collect();
         torches.sort_by(|(_, da), (_, db)| da.total_cmp(db));
         let mut has_near_torch = false;
         for (slot, &(tc, td)) in torches.iter().take(4).enumerate() {
-            if tc.is_active_or_landed && td <= 3.2 {
+            if tc.is_active_or_landed && td <= 3.2_f64 {
                 has_near_torch = true;
             }
             let base = 156 + slot * 4;
@@ -2533,7 +2565,9 @@ impl AgV2ObsTracker {
             out_obs[191] = (chest.x - p.x) / 25.0;
             out_obs[192] = (chest.z - p.z) / 25.0;
             out_obs[193] = f32::from(chest_clear);
-            if chest_clear && (chest.x - p.x).hypot(chest.z - p.z) <= 2.8 {
+            let cdx = f64::from(chest.x) - px_f64;
+            let cdz = f64::from(chest.z) - pz_f64;
+            if chest_clear && (cdx * cdx + cdz * cdz).sqrt() <= 2.8_f64 {
                 can_open_chest = true;
             }
         }
@@ -2549,7 +2583,7 @@ impl AgV2ObsTracker {
         // Exact canonical 18-verb mask (`ag_lua_runtime.lua` lines 2240..2325)
         let can_inv = !p_busy;
         let can_item = !p_busy && !p.attacking;
-        let near_gl = lanterns.iter().any(|(_, d)| *d <= 3.2);
+        let near_gl = lanterns.iter().any(|(_, d)| *d <= 3.2_f64);
         let rope_cnt: u32 = p
             .inv
             .items

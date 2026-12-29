@@ -464,6 +464,9 @@ impl UserData for EntityProxy {
                     let mut anim = dst_anim::AnimState::new();
                     anim.update_facing(rec.rotation_deg, to_anim_facing_model(rec.facing_model));
                     rec.anim_state = Some(anim);
+                    // Clear raw build/skin byte caches whenever AnimState is replaced (`F-079`).
+                    rec.anim_build_raw.clear();
+                    rec.anim_skin_raw.clear();
                 }
             }
             let ud = lua.create_userdata(AnimStateProxy {

@@ -759,8 +759,8 @@ pub fn translate_ag_action(
 
 fn resolve_lantern_refuel_rpc(
     view: &ZeroCheatView,
-    max_ground_dist: f32,
-    min_ground_radius: f32,
+    max_ground_dist: f64,
+    min_ground_radius: f64,
     primary_only: bool,
 ) -> Result<ClientRpc, RlError> {
     if !view.can_use_item() {

@@ -483,6 +483,30 @@ pub fn boot_world_runtime(
             return userid
         end
 
+        local function require_owned_player_userid(op_name, player)
+            if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
+                error(op_name .. " called with invalid player entity in headless dst-sim")
+            end
+            if player.Network == nil or player.Network.GetUserID == nil then
+                error(op_name .. " requires a networked player entity in headless dst-sim")
+            end
+            local native_uid = player.Network:GetUserID()
+            if type(native_uid) ~= "string" or #native_uid == 0 then
+                error(op_name .. " rejected player entity with no active native userid binding in headless dst-sim")
+            end
+            if player.userid ~= native_uid then
+                error(op_name .. " rejected stale or mismatched Lua player.userid '" .. tostring(player.userid) .. "' (native='" .. native_uid .. "')")
+            end
+            local client = TheNet ~= nil and TheNet:GetClientTableForUser(native_uid) or nil
+            if client == nil then
+                error(op_name .. " rejected unregistered userid '" .. native_uid .. "' in headless dst-sim")
+            end
+            if tostring(client.netid) ~= tostring(player.Network:GetNetworkID()) then
+                error(op_name .. " rejected entity whose NetworkID does not own active registration for '" .. native_uid .. "'")
+            end
+            return native_uid
+        end
+
         -- Back `TheNet:SerializeUserSession` / `TheNet:DeleteUserSession` with real in-memory
         -- per-user session persistence so both direct calls and `scripts/networking.lua` persist
         -- non-empty serialized save records and fail loudly on invalid/unregistered identities (`F-070`).
@@ -523,18 +547,12 @@ pub fn boot_world_runtime(
             end
         end
 
-        function DeleteUserSession(player)
-            if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
-                error("DeleteUserSession called with invalid player entity in headless dst-sim")
-            end
-            local uid = require_registered_userid("DeleteUserSession", player.userid)
+        local function strict_delete_user_session(player)
+            local uid = require_owned_player_userid("DeleteUserSession", player)
             TheNet:DeleteUserSession(uid)
         end
-        function SerializeUserSession(player, isnewspawn)
-            if type(player) ~= "table" or not player.IsValid or not player:IsValid() then
-                error("SerializeUserSession called with invalid player entity in headless dst-sim")
-            end
-            local uid = require_registered_userid("SerializeUserSession", player.userid)
+        local function strict_serialize_user_session(player, isnewspawn)
+            local uid = require_owned_player_userid("SerializeUserSession", player)
             local record = player:GetSaveRecord()
             local data = DataDumper(record, nil, BRANCH ~= "dev")
             if type(data) ~= "string" or #data == 0 then
@@ -542,6 +560,19 @@ pub fn boot_world_runtime(
             end
             local meta = DataDumper({ character = player.prefab }, nil, BRANCH ~= "dev")
             TheNet:SerializeUserSession(uid, data, isnewspawn == true, player.player_classified and player.player_classified.entity or nil, meta)
+        end
+        DeleteUserSession = strict_delete_user_session
+        SerializeUserSession = strict_serialize_user_session
+        -- Ensure lazy `require("networking")` (pulled in by player HUD/screens) cannot clobber
+        -- our native entity-ownership checks on `DeleteUserSession` / `SerializeUserSession` (`F-070`).
+        local orig_require = require
+        function require(modname)
+            local res = orig_require(modname)
+            if modname == "networking" then
+                DeleteUserSession = strict_delete_user_session
+                SerializeUserSession = strict_serialize_user_session
+            end
+            return res
         end
         function GetNewDeathAnnouncementString() return "" end
         function GetNewRezAnnouncementString() return "" end

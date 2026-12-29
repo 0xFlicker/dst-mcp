@@ -15,6 +15,8 @@ pub const MAX_SCRIPT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 /// Maximum ZIP Central Directory byte length read during raw pre-validation (`32 MiB`).
 const MAX_CENTRAL_DIR_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum ZIP64 EOCD `record_size` permitted before `ZipArchive::new` (`64 KiB`, `F-025`).
+const MAX_ZIP64_EOCD_RECORD_SIZE: u64 = 64 * 1024;
 /// Cap on untrusted ZIP header `size()` used solely as an initial `Vec` allocation hint.
 const INITIAL_BUF_CAP_HINT: usize = 256 * 1024;
 
@@ -189,25 +191,34 @@ struct RawCdSummary {
     cd_start: u64,
     archive_offset: u64,
     min_cd_region_start: u64,
+    masked_cd_region: Vec<u8>,
     zip_end: u64,
     total_entries: usize,
     entries: Vec<RawCdEntry>,
 }
 
-/// Reader wrapper that pins `ZipArchive::new` strictly to the pre-validated Central Directory
-/// region `[min_cd_region_start .. zip_end)` while `cd_only_phase` is `true` (`F-025`).
+/// Reader wrapper that pins `ZipArchive::new` strictly to the pre-validated, sanitized Central
+/// Directory slice `[min_cd_region_start .. zip_end)` while `cd_only_phase` is `true` (`F-025`).
 ///
-/// Any bytes below `min_cd_region_start` read as `0x00` during `ZipArchive::new` (and `SeekFrom::End`
-/// stops at `zip_end`), making it physically impossible for `zip 7.4.0`'s retry loop (`read.rs:683`)
-/// to locate or allocate an earlier unvalidated directory! Once `ZipArchive::new` succeeds and its
-/// `central_directory_start()` and per-entry offsets are cross-checked, `cd_only_phase` is flipped
-/// to `false` so local file payloads read normally.
+/// During `cd_only_phase`:
+/// - Virtual EOF is clamped to `zip_end`.
+/// - All bytes below `min_cd_region_start` read as `0x00`.
+/// - Bytes in `[min_cd_region_start .. zip_end)` are served directly from the validated in-memory
+///   `masked_cd_region` (where all CD entry comments, ZIP64 extensible data sectors, and EOCD
+///   archive comments have been zeroed and verified to contain `EOCD_SIG` at `eocd_abs` ONLY).
+///
+/// This makes it impossible for `zip 7.4.0`'s retry loop (`read.rs:683-741`) to discover or
+/// allocate any earlier or embedded End of Central Directory before our identity checks run.
+/// Once `ZipArchive::new` succeeds and its `central_directory_start()`, `offset()`, and per-entry
+/// offsets match 1-to-1, `cd_only_phase` is flipped to `false` so local file payloads read from disk.
 struct CdPinnedReader {
     inner: File,
     min_cd_region_start: u64,
+    masked_cd_region: Vec<u8>,
     zip_end: u64,
     file_len: u64,
     pos: u64,
+    inner_synced: bool,
     cd_only_phase: Rc<Cell<bool>>,
 }
 
@@ -215,17 +226,24 @@ impl CdPinnedReader {
     fn new(
         mut inner: File,
         min_cd_region_start: u64,
+        masked_cd_region: Vec<u8>,
         zip_end: u64,
         file_len: u64,
         cd_only_phase: Rc<Cell<bool>>,
     ) -> io::Result<Self> {
+        debug_assert_eq!(
+            min_cd_region_start + masked_cd_region.len() as u64,
+            zip_end
+        );
         inner.seek(SeekFrom::Start(0))?;
         Ok(Self {
             inner,
             min_cd_region_start,
+            masked_cd_region,
             zip_end,
             file_len,
             pos: 0,
+            inner_synced: true,
             cd_only_phase,
         })
     }
@@ -247,14 +265,34 @@ impl Read for CdPinnedReader {
             return Ok(0);
         }
         let max_n = ((limit - self.pos) as usize).min(buf.len());
-        let start_pos = self.pos;
+
+        if self.cd_only_phase.get() {
+            self.inner_synced = false;
+            let mut written = 0usize;
+            if self.pos < self.min_cd_region_start {
+                let zero_n = ((self.min_cd_region_start - self.pos) as usize).min(max_n);
+                buf[..zero_n].fill(0);
+                self.pos += zero_n as u64;
+                written += zero_n;
+            }
+            if written < max_n {
+                let region_off = (self.pos - self.min_cd_region_start) as usize;
+                let avail = self.masked_cd_region.len().saturating_sub(region_off);
+                let copy_n = (max_n - written).min(avail);
+                buf[written..written + copy_n]
+                    .copy_from_slice(&self.masked_cd_region[region_off..region_off + copy_n]);
+                self.pos += copy_n as u64;
+                written += copy_n;
+            }
+            return Ok(written);
+        }
+
+        if !self.inner_synced {
+            self.inner.seek(SeekFrom::Start(self.pos))?;
+            self.inner_synced = true;
+        }
         let n = self.inner.read(&mut buf[..max_n])?;
         self.pos += n as u64;
-
-        if self.cd_only_phase.get() && start_pos < self.min_cd_region_start {
-            let mask_len = ((self.min_cd_region_start - start_pos) as usize).min(n);
-            buf[..mask_len].fill(0);
-        }
         Ok(n)
     }
 }
@@ -273,9 +311,17 @@ impl Seek for CdPinnedReader {
                 "seek before start of ZIP archive",
             ));
         }
-        let new_pos = self.inner.seek(SeekFrom::Start(target as u64))?;
-        self.pos = new_pos;
-        Ok(new_pos)
+        let target_u64 = target as u64;
+        if self.cd_only_phase.get() {
+            self.pos = target_u64;
+            self.inner_synced = false;
+            Ok(target_u64)
+        } else {
+            let new_pos = self.inner.seek(SeekFrom::Start(target_u64))?;
+            self.pos = new_pos;
+            self.inner_synced = true;
+            Ok(new_pos)
+        }
     }
 }
 
@@ -338,68 +384,103 @@ fn validate_raw_zip_central_directory(
         || cd_size_32 == 0xFFFF_FFFF
         || cd_offset_32 == 0xFFFF_FFFF;
 
-    let (total_entries, cd_size, rel_cd_offset, cd_end_anchor, min_meta_start) = if needs_zip64 {
-        if eocd_abs < 20 {
-            return Err(LuaHostError::InvalidState(
-                "truncated ZIP64 EOCD locator".to_owned(),
-            ));
-        }
-        let loc_off = eocd_abs - 20;
-        file.seek(SeekFrom::Start(loc_off))?;
-        let mut loc = [0u8; 20];
-        file.read_exact(&mut loc)?;
-        if loc[0..4] != ZIP64_LOC_SIG {
-            return Err(LuaHostError::InvalidState(
-                "missing ZIP64 EOCD locator signature".to_owned(),
-            ));
-        }
-        let loc_disk = read_u32_le(&loc, 4);
-        let z64_rel_off = read_u64_le(&loc, 8);
-        let loc_total_disks = read_u32_le(&loc, 16);
-        if loc_disk != 0 || loc_total_disks > 1 {
-            return Err(LuaHostError::InvalidState(
-                "multi-disk ZIP64 archives are not supported".to_owned(),
-            ));
-        }
-        if z64_rel_off.checked_add(56).is_none_or(|end| end > loc_off) {
-            return Err(LuaHostError::InvalidState(
-                "ZIP64 EOCD offset out of bounds".to_owned(),
-            ));
-        }
-        file.seek(SeekFrom::Start(z64_rel_off))?;
-        let mut z64 = [0u8; 56];
-        file.read_exact(&mut z64)?;
-        if z64[0..4] != ZIP64_EOCD_SIG {
-            return Err(LuaHostError::InvalidState(
-                "missing ZIP64 EOCD signature".to_owned(),
-            ));
-        }
-        let disk_num_64 = read_u32_le(&z64, 16);
-        let cd_disk_64 = read_u32_le(&z64, 20);
-        let entries_disk_64 = read_u64_le(&z64, 24);
-        let total = read_u64_le(&z64, 32);
-        let size = read_u64_le(&z64, 40);
-        let offset = read_u64_le(&z64, 48);
-        if disk_num_64 != 0 || cd_disk_64 != 0 || entries_disk_64 != total {
-            return Err(LuaHostError::InvalidState(
-                "multi-disk or inconsistent ZIP64 archives are not supported".to_owned(),
-            ));
-        }
-        (total, size, offset, z64_rel_off, z64_rel_off)
+    // Peek for an optional ZIP64 EOCD Locator immediately preceding EOCD (since `zip 7.4.0`
+    // checks `eocd_abs - 20` for `ZIP64_LOC_SIG` even when 16/32-bit EOCD sentinels are not set).
+    let mut peek_loc = [0u8; 20];
+    let has_z64_locator = if eocd_abs >= 20 {
+        file.seek(SeekFrom::Start(eocd_abs - 20))?;
+        file.read_exact(&mut peek_loc)?;
+        peek_loc[0..4] == ZIP64_LOC_SIG
     } else {
-        if disk_num != 0 || cd_disk != 0 || entries_disk_16 != total_entries_16 {
-            return Err(LuaHostError::InvalidState(
-                "multi-disk or inconsistent ZIP archives are not supported".to_owned(),
-            ));
-        }
-        (
-            total_entries_16 as u64,
-            cd_size_32 as u64,
-            cd_offset_32 as u64,
-            eocd_abs,
-            eocd_abs,
-        )
+        false
     };
+
+    let (total_entries, cd_size, rel_cd_offset, cd_end_anchor, z64_meta) =
+        if needs_zip64 || has_z64_locator {
+            if eocd_abs < 20 || !has_z64_locator {
+                return Err(LuaHostError::InvalidState(
+                    "missing or truncated ZIP64 EOCD locator".to_owned(),
+                ));
+            }
+            let loc_off = eocd_abs - 20;
+            let loc_disk = read_u32_le(&peek_loc, 4);
+            let z64_rel_off = read_u64_le(&peek_loc, 8);
+            let loc_total_disks = read_u32_le(&peek_loc, 16);
+            if loc_disk != 0 || loc_total_disks > 1 {
+                return Err(LuaHostError::InvalidState(
+                    "multi-disk ZIP64 archives are not supported".to_owned(),
+                ));
+            }
+            if z64_rel_off.checked_add(56).is_none_or(|end| end > loc_off) {
+                return Err(LuaHostError::InvalidState(
+                    "ZIP64 EOCD offset out of bounds".to_owned(),
+                ));
+            }
+            file.seek(SeekFrom::Start(z64_rel_off))?;
+            let mut z64 = [0u8; 56];
+            file.read_exact(&mut z64)?;
+            if z64[0..4] != ZIP64_EOCD_SIG {
+                return Err(LuaHostError::InvalidState(
+                    "missing ZIP64 EOCD signature".to_owned(),
+                ));
+            }
+            // Bound ZIP64 `record_size` & extensible data sector BEFORE `zip 7.4.0` `spec.rs:533`
+            // allocates it, and forbid arbitrary unvalidated gaps before the ZIP64 locator (`F-025`).
+            let z64_record_size = read_u64_le(&z64, 4);
+            if z64_record_size < 44 {
+                return Err(LuaHostError::InvalidState(format!(
+                    "ZIP64 EOCD record_size {z64_record_size} is smaller than 44-byte minimum"
+                )));
+            }
+            if z64_record_size > MAX_ZIP64_EOCD_RECORD_SIZE {
+                return Err(LuaHostError::ArchiveLimitExceeded(format!(
+                    "ZIP64 EOCD record_size {z64_record_size} exceeds limit of {MAX_ZIP64_EOCD_RECORD_SIZE} bytes"
+                )));
+            }
+            let z64_total_len = 12u64.checked_add(z64_record_size).ok_or_else(|| {
+                LuaHostError::InvalidState("ZIP64 EOCD record length overflow".to_owned())
+            })?;
+            let z64_end = z64_rel_off.checked_add(z64_total_len).ok_or_else(|| {
+                LuaHostError::InvalidState("ZIP64 EOCD end offset overflow".to_owned())
+            })?;
+            if z64_end != loc_off {
+                return Err(LuaHostError::InvalidState(
+                    "ZIP64 EOCD record length does not meet ZIP64 locator".to_owned(),
+                ));
+            }
+            let disk_num_64 = read_u32_le(&z64, 16);
+            let cd_disk_64 = read_u32_le(&z64, 20);
+            let entries_disk_64 = read_u64_le(&z64, 24);
+            let total = read_u64_le(&z64, 32);
+            let size = read_u64_le(&z64, 40);
+            let offset = read_u64_le(&z64, 48);
+            if disk_num_64 != 0 || cd_disk_64 != 0 || entries_disk_64 != total {
+                return Err(LuaHostError::InvalidState(
+                    "multi-disk or inconsistent ZIP64 archives are not supported".to_owned(),
+                ));
+            }
+            let extensible_len = (z64_total_len - 56) as usize;
+            (
+                total,
+                size,
+                offset,
+                z64_rel_off,
+                Some((z64, extensible_len, peek_loc)),
+            )
+        } else {
+            if disk_num != 0 || cd_disk != 0 || entries_disk_16 != total_entries_16 {
+                return Err(LuaHostError::InvalidState(
+                    "multi-disk or inconsistent ZIP archives are not supported".to_owned(),
+                ));
+            }
+            (
+                total_entries_16 as u64,
+                cd_size_32 as u64,
+                cd_offset_32 as u64,
+                eocd_abs,
+                None,
+            )
+        };
 
     if total_entries > max_entries as u64 {
         return Err(LuaHostError::ArchiveLimitExceeded(format!(
@@ -489,6 +570,9 @@ fn validate_raw_zip_central_directory(
                 "ZIP local header offset points past central directory start".to_owned(),
             ));
         }
+        // Mask CD entry comments to `0x00` in the pinned view so an embedded EOCD signature inside
+        // an entry comment can never be discovered by `zip 7.4.0`'s retry scanner (`F-025`).
+        cd_buf[extra_end..header_end].fill(0);
         cursor = header_end;
 
         if !seen_exact.insert(effective_name.clone()) {
@@ -515,12 +599,57 @@ fn validate_raw_zip_central_directory(
         )));
     }
 
-    let min_cd_region_start = cd_start.min(min_meta_start);
+    // Build the exact contiguous sanitized metadata region `[cd_start .. zip_end)` served to
+    // `ZipArchive::new` during `cd_only_phase` (`F-025`):
+    // - CD entry comments, ZIP64 extensible data sector, and EOCD archive comment are zeroed.
+    // - Verify `EOCD_SIG` occurs at `eocd_abs` ONLY across the entire sanitized region so
+    //   `zip 7.4.0`'s retry loop can never discover or allocate an embedded/nested directory.
+    let z64_bytes = z64_meta
+        .as_ref()
+        .map_or(0usize, |(_, ext_len, _)| 56 + *ext_len + 20);
+    let region_len = cd_buf.len() + z64_bytes + 22 + comment_len as usize;
+    let mut masked_cd_region = Vec::with_capacity(region_len);
+    masked_cd_region.extend_from_slice(&cd_buf);
+    if let Some((z64, ext_len, loc)) = z64_meta {
+        masked_cd_region.extend_from_slice(&z64);
+        masked_cd_region.resize(masked_cd_region.len() + ext_len, 0);
+        masked_cd_region.extend_from_slice(&loc);
+    }
+    let eocd_rel_in_region = masked_cd_region.len();
+    masked_cd_region.extend_from_slice(eocd);
+    masked_cd_region.resize(masked_cd_region.len() + comment_len as usize, 0);
+
+    if cd_start + eocd_rel_in_region as u64 != eocd_abs
+        || cd_start + masked_cd_region.len() as u64 != zip_end
+    {
+        return Err(LuaHostError::InvalidState(
+            "ZIP central directory region bounds inconsistent with EOCD".to_owned(),
+        ));
+    }
+    if masked_cd_region
+        .windows(4)
+        .enumerate()
+        .any(|(idx, w)| idx != eocd_rel_in_region && w == EOCD_SIG)
+    {
+        return Err(LuaHostError::InvalidState(
+            "unexpected embedded ZIP EOCD signature inside central directory region".to_owned(),
+        ));
+    }
+    if z64_meta.is_none()
+        && eocd_rel_in_region >= 20
+        && masked_cd_region[eocd_rel_in_region - 20..eocd_rel_in_region - 16] == ZIP64_LOC_SIG
+    {
+        return Err(LuaHostError::InvalidState(
+            "unexpected ZIP64 locator signature in non-ZIP64 central directory".to_owned(),
+        ));
+    }
+
     Ok((
         RawCdSummary {
             cd_start,
             archive_offset,
-            min_cd_region_start,
+            min_cd_region_start: cd_start,
+            masked_cd_region,
             zip_end,
             total_entries: expected_cap,
             entries,
@@ -583,6 +712,7 @@ impl ScriptsArchive {
         let pinned = CdPinnedReader::new(
             file,
             raw_cd.min_cd_region_start,
+            raw_cd.masked_cd_region,
             raw_cd.zip_end,
             file_len,
             Rc::clone(&cd_only_phase),

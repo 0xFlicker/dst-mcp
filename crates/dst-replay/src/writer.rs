@@ -227,12 +227,14 @@ impl ReplayWriter {
             )));
         }
 
-        // Auto-flush the current chunk BEFORE appending `frame` so every chunk written to disk
-        // strictly fits within `decode_chunk`'s peak live heap budget (including the simultaneous
-        // working copy when `chunk_buf.last()` becomes a non-final cloned frame!).
+        // Auto-flush the current chunk BEFORE appending `frame` using the conservative worst-case
+        // simultaneous live peak (`committed + prev_frame_working + incoming_frame`) so ANY chunk
+        // admitted by `ReplayWriter` is 100% guaranteed to decode under `MAX_CHUNK_DECODED_BYTES`
+        // regardless of delta field replacement order (`F-077`).
         let needed_peak = self
             .chunk_decoded_heap_bytes
-            .saturating_add(self.last_frame_heap_bytes.max(frame_heap));
+            .saturating_add(self.last_frame_heap_bytes)
+            .saturating_add(frame_heap);
         if !self.chunk_buf.is_empty() && needed_peak > self.max_chunk_decoded_bytes {
             if let Err(err) = self.flush_chunk() {
                 self.failed = true;

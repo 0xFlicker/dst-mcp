@@ -382,7 +382,12 @@ impl FastDstPhysics {
     /// Returns separation normal, 3D surface normal, vertical/horizontal penetration, and exact 3D
     /// surface contact points (`pos_a` on `cap`, `pos_b` on `cyl`).
     #[inline]
-    fn detect_cap_vs_cyl(cap: &FastBody, cyl: &FastBody) -> Option<PrimitiveContact> {
+    fn detect_cap_vs_cyl(
+        cap: &FastBody,
+        cyl: &FastBody,
+        w_cap: f32,
+        w_cyl: f32,
+    ) -> Option<PrimitiveContact> {
         let (c_lo, c_hi) = cyl.vertical_core_interval();
         let (s_lo, s_hi) = cap.vertical_core_interval();
         let dx = cap.pos.x - cyl.pos.x;
@@ -410,19 +415,29 @@ impl FastDstPhysics {
                 }
                 let ny = if dy > 0.0 { 1.0 } else { -1.0 };
                 let pen_y = (cap.radius - abs_dy).max(0.0);
-                let pos_cyl = Vec3::new(cap.pos.x, y_c, cap.pos.z);
-                let pos_cap = Vec3::new(cap.pos.x, y_s - ny * cap.radius, cap.pos.z);
-                let n = Vec3::new(0.0, ny, 0.0);
-                return Some(PrimitiveContact {
-                    sep_normal: n,
-                    contact_normal: n,
-                    min_d_xz: 0.0,
-                    pen_y,
-                    pos_a: pos_cap,
-                    pos_b: pos_cyl,
-                });
+                // Do not push a ground-constrained body below Y = 0 if wedged under a low cap
+                let violates_floor = (w_cap > 0.0
+                    && cap.collides_with_ground()
+                    && cap.pos.y + ny * pen_y * w_cap < -CONTACT_TOL)
+                    || (w_cyl > 0.0
+                        && cyl.collides_with_ground()
+                        && cyl.pos.y - ny * pen_y * w_cyl < -CONTACT_TOL);
+                if !violates_floor {
+                    let pos_cyl = Vec3::new(cap.pos.x, y_c, cap.pos.z);
+                    let pos_cap = Vec3::new(cap.pos.x, y_s - ny * cap.radius, cap.pos.z);
+                    let n = Vec3::new(0.0, ny, 0.0);
+                    return Some(PrimitiveContact {
+                        sep_normal: n,
+                        contact_normal: n,
+                        min_d_xz: 0.0,
+                        pen_y,
+                        pos_a: pos_cap,
+                        pos_b: pos_cyl,
+                    });
+                }
             }
-            // Core segment sits vertically inside cylinder barrel -> horizontal side-wall push
+            // Core segment sits vertically inside cylinder barrel (or vertical push blocked by floor)
+            // -> horizontal side-wall push
             let (nx, nz) = if d_xz > 1e-6 {
                 (dx / d_xz, dz / d_xz)
             } else {
@@ -457,16 +472,24 @@ impl FastDstPhysics {
             // Sphere/capsule sitting right on top/bottom cylinder rim within tolerance
             let ny = if dy >= 0.0 { 1.0 } else { -1.0 };
             let pen_y = (cap.radius - abs_dy).max(0.0);
-            let pos_cap = Vec3::new(cap.pos.x, y_s - ny * cap.radius, cap.pos.z);
-            let n = Vec3::new(0.0, ny, 0.0);
-            return Some(PrimitiveContact {
-                sep_normal: n,
-                contact_normal: n,
-                min_d_xz: 0.0,
-                pen_y,
-                pos_a: pos_cap,
-                pos_b: pos_cyl,
-            });
+            let violates_floor = (w_cap > 0.0
+                && cap.collides_with_ground()
+                && cap.pos.y + ny * pen_y * w_cap < -CONTACT_TOL)
+                || (w_cyl > 0.0
+                    && cyl.collides_with_ground()
+                    && cyl.pos.y - ny * pen_y * w_cyl < -CONTACT_TOL);
+            if !violates_floor {
+                let pos_cap = Vec3::new(cap.pos.x, y_s - ny * cap.radius, cap.pos.z);
+                let n = Vec3::new(0.0, ny, 0.0);
+                return Some(PrimitiveContact {
+                    sep_normal: n,
+                    contact_normal: n,
+                    min_d_xz: 0.0,
+                    pen_y,
+                    pos_a: pos_cap,
+                    pos_b: pos_cyl,
+                });
+            }
         }
 
         let n3 = if d_rim > 1e-6 {
@@ -488,9 +511,15 @@ impl FastDstPhysics {
 
     /// Exact 3D primitive contact detection accounting for vertical hemisphere tucking
     /// (`LIVE_DST_MEASUREMENTS.md` §5.4), signed vertical cap depenetration (`F-073`),
-    /// tolerance-aware vertical tangency (`F-027`), and true 3D surface contact points (`F-064`).
+    /// ground-constraint-safe cylinder separation (`F-078`), tolerance-aware vertical tangency
+    /// (`F-027`), and true 3D surface contact points (`F-064`).
     #[inline]
-    fn detect_primitive_contact(a: &FastBody, b: &FastBody) -> Option<PrimitiveContact> {
+    fn detect_primitive_contact(
+        a: &FastBody,
+        b: &FastBody,
+        wa: f32,
+        wb: f32,
+    ) -> Option<PrimitiveContact> {
         let r_sum = a.radius + b.radius;
         if r_sum <= 0.0 {
             return None;
@@ -515,31 +544,48 @@ impl FastDstPhysics {
             }
             let pen_v = (-v_gap).max(0.0);
             let pen_h = (r_sum - d_xz).max(0.0);
-            // Resolve vertically on cap tangency or when vertical overlap is strictly shallower
-            // than horizontal overlap (minimum-translation axis, supporting stacked cylinders under gravity).
-            if v_gap >= -CONTACT_TOL || (d_xz < r_sum && pen_v <= pen_h) {
+            // Vertical cap separation applies on exact cap tangency or genuinely stacked cylinders
+            // (where the upper cylinder's base lies above the lower cylinder's base AND vertical
+            // separation will not drive a ground-constrained body below Y = 0; `F-078`).
+            let stacked_above = if gap_ab > gap_ba {
+                a_lo > b_lo + CONTACT_TOL
+            } else if gap_ba > gap_ab {
+                b_lo > a_lo + CONTACT_TOL
+            } else {
+                false
+            };
+            let wants_vertical = v_gap >= -CONTACT_TOL || (stacked_above && d_xz < r_sum && pen_v <= pen_h);
+            if wants_vertical {
                 let a_above = gap_ab >= gap_ba;
                 let ny = if a_above { 1.0 } else { -1.0 };
-                let (sx, sz) = if d_xz <= 1e-6 {
-                    (a.pos.x, a.pos.z)
-                } else {
-                    let ux = dx / d_xz;
-                    let uz = dz / d_xz;
-                    let lo = (-b.radius).max(d_xz - a.radius);
-                    let hi = b.radius.min(d_xz + a.radius);
-                    let t = 0.5 * (lo + hi);
-                    (b.pos.x + ux * t, b.pos.z + uz * t)
-                };
-                let (ya, yb) = if a_above { (a_lo, b_hi) } else { (a_hi, b_lo) };
-                let n = Vec3::new(0.0, ny, 0.0);
-                return Some(PrimitiveContact {
-                    sep_normal: n,
-                    contact_normal: n,
-                    min_d_xz: 0.0,
-                    pen_y: pen_v,
-                    pos_a: Vec3::new(sx, ya, sz),
-                    pos_b: Vec3::new(sx, yb, sz),
-                });
+                let violates_floor = (wa > 0.0
+                    && a.collides_with_ground()
+                    && a.pos.y + ny * pen_v * wa < -CONTACT_TOL)
+                    || (wb > 0.0
+                        && b.collides_with_ground()
+                        && b.pos.y - ny * pen_v * wb < -CONTACT_TOL);
+                if !violates_floor {
+                    let (sx, sz) = if d_xz <= 1e-6 {
+                        (a.pos.x, a.pos.z)
+                    } else {
+                        let ux = dx / d_xz;
+                        let uz = dz / d_xz;
+                        let lo = (-b.radius).max(d_xz - a.radius);
+                        let hi = b.radius.min(d_xz + a.radius);
+                        let t = 0.5 * (lo + hi);
+                        (b.pos.x + ux * t, b.pos.z + uz * t)
+                    };
+                    let (ya, yb) = if a_above { (a_lo, b_hi) } else { (a_hi, b_lo) };
+                    let n = Vec3::new(0.0, ny, 0.0);
+                    return Some(PrimitiveContact {
+                        sep_normal: n,
+                        contact_normal: n,
+                        min_d_xz: 0.0,
+                        pen_y: pen_v,
+                        pos_a: Vec3::new(sx, ya, sz),
+                        pos_b: Vec3::new(sx, yb, sz),
+                    });
+                }
             }
             let (nx, nz) = if d_xz > 1e-6 {
                 (dx / d_xz, dz / d_xz)
@@ -559,10 +605,10 @@ impl FastDstPhysics {
         }
 
         if is_cyl_b {
-            return Self::detect_cap_vs_cyl(a, b);
+            return Self::detect_cap_vs_cyl(a, b, wa, wb);
         }
         if is_cyl_a {
-            return Self::detect_cap_vs_cyl(b, a).map(|c| PrimitiveContact {
+            return Self::detect_cap_vs_cyl(b, a, wb, wa).map(|c| PrimitiveContact {
                 sep_normal: -c.sep_normal,
                 contact_normal: -c.contact_normal,
                 min_d_xz: c.min_d_xz,
@@ -751,13 +797,14 @@ impl FastDstPhysics {
             _ => {}
         }
 
-        let Some(c) = Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j]) else {
-            return;
-        };
-
         let sum_im = ima + imb;
         let wa = ima / sum_im;
         let wb = imb / sum_im;
+
+        let Some(c) = Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j], wa, wb)
+        else {
+            return;
+        };
 
         let mut moved_i = false;
         let mut moved_j = false;
@@ -780,13 +827,23 @@ impl FastDstPhysics {
                 }
             }
         } else if c.pen_y > 0.0 {
-            // Vertical cap/pole depenetration along `sep_normal.y` (`F-073`)
+            // Vertical cap/pole depenetration along `sep_normal.y` (`F-073`), never below ground
             if wa > 0.0 {
-                self.bodies[i].pos.y += c.sep_normal.y * c.pen_y * wa;
+                let next_y = self.bodies[i].pos.y + c.sep_normal.y * c.pen_y * wa;
+                self.bodies[i].pos.y = if self.bodies[i].collides_with_ground() {
+                    next_y.max(0.0)
+                } else {
+                    next_y
+                };
                 moved_i = true;
             }
             if wb > 0.0 {
-                self.bodies[j].pos.y -= c.sep_normal.y * c.pen_y * wb;
+                let next_y = self.bodies[j].pos.y - c.sep_normal.y * c.pen_y * wb;
+                self.bodies[j].pos.y = if self.bodies[j].collides_with_ground() {
+                    next_y.max(0.0)
+                } else {
+                    next_y
+                };
                 moved_j = true;
             }
         }
@@ -812,7 +869,7 @@ impl FastDstPhysics {
         if self.bodies[i].has_callback || self.bodies[j].has_callback {
             // Recompute exact surface witnesses & 3D normal from post-separation positions (`F-064`)
             let cb_c = if moved_i || moved_j {
-                Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j]).unwrap_or(c)
+                Self::detect_primitive_contact(&self.bodies[i], &self.bodies[j], wa, wb).unwrap_or(c)
             } else {
                 c
             };
