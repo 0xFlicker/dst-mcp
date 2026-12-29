@@ -14,8 +14,10 @@ modifying any v2 files. Extracts:
 
 from __future__ import annotations
 
+import gzip
 import re
 from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
@@ -48,6 +50,41 @@ from .taxonomy import (
     is_tile_passable,
     world_to_tile,
 )
+
+_RE_META_FN = re.compile(
+    r'tablefunctions\["meta_fn"\]\s*=\s*function\(\)\s*return\s*\{(.*?)\}\s*end',
+    re.S,
+)
+_RE_META_INLINE = re.compile(r'savedata\["meta"\]\s*=\s*\{(.*?)\}', re.S)
+_RE_SEED = re.compile(r'\bseed\s*=\s*(?:"([^"]+)"|([0-9]+))')
+
+
+@dataclass
+class ParsedMapV3(ParsedMap):
+    seed: str = ""
+
+
+def parse_save_seed(text: str) -> str:
+    """Extract DST worldgen `meta.seed` from a `0000000002` Lua save file."""
+    for pat in (_RE_META_FN, _RE_META_INLINE):
+        m = pat.search(text)
+        if m:
+            ms = _RE_SEED.search(m.group(1))
+            if ms:
+                return (ms.group(1) or ms.group(2) or "").strip()
+    ms = _RE_SEED.search(text)
+    if ms:
+        return (ms.group(1) or ms.group(2) or "").strip()
+    return ""
+
+
+def read_save_text(save_path: str | Path) -> str:
+    """Read a plain or gzip-compressed (`.gz`) DST save file as UTF-8 text."""
+    p = Path(save_path)
+    if p.suffix.lower() == ".gz":
+        with gzip.open(p, "rt", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    return p.read_text(encoding="utf-8", errors="replace")
 
 
 def _dilate4(mask: np.ndarray, steps: int = 1) -> np.ndarray:
@@ -317,9 +354,10 @@ def _parse_entities_v3(
     return poi_arr, spawn_arr
 
 
-def parse_save_file_v3(save_path: str | Path, shard: Optional[str] = None) -> ParsedMap:
-    """Parse a DST Lua save file (`0000000002`) into a v3 `ParsedMap`."""
-    text = Path(save_path).read_text(encoding="utf-8", errors="replace")
+def parse_save_file_v3(save_path: str | Path, shard: Optional[str] = None) -> ParsedMapV3:
+    """Parse a plain or `.gz` DST Lua save (`0000000002`) into a v3 `ParsedMapV3`."""
+    text = read_save_text(save_path)
+    seed = parse_save_seed(text)
     m_map = _RE_MAP_FN.search(text)
     if not m_map:
         raise ValueError(f"Could not locate map_fn in save file: {save_path}")
@@ -371,7 +409,7 @@ def parse_save_file_v3(save_path: str | Path, shard: Optional[str] = None) -> Pa
                 else gw_rows
             )
 
-    return ParsedMap(
+    return ParsedMapV3(
         shard=spec.shard,
         width=width,
         height=height,
@@ -380,21 +418,24 @@ def parse_save_file_v3(save_path: str | Path, shard: Optional[str] = None) -> Pa
         biomes=biomes,
         poi_coords=poi_coords,
         spawn_tiles=spawn_tiles,
+        seed=seed,
     )
 
 
 def save_parsed_map_v3(parsed: ParsedMap, out_path: str | Path) -> Path:
-    """Write a compressed v3 `.npz` tensor stamped with `TAXONOMY_HASH_V3`."""
+    """Write a compressed v3 `.npz` tensor stamped with `TAXONOMY_HASH_V3` and `seed`."""
     out = Path(out_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     b, h, w = parsed.biomes.shape
     biomes_packed = np.packbits(parsed.biomes.reshape(b, h * w), axis=1)
     roads_packed = np.packbits(parsed.roads.reshape(h * w))
+    seed_str = str(getattr(parsed, "seed", "") or "")
     tmp = out.with_name(out.stem + ".tmp.npz")
     np.savez_compressed(
         tmp,
         shard=np.array(parsed.shard),
         taxonomy_hash=np.array(TAXONOMY_HASH_V3),
+        seed=np.array(seed_str),
         width=np.int32(parsed.width),
         height=np.int32(parsed.height),
         tiles=parsed.tiles,
@@ -408,26 +449,34 @@ def save_parsed_map_v3(parsed: ParsedMap, out_path: str | Path) -> Path:
 
 
 def is_valid_map_file_v3(
-    npz_path: str | Path, expected_shard: str, max_dim: int = PAD_SIZE
+    npz_path: str | Path,
+    expected_shard: str,
+    max_dim: int = PAD_SIZE,
+    *,
+    require_seed: bool = False,
 ) -> bool:
     p = Path(npz_path)
     if not p.is_file():
         return False
     try:
         with np.load(p, allow_pickle=False) as d:
-            return (
-                str(d["shard"]) == expected_shard
-                and str(d["taxonomy_hash"]) == TAXONOMY_HASH_V3
-                and int(d["width"]) <= max_dim
-                and int(d["height"]) <= max_dim
-            )
+            if (
+                str(d["shard"]) != expected_shard
+                or str(d["taxonomy_hash"]) != TAXONOMY_HASH_V3
+                or int(d["width"]) > max_dim
+                or int(d["height"]) > max_dim
+            ):
+                return False
+            if require_seed and ("seed" not in d or not str(d["seed"]).strip()):
+                return False
+            return True
     except Exception:
         return False
 
 
 def load_parsed_map_v3(
     npz_path: str | Path, expected_shard: Optional[str] = None
-) -> ParsedMap:
+) -> ParsedMapV3:
     with np.load(npz_path, allow_pickle=False) as d:
         stored_hash = str(d["taxonomy_hash"]) if "taxonomy_hash" in d else ""
         if stored_hash != TAXONOMY_HASH_V3:
@@ -442,6 +491,7 @@ def load_parsed_map_v3(
             )
         width = int(d["width"])
         height = int(d["height"])
+        seed = str(d["seed"]) if "seed" in d else ""
         tiles = d["tiles"]
         n_pix = height * width
         roads = np.unpackbits(d["roads_packed"])[:n_pix].reshape(height, width)
@@ -449,7 +499,7 @@ def load_parsed_map_v3(
         biomes = np.unpackbits(bp, axis=1)[:, :n_pix].reshape(bp.shape[0], height, width)
         poi_coords = d["poi_coords"]
         spawn_tiles = d["spawn_tiles"]
-    return ParsedMap(
+    return ParsedMapV3(
         shard=shard,
         width=width,
         height=height,
@@ -458,4 +508,5 @@ def load_parsed_map_v3(
         biomes=biomes,
         poi_coords=poi_coords,
         spawn_tiles=spawn_tiles,
+        seed=seed,
     )

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import gzip
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,11 +17,15 @@ import torch
 from ..taxonomy import TAXONOMY_HASH as TAXONOMY_HASH_V2
 from ..unet import MapUNet
 from .fog_sim import DSTMapDatasetV3
+from .generate_maps import extract_from_raw_dir_v3
 from .parse_save import (
     ParsedMap,
+    ParsedMapV3,
     compute_labyrinth_connectivity,
+    is_valid_map_file_v3,
     load_parsed_map_v3,
     parse_save_file_v3,
+    parse_save_seed,
     save_parsed_map_v3,
 )
 from .taxonomy import (
@@ -133,6 +140,66 @@ class TestMapModelV3(unittest.TestCase):
             self.assertIsInstance(loaded, MapUNet)
             with self.assertRaises(ValueError):
                 load_checkpoint_v3(ckpt, device="cpu", expected_shard="caves")
+
+    def test_seed_parsing_and_gzip_raw_reextraction(self) -> None:
+        lua_int_seed = (
+            'tablefunctions["meta_fn"] = function()\n'
+            'return {build_version="768999",seed=1417335538,saveversion=5.27}\nend\n'
+        )
+        lua_str_seed = 'savedata["meta"] = {seed="987654321"}\n'
+        self.assertEqual(parse_save_seed(lua_int_seed), "1417335538")
+        self.assertEqual(parse_save_seed(lua_str_seed), "987654321")
+
+        # Build a minimal valid 8x8 synthetic DST forest save and gzip it
+        tiles = np.full((8, 8), 6, dtype="<u2")
+        tiles_b64 = base64.b64encode(tiles.tobytes()).decode("ascii")
+        synth_lua = (
+            'tablefunctions["meta_fn"] = function()\n'
+            'return {level_id="SURVIVAL_TOGETHER",seed=1417335538}\nend\n'
+            'tablefunctions["map_fn"] = function()\n'
+            f'return {{prefab="forest",width=8,height=8,tiles="{tiles_b64}",roads={{}},topology={{ids={{}},nodes={{}}}}}}\n'
+            'end\n'
+            'savedata["map"] = tablefunctions["map_fn"]()\n'
+            'tablefunctions["ents_livingtree_fn"] = function()\n'
+            'return {{x=0.0,z=0.0}}\nend\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            raw_surf = td_p / "raw" / "surface"
+            raw_surf.mkdir(parents=True)
+            gz_file = raw_surf / "map_00000.lua.gz"
+            with gzip.open(gz_file, "wt", encoding="utf-8") as fh:
+                fh.write(synth_lua)
+
+            # Direct .gz parse
+            pm = parse_save_file_v3(gz_file, shard="surface")
+            self.assertEqual(pm.seed, "1417335538")
+            self.assertEqual(pm.width, 8)
+
+            # Full --from-raw-dir extraction on .lua.gz -> .npz + seeds.jsonl
+            out_dir = td_p / "out"
+            fails = extract_from_raw_dir_v3(td_p / "raw", out_dir, "surface", workers=1)
+            self.assertEqual(fails, 0)
+            npz_path = out_dir / "surface" / "map_00000.npz"
+            self.assertTrue(is_valid_map_file_v3(npz_path, "surface", require_seed=True))
+            loaded = load_parsed_map_v3(npz_path, expected_shard="surface")
+            self.assertEqual(loaded.seed, "1417335538")
+            seeds_lines = (out_dir / "surface" / "seeds.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(seeds_lines), 1)
+            rec = json.loads(seeds_lines[0])
+            self.assertEqual(rec, {"file": "map_00000.npz", "shard": "surface", "seed": "1417335538", "width": 8, "height": 8})
+
+            # Missing-seed npz must fail require_seed=True
+            no_seed_npz = out_dir / "surface" / "no_seed.npz"
+            save_parsed_map_v3(
+                ParsedMapV3(
+                    shard="surface", width=8, height=8, tiles=pm.tiles, roads=pm.roads,
+                    biomes=pm.biomes, poi_coords=pm.poi_coords, spawn_tiles=pm.spawn_tiles, seed=""
+                ),
+                no_seed_npz,
+            )
+            self.assertTrue(is_valid_map_file_v3(no_seed_npz, "surface", require_seed=False))
+            self.assertFalse(is_valid_map_file_v3(no_seed_npz, "surface", require_seed=True))
 
 
 def audit_raw_saves(raw_dir: Path) -> None:
