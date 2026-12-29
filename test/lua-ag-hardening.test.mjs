@@ -1325,6 +1325,28 @@ local fdx, fdz, ok_f = ctrl_mod.pick_passable_flee_bearing(0, 0, -0.707, -0.707,
 assert(ok_f == true, "Must pick a valid passable flee bearing")
 assert(cliff_passable(fdx * 10, fdz * 10) == true, "Must pivot along open chasm shoreline instead of nose-diving into SW void: got " .. fdx .. "," .. fdz)
 
+-- 11. Dark-escape Charlie prevention (Attempt-18 exact state: dropped lantern + tossed torch, can craft torch!)
+local dark_flee_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        hands = "hambat", hands_pct = 0.94, in_light = false, light_val = 0.0, glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 0, can_craft_torch = true },
+    },
+}
+assert(ctrl_mod.eval_dark_escape_light(dark_flee_frame, "evade_and_escape", true) == 17, "Must craft torch (verb 17) when fleeing into darkness with no carried light")
+dark_flee_frame.p.inv.torch_cnt = 1
+assert(ctrl_mod.eval_dark_escape_light(dark_flee_frame, "evade_and_escape", true) == 7, "Must equip newly crafted torch (verb 7) on next tick")
+dark_flee_frame.p.hands = "torch"
+assert(ctrl_mod.eval_dark_escape_light(dark_flee_frame, "evade_and_escape", true) == nil, "Must return nil once torch is equipped")
+local small_bats = {
+    p = { x = 0, z = 0, hp = 80 },
+    mobs = {
+        { prefab = "bat", x = 3, z = 0, targeting = true, hostile = true },
+        { prefab = "bat", x = 4, z = 1, targeting = true, hostile = true },
+    },
+}
+assert(ctrl_mod.has_sleepable_panflute_target(small_bats, 14.5) == false, "Must NOT burn Pan Flute on 1-3 ordinary bats")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

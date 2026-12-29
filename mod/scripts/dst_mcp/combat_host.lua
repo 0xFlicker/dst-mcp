@@ -2274,21 +2274,27 @@ function M.bind(ctx)
             and combat_find_best_armor(player, "head") ~= nil then
             -- Re-equip spare helmet on the run after a Slurper knocks off or breaks worn headgear.
             verb = 3
-        elseif (combat_rl.allow_heal or combat_rl.allow_panflute) and not busy and not active_item and not player:HasTag("attack")
-            and not (verb == 3 or verb == 5 or verb == 13 or verb == 14 or verb == 15 or verb == 16 or verb == 17) then
-            -- Emergency survival floor: eat carried quick-heals (blue_cap/butterflywings/trailmix)
-            -- at <= 55 HP, or play Pan Flute (honoring last-charge reserve) when swarmed by sleepable
-            -- Ruins/Nightmare Monkey/Slurper packs.
-            local hp_rep = player.replica and player.replica.health
-            local hp_now = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
-            if combat_rl.allow_heal and t >= (combat_rl.verb_cd[14] or 0)
-                and hp_now ~= nil and hp_now > 0 and hp_now <= 55
-                and combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20) ~= nil then
-                verb = 14
-            elseif combat_rl.allow_panflute and t >= (combat_rl.verb_cd[16] or 0)
-                and control_mod.eval_emergency_panflute(combat_rl.last_frame, hp_now)
-                and combat_find_inv_best(player, {panflute = 1}, false, ruins.panflute_min_pct(combat_rl)) ~= nil then
-                verb = 16
+        elseif not busy and not active_item and not player:HasTag("attack")
+            and not (verb == 3 or verb == 5 or verb == 6 or verb == 7 or verb == 13 or verb == 17) then
+            -- Charlie prevention & emergency survival floor:
+            -- 1. Never flee or fight into pitch darkness without portable light (equip lantern/torch or craft torch).
+            -- 2. Eat carried quick-heals at <= 55 HP, or play Pan Flute when swarmed by sleepable Ruins packs.
+            local light_verb = control_mod.eval_dark_escape_light(combat_rl.last_frame, combat_rl.mode, combat_rl.allow_craft)
+            if light_verb ~= nil and t >= (combat_rl.verb_cd[light_verb] or 0) then
+                verb = light_verb
+            elseif (combat_rl.allow_heal or combat_rl.allow_panflute)
+                and not (verb == 14 or verb == 15 or verb == 16) then
+                local hp_rep = player.replica and player.replica.health
+                local hp_now = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
+                if combat_rl.allow_heal and t >= (combat_rl.verb_cd[14] or 0)
+                    and hp_now ~= nil and hp_now > 0 and hp_now <= 55
+                    and combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20) ~= nil then
+                    verb = 14
+                elseif combat_rl.allow_panflute and t >= (combat_rl.verb_cd[16] or 0)
+                    and control_mod.eval_emergency_panflute(combat_rl.last_frame, hp_now)
+                    and combat_find_inv_best(player, {panflute = 1}, false, ruins.panflute_min_pct(combat_rl)) ~= nil then
+                    verb = 16
+                end
             end
         end
         -- Never swing a 10-dmg lantern (or bare fists) when carrying a real melee weapon (>= 25 dmg):

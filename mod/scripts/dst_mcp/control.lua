@@ -479,6 +479,7 @@ local function has_sleepable_panflute_target(frame, max_dist)
     if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
     local px, pz = frame.p.x or 0, frame.p.z or 0
     local r2 = (max_dist or 14.5) * (max_dist or 14.5)
+    local bat_cnt = 0
     for _, m in ipairs(frame.mobs or {}) do
         if m and not m.dead and not m.sleeping and not m.noattack then
             local pr = m.prefab
@@ -486,12 +487,37 @@ local function has_sleepable_panflute_target(frame, max_dist)
                 local mx, mz = m.x or 0, m.z or 0
                 local d2 = (mx - px) * (mx - px) + (mz - pz) * (mz - pz)
                 if d2 <= r2 then
-                    return true
+                    if pr == "bat" then
+                        bat_cnt = bat_cnt + 1
+                        if bat_cnt >= 4 then return true end
+                    else
+                        return true
+                    end
                 end
             end
         end
     end
     return false
+end
+
+local function eval_dark_escape_light(frame, mode, allow_craft)
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" or G.type(frame.world) ~= "table" then return nil end
+    local w = frame.world
+    local dark_shard = (w.shard == "caves") or (w.phase == "night" and not w.full_moon)
+    if not dark_shard then return nil end
+    local p = frame.p
+    local inv = G.type(p.inv) == "table" and p.inv or {}
+    local held_light = ((p.hands == "lantern" or p.hands == "torch") and (p.hands_pct == nil or p.hands_pct > 0.01))
+        or p.head == "molehat" or p.body == "yellowamulet" or (p.glow_rem or 0) > 5.0
+    if held_light then return nil end
+    local in_darkness = (p.in_light == false)
+    local dim_flee = (mode == "evade_and_escape") and (in_darkness or (p.light_val ~= nil and p.light_val <= 0.25))
+    if mode == "evade_and_escape" or in_darkness then
+        if inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0.01) then return 6 end
+        if (inv.torch_cnt or 0) > 0 then return 7 end
+        if allow_craft ~= false and inv.can_craft_torch == true and (in_darkness or dim_flee) then return 17 end
+    end
+    return nil
 end
 
 local function pick_passable_flee_bearing(px, pz, away_x, away_z, passable_fn, web_fn, web_pts, mobs, prev_dx, prev_dz)
@@ -674,6 +700,7 @@ DST_MCP_Control = {
     eval_midfight_flee = eval_midfight_flee,
     eval_emergency_panflute = eval_emergency_panflute,
     has_sleepable_panflute_target = has_sleepable_panflute_target,
+    eval_dark_escape_light = eval_dark_escape_light,
     pick_passable_flee_bearing = pick_passable_flee_bearing,
     new = create_control,
     update_non_combat = update_non_combat,
