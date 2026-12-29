@@ -36,6 +36,29 @@ pub enum WorldInput {
     },
 }
 
+impl WorldInput {
+    /// Returns a stable, path-free description safe to store in `.dstreplay` metadata without
+    /// disclosing host filesystem paths, usernames, or `KU_` player filenames (`F-008`).
+    pub fn sanitized_desc(&self) -> String {
+        match self {
+            Self::Source(src) => src.sanitized_desc(),
+            Self::EmptyFlat {
+                shard,
+                width,
+                height,
+                default_tile,
+            } => {
+                let shard_str = match shard {
+                    ShardKind::Surface => "surface",
+                    ShardKind::Caves => "caves",
+                    ShardKind::Arena => "arena",
+                };
+                format!("empty_flat(shard={shard_str},dims={width}x{height},tile={default_tile})")
+            }
+        }
+    }
+}
+
 impl Default for WorldInput {
     fn default() -> Self {
         Self::EmptyFlat {

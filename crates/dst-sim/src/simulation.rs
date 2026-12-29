@@ -271,7 +271,7 @@ impl Simulation {
             let static_world = build_static_world(&st);
             let meta = ReplayMetadata {
                 label: cfg.replay_label.clone(),
-                world_source: format!("{:?}", cfg.world),
+                world_source: cfg.world.sanitized_desc(),
                 shard: shard_to_replay(shard),
                 scenario_id: cfg.scenario_id.clone(),
                 seed: cfg.seed,

@@ -79,6 +79,40 @@ pub enum WorldSource {
     },
 }
 
+impl WorldSource {
+    /// Returns a stable, path-free description safe to embed in `.dstreplay` metadata without
+    /// disclosing host filesystem paths, usernames, or `KU_` player filenames (`F-008`).
+    pub fn sanitized_desc(&self) -> String {
+        match self {
+            Self::DstSave {
+                user_session_path,
+                shard,
+                ..
+            } => {
+                let shard_str = match shard {
+                    ShardKind::Surface => "surface",
+                    ShardKind::Caves => "caves",
+                    ShardKind::Arena => "arena",
+                };
+                format!(
+                    "dst_save(shard={shard_str},has_player_session={})",
+                    user_session_path.is_some()
+                )
+            }
+            Self::MapDatasetNpz { seed, .. } => format!("map_dataset_npz(seed={seed})"),
+            Self::CombatArenaBin {
+                arena_index,
+                scenario_id,
+                seed,
+                ..
+            } => format!(
+                "combat_arena_bin(arena_index={arena_index},scenario={scenario_id},seed={seed})"
+            ),
+            Self::ArenaJson { .. } => "arena_json".to_owned(),
+        }
+    }
+}
+
 /// Canonical entity spawn record produced by any [`WorldSource`] loader.
 #[derive(Clone, Debug)]
 pub struct HydratedEntity {

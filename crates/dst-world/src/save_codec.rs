@@ -358,7 +358,7 @@ pub fn decode_user_session_detailed(raw: &[u8]) -> Result<UserSessionDecoded, Wo
         });
     }
 
-    let recorded_maps = parse_map_explorer_tail(tail_slice);
+    let recorded_maps = parse_map_explorer_tail(tail_slice)?;
     Ok(UserSessionDecoded {
         format_version: version,
         is_compressed,
@@ -394,29 +394,73 @@ pub fn encode_user_session(lua_source: &str, map_explorer_tail: Option<&[u8]>) -
     Ok(out)
 }
 
-fn parse_map_explorer_tail(tail: &[u8]) -> Vec<RecordedSessionMap> {
+fn parse_map_explorer_tail(tail: &[u8]) -> Result<Vec<RecordedSessionMap>, WorldError> {
     // Live layout (#17 §8.3):
     //   01 00 <u8 sid_len> <SID bytes> <u32 BE payload_len> <payload (16B Klei zlib hdr + zlib)>
-    let mut maps = Vec::new();
-    if tail.len() < 8 || tail[0] != 0x01 {
-        return maps;
+    // Strictly requires complete consumption of every record boundary and rejects truncated
+    // headers, truncated payloads, invalid UTF-8 session IDs, and unexpected trailing bytes (`F-007`).
+    if tail.len() < 8 || tail[0] != 0x01 || tail[1] != 0x00 {
+        return Err(WorldError::InvalidUserSession(format!(
+            "malformed MapExplorer tail header (len={}, prefix={:02x?})",
+            tail.len(),
+            &tail[..tail.len().min(4)]
+        )));
     }
+    let mut maps = Vec::new();
     let mut pos = 2usize; // skip 2-byte header (01 00)
     while pos < tail.len() {
+        let rec_idx = maps.len();
+        let rec_start = pos;
         let sid_len = tail[pos] as usize;
         pos += 1;
-        if sid_len == 0 || pos + sid_len + 4 > tail.len() {
-            break;
+        if sid_len == 0 {
+            return Err(WorldError::InvalidUserSession(format!(
+                "MapExplorer record {rec_idx} has zero-length session_id (or unexpected trailing bytes) at tail offset {rec_start}"
+            )));
         }
-        let session_id = String::from_utf8_lossy(&tail[pos..pos + sid_len]).into_owned();
+        let header_end = pos
+            .checked_add(sid_len)
+            .and_then(|p| p.checked_add(4))
+            .ok_or_else(|| {
+                WorldError::InvalidUserSession(format!(
+                    "MapExplorer record {rec_idx} header length overflow at tail offset {rec_start}"
+                ))
+            })?;
+        if header_end > tail.len() {
+            return Err(WorldError::InvalidUserSession(format!(
+                "truncated MapExplorer record {rec_idx} header at tail offset {rec_start}: need {} bytes, only {} remaining",
+                1 + sid_len + 4,
+                tail.len() - rec_start
+            )));
+        }
+        let session_id = std::str::from_utf8(&tail[pos..pos + sid_len])
+            .map_err(|_| {
+                WorldError::InvalidUserSession(format!(
+                    "MapExplorer record {rec_idx} session_id is not valid UTF-8 at tail offset {pos}"
+                ))
+            })?
+            .to_owned();
         pos += sid_len;
         let payload_len = BigEndian::read_u32(&tail[pos..pos + 4]) as usize;
         pos += 4;
-        if pos + payload_len > tail.len() {
-            break;
+        if payload_len == 0 {
+            return Err(WorldError::InvalidUserSession(format!(
+                "MapExplorer record {rec_idx} ({session_id:?}) has zero-length payload"
+            )));
         }
-        let raw_payload = tail[pos..pos + payload_len].to_vec();
-        pos += payload_len;
+        let payload_end = pos.checked_add(payload_len).ok_or_else(|| {
+            WorldError::InvalidUserSession(format!(
+                "MapExplorer record {rec_idx} ({session_id:?}) payload length overflow"
+            ))
+        })?;
+        if payload_end > tail.len() {
+            return Err(WorldError::InvalidUserSession(format!(
+                "truncated MapExplorer record {rec_idx} ({session_id:?}) payload: declared {payload_len} bytes, only {} remaining",
+                tail.len() - pos
+            )));
+        }
+        let raw_payload = tail[pos..payload_end].to_vec();
+        pos = payload_end;
         let inflated_payload = decode_klei_zlib(&raw_payload).ok();
         maps.push(RecordedSessionMap {
             session_id,
@@ -424,7 +468,7 @@ fn parse_map_explorer_tail(tail: &[u8]) -> Vec<RecordedSessionMap> {
             inflated_payload,
         });
     }
-    maps
+    Ok(maps)
 }
 
 fn decode_b64_clean(b64: &str) -> Result<Vec<u8>, WorldError> {

@@ -99,31 +99,59 @@ impl MapExplorer {
     }
 
     /// Mirrors `MapExplorer:RevealArea(x, 0, z)` using `radius` (default `PLAYER_REVEAL_RADIUS = 30.0`).
+    ///
+    /// Computes tile bounds in `f64` clamped strictly to `[0, width - 1] × [0, height - 1]` so
+    /// non-finite or extreme finite coordinates (e.g. `1e30`) can never overflow signed `i32`
+    /// arithmetic (`F-002`).
     pub fn reveal_area(&mut self, map: &WorldMap, world_pos: Vec3, radius: f32) {
-        if !self.enabled || self.width == 0 || self.height == 0 {
+        if !self.enabled
+            || self.width == 0
+            || self.height == 0
+            || !world_pos.x.is_finite()
+            || !world_pos.z.is_finite()
+        {
             return;
         }
-        let r = if radius > 0.0 {
+        let r = if radius.is_finite() && radius > 0.0 {
             radius
         } else {
             PLAYER_REVEAL_RADIUS
         };
-        let (cx, cy) = map.point_to_tile_xy(world_pos.x, world_pos.z);
-        self.mark_visited(cx, cy);
+        let cx_f = (f64::from(world_pos.x) / f64::from(TILE_SCALE)
+            + 0.5
+            + f64::from(map.width) * 0.5)
+            .floor();
+        let cy_f = (f64::from(world_pos.z) / f64::from(TILE_SCALE)
+            + 0.5
+            + f64::from(map.height) * 0.5)
+            .floor();
+        let r_tiles = (f64::from(r) / f64::from(TILE_SCALE)).ceil();
 
-        let r_tiles = (r / TILE_SCALE).ceil() as i32;
-        let r2 = r * r;
-        for dy in -r_tiles..=r_tiles {
-            for dx in -r_tiles..=r_tiles {
-                let tx = cx + dx;
-                let ty = cy + dy;
-                if self.idx(tx, ty).is_none() {
-                    continue;
-                }
+        let w_max = (self.width - 1) as f64;
+        let h_max = (self.height - 1) as f64;
+        if cx_f >= 0.0 && cx_f <= w_max && cy_f >= 0.0 && cy_f <= h_max {
+            self.mark_visited(cx_f as i32, cy_f as i32);
+        }
+
+        let min_x_f = (cx_f - r_tiles).max(0.0);
+        let max_x_f = (cx_f + r_tiles).min(w_max);
+        let min_y_f = (cy_f - r_tiles).max(0.0);
+        let max_y_f = (cy_f + r_tiles).min(h_max);
+        if min_x_f > max_x_f || min_y_f > max_y_f {
+            return;
+        }
+        let min_x = min_x_f as i32;
+        let max_x = max_x_f as i32;
+        let min_y = min_y_f as i32;
+        let max_y = max_y_f as i32;
+
+        let r2 = f64::from(r) * f64::from(r);
+        for ty in min_y..=max_y {
+            for tx in min_x..=max_x {
                 let tc = map.tile_center(tx, ty);
-                let dist2 = (tc.x - world_pos.x) * (tc.x - world_pos.x)
-                    + (tc.z - world_pos.z) * (tc.z - world_pos.z);
-                if dist2 <= r2 {
+                let dx = f64::from(tc.x) - f64::from(world_pos.x);
+                let dz = f64::from(tc.z) - f64::from(world_pos.z);
+                if dx * dx + dz * dz <= r2 {
                     self.reveal_tile(tx, ty);
                 }
             }

@@ -541,18 +541,23 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 sum.lightweight_records,
             );
             println!(
-                "  player_session: loaded={} prefab={} recorded_maps={}/{} inflated_bytes={} restored_fog_tiles={} seeable_tiles={}->{}",
+                "  player_session: loaded={} identity_verified={} prefab={} spawned={} hp_restored={} saved_ghost={} recorded_maps={}/{} unmatched_maps={} inflated_bytes={} restored_fog_tiles={} seeable_tiles={}->{}",
                 sum.player_session_loaded,
+                sum.player_session_identity_verified,
                 sum.player_prefab.as_deref().unwrap_or("-"),
+                sum.spawned_prefab,
+                sum.player_hp_restored,
+                sum.player_saved_is_ghost,
                 sum.recorded_maps_matched,
                 sum.recorded_maps_total,
+                sum.recorded_maps_unmatched,
                 sum.recorded_map_inflated_bytes,
                 sum.restored_fog_tiles,
                 sum.seeable_tiles_start,
                 sum.seeable_tiles_end,
             );
             println!(
-                "  wilson: pos=({:.2},{:.2},{:.2})->({:.2},{:.2},{:.2}) hp={:.1}->{:.1} lantern={}",
+                "  wilson: pos=({:.2},{:.2},{:.2})->({:.2},{:.2},{:.2}) hp={:.1}->{:.1} lantern={} lantern_light_guid={}",
                 sum.player_start_pos[0],
                 sum.player_start_pos[1],
                 sum.player_start_pos[2],
@@ -562,6 +567,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 sum.player_start_hp,
                 sum.player_end_hp,
                 sum.lantern_equipped,
+                sum.lantern_light_guid
+                    .map(|g| g.0.to_string())
+                    .unwrap_or_else(|| "-".to_owned()),
             );
             if let Some(ref rpath) = sum.replay_path {
                 println!("  replay: {}", rpath.display());

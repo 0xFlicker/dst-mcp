@@ -1400,3 +1400,122 @@ fn test_f036_pathfinder_avoids_wide_creep_in_direct_and_smoothed_paths() {
     assert_eq!(pf.status(h_ignore), STATUS_FOUNDPATH);
     assert_eq!(pf.result(h_ignore).unwrap().len(), 2);
 }
+
+#[test]
+fn test_f002_map_explorer_reveal_area_handles_nonfinite_and_extreme_coords_without_overflow() {
+    let map = WorldMap::new(32, 32, world_tiles::GRASS);
+    let mut explorer = MapExplorer::new(32, 32);
+
+    for pos in [
+        Vec3::new(f32::NAN, 0.0, 0.0),
+        Vec3::new(0.0, 0.0, f32::NAN),
+        Vec3::new(f32::INFINITY, 0.0, 0.0),
+        Vec3::new(f32::NEG_INFINITY, 0.0, 0.0),
+        Vec3::new(1e30, 0.0, -1e30),
+        Vec3::new(f32::MAX, 0.0, f32::MIN),
+        Vec3::new(1000.0, 0.0, 1000.0),
+    ] {
+        explorer.reveal_area(&map, pos, 30.0);
+    }
+    assert_eq!(
+        explorer.get_seeable_tile_count(),
+        0,
+        "out-of-bounds/non-finite reveal_area calls must neither panic nor reveal tiles"
+    );
+
+    // Extreme radius at valid center must clamp cleanly to the full 32x32 grid without overflow.
+    explorer.reveal_area(&map, Vec3::ZERO, 1e30);
+    assert_eq!(explorer.get_seeable_tile_count(), 32 * 32);
+}
+
+#[test]
+fn test_f007_user_session_strict_map_explorer_tail_rejects_truncation_and_trailing_bytes() {
+    let lua_src = r#"return {x=0,z=0,prefab="wilson"}"#;
+    let fake_rle = vec![0x03, 0x02, 0xFF, 0x00, 0x01, 0x02, 0x03, 0x04];
+    let klei_blob = save_codec::encode_klei_zlib(&fake_rle).unwrap();
+    let sid1 = b"0790DA0FE5A8ADAD";
+
+    let mut base_tail = Vec::new();
+    base_tail.extend_from_slice(&[0x01, 0x00, sid1.len() as u8]);
+    base_tail.extend_from_slice(sid1);
+    base_tail.extend_from_slice(&(klei_blob.len() as u32).to_be_bytes());
+    base_tail.extend_from_slice(&klei_blob);
+
+    // Valid single-record baseline succeeds cleanly.
+    let enc_ok = save_codec::encode_user_session(lua_src, Some(&base_tail)).unwrap();
+    let det_ok = save_codec::decode_user_session_detailed(&enc_ok).unwrap();
+    assert_eq!(det_ok.recorded_maps.len(), 1);
+
+    // 1. Valid record 0 followed by truncated record 1 session-ID header.
+    let mut trunc_sid = base_tail.clone();
+    trunc_sid.extend_from_slice(&[16u8, b'A', b'B', b'C']);
+    let enc_trunc_sid = save_codec::encode_user_session(lua_src, Some(&trunc_sid)).unwrap();
+    let err = save_codec::decode_user_session_detailed(&enc_trunc_sid).unwrap_err();
+    assert!(
+        matches!(err, dst_world::WorldError::InvalidUserSession(ref m) if m.contains("truncated MapExplorer record 1 header")),
+        "expected truncated record 1 header error, got: {err:?}"
+    );
+
+    // 2. Valid record 0 followed by truncated record 1 payload bytes.
+    let mut trunc_payload = base_tail.clone();
+    trunc_payload.push(4);
+    trunc_payload.extend_from_slice(b"SID2");
+    trunc_payload.extend_from_slice(&50u32.to_be_bytes());
+    trunc_payload.extend_from_slice(&[1, 2, 3, 4]);
+    let enc_trunc_payload =
+        save_codec::encode_user_session(lua_src, Some(&trunc_payload)).unwrap();
+    let err = save_codec::decode_user_session_detailed(&enc_trunc_payload).unwrap_err();
+    assert!(
+        matches!(err, dst_world::WorldError::InvalidUserSession(ref m) if m.contains("truncated MapExplorer record 1") && m.contains("payload")),
+        "expected truncated record 1 payload error, got: {err:?}"
+    );
+
+    // 3. Valid record 0 followed by unexpected trailing bytes (zero sid_len or garbage).
+    for trailing in [&[0x00u8][..], &[0xFF, 0xFE][..]] {
+        let mut with_trailing = base_tail.clone();
+        with_trailing.extend_from_slice(trailing);
+        let enc_tr = save_codec::encode_user_session(lua_src, Some(&with_trailing)).unwrap();
+        let err = save_codec::decode_user_session_detailed(&enc_tr).unwrap_err();
+        assert!(
+            matches!(err, dst_world::WorldError::InvalidUserSession(_)),
+            "expected InvalidUserSession for trailing {trailing:02x?}, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn test_f008_world_source_sanitized_desc_never_exposes_paths_or_account_ids() {
+    let sources = [
+        WorldSource::DstSave {
+            snapshot_path: PathBuf::from("/private/secret_user/Master/0000000012"),
+            user_session_path: Some(PathBuf::from("/private/secret_user/KU_12345abc/0000000012")),
+            shard: ShardKind::Surface,
+        },
+        WorldSource::MapDatasetNpz {
+            npz_path: PathBuf::from("/private/secret_user/map_00000.npz"),
+            seed: 7,
+        },
+        WorldSource::CombatArenaBin {
+            bin_path: PathBuf::from("/private/secret_user/arenas.bin"),
+            arena_index: 2,
+            scenario_id: "spider_1v1".to_owned(),
+            seed: 9,
+        },
+        WorldSource::ArenaJson {
+            json_path: PathBuf::from("/private/secret_user/arena.json"),
+        },
+    ];
+    for src in &sources {
+        let desc = src.sanitized_desc();
+        for forbidden in ["secret_user", "KU_12345abc", "/private", "0000000012", ".npz", ".bin", ".json"] {
+            assert!(
+                !desc.contains(forbidden),
+                "sanitized_desc leaked {forbidden:?} in {desc:?}"
+            );
+        }
+    }
+    assert_eq!(
+        sources[0].sanitized_desc(),
+        "dst_save(shard=surface,has_player_session=true)"
+    );
+}

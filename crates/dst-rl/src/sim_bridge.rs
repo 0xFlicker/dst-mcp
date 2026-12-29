@@ -2207,9 +2207,24 @@ pub struct DstSaveRunSummary {
     pub full_prefabs: usize,
     pub lightweight_records: usize,
     pub player_session_loaded: bool,
+    /// `true` only when the world snapshot has a non-empty `session_identifier` AND at least one
+    /// `MapExplorer` record in the player file matched it (`F-003`, `F-004`).
+    pub player_session_identity_verified: bool,
+    /// Decoded source prefab from the player session Lua record (e.g. `"wilson"`, `"wendy"`).
     pub player_prefab: Option<String>,
+    /// Actual actor prefab spawned in `Simulation` for read-only inspection (currently `"wilson"`).
+    pub spawned_prefab: String,
+    /// Finite `data.health.health` value decoded from the player session, if present.
+    pub player_saved_hp: Option<f32>,
+    /// `true` when the player session indicates a dead/ghost survivor (`is_ghost == true` or
+    /// `player_saved_hp <= 0.0`). Inspection falls back to a fresh alive Wilson and sets
+    /// `player_hp_restored = false` (`F-012`).
+    pub player_saved_is_ghost: bool,
+    /// `true` when a positive finite saved HP was applied to Wilson (clamped to `maxhealth`).
+    pub player_hp_restored: bool,
     pub recorded_maps_total: usize,
     pub recorded_maps_matched: usize,
+    pub recorded_maps_unmatched: usize,
     pub recorded_map_inflated_bytes: usize,
     pub restored_fog_tiles: u32,
     pub seeable_tiles_start: u32,
@@ -2218,51 +2233,141 @@ pub struct DstSaveRunSummary {
     pub player_end_pos: [f32; 3],
     pub player_start_hp: f32,
     pub player_end_hp: f32,
+    /// Final observed state at the end of the run: `true` iff Wilson's `EQUIPSLOTS.HANDS` holds a
+    /// valid `"lantern"` AND an enabled Rust light emitter with positive radius is attached to
+    /// that lantern (`F-009`).
     pub lantern_equipped: bool,
+    /// Final observed GUID of Wilson's active lantern light emitter (the lantern itself or its
+    /// attached `_light` child), if active (`F-009`).
+    pub lantern_light_guid: Option<Guid>,
     pub ticks_run: u32,
     pub replay_path: Option<PathBuf>,
 }
 
 struct ParsedPlayerMeta {
-    prefab: Option<String>,
+    prefab: String,
+    pos: Option<Vec3>,
     health: Option<f32>,
+    is_ghost: bool,
 }
 
+fn parse_strict_finite_lua_f32(val: &str, field: &str) -> Result<f32, RlError> {
+    let parsed = lua_table::parse_lua_f32(val)
+        .filter(|v| v.is_finite())
+        .ok_or_else(|| {
+            RlError::InvalidArg(format!(
+                "player session field '{field}' must be a finite number, got {val:?}"
+            ))
+        })?;
+    Ok(parsed)
+}
+
+/// Strictly validates a `SerializeUserSession` Lua player record WITHOUT executing Lua (`F-006`).
+///
+/// Requires a single top-level `return { ... }` key-value table with no unexpected trailing
+/// tokens, a required non-empty string `prefab`, optional finite `(x, z)` (and optional `y`)
+/// coordinates (rejecting partial or malformed coordinate fields), optional boolean `is_ghost`,
+/// and optional finite `data.health.health`.
 fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlError> {
-    if lua_src.trim().is_empty() {
+    let trimmed = lua_src.trim();
+    if trimmed.is_empty() {
         return Err(RlError::InvalidArg(
             "player session file contains an empty Lua payload".to_owned(),
         ));
     }
-    let open = lua_src.find('{').ok_or_else(|| {
-        RlError::InvalidArg(
-            "player session Lua payload does not contain a valid table".to_owned(),
-        )
-    })?;
-    let (inner, _) = lua_table::extract_balanced_braces(lua_src, open).ok_or_else(|| {
+    let Some(after_kw) = trimmed.strip_prefix("return") else {
+        return Err(RlError::InvalidArg(
+            "player session Lua payload must start with 'return { ... }'".to_owned(),
+        ));
+    };
+    if !after_kw
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_whitespace() || *b == b'{')
+    {
+        return Err(RlError::InvalidArg(
+            "player session Lua payload must start with 'return { ... }'".to_owned(),
+        ));
+    }
+    let table_src = after_kw.trim_start();
+    if !table_src.starts_with('{') {
+        return Err(RlError::InvalidArg(
+            "player session Lua payload must return a table literal".to_owned(),
+        ));
+    }
+    let (inner, close_idx) = lua_table::extract_balanced_braces(table_src, 0).ok_or_else(|| {
         RlError::InvalidArg(
             "player session Lua payload has unbalanced table braces".to_owned(),
         )
     })?;
+    let trailing = table_src[close_idx + 1..].trim();
+    if !trailing.is_empty() && trailing != ";" {
+        return Err(RlError::InvalidArg(
+            "player session Lua payload contains unexpected trailing tokens after return table"
+                .to_owned(),
+        ));
+    }
 
-    let mut prefab = None;
-    let mut health = None;
-    for (k, v) in lua_table::iter_top_level_fields(inner) {
+    let items = lua_table::iter_top_level_array_items(inner);
+    if items.is_empty() {
+        return Err(RlError::InvalidArg(
+            "player session Lua table is empty".to_owned(),
+        ));
+    }
+    let fields = lua_table::iter_top_level_fields(inner);
+    if fields.len() != items.len() {
+        return Err(RlError::InvalidArg(
+            "player session Lua table must contain only key=value fields".to_owned(),
+        ));
+    }
+
+    let mut prefab: Option<String> = None;
+    let mut x_val: Option<f32> = None;
+    let mut y_val: Option<f32> = None;
+    let mut z_val: Option<f32> = None;
+    let mut health: Option<f32> = None;
+    let mut is_ghost = false;
+
+    for (k, v) in fields {
         match k {
             "prefab" => {
-                prefab = lua_table::parse_lua_string(v).filter(|s| !s.is_empty());
+                let s = lua_table::parse_lua_string(v)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        RlError::InvalidArg(format!(
+                            "player session field 'prefab' must be a non-empty string literal, got {v:?}"
+                        ))
+                    })?;
+                prefab = Some(s);
             }
-            "data" => {
-                if let Some(data_inner) = lua_table::strip_braces(v) {
-                    for (dk, dv) in lua_table::iter_top_level_fields(data_inner) {
-                        if dk == "health" {
-                            if let Some(hp_inner) = lua_table::strip_braces(dv) {
-                                for (hk, hv) in lua_table::iter_top_level_fields(hp_inner) {
-                                    if hk == "health" {
-                                        health = lua_table::parse_lua_f32(hv)
-                                            .filter(|h| h.is_finite() && *h > 0.0);
-                                    }
-                                }
+            "x" => x_val = Some(parse_strict_finite_lua_f32(v, "x")?),
+            "y" => y_val = Some(parse_strict_finite_lua_f32(v, "y")?),
+            "z" => z_val = Some(parse_strict_finite_lua_f32(v, "z")?),
+            "is_ghost" => {
+                is_ghost = lua_table::parse_lua_bool(v).ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "player session field 'is_ghost' must be a boolean, got {v:?}"
+                    ))
+                })?;
+            }
+            "data" if v.trim() != "nil" => {
+                let data_inner = lua_table::strip_braces(v).ok_or_else(|| {
+                    RlError::InvalidArg(
+                        "player session field 'data' must be a table or nil".to_owned(),
+                    )
+                })?;
+                for (dk, dv) in lua_table::iter_top_level_fields(data_inner) {
+                    if dk == "health" && dv.trim() != "nil" {
+                        let hp_inner = lua_table::strip_braces(dv).ok_or_else(|| {
+                            RlError::InvalidArg(
+                                "player session field 'data.health' must be a table or nil"
+                                    .to_owned(),
+                            )
+                        })?;
+                        for (hk, hv) in lua_table::iter_top_level_fields(hp_inner) {
+                            if hk == "health" && hv.trim() != "nil" {
+                                health =
+                                    Some(parse_strict_finite_lua_f32(hv, "data.health.health")?);
                             }
                         }
                     }
@@ -2271,7 +2376,196 @@ fn parse_and_validate_player_lua(lua_src: &str) -> Result<ParsedPlayerMeta, RlEr
             _ => {}
         }
     }
-    Ok(ParsedPlayerMeta { prefab, health })
+
+    let prefab = prefab.ok_or_else(|| {
+        RlError::InvalidArg(
+            "player session Lua table is missing required string field 'prefab'".to_owned(),
+        )
+    })?;
+
+    let pos = match (x_val, y_val, z_val) {
+        (Some(x), y, Some(z)) => Some(Vec3::new(x, y.unwrap_or(0.0), z)),
+        (None, None, None) => None,
+        _ => {
+            return Err(RlError::InvalidArg(
+                "player session must supply both 'x' and 'z' coordinates together (and never 'y' alone)"
+                    .to_owned(),
+            ));
+        }
+    };
+
+    let is_ghost = is_ghost || health.is_some_and(|h| h <= 0.0);
+    Ok(ParsedPlayerMeta {
+        prefab,
+        pos,
+        health,
+        is_ghost,
+    })
+}
+
+/// Validates that a world spawn position has finite `(x, y, z)` and lies within the map's
+/// `[0..width) × [0..height)` tile bounds (`F-002`).
+fn validate_spawn_pos_in_map(
+    pos: Vec3,
+    map: &dst_world::WorldMap,
+    origin: &str,
+) -> Result<(), RlError> {
+    if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() {
+        return Err(RlError::InvalidArg(format!(
+            "{origin} spawn position has non-finite coordinate(s): ({}, {}, {})",
+            pos.x, pos.y, pos.z
+        )));
+    }
+    let tx_f = (f64::from(pos.x) / f64::from(dst_core::TILE_SCALE)
+        + 0.5
+        + f64::from(map.width) * 0.5)
+        .floor();
+    let ty_f = (f64::from(pos.z) / f64::from(dst_core::TILE_SCALE)
+        + 0.5
+        + f64::from(map.height) * 0.5)
+        .floor();
+    if tx_f < 0.0
+        || ty_f < 0.0
+        || tx_f >= f64::from(map.width)
+        || ty_f >= f64::from(map.height)
+    {
+        return Err(RlError::InvalidArg(format!(
+            "{origin} spawn position ({:.3}, {:.3}, {:.3}) lies outside {}x{} world map bounds",
+            pos.x, pos.y, pos.z, map.width, map.height
+        )));
+    }
+    Ok(())
+}
+
+fn paths_alias_existing_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
+            if ma.dev() == mb.dev() && ma.ino() == mb.ino() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pre-flight no-clobber & read-only input alias protection for `--replay` (`F-001`).
+fn check_replay_destination_no_clobber(
+    dest: &Path,
+    protected_inputs: &[(&str, &Path)],
+) -> Result<(), RlError> {
+    if dest.as_os_str().is_empty() {
+        return Err(RlError::InvalidArg(
+            "replay output path must not be empty".to_owned(),
+        ));
+    }
+    match std::fs::symlink_metadata(dest) {
+        Ok(_) => {
+            for &(label, inp) in protected_inputs {
+                if paths_alias_existing_file(dest, inp) {
+                    return Err(RlError::InvalidArg(format!(
+                        "replay output path {} aliases read-only input {label} ({}); refusing to overwrite",
+                        dest.display(),
+                        inp.display()
+                    )));
+                }
+            }
+            Err(RlError::InvalidArg(format!(
+                "replay output path {} already exists (refusing to overwrite; choose a new path)",
+                dest.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(RlError::io(dest, e)),
+    }
+}
+
+/// Exclusively created private staging directory for failure-safe, atomic, no-clobber replay
+/// publishing (`F-001`, `F-005`). Always deletes itself + any unfinalized staged replay on `Drop`.
+struct ReplayStagingGuard {
+    dir: PathBuf,
+    staged_file: PathBuf,
+}
+
+impl ReplayStagingGuard {
+    fn create_for_dest(dest: &Path) -> Result<Self, RlError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !parent.exists() {
+            std::fs::create_dir_all(parent).map_err(|e| RlError::io(parent, e))?;
+        }
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+
+        for _ in 0..64 {
+            let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".dst_replay_stage_{pid}_{nanos}_{seq}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&candidate) {
+                Ok(()) => {
+                    let staged_file = candidate.join("replay.dstreplay");
+                    return Ok(Self {
+                        dir: candidate,
+                        staged_file,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(RlError::io(candidate, e)),
+            }
+        }
+        Err(RlError::InvalidArg(format!(
+            "exhausted unique staging directory names under {}",
+            parent.display()
+        )))
+    }
+
+    fn staged_path(&self) -> &Path {
+        &self.staged_file
+    }
+
+    /// Publishes the finalized staged replay at `dest` atomically without clobbering any existing
+    /// file, directory, symlink, or dangling symlink (`hard_link` returns `AlreadyExists`).
+    fn publish_no_clobber(self, dest: &Path) -> Result<(), RlError> {
+        std::fs::hard_link(&self.staged_file, dest).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                RlError::InvalidArg(format!(
+                    "replay output path {} already exists (refusing to overwrite)",
+                    dest.display()
+                ))
+            } else {
+                RlError::io(dest, e)
+            }
+        })
+        // `self` drops here and deletes `self.dir` + `self.staged_file`, leaving only `dest`.
+    }
+}
+
+impl Drop for ReplayStagingGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
 }
 
 fn read_sim_player_pos_and_hp(sim: &Simulation, pg: Guid) -> Result<([f32; 3], f32), RlError> {
@@ -2291,6 +2585,57 @@ fn read_sim_player_pos_and_hp(sim: &Simulation, pg: Guid) -> Result<([f32; 3], f
         )
         .call(pg.0)?;
     Ok(([pos.x, pos.y, pos.z], hp as f32))
+}
+
+/// Observes Wilson's real equipped `"lantern"` in `EQUIPSLOTS.HANDS` AND verifies an enabled Rust
+/// light emitter with positive radius belongs to that lantern (either `lantern.Light`, its
+/// `lantern._light` entity which DST reparents onto `owner` while equipped, or any valid child of
+/// `lantern`) (`F-009`).
+fn observe_wilson_lantern_state(
+    sim: &Simulation,
+    pg: Guid,
+) -> Result<(bool, Option<Guid>), RlError> {
+    let (lantern_guid_raw, child_light_guid_raw): (u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local g = ...
+            local p = Ents[g]
+            if not (p and p:IsValid() and p.components and p.components.inventory) then
+                return 0, 0
+            end
+            local eq = p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+            if eq and eq:IsValid() and eq.prefab == "lantern" then
+                local lg = (eq._light and eq._light:IsValid() and eq._light.GUID) or 0
+                return eq.GUID, lg
+            end
+            return 0, 0
+            "#,
+        )
+        .call(pg.0)?;
+    if lantern_guid_raw == 0 {
+        return Ok((false, None));
+    }
+    let lantern_guid = Guid(lantern_guid_raw);
+    let child_light_guid = (child_light_guid_raw != 0).then_some(Guid(child_light_guid_raw));
+    let st = sim.host().state().borrow();
+    let light_guid = st
+        .lights
+        .emitters()
+        .iter()
+        .find(|em| {
+            em.enabled
+                && em.calculated_radius() > 0.0
+                && (em.guid == lantern_guid
+                    || child_light_guid == Some(em.guid)
+                    || st
+                        .entities
+                        .get(em.guid)
+                        .is_some_and(|r| r.valid && r.parent == Some(lantern_guid)))
+        })
+        .map(|em| em.guid);
+    Ok((light_guid.is_some(), light_guid))
 }
 
 fn sync_enabled_light_emitters(sim: &Simulation) {
@@ -2313,11 +2658,21 @@ fn sync_enabled_light_emitters(sim: &Simulation) {
 }
 
 /// Opens a real DST Overworld or Caves save snapshot (and optional `SerializeUserSession` player
-/// file) strictly read-only, restores any compatible `MapExplorer` fog tiles, hydrates the world
-/// inside `dst_sim::Simulation`, spawns Wilson (with optional lit lantern), advances `cfg.steps`
-/// 30 Hz ticks (with `--steps 0` capturing the initial tick-0 snapshot frame), and optionally
-/// writes a `DSTRPL01` v2 `.dstreplay` ready for `dst-viewer serve`.
+/// file) strictly read-only, validates player & session identity, restores session- and
+/// dimension-matching `MapExplorer` fog tiles, hydrates the world inside `dst_sim::Simulation`,
+/// spawns Wilson (with optional verified lit lantern), advances `cfg.steps` 30 Hz ticks (with
+/// `--steps 0` capturing the initial tick-0 snapshot frame), and atomically publishes any
+/// `DSTRPL01` v2 `.dstreplay` without clobbering existing files or inputs.
 pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary, RlError> {
+    run_dst_save_session_inner(cfg, None)
+}
+
+type PostBootHook<'a> = &'a dyn Fn(&mut Simulation) -> Result<(), RlError>;
+
+fn run_dst_save_session_inner(
+    cfg: &DstSaveRunConfig,
+    post_boot_hook: Option<PostBootHook<'_>>,
+) -> Result<DstSaveRunSummary, RlError> {
     if !matches!(cfg.shard, ShardKind::Surface | ShardKind::Caves) {
         return Err(RlError::InvalidArg(format!(
             "load-save only supports surface or caves shards, got {:?}",
@@ -2331,6 +2686,18 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
         )));
     }
 
+    // F-001: Enforce no-clobber & read-only input alias protection BEFORE opening/creating anything.
+    if let Some(ref replay_dest) = cfg.replay_path {
+        let mut protected: Vec<(&str, &Path)> = vec![
+            ("--save", cfg.save_path.as_path()),
+            ("--scripts-zip", cfg.scripts_zip.as_path()),
+        ];
+        if let Some(ref p) = cfg.player_path {
+            protected.push(("--player", p.as_path()));
+        }
+        check_replay_destination_no_clobber(replay_dest, &protected)?;
+    }
+
     // Read snapshot (+ optional player save) strictly read-only once to obtain exact pre-crop
     // entity count, spawn/player anchor position, and validated player session metadata.
     let mut parsed = load_dst_save(
@@ -2341,15 +2708,21 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
     )
     .map_err(RlError::World)?;
 
+    let session_identifier = parsed.meta.session_identifier.trim().to_owned();
+    let has_snap_sid = !session_identifier.is_empty();
+
     let mut player_prefab: Option<String> = None;
-    let mut saved_player_hp: Option<f32> = None;
+    let mut player_saved_hp: Option<f32> = None;
+    let mut player_saved_is_ghost = false;
+    let mut player_session_identity_verified = false;
+    let mut player_supplied_pos = false;
+
     if cfg.player_path.is_some() {
         let ps = parsed.player_session.as_ref().ok_or_else(|| {
             RlError::InvalidArg("player session could not be decoded".to_owned())
         })?;
+        // F-006: Strict non-executing validation of player Lua structure & fields.
         let meta = parse_and_validate_player_lua(&ps.lua_source)?;
-        player_prefab = meta.prefab;
-        saved_player_hp = meta.health;
         if ps.raw_tail.is_some() && ps.recorded_maps.is_empty() {
             return Err(RlError::InvalidArg(
                 "player session contains an unreadable MapExplorer tail".to_owned(),
@@ -2363,19 +2736,56 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
                 )));
             }
         }
+
+        // F-003 / F-004: Strict session identity check BEFORE accepting player pos/HP/fog!
+        // Never treat an empty snapshot `session_identifier` as matching any fog record.
+        let matched_count = if has_snap_sid {
+            ps.recorded_maps
+                .iter()
+                .filter(|r| !r.session_id.is_empty() && r.session_id == session_identifier)
+                .count()
+        } else {
+            0
+        };
+        if has_snap_sid && !ps.recorded_maps.is_empty() && matched_count == 0 {
+            let found_ids: Vec<&str> = ps
+                .recorded_maps
+                .iter()
+                .map(|r| r.session_id.as_str())
+                .collect();
+            return Err(RlError::InvalidArg(format!(
+                "player session mismatch: snapshot session_identifier is {:?}, but player MapExplorer records belong to {:?} (0 matching records)",
+                session_identifier, found_ids
+            )));
+        }
+        player_session_identity_verified = has_snap_sid && matched_count > 0;
+        player_prefab = Some(meta.prefab);
+        player_saved_hp = meta.health;
+        player_saved_is_ghost = meta.is_ghost;
+        if let Some(ppos) = meta.pos {
+            parsed.spawn_pos = ppos;
+            player_supplied_pos = true;
+        }
     }
 
-    let total_source_entities = parsed.entities.len();
+    // F-002: Validate final spawn position (player-supplied OR fallback portal/world anchor) for
+    // finiteness and XZ tile bounds BEFORE cropping, loading scripts, or creating staging dirs.
     let anchor_pos = parsed.spawn_pos;
-    let session_identifier = parsed.meta.session_identifier.clone();
+    let spawn_origin = if player_supplied_pos {
+        "player session"
+    } else {
+        "world snapshot anchor"
+    };
+    validate_spawn_pos_in_map(anchor_pos, &parsed.map, spawn_origin)?;
 
+    let total_source_entities = parsed.entities.len();
     let sim_population_mode = match cfg.population {
         SavePopulationMode::Roi => {
-            let r2 = cfg.roi_radius * cfg.roi_radius;
+            let r2 = f64::from(cfg.roi_radius) * f64::from(cfg.roi_radius);
             parsed.entities.retain(|e| {
-                let dx = e.x - anchor_pos.x;
-                let dz = e.z - anchor_pos.z;
-                dx * dx + dz * dz <= r2
+                let dx = f64::from(e.x) - f64::from(anchor_pos.x);
+                let dz = f64::from(e.z) - f64::from(anchor_pos.z);
+                dx.is_finite() && dz.is_finite() && dx * dx + dz * dz <= r2
             });
             SimPopulationMode::RoiCrop {
                 center: anchor_pos,
@@ -2388,20 +2798,21 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
 
     let mut loaded = parsed.into_loaded_world();
 
-    // Restore dimension-matching `MapExplorer` fog bitsets from the decoded player session BEFORE
-    // constructing `Simulation` so `ReplayStaticWorld.initial_fog_bitset` starts with the exact
-    // restored fog on tick 0 (and clear `dirty_revealed` so restored tiles are not re-emitted as
-    // duplicate tick-1 `fog_deltas`).
+    // F-003: Import a `MapExplorer` fog record ONLY when snapshot `session_identifier` is
+    // non-empty AND strictly equals `rec.session_id` AND dimensions match. Clear `dirty_revealed`
+    // after restoration so initial fog lives solely in `ReplayStaticWorld.initial_fog_bitset`
+    // (never duplicated in tick-0 or tick-1 `fog_deltas`).
     let mut recorded_maps_total = 0usize;
     let mut recorded_maps_matched = 0usize;
+    let mut recorded_maps_unmatched = 0usize;
     let mut recorded_map_inflated_bytes = 0usize;
     if let Some(ref ps) = loaded.player_session {
         recorded_maps_total = ps.recorded_maps.len();
         for rec in &ps.recorded_maps {
-            let session_matches = session_identifier.is_empty()
-                || rec.session_id.is_empty()
-                || rec.session_id == session_identifier;
+            let session_matches =
+                has_snap_sid && !rec.session_id.is_empty() && rec.session_id == session_identifier;
             if !session_matches {
+                recorded_maps_unmatched += 1;
                 continue;
             }
             recorded_maps_matched += 1;
@@ -2428,12 +2839,22 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
         cfg.shard,
     )?;
 
-    let world_input = WorldInput::Source(WorldSource::DstSave {
+    // F-001 / F-005: Create exclusively owned private staging directory ONLY after all input
+    // validations & script/anim loads pass; publish atomically with no-clobber ONLY after full
+    // simulation + replay finalization succeeds.
+    let staging_guard = match cfg.replay_path {
+        Some(ref dest) => Some(ReplayStagingGuard::create_for_dest(dest)?),
+        None => None,
+    };
+
+    let world_source = WorldSource::DstSave {
         snapshot_path: cfg.save_path.clone(),
         user_session_path: cfg.player_path.clone(),
         shard: cfg.shard,
-    });
-    let world_source_desc = format!("{world_input:?}");
+    };
+    // F-008: Path-free descriptor safe to store in replay metadata (zero paths / usernames / KU_ IDs).
+    let world_source_desc = world_source.sanitized_desc();
+    let world_input = WorldInput::Source(world_source);
     let replay_label = match cfg.shard {
         ShardKind::Caves => "dst_save_caves".to_owned(),
         _ => "dst_save_surface".to_owned(),
@@ -2447,10 +2868,10 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
         population_mode: sim_population_mode,
         ambient_rgb: None,
         auto_reveal_minimap: true,
-        // For `steps > 0`, stream directly through Simulation's native ReplayWriter;
-        // for `steps == 0`, snapshot tick 0 after spawning Wilson + initial vision reveal.
+        // For `steps > 0`, stream into the private staged file via Simulation's native
+        // ReplayWriter; for `steps == 0`, snapshot tick 0 into the staged file after Wilson spawn.
         record_replay: if cfg.steps > 0 {
-            cfg.replay_path.clone()
+            staging_guard.as_ref().map(|g| g.staged_path().to_path_buf())
         } else {
             None
         },
@@ -2460,15 +2881,28 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
     };
 
     let mut sim = Simulation::from_loaded_world(sim_cfg, loaded, scripts, anim_catalog)?;
-    let initial_static_world = if cfg.steps == 0 && cfg.replay_path.is_some() {
+    if let Some(hook) = post_boot_hook {
+        hook(&mut sim)?;
+    }
+
+    let initial_static_world = if cfg.steps == 0 && staging_guard.is_some() {
         Some(build_static_world(&sim.host().state().borrow()))
     } else {
         None
     };
 
     let spawn = sim.world_summary().spawn_pos;
-    let saved_hp_arg: f64 = saved_player_hp.map(f64::from).unwrap_or(-1.0);
-    let wilson_guid: u32 = sim
+    // F-012: Only restore positive saved HP for alive survivors; dead/ghost saves fall back cleanly
+    // to fresh Wilson (150 HP) while transparently reporting `player_saved_is_ghost = true` and
+    // `player_hp_restored = false`.
+    let apply_saved_hp = if !player_saved_is_ghost {
+        player_saved_hp.filter(|h| h.is_finite() && *h > 0.0)
+    } else {
+        None
+    };
+    let saved_hp_arg: f64 = apply_saved_hp.map(f64::from).unwrap_or(-1.0);
+
+    let (wilson_guid, hp_applied): (u32, bool) = sim
         .host()
         .lua()
         .load(
@@ -2477,22 +2911,29 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
             local w = SpawnPrefab("wilson")
             assert(w, "failed to spawn wilson")
             w.Transform:SetPosition(sx, sy, sz)
+            local hp_applied = false
             if saved_hp > 0 and w.components and w.components.health then
                 local max_hp = w.components.health.maxhealth or 150
                 w.components.health:SetCurrentHealth(math.min(saved_hp, max_hp))
+                hp_applied = true
             end
             table.insert(AllPlayers, w)
             ThePlayer = w
             if equip_lantern then
                 local lantern = SpawnPrefab("lantern")
                 assert(lantern, "failed to spawn lantern")
-                w.components.inventory:GiveItem(lantern)
+                assert(w.components.inventory:GiveItem(lantern), "failed to add lantern to Wilson inventory")
                 w.components.inventory:Equip(lantern)
+                local eq = w.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)
+                assert(eq == lantern and eq.prefab == "lantern", "failed to equip lantern in Wilson hands slot")
                 if lantern.components.machine and not lantern.components.machine:IsOn() then
                     lantern.components.machine:TurnOn()
                 end
+                local lit = (lantern.Light and lantern.Light:IsEnabled())
+                    or (lantern._light and lantern._light:IsValid() and lantern._light.Light and lantern._light.Light:IsEnabled())
+                assert(lit, "equipped lantern failed to enable its light emitter")
             end
-            return w.GUID
+            return w.GUID, hp_applied
             "#,
         )
         .call((
@@ -2507,6 +2948,17 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
     sim.set_player_guid(Some(pg));
     sim.wake_entity(pg)?;
     sync_enabled_light_emitters(&sim);
+
+    // F-009: Independently verify equipped lantern + active Rust light emitter right after init.
+    if cfg.equip_lantern {
+        let (init_lit, init_guid) = observe_wilson_lantern_state(&sim, pg)?;
+        if !init_lit || init_guid.is_none() {
+            return Err(RlError::Sim(
+                "equipped lantern does not have an active enabled Rust light emitter after initialization"
+                    .to_owned(),
+            ));
+        }
+    }
 
     let (player_start_pos, player_start_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
     let seeable_tiles_start = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
@@ -2526,7 +2978,9 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
                 map_explorer.reveal_area(map, pos, PLAYER_REVEAL_RADIUS);
             }
         }
-        if let (Some(ref rpath), Some(static_world)) = (&cfg.replay_path, initial_static_world) {
+        if let (Some(guard), Some(dest), Some(static_world)) =
+            (staging_guard, cfg.replay_path.as_deref(), initial_static_world)
+        {
             let frame0 = sim.capture_replay_frame()?;
             let meta = ReplayMetadata {
                 label: replay_label,
@@ -2536,18 +2990,23 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
                 seed: cfg.seed,
                 ..ReplayMetadata::default()
             };
-            let mut writer = ReplayWriter::create(rpath, meta, static_world)?;
+            let mut writer = ReplayWriter::create(guard.staged_path(), meta, static_world)?;
             writer.push_frame(&frame0)?;
             writer.finish()?;
+            guard.publish_no_clobber(dest)?;
         }
     } else {
         for _ in 0..cfg.steps {
             sim.step_tick()?;
         }
         sim.finish_replay()?;
+        if let (Some(guard), Some(dest)) = (staging_guard, cfg.replay_path.as_deref()) {
+            guard.publish_no_clobber(dest)?;
+        }
     }
 
     let (player_end_pos, player_end_hp) = read_sim_player_pos_and_hp(&sim, pg)?;
+    let (lantern_equipped, lantern_light_guid) = observe_wilson_lantern_state(&sim, pg)?;
     let seeable_tiles_end = sim.host().state().borrow().map_explorer.get_seeable_tile_count();
     let ws = sim.world_summary().clone();
 
@@ -2565,9 +3024,15 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
         full_prefabs: ws.hydrated_prefab_count,
         lightweight_records: ws.hydrated_record_count,
         player_session_loaded: cfg.player_path.is_some(),
+        player_session_identity_verified,
         player_prefab,
+        spawned_prefab: "wilson".to_owned(),
+        player_saved_hp,
+        player_saved_is_ghost,
+        player_hp_restored: hp_applied,
         recorded_maps_total,
         recorded_maps_matched,
+        recorded_maps_unmatched,
         recorded_map_inflated_bytes,
         restored_fog_tiles,
         seeable_tiles_start,
@@ -2576,8 +3041,149 @@ pub fn run_dst_save_session(cfg: &DstSaveRunConfig) -> Result<DstSaveRunSummary,
         player_end_pos,
         player_start_hp,
         player_end_hp,
-        lantern_equipped: cfg.equip_lantern,
+        lantern_equipped,
+        lantern_light_guid,
         ticks_run: cfg.steps,
         replay_path: cfg.replay_path.clone(),
     })
+}
+
+#[cfg(test)]
+mod load_save_unit_tests {
+    use super::*;
+
+    struct UnitTempDir(PathBuf);
+
+    impl UnitTempDir {
+        fn create(prefix: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            for _ in 0..64 {
+                let s = SEQ.fetch_add(1, Ordering::Relaxed);
+                let p = std::env::temp_dir().join(format!("{prefix}_{pid}_{nanos}_{s}"));
+                match std::fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("failed creating unit temp dir {}: {e}", p.display()),
+                }
+            }
+            panic!("exhausted unit temp dir names");
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn find_local_scripts_zip() -> Option<PathBuf> {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .parent()?
+            .to_path_buf();
+        [
+            root.join(".local/scripts.zip"),
+            root.join("../dst-mcp/.local/scripts.zip"),
+        ]
+        .into_iter()
+        .find(|p| p.exists())
+    }
+
+    /// Regression for `F-005`: an error occurring AFTER `Simulation::from_loaded_world` opens and
+    /// flushes the streaming replay header MUST NOT create `dest` or leave behind any staging dir.
+    #[test]
+    fn f005_streaming_failure_after_recorder_open_publishes_nothing_and_cleans_staging() {
+        let tmp = UnitTempDir::create("dst_rl_f005_stage");
+        let dest = tmp.0.join("must_not_be_published.dstreplay");
+
+        // 1. Offline staging guard drop-on-error / panic check (always runs).
+        {
+            let guard = ReplayStagingGuard::create_for_dest(&dest).unwrap();
+            let stage_dir = guard.dir.clone();
+            std::fs::write(guard.staged_path(), b"partial unfinalized header").unwrap();
+            assert!(stage_dir.is_dir());
+            drop(guard);
+            assert!(
+                !stage_dir.exists(),
+                "ReplayStagingGuard Drop must remove staging directory"
+            );
+            assert!(
+                !dest.exists(),
+                "dropping ReplayStagingGuard without publish must not create dest"
+            );
+        }
+
+        // 2. Full streaming `Simulation::from_loaded_world` failure right after ReplayWriter::create!
+        let Some(zip_path) = find_local_scripts_zip() else {
+            return;
+        };
+        let tiles = vec![world_tiles::GRASS; 16 * 16];
+        let tiles_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&tiles);
+        let td_b64 = dst_world::save_codec::encode_vrsn_u16_grid(&vec![0u16; 16 * 16]);
+        let lua = format!(
+            r#"local tablefunctions = {{}}
+tablefunctions["meta_fn"] = function() return {{ session_identifier="F005TESTSID00001" }} end
+tablefunctions["map_fn"] = function() return {{
+    prefab="forest", width=16, height=16, has_ocean=true, hideminimap=false,
+    tiles="{tiles_b64}", tiledata="{td_b64}", roads={{}},
+    topology={{ ids={{}}, nodes={{}}, edges={{}}, overrides={{}} }},
+}} end
+tablefunctions["ents_multiplayer_portal_fn"] = function() return {{ {{ x=0.0, y=0.0, z=0.0, id=1 }} }} end
+return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
+"#
+        );
+        let save_path = tmp.0.join("f005_save");
+        std::fs::write(
+            &save_path,
+            dst_world::save_codec::encode_envelope(lua.as_bytes()).unwrap(),
+        )
+        .unwrap();
+
+        let cfg = DstSaveRunConfig {
+            save_path,
+            player_path: None,
+            shard: ShardKind::Surface,
+            scripts_zip: zip_path,
+            data_dir: None,
+            require_real_anims: false,
+            population: SavePopulationMode::Roi,
+            roi_radius: 32.0,
+            steps: 5,
+            seed: 42,
+            equip_lantern: false,
+            replay_path: Some(dest.clone()),
+        };
+
+        let hook = |_sim: &mut Simulation| -> Result<(), RlError> {
+            Err(RlError::Sim("injected post-recorder streaming init failure".to_owned()))
+        };
+        let err = run_dst_save_session_inner(&cfg, Some(&hook)).unwrap_err();
+        assert!(
+            matches!(err, RlError::Sim(ref m) if m.contains("injected post-recorder")),
+            "expected injected failure, got {err:?}"
+        );
+        assert!(
+            !dest.exists(),
+            "F-005: destination replay must NOT exist after post-recorder streaming failure"
+        );
+        let leftover_stages: Vec<_> = std::fs::read_dir(&tmp.0)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".dst_replay_stage_")
+            })
+            .collect();
+        assert!(
+            leftover_stages.is_empty(),
+            "F-005: staging directory must be cleaned up on streaming failure, found: {leftover_stages:?}"
+        );
+    }
 }
