@@ -1412,20 +1412,20 @@ impl WorkerEnv {
 
         let equipped_tool_mask = proj_inv[0].as_ref().map(|w| w.tool_mask).unwrap_or(0);
 
-        // Filter authoritative entities by locked `34.0u` 3D Euclidean sphere + Build 768999
-        // `CanEntitySeePoint` (`F-004`, `F-024`), then sort by engine-native 2-tier priority BEFORE
-        // truncating to 32 slots!
-        let max_range_f64 = f64::from(DEFAULT_ENTITY_OBS_RANGE);
+        // Filter authoritative entities by locked `34.0u` `f64` 3D Euclidean sphere + Build 768999
+        // `CanEntitySeePoint` (`F-004`, `F-024`, `F-054`), then sort by engine-native 2-tier priority
+        // BEFORE truncating to 32 slots!
+        let max_range_sq_f64 =
+            f64::from(DEFAULT_ENTITY_OBS_RANGE) * f64::from(DEFAULT_ENTITY_OBS_RANGE);
         let mut visible: Vec<(u8, f64, u32, ClientEntitySnap)> = Vec::new();
         let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
         let mut hazard_circles: Vec<(f32, f32, f32)> = Vec::new();
         for ae in &self.auth_entities {
             let epos = Vec3::new(ae.snap.x, 0.0, ae.snap.z);
-            let dx = f64::from(epos.x) - f64::from(ppos.x);
-            let dy = f64::from(epos.y) - f64::from(ppos.y);
-            let dz = f64::from(epos.z) - f64::from(ppos.z);
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
-            if dist > max_range_f64 {
+            let dist_sq = ZeroCheatView::dist_sq_3d_f64(
+                ppos.x, ppos.y, ppos.z, epos.x, epos.y, epos.z,
+            );
+            if !dist_sq.is_finite() || dist_sq > max_range_sq_f64 {
                 continue;
             }
             if !ZeroCheatView::can_see_point_for_player(&self.lights, &self.auth_player, epos) {
@@ -1449,7 +1449,7 @@ impl WorkerEnv {
                 snap.primary_kind = PrimaryActionKind::None;
             }
             let tier = ZeroCheatView::entity_priority_tier(&snap);
-            visible.push((tier, dist, snap.guid.0, snap));
+            visible.push((tier, dist_sq, snap.guid.0, snap));
         }
         visible.sort_by(|a, b| {
             a.0.cmp(&b.0)
@@ -1931,6 +1931,9 @@ impl WorkerEnv {
                             None
                         };
                         self.auth_inv[dst] = Some(incoming);
+                        // `F-009`: Build 768999 `SGwilson.lua:11113-11129` `equip`/`unequip` events
+                        // immediately exit `attack` -> `idle` and cancel pending impact, preserving cooldown!
+                        self.cancel_active_attack();
                         if let Some((new_bp_guid, cap)) = new_bp_restore {
                             self.restore_overflow(new_bp_guid, cap);
                         }
@@ -1972,6 +1975,8 @@ impl WorkerEnv {
                                 item.light_active = false;
                                 refresh_inv_actions(&mut item, free);
                                 self.auth_inv[free] = Some(item);
+                                // `F-009`: `SGwilson.lua:11114-11129` `unequip` exits `attack` & cancels impact.
+                                self.cancel_active_attack();
                             }
                         }
                     }
@@ -2029,6 +2034,11 @@ impl WorkerEnv {
                 let mut dropped_item = slot.clone();
                 dropped_item.count = if drop_one { 1 } else { slot.count };
                 self.spawn_dropped_item_entity(dropped_item, dropped_guid);
+                // `F-009`: Dropping an equipped item (`slot < 3`) fires `unequip`, canceling any
+                // pending attack impact & clearing `attacking` while preserving the 12-tick cooldown!
+                if idx < 3 {
+                    self.cancel_active_attack();
+                }
             }
             ClientRpc::ControllerUseItemOnItemFromInvTile {
                 action,
@@ -2681,6 +2691,145 @@ mod tests {
         );
         assert!(cancel_env.auth_player.attacking && !cancel_env.auth_player.busy);
         assert_eq!(cancel_env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+    }
+
+    #[test]
+    fn f009_stationary_equip_unequip_and_drop_cancel_attack_swing_preserving_cooldown() {
+        enum Interruption {
+            UnequipHands,
+            ReplaceWeaponEquip,
+            DropEquippedHands,
+        }
+
+        for (label, kind) in [
+            ("stationary UNEQUIP slot 0", Interruption::UnequipHands),
+            ("stationary EQUIP weapon replacement", Interruption::ReplaceWeaponEquip),
+            ("stationary INV_DROP equipped slot 0", Interruption::DropEquippedHands),
+        ] {
+            let mut env = WorkerEnv::new(
+                0,
+                PoolScenario::SpiderCombat,
+                42,
+                1,
+                200,
+                LatencyConfig::headless_zero(),
+            );
+            env.auth_entities[0].snap.x = 1.5;
+            env.auth_entities[0].snap.z = 0.0;
+            env.auth_entities[0].attack_cd_ticks = 999; // isolate Wilson's swing & reward cleanly
+            let sp_guid = env.auth_entities[0].snap.guid;
+            let axe_guid = env.auth_inv[0].as_ref().unwrap().guid;
+
+            let spare_spear_guid = env.alloc_guid();
+            let mut spear = mk_inv_slot(spare_spear_guid, InvSlotKind::Main, "spear");
+            spear.is_equippable = true;
+            spear.equip_slot = EquipSlotKind::Hands;
+            spear.weapon_dmg = 34.0;
+            spear.weapon_range = 2.0;
+            refresh_inv_actions(&mut spear, 6);
+            env.auth_inv[6] = Some(spear);
+
+            let mut rew = 0.0f32;
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 1.5,
+                    z: 0.0,
+                    target: Some(sp_guid),
+                },
+                &mut rew,
+            );
+            assert!(env.auth_player.attacking && !env.auth_player.busy);
+            for _ in 0..2 {
+                env.advance_combat_and_survival_tick(&mut rew);
+            }
+            assert_eq!(env.player_attack_cd_ticks, 10, "{label}: expected cd=10 at tick 2");
+            assert_eq!(env.auth_entities[0].hp, Some(100.0));
+
+            // Interrupt stationary swing at tick 2 (strictly before tick-8 impact)!
+            match kind {
+                Interruption::UnequipHands => {
+                    env.apply_rpc(
+                        ClientRpc::UseItemFromInvTile {
+                            action: "UNEQUIP".to_owned(),
+                            item_guid: axe_guid,
+                        },
+                        &mut rew,
+                    );
+                    assert!(env.auth_inv[0].is_none());
+                }
+                Interruption::ReplaceWeaponEquip => {
+                    env.apply_rpc(
+                        ClientRpc::UseItemFromInvTile {
+                            action: "EQUIP".to_owned(),
+                            item_guid: spare_spear_guid,
+                        },
+                        &mut rew,
+                    );
+                    assert_eq!(
+                        env.auth_inv[0].as_ref().map(|s| s.guid),
+                        Some(spare_spear_guid)
+                    );
+                }
+                Interruption::DropEquippedHands => {
+                    env.apply_rpc(
+                        ClientRpc::DropItemFromInvTile {
+                            item_guid: axe_guid,
+                            single: false,
+                        },
+                        &mut rew,
+                    );
+                    assert!(env.auth_inv[0].is_none());
+                }
+            }
+            assert!(
+                !env.auth_player.attacking && !env.auth_player.busy,
+                "F-009 ({label}): equip/unequip/drop must exit attack state immediately"
+            );
+            assert_eq!(env.player_attack_impact_ticks, 0);
+            assert_eq!(env.player_attack_state_ticks, 0);
+            assert_eq!(
+                env.player_attack_cd_ticks, 10,
+                "F-009 ({label}): interruption must preserve remaining 12-tick combat cooldown"
+            );
+
+            // Follow-up ATTACK during remaining cooldown MUST be rejected!
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 1.5,
+                    z: 0.0,
+                    target: Some(sp_guid),
+                },
+                &mut rew,
+            );
+            assert!(!env.auth_player.attacking && env.player_attack_impact_ticks == 0);
+
+            // Advance remaining 10 ticks (strictly past former tick-8 impact!): 0 dmg, 0 reward!
+            for _ in 0..10 {
+                env.advance_combat_and_survival_tick(&mut rew);
+            }
+            assert_eq!(
+                env.auth_entities[0].hp,
+                Some(100.0),
+                "F-009 ({label}): canceled swing must deal 0 damage at tick 8+"
+            );
+            assert_eq!(rew, 0.0, "F-009 ({label}): canceled swing must yield 0.0 combat reward");
+            assert_eq!(env.player_attack_cd_ticks, 0);
+
+            // After 12-tick cooldown finishes, a fresh ATTACK is accepted cleanly!
+            env.apply_rpc(
+                ClientRpc::LeftClick {
+                    action: "ATTACK".to_owned(),
+                    x: 1.5,
+                    z: 0.0,
+                    target: Some(sp_guid),
+                },
+                &mut rew,
+            );
+            assert!(env.auth_player.attacking && !env.auth_player.busy);
+            assert_eq!(env.player_attack_impact_ticks, WILSON_ATTACK_IMPACT_TICKS);
+        }
     }
 
     #[test]

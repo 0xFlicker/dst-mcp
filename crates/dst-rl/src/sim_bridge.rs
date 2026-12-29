@@ -317,15 +317,6 @@ fn is_client_attack_anim(anim: &str) -> bool {
         || anim == "leap_attack"
 }
 
-/// Auxiliary engine-derived item capabilities used strictly to compute exact legal `INV_APPLY_*`
-/// masks without hardcoding item names or leaking extra observation dimensions.
-#[derive(Clone, Copy, Debug, Default)]
-struct InvAuxCaps {
-    is_cookable: bool,
-    can_repair: bool,
-    can_be_repaired: bool,
-}
-
 /// Auxiliary engine-derived world entity capabilities used strictly to compute exact legal
 /// `WORLD_*` / `INV_APPLY_WORLD` masks.
 #[derive(Clone, Copy, Debug, Default)]
@@ -382,10 +373,15 @@ fn is_verified_light_owner_prefab(prefab: &str) -> bool {
 ///
 /// # Anti-Cheat Guarantees
 /// - Only reads Wilson's own Build `768999` quantized vitals (`player_classified` integer/temp
-///   buckets, `F-005`), status flags, `has_nightvision` (`molehat`), 32 inventory slots
-///   (`hands`/`head`/`body` + 15 main + 14 overflow, 100-bucket `percentused` / 62-bucket `perish`
-///   quantization), and menu-craftable dynamic recipes (`AllRecipes` + `CRAFTING_FILTERS` +
-///   `builder`, `F-007`, `F-020`).
+///   buckets, `F-005`), status flags, `has_nightvision` (`playervision:HasNightVision()`), 32
+///   inventory slots (`hands`/`head`/`body` + 15 main + 14 overflow, 100-bucket `percentused` /
+///   62-bucket `perish` quantization), and menu-craftable dynamic recipes (`AllRecipes` +
+///   `CRAFTING_FILTERS` + `builder`, `F-007`, `F-020`, `F-052`).
+///   Because authoritative mastersim `inventory_classified`/`container_classified` leave their
+///   construction-time `_busy = true` unset by client net listeners and omit `:IsBusy()`, the
+///   adapter checks `replica.builder:IsBusy()`, `inventory.classified:IsBusy()`,
+///   `overflow.classified:IsBusy()`, and (inside [`run_native_sim_trial`]) in-flight client
+///   inventory/craft RPCs in [`RpcDelayQueue`] (`F-007`).
 /// - Excludes non-networked (`!rec.has_network`), hidden (`!rec.visible`), `INLIMBO`, `CLASSIFIED`,
 ///   `NOCLICK`, `FX`, and `DECOR` entities before any entity record or POI is produced (`F-004`,
 ///   `F-024`).
@@ -407,9 +403,20 @@ fn is_verified_light_owner_prefab(prefab: &str) -> bool {
 pub fn extract_native_zero_cheat_view(
     sim: &Simulation,
     player_guid: Guid,
+    poi_memory: Option<&mut WitnessedPoiMemory>,
+    darkness_ticks: u32,
+    task: TaskConditioning,
+) -> Result<ZeroCheatView, RlError> {
+    extract_native_zero_cheat_view_inner(sim, player_guid, poi_memory, darkness_ticks, task, false)
+}
+
+fn extract_native_zero_cheat_view_inner(
+    sim: &Simulation,
+    player_guid: Guid,
     mut poi_memory: Option<&mut WitnessedPoiMemory>,
     darkness_ticks: u32,
     task: TaskConditioning,
+    pending_inv_op: bool,
 ) -> Result<ZeroCheatView, RlError> {
     let lua = sim.host().lua();
     let st = sim.host().state().borrow();
@@ -851,9 +858,12 @@ pub fn extract_native_zero_cheat_view(
                     has_nightvision = has_nightvision,
                     equip_action = equip_action,
                     use_action = use_action,
-                    is_cookable = (ic.cookable ~= nil),
+                    can_cook_item = (ic.cookable ~= nil),
                     can_repair = (ic.repairer ~= nil),
-                    can_be_repaired = (ic.repairable ~= nil),
+                    is_repairable = (ic.repairable ~= nil),
+                    can_sew = (ic.sewing ~= nil),
+                    is_sewable = (it.HasTag and it:HasTag("needssewing") == true) or false,
+                    can_deploy = (ic.deployable ~= nil),
                 }
             end
 
@@ -961,15 +971,54 @@ pub fn extract_native_zero_cheat_view(
                     return light_fire, tool_weap, armor, struct_surv
                 end
 
+                -- F-007 (R4): Match Build 768999 `builder_replica.lua:440-452` pending classified
+                -- inventory/overflow busy gate (`components/builder.lua` has no `IsBusy` method;
+                -- on mastersim `inventory_classified`/`container_classified` leave raw `_busy=true`
+                -- without registering client `:IsBusy()`, so call `:IsBusy()` ONLY when present
+                -- on `replica.builder`, `inventory.classified`, or `overflow.classified`!).
+                local function is_classified_busy(cl)
+                    if cl == nil then return false end
+                    if cl.IsBusy then
+                        local ok_b, b = pcall(function() return cl:IsBusy() end)
+                        return ok_b and (b == true)
+                    end
+                    return false
+                end
                 local builder_busy = false
-                if builder.IsBusy then
-                    local ok_bb, bb = pcall(function() return builder:IsBusy() end)
-                    builder_busy = ok_bb and (bb == true)
+                if p.replica and p.replica.builder and p.replica.builder.IsBusy then
+                    local ok_bb, bb = pcall(function() return p.replica.builder:IsBusy() end)
+                    if ok_bb and bb == true then builder_busy = true end
+                end
+                if not builder_busy then
+                    local rinv = p.replica and p.replica.inventory or nil
+                    local icl = rinv and rinv.classified or nil
+                    if is_classified_busy(icl) then
+                        builder_busy = true
+                    else
+                        local ov = nil
+                        if icl and icl.GetOverflowContainer then
+                            local ok_ov, o = pcall(function() return icl:GetOverflowContainer() end)
+                            if ok_ov then ov = o end
+                        end
+                        if ov == nil and rinv and rinv.GetOverflowContainer then
+                            local ok_ov, o = pcall(function() return rinv:GetOverflowContainer() end)
+                            if ok_ov then ov = o end
+                        end
+                        if ov == nil and inv and inv.GetOverflowContainer then
+                            local ok_ov, o = pcall(function() return inv:GetOverflowContainer() end)
+                            if ok_ov then ov = o end
+                        end
+                        local ocl = ov and (ov.classified or (ov.replica and ov.replica.container and ov.replica.container.classified)) or nil
+                        if is_classified_busy(ocl) then
+                            builder_busy = true
+                        end
+                    end
                 end
 
                 -- Build 768999 `MakeRecipeFromMenu` eligibility (`F-007`): menu craft requires
                 -- `rec.placer == nil`, `KnowsRecipe(rec)` or (`CanLearn` && `CanPrototypeRecipe`),
-                -- open inventory, `!builder:IsBusy()`, and ingredients. Never admit locked recipes!
+                -- open inventory, `!builder_busy` (pending classified inventory/overflow ops),
+                -- and ingredients. Never admit locked recipes!
                 for _, rec in pairs(AllRecipes) do
                     if type(rec) == "table" and rec.name and rec.placer == nil then
                         local btag = rec.builder_tag
@@ -1024,8 +1073,6 @@ pub fn extract_native_zero_cheat_view(
         .call(player_guid.0)?;
 
     let mut inv_slots: Vec<Option<ClientInvSlot>> = vec![None; NATIVE_V1_MAX_INV_SLOTS];
-    let mut inv_aux: [InvAuxCaps; NATIVE_V1_MAX_INV_SLOTS] =
-        [InvAuxCaps::default(); NATIVE_V1_MAX_INV_SLOTS];
 
     if let Ok(inv_tbl) = lua_batch.raw_get::<Table>("inv") {
         for row in inv_tbl.sequence_values::<Table>() {
@@ -1102,14 +1149,15 @@ pub fn extract_native_zero_cheat_view(
                 prevent_unequipping: row.raw_get::<bool>("prevent_unequipping").unwrap_or(false),
                 equip_restricted: row.raw_get::<bool>("equip_restricted").unwrap_or(false),
                 has_nightvision: row.raw_get::<bool>("has_nightvision").unwrap_or(false),
+                can_repair: row.raw_get::<bool>("can_repair").unwrap_or(false),
+                is_repairable: row.raw_get::<bool>("is_repairable").unwrap_or(false),
+                can_sew: row.raw_get::<bool>("can_sew").unwrap_or(false),
+                is_sewable: row.raw_get::<bool>("is_sewable").unwrap_or(false),
+                can_cook_item: row.raw_get::<bool>("can_cook_item").unwrap_or(false),
+                can_deploy: row.raw_get::<bool>("can_deploy").unwrap_or(false),
                 equip_action,
                 use_action,
             });
-            inv_aux[slot_idx] = InvAuxCaps {
-                is_cookable: row.raw_get::<bool>("is_cookable").unwrap_or(false),
-                can_repair: row.raw_get::<bool>("can_repair").unwrap_or(false),
-                can_be_repaired: row.raw_get::<bool>("can_be_repaired").unwrap_or(false),
-            };
         }
     }
 
@@ -1152,7 +1200,8 @@ pub fn extract_native_zero_cheat_view(
             if name.is_empty() {
                 continue;
             }
-            let can_build = row.raw_get::<bool>("can_build").unwrap_or(false) && can_act;
+            let can_build =
+                row.raw_get::<bool>("can_build").unwrap_or(false) && can_act && !pending_inv_op;
             let knows_recipe = row.raw_get::<bool>("knows").unwrap_or(false);
             let sortkey = (row.raw_get::<f64>("sortkey").unwrap_or(0.0) * 1000.0) as i64;
             let snap = ClientRecipeSnap {
@@ -1261,17 +1310,21 @@ pub fn extract_native_zero_cheat_view(
             continue;
         }
         let pos = st.entities.world_position(rec.guid);
-        let dx = f64::from(pos.x) - f64::from(player_pos.x);
-        let dy = f64::from(pos.y) - f64::from(player_pos.y);
-        let dz = f64::from(pos.z) - f64::from(player_pos.z);
-        // F-024 (R3): Common 3D Euclidean sphere `<= 34.0u` matching `TheSim:FindEntities(px, py, pz, 34.0, ...)`.
-        let d2_3d = dx * dx + dy * dy + dz * dz;
+        // F-024 (R4): Shared `f64` 3D Euclidean sphere `<= 34.0u` matching `TheSim:FindEntities`.
+        let d2_3d = ZeroCheatView::dist_sq_3d_f64(
+            player_pos.x,
+            player_pos.y,
+            player_pos.z,
+            pos.x,
+            pos.y,
+            pos.z,
+        );
         if !d2_3d.is_finite() || d2_3d > range_sq_f64 {
             continue;
         }
-        // Strict Build 768999 `CanEntitySeePoint` visibility (`F-004`, `F-024`):
+        // Strict Build 768999 `CanEntitySeePoint` visibility (`F-004`, `F-024`, `F-054`):
         // zero dark proximity exception, `playervision:HasNightVision()` (NO unconditional ghost
-        // dark sight!), `light > 0.0`, ink blindness & storm range (`< 5.0u`) enforced.
+        // dark sight!), `light > 0.0`, ink blindness & horizontal XZ storm gate (`< 5.0u`).
         if !ZeroCheatView::can_see_point_with_vision(
             &st.lights,
             player_pos,
@@ -1385,12 +1438,14 @@ pub fn extract_native_zero_cheat_view(
             .unwrap_or(0.5);
         let (anim, anim_hash, anim_frame) = match rec.anim_state.as_ref() {
             Some(a) => {
+                // F-048 (R4): Strictly bank-scoped `AnimCatalog` lookup matching live client
+                // `catalog.anim_names_by_bank_hash[ent.AnimState:GetBankHash()]` across BOTH
+                // `data/anim/*.zip` and `data/databundles/anim_dynamic.zip`!
                 let name = st
                     .anim_catalog
-                    .anim_name(a.current_anim_hash)
+                    .resolve_clip_name_in_bank(a.bank_hash, a.current_anim_hash)
                     .unwrap_or("")
                     .to_owned();
-                // F-048: Match live client unknown-animation rule — emit `0` when unresolved/empty!
                 let hash = if name.is_empty() {
                     0
                 } else {
@@ -1631,13 +1686,12 @@ pub fn extract_native_zero_cheat_view(
         }
 
         // `INV_APPLY_INV` legal pairs (`src != dst`): exact fuel-tag `ADDFUEL`/`ADDWETFUEL`
-        // (`F-018`) on Build 768999 quantized `dst_it.pct < 1.0` (`F-005`), and `REPAIR`.
+        // (`F-018`) on Build 768999 quantized `dst_it.pct < 1.0` (`F-005`), `REPAIR`, and `SEW`.
         // Held-to-held `COMBINESTACK` is omitted (`F-019`).
         for src in 0..NATIVE_V1_MAX_INV_SLOTS {
             let Some(src_it) = inv_slots[src].as_ref() else {
                 continue;
             };
-            let src_caps = inv_aux[src];
             for dst in 0..NATIVE_V1_MAX_INV_SLOTS {
                 if src == dst {
                     continue;
@@ -1645,13 +1699,14 @@ pub fn extract_native_zero_cheat_view(
                 let Some(dst_it) = inv_slots[dst].as_ref() else {
                     continue;
                 };
-                let dst_caps = inv_aux[dst];
 
                 let action: Option<&'static str> = if dst_it.pct < 0.999 {
                     if let Some(fuel_act) = src_it.fuel_action_for_tags(&dst_it.accepts_fuel_tags) {
                         Some(fuel_act)
-                    } else if src_caps.can_repair && dst_caps.can_be_repaired {
+                    } else if src_it.can_repair && dst_it.is_repairable {
                         Some("REPAIR")
+                    } else if src_it.can_sew && dst_it.is_sewable {
+                        Some("SEW")
                     } else {
                         None
                     }
@@ -1669,16 +1724,16 @@ pub fn extract_native_zero_cheat_view(
 
         // `INV_APPLY_WORLD` legal pairs (`src_inv × dst_ent`): exact replicated fuel-tag
         // `ADDFUEL`/`ADDWETFUEL` (`F-018`, ZERO unreplicated ground `fuel_pct` reads!), COOK,
-        // STORE, GIVE.
+        // STORE (stowed `src >= 3` only), GIVE.
         for src in 0..NATIVE_V1_MAX_INV_SLOTS {
             let Some(src_it) = inv_slots[src].as_ref() else {
                 continue;
             };
-            let src_caps = inv_aux[src];
-            let src_equipped = matches!(
-                src_it.slot_kind,
-                InvSlotKind::Hands | InvSlotKind::Head | InvSlotKind::Body
-            );
+            let src_equipped = src < 3
+                || matches!(
+                    src_it.slot_kind,
+                    InvSlotKind::Hands | InvSlotKind::Head | InvSlotKind::Body
+                );
             for (j, ent) in entities.iter().enumerate() {
                 let dx = ent.x - player_pos.x;
                 let dz = ent.z - player_pos.z;
@@ -1688,7 +1743,7 @@ pub fn extract_native_zero_cheat_view(
                 let action: Option<&'static str> =
                     if let Some(fuel_act) = src_it.fuel_action_for_tags(&ent.accepts_fuel_tags) {
                         Some(fuel_act)
-                    } else if src_caps.is_cookable && ent.is_cooker_or_fire {
+                    } else if src_it.can_cook_item && ent.is_cooker_or_fire {
                         Some("COOK")
                     } else if !src_equipped && ent.is_container {
                         Some("STORE")
@@ -1979,12 +2034,13 @@ where
             } else {
                 darkness_ticks = darkness_ticks.saturating_add(1);
             }
-            latest_live_view = extract_native_zero_cheat_view(
+            latest_live_view = extract_native_zero_cheat_view_inner(
                 sim,
                 player_guid,
                 Some(&mut poi_memory),
                 darkness_ticks,
                 task,
+                rpc_queue.has_pending_inventory_rpc(),
             )?;
             obs_ring.push(sim.tick(), latest_live_view.clone());
         }
@@ -5129,8 +5185,9 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             "F-024 (R3): NOCLICK, >34u XZ, and >34u 3D-sphere (34,1,0) entities must be excluded"
         );
 
-        // F-018 (R3): Conflicting `wet`/`moistureimmunity` tags vs `replica.inventoryitem:IsWet()`
-        // MUST obey Build 768999 `EntityScript:GetIsWet()` precedence identically to engine RPCs!
+        // F-018 & F-055 (R4): Conflicting `wet`/`moistureimmunity` tags vs `replica.inventoryitem:IsWet()`
+        // MUST unconditionally require `replica.inventoryitem:SetIsWet`, verify raw `IsWet()` opposes
+        // `GetIsWet()` BEFORE extraction, and obey Build 768999 `EntityScript:GetIsWet()` precedence!
         sim.host()
             .lua()
             .load(
@@ -5139,17 +5196,21 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 local log_immune = ThePlayer.components.inventory.itemslots[7]
                 assert(log_wet_tag and log_wet_tag.prefab == "log")
                 assert(log_immune and log_immune.prefab == "log")
-                -- Case A: replica reports dry, but `"wet"` tag is set -> GetIsWet() == true -> ADDWETFUEL!
-                if log_wet_tag.replica and log_wet_tag.replica.inventoryitem and log_wet_tag.replica.inventoryitem.SetIsWet then
-                    log_wet_tag.replica.inventoryitem:SetIsWet(false)
-                end
+                assert(log_wet_tag.replica and log_wet_tag.replica.inventoryitem and log_wet_tag.replica.inventoryitem.SetIsWet,
+                    "F-055: log_wet_tag must expose replica.inventoryitem:SetIsWet")
+                assert(log_immune.replica and log_immune.replica.inventoryitem and log_immune.replica.inventoryitem.SetIsWet,
+                    "F-055: log_immune must expose replica.inventoryitem:SetIsWet")
+                -- Case A: replica reports dry (false), `"wet"` tag set -> GetIsWet() == true -> ADDWETFUEL!
+                log_wet_tag.replica.inventoryitem:SetIsWet(false)
                 log_wet_tag:AddTag("wet")
-                -- Case B: replica reports wet, but `"moistureimmunity"` tag is set -> GetIsWet() == false -> ADDFUEL!
-                if log_immune.replica and log_immune.replica.inventoryitem and log_immune.replica.inventoryitem.SetIsWet then
-                    log_immune.replica.inventoryitem:SetIsWet(true)
-                end
+                assert(log_wet_tag.replica.inventoryitem:IsWet() == false, "F-055: raw replica IsWet must be false")
+                assert(log_wet_tag:GetIsWet() == true, "F-055: GetIsWet must oppose dry replica when wet tag is set")
+                -- Case B: replica reports wet (true), `"moistureimmunity"` tag set -> GetIsWet() == false -> ADDFUEL!
+                log_immune.replica.inventoryitem:SetIsWet(true)
                 log_immune:RemoveTag("wet")
                 log_immune:AddTag("moistureimmunity")
+                assert(log_immune.replica.inventoryitem:IsWet() == true, "F-055: raw replica IsWet must be true")
+                assert(log_immune:GetIsWet() == false, "F-055: GetIsWet must oppose wet replica when moistureimmunity is set")
                 "#,
             )
             .exec()
@@ -5188,6 +5249,114 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 .map(String::as_str),
             Some("ADDFUEL")
         );
+
+        // F-007 (R4): Idle player with sufficient torch ingredients + pending classified inventory
+        // or overflow busy op (mirroring client `inventory_classified.lua:89,1647` /
+        // `container_classified.lua:78,1096`) MUST suppress BOTH `rec.can_build` AND `craft_mask`!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                assert(not ThePlayer:HasTag("busy"), "F-007 (R4): player must be idle")
+                local rinv = ThePlayer.replica and ThePlayer.replica.inventory
+                assert(rinv and rinv.classified, "F-007 (R4): replica.inventory.classified required")
+                rinv.classified._busy = true
+                rinv.classified.IsBusy = function(inst) return inst._busy == true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let pending_inv_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&pending_inv_view).unwrap();
+        assert!(!pending_inv_view.player.busy);
+        assert!(
+            pending_inv_view.recipes.iter().all(|r| !r.can_build),
+            "F-007 (R4): pending inventory classified op must set every rec.can_build == false"
+        );
+        assert_eq!(
+            pending_inv_view.masks.craft_mask,
+            [0u8; NATIVE_V1_MAX_REC_SLOTS],
+            "F-007 (R4): pending inventory classified op must zero craft_mask"
+        );
+        // Clear inventory pending op & verify overflow classified pending op also gates crafting!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer.replica.inventory.classified._busy = false
+                local bp = SpawnPrefab("backpack")
+                assert(bp and ThePlayer.components.inventory:GiveItem(bp))
+                ThePlayer.components.inventory:Equip(bp)
+                assert(bp.replica and bp.replica.container and bp.replica.container.classified,
+                    "F-007 (R4): equipped backpack must expose replica.container.classified")
+                bp.replica.container.classified._busy = true
+                bp.replica.container.classified.IsBusy = function(inst) return inst._busy == true end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let pending_ov_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&pending_ov_view).unwrap();
+        assert!(
+            pending_ov_view.recipes.iter().all(|r| !r.can_build),
+            "F-007 (R4): pending overflow classified op must set every rec.can_build == false"
+        );
+        assert_eq!(pending_ov_view.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
+        // Clear overflow pending op -> torch becomes buildable again!
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local bp = ThePlayer.components.inventory:GetEquippedItem(EQUIPSLOTS.BODY)
+                if bp and bp.replica and bp.replica.container and bp.replica.container.classified then
+                    bp.replica.container.classified._busy = false
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let cleared_ov_view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        assert!(
+            cleared_ov_view
+                .recipes
+                .iter()
+                .any(|r| r.name == "torch" && r.can_build),
+            "F-007 (R4): clearing pending classified op restores torch can_build == true"
+        );
+        // Also verify `pending_inv_op = true` (in-flight Lag-Comp-OFF inventory RPC) gates crafting!
+        let inflight_view = extract_native_zero_cheat_view_inner(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+            true,
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&inflight_view).unwrap();
+        assert!(inflight_view.recipes.iter().all(|r| !r.can_build));
+        assert_eq!(inflight_view.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
 
         // F-007 & F-008: `busy` tag clears all verbs 1..=8 AND sets every `rec.can_build = false`!
         sim.host().lua().load(r#"ThePlayer:AddTag("busy")"#).exec().unwrap();
@@ -5240,8 +5409,9 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             }
         }
 
-        // F-048 (R3): Catalog-known clip outside any short probe list (`minotaur` `"jump_atk_loop"`)
-        // resolves to `klei_hash("jump_atk_loop")`, while an unresolved clip emits `0`!
+        // F-048 (R4): Bank-scoped `AnimCatalog` lookup resolves `minotaur` (`bank="rook"`)
+        // `"jump_atk_loop"` to `klei_hash("jump_atk_loop")`, while an out-of-bank clip (playing
+        // `"jump_atk_loop"` on `spider` whose bank is `"spider"`) AND an unknown clip emit `0`!
         sim.host()
             .lua()
             .load(
@@ -5249,6 +5419,9 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 local sp = SpawnPrefab("spider")
                 sp.Transform:SetPosition(3.0, 0, 0.0)
                 sp.AnimState:PlayAnimation("nonexistent_unresolved_clip_xyz")
+                local sp_oob = SpawnPrefab("spider")
+                sp_oob.Transform:SetPosition(3.0, 0, 3.0)
+                sp_oob.AnimState:PlayAnimation("jump_atk_loop", true)
                 local ag = SpawnPrefab("minotaur")
                 ag.Transform:SetPosition(-3.0, 0, 0.0)
                 ag.AnimState:PlayAnimation("jump_atk_loop", true)
@@ -5267,12 +5440,21 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         let unk_sp = unk_view
             .entities
             .iter()
-            .find(|e| e.prefab == "spider" && (e.x - 3.0).abs() < 0.5)
-            .expect("unresolved-anim spider at 3u must be visible");
+            .find(|e| e.prefab == "spider" && (e.x - 3.0).abs() < 0.5 && e.z.abs() < 0.5)
+            .expect("unresolved-anim spider at (3,0) must be visible");
         assert!(unk_sp.anim.is_empty());
         assert_eq!(
             unk_sp.anim_hash, 0,
             "F-048: unresolved animation must emit anim_hash == 0 matching live client"
+        );
+        let oob_sp = unk_view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "spider" && (e.x - 3.0).abs() < 0.5 && (e.z - 3.0).abs() < 0.5)
+            .expect("out-of-bank-anim spider at (3,3) must be visible");
+        assert!(
+            oob_sp.anim.is_empty() && oob_sp.anim_hash == 0,
+            "F-048 (R4): clip from bank 'rook' played on bank 'spider' must emit 0 (bank-scoped parity)"
         );
         let ag_ent = unk_view
             .entities
@@ -5283,7 +5465,7 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         assert_eq!(
             ag_ent.anim_hash,
             klei_hash("jump_atk_loop"),
-            "F-048 (R3): catalog-known clip outside short probe list must resolve to klei_hash"
+            "F-048 (R4): in-bank clip outside short probe list must resolve to klei_hash"
         );
 
         // F-018 (R2): Removing replicated `BURNABLE_fuel` tag clears `fuel_tag` & ADDFUEL (no server-component reconstruction!).
@@ -5464,6 +5646,172 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         assert!(
             forced_nv_view.entities.iter().any(|e| e.prefab == "spider"),
             "F-004 (R3): forced nightvision must reveal 1.0u pitch-dark spider"
+        );
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn make_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, data) in entries {
+            let nb = name.as_bytes();
+            let crc = crc32_ieee(data);
+            let len = data.len() as u32;
+            let offset = out.len() as u32;
+            // Local file header
+            out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(data);
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes()); // STORED
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&len.to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = cd.len() as u32;
+        out.extend_from_slice(&cd);
+        let count = entries.len() as u16;
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    /// Regression for `F-048` (R4): A clip present ONLY inside nested
+    /// `data/databundles/anim_dynamic.zip` resolves in-bank via `extract_native_zero_cheat_view`
+    /// and emits `0` when played on an entity with a different bank!
+    #[test]
+    fn f048_dynamic_bundle_only_clip_resolves_in_bank_and_emits_zero_out_of_bank() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping F-048 dynamic bundle regression");
+            }
+            return;
+        };
+
+        let tmp = UnitTempDir::create("dst_rl_f048_dyn_bundle");
+        let anim_dir = tmp.0.join("anim");
+        let bundles_dir = tmp.0.join("databundles");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+        std::fs::create_dir_all(&bundles_dir).unwrap();
+
+        // Put `wilson` + `spider` in `anim/`, and put `"dyn_bundle_only_clip"` ONLY inside
+        // nested `databundles/anim_dynamic.zip` under bank `"rook"`!
+        let wilson_bin = build_synthetic_anim_bin("wilson", &[("idle_loop", 0xff, 30.0, 10)]);
+        let spider_bin = build_synthetic_anim_bin("spider", &[("idle", 0xff, 30.0, 10)]);
+        let rook_dyn_bin = build_synthetic_anim_bin(
+            "rook",
+            &[("idle", 0xff, 30.0, 10), ("dyn_bundle_only_clip", 0xff, 30.0, 12)],
+        );
+        std::fs::write(
+            anim_dir.join("wilson.zip"),
+            make_stored_zip(&[("anim.bin", &wilson_bin)]),
+        )
+        .unwrap();
+        std::fs::write(
+            anim_dir.join("spider.zip"),
+            make_stored_zip(&[("anim.bin", &spider_bin)]),
+        )
+        .unwrap();
+        let nested_rook_zip = make_stored_zip(&[("anim.bin", &rook_dyn_bin)]);
+        let anim_dynamic_zip = make_stored_zip(&[("rook_dyn_pack.zip", &nested_rook_zip)]);
+        std::fs::write(bundles_dir.join("anim_dynamic.zip"), &anim_dynamic_zip).unwrap();
+
+        let world = spawn_native_sim_world(
+            NativeScenario::SpiderCombat,
+            &zip_path,
+            Some(&tmp.0),
+            false,
+            99,
+            None,
+        )
+        .unwrap();
+        let sim = world.sim();
+        let pg = world.player_guid();
+        sim.host()
+            .lua()
+            .load(
+                r#"
+                local ag = SpawnPrefab("minotaur")
+                ag.Transform:SetPosition(4.0, 0, 0.0)
+                ag.AnimState:PlayAnimation("dyn_bundle_only_clip", true)
+                local sp = SpawnPrefab("spider")
+                sp.Transform:SetPosition(-4.0, 0, 0.0)
+                sp.AnimState:PlayAnimation("dyn_bundle_only_clip", true)
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let ag = view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "minotaur")
+            .expect("minotaur must be visible");
+        assert_eq!(ag.anim, "dyn_bundle_only_clip");
+        assert_eq!(
+            ag.anim_hash,
+            klei_hash("dyn_bundle_only_clip"),
+            "F-048 (R4): dynamic-bundle-only clip must resolve in-bank for minotaur (bank 'rook')"
+        );
+        let sp = view
+            .entities
+            .iter()
+            .find(|e| e.prefab == "spider" && (e.x + 4.0).abs() < 0.5)
+            .expect("spider at -4u must be visible");
+        assert!(
+            sp.anim.is_empty() && sp.anim_hash == 0,
+            "F-048 (R4): dynamic-bundle-only clip from bank 'rook' must emit 0 on bank 'spider'"
         );
     }
 }

@@ -245,6 +245,21 @@ impl RpcDelayQueue {
         self.queue.len()
     }
 
+    /// Returns `true` iff any in-flight client inventory/craft RPC is awaiting delivery,
+    /// mirroring Build `768999` `inventory_classified:IsBusy()` / `builder_replica:IsBusy()` (`F-007`).
+    pub fn has_pending_inventory_rpc(&self) -> bool {
+        self.queue.iter().any(|q| {
+            matches!(
+                q.rpc,
+                ClientRpc::UseItemFromInvTile { .. }
+                    | ClientRpc::DropItemFromInvTile { .. }
+                    | ClientRpc::ControllerUseItemOnItemFromInvTile { .. }
+                    | ClientRpc::ControllerUseItemOnSceneFromInvTile { .. }
+                    | ClientRpc::MakeRecipeFromMenu { .. }
+            )
+        })
+    }
+
     /// Enqueues a client RPC at `current_tick`, returning its deterministic FIFO `deliver_tick`.
     pub fn enqueue(&mut self, current_tick: u64, rpc: ClientRpc) -> u64 {
         let delay_ticks = self.sample_delay_ticks();

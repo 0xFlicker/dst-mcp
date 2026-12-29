@@ -6,6 +6,7 @@
 //! zero `debug`, zero filesystem loaders, zero bytecode `loadstring`, zero server `TheWorld`/`Ents`).
 
 use std::collections::HashSet;
+use std::io::Write as _;
 use std::time::Instant;
 
 use mlua::{ChunkMode, Lua, StdLib, Value as LuaValue};
@@ -143,6 +144,28 @@ fn charge_bytes(byte_budget: &mut usize, amount: usize) -> Result<(), RlError> {
     Ok(())
 }
 
+/// Formats a Lua numeric object key into a bounded stack buffer (`[u8; 384]`) and charges its
+/// EXACT formatted byte length against `byte_budget` BEFORE allocating an owned `String` (`F-045`).
+fn format_numeric_key_charged(
+    byte_budget: &mut usize,
+    write_key: impl FnOnce(&mut std::io::Cursor<&mut [u8]>) -> std::io::Result<()>,
+) -> Result<String, RlError> {
+    let mut stack_buf = [0u8; 384];
+    let len = {
+        let mut cursor = std::io::Cursor::new(&mut stack_buf[..]);
+        write_key(&mut cursor).map_err(|_| {
+            RlError::Lua(
+                "Lua numeric object key exceeded stack formatting limit (384 bytes)".to_owned(),
+            )
+        })?;
+        cursor.position() as usize
+    };
+    charge_bytes(byte_budget, len)?;
+    let s = std::str::from_utf8(&stack_buf[..len])
+        .map_err(|e| RlError::Lua(format!("invalid UTF-8 numeric Lua key: {e}")))?;
+    Ok(s.to_owned())
+}
+
 fn lua_to_json_inner(
     val: LuaValue,
     depth: usize,
@@ -236,12 +259,10 @@ fn lua_to_json_inner(
                                     .to_owned()
                             }
                             LuaValue::Integer(i) => {
-                                charge_bytes(byte_budget, 24)?;
-                                i.to_string()
+                                format_numeric_key_charged(byte_budget, |w| write!(w, "{i}"))?
                             }
                             LuaValue::Number(n) => {
-                                charge_bytes(byte_budget, 32)?;
-                                n.to_string()
+                                format_numeric_key_charged(byte_budget, |w| write!(w, "{n}"))?
                             }
                             _ => {
                                 // Charge skipped non-string/non-numeric keys against both budgets (`F-045`).
@@ -355,6 +376,32 @@ mod tests {
         assert!(
             matches!(err, RlError::Lua(ref m) if m.contains("byte budget")),
             "F-045 (R3): expected cumulative byte budget rejection on large-string DAG, got {err:?}"
+        );
+
+        // F-045 (R4): Large float object keys (`1e300` formats to 301 decimal digits!) MUST be
+        // formatted into a stack buffer and charged their EXACT byte length BEFORE heap allocation!
+        let big_float_key: LuaValue = lua.load("return { [1e300] = 1 }").eval().unwrap();
+        let err = lua_to_json_with_limits(big_float_key, 64, 64).unwrap_err();
+        assert!(
+            matches!(err, RlError::Lua(ref m) if m.contains("byte budget")),
+            "F-045 (R4): single 301-byte 1e300 key must exceed 64-byte budget, got {err:?}"
+        );
+        let many_float_keys: LuaValue = lua
+            .load(
+                r#"
+                local t = {}
+                for i = 1, 50 do
+                    t[1e300 + i * 1e285] = i
+                end
+                return t
+                "#,
+            )
+            .eval()
+            .unwrap();
+        let err = lua_to_json_with_limits(many_float_keys, 1024, 4096).unwrap_err();
+        assert!(
+            matches!(err, RlError::Lua(ref m) if m.contains("byte budget")),
+            "F-045 (R4): 50x ~301-byte float keys (~15 KiB) must reject under 4 KiB budget, got {err:?}"
         );
 
         // Small shared non-cyclic DAG subtables remain valid.

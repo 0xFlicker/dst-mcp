@@ -645,6 +645,19 @@ impl AnimCatalog {
         self.anim_names.get(&anim_hash).map(String::as_str)
     }
 
+    /// Resolves the lowercase clip name for `anim_hash` strictly within `bank_hash`.
+    ///
+    /// Returns `Some(name)` only when `(bank_hash, anim_hash)` exists in the loaded catalog
+    /// (covering both `data/anim/*.zip` and nested archives inside `data/databundles/anim_dynamic.zip`),
+    /// and `None` when the clip belongs only to a different bank or is unknown.
+    #[inline]
+    pub fn resolve_clip_name_in_bank(&self, bank_hash: u32, anim_hash: u32) -> Option<&str> {
+        if !self.clips.contains_key(&(bank_hash, anim_hash)) {
+            return None;
+        }
+        self.anim_names.get(&anim_hash).map(String::as_str)
+    }
+
     #[inline]
     pub fn build_name(&self, build_hash: u32) -> Option<&str> {
         self.build_names.get(&build_hash).map(String::as_str)
@@ -903,5 +916,124 @@ fn read_anim_bin_from_source(src: &ArchiveSource) -> Result<Vec<u8>, AnimError> 
                 None,
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use byteorder::{LittleEndian, WriteBytesExt};
+    use dst_core::klei_hash;
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    use zip::CompressionMethod;
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_single_clip_anim_bin(bank: &str, clip_name: &str) -> Vec<u8> {
+        let bank_hash = klei_hash(bank);
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ANIM");
+        out.write_u32::<LittleEndian>(4).unwrap();
+        out.write_u32::<LittleEndian>(0).unwrap(); // total_elements
+        out.write_u32::<LittleEndian>(1).unwrap(); // total_frames
+        out.write_u32::<LittleEndian>(0).unwrap(); // total_events
+        out.write_u32::<LittleEndian>(1).unwrap(); // num_anims
+        out.write_u32::<LittleEndian>(clip_name.len() as u32)
+            .unwrap();
+        out.extend_from_slice(clip_name.as_bytes());
+        out.push(0xff); // omni facing
+        out.write_u32::<LittleEndian>(bank_hash).unwrap();
+        out.write_f32::<LittleEndian>(30.0).unwrap();
+        out.write_u32::<LittleEndian>(1).unwrap(); // num_frames
+        for _ in 0..4 {
+            out.write_f32::<LittleEndian>(0.0).unwrap();
+        }
+        out.write_u32::<LittleEndian>(0).unwrap(); // num_events
+        out.write_u32::<LittleEndian>(0).unwrap(); // num_elements
+        out.write_u32::<LittleEndian>(1).unwrap(); // hash table entries
+        out.write_u32::<LittleEndian>(bank_hash).unwrap();
+        out.write_u32::<LittleEndian>(bank.len() as u32).unwrap();
+        out.extend_from_slice(bank.as_bytes());
+        out
+    }
+
+    fn make_zip_bytes(entry_name: &str, payload: &[u8]) -> Vec<u8> {
+        let mut cursor = IoCursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut cursor);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zw.start_file(entry_name, opts).unwrap();
+            zw.write_all(payload).unwrap();
+            zw.finish().unwrap();
+        }
+        cursor.into_inner()
+    }
+
+    #[test]
+    fn resolve_clip_name_in_bank_enforces_bank_scope_and_includes_dynamic_bundle() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dst_anim_bank_scope_f048_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let _guard = TempDirGuard(root.clone());
+
+        let anim_dir = root.join("anim");
+        let bundles_dir = root.join("databundles");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+        std::fs::create_dir_all(&bundles_dir).unwrap();
+
+        let static_anim = build_single_clip_anim_bin("rook", "jump_atk_loop");
+        let static_zip = make_zip_bytes("anim.bin", &static_anim);
+        std::fs::write(anim_dir.join("rook_static.zip"), &static_zip).unwrap();
+
+        let dyn_anim = build_single_clip_anim_bin("dyn_bank", "dyn_only_clip");
+        let dyn_inner_zip = make_zip_bytes("anim.bin", &dyn_anim);
+        let dyn_bundle_zip = make_zip_bytes("dyn_pack.zip", &dyn_inner_zip);
+        std::fs::write(bundles_dir.join("anim_dynamic.zip"), &dyn_bundle_zip).unwrap();
+
+        let cat = AnimCatalog::load_from_dst_data_dir(&root, false).unwrap();
+        assert_eq!(cat.stats().anim_dir_zips, 1);
+        assert_eq!(cat.stats().anim_dynamic_zips, 1);
+        assert_eq!(cat.stats().anim_bins_loaded, 2);
+
+        let rook_bank = klei_hash("rook");
+        let dyn_bank = klei_hash("dyn_bank");
+        let jump_hash = klei_hash("jump_atk_loop");
+        let dyn_hash = klei_hash("dyn_only_clip");
+
+        // In-bank resolution succeeds for both static `data/anim/*.zip` and nested `anim_dynamic.zip`.
+        assert_eq!(
+            cat.resolve_clip_name_in_bank(rook_bank, jump_hash),
+            Some("jump_atk_loop")
+        );
+        assert_eq!(
+            cat.resolve_clip_name_in_bank(dyn_bank, dyn_hash),
+            Some("dyn_only_clip")
+        );
+
+        // Global anim_name still sees both clips, but bank-scoped lookup rejects cross-bank/unknown pairs.
+        assert_eq!(cat.anim_name(dyn_hash), Some("dyn_only_clip"));
+        assert_eq!(cat.resolve_clip_name_in_bank(rook_bank, dyn_hash), None);
+        assert_eq!(cat.resolve_clip_name_in_bank(dyn_bank, jump_hash), None);
+        assert_eq!(
+            cat.resolve_clip_name_in_bank(klei_hash("missing_bank"), jump_hash),
+            None
+        );
+        assert_eq!(
+            cat.resolve_clip_name_in_bank(rook_bank, klei_hash("missing_clip")),
+            None
+        );
     }
 }

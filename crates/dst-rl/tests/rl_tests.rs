@@ -4635,7 +4635,9 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         .iter()
         .all(|&v| v == 0.0));
 
-    // Storm without goggles: visible at 4.0u (`dist_sq = 16 < 25`), hidden at 5.5u (`30.25 >= 25`)!
+    // Storm without goggles: Build 768999 `simutil.lua:549` -> `GetDistanceSqToPoint` uses
+    // horizontal XZ `f64` (`dx^2 + dz^2 < 25.0`, `F-054`): visible at `(4, 0, 0)` AND elevated
+    // `(4, 3, 0)` (`XZ^2 = 16 < 25`, even though `3D^2 = 25`), hidden at `(5.0, 0, 0)` & `(5.5, 0, 0)`!
     p_vis.inked = false;
     p_vis.has_nightvision = false;
     p_vis.in_storm_without_vision = true;
@@ -4644,11 +4646,36 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         &p_vis,
         Vec3::new(4.0, 0.0, 0.0)
     ));
+    assert!(
+        ZeroCheatView::can_see_point_for_player(&day_world, &p_vis, Vec3::new(4.0, 3.0, 0.0)),
+        "F-054: elevated lit target (4, 3, 0) has XZ^2 = 16 < 25 and must remain visible in storm"
+    );
+    assert!(!ZeroCheatView::can_see_point_for_player(
+        &day_world,
+        &p_vis,
+        Vec3::new(5.0, 0.0, 0.0)
+    ));
     assert!(!ZeroCheatView::can_see_point_for_player(
         &day_world,
         &p_vis,
         Vec3::new(5.5, 0.0, 0.0)
     ));
+
+    // `F-024`: Shared `f64` 3D sphere boundary (`(0, 0, -20)` vs `(0.008f32, 0, 13.999999f32)` has
+    // `f64` `dist_sq = 1155.999999 <= 1156.0` even though `f32` rounds to `1156.000122 > 1156.0`)!
+    let p_f24 = dst_rl::ClientPlayerSnap {
+        x: 0.0,
+        z: -20.0,
+        ..Default::default()
+    };
+    assert!(
+        ZeroCheatView::can_see_point_for_player(
+            &day_world,
+            &p_f24,
+            Vec3::new(0.008f32, 0.0, 13.999999f32)
+        ),
+        "F-024: f64 34u boundary point (0.008, 0, 13.999999) from (0, 0, -20) must be accepted"
+    );
 
     // `F-004` & `F-050`: Ghost WITHOUT `has_nightvision` gets ZERO dark sight in pitch darkness
     // (`can_see_point == false`, `light8 == [0.0; 8]`, `vis_radius == 0.0`); dark sight requires
@@ -4751,6 +4778,14 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         z: 0.0,
         ..ClientEntitySnap::default()
     });
+    base_view.entities.push(ClientEntitySnap {
+        guid: Guid(51),
+        prefab: "treasurechest".to_owned(),
+        is_container: true,
+        x: 1.5,
+        z: 0.0,
+        ..ClientEntitySnap::default()
+    });
 
     let mut bad_eq_eat = base_view.clone();
     bad_eq_eat.masks.inv_equip_mask[3] = 1;
@@ -4779,14 +4814,43 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
         "F-016: INV_USE carrying UNEQUIP must be rejected"
     );
 
-    for bad_use_act in [" EAT ", "FEED", "ACTIVATE"] {
+    for bad_use_act in [" EAT ", "FEED", "ACTIVATE", "PLAY"] {
         let mut bad_use = base_view.clone();
         bad_use.masks.inv_use_mask[3] = 1;
         bad_use.masks.inv_use_actions[3] = Some(bad_use_act.to_owned());
         bad_use.masks.recompute_verb_mask();
         assert!(
             validate_native_masks(&bad_use).is_err(),
-            "F-016: INV_USE carrying {bad_use_act:?} must be rejected"
+            "F-016: INV_USE carrying {bad_use_act:?} on EAT slot must be rejected"
+        );
+    }
+
+    // `F-016` (R4): Arbitrary REPAIR/SEW on unrelated occupied items & equipped STORE (`src < 3`) rejected!
+    for bad_cap_act in ["REPAIR", "SEW"] {
+        let mut bad_cap = base_view.clone();
+        bad_cap.inv[0].as_mut().unwrap().pct = 0.5;
+        bad_cap.masks.inv_apply_inv_mask[4 * 32] = 1;
+        bad_cap
+            .masks
+            .inv_apply_inv_actions
+            .insert((4, 0), bad_cap_act.to_owned());
+        bad_cap.masks.recompute_verb_mask();
+        assert!(
+            validate_native_masks(&bad_cap).is_err(),
+            "F-016: INV_APPLY_INV {bad_cap_act} on unrelated non-capable items must be rejected"
+        );
+    }
+    {
+        let mut bad_eq_store = base_view.clone();
+        bad_eq_store.masks.inv_apply_world_mask[1] = 1; // src=0 (equipped hands!), ent=1 (treasurechest)
+        bad_eq_store
+            .masks
+            .inv_apply_world_actions
+            .insert((0, 1), "STORE".to_owned());
+        bad_eq_store.masks.recompute_verb_mask();
+        assert!(
+            validate_native_masks(&bad_eq_store).is_err(),
+            "F-016: INV_APPLY_WORLD STORE from equipped slot 0 must be rejected"
         );
     }
 
@@ -5136,7 +5200,7 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
             .lua()
             .load(
                 r#"
-                local pguid, fguid, rep_wet, add_wet, add_imm = ...
+                local pguid, fguid, rep_wet, add_wet, add_imm, exp_wet = ...
                 local p = Ents[pguid]
                 local inv = p.components.inventory
                 Ents[fguid].components.fueled:SetPercent(0.20)
@@ -5151,17 +5215,31 @@ fn test_r2_f004_f005_f007_f008_f016_f018_f020_f023_f042_f043_f048_regressions() 
                 local item = SpawnPrefab("boards")
                 assert(item, "spawn conflicting-wetness boards")
                 inv:GiveItem(item)
-                if item.replica and item.replica.inventoryitem and item.replica.inventoryitem.SetIsWet then
-                    item.replica.inventoryitem:SetIsWet(rep_wet)
-                end
+                assert(
+                    item.replica and item.replica.inventoryitem
+                        and item.replica.inventoryitem.SetIsWet
+                        and item.replica.inventoryitem.IsWet,
+                    "F-055: boards must expose replica.inventoryitem:SetIsWet and :IsWet"
+                )
+                item.replica.inventoryitem:SetIsWet(rep_wet)
                 item:RemoveTag("wet")
                 item:RemoveTag("moistureimmunity")
                 if add_wet then item:AddTag("wet") end
                 if add_imm then item:AddTag("moistureimmunity") end
+                local raw_rep_wet = (item.replica.inventoryitem:IsWet() == true)
+                local eff_wet = (item:GetIsWet() == true)
+                assert(
+                    raw_rep_wet == rep_wet,
+                    "F-055: raw replica.inventoryitem:IsWet() must match forced rep_wet"
+                )
+                assert(
+                    eff_wet == exp_wet and raw_rep_wet ~= eff_wet,
+                    "F-055: raw replica.inventoryitem:IsWet() must strictly oppose item:GetIsWet() before extraction"
+                )
                 return item.GUID
                 "#,
             )
-            .call((pg.0, fire_guid, rep_wet, add_wet_tag, add_immune_tag))
+            .call((pg.0, fire_guid, rep_wet, add_wet_tag, add_immune_tag, expected_wet))
             .unwrap();
         let v_c =
             extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
