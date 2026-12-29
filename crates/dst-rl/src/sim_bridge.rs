@@ -601,6 +601,30 @@ pub fn extract_zero_cheat_view_with_memory(
     let mut local_obstacles = Vec::new();
     let mut witnessed_poi_set: BTreeSet<(u16, u16, String)> = BTreeSet::new();
 
+    // F-111: Map each entity (and its parent, e.g. `lanternlight`/`torchfire` -> `lantern`/`torch`)
+    // to its actual enabled emitted light radius (`0.0` when disabled/absent).
+    let mut enabled_light_radius: std::collections::HashMap<Guid, f32> =
+        std::collections::HashMap::new();
+    for em in st.lights.emitters() {
+        if !em.enabled {
+            continue;
+        }
+        let r = em.calculated_radius();
+        if r <= 0.0 {
+            continue;
+        }
+        enabled_light_radius
+            .entry(em.guid)
+            .and_modify(|cur| *cur = cur.max(r))
+            .or_insert(r);
+        if let Some(parent) = st.entities.get(em.guid).and_then(|rec| rec.parent) {
+            enabled_light_radius
+                .entry(parent)
+                .and_modify(|cur| *cur = cur.max(r))
+                .or_insert(r);
+        }
+    }
+
     for g in guids {
         let Some(rec) = st.entities.get(g) else {
             continue;
@@ -614,12 +638,7 @@ pub fn extract_zero_cheat_view_with_memory(
 
         // Strict CanEntitySeeTarget darkness/vision check!
         let can_see = ZeroCheatView::can_see_point(&st.lights, player_pos, pos);
-        let light_radius = st
-            .lights
-            .emitter(g)
-            .filter(|e| e.enabled)
-            .map(|e| e.calculated_radius())
-            .unwrap_or(0.0);
+        let light_radius = enabled_light_radius.get(&g).copied().unwrap_or(0.0);
 
         // Enabled light sources on the ground illuminate themselves (`CanEntitySeeTarget` sees them).
         let visible = can_see || light_radius > 0.5;
@@ -787,6 +806,27 @@ pub fn extract_zero_cheat_view_with_memory(
         } else if is_known_mob_prefab(&prefab) || (is_hostile && has_combat) {
             mobs.push(make_entity_snap());
         } else if is_light_or_hazard_prefab(&prefab) || light_radius > 0.5 {
+            let is_light_prefab = matches!(
+                prefab.as_str(),
+                "lantern"
+                    | "torch"
+                    | "campfire"
+                    | "firepit"
+                    | "coldfire"
+                    | "coldfirepit"
+                    | "nightlight"
+                    | "starstaff_light"
+                    | "stafflight"
+                    | "staffcoldlight"
+            ) || prefab.starts_with("flower_cave");
+            let hazard_radius = if light_radius > 0.0 || is_light_prefab {
+                // F-111: Preserve actual emitted light radius (`0.0` when emitter is disabled or
+                // absent) instead of falling back to `phys_radius.max(1.0)`, preventing unlit
+                // elevated lanterns from injecting phantom illumination into AG/Combat Lua frames.
+                light_radius
+            } else {
+                phys_radius.max(1.0)
+            };
             hazards.push(ClientHazardSnap {
                 guid: g,
                 prefab: prefab.clone(),
@@ -795,13 +835,9 @@ pub fn extract_zero_cheat_view_with_memory(
                 z: pos.z,
                 vx: vel.x,
                 vz: vel.z,
-                radius: if light_radius > 0.0 {
-                    light_radius
-                } else {
-                    phys_radius.max(1.0)
-                },
+                radius: hazard_radius,
                 is_damaging: matches!(prefab.as_str(), "sporecloud" | "shadowmeteor" | "groundpoundring_fx"),
-                is_light_source: light_radius > 0.0 || matches!(prefab.as_str(), "lantern" | "torch" | "campfire" | "firepit"),
+                is_light_source: light_radius > 0.0,
                 is_active_or_landed: pos.y <= 0.5,
                 is_interactable: is_inv_item || matches!(prefab.as_str(), "lantern" | "torch"),
                 is_destructible: false,

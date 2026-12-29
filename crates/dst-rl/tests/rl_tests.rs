@@ -5997,6 +5997,8 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
             if !expected_open {
                 assert_ne!(dec.verb, 17, "F-110: AgLuaPolicy must never pick verb 17 for elevated chest");
             }
+        } else {
+            skip_or_fail_live("F-110/F-112: sibling ag_lua_runtime.lua or ag_lua_weights.lua absent");
         }
 
         let chest_rpcs = try_translate_ag_action(0, 17, &view).unwrap();
@@ -6240,5 +6242,263 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
         assert!((obs_r[191] - 5.0 / 25.0).abs() < 1e-5);
         assert_eq!(vm_r[17], 0);
         assert_ag_lua_parity("f109_ag_distant_multichest", &view, &obs_r, &vm_r);
+    }
+}
+
+#[test]
+fn test_f111_r17_unlit_elevated_and_landed_lantern_no_phantom_light() {
+    let ag_rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+
+    let eval_ag_lua_vm = |label: &str, view: &ZeroCheatView| -> Option<[u8; AG_V2_VERB_ACTIONS]> {
+        if !ag_rt_path.is_file() {
+            skip_or_fail_live("F-111 AG Lua check: sibling ag_lua_runtime.lua absent");
+            return None;
+        }
+        let lua = create_isolated_client_lua().unwrap();
+        let src = std::fs::read_to_string(&ag_rt_path).unwrap();
+        let rt: mlua::Table = lua
+            .load(&src)
+            .set_name("ag_lua_runtime.lua")
+            .eval()
+            .unwrap();
+        let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+        let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+        dst_rl::lua_policy::install_ag_3d_chest_mask_gate(&lua, &enc).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_ag_frame_json(label, &[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+        let mut out = [0u8; AG_V2_VERB_ACTIONS];
+        for (i, slot) in out.iter_mut().enumerate() {
+            *slot = vm_l.raw_get(i + 1).unwrap();
+        }
+        Some(out)
+    };
+
+    // Part 1: Bridge-derived unlit elevated lantern (`y = 2.0`, `radius = 0.0`,
+    // `is_light_source = false`, `is_active_or_landed = false`) at `(1.0, 2.0, 0.0)` with a
+    // nearby chest at `(2.0, 0.0, 0.0)` and NO other illumination MUST NOT phantom-illuminate the
+    // chest in unmodified sibling `ag_lua_runtime.lua`!
+    {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = false;
+        view.player.light_val = 0.0;
+        view.player.inv.bulb_cnt = 1;
+        view.hazards.push(ClientHazardSnap {
+            guid: Guid(910),
+            prefab: "lantern".to_owned(),
+            x: 1.0,
+            y: 2.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 0.0,
+            is_damaging: false,
+            is_light_source: false,
+            is_active_or_landed: false,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        });
+        view.loot.push(ClientLootSnap {
+            guid: Guid(911),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+
+        let fj = view.to_ag_frame_json("f111_unlit_elev", &[]);
+        assert_eq!(
+            fj["lights"].as_array().unwrap().len(),
+            0,
+            "F-111: unlit elevated lantern must not emit phantom light in AG frame"
+        );
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+        assert_eq!(obs_r[147], 0.0);
+        assert_eq!(vm_r[8], 0);
+        assert_eq!(vm_r[13], 0);
+        if let Some(vm_l) = eval_ag_lua_vm("f111_unlit_elev", &view) {
+            assert_eq!(vm_l[8], 0);
+            assert_eq!(vm_l[13], 0);
+            assert_eq!(
+                vm_l[17], 0,
+                "F-111: unlit elevated lantern must NOT phantom-illuminate chest at (2,0,0)"
+            );
+        }
+    }
+
+    // Part 2: Bridge-derived unlit LANDED lantern (`y = 0.0`, `radius = 0.0`,
+    // `is_light_source = false`, `is_active_or_landed = true`) MUST remain pickupable (`vm[8]=1`)
+    // without phantom-illuminating the nearby chest (`vm_lua[17]=0`) or enabling refuel (`vm[13]=0`).
+    {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = false;
+        view.player.light_val = 0.0;
+        view.player.inv.bulb_cnt = 1;
+        view.hazards.push(ClientHazardSnap {
+            guid: Guid(912),
+            prefab: "lantern".to_owned(),
+            x: 1.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 0.0,
+            is_damaging: false,
+            is_light_source: false,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        });
+        view.loot.push(ClientLootSnap {
+            guid: Guid(913),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+
+        let fj = view.to_ag_frame_json("f111_unlit_landed", &[]);
+        let lights_arr = fj["lights"].as_array().unwrap();
+        assert_eq!(lights_arr.len(), 1);
+        assert_eq!(lights_arr[0]["r"].as_f64().unwrap(), 0.0);
+        assert_eq!(lights_arr[0]["vis"], true);
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+        assert_eq!(obs_r[147], 1.0);
+        assert_eq!(vm_r[8], 1, "F-111: unlit landed lantern remains pickupable");
+        assert_eq!(vm_r[13], 0, "F-111: unlit landed lantern (r=0 <= 0.5) not refuelable");
+        let pick_rpcs = try_translate_ag_action(0, 8, &view).unwrap();
+        assert!(pick_rpcs.iter().any(|r| matches!(
+            r,
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "PICKUP" && *g == Guid(912)
+        )));
+        if let Some(vm_l) = eval_ag_lua_vm("f111_unlit_landed", &view) {
+            assert_eq!(vm_l[8], 1);
+            assert_eq!(vm_l[13], 0);
+            assert_eq!(
+                vm_l[17], 0,
+                "F-111: unlit landed lantern (r=0) must NOT phantom-illuminate chest at (2,0,0)"
+            );
+        }
+    }
+
+    // Part 3: End-to-end real `Simulation` bridge extraction (`extract_zero_cheat_view`) verifying
+    // actual emitted light radii for unlit elevated, unlit landed, and lit elevated lanterns!
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-111 real-Simulation bridge check: DST scripts.zip not found");
+        return;
+    };
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 1711, None)
+            .unwrap();
+    sim.step_tick().unwrap();
+    let (unlit_elev_g, unlit_landed_g, lit_elev_g): (u32, u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            ThePlayer.Transform:SetPosition(0.0, 0.0, 0.0)
+            local px, pz = 0.0, 0.0
+            local l_ue = SpawnPrefab("lantern")
+            l_ue.Transform:SetPosition(px + 1.0, 2.0, pz)
+            if l_ue.components.machine and l_ue.components.machine:IsOn() then
+                l_ue.components.machine:TurnOff()
+            end
+
+            local l_ul = SpawnPrefab("lantern")
+            l_ul.Transform:SetPosition(px + 1.5, 0.0, pz)
+            if l_ul.components.machine and l_ul.components.machine:IsOn() then
+                l_ul.components.machine:TurnOff()
+            end
+
+            local l_le = SpawnPrefab("lantern")
+            l_le.Transform:SetPosition(px + 3.1875, 2.0, pz)
+            if l_le.components.machine and not l_le.components.machine:IsOn() then
+                l_le.components.machine:TurnOn()
+            end
+            return l_ue.GUID, l_ul.GUID, l_le.GUID
+            "#,
+        )
+        .call(())
+        .unwrap();
+    sim.step_tick().unwrap();
+
+    let view = extract_zero_cheat_view(&sim, pg).unwrap();
+    let ue = view
+        .hazards
+        .iter()
+        .find(|h| h.guid == Guid(unlit_elev_g))
+        .expect("unlit elevated lantern must be extracted during day");
+    assert_eq!(ue.radius, 0.0, "F-111 bridge: unlit elevated lantern must have radius 0.0");
+    assert!(!ue.is_light_source, "F-111 bridge: unlit elevated lantern must have is_light_source=false");
+    assert!(!ue.is_active_or_landed, "F-111 bridge: unlit elevated lantern at y=2 must have landed=false");
+
+    let ul = view
+        .hazards
+        .iter()
+        .find(|h| h.guid == Guid(unlit_landed_g))
+        .expect("unlit landed lantern must be extracted during day");
+    assert_eq!(ul.radius, 0.0, "F-111 bridge: unlit landed lantern must have radius 0.0");
+    assert!(!ul.is_light_source, "F-111 bridge: unlit landed lantern must have is_light_source=false");
+    assert!(ul.is_active_or_landed, "F-111 bridge: unlit landed lantern at y=0 must have landed=true");
+
+    let le = view
+        .hazards
+        .iter()
+        .find(|h| h.guid == Guid(lit_elev_g))
+        .expect("lit elevated lantern must be extracted");
+    assert!(
+        le.radius > 2.0 && le.is_light_source && !le.is_active_or_landed,
+        "F-111 bridge: lit elevated lantern must report real child lanternlight radius > 2.0, got r={} is_light={} landed={}",
+        le.radius,
+        le.is_light_source,
+        le.is_active_or_landed
+    );
+
+    // Build an AG darkness probe containing ONLY the bridge-extracted unlit elevated lantern + a
+    // chest at (2, 0, 0), and confirm unmodified sibling Lua keeps verb 17 = 0!
+    let mut probe = ZeroCheatView::default();
+    probe.world.sim_t = 1.0;
+    probe.world.tick = 30;
+    probe.player.in_light = false;
+    probe.player.light_val = 0.0;
+    probe.hazards.push(ue.clone());
+    probe.loot.push(ClientLootSnap {
+        guid: Guid(919),
+        prefab: "minotaurchest".to_owned(),
+        x: 2.0,
+        y: 0.0,
+        z: 0.0,
+        stack_size: 1,
+        can_see: true,
+    });
+    if let Some(vm_l) = eval_ag_lua_vm("f111_bridge_unlit_elev", &probe) {
+        assert_eq!(vm_l[17], 0, "F-111 bridge: unlit elevated lantern must NOT phantom-illuminate chest");
+    }
+
+    // Swapping in the bridge-extracted LIT elevated lantern MUST illuminate the chest in sibling Lua!
+    probe.hazards[0] = le.clone();
+    if let Some(vm_l) = eval_ag_lua_vm("f111_bridge_lit_elev", &probe) {
+        assert_eq!(vm_l[8], 0, "F-111 bridge: lit elevated lantern not pickupable");
+        assert_eq!(vm_l[17], 1, "F-111 bridge: lit elevated lantern illuminates chest at (2,0,0)");
     }
 }
