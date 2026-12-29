@@ -372,7 +372,7 @@ mod tests {
             return;
         };
         let archive = Arc::new(ScriptsArchive::load_zip(&zip_path).expect("load scripts.zip"));
-        assert_eq!(archive.len(), 4133);
+        assert_eq!(archive.len(), 4119);
         let host = DstLuaHost::new(Arc::clone(&archive), HostState::new(1, ShardKind::Surface))
             .expect("create host");
 
@@ -522,6 +522,11 @@ mod tests {
                 assert(type(Entity.AddNetwork) == "function")
                 assert(type(OnPhysicsCollision) == "function")
                 assert(type(WORLD_TILES) == "table" and WORLD_TILES.GRASS ~= nil)
+                -- #61 Bug #1: popupmanager.lua declares POPUPS under strict.lua so OnPlayerDeath ->
+                -- OnClosePopups -> inst:ShowPopUp(POPUPS.PLAYERINFO, false) never crashes!
+                assert(type(POPUPS) == "table" and POPUPS.PLAYERINFO ~= nil)
+                assert(POPUPS.PLAYERINFO.code ~= nil and POPUPS.PLAYERINFO.code >= 1)
+                assert(GetPopupFromPopupCode(POPUPS.PLAYERINFO.code) == POPUPS.PLAYERINFO)
 
                 -- Create a 16x16 map: west half GRASS, east half OCEAN_COASTAL.
                 local w = TheSim:CreateEntity()
@@ -1067,5 +1072,291 @@ mod tests {
             host.state().borrow().collision_vel_override.is_none(),
             "RAII guard must clear collision_vel_override even on Lua error"
         );
+    }
+
+    /// Regression test for `F-003`: BOTH Lua 5.1 (`\x1bLua`) AND LuaJIT (`\x1bLJ`) bytecode chunks
+    /// (including live `string.dump` output from the active VM) are rejected by `is_lua_bytecode`,
+    /// `eval_sandboxed_save`, `RunInSandboxSafe`, `kleiloadlua`, `loadfile`, and `require`.
+    #[test]
+    fn f003_rejects_lua51_and_luajit_bytecode_in_all_loaders_and_sandboxes() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        let dumped: mlua::String = lua
+            .load("return string.dump(function() return { ok = 1 } end)")
+            .eval()
+            .unwrap();
+        let dumped_bytes = dumped.as_bytes().to_vec();
+        assert!(
+            is_lua_bytecode(&dumped_bytes),
+            "active VM string.dump output must be flagged as bytecode"
+        );
+        assert!(is_lua_bytecode(b"\x1bLua\x51\x00"));
+        assert!(is_lua_bytecode(b"\x1bLJ\x02\x00"));
+        assert!(!is_lua_bytecode(b"return { ok = 1 }"));
+
+        // 1. eval_sandboxed_save rejects live VM dump + both signatures
+        assert!(host.eval_sandboxed_save(&dumped_bytes).is_err());
+        assert!(host.eval_sandboxed_save(b"\x1bLua\x51\x00").is_err());
+        assert!(host.eval_sandboxed_save(b"\x1bLJ\x02\x00").is_err());
+
+        // 2. RunInSandboxSafe rejects live VM dump + both signatures (and accepts plain text)
+        let sandbox_ok: bool = lua
+            .load(
+                r#"
+                local dumped = string.dump(function() return 123 end)
+                local ok_dump = pcall(RunInSandboxSafe, dumped)
+                local ok_lua51 = pcall(RunInSandboxSafe, "\27Lua\81\0")
+                local ok_lj = pcall(RunInSandboxSafe, "\27LJ\2\0")
+                local ok_txt, val = pcall(RunInSandboxSafe, "return 42")
+                assert(not ok_dump and not ok_lua51 and not ok_lj)
+                assert(ok_txt and val == 42)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(sandbox_ok);
+
+        // 3. Archive loaders (`kleiloadlua`, `loadfile`, `require`) reject live VM dump + `\x1bLJ`
+        let mut entries = rustc_hash::FxHashMap::default();
+        entries.insert("scripts/bad_dump.lua".to_owned(), dumped_bytes);
+        entries.insert("scripts/bad_lj.lua".to_owned(), b"\x1bLJ\x02\x00".to_vec());
+        entries.insert("scripts/good_mod.lua".to_owned(), b"return 99".to_vec());
+        let archive = Arc::new(ScriptsArchive::from_entries(entries));
+        let host2 = DstLuaHost::new(archive, HostState::new(9, ShardKind::Surface)).unwrap();
+        let loaders_ok: bool = host2
+            .lua()
+            .load(
+                r#"
+                assert(not pcall(kleiloadlua, "scripts/bad_dump.lua"))
+                assert(not pcall(kleiloadlua, "scripts/bad_lj.lua"))
+                local lf1, err1 = loadfile("scripts/bad_dump.lua")
+                local lf2, err2 = loadfile("scripts/bad_lj.lua")
+                assert(lf1 == nil and err1 ~= nil)
+                assert(lf2 == nil and err2 ~= nil)
+                assert(not pcall(require, "bad_dump"))
+                assert(not pcall(require, "bad_lj"))
+                assert(require("good_mod") == 99)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(loaders_ok);
+    }
+
+    /// Regression test for `F-023`: retiring a translated parent detaches surviving children and
+    /// immediately resynchronizes child & grandchild transforms in `SpatialIndex`, `Physics`, and `LightWorld`.
+    #[test]
+    fn f023_retiring_parent_syncs_surviving_children_and_grandchildren() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        let (child_guid, grand_guid): (u32, u32) = lua
+            .load(
+                r#"
+                local function mk(tag)
+                    local e = TheSim:CreateEntity()
+                    local g = e:GetGUID()
+                    local inst = { entity = e, GUID = g }
+                    Ents[g] = inst
+                    e:AddTransform()
+                    e:AddTag(tag)
+                    return inst
+                end
+                local parent = mk("p_probe")
+                local child = mk("c_probe")
+                local grand = mk("g_probe")
+
+                child.entity:AddPhysics()
+                child.entity:AddLight()
+                child.Light:SetRadius(3)
+                child.Light:SetIntensity(0.75)
+                child.Light:SetFalloff(0.5)
+                child.Light:SetColour(1, 1, 1)
+
+                parent.Transform:SetPosition(30, 0, 0)
+                child.Transform:SetPosition(2, 0, 0)
+                grand.Transform:SetPosition(0, 0, 3)
+                child.entity:SetParent(parent.entity)
+                grand.entity:SetParent(child.entity)
+
+                -- Before parent retirement: child is at (32, 0, 0), grand is at (32, 0, 3).
+                local cx, _, cz = child.Transform:GetWorldPosition()
+                local gx, _, gz = grand.Transform:GetWorldPosition()
+                assert(math.abs(cx - 32) < 1e-4 and math.abs(cz) < 1e-4)
+                assert(math.abs(gx - 32) < 1e-4 and math.abs(gz - 3) < 1e-4)
+                assert(#TheSim:FindEntities(32, 0, 0, 1.0, {"c_probe"}) == 1)
+                assert(#TheSim:FindEntities(32, 0, 3, 1.0, {"g_probe"}) == 1)
+
+                -- Retire parent: child detaches to local (2, 0, 0), grand moves with child to (2, 0, 3)!
+                parent.entity:Retire()
+
+                assert(#TheSim:FindEntities(32, 0, 0, 1.0, {"c_probe"}) == 0)
+                assert(#TheSim:FindEntities(2, 0, 0, 1.0, {"c_probe"}) == 1)
+                assert(#TheSim:FindEntities(32, 0, 3, 1.0, {"g_probe"}) == 0)
+                assert(#TheSim:FindEntities(2, 0, 3, 1.0, {"g_probe"}) == 1)
+
+                TheSim:SetAmbientColour(0, 0, 0)
+                assert(TheSim:GetLightAtPoint(2, 0, 0) > 0.99)
+                assert(TheSim:GetLightAtPoint(32, 0, 0) < 0.01)
+
+                return child.GUID, grand.GUID
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        let st = host.state().borrow();
+        let child_bh = st
+            .entities
+            .get(dst_core::Guid(child_guid))
+            .and_then(|r| r.physics_body)
+            .expect("child physics body");
+        let phys_pos = st.physics.get_position(child_bh);
+        assert!(
+            (phys_pos.x - 2.0).abs() < 1e-4 && phys_pos.z.abs() < 1e-4,
+            "child physics body must sync to detached pos (2,0,0), got {phys_pos:?}"
+        );
+        let grand_sp = st
+            .spatial
+            .get_position(dst_core::Guid(grand_guid))
+            .expect("grandchild in spatial index");
+        assert!(
+            (grand_sp.x - 2.0).abs() < 1e-4 && (grand_sp.z - 3.0).abs() < 1e-4,
+            "grandchild spatial pos must sync to (2,0,3), got {grand_sp:?}"
+        );
+    }
+
+    /// Regression test for `F-024`: redeclaring a queued netvar deduplicates `dirty_queue`, emits
+    /// the replacement dirty event at most once on flush, and renders the superseded handle inert.
+    #[test]
+    fn f024_redeclared_queued_netvar_emits_no_duplicate_dirty_events() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        lua.load(
+            r#"
+            _G.nv_events = {}
+            function PushEntityEvent(guid, ev)
+                _G.nv_events[#_G.nv_events + 1] = ev
+            end
+            local e = TheSim:CreateEntity()
+            local g = e:GetGUID()
+            Ents[g] = { entity = e, GUID = g }
+
+            -- Declare, set (queues dirty), redeclare with new event + different kind, set again.
+            local old_nv = net_byte(g, "shared_slot", "old_dirty")
+            old_nv:set(10)
+            local new_nv = net_string(g, "shared_slot", "new_dirty")
+            new_nv:set("hello")
+
+            -- Old superseded handle is inert: set() neither overwrites new_nv nor queues dirty.
+            old_nv:set(99)
+            assert(old_nv:value() == nil)
+            assert(new_nv:value() == "hello")
+            "#,
+        )
+        .exec()
+        .unwrap();
+
+        host.refresh_cached_callbacks();
+        host.flush_dirty_netvars().unwrap();
+
+        let events: Vec<String> = lua.load("return _G.nv_events").eval().unwrap();
+        assert_eq!(
+            events,
+            vec!["new_dirty".to_owned()],
+            "expected exactly one replacement dirty event, got {events:?}"
+        );
+    }
+
+    /// Regression test for `F-025`: `ScriptsArchive::load_zip` skips non-`.lua` files, rejects
+    /// colliding normalized paths, and enforces entry-count, per-file, and aggregate byte budgets
+    /// independent of untrusted ZIP metadata.
+    #[test]
+    fn f025_scripts_archive_enforces_limits_dedup_and_lua_only_filter() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+
+        let tmp_dir = std::env::temp_dir().join(format!("dst_lua_f025_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let make_zip = |name: &str, files: &[(&str, &[u8])]| -> PathBuf {
+            let p = tmp_dir.join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            for (fname, data) in files {
+                zw.start_file(*fname, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            p
+        };
+
+        // 1. Non-.lua files skipped; valid .lua files loaded
+        let p_filter = make_zip(
+            "filter.zip",
+            &[
+                ("scripts/a.lua", b"return 1"),
+                ("scripts/languages/en.po", b"msgid \"x\""),
+                ("scripts/controller.vdf", b"\"controller\" {}"),
+            ],
+        );
+        let arc = ScriptsArchive::load_zip(&p_filter).unwrap();
+        assert_eq!(arc.len(), 1);
+        assert!(arc.exists("scripts/a.lua"));
+        assert!(!arc.exists("scripts/languages/en.po"));
+
+        // 2. Colliding normalized paths rejected
+        let p_dup = make_zip(
+            "dup.zip",
+            &[
+                ("scripts/foo.lua", b"return 1"),
+                ("./scripts//foo.lua", b"return 2"),
+            ],
+        );
+        assert!(matches!(
+            ScriptsArchive::load_zip(&p_dup),
+            Err(LuaHostError::DuplicateArchiveEntry { .. })
+        ));
+
+        // 3. Entry-count cap enforced
+        let p_cnt = make_zip(
+            "cnt.zip",
+            &[
+                ("scripts/a.lua", b"return 1"),
+                ("scripts/b.lua", b"return 2"),
+                ("scripts/c.lua", b"return 3"),
+            ],
+        );
+        assert!(matches!(
+            ScriptsArchive::load_zip_with_limits(&p_cnt, 2, 1024, 4096),
+            Err(LuaHostError::ArchiveLimitExceeded(_))
+        ));
+
+        // 4. Per-file uncompressed cap enforced via bounded `Read::take` (highly compressible zeros)
+        let big_zeros = vec![b' '; 64 * 1024];
+        let p_file_cap = make_zip("filecap.zip", &[("scripts/big.lua", &big_zeros)]);
+        assert!(matches!(
+            ScriptsArchive::load_zip_with_limits(&p_file_cap, 16, 4096, 1024 * 1024),
+            Err(LuaHostError::ArchiveLimitExceeded(_))
+        ));
+
+        // 5. Aggregate uncompressed cap enforced across multiple files
+        let chunk = vec![b' '; 3000];
+        let p_tot_cap = make_zip(
+            "totcap.zip",
+            &[("scripts/a.lua", &chunk), ("scripts/b.lua", &chunk)],
+        );
+        assert!(matches!(
+            ScriptsArchive::load_zip_with_limits(&p_tot_cap, 16, 4096, 5000),
+            Err(LuaHostError::ArchiveLimitExceeded(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

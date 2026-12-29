@@ -23,6 +23,9 @@ pub const STATUS_FOUNDPATH: u8 = 1;
 pub const STATUS_NOPATH: u8 = 2;
 
 const MAX_ASTAR_EXPANSIONS: usize = 32_768;
+const ASTAR_ORTHO_COST: i64 = 1000;
+const ASTAR_DIAG_COST: i64 = 1414;
+const ASTAR_CREEP_PENALTY: i64 = 1500;
 
 /// All 7 DST `pathcaps` flags extracted across all 4,118 scripts (`PHYSICS_AND_SPATIAL.md` §6.2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -230,6 +233,19 @@ impl Pathfinder {
         b: Vec3,
         caps: PathCaps,
     ) -> bool {
+        self.supercover_segment_cost(map, creep, a, b, caps).is_some()
+    }
+
+    /// Evaluates supercover line-of-sight passability AND exact traversal cost (including creep
+    /// penalty when `!caps.ignore_creep`) for segment `a -> b`. Returns `None` if blocked.
+    fn supercover_segment_cost(
+        &self,
+        map: &WorldMap,
+        creep: &GroundCreep,
+        a: Vec3,
+        b: Vec3,
+        caps: PathCaps,
+    ) -> Option<(i64, bool)> {
         let ox = (self.width_tiles as f32) * 2.0 + 2.0;
         let oz = (self.height_tiles as f32) * 2.0 + 2.0;
 
@@ -244,10 +260,12 @@ impl Pathfinder {
         let end_y = y1.floor() as i32;
 
         if !self.is_cell_passable(map, creep, (cx, cy), caps) {
-            return false;
+            return None;
         }
+        let mut total_cost = 0i64;
+        let mut touched_creep = false;
         if cx == end_x && cy == end_y {
-            return true;
+            return Some((0, false));
         }
 
         let dx = x1 - x0;
@@ -276,32 +294,44 @@ impl Pathfinder {
         let max_steps = ((end_x - cx).abs() + (end_y - cy).abs() + 4) as usize;
         for _ in 0..max_steps {
             if cx == end_x && cy == end_y {
-                return true;
+                return Some((total_cost, touched_creep));
             }
             let diff = t_max_x - t_max_y;
-            if diff.abs() <= 1e-6 {
+            let step_cost = if diff.abs() <= 1e-6 {
                 // Exact corner crossing: supercover checks both orthogonal neighbors before diagonal.
                 if !self.is_cell_passable(map, creep, (cx + step_x, cy), caps)
                     || !self.is_cell_passable(map, creep, (cx, cy + step_y), caps)
                 {
-                    return false;
+                    return None;
                 }
                 cx += step_x;
                 cy += step_y;
                 t_max_x += t_delta_x;
                 t_max_y += t_delta_y;
+                ASTAR_DIAG_COST
             } else if t_max_x < t_max_y {
                 cx += step_x;
                 t_max_x += t_delta_x;
+                ASTAR_ORTHO_COST
             } else {
                 cy += step_y;
                 t_max_y += t_delta_y;
-            }
+                ASTAR_ORTHO_COST
+            };
             if !self.is_cell_passable(map, creep, (cx, cy), caps) {
-                return false;
+                return None;
             }
+            let mut extra = 0i64;
+            if !caps.ignore_creep {
+                let wp = self.cell_center_world(cx, cy);
+                if creep.on_creep(map, wp.x, wp.z) {
+                    extra = ASTAR_CREEP_PENALTY;
+                    touched_creep = true;
+                }
+            }
+            total_cost = total_cost.saturating_add(step_cost + extra);
         }
-        true
+        Some((total_cost, touched_creep))
     }
 
     /// Submits a deterministic 8-connected octile A* search (`Pathfinder:SubmitSearch`).
@@ -316,7 +346,17 @@ impl Pathfinder {
         let start = self.path_tile_index(a.x, a.z);
         let goal = self.path_tile_index(b.x, b.z);
 
-        let steps = if start == goal || self.is_clear(map, creep, a, b, caps) {
+        // Take direct shortcut only when clear AND creep-free (or ignore_creep is enabled);
+        // otherwise let octile A* evaluate whether a creep-avoiding detour is cheaper.
+        let can_direct = if start == goal {
+            true
+        } else if let Some((_, touched_creep)) = self.supercover_segment_cost(map, creep, a, b, caps) {
+            caps.ignore_creep || !touched_creep
+        } else {
+            false
+        };
+
+        let steps = if can_direct {
             Some(vec![a, b])
         } else {
             self.run_astar(map, creep, start, goal, a, b, caps)
@@ -385,9 +425,9 @@ impl Pathfinder {
         }
 
         // Fixed-point costs: orthogonal = 1000, diagonal = 1414, creep penalty = +1500.
-        const ORTHO: i64 = 1000;
-        const DIAG: i64 = 1414;
-        const CREEP_PENALTY: i64 = 1500;
+        const ORTHO: i64 = ASTAR_ORTHO_COST;
+        const DIAG: i64 = ASTAR_DIAG_COST;
+        const CREEP_PENALTY: i64 = ASTAR_CREEP_PENALTY;
 
         let heuristic = |c: (i32, i32)| -> i64 {
             let dx = (c.0 - goal.0).abs() as i64;
@@ -507,6 +547,19 @@ impl Pathfinder {
         if raw.len() <= 2 {
             return raw.to_vec();
         }
+        // Prefix cumulative traversal cost along the A* path so smoothing never replaces a cheaper
+        // creep-avoiding detour with a straight shortcut through high-cost spider creep.
+        let mut prefix_cost = Vec::with_capacity(raw.len());
+        prefix_cost.push(0i64);
+        for pair in raw.windows(2) {
+            let step_c = self
+                .supercover_segment_cost(map, creep, pair[0], pair[1], caps)
+                .map(|(c, _)| c)
+                .unwrap_or(ASTAR_ORTHO_COST);
+            let prev = *prefix_cost.last().unwrap_or(&0);
+            prefix_cost.push(prev.saturating_add(step_c));
+        }
+
         let mut out = Vec::with_capacity(raw.len());
         let mut anchor = 0usize;
         out.push(raw[0]);
@@ -514,9 +567,14 @@ impl Pathfinder {
             let mut farthest = anchor + 1;
             let mut probe = raw.len() - 1;
             while probe > anchor + 1 {
-                if self.is_clear(map, creep, raw[anchor], raw[probe], caps) {
-                    farthest = probe;
-                    break;
+                if let Some((shortcut_cost, touched_creep)) =
+                    self.supercover_segment_cost(map, creep, raw[anchor], raw[probe], caps)
+                {
+                    let subpath_cost = prefix_cost[probe].saturating_sub(prefix_cost[anchor]);
+                    if caps.ignore_creep || !touched_creep || shortcut_cost <= subpath_cost {
+                        farthest = probe;
+                        break;
+                    }
                 }
                 probe -= 1;
             }

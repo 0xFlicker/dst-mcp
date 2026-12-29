@@ -1,11 +1,23 @@
 //! Multi-threaded vectorized `SimPool` (backed by `rayon` + flat contiguous observation & mask
 //! buffers) with Lag-Comp-OFF FIFO `RpcDelayQueue` and strict `ZeroCheatView` projection.
 //!
-//! Ready to swap its per-worker simulation backend directly onto `dst_sim::Simulation` once
-//! Stage 3 completes, while providing a fast deterministic zero-cheat world/arena stepper today.
+//! # Structural Separation (`F-007`, `F-008`, `F-009`, `F-010`, `F-042`)
+//! - **Authoritative state (`auth_player`, `auth_mobs`, ...)** is completely separate from the
+//!   client-visible delayed observation (`delivered_view`). Walking `> 34u` away hides a mob from
+//!   `delivered_view` without deleting it from `auth_mobs` or prematurely ending the episode.
+//! - **Tick-boundary alignment:** Commands queued at `tick` drain at `deliver_tick <= tick`
+//!   BEFORE motion integration and BEFORE `tick += 1`, matching `dst_sim::Simulation::step_tick`.
+//! - **Sim-tick observation delay:** `ObsDelayRing` records snapshots on EVERY simulation tick
+//!   so `obs_delay_ticks = D` is always measured in exact 30 Hz simulation ticks regardless of
+//!   `ticks_per_step`.
+//! - **Bounded allocation:** `MAX_POOL_ENVS` + checked buffer sizes + `try_reserve_exact` reject
+//!   excessive `num_envs` cleanly without aborting.
 
 use dst_core::{DeterministicRng, Guid, Vec3, PLAYER_REVEAL_RADIUS, TICK_DT_F32};
-use dst_world::{world_tiles, GroundCreep, LightWorld, MapExplorer, RoadManager, ShardKind, WorldMap};
+use dst_world::{
+    world_tiles, GroundCreep, LightEmitter, LightWorld, MapExplorer, RoadManager, ShardKind,
+    WorldMap,
+};
 use rayon::prelude::*;
 
 use crate::error::RlError;
@@ -14,10 +26,15 @@ use crate::latency::{
     QueuedRpc, RpcDelayQueue,
 };
 use crate::zero_cheat::{
-    ClientEntitySnap, ClientPlayerSnap, ClientWorldEnv, LocalObstacle, ZeroCheatView,
-    AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS,
-    COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
+    ClientEntitySnap, ClientHazardSnap, ClientLootSnap, ClientPlayerSnap, ClientWorldEnv,
+    LocalObstacle, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM, AG_V2_VERB_ACTIONS,
+    COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
 };
+
+/// Hard ceiling on parallel environments per `SimPool` (`F-042`).
+pub const MAX_POOL_ENVS: usize = 4096;
+/// Hard ceiling on total contiguous flat buffer memory per `SimPool` (`256 MiB`, `F-042`).
+pub const MAX_POOL_BUFFER_BYTES: usize = 256 * 1024 * 1024;
 
 /// Observation & action space profile for a [`SimPool`].
 #[repr(u32)]
@@ -82,6 +99,13 @@ impl Default for SimPoolConfig {
     }
 }
 
+/// Authoritative evaluator-side opponent record (HP NEVER enters [`ZeroCheatView`]).
+#[derive(Clone, Debug)]
+struct AuthMob {
+    snap: ClientEntitySnap,
+    hp: f32,
+}
+
 /// One isolated RL worker environment enforcing strict `ZeroCheatView` and Lag-Comp-OFF RPCs.
 struct WorkerEnv {
     mode: PoolMode,
@@ -99,14 +123,27 @@ struct WorkerEnv {
     max_episode_steps: u32,
     ticks_per_step: u32,
     player_vel: Vec3,
-    view: ZeroCheatView,
-    /// Evaluator-only hidden mob HP (NEVER placed into `ZeroCheatView`!).
-    eval_mob_hp: Vec<f32>,
+
+    // Authoritative simulation state (NEVER overwritten by ObsDelayRing, NEVER pruned by obs range!).
+    auth_player: ClientPlayerSnap,
+    auth_mobs: Vec<AuthMob>,
+    auth_pillars: Vec<ClientEntitySnap>,
+    auth_hazards: Vec<ClientHazardSnap>,
+    auth_loot: Vec<ClientLootSnap>,
+
+    // Delivered client-observable delayed view handed to the actor/encoder.
+    delivered_view: ZeroCheatView,
     due_buf: Vec<QueuedRpc>,
 }
 
 impl WorkerEnv {
-    fn new(mode: PoolMode, seed: u64, ticks_per_step: u32, max_episode_steps: u32, latency: LatencyConfig) -> Self {
+    fn new(
+        mode: PoolMode,
+        seed: u64,
+        ticks_per_step: u32,
+        max_episode_steps: u32,
+        latency: LatencyConfig,
+    ) -> Self {
         let shard = match mode {
             PoolMode::CombatV2 => ShardKind::Surface,
             PoolMode::AgV2 => ShardKind::Caves,
@@ -142,8 +179,12 @@ impl WorkerEnv {
             max_episode_steps,
             ticks_per_step: ticks_per_step.max(1),
             player_vel: Vec3::ZERO,
-            view: ZeroCheatView::default(),
-            eval_mob_hp: Vec::new(),
+            auth_player: ClientPlayerSnap::default(),
+            auth_mobs: Vec::new(),
+            auth_pillars: Vec::new(),
+            auth_hazards: Vec::new(),
+            auth_loot: Vec::new(),
+            delivered_view: ZeroCheatView::default(),
             due_buf: Vec::new(),
         };
         env.reset(seed);
@@ -155,6 +196,26 @@ impl WorkerEnv {
         self.rpc_queue = RpcDelayQueue::new(self.rpc_queue.config(), seed ^ 0x9E37_79B9_7F4A_7C15);
         self.obs_ring.clear();
         self.explorer.reset();
+        self.lights = if self.shard == ShardKind::Caves {
+            let mut lw = LightWorld::new_dark();
+            // Ground lantern illuminating Wilson's starting camp in Caves AG arena:
+            // radius=1.4, intensity=0.65, falloff=0.7 -> calculated_radius = 6.01u (`LIGHT_CUTOFF=0.01`).
+            // Wilson at (0,0) is 1.0u away (lit!), while an unlit AG at dist=8.0u is >= 7.0u
+            // away in EVERY direction (strictly hidden in darkness at t=0 — `F-006`).
+            lw.upsert_emitter(LightEmitter {
+                guid: Guid(200),
+                enabled: true,
+                pos: Vec3::new(-1.0, 0.0, 0.0),
+                radius: 1.4,
+                intensity: 0.65,
+                falloff: 0.7,
+                colour: [1.0, 0.9, 0.75],
+                disable_on_scene_removal: true,
+            });
+            lw
+        } else {
+            LightWorld::new()
+        };
         self.tick = 0;
         self.step_count = 0;
         self.player_vel = Vec3::ZERO;
@@ -175,6 +236,8 @@ impl WorkerEnv {
         player.inv.hambat_cnt = u32::from(self.mode == PoolMode::AgV2);
         player.inv.hambat_pct = 1.0;
         player.inv.axe_cnt = u32::from(self.mode == PoolMode::CombatV2);
+        player.inv.has_lantern_carried = self.mode == PoolMode::AgV2;
+        player.inv.lantern_pct = if self.mode == PoolMode::AgV2 { 1.0 } else { 0.0 };
 
         let spawn_ang = (self.rng.next_f64() as f32) * std::f32::consts::TAU;
         let spawn_dist = 8.0f32;
@@ -205,9 +268,49 @@ impl WorkerEnv {
             can_see: true,
             can_attack: true,
         };
-        self.eval_mob_hp = vec![mob_hp];
 
-        self.view = ZeroCheatView {
+        self.auth_player = player;
+        self.auth_mobs = vec![AuthMob {
+            snap: mob,
+            hp: mob_hp,
+        }];
+        self.auth_pillars.clear();
+        self.auth_hazards.clear();
+        if self.mode == PoolMode::AgV2 {
+            self.auth_hazards.push(ClientHazardSnap {
+                guid: Guid(200),
+                prefab: "lantern".to_string(),
+                x: -1.0,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                radius: 4.5,
+                is_damaging: false,
+                is_light_source: true,
+                is_active_or_landed: true,
+                is_interactable: true,
+                is_destructible: false,
+                can_see: true,
+            });
+        }
+        self.auth_loot.clear();
+
+        // Ensure Lag-Comp-OFF declaration is queued on episode join.
+        self.rpc_queue
+            .enqueue(0, ClientRpc::SetMovementPredictionEnabled { enabled: false });
+
+        let snap = self.project_live_view();
+        self.obs_ring.push(0, snap.clone());
+        self.delivered_view = snap;
+    }
+
+    /// Derives a fresh strict zero-cheat client projection from authoritative state (`F-006`/`F-007`/`F-008`).
+    fn project_live_view(&mut self) -> ZeroCheatView {
+        let ppos = Vec3::new(self.auth_player.x, 0.0, self.auth_player.z);
+        self.explorer
+            .reveal_area(&self.map, ppos, PLAYER_REVEAL_RADIUS);
+
+        let mut view = ZeroCheatView {
             world: ClientWorldEnv {
                 shard: if self.shard == ShardKind::Caves {
                     "caves".to_string()
@@ -219,26 +322,19 @@ impl WorkerEnv {
                 nightmare_phase: "calm".to_string(),
                 is_fullmoon: false,
                 day: 1.0,
-                sim_t: 0.0,
-                tick: 0,
+                sim_t: (self.tick as f32) * TICK_DT_F32,
+                tick: self.tick,
             },
-            player,
-            mobs: vec![mob],
+            player: self.auth_player.clone(),
+            mobs: self.auth_mobs.iter().map(|am| am.snap.clone()).collect(),
+            hazards: self.auth_hazards.clone(),
+            loot: self.auth_loot.clone(),
+            pillars: self.auth_pillars.clone(),
             ..Default::default()
         };
 
-        // Ensure Lag-Comp-OFF declaration is queued on episode join.
-        self.rpc_queue
-            .enqueue(0, ClientRpc::SetMovementPredictionEnabled { enabled: false });
-        self.refresh_observation();
-    }
-
-    fn refresh_observation(&mut self) {
-        let ppos = Vec3::new(self.view.player.x, 0.0, self.view.player.z);
-        self.explorer.reveal_area(&self.map, ppos, PLAYER_REVEAL_RADIUS);
         let obs_caps: Vec<LocalObstacle> = self
-            .view
-            .pillars
+            .auth_pillars
             .iter()
             .map(|pl| LocalObstacle {
                 x: pl.x,
@@ -246,7 +342,7 @@ impl WorkerEnv {
                 radius: pl.phys_radius + 0.5,
             })
             .collect();
-        self.view.refresh_world_sensors(
+        view.refresh_world_sensors(
             self.shard,
             &self.map,
             &self.roads,
@@ -254,13 +350,25 @@ impl WorkerEnv {
             &self.lights,
             &obs_caps,
         );
+        // Sync player's own terrain/light flags onto authoritative player record for speed calcs.
+        self.auth_player.on_web = view.player.on_web;
+        self.auth_player.on_road = view.player.on_road;
+        self.auth_player.light_val = view.player.light_val;
+        self.auth_player.in_light = view.player.in_light;
+        view
     }
 
     /// Executes one policy step (`ticks_per_step` 30 Hz ticks), returning `(reward, done)`.
+    ///
+    /// - Translates commands against `delivered_view` (actor-visible delayed state).
+    /// - Enqueues RPCs at `self.tick`, then for each sim tick drains due RPCs at `self.tick`
+    ///   BEFORE integrating motion and BEFORE incrementing `self.tick += 1` (`F-010`).
+    /// - Records a fresh zero-cheat snapshot into `ObsDelayRing` on EVERY sim tick (`F-009`).
+    /// - Computes termination strictly from authoritative encounter state (`F-007`/`F-008`).
     fn step(&mut self, move_dir: u8, verb: u8) -> (f32, bool) {
         let rpcs = match self.mode {
-            PoolMode::CombatV2 => translate_combat_action(move_dir, verb, &self.view),
-            PoolMode::AgV2 => translate_ag_action(move_dir, verb, &self.view),
+            PoolMode::CombatV2 => translate_combat_action(move_dir, verb, &self.delivered_view),
+            PoolMode::AgV2 => translate_ag_action(move_dir, verb, &self.delivered_view),
         };
         for rpc in rpcs {
             self.rpc_queue.enqueue(self.tick, rpc);
@@ -268,52 +376,52 @@ impl WorkerEnv {
 
         let mut reward = 0.0f32;
         for _ in 0..self.ticks_per_step {
-            self.tick += 1;
+            // Step 1 (matches Simulation::step_tick): Drain due RPCs at current tick BEFORE motion & tick++.
             self.due_buf.clear();
             self.rpc_queue.drain_due(self.tick, &mut self.due_buf);
 
             for q in self.due_buf.drain(..) {
                 match q.rpc {
                     ClientRpc::DirectWalking { dx, dz } => {
-                        let spd = if self.view.player.on_web {
+                        let spd = if self.auth_player.on_web {
                             3.6
-                        } else if self.view.player.on_road {
+                        } else if self.auth_player.on_road {
                             7.8
                         } else {
                             6.0
                         };
                         self.player_vel = Vec3::new(dx * spd, 0.0, dz * spd);
-                        self.view.player.moving = true;
-                        self.view.player.anim = "run_loop".to_string();
+                        self.auth_player.moving = true;
+                        self.auth_player.anim = "run_loop".to_string();
                     }
                     ClientRpc::StopWalking => {
                         self.player_vel = Vec3::ZERO;
-                        self.view.player.moving = false;
-                        self.view.player.anim = "idle_loop".to_string();
+                        self.auth_player.moving = false;
+                        self.auth_player.anim = "idle_loop".to_string();
                     }
                     ClientRpc::LeftClick {
                         action,
                         target: Some(tgt),
                         ..
                     } if action == "ATTACK" => {
-                        if let Some((idx, m)) = self
-                            .view
-                            .mobs
+                        if let Some(am) = self
+                            .auth_mobs
                             .iter_mut()
-                            .enumerate()
-                            .find(|(_, m)| m.guid == tgt && !m.is_dead)
+                            .find(|am| am.snap.guid == tgt && am.hp > 0.0)
                         {
-                            let d = (m.x - self.view.player.x).hypot(m.z - self.view.player.z);
-                            if d <= 2.5 + m.phys_radius {
+                            let d = (am.snap.x - self.auth_player.x)
+                                .hypot(am.snap.z - self.auth_player.z);
+                            if d <= 2.5 + am.snap.phys_radius {
                                 let dmg = if self.mode == PoolMode::AgV2 {
                                     59.5
                                 } else {
                                     27.2
                                 };
-                                self.eval_mob_hp[idx] = (self.eval_mob_hp[idx] - dmg).max(0.0);
+                                am.hp = (am.hp - dmg).max(0.0);
                                 reward += dmg * 0.01;
-                                if self.eval_mob_hp[idx] <= 0.0 {
-                                    m.is_dead = true;
+                                if am.hp <= 0.0 {
+                                    am.snap.is_dead = true;
+                                    am.snap.can_attack = false;
                                     reward += 5.0;
                                 }
                             }
@@ -323,30 +431,34 @@ impl WorkerEnv {
                 }
             }
 
-            // Integrate player motion clamped to passable ground.
-            let nx = self.view.player.x + self.player_vel.x * TICK_DT_F32;
-            let nz = self.view.player.z + self.player_vel.z * TICK_DT_F32;
+            // Step 2: Integrate authoritative player motion clamped to passable ground.
+            let nx = self.auth_player.x + self.player_vel.x * TICK_DT_F32;
+            let nz = self.auth_player.z + self.player_vel.z * TICK_DT_F32;
             if self.map.is_passable_at_point(nx, 0.0, nz, false) {
-                self.view.player.x = nx;
-                self.view.player.z = nz;
-                self.view.player.vx = self.player_vel.x;
-                self.view.player.vz = self.player_vel.z;
+                self.auth_player.x = nx;
+                self.auth_player.z = nz;
+                self.auth_player.vx = self.player_vel.x;
+                self.auth_player.vz = self.player_vel.z;
             } else {
-                self.view.player.vx = 0.0;
-                self.view.player.vz = 0.0;
+                self.auth_player.vx = 0.0;
+                self.auth_player.vz = 0.0;
             }
 
-            self.view.world.tick = self.tick;
-            self.view.world.sim_t = (self.tick as f32) * TICK_DT_F32;
+            // Step 4: Advance authoritative tick and push exact per-tick snapshot to ObsDelayRing.
+            self.tick += 1;
+            let live_snap = self.project_live_view();
+            self.obs_ring.push(self.tick, live_snap);
         }
 
         self.step_count += 1;
-        self.refresh_observation();
-        let delayed_view = self.obs_ring.push_and_read(self.view.clone());
-        self.view = delayed_view;
+        if let Some(delayed) = self.obs_ring.read_at(self.tick) {
+            self.delivered_view = delayed.clone();
+        }
 
-        let all_dead = self.view.mobs.iter().all(|m| m.is_dead);
-        let done = all_dead || !self.view.player.alive || self.step_count >= self.max_episode_steps;
+        // Termination depends strictly on authoritative encounter state (NEVER on obs-filtered mobs!).
+        let all_dead = !self.auth_mobs.is_empty() && self.auth_mobs.iter().all(|am| am.hp <= 0.0);
+        let done =
+            all_dead || !self.auth_player.alive || self.step_count >= self.max_episode_steps;
         (reward, done)
     }
 
@@ -356,16 +468,24 @@ impl WorkerEnv {
                 let o: &mut [f32; COMBAT_V2_OBS_DIM] = obs_slice.try_into().unwrap();
                 let mm: &mut [u8; COMBAT_V2_MOVE_ACTIONS] = move_mask.try_into().unwrap();
                 let vm: &mut [u8; COMBAT_V2_VERB_ACTIONS] = verb_mask.try_into().unwrap();
-                self.view.encode_combat_v2(o, mm, vm);
+                self.delivered_view.encode_combat_v2(o, mm, vm);
             }
             PoolMode::AgV2 => {
                 let o: &mut [f32; AG_V2_OBS_DIM] = obs_slice.try_into().unwrap();
                 let mm: &mut [u8; AG_V2_MOVE_ACTIONS] = move_mask.try_into().unwrap();
                 let vm: &mut [u8; AG_V2_VERB_ACTIONS] = verb_mask.try_into().unwrap();
-                self.view.encode_ag_v2(o, mm, vm);
+                self.delivered_view.encode_ag_v2(o, mm, vm);
             }
         }
     }
+}
+
+fn try_alloc_zeroed<T: Clone>(count: usize, zero: T, label: &str) -> Result<Vec<T>, RlError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(count)
+        .map_err(|e| RlError::Pool(format!("failed allocating {label} ({count} elems): {e}")))?;
+    v.resize(count, zero);
+    Ok(v)
 }
 
 /// Multi-threaded vectorized pool of isolated zero-cheat RL environments.
@@ -379,28 +499,64 @@ pub struct SimPool {
 
 impl SimPool {
     pub fn new(cfg: SimPoolConfig) -> Result<Self, RlError> {
-        if cfg.num_envs == 0 {
-            return Err(RlError::Pool("num_envs must be >= 1".to_string()));
+        if cfg.num_envs == 0 || cfg.num_envs > MAX_POOL_ENVS {
+            return Err(RlError::Pool(format!(
+                "num_envs {} out of supported range 1..={MAX_POOL_ENVS}",
+                cfg.num_envs
+            )));
         }
-        let envs: Vec<WorkerEnv> = (0..cfg.num_envs)
-            .map(|i| {
-                WorkerEnv::new(
-                    cfg.mode,
-                    cfg.base_seed.wrapping_add(i as u64),
-                    cfg.ticks_per_step,
-                    cfg.max_episode_steps,
-                    cfg.latency,
-                )
-            })
-            .collect();
 
         let obs_dim = cfg.mode.obs_dim();
         let move_dim = cfg.mode.move_dim();
         let verb_dim = cfg.mode.verb_dim();
+
+        let obs_elems = cfg
+            .num_envs
+            .checked_mul(obs_dim)
+            .ok_or_else(|| RlError::Pool("obs buffer length overflow".to_string()))?;
+        let move_elems = cfg
+            .num_envs
+            .checked_mul(move_dim)
+            .ok_or_else(|| RlError::Pool("move_mask buffer length overflow".to_string()))?;
+        let verb_elems = cfg
+            .num_envs
+            .checked_mul(verb_dim)
+            .ok_or_else(|| RlError::Pool("verb_mask buffer length overflow".to_string()))?;
+
+        let obs_bytes = obs_elems
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| RlError::Pool("obs byte size overflow".to_string()))?;
+        let total_bytes = obs_bytes
+            .checked_add(move_elems)
+            .and_then(|b| b.checked_add(verb_elems))
+            .ok_or_else(|| RlError::Pool("total pool byte size overflow".to_string()))?;
+        if total_bytes > MAX_POOL_BUFFER_BYTES {
+            return Err(RlError::Pool(format!(
+                "pool buffer requirement {total_bytes} bytes exceeds limit {MAX_POOL_BUFFER_BYTES}"
+            )));
+        }
+
+        let obs_buf = try_alloc_zeroed(obs_elems, 0.0f32, "obs_buf")?;
+        let move_mask_buf = try_alloc_zeroed(move_elems, 0u8, "move_mask_buf")?;
+        let verb_mask_buf = try_alloc_zeroed(verb_elems, 0u8, "verb_mask_buf")?;
+
+        let mut envs = Vec::new();
+        envs.try_reserve_exact(cfg.num_envs)
+            .map_err(|e| RlError::Pool(format!("failed reserving worker envs: {e}")))?;
+        for i in 0..cfg.num_envs {
+            envs.push(WorkerEnv::new(
+                cfg.mode,
+                cfg.base_seed.wrapping_add(i as u64),
+                cfg.ticks_per_step,
+                cfg.max_episode_steps,
+                cfg.latency,
+            ));
+        }
+
         let mut pool = Self {
-            obs_buf: vec![0.0; cfg.num_envs * obs_dim],
-            move_mask_buf: vec![0; cfg.num_envs * move_dim],
-            verb_mask_buf: vec![0; cfg.num_envs * verb_dim],
+            obs_buf,
+            move_mask_buf,
+            verb_mask_buf,
             cfg,
             envs,
         };
@@ -440,8 +596,23 @@ impl SimPool {
         &self.verb_mask_buf
     }
 
+    /// Returns the actor-visible delayed [`ZeroCheatView`] for environment `idx`.
     pub fn env_view(&self, idx: usize) -> Option<&ZeroCheatView> {
-        self.envs.get(idx).map(|e| &e.view)
+        self.envs.get(idx).map(|e| &e.delivered_view)
+    }
+
+    /// Evaluator-only helper exposing authoritative player XZ position (for latency invariance tests).
+    pub fn eval_player_pos(&self, idx: usize) -> Option<(f32, f32)> {
+        self.envs
+            .get(idx)
+            .map(|e| (e.auth_player.x, e.auth_player.z))
+    }
+
+    /// Evaluator-only helper exposing authoritative alive mob count.
+    pub fn eval_alive_mob_count(&self, idx: usize) -> Option<usize> {
+        self.envs
+            .get(idx)
+            .map(|e| e.auth_mobs.iter().filter(|m| m.hp > 0.0).count())
     }
 
     /// Resets environments indicated by `mask` (or all if `mask` is `None`), using `seeds` when provided.

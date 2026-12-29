@@ -8,11 +8,12 @@ pub use ktex::{
     decode_bc1_block, decode_bc2_block, decode_bc3_block, decode_ktex, decode_ktex_file,
     extract_atlas_sprites, extract_dst_assets, parse_atlas_xml, parse_ktex_header, AssetManifest,
     AtlasElement, AtlasXml, KtexError, KtexHeader, KtexMipHeader, KtexPixelFormat, RgbaImage,
-    KTEX_MAGIC,
+    KTEX_MAGIC, MAX_KTEX_DIM, MAX_KTEX_PIXELS,
 };
 pub use server::{
     is_loopback_host, resolve_sandboxed_asset, AssetPathError, ViewerConfig, ViewerError,
-    ViewerHandle, ViewerServer,
+    ViewerHandle, ViewerServer, DEFAULT_REQUEST_DEADLINE, MAX_CONCURRENT_CONNECTIONS,
+    MAX_HEADER_BYTES, MAX_KEEPALIVE_REQUESTS,
 };
 
 #[cfg(test)]
@@ -146,7 +147,7 @@ mod tests {
         ktex.write_u32::<LittleEndian>(packed).unwrap();
         ktex.write_u16::<LittleEndian>(w).unwrap();
         ktex.write_u16::<LittleEndian>(h).unwrap();
-        ktex.write_u16::<LittleEndian>(w * 4).unwrap();
+        ktex.write_u16::<LittleEndian>(w.saturating_mul(4)).unwrap();
         ktex.write_u32::<LittleEndian>(payload.len() as u32).unwrap();
         ktex.extend_from_slice(payload);
         ktex
@@ -518,5 +519,259 @@ mod tests {
         assert_eq!(st, 431);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f020_f021_f052_cumulative_tile_deltas_overlay_source_tick_and_ui_invariants() {
+        let dir = unique_tmp("f020_ui");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpl_path = dir.join("tiles.dstreplay");
+
+        let world = ReplayStaticWorld {
+            width: 16,
+            height: 16,
+            tile_scale: 4.0,
+            tiles: vec![6u16; 256],
+            ..ReplayStaticWorld::default()
+        };
+        let mut w = ReplayWriter::create(&rpl_path, ReplayMetadata::default(), world).unwrap();
+        for tick in 0..16u32 {
+            let mut f = ReplayFrame {
+                tick,
+                sim_t: (tick as f64) * TICK_DT_F64,
+                player: Some(PlayerSnap::default()),
+                ..ReplayFrame::default()
+            };
+            if tick == 2 {
+                f.map_overlay = Some(MapOverlaySnap {
+                    target: "pigking".to_string(),
+                    peaks: vec![MapPeak { wx: 2.0, wz: 2.0, prob: 0.4 }],
+                    ..MapOverlaySnap::default()
+                });
+            }
+            if tick == 4 {
+                f.tile_deltas.push(dst_replay::TileDelta { tx: 3, ty: 4, new_tile: 2 });
+            }
+            if tick == 7 {
+                f.map_overlay = Some(MapOverlaySnap {
+                    target: "pigking".to_string(),
+                    peaks: vec![MapPeak { wx: 9.0, wz: 9.0, prob: 0.95 }],
+                    ..MapOverlaySnap::default()
+                });
+            }
+            if tick == 10 {
+                f.tile_deltas.push(dst_replay::TileDelta { tx: 5, ty: 6, new_tile: 10 });
+            }
+            if tick == 14 {
+                f.tile_deltas.push(dst_replay::TileDelta { tx: 3, ty: 4, new_tile: 11 });
+            }
+            w.push_frame(&f).unwrap();
+        }
+        w.finish().unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_path,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // Cumulative tile deltas: empty at tick 3, edit 1 at tick 6, both (overwritten) at tick 15, reverted on rewind to tick 6!
+        let (_, b3) = dispatch_get(&srv, "/api/frame?tick=3", &host);
+        let j3: serde_json::Value = serde_json::from_slice(&b3).unwrap();
+        assert_eq!(j3["cumulative_tile_deltas"].as_array().unwrap().len(), 0);
+
+        let (_, b6) = dispatch_get(&srv, "/api/frame?tick=6", &host);
+        let j6: serde_json::Value = serde_json::from_slice(&b6).unwrap();
+        assert_eq!(j6["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j6["cumulative_tile_deltas"][0]["new_tile"], 2);
+
+        let (_, b15) = dispatch_get(&srv, "/api/frame?tick=15", &host);
+        let j15: serde_json::Value = serde_json::from_slice(&b15).unwrap();
+        let edits15 = j15["cumulative_tile_deltas"].as_array().unwrap();
+        assert_eq!(edits15.len(), 2);
+        assert_eq!(edits15[0]["new_tile"], 11);
+        assert_eq!(edits15[1]["new_tile"], 10);
+
+        // Rewind to tick 6 still reflects only tick 4's edit.
+        let (_, b6_again) = dispatch_get(&srv, "/api/frame?tick=6", &host);
+        let j6_again: serde_json::Value = serde_json::from_slice(&b6_again).unwrap();
+        assert_eq!(j6_again["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j6_again["cumulative_tile_deltas"][0]["new_tile"], 2);
+
+        // F-052: Map overlay source_tick tracks exact rewind within 10-tick window (ticks 9 -> 5).
+        let (_, ov9) = dispatch_get(&srv, "/api/map_overlay?tick=9", &host);
+        let jov9: serde_json::Value = serde_json::from_slice(&ov9).unwrap();
+        assert_eq!(jov9["source_tick"], 7);
+        assert_eq!(jov9["overlay"]["peaks"][0]["wx"], 9.0);
+
+        let (_, ov5) = dispatch_get(&srv, "/api/map_overlay?tick=5", &host);
+        let jov5: serde_json::Value = serde_json::from_slice(&ov5).unwrap();
+        assert_eq!(jov5["source_tick"], 2);
+        assert_eq!(jov5["overlay"]["peaks"][0]["wx"], 2.0);
+
+        // Verify HTML invariants: tr declared before tile_deltas use, inflight Map promise sharing, no 10-tick overlay bucket.
+        let (_, html_bytes) = dispatch_get(&srv, "/", &host);
+        let html = String::from_utf8(html_bytes).unwrap();
+        let draw_fn = html.find("function drawWorldPane").unwrap();
+        let tr_decl = html[draw_fn..].find("const tr = state.terrain;").unwrap();
+        let tile_use = html[draw_fn..].find("tileEdits").unwrap();
+        assert!(tr_decl < tile_use, "tr must be declared before tile_deltas branch");
+        assert!(html.contains("inflight: new Map()"));
+        assert!(!html.contains("Math.floor(clamped / 10) * 10"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f022_mixed_rate_sim_t_frame_alignment_matches_summary() {
+        // Live reference at 15 Hz (ticks 0, 1, 2, ... spaced by 2*DT) vs Sim candidate at 30 Hz (ticks 0, 1, 2, ... spaced by 1*DT).
+        let mut live_frames = Vec::new();
+        let mut sim_frames = Vec::new();
+        for i in 0..20u32 {
+            let sim_t = (i as f64) * TICK_DT_F64;
+            let x = (sim_t as f32) * 6.0;
+            sim_frames.push(ReplayFrame {
+                tick: i,
+                sim_t,
+                player: Some(PlayerSnap {
+                    pos: Vec3::new(x, 0.0, 0.0),
+                    ..PlayerSnap::default()
+                }),
+                ..ReplayFrame::default()
+            });
+            if i % 2 == 0 {
+                live_frames.push(ReplayFrame {
+                    tick: i / 2, // deliberately different tick numbering!
+                    sim_t,
+                    player: Some(PlayerSnap {
+                        pos: Vec3::new(x, 0.0, 0.0),
+                        ..PlayerSnap::default()
+                    }),
+                    ..ReplayFrame::default()
+                });
+            }
+        }
+        let r_live = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata {
+                label: "live_15hz".to_string(),
+                is_live_trace: true,
+                tick_rate_hz: 15,
+                ..ReplayMetadata::default()
+            },
+            ReplayStaticWorld::default(),
+            live_frames,
+        );
+        let r_sim = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata {
+                label: "sim_30hz".to_string(),
+                is_live_trace: false,
+                tick_rate_hz: 30,
+                ..ReplayMetadata::default()
+            },
+            ReplayStaticWorld::default(),
+            sim_frames,
+        );
+
+        let srv = ViewerServer::from_readers(r_live, Some(r_sim), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (_, mb) = dispatch_get(&srv, "/api/meta", &host);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["diff_align_by_sim_t"], true);
+        assert!(meta["divergence_summary"]["first_divergence_tick"].is_null());
+
+        // Request live tick 5 (sim_t = 10 * DT): must align to sim tick 10 (NOT sim tick 5!).
+        let (st, fb) = dispatch_get(&srv, "/api/frame?tick=5", &host);
+        assert_eq!(st, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["diff_align_mode"], "sim_t");
+        assert_eq!(fr["tick"], 5);
+        assert_eq!(fr["diff_tick"], 10);
+        assert_eq!(fr["delta"]["diverged"], false);
+        assert!(fr["delta"]["player_pos_err"].as_f64().unwrap() < 1e-4);
+
+        // Explicit user millisecond offset (+100 ms = +3 ticks @ 30 Hz -> sim tick 13).
+        let (st2, fb2) = dispatch_get(&srv, "/api/frame?tick=5&diff_offset_ms=100", &host);
+        assert_eq!(st2, 200);
+        let fr2: serde_json::Value = serde_json::from_slice(&fb2).unwrap();
+        assert_eq!(fr2["diff_tick"], 13);
+    }
+
+    #[test]
+    fn f050_bounded_unterminated_header_slow_client_and_keepalive_cap() {
+        let dir = unique_tmp("f050_http");
+        std::fs::create_dir_all(&dir).unwrap();
+        let rpl_path = dir.join("r.dstreplay");
+        generate_test_replay(&rpl_path, 0.0);
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_path,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // 1. Unterminated 64 KiB request line (no `\n`) rejected immediately with 414 without buffering all 64 KiB.
+        let mut unterminated_req = b"GET /".to_vec();
+        unterminated_req.resize(64 * 1024, b'x');
+        let (st, _, _) = parse_http_response(&srv.dispatch_raw_http(&unterminated_req));
+        assert_eq!(st, 414);
+
+        // 2. Unterminated 32 KiB header line (no `\n`) rejected immediately with 431.
+        let mut unterminated_hdr = format!("GET /api/meta HTTP/1.1\r\nHost: {host}\r\nX-Big: ").into_bytes();
+        unterminated_hdr.resize(32 * 1024, b'y');
+        let (st, _, _) = parse_http_response(&srv.dispatch_raw_http(&unterminated_hdr));
+        assert_eq!(st, 431);
+
+        // 3. Slow-dripping client exceeding absolute request header deadline -> 408 Request Timeout.
+        struct SlowDripReader {
+            data: Vec<u8>,
+            pos: usize,
+            delay: std::time::Duration,
+        }
+        impl Read for SlowDripReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                std::thread::sleep(self.delay);
+                buf[0] = self.data[self.pos];
+                self.pos += 1;
+                Ok(1)
+            }
+        }
+        let slow = SlowDripReader {
+            data: format!("GET /api/meta HTTP/1.1\r\nHost: {host}\r\n\r\n").into_bytes(),
+            pos: 0,
+            delay: std::time::Duration::from_millis(8),
+        };
+        let raw_slow = srv.dispatch_raw_http_reader(slow, Some(std::time::Duration::from_millis(25)));
+        assert_eq!(parse_http_response(&raw_slow).0, 408);
+
+        // 4. Keep-alive cap stops at MAX_KEEPALIVE_REQUESTS with `Connection: close`.
+        let one_req = format!("GET /api/version HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let many = one_req.repeat(MAX_KEEPALIVE_REQUESTS + 5);
+        let raw_many = srv.dispatch_raw_http(many.as_bytes());
+        let many_str = String::from_utf8_lossy(&raw_many);
+        assert_eq!(many_str.matches("HTTP/1.1 200 OK").count(), MAX_KEEPALIVE_REQUESTS);
+        assert!(many_str.contains("Connection: close"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn f051_ktex_rejects_oversized_dimensions_and_short_payload_before_alloc() {
+        // Tiny 16-byte payload claiming 65535x65535 BC3 (~16 GiB RGBA) must fail cleanly without OOM!
+        let ktex_huge = build_synthetic_ktex(KtexPixelFormat::Dxt5, u16::MAX, u16::MAX, &[0u8; 16]);
+        assert!(matches!(decode_ktex(&ktex_huge, 0), Err(KtexError::Malformed(_))));
+
+        // Valid 2048x2048 dimensions claiming only 16 bytes of BC3 payload must fail BEFORE allocating 16 MiB RGBA!
+        let ktex_short = build_synthetic_ktex(KtexPixelFormat::Dxt5, 2048, 2048, &[0u8; 16]);
+        assert!(matches!(decode_ktex(&ktex_short, 0), Err(KtexError::Malformed(_))));
     }
 }

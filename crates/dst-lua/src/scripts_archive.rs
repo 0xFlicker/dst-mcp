@@ -5,6 +5,15 @@ use std::io::Read;
 use std::path::Path;
 use zip::ZipArchive;
 
+/// Maximum number of ZIP entries permitted in a loaded `scripts.zip` archive.
+pub const MAX_ARCHIVE_ENTRIES: usize = 16_384;
+/// Maximum uncompressed byte size permitted for a single `.lua` entry (`8 MiB`).
+pub const MAX_SCRIPT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum aggregate uncompressed `.lua` bytes permitted across an entire archive (`128 MiB`).
+pub const MAX_ARCHIVE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// Cap on untrusted ZIP header `size()` used solely as an initial `Vec` allocation hint.
+const INITIAL_BUF_CAP_HINT: usize = 256 * 1024;
+
 /// Immutable in-memory `scripts.zip` archive shared across parallel simulation workers via `Arc`.
 ///
 /// Stores raw `&[u8]` byte payloads (never UTF-8 decoded) so files with Latin-1 comment bytes
@@ -31,27 +40,80 @@ impl ScriptsArchive {
         }
     }
 
-    /// Loads an entire DST `scripts.zip` archive into memory.
+    /// Loads `.lua` scripts from a DST `scripts.zip` archive into memory while enforcing strict
+    /// entry-count, per-file, and aggregate uncompressed byte budgets (independent of untrusted
+    /// ZIP metadata) and rejecting colliding normalized paths.
     pub fn load_zip(path: &Path) -> Result<Self, LuaHostError> {
+        Self::load_zip_with_limits(
+            path,
+            MAX_ARCHIVE_ENTRIES,
+            MAX_SCRIPT_FILE_BYTES,
+            MAX_ARCHIVE_TOTAL_BYTES,
+        )
+    }
+
+    pub(crate) fn load_zip_with_limits(
+        path: &Path,
+        max_entries: usize,
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+    ) -> Result<Self, LuaHostError> {
         let file = File::open(path)?;
         let mut archive = ZipArchive::new(file)?;
-        let mut entries = FxHashMap::with_capacity_and_hasher(archive.len(), Default::default());
+        let entry_count = archive.len();
+        if entry_count > max_entries {
+            return Err(LuaHostError::ArchiveLimitExceeded(format!(
+                "archive has {entry_count} entries, exceeding limit of {max_entries}"
+            )));
+        }
 
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
+        let mut entries =
+            FxHashMap::with_capacity_and_hasher(entry_count.min(max_entries), Default::default());
+        let mut total_bytes: u64 = 0;
+
+        for i in 0..entry_count {
+            let entry = archive.by_index(i)?;
             if entry.is_dir() {
                 continue;
             }
             let key = normalize_path(entry.name());
-            let mut buf = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut buf)?;
+            if !key.to_ascii_lowercase().ends_with(".lua") {
+                continue;
+            }
+            if entries.contains_key(&key) {
+                return Err(LuaHostError::DuplicateArchiveEntry { path: key });
+            }
+
+            let remaining_total = max_total_bytes.saturating_sub(total_bytes);
+            let read_limit = max_file_bytes.min(remaining_total);
+            let cap_hint = (entry.size().min(read_limit) as usize).min(INITIAL_BUF_CAP_HINT);
+            let mut buf = Vec::with_capacity(cap_hint);
+            entry
+                .take(read_limit.saturating_add(1))
+                .read_to_end(&mut buf)?;
+
+            let len = buf.len() as u64;
+            if len > max_file_bytes {
+                return Err(LuaHostError::ArchiveLimitExceeded(format!(
+                    "entry `{key}` exceeds per-file limit of {max_file_bytes} bytes"
+                )));
+            }
+            total_bytes = total_bytes
+                .checked_add(len)
+                .filter(|&sum| sum <= max_total_bytes)
+                .ok_or_else(|| {
+                    LuaHostError::ArchiveLimitExceeded(format!(
+                        "archive exceeds aggregate uncompressed limit of {max_total_bytes} bytes at `{key}`"
+                    ))
+                })?;
+
             entries.insert(key, buf);
         }
 
         Ok(Self { entries })
     }
 
-    /// Number of files stored in this archive.
+    /// Number of `.lua` script files stored in this archive.
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -111,7 +173,7 @@ impl ScriptsArchive {
     }
 
     /// Resolves a Lua `require(...)` module name (converting `.` to `/`) and rejects
-    /// precompiled bytecode (such as legacy 32-bit `scripts/nis/xbnyn.lua`).
+    /// precompiled bytecode (Lua 5.1 `\x1bLua` and LuaJIT `\x1bLJ`).
     pub fn resolve_module(&self, modname: &str) -> Result<Option<(&str, &[u8])>, LuaHostError> {
         let trimmed = modname.trim();
         let slash_path = if let Some(stem) = trimmed.strip_suffix(".lua") {
@@ -153,10 +215,11 @@ impl ScriptsArchive {
     }
 }
 
-/// Returns `true` if `bytes` begins with the Lua precompiled bytecode signature (`\x1bLua`).
+/// Returns `true` if `bytes` begins with a supported VM precompiled bytecode signature:
+/// standard PUC Lua (`\x1bLua`) or LuaJIT (`\x1bLJ`).
 #[inline]
 pub fn is_lua_bytecode(bytes: &[u8]) -> bool {
-    bytes.starts_with(b"\x1bLua")
+    bytes.starts_with(b"\x1bLua") || bytes.starts_with(b"\x1bLJ")
 }
 
 /// Normalizes slashes and leading `./` or `/` so lookups match `scripts.zip` keys uniformly.

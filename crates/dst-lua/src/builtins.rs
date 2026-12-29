@@ -2,7 +2,7 @@ use crate::error::LuaHostError;
 use crate::host::HostState;
 use crate::scripts_archive::{is_lua_bytecode, ScriptsArchive};
 use dst_core::{anglediff_f32, klei_hash_bytes, klei_perlin, DeterministicRng};
-use mlua::{Function, Lua, MultiValue, Table, Value};
+use mlua::{ChunkMode, Function, Lua, MultiValue, Table, Value};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -185,7 +185,11 @@ pub fn install_builtins(
                 ));
             }
             let env = lua.create_table()?;
-            let chunk = lua.load(bytes.as_ref()).set_name("=sandbox").set_environment(env);
+            let chunk = lua
+                .load(bytes.as_ref())
+                .set_name("=sandbox")
+                .set_mode(ChunkMode::Text)
+                .set_environment(env);
             chunk.eval::<MultiValue>()
         })?,
     )?;
@@ -526,7 +530,11 @@ fn install_script_loaders(lua: &Lua, scripts: &Arc<ScriptsArchive>) -> mlua::Res
                 match resolved {
                     Ok((canon, bytes)) => {
                         let chunk_name = format!("@{canon}");
-                        let func = lua.load(bytes).set_name(&chunk_name).into_function()?;
+                        let func = lua
+                            .load(bytes)
+                            .set_name(&chunk_name)
+                            .set_mode(ChunkMode::Text)
+                            .into_function()?;
                         Ok(Value::Function(func))
                     }
                     Err(LuaHostError::UnsupportedBytecode { path }) => {
@@ -553,7 +561,11 @@ fn install_script_loaders(lua: &Lua, scripts: &Arc<ScriptsArchive>) -> mlua::Res
             match arc_loadfile.load_lua_bytes(&path) {
                 Ok((canon, bytes)) => {
                     let chunk_name = format!("@{canon}");
-                    let func = lua.load(bytes).set_name(&chunk_name).into_function()?;
+                    let func = lua
+                        .load(bytes)
+                        .set_name(&chunk_name)
+                        .set_mode(ChunkMode::Text)
+                        .into_function()?;
                     Ok((Value::Function(func), Value::Nil))
                 }
                 Err(e) => Ok((Value::Nil, Value::String(lua.create_string(e.to_string())?))),
@@ -567,7 +579,11 @@ fn install_script_loaders(lua: &Lua, scripts: &Arc<ScriptsArchive>) -> mlua::Res
         match arc_req.resolve_module(&modname) {
             Ok(Some((canon, bytes))) => {
                 let chunk_name = format!("@{canon}");
-                let func = lua.load(bytes).set_name(&chunk_name).into_function()?;
+                let func = lua
+                    .load(bytes)
+                    .set_name(&chunk_name)
+                    .set_mode(ChunkMode::Text)
+                    .into_function()?;
                 Ok(Value::Function(func))
             }
             Ok(None) => Ok(Value::String(lua.create_string(format!(

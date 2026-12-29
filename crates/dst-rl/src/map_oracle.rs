@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use dst_core::Vec3;
+use dst_core::{Vec3, TILE_SCALE};
 use dst_world::{MapExplorer, RoadManager, ShardKind, WorldMap, TAXONOMY_HASH};
 use mlua::{Function, Lua, RegistryKey, Table};
 use serde::{Deserialize, Serialize};
@@ -69,7 +69,38 @@ pub struct MapPredictRequest {
 }
 
 impl MapPredictRequest {
+    /// Builds a strictly fog-gated prediction request directly from a (possibly delayed)
+    /// [`ZeroCheatView`] without consulting live authoritative `MapExplorer` or `WorldMap` (`F-009`).
+    pub fn from_delayed_view(
+        shard: ShardKind,
+        width: u32,
+        height: u32,
+        view: &ZeroCheatView,
+        targets: Vec<String>,
+    ) -> Self {
+        let frontiers = extract_frontiers_from_revealed(width, height, &view.revealed_tiles, 64);
+        let shard_str = match shard {
+            ShardKind::Caves => "caves".to_string(),
+            ShardKind::Surface | ShardKind::Arena => "surface".to_string(),
+        };
+        Self {
+            shard: shard_str,
+            width,
+            height,
+            revealed_tiles: view.revealed_tiles.clone(),
+            witnessed_pois: view.witnessed_pois.clone(),
+            player: [view.player.x, view.player.z],
+            targets: targets.into_iter().take(MAX_TARGETS).collect(),
+            frontiers: frontiers.into_iter().take(MAX_FRONTIERS).collect(),
+            visited_branches: Vec::new(),
+            top_k: 5,
+            include_oracle_overlay: false,
+        }
+    }
+
     /// Builds a strictly fog-gated prediction request directly from [`ZeroCheatView`] + [`MapExplorer`].
+    /// Frontiers are extracted strictly from `view.revealed_tiles` when present so delayed views
+    /// never read newer tiles from live `explorer`.
     pub fn from_zero_cheat(
         shard: ShardKind,
         map: &WorldMap,
@@ -77,7 +108,11 @@ impl MapPredictRequest {
         view: &ZeroCheatView,
         targets: Vec<String>,
     ) -> Self {
-        let frontiers = extract_frontiers_from_explorer(map, explorer, 64);
+        let frontiers = if !view.revealed_tiles.is_empty() {
+            extract_frontiers_from_revealed(map.width, map.height, &view.revealed_tiles, 64)
+        } else {
+            extract_frontiers_from_explorer(map, explorer, 64)
+        };
         let shard_str = match shard {
             ShardKind::Caves => "caves".to_string(),
             ShardKind::Surface | ShardKind::Arena => "surface".to_string(),
@@ -277,6 +312,103 @@ pub fn extract_frontiers_from_explorer(
     chosen.into_iter().map(|(_, _, f)| f).collect()
 }
 
+/// Extracts exploration frontiers strictly from a client [`ZeroCheatView`]'s `revealed_tiles`
+/// without reading live authoritative `MapExplorer` or `WorldMap` state (`F-009`).
+pub fn extract_frontiers_from_revealed(
+    width: u32,
+    height: u32,
+    revealed_tiles: &[ClientRevealedTile],
+    max_frontiers: usize,
+) -> Vec<FrontierCandidate> {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 3 || h < 3 || revealed_tiles.is_empty() || max_frontiers == 0 {
+        return Vec::new();
+    }
+    let Some(n_cells) = w.checked_mul(h) else {
+        return Vec::new();
+    };
+    if n_cells > dst_world::MAX_WORLD_MAP_CELLS {
+        return Vec::new();
+    }
+    // 0 = fog, 1 = revealed impassable, 2 = revealed passable.
+    let mut state = vec![0u8; n_cells];
+    for t in revealed_tiles {
+        let tx = t.tx as usize;
+        let ty = t.ty as usize;
+        if tx < w && ty < h {
+            state[ty * w + tx] = if t.passable { 2 } else { 1 };
+        }
+    }
+
+    let wi = width as i32;
+    let hi = height as i32;
+    let mut raw: Vec<(i32, i32, f32, f32, u32)> = Vec::new();
+    for ty in 1..(hi - 1) {
+        for tx in 1..(wi - 1) {
+            if state[(ty as usize) * w + (tx as usize)] != 2 {
+                continue;
+            }
+            let mut fog_dx = 0.0f32;
+            let mut fog_dz = 0.0f32;
+            let mut fog_neighbors = 0u32;
+            for &(dx, dy) in &[
+                (1, 0),
+                (-1, 0),
+                (0, 1),
+                (0, -1),
+                (1, 1),
+                (1, -1),
+                (-1, 1),
+                (-1, -1),
+            ] {
+                let ntx = (tx + dx) as usize;
+                let nty = (ty + dy) as usize;
+                if state[nty * w + ntx] == 0 {
+                    fog_dx += dx as f32;
+                    fog_dz += dy as f32;
+                    fog_neighbors += 1;
+                }
+            }
+            if fog_neighbors > 0 {
+                let len = (fog_dx * fog_dx + fog_dz * fog_dz).sqrt().max(1e-5);
+                raw.push((tx, ty, fog_dx / len, fog_dz / len, fog_neighbors));
+            }
+        }
+    }
+
+    raw.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0)));
+
+    let mut chosen: Vec<(i32, i32, FrontierCandidate)> = Vec::new();
+    let min_sep_sq = 16i32;
+    for (tx, ty, hx, hz, _) in raw {
+        if chosen.len() >= max_frontiers {
+            break;
+        }
+        if chosen
+            .iter()
+            .any(|(cx, cy, _)| (cx - tx).pow(2) + (cy - ty).pow(2) < min_sep_sq)
+        {
+            continue;
+        }
+        let cx = ((tx as f32) - (width as f32) * 0.5) * TILE_SCALE;
+        let cz = ((ty as f32) - (height as f32) * 0.5) * TILE_SCALE;
+        chosen.push((
+            tx,
+            ty,
+            FrontierCandidate {
+                x: cx,
+                z: cz,
+                heading_x: Some(hx),
+                heading_z: Some(hz),
+                branch_id: Some(format!("f_{tx}_{ty}")),
+            },
+        ));
+    }
+
+    chosen.into_iter().map(|(_, _, f)| f).collect()
+}
+
 #[derive(Clone, Copy)]
 struct GeoNode {
     cost: f32,
@@ -452,7 +584,8 @@ pub struct HttpMapUNetOracle {
 }
 
 impl HttpMapUNetOracle {
-    /// Constructs a client bound strictly to loopback (`http://127.0.0.1:<port>` or `localhost`).
+    /// Constructs a client bound strictly to loopback (`http://127.0.0.1:<port>`, `localhost`, or `[::1]`)
+    /// with environment proxies disabled and automatic HTTP redirects disabled (`F-002`).
     pub fn new(base_url: impl Into<String>, timeout_secs: u64) -> Result<Self, RlError> {
         let raw = base_url.into();
         let trimmed = raw.trim_end_matches('/').to_string();
@@ -460,6 +593,8 @@ impl HttpMapUNetOracle {
             return Err(RlError::NonLoopbackEndpoint(trimmed));
         }
         let cfg = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(timeout_secs.max(1))))
             .build();
         Ok(Self {
@@ -472,7 +607,7 @@ impl HttpMapUNetOracle {
         Self::new("http://127.0.0.1:8768", 5).expect("loopback literal valid")
     }
 
-    /// Probes `GET /health` and verifies the server matches `TAXONOMY_HASH`.
+    /// Probes `GET /health` and verifies the server explicitly reports matching `TAXONOMY_HASH`.
     pub fn health(&self) -> Result<JsonValue, RlError> {
         let url = format!("{}/health", self.base_url);
         let mut resp = self
@@ -485,12 +620,15 @@ impl HttpMapUNetOracle {
             .read_to_string()
             .map_err(|e| RlError::Http(e.to_string()))?;
         let val: JsonValue = serde_json::from_str(&text)?;
-        if let Some(h) = val.get("taxonomy_hash").and_then(|v| v.as_str()) {
-            if h != TAXONOMY_HASH {
-                return Err(RlError::MapOracle(format!(
-                    "HTTP MapUNet taxonomy_hash mismatch: {h:?} != {TAXONOMY_HASH:?}"
-                )));
-            }
+        let Some(h) = val.get("taxonomy_hash").and_then(|v| v.as_str()) else {
+            return Err(RlError::MapOracle(
+                "HTTP MapUNet /health response missing taxonomy_hash".to_string(),
+            ));
+        };
+        if h != TAXONOMY_HASH {
+            return Err(RlError::MapOracle(format!(
+                "HTTP MapUNet taxonomy_hash mismatch: {h:?} != {TAXONOMY_HASH:?}"
+            )));
         }
         Ok(val)
     }
@@ -515,17 +653,57 @@ impl MapOracle for HttpMapUNetOracle {
     }
 }
 
+/// Strictly validates that `url` is a plain `http://` loopback URI with no userinfo,
+/// no query/fragment smuggling, balanced IPv6 brackets, and a valid loopback host (`F-002`).
 pub fn is_loopback_http_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("http://") else {
+    if url.is_empty()
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'\\')
+    {
+        return false;
+    }
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = if let Some(h) = host_port.strip_prefix('[') {
-        h.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    if uri.query().is_some() {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    let auth_str = authority.as_str();
+    // Reject any userinfo (`user@host`, `127.0.0.1@evil.com`) or empty authority.
+    if auth_str.is_empty() || auth_str.contains('@') {
+        return false;
+    }
+    if let Some(port) = authority.port_u16() {
+        if port == 0 {
+            return false;
+        }
+    }
+    let host = authority.host();
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // Strip brackets for IPv6 literal (`[::1]`) and ensure brackets are well-formed.
+    let ip_str = if host.starts_with('[') || host.ends_with(']') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return false;
+        };
+        if inner.contains('[') || inner.contains(']') {
+            return false;
+        }
+        inner
+    } else {
+        host
+    };
+    ip_str
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 // ---------------------------------------------------------------------------
@@ -552,6 +730,7 @@ impl LuaMobileUNetOracle {
         let client_mod: Table = lua
             .load(&client_bytes)
             .set_name("map_unet_client.lua")
+            .set_mode(mlua::ChunkMode::Text)
             .eval()?;
 
         let dir_owned: PathBuf = mod_scripts_dir.to_path_buf();
@@ -568,6 +747,7 @@ impl LuaMobileUNetOracle {
             let val: mlua::Value = lua_ctx
                 .load(&bytes)
                 .set_name(format!("map_unet_{shard}.lua"))
+                .set_mode(mlua::ChunkMode::Text)
                 .eval()?;
             Ok(val)
         })?;
@@ -610,128 +790,197 @@ impl MapOracle for LuaMobileUNetOracle {
     }
 }
 
+fn checked_f32_val(val: Option<&JsonValue>, field: &str) -> Result<f32, RlError> {
+    let raw = val
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| RlError::MapOracle(format!("missing/non-numeric field {field}")))?;
+    if !raw.is_finite() || raw.abs() > (f32::MAX as f64) {
+        return Err(RlError::MapOracle(format!(
+            "out-of-range/non-finite float in field {field}: {raw}"
+        )));
+    }
+    Ok(raw as f32)
+}
+
+fn checked_f32_opt(val: Option<&JsonValue>, default: f32, field: &str) -> Result<f32, RlError> {
+    match val {
+        None | Some(JsonValue::Null) => Ok(default),
+        Some(_) => checked_f32_val(val, field),
+    }
+}
+
 pub fn parse_map_predict_response(
     raw: &JsonValue,
     default_backend: &str,
-    default_shard: &str,
+    expected_shard: &str,
     revealed_fallback: usize,
 ) -> Result<MapPredictResponse, RlError> {
+    if !raw.is_object() {
+        return Err(RlError::MapOracle(
+            "MapUNet response must be a JSON object".to_string(),
+        ));
+    }
+    if let Some(err) = raw.get("error").and_then(|v| v.as_str()) {
+        return Err(RlError::MapOracle(format!("oracle error: {err}")));
+    }
+
+    let taxonomy_hash = raw
+        .get("taxonomy_hash")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            RlError::MapOracle("MapUNet response missing required taxonomy_hash".to_string())
+        })?;
+    if taxonomy_hash != TAXONOMY_HASH {
+        return Err(RlError::MapOracle(format!(
+            "MapUNet response taxonomy_hash mismatch: {taxonomy_hash:?} != {TAXONOMY_HASH:?}"
+        )));
+    }
+
+    let shard = raw
+        .get("shard")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| RlError::MapOracle("MapUNet response missing required shard".to_string()))?;
+    if shard != expected_shard {
+        return Err(RlError::MapOracle(format!(
+            "MapUNet response shard mismatch: got {shard:?}, expected {expected_shard:?}"
+        )));
+    }
+
     let backend = raw
         .get("backend")
         .and_then(|v| v.as_str())
         .unwrap_or(default_backend)
-        .to_string();
-    let shard = raw
-        .get("shard")
-        .and_then(|v| v.as_str())
-        .unwrap_or(default_shard)
-        .to_string();
-    let taxonomy_hash = raw
-        .get("taxonomy_hash")
-        .and_then(|v| v.as_str())
-        .unwrap_or(TAXONOMY_HASH)
         .to_string();
     let revealed_tiles = raw
         .get("revealed_tiles")
         .and_then(|v| v.as_u64())
         .map(|n| n as usize)
         .unwrap_or(revealed_fallback);
-    let latency_ms = raw
-        .get("latency_ms")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-
-    let mut predictions = HashMap::new();
-    if let Some(preds) = raw.get("predictions").and_then(|v| v.as_object()) {
-        for (query, entry) in preds {
-            let channel = entry
-                .get("channel")
-                .and_then(|v| v.as_str())
-                .unwrap_or(query)
-                .to_string();
-            let kind = entry
-                .get("kind")
-                .and_then(|v| v.as_str())
-                .unwrap_or("poi")
-                .to_string();
-            let max_fog_prob = entry
-                .get("max_fog_prob")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0) as f32;
-
-            let mut peaks = Vec::new();
-            if let Some(arr) = entry.get("peaks").and_then(|v| v.as_array()) {
-                for p in arr {
-                    peaks.push(MapPeak {
-                        x: p.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        z: p.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        tile_x: p.get("tile_x").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        tile_y: p.get("tile_y").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
-                        probability: p
-                            .get("probability")
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0) as f32,
-                    });
-                }
+    let latency_ms = match raw.get("latency_ms") {
+        None | Some(JsonValue::Null) => 0.0,
+        Some(v) => {
+            let f = v
+                .as_f64()
+                .ok_or_else(|| RlError::MapOracle("non-numeric latency_ms".to_string()))?;
+            if !f.is_finite() || f < 0.0 {
+                return Err(RlError::MapOracle(format!("invalid latency_ms: {f}")));
             }
+            f
+        }
+    };
 
-            let mut ranked_frontiers = Vec::new();
-            if let Some(arr) = entry.get("ranked_frontiers").and_then(|v| v.as_array()) {
-                for rf in arr {
-                    ranked_frontiers.push(RankedFrontier {
-                        x: rf.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        z: rf.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        score: rf.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
-                        travel_tiles: rf
-                            .get("travel_tiles")
-                            .or_else(|| rf.get("geodesic_tiles"))
-                            .and_then(|v| v.as_f64())
-                            .unwrap_or(0.0) as f32,
-                        branch_id: rf
-                            .get("branch_id")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string()),
-                    });
-                }
+    let preds = raw
+        .get("predictions")
+        .and_then(|v| v.as_object())
+        .ok_or_else(|| {
+            RlError::MapOracle("MapUNet response missing predictions object".to_string())
+        })?;
+    if preds.is_empty() {
+        return Err(RlError::MapOracle(
+            "MapUNet response contains empty predictions object".to_string(),
+        ));
+    }
+
+    let mut predictions = HashMap::with_capacity(preds.len());
+    for (query, entry) in preds {
+        if !entry.is_object() {
+            return Err(RlError::MapOracle(format!(
+                "prediction entry for {query:?} must be an object"
+            )));
+        }
+        let channel = entry
+            .get("channel")
+            .and_then(|v| v.as_str())
+            .unwrap_or(query)
+            .to_string();
+        let kind = entry
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("poi")
+            .to_string();
+        let max_fog_prob = checked_f32_opt(entry.get("max_fog_prob"), 0.0, "max_fog_prob")?;
+
+        let mut peaks = Vec::new();
+        if let Some(arr) = entry.get("peaks").and_then(|v| v.as_array()) {
+            for p in arr {
+                let tile_x = p
+                    .get("tile_x")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| i32::try_from(n).map_err(|_| RlError::MapOracle("tile_x overflow".into())))
+                    .transpose()?
+                    .unwrap_or(0);
+                let tile_y = p
+                    .get("tile_y")
+                    .and_then(|v| v.as_i64())
+                    .map(|n| i32::try_from(n).map_err(|_| RlError::MapOracle("tile_y overflow".into())))
+                    .transpose()?
+                    .unwrap_or(0);
+                peaks.push(MapPeak {
+                    x: checked_f32_val(p.get("x"), "peak.x")?,
+                    z: checked_f32_val(p.get("z"), "peak.z")?,
+                    tile_x,
+                    tile_y,
+                    probability: checked_f32_val(p.get("probability"), "peak.probability")?,
+                });
             }
+        }
 
-            let mut heat_cells = Vec::new();
-            if let Some(heat) = entry
-                .get("oracle_overlay")
-                .and_then(|o| o.get("heat"))
-                .and_then(|v| v.as_array())
-            {
-                for cell in heat {
-                    if let Some(tri) = cell.as_array() {
-                        if tri.len() >= 3 {
-                            heat_cells.push(OracleHeatCell {
-                                x: tri[0].as_f64().unwrap_or(0.0) as f32,
-                                z: tri[1].as_f64().unwrap_or(0.0) as f32,
-                                probability: tri[2].as_f64().unwrap_or(0.0) as f32,
-                            });
-                        }
+        let mut ranked_frontiers = Vec::new();
+        if let Some(arr) = entry.get("ranked_frontiers").and_then(|v| v.as_array()) {
+            for rf in arr {
+                ranked_frontiers.push(RankedFrontier {
+                    x: checked_f32_val(rf.get("x"), "frontier.x")?,
+                    z: checked_f32_val(rf.get("z"), "frontier.z")?,
+                    score: checked_f32_val(rf.get("score"), "frontier.score")?,
+                    travel_tiles: checked_f32_opt(
+                        rf.get("travel_tiles").or_else(|| rf.get("geodesic_tiles")),
+                        0.0,
+                        "frontier.travel_tiles",
+                    )?,
+                    branch_id: rf
+                        .get("branch_id")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                });
+            }
+        }
+
+        let mut heat_cells = Vec::new();
+        if let Some(heat) = entry
+            .get("oracle_overlay")
+            .and_then(|o| o.get("heat"))
+            .and_then(|v| v.as_array())
+        {
+            for cell in heat {
+                if let Some(tri) = cell.as_array() {
+                    if tri.len() >= 3 {
+                        heat_cells.push(OracleHeatCell {
+                            x: checked_f32_val(tri.first(), "heat.x")?,
+                            z: checked_f32_val(tri.get(1), "heat.z")?,
+                            probability: checked_f32_val(tri.get(2), "heat.prob")?,
+                        });
                     }
                 }
             }
-
-            predictions.insert(
-                query.clone(),
-                TargetPrediction {
-                    channel,
-                    kind,
-                    max_fog_prob,
-                    peaks,
-                    ranked_frontiers,
-                    heat_cells,
-                },
-            );
         }
+
+        predictions.insert(
+            query.clone(),
+            TargetPrediction {
+                channel,
+                kind,
+                max_fog_prob,
+                peaks,
+                ranked_frontiers,
+                heat_cells,
+            },
+        );
     }
 
     Ok(MapPredictResponse {
         backend,
-        shard,
-        taxonomy_hash,
+        shard: shard.to_string(),
+        taxonomy_hash: taxonomy_hash.to_string(),
         revealed_tiles,
         latency_ms,
         predictions,

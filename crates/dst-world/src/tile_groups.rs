@@ -2,6 +2,8 @@
 
 use rustc_hash::FxHashSet;
 
+use crate::error::WorldError;
+
 /// Canonical static `GROUND` / `WORLD_TILES` IDs and `TileManager` dynamic ranges
 /// (`scripts/constants.lua`, `scripts/tiledefs.lua`, `scripts/tilemanager.lua`).
 pub mod world_tiles {
@@ -182,13 +184,30 @@ impl TileGroupManager {
 
     // --- 17 Native `TileGroupManager` Methods ---
 
+    /// Adds a new tile group. If `parent` is `Some(p)`, `p` must reference an already-existing
+    /// group (`p < new_id`); invalid/forward parent IDs are rejected (preventing parent cycles).
     pub fn add_tile_group(&mut self, parent: Option<u32>) -> u32 {
         let id = self.groups.len() as u32;
+        let valid_parent = parent.filter(|&p| (p as usize) < self.groups.len());
         self.groups.push(TileGroup {
-            parent,
+            parent: valid_parent,
             ..Default::default()
         });
         id
+    }
+
+    /// Checked variant of [`Self::add_tile_group`] returning an error if `parent` does not
+    /// identify an already-existing tile group.
+    pub fn try_add_tile_group(&mut self, parent: Option<u32>) -> Result<u32, WorldError> {
+        if let Some(p) = parent {
+            if (p as usize) >= self.groups.len() {
+                return Err(WorldError::SaveParse(format!(
+                    "invalid tile group parent id {p} (only {} groups exist)",
+                    self.groups.len()
+                )));
+            }
+        }
+        Ok(self.add_tile_group(parent))
     }
 
     pub fn set_valid_tile_range(&mut self, group_id: u32, start: u16, end: u16) {
@@ -270,26 +289,32 @@ impl TileGroupManager {
 
     // --- Query Methods ---
 
-    /// Tests whether `tile` belongs to `group_id` (respecting inheritance & explicit overrides).
+    /// Tests whether `tile` belongs to `group_id` (respecting inheritance & explicit overrides)
+    /// using bounded iterative traversal (immune to stack overflow or parent cycles).
     pub fn contains(&self, group_id: u32, tile: u16) -> bool {
-        let Some(g) = self.groups.get(group_id as usize) else {
-            return false;
-        };
-        if g.invalid_tiles.contains(&tile) {
-            return false;
-        }
-        if g.valid_tiles.contains(&tile) {
-            return true;
-        }
-        for &(lo, hi) in &g.valid_ranges {
-            if tile >= lo && tile <= hi {
+        let mut cur = Some(group_id);
+        let mut steps = 0usize;
+        let max_steps = self.groups.len();
+        while let Some(gid) = cur {
+            if steps >= max_steps {
+                return false;
+            }
+            steps += 1;
+            let Some(g) = self.groups.get(gid as usize) else {
+                return false;
+            };
+            if g.invalid_tiles.contains(&tile) {
+                return false;
+            }
+            if g.valid_tiles.contains(&tile) {
                 return true;
             }
-        }
-        if let Some(parent) = g.parent {
-            if parent != group_id {
-                return self.contains(parent, tile);
+            for &(lo, hi) in &g.valid_ranges {
+                if tile >= lo && tile <= hi {
+                    return true;
+                }
             }
+            cur = g.parent.filter(|&p| p != gid);
         }
         false
     }

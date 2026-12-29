@@ -885,6 +885,7 @@ fn import_combat_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader,
         .enumerate()
         .map(|(i, f)| parse_combat_frame(f, i, false))
         .collect();
+    validate_monotonic_ticks(&frames)?;
     if let Some(evs) = val.get("events").and_then(Value::as_array) {
         attach_top_level_events(&mut frames, evs);
     }
@@ -927,6 +928,7 @@ fn import_ag_sim_json(val: &Value, label_hint: &str) -> Result<ReplayReader, Rep
         .enumerate()
         .map(|(i, f)| parse_combat_frame(f, i, false))
         .collect();
+    validate_monotonic_ticks(&frames)?;
     if let Some(evs) = val.get("events").and_then(Value::as_array) {
         attach_top_level_events(&mut frames, evs);
     }
@@ -1056,11 +1058,18 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             continue;
         }
         if val_str(&val, "type") == Some("meta") {
-            if let Some(m) = val.get("meta") {
-                if let Ok(parsed) = serde_json::from_value::<ReplayMetadata>(m.clone()) {
-                    meta = parsed;
-                }
-            }
+            let m = val.get("meta").ok_or_else(|| {
+                ReplayError::LegacyImport(format!(
+                    "line {}: 'meta' record missing 'meta' object",
+                    line_no + 1
+                ))
+            })?;
+            meta = serde_json::from_value::<ReplayMetadata>(m.clone()).map_err(|e| {
+                ReplayError::LegacyImport(format!(
+                    "line {}: invalid metadata record: {e}",
+                    line_no + 1
+                ))
+            })?;
             continue;
         }
         if val_str(&val, "type") == Some("header") {
@@ -1076,9 +1085,13 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             continue;
         }
         if val_str(&val, "type") == Some("tick") {
-            if let Some(f) = parse_live_harness_tick(&val, frames.len()) {
-                frames.push(f);
-            }
+            let f = parse_live_harness_tick(&val, frames.len()).ok_or_else(|| {
+                ReplayError::LegacyImport(format!(
+                    "line {}: malformed live-harness 'tick' record (missing 'entities' array)",
+                    line_no + 1
+                ))
+            })?;
+            frames.push(f);
             continue;
         }
 
@@ -1098,12 +1111,16 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             val
         };
 
-        // Check if this is already a native ReplayFrame JSONL line (exported by ReplayReader::export_jsonl).
+        // Recognized native `ReplayFrame` JSONL records must deserialize cleanly; never silently drop!
         if merged.get("world_env").is_some() && merged.get("entities").is_some() {
-            if let Ok(native_frame) = serde_json::from_value::<ReplayFrame>(merged.clone()) {
-                frames.push(native_frame);
-                continue;
-            }
+            let native_frame = serde_json::from_value::<ReplayFrame>(merged).map_err(|e| {
+                ReplayError::LegacyImport(format!(
+                    "line {}: malformed native ReplayFrame: {e}",
+                    line_no + 1
+                ))
+            })?;
+            frames.push(native_frame);
+            continue;
         }
 
         if merged.get("p").is_none() {
@@ -1129,16 +1146,26 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
         ));
     }
 
-    // Ensure ticks are strictly non-decreasing.
-    let mut prev_tick = 0u32;
-    for (i, f) in frames.iter_mut().enumerate() {
-        if i > 0 && f.tick < prev_tick {
-            f.tick = prev_tick + 1;
-        }
-        prev_tick = f.tick;
-    }
+    // Preserve recorded ticks and fail explicitly if chronology goes backward.
+    validate_monotonic_ticks(&frames)?;
 
     Ok(ReplayReader::from_frames(meta, static_world, frames))
+}
+
+fn validate_monotonic_ticks(frames: &[ReplayFrame]) -> Result<(), ReplayError> {
+    let mut prev_tick: Option<u32> = None;
+    for f in frames {
+        if let Some(prev) = prev_tick {
+            if f.tick < prev {
+                return Err(ReplayError::NonMonotonicTick {
+                    prev_tick: prev,
+                    tick: f.tick,
+                });
+            }
+        }
+        prev_tick = Some(f.tick);
+    }
+    Ok(())
 }
 
 fn parse_live_harness_tick(val: &Value, idx: usize) -> Option<ReplayFrame> {

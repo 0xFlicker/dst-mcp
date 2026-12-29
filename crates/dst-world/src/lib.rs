@@ -37,11 +37,15 @@ pub use light::{LightEmitter, LightWatcher, LightWorld};
 pub use map_explorer::MapExplorer;
 pub use npz::{NpzMapData, CAVES_BIOMES, CAVES_POI_PREFABS, SURFACE_BIOMES, SURFACE_POI_PREFABS, TAXONOMY_HASH};
 pub use pathfinder::{PathCaps, Pathfinder, STATUS_CALCULATING, STATUS_FOUNDPATH, STATUS_NOPATH};
-pub use roads::{RoadManager, RoadPolyline};
-pub use save_codec::{RecordedSessionMap, UserSessionDecoded};
+pub use roads::{RoadManager, RoadPolyline, MAX_ROAD_COORD};
+pub use save_codec::{
+    decode_klei_zlib_bounded, RecordedSessionMap, UserSessionDecoded, MAX_SAVE_DECOMPRESSED_BYTES,
+};
 pub use tile_groups::{world_tiles, TileGroupManager};
 pub use topology::{TopologyEdge, TopologyGraph, TopologyNode};
-pub use world_map::{SubtileArenaMask, VirtualRoomSet, WorldMap};
+pub use world_map::{
+    SubtileArenaMask, VirtualRoomSet, WorldMap, MAX_WORLD_MAP_CELLS, MAX_WORLD_MAP_DIM,
+};
 
 /// Target DST world shard type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

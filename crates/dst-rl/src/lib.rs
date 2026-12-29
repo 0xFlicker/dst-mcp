@@ -19,21 +19,26 @@ pub use c_abi::{
 };
 pub use error::RlError;
 pub use latency::{
-    clamp_click_to_range, move_dir_to_vec, translate_ag_action, translate_combat_action, ClientRpc,
+    clamp_click_to_range, combat_verb, move_dir_to_vec, translate_ag_action,
+    translate_combat_action, try_translate_ag_action, try_translate_combat_action, ClientRpc,
     LatencyConfig, ObsDelayRing, QueuedRpc, RpcDelayQueue, MAX_CLICK_RANGE,
 };
-pub use lua_policy::{AgLuaPolicy, CombatLuaPolicy, PolicyDecision, PolicyInfo};
-pub use map_oracle::{
-    compute_geodesic_tiles, extract_frontiers_from_explorer, is_loopback_http_url,
-    parse_map_predict_response, FrontierCandidate, HeuristicFrontierOracle, HttpMapUNetOracle,
-    LuaMobileUNetOracle, MapOracle, MapPeak, MapPredictRequest, MapPredictResponse, OracleHeatCell,
-    RankedFrontier, TargetPrediction, VisitedBranch, MAX_FRONTIERS, MAX_TARGETS,
+pub use lua_policy::{
+    create_isolated_client_lua, AgLuaPolicy, CombatLuaPolicy, PolicyDecision, PolicyInfo,
 };
-pub use pool::{PoolMode, SimPool, SimPoolConfig};
+pub use map_oracle::{
+    compute_geodesic_tiles, extract_frontiers_from_explorer, extract_frontiers_from_revealed,
+    is_loopback_http_url, parse_map_predict_response, FrontierCandidate, HeuristicFrontierOracle,
+    HttpMapUNetOracle, LuaMobileUNetOracle, MapOracle, MapPeak, MapPredictRequest,
+    MapPredictResponse, OracleHeatCell, RankedFrontier, TargetPrediction, VisitedBranch,
+    MAX_FRONTIERS, MAX_TARGETS,
+};
+pub use pool::{PoolMode, SimPool, SimPoolConfig, MAX_POOL_BUFFER_BYTES, MAX_POOL_ENVS};
 pub use sim_bridge::{
     build_synthetic_anim_bin, client_rpc_to_sim_rpc, dispatch_client_rpc, extract_zero_cheat_view,
-    run_ag_sim_trial, run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world,
-    spawn_combat_sim_world, spawn_mapunet_sim_world, MapUNetSimSummary, SimTrialSummary,
+    extract_zero_cheat_view_with_memory, run_ag_sim_trial, run_combat_sim_trial,
+    run_mapunet_sim_trial, spawn_ag_sim_world, spawn_combat_sim_world, spawn_mapunet_sim_world,
+    MapUNetSimSummary, SimTrialSummary, WitnessedPoiMemory,
 };
 pub use zero_cheat::{
     ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem, ClientInventorySnap,

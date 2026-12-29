@@ -20,11 +20,12 @@ subject to the following restrictions:
 #include "LinearMath/btMotionState.h"
 #include "BulletDynamics/ConstraintSolver/btTypedConstraint.h"
 #include "LinearMath/btSerializer.h"
+#include <atomic>
 
 //'temporarily' global variables
 btScalar gDeactivationTime = btScalar(2.);
 bool gDisableDeactivation = false;
-static int uniqueId = 0;
+static std::atomic<int> uniqueId{0};
 
 btRigidBody::btRigidBody(const btRigidBody::btRigidBodyConstructionInfo& constructionInfo)
 {
@@ -83,7 +84,7 @@ void btRigidBody::setupRigidBody(const btRigidBody::btRigidBodyConstructionInfo&
 	m_restitution = constructionInfo.m_restitution;
 
 	setCollisionShape(constructionInfo.m_collisionShape);
-	m_debugBodyId = uniqueId++;
+	m_debugBodyId = uniqueId.fetch_add(1, std::memory_order_relaxed);
 
 	setMassProps(constructionInfo.m_mass, constructionInfo.m_localInertia);
 	updateInertiaTensor();

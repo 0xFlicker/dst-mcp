@@ -7,7 +7,7 @@ use dst_lua::{DstLuaHost, HostState};
 use dst_replay::{
     entity_flags, player_flags, ArenaSubtileGrid, EntitySnap, EquipSlotSnap, EventKind,
     InventoryItemSnap, LightSnap, PlayerSnap, ReplayEvent, ReplayFrame, ReplayShard,
-    ReplayStaticWorld, RoadPolyline, TopologyNodeSummary, WorldEnv,
+    ReplayStaticWorld, RoadPolyline, TileDelta, TopologyNodeSummary, WorldEnv,
 };
 use dst_world::ShardKind;
 use mlua::{Table, Value};
@@ -272,11 +272,13 @@ fn read_player_snap(
     Some(snap)
 }
 
-/// Captures a complete `ReplayFrame` for the current simulation tick.
+/// Captures a complete `ReplayFrame` for the current simulation tick, including authoritative
+/// `TheWorld.state` environmental fields and terrain tile mutations (`tile_deltas`).
 pub fn capture_frame(
     host: &DstLuaHost,
     player_guid: Option<Guid>,
     events: Vec<ReplayEvent>,
+    tile_deltas: Vec<TileDelta>,
 ) -> Result<ReplayFrame, SimError> {
     let lua = host.lua();
     let ents_tbl: Table = lua.globals().raw_get("Ents")?;
@@ -291,8 +293,12 @@ pub fn capture_frame(
 
     let player = player_guid.and_then(|g| read_player_snap(host, &st, g, &ents_tbl));
 
-    // Collect non-limbo, transform-bearing entities in deterministic GUID order.
+    // Collect non-limbo, top-level world gameplay entities in deterministic GUID order
+    // (excluding internal engine/UI/replica/FX children like `player_classified`, `globalmapicon`, `TheFocalPoint`).
     let inlimbo_tag = st.tags.lookup("INLIMBO");
+    let classified_tag = st.tags.lookup("CLASSIFIED");
+    let fx_tag = st.tags.lookup("FX");
+    let decor_tag = st.tags.lookup("DECOR");
     let hostile_tag = st.tags.lookup("hostile");
     let dead_tag = st.tags.lookup("isdead");
     let attack_tag = st.tags.lookup("attack");
@@ -302,8 +308,12 @@ pub fn capture_frame(
         .iter_valid()
         .filter(|r| {
             r.has_transform
+                && r.parent.is_none()
                 && Some(r.guid) != player_guid
                 && inlimbo_tag.is_none_or(|t| !r.tags.contains(t))
+                && classified_tag.is_none_or(|t| !r.tags.contains(t))
+                && fx_tag.is_none_or(|t| !r.tags.contains(t))
+                && decor_tag.is_none_or(|t| !r.tags.contains(t))
         })
         .map(|r| r.guid)
         .collect();
@@ -316,7 +326,13 @@ pub fn capture_frame(
         let Some(rec) = st.entities.get(g) else {
             continue;
         };
-        if rec.prefab == "world" || rec.prefab == "forest" || rec.prefab == "cave" {
+        if rec.prefab.is_empty()
+            || rec.prefab == "world"
+            || rec.prefab == "forest"
+            || rec.prefab == "cave"
+            || rec.prefab == "globalmapicon"
+            || rec.prefab.ends_with("_classified")
+        {
             continue;
         }
         let pos = st.entities.world_position(g);
@@ -426,22 +442,47 @@ pub fn capture_frame(
         });
     }
 
-    let phase = lua
+    let world_state = lua
         .globals()
         .raw_get::<Table>("TheWorld")
         .ok()
-        .and_then(|w| w.raw_get::<Table>("state").ok())
-        .and_then(|s| s.raw_get::<String>("phase").ok())
-        .unwrap_or_else(|| "day".to_owned());
+        .and_then(|w| w.get::<Table>("state").ok());
+
+    let cycles = world_state
+        .as_ref()
+        .and_then(|s| s.get::<u32>("cycles").ok())
+        .unwrap_or(0);
+    let phase = world_state
+        .as_ref()
+        .and_then(|s| s.get::<String>("phase").ok())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let seg_frac = world_state
+        .as_ref()
+        .and_then(|s| s.get::<f64>("time").ok())
+        .map(|v| if v.is_finite() { v.clamp(0.0, 1.0) as f32 } else { 0.0 })
+        .unwrap_or(0.0);
+    let nightmare_phase = world_state
+        .as_ref()
+        .and_then(|s| s.get::<String>("nightmarephase").ok())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let is_full_moon = world_state
+        .as_ref()
+        .and_then(|s| s.get::<bool>("isfullmoon").ok())
+        .unwrap_or(false);
+    let weather_moisture = world_state
+        .as_ref()
+        .and_then(|s| s.get::<f64>("moisture").ok())
+        .map(|v| if v.is_finite() { v as f32 } else { 0.0 })
+        .unwrap_or(0.0);
 
     let world_env = WorldEnv {
-        cycles: 0,
+        cycles,
         phase,
-        seg_frac: 0.0,
-        nightmare_phase: "calm".to_owned(),
-        is_full_moon: false,
+        seg_frac,
+        nightmare_phase,
+        is_full_moon,
         ambient_rgb,
-        weather_moisture: 0.0,
+        weather_moisture,
     };
 
     // Map any Lua-traced events into ReplayEvent
@@ -454,7 +495,7 @@ pub fn capture_frame(
         player,
         entities,
         lights,
-        tile_deltas: Vec::new(),
+        tile_deltas,
         fog_deltas,
         events,
         rl_step: None,

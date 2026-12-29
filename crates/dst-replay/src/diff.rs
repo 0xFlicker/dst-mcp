@@ -27,6 +27,13 @@ pub struct DiffOpts {
     pub check_sg: bool,
     /// Whether to flag mob HP mismatches (disable when comparing against zero-cheat live traces).
     pub check_mob_hp: bool,
+    /// Whether unmatched reference entities or unexpected candidate entities trigger divergence.
+    pub check_entity_presence: bool,
+    /// Whether mismatched/truncated timeline lengths or uncovered time spans trigger divergence.
+    /// Set `false` for intentionally partial comparisons (sets `DivergenceReport::partial_comparison`).
+    pub require_full_coverage: bool,
+    /// Maximum allowed `|cand.sim_t - (ref.sim_t + time_offset_secs)|` in seconds when `align_by_sim_t == true`.
+    pub max_sim_t_gap_secs: f64,
     /// Optional time shift (`cand_sim_t = ref_sim_t + time_offset_secs`) when `align_by_sim_t == true`.
     pub time_offset_secs: f64,
     /// Align frames by nearest `sim_t` instead of frame index (useful for 15 Hz live vs 30 Hz sim).
@@ -44,6 +51,9 @@ impl Default for DiffOpts {
             check_anim: true,
             check_sg: false,
             check_mob_hp: false,
+            check_entity_presence: true,
+            require_full_coverage: true,
+            max_sim_t_gap_secs: 0.15,
             time_offset_secs: 0.0,
             align_by_sim_t: false,
         }
@@ -56,6 +66,8 @@ pub struct TickDivergence {
     pub ref_tick: u32,
     pub cand_tick: u32,
     pub sim_t: f64,
+    pub cand_sim_t: f64,
+    pub time_gap_secs: f64,
     pub player_pos_err: f32,
     pub player_rot_err: f32,
     pub player_hp_err: f32,
@@ -63,6 +75,10 @@ pub struct TickDivergence {
     pub anim_match: bool,
     pub sg_match: bool,
     pub hp_match: bool,
+    #[serde(default)]
+    pub missing_entities: Vec<String>,
+    #[serde(default)]
+    pub extra_entities: Vec<String>,
     pub diverged: bool,
     pub detail: String,
 }
@@ -76,16 +92,39 @@ pub struct DivergenceReport {
     pub max_mob_pos_err: f32,
     pub anim_mismatch_count: u32,
     pub hp_mismatch_count: u32,
+    pub unmatched_entity_count: u32,
+    pub coverage_mismatch: bool,
+    pub partial_comparison: bool,
+    pub ref_total_ticks: u32,
+    pub cand_total_ticks: u32,
     pub ticks_compared: u32,
     pub per_tick: Vec<TickDivergence>,
 }
 
+/// Finds the candidate index whose `sim_t` is closest to `target_t` on a non-decreasing
+/// timestamp slice. Returns `(index, |cand_times[index] - target_t|)`.
+///
+/// Shared between [`diff_replays`] and `dst-viewer` `/api/frame` so per-frame comparisons
+/// match summary alignment identically.
+pub fn match_sim_t_index(cand_times: &[f64], target_t: f64) -> Option<(usize, f64)> {
+    if cand_times.is_empty() {
+        return None;
+    }
+    let pos = cand_times.partition_point(|&t| t < target_t);
+    let idx = if pos == 0 {
+        0
+    } else if pos >= cand_times.len() {
+        cand_times.len() - 1
+    } else if (cand_times[pos] - target_t).abs() < (target_t - cand_times[pos - 1]).abs() {
+        pos
+    } else {
+        pos - 1
+    };
+    Some((idx, (cand_times[idx] - target_t).abs()))
+}
+
 /// Compares a single pair of frames `(reference, candidate)` under `opts`.
-pub fn compare_frames(
-    r: &ReplayFrame,
-    c: &ReplayFrame,
-    opts: &DiffOpts,
-) -> TickDivergence {
+pub fn compare_frames(r: &ReplayFrame, c: &ReplayFrame, opts: &DiffOpts) -> TickDivergence {
     let mut reasons: Vec<String> = Vec::new();
     let mut player_pos_err = 0.0f32;
     let mut player_rot_err = 0.0f32;
@@ -93,6 +132,7 @@ pub fn compare_frames(
     let mut anim_match = true;
     let mut sg_match = true;
     let mut hp_match = true;
+    let time_gap_secs = (c.sim_t - (r.sim_t + opts.time_offset_secs)).abs();
 
     match (&r.player, &c.player) {
         (Some(rp), Some(cp)) => {
@@ -156,6 +196,8 @@ pub fn compare_frames(
 
     let mut pairs: Vec<(&EntitySnap, &EntitySnap)> = Vec::new();
     let mut unmatched_refs: Vec<&EntitySnap> = Vec::new();
+    let mut missing_entities: Vec<String> = Vec::new();
+    let mut extra_entities: Vec<String> = Vec::new();
 
     for re in &r.entities {
         if let Some(&ci) = cand_by_guid.get(&re.guid) {
@@ -182,6 +224,29 @@ pub fn compare_frames(
         if let Some((ci, _)) = best {
             used_cand.insert(ci);
             pairs.push((re, &c.entities[ci]));
+        } else {
+            missing_entities.push(format!("{}({})", re.prefab, re.guid.0));
+        }
+    }
+
+    for (ci, ce) in c.entities.iter().enumerate() {
+        if !used_cand.contains(&ci) {
+            extra_entities.push(format!("{}({})", ce.prefab, ce.guid.0));
+        }
+    }
+
+    if opts.check_entity_presence {
+        if !missing_entities.is_empty() {
+            reasons.push(format!(
+                "missing entities in candidate: [{}]",
+                missing_entities.join(", ")
+            ));
+        }
+        if !extra_entities.is_empty() {
+            reasons.push(format!(
+                "extra entities in candidate: [{}]",
+                extra_entities.join(", ")
+            ));
         }
     }
 
@@ -196,10 +261,7 @@ pub fn compare_frames(
                 if (rhp - chp).abs() > opts.hp_epsilon {
                     mob_hp_mismatch = true;
                     hp_match = false;
-                    reasons.push(format!(
-                        "{} HP {:.1} vs {:.1}",
-                        re.prefab, rhp, chp
-                    ));
+                    reasons.push(format!("{} HP {:.1} vs {:.1}", re.prefab, rhp, chp));
                 }
             }
         }
@@ -209,6 +271,16 @@ pub fn compare_frames(
         reasons.push(format!(
             "mob {worst_mob_desc} pos Δ={max_mob_pos_err:.3}u > {:.3}u",
             opts.mob_pos_epsilon
+        ));
+    }
+
+    if opts.align_by_sim_t && opts.require_full_coverage && time_gap_secs > opts.max_sim_t_gap_secs
+    {
+        reasons.push(format!(
+            "sim_t coverage gap Δt={time_gap_secs:.3}s > {:.3}s (cand_t={:.3}s vs target={:.3}s)",
+            opts.max_sim_t_gap_secs,
+            c.sim_t,
+            r.sim_t + opts.time_offset_secs
         ));
     }
 
@@ -223,6 +295,8 @@ pub fn compare_frames(
         ref_tick: r.tick,
         cand_tick: c.tick,
         sim_t: r.sim_t,
+        cand_sim_t: c.sim_t,
+        time_gap_secs,
         player_pos_err,
         player_rot_err,
         player_hp_err,
@@ -230,6 +304,8 @@ pub fn compare_frames(
         anim_match,
         sg_match,
         hp_match,
+        missing_entities,
+        extra_entities,
         diverged,
         detail,
     }
@@ -243,15 +319,28 @@ pub fn diff_replays(
 ) -> Result<DivergenceReport, ReplayError> {
     let ref_n = reference.total_ticks();
     let cand_n = candidate.total_ticks();
-    if ref_n == 0 || cand_n == 0 {
-        return Ok(DivergenceReport {
-            first_divergence_tick: None,
-            reason: "one or both replays contain 0 frames".to_string(),
-            ..DivergenceReport::default()
-        });
-    }
+    let mut report = DivergenceReport {
+        ref_total_ticks: ref_n,
+        cand_total_ticks: cand_n,
+        ..DivergenceReport::default()
+    };
 
-    let mut report = DivergenceReport::default();
+    if ref_n == 0 || cand_n == 0 {
+        if ref_n != cand_n {
+            report.coverage_mismatch = true;
+            report.partial_comparison = !opts.require_full_coverage;
+            let msg = format!(
+                "timeline coverage mismatch: reference has {ref_n} ticks vs candidate {cand_n} ticks"
+            );
+            if opts.require_full_coverage {
+                report.first_divergence_tick = Some(0);
+            }
+            report.reason = msg;
+        } else {
+            report.reason = "both replays contain 0 frames".to_string();
+        }
+        return Ok(report);
+    }
 
     // Pre-collect candidate sim_t timestamps when aligning by sim_t.
     let cand_times: Vec<f64> = if opts.align_by_sim_t {
@@ -270,20 +359,21 @@ pub fn diff_replays(
         ref_n.min(cand_n)
     };
 
+    let mut last_ref_sim_t = 0.0f64;
+    let mut last_ref_tick = 0u32;
+
     for i in 0..count {
         let rf = reference.frame_by_index(i)?;
+        last_ref_sim_t = rf.sim_t;
+        last_ref_tick = rf.tick;
+
         let cf = if opts.align_by_sim_t {
             let target_t = rf.sim_t + opts.time_offset_secs;
-            let pos = cand_times.partition_point(|&t| t < target_t);
-            let ci = if pos == 0 {
-                0
-            } else if pos >= cand_times.len() {
-                cand_times.len() - 1
-            } else if (cand_times[pos] - target_t).abs() < (target_t - cand_times[pos - 1]).abs() {
-                pos
-            } else {
-                pos - 1
-            };
+            let (ci, gap) = match_sim_t_index(&cand_times, target_t)
+                .expect("non-empty candidate checked above");
+            if gap > opts.max_sim_t_gap_secs {
+                report.coverage_mismatch = true;
+            }
             candidate.frame_by_index(ci as u32)?
         } else {
             candidate.frame_by_index(i)?
@@ -302,6 +392,8 @@ pub fn diff_replays(
         if !td.hp_match {
             report.hp_mismatch_count += 1;
         }
+        report.unmatched_entity_count +=
+            (td.missing_entities.len() + td.extra_entities.len()) as u32;
         if td.diverged && report.first_divergence_tick.is_none() {
             report.first_divergence_tick = Some(td.ref_tick);
             report.reason = td.detail.clone();
@@ -310,9 +402,60 @@ pub fn diff_replays(
         report.per_tick.push(td);
     }
 
+    // Check timeline length / tail coverage mismatches explicitly.
+    if !opts.align_by_sim_t && ref_n != cand_n {
+        report.coverage_mismatch = true;
+        report.partial_comparison = !opts.require_full_coverage;
+        let first_uncovered_tick = if ref_n > count {
+            reference.frame_by_index(count)?.tick
+        } else {
+            candidate.frame_by_index(count)?.tick
+        };
+        let msg = format!(
+            "tick {first_uncovered_tick}: timeline truncated/length mismatch (reference {ref_n} ticks vs candidate {cand_n} ticks)"
+        );
+        if opts.require_full_coverage {
+            if report.first_divergence_tick.is_none() {
+                report.first_divergence_tick = Some(first_uncovered_tick);
+                report.reason = msg.clone();
+            }
+            report.per_tick.push(TickDivergence {
+                ref_tick: first_uncovered_tick,
+                cand_tick: first_uncovered_tick,
+                sim_t: last_ref_sim_t,
+                cand_sim_t: last_ref_sim_t,
+                diverged: true,
+                detail: msg,
+                ..TickDivergence::default()
+            });
+        }
+    } else if opts.align_by_sim_t {
+        if let Some(&cand_last_t) = cand_times.last() {
+            let tail_excess = cand_last_t - (last_ref_sim_t + opts.time_offset_secs);
+            if tail_excess > opts.max_sim_t_gap_secs {
+                report.coverage_mismatch = true;
+                report.partial_comparison = !opts.require_full_coverage;
+                if opts.require_full_coverage && report.first_divergence_tick.is_none() {
+                    report.first_divergence_tick = Some(last_ref_tick);
+                    report.reason = format!(
+                        "tick {last_ref_tick}: candidate extends {tail_excess:.3}s past reference end (cand_end={cand_last_t:.3}s vs ref_end={last_ref_sim_t:.3}s)"
+                    );
+                }
+            }
+        }
+        if report.coverage_mismatch && !opts.require_full_coverage {
+            report.partial_comparison = true;
+        }
+    }
+
     if report.first_divergence_tick.is_none() {
+        let prefix = if report.partial_comparison {
+            "partial comparison (coverage mismatch ignored): no divergence"
+        } else {
+            "no divergence"
+        };
         report.reason = format!(
-            "no divergence across {} ticks (max Δpos={:.4}u, max mob Δpos={:.4}u)",
+            "{prefix} across {} ticks (max Δpos={:.4}u, max mob Δpos={:.4}u)",
             report.ticks_compared, report.max_player_pos_err, report.max_mob_pos_err
         );
     }

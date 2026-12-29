@@ -1176,4 +1176,307 @@ mod tests {
             "expected strong multi-core Bullet3 scaling (>={min_speedup:.1}x on {hw} hw threads), got {speedup:.2}x (1T={rt_1t:.1}x RT, 8T={rt_8t:.1}x RT)"
         );
     }
+
+    // --- Round 1 Codex Review Regression Tests (F-001, F-026..F-029) ---
+
+    fn run_ground_eligibility_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let spawn_ball = |p: &mut dyn PhysicsBackend, guid: u32, group: u32, mask: u32| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 1.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, group);
+            p.set_collision_mask(b, mask);
+            p.set_sphere(b, 0.5);
+            p.teleport(b, Vec3::new(guid as f32 * 5.0, 0.5, 0.0));
+            b
+        };
+
+        // A. collides == false with GROUND mask -> must fall through Y = 0
+        let b_no_col = spawn_ball(p, 1, collision::ITEMS, collision::GROUND);
+        p.set_collides(b_no_col, false);
+
+        // B. zero collision group with GROUND mask -> must fall through Y = 0
+        let b_zero_grp = spawn_ball(p, 2, 0, collision::GROUND);
+
+        // C. local_collision_mask excludes GROUND -> must fall through Y = 0
+        let b_local_off = spawn_ball(p, 3, collision::ITEMS, collision::GROUND);
+        p.set_local_collision_mask(b_local_off, Some(collision::OBSTACLES));
+
+        // D. base mask = 0, local_collision_mask enables GROUND -> must land on Y = 0
+        let b_local_on = spawn_ball(p, 4, collision::ITEMS, 0);
+        p.set_local_collision_mask(b_local_on, Some(collision::GROUND));
+
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            p.get_position(b_no_col).y < -2.0,
+            "{label}: collides=false should fall through ground, y={}",
+            p.get_position(b_no_col).y
+        );
+        assert!(
+            p.get_position(b_zero_grp).y < -2.0,
+            "{label}: group=0 should fall through ground, y={}",
+            p.get_position(b_zero_grp).y
+        );
+        assert!(
+            p.get_position(b_local_off).y < -2.0,
+            "{label}: local mask without GROUND should fall through ground, y={}",
+            p.get_position(b_local_off).y
+        );
+        assert!(
+            p.get_position(b_local_on).y.abs() <= 0.05,
+            "{label}: local mask with GROUND should rest on ground, y={}",
+            p.get_position(b_local_on).y
+        );
+    }
+
+    fn run_tangent_and_three_body_contact_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+
+        // A. Exact tangency (d == r_sum == 1.0) must emit life=1 then persistent life>=2
+        let t_a = spawn_character(p, 10, 75.0, 0.5, 1.0, Vec3::new(-1.0, 0.0, 0.0));
+        let t_b = spawn_character(p, 11, 0.0, 0.5, 1.0, Vec3::new(0.0, 0.0, 0.0));
+        p.set_has_collision_callback(t_a, true);
+        p.set_has_collision_callback(t_b, true);
+        let mut saw_life1 = false;
+        let mut saw_life2 = false;
+        for _ in 0..3 {
+            p.step(TICK_DT_F32, &mut contacts);
+            for c in &contacts {
+                if c.guid_a == Guid(10) && c.guid_b == Guid(11) {
+                    if c.lifetime_in_frames == 1 {
+                        saw_life1 = true;
+                    } else if c.lifetime_in_frames >= 2 {
+                        saw_life2 = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_life1 && saw_life2, "{label}: exact tangency failed (life1={saw_life1}, life2={saw_life2})");
+        p.remove_body(t_a);
+        p.remove_body(t_b);
+
+        // B. 3-body chain (C static handle<B<A): (C,B) runs before (B,A) in pass 0;
+        //    A pushes B into C -> (B,C) must still emit a callback on the impact tick!
+        let c_wall = spawn_character(p, 1, 0.0, 0.5, 1.0, Vec3::new(0.0, 0.0, 20.0));
+        let b_mid = spawn_character(p, 2, 75.0, 0.5, 1.0, Vec3::new(-1.02, 0.0, 20.0));
+        let a_push = spawn_character(p, 3, 75.0, 0.5, 1.0, Vec3::new(-2.05, 0.0, 20.0));
+        p.set_has_collision_callback(c_wall, true);
+        p.set_has_collision_callback(b_mid, true);
+        p.set_has_collision_callback(a_push, true);
+        p.set_motor_vel(a_push, Vec3::new(12.0, 0.0, 0.0));
+
+        let mut saw_ab = false;
+        let mut saw_bc = false;
+        for _ in 0..6 {
+            p.step(TICK_DT_F32, &mut contacts);
+            for c in &contacts {
+                if c.guid_a == Guid(2) && c.guid_b == Guid(3) {
+                    saw_ab = true;
+                }
+                if c.guid_a == Guid(1) && c.guid_b == Guid(2) {
+                    saw_bc = true;
+                }
+            }
+        }
+        assert!(
+            saw_ab && saw_bc,
+            "{label}: 3-body chain must emit both (A,B) and (B,C) callbacks (ab={saw_ab}, bc={saw_bc})"
+        );
+    }
+
+    fn run_translated_trimesh_vertical_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        // Vertical wall quad in local y in [0, 4], along x = 5.0, z in [-4, 4]
+        let wall_tris: [f32; 18] = [
+            5.0, 0.0, -4.0, 5.0, 0.0, 4.0, 5.0, 4.0, 4.0,
+            5.0, 0.0, -4.0, 5.0, 4.0, 4.0, 5.0, 4.0, -4.0,
+        ];
+
+        // 1. Elevated wall at m_pos.y = +5.0 (world y in [5, 9])
+        let m_hi = p.create_body(Guid(70));
+        p.set_mass(m_hi, 0.0);
+        p.set_collision_group(m_hi, collision::OBSTACLES);
+        p.set_collision_mask(m_hi, collision::CHARACTERS);
+        p.set_triangle_mesh(m_hi, &wall_tris);
+        p.teleport(m_hi, Vec3::new(0.0, 5.0, 0.0));
+
+        // Character at y = 0.0 (span [0, 2]) must pass underneath [5, 9]
+        let under = spawn_character(p, 71, 75.0, 0.5, 1.0, Vec3::new(3.0, 0.0, 0.0));
+        p.set_motor_vel(under, Vec3::new(6.0, 0.0, 0.0));
+        // Character at y = 6.0 (span [6, 8]) must collide with [5, 9] and stop at x = 4.5
+        let at_hi = spawn_character(p, 72, 75.0, 0.5, 1.0, Vec3::new(3.0, 6.0, 1.0));
+        p.set_collision_mask(at_hi, collision::OBSTACLES);
+        p.set_motor_vel(at_hi, Vec3::new(6.0, 1e-5, 0.0));
+
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            p.get_position(under).x > 6.0,
+            "{label}: char under elevated trimesh should pass, x={}",
+            p.get_position(under).x
+        );
+        assert!(
+            (p.get_position(at_hi).x - 4.5).abs() <= 0.04,
+            "{label}: char at elevated trimesh height should stop at 4.5, x={}",
+            p.get_position(at_hi).x
+        );
+        p.remove_body(m_hi);
+        p.remove_body(under);
+        p.remove_body(at_hi);
+
+        // 2. Negatively translated wall at m_pos.y = -10.0 (world y in [-10, -6])
+        let m_lo = p.create_body(Guid(73));
+        p.set_mass(m_lo, 0.0);
+        p.set_collision_group(m_lo, collision::OBSTACLES);
+        p.set_collision_mask(m_lo, collision::CHARACTERS);
+        p.set_triangle_mesh(m_lo, &wall_tris);
+        p.teleport(m_lo, Vec3::new(0.0, -10.0, 0.0));
+
+        // Character at y = 0.0 (span [0, 2]) must pass above [-10, -6]
+        let above = spawn_character(p, 74, 75.0, 0.5, 1.0, Vec3::new(3.0, 0.0, 0.0));
+        p.set_motor_vel(above, Vec3::new(6.0, 0.0, 0.0));
+        // Character at y = -8.0 (span [-8, -6]) must collide with [-10, -6] and stop at x = 4.5
+        let at_lo = spawn_character(p, 75, 75.0, 0.5, 1.0, Vec3::new(3.0, -8.0, 1.0));
+        p.set_collision_mask(at_lo, collision::OBSTACLES);
+        p.set_motor_vel(at_lo, Vec3::new(6.0, 1e-5, 0.0));
+
+        for _ in 0..20 {
+            p.step(TICK_DT_F32, &mut contacts);
+        }
+        assert!(
+            p.get_position(above).x > 6.0,
+            "{label}: char above negative trimesh should pass, x={}",
+            p.get_position(above).x
+        );
+        assert!(
+            (p.get_position(at_lo).x - 4.5).abs() <= 0.04,
+            "{label}: char at negative trimesh height should stop at 4.5, x={}",
+            p.get_position(at_lo).x
+        );
+    }
+
+    #[test]
+    fn fast_f026_f027_f028_f029_regressions() {
+        // F-026: ground collision eligibility
+        let mut p1 = FastDstPhysics::default();
+        run_ground_eligibility_suite(&mut p1, "FastDst");
+
+        // F-027: tangent, persistent, and 3-body later-pass contacts
+        let mut p2 = FastDstPhysics::default();
+        run_tangent_and_three_body_contact_suite(&mut p2, "FastDst");
+
+        // F-028: translated triangle mesh vertical bounds
+        let mut p3 = FastDstPhysics::default();
+        run_translated_trimesh_vertical_suite(&mut p3, "FastDst");
+
+        // F-029: triangle mesh validation & reclamation across replacements/removals
+        let mut p4 = FastDstPhysics::default();
+        let wall_tris: [f32; 18] = [
+            5.0, 0.0, -4.0, 5.0, 0.0, 4.0, 5.0, 4.0, 4.0,
+            5.0, 0.0, -4.0, 5.0, 4.0, 4.0, 5.0, 4.0, -4.0,
+        ];
+        // Invalid handle allocates nothing
+        p4.set_triangle_mesh(BodyHandle(999), &wall_tris);
+        assert_eq!(p4.live_mesh_count(), 0);
+        assert_eq!(p4.mesh_slot_capacity(), 0);
+
+        // Repeated replace on single body reuses the single slot
+        let b = p4.create_body(Guid(1));
+        for _ in 0..200 {
+            p4.set_triangle_mesh(b, &wall_tris);
+        }
+        assert_eq!(p4.live_mesh_count(), 1);
+        assert_eq!(p4.mesh_slot_capacity(), 1);
+
+        // Replacing shape with capsule/cylinder/sphere reclaims mesh
+        p4.set_capsule(b, 0.5, 1.0);
+        assert_eq!(p4.live_mesh_count(), 0);
+        p4.set_triangle_mesh(b, &wall_tris);
+        assert_eq!(p4.live_mesh_count(), 1);
+        p4.set_cylinder(b, 0.5, 1.0);
+        assert_eq!(p4.live_mesh_count(), 0);
+        p4.set_triangle_mesh(b, &wall_tris);
+        p4.set_sphere(b, 0.5);
+        assert_eq!(p4.live_mesh_count(), 0);
+
+        // Removing body reclaims mesh and dead handle rejects subsequent set_triangle_mesh
+        p4.set_triangle_mesh(b, &wall_tris);
+        assert_eq!(p4.live_mesh_count(), 1);
+        p4.remove_body(b);
+        assert_eq!(p4.live_mesh_count(), 0);
+        p4.set_triangle_mesh(b, &wall_tris);
+        assert_eq!(p4.live_mesh_count(), 0);
+
+        // Repeated spawn + remove stays strictly O(1) slots
+        for i in 0..200u32 {
+            let h = p4.create_body(Guid(100 + i));
+            p4.set_triangle_mesh(h, &wall_tris);
+            p4.remove_body(h);
+        }
+        assert_eq!(p4.live_mesh_count(), 0);
+        assert!(
+            p4.mesh_slot_capacity() <= 2,
+            "mesh arena leaked: capacity={}",
+            p4.mesh_slot_capacity()
+        );
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f001_f026_f027_f028_parity_and_concurrent_construction() {
+        use std::sync::{Arc, Barrier};
+
+        // F-026, F-027, F-028 parity on Bullet3Backend
+        let mut b1 = Bullet3Backend::default();
+        run_ground_eligibility_suite(&mut b1, "Bullet3");
+
+        let mut b2 = Bullet3Backend::default();
+        run_tangent_and_three_body_contact_suite(&mut b2, "Bullet3");
+
+        let mut b3 = Bullet3Backend::default();
+        run_translated_trimesh_vertical_suite(&mut b3, "Bullet3");
+
+        // F-001: 8 threads concurrently constructing & destroying Bullet3 worlds + rigid bodies
+        // (exercises atomic btRigidBody::uniqueId & thread-safe btCpuFeatureUtility::getCpuFeatures)
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let bar = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                bar.wait();
+                let mut contacts = Vec::new();
+                let mut final_x = 0.0f32;
+                for w_idx in 0..25u32 {
+                    let mut bt = Bullet3Backend::default();
+                    let mut last = BodyHandle(0);
+                    for i in 0..12u32 {
+                        let bh = spawn_character(
+                            &mut bt,
+                            w_idx * 100 + i + 1,
+                            75.0,
+                            0.5,
+                            1.0,
+                            Vec3::new((i as f32) * 3.0, 0.0, 0.0),
+                        );
+                        bt.set_motor_vel(bh, Vec3::new(6.0, 0.0, 0.0));
+                        last = bh;
+                    }
+                    bt.step(TICK_DT_F32, &mut contacts);
+                    final_x = bt.get_position(last).x;
+                }
+                final_x
+            }));
+        }
+        let expected = 11.0 * 3.0 + 0.2;
+        for h in handles {
+            let x = h.join().expect("concurrent Bullet3 construction panicked");
+            assert!((x - expected).abs() < 1e-3, "x={x} expected={expected}");
+        }
+    }
 }

@@ -230,6 +230,7 @@ impl ArenaJsonSpec {
                 elapsed_days_in_season: c.cycles,
                 remaining_days_in_season: 20u32.saturating_sub(c.cycles),
                 nightmare_phase: self.nightmare_phase.clone(),
+                ..WorldClockSnapshot::default()
             });
         }
         loaded

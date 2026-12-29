@@ -35,6 +35,11 @@ impl SubtileArenaMask {
     }
 
     #[inline]
+    pub fn contains(&self, x: f32, z: f32) -> bool {
+        self.cell_indices(x, z).is_some()
+    }
+
+    #[inline]
     pub fn is_passable(&self, x: f32, z: f32) -> bool {
         let Some((ix, iz)) = self.cell_indices(x, z) else {
             return false;
@@ -125,10 +130,50 @@ pub struct WorldMap {
     pub physics_wall_distance: f32,
 }
 
+/// Hard safety ceiling on single map axis & cell count (supports up to 1024x1024 = 1,048,576 tiles;
+/// real DST worlds are 425x425..512x512).
+pub const MAX_WORLD_MAP_DIM: u32 = 1024;
+pub const MAX_WORLD_MAP_CELLS: usize = 1024 * 1024;
+
 impl WorldMap {
+    /// Checked constructor rejecting zero, oversized, or overflowing dimensions before allocation.
+    pub fn try_new(width: u32, height: u32, default_tile: u16) -> Result<Self, WorldError> {
+        if width == 0 || height == 0 || width > MAX_WORLD_MAP_DIM || height > MAX_WORLD_MAP_DIM {
+            return Err(WorldError::SaveParse(format!(
+                "unsupported map dimensions {width}x{height} (must be 1..={MAX_WORLD_MAP_DIM})"
+            )));
+        }
+        let n = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
+            .ok_or_else(|| {
+                WorldError::SaveParse(format!(
+                    "map cell count overflow/exceeds budget ({width}x{height} > {MAX_WORLD_MAP_CELLS})"
+                ))
+            })?;
+        let bit_words = n.div_ceil(64);
+        Ok(Self {
+            width,
+            height,
+            tiles: vec![default_tile; n],
+            tiledata: vec![0; n],
+            nav: vec![0x7FFF; n],
+            node_id_tilemap: vec![0; n],
+            tile_groups: TileGroupManager::with_vanilla_defaults(),
+            subtile_override: None,
+            virtual_rooms: Vec::new(),
+            visited_tiles: vec![0; bit_words],
+            instant_physics_rebuild: false,
+            physics_wall_distance: 0.0,
+        })
+    }
+
     /// Allocates a `width x height` map filled with `default_tile` and vanilla `TileGroupManager`.
     pub fn new(width: u32, height: u32, default_tile: u16) -> Self {
-        let n = (width as usize) * (height as usize);
+        let n = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
+            .expect("WorldMap::new dimensions exceed MAX_WORLD_MAP_CELLS");
         let bit_words = n.div_ceil(64);
         Self {
             width,
@@ -147,7 +192,12 @@ impl WorldMap {
     }
 
     pub fn set_size(&mut self, width: u32, height: u32) {
-        let n = (width as usize) * (height as usize);
+        let Some(n) = (width as usize)
+            .checked_mul(height as usize)
+            .filter(|&c| c <= MAX_WORLD_MAP_CELLS)
+        else {
+            return;
+        };
         let bit_words = n.div_ceil(64);
         self.width = width;
         self.height = height;

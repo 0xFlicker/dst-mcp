@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{Cursor as IoCursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use dst_core::Vec3;
@@ -13,11 +14,21 @@ use crate::error::AnimError;
 use crate::facing::{BillboardBasis, Facing, ART_PIXELS_PER_WORLD_UNIT};
 use crate::parser::{
     parse_anim_bin_meta, parse_anim_bin_symbols, parse_build_bin_symbols, ParsedAnimMeta,
-    ParsedBuildSymbols, SymbolTransform,
+    ParsedBuildSymbols, SymbolTransform, MAX_ANIM_BIN_BYTES, MAX_BUILD_BIN_BYTES,
 };
 
 /// Sentinel value indicating no frame bounding boxes were stored for a clip.
 const NO_BB_OFFSET: u32 = u32::MAX;
+
+/// Safety cap for a single nested `.zip` archive extracted from `anim_dynamic.zip`.
+pub const MAX_INNER_ZIP_BYTES: usize = 64 * 1024 * 1024;
+/// Default aggregate decompressed byte budget across a full `load_from_dst_data_dir` scan
+/// (2 GiB: >3x headroom over the full build-768999 archive set while stopping zip bombs).
+pub const MAX_AGGREGATE_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Safety cap on entry count inside any single animation ZIP archive.
+pub const MAX_ZIP_ENTRIES: usize = 16_384;
+/// Maximum initial pre-allocation from untrusted ZIP header `size()`.
+const MAX_INITIAL_READ_CAP: usize = 256 * 1024;
 
 /// Compact per-(bank, anim, facing) clip timing metadata (16 bytes).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -57,6 +68,7 @@ pub struct CatalogStats {
     pub distinct_banks: usize,
     pub distinct_builds: usize,
     pub frame_bbs_loaded: usize,
+    pub decompressed_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -109,36 +121,111 @@ struct ZipParseOutput {
     build: Option<ParsedBuildSymbols>,
 }
 
+pub(crate) fn read_zip_entry_bounded<R: Read>(
+    mut reader: R,
+    context: &str,
+    path: &Path,
+    declared_size: u64,
+    entry_limit: usize,
+    budget: Option<(&AtomicU64, u64)>,
+) -> Result<Vec<u8>, AnimError> {
+    let initial_cap = (declared_size.min(entry_limit as u64) as usize).min(MAX_INITIAL_READ_CAP);
+    let mut buf = Vec::new();
+    buf.try_reserve(initial_cap)
+        .map_err(|_| AnimError::AllocationFailed {
+            kind: "zip_entry",
+            field: "initial_read_buf",
+            count: initial_cap,
+        })?;
+    let mut chunk = [0u8; 32 * 1024];
+    loop {
+        let n = reader.read(&mut chunk).map_err(|source| AnimError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > entry_limit {
+            return Err(AnimError::DecompressionLimitExceeded {
+                context: context.to_owned(),
+                limit: entry_limit as u64,
+            });
+        }
+        if let Some((counter, agg_limit)) = budget {
+            let prev = counter.fetch_add(n as u64, Ordering::Relaxed);
+            if prev.saturating_add(n as u64) > agg_limit {
+                return Err(AnimError::AggregateBudgetExceeded {
+                    context: context.to_owned(),
+                    limit: agg_limit,
+                });
+            }
+        }
+        buf.try_reserve(n)
+            .map_err(|_| AnimError::AllocationFailed {
+                kind: "zip_entry",
+                field: "read_buf",
+                count: buf.len().saturating_add(n),
+            })?;
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok(buf)
+}
+
 fn parse_zip_reader<R: Read + std::io::Seek>(
     mut archive: ZipArchive<R>,
     context: &str,
+    path: &Path,
     load_frame_bbs: bool,
+    budget: Option<(&AtomicU64, u64)>,
 ) -> Result<(Option<ParsedAnimMeta>, Option<ParsedBuildSymbols>), AnimError> {
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(AnimError::LimitExceeded {
+            kind: "zip",
+            field: "entry_count",
+            value: archive.len() as u64,
+            limit: MAX_ZIP_ENTRIES as u64,
+        });
+    }
     let mut anim_meta = None;
     let mut build_syms = None;
 
-    if let Ok(mut entry) = archive.by_name("anim.bin") {
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|source| AnimError::Io {
-            path: PathBuf::from(context),
-            source,
-        })?;
+    if let Ok(entry) = archive.by_name("anim.bin") {
+        let declared = entry.size();
+        let entry_ctx = format!("{context}:anim.bin");
+        let buf = read_zip_entry_bounded(
+            entry,
+            &entry_ctx,
+            path,
+            declared,
+            MAX_ANIM_BIN_BYTES,
+            budget,
+        )?;
         anim_meta = Some(parse_anim_bin_meta(&buf, load_frame_bbs)?);
     }
 
-    if let Ok(mut entry) = archive.by_name("build.bin") {
-        let mut buf = Vec::with_capacity(entry.size() as usize);
-        entry.read_to_end(&mut buf).map_err(|source| AnimError::Io {
-            path: PathBuf::from(context),
-            source,
-        })?;
+    if let Ok(entry) = archive.by_name("build.bin") {
+        let declared = entry.size();
+        let entry_ctx = format!("{context}:build.bin");
+        let buf = read_zip_entry_bounded(
+            entry,
+            &entry_ctx,
+            path,
+            declared,
+            MAX_BUILD_BIN_BYTES,
+            budget,
+        )?;
         build_syms = Some(parse_build_bin_symbols(&buf)?);
     }
 
     Ok((anim_meta, build_syms))
 }
 
-fn parse_zip_file(path: &Path, load_frame_bbs: bool) -> Result<ZipParseOutput, AnimError> {
+fn parse_zip_file(
+    path: &Path,
+    load_frame_bbs: bool,
+    budget: (&AtomicU64, u64),
+) -> Result<ZipParseOutput, AnimError> {
     let file = File::open(path).map_err(|source| AnimError::Io {
         path: path.to_path_buf(),
         source,
@@ -148,7 +235,7 @@ fn parse_zip_file(path: &Path, load_frame_bbs: bool) -> Result<ZipParseOutput, A
         context: context.clone(),
         source,
     })?;
-    let (anim, build) = parse_zip_reader(archive, &context, load_frame_bbs)?;
+    let (anim, build) = parse_zip_reader(archive, &context, path, load_frame_bbs, Some(budget))?;
     Ok(ZipParseOutput {
         source: ArchiveSource::ZipFile(path.to_path_buf()),
         anim,
@@ -161,13 +248,15 @@ fn parse_nested_zip_bytes(
     inner: String,
     bytes: &[u8],
     load_frame_bbs: bool,
+    budget: (&AtomicU64, u64),
 ) -> Result<ZipParseOutput, AnimError> {
     let context = format!("{}:{inner}", bundle.display());
     let archive = ZipArchive::new(IoCursor::new(bytes)).map_err(|source| AnimError::Zip {
         context: context.clone(),
         source,
     })?;
-    let (anim, build) = parse_zip_reader(archive, &context, load_frame_bbs)?;
+    let (anim, build) =
+        parse_zip_reader(archive, &context, bundle, load_frame_bbs, Some(budget))?;
     Ok(ZipParseOutput {
         source: ArchiveSource::NestedZip {
             bundle: bundle.to_path_buf(),
@@ -210,7 +299,23 @@ impl AnimCatalog {
         data_dir: &Path,
         load_frame_bbs: bool,
     ) -> Result<Self, AnimError> {
+        Self::load_from_dst_data_dir_with_budget(
+            data_dir,
+            load_frame_bbs,
+            MAX_AGGREGATE_DECOMPRESSED_BYTES,
+        )
+    }
+
+    /// Loads all `anim.bin` v4 and `build.bin` v6 metadata from `data_dir` while enforcing an
+    /// explicit aggregate decompressed byte budget across both static and nested archives.
+    pub fn load_from_dst_data_dir_with_budget(
+        data_dir: &Path,
+        load_frame_bbs: bool,
+        max_aggregate_bytes: u64,
+    ) -> Result<Self, AnimError> {
         let mut catalog = Self::empty();
+        let budget_used = AtomicU64::new(0);
+        let budget = (&budget_used, max_aggregate_bytes);
 
         // 1. Collect and sort `data/anim/*.zip` for deterministic merge order.
         let anim_dir = data_dir.join("anim");
@@ -239,13 +344,13 @@ impl AnimCatalog {
             use rayon::prelude::*;
             zip_paths
                 .par_iter()
-                .map(|p| parse_zip_file(p, load_frame_bbs))
+                .map(|p| parse_zip_file(p, load_frame_bbs, budget))
                 .collect::<Result<Vec<_>, _>>()?
         };
         #[cfg(not(feature = "parallel"))]
         let static_results: Vec<ZipParseOutput> = zip_paths
             .iter()
-            .map(|p| parse_zip_file(p, load_frame_bbs))
+            .map(|p| parse_zip_file(p, load_frame_bbs, budget))
             .collect::<Result<Vec<_>, _>>()?;
 
         for item in static_results {
@@ -264,6 +369,14 @@ impl AnimCatalog {
                 context: context.clone(),
                 source,
             })?;
+            if outer.len() > MAX_ZIP_ENTRIES {
+                return Err(AnimError::LimitExceeded {
+                    kind: "zip",
+                    field: "entry_count",
+                    value: outer.len() as u64,
+                    limit: MAX_ZIP_ENTRIES as u64,
+                });
+            }
 
             let mut inner_names: Vec<String> = (0..outer.len())
                 .filter_map(|i| outer.name_for_index(i).map(str::to_owned))
@@ -272,18 +385,31 @@ impl AnimCatalog {
             inner_names.sort();
             catalog.stats.anim_dynamic_zips = inner_names.len();
 
-            // Read inner zip byte buffers sequentially from the outer zip, then parse in parallel.
-            let mut raw_inners: Vec<(String, Vec<u8>)> = Vec::with_capacity(inner_names.len());
+            // Read inner zip byte buffers sequentially from the outer zip with bounded reads,
+            // then parse inner archives in parallel.
+            let mut raw_inners: Vec<(String, Vec<u8>)> = Vec::new();
+            raw_inners
+                .try_reserve_exact(inner_names.len())
+                .map_err(|_| AnimError::AllocationFailed {
+                    kind: "zip",
+                    field: "anim_dynamic_inners",
+                    count: inner_names.len(),
+                })?;
             for inner_name in inner_names {
-                let mut entry = outer.by_name(&inner_name).map_err(|source| AnimError::Zip {
-                    context: format!("{context}:{inner_name}"),
+                let inner_ctx = format!("{context}:{inner_name}");
+                let entry = outer.by_name(&inner_name).map_err(|source| AnimError::Zip {
+                    context: inner_ctx.clone(),
                     source,
                 })?;
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buf).map_err(|source| AnimError::Io {
-                    path: dyn_bundle.clone(),
-                    source,
-                })?;
+                let declared = entry.size();
+                let buf = read_zip_entry_bounded(
+                    entry,
+                    &inner_ctx,
+                    &dyn_bundle,
+                    declared,
+                    MAX_INNER_ZIP_BYTES,
+                    Some(budget),
+                )?;
                 raw_inners.push((inner_name, buf));
             }
 
@@ -293,7 +419,7 @@ impl AnimCatalog {
                 raw_inners
                     .into_par_iter()
                     .map(|(inner, buf)| {
-                        parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs)
+                        parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs, budget)
                     })
                     .collect::<Result<Vec<_>, _>>()?
             };
@@ -301,7 +427,7 @@ impl AnimCatalog {
             let dyn_results: Vec<ZipParseOutput> = raw_inners
                 .into_iter()
                 .map(|(inner, buf)| {
-                    parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs)
+                    parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs, budget)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
@@ -313,6 +439,7 @@ impl AnimCatalog {
         catalog.stats.distinct_banks = catalog.bank_names.len();
         catalog.stats.distinct_builds = catalog.build_symbols.len();
         catalog.stats.frame_bbs_loaded = catalog.frame_bbs.len();
+        catalog.stats.decompressed_bytes = budget_used.load(Ordering::Relaxed);
         Ok(catalog)
     }
 
@@ -428,6 +555,26 @@ impl AnimCatalog {
             .iter()
             .find(|c| c.facing_mask == 0xff)
             .or_else(|| variants.first())
+    }
+
+    /// Resolves a clip by `(bank_hash, anim_hash, facing)` or returns a structured
+    /// [`AnimError::MissingClip`] with human-readable bank/anim names when known.
+    pub fn require_clip(
+        &self,
+        bank_hash: u32,
+        anim_hash: u32,
+        facing: Facing,
+        scenario: &'static str,
+    ) -> Result<&ClipMeta, AnimError> {
+        self.resolve_clip(bank_hash, anim_hash, facing)
+            .ok_or_else(|| AnimError::MissingClip {
+                bank_hash,
+                bank_name: self.bank_name(bank_hash).map(str::to_owned),
+                anim_hash,
+                anim_name: self.anim_name(anim_hash).map(str::to_owned),
+                facing,
+                scenario,
+            })
     }
 
     /// Returns raw `[bb_x, bb_y, bb_w, bb_h]` (in Flash art pixels) for a frame of `clip`, if BBs were loaded.
@@ -598,16 +745,21 @@ fn read_anim_bin_from_source(src: &ArchiveSource) -> Result<Vec<u8>, AnimError> 
                 context: context.clone(),
                 source,
             })?;
-            let mut entry = archive.by_name("anim.bin").map_err(|source| AnimError::Zip {
-                context,
+            if archive.len() > MAX_ZIP_ENTRIES {
+                return Err(AnimError::LimitExceeded {
+                    kind: "zip",
+                    field: "entry_count",
+                    value: archive.len() as u64,
+                    limit: MAX_ZIP_ENTRIES as u64,
+                });
+            }
+            let entry = archive.by_name("anim.bin").map_err(|source| AnimError::Zip {
+                context: context.clone(),
                 source,
             })?;
-            let mut out = Vec::with_capacity(entry.size() as usize);
-            entry.read_to_end(&mut out).map_err(|source| AnimError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            Ok(out)
+            let declared = entry.size();
+            let entry_ctx = format!("{context}:anim.bin");
+            read_zip_entry_bounded(entry, &entry_ctx, path, declared, MAX_ANIM_BIN_BYTES, None)
         }
         ArchiveSource::NestedZip { bundle, inner } => {
             let file = File::open(bundle).map_err(|source| AnimError::Io {
@@ -619,34 +771,57 @@ fn read_anim_bin_from_source(src: &ArchiveSource) -> Result<Vec<u8>, AnimError> 
                 context: context.clone(),
                 source,
             })?;
-            let mut inner_entry = outer.by_name(inner).map_err(|source| AnimError::Zip {
+            if outer.len() > MAX_ZIP_ENTRIES {
+                return Err(AnimError::LimitExceeded {
+                    kind: "zip",
+                    field: "entry_count",
+                    value: outer.len() as u64,
+                    limit: MAX_ZIP_ENTRIES as u64,
+                });
+            }
+            let inner_entry = outer.by_name(inner).map_err(|source| AnimError::Zip {
                 context: context.clone(),
                 source,
             })?;
-            let mut inner_bytes = Vec::with_capacity(inner_entry.size() as usize);
-            inner_entry
-                .read_to_end(&mut inner_bytes)
-                .map_err(|source| AnimError::Io {
-                    path: bundle.clone(),
-                    source,
-                })?;
+            let inner_declared = inner_entry.size();
+            let inner_bytes = read_zip_entry_bounded(
+                inner_entry,
+                &context,
+                bundle,
+                inner_declared,
+                MAX_INNER_ZIP_BYTES,
+                None,
+            )?;
             let mut inner_zip = ZipArchive::new(IoCursor::new(inner_bytes)).map_err(|source| {
                 AnimError::Zip {
                     context: context.clone(),
                     source,
                 }
             })?;
-            let mut anim_entry = inner_zip
+            if inner_zip.len() > MAX_ZIP_ENTRIES {
+                return Err(AnimError::LimitExceeded {
+                    kind: "zip",
+                    field: "entry_count",
+                    value: inner_zip.len() as u64,
+                    limit: MAX_ZIP_ENTRIES as u64,
+                });
+            }
+            let anim_entry = inner_zip
                 .by_name("anim.bin")
-                .map_err(|source| AnimError::Zip { context, source })?;
-            let mut out = Vec::with_capacity(anim_entry.size() as usize);
-            anim_entry
-                .read_to_end(&mut out)
-                .map_err(|source| AnimError::Io {
-                    path: bundle.clone(),
+                .map_err(|source| AnimError::Zip {
+                    context: context.clone(),
                     source,
                 })?;
-            Ok(out)
+            let anim_declared = anim_entry.size();
+            let anim_ctx = format!("{context}:anim.bin");
+            read_zip_entry_bounded(
+                anim_entry,
+                &anim_ctx,
+                bundle,
+                anim_declared,
+                MAX_ANIM_BIN_BYTES,
+                None,
+            )
         }
     }
 }

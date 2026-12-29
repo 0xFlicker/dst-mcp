@@ -10,8 +10,8 @@ use crate::codec::{encode_chunk, encode_header, encode_index_entry, encode_stati
 use crate::types::{
     fog_set_tile, FileHeader, FooterSeekEntry, ReplayError, ReplayFrame, ReplayMetadata,
     ReplayStaticWorld, StringTableBuilder, FLAG_HAS_ARENA_GRIDS, FLAG_HAS_FOG,
-    FLAG_HAS_MAP_OVERLAY, FLAG_HAS_RL_STEPS, HEADER_SIZE, KEYFRAME_INTERVAL, REPLAY_MAGIC,
-    REPLAY_VERSION,
+    FLAG_HAS_MAP_OVERLAY, FLAG_HAS_RL_STEPS, FLAG_HAS_TILE_DELTAS, HEADER_SIZE, KEYFRAME_INTERVAL,
+    REPLAY_MAGIC, REPLAY_VERSION,
 };
 
 /// Default zstd compression level (level 3 = fast streaming + ~10x compression).
@@ -58,7 +58,7 @@ impl ReplayWriter {
         writer.write_all(&[0u8; HEADER_SIZE])?;
 
         let static_offset = HEADER_SIZE as u64;
-        let static_raw = encode_static_world(&static_world);
+        let static_raw = encode_static_world(&static_world)?;
         let static_crc = crc32fast::hash(&static_raw);
         let static_comp = zstd::encode_all(static_raw.as_slice(), ZSTD_LEVEL)?;
         writer.write_u32::<LittleEndian>(static_comp.len() as u32)?;
@@ -136,6 +136,9 @@ impl ReplayWriter {
             self.chunk_start_fog.clone_from(&self.running_fog);
         }
 
+        if !frame.tile_deltas.is_empty() {
+            self.flags |= FLAG_HAS_TILE_DELTAS;
+        }
         if !frame.fog_deltas.is_empty() {
             self.flags |= FLAG_HAS_FOG;
             for &(tx, ty) in &frame.fog_deltas {
@@ -171,7 +174,7 @@ impl ReplayWriter {
             &self.chunk_start_fog,
             &mut self.meta.string_tables,
             &mut self.interner,
-        );
+        )?;
         let compressed = zstd::encode_all(raw.as_slice(), ZSTD_LEVEL)?;
         let file_offset = self.file.stream_position()?;
         self.file.write_all(&compressed)?;

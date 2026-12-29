@@ -5,19 +5,223 @@
 use crate::error::SimError;
 use dst_core::Guid;
 use dst_lua::{BootProfile, DstLuaHost};
-use dst_world::ShardKind;
+use dst_world::{ShardKind, WorldClockSnapshot};
 use mlua::Table;
+
+/// Validated initial world clock, season, nightmare phase, weather, and default ambient lighting
+/// derived from a saved [`WorldClockSnapshot`] (or shard defaults when no snapshot clock exists).
+#[derive(Clone, Debug)]
+pub struct ValidatedWorldEnv {
+    pub cycles: u32,
+    pub phase: &'static str,
+    pub cave_phase: &'static str,
+    pub time_frac: f32,
+    pub season: &'static str,
+    pub temperature: f32,
+    pub is_fullmoon: bool,
+    pub is_raining: bool,
+    pub is_snowing: bool,
+    pub wetness: f32,
+    pub moisture: f32,
+    pub nightmare_phase: &'static str,
+    pub default_ambient_rgb: [f32; 3],
+}
+
+/// Validates a parsed [`WorldClockSnapshot`] (`F-016`), rejecting unrecognized or inconsistent
+/// phase, season, full-moon, or nightmare state and deriving consistent dependent flags + ambient RGB.
+pub fn validate_world_env(
+    shard: ShardKind,
+    clock: Option<&WorldClockSnapshot>,
+) -> Result<ValidatedWorldEnv, SimError> {
+    let is_caves = matches!(shard, ShardKind::Caves);
+    let default_phase = if is_caves { "night" } else { "day" };
+
+    if let Some(c) = clock {
+        c.validate().map_err(|e| SimError::InvalidConfig(e.to_string()))?;
+    }
+
+    let (
+        cycles,
+        phase_str,
+        total_time,
+        rem_time,
+        season_str,
+        nm_opt,
+        is_fullmoon,
+        moisture,
+        wetness,
+        precip_type,
+        saved_temp,
+        saved_ambient,
+    ) = match clock {
+        Some(c) => (
+            c.cycles,
+            if c.phase.is_empty() {
+                default_phase
+            } else {
+                c.normalized_phase()
+            },
+            c.total_time_in_phase,
+            c.remaining_time_in_phase,
+            if c.season.is_empty() {
+                "autumn"
+            } else {
+                c.season.as_str()
+            },
+            c.nightmare_phase.as_deref(),
+            c.is_fullmoon,
+            c.moisture,
+            c.wetness,
+            c.precip_type.as_str(),
+            c.temperature,
+            Some(c.default_ambient_rgb(shard)),
+        ),
+        None => (
+            0,
+            default_phase,
+            0.0,
+            0.0,
+            "autumn",
+            None,
+            false,
+            0.0,
+            0.0,
+            "none",
+            0.0,
+            None,
+        ),
+    };
+
+    let phase: &'static str = match phase_str {
+        "day" => "day",
+        "dusk" => "dusk",
+        "night" => "night",
+        other => {
+            return Err(SimError::InvalidConfig(format!(
+                "unsupported saved world phase '{other}' (expected day|dusk|night)"
+            )));
+        }
+    };
+
+    let season: &'static str = match season_str {
+        "autumn" => "autumn",
+        "winter" => "winter",
+        "spring" => "spring",
+        "summer" => "summer",
+        other => {
+            return Err(SimError::InvalidConfig(format!(
+                "unsupported saved world season '{other}' (expected autumn|winter|spring|summer)"
+            )));
+        }
+    };
+
+    let nightmare_phase: &'static str = match nm_opt {
+        None | Some("") | Some("calm") => "calm",
+        Some("warn") => "warn",
+        Some("wild") => "wild",
+        Some("dawn") => "dawn",
+        Some(other) => {
+            return Err(SimError::InvalidConfig(format!(
+                "unsupported saved nightmare phase '{other}' (expected calm|warn|wild|dawn)"
+            )));
+        }
+    };
+
+    if !rem_time.is_finite() || rem_time < 0.0 || !total_time.is_finite() || total_time < 0.0 {
+        return Err(SimError::InvalidConfig(format!(
+            "invalid saved phase timing: total={total_time}, remaining={rem_time}"
+        )));
+    }
+    if !moisture.is_finite() || !wetness.is_finite() || !saved_temp.is_finite() {
+        return Err(SimError::InvalidConfig(
+            "non-finite weather values in saved WorldClockSnapshot".to_owned(),
+        ));
+    }
+
+    let phase_start_frac = match phase {
+        "day" => 0.0f32,
+        "dusk" => 0.5f32,
+        "night" => 0.75f32,
+        _ => 0.0f32,
+    };
+    let time_frac = if total_time > 0.0 {
+        let elapsed_in_phase = (total_time - rem_time).clamp(0.0, total_time) / total_time;
+        let phase_span = match phase {
+            "day" => 0.5f32,
+            "dusk" => 0.25f32,
+            _ => 0.25f32,
+        };
+        (phase_start_frac + elapsed_in_phase * phase_span).clamp(0.0, 1.0)
+    } else if rem_time > 0.0 {
+        (1.0 - (rem_time / 480.0)).clamp(0.0, 1.0)
+    } else {
+        phase_start_frac
+    };
+
+    let default_temp = if is_caves {
+        match season {
+            "winter" => 5.0,
+            "summer" => 25.0,
+            _ => 15.0,
+        }
+    } else {
+        match season {
+            "winter" => -5.0,
+            "summer" => 45.0,
+            "spring" => 18.0,
+            _ => 25.0,
+        }
+    };
+    let temperature = if clock.is_some() && saved_temp != 0.0 {
+        saved_temp
+    } else {
+        default_temp
+    };
+
+    let is_raining = precip_type == "rain" || precip_type == "acidrain";
+    let is_snowing = precip_type == "snow";
+
+    let default_ambient_rgb = saved_ambient.unwrap_or(if is_caves {
+        [0.0, 0.0, 0.0]
+    } else {
+        match phase {
+            "night" => [0.0, 0.0, 0.0],
+            "dusk" => [0.4, 0.4, 0.5],
+            _ => [1.0, 0.902, 0.620],
+        }
+    });
+
+    Ok(ValidatedWorldEnv {
+        cycles,
+        phase,
+        cave_phase: if is_caves { phase } else { "day" },
+        time_frac,
+        season,
+        temperature,
+        is_fullmoon,
+        is_raining,
+        is_snowing,
+        wetness: wetness.max(0.0),
+        moisture: moisture.max(0.0),
+        nightmare_phase,
+        default_ambient_rgb,
+    })
+}
 
 /// Boots the full authoritative DST server gameplay Lua runtime on top of `BootProfile::GameplayCore`
 /// and spawns the authoritative `TheWorld` singleton with `Map`, `Pathfinder`, `GroundCreep`,
-/// `RoadManager`, `topology`, `state`, and tile-edge physics walls.
+/// `RoadManager`, `topology`, validated `state` (restored from `clock` when present), and
+/// tile-edge physics walls.
 ///
-/// Returns the [`Guid`] of the created `TheWorld` singleton entity.
+/// Returns `(world_guid, validated_env)`.
 pub fn boot_world_runtime(
     host: &DstLuaHost,
     shard: ShardKind,
-    ambient_rgb: [f32; 3],
-) -> Result<Guid, SimError> {
+    clock: Option<&WorldClockSnapshot>,
+    ambient_override: Option<[f32; 3]>,
+) -> Result<(Guid, ValidatedWorldEnv), SimError> {
+    let env = validate_world_env(shard, clock)?;
+    let ambient_rgb = ambient_override.unwrap_or(env.default_ambient_rgb);
     host.boot_gameplay_runtime(BootProfile::GameplayCore)?;
 
     let is_caves = matches!(shard, ShardKind::Caves);
@@ -29,7 +233,7 @@ pub fn boot_world_runtime(
     //    DST `simutil`, `bufferedaction`, `actions`, `equipslotutil`, `techtree`,
     //    `standardcomponents`, `components/lootdropper`, `update`!
     let boot_lua = r##"
-        local is_caves, has_ocean = ...
+        local is_caves, has_ocean, init_cycles, init_time, init_phase, init_cavephase, init_season, init_temp, init_nm, init_fullmoon, init_raining, init_snowing, init_wetness, init_moisture = ...
 
         -- Declare additional globals required by DST gameplay scripts under `strict.lua`
         -- (mirroring real `scripts/main.lua` startup declarations).
@@ -287,6 +491,13 @@ pub fn boot_world_runtime(
             evergreen_tall = "evergreens",
             evergreen_stump = "evergreens",
             evergreen_sparse = "evergreens",
+            evergreen_sparse_short = "evergreens",
+            evergreen_sparse_normal = "evergreens",
+            evergreen_sparse_tall = "evergreens",
+            berrybush2 = "berrybush",
+            rock1 = "rocks",
+            rock2 = "rocks",
+            rock_flintless = "rocks",
             pillar_ruins = "pillar",
             pillar_cave = "pillar",
             pillar_cave_rock = "pillar",
@@ -572,37 +783,37 @@ pub fn boot_world_runtime(
         }
         local ws = world.components.worldstate
         world.state = ws.data
-        world.state.cycles = 0
-        world.state.time = 0
-        world.state.phase = is_caves and "night" or "day"
-        world.state.cavephase = "day"
-        world.state.isday = not is_caves
-        world.state.isdusk = false
-        world.state.isnight = is_caves
-        world.state.iscaveday = true
-        world.state.iscavedusk = false
-        world.state.iscavenight = false
-        world.state.isfullmoon = false
-        world.state.isnewmoon = false
+        world.state.cycles = init_cycles
+        world.state.time = init_time
+        world.state.phase = init_phase
+        world.state.cavephase = init_cavephase
+        world.state.isday = (init_phase == "day")
+        world.state.isdusk = (init_phase == "dusk")
+        world.state.isnight = (init_phase == "night")
+        world.state.iscaveday = (init_cavephase == "day")
+        world.state.iscavedusk = (init_cavephase == "dusk")
+        world.state.iscavenight = (init_cavephase == "night")
+        world.state.isfullmoon = init_fullmoon
+        world.state.isnewmoon = (init_phase == "night" and not init_fullmoon and (init_cycles + 1) % 20 == 1)
         world.state.iswaxingmoon = false
         world.state.isalterawake = false
-        world.state.season = "autumn"
-        world.state.isautumn = true
-        world.state.iswinter = false
-        world.state.isspring = false
-        world.state.issummer = false
-        world.state.temperature = is_caves and 15 or 25
-        world.state.israining = false
-        world.state.issnowing = false
+        world.state.season = init_season
+        world.state.isautumn = (init_season == "autumn")
+        world.state.iswinter = (init_season == "winter")
+        world.state.isspring = (init_season == "spring")
+        world.state.issummer = (init_season == "summer")
+        world.state.temperature = init_temp
+        world.state.israining = init_raining
+        world.state.issnowing = init_snowing
         world.state.isacidraining = false
-        world.state.wetness = 0
-        world.state.moisture = 0
+        world.state.wetness = init_wetness
+        world.state.moisture = init_moisture
         world.state.pop = 0
-        world.state.nightmarephase = "calm"
-        world.state.isnightmarecalm = true
-        world.state.isnightmarewarn = false
-        world.state.isnightmarewild = false
-        world.state.isnightmaredawn = false
+        world.state.nightmarephase = init_nm
+        world.state.isnightmarecalm = (init_nm == "calm")
+        world.state.isnightmarewarn = (init_nm == "warn")
+        world.state.isnightmarewild = (init_nm == "wild")
+        world.state.isnightmaredawn = (init_nm == "dawn")
 
         world.components.ambientlighting = {
             GetVisualAmbientValue = function()
@@ -644,7 +855,22 @@ pub fn boot_world_runtime(
         .lua()
         .load(boot_lua)
         .set_name("@dst_sim_boot_world")
-        .call((is_caves, has_ocean))?;
+        .call((
+            is_caves,
+            has_ocean,
+            env.cycles,
+            env.time_frac as f64,
+            env.phase,
+            env.cave_phase,
+            env.season,
+            env.temperature as f64,
+            env.nightmare_phase,
+            env.is_fullmoon,
+            env.is_raining,
+            env.is_snowing,
+            env.wetness as f64,
+            env.moisture as f64,
+        ))?;
 
     // Set initial gameplay ambient colour in LightWorld and sync TheWorld collision wall owner.
     {
@@ -663,7 +889,7 @@ pub fn boot_world_runtime(
     // Mirror topology tags/ids into `TheWorld.topology` for Lua `AreaAware` / `Map:GetTopologyIDAtPoint`.
     sync_topology_to_lua(host)?;
 
-    Ok(world_guid)
+    Ok((world_guid, env))
 }
 
 /// Populates `TheWorld.topology.{ids, nodes, edges}` in Lua from `HostState.topology` so

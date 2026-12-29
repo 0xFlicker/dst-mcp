@@ -15,6 +15,12 @@ pub enum LuaHostError {
     #[error("script not found in scripts archive: {path}")]
     ScriptNotFound { path: String },
 
+    #[error("scripts archive limit exceeded: {0}")]
+    ArchiveLimitExceeded(String),
+
+    #[error("duplicate normalized path in scripts archive: {path}")]
+    DuplicateArchiveEntry { path: String },
+
     #[error("Lua error: {0}")]
     Lua(#[from] mlua::Error),
 

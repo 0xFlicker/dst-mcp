@@ -326,7 +326,7 @@
       <option value="8">8x</option>
     </select>
     <span id="diffOffWrap" style="display:none">
-      diff offset <input type="number" class="ctrl" id="inpDiffOff" value="0" style="width:58px"> t
+      diff offset <input type="number" class="ctrl" id="inpDiffOff" value="0" style="width:62px"> <span id="diffOffUnit">t</span>
     </span>
     <div class="spacer"></div>
     <span id="tickReadout">tick 0 / 0 (0.00s)</span>
@@ -384,7 +384,7 @@
     frameCache: new Map(),
     fogCache: new Map(),
     overlayCache: new Map(),
-    inflight: new Set(),
+    inflight: new Map(),
     minTick: 0,
     maxTick: 0,
     tick: 0,
@@ -576,11 +576,12 @@
     return img;
   }
 
-  function drawWorldPane(canvas, ctx, frame, ghostFrame, isDiffPane) {
+  function drawWorldPane(canvas, ctx, frame, ghostFrame, isDiffPane, cumulativeTileDeltas) {
     const w = canvas.width, h = canvas.height;
     ctx.fillStyle = '#07090e';
     ctx.fillRect(0, 0, w, h);
 
+    const tr = state.terrain;
     const b = state.staticBounds;
     const showTiles = $('optTiles').checked;
     const showFog = $('optFog').checked;
@@ -601,12 +602,15 @@
       ctx.imageSmoothingEnabled = true;
     }
 
-    // Dynamic terraforming deltas for current tick.
-    if (showTiles && frame && frame.tile_deltas && frame.tile_deltas.length > 0 && tr && tr.width > 0 && tr.height > 0) {
+    // Cumulative terraforming deltas reconstructed up to current tick (handles forward/backward seeks).
+    const tileEdits = (cumulativeTileDeltas && cumulativeTileDeltas.length > 0)
+      ? cumulativeTileDeltas
+      : (frame && frame.tile_deltas ? frame.tile_deltas : []);
+    if (showTiles && tileEdits.length > 0 && tr && tr.width > 0 && tr.height > 0) {
       const ts = tr.tile_scale || 4.0;
       const halfW = (tr.width * ts) / 2, halfH = (tr.height * ts) / 2;
       const cellW = ts * state.cam.scale + 0.5;
-      for (const td of frame.tile_deltas) {
+      for (const td of tileEdits) {
         const [sx, sy] = worldToScreen(canvas, td.tx * ts - halfW, td.ty * ts - halfH);
         ctx.fillStyle = tileColor(td.new_tile);
         ctx.fillRect(sx, sy, cellW, cellW);
@@ -614,7 +618,6 @@
     }
 
     // Layer 1: Road polylines & static webs / obstacles.
-    const tr = state.terrain;
     if (tr) {
       if (showRoads && tr.roads) {
         ctx.strokeStyle = 'rgba(186, 160, 114, 0.75)';
@@ -887,8 +890,19 @@
     const mapX = (wx) => ((wx - b.minX) / Math.max(1, b.maxX - b.minX)) * w;
     const mapZ = (wz) => ((wz - b.minZ) / Math.max(1, b.maxZ - b.minZ)) * h;
 
-    // Fog-of-war veil on minimap (sampled cleanly at minimap resolution).
+    // Cumulative terrain edits on minimap.
     const tr = state.terrain;
+    const tileEdits = state.latestFrameData && state.latestFrameData.cumulative_tile_deltas;
+    if (tileEdits && tileEdits.length > 0 && tr && tr.width > 0 && tr.height > 0) {
+      const cw = Math.max(1, w / tr.width);
+      const ch = Math.max(1, h / tr.height);
+      for (const td of tileEdits) {
+        ctxMini.fillStyle = tileColor(td.new_tile);
+        ctxMini.fillRect((td.tx / tr.width) * w, (td.ty / tr.height) * h, cw, ch);
+      }
+    }
+
+    // Fog-of-war veil on minimap (sampled cleanly at minimap resolution).
     if ($('optFog').checked && state.latestFog && state.latestFog.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
       const fw = tr.width, fh = tr.height;
       const step = Math.max(1, Math.floor(Math.max(fw, fh) / 96));
@@ -1038,9 +1052,10 @@
       state.cam.z = frame.player.pos.z;
     }
 
-    drawWorldPane(canvasMain, ctxMain, frame, state.mode === 'ghost' ? diffFrame : null, false);
+    const cumTiles = data && data.cumulative_tile_deltas;
+    drawWorldPane(canvasMain, ctxMain, frame, state.mode === 'ghost' ? diffFrame : null, false, cumTiles);
     if (state.mode === 'split') {
-      drawWorldPane(canvasDiff, ctxDiff, diffFrame, null, true);
+      drawWorldPane(canvasDiff, ctxDiff, diffFrame, null, true, null);
     }
     drawMinimap();
     updateInspector(frame);
@@ -1054,42 +1069,58 @@
       if (data.delta) {
         const d = data.delta;
         const cls = d.diverged ? 'bad' : 'ok';
+        const matchInfo = `T${d.ref_tick}@${d.sim_t.toFixed(2)}s vs T${d.cand_tick}@${(d.cand_sim_t ?? d.sim_t).toFixed(2)}s`;
         $('statDiff').innerHTML = `Δpos <span class="${cls}">${d.player_pos_err.toFixed(3)}u</span> · mobΔ ${d.max_mob_pos_err.toFixed(3)}u · anim ${d.anim_match ? 'OK' : 'DIFF'}`;
-        $('chipDiffDelta').textContent = d.detail;
+        $('chipDiffDelta').textContent = `${matchInfo} · ${d.detail}`;
       }
     }
   }
 
-  function cacheKey(tick) {
-    return `${tick}:${state.diffOffset}`;
+  function cacheKey(tick, diffOffset = state.diffOffset) {
+    return `${tick}:${diffOffset}`;
   }
 
-  async function fetchFrame(tick) {
-    const key = cacheKey(tick);
-    if (state.frameCache.has(key)) return state.frameCache.get(key);
-    if (state.inflight.has(key)) return null;
-    state.inflight.add(key);
-    try {
-      const q = state.meta && state.meta.has_diff
-        ? `/api/frame?tick=${tick}&diff_tick=${Math.max(0, tick + state.diffOffset)}`
+  function buildFrameUrl(tick, diffOffset) {
+    if (!state.meta || !state.meta.has_diff) {
+      return `/api/frame?tick=${tick}`;
+    }
+    if (state.meta.diff_align_by_sim_t) {
+      return diffOffset !== 0
+        ? `/api/frame?tick=${tick}&diff_offset_ms=${diffOffset}`
         : `/api/frame?tick=${tick}`;
-      const data = await apiJson(q);
-      if (state.frameCache.size > 400) {
-        const firstKey = state.frameCache.keys().next().value;
-        state.frameCache.delete(firstKey);
-      }
-      state.frameCache.set(key, data);
-      return data;
-    } finally {
-      state.inflight.delete(key);
     }
+    return diffOffset !== 0
+      ? `/api/frame?tick=${tick}&diff_tick=${Math.max(0, tick + diffOffset)}`
+      : `/api/frame?tick=${tick}`;
+  }
+
+  function fetchFrame(tick, diffOffset = state.diffOffset) {
+    const key = cacheKey(tick, diffOffset);
+    if (state.frameCache.has(key)) return Promise.resolve(state.frameCache.get(key));
+    if (state.inflight.has(key)) return state.inflight.get(key);
+    const q = buildFrameUrl(tick, diffOffset);
+    const promise = apiJson(q)
+      .then((data) => {
+        if (state.frameCache.size > 400) {
+          const firstKey = state.frameCache.keys().next().value;
+          state.frameCache.delete(firstKey);
+        }
+        state.frameCache.set(key, data);
+        return data;
+      })
+      .finally(() => {
+        state.inflight.delete(key);
+      });
+    state.inflight.set(key, promise);
+    return promise;
   }
 
   function prefetchAround(tick) {
+    const off = state.diffOffset;
     for (let d = 1; d <= 16; d++) {
       const nt = tick + d;
-      if (nt <= state.maxTick && !state.frameCache.has(cacheKey(nt))) {
-        fetchFrame(nt).catch(() => {});
+      if (nt <= state.maxTick && !state.frameCache.has(cacheKey(nt, off))) {
+        fetchFrame(nt, off).catch(() => {});
       }
     }
   }
@@ -1098,24 +1129,27 @@
     const clamped = Math.max(state.minTick, Math.min(state.maxTick, Math.round(tick)));
     state.tick = clamped;
     $('scrubber').value = clamped;
+    const reqOffset = state.diffOffset;
+    const reqKey = cacheKey(clamped, reqOffset);
 
-    const cached = state.frameCache.get(cacheKey(clamped));
+    const cached = state.frameCache.get(reqKey);
     if (cached) {
       state.latestFrameData = cached;
       renderFrame();
     } else {
-      const data = await fetchFrame(clamped);
-      if (data && state.tick === clamped) {
+      const data = await fetchFrame(clamped, reqOffset);
+      if (data && cacheKey(state.tick, state.diffOffset) === reqKey) {
         state.latestFrameData = data;
         renderFrame();
       }
     }
     prefetchAround(clamped);
 
-    // Fetch fog & MapUNet overlay lazily if enabled.
+    // Fetch fog & MapUNet overlay lazily if enabled (cached by exact requested tick, never bucketed!).
     if ($('optFog').checked && state.terrain && state.terrain.width > 0 && !state.terrain.arena_grid) {
       if (state.fogCache.has(clamped)) {
         state.latestFog = state.fogCache.get(clamped);
+        renderFrame();
       } else {
         apiJson(`/api/fog?tick=${clamped}`).then((fg) => {
           const parsed = { count: fg.seeable_count, words: decodeHexWords(fg.bitset_hex) };
@@ -1130,14 +1164,18 @@
       }
     }
     if ($('optMapUNet').checked) {
-      const bucket = Math.floor(clamped / 10) * 10;
-      if (state.overlayCache.has(bucket)) {
-        state.latestOverlay = state.overlayCache.get(bucket);
+      if (state.overlayCache.has(clamped)) {
+        state.latestOverlay = state.overlayCache.get(clamped);
+        renderFrame();
       } else {
         apiJson(`/api/map_overlay?tick=${clamped}`).then((ov) => {
-          state.overlayCache.set(bucket, ov.overlay || null);
+          const val = ov.overlay || null;
+          if (state.overlayCache.size > 256) {
+            state.overlayCache.delete(state.overlayCache.keys().next().value);
+          }
+          state.overlayCache.set(clamped, val);
           if (state.tick === clamped) {
-            state.latestOverlay = ov.overlay || null;
+            state.latestOverlay = val;
             renderFrame();
           }
         }).catch(() => {});
@@ -1357,6 +1395,7 @@
       $('btnSplit').disabled = false;
       $('btnGhost').disabled = false;
       $('diffOffWrap').style.display = 'inline';
+      $('diffOffUnit').textContent = meta.diff_align_by_sim_t ? 'ms' : 't';
       const dm = meta.diff_meta || {};
       $('chipDiff').textContent = `Diff: ${dm.label || 'candidate'}${dm.is_live_trace ? ' [LIVE]' : ' [SIM]'}`;
       const div = meta.divergence_summary;

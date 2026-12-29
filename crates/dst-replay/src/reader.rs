@@ -1,5 +1,7 @@
-//! Random-access `DSTRPL01` replay reader with O(1) footer seek index and 64-chunk LRU cache.
+//! Random-access `DSTRPL01` replay reader with O(1) footer seek index, bounded streaming
+//! zstd decompression, and a 64-chunk LRU cache.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroUsize;
@@ -9,13 +11,65 @@ use std::sync::Arc;
 use byteorder::{LittleEndian, ReadBytesExt};
 use lru::LruCache;
 
-use crate::codec::{decode_chunk, decode_header, decode_index_entries, decode_static_world, DecodedChunk};
+use crate::codec::{
+    decode_chunk, decode_header, decode_index_entries, decode_static_world, DecodedChunk,
+};
 use crate::legacy::load_legacy_file;
 use crate::types::{
     fog_set_tile, FooterSeekEntry, MapOverlaySnap, ReplayError, ReplayEvent, ReplayFrame,
-    ReplayMetadata, ReplayStaticWorld, DEFAULT_LRU_CHUNKS, HEADER_SIZE, INDEX_ENTRY_SIZE,
-    KEYFRAME_INTERVAL, REPLAY_MAGIC,
+    ReplayMetadata, ReplayStaticWorld, TileDelta, DEFAULT_LRU_CHUNKS, FLAG_HAS_TILE_DELTAS,
+    HEADER_SIZE, INDEX_ENTRY_SIZE, KEYFRAME_INTERVAL, MAX_CHUNK_COMPRESSED_BYTES,
+    MAX_CHUNK_DECOMPRESSED_BYTES, MAX_INDEX_CHUNKS, MAX_META_JSON_BYTES,
+    MAX_STATIC_COMPRESSED_BYTES, MAX_STATIC_DECOMPRESSED_BYTES, REPLAY_MAGIC,
 };
+
+/// Decompresses a zstd payload using a bounded streaming `Read::take` limit so zip-bombs
+/// fail fast without ever allocating beyond `max_bytes`.
+pub(crate) fn decode_zstd_bounded(
+    compressed: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<u8>, ReplayError> {
+    let dec = zstd::stream::read::Decoder::new(compressed)?;
+    let mut out = Vec::new();
+    let mut limited = dec.take((max_bytes as u64).saturating_add(1));
+    limited.read_to_end(&mut out)?;
+    if out.len() > max_bytes {
+        return Err(ReplayError::Malformed(format!(
+            "decompressed zstd payload exceeds safety budget of {max_bytes} bytes"
+        )));
+    }
+    Ok(out)
+}
+
+fn read_exact_bounded(
+    file: &mut File,
+    offset: u64,
+    len: usize,
+    max_len: usize,
+    file_len: u64,
+    label: &'static str,
+) -> Result<Vec<u8>, ReplayError> {
+    if len > max_len {
+        return Err(ReplayError::Malformed(format!(
+            "{label} length {len} exceeds max budget {max_len}"
+        )));
+    }
+    let end = offset
+        .checked_add(len as u64)
+        .ok_or_else(|| ReplayError::Malformed(format!("{label} offset overflow")))?;
+    if end > file_len {
+        return Err(ReplayError::Malformed(format!(
+            "{label} span [{offset}..{end}] exceeds file length {file_len}"
+        )));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| ReplayError::Malformed(format!("{label} allocation failed for {len} bytes")))?;
+    buf.resize(len, 0);
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
 
 enum ReplayBacking {
     Binary {
@@ -34,6 +88,7 @@ pub struct ReplayReader {
     meta: ReplayMetadata,
     static_world: ReplayStaticWorld,
     total_ticks: u32,
+    flags: u16,
     backing: ReplayBacking,
 }
 
@@ -46,16 +101,55 @@ impl ReplayReader {
     /// Opens a canonical `DSTRPL01` `.dstreplay` file with a custom chunk LRU capacity.
     pub fn open_with_cache_capacity(path: &Path, lru_chunks: usize) -> Result<Self, ReplayError> {
         let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        if file_len < HEADER_SIZE as u64 {
+            return Err(ReplayError::Malformed(format!(
+                "file length {file_len} shorter than {HEADER_SIZE}-byte header"
+            )));
+        }
+
         let mut hdr_buf = [0u8; HEADER_SIZE];
         file.read_exact(&mut hdr_buf)?;
         let header = decode_header(&hdr_buf)?;
 
-        // Read metadata JSON block.
+        // Validate top-level header offsets against file_len before seeking/allocating.
+        if header.static_offset < HEADER_SIZE as u64 || header.static_offset > file_len {
+            return Err(ReplayError::Malformed(
+                "static_offset outside file bounds".to_string(),
+            ));
+        }
+        if header.chunks_offset < header.static_offset || header.chunks_offset > file_len {
+            return Err(ReplayError::Malformed(
+                "chunks_offset outside file bounds".to_string(),
+            ));
+        }
+        if header.meta_json_offset < HEADER_SIZE as u64
+            || header.meta_json_offset.checked_add(8).is_none_or(|e| e > file_len)
+        {
+            return Err(ReplayError::Malformed(
+                "meta_json_offset outside file bounds".to_string(),
+            ));
+        }
+        if header.index_offset < HEADER_SIZE as u64
+            || header.index_offset.checked_add(8).is_none_or(|e| e > file_len)
+        {
+            return Err(ReplayError::Malformed(
+                "index_offset outside file bounds".to_string(),
+            ));
+        }
+
+        // Read metadata JSON block (bounded length + CRC32).
         file.seek(SeekFrom::Start(header.meta_json_offset))?;
         let meta_len = file.read_u32::<LittleEndian>()? as usize;
         let meta_crc_expected = file.read_u32::<LittleEndian>()?;
-        let mut meta_bytes = vec![0u8; meta_len];
-        file.read_exact(&mut meta_bytes)?;
+        let meta_bytes = read_exact_bounded(
+            &mut file,
+            header.meta_json_offset + 8,
+            meta_len,
+            MAX_META_JSON_BYTES,
+            file_len,
+            "metadata",
+        )?;
         let meta_crc_actual = crc32fast::hash(&meta_bytes);
         if meta_crc_actual != meta_crc_expected {
             return Err(ReplayError::ChecksumMismatch {
@@ -66,14 +160,30 @@ impl ReplayReader {
         }
         let meta: ReplayMetadata = serde_json::from_slice(&meta_bytes)?;
 
-        // Read static world block.
+        // Read static world block (bounded compressed & decompressed budgets + CRC32).
+        if header.static_offset.checked_add(12).is_none_or(|e| e > file_len) {
+            return Err(ReplayError::Malformed(
+                "truncated static world block header".to_string(),
+            ));
+        }
         file.seek(SeekFrom::Start(header.static_offset))?;
         let static_comp_len = file.read_u32::<LittleEndian>()? as usize;
         let static_raw_len = file.read_u32::<LittleEndian>()? as usize;
         let static_crc_expected = file.read_u32::<LittleEndian>()?;
-        let mut static_comp = vec![0u8; static_comp_len];
-        file.read_exact(&mut static_comp)?;
-        let static_raw = zstd::decode_all(static_comp.as_slice())?;
+        if static_raw_len > MAX_STATIC_DECOMPRESSED_BYTES {
+            return Err(ReplayError::Malformed(format!(
+                "static_raw_len {static_raw_len} exceeds max budget {MAX_STATIC_DECOMPRESSED_BYTES}"
+            )));
+        }
+        let static_comp = read_exact_bounded(
+            &mut file,
+            header.static_offset + 12,
+            static_comp_len,
+            MAX_STATIC_COMPRESSED_BYTES,
+            file_len,
+            "static_world",
+        )?;
+        let static_raw = decode_zstd_bounded(&static_comp, static_raw_len)?;
         if static_raw.len() != static_raw_len {
             return Err(ReplayError::Malformed(format!(
                 "static world length mismatch: expected {static_raw_len}, got {}",
@@ -90,12 +200,26 @@ impl ReplayReader {
         }
         let static_world = decode_static_world(&static_raw)?;
 
-        // Read footer seek index.
+        // Read footer seek index (bounded chunk count + CRC32 + entry consistency validation).
         file.seek(SeekFrom::Start(header.index_offset))?;
         let chunk_count = file.read_u32::<LittleEndian>()? as usize;
         let idx_crc_expected = file.read_u32::<LittleEndian>()?;
-        let mut idx_bytes = vec![0u8; chunk_count * INDEX_ENTRY_SIZE];
-        file.read_exact(&mut idx_bytes)?;
+        if chunk_count > MAX_INDEX_CHUNKS {
+            return Err(ReplayError::Malformed(format!(
+                "footer chunk_count {chunk_count} exceeds max {MAX_INDEX_CHUNKS}"
+            )));
+        }
+        let idx_byte_len = chunk_count
+            .checked_mul(INDEX_ENTRY_SIZE)
+            .ok_or_else(|| ReplayError::Malformed("footer index byte length overflow".to_string()))?;
+        let idx_bytes = read_exact_bounded(
+            &mut file,
+            header.index_offset + 8,
+            idx_byte_len,
+            MAX_INDEX_CHUNKS * INDEX_ENTRY_SIZE,
+            file_len,
+            "footer_index",
+        )?;
         let idx_crc_actual = crc32fast::hash(&idx_bytes);
         if idx_crc_actual != idx_crc_expected {
             return Err(ReplayError::ChecksumMismatch {
@@ -106,11 +230,61 @@ impl ReplayReader {
         }
         let index = decode_index_entries(&idx_bytes, chunk_count)?;
 
+        // Validate footer consistency against header and file bounds.
+        if (header.total_ticks == 0) != index.is_empty() {
+            return Err(ReplayError::Malformed(format!(
+                "footer chunk count ({}) inconsistent with total_ticks ({})",
+                index.len(),
+                header.total_ticks
+            )));
+        }
+        let mut prev_end_tick: Option<u32> = None;
+        for (ci, entry) in index.iter().enumerate() {
+            if entry.start_tick > entry.end_tick {
+                return Err(ReplayError::Malformed(format!(
+                    "chunk {ci} has start_tick {} > end_tick {}",
+                    entry.start_tick, entry.end_tick
+                )));
+            }
+            if let Some(pe) = prev_end_tick {
+                if entry.start_tick < pe {
+                    return Err(ReplayError::Malformed(format!(
+                        "chunk {ci} start_tick {} precedes previous end_tick {pe}",
+                        entry.start_tick
+                    )));
+                }
+            }
+            prev_end_tick = Some(entry.end_tick);
+            if entry.byte_len as usize > MAX_CHUNK_COMPRESSED_BYTES {
+                return Err(ReplayError::Malformed(format!(
+                    "chunk {ci} byte_len {} exceeds max {MAX_CHUNK_COMPRESSED_BYTES}",
+                    entry.byte_len
+                )));
+            }
+            if entry.file_offset < header.chunks_offset {
+                return Err(ReplayError::Malformed(format!(
+                    "chunk {ci} file_offset {} precedes chunks_offset {}",
+                    entry.file_offset, header.chunks_offset
+                )));
+            }
+            let chunk_end = entry
+                .file_offset
+                .checked_add(entry.byte_len as u64)
+                .ok_or_else(|| ReplayError::Malformed("chunk file span overflow".to_string()))?;
+            if chunk_end > file_len {
+                return Err(ReplayError::Malformed(format!(
+                    "chunk {ci} span [{}..{chunk_end}] exceeds file length {file_len}",
+                    entry.file_offset
+                )));
+            }
+        }
+
         let cap = NonZeroUsize::new(lru_chunks.max(1)).expect("nonzero");
         Ok(Self {
             meta,
             static_world,
             total_ticks: header.total_ticks,
+            flags: header.flags,
             backing: ReplayBacking::Binary {
                 file,
                 index,
@@ -120,7 +294,8 @@ impl ReplayReader {
     }
 
     /// Imports a legacy sibling `dst-mcp` JSON or JSONL trace (`dst_combat_sim_replay`,
-    /// `dst_ag_sim_replay`, live `.jsonl` demo, or `*-trace.json` heuristic telemetry).
+    /// `dst_ag_sim_replay`, live `.jsonl` demo, `*-trace.json` telemetry, or build-768999
+    /// live-harness reference `.jsonl`).
     pub fn open_legacy_jsonl_or_json(path: &Path) -> Result<Self, ReplayError> {
         load_legacy_file(path)
     }
@@ -160,6 +335,7 @@ impl ReplayReader {
             *dst = src;
         }
 
+        let mut flags = 0u16;
         let total_ticks = frames.len() as u32;
         let mut index = Vec::new();
         let mut chunks = Vec::new();
@@ -170,6 +346,9 @@ impl ReplayReader {
             let end_tick = slice[slice.len() - 1].tick;
             let mut arc_frames = Vec::with_capacity(slice.len());
             for f in slice {
+                if !f.tile_deltas.is_empty() {
+                    flags |= FLAG_HAS_TILE_DELTAS;
+                }
                 for &(tx, ty) in &f.fog_deltas {
                     fog_set_tile(
                         &mut running_fog,
@@ -198,6 +377,7 @@ impl ReplayReader {
             meta,
             static_world,
             total_ticks,
+            flags,
             backing: ReplayBacking::InMemory { index, chunks },
         }
     }
@@ -268,10 +448,20 @@ impl ReplayReader {
                     tick: chunk_idx as u32,
                     total_ticks: self.total_ticks,
                 })?;
+                let comp_len = entry.byte_len as usize;
+                if comp_len > MAX_CHUNK_COMPRESSED_BYTES {
+                    return Err(ReplayError::Malformed(format!(
+                        "chunk {chunk_idx} compressed size {comp_len} exceeds budget {MAX_CHUNK_COMPRESSED_BYTES}"
+                    )));
+                }
                 file.seek(SeekFrom::Start(entry.file_offset))?;
-                let mut comp = vec![0u8; entry.byte_len as usize];
+                let mut comp = Vec::new();
+                comp.try_reserve_exact(comp_len).map_err(|_| {
+                    ReplayError::Malformed(format!("chunk {chunk_idx} allocation failed"))
+                })?;
+                comp.resize(comp_len, 0);
                 file.read_exact(&mut comp)?;
-                let raw = zstd::decode_all(comp.as_slice())?;
+                let raw = decode_zstd_bounded(&comp, MAX_CHUNK_DECOMPRESSED_BYTES)?;
                 let decoded = Arc::new(decode_chunk(
                     &raw,
                     &self.meta.string_tables,
@@ -283,6 +473,8 @@ impl ReplayReader {
         }
     }
 
+    /// Locates the chunk containing `tick` (or, for sparse tick timelines where `tick` falls
+    /// in a gap between two chunks, the preceding chunk whose last frame is `<= tick`).
     fn find_chunk_for_tick(&self, tick: u32) -> Result<usize, ReplayError> {
         let idx = self.index_slice();
         if idx.is_empty() {
@@ -306,11 +498,18 @@ impl ReplayReader {
                 total_ticks: self.total_ticks,
             });
         }
+        // If `tick` falls strictly inside a sparse gap between chunk `pos - 1` and chunk `pos`
+        // (e.g. chunks `[0, 2]` and `[4, 6]` queried at `tick = 3`), return chunk `pos - 1`
+        // so callers never receive a future frame (`tick = 4`)!
+        if idx[pos].start_tick > tick && pos > 0 {
+            return Ok(pos - 1);
+        }
         Ok(pos)
     }
 
     /// Reconstructs and returns the frame at simulation tick `tick` in `< 1 ms` via the
-    /// footer seek index + 64-chunk LRU cache.
+    /// footer seek index + 64-chunk LRU cache. On sparse timelines (e.g. 15 Hz recordings),
+    /// returns the latest eligible frame with `frame.tick <= tick` (never a future frame).
     pub fn frame_at(&mut self, tick: u32) -> Result<Arc<ReplayFrame>, ReplayError> {
         let ci = self.find_chunk_for_tick(tick)?;
         let chunk = self.load_chunk(ci)?;
@@ -326,7 +525,8 @@ impl ReplayReader {
         match chunk.frames.binary_search_by_key(&tick, |f| f.tick) {
             Ok(i) => Ok(Arc::clone(&chunk.frames[i])),
             Err(ins) => {
-                // Sparse tick timelines (e.g. 15 Hz live traces with even ticks): return nearest <= tick.
+                // `find_chunk_for_tick` guarantees `chunk.frames[0].tick <= tick`,
+                // so `ins >= 1` and `ins - 1` is the latest frame `<= tick`.
                 let idx = ins.saturating_sub(1);
                 Ok(Arc::clone(&chunk.frames[idx]))
             }
@@ -387,6 +587,31 @@ impl ReplayReader {
         Ok(fog)
     }
 
+    /// Reconstructs the cumulative terraformed tile overrides `(tx, ty) -> new_tile` applied
+    /// from tick 0 up to and including `tick` (handles forward, backward, and random seeks).
+    pub fn tile_overrides_at(&mut self, tick: u32) -> Result<Vec<TileDelta>, ReplayError> {
+        if self.chunk_count() == 0 || (self.flags & FLAG_HAS_TILE_DELTAS) == 0 {
+            return Ok(Vec::new());
+        }
+        let ci = self.find_chunk_for_tick(tick)?;
+        let mut merged: BTreeMap<(u16, u16), u16> = BTreeMap::new();
+        for c_idx in 0..=ci {
+            let chunk = self.load_chunk(c_idx)?;
+            for f in &chunk.frames {
+                if f.tick > tick {
+                    break;
+                }
+                for td in &f.tile_deltas {
+                    merged.insert((td.tx, td.ty), td.new_tile);
+                }
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .map(|((tx, ty), new_tile)| TileDelta { tx, ty, new_tile })
+            .collect())
+    }
+
     /// Collects all [`ReplayEvent`]s occurring in `[from_tick, to_tick]` inclusive.
     pub fn events_in_range(
         &mut self,
@@ -415,12 +640,13 @@ impl ReplayReader {
         Ok(out)
     }
 
-    /// Returns the active MapUNet overlay at or most recently before `tick` (optionally filtered by `target`).
-    pub fn map_overlay_at(
+    /// Returns `(source_tick, overlay)` for the active MapUNet overlay at or most recently
+    /// before `tick` (optionally filtered by `target`).
+    pub fn map_overlay_with_tick_at(
         &mut self,
         tick: u32,
         target: Option<&str>,
-    ) -> Result<Option<MapOverlaySnap>, ReplayError> {
+    ) -> Result<Option<(u32, MapOverlaySnap)>, ReplayError> {
         if self.chunk_count() == 0 {
             return Ok(None);
         }
@@ -443,12 +669,23 @@ impl ReplayReader {
                 }
                 if let Some(ov) = &f.map_overlay {
                     if target.is_none_or(|t| t.is_empty() || ov.target == t) {
-                        return Ok(Some(ov.clone()));
+                        return Ok(Some((f.tick, ov.clone())));
                     }
                 }
             }
         }
         Ok(None)
+    }
+
+    /// Returns the active MapUNet overlay at or most recently before `tick` (optionally filtered by `target`).
+    pub fn map_overlay_at(
+        &mut self,
+        tick: u32,
+        target: Option<&str>,
+    ) -> Result<Option<MapOverlaySnap>, ReplayError> {
+        Ok(self
+            .map_overlay_with_tick_at(tick, target)?
+            .map(|(_, ov)| ov))
     }
 
     /// Exports all frames to a streaming `.jsonl` mirror (1 metadata line + 1 JSON line per frame).

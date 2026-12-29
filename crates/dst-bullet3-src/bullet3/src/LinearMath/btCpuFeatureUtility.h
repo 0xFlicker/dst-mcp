@@ -33,54 +33,52 @@ public:
 
 	static int getCpuFeatures()
 	{
-		static int capabilities = 0;
-		static bool testedCapabilities = false;
-		if (0 != testedCapabilities)
-		{
-			return capabilities;
-		}
+		static const int capabilities = []() -> int {
+			int caps = 0;
 
 #ifdef BT_USE_NEON
-		{
-			uint32_t hasFeature = 0;
-			size_t featureSize = sizeof(hasFeature);
-			int err = sysctlbyname("hw.optional.neon_hpfp", &hasFeature, &featureSize, NULL, 0);
-			if (0 == err && hasFeature)
-				capabilities |= CPU_FEATURE_NEON_HPFP;
-		}
+			{
+				uint32_t hasFeature = 0;
+				size_t featureSize = sizeof(hasFeature);
+				int err = sysctlbyname("hw.optional.neon_hpfp", &hasFeature, &featureSize, NULL, 0);
+				if (0 == err && hasFeature)
+					caps |= CPU_FEATURE_NEON_HPFP;
+			}
 #endif  //BT_USE_NEON
 
 #ifdef BT_ALLOW_SSE4
-		{
-			int cpuInfo[4];
-			memset(cpuInfo, 0, sizeof(cpuInfo));
-			unsigned long long sseExt = 0;
-			__cpuid(cpuInfo, 1);
-
-			bool osUsesXSAVE_XRSTORE = cpuInfo[2] & (1 << 27) || false;
-			bool cpuAVXSuport = cpuInfo[2] & (1 << 28) || false;
-
-			if (osUsesXSAVE_XRSTORE && cpuAVXSuport)
 			{
-				sseExt = _xgetbv(0);
-			}
-			const int OSXSAVEFlag = (1UL << 27);
-			const int AVXFlag = ((1UL << 28) | OSXSAVEFlag);
-			const int FMAFlag = ((1UL << 12) | AVXFlag | OSXSAVEFlag);
-			if ((cpuInfo[2] & FMAFlag) == FMAFlag && (sseExt & 6) == 6)
-			{
-				capabilities |= btCpuFeatureUtility::CPU_FEATURE_FMA3;
-			}
+				int cpuInfo[4];
+				memset(cpuInfo, 0, sizeof(cpuInfo));
+				unsigned long long sseExt = 0;
+				__cpuid(cpuInfo, 1);
 
-			const int SSE41Flag = (1 << 19);
-			if (cpuInfo[2] & SSE41Flag)
-			{
-				capabilities |= btCpuFeatureUtility::CPU_FEATURE_SSE4_1;
+				bool osUsesXSAVE_XRSTORE = cpuInfo[2] & (1 << 27) || false;
+				bool cpuAVXSuport = cpuInfo[2] & (1 << 28) || false;
+
+				if (osUsesXSAVE_XRSTORE && cpuAVXSuport)
+				{
+					sseExt = _xgetbv(0);
+				}
+				const int OSXSAVEFlag = (1UL << 27);
+				const int AVXFlag = ((1UL << 28) | OSXSAVEFlag);
+				const int FMAFlag = ((1UL << 12) | AVXFlag | OSXSAVEFlag);
+				if ((cpuInfo[2] & FMAFlag) == FMAFlag && (sseExt & 6) == 6)
+				{
+					caps |= btCpuFeatureUtility::CPU_FEATURE_FMA3;
+				}
+
+				const int SSE41Flag = (1 << 19);
+				if (cpuInfo[2] & SSE41Flag)
+				{
+					caps |= btCpuFeatureUtility::CPU_FEATURE_SSE4_1;
+				}
 			}
-		}
 #endif  //BT_ALLOW_SSE4
 
-		testedCapabilities = true;
+			return caps;
+		}();
+
 		return capabilities;
 	}
 };

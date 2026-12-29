@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use mlua::{Function, Lua, RegistryKey, StdLib, Table, Value as LuaValue};
+use mlua::{ChunkMode, Function, Lua, RegistryKey, StdLib, Table, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
@@ -45,23 +45,66 @@ pub struct PolicyInfo {
     pub load_ms: f64,
 }
 
-/// Creates a physically isolated client-sandboxed Lua VM (no `io`, no `os`, no `TheWorld`).
-pub(crate) fn create_isolated_client_lua() -> Result<Lua, RlError> {
+/// Creates a physically isolated client-sandboxed Lua VM (no `io`, no `os`, no `package`,
+/// no `debug`, no `loadfile`, no `dofile`, no bytecode `loadstring`, no `TheWorld`).
+pub fn create_isolated_client_lua() -> Result<Lua, RlError> {
     let libs = StdLib::TABLE | StdLib::STRING | StdLib::MATH;
     let lua = Lua::new_with(libs, mlua::LuaOptions::default())?;
     let start = Instant::now();
     let globals = lua.globals();
+
+    // Strip filesystem loaders & escape hatches from base library (`F-043`).
+    for forbidden in [
+        "loadfile",
+        "dofile",
+        "io",
+        "os",
+        "package",
+        "debug",
+        "require",
+        "module",
+        "setfenv",
+        "getfenv",
+    ] {
+        globals.raw_set(forbidden, LuaValue::Nil)?;
+    }
+
+    // Replace `loadstring` and `load` with strict text-only wrappers (rejects Lua 5.1/LuaJIT
+    // bytecode `\x1b...`) so `combat_lua_runtime.lua` / `ag_lua_runtime.lua` int8 RK compiler
+    // works safely inside the sandbox with zero bytecode or filesystem escape paths.
+    let safe_loadstring = lua.create_function(|lua_ctx, (src, name): (mlua::String, Option<String>)| {
+        let bytes = src.as_bytes();
+        if bytes.first() == Some(&0x1b) {
+            return Ok((
+                LuaValue::Nil,
+                Some("bytecode chunks are forbidden in client policy sandbox".to_string()),
+            ));
+        }
+        let chunk_name = name.unwrap_or_else(|| "=(policy_jit)".to_string());
+        match lua_ctx
+            .load(&*bytes)
+            .set_name(chunk_name)
+            .set_mode(ChunkMode::Text)
+            .into_function()
+        {
+            Ok(f) => Ok((LuaValue::Function(f), None)),
+            Err(e) => Ok((LuaValue::Nil, Some(e.to_string()))),
+        }
+    })?;
+    globals.raw_set("loadstring", safe_loadstring.clone())?;
+    globals.raw_set("load", LuaValue::Nil)?;
+
     // DST client mod sandbox expects `GLOBAL` table + `walltime()`.
-    globals.set(
+    globals.raw_set(
         "walltime",
         lua.create_function(move |_, ()| Ok(start.elapsed().as_secs_f64()))?,
     )?;
-    globals.set("GLOBAL", globals.clone())?;
+    globals.raw_set("GLOBAL", globals.clone())?;
     Ok(lua)
 }
 
 /// Converts a `serde_json::Value` into a Lua value inside `lua` (1-indexed arrays, string-keyed maps).
-pub(crate) fn json_to_lua(lua: &Lua, val: &JsonValue) -> mlua::Result<LuaValue> {
+pub fn json_to_lua(lua: &Lua, val: &JsonValue) -> mlua::Result<LuaValue> {
     match val {
         JsonValue::Null => Ok(LuaValue::Nil),
         JsonValue::Bool(b) => Ok(LuaValue::Boolean(*b)),
@@ -165,10 +208,12 @@ impl CombatLuaPolicy {
         let runtime_mod: Table = lua
             .load(&rt_bytes)
             .set_name("combat_lua_runtime.lua")
+            .set_mode(ChunkMode::Text)
             .eval()?;
         let spec_tbl: Table = lua
             .load(&wt_bytes)
             .set_name("combat_weights.lua")
+            .set_mode(ChunkMode::Text)
             .eval()?;
 
         let create_engine: Function = runtime_mod.get("create_engine")?;
@@ -233,10 +278,12 @@ impl AgLuaPolicy {
         let runtime_mod: Table = lua
             .load(&rt_bytes)
             .set_name("ag_lua_runtime.lua")
+            .set_mode(ChunkMode::Text)
             .eval()?;
         let spec_tbl: Table = lua
             .load(&wt_bytes)
             .set_name("ag_lua_weights.lua")
+            .set_mode(ChunkMode::Text)
             .eval()?;
 
         let create_engine: Function = runtime_mod.get("create_engine")?;

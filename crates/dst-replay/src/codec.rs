@@ -1,5 +1,9 @@
 //! Binary encoding and decoding for `DSTRPL01` headers, static world, delta-compressed
 //! chunks, and footer seek index.
+//!
+//! All wire length fields use checked conversions (no wrapping narrow casts), and all
+//! decoded collections validate counts against remaining payload bytes and use fallible
+//! reservations (`try_reserve_exact`) so corrupt inputs never trigger OOM aborts.
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
@@ -12,7 +16,8 @@ use crate::types::{
     InventoryItemSnap, LightSnap, MapOverlaySnap, MapPeak, PlayerSnap, RankedFrontier, ReplayError,
     ReplayEvent, ReplayFrame, ReplayShard, ReplayStaticWorld, RlStepSnap, RoadPolyline,
     StaticLight, StaticObstacle, StaticWeb, StringTableBuilder, StringTables, TileDelta,
-    TopologyNodeSummary, WorldEnv, HEADER_SIZE, INDEX_ENTRY_SIZE, REPLAY_MAGIC, REPLAY_VERSION,
+    TopologyNodeSummary, WorldEnv, HEADER_SIZE, INDEX_ENTRY_SIZE, MAX_ACTION_PROBS_TOP4,
+    MAX_NESTED_COUNT, MAX_TILE_CELLS, REPLAY_MAGIC, REPLAY_VERSION,
 };
 
 // Player delta field bitmask.
@@ -42,6 +47,86 @@ const ED_HP: u16 = 1 << 8;
 const ED_FLAGS: u16 = 1 << 9;
 const ED_SLOT: u16 = 1 << 10;
 const ED_PREFAB: u16 = 1 << 11;
+
+#[inline]
+fn checked_u8(len: usize, field: &str) -> Result<u8, ReplayError> {
+    u8::try_from(len)
+        .map_err(|_| ReplayError::Malformed(format!("{field} length {len} exceeds u8::MAX")))
+}
+
+#[inline]
+fn checked_u16(len: usize, field: &str) -> Result<u16, ReplayError> {
+    u16::try_from(len)
+        .map_err(|_| ReplayError::Malformed(format!("{field} length {len} exceeds u16::MAX")))
+}
+
+#[inline]
+fn checked_u32(len: usize, field: &str) -> Result<u32, ReplayError> {
+    u32::try_from(len)
+        .map_err(|_| ReplayError::Malformed(format!("{field} length {len} exceeds u32::MAX")))
+}
+
+#[inline]
+fn cursor_remaining(c: &Cursor<&[u8]>) -> usize {
+    let pos = c.position() as usize;
+    c.get_ref().len().saturating_sub(pos)
+}
+
+/// Fallible bounded vector allocation checked against remaining buffer bytes and hard cap.
+fn alloc_checked_vec<T>(
+    c: &Cursor<&[u8]>,
+    count: usize,
+    min_bytes_per_elem: usize,
+    max_elems: usize,
+    label: &str,
+) -> Result<Vec<T>, ReplayError> {
+    if count > max_elems {
+        return Err(ReplayError::Malformed(format!(
+            "{label} count {count} exceeds limit {max_elems}"
+        )));
+    }
+    let rem = cursor_remaining(c);
+    let min_bytes = count
+        .checked_mul(min_bytes_per_elem)
+        .ok_or_else(|| ReplayError::Malformed(format!("{label} byte count overflow")))?;
+    if min_bytes > rem {
+        return Err(ReplayError::Malformed(format!(
+            "{label} count {count} requires at least {min_bytes} bytes, only {rem} remaining"
+        )));
+    }
+    let mut v = Vec::new();
+    v.try_reserve_exact(count)
+        .map_err(|_| ReplayError::Malformed(format!("{label} reservation failed for {count}")))?;
+    Ok(v)
+}
+
+/// Fallible bounded reservation for an existing Vec (used in delta mutation paths).
+fn reserve_checked_vec<T>(
+    v: &mut Vec<T>,
+    c: &Cursor<&[u8]>,
+    count: usize,
+    min_bytes_per_elem: usize,
+    max_elems: usize,
+    label: &str,
+) -> Result<(), ReplayError> {
+    if count > max_elems {
+        return Err(ReplayError::Malformed(format!(
+            "{label} count {count} exceeds limit {max_elems}"
+        )));
+    }
+    let rem = cursor_remaining(c);
+    let min_bytes = count
+        .checked_mul(min_bytes_per_elem)
+        .ok_or_else(|| ReplayError::Malformed(format!("{label} byte count overflow")))?;
+    if min_bytes > rem {
+        return Err(ReplayError::Malformed(format!(
+            "{label} count {count} requires at least {min_bytes} bytes, only {rem} remaining"
+        )));
+    }
+    v.try_reserve(count)
+        .map_err(|_| ReplayError::Malformed(format!("{label} reservation failed for {count}")))?;
+    Ok(())
+}
 
 pub(crate) fn encode_header(h: &FileHeader) -> [u8; HEADER_SIZE] {
     let mut buf = [0u8; HEADER_SIZE];
@@ -111,12 +196,21 @@ pub(crate) fn encode_index_entry(e: &FooterSeekEntry, out: &mut Vec<u8>) {
     out.write_u32::<LittleEndian>(e.state_hash_lo).unwrap();
 }
 
-pub(crate) fn decode_index_entries(bytes: &[u8], count: usize) -> Result<Vec<FooterSeekEntry>, ReplayError> {
-    if bytes.len() < count * INDEX_ENTRY_SIZE {
+pub(crate) fn decode_index_entries(
+    bytes: &[u8],
+    count: usize,
+) -> Result<Vec<FooterSeekEntry>, ReplayError> {
+    let needed = count
+        .checked_mul(INDEX_ENTRY_SIZE)
+        .ok_or_else(|| ReplayError::Malformed("footer index size overflow".to_string()))?;
+    if bytes.len() < needed {
         return Err(ReplayError::Malformed("truncated footer index".to_string()));
     }
     let mut c = Cursor::new(bytes);
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(count)
+        .map_err(|_| ReplayError::Malformed("footer index allocation failed".to_string()))?;
     for _ in 0..count {
         entries.push(FooterSeekEntry {
             start_tick: c.read_u32::<LittleEndian>()?,
@@ -129,19 +223,23 @@ pub(crate) fn decode_index_entries(bytes: &[u8], count: usize) -> Result<Vec<Foo
     Ok(entries)
 }
 
-fn write_str(out: &mut Vec<u8>, s: &str) {
+fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), ReplayError> {
     let b = s.as_bytes();
-    out.write_u32::<LittleEndian>(b.len() as u32).unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(b.len(), "string")?)?;
     out.extend_from_slice(b);
+    Ok(())
 }
 
 fn read_str(c: &mut Cursor<&[u8]>) -> Result<String, ReplayError> {
     let len = c.read_u32::<LittleEndian>()? as usize;
+    let rem = cursor_remaining(c);
+    if len > rem {
+        return Err(ReplayError::Malformed(format!(
+            "string length {len} exceeds remaining {rem} bytes"
+        )));
+    }
     let pos = c.position() as usize;
     let slice = c.get_ref();
-    if pos + len > slice.len() {
-        return Err(ReplayError::Malformed("string overflows buffer".to_string()));
-    }
     let s = std::str::from_utf8(&slice[pos..pos + len])
         .map_err(|e| ReplayError::Malformed(format!("invalid UTF-8: {e}")))?
         .to_owned();
@@ -202,17 +300,18 @@ fn write_tag_ids(
     tags: &[String],
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
-    out.write_u16::<LittleEndian>(tags.len() as u16).unwrap();
+) -> Result<(), ReplayError> {
+    out.write_u16::<LittleEndian>(checked_u16(tags.len(), "tags")?)?;
     for t in tags {
         let id = interner.intern_tag(tables, t);
-        out.write_u32::<LittleEndian>(id).unwrap();
+        out.write_u32::<LittleEndian>(id)?;
     }
+    Ok(())
 }
 
 fn read_tag_ids(c: &mut Cursor<&[u8]>, tables: &StringTables) -> Result<Vec<String>, ReplayError> {
     let n = c.read_u16::<LittleEndian>()? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = alloc_checked_vec(c, n, 4, u16::MAX as usize, "tags")?;
     for _ in 0..n {
         let id = c.read_u32::<LittleEndian>()?;
         out.push(StringTables::resolve(&tables.tags, id).to_owned());
@@ -221,14 +320,20 @@ fn read_tag_ids(c: &mut Cursor<&[u8]>, tables: &StringTables) -> Result<Vec<Stri
 }
 
 /// Encodes [`ReplayStaticWorld`] into raw binary bytes (caller zstd-compresses).
-pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Vec<u8> {
-    let mut out = Vec::with_capacity(world.tiles.len() * 2 + 1024);
-    out.write_u16::<LittleEndian>(world.width).unwrap();
-    out.write_u16::<LittleEndian>(world.height).unwrap();
-    out.write_f32::<LittleEndian>(world.tile_scale).unwrap();
+pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Result<Vec<u8>, ReplayError> {
+    if world.tiles.len() > MAX_TILE_CELLS {
+        return Err(ReplayError::Malformed(format!(
+            "static tiles length {} exceeds max {MAX_TILE_CELLS}",
+            world.tiles.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(world.tiles.len().min(65536) * 2 + 1024);
+    out.write_u16::<LittleEndian>(world.width)?;
+    out.write_u16::<LittleEndian>(world.height)?;
+    out.write_f32::<LittleEndian>(world.tile_scale)?;
 
     // RLE-encode tiles (count: u16, tile: u16) for compact storage even before zstd.
-    out.write_u32::<LittleEndian>(world.tiles.len() as u32).unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(world.tiles.len(), "tiles")?)?;
     let mut i = 0;
     while i < world.tiles.len() {
         let val = world.tiles[i];
@@ -239,8 +344,8 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Vec<u8> {
         {
             run += 1;
         }
-        out.write_u16::<LittleEndian>(run as u16).unwrap();
-        out.write_u16::<LittleEndian>(val).unwrap();
+        out.write_u16::<LittleEndian>(run as u16)?;
+        out.write_u16::<LittleEndian>(val)?;
         i += run as usize;
     }
 
@@ -248,14 +353,14 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Vec<u8> {
     match &world.arena_grid {
         Some(ag) => {
             out.push(1);
-            out.write_f32::<LittleEndian>(ag.size_u).unwrap();
-            out.write_f32::<LittleEndian>(ag.grid_res).unwrap();
-            out.write_f32::<LittleEndian>(ag.origin_x).unwrap();
-            out.write_f32::<LittleEndian>(ag.origin_z).unwrap();
+            out.write_f32::<LittleEndian>(ag.size_u)?;
+            out.write_f32::<LittleEndian>(ag.grid_res)?;
+            out.write_f32::<LittleEndian>(ag.origin_x)?;
+            out.write_f32::<LittleEndian>(ag.origin_z)?;
             for grid in [&ag.passable_grid, &ag.road_grid, &ag.web_grid] {
-                out.write_u32::<LittleEndian>(grid.len() as u32).unwrap();
+                out.write_u32::<LittleEndian>(checked_u32(grid.len(), "arena_grid")?)?;
                 for &w in grid {
-                    out.write_u64::<LittleEndian>(w).unwrap();
+                    out.write_u64::<LittleEndian>(w)?;
                 }
             }
         }
@@ -263,77 +368,79 @@ pub(crate) fn encode_static_world(world: &ReplayStaticWorld) -> Vec<u8> {
     }
 
     // Roads.
-    out.write_u32::<LittleEndian>(world.roads.len() as u32).unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(world.roads.len(), "roads")?)?;
     for r in &world.roads {
         out.push(r.weight);
-        out.write_u32::<LittleEndian>(r.points.len() as u32).unwrap();
+        out.write_u32::<LittleEndian>(checked_u32(r.points.len(), "road.points")?)?;
         for p in &r.points {
-            out.write_f32::<LittleEndian>(p[0]).unwrap();
-            out.write_f32::<LittleEndian>(p[1]).unwrap();
+            out.write_f32::<LittleEndian>(p[0])?;
+            out.write_f32::<LittleEndian>(p[1])?;
         }
     }
 
     // Topology summaries.
-    out.write_u32::<LittleEndian>(world.topology.len() as u32).unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(world.topology.len(), "topology")?)?;
     for node in &world.topology {
-        out.write_u16::<LittleEndian>(node.id).unwrap();
-        write_str(&mut out, &node.name);
-        out.write_u16::<LittleEndian>(node.tags.len() as u16).unwrap();
+        out.write_u16::<LittleEndian>(node.id)?;
+        write_str(&mut out, &node.name)?;
+        out.write_u16::<LittleEndian>(checked_u16(node.tags.len(), "topology.tags")?)?;
         for t in &node.tags {
-            write_str(&mut out, t);
+            write_str(&mut out, t)?;
         }
-        out.write_f32::<LittleEndian>(node.centroid[0]).unwrap();
-        out.write_f32::<LittleEndian>(node.centroid[1]).unwrap();
-        out.write_u32::<LittleEndian>(node.poly.len() as u32).unwrap();
+        out.write_f32::<LittleEndian>(node.centroid[0])?;
+        out.write_f32::<LittleEndian>(node.centroid[1])?;
+        out.write_u32::<LittleEndian>(checked_u32(node.poly.len(), "topology.poly")?)?;
         for pt in &node.poly {
-            out.write_f32::<LittleEndian>(pt[0]).unwrap();
-            out.write_f32::<LittleEndian>(pt[1]).unwrap();
+            out.write_f32::<LittleEndian>(pt[0])?;
+            out.write_f32::<LittleEndian>(pt[1])?;
         }
     }
 
     // Initial fog bitset.
-    out.write_u32::<LittleEndian>(world.initial_fog_bitset.len() as u32)
-        .unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(
+        world.initial_fog_bitset.len(),
+        "initial_fog_bitset",
+    )?)?;
     for &w in &world.initial_fog_bitset {
-        out.write_u64::<LittleEndian>(w).unwrap();
+        out.write_u64::<LittleEndian>(w)?;
     }
 
     // Static obstacles.
-    out.write_u32::<LittleEndian>(world.static_obstacles.len() as u32)
-        .unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(
+        world.static_obstacles.len(),
+        "static_obstacles",
+    )?)?;
     for o in &world.static_obstacles {
-        out.write_u32::<LittleEndian>(o.id).unwrap();
-        write_str(&mut out, &o.prefab);
-        out.write_f32::<LittleEndian>(o.x).unwrap();
-        out.write_f32::<LittleEndian>(o.z).unwrap();
-        out.write_f32::<LittleEndian>(o.radius).unwrap();
+        out.write_u32::<LittleEndian>(o.id)?;
+        write_str(&mut out, &o.prefab)?;
+        out.write_f32::<LittleEndian>(o.x)?;
+        out.write_f32::<LittleEndian>(o.z)?;
+        out.write_f32::<LittleEndian>(o.radius)?;
         out.push(o.kind);
         out.push(o.flags);
     }
 
     // Static lights.
-    out.write_u32::<LittleEndian>(world.static_lights.len() as u32)
-        .unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(world.static_lights.len(), "static_lights")?)?;
     for l in &world.static_lights {
-        out.write_f32::<LittleEndian>(l.x).unwrap();
-        out.write_f32::<LittleEndian>(l.z).unwrap();
-        out.write_f32::<LittleEndian>(l.radius).unwrap();
+        out.write_f32::<LittleEndian>(l.x)?;
+        out.write_f32::<LittleEndian>(l.z)?;
+        out.write_f32::<LittleEndian>(l.radius)?;
         out.push(l.kind);
         out.push(l.flags);
     }
 
     // Static webs.
-    out.write_u32::<LittleEndian>(world.static_webs.len() as u32)
-        .unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(world.static_webs.len(), "static_webs")?)?;
     for w in &world.static_webs {
-        out.write_f32::<LittleEndian>(w.x).unwrap();
-        out.write_f32::<LittleEndian>(w.z).unwrap();
-        out.write_f32::<LittleEndian>(w.radius).unwrap();
+        out.write_f32::<LittleEndian>(w.x)?;
+        out.write_f32::<LittleEndian>(w.z)?;
+        out.write_f32::<LittleEndian>(w.radius)?;
         out.push(w.kind);
         out.push(w.flags);
     }
 
-    out
+    Ok(out)
 }
 
 pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, ReplayError> {
@@ -343,7 +450,16 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     let tile_scale = c.read_f32::<LittleEndian>()?;
 
     let tile_count = c.read_u32::<LittleEndian>()? as usize;
-    let mut tiles = Vec::with_capacity(tile_count);
+    let dim_cells = (width as usize).saturating_mul(height as usize);
+    if tile_count > MAX_TILE_CELLS || (tile_count > 0 && dim_cells > 0 && tile_count > dim_cells) {
+        return Err(ReplayError::Malformed(format!(
+            "tile_count {tile_count} invalid for {width}x{height} (max {MAX_TILE_CELLS})"
+        )));
+    }
+    let mut tiles = Vec::new();
+    tiles
+        .try_reserve_exact(tile_count)
+        .map_err(|_| ReplayError::Malformed("tiles reservation failed".to_string()))?;
     while tiles.len() < tile_count {
         let run = c.read_u16::<LittleEndian>()? as usize;
         let val = c.read_u16::<LittleEndian>()?;
@@ -360,7 +476,7 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
         let origin_z = c.read_f32::<LittleEndian>()?;
         let mut read_grid = || -> Result<Vec<u64>, ReplayError> {
             let n = c.read_u32::<LittleEndian>()? as usize;
-            let mut v = Vec::with_capacity(n);
+            let mut v = alloc_checked_vec(&c, n, 8, MAX_NESTED_COUNT, "arena_grid")?;
             for _ in 0..n {
                 v.push(c.read_u64::<LittleEndian>()?);
             }
@@ -380,11 +496,11 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     };
 
     let road_cnt = c.read_u32::<LittleEndian>()? as usize;
-    let mut roads = Vec::with_capacity(road_cnt);
+    let mut roads = alloc_checked_vec(&c, road_cnt, 5, MAX_NESTED_COUNT, "roads")?;
     for _ in 0..road_cnt {
         let weight = c.read_u8()?;
         let pt_cnt = c.read_u32::<LittleEndian>()? as usize;
-        let mut points = Vec::with_capacity(pt_cnt);
+        let mut points = alloc_checked_vec(&c, pt_cnt, 8, MAX_NESTED_COUNT, "road.points")?;
         for _ in 0..pt_cnt {
             points.push([c.read_f32::<LittleEndian>()?, c.read_f32::<LittleEndian>()?]);
         }
@@ -392,18 +508,18 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     }
 
     let topo_cnt = c.read_u32::<LittleEndian>()? as usize;
-    let mut topology = Vec::with_capacity(topo_cnt);
+    let mut topology = alloc_checked_vec(&c, topo_cnt, 20, MAX_NESTED_COUNT, "topology")?;
     for _ in 0..topo_cnt {
         let id = c.read_u16::<LittleEndian>()?;
         let name = read_str(&mut c)?;
         let tag_cnt = c.read_u16::<LittleEndian>()? as usize;
-        let mut tags = Vec::with_capacity(tag_cnt);
+        let mut tags = alloc_checked_vec(&c, tag_cnt, 4, u16::MAX as usize, "topology.tags")?;
         for _ in 0..tag_cnt {
             tags.push(read_str(&mut c)?);
         }
         let centroid = [c.read_f32::<LittleEndian>()?, c.read_f32::<LittleEndian>()?];
         let poly_cnt = c.read_u32::<LittleEndian>()? as usize;
-        let mut poly = Vec::with_capacity(poly_cnt);
+        let mut poly = alloc_checked_vec(&c, poly_cnt, 8, MAX_NESTED_COUNT, "topology.poly")?;
         for _ in 0..poly_cnt {
             poly.push([c.read_f32::<LittleEndian>()?, c.read_f32::<LittleEndian>()?]);
         }
@@ -417,13 +533,15 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     }
 
     let fog_len = c.read_u32::<LittleEndian>()? as usize;
-    let mut initial_fog_bitset = Vec::with_capacity(fog_len);
+    let mut initial_fog_bitset =
+        alloc_checked_vec(&c, fog_len, 8, MAX_TILE_CELLS.div_ceil(64), "initial_fog")?;
     for _ in 0..fog_len {
         initial_fog_bitset.push(c.read_u64::<LittleEndian>()?);
     }
 
     let obs_cnt = c.read_u32::<LittleEndian>()? as usize;
-    let mut static_obstacles = Vec::with_capacity(obs_cnt);
+    let mut static_obstacles =
+        alloc_checked_vec(&c, obs_cnt, 22, MAX_NESTED_COUNT, "static_obstacles")?;
     for _ in 0..obs_cnt {
         static_obstacles.push(StaticObstacle {
             id: c.read_u32::<LittleEndian>()?,
@@ -437,7 +555,8 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     }
 
     let light_cnt = c.read_u32::<LittleEndian>()? as usize;
-    let mut static_lights = Vec::with_capacity(light_cnt);
+    let mut static_lights =
+        alloc_checked_vec(&c, light_cnt, 14, MAX_NESTED_COUNT, "static_lights")?;
     for _ in 0..light_cnt {
         static_lights.push(StaticLight {
             x: c.read_f32::<LittleEndian>()?,
@@ -449,7 +568,7 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     }
 
     let web_cnt = c.read_u32::<LittleEndian>()? as usize;
-    let mut static_webs = Vec::with_capacity(web_cnt);
+    let mut static_webs = alloc_checked_vec(&c, web_cnt, 14, MAX_NESTED_COUNT, "static_webs")?;
     for _ in 0..web_cnt {
         static_webs.push(StaticWeb {
             x: c.read_f32::<LittleEndian>()?,
@@ -475,16 +594,17 @@ pub(crate) fn decode_static_world(bytes: &[u8]) -> Result<ReplayStaticWorld, Rep
     })
 }
 
-fn encode_world_env(out: &mut Vec<u8>, env: &WorldEnv) {
-    out.write_u32::<LittleEndian>(env.cycles).unwrap();
-    write_str(out, &env.phase);
-    out.write_f32::<LittleEndian>(env.seg_frac).unwrap();
-    write_str(out, &env.nightmare_phase);
+fn encode_world_env(out: &mut Vec<u8>, env: &WorldEnv) -> Result<(), ReplayError> {
+    out.write_u32::<LittleEndian>(env.cycles)?;
+    write_str(out, &env.phase)?;
+    out.write_f32::<LittleEndian>(env.seg_frac)?;
+    write_str(out, &env.nightmare_phase)?;
     out.push(u8::from(env.is_full_moon));
     for c in env.ambient_rgb {
-        out.write_f32::<LittleEndian>(c).unwrap();
+        out.write_f32::<LittleEndian>(c)?;
     }
-    out.write_f32::<LittleEndian>(env.weather_moisture).unwrap();
+    out.write_f32::<LittleEndian>(env.weather_moisture)?;
+    Ok(())
 }
 
 fn decode_world_env(c: &mut Cursor<&[u8]>) -> Result<WorldEnv, ReplayError> {
@@ -515,56 +635,57 @@ fn encode_player_full(
     p: &PlayerSnap,
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
-    out.write_u32::<LittleEndian>(p.guid.0).unwrap();
+) -> Result<(), ReplayError> {
+    out.write_u32::<LittleEndian>(p.guid.0)?;
     let pf_id = interner.intern_prefab(tables, &p.prefab);
-    out.write_u32::<LittleEndian>(pf_id).unwrap();
+    out.write_u32::<LittleEndian>(pf_id)?;
     write_vec3(out, p.pos);
     write_vec3(out, p.vel);
-    out.write_f32::<LittleEndian>(p.rot_deg).unwrap();
-    out.write_f32::<LittleEndian>(p.phys_radius).unwrap();
-    out.write_f32::<LittleEndian>(p.hp).unwrap();
-    out.write_f32::<LittleEndian>(p.hp_max).unwrap();
-    out.write_f32::<LittleEndian>(p.hunger).unwrap();
-    out.write_f32::<LittleEndian>(p.hunger_max).unwrap();
-    out.write_f32::<LittleEndian>(p.sanity).unwrap();
-    out.write_f32::<LittleEndian>(p.sanity_max).unwrap();
-    out.write_f32::<LittleEndian>(p.temperature).unwrap();
-    out.write_f32::<LittleEndian>(p.moisture).unwrap();
+    out.write_f32::<LittleEndian>(p.rot_deg)?;
+    out.write_f32::<LittleEndian>(p.phys_radius)?;
+    out.write_f32::<LittleEndian>(p.hp)?;
+    out.write_f32::<LittleEndian>(p.hp_max)?;
+    out.write_f32::<LittleEndian>(p.hunger)?;
+    out.write_f32::<LittleEndian>(p.hunger_max)?;
+    out.write_f32::<LittleEndian>(p.sanity)?;
+    out.write_f32::<LittleEndian>(p.sanity_max)?;
+    out.write_f32::<LittleEndian>(p.temperature)?;
+    out.write_f32::<LittleEndian>(p.moisture)?;
     out.push(u8::from(p.in_light));
-    out.write_f32::<LittleEndian>(p.light_val).unwrap();
-    out.write_f32::<LittleEndian>(p.vis_radius).unwrap();
+    out.write_f32::<LittleEndian>(p.light_val)?;
+    out.write_f32::<LittleEndian>(p.vis_radius)?;
     let sg_id = interner.intern_sg(tables, &p.sg_state);
-    out.write_u32::<LittleEndian>(sg_id).unwrap();
-    out.write_f32::<LittleEndian>(p.sg_elapsed).unwrap();
+    out.write_u32::<LittleEndian>(sg_id)?;
+    out.write_f32::<LittleEndian>(p.sg_elapsed)?;
     let anim_id = interner.intern_anim(tables, &p.anim);
-    out.write_u32::<LittleEndian>(anim_id).unwrap();
-    out.write_i32::<LittleEndian>(p.anim_frame).unwrap();
-    out.write_u32::<LittleEndian>(p.flags).unwrap();
+    out.write_u32::<LittleEndian>(anim_id)?;
+    out.write_i32::<LittleEndian>(p.anim_frame)?;
+    out.write_u32::<LittleEndian>(p.flags)?;
     for slot in &p.equip {
         match slot {
             Some(eq) => {
                 out.push(1);
                 let id = interner.intern_prefab(tables, &eq.prefab);
-                out.write_u32::<LittleEndian>(id).unwrap();
-                out.write_f32::<LittleEndian>(eq.pct).unwrap();
+                out.write_u32::<LittleEndian>(id)?;
+                out.write_f32::<LittleEndian>(eq.pct)?;
             }
             None => out.push(0),
         }
     }
-    out.write_u16::<LittleEndian>(p.inventory.len() as u16).unwrap();
+    out.write_u16::<LittleEndian>(checked_u16(p.inventory.len(), "player.inventory")?)?;
     for item in &p.inventory {
         out.push(item.slot);
         let id = interner.intern_prefab(tables, &item.prefab);
-        out.write_u32::<LittleEndian>(id).unwrap();
-        out.write_u16::<LittleEndian>(item.count).unwrap();
-        out.write_f32::<LittleEndian>(item.pct).unwrap();
+        out.write_u32::<LittleEndian>(id)?;
+        out.write_u16::<LittleEndian>(item.count)?;
+        out.write_f32::<LittleEndian>(item.pct)?;
     }
-    out.write_u16::<LittleEndian>(p.clr_rays.len() as u16).unwrap();
+    out.write_u16::<LittleEndian>(checked_u16(p.clr_rays.len(), "player.clr_rays")?)?;
     for &r in &p.clr_rays {
-        out.write_f32::<LittleEndian>(r).unwrap();
+        out.write_f32::<LittleEndian>(r)?;
     }
-    write_tag_ids(out, &p.tags, tables, interner);
+    write_tag_ids(out, &p.tags, tables, interner)?;
+    Ok(())
 }
 
 fn decode_player_full(
@@ -606,7 +727,8 @@ fn decode_player_full(
         }
     }
     let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
-    let mut inventory = Vec::with_capacity(inv_cnt);
+    let mut inventory =
+        alloc_checked_vec(c, inv_cnt, 11, u16::MAX as usize, "player.inventory")?;
     for _ in 0..inv_cnt {
         let slot = c.read_u8()?;
         let id = c.read_u32::<LittleEndian>()?;
@@ -620,7 +742,7 @@ fn decode_player_full(
         });
     }
     let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
-    let mut clr_rays = Vec::with_capacity(ray_cnt);
+    let mut clr_rays = alloc_checked_vec(c, ray_cnt, 4, u16::MAX as usize, "player.clr_rays")?;
     for _ in 0..ray_cnt {
         clr_rays.push(c.read_f32::<LittleEndian>()?);
     }
@@ -661,7 +783,7 @@ fn encode_player_delta(
     cur: &PlayerSnap,
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
+) -> Result<(), ReplayError> {
     let mut mask = 0u16;
     if prev.pos != cur.pos {
         mask |= PD_POS;
@@ -718,7 +840,7 @@ fn encode_player_delta(
         mask |= PD_META;
     }
 
-    out.write_u16::<LittleEndian>(mask).unwrap();
+    out.write_u16::<LittleEndian>(mask)?;
     if mask & PD_POS != 0 {
         write_vec3(out, cur.pos);
     }
@@ -726,33 +848,33 @@ fn encode_player_delta(
         write_vec3(out, cur.vel);
     }
     if mask & PD_ROT != 0 {
-        out.write_f32::<LittleEndian>(cur.rot_deg).unwrap();
+        out.write_f32::<LittleEndian>(cur.rot_deg)?;
     }
     if mask & PD_VITALS != 0 {
-        out.write_f32::<LittleEndian>(cur.hp).unwrap();
-        out.write_f32::<LittleEndian>(cur.hp_max).unwrap();
-        out.write_f32::<LittleEndian>(cur.hunger).unwrap();
-        out.write_f32::<LittleEndian>(cur.hunger_max).unwrap();
-        out.write_f32::<LittleEndian>(cur.sanity).unwrap();
-        out.write_f32::<LittleEndian>(cur.sanity_max).unwrap();
+        out.write_f32::<LittleEndian>(cur.hp)?;
+        out.write_f32::<LittleEndian>(cur.hp_max)?;
+        out.write_f32::<LittleEndian>(cur.hunger)?;
+        out.write_f32::<LittleEndian>(cur.hunger_max)?;
+        out.write_f32::<LittleEndian>(cur.sanity)?;
+        out.write_f32::<LittleEndian>(cur.sanity_max)?;
     }
     if mask & PD_ENV_LIGHT != 0 {
-        out.write_f32::<LittleEndian>(cur.temperature).unwrap();
-        out.write_f32::<LittleEndian>(cur.moisture).unwrap();
+        out.write_f32::<LittleEndian>(cur.temperature)?;
+        out.write_f32::<LittleEndian>(cur.moisture)?;
         out.push(u8::from(cur.in_light));
-        out.write_f32::<LittleEndian>(cur.light_val).unwrap();
-        out.write_f32::<LittleEndian>(cur.vis_radius).unwrap();
+        out.write_f32::<LittleEndian>(cur.light_val)?;
+        out.write_f32::<LittleEndian>(cur.vis_radius)?;
     }
     if mask & PD_SG_ANIM != 0 {
         let sg_id = interner.intern_sg(tables, &cur.sg_state);
-        out.write_u32::<LittleEndian>(sg_id).unwrap();
-        out.write_f32::<LittleEndian>(cur.sg_elapsed).unwrap();
+        out.write_u32::<LittleEndian>(sg_id)?;
+        out.write_f32::<LittleEndian>(cur.sg_elapsed)?;
         let anim_id = interner.intern_anim(tables, &cur.anim);
-        out.write_u32::<LittleEndian>(anim_id).unwrap();
-        out.write_i32::<LittleEndian>(cur.anim_frame).unwrap();
+        out.write_u32::<LittleEndian>(anim_id)?;
+        out.write_i32::<LittleEndian>(cur.anim_frame)?;
     }
     if mask & PD_FLAGS != 0 {
-        out.write_u32::<LittleEndian>(cur.flags).unwrap();
+        out.write_u32::<LittleEndian>(cur.flags)?;
     }
     if mask & PD_EQUIP != 0 {
         for slot in &cur.equip {
@@ -760,38 +882,39 @@ fn encode_player_delta(
                 Some(eq) => {
                     out.push(1);
                     let id = interner.intern_prefab(tables, &eq.prefab);
-                    out.write_u32::<LittleEndian>(id).unwrap();
-                    out.write_f32::<LittleEndian>(eq.pct).unwrap();
+                    out.write_u32::<LittleEndian>(id)?;
+                    out.write_f32::<LittleEndian>(eq.pct)?;
                 }
                 None => out.push(0),
             }
         }
     }
     if mask & PD_INV != 0 {
-        out.write_u16::<LittleEndian>(cur.inventory.len() as u16).unwrap();
+        out.write_u16::<LittleEndian>(checked_u16(cur.inventory.len(), "player.inventory")?)?;
         for item in &cur.inventory {
             out.push(item.slot);
             let id = interner.intern_prefab(tables, &item.prefab);
-            out.write_u32::<LittleEndian>(id).unwrap();
-            out.write_u16::<LittleEndian>(item.count).unwrap();
-            out.write_f32::<LittleEndian>(item.pct).unwrap();
+            out.write_u32::<LittleEndian>(id)?;
+            out.write_u16::<LittleEndian>(item.count)?;
+            out.write_f32::<LittleEndian>(item.pct)?;
         }
     }
     if mask & PD_RAYS != 0 {
-        out.write_u16::<LittleEndian>(cur.clr_rays.len() as u16).unwrap();
+        out.write_u16::<LittleEndian>(checked_u16(cur.clr_rays.len(), "player.clr_rays")?)?;
         for &r in &cur.clr_rays {
-            out.write_f32::<LittleEndian>(r).unwrap();
+            out.write_f32::<LittleEndian>(r)?;
         }
     }
     if mask & PD_TAGS != 0 {
-        write_tag_ids(out, &cur.tags, tables, interner);
+        write_tag_ids(out, &cur.tags, tables, interner)?;
     }
     if mask & PD_META != 0 {
-        out.write_u32::<LittleEndian>(cur.guid.0).unwrap();
+        out.write_u32::<LittleEndian>(cur.guid.0)?;
         let pf_id = interner.intern_prefab(tables, &cur.prefab);
-        out.write_u32::<LittleEndian>(pf_id).unwrap();
-        out.write_f32::<LittleEndian>(cur.phys_radius).unwrap();
+        out.write_u32::<LittleEndian>(pf_id)?;
+        out.write_f32::<LittleEndian>(cur.phys_radius)?;
     }
+    Ok(())
 }
 
 fn apply_player_delta(
@@ -851,7 +974,7 @@ fn apply_player_delta(
     if mask & PD_INV != 0 {
         let inv_cnt = c.read_u16::<LittleEndian>()? as usize;
         p.inventory.clear();
-        p.inventory.reserve(inv_cnt);
+        reserve_checked_vec(&mut p.inventory, c, inv_cnt, 11, u16::MAX as usize, "player.inventory")?;
         for _ in 0..inv_cnt {
             let slot = c.read_u8()?;
             let id = c.read_u32::<LittleEndian>()?;
@@ -868,7 +991,7 @@ fn apply_player_delta(
     if mask & PD_RAYS != 0 {
         let ray_cnt = c.read_u16::<LittleEndian>()? as usize;
         p.clr_rays.clear();
-        p.clr_rays.reserve(ray_cnt);
+        reserve_checked_vec(&mut p.clr_rays, c, ray_cnt, 4, u16::MAX as usize, "player.clr_rays")?;
         for _ in 0..ray_cnt {
             p.clr_rays.push(c.read_f32::<LittleEndian>()?);
         }
@@ -889,25 +1012,25 @@ fn encode_entity_full(
     e: &EntitySnap,
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
-    out.write_u32::<LittleEndian>(e.guid.0).unwrap();
+) -> Result<(), ReplayError> {
+    out.write_u32::<LittleEndian>(e.guid.0)?;
     let pf_id = interner.intern_prefab(tables, &e.prefab);
-    out.write_u32::<LittleEndian>(pf_id).unwrap();
+    out.write_u32::<LittleEndian>(pf_id)?;
     write_vec3(out, e.pos);
     write_vec3(out, e.vel);
-    out.write_f32::<LittleEndian>(e.rot_deg).unwrap();
-    out.write_f32::<LittleEndian>(e.phys_radius).unwrap();
+    out.write_f32::<LittleEndian>(e.rot_deg)?;
+    out.write_f32::<LittleEndian>(e.phys_radius)?;
     let sg_id = interner.intern_sg(tables, &e.sg_state);
-    out.write_u32::<LittleEndian>(sg_id).unwrap();
-    out.write_f32::<LittleEndian>(e.sg_elapsed).unwrap();
+    out.write_u32::<LittleEndian>(sg_id)?;
+    out.write_f32::<LittleEndian>(e.sg_elapsed)?;
     let anim_id = interner.intern_anim(tables, &e.anim);
-    out.write_u32::<LittleEndian>(anim_id).unwrap();
-    out.write_i32::<LittleEndian>(e.anim_frame).unwrap();
-    write_tag_ids(out, &e.tags, tables, interner);
-    out.write_f32::<LittleEndian>(e.light_radius).unwrap();
+    out.write_u32::<LittleEndian>(anim_id)?;
+    out.write_i32::<LittleEndian>(e.anim_frame)?;
+    write_tag_ids(out, &e.tags, tables, interner)?;
+    out.write_f32::<LittleEndian>(e.light_radius)?;
     write_opt_f32(out, e.hp);
     write_opt_f32(out, e.hp_max);
-    out.write_u32::<LittleEndian>(e.flags).unwrap();
+    out.write_u32::<LittleEndian>(e.flags)?;
     match e.slot {
         Some(s) => {
             out.push(1);
@@ -915,6 +1038,7 @@ fn encode_entity_full(
         }
         None => out.push(0),
     }
+    Ok(())
 }
 
 fn decode_entity_full(
@@ -1011,9 +1135,9 @@ fn encode_entity_delta(
     mask: u16,
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
-    out.write_u32::<LittleEndian>(cur.guid.0).unwrap();
-    out.write_u16::<LittleEndian>(mask).unwrap();
+) -> Result<(), ReplayError> {
+    out.write_u32::<LittleEndian>(cur.guid.0)?;
+    out.write_u16::<LittleEndian>(mask)?;
     if mask & ED_POS != 0 {
         write_vec3(out, cur.pos);
     }
@@ -1021,33 +1145,33 @@ fn encode_entity_delta(
         write_vec3(out, cur.vel);
     }
     if mask & ED_ROT != 0 {
-        out.write_f32::<LittleEndian>(cur.rot_deg).unwrap();
+        out.write_f32::<LittleEndian>(cur.rot_deg)?;
     }
     if mask & ED_RADIUS != 0 {
-        out.write_f32::<LittleEndian>(cur.phys_radius).unwrap();
+        out.write_f32::<LittleEndian>(cur.phys_radius)?;
     }
     if mask & ED_SG != 0 {
         let sg_id = interner.intern_sg(tables, &cur.sg_state);
-        out.write_u32::<LittleEndian>(sg_id).unwrap();
-        out.write_f32::<LittleEndian>(cur.sg_elapsed).unwrap();
+        out.write_u32::<LittleEndian>(sg_id)?;
+        out.write_f32::<LittleEndian>(cur.sg_elapsed)?;
     }
     if mask & ED_ANIM != 0 {
         let anim_id = interner.intern_anim(tables, &cur.anim);
-        out.write_u32::<LittleEndian>(anim_id).unwrap();
-        out.write_i32::<LittleEndian>(cur.anim_frame).unwrap();
+        out.write_u32::<LittleEndian>(anim_id)?;
+        out.write_i32::<LittleEndian>(cur.anim_frame)?;
     }
     if mask & ED_TAGS != 0 {
-        write_tag_ids(out, &cur.tags, tables, interner);
+        write_tag_ids(out, &cur.tags, tables, interner)?;
     }
     if mask & ED_LIGHT != 0 {
-        out.write_f32::<LittleEndian>(cur.light_radius).unwrap();
+        out.write_f32::<LittleEndian>(cur.light_radius)?;
     }
     if mask & ED_HP != 0 {
         write_opt_f32(out, cur.hp);
         write_opt_f32(out, cur.hp_max);
     }
     if mask & ED_FLAGS != 0 {
-        out.write_u32::<LittleEndian>(cur.flags).unwrap();
+        out.write_u32::<LittleEndian>(cur.flags)?;
     }
     if mask & ED_SLOT != 0 {
         match cur.slot {
@@ -1060,8 +1184,9 @@ fn encode_entity_delta(
     }
     if mask & ED_PREFAB != 0 {
         let pf_id = interner.intern_prefab(tables, &cur.prefab);
-        out.write_u32::<LittleEndian>(pf_id).unwrap();
+        out.write_u32::<LittleEndian>(pf_id)?;
     }
+    Ok(())
 }
 
 fn apply_entity_delta(
@@ -1122,20 +1247,21 @@ fn encode_lights(
     lights: &[LightSnap],
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
-    out.write_u32::<LittleEndian>(lights.len() as u32).unwrap();
+) -> Result<(), ReplayError> {
+    out.write_u32::<LittleEndian>(checked_u32(lights.len(), "lights")?)?;
     for l in lights {
-        out.write_u32::<LittleEndian>(l.guid.0).unwrap();
+        out.write_u32::<LittleEndian>(l.guid.0)?;
         let pf_id = interner.intern_prefab(tables, &l.prefab);
-        out.write_u32::<LittleEndian>(pf_id).unwrap();
-        out.write_f32::<LittleEndian>(l.x).unwrap();
-        out.write_f32::<LittleEndian>(l.z).unwrap();
-        out.write_f32::<LittleEndian>(l.radius).unwrap();
-        out.write_f32::<LittleEndian>(l.intensity).unwrap();
+        out.write_u32::<LittleEndian>(pf_id)?;
+        out.write_f32::<LittleEndian>(l.x)?;
+        out.write_f32::<LittleEndian>(l.z)?;
+        out.write_f32::<LittleEndian>(l.radius)?;
+        out.write_f32::<LittleEndian>(l.intensity)?;
         for ch in l.colour {
-            out.write_f32::<LittleEndian>(ch).unwrap();
+            out.write_f32::<LittleEndian>(ch)?;
         }
     }
+    Ok(())
 }
 
 fn decode_lights(
@@ -1143,7 +1269,7 @@ fn decode_lights(
     tables: &StringTables,
 ) -> Result<Vec<LightSnap>, ReplayError> {
     let n = c.read_u32::<LittleEndian>()? as usize;
-    let mut out = Vec::with_capacity(n);
+    let mut out = alloc_checked_vec(c, n, 36, MAX_NESTED_COUNT, "lights")?;
     for _ in 0..n {
         let guid = Guid(c.read_u32::<LittleEndian>()?);
         let prefab = StringTables::resolve(&tables.prefabs, c.read_u32::<LittleEndian>()?).to_owned();
@@ -1174,56 +1300,63 @@ fn encode_frame_extras(
     frame: &ReplayFrame,
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) {
+) -> Result<(), ReplayError> {
     // Tile deltas.
-    out.write_u32::<LittleEndian>(frame.tile_deltas.len() as u32)
-        .unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(frame.tile_deltas.len(), "tile_deltas")?)?;
     for td in &frame.tile_deltas {
-        out.write_u16::<LittleEndian>(td.tx).unwrap();
-        out.write_u16::<LittleEndian>(td.ty).unwrap();
-        out.write_u16::<LittleEndian>(td.new_tile).unwrap();
+        out.write_u16::<LittleEndian>(td.tx)?;
+        out.write_u16::<LittleEndian>(td.ty)?;
+        out.write_u16::<LittleEndian>(td.new_tile)?;
     }
 
     // Fog deltas.
-    out.write_u32::<LittleEndian>(frame.fog_deltas.len() as u32)
-        .unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(frame.fog_deltas.len(), "fog_deltas")?)?;
     for &(tx, ty) in &frame.fog_deltas {
-        out.write_u16::<LittleEndian>(tx).unwrap();
-        out.write_u16::<LittleEndian>(ty).unwrap();
+        out.write_u16::<LittleEndian>(tx)?;
+        out.write_u16::<LittleEndian>(ty)?;
     }
 
     // Events.
-    out.write_u32::<LittleEndian>(frame.events.len() as u32).unwrap();
+    out.write_u32::<LittleEndian>(checked_u32(frame.events.len(), "events")?)?;
     for ev in &frame.events {
-        out.write_u32::<LittleEndian>(ev.tick).unwrap();
-        out.write_f64::<LittleEndian>(ev.sim_t).unwrap();
+        out.write_u32::<LittleEndian>(ev.tick)?;
+        out.write_f64::<LittleEndian>(ev.sim_t)?;
         out.push(ev.kind.as_u8());
         write_opt_guid(out, ev.actor);
         write_opt_guid(out, ev.target);
-        out.write_f32::<LittleEndian>(ev.value).unwrap();
-        write_str(out, &ev.detail);
+        out.write_f32::<LittleEndian>(ev.value)?;
+        write_str(out, &ev.detail)?;
     }
 
     // RL step.
     match &frame.rl_step {
         Some(rl) => {
+            if rl.action_probs_top4.len() > MAX_ACTION_PROBS_TOP4 {
+                return Err(ReplayError::Malformed(format!(
+                    "rl_step.action_probs_top4 length {} exceeds max {MAX_ACTION_PROBS_TOP4}",
+                    rl.action_probs_top4.len()
+                )));
+            }
             out.push(1);
             out.push(rl.move_dir);
-            out.write_f32::<LittleEndian>(rl.move_dx).unwrap();
-            out.write_f32::<LittleEndian>(rl.move_dz).unwrap();
-            out.write_u16::<LittleEndian>(rl.verb_id).unwrap();
+            out.write_f32::<LittleEndian>(rl.move_dx)?;
+            out.write_f32::<LittleEndian>(rl.move_dz)?;
+            out.write_u16::<LittleEndian>(rl.verb_id)?;
             let vid = interner.intern_verb(tables, &rl.verb_name);
-            out.write_u32::<LittleEndian>(vid).unwrap();
+            out.write_u32::<LittleEndian>(vid)?;
             write_opt_guid(out, rl.target_guid);
-            out.write_u64::<LittleEndian>(rl.obs_hash).unwrap();
-            out.write_f32::<LittleEndian>(rl.reward).unwrap();
-            out.write_f32::<LittleEndian>(rl.cum_reward).unwrap();
-            out.write_u8(rl.action_probs_top4.len() as u8).unwrap();
+            out.write_u64::<LittleEndian>(rl.obs_hash)?;
+            out.write_f32::<LittleEndian>(rl.reward)?;
+            out.write_f32::<LittleEndian>(rl.cum_reward)?;
+            out.write_u8(checked_u8(
+                rl.action_probs_top4.len(),
+                "rl_step.action_probs_top4",
+            )?)?;
             for &(act, prob) in &rl.action_probs_top4 {
-                out.write_u16::<LittleEndian>(act).unwrap();
-                out.write_f32::<LittleEndian>(prob).unwrap();
+                out.write_u16::<LittleEndian>(act)?;
+                out.write_f32::<LittleEndian>(prob)?;
             }
-            out.write_u64::<LittleEndian>(rl.verb_mask).unwrap();
+            out.write_u64::<LittleEndian>(rl.verb_mask)?;
         }
         None => out.push(0),
     }
@@ -1232,31 +1365,36 @@ fn encode_frame_extras(
     match &frame.map_overlay {
         Some(ov) => {
             out.push(1);
-            write_str(out, &ov.target);
-            out.write_u16::<LittleEndian>(ov.peaks.len() as u16).unwrap();
+            write_str(out, &ov.target)?;
+            out.write_u16::<LittleEndian>(checked_u16(ov.peaks.len(), "map_overlay.peaks")?)?;
             for pk in &ov.peaks {
-                out.write_f32::<LittleEndian>(pk.wx).unwrap();
-                out.write_f32::<LittleEndian>(pk.wz).unwrap();
-                out.write_f32::<LittleEndian>(pk.prob).unwrap();
+                out.write_f32::<LittleEndian>(pk.wx)?;
+                out.write_f32::<LittleEndian>(pk.wz)?;
+                out.write_f32::<LittleEndian>(pk.prob)?;
             }
-            out.write_u16::<LittleEndian>(ov.ranked_frontiers.len() as u16)
-                .unwrap();
+            out.write_u16::<LittleEndian>(checked_u16(
+                ov.ranked_frontiers.len(),
+                "map_overlay.ranked_frontiers",
+            )?)?;
             for fr in &ov.ranked_frontiers {
-                out.write_f32::<LittleEndian>(fr.wx).unwrap();
-                out.write_f32::<LittleEndian>(fr.wz).unwrap();
-                out.write_f32::<LittleEndian>(fr.score).unwrap();
-                out.write_f32::<LittleEndian>(fr.expected_time).unwrap();
+                out.write_f32::<LittleEndian>(fr.wx)?;
+                out.write_f32::<LittleEndian>(fr.wz)?;
+                out.write_f32::<LittleEndian>(fr.score)?;
+                out.write_f32::<LittleEndian>(fr.expected_time)?;
             }
-            out.write_u32::<LittleEndian>(ov.heat_cells.len() as u32)
-                .unwrap();
+            out.write_u32::<LittleEndian>(checked_u32(
+                ov.heat_cells.len(),
+                "map_overlay.heat_cells",
+            )?)?;
             for hc in &ov.heat_cells {
-                out.write_f32::<LittleEndian>(hc.wx).unwrap();
-                out.write_f32::<LittleEndian>(hc.wz).unwrap();
+                out.write_f32::<LittleEndian>(hc.wx)?;
+                out.write_f32::<LittleEndian>(hc.wz)?;
                 out.push(hc.prob_u8);
             }
         }
         None => out.push(0),
     }
+    Ok(())
 }
 
 fn decode_frame_extras(
@@ -1265,7 +1403,7 @@ fn decode_frame_extras(
     tables: &StringTables,
 ) -> Result<(), ReplayError> {
     let td_cnt = c.read_u32::<LittleEndian>()? as usize;
-    frame.tile_deltas.reserve(td_cnt);
+    reserve_checked_vec(&mut frame.tile_deltas, c, td_cnt, 6, MAX_NESTED_COUNT, "tile_deltas")?;
     for _ in 0..td_cnt {
         frame.tile_deltas.push(TileDelta {
             tx: c.read_u16::<LittleEndian>()?,
@@ -1275,7 +1413,7 @@ fn decode_frame_extras(
     }
 
     let fd_cnt = c.read_u32::<LittleEndian>()? as usize;
-    frame.fog_deltas.reserve(fd_cnt);
+    reserve_checked_vec(&mut frame.fog_deltas, c, fd_cnt, 4, MAX_NESTED_COUNT, "fog_deltas")?;
     for _ in 0..fd_cnt {
         frame
             .fog_deltas
@@ -1283,7 +1421,7 @@ fn decode_frame_extras(
     }
 
     let ev_cnt = c.read_u32::<LittleEndian>()? as usize;
-    frame.events.reserve(ev_cnt);
+    reserve_checked_vec(&mut frame.events, c, ev_cnt, 23, MAX_NESTED_COUNT, "events")?;
     for _ in 0..ev_cnt {
         frame.events.push(ReplayEvent {
             tick: c.read_u32::<LittleEndian>()?,
@@ -1308,7 +1446,13 @@ fn decode_frame_extras(
         let reward = c.read_f32::<LittleEndian>()?;
         let cum_reward = c.read_f32::<LittleEndian>()?;
         let top_n = c.read_u8()? as usize;
-        let mut action_probs_top4 = Vec::with_capacity(top_n);
+        if top_n > MAX_ACTION_PROBS_TOP4 {
+            return Err(ReplayError::Malformed(format!(
+                "rl_step.action_probs_top4 length {top_n} exceeds max {MAX_ACTION_PROBS_TOP4}"
+            )));
+        }
+        let mut action_probs_top4 =
+            alloc_checked_vec(c, top_n, 6, MAX_ACTION_PROBS_TOP4, "action_probs_top4")?;
         for _ in 0..top_n {
             action_probs_top4.push((c.read_u16::<LittleEndian>()?, c.read_f32::<LittleEndian>()?));
         }
@@ -1333,7 +1477,7 @@ fn decode_frame_extras(
     frame.map_overlay = if c.read_u8()? != 0 {
         let target = read_str(c)?;
         let pk_cnt = c.read_u16::<LittleEndian>()? as usize;
-        let mut peaks = Vec::with_capacity(pk_cnt);
+        let mut peaks = alloc_checked_vec(c, pk_cnt, 12, u16::MAX as usize, "map_overlay.peaks")?;
         for _ in 0..pk_cnt {
             peaks.push(MapPeak {
                 wx: c.read_f32::<LittleEndian>()?,
@@ -1342,7 +1486,8 @@ fn decode_frame_extras(
             });
         }
         let fr_cnt = c.read_u16::<LittleEndian>()? as usize;
-        let mut ranked_frontiers = Vec::with_capacity(fr_cnt);
+        let mut ranked_frontiers =
+            alloc_checked_vec(c, fr_cnt, 16, u16::MAX as usize, "map_overlay.frontiers")?;
         for _ in 0..fr_cnt {
             ranked_frontiers.push(RankedFrontier {
                 wx: c.read_f32::<LittleEndian>()?,
@@ -1352,7 +1497,8 @@ fn decode_frame_extras(
             });
         }
         let hc_cnt = c.read_u32::<LittleEndian>()? as usize;
-        let mut heat_cells = Vec::with_capacity(hc_cnt);
+        let mut heat_cells =
+            alloc_checked_vec(c, hc_cnt, 9, MAX_NESTED_COUNT, "map_overlay.heat_cells")?;
         for _ in 0..hc_cnt {
             heat_cells.push(HeatCell {
                 wx: c.read_f32::<LittleEndian>()?,
@@ -1388,45 +1534,48 @@ pub(crate) fn encode_chunk(
     base_fog: &[u64],
     tables: &mut StringTables,
     interner: &mut StringTableBuilder,
-) -> (Vec<u8>, u64) {
-    assert!(!frames.is_empty());
+) -> Result<(Vec<u8>, u64), ReplayError> {
+    if frames.is_empty() {
+        return Err(ReplayError::Malformed("cannot encode empty chunk".to_string()));
+    }
+    let tick_count_u16 = checked_u16(frames.len(), "chunk.frames")?;
     let mut body = Vec::with_capacity(frames.len() * 256 + base_fog.len() * 8);
 
     // Base fog bitset checkpoint (prior to frame 0's fog_deltas).
-    body.write_u32::<LittleEndian>(base_fog.len() as u32).unwrap();
+    body.write_u32::<LittleEndian>(checked_u32(base_fog.len(), "chunk.base_fog")?)?;
     for &w in base_fog {
-        body.write_u64::<LittleEndian>(w).unwrap();
+        body.write_u64::<LittleEndian>(w)?;
     }
 
     // Keyframe (frames[0]).
     let kf = &frames[0];
-    body.write_u32::<LittleEndian>(kf.tick).unwrap();
-    body.write_f64::<LittleEndian>(kf.sim_t).unwrap();
-    encode_world_env(&mut body, &kf.world_env);
+    body.write_u32::<LittleEndian>(kf.tick)?;
+    body.write_f64::<LittleEndian>(kf.sim_t)?;
+    encode_world_env(&mut body, &kf.world_env)?;
     match &kf.player {
         Some(p) => {
             body.push(1);
-            encode_player_full(&mut body, p, tables, interner);
+            encode_player_full(&mut body, p, tables, interner)?;
         }
         None => body.push(0),
     }
-    body.write_u32::<LittleEndian>(kf.entities.len() as u32).unwrap();
+    body.write_u32::<LittleEndian>(checked_u32(kf.entities.len(), "entities")?)?;
     for e in &kf.entities {
-        encode_entity_full(&mut body, e, tables, interner);
+        encode_entity_full(&mut body, e, tables, interner)?;
     }
-    encode_lights(&mut body, &kf.lights, tables, interner);
-    encode_frame_extras(&mut body, kf, tables, interner);
+    encode_lights(&mut body, &kf.lights, tables, interner)?;
+    encode_frame_extras(&mut body, kf, tables, interner)?;
 
     // Delta frames (frames[1..]).
     for win in frames.windows(2) {
         let prev = &win[0];
         let cur = &win[1];
-        body.write_u32::<LittleEndian>(cur.tick).unwrap();
-        body.write_f64::<LittleEndian>(cur.sim_t).unwrap();
+        body.write_u32::<LittleEndian>(cur.tick)?;
+        body.write_f64::<LittleEndian>(cur.sim_t)?;
 
         if cur.world_env != prev.world_env {
             body.push(1);
-            encode_world_env(&mut body, &cur.world_env);
+            encode_world_env(&mut body, &cur.world_env)?;
         } else {
             body.push(0);
         }
@@ -1436,11 +1585,11 @@ pub(crate) fn encode_chunk(
             (_, None) => body.push(0),
             (None, Some(cp)) => {
                 body.push(1);
-                encode_player_full(&mut body, cp, tables, interner);
+                encode_player_full(&mut body, cp, tables, interner)?;
             }
             (Some(pp), Some(cp)) => {
                 body.push(2);
-                encode_player_delta(&mut body, pp, cp, tables, interner);
+                encode_player_delta(&mut body, pp, cp, tables, interner)?;
             }
         }
 
@@ -1470,27 +1619,27 @@ pub(crate) fn encode_chunk(
             }
         }
 
-        body.write_u32::<LittleEndian>(removed.len() as u32).unwrap();
+        body.write_u32::<LittleEndian>(checked_u32(removed.len(), "entities.removed")?)?;
         for g in removed {
-            body.write_u32::<LittleEndian>(g).unwrap();
+            body.write_u32::<LittleEndian>(g)?;
         }
-        body.write_u32::<LittleEndian>(spawned.len() as u32).unwrap();
+        body.write_u32::<LittleEndian>(checked_u32(spawned.len(), "entities.spawned")?)?;
         for se in spawned {
-            encode_entity_full(&mut body, se, tables, interner);
+            encode_entity_full(&mut body, se, tables, interner)?;
         }
-        body.write_u32::<LittleEndian>(updated.len() as u32).unwrap();
+        body.write_u32::<LittleEndian>(checked_u32(updated.len(), "entities.updated")?)?;
         for (ue, m) in updated {
-            encode_entity_delta(&mut body, ue, m, tables, interner);
+            encode_entity_delta(&mut body, ue, m, tables, interner)?;
         }
 
         if cur.lights != prev.lights {
             body.push(1);
-            encode_lights(&mut body, &cur.lights, tables, interner);
+            encode_lights(&mut body, &cur.lights, tables, interner)?;
         } else {
             body.push(0);
         }
 
-        encode_frame_extras(&mut body, cur, tables, interner);
+        encode_frame_extras(&mut body, cur, tables, interner)?;
     }
 
     let crc = crc32fast::hash(&body);
@@ -1502,11 +1651,11 @@ pub(crate) fn encode_chunk(
     let state_hash = (fnv & 0xFFFF_FFFF_0000_0000) | (crc as u64);
 
     let mut full = Vec::with_capacity(14 + body.len());
-    full.write_u32::<LittleEndian>(frames[0].tick).unwrap();
-    full.write_u16::<LittleEndian>(frames.len() as u16).unwrap();
-    full.write_u64::<LittleEndian>(state_hash).unwrap();
+    full.write_u32::<LittleEndian>(frames[0].tick)?;
+    full.write_u16::<LittleEndian>(tick_count_u16)?;
+    full.write_u64::<LittleEndian>(state_hash)?;
     full.extend_from_slice(&body);
-    (full, state_hash)
+    Ok((full, state_hash))
 }
 
 pub(crate) fn decode_chunk(
@@ -1515,7 +1664,9 @@ pub(crate) fn decode_chunk(
     expected_hash_lo: Option<u32>,
 ) -> Result<DecodedChunk, ReplayError> {
     if raw.len() < 14 {
-        return Err(ReplayError::Malformed("chunk shorter than 14-byte header".to_string()));
+        return Err(ReplayError::Malformed(
+            "chunk shorter than 14-byte header".to_string(),
+        ));
     }
     let mut c = Cursor::new(raw);
     let _start_tick = c.read_u32::<LittleEndian>()?;
@@ -1544,12 +1695,13 @@ pub(crate) fn decode_chunk(
     }
 
     let fog_len = c.read_u32::<LittleEndian>()? as usize;
-    let mut base_fog = Vec::with_capacity(fog_len);
+    let mut base_fog =
+        alloc_checked_vec(&c, fog_len, 8, MAX_TILE_CELLS.div_ceil(64), "chunk.base_fog")?;
     for _ in 0..fog_len {
         base_fog.push(c.read_u64::<LittleEndian>()?);
     }
 
-    let mut frames = Vec::with_capacity(tick_count);
+    let mut frames = alloc_checked_vec(&c, tick_count, 12, u16::MAX as usize, "chunk.frames")?;
 
     // Keyframe.
     let mut cur = ReplayFrame {
@@ -1563,7 +1715,7 @@ pub(crate) fn decode_chunk(
         },
         entities: {
             let n = c.read_u32::<LittleEndian>()? as usize;
-            let mut v = Vec::with_capacity(n);
+            let mut v = alloc_checked_vec(&c, n, 60, MAX_NESTED_COUNT, "entities")?;
             for _ in 0..n {
                 v.push(decode_entity_full(&mut c, tables)?);
             }
@@ -1613,7 +1765,8 @@ pub(crate) fn decode_chunk(
 
         let rem_cnt = c.read_u32::<LittleEndian>()? as usize;
         if rem_cnt > 0 {
-            let mut removed_set = Vec::with_capacity(rem_cnt);
+            let mut removed_set =
+                alloc_checked_vec(&c, rem_cnt, 4, MAX_NESTED_COUNT, "entities.removed")?;
             for _ in 0..rem_cnt {
                 removed_set.push(Guid(c.read_u32::<LittleEndian>()?));
             }
@@ -1625,6 +1778,7 @@ pub(crate) fn decode_chunk(
         }
 
         let spawn_cnt = c.read_u32::<LittleEndian>()? as usize;
+        reserve_checked_vec(&mut cur.entities, &c, spawn_cnt, 60, MAX_NESTED_COUNT, "entities.spawned")?;
         for _ in 0..spawn_cnt {
             let e = decode_entity_full(&mut c, tables)?;
             let idx = cur.entities.len();
@@ -1633,6 +1787,11 @@ pub(crate) fn decode_chunk(
         }
 
         let upd_cnt = c.read_u32::<LittleEndian>()? as usize;
+        if upd_cnt > MAX_NESTED_COUNT || upd_cnt.saturating_mul(6) > cursor_remaining(&c) {
+            return Err(ReplayError::Malformed(format!(
+                "entities.updated count {upd_cnt} exceeds remaining payload"
+            )));
+        }
         for _ in 0..upd_cnt {
             let guid = Guid(c.read_u32::<LittleEndian>()?);
             let mask = c.read_u16::<LittleEndian>()?;

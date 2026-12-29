@@ -14,6 +14,57 @@ pub const BUILD_VERSION: u32 = 6;
 pub const BUILD_FRAME_BYTES: usize = 32;
 pub const BUILD_VERTEX_BYTES: usize = 24;
 
+// Strict structural bounds so truncated or malicious binary counts cannot request huge
+// reservations before input bytes are validated (F-030).
+pub const MAX_ANIM_BIN_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BUILD_BIN_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STRING_BYTES: usize = 4096;
+const MAX_HASH_TABLE_ENTRIES: usize = 250_000;
+const MAX_ANIMS_PER_BIN: usize = 100_000;
+const MAX_FRAMES_PER_CLIP: usize = 250_000;
+const MAX_ELEMENTS_PER_FRAME: usize = 100_000;
+const MAX_SYMBOLS_PER_BUILD: usize = 100_000;
+const MAX_ATLASES_PER_BUILD: usize = 4096;
+
+/// Minimum serialized size of a single clip header in `anim.bin` v4:
+/// `name_len(4) + facing_mask(1) + bank_hash(4) + frame_rate(4) + num_frames(4) = 17` bytes.
+const MIN_ANIM_CLIP_BYTES: usize = 17;
+/// Minimum serialized size of a single frame in `anim.bin` v4:
+/// `bbox(16) + num_ev(4) + num_el(4) = 24` bytes.
+const MIN_ANIM_FRAME_BYTES: usize = 24;
+/// Minimum serialized size of a hash-table entry (`hash(4) + str_len(4) = 8` bytes).
+const MIN_HASH_ENTRY_BYTES: usize = 8;
+/// Minimum serialized size of a symbol entry in `build.bin` v6 (`sym_hash(4) + sym_frames(4) = 8` bytes).
+const MIN_BUILD_SYMBOL_BYTES: usize = 8;
+
+fn try_vec_with_capacity<T>(
+    kind: &'static str,
+    field: &'static str,
+    cap: usize,
+) -> Result<Vec<T>, AnimError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(cap).map_err(|_| AnimError::AllocationFailed {
+        kind,
+        field,
+        count: cap,
+    })?;
+    Ok(v)
+}
+
+fn try_map_with_capacity<K: Eq + std::hash::Hash, V>(
+    kind: &'static str,
+    field: &'static str,
+    cap: usize,
+) -> Result<FxHashMap<K, V>, AnimError> {
+    let mut m = FxHashMap::default();
+    m.try_reserve(cap).map_err(|_| AnimError::AllocationFailed {
+        kind,
+        field,
+        count: cap,
+    })?;
+    Ok(m)
+}
+
 /// 2D affine element transform from an `anim.bin` v4 frame (40 bytes on disk).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SymbolTransform {
@@ -81,6 +132,11 @@ impl<'a> Cursor<'a> {
     }
 
     #[inline]
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.off)
+    }
+
+    #[inline]
     fn ensure(&self, n: usize) -> Result<(), AnimError> {
         if self.off.checked_add(n).is_none_or(|end| end > self.data.len()) {
             return Err(AnimError::UnexpectedEof {
@@ -90,6 +146,54 @@ impl<'a> Cursor<'a> {
             });
         }
         Ok(())
+    }
+
+    /// Validates an untrusted binary count against an explicit format ceiling and the minimum
+    /// number of input bytes required to hold `count` records BEFORE reserving any heap memory.
+    fn validate_count(
+        &self,
+        kind: &'static str,
+        field: &'static str,
+        count: u32,
+        min_bytes_per_item: usize,
+        max_items: usize,
+    ) -> Result<usize, AnimError> {
+        let count_usize = count as usize;
+        if count_usize > max_items {
+            return Err(AnimError::LimitExceeded {
+                kind,
+                field,
+                value: count as u64,
+                limit: max_items as u64,
+            });
+        }
+        let min_bytes = count_usize
+            .checked_mul(min_bytes_per_item)
+            .ok_or(AnimError::UnexpectedEof {
+                offset: self.off,
+                needed: usize::MAX,
+                total: self.data.len(),
+            })?;
+        if min_bytes > self.remaining() {
+            return Err(AnimError::UnexpectedEof {
+                offset: self.off,
+                needed: min_bytes,
+                total: self.data.len(),
+            });
+        }
+        Ok(count_usize)
+    }
+
+    #[inline]
+    fn skip_records(&mut self, count: u32, item_bytes: usize) -> Result<(), AnimError> {
+        let total = (count as usize)
+            .checked_mul(item_bytes)
+            .ok_or(AnimError::UnexpectedEof {
+                offset: self.off,
+                needed: usize::MAX,
+                total: self.data.len(),
+            })?;
+        self.skip(total)
     }
 
     #[inline]
@@ -122,18 +226,33 @@ impl<'a> Cursor<'a> {
         Ok(LittleEndian::read_f32(self.read_bytes(4)?))
     }
 
-    fn read_str(&mut self) -> Result<String, AnimError> {
+    fn read_str(&mut self, kind: &'static str, field: &'static str) -> Result<String, AnimError> {
         let len = self.read_u32()? as usize;
+        if len > MAX_STRING_BYTES {
+            return Err(AnimError::LimitExceeded {
+                kind,
+                field,
+                value: len as u64,
+                limit: MAX_STRING_BYTES as u64,
+            });
+        }
         let bytes = self.read_bytes(len)?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
     }
 
     fn read_hash_table(&mut self, kind: &'static str) -> Result<FxHashMap<u32, String>, AnimError> {
-        let count = self.read_u32()? as usize;
-        let mut map = FxHashMap::with_capacity_and_hasher(count, Default::default());
+        let raw_count = self.read_u32()?;
+        let count = self.validate_count(
+            kind,
+            "hash_table",
+            raw_count,
+            MIN_HASH_ENTRY_BYTES,
+            MAX_HASH_TABLE_ENTRIES,
+        )?;
+        let mut map = try_map_with_capacity(kind, "hash_table", count)?;
         for _ in 0..count {
             let hash = self.read_u32()?;
-            let name = self.read_str()?;
+            let name = self.read_str(kind, "hash_name")?;
             let computed = klei_hash(&name);
             if computed != hash {
                 return Err(AnimError::HashMismatch {
@@ -168,6 +287,14 @@ pub(crate) fn parse_anim_bin_meta(
     data: &[u8],
     load_frame_bbs: bool,
 ) -> Result<ParsedAnimMeta, AnimError> {
+    if data.len() > MAX_ANIM_BIN_BYTES {
+        return Err(AnimError::LimitExceeded {
+            kind: "anim.bin",
+            field: "file_bytes",
+            value: data.len() as u64,
+            limit: MAX_ANIM_BIN_BYTES as u64,
+        });
+    }
     let mut cur = Cursor::new(data);
     let magic: [u8; 4] = cur.read_bytes(4)?.try_into().unwrap();
     if magic != ANIM_MAGIC {
@@ -187,28 +314,42 @@ pub(crate) fn parse_anim_bin_meta(
     let total_elements = cur.read_u32()?;
     let total_frames = cur.read_u32()?;
     let total_events = cur.read_u32()?;
-    let num_anims = cur.read_u32()?;
+    let raw_num_anims = cur.read_u32()?;
+    let num_anims = cur.validate_count(
+        "anim.bin",
+        "num_anims",
+        raw_num_anims,
+        MIN_ANIM_CLIP_BYTES,
+        MAX_ANIMS_PER_BIN,
+    )?;
 
-    let mut clips = Vec::with_capacity(num_anims as usize);
+    let mut clips = try_vec_with_capacity("anim.bin", "clips", num_anims)?;
     let mut parsed_frames: u32 = 0;
     let mut parsed_elements: u32 = 0;
     let mut parsed_events: u32 = 0;
 
     for _ in 0..num_anims {
-        let name = cur.read_str()?;
+        let name = cur.read_str("anim.bin", "clip_name")?;
         let anim_hash = klei_hash(&name);
         let facing_mask = cur.read_u8()?;
         let bank_hash = cur.read_u32()?;
         let frame_rate = cur.read_f32()?;
         let num_frames = cur.read_u32()?;
+        let num_frames_usize = cur.validate_count(
+            "anim.bin",
+            "num_frames",
+            num_frames,
+            MIN_ANIM_FRAME_BYTES,
+            MAX_FRAMES_PER_CLIP,
+        )?;
 
         let mut frame_bbs = if load_frame_bbs {
-            Vec::with_capacity(num_frames as usize)
+            try_vec_with_capacity("anim.bin", "frame_bbs", num_frames_usize)?
         } else {
             Vec::new()
         };
 
-        for _ in 0..num_frames {
+        for _ in 0..num_frames_usize {
             if load_frame_bbs {
                 let x = cur.read_f32()?;
                 let y = cur.read_f32()?;
@@ -220,14 +361,35 @@ pub(crate) fn parse_anim_bin_meta(
             }
             let num_ev = cur.read_u32()?;
             if num_ev > 0 {
-                cur.skip((num_ev as usize).saturating_mul(4))?;
+                cur.skip_records(num_ev, 4)?;
             }
             let num_el = cur.read_u32()?;
-            cur.skip((num_el as usize).saturating_mul(ANIM_ELEMENT_BYTES))?;
+            cur.skip_records(num_el, ANIM_ELEMENT_BYTES)?;
 
-            parsed_frames = parsed_frames.wrapping_add(1);
-            parsed_events = parsed_events.wrapping_add(num_ev);
-            parsed_elements = parsed_elements.wrapping_add(num_el);
+            parsed_frames = parsed_frames
+                .checked_add(1)
+                .ok_or(AnimError::LimitExceeded {
+                    kind: "anim.bin",
+                    field: "total_frames",
+                    value: u32::MAX as u64,
+                    limit: u32::MAX as u64,
+                })?;
+            parsed_events = parsed_events
+                .checked_add(num_ev)
+                .ok_or(AnimError::LimitExceeded {
+                    kind: "anim.bin",
+                    field: "total_events",
+                    value: u32::MAX as u64,
+                    limit: u32::MAX as u64,
+                })?;
+            parsed_elements = parsed_elements
+                .checked_add(num_el)
+                .ok_or(AnimError::LimitExceeded {
+                    kind: "anim.bin",
+                    field: "total_elements",
+                    value: u32::MAX as u64,
+                    limit: u32::MAX as u64,
+                })?;
         }
 
         clips.push(ParsedClipMeta {
@@ -281,6 +443,14 @@ pub(crate) fn parse_anim_bin_meta(
 /// Full element-transform parser for a single `anim.bin` v4 file, invoked lazily only for
 /// banks that receive a `GetSymbolPosition` query.
 pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbols>, AnimError> {
+    if data.len() > MAX_ANIM_BIN_BYTES {
+        return Err(AnimError::LimitExceeded {
+            kind: "anim.bin",
+            field: "file_bytes",
+            value: data.len() as u64,
+            limit: MAX_ANIM_BIN_BYTES as u64,
+        });
+    }
     let mut cur = Cursor::new(data);
     let magic: [u8; 4] = cur.read_bytes(4)?.try_into().unwrap();
     if magic != ANIM_MAGIC {
@@ -300,26 +470,47 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
     let _total_elements = cur.read_u32()?;
     let _total_frames = cur.read_u32()?;
     let _total_events = cur.read_u32()?;
-    let num_anims = cur.read_u32()?;
+    let raw_num_anims = cur.read_u32()?;
+    let num_anims = cur.validate_count(
+        "anim.bin",
+        "num_anims",
+        raw_num_anims,
+        MIN_ANIM_CLIP_BYTES,
+        MAX_ANIMS_PER_BIN,
+    )?;
 
-    let mut clips = Vec::with_capacity(num_anims as usize);
+    let mut clips = try_vec_with_capacity("anim.bin", "clips", num_anims)?;
     for _ in 0..num_anims {
-        let name = cur.read_str()?;
+        let name = cur.read_str("anim.bin", "clip_name")?;
         let anim_hash = klei_hash(&name);
         let facing_mask = cur.read_u8()?;
         let bank_hash = cur.read_u32()?;
         let _frame_rate = cur.read_f32()?;
-        let num_frames = cur.read_u32()?;
+        let raw_num_frames = cur.read_u32()?;
+        let num_frames = cur.validate_count(
+            "anim.bin",
+            "num_frames",
+            raw_num_frames,
+            MIN_ANIM_FRAME_BYTES,
+            MAX_FRAMES_PER_CLIP,
+        )?;
 
-        let mut frames = Vec::with_capacity(num_frames as usize);
+        let mut frames = try_vec_with_capacity("anim.bin", "frames", num_frames)?;
         for _ in 0..num_frames {
             cur.skip(16)?; // frame bbox
             let num_ev = cur.read_u32()?;
             if num_ev > 0 {
-                cur.skip((num_ev as usize).saturating_mul(4))?;
+                cur.skip_records(num_ev, 4)?;
             }
-            let num_el = cur.read_u32()? as usize;
-            let mut elems = Vec::with_capacity(num_el);
+            let raw_num_el = cur.read_u32()?;
+            let num_el = cur.validate_count(
+                "anim.bin",
+                "num_elements",
+                raw_num_el,
+                ANIM_ELEMENT_BYTES,
+                MAX_ELEMENTS_PER_FRAME,
+            )?;
+            let mut elems = try_vec_with_capacity("anim.bin", "elements", num_el)?;
             for _ in 0..num_el {
                 let raw = cur.read_bytes(ANIM_ELEMENT_BYTES)?;
                 elems.push(SymbolTransform {
@@ -355,6 +546,14 @@ pub(crate) fn parse_anim_bin_symbols(data: &[u8]) -> Result<Vec<ParsedClipSymbol
 /// while skipping the `24 * total_verts` vertex buffer in O(1), verifying frame counts,
 /// hash table integrity, and exact byte consumption.
 pub(crate) fn parse_build_bin_symbols(data: &[u8]) -> Result<ParsedBuildSymbols, AnimError> {
+    if data.len() > MAX_BUILD_BIN_BYTES {
+        return Err(AnimError::LimitExceeded {
+            kind: "build.bin",
+            field: "file_bytes",
+            value: data.len() as u64,
+            limit: MAX_BUILD_BIN_BYTES as u64,
+        });
+    }
     let mut cur = Cursor::new(data);
     let magic: [u8; 4] = cur.read_bytes(4)?.try_into().unwrap();
     if magic != BUILD_MAGIC {
@@ -371,25 +570,54 @@ pub(crate) fn parse_build_bin_symbols(data: &[u8]) -> Result<ParsedBuildSymbols,
             expected: BUILD_VERSION,
         });
     }
-    let num_symbols = cur.read_u32()?;
+    let raw_num_symbols = cur.read_u32()?;
     let num_frames = cur.read_u32()?;
-    let build_name = cur.read_str()?;
+    let build_name = cur.read_str("build.bin", "build_name")?;
     let build_hash = klei_hash(&build_name);
 
-    let num_atlases = cur.read_u32()?;
+    let raw_num_atlases = cur.read_u32()?;
+    let num_atlases = cur.validate_count(
+        "build.bin",
+        "num_atlases",
+        raw_num_atlases,
+        4,
+        MAX_ATLASES_PER_BUILD,
+    )?;
     for _ in 0..num_atlases {
         let atlas_len = cur.read_u32()? as usize;
+        if atlas_len > MAX_STRING_BYTES {
+            return Err(AnimError::LimitExceeded {
+                kind: "build.bin",
+                field: "atlas_name",
+                value: atlas_len as u64,
+                limit: MAX_STRING_BYTES as u64,
+            });
+        }
         cur.skip(atlas_len)?;
     }
 
-    let mut symbol_hashes = Vec::with_capacity(num_symbols as usize);
+    let num_symbols = cur.validate_count(
+        "build.bin",
+        "num_symbols",
+        raw_num_symbols,
+        MIN_BUILD_SYMBOL_BYTES,
+        MAX_SYMBOLS_PER_BUILD,
+    )?;
+    let mut symbol_hashes = try_vec_with_capacity("build.bin", "symbol_hashes", num_symbols)?;
     let mut parsed_frames: u32 = 0;
     for _ in 0..num_symbols {
         let sym_hash = cur.read_u32()?;
         let sym_frames = cur.read_u32()?;
-        cur.skip((sym_frames as usize).saturating_mul(BUILD_FRAME_BYTES))?;
+        cur.skip_records(sym_frames, BUILD_FRAME_BYTES)?;
         symbol_hashes.push(sym_hash);
-        parsed_frames = parsed_frames.wrapping_add(sym_frames);
+        parsed_frames = parsed_frames
+            .checked_add(sym_frames)
+            .ok_or(AnimError::LimitExceeded {
+                kind: "build.bin",
+                field: "num_frames",
+                value: u32::MAX as u64,
+                limit: u32::MAX as u64,
+            })?;
     }
 
     if parsed_frames != num_frames {
@@ -401,8 +629,8 @@ pub(crate) fn parse_build_bin_symbols(data: &[u8]) -> Result<ParsedBuildSymbols,
         });
     }
 
-    let total_verts = cur.read_u32()? as usize;
-    cur.skip(total_verts.saturating_mul(BUILD_VERTEX_BYTES))?;
+    let total_verts = cur.read_u32()?;
+    cur.skip_records(total_verts, BUILD_VERTEX_BYTES)?;
 
     let _hashes = cur.read_hash_table("build.bin")?;
     cur.finish("build.bin")?;

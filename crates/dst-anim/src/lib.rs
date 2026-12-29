@@ -12,14 +12,17 @@ pub mod player;
 
 pub(crate) mod parser;
 
-pub use catalog::{AnimCatalog, CatalogStats, ClipMeta};
+pub use catalog::{
+    AnimCatalog, CatalogStats, ClipMeta, MAX_AGGREGATE_DECOMPRESSED_BYTES, MAX_INNER_ZIP_BYTES,
+    MAX_ZIP_ENTRIES,
+};
 pub use error::AnimError;
 pub use facing::{
     BillboardBasis, Facing, FacingModel, ART_PIXELS_PER_WORLD_UNIT, DEFAULT_CAMERA_HEADING_DEG,
     DEFAULT_CAMERA_PITCH_DEG,
 };
-pub use parser::SymbolTransform;
-pub use player::{AnimEventKind, AnimState, QueuedClip};
+pub use parser::{SymbolTransform, MAX_ANIM_BIN_BYTES, MAX_BUILD_BIN_BYTES};
+pub use player::{AnimEventKind, AnimState, MissingClip, QueuedClip};
 
 #[cfg(test)]
 mod tests {
@@ -896,5 +899,350 @@ mod tests {
         assert_eq!(ev1, ev2);
         assert_eq!(st.get_current_animation_time(), cloned.get_current_animation_time());
         assert_eq!(st.anim_done(), cloned.anim_done());
+    }
+
+    #[test]
+    fn missing_clips_never_fabricate_events_or_advance_queue() {
+        let cat = test_catalog();
+
+        // 1. Missing non-looping clip with a queued follow-up must NOT emit AnimOver/AnimQueueOver
+        //    or pop the queue.
+        let mut st = AnimState::new();
+        st.set_bank_name("rook");
+        st.facing = Facing::Right;
+        st.play_animation_name("nonexistent_atk", false);
+        st.push_animation(klei_hash("gore"), false);
+
+        let mut evs = Vec::new();
+        let err = st
+            .try_step(&cat, TICK_DT_F32, &mut evs)
+            .expect_err("missing clip must return AnimError::MissingClip");
+        match err {
+            AnimError::MissingClip {
+                bank_hash,
+                bank_name,
+                anim_hash,
+                anim_name,
+                facing,
+                scenario,
+            } => {
+                assert_eq!(bank_hash, klei_hash("rook"));
+                assert_eq!(bank_name.as_deref(), Some("rook"));
+                assert_eq!(anim_hash, klei_hash("nonexistent_atk"));
+                assert_eq!(anim_name.as_deref(), Some("nonexistent_atk"));
+                assert_eq!(facing, Facing::Right);
+                assert_eq!(scenario, "step");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert!(evs.is_empty(), "must never fabricate events: {evs:?}");
+        assert!(!st.anim_done());
+        assert_eq!(st.get_current_animation_time(), 0.0);
+        assert_eq!(st.queue.len(), 1, "queue must not be popped on missing clip");
+        assert!(st.is_current_animation(klei_hash("nonexistent_atk")));
+        let recorded = st.take_last_missing_clip().expect("recorded missing clip");
+        assert_eq!(recorded.anim_name.as_deref(), Some("nonexistent_atk"));
+        assert!(st.last_missing_clip().is_none());
+
+        // 2. Missing looping clip must never emit repeated AnimOver across ticks.
+        let mut looping = AnimState::new();
+        looping.set_bank_name("rook");
+        looping.facing = Facing::Right;
+        looping.play_animation_name("missing_loop", true);
+        for _ in 0..10 {
+            evs.clear();
+            looping.step(&cat, TICK_DT_F32, &mut evs);
+            assert!(evs.is_empty());
+            assert!(!looping.anim_done());
+            assert!(looping.last_missing_clip().is_some());
+        }
+
+        // 3. Sleep skips advancement (Ok), awake reports step_with_sleep error, fast_forward
+        //    reports fast_forward error without fabricating events.
+        evs.clear();
+        assert!(looping
+            .try_step_with_sleep(&cat, TICK_DT_F32, true, false, &mut evs)
+            .is_ok());
+        assert!(matches!(
+            looping.try_step_with_sleep(&cat, TICK_DT_F32, false, false, &mut evs),
+            Err(AnimError::MissingClip {
+                scenario: "step_with_sleep",
+                ..
+            })
+        ));
+        assert!(matches!(
+            looping.try_fast_forward(&cat, 0.5, &mut evs),
+            Err(AnimError::MissingClip {
+                scenario: "fast_forward",
+                ..
+            })
+        ));
+        assert!(evs.is_empty());
+
+        // 4. Latched looping softstop must NOT pop an unresolved queued clip.
+        let mut soft = AnimState::new();
+        soft.set_bank_name("rook");
+        soft.facing = Facing::Right;
+        soft.play_animation(klei_hash("atk"), true);
+        for _ in 0..7 {
+            evs.clear();
+            soft.try_step(&cat, TICK_DT_F32, &mut evs).unwrap();
+        }
+        assert!(soft.anim_done());
+        soft.push_animation(klei_hash("missing_followup"), false);
+        evs.clear();
+        assert!(matches!(
+            soft.try_step(&cat, TICK_DT_F32, &mut evs),
+            Err(AnimError::MissingClip { anim_hash, .. }) if anim_hash == klei_hash("missing_followup")
+        ));
+        assert!(evs.is_empty());
+        assert_eq!(soft.queue.len(), 1);
+        assert!(soft.is_current_animation(klei_hash("atk")));
+
+        // 5. Zero-frame / zero-fps clips never fabricate completion events either.
+        let mut zero_cat = AnimCatalog::empty();
+        zero_cat
+            .insert_anim_bin(&build_synth_anim_bin(&[SynthClip {
+                bank: "broken",
+                name: "zero_len",
+                facing_mask: 0xff,
+                frame_rate: 30.0,
+                num_frames: 0,
+                bbox: [0.0; 4],
+                elements_per_frame: vec![],
+            }]))
+            .unwrap();
+        let mut z = AnimState::new();
+        z.set_bank_name("broken");
+        z.play_animation_name("zero_len", false);
+        evs.clear();
+        assert!(matches!(
+            z.try_step(&zero_cat, TICK_DT_F32, &mut evs),
+            Err(AnimError::MissingClip { .. })
+        ));
+        assert!(evs.is_empty());
+        assert!(!z.anim_done());
+
+        // 6. Catalog::require_clip returns structured MissingClip error.
+        assert!(cat
+            .require_clip(klei_hash("rook"), klei_hash("atk"), Facing::Right, "test")
+            .is_ok());
+        assert!(matches!(
+            cat.require_clip(klei_hash("rook"), klei_hash("absent"), Facing::Up, "test"),
+            Err(AnimError::MissingClip {
+                bank_name: Some(ref b),
+                facing: Facing::Up,
+                scenario: "test",
+                ..
+            }) if b == "rook"
+        ));
+    }
+
+    #[test]
+    fn malformed_binary_counts_rejected_before_allocation() {
+        let mut cat = AnimCatalog::empty();
+
+        // 1. anim.bin hash_table count = u32::MAX (limit) and 10_000 (exceeds remaining bytes)
+        for bad_hash_count in [u32::MAX, 10_000_u32] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ANIM");
+            buf.write_u32::<LittleEndian>(4).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap(); // total_elements
+            buf.write_u32::<LittleEndian>(0).unwrap(); // total_frames
+            buf.write_u32::<LittleEndian>(0).unwrap(); // total_events
+            buf.write_u32::<LittleEndian>(0).unwrap(); // num_anims
+            buf.write_u32::<LittleEndian>(bad_hash_count).unwrap(); // bogus hash count, 0 bytes left
+            let err = cat
+                .insert_anim_bin(&buf)
+                .expect_err("bogus hash table count must be rejected before allocation");
+            assert!(
+                matches!(
+                    err,
+                    AnimError::LimitExceeded {
+                        field: "hash_table",
+                        ..
+                    } | AnimError::UnexpectedEof { .. }
+                ),
+                "bad_hash_count={bad_hash_count}, err={err:?}"
+            );
+        }
+
+        // 2. anim.bin num_anims = u32::MAX / 10_000 with empty body
+        for bad_anims in [u32::MAX, 10_000_u32] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ANIM");
+            buf.write_u32::<LittleEndian>(4).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap();
+            buf.write_u32::<LittleEndian>(bad_anims).unwrap();
+            let err = cat
+                .insert_anim_bin(&buf)
+                .expect_err("bogus num_anims must fail before Vec reservation");
+            assert!(matches!(
+                err,
+                AnimError::LimitExceeded { .. } | AnimError::UnexpectedEof { .. }
+            ));
+            let sym_err = crate::parser::parse_anim_bin_symbols(&buf)
+                .expect_err("symbol parser must also reject bogus num_anims");
+            assert!(matches!(
+                sym_err,
+                AnimError::LimitExceeded { .. } | AnimError::UnexpectedEof { .. }
+            ));
+        }
+
+        // 3. anim.bin num_frames = 50_000 with 0 bytes remaining
+        {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"ANIM");
+            buf.write_u32::<LittleEndian>(4).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap();
+            buf.write_u32::<LittleEndian>(50_000).unwrap();
+            buf.write_u32::<LittleEndian>(0).unwrap();
+            buf.write_u32::<LittleEndian>(1).unwrap(); // num_anims
+            buf.write_u32::<LittleEndian>(1).unwrap();
+            buf.extend_from_slice(b"a");
+            buf.push(0xff);
+            buf.write_u32::<LittleEndian>(klei_hash("b")).unwrap();
+            buf.write_f32::<LittleEndian>(30.0).unwrap();
+            buf.write_u32::<LittleEndian>(50_000).unwrap(); // num_frames, 0 bytes left
+            assert!(matches!(
+                cat.insert_anim_bin(&buf),
+                Err(AnimError::UnexpectedEof { .. })
+            ));
+            assert!(matches!(
+                crate::parser::parse_anim_bin_symbols(&buf),
+                Err(AnimError::UnexpectedEof { .. })
+            ));
+        }
+
+        // 4. build.bin num_symbols = u32::MAX / 50_000 and bogus hash_table count
+        for bad_syms in [u32::MAX, 50_000_u32] {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"BILD");
+            buf.write_u32::<LittleEndian>(6).unwrap();
+            buf.write_u32::<LittleEndian>(bad_syms).unwrap(); // num_symbols
+            buf.write_u32::<LittleEndian>(0).unwrap(); // num_frames
+            buf.write_u32::<LittleEndian>(1).unwrap();
+            buf.extend_from_slice(b"w");
+            buf.write_u32::<LittleEndian>(0).unwrap(); // num_atlases
+            let err = cat
+                .insert_build_bin(&buf)
+                .expect_err("bogus build num_symbols must fail before reservation");
+            assert!(matches!(
+                err,
+                AnimError::LimitExceeded { .. } | AnimError::UnexpectedEof { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn zip_archive_decompression_enforces_aggregate_and_entry_budgets() {
+        use std::io::Write;
+        use zip::write::SimpleFileOptions;
+        use zip::CompressionMethod;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "dst_anim_budget_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        let anim_dir = root.join("anim");
+        let bundle_dir = root.join("databundles");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+        std::fs::create_dir_all(&bundle_dir).unwrap();
+
+        let make_zip_bytes = |anim_bytes: &[u8], build_bytes: Option<&[u8]>| -> Vec<u8> {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cursor);
+                let opts =
+                    SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+                zw.start_file("anim.bin", opts).unwrap();
+                zw.write_all(anim_bytes).unwrap();
+                if let Some(bb) = build_bytes {
+                    zw.start_file("build.bin", opts).unwrap();
+                    zw.write_all(bb).unwrap();
+                }
+                zw.finish().unwrap();
+            }
+            cursor.into_inner()
+        };
+
+        let anim_a = build_synth_anim_bin(&[SynthClip {
+            bank: "alpha",
+            name: "idle",
+            facing_mask: 0xff,
+            frame_rate: 30.0,
+            num_frames: 20,
+            bbox: [0.0; 4],
+            elements_per_frame: vec![],
+        }]);
+        let build_a = build_synth_build_bin("alpha_build", &["torso", "head"]);
+        let anim_b = build_synth_anim_bin(&[SynthClip {
+            bank: "beta",
+            name: "run",
+            facing_mask: 0xff,
+            frame_rate: 30.0,
+            num_frames: 30,
+            bbox: [0.0; 4],
+            elements_per_frame: vec![],
+        }]);
+        let inner_zip_bytes = make_zip_bytes(&anim_b, None);
+
+        std::fs::write(anim_dir.join("alpha.zip"), make_zip_bytes(&anim_a, Some(&build_a)))
+            .unwrap();
+        {
+            let f = std::fs::File::create(bundle_dir.join("anim_dynamic.zip")).unwrap();
+            let mut outer = zip::ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            outer.start_file("beta.zip", opts).unwrap();
+            outer.write_all(&inner_zip_bytes).unwrap();
+            outer.finish().unwrap();
+        }
+
+        // Full load under default budget succeeds and populates both static + nested clips.
+        let cat = AnimCatalog::load_from_dst_data_dir(&root, true).unwrap();
+        assert!(cat
+            .resolve_clip(klei_hash("alpha"), klei_hash("idle"), Facing::Right)
+            .is_some());
+        assert!(cat
+            .resolve_clip(klei_hash("beta"), klei_hash("run"), Facing::Right)
+            .is_some());
+        assert!(cat.build_has_symbol(klei_hash("alpha_build"), klei_hash("head")));
+        let total_decompressed = cat.stats().decompressed_bytes;
+        assert!(total_decompressed >= (anim_a.len() + build_a.len() + anim_b.len()) as u64);
+
+        // Tight aggregate budget strictly below total decompressed size must abort cleanly.
+        let tiny_budget = (anim_a.len() / 2).max(1) as u64;
+        let err = AnimCatalog::load_from_dst_data_dir_with_budget(&root, true, tiny_budget)
+            .expect_err("aggregate budget must reject archives exceeding byte cap");
+        assert!(
+            matches!(err, AnimError::AggregateBudgetExceeded { limit, .. } if limit == tiny_budget),
+            "err={err:?}"
+        );
+
+        // Per-entry limit + untrusted huge declared_size (u64::MAX) must NOT OOM and must abort
+        // with DecompressionLimitExceeded as soon as actual read bytes exceed entry_limit.
+        let payload = vec![0xAB_u8; 512];
+        let entry_err = crate::catalog::read_zip_entry_bounded(
+            std::io::Cursor::new(&payload),
+            "bomb.zip:anim.bin",
+            Path::new("bomb.zip"),
+            u64::MAX,
+            64,
+            None,
+        )
+        .expect_err("entry exceeding per-entry cap must fail without OOM");
+        assert!(
+            matches!(entry_err, AnimError::DecompressionLimitExceeded { limit: 64, .. }),
+            "entry_err={entry_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

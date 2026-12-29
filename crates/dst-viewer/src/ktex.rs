@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const KTEX_MAGIC: [u8; 4] = *b"KTEX";
+/// Maximum supported single texture dimension (DST atlases are 2048x2048; 8192 caps worst-case RGBA at 256 MiB).
+pub const MAX_KTEX_DIM: usize = 8192;
+/// Maximum supported pixel count per decoded mip (`8192 * 8192`).
+pub const MAX_KTEX_PIXELS: usize = MAX_KTEX_DIM * MAX_KTEX_DIM;
 
 #[derive(Debug, Error)]
 pub enum KtexError {
@@ -308,8 +312,53 @@ pub fn decode_ktex(bytes: &[u8], mip_index: usize) -> Result<RgbaImage, KtexErro
     if w == 0 || h == 0 {
         return Err(KtexError::Malformed("zero-sized mip".to_string()));
     }
+    if w > MAX_KTEX_DIM || h > MAX_KTEX_DIM {
+        return Err(KtexError::Malformed(format!(
+            "mip dimensions {w}x{h} exceed max supported dimension {MAX_KTEX_DIM}"
+        )));
+    }
+    let pixel_count = w
+        .checked_mul(h)
+        .ok_or_else(|| KtexError::Malformed("mip pixel count overflow".to_string()))?;
+    if pixel_count > MAX_KTEX_PIXELS {
+        return Err(KtexError::Malformed(format!(
+            "mip pixel count {pixel_count} exceeds budget {MAX_KTEX_PIXELS}"
+        )));
+    }
+    let rgba_len = pixel_count
+        .checked_mul(4)
+        .ok_or_else(|| KtexError::Malformed("RGBA buffer size overflow".to_string()))?;
 
-    let mut rgba = vec![0u8; w * h * 4];
+    // Validate compressed / raw payload sufficiency BEFORE allocating the RGBA output buffer!
+    let needed_payload = match hdr.pixel_format {
+        KtexPixelFormat::Dxt1 | KtexPixelFormat::Dxt3 | KtexPixelFormat::Dxt5 => {
+            let block_bytes = match hdr.pixel_format {
+                KtexPixelFormat::Dxt1 => 8usize,
+                _ => 16usize,
+            };
+            let bw = w.div_ceil(4);
+            let bh = h.div_ceil(4);
+            bw.checked_mul(bh)
+                .and_then(|n| n.checked_mul(block_bytes))
+                .ok_or_else(|| KtexError::Malformed("block payload size overflow".to_string()))?
+        }
+        KtexPixelFormat::Rgba8 => rgba_len,
+        KtexPixelFormat::Rgb8 => pixel_count
+            .checked_mul(3)
+            .ok_or_else(|| KtexError::Malformed("RGB8 payload size overflow".to_string()))?,
+    };
+    if payload.len() < needed_payload {
+        return Err(KtexError::Malformed(format!(
+            "payload too small for {w}x{h} {:?}: need {needed_payload} bytes, have {}",
+            hdr.pixel_format,
+            payload.len()
+        )));
+    }
+
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(rgba_len)
+        .map_err(|_| KtexError::Malformed(format!("RGBA allocation failed for {rgba_len} bytes")))?;
+    rgba.resize(rgba_len, 0);
     let flip_y = |sy: usize| h - 1 - sy;
 
     match hdr.pixel_format {
@@ -320,13 +369,6 @@ pub fn decode_ktex(bytes: &[u8], mip_index: usize) -> Result<RgbaImage, KtexErro
             };
             let bw = w.div_ceil(4);
             let bh = h.div_ceil(4);
-            let needed = bw * bh * block_bytes;
-            if payload.len() < needed {
-                return Err(KtexError::Malformed(format!(
-                    "block payload too small: need {needed}, have {}",
-                    payload.len()
-                )));
-            }
             for by in 0..bh {
                 for bx in 0..bw {
                     let b_off = (by * bw + bx) * block_bytes;

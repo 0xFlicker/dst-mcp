@@ -8,9 +8,9 @@ use dst_anim::AnimCatalog;
 use dst_core::{klei_hash, Guid};
 use dst_lua::ScriptsArchive;
 use dst_sim::{PhysicsBackendKind, SimConfig, SimPopulationMode, Simulation, WorldInput};
-use dst_world::{world_tiles, ShardKind, WorldSource};
+use dst_world::{load_dst_save, world_tiles, PopulationMode, ShardKind, WorldSource};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 fn repo_root() -> PathBuf {
@@ -307,6 +307,97 @@ fn spawn_1000_hunger_sim(
     sim
 }
 
+struct SyncState {
+    ready: usize,
+    finished: usize,
+    release_drop: bool,
+    aborted: bool,
+}
+
+struct CancellableSync {
+    lock: Mutex<SyncState>,
+    cvar: Condvar,
+    total: usize,
+}
+
+impl CancellableSync {
+    fn new(total: usize) -> Self {
+        Self {
+            lock: Mutex::new(SyncState {
+                ready: 0,
+                finished: 0,
+                release_drop: false,
+                aborted: false,
+            }),
+            cvar: Condvar::new(),
+            total,
+        }
+    }
+
+    fn abort(&self) {
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.aborted = true;
+        self.cvar.notify_all();
+    }
+
+    fn arrive_and_wait_start(&self) -> bool {
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.ready += 1;
+        if st.ready >= self.total {
+            self.cvar.notify_all();
+        }
+        while st.ready < self.total && !st.aborted {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        !st.aborted
+    }
+
+    fn arrive_done_and_hold_live(&self) {
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.finished += 1;
+        if st.finished >= self.total {
+            self.cvar.notify_all();
+        }
+        while !st.release_drop && !st.aborted {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn wait_all_done_sample_and_release(&self, sample_fn: impl FnOnce() -> f64) -> Result<f64, ()> {
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        while st.finished < self.total && !st.aborted {
+            st = self.cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        let aborted = st.aborted;
+        let rss = if !aborted { sample_fn() } else { 0.0 };
+        st.release_drop = true;
+        self.cvar.notify_all();
+        if aborted { Err(()) } else { Ok(rss) }
+    }
+}
+
+struct AbortOnDrop<'a> {
+    sync: &'a CancellableSync,
+    armed: bool,
+}
+
+impl<'a> AbortOnDrop<'a> {
+    fn new(sync: &'a CancellableSync) -> Self {
+        Self { sync, armed: true }
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for AbortOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.sync.abort();
+        }
+    }
+}
+
 fn run_parallel_bench<F>(
     label: &str,
     threads: usize,
@@ -317,30 +408,47 @@ fn run_parallel_bench<F>(
     F: Fn(usize) -> Simulation + Send + Sync + 'static,
 {
     let make_sim = Arc::new(make_sim);
-    let start_barrier = Arc::new(Barrier::new(threads));
+    let sync = Arc::new(CancellableSync::new(threads));
     let mut handles = Vec::with_capacity(threads);
 
     for tid in 0..threads {
         let f = Arc::clone(&make_sim);
-        let b = Arc::clone(&start_barrier);
+        let s = Arc::clone(&sync);
         handles.push(std::thread::spawn(move || {
+            let mut guard = AbortOnDrop::new(&s);
             let mut sim = f(tid);
             sim.step_ticks(warmup_ticks).unwrap();
-            b.wait();
+            if !s.arrive_and_wait_start() {
+                return None;
+            }
             let t0 = Instant::now();
             sim.step_ticks(timed_ticks_per_thread).unwrap();
             let dt = t0.elapsed();
             let heap_kib = lua_heap_kib(&sim, false);
-            (dt, heap_kib)
+            let live_ents = sim.host().state().borrow().entities.iter_valid().count();
+            // Hold `sim` alive until main thread samples live RSS (`F-040`), then drop cleanly!
+            guard.disarm();
+            s.arrive_done_and_hold_live();
+            drop(sim);
+            Some((dt, heap_kib, live_ents))
         }));
     }
 
+    let live_rss_mib = sync
+        .wait_all_done_sample_and_release(process_rss_mib)
+        .expect("benchmark worker failed or panicked before completion");
+
     let mut max_secs = 0.0f64;
     let mut sum_heap_kib = 0.0f64;
+    let mut min_ents = usize::MAX;
     for h in handles {
-        let (dt, heap) = h.join().unwrap();
+        let (dt, heap, ents) = h
+            .join()
+            .expect("worker thread panicked")
+            .expect("worker aborted");
         max_secs = max_secs.max(dt.as_secs_f64());
         sum_heap_kib += heap;
+        min_ents = min_ents.min(ents);
     }
     let total_ticks = threads as u64 * timed_ticks_per_thread;
     let total_sim_secs = total_ticks as f64 / 30.0;
@@ -348,13 +456,13 @@ fn run_parallel_bench<F>(
     let ticks_per_sec = total_ticks as f64 / max_secs;
     let us_per_tick = (max_secs * 1e6) / (timed_ticks_per_thread as f64);
     println!(
-        "{label:32} | {threads:2}T | {total_ticks:7} ticks in {:6.1} ms | {:9.0} ticks/s | {:7.1}x RT | {:6.1} us/tick/worker | Lua heap {:5.2} MiB/w | RSS {:6.1} MiB",
+        "{label:32} | {threads:2}T | ents={min_ents:4} | {total_ticks:7} ticks in {:6.1} ms | {:9.0} ticks/s | {:7.1}x RT | {:6.1} us/tick/worker | Lua heap {:5.2} MiB/w | live peak RSS {:6.1} MiB",
         max_secs * 1e3,
         ticks_per_sec,
         rt_mult,
         us_per_tick,
         (sum_heap_kib / threads as f64) / 1024.0,
-        process_rss_mib()
+        live_rss_mib
     );
 }
 
@@ -442,9 +550,12 @@ fn main() {
         });
     }
 
-    // 5. Real Live Save RoiCrop(64u) 426x426 World benchmark (if local reference save exists)
+    // 5. Real Live Save RoiCrop(64u) 426x426 World benchmark (populated with real hydrated entities around spawn_pos!)
     let save_path = repo_root().join(".local/live_harness/references/saves/master/0000000012");
     if save_path.exists() {
+        let parsed_probe = load_dst_save(&save_path, None, Some(ShardKind::Surface), PopulationMode::FullWorld)
+            .expect("probe live save spawn_pos");
+        let spawn_center = parsed_probe.into_loaded_world().spawn_pos;
         for &threads in &[1usize, 8] {
             let s = Arc::clone(&scripts);
             let a = Arc::clone(&anims);
@@ -457,14 +568,37 @@ fn main() {
                         shard: ShardKind::Surface,
                     }),
                     population_mode: SimPopulationMode::RoiCrop {
-                        center: dst_core::Vec3::ZERO,
+                        center: spawn_center,
                         radius: 64.0,
                     },
                     seed: 4000 + tid as u64,
                     physics_backend: backend,
                     ..SimConfig::default()
                 };
-                Simulation::new(cfg, Arc::clone(&s), Arc::clone(&a)).expect("boot save bench")
+                let mut sim = Simulation::new(cfg, Arc::clone(&s), Arc::clone(&a)).expect("boot save bench");
+                assert!(
+                    sim.world_summary().hydrated_entity_count >= 50,
+                    "expected populated RoiCrop(64u) around spawn_pos, got {}",
+                    sim.world_summary().hydrated_entity_count
+                );
+                let wg: u32 = sim
+                    .host()
+                    .lua()
+                    .load(
+                        r#"
+                        local sx, sz = ...
+                        local w = SpawnPrefab("wilson")
+                        w.Transform:SetPosition(sx, 0, sz)
+                        table.insert(AllPlayers, w)
+                        ThePlayer = w
+                        return w.GUID
+                        "#,
+                    )
+                    .call((spawn_center.x as f64, spawn_center.z as f64))
+                    .unwrap();
+                sim.set_player_guid(Some(Guid(wg)));
+                sim.wake_entity(Guid(wg)).unwrap();
+                sim
             });
         }
     }

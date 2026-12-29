@@ -11,7 +11,11 @@ use dst_core::{DeterministicRng, Guid, TICK_DT_F32};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::zero_cheat::{ZeroCheatView, COMBAT_V2_ATTACK_SLOT_OFFSET, COMBAT_V2_LOOT_SLOT_OFFSET};
+use crate::error::RlError;
+use crate::zero_cheat::{
+    ZeroCheatView, AG_V2_VERB_ACTIONS, COMBAT_V2_ATTACK_SLOT_OFFSET, COMBAT_V2_LOOT_SLOT_OFFSET,
+    COMBAT_V2_VERB_ACTIONS,
+};
 
 /// Maximum click distance enforced by DST `networkclientrpc.lua:IsPointInRange` (`distsq <= 4096`).
 pub const MAX_CLICK_RANGE: f32 = 64.0;
@@ -318,36 +322,114 @@ impl RpcDelayQueue {
     }
 }
 
-/// Optional symmetric server->client observation delay ring buffer (`obs_delay_ticks`).
+/// Canonical `combat_v2` utility verb indices matching `combat_lua_runtime.lua::T.VERB_NAMES` (`F-013`).
+pub mod combat_verb {
+    pub const NONE: u8 = 0;
+    pub const EQUIP_BEST_WEAPON: u8 = 1;
+    pub const EQUIP_SPEED_ITEM: u8 = 2;
+    pub const EQUIP_BEST_HEAD_ARMOR: u8 = 3;
+    pub const EQUIP_BEST_BODY_ARMOR: u8 = 4;
+    pub const DETACH_HEAD: u8 = 5;
+    pub const EQUIP_LANTERN: u8 = 6;
+    pub const EQUIP_TORCH: u8 = 7;
+    pub const DROP_LANTERN: u8 = 8;
+    pub const PICKUP_LANTERN: u8 = 9;
+    pub const TOSS_TORCH: u8 = 10;
+    pub const PICKUP_TORCH: u8 = 11;
+    pub const REFUEL_LANTERN: u8 = 12;
+    pub const EAT_GLOWBERRY: u8 = 13;
+    pub const EAT_HEAL_QUICK: u8 = 14;
+    pub const EAT_HEAL_MEAT: u8 = 15;
+    pub const PLAY_PANFLUTE: u8 = 16;
+    pub const CRAFT_TORCH: u8 = 17;
+    pub const CRAFT_ARMOR: u8 = 18;
+    pub const CRAFT_WEAPON: u8 = 19;
+}
+
+/// Symmetric server->client observation delay ring indexed by **authoritative simulation tick** (`F-009`).
+///
+/// Guarantees that `delay_ticks = D` delivers the newest snapshot stamped at
+/// `snap_tick <= current_tick.saturating_sub(D)` regardless of policy decision cadence (`ticks_per_step`).
 #[derive(Clone, Debug)]
 pub struct ObsDelayRing<T> {
-    delay_ticks: usize,
-    ring: VecDeque<T>,
+    delay_ticks: u64,
+    ring: VecDeque<(u64, T)>,
+    auto_tick: u64,
 }
 
 impl<T: Clone> ObsDelayRing<T> {
     pub fn new(delay_ticks: u32) -> Self {
         Self {
-            delay_ticks: delay_ticks as usize,
+            delay_ticks: u64::from(delay_ticks),
             ring: VecDeque::new(),
+            auto_tick: 0,
         }
+    }
+
+    pub fn delay_ticks(&self) -> u64 {
+        self.delay_ticks
     }
 
     pub fn clear(&mut self) {
         self.ring.clear();
+        self.auto_tick = 0;
     }
 
-    /// Pushes the latest authoritative snapshot and returns the client-delayed snapshot.
-    pub fn push_and_read(&mut self, latest: T) -> T {
+    /// Records an authoritative client-observable snapshot stamped with simulation tick `sim_tick`.
+    pub fn push(&mut self, sim_tick: u64, snapshot: T) {
+        if let Some((last_t, last_val)) = self.ring.back_mut() {
+            if *last_t == sim_tick {
+                *last_val = snapshot;
+                return;
+            }
+            if sim_tick < *last_t {
+                self.ring.clear();
+            }
+        }
+        self.ring.push_back((sim_tick, snapshot));
+        let cutoff = sim_tick.saturating_sub(self.delay_ticks);
+        while self.ring.len() >= 2 && self.ring[1].0 <= cutoff {
+            self.ring.pop_front();
+        }
+    }
+
+    /// Selects the newest recorded snapshot eligible at `current_tick` (`snap_tick <= current_tick - delay_ticks`),
+    /// falling back to the earliest available snapshot during startup warm-up (`current_tick < delay_ticks`).
+    pub fn read_at(&self, current_tick: u64) -> Option<&T> {
+        if self.ring.is_empty() {
+            return None;
+        }
+        if self.delay_ticks == 0 {
+            return self.ring.back().map(|(_, v)| v);
+        }
+        let target_tick = current_tick.saturating_sub(self.delay_ticks);
+        let mut best: Option<&T> = None;
+        for (t, v) in &self.ring {
+            if *t <= target_tick {
+                best = Some(v);
+            } else {
+                break;
+            }
+        }
+        best.or_else(|| self.ring.front().map(|(_, v)| v))
+    }
+
+    /// Convenience helper stamping `latest` at `sim_tick` and returning the tick-delayed snapshot.
+    pub fn push_and_read_at(&mut self, sim_tick: u64, latest: T) -> T {
         if self.delay_ticks == 0 {
             return latest;
         }
-        self.ring.push_back(latest);
-        if self.ring.len() > self.delay_ticks {
-            self.ring.pop_front().unwrap()
-        } else {
-            self.ring.front().unwrap().clone()
-        }
+        self.push(sim_tick, latest);
+        self.read_at(sim_tick)
+            .expect("ring non-empty after push")
+            .clone()
+    }
+
+    /// Single-tick convenience wrapper (stamps sequential ticks `0, 1, 2, ...`).
+    pub fn push_and_read(&mut self, latest: T) -> T {
+        let t = self.auto_tick;
+        self.auto_tick = self.auto_tick.saturating_add(1);
+        self.push_and_read_at(t, latest)
     }
 }
 
@@ -373,12 +455,28 @@ pub fn clamp_click_to_range(px: f32, pz: f32, tx: f32, tz: f32) -> (f32, f32) {
     }
 }
 
-/// Translates a `combat_v2` `(move_dir, verb)` decision into normal Wilson DST client RPCs.
-pub fn translate_combat_action(
+/// Strictly validates and translates a `combat_v2` `(move_dir, verb)` decision + optional
+/// policy-selected `target_id` / `loot_target_id` into normal Wilson DST client RPCs (`F-013`, `F-014`).
+///
+/// Rejects unsupported verb indices (`>= 44`) or out-of-range move directions (`>= 17`).
+pub fn try_translate_combat_action(
     move_dir: u8,
     verb: u8,
+    target_id: Option<&str>,
+    loot_target_id: Option<&str>,
     view: &ZeroCheatView,
-) -> Vec<ClientRpc> {
+) -> Result<Vec<ClientRpc>, RlError> {
+    if (move_dir as usize) >= 17 {
+        return Err(RlError::InvalidArg(format!(
+            "unsupported combat_v2 move_dir {move_dir} (valid 0..=16)"
+        )));
+    }
+    if (verb as usize) >= COMBAT_V2_VERB_ACTIONS {
+        return Err(RlError::InvalidArg(format!(
+            "unsupported combat_v2 verb {verb} (valid 0..={})",
+            COMBAT_V2_VERB_ACTIONS - 1
+        )));
+    }
     let mut rpcs = Vec::with_capacity(2);
     let p = &view.player;
 
@@ -390,43 +488,69 @@ pub fn translate_combat_action(
     }
 
     match verb {
-        0 => {}
-        1 => rpcs.push(ClientRpc::UseItemFromInvTile {
+        combat_verb::NONE => {}
+        combat_verb::EQUIP_BEST_WEAPON => rpcs.push(ClientRpc::UseItemFromInvTile {
             action: "EQUIP".to_string(),
             item_prefab: best_stowed_weapon_prefab(view),
             item_guid: None,
         }),
-        2 => rpcs.push(ClientRpc::UseItemFromInvTile {
+        combat_verb::EQUIP_SPEED_ITEM => rpcs.push(ClientRpc::UseItemFromInvTile {
+            action: "EQUIP".to_string(),
+            item_prefab: best_stowed_speed_prefab(view),
+            item_guid: None,
+        }),
+        combat_verb::EQUIP_BEST_HEAD_ARMOR => rpcs.push(ClientRpc::UseItemFromInvTile {
+            action: "EQUIP".to_string(),
+            item_prefab: best_stowed_head_armor_prefab(view),
+            item_guid: None,
+        }),
+        combat_verb::EQUIP_BEST_BODY_ARMOR => rpcs.push(ClientRpc::UseItemFromInvTile {
+            action: "EQUIP".to_string(),
+            item_prefab: best_stowed_body_armor_prefab(view),
+            item_guid: None,
+        }),
+        combat_verb::DETACH_HEAD => rpcs.push(ClientRpc::UseItemFromInvTile {
+            action: "UNEQUIP".to_string(),
+            item_prefab: p.head.clone().unwrap_or_else(|| "slurper".to_string()),
+            item_guid: None,
+        }),
+        combat_verb::EQUIP_LANTERN => rpcs.push(ClientRpc::UseItemFromInvTile {
             action: "EQUIP".to_string(),
             item_prefab: "lantern".to_string(),
             item_guid: None,
         }),
-        3 => rpcs.push(ClientRpc::UseItemFromInvTile {
+        combat_verb::EQUIP_TORCH => rpcs.push(ClientRpc::UseItemFromInvTile {
             action: "EQUIP".to_string(),
             item_prefab: "torch".to_string(),
             item_guid: None,
         }),
-        4 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: "footballhat".to_string(),
-            item_guid: None,
-        }),
-        5 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EQUIP".to_string(),
-            item_prefab: "armorwood".to_string(),
-            item_guid: None,
-        }),
-        6 => rpcs.push(ClientRpc::DropItemFromInvTile {
+        combat_verb::DROP_LANTERN => rpcs.push(ClientRpc::DropItemFromInvTile {
             item_prefab: "lantern".to_string(),
             item_guid: None,
             single: false,
         }),
-        8 => rpcs.push(ClientRpc::ControllerUseItemOnItemFromInvTile {
-            action: "ADDFUEL".to_string(),
-            item_prefab: "lantern".to_string(),
-            active_prefab: "lightbulb".to_string(),
-        }),
-        9 => {
+        combat_verb::PICKUP_LANTERN => {
+            if let Some(l) = view
+                .hazards
+                .iter()
+                .filter(|h| h.can_see && h.prefab == "lantern")
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
+                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
+                rpcs.push(ClientRpc::LeftClick {
+                    action: "PICKUP".to_string(),
+                    x: cx,
+                    z: cz,
+                    target: Some(l.guid),
+                    released: false,
+                });
+            }
+        }
+        combat_verb::TOSS_TORCH => {
             let (tx, tz) = clamp_click_to_range(p.x, p.z, p.x + 2.0, p.z);
             rpcs.push(ClientRpc::RightClick {
                 action: "TOSS".to_string(),
@@ -437,53 +561,104 @@ pub fn translate_combat_action(
                 released: false,
             });
         }
-        11 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: "blue_cap".to_string(),
-            item_guid: None,
+        combat_verb::PICKUP_TORCH => {
+            if let Some(l) = view
+                .hazards
+                .iter()
+                .filter(|h| h.can_see && h.prefab == "torch" && h.is_active_or_landed)
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
+                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
+                rpcs.push(ClientRpc::LeftClick {
+                    action: "PICKUP".to_string(),
+                    x: cx,
+                    z: cz,
+                    target: Some(l.guid),
+                    released: false,
+                });
+            }
+        }
+        combat_verb::REFUEL_LANTERN => rpcs.push(ClientRpc::ControllerUseItemOnItemFromInvTile {
+            action: "ADDFUEL".to_string(),
+            item_prefab: "lantern".to_string(),
+            active_prefab: "lightbulb".to_string(),
         }),
-        12 => rpcs.push(ClientRpc::UseItemFromInvTile {
-            action: "EAT".to_string(),
-            item_prefab: "perogies".to_string(),
-            item_guid: None,
-        }),
-        13 => rpcs.push(ClientRpc::UseItemFromInvTile {
+        combat_verb::EAT_GLOWBERRY => rpcs.push(ClientRpc::UseItemFromInvTile {
             action: "EAT".to_string(),
             item_prefab: "wormlight_lesser".to_string(),
             item_guid: None,
         }),
-        14 => rpcs.push(ClientRpc::UseItemFromInvTile {
+        combat_verb::EAT_HEAL_QUICK => rpcs.push(ClientRpc::UseItemFromInvTile {
+            action: "EAT".to_string(),
+            item_prefab: best_quick_heal_prefab(view),
+            item_guid: None,
+        }),
+        combat_verb::EAT_HEAL_MEAT => rpcs.push(ClientRpc::UseItemFromInvTile {
+            action: "EAT".to_string(),
+            item_prefab: best_slow_heal_prefab(view),
+            item_guid: None,
+        }),
+        combat_verb::PLAY_PANFLUTE => rpcs.push(ClientRpc::UseItemFromInvTile {
             action: "PLAY".to_string(),
             item_prefab: "panflute".to_string(),
             item_guid: None,
         }),
-        16 => rpcs.push(ClientRpc::MakeRecipeFromMenu {
+        combat_verb::CRAFT_TORCH => rpcs.push(ClientRpc::MakeRecipeFromMenu {
             recipe: "torch".to_string(),
         }),
-        17 => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: "footballhat".to_string(),
-        }),
-        18 => rpcs.push(ClientRpc::MakeRecipeFromMenu {
-            recipe: if p.craft.armorwood {
+        combat_verb::CRAFT_ARMOR => rpcs.push(ClientRpc::MakeRecipeFromMenu {
+            recipe: if p.craft.hat {
+                "footballhat".to_string()
+            } else if p.craft.armorwood {
                 "armorwood".to_string()
             } else {
                 "armorgrass".to_string()
             },
         }),
-        19 => rpcs.push(ClientRpc::MakeRecipeFromMenu {
+        combat_verb::CRAFT_WEAPON => rpcs.push(ClientRpc::MakeRecipeFromMenu {
             recipe: if p.craft.hambat {
                 "hambat".to_string()
             } else if p.craft.spear {
                 "spear".to_string()
-            } else {
+            } else if p.craft.axe {
                 "axe".to_string()
+            } else {
+                "pickaxe".to_string()
             },
         }),
         v if (v as usize) >= COMBAT_V2_ATTACK_SLOT_OFFSET
             && (v as usize) < COMBAT_V2_LOOT_SLOT_OFFSET =>
         {
-            let slot = (v as usize) - COMBAT_V2_ATTACK_SLOT_OFFSET;
-            if let Some(m) = view.mobs.get(slot) {
+            // F-014: Resolve policy-selected `target_id` directly when supplied (strictly verifying
+            // it was visible & attackable in the delivered observation); otherwise index canonical sorted slots.
+            let target_mob = if let Some(tid) = target_id {
+                let parsed_guid = tid.parse::<u32>().map_err(|_| {
+                    RlError::InvalidArg(format!("invalid combat_v2 target_id '{tid}'"))
+                })?;
+                let found = view
+                    .mobs
+                    .iter()
+                    .find(|m| m.guid.0 == parsed_guid && m.can_see && m.can_attack && !m.is_dead)
+                    .ok_or_else(|| {
+                        RlError::InvalidArg(format!(
+                            "combat_v2 target_id '{tid}' is not visible or attackable in delivered observation"
+                        ))
+                    })?;
+                Some(found)
+            } else {
+                let slot = (v as usize) - COMBAT_V2_ATTACK_SLOT_OFFSET;
+                let sorted = view.combat_v2_mob_slots();
+                sorted.get(slot).and_then(|&g| {
+                    view.mobs
+                        .iter()
+                        .find(|m| m.guid == g && m.can_see && m.can_attack && !m.is_dead)
+                })
+            };
+            if let Some(m) = target_mob {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, m.x, m.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "ATTACK".to_string(),
@@ -495,8 +670,28 @@ pub fn translate_combat_action(
             }
         }
         v if (v as usize) >= COMBAT_V2_LOOT_SLOT_OFFSET => {
-            let slot = (v as usize) - COMBAT_V2_LOOT_SLOT_OFFSET;
-            if let Some(l) = view.loot.get(slot) {
+            let target_loot = if let Some(lid) = loot_target_id {
+                let parsed_guid = lid.parse::<u32>().map_err(|_| {
+                    RlError::InvalidArg(format!("invalid combat_v2 loot_target_id '{lid}'"))
+                })?;
+                let found = view
+                    .loot
+                    .iter()
+                    .find(|l| l.guid.0 == parsed_guid && l.can_see)
+                    .ok_or_else(|| {
+                        RlError::InvalidArg(format!(
+                            "combat_v2 loot_target_id '{lid}' is not visible in delivered observation"
+                        ))
+                    })?;
+                Some(found)
+            } else {
+                let slot = (v as usize) - COMBAT_V2_LOOT_SLOT_OFFSET;
+                let sorted = view.combat_v2_loot_slots();
+                sorted
+                    .get(slot)
+                    .and_then(|&g| view.loot.iter().find(|l| l.guid == g && l.can_see))
+            };
+            if let Some(l) = target_loot {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -507,14 +702,44 @@ pub fn translate_combat_action(
                 });
             }
         }
-        _ => {}
+        _ => unreachable!("checked verb < COMBAT_V2_VERB_ACTIONS"),
     }
 
-    rpcs
+    Ok(rpcs)
+}
+
+/// Translates a `combat_v2` `(move_dir, verb)` decision into normal Wilson DST client RPCs
+/// (uses canonical sorted slot order when policy `target_id`/`loot_target_id` are not supplied).
+pub fn translate_combat_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<ClientRpc> {
+    try_translate_combat_action(move_dir, verb, None, None, view).unwrap_or_default()
+}
+
+/// Strictly validates and translates an `ag_v2` `(move_dir, verb)` decision into normal Wilson RPCs.
+pub fn try_translate_ag_action(
+    move_dir: u8,
+    verb: u8,
+    view: &ZeroCheatView,
+) -> Result<Vec<ClientRpc>, RlError> {
+    if (move_dir as usize) >= 17 {
+        return Err(RlError::InvalidArg(format!(
+            "unsupported ag_v2 move_dir {move_dir} (valid 0..=16)"
+        )));
+    }
+    if (verb as usize) >= AG_V2_VERB_ACTIONS {
+        return Err(RlError::InvalidArg(format!(
+            "unsupported ag_v2 verb {verb} (valid 0..={})",
+            AG_V2_VERB_ACTIONS - 1
+        )));
+    }
+    Ok(translate_ag_action_inner(move_dir, verb, view))
 }
 
 /// Translates an `ag_v2` `(move_dir, verb)` decision into normal Wilson DST client RPCs.
 pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<ClientRpc> {
+    try_translate_ag_action(move_dir, verb, view).unwrap_or_default()
+}
+
+fn translate_ag_action_inner(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<ClientRpc> {
     let mut rpcs = Vec::with_capacity(2);
     let p = &view.player;
 
@@ -528,7 +753,11 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
     match verb {
         0 => {}
         1 => {
-            if let Some(ag) = view.mobs.iter().find(|m| m.prefab == "minotaur") {
+            if let Some(ag) = view
+                .mobs
+                .iter()
+                .find(|m| m.prefab == "minotaur" && m.can_see && !m.is_dead)
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, ag.x, ag.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "ATTACK".to_string(),
@@ -540,7 +769,20 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
             }
         }
         2 => {
-            if let Some(s) = view.shadows.iter().find(|s| s.prefab.contains("beak")) {
+            if let Some(s) = view
+                .shadows
+                .iter()
+                .filter(|s| {
+                    s.can_see
+                        && !s.is_dead
+                        && (s.prefab == "terrorbeak" || s.prefab == "ruinsnightmare")
+                })
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, s.x, s.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "ATTACK".to_string(),
@@ -552,7 +794,16 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
             }
         }
         3 => {
-            if let Some(s) = view.shadows.iter().find(|s| s.prefab.contains("crawling")) {
+            if let Some(s) = view
+                .shadows
+                .iter()
+                .filter(|s| s.can_see && !s.is_dead && s.prefab.contains("crawling"))
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, s.x, s.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "ATTACK".to_string(),
@@ -584,7 +835,16 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
             single: false,
         }),
         8 => {
-            if let Some(l) = view.hazards.iter().find(|h| h.prefab == "lantern") {
+            if let Some(l) = view
+                .hazards
+                .iter()
+                .filter(|h| h.can_see && h.prefab == "lantern")
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -628,7 +888,16 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
             });
         }
         15 => {
-            if let Some(l) = view.hazards.iter().find(|h| h.prefab == "torch") {
+            if let Some(l) = view
+                .hazards
+                .iter()
+                .filter(|h| h.can_see && h.prefab == "torch" && h.is_active_or_landed)
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -640,7 +909,17 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
             }
         }
         16 => {
-            if let Some(s) = view.shadows.iter().find(|s| s.prefab.contains("spider")) {
+            if let Some(s) = view
+                .shadows
+                .iter()
+                .chain(view.mobs.iter())
+                .filter(|s| s.can_see && !s.is_dead && s.prefab == "spider_dropper")
+                .min_by(|a, b| {
+                    let da = (a.x - p.x).hypot(a.z - p.z);
+                    let db = (b.x - p.x).hypot(b.z - p.z);
+                    da.total_cmp(&db).then_with(|| a.guid.0.cmp(&b.guid.0))
+                })
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, s.x, s.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "ATTACK".to_string(),
@@ -652,7 +931,11 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
             }
         }
         17 => {
-            if let Some(c) = view.loot.iter().find(|l| l.prefab == "minotaurchest") {
+            if let Some(c) = view
+                .loot
+                .iter()
+                .find(|l| l.can_see && l.prefab == "minotaurchest")
+            {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, c.x, c.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "RUMMAGE".to_string(),
@@ -671,6 +954,20 @@ pub fn translate_ag_action(move_dir: u8, verb: u8, view: &ZeroCheatView) -> Vec<
 
 fn best_stowed_weapon_prefab(view: &ZeroCheatView) -> String {
     let inv = &view.player.inv;
+    for pref in [
+        "nightsword",
+        "glasscutter",
+        "hambat",
+        "ruins_bat",
+        "tentaclespike",
+        "spear",
+        "axe",
+        "pickaxe",
+    ] {
+        if inv.items.iter().any(|it| it.prefab == pref) {
+            return pref.to_string();
+        }
+    }
     if inv.hambat_cnt > 0 {
         "hambat".to_string()
     } else if inv.spear_cnt > 0 {
@@ -680,4 +977,48 @@ fn best_stowed_weapon_prefab(view: &ZeroCheatView) -> String {
     } else {
         "pickaxe".to_string()
     }
+}
+
+fn best_stowed_speed_prefab(view: &ZeroCheatView) -> String {
+    if view.player.inv.items.iter().any(|it| it.prefab == "orangestaff") {
+        "orangestaff".to_string()
+    } else {
+        "cane".to_string()
+    }
+}
+
+fn best_stowed_head_armor_prefab(view: &ZeroCheatView) -> String {
+    for pref in ["ruinshat", "slurtlehat", "footballhat", "wathgrithrhat"] {
+        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
+            return pref.to_string();
+        }
+    }
+    "footballhat".to_string()
+}
+
+fn best_stowed_body_armor_prefab(view: &ZeroCheatView) -> String {
+    for pref in ["armorruins", "armormarble", "armorwood", "armorgrass"] {
+        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
+            return pref.to_string();
+        }
+    }
+    "armorwood".to_string()
+}
+
+fn best_quick_heal_prefab(view: &ZeroCheatView) -> String {
+    for pref in ["trailmix", "butterflymuffin", "blue_cap", "butterflywings"] {
+        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
+            return pref.to_string();
+        }
+    }
+    "blue_cap".to_string()
+}
+
+fn best_slow_heal_prefab(view: &ZeroCheatView) -> String {
+    for pref in ["perogies", "meat_dried", "smallmeat_dried"] {
+        if view.player.inv.items.iter().any(|it| it.prefab == pref) {
+            return pref.to_string();
+        }
+    }
+    "perogies".to_string()
 }

@@ -25,9 +25,19 @@ pub const KLEI_ZLIB_HEADER_LEN: usize = 16;
 pub const VRSN_MAGIC: [u8; 5] = *b"VRSN\0";
 pub const VRSN_HEADER_LEN: usize = 9;
 pub const VRSN_VERSION: u32 = 1;
+/// Hard ceiling on any single decompressed save/envelope/MapExplorer payload (64 MiB).
+pub const MAX_SAVE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on upfront `Vec::with_capacity` hint before streaming decompression.
+const MAX_ZLIB_PREALLOC_HINT: usize = 256 * 1024;
 
-/// Decodes a 16-byte Klei zlib header + standard zlib payload (`0x78 0x9C` / `0x78 0xDA`).
+/// Decodes a 16-byte Klei zlib header + standard zlib payload (`0x78 0x9C` / `0x78 0xDA`),
+/// enforcing [`MAX_SAVE_DECOMPRESSED_BYTES`] before allocation and during streaming inflation.
 pub fn decode_klei_zlib(raw: &[u8]) -> Result<Vec<u8>, WorldError> {
+    decode_klei_zlib_bounded(raw, MAX_SAVE_DECOMPRESSED_BYTES)
+}
+
+/// Decodes a 16-byte Klei zlib block with an explicit caller-supplied maximum decompressed size.
+pub fn decode_klei_zlib_bounded(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, WorldError> {
     if raw.len() < KLEI_ZLIB_HEADER_LEN {
         return Err(WorldError::InvalidEnvelope(format!(
             "Klei zlib block truncated: {} bytes (need >= {KLEI_ZLIB_HEADER_LEN})",
@@ -50,6 +60,11 @@ pub fn decode_klei_zlib(raw: &[u8]) -> Result<Vec<u8>, WorldError> {
             raw.len()
         )));
     }
+    if raw_len > max_bytes {
+        return Err(WorldError::InvalidEnvelope(format!(
+            "Klei zlib declared raw_len {raw_len} exceeds max limit {max_bytes}"
+        )));
+    }
     let body = &raw[header_size..];
     if body.len() < comp_len {
         return Err(WorldError::InvalidEnvelope(format!(
@@ -58,8 +73,9 @@ pub fn decode_klei_zlib(raw: &[u8]) -> Result<Vec<u8>, WorldError> {
         )));
     }
 
-    let mut decoder = ZlibDecoder::new(&body[..comp_len]);
-    let mut out = Vec::with_capacity(raw_len);
+    let limit = (raw_len as u64).saturating_add(1);
+    let mut decoder = ZlibDecoder::new(&body[..comp_len]).take(limit);
+    let mut out = Vec::with_capacity(raw_len.min(MAX_ZLIB_PREALLOC_HINT));
     decoder
         .read_to_end(&mut out)
         .map_err(|e| WorldError::Zlib(e.to_string()))?;
@@ -111,12 +127,18 @@ pub fn decode_envelope(raw: &[u8]) -> Result<Vec<u8>, WorldError> {
         {
             return decode_klei_zlib(&decoded);
         }
-        // Fallback: direct zlib stream without 16-byte Klei header.
-        let mut decoder = ZlibDecoder::new(decoded.as_slice());
+        // Fallback: direct zlib stream without 16-byte Klei header (bounded!).
+        let limit = (MAX_SAVE_DECOMPRESSED_BYTES as u64).saturating_add(1);
+        let mut decoder = ZlibDecoder::new(decoded.as_slice()).take(limit);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
             .map_err(|e| WorldError::Zlib(e.to_string()))?;
+        if out.len() > MAX_SAVE_DECOMPRESSED_BYTES {
+            return Err(WorldError::InvalidEnvelope(format!(
+                "raw zlib envelope exceeds max decompressed limit {MAX_SAVE_DECOMPRESSED_BYTES}"
+            )));
+        }
         return Ok(out);
     }
     Ok(raw.to_vec())

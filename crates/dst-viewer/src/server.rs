@@ -5,25 +5,33 @@
 //! - Rejects any non-loopback `Host` header (`403 Forbidden`) to prevent DNS rebinding.
 //! - Sandboxes `/assets/<path>` with percent-decode validation, traversal rejection,
 //!   and canonical symlink containment checks.
+//! - Bounds header reads before allocation (`MAX_HEADER_BYTES = 16 KiB`), enforces an
+//!   absolute per-request header deadline, caps concurrent connections (`MAX_CONCURRENT_CONNECTIONS`),
+//!   and caps keep-alive reuse (`MAX_KEEPALIVE_REQUESTS`).
 
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use dst_replay::{compare_frames, diff_replays, DiffOpts, DivergenceReport, ReplayReader};
+use dst_replay::{
+    compare_frames, diff_replays, match_sim_t_index, DiffOpts, DivergenceReport, ReplayReader,
+};
 use serde::Serialize;
 use thiserror::Error;
 
 use crate::ktex::AssetManifest;
 
 const INDEX_HTML: &str = include_str!("web/index.html");
-const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+pub const MAX_KEEPALIVE_REQUESTS: usize = 256;
+pub const DEFAULT_REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const VIEWER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Error)]
@@ -52,6 +60,9 @@ struct DivergenceSummary {
     max_mob_pos_err: f32,
     anim_mismatch_count: u32,
     hp_mismatch_count: u32,
+    unmatched_entity_count: u32,
+    coverage_mismatch: bool,
+    partial_comparison: bool,
     ticks_compared: u32,
 }
 
@@ -64,6 +75,9 @@ impl From<&DivergenceReport> for DivergenceSummary {
             max_mob_pos_err: r.max_mob_pos_err,
             anim_mismatch_count: r.anim_mismatch_count,
             hp_mismatch_count: r.hp_mismatch_count,
+            unmatched_entity_count: r.unmatched_entity_count,
+            coverage_mismatch: r.coverage_mismatch,
+            partial_comparison: r.partial_comparison,
             ticks_compared: r.ticks_compared,
         }
     }
@@ -72,6 +86,9 @@ impl From<&DivergenceReport> for DivergenceSummary {
 struct ViewerState {
     primary: ReplayReader,
     diff: Option<ReplayReader>,
+    /// Pre-indexed candidate `sim_t` values (index == `frame_by_index`) for exact shared
+    /// alignment between `divergence_summary` and `/api/frame`.
+    diff_sim_times: Vec<f64>,
     replay_path: Option<PathBuf>,
     diff_path: Option<PathBuf>,
     assets_dir: Option<PathBuf>,
@@ -339,6 +356,7 @@ fn handle_request(
                 "tile_scale": sw.tile_scale,
                 "has_arena_grid": sw.arena_grid.is_some(),
                 "has_diff": st.diff.is_some(),
+                "diff_align_by_sim_t": st.diff_opts.align_by_sim_t,
                 "diff_meta": st.diff.as_ref().map(|d| d.meta()),
                 "diff_total_ticks": st.diff.as_ref().map(|d| d.total_ticks()),
                 "diff_tick_range": st.diff.as_ref().and_then(|d| d.tick_range()),
@@ -392,6 +410,15 @@ fn handle_request(
                 },
                 None => None,
             };
+            let diff_offset_ms_param: Option<f64> = match params.get("diff_offset_ms") {
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Some(v),
+                    _ => {
+                        return HttpResponse::error(400, "Bad Request", "invalid 'diff_offset_ms'")
+                    }
+                },
+                None => None,
+            };
 
             let t0 = Instant::now();
             let mut st = state.lock().unwrap();
@@ -399,24 +426,52 @@ fn handle_request(
                 Ok(f) => f,
                 Err(e) => return HttpResponse::error(404, "Not Found", &e.to_string()),
             };
-            let diff_opts = st.diff_opts.clone();
-            let diff_frame = if let Some(diff_r) = st.diff.as_mut() {
-                let target_t = diff_tick_param.unwrap_or(tick);
-                let clamped = if let Some((lo, hi)) = diff_r.tick_range() {
-                    target_t.clamp(lo, hi)
+            let cumulative_tile_deltas = st.primary.tile_overrides_at(frame.tick).unwrap_or_default();
+
+            let mut frame_diff_opts = st.diff_opts.clone();
+            let use_sim_t = diff_offset_ms_param.is_some()
+                || (diff_tick_param.is_none() && frame_diff_opts.align_by_sim_t);
+            let diff_align_mode = if use_sim_t { "sim_t" } else { "tick" };
+
+            let diff_frame = if st.diff.is_some() {
+                if use_sim_t {
+                    let offset_secs = diff_offset_ms_param
+                        .map(|ms| ms / 1000.0)
+                        .unwrap_or(frame_diff_opts.time_offset_secs);
+                    frame_diff_opts.align_by_sim_t = true;
+                    frame_diff_opts.time_offset_secs = offset_secs;
+                    let target_t = frame.sim_t + offset_secs;
+                    let matched_idx = match_sim_t_index(&st.diff_sim_times, target_t).map(|(i, _)| i);
+                    match (matched_idx, st.diff.as_mut()) {
+                        (Some(ci), Some(diff_r)) => diff_r.frame_by_index(ci as u32).ok(),
+                        _ => None,
+                    }
                 } else {
-                    target_t
-                };
-                diff_r.frame_at(clamped).ok()
+                    frame_diff_opts.align_by_sim_t = false;
+                    let diff_r = st.diff.as_mut().unwrap();
+                    let target_t = diff_tick_param.unwrap_or(tick);
+                    let clamped = if let Some((lo, hi)) = diff_r.tick_range() {
+                        target_t.clamp(lo, hi)
+                    } else {
+                        target_t
+                    };
+                    diff_r.frame_at(clamped).ok()
+                }
             } else {
                 None
             };
+
             let delta = diff_frame
                 .as_ref()
-                .map(|df| compare_frames(&frame, df, &diff_opts));
+                .map(|df| compare_frames(&frame, df, &frame_diff_opts));
             let server_us = t0.elapsed().as_micros() as u64;
             let payload = serde_json::json!({
                 "tick": frame.tick,
+                "sim_t": frame.sim_t,
+                "diff_tick": diff_frame.as_ref().map(|df| df.tick),
+                "diff_sim_t": diff_frame.as_ref().map(|df| df.sim_t),
+                "diff_align_mode": diff_align_mode,
+                "cumulative_tile_deltas": cumulative_tile_deltas,
                 "frame": frame.as_ref(),
                 "diff_frame": diff_frame.as_deref(),
                 "delta": delta,
@@ -480,10 +535,15 @@ fn handle_request(
             };
             let target = params.get("target").map(String::as_str);
             let mut st = state.lock().unwrap();
-            match st.primary.map_overlay_at(tick, target) {
-                Ok(overlay) => {
+            match st.primary.map_overlay_with_tick_at(tick, target) {
+                Ok(res) => {
+                    let (source_tick, overlay) = match res {
+                        Some((st_tick, ov)) => (Some(st_tick), Some(ov)),
+                        None => (None, None),
+                    };
                     let payload = serde_json::json!({
                         "tick": tick,
+                        "source_tick": source_tick,
                         "target": target.unwrap_or(""),
                         "overlay": overlay,
                     });
@@ -557,24 +617,119 @@ fn handle_request(
     resp
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LineReadOutcome {
+    Eof,
+    Line(String),
+    TooLarge,
+    Timeout,
+    IoError,
+}
+
+/// Reads a single `\n`-terminated UTF-8 line from `reader` WITHOUT ever buffering more than
+/// `max_bytes` bytes (prevents OOM on unterminated multi-gigabyte request lines) while
+/// enforcing an absolute `deadline`.
+fn read_bounded_line<R: Read>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+    deadline: Option<Instant>,
+    mut set_timeout: impl FnMut(Duration),
+) -> LineReadOutcome {
+    let mut buf = Vec::new();
+    loop {
+        if let Some(dl) = deadline {
+            let now = Instant::now();
+            if now >= dl {
+                return LineReadOutcome::Timeout;
+            }
+            set_timeout(dl.saturating_duration_since(now));
+        }
+
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::TimedOut || e.kind() == ErrorKind::WouldBlock => {
+                return LineReadOutcome::Timeout;
+            }
+            Err(_) => return LineReadOutcome::IoError,
+        };
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return LineReadOutcome::Eof;
+            }
+            return match String::from_utf8(buf) {
+                Ok(s) => LineReadOutcome::Line(s),
+                Err(_) => LineReadOutcome::IoError,
+            };
+        }
+
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = nl_pos + 1;
+            if take > remaining {
+                return LineReadOutcome::TooLarge;
+            }
+            buf.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            return match String::from_utf8(buf) {
+                Ok(s) => LineReadOutcome::Line(s),
+                Err(_) => LineReadOutcome::IoError,
+            };
+        } else {
+            if avail.len() > remaining {
+                return LineReadOutcome::TooLarge;
+            }
+            buf.extend_from_slice(avail);
+            let consumed = avail.len();
+            reader.consume(consumed);
+            if buf.len() >= max_bytes {
+                return LineReadOutcome::TooLarge;
+            }
+        }
+    }
+}
+
 fn serve_http_io<R: Read, W: Write>(
     stream_read: R,
     write_stream: &mut W,
     state: &Arc<Mutex<ViewerState>>,
+    request_deadline: Option<Duration>,
+    mut set_read_timeout: impl FnMut(Duration),
 ) {
-    let mut reader = BufReader::new(stream_read);
+    let mut reader = BufReader::with_capacity(4096, stream_read);
+    let mut requests_served = 0usize;
 
     loop {
-        let mut req_line = String::new();
-        match reader.read_line(&mut req_line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if req_line.len() > MAX_HEADER_BYTES {
-            let _ = HttpResponse::error(414, "URI Too Long", "request line too large")
-                .write_to(write_stream, false);
-            break;
-        }
+        let deadline = request_deadline.map(|d| Instant::now() + d);
+        let mut remaining_budget = MAX_HEADER_BYTES;
+
+        let req_line = match read_bounded_line(
+            &mut reader,
+            remaining_budget,
+            deadline,
+            &mut set_read_timeout,
+        ) {
+            LineReadOutcome::Eof | LineReadOutcome::IoError => break,
+            LineReadOutcome::Timeout => {
+                if requests_served == 0 {
+                    let _ = HttpResponse::error(
+                        408,
+                        "Request Timeout",
+                        "request header deadline exceeded",
+                    )
+                    .write_to(write_stream, false);
+                }
+                break;
+            }
+            LineReadOutcome::TooLarge => {
+                let _ = HttpResponse::error(414, "URI Too Long", "request line exceeds 16 KiB")
+                    .write_to(write_stream, false);
+                break;
+            }
+            LineReadOutcome::Line(s) => s,
+        };
+        remaining_budget = remaining_budget.saturating_sub(req_line.len());
+
         let line_trim = req_line.trim_end_matches(['\r', '\n']);
         if line_trim.is_empty() {
             continue;
@@ -589,39 +744,54 @@ fn serve_http_io<R: Read, W: Write>(
         };
 
         let mut headers = HashMap::new();
-        let mut total_bytes = req_line.len();
-        let mut header_err = false;
+        let mut abort = false;
         loop {
-            let mut hline = String::new();
-            match reader.read_line(&mut hline) {
-                Ok(0) | Err(_) => {
-                    header_err = true;
+            match read_bounded_line(
+                &mut reader,
+                remaining_budget,
+                deadline,
+                &mut set_read_timeout,
+            ) {
+                LineReadOutcome::Eof | LineReadOutcome::IoError => {
+                    abort = true;
                     break;
                 }
-                Ok(n) => total_bytes += n,
-            }
-            if total_bytes > MAX_HEADER_BYTES {
-                let _ = HttpResponse::error(
-                    431,
-                    "Request Header Fields Too Large",
-                    "headers > 16KiB",
-                )
-                .write_to(write_stream, false);
-                return;
-            }
-            let trimmed = hline.trim_end_matches(['\r', '\n']);
-            if trimmed.is_empty() {
-                break;
-            }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                LineReadOutcome::Timeout => {
+                    let _ = HttpResponse::error(
+                        408,
+                        "Request Timeout",
+                        "request header deadline exceeded",
+                    )
+                    .write_to(write_stream, false);
+                    return;
+                }
+                LineReadOutcome::TooLarge => {
+                    let _ = HttpResponse::error(
+                        431,
+                        "Request Header Fields Too Large",
+                        "headers exceed 16 KiB",
+                    )
+                    .write_to(write_stream, false);
+                    return;
+                }
+                LineReadOutcome::Line(hline) => {
+                    remaining_budget = remaining_budget.saturating_sub(hline.len());
+                    let trimmed = hline.trim_end_matches(['\r', '\n']);
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                    }
+                }
             }
         }
-        if header_err {
+        if abort {
             break;
         }
 
-        let keep_alive = if version.eq_ignore_ascii_case("HTTP/1.1") {
+        requests_served += 1;
+        let client_keep_alive = if version.eq_ignore_ascii_case("HTTP/1.1") {
             !headers
                 .get("connection")
                 .is_some_and(|c| c.to_ascii_lowercase().contains("close"))
@@ -630,6 +800,7 @@ fn serve_http_io<R: Read, W: Write>(
                 .get("connection")
                 .is_some_and(|c| c.to_ascii_lowercase().contains("keep-alive"))
         };
+        let keep_alive = client_keep_alive && requests_served < MAX_KEEPALIVE_REQUESTS;
 
         let resp = handle_request(method, target, &headers, state);
         if resp.write_to(write_stream, keep_alive).is_err() || !keep_alive {
@@ -638,16 +809,84 @@ fn serve_http_io<R: Read, W: Write>(
     }
 }
 
-fn serve_connection(stream: TcpStream, state: Arc<Mutex<ViewerState>>) {
+/// RAII guard decrementing the active connection counter on exit or panic.
+struct ConnectionGuard {
+    active: Arc<AtomicUsize>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_connection(
+    active: &Arc<AtomicUsize>,
+    max_conns: usize,
+) -> Option<ConnectionGuard> {
+    let mut cur = active.load(Ordering::Acquire);
+    loop {
+        if cur >= max_conns {
+            return None;
+        }
+        match active.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                return Some(ConnectionGuard {
+                    active: Arc::clone(active),
+                })
+            }
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn accept_or_reject(
+    mut stream: TcpStream,
+    state: &Arc<Mutex<ViewerState>>,
+    active_conns: &Arc<AtomicUsize>,
+    max_conns: usize,
+    request_deadline: Duration,
+) {
+    let Some(guard) = try_acquire_connection(active_conns, max_conns) else {
+        let _ = stream.set_nonblocking(false);
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+        let _ = HttpResponse::error(503, "Service Unavailable", "connection limit reached")
+            .write_to(&mut stream, false);
+        return;
+    };
+    let st = Arc::clone(state);
+    thread::spawn(move || {
+        let _guard = guard;
+        serve_connection(stream, st, request_deadline);
+    });
+}
+
+fn serve_connection(
+    stream: TcpStream,
+    state: Arc<Mutex<ViewerState>>,
+    request_deadline: Duration,
+) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(request_deadline));
+    let _ = stream.set_write_timeout(Some(request_deadline));
     let _ = stream.set_nodelay(true);
 
     let Ok(mut write_stream) = stream.try_clone() else {
         return;
     };
-    serve_http_io(stream, &mut write_stream, &state);
+    let Ok(timeout_handle) = stream.try_clone() else {
+        return;
+    };
+    serve_http_io(
+        stream,
+        &mut write_stream,
+        &state,
+        Some(request_deadline),
+        |rem| {
+            let clamped = rem.max(Duration::from_millis(1));
+            let _ = timeout_handle.set_read_timeout(Some(clamped));
+        },
+    );
 }
 
 /// Running background handle returned by [`ViewerServer::spawn`].
@@ -684,6 +923,9 @@ pub struct ViewerServer {
     listener: TcpListener,
     addr: SocketAddr,
     state: Arc<Mutex<ViewerState>>,
+    active_conns: Arc<AtomicUsize>,
+    max_conns: usize,
+    request_deadline: Duration,
 }
 
 impl ViewerServer {
@@ -714,9 +956,20 @@ impl ViewerServer {
         diff_path: Option<PathBuf>,
     ) -> Result<Self, ViewerError> {
         let mut diff_opts = DiffOpts::default();
-        if let Some(d) = diff.as_ref() {
-            if primary.meta().is_live_trace != d.meta().is_live_trace {
+        let mut diff_sim_times = Vec::new();
+        if let Some(d) = diff.as_mut() {
+            if primary.meta().is_live_trace != d.meta().is_live_trace
+                || primary.meta().tick_rate_hz != d.meta().tick_rate_hz
+                || primary.tick_range() != d.tick_range()
+            {
                 diff_opts.align_by_sim_t = true;
+            }
+            let dn = d.total_ticks();
+            diff_sim_times.reserve(dn as usize);
+            for i in 0..dn {
+                if let Ok(f) = d.frame_by_index(i) {
+                    diff_sim_times.push(f.sim_t);
+                }
             }
         }
         let divergence_summary = if let Some(d) = diff.as_mut() {
@@ -734,6 +987,7 @@ impl ViewerServer {
         let state = Arc::new(Mutex::new(ViewerState {
             primary,
             diff,
+            diff_sim_times,
             replay_path,
             diff_path,
             assets_dir,
@@ -745,6 +999,9 @@ impl ViewerServer {
             listener,
             addr,
             state,
+            active_conns: Arc::new(AtomicUsize::new(0)),
+            max_conns: MAX_CONCURRENT_CONNECTIONS,
+            request_deadline: DEFAULT_REQUEST_DEADLINE,
         })
     }
 
@@ -752,11 +1009,32 @@ impl ViewerServer {
         self.addr
     }
 
+    /// Overrides the per-request header deadline (primarily for slow-client testing).
+    pub fn with_request_deadline(mut self, deadline: Duration) -> Self {
+        self.request_deadline = deadline;
+        self
+    }
+
+    /// Overrides the concurrent connection cap (primarily for backpressure testing).
+    pub fn with_max_connections(mut self, max_conns: usize) -> Self {
+        self.max_conns = max_conns.max(1);
+        self
+    }
+
     /// Executes one or more raw HTTP/1.1 requests through the exact server parser, security
     /// filters, router, and response serializer without requiring an OS loopback socket connect.
     pub fn dispatch_raw_http(&self, raw_request: &[u8]) -> Vec<u8> {
+        self.dispatch_raw_http_reader(Cursor::new(raw_request), Some(self.request_deadline))
+    }
+
+    /// Executes raw HTTP/1.1 traffic from an arbitrary [`Read`] source with an explicit header deadline.
+    pub fn dispatch_raw_http_reader<R: Read>(
+        &self,
+        reader: R,
+        deadline: Option<Duration>,
+    ) -> Vec<u8> {
         let mut out = Vec::new();
-        serve_http_io(Cursor::new(raw_request), &mut out, &self.state);
+        serve_http_io(reader, &mut out, &self.state, deadline, |_| {});
         out
     }
 
@@ -764,10 +1042,13 @@ impl ViewerServer {
     pub fn run_blocking(self) -> Result<(), ViewerError> {
         for incoming in self.listener.incoming() {
             match incoming {
-                Ok(stream) => {
-                    let st = Arc::clone(&self.state);
-                    thread::spawn(move || serve_connection(stream, st));
-                }
+                Ok(stream) => accept_or_reject(
+                    stream,
+                    &self.state,
+                    &self.active_conns,
+                    self.max_conns,
+                    self.request_deadline,
+                ),
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(ViewerError::Io(e)),
             }
@@ -783,13 +1064,19 @@ impl ViewerServer {
         let stop_bg = Arc::clone(&stop);
         let listener = self.listener;
         let state = self.state;
+        let active_conns = self.active_conns;
+        let max_conns = self.max_conns;
+        let request_deadline = self.request_deadline;
         let join = thread::spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        let st = Arc::clone(&state);
-                        thread::spawn(move || serve_connection(stream, st));
-                    }
+                    Ok((stream, _)) => accept_or_reject(
+                        stream,
+                        &state,
+                        &active_conns,
+                        max_conns,
+                        request_deadline,
+                    ),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }

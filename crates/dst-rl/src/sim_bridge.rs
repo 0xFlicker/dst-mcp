@@ -11,6 +11,7 @@
 //!    `ag_lua_runtime.lua`, and `MapOracle` (`LuaMobileUNetOracle` / `HttpMapUNetOracle`) against
 //!    real `dst_sim::Simulation` instances with optional `DSTRPL01` `.dstreplay` export.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,16 +24,42 @@ use serde_json::Value as JsonValue;
 
 use crate::error::RlError;
 use crate::latency::{
-    clamp_click_to_range, translate_ag_action, translate_combat_action, ClientRpc, LatencyConfig,
-    ObsDelayRing, RpcDelayQueue,
+    clamp_click_to_range, try_translate_ag_action, try_translate_combat_action, ClientRpc,
+    LatencyConfig, ObsDelayRing, RpcDelayQueue,
 };
 use crate::lua_policy::{AgLuaPolicy, CombatLuaPolicy};
 use crate::map_oracle::{MapOracle, MapPredictRequest, VisitedBranch};
 use crate::zero_cheat::{
     ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem, ClientInventorySnap,
-    ClientLootSnap, ClientPlayerSnap, ClientWorldEnv, LocalObstacle, ZeroCheatView,
-    DEFAULT_ENTITY_OBS_RANGE,
+    ClientLootSnap, ClientPlayerSnap, ClientWitnessedPoi, ClientWorldEnv, LocalObstacle,
+    ZeroCheatView, DEFAULT_ENTITY_OBS_RANGE,
 };
+
+/// Client-side memory of static POIs that Wilson actually observed within client vision range
+/// on a revealed tile (`F-004`). Never consults authoritative server entity tables outside current
+/// client vision and never updates out-of-sight moving entities.
+#[derive(Clone, Debug, Default)]
+pub struct WitnessedPoiMemory {
+    static_pois: BTreeSet<(u16, u16, String)>,
+}
+
+impl WitnessedPoiMemory {
+    pub fn record(&mut self, tx: u16, ty: u16, prefab: String) {
+        self.static_pois.insert((tx, ty, prefab));
+    }
+
+    pub fn len(&self) -> usize {
+        self.static_pois.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.static_pois.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.static_pois.clear();
+    }
+}
 
 /// Summary metrics returned by [`run_combat_sim_trial`] and [`run_ag_sim_trial`].
 #[derive(Clone, Debug)]
@@ -241,14 +268,29 @@ fn client_can_build(builder: &Table, recipe_name: &str) -> bool {
 /// # Anti-Cheat Guarantees
 /// - Only reads Wilson's own replicated state (position, velocity, vitals, equipment, inventory,
 ///   craftability, own animation, own light exposure).
+/// - Excludes `Entity:Hide()` (`!rec.visible`), `INLIMBO`, and `CLASSIFIED` entities before any
+///   actor record or POI is produced (`F-004`).
 /// - Every nearby entity is filtered through [`ZeroCheatView::can_see_point`] (`CanEntitySeeTarget`
 ///   darkness/vision formula) and truncated to [`DEFAULT_ENTITY_OBS_RANGE`] (`48.0u`).
+/// - Reads `is_targeting_player` exclusively from `replica.combat:GetTarget()`, never falling back
+///   to authoritative `components.combat.target` (`F-005`).
 /// - **NEVER** reads mob `components.health`, combat cooldowns, internal StateGraph names/timers,
-///   or Brain state.
-/// - `revealed_tiles` and `witnessed_pois` are gated strictly by `st.map_explorer.is_tile_revealed`.
+///   Brain state, or raw `sim.hydrated_entities()`.
+/// - `revealed_tiles` and `witnessed_pois` are gated strictly by `st.map_explorer.is_tile_seeable`
+///   and actual client entity visibility (`F-004`).
 pub fn extract_zero_cheat_view(
     sim: &Simulation,
     player_guid: Guid,
+) -> Result<ZeroCheatView, RlError> {
+    extract_zero_cheat_view_with_memory(sim, player_guid, None)
+}
+
+/// Same as [`extract_zero_cheat_view`], optionally updating and merging a client-side
+/// [`WitnessedPoiMemory`] of static POIs that Wilson actually saw inside vision range.
+pub fn extract_zero_cheat_view_with_memory(
+    sim: &Simulation,
+    player_guid: Guid,
+    mut poi_memory: Option<&mut WitnessedPoiMemory>,
 ) -> Result<ZeroCheatView, RlError> {
     let lua = sim.host().lua();
     let ents_tbl: Table = lua.globals().raw_get("Ents")?;
@@ -518,16 +560,24 @@ pub fn extract_zero_cheat_view(
     }
 
     // Collect client-visible entities within DEFAULT_ENTITY_OBS_RANGE (48.0u) in deterministic GUID order.
+    // F-004: Strictly exclude hidden (`!r.visible`), limbo (`r.in_limbo` / `INLIMBO`), and `CLASSIFIED` entities.
     let range_sq = DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE;
     let mut guids: Vec<Guid> = st
         .entities
         .iter_valid()
         .filter(|r| {
             r.guid != player_guid
+                && r.valid
+                && r.visible
+                && !r.in_limbo
                 && r.has_transform
                 && r.parent.is_none()
                 && !has_tag_fast(&st, &r.tags, "INLIMBO")
-                && !matches!(r.prefab.as_str(), "world" | "forest" | "cave")
+                && !has_tag_fast(&st, &r.tags, "CLASSIFIED")
+                && !matches!(
+                    r.prefab.as_str(),
+                    "world" | "forest" | "cave" | "forest_network" | "cave_network" | "shard_network"
+                )
         })
         .map(|r| r.guid)
         .collect();
@@ -540,7 +590,7 @@ pub fn extract_zero_cheat_view(
     let mut shadows = Vec::new();
     let mut tentacles = Vec::new();
     let mut local_obstacles = Vec::new();
-    let mut world_pois: Vec<(Vec3, String)> = Vec::new();
+    let mut witnessed_poi_set: BTreeSet<(u16, u16, String)> = BTreeSet::new();
 
     for g in guids {
         let Some(rec) = st.entities.get(g) else {
@@ -548,12 +598,7 @@ pub fn extract_zero_cheat_view(
         };
         let pos = st.entities.world_position(g);
 
-        // Collect all valid world entities as POI candidates; MapExplorer fog gating inside
-        // `collect_fog_gated_map_state` filters out every unrevealed tile!
-        if !rec.prefab.is_empty() {
-            world_pois.push((pos, rec.prefab.clone()));
-        }
-
+        // F-004: Distance and darkness visibility MUST gate ALL actor records AND witnessed POIs.
         if pos.dist_sq_xz(player_pos) > range_sq {
             continue;
         }
@@ -616,14 +661,16 @@ pub fn extract_zero_cheat_view(
         let has_combat = has_tag_fast(&st, &rec.tags, "_combat");
         let is_inv_item = has_tag_fast(&st, &rec.tags, "_inventoryitem");
 
-        // Client-replicated combat target (`replica.combat:GetTarget() == ThePlayer` in DST).
+        // F-005: Client-replicated combat target ONLY (`replica.combat:GetTarget() == ThePlayer`).
+        // Uses `Table::get` (invoking `replica_mt.__index`) and NEVER consults authoritative
+        // `components.combat.target` when replica is absent or nil.
         let is_targeting_player = if let (Some(p_inst), Ok(ent_inst)) =
             (player_lua_inst.as_ref(), ents_tbl.raw_get::<Table>(g.0))
         {
             ent_inst
                 .raw_get::<Table>("replica")
                 .ok()
-                .and_then(|rep| rep.raw_get::<Table>("combat").ok())
+                .and_then(|rep| rep.get::<Table>("combat").ok())
                 .and_then(|rc| {
                     rc.get::<mlua::Function>("GetTarget")
                         .ok()
@@ -633,18 +680,30 @@ pub fn extract_zero_cheat_view(
                     mlua::Value::Table(t) => t.raw_get::<u32>("GUID").ok(),
                     _ => None,
                 })
-                .or_else(|| {
-                    ent_inst
-                        .raw_get::<Table>("components")
-                        .ok()
-                        .and_then(|c| c.raw_get::<Table>("combat").ok())
-                        .and_then(|cb| cb.raw_get::<Table>("target").ok())
-                        .and_then(|t| t.raw_get::<u32>("GUID").ok())
-                })
                 .is_some_and(|tguid| tguid == p_inst.raw_get::<u32>("GUID").unwrap_or(0))
         } else {
             false
         };
+
+        // F-004: Record client-witnessed POI ONLY for currently visible entities standing on a
+        // seeable tile. Static non-mobile POIs are optionally persisted in `WitnessedPoiMemory`.
+        if !prefab.is_empty() {
+            let (tx, ty) = st.map.point_to_tile_xy(pos.x, pos.z);
+            if st.map_explorer.is_tile_seeable(tx, ty) {
+                let tx_u16 = tx as u16;
+                let ty_u16 = ty as u16;
+                witnessed_poi_set.insert((tx_u16, ty_u16, prefab.clone()));
+                let is_mobile_actor = has_combat
+                    || is_known_mob_prefab(&prefab)
+                    || is_shadow_prefab(&prefab)
+                    || is_tentacle_prefab(&prefab);
+                if !is_mobile_actor {
+                    if let Some(mem) = poi_memory.as_deref_mut() {
+                        mem.record(tx_u16, ty_u16, prefab.clone());
+                    }
+                }
+            }
+        }
 
         let mut public_tags = Vec::new();
         for t in ["hostile", "monster", "epic", "shadowcreature", "pillar", "workable"] {
@@ -741,24 +800,25 @@ pub fn extract_zero_cheat_view(
         }
     }
 
-    // Fog-gated MapExplorer revealed tiles + witnessed POIs (ZERO unrevealed leakage!).
-    // Includes both active Lua entities and loaded static save/.npz POI records; every single
-    // candidate is strictly filtered through `st.map_explorer.is_tile_revealed`.
-    let mut poi_refs: Vec<(Vec3, &str)> = world_pois
-        .iter()
-        .map(|(pos, pf)| (*pos, pf.as_str()))
-        .collect();
-    for he in sim.hydrated_entities() {
-        if !he.prefab.is_empty() {
-            poi_refs.push((he.pos, he.prefab.as_str()));
-        }
-    }
-    let (revealed_tiles, witnessed_pois) = ZeroCheatView::collect_fog_gated_map_state(
+    // Fog-gated MapExplorer revealed tiles (ZERO unrevealed leakage, ZERO raw hydrated_entities,
+    // ZERO out-of-vision live positions — `F-004`).
+    let (revealed_tiles, _) = ZeroCheatView::collect_fog_gated_map_state(
         &st.map,
         &st.roads,
         &st.map_explorer,
-        &poi_refs,
+        &[],
     );
+    if let Some(mem) = poi_memory.as_deref() {
+        for &(tx, ty, ref pf) in &mem.static_pois {
+            if st.map_explorer.is_tile_seeable(i32::from(tx), i32::from(ty)) {
+                witnessed_poi_set.insert((tx, ty, pf.clone()));
+            }
+        }
+    }
+    let witnessed_pois: Vec<ClientWitnessedPoi> = witnessed_poi_set
+        .into_iter()
+        .map(|(tx, ty, prefab)| ClientWitnessedPoi { tx, ty, prefab })
+        .collect();
 
     let clr16 = ZeroCheatView::compute_clr16(&st.map, player_pos.x, player_pos.z, &local_obstacles);
     let clr8 = ZeroCheatView::clr8_from_clr16(&clr16);
@@ -968,6 +1028,8 @@ pub fn run_combat_sim_trial(
     let player_start_hp = init_view.player.hp;
     let player_start_pos = [init_view.player.x, init_view.player.z];
     let visible_mobs_start = init_view.mobs.len();
+    obs_ring.push(sim.tick(), init_view.clone());
+    let mut latest_live_view = init_view;
 
     let mut rpcs_enqueued = 0usize;
     let mut rpcs_delivered = 0usize;
@@ -978,17 +1040,26 @@ pub fn run_combat_sim_trial(
     let mut due_buf = Vec::new();
 
     for _ in 0..steps {
-        let view = extract_zero_cheat_view(sim, player_guid)?;
-        if !view.player.alive || view.player.is_ghost {
+        if !latest_live_view.player.alive || latest_live_view.player.is_ghost {
             break;
         }
-        let obs = obs_ring.push_and_read(view);
+        let cur_tick = sim.tick();
+        let obs = obs_ring
+            .read_at(cur_tick)
+            .cloned()
+            .unwrap_or_else(|| latest_live_view.clone());
         let dec = policy.step_frame(&obs, &recent_rpcs)?;
         lat_sum += dec.latency_ms;
         steps_run += 1;
 
-        let cur_tick = sim.tick();
-        let rpc_batch = translate_combat_action(dec.move_dir, dec.verb, &obs);
+        // F-014: Preserve policy-selected `target_id`/`loot_target_id` verified against `obs`.
+        let rpc_batch = try_translate_combat_action(
+            dec.move_dir,
+            dec.verb,
+            dec.target_id.as_deref(),
+            dec.loot_target_id.as_deref(),
+            &obs,
+        )?;
         recent_rpcs.clear();
         for rpc in rpc_batch {
             let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
@@ -1006,6 +1077,9 @@ pub fn run_combat_sim_trial(
             }
             sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
             ticks_run += 1;
+            // F-009: Timestamp and record snapshots on EVERY simulation tick.
+            latest_live_view = extract_zero_cheat_view(sim, player_guid)?;
+            obs_ring.push(sim.tick(), latest_live_view.clone());
         }
     }
 
@@ -1059,6 +1133,8 @@ pub fn run_ag_sim_trial(
     let player_start_hp = init_view.player.hp;
     let player_start_pos = [init_view.player.x, init_view.player.z];
     let visible_mobs_start = init_view.mobs.len();
+    obs_ring.push(sim.tick(), init_view.clone());
+    let mut latest_live_view = init_view;
 
     let mut rpcs_enqueued = 0usize;
     let mut rpcs_delivered = 0usize;
@@ -1070,11 +1146,14 @@ pub fn run_ag_sim_trial(
     let mut due_buf = Vec::new();
 
     for _ in 0..steps {
-        let view = extract_zero_cheat_view(sim, player_guid)?;
-        if !view.player.alive || view.player.is_ghost {
+        if !latest_live_view.player.alive || latest_live_view.player.is_ghost {
             break;
         }
-        let obs = obs_ring.push_and_read(view);
+        let cur_tick = sim.tick();
+        let obs = obs_ring
+            .read_at(cur_tick)
+            .cloned()
+            .unwrap_or_else(|| latest_live_view.clone());
         if AgLuaPolicy::check_overlap_threat(&obs) {
             overlap_threat_steps += 1;
         }
@@ -1082,8 +1161,7 @@ pub fn run_ag_sim_trial(
         lat_sum += dec.latency_ms;
         steps_run += 1;
 
-        let cur_tick = sim.tick();
-        let rpc_batch = translate_ag_action(dec.move_dir, dec.verb, &obs);
+        let rpc_batch = try_translate_ag_action(dec.move_dir, dec.verb, &obs)?;
         recent_rpcs.clear();
         for rpc in rpc_batch {
             let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
@@ -1101,6 +1179,9 @@ pub fn run_ag_sim_trial(
             }
             sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
             ticks_run += 1;
+            // F-009: Timestamp and record snapshots on EVERY simulation tick.
+            latest_live_view = extract_zero_cheat_view(sim, player_guid)?;
+            obs_ring.push(sim.tick(), latest_live_view.clone());
         }
     }
 
@@ -1152,14 +1233,23 @@ pub fn run_mapunet_sim_trial(
     let replan_every = replan_every_steps.max(1);
     let shard = sim.world_summary().shard;
 
+    let (map_w, map_h) = {
+        let st = sim.host().state().borrow();
+        (st.map.width, st.map.height)
+    };
+
     // Step 1 initial tick so `MapExplorer::reveal_area(spawn, 30.0)` populates Wilson's spawn vision.
     sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
 
-    let init_view = extract_zero_cheat_view(sim, player_guid)?;
+    let mut poi_memory = WitnessedPoiMemory::default();
+    let init_view = extract_zero_cheat_view_with_memory(sim, player_guid, Some(&mut poi_memory))?;
     let revealed_tiles_start = init_view.revealed_tiles.len();
     let player_start_pos = [init_view.player.x, init_view.player.z];
 
     let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
+    obs_ring.push(sim.tick(), init_view.clone());
+    let mut latest_live_view = init_view;
     let mut visited_branches: Vec<VisitedBranch> = Vec::new();
     let mut last_backend = String::new();
     let mut last_shard = String::new();
@@ -1169,20 +1259,22 @@ pub fn run_mapunet_sim_trial(
     let mut due_buf = Vec::new();
 
     for step in 0..steps {
-        let view = extract_zero_cheat_view(sim, player_guid)?;
+        let cur_tick = sim.tick();
+        // F-009: Deliver sim-tick-delayed observation for exploration too!
+        let obs = obs_ring
+            .read_at(cur_tick)
+            .cloned()
+            .unwrap_or_else(|| latest_live_view.clone());
         if step % replan_every == 0 || last_top_frontier.is_none() {
-            let req = {
-                let st = sim.host().state().borrow();
-                MapPredictRequest::from_zero_cheat(
-                    shard,
-                    &st.map,
-                    &st.map_explorer,
-                    &view,
-                    vec![target.to_owned()],
-                )
-                .with_visited_branches(visited_branches.clone())
-                .with_top_k(5)
-            };
+            let req = MapPredictRequest::from_delayed_view(
+                shard,
+                map_w,
+                map_h,
+                &obs,
+                vec![target.to_owned()],
+            )
+            .with_visited_branches(visited_branches.clone())
+            .with_top_k(5);
             let resp = oracle.predict(&req)?;
             oracle_queries += 1;
             last_backend = resp.backend.clone();
@@ -1196,10 +1288,9 @@ pub fn run_mapunet_sim_trial(
             }
         }
 
-        let cur_tick = sim.tick();
         if let Some([fx, fz]) = last_top_frontier {
-            let dx = fx - view.player.x;
-            let dz = fz - view.player.z;
+            let dx = fx - obs.player.x;
+            let dz = fz - obs.player.z;
             let dist = dx.hypot(dz);
             if dist > 1.5 {
                 rpc_queue.enqueue(
@@ -1231,10 +1322,13 @@ pub fn run_mapunet_sim_trial(
             }
             sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
             ticks_run += 1;
+            latest_live_view =
+                extract_zero_cheat_view_with_memory(sim, player_guid, Some(&mut poi_memory))?;
+            obs_ring.push(sim.tick(), latest_live_view.clone());
         }
     }
 
-    let end_view = extract_zero_cheat_view(sim, player_guid)?;
+    let end_view = extract_zero_cheat_view_with_memory(sim, player_guid, Some(&mut poi_memory))?;
     let player_end_pos = [end_view.player.x, end_view.player.z];
     let travel_distance_u = (player_end_pos[0] - player_start_pos[0])
         .hypot(player_end_pos[1] - player_start_pos[1]);
@@ -1595,21 +1689,33 @@ pub fn spawn_mapunet_sim_world(
 
     let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
     let spawn = sim.world_summary().spawn_pos;
+    let is_caves = matches!(sim.world_summary().shard, ShardKind::Caves);
     let wilson_guid: u32 = sim
         .host()
         .lua()
         .load(
             r#"
-            local sx, sz = ...
+            local sx, sz, is_caves = ...
             local w = SpawnPrefab("wilson")
             assert(w, "failed to spawn wilson")
             w.Transform:SetPosition(sx, 0, sz)
             table.insert(AllPlayers, w)
             ThePlayer = w
+            -- #61 Bug #2: Equip a lit lantern in Caves exploration so Charlie does not kill Wilson.
+            if is_caves then
+                local lantern = SpawnPrefab("lantern")
+                if lantern then
+                    w.components.inventory:GiveItem(lantern)
+                    w.components.inventory:Equip(lantern)
+                    if lantern.components.machine and not lantern.components.machine:IsOn() then
+                        lantern.components.machine:TurnOn()
+                    end
+                end
+            end
             return w.GUID
             "#,
         )
-        .call((spawn.x as f64, spawn.z as f64))?;
+        .call((spawn.x as f64, spawn.z as f64, is_caves))?;
 
     let pg = Guid(wilson_guid);
     sim.set_player_guid(Some(pg));

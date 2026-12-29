@@ -1077,3 +1077,234 @@ fn test_sibling_combat_arenas_dstca001_when_present() {
         false
     ));
 }
+
+// =========================================================================
+// 9. Round 1 Codex Regression Tests (F-016, F-031..F-036, F-038)
+// =========================================================================
+
+#[test]
+fn test_f016_f031_save_clock_validation_and_dimension_guards() {
+    // F-031: oversized dimensions or missing map.tiles rejected BEFORE allocating huge grids.
+    let huge_lua = br#"
+        local tablefunctions = {}
+        tablefunctions["map_fn"] = function()
+            return { prefab="forest", width=999999, height=999999 }
+        end
+        return {}
+    "#;
+    assert!(parse_dst_save_bytes(huge_lua, None, None, PopulationMode::FullWorld).is_err());
+
+    let missing_tiles_lua = br#"
+        local tablefunctions = {}
+        tablefunctions["map_fn"] = function()
+            return { prefab="forest", width=64, height=64 }
+        end
+        return {}
+    "#;
+    assert!(parse_dst_save_bytes(missing_tiles_lua, None, None, PopulationMode::FullWorld).is_err());
+
+    // F-016: night winter snapshot preserves clock, segs, fullmoon, season, weather, and dark ambient.
+    let grid = vec![world_tiles::GRASS; 16];
+    let tiles_b64 = save_codec::encode_vrsn_u16_grid(&grid);
+    let night_save = format!(
+        r#"
+        local tablefunctions = {{}}
+        tablefunctions["map_fn"] = function()
+            return {{ prefab="forest", width=4, height=4, tiles="{tiles_b64}" }}
+        end
+        tablefunctions["world_network_fn"] = function()
+            return {{ persistdata={{
+                clock={{ cycles=12, phase="night", totaltimeinphase=180, remainingtimeinphase=95.5, mooomphasecycle=3, segs={{ day=5, dusk=5, night=6 }} }},
+                seasons={{ season="winter", elapseddaysinseason=7, remainingdaysinseason=8 }},
+                weather={{ moisture=42.5, wetness=10.0, preciptype="snow", temperature=-8.5, snowlevel=0.75 }}
+            }} }}
+        end
+        return {{}}
+        "#
+    );
+    let parsed = parse_dst_save_bytes(
+        night_save.as_bytes(),
+        None,
+        Some(ShardKind::Surface),
+        PopulationMode::FullWorld,
+    )
+    .unwrap();
+    let loaded = parsed.into_loaded_world();
+    let clk = loaded.clock.as_ref().expect("clock preserved on LoadedWorld");
+    assert_eq!(clk.cycles, 12);
+    assert_eq!(clk.phase, "night");
+    assert!(clk.is_night() && !clk.is_fullmoon);
+    assert_eq!((clk.segs_day, clk.segs_dusk, clk.segs_night), (5, 5, 6));
+    assert_eq!(clk.season, "winter");
+    assert_eq!(clk.precip_type, "snow");
+    assert!((clk.moisture - 42.5).abs() < 1e-4);
+    assert_eq!(loaded.lights.get_ambient_colour(), [0.0, 0.0, 0.0]);
+
+    // Unsupported phase rejected explicitly.
+    let bad_phase = night_save.replace(r#"phase="night""#, r#"phase="eclipse_invalid""#);
+    assert!(parse_dst_save_bytes(bad_phase.as_bytes(), None, None, PopulationMode::FullWorld).is_err());
+}
+
+#[test]
+fn test_f032_save_codec_bounded_decompression() {
+    let payload = vec![b'A'; 4096];
+    let klei = save_codec::encode_klei_zlib(&payload).unwrap();
+    // Bounded limit smaller than declared raw_len rejected before allocation.
+    assert!(dst_world::decode_klei_zlib_bounded(&klei, 1024).is_err());
+    // Tampered header declaring smaller raw_len than actual zlib output rejected during streaming read.
+    let mut tampered = klei.clone();
+    tampered[8..12].copy_from_slice(&100u32.to_le_bytes());
+    assert!(save_codec::decode_klei_zlib(&tampered).is_err());
+    // Exact limit succeeds.
+    assert_eq!(dst_world::decode_klei_zlib_bounded(&klei, 4096).unwrap().len(), 4096);
+}
+
+#[test]
+fn test_f033_npz_rejects_truncated_biomes_and_pois() {
+    use std::io::Write;
+    let tmp = std::env::temp_dir().join("dst_world_f033_truncated.npz");
+    let make_npy = |descr: &str, shape: &str, payload: &[u8]| -> Vec<u8> {
+        let mut hdr = format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape}, }}");
+        while (10 + hdr.len() + 1) % 16 != 0 {
+            hdr.push(' ');
+        }
+        hdr.push('\n');
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\x93NUMPY\x01\x00");
+        out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    };
+    let file = std::fs::File::create(&tmp).unwrap();
+    let mut zw = zip::ZipWriter::new(file);
+    let opts = zip::write::SimpleFileOptions::default();
+    let write_entry = |zw: &mut zip::ZipWriter<std::fs::File>, name: &str, bytes: &[u8]| {
+        zw.start_file(name, opts).unwrap();
+        zw.write_all(bytes).unwrap();
+    };
+    write_entry(&mut zw, "shard.npy", &make_npy("|S7", "()", b"surface"));
+    write_entry(
+        &mut zw,
+        "taxonomy_hash.npy",
+        &make_npy("|S16", "()", TAXONOMY_HASH.as_bytes()),
+    );
+    write_entry(&mut zw, "width.npy", &make_npy("<i4", "()", &4i32.to_le_bytes()));
+    write_entry(&mut zw, "height.npy", &make_npy("<i4", "()", &4i32.to_le_bytes()));
+    write_entry(&mut zw, "tiles.npy", &make_npy("<u2", "(4, 4)", &[0u8; 32]));
+    write_entry(&mut zw, "roads_packed.npy", &make_npy("|u1", "(2,)", &[0u8; 2]));
+    // Deliberately truncated biomes_packed (claims shape (17, 2) = 34 bytes, supplies only 5 bytes!).
+    write_entry(&mut zw, "biomes_packed.npy", &make_npy("|u1", "(17, 2)", &[0u8; 5]));
+    write_entry(&mut zw, "poi_coords.npy", &make_npy("<i2", "(1, 3)", &[0u8; 6]));
+    write_entry(&mut zw, "spawn_tiles.npy", &make_npy("<i2", "(1, 2)", &[0u8; 4]));
+    zw.finish().unwrap();
+
+    let err = NpzMapData::load(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+    assert!(err.is_err(), "truncated biomes_packed must return Err, not panic");
+}
+
+#[test]
+fn test_f034_f038_road_corridor_budget_and_authoritative_subtile_mask() {
+    // F-034: huge/non-finite road coordinates rejected/clamped and long diagonal completes quickly.
+    let mut roads = RoadManager::new();
+    roads.begin_road();
+    roads.add_control_point(f32::NAN, 0.0);
+    roads.add_control_point(1e9, 1e9);
+    roads.add_control_point(-2000.0, -2000.0);
+    roads.add_control_point(2000.0, 2000.0);
+    roads.generate_vb(4, 2.0, 3.0, 0.5, 1.0, 0.5, true);
+    roads.generate_quad_tree();
+    assert!(roads.is_on_spline_road(0.0, 0.0));
+    assert!(!roads.is_on_spline_road(0.0, 50.0));
+
+    // F-038: subtile road mask is authoritative within its coverage — unmarked subtile cell inside
+    // a coarse WORLD_TILES::ROAD tile must return false!
+    let mut map = WorldMap::new(16, 16, world_tiles::ROAD);
+    let mut passable_grid = [u64::MAX; 64];
+    let mut road_grid = [0u64; 64];
+    // Mark ONLY cell (32, 32) => world x in [0, 1), z in [0, 1) as road.
+    road_grid[32] = 1u64 << 32;
+    passable_grid[0] = u64::MAX;
+    map.subtile_override = Some(dst_world::SubtileArenaMask {
+        origin_x: -32.0,
+        origin_z: -32.0,
+        grid_res: 1.0,
+        dim: 64,
+        passable_grid,
+        road_grid,
+        web_grid: [0u64; 64],
+    });
+    let rm = RoadManager::new();
+    assert!(rm.is_on_road(&map, 0.5, 0.5), "marked subtile cell must be on road");
+    assert!(
+        !rm.is_on_road(&map, 1.5, 0.5),
+        "adjacent unmarked subtile cell sharing coarse ROAD tile must NOT fall through to coarse ROAD"
+    );
+}
+
+#[test]
+fn test_f035_tile_group_parent_cycles_and_deep_chain_safe() {
+    let mut mgr = TileGroupManager::empty();
+    // Forward parent reference rejected by try_add_tile_group and stripped by add_tile_group.
+    assert!(mgr.try_add_tile_group(Some(99)).is_err());
+    let g0 = mgr.add_tile_group(Some(1)); // forward ref to 1 -> stripped to None
+    let g1 = mgr.add_tile_group(Some(g0));
+    // Must not infinitely recurse / stack overflow for absent tile.
+    assert!(!mgr.contains(g1, 999));
+    mgr.add_valid_tile(g0, 42);
+    assert!(mgr.contains(g1, 42));
+
+    // Deep chain (512 levels) works iteratively without stack overflow.
+    let mut cur = g0;
+    for _ in 0..512 {
+        cur = mgr.add_tile_group(Some(cur));
+    }
+    assert!(mgr.contains(cur, 42));
+    assert!(!mgr.contains(cur, 999));
+}
+
+#[test]
+fn test_f036_pathfinder_avoids_wide_creep_in_direct_and_smoothed_paths() {
+    let map = WorldMap::new(32, 32, world_tiles::GRASS);
+    let mut creep = GroundCreep::new(32, 32);
+    // Place a wide spider web band centered at (0, 0) radius 5.5u directly between (-10, 0) and (+10, 0).
+    creep.upsert_circle(CreepCircle {
+        guid: Guid(500),
+        x: 0.0,
+        z: 0.0,
+        radius: 5.5,
+        spawner_guid: None,
+    });
+    let mut pf = Pathfinder::new(32, 32);
+    let start = Vec3::new(-10.0, 0.0, 0.0);
+    let goal = Vec3::new(10.0, 0.0, 0.0);
+
+    // Default caps (ignore_creep = false): must detour AROUND the web instead of cutting straight through!
+    let h_avoid = pf.submit_search(&map, &creep, start, goal, PathCaps::default());
+    assert_eq!(pf.status(h_avoid), STATUS_FOUNDPATH);
+    let path_avoid = pf.result(h_avoid).unwrap();
+    assert!(
+        path_avoid.len() > 2,
+        "must detour around wide creep instead of taking direct 2-point straight shortcut: {path_avoid:?}"
+    );
+    let max_abs_z = path_avoid.iter().map(|p| p.z.abs()).fold(0.0f32, f32::max);
+    assert!(
+        max_abs_z > 4.5,
+        "smoothed detour must skirt outside creep circle (max |z|={max_abs_z:.2})"
+    );
+
+    // With ignore_creep = true: direct 2-point straight shortcut is allowed!
+    let h_ignore = pf.submit_search(
+        &map,
+        &creep,
+        start,
+        goal,
+        PathCaps {
+            ignore_creep: true,
+            ..PathCaps::default()
+        },
+    );
+    assert_eq!(pf.status(h_ignore), STATUS_FOUNDPATH);
+    assert_eq!(pf.result(h_ignore).unwrap().len(), 2);
+}

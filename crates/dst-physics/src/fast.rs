@@ -19,6 +19,8 @@ const BROADPHASE_CELL: f32 = 8.0;
 const INV_BROADPHASE_CELL: f32 = 1.0 / BROADPHASE_CELL;
 const WALL_CELL: f32 = 8.0;
 const INV_WALL_CELL: f32 = 1.0 / WALL_CELL;
+/// Small positive contact distance tolerance matching Bullet's `pt.getDistance() <= 0.001f`.
+const CONTACT_TOL: f32 = 0.001;
 /// Small scenes skip broadphase hashing completely for sub-microsecond combat/AG rollouts.
 const BROADPHASE_THRESHOLD: usize = 24;
 
@@ -119,6 +121,29 @@ impl FastBody {
         !matches!(self.shape, CollisionShape::None)
     }
 
+    /// Ground-collision eligibility matching Bullet's `DstOverlapFilterCallback` against the
+    /// `COLLISION_GROUND` static plane (`group = GROUND`, `mask = 0x7FFF_FFFF`).
+    #[inline]
+    fn collides_with_ground(&self) -> bool {
+        self.collides
+            && self.has_shape()
+            && collision::should_collide(self.group, self.eff_mask(), collision::GROUND, 0x7FFF_FFFF)
+    }
+
+    /// Full world-space vertical extent `[y_min, y_max]` of the body's shape.
+    #[inline]
+    fn vertical_bounds(&self) -> (f32, f32) {
+        match self.shape {
+            CollisionShape::Capsule { radius, height } => {
+                (self.pos.y, self.pos.y + 2.0 * radius + height)
+            }
+            CollisionShape::Sphere { radius } => (self.pos.y, self.pos.y + 2.0 * radius),
+            CollisionShape::Cylinder { height, .. } => (self.pos.y, self.pos.y + height),
+            CollisionShape::TriangleMesh { .. } => (self.pos.y, self.pos.y + self.height),
+            CollisionShape::None => (self.pos.y, self.pos.y),
+        }
+    }
+
     /// Ground-aligned vertical core segment `[y_lo, y_hi]` matching Bullet's upright primitives:
     /// - Capsule(r, h): hemisphere centers at `[y + r, y + r + h]`
     /// - Sphere(r): center at `[y + r, y + r]`
@@ -150,12 +175,24 @@ struct RawContact {
     post_b: Vec3,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TriMeshSegment {
+    ax: f32,
+    az: f32,
+    bx: f32,
+    bz: f32,
+    /// Mesh-local vertical span `[min_y, max_y]` of this wall segment.
+    min_y: f32,
+    max_y: f32,
+}
+
 #[derive(Clone, Debug)]
 struct TriMeshCollider {
-    /// Deduplicated 2D wall segments extracted from triangle edges for fast XZ collision.
-    segments: Vec<TileWallSegment>,
+    /// Deduplicated 2D wall segments with mesh-local vertical bounds `[min_y, max_y]`.
+    segments: Vec<TriMeshSegment>,
     max_radius: f32,
-    max_height: f32,
+    min_y: f32,
+    max_y: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -194,7 +231,8 @@ pub struct FastDstPhysics {
     cal: PhysicsCalibration,
     bodies: Vec<FastBody>, // index 0 reserved so BodyHandle(1..) is always non-zero
     free_handles: Vec<u32>,
-    meshes: Vec<TriMeshCollider>,
+    meshes: Vec<Option<TriMeshCollider>>,
+    free_mesh_ids: Vec<u32>,
     tile_walls: FxHashMap<u32, TileWallLayer>,
     contacts_prev: FxHashMap<u64, i32>,
     contacts_curr: FxHashMap<u64, i32>,
@@ -220,6 +258,7 @@ impl FastDstPhysics {
             }],
             free_handles: Vec::new(),
             meshes: Vec::new(),
+            free_mesh_ids: Vec::new(),
             tile_walls: FxHashMap::default(),
             contacts_prev: FxHashMap::default(),
             contacts_curr: FxHashMap::default(),
@@ -231,6 +270,30 @@ impl FastDstPhysics {
 
     pub fn calibration(&self) -> PhysicsCalibration {
         self.cal
+    }
+
+    /// Number of currently allocated live triangle-mesh colliders (bounded via slot reclamation).
+    pub fn live_mesh_count(&self) -> usize {
+        self.meshes.iter().filter(|m| m.is_some()).count()
+    }
+
+    /// Total triangle-mesh arena slot capacity (including reusable freed slots).
+    pub fn mesh_slot_capacity(&self) -> usize {
+        self.meshes.len()
+    }
+
+    fn release_mesh_if_any(&mut self, h: BodyHandle) {
+        let old_mesh_id = self.body(h).and_then(|b| match b.shape {
+            CollisionShape::TriangleMesh { mesh_id } => Some(mesh_id),
+            _ => None,
+        });
+        if let Some(id) = old_mesh_id {
+            if let Some(slot) = self.meshes.get_mut(id as usize) {
+                if slot.take().is_some() {
+                    self.free_mesh_ids.push(id);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -435,7 +498,7 @@ impl FastDstPhysics {
                 }
             } else {
                 // Free dynamics: gravity + unmodified Bullet [0, 1] linear damping!
-                let on_ground = (b.eff_mask() & collision::GROUND) != 0 && b.pos.y <= 0.0 && b.vel.y <= 0.0;
+                let on_ground = b.collides_with_ground() && b.pos.y <= 0.0 && b.vel.y <= 0.0;
                 if !on_ground {
                     b.vel.y += self.cal.gravity_y * sub_dt;
                 }
@@ -454,8 +517,8 @@ impl FastDstPhysics {
             b.pre_vel = b.vel;
             b.pos += b.vel * sub_dt;
 
-            // Ground plane Y = 0
-            if (b.eff_mask() & collision::GROUND) != 0 && b.pos.y <= 0.0 {
+            // Ground plane Y = 0 (respects `collides`, non-zero group, and effective mask)
+            if b.collides_with_ground() && b.pos.y <= 0.0 {
                 b.pos.y = 0.0;
                 if b.vel.y < 0.0 {
                     let e = self.cal.ground_restitution * b.restitution;
@@ -499,7 +562,7 @@ impl FastDstPhysics {
         let mut sub_events: Vec<ContactEvent> = Vec::new();
         let n_pairs = self.candidate_pairs.len();
 
-        for iter in 0..2 {
+        for _iter in 0..2 {
             for p_idx in 0..n_pairs {
                 let (i, j) = self.candidate_pairs[p_idx];
                 let (ga, ma, ima, sh_a) = {
@@ -520,11 +583,11 @@ impl FastDstPhysics {
                 // Handle TriangleMesh vs primitive body
                 match (sh_a, sh_b) {
                     (CollisionShape::TriangleMesh { mesh_id }, _) => {
-                        self.resolve_body_vs_trimesh(j, i, mesh_id as usize, iter == 0, &mut sub_events);
+                        self.resolve_body_vs_trimesh(j, i, mesh_id as usize, &mut sub_events);
                         continue;
                     }
                     (_, CollisionShape::TriangleMesh { mesh_id }) => {
-                        self.resolve_body_vs_trimesh(i, j, mesh_id as usize, iter == 0, &mut sub_events);
+                        self.resolve_body_vs_trimesh(i, j, mesh_id as usize, &mut sub_events);
                         continue;
                     }
                     _ => {}
@@ -537,22 +600,28 @@ impl FastDstPhysics {
                 let dx = self.bodies[i].pos.x - self.bodies[j].pos.x;
                 let dz = self.bodies[i].pos.z - self.bodies[j].pos.z;
                 let dsq = dx * dx + dz * dz;
-                if dsq < min_d * min_d {
+                let contact_d = min_d + CONTACT_TOL;
+                if dsq <= contact_d * contact_d {
                     let d = dsq.sqrt();
                     let (nx, nz) = if d > 1e-6 {
                         (dx / d, dz / d)
                     } else {
                         (1.0, 0.0)
                     };
-                    let pen = min_d - d;
                     let sum_im = ima + imb;
                     let wa = ima / sum_im;
                     let wb = imb / sum_im;
 
-                    self.bodies[i].pos.x += nx * pen * wa;
-                    self.bodies[i].pos.z += nz * pen * wa;
-                    self.bodies[j].pos.x -= nx * pen * wb;
-                    self.bodies[j].pos.z -= nz * pen * wb;
+                    // Apply positional separation only when strictly penetrating; tangent
+                    // contacts (`min_d <= d <= min_d + CONTACT_TOL`) still block approach
+                    // velocity and emit callbacks cleanly across all solver passes.
+                    if d < min_d {
+                        let pen = min_d - d;
+                        self.bodies[i].pos.x += nx * pen * wa;
+                        self.bodies[i].pos.z += nz * pen * wa;
+                        self.bodies[j].pos.x -= nx * pen * wb;
+                        self.bodies[j].pos.z -= nz * pen * wb;
+                    }
 
                     // Normal velocity impulse (smooth sliding for e=0, elastic bounce for e>0)
                     let rvx = self.bodies[i].vel.x - self.bodies[j].vel.x;
@@ -567,7 +636,7 @@ impl FastDstPhysics {
                         self.bodies[j].vel.z -= nz * impulse * wb;
                     }
 
-                    if iter == 0 && (self.bodies[i].has_callback || self.bodies[j].has_callback) {
+                    if self.bodies[i].has_callback || self.bodies[j].has_callback {
                         let ra = self.bodies[i].radius;
                         let rb = self.bodies[j].radius;
                         let pos_a = Vec3::new(
@@ -673,28 +742,40 @@ impl FastDstPhysics {
         dyn_idx: usize,
         mesh_idx: usize,
         mesh_id: usize,
-        emit_cb: bool,
         out_sub: &mut Vec<ContactEvent>,
     ) {
-        if self.bodies[dyn_idx].eff_inv_mass() == 0.0 || mesh_id >= self.meshes.len() {
+        if self.bodies[dyn_idx].eff_inv_mass() == 0.0 {
             return;
         }
         let m_pos = self.bodies[mesh_idx].pos;
         let b_pos = self.bodies[dyn_idx].pos;
-        if b_pos.y > m_pos.y + self.meshes[mesh_id].max_height + self.bodies[dyn_idx].radius {
-            return;
-        }
+        let (b_lo, b_hi) = self.bodies[dyn_idx].vertical_bounds();
         let r = self.bodies[dyn_idx].radius;
-        let max_r = self.meshes[mesh_id].max_radius + r + 0.1;
-        let dsq_c = (b_pos.x - m_pos.x).powi(2) + (b_pos.z - m_pos.z).powi(2);
-        if dsq_c > max_r * max_r {
-            return;
-        }
+        let seg_count = {
+            let Some(mesh) = self.meshes.get(mesh_id).and_then(|m| m.as_ref()) else {
+                return;
+            };
+            let m_lo = m_pos.y + mesh.min_y;
+            let m_hi = m_pos.y + mesh.max_y;
+            if b_hi < m_lo - CONTACT_TOL || b_lo > m_hi + CONTACT_TOL {
+                return;
+            }
+            let max_r = mesh.max_radius + r + 0.1;
+            let dsq_c = (b_pos.x - m_pos.x).powi(2) + (b_pos.z - m_pos.z).powi(2);
+            if dsq_c > max_r * max_r {
+                return;
+            }
+            mesh.segments.len()
+        };
         let mesh_rest = self.bodies[mesh_idx].restitution;
-        let seg_count = self.meshes[mesh_id].segments.len();
         for s_idx in 0..seg_count {
-            let s = self.meshes[mesh_id].segments[s_idx];
-            if b_pos.y > s.height {
+            let s = self.meshes[mesh_id]
+                .as_ref()
+                .expect("validated mesh slot")
+                .segments[s_idx];
+            let s_lo = m_pos.y + s.min_y;
+            let s_hi = m_pos.y + s.max_y;
+            if b_hi < s_lo - CONTACT_TOL || b_lo > s_hi + CONTACT_TOL {
                 continue;
             }
             let ax = m_pos.x + s.ax;
@@ -704,15 +785,16 @@ impl FastDstPhysics {
             if let Some((nx, nz, cx, cz)) =
                 Self::resolve_circle_vs_segment(&mut self.bodies[dyn_idx], ax, az, bx, bz, mesh_rest)
             {
-                if emit_cb && (self.bodies[dyn_idx].has_callback || self.bodies[mesh_idx].has_callback) {
+                if self.bodies[dyn_idx].has_callback || self.bodies[mesh_idx].has_callback {
                     let guid_a = self.bodies[dyn_idx].guid;
                     let guid_b = self.bodies[mesh_idx].guid;
+                    let cy = 0.5 * (b_lo.max(s_lo) + b_hi.min(s_hi));
                     let pos_a = Vec3::new(
                         self.bodies[dyn_idx].pos.x - nx * r,
-                        self.bodies[dyn_idx].pos.y,
+                        cy,
                         self.bodies[dyn_idx].pos.z - nz * r,
                     );
-                    let pos_b = Vec3::new(cx, self.bodies[dyn_idx].pos.y, cz);
+                    let pos_b = Vec3::new(cx, cy, cz);
                     let pre_a = self.bodies[dyn_idx].pre_vel;
                     let pre_b = self.bodies[mesh_idx].pre_vel;
                     let post_a = self.bodies[dyn_idx].vel;
@@ -743,12 +825,14 @@ impl FastDstPhysics {
         out_sub: &mut Vec<ContactEvent>,
     ) {
         let r = self.bodies[idx].radius;
+        let query_r = r + CONTACT_TOL;
         let px = self.bodies[idx].pos.x;
         let pz = self.bodies[idx].pos.z;
-        let min_cx = ((px - r) * INV_WALL_CELL).floor() as i32;
-        let max_cx = ((px + r) * INV_WALL_CELL).floor() as i32;
-        let min_cz = ((pz - r) * INV_WALL_CELL).floor() as i32;
-        let max_cz = ((pz + r) * INV_WALL_CELL).floor() as i32;
+        let (b_lo, b_hi) = self.bodies[idx].vertical_bounds();
+        let min_cx = ((px - query_r) * INV_WALL_CELL).floor() as i32;
+        let max_cx = ((px + query_r) * INV_WALL_CELL).floor() as i32;
+        let min_cz = ((pz - query_r) * INV_WALL_CELL).floor() as i32;
+        let max_cz = ((pz + query_r) * INV_WALL_CELL).floor() as i32;
 
         // Collect candidate segment indices without holding an immutable borrow on self.tile_walls
         let mut seg_ids: SmallVec<[u32; 16]> = SmallVec::new();
@@ -774,7 +858,7 @@ impl FastDstPhysics {
         let mut hit: Option<(f32, f32, f32, f32)> = None;
         for seg_id in seg_ids {
             let seg = self.tile_walls[&wall_group].segments[seg_id as usize];
-            if self.bodies[idx].pos.y > seg.height {
+            if b_hi < -CONTACT_TOL || b_lo > seg.height + CONTACT_TOL {
                 continue;
             }
             if let Some(res) =
@@ -836,7 +920,8 @@ impl FastDstPhysics {
         let dz = b.pos.z - cz;
         let dsq = dx * dx + dz * dz;
         let r = b.radius;
-        if dsq >= r * r {
+        let contact_r = r + CONTACT_TOL;
+        if dsq > contact_r * contact_r {
             return None;
         }
         let d = dsq.sqrt();
@@ -846,9 +931,11 @@ impl FastDstPhysics {
             let len = ab_sq.sqrt().max(1e-6);
             (-abz / len, abx / len)
         };
-        let pen = r - d;
-        b.pos.x += nx * pen;
-        b.pos.z += nz * pen;
+        if d < r {
+            let pen = r - d;
+            b.pos.x += nx * pen;
+            b.pos.z += nz * pen;
+        }
         let vn = b.vel.x * nx + b.vel.z * nz;
         if vn < 0.0 {
             let e = (b.restitution * wall_restitution).clamp(0.0, 1.0);
@@ -873,6 +960,7 @@ impl PhysicsBackend for FastDstPhysics {
     }
 
     fn remove_body(&mut self, handle: BodyHandle) {
+        self.release_mesh_if_any(handle);
         for b in &mut self.bodies {
             if !b.alive {
                 continue;
@@ -885,6 +973,7 @@ impl PhysicsBackend for FastDstPhysics {
             }
         }
         if let Some(b) = self.body_mut(handle) {
+            b.shape = CollisionShape::None;
             b.alive = false;
             b.active = false;
             self.free_handles.push(handle.0);
@@ -892,6 +981,7 @@ impl PhysicsBackend for FastDstPhysics {
     }
 
     fn set_capsule(&mut self, h: BodyHandle, radius: f32, height: f32) {
+        self.release_mesh_if_any(h);
         if let Some(b) = self.body_mut(h) {
             let r = radius.max(0.001);
             let ht = height.max(0.0);
@@ -905,6 +995,7 @@ impl PhysicsBackend for FastDstPhysics {
     }
 
     fn set_cylinder(&mut self, h: BodyHandle, radius: f32, height: f32) {
+        self.release_mesh_if_any(h);
         if let Some(b) = self.body_mut(h) {
             let r = radius.max(0.001);
             let ht = height.max(0.001);
@@ -918,6 +1009,7 @@ impl PhysicsBackend for FastDstPhysics {
     }
 
     fn set_sphere(&mut self, h: BodyHandle, radius: f32) {
+        self.release_mesh_if_any(h);
         if let Some(b) = self.body_mut(h) {
             let r = radius.max(0.001);
             b.shape = CollisionShape::Sphere { radius: r };
@@ -927,27 +1019,47 @@ impl PhysicsBackend for FastDstPhysics {
     }
 
     fn set_triangle_mesh(&mut self, h: BodyHandle, flat_xyz: &[f32]) {
-        let mut segments = Vec::new();
+        if self.body(h).is_none() {
+            return;
+        }
+        self.release_mesh_if_any(h);
+        let tris = flat_xyz.as_chunks::<9>().0;
+        if tris.is_empty() {
+            if let Some(b) = self.body_mut(h) {
+                b.shape = CollisionShape::None;
+                b.radius = 0.0;
+                b.height = 0.0;
+            }
+            return;
+        }
+
+        let mut segments: Vec<TriMeshSegment> = Vec::new();
         let mut max_r2 = 0.0_f32;
-        let mut max_y = 0.0_f32;
-        for tri in flat_xyz.as_chunks::<9>().0 {
+        let mut mesh_min_y = f32::INFINITY;
+        let mut mesh_max_y = f32::NEG_INFINITY;
+        for tri in tris {
             let pts = [
                 (tri[0], tri[1], tri[2]),
                 (tri[3], tri[4], tri[5]),
                 (tri[6], tri[7], tri[8]),
             ];
+            let mut tri_min_y = f32::INFINITY;
+            let mut tri_max_y = f32::NEG_INFINITY;
             for &(x, y, z) in &pts {
                 max_r2 = max_r2.max(x * x + z * z);
-                max_y = max_y.max(y);
+                tri_min_y = tri_min_y.min(y);
+                tri_max_y = tri_max_y.max(y);
             }
-            let tri_h = pts[0].1.max(pts[1].1).max(pts[2].1);
+            mesh_min_y = mesh_min_y.min(tri_min_y);
+            mesh_max_y = mesh_max_y.max(tri_max_y);
             // Extract non-degenerate horizontal edges (representing wall strips)
             for &(i0, i1) in &[(0, 1), (1, 2), (2, 0)] {
                 let (ax, ay, az) = pts[i0];
                 let (bx, by, bz) = pts[i1];
                 let len2 = (bx - ax).powi(2) + (bz - az).powi(2);
                 if len2 > 1e-6 && (ay - by).abs() < 0.05 {
-                    let dup = segments.iter().any(|s: &TileWallSegment| {
+                    let mut merged = false;
+                    for s in &mut segments {
                         let same = (s.ax - ax).abs() < 1e-3
                             && (s.az - az).abs() < 1e-3
                             && (s.bx - bx).abs() < 1e-3
@@ -956,31 +1068,48 @@ impl PhysicsBackend for FastDstPhysics {
                             && (s.az - bz).abs() < 1e-3
                             && (s.bx - ax).abs() < 1e-3
                             && (s.bz - az).abs() < 1e-3;
-                        same || rev
-                    });
-                    if !dup {
-                        segments.push(TileWallSegment {
+                        if (same || rev)
+                            && tri_max_y >= s.min_y - 1e-3
+                            && tri_min_y <= s.max_y + 1e-3
+                        {
+                            s.min_y = s.min_y.min(tri_min_y);
+                            s.max_y = s.max_y.max(tri_max_y);
+                            merged = true;
+                            break;
+                        }
+                    }
+                    if !merged {
+                        segments.push(TriMeshSegment {
                             ax,
                             az,
                             bx,
                             bz,
-                            height: tri_h.max(1.0),
+                            min_y: tri_min_y,
+                            max_y: tri_max_y,
                         });
                     }
                 }
             }
         }
         let max_radius = max_r2.sqrt();
-        let mesh_id = self.meshes.len() as u32;
-        self.meshes.push(TriMeshCollider {
+        let collider = TriMeshCollider {
             segments,
             max_radius,
-            max_height: max_y,
-        });
+            min_y: mesh_min_y,
+            max_y: mesh_max_y,
+        };
+        let mesh_id = if let Some(id) = self.free_mesh_ids.pop() {
+            self.meshes[id as usize] = Some(collider);
+            id
+        } else {
+            let id = self.meshes.len() as u32;
+            self.meshes.push(Some(collider));
+            id
+        };
         if let Some(b) = self.body_mut(h) {
             b.shape = CollisionShape::TriangleMesh { mesh_id };
             b.radius = max_radius;
-            b.height = max_y;
+            b.height = (mesh_max_y - mesh_min_y).max(0.0);
         }
     }
 

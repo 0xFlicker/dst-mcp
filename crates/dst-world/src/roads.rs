@@ -11,6 +11,10 @@ use crate::tile_groups::world_tiles;
 use crate::world_map::WorldMap;
 
 const ROAD_GRID_CELL: f32 = 16.0;
+/// Maximum supported world coordinate magnitude for road polylines (covers up to 2048x2048 tiles).
+pub const MAX_ROAD_COORD: f32 = 4096.0;
+/// Hard ceiling on total spatial-grid cell insertions across all road segments.
+const MAX_ROAD_GRID_INSERTS: usize = 250_000;
 
 /// Raw road polyline record from `savedata.map.roads`.
 #[derive(Clone, Debug, PartialEq)]
@@ -64,7 +68,14 @@ impl RoadManager {
     }
 
     /// Mirrors `RoadManager:AddControlPoint(x, z)`.
+    /// Rejects non-finite or out-of-range coordinates (`|coord| > MAX_ROAD_COORD`).
     pub fn add_control_point(&mut self, x: f32, z: f32) {
+        if !x.is_finite() || !z.is_finite() {
+            return;
+        }
+        if x.abs() > MAX_ROAD_COORD || z.abs() > MAX_ROAD_COORD {
+            return;
+        }
         self.pending_points.push((x, z));
     }
 
@@ -123,28 +134,53 @@ impl RoadManager {
         }
     }
 
-    /// Mirrors `RoadManager:GenerateQuadTree()`: builds the 2D spatial lookup grid over all segments.
+    /// Mirrors `RoadManager:GenerateQuadTree()`: rasterizes each segment's corridor into the
+    /// 2D spatial lookup grid with world-bound clamping and a checked cell-insertion budget.
     pub fn generate_quad_tree(&mut self) {
         self.spatial_grid.clear();
+        let mut total_inserts = 0usize;
         for (idx, seg) in self.segments.iter().enumerate() {
-            let pad = seg.half_width_sq.sqrt() + 0.5;
-            let min_x = seg.ax.min(seg.bx) - pad;
-            let max_x = seg.ax.max(seg.bx) + pad;
-            let min_z = seg.az.min(seg.bz) - pad;
-            let max_z = seg.az.max(seg.bz) + pad;
+            if !seg.ax.is_finite()
+                || !seg.az.is_finite()
+                || !seg.bx.is_finite()
+                || !seg.bz.is_finite()
+                || !seg.half_width_sq.is_finite()
+            {
+                continue;
+            }
+            let ax = seg.ax.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
+            let az = seg.az.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
+            let bx = seg.bx.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
+            let bz = seg.bz.clamp(-MAX_ROAD_COORD, MAX_ROAD_COORD);
 
-            let cx0 = (min_x / ROAD_GRID_CELL).floor() as i32;
-            let cx1 = (max_x / ROAD_GRID_CELL).floor() as i32;
-            let cz0 = (min_z / ROAD_GRID_CELL).floor() as i32;
-            let cz1 = (max_z / ROAD_GRID_CELL).floor() as i32;
+            let pad = (seg.half_width_sq.max(0.0).sqrt() + 0.5).min(ROAD_GRID_CELL * 2.0);
+            let pad_cells = (pad / ROAD_GRID_CELL).ceil() as i32;
+            let len = (bx - ax).hypot(bz - az);
+            let steps = ((len / (ROAD_GRID_CELL * 0.5)).ceil() as usize).clamp(1, 2048);
 
-            for cz in cz0..=cz1 {
-                for cx in cx0..=cx1 {
-                    self.spatial_grid
-                        .entry((cx, cz))
-                        .or_default()
-                        .push(idx as u32);
+            let mut seg_cells: SmallVec<[(i32, i32); 16]> = SmallVec::new();
+            for s in 0..=steps {
+                let t = (s as f32) / (steps as f32);
+                let sx = ax + (bx - ax) * t;
+                let sz = az + (bz - az) * t;
+                let ccx = (sx / ROAD_GRID_CELL).floor() as i32;
+                let ccz = (sz / ROAD_GRID_CELL).floor() as i32;
+                for dz in -pad_cells..=pad_cells {
+                    for dx in -pad_cells..=pad_cells {
+                        let key = (ccx + dx, ccz + dz);
+                        if !seg_cells.contains(&key) {
+                            seg_cells.push(key);
+                        }
+                    }
                 }
+            }
+
+            for key in seg_cells {
+                if total_inserts >= MAX_ROAD_GRID_INSERTS {
+                    return;
+                }
+                self.spatial_grid.entry(key).or_default().push(idx as u32);
+                total_inserts += 1;
             }
         }
     }
@@ -184,10 +220,13 @@ impl RoadManager {
     }
 
     /// Mirrors `RoadManager:IsOnRoad(x, 0, z)` (also checks `WORLD_TILES.ROAD` & `DSTCA001` road grid).
+    ///
+    /// When a fine-grained [`SubtileArenaMask`] covers `(x, z)`, its subtile road bit is
+    /// authoritative and never falls through to the coarser 4x4 terrain tile.
     pub fn is_on_road(&self, map: &WorldMap, x: f32, z: f32) -> bool {
         if let Some(mask) = &map.subtile_override {
-            if mask.is_on_road(x, z) {
-                return true;
+            if mask.contains(x, z) {
+                return mask.is_on_road(x, z);
             }
         }
         if map.get_tile_at_point(x, z) == world_tiles::ROAD {

@@ -5,14 +5,21 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
-use dst_core::{Vec3, PLAYER_REVEAL_RADIUS};
+use dst_core::{Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_rl::{
+    combat_verb, create_isolated_client_lua, is_loopback_http_url, parse_map_predict_response,
     run_ag_sim_trial, run_combat_sim_trial, run_mapunet_sim_trial, spawn_ag_sim_world,
-    spawn_combat_sim_world, spawn_mapunet_sim_world, AgLuaPolicy, CombatLuaPolicy,
-    HeuristicFrontierOracle, HttpMapUNetOracle, LatencyConfig, LuaMobileUNetOracle, MapOracle,
-    MapPredictRequest, PoolMode, SimPool, SimPoolConfig, ZeroCheatView,
+    spawn_combat_sim_world, spawn_mapunet_sim_world, try_translate_ag_action,
+    try_translate_combat_action, AgLuaPolicy, ClientEntitySnap, ClientHazardSnap, ClientLootSnap,
+    ClientRpc, CombatLuaPolicy, HeuristicFrontierOracle, HttpMapUNetOracle, LatencyConfig,
+    LocalObstacle, LuaMobileUNetOracle, MapOracle, MapPredictRequest, ObsDelayRing, PoolMode,
+    RpcDelayQueue, SimPool, SimPoolConfig, ZeroCheatView, AG_V2_MOVE_ACTIONS, AG_V2_OBS_DIM,
+    AG_V2_VERB_ACTIONS, COMBAT_V2_MOVE_ACTIONS, COMBAT_V2_OBS_DIM, COMBAT_V2_VERB_ACTIONS,
 };
-use dst_world::{NpzMapData, WorldMap, WorldSource};
+use dst_world::{
+    world_tiles, GroundCreep, LightWorld, MapExplorer, NpzMapData, RoadManager, ShardKind,
+    WorldMap, WorldSource, TAXONOMY_HASH,
+};
 
 #[derive(Parser)]
 #[command(name = "dst-sim-cli", about = "DST Rust Sim RL & MapUNet Trial Runner")]
@@ -372,11 +379,569 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Commands::TruthGate => {
-            let map = WorldMap::new(16, 16, dst_world::world_tiles::GRASS);
-            let clr = ZeroCheatView::compute_clr16(&map, 0.0, 0.0, &[]);
-            assert!(clr.iter().all(|&d| (d - 12.0).abs() < 1e-4));
-            println!("truth-gate offline self-checks passed");
+            run_truth_gate_checks()?;
         }
     }
+    Ok(())
+}
+
+fn check_gate(name: &str, f: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    match f() {
+        Ok(()) => {
+            println!("[PASS] {name}");
+            Ok(())
+        }
+        Err(reason) => {
+            eprintln!("[FAIL] {name}: {reason}");
+            Err(format!("truth-gate check '{name}' failed: {reason}"))
+        }
+    }
+}
+
+fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
+    let mut failures = Vec::new();
+
+    // 1. 16-ray clearance open + obstacle occlusion
+    if let Err(e) = check_gate("clearance_rays", || {
+        let map = WorldMap::new(16, 16, world_tiles::GRASS);
+        let open = ZeroCheatView::compute_clr16(&map, 0.0, 0.0, &[]);
+        if !open.iter().all(|&d| (d - 12.0).abs() < 1e-4) {
+            return Err(format!("open grass clearance != 12.0: {open:?}"));
+        }
+        let obs = [LocalObstacle {
+            x: 3.0,
+            z: 0.0,
+            radius: 1.0,
+        }];
+        let blocked = ZeroCheatView::compute_clr16(&map, 0.0, 0.0, &obs);
+        if blocked[0] > 2.0 || (blocked[8] - 12.0).abs() > 1e-4 {
+            return Err(format!(
+                "obstacle ray mismatch: +X={} -X={}",
+                blocked[0], blocked[8]
+            ));
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 2. Zero-cheat darkness & invisible entity exclusion across encoders & JSON frames (F-006)
+    if let Err(e) = check_gate("zero_cheat_darkness_exclusion", || {
+        let map = WorldMap::new(32, 32, world_tiles::TILES);
+        let roads = RoadManager::new();
+        let creep = GroundCreep::new(32, 32);
+        let dark = LightWorld::new_dark();
+        let mut view = ZeroCheatView::default();
+        view.world.is_caves = true;
+        view.world.shard = "caves".to_owned();
+        view.mobs.push(ClientEntitySnap {
+            guid: Guid(501),
+            prefab: "minotaur".to_owned(),
+            x: 8.0,
+            y: 0.0,
+            z: 2.0,
+            vx: -3.0,
+            vz: 1.0,
+            rot_rad: 1.0,
+            phys_radius: 1.75,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 4,
+            tags: vec!["epic".to_owned(), "hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: true,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: false,
+            can_attack: true,
+        });
+        view.pillars.push(ClientEntitySnap {
+            guid: Guid(502),
+            prefab: "pillar_ruins".to_owned(),
+            x: 6.0,
+            y: 0.0,
+            z: 6.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 1.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["pillar".to_owned()],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: false,
+            can_attack: false,
+        });
+        view.loot.push(ClientLootSnap {
+            guid: Guid(503),
+            prefab: "pigskin".to_owned(),
+            x: 5.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: false,
+        });
+
+        // Direct encoding of a view with `can_see == false` MUST zero all mob/pillar/loot slots.
+        let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+        view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+        if obs_c[85..901].iter().any(|&v| v != 0.0) {
+            return Err("combat_v2 leaked invisible mob/hazard/loot into obs[85..901]".to_owned());
+        }
+        if vm_c[20..44].iter().any(|&m| m != 0) {
+            return Err("combat_v2 enabled attack/loot mask for invisible entities".to_owned());
+        }
+        let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+        if obs_a[36..194].iter().any(|&v| v != 0.0) || (obs_a[195] - 2.0).abs() > 1e-4 {
+            return Err("ag_v2 leaked invisible AG/pillar/entity into obs[36..196]".to_owned());
+        }
+        let cj = view.to_combat_frame_json(&[]);
+        if !cj["mobs"].as_array().is_none_or(|a| a.is_empty())
+            || !cj["loot"].as_array().is_none_or(|a| a.is_empty())
+        {
+            return Err("to_combat_frame_json leaked invisible entities".to_owned());
+        }
+        let aj = view.to_ag_frame_json("gate", &[]);
+        if !aj["ag"].is_null()
+            || !aj["pillars"].as_array().is_none_or(|a| a.is_empty())
+        {
+            return Err("to_ag_frame_json leaked invisible AG or pillar".to_owned());
+        }
+
+        // Refresh against dark LightWorld also drops all unlit entities.
+        view.mobs[0].can_see = true;
+        view.refresh_world_sensors(ShardKind::Caves, &map, &roads, &creep, &dark, &[]);
+        if !view.mobs.is_empty() || !view.pillars.is_empty() || !view.loot.is_empty() {
+            return Err("refresh_world_sensors retained unlit entities in darkness".to_owned());
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 3. Fog-of-war gating (MapExplorer + MapPredictRequest::from_delayed_view)
+    if let Err(e) = check_gate("fog_of_war_gating", || {
+        let map = WorldMap::new(32, 32, world_tiles::GRASS);
+        let roads = RoadManager::new();
+        let mut explorer = MapExplorer::new(32, 32);
+        explorer.reveal_area(&map, Vec3::ZERO, 12.0);
+        let pois = vec![
+            (Vec3::new(4.0, 0.0, 0.0), "pighouse"),
+            (Vec3::new(48.0, 0.0, 0.0), "pigking"),
+        ];
+        let (rev, wit) = ZeroCheatView::collect_fog_gated_map_state(&map, &roads, &explorer, &pois);
+        if wit.len() != 1 || wit[0].prefab != "pighouse" {
+            return Err(format!("fog leaked hidden POI: {wit:?}"));
+        }
+        if rev.iter().any(|t| !explorer.is_tile_seeable(i32::from(t.tx), i32::from(t.ty))) {
+            return Err("unrevealed tile leaked into revealed_tiles".to_owned());
+        }
+        let view = ZeroCheatView {
+            revealed_tiles: rev,
+            witnessed_pois: wit,
+            ..Default::default()
+        };
+        let req = MapPredictRequest::from_delayed_view(
+            ShardKind::Surface,
+            map.width,
+            map.height,
+            &view,
+            vec!["poi_pigking".to_owned()],
+        );
+        if req.frontiers.is_empty() {
+            return Err("expected boundary frontiers from delayed revealed tiles".to_owned());
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 4. Lag-Comp-OFF FIFO monotonicity + sim-tick ObsDelayRing scheduling (F-009)
+    if let Err(e) = check_gate("lag_comp_off_fifo_and_obs_ring", || {
+        let mut q = RpcDelayQueue::new(
+            LatencyConfig {
+                rtt_mean_ms: 150.0,
+                rtt_jitter_ms: 50.0,
+                obs_delay_ticks: 3,
+            },
+            99,
+        );
+        let mut prev = 0u64;
+        for t in 0..80u64 {
+            let d = q.enqueue(t, ClientRpc::DirectWalking { dx: 1.0, dz: 0.0 });
+            if d < prev || d < t {
+                return Err(format!("FIFO violation at tick {t}: deliver={d} prev={prev}"));
+            }
+            prev = d;
+        }
+        // Odd delay 3 at decision stride 2 must return exact `tick - 3`.
+        let mut ring = ObsDelayRing::new(3);
+        for t in 0..=10u64 {
+            ring.push(t, t);
+            if t % 2 == 0 {
+                let got = *ring.read_at(t).ok_or("empty ObsDelayRing")?;
+                let want = t.saturating_sub(3);
+                if got != want {
+                    return Err(format!("tick {t}: expected obs tick {want}, got {got}"));
+                }
+            }
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 5. Pool authoritative-vs-delayed separation & exact tick-boundary delivery (F-007, F-008, F-010)
+    if let Err(e) = check_gate("pool_auth_separation_and_tick_boundary", || {
+        // Walking > 34u away hides mob from view without falsely terminating episode.
+        let mut pool_far = SimPool::new(SimPoolConfig {
+            num_envs: 1,
+            mode: PoolMode::CombatV2,
+            base_seed: 11,
+            ticks_per_step: 2,
+            max_episode_steps: 200,
+            latency: LatencyConfig::headless_zero(),
+        })
+        .map_err(|e| e.to_string())?;
+        let mut r = [0.0f32; 1];
+        let mut d = [0u8; 1];
+        for _ in 0..105 {
+            pool_far
+                .step(&[9], &[0], &mut r, &mut d)
+                .map_err(|e| e.to_string())?;
+            if d[0] != 0 {
+                return Err("episode terminated prematurely when walking away from living mob".to_owned());
+            }
+        }
+        if !pool_far.env_view(0).unwrap().mobs.is_empty() {
+            return Err("mob beyond 34u should not remain in visible env_view".to_owned());
+        }
+        if pool_far.eval_alive_mob_count(0) != Some(1) {
+            return Err("authoritative living mob should still be alive when out of sight".to_owned());
+        }
+
+        // Fixed command stream produces identical authoritative trajectory for obs_delay=0 vs 3.
+        let mut p0 = SimPool::new(SimPoolConfig {
+            num_envs: 1,
+            mode: PoolMode::CombatV2,
+            base_seed: 22,
+            ticks_per_step: 2,
+            max_episode_steps: 50,
+            latency: LatencyConfig {
+                rtt_mean_ms: 0.0,
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks: 0,
+            },
+        })
+        .map_err(|e| e.to_string())?;
+        let mut p3 = SimPool::new(SimPoolConfig {
+            num_envs: 1,
+            mode: PoolMode::CombatV2,
+            base_seed: 22,
+            ticks_per_step: 2,
+            max_episode_steps: 50,
+            latency: LatencyConfig {
+                rtt_mean_ms: 0.0,
+                rtt_jitter_ms: 0.0,
+                obs_delay_ticks: 3,
+            },
+        })
+        .map_err(|e| e.to_string())?;
+        for step in 0..10u8 {
+            let mv = [1 + (step % 4)];
+            p0.step(&mv, &[0], &mut r, &mut d).map_err(|e| e.to_string())?;
+            p3.step(&mv, &[0], &mut r, &mut d).map_err(|e| e.to_string())?;
+            let pos0 = p0.eval_player_pos(0).unwrap();
+            let pos3 = p3.eval_player_pos(0).unwrap();
+            if (pos0.0 - pos3.0).abs() > 1e-5 || (pos0.1 - pos3.1).abs() > 1e-5 {
+                return Err(format!(
+                    "obs_delay corrupted authoritative trajectory at step {step}: {pos0:?} vs {pos3:?}"
+                ));
+            }
+        }
+
+        // Exact tick-boundary delivery for delays 0, 1, 2 ticks (1 tick per step).
+        let mut first_move_tick = [0usize; 3];
+        for (delay_ticks, slot) in first_move_tick.iter_mut().enumerate() {
+            let rtt_ms = (delay_ticks as f32) * (1000.0 / 30.0);
+            let mut p = SimPool::new(SimPoolConfig {
+                num_envs: 1,
+                mode: PoolMode::CombatV2,
+                base_seed: 33,
+                ticks_per_step: 1,
+                max_episode_steps: 20,
+                latency: LatencyConfig {
+                    rtt_mean_ms: rtt_ms,
+                    rtt_jitter_ms: 0.0,
+                    obs_delay_ticks: 0,
+                },
+            })
+            .map_err(|e| e.to_string())?;
+            for s in 0..5usize {
+                p.step(&[1], &[0], &mut r, &mut d).map_err(|e| e.to_string())?;
+                if p.eval_player_pos(0).unwrap().0 > 1e-4 {
+                    *slot = s;
+                    break;
+                }
+            }
+        }
+        if first_move_tick != [0, 1, 2] {
+            return Err(format!(
+                "RPC tick-boundary mismatch for delays 0/1/2: got {first_move_tick:?}"
+            ));
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 6. Canonical CombatV2 (965D) + AgV2 (196D) layouts, verbs, and target_id validation (F-011..F-014)
+    if let Err(e) = check_gate("canonical_encoders_and_verbs", || {
+        let mut view = ZeroCheatView::default();
+        view.player.hands = Some("axe".to_owned());
+        view.player.inv.has_lantern_carried = true;
+        view.player.inv.lantern_pct = 0.8;
+        view.player.inv.quick_heal_cnt = 1;
+        view.player.inv.panflute_uses = 3;
+        view.clr16 = [12.0; 16];
+        view.clr8 = [12.0; 8];
+        view.mobs.push(ClientEntitySnap {
+            guid: Guid(100),
+            prefab: "spider".to_owned(),
+            x: 10.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 0.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        });
+        view.mobs.push(ClientEntitySnap {
+            guid: Guid(200),
+            prefab: "minotaur".to_owned(),
+            x: 4.0,
+            y: 0.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 1.75,
+            anim: "walk_loop".to_owned(),
+            anim_frame: 2,
+            tags: vec!["epic".to_owned(), "hostile".to_owned()],
+            light_radius: 0.0,
+            is_hostile: true,
+            is_targeting_player: true,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: true,
+        });
+        view.pillars.push(ClientEntitySnap {
+            guid: Guid(300),
+            prefab: "pillar_ruins".to_owned(),
+            x: 6.0,
+            y: 0.0,
+            z: 6.0,
+            vx: 0.0,
+            vz: 0.0,
+            rot_rad: 0.0,
+            phys_radius: 1.5,
+            anim: "idle".to_owned(),
+            anim_frame: 0,
+            tags: vec!["pillar".to_owned()],
+            light_radius: 0.0,
+            is_hostile: false,
+            is_targeting_player: false,
+            is_attacking: false,
+            is_burning: false,
+            is_sleeping: false,
+            is_dead: false,
+            can_see: true,
+            can_attack: false,
+        });
+        view.hazards.push(ClientHazardSnap {
+            guid: Guid(301),
+            prefab: "lantern".to_owned(),
+            x: -2.0,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 5.5,
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        });
+
+        let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+        view.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+        // Mob slot 0 starts at 85 (present=1.0), slot 1 starts at 85+33=118 (present=1.0), rays at 901.
+        if (obs_c[85] - 1.0).abs() > 1e-4
+            || (obs_c[118] - 1.0).abs() > 1e-4
+            || (obs_c[901] - (12.0 / 20.0)).abs() > 1e-4
+        {
+            return Err(format!(
+                "combat_v2 offsets wrong: [85]={} [118]={} [901]={}",
+                obs_c[85], obs_c[118], obs_c[901]
+            ));
+        }
+        // Verbs 6/14/16 canonical dispatch & out-of-range rejection.
+        let r6 = try_translate_combat_action(0, combat_verb::EQUIP_LANTERN, None, None, &view)
+            .map_err(|e| e.to_string())?;
+        let r16 = try_translate_combat_action(0, combat_verb::PLAY_PANFLUTE, None, None, &view)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            r6.get(1),
+            Some(ClientRpc::UseItemFromInvTile { action, item_prefab, .. })
+                if action == "EQUIP" && item_prefab == "lantern"
+        ) || !matches!(
+            r16.get(1),
+            Some(ClientRpc::UseItemFromInvTile { action, item_prefab, .. })
+                if action == "PLAY" && item_prefab == "panflute"
+        ) {
+            return Err(format!("canonical verb mapping mismatch: r6={r6:?} r16={r16:?}"));
+        }
+        if try_translate_combat_action(0, 44, None, None, &view).is_ok()
+            || try_translate_ag_action(0, 18, &view).is_ok()
+        {
+            return Err("out-of-range verb accepted".to_owned());
+        }
+        // F-014: Explicit target_id must override GUID order and reject unseen IDs.
+        let r_tgt = try_translate_combat_action(0, 20, Some("200"), None, &view)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            r_tgt.get(1),
+            Some(ClientRpc::LeftClick {
+                target: Some(Guid(200)),
+                ..
+            })
+        ) {
+            return Err(format!("target_id not preserved: {r_tgt:?}"));
+        }
+        if try_translate_combat_action(0, 20, Some("9999"), None, &view).is_ok() {
+            return Err("ineligible target_id was accepted".to_owned());
+        }
+
+        // AgV2 canonical offsets: AG at 36, pillar 0 at 59 (stride 6).
+        let mut obs_a = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_a = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_a = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_a, &mut mm_a, &mut vm_a);
+        if (obs_a[36] - 1.0).abs() > 1e-4 || (obs_a[59] - 1.0).abs() > 1e-4 {
+            return Err(format!(
+                "ag_v2 canonical offsets wrong: [36]={} [59]={}",
+                obs_a[36], obs_a[59]
+            ));
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 7. Isolated Lua sandbox strips filesystem loaders & rejects bytecode (F-043)
+    if let Err(e) = check_gate("isolated_lua_policy_sandbox", || {
+        let lua = create_isolated_client_lua().map_err(|e| e.to_string())?;
+        let leaked: bool = lua
+            .load("return loadfile ~= nil or dofile ~= nil or io ~= nil or os ~= nil or package ~= nil or debug ~= nil")
+            .eval()
+            .map_err(|e| e.to_string())?;
+        if leaked {
+            return Err("filesystem or debug global escaped isolated client Lua sandbox".to_owned());
+        }
+        let bc_ok: bool = lua
+            .load("local f, _ = loadstring('\\27LuaQ'); return f ~= nil")
+            .eval()
+            .map_err(|e| e.to_string())?;
+        let lj_ok: bool = lua
+            .load("local f, _ = loadstring('\\27LJ\\2'); return f ~= nil")
+            .eval()
+            .map_err(|e| e.to_string())?;
+        if bc_ok || lj_ok {
+            return Err("loadstring accepted binary Lua/LuaJIT bytecode".to_owned());
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    // 8. Loopback URL & MapUNet response validation (F-002, F-044)
+    if let Err(e) = check_gate("loopback_and_oracle_response_guard", || {
+        for bad in [
+            "http://127.0.0.1@evil.example:8768",
+            "http://localhost:80@1.2.3.4:8768",
+            "http://127.0.0.1:0",
+            "http://[::1/",
+            "https://127.0.0.1:8768",
+        ] {
+            if is_loopback_http_url(bad) {
+                return Err(format!("loopback guard accepted forbidden URL: {bad}"));
+            }
+        }
+        let bad_resp = serde_json::json!({
+            "backend": "pytorch_1to1",
+            "shard": "surface",
+            "taxonomy_hash": "WRONG_HASH",
+            "predictions": { "poi_pigking": { "peaks": [], "ranked_frontiers": [] } }
+        });
+        if parse_map_predict_response(&bad_resp, "http", "surface", 10).is_ok() {
+            return Err("oracle parser accepted mismatched taxonomy_hash".to_owned());
+        }
+        let good_resp = serde_json::json!({
+            "backend": "pytorch_1to1",
+            "shard": "surface",
+            "taxonomy_hash": TAXONOMY_HASH,
+            "predictions": {
+                "poi_pigking": {
+                    "channel": "poi_pigking",
+                    "kind": "poi",
+                    "max_fog_prob": 0.8,
+                    "peaks": [{"x": 1e300, "z": 0.0, "tile_x": 1, "tile_y": 1, "probability": 0.8}],
+                    "ranked_frontiers": []
+                }
+            }
+        });
+        if parse_map_predict_response(&good_resp, "http", "surface", 10).is_ok() {
+            return Err("oracle parser accepted f32-overflowing peak coordinate".to_owned());
+        }
+        Ok(())
+    }) {
+        failures.push(e);
+    }
+
+    if !failures.is_empty() {
+        return Err(format!("{} truth-gate check(s) failed", failures.len()).into());
+    }
+    println!("truth-gate: all 8 independent invariants PASSED");
     Ok(())
 }

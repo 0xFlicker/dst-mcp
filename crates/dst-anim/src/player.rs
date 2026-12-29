@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 use crate::catalog::AnimCatalog;
+use crate::error::AnimError;
 use crate::facing::{BillboardBasis, Facing, FacingModel, DEFAULT_CAMERA_HEADING_DEG};
 
 /// Single-precision completion tolerance so 44f / 74f `f32` sums (`sum(N * dt32)` vs `f32(N/30)`)
@@ -34,16 +35,32 @@ pub struct QueuedClip {
     pub looping: bool,
 }
 
+/// Structured record captured when an [`AnimState`] attempts to advance a clip that cannot be
+/// resolved in the active [`AnimCatalog`] (without fabricating completion events).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissingClip {
+    pub bank_hash: u32,
+    pub bank_name: Option<String>,
+    pub anim_hash: u32,
+    pub anim_name: Option<String>,
+    pub facing: Facing,
+    pub scenario: String,
+}
+
 /// Deterministic, `Clone`-friendly per-entity virtual `AnimState` component matching live
 /// macOS DST build `768999` `nullrenderer` semantics (`docs/research/LIVE_DST_MEASUREMENTS.md` §6).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AnimState {
     pub bank_hash: u32,
+    #[serde(default)]
+    pub bank_name: String,
     pub build_hash: u32,
     pub build_name: String,
     pub skin_build_hash: u32,
     pub skin_build_name: String,
     pub current_anim_hash: u32,
+    #[serde(default)]
+    pub current_anim_name: String,
     pub current_looping: bool,
     pub queue: SmallVec<[QueuedClip; 3]>,
     /// Elapsed clip playhead in seconds (or raw `pct` directly when `percent_mode == true`).
@@ -69,6 +86,10 @@ pub struct AnimState {
     pub symbol_overrides: FxHashMap<u32, (String, String)>,
     pub symbol_mult_colours: FxHashMap<u32, [f32; 4]>,
     pub symbol_add_colours: FxHashMap<u32, [f32; 4]>,
+    /// Most recent unresolved clip encountered during playback advancement (never synthesized
+    /// into fake `animover` / `animqueueover` events).
+    #[serde(default)]
+    pub last_missing_clip: Option<MissingClip>,
 }
 
 impl Default for AnimState {
@@ -81,11 +102,13 @@ impl AnimState {
     pub fn new() -> Self {
         Self {
             bank_hash: 0,
+            bank_name: String::new(),
             build_hash: 0,
             build_name: String::new(),
             skin_build_hash: 0,
             skin_build_name: String::new(),
             current_anim_hash: 0,
+            current_anim_name: String::new(),
             current_looping: false,
             queue: SmallVec::new(),
             time_secs: 0.0,
@@ -109,17 +132,25 @@ impl AnimState {
             symbol_overrides: FxHashMap::default(),
             symbol_mult_colours: FxHashMap::default(),
             symbol_add_colours: FxHashMap::default(),
+            last_missing_clip: None,
         }
     }
 
     #[inline]
     pub fn set_bank(&mut self, bank_hash: u32) {
+        if self.bank_hash != bank_hash {
+            self.bank_name.clear();
+        }
         self.bank_hash = bank_hash;
+        self.last_missing_clip = None;
     }
 
     #[inline]
     pub fn set_bank_name(&mut self, bank_name: &str) {
         self.bank_hash = klei_hash(bank_name);
+        self.bank_name.clear();
+        self.bank_name.push_str(bank_name);
+        self.last_missing_clip = None;
     }
 
     #[inline]
@@ -159,17 +190,26 @@ impl AnimState {
     pub fn play_animation(&mut self, anim_hash: u32, looping: bool) {
         self.queue.clear();
         self.current_anim_hash = anim_hash;
+        self.current_anim_name.clear();
         self.current_looping = looping;
         self.time_secs = 0.0;
         self.percent_mode = false;
         self.paused = false;
         self.anim_done = false;
+        self.last_missing_clip = None;
+    }
+
+    /// Clears the clip queue and starts `anim_name` from frame 0, preserving the clip name for
+    /// structured missing-clip diagnostics.
+    pub fn play_animation_name(&mut self, anim_name: &str, looping: bool) {
+        self.play_animation(klei_hash(anim_name), looping);
+        self.current_anim_name.push_str(anim_name);
     }
 
     /// Atomic `SetBank` + `PlayAnimation(anim, false)`.
     #[inline]
     pub fn set_bank_and_play_animation(&mut self, bank_hash: u32, anim_hash: u32) {
-        self.bank_hash = bank_hash;
+        self.set_bank(bank_hash);
         self.play_animation(anim_hash, false);
     }
 
@@ -214,11 +254,13 @@ impl AnimState {
     pub fn set_percent(&mut self, anim_hash: u32, pct: f32) {
         self.queue.clear();
         self.current_anim_hash = anim_hash;
+        self.current_anim_name.clear();
         self.current_looping = false;
         self.percent_mode = true;
         self.time_secs = pct.clamp(0.0, 1.0);
         self.paused = true;
         self.anim_done = true;
+        self.last_missing_clip = None;
     }
 
     /// Sets playback speed multiplier. Does NOT alter `get_current_animation_length()` (`#17` §6.2).
@@ -228,16 +270,41 @@ impl AnimState {
     }
 
     /// Immediately advances playhead by `dt` seconds.
+    /// Does not emit fabricated completion events when a clip cannot be resolved; check
+    /// [`AnimState::last_missing_clip`] or call [`AnimState::try_fast_forward`] for strict errors.
     pub fn fast_forward(
         &mut self,
         catalog: &AnimCatalog,
         dt: f32,
         out_events: &mut Vec<AnimEventKind>,
     ) {
-        if dt <= 0.0 {
-            return;
+        let _ = self.try_fast_forward(catalog, dt, out_events);
+    }
+
+    /// Strict variant of [`AnimState::fast_forward`] returning [`AnimError::MissingClip`] if the
+    /// active (or softstopped queued) clip is absent from `catalog`.
+    pub fn try_fast_forward(
+        &mut self,
+        catalog: &AnimCatalog,
+        dt: f32,
+        out_events: &mut Vec<AnimEventKind>,
+    ) -> Result<(), AnimError> {
+        if dt <= 0.0 || self.current_anim_hash == 0 {
+            return Ok(());
         }
-        self.advance_internal(catalog, dt, out_events);
+        self.advance_internal(catalog, dt, "fast_forward", out_events)
+    }
+
+    /// Returns the most recent unresolved clip encountered during playback advancement, if any.
+    #[inline]
+    pub fn last_missing_clip(&self) -> Option<&MissingClip> {
+        self.last_missing_clip.as_ref()
+    }
+
+    /// Takes and clears the most recent unresolved clip record, if any.
+    #[inline]
+    pub fn take_last_missing_clip(&mut self) -> Option<MissingClip> {
+        self.last_missing_clip.take()
     }
 
     #[inline]
@@ -464,7 +531,10 @@ impl AnimState {
     ///    is already `true` and `queue` is non-empty, pops the queued clip immediately (`t=0, f=0,
     ///    anim_done=false`) without advancing it on this step (matching live `+11 Push("gore") ->
     ///    +12 gore f=0 -> +29 DIR`).
-    /// 3. Advancing `t += dt * delta_time_mult`: when `t + 1e-5 >= length`:
+    /// 3. Missing/unresolved clips NEVER fabricate `AnimOver`/`AnimQueueOver` events or pop the
+    ///    queue; they leave playback state unchanged and record [`AnimState::last_missing_clip`].
+    ///    Use [`AnimState::try_step`] to receive [`AnimError::MissingClip`] directly.
+    /// 4. Advancing `t += dt * delta_time_mult`: when `t + 1e-5 >= length`:
     ///    - Queue non-empty: pops next clip (`t=0, f=0, anim_done=false`) **before** emitting
     ///      `AnimEventKind::AnimOver` (no `AnimQueueOver`; 0 lost transition ticks).
     ///    - Looping with empty queue: wraps `t = 0.0`, **latches `anim_done = true`**, emits
@@ -477,10 +547,21 @@ impl AnimState {
         dt: f32,
         out_events: &mut Vec<AnimEventKind>,
     ) {
+        let _ = self.try_step(catalog, dt, out_events);
+    }
+
+    /// Strict variant of [`AnimState::step`] returning [`AnimError::MissingClip`] if the active
+    /// (or softstopped queued) clip cannot be resolved in `catalog`.
+    pub fn try_step(
+        &mut self,
+        catalog: &AnimCatalog,
+        dt: f32,
+        out_events: &mut Vec<AnimEventKind>,
+    ) -> Result<(), AnimError> {
         if self.paused || self.percent_mode || self.current_anim_hash == 0 || dt <= 0.0 {
-            return;
+            return Ok(());
         }
-        self.advance_internal(catalog, dt, out_events);
+        self.advance_internal(catalog, dt, "step", out_events)
     }
 
     /// Sleep- and server-pause-aware wrapper around [`AnimState::step`].
@@ -493,67 +574,109 @@ impl AnimState {
         server_paused: bool,
         out_events: &mut Vec<AnimEventKind>,
     ) {
+        let _ = self.try_step_with_sleep(catalog, dt, entity_asleep, server_paused, out_events);
+    }
+
+    /// Strict sleep- and server-pause-aware variant returning [`AnimError::MissingClip`] when an
+    /// awake, unpaused entity tries to advance a clip missing from `catalog`.
+    pub fn try_step_with_sleep(
+        &mut self,
+        catalog: &AnimCatalog,
+        dt: f32,
+        entity_asleep: bool,
+        server_paused: bool,
+        out_events: &mut Vec<AnimEventKind>,
+    ) -> Result<(), AnimError> {
         if entity_asleep || (server_paused && !self.animate_while_paused) {
-            return;
+            return Ok(());
         }
-        self.step(catalog, dt, out_events);
+        if self.paused || self.percent_mode || self.current_anim_hash == 0 || dt <= 0.0 {
+            return Ok(());
+        }
+        self.advance_internal(catalog, dt, "step_with_sleep", out_events)
+    }
+
+    fn record_missing_clip(
+        &mut self,
+        catalog: &AnimCatalog,
+        anim_hash: u32,
+        scenario: &'static str,
+    ) -> AnimError {
+        let bank_name = if !self.bank_name.is_empty() {
+            Some(self.bank_name.clone())
+        } else {
+            catalog.bank_name(self.bank_hash).map(str::to_owned)
+        };
+        let anim_name = if anim_hash == self.current_anim_hash && !self.current_anim_name.is_empty()
+        {
+            Some(self.current_anim_name.clone())
+        } else {
+            catalog.anim_name(anim_hash).map(str::to_owned)
+        };
+        self.last_missing_clip = Some(MissingClip {
+            bank_hash: self.bank_hash,
+            bank_name: bank_name.clone(),
+            anim_hash,
+            anim_name: anim_name.clone(),
+            facing: self.facing,
+            scenario: scenario.to_owned(),
+        });
+        AnimError::MissingClip {
+            bank_hash: self.bank_hash,
+            bank_name,
+            anim_hash,
+            anim_name,
+            facing: self.facing,
+            scenario,
+        }
     }
 
     fn advance_internal(
         &mut self,
         catalog: &AnimCatalog,
         dt: f32,
+        scenario: &'static str,
         out_events: &mut Vec<AnimEventKind>,
-    ) {
+    ) -> Result<(), AnimError> {
         // Softstop: a looping clip that already wrapped at least once (`anim_done == true`) or a
         // completed non-looping clip transitions immediately to a newly pushed clip on this step.
+        // Never pop an unresolved queued clip without animation evidence.
         if self.anim_done && !self.queue.is_empty() {
-            let next = self.queue.remove(0);
+            let next = self.queue[0];
+            if catalog
+                .resolve_clip(self.bank_hash, next.anim_hash, self.facing)
+                .is_none()
+            {
+                return Err(self.record_missing_clip(catalog, next.anim_hash, scenario));
+            }
+            self.queue.remove(0);
             self.current_anim_hash = next.anim_hash;
+            self.current_anim_name.clear();
             self.current_looping = next.looping;
             self.time_secs = 0.0;
             self.percent_mode = false;
             self.anim_done = false;
-            return;
+            self.last_missing_clip = None;
+            return Ok(());
         }
 
         // Completed non-looping clip with empty queue holds its final frame indefinitely.
         if self.anim_done && !self.current_looping {
-            return;
+            return Ok(());
         }
 
+        // Never fabricate AnimOver/AnimQueueOver or advance queues for missing/zero-length clips (F-017).
         let Some(clip) = catalog.resolve_clip(self.bank_hash, self.current_anim_hash, self.facing)
         else {
-            // Missing clip fallback (e.g., stripped tests with empty catalog): complete cleanly
-            // without panicking or hanging stategraphs waiting on `animover`.
-            if !self.queue.is_empty() {
-                let next = self.queue.remove(0);
-                self.current_anim_hash = next.anim_hash;
-                self.current_looping = next.looping;
-                self.time_secs = 0.0;
-                self.anim_done = false;
-                out_events.push(AnimEventKind::AnimOver);
-            } else if !self.current_looping {
-                self.anim_done = true;
-                out_events.push(AnimEventKind::AnimOver);
-                out_events.push(AnimEventKind::AnimQueueOver);
-            } else {
-                self.anim_done = true;
-                out_events.push(AnimEventKind::AnimOver);
-            }
-            return;
+            return Err(self.record_missing_clip(catalog, self.current_anim_hash, scenario));
         };
 
         let length = clip.length_secs();
-        if length <= 0.0 {
-            self.anim_done = true;
-            out_events.push(AnimEventKind::AnimOver);
-            if !self.current_looping && self.queue.is_empty() {
-                out_events.push(AnimEventKind::AnimQueueOver);
-            }
-            return;
+        if !length.is_finite() || length <= 0.0 {
+            return Err(self.record_missing_clip(catalog, self.current_anim_hash, scenario));
         }
 
+        self.last_missing_clip = None;
         self.time_secs += dt * self.delta_time_mult;
 
         if self.time_secs + COMPLETION_EPS_SECS >= length {
@@ -562,6 +685,7 @@ impl AnimState {
                 // at frame 0 with `AnimDone() == false` (live-verified `#17` §6.2).
                 let next = self.queue.remove(0);
                 self.current_anim_hash = next.anim_hash;
+                self.current_anim_name.clear();
                 self.current_looping = next.looping;
                 self.time_secs = 0.0;
                 self.percent_mode = false;
@@ -580,5 +704,6 @@ impl AnimState {
                 out_events.push(AnimEventKind::AnimQueueOver);
             }
         }
+        Ok(())
     }
 }

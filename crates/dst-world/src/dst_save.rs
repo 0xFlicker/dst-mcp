@@ -18,7 +18,7 @@ use crate::roads::{RoadManager, RoadPolyline};
 use crate::save_codec::{self, UserSessionDecoded};
 use crate::tile_groups::world_tiles;
 use crate::topology::{TopologyEdge, TopologyGraph, TopologyNode};
-use crate::world_map::WorldMap;
+use crate::world_map::{WorldMap, MAX_WORLD_MAP_CELLS, MAX_WORLD_MAP_DIM};
 use crate::{HydratedEntity, LoadedWorld, ShardKind};
 
 /// Controls whether entity stubs are kept for the entire shard or cropped to a local ROI bubble.
@@ -42,16 +42,110 @@ pub struct DstSaveMetadata {
     pub generated_on_save_version: f32,
 }
 
-/// Parsed `savedata.world_network.persistdata` clock & season summary.
-#[derive(Clone, Debug, Default)]
+/// Parsed `savedata.world_network.persistdata` clock, season, nightmare, and weather summary.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct WorldClockSnapshot {
     pub cycles: u32,
     pub phase: String,
+    pub total_time_in_phase: f32,
     pub remaining_time_in_phase: f32,
+    pub segs_day: u32,
+    pub segs_dusk: u32,
+    pub segs_night: u32,
+    pub moon_phase_cycle: u32,
+    pub is_fullmoon: bool,
     pub season: String,
     pub elapsed_days_in_season: u32,
     pub remaining_days_in_season: u32,
     pub nightmare_phase: Option<String>,
+    pub nightmare_remaining_time: f32,
+    pub moisture: f32,
+    pub wetness: f32,
+    pub precip_type: String,
+    pub temperature: f32,
+    pub snow_level: f32,
+}
+
+impl WorldClockSnapshot {
+    /// Validates dependent phase/season/nightmare fields when populated from a save snapshot.
+    pub fn validate(&self) -> Result<(), WorldError> {
+        if !self.phase.is_empty()
+            && !matches!(
+                self.phase.as_str(),
+                "day" | "dusk" | "night" | "caveday" | "cavedusk" | "cavenight"
+            )
+        {
+            return Err(WorldError::SaveParse(format!(
+                "unsupported saved world clock phase {:?}",
+                self.phase
+            )));
+        }
+        if !self.season.is_empty()
+            && !matches!(
+                self.season.as_str(),
+                "autumn" | "winter" | "spring" | "summer"
+            )
+        {
+            return Err(WorldError::SaveParse(format!(
+                "unsupported saved world season {:?}",
+                self.season
+            )));
+        }
+        if let Some(ref nm) = self.nightmare_phase {
+            if !nm.is_empty() && !matches!(nm.as_str(), "calm" | "warn" | "wild" | "dawn") {
+                return Err(WorldError::SaveParse(format!(
+                    "unsupported saved nightmareclock phase {nm:?}"
+                )));
+            }
+        }
+        if self.is_fullmoon && !self.is_night() && !self.phase.is_empty() {
+            return Err(WorldError::SaveParse(format!(
+                "inconsistent saved clock: is_fullmoon=true during phase {:?}",
+                self.phase
+            )));
+        }
+        Ok(())
+    }
+
+    /// Canonical phase string (`"day"`, `"dusk"`, `"night"`), defaulting to `"day"` if empty.
+    pub fn normalized_phase(&self) -> &str {
+        match self.phase.as_str() {
+            "dusk" | "cavedusk" => "dusk",
+            "night" | "cavenight" => "night",
+            _ => "day",
+        }
+    }
+
+    pub fn is_day(&self) -> bool {
+        self.normalized_phase() == "day"
+    }
+
+    pub fn is_dusk(&self) -> bool {
+        self.normalized_phase() == "dusk"
+    }
+
+    pub fn is_night(&self) -> bool {
+        self.normalized_phase() == "night"
+    }
+
+    /// Computes initial gameplay ambient RGB matching the saved shard & clock phase.
+    pub fn default_ambient_rgb(&self, shard: ShardKind) -> [f32; 3] {
+        if shard == ShardKind::Caves {
+            return [0.0, 0.0, 0.0];
+        }
+        match self.normalized_phase() {
+            "day" => [1.0, 0.902, 0.620],
+            "dusk" => [0.55, 0.45, 0.35],
+            "night" => {
+                if self.is_fullmoon {
+                    [0.45, 0.50, 0.65]
+                } else {
+                    [0.0, 0.0, 0.0]
+                }
+            }
+            _ => [1.0, 0.902, 0.620],
+        }
+    }
 }
 
 /// Lightweight parsed entity record extracted from `ents_<prefab>_fn` (without full Lua VM).
@@ -193,11 +287,23 @@ pub fn parse_dst_save_bytes(
         }
     }
 
-    if width == 0 || height == 0 {
+    if width == 0
+        || height == 0
+        || width > MAX_WORLD_MAP_DIM
+        || height > MAX_WORLD_MAP_DIM
+    {
         return Err(WorldError::SaveParse(format!(
-            "missing or zero map dimensions ({width}x{height})"
+            "missing or unsupported map dimensions ({width}x{height}, max {MAX_WORLD_MAP_DIM})"
         )));
     }
+    let _cell_budget = (width as usize)
+        .checked_mul(height as usize)
+        .filter(|&n| n <= MAX_WORLD_MAP_CELLS)
+        .ok_or_else(|| {
+            WorldError::SaveParse(format!(
+                "map cell count ({width}x{height}) exceeds limit {MAX_WORLD_MAP_CELLS}"
+            ))
+        })?;
 
     let detected_shard = match map_prefab.as_str() {
         "forest" => ShardKind::Surface,
@@ -217,20 +323,28 @@ pub fn parse_dst_save_bytes(
         }
     }
 
-    let mut map = WorldMap::new(width, height, world_tiles::IMPASSABLE);
+    // Validate & decode mandatory `map.tiles` (and optional `tiledata`) BEFORE allocating WorldMap!
     let tiles_str = tiles_b64
         .as_deref()
         .ok_or_else(|| WorldError::SaveParse("missing map.tiles string".to_string()))?;
 
-    if let Some(td_str) = tiledata_b64.as_deref() {
-        map.tiles = save_codec::decode_vrsn_u16_grid(tiles_str, width as usize, height as usize)?;
-        map.tiledata = save_codec::decode_vrsn_u16_grid(td_str, width as usize, height as usize)?;
+    let (decoded_tiles, decoded_tiledata) = if let Some(td_str) = tiledata_b64.as_deref() {
+        let t = save_codec::decode_vrsn_u16_grid(tiles_str, width as usize, height as usize)?;
+        let td = save_codec::decode_vrsn_u16_grid(td_str, width as usize, height as usize)?;
+        (t, Some(td))
     } else {
         // Legacy fallback when tiledata is absent (SetFromStringLegacy).
-        map.tiles = save_codec::decode_vrsn_u16_grid(tiles_str, width as usize, height as usize)
+        let t = save_codec::decode_vrsn_u16_grid(tiles_str, width as usize, height as usize)
             .or_else(|_| {
                 save_codec::decode_vrsn_legacy_u8_grid(tiles_str, width as usize, height as usize)
             })?;
+        (t, None)
+    };
+
+    let mut map = WorldMap::try_new(width, height, world_tiles::IMPASSABLE)?;
+    map.tiles = decoded_tiles;
+    if let Some(td) = decoded_tiledata {
+        map.tiledata = td;
     }
 
     if let Some(nav_str) = nav_b64.as_deref() {
@@ -269,6 +383,7 @@ pub fn parse_dst_save_bytes(
     let clock = extract_tablefunction_body(&src, "world_network_fn")
         .map(parse_world_network_clock)
         .unwrap_or_default();
+    clock.validate()?;
 
     // Parse entity stubs and locate default spawn point (multiplayer_portal / cave_exit).
     let mut entities = Vec::new();
@@ -378,9 +493,8 @@ impl ParsedDstSave {
         );
         loaded.pathfinder.set_map_size(width, height);
         loaded.map_explorer.resize(width, height);
-        if self.shard == ShardKind::Caves {
-            loaded.lights.set_ambient_colour(0.0, 0.0, 0.0);
-        }
+        let amb = self.clock.default_ambient_rgb(self.shard);
+        loaded.lights.set_ambient_colour(amb[0], amb[1], amb[2]);
         loaded.save_meta = Some(self.meta);
         loaded.clock = Some(self.clock);
         loaded.player_session = self.player_session;
@@ -545,8 +659,30 @@ fn parse_world_network_clock(inner: &str) -> WorldClockSnapshot {
                         match ck {
                             "cycles" => snap.cycles = parse_lua_u32(cv).unwrap_or(0),
                             "phase" => snap.phase = parse_lua_string(cv).unwrap_or_default(),
+                            "totaltimeinphase" => {
+                                snap.total_time_in_phase = parse_lua_f32(cv).unwrap_or(0.0);
+                            }
                             "remainingtimeinphase" => {
                                 snap.remaining_time_in_phase = parse_lua_f32(cv).unwrap_or(0.0);
+                            }
+                            "mooomphasecycle" | "moonphasecycle" => {
+                                snap.moon_phase_cycle = parse_lua_u32(cv).unwrap_or(0);
+                            }
+                            "segs" => {
+                                if let Some(si) = strip_braces(cv) {
+                                    for (sk, sv) in iter_top_level_fields(si) {
+                                        match sk {
+                                            "day" => snap.segs_day = parse_lua_u32(sv).unwrap_or(0),
+                                            "dusk" => {
+                                                snap.segs_dusk = parse_lua_u32(sv).unwrap_or(0)
+                                            }
+                                            "night" => {
+                                                snap.segs_night = parse_lua_u32(sv).unwrap_or(0)
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }
@@ -572,8 +708,28 @@ fn parse_world_network_clock(inner: &str) -> WorldClockSnapshot {
             "nightmareclock" => {
                 if let Some(ni) = strip_braces(v) {
                     for (nk, nv) in iter_top_level_fields(ni) {
-                        if nk == "phase" {
-                            snap.nightmare_phase = parse_lua_string(nv);
+                        match nk {
+                            "phase" => snap.nightmare_phase = parse_lua_string(nv),
+                            "remainingtimeinphase" => {
+                                snap.nightmare_remaining_time = parse_lua_f32(nv).unwrap_or(0.0);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            "weather" | "caveweather" => {
+                if let Some(wi) = strip_braces(v) {
+                    for (wk, wv) in iter_top_level_fields(wi) {
+                        match wk {
+                            "moisture" => snap.moisture = parse_lua_f32(wv).unwrap_or(0.0),
+                            "wetness" => snap.wetness = parse_lua_f32(wv).unwrap_or(0.0),
+                            "preciptype" => {
+                                snap.precip_type = parse_lua_string(wv).unwrap_or_default();
+                            }
+                            "temperature" => snap.temperature = parse_lua_f32(wv).unwrap_or(0.0),
+                            "snowlevel" => snap.snow_level = parse_lua_f32(wv).unwrap_or(0.0),
+                            _ => {}
                         }
                     }
                 }
@@ -581,6 +737,8 @@ fn parse_world_network_clock(inner: &str) -> WorldClockSnapshot {
             _ => {}
         }
     }
+    // DST lunar cycle (scripts/components/clock.lua): full moon occurs on cycle day 11 at night.
+    snap.is_fullmoon = snap.is_night() && snap.moon_phase_cycle == 11;
     snap
 }
 

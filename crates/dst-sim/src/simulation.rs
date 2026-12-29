@@ -12,13 +12,48 @@ use dst_core::{
 };
 use dst_lua::{DstLuaHost, HostState, ScriptsArchive};
 use dst_physics::{ContactEvent, FastDstPhysics, PhysicsBackend};
-use dst_replay::{ReplayEvent, ReplayFrame, ReplayMetadata, ReplayWriter};
+use dst_replay::{ReplayEvent, ReplayFrame, ReplayMetadata, ReplayWriter, TileDelta};
 use dst_world::{
     load_dst_save, load_world, GroundCreep, HydratedEntity, LoadedWorld, PopulationMode,
     RoadManager, ShardKind, TopologyGraph, WorldMap, WorldSource,
 };
 use mlua::{Function, Table};
+use std::cell::RefCell;
 use std::sync::Arc;
+
+/// Curated set of headless-verified DST gameplay prefabs hydrated via full `SpawnPrefab`
+/// when inside the active radius of a loaded save/map/arena.
+fn is_full_hydration_prefab(prefab: &str) -> bool {
+    matches!(
+        prefab,
+        "evergreen"
+            | "evergreen_short"
+            | "evergreen_normal"
+            | "evergreen_tall"
+            | "evergreen_sparse"
+            | "pillar_ruins"
+            | "pillar_cave"
+            | "pillar_cave_rock"
+            | "pillar_algae"
+            | "pillar_stalactite"
+            | "spider"
+            | "minotaur"
+            | "log"
+            | "carrot"
+            | "axe"
+            | "armorwood"
+            | "lantern"
+            | "monstermeat"
+            | "twigs"
+            | "cutgrass"
+            | "flint"
+            | "rocks"
+            | "goldnugget"
+            | "silk"
+            | "spidergland"
+            | "pinecone"
+    )
+}
 
 /// Summary metadata about the loaded world snapshot/map/arena.
 #[derive(Clone, Debug)]
@@ -27,20 +62,61 @@ pub struct WorldSummary {
     pub width: u32,
     pub height: u32,
     pub spawn_pos: Vec3,
+    /// Actual number of loaded entities instantiated into the live runtime (`EntityStore` + `SpatialIndex` + `Ents`).
     pub hydrated_entity_count: usize,
+    /// Subset hydrated via full real DST `SpawnPrefab(name)`.
+    pub hydrated_prefab_count: usize,
+    /// Subset hydrated as lightweight `EntityScript` + `Transform` + optional obstacle physics records.
+    pub hydrated_record_count: usize,
+    /// Total input entity descriptors returned by the world loader before hydration.
+    pub hydrated_source_count: usize,
     pub world_guid: Guid,
     pub tile_checksum: u64,
+    pub world_cycles: u32,
+    pub world_phase: String,
+    pub world_season: String,
 }
 
-/// Summary returned by each [`Simulation::step_tick`] call.
-#[derive(Clone, Debug, Default)]
-pub struct TickSummary {
-    pub tick: u64,
-    pub sim_time: f64,
-    pub rpcs_delivered: usize,
-    pub physics_contacts: usize,
-    pub woke_count: usize,
-    pub slept_count: usize,
+#[derive(Clone, Debug)]
+struct TileDeltaTracker {
+    last_checksum: u32,
+    last_tiles: Vec<u16>,
+}
+
+impl TileDeltaTracker {
+    fn from_map(map: &WorldMap) -> Self {
+        Self {
+            last_checksum: map.tile_checksum(),
+            last_tiles: map.tiles.clone(),
+        }
+    }
+
+    fn collect_deltas(&mut self, map: &WorldMap) -> Vec<TileDelta> {
+        let cur_checksum = map.tile_checksum();
+        if cur_checksum == self.last_checksum && map.tiles == self.last_tiles {
+            return Vec::new();
+        }
+        let w = map.width as usize;
+        let mut deltas = Vec::new();
+        if self.last_tiles.len() == map.tiles.len() {
+            for (idx, (&old_t, &new_t)) in
+                self.last_tiles.iter().zip(map.tiles.iter()).enumerate()
+            {
+                if old_t != new_t {
+                    let tx = (idx % w) as u16;
+                    let ty = (idx / w) as u16;
+                    deltas.push(TileDelta {
+                        tx,
+                        ty,
+                        new_tile: new_t,
+                    });
+                }
+            }
+        }
+        self.last_tiles.clone_from(&map.tiles);
+        self.last_checksum = cur_checksum;
+        deltas
+    }
 }
 
 /// Complete authoritative DST simulation world (isolated per worker thread, zero global locks).
@@ -52,6 +128,19 @@ pub struct Simulation {
     player_guid: Option<Guid>,
     summary: WorldSummary,
     hydrated_entities: Vec<HydratedEntity>,
+    hydrated_guids: Vec<Guid>,
+    tile_tracker: RefCell<TileDeltaTracker>,
+}
+
+/// Summary returned by each [`Simulation::step_tick`] call.
+#[derive(Clone, Debug, Default)]
+pub struct TickSummary {
+    pub tick: u64,
+    pub sim_time: f64,
+    pub rpcs_delivered: usize,
+    pub physics_contacts: usize,
+    pub woke_count: usize,
+    pub slept_count: usize,
 }
 
 fn make_physics_backend(kind: PhysicsBackendKind) -> Result<Box<dyn PhysicsBackend>, SimError> {
@@ -145,18 +234,22 @@ impl Simulation {
         let height = loaded.map.height;
         let spawn_pos = loaded.spawn_pos;
         let tile_checksum = loaded.map.tile_checksum();
+        let saved_clock = loaded.clock.clone();
         let hydrated_entities = loaded.entities.clone();
+        let tile_tracker = TileDeltaTracker::from_map(&loaded.map);
 
         let physics = make_physics_backend(cfg.physics_backend)?;
         let state = HostState::from_loaded_world(cfg.seed, loaded, shared_anims, physics);
         let host = DstLuaHost::new(shared_scripts, state)?;
 
-        let default_ambient = match shard {
-            ShardKind::Caves => [0.0, 0.0, 0.0],
-            ShardKind::Surface | ShardKind::Arena => [1.0, 0.902, 0.620],
-        };
-        let ambient_rgb = cfg.ambient_rgb.unwrap_or(default_ambient);
-        let world_guid = boot_world_runtime(&host, shard, ambient_rgb)?;
+        let (world_guid, validated_env) =
+            boot_world_runtime(&host, shard, saved_clock.as_ref(), cfg.ambient_rgb)?;
+
+        // Actually populate `loaded.entities` into the live `HostState` (`EntityStore` +
+        // `SpatialIndex` + Lua `Ents`) so loaded worlds are populated rather than empty (`F-015`).
+        let (hydrated_guids, hydrated_prefab_count, hydrated_record_count) =
+            hydrate_loaded_entities(&host, &hydrated_entities, spawn_pos, cfg.population_mode)?;
+        let hydrated_entity_count = hydrated_guids.len();
 
         let recorder = if let Some(ref path) = cfg.record_replay {
             if let Some(parent) = path.parent() {
@@ -184,9 +277,15 @@ impl Simulation {
             width,
             height,
             spawn_pos,
-            hydrated_entity_count: hydrated_entities.len(),
+            hydrated_entity_count,
+            hydrated_prefab_count,
+            hydrated_record_count,
+            hydrated_source_count: hydrated_entities.len(),
             world_guid,
             tile_checksum: u64::from(tile_checksum),
+            world_cycles: validated_env.cycles,
+            world_phase: validated_env.phase.to_owned(),
+            world_season: validated_env.season.to_owned(),
         };
 
         Ok(Self {
@@ -197,6 +296,8 @@ impl Simulation {
             player_guid: None,
             summary,
             hydrated_entities,
+            hydrated_guids,
+            tile_tracker: RefCell::new(tile_tracker),
         })
     }
 
@@ -229,10 +330,11 @@ impl Simulation {
         // Step 3: PostPhysicsWallUpdate(dt32)
         self.host.call_post_physics_wall_update(TICK_DT_F32)?;
 
-        // Step 4: Advance authoritative simulation tick + flush dirty net_* variables
+        // Step 4: Advance authoritative simulation tick + pathfinder delay counters + flush netvars
         let (new_tick, sim_time) = {
             let mut st = self.host.state().borrow_mut();
             st.clock.advance_tick();
+            st.pathfinder.step_tick();
             (st.clock.tick, st.clock.time())
         };
         self.host.flush_dirty_netvars()?;
@@ -295,7 +397,11 @@ impl Simulation {
         // Step 11: Capture & stream replay frame if recorder is active
         if self.recorder.is_some() {
             let events = self.drain_lua_traced_events(new_tick as u32, sim_time)?;
-            let frame = capture_frame(&self.host, self.player_guid, events)?;
+            let tile_deltas = {
+                let st = self.host.state().borrow();
+                self.tile_tracker.borrow_mut().collect_deltas(&st.map)
+            };
+            let frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
             if let Some(ref mut writer) = self.recorder {
                 writer.push_frame(&frame)?;
             }
@@ -620,12 +726,13 @@ impl Simulation {
 
     /// Captures a one-off [`ReplayFrame`] without requiring an active file recorder.
     pub fn capture_replay_frame(&self) -> Result<ReplayFrame, SimError> {
-        let (tick, sim_t) = {
+        let (tick, sim_t, tile_deltas) = {
             let st = self.host.state().borrow();
-            (st.clock.tick as u32, st.clock.time())
+            let deltas = self.tile_tracker.borrow_mut().collect_deltas(&st.map);
+            (st.clock.tick as u32, st.clock.time(), deltas)
         };
         let events = self.drain_lua_traced_events(tick, sim_t)?;
-        capture_frame(&self.host, self.player_guid, events)
+        capture_frame(&self.host, self.player_guid, events, tile_deltas)
     }
 
     /// Finalizes and flushes the `.dstreplay` footer seek index (must be called before dropping
@@ -683,6 +790,11 @@ impl Simulation {
     }
 
     #[inline]
+    pub fn hydrated_guids(&self) -> &[Guid] {
+        &self.hydrated_guids
+    }
+
+    #[inline]
     pub fn pending_rpc_count(&self) -> usize {
         self.rpc_queue.len()
     }
@@ -697,4 +809,120 @@ impl Drop for Simulation {
     fn drop(&mut self) {
         let _ = self.finish_replay();
     }
+}
+
+/// Hydrates loaded world entity descriptors into the live runtime (`EntityStore`, `SpatialIndex`,
+/// optional obstacle physics, and Lua `Ents`) so saved worlds and arenas have real participating
+/// entities rather than an empty store (`F-015`).
+fn hydrate_loaded_entities(
+    host: &DstLuaHost,
+    entities: &[HydratedEntity],
+    spawn_pos: Vec3,
+    pop_mode: SimPopulationMode,
+) -> Result<(Vec<Guid>, usize, usize), SimError> {
+    if entities.is_empty() {
+        return Ok((Vec::new(), 0, 0));
+    }
+
+    for (idx, he) in entities.iter().enumerate() {
+        if he.prefab.is_empty() {
+            return Err(SimError::InvalidConfig(format!(
+                "hydrated entity[{idx}] has empty prefab name"
+            )));
+        }
+        if !he.pos.x.is_finite() || !he.pos.y.is_finite() || !he.pos.z.is_finite() {
+            return Err(SimError::InvalidConfig(format!(
+                "hydrated entity[{idx}] ('{}') has non-finite position {:?}",
+                he.prefab, he.pos
+            )));
+        }
+    }
+
+    let full_prefab_center = match pop_mode {
+        SimPopulationMode::RoiCrop { center, .. } => center,
+        SimPopulationMode::FullShard => spawn_pos,
+    };
+    let allow_all_full =
+        matches!(pop_mode, SimPopulationMode::RoiCrop { .. }) || entities.len() <= 256;
+
+    let lua = host.lua();
+    let specs = lua.create_table_with_capacity(entities.len(), 0)?;
+    for (i, he) in entities.iter().enumerate() {
+        let row = lua.create_table_with_capacity(0, 6)?;
+        row.raw_set("prefab", he.prefab.as_str())?;
+        row.raw_set("x", he.pos.x as f64)?;
+        row.raw_set("y", he.pos.y as f64)?;
+        row.raw_set("z", he.pos.z as f64)?;
+        row.raw_set("radius", he.radius.unwrap_or(0.0) as f64)?;
+        let near_active =
+            allow_all_full || he.pos.dist_sq_xz(full_prefab_center) <= SLEEP_RADIUS_SQ;
+        row.raw_set(
+            "try_full",
+            near_active && is_full_hydration_prefab(&he.prefab),
+        )?;
+        specs.raw_set(i + 1, row)?;
+    }
+
+    let hydrate_fn: Function = lua
+        .load(
+            r#"
+            local specs = ...
+            local guids = {}
+            local full_count = 0
+            local rec_count = 0
+            for i = 1, #specs do
+                local s = specs[i]
+                local inst = nil
+                local is_full = false
+                if s.try_full then
+                    local ok, spawned = pcall(SpawnPrefab, s.prefab)
+                    if ok and spawned ~= nil and spawned:IsValid() then
+                        inst = spawned
+                        is_full = true
+                    end
+                end
+                if inst == nil then
+                    inst = CreateEntity(s.prefab)
+                    inst:SetPrefabName(s.prefab)
+                    inst.entity:AddTransform()
+                    if s.radius and s.radius > 0 then
+                        MakeObstaclePhysics(inst, s.radius)
+                    end
+                end
+                if inst.Transform then
+                    inst.Transform:SetPosition(s.x, s.y, s.z)
+                end
+                inst.sleepstatepending = true
+                guids[#guids + 1] = inst.GUID
+                if is_full then
+                    full_count = full_count + 1
+                else
+                    rec_count = rec_count + 1
+                end
+            end
+            return guids, full_count, rec_count
+            "#,
+        )
+        .set_name("@dst_sim_hydrate_entities")
+        .into_function()?;
+
+    let (guids_tbl, full_count, rec_count): (Table, usize, usize) = hydrate_fn.call(specs)?;
+    let mut guids = Vec::with_capacity(guids_tbl.raw_len());
+    for g in guids_tbl.sequence_values::<u32>() {
+        guids.push(Guid(g?));
+    }
+
+    // Mark hydrated entities as sleep-state-pending in Rust `EntityStore` so the first
+    // `step_activation_hysteresis` pass wakes those within 64u of the player and sleeps distant ones.
+    {
+        let mut st = host.state().borrow_mut();
+        for &g in &guids {
+            if let Some(rec) = st.entities.get_mut(g) {
+                rec.awake = false;
+                rec.sleep_state_pending = true;
+            }
+        }
+    }
+
+    Ok((guids, full_count, rec_count))
 }

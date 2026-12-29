@@ -21,6 +21,8 @@ use crate::{HydratedEntity, LoadedWorld, ShardKind};
 
 pub const TAXONOMY_HASH: &str = "3ad1b680272899b5";
 pub const MAX_MAP_DIM: u32 = 512;
+const MAX_NPZ_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NPZ_AGGREGATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Canonical 17 Overworld biome channels matching `map_model/taxonomy.py`.
 pub const SURFACE_BIOMES: [&str; 17] = [
@@ -144,8 +146,9 @@ impl NpzMapData {
         let file = File::open(path).map_err(|e| WorldError::io(path, e))?;
         let mut archive = ZipArchive::new(file)?;
 
-        let shard_str = read_npy_string(&mut archive, "shard.npy")?;
-        let taxonomy_hash = read_npy_string(&mut archive, "taxonomy_hash.npy")?;
+        let mut total_read = 0usize;
+        let shard_str = read_npy_string(&mut archive, "shard.npy", &mut total_read)?;
+        let taxonomy_hash = read_npy_string(&mut archive, "taxonomy_hash.npy", &mut total_read)?;
         if taxonomy_hash != TAXONOMY_HASH {
             return Err(WorldError::Npz(format!(
                 "taxonomy_hash mismatch: got {taxonomy_hash:?}, expected {TAXONOMY_HASH:?}"
@@ -162,26 +165,39 @@ impl NpzMapData {
             }
         };
 
-        let width = read_npy_i32_scalar(&mut archive, "width.npy")? as u32;
-        let height = read_npy_i32_scalar(&mut archive, "height.npy")? as u32;
-        if width == 0 || height == 0 || width > MAX_MAP_DIM || height > MAX_MAP_DIM {
+        let raw_w = read_npy_i32_scalar(&mut archive, "width.npy", &mut total_read)?;
+        let raw_h = read_npy_i32_scalar(&mut archive, "height.npy", &mut total_read)?;
+        if raw_w <= 0 || raw_h <= 0 || (raw_w as u32) > MAX_MAP_DIM || (raw_h as u32) > MAX_MAP_DIM {
             return Err(WorldError::Npz(format!(
-                "invalid .npz dimensions {width}x{height} (must be 1..={MAX_MAP_DIM})"
+                "invalid .npz dimensions {raw_w}x{raw_h} (must be 1..={MAX_MAP_DIM})"
             )));
         }
-        let n_pix = (width as usize) * (height as usize);
+        let width = raw_w as u32;
+        let height = raw_h as u32;
+        let n_pix = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| WorldError::Npz(format!("pixel count overflow: {width}x{height}")))?;
+        let expected_packed_bytes = n_pix.div_ceil(8);
 
-        let (tiles_shape, tiles) = read_npy_u16(&mut archive, "tiles.npy")?;
+        let (tiles_shape, tiles) = read_npy_u16(&mut archive, "tiles.npy", &mut total_read)?;
         if tiles_shape != [height as usize, width as usize] || tiles.len() != n_pix {
             return Err(WorldError::Npz(format!(
                 "tiles.npy shape mismatch: {tiles_shape:?} vs [{height}, {width}]"
             )));
         }
 
-        let (_, roads_packed) = read_npy_u8(&mut archive, "roads_packed.npy")?;
+        let (roads_shape, roads_packed) =
+            read_npy_u8(&mut archive, "roads_packed.npy", &mut total_read)?;
+        if roads_shape.len() != 1 || roads_packed.len() != expected_packed_bytes {
+            return Err(WorldError::Npz(format!(
+                "roads_packed.npy size mismatch: shape={roads_shape:?} len={} expected={expected_packed_bytes}",
+                roads_packed.len()
+            )));
+        }
         let roads = unpack_bits_msb(&roads_packed, n_pix);
 
-        let (biomes_shape, biomes_packed) = read_npy_u8(&mut archive, "biomes_packed.npy")?;
+        let (biomes_shape, biomes_packed) =
+            read_npy_u8(&mut archive, "biomes_packed.npy", &mut total_read)?;
         if biomes_shape.len() != 2 {
             return Err(WorldError::Npz(format!(
                 "expected 2D biomes_packed.npy, got shape {biomes_shape:?}"
@@ -199,16 +215,40 @@ impl NpzMapData {
                 "biomes_packed channel count {num_biomes} != expected {expected_biomes} for {shard:?}"
             )));
         }
+        if packed_stride != expected_packed_bytes {
+            return Err(WorldError::Npz(format!(
+                "biomes_packed stride mismatch: got {packed_stride}, expected {expected_packed_bytes}"
+            )));
+        }
+        let expected_biome_bytes = num_biomes
+            .checked_mul(packed_stride)
+            .ok_or_else(|| WorldError::Npz("biomes_packed size overflow".to_string()))?;
+        if biomes_packed.len() != expected_biome_bytes {
+            return Err(WorldError::Npz(format!(
+                "biomes_packed payload truncated: got {} bytes, expected {expected_biome_bytes}",
+                biomes_packed.len()
+            )));
+        }
         let mut biomes = Vec::with_capacity(num_biomes);
         for b in 0..num_biomes {
-            let row = &biomes_packed[b * packed_stride..(b + 1) * packed_stride];
+            let start = b * packed_stride;
+            let row = &biomes_packed[start..start + packed_stride];
             biomes.push(unpack_bits_msb(row, n_pix));
         }
 
-        let (poi_shape, poi_flat) = read_npy_i16(&mut archive, "poi_coords.npy")?;
+        let (poi_shape, poi_flat) = read_npy_i16(&mut archive, "poi_coords.npy", &mut total_read)?;
         if poi_shape.len() != 2 || poi_shape[1] != 3 {
             return Err(WorldError::Npz(format!(
                 "expected [N, 3] poi_coords.npy, got {poi_shape:?}"
+            )));
+        }
+        let expected_poi_elems = poi_shape[0]
+            .checked_mul(3)
+            .ok_or_else(|| WorldError::Npz("poi_coords shape overflow".to_string()))?;
+        if poi_flat.len() != expected_poi_elems {
+            return Err(WorldError::Npz(format!(
+                "poi_coords.npy truncated: got {} elements, expected {expected_poi_elems}",
+                poi_flat.len()
             )));
         }
         let mut poi_coords = Vec::with_capacity(poi_shape[0]);
@@ -216,10 +256,20 @@ impl NpzMapData {
             poi_coords.push((row[0], row[1], row[2]));
         }
 
-        let (spawn_shape, spawn_flat) = read_npy_i16(&mut archive, "spawn_tiles.npy")?;
+        let (spawn_shape, spawn_flat) =
+            read_npy_i16(&mut archive, "spawn_tiles.npy", &mut total_read)?;
         if spawn_shape.len() != 2 || spawn_shape[1] != 2 {
             return Err(WorldError::Npz(format!(
                 "expected [S, 2] spawn_tiles.npy, got {spawn_shape:?}"
+            )));
+        }
+        let expected_spawn_elems = spawn_shape[0]
+            .checked_mul(2)
+            .ok_or_else(|| WorldError::Npz("spawn_tiles shape overflow".to_string()))?;
+        if spawn_flat.len() != expected_spawn_elems {
+            return Err(WorldError::Npz(format!(
+                "spawn_tiles.npy truncated: got {} elements, expected {expected_spawn_elems}",
+                spawn_flat.len()
             )));
         }
         let mut spawn_tiles = Vec::with_capacity(spawn_shape[0]);
@@ -382,14 +432,37 @@ struct NpyRaw {
     data: Vec<u8>,
 }
 
-fn read_npy_raw(archive: &mut ZipArchive<File>, entry_name: &str) -> Result<NpyRaw, WorldError> {
-    let mut entry = archive
+fn checked_shape_elems(shape: &[usize], entry_name: &str) -> Result<usize, WorldError> {
+    let mut prod = 1usize;
+    for &dim in shape {
+        prod = prod.checked_mul(dim).ok_or_else(|| {
+            WorldError::Npz(format!("{entry_name}: shape product overflow ({shape:?})"))
+        })?;
+    }
+    Ok(prod)
+}
+
+fn read_npy_raw(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+    total_read: &mut usize,
+) -> Result<NpyRaw, WorldError> {
+    let entry = archive
         .by_name(entry_name)
         .map_err(|e| WorldError::Npz(format!("missing {entry_name}: {e}")))?;
+    let remaining_budget = MAX_NPZ_AGGREGATE_BYTES.saturating_sub(*total_read);
+    let cap = MAX_NPZ_ENTRY_BYTES.min(remaining_budget);
     let mut buf = Vec::new();
     entry
+        .take((cap as u64).saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|e| WorldError::Npz(format!("read {entry_name}: {e}")))?;
+    if buf.len() > cap {
+        return Err(WorldError::Npz(format!(
+            "{entry_name}: exceeds decompressed archive byte budget ({cap} bytes)"
+        )));
+    }
+    *total_read = total_read.saturating_add(buf.len());
 
     if buf.len() < 10 || &buf[0..6] != b"\x93NUMPY" {
         return Err(WorldError::Npz(format!(
@@ -413,7 +486,9 @@ fn read_npy_raw(archive: &mut ZipArchive<File>, entry_name: &str) -> Result<NpyR
             )));
         }
     };
-    let data_start = hdr_start + hdr_len;
+    let data_start = hdr_start
+        .checked_add(hdr_len)
+        .ok_or_else(|| WorldError::Npz(format!("{entry_name}: header length overflow")))?;
     if data_start > buf.len() {
         return Err(WorldError::Npz(format!(
             "{entry_name}: .npy header extends past EOF"
@@ -463,9 +538,25 @@ fn parse_npy_header_shape(hdr: &str) -> Option<Vec<usize>> {
     Some(dims)
 }
 
-fn read_npy_string(archive: &mut ZipArchive<File>, name: &str) -> Result<String, WorldError> {
-    let raw = read_npy_raw(archive, name)?;
-    if raw.descr.starts_with("<U") {
+fn read_npy_string(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    total_read: &mut usize,
+) -> Result<String, WorldError> {
+    let raw = read_npy_raw(archive, name, total_read)?;
+    if let Some(rest) = raw.descr.strip_prefix("<U") {
+        let chars: usize = rest.parse().map_err(|_| {
+            WorldError::Npz(format!("{name}: invalid unicode dtype {}", raw.descr))
+        })?;
+        let expected = chars
+            .checked_mul(4)
+            .ok_or_else(|| WorldError::Npz(format!("{name}: unicode dtype overflow")))?;
+        if raw.data.len() != expected {
+            return Err(WorldError::Npz(format!(
+                "{name}: unicode payload size {} != expected {expected}",
+                raw.data.len()
+            )));
+        }
         let mut s = String::new();
         for chunk in raw.data.as_chunks::<4>().0 {
             let cp = LittleEndian::read_u32(chunk);
@@ -477,7 +568,16 @@ fn read_npy_string(archive: &mut ZipArchive<File>, name: &str) -> Result<String,
             }
         }
         Ok(s)
-    } else if raw.descr.starts_with("|S") || raw.descr.starts_with("S") {
+    } else if let Some(rest) = raw.descr.strip_prefix("|S").or_else(|| raw.descr.strip_prefix('S')) {
+        let expected: usize = rest
+            .parse()
+            .map_err(|_| WorldError::Npz(format!("{name}: invalid bytes dtype {}", raw.descr)))?;
+        if raw.data.len() != expected {
+            return Err(WorldError::Npz(format!(
+                "{name}: bytes payload size {} != expected {expected}",
+                raw.data.len()
+            )));
+        }
         let end = raw
             .data
             .iter()
@@ -492,11 +592,27 @@ fn read_npy_string(archive: &mut ZipArchive<File>, name: &str) -> Result<String,
     }
 }
 
-fn read_npy_i32_scalar(archive: &mut ZipArchive<File>, name: &str) -> Result<i32, WorldError> {
-    let raw = read_npy_raw(archive, name)?;
+fn read_npy_i32_scalar(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    total_read: &mut usize,
+) -> Result<i32, WorldError> {
+    let raw = read_npy_raw(archive, name, total_read)?;
+    let elems = checked_shape_elems(&raw.shape, name)?;
+    if elems != 1 {
+        return Err(WorldError::Npz(format!(
+            "{name}: expected scalar (1 element), got shape {:?}",
+            raw.shape
+        )));
+    }
     match raw.descr.as_str() {
-        "<i4" | "i4" if raw.data.len() >= 4 => Ok(LittleEndian::read_i32(&raw.data[..4])),
-        "<i8" | "i8" if raw.data.len() >= 8 => Ok(LittleEndian::read_i64(&raw.data[..8]) as i32),
+        "<i4" | "i4" if raw.data.len() == 4 => Ok(LittleEndian::read_i32(&raw.data[..4])),
+        "<i8" | "i8" if raw.data.len() == 8 => {
+            let v = LittleEndian::read_i64(&raw.data[..8]);
+            i32::try_from(v).map_err(|_| {
+                WorldError::Npz(format!("{name}: i64 scalar {v} out of i32 range"))
+            })
+        }
         other => Err(WorldError::Npz(format!(
             "{name}: expected int scalar, got {other} ({} bytes)",
             raw.data.len()
@@ -504,41 +620,81 @@ fn read_npy_i32_scalar(archive: &mut ZipArchive<File>, name: &str) -> Result<i32
     }
 }
 
-fn read_npy_u8(archive: &mut ZipArchive<File>, name: &str) -> Result<(Vec<usize>, Vec<u8>), WorldError> {
-    let raw = read_npy_raw(archive, name)?;
+fn read_npy_u8(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    total_read: &mut usize,
+) -> Result<(Vec<usize>, Vec<u8>), WorldError> {
+    let raw = read_npy_raw(archive, name, total_read)?;
     if raw.descr != "|u1" && raw.descr != "u1" {
         return Err(WorldError::Npz(format!(
             "{name}: expected |u1, got {}",
             raw.descr
         )));
     }
+    let expected = checked_shape_elems(&raw.shape, name)?;
+    if raw.data.len() != expected {
+        return Err(WorldError::Npz(format!(
+            "{name}: u8 payload length {} != expected {expected} for shape {:?}",
+            raw.data.len(),
+            raw.shape
+        )));
+    }
     Ok((raw.shape, raw.data))
 }
 
-fn read_npy_u16(archive: &mut ZipArchive<File>, name: &str) -> Result<(Vec<usize>, Vec<u16>), WorldError> {
-    let raw = read_npy_raw(archive, name)?;
+fn read_npy_u16(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    total_read: &mut usize,
+) -> Result<(Vec<usize>, Vec<u16>), WorldError> {
+    let raw = read_npy_raw(archive, name, total_read)?;
     if raw.descr != "<u2" {
         return Err(WorldError::Npz(format!(
             "{name}: expected <u2, got {}",
             raw.descr
         )));
     }
-    let count = raw.data.len() / 2;
-    let mut out = vec![0u16; count];
-    LittleEndian::read_u16_into(&raw.data[..count * 2], &mut out);
+    let expected_elems = checked_shape_elems(&raw.shape, name)?;
+    let expected_bytes = expected_elems
+        .checked_mul(2)
+        .ok_or_else(|| WorldError::Npz(format!("{name}: u16 byte length overflow")))?;
+    if raw.data.len() != expected_bytes {
+        return Err(WorldError::Npz(format!(
+            "{name}: u16 payload length {} != expected {expected_bytes} for shape {:?}",
+            raw.data.len(),
+            raw.shape
+        )));
+    }
+    let mut out = vec![0u16; expected_elems];
+    LittleEndian::read_u16_into(&raw.data, &mut out);
     Ok((raw.shape, out))
 }
 
-fn read_npy_i16(archive: &mut ZipArchive<File>, name: &str) -> Result<(Vec<usize>, Vec<i16>), WorldError> {
-    let raw = read_npy_raw(archive, name)?;
+fn read_npy_i16(
+    archive: &mut ZipArchive<File>,
+    name: &str,
+    total_read: &mut usize,
+) -> Result<(Vec<usize>, Vec<i16>), WorldError> {
+    let raw = read_npy_raw(archive, name, total_read)?;
     if raw.descr != "<i2" {
         return Err(WorldError::Npz(format!(
             "{name}: expected <i2, got {}",
             raw.descr
         )));
     }
-    let count = raw.data.len() / 2;
-    let mut out = vec![0i16; count];
-    LittleEndian::read_i16_into(&raw.data[..count * 2], &mut out);
+    let expected_elems = checked_shape_elems(&raw.shape, name)?;
+    let expected_bytes = expected_elems
+        .checked_mul(2)
+        .ok_or_else(|| WorldError::Npz(format!("{name}: i16 byte length overflow")))?;
+    if raw.data.len() != expected_bytes {
+        return Err(WorldError::Npz(format!(
+            "{name}: i16 payload length {} != expected {expected_bytes} for shape {:?}",
+            raw.data.len(),
+            raw.shape
+        )));
+    }
+    let mut out = vec![0i16; expected_elems];
+    LittleEndian::read_i16_into(&raw.data, &mut out);
     Ok((raw.shape, out))
 }

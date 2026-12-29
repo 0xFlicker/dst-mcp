@@ -27,6 +27,18 @@ pub const FLAG_HAS_RL_STEPS: u16 = 1 << 1;
 pub const FLAG_HAS_MAP_OVERLAY: u16 = 1 << 2;
 pub const FLAG_HAS_ARENA_GRIDS: u16 = 1 << 3;
 pub const FLAG_LEGACY_IMPORTED: u16 = 1 << 4;
+pub const FLAG_HAS_TILE_DELTAS: u16 = 1 << 5;
+
+// Strict deserialization & wire safety budgets (prevents OOM / zip-bomb DoS on untrusted files).
+pub const MAX_META_JSON_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_STATIC_COMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_STATIC_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_CHUNK_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_CHUNK_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_INDEX_CHUNKS: usize = 2_000_000;
+pub const MAX_TILE_CELLS: usize = 4096 * 4096;
+pub const MAX_NESTED_COUNT: usize = 1_000_000;
+pub const MAX_ACTION_PROBS_TOP4: usize = 4;
 
 // Player status bitflags.
 pub mod player_flags {

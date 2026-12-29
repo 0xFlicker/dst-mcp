@@ -94,6 +94,8 @@ pub struct NetVarRecord {
     pub local_dirty: bool,
     /// Prevents queuing duplicate dirty events before flush.
     pub dirty_queued: bool,
+    /// `false` once superseded by redeclaration or entity retirement so old handles are inert.
+    pub active: bool,
 }
 
 /// Authoritative store of all entity network variables and pending dirty-event queue.
@@ -110,7 +112,10 @@ impl NetVarStore {
     }
 
     /// Declares or replaces a network variable on `guid`.
-    /// Matches engine behavior: duplicate `(guid, name)` replaces the earlier declaration.
+    ///
+    /// On redeclaration of `(guid, name)`, any pending dirty-queue entry for the earlier record is
+    /// removed and the superseded handle becomes inert (`active = false`) so duplicate dirty events
+    /// and cross-type handle corruption cannot occur.
     pub fn declare(
         &mut self,
         guid: Guid,
@@ -118,14 +123,12 @@ impl NetVarStore {
         dirty_event: Option<String>,
         kind: NetVarKind,
     ) -> NetVarId {
-        if let Some(&existing_id) = self.by_entity_name.get(&(guid, name.clone())) {
-            let rec = &mut self.vars[existing_id.0 as usize];
-            rec.dirty_event = dirty_event;
-            rec.kind = kind;
-            rec.value = kind.default_value();
-            rec.local_dirty = false;
-            rec.dirty_queued = false;
-            return existing_id;
+        if let Some(old_id) = self.by_entity_name.remove(&(guid, name.clone())) {
+            self.dirty_queue.retain(|&queued| queued != old_id);
+            if let Some(old_rec) = self.vars.get_mut(old_id.0 as usize) {
+                old_rec.dirty_queued = false;
+                old_rec.active = false;
+            }
         }
         let id = NetVarId(self.vars.len() as u32);
         self.by_entity_name.insert((guid, name.clone()), id);
@@ -137,12 +140,13 @@ impl NetVarStore {
             value: kind.default_value(),
             local_dirty: false,
             dirty_queued: false,
+            active: true,
         });
         id
     }
 
     pub fn get(&self, id: NetVarId) -> Option<&NetVarRecord> {
-        self.vars.get(id.0 as usize)
+        self.vars.get(id.0 as usize).filter(|r| r.active)
     }
 
     /// Applies `netvar:set(val)` — triggers dirty event if value changed OR `set_local` was used.
@@ -150,6 +154,9 @@ impl NetVarStore {
         let Some(rec) = self.vars.get_mut(id.0 as usize) else {
             return;
         };
+        if !rec.active {
+            return;
+        }
         let changed = rec.value != new_val;
         rec.value = new_val;
         let should_fire = changed || rec.local_dirty;
@@ -166,6 +173,9 @@ impl NetVarStore {
         let Some(rec) = self.vars.get_mut(id.0 as usize) else {
             return;
         };
+        if !rec.active {
+            return;
+        }
         rec.value = new_val;
         rec.local_dirty = true;
     }
@@ -175,8 +185,10 @@ impl NetVarStore {
         for id in self.dirty_queue.drain(..) {
             if let Some(rec) = self.vars.get_mut(id.0 as usize) {
                 rec.dirty_queued = false;
-                if let Some(ev) = &rec.dirty_event {
-                    out.push((rec.guid, ev.clone()));
+                if rec.active {
+                    if let Some(ev) = &rec.dirty_event {
+                        out.push((rec.guid, ev.clone()));
+                    }
                 }
             }
         }
@@ -189,8 +201,10 @@ impl NetVarStore {
             if let Some(rec) = self.vars.get_mut(id.0 as usize) {
                 if rec.guid == guid {
                     rec.dirty_queued = false;
-                    if let Some(ev) = &rec.dirty_event {
-                        out.push((rec.guid, ev.clone()));
+                    if rec.active {
+                        if let Some(ev) = &rec.dirty_event {
+                            out.push((rec.guid, ev.clone()));
+                        }
                     }
                     continue;
                 }
@@ -205,15 +219,29 @@ impl NetVarStore {
         self.dirty_queue.retain(|&id| {
             self.vars
                 .get(id.0 as usize)
-                .is_some_and(|r| r.guid != guid)
+                .is_some_and(|r| r.active && r.guid != guid)
         });
+        let retired_ids: Vec<NetVarId> = self
+            .by_entity_name
+            .iter()
+            .filter_map(|((g, _), &id)| (*g == guid).then_some(id))
+            .collect();
+        for id in retired_ids {
+            if let Some(rec) = self.vars.get_mut(id.0 as usize) {
+                rec.active = false;
+                rec.dirty_queued = false;
+            }
+        }
         self.by_entity_name.retain(|(g, _), _| *g != guid);
     }
 
     /// Reads the current typed value by `(guid, name)` (helpful for Rust tests and `dst-rl`).
     pub fn value_by_name(&self, guid: Guid, name: &str) -> Option<&NetVarValue> {
         let id = self.by_entity_name.get(&(guid, name.to_owned()))?;
-        self.vars.get(id.0 as usize).map(|r| &r.value)
+        self.vars
+            .get(id.0 as usize)
+            .filter(|r| r.active)
+            .map(|r| &r.value)
     }
 }
 

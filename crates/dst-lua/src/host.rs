@@ -11,7 +11,7 @@ use dst_world::{
     world_tiles, GroundCreep, LightWorld, LoadedWorld, MapExplorer, Pathfinder, RoadManager,
     ShardKind, TopologyGraph, WorldMap,
 };
-use mlua::{Function, Lua, LuaOptions, StdLib, Table};
+use mlua::{ChunkMode, Function, Lua, LuaOptions, StdLib, Table};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -272,7 +272,9 @@ impl HostState {
     }
 
     /// Retires `guid` from `EntityStore`, `NetVarStore`, `SpatialIndex`, `PhysicsBackend`,
-    /// `LightWorld`, and `GroundCreep`. Returns `true` if `guid` was previously valid.
+    /// `LightWorld`, and `GroundCreep`, and resynchronizes any surviving detached children
+    /// (and their descendants) across spatial, physics, light, and creep subsystems.
+    /// Returns `true` if `guid` was previously valid.
     pub fn retire_entity_all(&mut self, guid: Guid) -> bool {
         let cleanup = self.entities.get(guid).map(|r| {
             (
@@ -280,13 +282,15 @@ impl HostState {
                 r.has_light,
                 r.has_light_watcher,
                 r.has_ground_creep_entity,
+                r.children.clone(),
             )
         });
         let retired = self.entities.retire(guid);
         if retired {
             self.netvars.remove_entity(guid);
             self.spatial.remove(guid);
-            if let Some((physics_body, has_light, has_light_watcher, has_creep)) = cleanup {
+            if let Some((physics_body, has_light, has_light_watcher, has_creep, children)) = cleanup
+            {
                 if let Some(bh) = physics_body {
                     self.physics.remove_body(bh);
                 }
@@ -298,6 +302,9 @@ impl HostState {
                 }
                 if has_creep {
                     self.creep.remove_circle(guid);
+                }
+                for child in children {
+                    self.sync_entity_position(child, true);
                 }
             }
         }
@@ -503,7 +510,10 @@ impl DstLuaHost {
                                "TheShard", "TheSystemService", "TheInventory", "TheItems",
                                "TheRawImgui", "ManifestManager", "GetTime", "GetTick",
                                "GetTickTime", "GetStaticTime", "GetStaticTick", "GetTimeReal",
-                               "GetTimeRealSeconds")
+                               "GetTimeRealSeconds",
+                               "PopupManagerWidget", "POPUPS", "POPUPS_BY_POPUP_CODE", "POPUP_IDS",
+                               "MOD_POPUPS_BY_POPUP_CODE", "MOD_POPUP_IDS",
+                               "GetPopupFromPopupCode", "GetPopupIDFromPopupCode")
 
                         function GetTickTime() return TheSim:GetTickTime() end
                         local _ticktime = GetTickTime()
@@ -529,6 +539,7 @@ impl DstLuaHost {
                         require("tuning")
                         require("json")
                         require("util")
+                        require("popupmanager")
                         require("vecutil")
                         require("vec3util")
                         require("mathutil")
@@ -585,6 +596,7 @@ impl DstLuaHost {
             .lua
             .load(lua_bytes)
             .set_name("=save_sandbox")
+            .set_mode(ChunkMode::Text)
             .set_environment(env)
             .eval()?;
         Ok(table)
@@ -608,7 +620,13 @@ impl DstLuaHost {
                 continue;
             }
             let chunk_name = format!("@{path}");
-            match self.lua.load(bytes).set_name(&chunk_name).into_function() {
+            match self
+                .lua
+                .load(bytes)
+                .set_name(&chunk_name)
+                .set_mode(ChunkMode::Text)
+                .into_function()
+            {
                 Ok(_) => ok_count += 1,
                 Err(e) => errors.push((path.to_owned(), e.to_string())),
             }
