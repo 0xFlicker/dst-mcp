@@ -1233,6 +1233,26 @@ assert(ctrl_mod.eval_midfight_flee(shadow_frame) == false, "Armored Wilson must 
 shadow_frame.p.head_absorb = 0
 assert(ctrl_mod.eval_midfight_flee(shadow_frame) == true, "Unarmored Wilson may still flee multiple sanity shadows when carrying light")
 
+-- 6. A 6-bat swarm (even with flickering targeting=false and a crawlinghorror) MUST trigger evade_and_escape!
+local bat_swarm_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        x = 346, z = -198, hp = 47, head_absorb = 0.8, head_dur_pct = 0.33, hands = "hambat", glow_rem = 0,
+        inv = { has_lantern = true, lantern_pct = 0.83, torch_cnt = 1, can_craft_torch = true },
+    },
+    mobs = {
+        { prefab = "crawlinghorror", x = 346, z = -194, targeting = true },
+        { prefab = "bat", x = 345, z = -198, targeting = false },
+        { prefab = "bat", x = 346, z = -196, targeting = true },
+        { prefab = "bat", x = 346, z = -200, targeting = false },
+        { prefab = "bat", x = 344, z = -196, targeting = false },
+        { prefab = "bat", x = 346, z = -193, targeting = false },
+        { prefab = "bat", x = 350, z = -202, targeting = false },
+    },
+    hazards = {},
+}
+assert(ctrl_mod.eval_midfight_flee(bat_swarm_frame) == true, "6-bat swarm + crawlinghorror must trigger evade_and_escape even when bats flicker targeting=false")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

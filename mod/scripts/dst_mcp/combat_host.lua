@@ -3362,6 +3362,7 @@ function M.bind(ctx)
         local danger_hostile = false
         local targeting_non_bat = 0
         local targeting_non_shadow = 0
+        local nearby_bats = 0
         local targeting_nightmare_monkeys = 0
         local targeting_slurpers = 0
         local targeting_rook = false
@@ -3379,6 +3380,9 @@ function M.bind(ctx)
                     local mc = ent.replica and ent.replica.combat
                     local targeting = mc and mc.GetTarget and mc:GetTarget() == player
                     local stance = crl_mob_stance(tostring(ent.GUID), ent.prefab)
+                    if ent.prefab == "bat" and d2 <= 100.0 and stance ~= "ignore" and stance ~= "safe" then
+                        nearby_bats = nearby_bats + 1
+                    end
                     if targeting and stance ~= "ignore" and stance ~= "safe"
                         and (ent:HasTag("attack") or ent:HasTag("hostile") or stance == "hostile" or COMBAT_AGGRESSIVE_PREFABS[ent.prefab] or ent:HasTag("werepig") or ent:HasTag("monster")) then
                         if not ambush_target then ambush_target = ent end
@@ -3415,8 +3419,10 @@ function M.bind(ctx)
             or (targeting_nightmare_monkeys >= 2)
             or (targeting_rook and targeting_non_bat >= 2)
             or (targeting_non_bat >= 4)
+            or (nearby_bats >= 6)
+            or (hp_cur ~= nil and hp_cur <= 55 and nearby_bats >= 4)
             or (hp_cur ~= nil and hp_cur <= 45 and targeting_non_bat >= 2)
-        if should_flee and (not near_tentacle) and has_armor and targeting_non_shadow == 0 and targeting_non_bat <= 3 then
+        if should_flee and (not near_tentacle) and has_armor and targeting_non_shadow == 0 and nearby_bats <= 2 and targeting_non_bat <= 3 then
             should_flee = false
         end
         if should_flee then
