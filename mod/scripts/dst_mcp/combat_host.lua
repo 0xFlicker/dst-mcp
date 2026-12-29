@@ -3216,6 +3216,8 @@ function M.bind(ctx)
         local near_tentacle = false
         local danger_hostile = false
         local targeting_non_bat = 0
+        local targeting_nightmare_monkeys = 0
+        local targeting_rook = false
         local threat_sum_x, threat_sum_z, threat_n = 0, 0, 0
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
             if ent and ent:IsValid() and ent ~= player and ent.Transform
@@ -3236,6 +3238,12 @@ function M.bind(ctx)
                         threat_sum_x, threat_sum_z, threat_n = threat_sum_x + ex, threat_sum_z + ez, threat_n + 1
                         if unarmored_flee_prefabs[ent.prefab] then danger_hostile = true end
                         if ent.prefab ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                        if ent.prefab == "monkey" and ent:HasTag("nightmare") then
+                            targeting_nightmare_monkeys = targeting_nightmare_monkeys + 1
+                        end
+                        if ent.prefab == "rook" or ent.prefab == "rook_nightmare" then
+                            targeting_rook = true
+                        end
                     end
                 end
             end
@@ -3246,7 +3254,14 @@ function M.bind(ctx)
         local body_eq = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.BODY) or nil
         local has_armor = (head_eq and COMBAT_ARMOR_STATS[head_eq.prefab] ~= nil and combat_item_pct(head_eq) > 0.01)
             or (body_eq and not COMBAT_BACKPACK_PREFABS[body_eq.prefab] and COMBAT_ARMOR_STATS[body_eq.prefab] ~= nil and combat_item_pct(body_eq) > 0.01)
-        local should_flee = near_tentacle or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
+        local hp_rep = player.replica and player.replica.health
+        local hp_cur = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
+        local should_flee = near_tentacle
+            or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
+            or (targeting_nightmare_monkeys >= 2)
+            or (targeting_rook and targeting_non_bat >= 2)
+            or (targeting_non_bat >= 4)
+            or (hp_cur ~= nil and hp_cur <= 45 and targeting_non_bat >= 2)
         local flee_dx, flee_dz, has_flee = 0, 0, false
         if should_flee and threat_n > 0 then
             local away_x = px - (threat_sum_x / threat_n)
@@ -3258,6 +3273,7 @@ function M.bind(ctx)
                 away_x, away_z = 1.0, 0.0
             end
             local wmap = G.TheWorld and G.TheWorld.Map
+            local creep = G.TheWorld and G.TheWorld.GroundCreep
             if wmap and wmap.IsPassableAtPoint then
                 local best_score = -1e9
                 local best_dx, best_dz = away_x, away_z
@@ -3265,12 +3281,22 @@ function M.bind(ctx)
                     local ang = k * (math.pi / 8.0)
                     local rdx, rdz = math.cos(ang), math.sin(ang)
                     local depth = 0
+                    local web_hit = false
                     for _, probe in ipairs({ 4, 8, 12, 16, 22 }) do
-                        local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, px + rdx * probe, 0, pz + rdz * probe)
-                        if ok_p and pass then depth = probe else break end
+                        local cx, cz = px + rdx * probe, pz + rdz * probe
+                        local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, cx, 0, cz)
+                        if ok_p and pass then
+                            depth = probe
+                            if not web_hit and creep and creep.OnCreep then
+                                local ok_w, on_web = pcall(creep.OnCreep, creep, cx, 0, cz)
+                                if ok_w and on_web == true then web_hit = true end
+                            end
+                        else
+                            break
+                        end
                     end
                     local dot = rdx * away_x + rdz * away_z
-                    local score = dot * 2.0 + (depth / 22.0) * 3.0 - (depth < 8 and 4.0 or 0.0)
+                    local score = dot * 2.0 + (depth / 22.0) * 3.0 - (depth < 8 and 4.0 or 0.0) - (web_hit and 6.0 or 0.0)
                     if score > best_score then
                         best_score = score
                         best_dx, best_dz = rdx, rdz

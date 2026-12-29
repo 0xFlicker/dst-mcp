@@ -2905,10 +2905,22 @@ function planSurvivalStep(observation, goal, memory = {}) {
   if (safeCaveSupplies && observation.player.health?.current <= 70 && observation.player.in_light
     && !observation.player.moving && !observation.local_control?.passage?.defense_owns_movement
     && !list(observation.mobs).some(m => !m.dead && (m.targeting_player || m.attacking && m.distance <= 10))) {
-    const budget = spareSanity(observation, 0.20);
+    const hpNow = observation.player.health.current;
+    const criticalHp = hpNow <= 35;
+    const budget = criticalHp ? spareSanity(observation, 0.05) : spareSanity(observation, 0.20);
+    const freeHeal = ['butter', 'butterflywings', 'cave_banana', 'carrot'].map(prefab => items(observation).find(
+      item => item.prefab === prefab && item.item_id && item.can_eat === true && item.location !== 'equipped'
+        && item.health_value > 0 && item.perish_percent !== 0 && (item.sanity_value ?? 0) >= 0)).find(Boolean);
+    if (freeHeal) return command('eat', { item_id: String(freeHeal.item_id) }, `Eat ${freeHeal.prefab} at a clear cave stop to recover health without losing sanity.`, { safety: 'food' });
     const cap = items(observation).find(item => item.prefab === 'blue_cap' && item.item_id && item.can_eat
-      && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value) && -item.sanity_value <= budget);
+      && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value) && (-item.sanity_value <= budget || criticalHp));
     if (cap) return command('eat', {item_id: String(cap.item_id)}, 'Heal at a clear cave stop while retaining a fifth of maximum sanity.', { safety: 'food' });
+    if (hpNow <= 60) {
+      const lichenHeal = items(observation).find(item => item.prefab === 'cutlichen' && item.item_id && item.can_eat === true
+        && item.health_value > 0 && item.perish_percent !== 0 && Number.isFinite(item.sanity_value)
+        && (-item.sanity_value <= budget || criticalHp));
+      if (lichenHeal) return command('eat', { item_id: String(lichenHeal.item_id) }, 'Eat cutlichen at a clear cave stop to recover low health.', { safety: 'food' });
+    }
   }
 
   const meal = passing && !hungry(observation, 15) ? null : mealToEat(observation);

@@ -1084,3 +1084,48 @@ TEST_RESULT = jsonenv.encode_compliant({
   assert.deepEqual(out.slept, ['8301', '8302', '8303']);
   assert.deepEqual(out.beard_counts, { meat: 2, blue_cap: 3 });
 });
+
+test('control.lua hold_recovery never blind-walks across dropperweb to recover dropped lantern', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+  const out = runLuaTest(jsonSource, `
+GLOBAL = _G
+local ctrl_mod = assert(load(CONTROL_SOURCE, "control.lua", "t", _G))()
+local crl = {
+    dropped_lantern_id = "lan1",
+    kills_observed = {},
+    loot_collected = {},
+    loot_mode = "urgent_only",
+}
+-- Clear path to dropped lantern: holds recovery and sets direct recovery_id.
+local clear_frame = {
+    p = { hp = 90, inv = { free_slots = 3, has_lantern = false } },
+    loot = {},
+    hazards = {
+        { id = "lan1", prefab = "lantern", x = 10, z = 0, can_see = true },
+    },
+}
+local h1, r1 = ctrl_mod.hold_recovery(crl, clear_frame, 0, 0, 100.0, "defend_only", true)
+assert(h1 == true and r1 == "lan1", "Clear path to dropped lantern should hold recovery")
+
+-- Blocked by dropperweb along segment (0,0)->(10,0): MUST NOT hold recovery or issue blind pickup!
+crl.loot_hold_since = nil
+crl.loot_hold_first_at = nil
+local web_frame = {
+    p = { hp = 9, inv = { free_slots = 3, has_lantern = false } },
+    loot = {},
+    hazards = {
+        { id = "lan1", prefab = "lantern", x = 10, z = 0, can_see = true },
+        { id = "dw1", prefab = "dropperweb", x = 5, z = 3, r = 2.5, can_see = true },
+    },
+}
+local h2, r2 = ctrl_mod.hold_recovery(crl, web_frame, 0, 0, 101.0, "defend_only", true)
+assert(h2 == false and r2 == nil, "Dropperweb along recovery line must hand back to survival instead of blind pickup")
+
+TEST_RESULT = string.format('{"ok":true,"clear_hold":%s,"clear_id":"%s","web_hold":%s}', tostring(h1), tostring(r1), tostring(h2))
+`);
+  assert.equal(out.ok, true);
+  assert.equal(out.clear_hold, true);
+  assert.equal(out.clear_id, 'lan1');
+  assert.equal(out.web_hold, false);
+});

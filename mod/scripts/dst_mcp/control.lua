@@ -258,6 +258,52 @@ local function create_control(api)
     return self
 end
 
+local WEB_HAZARD_R = {
+    dropperweb = 5.5,
+    spiderden = 5.5,
+    spiderden_2 = 9.0,
+    spiderden_3 = 9.0,
+    spiderhole = 5.5,
+}
+
+local function seg_point_dist2(ax, az, bx, bz, cx, cz)
+    local vx, vz = bx - ax, bz - az
+    local len2 = vx * vx + vz * vz
+    local t = 0
+    if len2 > 1e-6 then
+        t = ((cx - ax) * vx + (cz - az) * vz) / len2
+        if t < 0 then t = 0 elseif t > 1 then t = 1 end
+    end
+    local px, pz = ax + vx * t, az + vz * t
+    return (cx - px) * (cx - px) + (cz - pz) * (cz - pz)
+end
+
+local function segment_hits_web(hazards, ax, az, bx, bz)
+    if G.type(hazards) ~= "table" then return false end
+    for _, wh in ipairs(hazards) do
+        local wr = wh and WEB_HAZARD_R[wh.prefab]
+        if wr then
+            local pad = wr + 1.0
+            if seg_point_dist2(ax, az, bx, bz, wh.x or 0, wh.z or 0) <= pad * pad then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function near_web_hazard(hazards, x, z, radius)
+    if G.type(hazards) ~= "table" then return false end
+    local r2 = radius * radius
+    for _, wh in ipairs(hazards) do
+        if wh and WEB_HAZARD_R[wh.prefab] then
+            local dx, dz = (wh.x or 0) - x, (wh.z or 0) - z
+            if dx * dx + dz * dz <= r2 then return true end
+        end
+    end
+    return false
+end
+
 local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
     local type = G.type
     -- combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
@@ -278,13 +324,16 @@ local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
         local recovery_id
         local has_pending_loot = false
         local free_s = (frame.p and frame.p.inv and frame.p.inv.free_slots) or 0
+        local hp_cur = frame.p and frame.p.hp
+        local critical_hp = (hp_cur ~= nil and hp_cur <= 25)
         local lmode = combat_rl.loot_mode or "urgent_only"
         if type(frame.loot) == "table" and #frame.loot > 0 then
             for _, it in ipairs(frame.loot) do
                 local high_prio = (it.dropped_gear == true)
-                    or (lmode ~= "none" and it.urgent == true)
-                    or ((lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
-                if high_prio and it.can_see == true and not it.in_fire_danger then
+                    or (not critical_hp and lmode ~= "none" and it.urgent == true)
+                    or (not critical_hp and (lmode == "wanted" or lmode == "all_drops") and it.wanted == true)
+                if high_prio and it.can_see == true and not it.in_fire_danger
+                    and not segment_hits_web(frame.hazards, px, pz, it.x or px, it.z or pz) then
                     local ld2 = ((it.x or 0) - px)^2 + ((it.z or 0) - pz)^2
                     if it.can_pickup_now == true or (ld2 <= 144.0 and free_s > 0) then
                         has_pending_loot = true; break
@@ -292,7 +341,9 @@ local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
                 end
             end
         end
-        -- rev 15 (#613/#649): hold handoff post-clear while Wilson's recoverable dropped lantern stays on the ground.
+        -- rev 15 (#613/#649): hold handoff post-clear while Wilson's recoverable dropped lantern stays on the ground,
+        -- UNLESS the direct recovery line crosses a visible web hazard (or critical HP near a web) — let survival
+        -- route around webs and heal safely instead of walking straight onto dropperwebs.
         local carrying_lantern = (frame.p and frame.p.inv and frame.p.inv.has_lantern == true) or false
         local wanted_lantern_id = combat_rl.dropped_lantern_id or ((not carrying_lantern) and combat_rl.ground_lantern_id or nil)
         if not has_pending_loot and free_s > 0 and wanted_lantern_id ~= nil and type(frame.hazards) == "table" then
@@ -303,18 +354,21 @@ local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
                 end
             end
             if gl_h and gl_h.can_see == true then
-                local ld2 = ((gl_h.x or 0) - px)^2 + ((gl_h.z or 0) - pz)^2
+                local gx, gz = gl_h.x or 0, gl_h.z or 0
+                local ld2 = (gx - px)^2 + (gz - pz)^2
                 -- Simulator recovery radius differs from the ordinary loot radius.
                 if ld2 <= 24 * 24 then
                     local gl_in_fire = false
                     for _, fh in ipairs(frame.hazards) do
                         if fh.prefab == "houndfire" or fh.prefab == "fire" then
-                            if (((fh.x or 0) - (gl_h.x or 0))^2 + ((fh.z or 0) - (gl_h.z or 0))^2) <= 12.25 then
+                            if (((fh.x or 0) - gx)^2 + ((fh.z or 0) - gz)^2) <= 12.25 then
                                 gl_in_fire = true; break
                             end
                         end
                     end
-                    if not gl_in_fire then
+                    local gl_in_web = segment_hits_web(frame.hazards, px, pz, gx, gz)
+                        or (critical_hp and near_web_hazard(frame.hazards, gx, gz, 14.0))
+                    if not gl_in_fire and not gl_in_web then
                         has_pending_loot = true
                         -- Only direct native pickup for the lantern Wilson dropped himself.
                         if not carrying_lantern and gl_h.id == combat_rl.dropped_lantern_id then

@@ -6163,4 +6163,17 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   assert.equal(noHijackPlan.command?.verb, 'move_to');
   assert.doesNotMatch(noHijackPlan.reason ?? '', /Hunger is low/);
   assert.ok(torch.item_id);
+
+  // Clear-stop cave healing: eat zero-sanity-cost heals or cutlichen at low HP without requiring blue_cap.
+  const healState = caveScoutState();
+  healState.local_control = { passage: { defense_owns_movement: false } };
+  healState.player.health.current = 48;
+  healState.player.hunger.current = 140;
+  healState.player.sanity = { current: 60, percent: 0.30 };
+  const lichen = addItem(healState, 'cutlichen', { count: 5, can_eat: true, hunger_value: 12.5, health_value: 3, sanity_value: -5 });
+  assert.deepEqual(planSurvival(healState, goal, createSurvivalMemory(healState, goal)).command,
+    { verb: 'eat', args: { item_id: lichen.item_id } }, 'Should eat cutlichen at clear cave stop when HP <= 60');
+  const wings = addItem(healState, 'butterflywings', { count: 1, can_eat: true, hunger_value: 9.375, health_value: 8, sanity_value: 0 });
+  assert.deepEqual(planSurvival(healState, goal, createSurvivalMemory(healState, goal)).command,
+    { verb: 'eat', args: { item_id: wings.item_id } }, 'Should prefer zero-sanity-cost heals over cutlichen');
 });
