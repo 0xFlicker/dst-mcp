@@ -1,0 +1,16 @@
+[package]
+name = "dst-replay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DSTRPL01 chunked zstd replay recorder/reader, legacy dst-mcp trace importers, and first-divergence comparator"
+
+[dependencies]
+byteorder.workspace = true
+crc32fast.workspace = true
+dst-core.workspace = true
+lru.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zstd.workspace = true

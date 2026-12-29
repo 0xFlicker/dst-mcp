@@ -1,0 +1,20 @@
+[package]
+name = "dst-physics"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-backend DST physics (FastDstPhysics + optional Bullet3Backend) and 3D Euclidean SpatialIndex"
+
+[features]
+default = []
+bullet3 = []
+
+[dependencies]
+dst-core.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+dst-bullet3-src.workspace = true

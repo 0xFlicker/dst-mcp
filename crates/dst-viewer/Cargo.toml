@@ -1,0 +1,17 @@
+[package]
+name = "dst-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency local HTTP/1.1 replay viewer server, vanilla HTML5 Canvas UI, and optional local KTEX BC3 extractor"
+
+[dependencies]
+byteorder.workspace = true
+clap.workspace = true
+dst-core.workspace = true
+dst-replay.workspace = true
+lru.workspace = true
+png.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

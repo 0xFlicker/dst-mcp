@@ -1,0 +1,20 @@
+[package]
+name = "dst-world"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DST world saves, .npz map hydrator, DSTCA001 arenas, Map/Roads/Topology/Creep/Pathfinder/Light/MapExplorer"
+
+[dependencies]
+base64.workspace = true
+byteorder.workspace = true
+crc32fast.workspace = true
+dst-core.workspace = true
+flate2.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+slab.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+zip.workspace = true

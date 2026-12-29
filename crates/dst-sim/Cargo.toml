@@ -1,0 +1,24 @@
+[package]
+name = "dst-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Authoritative 30 Hz DST World runtime, 11-step tick loop, Overworld/Caves/Arena bootstrap, and replay capture"
+
+[features]
+default = ["luajit"]
+luajit = ["dst-lua/luajit"]
+lua51 = ["dst-lua/lua51"]
+bullet3 = ["dst-physics/bullet3"]
+
+[dependencies]
+dst-anim.workspace = true
+dst-core.workspace = true
+dst-lua.workspace = true
+dst-physics.workspace = true
+dst-replay.workspace = true
+dst-world.workspace = true
+rustc-hash.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
