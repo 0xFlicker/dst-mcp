@@ -1711,8 +1711,8 @@ impl CombatV2ObsTracker {
             id: String,
             kid: u8,
             tier: u8,
-            x: f32,
-            z: f32,
+            x: f64,
+            z: f64,
             dist: f64,
             vx: f32,
             vz: f32,
@@ -1735,8 +1735,12 @@ impl CombatV2ObsTracker {
             let sp_id = combat_species_id(&m.prefab, &m.tags, p.sanity);
             top_mob_meta.push((m, sp_id));
             let u_anim = combat_unified_anim(&m.anim, sp_id, m.is_sleeping, &m.tags);
-            let m_rot = -m.rot_rad;
-            let (fcos, fsin) = (m_rot.cos(), m_rot.sin());
+            // F-087: Compute mob heading and projected rook charge lane coordinates in exact `f64`
+            // matching sibling `combat_lua_runtime.lua:2180-2181,2287-2293,2335-2358` so 32.0u
+            // boundary lanes never round past 32.0 before range filtering.
+            let m_rot_f64 = -f64::from(m.rot_rad.to_degrees()).to_radians();
+            let (fcos_f64, fsin_f64) = (m_rot_f64.cos(), m_rot_f64.sin());
+            let (fcos, fsin) = (fcos_f64 as f32, fsin_f64 as f32);
             let fdot = if dist > 1e-4 {
                 (((p.x - m.x) * fcos + (p.z - m.z) * fsin) / dist).clamp(-1.0, 1.0)
             } else {
@@ -1769,21 +1773,21 @@ impl CombatV2ObsTracker {
 
             // Synthesize canonical derived hazards (`combat_lua_runtime.lua` lines 2278..2295).
             if (sp_id == 30 || sp_id == 31) && (u_anim == 2 || u_anim == 3) {
-                let hx = m.x + 6.0 * fcos;
-                let hz = m.z + 6.0 * fsin;
-                let hdx = f64::from(hx) - px_f64;
-                let hdz = f64::from(hz) - pz_f64;
+                let hx_f64 = f64::from(m.x) + 6.0_f64 * fcos_f64;
+                let hz_f64 = f64::from(m.z) + 6.0_f64 * fsin_f64;
+                let hdx = hx_f64 - px_f64;
+                let hdz = hz_f64 - pz_f64;
                 let hdist = (hdx * hdx + hdz * hdz).sqrt();
                 if hdist <= 32.0_f64 {
                     derived_hazards.push(CombatHazardEntry {
                         id: format!("rook_lane_{}", m.guid.0),
                         kid: 5,
                         tier: 0,
-                        x: hx,
-                        z: hz,
+                        x: hx_f64,
+                        z: hz_f64,
                         dist: hdist,
-                        vx: 16.0 * fcos,
-                        vz: 16.0 * fsin,
+                        vx: (16.0_f64 * fcos_f64) as f32,
+                        vz: (16.0_f64 * fsin_f64) as f32,
                         radius: 2.5,
                         is_damaging: true,
                         is_light_source: false,
@@ -1792,16 +1796,18 @@ impl CombatV2ObsTracker {
                     });
                 }
             }
-            let mdx_f64 = f64::from(m.x) - px_f64;
-            let mdz_f64 = f64::from(m.z) - pz_f64;
+            let mx_f64 = f64::from(m.x);
+            let mz_f64 = f64::from(m.z);
+            let mdx_f64 = mx_f64 - px_f64;
+            let mdz_f64 = mz_f64 - pz_f64;
             let mdist_f64 = (mdx_f64 * mdx_f64 + mdz_f64 * mdz_f64).sqrt();
             if (sp_id == 21 || sp_id == 22) && is_burning && mdist_f64 <= 32.0_f64 {
                 derived_hazards.push(CombatHazardEntry {
                     id: format!("burn_shell_{}", m.guid.0),
                     kid: 6,
                     tier: 1,
-                    x: m.x,
-                    z: m.z,
+                    x: mx_f64,
+                    z: mz_f64,
                     dist: mdist_f64,
                     vx: m.vx,
                     vz: m.vz,
@@ -1869,8 +1875,8 @@ impl CombatV2ObsTracker {
                 id: h.guid.0.to_string(),
                 kid,
                 tier,
-                x: h.x,
-                z: h.z,
+                x: f64::from(h.x),
+                z: f64::from(h.z),
                 dist: d_f64,
                 vx: h.vx,
                 vz: h.vz,
@@ -1893,7 +1899,7 @@ impl CombatV2ObsTracker {
             seen_haz_ids.insert(h.id.clone());
             self.haz_first_seen.entry(h.id.clone()).or_insert(t);
             if h.kid == 6 {
-                fire_positions.push((h.x, h.z));
+                fire_positions.push((h.x as f32, h.z as f32));
             } else if h.kid == 10 {
                 has_ground_lantern_any = true;
                 if h.dist <= 3.5_f64 {
@@ -1926,9 +1932,9 @@ impl CombatV2ObsTracker {
                 .unwrap_or(0.0);
             out_obs[b] = 1.0;
             out_obs[b + 1] = h.kid as f32;
-            out_obs[b + 2] = (h.x - p.x) / 25.0;
-            out_obs[b + 3] = (h.z - p.z) / 25.0;
-            out_obs[b + 4] = (h.dist as f32) / 25.0;
+            out_obs[b + 2] = ((h.x - px_f64) / 25.0_f64) as f32;
+            out_obs[b + 3] = ((h.z - pz_f64) / 25.0_f64) as f32;
+            out_obs[b + 4] = (h.dist / 25.0_f64) as f32;
             out_obs[b + 5] = (h.vx / 30.0).clamp(-1.0, 1.0);
             out_obs[b + 6] = (h.vz / 30.0).clamp(-1.0, 1.0);
             out_obs[b + 7] = (h.radius / 10.0).clamp(0.0, 2.0);

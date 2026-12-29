@@ -911,4 +911,73 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn f090_r7_non_finite_candidate_displacement_api_and_ui_rendering() {
+        // Finite reference frame + candidate with matched NaN entity coordinate ->
+        // `/api/meta` and `/api/frame` return HTTP 200 with valid JSON (`max_mob_pos_err: null`,
+        // `diverged: true`, `invalid_entity_count: 1`, `detail` explaining non-finite entity),
+        // AND embedded UI guards non-finite/null numeric diffs with `fmtUnit`/`fmtNum`.
+        let rf = ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            player: Some(PlayerSnap {
+                guid: Guid(1),
+                prefab: "wilson".to_string(),
+                pos: Vec3::new(0.0, 0.0, 0.0),
+                hp: 150.0,
+                hp_max: 150.0,
+                ..PlayerSnap::default()
+            }),
+            entities: vec![EntitySnap {
+                guid: Guid(2),
+                prefab: "spider".to_string(),
+                pos: Vec3::new(3.0, 0.0, 0.0),
+                ..EntitySnap::default()
+            }],
+            ..ReplayFrame::default()
+        };
+        let mut cf = rf.clone();
+        cf.entities[0].pos.x = f32::NAN;
+
+        let r_pri = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![rf],
+        )
+        .unwrap();
+        let r_cand = dst_replay::ReplayReader::from_frames(
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+            vec![cf],
+        )
+        .unwrap();
+        let srv = ViewerServer::from_readers(r_pri, Some(r_cand), 0, None, None, None).unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        let (ms, mb) = dispatch_get(&srv, "/api/meta", &host);
+        assert_eq!(ms, 200);
+        let meta: serde_json::Value = serde_json::from_slice(&mb).unwrap();
+        assert_eq!(meta["divergence_summary"]["first_divergence_tick"], 0);
+        assert!(meta["divergence_summary"]["max_mob_pos_err"].is_null());
+
+        let (fs, fb) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        assert_eq!(fs, 200);
+        let fr: serde_json::Value = serde_json::from_slice(&fb).unwrap();
+        assert_eq!(fr["delta"]["diverged"], true);
+        assert_eq!(fr["delta"]["invalid_entity_count"], 1);
+        assert!(fr["delta"]["max_mob_pos_err"].is_null());
+        assert!(fr["delta"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("non-finite pos"));
+
+        // Verify HTML uses finite-safe `fmtUnit`/`fmtNum` rather than raw `max_mob_pos_err.toFixed`.
+        let (_, html_b) = dispatch_get(&srv, "/", &host);
+        let html = std::str::from_utf8(&html_b).unwrap();
+        assert!(!html.contains("max_mob_pos_err.toFixed"));
+        assert!(!html.contains("player_pos_err.toFixed"));
+        assert!(html.contains("fmtUnit(d.max_mob_pos_err"));
+        assert!(html.contains("fmtUnit(d.player_pos_err"));
+    }
 }

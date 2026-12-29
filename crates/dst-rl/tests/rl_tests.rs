@@ -4359,3 +4359,109 @@ fn test_f083_r6_combat_hazard_f64_distance_interaction_token_parity_vs_combat_lu
         }
     }
 }
+
+#[test]
+fn test_f087_r7_rook_charge_lane_f64_boundary_parity_vs_combat_lua() {
+    // F-087: Attacking rook facing 0 rad at `x = 26.0000057220459` vs player at
+    // `x = 0.0000057220458984375` (both z = 0). Adding `6.0` in `f32` rounds up to
+    // `32.00000762939453`, producing `f64` dist `32.00000190734863 > 32.0` and dropping the
+    // derived `rook_lane_*` hazard, whereas exact `f64` projection gives `dist == 32.0` matching
+    // sibling `combat_lua_runtime.lua:2287-2293,2335-2358`!
+    let player_x: f32 = 0.000_005_722_045_898_437_5_f64 as f32;
+    let rook_x: f32 = 26.000_005_722_045_9_f64 as f32;
+    // Confirm the exact rounding trap exists when computed in f32 vs f64:
+    let f32_rounded_hx: f32 = rook_x + 6.0_f32;
+    assert!(
+        f64::from(f32_rounded_hx) - f64::from(player_x) > 32.0_f64,
+        "expected f32 projection to round past 32.0"
+    );
+    assert_eq!(
+        (f64::from(rook_x) + 6.0_f64) - f64::from(player_x),
+        32.0_f64,
+        "expected exact f64 projection distance == 32.0"
+    );
+
+    let mut view = ZeroCheatView::default();
+    view.world.sim_t = 1.0;
+    view.world.tick = 30;
+    view.player.x = player_x;
+    view.player.z = 0.0;
+    view.player.hands = Some("axe".to_owned());
+    view.clr16 = [12.0; 16];
+    view.mobs.push(ClientEntitySnap {
+        guid: Guid(997),
+        prefab: "rook".to_owned(),
+        x: rook_x,
+        y: 0.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 1.0,
+        anim: "atk".to_owned(), // unified anim 3 -> active rook_lane hazard (kid == 5)
+        anim_frame: 0,
+        tags: vec!["hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: true,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    });
+
+    let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+    let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+    let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+    view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+    // Hazard slot 0 (`613..629`) MUST contain the active `rook_lane_997` (`kid == 5`, `dist == 32`).
+    assert_eq!(obs_r[613], 1.0, "F-087: rook_lane hazard at exact dist=32.0 must be included");
+    assert_eq!(obs_r[613 + 1], 5.0, "F-087: expected rook_lane hazard kid == 5");
+    assert!((obs_r[613 + 4] - (32.0 / 25.0)).abs() < 1e-5);
+
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+    if rt_path.is_file() {
+        let lua = create_isolated_client_lua().unwrap();
+        let rt_bytes = std::fs::read(&rt_path).unwrap();
+        let rt_mod: mlua::Table = lua
+            .load(&rt_bytes)
+            .set_name("combat_lua_runtime.lua")
+            .set_mode(mlua::ChunkMode::Text)
+            .eval()
+            .unwrap();
+        let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("live_craft_guard", false).unwrap();
+        opts.set("live_glowberry_guard", false).unwrap();
+        let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_combat_frame_json(&[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+
+        let mut max_diff = 0.0_f64;
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+            let d = (lv - f64::from(rv)).abs();
+            if d > max_diff {
+                max_diff = d;
+            }
+            assert!(
+                d < 1e-4,
+                "F-087 obs[{i}] mismatch: rust={rv} lua={lv} (diff={d})"
+            );
+        }
+        assert!(max_diff < 1e-4, "F-087 max_diff={max_diff}");
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+            assert_eq!(lv, rv, "F-087 vm[{i}] mismatch: rust={rv} lua={lv}");
+        }
+    } else {
+        skip_or_fail_live("F-087 R7 rook boundary check: sibling combat_lua_runtime.lua absent");
+    }
+}

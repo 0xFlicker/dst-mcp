@@ -2395,4 +2395,217 @@ mod tests {
         let mut bt = Bullet3Backend::default();
         run_f080_dynamic_on_dynamic_stacks_suite(&mut bt, "Bullet3");
     }
+
+    // --- Round 7 Codex Review Regression Tests (F-080 rounded stacks, F-086 rebound energy) ---
+
+    fn run_f080_rounded_dynamic_stacks_suite(p: &mut dyn PhysicsBackend, label: &str) {
+        let mut contacts = Vec::new();
+        let make_sph = |p: &mut dyn PhysicsBackend, guid: u32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_sphere(b, 0.5);
+            p.teleport(b, pos);
+            b
+        };
+        let make_cap = |p: &mut dyn PhysicsBackend, guid: u32, pos: Vec3| {
+            let b = p.create_body(Guid(guid));
+            p.set_mass(b, 10.0);
+            p.set_damping(b, 0.0);
+            p.set_restitution(b, 0.0);
+            p.set_collision_group(b, collision::CHARACTERS);
+            p.set_collision_mask(b, collision::GROUND | collision::CHARACTERS);
+            p.set_capsule(b, 0.5, 1.0);
+            p.teleport(b, pos);
+            b
+        };
+
+        // 1. Sphere-on-sphere dynamic stack (r=0.5 at y=0 and y=1), BOTH creation orders
+        let s_lo_a = make_sph(p, 1, Vec3::new(0.0, 0.0, 0.0));
+        let s_hi_a = make_sph(p, 2, Vec3::new(0.0, 1.0, 0.0));
+
+        let s_hi_b = make_sph(p, 3, Vec3::new(20.0, 1.0, 0.0));
+        let s_lo_b = make_sph(p, 4, Vec3::new(20.0, 0.0, 0.0));
+
+        // 2. Capsule-on-capsule dynamic stack (r=0.5, h=1.0 at y=0 and y=2), BOTH creation orders
+        let c_lo_a = make_cap(p, 5, Vec3::new(40.0, 0.0, 0.0));
+        let c_hi_a = make_cap(p, 6, Vec3::new(40.0, 2.0, 0.0));
+
+        let c_hi_b = make_cap(p, 7, Vec3::new(60.0, 2.0, 0.0));
+        let c_lo_b = make_cap(p, 8, Vec3::new(60.0, 0.0, 0.0));
+
+        // 3. Mixed rounded stacks: Sphere-on-Capsule and Capsule-on-Sphere
+        let sc_lo = make_cap(p, 9, Vec3::new(80.0, 0.0, 0.0));
+        let sc_hi = make_sph(p, 10, Vec3::new(80.0, 2.0, 0.0));
+
+        let cs_hi = make_cap(p, 11, Vec3::new(100.0, 1.0, 0.0));
+        let cs_lo = make_sph(p, 12, Vec3::new(100.0, 0.0, 0.0));
+
+        for t in 0..45 {
+            p.step(TICK_DT_F32, &mut contacts);
+            for &(name, lo, hi, base_x, exp_y) in &[
+                ("sphOrderA", s_lo_a, s_hi_a, 0.0f32, 1.0f32),
+                ("sphOrderB", s_lo_b, s_hi_b, 20.0f32, 1.0f32),
+                ("capOrderA", c_lo_a, c_hi_a, 40.0f32, 2.0f32),
+                ("capOrderB", c_lo_b, c_hi_b, 60.0f32, 2.0f32),
+                ("sphOnCap", sc_lo, sc_hi, 80.0f32, 2.0f32),
+                ("capOnSph", cs_lo, cs_hi, 100.0f32, 1.0f32),
+            ] {
+                let pl = p.get_position(lo);
+                let ph = p.get_position(hi);
+                assert!(
+                    pl.y.abs() <= 0.03
+                        && (ph.y - exp_y).abs() <= 0.03
+                        && (pl.x - base_x).abs() <= 0.03
+                        && (ph.x - base_x).abs() <= 0.03,
+                    "{label}: tick {t} {name} ejected/collapsed: lo={pl:?} hi={ph:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fast_f080_rounded_stacks_and_f086_rebound_conservation() {
+        // 1. F-080: Aligned dynamic sphere/capsule stacks in both creation orders
+        let mut p1 = FastDstPhysics::default();
+        run_f080_rounded_dynamic_stacks_suite(&mut p1, "FastDst");
+
+        // 2. F-086: Floor-level lower body ACTUALLY AT `y == 0` rebounding upward into a stacked
+        //    upper body MUST separate positional floor weights from velocity impulse weights:
+        //    - Case A (ground bounce `lo` -> `y == 0, vy_lo == +2.0` into resting `hi` `vy_hi == 0.0`,
+        //      equal mass, `e_pair == 0.0`): `l_on_floor == true` AND `vy_l_ord == +1.0 >= 0`, so
+        //      ordinary inverse-mass impulse sharing gives exact `(vy_lo, vy_hi) == (+1.0, +1.0)`
+        //      in BOTH creation orders (momentum conserved, KE halved, never doubled!).
+        //    - Case B (ground bounce `lo` -> `y == 0, vy_lo == +2.0` colliding with fast-falling
+        //      `hi` `vy_hi == -6.0`, both `e_pair == 0.0` and `e_pair == 1.0`): `l_on_floor == true`
+        //      AND `vy_l_ord < 0`, exercising the two-stage passive rebound + floor reaction so
+        //      `vy_lo == 0.0` (never driven into floor) and `KE_after <= KE_before`!
+        let spawn_cyl = |p: &mut FastDstPhysics, guid: u32, y: f32, vy: f32, rest: f32| {
+            let h = p.create_body(Guid(guid));
+            p.set_mass(h, 10.0);
+            p.set_damping(h, 0.0);
+            p.set_restitution(h, rest);
+            p.set_collision_group(h, collision::CHARACTERS);
+            p.set_collision_mask(h, collision::GROUND | collision::CHARACTERS);
+            p.set_cylinder(h, 1.0, 0.25);
+            p.teleport(h, Vec3::new(0.0, y, 0.0));
+            p.set_vel(h, Vec3::new(0.0, vy, 0.0));
+            h
+        };
+
+        for order_lower_first in [true, false] {
+            // Case A: lo hits floor from y=0.01 at vy=-4.0 with e_lo=1.0, ground_rest=0.5 ->
+            // at resolve_pair time, lo.pos.y == 0.0 (on floor!) and lo.vel.y == +2.0; hi sits at
+            // y=0.25, vy=0.0, e_hi=0.0 (e_pair=0.0).
+            let mut p = FastDstPhysics::new(PhysicsCalibration {
+                gravity_y: 0.0,
+                substeps_per_tick: 1,
+                ground_restitution: 0.5,
+                ..PhysicsCalibration::default()
+            });
+            let (lo, hi) = if order_lower_first {
+                (
+                    spawn_cyl(&mut p, 1, 0.01, -4.0, 1.0),
+                    spawn_cyl(&mut p, 2, 0.25, 0.0, 0.0),
+                )
+            } else {
+                let hi = spawn_cyl(&mut p, 1, 0.25, 0.0, 0.0);
+                let lo = spawn_cyl(&mut p, 2, 0.01, -4.0, 1.0);
+                (lo, hi)
+            };
+            let ke_before_pair = 0.5 * 10.0 * (2.0_f32.powi(2) + 0.0_f32.powi(2));
+            let mut contacts = Vec::new();
+            p.step(TICK_DT_F32, &mut contacts);
+            let pl = p.get_position(lo);
+            let vy_lo = p.get_velocity(lo).y;
+            let vy_hi = p.get_velocity(hi).y;
+            let ke_after = 0.5 * 10.0 * (vy_lo * vy_lo + vy_hi * vy_hi);
+            assert!(
+                pl.y.abs() <= 1e-5,
+                "F-086 Case A: lo must be at floor y==0 during resolve_pair, got y={}",
+                pl.y
+            );
+            assert!(
+                (vy_lo - 1.0).abs() <= 1e-4 && (vy_hi - 1.0).abs() <= 1e-4,
+                "F-086 Case A order_lower_first={order_lower_first}: expected (+1.0, +1.0), got ({vy_lo}, {vy_hi})"
+            );
+            assert!(
+                ke_after <= ke_before_pair + 1e-4,
+                "F-086 Case A energy injected: before={ke_before_pair} after={ke_after}"
+            );
+
+            // Case B: two-stage partial rebound + floor clamp (`vy_lo=+2.0` at `y==0` vs `vy_hi=-6.0`)
+            for &(e_hi, exp_vy_hi) in &[(0.0_f32, 0.0_f32), (1.0_f32, 4.0_f32)] {
+                let mut pb = FastDstPhysics::new(PhysicsCalibration {
+                    gravity_y: 0.0,
+                    substeps_per_tick: 1,
+                    ground_restitution: 0.5,
+                    ..PhysicsCalibration::default()
+                });
+                let (lo_b, hi_b) = if order_lower_first {
+                    (
+                        spawn_cyl(&mut pb, 1, 0.01, -4.0, 1.0),
+                        spawn_cyl(&mut pb, 2, 0.45, -6.0, e_hi),
+                    )
+                } else {
+                    let hi_b = spawn_cyl(&mut pb, 1, 0.45, -6.0, e_hi);
+                    let lo_b = spawn_cyl(&mut pb, 2, 0.01, -4.0, 1.0);
+                    (lo_b, hi_b)
+                };
+                let ke_b_before = 0.5 * 10.0 * (2.0_f32.powi(2) + (-6.0_f32).powi(2));
+                pb.step(TICK_DT_F32, &mut contacts);
+                let vy_lo_b = pb.get_velocity(lo_b).y;
+                let vy_hi_b = pb.get_velocity(hi_b).y;
+                let ke_b_after = 0.5 * 10.0 * (vy_lo_b * vy_lo_b + vy_hi_b * vy_hi_b);
+                assert!(
+                    vy_lo_b.abs() <= 1e-4 && (vy_hi_b - exp_vy_hi).abs() <= 1e-4,
+                    "F-086 Case B (e={e_hi}, order={order_lower_first}): expected (0.0, {exp_vy_hi}), got ({vy_lo_b}, {vy_hi_b})"
+                );
+                assert!(
+                    ke_b_after <= ke_b_before + 1e-4,
+                    "F-086 Case B energy injected: before={ke_b_before} after={ke_b_after}"
+                );
+            }
+        }
+
+        // Case C: Real g=-40 floor bounce (`lo` at `y=0.01, vy=-4.0, e=1.0` -> after gravity+bounce
+        // `lo.pos.y == 0.0, vy_lo == +2.3333`) into resting `hi` (`y=0.25, vy=0.0, e=0.0`)
+        for order_lower_first in [true, false] {
+            let mut p = FastDstPhysics::new(PhysicsCalibration {
+                substeps_per_tick: 1,
+                ground_restitution: 0.5,
+                ..PhysicsCalibration::default()
+            });
+            let (lo, hi) = if order_lower_first {
+                (
+                    spawn_cyl(&mut p, 1, 0.01, -4.0, 1.0),
+                    spawn_cyl(&mut p, 2, 0.25, 0.0, 0.0),
+                )
+            } else {
+                let hi = spawn_cyl(&mut p, 1, 0.25, 0.0, 0.0);
+                let lo = spawn_cyl(&mut p, 2, 0.01, -4.0, 1.0);
+                (lo, hi)
+            };
+            let mut contacts = Vec::new();
+            p.step(TICK_DT_F32 * 0.5, &mut contacts); // single 1/60s substep
+            // Pre-pair: lo hits floor at vy = -4.0 - 40/60 = -4.6667 -> rebounds to +2.3333 at y=0;
+            // hi falls to vy = -0.6667 -> equal-mass inelastic midpoint = (+2.3333 - 0.6667)/2 = +0.8333!
+            let vy_lo = p.get_velocity(lo).y;
+            let vy_hi = p.get_velocity(hi).y;
+            assert!(
+                (vy_lo - 0.8333333).abs() <= 1e-3 && (vy_hi - 0.8333333).abs() <= 1e-3,
+                "F-086 Case C g=-40 ground-bounce order_lower_first={order_lower_first}: expected (+0.8333, +0.8333), got ({vy_lo}, {vy_hi})"
+            );
+        }
+    }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_f080_rounded_dynamic_stacks_parity() {
+        let mut bt = Bullet3Backend::default();
+        run_f080_rounded_dynamic_stacks_suite(&mut bt, "Bullet3");
+    }
 }

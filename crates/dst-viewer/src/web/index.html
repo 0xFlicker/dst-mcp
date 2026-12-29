@@ -751,6 +751,7 @@
 
     // Layer 3: Entities.
     for (const ent of (frame.entities || [])) {
+      if (!ent.pos || !Number.isFinite(ent.pos.x) || !Number.isFinite(ent.pos.z)) continue;
       const [sx, sy] = worldToScreen(canvas, ent.pos.x, ent.pos.z);
       const rPx = Math.max(4, (ent.phys_radius || 0.5) * state.cam.scale);
       const col = roleColor(ent.prefab, ent.flags || 0);
@@ -803,7 +804,7 @@
 
     // Layer 3b: Player (Wilson).
     const p = frame.player;
-    if (p) {
+    if (p && p.pos && Number.isFinite(p.pos.x) && Number.isFinite(p.pos.z)) {
       const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
       const pr = Math.max(5, (p.phys_radius || 0.5) * state.cam.scale);
 
@@ -854,11 +855,12 @@
 
     // Layer 4: Ghost Diff Overlay (cyan translucent candidate + Δpos error vectors).
     if (ghostFrame && !isDiffPane) {
-      if (ghostFrame.player) {
+      if (ghostFrame.player && ghostFrame.player.pos
+          && Number.isFinite(ghostFrame.player.pos.x) && Number.isFinite(ghostFrame.player.pos.z)) {
         const gp = ghostFrame.player;
         const [gx, gy] = worldToScreen(canvas, gp.pos.x, gp.pos.z);
         const gr = Math.max(5, (gp.phys_radius || 0.5) * state.cam.scale);
-        if (p) {
+        if (p && p.pos && Number.isFinite(p.pos.x) && Number.isFinite(p.pos.z)) {
           const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
           ctx.strokeStyle = '#ff5b62';
           ctx.lineWidth = 1.6;
@@ -872,6 +874,7 @@
         ctx.beginPath(); ctx.arc(gx, gy, gr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
       }
       for (const ge of (ghostFrame.entities || [])) {
+        if (!ge.pos || !Number.isFinite(ge.pos.x) || !Number.isFinite(ge.pos.z)) continue;
         const [gx, gy] = worldToScreen(canvas, ge.pos.x, ge.pos.z);
         const gr = Math.max(4, (ge.phys_radius || 0.5) * state.cam.scale);
         ctx.strokeStyle = 'rgba(82, 229, 255, 0.75)';
@@ -989,24 +992,32 @@
     }
   }
 
+  function fmtNum(v, digits = 2) {
+    return (typeof v === 'number' && Number.isFinite(v)) ? v.toFixed(digits) : 'invalid';
+  }
+
+  function fmtUnit(v, digits, unit) {
+    return (typeof v === 'number' && Number.isFinite(v)) ? `${v.toFixed(digits)}${unit}` : 'invalid';
+  }
+
   function updateInspector(frame) {
     if (!frame) return;
     const env = frame.world_env || {};
     $('envStat').textContent = `day ${env.cycles || 0} · ${env.phase || 'day'} · ${env.nightmare_phase || 'calm'}`;
     const p = frame.player;
     if (p) {
-      $('vHp').textContent = `${p.hp.toFixed(1)} / ${p.hp_max.toFixed(0)}`;
-      $('bHp').style.width = `${Math.max(0, Math.min(100, (p.hp / Math.max(1, p.hp_max)) * 100))}%`;
-      $('vHun').textContent = `${p.hunger.toFixed(1)} / ${p.hunger_max.toFixed(0)}`;
-      $('bHun').style.width = `${Math.max(0, Math.min(100, (p.hunger / Math.max(1, p.hunger_max)) * 100))}%`;
-      $('vSan').textContent = `${p.sanity.toFixed(1)} / ${p.sanity_max.toFixed(0)}`;
-      $('bSan').style.width = `${Math.max(0, Math.min(100, (p.sanity / Math.max(1, p.sanity_max)) * 100))}%`;
+      $('vHp').textContent = `${fmtNum(p.hp, 1)} / ${fmtNum(p.hp_max, 0)}`;
+      $('bHp').style.width = `${Math.max(0, Math.min(100, ((Number.isFinite(p.hp) ? p.hp : 0) / Math.max(1, Number.isFinite(p.hp_max) ? p.hp_max : 1)) * 100))}%`;
+      $('vHun').textContent = `${fmtNum(p.hunger, 1)} / ${fmtNum(p.hunger_max, 0)}`;
+      $('bHun').style.width = `${Math.max(0, Math.min(100, ((Number.isFinite(p.hunger) ? p.hunger : 0) / Math.max(1, Number.isFinite(p.hunger_max) ? p.hunger_max : 1)) * 100))}%`;
+      $('vSan').textContent = `${fmtNum(p.sanity, 1)} / ${fmtNum(p.sanity_max, 0)}`;
+      $('bSan').style.width = `${Math.max(0, Math.min(100, ((Number.isFinite(p.sanity) ? p.sanity : 0) / Math.max(1, Number.isFinite(p.sanity_max) ? p.sanity_max : 1)) * 100))}%`;
       $('vAnim').textContent = `${p.anim}:${p.anim_frame} | ${p.sg_state || '-'}`;
-      $('vLight').textContent = `${p.in_light ? 'LIT' : 'DARK'} (${(p.light_val || 0).toFixed(2)}, vis=${(p.vis_radius || 0).toFixed(1)}u)`;
+      $('vLight').textContent = `${p.in_light ? 'LIT' : 'DARK'} (${fmtNum(p.light_val ?? 0, 2)}, vis=${fmtUnit(p.vis_radius ?? 0, 1, 'u')})`;
       const eq = [];
       const labels = ['Hands', 'Head', 'Body'];
       (p.equip || []).forEach((s, i) => {
-        if (s) eq.push(`<span class="tag-pill equip">${labels[i]}: ${esc(s.prefab)} ${(s.pct * 100).toFixed(0)}%</span>`);
+        if (s) eq.push(`<span class="tag-pill equip">${labels[i]}: ${esc(s.prefab)} ${fmtNum((s.pct ?? 0) * 100, 0)}%</span>`);
       });
       for (const it of (p.inventory || []).slice(0, 6)) {
         eq.push(`<span class="tag-pill">${esc(it.prefab)}×${it.count}</span>`);
@@ -1014,7 +1025,7 @@
       $('equipWrap').innerHTML = eq.join('');
     }
     const rl = frame.rl_step;
-    $('vRl').textContent = rl ? `dir=${rl.move_dir} ${rl.verb_name} r=${rl.reward.toFixed(2)}` : '-';
+    $('vRl').textContent = rl ? `dir=${rl.move_dir} ${rl.verb_name} r=${fmtNum(rl.reward, 2)}` : '-';
 
     // Selected entity (or hovered entity, else player).
     let target = null;
@@ -1027,18 +1038,20 @@
     if (target) {
       const isPlayer = p && target === p;
       $('inspHint').textContent = `GUID ${target.guid}`;
+      const pos = target.pos || {};
+      const vel = target.vel || {};
       const rows = [
         ['Prefab', target.prefab],
-        ['Pos', `(${target.pos.x.toFixed(2)}, ${target.pos.y.toFixed(2)}, ${target.pos.z.toFixed(2)})`],
-        ['Vel / Rot', `(${target.vel.x.toFixed(2)}, ${target.vel.z.toFixed(2)}) · ${(target.rot_deg || 0).toFixed(1)}°`],
-        ['Capsule', `r=${(target.phys_radius || 0).toFixed(2)}u${target.light_radius ? ` · light ${target.light_radius.toFixed(1)}u` : ''}`],
-        ['SG State', `${target.sg_state || '-'} (${(target.sg_elapsed || 0).toFixed(2)}s)`],
+        ['Pos', `(${fmtNum(pos.x, 2)}, ${fmtNum(pos.y, 2)}, ${fmtNum(pos.z, 2)})`],
+        ['Vel / Rot', `(${fmtNum(vel.x, 2)}, ${fmtNum(vel.z, 2)}) · ${fmtNum(target.rot_deg ?? 0, 1)}°`],
+        ['Capsule', `r=${fmtUnit(target.phys_radius ?? 0, 2, 'u')}${target.light_radius ? ` · light ${fmtUnit(target.light_radius, 1, 'u')}` : ''}`],
+        ['SG State', `${target.sg_state || '-'} (${fmtNum(target.sg_elapsed ?? 0, 2)}s)`],
         ['Anim', `${target.anim || '-'} [f=${target.anim_frame ?? 0}]`],
       ];
       if (isPlayer) {
-        rows.push(['Vitals', `HP ${target.hp.toFixed(0)} · Hun ${target.hunger.toFixed(0)} · San ${target.sanity.toFixed(0)}`]);
+        rows.push(['Vitals', `HP ${fmtNum(target.hp, 0)} · Hun ${fmtNum(target.hunger, 0)} · San ${fmtNum(target.sanity, 0)}`]);
       } else if (target.hp !== null && target.hp !== undefined) {
-        rows.push(['[EVAL] HP', `${target.hp.toFixed(1)} / ${(target.hp_max || target.hp).toFixed(1)}`]);
+        rows.push(['[EVAL] HP', `${fmtNum(target.hp, 1)} / ${fmtNum(target.hp_max ?? target.hp, 1)}`]);
       }
       $('inspGrid').innerHTML = rows.map(([k, v]) => `<div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>`).join('');
       const tags = (target.tags || []).map((t) =>
@@ -1057,7 +1070,8 @@
     const frame = data && data.frame;
     const diffFrame = data && data.diff_frame;
 
-    if (frame && frame.player && $('optFollow').checked) {
+    if (frame && frame.player && frame.player.pos && $('optFollow').checked
+        && Number.isFinite(frame.player.pos.x) && Number.isFinite(frame.player.pos.z)) {
       state.cam.x = frame.player.pos.x;
       state.cam.z = frame.player.pos.z;
     }
@@ -1073,15 +1087,16 @@
 
     const drawMs = performance.now() - t0;
     state.lastDrawMs = drawMs;
-    $('statDraw').textContent = `${drawMs.toFixed(2)}ms`;
+    $('statDraw').textContent = `${fmtNum(drawMs, 2)}ms`;
     if (data) {
       $('statSeek').textContent = `${data.server_us}µs`;
-      $('tickReadout').textContent = `tick ${frame.tick} / ${state.maxTick} (${frame.sim_t.toFixed(2)}s)`;
+      $('tickReadout').textContent = `tick ${frame.tick} / ${state.maxTick} (${fmtNum(frame.sim_t, 2)}s)`;
       if (data.delta) {
         const d = data.delta;
         const cls = d.diverged ? 'bad' : 'ok';
-        const matchInfo = `T${d.ref_tick}@${d.sim_t.toFixed(2)}s vs T${d.cand_tick}@${(d.cand_sim_t ?? d.sim_t).toFixed(2)}s`;
-        $('statDiff').innerHTML = `Δpos <span class="${cls}">${d.player_pos_err.toFixed(3)}u</span> · mobΔ ${d.max_mob_pos_err.toFixed(3)}u · anim ${d.anim_match ? 'OK' : 'DIFF'}`;
+        const mobInvalid = !(typeof d.max_mob_pos_err === 'number' && Number.isFinite(d.max_mob_pos_err));
+        const matchInfo = `T${d.ref_tick}@${fmtNum(d.sim_t, 2)}s vs T${d.cand_tick}@${fmtNum(d.cand_sim_t ?? d.sim_t, 2)}s`;
+        $('statDiff').innerHTML = `Δpos <span class="${cls}">${fmtUnit(d.player_pos_err, 3, 'u')}</span> · mobΔ <span class="${mobInvalid ? 'bad' : cls}">${fmtUnit(d.max_mob_pos_err, 3, 'u')}</span> · anim ${d.anim_match ? 'OK' : 'DIFF'}`;
         $('chipDiffDelta').textContent = `${matchInfo} · ${d.detail}`;
       }
     }
@@ -1346,8 +1361,8 @@
             tip.style.display = 'block';
             tip.style.left = `${Math.min(c.width - 190, sx + 12)}px`;
             tip.style.top = `${Math.min(c.height - 90, sy + 12)}px`;
-            const hpLine = (hit.hp !== null && hit.hp !== undefined) ? `\n[EVAL] HP: ${hit.hp.toFixed(1)}` : '';
-            tip.textContent = `${hit.prefab} (GUID ${hit.guid})\npos: (${hit.pos.x.toFixed(2)}, ${hit.pos.z.toFixed(2)})\nanim: ${hit.anim || '-'}:${hit.anim_frame ?? 0} | sg: ${hit.sg_state || '-'}${hpLine}`;
+            const hpLine = (hit.hp !== null && hit.hp !== undefined) ? `\n[EVAL] HP: ${fmtNum(hit.hp, 1)}` : '';
+            tip.textContent = `${hit.prefab} (GUID ${hit.guid})\npos: (${fmtNum(hit.pos && hit.pos.x, 2)}, ${fmtNum(hit.pos && hit.pos.z, 2)})\nanim: ${hit.anim || '-'}:${hit.anim_frame ?? 0} | sg: ${hit.sg_state || '-'}${hpLine}`;
           } else {
             tip.style.display = 'none';
           }

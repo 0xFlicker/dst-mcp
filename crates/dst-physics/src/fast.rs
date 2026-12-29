@@ -386,8 +386,9 @@ impl FastDstPhysics {
     /// (`ny > 0` pushes A up / B down; `ny < 0` pushes A down / B up).
     ///
     /// When the downward-pushed body is floor-constrained (`collides_with_ground()`):
-    /// - If the upper body is movable (`w_upper > 0`), transfers `100%` of the vertical correction
-    ///   and impulse onto the upper body so grounded dynamic supports hold stacked bodies (`F-080`).
+    /// - If the upper body is movable (`w_upper > 0`), transfers `100%` of the vertical positional
+    ///   correction onto the upper body so grounded dynamic supports hold stacked bodies (`F-080`),
+    ///   while velocity impulse resolution stays decoupled in `resolve_pair` (`F-086`).
     /// - If the upper body is static (`w_upper == 0`) and penetration would push the lower body
     ///   below `Y = 0`, returns `None` so the caller falls back cleanly to horizontal separation.
     #[inline]
@@ -698,7 +699,10 @@ impl FastDstPhysics {
         let pos_a = Vec3::new(a.pos.x, ya, a.pos.z) - n3 * a.radius;
         let pos_b = Vec3::new(b.pos.x, yb, b.pos.z) + n3 * b.radius;
 
-        if dy.abs() >= r_sum - CONTACT_TOL && d_xz <= CONTACT_TOL {
+        let is_polar_stack = d_xz <= CONTACT_TOL
+            && dy.abs() > 0.0
+            && (dy.abs() >= r_sum - CONTACT_TOL || dy.abs() * dy.abs() >= 0.5 * r_sum * r_sum);
+        if is_polar_stack {
             let ny = if dy >= 0.0 { 1.0 } else { -1.0 };
             let pen_y = (r_sum - dy.abs()).max(0.0);
             if let Some((eff_wa, eff_wb)) =
@@ -911,22 +915,58 @@ impl FastDstPhysics {
             }
         }
 
-        // Normal velocity impulse (smooth sliding for e=0, elastic bounce for e>0)
+        // Normal velocity impulse (smooth sliding for e=0, elastic bounce for e>0).
+        // Separate positional floor constraints (`eff_wa/eff_wb`) from velocity impulse constraints
+        // (`F-086`): for vertical contacts, use ordinary inverse-mass weights `(wa, wb)` whenever
+        // the lower body's post-impulse velocity stays `>= 0` (e.g. rebounding upward), and only
+        // engage the rigid floor reaction on the portion of impulse that would drive a grounded
+        // lower body below `vy = 0`.
         let rv = self.bodies[i].vel - self.bodies[j].vel;
         let vn = rv.x * c.sep_normal.x + rv.y * c.sep_normal.y + rv.z * c.sep_normal.z;
         if vn < 0.0 {
             let mut e = (self.bodies[i].restitution * self.bodies[j].restitution).clamp(0.0, 1.0);
-            // Small resting threshold on vertical cap support prevents micro-bounces forever
             if c.sep_normal.y != 0.0 && (-vn * e) <= 0.25 {
                 e = 0.0;
             }
-            let impulse = -(1.0 + e) * vn;
-            self.bodies[i].vel.x += c.sep_normal.x * impulse * eff_wa;
-            self.bodies[i].vel.y += c.sep_normal.y * impulse * eff_wa;
-            self.bodies[i].vel.z += c.sep_normal.z * impulse * eff_wa;
-            self.bodies[j].vel.x -= c.sep_normal.x * impulse * eff_wb;
-            self.bodies[j].vel.y -= c.sep_normal.y * impulse * eff_wb;
-            self.bodies[j].vel.z -= c.sep_normal.z * impulse * eff_wb;
+            if c.sep_normal.y == 0.0 {
+                let impulse = -(1.0 + e) * vn;
+                self.bodies[i].vel.x += c.sep_normal.x * impulse * wa;
+                self.bodies[i].vel.z += c.sep_normal.z * impulse * wa;
+                self.bodies[j].vel.x -= c.sep_normal.x * impulse * wb;
+                self.bodies[j].vel.z -= c.sep_normal.z * impulse * wb;
+            } else {
+                let (u_idx, l_idx, w_u, w_l) = if c.sep_normal.y > 0.0 {
+                    (i, j, wa, wb)
+                } else {
+                    (j, i, wb, wa)
+                };
+                let l_on_floor = w_l > 0.0
+                    && self.bodies[l_idx].collides_with_ground()
+                    && self.bodies[l_idx].pos.y <= CONTACT_TOL;
+                let impulse = -(1.0 + e) * vn;
+                let vy_l_ord = self.bodies[l_idx].vel.y - impulse * w_l;
+                if !l_on_floor || vy_l_ord >= 0.0 {
+                    // Ordinary momentum/energy-conserving inverse-mass sharing
+                    self.bodies[u_idx].vel.y += impulse * w_u;
+                    self.bodies[l_idx].vel.y -= impulse * w_l;
+                } else {
+                    // First decelerate any upward rebound of the lower body down to 0 via ordinary
+                    // impulse sharing, then resolve the remaining closing velocity against the floor.
+                    if self.bodies[l_idx].vel.y > 0.0 {
+                        let j_free = self.bodies[l_idx].vel.y / w_l;
+                        self.bodies[u_idx].vel.y += j_free * w_u;
+                        self.bodies[l_idx].vel.y = 0.0;
+                    }
+                    let rem_vn = self.bodies[u_idx].vel.y - self.bodies[l_idx].vel.y;
+                    if rem_vn < 0.0 && w_u > 0.0 {
+                        let mut rem_e = e;
+                        if (-rem_vn * rem_e) <= 0.25 {
+                            rem_e = 0.0;
+                        }
+                        self.bodies[u_idx].vel.y += -(1.0 + rem_e) * rem_vn;
+                    }
+                }
+            }
         }
 
         if self.bodies[i].has_callback || self.bodies[j].has_callback {

@@ -320,6 +320,11 @@ fn load_anim_catalog() -> Arc<AnimCatalog> {
     core_gameplay_anim_catalog()
 }
 
+/// Exact strict `< 0.25_f32` threshold (`F-088`): `pos_err > G1_STRICT_MOB_POS_EPSILON` holds
+/// if and only if `pos_err >= 0.25_f32`, so values in `(0.249, 0.25)` never trigger spurious
+/// early divergence while exact `0.25_f32` is both flagged and recorded in `matched_entity_drifts`.
+const G1_STRICT_MOB_POS_EPSILON: f32 = 0.25_f32.next_down();
+
 fn validate_g1_matched_entity_drifts(per_tick: &[TickDivergence]) -> Result<(), String> {
     for td in per_tick {
         if !td.max_mob_pos_err.is_finite() {
@@ -640,7 +645,7 @@ fn g1_overworld_wilson_survival_parity() {
             &mut r_sim,
             DiffOpts {
                 pos_epsilon: 0.25,
-                mob_pos_epsilon: 0.249,
+                mob_pos_epsilon: G1_STRICT_MOB_POS_EPSILON,
                 hp_epsilon: 0.05,
                 check_anim: false,
                 check_sg: false,
@@ -2737,4 +2742,68 @@ fn regression_f018_g1_matched_entity_audit_rejects_unrelated_post_chop_drift() {
             .expect_err("Inf drift on post-chop log must be rejected")
             .contains("non-finite")
     );
+
+    // F-088: verify strict `< 0.25` threshold boundary (`0.25_f32.next_down()`) directly through
+    // `diff_replays` for pre-tick-75 matched entity displacements (`0.2495u` & `next_down()` pass
+    // with zero early divergence; exact `0.25u` diverges and is recorded in `matched_entity_drifts`).
+    let make_single_frame_reader = |entity_x: f32| {
+        let meta = dst_replay::ReplayMetadata::default();
+        let world = dst_replay::ReplayStaticWorld {
+            width: 16,
+            height: 16,
+            ..dst_replay::ReplayStaticWorld::default()
+        };
+        let frame = dst_replay::ReplayFrame {
+            tick: 10,
+            sim_t: 10.0 / 30.0,
+            player: Some(dst_replay::PlayerSnap {
+                guid: Guid(1),
+                hp: 150.0,
+                hp_max: 150.0,
+                ..dst_replay::PlayerSnap::default()
+            }),
+            entities: vec![dst_replay::EntitySnap {
+                guid: Guid(9),
+                prefab: "evergreen_short".to_owned(),
+                pos: Vec3::new(entity_x, 0.0, 0.0),
+                ..dst_replay::EntitySnap::default()
+            }],
+            ..dst_replay::ReplayFrame::default()
+        };
+        ReplayReader::from_frames(meta, world, vec![frame]).unwrap()
+    };
+    let opts = DiffOpts {
+        pos_epsilon: 0.25,
+        mob_pos_epsilon: G1_STRICT_MOB_POS_EPSILON,
+        hp_epsilon: 0.05,
+        check_anim: false,
+        check_sg: false,
+        record_matched_drifts: true,
+        ..DiffOpts::default()
+    };
+    for ok_dx in [0.2495_f32, G1_STRICT_MOB_POS_EPSILON] {
+        let mut r_ref = make_single_frame_reader(0.0);
+        let mut r_cand = make_single_frame_reader(ok_dx);
+        let rep = diff_replays(&mut r_ref, &mut r_cand, opts.clone()).unwrap();
+        assert_eq!(
+            rep.first_divergence_tick, None,
+            "F-088: displacement {ok_dx} (< 0.25) at tick 10 must not trigger early divergence"
+        );
+        assert!(validate_g1_matched_entity_drifts(&rep.per_tick).is_ok());
+    }
+    {
+        let mut r_ref = make_single_frame_reader(0.0);
+        let mut r_cand = make_single_frame_reader(0.25_f32);
+        let rep = diff_replays(&mut r_ref, &mut r_cand, opts).unwrap();
+        assert_eq!(
+            rep.first_divergence_tick,
+            Some(10),
+            "F-088: displacement == 0.25 at tick 10 must trigger divergence"
+        );
+        assert_eq!(rep.per_tick[0].matched_entity_drifts.len(), 1);
+        assert!(
+            validate_g1_matched_entity_drifts(&rep.per_tick).is_err(),
+            "F-088: displacement == 0.25 must be rejected by validate_g1_matched_entity_drifts"
+        );
+    }
 }

@@ -10,7 +10,8 @@ pub mod writer;
 
 pub use diff::{
     compare_frames, diff_replays, match_sim_t_index, resolve_candidate_index, DiffOpts,
-    DivergenceReport, MatchedEntityDrift, TickDivergence, MAX_RECORDED_MATCHED_DRIFTS,
+    DivergenceReport, MatchedEntityDrift, TickDivergence, MAX_RECORDED_DRIFT_BYTES,
+    MAX_RECORDED_MATCHED_DRIFTS, MAX_REPORT_DIAGNOSTIC_BYTES,
 };
 pub use legacy::import_legacy_str;
 pub use reader::ReplayReader;
@@ -2488,5 +2489,121 @@ mod tests {
         assert_eq!(total_recorded, 1);
         assert_eq!(rep_opt.per_tick[200].matched_entity_drifts[0].guid, 1007);
         assert!(!rep_opt.matched_drifts_truncated);
+    }
+
+    #[test]
+    fn f084_and_f089_r7_byte_budgeted_drifts_and_non_finite_diagnostics_across_chunks() {
+        // Multi-chunk 240-tick replay with 20 entities carrying 8 KiB prefab names each!
+        let long_prefab = "P".repeat(8 * 1024);
+        let mut ref_frames = Vec::with_capacity(240);
+        let mut cand_drift_frames = Vec::with_capacity(240);
+        let mut cand_nan_frames = Vec::with_capacity(240);
+        for t in 0..240u32 {
+            let entities: Vec<EntitySnap> = (0..20u32)
+                .map(|i| EntitySnap {
+                    guid: Guid(100 + i),
+                    prefab: long_prefab.clone(),
+                    pos: Vec3::new(i as f32, 0.0, 0.0),
+                    ..EntitySnap::default()
+                })
+                .collect();
+            let rf = ReplayFrame {
+                tick: t,
+                sim_t: t as f64 / 30.0,
+                entities: entities.clone(),
+                ..ReplayFrame::default()
+            };
+            let mut cf_drift = rf.clone();
+            for e in &mut cf_drift.entities {
+                e.pos.x += 2.0;
+            }
+            let mut cf_nan = rf.clone();
+            for e in &mut cf_nan.entities {
+                e.pos.x = f32::NAN;
+            }
+            ref_frames.push(rf);
+            cand_drift_frames.push(cf_drift);
+            cand_nan_frames.push(cf_nan);
+        }
+
+        let mk_reader = |frames: Vec<ReplayFrame>| {
+            ReplayReader::from_frames(
+                ReplayMetadata {
+                    keyframe_interval: 60,
+                    ..ReplayMetadata::default()
+                },
+                ReplayStaticWorld::default(),
+                frames,
+            )
+            .unwrap()
+        };
+
+        // 1. F-084: 240 * 20 = 4,800 drifts * 8 KiB = ~38 MiB (well under 100k count cap,
+        //    but > 64 KiB byte cap!). Byte budget stops cloning BEFORE exceeding 64 KiB!
+        let mut r_ref = mk_reader(ref_frames.clone());
+        let mut r_drift = mk_reader(cand_drift_frames);
+        assert_eq!(r_ref.chunk_count(), 4);
+        let drift_budget = crate::diff::DiffReportBudget {
+            drifts_remaining_count: MAX_RECORDED_MATCHED_DRIFTS,
+            drifts_remaining_bytes: 64 * 1024,
+            ..crate::diff::DiffReportBudget::default()
+        };
+        let rep_drift = crate::diff::diff_replays_with_budget(
+            &mut r_ref,
+            &mut r_drift,
+            DiffOpts {
+                record_matched_drifts: true,
+                mob_pos_epsilon: 0.25,
+                ..DiffOpts::default()
+            },
+            drift_budget,
+        )
+        .unwrap();
+        assert!(rep_drift.matched_drifts_truncated);
+        let total_drift_bytes: usize = rep_drift
+            .per_tick
+            .iter()
+            .flat_map(|td| td.matched_entity_drifts.iter())
+            .map(|d| std::mem::size_of::<MatchedEntityDrift>() + d.prefab.len())
+            .sum();
+        assert!(
+            total_drift_bytes <= 64 * 1024,
+            "recorded drift bytes {total_drift_bytes} exceeded 64 KiB cap"
+        );
+        assert!(total_drift_bytes > 0);
+
+        // 2. F-089: Default path (`record_matched_drifts: false`) on 240 ticks * 20 NaN entities
+        //    with 8 KiB prefabs MUST keep total detail bytes strictly bounded while counting all
+        //    4,800 invalid entities and preserving NaN max & first divergence!
+        let mut r_ref2 = mk_reader(ref_frames);
+        let mut r_nan = mk_reader(cand_nan_frames);
+        let diag_budget = crate::diff::DiffReportBudget {
+            detail_remaining_bytes: 8 * 1024,
+            ..crate::diff::DiffReportBudget::default()
+        };
+        let rep_nan = crate::diff::diff_replays_with_budget(
+            &mut r_ref2,
+            &mut r_nan,
+            DiffOpts::default(),
+            diag_budget,
+        )
+        .unwrap();
+        assert_eq!(rep_nan.first_divergence_tick, Some(0));
+        assert!(rep_nan.max_mob_pos_err.is_nan());
+        assert_eq!(rep_nan.invalid_entity_count, 240 * 20);
+        assert!(rep_nan.diagnostics_truncated);
+        assert!(rep_nan
+            .per_tick
+            .iter()
+            .all(|td| td.matched_entity_drifts.is_empty() && td.diverged));
+        // Prefab names in first tick's detail were truncated (NOT full 8 KiB!).
+        assert!(rep_nan.per_tick[0].detail.len() <= 2048);
+        assert!(rep_nan.reason.contains("non-finite pos on 20 entity(s)"));
+        let total_detail_bytes: usize = rep_nan.per_tick.iter().map(|td| td.detail.len()).sum();
+        // 8 KiB budget + small static fallback markers across remaining ticks << 20 KiB (vs 38+ MiB uncapped!).
+        assert!(
+            total_detail_bytes < 24 * 1024,
+            "total detail bytes {total_detail_bytes} unexpectedly large"
+        );
     }
 }
