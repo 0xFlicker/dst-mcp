@@ -4,7 +4,7 @@ Can we run a Don't Starve Together Wilson expedition faster than real time while
 
 `dst-rust-sim` is a headless, authoritative 30 Hz Rust runtime that executes unmodified gameplay Lua from an operator's locally installed copy of Don't Starve Together (`data/databundles/scripts.zip`, verified against build **768999**) alongside native Rust/C++ host services for animation clocks, physics/collisions, spatial queries, world maps/saves, compact replays, an interactive HTML5 viewer, and a zero-cheat RL/policy adapter.
 
-**Status — working 12-crate Cargo workspace.** All 9 core runtime crates and 3 vendored open-source C/C++ runtime source crates (`dst-luajit-src`, `dst-lua51-src`, `dst-bullet3-src`) build and pass tests offline (`--offline`). No Klei game files, archives, textures, saves, or private paths are included in this repository. This is an independent research project with no affiliation with Klei.
+**Status — working Cargo workspace (`10` workspace member crates + `2` excluded `[patch.crates-io]` vendored Lua source crates).** All `10` workspace members (`dst-core`, `dst-anim`, `dst-physics`, `dst-world`, `dst-replay`, `dst-viewer`, `dst-lua`, `dst-sim`, `dst-rl`, `dst-bullet3-src`) and both excluded patched Lua VM crates (`dst-luajit-src`, `dst-lua51-src`) build and pass tests offline (`--offline`). No Klei game files, archives, textures, saves, or private paths are included in this repository. This is an independent research project with no affiliation with Klei.
 
 ## Workspace layout
 
@@ -19,7 +19,8 @@ Can we run a Don't Starve Together Wilson expedition faster than real time while
 | `crates/dst-replay` | Deterministic zstd-compressed `DSTRPL01` replay recorder/reader with seekable chunks and `diff_replays` first-divergence comparator |
 | `crates/dst-viewer` | Loopback-only (`127.0.0.1`) HTTP/1.1 server + zero-dependency HTML5 Canvas replay/diff viewer + pure-Rust KTEX BC3/DXT5 texture extractor |
 | `crates/dst-rl` | Strict zero-cheat client observation adapter (`ZeroCheatView`), Lag-Comp-OFF monotonic FIFO RPC/observation delay queues, isolated client-sandboxed Lua policy runtimes (`combat_v2`, `ag_v2`, `MobileUNet-64`), loopback HTTP MapUNet oracle, Rayon `SimPool`, `libdst_rl` C-ABI (`dst_pool_*`), and `dst-sim-cli` |
-| `crates/dst-{luajit,lua51,bullet3}-src` | Vendored MIT/zlib open-source C/C++ sources built offline via `cc` (no CMake required) |
+| `crates/dst-bullet3-src` | Workspace member bundling upstream zlib Bullet3 C++ core compiled offline via `cc` (no CMake required) |
+| `crates/dst-{luajit,lua51}-src` | Excluded `[patch.crates-io]` vendored MIT LuaJIT 2.1 (`LJ_MAX_UPVAL = 120`) and PUC Lua 5.1.5 (`LUAI_MAXUPVALUES = 160`) source crates built offline via `cc` |
 
 ## Quick start
 
