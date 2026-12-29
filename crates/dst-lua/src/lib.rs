@@ -1,13 +1,65 @@
-//! Stage 2 crate stub — owned by `builder-lua`.
-//! See `docs/research/ARCHITECTURE_SPEC.md` §3 & §5.5 and `docs/research/NATIVE_DEPS_AND_LUA.md`.
+//! Embedded DST Lua host (`mlua 0.10.5` with patched LuaJIT 2.1 `LJ_MAX_UPVAL=120` default or
+//! optional `--features lua51` PUC Lua 5.1.5 `LUAI_MAXUPVALUES=160`), in-memory raw-byte
+//! `scripts.zip` loader, live-verified Klei builtins (`LIVE_DST_MEASUREMENTS.md` #17), all 15
+//! `net_*` network variable types, and zero-unsafe `Lunar<T>` native class bindings wired to
+//! `dst-anim`, `dst-physics`, and `dst-world`.
+
+pub mod builtins;
+pub mod entity_store;
+pub mod error;
+pub mod host;
+pub mod lunar;
+pub mod netvars;
+pub mod proxies;
+pub mod scripts_archive;
+
+pub use dst_world::ShardKind;
+pub use entity_store::{EntityRecord, EntityStore, TransformFacingModel};
+pub use error::LuaHostError;
+pub use host::{BootProfile, DstLuaHost, HostState, NetConfig};
+pub use lunar::{export_lunar_class, export_lunar_singleton, install_lua_noops};
+pub use netvars::{NetVarHandle, NetVarId, NetVarKind, NetVarStore, NetVarValue};
+pub use scripts_archive::{is_lua_bytecode, normalize_path, ScriptsArchive};
 
 #[cfg(test)]
-mod vm_smoke_tests {
-    /// Stage 0 smoke test proving our patched LuaJIT 2.1 (`LJ_MAX_UPVAL=120`) or
-    /// patched Lua 5.1.5 (`LUAI_MAXUPVALUES=160`) builds and executes >60-upvalue closures cleanly.
+mod tests {
+    use super::*;
+    use dst_core::{LUA_FRAMES_F64, TICK_DT_F32, TICK_DT_F64};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    fn local_scripts_zip() -> Option<PathBuf> {
+        if let Ok(p) = std::env::var("DST_SCRIPTS_ZIP") {
+            let pb = PathBuf::from(p);
+            if pb.exists() {
+                return Some(pb);
+            }
+        }
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "../../.local/scripts.zip",
+            "../../../dst-mcp/.local/scripts.zip",
+        ] {
+            let candidate = manifest_dir.join(rel);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    fn bare_host() -> DstLuaHost {
+        DstLuaHost::new(
+            Arc::new(ScriptsArchive::empty()),
+            HostState::new(12345, ShardKind::Surface),
+        )
+        .expect("bare DstLuaHost init")
+    }
+
     #[test]
     fn patched_vm_accepts_over_60_upvalues() {
-        let lua = mlua::Lua::new();
+        let host = bare_host();
         let mut src = String::new();
         for i in 1..=100 {
             src.push_str(&format!("local u{i} = {i}\n"));
@@ -17,7 +69,889 @@ mod vm_smoke_tests {
             src.push_str(&format!(" + u{i}"));
         }
         src.push_str(" end\nreturn f()");
-        let sum: i64 = lua.load(&src).eval().expect("100-upvalue closure must compile");
+        let sum: i64 = host
+            .lua()
+            .load(&src)
+            .eval()
+            .expect("100-upvalue closure must compile");
         assert_eq!(sum, 5050);
+    }
+
+    /// Verifies EVERY live `#17` builtin vector (`GetTickTime`, unsigned 32-bit `bit`, `hash`/`smallhash`,
+    /// `toarray`/`toarrayornil`, `anglediff`, `perlin`, `string.gfind`, `math.mod`, `os` sandbox, `math.random`).
+    #[test]
+    fn live_build_768999_builtin_vectors_exact() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        // 1. Clock precision: GetTickTime() == f32(1/30) > FRAMES
+        let tt: f64 = lua.load("return TheSim:GetTickTime()").eval().unwrap();
+        assert_eq!(tt.to_bits(), TICK_DT_F64.to_bits());
+        assert!(LUA_FRAMES_F64 < tt);
+        let sleep_k14: i64 = lua
+            .load("local FRAMES = 1/30; return math.floor(0 + (14 * FRAMES) / TheSim:GetTickTime()) + 1")
+            .eval()
+            .unwrap();
+        assert_eq!(sleep_k14, 14);
+
+        // 2. Unsigned 32-bit `bit` (live #17: NOT signed LuaJIT!)
+        let (bnot0, lsh31, rsh_m1, band_m1, bor_v, bxor_v): (f64, f64, f64, f64, f64, f64) = lua
+            .load(
+                "return bit.bnot(0), bit.lshift(1, 31), bit.rshift(-1, 1), bit.band(-1, 0xff), bit.bor(1, 2, 4), bit.bxor(0xff, 0x0f)",
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(bnot0, 4294967295.0);
+        assert_eq!(lsh31, 2147483648.0);
+        assert_eq!(rsh_m1, 2147483647.0);
+        assert_eq!(band_m1, 255.0);
+        assert_eq!(bor_v, 7.0);
+        assert_eq!(bxor_v, 240.0);
+
+        // 3. `hash` == `smallhash` (case-insensitive SDBM, live #17)
+        let hashes: Vec<u32> = lua
+            .load(
+                r#"
+                return {
+                    hash(""), hash("a"), hash("axe"), smallhash("axe"),
+                    hash("abc"), hash("ABC"), hash("wilson"), smallhash("WILSON"),
+                    hash("minotaur"), hash("rook"), hash("attack"), hash("jump_atk_loop")
+                }
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(
+            hashes,
+            vec![
+                0, 97, 809237966, 809237966, 807794786, 807794786, 75779832, 75779832, 2248347495,
+                4011903417, 1932096648, 1877756252
+            ]
+        );
+
+        // 4. `toarray` & `toarrayornil` (exact `#t`, `t.n == nil`, sparse holes, nil-collapse)
+        let ok_arr: bool = lua
+            .load(
+                r#"
+                local a0 = toarray()
+                assert(type(a0) == "table" and #a0 == 0 and a0.n == nil)
+                local a3 = toarray(1, nil, 3)
+                assert(a3[1] == 1 and a3[2] == nil and a3[3] == 3 and #a3 == 3 and a3.n == nil)
+
+                assert(toarrayornil() == nil)
+                assert(toarrayornil(nil) == nil)
+                assert(toarrayornil(nil, nil) == nil)
+
+                local af = toarrayornil(false)
+                assert(type(af) == "table" and af[1] == false and #af == 1 and af.n == nil)
+
+                local an3 = toarrayornil(1, nil, 3)
+                assert(an3[1] == 1 and an3[2] == nil and an3[3] == 3 and #an3 == 3 and an3.n == nil)
+
+                local an2 = toarrayornil(nil, 20)
+                assert(an2[1] == nil and an2[2] == 20 and #an2 == 2 and an2.n == nil)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok_arr);
+
+        // 5. `anglediff` (live #17 f32 signed `a - b` in (-180, 180])
+        let (ad1, ad2, ad3, ad4, ad5): (f64, f64, f64, f64, f64) = lua
+            .load(
+                "return anglediff(0, 90), anglediff(90, 0), anglediff(350, 10), anglediff(10, 350), anglediff(0, 180)",
+            )
+            .eval()
+            .unwrap();
+        assert!((ad1 - (-90.0)).abs() < 1e-4);
+        assert!((ad2 - 90.0).abs() < 1e-4);
+        assert!((ad3 - (-20.0)).abs() < 1e-4);
+        assert!((ad4 - 20.0).abs() < 1e-4);
+        assert!((ad5 - 180.0).abs() < 1e-4);
+
+        // 6. `perlin` (live #17)
+        let (p0, p1, p2): (f64, f64, f64) = lua
+            .load("return perlin(0,0,0), perlin(0.1,0.2,0.3), perlin(1.5,2.5,3.5)")
+            .eval()
+            .unwrap();
+        assert!((p0 - 0.5).abs() < 1e-9);
+        assert!((p1 - 0.6756146244).abs() < 1e-7);
+        assert!((p2 - 0.5625).abs() < 1e-9);
+
+        // 7. `string.gfind`, `math.mod`, `os` sandbox (only 4 keys), deterministic `math.random`
+        let ok_std: bool = lua
+            .load(
+                r#"
+                local words = {}
+                for w in string.gfind("foo_bar baz", "[%w_]+") do words[#words+1] = w end
+                assert(#words == 2 and words[1] == "foo_bar" and words[2] == "baz")
+                assert(math.mod(7, 4) == 3)
+                assert(os.execute == nil and os.remove == nil and os.exit == nil)
+                assert(type(os.clock) == "function" and type(os.time) == "function")
+                assert(tracked_assert(true) == true)
+                math.randomseed(42)
+                local r1, r2 = math.random(), math.random(1, 100)
+                math.randomseed(42)
+                assert(math.random() == r1 and math.random(1, 100) == r2)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok_std);
+    }
+
+    #[test]
+    fn lunar_mutable_class_table_and_entity_add_binding() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        let ok: bool = lua
+            .load(
+                r#"
+                -- Verify Entity.AddNetwork can be captured & wrapped exactly like entityscript.lua:172
+                local orig_add_net = Entity.AddNetwork
+                assert(type(orig_add_net) == "function")
+                local wrapped_called = 0
+                function Entity:AddNetwork()
+                    wrapped_called = wrapped_called + 1
+                    return orig_add_net(self)
+                end
+
+                local e = TheSim:CreateEntity()
+                local guid = e:GetGUID()
+                local inst = { entity = e, GUID = guid }
+                Ents[guid] = inst
+
+                e:AddTransform()
+                assert(inst.Transform ~= nil)
+                inst.Transform:SetPosition(3.5, 1.0, -4.25)
+                local x, y, z = inst.Transform:GetWorldPosition()
+                assert(math.abs(x - 3.5) < 1e-5 and math.abs(y - 1.0) < 1e-5 and math.abs(z + 4.25) < 1e-5)
+
+                e:AddNetwork()
+                assert(wrapped_called == 1 and inst.Network ~= nil)
+
+                -- Case-insensitive tags + 3D FindEntities
+                e:AddTag("Monster")
+                assert(e:HasTag("monster") and e:HasTag("MONSTER"))
+                local hits = TheSim:FindEntities(3.5, 1.0, -4.25, 1.0, {"monster"}, {}, {})
+                assert(#hits == 1 and hits[1] == inst)
+                local miss_y = TheSim:FindEntities(3.5, 20.0, -4.25, 10.0, {"monster"})
+                assert(#miss_y == 0)
+
+                -- Verify Map mutable class table allows Lua method injection (like components/map.lua)
+                function Map:CustomLuaMethod() return 777 end
+                local m = e:AddMap()
+                assert(m:CustomLuaMethod() == 777 and inst.Map:CustomLuaMethod() == 777)
+
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn all_15_netvar_types_and_dirty_event_semantics() {
+        let host = bare_host();
+        let lua = host.lua();
+
+        let pushed_count: i64 = lua
+            .load(
+                r#"
+                local pushed = 0
+                function PushEntityEvent(guid, ev)
+                    pushed = pushed + 1
+                end
+                local e = TheSim:CreateEntity()
+                local g = e:GetGUID()
+                Ents[g] = { entity = e, GUID = g }
+
+                local nb = net_bool(g, "b", "bdirty")
+                assert(nb:value() == false)
+                nb:set(true)
+                assert(nb:value() == true)
+
+                local ntb = net_tinybyte(g, "tb", "tbdirty")
+                ntb:set(99)
+                assert(ntb:value() == 7) -- 3-bit clamped
+
+                local nsb = net_smallbyte(g, "sb", "sbdirty")
+                nsb:set(63)
+                assert(nsb:value() == 63)
+
+                local nby = net_byte(g, "by", "bydirty")
+                nby:set(200)
+                assert(nby:value() == 200)
+
+                local nsi = net_shortint(g, "si", "sidirty")
+                nsi:set(-1234)
+                assert(nsi:value() == -1234)
+
+                local nusi = net_ushortint(g, "usi", "usidirty")
+                nusi:set(60000)
+                assert(nusi:value() == 60000)
+
+                local ni = net_int(g, "i", "idirty")
+                ni:set(-100000)
+                assert(ni:value() == -100000)
+
+                local nui = net_uint(g, "ui", "uidirty")
+                nui:set(3000000000)
+                assert(nui:value() == 3000000000)
+
+                local nf = net_float(g, "f", "fdirty")
+                nf:set(0.5)
+                assert(nf:value() == 0.5)
+
+                local nh = net_hash(g, "h", "hdirty")
+                nh:set("axe")
+                assert(nh:value() == 809237966)
+
+                local ns = net_string(g, "s", "sdirty")
+                ns:set("wilson")
+                assert(ns:value() == "wilson")
+
+                local ne = net_entity(g, "e", "edirty")
+                ne:set(Ents[g])
+                assert(ne:value() == Ents[g])
+
+                local nba = net_bytearray(g, "ba", "badirty")
+                nba:set({1, 2, 255})
+                local ba = nba:value()
+                assert(#ba == 3 and ba[3] == 255)
+
+                local nsba = net_smallbytearray(g, "sba", "sbadirty")
+                nsba:set({5, 63})
+                assert(nsba:value()[2] == 63)
+
+                local nusa = net_ushortarray(g, "usa", "usadirty")
+                nusa:set({1000, 50000})
+                assert(nusa:value()[2] == 50000)
+
+                -- Test set_local + set (same value) still triggers dirty (net_event:push pattern!)
+                _G._test_ev = net_bool(g, "ev", "evdirty")
+                _G._test_ev:set_local(true)
+                _G._test_ev:set(true)
+
+                _G._get_pushed = function() return pushed end
+                return pushed
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(pushed_count, 0, "dirty events queue until flush");
+
+        host.refresh_cached_callbacks();
+        host.flush_dirty_netvars().unwrap();
+        let after_flush: i64 = lua.load("return _G._get_pushed()").eval().unwrap();
+        assert_eq!(after_flush, 16, "all 15 netvars + net_event fired dirty on flush");
+    }
+
+    #[test]
+    fn eval_sandboxed_save_isolates_globals() {
+        let host = bare_host();
+        let tbl = host
+            .eval_sandboxed_save(b"return { map = { width = 425, height = 425 }, ents = {} }")
+            .unwrap();
+        let map: mlua::Table = tbl.get("map").unwrap();
+        assert_eq!(map.get::<i64>("width").unwrap(), 425);
+        assert!(host.eval_sandboxed_save(b"\x1bLua\x51\x00").is_err());
+    }
+
+    /// Gate T1: Loads ALL 4,118/4,119 real scripts from `scripts.zip` (including 73-upvalue
+    /// `components/weather.lua` and Latin-1 `0xA9` `easing.lua`, rejecting unreachable 32-bit
+    /// bytecode `nis/xbnyn.lua`). Skips cleanly if local `scripts.zip` is absent.
+    #[test]
+    fn gate_t1_compile_all_4118_real_scripts() {
+        let Some(zip_path) = local_scripts_zip() else {
+            eprintln!("SKIP gate_t1_compile_all_4118_real_scripts: local scripts.zip absent");
+            return;
+        };
+        let archive = Arc::new(ScriptsArchive::load_zip(&zip_path).expect("load scripts.zip"));
+        assert_eq!(archive.len(), 4133);
+        let host = DstLuaHost::new(Arc::clone(&archive), HostState::new(1, ShardKind::Surface))
+            .expect("create host");
+
+        assert!(archive.resolve_module("easing").unwrap().is_some());
+        assert!(archive.resolve_module("components/weather").unwrap().is_some());
+        assert!(matches!(
+            archive.resolve_module("nis/xbnyn"),
+            Err(LuaHostError::UnsupportedBytecode { .. })
+        ));
+
+        let (ok_count, bytecode_skipped, errors) = host.compile_all_scripts_in_archive();
+        assert!(
+            errors.is_empty(),
+            "unexpected compile failures ({}): {:?}",
+            errors.len(),
+            &errors[..errors.len().min(5)]
+        );
+        assert_eq!(bytecode_skipped, vec!["scripts/nis/xbnyn.lua".to_owned()]);
+        assert_eq!(ok_count, 4118);
+    }
+
+    /// Gate T2: Boots real unmodified `entityscript.lua` + `scheduler.lua` + `components/hunger.lua`,
+    /// verifies exact `100, 99, 98, 97 -> 70, 40, 10` progression, `inst:Remove()` cancellation,
+    /// and 1,000-entity 900-tick throughput.
+    #[test]
+    fn gate_t2_real_entityscript_scheduler_hunger_and_removal() {
+        let Some(zip_path) = local_scripts_zip() else {
+            eprintln!("SKIP gate_t2_real_entityscript_scheduler_hunger_and_removal: local scripts.zip absent");
+            return;
+        };
+        let archive = Arc::new(ScriptsArchive::load_zip(&zip_path).expect("load scripts.zip"));
+        let host = DstLuaHost::new(archive, HostState::new(77, ShardKind::Surface))
+            .expect("create host");
+        host.boot_gameplay_runtime(BootProfile::MinimalHunger)
+            .expect("boot MinimalHunger");
+
+        let init_hunger: f64 = host
+            .lua()
+            .load(
+                r#"
+                local inst = CreateEntity("wilson_test")
+                inst.entity:AddTransform()
+                inst.entity:AddNetwork()
+                inst:AddComponent("hunger")
+                inst.components.hunger:SetMax(100)
+                inst.components.hunger:SetRate(1)
+                _G.test_inst = inst
+                return inst.components.hunger.current
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(init_hunger, 100.0);
+
+        let mut per_sec = vec![init_hunger];
+        for _sec in 1..=3 {
+            for _t in 0..30 {
+                host.step_minimal_tick().unwrap();
+            }
+            let h: f64 = host
+                .lua()
+                .load("return _G.test_inst.components.hunger.current")
+                .eval()
+                .unwrap();
+            per_sec.push(h);
+        }
+        assert_eq!(per_sec, vec![100.0, 99.0, 98.0, 97.0]);
+
+        host.lua()
+            .load(
+                r#"
+                _G.stale_calls = 0
+                _G.test_inst:DoPeriodicTask(0.1, function() _G.stale_calls = _G.stale_calls + 1 end)
+                _G.test_inst:Remove()
+                assert(not _G.test_inst:IsValid())
+                assert(Ents[_G.test_inst.GUID] == nil)
+                "#,
+            )
+            .exec()
+            .unwrap();
+        for _ in 0..60 {
+            host.step_minimal_tick().unwrap();
+        }
+        let stale: i64 = host.lua().load("return _G.stale_calls").eval().unwrap();
+        assert_eq!(stale, 0, "removed entity must have zero stale task callbacks");
+
+        host.lua()
+            .load(
+                r#"
+                _G.bench_ents = {}
+                for i = 1, 1000 do
+                    local e = CreateEntity("h_" .. i)
+                    e:AddComponent("hunger")
+                    e.components.hunger:SetMax(100)
+                    e.components.hunger:SetRate(1)
+                    _G.bench_ents[i] = e
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        let mut checkpoints = Vec::new();
+        let t0 = Instant::now();
+        for _window in 0..3 {
+            for _ in 0..900 {
+                host.step_minimal_tick().unwrap();
+            }
+            let h1: f64 = host
+                .lua()
+                .load("return _G.bench_ents[1].components.hunger.current")
+                .eval()
+                .unwrap();
+            checkpoints.push(h1);
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "Gate T2 (1,000 real EntityScript+Hunger x 2,700 ticks): checkpoints={checkpoints:?}, total={elapsed_ms:.2} ms ({:.2} ms / 900 ticks)",
+            elapsed_ms / 3.0
+        );
+        assert_eq!(checkpoints, vec![70.0, 40.0, 10.0]);
+    }
+
+    /// Verifies `BootProfile::GameplayCore` loads real `strict.lua`, `tiledefs.lua`, `tilegroups.lua`,
+    /// `entityscript.lua`, `physics.lua`, and `components/map.lua` and executes real Lua
+    /// `Map:IsPassableAtPoint` / `Map:IsAboveGroundAtPoint` against the real `WorldMap` + overhang!
+    #[test]
+    fn gate_t2b_gameplay_core_loads_strict_and_map_lua_extensions() {
+        let Some(zip_path) = local_scripts_zip() else {
+            eprintln!("SKIP gate_t2b_gameplay_core: local scripts.zip absent");
+            return;
+        };
+        let archive = Arc::new(ScriptsArchive::load_zip(&zip_path).expect("load scripts.zip"));
+        let host = DstLuaHost::new(archive, HostState::new(99, ShardKind::Surface))
+            .expect("create host");
+        host.boot_gameplay_runtime(BootProfile::GameplayCore)
+            .expect("boot GameplayCore");
+
+        let ok: bool = host
+            .lua()
+            .load(
+                r#"
+                assert(__STRICT == true)
+                assert(type(Map.IsPassableAtPoint) == "function")
+                assert(type(Map.IsAboveGroundAtPoint) == "function")
+                assert(type(Map.CanDeployAtPoint) == "function")
+                assert(type(Entity.AddNetwork) == "function")
+                assert(type(OnPhysicsCollision) == "function")
+                assert(type(WORLD_TILES) == "table" and WORLD_TILES.GRASS ~= nil)
+
+                -- Create a 16x16 map: west half GRASS, east half OCEAN_COASTAL.
+                local w = TheSim:CreateEntity()
+                local wg = w:GetGUID()
+                local world_inst = { entity = w, GUID = wg, PushEvent = function() end }
+                Ents[wg] = world_inst
+                TheWorld = world_inst
+                local map = w:AddMap()
+                map:SetSize(16, 16)
+                map:Fill(WORLD_TILES.OCEAN_COASTAL)
+                for ty = 0, 15 do
+                    for tx = 0, 8 do
+                        map:SetTile(tx, ty, WORLD_TILES.GRASS)
+                    end
+                end
+                -- Tile tx=8 has center at (8 - 8)*4 = 0.0, east border at x = +2.0!
+                -- Tile tx=9 (OCEAN) spans [2.0, 6.0); coast overhang covers [2.0, 3.0]!
+                assert(map:IsAboveGroundAtPoint(0.0, 0, 0.0) == true)
+                assert(map:IsPassableAtPoint(0.0, 0, 0.0) == true)
+                local pass_over, is_over = map:IsPassableAtPoint(2.75, 0, 0.0)
+                assert(pass_over == true and is_over == true)
+                assert(map:IsPassableAtPoint(3.5, 0, 0.0) == false)
+                assert(map:IsPassableAtPoint(3.5, 0, 0.0, true) == true) -- allow_water
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    #[test]
+    fn anim_state_lunar_proxy_and_step_animations_events() {
+        let mut anim_bin = Vec::new();
+        anim_bin.extend_from_slice(b"ANIM");
+        anim_bin.extend_from_slice(&4u32.to_le_bytes());
+        anim_bin.extend_from_slice(&0u32.to_le_bytes());
+        anim_bin.extend_from_slice(&15u32.to_le_bytes());
+        anim_bin.extend_from_slice(&0u32.to_le_bytes());
+        anim_bin.extend_from_slice(&1u32.to_le_bytes());
+        let clip_name = b"jump_atk_loop";
+        anim_bin.extend_from_slice(&(clip_name.len() as u32).to_le_bytes());
+        anim_bin.extend_from_slice(clip_name);
+        anim_bin.push(0xFF);
+        let bank_hash = dst_core::klei_hash("rook");
+        anim_bin.extend_from_slice(&bank_hash.to_le_bytes());
+        anim_bin.extend_from_slice(&30.0f32.to_le_bytes());
+        anim_bin.extend_from_slice(&15u32.to_le_bytes());
+        for _ in 0..15 {
+            for _ in 0..4 {
+                anim_bin.extend_from_slice(&0.0f32.to_le_bytes());
+            }
+            anim_bin.extend_from_slice(&0u32.to_le_bytes());
+            anim_bin.extend_from_slice(&0u32.to_le_bytes());
+        }
+        anim_bin.extend_from_slice(&1u32.to_le_bytes());
+        anim_bin.extend_from_slice(&bank_hash.to_le_bytes());
+        anim_bin.extend_from_slice(&4u32.to_le_bytes());
+        anim_bin.extend_from_slice(b"rook");
+
+        let mut cat = dst_anim::AnimCatalog::empty();
+        cat.insert_anim_bin(&anim_bin).unwrap();
+        let state = HostState::with_anim_catalog(7, ShardKind::Caves, Arc::new(cat));
+        let host = DstLuaHost::new(Arc::new(ScriptsArchive::empty()), state).unwrap();
+
+        host.lua()
+            .load(
+                r#"
+                _G.anim_events = {}
+                function PushEntityEvent(guid, ev)
+                    _G.anim_events[#_G.anim_events + 1] = { tick = TheSim:GetTick(), ev = ev }
+                end
+                local e = TheSim:CreateEntity()
+                local g = e:GetGUID()
+                local inst = { entity = e, GUID = g }
+                Ents[g] = inst
+                e:AddTransform()
+                e:AddAnimState()
+                inst.Transform:SetFourFaced()
+                inst.AnimState:SetBank("rook")
+                inst.AnimState:PlayAnimation("jump_atk_loop", false)
+                assert(math.abs(inst.AnimState:GetCurrentAnimationLength() - 0.5) < 1e-6)
+                assert(inst.AnimState:GetCurrentAnimationNumFrames() == 15)
+                assert(inst.AnimState:GetCurrentAnimationFrame() == 0)
+                assert(not inst.AnimState:AnimDone())
+                assert(getmetatable(inst.AnimState).__index == AnimState)
+                _G.ag = inst
+                "#,
+            )
+            .exec()
+            .unwrap();
+        host.refresh_cached_callbacks();
+
+        for tick in 0..=15u64 {
+            host.state().borrow_mut().clock.tick = tick;
+            host.step_animations(TICK_DT_F32).unwrap();
+        }
+        let ok: bool = host
+            .lua()
+            .load(
+                r#"
+                assert(_G.ag.AnimState:AnimDone())
+                assert(_G.ag.AnimState:GetCurrentAnimationFrame() == 14)
+                assert(#_G.anim_events == 2)
+                assert(_G.anim_events[1].tick == 14 and _G.anim_events[1].ev == "animover")
+                assert(_G.anim_events[2].tick == 14 and _G.anim_events[2].ev == "animqueueover")
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    /// Exercises all real `dst-world` Lunar proxies end-to-end from Lua:
+    /// `Map` (2-arg & 3-arg `GetTileCenterPoint`, `+1.0u` coast overhang, `AddTileCollisionSet` ->
+    /// `Physics` wall), `TileGroupManager`, `Pathfinder` (`IsClear`, A* `SubmitSearch`/`GetSearchResult`),
+    /// `RoadManager`, `GroundCreep` + `GroundCreepEntity`, `Light` + `LightWatcher` (`enterdark`/`enterlight`),
+    /// `MapExplorer` (`RevealArea`/`RecordMap`/`LearnRecordedMap`), and `TheSim:DecodeAndUnzipString`.
+    #[test]
+    fn world_proxies_map_pathfinder_roads_creep_light_and_explorer() {
+        let host = bare_host();
+        let encoded_env = String::from_utf8(
+            dst_world::save_codec::encode_envelope(b"return { ok = 42 }").unwrap(),
+        )
+        .unwrap();
+        host.lua()
+            .globals()
+            .set("_TEST_ENCODED_ENV", encoded_env)
+            .unwrap();
+
+        host.lua()
+            .load(
+                r#"
+                _G.world_events = {}
+                function PushEntityEvent(guid, ev)
+                    _G.world_events[#_G.world_events + 1] = { guid = guid, ev = ev }
+                end
+
+                -- 1. DecodeAndUnzipString
+                assert(TheSim:DecodeAndUnzipString(_TEST_ENCODED_ENV) == "return { ok = 42 }")
+
+                -- 2. Map + TileGroupManager + GetTileCenterPoint (2-arg and 3-arg overloads)
+                local w = TheSim:CreateEntity()
+                local wg = w:GetGUID()
+                Ents[wg] = { entity = w, GUID = wg }
+                local map = w:AddMap()
+                local pf = w:AddPathfinder()
+                local gc = w:AddGroundCreep()
+                map:SetSize(20, 20)
+                map:Fill(6) -- GRASS
+                for ty = 0, 19 do
+                    for tx = 11, 19 do
+                        map:SetTile(tx, ty, 201) -- OCEAN_COASTAL
+                    end
+                end
+                local mw, mh = map:GetSize()
+                assert(mw == 20 and mh == 20)
+                assert(map:GetTile(10, 10) == 6 and map:GetTile(11, 10) == 201)
+                assert(TileGroupManager:IsLandTile(6) and TileGroupManager:IsOceanTile(201))
+
+                -- Tile (10,10) on 20x20 map has center (0, 0, 0); east border is x = +2.0.
+                local c2x, c2y, c2z = map:GetTileCenterPoint(10, 10)
+                local c3x, c3y, c3z = map:GetTileCenterPoint(0.4, 0, -0.3)
+                assert(c2x == 0 and c2y == 0 and c2z == 0)
+                assert(c3x == 0 and c3y == 0 and c3z == 0)
+                assert(map:IsVisualGroundAtPoint(2.9, 0, 0) == true)  -- +1.0u coast overhang
+                assert(map:IsVisualGroundAtPoint(3.1, 0, 0) == false)
+
+                -- 3. Pathfinder wall + IsClear + A* routing around wall
+                for z = -3, 3 do
+                    pf:AddWall(0.5, 0, z + 0.5)
+                end
+                assert(pf:HasWall(0.5, 0, 0.5) == true)
+                assert(pf:IsClear(-2.5, 0, 0.5, 1.5, 0, 0.5) == false)
+                assert(pf:IsClear(-2.5, 0, 0.5, 1.5, 0, 0.5, { ignorewalls = true }) == true)
+                local h = pf:SubmitSearch(-2.5, 0, 0.5, 1.5, 0, 0.5, {})
+                assert(pf:GetSearchStatus(h) == 1) -- STATUS_FOUNDPATH
+                local res = pf:GetSearchResult(h)
+                assert(res ~= nil and res.steps ~= nil and #res.steps >= 3)
+                pf:KillSearch(h)
+
+                -- 4. RoadManager spline ribbon
+                RoadManager:BeginRoad()
+                RoadManager:AddControlPoint(-10, 0)
+                RoadManager:AddControlPoint(0, 0)
+                RoadManager:AddControlPoint(10, 0)
+                RoadManager:GenerateVB(4, 2, 3, 0.5, 1.0, 0.5, true)
+                RoadManager:GenerateQuadTree()
+                assert(RoadManager:IsOnRoad(0, 0, 0) == true)
+                assert(RoadManager:IsOnRoad(0, 0, 15) == false)
+
+                -- 5. GroundCreep + GroundCreepEntity spawner callback
+                local den_e = TheSim:CreateEntity()
+                local den_g = den_e:GetGUID()
+                local den = { entity = den_e, GUID = den_g }
+                Ents[den_g] = den
+                den_e:AddTransform()
+                den.Transform:SetPosition(-8, 0, -8)
+                den_e:AddGroundCreepEntity()
+                den.GroundCreepEntity:SetRadius(4.0)
+                assert(gc:OnCreep(-6, 0, -8) == true)
+                assert(gc:OnCreep(0, 0, 0) == false)
+                local spawners = gc:GetTriggeredCreepSpawners(-6, 0, -8)
+                assert(#spawners == 1 and spawners[1] == den)
+
+                -- 6. MapExplorer reveal & record/learn round-trip
+                local me = w:AddMapExplorer()
+                me:EnableUpdate(true)
+                me:RevealArea(0, 0, 0, 8.0)
+                assert(me:IsTileSeeable(10, 10) == true)
+                assert(me:IsTileVisited(10, 10) == true)
+                local count1 = me:GetSeeableTileCount()
+                assert(count1 > 0)
+                local blob = me:RecordMap()
+                assert(#blob > 16)
+                local mm = w:AddMiniMap()
+                mm:ClearRevealedAreas()
+                assert(me:GetSeeableTileCount() == 0)
+                assert(me:LearnRecordedMap(blob) == true)
+                assert(me:GetSeeableTileCount() == count1)
+
+                -- 7. Light + LightWatcher + live GetLightAngle + enterdark/enterlight transitions
+                TheSim:SetAmbientColour(0, 0, 0)
+                local torch_e = TheSim:CreateEntity()
+                local torch_g = torch_e:GetGUID()
+                Ents[torch_g] = { entity = torch_e, GUID = torch_g }
+                torch_e:AddTransform()
+                torch_e:AddLight()
+                Ents[torch_g].Transform:SetPosition(0, 0, 0)
+                Ents[torch_g].Light:SetRadius(4.0)
+                Ents[torch_g].Light:SetIntensity(0.75)
+                Ents[torch_g].Light:SetFalloff(0.5)
+                Ents[torch_g].Light:SetColour(1, 1, 1)
+                Ents[torch_g].Light:Enable(true)
+                assert(Ents[torch_g].Light:GetCalculatedRadius() > 4.0)
+                assert(TheSim:GetLightAtPoint(0, 0, 0) > 0.99)
+
+                local w_e = TheSim:CreateEntity()
+                local w_g = w_e:GetGUID()
+                Ents[w_g] = { entity = w_e, GUID = w_g }
+                w_e:AddTransform()
+                w_e:AddLightWatcher()
+                Ents[w_g].Transform:SetPosition(2, 0, 0) -- light at (0,0) -> angle == 180 deg!
+                Ents[w_g].LightWatcher:SetLightThresh(0.075)
+                Ents[w_g].LightWatcher:SetDarkThresh(0.05)
+                assert(math.abs(Ents[w_g].LightWatcher:GetLightAngle() - 180.0) < 1e-4)
+                assert(Ents[w_g].LightWatcher:GetLightValue() > 0.5)
+                _G.watcher_inst = Ents[w_g]
+                _G.torch_inst = Ents[torch_g]
+                "#,
+            )
+            .exec()
+            .unwrap();
+
+        host.refresh_cached_callbacks();
+        // Extinguish torch -> step_light_watchers -> enterdark!
+        host.lua()
+            .load("_G.torch_inst.Light:Enable(false)")
+            .exec()
+            .unwrap();
+        host.step_light_watchers(TICK_DT_F32).unwrap();
+        // Relight torch -> step_light_watchers -> enterlight!
+        host.lua()
+            .load("_G.torch_inst.Light:Enable(true)")
+            .exec()
+            .unwrap();
+        host.step_light_watchers(TICK_DT_F32).unwrap();
+
+        let ok: bool = host
+            .lua()
+            .load(
+                r#"
+                assert(#_G.world_events == 2)
+                assert(_G.world_events[1].ev == "enterdark")
+                assert(_G.world_events[2].ev == "enterlight")
+                assert(_G.watcher_inst.LightWatcher:IsInLight() == true)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok);
+    }
+
+    /// Exercises real `dst-physics::PhysicsBackend` + `dst-physics::SpatialIndex` + `Map:AddTileCollisionSet`
+    /// end-to-end through Lua `Physics`, `Transform`, `Entity`, and `TheSim` proxies!
+    #[test]
+    fn physics_and_spatial_index_proxies_live_semantics() {
+        let host = bare_host();
+        host.lua()
+            .load(
+                r#"
+                _G.col_log = {}
+                function OnPhysicsCollision(g1, g2, ax, ay, az, bx, by, bz, nbx, nby, nbz, life)
+                    local cb1 = PhysicsCollisionCallbacks[g1]
+                    if cb1 then cb1(Ents[g1], Ents[g2], life) end
+                    local cb2 = PhysicsCollisionCallbacks[g2]
+                    if cb2 then cb2(Ents[g2], Ents[g1], life) end
+                end
+
+                -- 1. Build a 20x20 map with coastline at x = +2.0 (wall at x = +3.0 via +0.25 tile offset)
+                local w = TheSim:CreateEntity()
+                local wg = w:GetGUID()
+                local world_inst = { entity = w, GUID = wg }
+                Ents[wg] = world_inst
+                local map = w:AddMap()
+                map:SetSize(20, 20)
+                map:Fill(6) -- GRASS
+                for ty = 0, 19 do
+                    for tx = 11, 19 do
+                        map:SetTile(tx, ty, 201) -- OCEAN_COASTAL
+                    end
+                end
+                -- LandTiles = group 0 in default TileGroupManager
+                map:AddTileCollisionSet(64, 0, false, 0, true, 0.25, 64) -- LAND_OCEAN_LIMITS=64
+
+                -- 2. Spawn Wilson at (0, 0, 0) with capsule(0.5, 1), walk +X toward coastline wall at x=3.0
+                local pe = TheSim:CreateEntity()
+                local pg = pe:GetGUID()
+                local wilson = { entity = pe, GUID = pg }
+                Ents[pg] = wilson
+                pe:AddTransform()
+                pe:AddPhysics()
+                wilson.Transform:SetPosition(1.5, 0, 0)
+                wilson.Physics:SetMass(75)
+                wilson.Physics:SetDamping(5)
+                wilson.Physics:SetCapsule(0.5, 1.0)
+                wilson.Physics:SetCollisionGroup(1024) -- CHARACTERS
+                wilson.Physics:SetCollisionMask(64, 512, 1024) -- LAND_OCEAN_LIMITS | OBSTACLES | CHARACTERS
+                wilson.Physics:SetCollisionCallback(function(inst, other, life)
+                    _G.col_log[#_G.col_log + 1] = { other_guid = other and other.GUID or 0, life = life }
+                end)
+                -- Check damping=5 instant stop on SetVel
+                wilson.Physics:SetVel(17, 0, 0)
+                _G.wilson = wilson
+                _G.world_guid = wg
+                "#,
+            )
+            .exec()
+            .unwrap();
+        host.refresh_cached_callbacks();
+
+        // 1 tick with SetVel(17) under damping=5 -> dx == 0 (live #17 §5.2)!
+        host.step_physics(TICK_DT_F32).unwrap();
+        let x_after_vel: f64 = host
+            .lua()
+            .load("local x = _G.wilson.Transform:GetWorldPosition(); return x")
+            .eval()
+            .unwrap();
+        assert!((x_after_vel - 1.5).abs() < 1e-4, "damping=5 must stop SetVel: x={x_after_vel}");
+
+        // Now set motor velocity +6 u/s toward coastline wall at x=3.0 -> stops at x=2.5 and fires callback with other == world!
+        host.lua()
+            .load("_G.wilson.Physics:SetMotorVel(6, 0, 0)")
+            .exec()
+            .unwrap();
+        for _ in 0..15 {
+            host.step_physics(TICK_DT_F32).unwrap();
+        }
+        let ok_coast: bool = host
+            .lua()
+            .load(
+                r#"
+                local x, y, z = _G.wilson.Transform:GetWorldPosition()
+                assert(math.abs(x - 2.5) < 0.03, "expected coast stop at 2.5, got " .. tostring(x))
+                assert(#_G.col_log > 0)
+                assert(_G.col_log[1].other_guid == _G.world_guid and _G.col_log[1].life == 1)
+
+                -- Test Transform:SetRotation(90) -> motor +X moves along -Z!
+                _G.wilson.Physics:Teleport(0, 0, 0)
+                _G.wilson.Transform:SetRotation(90)
+                _G.wilson.Physics:SetMotorVel(6, 0, 0)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok_coast);
+        host.step_physics(TICK_DT_F32).unwrap();
+        let (rx, rz): (f64, f64) = host
+            .lua()
+            .load("local x, y, z = _G.wilson.Transform:GetWorldPosition(); return x, z")
+            .eval()
+            .unwrap();
+        assert!(rx.abs() < 1e-3 && (rz + 0.2).abs() < 1e-3, "rot90 pos=({rx},{rz})");
+
+        // 3. SpatialIndex: live bucket move-recency tie-break + Registered filters + SetInLimbo same-tick
+        let ok_spatial: bool = host
+            .lua()
+            .load(
+                r#"
+                local ents = {}
+                for i = 1, 3 do
+                    local e = TheSim:CreateEntity()
+                    local g = e:GetGUID()
+                    local inst = { entity = e, GUID = g, idx = i }
+                    Ents[g] = inst
+                    e:AddTransform()
+                    e:AddTag("ProbeItem")
+                    inst.Transform:SetPosition(0, 0, 0)
+                    ents[i] = inst
+                end
+                local flt = TheSim:RegisterFindTags({"probeitem"}, {"INLIMBO"}, {})
+                local r1 = TheSim:FindEntities_Registered(0, 0, 0, 5, flt)
+                assert(#r1 == 3 and r1[1].idx == 1 and r1[2].idx == 2 and r1[3].idx == 3)
+                assert(TheSim:CountEntities(0, 0, 0, 5, {"probeitem"}, {"INLIMBO"}) == 3)
+
+                -- Move #1 out to another 16u cell and back -> moves to tail [2, 3, 1]!
+                ents[1].Transform:SetPosition(40, 0, 0)
+                ents[1].Transform:SetPosition(0, 0, 0)
+                local r2 = TheSim:FindEntities_Registered(0, 0, 0, 5, flt)
+                assert(#r2 == 3 and r2[1].idx == 2 and r2[2].idx == 3 and r2[3].idx == 1)
+
+                -- SetInLimbo(true) excludes #2 immediately on the same tick!
+                ents[2].entity:SetInLimbo(true)
+                local r3 = TheSim:FindEntities_Registered(0, 0, 0, 5, flt)
+                assert(#r3 == 2 and r3[1].idx == 3 and r3[2].idx == 1)
+
+                -- UnregisterFindTags clears handle
+                TheSim:UnregisterFindTags(flt)
+                assert(#TheSim:FindEntities_Registered(0, 0, 0, 5, flt) == 0)
+
+                -- FindFirstEntityWithTag finds first alive entity
+                assert(TheSim:FindFirstEntityWithTag("probeitem") ~= nil)
+                return true
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(ok_spatial);
     }
 }
