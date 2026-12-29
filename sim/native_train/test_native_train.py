@@ -1,0 +1,664 @@
+"""Run with -W error, with and without -O, after building dst-rl --release."""
+
+import contextlib
+import ctypes as ct
+import io
+import json
+import tempfile
+import unittest
+from dataclasses import asdict, replace
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import numpy as np
+import torch
+
+from . import ARG_SLICES, INV_END, MASKS, MOVE_VERBS, OBS_SPEC, PRIV_OBS
+from . import env, truth_gate
+from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
+from .env import (DstNativePool, MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec,
+                  library_path, validate_actions, validate_masks)
+from .eval import episode_outcome, evaluate_policy, main as eval_main
+from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConfig,
+                    PrivilegedCriticNet, _run_gru_with_resets, configure_torch_fast,
+                    klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
+                    make_adam_fast, make_autocast, masked_log_probs_and_entropy,
+                    save_checkpoint, symexp, symlog)
+from .ppo import (Curriculum, PPOConfig, RolloutCollector, checkpoint_score, compute_gae, ppo_update,
+                  recurrent_minibatches, schedule, train_ppo)
+from .replay_io import export_episode_telemetry, telemetry_step
+
+SMALL = ModelConfig(d_model=32, n_layers=1, n_heads=4, gru_dim=48,
+                    prefab_buckets=128, anim_buckets=64, recipe_buckets=32, emb_dim=8)
+
+
+class AbiTests(unittest.TestCase):
+    def test_checked_release_abi_and_optimized_adversaries(self):
+        self.assertEqual(truth_gate.abi_gate(None)["fields"], OBS_SPEC)
+        truth_gate.ffi_adversaries(None)
+        self.assertTrue(truth_gate.optimized_ffi_gate(None)["optimized"])
+
+    def test_reject_each_abi_field_before_allocating(self):
+        for i, (name, _) in enumerate(env.DstPoolObsSpec._fields_):
+            with self.subTest(name=name):
+                lib = Mock()
+                def bad_spec(ptr):
+                    ct.cast(ptr, ct.POINTER(env.DstPoolObsSpec))[0] = env.DstPoolObsSpec(*OBS_SPEC)
+                    setattr(ct.cast(ptr, ct.POINTER(env.DstPoolObsSpec)).contents, name, 100 + i)
+                    return 0
+                lib.dst_pool_obs_spec.side_effect = bad_spec
+                with patch.object(ct, "CDLL", return_value=lib), self.assertRaisesRegex(RuntimeError, name):
+                    DstNativePool(num_envs=2)
+                lib.dst_pool_create.assert_not_called()
+
+    def test_borrowed_views_snapshots_and_selective_reset(self):
+        with DstNativePool(library_path(), 3, scenario=0) as pool:
+            self.assertIsNone(pool.priv_obs)
+            before = pool.reset(seeds=np.array([42, 21, 77], np.uint64))
+            borrowed = pool.views
+            self.assertEqual([a.dtype for a in borrowed], [np.float32, np.uint32, np.uint8])
+            for original, view in zip(before, borrowed):
+                self.assertFalse(np.shares_memory(original, view))
+                self.assertFalse(view.flags.writeable)
+            act = np.zeros((3, 8), np.uint8)[:, ::2]
+            act[:, 0] = 1
+            after = pool.step(act)
+            self.assertFalse(np.array_equal(before[0], borrowed[0]))
+            np.testing.assert_array_equal(after[0], borrowed[0])
+            selective = pool.reset(np.array([0, 1, 0], np.uint8), np.array([23, 21, 22], np.uint64), copy=False)
+            for x, y, z in zip(selective, before, after):
+                np.testing.assert_array_equal(x[1], y[1])
+                np.testing.assert_array_equal(x[[0, 2]], z[[0, 2]])
+            self.assertTrue(np.shares_memory(selective[0], borrowed[0]))
+            spec = pool.spec
+            spec.flat_obs_dim = 7
+            self.assertEqual(pool.spec.as_tuple(), OBS_SPEC)
+            view_slice = borrowed[0][:, 5]
+        np.testing.assert_array_equal(view_slice, np.ones(3))
+        with self.assertRaises(RuntimeError):
+            _ = pool.views
+
+    def test_optional_abi_json_constructor_and_privileged_borrow(self):
+        # Keep the real step/reset/destroy functions. Simulate only new symbols.
+        lib = ct.CDLL(str(library_path()))
+        cfg = PoolConfig(2, SCENARIOS[2], seed=22, real_lua=True, options={"workers": 2})
+        def create(raw):
+            obj = json.loads(raw)
+            self.assertEqual(obj, dict(num_envs=2, scenario=2, seed=22, real_lua=True, workers=2))
+            return lib.dst_pool_create(2, 2, 22)
+        lib.dst_pool_create_with_config = Mock(side_effect=create)
+        raw = (ct.c_float * (2 * PRIV_OBS))()
+        lib.dst_pool_priv_ptr = Mock(return_value=ct.cast(raw, ct.POINTER(ct.c_float)))
+        def spec(out):
+            ct.cast(out, ct.POINTER(env.DstPoolPrivSpec))[0] = env.DstPoolPrivSpec(1, 16, 32, 16, 528)
+            return 0
+        lib.dst_pool_priv_spec = Mock(side_effect=spec)
+        with patch.object(ct, "CDLL", return_value=lib):
+            with DstNativePool.from_config(cfg) as pool:
+                self.assertEqual(pool.priv_obs.shape, (2, 528))
+                raw[528] = 3.25
+                self.assertEqual(pool.priv_obs[1, 0], 3.25)
+                self.assertFalse(pool.priv_obs.flags.writeable)
+            lib.dst_pool_priv_spec.side_effect = lambda _: 0
+            with self.assertRaisesRegex(RuntimeError, "privileged observation ABI"):
+                DstNativePool.from_config(cfg)
+            lib.dst_pool_priv_ptr.return_value = None
+            with DstNativePool.from_config(cfg) as pool:
+                self.assertIsNone(pool.priv_obs)
+
+    def test_optional_real_constructor_and_fail_closed(self):
+        lib = ct.CDLL(str(library_path()))
+        lib.dst_pool_create_real_lua = Mock(side_effect=lambda *args: lib.dst_pool_create(*args))
+        with patch.object(ct, "CDLL", return_value=lib):
+            with DstNativePool(real_lua=True) as pool:
+                pool.step(np.zeros((1, 4), np.uint8))
+            lib.dst_pool_create_real_lua.assert_called_once_with(1, 1, 42)
+        core = SimpleNamespace()
+        for name in ("obs_spec", "create", "destroy", "obs_ptr", "id_ptr", "mask_ptr", "step", "reset"):
+            setattr(core, "dst_pool_" + name, getattr(lib, "dst_pool_" + name))
+        with patch.object(ct, "CDLL", return_value=core):
+            with self.assertRaisesRegex(RuntimeError, "real Lua"):
+                DstNativePool(real_lua=True)
+            with self.assertRaisesRegex(RuntimeError, "with_config"):
+                DstNativePool(options={"workers": 3})
+        with self.assertRaises(ValueError):
+            PoolConfig(1, options={"num_envs": 500})
+        self.assertEqual(PoolConfig(1, ScenarioSpec(20, "cv_future", "caves", True)).spec.scenario_id, 20)
+
+    def test_heterogeneous_batch_and_atomic_rejection(self):
+        with self.assertRaises(ValueError):
+            MultiScenarioPool.for_shard("all", 4, seed=-1)
+        with self.assertRaises(TypeError):
+            PoolConfig(4, options=["bad"])
+        for shard, expected in (("all", [0, 0, 1, 2, 3]), ("overworld", [0, 0, 0, 1, 1]),
+                                ("caves", [2, 2, 2, 3, 3])):
+            with MultiScenarioPool.for_shard(shard, 5) as pool:
+                self.assertEqual([s.scenario_id for s in pool.scenarios], expected)
+                obs, ids, masks = pool.reset()
+                self.assertIsNone(pool.priv_obs)
+                validate_masks(masks)
+                a = np.zeros((5, 4), np.uint8)
+                a[0, 0] = 1
+                a[-1, 2] = 1
+                with self.assertRaises(ValueError):
+                    pool.step(a)
+                np.testing.assert_array_equal(pool.pools[0].views[0], obs[pool.slices[0]])
+                a[-1] = 0
+                new = pool.step(a)
+                self.assertEqual([x.shape for x in new], [(5, 2313), (5, 120), (5, 2250), (5,), (5,)])
+                self.assertFalse(np.array_equal(new[0], obs))
+
+    def test_rust_hashes_and_slot_buckets(self):
+        with DstNativePool(num_envs=1) as pool:
+            _, ids, _ = pool.reset()
+        for slot, name in ((0, "AXE"), (1, "footballhat"), (2, "armorwood"), (32, "SpIder")):
+            self.assertEqual(klei_hash(name), int(ids[0, slot]))
+        self.assertEqual(klei_hash(""), 0)
+        self.assertNotEqual(klei_hash("Ä"), klei_hash("ä"))
+        x = torch.tensor([0, 1, 0xFFFFFFFF, 0xF118E223], dtype=torch.uint32)
+        self.assertEqual(klei_hash_to_bucket(x, 4096).tolist(),
+                         [0] + [1 + ((i * 2654435761) & 0xFFFFFFFF) % 4095 for i in x.tolist()[1:]])
+
+
+class PolicyTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(127)
+        self.actor = DstNativeV1Actor(SMALL)
+        self.batch = truth_gate.adversarial_batch()
+
+    def test_joint_mass_entropy_and_derivatives(self):
+        proof = truth_gate.entropy_gate(self.actor)
+        self.assertLess(proof["max_diff"], 1e-6)
+        self.assertEqual(proof["actions"], 135 + 2721)
+        out = self.actor(*self.batch, return_factors=True)
+        self.assertEqual(out["arg2_cond"].shape, (3, 2, 32, 32))
+        self.assertEqual(out["log_prob"].dtype, torch.float64)
+        self.assertIsNot(self.actor.inv_equip_head, self.actor.inv_use_head)
+        out["entropy"].sum().backward()
+        for head in (self.actor.verb_head, self.actor.move_head, self.actor.inv_equip_head,
+                     self.actor.inv_use_head, self.actor.arg1_q, self.actor.arg2_q, self.actor.arg2_ent_k):
+            self.assertTrue(torch.isfinite(head.weight.grad).all())
+            self.assertGreater(head.weight.grad.norm().item(), 0)
+
+    def test_move_activation_and_unused_bytes(self):
+        obs, ids, masks = truth_gate.adversarial_batch(9)
+        actions = torch.zeros(9, 4, dtype=torch.long)
+        actions[:, 1] = torch.arange(9)
+        actions[list(MOVE_VERBS), 0] = 8
+        actions[6:8, 3] = 1
+        result = self.actor(obs, ids, masks, actions=actions)
+        self.assertEqual(result["move_active"].nonzero().flatten().tolist(), list(MOVE_VERBS))
+        ignored = actions.clone()
+        ignored[[1, 2, 4, 6, 7, 8], 0] = 2
+        rescored = self.actor(obs, ids, masks, actions=ignored)
+        torch.testing.assert_close(result["log_prob"], rescored["log_prob"], rtol=0, atol=0)
+        for row, col, bad in ((0, 0, -1), (0, 0, 1), (0, 0, 9), (0, 1, 9), (0, 1, -1),
+                              (0, 2, 1), (1, 2, -1), (2, 2, 32), (8, 2, 24), (5, 3, 1),
+                              (6, 3, 0), (7, 3, 16), (7, 3, 32), (8, 3, -1), (2, 1, 256)):
+            with self.subTest(row=row, col=col, bad=bad):
+                invalid = actions.clone()
+                invalid[row, col] = bad
+                with self.assertRaises(ValueError):
+                    self.actor(obs, ids, masks, actions=invalid)
+        for wrong in (actions.tolist(), actions.float(), actions.bool()):
+            with self.assertRaises(TypeError):
+                self.actor(obs, ids, masks, actions=wrong)
+        with self.assertRaises(ValueError):
+            self.actor(obs, ids, masks, actions=actions[:, :3])
+
+    def test_bad_hierarchy_rejected(self):
+        obs, ids, masks = self.batch
+        for i, value in ((0, 0), (9, 0), (17, 0), (52, 2), (178, 1)):
+            m = masks.clone()
+            m[0, i] = value
+            with self.assertRaises(ValueError):
+                self.actor(obs, ids, m)
+            with self.assertRaises(ValueError):
+                validate_masks(m.numpy())
+        bad = obs.clone()
+        bad[1, 0] = torch.inf
+        with self.assertRaises(ValueError):
+            self.actor(bad, ids, masks)
+
+    def test_gumbel_max_no_tensor_reads_and_rescoring(self):
+        def forbidden(*args, **kwargs):
+            raise RuntimeError("sampling read a scalar on the host")
+        with patch.object(torch.Tensor, "item", forbidden), patch.object(torch.Tensor, "__bool__", forbidden), \
+                patch.object(torch.Tensor, "tolist", forbidden):
+            out = self.actor(*self.batch, validate_inputs=False)
+        actions = out["actions"]
+        validate_actions(actions.numpy(), self.batch[2].numpy())
+        check = self.actor(*self.batch, actions=actions)
+        for key in ("actions", "entropy", "log_prob", "ent_verb", "ent_arg", "ent_move"):
+            torch.testing.assert_close(out[key], check[key], atol=0, rtol=0)
+        with torch.no_grad():
+            self.actor.verb_head.bias.fill_(-99)
+        self.actor.enforce_survival_bias_floor()
+        self.assertEqual(self.actor.verb_head.bias.tolist(), [-99] + [-6] * 8)
+
+    def test_extreme_logits_and_inactive_rows(self):
+        self.assertTrue(truth_gate.extreme_gate()["finite_gradients"])
+        with self.assertRaises(ValueError):
+            masked_log_probs_and_entropy(torch.zeros(2, 4), torch.zeros(2, 4))
+        with self.assertRaises(ValueError):
+            masked_log_probs_and_entropy(torch.tensor([[1.79e308, -1.79e308]], dtype=torch.float64),
+                                         torch.ones(1, 2))
+        x = torch.tensor([[1., torch.nan, -torch.inf], [1., torch.inf, 1.]], requires_grad=True)
+        lp, p, h = masked_log_probs_and_entropy(x, torch.tensor([[1, 0, 0], [1, 1, 1]]), torch.tensor([1, 0]))
+        self.assertEqual(p.tolist(), [[1., 0., 0.]] * 2)
+        self.assertEqual(h.tolist(), [0., 0.])
+        (lp.sum() + h.sum()).backward()
+        self.assertEqual(x.grad.abs().max().item(), 0)
+
+    def test_spatial_bias_padding_permutation_and_circular_rays(self):
+        obs, ids, _ = self.batch
+        entities = obs[:, INV_END:2121].view(-1, 32, 32)
+        bias = self.actor.spatial_bias(obs, entities)
+        self.assertEqual(bias.shape, (3, 4, 89, 89))
+        self.assertTrue((bias[:, :, 33:, :] == 0).all())
+        self.assertTrue((bias[:, :, :, 33:] == 0).all())
+        self.assertFalse(torch.equal(bias[:, :, 0, 1], bias[:, :, 1, 0]))
+        swapped = entities.clone()
+        swapped[:, [0, 1]] = swapped[:, [1, 0]]
+        other = self.actor.spatial_bias(obs, swapped)
+        torch.testing.assert_close(other[:, :, 0, 1], bias[:, :, 0, 2])
+        torch.testing.assert_close(other[:, :, 1, 2], bias[:, :, 2, 1])
+        rays = obs[:, 49:73].reshape(-1, 3, 8)
+        conv = self.actor.rays[:-1]
+        torch.testing.assert_close(conv(rays.roll(1, -1)), conv(rays).roll(1, -1))
+        obs[:, INV_END] = 0
+        ctx = self.actor.encode(obs, ids)[0]
+        obs[:, INV_END + 1:INV_END + 32] = 17
+        ids[:, 32] = 111
+        torch.testing.assert_close(ctx, self.actor.encode(obs, ids)[0], rtol=0, atol=0)
+
+    def test_strict_ctde_and_auxiliary_ownership(self):
+        model = DstNativeV1ActorCritic(replace(SMALL, aux_heads=True))
+        self.assertEqual(truth_gate.isolation_gate(model)["actor_max_delta"], 0)
+        priv = torch.randn(3, 528, requires_grad=True)
+        with self.assertRaises(TypeError):
+            model.actor(*self.batch, priv_obs=priv)
+        result = model(*self.batch, priv_obs=priv)
+        self.assertEqual(result["hp_frac"].shape, (3, 32))
+        self.assertIn("windup_next", result)
+        self.assertIn("incoming_hit", result)
+        result["log_prob"].sum().backward()
+        self.assertIsNone(priv.grad)
+        self.assertTrue(all(p.grad is None for p in model.critic.parameters()))
+        result["value"].sum().backward()
+        self.assertGreater(priv.grad[:, :16].abs().sum().item(), 0)
+        self.assertGreater(priv.grad[:, 16:].abs().sum().item(), 0)
+        model.eval()
+        without = model(*self.batch, deterministic=True)
+        self.assertNotIn("hp_frac", without)
+        zero = model(*self.batch, deterministic=True, priv_obs=torch.zeros_like(priv))
+        torch.testing.assert_close(without["value"], zero["value"])
+        with self.assertRaises(ValueError):
+            model.critic(*self.batch[:2], priv_obs=torch.zeros(3, 527))
+
+
+class RecurrentValueTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+
+    def test_fused_gru_spans_match_steps_and_gradients(self):
+        gru = torch.nn.GRU(13, 9)
+        x = torch.randn(11, 3, 13, requires_grad=True)
+        h = torch.randn(1, 3, 9, requires_grad=True)
+        prev = torch.zeros(11, 3, dtype=torch.bool)
+        prev[[0, 3, 4, 10], [1, 2, 0, 1]] = True
+        prev[7] = True
+        seq, last = _run_gru_with_resets(gru, x, h, prev)
+        carry, ys = h, []
+        for t in range(len(x)):
+            y, carry = gru(x[t:t+1], carry * (~prev[t]).view(1, 3, 1))
+            ys.append(y)
+        steps = torch.cat(ys)
+        torch.testing.assert_close(seq, steps)
+        torch.testing.assert_close(carry, last)
+        params = [x, h, *gru.parameters()]
+        full_grad = torch.autograd.grad(seq.square().sum(), params)
+        step_grad = torch.autograd.grad(steps.square().sum(), params)
+        for a, b in zip(full_grad, step_grad, strict=True):
+            torch.testing.assert_close(a, b)
+        self.assertEqual(full_grad[1][:, 1].abs().sum().item(), 0)
+
+    def test_end_to_end_sequence_replay_and_resets(self):
+        model = DstNativeV1ActorCritic(SMALL).eval()
+        batch = [x.reshape(6, 3, -1) for x in truth_gate.adversarial_batch(18)]
+        prev = torch.tensor([[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 1], [0, 0, 0], [0, 0, 1]])
+        priv = torch.randn(6, 3, PRIV_OBS)
+        ah, ch = torch.randn(2, 3, SMALL.gru_dim)
+        results = []
+        with torch.no_grad():
+            a, c = ah, ch
+            for t in range(6):
+                out = model(*(x[t] for x in batch), hx=a, critic_hx=c, priv_obs=priv[t],
+                            deterministic=True, done_mask=prev[t])
+                results.append(out)
+                a, c = out["next_hx"], out["next_critic_hx"]
+            replay = model(*batch, hx=ah, critic_hx=ch, priv_obs=priv, done_mask=prev,
+                           actions=torch.stack([r["actions"] for r in results]))
+        for key in ("log_prob", "entropy", "actions", "verb_probs", "value", "value_logits"):
+            torch.testing.assert_close(replay[key], torch.stack([r[key] for r in results]), atol=2e-6, rtol=1e-5)
+        torch.testing.assert_close(replay["next_hx"], a)
+        torch.testing.assert_close(replay["next_critic_hx"], c)
+
+    def test_hl_gauss_original_unit_expectation_and_two_hot_roundtrip(self):
+        hl = HLGauss()
+        y = torch.tensor([-80., -37., -1., 0., 0.3, 5., 80.])
+        torch.testing.assert_close(symexp(symlog(y)), y)
+        self.assertEqual(hl.bins, 51)
+        self.assertAlmostEqual(hl.sigma, 0.75 * 2 * np.log(81) / 50)
+        two = hl.two_hot(y)
+        torch.testing.assert_close(two.sum(-1), torch.ones_like(y))
+        self.assertTrue(((two > 0).sum(-1) <= 2).all())
+        torch.testing.assert_close(hl.decode(two.log()), y)
+        target = hl.encode(y)
+        torch.testing.assert_close(target.sum(-1), torch.ones_like(y))
+        self.assertTrue((target >= 0).all())
+        torch.testing.assert_close(target[0], target[-1].flip(0))
+        self.assertAlmostEqual(target[3, 25].item(), 0.49501492, places=6)
+        torch.testing.assert_close(hl.encode(y[[0, -1]] * 100), target[[0, -1]])
+        probs = torch.zeros(51)
+        probs[25], probs[-1] = 0.5, 0.5
+        self.assertAlmostEqual(hl.decode(probs.log()).item(), 40., places=4)
+        logits = torch.randn(len(y), 51, requires_grad=True)
+        hl.loss(logits, y).backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        scalar = PrivilegedCriticNet(replace(SMALL, value_mode="scalar"))
+        out = scalar(*truth_gate.adversarial_batch()[:2])
+        self.assertEqual(out["value_logits"].shape, (3, 1))
+        self.assertTrue(torch.isfinite(scalar.loss(out, torch.ones(3))))
+
+    def test_cpu_and_available_fast_devices(self):
+        devices = [torch.device("cpu")]
+        if torch.backends.mps.is_available():
+            devices.append(torch.device("mps"))
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for device in devices:
+            with self.subTest(device=device):
+                fast = configure_torch_fast(device)
+                batch = [x.to(device) for x in truth_gate.adversarial_batch()]
+                model = DstNativeV1ActorCritic(SMALL).to(device)
+                optimizer = make_adam_fast(model.parameters(), lr=1e-3, device=device)
+                with make_autocast(device, fast):
+                    out = model(*batch, validate_inputs=False)
+                    loss = model.critic.loss(out, torch.ones_like(out["value"]))
+                self.assertEqual(out["entropy"].dtype, torch.float32)
+                self.assertEqual(out["value"].dtype, torch.float32)
+                self.assertEqual(out["log_prob"].dtype, torch.float32 if device.type == "mps" else torch.float64)
+                (loss + out["log_prob"].mean() - out["entropy"].mean()).backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5, error_if_nonfinite=True)
+                optimizer.step()
+                x = torch.tensor([[3e38, -3e38, torch.nan]], device=device, requires_grad=True)
+                lp, _, h = masked_log_probs_and_entropy(x, torch.tensor([[True, True, False]], device=device))
+                (lp.sum() + h.sum()).backward()
+                self.assertTrue(torch.isfinite(lp).all() and torch.isfinite(x.grad).all())
+
+
+class TrainingTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(42)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_gae_resets_bootstrap_and_ragged_chunks(self):
+        rewards = torch.tensor([[1., 1.], [2., 2.], [3., 3.]], dtype=torch.bfloat16)
+        dones = torch.tensor([[0, 0], [1, 0], [0, 1]], dtype=torch.uint8)
+        values = torch.ones(3, 2)
+        adv, returns = compute_gae(rewards, dones, values, torch.tensor([4., 99.]), gamma=0.5, gae_lambda=1)
+        expected = torch.tensor([[2., 2.75], [2., 3.5], [5., 3.]])
+        torch.testing.assert_close(returns, expected)
+        torch.testing.assert_close(adv, expected - 1)
+        ticks = torch.arange(10).view(5, 2)
+        rollout = dict(rewards=ticks, hx=ticks + 10, critic_hx=ticks + 20)
+        seen = []
+        for b in recurrent_minibatches(rollout, 3, 2):
+            torch.testing.assert_close(b["hx"], b["rewards"][0] + 10)
+            torch.testing.assert_close(b["critic_hx"], b["rewards"][0] + 20)
+            seen.extend(b["rewards"][b["valid"]].tolist())
+        self.assertEqual(sorted(seen), list(range(10)))
+
+    def test_pfsp_and_plr_are_applied_and_restorable(self):
+        c = Curriculum(31)
+        c.observe(0, 4, True, 10., 0.1)
+        c.observe(1, 2, False, -6., 0.02)
+        c.observe(1, 3, False, -6., 7.5)
+        w = c.weights(SCENARIOS[:2])
+        self.assertGreater(w[1], w[0])
+        self.assertAlmostEqual(w.mean(), 1.0, places=6)
+        draws = [c.sample_seed(1) for _ in range(500)]
+        self.assertGreater(draws.count(3), 150)
+        self.assertLess(draws.count(2), 10)
+        self.assertLess(max(draws), 1_000_000)
+        clone = Curriculum(0, c.state_dict())
+        self.assertEqual([c.sample_seed(1) for _ in range(20)], [clone.sample_seed(1) for _ in range(20)])
+        c.observe(1, 3, True, 1.5, 0.01)
+        self.assertAlmostEqual(c.seeds[1][3].win, 0.1)
+        self.assertLess(c.seeds[1][3].regret, 7.5)
+
+    def test_behavior_pass_supersedes_equal_return_standoff_failure(self):
+        report = dict(health_pass=True, passed=False, standoff={"passed": 23},
+                      overall=dict(win_rate=1., avg_return=3.024, avg_dmg_taken=2.),
+                      buried_verbs=[], spammed_verbs=[])
+        better = dict(report, passed=True, standoff={"passed": 32})
+        self.assertGreater(checkpoint_score(better), checkpoint_score(report))
+        report["overall"] = dict(report["overall"], avg_return=10)
+        self.assertGreater(checkpoint_score(better), checkpoint_score(report))
+
+    def test_kl_stop_and_single_pool_training(self):
+        cfg = PPOConfig(num_envs=2, rollout_len=4, bptt_len=2, num_minibatches=1,
+                        ppo_epochs=3, target_kl=1e-9, model=SMALL, device="cpu")
+        model = DstNativeV1ActorCritic(SMALL)
+        ao = make_adam_fast(model.actor_parameters(), cfg.lr)
+        co = make_adam_fast(model.critic.parameters(), cfg.lr * 1.5)
+        with DstNativePool(num_envs=2) as pool:
+            collector = RolloutCollector(pool, model, cfg, Curriculum(42))
+            rollout = collector.collect(4)
+            metrics = ppo_update(model, rollout, ao, co, cfg, 0, False)
+            self.assertTrue(metrics["early_stop"])
+            self.assertEqual(metrics["minibatches"], 1)
+            self.assertGreater(metrics["last_kl"], cfg.target_kl)
+            self.assertIsNotNone(collector.hx)
+            self.assertNotIn("priv", rollout)
+            self.assertAlmostEqual(co.param_groups[0]["lr"], ao.param_groups[0]["lr"] * 1.5)
+            mid = schedule(cfg, 0.5)
+            self.assertAlmostEqual(mid["actor_lr"], cfg.lr / 2)
+            self.assertGreater(mid["ent_verb_coef"] / cfg.ent_verb, mid["ent_move_coef"] / cfg.ent_move)
+            self.assertGreater(mid["ent_move_coef"] / cfg.ent_move, mid["ent_arg_coef"] / cfg.ent_arg)
+
+    def test_critic_and_actor_auxiliary_training_on_privileged_labels(self):
+        cfg = PPOConfig(num_envs=2, rollout_len=4, bptt_len=4, num_minibatches=1,
+                        ppo_epochs=1, model=replace(SMALL, aux_heads=True), device="cpu")
+        model = DstNativeV1ActorCritic(cfg.model)
+        ao = make_adam_fast(model.actor_parameters(), cfg.lr)
+        co = make_adam_fast(model.critic.parameters(), cfg.lr * 1.5)
+        with DstNativePool(num_envs=2) as pool:
+            collector = RolloutCollector(pool, model, cfg, Curriculum(42))
+            labels = np.zeros((2, PRIV_OBS), np.float32)
+            labels[:, 0] = 0.5
+            labels[:, 16] = 0.9
+            labels.setflags(write=False)
+            with patch.object(DstNativePool, "priv_obs", property(lambda self: labels)):
+                rollout = collector.collect(4)
+            self.assertEqual(rollout["priv"].shape, (4, 2, PRIV_OBS))
+        metrics = ppo_update(model, rollout, ao, co, cfg, 0, False)
+        self.assertGreater(metrics["aux_loss"], 0)
+        for head in (model.aux_heads["hp_frac"], model.critic.priv_global, model.critic.priv_ent):
+            self.assertGreater(head.weight.grad.norm().item(), 0)
+
+    def test_native_ppo_two_updates_reports_sidecars_and_resume(self):
+        cfg = PPOConfig(shard="all", num_envs=4, total_steps=40, rollout_len=5, bptt_len=3,
+                        ppo_epochs=2, num_minibatches=2, eval_steps=4, eval_episodes=1, eval_every=1,
+                        device="cpu", out_dir=self.root, model=replace(SMALL, aux_heads=True))
+        initial = DstNativeV1ActorCritic(cfg.model)
+        with contextlib.redirect_stdout(io.StringIO()) as logs:
+            model, state = train_ppo(cfg)
+        self.assertEqual(state["steps"], 40)
+        self.assertEqual(state["update"], 2)
+        self.assertIn("[Table 4]", logs.getvalue())
+        for net in ("actor", "critic"):
+            self.assertTrue(any(not torch.equal(x, y) for x, y in zip(
+                getattr(initial, net).parameters(), getattr(model, net).parameters())))
+        checkpoint = self.root / "latest.pt"
+        self.assertTrue((self.root / "best.pt").is_file())
+        data = torch.load(checkpoint, weights_only=True)
+        self.assertEqual(data["obs_spec"], OBS_SPEC)
+        self.assertTrue(data["aux_state_dict"])
+        self.assertFalse(any("priv" in k or "aux" in k for k in data["actor_state_dict"]))
+        self.assertTrue(data["actor_opt"]["state"])
+        self.assertTrue(data["critic_opt"]["state"])
+        actor = load_actor(checkpoint)
+        restored, saved = load_checkpoint(checkpoint, expected_config=cfg.model)
+        self.assertEqual(saved, state)
+        for p, q in zip(restored.parameters(), model.parameters(), strict=True):
+            self.assertTrue(torch.equal(p, q))
+        for p, q in zip(actor.parameters(), model.actor.parameters(), strict=True):
+            self.assertTrue(torch.equal(p, q))
+        rows = [json.loads(line) for line in (self.root / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([r["steps"] for r in rows], [20, 40])
+        for row in rows:
+            self.assertGreater(row["aux_loss"], 0)
+            self.assertEqual(row["validation"]["action_ok_rate"], 1)
+            folder = self.root / f"eval-{row['steps']:09d}"
+            self.assertTrue((folder / "report.json").is_file())
+            self.assertTrue((folder / "behavior.txt").is_file())
+            self.assertEqual(len(list(folder.glob("*.rl.jsonl"))), 4)
+        self.assertFalse(list(self.root.rglob("*.tmp")))
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, resumed = train_ppo(replace(cfg, resume=checkpoint, total_steps=60))
+        self.assertEqual((resumed["update"], resumed["steps"]), (3, 60))
+        updated = torch.load(checkpoint, weights_only=True)
+        for opt in ("actor_opt", "critic_opt"):
+            self.assertGreater(updated[opt]["state"][0]["step"], data[opt]["state"][0]["step"])
+
+    def test_schema_lock_and_atomic_failure(self):
+        path = self.root / "model.pt"
+        model = DstNativeV1ActorCritic(SMALL)
+        save_checkpoint(path, model)
+        before = path.read_bytes()
+        with patch("os.replace", side_effect=OSError("interrupted write")), self.assertRaises(OSError):
+            save_checkpoint(path, model)
+        self.assertEqual(before, path.read_bytes())
+        self.assertFalse(path.with_suffix(".pt.tmp").exists())
+        with self.assertRaises(ValueError):
+            load_checkpoint(path, expected_config=replace(SMALL, n_heads=8))
+        original = torch.load(path, weights_only=True)
+        for key, bad in (("schema_version", "combat_v2"), ("obs_spec", (1, 9, 9)),
+                         ("obs_spec", (*OBS_SPEC[:-1], 2249)), ("model_config", {"d_model": 32})):
+            torch.save({**original, key: bad}, path)
+            with self.assertRaises(ValueError):
+                load_checkpoint(path)
+        malformed = asdict(SMALL)
+        malformed["n_layers"] = 2
+        torch.save(dict(original, model_config=malformed), path)
+        with self.assertRaises(RuntimeError):
+            load_actor(path)
+
+
+class EvaluationTests(unittest.TestCase):
+    def setUp(self):
+        torch.manual_seed(47)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_four_tables_deterministic_and_cli(self):
+        model = DstNativeV1ActorCritic(SMALL)
+        kwargs = dict(episodes_per_scenario=2, max_steps=6, worst_k=1)
+        report = evaluate_policy(model, **kwargs)
+        self.assertTrue(model.training)
+        self.assertEqual(report, evaluate_policy(model, **kwargs))
+        self.assertEqual(report["overall"]["truncated"], 8)
+        self.assertEqual(report["overall"]["steps"], 48)
+        self.assertEqual(sum(v["count"] for v in report["verb_census"]), 48)
+        self.assertTrue(report["health_pass"])
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["standoff"]["total"], 32)
+        self.assertEqual(len(report["tiers"]), 4)
+        self.assertTrue(all(len(rows) == 1 for rows in report["worst_episodes"].values()))
+        text = format_behavior_runner_report(report)
+        for n in range(1, 5):
+            self.assertIn(f"[Table {n}]", text)
+        path, dest = self.root / "eval.pt", self.root / "result.json"
+        save_checkpoint(path, model)
+        with contextlib.redirect_stdout(io.StringIO()) as logs:
+            eval_main(["--checkpoint", str(path), "--shard", "caves", "--device", "cpu",
+                       "--episodes-per-scenario", "1", "--max-steps", "4",
+                       "--telemetry-dir", str(self.root), "--out", str(dest)])
+        self.assertIn("Ancient".lower(), logs.getvalue())
+        self.assertEqual(len(json.loads(dest.read_text())["exported_replays"]), 2)
+        with self.assertRaises(ValueError):
+            evaluate_policy(model, seed=2_000_000, max_steps=1)
+
+    def test_verb_alarms_health_and_stratified_worst(self):
+        census = VerbCensus()
+        a = np.zeros((80, 4), dtype=np.uint8)
+        a[:, 1] = 3
+        logits = np.zeros((80, 9))
+        logits[:, 8] = -7
+        mask = np.ones_like(logits, dtype=np.uint8)
+        mask[:, 6] = 0
+        census.observe(a, mask, logits)
+        rows, buried, spammed = census.report()
+        self.assertEqual(len(rows), 9)
+        self.assertEqual(buried, ["CRAFT"])
+        self.assertEqual(spammed, ["INV_EQUIP"])
+        eps = [dict(scenario=s.name, seed=seed, steps=20, won=seed == 2,
+                    outcome="victory" if seed == 2 else "death",
+                    damage_taken=1, hp_drops=1, armor_lost=0., food_lost=0., last_visible_hp=50.,
+                    **{"return": float(seed)}) for seed in (1, 2) for s in SCENARIOS[:2]]
+        report = build_report(eps, census, {"passed": 32, "total": 32}, spec=OBS_SPEC,
+                              worst_k=1, illegal=1, takeovers=1)
+        self.assertFalse(report["health_pass"])
+        self.assertFalse(report["passed"])
+        for worst in report["worst_episodes"].values():
+            self.assertEqual(worst[0]["seed"], 1)
+
+    def test_auto_reset_terminal_classification(self):
+        self.assertEqual(episode_outcome(SCENARIOS[1], 60, 5.272), "victory")
+        self.assertEqual(episode_outcome(SCENARIOS[1], 900, 0), "timeout")
+        self.assertEqual(episode_outcome(SCENARIOS[0], 900, 0), "survived")
+        self.assertEqual(episode_outcome(SCENARIOS[0], 10, 0), "unknown")
+        self.assertEqual(episode_outcome(SCENARIOS[0], 900, -5.1), "death")
+
+    def test_viewer_sidecar_units_masks_and_order(self):
+        with DstNativePool(num_envs=1, scenario=0) as pool:
+            obs, ids, masks = (a[0] for a in pool.reset())
+        args = dict(obs=obs, ids=ids, masks=masks, action=[0, 8, 0, 0], reward=0.2, cum_reward=0.2,
+                    value=1.25, entropy=0., log_prob=0., move_probs=np.eye(9)[0], verb_probs=np.eye(9)[8])
+        row = telemetry_step(step=0, **args)
+        row2 = telemetry_step(step=1, **args)
+        path = export_episode_telemetry(self.root / "run.dstreplay", [row, row2], seed=7, checkpoint_step=10)
+        self.assertEqual(path.name, "run.rl.jsonl")
+        header, a, b = map(json.loads, path.read_text().splitlines())
+        self.assertEqual((header["type"], header["schema"], header["version"]),
+                         ("header", "dst_native_v1_telemetry", 1))
+        self.assertEqual((a["tick"], b["tick"], b["step"]), (0, 2, 1))
+        self.assertEqual(a["action"]["verb"], 8)
+        self.assertEqual(a["policy"]["reward"], 0.2)
+        self.assertEqual(a["policy"]["verb_probs"], args["verb_probs"].tolist())
+        self.assertEqual(a["rays"]["light8"], obs[57:65].tolist())
+        self.assertEqual(a["masks"]["verb_mask"], masks[9:18].tolist())
+        self.assertEqual(a["masks"]["legal_counts"][7], int(masks[1202:2226].sum()))
+        self.assertEqual(a["task"]["mode"], 3)
+        self.assertAlmostEqual(a["vision"]["vis_radius"], float(obs[27]) * 20)
+        self.assertEqual(a["entities_obs"][0]["dx"], float(obs[INV_END + 1]) * 32)
+        self.assertEqual(a["recipes"][0]["name_hash"], int(ids[96]))
+        self.assertTrue(a["recipes"][0]["can_build"])
+        self.assertNotIn("priv", path.read_text())
+        before = path.read_bytes()
+        for bad in ([row, row], [row2, row], [dict(row, entropy=float("nan"))], []):
+            with self.assertRaises(ValueError):
+                export_episode_telemetry(path, bad)
+            self.assertEqual(path.read_bytes(), before)
+        with self.assertRaises(ValueError):
+            telemetry_step(step=1, **dict(args, move_probs=np.zeros(9)))
+
+
+if __name__ == "__main__":
+    unittest.main()

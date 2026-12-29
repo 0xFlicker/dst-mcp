@@ -1,0 +1,486 @@
+"""Recurrent on-policy PPO for dst_native_v1.
+
+Example (from the repository root):
+python -m sim.native_train.ppo --shard overworld --num-envs 64 --total-steps 200000 \
+    --d-model 128 --n-layers 2 --gru-dim 256 --device auto --out-dir .local/native_train
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time
+from collections import defaultdict
+from contextlib import nullcontext
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from . import ENT_END, INV_END
+from .behavior_runner import format_behavior_runner_report
+from .env import DstNativePool, MultiScenarioPool, PoolConfig, scenarios_for_shard
+from .eval import (SIM_HORIZON, VAL_SEED_MIN, client_tensors, episode_outcome,
+                   evaluate_policy, write_report)
+from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
+                    make_adam_fast, make_autocast, resolve_device, save_checkpoint)
+
+
+@dataclass(frozen=True)
+class PPOConfig:
+    shard: str = "overworld"
+    num_envs: int = 64
+    total_steps: int = 200_000
+    rollout_len: int = 128
+    bptt_len: int = 64
+    ppo_epochs: int = 4
+    num_minibatches: int = 8
+    gamma: float = 0.995
+    gae_lambda: float = 0.95
+    lr: float = 3e-4
+    clip_coef: float = 0.2
+    target_kl: float = 0.02
+    max_grad_norm: float = 0.5
+    ent_verb: float = 0.02
+    ent_move: float = 0.01
+    ent_arg: float = 0.005
+    aux_coef: float = 0.1
+    eval_every: int = 10
+    eval_episodes: int = 2
+    eval_steps: int = SIM_HORIZON
+    seed: int = 42
+    device: str = "auto"
+    model: ModelConfig = field(default_factory=ModelConfig)
+    out_dir: Path = Path(".local/native_train")
+    lib_path: Path | None = None
+    resume: Path | None = None
+    real_lua: bool = False
+    pool_options: dict | None = None
+    eval_pool_options: dict | None = None
+
+    def __post_init__(self):
+        scenarios_for_shard(self.shard)
+        for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
+                    "num_minibatches", "eval_every", "eval_episodes", "eval_steps"):
+            if getattr(self, key) <= 0:
+                raise ValueError(f"{key} must be positive")
+        for key in ("gamma", "gae_lambda", "clip_coef"):
+            if not 0 <= getattr(self, key) <= 1:
+                raise ValueError(f"{key} must be in [0,1]")
+        for key in ("lr", "max_grad_norm", "target_kl"):
+            if not 0 < getattr(self, key) < math.inf:
+                raise ValueError(f"{key} must be finite and positive")
+        for key in ("ent_verb", "ent_move", "ent_arg", "aux_coef"):
+            if not 0 <= getattr(self, key) < math.inf:
+                raise ValueError(f"{key} must be finite and non-negative")
+        if not 0 <= self.seed < VAL_SEED_MIN:
+            raise ValueError("training seeds must be in [0,1000000)")
+
+
+@dataclass
+class Performance:
+    win: float = 0.5
+    returns: float = 0.0
+    regret: float = 0.0
+    episodes: int = 0
+
+    def update(self, won, episode_return, regret):
+        alpha = 0.1 if self.episodes else 1.0
+        self.win += alpha * (float(won) - self.win)
+        self.returns += alpha * (float(episode_return) - self.returns)
+        self.regret += alpha * (float(regret) - self.regret)
+        self.episodes += 1
+
+
+class Curriculum:
+    """PFSP across scenarios and prioritized level replay within each scenario.
+
+    Keep native workers running through full episodes. PFSP weights the
+    on-policy loss of their lanes. PLR resamples seeds only on done.
+    """
+
+    def __init__(self, seed, state=None):
+        self.rng = np.random.default_rng(seed)
+        self.scenarios = defaultdict(Performance)
+        self.seeds = defaultdict(dict)
+        if state is not None:
+            self.rng.bit_generator.state = state["rng"]
+            self.scenarios.update({k: Performance(**v) for k, v in state["scenarios"].items()})
+            for sid, entries in state["seeds"].items():
+                self.seeds[sid] = {k: Performance(**v) for k, v in entries.items()}
+
+    def state_dict(self):
+        return dict(rng=self.rng.bit_generator.state,
+                    scenarios={k: asdict(v) for k, v in self.scenarios.items()},
+                    seeds={s: {k: asdict(v) for k, v in entries.items()} for s, entries in self.seeds.items()})
+
+    def observe(self, sid, seed, won, episode_return, regret):
+        self.scenarios[sid].update(won, episode_return, regret)
+        self.seeds[sid].setdefault(int(seed), Performance()).update(won, episode_return, regret)
+
+    def weights(self, scenarios):
+        raw = []
+        for spec in scenarios:
+            stats = self.scenarios[spec.scenario_id]
+            deficit = 0.7 * (1 - stats.win) + 0.15 * (1 - math.tanh(stats.returns / 5))
+            raw.append(0.1 + deficit ** 2)
+        w = np.asarray(raw, dtype=np.float32)
+        return w / w.mean()
+
+    def sample_seed(self, sid):
+        candidates = self.seeds[sid]
+        if candidates and self.rng.random() < 0.5:
+            priorities = np.asarray([0.01 + v.regret for v in candidates.values()])
+            return int(self.rng.choice(list(candidates), p=priorities / priorities.sum()))
+        return int(self.rng.integers(VAL_SEED_MIN))
+
+
+def td_errors(rewards, dones, values, next_value, gamma):
+    future = torch.cat((values[1:], next_value[None]), dim=0).float()
+    return rewards.float() + gamma * (~dones.bool()) * future - values.float()
+
+
+def compute_gae(rewards, dones, values, next_value, gamma=0.995, gae_lambda=0.95):
+    """Vectorized over workers. The reverse recurrence never bootstraps across done."""
+    deltas = td_errors(rewards, dones, values, next_value, gamma)
+    carry = gamma * gae_lambda * (~dones.bool())
+    advantage = torch.empty_like(deltas)
+    gae = torch.zeros_like(next_value, dtype=torch.float32)
+    for t in reversed(range(len(deltas))):
+        gae = deltas[t] + carry[t] * gae
+        advantage[t] = gae
+    return advantage, advantage + values.float()
+
+
+def _make_pool(cfg):
+    specs = scenarios_for_shard(cfg.shard)
+    if cfg.num_envs < len(specs):
+        raise ValueError(f"{cfg.shard} requires at least {len(specs)} environments for a mixed batch")
+    q, r = divmod(cfg.num_envs, len(specs))
+    configs = [PoolConfig(q + (i < r), spec, cfg.seed, cfg.real_lua, cfg.pool_options)
+               for i, spec in enumerate(specs)]
+    return MultiScenarioPool.from_configs(configs, cfg.lib_path)
+
+
+def _privileged(pool, device):
+    priv = pool.priv_obs
+    if priv is None:
+        return None
+    if not np.isfinite(priv).all():
+        raise ValueError("non-finite privileged observation")
+    return torch.from_numpy(priv.copy() if not priv.flags.writeable else priv).to(device)
+
+
+def _aux_labels(data, batch, next_obs, next_ids, device):
+    """Predict visible damage and attack starts, excluding ambiguous prefab matches."""
+    obs, ids, _ = batch
+    curr = obs[:, INV_END:ENT_END].reshape(-1, 32, 32)
+    nxt = next_obs[:, INV_END:ENT_END].reshape(-1, 32, 32)
+    # Slots are distance-ranked and may reorder. Hashes identify a prefab,
+    # not an individual. Do not label an identity swap in a pack as a windup.
+    before, after = ids[:, 32:64], next_ids[:, 32:64]
+    same = (before == after) & (before != 0)
+    for hashes in (before, after):
+        same &= (hashes[:, :, None] == hashes[:, None, :]).sum(-1) == 1
+    watching = same & (curr[..., 15] > 0) & (curr[..., 11] == 0) & (nxt[..., 0] > 0)
+    data["watching"].append(torch.from_numpy(watching).to(device))
+    data["windup"].append(torch.from_numpy(nxt[..., 11].copy()).to(device))
+    hit = next_obs[:, 5] * next_obs[:, 6] < obs[:, 5] * obs[:, 6]
+    data["hit"].append(torch.from_numpy(hit).to(device))
+
+
+def _aux_loss(out, batch):
+    def mean(loss, mask):
+        return (loss * mask).sum() / mask.sum().clamp_min(1)
+    valid = batch["valid"] & ~batch["dones"].bool()
+    hit = F.binary_cross_entropy_with_logits(out["incoming_hit"], batch["hit"].float(), reduction="none")
+    wind = F.binary_cross_entropy_with_logits(out["windup_next"], batch["windup"], reduction="none")
+    loss = mean(hit, valid) + mean(wind, valid[..., None] & batch["watching"])
+    if "priv" in batch:
+        # Privileged HP labels are loss targets only, and only for visible combatants.
+        frac = batch["priv"][..., 16::16]
+        has_combat = batch["obs"][..., INV_END + 15:ENT_END:32] > 0
+        loss = loss + mean((out["hp_frac"].sigmoid() - frac).square(), has_combat & batch["valid"][..., None])
+    return loss
+
+
+class RolloutCollector:
+    def __init__(self, pool: DstNativePool | MultiScenarioPool, model, cfg, curriculum):
+        self.pool, self.model, self.cfg, self.curriculum = pool, model, cfg, curriculum
+        self.device = next(model.parameters()).device
+        self.bf16 = configure_torch_fast(self.device)
+        self.specs = pool.scenarios
+        n = pool.num_envs
+        self.seeds = np.array([curriculum.sample_seed(s.scenario_id) for s in self.specs], dtype=np.uint64)
+        self.batch = pool.reset(seeds=self.seeds)
+        self.hx = torch.zeros(n, model.config.gru_dim, device=self.device)
+        self.critic_hx = torch.zeros_like(self.hx)
+        self.prev_done = torch.zeros(n, dtype=torch.bool, device=self.device)
+        self.returns = np.zeros(n)
+        self.lengths = np.zeros(n, dtype=np.int64)
+        self.regret = np.zeros(n)
+
+    @torch.no_grad()
+    def collect(self, length):
+        model, device, cfg = self.model, self.device, self.cfg
+        model.eval()
+        data = defaultdict(list)
+        completed = []
+        weights = self.curriculum.weights(self.specs)
+        for t in range(length):
+            obs, ids, masks = client_tensors(self.batch, device)
+            priv = _privileged(self.pool, device)
+            with make_autocast(device, self.bf16):
+                out = model(obs, ids, masks, self.hx, priv_obs=priv, critic_hx=self.critic_hx,
+                            done_mask=self.prev_done, validate_inputs=False)
+            action = out["actions"].cpu().numpy()
+            new_obs, new_ids, new_masks, rewards, dones = self.pool.step(action)
+            if not np.isfinite(new_obs).all() or not np.isfinite(rewards).all():
+                raise ValueError("non-finite environment transition")
+            for key, x in (("obs", obs), ("ids", ids), ("masks", masks), ("hx", self.hx),
+                           ("critic_hx", self.critic_hx), ("prev_done", self.prev_done),
+                           ("actions", out["actions"]), ("log_prob", out["log_prob"]),
+                           ("values", out["value"]), ("rewards", torch.from_numpy(rewards).to(device)),
+                           ("dones", torch.from_numpy(dones).to(device))):
+                data[key].append(x)
+            if priv is not None:
+                data["priv"].append(priv)
+            if model.config.aux_heads:
+                _aux_labels(data, self.batch, new_obs, new_ids, device)
+            self.prev_done = data["dones"][-1].bool()
+            self.hx, self.critic_hx = out["next_hx"], out["next_critic_hx"]
+            self.returns += rewards
+            self.lengths += 1
+            self.batch = (new_obs, new_ids, new_masks)
+            if dones.any():
+                for i in np.flatnonzero(dones):
+                    completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], rewards[i]))
+                    self.returns[i] = self.lengths[i] = 0
+                    self.seeds[i] = self.curriculum.sample_seed(self.specs[i].scenario_id)
+                # Replace only auto-reset lanes with explicit, recorded PLR seeds.
+                self.batch = self.pool.reset(dones, self.seeds)
+
+        obs, ids, _ = client_tensors(self.batch, device)
+        with make_autocast(device, self.bf16):
+            bootstrap = model.critic(obs, ids, _privileged(self.pool, device),
+                                     self.critic_hx, self.prev_done)["value"]
+        batch = {k: torch.stack(v) for k, v in data.items()}
+        inputs = (batch["rewards"], batch["dones"], batch["values"], bootstrap, cfg.gamma)
+        adv, batch["returns"] = compute_gae(*inputs, cfg.gae_lambda)
+        batch["adv"] = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-8)
+        batch["weights"] = torch.from_numpy(weights).to(device).expand_as(adv)
+        # Segmented episode TD residuals include partial episodes across updates.
+        regrets = td_errors(*inputs).abs().cpu().numpy()
+        starts = np.zeros(self.pool.num_envs, dtype=np.int64)
+        horizon = (cfg.pool_options or {}).get("max_episode_steps", SIM_HORIZON)
+        for t, i, seed, count, ret, reward in completed:
+            spec = self.specs[i]
+            won = episode_outcome(spec, count, reward, horizon) in ("victory", "survived")
+            total = self.regret[i] + regrets[starts[i]:t + 1, i].sum()
+            self.curriculum.observe(spec.scenario_id, seed, won, ret, total / count)
+            self.regret[i] = 0
+            starts[i] = t + 1
+        for i, start in enumerate(starts):
+            self.regret[i] += regrets[start:, i].sum()
+        return batch
+
+
+def recurrent_minibatches(rollout, bptt_len, num_minibatches):
+    """Shuffle whole [time,worker] spans. Mask off the tail of a short final span."""
+    t, n = rollout["rewards"].shape
+    device = rollout["rewards"].device
+    starts = torch.arange(0, t, bptt_len, device=device).repeat_interleave(n)
+    lanes = torch.arange(n, device=device).repeat(math.ceil(t / bptt_len))
+    order = torch.randperm(len(lanes), device=device)
+    for indices in order.tensor_split(min(num_minibatches, len(order))):
+        start, lane = starts[indices], lanes[indices]
+        times = start + torch.arange(min(bptt_len, t), device=device)[:, None]
+        valid = times < t
+        times = times.clamp_max(t - 1)
+        mb = {k: (x[start, lane] if k in ("hx", "critic_hx") else x[times, lane])
+              for k, x in rollout.items()}
+        mb["valid"] = valid
+        yield mb
+
+
+def schedule(cfg, progress):
+    remaining = 1 - progress
+    lr = cfg.lr * 0.5 * (1 + math.cos(math.pi * progress))
+    return dict(actor_lr=lr, critic_lr=1.5 * lr,
+                ent_verb_coef=cfg.ent_verb * math.sqrt(remaining),
+                ent_move_coef=cfg.ent_move * remaining,
+                ent_arg_coef=cfg.ent_arg * remaining ** 2)
+
+
+def checkpoint_score(report):
+    """A policy meeting all behavior gates outranks a higher-return failure."""
+    overall = report["overall"]
+    alarms = len(report["buried_verbs"]) + len(report["spammed_verbs"])
+    return (report["health_pass"], report["passed"], overall["win_rate"],
+            overall["avg_return"], -overall["avg_dmg_taken"], -alarms, report["standoff"]["passed"])
+
+
+def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
+    model.train()
+    device = next(model.parameters()).device
+    rates = schedule(cfg, progress)
+    for opt, key in ((actor_opt, "actor_lr"), (critic_opt, "critic_lr")):
+        for group in opt.param_groups:
+            group["lr"] = rates[key]
+    logs = []
+    early_stop = False
+    for _ in range(cfg.ppo_epochs):
+        for mb in recurrent_minibatches(rollout, cfg.bptt_len, cfg.num_minibatches):
+            with make_autocast(device, bf16):
+                out = model(mb["obs"], mb["ids"], mb["masks"], mb["hx"], mb["actions"],
+                            priv_obs=mb.get("priv"), critic_hx=mb["critic_hx"],
+                            done_mask=mb["prev_done"], validate_inputs=False)
+            valid = mb["valid"]
+            weight = mb["weights"] * valid
+            denom = valid.sum().clamp_min(1)
+
+            def reduce(x):
+                return (x * weight).sum() / denom
+
+            logratio = out["log_prob"] - mb["log_prob"]
+            ratio = logratio.exp()
+            kl = ((logratio.detach().expm1() - logratio.detach()) * valid).sum() / denom
+            kl_value = kl.item()
+            if not math.isfinite(kl_value):
+                raise FloatingPointError("non-finite PPO KL divergence")
+            if kl_value > cfg.target_kl:
+                early_stop = True
+                break
+
+            clipped = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
+            objective = torch.minimum(ratio * mb["adv"], clipped * mb["adv"])
+            entropy = sum(out[key] * rates[key + "_coef"] for key in ("ent_verb", "ent_move", "ent_arg"))
+            actor_loss = -reduce(objective + entropy)
+            aux = _aux_loss(out, mb) if model.config.aux_heads else actor_loss.new_zeros(())
+            critic_loss = reduce(model.critic.loss(out, mb["returns"], reduction="none"))
+            actor_opt.zero_grad(set_to_none=True)
+            critic_opt.zero_grad(set_to_none=True)
+            (actor_loss + cfg.aux_coef * aux + critic_loss).backward()
+            for params in (model.actor_parameters(), model.critic.parameters()):
+                torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
+            actor_opt.step()
+            critic_opt.step()
+            model.actor.enforce_survival_bias_floor()
+            logs.append(torch.stack([
+                actor_loss.detach().float(), critic_loss.detach(), aux.detach().float(), kl.float(),
+                *(reduce(out[k].detach()) for k in ("ent_verb", "ent_move", "ent_arg")),
+                reduce((ratio.detach() != clipped.detach()).float()),
+            ]))
+        if early_stop:
+            break
+    if not logs:
+        raise RuntimeError(f"first on-policy minibatch exceeded target KL ({kl_value:g}). Check recurrent states")
+    names = ("actor_loss", "critic_loss", "aux_loss", "approx_kl", "ent_verb", "ent_move", "ent_arg", "clip_frac")
+    metrics = dict(zip(names, torch.stack(logs).mean(0).tolist(), strict=True))
+    return dict(**rates, **metrics, early_stop=early_stop, last_kl=kl_value, minibatches=len(logs))
+
+
+def _train(cfg, pool):
+    if pool.num_envs != cfg.num_envs:
+        raise ValueError("pool and PPO num_envs disagree")
+    device = resolve_device(cfg.device)
+    torch.manual_seed(cfg.seed)
+    model = DstNativeV1ActorCritic(cfg.model).to(device)
+    actor_opt = make_adam_fast(model.actor_parameters(), cfg.lr, device=device)
+    critic_opt = make_adam_fast(model.critic.parameters(), 1.5 * cfg.lr, device=device)
+    state = {}
+    if cfg.resume:
+        _, state = load_checkpoint(cfg.resume, device, model=model, actor_opt=actor_opt, critic_opt=critic_opt)
+        if state["shard"] != cfg.shard:
+            raise ValueError("resume shard mismatch")
+    steps, update = state.get("steps", 0), state.get("update", 0)
+    if steps >= cfg.total_steps:
+        raise ValueError("total_steps must exceed checkpoint steps")
+    out = Path(cfg.out_dir)
+    best = state.get("best_score") if (out / "best.pt").exists() else None
+    curriculum = Curriculum(cfg.seed, state.get("curriculum"))
+    collector = RolloutCollector(pool, model, cfg, curriculum)
+    out.mkdir(parents=True, exist_ok=True)
+    with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:
+        while steps < cfg.total_steps:
+            started = time.monotonic()
+            length = min(cfg.rollout_len, math.ceil((cfg.total_steps - steps) / cfg.num_envs))
+            rollout = collector.collect(length)
+            metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, steps / cfg.total_steps, collector.bf16)
+            steps += length * cfg.num_envs
+            update += 1
+            metrics.update(steps=steps, update=update, device=str(device), bf16=collector.bf16,
+                           samples_per_second=length * cfg.num_envs / (time.monotonic() - started),
+                           reward_sum=rollout["rewards"].sum().item(), episodes=int(rollout["dones"].sum().item()),
+                           privileged="priv" in rollout, shard=cfg.shard,
+                           scenario_weights={s.name: float(w) for s, w in zip(
+                               collector.specs, rollout["weights"][0].tolist())},
+                           ema={sid: asdict(stats) for sid, stats in curriculum.scenarios.items()})
+            del rollout
+            improved = False
+            if update % cfg.eval_every == 0 or steps >= cfg.total_steps:
+                eval_dir = out / f"eval-{steps:09d}"
+                report = evaluate_policy(
+                    model, shard=cfg.shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
+                    lib_path=cfg.lib_path, telemetry_dir=eval_dir, checkpoint_step=steps,
+                    label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options)
+                write_report(report, eval_dir / "report.json")
+                tables = format_behavior_runner_report(report)
+                (eval_dir / "behavior.txt").write_text(tables + "\n", encoding="utf-8")
+                print(tables, flush=True)
+                ov = report["overall"]
+                score = checkpoint_score(report)
+                if best is None or score > best:
+                    best, improved = score, True
+                metrics.update(validation=ov, gates_passed=report["passed"], new_best=improved,
+                               buried_verbs=report["buried_verbs"], spammed_verbs=report["spammed_verbs"],
+                               standoff=report["standoff"]["passed"])
+            state = dict(steps=steps, update=update, best_score=best, shard=cfg.shard,
+                         curriculum=curriculum.state_dict(), seed=cfg.seed)
+            payload = dict(actor_opt=actor_opt, critic_opt=critic_opt, training_state=state)
+            save_checkpoint(out / "latest.pt", model, **payload)
+            if improved:
+                save_checkpoint(out / "best.pt", model, **payload)
+            line = json.dumps(metrics, allow_nan=False)
+            print(line, file=log, flush=True)
+            print(line, flush=True)
+    return model, state
+
+
+def train_ppo(config: PPOConfig, pool: DstNativePool | MultiScenarioPool | None = None):
+    """A supplied pool belongs to the caller. Resume restores learning state at new episode boundaries."""
+    with _make_pool(config) if pool is None else nullcontext(pool) as env:
+        return _train(config, env)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    defaults = PPOConfig()
+    parser.add_argument("--shard", choices=("overworld", "caves", "all"), default=defaults.shard)
+    parser.add_argument("--device", default="auto", help="auto, cpu, mps, or cuda")
+    for name in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs", "num_minibatches",
+                 "eval_every", "eval_episodes", "eval_steps", "seed"):
+        parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults, name))
+    for name in ("gamma", "gae_lambda", "lr", "target_kl", "max_grad_norm", "clip_coef",
+                 "ent_verb", "ent_move", "ent_arg", "aux_coef"):
+        parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(defaults, name))
+    for name in ("d_model", "n_layers", "n_heads", "gru_dim"):
+        parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults.model, name))
+    parser.add_argument("--aux-heads", action="store_true")
+    parser.add_argument("--value-mode", choices=("hl_gauss", "scalar"), default="hl_gauss")
+    parser.add_argument("--out-dir", type=Path, default=defaults.out_dir)
+    parser.add_argument("--resume", type=Path, help="restore learning state and start fresh episodes")
+    parser.add_argument("--lib-path", type=Path)
+    parser.add_argument("--real-lua", action="store_true")
+    parser.add_argument("--pool-options", type=json.loads, help="JSON training pool options")
+    parser.add_argument("--eval-pool-options", type=json.loads, help="JSON validation pool options")
+    args = vars(parser.parse_args(argv))
+    model = ModelConfig(**{k: args.pop(k) for k in asdict(defaults.model) if k in args})
+    train_ppo(PPOConfig(model=model, **args))
+
+
+if __name__ == "__main__":
+    main()
