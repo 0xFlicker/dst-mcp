@@ -2298,7 +2298,7 @@ function M.bind(ctx)
                 local hp_rep = player.replica and player.replica.health
                 local hp_now = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
                 if combat_rl.allow_heal and t >= (combat_rl.verb_cd[14] or 0)
-                    and hp_now ~= nil and hp_now > 0 and hp_now <= 55
+                    and control_mod.can_safe_quick_heal(combat_rl.last_frame, hp_now)
                     and combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20) ~= nil then
                     verb = 14
                 elseif combat_rl.allow_panflute and t >= (combat_rl.verb_cd[16] or 0)
@@ -2798,7 +2798,7 @@ function M.bind(ctx)
         elseif verb == 14 and combat_rl.allow_heal and not busy and not player:HasTag("attack") and not active_item and t >= (combat_rl.verb_cd[14] or 0) then
             local it = combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20)
             if it and G.ACTIONS.EAT then
-                crl_verb_ready(14, 0.45)
+                crl_verb_ready(14, 1.25)
                 crl_commit_non_loco(false)
                 G.SendRPCToServer(G.RPC.UseItemFromInvTile, G.ACTIONS.EAT.code, it)
                 combat_rl.move_hold_req_id = combat_rl.req_id

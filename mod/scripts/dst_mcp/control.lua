@@ -585,6 +585,26 @@ local function pick_passable_flee_bearing(px, pz, away_x, away_z, passable_fn, w
     return best_dx, best_dz, true
 end
 
+local function can_safe_quick_heal(frame, hp_now)
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
+    local hp = hp_now or frame.p.hp
+    if hp == nil or hp <= 0 or hp > 55 then return false end
+    local px, pz = frame.p.x or 0, frame.p.z or 0
+    for _, m in ipairs(frame.mobs or {}) do
+        if m and not m.dead and not m.sleeping and (m.targeting == true or m.hostile == true)
+            and not (m.prefab == "monkey" and m.nightmare ~= true) then
+            local mx, mz = m.x or px, m.z or pz
+            local d2 = (mx - px) * (mx - px) + (mz - pz) * (mz - pz)
+            local attacking = (m.anim == "atk" or m.anim == "atk_pre" or m.attacking == true)
+            local danger_r = attacking and 6.5 or 5.2
+            if d2 <= danger_r * danger_r then
+                return false
+            end
+        end
+    end
+    return true
+end
+
 local function eval_emergency_panflute(frame, hp_now)
     if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
     local px, pz = frame.p.x or 0, frame.p.z or 0
@@ -707,6 +727,7 @@ DST_MCP_Control = {
     should_block_web_chase = should_block_web_chase,
     steer_around_dropperweb = steer_around_dropperweb,
     eval_midfight_flee = eval_midfight_flee,
+    can_safe_quick_heal = can_safe_quick_heal,
     eval_emergency_panflute = eval_emergency_panflute,
     has_sleepable_panflute_target = has_sleepable_panflute_target,
     eval_dark_escape_light = eval_dark_escape_light,

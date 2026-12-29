@@ -1385,6 +1385,28 @@ crl_craft.pending_craft = {
 assert(ruins_mod.reconcile_pending_craft(_G, crl_craft, 105.30, true, "hit", false, false, 1) == false, "Hitstun must release craft-lock immediately")
 assert(crl_craft.pending_craft == nil, "Hitstun must clear pending_craft")
 
+-- 13. Emergency quick-heal melee stunlock guard (Attempt-21 exact geometry: 2 bats at 1u + terrorbeak at 3.6u!)
+local heal_stunlock_frame = {
+    p = { x = 341.1, z = -140.0, hp = 38 },
+    mobs = {
+        { prefab = "bat", x = 341.1, z = -139.0, targeting = true, hostile = true },
+        { prefab = "bat", x = 340.1, z = -140.0, targeting = true, hostile = true },
+        { prefab = "terrorbeak", x = 338.5, z = -137.5, targeting = true, hostile = true },
+    },
+}
+assert(ctrl_mod.can_safe_quick_heal(heal_stunlock_frame, 38) == false, "Must NOT stop to quick-heal when awake melee mobs are within 5.2u stunlock range")
+local heal_clear_frame = {
+    p = { x = 341.1, z = -140.0, hp = 38 },
+    mobs = {
+        { prefab = "bat", x = 348.0, z = -140.0, targeting = true, hostile = true },
+        { prefab = "terrorbeak", x = 334.0, z = -140.0, targeting = true, hostile = true },
+    },
+}
+assert(ctrl_mod.can_safe_quick_heal(heal_clear_frame, 38) == true, "Must allow emergency quick-heal once Wilson opens >5.2u clearance")
+heal_clear_frame.mobs[1].x = 347.0
+heal_clear_frame.mobs[1].anim = "atk_pre"
+assert(ctrl_mod.can_safe_quick_heal(heal_clear_frame, 38) == false, "Must wait if a mob within 6.5u is already winding up atk_pre")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);
