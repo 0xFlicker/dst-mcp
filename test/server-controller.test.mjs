@@ -64,10 +64,12 @@ test('controller serializes operations and protects duplicate and stale acknowle
 });
 
 test('cave cluster requires peer connections and both new world snapshots before reporting a clean save', async t => {
-  const clusterPath = await mkdtemp(join(tmpdir(), 'dst-shards-'));
-  t.after(() => rm(clusterPath, { recursive: true, force: true }));
-  const master = fakeController(false, { paired: true, clusterPath });
-  const caves = fakeController(false, { paired: true, clusterPath, shard: 'Caves', port: 11000 });
+  const storageRoot = await mkdtemp(join(tmpdir(), 'dst-shards-root-'));
+  t.after(() => rm(storageRoot, { recursive: true, force: true }));
+  const clusterPath = join(storageRoot, 'dst-dev', 'AgentDev');
+  await mkdir(clusterPath, { recursive: true });
+  const master = fakeController(false, { paired: true, storageRoot, clusterPath });
+  const caves = fakeController(false, { paired: true, storageRoot, clusterPath, shard: 'Caves', port: 11000 });
   let released = false;
   const cluster = new CaveCluster(master.server, caves.server, { release: async () => { released = true; } }, () => {});
   for (const [shard, port] of [[master, 10999], [caves, 11000]]) {
@@ -77,8 +79,8 @@ test('cave cluster requires peer connections and both new world snapshots before
   master.child.stdout.write('World 2(Caves) is now connected\n');
   caves.child.stdout.write('World 1(Master) is now connected\n');
   await cluster.ready;
-  await assert.rejects(progressionOperation(cluster, { op: 'rollback', world_id: 'world', snapshot_id: 1 }), /paired cave cluster/);
-  await assert.rejects(cluster.request({ op: 'checkpoint' }), /Single-shard checkpoint/);
+  await assert.rejects(cluster.request({ op: 'trial_prepare', run_id: 'run' }), /Unsupported paired cave cluster operation/);
+  await assert.rejects(progressionOperation(cluster, { op: 'rollback', world_id: 'world', snapshot_id: 1 }), /Paired checkpoint not found/);
   const stop = cluster.request({ op: 'shutdown' });
   for (const shard of [master, caves]) {
     assert.deepEqual(shard.writes, ['c_shutdown(true)\n']);

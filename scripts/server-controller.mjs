@@ -50,25 +50,61 @@ async function rejectLinks(path) {
   if (info.isDirectory()) for (const name of await readdir(path)) await rejectLinks(join(path, name));
 }
 
-export async function archiveSaveState(clusterPath, archiveRoot, request) {
+export async function archiveSaveState(clusterPath, archiveRoot, request = {}, { paired } = {}) {
   const root = resolve(archiveRoot);
-  if (root === resolve(clusterPath) || root.startsWith(resolve(clusterPath) + sep)) throw new Error('Rollback archives must be outside the live cluster.');
-  await mkdir(root, { recursive: true, mode: 0o700 });
-  let count = 0;
-  for (const name of ['save', 'saveindex']) {
-    const source = join(clusterPath, 'Master', name);
-    const info = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
-    if (!info) continue;
-    await rejectLinks(source);
-    await cp(source, join(root, name), { recursive: true, errorOnExist: true, force: false });
-    count += 1;
+  const cluster = resolve(clusterPath);
+  if (root === cluster || root.startsWith(cluster + sep)) throw new Error('Rollback archives must be outside the live cluster.');
+  const masterDir = await ownedDirectories(cluster, ['Master']);
+  let isPaired = paired;
+  if (isPaired === undefined) {
+    const cavesPath = join(cluster, 'Caves');
+    const cavesInfo = await lstat(cavesPath).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (cavesInfo) {
+      if (!cavesInfo.isDirectory() || cavesInfo.isSymbolicLink()) throw new Error(`Owned save path must contain real directories: ${cavesPath}`);
+      const checks = await Promise.all(['save', 'saveindex'].map(name =>
+        lstat(join(cavesPath, name)).catch(error => { if (error.code === 'ENOENT') return null; throw error; })));
+      isPaired = checks.some(Boolean);
+    } else {
+      isPaired = false;
+    }
   }
-  if (!count) throw new Error('No owned master save state was found to archive; rollback refused.');
-  await writeFile(join(root, 'rollback.json'), JSON.stringify({ at: new Date().toISOString(), ...request, copied: count }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const copyShard = async (sourceDir, destDir, label) => {
+    let copied = 0;
+    const before = await saveHashes(sourceDir);
+    await mkdir(destDir, { recursive: true, mode: 0o700 });
+    for (const name of ['save', 'saveindex']) {
+      const source = join(sourceDir, name);
+      const info = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+      if (!info) continue;
+      await rejectLinks(source);
+      await cp(source, join(destDir, name), { recursive: true, errorOnExist: true, force: false });
+      copied += 1;
+    }
+    if (!copied) throw new Error(`No owned ${label.toLowerCase()} save state was found to archive; rollback refused.`);
+    const verified = await saveHashes(destDir);
+    if (!sameHashes(before, verified)) throw new Error(`${label} archive SHA-256 verification failed; source changed or copy is corrupt.`);
+    return { copied, files: verified };
+  };
+  if (!isPaired) {
+    const master = await copyShard(masterDir, root, 'Master');
+    await writeFile(join(root, 'rollback.json'), JSON.stringify({
+      at: new Date().toISOString(), ...request, paired: false, copied: master.copied, verified: true,
+      shards: { Master: master.files },
+    }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    return root;
+  }
+  const cavesDir = await ownedDirectories(cluster, ['Caves']);
+  const master = await copyShard(masterDir, join(root, 'Master'), 'Master');
+  const caves = await copyShard(cavesDir, join(root, 'Caves'), 'Caves');
+  await writeFile(join(root, 'rollback.json'), JSON.stringify({
+    at: new Date().toISOString(), ...request, paired: true, copied: master.copied + caves.copied, verified: true,
+    shards: { Master: master.files, Caves: caves.files },
+  }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
   return root;
 }
 
-async function saveHashes(root) {
+export async function saveHashes(root) {
   const hashes = {};
   const walk = async (path, name) => {
     const info = await lstat(path);
@@ -87,8 +123,150 @@ async function saveHashes(root) {
   return hashes;
 }
 
-function sameHashes(actual, expected) {
+export function sameHashes(actual, expected) {
   return JSON.stringify(actual) === JSON.stringify(expected);
+}
+
+const checkpointIdPattern = /^[A-Za-z0-9_-]{1,80}$/;
+
+export async function verifyPairedArchive(archiveRoot, expectedShards = null) {
+  const root = resolve(archiveRoot);
+  const masterDir = await ownedDirectories(root, ['Master']);
+  const cavesDir = await ownedDirectories(root, ['Caves']);
+  let expected = expectedShards;
+  if (!expected) {
+    const manifestFile = await readFile(join(root, 'checkpoint.json'), 'utf8')
+      .catch(() => readFile(join(root, 'rollback.json'), 'utf8'));
+    const parsed = JSON.parse(manifestFile);
+    expected = {
+      Master: parsed.shards?.Master?.files ?? parsed.shards?.Master,
+      Caves: parsed.shards?.Caves?.files ?? parsed.shards?.Caves,
+    };
+  }
+  if (!expected?.Master || !expected?.Caves) throw new Error('Paired archive manifest is missing Master or Caves SHA-256 hashes.');
+  const actualMaster = await saveHashes(masterDir);
+  const actualCaves = await saveHashes(cavesDir);
+  if (!sameHashes(actualMaster, expected.Master)) throw new Error('Paired archive Master SHA-256 hash mismatch.');
+  if (!sameHashes(actualCaves, expected.Caves)) throw new Error('Paired archive Caves SHA-256 hash mismatch.');
+  return { Master: actualMaster, Caves: actualCaves };
+}
+
+export async function capturePairedCheckpoint({ storageRoot, clusterPath, checkpointId, label = null, operationId = null, metadata = {} }) {
+  const root = resolve(storageRoot);
+  const cluster = resolve(clusterPath ?? join(root, 'dst-dev', 'AgentDev'));
+  if (!checkpointIdPattern.test(checkpointId ?? '')) throw new Error('Paired checkpoint id must contain 1–80 letters, digits, underscores or dashes.');
+  if (label != null && !checkpointIdPattern.test(label)) throw new Error('Paired checkpoint label must contain 1–80 letters, digits, underscores or dashes.');
+  await ownedDirectories(root, []);
+  await ownedDirectories(cluster, ['Master']);
+  await ownedDirectories(cluster, ['Caves']);
+  const checkpointsRoot = await ownedDirectories(root, ['paired-checkpoints'], true);
+  const targetDir = join(checkpointsRoot, checkpointId);
+  const exists = await lstat(targetDir).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+  if (exists) throw new Error(`Paired checkpoint already exists: ${checkpointId}`);
+  const createdAt = new Date().toISOString();
+  await archiveSaveState(cluster, targetDir, {
+    kind: 'paired-checkpoint', checkpoint_id: checkpointId, label, operation_id: operationId,
+  }, { paired: true });
+  const rollbackManifest = JSON.parse(await readFile(join(targetDir, 'rollback.json'), 'utf8'));
+  const verified = await verifyPairedArchive(targetDir, rollbackManifest.shards);
+  const manifest = {
+    version: 1,
+    kind: 'dst-paired-checkpoint',
+    storage_root: root,
+    cluster_path: cluster,
+    checkpoint_id: checkpointId,
+    label,
+    operation_id: operationId,
+    created_at: createdAt,
+    metadata,
+    shards: {
+      Master: { ...(metadata.Master ?? {}), files: verified.Master },
+      Caves: { ...(metadata.Caves ?? {}), files: verified.Caves },
+    },
+  };
+  await writeFile(join(targetDir, 'checkpoint.json'), JSON.stringify(manifest, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  return { ...manifest, path: targetDir };
+}
+
+export async function restorePairedCheckpointOnDisk({ storageRoot, clusterPath, checkpointId, failedArchiveDir, request = {}, holdLease = true }) {
+  const root = resolve(storageRoot);
+  const cluster = resolve(clusterPath ?? join(root, 'dst-dev', 'AgentDev'));
+  if (!checkpointIdPattern.test(checkpointId ?? '')) throw new Error('Paired checkpoint id is required for rollback.');
+  const lease = holdLease ? await claimServerStorage(root) : null;
+  try {
+    const checkpointDir = await ownedDirectories(root, ['paired-checkpoints', checkpointId]);
+    const manifestPath = join(checkpointDir, 'checkpoint.json');
+    const manifestStat = await lstat(manifestPath);
+    if (!manifestStat.isFile() || manifestStat.isSymbolicLink()) throw new Error('Paired checkpoint manifest must be a regular file.');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    if (manifest.kind !== 'dst-paired-checkpoint' || manifest.version !== 1
+      || manifest.storage_root !== root || manifest.checkpoint_id !== checkpointId) {
+      throw new Error('Paired checkpoint manifest does not match this owned storage directory.');
+    }
+    const expected = await verifyPairedArchive(checkpointDir, {
+      Master: manifest.shards?.Master?.files,
+      Caves: manifest.shards?.Caves?.files,
+    });
+    const liveMaster = await ownedDirectories(cluster, ['Master']);
+    const liveCaves = await ownedDirectories(cluster, ['Caves']);
+    const failedHashes = {
+      Master: await saveHashes(liveMaster),
+      Caves: await saveHashes(liveCaves),
+    };
+    const archiveTarget = resolve(failedArchiveDir ?? join(root, 'failed-branches', `${checkpointId}-${randomUUID()}`));
+    if (archiveTarget === cluster || archiveTarget.startsWith(cluster + sep)) {
+      throw new Error('Failed-branch archive must be outside the live cluster.');
+    }
+    await mkdir(archiveTarget, { recursive: true, mode: 0o700 });
+    const archiveMaster = await ownedDirectories(archiveTarget, ['Master'], true);
+    const archiveCaves = await ownedDirectories(archiveTarget, ['Caves'], true);
+    for (const [shardName, sourceDir, destDir] of [['Master', liveMaster, archiveMaster], ['Caves', liveCaves, archiveCaves]]) {
+      for (const name of ['save', 'saveindex']) {
+        const source = join(sourceDir, name);
+        const info = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+        if (!info) continue;
+        await rejectLinks(source);
+        await rename(source, join(destDir, name));
+      }
+      const archived = await saveHashes(destDir);
+      if (!sameHashes(archived, failedHashes[shardName])) {
+        throw new Error(`Failed-branch ${shardName} archive SHA-256 verification failed; paired restoration stopped.`);
+      }
+    }
+    await writeFile(join(archiveTarget, 'rollback.json'), JSON.stringify({
+      at: new Date().toISOString(), ...request, kind: 'failed-branch-archive', paired: true,
+      parent_checkpoint: checkpointId, verified: true, shards: failedHashes,
+    }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    for (const [shardName, liveDir] of [['Master', liveMaster], ['Caves', liveCaves]]) {
+      const srcDir = join(checkpointDir, shardName);
+      for (const name of ['save', 'saveindex']) {
+        const source = join(srcDir, name);
+        const info = await lstat(source).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+        if (!info) continue;
+        await cp(source, join(liveDir, name), { recursive: true, force: false, errorOnExist: true });
+      }
+      const restored = await saveHashes(liveDir);
+      if (!sameHashes(restored, expected[shardName])) {
+        throw new Error(`Restored ${shardName} save SHA-256 hashes differ from paired checkpoint ${checkpointId}.`);
+      }
+    }
+    await writeFile(join(archiveTarget, 'restoration.json'), JSON.stringify({
+      at: new Date().toISOString(), checkpoint_id: checkpointId, label: manifest.label ?? null,
+      failed_shards: failedHashes, restored_shards: expected, verified: true,
+    }, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+    return {
+      checkpoint_id: checkpointId,
+      label: manifest.label ?? null,
+      checkpoint_path: checkpointDir,
+      checkpoint: manifest,
+      failed_archive_path: archiveTarget,
+      failed_shards: failedHashes,
+      shards: expected,
+      verified: true,
+    };
+  } finally {
+    await lease?.release();
+  }
 }
 
 export async function captureTrialBaseline(manifest) {

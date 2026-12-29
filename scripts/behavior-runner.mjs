@@ -1,7 +1,7 @@
 // Offline analysis of the append-only bridge trace. Only export derived values.
 // Never persist entire observations, user names, server IDs, arguments or errors.
-import { closeSync, fstatSync, openSync, readSync, writeFileSync, writeSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, writeFileSync, writeSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { localRoot } from './paths.mjs';
@@ -11,13 +11,46 @@ const block = 1024 * 1024;
 const tiers = ['historical', 'train', 'validation', 'locked', 'live'];
 const verbs = new Set(('join select_character stop move_to follow_cave_edge harvest open_tumbleweed wormhole_travel work craft ' +
   'precraft equip unequip beard_transfer eat attack toss_torch ignite cave_travel drop_light drop_item cook_meatballs ' +
-  'cook_meat cook_green_cap cook_blue_cap refuel_lantern feed_beefalo play_pan_flute').split(' '));
+  'cook_meat cook_green_cap cook_blue_cap refuel_lantern feed_beefalo play_pan_flute loot_container ' +
+  'log_decision set_interests rl_policy').split(' '));
 const supplies = ('cutgrass twigs log flint rocks goldnugget pigskin meat cookedmeat lightbulb carrot berries cutlichen ' +
-  'blue_cap blue_cap_cooked green_cap green_cap_cooked nightmarefuel').split(' ');
-const kit = 'pickaxe axe torch hammer backpack armorwood spear pigskin meat footballhat hambat lantern'.split(' ');
+  'blue_cap blue_cap_cooked green_cap green_cap_cooked nightmarefuel wormlight wormlight_lesser mole molehat panflute ' +
+  'minotaurhorn yellowstaff yellowamulet ruins_bat ruinshat armorruins thulecite').split(' ');
+const kit = 'pickaxe axe torch hammer backpack armorwood spear pigskin meat footballhat hambat lantern molehat yellowamulet yellowstaff ruins_bat ruinshat armorruins minotaurhorn panflute'.split(' ');
+const opportunisticPrefabs = ['yellowamulet', 'ruins_bat', 'ruinshat', 'armorruins', 'molehat', 'orangestaff'];
+const ruinsStructures = new Set([
+  'ancient_altar', 'ancient_altar_broken', 'nightmarelight', 'nightmarefissure',
+  'ruins_statue_head', 'ruins_statue_mage',
+]);
+const ruinsMobs = new Set(['bishop_nightmare', 'knight_nightmare', 'rook_nightmare', 'ruinsnightmare']);
+const lootAllowlist = new Set([
+  'yellowstaff', 'ruinshat', 'armorruins', 'yellowamulet', 'ruins_bat', 'minotaurhorn',
+  'orangestaff', 'orangeamulet', 'greenstaff', 'atrium_key', 'thulecite', 'thulecite_pieces',
+  'redgem', 'bluegem', 'purplegem', 'greengem', 'yellowgem', 'orangegem',
+  'support_pillar_scaffold_blueprint', 'chesspiece_minotaur_sketch',
+]);
 const seconds = ms => ms / 1000;
 const utc = t => new Date(t).toISOString();
-const verbOf = action => verbs.has(action.verb) ? action.verb : 'unknown';
+const verbOf = action => verbs.has(action?.verb) ? action.verb : 'unknown';
+
+export function resolveTracePath({ trace, bridgeDir = join(localRoot, 'bridge') } = {}) {
+  if (trace) return trace;
+  const dir = resolve(bridgeDir);
+  const pointer = join(dir, 'trace.latest.json');
+  if (existsSync(pointer)) {
+    const meta = JSON.parse(readFileSync(pointer, 'utf8'));
+    if (typeof meta?.path === 'string' && meta.path && existsSync(meta.path)) return meta.path;
+    const rel = typeof meta?.relative_path === 'string' ? meta.relative_path
+      : (typeof meta?.trace === 'string' ? meta.trace : null);
+    if (rel) {
+      const candidate = resolve(dir, rel);
+      if (candidate === dir || candidate.startsWith(dir + sep)) {
+        if (existsSync(candidate)) return candidate;
+      }
+    }
+  }
+  return join(dir, 'trace.jsonl');
+}
 
 function timestamp(value) {
   const t = Date.parse(value);
@@ -73,7 +106,7 @@ function seek(fd, size, from) {
 
 function activity(o, verb) {
   const p = o.player, c = o.local_control;
-  if (c?.passage?.defense_owns_movement || c?.encounter?.active) return 'defense';
+  if (c?.passage?.defense_owns_movement || c?.encounter?.active || o.combat_rl?.active || o.rl_policy?.active) return 'defense';
   if (verb) return 'command';
   if (p.busy || p.attacking || p.working) return 'busy';
   if (p.moving) return 'moving';
@@ -81,7 +114,7 @@ function activity(o, verb) {
 }
 
 function stock(o, prefab) {
-  return (o.inventory.counts[prefab] ?? 0) + (o.inventory.beard?.counts?.[prefab] ?? 0);
+  return (o.inventory?.counts?.[prefab] ?? 0) + (o.inventory?.beard?.counts?.[prefab] ?? 0);
 }
 
 function sightings(o, guardian) {
@@ -144,16 +177,85 @@ function scienceReceipt(t, command, action, drops) {
       && Number.isInteger(r.gained) && r.gained > 0) return { t, type:'craft', product:r.recipe };
 }
 
-function summarize(rows, tier, replay, onIdle, onSample) {
+function isSurfaceReady(o) {
+  if (!o.inventory?.counts) return false;
+  const hasWeapon = stock(o, 'hambat') > 0 || stock(o, 'spear') > 0;
+  const hasArmor = stock(o, 'footballhat') > 0 || stock(o, 'armorwood') > 0;
+  const hasLight = stock(o, 'lantern') > 0 || stock(o, 'torch') > 0;
+  const hasTools = (stock(o, 'pickaxe') > 0 || stock(o, 'goldenpickaxe') > 0)
+    && (stock(o, 'axe') > 0 || stock(o, 'goldenaxe') > 0);
+  return hasWeapon && hasArmor && hasLight && hasTools;
+}
+
+function isDarkEnvironment(o) {
+  if (o.world?.shard === 'caves') return true;
+  return o.world?.phase === 'night' && !(o.world?.full_moon === true && o.player?.in_light === true);
+}
+
+function sanitizeProgression(progressionState) {
+  if (!progressionState || typeof progressionState !== 'object') return null;
+  const cur = progressionState.current_attempt;
+  return {
+    uninterrupted_valid: progressionState.uninterrupted_valid !== false,
+    rollbacks: Number.isInteger(progressionState.rollbacks) ? progressionState.rollbacks : 0,
+    attempt_number: Number.isInteger(cur?.attempt_number) ? cur.attempt_number : 1,
+    is_restored: cur?.is_restored === true,
+    classification: cur?.is_restored === true || progressionState.uninterrupted_valid === false
+      ? 'assisted_retry' : 'uninterrupted',
+    parent_checkpoint: typeof cur?.parent_checkpoint === 'string' ? cur.parent_checkpoint : null,
+  };
+}
+
+function summarize(rows, tier, replay, onIdle, onSample, { progressionState = null, dayCap = 15 } = {}) {
   const execution = { tier, observations: 0, living_samples: 0, invalid_samples: 0, sessions: 0,
     commands: 0, receipts: 0, succeeded: 0, failed: 0, cancelled: 0, by_verb: {},
     manual_takeover_sessions: 0, ghost_sessions: 0, gaps: 0, prediction_on_samples: 0,
     observed_s: 0, clear_idle_s: 0, idle_outside_tasks_s: 0, idle_over_5s: 0, excess_over_5s: 0, longest_idle: [] };
   const maps = new Map(), flow = new Map(), milestones = [], scorecard = [];
   let previous, dayRow, idle, segment, command, task, play, session;
+  let lastDay = null, lastClock = null, lastShard = null;
+  let inFoodCrisis = false, inLightCrisis = false;
+  let sawFirstGold = false, rlPolicyWasActive = false;
   const orders = [];
   const drops = new Map();
+  const expMilestones = {
+    surface_ready: null,
+    cave_entry_committed: null,
+    ruins_entered: null,
+    labyrinth_accessed: null,
+    ag_contact: null,
+    ag_engaged: null,
+    ag_killed: null,
+    horn_picked_up: null,
+    minotaurchest_looted: null,
+    yellowstaff_obtained: null,
+  };
+  const opportunisticCrafts = Object.fromEntries(opportunisticPrefabs.map(p => [p, null]));
+  const expMetrics = {
+    first_gold_day: null,
+    gold_delay_s: 0,
+    food_crisis_events: 0,
+    food_crisis_s: 0,
+    light_crisis_events: 0,
+    light_crisis_s: 0,
+    damage_taken: 0,
+    hits_taken: 0,
+    stalls: 0,
+    stall_failures: 0,
+    interventions: 0,
+    stop_commands: 0,
+    decisions_logged: 0,
+    decisions_dispatched: 0,
+    interests_updates: 0,
+    rl_policy_activations: 0,
+    overlap_handoffs: 0,
+    combat_handoffs: 0,
+    rollbacks_detected: 0,
+  };
+  let dayCapAbort = { triggered: false, day: null, at: null };
   const census = a => execution.by_verb[verbOf(a)] ??= { commands: 0, succeeded: 0, failed: 0, cancelled: 0 };
+  const markMilestone = (key, data) => { if (!expMilestones[key]) expMilestones[key] = data; };
+
   function endIdle() {
     if (!idle) return;
     if (idle.ms > 5000) {
@@ -168,6 +270,7 @@ function summarize(rows, tier, replay, onIdle, onSample) {
     }
     idle = null;
   }
+
   function interval(now, o) {
     const { frame: p, observation: old, managed } = previous;
     const ms = now.t - p.t;
@@ -178,6 +281,13 @@ function summarize(rows, tier, replay, onIdle, onSample) {
     }
     dayRow.observed_s += ms;
     execution.observed_s += ms;
+    if (!sawFirstGold && p.shard === 'surface') expMetrics.gold_delay_s += ms;
+    if (p.hunger <= 15) expMetrics.food_crisis_s += ms;
+    if (isDarkEnvironment(old) && old.player?.in_light === false) expMetrics.light_crisis_s += ms;
+    if (now.hp < p.hp) {
+      expMetrics.damage_taken += p.hp - now.hp;
+      expMetrics.hits_taken += 1;
+    }
     if (p.mode === 'idle') {
       idle ??= { start: p.t, leg: dayRow.leg, day: p.day, ms: 0, observation: old };
       idle.ms += ms;
@@ -202,15 +312,37 @@ function summarize(rows, tier, replay, onIdle, onSample) {
       for (const name of supplies) change(name, stock(o, name) - stock(old, name));
     }
   }
+
   for (const { event: r, t } of rows) {
     if (r.event === 'command') {
       command = r;
-      if (r.verb === 'stop') orders.push({ t, type: 'stop' });
+      if (r.verb === 'stop') {
+        orders.push({ t, type: 'stop' });
+        expMetrics.stop_commands++;
+      }
       census(r).commands++;
       execution.commands++;
     } else if (r.event === 'action_result') {
       const a = r.action;
       if (!['succeeded', 'failed', 'cancelled'].includes(a.status)) throw new Error('Unknown terminal receipt status.');
+      if (a.status === 'failed' && typeof a.error === 'string' && /stalled/i.test(a.error)) {
+        expMetrics.stall_failures++;
+      }
+      if (a.status === 'succeeded' && a.verb === 'loot_container' && a.result?.prefab === 'minotaurchest') {
+        const lootedPrefabs = Array.isArray(a.result.looted)
+          ? a.result.looted.map(item => item?.prefab).filter(p => lootAllowlist.has(p))
+          : [];
+        if (expMilestones.minotaurchest_looted) {
+          expMilestones.minotaurchest_looted.looted_prefabs = [
+            ...new Set([...(expMilestones.minotaurchest_looted.looted_prefabs ?? []), ...lootedPrefabs]),
+          ];
+        } else {
+          markMilestone('minotaurchest_looted', { day: lastDay, at: utc(t), looted_prefabs: lootedPrefabs });
+        }
+        if (lootedPrefabs.includes('yellowstaff')) {
+          markMilestone('yellowstaff_obtained', { day: lastDay, at: utc(t) });
+        }
+      }
       if (a.id && a.id === command?.id) {
         if (a.verb === 'stop' && command.verb === 'stop') orders.push({ t, type: 'receipt', status: a.status });
         const science = scienceReceipt(t, command, a, drops);
@@ -220,6 +352,28 @@ function summarize(rows, tier, replay, onIdle, onSample) {
       census(a)[a.status]++;
       execution[a.status]++;
       execution.receipts++;
+    } else if (r.event === 'decision_logged') {
+      expMetrics.decisions_logged++;
+    } else if (r.event === 'decision_dispatched') {
+      expMetrics.decisions_dispatched++;
+    } else if (r.event === 'interests_updated') {
+      expMetrics.interests_updates++;
+    } else if (r.event === 'rl_policy') {
+      const active = r.rl_policy?.active === true;
+      if (active && !rlPolicyWasActive) {
+        expMetrics.rl_policy_activations++;
+        markMilestone('ag_engaged', { day: lastDay, at: utc(t) });
+      }
+      rlPolicyWasActive = active;
+    } else if (r.event === 'rl_policy_handoff') {
+      rlPolicyWasActive = false;
+      const reason = r.receipt?.reason ?? r.receipt?.outcome;
+      if (reason === 'guardian_killed' || reason === 'chest_spawned') {
+        markMilestone('ag_killed', { day: lastDay, at: utc(t) });
+      }
+      if (reason === 'overlap_threat') expMetrics.overlap_handoffs++;
+    } else if (r.event === 'combat_rl_handoff') {
+      expMetrics.combat_handoffs++;
     } else if (r.event === 'task_started') {
       task = true;
       const order = routeOrder(t, r.task?.goal);
@@ -236,6 +390,8 @@ function summarize(rows, tier, replay, onIdle, onSample) {
       session = { id: r.session };
       if (previous && !['join', 'cave_travel'].includes(command?.verb)) command = null;
       segment = null;
+      inFoodCrisis = false;
+      inLightCrisis = false;
     }
     if (!session.ghost && (r.lifecycle === 'ghost' || p?.health?.current === 0)) {
       execution.ghost_sessions++;
@@ -264,7 +420,12 @@ function summarize(rows, tier, replay, onIdle, onSample) {
     execution.living_samples++;
     const key = w.shard + '/' + w.id;
     if (!maps.has(key)) maps.set(key, maps.size + 1);
-    if (maps.get(key) !== segment?.map || (previous && frame.day < previous.frame.day)) {
+    const clockNow = frame.day + (Number.isFinite(w.time) ? w.time : 0);
+    const dayRegressed = previous && frame.day < previous.frame.day;
+    const crossSessionRollback = !previous && lastDay !== null && w.shard === lastShard
+      && (frame.day < lastDay || (lastClock !== null && Number.isFinite(w.time) && clockNow + 0.01 < lastClock));
+    if (dayRegressed || crossSessionRollback) expMetrics.rollbacks_detected++;
+    if (maps.get(key) !== segment?.map || dayRegressed) {
       previous = null;
       endIdle();
       segment = { leg: milestones.length + 1, map: maps.get(key), shard: w.shard, first_seen: {} };
@@ -272,6 +433,9 @@ function summarize(rows, tier, replay, onIdle, onSample) {
       dayRow = null;
     }
     if (previous) interval(frame, o);
+    lastDay = frame.day;
+    lastClock = clockNow;
+    lastShard = w.shard;
     if (!dayRow || frame.day !== dayRow.day) {
       dayRow = { leg: segment.leg, map: segment.map, shard: w.shard, day: frame.day, start: utc(t),
         samples: 0, observed_s: 0, clear_idle_s: 0, defense_s: 0, moving_s: 0, hungry_s: 0, ghost: false };
@@ -280,8 +444,69 @@ function summarize(rows, tier, replay, onIdle, onSample) {
     dayRow.samples++;
     dayRow.end = utc(t);
     for (const stat of ['hp', 'hunger', 'sanity']) dayRow[stat] = frame[stat];
+
+    // Track crisis transitions, gold timing, opportunistic crafts, and full AG milestones.
+    const foodNow = frame.hunger <= 15;
+    if (foodNow && !inFoodCrisis) expMetrics.food_crisis_events++;
+    inFoodCrisis = foodNow;
+    const lightNow = isDarkEnvironment(o) && p.in_light === false;
+    if (lightNow && !inLightCrisis) expMetrics.light_crisis_events++;
+    inLightCrisis = lightNow;
+    if (!sawFirstGold && stock(o, 'goldnugget') > 0) {
+      sawFirstGold = true;
+      expMetrics.first_gold_day = frame.day;
+    }
+    if (isSurfaceReady(o)) {
+      markMilestone('surface_ready', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
+    }
+    for (const prefab of opportunisticPrefabs) {
+      if (!opportunisticCrafts[prefab] && stock(o, prefab) > 0) {
+        opportunisticCrafts[prefab] = { day: frame.day, at: utc(t) };
+      }
+    }
+    if (stock(o, 'minotaurhorn') > 0) {
+      markMilestone('horn_picked_up', { day: frame.day, at: utc(t) });
+      markMilestone('ag_killed', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
+    }
+    if (stock(o, 'yellowstaff') > 0) {
+      markMilestone('yellowstaff_obtained', { day: frame.day, at: utc(t) });
+    }
+
     const guardian = w.shard === 'caves' && o.mobs?.find(m => m.prefab === 'minotaur' && m.target_id && m.dead === false);
+    if (w.shard === 'caves') {
+      markMilestone('cave_entry_committed', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
+      const seenStructs = new Set((o.structures ?? []).map(x => x.prefab));
+      const inRuins = /^(TILES|TRIM)(?:_GLOW)?$/.test(o.terrain?.terrain_type)
+        || [...seenStructs].some(prefab => ruinsStructures.has(prefab))
+        || (o.mobs ?? []).some(m => ruinsMobs.has(m.prefab));
+      if (inRuins) markMilestone('ruins_entered', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
+      const chest = (o.structures ?? []).find(s => s.prefab === 'minotaurchest');
+      const inLabyrinth = (/^BRICK(?:_GLOW)?$/.test(o.terrain?.terrain_type)
+        && (seenStructs.has('dropperweb') || Boolean(guardian) || Boolean(chest)))
+        || Boolean(guardian) || Boolean(chest);
+      if (inLabyrinth) markMilestone('labyrinth_accessed', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
+      if (o.rl_policy?.active === true) {
+        if (!rlPolicyWasActive) expMetrics.rl_policy_activations++;
+        rlPolicyWasActive = true;
+        markMilestone('ag_engaged', { day: frame.day, at: utc(t) });
+      }
+      const rlReceiptReason = o.rl_policy?.last_receipt?.reason;
+      const deadGuardian = o.mobs?.some(m => m.prefab === 'minotaur' && m.dead === true);
+      if (deadGuardian || chest || rlReceiptReason === 'guardian_killed' || rlReceiptReason === 'chest_spawned') {
+        markMilestone('ag_killed', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
+      }
+      if (chest?.opened === true) {
+        markMilestone('minotaurchest_looted', { day: frame.day, at: utc(t), looted_prefabs: [] });
+      }
+    }
+    if (frame.day >= dayCap && !expMilestones.ag_killed && !dayCapAbort.triggered) {
+      dayCapAbort = { triggered: true, day: frame.day, at: utc(t) };
+    }
+
     if (guardian) {
+      markMilestone('ag_contact', {
+        day: frame.day, at: utc(t), connected: guardian.guardian_approach === true, stock: expeditionStock(o),
+      });
       frame.guardian = {
         connected: guardian.guardian_approach === true,
         targeting: guardian.targeting_player === true,
@@ -333,15 +558,41 @@ function summarize(rows, tier, replay, onIdle, onSample) {
   }
   const drains = [...flow.values()].sort((a, b) => b.seconds - a.seconds);
   for (const row of drains) row.seconds = seconds(row.seconds);
-  return { execution, drains, milestones, scorecard };
+
+  expMetrics.gold_delay_s = seconds(expMetrics.gold_delay_s);
+  expMetrics.food_crisis_s = seconds(expMetrics.food_crisis_s);
+  expMetrics.light_crisis_s = seconds(expMetrics.light_crisis_s);
+  expMetrics.stalls = execution.idle_over_5s + expMetrics.stall_failures;
+  expMetrics.interventions = execution.manual_takeover_sessions + expMetrics.stop_commands;
+
+  const progression = sanitizeProgression(progressionState);
+  const hasRollback = expMetrics.rollbacks_detected > 0
+    || progression?.is_restored === true
+    || (progression?.rollbacks ?? 0) > 0
+    || progression?.uninterrupted_valid === false;
+  const hasManualTakeover = execution.manual_takeover_sessions > 0;
+  const uninterrupted = !hasRollback && !hasManualTakeover;
+  const expedition = {
+    classification: uninterrupted ? 'uninterrupted' : 'assisted_retry',
+    uninterrupted,
+    has_rollback: hasRollback,
+    has_manual_takeover: hasManualTakeover,
+    progression,
+    milestones: expMilestones,
+    day_15_cap_abort: dayCapAbort,
+    opportunistic_crafts: opportunisticCrafts,
+    metrics: expMetrics,
+  };
+  return { execution, drains, milestones, scorecard, expedition };
 }
 
-export function analyzeTrace({ trace = join(localRoot, 'bridge', 'trace.jsonl'), from, to, offset = 0,
-  tier = 'historical', replay, onIdle, onSample } = {}) {
+export function analyzeTrace({ trace, bridgeDir, from, to, offset = 0,
+  tier = 'historical', replay, onIdle, onSample, progressionState = null, dayCap = 15 } = {}) {
+  const resolvedTrace = resolveTracePath({ trace, bridgeDir });
   const lower = from ? timestamp(from) : -Infinity, upper = to ? timestamp(to) : Infinity;
   if (upper <= lower) throw new Error('Choose an end time later than the start.');
   if (!tiers.includes(tier)) throw new Error('Unknown evaluation tier.');
-  const fd = openSync(trace, 'r');
+  const fd = openSync(resolvedTrace, 'r');
   let out;
   try {
     const size = fstatSync(fd).size;
@@ -357,7 +608,7 @@ export function analyzeTrace({ trace = join(localRoot, 'bridge', 'trace.jsonl'),
       }
     }
     if (replay) out = openSync(replay, 'wx', 0o600);
-    const result = summarize(range(), tier, out, onIdle, onSample);
+    const result = summarize(range(), tier, out, onIdle, onSample, { progressionState, dayCap });
     result.execution.window = window;
     return result;
   } finally {
@@ -369,13 +620,16 @@ export function analyzeTrace({ trace = join(localRoot, 'bridge', 'trace.jsonl'),
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const { values } = parseArgs({ options: {
     trace: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, offset: { type: 'string' },
-    report: { type: 'string' }, replay: { type: 'string' }, tier: { type: 'string' }, help: { type: 'boolean' },
+    report: { type: 'string' }, replay: { type: 'string' }, tier: { type: 'string' },
+    progression: { type: 'string' }, 'day-cap': { type: 'string' }, help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log(`node scripts/behavior-runner.mjs [--trace .local/bridge/trace.jsonl] [--offset BYTE]
+    console.log(`node scripts/behavior-runner.mjs [--trace PATH] [--offset BYTE]
     [--from 2026-12-02T14:33:26Z] [--to 2026-12-02T14:40:24Z] [--tier ${tiers.join('|')}]
-    [--report .local/report.json] [--replay .local/frames.json]
+    [--progression PATH] [--day-cap 15] [--report .local/report.json] [--replay .local/frames.json]
 
+When --trace is omitted, resolves .local/bridge/trace.latest.json if present,
+falling back to .local/bridge/trace.jsonl.
 Use one UTC interval [from, to) per attempt, starting before arming to capture
 task and play ownership. Outputs require new filenames.
 Action OK excludes stop receipts and includes cancellations in the denominator.
@@ -391,9 +645,20 @@ also requires a connected approach. guardian_animation records the first
 visible attack tag. guardian_windup records the first local attack_commit
 for this Guardian in the active encounter or completed history. Neither
 proves contact. Verify paired saves separately.
+Expedition summary scores surface_ready, cave_entry_committed, ruins_entered,
+labyrinth_accessed, ag_contact, ag_engaged, ag_killed, horn_picked_up,
+minotaurchest_looted, yellowstaff_obtained, day_15_cap_abort, opportunistic
+Ruins crafts, crisis/stall metrics, and uninterrupted vs assisted_retry status.
 Tier is an analyst label. Verify independent seed assignments separately.`);
   } else {
-    const report = analyzeTrace({ ...values, offset: Number(values.offset ?? 0) });
+    const progressionState = values.progression ? JSON.parse(readFileSync(values.progression, 'utf8')) : null;
+    const dayCap = values['day-cap'] ? Number(values['day-cap']) : 15;
+    const report = analyzeTrace({
+      ...values,
+      offset: Number(values.offset ?? 0),
+      progressionState,
+      dayCap,
+    });
     const json = JSON.stringify(report, null, 2) + '\n';
     if (values.report) writeFileSync(values.report, json, { flag: 'wx', mode: 0o600 });
     else process.stdout.write(json);

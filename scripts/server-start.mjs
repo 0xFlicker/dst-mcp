@@ -2,13 +2,12 @@
 import { createInterface } from 'node:readline';
 import { startGameServer } from './server-controller.mjs';
 import { progressionOperation } from './server-progression.mjs';
-import { runGuardianArrivalWatch } from './guardian-arrival.mjs';
+import { parseGuardianMode, runGuardianArrivalWatch } from './guardian-arrival.mjs';
 
-const options = process.argv.slice(2);
-if (options.length && (options.length !== 1 || options[0] !== '--guardian-arrival')) throw new Error('Usage: server-start.mjs [--guardian-arrival]');
+const guardianMode = parseGuardianMode(process.argv.slice(2));
 const server = await startGameServer();
-const guardianWatch = options.length ? runGuardianArrivalWatch(server).then(() => true, error => {
-  console.error(`Guardian arrival watch failed: ${error.message}`);
+const guardianWatch = guardianMode ? runGuardianArrivalWatch(server, { mode: guardianMode }).then(() => true, error => {
+  console.error(`Guardian ${guardianMode} watch failed: ${error.message}`);
   return false;
 }) : null;
 server.on('control_error', error => console.error(error.message));
