@@ -2359,7 +2359,8 @@ impl CombatV2ObsTracker {
             let dx = f64::from(h.x) - px_f64;
             let dz = f64::from(h.z) - pz_f64;
             let d_f64 = (dx * dx + dz * dz).sqrt();
-            let (kid, tier) = classify_combat_hazard(&h.prefab, h.is_damaging, h.is_light_source);
+            let (kid, tier, eff_radius, eff_dmg, eff_light_raw, eff_dest) =
+                classify_combat_hazard(h);
             if kid == 12 && d_f64 > 18.0_f64 {
                 continue;
             }
@@ -2370,9 +2371,9 @@ impl CombatV2ObsTracker {
                 continue;
             }
             let is_light = if kid == 10 {
-                h.is_active_or_landed && f64::from(h.radius) > 0.2_f64
+                h.is_active_or_landed && f64::from(eff_radius) > 0.2_f64
             } else {
-                h.is_light_source
+                eff_light_raw
             };
             let within_pickup_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center_3d) <= r35_sq;
             let elevated_out_of_3d = d_f64 <= 3.5_f64 && !within_pickup_3d;
@@ -2388,12 +2389,12 @@ impl CombatV2ObsTracker {
                 within_pickup_3d,
                 vx: h.vx,
                 vz: h.vz,
-                radius: h.radius,
-                is_damaging: h.is_damaging,
+                radius: eff_radius,
+                is_damaging: eff_dmg,
                 is_light_source: is_light,
                 is_active_or_landed: eff_active_or_landed,
                 can_see: eff_can_see,
-                is_destructible: h.is_destructible,
+                is_destructible: eff_dest,
             });
         }
         haz_recs.extend(derived_hazards);
@@ -3425,32 +3426,86 @@ fn combat_unified_anim(anim: &str, sp_id: u8, is_sleeping: bool, tags: &[String]
     }
 }
 
-fn classify_combat_hazard(pref: &str, is_damaging: bool, is_light: bool) -> (u8, u8) {
-    let kid: u8 = match pref {
-        "spider_web_spit" | "spitter_spit" => 0,
-        "monkeyprojectile" => 1,
-        "ruinsnightmare_horn_attack" => 2,
-        "bishop_targeting_fx" => 3,
-        "bishop_charge2_fx" => 4,
-        "rook_charge_lane" => 5,
-        "houndfire" | "fire" => 6,
-        "warningshadow" | "cavein_debris" | "cavein_boulder" => 7,
-        "fissure" | "fissure_lower" | "nightmarefissure" | "nightmarelight" => 8,
-        "spiderden" | "spiderden_2" | "spiderden_3" | "spiderhole" | "dropperweb" | "web_zone" => 9,
-        "lantern" => 10,
-        "torch" => 11,
-        p if matches!(p, "campfire" | "firepit" | "pigtorch" | "wormlight_plant")
-            || p.starts_with("flower_cave")
-            || p.starts_with("mushtree_")
-            || p.starts_with("cavelight") =>
-        {
-            12
+/// Exact 1:1 port of sibling `combat_lua_runtime.lua::H.classify_hazard` (`F-117`),
+/// returning `(kind_id, priority_tier, eff_radius, eff_is_damaging, eff_is_light, eff_is_destructible)`.
+fn classify_combat_hazard(h: &ClientHazardSnap) -> (u8, u8, f32, bool, bool, bool) {
+    let pref = h.prefab.to_ascii_lowercase();
+    let p = pref.as_str();
+    let (kid, eff_r, eff_dmg, eff_lgt, eff_dest): (u8, f32, bool, bool, bool) = match p {
+        // Explicit `T.HAZARD_PREFAB_TABLE` entries (`combat_lua_runtime.lua:1246-1305`):
+        // JSON always supplies explicit `r`, `is_damaging`, `is_light_source`, `is_destructible`.
+        "spider_web_spit"
+        | "spider_web_spit_acidinfused"
+        | "spitter_spit"
+        | "spider_spitter_projectile" => (0, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "monkeyprojectile" => (1, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "ruinsnightmare_horn_attack" => (2, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "bishop_targeting_fx" => (3, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "bishop_charge2_fx" => (4, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "rook_charge_lane" => (5, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "houndfire" | "fire" => (6, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "warningshadow" | "cavein_debris" | "cavein_boulder" => {
+            (7, h.radius, h.is_damaging, h.is_light_source, h.is_destructible)
         }
-        p if p.starts_with("pillar_") => 15,
-        "lava_pond" | "pond" | "oasislake" => 16,
-        _ if is_damaging => 7,
-        _ if is_light => 12,
-        _ => 17,
+        "fissure" | "fissure_lower" | "nightmarefissure" | "nightmarelight" => {
+            (8, h.radius, h.is_damaging, h.is_light_source, h.is_destructible)
+        }
+        "spiderden" | "spiderden_2" | "spiderden_3" | "spiderhole" | "dropperweb" | "web_zone" => {
+            (9, h.radius, h.is_damaging, h.is_light_source, h.is_destructible)
+        }
+        "lantern" => (10, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "torch" => (11, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "flower_cave" | "flower_cave_double" | "flower_cave_triple" => (
+            12,
+            (h.radius * 0.75 - 0.5).max(0.0),
+            h.is_damaging,
+            h.is_light_source,
+            h.is_destructible,
+        ),
+        "campfire" | "firepit" | "pigtorch" | "mushtree_tall" | "mushtree_medium"
+        | "mushtree_small" | "wormlight_plant" | "cavelight" | "cavelight_small"
+        | "cavelight_tiny" => (12, h.radius, h.is_damaging, h.is_light_source, h.is_destructible),
+        "pillar_ruins" | "pillar_cave" | "pillar_cave_rock" | "pillar_cave_flintless"
+        | "pillar_atrium" | "tentacle_pillar" | "tentacle_pillar_hole" | "pigking"
+        | "ancient_altar" | "ancient_altar_broken" | "sacred_chest" => {
+            (15, h.radius, h.is_damaging, h.is_light_source, h.is_destructible)
+        }
+        "lava_pond" | "pond" | "pond_mos" | "pond_cave" | "oasislake" => {
+            (16, h.radius, h.is_damaging, h.is_light_source, h.is_destructible)
+        }
+        // Prefix & flag fallbacks matching `combat_lua_runtime.lua:1541-1572` in exact order:
+        _ if p.starts_with("spiderden") || p.starts_with("dropperweb") => {
+            (9, h.radius, false, false, h.is_destructible)
+        }
+        _ if p.starts_with("flower_cave") => {
+            (12, (h.radius * 0.75 - 0.5).max(0.0), false, true, false)
+        }
+        _ if p.starts_with("pond") || p.starts_with("grotto_pool") => {
+            (16, h.radius, false, false, false)
+        }
+        _ if p.starts_with("pillar_") => (15, h.radius, false, false, false),
+        _ if p.starts_with("statue") || p.starts_with("ruins_statue") || p.starts_with("wall_") => {
+            (14, h.radius, false, false, true)
+        }
+        _ if p.starts_with("evergreen")
+            || p.starts_with("deciduoustree")
+            || p.starts_with("twiggytree")
+            || p.starts_with("marsh_tree")
+            || p.starts_with("rock")
+            || p.starts_with("stalagmite")
+            || p.starts_with("boulder")
+            || p.starts_with("gravestone")
+            || p.starts_with("ruins_rubble_")
+            || p.starts_with("pighouse")
+            || p.starts_with("rabbithouse")
+            || p.starts_with("mermhouse")
+            || p.starts_with("beehive")
+            || p.starts_with("wasphive") =>
+        {
+            (14, h.radius, false, false, true)
+        }
+        _ if h.is_destructible => (14, h.radius, false, false, true),
+        _ => (17, h.radius, h.is_damaging, h.is_light_source, false),
     };
     let tier: u8 = match kid {
         0..=5 | 7 => 0,
@@ -3459,7 +3514,7 @@ fn classify_combat_hazard(pref: &str, is_damaging: bool, is_light: bool) -> (u8,
         9 | 12 => 3,
         _ => 4,
     };
-    (kid, tier)
+    (kid, tier, eff_r, eff_dmg, eff_lgt, eff_dest)
 }
 
 fn is_meat_aggro_prefab(prefab: &str) -> bool {

@@ -6937,3 +6937,231 @@ fn test_f113_and_f114_r18_offset_child_emitter_darkness_and_unlit_torch_no_phant
         }
     }
 }
+
+#[test]
+fn test_f117_r20_verified_light_owners_combat_lua_parity_at_10u_and_20u() {
+    let combat_rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+    if !combat_rt_path.is_file() {
+        skip_or_fail_live("F-117 Combat Lua differential test: sibling combat_lua_runtime.lua absent");
+        return;
+    }
+
+    let lua = create_isolated_client_lua().unwrap();
+    let rt_bytes = std::fs::read(&combat_rt_path).unwrap();
+    let rt_mod: mlua::Table = lua
+        .load(&rt_bytes)
+        .set_name("combat_lua_runtime.lua")
+        .set_mode(mlua::ChunkMode::Text)
+        .eval()
+        .unwrap();
+    let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+
+    // Every prefab covered by `sim_bridge::is_verified_light_owner_prefab` with expected
+    // Combat `kind_id` and whether it is present at `10u` and `20u` in unmodified sibling Lua:
+    let all_light_owners: &[(&str, u8, bool, bool)] = &[
+        ("lantern", 10, true, true),
+        ("torch", 11, true, true),
+        ("campfire", 12, true, false),
+        ("firepit", 12, true, false),
+        ("pigtorch", 12, true, false),
+        ("flower_cave", 12, true, false),
+        ("flower_cave_double", 12, true, false),
+        ("flower_cave_triple", 12, true, false),
+        ("mushtree_tall", 12, true, false),
+        ("mushtree_medium", 12, true, false),
+        ("mushtree_small", 12, true, false),
+        ("wormlight_plant", 12, true, false),
+        ("cavelight", 12, true, false),
+        ("cavelight_small", 12, true, false),
+        ("cavelight_tiny", 12, true, false),
+        ("fissure", 8, true, true),
+        ("fissure_lower", 8, true, true),
+        ("nightmarefissure", 8, true, true),
+        ("nightmarelight", 8, true, true),
+        ("lava_pond", 16, true, false),
+        ("coldfire", 17, true, true),
+        ("coldfirepit", 17, true, true),
+        ("nightlight", 17, true, true),
+        ("deluxe_firepit", 17, true, true),
+        ("cotl_tabernacle_level1", 17, true, true),
+        ("cotl_tabernacle_level2", 17, true, true),
+        ("cotl_tabernacle_level3", 17, true, true),
+        ("mushlight", 17, true, true),
+        ("mushroom_light", 17, true, true),
+        ("mushroom_light2", 17, true, true),
+        ("dragonflyfurnace", 17, true, true),
+        ("endothermic_fire", 17, true, true),
+        ("endothermic_firepit", 17, true, true),
+        ("minerhat", 17, true, true),
+        ("molehat", 17, true, true),
+        ("pumpkin_lantern", 17, true, true),
+        ("yellowamulet", 17, true, true),
+        ("redlantern", 17, true, true),
+        ("lighter", 17, true, true),
+        ("starstaff_light", 17, true, true),
+        ("stafflight", 17, true, true),
+        ("staffcoldlight", 17, true, true),
+        ("yellowstaff_light", 17, true, true),
+        ("opalstaff_light", 17, true, true),
+        ("fireflies", 17, true, true),
+    ];
+
+    let check_view_parity = |label: &str, view: &ZeroCheatView, expected_kid: u8, expected_present: bool| {
+        let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+        view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(
+            obs_r[613],
+            f32::from(expected_present),
+            "F-117 {label}: unexpected hazard presence"
+        );
+        if expected_present {
+            assert_eq!(
+                obs_r[613 + 1],
+                f32::from(expected_kid),
+                "F-117 {label}: expected kind {expected_kid}, got {}",
+                obs_r[613 + 1]
+            );
+            assert_eq!(obs_r[613 + 9], 1.0, "F-117 {label}: expected is_light_source=1");
+        }
+
+        let opts = lua.create_table().unwrap();
+        opts.set("live_craft_guard", false).unwrap();
+        let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_combat_frame_json(&[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+
+        let mut max_abs_diff = 0.0_f64;
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+            let diff = (lv - f64::from(rv)).abs();
+            if diff > max_abs_diff {
+                max_abs_diff = diff;
+            }
+            assert!(
+                diff < 1e-6,
+                "F-117 {label}: obs[{i}] mismatch rust={rv} lua={lv} (diff={diff})"
+            );
+        }
+        assert!(max_abs_diff < 1e-6, "F-117 {label}: max_abs_diff={max_abs_diff}");
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+            assert_eq!(lv, rv, "F-117 {label}: verb_mask[{i}] mismatch rust={rv} lua={lv}");
+        }
+    };
+
+    for &(prefab, exp_kid, present_10, present_20) in all_light_owners {
+        for (dist_x, exp_present) in [(10.0_f32, present_10), (20.0_f32, present_20)] {
+            let mut view = ZeroCheatView::default();
+            view.world.sim_t = 1.0;
+            view.world.tick = 30;
+            view.player.in_light = true;
+            view.player.light_val = 0.8;
+            view.hazards.push(ClientHazardSnap {
+                guid: Guid(950),
+                prefab: prefab.to_owned(),
+                x: dist_x,
+                y: 0.0,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                radius: 4.0,
+                is_damaging: false,
+                is_light_source: true,
+                is_active_or_landed: true,
+                is_interactable: false,
+                is_destructible: false,
+                can_see: true,
+            });
+            check_view_parity(&format!("{prefab}@{dist_x}u"), &view, exp_kid, exp_present);
+        }
+    }
+
+    // End-to-end real Simulation extraction parity for child-lit `redlantern`, `mushlight`,
+    // `dragonflyfurnace`, and `pigtorch` control at BOTH `10u` and `20u`!
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-117 real-Simulation child-lit light-owner check: DST scripts.zip not found");
+        return;
+    };
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 2017, None)
+            .unwrap();
+    sim.step_tick().unwrap();
+
+    for &(prefab, exp_kid, present_10, present_20) in &[
+        ("redlantern", 17u8, true, true),
+        ("mushlight", 17u8, true, true),
+        ("dragonflyfurnace", 17u8, true, true),
+        ("pigtorch", 12u8, true, false),
+    ] {
+        for (dist_x, exp_present) in [(10.0_f32, present_10), (20.0_f32, present_20)] {
+            let g: u32 = sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local pref, dx = ...
+                    ThePlayer.Transform:SetPosition(0.0, 0.0, 0.0)
+                    local ent = CreateEntity()
+                    ent.prefab = pref
+                    ent.entity:SetPrefabName(pref)
+                    ent.entity:AddTransform()
+                    ent.entity:AddNetwork()
+                    ent.Transform:SetPosition(dx, 0.0, 0.0)
+                    local fx = CreateEntity()
+                    fx.prefab = "firefx_light"
+                    fx.entity:SetPrefabName("firefx_light")
+                    fx.entity:AddTransform()
+                    fx.entity:SetParent(ent.entity)
+                    fx.Transform:SetPosition(0.0, 0.0, 0.0)
+                    local l = fx.entity:AddLight()
+                    l:SetRadius(4.0)
+                    l:SetFalloff(0.7)
+                    l:SetIntensity(0.8)
+                    l:SetColour(1.0, 0.85, 0.6)
+                    l:Enable(true)
+                    return ent.GUID
+                    "#,
+                )
+                .call((prefab, f64::from(dist_x)))
+                .unwrap();
+            sim.step_tick().unwrap();
+            let extracted = extract_zero_cheat_view(&sim, pg).unwrap();
+            let h_snap = extracted
+                .hazards
+                .iter()
+                .find(|h| h.guid == Guid(g))
+                .unwrap_or_else(|| {
+                    panic!("F-117 bridge: child-lit {prefab}@{dist_x}u must enter hazards")
+                })
+                .clone();
+
+            let mut probe = ZeroCheatView::default();
+            probe.world.sim_t = 1.0;
+            probe.world.tick = 30;
+            probe.player.in_light = true;
+            probe.player.light_val = 0.8;
+            probe.hazards.push(h_snap);
+            check_view_parity(
+                &format!("bridge_{prefab}@{dist_x}u"),
+                &probe,
+                exp_kid,
+                exp_present,
+            );
+
+            // Clean up entity before spawning next prefab so each probe stays isolated.
+            sim.host()
+                .lua()
+                .load("local g = ...; if Ents[g] then Ents[g]:Remove() end")
+                .call::<()>(g)
+                .unwrap();
+            sim.step_tick().unwrap();
+        }
+    }
+}
