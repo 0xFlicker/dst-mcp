@@ -421,22 +421,27 @@ local function eval_shadow_retarget(frame, mode, verb, slot_guids)
                     -- Never tunnel-vision a distant shadow if another active mob is close or swinging.
                     if d <= 7.0 or (is_attacking and d <= 9.0) then return nil end
                 else
-                    local bait_r = (pr == "crawlinghorror" or pr == "crawlingnightmare") and 3.4 or 3.8
-                    -- Once any hostile shadow is already in bait range or swinging, yield immediately to
-                    -- the neural combat policy so it dodges the windup and counter-strikes cleanly.
-                    if is_attacking or d <= bait_r then return nil end
+                    -- Yield immediately once ANY hostile shadow winds up (atk_pre/atk) so the neural
+                    -- policy dodges the swing and counter-strikes cleanly; before windup (including
+                    -- right after a nearby teleport/appear), attack straight through for the free hit!
+                    if is_attacking then return nil end
                     if m.can_hit == true and m.can_see == true and not m.noattack and not m.invisible
                         and d <= 22.0 and d < best_d
                         and not should_block_web_chase(hazards, px, pz, mx, mz, on_web) then
                         local light_ok = (not dark_shard) or has_mobile_light
                         if not light_ok then
-                            local step = math.max(0.0, d - bait_r)
-                            local ax = px + (mx - px) * (step / d)
-                            local az = pz + (mz - pz) * (step / d)
-                            local midx = (px + ax) * 0.5
-                            local midz = (pz + az) * 0.5
-                            light_ok = point_has_active_light(hazards, ax, az)
-                                and point_has_active_light(hazards, midx, midz)
+                            local melee_stop = 2.2
+                            if d <= melee_stop then
+                                light_ok = p.in_light == true or point_has_active_light(hazards, px, pz)
+                            else
+                                local step = d - melee_stop
+                                local ax = px + (mx - px) * (step / d)
+                                local az = pz + (mz - pz) * (step / d)
+                                local midx = (px + ax) * 0.5
+                                local midz = (pz + az) * 0.5
+                                light_ok = point_has_active_light(hazards, ax, az)
+                                    and point_has_active_light(hazards, midx, midz)
+                            end
                         end
                         if light_ok then
                             best_m, best_d, best_idx = m, d, idx

@@ -1485,12 +1485,18 @@ local dark_tp_frame = {
 }
 assert(ctrl_mod.eval_shadow_retarget(dark_tp_frame, "defend_only", 0, { "7003" }) == nil, "Must stay inside dropped lantern light instead of chasing shadow into Charlie darkness")
 
--- Once Wilson closes within bait range (<= 3.4u crawler / <= 3.8u terrorbeak) or shadow starts atk_pre, yield back to neural policy!
+-- Nearby teleport (<= 3.2u) BEFORE windup MUST still attack straight through for the free hit!
 hostile_tp_frame.mobs[1].x = 3.2
-assert(ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" }) == nil, "Must yield to neural policy inside 3.4u bait range so it dodges & counter-hits")
-hostile_tp_frame.mobs[1].x = 8.0
+local sv_near, sid_near = ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" })
+assert(sv_near == 20 and sid_near == "7002", "Must attack a hostile shadow that teleports nearby before it winds up (free hit)")
+-- Nearby teleport inside dropped lantern light (3.2u) in dark caves MUST also take the free hit!
+dark_tp_frame.mobs[1].x = 3.2
+local sv_dnear, sid_dnear = ctrl_mod.eval_shadow_retarget(dark_tp_frame, "defend_only", 0, { "7003" })
+assert(sv_dnear == 20 and sid_dnear == "7003", "Must attack a hostile shadow that teleports nearby inside dropped lantern light")
+-- Once shadow starts winding up (atk_pre/atk), yield immediately back to neural policy so Wilson dodges & counter-strikes!
+hostile_tp_frame.mobs[1].x = 3.2
 hostile_tp_frame.mobs[1].anim = "atk_pre"
-assert(ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" }) == nil, "Must yield to neural policy once shadow winds up atk_pre")
+assert(ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" }) == nil, "Must yield immediately to neural policy once shadow winds up atk_pre")
 
 -- Must NOT tunnel-vision a distant shadow when a non-shadow threat is within 7u!
 hostile_tp_frame.mobs[1].anim = "walk_loop"
