@@ -1889,10 +1889,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
     // Every leg still needs fresh native visibility or a witnessed graph edge.
     const held = list(navigation?.destinations).find(entry => entry.need === need)
       ?? (!list(navigation?.destinations).length && memory.return_target?.kind === 'frontier' ? memory.return_target : null);
+    const heldBonus = held?.kind === 'frontier' && activeMapPrediction?.ranked_frontiers?.length
+      ? lookupFrontierBonus(activeMapPrediction, held) : 0;
+    const bestFrontierBonus = activeMapPrediction?.ranked_frontiers?.length
+      ? Math.max(0, ...frontiers.map(c => lookupFrontierBonus(activeMapPrediction, c))) : 0;
     const mapOverridesHeld = Boolean(
       goal.type === 'find_poi' && held?.kind === 'frontier' && activeMapPrediction?.ranked_frontiers?.length
-      && lookupFrontierBonus(activeMapPrediction, held) < 12
-      && frontiers.some(c => lookupFrontierBonus(activeMapPrediction, c) >= 24),
+      && (
+        (heldBonus < 12 && bestFrontierBonus >= 24)
+        || (bestFrontierBonus >= Math.max(24, heldBonus * 1.6))
+        || (distance(held, origin) > 96 && bestFrontierBonus > heldBonus + 8)
+      ),
     );
     // Rerank a cave fork when another outing has left the survey behind,
     // or a moving fog edge now leads the lichen search toward visible stairs.
@@ -3030,7 +3037,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
       && item.hunger_value > 0 && item.prefab !== 'monstermeat' && !(item.health_value < 0))
   );
   if (hungry(observation, 35) && !hungryForPackedFood && !carriedFoodHunger(observation) && !hasCaveFallbackRations) {
-    if (goal.type !== 'forage_near_stairs') return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
+    if (goal.type !== 'forage_near_stairs') {
+      const caveGuided = observation.world?.shard === 'caves' && (goal.type === 'travel' || goal.type === 'find_poi');
+      const localFood = caveGuided ? collectFood('Hunger is low; collect nearby food before continuing.', false) : null;
+      if (localFood) return foodOuting(localFood);
+      if (!caveGuided) return foodOuting(collectFood('Hunger is low; collect food before continuing.', true));
+    }
   }
   const transmutation = !passing && meatTransmutation(observation, recipes);
   if (transmutation) return transmutation;

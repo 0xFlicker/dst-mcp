@@ -6244,4 +6244,43 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   const looseMeat = addItem(beardState, 'meat', { count: 3, can_eat: true, hunger_value: 25, sanity_value: -10, perish_percent: 0.5 });
   const stowPlan = planSurvival(beardState, goal, createSurvivalMemory(beardState, goal));
   assert.deepEqual(stowPlan.command, { verb: 'beard_transfer', args: { direction: 'store', item_id: looseMeat.item_id } });
+
+  // Stale held frontier in find_poi must be overridden when another frontier has >=1.6x MapUNet score (even if held bonus >= 12).
+  const heldState = caveScoutState();
+  heldState.fog_frontiers = [
+    { x: 25, z: 0, native_route: true },
+    { x: -25, z: 0, native_route: true },
+  ];
+  const heldNav = {
+    ...createNavigation(),
+    last: 1,
+    nodes: [{ id: 1, x: 0, z: 0 }, { id: 2, x: 25, z: 0 }, { id: 3, x: -25, z: 0 }],
+    edges: [[1, 2], [1, 3]],
+    frontiers: [{ x: 25, z: 0, anchor: 1 }, { x: -25, z: 0, anchor: 1 }],
+    destinations: [{ need: 'biome_ruins_all', kind: 'frontier', x: -25, z: 0, anchor: 1 }],
+  };
+  const heldMem = {
+    ...createSurvivalMemory(heldState, goal, heldNav),
+    map_prediction: {
+      need: 'biome_ruins_all',
+      prediction: {
+        max_fog_prob: 0.80,
+        ranked_frontiers: [
+          { x: 25, z: 0, score: 0.12 },
+          { x: -25, z: 0, score: 0.03 }, // bonus ~14 (>= 12), but 4x weaker than (25, 0)!
+        ],
+      },
+    },
+  };
+  const overridePlan = planSurvival(heldState, goal, heldMem);
+  assert.equal(overridePlan.command?.verb, 'move_to');
+  assert.equal(overridePlan.command?.args?.x, 25, 'Should override stale held frontier when new frontier has >=1.6x MapUNet score');
+
+  // Explicit Caves travel at low hunger with no visible food must keep following waypoints instead of wandering blindly.
+  const travelState = caveScoutState();
+  travelState.player.hunger.current = 12;
+  const travelGoal = { type: 'travel', waypoints: [{ x: 20, z: 0 }] };
+  const travelPlan = planSurvival(travelState, travelGoal, createSurvivalMemory(travelState, travelGoal));
+  assert.equal(travelPlan.command?.verb, 'move_to');
+  assert.equal(travelPlan.command?.args?.x, 20, 'Caves travel must not hijack into blind food exploration when no local food is visible');
 });
