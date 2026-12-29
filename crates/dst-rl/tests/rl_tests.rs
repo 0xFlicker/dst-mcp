@@ -4703,3 +4703,153 @@ fn test_f098_r9_ag_attack_selectors_share_f64_30u_cutoff_with_obs_masks_and_lua(
         );
     }
 }
+
+#[test]
+fn test_f100_and_f101_r10_ag_rpc_d2_near_tie_and_stable_distance_obs_slot_parity_vs_lua() {
+    let make_ent = |prefab: &str, guid: u32, x: f32| ClientEntitySnap {
+        guid: Guid(guid),
+        prefab: prefab.to_owned(),
+        x,
+        y: 0.0,
+        z: 0.0,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 0.5,
+        anim: "idle".to_owned(),
+        anim_frame: 0,
+        tags: vec!["hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    };
+
+    // Part 1 (F-100): Player at `x = -2^-25`, GUID 1 at `x = +1`, GUID 2 at `x = -1`.
+    // `|d2(1) - d2(2)| ≈ 1.19209e-7 <= 1e-6` -> sibling `ag_host.lua:219-223,599-610` treats them
+    // as tied and selects lower GUID (`Guid(1)`) regardless of input order across verbs 2, 3, 16!
+    let near_tie_px: f32 = -2.0_f32.powi(-25);
+    let d2_pos = (1.0_f64 - f64::from(near_tie_px)).powi(2);
+    let d2_neg = (-1.0_f64 - f64::from(near_tie_px)).powi(2);
+    assert!(
+        d2_neg < d2_pos && (d2_pos - d2_neg) <= 1e-6_f64,
+        "expected near-tie within 1e-6 squared distance, got diff={}",
+        d2_pos - d2_neg
+    );
+
+    for (prefab, verb, in_mobs) in [
+        ("spider_dropper", 16u8, true),
+        ("terrorbeak", 2u8, false),
+        ("crawlinghorror", 3u8, false),
+    ] {
+        for reversed in [false, true] {
+            let mut view = ZeroCheatView::default();
+            view.player.x = near_tie_px;
+            view.player.z = 0.0;
+            let ents = if reversed {
+                vec![make_ent(prefab, 2, -1.0), make_ent(prefab, 1, 1.0)]
+            } else {
+                vec![make_ent(prefab, 1, 1.0), make_ent(prefab, 2, -1.0)]
+            };
+            if in_mobs {
+                view.mobs = ents;
+            } else {
+                view.shadows = ents;
+            }
+            let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+            assert_eq!(rpcs.len(), 1);
+            assert!(
+                matches!(
+                    &rpcs[0],
+                    ClientRpc::LeftClick { action, target: Some(Guid(1)), .. } if action == "ATTACK"
+                ),
+                "F-100 ({prefab}, reversed={reversed}): expected Guid(1) under 1e-6 d2 near-tie, got {rpcs:?}"
+            );
+        }
+    }
+
+    // Part 2 (F-101): Equal-distance reversed-GUID shadows & spiders (`Guid(2)` at `x = +1` before
+    // `Guid(1)` at `x = -1`, player at origin): observation sorting MUST stay stable distance-only
+    // so slot 0 keeps `+0.04` (`+1/25`) and slot 1 keeps `-0.04` (`-1/25`), matching unmodified
+    // sibling `ag_lua_runtime.lua:1717-1723,2119-2125` 100%, while RPC still selects `Guid(1)`!
+    let rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+    for (prefab, verb, slot0_idx, stride, in_mobs) in [
+        ("terrorbeak", 2u8, 95usize, 9usize, false),
+        ("spider_dropper", 16u8, 172usize, 6usize, true),
+    ] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.x = 0.0;
+        view.player.z = 0.0;
+        view.player.hands = Some("hambat".to_owned());
+        view.player.hands_pct = 1.0;
+        view.player.inv.hambat_cnt = 1;
+        view.player.inv.hambat_pct = 1.0;
+        let ents = vec![make_ent(prefab, 2, 1.0), make_ent(prefab, 1, -1.0)];
+        if in_mobs {
+            view.mobs = ents;
+        } else {
+            view.shadows = ents;
+        }
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert!(
+            (obs_r[slot0_idx + 1] - 0.04).abs() < 1e-6,
+            "F-101 ({prefab}): slot 0 must preserve input order (+0.04), got {}",
+            obs_r[slot0_idx + 1]
+        );
+        assert!(
+            (obs_r[slot0_idx + stride + 1] + 0.04).abs() < 1e-6,
+            "F-101 ({prefab}): slot 1 must preserve input order (-0.04), got {}",
+            obs_r[slot0_idx + stride + 1]
+        );
+
+        // RPC tie-breaking remains independent and picks lower GUID (`Guid(1)`).
+        let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+        assert!(matches!(
+            &rpcs[0],
+            ClientRpc::LeftClick { action, target: Some(Guid(1)), .. } if action == "ATTACK"
+        ));
+
+        if rt_path.is_file() {
+            let lua = create_isolated_client_lua().unwrap();
+            let src = std::fs::read_to_string(&rt_path).unwrap();
+            let rt: mlua::Table = lua
+                .load(&src)
+                .set_name("ag_lua_runtime.lua")
+                .eval()
+                .unwrap();
+            let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+            let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+            let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+            let fj = view.to_ag_frame_json("f101_r10", &[]);
+            let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+            let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+            let obs_l: mlua::Table = res.get("obs").unwrap();
+            let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+            for (i, &rv) in obs_r.iter().enumerate() {
+                let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+                assert!(
+                    (lv - f64::from(rv)).abs() < 1e-4,
+                    "F-101 ({prefab}) obs[{i}] mismatch: rust={rv} lua={lv}"
+                );
+            }
+            for (i, &rv) in vm_r.iter().enumerate() {
+                let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+                assert_eq!(lv, rv, "F-101 ({prefab}) vm[{i}] mismatch: rust={rv} lua={lv}");
+            }
+        } else {
+            skip_or_fail_live("F-101 R10 stable obs sort check: sibling ag_lua_runtime.lua absent");
+        }
+    }
+}

@@ -2854,14 +2854,24 @@ mod tests {
                 let pc = p.get_position(cyl);
                 let p1 = p.get_position(s1);
                 let p2 = p.get_position(s2);
+                let r_cyl = (pc.x - base_x).hypot(pc.z);
+                let r_s1 = (p1.x - base_x).hypot(p1.z);
+                let r_s2 = (p2.x - base_x).hypot(p2.z);
+                // Nominal bases are cyl=0.0, s1=1.0, s2=1.01 (0.01 sphere-to-sphere spacing).
+                // Under g=-40 over a 1/60s substep (0.01111u gravity drop), 2 Gauss-Seidel passes
+                // on a top-down 3-body equal-mass stack converge to s1=1.0 and s2-s1 ≈ 0.005
+                // (pairwise penetration <= 0.006u, strictly positive and non-inverted), while
+                // Bullet3 ERP=0.2 settles within <= 0.003u ground penetration and <= 0.006u
+                // pairwise compression. All three bodies must stay within 1e-3 radial XZ (`F-102`).
                 assert!(
-                    pc.y.abs() <= 0.01
-                        && (p1.y - 1.0).abs() <= 0.015
-                        && (p2.y - 1.01).abs() <= 0.02
-                        && (pc.x - base_x).abs() <= 0.01
-                        && (p1.x - base_x).abs() <= 0.01
-                        && (p2.x - base_x).abs() <= 0.01,
-                    "{label}: tick {t} {name} mixed cyl+2*tiny-sph ejected: cyl={pc:?} s1={p1:?} s2={p2:?}"
+                    pc.y.abs() <= 0.003
+                        && (p1.y - (pc.y + 1.0)).abs() <= 0.006
+                        && (p2.y - p1.y) >= 0.004
+                        && (p2.y - p1.y) <= 0.014
+                        && r_cyl <= 1e-3
+                        && r_s1 <= 1e-3
+                        && r_s2 <= 1e-3,
+                    "{label}: tick {t} {name} mixed cyl+2*tiny-sph failed vertical/radial bounds: cyl={pc:?} s1={p1:?} s2={p2:?} radial=({r_cyl},{r_s1},{r_s2})"
                 );
             }
         }

@@ -39,13 +39,35 @@ pub const CLEARANCE_MAX_DIST: f32 = 12.0;
 
 pub(crate) type RankedEntityList<'a> = Vec<(&'a ClientEntitySnap, f64)>;
 
+/// Exact IEEE-754 `f64` squared Euclidean XZ distance matching Lua `(ax - bx)^2 + (az - bz)^2`
+/// (`F-100`).
+#[inline]
+fn dist_sq_xz_f64(ax: f32, az: f32, bx: f32, bz: f32) -> f64 {
+    let dx = f64::from(ax) - f64::from(bx);
+    let dz = f64::from(az) - f64::from(bz);
+    dx * dx + dz * dz
+}
+
 /// Exact IEEE-754 `f64` Euclidean XZ distance matching Lua `math.sqrt((ax - bx)^2 + (az - bz)^2)`
 /// (`F-013`, `F-083`, `F-087`, `F-092`).
 #[inline]
 fn dist_xz_f64(ax: f32, az: f32, bx: f32, bz: f32) -> f64 {
-    let dx = f64::from(ax) - f64::from(bx);
-    let dz = f64::from(az) - f64::from(bz);
-    (dx * dx + dz * dz).sqrt()
+    dist_sq_xz_f64(ax, az, bx, bz).sqrt()
+}
+
+/// Order-independent nearest-target tie-breaker matching sibling `ag_host.lua:219-223,599-610`
+/// (`F-100`): finds `min_d2` across eligible candidates, then selects the lowest GUID among all
+/// candidates whose squared distance is within `1e-6` of `min_d2`.
+fn select_nearest_with_d2_tiebreak<'a, T>(
+    candidates: &[(&'a T, f64)],
+    guid_of: impl Fn(&T) -> u32,
+) -> Option<&'a T> {
+    let min_d2 = candidates.iter().map(|&(_, d2)| d2).min_by(f64::total_cmp)?;
+    candidates
+        .iter()
+        .filter(|&&(_, d2)| (d2 - min_d2) <= 1e-6_f64)
+        .min_by_key(|&&(ent, _)| guid_of(ent))
+        .map(|&(ent, _)| ent)
 }
 
 /// One client-visible item entry in Wilson's own replicated inventory.
@@ -709,12 +731,12 @@ impl ZeroCheatView {
     }
 
     /// Canonical `ag_v2` visible shadows (`<= 30.0u`) and `spider_dropper` mobs (`<= 30.0u`,
-    /// deduplicated across `shadows` and `mobs`), computed in exact `f64` and sorted by
-    /// `(dist_f64, guid)` (`F-012`, `F-098`).
+    /// deduplicated across `shadows` and `mobs`), computed in exact `f64` and sorted stably by
+    /// distance only (`F-012`, `F-098`, `F-101`).
     ///
-    /// Shared identically by [`AgV2ObsTracker::encode_frame`] and
-    /// [`ZeroCheatView::resolve_ag_attack_target`] so AG observation slots, verb masks, and RPC
-    /// target selection never disagree at the 30.0-unit boundary.
+    /// Preserves stable distance-only ordering matching `to_ag_frame_json` and sibling
+    /// `ag_lua_runtime.lua:1717-1723,2119-2125`, while keeping RPC near-tie GUID selection
+    /// separate in [`ZeroCheatView::resolve_ag_attack_target`].
     pub(crate) fn ag_visible_shadows_and_spiders(
         &self,
     ) -> (RankedEntityList<'_>, RankedEntityList<'_>) {
@@ -751,14 +773,17 @@ impl ZeroCheatView {
                 }
             }
         }
-        sh_recs.sort_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)));
-        spdr_recs.sort_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)));
+        // F-101: Stable distance-only sort matching `ag_lua_runtime.lua:1717-1723,2119-2125`.
+        sh_recs.sort_by(|(_, da), (_, db)| da.total_cmp(db));
+        spdr_recs.sort_by(|(_, da), (_, db)| da.total_cmp(db));
         (sh_recs, spdr_recs)
     }
 
     /// Resolves the canonical AG attack target for verbs `1` (`ATTACK_AG`), `2` (`ATTACK_BEAK`),
-    /// `3` (`ATTACK_CRAWLER`), and `16` (`ATTACK_SPIDER`) using the exact same `f64` range cutoffs
-    /// (`48.0u` Guardian, `30.0u` shadows/spiders) and ordering as [`AgV2ObsTracker`] (`F-098`).
+    /// `3` (`ATTACK_CRAWLER`), and `16` (`ATTACK_SPIDER`) using the exact `f64` range cutoffs
+    /// (`48.0u` Guardian, `30.0u` shadows/spiders) shared with [`AgV2ObsTracker`] (`F-098`) and
+    /// sibling `ag_host.lua:219-223,599-610`'s `1e-6` squared-distance tolerance + lower-GUID
+    /// tie-break (`F-100`).
     pub fn resolve_ag_attack_target(&self, verb: u8) -> Option<&ClientEntitySnap> {
         let p = &self.player;
         match verb {
@@ -769,35 +794,47 @@ impl ZeroCheatView {
             }),
             2 => {
                 let (sh_recs, _) = self.ag_visible_shadows_and_spiders();
-                sh_recs.into_iter().find_map(|(s, _)| {
-                    (entity_can_attack_canonical(s)
-                        && matches!(
-                            s.prefab.as_str(),
-                            "terrorbeak" | "ruinsnightmare" | "nightmarebeak"
-                        ))
-                    .then_some(s)
-                })
+                let candidates: Vec<(&ClientEntitySnap, f64)> = sh_recs
+                    .into_iter()
+                    .filter(|&(s, _)| {
+                        entity_can_attack_canonical(s)
+                            && matches!(
+                                s.prefab.as_str(),
+                                "terrorbeak" | "ruinsnightmare" | "nightmarebeak"
+                            )
+                    })
+                    .map(|(s, _)| (s, dist_sq_xz_f64(s.x, s.z, p.x, p.z)))
+                    .collect();
+                select_nearest_with_d2_tiebreak(&candidates, |s| s.guid.0)
             }
             3 => {
                 let (sh_recs, _) = self.ag_visible_shadows_and_spiders();
-                sh_recs.into_iter().find_map(|(s, _)| {
-                    (entity_can_attack_canonical(s)
-                        && matches!(s.prefab.as_str(), "crawlinghorror" | "crawlingnightmare"))
-                    .then_some(s)
-                })
+                let candidates: Vec<(&ClientEntitySnap, f64)> = sh_recs
+                    .into_iter()
+                    .filter(|&(s, _)| {
+                        entity_can_attack_canonical(s)
+                            && matches!(s.prefab.as_str(), "crawlinghorror" | "crawlingnightmare")
+                    })
+                    .map(|(s, _)| (s, dist_sq_xz_f64(s.x, s.z, p.x, p.z)))
+                    .collect();
+                select_nearest_with_d2_tiebreak(&candidates, |s| s.guid.0)
             }
             16 => {
                 let (_, spdr_recs) = self.ag_visible_shadows_and_spiders();
-                spdr_recs
+                let candidates: Vec<(&ClientEntitySnap, f64)> = spdr_recs
                     .into_iter()
-                    .find_map(|(s, _)| entity_can_attack_canonical(s).then_some(s))
+                    .filter(|&(s, _)| entity_can_attack_canonical(s))
+                    .map(|(s, _)| (s, dist_sq_xz_f64(s.x, s.z, p.x, p.z)))
+                    .collect();
+                select_nearest_with_d2_tiebreak(&candidates, |s| s.guid.0)
             }
             _ => None,
         }
     }
 
     /// Resolves the nearest visible pickupable ground hazard (`lantern` or `torch`) within
-    /// `max_dist` (in exact `f64`, tie-broken by GUID) matching observation masks (`F-098`).
+    /// `max_dist` (in exact `f64`, with `ag_host.lua` `1e-6` squared-distance tolerance +
+    /// lower-GUID tie-break) matching observation masks (`F-098`, `F-100`).
     pub fn resolve_pickup_hazard(
         &self,
         prefab: &str,
@@ -805,7 +842,8 @@ impl ZeroCheatView {
         require_landed: bool,
     ) -> Option<&ClientHazardSnap> {
         let p = &self.player;
-        self.hazards
+        let candidates: Vec<(&ClientHazardSnap, f64)> = self
+            .hazards
             .iter()
             .filter(|h| {
                 h.can_see
@@ -813,11 +851,11 @@ impl ZeroCheatView {
                     && (!require_landed || h.is_active_or_landed)
             })
             .filter_map(|h| {
-                let d = dist_xz_f64(h.x, h.z, p.x, p.z);
-                (d <= max_dist).then_some((h, d))
+                let d2 = dist_sq_xz_f64(h.x, h.z, p.x, p.z);
+                (d2.sqrt() <= max_dist).then_some((h, d2))
             })
-            .min_by(|(a, da), (b, db)| da.total_cmp(db).then_with(|| a.guid.0.cmp(&b.guid.0)))
-            .map(|(h, _)| h)
+            .collect();
+        select_nearest_with_d2_tiebreak(&candidates, |h| h.guid.0)
     }
 
     /// Resolves a visible `minotaurchest` within `<= 2.8u` (`f64`) matching AG verb 17 (`F-098`).
