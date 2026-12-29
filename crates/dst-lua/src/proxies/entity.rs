@@ -507,6 +507,7 @@ impl UserData for EntityProxy {
                 let pos = st.entities.world_position(this.guid);
                 let mut emitter = LightEmitter::new(this.guid);
                 emitter.pos = pos;
+                emitter.enabled = true;
                 st.lights.upsert_emitter(emitter);
                 if let Some(rec) = st.entities.get_mut(this.guid) {
                     rec.has_light = true;

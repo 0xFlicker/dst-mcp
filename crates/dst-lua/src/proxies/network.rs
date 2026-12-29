@@ -241,6 +241,7 @@ pub fn register_network_proxies(lua: &Lua, state: &Rc<RefCell<HostState>>) -> ml
             "AnnounceResurrect",
             "AnnounceVoteResult",
             "Say",
+            "Talker",
             "DiceRoll",
             "Disconnect",
             "SetIsWorldSaving",

@@ -92,6 +92,9 @@ pub struct HostState {
     pub persistent_strings: FxHashMap<String, String>,
     pub log_lines: Vec<String>,
     pub pending_events: Vec<(Guid, String)>,
+    /// Scoped pre-impact velocity override active during `OnPhysicsCollision` when
+    /// `lifetime_in_frames == 1` (live `#17` §5.4: `minotaur`/`rook` pillar-charge `v^2 >= 42`).
+    pub collision_vel_override: Option<(Guid, Vec3, Guid, Vec3)>,
 }
 
 impl HostState {
@@ -130,6 +133,7 @@ impl HostState {
             persistent_strings: FxHashMap::default(),
             log_lines: Vec::new(),
             pending_events: Vec::new(),
+            collision_vel_override: None,
         }
     }
 
@@ -164,6 +168,7 @@ impl HostState {
             persistent_strings: FxHashMap::default(),
             log_lines: Vec::new(),
             pending_events: Vec::new(),
+            collision_vel_override: None,
         }
     }
 
@@ -652,23 +657,41 @@ impl DstLuaHost {
     }
 
     /// Dispatches one [`ContactEvent`] to Lua `OnPhysicsCollision(guid1, guid2, ...)`.
+    ///
+    /// Live-verified (`#17` §5.4): when `c.lifetime_in_frames == 1`, exposes `pre_vel_a` / `pre_vel_b`
+    /// through `Physics:GetVelocity()` for the duration of the callback so `minotaur`/`rook`
+    /// pillar-charge `vx^2 + vz^2 >= 42` triggers reliably, always clearing the override afterward.
     pub fn call_on_physics_collision(&self, c: &ContactEvent) -> Result<(), LuaHostError> {
-        if let Some(f) = self.callbacks.borrow().on_physics_collision.clone() {
-            f.call::<()>((
-                c.guid_a.0,
-                c.guid_b.0,
-                c.world_pos_on_a.x as f64,
-                c.world_pos_on_a.y as f64,
-                c.world_pos_on_a.z as f64,
-                c.world_pos_on_b.x as f64,
-                c.world_pos_on_b.y as f64,
-                c.world_pos_on_b.z as f64,
-                c.world_normal_on_b.x as f64,
-                c.world_normal_on_b.y as f64,
-                c.world_normal_on_b.z as f64,
-                c.lifetime_in_frames,
-            ))?;
+        let Some(f) = self.callbacks.borrow().on_physics_collision.clone() else {
+            return Ok(());
+        };
+        struct VelOverrideGuard<'a>(&'a Rc<RefCell<HostState>>);
+        impl Drop for VelOverrideGuard<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().collision_vel_override = None;
+            }
         }
+        let _guard = if c.lifetime_in_frames == 1 {
+            self.state.borrow_mut().collision_vel_override =
+                Some((c.guid_a, c.pre_vel_a, c.guid_b, c.pre_vel_b));
+            Some(VelOverrideGuard(&self.state))
+        } else {
+            None
+        };
+        f.call::<()>((
+            c.guid_a.0,
+            c.guid_b.0,
+            c.world_pos_on_a.x as f64,
+            c.world_pos_on_a.y as f64,
+            c.world_pos_on_a.z as f64,
+            c.world_pos_on_b.x as f64,
+            c.world_pos_on_b.y as f64,
+            c.world_pos_on_b.z as f64,
+            c.world_normal_on_b.x as f64,
+            c.world_normal_on_b.y as f64,
+            c.world_normal_on_b.z as f64,
+            c.lifetime_in_frames,
+        ))?;
         Ok(())
     }
 

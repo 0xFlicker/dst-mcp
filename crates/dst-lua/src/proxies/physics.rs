@@ -348,6 +348,14 @@ impl UserData for PhysicsProxy {
 
         methods.add_method("GetVelocity", |_, this, ()| {
             let st = this.state.borrow();
+            if let Some((ga, va, gb, vb)) = st.collision_vel_override {
+                if this.guid == ga {
+                    return Ok((va.x as f64, va.y as f64, va.z as f64));
+                }
+                if this.guid == gb {
+                    return Ok((vb.x as f64, vb.y as f64, vb.z as f64));
+                }
+            }
             let v = this
                 .body(&st)
                 .map(|h| st.physics.get_velocity(h))

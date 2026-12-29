@@ -751,12 +751,14 @@ mod tests {
                 Ents[torch_g] = { entity = torch_e, GUID = torch_g }
                 torch_e:AddTransform()
                 torch_e:AddLight()
+                -- DST C++ AddLight() defaults enabled = true (e.g. mininglantern lanternlightfn).
+                assert(Ents[torch_g].Light:IsEnabled() == true)
+                TheNet:Talker("I'm ready!", torch_g)
                 Ents[torch_g].Transform:SetPosition(0, 0, 0)
                 Ents[torch_g].Light:SetRadius(4.0)
                 Ents[torch_g].Light:SetIntensity(0.75)
                 Ents[torch_g].Light:SetFalloff(0.5)
                 Ents[torch_g].Light:SetColour(1, 1, 1)
-                Ents[torch_g].Light:Enable(true)
                 assert(Ents[torch_g].Light:GetCalculatedRadius() > 4.0)
                 assert(TheSim:GetLightAtPoint(0, 0, 0) > 0.99)
 
@@ -953,5 +955,117 @@ mod tests {
             .eval()
             .unwrap();
         assert!(ok_spatial);
+    }
+
+    /// Verifies live `#17` §5.4 pre-impact velocity exposure inside `OnPhysicsCollision` when
+    /// `lifetime_in_frames == 1` (`minotaur`/`rook` pillar-charge `vx^2 + vz^2 >= 42`), post-impulse
+    /// velocity at `life >= 2`, and guaranteed cleanup even if the Lua callback raises an error.
+    #[test]
+    fn physics_collision_vel_override_pre_impact_and_error_cleanup() {
+        let host = bare_host();
+        host.lua()
+            .load(
+                r#"
+                _G.charge_log = {}
+                function OnPhysicsCollision(g1, g2, ax, ay, az, bx, by, bz, nbx, nby, nbz, life)
+                    local cb1 = PhysicsCollisionCallbacks[g1]
+                    if cb1 then cb1(Ents[g1], Ents[g2], life) end
+                    local cb2 = PhysicsCollisionCallbacks[g2]
+                    if cb2 then cb2(Ents[g2], Ents[g1], life) end
+                end
+
+                -- Static pillar_ruins at (0, 0, 0): r=2.35, h=2.0, OBSTACLES=512
+                local pe = TheSim:CreateEntity()
+                local pg = pe:GetGUID()
+                Ents[pg] = { entity = pe, GUID = pg }
+                pe:AddTransform()
+                pe:AddPhysics()
+                Ents[pg].Transform:SetPosition(0, 0, 0)
+                Ents[pg].Physics:SetMass(0)
+                Ents[pg].Physics:SetCapsule(2.35, 2.0)
+                Ents[pg].Physics:SetCollisionGroup(512)
+                Ents[pg].Physics:SetCollisionMask(1024, 2048)
+
+                -- Ancient Guardian charging at 17 u/s from (-8, 0, 0): r=1.75, h=4.0, GIANTS=2048
+                local ae = TheSim:CreateEntity()
+                local ag = ae:GetGUID()
+                local guardian = { entity = ae, GUID = ag }
+                Ents[ag] = guardian
+                ae:AddTransform()
+                ae:AddPhysics()
+                guardian.Transform:SetPosition(-8, 0, 0)
+                guardian.Physics:SetMass(1000)
+                guardian.Physics:SetDamping(5)
+                guardian.Physics:SetCapsule(1.75, 4.0)
+                guardian.Physics:SetCollisionGroup(2048)
+                guardian.Physics:SetCollisionMask(512, 1024, 2048)
+                guardian.Physics:SetCollisionCallback(function(inst, other, life)
+                    local vx, vy, vz = inst.Physics:GetVelocity()
+                    _G.charge_log[#_G.charge_log + 1] = {
+                        other_guid = other and other.GUID or 0,
+                        life = life,
+                        vsq = vx * vx + vz * vz,
+                    }
+                end)
+                guardian.Physics:SetMotorVel(17, 0, 0)
+                _G.ag = guardian
+                _G.pillar_guid = pg
+                "#,
+            )
+            .exec()
+            .unwrap();
+        host.refresh_cached_callbacks();
+
+        for _ in 0..20 {
+            host.step_physics(TICK_DT_F32).unwrap();
+        }
+        assert!(
+            host.state().borrow().collision_vel_override.is_none(),
+            "override must be cleared after step_physics"
+        );
+
+        let (life1_vsq, saw_life2): (f64, bool) = host
+            .lua()
+            .load(
+                r#"
+                local l1, l2 = -1, false
+                for _, entry in ipairs(_G.charge_log) do
+                    if entry.other_guid == _G.pillar_guid then
+                        if entry.life == 1 and l1 < 0 then l1 = entry.vsq end
+                        if entry.life >= 2 then l2 = true end
+                    end
+                end
+                return l1, l2
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(
+            life1_vsq >= 42.0 && (life1_vsq - 289.0).abs() < 2.0,
+            "expected life==1 pre-impact v^2 ~ 289 (>=42), got {life1_vsq}"
+        );
+        assert!(saw_life2, "expected persistent manifold life >= 2");
+
+        // Error-path RAII cleanup check: throwing inside OnPhysicsCollision still clears override!
+        host.lua()
+            .load("function OnPhysicsCollision() error('intentional test boom') end")
+            .exec()
+            .unwrap();
+        host.refresh_cached_callbacks();
+        let synthetic = dst_physics::ContactEvent {
+            guid_a: dst_core::Guid(1),
+            guid_b: dst_core::Guid(2),
+            world_pos_on_a: dst_core::Vec3::ZERO,
+            world_pos_on_b: dst_core::Vec3::ZERO,
+            world_normal_on_b: dst_core::Vec3::new(1.0, 0.0, 0.0),
+            lifetime_in_frames: 1,
+            pre_vel_a: dst_core::Vec3::new(17.0, 0.0, 0.0),
+            pre_vel_b: dst_core::Vec3::ZERO,
+        };
+        assert!(host.call_on_physics_collision(&synthetic).is_err());
+        assert!(
+            host.state().borrow().collision_vel_override.is_none(),
+            "RAII guard must clear collision_vel_override even on Lua error"
+        );
     }
 }
