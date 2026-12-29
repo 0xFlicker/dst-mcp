@@ -6502,3 +6502,264 @@ fn test_f111_r17_unlit_elevated_and_landed_lantern_no_phantom_light() {
         assert_eq!(vm_l[17], 1, "F-111 bridge: lit elevated lantern illuminates chest at (2,0,0)");
     }
 }
+
+#[test]
+fn test_f113_and_f114_r18_offset_child_emitter_darkness_and_unlit_torch_no_phantom_light() {
+    let ag_rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+
+    let eval_ag_lua = |label: &str, view: &ZeroCheatView| -> Option<([f32; AG_V2_OBS_DIM], [u8; AG_V2_VERB_ACTIONS])> {
+        if !ag_rt_path.is_file() {
+            skip_or_fail_live("F-114 AG Lua check: sibling ag_lua_runtime.lua absent");
+            return None;
+        }
+        let lua = create_isolated_client_lua().unwrap();
+        let src = std::fs::read_to_string(&ag_rt_path).unwrap();
+        let rt: mlua::Table = lua
+            .load(&src)
+            .set_name("ag_lua_runtime.lua")
+            .eval()
+            .unwrap();
+        let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+        let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+        dst_rl::lua_policy::install_ag_3d_chest_mask_gate(&lua, &enc).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_ag_frame_json(label, &[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+        let mut out_obs = [0.0f32; AG_V2_OBS_DIM];
+        let mut out_vm = [0u8; AG_V2_VERB_ACTIONS];
+        for (i, slot) in out_obs.iter_mut().enumerate() {
+            *slot = obs_l.raw_get::<f64>(i + 1).unwrap() as f32;
+        }
+        for (i, slot) in out_vm.iter_mut().enumerate() {
+            *slot = vm_l.raw_get(i + 1).unwrap();
+        }
+        Some((out_obs, out_vm))
+    };
+
+    // -------------------------------------------------------------------------
+    // Part 1 (F-114): Unlit elevated torch, unlit landed torch (both zero phantom
+    // illumination on `(2,0,0)` AND `(0,0,0)` chests while preserving torch obs slots
+    // and landed pickup eligibility!), plus lit positive-control torch!
+    // -------------------------------------------------------------------------
+    for (label, y, landed, is_lit, radius, expected_pickup, expected_chest_lit) in [
+        ("f114_unlit_elev_torch", 2.0_f32, false, false, 0.0_f32, false, false),
+        ("f114_unlit_landed_torch", 0.0_f32, true, false, 0.0_f32, true, false),
+        ("f114_lit_landed_torch", 0.0_f32, true, true, 3.0_f32, true, true),
+    ] {
+        for chest_x in [2.0_f32, 0.0_f32] {
+            let mut view = ZeroCheatView::default();
+            view.world.sim_t = 1.0;
+            view.world.tick = 30;
+            view.player.in_light = false;
+            view.player.light_val = 0.0;
+            view.hazards.push(ClientHazardSnap {
+                guid: Guid(930),
+                prefab: "torch".to_owned(),
+                x: 0.0,
+                y,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                radius,
+                is_damaging: false,
+                is_light_source: is_lit,
+                is_active_or_landed: landed,
+                is_interactable: true,
+                is_destructible: false,
+                can_see: true,
+            });
+            view.loot.push(ClientLootSnap {
+                guid: Guid(931),
+                prefab: "minotaurchest".to_owned(),
+                x: chest_x,
+                y: 0.0,
+                z: 0.0,
+                stack_size: 1,
+                can_see: true,
+            });
+
+            let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+            let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+            let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+            view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+            // Torch slot `obs[156..160]` MUST stay preserved independently of lighting!
+            assert_eq!(obs_r[156], 1.0, "{label}: torch slot 0 presence preserved");
+            assert_eq!(obs_r[159], f32::from(expected_pickup), "{label}: torch slot 0 landed flag");
+            assert_eq!(vm_r[15], u8::from(expected_pickup), "{label}: native PICKUP_TORCH mask");
+
+            let pick_rpcs = try_translate_ag_action(0, 15, &view).unwrap();
+            let has_pick = pick_rpcs.iter().any(|r| {
+                matches!(
+                    r,
+                    ClientRpc::LeftClick { action, target: Some(g), .. }
+                    if action == "PICKUP" && *g == Guid(930)
+                )
+            });
+            assert_eq!(has_pick, expected_pickup, "{label}: RPC verb 15 parity");
+
+            if let Some((obs_l, vm_l)) = eval_ag_lua(label, &view) {
+                for i in 0..AG_V2_OBS_DIM {
+                    assert!(
+                        (obs_l[i] - obs_r[i]).abs() < 1e-4,
+                        "{label} (chest_x={chest_x}) obs[{i}] mismatch: rust={} lua={}",
+                        obs_r[i],
+                        obs_l[i]
+                    );
+                }
+                assert_eq!(vm_l[15], u8::from(expected_pickup), "{label}: Lua PICKUP_TORCH parity");
+                assert_eq!(
+                    vm_l[17],
+                    u8::from(expected_chest_lit),
+                    "{label} (chest_x={chest_x}): Lua chest illumination parity (expected={expected_chest_lit})"
+                );
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 2 (F-113): Real Simulation zero-cheat regression — dark `spider` at `x = 10`
+    // carrying an offset child `LightEmitter` at local `x = +8` (`world x = 18`, radius `3`)
+    // remains dark at `x = 10` (`|18 - 10| = 8 > 3`) and MUST stay hidden from `ZeroCheatView`!
+    // Also verify a dark `lantern` at `x = 10` with a non-co-located child emitter (`local x = +8`)
+    // stays hidden, while a real co-located lit `lantern` stays visible!
+    // -------------------------------------------------------------------------
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-113 real-Simulation offset child emitter check: DST scripts.zip not found");
+        return;
+    };
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 1813, None)
+            .unwrap();
+    sim.step_tick().unwrap();
+
+    // Switch world ambient light to pitch-black night (`0.0`), give player small personal light
+    // (`radius = 2.0`) so player at `(0,0,0)` does NOT illuminate `x = 10`, and attach an offset
+    // child emitter (`local x = +8`, `radius = 3.0`) to a dark `spider` at `x = 10` AND to a dark
+    // unlit `lantern` at `x = 10, z = 4`.
+    let (spider_guid, offset_lantern_guid, colocated_lantern_guid): (u32, u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            ThePlayer.Transform:SetPosition(0.0, 0.0, 0.0)
+            local sp = SpawnPrefab("spider")
+            sp.Transform:SetPosition(10.0, 0.0, 0.0)
+            local ch_sp = CreateEntity()
+            ch_sp.entity:AddTransform()
+            ch_sp.entity:SetParent(sp.entity)
+            ch_sp.Transform:SetPosition(10.0, 0.0, 0.0)
+            local l1 = ch_sp.entity:AddLight()
+            l1:SetRadius(3.0)
+            l1:SetFalloff(0.7)
+            l1:SetIntensity(0.8)
+            l1:Enable(true)
+
+            local lan_off = SpawnPrefab("lantern")
+            lan_off.Transform:SetPosition(10.0, 0.0, 12.0)
+            if lan_off.components.machine and lan_off.components.machine:IsOn() then
+                lan_off.components.machine:TurnOff()
+            end
+            local ch_lan = CreateEntity()
+            ch_lan.entity:AddTransform()
+            ch_lan.entity:SetParent(lan_off.entity)
+            ch_lan.Transform:SetPosition(10.0, 0.0, 0.0)
+            local l2 = ch_lan.entity:AddLight()
+            l2:SetRadius(3.0)
+            l2:SetFalloff(0.7)
+            l2:SetIntensity(0.8)
+            l2:Enable(true)
+
+            local lan_lit = SpawnPrefab("lantern")
+            lan_lit.Transform:SetPosition(-10.0, 0.0, -10.0)
+            if lan_lit.components.machine and not lan_lit.components.machine:IsOn() then
+                lan_lit.components.machine:TurnOn()
+            end
+            return sp.GUID, lan_off.GUID, lan_lit.GUID
+            "#,
+        )
+        .call(())
+        .unwrap();
+
+    sim.step_tick().unwrap();
+    // Enforce pitch-black ambient light directly in `LightWorld` so only actual emitters illuminate!
+    {
+        let mut st = sim.host().state().borrow_mut();
+        st.lights.set_ambient_colour(0.0, 0.0, 0.0);
+        assert!(
+            st.lights.get_light_at_point(Vec3::new(10.0, 0.0, 0.0)) < 0.05,
+            "F-113 precondition: spider world pos (10,0,0) must actually be dark"
+        );
+    }
+
+    let dark_view = extract_zero_cheat_view(&sim, pg).unwrap();
+    assert!(
+        !dark_view.mobs.iter().any(|m| m.guid == Guid(spider_guid)),
+        "F-113: dark spider at x=10 with offset child emitter at x=18 (r=3) MUST stay hidden!"
+    );
+    assert!(
+        !dark_view.hazards.iter().any(|h| h.guid == Guid(offset_lantern_guid)),
+        "F-113: dark lantern at (10,0,4) with offset child emitter at (18,0,4) MUST stay hidden!"
+    );
+    let lit_lan = dark_view
+        .hazards
+        .iter()
+        .find(|h| h.guid == Guid(colocated_lantern_guid))
+        .expect("F-113: genuinely lit lantern with co-located lanternlight MUST remain visible");
+    assert!(
+        lit_lan.radius > 2.0 && lit_lan.is_light_source,
+        "F-113: lit lantern must preserve real co-located child light radius, got r={}",
+        lit_lan.radius
+    );
+
+    // Also confirm end-to-end real Simulation unlit ground `torch` extraction (`F-114`):
+    // `radius == 0.0, is_light_source == false` and zero phantom chest illumination in sibling Lua!
+    {
+        sim.host().state().borrow_mut().lights.set_ambient_colour(1.0, 1.0, 1.0);
+        let torch_guid: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local t = SpawnPrefab("torch")
+                t.Transform:SetPosition(0.0, 0.0, 0.0)
+                return t.GUID
+                "#,
+            )
+            .call(())
+            .unwrap();
+        sim.step_tick().unwrap();
+        let day_view = extract_zero_cheat_view(&sim, pg).unwrap();
+        let t_snap = day_view
+            .hazards
+            .iter()
+            .find(|h| h.guid == Guid(torch_guid))
+            .expect("unlit landed torch must be extracted during day");
+        assert_eq!(t_snap.radius, 0.0, "F-114 bridge: unlit ground torch must have radius 0.0");
+        assert!(!t_snap.is_light_source, "F-114 bridge: unlit ground torch must have is_light_source=false");
+        assert!(t_snap.is_active_or_landed, "F-114 bridge: unlit ground torch at y=0 must have landed=true");
+
+        let mut dark_torch_probe = ZeroCheatView::default();
+        dark_torch_probe.world.sim_t = 1.0;
+        dark_torch_probe.world.tick = 30;
+        dark_torch_probe.player.in_light = false;
+        dark_torch_probe.player.light_val = 0.0;
+        dark_torch_probe.hazards.push(t_snap.clone());
+        dark_torch_probe.loot.push(ClientLootSnap {
+            guid: Guid(939),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+        if let Some((_, vm_l)) = eval_ag_lua("f114_bridge_unlit_torch", &dark_torch_probe) {
+            assert_eq!(vm_l[15], 1, "F-114 bridge: unlit landed torch remains pickupable");
+            assert_eq!(vm_l[17], 0, "F-114 bridge: unlit landed torch must NOT phantom-illuminate chest");
+        }
+    }
+}

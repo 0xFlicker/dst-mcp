@@ -1557,11 +1557,14 @@ impl ZeroCheatView {
             })
             .collect();
 
-        // F-013 & F-107: Preserve visible emitting elevated/unlanded lanterns (`is_light_source`
+        // F-013, F-107 & F-114: Preserve visible emitting elevated/unlanded lanterns (`is_light_source`
         // && `radius > 0`) alongside landed lanterns in `lights` while gating interaction via
-        // `vis = is_active_or_landed && !(d_xz <= 3.2 && d2_3d > 3.5^2)` (and `landed` for torches)
-        // so `gll_*`/`amb_*` light illumination and position obs stay intact while pickup/refuel
-        // stay disabled identically across native encoders, sibling Lua, and RPC selectors.
+        // `vis = is_active_or_landed && !(d_xz <= 3.2 && d2_3d > 3.5^2)` (and `landed` for torches).
+        // For unlit torches (`!is_light_source || radius <= 0`), project sub-threshold sentinel
+        // `r = 1e-6` (> 0.0 so `ag_lua_runtime.lua:1911` does NOT substitute the 5.0u fallback,
+        // and <= 0.25 so `H.can_see_point:453` `best_amb > 0.25` NEVER triggers phantom light at
+        // any point in R^2) while preserving torch obs slots (`obs[156..172]`) and verb 15 pickup.
+        const AG_UNLIT_TORCH_NO_FALLBACK_RADIUS: f32 = 1e-6;
         let r35_sq = 3.5_f32 * 3.5_f32;
         let lights: Vec<Value> = self
             .hazards
@@ -1587,12 +1590,21 @@ impl ZeroCheatView {
                 };
                 let lua_landed =
                     h.is_active_or_landed && !(h.prefab == "torch" && elevated_out_of_3d);
+                let lua_r = if h.prefab == "torch" {
+                    if h.is_light_source && h.radius > 0.0 {
+                        h.radius
+                    } else {
+                        AG_UNLIT_TORCH_NO_FALLBACK_RADIUS
+                    }
+                } else {
+                    h.radius
+                };
                 json!({
                     "id": h.guid.0.to_string(),
                     "prefab": h.prefab,
                     "x": h.x,
                     "z": h.z,
-                    "r": h.radius,
+                    "r": lua_r,
                     "vis": lua_vis,
                     "landed": lua_landed,
                 })
