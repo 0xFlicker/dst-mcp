@@ -1253,6 +1253,31 @@ local bat_swarm_frame = {
 }
 assert(ctrl_mod.eval_midfight_flee(bat_swarm_frame) == true, "6-bat swarm + crawlinghorror must trigger evade_and_escape even when bats flicker targeting=false")
 
+-- 7. Emergency Pan Flute reflex sleeps Nightmare Monkey / Slurper swarms, ignoring immune shadows and sleeping mobs
+local pf_monkeys = {
+    p = { x = 6, z = -308, hp = 40 },
+    mobs = {
+        { prefab = "monkey", nightmare = true, x = 6, z = -312, targeting = true },
+        { prefab = "monkey", nightmare = true, x = 4, z = -313, targeting = true },
+        { prefab = "monkey", nightmare = true, x = 8, z = -313, targeting = true },
+        { prefab = "monkey", nightmare = true, x = 7, z = -314, targeting = true },
+        { prefab = "terrorbeak", x = 6, z = -311, targeting = true },
+    },
+}
+assert(ctrl_mod.eval_emergency_panflute(pf_monkeys, 40) == true, "4 targeting nightmare monkeys within 11u must trigger emergency Pan Flute")
+for _, m in ipairs(pf_monkeys.mobs) do if m.prefab == "monkey" then m.sleeping = true end end
+assert(ctrl_mod.eval_emergency_panflute(pf_monkeys, 40) == false, "Already-sleeping monkeys + immune terrorbeak must NOT double-cast Pan Flute")
+local pf_shadows_only = {
+    p = { x = 0, z = 0, hp = 30 },
+    mobs = {
+        { prefab = "crawlinghorror", x = 2, z = 0, targeting = true },
+        { prefab = "terrorbeak", x = 3, z = 0, targeting = true },
+        { prefab = "nightmarebeak", x = 4, z = 0, targeting = true },
+        { prefab = "monkey", nightmare = false, x = 2, z = 1, targeting = true },
+    },
+}
+assert(ctrl_mod.eval_emergency_panflute(pf_shadows_only, 30) == false, "Immune shadows and normal non-nightmare monkeys must NOT waste Pan Flute")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

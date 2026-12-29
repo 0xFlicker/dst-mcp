@@ -457,6 +457,39 @@ local function eval_midfight_flee(frame)
     return true, tx_sum, tz_sum, t_n
 end
 
+local EMERGENCY_PANFLUTE_PREFABS = {
+    slurper = true, bishop = true, bishop_nightmare = true,
+    rook = true, rook_nightmare = true, knight = true, knight_nightmare = true,
+    spider_dropper = true, spider_warrior = true, spider_spitter = true,
+    worm = true, bunnyman = true, pigguard = true, werepig = true,
+    merm = true, tallbird = true, beefalo = true,
+    hound = true, firehound = true, icehound = true,
+}
+
+local function eval_emergency_panflute(frame, hp_now)
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
+    local px, pz = frame.p.x or 0, frame.p.z or 0
+    local hp = hp_now or frame.p.hp
+    local sleepable_close = 0
+    for _, m in ipairs(frame.mobs or {}) do
+        if m and not m.dead and not m.sleeping and m.targeting == true then
+            local pr = m.prefab
+            local is_sleepable = EMERGENCY_PANFLUTE_PREFABS[pr] or (pr == "monkey" and m.nightmare == true)
+            if is_sleepable then
+                local mx, mz = m.x or 0, m.z or 0
+                local d2 = (mx - px) * (mx - px) + (mz - pz) * (mz - pz)
+                if d2 <= 121.0 then
+                    sleepable_close = sleepable_close + 1
+                end
+            end
+        end
+    end
+    if sleepable_close >= 4 then return true end
+    if hp ~= nil and hp > 0 and hp <= 65 and sleepable_close >= 3 then return true end
+    if hp ~= nil and hp > 0 and hp <= 45 and sleepable_close >= 2 then return true end
+    return false
+end
+
 local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
     local type = G.type
     -- combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
@@ -554,6 +587,7 @@ DST_MCP_Control = {
     should_block_web_chase = should_block_web_chase,
     steer_around_dropperweb = steer_around_dropperweb,
     eval_midfight_flee = eval_midfight_flee,
+    eval_emergency_panflute = eval_emergency_panflute,
     new = create_control,
     update_non_combat = update_non_combat,
     evade_falling_debris = evade_falling_debris,
