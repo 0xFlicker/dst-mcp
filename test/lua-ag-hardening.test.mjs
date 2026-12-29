@@ -1424,6 +1424,26 @@ defend_dark_frame.p.inv.can_craft_torch = true
 assert(ctrl_mod.can_toss_torch(defend_dark_frame, "defend_only") == true, "May toss torch during fight when able to craft a replacement")
 assert(ctrl_mod.can_toss_torch(defend_dark_frame, "evade_and_escape") == false, "Must still NEVER toss torch during evade_and_escape")
 
+-- 15. Dying <15% torch stub MUST NOT count as a spare torch for TOSS_TORCH or proactive backup craft (Attempt-23 fix!)
+local stub_torch_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        hands = "torch", hands_pct = 0.27, in_light = true, light_val = 0.74, glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 2, usable_torch_cnt = 1, can_craft_torch = false },
+    },
+}
+assert(ctrl_mod.can_toss_torch(stub_torch_frame, "defend_only") == false, "Must NEVER toss 27% torch when the only other torch is a dying 4% stub")
+stub_torch_frame.p.inv.usable_torch_cnt = 2
+assert(ctrl_mod.can_toss_torch(stub_torch_frame, "defend_only") == true, "May toss torch when at least 2 usable (>=15%) torches are carried")
+local two_stubs_frame = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        hands = "torch", hands_pct = 0.02, in_light = true, light_val = 0.74, glow_rem = 0,
+        inv = { has_lantern = false, torch_cnt = 2, usable_torch_cnt = 0, can_craft_torch = true },
+    },
+}
+assert(ctrl_mod.eval_dark_escape_light(two_stubs_frame, "evade_and_escape", true, 0.0) == 17, "Must proactively craft backup torch when all carried torches are dying stubs")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

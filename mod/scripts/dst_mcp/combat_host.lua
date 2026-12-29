@@ -602,7 +602,7 @@ function M.bind(ctx)
             spare_hats = 0, hat_cnt = 0,
             spare_armorwood = 0, armorwood_cnt = 0,
             lantern_pct = nil, carried_lantern_id = nil, has_lantern_carried = false,
-            torch_cnt = 0, glow_cnt = 0, bulb_cnt = 0,
+            torch_cnt = 0, usable_torch_cnt = 0, glow_cnt = 0, bulb_cnt = 0,
             quick_heal_cnt = 0, meat_heal_cnt = 0, panflute_uses = 0,
             carrying_meat = false, has_fresh_weapon = false,
             best_inv_dmg = 0, best_inv_hits = 0, backup_melee_cnt = 0,
@@ -699,6 +699,7 @@ function M.bind(ctx)
                 end
             elseif pr == "torch" then
                 if pct > 0 then iv.torch_cnt = iv.torch_cnt + st end
+                if pct >= 0.15 then iv.usable_torch_cnt = iv.usable_torch_cnt + st end
             elseif COMBAT_GLOW_FOODS[pr] then
                 if pct >= 0.20 then iv.glow_cnt = iv.glow_cnt + st end
             elseif pr == "lightbulb" then
@@ -785,7 +786,9 @@ function M.bind(ctx)
                 elseif pr == "footballhat" then iv.hat_cnt = iv.hat_cnt + st; iv.spare_hats = iv.spare_hats + st
                 elseif pr == "armorwood" then iv.armorwood_cnt = iv.armorwood_cnt + st; iv.spare_armorwood = iv.spare_armorwood + st
                 elseif pr == "lantern" then iv.has_lantern_carried = true; iv.lantern_pct = math.max(iv.lantern_pct or 0, pct); iv.carried_lantern_id = item.item_id
-                elseif pr == "torch" then iv.torch_cnt = iv.torch_cnt + st
+                elseif pr == "torch" then
+                    if pct > 0 then iv.torch_cnt = iv.torch_cnt + st end
+                    if pct >= 0.15 then iv.usable_torch_cnt = iv.usable_torch_cnt + st end
                 elseif COMBAT_GLOW_FOODS[pr] and pct >= 0.20 then iv.glow_cnt = iv.glow_cnt + st
                 elseif pr == "lightbulb" then iv.bulb_cnt = iv.bulb_cnt + st
                 elseif COMBAT_QUICK_HEALS[pr] and pct >= 0.20 then iv.quick_heal_cnt = iv.quick_heal_cnt + st
@@ -1495,7 +1498,7 @@ function M.bind(ctx)
                 spare_head_cnt = iv.spare_head_cnt, best_spare_head_abs = r2(iv.best_spare_head_abs), best_spare_head_pct = r2(iv.best_spare_head_pct),
                 spare_body_cnt = iv.spare_body_cnt, best_spare_body_abs = r2(iv.best_spare_body_abs), best_spare_body_pct = r2(iv.best_spare_body_pct),
                 has_lantern = iv.has_lantern_carried, lantern_pct = r2(iv.lantern_pct), lantern_id = ground_lantern_id,
-                bulb_cnt = iv.bulb_cnt, torch_cnt = iv.torch_cnt, glow_cnt = iv.glow_cnt,
+                bulb_cnt = iv.bulb_cnt, torch_cnt = iv.torch_cnt, usable_torch_cnt = iv.usable_torch_cnt, glow_cnt = iv.glow_cnt,
                 quick_heal_cnt = iv.quick_heal_cnt, meat_heal_cnt = iv.meat_heal_cnt, slow_heal_cnt = iv.meat_heal_cnt,
                 panflute_uses = iv.panflute_uses,
                 can_craft_torch = cr.torch, can_craft_footballhat = cr.hat, can_craft_hat = cr.hat,

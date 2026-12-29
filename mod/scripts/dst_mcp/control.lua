@@ -510,9 +510,11 @@ local function eval_dark_escape_light(frame, mode, allow_craft, dark_dur)
     local has_usable_lantern = inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0.01)
     -- Proactively craft a backup torch while the last burning torch still has <= 3% fuel (~2-4s)
     -- so Wilson finishes crafting in torchlight and swaps on the run with zero Charlie darkness.
+    local no_usable_spare = (inv.usable_torch_cnt ~= nil and inv.usable_torch_cnt == 0)
+        or (inv.usable_torch_cnt == nil and (inv.torch_cnt or 0) <= 1)
     if p.hands == "torch" and p.hands_pct ~= nil and p.hands_pct <= 0.03
         and not has_usable_lantern
-        and (inv.torch_cnt or 0) <= 1
+        and no_usable_spare
         and allow_craft ~= false and inv.can_craft_torch == true then
         return 17
     end
@@ -538,9 +540,11 @@ local function can_toss_torch(frame, mode)
     local inv = G.type(frame.p.inv) == "table" and frame.p.inv or nil
     if not inv then return true end
     local has_usable_lantern = inv.has_lantern == true and (inv.lantern_pct == nil or inv.lantern_pct > 0.01)
-    local has_spare_torch = (inv.torch_cnt or 0) >= 2
+    local usable_torches = inv.usable_torch_cnt
+    if usable_torches == nil then usable_torches = inv.torch_cnt or 0 end
+    local has_spare_torch = usable_torches >= 2
     local can_craft = inv.can_craft_torch == true
-    -- Never throw away Wilson's only remaining portable light source with zero lantern and zero twigs/grass.
+    -- Never throw away Wilson's only remaining usable portable light source (dying <15% stubs do not count).
     if not has_usable_lantern and not has_spare_torch and not can_craft then
         return false
     end
