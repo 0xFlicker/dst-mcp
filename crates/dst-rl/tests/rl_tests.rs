@@ -166,6 +166,7 @@ fn test_zero_cheat_fog_gating_and_darkness_filtering() {
         guid: Guid(20),
         prefab: "pigskin".to_string(),
         x: 25.0,
+        y: 0.0,
         z: 0.0,
         stack_size: 1,
         can_see: true,
@@ -641,6 +642,7 @@ fn test_unmodified_dst_mcp_ag_lua_runtime_when_present() {
         guid: Guid(302),
         prefab: "lantern".to_string(),
         x: -2.0,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -1426,6 +1428,7 @@ fn test_f013_f014_canonical_verbs_and_policy_target_id_resolution() {
         guid: Guid(50),
         prefab: "twigs".to_owned(),
         x: 2.0,
+        y: 0.0,
         z: 0.0,
         stack_size: 1,
         can_see: true,
@@ -1434,6 +1437,7 @@ fn test_f013_f014_canonical_verbs_and_policy_target_id_resolution() {
         guid: Guid(60),
         prefab: "footballhat".to_owned(),
         x: 4.0,
+        y: 0.0,
         z: 0.0,
         stack_size: 1,
         can_see: true,
@@ -1526,6 +1530,7 @@ fn test_f013_f014_canonical_verbs_and_policy_target_id_resolution() {
         guid: Guid(61),
         prefab: "hambat".to_owned(),
         x: 6.0,
+        y: 0.0,
         z: 0.0,
         stack_size: 1,
         can_see: true,
@@ -1534,6 +1539,7 @@ fn test_f013_f014_canonical_verbs_and_policy_target_id_resolution() {
         guid: Guid(62),
         prefab: "spear".to_owned(),
         x: 15.0,
+        y: 0.0,
         z: 0.0,
         stack_size: 1,
         can_see: true,
@@ -1681,6 +1687,7 @@ fn test_f011_combat_v2_full_vector_differential_against_sibling_lua_when_present
         guid: Guid(410),
         prefab: "lantern".to_owned(),
         x: 0.5,
+        y: 0.0,
         z: -1.5,
         vx: 0.0,
         vz: 0.0,
@@ -1696,6 +1703,7 @@ fn test_f011_combat_v2_full_vector_differential_against_sibling_lua_when_present
         guid: Guid(420),
         prefab: "pigskin".to_owned(),
         x: 4.5,
+        y: 0.0,
         z: -1.5,
         stack_size: 1,
         can_see: true,
@@ -1890,6 +1898,7 @@ fn test_f012_ag_v2_full_vector_differential_against_sibling_lua_when_present() {
         guid: Guid(505),
         prefab: "lantern".to_owned(),
         x: -1.0,
+        y: 0.0,
         z: -1.0,
         vx: 0.0,
         vz: 0.0,
@@ -1905,6 +1914,7 @@ fn test_f012_ag_v2_full_vector_differential_against_sibling_lua_when_present() {
         guid: Guid(506),
         prefab: "flower_cave".to_owned(),
         x: 5.0,
+        y: 0.0,
         z: -6.0,
         vx: 0.0,
         vz: 0.0,
@@ -2480,6 +2490,7 @@ fn test_f011_r2_combat_v2_multi_frame_stateful_differential_against_sibling_lua(
         guid: Guid(610),
         prefab: "lantern".to_owned(),
         x: -2.0,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -2497,6 +2508,7 @@ fn test_f011_r2_combat_v2_multi_frame_stateful_differential_against_sibling_lua(
         guid: Guid(620),
         prefab: "meat".to_owned(),
         x: 4.0,
+        y: 0.0,
         z: 4.0,
         stack_size: 1,
         can_see: true,
@@ -2506,6 +2518,7 @@ fn test_f011_r2_combat_v2_multi_frame_stateful_differential_against_sibling_lua(
         guid: Guid(621),
         prefab: "footballhat".to_owned(),
         x: 2.0,
+        y: 0.0,
         z: 1.0,
         stack_size: 1,
         can_see: true,
@@ -2691,6 +2704,7 @@ fn test_f012_r2_ag_v2_multi_frame_leap_lock_and_equipment_differential_against_s
         guid: Guid(703),
         prefab: "lantern".to_owned(),
         x: -1.5,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -2706,6 +2720,7 @@ fn test_f012_r2_ag_v2_multi_frame_leap_lock_and_equipment_differential_against_s
         guid: Guid(704),
         prefab: "dropperweb".to_owned(),
         x: 0.0,
+        y: 0.0,
         z: 10.0,
         vx: 0.0,
         vz: 0.0,
@@ -2828,6 +2843,7 @@ fn test_f013_f014_r2_ground_lantern_refuel_pool_error_propagation_and_ag_attack_
         guid: Guid(888),
         prefab: "lantern".to_owned(),
         x: 1.5,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -3387,6 +3403,7 @@ fn test_f013_r3_airborne_landed_and_multi_lantern_refuel_mask_translator_agreeme
         guid: Guid(961),
         prefab: "lantern".to_owned(),
         x: 2.0,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -3433,6 +3450,7 @@ fn test_f013_r3_airborne_landed_and_multi_lantern_refuel_mask_translator_agreeme
             guid: Guid(962),
             prefab: "lantern".to_owned(),
             x: 1.0,
+            y: 0.0,
             z: 0.0,
             vx: 0.0,
             vz: 0.0,
@@ -3448,6 +3466,7 @@ fn test_f013_r3_airborne_landed_and_multi_lantern_refuel_mask_translator_agreeme
             guid: Guid(963),
             prefab: "lantern".to_owned(),
             x: 2.5,
+            y: 0.0,
             z: 0.0,
             vx: 0.0,
             vz: 0.0,
@@ -3763,6 +3782,7 @@ fn test_f013_r4_refuel_requires_bulbs_item_eligibility_and_normalized_equipped_l
         guid: Guid(981),
         prefab: "lantern".to_owned(),
         x: 2.0,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -4162,6 +4182,7 @@ fn test_f013_r5_f64_distance_boundary_parity_around_3_2_vs_ag_lua() {
             guid: Guid(995),
             prefab: "lantern".to_owned(),
             x: lx,
+            y: 0.0,
             z: 0.0,
             vx: 0.0,
             vz: 0.0,
@@ -4279,6 +4300,7 @@ fn test_f083_r6_combat_hazard_f64_distance_interaction_token_parity_vs_combat_lu
             guid: Guid(996),
             prefab: "lantern".to_owned(),
             x: hx,
+            y: 0.0,
             z: hz,
             vx: 0.0,
             vz: 0.0,
@@ -4907,6 +4929,7 @@ fn test_f100_and_f101_r10_ag_rpc_d2_near_tie_and_stable_distance_obs_slot_parity
         guid: Guid(guid),
         prefab: prefab.to_owned(),
         x,
+        y: 0.0,
         z: 0.0,
         vx: 0.0,
         vz: 0.0,
@@ -5155,4 +5178,255 @@ fn test_f100_and_f101_r10_ag_rpc_d2_near_tie_and_stable_distance_obs_slot_parity
             );
         }
     }
+}
+
+#[test]
+fn test_f100_and_f104_r13_3d_hazard_height_3d_radius_and_multi_guardian_near_tie() {
+    let make_ent = |prefab: &str, guid: u32, x: f32, y: f32, z: f32| ClientEntitySnap {
+        guid: Guid(guid),
+        prefab: prefab.to_owned(),
+        x,
+        y,
+        z,
+        vx: 0.0,
+        vz: 0.0,
+        rot_rad: 0.0,
+        phys_radius: 1.0,
+        anim: "idle".to_owned(),
+        anim_frame: 0,
+        tags: vec!["hostile".to_owned()],
+        light_radius: 0.0,
+        is_hostile: true,
+        is_targeting_player: true,
+        is_attacking: false,
+        is_burning: false,
+        is_sleeping: false,
+        is_dead: false,
+        can_see: true,
+        can_attack: true,
+    };
+
+    // Part 1 (F-100): 3D query-radius exclusion matching `SpatialHash::find_entities` (`d2_f32 <= r^2`).
+    // Visible targets at `(30, 1, 0)` (901 > 900), `(48, 1, 0)` (2305 > 2304), and `(3.5, 0.5, 0)`
+    // (12.5 > 12.25) pass 2D XZ range checks but MUST be excluded by the 3D query radius!
+    for (prefab, verb, in_mobs) in [
+        ("terrorbeak", 2u8, false),
+        ("crawlinghorror", 3u8, false),
+        ("spider_dropper", 16u8, true),
+    ] {
+        let mut view = ZeroCheatView::default();
+        let ent = make_ent(prefab, 10, 30.0, 1.0, 0.0);
+        if in_mobs {
+            view.mobs.push(ent);
+        } else {
+            view.shadows.push(ent);
+        }
+        assert!(
+            view.resolve_ag_attack_target(verb).is_none(),
+            "F-100 ({prefab}): (30, 1, 0) exceeds 30u 3D query radius (901 > 900)"
+        );
+        let rpcs = try_translate_ag_action(0, verb, &view).unwrap();
+        assert!(!rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, .. } if action == "ATTACK")));
+    }
+
+    let ag_3d_oob = ZeroCheatView {
+        mobs: vec![make_ent("minotaur", 11, 48.0, 1.0, 0.0)],
+        ..ZeroCheatView::default()
+    };
+    assert!(
+        ag_3d_oob.resolve_ag_attack_target(1).is_none(),
+        "F-100: minotaur at (48, 1, 0) exceeds 48u 3D query radius (2305 > 2304)"
+    );
+
+    let haz_3d_oob = ZeroCheatView {
+        hazards: vec![ClientHazardSnap {
+            guid: Guid(12),
+            prefab: "lantern".to_owned(),
+            x: 3.5,
+            y: 0.5,
+            z: 0.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 4.0,
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        }],
+        ..ZeroCheatView::default()
+    };
+    assert!(
+        haz_3d_oob
+            .resolve_pickup_hazard("lantern", 3.5_f64, 3.5_f32, true)
+            .is_none(),
+        "F-100: lantern at (3.5, 0.5, 0) exceeds 3.5u 3D query radius (12.5 > 12.25)"
+    );
+
+    // Part 2 (F-104): Multi-Guardian near-tie (`Guid(1) = -2.000000238418579`, `Guid(2) = 2.0`,
+    // `d2_diff ≈ 9.537e-7 <= 1e-6`). Even when spatial order puts closer `Guid(2)` first,
+    // `resolve_ag_attack_target(1)` MUST follow `ag_host.lua:1069` and select lower `Guid(1)`!
+    let x_g1: f32 = -2.000_000_238_418_579_f64 as f32;
+    let d2_diff_ag = f64::from(x_g1).powi(2) - 4.0_f64;
+    assert!(d2_diff_ag > 0.0 && d2_diff_ag <= 1e-6_f64);
+    for reversed in [false, true] {
+        let view = ZeroCheatView {
+            mobs: if reversed {
+                vec![
+                    make_ent("minotaur", 2, 2.0, 0.0, 0.0),
+                    make_ent("minotaur", 1, x_g1, 0.0, 0.0),
+                ]
+            } else {
+                vec![
+                    make_ent("minotaur", 1, x_g1, 0.0, 0.0),
+                    make_ent("minotaur", 2, 2.0, 0.0, 0.0),
+                ]
+            },
+            ..ZeroCheatView::default()
+        };
+        let rpcs = try_translate_ag_action(0, 1, &view).unwrap();
+        assert!(
+            matches!(
+                &rpcs[0],
+                ClientRpc::LeftClick { action, target: Some(Guid(1)), .. } if action == "ATTACK"
+            ),
+            "F-104 (reversed={reversed}): Guardian near-tie must select Guid(1), got {rpcs:?}"
+        );
+    }
+
+    // Part 3 (F-100 & F-104 real Simulation bridge end-to-end):
+    // Verify `extract_zero_cheat_view` preserves `ClientHazardSnap.y` AND spatial order:
+    // (a) Elevated landed lantern `G1.y = 0.1` (`<= 0.5`) reverses 3D `FindEntities` order to
+    //     `3, 2, 1`, so sequential tie-break selects `G1` (`3 -> 2 -> 1`), whereas `G1.y = 0.0`
+    //     visits `3, 1, 2` and selects `G2`!
+    // (b) Two real `minotaur` Guardians with higher GUID closer by `9.54e-7` still select lower GUID!
+    let Some(zip_path) = find_scripts_zip() else {
+        skip_or_fail_live("F-100/F-104 R13 bridge test: scripts.zip not found locally");
+        return;
+    };
+    let (mut sim, pg) =
+        spawn_combat_sim_world_with_options(&zip_path, None, require_live_tests(), 768999, None)
+            .unwrap();
+    sim.step_tick().unwrap();
+
+    let (x3, z3) = (2.100_000_1_f64 as f32, 1.2_f32);
+    let (x2, z2) = (2.100_000_1_f64 as f32, 1.200_000_4_f64 as f32);
+    let (x1, z1) = (2.1_f32, 1.200_000_9_f64 as f32);
+
+    // Spawn lanterns in ascending GUID order `l1 < l2 < l3` so `l1` plays the `G1` role (`y=0.1`),
+    // `l2` plays `G2`, and `l3` plays `G3`!
+    let (l1_guid, l2_guid, l3_guid, ag1_guid, ag2_guid): (u32, u32, u32, u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local x1, z1, x2, z2, x3, z3, xg1 = ...
+            ThePlayer.Transform:SetPosition(0, 0, 0)
+            local l1 = SpawnPrefab("lantern")
+            local l2 = SpawnPrefab("lantern")
+            local l3 = SpawnPrefab("lantern")
+            assert(l1.GUID < l2.GUID and l2.GUID < l3.GUID)
+            l1.Transform:SetPosition(x1, 0.1, z1)
+            l2.Transform:SetPosition(x2, 0.0, z2)
+            l3.Transform:SetPosition(x3, 0.0, z3)
+            for _, l in ipairs({l1, l2, l3}) do
+                if l.components.machine and not l.components.machine:IsOn() then
+                    l.components.machine:TurnOn()
+                end
+            end
+            local ag1 = SpawnPrefab("minotaur")
+            local ag2 = SpawnPrefab("minotaur")
+            assert(ag1.GUID < ag2.GUID)
+            ag1.Transform:SetPosition(xg1, 0.0, 0.0)
+            ag2.Transform:SetPosition(2.0, 0.0, 0.0)
+            return l1.GUID, l2.GUID, l3.GUID, ag1.GUID, ag2.GUID
+            "#,
+        )
+        .call((
+            f64::from(x1),
+            f64::from(z1),
+            f64::from(x2),
+            f64::from(z2),
+            f64::from(x3),
+            f64::from(z3),
+            f64::from(x_g1),
+        ))
+        .unwrap();
+
+    let view_elev = extract_zero_cheat_view(&sim, pg).unwrap();
+    let l1_snap = view_elev
+        .hazards
+        .iter()
+        .find(|h| h.guid == Guid(l1_guid))
+        .expect("l1 lantern must be extracted");
+    assert!(
+        (l1_snap.y - 0.1_f32).abs() < 1e-4 && l1_snap.is_active_or_landed,
+        "F-100 bridge: l1 must preserve y=0.1 and landed=true, got y={} landed={}",
+        l1_snap.y,
+        l1_snap.is_active_or_landed
+    );
+    let ag_pick_elev = try_translate_ag_action(0, 8, &view_elev).unwrap();
+    assert!(
+        matches!(
+            &ag_pick_elev[1],
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "PICKUP" && *g == Guid(l1_guid)
+        ),
+        "F-100 bridge (l1.y=0.1 -> 3D order l3,l2,l1): expected Guid({l1_guid}), got {ag_pick_elev:?}"
+    );
+    let c_pick_elev =
+        try_translate_combat_action(0, combat_verb::PICKUP_LANTERN, None, None, &view_elev)
+            .unwrap();
+    assert!(
+        matches!(
+            &c_pick_elev[1],
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "PICKUP" && *g == Guid(l1_guid)
+        ),
+        "F-100 bridge combat pickup (l1.y=0.1): expected Guid({l1_guid}), got {c_pick_elev:?}"
+    );
+
+    // F-104 bridge check: spatial order puts closer `ag2` before `ag1`, yet verb 1 MUST select
+    // lower-GUID `ag1` via sequential `1e-6` tie-break!
+    let ag_mobs: Vec<Guid> = view_elev
+        .mobs
+        .iter()
+        .filter(|m| m.prefab == "minotaur")
+        .map(|m| m.guid)
+        .collect();
+    assert_eq!(
+        ag_mobs,
+        vec![Guid(ag2_guid), Guid(ag1_guid)],
+        "expected spatial rank to order closer ag2 before ag1"
+    );
+    let ag_atk = try_translate_ag_action(0, 1, &view_elev).unwrap();
+    assert!(
+        matches!(
+            &ag_atk[0],
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "ATTACK" && *g == Guid(ag1_guid)
+        ),
+        "F-104 bridge: Guardian near-tie must select lower Guid({ag1_guid}), got {ag_atk:?}"
+    );
+
+    // Drop `l1` back to `y = 0.0`: 3D `FindEntities` order reverts to `l3, l1, l2` -> selects `l2`!
+    sim.host()
+        .lua()
+        .load("local g, x, z = ...; Ents[g].Transform:SetPosition(x, 0.0, z)")
+        .call::<()>((l1_guid, f64::from(x1), f64::from(z1)))
+        .unwrap();
+    let view_flat = extract_zero_cheat_view(&sim, pg).unwrap();
+    let ag_pick_flat = try_translate_ag_action(0, 8, &view_flat).unwrap();
+    assert!(
+        matches!(
+            &ag_pick_flat[1],
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "PICKUP" && *g == Guid(l2_guid)
+        ),
+        "F-100 bridge (l1.y=0.0 -> 3D order l3,l1,l2): expected Guid({l2_guid}), got {ag_pick_flat:?}"
+    );
+    let _ = l3_guid;
 }

@@ -559,7 +559,7 @@ pub fn extract_zero_cheat_view_with_memory(
     let mut spatial_guids = Vec::new();
     st.spatial.find_entities(
         Vec3::new(player_pos.x, 0.0, player_pos.z),
-        DEFAULT_ENTITY_OBS_RANGE,
+        DEFAULT_ENTITY_OBS_RANGE + 16.0,
         &Default::default(),
         &mut spatial_guids,
     );
@@ -791,6 +791,7 @@ pub fn extract_zero_cheat_view_with_memory(
                 guid: g,
                 prefab: prefab.clone(),
                 x: pos.x,
+                y: pos.y,
                 z: pos.z,
                 vx: vel.x,
                 vz: vel.z,
@@ -816,6 +817,7 @@ pub fn extract_zero_cheat_view_with_memory(
                     guid: g,
                     prefab,
                     x: pos.x,
+                    y: pos.y,
                     z: pos.z,
                     stack_size,
                     can_see: visible,
@@ -831,6 +833,7 @@ pub fn extract_zero_cheat_view_with_memory(
                 guid: g,
                 prefab,
                 x: pos.x,
+                y: pos.y,
                 z: pos.z,
                 stack_size,
                 can_see: visible,

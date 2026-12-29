@@ -541,7 +541,7 @@ pub fn try_translate_combat_action(
             single: false,
         }),
         combat_verb::PICKUP_LANTERN => {
-            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.5_f64, false) {
+            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.5_f64, 3.5_f32, false) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -564,7 +564,7 @@ pub fn try_translate_combat_action(
             });
         }
         combat_verb::PICKUP_TORCH => {
-            if let Some(l) = view.resolve_pickup_hazard("torch", 3.5_f64, true) {
+            if let Some(l) = view.resolve_pickup_hazard("torch", 3.5_f64, 3.5_f32, true) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -835,7 +835,7 @@ fn translate_ag_action_inner(
             single: false,
         }),
         8 => {
-            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.2_f64, true) {
+            if let Some(l) = view.resolve_pickup_hazard("lantern", 3.2_f64, 3.5_f32, true) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
@@ -877,7 +877,7 @@ fn translate_ag_action_inner(
             });
         }
         15 => {
-            if let Some(l) = view.resolve_pickup_hazard("torch", 3.2_f64, true) {
+            if let Some(l) = view.resolve_pickup_hazard("torch", 3.2_f64, 3.5_f32, true) {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),

@@ -290,6 +290,7 @@ impl WorkerEnv {
                 guid: Guid(200),
                 prefab: "lantern".to_string(),
                 x: -1.0,
+                y: 0.0,
                 z: 0.0,
                 vx: 0.0,
                 vz: 0.0,
