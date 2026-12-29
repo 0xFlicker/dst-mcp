@@ -412,9 +412,10 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
       if (orders.standing_orders?.[product] === 'unlimited' && held >= (product === 'twigs' ? 32 : 36)) continue;
     }
     const food = lowFood && orders.standing_orders?.[product] == null && forageFood(observation, product);
+    const wingDrop = target.action === 'PICKUP' && (product === 'butterflywings' || product === 'butter');
     const quantity = cap || pigHead ? 2 : target.count ?? 1;
     if (!product || !canCarry(observation, product, quantity, true)
-      || (!wanted.has(product) && !food && (tree || !belowStandingLimit(orders.standing_orders, product, held, quantity)))) continue;
+      || (!wanted.has(product) && !food && !wingDrop && (tree || !belowStandingLimit(orders.standing_orders, product, held, quantity)))) continue;
     if (tree || cap || pigHead) {
       const tool = target.required_tool ?? toolForAction[target.action];
       if (!items(observation).some(item => (item.prefab === tool || item.prefab === upgradedTool[tool])
@@ -1798,9 +1799,12 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const terrainInterest = candidate => {
       if (scoreCaveTerrain) return scoreCaveTerrain(candidate);
       const terrain = candidate.terrain_class;
+      if (terrain === 'marsh' && wanted !== 'reeds' && need !== 'reeds') {
+        return -55 + (candidate.road === true ? 6 : 0);
+      }
       const preferences = {
         cutgrass: { grassland: 20, savanna: 24 },
-        food: { rocky: -42, grassland: 20, forest: 8, savanna: 5, marsh: -8 },
+        food: { rocky: -42, grassland: 20, forest: 8, savanna: 5, marsh: -55 },
         goldnugget: { rocky: 32, forest: -6, savanna: -8 },
         nitre: { rocky: 32, forest: -6, savanna: -8 },
         pigskin: { forest: 14, grassland: 10 },

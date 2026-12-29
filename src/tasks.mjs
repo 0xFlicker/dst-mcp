@@ -407,6 +407,17 @@ export class SurvivalTasks {
             }
           }
         }
+        if (interrupt && interrupt.kind === 'loot' && child.verb === 'move_to') {
+          // Only interrupt an active walk for opportunistic loot when the planner will
+          // immediately harvest/work it rather than re-issuing another move_to (stutter loop).
+          const previewMemory = interrupt.pickup
+            ? { ...job.memory, interrupted_walk: { plan: { ...job.plan, command: { verb: 'move_to', args: destination } }, pickup: interrupt.pickup } }
+            : job.memory;
+          const nextPlan = planSurvival(b.observation, job.goal, previewMemory);
+          if (!['harvest', 'work'].includes(nextPlan?.command?.verb)) {
+            return;
+          }
+        }
         if (interrupt && (interrupt.terminal || !interrupt.kind || interrupt.kind !== job.plan?.safety
           || interrupt.kind === 'food' && child.verb === 'move_to')) {
           if (interrupt.kind === 'route' && nativeRoute && !escaping) {

@@ -3123,6 +3123,22 @@ function M.bind(ctx)
         combat_rl.health_before = hp0
         combat_rl.last_hp = hp0
         combat_rl.damage_taken = 0
+        -- Prefer axe / real melee weapon over fragile mining/digging tools on combat entry.
+        if combat_rl.mode ~= "evade_and_escape" and player and player:IsValid()
+            and G.ACTIONS and G.ACTIONS.EQUIP and G.RPC and G.RPC.UseItemFromInvTile then
+            local inv = player.replica and player.replica.inventory
+            local hands = inv and inv.GetEquippedItem and inv:GetEquippedItem(G.EQUIPSLOTS.HANDS) or nil
+            local hp = hands and hands.prefab or nil
+            if hp == "pickaxe" or hp == "goldenpickaxe" or hp == "shovel" or hp == "goldenshovel" or hp == "hammer" then
+                local best_w, best_dmg, best_hits = combat_find_best_weapon(player)
+                if best_w and best_w ~= hands then
+                    local cur_dmg, cur_hits = combat_weapon_eval(hp, combat_item_pct(hands))
+                    if best_dmg > cur_dmg + 1e-6 or (math.abs(best_dmg - cur_dmg) <= 1e-6 and best_hits > cur_hits) then
+                        pcall(G.SendRPCToServer, G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, best_w)
+                    end
+                end
+            end
+        end
         install_rpc_hook()
         if combat_rl.task then combat_rl.task:Cancel(); combat_rl.task = nil end
         if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
@@ -3180,10 +3196,14 @@ function M.bind(ctx)
         local ctrl = player.components and player.components.playercontroller
         if ctrl and ctrl.IsEnabled and not ctrl:IsEnabled() then return false end
         local px, _, pz = player.Transform:GetWorldPosition()
+        local ambush_never = {
+            minotaur = true, butterfly = true, mole = true,
+            tentacle = true, tentacle_pillar = true, tentacle_pillar_arm = true,
+            bigshadowtentacle = true, shadowtentacle = true,
+        }
         local ambush_target = nil
         for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
-            if ent and ent:IsValid() and ent ~= player and ent.Transform and ent.prefab ~= "minotaur"
-                and ent.prefab ~= "butterfly" and ent.prefab ~= "mole"
+            if ent and ent:IsValid() and ent ~= player and ent.Transform and not ambush_never[ent.prefab]
                 and (ent.prefab ~= "monkey" or ent:HasTag("nightmare"))
                 and not ent:HasTag("INLIMBO") and not ent:HasTag("player") and not ent:HasTag("isdead")
                 and not ent:HasTag("invisible") and not ent:HasTag("sleeping") then
