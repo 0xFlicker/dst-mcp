@@ -304,6 +304,121 @@ local function near_web_hazard(hazards, x, z, radius)
     return false
 end
 
+local function should_block_web_chase(hazards, px, pz, tx, tz, on_web_now)
+    if on_web_now == true or G.type(hazards) ~= "table" then return false end
+    for _, wh in ipairs(hazards) do
+        if wh and wh.prefab == "dropperweb" then
+            local pad = (WEB_HAZARD_R.dropperweb or 5.5) + 1.0
+            if seg_point_dist2(px, pz, tx, tz, wh.x or 0, wh.z or 0) <= pad * pad then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function steer_around_dropperweb(hazards, px, pz, dx, dz, on_web_now)
+    if on_web_now == true or G.type(hazards) ~= "table" then return dx, dz, false end
+    local mag = math.sqrt(dx * dx + dz * dz)
+    if mag < 1e-6 then return dx, dz, false end
+    local ux, uz = dx / mag, dz / mag
+    local guard_r = (WEB_HAZARD_R.dropperweb or 5.5) + 0.8
+    local step_d = 2.4
+    local best_w, best_d2 = nil, math.huge
+    for _, wh in ipairs(hazards) do
+        if wh and wh.prefab == "dropperweb" then
+            local wx, wz = wh.x or 0, wh.z or 0
+            local cur_dx, cur_dz = wx - px, wz - pz
+            local cur_d2 = cur_dx * cur_dx + cur_dz * cur_dz
+            local nx, nz = px + ux * step_d, pz + uz * step_d
+            local next_d2 = (wx - nx) * (wx - nx) + (wz - nz) * (wz - nz)
+            -- Only deflect if moving closer to the web and entering/inside its trigger margin.
+            if next_d2 < cur_d2 - 1e-4 and next_d2 <= guard_r * guard_r and cur_d2 < best_d2 then
+                best_w, best_d2 = wh, cur_d2
+            end
+        end
+    end
+    if not best_w then return dx, dz, false end
+    local ax, az = px - (best_w.x or 0), pz - (best_w.z or 0)
+    local alen = math.sqrt(ax * ax + az * az)
+    if alen < 1e-4 then return dx, dz, false end
+    ax, az = ax / alen, az / alen
+    -- Choose the tangent side aligned with intended direction and blend slightly outward.
+    local t1x, t1z = -az, ax
+    local t2x, t2z = az, -ax
+    local tx, tz = t1x, t1z
+    if (t2x * ux + t2z * uz) > (t1x * ux + t1z * uz) then tx, tz = t2x, t2z end
+    local sx, sz = tx * 0.85 + ax * 0.55, tz * 0.85 + az * 0.55
+    local slen = math.sqrt(sx * sx + sz * sz)
+    if slen < 1e-4 then return ax, az, true end
+    return sx / slen, sz / slen, true
+end
+
+local MIDFIGHT_DANGER_PREFABS = {
+    merm = true, tallbird = true, beefalo = true, pigguard = true, werepig = true,
+    knight = true, bishop = true, rook = true, knight_nightmare = true,
+    bishop_nightmare = true, rook_nightmare = true, spider_warrior = true,
+    spider_dropper = true, spider_spitter = true, worm = true, hound = true,
+    firehound = true, icehound = true,
+}
+local MIDFIGHT_TENTACLE_PREFABS = {
+    tentacle = true, tentacle_pillar_arm = true,
+    bigshadowtentacle = true, shadowtentacle = true,
+}
+
+local function eval_midfight_flee(frame)
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
+    local p = frame.p
+    local px, pz = p.x or 0, p.z or 0
+    local hp = p.hp
+    local has_armor = ((p.head_absorb or 0) > 0 and (p.head_dur_pct or 0) > 0.01)
+        or ((p.body_absorb or 0) > 0 and (p.body_dur_pct or 0) > 0.01)
+    local near_tentacle, danger_hostile, targeting_rook = false, false, false
+    local targeting_non_bat, total_targeting, targeting_nightmare_monkeys = 0, 0, 0
+    local tx_sum, tz_sum, t_n = 0, 0, 0
+    for _, m in ipairs(frame.mobs or {}) do
+        if m and not m.dead and not m.sleeping then
+            local pr = m.prefab
+            local mx, mz = m.x or 0, m.z or 0
+            local d2 = (mx - px) * (mx - px) + (mz - pz) * (mz - pz)
+            if MIDFIGHT_TENTACLE_PREFABS[pr] and d2 <= 72.25 then
+                near_tentacle = true
+                tx_sum, tz_sum, t_n = tx_sum + mx, tz_sum + mz, t_n + 1
+            elseif m.targeting == true and d2 <= 144.0 and not (pr == "monkey" and m.nightmare ~= true) then
+                total_targeting = total_targeting + 1
+                tx_sum, tz_sum, t_n = tx_sum + mx, tz_sum + mz, t_n + 1
+                if MIDFIGHT_DANGER_PREFABS[pr] then danger_hostile = true end
+                if pr ~= "bat" then targeting_non_bat = targeting_non_bat + 1 end
+                if pr == "monkey" and m.nightmare == true then
+                    targeting_nightmare_monkeys = targeting_nightmare_monkeys + 1
+                end
+                if pr == "rook" or pr == "rook_nightmare" then targeting_rook = true end
+            end
+        end
+    end
+    for _, h in ipairs(frame.hazards or {}) do
+        if h and MIDFIGHT_TENTACLE_PREFABS[h.prefab] then
+            local hx, hz = h.x or 0, h.z or 0
+            local d2 = (hx - px) * (hx - px) + (hz - pz) * (hz - pz)
+            if d2 <= 72.25 then
+                near_tentacle = true
+                tx_sum, tz_sum, t_n = tx_sum + hx, tz_sum + hz, t_n + 1
+            end
+        end
+    end
+    if t_n == 0 then return false end
+    local should_flee = near_tentacle
+        or ((not has_armor) and (danger_hostile or targeting_non_bat >= 2))
+        or (targeting_nightmare_monkeys >= 2)
+        or (targeting_rook and targeting_non_bat >= 2)
+        or (targeting_non_bat >= 4)
+        or (hp ~= nil and hp <= 55 and targeting_non_bat >= 2 and total_targeting >= 4)
+        or (hp ~= nil and hp <= 45 and (targeting_non_bat >= 2 or (targeting_non_bat >= 1 and total_targeting >= 3)))
+        or (hp ~= nil and hp <= 30 and total_targeting >= 2)
+    if not should_flee then return false end
+    return true, tx_sum, tz_sum, t_n
+end
+
 local function hold_recovery(combat_rl, frame, px, pz, t, mode, cleared)
     local type = G.type
     -- combat_v2: hold handoff while reachable urgent/wanted loot or dropped gear remains.
@@ -398,6 +513,9 @@ end
 
 DST_MCP_Control = {
     hold_recovery = hold_recovery,
+    should_block_web_chase = should_block_web_chase,
+    steer_around_dropperweb = steer_around_dropperweb,
+    eval_midfight_flee = eval_midfight_flee,
     new = create_control,
     update_non_combat = update_non_combat,
     evade_falling_debris = evade_falling_debris,

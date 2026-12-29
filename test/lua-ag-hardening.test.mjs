@@ -1129,3 +1129,67 @@ TEST_RESULT = string.format('{"ok":true,"clear_hold":%s,"clear_id":"%s","web_hol
   assert.equal(out.clear_id, 'lan1');
   assert.equal(out.web_hold, false);
 });
+
+test('control.lua dropperweb chase guard, tangent steer, and mid-fight flee escalation', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+  const out = runLuaTest(jsonSource, `
+GLOBAL = _G
+local ctrl_mod = assert(load(CONTROL_SOURCE, "control.lua", "t", _G))()
+local hazards = {
+    { id = "dw1", prefab = "dropperweb", x = 350.6, z = -77.0, r = 2.5 },
+}
+
+-- 1. Blocking chase onto dropperweb when Wilson is off-web (Attempt-5 exact geometry!)
+local blk_bat = ctrl_mod.should_block_web_chase(hazards, 349.7, -84.7, 350.3, -78.5, false)
+assert(blk_bat == true, "Must block chasing a bat across dropperweb from off-web")
+local allow_on_web = ctrl_mod.should_block_web_chase(hazards, 349.7, -84.7, 350.3, -78.5, true)
+assert(allow_on_web == false, "Must not block attacks if Wilson is already on web")
+local allow_clear = ctrl_mod.should_block_web_chase(hazards, 349.7, -84.7, 340.0, -88.0, false)
+assert(allow_clear == false, "Must allow chasing mobs well away from dropperweb")
+
+-- 2. Steering DirectWalking tangentially around dropperweb instead of walking inside trigger radius
+local sdx, sdz, steered = ctrl_mod.steer_around_dropperweb(hazards, 350.6, -84.0, 0.0, 1.0, false)
+assert(steered == true, "Walking straight north into dropperweb at 7u must deflect")
+assert(math.abs(sdx) > 0.5 and sdz < 0.2, "Steered vector must slide tangentially/outward, got " .. sdx .. "," .. sdz)
+local adx, adz, away_steered = ctrl_mod.steer_around_dropperweb(hazards, 350.6, -82.0, 0.0, -1.0, false)
+assert(away_steered == false and adx == 0.0 and adz == -1.0, "Walking away from dropperweb must not be deflected")
+
+-- 3. Mid-fight ambush escalation catches Attempt-5's 2 spider_droppers + bats stunlock at <=55 HP
+local safe_frame = {
+    p = { x = 345, z = -80, hp = 95, head_absorb = 0.8, head_dur_pct = 0.8 },
+    mobs = {
+        { prefab = "bat", x = 346, z = -80, targeting = true },
+        { prefab = "bat", x = 344, z = -80, targeting = true },
+    },
+    hazards = hazards,
+}
+assert(ctrl_mod.eval_midfight_flee(safe_frame) == false, "Routine 2-bat fight at 95 HP must not flee")
+
+local gang_frame = {
+    p = { x = 345, z = -80, hp = 51, head_absorb = 0.8, head_dur_pct = 0.5 },
+    mobs = {
+        { prefab = "spider_dropper", x = 344, z = -81, targeting = true },
+        { prefab = "spider_dropper", x = 346, z = -80, targeting = true },
+        { prefab = "bat", x = 345, z = -82, targeting = true },
+        { prefab = "bat", x = 347, z = -80, targeting = true },
+    },
+    hazards = hazards,
+}
+local flee_gang, tx, tz, tn = ctrl_mod.eval_midfight_flee(gang_frame)
+assert(flee_gang == true and tn == 4, "2 spider_droppers + 2 bats at 51 HP must escalate to evade_and_escape")
+
+local monkey_frame = {
+    p = { x = 0, z = 0, hp = 120, head_absorb = 0.8, head_dur_pct = 0.9 },
+    mobs = {
+        { prefab = "monkey", nightmare = true, x = 3, z = 0, targeting = true },
+        { prefab = "monkey", nightmare = true, x = 4, z = 1, targeting = true },
+    },
+    hazards = {},
+}
+assert(ctrl_mod.eval_midfight_flee(monkey_frame) == true, "2 nightmare monkeys mid-fight must escalate to evade_and_escape")
+
+TEST_RESULT = '{"ok":true}'
+`);
+  assert.equal(out.ok, true);
+});

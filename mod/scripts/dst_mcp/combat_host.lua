@@ -1589,10 +1589,13 @@ function M.bind(ctx)
         crl_release_attack()
         crl_clear_pursuit(true)
         if move and move > 0 and type(dx) == "number" and type(dz) == "number" then
-            if combat_rl.last_move ~= move or combat_rl.pursuing or not player:HasTag("moving") then
-                G.SendRPCToServer(G.RPC.DirectWalking, dx, dz)
+            local frame_cur = combat_rl.last_frame
+            local on_web_cur = (frame_cur and frame_cur.p and frame_cur.p.on_web == true) or false
+            local sdx, sdz, steered = control_mod.steer_around_dropperweb(frame_cur and frame_cur.hazards, px, pz, dx, dz, on_web_cur)
+            if steered or combat_rl.last_move ~= move or combat_rl.pursuing or not player:HasTag("moving") then
+                G.SendRPCToServer(G.RPC.DirectWalking, sdx, sdz)
             end
-            combat_rl.last_move = move
+            combat_rl.last_move = steered and -1 or move
             combat_rl.pursuing = false
         else
             if combat_rl.last_move ~= 0 or combat_rl.pursuing or player:HasTag("moving") then
@@ -2452,6 +2455,13 @@ function M.bind(ctx)
                 local pr = target.prefab
                 local phys_r = (target.GetPhysicsRadius and target:GetPhysicsRadius(0.5)) or 0.5
                 local melee_r = 2.0 + phys_r
+                local frame_cur = combat_rl.last_frame
+                local on_web_cur = (frame_cur and frame_cur.p and frame_cur.p.on_web == true) or false
+                if combat_rl.mode ~= "engage_target" and dist2 > melee_r * melee_r
+                    and control_mod.should_block_web_chase(frame_cur and frame_cur.hazards, px, pz, tx, tz, on_web_cur) then
+                    crl_apply_move(player, px, pz, move, dx, dz, req_id)
+                    return
+                end
                 local can_chain = player:HasTag("attack") and dist2 <= melee_r * melee_r
                 if busy and not can_chain then return end
                 local is_neutral = COMBAT_NEUTRAL_FORCE[pr]
@@ -2833,6 +2843,69 @@ function M.bind(ctx)
         end
     end
 
+    local function crl_pick_flee_bearing(px, pz, threat_sum_x, threat_sum_z, threat_n, hazards)
+        if not threat_n or threat_n <= 0 then return 0, 0, false end
+        local away_x = px - (threat_sum_x / threat_n)
+        local away_z = pz - (threat_sum_z / threat_n)
+        local alen = math.sqrt(away_x * away_x + away_z * away_z)
+        if alen > 1e-3 then
+            away_x, away_z = away_x / alen, away_z / alen
+        else
+            away_x, away_z = 1.0, 0.0
+        end
+        local wmap = G.TheWorld and G.TheWorld.Map
+        local creep = G.TheWorld and G.TheWorld.GroundCreep
+        local web_pts = {}
+        if type(hazards) == "table" then
+            for _, h in ipairs(hazards) do
+                if h and h.prefab == "dropperweb" then web_pts[#web_pts + 1] = {h.x or 0, h.z or 0} end
+            end
+        elseif G.TheSim and G.TheSim.FindEntities then
+            for _, e in ipairs(G.TheSim:FindEntities(px, 0, pz, 26)) do
+                if e and e:IsValid() and e.prefab == "dropperweb" and e.Transform then
+                    local wx, _, wz = e.Transform:GetWorldPosition()
+                    web_pts[#web_pts + 1] = {wx, wz}
+                end
+            end
+        end
+        if wmap and wmap.IsPassableAtPoint then
+            local best_score = -1e9
+            local best_dx, best_dz = away_x, away_z
+            for k = 0, 15 do
+                local ang = k * (math.pi / 8.0)
+                local rdx, rdz = math.cos(ang), math.sin(ang)
+                local depth = 0
+                local web_hit = false
+                for _, probe in ipairs({ 4, 8, 12, 16, 22 }) do
+                    local cx, cz = px + rdx * probe, pz + rdz * probe
+                    local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, cx, 0, cz)
+                    if ok_p and pass then
+                        depth = probe
+                        if not web_hit and creep and creep.OnCreep then
+                            local ok_w, on_web = pcall(creep.OnCreep, creep, cx, 0, cz)
+                            if ok_w and on_web == true then web_hit = true end
+                        end
+                        if not web_hit then
+                            for _, wp in ipairs(web_pts) do
+                                if ((cx - wp[1])^2 + (cz - wp[2])^2) <= 42.25 then web_hit = true; break end
+                            end
+                        end
+                    else
+                        break
+                    end
+                end
+                local dot = rdx * away_x + rdz * away_z
+                local score = dot * 2.0 + (depth / 22.0) * 3.0 - (depth < 8 and 4.0 or 0.0) - (web_hit and 6.0 or 0.0)
+                if score > best_score then
+                    best_score = score
+                    best_dx, best_dz = rdx, rdz
+                end
+            end
+            return best_dx, best_dz, true
+        end
+        return away_x, away_z, true
+    end
+
     local function combat_rl_tick()
         if not combat_rl.active then return end
         local lc = lifecycle()
@@ -2869,6 +2942,48 @@ function M.bind(ctx)
         local pending_handoff = combat_rl.pending_async_handoff
         combat_rl.pending_async_handoff = nil
         if crl_check_handoff(frame, pending_handoff) then return end
+
+        -- Mid-fight escalation: if a defend_only self-defense encounter snowballs into a gang-up,
+        -- Rook overlap, Nightmare Monkey pack, tentacle hazard, or low-HP multi-mob stunlock,
+        -- immediately transition to evade_and_escape with a web-avoiding flee bearing.
+        if combat_rl.mode == "defend_only" and combat_rl.job_id == nil then
+            local need_flee, tx_sum, tz_sum, t_n = control_mod.eval_midfight_flee(frame)
+            if need_flee then
+                local fpx, fpz = (frame.p and frame.p.x) or 0, (frame.p and frame.p.z) or 0
+                local fdx, fdz, has_flee = crl_pick_flee_bearing(fpx, fpz, tx_sum, tz_sum, t_n, frame.hazards)
+                combat_rl.mode = "evade_and_escape"
+                combat_rl.flee_dx, combat_rl.flee_dz, combat_rl.has_flee_bearing = fdx, fdz, has_flee
+                combat_rl.start_x, combat_rl.start_z = fpx, fpz
+                combat_rl.loot_mode = "none"
+                combat_rl.clear_since = nil
+                combat_rl.timeout_seconds = math.min(combat_rl.timeout_seconds or 90, (t - (combat_rl.started_at or t)) + 20)
+                crl_release_attack()
+                crl_clear_pursuit(true)
+                if type(frame.goal) == "table" then
+                    frame.goal.mode = "evade_and_escape"
+                    frame.goal.flee_dx, frame.goal.flee_dz = r3(fdx), r3(fdz)
+                    frame.goal.flee_bearing = has_flee and {x = r3(fdx), z = r3(fdz)} or nil
+                    frame.goal.has_flee_bearing = has_flee
+                    frame.goal.loot_mode = "none"
+                    frame.goal.loot_mode_urgent = false
+                    frame.goal.loot_mode_wanted = false
+                end
+                local player = G.ThePlayer
+                local dark_shard = (frame.world and (frame.world.shard == "caves" or (frame.world.phase == "night" and not frame.world.full_moon)))
+                if dark_shard and player and player:IsValid() and G.ACTIONS and G.ACTIONS.EQUIP and G.RPC and G.RPC.UseItemFromInvTile then
+                    local hp_f = frame.p and frame.p.hands
+                    local glow_ok = (frame.p and frame.p.glow_rem or 0) > 5.0
+                    if hp_f ~= "lantern" and hp_f ~= "torch" and not glow_ok then
+                        local light_it = rl_find_inv_item(player, "lantern", false, true)
+                            or (((frame.p and frame.p.lval or 1) < 0.55) and rl_find_inv_item(player, "torch", false, true) or nil)
+                        if light_it then
+                            combat_rl.restore_hands = nil
+                            pcall(G.SendRPCToServer, G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, light_it)
+                        end
+                    end
+                end
+            end
+        end
 
         if combat_rl.backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
@@ -3273,48 +3388,7 @@ function M.bind(ctx)
             or (hp_cur ~= nil and hp_cur <= 45 and targeting_non_bat >= 2)
         local flee_dx, flee_dz, has_flee = 0, 0, false
         if should_flee and threat_n > 0 then
-            local away_x = px - (threat_sum_x / threat_n)
-            local away_z = pz - (threat_sum_z / threat_n)
-            local alen = math.sqrt(away_x * away_x + away_z * away_z)
-            if alen > 1e-3 then
-                away_x, away_z = away_x / alen, away_z / alen
-            else
-                away_x, away_z = 1.0, 0.0
-            end
-            local wmap = G.TheWorld and G.TheWorld.Map
-            local creep = G.TheWorld and G.TheWorld.GroundCreep
-            if wmap and wmap.IsPassableAtPoint then
-                local best_score = -1e9
-                local best_dx, best_dz = away_x, away_z
-                for k = 0, 15 do
-                    local ang = k * (math.pi / 8.0)
-                    local rdx, rdz = math.cos(ang), math.sin(ang)
-                    local depth = 0
-                    local web_hit = false
-                    for _, probe in ipairs({ 4, 8, 12, 16, 22 }) do
-                        local cx, cz = px + rdx * probe, pz + rdz * probe
-                        local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, cx, 0, cz)
-                        if ok_p and pass then
-                            depth = probe
-                            if not web_hit and creep and creep.OnCreep then
-                                local ok_w, on_web = pcall(creep.OnCreep, creep, cx, 0, cz)
-                                if ok_w and on_web == true then web_hit = true end
-                            end
-                        else
-                            break
-                        end
-                    end
-                    local dot = rdx * away_x + rdz * away_z
-                    local score = dot * 2.0 + (depth / 22.0) * 3.0 - (depth < 8 and 4.0 or 0.0) - (web_hit and 6.0 or 0.0)
-                    if score > best_score then
-                        best_score = score
-                        best_dx, best_dz = rdx, rdz
-                    end
-                end
-                flee_dx, flee_dz, has_flee = best_dx, best_dz, true
-            else
-                flee_dx, flee_dz, has_flee = away_x, away_z, true
-            end
+            flee_dx, flee_dz, has_flee = crl_pick_flee_bearing(px, pz, threat_sum_x, threat_sum_z, threat_n, nil)
         end
         if combat_rl.backend == "lua" then
             local eng, lerr = crl_ensure_lua_engine()
