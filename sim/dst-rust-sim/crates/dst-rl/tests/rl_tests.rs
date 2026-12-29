@@ -62,14 +62,33 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn sibling_dst_mcp_root() -> PathBuf {
-    let root = repo_root();
+fn resolve_dst_mcp_root_from(root: &std::path::Path) -> PathBuf {
     if let Some(enclosing) = root.parent().and_then(|p| p.parent()) {
-        if enclosing.join("mod/scripts/dst_mcp").is_dir() || enclosing.join(".local").is_dir() {
+        if enclosing.join("mod/scripts/dst_mcp").is_dir() {
             return enclosing.to_path_buf();
         }
     }
     root.parent().unwrap().join("dst-mcp")
+}
+
+fn sibling_dst_mcp_root() -> PathBuf {
+    resolve_dst_mcp_root_from(&repo_root())
+}
+
+#[test]
+fn test_resolve_dst_mcp_root_handles_colocated_and_standalone_with_grandparent_dot_local() {
+    let tmp = OwnedTempDir::create_unique("dst-rl-root-resolve");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".local")).unwrap();
+    let standalone_root = home.join("dev/dst-rust-sim");
+    let sibling_mcp = home.join("dev/dst-mcp");
+    std::fs::create_dir_all(&standalone_root).unwrap();
+    std::fs::create_dir_all(sibling_mcp.join("mod/scripts/dst_mcp")).unwrap();
+    assert_eq!(resolve_dst_mcp_root_from(&standalone_root), sibling_mcp);
+
+    let colocated_root = sibling_mcp.join("sim/dst-rust-sim");
+    std::fs::create_dir_all(&colocated_root).unwrap();
+    assert_eq!(resolve_dst_mcp_root_from(&colocated_root), sibling_mcp);
 }
 
 fn find_scripts_zip() -> Option<PathBuf> {
