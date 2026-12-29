@@ -71,3 +71,37 @@ A textual sweep of the installed scripts found 938 references to `FindEntities` 
 - `entityscript.lua` computes point distance in X/Z. `components/playercontroller.lua` expands searches and then adjusts target distance by physical radius. Ground-pound logic expands some platform queries. These suggest origin-based lookup. They do not prove the native query ignores height or extent.
 - Callers often check visibility, death or validity and explicitly exclude INLIMBO. Test default inclusion independently for each state. Client queries see a different population from server queries. Never equate a server query result with agent knowledge.
 - Unknowns include tie order, exact radius boundary, parent transforms, tag mutation, sleep, pending removal, same-tick visibility and whether existing result arrays retain removed references. A separate spatial index is plausible. No particular native data structure has been established.
+
+## Entity lifecycle and scheduling
+
+Inspection of build 768999 after bootstrap found several independent kinds of sleep. No active-world percentage or dedicated-server activation radius has been measured.
+
+- `mainfunctions.lua` registers a native entity by GUID in Ents. `entityscript.lua` defers brain startup until the engine supplies the initial sleep state. Removal unregisters managers and cancels work. Test the lifetime of surviving Lua references separately.
+- Engine entity sleep invokes prefab and component callbacks, disables the brain and hibernates the stategraph. A factory-backed brain can be discarded and recreated on wake outside limbo. Physics sleep has separate callbacks. Gameplay sleep is another state entirely.
+- Combat cancels periodic retargeting and locomotion stops on sleep. Eligible spiders can return home. Evergreens shed some components. Growable can defer growth and catch up on wake unless configured for offscreen growth. A global long update is a separate mechanism. Verify actual shard behavior.
+- Hunger normally schedules one-second updates. Perishable schedules roughly 10–10.27 seconds apart with a randomized initial delay. Entity sleep alone does not establish which scheduled tasks run.
+- In `update.lua` the ordinary scheduler catches up outstanding ticks, then registered component updates and deferred changes run, then stategraphs and brains run for each outstanding tick. Managers can wait for deadlines or hibernate. Native animation, activation and physics ordering remains open.
+- In `scheduler.lua` a newly scheduled ordinary task has a minimum deadline of the next scheduler tick, even for zero delay. Check the Guardian's first ring against that deadline before attributing a one-tick offset to animation.
+
+## Offline Lua probes
+
+These one-off in-memory probes used Windows build 768999 and LuaJIT 2.1.1736781742 via a local Python process. They ran outside this repository. No harness, game files or raw captures are checked in. Both game executables contained Lua 5.1.4 version strings. Klei's exact runtime configuration remains unknown.
+
+| Probe | Observed result | Limits |
+| --- | --- | --- |
+| Load each Lua entry separately | 4,117 of 4,119 accepted from 4,133 archive entries, about 49.2 MiB uncompressed Lua input | No gameplay execution in this pass |
+| Failures | `nis/xbnyn.lua` contained incompatible bytecode. `components/weather.lua` exceeded the tested compiler's 60-upvalue limit | Weather is referenced by `prefabs/forest_network.lua`. Check reachability separately for each scenario |
+| Normal startup | After basic time support, `main.lua` stopped at a missing TheSim. EntityScript separately needed Entity | Neither path reached a running world |
+| Selected definitions | 24 modules initialized with JIT off. Approximate collected Lua heap grew from 29.5 KiB to 620.5 KiB | Excludes native memory and complete entity instances |
+| Hunger | Original component and scheduler produced 100, 99, 98, 97 at seconds 0–3 | Default component on a mock entity. No player prefab or server parity test |
+
+The 24 modules loaded in order were `class`, `vector3`, `vecutil`, `vec3util`, `mathutil`, `math2d`, `scheduler`, `stategraph`, `behaviourtree`, `brain`, `physics`, `util/sourcemodifierlist`, `components/hunger`, `components/health`, `components/timer`, `components/perishable`, `components/spdamageutil`, `util/tickrate`, `equipslotutil`, `techtree`, `components/combat`, `components/locomotor`, `components/inventory` and `components/builder`. The loader supplied selected modules in memory and cleared preload entries before the retained heap reading.
+
+The probe supplied a 30 Hz clock, argument packing, profiler callbacks, mock replica setters and event handling. Its mock periodic-task method delegated to the original scheduler. After three seconds it added 1,000 mock hunger entities to the original one. Three consecutive 900-tick windows in each mode left the first added entity at 70, 40 and 10 hunger.
+
+| LuaJIT mode | Added Lua heap for 1,000 mocks | Wall milliseconds per 900 ticks |
+| --- | ---: | --- |
+| Interpreter | 1,782.2 KiB | 65.94, 68.04, 74.86 |
+| JIT enabled | 1,812.5 KiB | 13.80, 11.66, 17.28 |
+
+These timings cover a homogeneous scheduler workload. The interpreter was LuaJIT with compilation disabled. The three windows shared state within each mode. Neither mode exercised real Rust bindings, full brains, spatial queries, physics or populated worlds. The [runtime plan](RUNTIME_PLAN.md) defines the comparisons needed before selecting a runtime.

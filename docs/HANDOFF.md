@@ -1,15 +1,12 @@
 # Session handoff
 
-**Current state** — The operator created an empty sibling folder and requested Git initialization and documentation only. This is the first research baseline. No implementation, native instrumentation, dependency setup or benchmark has begun. No follow-up experiment is running.
+**Current state** — Documentation only. Subsequent inspection and one-off LuaJIT probes are summarized in [findings](FINDINGS.md#offline-lua-probes). The original scheduler and hunger component ran with mock services. No Rust host, in-repo probe, populated world benchmark or live instrumentation exists.
 
-## Next discussion
+## Next task
 
-Investigate **entity lifecycle, sleeping and simulation scheduling**. How much of a populated world actually runs each tick? The answer affects compatibility and throughput more than an empty-world benchmark.
+Start with [the native dependency inventory](RUNTIME_PLAN.md#1-inventory-native-dependencies-first). Compare dedicated startup with the smallest route to creating, ticking and removing one entity. Record Lua dependencies, native candidates and unresolved dynamic calls separately. The first decision is what the host must supply before EntityScript can initialize.
 
-1. Inspect the local Lua update loop, scheduler, stategraph and brain managers, entity sleep/wake hooks, periodic tasks and long-update behavior. Identify where control crosses into the engine. Record which ordering is visible in Lua and which requires measurement.
-2. Trace the same lifecycle for an inert resource, a spider, a dropped perishable and an inventory item. Ask what happens when the last player leaves, simulation pauses, the world saves or the shard unloads. Keep these conditions separate.
-3. Design the smallest controlled server observation from [the first experiments](VALIDATION.md#first-experiments). Establish what can be observed without changing the result. Discuss instrumentation scope before implementation.
-4. When implementation is requested, choose a narrow feasibility test. Confirm Lua dialect, minimal initialization dependencies and missing binding diagnostics before committing to a full engine or a physics library.
+Then reproduce the isolated probes and profile [entity lifecycle and scheduling](FINDINGS.md#entity-lifecycle-and-scheduling) on an authorized controlled server. Measure actual work per tick before projecting throughput or per-world memory. The [runtime feasibility plan](RUNTIME_PLAN.md) gives the milestone sequence and decision criteria.
 
 ## Decisions already made
 

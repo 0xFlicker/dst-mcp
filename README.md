@@ -4,13 +4,14 @@ Can we run a Wilson expedition faster than real time while preserving the decisi
 
 This is an exploratory project for a headless Rust runtime. The working idea is to run gameplay Lua from an operator's installed copy of DST, supply the native services it expects, and start from pregenerated worlds. The first test of that idea is whether we can reproduce a short interaction tick by tick.
 
-**Status — documentation only.** There is no Cargo project, executable, build step, dependency selection or benchmark yet. No game files are included. This is an independent research project with no affiliation with Klei.
+**Status — documentation only.** There is no Cargo project, executable, build step, dependency selection or benchmark harness here. Early offline Lua probes are documented in the findings. No game files are included. This is an independent research project with no affiliation with Klei.
 
 ## Start here
 
 | Document | What it answers |
 | --- | --- |
 | [Session handoff](docs/HANDOFF.md) | Where did we leave off and what should we investigate next? |
+| [Lua runtime feasibility plan](docs/RUNTIME_PLAN.md) | Which native bindings do we need, and how will we measure speed and memory? |
 | [Research findings](docs/FINDINGS.md) | What did the installed Lua, animation metadata and existing trials tell us? |
 | [Runtime design](docs/ARCHITECTURE.md) | What belongs in Lua, Rust and the evaluation harness? |
 | [Measurement plan](docs/VALIDATION.md) | How will we distinguish competing explanations and detect drift? |
