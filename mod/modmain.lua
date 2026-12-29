@@ -4169,7 +4169,18 @@ local function execute(command)
         if not CAT.portable_lights[args.recipe] and args.recipe ~= "campfire" and args.recipe ~= "firepit"
             and args.recipe ~= "coldfire" and args.recipe ~= "coldfirepit" and lit.needs_work_light(world) then
             local px, _, pz = player.Transform:GetWorldPosition()
-            if not lit.stationary_light_at(px, pz) then error("Night crafting requires observed stationary light") end
+            local eq_now = inventory().equipped or {}
+            local eq_h = eq_now[G.EQUIPSLOTS.HANDS]
+            local eq_hd = eq_now[G.EQUIPSLOTS.HEAD]
+            local eq_bd = eq_now[G.EQUIPSLOTS.BODY]
+            local active_carried_light = (player.IsInLight and player:IsInLight() == true) and (
+                (eq_h and CAT.portable_lights[eq_h.prefab] and (eq_h.percent or 0) > 0.08)
+                or (eq_hd and eq_hd.prefab == "molehat" and (eq_hd.percent or 0) > 0.05)
+                or (eq_bd and eq_bd.prefab == "yellowamulet" and (eq_bd.percent or 0) > 0.05)
+            )
+            if not lit.stationary_light_at(px, pz) and not active_carried_light then
+                error("Night crafting requires observed stationary light or active carried light")
+            end
         end
         if builder:IsBusy() then error("Inventory is busy; wait before crafting") end
         if not available.can_build then error("Recipe needs ingredients or an accessible prototyper; inspect recipes") end

@@ -468,6 +468,88 @@ local EMERGENCY_PANFLUTE_PREFABS = {
     hound = true, firehound = true, icehound = true,
 }
 
+local PANFLUTE_IMMUNE_PREFABS = {
+    crawlinghorror = true, terrorbeak = true,
+    crawlingnightmare = true, nightmarebeak = true, ruinsnightmare = true,
+    shadowtentacle = true, bigshadowtentacle = true,
+    tentacle = true, tentacle_pillar_arm = true, tentacle_pillar = true,
+}
+
+local function has_sleepable_panflute_target(frame, max_dist)
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
+    local px, pz = frame.p.x or 0, frame.p.z or 0
+    local r2 = (max_dist or 14.5) * (max_dist or 14.5)
+    for _, m in ipairs(frame.mobs or {}) do
+        if m and not m.dead and not m.sleeping and not m.noattack then
+            local pr = m.prefab
+            if pr and not PANFLUTE_IMMUNE_PREFABS[pr] and not (pr == "monkey" and m.nightmare ~= true) then
+                local mx, mz = m.x or 0, m.z or 0
+                local d2 = (mx - px) * (mx - px) + (mz - pz) * (mz - pz)
+                if d2 <= r2 then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function pick_passable_flee_bearing(px, pz, away_x, away_z, passable_fn, web_fn, web_pts, mobs, prev_dx, prev_dz)
+    if G.type(passable_fn) ~= "function" then
+        return away_x, away_z, true
+    end
+    local best_score = -1e9
+    local best_dx, best_dz = away_x, away_z
+    local has_prev = G.type(prev_dx) == "number" and G.type(prev_dz) == "number" and (prev_dx * prev_dx + prev_dz * prev_dz) > 0.25
+    for k = 0, 15 do
+        local ang = k * (math.pi / 8.0)
+        local rdx, rdz = math.cos(ang), math.sin(ang)
+        local depth = 0
+        local web_hit = false
+        for _, probe in ipairs({ 3, 6, 10, 14, 18, 22 }) do
+            local cx, cz = px + rdx * probe, pz + rdz * probe
+            if passable_fn(cx, cz) then
+                depth = probe
+                if not web_hit and G.type(web_fn) == "function" and web_fn(cx, cz) then
+                    web_hit = true
+                end
+                if not web_hit and G.type(web_pts) == "table" then
+                    for _, wp in ipairs(web_pts) do
+                        if ((cx - wp[1])^2 + (cz - wp[2])^2) <= 42.25 then web_hit = true; break end
+                    end
+                end
+            else
+                break
+            end
+        end
+        local mob_pen = 0
+        if G.type(mobs) == "table" then
+            for _, m in ipairs(mobs) do
+                if m and not m.dead and not m.sleeping and (m.targeting == true or m.hostile == true)
+                    and not (m.prefab == "monkey" and m.nightmare ~= true) then
+                    local mdx, mdz = (m.x or px) - px, (m.z or pz) - pz
+                    local md = math.sqrt(mdx * mdx + mdz * mdz)
+                    if md > 0.1 and md <= 14.0 then
+                        local mdot = (mdx / md) * rdx + (mdz / md) * rdz
+                        if mdot > 0.45 then
+                            mob_pen = mob_pen + (mdot - 0.45) * (1.0 - md / 15.0) * 5.0
+                        end
+                    end
+                end
+            end
+        end
+        local dot = rdx * away_x + rdz * away_z
+        local cliff_pen = (depth < 6 and 12.0) or (depth < 10 and 6.0) or (depth < 14 and 2.0) or 0.0
+        local cont = (has_prev and depth >= 12 and mob_pen < 1.5) and (0.8 * (rdx * prev_dx + rdz * prev_dz)) or 0.0
+        local score = dot * 2.0 + (depth / 22.0) * 3.5 + cont - cliff_pen - (web_hit and 6.0 or 0.0) - mob_pen
+        if score > best_score then
+            best_score = score
+            best_dx, best_dz = rdx, rdz
+        end
+    end
+    return best_dx, best_dz, true
+end
+
 local function eval_emergency_panflute(frame, hp_now)
     if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
     local px, pz = frame.p.x or 0, frame.p.z or 0
@@ -591,6 +673,8 @@ DST_MCP_Control = {
     steer_around_dropperweb = steer_around_dropperweb,
     eval_midfight_flee = eval_midfight_flee,
     eval_emergency_panflute = eval_emergency_panflute,
+    has_sleepable_panflute_target = has_sleepable_panflute_target,
+    pick_passable_flee_bearing = pick_passable_flee_bearing,
     new = create_control,
     update_non_combat = update_non_combat,
     evade_falling_debris = evade_falling_debris,

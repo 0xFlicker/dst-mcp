@@ -1592,6 +1592,22 @@ function M.bind(ctx)
             local frame_cur = combat_rl.last_frame
             local on_web_cur = (frame_cur and frame_cur.p and frame_cur.p.on_web == true) or false
             local sdx, sdz, steered = control_mod.steer_around_dropperweb(frame_cur and frame_cur.hazards, px, pz, dx, dz, on_web_cur)
+            if combat_rl.mode == "evade_and_escape" and combat_rl.has_flee_bearing then
+                local wmap = G.TheWorld and G.TheWorld.Map
+                if wmap and wmap.IsPassableAtPoint then
+                    local ok1, p1 = pcall(wmap.IsPassableAtPoint, wmap, px + sdx * 1.5, 0, pz + sdz * 1.5)
+                    local ok2, p2 = pcall(wmap.IsPassableAtPoint, wmap, px + sdx * 3.0, 0, pz + sdz * 3.0)
+                    if (ok1 and not p1) or (ok2 and not p2) then
+                        local fdx, fdz = combat_rl.flee_dx or 0, combat_rl.flee_dz or 0
+                        if (fdx * fdx + fdz * fdz) > 0.25 then
+                            local okf, pf = pcall(wmap.IsPassableAtPoint, wmap, px + fdx * 3.0, 0, pz + fdz * 3.0)
+                            if okf and pf then
+                                sdx, sdz, steered = fdx, fdz, true
+                            end
+                        end
+                    end
+                end
+            end
             if steered or combat_rl.last_move ~= move or combat_rl.pursuing or not player:HasTag("moving") then
                 G.SendRPCToServer(G.RPC.DirectWalking, sdx, sdz)
             end
@@ -2781,7 +2797,12 @@ function M.bind(ctx)
                 combat_rl.action_hold_until = t + 0.45
             end
         elseif verb == 16 and combat_rl.allow_panflute and not busy and not active_item and t >= (combat_rl.verb_cd[16] or 0) then
-            -- PLAY_PANFLUTE: enforce hard last-charge reserve (>= 15% unless use_last_panflute) + 15 Hz cast-lock.
+            -- PLAY_PANFLUTE: never waste a charge on immune shadows (crawlinghorror/terrorbeak/nightmare);
+            -- enforce hard last-charge reserve (>= 15% unless use_last_panflute) + 15 Hz cast-lock.
+            if not control_mod.has_sleepable_panflute_target(combat_rl.last_frame, 14.5) then
+                crl_apply_move(player, px, pz, move, dx, dz, req_id)
+                return
+            end
             local it = combat_find_inv_best(player, {panflute = 1}, false, ruins.panflute_min_pct(combat_rl))
             if it and G.ACTIONS.PLAY then
                 local pct_before = combat_item_pct(it)
@@ -2892,8 +2913,14 @@ function M.bind(ctx)
         end
     end
 
-    local function crl_pick_flee_bearing(px, pz, threat_sum_x, threat_sum_z, threat_n, hazards)
-        if not threat_n or threat_n <= 0 then return 0, 0, false end
+    local function crl_pick_flee_bearing(px, pz, threat_sum_x, threat_sum_z, threat_n, hazards, mobs, prev_dx, prev_dz)
+        if not threat_n or threat_n <= 0 then
+            if type(prev_dx) == "number" and type(prev_dz) == "number" and (prev_dx * prev_dx + prev_dz * prev_dz) > 0.25 then
+                threat_sum_x, threat_sum_z, threat_n = px - prev_dx * 8.0, pz - prev_dz * 8.0, 1
+            else
+                return 0, 0, false
+            end
+        end
         local away_x = px - (threat_sum_x / threat_n)
         local away_z = pz - (threat_sum_z / threat_n)
         local alen = math.sqrt(away_x * away_x + away_z * away_z)
@@ -2918,39 +2945,15 @@ function M.bind(ctx)
             end
         end
         if wmap and wmap.IsPassableAtPoint then
-            local best_score = -1e9
-            local best_dx, best_dz = away_x, away_z
-            for k = 0, 15 do
-                local ang = k * (math.pi / 8.0)
-                local rdx, rdz = math.cos(ang), math.sin(ang)
-                local depth = 0
-                local web_hit = false
-                for _, probe in ipairs({ 4, 8, 12, 16, 22 }) do
-                    local cx, cz = px + rdx * probe, pz + rdz * probe
-                    local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, cx, 0, cz)
-                    if ok_p and pass then
-                        depth = probe
-                        if not web_hit and creep and creep.OnCreep then
-                            local ok_w, on_web = pcall(creep.OnCreep, creep, cx, 0, cz)
-                            if ok_w and on_web == true then web_hit = true end
-                        end
-                        if not web_hit then
-                            for _, wp in ipairs(web_pts) do
-                                if ((cx - wp[1])^2 + (cz - wp[2])^2) <= 42.25 then web_hit = true; break end
-                            end
-                        end
-                    else
-                        break
-                    end
-                end
-                local dot = rdx * away_x + rdz * away_z
-                local score = dot * 2.0 + (depth / 22.0) * 3.0 - (depth < 8 and 4.0 or 0.0) - (web_hit and 6.0 or 0.0)
-                if score > best_score then
-                    best_score = score
-                    best_dx, best_dz = rdx, rdz
-                end
+            local passable_fn = function(cx, cz)
+                local ok_p, pass = pcall(wmap.IsPassableAtPoint, wmap, cx, 0, cz)
+                return ok_p and pass == true
             end
-            return best_dx, best_dz, true
+            local web_fn = (creep and creep.OnCreep) and function(cx, cz)
+                local ok_w, on_web = pcall(creep.OnCreep, creep, cx, 0, cz)
+                return ok_w and on_web == true
+            end or nil
+            return control_mod.pick_passable_flee_bearing(px, pz, away_x, away_z, passable_fn, web_fn, web_pts, mobs, prev_dx, prev_dz)
         end
         return away_x, away_z, true
     end
@@ -2999,9 +3002,11 @@ function M.bind(ctx)
             local need_flee, tx_sum, tz_sum, t_n = control_mod.eval_midfight_flee(frame)
             if need_flee then
                 local fpx, fpz = (frame.p and frame.p.x) or 0, (frame.p and frame.p.z) or 0
-                local fdx, fdz, has_flee = crl_pick_flee_bearing(fpx, fpz, tx_sum, tz_sum, t_n, frame.hazards)
+                local fdx, fdz, has_flee = crl_pick_flee_bearing(fpx, fpz, tx_sum, tz_sum, t_n, frame.hazards, frame.mobs, nil, nil)
                 combat_rl.mode = "evade_and_escape"
                 combat_rl.flee_dx, combat_rl.flee_dz, combat_rl.has_flee_bearing = fdx, fdz, has_flee
+                combat_rl.flee_refresh_t = t
+                combat_rl.flee_prog_x, combat_rl.flee_prog_z, combat_rl.flee_prog_t = fpx, fpz, t
                 combat_rl.start_x, combat_rl.start_z = fpx, fpz
                 combat_rl.loot_mode = "none"
                 combat_rl.clear_since = nil
@@ -3029,6 +3034,54 @@ function M.bind(ctx)
                             combat_rl.restore_hands = nil
                             pcall(G.SendRPCToServer, G.RPC.UseItemFromInvTile, G.ACTIONS.EQUIP.code, light_it)
                         end
+                    end
+                end
+            end
+        end
+
+        -- Dynamic chasm-aware flee bearing: never let evade_and_escape pin Wilson against an
+        -- IMPASSABLE chasm cliff or run headfirst into a fresh Ruins pack on a stale static bearing.
+        if combat_rl.mode == "evade_and_escape" and frame.p then
+            local fpx, fpz = frame.p.x or 0, frame.p.z or 0
+            if combat_rl.flee_prog_x == nil then
+                combat_rl.flee_prog_x, combat_rl.flee_prog_z, combat_rl.flee_prog_t = fpx, fpz, t
+            elseif ((fpx - combat_rl.flee_prog_x)^2 + (fpz - combat_rl.flee_prog_z)^2) >= 2.25 then
+                combat_rl.flee_prog_x, combat_rl.flee_prog_z, combat_rl.flee_prog_t = fpx, fpz, t
+            end
+            local stalled = (t - (combat_rl.flee_prog_t or t)) >= 0.45
+            local fwd_blocked = false
+            local wmap = G.TheWorld and G.TheWorld.Map
+            if combat_rl.has_flee_bearing and wmap and wmap.IsPassableAtPoint then
+                local cfdx, cfdz = combat_rl.flee_dx or 0, combat_rl.flee_dz or 0
+                for _, d_chk in ipairs({ 3, 6, 9 }) do
+                    local ok_c, pass_c = pcall(wmap.IsPassableAtPoint, wmap, fpx + cfdx * d_chk, 0, fpz + cfdz * d_chk)
+                    if ok_c and not pass_c then fwd_blocked = true; break end
+                end
+            end
+            if fwd_blocked or stalled or (t - (combat_rl.flee_refresh_t or 0)) >= 0.45 then
+                local tx_s, tz_s, tn_s = 0, 0, 0
+                for _, m in ipairs(frame.mobs or {}) do
+                    if m and not m.dead and not m.sleeping and (m.targeting == true or m.hostile == true)
+                        and not (m.prefab == "monkey" and m.nightmare ~= true) then
+                        local mx, mz = m.x or fpx, m.z or fpz
+                        if ((mx - fpx)^2 + (mz - fpz)^2) <= 256.0 then
+                            tx_s, tz_s, tn_s = tx_s + mx, tz_s + mz, tn_s + 1
+                        end
+                    end
+                end
+                local nfdx, nfdz, nhas = crl_pick_flee_bearing(
+                    fpx, fpz, tx_s, tz_s, tn_s, frame.hazards, frame.mobs,
+                    combat_rl.has_flee_bearing and combat_rl.flee_dx or nil,
+                    combat_rl.has_flee_bearing and combat_rl.flee_dz or nil
+                )
+                if nhas then
+                    combat_rl.flee_dx, combat_rl.flee_dz, combat_rl.has_flee_bearing = nfdx, nfdz, true
+                    combat_rl.flee_refresh_t = t
+                    if stalled then combat_rl.flee_prog_t = t end
+                    if type(frame.goal) == "table" then
+                        frame.goal.flee_dx, frame.goal.flee_dz = r3(nfdx), r3(nfdz)
+                        frame.goal.flee_bearing = {x = r3(nfdx), z = r3(nfdz)}
+                        frame.goal.has_flee_bearing = true
                     end
                 end
             end
@@ -3187,6 +3240,8 @@ function M.bind(ctx)
         combat_rl.flee_dx = tonumber(cfg.flee_dx) or 0
         combat_rl.flee_dz = tonumber(cfg.flee_dz) or 0
         combat_rl.has_flee_bearing = cfg.has_flee_bearing == true
+        combat_rl.flee_refresh_t = 0
+        combat_rl.flee_prog_x, combat_rl.flee_prog_z, combat_rl.flee_prog_t = nil, nil, nil
         combat_rl.allow_heal = cfg.allow_heal ~= false
         combat_rl.allow_craft = cfg.allow_craft ~= false
         combat_rl.allow_panflute = cfg.allow_panflute ~= false

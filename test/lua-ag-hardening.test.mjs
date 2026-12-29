@@ -1293,6 +1293,38 @@ local two_bat_low_hp = {
 }
 assert(ctrl_mod.eval_midfight_flee(two_bat_low_hp) == true, "2 bats at 23 HP must trigger evade_and_escape instead of hitting pure-shadow guard")
 
+-- 9. Pan Flute sleepable target gate: NEVER waste Pan Flute on immune sanity/ruins shadows or normal monkeys!
+local pf_pure_shadows = {
+    p = { x = -89, z = -36, hp = 70 },
+    mobs = {
+        { prefab = "crawlingnightmare", x = -87, z = -36, targeting = true, hostile = true },
+        { prefab = "crawlinghorror", x = -91, z = -36, targeting = true, hostile = true },
+        { prefab = "terrorbeak", x = -88, z = -39, targeting = true, hostile = true },
+        { prefab = "monkey", nightmare = false, x = -86, z = -36, targeting = false, hostile = false },
+    },
+}
+assert(ctrl_mod.has_sleepable_panflute_target(pf_pure_shadows, 14.5) == false, "Must NEVER burn Pan Flute on immune shadows or normal monkeys")
+local pf_slurper = {
+    p = { x = 0, z = 0, hp = 50 },
+    mobs = { { prefab = "slurper", x = 6, z = 0, targeting = true, hostile = true } },
+}
+assert(ctrl_mod.has_sleepable_panflute_target(pf_slurper, 14.5) == true, "Must allow Pan Flute against targeting slurper in range")
+pf_slurper.mobs[1].sleeping = true
+assert(ctrl_mod.has_sleepable_panflute_target(pf_slurper, 14.5) == false, "Must NOT double-cast Pan Flute on already-sleeping slurper")
+
+-- 10. Chasm-aware dynamic flee bearing: Attempt-16 cliff wall SW blocked at 2u, E/NW wide open to 22u!
+local cliff_passable = function(cx, cz)
+    -- Chasm edge running diagonally: x + z < -2.5 is void (SW blocked!)
+    return (cx + cz) >= -2.5
+end
+local cliff_mobs = {
+    { prefab = "terrorbeak", x = 3, z = 3, targeting = true, hostile = true },
+    { prefab = "monkey", nightmare = true, x = 2, z = 4, targeting = true, hostile = true },
+}
+local fdx, fdz, ok_f = ctrl_mod.pick_passable_flee_bearing(0, 0, -0.707, -0.707, cliff_passable, nil, {}, cliff_mobs, -0.707, -0.707)
+assert(ok_f == true, "Must pick a valid passable flee bearing")
+assert(cliff_passable(fdx * 10, fdz * 10) == true, "Must pivot along open chasm shoreline instead of nose-diving into SW void: got " .. fdx .. "," .. fdz)
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);
