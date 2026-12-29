@@ -2,7 +2,7 @@
 
 Control a real Don't Starve Together **Steam client** through MCP. Join a local dedicated server, select Wilson, and delegate gathering, crafting, food, and night-light management through normal game actions. The local controller handles repeated actions and recipe prerequisites; the MCP agent chooses goals and can take over.
 
-**December 20, 2026.** The [latest Guardian attempt](docs/HANDOFF.md#four-attempts-on-world-7) reached the living Guardian on day 9.74 with Wilson at 150 health, 148 hunger and 36 sanity. This was a supervised checkpoint retry. Both shards saved before combat. The campaign is stopped. A fully provisioned arrival on a fresh world remains open.
+**December 29, 2026.** Pure **MapUNet v3** (`56` Overworld / `42` Caves targets, dedicated `poi_livingtree`, forest subtypes, and passable `poi_labyrinth_gateway`) is landed on `main` alongside Adapter `0.29.0` (`combat_v2 rev 15 r8` pure-Lua 5.1.4 Surface + Caves combat). Live trials are closed while work pivots to RL training on the new native verb set and upcoming comprehensive full-game DST Rust simulator. See [docs/HANDOFF.md](docs/HANDOFF.md) and [docs/MAP_UNET.md](docs/MAP_UNET.md).
 
 On November 14, 2026, the gameplay flow passed on both macOS and Windows: Wilson collected one wild carrot, one naturally present loose twig, and one cut grass. Movement and stop commands also completed. See [Mac evidence](validation.json) and [Windows evidence](validation.windows.json). The Windows operator reported smooth MCP walking with Lag Compensation OFF; a controlled comparison with manual walking remains outstanding.
 
@@ -165,9 +165,9 @@ Choose a current `target_id` from `dst_observe` and call `dst_harvest`. Success 
 | `dst_stop` | Disarm automatic play, cancel its task/action, and stop controls |
 | `dst_action_status` | Read or wait for the command's result |
 
-## Biome & POI Prediction (MapUNet)
+## Biome & POI Prediction (MapUNet v3)
 
-Two 1:1 native-tile Residual UNets (`surface`: 43 biome/POI targets; `caves`: 38 biome/POI targets, trained on ~10,000 offline DST worlds) predict hidden biomes and landmarks strictly from Wilson's revealed minimap and witnessed POIs, then rank reachable fog frontiers using 1:1 geodesic Dijkstra + peak-sharpened expected travel cost.
+Two 1:1 native-tile Residual UNets (`surface`: **56** targets — 22 biomes + 34 POIs; `caves`: **42** targets — 21 biomes + 21 POIs, trained on 10,000 offline DST worlds) predict hidden biomes, forest sub-types, passable Labyrinth gateways, and landmarks strictly from Wilson's revealed minimap and witnessed POIs, then rank reachable fog frontiers using 1:1 geodesic Dijkstra + peak-sharpened expected travel cost.
 
 Each comparison below runs on an **unseen held-out test map**, synchronized by real tiles walked (`Baseline` nearest-frontier search on the left vs. live `MapUNet` fog heatmap + travel-time-guided search on the right):
 
@@ -175,22 +175,13 @@ Each comparison below runs on an **unseen held-out test map**, synchronized by r
 
 ![Caves Ancient Pseudoscience Station — Baseline vs MapUNet](docs/media/map-unet-ancient-altar.gif)
 
-On 50 held-out test maps per shard (`map-unet-v2`, strict revealed-only fog-of-war, 120-step budget; percentages report reduced mean road-adjusted travel distance on paired episodes where both policies succeeded):
-- **Overworld (`ep 69`):** Pig King discovery **`76%` vs `14%`** (`5.4×`), Oasis **`60%` vs `16%`** (`3.8×`, **`-61.9%`** paired travel distance), Pig Houses **`98%` vs `80%`** (**`-38.8%`** paired travel distance), Gold Rocks **`100%` vs `96%`** (**`-35.5%`** paired travel distance).
-- **Caves (`ep 70`):** Ancient Pseudoscience Station **`58%` vs `0%`**, Ancient Guardian **`8%` vs `0%`**, Glowberries **`72%` vs `58%`** (**`-73.7%`** paired travel distance), Light Bulbs **`100%`** (**`-92.3%`** paired travel distance).
+On 50 held-out test maps per shard (`map-unet-v3`, `taxonomy_hash = f45853067b132027`, strict revealed-only fog-of-war; percentages report reduced mean road-adjusted travel distance on paired episodes where both policies succeeded):
+- **Overworld (`ep 29`):** Pig King **`72%` vs `24%`** (`3.0×`), Gold Rocks **`100%` vs `96%`** (**`-19.7%`** paired travel), Pig Houses **`98%` vs `82%`** (**`-22.9%`** paired travel), Living Tree **`86%` vs `39%`** (`2.2×`), Junkyard **`82%` vs `28%`** (`2.9×`), Terrarium **`74%` vs `24%`** (`3.1×`), Mandrake **`78%` vs `30%`** (`2.6×`).
+- **Caves (`ep 30`):** Labyrinth Gateway **`43%` vs `4%`** (`10.5×`), Ancient Guardian **`20%` vs `2%`** (`10.0×`), Ancient Altar **`62%` vs `4%`** (`15.5×`, **`-51.5%`** paired travel), Toadstool **`74%` vs `36%`** (**`-21.0%`** paired travel), Glowberries **`82%` vs `62%`** (**`-65.4%`** paired travel).
 
-Download the pretrained checkpoints from [Hugging Face (`0xflicker/dst-mcp-models`)](https://huggingface.co/0xflicker/dst-mcp-models) into `.local/map_model/` and start the bridge:
+With both v3 checkpoints in `.local/map_model/v3/{surface,caves}_unet_v3.pt` and the [Python environment](docs/MAP_UNET.md) ready, `npm start` launches or reuses the local pure-v3 model server on port `8768`. Open the map and press **N** if the overlay is hidden — **HD** indicates full MapUNet v3 predictions (with direct `poi_livingtree`, forest subtypes, `poi_labyrinth_gateway`, and Toadstool channels; standalone Workshop builds fall back cleanly to the client-side model offline).
 
-```sh
-npm run map:download
-npm start
-```
-
-With both checkpoints installed and the [Python environment](docs/MAP_UNET.md) ready, the bridge starts or reuses the local model server on port 8768. Open the map and press N if the overlay is hidden. **HD** means the selected overlay came from the full model. The client model remains available offline. Repeatable targets can show up to five separated pins in unexplored terrain. Living Tree uses Evergreen habitat as a lead. A **Tree** pin marks a sighting, while **Forest** marks an area to search.
-
-> Upgrading an existing `map-unet-v1` checkout? Existing checkpoints with differing digests are preserved by default — back up any locally trained checkpoints first, then run `npm run map:download -- --force` to replace them in `.local/map_model/`, or download side-by-side with `npm run map:download -- --out-dir <path>` and start the server with `npm run map:serve -- --model-dir <path>`.
-
-The 10,000-map Overworld & Caves training/evaluation dataset is also hosted publicly on [Hugging Face (`0xflicker/dst-mcp-map-dataset`, tag `map-dataset-v1`)](https://huggingface.co/datasets/0xflicker/dst-mcp-map-dataset). See [docs/MAP_UNET.md](docs/MAP_UNET.md) for verified dataset download instructions, offline generation (`npm run map:generate`), training (`npm run map:train`), evaluation (`npm run map:eval`), `dst_predict_map` / `dst_watch_pois` / `find_poi` usage, and Windows PC setup.
+See [docs/MAP_UNET.md](docs/MAP_UNET.md) for full v3 taxonomy, training/evaluation (`map_model.v3.*`), checkpoint SHA-256s, `dst_predict_map` / `dst_watch_pois` / `find_poi` usage, and Windows PC setup. *(Note: `npm run map:download` still points to the earlier `map-unet-v2` release on Hugging Face until v3 weights are published.)*
 
 ## Ancient Guardian Combat RL (`GRU-256`)
 
