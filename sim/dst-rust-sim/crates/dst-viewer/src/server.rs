@@ -9,7 +9,7 @@
 //!   absolute per-request header deadline, caps concurrent connections (`MAX_CONCURRENT_CONNECTIONS`),
 //!   and caps keep-alive reuse (`MAX_KEEPALIVE_REQUESTS`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Cursor, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -20,10 +20,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use dst_replay::{
-    compare_frames, diff_replays, resolve_candidate_index, DiffOpts, DivergenceReport,
-    ReplayError, ReplayReader, MAX_TOTAL_FRAMES,
+    compare_frames, diff_replays, resolve_candidate_index, DiffOpts, DivergenceReport, ReplayError,
+    ReplayReader, MAX_TOTAL_FRAMES,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::ktex::AssetManifest;
@@ -90,7 +90,249 @@ impl From<&DivergenceReport> for DivergenceSummary {
     }
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RlTelemetryHeader {
+    pub schema: String,
+    pub version: Option<u32>,
+    pub ticks_per_step: Option<u32>,
+    pub scenario: Option<String>,
+    pub checkpoint_step: Option<u64>,
+    pub tick_rate_hz: f64,
+    pub rtt_ms: Option<f64>,
+    pub obs_delay_ticks: Option<u32>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum VerbMask {
+    Bits(u64),
+    Slots(Vec<u8>),
+    Enabled(Vec<bool>),
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RlTelemetryStep {
+    pub tick: u32,
+    pub step: u64,
+    pub reward: f64,
+    pub cum_reward: f64,
+    pub value: Option<f64>,
+    pub entropy: Option<f64>,
+    pub darkness_ticks: Option<u32>,
+    pub vis_radius: Option<f32>,
+    pub in_light: Option<bool>,
+    pub light_val: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verb_mask: Option<VerbMask>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legal_counts: Option<Vec<u32>>,
+    pub has_nightvision: bool,
+    pub in_storm_without_vision: bool,
+    pub move_dir: u8,
+    #[serde(alias = "verb_id")]
+    pub verb: u8,
+    pub arg1: Option<u8>,
+    pub arg2: Option<u8>,
+    pub clr8: Vec<f32>,
+    pub light8: Vec<f32>,
+    pub web8: Vec<f32>,
+    pub rtt_ms: Option<f64>,
+    pub obs_delay_ticks: Option<u32>,
+    pub charlie_timer_ticks: Option<u32>,
+    pub obs_x: Option<f32>,
+    pub obs_z: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_rpcs: Option<Vec<PendingRpc>>,
+    pub recipes: Vec<Recipe>,
+    pub entities_obs: Vec<EntityObservation>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingRpc {
+    pub eta_ticks: Option<u32>,
+    pub eta_ms: Option<f64>,
+    pub deliver_tick: Option<u32>,
+    #[serde(flatten)]
+    pub fields: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Recipe {
+    pub slot: Option<u8>,
+    #[serde(alias = "prefab")]
+    pub name: String,
+    pub can_build: bool,
+    pub knows: bool,
+    pub pending_inv_gate: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EntityObservation {
+    pub slot: Option<u8>,
+    pub guid: Option<u64>,
+    pub effect_radius: Option<f32>,
+    pub is_aggroed: Option<bool>,
+    pub anim_progress: Option<f32>,
+    pub dx: Option<f32>,
+    pub dz: Option<f32>,
+}
+
+#[derive(Default)]
+struct Telemetry {
+    header: Option<RlTelemetryHeader>,
+    steps: BTreeMap<u32, RlTelemetryStep>,
+}
+
+fn invalid(msg: impl Into<String>) -> ViewerError {
+    std::io::Error::new(ErrorKind::InvalidData, msg.into()).into()
+}
+
+fn sidecar(path: &Path) -> Result<Option<PathBuf>, ViewerError> {
+    let p = path.with_extension("rl.jsonl");
+    match p.symlink_metadata() {
+        Ok(m) if m.is_file() => Ok(Some(p)),
+        Ok(_) => Err(invalid("telemetry must be a regular file, not a symlink")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl Telemetry {
+    fn load(replay: Option<&Path>, explicit: Option<PathBuf>) -> Result<Self, ViewerError> {
+        let mut out = Self::default();
+        let path = match (explicit, replay) {
+            (Some(p), _) => p,
+            (_, Some(p)) if p.extension().is_some_and(|e| e == "dstreplay") => {
+                let Some(path) = sidecar(p)? else {
+                    return Ok(out);
+                };
+                path
+            }
+            _ => return Ok(out),
+        };
+        let reader = BufReader::new(fs::File::open(&path)?);
+        for (i, line) in reader.lines().enumerate() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let err = |e: serde_json::Error| invalid(format!("telemetry line {}: {e}", i + 1));
+            let row: serde_json::Value = serde_json::from_str(&line).map_err(err)?;
+            let kind = row
+                .get("type")
+                .or_else(|| row.get("kind"))
+                .and_then(|v| v.as_str());
+            if kind == Some("header") && out.steps.is_empty() && out.header.is_none() {
+                out.header = Some(serde_json::from_value(row).map_err(err)?);
+            } else {
+                if row.get("tick").is_none() {
+                    return Err(invalid(format!("telemetry line {} missing tick", i + 1)));
+                }
+                let step: RlTelemetryStep = serde_json::from_value(row).map_err(err)?;
+                if out.steps.insert(step.tick, step).is_some() {
+                    return Err(invalid(format!(
+                        "duplicate telemetry tick at line {}",
+                        i + 1
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    // Reconstruct an observation outline only from a recorded delay and past player samples.
+    // A sidecar pose takes precedence in the renderer.
+    fn delayed_position(
+        &self,
+        replay: &mut ReplayReader,
+        tick: u32,
+    ) -> Result<Option<[f32; 2]>, ReplayError> {
+        let Some(step) = self.at(tick) else {
+            return Ok(None);
+        };
+        let Some(delay) = step
+            .obs_delay_ticks
+            .or_else(|| self.header.as_ref()?.obs_delay_ticks)
+        else {
+            return Ok(None);
+        };
+        let Some(target) = step.tick.checked_sub(delay) else {
+            return Ok(None);
+        };
+        if delay == 0 || replay.tick_range().is_none_or(|(start, _)| target < start) {
+            return Ok(None);
+        }
+        let sample = replay.frame_at(target)?;
+        Ok(sample.player.as_ref().map(|p| [p.pos.x, p.pos.z]))
+    }
+
+    fn at(&self, tick: u32) -> Option<&RlTelemetryStep> {
+        self.steps.range(..=tick).next_back().map(|(_, s)| s)
+    }
+}
+
+fn gallery_path(root: &Path, name: &str) -> Result<PathBuf, ViewerError> {
+    let path = Path::new(name);
+    if name.contains(['/', '\\', ':'])
+        || path.file_name() != Some(path.as_os_str())
+        || !path.extension().is_some_and(|e| e == "dstreplay")
+    {
+        return Err(invalid("expected a .dstreplay filename"));
+    }
+    let file = root.join(name);
+    if !file.symlink_metadata()?.is_file() || file.canonicalize()?.parent() != Some(root) {
+        return Err(invalid("replay outside gallery or not a regular file"));
+    }
+    Ok(file)
+}
+
+fn gallery_files(root: &Path) -> Result<Vec<String>, ViewerError> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && entry.path().extension().is_some_and(|e| e == "dstreplay")
+        {
+            files.push(
+                entry
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| invalid("non-UTF8 replay filename"))?,
+            );
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn gallery_list(root: &Path) -> Result<Vec<serde_json::Value>, ViewerError> {
+    gallery_files(root)?
+        .into_iter()
+        .map(|name| {
+            let path = gallery_path(root, &name)?;
+            let reader = ReplayReader::open_any(&path)?;
+            let m = reader.meta();
+            Ok(serde_json::json!({
+                "filename": name, "scenario": m.scenario_id, "shard": m.shard,
+                "policy": m.policy_name, "checkpoint_step": m.checkpoint_step,
+                "ticks": reader.total_ticks(), "outcome": m.outcome, "pass": m.pass,
+                "eval_metrics": m.eval_metrics, "has_telemetry": sidecar(&path)?.is_some()
+            }))
+        })
+        .collect()
+}
+
 struct ViewerState {
+    root: Option<PathBuf>,
+    telemetry: Telemetry,
+    diff_telemetry: Telemetry,
     primary: ReplayReader,
     /// Pre-indexed primary frame ticks (`index -> tick`) for O(log N) sample-index resolution
     /// matching `diff_replays` index pairing identically.
@@ -107,6 +349,100 @@ struct ViewerState {
 }
 
 impl ViewerState {
+    fn gallery(
+        root: PathBuf,
+        name: &str,
+        candidate: Option<&str>,
+        assets: Option<PathBuf>,
+    ) -> Result<Self, ViewerError> {
+        let path = gallery_path(&root, name)?;
+        let diff = candidate.map(|n| gallery_path(&root, n)).transpose()?;
+        let mut st = Self::prepare(
+            ReplayReader::open_any(&path)?,
+            diff.as_deref().map(ReplayReader::open_any).transpose()?,
+            assets,
+            Some(path),
+            diff,
+            None,
+        )?;
+        st.root = Some(root);
+        Ok(st)
+    }
+
+    fn prepare(
+        mut primary: ReplayReader,
+        mut diff: Option<ReplayReader>,
+        assets_dir: Option<PathBuf>,
+        replay_path: Option<PathBuf>,
+        diff_path: Option<PathBuf>,
+        explicit: Option<PathBuf>,
+    ) -> Result<Self, ViewerError> {
+        let pn = primary.total_ticks();
+        if pn > MAX_TOTAL_FRAMES {
+            return Err(ViewerError::Replay(ReplayError::Malformed(format!(
+                "primary total_ticks {pn} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}"
+            ))));
+        }
+        let mut primary_ticks = Vec::new();
+        primary_ticks.try_reserve_exact(pn as usize).map_err(|_| {
+            ViewerError::Replay(ReplayError::Malformed(format!(
+                "failed to reserve primary_ticks for {pn} frames"
+            )))
+        })?;
+        for i in 0..pn {
+            let f = primary.frame_by_index(i)?;
+            primary_ticks.push(f.tick);
+        }
+
+        let mut diff_opts = DiffOpts::default();
+        let mut diff_sim_times = Vec::new();
+        if let Some(d) = diff.as_mut() {
+            let dn = d.total_ticks();
+            if dn > MAX_TOTAL_FRAMES {
+                return Err(ViewerError::Replay(ReplayError::Malformed(format!(
+                    "candidate total_ticks {dn} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}"
+                ))));
+            }
+            if primary.meta().is_live_trace != d.meta().is_live_trace
+                || primary.meta().tick_rate_hz != d.meta().tick_rate_hz
+                || primary.tick_range() != d.tick_range()
+            {
+                diff_opts.align_by_sim_t = true;
+            }
+            diff_sim_times.try_reserve_exact(dn as usize).map_err(|_| {
+                ViewerError::Replay(ReplayError::Malformed(format!(
+                    "failed to reserve diff_sim_times for {dn} frames"
+                )))
+            })?;
+            for i in 0..dn {
+                // Fail loudly on any corrupt candidate frame instead of silently shifting indices!
+                let f = d.frame_by_index(i)?;
+                diff_sim_times.push(f.sim_t);
+            }
+        }
+        let divergence_summary = if let Some(d) = diff.as_mut() {
+            let rep = diff_replays(&mut primary, d, diff_opts.clone())?;
+            Some(DivergenceSummary::from(&rep))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            root: None,
+            telemetry: Telemetry::load(replay_path.as_deref(), explicit)?,
+            diff_telemetry: Telemetry::load(diff_path.as_deref(), None)?,
+            primary,
+            primary_ticks,
+            diff,
+            diff_sim_times,
+            replay_path,
+            diff_path,
+            assets_dir,
+            divergence_summary,
+            diff_opts,
+        })
+    }
+
     fn assets_available(&self) -> bool {
         self.assets_dir
             .as_ref()
@@ -161,8 +497,8 @@ fn percent_decode(input: &str) -> Result<String, AssetPathError> {
             if i + 2 >= bytes.len() {
                 return Err(AssetPathError::Forbidden);
             }
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3])
-                .map_err(|_| AssetPathError::Forbidden)?;
+            let hex =
+                std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| AssetPathError::Forbidden)?;
             let val = u8::from_str_radix(hex, 16).map_err(|_| AssetPathError::Forbidden)?;
             if val == 0 {
                 return Err(AssetPathError::Forbidden);
@@ -335,15 +671,61 @@ fn handle_request(
         }
     }
 
-    if method != "GET" && method != "HEAD" {
-        return HttpResponse::error(405, "Method Not Allowed", "only GET/HEAD supported");
-    }
-
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p, q),
         None => (target, ""),
     };
     let params = parse_query_params(query);
+
+    if method == "POST" && path == "/api/select" {
+        if headers
+            .get("origin")
+            .is_some_and(|o| !o.eq_ignore_ascii_case(&format!("http://{}", headers["host"])))
+            || headers
+                .get("sec-fetch-site")
+                .is_some_and(|s| s != "same-origin")
+        {
+            return HttpResponse::error(403, "Forbidden", "same-origin requests only");
+        }
+        if params.len() != query.split('&').count()
+            || params.keys().any(|k| k != "primary" && k != "diff")
+        {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "expected primary and optional diff filenames",
+            );
+        }
+        if headers.contains_key("transfer-encoding")
+            || headers.get("content-length").is_some_and(|v| v != "0")
+        {
+            return HttpResponse::error(
+                400,
+                "Bad Request",
+                "selection takes query parameters only",
+            );
+        }
+        let (root, assets) = {
+            let st = state.lock().unwrap();
+            (st.root.clone(), st.assets_dir.clone())
+        };
+        let Some(root) = root else {
+            return HttpResponse::error(403, "Forbidden", "gallery disabled");
+        };
+        let Some(name) = params.get("primary") else {
+            return HttpResponse::error(400, "Bad Request", "missing primary");
+        };
+        match ViewerState::gallery(root, name, params.get("diff").map(String::as_str), assets) {
+            Ok(next) => {
+                *state.lock().unwrap() = next;
+                return HttpResponse::ok_json(&serde_json::json!({"primary":name}));
+            }
+            Err(e) => return HttpResponse::error(400, "Bad Request", &e.to_string()),
+        }
+    }
+    if method != "GET" && method != "HEAD" {
+        return HttpResponse::error(405, "Method Not Allowed", "only GET/HEAD supported");
+    }
 
     let mut resp = match path {
         "/" | "/index.html" => HttpResponse {
@@ -354,11 +736,37 @@ fn handle_request(
             body: INDEX_HTML.as_bytes().to_vec(),
         },
 
+        "/api/replays" => {
+            let root = state.lock().unwrap().root.clone();
+            match root.as_deref().map(gallery_list).transpose() {
+                Ok(list) => HttpResponse::ok_json(&list.unwrap_or_default()),
+                Err(e) => HttpResponse::error(500, "Internal Server Error", &e.to_string()),
+            }
+        }
+        "/api/telemetry_summary" => {
+            let st = state.lock().unwrap();
+            let rows: Vec<_> = st
+                .telemetry
+                .steps
+                .values()
+                .map(|s| {
+                    serde_json::json!({
+                        "tick":s.tick,"step":s.step,"reward":s.reward,"cum_reward":s.cum_reward,
+                        "value":s.value,"entropy":s.entropy,"darkness_ticks":s.darkness_ticks,
+                        "pending_rpc_cnt":s.pending_rpcs.as_ref().map(Vec::len),"verb":s.verb,"move_dir":s.move_dir
+                    })
+                })
+                .collect();
+            HttpResponse::ok_json(&rows)
+        }
         "/api/meta" => {
             let st = state.lock().unwrap();
             let sw = st.primary.static_world();
             let payload = serde_json::json!({
                 "meta": st.primary.meta(),
+                "filename":st.replay_path.as_deref().and_then(Path::file_name).and_then(|p|p.to_str()),
+                "gallery": st.root.is_some(),
+                "telemetry_header":st.telemetry.header,
                 "total_ticks": st.primary.total_ticks(),
                 "tick_range": st.primary.tick_range(),
                 "width": sw.width,
@@ -378,7 +786,14 @@ fn handle_request(
 
         "/api/terrain" => {
             let st = state.lock().unwrap();
-            let sw = st.primary.static_world();
+            let sw = if params.get("diff").is_some_and(|v| v == "1") {
+                let Some(diff) = &st.diff else {
+                    return HttpResponse::error(404, "Not Found", "no candidate selected");
+                };
+                diff.static_world()
+            } else {
+                st.primary.static_world()
+            };
             let arena_grid_json = sw.arena_grid.as_ref().map(|ag| {
                 serde_json::json!({
                     "size_u": ag.size_u,
@@ -545,6 +960,26 @@ fn handle_request(
             let delta = diff_frame
                 .as_ref()
                 .map(|df| compare_frames(&frame, df, &frame_diff_opts));
+            let ViewerState {
+                primary,
+                diff,
+                telemetry,
+                diff_telemetry,
+                ..
+            } = &mut *st;
+            let delayed = telemetry.delayed_position(primary, frame.tick);
+            let diff_delayed = match (diff, diff_frame.as_ref()) {
+                (Some(reader), Some(candidate)) => {
+                    diff_telemetry.delayed_position(reader, candidate.tick)
+                }
+                _ => Ok(None),
+            };
+            let (delayed, diff_delayed) = match (delayed, diff_delayed) {
+                (Ok(a), Ok(b)) => (a, b),
+                (Err(e), _) | (_, Err(e)) => {
+                    return HttpResponse::error(500, "Internal Server Error", &e.to_string())
+                }
+            };
             let server_us = t0.elapsed().as_micros() as u64;
             let payload = serde_json::json!({
                 "tick": frame.tick,
@@ -555,6 +990,10 @@ fn handle_request(
                 "cumulative_tile_deltas": cumulative_tile_deltas,
                 "diff_cumulative_tile_deltas": diff_cumulative_tile_deltas,
                 "frame": frame.as_ref(),
+                "delayed_position": delayed,
+                "diff_delayed_position": diff_delayed,
+                "rl_telemetry": st.telemetry.at(frame.tick),
+                "diff_rl_telemetry":diff_frame.as_ref().and_then(|f|st.diff_telemetry.at(f.tick)),
                 "diff_frame": diff_frame.as_deref(),
                 "delta": delta,
                 "server_us": server_us,
@@ -863,7 +1302,21 @@ fn serve_http_io<R: Read, W: Write>(
                         break;
                     }
                     if let Some((k, v)) = trimmed.split_once(':') {
-                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        let key = k.trim().to_ascii_lowercase();
+                        if matches!(
+                            key.as_str(),
+                            "host" | "origin" | "sec-fetch-site" | "content-length"
+                        ) && headers.contains_key(&key)
+                        {
+                            let _ = HttpResponse::error(
+                                400,
+                                "Bad Request",
+                                "duplicate security header",
+                            )
+                            .write_to(write_stream, false);
+                            return;
+                        }
+                        headers.insert(key, v.trim().to_string());
                     }
                 }
             }
@@ -882,7 +1335,8 @@ fn serve_http_io<R: Read, W: Write>(
                 .get("connection")
                 .is_some_and(|c| c.to_ascii_lowercase().contains("keep-alive"))
         };
-        let keep_alive = client_keep_alive && requests_served < MAX_KEEPALIVE_REQUESTS;
+        let keep_alive =
+            method != "POST" && client_keep_alive && requests_served < MAX_KEEPALIVE_REQUESTS;
 
         let resp = handle_request(method, target, &headers, state);
         if resp.write_to(write_stream, keep_alive).is_err() || !keep_alive {
@@ -902,10 +1356,7 @@ impl Drop for ConnectionGuard {
     }
 }
 
-fn try_acquire_connection(
-    active: &Arc<AtomicUsize>,
-    max_conns: usize,
-) -> Option<ConnectionGuard> {
+fn try_acquire_connection(active: &Arc<AtomicUsize>, max_conns: usize) -> Option<ConnectionGuard> {
     let mut cur = active.load(Ordering::Acquire);
     loop {
         if cur >= max_conns {
@@ -943,11 +1394,7 @@ fn accept_or_reject(
     });
 }
 
-fn serve_connection(
-    stream: TcpStream,
-    state: Arc<Mutex<ViewerState>>,
-    request_deadline: Duration,
-) {
+fn serve_connection(stream: TcpStream, state: Arc<Mutex<ViewerState>>, request_deadline: Duration) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(request_deadline));
     let _ = stream.set_write_timeout(Some(request_deadline));
@@ -1013,96 +1460,63 @@ pub struct ViewerServer {
 impl ViewerServer {
     /// Loads replay (and optional diff replay) from disk and binds strictly to `127.0.0.1:<port>`.
     pub fn bind(cfg: ViewerConfig) -> Result<Self, ViewerError> {
+        Self::bind_with_telemetry(cfg, None)
+    }
+
+    pub fn bind_gallery(
+        root: PathBuf,
+        port: u16,
+        assets: Option<PathBuf>,
+    ) -> Result<Self, ViewerError> {
+        let root = root.canonicalize()?;
+        let names = gallery_files(&root)?;
+        let first = names
+            .first()
+            .ok_or_else(|| invalid("gallery has no .dstreplay files"))?;
+        Self::listen(ViewerState::gallery(root, first, None, assets)?, port)
+    }
+
+    pub fn bind_with_telemetry(
+        cfg: ViewerConfig,
+        explicit: Option<PathBuf>,
+    ) -> Result<Self, ViewerError> {
         let primary = ReplayReader::open_any(&cfg.replay_path)?;
         let diff = match &cfg.diff_path {
             Some(p) => Some(ReplayReader::open_any(p)?),
             None => None,
         };
-        Self::from_readers(
-            primary,
-            diff,
+        Self::listen(
+            ViewerState::prepare(
+                primary,
+                diff,
+                cfg.assets_dir,
+                Some(cfg.replay_path),
+                cfg.diff_path,
+                explicit,
+            )?,
             cfg.port,
-            cfg.assets_dir,
-            Some(cfg.replay_path),
-            cfg.diff_path,
         )
     }
 
     /// Binds strictly to `127.0.0.1:<port>` using already-opened [`ReplayReader`] instances.
     pub fn from_readers(
-        mut primary: ReplayReader,
-        mut diff: Option<ReplayReader>,
+        primary: ReplayReader,
+        diff: Option<ReplayReader>,
         port: u16,
         assets_dir: Option<PathBuf>,
         replay_path: Option<PathBuf>,
         diff_path: Option<PathBuf>,
     ) -> Result<Self, ViewerError> {
-        let pn = primary.total_ticks();
-        if pn > MAX_TOTAL_FRAMES {
-            return Err(ViewerError::Replay(ReplayError::Malformed(format!(
-                "primary total_ticks {pn} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}"
-            ))));
-        }
-        let mut primary_ticks = Vec::new();
-        primary_ticks.try_reserve_exact(pn as usize).map_err(|_| {
-            ViewerError::Replay(ReplayError::Malformed(format!(
-                "failed to reserve primary_ticks for {pn} frames"
-            )))
-        })?;
-        for i in 0..pn {
-            let f = primary.frame_by_index(i)?;
-            primary_ticks.push(f.tick);
-        }
+        let st = ViewerState::prepare(primary, diff, assets_dir, replay_path, diff_path, None)?;
+        Self::listen(st, port)
+    }
 
-        let mut diff_opts = DiffOpts::default();
-        let mut diff_sim_times = Vec::new();
-        if let Some(d) = diff.as_mut() {
-            let dn = d.total_ticks();
-            if dn > MAX_TOTAL_FRAMES {
-                return Err(ViewerError::Replay(ReplayError::Malformed(format!(
-                    "candidate total_ticks {dn} exceeds MAX_TOTAL_FRAMES {MAX_TOTAL_FRAMES}"
-                ))));
-            }
-            if primary.meta().is_live_trace != d.meta().is_live_trace
-                || primary.meta().tick_rate_hz != d.meta().tick_rate_hz
-                || primary.tick_range() != d.tick_range()
-            {
-                diff_opts.align_by_sim_t = true;
-            }
-            diff_sim_times.try_reserve_exact(dn as usize).map_err(|_| {
-                ViewerError::Replay(ReplayError::Malformed(format!(
-                    "failed to reserve diff_sim_times for {dn} frames"
-                )))
-            })?;
-            for i in 0..dn {
-                // Fail loudly on any corrupt candidate frame instead of silently shifting indices!
-                let f = d.frame_by_index(i)?;
-                diff_sim_times.push(f.sim_t);
-            }
-        }
-        let divergence_summary = if let Some(d) = diff.as_mut() {
-            let rep = diff_replays(&mut primary, d, diff_opts.clone())?;
-            Some(DivergenceSummary::from(&rep))
-        } else {
-            None
-        };
-
+    fn listen(st: ViewerState, port: u16) -> Result<Self, ViewerError> {
         let bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
         let listener = TcpListener::bind(bind_addr)?;
         let addr = listener.local_addr()?;
 
-        let state = Arc::new(Mutex::new(ViewerState {
-            primary,
-            primary_ticks,
-            diff,
-            diff_sim_times,
-            replay_path,
-            diff_path,
-            assets_dir,
-            divergence_summary,
-            diff_opts,
-        }));
-
+        let state = Arc::new(Mutex::new(st));
         Ok(Self {
             listener,
             addr,
@@ -1178,13 +1592,9 @@ impl ViewerServer {
         let join = thread::spawn(move || {
             while !stop_bg.load(Ordering::SeqCst) {
                 match listener.accept() {
-                    Ok((stream, _)) => accept_or_reject(
-                        stream,
-                        &state,
-                        &active_conns,
-                        max_conns,
-                        request_deadline,
-                    ),
+                    Ok((stream, _)) => {
+                        accept_or_reject(stream, &state, &active_conns, max_conns, request_deadline)
+                    }
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5));
                     }

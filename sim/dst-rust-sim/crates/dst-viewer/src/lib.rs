@@ -11,7 +11,7 @@ pub use ktex::{
     KTEX_MAGIC, MAX_KTEX_DIM, MAX_KTEX_PIXELS,
 };
 pub use server::{
-    is_loopback_host, resolve_sandboxed_asset, AssetPathError, ViewerConfig, ViewerError,
+    is_loopback_host, resolve_sandboxed_asset, AssetPathError, RlTelemetryHeader, RlTelemetryStep, ViewerConfig, ViewerError,
     ViewerHandle, ViewerServer, DEFAULT_REQUEST_DEADLINE, MAX_CONCURRENT_CONNECTIONS,
     MAX_HEADER_BYTES, MAX_KEEPALIVE_REQUESTS,
 };
@@ -616,7 +616,7 @@ mod tests {
         let (_, html_bytes) = dispatch_get(&srv, "/", &host);
         let html = String::from_utf8(html_bytes).unwrap();
         let draw_fn = html.find("function drawWorldPane").unwrap();
-        let tr_decl = html[draw_fn..].find("const tr = state.terrain;").unwrap();
+        let tr_decl = html[draw_fn..].find("const tr = isDiffPane ? state.diffTerrain : state.terrain;").unwrap();
         let tile_use = html[draw_fn..].find("tileEdits").unwrap();
         assert!(tr_decl < tile_use, "tr must be declared before tile_deltas branch");
         assert!(html.contains("inflight: new Map()"));
@@ -1048,5 +1048,195 @@ mod tests {
         assert_eq!(fr["delta"]["missing_entities"].as_array().unwrap().len(), 16);
         assert_eq!(fr["delta"]["diagnostics_truncated"], true);
         assert_eq!(fr["delta"]["matched_drifts_truncated"], false);
+    }
+
+
+    fn get_json(server: &ViewerServer, path: &str) -> serde_json::Value {
+        let (status, bytes) = dispatch_get(server, path, "localhost");
+        assert_eq!(status, 200, "{path}");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn select(server: &ViewerServer, query: &str, headers: &str) -> u16 {
+        let req = format!("POST /api/select?{query} HTTP/1.1\r\n{headers}\r\n\r\n");
+        parse_http_response(&server.dispatch_raw_http(req.as_bytes())).0
+    }
+
+    #[test]
+    fn metadata_v2_optional_json_and_ground_palette() {
+        assert_eq!(dst_replay::REPLAY_VERSION, 2);
+        let old: ReplayMetadata =
+            serde_json::from_str(r#"{"label":"old","world_source":"sim"}"#).unwrap();
+        let json = serde_json::to_value(&old).unwrap();
+        for field in [
+            "pass",
+            "checkpoint_step",
+            "arena_archetype",
+            "eval_metrics",
+            "telemetry_sidecar",
+        ] {
+            assert!(json.get(field).is_none());
+        }
+        let meta = ReplayMetadata {
+            pass: Some(false),
+            checkpoint_step: Some(123),
+            arena_archetype: Some("chasm".into()),
+            eval_metrics: Some([("success".into(), 0.25)].into()),
+            telemetry_sidecar: Some("run.rl.jsonl".into()),
+            ..old
+        };
+        assert_eq!(
+            serde_json::from_value::<ReplayMetadata>(serde_json::to_value(&meta).unwrap()).unwrap(),
+            meta
+        );
+        let html = include_str!("web/index.html");
+        for pair in [
+            "11:'carpet'",
+            "12:'checker'",
+            "id >= 151 && id <= 163",
+            "201:'ocean_coastal'",
+            "202:'ocean_coastal_shore'",
+            "203:'ocean_swell'",
+            "204:'ocean_rough'",
+            "205:'ocean_brinepool'",
+            "206:'ocean_brinepool_shore'",
+            "207:'ocean_hazardous'",
+            "208:'ocean_waterlog'",
+        ] {
+            assert!(html.contains(pair), "missing {pair}");
+        }
+    }
+
+    #[test]
+    fn telemetry_sparse_steps_summary_override_and_invalid_rows() {
+        let dir = unique_tmp("sidecar");
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("ref.run.dstreplay");
+        generate_test_replay(&file, 0.0);
+        let cfg = ViewerConfig {
+            replay_path: file.clone(),
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        };
+        let side = file.with_extension("rl.jsonl");
+        std::fs::write(&side, r#"{"type":"header","schema":"dst_native_v1","rtt_ms":80,"obs_delay_ticks":2}
+    {"tick":12,"step":6}
+    {"tick":4,"step":2,"reward":1.25,"cum_reward":2.5,"value":3.5,"entropy":0.5,"darkness_ticks":3,"verb":7,"move_dir":1,"arg1":3,"arg2":6,"pending_rpcs":[{"eta_ticks":2}],"recipes":[{"name":"torch","can_build":true}],"entities_obs":[{"slot":6,"effect_radius":4.5}],"clr8":[1.0]}"#).unwrap();
+        let srv = ViewerServer::bind(cfg.clone()).unwrap();
+        assert_eq!(
+            get_json(&srv, "/api/meta")["telemetry_header"]["rtt_ms"],
+            80.0
+        );
+        let summary = get_json(&srv, "/api/telemetry_summary");
+        assert_eq!(
+            summary[0],
+            serde_json::json!({"tick":4,"step":2,"reward":1.25,"cum_reward":2.5,"value":3.5,"entropy":0.5,"darkness_ticks":3,"pending_rpc_cnt":1,"verb":7,"move_dir":1})
+        );
+        assert_eq!(summary[1]["tick"], 12);
+        assert!(get_json(&srv, "/api/frame?tick=3")["rl_telemetry"].is_null());
+        let frame = get_json(&srv, "/api/frame?tick=11");
+        let sample = get_json(&srv, "/api/frame?tick=2");
+        assert_eq!(frame["delayed_position"][0], sample["frame"]["player"]["pos"]["x"]);
+        assert!(sample["delayed_position"].is_null());
+        let rl = &frame["rl_telemetry"];
+        assert_eq!(rl["tick"], 4);
+        assert_eq!(rl["entities_obs"][0]["effect_radius"], 4.5);
+        assert_eq!(rl["recipes"][0]["can_build"], true);
+        assert_eq!(
+            get_json(&srv, "/api/frame?tick=12")["rl_telemetry"]["step"],
+            6
+        );
+        assert_eq!(
+            select(&srv, "primary=ref.run.dstreplay", "Host: localhost"),
+            403
+        );
+        let explicit = dir.join("alternate.jsonl");
+        std::fs::write(&explicit, r#"{"tick":0,"step":999}"#).unwrap();
+        let other = ViewerServer::bind_with_telemetry(cfg.clone(), Some(explicit)).unwrap();
+        assert_eq!(
+            get_json(&other, "/api/frame?tick=4")["rl_telemetry"]["step"],
+            999
+        );
+        for bad in ["{}", "{", "{\"tick\":0}\n{\"tick\":0}"] {
+            std::fs::write(&side, bad).unwrap();
+            assert!(ViewerServer::bind(cfg.clone()).is_err());
+        }
+        drop((srv, other));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn gallery_rejects_traversal_and_cross_origin_then_swaps_both_readers() {
+        let dir = unique_tmp("gallery");
+        let root = dir.join("runs");
+        std::fs::create_dir_all(&root).unwrap();
+        generate_test_replay(&root.join("a.dstreplay"), 0.0);
+        generate_test_replay(&root.join("b test.dstreplay"), 0.75);
+        generate_test_replay(&dir.join("outside.dstreplay"), 1.0);
+        std::fs::write(root.join("a.rl.jsonl"), r#"{"tick":1,"step":77}"#).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("outside.dstreplay"), root.join("link.dstreplay")).unwrap();
+        let srv = ViewerServer::bind_gallery(root.clone(), 0, None).unwrap();
+        let runs = get_json(&srv, "/api/replays");
+        assert_eq!(runs.as_array().unwrap().len(), 2);
+        assert_eq!(runs[0]["filename"], "a.dstreplay");
+        assert_eq!(runs[0]["has_telemetry"], true);
+        assert_eq!(runs[1]["has_telemetry"], false);
+        assert_eq!(runs[1]["ticks"], 20);
+        let local = "Host: localhost\r\nOrigin: http://localhost\r\nSec-Fetch-Site: same-origin";
+        for name in [
+            "../outside.dstreplay",
+            "%2e%2e%2foutside.dstreplay",
+            "%2Ftmp%2Fa.dstreplay",
+            "C%3A%5Coutside.dstreplay",
+            "link.dstreplay",
+            "a.rl.jsonl",
+            "missing.dstreplay",
+        ] {
+            assert_eq!(select(&srv, &format!("primary={name}"), local), 400);
+            assert_eq!(
+                select(
+                    &srv,
+                    &format!("primary=b%20test.dstreplay&diff={name}"),
+                    local
+                ),
+                400
+            );
+        }
+        for headers in [
+            "Host: evil.test",
+            "Host: localhost\r\nOrigin: http://localhost:8123",
+            "Host: localhost\r\nSec-Fetch-Site: cross-site",
+            "Host: localhost\r\nOrigin: null",
+        ] {
+            assert_eq!(select(&srv, "primary=b%20test.dstreplay", headers), 403);
+        }
+        assert_eq!(get_json(&srv, "/api/meta")["filename"], "a.dstreplay");
+        assert_eq!(
+            select(&srv, "primary=b%20test.dstreplay&diff=a.dstreplay", local),
+            200
+        );
+        assert_eq!(get_json(&srv, "/api/meta")["filename"], "b test.dstreplay");
+        let frame = get_json(&srv, "/api/frame?tick=12");
+        assert!(frame["rl_telemetry"].is_null());
+        assert_eq!(frame["diff_rl_telemetry"]["step"], 77);
+        assert_eq!(get_json(&srv, "/api/terrain?diff=1")["width"], 16);
+        assert_eq!(frame["delta"]["diverged"], true);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("outside.dstreplay"), root.join("b test.rl.jsonl"))
+                .unwrap();
+            assert_eq!(select(&srv, "primary=b%20test.dstreplay", local), 400);
+        }
+        let handle = srv.spawn().unwrap();
+        let addr = handle.addr();
+        let mut tcp = TcpStream::connect(addr).unwrap();
+        write!(tcp,"POST /api/select?primary=a.dstreplay HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nContent-Length: 0\r\n\r\n").unwrap();
+        let mut raw = Vec::new();
+        tcp.read_to_end(&mut raw).unwrap();
+        assert_eq!(parse_http_response(&raw).0, 200);
+        handle.shutdown();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

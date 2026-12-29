@@ -207,6 +207,28 @@
     font-family: ui-monospace, monospace; font-size: 11px; font-variant-numeric: tabular-nums;
   }
   .transport .spacer { flex: 1; }
+  summary { cursor:pointer; color:var(--brass); font-weight:650; }
+  details[open] summary, #status, #equipWrap { margin-bottom:6px; }
+  #legend { display:grid; grid-template-columns:repeat(2,1fr); margin-bottom:5px; }
+  #legend canvas { vertical-align:middle; }
+  #evalBanner { text-align:center; background:#ffc057; color:#261905; font:bold 11px/20px monospace; letter-spacing:1px; }
+  .sanity { position:relative; }
+  .sanity::after { content:''; position:absolute; inset:0 auto 0 15%; border-left:2px solid #ffdafb; }
+  .slots { display:grid; grid-template-columns:repeat(8,1fr); gap:2px; margin-top:3px; }
+  .slot { position:relative; font:10px/14px monospace; overflow:hidden; background:#212735; border:1px solid #373f50; border-radius:3px; text-align:center; padding-bottom:3px; }
+  .slot small { display:block; color:#a0afc7; font-size:9px; }
+  .slot img { height:16px; vertical-align:middle; }
+  .slot i { position:absolute; bottom:0; left:0; height:3px; background:var(--ok); }
+  .slot.source, .slot.destination { outline:1px solid #ffcf59; outline-offset:-1px; color:white; }
+  .slot.destination { outline-color:var(--ghost); }
+  .known { color:#91bee9; } .ready { background:#134434; color:#a6f0c0; } .blocked { background:#592b26; color:#ffb09f; }
+  #queue, #runs, #recipes { overflow-wrap:anywhere; font:10px/16px monospace; margin-top:5px; }
+  #runs article { border-top:1px solid var(--border); padding:6px 0; }
+  #chart:not([hidden]) { display:flex; align-items:center; gap:6px; }
+  #series { display:grid; grid-template-columns:1fr 1fr; gap:3px 10px; font:10px monospace; }
+  #spark { height:38px; width:0; flex:1; background:#0c1017; cursor:crosshair; }
+  #chipDiffDelta { max-width:64%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #deltaStrip { flex-wrap:wrap; white-space:normal; }
 </style>
 </head>
 <body>
@@ -231,15 +253,20 @@
     <label class="toggle"><input type="checkbox" id="optMapUNet" checked>MapUNet</label>
     <label class="toggle eval"><input type="checkbox" id="optEvalHp" checked>Eval HP</label>
     <label class="toggle"><input type="checkbox" id="optFollow" checked>Follow</label>
+    <label class="toggle"><input type="checkbox" id="optTopology">Topology</label>
+    <label class="toggle"><input type="checkbox" id="optTrails">Trails</label>
+    <label class="toggle"><input type="checkbox" id="optFullbright">Viewer Fullbright (N)</label>
     <button class="btn" id="btnFit" title="Fit world / arena (F)">Fit (F)</button>
     <button class="btn warn" id="btnJumpDiv" style="display:none">Jump 1st Div</button>
   </div>
   <div id="deltaStrip">
     <span>seek <strong id="statSeek">-</strong></span>
     <span>draw <strong id="statDraw">-</strong></span>
+    <span id="statVitals"></span>
     <span id="statDiff"></span>
   </div>
 </header>
+<div id="evalBanner">SIM GROUND TRUTH HP — HIDDEN FROM ACTOR</div>
 
 <div class="workspace">
   <div class="stage" id="stage">
@@ -251,6 +278,7 @@
       <div class="hover-tip" id="hoverTip"></div>
     </div>
     <div class="canvas-pane" id="paneDiff">
+      <div class="hover-tip" id="diffTip"></div>
       <canvas id="canvasDiff"></canvas>
       <div class="chip-tl" id="chipDiff">Candidate Diff</div>
       <div class="chip-tr" id="chipDiffDelta">Δ</div>
@@ -258,6 +286,16 @@
   </div>
 
   <aside>
+    <details class="card" id="gallery" hidden><summary>Replay gallery</summary>
+      <div class="pill-group" id="filters"></div><div id="runs"></div>
+    </details>
+    <details class="card"><summary>Legend</summary>
+      <div id="legend"></div>
+      Crimson dashes show aggro. Dim entities are outside actor sight. Orange rings show hazard radii.
+      Blue, gold and violet rays show clearance, weighted light and web clearance over 20u.
+      Dashed circles mark 34u sight limit and 5u storm cap. Cyan outlines show delayed observations.
+      State arcs estimate elapsed phase when animation progress is unavailable.
+    </details>
     <div class="card">
       <h2>Minimap &amp; MapUNet <span id="fogStat">-</span></h2>
       <div id="minimapWrap"><canvas id="minimapCanvas"></canvas></div>
@@ -275,14 +313,19 @@
       </div>
       <div class="bar-row">
         <div class="bar-lbl"><span>Sanity</span><b id="vSan">-</b></div>
-        <div class="bar-track"><div class="bar-fill" id="bSan" style="background:var(--san);width:100%"></div></div>
+        <div class="bar-track sanity"><div class="bar-fill" id="bSan" style="background:var(--san);width:100%"></div></div>
       </div>
       <div class="kv-grid" style="margin-top:5px">
         <div class="k">Anim / SG</div><div class="v" id="vAnim">-</div>
         <div class="k">Light</div><div class="v" id="vLight">-</div>
         <div class="k">RL Step</div><div class="v" id="vRl">-</div>
       </div>
-      <div class="tags-wrap" id="equipWrap"></div>
+      <div id="vitals"></div><div id="status" class="tags-wrap"></div>
+      <h2>Inventory <span>Gear · Pack · Backpack</span></h2>
+      <div id="equipWrap"></div><div id="recipes"></div>
+    </div>
+    <div class="card" id="policy"><h2>Native action <span id="rtt"></span></h2>
+      <div id="verbs" class="pill-group"></div><div id="queue"></div>
     </div>
 
     <div class="card">
@@ -296,10 +339,6 @@
     <div class="card" style="flex:1;min-height:110px;display:flex;flex-direction:column;">
       <h2>Events <select class="ctrl" id="evFilter" style="font-size:10px;padding:1px 4px">
         <option value="all">all</option>
-        <option value="hit">hit</option>
-        <option value="damage">damage</option>
-        <option value="kill">kill</option>
-        <option value="rpc_delivered">rpc</option>
       </select></h2>
       <div class="event-list" id="eventList"></div>
     </div>
@@ -307,6 +346,7 @@
 </div>
 
 <footer>
+  <div id="chart" hidden><div id="series"></div><canvas id="spark"></canvas></div>
   <div class="timeline-track">
     <canvas id="markerCanvas"></canvas>
     <input type="range" id="scrubber" min="0" max="0" value="0" step="1">
@@ -324,10 +364,12 @@
       <option value="2">2x</option>
       <option value="4">4x</option>
       <option value="8">8x</option>
+      <option value="16">16x</option>
     </select>
     <span id="diffOffWrap" style="display:none">
       diff offset <input type="number" class="ctrl" id="inpDiffOff" value="0" style="width:62px"> <span id="diffOffUnit">t</span>
     </span>
+    <div class="pill-group" id="jumps"></div>
     <div class="spacer"></div>
     <span id="tickReadout">tick 0 / 0 (0.00s)</span>
   </div>
@@ -347,9 +389,10 @@
     6: '#476b38',   // GRASS
     7: '#2d4728',   // FOREST
     8: '#3f4b3e',   // MARSH
-    9: '#423b44',   // WEB / CARPET
+    9: '#423b44',   // WEB
     10: '#6e5c47',  // WOODFLOOR
-    11: '#7a756c',  // CHECKER
+    11: '#874755',  // CARPET
+    12: '#7a756c',  // CHECKER
     13: '#3c4048',  // CAVE
     14: '#3b4e4c',  // FUNGUS
     15: '#443c32',  // SINKHOLE
@@ -364,13 +407,18 @@
     30: '#5e6b3a',  // DECIDUOUS
     31: '#a8915c',  // DESERT_DIRT
     201: '#153447', // OCEAN_COASTAL
-    202: '#10293b', // OCEAN_SWELL
-    203: '#0b1d2b', // OCEAN_ROUGH
-    204: '#081521', // OCEAN_HAZARDOUS
+    202: '#214456', // OCEAN_COASTAL_SHORE
+    203: '#10293b', // OCEAN_SWELL
+    204: '#0b1d2b', // OCEAN_ROUGH
+    205: '#215657', // OCEAN_BRINEPOOL
+    206: '#2a6a69', // OCEAN_BRINEPOOL_SHORE
+    207: '#081521', // OCEAN_HAZARDOUS
+    208: '#364c48', // OCEAN_WATERLOG
   };
   const tileColor = (id) => {
     if (TILE_COLORS[id]) return TILE_COLORS[id];
-    if (id >= 201 && id <= 247) return '#122f42';
+    if (id >= 151 && id <= 163) return '#262329';
+    if ((id >= 201 && id <= 247) || (id >= 10498 && id <= 14594)) return '#122f42';
     if (id >= 14595) return '#0a0c10';
     return '#364536';
   };
@@ -399,7 +447,6 @@
     cam: { x: 0, z: 0, scale: 16 },
     dragging: false,
     dragStart: { x: 0, y: 0, cx: 0, cz: 0 },
-    staticTerrainCanvas: null,
     staticBounds: { minX: -32, minZ: -32, maxX: 32, maxZ: 32, pxPerUnit: 8 },
     latestFrameData: null,
     latestFog: null,
@@ -422,7 +469,7 @@
 
   async function apiJson(url) {
     const r = await fetch(url);
-    if (!r.ok) throw new Error(`${url} -> ${r.status}`);
+    if (!r.ok) throw new Error(`${url} → ${r.status} · ${(await r.json()).error}`);
     return r.json();
   }
 
@@ -438,96 +485,148 @@
     return ((words[wi] >> bi) & 1n) !== 0n;
   }
 
-  function buildStaticTerrainCache() {
-    const tr = state.terrain;
+  // Keys are levels/tiles/*.tex stems from the local KTEX extractor.
+  const groundNames = {
+    2:'road', 3:'rocky', 4:'dirt', 5:'savanna', 6:'grass', 7:'forest', 8:'marsh', 9:'web',
+    10:'woodfloor', 11:'carpet', 12:'checker', 13:'cave', 14:'fungus', 15:'sinkhole',
+    16:'underrock', 17:'mud', 18:'brick', 19:'brick_glow', 20:'tiles', 21:'tiles_glow',
+    22:'trim', 23:'trim_glow', 24:'fungusred', 25:'fungusgreen', 30:'deciduous', 31:'desert_dirt',
+    32:'scale', 42:'pebblebeach', 43:'meteor', 44:'shellbeach', 45:'archive', 46:'fungusmoon',
+    47:'farming_soil', 201:'ocean_coastal', 202:'ocean_coastal_shore', 203:'ocean_swell',
+    204:'ocean_rough', 205:'ocean_brinepool', 206:'ocean_brinepool_shore',
+    207:'ocean_hazardous', 208:'ocean_waterlog'
+  };
+
+  async function loadGround() {
+    const tiles = state.manifest.tiles || {};
+    state.ground = new Map();
+    await Promise.all(
+      [...new Set(state.terrain.tiles.concat(state.diffTerrain?.tiles || []))].map(async (id) => {
+        const name = groundNames[id];
+        const path = tiles[name] || tiles['noise_' + name] || tiles[id];
+        if (!path) return;
+        const img = new Image();
+        img.src = '/assets/' + path;
+        try {
+          await img.decode();
+          state.ground.set(id, img);
+        } catch (error) {
+          console.warn('Using fallback turf for', name, error);
+        }
+      })
+    );
+  }
+
+  function buildStaticTerrainCache(tr) {
     if (!tr) return;
     const off = document.createElement('canvas');
     const c = off.getContext('2d');
 
     if (tr.arena_grid && tr.arena_grid.passable_grid && tr.arena_grid.passable_grid.length > 0) {
       const ag = tr.arena_grid;
-      const rows = ag.passable_grid.length;
-      const cols = 64;
-      const px = 8;
+      const res = ag.grid_res > 0 ? ag.grid_res : 1;
+      const cols = Math.min(1024, Math.max(1, Math.round(ag.size_u / res) || 64));
+      const stride = Math.ceil(cols / 64);
+      const rows = Math.min(cols, Math.ceil(ag.passable_grid.length / stride));
+      const px = Math.min(8, Math.floor(4096 / cols));
       off.width = cols * px;
       off.height = rows * px;
-      state.staticBounds = {
+      tr.bounds = {
         minX: ag.origin_x,
         minZ: ag.origin_z,
-        maxX: ag.origin_x + cols * ag.grid_res,
-        maxZ: ag.origin_z + rows * ag.grid_res,
-        pxPerUnit: px / ag.grid_res,
+        maxX: ag.origin_x + cols * res,
+        maxZ: ag.origin_z + rows * res,
+        pxPerUnit: px / res,
       };
-      const passRows = decodeHexWords(ag.passable_grid);
-      const roadRows = decodeHexWords(ag.road_grid);
-      const webRows = decodeHexWords(ag.web_grid);
+      const grid = (words) => {
+        const bits = decodeHexWords(words);
+        return (x, z) => x >= 0 && x < cols && z >= 0 && z < rows && isBitSet(bits, z * stride * 64 + x);
+      };
+      const pass = grid(ag.passable_grid),
+        road = grid(ag.road_grid),
+        web = grid(ag.web_grid);
       c.fillStyle = '#090b10';
       c.fillRect(0, 0, off.width, off.height);
-      for (let iz = 0; iz < rows; iz++) {
-        const pw = passRows[iz] || 0n;
-        const rw = roadRows[iz] || 0n;
-        const ww = webRows[iz] || 0n;
-        for (let ix = 0; ix < cols; ix++) {
-          const bit = 1n << BigInt(ix);
-          if ((pw & bit) !== 0n) {
-            c.fillStyle = (rw & bit) !== 0n ? '#786a50' : '#2a332a';
-            c.fillRect(ix * px, iz * px, px, px);
-          }
-          if ((ww & bit) !== 0n) {
-            c.fillStyle = 'rgba(180,185,205,0.28)';
-            c.fillRect(ix * px, iz * px, px, px);
+      for (let z = 0; z < rows; z++)
+        for (let x = 0; x < cols; x++) {
+          if (!pass(x, z)) continue;
+          const u = x * px,
+            v = (rows - 1 - z) * px;
+          const alternate = (Math.floor((x * res) / 4) + Math.floor((z * res) / 4)) % 2;
+          c.fillStyle = road(x, z) ? '#786a50' : alternate ? '#313932' : '#292f2b';
+          c.fillRect(u, v, px, px);
+          c.fillStyle = '#ab9673';
+          if (!pass(x - 1, z)) c.fillRect(u, v, 1, px);
+          if (!pass(x + 1, z)) c.fillRect(u + px - 1, v, 1, px);
+          if (!pass(x, z + 1)) c.fillRect(u, v, px, 1);
+          if (!pass(x, z - 1)) c.fillRect(u, v + px - 1, px, 1);
+          if (web(x, z)) {
+            c.strokeStyle = '#bdc8e180';
+            c.beginPath();
+            c.moveTo(u, v);
+            c.lineTo(u + px, v + px);
+            c.moveTo(u + px, v);
+            c.lineTo(u, v + px);
+            c.stroke();
           }
         }
-      }
-      // Subtle grid lines every 4u (tile boundary).
-      c.strokeStyle = 'rgba(255,255,255,0.05)';
-      c.lineWidth = 1;
-      for (let i = 0; i <= cols; i += 4) {
-        c.beginPath(); c.moveTo(i * px, 0); c.lineTo(i * px, off.height); c.stroke();
-      }
-      for (let j = 0; j <= rows; j += 4) {
-        c.beginPath(); c.moveTo(0, j * px); c.lineTo(off.width, j * px); c.stroke();
-      }
     } else if (tr.width > 0 && tr.height > 0 && tr.tiles && tr.tiles.length > 0) {
-      const w = tr.width, h = tr.height, ts = tr.tile_scale || 4.0;
-      const cellPx = Math.max(2, Math.min(8, Math.floor(1024 / Math.max(w, h))));
+      const w = tr.width,
+        h = tr.height,
+        ts = tr.tile_scale || 4.0;
+      const cellPx = Math.max(2, Math.min(32, Math.floor(4096 / Math.max(w, h))));
       off.width = w * cellPx;
       off.height = h * cellPx;
-      const halfW = (w * ts) / 2, halfH = (h * ts) / 2;
-      state.staticBounds = {
+      const halfW = (w * ts) / 2,
+        halfH = (h * ts) / 2;
+      tr.bounds = {
         minX: -halfW,
         minZ: -halfH,
         maxX: halfW,
         maxZ: halfH,
         pxPerUnit: cellPx / ts,
       };
+      const patterns = new Map();
+      for (const [id, img] of state.ground) {
+        const pattern = c.createPattern(img, 'repeat');
+        if (!pattern) continue;
+        pattern.setTransform(new DOMMatrix().scale(cellPx / img.width, cellPx / img.height));
+        patterns.set(id, pattern);
+      }
       for (let ty = 0; ty < h; ty++) {
         for (let tx = 0; tx < w; tx++) {
           const tid = tr.tiles[ty * w + tx];
-          c.fillStyle = tileColor(tid);
-          c.fillRect(tx * cellPx, ty * cellPx, cellPx, cellPx);
+          c.fillStyle = patterns.get(tid) || (tid === 12 && (tx + ty) % 2 ? '#524f48' : tileColor(tid));
+          c.fillRect(tx * cellPx, (h - 1 - ty) * cellPx, cellPx, cellPx);
         }
       }
     } else {
       // Fallback empty world canvas.
-      off.width = 512; off.height = 512;
-      state.staticBounds = { minX: -48, minZ: -48, maxX: 48, maxZ: 48, pxPerUnit: 512 / 96 };
+      off.width = 512;
+      off.height = 512;
+      tr.bounds = { minX: -48, minZ: -48, maxX: 48, maxZ: 48, pxPerUnit: 512 / 96 };
       c.fillStyle = '#181e1a';
       c.fillRect(0, 0, 512, 512);
       c.strokeStyle = 'rgba(255,255,255,0.06)';
       for (let i = 0; i <= 512; i += 32) {
-        c.beginPath(); c.moveTo(i, 0); c.lineTo(i, 512); c.stroke();
-        c.beginPath(); c.moveTo(0, i); c.lineTo(512, i); c.stroke();
+        c.beginPath();
+        c.moveTo(i, 0);
+        c.lineTo(i, 512);
+        c.stroke();
+        c.beginPath();
+        c.moveTo(0, i);
+        c.lineTo(512, i);
+        c.stroke();
       }
     }
-    state.staticTerrainCanvas = off;
+    tr.canvas = off;
   }
 
   function worldToScreen(canvas, wx, wz) {
     const w = canvas.width, h = canvas.height;
     return [
       w * 0.5 + (wx - state.cam.x) * state.cam.scale,
-      h * 0.5 + (wz - state.cam.z) * state.cam.scale,
+      h * 0.5 - (wz - state.cam.z) * state.cam.scale,
     ];
   }
 
@@ -535,7 +634,7 @@
     const w = canvas.width, h = canvas.height;
     return [
       state.cam.x + (sx - w * 0.5) / state.cam.scale,
-      state.cam.z + (sy - h * 0.5) / state.cam.scale,
+      state.cam.z - (sy - h * 0.5) / state.cam.scale,
     ];
   }
 
@@ -547,7 +646,7 @@
     state.cam.z = (b.minZ + b.maxZ) * 0.5;
     const w = canvasMain.width || 800;
     const h = canvasMain.height || 600;
-    state.cam.scale = Math.max(1.5, Math.min(48, Math.min(w / spanX, h / spanZ) * 0.88));
+    state.cam.scale = Math.max(0.05, Math.min(48, Math.min(w / spanX, h / spanZ) * 0.88));
   }
 
   function roleColor(prefab, flags) {
@@ -571,9 +670,268 @@
     const rel = state.manifest.minimap[prefab] || state.manifest.inventory[prefab];
     if (!rel) return null;
     const img = new Image();
+    img.onload = () => requestAnimationFrame(renderFrame);
     img.src = `/assets/${rel}`;
     state.sprites.set(prefab, img);
     return img;
+  }
+
+  const tau = 2 * Math.PI;
+  const clamp = (v) => Math.max(0, Math.min(1, v || 0));
+  const verbs = ['NONE', 'W1', 'W2', 'EQ', 'USE', 'DRP', 'I→I', 'I→W', 'CRF'];
+  const buffered = (verb) => [1, 2, 4, 6, 7, 8].includes(verb);
+  const effects = { dropperweb: 5, spiderden_2: 9, spiderden_3: 9, tentacle: 4, bigshadowtentacle: 4.5, sporecloud: 3.5 };
+  const families = {
+    hazard: ['tentacle', 'dropperweb', 'spiderden', 'sporecloud', 'firepit_spike'],
+    spider: ['spider'],
+    clockwork: ['knight', 'bishop', 'rook'],
+    shadow: ['shadow', 'nightmare', 'terrorbeak', 'crawlinghorror'],
+    hound: ['hound', 'warg'],
+    heavy: ['minotaur', 'ancient_guardian', 'beefalo', 'deerclops', 'bearger', 'tallbird'],
+    wing: ['bat', 'bee', 'butterfly', 'bird', 'crow'],
+    wall: ['wall', 'pillar', 'column'],
+    tree: ['tree', 'evergreen'],
+    rock: ['rock', 'boulder'],
+  };
+  const familyEntries = Object.entries(families);
+  function family(e) {
+    return (
+      familyEntries.find(([, names]) => names.some((n) => e.prefab.includes(n)))?.[0] ||
+      (e.flags & 512 ? 'hazard' : 'other')
+    );
+  }
+
+  // Imported combat angles already use +sin for world Z. Native Transform angles use -sin.
+  function facing(obj, meta) {
+    const a = ((obj.rot_deg || 0) * Math.PI) / 180;
+    const normalized = ['legacy_combat', 'legacy_ag', 'legacy_jsonl', 'heuristic_trace'].includes(meta.world_source);
+    return [Math.cos(a), normalized ? Math.sin(a) : -Math.sin(a)];
+  }
+
+  function shape(ctx, kind, x, y, r, color, angle = 0) {
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.fillStyle = ctx.strokeStyle = color;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    if (kind === 'spider') {
+      for (const side of [-1, 1])
+        for (const i of [-1.5, -0.5, 0.5, 1.5]) {
+          ctx.moveTo(0, 0);
+          ctx.lineTo(side * r * 0.8, i * r * 0.46);
+          ctx.lineTo(side * r * 1.25, i * r * 0.75);
+        }
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.ellipse(0, 0, r * 0.55, r * 0.82, 0, 0, tau);
+    } else if (kind === 'hound') {
+      ctx.rotate(angle);
+      ctx.moveTo(r, 0);
+      ctx.lineTo(-r, -r);
+      ctx.lineTo(-r * 0.4, 0);
+      ctx.lineTo(-r, r);
+    } else if (kind === 'wall') ctx.rect(-r, -r, r * 2, r * 2);
+    else if (kind === 'other') ctx.arc(0, 0, r * 0.8, 0, tau);
+    else {
+      const n = { clockwork: 8, shadow: 24, heavy: 6, wing: 4, rock: 5, tree: 3, hazard: 3 }[kind];
+      for (let i = 0; i < n; i++) {
+        const a = (i * tau) / n - Math.PI / 2,
+          len = kind === 'shadow' && i % 2 ? r * 0.5 : r;
+        ctx.lineTo(Math.cos(a) * len, Math.sin(a) * len * (kind === 'wing' ? 0.6 : 1));
+      }
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    if (kind === 'hazard') {
+      ctx.fillStyle = '#23130c';
+      ctx.font = 'bold ' + Math.ceil(r * 1.3) + 'px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('!', 0, r * 0.46);
+    }
+    ctx.restore();
+  }
+
+  function legend() {
+    for (const [kind, names] of familyEntries) {
+      const row = document.createElement('div'),
+        icon = document.createElement('canvas');
+      icon.width = icon.height = 24;
+      shape(icon.getContext('2d'), kind, 12, 12, 8, roleColor(names[0], 512));
+      row.append(icon, kind);
+      $('legend').append(row);
+    }
+  }
+
+  const phases = [
+    ['STUN', ['hit', 'flinch', 'stun', 'frozen', 'electrocuted']],
+    ['SLEEP', ['sleep', 'sleeping', 'bedroll']],
+    ['SHELL', ['shell', 'hide', 'hiding']],
+    ['BURROW', ['burrow', 'teleport', 'underground']],
+    ['REC', ['post', 'recovery', 'recover', 'cooldown', 'atkpost']],
+    ['PRE', ['pre', 'windup', 'atkpre', 'prepare']],
+    ['CHARGE', ['charge', 'charging', 'ram', 'roll', 'runningattack']],
+    ['ATK', ['attack', 'atk', 'active', 'shoot', 'bite', 'pound']],
+  ];
+  function phase(e) {
+    const tokens = (e.sg_state + '_' + e.anim).toLowerCase().split('_');
+    return (
+      phases.find(([, names]) => names.some((n) => tokens.includes(n)))?.[0] ||
+      (e.flags & 16 ? 'SLEEP' : e.flags & 4 ? 'ATK' : '')
+    );
+  }
+
+  function arc(ctx, x, y, r, f, color, width = 2) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.arc(x, y, r, -Math.PI / 2, tau * clamp(f) - Math.PI / 2);
+    ctx.stroke();
+  }
+
+  function warnings(ctx, e, obs, x, y, player, dir, badge) {
+    ctx.save();
+    ctx.translate(x, y);
+    const scale = state.cam.scale;
+    if (player && (e.flags & 2 || obs?.is_aggroed)) {
+      ctx.setLineDash([6, 4]);
+      ctx.strokeStyle = '#ff3457';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(player[0] - x, player[1] - y);
+      ctx.stroke();
+    }
+    const radius = obs?.effect_radius > 0 ? obs.effect_radius : effects[e.prefab];
+    if (radius > 0) {
+      ctx.setLineDash([3, 3]);
+      arc(ctx, 0, 0, radius * scale, 1, '#ff905abb', 1.3);
+      ctx.fillStyle = '#ff6e401a';
+      ctx.fill();
+    }
+    if (['PRE', 'ATK', 'CHARGE'].includes(badge)) {
+      ctx.setLineDash([]);
+      ctx.rotate(Math.atan2(-dir[1], dir[0]));
+      ctx.scale(scale, scale);
+      ctx.fillStyle = '#ff4f3933';
+      ctx.strokeStyle = '#ff7456';
+      ctx.lineWidth = 1.3 / scale;
+      ctx.beginPath();
+      const name = e.prefab;
+      if (name.includes('rook') || (family(e) === 'heavy' && (name.includes('guardian') || name.includes('minotaur')))) {
+        ctx.rect(0, -1.6, 16, 3.2);
+      } else if (name.includes('bishop')) ctx.rect(0, -0.35, 12, 0.7);
+      else if (name.includes('tentacle')) ctx.arc(0, 0, radius || 4, 0, tau);
+      else if (family(e) === 'shadow') {
+        ctx.moveTo(0, 0);
+        ctx.arc(0, 0, 4, -0.8, 0.8);
+        ctx.closePath();
+      }
+      ctx.stroke();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function policyOverlay(canvas, ctx, p, rl, px, py, pr) {
+    ctx.save();
+    const scale = state.cam.scale;
+    ctx.setLineDash([5, 5]);
+    arc(ctx, px, py, 34 * scale, 1, '#9cdfff80', 1);
+    if (rl?.in_storm_without_vision) arc(ctx, px, py, 5 * scale, 1, '#ffc95d', 1.5);
+    const sight = rl?.vis_radius ?? p.vis_radius;
+    if (sight > 0 && sight !== 34) arc(ctx, px, py, sight * scale, 1, '#a4ffd77a', 1);
+    const pose =
+      rl?.obs_pose ??
+      rl?.delayed_pose ??
+      rl?.obs_player ??
+      rl?.obs_pos ??
+      (canvas === canvasDiff ? state.latestFrameData.diff_delayed_position : state.latestFrameData.delayed_position);
+    const ox = rl?.obs_x ?? pose?.x ?? pose?.[0],
+      oz = rl?.obs_z ?? pose?.z ?? pose?.[1];
+    if (Number.isFinite(ox) && Number.isFinite(oz)) {
+      const [x, y] = worldToScreen(canvas, ox, oz);
+      arc(ctx, x, y, pr + 2, 1, '#52e5ff');
+      ctx.fillStyle = '#52e5ff';
+      ctx.fillText('OBS', x + pr + 3, y + 14);
+    }
+    const slot = rl?.verb === 7 ? rl.arg2 : [1, 2].includes(rl?.verb) ? rl.arg1 : null;
+    const target = slot == null ? null : rl.entities_obs?.find((e) => e.slot === slot);
+    if (Number.isFinite(target?.dx) && Number.isFinite(target?.dz)) {
+      const [x, y] = worldToScreen(canvas, ox ?? p.pos.x, oz ?? p.pos.z);
+      ctx.strokeStyle = rl.verb === 7 ? '#52e5ff' : '#ffcf59';
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      ctx.lineTo(x + target.dx * scale, y - target.dz * scale);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    for (const i of [1, 2])
+      if (p.equip?.[i]) {
+        arc(ctx, px, py, pr + i * 3, 1, '#12151c', 3);
+        arc(ctx, px, py, pr + i * 3, p.equip[i].pct, i === 1 ? '#91dbff' : '#ffb65f');
+      }
+    if (rl && $('optRays').checked) {
+      [rl.clr8, rl.light8, rl.web8].forEach((ray, k) =>
+        ray?.slice(0, 8).forEach((v, i) => {
+          const a = (-i * tau) / 8,
+            len = 20 * scale * clamp(v),
+            dx = Math.cos(a),
+            dy = Math.sin(a);
+          const x = px - dy * (k - 1) * 2,
+            y = py + dx * (k - 1) * 2;
+          ctx.strokeStyle = ['#6daaff99', '#ffda7399', '#c99dff99'][k];
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(x, y);
+          ctx.lineTo(x + dx * len, y + dy * len);
+          ctx.stroke();
+        })
+      );
+    }
+    if (rl) {
+      ctx.translate(canvas.width - 58, canvas.height - 56);
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 10px monospace';
+      ctx.fillStyle = '#0b101edd';
+      ctx.beginPath();
+      ctx.arc(0, 0, 46, 0, tau);
+      ctx.fill();
+      if (buffered(rl.verb)) ctx.globalAlpha = 0.55;
+      ['STOP', 'E', 'NE', 'N', 'NW', 'W', 'SW', 'S', 'SE'].forEach((label, i) => {
+        const a = (-(i - 1) * tau) / 8,
+          r = i ? 32 : 0;
+        ctx.fillStyle = rl.move_dir === i ? '#ffd166' : '#929db3';
+        ctx.fillText(label, Math.cos(a) * r, Math.sin(a) * r + 3);
+      });
+    }
+    ctx.restore();
+  }
+
+  function trails(canvas, ctx, diff) {
+    const last = new Map();
+    ctx.save();
+    ctx.lineWidth = 1.5;
+    for (let t = Math.max(state.minTick, state.tick - 60); t <= state.tick; t++) {
+      const data = state.frameCache.get(cacheKey(t));
+      const f = diff ? data?.diff_frame : data?.frame;
+      if (!f) continue;
+      for (const e of [f.player, ...f.entities]) {
+        if (!hasFinitePos(e)) continue;
+        const xy = worldToScreen(canvas, e.pos.x, e.pos.z),
+          prev = last.get(e.guid);
+        if (prev) {
+          ctx.globalAlpha = (1 - (state.tick - t) / 61) * 0.75;
+          ctx.strokeStyle = e === f.player ? '#ffe5a3' : roleColor(e.prefab, e.flags);
+          ctx.beginPath();
+          ctx.moveTo(...prev);
+          ctx.lineTo(...xy);
+          ctx.stroke();
+        }
+        last.set(e.guid, xy);
+      }
+    }
+    ctx.restore();
   }
 
   function drawWorldPane(canvas, ctx, frame, ghostFrame, isDiffPane, cumulativeTileDeltas) {
@@ -581,10 +939,10 @@
     ctx.fillStyle = '#07090e';
     ctx.fillRect(0, 0, w, h);
 
-    const tr = state.terrain;
-    const b = state.staticBounds;
+    const tr = isDiffPane ? state.diffTerrain : state.terrain;
+    const b = tr?.bounds;
     const showTiles = $('optTiles').checked;
-    const showFog = $('optFog').checked;
+    const showFog = !isDiffPane && $('optFog').checked;
     const showRoads = $('optRoads').checked;
     const showCapsules = $('optCapsules').checked;
     const showRays = $('optRays').checked;
@@ -594,11 +952,11 @@
     const showEvalHp = $('optEvalHp').checked;
 
     // Layer 0: Offscreen static terrain blit (<0.4 ms).
-    if (showTiles && state.staticTerrainCanvas) {
-      const [x0, y0] = worldToScreen(canvas, b.minX, b.minZ);
-      const [x1, y1] = worldToScreen(canvas, b.maxX, b.maxZ);
+    if (showTiles && tr?.canvas) {
+      const [x0, y0] = worldToScreen(canvas, b.minX, b.maxZ);
+      const [x1, y1] = worldToScreen(canvas, b.maxX, b.minZ);
       ctx.imageSmoothingEnabled = false;
-      ctx.drawImage(state.staticTerrainCanvas, x0, y0, x1 - x0, y1 - y0);
+      ctx.drawImage(tr.canvas, x0, y0, x1 - x0, y1 - y0);
       ctx.imageSmoothingEnabled = true;
     }
 
@@ -611,7 +969,7 @@
       const halfW = (tr.width * ts) / 2, halfH = (tr.height * ts) / 2;
       const cellW = ts * state.cam.scale + 0.5;
       for (const td of tileEdits) {
-        const [sx, sy] = worldToScreen(canvas, td.tx * ts - halfW, td.ty * ts - halfH);
+        const [sx, sy] = worldToScreen(canvas, td.tx * ts - halfW, (td.ty + 1) * ts - halfH);
         ctx.fillStyle = tileColor(td.new_tile);
         ctx.fillRect(sx, sy, cellW, cellW);
       }
@@ -619,6 +977,17 @@
 
     // Layer 1: Road polylines & static webs / obstacles.
     if (tr) {
+      if ($('optTopology').checked) {
+        ctx.save(); ctx.strokeStyle = '#ffd67599'; ctx.lineWidth = 1;
+        ctx.fillStyle = '#ffe2a3'; ctx.font = '11px monospace'; ctx.textAlign = 'center';
+        for (const node of tr.topology || []) {
+          ctx.beginPath();
+          for (const pt of node.poly) ctx.lineTo(...worldToScreen(canvas, ...pt));
+          ctx.closePath(); ctx.stroke();
+          ctx.fillText(node.name || String(node.id), ...worldToScreen(canvas, ...node.centroid));
+        }
+        ctx.restore();
+      }
       if (showRoads && tr.roads) {
         ctx.strokeStyle = 'rgba(186, 160, 114, 0.75)';
         ctx.lineCap = 'round'; ctx.lineJoin = 'round';
@@ -650,7 +1019,7 @@
           ctx.fillStyle = 'rgba(120, 130, 148, 0.42)';
           ctx.strokeStyle = 'rgba(185, 195, 212, 0.72)';
           ctx.lineWidth = 1.2;
-          ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+          shape(ctx, family(ob)==='other'?'rock':family(ob),sx,sy,sr,roleColor(ob.prefab,0));
         }
       }
     }
@@ -708,14 +1077,14 @@
       const [wx1, wz1] = screenToWorld(canvas, w, h);
       const txMin = Math.max(0, Math.floor((wx0 + halfW) / ts));
       const txMax = Math.min(fw - 1, Math.ceil((wx1 + halfW) / ts));
-      const tyMin = Math.max(0, Math.floor((wz0 + halfH) / ts));
-      const tyMax = Math.min(fh - 1, Math.ceil((wz1 + halfH) / ts));
+      const tyMin = Math.max(0, Math.floor((wz1 + halfH) / ts));
+      const tyMax = Math.min(fh - 1, Math.ceil((wz0 + halfH) / ts));
       const cellW = ts * state.cam.scale + 0.6;
       ctx.fillStyle = 'rgba(4, 6, 10, 0.62)';
       for (let ty = tyMin; ty <= tyMax; ty++) {
         for (let tx = txMin; tx <= txMax; tx++) {
           if (!isBitSet(activeFog.words, ty * fw + tx)) {
-            const [sx, sy] = worldToScreen(canvas, tx * ts - halfW, ty * ts - halfH);
+            const [sx, sy] = worldToScreen(canvas, tx * ts - halfW, (ty + 1) * ts - halfH);
             ctx.fillRect(sx, sy, cellW, cellW);
           }
         }
@@ -726,7 +1095,7 @@
 
     // Layer 2: Lights & Darkness tint.
     if (showLights) {
-      if (frame.world_env && frame.world_env.phase === 'night') {
+      if (!$('optFullbright').checked && frame.world_env?.phase === 'night') {
         ctx.fillStyle = 'rgba(4, 8, 22, 0.34)';
         ctx.fillRect(0, 0, w, h);
       }
@@ -751,18 +1120,67 @@
       }
     }
 
+    const meta=isDiffPane?state.meta.diff_meta:state.meta.meta;
+    const side=isDiffPane?state.latestFrameData.diff_rl_telemetry:state.latestFrameData.rl_telemetry;
+    const rl=action(frame,side);
+    const player=hasFinitePos(frame.player)?worldToScreen(canvas,frame.player.pos.x,frame.player.pos.z):null;
+    if ($('optTrails').checked) trails(canvas,ctx,isDiffPane);
+    if (frame.player && !(rl?.in_light ?? frame.player.in_light) && !$('optFullbright').checked) {
+      const vignette=ctx.createRadialGradient(w/2,h/2,0,w/2,h/2,Math.hypot(w,h)/2);
+      vignette.addColorStop(.45,'#7e000000'); vignette.addColorStop(1,'#b9112288');
+      ctx.fillStyle=vignette; ctx.fillRect(0,0,w,h);
+    }
+    // Reserve each visible body before placing labels so adjacent mobs stay readable.
+    const occupied = new Set();
+    function reserve(x, y, width, height) {
+      const cells = [];
+      for (let col = Math.floor(x / 12); col <= Math.floor((x + width) / 12); col++) {
+        for (let row = Math.floor(y / 12); row <= Math.floor((y + height) / 12); row++) {
+          const key = col + ',' + row;
+          if (occupied.has(key)) return false;
+          cells.push(key);
+        }
+      }
+      cells.forEach((k) => occupied.add(k));
+      return true;
+    }
+    for (const e of frame.entities) {
+      if (!hasFinitePos(e)) continue;
+      const [x, y] = worldToScreen(canvas, e.pos.x, e.pos.z);
+      if (x >= 0 && x < w && y >= 0 && y < h) occupied.add(Math.floor(x / 12) + ',' + Math.floor(y / 12));
+    }
     // Layer 3: Entities.
-    for (const ent of (frame.entities || [])) {
+    for (const ent of frame.entities || []) {
       if (!hasFinitePos(ent)) continue;
       const [sx, sy] = worldToScreen(canvas, ent.pos.x, ent.pos.z);
       const rPx = Math.max(4, (ent.phys_radius || 0.5) * state.cam.scale);
+      const margin = Math.max(100, rPx + 30, 20 * state.cam.scale);
+      if ((sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) && !(ent.flags & 2)) continue;
       const col = roleColor(ent.prefab, ent.flags || 0);
-      const isSelected = state.selectedGuid === ent.guid;
+      const isSelected = state.selectedGuid === ent.guid && !!state.selectedDiff === isDiffPane;
+      const obs = side?.entities_obs?.find((o, i) => (o.guid != null ? o.guid === ent.guid : (o.slot ?? i) === ent.slot));
+      const dir = facing(ent, meta),
+        badge = phase(ent);
+      ctx.save();
+      if (!(ent.flags & 64)) ctx.globalAlpha = 0.45;
+      if (ent.flags & 32) ctx.globalAlpha *= 0.32;
+      warnings(ctx, ent, obs, sx, sy, player, dir, badge);
+      const worldSlot = rl?.verb === 7 ? rl.arg2 : [1, 2].includes(rl?.verb) ? rl.arg1 : null;
+      if (player && ((worldSlot != null && ent.slot === worldSlot) || rl?.target_guid === ent.guid)) {
+        ctx.strokeStyle = rl.verb === 7 ? '#52e5ff' : '#ffcf59';
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(...player);
+        ctx.lineTo(sx, sy);
+        ctx.stroke();
+      }
 
       if (showCapsules) {
         ctx.strokeStyle = isSelected ? '#ffffff' : col;
         ctx.lineWidth = isSelected ? 2.4 : 1.4;
-        ctx.beginPath(); ctx.arc(sx, sy, rPx, 0, Math.PI * 2); ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
+        ctx.stroke();
       }
 
       const spr = getSprite(ent.prefab);
@@ -770,18 +1188,32 @@
         const sz = Math.max(18, rPx * 2.1);
         ctx.drawImage(spr, sx - sz / 2, sy - sz / 2, sz, sz);
       } else {
-        ctx.fillStyle = col;
-        ctx.globalAlpha = (ent.flags & (1 << 5)) ? 0.32 : 0.85;
-        ctx.beginPath(); ctx.arc(sx, sy, Math.max(3.5, rPx * 0.72), 0, Math.PI * 2); ctx.fill();
-        ctx.globalAlpha = 1.0;
-        // Facing indicator.
-        const rad = (ent.rot_deg || 0) * Math.PI / 180;
-        ctx.strokeStyle = '#fff';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(sx, sy);
-        ctx.lineTo(sx + Math.cos(rad) * (rPx + 4), sy + Math.sin(rad) * (rPx + 4));
-        ctx.stroke();
+        shape(ctx, family(ent), sx, sy, Math.max(5, rPx * 0.8), col, Math.atan2(-dir[1], dir[0]));
+      }
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + dir[0] * (rPx + 4), sy - dir[1] * (rPx + 4));
+      ctx.stroke();
+      if (badge) {
+        const color = badge === 'REC' ? '#64ddbb' : badge === 'PRE' ? '#ffc655' : '#ff7b7b';
+        arc(ctx, sx, sy, rPx + 3, obs?.anim_progress ?? ent.sg_elapsed, color);
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'center';
+        const bw = ctx.measureText(badge).width + 8;
+        ctx.fillStyle = '#111520';
+        ctx.fillRect(sx - bw / 2, sy - rPx - 24, bw, 13);
+        ctx.fillStyle = color;
+        ctx.fillText(badge, sx, sy - rPx - 14);
+        ctx.textAlign = 'left';
+      }
+      if (ent.slot != null) {
+        ctx.fillStyle = '#171c28';
+        ctx.fillRect(sx - 11, sy + rPx + 4, 23, 12);
+        ctx.font = 'bold 10px monospace';
+        ctx.fillStyle = '#a3d7ff';
+        ctx.fillText('#' + ent.slot, sx - 9, sy + rPx + 14);
       }
 
       // Label + anim/SG badge.
@@ -789,7 +1221,10 @@
         ctx.font = '10px ui-monospace, monospace';
         ctx.fillStyle = '#eae3d5';
         const badge = ent.anim ? `${ent.prefab} [${ent.anim}:${ent.anim_frame}]` : ent.prefab;
-        ctx.fillText(badge, sx + rPx + 4, sy - 2);
+        const lx = sx + rPx + 5;
+        if (isSelected || reserve(lx, sy - 10, ctx.measureText(badge).width, 10)) {
+          ctx.fillText(badge, lx, sy - 2);
+        }
       }
 
       // Evaluator-only HP bar (strictly hidden on live traces where ent.hp == null).
@@ -802,6 +1237,7 @@
         ctx.fillStyle = '#e04f4a';
         ctx.fillRect(sx - bw / 2, sy - rPx - 8, bw * frac, 4);
       }
+      ctx.restore();
     }
 
     // Layer 3b: Player (Wilson).
@@ -811,7 +1247,7 @@
       const pr = Math.max(5, (p.phys_radius || 0.5) * state.cam.scale);
 
       // 16-ray clearance fan.
-      if (showRays && p.clr_rays && p.clr_rays.length > 0) {
+      if (showRays && !rl?.clr8?.length && p.clr_rays && p.clr_rays.length > 0) {
         const n = p.clr_rays.length;
         ctx.strokeStyle = 'rgba(122, 168, 232, 0.35)';
         ctx.lineWidth = 1;
@@ -820,18 +1256,18 @@
           const dist = p.clr_rays[i] * state.cam.scale;
           ctx.beginPath();
           ctx.moveTo(px, py);
-          ctx.lineTo(px + Math.cos(ang) * dist, py + Math.sin(ang) * dist);
+          ctx.lineTo(px + Math.cos(ang) * dist, py - Math.sin(ang) * dist);
           ctx.stroke();
         }
       }
 
       // RL movement vector.
-      if (frame.rl_step && (frame.rl_step.move_dx || frame.rl_step.move_dz)) {
+      if (frame.rl_step && !buffered(rl.verb) && (frame.rl_step.move_dx || frame.rl_step.move_dz)) {
         ctx.strokeStyle = '#5bc28c';
         ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(px, py);
-        ctx.lineTo(px + frame.rl_step.move_dx * 24, py + frame.rl_step.move_dz * 24);
+        ctx.lineTo(px + frame.rl_step.move_dx * 24, py - frame.rl_step.move_dz * 24);
         ctx.stroke();
       }
 
@@ -842,12 +1278,13 @@
       }
       ctx.fillStyle = '#f2cf7e';
       ctx.beginPath(); ctx.arc(px, py, Math.max(4, pr * 0.78), 0, Math.PI * 2); ctx.fill();
-      const prad = (p.rot_deg || 0) * Math.PI / 180;
+      policyOverlay(canvas,ctx,p,rl,px,py,pr);
+      const [dx,dz] = facing(p,meta);
       ctx.strokeStyle = '#1b1408';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.moveTo(px, py);
-      ctx.lineTo(px + Math.cos(prad) * (pr + 6), py + Math.sin(prad) * (pr + 6));
+      ctx.lineTo(px + dx * (pr + 6), py - dz * (pr + 6));
       ctx.stroke();
 
       ctx.font = 'bold 10.5px ui-monospace, monospace';
@@ -890,14 +1327,14 @@
     const w = minimapCanvas.width, h = minimapCanvas.height;
     ctxMini.fillStyle = '#07090d';
     ctxMini.fillRect(0, 0, w, h);
-    if (state.staticTerrainCanvas) {
+    if (state.terrain?.canvas) {
       ctxMini.imageSmoothingEnabled = false;
-      ctxMini.drawImage(state.staticTerrainCanvas, 0, 0, w, h);
+      ctxMini.drawImage(state.terrain.canvas, 0, 0, w, h);
       ctxMini.imageSmoothingEnabled = true;
     }
     const b = state.staticBounds;
     const mapX = (wx) => ((wx - b.minX) / Math.max(1, b.maxX - b.minX)) * w;
-    const mapZ = (wz) => ((wz - b.minZ) / Math.max(1, b.maxZ - b.minZ)) * h;
+    const mapZ = (wz) => ((b.maxZ - wz) / Math.max(1, b.maxZ - b.minZ)) * h;
 
     // Cumulative terrain edits on minimap.
     const tr = state.terrain;
@@ -907,7 +1344,7 @@
       const ch = Math.max(1, h / tr.height);
       for (const td of tileEdits) {
         ctxMini.fillStyle = tileColor(td.new_tile);
-        ctxMini.fillRect((td.tx / tr.width) * w, (td.ty / tr.height) * h, cw, ch);
+        ctxMini.fillRect((td.tx / tr.width) * w, ((tr.height - 1 - td.ty) / tr.height) * h, cw, ch);
       }
     }
 
@@ -922,7 +1359,7 @@
       for (let ty = 0; ty < fh; ty += step) {
         for (let tx = 0; tx < fw; tx += step) {
           if (!isBitSet(activeFogMini.words, ty * fw + tx)) {
-            ctxMini.fillRect((tx / fw) * w, (ty / fh) * h, cw, ch);
+            ctxMini.fillRect((tx / fw) * w, ((fh - ty - step) / fh) * h, cw, ch);
           }
         }
       }
@@ -979,11 +1416,7 @@
     const span = Math.max(1, state.maxTick - state.minTick);
     for (const ev of state.events) {
       const x = ((ev.tick - state.minTick) / span) * w;
-      ctxMark.fillStyle =
-        ev.kind === 'kill' || ev.kind === 'death' ? '#ffd166' :
-        ev.kind === 'damage' ? '#ff5b62' :
-        ev.kind === 'hit' ? '#5bc28c' :
-        ev.kind === 'rpc_delivered' ? '#74c0fc' : '#6c758f';
+      ctxMark.fillStyle=eventColors[ev.kind] || '#858ba1';
       ctxMark.fillRect(x - 1, 1, 2, h - 2);
     }
     const div = state.meta && state.meta.divergence_summary;
@@ -1007,6 +1440,349 @@
     return (typeof v === 'number' && Number.isFinite(v)) ? `${v.toFixed(digits)}${unit}` : 'invalid';
   }
 
+  function action(frame, side) {
+    const step = frame?.rl_step;
+    if (!step && !side) return null;
+    return { ...step, verb: step?.verb_id, ...side };
+  }
+
+  function inventory(p, rl) {
+    const items = new Map(p.inventory.map((it) => [it.slot, it]));
+    p.equip.forEach((item, i) => {
+      if (item) items.set(i, item);
+    });
+    const source = rl?.verb >= 3 && rl.verb <= 7 ? rl.arg1 : null;
+    const dest = rl?.verb === 6 ? rl.arg2 : null;
+    const inventoryHtml = [
+      [0, 3],
+      [3, 15],
+      [18, 14],
+    ]
+      .map(([start, n]) => {
+        const cells = Array.from({ length: n }, (_, offset) => {
+          const i = start + offset,
+            it = items.get(i),
+            name = it?.prefab || '';
+          const icon = state.manifest.inventory?.[name];
+          const art = icon
+            ? '<img src="/assets/' + esc(icon) + '" alt="' + esc(name) + '">'
+            : esc(name.slice(0, 4)) || '·';
+          const pct = Math.round(100 * clamp(it?.pct));
+          const label = ['Hand', 'Head', 'Body'][i] || '';
+          return (
+            '<div class="slot ' +
+            (source === i ? 'source' : dest === i ? 'destination' : '') +
+            '" title="' +
+            esc([i, label, name, it ? pct + '%' : ''].join(' ')) +
+            '">' +
+            '<small>' +
+            i +
+            (it?.count > 1 ? ' ×' + it.count : '') +
+            '</small>' +
+            art +
+            '<i style="width:' +
+            pct +
+            '%"></i></div>'
+          );
+        });
+        return '<div class="slots">' + cells.join('') + '</div>';
+      })
+      .join('');
+    if (inventoryHtml !== state.inventoryHtml) {
+      $('equipWrap').innerHTML = inventoryHtml;
+      state.inventoryHtml = inventoryHtml;
+    }
+    const recipes = new Map(rl?.recipes?.map((r, i) => [r.slot ?? i, r]));
+    $('recipes').innerHTML = recipes.size
+      ? '<h2>Recipes <span>Build · Known · Pending</span></h2><div class="slots">' +
+        Array.from({ length: 24 }, (_, i) => {
+          const r = recipes.get(i),
+            name = r?.name || '';
+          const status = r?.pending_inv_gate ? 'blocked' : r?.can_build ? 'ready' : r?.knows ? 'known' : '';
+          const selected = rl.verb === 8 && rl.arg1 === i;
+          return (
+            '<div class="slot ' +
+            status +
+            (selected ? ' source' : '') +
+            '" title="' +
+            esc(name + ' ' + status) +
+            '"><small>' +
+            i +
+            '</small>' +
+            esc(name.slice(0, 4) || '·') +
+            '</div>'
+          );
+        }).join('') +
+        '</div>'
+      : '';
+  }
+
+  function hud(p, rl) {
+    const bar = (name, label, fraction, color) =>
+      '<div class="bar-row"><div class="bar-lbl"><span>' +
+      name +
+      '</span><b>' +
+      esc(label) +
+      '</b></div><div class="bar-track"><div class="bar-fill" style="width:' +
+      clamp(fraction) * 100 +
+      '%;background:' +
+      color +
+      '"></div></div></div>';
+    const dark = rl?.darkness_ticks,
+      nv = rl?.has_nightvision || p.tags?.includes('nightvision');
+    const lit = rl?.in_light ?? p.in_light;
+    const capped =
+      dark === 30 && state.meta.telemetry_header?.schema === 'dst_native_v1_telemetry' && rl.charlie_timer_ticks == null;
+    const remaining = 120 - ((rl?.charlie_timer_ticks ?? dark ?? NaN) % 120);
+    const timer = lit
+      ? 'LIT'
+      : nv
+        ? 'NV protected'
+        : capped
+          ? 'observation capped'
+          : !Number.isFinite(remaining)
+            ? 'unknown'
+            : (rl?.charlie_timer_ticks == null ? '≈' : '') + remaining + 't left';
+    $('vitals').innerHTML =
+      bar('Temperature', fmtNum(p.temperature, 1) + ' °C', (p.temperature + 20) / 100, '#ffae67') +
+      bar('Wetness', fmtNum(p.moisture, 1) + '%', p.moisture / 100, '#67c8e9') +
+      bar(
+        'Charlie · ' + (dark ?? '—') + (capped ? '+' : '') + 't dark',
+        timer,
+        lit || nv ? 1 : capped ? 0 : remaining / 120,
+        lit || nv ? '#5bc28c' : '#ed5959'
+      );
+    const flags = [
+      'MOVING',
+      'BUSY',
+      'ATTACKING',
+      'FLINCHING',
+      'CRAFTING',
+      'ON_ROAD',
+      'ON_WEB',
+      'GHOST',
+      'FROZEN',
+      'ELECTROCUTED',
+      'FIRE',
+    ];
+    $('status').innerHTML =
+      flags
+        .filter((_, i) => p.flags & (1 << i))
+        .map((n) => '<span class="tag-pill equip">' + n + '</span>')
+        .join('') + (nv ? '<span class="tag-pill eval">NV</span>' : '');
+    inventory(p, rl);
+    $('policy').hidden = !rl;
+    if (!rl) {
+      $('vRl').textContent = '—';
+      return;
+    }
+    $('vRl').textContent =
+      (verbs[rl.verb] ?? rl.verb_name) +
+      ' ' +
+      [rl.arg1, rl.arg2].slice(0, rl.verb === 0 ? 0 : [6,7].includes(rl.verb) ? 2 : 1).filter((v) => v != null).join(' → ') +
+      ' · ' +
+      (buffered(rl.verb) ? 'buffered' : 'dir ' + rl.move_dir) +
+      ' · r ' +
+      fmtNum(rl.reward, 2);
+    const h = state.meta.telemetry_header;
+    $('rtt').textContent =
+      'Lag Comp OFF · RTT ' +
+      (rl.rtt_ms ?? h?.rtt_ms ?? state.meta.meta.rtt_mean_ms) +
+      'ms · ObsDelay ' +
+      (rl.obs_delay_ticks ?? h?.obs_delay_ticks ?? '—') +
+      't';
+    const mask = rl.verb_mask,
+      counts = rl.legal_counts ?? rl.verb_legal_counts;
+    $('verbs').innerHTML = verbs
+      .map((name, i) => {
+        const count = counts?.[i] ?? counts?.[name];
+        const legal = Array.isArray(mask) ? mask[i] : mask != null ? mask & (1 << i) : count > 0;
+        return (
+          '<span class="tag-pill ' +
+          (i === rl.verb ? 'eval' : legal ? 'equip' : '') +
+          '">' +
+          name +
+          ' ' +
+          esc(count ?? (legal ? '✓' : '–')) +
+          '</span>'
+        );
+      })
+      .join('');
+    $('queue').textContent =
+      rl.pending_rpcs == null
+        ? 'RPC queue unrecorded'
+        : !rl.pending_rpcs.length
+          ? 'No RPCs in flight'
+          : rl.pending_rpcs
+              .map((r) => {
+                const eta = r.eta_ticks ?? (Number.isFinite(r.deliver_tick) ? r.deliver_tick - rl.tick : null);
+                return (
+                  (r.kind ?? r.name ?? verbs[r.verb] ?? 'RPC') +
+                  ' ETA ' +
+                  (eta != null
+                    ? Math.max(0, eta - (state.latestFrameData.frame.tick - rl.tick)) + 't'
+                    : (r.eta_ms ?? '—') + 'ms')
+                );
+              })
+              .join(' · ');
+  }
+
+  const metrics = [
+    ['reward', '#65d6ac'],
+    ['cum_reward', '#ffcf70'],
+    ['value', '#7db6ff'],
+    ['entropy', '#ce96ff'],
+  ];
+  function sparkline(rl) {
+    if (!state.summary?.length) return;
+    const c = $('spark'),
+      w = c.clientWidth,
+      h = c.clientHeight;
+    if (!w || !h) return;
+    const x = (t) => (w * (t - state.minTick)) / Math.max(1, state.maxTick - state.minTick);
+    if (!state.plot || state.plot.width !== w) {
+      const plot = (state.plot = document.createElement('canvas'));
+      plot.width = c.width = w;
+      plot.height = c.height = h;
+      const g = plot.getContext('2d');
+      metrics.forEach(([key, color]) => {
+        let lo = Infinity,
+          hi = -Infinity;
+        for (const row of state.summary)
+          if (Number.isFinite(row[key])) {
+            lo = Math.min(lo, row[key]);
+            hi = Math.max(hi, row[key]);
+          }
+        g.strokeStyle = color;
+        g.beginPath();
+        for (const row of state.summary)
+          if (Number.isFinite(row[key])) {
+            g.lineTo(x(row.tick), h - 3 - ((row[key] - lo) / Math.max(1e-9, hi - lo)) * (h - 6));
+          }
+        g.stroke();
+      });
+    }
+    $('series').innerHTML = metrics
+      .map(([k, color]) => '<span style="color:' + color + '">' + k + ' ' + fmtNum(rl?.[k], 2) + '</span>')
+      .join('');
+    const g = c.getContext('2d');
+    g.clearRect(0, 0, w, h);
+    g.drawImage(state.plot, 0, 0);
+    g.fillStyle = '#fff';
+    g.fillRect(Math.min(w - 1, x(state.latestFrameData.frame.tick)), 0, 1, h);
+  }
+
+  const eventColors = {
+    hit: '#5bc28c',
+    damage: '#ff5b62',
+    death: '#ff935f',
+    kill: '#ffd166',
+    state_change: '#a7acbf',
+    action_exec: '#c6a7fa',
+    rpc_queued: '#548adc',
+    rpc_delivered: '#74c0fc',
+    craft: '#96cd9a',
+    pickup: '#e6b17d',
+    hazard: '#f37733',
+    note: '#858ba1',
+  };
+  function jump(direction, group = $('evFilter').value) {
+    const div = state.meta.divergence_summary?.first_divergence_tick;
+    const ticks =
+      group === 'Div'
+        ? [div]
+        : state.events
+            .filter((e) => {
+              if (group === 'Hit') return ['hit', 'damage'].includes(e.kind);
+              if (group === 'Kill/Death') return ['kill', 'death'].includes(e.kind);
+              if (group === 'Craft/Drop')
+                return e.kind === 'craft' || (e.kind === 'action_exec' && e.detail.toLowerCase().includes('drop'));
+              if (group === 'RPC') return ['rpc_queued', 'rpc_delivered'].includes(e.kind);
+              return group === 'all' || group === e.kind;
+            })
+            .map((e) => e.tick);
+    if (group === 'Craft/Drop') {
+      for (const row of state.summary) if (row.verb === 5 || row.verb === 8) ticks.push(row.tick);
+      ticks.sort((a, b) => a - b);
+    }
+    const next =
+      direction > 0 ? ticks.find((t) => t != null && t > state.tick) : ticks.findLast((t) => t != null && t < state.tick);
+    if (next != null) {
+      state.playing = false;
+      $('btnPlay').textContent = 'Play';
+      seekTo(next);
+    }
+  }
+
+  async function gallery() {
+    if (!state.meta.gallery) return;
+    const list = await apiJson('/api/replays'),
+      filters = new Map();
+    $('gallery').hidden = false;
+    async function select(name, diff) {
+      const query = 'primary=' + encodeURIComponent(name) + (diff ? '&diff=' + encodeURIComponent(diff) : '');
+      $('runs').inert = true;
+      try {
+        const r = await fetch('/api/select?' + query, { method: 'POST' });
+        if (!r.ok) throw new Error((await r.json()).error);
+        // A fresh document discards all pending frame, terrain, fog and prediction requests.
+        location.replace(location.pathname + (diff ? '?split=1' : ''));
+      } catch (error) {
+        $('metaBadge').textContent = error.message;
+        $('runs').inert = false;
+      }
+    }
+    function draw() {
+      $('filters').replaceChildren();
+      $('runs').replaceChildren();
+      for (const key of ['scenario', 'policy', 'pass']) {
+        const options = key === 'pass' ? [true, false] : new Set(list.map((r) => r[key]).filter(Boolean));
+        for (const value of options) {
+          const b = document.createElement('button'),
+            active = filters.get(key) === value;
+          b.className = 'btn' + (active ? ' active' : '');
+          b.textContent = key === 'pass' ? (value ? 'PASS' : 'FAIL') : key + ' · ' + value;
+          b.onclick = () => {
+            if (active) filters.delete(key);
+            else filters.set(key, value);
+            draw();
+          };
+          $('filters').append(b);
+        }
+      }
+      for (const row of list) {
+        if (![...filters].every(([k, v]) => row[k] === v)) continue;
+        const el = document.createElement('article');
+        const active = state.meta.filename === row.filename;
+        el.textContent = [
+          row.filename,
+          row.shard,
+          row.scenario,
+          row.policy,
+          row.checkpoint_step,
+          row.ticks + 't',
+          row.pass == null ? row.outcome : row.pass ? 'PASS' : 'FAIL',
+          row.has_telemetry ? 'RL' : '',
+        ]
+          .filter((v) => v != null && v !== '')
+          .join(' · ');
+        el.title = JSON.stringify(row.eval_metrics ?? {});
+        const open = document.createElement('button'),
+          diff = document.createElement('button');
+        open.className = 'btn primary';
+        open.textContent = active ? 'Primary' : 'Open';
+        open.onclick = () => select(row.filename);
+        diff.className = 'btn';
+        diff.textContent = 'Compare as Diff';
+        diff.onclick = () => select(state.meta.filename, row.filename);
+        el.append(document.createElement('br'), open);
+        if (!active) el.append(diff);
+        $('runs').append(el);
+      }
+    }
+    draw();
+  }
+
   function updateInspector(frame) {
     if (!frame) return;
     const env = frame.world_env || {};
@@ -1020,30 +1796,29 @@
       $('vSan').textContent = `${fmtNum(p.sanity, 1)} / ${fmtNum(p.sanity_max, 0)}`;
       $('bSan').style.width = `${Math.max(0, Math.min(100, ((Number.isFinite(p.sanity) ? p.sanity : 0) / Math.max(1, Number.isFinite(p.sanity_max) ? p.sanity_max : 1)) * 100))}%`;
       $('vAnim').textContent = `${p.anim}:${p.anim_frame} | ${p.sg_state || '-'}`;
-      $('vLight').textContent = `${p.in_light ? 'LIT' : 'DARK'} (${fmtNum(p.light_val ?? 0, 2)}, vis=${fmtUnit(p.vis_radius ?? 0, 1, 'u')})`;
-      const eq = [];
-      const labels = ['Hands', 'Head', 'Body'];
-      (p.equip || []).forEach((s, i) => {
-        if (s) eq.push(`<span class="tag-pill equip">${labels[i]}: ${esc(s.prefab)} ${fmtNum((s.pct ?? 0) * 100, 0)}%</span>`);
-      });
-      for (const it of (p.inventory || []).slice(0, 6)) {
-        eq.push(`<span class="tag-pill">${esc(it.prefab)}×${it.count}</span>`);
-      }
-      $('equipWrap').innerHTML = eq.join('');
+      const side=state.latestFrameData.rl_telemetry;
+      $('vLight').textContent = `${(side?.in_light ?? p.in_light) ? 'LIT' : 'DARK'} (${fmtNum(side?.light_val ?? p.light_val, 2)}, vis=${fmtUnit(side?.vis_radius ?? p.vis_radius, 1, 'u')})`;
+      hud(p,action(frame,state.latestFrameData.rl_telemetry));
+    } else {
+      for (const id of ['vHp','vHun','vSan','vAnim','vLight','vRl']) $(id).textContent='—';
+      for (const id of ['bHp','bHun','bSan']) $(id).style.width='0';
+      for (const id of ['vitals','status','equipWrap','recipes']) $(id).replaceChildren();
+      state.inventoryHtml = null;
+      $('policy').hidden=true;
     }
-    const rl = frame.rl_step;
-    $('vRl').textContent = rl ? `dir=${rl.move_dir} ${rl.verb_name} r=${fmtNum(rl.reward, 2)}` : '-';
+    sparkline(state.latestFrameData.rl_telemetry);
 
     // Selected entity (or hovered entity, else player).
     let target = null;
     if (state.selectedGuid !== null) {
-      if (p && p.guid === state.selectedGuid) target = p;
-      else target = (frame.entities || []).find((e) => e.guid === state.selectedGuid) || null;
+      const pane=state.selectedDiff?state.latestFrameData.diff_frame:frame;
+      if (pane?.player?.guid === state.selectedGuid) target = pane.player;
+      else target = (pane?.entities || []).find((e) => e.guid === state.selectedGuid) || null;
     }
     if (!target) target = state.hoveredEntity || p;
 
     if (target) {
-      const isPlayer = p && target === p;
+      const isPlayer = target === p || target === state.latestFrameData.diff_frame?.player;
       $('inspHint').textContent = `GUID ${target.guid}`;
       const pos = target.pos || {};
       const vel = target.vel || {};
@@ -1057,14 +1832,14 @@
       ];
       if (isPlayer) {
         rows.push(['Vitals', `HP ${fmtNum(target.hp, 0)} · Hun ${fmtNum(target.hunger, 0)} · San ${fmtNum(target.sanity, 0)}`]);
-      } else if (target.hp !== null && target.hp !== undefined) {
+      } else if ($('optEvalHp').checked && target.hp !== null && target.hp !== undefined) {
         rows.push(['[EVAL] HP', `${fmtNum(target.hp, 1)} / ${fmtNum(target.hp_max ?? target.hp, 1)}`]);
       }
       $('inspGrid').innerHTML = rows.map(([k, v]) => `<div class="k">${esc(k)}</div><div class="v">${esc(v)}</div>`).join('');
       const tags = (target.tags || []).map((t) =>
         `<span class="tag-pill ${t === 'hostile' ? 'hostile' : ''}">${esc(t)}</span>`
       );
-      if (!isPlayer && target.hp !== null && target.hp !== undefined) {
+      if (!isPlayer && $('optEvalHp').checked && target.hp !== null && target.hp !== undefined) {
         tags.unshift('<span class="tag-pill eval">EVAL GROUND TRUTH</span>');
       }
       $('inspTags').innerHTML = tags.join('');
@@ -1089,6 +1864,7 @@
       drawWorldPane(canvasDiff, ctxDiff, diffFrame, null, true, diffCumTiles);
     }
     drawMinimap();
+    $('evalBanner').hidden=!$('optEvalHp').checked;
     updateInspector(frame);
 
     const drawMs = performance.now() - t0;
@@ -1097,7 +1873,12 @@
     if (data) {
       $('statSeek').textContent = `${data.server_us}µs`;
       $('tickReadout').textContent = `tick ${frame.tick} / ${state.maxTick} (${fmtNum(frame.sim_t, 2)}s)`;
+      $('statVitals').textContent=''; $('statDiff').textContent=''; $('chipDiffDelta').textContent='—';
       if (data.delta) {
+        const a=frame.player, b=diffFrame.player;
+        const verb=(f,side)=>verbs[action(f,side)?.verb]??f.rl_step?.verb_name??'—';
+        $('statVitals').textContent='ΔHP '+fmtNum(b?.hp-a?.hp,1)+' · ΔSan '+fmtNum(b?.sanity-a?.sanity,1)+
+          ' · ΔVerb '+verb(frame,data.rl_telemetry)+' → '+verb(diffFrame,data.diff_rl_telemetry);
         const d = data.delta;
         const cls = d.diverged ? 'bad' : 'ok';
         const mobInvalid = !(typeof d.max_mob_pos_err === 'number' && Number.isFinite(d.max_mob_pos_err));
@@ -1146,6 +1927,17 @@
       });
     state.inflight.set(key, promise);
     return promise;
+  }
+
+  async function loadTrailHistory(tick) {
+    const offset=state.diffOffset;
+    try {
+      for (let t=tick-4;t>=Math.max(state.minTick,tick-60);t-=4) {
+        if (!$('optTrails').checked || state.tick!==tick || state.diffOffset!==offset) return;
+        await fetchFrame(t,offset);
+      }
+      renderFrame();
+    } catch (error) { console.warn('Trail history unavailable',error); }
   }
 
   function prefetchAround(tick) {
@@ -1239,6 +2031,8 @@
         renderFrame();
       }
     }
+    if (state.tick !== clamped || state.diffOffset !== reqOffset) return;
+    if ($('optTrails').checked) loadTrailHistory(clamped);
     prefetchAround(clamped);
     refreshFogForTick(clamped);
     refreshOverlayForTick(clamped);
@@ -1270,7 +2064,7 @@
   }
 
   function hitTestEntity(canvas, sx, sy) {
-    const frame = state.latestFrameData && state.latestFrameData.frame;
+    const frame = canvas===canvasDiff ? state.latestFrameData?.diff_frame : state.latestFrameData?.frame;
     if (!frame) return null;
     const [wx, wz] = screenToWorld(canvas, sx, sy);
     let best = null, bestD = 2.0;
@@ -1286,6 +2080,28 @@
   }
 
   function bindInteractions() {
+    legend();
+    for (const kind of Object.keys(eventColors)) $('evFilter').add(new Option(kind, kind));
+    for (const group of ['Hit', 'Kill/Death', 'Craft/Drop', 'RPC', 'Div']) {
+      const pair = document.createElement('span');
+      for (const dir of [-1, 1]) {
+        const btn = document.createElement('button');
+        btn.className = 'btn';
+        btn.textContent = dir < 0 ? '◀' : '▶';
+        btn.title = (dir < 0 ? 'Previous ' : 'Next ') + group;
+        btn.onclick = () => jump(dir, group);
+        if (dir > 0) pair.append(' ' + group + ' ');
+        pair.append(btn);
+      }
+      $('jumps').append(pair);
+    }
+    $('spark').onclick = (e) =>
+      seekTo(state.minTick + ((state.maxTick - state.minTick) * e.offsetX) / $('spark').clientWidth);
+    $('optEvalHp').onchange = () => {
+      $('hoverTip').style.display = $('diffTip').style.display = 'none';
+      resizeCanvases();
+    };
+
     // Mode buttons.
     $('modeGroup').querySelectorAll('button').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1298,9 +2114,10 @@
     });
 
     // Toggles re-render immediately (and re-fetch fog / MapUNet for current tick when re-enabled!).
-    ['optTiles','optRoads','optCapsules','optRays','optLights','optCreep','optEvalHp','optFollow'].forEach((id) => {
+    ['optTiles','optRoads','optCapsules','optRays','optLights','optCreep','optEvalHp','optFollow','optTopology','optFullbright','optTrails'].forEach((id) => {
       $(id).addEventListener('change', () => renderFrame());
     });
+    $('optTrails').onchange=()=>{if ($('optTrails').checked) loadTrailHistory(state.tick);};
     $('optFog').addEventListener('change', () => {
       if ($('optFog').checked) refreshFogForTick(state.tick);
       else renderFrame();
@@ -1338,13 +2155,17 @@
         const sx = e.clientX - rect.left, sy = e.clientY - rect.top;
         const [wx, wz] = screenToWorld(c, sx, sy);
         const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-        state.cam.scale = Math.max(1.2, Math.min(96, state.cam.scale * factor));
+        state.cam.scale = Math.max(0.05, Math.min(96, state.cam.scale * factor));
         state.cam.x = wx - (sx - c.width * 0.5) / state.cam.scale;
-        state.cam.z = wz - (sy - c.height * 0.5) / state.cam.scale;
+        state.cam.z = wz + (sy - c.height * 0.5) / state.cam.scale;
         $('optFollow').checked = false;
         renderFrame();
       }, { passive: false });
 
+      c.addEventListener('mouseleave',()=>{
+        state.hoveredEntity=null;
+        $(c===canvasMain?'hoverTip':'diffTip').style.display='none';
+      });
       c.addEventListener('mousedown', (e) => {
         state.dragging = true;
         state.dragStart = { x: e.clientX, y: e.clientY, cx: state.cam.x, cz: state.cam.z };
@@ -1355,21 +2176,21 @@
         if (state.dragging) {
           $('optFollow').checked = false;
           state.cam.x = state.dragStart.cx - (e.clientX - state.dragStart.x) / state.cam.scale;
-          state.cam.z = state.dragStart.cz - (e.clientY - state.dragStart.y) / state.cam.scale;
+          state.cam.z = state.dragStart.cz + (e.clientY - state.dragStart.y) / state.cam.scale;
           renderFrame();
           return;
         }
         const [wx, wz] = screenToWorld(c, sx, sy);
         $('chipCursor').textContent = `x=${wx.toFixed(1)} z=${wz.toFixed(1)} · zoom=${state.cam.scale.toFixed(1)}px/u`;
-        if (c === canvasMain) {
+        {
           const hit = hitTestEntity(c, sx, sy);
           state.hoveredEntity = hit;
-          const tip = $('hoverTip');
+          const tip = c===canvasMain?$('hoverTip'):$('diffTip');
           if (hit) {
             tip.style.display = 'block';
             tip.style.left = `${Math.min(c.width - 190, sx + 12)}px`;
             tip.style.top = `${Math.min(c.height - 90, sy + 12)}px`;
-            const hpLine = (hit.hp !== null && hit.hp !== undefined) ? `\n[EVAL] HP: ${fmtNum(hit.hp, 1)}` : '';
+            const hpLine = ($('optEvalHp').checked && hit.hp !== null && hit.hp !== undefined) ? `\n[EVAL] HP: ${fmtNum(hit.hp, 1)}` : '';
             tip.textContent = `${hit.prefab} (GUID ${hit.guid})\npos: (${fmtNum(hit.pos && hit.pos.x, 2)}, ${fmtNum(hit.pos && hit.pos.z, 2)})\nanim: ${hit.anim || '-'}:${hit.anim_frame ?? 0} | sg: ${hit.sg_state || '-'}${hpLine}`;
           } else {
             tip.style.display = 'none';
@@ -1380,6 +2201,7 @@
         if (Math.hypot(e.clientX - state.dragStart.x, e.clientY - state.dragStart.y) > 4) return;
         const rect = c.getBoundingClientRect();
         const hit = hitTestEntity(c, e.clientX - rect.left, e.clientY - rect.top);
+        state.selectedDiff = c===canvasDiff;
         state.selectedGuid = hit ? hit.guid : null;
         renderFrame();
       });
@@ -1394,14 +2216,16 @@
       const b = state.staticBounds;
       $('optFollow').checked = false;
       state.cam.x = b.minX + fx * (b.maxX - b.minX);
-      state.cam.z = b.minZ + fz * (b.maxZ - b.minZ);
+      state.cam.z = b.maxZ - fz * (b.maxZ - b.minZ);
       renderFrame();
     });
 
     // Keyboard shortcuts.
     window.addEventListener('keydown', (e) => {
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')) return;
-      if (e.code === 'Space') { e.preventDefault(); $('btnPlay').click(); }
+      if (e.target.matches('input[type=number],select') || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (e.key==='[' || e.key===']') jump(e.key==='['?-1:1);
+      else if (e.code==='KeyN') $('optFullbright').click();
+      else if (e.code === 'Space') { e.preventDefault(); $('btnPlay').click(); }
       else if (e.code === 'ArrowRight') { e.preventDefault(); seekTo(state.tick + (e.shiftKey ? 10 : 1)); }
       else if (e.code === 'ArrowLeft') { e.preventDefault(); seekTo(state.tick - (e.shiftKey ? 10 : 1)); }
       else if (e.key === 'f' || e.key === 'F') { $('btnFit').click(); }
@@ -1435,14 +2259,22 @@
 
   async function init() {
     bindInteractions();
-    const [meta, terrain, manifest] = await Promise.all([
+    const [meta, terrain, manifest, summary] = await Promise.all([
       apiJson('/api/meta'),
       apiJson('/api/terrain'),
       apiJson('/api/assets/manifest'),
+      apiJson('/api/telemetry_summary'),
     ]);
     state.meta = meta;
     state.terrain = terrain;
+    if (meta.has_diff) state.diffTerrain = await apiJson('/api/terrain?diff=1');
     state.manifest = manifest;
+    state.summary=summary;
+    $('chart').hidden=!summary.length;
+    gallery().catch(error => {
+      $('gallery').hidden = false;
+      $('runs').textContent = 'Gallery unavailable · ' + error.message;
+    });
 
     const m = meta.meta || {};
     $('metaBadge').textContent = `${m.label || 'replay'} · ${m.shard || 'surface'} · seed=${m.seed ?? 0} · ${meta.total_ticks}t${m.outcome ? ` · ${m.outcome}` : ''}`;
@@ -1478,12 +2310,18 @@
     }
 
     const evResp = await apiJson(`/api/events?from=${state.minTick}&to=${state.maxTick}`);
-    state.events = evResp.events || [];
+    state.events = (evResp.events || []).sort((a,b)=>a.tick-b.tick);
     populateEvents();
 
-    buildStaticTerrainCache();
+    await loadGround();
+    buildStaticTerrainCache(state.terrain);
+    buildStaticTerrainCache(state.diffTerrain);
+    state.staticBounds = state.terrain.bounds;
     resizeCanvases();
     fitCamera();
+    if (meta.has_diff && new URLSearchParams(location.search).has('split')) {
+      $('btnSplit').click(); resizeCanvases(); fitCamera();
+    }
     await seekTo(state.minTick);
     requestAnimationFrame(rafLoop);
   }

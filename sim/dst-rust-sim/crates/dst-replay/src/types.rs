@@ -235,6 +235,16 @@ impl StringTables {
 /// Top-level replay metadata serialized as UTF-8 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplayMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pass: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arena_archetype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eval_metrics: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry_sidecar: Option<String>,
     pub label: String,
     pub world_source: String,
     #[serde(default)]
@@ -284,6 +294,11 @@ const fn default_keyframe_interval() -> u16 {
 impl Default for ReplayMetadata {
     fn default() -> Self {
         Self {
+            pass: None,
+            checkpoint_step: None,
+            arena_archetype: None,
+            eval_metrics: None,
+            telemetry_sidecar: None,
             label: "untitled".to_string(),
             world_source: "sim".to_string(),
             shard: ReplayShard::Surface,

@@ -25,8 +25,14 @@ enum Command {
     /// Serve an interactive local HTML5 Canvas replay & diff viewer on 127.0.0.1:<port>.
     Serve {
         /// Path to primary `.dstreplay` (or legacy `.json`/`.jsonl`) replay file.
+        #[arg(long, required_unless_present = "dir", conflicts_with = "dir")]
+        replay: Option<PathBuf>,
+        /// Browse regular .dstreplay files directly inside this directory.
+        #[arg(long, conflicts_with_all = ["diff", "telemetry"])]
+        dir: Option<PathBuf>,
+        /// Explicit primary RL telemetry JSONL (default: <stem>.rl.jsonl).
         #[arg(long)]
-        replay: PathBuf,
+        telemetry: Option<PathBuf>,
         /// Optional candidate replay for Split Diff / Ghost Diff comparison.
         #[arg(long)]
         diff: Option<PathBuf>,
@@ -64,17 +70,26 @@ fn main() -> ExitCode {
     match cli.cmd {
         Command::Serve {
             replay,
+            dir,
+            telemetry,
             diff,
             port,
             assets_dir,
         } => {
-            let cfg = ViewerConfig {
-                replay_path: replay,
-                diff_path: diff,
-                port,
-                assets_dir,
+            let server = if let Some(root) = dir {
+                ViewerServer::bind_gallery(root, port, assets_dir)
+            } else {
+                ViewerServer::bind_with_telemetry(
+                    ViewerConfig {
+                        replay_path: replay.expect("clap requires --replay or --dir"),
+                        diff_path: diff,
+                        port,
+                        assets_dir,
+                    },
+                    telemetry,
+                )
             };
-            match ViewerServer::bind(cfg) {
+            match server {
                 Ok(server) => {
                     let addr = server.local_addr();
                     eprintln!("dst-viewer serving strictly on http://{addr}/");
@@ -133,8 +148,8 @@ fn main() -> ExitCode {
             };
             match diff_replays(&mut r_ref, &mut r_cand, opts) {
                 Ok(rep) => {
-                    let json = serde_json::to_string_pretty(&rep)
-                        .unwrap_or_else(|_| rep.reason.clone());
+                    let json =
+                        serde_json::to_string_pretty(&rep).unwrap_or_else(|_| rep.reason.clone());
                     let _ = writeln!(std::io::stdout(), "{json}");
                     ExitCode::SUCCESS
                 }
