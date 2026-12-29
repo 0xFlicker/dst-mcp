@@ -718,37 +718,45 @@ impl ZeroCheatView {
 
     /// Canonical AG primary ground lantern (`obs[147..150]` & primary refuel candidate),
     /// returning `(lantern, dist_xz, prim_is_vis)` matching `ag_lua_runtime.lua:1931-1953,2195-2222`
-    /// while marking lanterns inside `<= 3.2u` XZ yet outside the `3.5u` 3D `FindEntities` sphere
-    /// as non-interactable (`vis = false`, preserving light emission and position fallback) (`F-107`).
+    /// while separating observable light emission/position from interaction eligibility (`F-107`).
+    ///
+    /// Visible emitting lanterns with `is_active_or_landed == false` (such as bridge-generated
+    /// elevated lanterns with `y > 0.5` from `sim_bridge.rs`) or lanterns inside `<= 3.2u` XZ yet
+    /// outside the `3.5u` 3D `FindEntities` sphere remain observable for lighting and fallback
+    /// position while reporting `vis_inter = false` so pickup/refuel stay disabled identically.
     pub(crate) fn ag_primary_ground_lantern(&self) -> Option<(&ClientHazardSnap, f64, bool)> {
         let p = &self.player;
         let px = f64::from(p.x);
         let pz = f64::from(p.z);
         let p_center = Vec3::new(p.x, 0.0, p.z);
         let r35_sq = 3.5_f32 * 3.5_f32;
-        let mut landed: Vec<(&ClientHazardSnap, f64, bool)> = self
+        let mut lanterns: Vec<(&ClientHazardSnap, f64, bool)> = self
             .hazards
             .iter()
-            .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
+            .filter(|h| {
+                h.can_see
+                    && h.prefab == "lantern"
+                    && (h.is_active_or_landed || (h.is_light_source && h.radius > 0.0))
+            })
             .map(|h| {
                 let dx = f64::from(h.x) - px;
                 let dz = f64::from(h.z) - pz;
                 let d = (dx * dx + dz * dz).sqrt();
                 let d2_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
-                let vis_inter = !(d <= 3.2_f64 && d2_3d > r35_sq);
+                let vis_inter = h.is_active_or_landed && !(d <= 3.2_f64 && d2_3d > r35_sq);
                 (h, d, vis_inter)
             })
             .collect();
-        landed.sort_by(|(a, da, _), (b, db, _)| {
+        lanterns.sort_by(|(a, da, _), (b, db, _)| {
             let rda = (da * 1e6 + 0.5).floor() as i64;
             let rdb = (db * 1e6 + 0.5).floor() as i64;
             rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
         });
-        landed
+        lanterns
             .iter()
             .copied()
             .find(|&(_, _, vis)| vis)
-            .or_else(|| landed.first().copied())
+            .or_else(|| lanterns.first().copied())
     }
 
     /// Canonical `combat_v2` attack eligibility predicate shared by the encoder verb mask and
@@ -1012,13 +1020,15 @@ impl ZeroCheatView {
     }
 
     /// Canonical top-4 encoded AG ground torches (`obs[156..172]`), returning
-    /// `(torch, dist_xz, effective_landed)` sorted stably by `f64` XZ distance matching
-    /// `ag_lua_runtime.lua:2094-2115` (`F-107`, `F-108`).
+    /// `(torch, dist_xz, effective_landed)` applying sibling `ag_lua_runtime.lua:1074,1913-1918`
+    /// `MAX_RT = 16` record cap in projection order BEFORE stable `f64` XZ distance sorting and
+    /// 4-slot truncation (`ag_lua_runtime.lua:2094-2115`, `F-107`, `F-108`).
     ///
     /// Torches inside `<= 3.2u` XZ yet outside the `3.5u` 3D `FindEntities` sphere report
     /// `effective_landed = false` so observable light & position remain while pickup eligibility
     /// matches `resolve_ag_torch_pickup` and unmodified sibling Lua 1:1.
     pub(crate) fn ag_encoded_ground_torches(&self) -> Vec<(&ClientHazardSnap, f64, bool)> {
+        const AG_MAX_RECORDED_TORCHES: usize = 16;
         let p = &self.player;
         let px_f64 = f64::from(p.x);
         let pz_f64 = f64::from(p.z);
@@ -1028,6 +1038,7 @@ impl ZeroCheatView {
             .hazards
             .iter()
             .filter(|h| h.can_see && h.prefab == "torch")
+            .take(AG_MAX_RECORDED_TORCHES)
             .map(|h| {
                 let dx = f64::from(h.x) - px_f64;
                 let dz = f64::from(h.z) - pz_f64;
@@ -1092,28 +1103,26 @@ impl ZeroCheatView {
     }
 
     /// Canonical AG `minotaurchest` shared identically by [`AgV2ObsTracker`],
-    /// [`ZeroCheatView::to_ag_frame_json`], and RPC verb `17` (`F-107`, `F-109`).
+    /// [`ZeroCheatView::to_ag_frame_json`], and RPC verb `17` (`F-109`, `F-110`).
     ///
     /// Prefers an interactable chest via [`ZeroCheatView::resolve_ag_chest`]; otherwise selects
-    /// the nearest visible distant chest (excluding elevated unreachable chests inside `<= 2.8u`
-    /// XZ yet outside the `3.5u` 3D query sphere so unmodified sibling `ag_lua_runtime.lua`
-    /// never enables verb `17` for an unreachable elevated chest).
+    /// the nearest visible chest (preserving visible elevated chest presence & coordinates
+    /// independently of opening eligibility, which is gated separately via `resolve_ag_chest` and
+    /// `can_open` in `to_ag_frame_json` / `install_ag_3d_chest_mask_gate`).
     pub(crate) fn canonical_ag_chest(&self) -> Option<&ClientLootSnap> {
         if let Some(ch) = self.resolve_ag_chest() {
             return Some(ch);
         }
         let p = &self.player;
         let p_center = Vec3::new(p.x, 0.0, p.z);
-        let r32_sq = 3.5_f32 * 3.5_f32;
         let candidates: Vec<(&ClientLootSnap, f32, f64)> = self
             .loot
             .iter()
             .filter(|l| l.can_see && l.prefab == "minotaurchest")
-            .filter_map(|l| {
+            .map(|l| {
                 let d2_f32 = Vec3::new(l.x, l.y, l.z).dist_sq(p_center);
                 let d2_f64 = dist_sq_xz_f64(l.x, l.z, p.x, p.z);
-                let elevated_unreachable = d2_f64.sqrt() <= 2.8_f64 && d2_f32 > r32_sq;
-                (!elevated_unreachable).then_some((l, d2_f32, d2_f64))
+                (l, d2_f32, d2_f64)
             })
             .collect();
         select_nearest_with_d2_tiebreak(&candidates, |l| l.guid.0)
@@ -1548,17 +1557,20 @@ impl ZeroCheatView {
             })
             .collect();
 
-        // F-013 & F-107: Only landed ground lanterns are ground light fixtures in `ag_lua_runtime.lua`.
-        // Gate elevated ground lanterns (`vis: false`) and elevated ground torches (`landed: false`)
-        // inside `<= 3.2u` XZ yet outside the `3.5u` 3D `FindEntities` sphere so lighting & entity
-        // positions stay observable while Lua masks match native encoders & RPC selectors 1:1.
+        // F-013 & F-107: Preserve visible emitting elevated/unlanded lanterns (`is_light_source`
+        // && `radius > 0`) alongside landed lanterns in `lights` while gating interaction via
+        // `vis = is_active_or_landed && !(d_xz <= 3.2 && d2_3d > 3.5^2)` (and `landed` for torches)
+        // so `gll_*`/`amb_*` light illumination and position obs stay intact while pickup/refuel
+        // stay disabled identically across native encoders, sibling Lua, and RPC selectors.
         let r35_sq = 3.5_f32 * 3.5_f32;
         let lights: Vec<Value> = self
             .hazards
             .iter()
             .filter(|h| {
                 h.can_see
-                    && (h.prefab != "lantern" || h.is_active_or_landed)
+                    && (h.prefab != "lantern"
+                        || h.is_active_or_landed
+                        || (h.is_light_source && h.radius > 0.0))
                     && (h.is_light_source
                         || h.prefab == "lantern"
                         || h.prefab == "torch"
@@ -1568,7 +1580,11 @@ impl ZeroCheatView {
                 let d_xz = dist_xz_f64(h.x, h.z, p.x, p.z);
                 let d2_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
                 let elevated_out_of_3d = d_xz <= 3.2_f64 && d2_3d > r35_sq;
-                let lua_vis = !(h.prefab == "lantern" && elevated_out_of_3d);
+                let lua_vis = if h.prefab == "lantern" {
+                    h.is_active_or_landed && !elevated_out_of_3d
+                } else {
+                    true
+                };
                 let lua_landed =
                     h.is_active_or_landed && !(h.prefab == "torch" && elevated_out_of_3d);
                 json!({
@@ -1583,16 +1599,18 @@ impl ZeroCheatView {
             })
             .collect();
 
-        // F-107 & F-109: Emit the single canonical AG `minotaurchest` first (excluding elevated
-        // unreachable chests inside `<= 2.8u` XZ yet outside `3.5u` 3D) before non-chest loot so
-        // `ag_lua_runtime.lua:2149-2161` matches `AgV2ObsTracker` and RPC verb 17 deterministically.
+        // F-109 & F-110: Emit the single canonical AG `minotaurchest` first before non-chest loot
+        // preserving observable coordinates even when elevated (`can_open = false` gates verb 17
+        // in `AgLuaPolicy` via `install_ag_3d_chest_mask_gate` without erasing `obs[190..193]`).
         let mut loot: Vec<Value> = Vec::new();
         if let Some(ch) = self.canonical_ag_chest() {
+            let can_open = self.resolve_ag_chest().is_some_and(|c| c.guid == ch.guid);
             loot.push(json!({
                 "id": ch.guid.0.to_string(),
                 "prefab": ch.prefab,
                 "x": ch.x,
                 "z": ch.z,
+                "can_open": can_open,
             }));
         }
         for l in self

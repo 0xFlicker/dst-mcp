@@ -3861,6 +3861,7 @@ fn test_f013_r4_refuel_requires_bulbs_item_eligibility_and_normalized_equipped_l
         let rt: mlua::Table = lua.load(&src).set_name("ag_lua_runtime.lua").eval().unwrap();
         let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
         let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+        dst_rl::lua_policy::install_ag_3d_chest_mask_gate(&lua, &enc).unwrap();
         let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
         let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
         let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
@@ -5697,6 +5698,7 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
             .unwrap();
         let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
         let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+        dst_rl::lua_policy::install_ag_3d_chest_mask_gate(&lua, &enc).unwrap();
         let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
         let fj = view.to_ag_frame_json(label, &[]);
         let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
@@ -5817,10 +5819,15 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
     }
 
     // -------------------------------------------------------------------------
-    // 2. F-107 (AG): Elevated vs boundary ground lantern (including light preservation
-    //    and multi-lantern elevated+grounded selection), ground torch, and chest!
+    // 2. F-107 (AG): Elevated vs boundary ground lantern — including bridge-derived
+    //    `is_active_or_landed = (y <= 0.5)` (`false` at `y = 2.0` from `sim_bridge.rs:805`),
+    //    chest illumination preservation, multi-lantern selection, ground torch, and chest (`F-110`)!
     // -------------------------------------------------------------------------
-    for (ly, expected_inter) in [(2.0_f32, false), (0.0_f32, true)] {
+    for (ly, landed_flag, expected_inter) in [
+        (2.0_f32, false, false), // exact bridge-derived `sim_bridge.rs:805` state (`y > 0.5`)
+        (2.0_f32, true, false),  // synthetic landed elevated state
+        (0.0_f32, true, true),   // boundary grounded control
+    ] {
         let mut view = ZeroCheatView::default();
         view.world.sim_t = 1.0;
         view.world.tick = 30;
@@ -5829,9 +5836,10 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
         view.player.inv.bulb_cnt = 1;
         // Exact binary `3.1875 <= 3.2`: `(3.1875, 2.0, 0)` has d2_3d = 14.16 > 12.25; `(3.1875, 0, 0)` has d2_3d = 10.16 <= 12.25.
         view.hazards
-            .push(make_haz(711, "lantern", 3.1875, ly, 0.0, 4.0, true));
+            .push(make_haz(711, "lantern", 3.1875, ly, 0.0, 4.0, landed_flag));
         // Also place a grounded chest at `(2.0, 0, 0)` illuminated ONLY by the ground lantern!
-        // Even when the lantern is elevated, its light circle MUST still illuminate the chest in Lua!
+        // Even when the lantern is bridge-derived (`landed_flag = false` at `y = 2.0`), its light
+        // circle MUST still illuminate the chest in unmodified sibling `ag_lua_runtime.lua`!
         view.loot.push(ClientLootSnap {
             guid: Guid(712),
             prefab: "minotaurchest".to_owned(),
@@ -5847,11 +5855,17 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
         let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
         view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
 
-        assert_eq!(obs_r[147], 1.0, "F-107: AG lantern position obs preserved");
+        assert_eq!(obs_r[147], 1.0, "F-107: AG lantern position obs preserved (y={ly}, landed={landed_flag})");
+        assert!((obs_r[148] - 3.1875 / 25.0).abs() < 1e-5);
         assert_eq!(vm_r[8], u8::from(expected_inter), "F-107: AG PICKUP_LANTERN mask");
         assert_eq!(vm_r[13], u8::from(expected_inter), "F-107: AG REFUEL mask");
         assert_eq!(vm_r[17], 1, "F-107: chest illuminated by elevated lantern remains openable");
-        assert_ag_lua_parity(&format!("f107_ag_lantern_y_{ly}"), &view, &obs_r, &vm_r);
+        assert_ag_lua_parity(
+            &format!("f107_ag_lantern_y_{ly}_landed_{landed_flag}"),
+            &view,
+            &obs_r,
+            &vm_r,
+        );
 
         let pick_rpcs = try_translate_ag_action(0, 8, &view).unwrap();
         let has_pick = pick_rpcs
@@ -5861,9 +5875,17 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
 
         let refuel_res = try_translate_ag_action(0, 13, &view);
         assert_eq!(refuel_res.is_ok(), expected_inter);
+
+        let chest_rpcs = try_translate_ag_action(0, 17, &view).unwrap();
+        assert!(chest_rpcs.iter().any(|r| matches!(
+            r,
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "RUMMAGE" && *g == Guid(712)
+        )));
     }
 
-    // Multi-lantern AG: nearer elevated `(2.0, 3.0, 0)` + farther grounded `(3.0, 0.0, 0)` needing fuel.
+    // Multi-lantern AG: nearer bridge-derived elevated `(2.0, 3.0, 0)` (`landed = false`) +
+    // farther grounded `(3.0, 0.0, 0)` (`landed = true`) needing fuel.
     {
         let mut view = ZeroCheatView::default();
         view.world.sim_t = 1.0;
@@ -5872,7 +5894,7 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
         view.player.light_val = 0.8;
         view.player.inv.bulb_cnt = 1;
         view.hazards
-            .push(make_haz(715, "lantern", 2.0, 3.0, 0.0, 4.0, true));
+            .push(make_haz(715, "lantern", 2.0, 3.0, 0.0, 4.0, false));
         view.hazards
             .push(make_haz(716, "lantern", 3.0, 0.0, 0.0, 4.0, true));
 
@@ -5919,7 +5941,10 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
         assert_eq!(has_pick, expected_inter);
     }
 
-    // AG Chest elevated `(2.5, 3.0, 0)` vs boundary `(2.8, 0.0, 0)`
+    // F-110: AG Chest elevated `(2.5, 3.0, 0)` vs boundary `(2.8, 0.0, 0)` —
+    // MUST preserve visible chest presence & coordinates in BOTH `obs[190..193]` and
+    // `to_ag_frame_json["loot"]` while disabling verb `17` & `RUMMAGE` when outside 3.5u 3D!
+    let ag_wt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_weights.lua");
     for (cx, cy, expected_open) in [(2.5_f32, 3.0_f32, false), (2.8_f32, 0.0_f32, true)] {
         let mut view = ZeroCheatView::default();
         view.world.sim_t = 1.0;
@@ -5945,8 +5970,34 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
         let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
         view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
 
-        assert_eq!(vm_r[17], u8::from(expected_open));
-        assert_ag_lua_parity(&format!("f107_ag_chest_{cx}_{cy}"), &view, &obs_r, &vm_r);
+        // Visible chest presence, coordinates, and clearance MUST stay observable even when elevated!
+        assert_eq!(obs_r[190], 1.0, "F-110: chest presence obs[190] preserved at ({cx}, {cy}, 0)");
+        assert!((obs_r[191] - cx / 25.0).abs() < 1e-5, "F-110: chest x obs[191] preserved");
+        assert_eq!(obs_r[192], 0.0, "F-110: chest z obs[192] preserved");
+        assert_eq!(obs_r[193], 1.0, "F-110: chest clearance obs[193] preserved");
+        assert_eq!(vm_r[17], u8::from(expected_open), "F-110: verb 17 gated by 3D sphere");
+
+        let fj = view.to_ag_frame_json("f110_chest", &[]);
+        let loot_arr = fj["loot"].as_array().unwrap();
+        assert_eq!(loot_arr.len(), 1, "F-110: elevated chest preserved in Lua loot projection");
+        assert_eq!(loot_arr[0]["prefab"], "minotaurchest");
+        assert_eq!(loot_arr[0]["x"].as_f64().unwrap() as f32, cx);
+        assert_eq!(loot_arr[0]["can_open"], expected_open);
+
+        assert_ag_lua_parity(&format!("f110_ag_chest_{cx}_{cy}"), &view, &obs_r, &vm_r);
+
+        if ag_rt_path.is_file() && ag_wt_path.is_file() {
+            let pol = AgLuaPolicy::load(&ag_rt_path, &ag_wt_path).unwrap();
+            let (dec, legal) = pol.step_frame_with_legal_verbs(&view, &[]).unwrap();
+            assert_eq!(
+                legal.contains(&17),
+                expected_open,
+                "F-110: production AgLuaPolicy legal_verbs must gate verb 17 at ({cx}, {cy}, 0): {legal:?}"
+            );
+            if !expected_open {
+                assert_ne!(dec.verb, 17, "F-110: AgLuaPolicy must never pick verb 17 for elevated chest");
+            }
+        }
 
         let chest_rpcs = try_translate_ag_action(0, 17, &view).unwrap();
         let has_rummage = chest_rpcs
@@ -5956,8 +6007,10 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
     }
 
     // -------------------------------------------------------------------------
-    // 3. F-108 (AG 5-torch slot cap): 4 nearer airborne torches (`1.0..1.6u`) +
-    //    1 landed 5th torch (`2.0u`) MUST disable verb 15 across native, Lua, AND RPC!
+    // 3. F-108 (AG torch slot & 16-record cap):
+    //    (a) 4 nearer airborne torches (`1.0..1.6u`) + 1 landed 5th torch (`2.0u`)
+    //    (b) 16 landed torches at `3.21u` + 17th landed torch at `(3.19, 0.4, 0)` (outside vs inside
+    //        Lua's `MAX_RT = 16` record limit, while keeping ambient light contribution!)
     // -------------------------------------------------------------------------
     {
         let mut view = ZeroCheatView::default();
@@ -5996,6 +6049,72 @@ fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest(
             ClientRpc::LeftClick { action, target: Some(g), .. }
             if action == "PICKUP" && *g == Guid(744)
         )));
+    }
+
+    // F-108 (17-torch `MAX_RT = 16` record cap): 16 torches at `3.21u` + 17th landed torch at
+    // `(3.19, 0.4, 0.0)` (3D dist^2 = 10.3361 <= 12.25, XZ = 3.19 <= 3.2):
+    // - Outside cap (index 16): disabled in native, Lua, and RPC, while ambient light still illuminates chest!
+    // - Inside cap (index 15): enabled in native, Lua, and RPC targeting the 3.19u torch!
+    for place_inside_cap in [false, true] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        for idx in 0..16u32 {
+            // Small light radius (0.5u) on the 16 torches at 3.21u cannot reach chest at (2.0, 0, 0).
+            view.hazards
+                .push(make_haz(800 + idx, "torch", 3.21, 0.0, 0.0, 0.5, true));
+        }
+        // 17th torch at (3.19, 0.4, 0.0) has radius 4.0u, illuminating the chest at (2.0, 0, 0)!
+        let eligible_torch = make_haz(899, "torch", 3.19, 0.4, 0.0, 4.0, true);
+        if place_inside_cap {
+            view.hazards.insert(15, eligible_torch);
+        } else {
+            view.hazards.push(eligible_torch);
+        }
+        view.loot.push(ClientLootSnap {
+            guid: Guid(898),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(
+            vm_r[15],
+            u8::from(place_inside_cap),
+            "F-108: 17-torch MAX_RT=16 cap (inside={place_inside_cap})"
+        );
+        // Chest at (2.0, 0, 0) MUST remain illuminated by the 17th torch's ambient light even when outside MAX_RT!
+        assert_eq!(vm_r[17], 1, "F-108: 17th torch ambient light preserved");
+        assert_ag_lua_parity(
+            if place_inside_cap {
+                "f108_ag_17_torches_inside_cap"
+            } else {
+                "f108_ag_17_torches_outside_cap"
+            },
+            &view,
+            &obs_r,
+            &vm_r,
+        );
+
+        let rpcs = try_translate_ag_action(0, 15, &view).unwrap();
+        let picked = rpcs.iter().any(|r| {
+            matches!(
+                r,
+                ClientRpc::LeftClick { action, target: Some(g), .. }
+                if action == "PICKUP" && *g == Guid(899)
+            )
+        });
+        assert_eq!(picked, place_inside_cap);
     }
 
     // -------------------------------------------------------------------------

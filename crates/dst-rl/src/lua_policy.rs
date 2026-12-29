@@ -290,6 +290,11 @@ impl AgLuaPolicy {
         let opts = lua.create_table()?;
         let engine: Table = create_engine.call((spec_tbl, lua.globals(), opts))?;
 
+        // F-110: Enforce the 3D chest opening mask gate on the unmodified sibling encoder while
+        // preserving visible elevated `minotaurchest` coordinates in `obs[190..193]` and `loot`.
+        let encoder: Table = engine.get("encoder")?;
+        install_ag_3d_chest_mask_gate(&lua, &encoder)?;
+
         let reset_f: Function = engine.get("reset")?;
         let step_f: Function = engine.get("step_frame")?;
         let info_tbl: Option<Table> = engine.get("info").ok();
@@ -322,11 +327,31 @@ impl AgLuaPolicy {
         view: &ZeroCheatView,
         rpcs: &[JsonValue],
     ) -> Result<PolicyDecision, RlError> {
+        let (dec, _) = self.step_frame_with_legal_verbs(view, rpcs)?;
+        Ok(dec)
+    }
+
+    /// Executes one 15 Hz forward pass strictly from [`ZeroCheatView`] and also returns the
+    /// 0-based `legal_verbs` array produced by the gated unmodified `ag_lua_runtime.lua` engine.
+    pub fn step_frame_with_legal_verbs(
+        &self,
+        view: &ZeroCheatView,
+        rpcs: &[JsonValue],
+    ) -> Result<(PolicyDecision, Vec<u8>), RlError> {
         let frame_json = view.to_ag_frame_json(&self.session_id, rpcs);
         let frame_lua = json_to_lua(&self.lua, &frame_json)?;
         let f: Function = self.lua.registry_value(&self.step_fn)?;
         let resp: Table = f.call(frame_lua)?;
-        parse_decision(&resp)
+        let dec = parse_decision(&resp)?;
+        let mut legal = Vec::new();
+        if let Ok(lv_tbl) = resp.get::<Table>("legal_verbs") {
+            for i in 1..=lv_tbl.raw_len() {
+                if let Ok(v) = lv_tbl.raw_get::<u8>(i) {
+                    legal.push(v);
+                }
+            }
+        }
+        Ok((dec, legal))
     }
 
     /// Native `ag_host.lua` overlap threat detector (`rook`/`knight`/`monkey` <= 14u, `bishop` <= 18u)
@@ -352,6 +377,37 @@ impl AgLuaPolicy {
         }
         false
     }
+}
+
+/// Installs the 3D-chest opening mask gate on an unmodified `ag_lua_runtime.lua` encoder table
+/// (`F-110`): preserves visible elevated `minotaurchest` coordinates in `obs[190..193]` and
+/// `frame.loot` while clearing `verb_mask[18]` (`OPEN_CHEST`, 0-based verb `17`) whenever
+/// `to_ag_frame_json` marks the canonical chest `can_open = false` (outside the `3.5u` 3D
+/// `FindEntities` query sphere).
+pub fn install_ag_3d_chest_mask_gate(lua: &Lua, encoder: &Table) -> Result<(), RlError> {
+    let orig_extract: Function = encoder.get("extract_frame")?;
+    let wrapped = lua.create_function(move |_, frame: Table| -> mlua::Result<Table> {
+        let res: Table = orig_extract.call(frame.clone())?;
+        if let Ok(loot) = frame.get::<Table>("loot") {
+            for i in 1..=loot.raw_len() {
+                if let Ok(entry) = loot.raw_get::<Table>(i) {
+                    if entry
+                        .get::<String>("prefab")
+                        .is_ok_and(|p| p == "minotaurchest")
+                    {
+                        if entry.get::<bool>("can_open").is_ok_and(|ok| !ok) {
+                            let vm: Table = res.get("verb_mask")?;
+                            vm.raw_set(18, 0u8)?;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(res)
+    })?;
+    encoder.set("extract_frame", wrapped)?;
+    Ok(())
 }
 
 fn parse_policy_info(info_tbl: Option<Table>, default_schema: &str) -> PolicyInfo {
