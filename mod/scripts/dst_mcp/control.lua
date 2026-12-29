@@ -368,6 +368,99 @@ local MIDFIGHT_TENTACLE_PREFABS = {
 local MIDFIGHT_SHADOW_PREFABS = {
     crawlinghorror = true, terrorbeak = true,
 }
+local SHADOW_CREATURE_PREFABS = {
+    crawlinghorror = true, terrorbeak = true,
+    crawlingnightmare = true, nightmarebeak = true, ruinsnightmare = true,
+}
+
+local function point_has_active_light(hazards, x, z)
+    if G.type(hazards) ~= "table" then return false end
+    for _, h in ipairs(hazards) do
+        if h and h.is_light_source == true and h.is_active_or_landed ~= false then
+            local r = h.r or 0
+            if r > 0.5 then
+                local safe_r = math.max(1.0, r - 0.5)
+                local dx = (h.x or 0) - x
+                local dz = (h.z or 0) - z
+                if (dx * dx + dz * dz) <= safe_r * safe_r then
+                    return true
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function eval_shadow_retarget(frame, mode, verb, slot_guids)
+    if verb ~= 0 or mode == "evade_and_escape" then return nil end
+    if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return nil end
+    local p = frame.p
+    local px, pz = p.x or 0, p.z or 0
+    local mobs = frame.mobs or {}
+    local hazards = frame.hazards
+    local w = frame.world
+    local dark_shard = (G.type(w) == "table") and (w.shard == "caves" or (w.phase == "night" and not w.full_moon))
+    local has_mobile_light = (p.hands == "lantern" and (p.hands_pct == nil or p.hands_pct > 0.01))
+        or (p.hands == "torch" and (p.hands_pct == nil or p.hands_pct > 0.01))
+        or (p.head == "molehat" and (p.head_pct == nil or p.head_pct > 0.01))
+        or (p.body == "yellowamulet" and (p.body_pct == nil or p.body_pct > 0.01))
+        or ((p.glow_rem or 0) > 5.0)
+    local on_web = p.on_web == true
+
+    local best_m, best_d, best_idx = nil, math.huge, nil
+    for idx, m in ipairs(mobs) do
+        if m and not m.dead and not m.sleeping then
+            local pr = m.prefab
+            local is_shadow = SHADOW_CREATURE_PREFABS[pr] == true
+            local is_active = (m.hostile == true or m.targeting == true or m.atk == true)
+            if is_active and not (pr == "monkey" and m.nightmare ~= true) then
+                local mx, mz = m.x or px, m.z or pz
+                local d = math.sqrt((mx - px) * (mx - px) + (mz - pz) * (mz - pz))
+                local is_attacking = (m.atk == true or m.anim == "atk_pre" or m.anim == "atk")
+                if not is_shadow then
+                    -- Never tunnel-vision a distant shadow if another active mob is close or swinging.
+                    if d <= 7.0 or (is_attacking and d <= 9.0) then return nil end
+                else
+                    local bait_r = (pr == "crawlinghorror" or pr == "crawlingnightmare") and 3.4 or 3.8
+                    -- Once any hostile shadow is already in bait range or swinging, yield immediately to
+                    -- the neural combat policy so it dodges the windup and counter-strikes cleanly.
+                    if is_attacking or d <= bait_r then return nil end
+                    if m.can_hit == true and m.can_see == true and not m.noattack and not m.invisible
+                        and d <= 22.0 and d < best_d
+                        and not should_block_web_chase(hazards, px, pz, mx, mz, on_web) then
+                        local light_ok = (not dark_shard) or has_mobile_light
+                        if not light_ok then
+                            local step = math.max(0.0, d - bait_r)
+                            local ax = px + (mx - px) * (step / d)
+                            local az = pz + (mz - pz) * (step / d)
+                            local midx = (px + ax) * 0.5
+                            local midz = (pz + az) * 0.5
+                            light_ok = point_has_active_light(hazards, ax, az)
+                                and point_has_active_light(hazards, midx, midz)
+                        end
+                        if light_ok then
+                            best_m, best_d, best_idx = m, d, idx
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if not best_m then return nil end
+    local tid = G.tostring(best_m.id)
+    local slot_idx = nil
+    if G.type(slot_guids) == "table" then
+        for i = 1, 16 do
+            if slot_guids[i] ~= nil and G.tostring(slot_guids[i]) == tid then
+                slot_idx = i
+                break
+            end
+        end
+    end
+    slot_idx = slot_idx or math.min(16, best_idx or 1)
+    return 19 + slot_idx, tid
+end
 
 local function eval_midfight_flee(frame)
     if G.type(frame) ~= "table" or G.type(frame.p) ~= "table" then return false end
@@ -753,6 +846,7 @@ DST_MCP_Control = {
     eval_emergency_panflute = eval_emergency_panflute,
     has_sleepable_panflute_target = has_sleepable_panflute_target,
     eval_dark_escape_light = eval_dark_escape_light,
+    eval_shadow_retarget = eval_shadow_retarget,
     can_toss_torch = can_toss_torch,
     pick_passable_flee_bearing = pick_passable_flee_bearing,
     new = create_control,

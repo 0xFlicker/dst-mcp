@@ -234,6 +234,22 @@ function M.bind(ctx)
     local rl_find_nearest = ag.find_nearest
     local combat_rl_species = catalog.combat_rl_species
     local is_sanity_shadow = catalog.is_sanity_shadow
+    local function is_ruins_shadow(pr)
+        return pr == "crawlingnightmare" or pr == "nightmarebeak" or pr == "ruinsnightmare"
+    end
+    local function is_shadow_prefab(pr)
+        return is_sanity_shadow(pr) or is_ruins_shadow(pr)
+    end
+    local function is_hostile_shadow(ent, player)
+        if not ent or not ent.prefab then return false end
+        if is_sanity_shadow(ent.prefab) then
+            return (ent.HostileToPlayerTest and ent:HostileToPlayerTest(player) == true) == true
+        end
+        if is_ruins_shadow(ent.prefab) then
+            return ent:HasTag("hostile") == true
+        end
+        return false
+    end
 
     local function r3(v)
         if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return nil end
@@ -967,6 +983,9 @@ function M.bind(ctx)
                 combat_rl.kills_observed[#combat_rl.kills_observed + 1] = {
                     target_id = id_str, prefab = prefab, frankenpig = is_franken == true and true or nil,
                 }
+                if is_shadow_prefab(prefab) then
+                    combat_rl.shadow_hold_until = nil
+                end
             end
         end
 
@@ -1145,6 +1164,10 @@ function M.bind(ctx)
                                 or (pr == "bee" and is_scary)
                                 or (pr == "beefalo" and (is_scary or ent:HasTag("hostile") == true))
                             local prev_tr = combat_rl.tracked_mobs[id_str]
+                            if is_shadow_prefab(pr) and (is_hostile or targeting)
+                                and (an == "disappear" or an == "appear" or is_invis or is_noatk) then
+                                combat_rl.shadow_hold_until = math.max(combat_rl.shadow_hold_until or 0, t + 1.5)
+                            end
                             combat_rl.tracked_mobs[id_str] = {
                                 prefab = pr, x = ex, z = ez, last_seen = t,
                                 frankenpig = is_franken, targeting = targeting, hostile = is_hostile,
@@ -2025,6 +2048,7 @@ function M.bind(ctx)
         if not frame then return false end
         if slurper_latched or imminent_hazard then
             combat_rl.clear_since = nil
+        combat_rl.shadow_hold_until = nil
             return false
         end
         local mobs = frame.mobs or {}
@@ -2108,7 +2132,10 @@ function M.bind(ctx)
             for _, m in ipairs(mobs) do
                 if not m.dead and not m.sleeping and not is_normal_monkey_rec(m) then
                     local d2 = ((m.x or 0) - px)^2 + ((m.z or 0) - pz)^2
-                    if (m.targeting and d2 <= 484) or (m.hostile and d2 <= 196) then any_threat = true; break end
+                    local shadow_hostile = is_shadow_prefab(m.prefab) and m.hostile == true
+                    if (m.targeting and d2 <= 484) or (shadow_hostile and d2 <= 484) or (m.hostile and d2 <= 196) then
+                        any_threat = true; break
+                    end
                 end
             end
             if not any_threat then cleared, outcome, reason = true, "cleared", "threats_cleared" end
@@ -2141,7 +2168,8 @@ function M.bind(ctx)
         if hold then return false end
         local kills_n = #(combat_rl.kills_observed or {})
         local min_active_s = (mode == "evade_and_escape") and 1.0 or 0.3
-        local clear_debounce_s = (mode == "clear_hostiles" and kills_n == 0) and 1.5 or 0.4
+        local shadow_tp_hold = (mode == "defend_only" and combat_rl.shadow_hold_until ~= nil and t < combat_rl.shadow_hold_until)
+        local clear_debounce_s = (mode == "clear_hostiles" and kills_n == 0) and 1.5 or (shadow_tp_hold and 1.2 or 0.4)
         if cleared then
             if not combat_rl.clear_since then combat_rl.clear_since = t end
             if (t - combat_rl.clear_since) >= clear_debounce_s and (t - (combat_rl.started_at or 0)) >= min_active_s then
@@ -2151,6 +2179,7 @@ function M.bind(ctx)
             end
         else
             combat_rl.clear_since = nil
+        combat_rl.shadow_hold_until = nil
         end
         return false
     end
@@ -2316,6 +2345,19 @@ function M.bind(ctx)
                     and combat_find_inv_best(player, {panflute = 1}, false, ruins.panflute_min_pct(combat_rl)) ~= nil then
                     verb = 16
                 end
+            end
+        end
+        -- Immediate retargeting for hostile nightmare creatures after spawn/teleport:
+        -- never wait for a hostile shadow to walk over and throw its first strike before closing in;
+        -- passive sanity hallucinations (hostile=false, targeting=false) are never targeted.
+        local shadow_retarget_id = nil
+        if verb == 0 and combat_rl.mode ~= "evade_and_escape"
+            and not busy and not active_item and not is_electrocuted and not is_frozen
+            and not player:HasTag("attack") and control_mod.eval_shadow_retarget then
+            local sv, stid = control_mod.eval_shadow_retarget(combat_rl.last_frame, combat_rl.mode, verb, combat_rl.last_slot_guids)
+            if sv ~= nil then
+                verb = sv
+                shadow_retarget_id = stid
             end
         end
         -- Never swing a 10-dmg lantern (or bare fists) when carrying a real melee weapon (>= 25 dmg):
@@ -2523,7 +2565,9 @@ function M.bind(ctx)
                 return
             end
             local slot_idx = verb - 19
-            local tid = (type(resp.target_id) == "string" or type(resp.target_id) == "number") and tostring(resp.target_id) or combat_rl.last_slot_guids[slot_idx]
+            local tid = shadow_retarget_id
+                or ((type(resp.target_id) == "string" or type(resp.target_id) == "number") and tostring(resp.target_id))
+                or combat_rl.last_slot_guids[slot_idx]
             local target = tid and G.Ents[tonumber(tid)] or nil
             local stance = target and crl_mob_stance(tostring(target.GUID), target.prefab) or nil
             local normal_monkey_bystander = target and target.prefab == "monkey"
@@ -2559,6 +2603,9 @@ function M.bind(ctx)
                 end
                 if combat_rl.tracked_mobs[tostring(target.GUID)] then
                     combat_rl.tracked_mobs[tostring(target.GUID)].was_attacked = true
+                end
+                if is_shadow_prefab(pr) then
+                    combat_rl.shadow_hold_until = math.max(combat_rl.shadow_hold_until or 0, t + 1.5)
                 end
                 crl_clear_pursuit()
                 combat_rl.pursuing, combat_rl.pursuing_id, combat_rl.pursuing_verb, combat_rl.pursuing_target = true, target.GUID, verb, target
@@ -3045,6 +3092,7 @@ function M.bind(ctx)
                 combat_rl.start_x, combat_rl.start_z = fpx, fpz
                 combat_rl.loot_mode = "none"
                 combat_rl.clear_since = nil
+        combat_rl.shadow_hold_until = nil
                 combat_rl.timeout_seconds = math.min(combat_rl.timeout_seconds or 90, (t - (combat_rl.started_at or t)) + 20)
                 crl_release_attack()
                 crl_clear_pursuit(true)
@@ -3369,6 +3417,7 @@ function M.bind(ctx)
         combat_rl.ground_torch_ids = {}
         combat_rl.dropped_gear = {}
         combat_rl.clear_since = nil
+        combat_rl.shadow_hold_until = nil
         combat_rl.pending_async_handoff = nil
         combat_rl.hits_taken = 0
         combat_rl.last_head_pct = nil
@@ -3487,7 +3536,7 @@ function M.bind(ctx)
         local targeting_slurpers = 0
         local targeting_rook = false
         local threat_sum_x, threat_sum_z, threat_n = 0, 0, 0
-        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 10.5)) do
+        for _, ent in ipairs(G.TheSim:FindEntities(px, 0, pz, 12.5)) do
             if ent and ent:IsValid() and ent ~= player and ent.Transform
                 and not ent:HasTag("INLIMBO") and not ent:HasTag("player") and not ent:HasTag("isdead")
                 and not ent:HasTag("invisible") and not ent:HasTag("sleeping") then
@@ -3500,11 +3549,17 @@ function M.bind(ctx)
                     local mc = ent.replica and ent.replica.combat
                     local targeting = mc and mc.GetTarget and mc:GetTarget() == player
                     local stance = crl_mob_stance(tostring(ent.GUID), ent.prefab)
+                    local is_shadow = is_shadow_prefab(ent.prefab)
+                    local hostile_shadow = is_shadow and is_hostile_shadow(ent, player)
+                        and not ent:HasTag("noattack")
+                        and (not G.CanEntitySeeTarget or G.CanEntitySeeTarget(player, ent) == true)
                     if ent.prefab == "bat" and d2 <= 100.0 and stance ~= "ignore" and stance ~= "safe" then
                         nearby_bats = nearby_bats + 1
                     end
-                    if targeting and stance ~= "ignore" and stance ~= "safe"
-                        and (ent:HasTag("attack") or ent:HasTag("hostile") or stance == "hostile" or COMBAT_AGGRESSIVE_PREFABS[ent.prefab] or ent:HasTag("werepig") or ent:HasTag("monster")) then
+                    local shadow_engage = hostile_shadow and d2 <= 156.25
+                    local normal_engage = (not is_shadow or hostile_shadow or targeting) and targeting and d2 <= 110.25
+                        and (ent:HasTag("attack") or ent:HasTag("hostile") or stance == "hostile" or COMBAT_AGGRESSIVE_PREFABS[ent.prefab] or ent:HasTag("werepig") or ent:HasTag("monster"))
+                    if (shadow_engage or normal_engage) and stance ~= "ignore" and stance ~= "safe" then
                         if not ambush_target then ambush_target = ent end
                         threat_sum_x, threat_sum_z, threat_n = threat_sum_x + ex, threat_sum_z + ez, threat_n + 1
                         if unarmored_flee_prefabs[ent.prefab] then danger_hostile = true end
@@ -3699,6 +3754,7 @@ function M.bind(ctx)
         combat_rl.loot_hold_first_at = nil
         combat_rl.rpcs = {}
         combat_rl.clear_since = nil
+        combat_rl.shadow_hold_until = nil
         combat_rl.pending_async_handoff = nil
         if was_active and reason ~= "disconnected" then
             crl_release_movement(true)
@@ -3858,6 +3914,7 @@ function M.bind(ctx)
                 combat_rl.target_set = {}
                 combat_rl.loot_mode = "none"
                 combat_rl.clear_since = nil
+        combat_rl.shadow_hold_until = nil
                 combat_rl.loot_hold_since = nil
                 combat_rl.loot_hold_first_at = nil
             end

@@ -470,7 +470,7 @@ local jsonenv = {_G = _G, require = require, module = function() end}
 assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
 
 local clock, real_clock = 200.0, 200.0
-local postinit, exchange_tick, crl_task = nil, nil, nil
+local postinit, exchange_tick, watchdog_tick, crl_task = nil, nil, nil, nil
 local exchange_cb, last_obs = nil, nil
 local rpcs = {}
 local player_busy, player_anim = false, "idle_loop"
@@ -1443,6 +1443,304 @@ local two_stubs_frame = {
     },
 }
 assert(ctrl_mod.eval_dark_escape_light(two_stubs_frame, "evade_and_escape", true, 0.0) == 17, "Must proactively craft backup torch when all carried torches are dying stubs")
+
+-- 16. Nightmare creature differentiation (passive vs hostile) & immediate post-teleport retargeting
+local lit_cave_hazards = {
+    { id = "m1", prefab = "mushtree_tall", x = 5, z = 0, r = 6.0, is_light_source = true, is_active_or_landed = true },
+    { id = "m2", prefab = "mushtree_tall", x = 10, z = 0, r = 6.0, is_light_source = true, is_active_or_landed = true },
+}
+-- Passive sanity hallucination ("just there": hostile=false, targeting=false) MUST NOT be targeted!
+local passive_shadow_frame = {
+    world = { shard = "caves", phase = "day", full_moon = false },
+    p = { x = 0, z = 0, hands = "hambat", hands_pct = 0.95, in_light = true },
+    mobs = {
+        { id = "7001", prefab = "crawlinghorror", x = 10, z = 0, hostile = false, targeting = false, can_hit = true, can_see = true, anim = "walk_loop" },
+    },
+    hazards = lit_cave_hazards,
+}
+assert(ctrl_mod.eval_shadow_retarget(passive_shadow_frame, "defend_only", 0, { "7001" }) == nil, "Must NEVER target passive sanity hallucinations")
+
+-- Hostile shadow after teleport at 11u in lit area MUST retarget immediately!
+local hostile_tp_frame = {
+    world = { shard = "caves", phase = "day", full_moon = false },
+    p = { x = 0, z = 0, hands = "hambat", hands_pct = 0.95, in_light = true },
+    mobs = {
+        { id = "7002", prefab = "crawlinghorror", x = 11, z = 0, hostile = true, targeting = false, can_hit = true, can_see = true, anim = "appear" },
+    },
+    hazards = lit_cave_hazards,
+}
+local sv_tp, sid_tp = ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" })
+assert(sv_tp == 20 and sid_tp == "7002", "Must immediately retarget hostile shadow after teleport without waiting for its first strike")
+
+-- In dark caves with only a dropped lantern at (0,0), MUST NOT chase a shadow out into pitch darkness!
+local dark_tp_frame = {
+    world = { shard = "caves", phase = "day", full_moon = false },
+    p = { x = 0, z = 0, hands = "hambat", hands_pct = 0.95, in_light = true },
+    mobs = {
+        { id = "7003", prefab = "crawlinghorror", x = 12, z = 0, hostile = true, targeting = true, can_hit = true, can_see = true, anim = "walk_loop" },
+    },
+    hazards = {
+        { id = "lan1", prefab = "lantern", x = 0, z = 0, r = 4.0, is_light_source = true, is_active_or_landed = true },
+    },
+}
+assert(ctrl_mod.eval_shadow_retarget(dark_tp_frame, "defend_only", 0, { "7003" }) == nil, "Must stay inside dropped lantern light instead of chasing shadow into Charlie darkness")
+
+-- Once Wilson closes within bait range (<= 3.4u crawler / <= 3.8u terrorbeak) or shadow starts atk_pre, yield back to neural policy!
+hostile_tp_frame.mobs[1].x = 3.2
+assert(ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" }) == nil, "Must yield to neural policy inside 3.4u bait range so it dodges & counter-hits")
+hostile_tp_frame.mobs[1].x = 8.0
+hostile_tp_frame.mobs[1].anim = "atk_pre"
+assert(ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002" }) == nil, "Must yield to neural policy once shadow winds up atk_pre")
+
+-- Must NOT tunnel-vision a distant shadow when a non-shadow threat is within 7u!
+hostile_tp_frame.mobs[1].anim = "walk_loop"
+hostile_tp_frame.mobs[2] = { id = "7004", prefab = "spider_warrior", x = 5.0, z = 0, hostile = true, targeting = true, can_hit = true, can_see = true }
+assert(ctrl_mod.eval_shadow_retarget(hostile_tp_frame, "defend_only", 0, { "7002", "7004" }) == nil, "Must not chase distant shadow when non-shadow threat is within 7u")
+
+TEST_RESULT = '{"ok":true}'
+`);
+  assert.equal(out.ok, true);
+});
+
+test('combat_host differentiates passive vs hostile shadows in check_ambush and holds defend_only across 16u teleport', t => {
+  const jsonSource = loadInstalledJson(t);
+  if (!jsonSource) return;
+
+  const out = runLuaTest(jsonSource, `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local function noop() end
+local clock, real_clock = 200.0, 200.0
+local postinit, exchange_tick, watchdog_tick, crl_task = nil, nil, nil, nil
+local exchange_cb, last_obs = nil, nil
+local rpcs = {}
+local mock_resp = {ok = true, active = true, move = 0, move_dx = 0, move_dz = 0, verb = 0}
+local shadow_hostile = false
+local shadow_targeting = false
+local shadow_x = 11.5
+local shadow_anim = "walk_loop"
+local equips, inv_items, ents_by_guid = {}, {}, {}
+
+local function make_item(guid, prefab, pct)
+    local it = {
+        GUID = guid, prefab = prefab,
+        IsValid = function() return true end,
+        HasTag = function() return false end,
+        replica = {
+            inventoryitem = {
+                classified = {
+                    percentused = { value = function() return math.floor((pct or 1) * 100 + 0.5) end },
+                    perish = { value = function() return math.floor((pct or 1) * 62 + 0.5) end },
+                },
+                IsHeldBy = function() return true end,
+            },
+        },
+    }
+    ents_by_guid[guid] = it
+    return it
+end
+
+local hambat = make_item(8101, "hambat", 0.90)
+local hat = make_item(8102, "footballhat", 0.85)
+equips.hands = hambat
+equips.head = hat
+
+local player
+local shadow_mob = {
+    GUID = 8201, prefab = "crawlinghorror",
+    IsValid = function() return true end,
+    HasTag = function(_, t) return t == "hostile" or t == "monster" or t == "shadowcreature" end,
+    HostileToPlayerTest = function() return shadow_hostile end,
+    entity = { IsVisible = function() return true end, GetParent = function() return nil end },
+    Transform = { GetWorldPosition = function() return shadow_x, 0, 0 end, GetRotation = function() return 0 end },
+    AnimState = { IsCurrentAnimation = function(_, a) return a == shadow_anim end, GetCurrentAnimationFrame = function() return 0 end },
+    GetPhysicsRadius = function() return 0.5 end,
+    replica = {
+        combat = { GetTarget = function() return shadow_targeting and player or nil end, CanTarget = function() return true end },
+    },
+}
+local mushtree1 = {
+    GUID = 8301, prefab = "mushtree_tall",
+    IsValid = function() return true end,
+    HasTag = function() return false end,
+    entity = { IsVisible = function() return true end, GetParent = function() return nil end },
+    Transform = { GetWorldPosition = function() return 5, 0, 0 end, GetRotation = function() return 0 end },
+    Light = { IsEnabled = function() return true end, GetCalculatedRadius = function() return 6.0 end, GetRadius = function() return 6.0 end },
+}
+local mushtree2 = {
+    GUID = 8302, prefab = "mushtree_tall",
+    IsValid = function() return true end,
+    HasTag = function() return false end,
+    entity = { IsVisible = function() return true end, GetParent = function() return nil end },
+    Transform = { GetWorldPosition = function() return 10, 0, 0 end, GetRotation = function() return 0 end },
+    Light = { IsEnabled = function() return true end, GetCalculatedRadius = function() return 6.0 end, GetRadius = function() return 6.0 end },
+}
+ents_by_guid[8201] = shadow_mob
+ents_by_guid[8301] = mushtree1
+ents_by_guid[8302] = mushtree2
+
+player = {
+    GUID = 1, prefab = "wilson",
+    IsValid = function() return true end,
+    HasTag = function(_, t) return t == "player" end,
+    GetDisplayName = function() return "Wilson" end,
+    IsInLight = function() return true end,
+    GetDistanceSqToInst = function(_, e)
+        local ex, _, ez = e.Transform:GetWorldPosition()
+        return ex * ex + ez * ez
+    end,
+    Transform = { GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end },
+    AnimState = { IsCurrentAnimation = function(_, a) return a == "idle_loop" end, GetCurrentAnimationFrame = function() return 0 end },
+    LightWatcher = { GetLightValue = function() return 1.0 end, IsInLight = function() return true end },
+    components = {
+        playercontroller = { IsEnabled = function() return true end, IsBusy = function() return false end, ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = noop },
+        playeractionpicker = { GetInventoryActions = function() return {} end, GetSceneActions = function() return {} end, SortActionList = function() return {} end },
+        skilltreeupdater = { GetActivatedSkills = function() return {} end, IsActivated = function() return false end },
+    },
+    replica = {
+        health = { GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end },
+        hunger = { GetCurrent = function() return 150 end, Max = function() return 150 end, GetPercent = function() return 1.0 end },
+        sanity = { GetCurrent = function() return 20 end, Max = function() return 200 end, GetPercent = function() return 0.10 end },
+        combat = { CanTarget = function(_, e) return e == shadow_mob and (shadow_hostile or shadow_targeting) end },
+        builder = { IsBusy = function() return false end, KnowsRecipe = function() return false end, HasIngredients = function() return false end, CanLearn = function() return false end, GetTechTrees = function() return {} end, IngredientMod = function() return 1 end, IsBuildBuffered = function() return false end, CanBuild = function() return false end },
+        inventory = {
+            GetEquippedItem = function(_, s) return equips[s] end,
+            GetEquips = function() return equips end,
+            GetItems = function() return inv_items end,
+            GetActiveItem = function() return nil end,
+            GetNumSlots = function() return 15 end,
+            GetOverflowContainer = function() return nil end,
+            IsFull = function() return false end,
+        },
+    },
+}
+
+local G
+G = {
+    pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs,
+    print = noop, math = math, table = table, string = string, tostring = tostring, type = type, json = jsonenv,
+    rawget = rawget, rawset = rawset, load = load, loadstring = load,
+    bit = { band = function(a, b) return a & b end },
+    COLLISION = { CHARACTERS = 1 },
+    FRAMES = 1 / 30,
+    EQUIPSLOTS = { HANDS = "hands", HEAD = "head", BODY = "body", BEARD = "beard" },
+    ACTIONS = { WALKTO = { code = 10 }, ATTACK = { code = 11 }, PICKUP = { code = 12 }, EQUIP = { code = 13 }, PLAY = { code = 16 } },
+    RPC = { DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4, AttackButton = 5, StopControl = 6, UseItemFromInvTile = 7, DropItemFromInvTile = 8, MakeRecipeFromMenu = 9 },
+    AllRecipes = {},
+    Ents = ents_by_guid,
+    TUNING = {},
+    ThePlayer = player,
+    TheWorld = {
+        HasTag = function(_, t) return t == "cave" end,
+        state = { cycles = 8, phase = "day", season = "autumn", time = 0.2 },
+        Map = { IsPassableAtPoint = function() return true, false end },
+    },
+    TheFrontEnd = { GetActiveScreen = function() return { name = "HUD" } end },
+    TheNet = { IsDedicated = function() return false end, GetSessionIdentifier = function() return "shadow-test" end },
+    TheInput = { OnControl = noop, OnMouseButton = noop, OnRawKey = noop },
+    CanEntitySeeTarget = function() return true end,
+    CanPrototypeRecipe = function() return false end,
+    RoundBiasedUp = function(v) return math.ceil(v) end,
+    GetStaticTime = function() return clock end,
+    walltime = function() real_clock = real_clock + 0.001; return real_clock end,
+    SendRPCToServer = function(code, a1, a2, a3, a4) rpcs[#rpcs + 1] = { code = code, a1 = a1, a2 = a2, a3 = a3, a4 = a4 } end,
+    TheSim = {
+        FindEntities = function() return { shadow_mob, mushtree1, mushtree2 } end,
+        QueryServer = function(_, url, cb, method, payload)
+            if url == "http://127.0.0.1:8766/exchange" then
+                exchange_cb = cb
+                last_obs = jsonenv.decode(payload)
+            elseif url == "http://127.0.0.1:8769/act" then
+                cb(jsonenv.encode_compliant(mock_resp), true, 200)
+            end
+        end,
+    },
+    TheGlobalInstance = {
+        components = {},
+        AddComponent = function(self, n) self.components[n] = { AddOnUpdateFn = noop, RemoveOnUpdateFn = noop } end,
+        DoStaticPeriodicTask = function(_, period, fn)
+            local h = { Cancel = function(self) self.cancelled = true end, fn = fn }
+            if period == 0.25 then exchange_tick = fn
+            elseif period == 0.1 then watchdog_tick = fn
+            elseif period ~= 0.001 then crl_task = h end
+            return h
+        end,
+    },
+}
+
+local modenv
+modenv = {
+    GLOBAL = G,
+    AddGamePostInit = function(fn) postinit = fn end,
+    modimport = function(path)
+        local map = {
+            ["scripts/dst_mcp/control.lua"] = CONTROL_SOURCE,
+            ["scripts/dst_mcp/catalog_data.lua"] = CATALOG_DATA_SOURCE,
+            ["scripts/dst_mcp/ruins_actions.lua"] = RUINS_ACTIONS_SOURCE,
+            ["scripts/dst_mcp/ag_host.lua"] = AG_HOST_SOURCE,
+            ["scripts/dst_mcp/combat_host.lua"] = COMBAT_HOST_SOURCE,
+            ["scripts/dst_mcp/cooking.lua"] = COOKING_SOURCE,
+            ["scripts/dst_mcp/combat_lua_runtime.lua"] = COMBAT_LUA_RT_SOURCE,
+            ["scripts/dst_mcp/combat_surface_weights.lua"] = COMBAT_SURF_WT_SOURCE,
+        }
+        return assert(load(assert(map[path], "missing: " .. path), "@mod/" .. path, "t", modenv))()
+    end,
+}
+assert(load(MODMAIN_SOURCE, "@mod/modmain.lua", "t", modenv))()
+postinit()
+
+local function ex(resp)
+    clock = clock + 0.25
+    exchange_tick()
+    assert(not last_obs.observation.observation_failed, "observe failed: " .. tostring(last_obs.observation.last_error))
+    resp = resp or {}
+    resp.ack_seq = last_obs.seq
+    resp.control = { bridge_id = "b", owner_id = "o", intent = "run", keep_defense = true }
+    exchange_cb(jsonenv.encode_compliant(resp), true, 200)
+    return last_obs.observation
+end
+
+-- Arm ambush under rl backend
+ex({ combat_mode = { active = false, ambush_armed = true, backend = "rl", url = "http://127.0.0.1:8769/act" } })
+
+-- 1. Passive sanity hallucination at 11.5u (HostileToPlayerTest=false, targeting=false) MUST NOT trigger ambush!
+shadow_hostile = false
+shadow_targeting = false
+shadow_x = 11.5
+watchdog_tick()
+local ob_passive = ex({ combat_mode = { active = false, ambush_armed = true, backend = "rl", url = "http://127.0.0.1:8769/act" } })
+assert(ob_passive.combat_rl.active == false, "Passive hallucination must NOT trigger combat ambush")
+
+-- 2. Hostile sanity shadow at 11.5u (HostileToPlayerTest=true, targeting=false) MUST trigger ambush immediately!
+shadow_hostile = true
+shadow_targeting = false
+watchdog_tick()
+local ob_hostile = ex({ combat_mode = { active = false, ambush_armed = true, backend = "rl", url = "http://127.0.0.1:8769/act" } })
+assert(ob_hostile.combat_rl.active == true and ob_hostile.combat_rl.mode == "defend_only", "Hostile shadow must trigger defend_only immediately without waiting for targeting/first strike")
+
+-- 3. First tick with policy returning verb=0 MUST immediately dispatch LeftClick(ATTACK, shadow_mob)!
+rpcs = {}
+clock = clock + 0.1
+crl_task.fn()
+local sent_attack = false
+for _, r in ipairs(rpcs) do
+    if r.code == G.RPC.LeftClick and r.a1 == G.ACTIONS.ATTACK.code and r.a4 == shadow_mob then
+        sent_attack = true
+    end
+end
+assert(sent_attack, "Hostile shadow at 11.5u must immediately receive LeftClick(ATTACK) even when policy emits verb=0")
+
+-- 4. Shadow teleports out to 16u with targeting=false -> defend_only MUST NOT exit combat!
+shadow_x = 16.0
+shadow_anim = "appear"
+for _ = 1, 8 do
+    clock = clock + 0.1
+    crl_task.fn()
+end
+local ob_tp = ex({})
+assert(ob_tp.combat_rl.active == true, "defend_only must stay active when hostile shadow teleports to 16u")
 
 TEST_RESULT = '{"ok":true}'
 `);
