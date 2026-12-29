@@ -60,7 +60,7 @@ local combat_rl = {
     mob_policy = nil,
     timeout_seconds = 180, started_at = 0, activation_id = nil,
     revoked_activation_id = nil, revoked_reason = nil, owner_id = nil,
-    ambush_triggered = false, encounter_active = false, job_id = nil, suspended_command_id = nil,
+    ambush_triggered = false, local_handoff = false, encounter_active = false, job_id = nil, suspended_command_id = nil,
     rpcs = {}, inflight_count = 0, req_id = 0, last_applied = 0, gen = 0,
     last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0, last_verb = 0,
     pursuing = false, verb_cd = {}, vel_cache = {}, player_vel = {},

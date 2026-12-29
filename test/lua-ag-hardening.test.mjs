@@ -405,25 +405,45 @@ local rec_ov = ob_ov.rl_policy.last_receipt
 assert(ob_ov.rl_policy.active == false, "Targeting Rook within 14u must disarm AG RL")
 assert(rec_ov and rec_ov.outcome == "overlap_handoff" and rec_ov.reason == "overlap_threat")
 assert(rec_ov.overlap_prefab == "rook_nightmare" and rec_ov.overlap_target_id == "7101" and rec_ov.handoff_mode == "evade_and_escape")
-assert(ob_ov.combat_rl.active == true and ob_ov.combat_rl.mode == "evade_and_escape",
-    "Overlap guard must hand off directly to combat_rl evade_and_escape on the same tick")
+assert(ob_ov.combat_rl.active == true and ob_ov.combat_rl.mode == "evade_and_escape" and ob_ov.combat_rl.local_handoff == true,
+    "Overlap guard must hand off directly to combat_rl evade_and_escape on the same tick with local_handoff=true")
+local ov_act_id = ob_ov.combat_rl.activation_id
+assert(type(ov_act_id) == "string" and #ov_act_id > 0, "Overlap handoff must carry an activation_id")
+
+-- Passive bridge polls ({ combat_mode: { active: false, backend: "lua" } }) MUST NOT kill local_handoff escape!
+ex({combat_mode = {active = false, backend = "lua"}})
+local ob_ov_persist = ex({combat_mode = {active = false, backend = "lua", disarm_activation_id = "other-id"}})
+assert(ob_ov_persist.combat_rl.active == true and ob_ov_persist.combat_rl.mode == "evade_and_escape" and ob_ov_persist.combat_rl.local_handoff == true,
+    "Passive combat_mode={active=false} exchange polls and mismatched disarm_activation_id must NOT kill AG overlap escape")
+
+-- Scoped disarm_activation_id matching the overlap activation_id MUST disarm it cleanly!
+ex({combat_mode = {active = false, backend = "lua", disarm_activation_id = ov_act_id}})
+local ob_ov_disarmed = ex({})
+assert(ob_ov_disarmed.combat_rl.active == false and ob_ov_disarmed.combat_rl.local_handoff == false,
+    "Matching disarm_activation_id must cleanly stop local_handoff overlap escape")
 
 -- 6. Bishop (17u <= 18u) and nightmare-tagged monkey (12u <= 14u) also trigger overlap guard!
-ex({combat_mode = {active = false, backend = "lua"}})
 local bishop = make_ent(7102, "bishop_nightmare", 17, 0, {target = player})
 nearby_ents = {ag3, bishop}
 ex({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-overlap-bishop"}})
 ag_task.fn()
 local ob_b = ex({})
 assert(ob_b.rl_policy.active == false and ob_b.rl_policy.last_receipt.overlap_prefab == "bishop_nightmare")
+assert(ob_b.combat_rl.active == true and ob_b.combat_rl.local_handoff == true)
 
-ex({combat_mode = {active = false, backend = "lua"}})
+-- Explicit dst_stop command must also cleanly disarm local_handoff escape!
+ex({command = {id = "stop-ov-b", verb = "stop", args = {}}})
+local ob_b_stopped = ex({})
+assert(ob_b_stopped.combat_rl.active == false and ob_b_stopped.combat_rl.local_handoff == false,
+    "Explicit stop command must cleanly disarm local_handoff overlap escape")
+
 local monkey = make_ent(7103, "monkey", 12, 0, {tags = {nightmare = true}, target = player})
 nearby_ents = {ag3, monkey}
 ex({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-overlap-monkey"}})
 ag_task.fn()
 local ob_m = ex({})
 assert(ob_m.rl_policy.active == false and ob_m.rl_policy.last_receipt.overlap_prefab == "monkey_nightmare")
+assert(ob_m.combat_rl.active == true and ob_m.combat_rl.local_handoff == true)
 
 TEST_RESULT = jsonenv.encode_compliant({
     ok = true,

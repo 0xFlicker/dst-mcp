@@ -2966,6 +2966,7 @@ function M.bind(ctx)
         combat_rl.displaced_backpack_id = nil
         combat_rl.suspended_command_id = nil
         combat_rl.ambush_triggered = false
+        combat_rl.local_handoff = false
         combat_rl.hits_taken = 0
         combat_rl.damage_taken = 0
         local player = G.ThePlayer
@@ -2990,9 +2991,11 @@ function M.bind(ctx)
                 combat_rl.activation_id = cfg.activation_id
                 combat_rl.mode = cfg.mode or "defend_only"
                 combat_rl.ambush_triggered = cfg.ambush_triggered == true
+                combat_rl.local_handoff = cfg.local_handoff == true
                 combat_rl.last_receipt = crl_build_receipt("cancelled", "lua_policy_unavailable: " .. tostring(lerr))
                 combat_rl.activation_id = nil
                 combat_rl.ambush_triggered = false
+                combat_rl.local_handoff = false
                 return false, lerr
             end
             eng.reset()
@@ -3030,6 +3033,7 @@ function M.bind(ctx)
         combat_rl.hz = math.min(20, math.max(5, tonumber(cfg.hz) or def_hz))
         combat_rl.activation_id = cfg.activation_id
         combat_rl.ambush_triggered = cfg.ambush_triggered == true
+        combat_rl.local_handoff = cfg.local_handoff == true
         combat_rl.job_id = cfg.job_id
         combat_rl.suspended_command_id = cfg.suspended_command_id
         combat_rl.revoked_activation_id = nil
@@ -3161,6 +3165,7 @@ function M.bind(ctx)
             hz = 15,
             activation_id = cfg.activation_id,
             ambush_triggered = false,
+            local_handoff = true,
         })
     end
 
@@ -3302,6 +3307,7 @@ function M.bind(ctx)
         combat_rl.job_id = nil
         combat_rl.suspended_command_id = nil
         combat_rl.ambush_triggered = false
+        combat_rl.local_handoff = false
         combat_rl.inflight_count = 0
         combat_rl.fail_streak = 0
         combat_rl.refuel_completed_req_id = nil
@@ -3367,7 +3373,7 @@ function M.bind(ctx)
             and combat_rl.activation_id ~= nil and combat_rl.activation_id ~= disarm_act_id then
             return
         end
-        if combat_rl.active and (combat_rl.job_id ~= nil or combat_rl.ambush_triggered == true) then
+        if combat_rl.active and (combat_rl.job_id ~= nil or combat_rl.ambush_triggered == true or combat_rl.local_handoff == true) then
             if cfg.active ~= true and disarm_act_id ~= nil and disarm_act_id == combat_rl.activation_id then
                 local job_id = combat_rl.job_id
                 if combat_rl.ambush_triggered or cfg.ambush_armed == false then combat_rl.ambush_armed = false end
@@ -3411,7 +3417,7 @@ function M.bind(ctx)
 
         local want_active = cfg.active == true and (combat_rl.backend == "lua" or url_ok)
         if not want_active then
-            if combat_rl.active and not combat_rl.ambush_triggered and not combat_rl.job_id then
+            if combat_rl.active and not combat_rl.ambush_triggered and not combat_rl.job_id and not combat_rl.local_handoff then
                 combat_rl.stop("disabled")
             end
             if not combat_rl.active then
@@ -3491,6 +3497,7 @@ function M.bind(ctx)
             backend = combat_rl.backend,
             ambush_armed = combat_rl.ambush_armed == true,
             ambush_triggered = combat_rl.ambush_triggered == true,
+            local_handoff = combat_rl.local_handoff == true,
             mode = combat_rl.mode,
             hz = combat_rl.hz,
             activation_id = combat_rl.activation_id,
