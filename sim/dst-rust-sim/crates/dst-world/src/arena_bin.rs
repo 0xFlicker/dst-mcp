@@ -80,7 +80,7 @@ pub struct WebRec {
 }
 
 /// 16-byte spawn anchor record (`<fffBBH`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpawnRec {
     pub x: f32,
     pub z: f32,
@@ -315,9 +315,9 @@ impl CombatArenaBank {
         for ty in 0..24i32 {
             for tx in 0..24i32 {
                 let c = map.tile_center(tx, ty);
-                if mask.is_on_road(c.x, c.z) {
-                    map.set_tile(tx, ty, world_tiles::ROAD);
-                } else if mask.is_passable(c.x, c.z) {
+                // Locomotor also checks the coarse tile for road speed. A ROAD tile here
+                // would grant the bonus to all 16 cells even on a one-cell-wide path.
+                if mask.is_passable(c.x, c.z) {
                     map.set_tile(tx, ty, default_tile);
                 } else if shard == ShardKind::Surface {
                     map.set_tile(tx, ty, world_tiles::OCEAN_COASTAL);
@@ -386,6 +386,11 @@ impl CombatArenaBank {
         }
 
         let spawns = self.spawns_for(rec);
+        if spawns.len() != rec.spawn_cnt as usize {
+            return Err(WorldError::ArenaBin(format!(
+                "arena {} references missing spawn anchors", rec.id
+            )));
+        }
         let spawn_pos = spawns
             .iter()
             .find(|s| s.role == 0 || s.role == 2)
@@ -395,6 +400,8 @@ impl CombatArenaBank {
 
         let mut loaded =
             LoadedWorld::from_parts(shard, map, roads, topology, creep, spawn_pos, entities);
+        loaded.arena_spawns = spawns.to_vec();
+        loaded.arena_archetype = Some(rec.archetype.into());
         if shard == ShardKind::Caves {
             loaded.lights.set_ambient_colour(0.0, 0.0, 0.0);
         }

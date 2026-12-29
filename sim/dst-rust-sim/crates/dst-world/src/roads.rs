@@ -287,10 +287,8 @@ impl RoadManager {
     /// When a fine-grained [`SubtileArenaMask`] covers `(x, z)`, its subtile road bit is
     /// authoritative and never falls through to the coarser 4x4 terrain tile.
     pub fn is_on_road(&self, map: &WorldMap, x: f32, z: f32) -> bool {
-        if let Some(mask) = &map.subtile_override {
-            if mask.contains(x, z) {
-                return mask.is_on_road(x, z);
-            }
+        if let Some(road) = map.subtile_override.as_ref().and_then(|m| m.road_at(x, z)) {
+            return road;
         }
         if map.get_tile_at_point(x, z) == world_tiles::ROAD {
             return true;

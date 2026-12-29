@@ -617,18 +617,14 @@ pub fn extract_native_zero_cheat_view(
             out.in_storm_without_vision = in_storm and not can_see_storm
             -- Build 768999 `componentactions.lua:1690-1696, 1719-1720` mounted & heavy-lifting state (`F-060`).
             if p.replica and p.replica.rider and p.replica.rider.IsRiding then
-                local ok_r, r_val = pcall(function() return p.replica.rider:IsRiding() end)
-                out.is_riding = ok_r and (r_val == true)
+                out.is_riding = p.replica.rider:IsRiding() == true
             elseif cmps.rider and cmps.rider.IsRiding then
-                local ok_r, r_val = pcall(function() return cmps.rider:IsRiding() end)
-                out.is_riding = ok_r and (r_val == true)
+                out.is_riding = cmps.rider:IsRiding() == true
             end
             if p.replica and p.replica.inventory and p.replica.inventory.IsHeavyLifting then
-                local ok_hl, hl_val = pcall(function() return p.replica.inventory:IsHeavyLifting() end)
-                out.is_heavy_lifting = ok_hl and (hl_val == true)
+                out.is_heavy_lifting = p.replica.inventory:IsHeavyLifting() == true
             elseif cmps.inventory and cmps.inventory.IsHeavyLifting then
-                local ok_hl, hl_val = pcall(function() return cmps.inventory:IsHeavyLifting() end)
-                out.is_heavy_lifting = ok_hl and (hl_val == true)
+                out.is_heavy_lifting = cmps.inventory:IsHeavyLifting() == true
             end
 
             -- Build 768999 `inventoryitem_classified.lua:23-46` quantization (`F-005`):
@@ -2063,6 +2059,15 @@ pub fn dispatch_client_rpc(sim: &mut Simulation, rpc: &ClientRpc) -> Result<(), 
         .map_err(|e| RlError::Sim(e.to_string()))
 }
 
+/// Advance the client darkness counter on each 30 Hz tick, including ticks between decisions.
+pub fn update_darkness_ticks(sim: &Simulation, player_guid: Guid, previous: u32) -> u32 {
+    let st = sim.host().state().borrow();
+    let lit = st.lights.watcher(player_guid).map(|w| w.in_light).unwrap_or_else(|| {
+        st.lights.get_light_at_point(st.entities.world_position(player_guid)) > NATIVE_V1_LIGHT_CUTOFF
+    });
+    if lit { 0 } else { previous.saturating_add(1) }
+}
+
 /// Runs a zero-cheat **DST Native RL v1** rollout on an owned [`StagedTrialWorld`] using a
 /// caller-supplied policy closure `FnMut(&ZeroCheatView) -> NativeAction`, Lag-Comp-OFF FIFO
 /// [`RpcDelayQueue`] + [`ObsDelayRing`], optional [`TaskConditioning`], and atomic no-clobber
@@ -2142,19 +2147,7 @@ where
             sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
             ticks_run += 1;
 
-            let in_light_now = {
-                let st = sim.host().state().borrow();
-                let ppos = st.entities.world_position(player_guid);
-                st.lights
-                    .watcher(player_guid)
-                    .map(|w| w.in_light)
-                    .unwrap_or_else(|| st.lights.get_light_at_point(ppos) > NATIVE_V1_LIGHT_CUTOFF)
-            };
-            if in_light_now {
-                darkness_ticks = 0;
-            } else {
-                darkness_ticks = darkness_ticks.saturating_add(1);
-            }
+            darkness_ticks = update_darkness_ticks(sim, player_guid, darkness_ticks);
             latest_live_view = extract_native_zero_cheat_view(
                 sim,
                 player_guid,
@@ -2651,61 +2644,6 @@ fn populate_default_gameplay_anims(
         ),
         ("lantern", &[("idle_off", 0xff, 30.0, 2), ("idle_on", 0xff, 30.0, 10)]),
         ("axe", &[("idle", 0xff, 30.0, 2)]),
-        ("spear", &[("idle", 0xff, 30.0, 2)]),
-        ("ham_bat", &[("idle", 0xff, 30.0, 2)]),
-        ("armor_wood", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
-        ("footballhat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
-        ("molehat", &[("anim", 0xff, 30.0, 2), ("idle", 0xff, 30.0, 2)]),
-        (
-            "spider_cocoon",
-            &[
-                ("grow_sac_to_small", 0xff, 30.0, 12),
-                ("grow_small_to_medium", 0xff, 30.0, 12),
-                ("grow_medium_to_large", 0xff, 30.0, 12),
-                ("grow_small_to_med", 0xff, 30.0, 12),
-                ("grow_med_to_large", 0xff, 30.0, 12),
-                ("cocoon_small", 0xff, 30.0, 4),
-                ("cocoon_medium", 0xff, 30.0, 4),
-                ("cocoon_large", 0xff, 30.0, 4),
-                ("cocoon_small_hit", 0xff, 30.0, 8),
-                ("cocoon_medium_hit", 0xff, 30.0, 8),
-                ("cocoon_large_hit", 0xff, 30.0, 8),
-                ("cocoon_small_hit_combat", 0xff, 30.0, 8),
-                ("cocoon_medium_hit_combat", 0xff, 30.0, 8),
-                ("cocoon_large_hit_combat", 0xff, 30.0, 8),
-                ("cocoon_enter", 0xff, 30.0, 8),
-                ("cocoon_sleep_loop", 0xff, 30.0, 12),
-                ("cocoon_dead", 0xff, 30.0, 4),
-            ],
-        ),
-        (
-            "campfire_fire",
-            &[
-                ("level1", 0xff, 30.0, 12),
-                ("level2", 0xff, 30.0, 12),
-                ("level3", 0xff, 30.0, 12),
-                ("level4", 0xff, 30.0, 12),
-            ],
-        ),
-        (
-            "ferns",
-            &[
-                ("f1", 0xff, 30.0, 4),
-                ("f2", 0xff, 30.0, 4),
-                ("f3", 0xff, 30.0, 4),
-                ("f4", 0xff, 30.0, 4),
-                ("f5", 0xff, 30.0, 4),
-                ("f6", 0xff, 30.0, 4),
-                ("f7", 0xff, 30.0, 4),
-                ("f8", 0xff, 30.0, 4),
-                ("f9", 0xff, 30.0, 4),
-                ("f10", 0xff, 30.0, 4),
-            ],
-        ),
-        ("torch", &[("idle", 0xff, 30.0, 2)]),
-        ("bulb", &[("idle", 0xff, 30.0, 4)]),
-        ("pickaxe", &[("idle", 0xff, 30.0, 2)]),
-        ("campfire", &[("idle", 0xff, 30.0, 4), ("dead", 0xff, 30.0, 2)]),
         ("log", &[("idle", 0xff, 30.0, 4)]),
         ("carrot", &[("idle", 0xff, 30.0, 4)]),
         ("monstermeat", &[("idle", 0xff, 30.0, 4)]),
@@ -2725,6 +2663,8 @@ fn populate_default_gameplay_anims(
         ("small_puff", &[("puff", 0xff, 30.0, 12)]),
         ("minotaur_horn", &[("idle", 0xff, 30.0, 4)]),
         ("chest", &[("closed", 0xff, 30.0, 4), ("open", 0xff, 30.0, 4)]),
+        ("flint", &[("idle", 0xff, 30.0, 4), ("sparkle", 0xff, 30.0, 12)]),
+        ("rocks", &[("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4), ("idle", 0xff, 30.0, 4)]),
         ("grass", &[("idle", 0xff, 30.0, 30), ("picked", 0xff, 30.0, 4)]),
         ("sapling", &[("sway", 0xff, 30.0, 30), ("empty", 0xff, 30.0, 4)]),
         ("flint", &[("idle", 0xff, 30.0, 4), ("sparkle", 0xff, 30.0, 12)]),
@@ -2732,8 +2672,64 @@ fn populate_default_gameplay_anims(
         ("rock", &[("full", 0xff, 30.0, 4), ("med", 0xff, 30.0, 4), ("low", 0xff, 30.0, 4), ("f1", 0xff, 30.0, 4), ("f2", 0xff, 30.0, 4), ("f3", 0xff, 30.0, 4), ("idle", 0xff, 30.0, 4)]),
         ("pig_house", &[("idle", 0xff, 30.0, 4), ("lit", 0xff, 30.0, 4)]),
         ("pig_king", &[("idle", 0xff, 30.0, 40), ("sleep_loop", 0xff, 30.0, 40)]),
+        // Small fixture set for the active roster. Keep missing clips strict for all other banks.
+        ("shadowcreature1", &[("appear", 0xff, 30.0, 12), ("idle_loop", 0xff, 30.0, 47)]),
+        ("shadowcreature2", &[("appear", 0xff, 30.0, 15), ("idle_loop", 0xff, 30.0, 42)]),
+        ("shadowcreature3", &[("appear", 0xff, 30.0, 15), ("idle_loop", 0xff, 30.0, 43), ("taunt", 0xff, 30.0, 46)]),
+        ("beefalo", &[("idle_loop", 0xff, 30.0, 72)]),
+        ("tallbird", &[("sleep_pst", 0xff, 30.0, 46)]),
+        ("bishop", &[("idle_loop", 0xff, 30.0, 34)]),
+        ("knight", &[("idle_loop", 0xff, 30.0, 34)]),
+        ("slurper", &[("idle_loop", 0xff, 30.0, 20)]),
+        ("slurtle", &[("idle", 0xff, 30.0, 59)]),
+        ("worm", &[("mound_idle", 0xff, 30.0, 3)]),
+        ("kiki", &[("idle_loop", 0xff, 30.0, 18)]),
+        ("manrabbit", &[("idle_loop", 0xff, 30.0, 16), ("idle_creepy", 0xff, 30.0, 54)]),
+        ("tentacle", &[("idle", 0xff, 30.0, 1)]),
+        ("tentacle_arm", &[("idle", 0xff, 30.0, 1), ("breach_pre", 0xff, 30.0, 18), ("breach_loop", 0xff, 30.0, 21)]),
+        ("spider_mound", &[("full", 0xff, 30.0, 5)]),
+        ("spider_hider", &[("cower", 0xff, 30.0, 3), ("cower_loop", 0xff, 30.0, 30)]),
+        ("spider_spitter", &[("cower", 0xff, 30.0, 3), ("cower_loop", 0xff, 30.0, 30)]),
+        ("hound", &[("taunt", 0xff, 30.0, 39)]),
+        ("pigman", &[("idle_loop", 0xff, 30.0, 16)]),
+        ("bat", &[("fly_loop", 0xff, 30.0, 20)]),
+        ("bee", &[("idle", 0xff, 30.0, 3), ("idle_angry", 0xff, 30.0, 4)]),
+        ("lightning_goat", &[("idle_loop", 0xff, 30.0, 44)]),
+        ("frog", &[("idle", 0xff, 30.0, 89)]),
+        ("butterfly", &[("take_off", 0xff, 30.0, 16), ("idle_flight_loop", 0xff, 30.0, 44)]),
+        ("minerhat", &[("anim", 0xff, 30.0, 1)]),
+        ("eyebrellahat", &[("anim", 0xff, 30.0, 1)]),
+        ("slurtlehat", &[("anim", 0xff, 30.0, 1)]),
+        ("ruinshat", &[("anim", 0xff, 30.0, 1)]),
+        ("amulets", &[("yellowamulet", 0xff, 30.0, 2)]),
+        ("armor_marble", &[("anim", 0xff, 30.0, 1)]),
+        ("backpack1", &[("anim", 0xff, 30.0, 1), ("swap14", 0xff, 30.0, 1)]),
+        ("statue_ruins_fx", &[("transform_nightmare", 0xff, 30.0, 27)]),
+        ("cane", &[("idle", 0xff, 30.0, 1)]),
+        ("pan_flute", &[("idle", 0xff, 30.0, 1)]),
+        ("spike", &[("idle", 0xff, 30.0, 45)]),
+        ("spider_gland_salve", &[("idle", 0xff, 30.0, 4)]),
+        ("cook_pot_food", &[("idle", 0xff, 30.0, 1)]),
+        ("mushrooms", &[("blue_cap", 0xff, 30.0, 3), ("green_cap", 0xff, 30.0, 3), ("red_cap", 0xff, 30.0, 3)]),
+        ("butterfly_wings", &[("idle", 0xff, 30.0, 1)]),
+        ("berries", &[("idle", 0xff, 30.0, 3)]),
+        ("meat", &[("raw", 0xff, 30.0, 4)]),
+        ("meat_small", &[("raw", 0xff, 30.0, 3)]),
+        ("pigskin", &[("idle", 0xff, 30.0, 4)]),
+        ("berrybush", &[("idle", 0xff, 30.0, 1)]),
+        ("berrybush2", &[("idle", 0xff, 30.0, 69)]),
+        ("berrybush_juicy", &[("idle", 0xff, 30.0, 79)]),
+        ("firepit", &[("idle", 0xff, 30.0, 1)]),
+        ("rock2", &[("full", 0xff, 30.0, 6)]),
+        ("rock_flintless", &[("full", 0xff, 30.0, 6)]),
+        ("pandoras_chest_large", &[("closed", 0xff, 30.0, 2)]),
+        ("rabbithouse", &[("idle", 0xff, 30.0, 2)]),
+        ("bulb_plant_single", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 19)]),
+        ("bulb_plant_double", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
+        ("bulb_plant_triple", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
+        ("bulb_plant_springy", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
     ];
-    for &(bank, clips) in banks {
+    for &(bank, clips) in banks.iter().chain(dst_sim::simulation::ROSTER_ANIM_BANKS) {
         let bin = build_synthetic_anim_bin(bank, clips);
         cat.insert_anim_bin(&bin)
             .map_err(|e| RlError::Sim(e.to_string()))?;
@@ -6045,6 +6041,53 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 crafted_torch_observed,
                 "F-007 (obs_delay={obs_delay_ticks}): crafted torch must actually appear in inventory"
             );
+        }
+    }
+
+    #[test]
+    fn f069_repair_gate_getter_errors_propagate() {
+        let Some(zip) = find_scripts_zip() else {
+            assert!(!require_live_tests(), "missing scripts.zip");
+            return;
+        };
+        let world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip,
+            None,
+            require_live_tests(),
+            42,
+            None,
+        )
+        .unwrap();
+        for (replica, getter) in [("rider", "IsRiding"), ("inventory", "IsHeavyLifting")] {
+            let obj: Table = world
+                .sim()
+                .host()
+                .lua()
+                .load("return ThePlayer.replica[...]")
+                .call(replica)
+                .unwrap();
+            let original: mlua::Function = obj.get(getter).unwrap();
+            let fail = world
+                .sim()
+                .host()
+                .lua()
+                .create_function(move |_, _: Table| Err::<(), _>(mlua::Error::runtime(getter)))
+                .unwrap();
+            obj.set(getter, fail).unwrap();
+            let err = extract_native_zero_cheat_view(
+                world.sim(),
+                world.player_guid(),
+                None,
+                0,
+                TaskConditioning::default(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(&err, RlError::Lua(msg) if msg.contains(getter)),
+                "{err}"
+            );
+            obj.set(getter, original).unwrap();
         }
     }
 

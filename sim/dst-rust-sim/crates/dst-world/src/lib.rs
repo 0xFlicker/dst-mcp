@@ -35,7 +35,10 @@ pub use error::WorldError;
 pub use ground_creep::{CreepCircle, GroundCreep};
 pub use light::{LightEmitter, LightWatcher, LightWorld};
 pub use map_explorer::MapExplorer;
-pub use npz::{NpzMapData, CAVES_BIOMES, CAVES_POI_PREFABS, SURFACE_BIOMES, SURFACE_POI_PREFABS, TAXONOMY_HASH};
+pub use npz::{
+    NpzMapData, CAVES_BIOMES, CAVES_POI_PREFABS, SURFACE_BIOMES, SURFACE_POI_PREFABS,
+    TAXONOMY_HASH, TAXONOMY_HASH_V3,
+};
 pub use pathfinder::{PathCaps, Pathfinder, STATUS_CALCULATING, STATUS_FOUNDPATH, STATUS_NOPATH};
 pub use roads::{RoadManager, RoadPolyline, MAX_ROAD_COORD, MAX_ROAD_GRID_INSERTS, MAX_ROAD_SEGMENTS};
 pub use save_codec::{
@@ -135,6 +138,9 @@ pub struct LoadedWorld {
     pub lights: LightWorld,
     pub map_explorer: MapExplorer,
     pub spawn_pos: Vec3,
+    /// Original DSTCA001 anchors, including mob and scenario-specific spawn roles.
+    pub arena_spawns: Vec<SpawnRec>,
+    pub arena_archetype: Option<u16>,
     pub entities: Vec<HydratedEntity>,
     pub save_meta: Option<DstSaveMetadata>,
     pub clock: Option<WorldClockSnapshot>,
@@ -164,6 +170,8 @@ impl LoadedWorld {
             lights: LightWorld::new(),
             map_explorer: MapExplorer::new(w, h),
             spawn_pos,
+            arena_spawns: Vec::new(),
+            arena_archetype: None,
             entities,
             save_meta: None,
             clock: None,

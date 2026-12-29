@@ -66,7 +66,7 @@ impl GroundCreep {
     }
 
     pub fn set_max_radius(&mut self, max_radius: f32) {
-        self.max_radius = max_radius;
+        self.max_radius = max_radius.max(0.0);
     }
 
     pub fn set_update_interval(&mut self, interval: f32) {
@@ -84,7 +84,7 @@ impl GroundCreep {
 
     pub fn set_circle_radius(&mut self, guid: Guid, radius: f32) {
         if let Some(c) = self.circles.iter_mut().find(|c| c.guid == guid) {
-            c.radius = radius.min(self.max_radius.max(radius));
+            c.radius = radius.clamp(0.0, self.max_radius);
         }
     }
 
@@ -101,10 +101,9 @@ impl GroundCreep {
 
     /// Mirrors `GroundCreep:OnCreep(x, 0, z)` (`locomotor.lua:622`).
     pub fn on_creep(&self, map: &WorldMap, x: f32, z: f32) -> bool {
-        if let Some(mask) = &map.subtile_override {
-            if mask.is_on_web(x, z) {
-                return true;
-            }
+        // DSTCA001 can mark web cells with no associated den or circular emitter.
+        if map.subtile_override.as_ref().is_some_and(|m| m.is_on_web(x, z)) {
+            return true;
         }
         for c in &self.circles {
             if c.radius > 0.0 {
@@ -139,5 +138,28 @@ impl GroundCreep {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn creep_radius_respects_both_bounds() {
+        let guid = Guid(3);
+        let mut creep = GroundCreep::new(8, 8);
+        creep.upsert_circle(CreepCircle {
+            guid,
+            x: 0.0,
+            z: 0.0,
+            radius: 2.0,
+            spawner_guid: None,
+        });
+        creep.set_max_radius(5.0);
+        for (input, expected) in [(-1.0, 0.0), (3.0, 3.0), (9.0, 5.0)] {
+            creep.set_circle_radius(guid, input);
+            assert_eq!(creep.circles[0].radius, expected);
+        }
     }
 }

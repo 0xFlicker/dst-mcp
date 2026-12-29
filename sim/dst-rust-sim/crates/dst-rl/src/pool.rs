@@ -373,6 +373,8 @@ fn refresh_inv_actions(slot: &mut ClientInvSlot, idx: usize) {
         Some("EAT".to_owned())
     } else if slot.healer_hp > 0.0 {
         Some("HEAL".to_owned())
+    } else if idx < 3 && slot.prefab == "lantern" && slot.pct > 0.0 {
+        Some(if slot.light_active { "TURNOFF" } else { "TURNON" }.to_owned())
     } else {
         None
     };
@@ -1215,7 +1217,7 @@ impl WorkerEnv {
 
         // 2. Fuel drain on active equipped lights/nightvision and lit ground emitters (`F-062`).
         let mut burned_out_torch = false;
-        for slot_opt in self.auth_inv.iter_mut().take(3) {
+        for (idx, slot_opt) in self.auth_inv.iter_mut().take(3).enumerate() {
             let mut remove_torch = false;
             if let Some(slot) = slot_opt.as_mut() {
                 if (slot.light_active && slot.light_radius > 0.0) || slot.has_nightvision {
@@ -1224,6 +1226,8 @@ impl WorkerEnv {
                         slot.light_active = false;
                         if slot.prefab == "torch" {
                             remove_torch = true;
+                        } else if slot.prefab == "lantern" {
+                            refresh_inv_actions(slot, idx);
                         }
                     }
                 }
@@ -2054,6 +2058,17 @@ impl WorkerEnv {
                             }
                         }
                     }
+                    "TURNON" | "TURNOFF" => {
+                        // Recheck the current action on delivery. The item may have moved,
+                        // depleted, or already switched while this command was in flight.
+                        if let Some(slot) = self.auth_inv[idx].as_mut() {
+                            if slot.use_action.as_deref() == Some(action.as_str()) {
+                                slot.light_active = action == "TURNON";
+                                refresh_inv_actions(slot, idx);
+                                self.sync_vision_state();
+                            }
+                        }
+                    }
                     "EAT" => {
                         if let Some(slot) = self.auth_inv[idx].as_ref() {
                             self.auth_player.hp = (self.auth_player.hp + slot.eat_hp)
@@ -2147,6 +2162,7 @@ impl WorkerEnv {
                             increased = dst.pct > before_pct;
                             if dst_idx < 3 && dst.light_radius > 0.0 && dst.pct > 0.0 {
                                 dst.light_active = true;
+                                refresh_inv_actions(dst, dst_idx);
                             }
                         }
                         if increased {
@@ -2238,6 +2254,8 @@ impl WorkerEnv {
                             mk_inv_slot(self.alloc_guid(), inv_slot_kind_for_index(free), "torch");
                         torch.is_equippable = true;
                         torch.equip_slot = EquipSlotKind::Hands;
+                        torch.weapon_dmg = 17.0;
+                        torch.weapon_range = 2.0;
                         torch.light_radius = default_item_light_radius("torch"); // 2.5u (`F-013`)
                         refresh_inv_actions(&mut torch, free);
                         self.auth_inv[free] = Some(torch);
@@ -3320,6 +3338,127 @@ mod tests {
             fuel_after_lit > 0.80,
             "F-061 positive control: visible ground lantern fuel must increase (~0.85, got {fuel_after_lit})"
         );
+    }
+
+    #[test]
+    fn f066_equipped_lantern_actions_follow_light_fuel_and_slot() {
+        use crate::{validate_native_masks, NativeVerb};
+
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::CavesSurvival,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        // Isolate the carried light from any nearby cave flower.
+        env.auth_entities.clear();
+        let lantern = env.auth_inv[0].as_ref().unwrap().guid;
+        let check = |env: &WorkerEnv, action: Option<&str>, lit: bool| {
+            let view = &env.delivered_view;
+            validate_native_masks(view).unwrap();
+            assert_eq!(view.masks.inv_use_mask[0], u8::from(action.is_some()));
+            assert_eq!(view.masks.inv_use_actions[0].as_deref(), action);
+            assert_eq!(view.inv[0].as_ref().unwrap().light_active, lit);
+            assert_eq!(view.player.in_light, lit);
+            assert_eq!(view.player.light_val > 0.0, lit);
+        };
+        check(&env, Some("TURNOFF"), true);
+        let toggle = NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvUse as u8,
+            arg1: 0,
+            arg2: 0,
+        };
+        for (next, lit) in [("TURNON", false), ("TURNOFF", true)] {
+            let rpcs = translate_native_action(&toggle, &env.delivered_view).unwrap();
+            env.step_with_rpcs(rpcs);
+            check(&env, Some(next), lit);
+        }
+
+        env.auth_inv[0].as_mut().unwrap().pct = 0.00001;
+        env.step_with_rpcs(vec![]);
+        check(&env, None, false);
+        assert!(translate_native_action(&toggle, &env.delivered_view).is_err());
+        let turn_on = ClientRpc::UseItemFromInvTile {
+            action: "TURNON".into(),
+            item_guid: lantern,
+        };
+        env.step_with_rpcs(vec![turn_on.clone()]);
+        check(&env, None, false);
+        let refuel = NativeAction {
+            move_dir: 0,
+            verb: NativeVerb::InvApplyInv as u8,
+            arg1: 4,
+            arg2: 0,
+        };
+        env.step_with_rpcs(translate_native_action(&refuel, &env.delivered_view).unwrap());
+        check(&env, Some("TURNOFF"), true);
+
+        env.step_with_rpcs(vec![
+            ClientRpc::UseItemFromInvTile {
+                action: "UNEQUIP".into(),
+                item_guid: lantern,
+            },
+            turn_on,
+        ]);
+        let idx = env.find_inv_slot_by_guid(lantern).unwrap();
+        let view = &env.delivered_view;
+        validate_native_masks(view).unwrap();
+        assert!(idx >= 3 && !view.inv[idx].as_ref().unwrap().light_active);
+        assert_eq!(view.masks.inv_use_mask[idx], 0);
+        assert_eq!(view.masks.inv_use_actions[idx], None);
+        assert!(!view.player.in_light);
+    }
+
+    #[test]
+    fn f067_crafted_torch_encodes_and_deals_seventeen_damage() {
+        use crate::{validate_native_masks, NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_OBS_INV_OFFSET};
+
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::OverworldSurvival,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        env.step_with_rpcs(vec![ClientRpc::MakeRecipeFromMenu {
+            recipe: "torch".into(),
+        }]);
+        let view = &env.delivered_view;
+        validate_native_masks(view).unwrap();
+        let (slot, torch) = view
+            .inv
+            .iter()
+            .enumerate()
+            .find_map(|(i, s)| s.as_ref().filter(|s| s.prefab == "torch").map(|s| (i, s)))
+            .unwrap();
+        let features = view.encode_native_v1();
+        let row = NATIVE_V1_OBS_INV_OFFSET + slot * NATIVE_V1_INV_FEAT_DIM;
+        assert_eq!(features.obs[row + 21], 0.17);
+        assert_eq!(features.obs[row + 22], 0.2);
+        let equip = ClientRpc::UseItemFromInvTile {
+            action: "EQUIP".into(),
+            item_guid: torch.guid,
+        };
+        let spider = &mut env.auth_entities[0];
+        spider.snap.x = 1.5;
+        spider.snap.z = 0.0;
+        spider.attack_cd_ticks = 999;
+        let attack = ClientRpc::LeftClick {
+            action: "ATTACK".into(),
+            x: 1.5,
+            z: 0.0,
+            target: Some(spider.snap.guid),
+        };
+        let before = spider.hp.unwrap();
+        env.step_with_rpcs(vec![equip, attack]);
+        for _ in 1..WILSON_ATTACK_IMPACT_TICKS {
+            env.step_with_rpcs(vec![]);
+        }
+        assert_eq!(before - env.auth_entities[0].hp.unwrap(), 17.0);
     }
 
     #[test]

@@ -25,9 +25,10 @@ pub struct SubtileArenaMask {
 impl SubtileArenaMask {
     #[inline]
     fn cell_indices(&self, x: f32, z: f32) -> Option<(usize, usize)> {
-        let ix = ((x - self.origin_x) / self.grid_res).floor() as isize;
-        let iz = ((z - self.origin_z) / self.grid_res).floor() as isize;
-        if ix >= 0 && iz >= 0 && (ix as usize) < self.dim && (iz as usize) < self.dim {
+        let ix = (x - self.origin_x) / self.grid_res;
+        let iz = (z - self.origin_z) / self.grid_res;
+        let range = 0.0..self.dim.min(64) as f32;
+        if range.contains(&ix) && range.contains(&iz) {
             Some((ix as usize, iz as usize))
         } else {
             None
@@ -48,11 +49,14 @@ impl SubtileArenaMask {
     }
 
     #[inline]
+    pub(crate) fn road_at(&self, x: f32, z: f32) -> Option<bool> {
+        let (ix, iz) = self.cell_indices(x, z)?;
+        Some(((self.road_grid[iz] >> ix) & 1) != 0)
+    }
+
+    #[inline]
     pub fn is_on_road(&self, x: f32, z: f32) -> bool {
-        let Some((ix, iz)) = self.cell_indices(x, z) else {
-            return false;
-        };
-        ((self.road_grid[iz] >> ix) & 1) != 0
+        self.road_at(x, z).unwrap_or(false)
     }
 
     #[inline]

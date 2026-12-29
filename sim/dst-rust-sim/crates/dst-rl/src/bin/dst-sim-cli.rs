@@ -4,10 +4,11 @@
 
 use std::mem::MaybeUninit;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand, ValueEnum};
 use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
+use dst_rl::sim_bridge::update_darkness_ticks;
 use dst_rl::{
     create_isolated_client_lua, dst_pool_create, dst_pool_destroy, dst_pool_id_ptr,
     dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_step, encode_native_v1,
@@ -216,6 +217,21 @@ enum Commands {
         #[arg(long)]
         replay: Option<PathBuf>,
     },
+    /// Profile the authoritative 15 Hz loop, without boot, replay I/O or policy inference.
+    ProfileStep {
+        #[arg(long, value_enum, default_value_t = CliScenario::OverworldSurvival)]
+        scenario: CliScenario,
+        /// Path to the local game archive (defaults to DST_SCRIPTS_ZIP).
+        #[arg(long)]
+        scripts_zip: Option<PathBuf>,
+        /// Installed game data (defaults to DST_DATA_DIR, otherwise synthetic animation fixtures).
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u32).range(1..))]
+        steps: u32,
+        #[arg(long, default_value_t = 30)]
+        warmup: u32,
+    },
     /// Benchmark multi-threaded `dst_native_v1` `SimPool` throughput.
     Bench {
         #[arg(long, default_value_t = 16)]
@@ -342,6 +358,82 @@ fn baseline_native_policy(view: &ZeroCheatView) -> NativeAction {
     NativeAction::move_only(best_dir)
 }
 
+/// Use the same bounded walk for every run, with one typed movement RPC per decision.
+fn profile_steps(
+    scenario: NativeScenario,
+    scripts_zip: Option<PathBuf>,
+    data_dir: Option<PathBuf>,
+    steps: u32,
+    warmup: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let archive = scripts_zip
+        .or_else(|| std::env::var_os("DST_SCRIPTS_ZIP").map(PathBuf::from))
+        .ok_or("profile-step requires --scripts-zip or DST_SCRIPTS_ZIP")?;
+    let mut world =
+        spawn_native_sim_world(scenario, &archive, data_dir.as_deref(), false, 42, None)?;
+    let player = world.player_guid();
+    let sim = world.sim_mut().expect("profiling has no replay recorder");
+    let task = TaskConditioning {
+        mode: scenario.default_task_mode(),
+        waypoint: None,
+    };
+    let mut darkness = 0;
+    let mut tick_time = Duration::ZERO;
+    let mut dispatch = Duration::ZERO;
+    let mut extraction = Duration::ZERO;
+    let mut encoding = Duration::ZERO;
+    let mut validation = Duration::ZERO;
+    let mut total = Duration::ZERO;
+    for i in 0..u64::from(warmup) + u64::from(steps) {
+        let dx = if (i / 15) % 2 == 0 { 1.0 } else { -1.0 };
+        let rpc = ClientRpc::DirectWalking { dx, dz: 0.0 };
+        let start = Instant::now();
+        dst_rl::dispatch_client_rpc(sim, &rpc)?;
+        let dispatched = Instant::now();
+        let mut view = None;
+        let mut ticks = Duration::ZERO;
+        for _ in 0..2 {
+            let before_tick = Instant::now();
+            sim.step_tick()?;
+            darkness = update_darkness_ticks(sim, player, darkness);
+            ticks += before_tick.elapsed();
+            view = Some(dst_rl::extract_native_zero_cheat_view(
+                sim, player, None, darkness, task,
+            )?);
+        }
+        let view = view.expect("two ticks per decision");
+        let extracted = Instant::now();
+        std::hint::black_box(encode_native_v1(&view));
+        let encoded = Instant::now();
+        dst_rl::validate_native_masks(&view)?;
+        let end = Instant::now();
+        if i >= u64::from(warmup) {
+            dispatch += dispatched - start;
+            tick_time += ticks;
+            extraction += (extracted - dispatched) - ticks;
+            encoding += encoded - extracted;
+            validation += end - encoded;
+            total += end - start;
+        }
+    }
+    let micros = |d: Duration| d.as_secs_f64() * 1e6 / f64::from(steps);
+    println!(
+        "profile-step scenario={} warmup={warmup} steps={steps} ticks={} seed=42 \
+         step_tick_x2_us={:.3} dispatch_rpc_us={:.3} extract_view_us={:.3} \
+         encode_v1_us={:.3} validate_masks_us={:.3} total_us={:.3} steps_per_sec={:.2}",
+        scenario.id(),
+        u64::from(steps) * 2,
+        micros(tick_time),
+        micros(dispatch),
+        micros(extraction),
+        micros(encoding),
+        micros(validation),
+        micros(total),
+        f64::from(steps) / total.as_secs_f64(),
+    );
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
@@ -352,6 +444,15 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Commands::ProfileStep {
+            scenario,
+            scripts_zip,
+            data_dir,
+            steps,
+            warmup,
+        } => {
+            profile_steps(scenario.into(), scripts_zip, data_dir, steps, warmup)?;
+        }
         Commands::NativeTrial {
             scenario,
             scripts_zip,
@@ -1576,6 +1677,37 @@ mod tests {
                 "F-076: --data-dir with --scripts-zip must parse cleanly for {args:?}"
             );
         }
+    }
+
+    #[test]
+    fn profile_step_parses_all_scenarios_and_rejects_empty_measurements() {
+        for name in [
+            "overworld-survival",
+            "spider-combat",
+            "caves-survival",
+            "ancient-guardian",
+        ] {
+            let cli = Cli::try_parse_from([
+                "dst-sim-cli",
+                "profile-step",
+                "--scenario",
+                name,
+                "--warmup",
+                "0",
+                "--steps",
+                "7",
+            ])
+            .unwrap();
+            assert!(matches!(
+                cli.command,
+                Commands::ProfileStep {
+                    steps: 7,
+                    warmup: 0,
+                    ..
+                }
+            ));
+        }
+        assert!(Cli::try_parse_from(["dst-sim-cli", "profile-step", "--steps", "0"]).is_err());
     }
 
     #[test]
