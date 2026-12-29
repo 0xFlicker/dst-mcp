@@ -602,6 +602,27 @@ class TestCombatModel(unittest.TestCase):
             with self.assertRaises(ValueError):
                 resize_species_embedding_state_dict(m42.state_dict(), 40)
 
+    def test_mps_bf16_autocast_helpers(self) -> None:
+        from contextlib import nullcontext
+        from unittest import mock
+
+        mps_dev = torch.device("mps")
+        cpu_dev = torch.device("cpu")
+
+        self.assertFalse(configure_torch_fast(cpu_dev))
+        self.assertIsInstance(make_autocast(cpu_dev, True), nullcontext)
+        self.assertIsInstance(make_autocast(mps_dev, False), nullcontext)
+
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=True):
+            self.assertTrue(configure_torch_fast(mps_dev))
+        with mock.patch.object(torch.backends.mps, "is_available", return_value=False):
+            self.assertFalse(configure_torch_fast(mps_dev))
+
+        ctx = make_autocast(mps_dev, True)
+        self.assertIsInstance(ctx, torch.amp.autocast)
+        self.assertEqual(ctx.device, "mps")
+        self.assertEqual(ctx.fast_dtype, torch.bfloat16)
+
 
 class TestCombatFrameObsTracker(unittest.TestCase):
     def _base_frame(self, **overrides) -> dict[str, Any]:

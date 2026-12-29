@@ -74,19 +74,22 @@ from . import (
 
 
 def configure_torch_fast(device: torch.device) -> bool:
-    """Enable TF32, cuDNN autotuning, and return whether CUDA BF16 is supported."""
+    """Enable TF32, cuDNN autotuning, and return whether CUDA/MPS BF16 is supported."""
     torch.set_float32_matmul_precision("high")
     if device.type == "cuda":
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
         return bool(torch.cuda.is_bf16_supported())
+    if device.type == "mps":
+        mps_backend = getattr(torch.backends, "mps", None)
+        return bool(mps_backend is not None and mps_backend.is_available())
     return False
 
 
 def make_autocast(device: torch.device, use_bf16: bool):
-    if device.type == "cuda" and use_bf16:
-        return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+    if device.type in ("cuda", "mps") and use_bf16:
+        return torch.amp.autocast(device.type, dtype=torch.bfloat16)
     return nullcontext()
 
 
