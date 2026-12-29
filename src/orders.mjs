@@ -4,7 +4,7 @@ export const products = ['twigs', 'cutgrass', 'flint', 'log', 'rocks', 'nitre', 
   'smallmeat', 'cookedsmallmeat', 'cookedmeat', 'butterflywings', 'butter', 'boards', 'cutstone', 'transistor', 'livinglog', 'green_cap', 'blue_cap', 'cutlichen', 'cave_banana', 'lightbulb', 'charcoal', 'monstermeat', 'nightmarefuel', 'cactus_meat', 'cactus_meat_cooked', 'panflute'];
 
 export const defaultStandingOrders = Object.freeze({ twigs: 24, cutgrass: 33, flint: 20, log: 20, rocks: 20,
-  meat: 'unlimited', pigskin: 'unlimited', goldnugget: 'unlimited', nightmarefuel: 'unlimited', panflute: 1 });
+  carrot: 40, meat: 'unlimited', pigskin: 'unlimited', goldnugget: 'unlimited', nightmarefuel: 'unlimited', panflute: 1 });
 export const defaultSources = Object.freeze({ pighead: true, pighouse: false, green_mushroom: 'pick', blue_mushroom: 'pick' });
 export const mushroomPickPhase = Object.freeze({ green_mushroom: 'dusk', blue_mushroom: 'night' });
 export const mushroomProducts = Object.freeze({ green_mushroom: 'green_cap', blue_mushroom: 'blue_cap' });

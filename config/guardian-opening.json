@@ -17,10 +17,9 @@
     "goldnugget": "unlimited",
     "nightmarefuel": "unlimited",
     "panflute": 1,
-    "carrot": 20,
+    "carrot": 40,
     "butterflywings": 12,
-    "pumpkin": "unlimited",
-    "livinglog": 3
+    "pumpkin": "unlimited"
   },
   "sources": {
     "pighead": true,

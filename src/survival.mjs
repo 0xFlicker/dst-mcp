@@ -439,7 +439,11 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     const row = gathers[order];
     const cost = row && shoppingCost(player, target, destination, row);
     if (row && !cost) continue;
-    if (passing && (!pickupActions.has(target.action) || !cost && distance(player, target) > passingPickupRadius
+    const held = count(observation, target.product);
+    const eagerCarrot = target.product === 'carrot' && held < 35
+      && belowStandingLimit(orders.standing_orders, 'carrot', held, target.count ?? 1);
+    if (passing && (!pickupActions.has(target.action)
+      || !cost && distance(player, target) > (eagerCarrot ? 12 : passingPickupRadius)
       || hazardAtLanding(observation, navigation, target))) continue;
     if (pickup && (target.prefab !== pickup.prefab || target.product !== pickup.product || target.action !== pickup.action
       || distance(target, pickup) > 0.5)) continue;
@@ -454,18 +458,18 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
         && (belowStandingLimit(orders.standing_orders, drop, count(observation, drop), 2)
           || wanted.has(drop)));
     }
-    const held = count(observation, product);
+    const heldNow = count(observation, product);
     // Preserve room for loose drops. On cave surveys, pass dense patches
     // once we have a replacement torch unless a gather needs more.
     if (target.action === 'PICK' && !wanted.has(product) && (product === 'twigs' || product === 'cutgrass')) {
-      if (caveScout && held >= 2) continue;
-      if (orders.standing_orders?.[product] === 'unlimited' && held >= (product === 'twigs' ? 32 : 36)) continue;
+      if (caveScout && heldNow >= 2) continue;
+      if (orders.standing_orders?.[product] === 'unlimited' && heldNow >= (product === 'twigs' ? 32 : 36)) continue;
     }
     const food = lowFood && orders.standing_orders?.[product] == null && forageFood(observation, product);
     const wingDrop = target.action === 'PICKUP' && (product === 'butterflywings' || product === 'butter');
     const quantity = cap || pigHead ? 2 : target.count ?? 1;
     if (!product || !canCarry(observation, product, quantity, true)
-      || (!wanted.has(product) && !food && !wingDrop && (tree || !belowStandingLimit(orders.standing_orders, product, held, quantity)))) continue;
+      || (!wanted.has(product) && !food && !wingDrop && (tree || !belowStandingLimit(orders.standing_orders, product, heldNow, quantity)))) continue;
     if (tree || cap || pigHead) {
       const tool = target.required_tool ?? toolForAction[target.action];
       if (!items(observation).some(item => (item.prefab === tool || item.prefab === upgradedTool[tool])
@@ -473,11 +477,16 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
       if (needsLight(observation) && !workspaceLit(observation, target)) continue;
     } else if (!pickupActions.has(target.action)) continue;
     const gap = distance(player, target);
-    if (!cost && gap > (product === 'meat' ? 12 : opportunisticRadius)) continue;
+    const eagerCarrotNow = product === 'carrot' && heldNow < 35
+      && belowStandingLimit(orders.standing_orders, 'carrot', heldNow, quantity);
+    if (!cost && gap > (eagerCarrotNow ? 16 : product === 'meat' ? 12 : opportunisticRadius)) continue;
     // Ground drops are cheap and rare trees are scarce. Collect other plants
     // at our feet or along the leg so dense patches cannot pull us sideways.
-    if (!cost && !tree && !pigHead && target.action !== 'PICKUP' && gap > 4
+    // Carrots are high-value safe cave rations — scoop every safe on-screen carrot up to 35.
+    if (!cost && !tree && !pigHead && !eagerCarrotNow && target.action !== 'PICKUP' && gap > 4
       && (!validPoint(destination) || gap + distance(target, destination) - distance(player, destination) > 2)) continue;
+    if (!cost && eagerCarrotNow && gap > 6
+      && validPoint(destination) && gap + distance(target, destination) - distance(player, destination) > 12) continue;
     if ((!needsLight(observation) || portable || workspaceLit(observation, target))
       && !spiderDenOnApproach(dens, player, target)
       && !threatOnApproach(observation, target) && !guardSiteOnApproach(navigation, player, target)
@@ -1318,8 +1327,9 @@ function planSurvivalStep(observation, goal, memory = {}) {
     const loot = nearbySupply(observation, memory.navigation, failedTargets, destination, memory);
     if (!loot) return null;
     if (workActions.has(loot.action)) return workResource(loot, loot.product, count(observation, loot.product) + 1);
+    const foodSafety = carriedFoodHunger(observation) < foodReserveHunger && forageFood(observation, loot.product);
     return command('harvest', { target_id: String(loot.target_id) }, `Collect nearby ${loot.product} before continuing.`,
-      { opportunistic: true, ...(atNight && !holdingLight ? { workspace: { x: loot.x, z: loot.z } } : {}) });
+      { opportunistic: true, ...(foodSafety ? { safety: 'food' } : {}), ...(atNight && !holdingLight ? { workspace: { x: loot.x, z: loot.z } } : {}) });
   }
 
   function engage(target, reason, shelteredDefense = false) {

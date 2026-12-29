@@ -789,7 +789,7 @@ export class MapPredictorClient {
       this.httpHealthy = true;
       this.httpFailedAt = -Infinity;
       const mapped = this._restoreTargetLabels({ backend: 'http', ...parsed }, remap);
-      this._recordSummary(worldKey, shard, player, mapped);
+      if (!oracleOverlay) this._recordSummary(worldKey, shard, player, mapped);
       return mapped;
     } catch (error) {
       this.httpHealthy = false;
@@ -802,7 +802,7 @@ export class MapPredictorClient {
       try {
         const luaRes = await this.luaPredictFn({ worldKey, shard, player, frontiers, targets, topK });
         const mapped = this._restoreTargetLabels({ backend: 'lua', ...luaRes }, remap);
-        this._recordSummary(worldKey, shard, player, mapped);
+        if (!oracleOverlay) this._recordSummary(worldKey, shard, player, mapped);
         return mapped;
       } catch {
         throw httpErr;

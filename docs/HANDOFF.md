@@ -1,5 +1,31 @@
 # Fresh-context handoff: DST MCP
 
+## Pilot #1 Findings, Carrot/Map-Guidance Fixes & Combat/AG RL Training Backlog (December 29, 2026)
+
+### Operational & Infrastructure Fixes Landed (Adapter `0.29.0`)
+- **Nightmare creature differentiation (`da15b96`, `78d3061`):** Separated passive sanity hallucinations (`HostileToPlayerTest(player) == false`, ignored) from hostile sanity & Ruins shadows in `check_ambush()` (`12.5u`), extended `defend_only` across shadow teleports (`22u` + `1.5s` teleport grace), and added temporary `eval_shadow_retarget()` (to be removed once learned natively by `combat_caves`). Live-verified on Attempt-26b (`11` shadow kills, `0` post-teleport stalls).
+- **`map_guidance` fix & clean MapUNet v3 cutover queued:** Fixed `src/map-predictor.mjs` so HUD `oracleOverlay: true` refreshes never overwrite `dst_observe`'s `map_guidance` (`poi_archive_poi` bug). `caves_unet_v3.pt` (`10.5×` `poi_labyrinth_gateway`, `10×` `poi_ancient_guardian`, `+51.5%` saved on `poi_ancient_altar`) is pulled to `.local/map_model/v3/caves_unet_v3.pt`; waiting for `surface_unet_v3.pt` to finish on `user@flick` so we do a clean pure-v3 cutover instead of a v2/v3 hybrid.
+- **Carrot & food prep (`config/guardian-opening.json`, `src/orders.mjs`, `src/survival.mjs`):** Raised `carrot` standing order to `40` (and removed `livinglog: 3` from Wilson's opening config), widened safe on-screen carrot pickup (`<= 16u`, detour `<= 12u`, `<= 12u` on passing legs while `< 35` held) so fresh Wilson runs descend into Caves with `25+` carrots. Note: watch Wilson's `beard_sack_2 -> beard_sack_3` growth transition so stowed `smallmeat` doesn't remain exposed in main inventory near Bunnymen; keep using `transmute_smallmeat` (`3 meat -> 6 fresh smallmeat`) and `transmute_meat` (`6 smallmeat -> 2 fresh meat`) to refresh Ham Bat meat.
+
+### Combat RL & AG RL Training Backlog (Fix in Model Training — Avoid Stacking Software Gates)
+
+Operator preference: **avoid adding heuristic software gates for tactical combat decisions** (such as gating `PLAY_PANFLUTE` or overriding movement vectors on top of the policy); fix these properly in the next RL training cycle and remove temporary Lua combat overrides once learned natively.
+
+1. **General / Caves Combat RL (`combat_v2`, `SIM_SEMANTICS_REV = 16+`):**
+   - **Post-teleport shadow combat (`crawlinghorror`, `terrorbeak`, `crawlingnightmare`, `nightmarebeak`, `ruinsnightmare`):** Eliminate post-teleport retargeting hesitation (4–6s wandering away), fix running straight through `atk_pre` for 4–9 frames after teleport (`12/44` hits in Attempt-26b), and learn to take the immediate free hit when a hostile shadow teleports nearby before windup (allowing removal of `eval_shadow_retarget()`).
+   - **Pan Flute charge economy & cast mechanics (Run 3 + Attempt-26b `f=13904`):** Add finite-charge opportunity cost & last-charge reserve discipline so the model never burns a flute charge on 1 lone non-threatening mob at healthy HP; model true `15 Hz` startup RTT (preventing `DirectWalking` self-cancellation) and close-range hitstun interruption (Run 3 `0:57:53`: 3 cancelled attempts at `1.3–4.7u`), rewarding *spacing -> confirmed 0.1 decrement + slept -> safe disengage* rather than raw `PLAY` requests.
+   - **Cave chasms / void terrain:** Add impassable cave chasm geometry to `sim/dst-combat-sim` (`rays16` / mob reachability) so policies learn not to swing melee or panic-flute at unreachable mobs stranded across a void.
+   - **Live cave-survival skills currently assisted by Lua guards (Attempts 18–23):** Native `dropperweb` avoidance (no chasing across or dropping lanterns onto webs), Slurper head-latch strip + spare helmet re-equip + knocked-off helmet recovery, dark-escape light discipline (never flee unlit, don't treat `< 15%` torch stubs as spares for `TOSS_TORCH`, don't self-cancel `CRAFT_TORCH` `build_pre`), mid-fight quick-heal spacing (`> 5.2u` out of melee stunlock), and tentacle avoidance (`tentacle` / `bigshadowtentacle`).
+   - **Moggles (`molehat`) & Magiluminescence (`yellowamulet`) (Milestone 2 / Runs 2–3):** Mid-fight `molehat <-> footballhat` swaps, Moggles fuel awareness, and protecting `yellowamulet` alongside head armor.
+   - **Carryover `r8` / Surface gaps:** `beefalo_pair` with Axe (real `6.0` vs `7.0 u/s` herd split / swing-sync), `s2_tallbird_night` carried-lantern recovery (`33%` in `r8`), `s3_depthworm_wave_2` (`43.8%` Caves waves), `s1_ruinsnightmare`, and stale-weapon (`< 50%` Ham Bat) `CRAFT_WEAPON`.
+2. **Ancient Guardian Specialist RL (`ag_rl`, `rev 15+`):**
+   - **Multi-threat overlap & Pan Flute (Run 1):** Encode interrupting Ruins mobs (`rook_nightmare`, `bishop_nightmare`, `knight_nightmare`, `monkey_nightmare`) + `PLAY_PANFLUTE` / disengage behavior (or keep cleanly decoupled via the native overlap handoff).
+   - **Moggles & Magiluminescence (Runs 2–3):** Model mid-fight `molehat <-> footballhat` swaps (Run 2 did 10 during AG) and `yellowamulet` speed/light (Run 3).
+   - **Phase 2 `stun_pst` exit spacing (`ag-rev14-live-0250-try1`):** Tighten Phase 2 stun-exit disengagement margin (all 5 fatal hits in the first live `rev 14` run were P2 `stun_pst` exit `gore`/`bite` swings at `3.5–4.2u` after 0 hits across all of Phase 1).
+   - **Stale weapon margin:** Improve mid/low-freshness Ham Bat play (`StaleHambat` `12%` vs `FreshHambat` `56%` / `ThuleciteFull` `96%`).
+
+---
+
 ## Next session · plan the first autonomous Wilson expedition series
 
 Planning handoff only, based on `aea4da7` and adapter 0.28.1. No expedition implementation, new training or automated survival trial in this update. Read the repository instructions and [MapUNet notes](MAP_UNET.md) first. Three human demonstrations are enough to start. The immediate milestone is a fresh Wilson reaching the Ruins equipped and without intervention. Keep going toward Ancient Guardian (AG) when viable. The operator wants repeatable sub-day-10 kills eventually. Day 6 is a human benchmark.
