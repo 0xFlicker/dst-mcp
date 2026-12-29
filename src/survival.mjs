@@ -63,6 +63,53 @@ export const rlManageableMobs = new Set([
 const isOrdinaryMonkey = entity => entity?.prefab === 'monkey'
   && entity.nightmare_corrupted !== true && entity.nightmare !== true;
 const isRlManageableMob = entity => rlManageableMobs.has(entity?.prefab) && !isOrdinaryMonkey(entity);
+const combatArmorPrefabs = new Set([
+  'footballhat', 'armorwood', 'ruinshat', 'armorruins', 'armormarble',
+  'armorgrass', 'armorsnurtleshell', 'wathgrithrhat', 'armordragonfly',
+  'armorskeleton', 'hivehat',
+]);
+export const hasUsableArmor = observation => {
+  const listed = items(observation);
+  if (listed.some(item => combatArmorPrefabs.has(item.prefab) && item.percent !== 0)) return true;
+  const counts = observation.inventory?.counts;
+  if (!counts) return false;
+  for (const prefab of combatArmorPrefabs) {
+    if ((counts[prefab] ?? 0) > 0 && !listed.some(item => item.prefab === prefab && item.percent === 0)) {
+      return true;
+    }
+  }
+  return false;
+};
+const unarmoredAvoidMobs = new Set([
+  'merm', 'mermguard', 'tallbird', 'beefalo', 'pigguard', 'werepig',
+  'knight', 'bishop', 'rook', 'knight_nightmare', 'bishop_nightmare', 'rook_nightmare',
+  'spider_dropper', 'spider_spitter', 'worm',
+  'killerbee', 'bunnyman', 'terrorbeak', 'nightmarebeak', 'crawlinghorror',
+  'crawlingnightmare', 'ruinsnightmare', 'slurper',
+]);
+const surfaceNonClearMobs = new Set([
+  'tallbird', 'beefalo', 'merm', 'mermguard', 'killerbee', 'bee',
+  'bunnyman', 'pigman', 'pigguard', 'werepig', 'frog',
+  'knight', 'bishop', 'rook', 'knight_nightmare', 'bishop_nightmare', 'rook_nightmare',
+]);
+export function canRlEngageThreat(observation, entity, { proactive = false } = {}) {
+  if (!isRlManageableMob(entity) || entity?.prefab === 'minotaur' || entity?.attackable !== true || entity?.target_id == null) {
+    return false;
+  }
+  // Surface clockworks (bishop/knight/rook) are never on the shopping list;
+  // always detour or escape instead of fighting them.
+  if (isSurfaceClockwork(observation, entity)) return false;
+  if (avoidedMobs.has(entity.prefab)) return false;
+  // Never fight heavy/dangerous mobs or werepigs without usable armor.
+  if (!hasUsableArmor(observation) && (unarmoredAvoidMobs.has(entity.prefab) || entity.werepig === true)) {
+    return false;
+  }
+  // Never proactively pick fights with non-shopping-list surface mobs just to clear a nearby twig/flint.
+  if (proactive && observation.world?.shard === 'surface' && surfaceNonClearMobs.has(entity.prefab)) {
+    return false;
+  }
+  return true;
+}
 const useRlCombat = memory => memory?.combat_backend === 'rl' || memory?.combat_backend === 'lua';
 const maxVisited = 512;
 const foodReserveHunger = 75;
@@ -400,9 +447,8 @@ function nearbySupply(observation, navigation, failedTargets, destination, order
     const cap = target.action === 'DIG' && mushroomProducts[target.prefab];
     let product = tree ? 'livinglog' : target.product;
     if (pigHead) {
-      const hasArmor = items(observation).some(item => ['footballhat', 'armorwood', 'ruinshat', 'armorruins'].includes(item.prefab) && item.percent !== 0);
       const nearMermHouse = list(observation.structures).some(s => s.prefab === 'mermhouse' && validPoint(s) && distance(s, target) <= 18);
-      if (!hasArmor && nearMermHouse) continue;
+      if (!hasUsableArmor(observation) && nearMermHouse) continue;
       product = ['pigskin', 'twigs'].find(drop => canCarry(observation, drop, 2, true)
         && (belowStandingLimit(orders.standing_orders, drop, count(observation, drop), 2)
           || wanted.has(drop)));
@@ -452,7 +498,7 @@ export function immediateThreat(observation, memory) {
     if (target.prefab === 'minotaur') return false;
     const override = memory?.mob_policy?.targets?.[String(target.target_id)] ?? memory?.mob_policy?.prefabs?.[target.prefab];
     if (override === 'ignore' || override === 'safe') return false;
-    const allowed = rl ? isRlManageableMob(target) : manageableMobs.has(target.prefab);
+    const allowed = rl ? canRlEngageThreat(observation, target) : manageableMobs.has(target.prefab);
     return allowed && (target.targeting_player === true || distance(target, observation.player) <= 6);
   });
 }
@@ -462,7 +508,7 @@ function danger(observation, { retreat = false, hunt = false, combatTarget, cave
   if (observation.lifecycle === 'ghost' || (Number.isFinite(health?.current) && health.current <= 0)) return 'The player must be alive.';
   if (retreat || observation.local_control?.passage) return null;
   const threat = actionableThreats(observation).find(entity => !isIdleFrog(entity) && !passageMobs.has(entity.prefab) && !manageableMobs.has(entity.prefab)
-    && !(rlCombat && isRlManageableMob(entity) && entity.attackable === true && entity.target_id != null)
+    && !(rlCombat && canRlEngageThreat(observation, entity))
     && !(caveScout && isRuinsThreat(entity)) && (combatTarget == null || String(entity.target_id) !== String(combatTarget))
     && !(hunt && meatPrey.has(entity.prefab))
     && Number.isFinite(entity.distance) && entity.distance <= 8);
@@ -1027,12 +1073,19 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (helmet) return { status: 'running', command: { verb: 'equip', args: { item_id: String(helmet.item_id) } }, reason: 'Put the carried football helmet back on before continuing through the caves.' };
   }
   const passiveFood = goal?.type === 'recover' ? recoveryFood(observation) : null;
-  const avoided = actionableThreats(observation).find(threat => avoidedMobs.has(threat.prefab) && !isIdleFrog(threat) && validPoint(threat)
-    && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 8)));
+  const rlCombat = useRlCombat(memory);
+  const avoided = actionableThreats(observation).find(threat => !isIdleFrog(threat) && validPoint(threat) && (
+    (avoidedMobs.has(threat.prefab) && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 8)))
+    || (rlCombat && isSurfaceClockwork(observation, threat)
+      && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 14)))
+    || (rlCombat && goal?.type !== 'hunt' && !(isCaveScout(goal) && isRuinsThreat(threat))
+      && !passageMobs.has(threat.prefab) && !hasUsableArmor(observation)
+      && (unarmoredAvoidMobs.has(threat.prefab) || threat.werepig === true)
+      && (threat.targeting_player === true || (validPoint(observation.player) && distance(threat, observation.player) <= 8)))
+  ));
   if (!observation.local_control?.passage && goal?.type !== 'retreat' && avoided) {
     return { ...planSurvivalStep(observation, { type: 'retreat' }, memory), emergency_escape: true };
   }
-  const rlCombat = useRlCombat(memory);
   const dangerReason = danger(observation, { retreat: goal?.type === 'retreat', hunt: goal?.type === 'hunt', caveScout: isCaveScout(goal) && observation.world?.shard === 'caves', rlCombat });
   if (dangerReason) return blocked(dangerReason);
   if (observation.player.busy) return waiting('Waiting for the native action animation to finish.');
@@ -1357,13 +1410,17 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (detours.length) return command('move_to', { x: detours[0].x, z: detours[0].z },
       `Go around observed ${threat.prefab} to continue the resource goal.`, { ...extra, detour: true });
     if (isIdleFrog(threat) && goal.type === 'travel') return waiting('Keep the waypoint while waiting for a clear flank around the frog.');
-    if (rlCombat && isRlManageableMob(threat) && threat.prefab !== 'minotaur' && threat.attackable === true) {
+    if (avoidedMobs.has(threat.prefab) || isSurfaceClockwork(observation, threat)) {
+      return explore(`Avoid the observed ${threat.prefab} and find another approach.`, extra.deficits ?? []);
+    }
+    if (rlCombat && canRlEngageThreat(observation, threat, { proactive: true })) {
       const override = memory.mob_policy?.targets?.[String(threat.target_id)] ?? memory.mob_policy?.prefabs?.[threat.prefab];
       if (override !== 'ignore' && override !== 'safe') {
         return engage(threat, `Clear the observed ${threat.prefab} blocking the required resource route via RL combat, then resume the goal.`);
       }
     }
-    if (avoidedMobs.has(threat.prefab) || isSurfaceClockwork(observation, threat)) {
+    if (rlCombat && ((!hasUsableArmor(observation) && (unarmoredAvoidMobs.has(threat.prefab) || threat.werepig === true))
+      || (observation.world?.shard === 'surface' && surfaceNonClearMobs.has(threat.prefab)))) {
       return explore(`Avoid the observed ${threat.prefab} and find another approach.`, extra.deficits ?? []);
     }
     if (manageableMobs.has(threat.prefab) && threat.attackable === true) {

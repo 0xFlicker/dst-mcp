@@ -6040,3 +6040,47 @@ test('short mole hunts keep a carried lantern equipped or strike with empty hand
     assert.equal(survivalInterrupt(state, { walking: true, opportunisticLoot: true, destination: goal.waypoints[0] }).kind, 'short_hunt');
   }
 });
+
+test('RL combat planner never proactively engages surface clockworks or unarmored heavy mobs', () => {
+  const state = observation();
+  state.world.shard = 'surface';
+  state.targets = [{ target_id: 'f1', prefab: 'flint', product: 'flint', action: 'PICKUP', x: 10, z: 0, distance: 10, approach: { reachable: true } }];
+  state.mobs = [{ target_id: 'b1', prefab: 'bishop', x: 15, z: 0, distance: 15, attackable: true, hostile: true }];
+  state.threats = [{ target_id: 'b1', prefab: 'bishop', x: 15, z: 0, distance: 15, attackable: true, hostile: true }];
+  state.exploration_points = [{ x: -12, z: 0, passable: true }, { x: 0, z: -12, passable: true }];
+  const goal = { type: 'craft', recipe: 'pickaxe', count: 1 };
+  const mem = createSurvivalMemory(state, goal, null, { combat_backend: 'lua' });
+
+  // Unarmored Wilson must NEVER attack a surface bishop blocking flint; explore away instead.
+  const unarmoredPlan = planSurvival(state, goal, mem);
+  assert.notEqual(unarmoredPlan.command?.verb, 'attack', 'Unarmored Wilson must never engage a surface bishop');
+  assert.equal(unarmoredPlan.command?.verb, 'move_to');
+
+  // Even armored Wilson must NOT proactively engage a surface bishop (not on shopping list).
+  addItem(state, 'footballhat', { percent: 1, location: 'equipped', equipped: 'head' });
+  const armoredPlan = planSurvival(state, goal, mem);
+  assert.notEqual(armoredPlan.command?.verb, 'attack', 'Armored Wilson must still avoid surface clockworks');
+
+  // If a surface bishop actively targets Wilson, retreat instead of fighting.
+  state.threats = [{ target_id: 'b1', prefab: 'bishop', x: 12, z: 0, distance: 12, attackable: true, hostile: true, targeting_player: true }];
+  const targetedPlan = planSurvival(state, goal, mem);
+  assert.notEqual(targetedPlan.command?.verb, 'attack', 'Targeted surface bishop must trigger retreat, not attack');
+  assert.equal(targetedPlan.emergency_escape, true);
+
+  // Unarmored Wilson must NEVER engage a merm blocking a resource or targeting him.
+  const mermState = observation();
+  mermState.world.shard = 'surface';
+  mermState.targets = [{ target_id: 'f2', prefab: 'flint', product: 'flint', action: 'PICKUP', x: 12, z: 0, distance: 12, approach: { reachable: true } }];
+  mermState.threats = [{ target_id: 'm1', prefab: 'merm', x: 14, z: 0, distance: 14, attackable: true, hostile: true }];
+  mermState.exploration_points = [{ x: -12, z: 0, passable: true }];
+  const mermMem = createSurvivalMemory(mermState, goal, null, { combat_backend: 'lua' });
+  const mermBlockPlan = planSurvival(mermState, goal, mermMem);
+  assert.notEqual(mermBlockPlan.command?.verb, 'attack', 'Unarmored Wilson must not engage a merm blocking flint');
+  mermState.threats = [{ target_id: 'm1', prefab: 'merm', x: 7, z: 0, distance: 7, attackable: true, hostile: true, targeting_player: true }];
+  const mermAggroPlan = planSurvival(mermState, goal, mermMem);
+  assert.notEqual(mermAggroPlan.command?.verb, 'attack', 'Unarmored Wilson targeted by a merm must not engage');
+  mermState.threats = [{ target_id: 't1', prefab: 'tallbird', x: 7, z: 0, distance: 7, attackable: true, hostile: true, targeting_player: true }];
+  const tallbirdAggroPlan = planSurvival(mermState, goal, mermMem);
+  assert.notEqual(tallbirdAggroPlan.command?.verb, 'attack', 'Unarmored Wilson targeted by a tallbird must escape');
+  assert.equal(tallbirdAggroPlan.emergency_escape, true);
+});

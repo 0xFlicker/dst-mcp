@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { caveScoutSighting } from './cave-forage.mjs';
 import { guardianContact, guardianOnApproach } from './labyrinth.mjs';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, rlManageableMobs, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
-import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog } from './navigation.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, rlManageableMobs, canRlEngageThreat, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
+import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog, isSurfaceClockwork } from './navigation.mjs';
 import { MapPredictorClient, targetForGoal } from './map-predictor.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
@@ -324,14 +324,20 @@ export class SurvivalTasks {
     }
     const useRl = job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua';
     const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !isIdleFrog(threat) && !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
-      && !(useRl && rlManageableMobs.has(threat.prefab) && threat.attackable === true && threat.target_id != null)
+      && !(useRl && canRlEngageThreat(b.observation, threat))
       && !(caveScout && isRuinsThreat(threat))
       && !(job.goal.type === 'hunt' && ['tallbird', 'beefalo'].includes(threat.prefab))
       && !(job.plan?.combat_target != null && String(threat.target_id) === String(job.plan.combat_target))) };
     const nearbyThreat = observedThreatWithin(avoidance, 20);
     const closeThreat = observedThreatWithin(avoidance, 8.001);
     const pursuingNearby = (b.observation.threats ?? []).some(threat => threat.targeting_player === true && threat.distance <= 20);
-    const pursuingAvoided = (b.observation.threats ?? []).some(threat => avoidedMobs.has(threat.prefab) && threat.targeting_player === true);
+    const pursuingAvoided = (b.observation.threats ?? []).some(threat => threat.targeting_player === true && (
+      avoidedMobs.has(threat.prefab)
+      || (useRl && isSurfaceClockwork(b.observation, threat))
+      || (useRl && job.goal.type !== 'hunt' && !(caveScout && isRuinsThreat(threat))
+        && !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
+        && !canRlEngageThreat(b.observation, threat))
+    ));
     const continuingEscape = (job.goal.type === 'retreat' || job.emergency_retreat)
       && child?.verb === 'move_to' && !terminal.has(child.status)
       && safeRetreatRoute(b.observation, child.args, false, job.plan?.retreat_route);
