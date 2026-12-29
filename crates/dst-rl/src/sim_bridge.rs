@@ -227,10 +227,38 @@ fn is_verified_light_owner_prefab(prefab: &str) -> bool {
             | "coldfire"
             | "coldfirepit"
             | "nightlight"
+            | "pigtorch"
+            | "deluxe_firepit"
+            | "cotl_tabernacle_level1"
+            | "cotl_tabernacle_level2"
+            | "cotl_tabernacle_level3"
+            | "mushlight"
+            | "mushroom_light"
+            | "mushroom_light2"
+            | "dragonflyfurnace"
+            | "endothermic_fire"
+            | "endothermic_firepit"
+            | "minerhat"
+            | "molehat"
+            | "pumpkin_lantern"
+            | "yellowamulet"
+            | "redlantern"
+            | "lighter"
             | "starstaff_light"
             | "stafflight"
             | "staffcoldlight"
+            | "yellowstaff_light"
+            | "opalstaff_light"
+            | "wormlight_plant"
+            | "fireflies"
+            | "fissure"
+            | "fissure_lower"
+            | "nightmarefissure"
+            | "nightmarelight"
+            | "lava_pond"
     ) || prefab.starts_with("flower_cave")
+        || prefab.starts_with("mushtree_")
+        || prefab.starts_with("cavelight")
 }
 
 fn is_light_or_hazard_prefab(prefab: &str) -> bool {
@@ -617,10 +645,11 @@ pub fn extract_zero_cheat_view_with_memory(
     let mut local_obstacles = Vec::new();
     let mut witnessed_poi_set: BTreeSet<(u16, u16, String)> = BTreeSet::new();
 
-    // F-111 & F-113: Track own-GUID emitted light radii separately from co-located child-emitter
-    // inheritance (restricted strictly to verified light-owner prefabs whose child emitter sits
-    // within `<= 0.5u` of the parent, e.g. `lanternlight`/`torchfire`). Arbitrary mobs carrying an
-    // offset child emitter NEVER inherit child light or bypass `CanEntitySeeTarget` darkness checks.
+    // F-111, F-113 & F-115: Track own-GUID emitted light radii separately from co-located
+    // child-emitter inheritance (restricted strictly to verified light-owner prefabs whose child
+    // emitter sits within `<= 0.5u` AND genuinely illuminates the parent above the `0.01`
+    // visibility threshold, e.g. `lanternlight`/`torchfire`/`firefx_light`). Visibility itself is
+    // ALWAYS governed strictly by `ZeroCheatView::can_see_point(&st.lights, player_pos, pos)`.
     let mut own_light_radius: std::collections::HashMap<Guid, f32> =
         std::collections::HashMap::new();
     let mut owner_child_light_radius: std::collections::HashMap<Guid, f32> =
@@ -633,16 +662,19 @@ pub fn extract_zero_cheat_view_with_memory(
         if r <= 0.0 {
             continue;
         }
-        own_light_radius
-            .entry(em.guid)
-            .and_modify(|cur| *cur = cur.max(r))
-            .or_insert(r);
+        if em.luminance_at_dist(0.0) > 0.01 {
+            own_light_radius
+                .entry(em.guid)
+                .and_modify(|cur| *cur = cur.max(r))
+                .or_insert(r);
+        }
         if let Some(parent_guid) = st.entities.get(em.guid).and_then(|rec| rec.parent) {
             if let Some(parent_rec) = st.entities.get(parent_guid) {
                 if is_verified_light_owner_prefab(&parent_rec.prefab) {
                     let child_pos = st.entities.world_position(em.guid);
                     let parent_pos = st.entities.world_position(parent_guid);
-                    if child_pos.dist_sq(parent_pos) <= 0.25 {
+                    let d_xz = child_pos.dist_sq_xz(parent_pos).sqrt();
+                    if child_pos.dist_sq(parent_pos) <= 0.25 && em.luminance_at_dist(d_xz) > 0.01 {
                         owner_child_light_radius
                             .entry(parent_guid)
                             .and_modify(|cur| *cur = cur.max(r))
@@ -664,18 +696,15 @@ pub fn extract_zero_cheat_view_with_memory(
             continue;
         }
 
-        // Strict CanEntitySeeTarget darkness/vision check!
-        let can_see = ZeroCheatView::can_see_point(&st.lights, player_pos, pos);
-        let own_r = own_light_radius.get(&g).copied().unwrap_or(0.0);
-        let light_radius = own_r.max(owner_child_light_radius.get(&g).copied().unwrap_or(0.0));
-
-        // Only actual point illumination at `pos`, an own-GUID enabled emitter, or a co-located
-        // child light on a verified light-owner prefab exposes `g` (`F-113`).
-        let visible =
-            can_see || own_r > 0.5 || (is_verified_light_owner_prefab(&rec.prefab) && light_radius > 0.5);
+        // Strict CanEntitySeeTarget darkness/vision check — NO calculated_radius bypass (`F-113`)!
+        // Any genuinely lit entity (own emitter or co-located child light) illuminates `pos`
+        // directly in `st.lights` (`get_light_at_point(pos) > 0.01`).
+        let visible = ZeroCheatView::can_see_point(&st.lights, player_pos, pos);
         if !visible {
             continue;
         }
+        let own_r = own_light_radius.get(&g).copied().unwrap_or(0.0);
+        let light_radius = own_r.max(owner_child_light_radius.get(&g).copied().unwrap_or(0.0));
 
         let prefab = rec.prefab.clone();
         let vel = rec
@@ -836,7 +865,10 @@ pub fn extract_zero_cheat_view_with_memory(
             mobs.push(snap);
         } else if is_known_mob_prefab(&prefab) || (is_hostile && has_combat) {
             mobs.push(make_entity_snap());
-        } else if is_light_or_hazard_prefab(&prefab) || light_radius > 0.5 {
+        } else if is_light_or_hazard_prefab(&prefab)
+            || light_radius > 0.5
+            || (is_verified_light_owner_prefab(&prefab) && light_radius > 0.0)
+        {
             let hazard_radius = if light_radius > 0.0 || is_verified_light_owner_prefab(&prefab) {
                 // F-111: Preserve actual emitted light radius (`0.0` when emitter is disabled or
                 // absent) instead of falling back to `phys_radius.max(1.0)`, preventing unlit

@@ -6621,11 +6621,14 @@ fn test_f113_and_f114_r18_offset_child_emitter_darkness_and_unlit_torch_no_phant
     }
 
     // -------------------------------------------------------------------------
-    // Part 2 (F-113): Real Simulation zero-cheat regression — dark `spider` at `x = 10`
-    // carrying an offset child `LightEmitter` at local `x = +8` (`world x = 18`, radius `3`)
-    // remains dark at `x = 10` (`|18 - 10| = 8 > 3`) and MUST stay hidden from `ZeroCheatView`!
-    // Also verify a dark `lantern` at `x = 10` with a non-co-located child emitter (`local x = +8`)
-    // stays hidden, while a real co-located lit `lantern` stays visible!
+    // Part 2 (F-113 & F-116): Real Simulation zero-cheat regression —
+    // (a) dark `spider` at `(10,0,0)` with distant-offset child emitter (`local x=+10`, `r=3`),
+    // (b) dark unlit `lantern` at `(10,0,12)` with distant-offset child emitter (`local x=+10`, `r=3`),
+    // (c) dark unlit `lantern` at `(10,0,-12)` with dim blue near-offset child emitter
+    //     (`local x=+0.5`, `r=0.2`, `intensity=0.05`, `falloff=1.0`, `colour=(0,0,1)` ->
+    //     `calculated_radius ~ 0.7252`, yet actual luminance at parent is `~0.001236 <= 0.01`!),
+    // ALL THREE MUST stay hidden from `ZeroCheatView` (and after `refresh_world_sensors`),
+    // while a genuinely lit co-located `lantern` at `(-10,0,-10)` stays visible!
     // -------------------------------------------------------------------------
     let Some(zip_path) = find_scripts_zip() else {
         skip_or_fail_live("F-113 real-Simulation offset child emitter check: DST scripts.zip not found");
@@ -6636,11 +6639,12 @@ fn test_f113_and_f114_r18_offset_child_emitter_darkness_and_unlit_torch_no_phant
             .unwrap();
     sim.step_tick().unwrap();
 
-    // Switch world ambient light to pitch-black night (`0.0`), give player small personal light
-    // (`radius = 2.0`) so player at `(0,0,0)` does NOT illuminate `x = 10`, and attach an offset
-    // child emitter (`local x = +8`, `radius = 3.0`) to a dark `spider` at `x = 10` AND to a dark
-    // unlit `lantern` at `x = 10, z = 4`.
-    let (spider_guid, offset_lantern_guid, colocated_lantern_guid): (u32, u32, u32) = sim
+    let (spider_guid, offset_lantern_guid, dim_blue_lantern_guid, colocated_lantern_guid): (
+        u32,
+        u32,
+        u32,
+        u32,
+    ) = sim
         .host()
         .lua()
         .load(
@@ -6673,47 +6677,217 @@ fn test_f113_and_f114_r18_offset_child_emitter_darkness_and_unlit_torch_no_phant
             l2:SetIntensity(0.8)
             l2:Enable(true)
 
+            -- F-113 dim blue near-offset counterexample (`d_xz = 0.5`, `calc_radius ~ 0.7252`,
+            -- parent luminance `~0.001236 <= 0.01`): MUST stay hidden!
+            local lan_dim = SpawnPrefab("lantern")
+            lan_dim.Transform:SetPosition(10.0, 0.0, -12.0)
+            if lan_dim.components.machine and lan_dim.components.machine:IsOn() then
+                lan_dim.components.machine:TurnOff()
+            end
+            local ch_dim = CreateEntity()
+            ch_dim.entity:AddTransform()
+            ch_dim.entity:SetParent(lan_dim.entity)
+            ch_dim.Transform:SetPosition(0.5, 0.0, 0.0)
+            local l_dim = ch_dim.entity:AddLight()
+            l_dim:SetRadius(0.2)
+            l_dim:SetFalloff(1.0)
+            l_dim:SetIntensity(0.05)
+            l_dim:SetColour(0.0, 0.0, 1.0)
+            l_dim:Enable(true)
+
             local lan_lit = SpawnPrefab("lantern")
             lan_lit.Transform:SetPosition(-10.0, 0.0, -10.0)
             if lan_lit.components.machine and not lan_lit.components.machine:IsOn() then
                 lan_lit.components.machine:TurnOn()
             end
-            return sp.GUID, lan_off.GUID, lan_lit.GUID
+            return sp.GUID, lan_off.GUID, lan_dim.GUID, lan_lit.GUID
             "#,
         )
         .call(())
         .unwrap();
 
     sim.step_tick().unwrap();
-    // Enforce pitch-black ambient light directly in `LightWorld` so only actual emitters illuminate!
+    // F-116: Enforce pitch-black ambient light directly in `LightWorld` and verify actual
+    // post-tick darkness (`<= 0.01`, the exact `can_see_point` visibility threshold!) for all
+    // three dark parent entities using their post-tick world positions.
     {
         let mut st = sim.host().state().borrow_mut();
         st.lights.set_ambient_colour(0.0, 0.0, 0.0);
-        assert!(
-            st.lights.get_light_at_point(Vec3::new(10.0, 0.0, 0.0)) < 0.05,
-            "F-113 precondition: spider world pos (10,0,0) must actually be dark"
-        );
+        let p_pos = st.entities.world_position(pg);
+        for (name, g) in [
+            ("spider (10,0,0)", spider_guid),
+            ("offset lantern (10,0,12)", offset_lantern_guid),
+            ("dim blue near-offset lantern (10,0,-12)", dim_blue_lantern_guid),
+        ] {
+            let wpos = st.entities.world_position(Guid(g));
+            let lum = st.lights.get_light_at_point(wpos);
+            assert!(
+                lum <= 0.01 && !ZeroCheatView::can_see_point(&st.lights, p_pos, wpos),
+                "F-113/F-116 precondition: {name} at {wpos:?} must be dark (lum={lum} <= 0.01)"
+            );
+        }
     }
 
     let dark_view = extract_zero_cheat_view(&sim, pg).unwrap();
     assert!(
         !dark_view.mobs.iter().any(|m| m.guid == Guid(spider_guid)),
-        "F-113: dark spider at x=10 with offset child emitter at x=18 (r=3) MUST stay hidden!"
+        "F-113: dark spider at (10,0,0) with offset child emitter (+10u, r=3) MUST stay hidden!"
     );
     assert!(
         !dark_view.hazards.iter().any(|h| h.guid == Guid(offset_lantern_guid)),
-        "F-113: dark lantern at (10,0,4) with offset child emitter at (18,0,4) MUST stay hidden!"
+        "F-113: dark lantern at (10,0,12) with offset child emitter (+10u, r=3) MUST stay hidden!"
+    );
+    assert!(
+        !dark_view.hazards.iter().any(|h| h.guid == Guid(dim_blue_lantern_guid)),
+        "F-113: dark lantern at (10,0,-12) with dim blue near-offset child (+0.5u, lum<=0.01) MUST stay hidden!"
     );
     let lit_lan = dark_view
         .hazards
         .iter()
         .find(|h| h.guid == Guid(colocated_lantern_guid))
-        .expect("F-113: genuinely lit lantern with co-located lanternlight MUST remain visible");
+        .expect("F-113: genuinely lit lantern at (-10,0,-10) with co-located lanternlight MUST remain visible");
     assert!(
         lit_lan.radius > 2.0 && lit_lan.is_light_source,
         "F-113: lit lantern must preserve real co-located child light radius, got r={}",
         lit_lan.radius
     );
+
+    // Also verify `ZeroCheatView::refresh_world_sensors` has NO `self_lit` bypass for a dim dark
+    // lantern in `LightWorld`!
+    {
+        let st = sim.host().state().borrow();
+        let mut r_view = ZeroCheatView::default();
+        r_view.hazards.push(ClientHazardSnap {
+            guid: Guid(dim_blue_lantern_guid),
+            prefab: "lantern".to_owned(),
+            x: 10.0,
+            y: 0.0,
+            z: -12.0,
+            vx: 0.0,
+            vz: 0.0,
+            radius: 0.7252,
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: true,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        });
+        r_view.refresh_world_sensors(
+            ShardKind::Surface,
+            &st.map,
+            &st.roads,
+            &st.creep,
+            &st.lights,
+            &[],
+        );
+        assert!(
+            r_view.hazards.is_empty(),
+            "F-113: refresh_world_sensors must drop dark lantern at (10,0,-12) despite radius > 0.5"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Part 3 (F-115): Real Simulation `pigtorch` regression —
+    // (a) co-located active `firefx_light` child produces Combat kind-12 light & AG ambient light
+    //     illuminating a nearby chest in unmodified sibling `ag_lua_runtime.lua`,
+    // (b) disabled child emitter and distant-offset child emitter remain cleanly gated!
+    // -------------------------------------------------------------------------
+    {
+        sim.host().state().borrow_mut().lights.set_ambient_colour(1.0, 1.0, 1.0);
+        let (pt_lit_g, pt_off_g, pt_offset_g): (u32, u32, u32) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local function make_pigtorch(x, z, child_x, enable_light)
+                    local pt = CreateEntity()
+                    pt.prefab = "pigtorch"
+                    pt.entity:SetPrefabName("pigtorch")
+                    pt.entity:AddTransform()
+                    pt.entity:AddNetwork()
+                    pt.Transform:SetPosition(x, 0.0, z)
+                    local fx = CreateEntity()
+                    fx.prefab = "firefx_light"
+                    fx.entity:SetPrefabName("firefx_light")
+                    fx.entity:AddTransform()
+                    fx.entity:SetParent(pt.entity)
+                    fx.Transform:SetPosition(child_x, 0.0, 0.0)
+                    local l = fx.entity:AddLight()
+                    l:SetRadius(4.0)
+                    l:SetFalloff(0.7)
+                    l:SetIntensity(0.8)
+                    l:SetColour(1.0, 0.8, 0.5)
+                    l:Enable(enable_light)
+                    return pt.GUID
+                end
+                local g_lit = make_pigtorch(0.0, 0.0, 0.0, true)
+                local g_off = make_pigtorch(5.0, 0.0, 0.0, false)
+                local g_far = make_pigtorch(10.0, 0.0, 8.0, true)
+                return g_lit, g_off, g_far
+                "#,
+            )
+            .call(())
+            .unwrap();
+        sim.step_tick().unwrap();
+
+        let pt_view = extract_zero_cheat_view(&sim, pg).unwrap();
+        let pt_lit = pt_view
+            .hazards
+            .iter()
+            .find(|h| h.guid == Guid(pt_lit_g))
+            .expect("F-115: lit pigtorch with co-located active firefx_light MUST enter hazards");
+        assert!(
+            pt_lit.radius > 2.0 && pt_lit.is_light_source,
+            "F-115: lit pigtorch must inherit co-located firefx_light radius, got r={} lit={}",
+            pt_lit.radius,
+            pt_lit.is_light_source
+        );
+        assert!(
+            !pt_view.hazards.iter().any(|h| h.guid == Guid(pt_off_g)),
+            "F-115: disabled pigtorch must NOT enter hazards as a light source"
+        );
+        assert!(
+            !pt_view.hazards.iter().any(|h| h.guid == Guid(pt_offset_g)),
+            "F-115: pigtorch with distant-offset child emitter (+8u) must NOT inherit light radius"
+        );
+
+        // Verify Combat kind-12 light token (`obs[613+1] == 12.0`, `obs[613+9] == 1.0`)!
+        let mut c_probe = ZeroCheatView::default();
+        c_probe.world.sim_t = 1.0;
+        c_probe.world.tick = 30;
+        c_probe.hazards.push(pt_lit.clone());
+        let mut obs_c = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_c = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_c = [0u8; COMBAT_V2_VERB_ACTIONS];
+        c_probe.encode_combat_v2(&mut obs_c, &mut mm_c, &mut vm_c);
+        assert_eq!(obs_c[613], 1.0, "F-115: lit pigtorch present in Combat hazard slot 0");
+        assert_eq!(obs_c[613 + 1], 12.0, "F-115: lit pigtorch must classify as Combat kind 12");
+        assert_eq!(obs_c[613 + 9], 1.0, "F-115: lit pigtorch must report is_light_source=1");
+
+        // Verify AG ambient light illumination on a `(2,0,0)` chest in unmodified sibling Lua!
+        let mut ag_probe = ZeroCheatView::default();
+        ag_probe.world.sim_t = 1.0;
+        ag_probe.world.tick = 30;
+        ag_probe.player.in_light = false;
+        ag_probe.player.light_val = 0.0;
+        ag_probe.hazards.push(pt_lit.clone());
+        ag_probe.loot.push(ClientLootSnap {
+            guid: Guid(941),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+        if let Some((_, vm_l)) = eval_ag_lua("f115_lit_pigtorch_ag_ambient", &ag_probe) {
+            assert_eq!(
+                vm_l[17], 1,
+                "F-115: lit pigtorch must contribute AG ambient illumination to chest at (2,0,0)"
+            );
+        }
+    }
 
     // Also confirm end-to-end real Simulation unlit ground `torch` extraction (`F-114`):
     // `radius == 0.0, is_light_source == false` and zero phantom chest illumination in sibling Lua!

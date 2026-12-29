@@ -563,7 +563,7 @@ impl ZeroCheatView {
             if d2 > r2 {
                 return false;
             }
-            m.can_see = Self::can_see_point(lights, ppos, tpos) || m.light_radius > 0.5;
+            m.can_see = Self::can_see_point(lights, ppos, tpos);
             let restricted = m
                 .tags
                 .iter()
@@ -580,8 +580,7 @@ impl ZeroCheatView {
             if d2 > r2 {
                 return false;
             }
-            let self_lit = h.is_light_source && h.radius > 0.5;
-            h.can_see = Self::can_see_point(lights, ppos, Vec3::new(h.x, 0.0, h.z)) || self_lit;
+            h.can_see = Self::can_see_point(lights, ppos, Vec3::new(h.x, h.y, h.z));
             h.can_see
         });
         self.loot.retain_mut(|l| {
