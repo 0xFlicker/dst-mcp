@@ -5635,3 +5635,491 @@ fn test_f105_and_f106_r14_3d_mask_lua_rpc_parity_and_strict_snapshot_y_deseriali
         "F-106: expected missing field `y` error for ClientLootSnap, got: {err_l}"
     );
 }
+
+#[test]
+fn test_f107_f108_f109_r15_elevated_lua_mask_parity_torch_slots_and_multi_chest() {
+    let combat_rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/combat_lua_runtime.lua");
+    let ag_rt_path = sibling_dst_mcp_root().join("mod/scripts/dst_mcp/ag_lua_runtime.lua");
+
+    let assert_combat_lua_parity = |label: &str,
+                                    view: &ZeroCheatView,
+                                    obs_r: &[f32; COMBAT_V2_OBS_DIM],
+                                    vm_r: &[u8; COMBAT_V2_VERB_ACTIONS]| {
+        if !combat_rt_path.is_file() {
+            skip_or_fail_live("F-107 Combat Lua parity: sibling combat_lua_runtime.lua absent");
+            return;
+        }
+        let lua = create_isolated_client_lua().unwrap();
+        let rt_bytes = std::fs::read(&combat_rt_path).unwrap();
+        let rt_mod: mlua::Table = lua
+            .load(&rt_bytes)
+            .set_name("combat_lua_runtime.lua")
+            .set_mode(mlua::ChunkMode::Text)
+            .eval()
+            .unwrap();
+        let create_enc: mlua::Function = rt_mod.get("create_encoder").unwrap();
+        let opts = lua.create_table().unwrap();
+        opts.set("live_craft_guard", false).unwrap();
+        let enc: mlua::Table = create_enc.call((lua.globals(), opts)).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_combat_frame_json(&[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+            assert!(
+                (lv - f64::from(rv)).abs() < 1e-4,
+                "{label} Combat obs[{i}] mismatch: rust={rv} lua={lv}"
+            );
+        }
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+            assert_eq!(lv, rv, "{label} Combat vm[{i}] mismatch: rust={rv} lua={lv}");
+        }
+    };
+
+    let assert_ag_lua_parity = |label: &str,
+                                view: &ZeroCheatView,
+                                obs_r: &[f32; AG_V2_OBS_DIM],
+                                vm_r: &[u8; AG_V2_VERB_ACTIONS]| {
+        if !ag_rt_path.is_file() {
+            skip_or_fail_live("F-107/F-108/F-109 AG Lua parity: sibling ag_lua_runtime.lua absent");
+            return;
+        }
+        let lua = create_isolated_client_lua().unwrap();
+        let src = std::fs::read_to_string(&ag_rt_path).unwrap();
+        let rt: mlua::Table = lua
+            .load(&src)
+            .set_name("ag_lua_runtime.lua")
+            .eval()
+            .unwrap();
+        let create_enc: mlua::Function = rt.get("create_encoder").unwrap();
+        let enc: mlua::Table = create_enc.call(lua.globals()).unwrap();
+        let extract_fn: mlua::Function = enc.get("extract_frame").unwrap();
+        let fj = view.to_ag_frame_json(label, &[]);
+        let frame_lua = dst_rl::lua_policy::json_to_lua(&lua, &fj).unwrap();
+        let res: mlua::Table = extract_fn.call(frame_lua).unwrap();
+        let obs_l: mlua::Table = res.get("obs").unwrap();
+        let vm_l: mlua::Table = res.get("verb_mask").unwrap();
+        for (i, &rv) in obs_r.iter().enumerate() {
+            let lv: f64 = obs_l.raw_get(i + 1).unwrap();
+            assert!(
+                (lv - f64::from(rv)).abs() < 1e-4,
+                "{label} AG obs[{i}] mismatch: rust={rv} lua={lv}"
+            );
+        }
+        for (i, &rv) in vm_r.iter().enumerate() {
+            let lv: u8 = vm_l.raw_get(i + 1).unwrap();
+            assert_eq!(lv, rv, "{label} AG vm[{i}] mismatch: rust={rv} lua={lv}");
+        }
+    };
+
+    let make_haz = |guid: u32, prefab: &str, x: f32, y: f32, z: f32, r: f32, landed: bool| {
+        ClientHazardSnap {
+            guid: Guid(guid),
+            prefab: prefab.to_owned(),
+            x,
+            y,
+            z,
+            vx: 0.0,
+            vz: 0.0,
+            radius: r,
+            is_damaging: false,
+            is_light_source: true,
+            is_active_or_landed: landed,
+            is_interactable: true,
+            is_destructible: false,
+            can_see: true,
+        }
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. F-107 (Combat): Elevated `(3.5, 0.5, 0)` vs boundary `(3.5, 0.0, 0)`
+    //    lantern & torch — full 965-float obs, 44-verb mask (native == sibling Lua),
+    //    observable lighting preserved, AND actual `try_translate_combat_action` RPC parity!
+    // -------------------------------------------------------------------------
+    for (ly, expected_inter) in [(0.5_f32, false), (0.0_f32, true)] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.player.inv.free_slots = 10;
+        view.player.inv.bulb_cnt = 1;
+        view.hazards
+            .push(make_haz(701, "lantern", 3.5, ly, 0.0, 4.0, true));
+
+        let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+        view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        // Observable light source and position MUST remain intact even when elevated!
+        assert_eq!(obs_r[613], 1.0);
+        assert_eq!(obs_r[613 + 9], 1.0, "F-107: lantern is_light_source must stay 1");
+        assert_eq!(obs_r[613 + 10], f32::from(expected_inter));
+        assert_eq!(vm_r[combat_verb::PICKUP_LANTERN as usize], u8::from(expected_inter));
+        assert_eq!(vm_r[combat_verb::REFUEL_LANTERN as usize], u8::from(expected_inter));
+        assert_combat_lua_parity(&format!("f107_combat_lantern_y_{ly}"), &view, &obs_r, &vm_r);
+
+        let pick_rpcs =
+            try_translate_combat_action(0, combat_verb::PICKUP_LANTERN, None, None, &view).unwrap();
+        let has_pick = pick_rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, target: Some(g), .. } if action == "PICKUP" && *g == Guid(701)));
+        assert_eq!(has_pick, expected_inter);
+
+        let refuel_res =
+            try_translate_combat_action(0, combat_verb::REFUEL_LANTERN, None, None, &view);
+        if expected_inter {
+            let rpcs = refuel_res.expect("boundary grounded lantern refuel must succeed");
+            assert!(rpcs.iter().any(|r| matches!(
+                r,
+                ClientRpc::ControllerUseItemOnSceneFromInvTile { action, target: Some(g), .. }
+                if action == "ADDFUEL" && *g == Guid(701)
+            )));
+        } else {
+            assert!(
+                refuel_res.is_err(),
+                "F-107: elevated (3.5,0.5,0) lantern refuel must be rejected (and masked 0 in both native & Lua)"
+            );
+        }
+    }
+
+    for (ty, expected_inter) in [(0.5_f32, false), (0.0_f32, true)] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.player.inv.free_slots = 10;
+        view.hazards
+            .push(make_haz(702, "torch", 3.5, ty, 0.0, 3.0, true));
+
+        let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+        let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+        view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(obs_r[613 + 9], 1.0, "F-107: Combat torch light source preserved");
+        assert_eq!(obs_r[613 + 10], f32::from(expected_inter));
+        assert_eq!(vm_r[combat_verb::PICKUP_TORCH as usize], u8::from(expected_inter));
+        assert_combat_lua_parity(&format!("f107_combat_torch_y_{ty}"), &view, &obs_r, &vm_r);
+
+        let pick_rpcs =
+            try_translate_combat_action(0, combat_verb::PICKUP_TORCH, None, None, &view).unwrap();
+        let has_pick = pick_rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, target: Some(g), .. } if action == "PICKUP" && *g == Guid(702)));
+        assert_eq!(has_pick, expected_inter);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. F-107 (AG): Elevated vs boundary ground lantern (including light preservation
+    //    and multi-lantern elevated+grounded selection), ground torch, and chest!
+    // -------------------------------------------------------------------------
+    for (ly, expected_inter) in [(2.0_f32, false), (0.0_f32, true)] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.player.inv.bulb_cnt = 1;
+        // Exact binary `3.1875 <= 3.2`: `(3.1875, 2.0, 0)` has d2_3d = 14.16 > 12.25; `(3.1875, 0, 0)` has d2_3d = 10.16 <= 12.25.
+        view.hazards
+            .push(make_haz(711, "lantern", 3.1875, ly, 0.0, 4.0, true));
+        // Also place a grounded chest at `(2.0, 0, 0)` illuminated ONLY by the ground lantern!
+        // Even when the lantern is elevated, its light circle MUST still illuminate the chest in Lua!
+        view.loot.push(ClientLootSnap {
+            guid: Guid(712),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(obs_r[147], 1.0, "F-107: AG lantern position obs preserved");
+        assert_eq!(vm_r[8], u8::from(expected_inter), "F-107: AG PICKUP_LANTERN mask");
+        assert_eq!(vm_r[13], u8::from(expected_inter), "F-107: AG REFUEL mask");
+        assert_eq!(vm_r[17], 1, "F-107: chest illuminated by elevated lantern remains openable");
+        assert_ag_lua_parity(&format!("f107_ag_lantern_y_{ly}"), &view, &obs_r, &vm_r);
+
+        let pick_rpcs = try_translate_ag_action(0, 8, &view).unwrap();
+        let has_pick = pick_rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, target: Some(g), .. } if action == "PICKUP" && *g == Guid(711)));
+        assert_eq!(has_pick, expected_inter);
+
+        let refuel_res = try_translate_ag_action(0, 13, &view);
+        assert_eq!(refuel_res.is_ok(), expected_inter);
+    }
+
+    // Multi-lantern AG: nearer elevated `(2.0, 3.0, 0)` + farther grounded `(3.0, 0.0, 0)` needing fuel.
+    {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.player.inv.bulb_cnt = 1;
+        view.hazards
+            .push(make_haz(715, "lantern", 2.0, 3.0, 0.0, 4.0, true));
+        view.hazards
+            .push(make_haz(716, "lantern", 3.0, 0.0, 0.0, 4.0, true));
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert!((obs_r[148] - 3.0 / 25.0).abs() < 1e-5, "F-107: primary lantern skips elevated");
+        assert_eq!(vm_r[8], 1);
+        assert_eq!(vm_r[13], 1);
+        assert_ag_lua_parity("f107_ag_multi_lantern", &view, &obs_r, &vm_r);
+        let refuel_rpcs = try_translate_ag_action(0, 13, &view).unwrap();
+        assert!(refuel_rpcs.iter().any(|r| matches!(
+            r,
+            ClientRpc::ControllerUseItemOnSceneFromInvTile { action, target: Some(g), .. }
+            if action == "ADDFUEL" && *g == Guid(716)
+        )));
+    }
+
+    // AG Torch elevated `(3.1875, 2.0, 0)` vs boundary `(3.1875, 0.0, 0)`
+    for (ty, expected_inter) in [(2.0_f32, false), (0.0_f32, true)] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.hazards
+            .push(make_haz(721, "torch", 3.1875, ty, 0.0, 3.0, true));
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(obs_r[156], 1.0, "F-107: AG torch position preserved");
+        assert_eq!(vm_r[15], u8::from(expected_inter));
+        assert_ag_lua_parity(&format!("f107_ag_torch_y_{ty}"), &view, &obs_r, &vm_r);
+
+        let pick_rpcs = try_translate_ag_action(0, 15, &view).unwrap();
+        let has_pick = pick_rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, target: Some(g), .. } if action == "PICKUP" && *g == Guid(721)));
+        assert_eq!(has_pick, expected_inter);
+    }
+
+    // AG Chest elevated `(2.5, 3.0, 0)` vs boundary `(2.8, 0.0, 0)`
+    for (cx, cy, expected_open) in [(2.5_f32, 3.0_f32, false), (2.8_f32, 0.0_f32, true)] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.player.hands = Some("lantern".to_owned());
+        view.player.hands_pct = 0.8;
+        view.player.inv.has_lantern_carried = true;
+        view.player.inv.lantern_pct = 0.8;
+        view.loot.push(ClientLootSnap {
+            guid: Guid(731),
+            prefab: "minotaurchest".to_owned(),
+            x: cx,
+            y: cy,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(vm_r[17], u8::from(expected_open));
+        assert_ag_lua_parity(&format!("f107_ag_chest_{cx}_{cy}"), &view, &obs_r, &vm_r);
+
+        let chest_rpcs = try_translate_ag_action(0, 17, &view).unwrap();
+        let has_rummage = chest_rpcs
+            .iter()
+            .any(|r| matches!(r, ClientRpc::LeftClick { action, target: Some(g), .. } if action == "RUMMAGE" && *g == Guid(731)));
+        assert_eq!(has_rummage, expected_open);
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. F-108 (AG 5-torch slot cap): 4 nearer airborne torches (`1.0..1.6u`) +
+    //    1 landed 5th torch (`2.0u`) MUST disable verb 15 across native, Lua, AND RPC!
+    // -------------------------------------------------------------------------
+    {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        for (idx, x) in [1.0_f32, 1.2, 1.4, 1.6].into_iter().enumerate() {
+            view.hazards
+                .push(make_haz(740 + idx as u32, "torch", x, 0.2, 0.0, 3.0, false));
+        }
+        view.hazards
+            .push(make_haz(744, "torch", 2.0, 0.0, 0.0, 3.0, true));
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(vm_r[15], 0, "F-108: 5th landed torch outside 4 encoded slots must disable verb 15");
+        assert_ag_lua_parity("f108_ag_5_torches_blocked", &view, &obs_r, &vm_r);
+        let rpcs = try_translate_ag_action(0, 15, &view).unwrap();
+        assert!(
+            !rpcs.iter().any(|r| matches!(r, ClientRpc::LeftClick { action, .. } if action == "PICKUP")),
+            "F-108: RPC verb 15 must NOT pick up 5th torch outside 4 encoded slots"
+        );
+
+        // Moving the landed torch into the top 4 slots (`0.5u`) enables native, Lua, AND RPC!
+        view.hazards.last_mut().unwrap().x = 0.5;
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+        assert_eq!(vm_r[15], 1, "F-108: landed torch inside 4 encoded slots enables verb 15");
+        assert_ag_lua_parity("f108_ag_5_torches_eligible", &view, &obs_r, &vm_r);
+        let rpcs_ok = try_translate_ag_action(0, 15, &view).unwrap();
+        assert!(rpcs_ok.iter().any(|r| matches!(
+            r,
+            ClientRpc::LeftClick { action, target: Some(g), .. }
+            if action == "PICKUP" && *g == Guid(744)
+        )));
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. F-109 (AG multi-chest): Reversed order `(5,0,0)` before `(2,0,0)` —
+    //    both unobstructed AND tentacle-obstructed, plus distant-only reversal!
+    // -------------------------------------------------------------------------
+    for obstruct_near_chest in [false, true] {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.player.hands = Some("lantern".to_owned());
+        view.player.hands_pct = 0.8;
+        view.player.inv.has_lantern_carried = true;
+        view.player.inv.lantern_pct = 0.8;
+        // Reversed input order: distant `(5, 0, 0)` listed BEFORE reachable `(2, 0, 0)`!
+        view.loot.push(ClientLootSnap {
+            guid: Guid(751),
+            prefab: "minotaurchest".to_owned(),
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+        view.loot.push(ClientLootSnap {
+            guid: Guid(752),
+            prefab: "minotaurchest".to_owned(),
+            x: 2.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+        if obstruct_near_chest {
+            view.tentacles.push(ClientEntitySnap {
+                guid: Guid(753),
+                prefab: "bigshadowtentacle".to_owned(),
+                x: 2.5,
+                y: 0.0,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                rot_rad: 0.0,
+                phys_radius: 0.5,
+                anim: "atk_loop".to_owned(),
+                anim_frame: 2,
+                tags: vec!["hostile".to_owned()],
+                light_radius: 0.0,
+                is_hostile: true,
+                is_targeting_player: true,
+                is_attacking: true,
+                is_burning: false,
+                is_sleeping: false,
+                is_dead: false,
+                can_see: true,
+                can_attack: false,
+            });
+        }
+
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+
+        assert_eq!(obs_r[190], 1.0);
+        assert!(
+            (obs_r[191] - 2.0 / 25.0).abs() < 1e-5,
+            "F-109: reversed multi-chest must deterministically select (2,0,0)"
+        );
+        assert_eq!(obs_r[193], f32::from(!obstruct_near_chest));
+        assert_eq!(vm_r[17], u8::from(!obstruct_near_chest));
+        assert_ag_lua_parity(
+            if obstruct_near_chest {
+                "f109_ag_multichest_obstructed"
+            } else {
+                "f109_ag_multichest_clear"
+            },
+            &view,
+            &obs_r,
+            &vm_r,
+        );
+        if !obstruct_near_chest {
+            let rpcs = try_translate_ag_action(0, 17, &view).unwrap();
+            assert!(rpcs.iter().any(|r| matches!(
+                r,
+                ClientRpc::LeftClick { action, target: Some(g), .. }
+                if action == "RUMMAGE" && *g == Guid(752)
+            )));
+        }
+    }
+
+    // Distant-only reversed multi-chest `(10, 0, 0)` before `(5, 0, 0)` selects `(5, 0, 0)` cleanly!
+    {
+        let mut view = ZeroCheatView::default();
+        view.world.sim_t = 1.0;
+        view.world.tick = 30;
+        view.player.in_light = true;
+        view.player.light_val = 0.8;
+        view.loot.push(ClientLootSnap {
+            guid: Guid(761),
+            prefab: "minotaurchest".to_owned(),
+            x: 10.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+        view.loot.push(ClientLootSnap {
+            guid: Guid(762),
+            prefab: "minotaurchest".to_owned(),
+            x: 5.0,
+            y: 0.0,
+            z: 0.0,
+            stack_size: 1,
+            can_see: true,
+        });
+        let mut obs_r = [0.0f32; AG_V2_OBS_DIM];
+        let mut mm_r = [0u8; AG_V2_MOVE_ACTIONS];
+        let mut vm_r = [0u8; AG_V2_VERB_ACTIONS];
+        view.encode_ag_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+        assert!((obs_r[191] - 5.0 / 25.0).abs() < 1e-5);
+        assert_eq!(vm_r[17], 0);
+        assert_ag_lua_parity("f109_ag_distant_multichest", &view, &obs_r, &vm_r);
+    }
+}

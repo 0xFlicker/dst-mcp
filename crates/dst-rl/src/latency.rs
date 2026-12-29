@@ -877,7 +877,7 @@ fn translate_ag_action_inner(
             });
         }
         15 => {
-            if let Some(l) = view.resolve_pickup_hazard("torch", 3.2_f64, 3.5_f32, true) {
+            if let Some(l) = view.resolve_ag_torch_pickup() {
                 let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),

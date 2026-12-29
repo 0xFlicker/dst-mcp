@@ -706,15 +706,49 @@ impl ZeroCheatView {
         };
 
         if primary_only {
-            landed_lanterns
-                .first()
-                .and_then(|&(h, d)| needs_fuel(h, d).then_some(Some(h.guid)))
+            self.ag_primary_ground_lantern()
+                .and_then(|(h, d, prim_vis)| (prim_vis && needs_fuel(h, d)).then_some(Some(h.guid)))
         } else {
             landed_lanterns
                 .into_iter()
                 .find(|&(h, d)| needs_fuel(h, d))
                 .map(|(h, _)| Some(h.guid))
         }
+    }
+
+    /// Canonical AG primary ground lantern (`obs[147..150]` & primary refuel candidate),
+    /// returning `(lantern, dist_xz, prim_is_vis)` matching `ag_lua_runtime.lua:1931-1953,2195-2222`
+    /// while marking lanterns inside `<= 3.2u` XZ yet outside the `3.5u` 3D `FindEntities` sphere
+    /// as non-interactable (`vis = false`, preserving light emission and position fallback) (`F-107`).
+    pub(crate) fn ag_primary_ground_lantern(&self) -> Option<(&ClientHazardSnap, f64, bool)> {
+        let p = &self.player;
+        let px = f64::from(p.x);
+        let pz = f64::from(p.z);
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r35_sq = 3.5_f32 * 3.5_f32;
+        let mut landed: Vec<(&ClientHazardSnap, f64, bool)> = self
+            .hazards
+            .iter()
+            .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
+            .map(|h| {
+                let dx = f64::from(h.x) - px;
+                let dz = f64::from(h.z) - pz;
+                let d = (dx * dx + dz * dz).sqrt();
+                let d2_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
+                let vis_inter = !(d <= 3.2_f64 && d2_3d > r35_sq);
+                (h, d, vis_inter)
+            })
+            .collect();
+        landed.sort_by(|(a, da, _), (b, db, _)| {
+            let rda = (da * 1e6 + 0.5).floor() as i64;
+            let rdb = (db * 1e6 + 0.5).floor() as i64;
+            rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
+        });
+        landed
+            .iter()
+            .copied()
+            .find(|&(_, _, vis)| vis)
+            .or_else(|| landed.first().copied())
     }
 
     /// Canonical `combat_v2` attack eligibility predicate shared by the encoder verb mask and
@@ -977,6 +1011,67 @@ impl ZeroCheatView {
         select_nearest_with_d2_tiebreak(&candidates, |h| h.guid.0)
     }
 
+    /// Canonical top-4 encoded AG ground torches (`obs[156..172]`), returning
+    /// `(torch, dist_xz, effective_landed)` sorted stably by `f64` XZ distance matching
+    /// `ag_lua_runtime.lua:2094-2115` (`F-107`, `F-108`).
+    ///
+    /// Torches inside `<= 3.2u` XZ yet outside the `3.5u` 3D `FindEntities` sphere report
+    /// `effective_landed = false` so observable light & position remain while pickup eligibility
+    /// matches `resolve_ag_torch_pickup` and unmodified sibling Lua 1:1.
+    pub(crate) fn ag_encoded_ground_torches(&self) -> Vec<(&ClientHazardSnap, f64, bool)> {
+        let p = &self.player;
+        let px_f64 = f64::from(p.x);
+        let pz_f64 = f64::from(p.z);
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r35_sq = 3.5_f32 * 3.5_f32;
+        let mut torches: Vec<(&ClientHazardSnap, f64, bool)> = self
+            .hazards
+            .iter()
+            .filter(|h| h.can_see && h.prefab == "torch")
+            .map(|h| {
+                let dx = f64::from(h.x) - px_f64;
+                let dz = f64::from(h.z) - pz_f64;
+                let d = (dx * dx + dz * dz).sqrt();
+                let d2_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
+                let eff_landed = h.is_active_or_landed && !(d <= 3.2_f64 && d2_3d > r35_sq);
+                (h, d, eff_landed)
+            })
+            .collect();
+        torches.sort_by(|(_, da, _), (_, db, _)| da.total_cmp(db));
+        torches.truncate(4);
+        torches
+    }
+
+    /// Resolves the canonical AG ground torch pickup target (`verb 15`) restricted strictly to
+    /// the 4 encoded torch slots (`ag_lua_runtime.lua:2106-2111`, `F-108`) while preserving
+    /// 3D `FindEntities` traversal order + `1e-6` sequential tie-breaking (`F-100`).
+    pub fn resolve_ag_torch_pickup(&self) -> Option<&ClientHazardSnap> {
+        let encoded = self.ag_encoded_ground_torches();
+        let slot_guids: HashSet<Guid> = encoded.iter().map(|(h, _, _)| h.guid).collect();
+        if slot_guids.is_empty() {
+            return None;
+        }
+        let p = &self.player;
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r32_sq = 3.5_f32 * 3.5_f32;
+        let candidates: Vec<(&ClientHazardSnap, f32, f64)> = self
+            .hazards
+            .iter()
+            .filter(|h| {
+                h.can_see
+                    && h.prefab == "torch"
+                    && h.is_active_or_landed
+                    && slot_guids.contains(&h.guid)
+            })
+            .filter_map(|h| {
+                let d2_f32 = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
+                let d2_f64 = dist_sq_xz_f64(h.x, h.z, p.x, p.z);
+                (d2_f32 <= r32_sq && d2_f64.sqrt() <= 3.2_f64).then_some((h, d2_f32, d2_f64))
+            })
+            .collect();
+        select_nearest_with_d2_tiebreak(&candidates, |h| h.guid.0)
+    }
+
     /// Resolves a visible `minotaurchest` within `<= 2.8u` (`f64` XZ) and `3.5u` (`f32` 3D query
     /// radius, matching `ag_host.lua:1166`) using the shared sequential selector (`F-098`, `F-100`).
     pub fn resolve_ag_chest(&self) -> Option<&ClientLootSnap> {
@@ -991,6 +1086,34 @@ impl ZeroCheatView {
                 let d2_f32 = Vec3::new(l.x, l.y, l.z).dist_sq(p_center);
                 let d2_f64 = dist_sq_xz_f64(l.x, l.z, p.x, p.z);
                 (d2_f32 <= r32_sq && d2_f64.sqrt() <= 2.8_f64).then_some((l, d2_f32, d2_f64))
+            })
+            .collect();
+        select_nearest_with_d2_tiebreak(&candidates, |l| l.guid.0)
+    }
+
+    /// Canonical AG `minotaurchest` shared identically by [`AgV2ObsTracker`],
+    /// [`ZeroCheatView::to_ag_frame_json`], and RPC verb `17` (`F-107`, `F-109`).
+    ///
+    /// Prefers an interactable chest via [`ZeroCheatView::resolve_ag_chest`]; otherwise selects
+    /// the nearest visible distant chest (excluding elevated unreachable chests inside `<= 2.8u`
+    /// XZ yet outside the `3.5u` 3D query sphere so unmodified sibling `ag_lua_runtime.lua`
+    /// never enables verb `17` for an unreachable elevated chest).
+    pub(crate) fn canonical_ag_chest(&self) -> Option<&ClientLootSnap> {
+        if let Some(ch) = self.resolve_ag_chest() {
+            return Some(ch);
+        }
+        let p = &self.player;
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r32_sq = 3.5_f32 * 3.5_f32;
+        let candidates: Vec<(&ClientLootSnap, f32, f64)> = self
+            .loot
+            .iter()
+            .filter(|l| l.can_see && l.prefab == "minotaurchest")
+            .filter_map(|l| {
+                let d2_f32 = Vec3::new(l.x, l.y, l.z).dist_sq(p_center);
+                let d2_f64 = dist_sq_xz_f64(l.x, l.z, p.x, p.z);
+                let elevated_unreachable = d2_f64.sqrt() <= 2.8_f64 && d2_f32 > r32_sq;
+                (!elevated_unreachable).then_some((l, d2_f32, d2_f64))
             })
             .collect();
         select_nearest_with_d2_tiebreak(&candidates, |l| l.guid.0)
@@ -1166,11 +1289,24 @@ impl ZeroCheatView {
             })
             .collect();
 
+        // F-107: Align Combat ground lantern (`can_see`) & torch (`is_active_or_landed`) pickup /
+        // refuel eligibility with the `3.5u` 3D `FindEntities` sphere while preserving light
+        // emission (`is_light_source` / `lights_rays`) and hazard position tokens in sibling Lua.
+        let p_center = Vec3::new(p.x, 0.0, p.z);
+        let r35_sq = 3.5_f32 * 3.5_f32;
         let hazards: Vec<Value> = self
             .hazards
             .iter()
             .filter(|h| h.can_see)
             .map(|h| {
+                let d_xz = dist_xz_f64(h.x, h.z, p.x, p.z);
+                let d2_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
+                let elevated_out_of_3d = d_xz <= 3.5_f64 && d2_3d > r35_sq;
+                let lua_can_see = !(h.prefab == "lantern" && elevated_out_of_3d);
+                let lua_active_or_landed =
+                    h.is_active_or_landed && !(h.prefab == "torch" && elevated_out_of_3d);
+                let lua_interactable = h.is_interactable
+                    && !((h.prefab == "lantern" || h.prefab == "torch") && elevated_out_of_3d);
                 json!({
                     "id": h.guid.0.to_string(),
                     "prefab": h.prefab,
@@ -1181,10 +1317,10 @@ impl ZeroCheatView {
                     "r": h.radius,
                     "is_damaging": h.is_damaging,
                     "is_light_source": h.is_light_source,
-                    "is_active_or_landed": h.is_active_or_landed,
-                    "is_interactable": h.is_interactable,
+                    "is_active_or_landed": lua_active_or_landed,
+                    "is_interactable": lua_interactable,
                     "is_destructible": h.is_destructible,
-                    "can_see": h.can_see,
+                    "can_see": lua_can_see,
                 })
             })
             .collect();
@@ -1412,7 +1548,11 @@ impl ZeroCheatView {
             })
             .collect();
 
-        // F-013: Only landed ground lanterns are ground light fixtures in `ag_lua_runtime.lua`.
+        // F-013 & F-107: Only landed ground lanterns are ground light fixtures in `ag_lua_runtime.lua`.
+        // Gate elevated ground lanterns (`vis: false`) and elevated ground torches (`landed: false`)
+        // inside `<= 3.2u` XZ yet outside the `3.5u` 3D `FindEntities` sphere so lighting & entity
+        // positions stay observable while Lua masks match native encoders & RPC selectors 1:1.
+        let r35_sq = 3.5_f32 * 3.5_f32;
         let lights: Vec<Value> = self
             .hazards
             .iter()
@@ -1425,31 +1565,48 @@ impl ZeroCheatView {
                         || h.prefab.starts_with("flower_cave"))
             })
             .map(|h| {
+                let d_xz = dist_xz_f64(h.x, h.z, p.x, p.z);
+                let d2_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center);
+                let elevated_out_of_3d = d_xz <= 3.2_f64 && d2_3d > r35_sq;
+                let lua_vis = !(h.prefab == "lantern" && elevated_out_of_3d);
+                let lua_landed =
+                    h.is_active_or_landed && !(h.prefab == "torch" && elevated_out_of_3d);
                 json!({
                     "id": h.guid.0.to_string(),
                     "prefab": h.prefab,
                     "x": h.x,
                     "z": h.z,
                     "r": h.radius,
-                    "vis": h.can_see,
-                    "landed": h.is_active_or_landed,
+                    "vis": lua_vis,
+                    "landed": lua_landed,
                 })
             })
             .collect();
 
-        let loot: Vec<Value> = self
+        // F-107 & F-109: Emit the single canonical AG `minotaurchest` first (excluding elevated
+        // unreachable chests inside `<= 2.8u` XZ yet outside `3.5u` 3D) before non-chest loot so
+        // `ag_lua_runtime.lua:2149-2161` matches `AgV2ObsTracker` and RPC verb 17 deterministically.
+        let mut loot: Vec<Value> = Vec::new();
+        if let Some(ch) = self.canonical_ag_chest() {
+            loot.push(json!({
+                "id": ch.guid.0.to_string(),
+                "prefab": ch.prefab,
+                "x": ch.x,
+                "z": ch.z,
+            }));
+        }
+        for l in self
             .loot
             .iter()
-            .filter(|l| l.can_see)
-            .map(|l| {
-                json!({
-                    "id": l.guid.0.to_string(),
-                    "prefab": l.prefab,
-                    "x": l.x,
-                    "z": l.z,
-                })
-            })
-            .collect();
+            .filter(|l| l.can_see && l.prefab != "minotaurchest")
+        {
+            loot.push(json!({
+                "id": l.guid.0.to_string(),
+                "prefab": l.prefab,
+                "x": l.x,
+                "z": l.z,
+            }));
+        }
 
         let dropperwebs: Vec<Value> = self
             .hazards
@@ -2028,6 +2185,7 @@ impl CombatV2ObsTracker {
             is_damaging: bool,
             is_light_source: bool,
             is_active_or_landed: bool,
+            can_see: bool,
             is_destructible: bool,
         }
 
@@ -2103,6 +2261,7 @@ impl CombatV2ObsTracker {
                         is_damaging: true,
                         is_light_source: false,
                         is_active_or_landed: u_anim == 3,
+                        can_see: true,
                         is_destructible: false,
                     });
                 }
@@ -2127,6 +2286,7 @@ impl CombatV2ObsTracker {
                     is_damaging: true,
                     is_light_source: true,
                     is_active_or_landed: true,
+                    can_see: true,
                     is_destructible: false,
                 });
             }
@@ -2186,6 +2346,9 @@ impl CombatV2ObsTracker {
                 h.is_light_source
             };
             let within_pickup_3d = Vec3::new(h.x, h.y, h.z).dist_sq(p_center_3d) <= r35_sq;
+            let elevated_out_of_3d = d_f64 <= 3.5_f64 && !within_pickup_3d;
+            let eff_can_see = !(kid == 10 && elevated_out_of_3d);
+            let eff_active_or_landed = h.is_active_or_landed && !(kid == 11 && elevated_out_of_3d);
             haz_recs.push(CombatHazardEntry {
                 id: h.guid.0.to_string(),
                 kid,
@@ -2199,7 +2362,8 @@ impl CombatV2ObsTracker {
                 radius: h.radius,
                 is_damaging: h.is_damaging,
                 is_light_source: is_light,
-                is_active_or_landed: h.is_active_or_landed,
+                is_active_or_landed: eff_active_or_landed,
+                can_see: eff_can_see,
                 is_destructible: h.is_destructible,
             });
         }
@@ -2260,7 +2424,7 @@ impl CombatV2ObsTracker {
             out_obs[b + 10] = f32::from(is_inter);
             out_obs[b + 11] = f32::from(h.is_active_or_landed);
             out_obs[b + 12] = (age_secs / 5.0).clamp(0.0, 2.0);
-            out_obs[b + 13] = 1.0; // can_see (pre-filtered!)
+            out_obs[b + 13] = f32::from(h.can_see);
             out_obs[b + 14] = f32::from(h.is_destructible);
             out_obs[b + 15] = 0.0;
         }
@@ -2784,25 +2948,10 @@ impl AgV2ObsTracker {
             out_obs[base + 3] = f32::from(t_atk);
         }
 
-        // 6. Lights (`147..156`): nearest landed visible ground lantern (`147..150`) + 2 flower_cave* (`150..156`)
+        // 6. Lights (`147..156`): primary landed ground lantern (`147..150`) + 2 flower_cave* (`150..156`)
         let px_f64 = f64::from(p.x);
         let pz_f64 = f64::from(p.z);
-        let mut lanterns: Vec<(&ClientHazardSnap, f64)> = view
-            .hazards
-            .iter()
-            .filter(|h| h.can_see && h.prefab == "lantern" && h.is_active_or_landed)
-            .map(|h| {
-                let dx = f64::from(h.x) - px_f64;
-                let dz = f64::from(h.z) - pz_f64;
-                (h, (dx * dx + dz * dz).sqrt())
-            })
-            .collect();
-        lanterns.sort_by(|(a, da), (b, db)| {
-            let rda = (da * 1e6 + 0.5).floor() as i64;
-            let rdb = (db * 1e6 + 0.5).floor() as i64;
-            rda.cmp(&rdb).then_with(|| a.guid.0.cmp(&b.guid.0))
-        });
-        if let Some(&(l, _)) = lanterns.first() {
+        if let Some((l, _, _)) = view.ag_primary_ground_lantern() {
             out_obs[147] = 1.0;
             out_obs[148] = (l.x - p.x) / 25.0;
             out_obs[149] = (l.z - p.z) / 25.0;
@@ -2827,32 +2976,20 @@ impl AgV2ObsTracker {
             out_obs[base + 2] = vis_r / 10.0;
         }
 
-        // 7. Ground torches K=4 × 4 (`156..172`)
-        let mut torches: Vec<(&ClientHazardSnap, f64)> = view
-            .hazards
-            .iter()
-            .filter(|h| h.can_see && h.prefab == "torch")
-            .map(|h| {
-                let dx = f64::from(h.x) - px_f64;
-                let dz = f64::from(h.z) - pz_f64;
-                (h, (dx * dx + dz * dz).sqrt())
-            })
-            .collect();
-        torches.sort_by(|(_, da), (_, db)| da.total_cmp(db));
-        for (slot, &(tc, _)) in torches.iter().take(4).enumerate() {
+        // 7. Ground torches K=4 × 4 (`156..172`) — F-107 & F-108: share top-4 encoded slots
+        // with `resolve_ag_torch_pickup` and sibling `ag_lua_runtime.lua:2106-2115`.
+        let encoded_torches = view.ag_encoded_ground_torches();
+        for (slot, &(tc, _, eff_landed)) in encoded_torches.iter().enumerate() {
             let base = 156 + slot * 4;
             out_obs[base] = 1.0;
             out_obs[base + 1] = (tc.x - p.x) / 25.0;
             out_obs[base + 2] = (tc.z - p.z) / 25.0;
-            out_obs[base + 3] = f32::from(tc.is_active_or_landed);
+            out_obs[base + 3] = f32::from(eff_landed);
         }
 
-        // 9. Arena objectives (`190..196`): visible minotaurchest + dropperweb distance
+        // 9. Arena objectives (`190..196`): canonical minotaurchest + dropperweb distance (`F-107`, `F-109`)
         let mut can_open_chest = false;
-        if let Some(chest) = view
-            .resolve_ag_chest()
-            .or_else(|| view.loot.iter().find(|l| l.can_see && l.prefab == "minotaurchest"))
-        {
+        if let Some(chest) = view.canonical_ag_chest() {
             let chest_clear = te_recs
                 .iter()
                 .all(|(tn, _)| dist_xz_f64(tn.x, tn.z, chest.x, chest.z) > 4.0_f64);
@@ -2860,7 +2997,7 @@ impl AgV2ObsTracker {
             out_obs[191] = (chest.x - p.x) / 25.0;
             out_obs[192] = (chest.z - p.z) / 25.0;
             out_obs[193] = f32::from(chest_clear);
-            if chest_clear && view.resolve_ag_chest().is_some() {
+            if chest_clear && view.resolve_ag_chest().is_some_and(|c| c.guid == chest.guid) {
                 can_open_chest = true;
             }
         }
@@ -2876,13 +3013,12 @@ impl AgV2ObsTracker {
         // Exact canonical 18-verb mask (`ag_lua_runtime.lua` lines 2240..2325)
         let can_inv = !p_busy;
         let can_item = !p_busy && !p.attacking;
-        // F-105: Share exact 3D + XZ pickup gates with `resolve_pickup_hazard`.
+        // F-105 & F-108: Share exact 3D + XZ pickup gates with `resolve_pickup_hazard` and
+        // 4-slot-restricted `resolve_ag_torch_pickup`.
         let near_gl = view
             .resolve_pickup_hazard("lantern", 3.2_f64, 3.5_f32, true)
             .is_some();
-        let has_near_torch = view
-            .resolve_pickup_hazard("torch", 3.2_f64, 3.5_f32, true)
-            .is_some();
+        let has_near_torch = view.resolve_ag_torch_pickup().is_some();
         let rope_cnt: u32 = p
             .inv
             .items
