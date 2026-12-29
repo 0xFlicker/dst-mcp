@@ -6104,3 +6104,28 @@ test('RL combat planner never proactively engages surface clockworks or unarmore
   assert.notEqual(passagePlan.command?.verb, 'work', 'strategicView must not blind planSurvival to a tallbird next to rock2');
   assert.notEqual(passagePlan.command?.verb, 'harvest', 'strategicView must not blind planSurvival to a tallbird next to seeds');
 });
+
+test('caves find_poi refuels carried lantern and does not stall in a blue_cap food-reserve loop at low sanity', () => {
+  const state = caveScoutState();
+  const goal = { type: 'find_poi', target: 'the_ruins' };
+  const lantern = state.inventory.items[0];
+  lantern.percent = 0.30;
+  const bulb = addItem(state, 'lightbulb', { count: 12 });
+  const refuelPlan = planSurvival(state, goal, createSurvivalMemory(state, goal));
+  assert.deepEqual(refuelPlan.command, { verb: 'refuel_lantern', args: { item_id: lantern.item_id, fuel_id: bulb.item_id } },
+    'find_poi in caves must auto-refuel the lantern using carried lightbulbs');
+
+  // With lantern fueled, low sanity (35), moderate hunger (60), and nearby blue mushrooms,
+  // find_poi must continue exploring rather than hijacking into an infinite blue_cap food-reserve loop.
+  lantern.percent = 0.90;
+  state.player.hunger.current = 60;
+  state.player.sanity = { current: 35, percent: 0.175 };
+  addItem(state, 'blue_cap', { count: 10, can_eat: true, hunger_value: 12.5, health_value: 20, sanity_value: -15 });
+  state.targets = [
+    { target_id: 'bm1', prefab: 'blue_mushroom', product: 'blue_cap', action: 'PICK', x: 3, z: 0, distance: 3, approach: { reachable: true } },
+  ];
+  state.exploration_points = [{ x: -12, z: 0, passable: true }];
+  const movePlan = planSurvival(state, goal, createSurvivalMemory(state, goal));
+  assert.equal(movePlan.command?.verb, 'move_to', 'find_poi in caves must not loop picking uncountable blue_caps at low sanity');
+  assert.doesNotMatch(movePlan.reason ?? '', /Replenish the food reserve/);
+});

@@ -4166,7 +4166,8 @@ local function execute(command)
         if not builder or not available then error("Recipe is unavailable to this survivor in the native crafting library") end
         if precraft and not available.structure then error("Precraft requires a placeable structure") end
         local world = world_state()
-        if not CAT.portable_lights[args.recipe] and args.recipe ~= "campfire" and lit.needs_work_light(world) then
+        if not CAT.portable_lights[args.recipe] and args.recipe ~= "campfire" and args.recipe ~= "firepit"
+            and args.recipe ~= "coldfire" and args.recipe ~= "coldfirepit" and lit.needs_work_light(world) then
             local px, _, pz = player.Transform:GetWorldPosition()
             if not lit.stationary_light_at(px, pz) then error("Night crafting requires observed stationary light") end
         end

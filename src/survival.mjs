@@ -18,7 +18,8 @@ const safeFoods = new Set(['carrot', 'carrot_cooked', 'berries', 'berries_cooked
 export const resourceNeed = prefab => prefab === 'food_hunger' || safeFoods.has(prefab) ? 'food' : prefab;
 const caveFoods = new Set(['blue_cap', 'cutlichen']);
 const forageFood = (observation, prefab) => safeFoods.has(prefab)
-  || observation.world?.shard === 'caves' && caveFoods.has(prefab);
+  || observation.world?.shard === 'caves' && caveFoods.has(prefab)
+    && (prefab !== 'blue_cap' || (count(observation, 'blue_cap') < 8 && (canSpendSanity(observation, -15) || hungry(observation, 15))));
 const recoveryFoods = ['butter', 'butterflywings', 'carrot_cooked', 'carrot'];
 const workActions = new Set(['CHOP', 'MINE', 'DIG', 'HAMMER']);
 const pickupActions = new Set(['PICK', 'PICKUP']);
@@ -29,7 +30,7 @@ export const avoidedMobs = new Set(['frog', 'pigguard']);
 export const passageMobs = new Set(['killerbee', 'merm', 'worm']);
 export function passesOrdinarySpiders(goal, memory = {}) {
   if (!goal || goal.type === 'retreat' || goal.prefab === 'spider' || ['monstermeat', 'silk', 'spidergland'].includes(goal.product)) return false;
-  return memory.autumn_progression || ['travel', 'explore', 'scout', 'forage_near_stairs'].includes(goal.type);
+  return memory.autumn_progression || ['travel', 'explore', 'scout', 'forage_near_stairs', 'find_poi'].includes(goal.type);
 }
 
 function withoutOrdinarySpiders(observation) {
@@ -2731,7 +2732,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     && lightCount === 1 && canCraftTorch && !bulbLightAtPlayer(observation) && !opponent && !pursuer && canCarry(observation, 'torch')) {
     return command('craft', { recipe: 'torch' }, 'Make a spare before the last burning torch goes out.', { safety: 'light' });
   }
-  const caveExpedition = observation.world?.shard === 'caves' && (caveScout || ['travel', 'explore', 'labyrinth'].includes(goal.type)
+  const caveExpedition = observation.world?.shard === 'caves' && (caveScout || ['travel', 'explore', 'labyrinth', 'find_poi'].includes(goal.type)
     || (goal.type === 'gather' && goal.product === 'cutlichen'));
   const passing = caveExpedition && cavePursuit(observation);
   const safeCaveSupplies = caveExpedition && !opponent && !pursuer && !passing;
@@ -3519,7 +3520,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
   const foodHunger = carriedFoodHunger(observation);
   if (foodHunger < foodReserveHunger) {
     const hunger = observation.player.hunger?.current;
-    const needsOutingFood = Number.isFinite(hunger) && hunger + foodHunger <= 90;
+    const needsOutingFood = !caveExpedition && Number.isFinite(hunger) && hunger + foodHunger <= 90;
     const food = collectFood(`Replenish the food reserve (${foodHunger.toFixed(1)} of ${foodReserveHunger} hunger carried).`, needsOutingFood, preferredPlan);
     if (food && !(food === preferredPlan && preferredPlan.needs_portable_light && placedLight))
       return baitAtWork(beforeDeparture(foodOuting(food)));
