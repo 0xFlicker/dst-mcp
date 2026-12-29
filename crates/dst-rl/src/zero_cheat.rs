@@ -604,11 +604,12 @@ impl ZeroCheatView {
     }
 
     /// Returns canonical `combat_v2` sorted visible loot GUIDs (up to 8 slots), matching
-    /// `combat_lua_runtime.lua` priority: `(kind_id, dist, guid)`.
+    /// `combat_lua_runtime.lua` priority: `(kind_id, dist, guid)` (including GUID-deduplicated
+    /// `kind == 13` dropped-gear hazards redirected to loot, `F-118`).
     pub fn combat_v2_loot_slots(&self) -> Vec<Guid> {
         self.sorted_combat_v2_loot()
             .into_iter()
-            .map(|(l, _, _)| l.guid)
+            .map(|c| c.guid)
             .collect()
     }
 
@@ -781,9 +782,10 @@ impl ZeroCheatView {
     }
 
     /// Canonical `combat_v2` loot pickup eligibility predicate shared by the encoder verb mask and
-    /// `try_translate_combat_action` (`F-011`, `F-014`).
+    /// `try_translate_combat_action` (`F-011`, `F-014`, `F-118`).
     ///
-    /// Requires the item to be in the canonical top-8 visible candidate set, within `<= 8.0u`,
+    /// Requires the item to be in the canonical top-8 visible candidate set (including `kind == 13`
+    /// dropped-gear hazards redirected into GUID-deduplicated loot), within `<= 8.0u`,
     /// an eligible dropped-gear kind (`kind == 0`), player not busy/attacking, and `free_slots > 0`.
     pub fn is_combat_v2_loot_pickup_eligible(&self, loot_guid: Guid) -> bool {
         let p = &self.player;
@@ -796,7 +798,16 @@ impl ZeroCheatView {
         }
         self.sorted_combat_v2_loot()
             .into_iter()
-            .any(|(l, kind, dist)| l.guid == loot_guid && l.can_see && dist <= 8.0_f64 && kind == 0)
+            .any(|c| c.guid == loot_guid && c.dist <= 8.0_f64 && c.kind == 0)
+    }
+
+    /// Resolves `(guid, x, z)` for a canonical `combat_v2` pickup target (covering both `view.loot`
+    /// and `kind == 13` dropped-gear hazards redirected into Combat loot, `F-118`).
+    pub fn resolve_combat_v2_loot_target(&self, loot_guid: Guid) -> Option<(Guid, f32, f32)> {
+        self.sorted_combat_v2_loot()
+            .into_iter()
+            .find(|c| c.guid == loot_guid)
+            .map(|c| (c.guid, c.x, c.z))
     }
 
     /// Canonical visible Ancient Guardian (`minotaur`) within the `48.0u` `f32` 3D
@@ -1219,30 +1230,67 @@ impl ZeroCheatView {
         recs
     }
 
-    fn sorted_combat_v2_loot(&self) -> Vec<(&ClientLootSnap, u8, f64)> {
+    /// Collects all GUID-deduplicated visible `combat_v2` loot candidates within `<= 32.0u`,
+    /// merging `self.loot` followed by `kind == 13` (`DROPPED_GEAR_PREFABS`) hazards redirected
+    /// to loot exactly matching `combat_lua_runtime.lua:2341-2348,2441-2517` (`F-118`).
+    fn combat_v2_loot_candidates(&self) -> Vec<CombatLootCandidate<'_>> {
         let p = &self.player;
-        let mut recs: Vec<(&ClientLootSnap, u8, f64)> = self
-            .loot
-            .iter()
-            .filter(|l| {
-                l.can_see
-                    && l.prefab != "lantern"
-                    && l.prefab != "torch"
-                    && !is_live_animal_exclude(&l.prefab)
-            })
-            .filter_map(|l| {
-                let d = dist_xz_f64(l.x, l.z, p.x, p.z);
-                if d > 32.0_f64 {
-                    return None;
-                }
-                let kind = classify_combat_loot_kind(&l.prefab);
-                Some((l, kind, d))
-            })
-            .collect();
-        recs.sort_by(|(a, ka, da), (b, kb, db)| {
-            let rda = (da * 1e6 + 0.5).floor() as i64;
-            let rdb = (db * 1e6 + 0.5).floor() as i64;
-            ka.cmp(kb)
+        let mut seen: HashSet<Guid> = HashSet::new();
+        let mut recs: Vec<CombatLootCandidate<'_>> = Vec::new();
+        for l in self.loot.iter().filter(|l| {
+            l.can_see
+                && l.prefab != "lantern"
+                && l.prefab != "torch"
+                && !is_live_animal_exclude(&l.prefab)
+        }) {
+            if seen.contains(&l.guid) {
+                continue;
+            }
+            let d = dist_xz_f64(l.x, l.z, p.x, p.z);
+            if d > 32.0_f64 {
+                continue;
+            }
+            seen.insert(l.guid);
+            recs.push(CombatLootCandidate {
+                guid: l.guid,
+                prefab: &l.prefab,
+                x: l.x,
+                z: l.z,
+                kind: classify_combat_loot_kind(&l.prefab),
+                dist: d,
+            });
+        }
+        for h in self.hazards.iter().filter(|h| h.can_see) {
+            if classify_combat_hazard(h).0 != 13 || is_live_animal_exclude(&h.prefab) {
+                continue;
+            }
+            if seen.contains(&h.guid) {
+                continue;
+            }
+            let d = dist_xz_f64(h.x, h.z, p.x, p.z);
+            if d > 32.0_f64 {
+                continue;
+            }
+            seen.insert(h.guid);
+            recs.push(CombatLootCandidate {
+                guid: h.guid,
+                prefab: &h.prefab,
+                x: h.x,
+                z: h.z,
+                kind: 0, // `copy_l.dropped_gear = true` -> `LOOT_DROPPED_GEAR` (kind 0)
+                dist: d,
+            });
+        }
+        recs
+    }
+
+    fn sorted_combat_v2_loot(&self) -> Vec<CombatLootCandidate<'_>> {
+        let mut recs = self.combat_v2_loot_candidates();
+        recs.sort_by(|a, b| {
+            let rda = (a.dist * 1e6 + 0.5).floor() as i64;
+            let rdb = (b.dist * 1e6 + 0.5).floor() as i64;
+            a.kind
+                .cmp(&b.kind)
                 .then_with(|| rda.cmp(&rdb))
                 .then_with(|| a.guid.0.cmp(&b.guid.0))
         });
@@ -2361,6 +2409,11 @@ impl CombatV2ObsTracker {
             let d_f64 = (dx * dx + dz * dz).sqrt();
             let (kid, tier, eff_radius, eff_dmg, eff_light_raw, eff_dest) =
                 classify_combat_hazard(h);
+            // F-118: `kind == 13` (`DROPPED_GEAR_PREFABS`) redirects into GUID-deduplicated
+            // Combat loot candidates without emitting a hazard token (`combat_lua_runtime.lua:2341-2348`).
+            if kid == 13 {
+                continue;
+            }
             if kid == 12 && d_f64 > 18.0_f64 {
                 continue;
             }
@@ -2459,34 +2512,38 @@ impl CombatV2ObsTracker {
             out_obs[b + 15] = 0.0;
         }
 
-        // Block 5: loot_tokens[8, 12] (805..901) — visible loot with contested/edible/fire/age!
-        let mut seen_loot_guids: HashSet<Guid> = HashSet::new();
-        for l in view.loot.iter().filter(|l| {
-            l.can_see
-                && l.prefab != "lantern"
-                && l.prefab != "torch"
-                && !is_live_animal_exclude(&l.prefab)
-        }) {
-            if dist_xz_f64(l.x, l.z, p.x, p.z) <= 32.0_f64 {
-                seen_loot_guids.insert(l.guid);
-                self.loot_first_seen.entry(l.guid).or_insert(t);
+        // Block 5: loot_tokens[8, 12] (805..901) — visible + redirected dropped-gear loot
+        // with GUID deduplication, contested/edible/fire/age (`F-118`)!
+        let mut all_loot = view.combat_v2_loot_candidates();
+        let mut seen_loot_guids: HashSet<Guid> = HashSet::with_capacity(all_loot.len());
+        let mut wanted_loot_rem = 0u32;
+        for l in &all_loot {
+            seen_loot_guids.insert(l.guid);
+            self.loot_first_seen.entry(l.guid).or_insert(t);
+            if l.kind <= 2 {
+                wanted_loot_rem += 1;
             }
         }
         self.loot_first_seen.retain(|g, _| seen_loot_guids.contains(g));
 
-        let sorted_loot = view.sorted_combat_v2_loot();
+        all_loot.sort_by(|a, b| {
+            let rda = (a.dist * 1e6 + 0.5).floor() as i64;
+            let rdb = (b.dist * 1e6 + 0.5).floor() as i64;
+            a.kind
+                .cmp(&b.kind)
+                .then_with(|| rda.cmp(&rdb))
+                .then_with(|| a.guid.0.cmp(&b.guid.0))
+        });
+        all_loot.truncate(8);
+
         let can_inst = !p_busy;
         let can_item = !p_busy && !p.attacking;
-        let mut wanted_loot_rem = 0u32;
-        for (slot, &(l, kind, dist)) in sorted_loot.iter().enumerate() {
-            let is_urgent = kind == 1;
-            let is_wanted = kind <= 2;
-            if is_urgent || is_wanted {
-                wanted_loot_rem += 1;
-            }
-            let can_pickup_now = dist <= 8.0_f64 && p.inv.free_slots > 0;
-            let meat_edible = is_meat_aggro_prefab(&l.prefab);
-            let edible = meat_edible || is_mob_edible_prefab(&l.prefab);
+        for (slot, l) in all_loot.iter().enumerate() {
+            let is_urgent = l.kind == 1;
+            let is_wanted = l.kind <= 2;
+            let can_pickup_now = l.dist <= 8.0_f64 && p.inv.free_slots > 0;
+            let meat_edible = is_meat_aggro_prefab(l.prefab);
+            let edible = meat_edible || is_mob_edible_prefab(l.prefab);
             let mut contested = false;
             for &(m, sp) in &top_mob_meta {
                 if m.is_sleeping {
@@ -2521,10 +2578,10 @@ impl CombatV2ObsTracker {
 
             let b = 805 + slot * 12;
             out_obs[b] = 1.0;
-            out_obs[b + 1] = kind as f32;
+            out_obs[b + 1] = l.kind as f32;
             out_obs[b + 2] = ((lx_f64 - px_f64) / 25.0_f64) as f32;
             out_obs[b + 3] = ((lz_f64 - pz_f64) / 25.0_f64) as f32;
-            out_obs[b + 4] = (dist / 25.0_f64) as f32;
+            out_obs[b + 4] = (l.dist / 25.0_f64) as f32;
             out_obs[b + 5] = f32::from(is_urgent);
             out_obs[b + 6] = f32::from(is_wanted);
             out_obs[b + 7] = f32::from(can_pickup_now);
@@ -2532,7 +2589,7 @@ impl CombatV2ObsTracker {
             out_obs[b + 9] = f32::from(edible);
             out_obs[b + 10] = f32::from(in_fire);
             out_obs[b + 11] = (age_s / 10.0).clamp(0.0, 2.0);
-            if can_item && can_pickup_now && kind == 0 {
+            if can_item && can_pickup_now && l.kind == 0 {
                 out_verb_mask[COMBAT_V2_LOOT_SLOT_OFFSET + slot] = 1;
             }
         }
@@ -3473,6 +3530,8 @@ fn classify_combat_hazard(h: &ClientHazardSnap) -> (u8, u8, f32, bool, bool, boo
         "lava_pond" | "pond" | "pond_mos" | "pond_cave" | "oasislake" => {
             (16, h.radius, h.is_damaging, h.is_light_source, h.is_destructible)
         }
+        // F-118: `T.DROPPED_GEAR_PREFABS` redirect (`combat_lua_runtime.lua:1538-1540`) -> kind 13.
+        _ if is_dropped_gear_prefab(p) => (13, h.radius, false, false, false),
         // Prefix & flag fallbacks matching `combat_lua_runtime.lua:1541-1572` in exact order:
         _ if p.starts_with("spiderden") || p.starts_with("dropperweb") => {
             (9, h.radius, false, false, h.is_destructible)
@@ -3643,9 +3702,18 @@ fn combat_guid_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn classify_combat_loot_kind(pref: &str) -> u8 {
-    // Matches `combat_lua_runtime.lua::T.DROPPED_GEAR_PREFABS` (default `loot_mode = "none"`).
-    if matches!(
+struct CombatLootCandidate<'a> {
+    guid: Guid,
+    prefab: &'a str,
+    x: f32,
+    z: f32,
+    kind: u8,
+    dist: f64,
+}
+
+/// Exact 1:1 port of `combat_lua_runtime.lua::T.DROPPED_GEAR_PREFABS` (59 prefabs, `F-118`).
+fn is_dropped_gear_prefab(pref: &str) -> bool {
+    matches!(
         pref,
         "footballhat"
             | "slurtlehat"
@@ -3706,7 +3774,12 @@ fn classify_combat_loot_kind(pref: &str) -> u8 {
             | "blue_cap"
             | "meat_dried"
             | "lightbulb"
-    ) {
+    )
+}
+
+fn classify_combat_loot_kind(pref: &str) -> u8 {
+    // Matches `combat_lua_runtime.lua::T.DROPPED_GEAR_PREFABS` (default `loot_mode = "none"`).
+    if is_dropped_gear_prefab(&pref.to_ascii_lowercase()) {
         0
     } else {
         3

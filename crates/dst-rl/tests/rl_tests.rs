@@ -7164,4 +7164,152 @@ fn test_f117_r20_verified_light_owners_combat_lua_parity_at_10u_and_20u() {
             sim.step_tick().unwrap();
         }
     }
+
+    // -------------------------------------------------------------------------
+    // F-118: Emitting `DROPPED_GEAR_PREFABS` (`lightbulb`, `hambat`, `footballhat`)
+    // MUST redirect to GUID-deduplicated Combat loot (`kind 13 -> loot kind 0`) without
+    // emitting any spurious `kind 17` hazard token at `4u`, `10u`, or `20u` — both when
+    // present in `hazards`-only AND when the same GUID appears in both `hazards` & `loot`!
+    // -------------------------------------------------------------------------
+    for prefab in ["lightbulb", "hambat", "footballhat"] {
+        for dist_x in [4.0_f32, 10.0_f32, 20.0_f32] {
+            for duplicate_in_loot in [false, true] {
+                let mut view = ZeroCheatView::default();
+                view.world.sim_t = 1.0;
+                view.world.tick = 30;
+                view.player.in_light = true;
+                view.player.light_val = 0.8;
+                view.player.inv.free_slots = 10;
+                view.hazards.push(ClientHazardSnap {
+                    guid: Guid(971),
+                    prefab: prefab.to_owned(),
+                    x: dist_x,
+                    y: 0.0,
+                    z: 0.0,
+                    vx: 0.0,
+                    vz: 0.0,
+                    radius: 3.26,
+                    is_damaging: false,
+                    is_light_source: true,
+                    is_active_or_landed: true,
+                    is_interactable: true,
+                    is_destructible: false,
+                    can_see: true,
+                });
+                if duplicate_in_loot {
+                    view.loot.push(ClientLootSnap {
+                        guid: Guid(971),
+                        prefab: prefab.to_owned(),
+                        x: dist_x,
+                        y: 0.0,
+                        z: 0.0,
+                        stack_size: 1,
+                        can_see: true,
+                    });
+                }
+
+                let label = format!("f118_{prefab}@{dist_x}u_dup_{duplicate_in_loot}");
+                // Hazard slot 0 MUST be empty (`0.0`) while loot slot 0 holds exactly one deduplicated
+                // dropped-gear record (`obs[805]=1.0`, `obs[806]=0.0`, `obs[817]=0.0` slot 1 empty)!
+                check_view_parity(&label, &view, 0, false);
+
+                let mut obs_r = [0.0f32; COMBAT_V2_OBS_DIM];
+                let mut mm_r = [0u8; COMBAT_V2_MOVE_ACTIONS];
+                let mut vm_r = [0u8; COMBAT_V2_VERB_ACTIONS];
+                view.encode_combat_v2(&mut obs_r, &mut mm_r, &mut vm_r);
+                assert_eq!(obs_r[613], 0.0, "{label}: dropped gear must NOT emit a hazard token");
+                assert_eq!(obs_r[805], 1.0, "{label}: dropped gear must populate loot slot 0");
+                assert_eq!(obs_r[806], 0.0, "{label}: redirected dropped gear must have loot kind 0");
+                assert_eq!(obs_r[805 + 12], 0.0, "{label}: same-GUID hazard+loot must deduplicate to 1 slot");
+                let can_pick = dist_x <= 8.0;
+                assert_eq!(vm_r[dst_rl::COMBAT_V2_LOOT_SLOT_OFFSET], u8::from(can_pick));
+                if can_pick {
+                    let rpcs = try_translate_combat_action(
+                        0,
+                        dst_rl::COMBAT_V2_LOOT_SLOT_OFFSET as u8,
+                        None,
+                        None,
+                        &view,
+                    )
+                    .unwrap();
+                    assert!(
+                        rpcs.iter().any(|r| matches!(
+                            r,
+                            ClientRpc::LeftClick { action, target: Some(g), .. }
+                            if action == "PICKUP" && *g == Guid(971)
+                        )),
+                        "{label}: Combat loot pickup RPC must target redirected dropped-gear Guid(971)"
+                    );
+                }
+            }
+        }
+    }
+
+    // End-to-end real Simulation extraction of a genuine emitting ground `lightbulb` at `10u`
+    // and `20u` (enters BOTH `hazards` and `loot` via `sim_bridge.rs:868-912`, MUST deduplicate
+    // cleanly with zero hazard token and exact 965D + 44v parity against unmodified sibling Lua!).
+    for dist_x in [10.0_f32, 20.0_f32] {
+        let lb_guid: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local dx = ...
+                ThePlayer.Transform:SetPosition(0.0, 0.0, 0.0)
+                local lb = CreateEntity()
+                lb.prefab = "lightbulb"
+                lb.entity:SetPrefabName("lightbulb")
+                lb.entity:AddTransform()
+                lb.entity:AddNetwork()
+                lb.Transform:SetPosition(dx, 0.0, 0.0)
+                lb:AddComponent("inventoryitem")
+                local l = lb.entity:AddLight()
+                l:SetRadius(1.0)
+                l:SetFalloff(0.8)
+                l:SetIntensity(0.75)
+                l:SetColour(237 / 255, 237 / 255, 209 / 255)
+                l:Enable(true)
+                return lb.GUID
+                "#,
+            )
+            .call(f64::from(dist_x))
+            .unwrap();
+        sim.step_tick().unwrap();
+        let extracted = extract_zero_cheat_view(&sim, pg).unwrap();
+        assert!(
+            extracted.hazards.iter().any(|h| h.guid == Guid(lb_guid))
+                && extracted.loot.iter().any(|l| l.guid == Guid(lb_guid)),
+            "F-118 bridge precondition: real ground lightbulb@{dist_x}u should enter both hazards and loot"
+        );
+        let mut probe = ZeroCheatView::default();
+        probe.world.sim_t = 1.0;
+        probe.world.tick = 30;
+        probe.player.in_light = true;
+        probe.player.light_val = 0.8;
+        probe.player.inv.free_slots = 10;
+        probe.hazards.push(
+            extracted
+                .hazards
+                .iter()
+                .find(|h| h.guid == Guid(lb_guid))
+                .unwrap()
+                .clone(),
+        );
+        probe.loot.push(
+            extracted
+                .loot
+                .iter()
+                .find(|l| l.guid == Guid(lb_guid))
+                .unwrap()
+                .clone(),
+        );
+        check_view_parity(&format!("f118_bridge_lightbulb@{dist_x}u"), &probe, 0, false);
+
+        sim.host()
+            .lua()
+            .load("local g = ...; if Ents[g] then Ents[g]:Remove() end")
+            .call::<()>(lb_guid)
+            .unwrap();
+        sim.step_tick().unwrap();
+    }
 }

@@ -659,9 +659,10 @@ pub fn try_translate_combat_action(
             }
         }
         v if (v as usize) >= COMBAT_V2_LOOT_SLOT_OFFSET => {
-            // F-014: Resolve `loot_target_id` against the canonical pickup eligibility predicate
-            // shared with `CombatV2ObsTracker` (canonical top-8, <= 8.0u, kind == 0, free_slots > 0,
-            // player neither busy nor attacking). Reject illegal targets loudly!
+            // F-014 & F-118: Resolve `loot_target_id` against the canonical pickup eligibility
+            // predicate shared with `CombatV2ObsTracker` (canonical top-8 including redirected
+            // `kind == 13` dropped-gear hazards, <= 8.0u, kind == 0, free_slots > 0, player
+            // neither busy nor attacking). Reject illegal targets loudly!
             let target_loot = if let Some(lid) = loot_target_id {
                 let parsed_guid = lid.parse::<u32>().map_err(|_| {
                     RlError::InvalidArg(format!("invalid combat_v2 loot_target_id '{lid}'"))
@@ -672,7 +673,7 @@ pub fn try_translate_combat_action(
                         "combat_v2 loot_target_id '{lid}' is not an eligible pickup target in delivered observation"
                     )));
                 }
-                view.loot.iter().find(|l| l.guid == g)
+                view.resolve_combat_v2_loot_target(g)
             } else {
                 let slot = (v as usize) - COMBAT_V2_LOOT_SLOT_OFFSET;
                 let sorted = view.combat_v2_loot_slots();
@@ -680,15 +681,15 @@ pub fn try_translate_combat_action(
                     .get(slot)
                     .copied()
                     .filter(|&g| view.is_combat_v2_loot_pickup_eligible(g))
-                    .and_then(|g| view.loot.iter().find(|l| l.guid == g))
+                    .and_then(|g| view.resolve_combat_v2_loot_target(g))
             };
-            if let Some(l) = target_loot {
-                let (cx, cz) = clamp_click_to_range(p.x, p.z, l.x, l.z);
+            if let Some((guid, lx, lz)) = target_loot {
+                let (cx, cz) = clamp_click_to_range(p.x, p.z, lx, lz);
                 rpcs.push(ClientRpc::LeftClick {
                     action: "PICKUP".to_string(),
                     x: cx,
                     z: cz,
-                    target: Some(l.guid),
+                    target: Some(guid),
                     released: false,
                 });
             }
