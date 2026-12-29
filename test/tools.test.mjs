@@ -98,8 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 53);
-    for (const name of ['dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record', 'dst_expedition_mark', 'dst_rl_policy', 'dst_combat_mode', 'dst_watch_pois', 'dst_predict_map']) assert.ok(tools.some(t => t.name === name));
+    assert.equal(tools.length, 55);
+    for (const name of ['dst_set_interests', 'dst_log_decision', 'dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record', 'dst_expedition_mark', 'dst_rl_policy', 'dst_combat_mode', 'dst_watch_pois', 'dst_predict_map']) assert.ok(tools.some(t => t.name === name));
     const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
     assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
     for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {
@@ -108,6 +108,10 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     }
     const playFlute = tools.find(tool => tool.name === 'dst_play_pan_flute');
     assert.deepEqual(playFlute.inputSchema.required, ['item_id']);
+    assert.match(playFlute.description, /monkey_nightmare.*rook_nightmare.*knight_nightmare/);
+    const lootChest = tools.find(tool => tool.name === 'dst_loot_container');
+    assert.ok(lootChest.inputSchema.properties.priority);
+    assert.ok(lootChest.inputSchema.properties.decision);
     for (const name of ['dst_record_start', 'dst_record_status', 'dst_record_stop', 'dst_snapshot_latest']) {
       assert.ok(tools.some(tool => tool.name === name));
     }
@@ -501,8 +505,7 @@ test('MCP discovers typed stock and source orders, applies custom shopping miles
     const goals = defaults.milestones.map(m => m.goal);
     const helmet = goals.findIndex(g => g.recipe === 'footballhat');
     assert.ok(helmet >= 0 && helmet < goals.findIndex(g => g.type === 'hunt'));
-    assert.ok(['goldenaxe', 'goldenpickaxe'].every(recipe => defaults.milestones.some(m => m.goal.recipe === recipe)));
-    assert.ok(defaults.milestones.some(m => m.goal.product === 'livinglog' && m.goal.count === 3));
+    assert.ok(['hambat', 'goldenaxe', 'goldenpickaxe'].every(recipe => defaults.milestones.some(m => m.goal.recipe === recipe)));
   } finally {
     await client.close(); await server.close();
   }
@@ -570,6 +573,67 @@ test('RL policy activation is session-bound and disarms on session change, death
     assert.equal(craftCmd.isError, undefined);
     assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
     await client.callTool({ name: 'dst_stop', arguments: {} });
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test('status tools wake early on AG sighting, combat/rl receipts, low HP, and shard change, and support raw: true', async () => {
+  const bridge = new GameBridge();
+  const server = createMcp(bridge);
+  const client = new Client({ name: 'early-wake-test', version: '1' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(a);
+  await client.connect(b);
+  let seq = 0;
+  const baseObs = {
+    lifecycle: 'in_game',
+    world: { id: 'w-wake', shard: 'caves', day: 5, phase: 'night' },
+    player: { prefab: 'wilson', x: 0, z: 0, health: { current: 140 }, hunger: { current: 120 }, sanity: { current: 150 }, controls_enabled: true, in_light: true },
+    inventory: { counts: { torch: 1, twigs: 2, cutgrass: 2 }, items: [{ item_id: '10', prefab: 'torch', percent: 0.9, location: 'equipped' }], equipped: { hands: { item_id: '10', prefab: 'torch', percent: 0.9 } } },
+    recipes: { torch: { ingredients: [{ prefab: 'cutgrass', amount: 2 }, { prefab: 'twigs', amount: 2 }], can_build: true } },
+    targets: [], structures: [], threats: [], mobs: [],
+  };
+  const tick = (obsPatch = {}, session = 's-wake') => bridge.exchange({
+    session, seq: ++seq, lifecycle: 'in_game', observation: { ...baseObs, ...obsPatch }, results: [],
+  });
+  try {
+    tick();
+    const task = (await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'survive', until_day: 8 } } })).structuredContent;
+
+    // 1. Wake early on AG sighted (well before 3000ms wait_ms!)
+    const t0 = Date.now();
+    const agWait = client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 3000 } });
+    setTimeout(() => tick({ mobs: [{ target_id: '999', prefab: 'minotaur', x: 18, z: 0, dead: false, guardian_approach: true }] }), 60);
+    const agRes = await agWait;
+    assert.equal(agRes.structuredContent.wake_reason, 'ag_sighted');
+    assert.equal(agRes.structuredContent.state.summary, true);
+    assert.ok(Date.now() - t0 < 1500, 'must wake immediately on AG sighting');
+
+    // 2. Wake early on low HP drop below threshold + raw: true fallback returns full snapshot
+    const hpWait = client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 3000, hp_threshold: 60, raw: true } });
+    setTimeout(() => tick({ player: { ...baseObs.player, health: { current: 45 } } }), 60);
+    const hpRes = await hpWait;
+    assert.equal(hpRes.structuredContent.wake_reason, 'low_hp');
+    assert.equal(hpRes.structuredContent.state.summary, undefined);
+    assert.equal(hpRes.structuredContent.state.observation.player.health.current, 45);
+
+    // 3. Wake early on combat_rl handoff receipt
+    const combatWait = client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 3000, hp_threshold: 20 } });
+    setTimeout(() => tick({
+      player: { ...baseObs.player, health: { current: 90 } },
+      combat_rl: { active: false, last_receipt: { receipt_seq: 1, outcome: 'cleared', handoff_reason: 'threats_cleared' } },
+    }), 60);
+    const combatRes = await combatWait;
+    assert.equal(combatRes.structuredContent.wake_reason, 'combat_receipt');
+
+    // 4. dst_predict_map backend="auto" passes "auto" directly even if oracle.slot.result is populated
+    let seenBackend = null;
+    bridge.oracle = { slot: { result: { id: 'oracle-1' } } };
+    bridge.tasks.mapPredictor.predict = async req => { seenBackend = req.backend; return { backend: 'mock', predictions: {} }; };
+    await client.callTool({ name: 'dst_predict_map', arguments: { targets: ['poi_ancient_altar'] } });
+    assert.equal(seenBackend, 'auto', 'dst_predict_map must pass backend="auto" through without oracle.slot.result gating');
   } finally {
     await client.close();
     await server.close();

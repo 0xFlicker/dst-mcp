@@ -27,6 +27,23 @@ const collection = {
 const coordinate = z.number().finite().min(-10000).max(10000);
 const entity = z.string().regex(/^\d+$/);
 const recipeId = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/);
+const decisionAlternative = z.union([
+  z.string().trim().min(1).max(240),
+  z.object({
+    option: z.string().trim().min(1).max(200),
+    why_not: z.string().trim().max(240).optional(),
+    est_cost: z.string().trim().max(120).optional(),
+    risk: z.string().trim().max(120).optional(),
+  }),
+]);
+const inlineDecision = z.object({
+  goal: z.string().trim().min(1).max(300),
+  alternatives: z.array(decisionAlternative).max(8).default([]),
+  rationale: z.string().trim().min(1).max(500),
+  expected: z.string().trim().min(1).max(300),
+}).describe('Optional structured decision context logged to .local/expeditions/<run_id>/decisions.jsonl and auto-joined with the terminal outcome receipt.');
+const rawFlag = z.boolean().optional().describe('Set true to return the full raw observation/snapshot (~50 KB) instead of the default terse interest-driven summary (~2-4 KB).');
+const hpThresholdOpt = z.number().min(1).max(150).optional().describe('Early-wake HP threshold during wait_ms polling (default 50).');
 const shoppingGoals = [
   z.object({ type: z.literal('prepare_cave_entry').describe('At an open surface sinkhole, leave the shovel and a packed log suit when wearing a usable football helmet and backpack.') }),
   z.object({ type: z.literal('explore'), regions: z.number().int().min(1).max(250).describe('Total distinct 48-unit regions Wilson must have walked on in this surface world.') }),
@@ -60,15 +77,73 @@ function output(value, isError = false) {
   return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value, ...(isError ? { isError } : {}) };
 }
 
-async function waitFor(read, waitMs) {
+function hasLivingAg(observation) {
+  return (Array.isArray(observation?.mobs) && observation.mobs.some(m => m?.prefab === 'minotaur' && m.dead !== true))
+    || (Array.isArray(observation?.threats) && observation.threats.some(t => t?.prefab === 'minotaur' && t.dead !== true));
+}
+
+function blockedMilestones(value) {
+  return new Set((value?.milestones ?? []).filter(m => m.status === 'blocked').map(m => m.id));
+}
+
+async function waitForStatus(bridge, read, waitMs, { hpThreshold = 50 } = {}) {
   const deadline = Date.now() + waitMs;
-  let value;
-  do {
+  let value = read();
+  if (waitMs <= 0 || ['succeeded', 'failed', 'cancelled'].includes(value.status)) {
+    return { value, wakeReason: null };
+  }
+  const initialSession = bridge.session;
+  const initialShard = bridge.observation?.world?.shard ?? null;
+  const initialCombatSeq = bridge.lastCombatRlReceipt?.receipt_seq ?? 0;
+  const initialRlSeq = bridge.lastRlPolicyReceipt?.receipt_seq ?? bridge.observation?.rl_policy?.last_receipt?.receipt_seq ?? 0;
+  const initialAg = hasLivingAg(bridge.observation) || value?.guardian_sighted?.sighted === true;
+  const initialHp = bridge.observation?.player?.health?.current;
+  const initialBlocked = blockedMilestones(value);
+
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 50));
     value = read();
-    if (['succeeded', 'failed', 'cancelled'].includes(value.status) || Date.now() >= deadline) break;
-    await new Promise(resolve => setTimeout(resolve, 100));
-  } while (true);
-  return value;
+    if (['succeeded', 'failed', 'cancelled'].includes(value.status)) {
+      return { value, wakeReason: null };
+    }
+    if (value.failure_kind === 'blocked') {
+      return { value, wakeReason: 'blocked' };
+    }
+    if (Array.isArray(value.milestones)) {
+      for (const m of value.milestones) {
+        if (m.status === 'blocked' && !initialBlocked.has(m.id)) {
+          return { value, wakeReason: `milestone_blocked:${m.id}` };
+        }
+      }
+    }
+    const obs = bridge.observation;
+    if (bridge.lifecycle === 'ghost' || obs?.player?.health?.current === 0) {
+      return { value, wakeReason: 'player_died' };
+    }
+    if (obs?.local_control?.revoked_owner_id || obs?.combat_rl?.revoked_activation_id || obs?.rl_policy?.revoked_activation_id) {
+      return { value, wakeReason: 'control_revoked' };
+    }
+    if ((initialSession && bridge.session !== initialSession)
+      || (initialShard && obs?.world?.shard && obs.world.shard !== initialShard)) {
+      return { value, wakeReason: 'shard_or_session_changed' };
+    }
+    if (!initialAg && (hasLivingAg(obs) || value?.guardian_sighted?.sighted === true)) {
+      return { value, wakeReason: 'ag_sighted' };
+    }
+    if ((bridge.lastCombatRlReceipt?.receipt_seq ?? 0) > initialCombatSeq) {
+      return { value, wakeReason: 'combat_receipt' };
+    }
+    const curRlSeq = bridge.lastRlPolicyReceipt?.receipt_seq ?? obs?.rl_policy?.last_receipt?.receipt_seq ?? 0;
+    if (curRlSeq > initialRlSeq) {
+      return { value, wakeReason: 'rl_policy_receipt' };
+    }
+    const curHp = obs?.player?.health?.current;
+    if (Number.isFinite(curHp) && curHp <= hpThreshold
+      && (!Number.isFinite(initialHp) || initialHp > hpThreshold || curHp < initialHp)) {
+      return { value, wakeReason: 'low_hp' };
+    }
+  }
+  return { value, wakeReason: null };
 }
 
 export function createMcp(bridge) {
@@ -90,7 +165,28 @@ export function createMcp(bridge) {
     note: z.string().trim().min(1).max(1000).describe('What happened and what the operator should review.'),
     native_map: z.boolean().optional().describe('Also capture a native map overlay when stationary, safe and in light. The base incident is kept if the map is interrupted.'),
   }, ({ note, native_map }) => captureIncident(bridge, note, { nativeMap: native_map }));
-  register('dst_observe', 'Read client-visible player/skills, inventory/equipment and food values, recipe requirements, resources, mobs, stationary lights, dynamically watched POIs (watched_pois + active poi_watch list configured via dst_watch_pois), revealed terrain, world clock, and current action/task. Check connected and age_ms for transport freshness; autonomy and local_control report owner, encounter phase, paused work, and detached or orphaned control. Transport loss does not end a client-owned encounter. movement_prediction reports the active native control path.', {}, () => bridge.snapshot());
+  register('dst_set_interests', 'Manage the Agent’s interest filter for terse MCP observations: set/add/remove/reset/get wanted items, POIs, and recipes. Syncs POIs into client poi_watch and expands recipes into needed ingredient items via the observed crafting library.', {
+    action: z.enum(['get', 'set', 'add', 'remove', 'reset']).optional()
+      .describe('Operation on the interest filter. Defaults to "get" when no lists are supplied, or "set" when lists are provided.'),
+    items: z.array(z.string().regex(/^[a-z0-9_]{1,128}$/i)).max(64).optional()
+      .describe('Wanted item/resource prefabs (e.g. ["goldnugget", "pigskin", "meat", "lightbulb"]).'),
+    pois: z.array(z.string().trim().min(1).max(128)).max(64).optional()
+      .describe('Wanted POI prefabs or aliases (e.g. ["ancient_altar", "wormhole", "statueglommer"]). Synced into client poi_watch.'),
+    recipes: z.array(recipeId).max(32).optional()
+      .describe('Target recipe IDs to expand into needed ingredient items (e.g. ["researchlab2", "hambat", "lantern"]).'),
+  }, args => bridge.updateInterests(args));
+  register('dst_log_decision', 'Record an independent strategic decision (e.g., skipping a resource, backtracking, staying on task) to .local/expeditions/<run_id>/decisions.jsonl using strictly client-visible state.', {
+    goal: z.string().trim().min(1).max(300),
+    alternatives: z.array(decisionAlternative).max(8).default([]),
+    chosen: z.string().trim().min(1).max(300),
+    rationale: z.string().trim().min(1).max(500),
+    expected: z.string().trim().min(1).max(300),
+    tag: z.string().trim().min(1).max(64).optional(),
+  }, args => bridge.logDecision(args));
+  register('dst_observe', 'Read client-visible game state. Defaults to a terse interest-driven summary (~2-4 KB) with vitals, gear, light, inventory/beard, matching wanted items & harvestable yield sources, threats, POIs, biomes, and map guidance. Pass raw: true for the full ~50 KB raw snapshot, or raw_logs: N for recent trace events.', {
+    raw: rawFlag,
+    raw_logs: z.number().int().min(1).max(50).optional().describe('Include up to N recent non-observation trace events in the summary.'),
+  }, ({ raw, raw_logs } = {}) => (raw ? bridge.snapshot() : bridge.summarySnapshot({ rawLogs: raw_logs ?? 0 })));
   register('dst_mob_catalog', 'Page through installed Scrapbook creatures, giants and witnessed variants. Live entries include current native affordances.', {
     query: z.string().max(128).optional(), offset: z.number().int().nonnegative().default(0), limit: z.number().int().min(1).max(64).default(32),
   }, args => bridge.readRecipes({ ...args, catalog: 'mobs' }));
@@ -131,13 +227,13 @@ export function createMcp(bridge) {
     const resolvedMode = mode ?? (prefabs?.length ? 'add' : 'get');
     return bridge.updatePoiWatch({ mode: resolvedMode, prefabs: prefabs ?? [], shard });
   });
-  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois). Uses full-size MapUNet when the active map overlay has connected, otherwise uses the client model.', {
+  register('dst_predict_map', 'Predict unrevealed biome and POI locations from the client-revealed fog-of-war map (including witnessed structures, targets, and dynamic watched_pois configured via dst_watch_pois). Under backend="auto", prefers healthy local full MapUNet (:8768) with in-client Lua fallback.', {
     targets: z.array(z.string().trim().min(1).max(64)).min(1).max(16).optional()
       .describe('Biome/POI names or aliases (e.g. ["pig king biome", "pig houses", "gold rocks"] on surface or ["light bulbs", "mud biome", "glowberries", "the ruins", "ancient pseudo science station", "ancient guardian"] in caves). Defaults to headline targets for the shard.'),
     shard: z.enum(['surface', 'caves']).optional(),
     top_k: z.number().int().min(1).max(10).default(5),
     render_png: z.boolean().default(false).describe('Save a diagnostic heatmap PNG to .local/map_model/previews/ (uses HTTP backend on 127.0.0.1:8768).'),
-    backend: z.enum(['auto', 'lua', 'http']).default('auto').describe('Inference backend: "auto" prefers the connected full model once ready; "lua" forces in-client Lua; "http" forces 127.0.0.1:8768.'),
+    backend: z.enum(['auto', 'lua', 'http']).default('auto').describe('Inference backend: "auto" lets MapPredictorClient prefer healthy HTTP :8768 with Lua fallback; "lua" forces in-client Lua; "http" forces 127.0.0.1:8768.'),
   }, async ({ targets, shard, top_k, render_png, backend }) => {
     const state = bridge.snapshot();
     let worldKey = bridge.tasks.navigationKey, navigation = bridge.tasks.navigation;
@@ -168,7 +264,7 @@ export function createMcp(bridge) {
       targets,
       topK: top_k,
       renderPng: render_png,
-      backend: backend === 'auto' && bridge.oracle?.slot?.result ? 'http' : backend,
+      backend,
     });
   });
   register('dst_viewer_map', 'Occasional viewer map views start enabled during peaceful, lit travel. Toggle them without interrupting the walk. dst_observe reports the setting and client display state.', {
@@ -201,13 +297,26 @@ export function createMcp(bridge) {
     hz: z.number().int().min(5).max(30).default(20),
     schema: z.enum(['arena', 'combat', 'expedition']).optional().describe('Expedition combines passive arena frames and inputs with a separate world and inventory timeline.'),
   }, args => bridge.setDemoRecord(args));
-  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Defaults to zero-IPC 15 Hz pure-Lua int8 RK inference in-client ("lua"); supports optional loopback Python HTTP override ("rl" on 127.0.0.1:<port>/act, default 10 Hz). Executes returned (move_17, verb_18) purely through native SendRPCToServer calls.', {
+  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Defaults to zero-IPC 15 Hz pure-Lua int8 RK inference in-client ("lua"); supports optional loopback Python HTTP override ("rl" on 127.0.0.1:<port>/act, default 10 Hz). Supersedes idle cave guard/ambush atomically with atomic_handoff=true.', {
     active: z.boolean(),
     backend: z.enum(['lua', 'rl']).optional().describe('Execution backend: "lua" (default, zero-IPC 15 Hz pure-Lua int8 RK in-client) or "rl" (HTTP 127.0.0.1:<port>/act).'),
     port: z.number().int().min(1024).max(65535).default(8767),
     hz: z.number().int().min(5).max(20).optional().describe('Policy tick rate (defaults to 15 Hz for "lua", 10 Hz for "rl").'),
     expected_session: z.string().min(1).max(128).optional(),
-  }, args => bridge.setRlPolicy(args));
+    atomic_handoff: z.boolean().optional().describe('Explicitly request atomic handoff from idle combat defense on the same Lua tick.'),
+    decision: inlineDecision.optional(),
+  }, ({ decision, ...args }) => {
+    const res = bridge.setRlPolicy(args);
+    let decisionId = null;
+    if (decision) {
+      if (args.active && res.activation_id) {
+        decisionId = bridge.recordInlineDecision({ refType: 'rl_policy', refId: res.activation_id, tool: 'dst_rl_policy', args, decision });
+      } else {
+        decisionId = bridge.logDecision({ ...decision, chosen: `dst_rl_policy(active=${args.active})`, tag: 'rl_policy' }).decision_id;
+      }
+    }
+    return { ...res, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
   register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl combat_v2: default zero-IPC 15 Hz pure-Lua "lua" or HTTP "rl" on 127.0.0.1:8769, separate from AG specialist dst_rl_policy on 8767). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), abstract equipment/crafting, in-combat loot pickup policies (loot_mode, want_loot_urgent, want_loot_optional), max_hits_abort, switching combat_backend ("lua" | "rl"), and arming the thin client-side ambush trigger with structured handoff receipts.', {
     active: z.boolean(),
     mode: z.enum(['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape']).optional(),
@@ -251,7 +360,12 @@ export function createMcp(bridge) {
   }, args => bridge.command('harvest', args));
   register('dst_cave_travel', 'Use a currently observed open sinkhole or cave staircase. Native departure begins a transfer. Completion requires living Wilson on the opposite shard beside its visible arrival landmark. The pair is saved on both maps; inspect it with dst_map.', {
     target_id: entity,
-  }, args => bridge.command('cave_travel', args));
+    decision: inlineDecision.optional(),
+  }, ({ decision, ...args }) => {
+    const action = bridge.command('cave_travel', args);
+    const decisionId = bridge.recordInlineDecision({ refType: 'action', refId: action.id, tool: 'dst_cave_travel', args, decision });
+    return { ...action, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
   register('dst_wormhole_travel', 'Jump into a currently visible wormhole. Verifies arrival beside its partner and records both ends on the witnessed map.', {
     target_id: entity,
   }, args => bridge.command('wormhole_travel', args));
@@ -283,9 +397,17 @@ export function createMcp(bridge) {
   register('dst_drop_item', 'Set down the selected carried item or stack. A flint or rock stack releases exactly one piece. Verify the ground pickup and matching inventory decrease.', {
     item_id: entity,
   }, args => bridge.command('drop_item', args));
-  register('dst_loot_container', 'Open an observed container (such as a Large Ornate Chest) via native RUMMAGE and move all items into inventory. Returns the looted items and any remaining items if inventory is full.', {
+  register('dst_loot_container', 'Open an observed container (such as a Large Ornate Chest) via native RUMMAGE and move items into inventory, honoring an optional priority prefab list when inventory space is tight. Returns the looted items and any remaining items if inventory is full.', {
     target_id: entity,
-  }, args => bridge.command('loot_container', args));
+    priority: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(32).optional()
+      .describe('Optional ordered list of preferred item prefabs to loot first (e.g. ["yellowstaff","ruinshat","armorruins","yellowamulet","minotaurhorn"]).'),
+    decision: inlineDecision.optional(),
+  }, ({ decision, target_id, priority }) => {
+    const cmdArgs = { target_id, ...(priority?.length ? { priority } : {}) };
+    const action = bridge.command('loot_container', cmdArgs);
+    const decisionId = bridge.recordInlineDecision({ refType: 'action', refId: action.id, tool: 'dst_loot_container', args: cmdArgs, decision });
+    return { ...action, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
   register('dst_cook_meatballs', 'Cook one raw monster meat and three suitable fillers in an observed crock pot. The native action loads individual ingredients, starts cooking and confirms harvested meatballs in inventory. Use dst_eat to eat the meal.', {
     target_id: entity,
   }, args => bridge.command('cook_meatballs', args));
@@ -307,7 +429,7 @@ export function createMcp(bridge) {
   register('dst_eat', 'Eat one observed edible inventory item through its native action. The local survival planner chooses safe foods; manual calls select the item explicitly.', {
     item_id: entity,
   }, args => bridge.command('eat', args));
-  register('dst_play_pan_flute', 'Play a carried Pan Flute when an awake ordinary Splumonkey or bishop is visible within range. Verify the charge spent and read the newly sleeping target IDs before relying on the opening.', {
+  register('dst_play_pan_flute', 'Play a carried Pan Flute when an awake bishop, bishop_nightmare, ordinary Splumonkey, monkey_nightmare, rook_nightmare, or knight_nightmare is visible within range. Verify the charge spent and read the newly sleeping target IDs before relying on the opening.', {
     item_id: entity, use_last_charge: z.literal(true).optional(),
   }, args => bridge.command('play_pan_flute', args));
   register('dst_feed_beefalo', 'Offer one carried cut grass to a nearby observed Beefalo through the native action. Requires the grass count to fall by one. Check the animal’s movement separately before attempting to separate it from the herd.', {
@@ -360,11 +482,18 @@ export function createMcp(bridge) {
       : bridge.play.active ? { shopping_choice: bridge.play.active.shopping_choice ?? null } : {}) };
   });
   register('dst_task_start', 'Delegate a survival objective. Gather inventory totals, craft with prerequisites, hunt big meat, scout, recover health, retreat, or travel observed waypoints. Forage_near_stairs starts beside the marked cave stairs, gathers a requested pickup within a bounded radius, and returns to the same stairs. The deadline is optional. Native defense suspends and resumes useful work. Use dst_play_start for continuous milestone progression and management between tasks.', {
-    goal, ...collection, timeout_seconds: z.number().int().min(30).optional(),
-  }, ({ goal, timeout_seconds, ...orders }) => bridge.tasks.start(goal, timeout_seconds, orders));
-  register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds. Failed tasks include their actionable reason.', {
-    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
-  }, async ({ id, wait_ms }) => ({ task: await waitFor(() => bridge.tasks.status(id), wait_ms), state: bridge.snapshot() }));
+    goal, ...collection, timeout_seconds: z.number().int().min(30).optional(), decision: inlineDecision.optional(),
+  }, ({ goal, timeout_seconds, decision, ...orders }) => {
+    const task = bridge.tasks.start(goal, timeout_seconds, orders);
+    const decisionId = bridge.recordInlineDecision({ refType: 'task', refId: task.id, tool: 'dst_task_start', args: { goal, timeout_seconds, ...orders }, decision });
+    return { ...task, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
+  register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds with early-wake triggers (AG sighted, combat/rl_policy receipt, low HP, shard/session change, blocked/failed). State defaults to terse summary; pass raw: true for full snapshot.', {
+    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0), raw: rawFlag, hp_threshold: hpThresholdOpt,
+  }, async ({ id, wait_ms, raw, hp_threshold }) => {
+    const { value: task, wakeReason } = await waitForStatus(bridge, () => bridge.tasks.status(id), wait_ms, { hpThreshold: hp_threshold });
+    return { task, state: raw ? bridge.snapshot() : bridge.summarySnapshot(), ...(wakeReason ? { wake_reason: wakeReason } : {}) };
+  });
   register('dst_play_start', 'Arm continuous Wilson autumn progression before joining or in a living game. Joins the ready local server, selects Wilson only in a fresh lobby, then completes the shopping list while managing food and light. Default milestones cover a combined science and alchemy stop, tools, spear, helmet, pigskin, big meat, hambat, gold tools and three living logs. Lists with researchlab2 default to pighouse salvage and four nearby logs. Explicit collection options take priority. Ordinary mobs prompt detours or purposeful combat. Death records a failed trial; stop disarms all automatic play. Without until_day, survival continues after milestones; with it, completes only after all milestones and that daylight. Start the local server and authenticated client first.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
@@ -372,15 +501,31 @@ export function createMcp(bridge) {
       .describe('Ordered goals replacing the default cave preparation list. Wilson can gather materials for several prototypes and make them on the same station visit. Empty means survival only.').optional(),
     ...collection,
     until_day: z.number().int().min(1).max(10000).optional(),
-  }, args => bridge.play.start(args));
-  register('dst_play_status', 'Read startup timing, current child task, milestone outcomes and recent task failures for an automatic play session. Optionally wait up to 30 seconds. A survival day alone is not crafting completion.', {
-    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
-  }, async ({ id, wait_ms }) => ({ play: await waitFor(() => bridge.play.status(id), wait_ms), state: bridge.snapshot() }));
+    decision: inlineDecision.optional(),
+  }, ({ decision, ...args }) => {
+    const play = bridge.play.start(args);
+    const decisionId = bridge.recordInlineDecision({ refType: 'play', refId: play.id, tool: 'dst_play_start', args, decision });
+    return { ...play, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
+  register('dst_play_status', 'Read startup timing, current child task, milestone outcomes and recent task failures for an automatic play session. Optionally wait up to 30 seconds with early-wake triggers. State defaults to terse summary; pass raw: true for full snapshot.', {
+    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0), raw: rawFlag, hp_threshold: hpThresholdOpt,
+  }, async ({ id, wait_ms, raw, hp_threshold }) => {
+    const { value: play, wakeReason } = await waitForStatus(bridge, () => bridge.play.status(id), wait_ms, { hpThreshold: hp_threshold });
+    return { play, state: raw ? bridge.snapshot() : bridge.summarySnapshot(), ...(wakeReason ? { wake_reason: wakeReason } : {}) };
+  });
   register('dst_stop', 'Disarm automatic play, cancel its task/action, and release native player controls. Optionally require the observed client session to still be current.', {
     expected_session: z.string().min(1).max(128).optional(),
-  }, args => bridge.command('stop', args));
-  register('dst_action_status', 'Read a native action result; optionally wait up to 30 seconds. Dispatch and animation are not completion.', {
-    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0),
-  }, async ({ id, wait_ms }) => ({ action: await waitFor(() => bridge.action(id), wait_ms), state: bridge.snapshot() }));
+    decision: inlineDecision.optional(),
+  }, ({ decision, ...args }) => {
+    const action = bridge.command('stop', args);
+    const decisionId = bridge.recordInlineDecision({ refType: 'action', refId: action.id, tool: 'dst_stop', args, decision });
+    return { ...action, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
+  register('dst_action_status', 'Read a native action result; optionally wait up to 30 seconds with early-wake triggers. State defaults to terse summary; pass raw: true for full snapshot.', {
+    id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0), raw: rawFlag, hp_threshold: hpThresholdOpt,
+  }, async ({ id, wait_ms, raw, hp_threshold }) => {
+    const { value: action, wakeReason } = await waitForStatus(bridge, () => bridge.action(id), wait_ms, { hpThreshold: hp_threshold });
+    return { action, state: raw ? bridge.snapshot() : bridge.summarySnapshot(), ...(wakeReason ? { wake_reason: wakeReason } : {}) };
+  });
   return server;
 }

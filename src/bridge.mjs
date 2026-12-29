@@ -3,6 +3,8 @@ import { SurvivalTasks } from './tasks.mjs';
 import { PlaySessions } from './play.mjs';
 import { recordEdgeLanding, observedCaveEndpoint, rememberCaveLink, rememberWormhole, snapshotNavigation, worldNavigationKey } from './navigation.mjs';
 import { DEFAULT_POI_WATCH, resolveFindPoiSpec } from './map-predictor.mjs';
+import { createInterests, expandRecipeIngredients, resolvePoiPrefabs, summarizeSnapshot } from './summary.mjs';
+import { DecisionLogger } from './expedition.mjs';
 
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const gameplay = new Set(['move_to', 'follow_cave_edge', 'harvest', 'open_tumbleweed', 'wormhole_travel', 'work', 'craft', 'precraft', 'equip', 'unequip', 'beard_transfer', 'eat', 'attack', 'toss_torch', 'ignite', 'cave_travel', 'drop_light', 'drop_item', 'cook_meatballs', 'cook_meat', 'cook_green_cap', 'cook_blue_cap', 'refuel_lantern', 'feed_beefalo', 'play_pan_flute', 'loot_container']);
@@ -14,12 +16,18 @@ const bootstrapping = observation => observation.migrating === true || !observat
   || ['ConnectingToGamePopup', 'LoadingScreen'].includes(observation.screen);
 
 export class GameBridge {
-  constructor({ clock = Date.now, startExpedition, trace = () => {}, runtimeBuild = null, navigationStore = new Map() } = {}) {
+  constructor({ clock = Date.now, startExpedition, trace = () => {}, runtimeBuild = null, navigationStore = new Map(), expeditionsDir = null, runContext = null, onTraceRotate = null } = {}) {
     this.clock = clock;
     this.startExpedition = startExpedition;
-    this.trace = trace;
+    this._userTrace = trace;
+    this._recentTrace = [];
+    this.trace = entry => {
+      this._onTrace(entry);
+      this._userTrace(entry);
+    };
     this.runtimeBuild = runtimeBuild;
     this.navigationStore = navigationStore;
+    this.onTraceRotate = typeof onTraceRotate === 'function' ? onTraceRotate : null;
     this.id = randomUUID();
     this.session = null;
     this.joinedEndpoint = null;
@@ -65,9 +73,256 @@ export class GameBridge {
     };
     this.lastCombatRlReceipt = null;
     this.processedCombatRlReceiptSeq = 0;
+    this.lastRlPolicyReceipt = null;
+    this.processedRlPolicyReceiptSeq = 0;
     this.poiWatch = { added: new Set(), removed: new Set(), replaced: null };
+    this.interests = createInterests();
+    this.runContext = {
+      run_id: runContext?.run_id ?? `run-${new Date(this.clock()).toISOString().replace(/[:.]/g, '-').slice(0, 19)}`,
+      attempt_id: runContext?.attempt_id ?? 'attempt-1',
+      is_restored: Boolean(runContext?.is_restored),
+      parent_checkpoint: runContext?.parent_checkpoint ?? null,
+    };
+    this.decisions = new DecisionLogger({
+      expeditionsDir,
+      clock: this.clock,
+      onError: error => console.error(`Decision log write failed: ${error.message}`),
+    });
+    this._lastAutonomyState = 'idle';
     this.tasks = new SurvivalTasks(this);
     this.play = new PlaySessions(this);
+  }
+
+  _onTrace(entry) {
+    if (!entry || typeof entry !== 'object') return;
+    if (entry.event !== 'observation') {
+      const compact = { at: new Date(this.clock()).toISOString(), ...entry };
+      this._recentTrace.push(compact);
+      if (this._recentTrace.length > 100) this._recentTrace.shift();
+    }
+    if (!this.decisions) return;
+    if (entry.event === 'task_result' && entry.task?.id) {
+      this.decisions.completeInline('task', entry.task.id, {
+        status: entry.task.status,
+        receipt: {
+          goal: entry.task.goal,
+          steps: entry.task.steps,
+          reason: entry.task.reason,
+          failure_kind: entry.task.failure_kind ?? null,
+        },
+        error: entry.task.status !== 'succeeded' ? entry.task.reason : null,
+        obsSeq: this.session ? this.sequence : null,
+        obsSummary: this.summarySnapshot(),
+      });
+    } else if (entry.event === 'play_result' && entry.play?.id) {
+      this.decisions.completeInline('play', entry.play.id, {
+        status: entry.play.status,
+        receipt: {
+          outcome: entry.play.outcome ?? null,
+          phase: entry.play.phase,
+          reason: entry.play.reason,
+          milestones: entry.play.milestones?.map(({ id, status }) => ({ id, status })),
+        },
+        error: entry.play.status !== 'succeeded' ? entry.play.reason : null,
+        obsSeq: this.session ? this.sequence : null,
+        obsSummary: this.summarySnapshot(),
+      });
+    } else if (entry.event === 'action_result' && entry.action?.id) {
+      this.decisions.completeInline('action', entry.action.id, {
+        status: entry.action.status,
+        receipt: entry.action.result ?? null,
+        error: entry.action.error ?? null,
+        obsSeq: this.session ? this.sequence : null,
+        obsSummary: this.summarySnapshot(),
+      });
+    } else if (entry.event === 'combat_rl_handoff' && entry.receipt) {
+      this.decisions.recordInterruption({
+        kind: 'combat_rl_handoff',
+        outcome: entry.receipt.outcome ?? null,
+        reason: entry.receipt.handoff_reason ?? entry.receipt.end_reason ?? null,
+        dmg: entry.receipt.damage_taken ?? null,
+      });
+    } else if (entry.event === 'rl_policy_handoff' && entry.receipt) {
+      this.decisions.recordInterruption({
+        kind: 'rl_policy_handoff',
+        outcome: entry.receipt.outcome ?? null,
+        reason: entry.receipt.reason ?? null,
+        overlap: entry.receipt.overlap_prefab ?? null,
+      });
+      if (entry.receipt.activation_id) {
+        const okOutcomes = new Set(['guardian_killed', 'chest_spawned', 'succeeded']);
+        const status = okOutcomes.has(entry.receipt.outcome) || okOutcomes.has(entry.receipt.reason)
+          ? 'succeeded'
+          : (entry.receipt.reason === 'manual_takeover' || entry.receipt.reason === 'stopped' ? 'cancelled' : 'failed');
+        this.decisions.completeInline('rl_policy', entry.receipt.activation_id, {
+          status,
+          receipt: entry.receipt,
+          error: status === 'succeeded' ? null : (entry.receipt.reason ?? entry.receipt.outcome ?? null),
+          obsSeq: this.session ? this.sequence : null,
+          obsSummary: this.summarySnapshot(),
+        });
+      }
+    } else if (entry.event === 'session') {
+      this.decisions.recordControlChange({ kind: 'session_changed', session: entry.session });
+    }
+  }
+
+  recentTrace(limit = 20) {
+    const n = Math.max(1, Math.min(100, Math.round(limit)));
+    return this._recentTrace.slice(-n);
+  }
+
+  currentRunContext() {
+    return {
+      ...this.runContext,
+      run_id: this.demoRecord?.run_id ?? this.runContext.run_id,
+    };
+  }
+
+  setRunContext(patch = {}) {
+    const prevRunId = this.runContext.run_id;
+    if (typeof patch.run_id === 'string' && patch.run_id.trim()) {
+      this.runContext.run_id = patch.run_id.trim();
+    }
+    if (typeof patch.attempt_id === 'string' && patch.attempt_id.trim()) {
+      this.runContext.attempt_id = patch.attempt_id.trim();
+    }
+    if (typeof patch.is_restored === 'boolean') {
+      this.runContext.is_restored = patch.is_restored;
+    }
+    if (patch.parent_checkpoint !== undefined) {
+      this.runContext.parent_checkpoint = patch.parent_checkpoint;
+    }
+    if (this.runContext.run_id !== prevRunId) {
+      this.onTraceRotate?.(this.runContext.run_id);
+    }
+    return this.currentRunContext();
+  }
+
+  summarySnapshot({ rawLogs = 0 } = {}) {
+    return summarizeSnapshot(this, this.snapshot(), { rawLogs });
+  }
+
+  logDecision(decision) {
+    const out = this.decisions.logStandalone({
+      runContext: this.currentRunContext(),
+      session: this.session,
+      obsSeq: this.session ? this.sequence : null,
+      obsSummary: this.summarySnapshot(),
+      decision,
+    });
+    this.trace({
+      event: 'decision_logged',
+      decision_id: out.decision_id,
+      run_id: out.run_id,
+      ...(decision.tag ? { tag: decision.tag } : {}),
+      goal: decision.goal,
+      chosen: decision.chosen,
+    });
+    return {
+      decision_id: out.decision_id,
+      run_id: out.run_id,
+      ...(out.path ? { path: out.path } : {}),
+      logged: true,
+    };
+  }
+
+  recordInlineDecision({ refType, refId, tool, args, decision }) {
+    if (!decision) return null;
+    const id = this.decisions.startInline({
+      refType,
+      refId,
+      tool,
+      args,
+      runContext: this.currentRunContext(),
+      session: this.session,
+      obsSeq: this.session ? this.sequence : null,
+      obsSummary: this.summarySnapshot(),
+      decision,
+    });
+    this.trace({
+      event: 'decision_dispatched',
+      decision_id: id,
+      ref_type: refType,
+      ref_id: String(refId),
+      tool,
+      goal: decision.goal,
+    });
+    return id;
+  }
+
+  updateInterests({ action, items, pois, recipes } = {}) {
+    const resolvedAction = action ?? ((items !== undefined || pois !== undefined || recipes !== undefined) ? 'set' : 'get');
+    if (!['get', 'set', 'add', 'remove', 'reset'].includes(resolvedAction)) {
+      throw new Error(`Unsupported interest action: ${resolvedAction}`);
+    }
+    const cleanIds = (arr, pattern, label) => {
+      if (arr === undefined) return undefined;
+      if (!Array.isArray(arr)) throw new Error(`${label} must be an array of strings.`);
+      const out = [];
+      for (const v of arr) {
+        if (typeof v !== 'string' || !pattern.test(v.trim())) {
+          throw new Error(`Invalid ${label} entry: ${JSON.stringify(v)}`);
+        }
+        const norm = v.trim().toLowerCase();
+        if (!out.includes(norm)) out.push(norm);
+      }
+      return out;
+    };
+    const nextItems = cleanIds(items, /^[a-z0-9_]{1,128}$/i, 'items');
+    const nextPois = cleanIds(pois, /^[a-z0-9_\s-]{1,128}$/i, 'pois');
+    const nextRecipes = cleanIds(recipes, /^[a-z0-9_-]{1,128}$/i, 'recipes');
+
+    if (resolvedAction !== 'get') {
+      const candidate = {
+        items: new Set(this.interests.items),
+        pois: new Set(this.interests.pois),
+        recipes: new Set(this.interests.recipes),
+        syncedPois: new Set(this.interests.syncedPois),
+      };
+      if (resolvedAction === 'reset') {
+        candidate.items.clear();
+        candidate.pois.clear();
+        candidate.recipes.clear();
+      } else if (resolvedAction === 'set') {
+        if (nextItems !== undefined) candidate.items = new Set(nextItems);
+        if (nextPois !== undefined) candidate.pois = new Set(nextPois);
+        if (nextRecipes !== undefined) candidate.recipes = new Set(nextRecipes);
+      } else if (resolvedAction === 'add') {
+        for (const v of nextItems ?? []) candidate.items.add(v);
+        for (const v of nextPois ?? []) candidate.pois.add(v);
+        for (const v of nextRecipes ?? []) candidate.recipes.add(v);
+      } else if (resolvedAction === 'remove') {
+        for (const v of nextItems ?? []) candidate.items.delete(v);
+        for (const v of nextPois ?? []) candidate.pois.delete(v);
+        for (const v of nextRecipes ?? []) candidate.recipes.delete(v);
+      }
+      candidate.syncedPois = new Set(resolvePoiPrefabs([...candidate.pois], null));
+      for (const checkShard of ['surface', 'caves']) {
+        const count = this._configuredPoiWatch(checkShard, this.poiWatch, candidate.syncedPois).length;
+        if (count > 64) {
+          throw new Error(`poi_watch capacity exceeded (${count}/64 on ${checkShard}) after syncing interests.pois; remove entries first.`);
+        }
+      }
+      this.interests = candidate;
+      this.trace({
+        event: 'interests_updated',
+        action: resolvedAction,
+        items: [...this.interests.items],
+        pois: [...this.interests.pois],
+        recipes: [...this.interests.recipes],
+      });
+    }
+    const expandedItems = expandRecipeIngredients([...this.interests.recipes], this.observation?.recipes);
+    return {
+      action: resolvedAction,
+      items: [...this.interests.items],
+      pois: [...this.interests.pois],
+      recipes: [...this.interests.recipes],
+      expanded_items: [...new Set([...this.interests.items, ...expandedItems])],
+      synced_poi_watch: [...this.interests.syncedPois],
+      active_poi_watch: this.activePoiWatch(),
+    };
   }
 
   ownerId() {
@@ -149,11 +404,14 @@ export class GameBridge {
     return this.poiWatch.replaced ? [...this.poiWatch.replaced] : [...this.poiWatch.added];
   }
 
-  _configuredPoiWatch(shard, state = this.poiWatch) {
+  _configuredPoiWatch(shard, state = this.poiWatch, syncedPois = this.interests?.syncedPois) {
     const defaults = shard && Object.hasOwn(DEFAULT_POI_WATCH, shard) ? DEFAULT_POI_WATCH[shard] : [];
     const base = state.replaced ? [...state.replaced] : [...defaults];
     const combined = new Set(base.filter(p => !state.removed.has(p)));
     for (const p of state.added) combined.add(p);
+    for (const p of syncedPois ?? []) {
+      if (!state.removed.has(p)) combined.add(p);
+    }
     return [...combined];
   }
 
@@ -313,6 +571,8 @@ export class GameBridge {
         this.expedition = this.startExpedition(config, this.runtimeBuild, this.clock());
       }
       this.demoRecord = config;
+      this.runContext.run_id = resolved;
+      this.onTraceRotate?.(resolved);
     } else {
       this.expedition?.finish(this.clock());
       this.expedition = null;
@@ -324,11 +584,31 @@ export class GameBridge {
 
   disarmRlPolicy(reason = null) {
     if (!this.rlPolicy.active && this.rlPolicy.session === null && this.rlPolicy.activation_id === null) return;
-    this.rlPolicy = { ...this.rlPolicy, active: false, session: null, activation_id: null };
+    const prevActivationId = this.rlPolicy.activation_id;
+    this.rlPolicy = {
+      active: false,
+      backend: this.rlPolicy.backend,
+      url: this.rlPolicy.url,
+      hz: this.rlPolicy.hz,
+      session: null,
+      activation_id: null,
+    };
+    if (prevActivationId) {
+      const receipt = this.lastRlPolicyReceipt?.activation_id === prevActivationId ? this.lastRlPolicyReceipt : null;
+      const ok = receipt && ['guardian_killed', 'chest_spawned', 'succeeded'].includes(receipt.outcome ?? receipt.reason);
+      const cancelled = !ok && ['stop_requested', 'manual_takeover_or_session_mismatch', 'disabled', 'manual_disarm'].includes(reason);
+      this.decisions.completeInline('rl_policy', prevActivationId, {
+        status: ok ? 'succeeded' : cancelled ? 'cancelled' : 'failed',
+        receipt,
+        error: ok ? null : (reason ?? 'rl_policy_disarmed'),
+        obsSeq: this.session ? this.sequence : null,
+        obsSummary: this.summarySnapshot(),
+      });
+    }
     this.trace({ event: 'rl_policy', rl_policy: this.rlPolicy, ...(reason ? { reason } : {}) });
   }
 
-  setRlPolicy({ active, backend, port = 8767, hz, expected_session } = {}) {
+  setRlPolicy({ active, backend, port = 8767, hz, expected_session, atomic_handoff } = {}) {
     if (active && this.expedition && this.demoRecord.source === 'human') throw Error('Stop the human expedition recording before enabling combat.');
     const resolvedBackend = backend ?? this.rlPolicy.backend ?? 'lua';
     if (!['lua', 'rl'].includes(resolvedBackend)) {
@@ -353,9 +633,19 @@ export class GameBridge {
       if (this.observation.player?.movement_prediction === true) {
         throw new Error('Arming RL policy requires Lag Compensation (movement_prediction) OFF.');
       }
+      const hadPassiveGuard = Boolean(this.guardOwner);
+      const hadIdleAmbush = Boolean(this.combatMode.ambush_armed && !this.combatMode.active);
       if (this.active || this.tasks.active || this.play.active || this.pendingStop
-        || this.guardOwner || this.foreignOwner() || this.localSuspended() || this.combatMode.active) {
+        || this.foreignOwner() || this.localSuspended() || this.combatMode.active) {
         throw new Error('Another action, task, play session, or local defense owns the client; stop or wait for clearance before arming RL policy.');
+      }
+      const useAtomicHandoff = Boolean(atomic_handoff || hadPassiveGuard || hadIdleAmbush);
+      if (hadPassiveGuard) {
+        this.guardOwner = null;
+        this.directPolicy = null;
+      }
+      if (hadIdleAmbush) {
+        this.combatMode = { ...this.combatMode, ambush_armed: false };
       }
       this.rlPolicy = {
         active: true,
@@ -364,8 +654,10 @@ export class GameBridge {
         hz: cleanHz,
         session: this.session,
         activation_id: randomUUID(),
+        ...(useAtomicHandoff ? { atomic_handoff: true } : {}),
       };
     } else {
+      const prevActivationId = this.rlPolicy.activation_id;
       this.rlPolicy = {
         active: false,
         backend: resolvedBackend,
@@ -374,6 +666,15 @@ export class GameBridge {
         session: null,
         activation_id: null,
       };
+      if (prevActivationId) {
+        this.decisions.completeInline('rl_policy', prevActivationId, {
+          status: 'cancelled',
+          receipt: this.lastRlPolicyReceipt?.activation_id === prevActivationId ? this.lastRlPolicyReceipt : null,
+          error: 'manual_disarm',
+          obsSeq: this.session ? this.sequence : null,
+          obsSummary: this.summarySnapshot(),
+        });
+      }
     }
     this.trace({ event: 'rl_policy', rl_policy: this.rlPolicy });
     return { ...this.rlPolicy };
@@ -666,6 +967,7 @@ export class GameBridge {
       combat_rl: this.observation.combat_rl ?? null,
       map_unet: this.observation.map_unet ?? null,
       last_combat_rl_receipt: this.lastCombatRlReceipt,
+      last_rl_policy_receipt: this.lastRlPolicyReceipt,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
         : this.observation.local_control?.paused ? 'paused' : (this.localEncounter() || this.combatRlEncounter()) ? 'defending' : this.ownerId() ? 'active' : 'idle' },
@@ -1026,6 +1328,7 @@ export class GameBridge {
       this.disarmRlPolicy('session_changed');
       this.disarmCombatMode('session_changed', { clearAmbush: true });
       this.processedCombatRlReceiptSeq = 0;
+      this.processedRlPolicyReceiptSeq = 0;
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
       for (const query of this.mapPredictQueries.values()) query.reject(new Error('The game session changed during MapUNet inference.'));
@@ -1058,7 +1361,21 @@ export class GameBridge {
     this.lifecycle = data.lifecycle;
     const { recipe_page: page, map_predict_result: mapPredRes, ...observation } = data.observation;
     this.observation = observation;
+    const prevRollbacks = this.expedition?.stats?.rollbacks ?? 0;
     this.expedition?.observe(data, this.lastSeen);
+    if ((this.expedition?.stats?.rollbacks ?? 0) > prevRollbacks) {
+      this.runContext.is_restored = true;
+      this.decisions.recordControlChange({ kind: 'possible_rollback', rollbacks: this.expedition.stats.rollbacks });
+    }
+    const rlReceipt = observation.rl_policy?.last_receipt;
+    if (rlReceipt && Number.isInteger(rlReceipt.receipt_seq) && rlReceipt.receipt_seq > this.processedRlPolicyReceiptSeq) {
+      this.processedRlPolicyReceiptSeq = rlReceipt.receipt_seq;
+      this.lastRlPolicyReceipt = rlReceipt;
+      this.trace({ event: 'rl_policy_handoff', receipt: rlReceipt });
+      if (this.rlPolicy.active && (!rlReceipt.activation_id || rlReceipt.activation_id === this.rlPolicy.activation_id)) {
+        this.disarmRlPolicy(rlReceipt.reason ?? rlReceipt.outcome ?? 'rl_policy_handoff');
+      }
+    }
     if (this.lifecycle !== 'in_game' || observation.observation_failed || observation.player?.health?.current === 0) {
       this.guardOwner = null;
       this.disarmRlPolicy('lifecycle_or_observation_changed');
@@ -1178,6 +1495,12 @@ export class GameBridge {
       job.status = 'running';
       command = { id: job.id, verb: job.verb, args: job.args, owner_id: job.owner_id };
       if (job.nextWaypoint) command.next_waypoint = job.nextWaypoint;
+    }
+    const autonomyState = this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
+      : this.observation.local_control?.paused ? 'paused' : (this.localEncounter() || this.combatRlEncounter()) ? 'defending' : this.ownerId() ? 'active' : 'idle';
+    if (autonomyState !== this._lastAutonomyState) {
+      this.decisions.recordControlChange({ kind: 'autonomy_state', from: this._lastAutonomyState, to: autonomyState });
+      this._lastAutonomyState = autonomyState;
     }
     this.trace({ event: 'observation', session: this.session, seq: data.seq, lifecycle: this.lifecycle, observation: this.observation });
     const tracked = [this.tasks.active?.goal, ...(this.play.active?.milestones ?? []).filter(m => m.status !== 'succeeded').map(m => m.goal)]

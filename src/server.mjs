@@ -1,4 +1,4 @@
-import { Expedition } from './expedition.mjs';
+import { Expedition, TraceRotator } from './expedition.mjs';
 import { Oracle, startMapService } from './oracle.mjs';
 import express from 'express';
 import { mkdir, appendFile } from 'node:fs/promises';
@@ -15,6 +15,7 @@ const port = 8766;
 const runtimeBuild = await computeRuntimeBuild();
 const runtime = fileURLToPath(new URL('../.local/bridge/', import.meta.url));
 const demoDir = fileURLToPath(new URL('../.local/human-demos/', import.meta.url));
+const expeditionsDir = fileURLToPath(new URL('../.local/expeditions/', import.meta.url));
 await mkdir(runtime, { recursive: true, mode: 0o700 });
 let demoDirReady = false;
 let demoQueue = Promise.resolve();
@@ -23,24 +24,25 @@ const navigationStore = await NavigationStore.open(`${runtime}/navigation.json`,
   console.error(`Map memory write failed; stopping bridge: ${error.message}`);
   process.exit(1);
 } });
-let logQueue = Promise.resolve();
-let traceFailed = false;
+const traceRotator = new TraceRotator({
+  bridgeDir: runtime,
+  onError(error) {
+    console.error(`Trace write failed; stopping bridge: ${error.message}`);
+    process.exit(1);
+  },
+});
 let lastExpedition;
 const bridge = new GameBridge({
-  runtimeBuild, navigationStore,
+  runtimeBuild,
+  navigationStore,
+  expeditionsDir,
+  onTraceRotate: runId => traceRotator.rotate(runId),
   startExpedition(config, build, now) {
     lastExpedition = new Expedition(demoDir, config, build, now);
     return lastExpedition;
   },
   trace(entry) {
-    logQueue = logQueue.then(() => appendFile(`${runtime}/trace.jsonl`, JSON.stringify({ at: new Date().toISOString(), ...entry }) + '\n', { mode: 0o600 }));
-    logQueue.catch(error => {
-      if (!traceFailed) {
-        traceFailed = true;
-        console.error(`Trace write failed; stopping bridge: ${error.message}`);
-        process.exit(1);
-      }
-    });
+    traceRotator.write(entry);
   },
 });
 bridge.oracle = new Oracle();
@@ -144,7 +146,7 @@ app.get('/oracle/status', (_req, res) => {
   const slot = bridge.oracle.slot;
   res.json({ selected: bridge.observation.map_oracle?.selected_target, backend: bridge.observation.map_oracle?.backend, pending: slot?.pending, error: slot?.error, tiles: slot?.tiles });
 });
-app.get('/health', (_req, res) => res.json({ ok: true, connected: bridge.snapshot().connected }));
+app.get('/health', (_req, res) => res.json({ ok: true, connected: bridge.snapshot().connected, trace_path: traceRotator.filePath }));
 const snapshot = periodicSnapshots(bridge, { onError(error) {
   console.error(`DST periodic snapshot: ${error.message}`);
 } });
@@ -163,7 +165,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.on(signal, () => {
   mapService?.kill();
   listener.close(async () => {
     try {
-      await Promise.all([logQueue, demoQueue, lastExpedition?.pending, navigationStore.close()]);
+      bridge.decisions.flushPending('bridge_shutdown');
+      await Promise.all([traceRotator.close(), bridge.decisions.flush(), demoQueue, lastExpedition?.pending, navigationStore.close()]);
       process.exit(0);
     } catch (error) {
       console.error(`Bridge shutdown failed: ${error.message}`);

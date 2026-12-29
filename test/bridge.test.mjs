@@ -671,3 +671,58 @@ test('catalog pages use the native reply and late edge receipts stay in their ca
   b.exchange(portalPacket('s', 1, 'surface', {}, [receipt]));
   assert.equal(b.tasks.navigation.edge_landings?.length ?? 0, 0);
 });
+
+test('setRlPolicy supersedes passive cave guardOwner and idle ambush atomically while still rejecting active tasks and foreign owners', () => {
+  const b = new GameBridge();
+  b.exchange(portalPacket('c', 1, 'caves', {
+    player: { x: -200, z: 0, prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+  }));
+  // Complete a cave walk to leave passive guardOwner armed + idle combat ambush armed
+  const walk = b.command('move_to', { x: -205, z: 0 });
+  b.exchange(portalPacket('c', 2, 'caves', {
+    player: { x: -200, z: 0, prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+  }));
+  b.exchange(portalPacket('c', 3, 'caves', {
+    player: { x: -205, z: 0, prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+    local_control: { owner_id: walk.id, armed: true },
+  }, [{ id: walk.id, status: 'succeeded', result: { x: -205, z: 0 } }]));
+  b.armCombatBackend('lua', { ambushArmed: true });
+  assert.equal(b.guardOwner, walk.id);
+  assert.equal(b.combatMode.ambush_armed, true);
+
+  // Arming AG RL policy succeeds atomically, clearing passive guardOwner & idle ambush and setting atomic_handoff: true
+  const armed = b.setRlPolicy({ active: true, backend: 'lua' });
+  assert.equal(armed.active, true);
+  assert.equal(armed.atomic_handoff, true);
+  assert.equal(b.guardOwner, null);
+  assert.equal(b.combatMode.ambush_armed, false);
+  const ex = b.exchange(portalPacket('c', 4, 'caves', {
+    player: { x: -205, z: 0, prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false },
+  }));
+  assert.equal(ex.rl_policy.active, true);
+  assert.equal(ex.rl_policy.atomic_handoff, true);
+  assert.equal(ex.combat_mode.ambush_armed, false);
+  assert.equal(ex.control.keep_defense, false);
+
+  // Native rl_policy.last_receipt disarms bridge cleanly and records lastRlPolicyReceipt
+  const exDone = b.exchange(portalPacket('c', 5, 'caves', {
+    player: { x: -205, z: 0, prefab: 'wilson', health: { current: 140 }, controls_enabled: true, movement_prediction: false },
+    rl_policy: {
+      active: false,
+      last_receipt: { receipt_seq: 1, activation_id: armed.activation_id, outcome: 'guardian_killed', reason: 'guardian_killed', chest_id: '777' },
+    },
+  }));
+  assert.equal(exDone.rl_policy.active, false);
+  assert.equal(b.rlPolicy.active, false);
+  assert.equal(b.lastRlPolicyReceipt.chest_id, '777');
+
+  // Active non-guard task and orphaned foreign owner must STILL be rejected
+  b.tasks.start({ type: 'survive' });
+  assert.throws(() => b.setRlPolicy({ active: true }), /owns the client/);
+  b.command('stop', {});
+  b.exchange(portalPacket('c', 6, 'caves', {
+    player: { x: -205, z: 0, prefab: 'wilson', health: { current: 140 }, controls_enabled: true, movement_prediction: false },
+    local_control: { owner_id: 'other-owner', orphaned: true, encounter: { active: true } },
+  }));
+  assert.throws(() => b.setRlPolicy({ active: true }), /owns the client/);
+});
