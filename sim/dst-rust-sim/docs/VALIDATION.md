@@ -1,6 +1,6 @@
 # Measurement and validation plan
 
-**Status — baseline live measurements captured; automated parity gates implemented.** Live macOS build-`768999` server reference measurements and traces have been captured (summarized in [docs/research/LIVE_DST_MEASUREMENTS.md](research/LIVE_DST_MEASUREMENTS.md) and [docs/HANDOFF.md](HANDOFF.md), with raw saves/traces kept privately under `.local/`), and automated parity gates (`G1`–`G5`, `dst-rl` Gate T6, and `dst_replay::diff_replays`) run in `crates/dst-sim` and `crates/dst-rl`. The methodology and experimental matrices below govern ongoing validation and regression testing. Read [the evidence](FINDINGS.md) before converting an observation into an assertion.
+**Status — baseline live measurements captured; automated parity gates implemented.** Live macOS build-`768999` server reference measurements and traces have been captured (summarized in [docs/research/LIVE_DST_MEASUREMENTS.md](research/LIVE_DST_MEASUREMENTS.md) and [the unified handoff](../../../docs/HANDOFF.md), with raw saves/traces kept privately under `.local/`), and automated parity gates (`G1`–`G5`, `dst-rl` Gate T6, and `dst_replay::diff_replays`) run in `crates/dst-sim` and `crates/dst-rl`. The methodology and experimental matrices below govern ongoing validation and regression testing. Read [the evidence](FINDINGS.md) before converting an observation into an assertion.
 
 ## How to compare
 

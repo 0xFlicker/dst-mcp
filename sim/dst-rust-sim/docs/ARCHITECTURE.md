@@ -1,6 +1,6 @@
 # Runtime architecture
 
-**Status — implemented across 10 Cargo workspace member crates + 2 excluded `[patch.crates-io]` vendored Lua source crates.** The hypotheses originally framed below were evaluated against live build-`768999` server measurements and frozen into the implemented workspace specification in [docs/research/ARCHITECTURE_SPEC.md](research/ARCHITECTURE_SPEC.md). See [docs/HANDOFF.md](HANDOFF.md) for current verification verdicts, crate inventory, and remaining gaps. The design principles below remain the governing architectural invariants.
+**Status — implemented across 10 Cargo workspace member crates + 2 excluded `[patch.crates-io]` vendored Lua source crates.** The hypotheses originally framed below were evaluated against live build-`768999` server measurements and frozen into the implemented workspace specification in [docs/research/ARCHITECTURE_SPEC.md](research/ARCHITECTURE_SPEC.md). See [the unified handoff](../../../docs/HANDOFF.md) for current verification verdicts, crate inventory, and remaining gaps. The design principles below remain the governing architectural invariants.
 
 ## Boundaries
 

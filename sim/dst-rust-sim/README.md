@@ -64,7 +64,7 @@ cargo build --release -p dst-viewer -p dst-rl -p dst-sim --offline
 | Document | What it answers |
 | --- | --- |
 | [DST Native RL v1.0 spec](docs/RL_NATIVE_V1_SPEC.md) | Locked `dst_native_v1` tensor/mask/9-verb/C-ABI spec, legacy migration tables, live Steam MCP upgrade guide, and ready-to-train PyTorch PPO code |
-| [Session handoff](docs/HANDOFF.md) | Current verified build state, test verdicts, benchmark numbers, and remaining gaps |
+| [Unified session handoff](../../docs/HANDOFF.md) | Current verified build state, test verdicts, benchmark numbers, next-stage plans, and remaining gaps |
 | [Architecture blueprint](docs/research/ARCHITECTURE_SPEC.md) | Frozen crate interfaces, data types, and ownership boundaries |
 | [Live build-768999 measurements](docs/research/LIVE_DST_MEASUREMENTS.md) | Authoritative tick order, physics, animation, light, and spatial ground truth |
 | [Lua runtime feasibility plan](docs/RUNTIME_PLAN.md) | Native dependency strategy and throughput/memory benchmarking criteria |

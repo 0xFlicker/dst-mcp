@@ -93,7 +93,7 @@ This repository is **intentionally public**. The project controls a real Don't S
 
 - `mod/`: client-only Lua adapter. Polls localhost and uses DST's native lobby, replicas, action picker, locomotor, and RPCs.
 - `map_model/`: offline DST worldgen dataset generator, 1:1 tile Overworld & Caves MapUNets, geodesic expected-travel-time frontier ranker, and loopback PyTorch inference server (`127.0.0.1:8768`). See `docs/MAP_UNET.md`.
-- `sim/dst-rust-sim/`: self-contained Cargo workspace for the full-game headless Rust DST simulator (`dst-sim`, `dst-rl` / `libdst_rl` C-ABI `SimPool`, `dst-replay`, `dst-viewer`, Build `768999` LuaJIT/Lua 5.1.5 + optional Bullet3) and authoritative DST Native RL v1.0 spec (`sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md`, `sim/dst-rust-sim/docs/HANDOFF.md`).
+- `sim/dst-rust-sim/`: self-contained Cargo workspace for the full-game headless Rust DST simulator (`dst-sim`, `dst-rl` / `libdst_rl` C-ABI `SimPool`, `dst-replay`, `dst-viewer`, Build `768999` LuaJIT/Lua 5.1.5 + optional Bullet3) and authoritative DST Native RL v1.0 spec (`sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md`; unified session handoff in `docs/HANDOFF.md`).
 - `src/bridge.mjs`: one active command, lifecycle/session tracking, stale-session rejection, completion and timeout state.
 - `src/server.mjs`: Streamable HTTP MCP endpoint and game exchange endpoint, both loopback-only on port 8766.
 - `scripts/call.mjs`: real MCP SDK client for inspection and command calls.

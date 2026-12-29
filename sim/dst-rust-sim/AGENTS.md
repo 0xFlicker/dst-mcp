@@ -1,6 +1,6 @@
 # Working on dst-rust-sim
 
-Read [README.md](README.md), [the handoff](docs/HANDOFF.md), [findings](docs/FINDINGS.md), [design](docs/ARCHITECTURE.md) and [validation plan](docs/VALIDATION.md) before starting. Follow the operator's current request. This bootstrap is documentation only. The proposed experiments do not authorize game changes or a runtime build on their own.
+Read [README.md](README.md), [the unified handoff](../../docs/HANDOFF.md), [findings](docs/FINDINGS.md), [design](docs/ARCHITECTURE.md) and [validation plan](docs/VALIDATION.md) before starting. Follow the operator's current request. This bootstrap is documentation only. The proposed experiments do not authorize game changes or a runtime build on their own.
 
 ## Repository discipline
 
@@ -21,4 +21,4 @@ Read [README.md](README.md), [the handoff](docs/HANDOFF.md), [findings](docs/FIN
 - Distinguish local Lua observations, binary metadata interpretations, live measurements, sibling simulator assumptions and proposals. Record the build and relevant revision for each result.
 - Never silently fake a gameplay-affecting API. Fail with the missing call and scenario. Treat a cosmetic stub as provisional until its return values, chaining and event effects have been checked.
 - Compare event order and first divergence before tuning end results. Keep native timing, Lua state time, animation frames and client sampling distinct. A client frame count alone cannot establish server timing.
-- Keep docs/HANDOFF.md current with decisions, open questions, next experiments and verification status. Make the next session reproducible without relying on chat history.
+- Keep the root `docs/HANDOFF.md` current with decisions, open questions, next experiments and verification status. Make the next session reproducible without relying on chat history.
