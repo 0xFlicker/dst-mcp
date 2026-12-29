@@ -175,13 +175,19 @@ struct DstBulletWorld {
     // Static world tile walls keyed by collision_group
     std::unordered_map<uint32_t, std::unique_ptr<TileWallLayer>> wall_layers;
 
-    // Contact output buffer populated during step()
+    // Contact output & reusable per-substep scratch buffers (zero heap allocs per substep)
     std::vector<CContactEvent> step_contacts;
-    std::unordered_map<uint64_t, int32_t> pair_life_prev;
-    std::unordered_map<uint64_t, int32_t> pair_life_curr;
+    std::vector<CContactEvent> sub_events_scratch;
+    std::vector<std::pair<uint64_t, int32_t>> pair_life_prev;
+    std::vector<std::pair<uint64_t, int32_t>> pair_life_curr;
 
     DstBulletWorld(const CCalibration& c) : cal(c) {
-        config = std::make_unique<btDefaultCollisionConfiguration>();
+        // Right-sized pools (~0.7 MiB instead of 5.7 MiB per world); Bullet gracefully
+        // falls back to btAlignedAlloc if a world ever exceeds 512 simultaneous manifolds.
+        btDefaultCollisionConstructionInfo ci;
+        ci.m_defaultMaxPersistentManifoldPoolSize = 512;
+        ci.m_defaultMaxCollisionAlgorithmPoolSize = 512;
+        config = std::make_unique<btDefaultCollisionConfiguration>(ci);
         dispatcher = std::make_unique<btCollisionDispatcher>(config.get());
         broadphase = std::make_unique<btDbvtBroadphase>();
         solver = std::make_unique<btSequentialImpulseConstraintSolver>();
@@ -195,7 +201,13 @@ struct DstBulletWorld {
         auto& info = world->getSolverInfo();
         info.m_solverMode &= ~SOLVER_RANDMIZE_ORDER;
         info.m_solverMode &= ~SOLVER_USE_WARMSTARTING;
+        info.m_splitImpulse = 0; // keeps gNumSplitImpulseRecoveries global untouched
         info.m_numIterations = 10;
+
+        step_contacts.reserve(32);
+        sub_events_scratch.reserve(32);
+        pair_life_prev.reserve(32);
+        pair_life_curr.reserve(32);
 
         // Ground plane at Y = 0
         ground_shape = std::make_unique<btStaticPlaneShape>(btVector3(0.0f, 1.0f, 0.0f), 0.0f);
@@ -449,11 +461,11 @@ struct DstBulletWorld {
             urec->entity_pos = btVector3(o.x(), o.y() - urec->y_offset, o.z());
         }
 
-        // Collect manifolds deterministically
+        // Collect manifolds deterministically with zero per-substep heap allocations
         self->pair_life_curr.clear();
         const int num_manifolds = self->dispatcher->getNumManifolds();
-        std::vector<CContactEvent> sub_events;
-        sub_events.reserve(static_cast<size_t>(num_manifolds));
+        auto& sub_events = self->sub_events_scratch;
+        sub_events.clear();
 
         for (int i = 0; i < num_manifolds; ++i) {
             btPersistentManifold* m = self->dispatcher->getManifoldByIndexInternal(i);
@@ -485,16 +497,25 @@ struct DstBulletWorld {
             const uint64_t key = (ga < gb)
                                      ? ((static_cast<uint64_t>(ga) << 32) | gb)
                                      : ((static_cast<uint64_t>(gb) << 32) | ga);
-            if (self->pair_life_curr.find(key) != self->pair_life_curr.end()) {
+            bool already_seen = false;
+            for (const auto& kv : self->pair_life_curr) {
+                if (kv.first == key) {
+                    already_seen = true;
+                    break;
+                }
+            }
+            if (already_seen) {
                 continue;
             }
             int32_t prev_life = 0;
-            auto it = self->pair_life_prev.find(key);
-            if (it != self->pair_life_prev.end()) {
-                prev_life = it->second;
+            for (const auto& kv : self->pair_life_prev) {
+                if (kv.first == key) {
+                    prev_life = kv.second;
+                    break;
+                }
             }
             const int32_t life = prev_life + 1;
-            self->pair_life_curr[key] = life;
+            self->pair_life_curr.emplace_back(key, life);
 
             btVector3 pa = best->getPositionWorldOnA();
             btVector3 pb = best->getPositionWorldOnB();

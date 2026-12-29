@@ -99,6 +99,7 @@ impl TagSet {
     /// - No `cant` tags present (exclusion wins)
     /// - If `has_oneof` is true, at least one `oneof` tag present (`mustoneof = {}` sets `has_oneof = false` -> matches all!)
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn matches_filter(
         &self,
         must_hot: u128,

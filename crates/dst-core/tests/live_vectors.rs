@@ -1,5 +1,6 @@
 //! Unit tests verifying `dst-core` primitives against live macOS DST build `768999`
 //! ground-truth vectors (`docs/research/LIVE_DST_MEASUREMENTS.md`).
+#![allow(clippy::excessive_precision, clippy::assertions_on_constants)]
 
 use dst_core::{
     anglediff_f32, collision, klei_hash, klei_perlin, smallhash, DeterministicRng, Guid,

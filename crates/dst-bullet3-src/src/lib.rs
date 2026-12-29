@@ -20,6 +20,8 @@ pub fn compile_unity(out_lib_name: &str, extra_cpp_files: &[&Path]) {
         .warnings(false)
         .include(&src)
         .define("BT_NO_SIMD_OPERATOR_OVERLOADS", None)
+        .define("BT_NO_PROFILE", "1")
+        .define("BT_THREADSAFE", "1")
         .file(src.join("btLinearMathAll.cpp"))
         .file(src.join("btBulletCollisionAll.cpp"))
         .file(src.join("btBulletDynamicsAll.cpp"))

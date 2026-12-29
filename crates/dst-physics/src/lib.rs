@@ -1060,4 +1060,120 @@ mod tests {
             "coast wall parity mismatch: fast={xf7:.4} bullet={xb7:.4}"
         );
     }
+
+    #[cfg(feature = "bullet3")]
+    #[test]
+    fn bullet3_multithreaded_8t_stress_and_scaling() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Instant;
+
+        fn run_worker_scene(ticks: usize) -> (Vec3, Vec3, usize) {
+            let mut bt = Bullet3Backend::default();
+            let mut contacts = Vec::new();
+            // AG + Wilson + 4 pillars + 4 coastline wall segments (mirrors AG Arena workload)
+            let world_guid = Guid(999);
+            bt.set_world_tile_walls(
+                world_guid,
+                collision::LAND_OCEAN_LIMITS,
+                &[
+                    TileWallSegment { ax: -20.0, az: -20.0, bx: 20.0, bz: -20.0, height: 16.0 },
+                    TileWallSegment { ax: 20.0, az: -20.0, bx: 20.0, bz: 20.0, height: 16.0 },
+                    TileWallSegment { ax: 20.0, az: 20.0, bx: -20.0, bz: 20.0, height: 16.0 },
+                    TileWallSegment { ax: -20.0, az: 20.0, bx: -20.0, bz: -20.0, height: 16.0 },
+                ],
+            );
+            spawn_pillar(&mut bt, 200, 2.35, 2.0, Vec3::ZERO);
+            spawn_pillar(&mut bt, 201, 2.35, 2.0, Vec3::new(10.0, 0.0, 10.0));
+            spawn_pillar(&mut bt, 202, 2.35, 2.0, Vec3::new(-10.0, 0.0, 10.0));
+            spawn_pillar(&mut bt, 203, 2.35, 2.0, Vec3::new(10.0, 0.0, -10.0));
+
+            let ag = bt.create_body(Guid(100));
+            bt.set_mass(ag, 1000.0);
+            bt.set_friction(ag, 0.0);
+            bt.set_damping(ag, 5.0);
+            bt.set_collision_group(ag, collision::GIANTS);
+            bt.set_collision_mask(
+                ag,
+                collision::WORLD | collision::OBSTACLES | collision::CHARACTERS | collision::GIANTS,
+            );
+            bt.set_capsule(ag, 1.75, 4.0);
+            bt.set_has_collision_callback(ag, true);
+            bt.teleport(ag, Vec3::new(-10.0, 0.0, 0.0));
+
+            let wilson = spawn_character(&mut bt, 1, 75.0, 0.5, 1.0, Vec3::new(-4.0, 0.0, 1.5));
+            bt.set_has_collision_callback(wilson, true);
+            bt.set_motor_vel(ag, Vec3::new(17.0, 0.0, 0.0));
+            bt.set_motor_vel(wilson, Vec3::new(6.0, 0.0, 0.0));
+
+            let mut total_contacts = 0usize;
+            for t in 0..ticks {
+                if t % 60 == 30 {
+                    bt.teleport(ag, Vec3::new(-10.0, 0.0, 0.0));
+                    bt.teleport(wilson, Vec3::new(-4.0, 0.0, 1.5));
+                }
+                bt.step(TICK_DT_F32, &mut contacts);
+                total_contacts += contacts.len();
+            }
+            (bt.get_position(ag), bt.get_position(wilson), total_contacts)
+        }
+
+        let ticks_per_thread = 1200;
+        // 1T baseline
+        let t0 = Instant::now();
+        let ref_res = run_worker_scene(ticks_per_thread);
+        let dt_1t = t0.elapsed().as_secs_f64();
+        let rt_1t = (ticks_per_thread as f64 / 30.0) / dt_1t;
+
+        // 8T parallel independent Bullet3Backend worlds
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let ts = Instant::now();
+                let res = run_worker_scene(ticks_per_thread);
+                (ts.elapsed().as_secs_f64(), res)
+            }));
+        }
+        let mut max_dt_8t = 0.0f64;
+        for h in handles {
+            let (dt, res) = h.join().expect("Bullet3 worker panicked");
+            max_dt_8t = max_dt_8t.max(dt);
+            assert_eq!(
+                res.0.x.to_bits(),
+                ref_res.0.x.to_bits(),
+                "8T AG position diverged from 1T baseline!"
+            );
+            assert_eq!(
+                res.1.x.to_bits(),
+                ref_res.1.x.to_bits(),
+                "8T Wilson position diverged from 1T baseline!"
+            );
+            assert_eq!(res.2, ref_res.2, "8T contact count diverged from 1T baseline!");
+        }
+        let rt_8t = ((threads * ticks_per_thread) as f64 / 30.0) / max_dt_8t;
+        let speedup = rt_8t / rt_1t;
+        eprintln!(
+            "Bullet3 pure scaling: 1T={:.1}x RT ({:.2} ms) | 8T={:.1}x RT ({:.2} ms) | speedup={:.2}x",
+            rt_1t,
+            dt_1t * 1e3,
+            rt_8t,
+            max_dt_8t * 1e3,
+            speedup
+        );
+        let hw = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let min_speedup = if hw >= 8 {
+            3.0
+        } else if hw >= 4 {
+            2.0
+        } else {
+            1.0
+        };
+        assert!(
+            speedup >= min_speedup,
+            "expected strong multi-core Bullet3 scaling (>={min_speedup:.1}x on {hw} hw threads), got {speedup:.2}x (1T={rt_1t:.1}x RT, 8T={rt_8t:.1}x RT)"
+        );
+    }
 }
