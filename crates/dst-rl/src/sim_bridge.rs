@@ -1,0 +1,1618 @@
+//! Real-simulation zero-cheat adapter bridging `dst_sim::Simulation` to `dst-rl`:
+//!
+//! 1. [`extract_zero_cheat_view`]: projects live authoritative `Simulation` state into a strict
+//!    client-observable [`ZeroCheatView`] (enforcing `CanEntitySeeTarget` darkness/vision gating,
+//!    `MapExplorer` fog-of-war gating, and structural omission of mob HP, combat cooldowns, and
+//!    internal StateGraph/Brain state).
+//! 2. [`dispatch_client_rpc`]: converts client-originated [`ClientRpc`] commands (after
+//!    Lag-Comp-OFF FIFO [`RpcDelayQueue`] delivery and `64.0u` click clamping) into native
+//!    `dst_sim::SimRpc` / DST `BufferedAction` calls on `ThePlayer`.
+//! 3. End-to-end Gate T6 rollout runners driving unmodified `dst-mcp` `combat_lua_runtime.lua`,
+//!    `ag_lua_runtime.lua`, and `MapOracle` (`LuaMobileUNetOracle` / `HttpMapUNetOracle`) against
+//!    real `dst_sim::Simulation` instances with optional `DSTRPL01` `.dstreplay` export.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use dst_core::{klei_hash, Guid, Vec3};
+use dst_lua::{HostState, ScriptsArchive};
+use dst_sim::{PhysicsBackendKind, SimConfig, SimPopulationMode, SimRpc, Simulation, WorldInput};
+use dst_world::{world_tiles, ShardKind, WorldSource};
+use mlua::Table;
+use serde_json::Value as JsonValue;
+
+use crate::error::RlError;
+use crate::latency::{
+    clamp_click_to_range, translate_ag_action, translate_combat_action, ClientRpc, LatencyConfig,
+    ObsDelayRing, RpcDelayQueue,
+};
+use crate::lua_policy::{AgLuaPolicy, CombatLuaPolicy};
+use crate::map_oracle::{MapOracle, MapPredictRequest, VisitedBranch};
+use crate::zero_cheat::{
+    ClientCraftSnap, ClientEntitySnap, ClientHazardSnap, ClientInvItem, ClientInventorySnap,
+    ClientLootSnap, ClientPlayerSnap, ClientWorldEnv, LocalObstacle, ZeroCheatView,
+    DEFAULT_ENTITY_OBS_RANGE,
+};
+
+/// Summary metrics returned by [`run_combat_sim_trial`] and [`run_ag_sim_trial`].
+#[derive(Clone, Debug)]
+pub struct SimTrialSummary {
+    pub policy_schema: String,
+    pub steps_run: u32,
+    pub ticks_run: u64,
+    pub rpcs_enqueued: usize,
+    pub rpcs_delivered: usize,
+    pub player_start_hp: f32,
+    pub player_end_hp: f32,
+    pub player_start_pos: [f32; 2],
+    pub player_end_pos: [f32; 2],
+    pub player_alive: bool,
+    pub visible_mobs_start: usize,
+    pub visible_mobs_end: usize,
+    pub overlap_threat_steps: u32,
+    pub mean_policy_ms: f64,
+    pub replay_path: Option<PathBuf>,
+}
+
+/// Summary metrics returned by [`run_mapunet_sim_trial`].
+#[derive(Clone, Debug)]
+pub struct MapUNetSimSummary {
+    pub backend: String,
+    pub shard: String,
+    pub target: String,
+    pub steps_run: u32,
+    pub ticks_run: u64,
+    pub oracle_queries: u32,
+    pub revealed_tiles_start: usize,
+    pub revealed_tiles_end: usize,
+    pub witnessed_pois_end: usize,
+    pub player_start_pos: [f32; 2],
+    pub player_end_pos: [f32; 2],
+    pub travel_distance_u: f32,
+    pub last_top_frontier: Option<[f32; 2]>,
+    pub replay_path: Option<PathBuf>,
+}
+
+fn read_item_percent(item: &Table) -> f32 {
+    let Ok(cmps) = item.raw_get::<Table>("components") else {
+        return 1.0;
+    };
+    if let Ok(armor) = cmps.raw_get::<Table>("armor") {
+        if let (Ok(c), Ok(m)) = (armor.get::<f64>("condition"), armor.get::<f64>("maxcondition")) {
+            if m > 0.0 {
+                return (c / m).clamp(0.0, 1.0) as f32;
+            }
+        }
+    }
+    if let Ok(fu) = cmps.raw_get::<Table>("finiteuses") {
+        if let (Ok(c), Ok(t)) = (fu.get::<f64>("current"), fu.get::<f64>("total")) {
+            if t > 0.0 {
+                return (c / t).clamp(0.0, 1.0) as f32;
+            }
+        }
+    }
+    if let Ok(fueled) = cmps.raw_get::<Table>("fueled") {
+        if let (Ok(c), Ok(m)) = (fueled.get::<f64>("currentfuel"), fueled.get::<f64>("maxfuel")) {
+            if m > 0.0 {
+                return (c / m).clamp(0.0, 1.0) as f32;
+            }
+        }
+    }
+    if let Ok(perish) = cmps.raw_get::<Table>("perishable") {
+        if let (Ok(c), Ok(m)) = (
+            perish.get::<f64>("perishremainingtime"),
+            perish.get::<f64>("perishtime"),
+        ) {
+            if m > 0.0 {
+                return (c / m).clamp(0.0, 1.0) as f32;
+            }
+        }
+    }
+    1.0
+}
+
+fn read_stack_size(item: &Table) -> u32 {
+    item.raw_get::<Table>("components")
+        .ok()
+        .and_then(|c| c.raw_get::<Table>("stackable").ok())
+        .and_then(|s| s.get::<u32>("stacksize").ok())
+        .unwrap_or(1)
+}
+
+fn has_tag_fast(st: &HostState, rec_tags: &dst_core::TagSet, name: &str) -> bool {
+    st.tags.lookup(name).is_some_and(|tid| rec_tags.contains(tid))
+}
+
+fn is_pillar_prefab(prefab: &str) -> bool {
+    matches!(
+        prefab,
+        "pillar_ruins"
+            | "pillar_cave"
+            | "pillar_cave_rock"
+            | "pillar_algae"
+            | "pillar_stalactite"
+            | "ruins_statue_head"
+            | "ruins_statue_mage"
+    )
+}
+
+fn is_shadow_prefab(prefab: &str) -> bool {
+    matches!(
+        prefab,
+        "crawlinghorror" | "terrorbeak" | "crawlingnightmare" | "nightmarebeak"
+    )
+}
+
+fn is_tentacle_prefab(prefab: &str) -> bool {
+    matches!(prefab, "tentacle" | "bigshadowtentacle")
+}
+
+fn is_known_mob_prefab(prefab: &str) -> bool {
+    matches!(
+        prefab,
+        "minotaur"
+            | "spider"
+            | "spider_warrior"
+            | "spider_hider"
+            | "spider_spitter"
+            | "spider_dropper"
+            | "spider_moon"
+            | "spiderqueen"
+            | "hound"
+            | "firehound"
+            | "icehound"
+            | "beefalo"
+            | "tallbird"
+            | "rook"
+            | "rook_nightmare"
+            | "knight"
+            | "knight_nightmare"
+            | "bishop"
+            | "bishop_nightmare"
+            | "pigman"
+            | "bunnyman"
+            | "merm"
+            | "monkey"
+            | "slurper"
+            | "bat"
+            | "frog"
+            | "mosquito"
+            | "bee"
+            | "killerbee"
+            | "koalefant_summer"
+            | "koalefant_winter"
+            | "deerclops"
+            | "bearger"
+            | "dragonfly"
+            | "moose"
+            | "klaus"
+    )
+}
+
+fn is_light_or_hazard_prefab(prefab: &str) -> bool {
+    matches!(
+        prefab,
+        "lantern"
+            | "torch"
+            | "campfire"
+            | "firepit"
+            | "coldfire"
+            | "coldfirepit"
+            | "nightlight"
+            | "starstaff_light"
+            | "stafflight"
+            | "staffcoldlight"
+            | "sporecloud"
+            | "eyeturret"
+            | "shadowmeteor"
+            | "groundpoundring_fx"
+    )
+}
+
+fn is_solid_obstacle_prefab(prefab: &str) -> bool {
+    is_pillar_prefab(prefab)
+        || prefab.starts_with("evergreen")
+        || prefab.starts_with("deciduoustree")
+        || prefab.starts_with("twiggytree")
+        || prefab.starts_with("rock")
+        || prefab.starts_with("wall_")
+        || prefab.starts_with("statue")
+}
+
+fn is_client_attack_anim(anim: &str) -> bool {
+    anim.starts_with("atk")
+        || anim.starts_with("jump_atk")
+        || anim == "gore"
+        || anim == "bite"
+        || anim == "leap_attack"
+}
+
+fn client_can_build(builder: &Table, recipe_name: &str) -> bool {
+    builder
+        .get::<mlua::Function>("CanBuild")
+        .ok()
+        .and_then(|f| f.call::<bool>((builder.clone(), recipe_name)).ok())
+        .unwrap_or(false)
+}
+
+/// Projects authoritative `dst_sim::Simulation` state into a strict zero-cheat [`ZeroCheatView`]
+/// for `player_guid`.
+///
+/// # Anti-Cheat Guarantees
+/// - Only reads Wilson's own replicated state (position, velocity, vitals, equipment, inventory,
+///   craftability, own animation, own light exposure).
+/// - Every nearby entity is filtered through [`ZeroCheatView::can_see_point`] (`CanEntitySeeTarget`
+///   darkness/vision formula) and truncated to [`DEFAULT_ENTITY_OBS_RANGE`] (`48.0u`).
+/// - **NEVER** reads mob `components.health`, combat cooldowns, internal StateGraph names/timers,
+///   or Brain state.
+/// - `revealed_tiles` and `witnessed_pois` are gated strictly by `st.map_explorer.is_tile_revealed`.
+pub fn extract_zero_cheat_view(
+    sim: &Simulation,
+    player_guid: Guid,
+) -> Result<ZeroCheatView, RlError> {
+    let lua = sim.host().lua();
+    let ents_tbl: Table = lua.globals().raw_get("Ents")?;
+    let st = sim.host().state().borrow();
+
+    let Some(p_rec) = st.entities.get(player_guid).filter(|r| r.valid) else {
+        return Err(RlError::InvalidArg(format!(
+            "player guid {} is invalid or removed",
+            player_guid.0
+        )));
+    };
+
+    let player_pos = st.entities.world_position(player_guid);
+    let player_vel = p_rec
+        .physics_body
+        .map(|bh| st.physics.get_velocity(bh))
+        .unwrap_or(Vec3::ZERO);
+    let (p_anim, p_anim_frame) = match p_rec.anim_state.as_ref() {
+        Some(a) => (
+            st.anim_catalog
+                .anim_name(a.current_anim_hash)
+                .unwrap_or("")
+                .to_owned(),
+            a.get_current_animation_frame(&st.anim_catalog),
+        ),
+        None => (String::new(), 0),
+    };
+
+    let light_val = st.lights.get_light_at_point(player_pos);
+    let in_light = st
+        .lights
+        .watcher(player_guid)
+        .map(|w| w.in_light)
+        .unwrap_or(light_val > 0.075);
+    let on_road = st.roads.is_on_road(&st.map, player_pos.x, player_pos.z);
+    let on_web = st.creep.on_creep(&st.map, player_pos.x, player_pos.z);
+
+    let shard_kind = sim.world_summary().shard;
+    let is_caves = matches!(shard_kind, ShardKind::Caves);
+    let shard_name = match shard_kind {
+        ShardKind::Caves => "caves",
+        ShardKind::Surface | ShardKind::Arena => "surface",
+    };
+
+    let (day, phase, nightmare_phase, is_fullmoon) = lua
+        .globals()
+        .raw_get::<Table>("TheWorld")
+        .ok()
+        .and_then(|w| w.raw_get::<Table>("state").ok())
+        .map(|ws| {
+            let cycles = ws.raw_get::<u32>("cycles").unwrap_or(0);
+            let ph = ws
+                .raw_get::<String>("phase")
+                .unwrap_or_else(|_| if is_caves { "night" } else { "day" }.to_owned());
+            let nm = ws
+                .raw_get::<String>("nightmarephase")
+                .unwrap_or_else(|_| "calm".to_owned());
+            let fm = ws.raw_get::<bool>("isfullmoon").unwrap_or(false);
+            (cycles + 1, ph, nm, fm)
+        })
+        .unwrap_or_else(|| {
+            (
+                1,
+                if is_caves { "night" } else { "day" }.to_owned(),
+                "calm".to_owned(),
+                false,
+            )
+        });
+
+    let world_env = ClientWorldEnv {
+        sim_t: st.clock.time() as f32,
+        tick: st.clock.tick,
+        day: day as f32,
+        shard: shard_name.to_owned(),
+        is_caves,
+        phase,
+        nightmare_phase,
+        is_fullmoon,
+    };
+
+    let mut player = ClientPlayerSnap {
+        guid: player_guid,
+        x: player_pos.x,
+        z: player_pos.z,
+        vx: player_vel.x,
+        vz: player_vel.z,
+        rot_deg: p_rec.rotation_deg,
+        in_light,
+        light_val,
+        on_road,
+        on_web,
+        anim: p_anim,
+        anim_frame: p_anim_frame,
+        moving: player_vel.length_sq_xz() > 0.04,
+        ..ClientPlayerSnap::default()
+    };
+
+    // Player's own client-replicated vitals, tags, equipment, inventory, and craftability.
+    let mut player_lua_inst: Option<Table> = None;
+    if let Ok(inst) = ents_tbl.raw_get::<Table>(player_guid.0) {
+        if let Ok(sg) = inst.raw_get::<Table>("sg") {
+            if let Ok(has_st) = sg.get::<mlua::Function>("HasStateTag") {
+                player.busy = has_st.call::<bool>((sg.clone(), "busy")).unwrap_or(false);
+                player.attacking = has_st.call::<bool>((sg.clone(), "attack")).unwrap_or(false);
+                if has_st.call::<bool>((sg.clone(), "moving")).unwrap_or(false) {
+                    player.moving = true;
+                }
+            }
+        }
+        player.is_ghost = has_tag_fast(&st, &p_rec.tags, "playerghost");
+        if has_tag_fast(&st, &p_rec.tags, "busy") {
+            player.busy = true;
+        }
+        if has_tag_fast(&st, &p_rec.tags, "attack") {
+            player.attacking = true;
+        }
+
+        if let Ok(cmps) = inst.raw_get::<Table>("components") {
+            if let Ok(hp) = cmps.raw_get::<Table>("health") {
+                player.hp = hp.get::<f64>("currenthealth").unwrap_or(150.0) as f32;
+                player.hp_max = hp.get::<f64>("maxhealth").unwrap_or(150.0) as f32;
+                player.alive = player.hp > 0.0 && !player.is_ghost;
+            }
+            if let Ok(hun) = cmps.raw_get::<Table>("hunger") {
+                player.hunger = hun.get::<f64>("current").unwrap_or(150.0) as f32;
+            }
+            if let Ok(san) = cmps.raw_get::<Table>("sanity") {
+                player.sanity = san.get::<f64>("current").unwrap_or(200.0) as f32;
+                player.sanity_max = san.get::<f64>("max").unwrap_or(200.0) as f32;
+            }
+            if let Ok(moist) = cmps.raw_get::<Table>("moisture") {
+                let m = moist.get::<f64>("moisture").unwrap_or(0.0);
+                let mm = moist.get::<f64>("maxmoisture").unwrap_or(100.0);
+                if mm > 0.0 {
+                    player.wet_pct = (m / mm).clamp(0.0, 1.0) as f32;
+                }
+            }
+            if let Ok(inv) = cmps.raw_get::<Table>("inventory") {
+                let mut inv_snap = ClientInventorySnap::default();
+                let mut occupied_slots = 0u32;
+
+                if let Ok(eq) = inv.raw_get::<Table>("equipslots") {
+                    for slot_key in ["hands", "head", "body"] {
+                        if let Ok(item) = eq.raw_get::<Table>(slot_key) {
+                            let pf = item.raw_get::<String>("prefab").unwrap_or_default();
+                            let pct = read_item_percent(&item);
+                            let iguid = item.raw_get::<u32>("GUID").unwrap_or(0);
+                            match slot_key {
+                                "hands" => {
+                                    player.hands = Some(pf.clone());
+                                    player.hands_pct = pct;
+                                    if pf == "lantern" {
+                                        inv_snap.has_lantern_carried = true;
+                                        inv_snap.lantern_pct = inv_snap.lantern_pct.max(pct);
+                                    } else if pf == "hambat" {
+                                        inv_snap.hambat_pct = inv_snap.hambat_pct.max(pct);
+                                    }
+                                }
+                                "head" => {
+                                    player.head = Some(pf.clone());
+                                    player.head_pct = pct;
+                                }
+                                "body" => {
+                                    player.body = Some(pf.clone());
+                                    player.body_pct = pct;
+                                }
+                                _ => {}
+                            }
+                            if iguid > 0 {
+                                inv_snap.items.push(ClientInvItem {
+                                    guid: Some(iguid),
+                                    prefab: pf,
+                                    count: 1,
+                                    pct,
+                                });
+                            }
+                        }
+                    }
+                }
+
+                if let Ok(items) = inv.raw_get::<Table>("itemslots") {
+                    for slot in 1u8..=15 {
+                        if let Ok(item) = items.raw_get::<Table>(slot) {
+                            occupied_slots += 1;
+                            let pf = item.raw_get::<String>("prefab").unwrap_or_default();
+                            let count = read_stack_size(&item);
+                            let pct = read_item_percent(&item);
+                            let iguid = item.raw_get::<u32>("GUID").unwrap_or(0);
+                            match pf.as_str() {
+                                "hambat" => {
+                                    inv_snap.hambat_cnt += count;
+                                    inv_snap.hambat_pct = inv_snap.hambat_pct.max(pct);
+                                }
+                                "spear" => inv_snap.spear_cnt += count,
+                                "axe" => inv_snap.axe_cnt += count,
+                                "pickaxe" => inv_snap.pickaxe_cnt += count,
+                                "footballhat" | "ruinshat" | "wathgrithrhat" => {
+                                    inv_snap.hat_cnt += count;
+                                }
+                                "armorwood" | "armorruins" | "armormarble" => {
+                                    inv_snap.armorwood_cnt += count;
+                                }
+                                "lantern" => {
+                                    inv_snap.has_lantern_carried = true;
+                                    inv_snap.lantern_pct = inv_snap.lantern_pct.max(pct);
+                                }
+                                "torch" => inv_snap.torch_cnt += count,
+                                "wormlight" | "wormlight_lesser" => inv_snap.glow_cnt += count,
+                                "lightbulb" => inv_snap.bulb_cnt += count,
+                                "blue_cap" | "blue_cap_cooked" | "pierogi" | "healingsalve"
+                                | "spidergland" | "bandage" | "butter" | "butterflywings" => {
+                                    inv_snap.quick_heal_cnt += count;
+                                }
+                                "meat" | "cookedmeat" | "meat_dried" | "bonestew" | "meatballs" => {
+                                    inv_snap.meat_heal_cnt += count;
+                                }
+                                "panflute" => {
+                                    inv_snap.panflute_uses += ((pct * 10.0).round() as u32).max(1);
+                                }
+                                "cutgrass" => inv_snap.grass_cnt += count,
+                                "twigs" => inv_snap.twigs_cnt += count,
+                                "pigskin" => inv_snap.skin_cnt += count,
+                                _ => {}
+                            }
+                            if iguid > 0 {
+                                inv_snap.items.push(ClientInvItem {
+                                    guid: Some(iguid),
+                                    prefab: pf,
+                                    count,
+                                    pct,
+                                });
+                            }
+                        }
+                    }
+                }
+                inv_snap.free_slots = 15u32.saturating_sub(occupied_slots);
+                player.inv = inv_snap;
+            }
+            if let Ok(builder) = cmps.raw_get::<Table>("builder") {
+                player.craft = ClientCraftSnap {
+                    torch: client_can_build(&builder, "torch"),
+                    hat: client_can_build(&builder, "footballhat"),
+                    armorwood: client_can_build(&builder, "armorwood"),
+                    armorgrass: client_can_build(&builder, "armorgrass"),
+                    hambat: client_can_build(&builder, "hambat"),
+                    spear: client_can_build(&builder, "spear"),
+                    axe: client_can_build(&builder, "axe"),
+                    pickaxe: client_can_build(&builder, "pickaxe"),
+                };
+            }
+        }
+        player_lua_inst = Some(inst);
+    }
+
+    // Also include own attached light radius in player.vis_radius (e.g. equipped lantern/torch!).
+    for em in st.lights.emitters() {
+        if !em.enabled {
+            continue;
+        }
+        let attached_to_player = st
+            .entities
+            .get(em.guid)
+            .is_some_and(|r| r.guid == player_guid || r.parent == Some(player_guid));
+        if attached_to_player {
+            player.vis_radius = player.vis_radius.max(em.calculated_radius());
+        }
+    }
+
+    // Collect client-visible entities within DEFAULT_ENTITY_OBS_RANGE (48.0u) in deterministic GUID order.
+    let range_sq = DEFAULT_ENTITY_OBS_RANGE * DEFAULT_ENTITY_OBS_RANGE;
+    let mut guids: Vec<Guid> = st
+        .entities
+        .iter_valid()
+        .filter(|r| {
+            r.guid != player_guid
+                && r.has_transform
+                && r.parent.is_none()
+                && !has_tag_fast(&st, &r.tags, "INLIMBO")
+                && !matches!(r.prefab.as_str(), "world" | "forest" | "cave")
+        })
+        .map(|r| r.guid)
+        .collect();
+    guids.sort_unstable();
+
+    let mut mobs = Vec::new();
+    let mut hazards = Vec::new();
+    let mut loot = Vec::new();
+    let mut pillars = Vec::new();
+    let mut shadows = Vec::new();
+    let mut tentacles = Vec::new();
+    let mut local_obstacles = Vec::new();
+    let mut world_pois: Vec<(Vec3, String)> = Vec::new();
+
+    for g in guids {
+        let Some(rec) = st.entities.get(g) else {
+            continue;
+        };
+        let pos = st.entities.world_position(g);
+
+        // Collect all valid world entities as POI candidates; MapExplorer fog gating inside
+        // `collect_fog_gated_map_state` filters out every unrevealed tile!
+        if !rec.prefab.is_empty() {
+            world_pois.push((pos, rec.prefab.clone()));
+        }
+
+        if pos.dist_sq_xz(player_pos) > range_sq {
+            continue;
+        }
+
+        // Strict CanEntitySeeTarget darkness/vision check!
+        let can_see = ZeroCheatView::can_see_point(&st.lights, player_pos, pos);
+        let light_radius = st
+            .lights
+            .emitter(g)
+            .filter(|e| e.enabled)
+            .map(|e| e.calculated_radius())
+            .unwrap_or(0.0);
+
+        // Enabled light sources on the ground illuminate themselves (`CanEntitySeeTarget` sees them).
+        let visible = can_see || light_radius > 0.5;
+        if !visible {
+            continue;
+        }
+
+        let prefab = rec.prefab.clone();
+        let vel = rec
+            .physics_body
+            .map(|bh| st.physics.get_velocity(bh))
+            .unwrap_or(Vec3::ZERO);
+        let phys_radius = rec
+            .physics_body
+            .map(|bh| st.physics.get_radius(bh))
+            .unwrap_or(0.5);
+        let (anim, anim_frame) = match rec.anim_state.as_ref() {
+            Some(a) => (
+                st.anim_catalog
+                    .anim_name(a.current_anim_hash)
+                    .unwrap_or("")
+                    .to_owned(),
+                a.get_current_animation_frame(&st.anim_catalog),
+            ),
+            None => (String::new(), 0),
+        };
+
+        // Solid obstacles contribute to local 16-ray clearance.
+        if is_solid_obstacle_prefab(&prefab)
+            || has_tag_fast(&st, &rec.tags, "blocker")
+            || has_tag_fast(&st, &rec.tags, "wall")
+        {
+            local_obstacles.push(LocalObstacle {
+                x: pos.x,
+                z: pos.z,
+                radius: phys_radius.max(0.5),
+            });
+        }
+
+        // Public network tags only (ZERO mob HP / cooldown / internal SG reads!).
+        let is_hostile = has_tag_fast(&st, &rec.tags, "hostile")
+            || has_tag_fast(&st, &rec.tags, "monster")
+            || has_tag_fast(&st, &rec.tags, "epic");
+        let is_dead = has_tag_fast(&st, &rec.tags, "isdead") || anim == "death";
+        let is_attacking = has_tag_fast(&st, &rec.tags, "attack") || is_client_attack_anim(&anim);
+        let is_burning = has_tag_fast(&st, &rec.tags, "fire");
+        let is_sleeping = has_tag_fast(&st, &rec.tags, "sleeping");
+        let has_combat = has_tag_fast(&st, &rec.tags, "_combat");
+        let is_inv_item = has_tag_fast(&st, &rec.tags, "_inventoryitem");
+
+        // Client-replicated combat target (`replica.combat:GetTarget() == ThePlayer` in DST).
+        let is_targeting_player = if let (Some(p_inst), Ok(ent_inst)) =
+            (player_lua_inst.as_ref(), ents_tbl.raw_get::<Table>(g.0))
+        {
+            ent_inst
+                .raw_get::<Table>("replica")
+                .ok()
+                .and_then(|rep| rep.raw_get::<Table>("combat").ok())
+                .and_then(|rc| {
+                    rc.get::<mlua::Function>("GetTarget")
+                        .ok()
+                        .and_then(|f| f.call::<mlua::Value>(rc.clone()).ok())
+                })
+                .and_then(|v| match v {
+                    mlua::Value::Table(t) => t.raw_get::<u32>("GUID").ok(),
+                    _ => None,
+                })
+                .or_else(|| {
+                    ent_inst
+                        .raw_get::<Table>("components")
+                        .ok()
+                        .and_then(|c| c.raw_get::<Table>("combat").ok())
+                        .and_then(|cb| cb.raw_get::<Table>("target").ok())
+                        .and_then(|t| t.raw_get::<u32>("GUID").ok())
+                })
+                .is_some_and(|tguid| tguid == p_inst.raw_get::<u32>("GUID").unwrap_or(0))
+        } else {
+            false
+        };
+
+        let mut public_tags = Vec::new();
+        for t in ["hostile", "monster", "epic", "shadowcreature", "pillar", "workable"] {
+            if has_tag_fast(&st, &rec.tags, t) {
+                public_tags.push(t.to_owned());
+            }
+        }
+
+        let make_entity_snap = || ClientEntitySnap {
+            guid: g,
+            prefab: prefab.clone(),
+            x: pos.x,
+            y: pos.y,
+            z: pos.z,
+            vx: vel.x,
+            vz: vel.z,
+            rot_rad: rec.rotation_deg.to_radians(),
+            phys_radius,
+            anim: anim.clone(),
+            anim_frame,
+            tags: public_tags.clone(),
+            light_radius,
+            is_hostile,
+            is_targeting_player,
+            is_attacking,
+            is_burning,
+            is_sleeping,
+            is_dead,
+            can_see: visible,
+            can_attack: !is_dead && (has_combat || is_hostile || is_known_mob_prefab(&prefab)),
+        };
+
+        if is_pillar_prefab(&prefab) {
+            pillars.push(make_entity_snap());
+        } else if is_shadow_prefab(&prefab) {
+            let snap = make_entity_snap();
+            shadows.push(snap.clone());
+            mobs.push(snap);
+        } else if is_tentacle_prefab(&prefab) {
+            let snap = make_entity_snap();
+            tentacles.push(snap.clone());
+            mobs.push(snap);
+        } else if is_known_mob_prefab(&prefab) || (is_hostile && has_combat) {
+            mobs.push(make_entity_snap());
+        } else if is_light_or_hazard_prefab(&prefab) || light_radius > 0.5 {
+            hazards.push(ClientHazardSnap {
+                guid: g,
+                prefab: prefab.clone(),
+                x: pos.x,
+                z: pos.z,
+                vx: vel.x,
+                vz: vel.z,
+                radius: if light_radius > 0.0 {
+                    light_radius
+                } else {
+                    phys_radius.max(1.0)
+                },
+                is_damaging: matches!(prefab.as_str(), "sporecloud" | "shadowmeteor" | "groundpoundring_fx"),
+                is_light_source: light_radius > 0.0 || matches!(prefab.as_str(), "lantern" | "torch" | "campfire" | "firepit"),
+                is_active_or_landed: pos.y <= 0.5,
+                is_interactable: is_inv_item || matches!(prefab.as_str(), "lantern" | "torch"),
+                is_destructible: false,
+                can_see: visible,
+            });
+            if is_inv_item {
+                let stack_size = ents_tbl
+                    .raw_get::<Table>(g.0)
+                    .ok()
+                    .map(|t| read_stack_size(&t))
+                    .unwrap_or(1);
+                loot.push(ClientLootSnap {
+                    guid: g,
+                    prefab,
+                    x: pos.x,
+                    z: pos.z,
+                    stack_size,
+                    can_see: visible,
+                });
+            }
+        } else if is_inv_item {
+            let stack_size = ents_tbl
+                .raw_get::<Table>(g.0)
+                .ok()
+                .map(|t| read_stack_size(&t))
+                .unwrap_or(1);
+            loot.push(ClientLootSnap {
+                guid: g,
+                prefab,
+                x: pos.x,
+                z: pos.z,
+                stack_size,
+                can_see: visible,
+            });
+        }
+    }
+
+    // Fog-gated MapExplorer revealed tiles + witnessed POIs (ZERO unrevealed leakage!).
+    // Includes both active Lua entities and loaded static save/.npz POI records; every single
+    // candidate is strictly filtered through `st.map_explorer.is_tile_revealed`.
+    let mut poi_refs: Vec<(Vec3, &str)> = world_pois
+        .iter()
+        .map(|(pos, pf)| (*pos, pf.as_str()))
+        .collect();
+    for he in sim.hydrated_entities() {
+        if !he.prefab.is_empty() {
+            poi_refs.push((he.pos, he.prefab.as_str()));
+        }
+    }
+    let (revealed_tiles, witnessed_pois) = ZeroCheatView::collect_fog_gated_map_state(
+        &st.map,
+        &st.roads,
+        &st.map_explorer,
+        &poi_refs,
+    );
+
+    let clr16 = ZeroCheatView::compute_clr16(&st.map, player_pos.x, player_pos.z, &local_obstacles);
+    let clr8 = ZeroCheatView::clr8_from_clr16(&clr16);
+
+    Ok(ZeroCheatView {
+        world: world_env,
+        player,
+        clr16,
+        clr8,
+        mobs,
+        hazards,
+        loot,
+        pillars,
+        shadows,
+        tentacles,
+        revealed_tiles,
+        witnessed_pois,
+    })
+}
+
+/// Converts a client-originated [`ClientRpc`] into an authoritative [`dst_sim::SimRpc`],
+/// enforcing DST's `64.0u` client click clamp relative to `player_pos`.
+pub fn client_rpc_to_sim_rpc(rpc: &ClientRpc, player_pos: Vec3) -> SimRpc {
+    match rpc {
+        ClientRpc::DirectWalking { dx, dz } => SimRpc::DirectWalking { dx: *dx, dz: *dz },
+        ClientRpc::StopWalking | ClientRpc::StopControl { .. } => SimRpc::StopWalking,
+        ClientRpc::LeftClick {
+            action,
+            x,
+            z,
+            target,
+            ..
+        } => {
+            let (cx, cz) = clamp_click_to_range(player_pos.x, player_pos.z, *x, *z);
+            SimRpc::LeftClick {
+                action_name: action.clone(),
+                x: cx,
+                z: cz,
+                target: *target,
+            }
+        }
+        ClientRpc::RightClick {
+            action,
+            x,
+            z,
+            target,
+            ..
+        } => {
+            let (cx, cz) = clamp_click_to_range(player_pos.x, player_pos.z, *x, *z);
+            SimRpc::RightClick {
+                action_name: action.clone(),
+                x: cx,
+                z: cz,
+                target: *target,
+            }
+        }
+        ClientRpc::AttackButton { target, force, .. } => SimRpc::AttackButton {
+            target: *target,
+            force: *force,
+        },
+        ClientRpc::UseItemFromInvTile {
+            action,
+            item_prefab,
+            item_guid,
+        } => {
+            if let Some(ig) = *item_guid {
+                SimRpc::UseItemFromInvTile {
+                    action_name: action.clone(),
+                    item: ig,
+                }
+            } else {
+                SimRpc::EvalLua(format!(
+                    "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+                     local inv = ThePlayer.components.inventory; \
+                     local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
+                     local act = ACTIONS and ACTIONS[{:?}]; \
+                     if item and act then \
+                       if act == ACTIONS.EQUIP then inv:Equip(item) \
+                       elseif act == ACTIONS.UNEQUIP then inv:Unequip(item.components.equippable and item.components.equippable.equipslot or EQUIPSLOTS.HANDS) \
+                       elseif ThePlayer.components.locomotor then ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, nil, act, item), true) end \
+                     end end",
+                    item_prefab, action
+                ))
+            }
+        }
+        ClientRpc::DropItemFromInvTile {
+            item_prefab,
+            item_guid,
+            single,
+        } => {
+            if let Some(ig) = *item_guid {
+                SimRpc::DropItemFromInvTile {
+                    item: ig,
+                    single: *single,
+                }
+            } else {
+                let whole_stack = !single;
+                SimRpc::EvalLua(format!(
+                    "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+                     local inv = ThePlayer.components.inventory; \
+                     local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
+                     if not item then \
+                       for _, eq in pairs(inv.equipslots) do if eq and eq.prefab == {:?} then item = eq; break end end \
+                     end; \
+                     if item then inv:DropItem(item, {whole_stack}) end end",
+                    item_prefab, item_prefab
+                ))
+            }
+        }
+        ClientRpc::EquipActiveItem => SimRpc::EvalLua(
+            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+             local inv = ThePlayer.components.inventory; \
+             if inv.activeitem then inv:Equip(inv.activeitem) end end"
+                .to_owned(),
+        ),
+        ClientRpc::ReturnActiveItem => SimRpc::EvalLua(
+            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+             ThePlayer.components.inventory:ReturnActiveItem() end"
+                .to_owned(),
+        ),
+        ClientRpc::MakeRecipeFromMenu { recipe } => SimRpc::MakeRecipeFromMenu {
+            recipe_name: recipe.clone(),
+        },
+        ClientRpc::ControllerUseItemOnSelfFromInvTile {
+            action,
+            item_prefab,
+        } => SimRpc::EvalLua(format!(
+            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+             local inv = ThePlayer.components.inventory; \
+             local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
+             local act = ACTIONS and ACTIONS[{:?}]; \
+             if item and act then \
+               if act == ACTIONS.EQUIP then inv:Equip(item) \
+               elseif ThePlayer.components.locomotor then ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, nil, act, item), true) end \
+             end end",
+            item_prefab, action
+        )),
+        ClientRpc::ControllerUseItemOnItemFromInvTile {
+            action,
+            item_prefab,
+            active_prefab,
+        } => SimRpc::EvalLua(format!(
+            "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+             local inv = ThePlayer.components.inventory; \
+             local tgt = inv:FindItem(function(it) return it.prefab == {:?} end); \
+             if not tgt then for _, eq in pairs(inv.equipslots) do if eq and eq.prefab == {:?} then tgt = eq; break end end end; \
+             local act_item = inv:FindItem(function(it) return it.prefab == {:?} end); \
+             local act = ACTIONS and ACTIONS[{:?}]; \
+             if tgt and act_item and act and ThePlayer.components.locomotor then \
+               ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, tgt, act, act_item), true) \
+             end end",
+            item_prefab, item_prefab, active_prefab, action
+        )),
+        ClientRpc::ControllerUseItemOnSceneFromInvTile {
+            action,
+            item_prefab,
+            target,
+        } => {
+            let tguid = target.map(|g| g.0).unwrap_or(0);
+            SimRpc::EvalLua(format!(
+                "if ThePlayer and ThePlayer.components and ThePlayer.components.inventory then \
+                 local inv = ThePlayer.components.inventory; \
+                 local item = inv:FindItem(function(it) return it.prefab == {:?} end); \
+                 local tgt = ({tguid} > 0) and Ents[{tguid}] or nil; \
+                 local act = ACTIONS and ACTIONS[{:?}]; \
+                 if item and act and ThePlayer.components.locomotor then \
+                   ThePlayer.components.locomotor:PushAction(BufferedAction(ThePlayer, tgt, act, item), true) \
+                 end end",
+                item_prefab, action
+            ))
+        }
+        ClientRpc::SetMovementPredictionEnabled { .. } => SimRpc::EvalLua(String::new()),
+    }
+}
+
+/// Immediately dispatches a due [`ClientRpc`] onto `sim` for its active `player_guid`.
+pub fn dispatch_client_rpc(sim: &mut Simulation, rpc: &ClientRpc) -> Result<(), RlError> {
+    let player_pos = sim
+        .player_guid()
+        .map(|pg| sim.host().state().borrow().entities.world_position(pg))
+        .unwrap_or(Vec3::ZERO);
+    let sim_rpc = client_rpc_to_sim_rpc(rpc, player_pos);
+    sim.dispatch_rpc_now(&sim_rpc)
+        .map_err(|e| RlError::Sim(e.to_string()))
+}
+
+/// Drives an authoritative `dst_sim::Simulation` with unmodified `dst-mcp` `combat_lua_runtime.lua`
+/// through strict [`ZeroCheatView`] observation, [`ObsDelayRing`], and Lag-Comp-OFF FIFO
+/// [`RpcDelayQueue`] delivery.
+pub fn run_combat_sim_trial(
+    sim: &mut Simulation,
+    player_guid: Guid,
+    policy: &CombatLuaPolicy,
+    latency: LatencyConfig,
+    seed: u64,
+    steps: u32,
+    ticks_per_step: u64,
+) -> Result<SimTrialSummary, RlError> {
+    sim.set_player_guid(Some(player_guid));
+    policy.reset()?;
+
+    let ticks_per_step = ticks_per_step.max(1);
+    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
+
+    let init_view = extract_zero_cheat_view(sim, player_guid)?;
+    let player_start_hp = init_view.player.hp;
+    let player_start_pos = [init_view.player.x, init_view.player.z];
+    let visible_mobs_start = init_view.mobs.len();
+
+    let mut rpcs_enqueued = 0usize;
+    let mut rpcs_delivered = 0usize;
+    let mut steps_run = 0u32;
+    let mut ticks_run = 0u64;
+    let mut lat_sum = 0.0f64;
+    let mut recent_rpcs: Vec<JsonValue> = Vec::new();
+    let mut due_buf = Vec::new();
+
+    for _ in 0..steps {
+        let view = extract_zero_cheat_view(sim, player_guid)?;
+        if !view.player.alive || view.player.is_ghost {
+            break;
+        }
+        let obs = obs_ring.push_and_read(view);
+        let dec = policy.step_frame(&obs, &recent_rpcs)?;
+        lat_sum += dec.latency_ms;
+        steps_run += 1;
+
+        let cur_tick = sim.tick();
+        let rpc_batch = translate_combat_action(dec.move_dir, dec.verb, &obs);
+        recent_rpcs.clear();
+        for rpc in rpc_batch {
+            let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
+            recent_rpcs.push(rpc.to_trace_json(obs.world.sim_t));
+            rpcs_enqueued += 1;
+        }
+
+        for _ in 0..ticks_per_step {
+            let t = sim.tick();
+            due_buf.clear();
+            rpc_queue.drain_due(t, &mut due_buf);
+            for queued in due_buf.drain(..) {
+                dispatch_client_rpc(sim, &queued.rpc)?;
+                rpcs_delivered += 1;
+            }
+            sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+            ticks_run += 1;
+        }
+    }
+
+    let end_view = extract_zero_cheat_view(sim, player_guid)?;
+    let replay_path = sim.config().record_replay.clone();
+    sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
+
+    Ok(SimTrialSummary {
+        policy_schema: policy.info().schema_version.clone(),
+        steps_run,
+        ticks_run,
+        rpcs_enqueued,
+        rpcs_delivered,
+        player_start_hp,
+        player_end_hp: end_view.player.hp,
+        player_start_pos,
+        player_end_pos: [end_view.player.x, end_view.player.z],
+        player_alive: end_view.player.alive && !end_view.player.is_ghost,
+        visible_mobs_start,
+        visible_mobs_end: end_view.mobs.len(),
+        overlap_threat_steps: 0,
+        mean_policy_ms: if steps_run > 0 {
+            lat_sum / f64::from(steps_run)
+        } else {
+            0.0
+        },
+        replay_path,
+    })
+}
+
+/// Drives an authoritative Caves/Ruins `dst_sim::Simulation` with unmodified `dst-mcp`
+/// `ag_lua_runtime.lua` through strict [`ZeroCheatView`], [`ObsDelayRing`], and Lag-Comp-OFF FIFO
+/// [`RpcDelayQueue`] delivery.
+pub fn run_ag_sim_trial(
+    sim: &mut Simulation,
+    player_guid: Guid,
+    policy: &AgLuaPolicy,
+    latency: LatencyConfig,
+    seed: u64,
+    steps: u32,
+    ticks_per_step: u64,
+) -> Result<SimTrialSummary, RlError> {
+    sim.set_player_guid(Some(player_guid));
+    policy.reset()?;
+
+    let ticks_per_step = ticks_per_step.max(1);
+    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut obs_ring = ObsDelayRing::new(latency.obs_delay_ticks);
+
+    let init_view = extract_zero_cheat_view(sim, player_guid)?;
+    let player_start_hp = init_view.player.hp;
+    let player_start_pos = [init_view.player.x, init_view.player.z];
+    let visible_mobs_start = init_view.mobs.len();
+
+    let mut rpcs_enqueued = 0usize;
+    let mut rpcs_delivered = 0usize;
+    let mut steps_run = 0u32;
+    let mut ticks_run = 0u64;
+    let mut overlap_threat_steps = 0u32;
+    let mut lat_sum = 0.0f64;
+    let mut recent_rpcs: Vec<JsonValue> = Vec::new();
+    let mut due_buf = Vec::new();
+
+    for _ in 0..steps {
+        let view = extract_zero_cheat_view(sim, player_guid)?;
+        if !view.player.alive || view.player.is_ghost {
+            break;
+        }
+        let obs = obs_ring.push_and_read(view);
+        if AgLuaPolicy::check_overlap_threat(&obs) {
+            overlap_threat_steps += 1;
+        }
+        let dec = policy.step_frame(&obs, &recent_rpcs)?;
+        lat_sum += dec.latency_ms;
+        steps_run += 1;
+
+        let cur_tick = sim.tick();
+        let rpc_batch = translate_ag_action(dec.move_dir, dec.verb, &obs);
+        recent_rpcs.clear();
+        for rpc in rpc_batch {
+            let _dt = rpc_queue.enqueue(cur_tick, rpc.clone());
+            recent_rpcs.push(rpc.to_trace_json(obs.world.sim_t));
+            rpcs_enqueued += 1;
+        }
+
+        for _ in 0..ticks_per_step {
+            let t = sim.tick();
+            due_buf.clear();
+            rpc_queue.drain_due(t, &mut due_buf);
+            for queued in due_buf.drain(..) {
+                dispatch_client_rpc(sim, &queued.rpc)?;
+                rpcs_delivered += 1;
+            }
+            sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+            ticks_run += 1;
+        }
+    }
+
+    let end_view = extract_zero_cheat_view(sim, player_guid)?;
+    let replay_path = sim.config().record_replay.clone();
+    sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
+
+    Ok(SimTrialSummary {
+        policy_schema: policy.info().schema_version.clone(),
+        steps_run,
+        ticks_run,
+        rpcs_enqueued,
+        rpcs_delivered,
+        player_start_hp,
+        player_end_hp: end_view.player.hp,
+        player_start_pos,
+        player_end_pos: [end_view.player.x, end_view.player.z],
+        player_alive: end_view.player.alive && !end_view.player.is_ghost,
+        visible_mobs_start,
+        visible_mobs_end: end_view.mobs.len(),
+        overlap_threat_steps,
+        mean_policy_ms: if steps_run > 0 {
+            lat_sum / f64::from(steps_run)
+        } else {
+            0.0
+        },
+        replay_path,
+    })
+}
+
+/// Drives Wilson through a real `dst_sim::Simulation` Overworld or Caves shard using strictly
+/// fog-gated [`MapOracle`] frontier predictions (`LuaMobileUNetOracle` / `HttpMapUNetOracle` /
+/// `HeuristicFrontierOracle`), steering solely via [`ClientRpc::DirectWalking`] through the
+/// Lag-Comp-OFF [`RpcDelayQueue`] and letting DST's native `locomotor` + `MapExplorer` reveal fog.
+#[allow(clippy::too_many_arguments)]
+pub fn run_mapunet_sim_trial(
+    sim: &mut Simulation,
+    player_guid: Guid,
+    oracle: &mut dyn MapOracle,
+    target: &str,
+    latency: LatencyConfig,
+    seed: u64,
+    steps: u32,
+    ticks_per_step: u64,
+    replan_every_steps: u32,
+) -> Result<MapUNetSimSummary, RlError> {
+    sim.set_player_guid(Some(player_guid));
+    let ticks_per_step = ticks_per_step.max(1);
+    let replan_every = replan_every_steps.max(1);
+    let shard = sim.world_summary().shard;
+
+    // Step 1 initial tick so `MapExplorer::reveal_area(spawn, 30.0)` populates Wilson's spawn vision.
+    sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+
+    let init_view = extract_zero_cheat_view(sim, player_guid)?;
+    let revealed_tiles_start = init_view.revealed_tiles.len();
+    let player_start_pos = [init_view.player.x, init_view.player.z];
+
+    let mut rpc_queue = RpcDelayQueue::new(latency, seed);
+    let mut visited_branches: Vec<VisitedBranch> = Vec::new();
+    let mut last_backend = String::new();
+    let mut last_shard = String::new();
+    let mut last_top_frontier: Option<[f32; 2]> = None;
+    let mut oracle_queries = 0u32;
+    let mut ticks_run = 1u64;
+    let mut due_buf = Vec::new();
+
+    for step in 0..steps {
+        let view = extract_zero_cheat_view(sim, player_guid)?;
+        if step % replan_every == 0 || last_top_frontier.is_none() {
+            let req = {
+                let st = sim.host().state().borrow();
+                MapPredictRequest::from_zero_cheat(
+                    shard,
+                    &st.map,
+                    &st.map_explorer,
+                    &view,
+                    vec![target.to_owned()],
+                )
+                .with_visited_branches(visited_branches.clone())
+                .with_top_k(5)
+            };
+            let resp = oracle.predict(&req)?;
+            oracle_queries += 1;
+            last_backend = resp.backend.clone();
+            last_shard = resp.shard.clone();
+            if let Some(pred) = resp.predictions.get(target) {
+                if let Some(best) = pred.ranked_frontiers.first() {
+                    last_top_frontier = Some([best.x, best.z]);
+                } else if let Some(peak) = pred.peaks.first() {
+                    last_top_frontier = Some([peak.x, peak.z]);
+                }
+            }
+        }
+
+        let cur_tick = sim.tick();
+        if let Some([fx, fz]) = last_top_frontier {
+            let dx = fx - view.player.x;
+            let dz = fz - view.player.z;
+            let dist = dx.hypot(dz);
+            if dist > 1.5 {
+                rpc_queue.enqueue(
+                    cur_tick,
+                    ClientRpc::DirectWalking {
+                        dx: dx / dist,
+                        dz: dz / dist,
+                    },
+                );
+            } else {
+                visited_branches.push(VisitedBranch {
+                    branch_id: None,
+                    x: Some(fx),
+                    z: Some(fz),
+                    visits: Some(1.0),
+                    radius: Some(12.0),
+                });
+                last_top_frontier = None;
+                rpc_queue.enqueue(cur_tick, ClientRpc::StopWalking);
+            }
+        }
+
+        for _ in 0..ticks_per_step {
+            let t = sim.tick();
+            due_buf.clear();
+            rpc_queue.drain_due(t, &mut due_buf);
+            for queued in due_buf.drain(..) {
+                dispatch_client_rpc(sim, &queued.rpc)?;
+            }
+            sim.step_tick().map_err(|e| RlError::Sim(e.to_string()))?;
+            ticks_run += 1;
+        }
+    }
+
+    let end_view = extract_zero_cheat_view(sim, player_guid)?;
+    let player_end_pos = [end_view.player.x, end_view.player.z];
+    let travel_distance_u = (player_end_pos[0] - player_start_pos[0])
+        .hypot(player_end_pos[1] - player_start_pos[1]);
+    let replay_path = sim.config().record_replay.clone();
+    sim.finish_replay().map_err(|e| RlError::Sim(e.to_string()))?;
+
+    Ok(MapUNetSimSummary {
+        backend: last_backend,
+        shard: last_shard,
+        target: target.to_owned(),
+        steps_run: steps,
+        ticks_run,
+        oracle_queries,
+        revealed_tiles_start,
+        revealed_tiles_end: end_view.revealed_tiles.len(),
+        witnessed_pois_end: end_view.witnessed_pois.len(),
+        player_start_pos,
+        player_end_pos,
+        travel_distance_u,
+        last_top_frontier,
+        replay_path,
+    })
+}
+
+/// Clean-room synthetic `anim.bin` v4 builder encoding exact build-`768999` clip durations
+/// (no Klei assets or textures) for real `dst_sim::Simulation` rollouts without Steam data dirs.
+pub fn build_synthetic_anim_bin(bank: &str, clips: &[(&str, u8, f32, u32)]) -> Vec<u8> {
+    let bank_hash = klei_hash(bank);
+    let total_frames: u32 = clips.iter().map(|c| c.3).sum();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"ANIM");
+    buf.extend_from_slice(&4u32.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&total_frames.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(clips.len() as u32).to_le_bytes());
+    for &(name, facing_mask, fps, num_frames) in clips {
+        let nb = name.as_bytes();
+        buf.extend_from_slice(&(nb.len() as u32).to_le_bytes());
+        buf.extend_from_slice(nb);
+        buf.push(facing_mask);
+        buf.extend_from_slice(&bank_hash.to_le_bytes());
+        buf.extend_from_slice(&fps.to_le_bytes());
+        buf.extend_from_slice(&num_frames.to_le_bytes());
+        for _ in 0..num_frames {
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&0.0f32.to_le_bytes());
+            buf.extend_from_slice(&100.0f32.to_le_bytes());
+            buf.extend_from_slice(&100.0f32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+        }
+    }
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&bank_hash.to_le_bytes());
+    buf.extend_from_slice(&(bank.len() as u32).to_le_bytes());
+    buf.extend_from_slice(bank.as_bytes());
+    buf
+}
+
+fn populate_default_gameplay_anims(
+    host_state: &mut HostState,
+) -> Result<(), RlError> {
+    let cat = Arc::get_mut(&mut host_state.anim_catalog)
+        .ok_or_else(|| RlError::Sim("unique AnimCatalog expected".to_owned()))?;
+    type ClipDef = (&'static str, u8, f32, u32);
+    let banks: &[(&str, &[ClipDef])] = &[
+        (
+            "wilson",
+            &[
+                ("idle_loop", 0xff, 30.0, 66),
+                ("run_pre", 0xff, 30.0, 4),
+                ("run_loop", 0xff, 30.0, 16),
+                ("run_pst", 0xff, 30.0, 8),
+                ("atk_pre", 0xff, 30.0, 6),
+                ("atk", 0xff, 30.0, 19),
+                ("punch", 0xff, 30.0, 31),
+                ("chop_pre", 0xff, 30.0, 14),
+                ("chop_loop", 0xff, 30.0, 26),
+                ("quick_eat_pre", 0xff, 30.0, 12),
+                ("quick_eat", 0xff, 30.0, 12),
+                ("eat_pre", 0xff, 30.0, 8),
+                ("eat", 0xff, 30.0, 98),
+                ("item_hat", 0xff, 30.0, 16),
+                ("item_out", 0xff, 30.0, 16),
+                ("pickup", 0xff, 30.0, 5),
+                ("pickup_pst", 0xff, 30.0, 10),
+                ("hit", 0xff, 30.0, 21),
+                ("death", 0xff, 30.0, 55),
+            ],
+        ),
+        (
+            "spider",
+            &[
+                ("idle", 0xff, 30.0, 2),
+                ("walk_pre", 0xff, 30.0, 6),
+                ("walk_loop", 0xff, 30.0, 17),
+                ("walk_pst", 0xff, 30.0, 7),
+                ("atk", 0xff, 30.0, 43),
+                ("hit", 0xff, 30.0, 16),
+                ("death", 0xff, 30.0, 27),
+                ("taunt", 0xff, 30.0, 31),
+                ("eat", 0xff, 30.0, 12),
+            ],
+        ),
+        (
+            "rook",
+            &[
+                ("idle", 0xff, 30.0, 68),
+                ("walk_pre", 0xff, 30.0, 4),
+                ("walk_loop", 0xff, 30.0, 20),
+                ("walk_pst", 0xff, 30.0, 9),
+                ("atk_pre", 0xff, 30.0, 7),
+                ("paw_loop", 0xff, 30.0, 19),
+                ("atk", 0xff, 30.0, 7),
+                ("gore", 0xff, 30.0, 18),
+                ("bite", 0xff, 30.0, 31),
+                ("hit", 0xff, 30.0, 11),
+                ("taunt", 0xff, 30.0, 40),
+                ("jump_atk_pre", 0xff, 30.0, 44),
+                ("jump_atk_loop", 0xff, 30.0, 15),
+                ("jump_atk_pst", 0xff, 30.0, 22),
+                ("stun_pre", 0xff, 30.0, 15),
+                ("stun_jump_pre", 0xff, 30.0, 14),
+                ("stun_loop", 0xff, 30.0, 28),
+                ("stun_hit", 0xff, 30.0, 11),
+                ("stun_pst", 0xff, 30.0, 74),
+                ("death", 0xff, 30.0, 18),
+            ],
+        ),
+        (
+            "pillar_ruins",
+            &[("idle", 0xff, 30.0, 3), ("hit", 0xff, 30.0, 40)],
+        ),
+        (
+            "evergreen_short",
+            &[
+                ("sway1_loop_short", 0xff, 30.0, 79),
+                ("chop_short", 0xff, 30.0, 14),
+                ("fallleft_short", 0xff, 30.0, 37),
+                ("stump_short", 0xff, 30.0, 5),
+            ],
+        ),
+        ("log", &[("idle", 0xff, 30.0, 4)]),
+    ];
+    for &(bank, clips) in banks {
+        let bin = build_synthetic_anim_bin(bank, clips);
+        cat.insert_anim_bin(&bin)
+            .map_err(|e| RlError::Sim(e.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Boots a real Overworld combat `dst_sim::Simulation` (`wilson` with `axe` + `armorwood` +
+/// `footballhat` vs aggroed `spider`) from unmodified `scripts.zip`.
+pub fn spawn_combat_sim_world(
+    scripts_zip: &Path,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<(Simulation, Guid), RlError> {
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let mut anim_holder = HostState::new(seed, ShardKind::Surface);
+    populate_default_gameplay_anims(&mut anim_holder)?;
+
+    let cfg = SimConfig {
+        world: WorldInput::EmptyFlat {
+            shard: ShardKind::Surface,
+            width: 128,
+            height: 128,
+            default_tile: world_tiles::GRASS,
+        },
+        seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        ambient_rgb: Some([0.84524, 0.84524, 0.84524]),
+        record_replay: replay_path,
+        replay_label: "rl_combat_surface".to_owned(),
+        scenario_id: "combat_v2_spider".to_owned(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
+    let (wilson_guid, spider_guid): (u32, u32) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local w = SpawnPrefab("wilson")
+            assert(w, "failed to spawn wilson")
+            w.Transform:SetPosition(0, 0, 0)
+            w.components.health:SetCurrentHealth(150)
+            w.components.hunger:SetCurrent(150)
+            w.components.sanity:SetCurrent(200)
+            table.insert(AllPlayers, w)
+            ThePlayer = w
+
+            local axe = SpawnPrefab("axe")
+            local armor = SpawnPrefab("armorwood")
+            local hat = SpawnPrefab("footballhat")
+            if axe then w.components.inventory:GiveItem(axe); w.components.inventory:Equip(axe) end
+            if armor then w.components.inventory:GiveItem(armor); w.components.inventory:Equip(armor) end
+            if hat then w.components.inventory:GiveItem(hat); w.components.inventory:Equip(hat) end
+
+            local spider = SpawnPrefab("spider")
+            assert(spider, "failed to spawn spider")
+            spider.Transform:SetPosition(7.0, 0, 0.5)
+            spider.components.combat:SetTarget(w)
+
+            w:ListenForEvent("attacked", function(_, data)
+                _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
+            end)
+            spider:ListenForEvent("attacked", function(_, data)
+                _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "attacked", string.format("hp=%.1f", spider.components.health.currenthealth))
+            end)
+            spider:ListenForEvent("death", function()
+                _DST_SIM_TRACE_EVENT(spider.GUID, "spider", "death", "")
+            end)
+
+            return w.GUID, spider.GUID
+            "#,
+        )
+        .call(())?;
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    sim.wake_entity(Guid(spider_guid))?;
+    Ok((sim, pg))
+}
+
+/// Boots a real Caves/Ruins Ancient Guardian `dst_sim::Simulation` (`wilson` with `hambat` +
+/// `footballhat` + ground `lantern` vs real `minotaur` + 4 `pillar_ruins`) from unmodified
+/// `scripts.zip`.
+pub fn spawn_ag_sim_world(
+    scripts_zip: &Path,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<(Simulation, Guid), RlError> {
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let mut anim_holder = HostState::new(seed, ShardKind::Caves);
+    populate_default_gameplay_anims(&mut anim_holder)?;
+
+    let cfg = SimConfig {
+        world: WorldInput::EmptyFlat {
+            shard: ShardKind::Caves,
+            width: 128,
+            height: 128,
+            default_tile: world_tiles::TILES,
+        },
+        seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        ambient_rgb: Some([0.0, 0.0, 0.0]),
+        record_replay: replay_path,
+        replay_label: "rl_ag_caves".to_owned(),
+        scenario_id: "ag_v2_minotaur".to_owned(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
+    let (wilson_guid, ag_guid, pillar_guids): (u32, u32, Vec<u32>) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local w = SpawnPrefab("wilson")
+            assert(w, "failed to spawn wilson")
+            w.Transform:SetPosition(0, 0, 0)
+            w.components.health:SetCurrentHealth(150)
+            w.components.hunger:SetCurrent(150)
+            w.components.sanity:SetCurrent(200)
+            table.insert(AllPlayers, w)
+            ThePlayer = w
+
+            local hambat = SpawnPrefab("hambat")
+            local hat = SpawnPrefab("footballhat")
+            local lantern_inv = SpawnPrefab("lantern")
+            if hambat then w.components.inventory:GiveItem(hambat); w.components.inventory:Equip(hambat) end
+            if hat then w.components.inventory:GiveItem(hat); w.components.inventory:Equip(hat) end
+            if lantern_inv then w.components.inventory:GiveItem(lantern_inv) end
+
+            -- Lit ground lantern illuminating the Ruins arena around Wilson (standard AG strategy).
+            local ground_lantern = SpawnPrefab("lantern")
+            if ground_lantern then
+                ground_lantern.Transform:SetPosition(-2.0, 0, 0)
+                if ground_lantern.components.machine and not ground_lantern.components.machine:IsOn() then
+                    ground_lantern.components.machine:TurnOn()
+                end
+            end
+
+            local ag = SpawnPrefab("minotaur")
+            assert(ag, "failed to spawn minotaur")
+            ag.Transform:SetPosition(11.0, 0, 0)
+            ag.components.combat:SetTarget(w)
+
+            local p_coords = { {8, 8}, {8, -8}, {-8, 8}, {-8, -8} }
+            local p_guids = {}
+            for i = 1, #p_coords do
+                local p = SpawnPrefab("pillar_ruins")
+                if p then
+                    p.Transform:SetPosition(p_coords[i][1], 0, p_coords[i][2])
+                    p_guids[#p_guids + 1] = p.GUID
+                end
+            end
+
+            w:ListenForEvent("attacked", function()
+                _DST_SIM_TRACE_EVENT(w.GUID, "wilson", "attacked", string.format("hp=%.1f", w.components.health.currenthealth))
+            end)
+            ag:ListenForEvent("attacked", function()
+                _DST_SIM_TRACE_EVENT(ag.GUID, "minotaur", "attacked", string.format("hp=%.1f", ag.components.health.currenthealth))
+            end)
+
+            return w.GUID, ag.GUID, p_guids
+            "#,
+        )
+        .call(())?;
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    sim.wake_entity(Guid(ag_guid))?;
+    for p in pillar_guids {
+        sim.wake_entity(Guid(p))?;
+    }
+    Ok((sim, pg))
+}
+
+/// Boots a real Overworld/Caves `.npz` `dst_sim::Simulation` with `wilson` at world spawn and
+/// `auto_reveal_minimap = true` for fog-gated MapUNet exploration trials.
+pub fn spawn_mapunet_sim_world(
+    scripts_zip: &Path,
+    npz_path: &Path,
+    seed: u64,
+    replay_path: Option<PathBuf>,
+) -> Result<(Simulation, Guid), RlError> {
+    let scripts = Arc::new(
+        ScriptsArchive::load_zip(scripts_zip).map_err(|e| RlError::Sim(e.to_string()))?,
+    );
+    let mut anim_holder = HostState::new(seed, ShardKind::Surface);
+    populate_default_gameplay_anims(&mut anim_holder)?;
+
+    let cfg = SimConfig {
+        world: WorldInput::Source(WorldSource::MapDatasetNpz {
+            npz_path: npz_path.to_path_buf(),
+            seed,
+        }),
+        seed,
+        physics_backend: PhysicsBackendKind::FastDst,
+        population_mode: SimPopulationMode::FullShard,
+        auto_reveal_minimap: true,
+        record_replay: replay_path,
+        replay_label: "rl_mapunet_explore".to_owned(),
+        scenario_id: "mapunet_frontier".to_owned(),
+        ..SimConfig::default()
+    };
+
+    let mut sim = Simulation::new(cfg, scripts, anim_holder.anim_catalog)?;
+    let spawn = sim.world_summary().spawn_pos;
+    let wilson_guid: u32 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local sx, sz = ...
+            local w = SpawnPrefab("wilson")
+            assert(w, "failed to spawn wilson")
+            w.Transform:SetPosition(sx, 0, sz)
+            table.insert(AllPlayers, w)
+            ThePlayer = w
+            return w.GUID
+            "#,
+        )
+        .call((spawn.x as f64, spawn.z as f64))?;
+
+    let pg = Guid(wilson_guid);
+    sim.set_player_guid(Some(pg));
+    sim.wake_entity(pg)?;
+    Ok((sim, pg))
+}
