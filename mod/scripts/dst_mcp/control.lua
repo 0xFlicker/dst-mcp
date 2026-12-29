@@ -377,7 +377,7 @@ local function eval_midfight_flee(frame)
     local has_armor = ((p.head_absorb or 0) > 0 and (p.head_dur_pct or 0) > 0.01)
         or ((p.body_absorb or 0) > 0 and (p.body_dur_pct or 0) > 0.01)
     local near_tentacle, danger_hostile, targeting_rook = false, false, false
-    local targeting_non_bat, targeting_non_shadow, total_targeting, nearby_bats = 0, 0, 0, 0
+    local targeting_non_bat, targeting_non_shadow, targeting_shadows, total_targeting, nearby_bats = 0, 0, 0, 0, 0
     local targeting_nightmare_monkeys, targeting_slurpers = 0, 0
     local tx_sum, tz_sum, t_n = 0, 0, 0
     for _, m in ipairs(frame.mobs or {}) do
@@ -396,7 +396,9 @@ local function eval_midfight_flee(frame)
                     nearby_bats = nearby_bats + 1
                 else
                     targeting_non_bat = targeting_non_bat + 1
-                    if not MIDFIGHT_SHADOW_PREFABS[pr] then
+                    if MIDFIGHT_SHADOW_PREFABS[pr] then
+                        targeting_shadows = targeting_shadows + 1
+                    else
                         targeting_non_shadow = targeting_non_shadow + 1
                     end
                 end
@@ -425,9 +427,9 @@ local function eval_midfight_flee(frame)
     if t_n == 0 then return false end
     -- Sanity shadows (crawlinghorror/terrorbeak) never drop aggro when fleeing while insane;
     -- running away drags Wilson off his dropped light and traps him in an infinite flee loop.
-    -- While armored against 1-3 pure sanity shadows (no tentacles, non-shadow threats, or bat swarms),
+    -- While armored against 1-3 pure sanity shadows (at least 1 shadow, zero bats/tentacles/other threats),
     -- fight under light with mid-fight quick-heals to kill them and restore sanity.
-    if (not near_tentacle) and has_armor and targeting_non_shadow == 0 and nearby_bats <= 2 and total_targeting <= 3 then
+    if (not near_tentacle) and has_armor and targeting_shadows >= 1 and targeting_non_shadow == 0 and nearby_bats == 0 and total_targeting <= 3 then
         return false
     end
     local should_flee = near_tentacle
@@ -440,7 +442,7 @@ local function eval_midfight_flee(frame)
         or (hp ~= nil and hp <= 55 and nearby_bats >= 4)
         or (hp ~= nil and hp <= 55 and targeting_non_bat >= 2 and total_targeting >= 4)
         or (hp ~= nil and hp <= 45 and (targeting_non_bat >= 2 or (targeting_non_bat >= 1 and (total_targeting >= 3 or nearby_bats >= 3))))
-        or (hp ~= nil and hp <= 30 and (total_targeting >= 2 or nearby_bats >= 3))
+        or (hp ~= nil and hp <= 30 and (total_targeting >= 2 or nearby_bats >= 2))
     if not should_flee then return false end
     local w = frame.world
     local dark_shard = (G.type(w) == "table") and (w.shard == "caves" or (w.phase == "night" and not w.full_moon))
@@ -584,6 +586,7 @@ end
 
 DST_MCP_Control = {
     hold_recovery = hold_recovery,
+    near_web_hazard = near_web_hazard,
     should_block_web_chase = should_block_web_chase,
     steer_around_dropperweb = steer_around_dropperweb,
     eval_midfight_flee = eval_midfight_flee,

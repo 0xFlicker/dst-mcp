@@ -1278,6 +1278,21 @@ local pf_shadows_only = {
 }
 assert(ctrl_mod.eval_emergency_panflute(pf_shadows_only, 30) == false, "Immune shadows and normal non-nightmare monkeys must NOT waste Pan Flute")
 
+-- 8. Pure 2-bat stunlock at <=30 HP MUST flee (shadow no-flee guard must require targeting_shadows >= 1 and nearby_bats == 0!)
+local two_bat_low_hp = {
+    world = { shard = "caves", phase = "night", full_moon = false },
+    p = {
+        x = 395, z = -71, hp = 23, head_absorb = 0.8, head_dur_pct = 0.6, hands = "lantern", glow_rem = 0,
+        inv = { has_lantern = true, lantern_pct = 0.6, torch_cnt = 1, can_craft_torch = true },
+    },
+    mobs = {
+        { prefab = "bat", x = 394, z = -71, targeting = true },
+        { prefab = "bat", x = 395, z = -72, targeting = false },
+    },
+    hazards = {},
+}
+assert(ctrl_mod.eval_midfight_flee(two_bat_low_hp) == true, "2 bats at 23 HP must trigger evade_and_escape instead of hitting pure-shadow guard")
+
 TEST_RESULT = '{"ok":true}'
 `);
   assert.equal(out.ok, true);

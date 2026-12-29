@@ -2275,6 +2275,28 @@ function M.bind(ctx)
                 verb = 16
             end
         end
+        -- Never swing a 10-dmg lantern (or bare fists) when carrying a real melee weapon (>= 25 dmg):
+        -- drop the lit lantern first on dark shards (clear of webs) so the next tick equips hambat/spear.
+        if combat_rl.mode ~= "evade_and_escape" and verb >= 20 and verb <= 35
+            and not busy and not active_item and not player:HasTag("attack") then
+            local best_w, best_dmg = combat_find_best_weapon(player)
+            if best_w and best_dmg and best_dmg >= 25.0 then
+                if hands and hands.prefab == "lantern" and combat_item_pct(hands) > 0.01 then
+                    local fcur = combat_rl.last_frame
+                    local dark_c = fcur and fcur.world and (fcur.world.shard == "caves" or (fcur.world.phase == "night" and not fcur.world.full_moon))
+                    local glow_ok = fcur and fcur.p and ((fcur.p.glow_rem or 0) > 5.0 or fcur.p.head == "molehat" or fcur.p.body == "yellowamulet")
+                    local near_web = fcur and control_mod.near_web_hazard and control_mod.near_web_hazard(fcur.hazards, px, pz, 10.0) or false
+                    if (not dark_c or glow_ok) and t >= (combat_rl.verb_cd[1] or 0) then
+                        verb = 1
+                    elseif dark_c and not near_web and t >= (combat_rl.verb_cd[8] or 0)
+                        and t >= ((combat_rl.last_lantern_pickup_t or -99) + 1.0) then
+                        verb = 8
+                    end
+                elseif hands == nil and t >= (combat_rl.verb_cd[1] or 0) then
+                    verb = 1
+                end
+            end
+        end
         combat_rl.last_verb = verb
 
         local pv_cur = combat_rl.pursuing_verb
@@ -3368,6 +3390,7 @@ function M.bind(ctx)
         local danger_hostile = false
         local targeting_non_bat = 0
         local targeting_non_shadow = 0
+        local targeting_shadows = 0
         local nearby_bats = 0
         local targeting_nightmare_monkeys = 0
         local targeting_slurpers = 0
@@ -3396,7 +3419,9 @@ function M.bind(ctx)
                         if unarmored_flee_prefabs[ent.prefab] then danger_hostile = true end
                         if ent.prefab ~= "bat" then
                             targeting_non_bat = targeting_non_bat + 1
-                            if ent.prefab ~= "crawlinghorror" and ent.prefab ~= "terrorbeak" then
+                            if ent.prefab == "crawlinghorror" or ent.prefab == "terrorbeak" then
+                                targeting_shadows = targeting_shadows + 1
+                            else
                                 targeting_non_shadow = targeting_non_shadow + 1
                             end
                         end
@@ -3428,7 +3453,7 @@ function M.bind(ctx)
             or (nearby_bats >= 6)
             or (hp_cur ~= nil and hp_cur <= 55 and nearby_bats >= 4)
             or (hp_cur ~= nil and hp_cur <= 45 and targeting_non_bat >= 2)
-        if should_flee and (not near_tentacle) and has_armor and targeting_non_shadow == 0 and nearby_bats <= 2 and targeting_non_bat <= 3 then
+        if should_flee and (not near_tentacle) and has_armor and targeting_shadows >= 1 and targeting_non_shadow == 0 and nearby_bats == 0 and targeting_non_bat <= 3 then
             should_flee = false
         end
         if should_flee then
