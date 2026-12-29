@@ -892,6 +892,10 @@ export function recordSurvivalResult(memory, action, observation) {
       const failure = { x: action.args.x, z: action.args.z };
       if (observation.world?.shard === 'caves' && observation.terrain?.overhang && validPoint(observation.player)
         && action.error?.includes('Movement stalled without')) failure.rim = { x: observation.player.x, z: observation.player.z };
+      if (action.error?.includes('webbed ground') && validPoint(observation.player)) {
+        failure.web = true;
+        failure.from = { x: observation.player.x, z: observation.player.z };
+      }
       next.failed_moves.push(failure);
     }
     if (action.verb !== 'attack' && action.args?.target_id) next.failed_targets.push(String(action.args.target_id));
@@ -1159,7 +1163,14 @@ function planSurvivalStep(observation, goal, memory = {}) {
       ?? (goal.type !== 'retreat' ? recentMermHitOnApproach(memory.navigation, origin, destination) : null);
   };
   const failedLanding = p => list(memory.failed_moves).some(f => {
-    if (distance(f, p) < 5) return true;
+    if (distance(f, p) < (f.web ? 14 : 5)) return true;
+    if (f.web && f.from && distance(observation.player, f.from) <= 24) {
+      const fd = distance(f, f.from), pd = distance(p, f.from);
+      if (fd >= 2 && pd >= 2) {
+        const dot = ((p.x - f.from.x) * (f.x - f.from.x) + (p.z - f.from.z) * (f.z - f.from.z)) / (fd * pd);
+        if (dot > 0.65) return true;
+      }
+    }
     if (!caveScout || !f.rim || distance(observation.player, f.rim) > 18) return false;
     // Nearby clicks on the far bank can all lead back to the same stuck lip.
     const forward = (p.x - f.rim.x) * (f.x - f.rim.x) + (p.z - f.rim.z) * (f.z - f.rim.z);
@@ -1823,9 +1834,21 @@ function planSurvivalStep(observation, goal, memory = {}) {
       && (!list(memory.inspected_frontiers).some(inspected => distance(candidate, inspected) < 3)
         || freshFrontiers.some(current => distance(current, candidate) < 3)));
     const origin = { x: observation.player.x, z: observation.player.z };
+    const avoidDropperWebs = observation.world?.shard === 'caves' && goal.type !== 'labyrinth'
+      && !/^BRICK(?:_GLOW)?$/.test(observation.terrain?.terrain_type ?? '')
+      ? list(observation.structures).filter(s => s.prefab === 'dropperweb' && validPoint(s))
+      : [];
+    const crossesDropperWeb = target => avoidDropperWebs.some(w => {
+      const vx = target.x - origin.x, vz = target.z - origin.z;
+      const len2 = vx * vx + vz * vz;
+      const u = len2 > 1e-6 ? Math.max(0, Math.min(1, ((w.x - origin.x) * vx + (w.z - origin.z) * vz) / len2)) : 0;
+      const cx = origin.x + vx * u, cz = origin.z + vz * u;
+      return Math.hypot(w.x - cx, w.z - cz) <= 7.5;
+    });
     const localSearches = searched.filter(entry => distance(entry, origin) <= 40).reduce((sum, entry) => sum + entry.visits, 0);
     const localRoutes = [...banks, ...list(observation.exploration_points)].filter(candidate => validPoint(candidate)
       && candidate.passable !== false && distance(candidate, origin) <= (candidate.native_route ? 64 : 35) && distance(candidate, origin) >= 5 && !failed(candidate)
+      && !crossesDropperWeb(candidate)
       && (candidate.native_route || !crossesCollider(list(observation.obstacles), origin, candidate))
       && !visited.some(previous => distance(candidate, previous) < 6));
     const candidates = [];
@@ -1844,7 +1867,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
       const endpoint = fresh?.native_route ? { x: fresh.x, z: fresh.z, native_route: true } : fresh && (Number.isFinite(fresh.approach_x) && Number.isFinite(fresh.approach_z)
         ? { x: fresh.approach_x, z: fresh.approach_z } : fresh);
       if (endpoint && distance(endpoint, origin) >= 3 && distance(endpoint, origin) <= (endpoint.native_route ? 64 : 35) && !failed(endpoint)) {
-        if (routeThreat(endpoint) || !endpoint.native_route && crossesCollider(list(observation.obstacles), origin, endpoint)) return null;
+        if (routeThreat(endpoint) || crossesDropperWeb(endpoint) || !endpoint.native_route && crossesCollider(list(observation.obstacles), origin, endpoint)) return null;
         return command('move_to', { x: endpoint.x, z: endpoint.z, ...(endpoint.native_route && { native_route: true }) }, `${reason} Approach the observed edge of revealed terrain.`,
           { deficits, ...metadata(destination) });
       }

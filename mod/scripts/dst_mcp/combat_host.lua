@@ -2245,6 +2245,15 @@ function M.bind(ctx)
             if combat_rl.pursuing_verb == 9 and tostring(combat_rl.pursuing_id) == recovery_id
                 and t < (combat_rl.pursuing_deadline or 0) then return end
             verb, move = 9, 0
+        elseif combat_rl.allow_heal and not busy and not active_item and not player:HasTag("attack")
+            and t >= (combat_rl.verb_cd[14] or 0)
+            and not (verb == 3 or verb == 5 or verb == 13 or verb == 14 or verb == 15 or verb == 16 or verb == 17) then
+            -- Emergency survival floor: never die holding unused quick-heals (e.g. blue_cap/butterflywings/trailmix) at <= 35 HP.
+            local hp_rep = player.replica and player.replica.health
+            local hp_now = hp_rep and hp_rep.GetCurrent and hp_rep:GetCurrent() or nil
+            if hp_now ~= nil and hp_now > 0 and hp_now <= 35 and combat_find_inv_best(player, COMBAT_QUICK_HEALS, false, 0.20) ~= nil then
+                verb = 14
+            end
         end
         combat_rl.last_verb = verb
 

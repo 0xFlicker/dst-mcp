@@ -6176,4 +6176,16 @@ test('caves find_poi refuels carried lantern and does not stall in a blue_cap fo
   const wings = addItem(healState, 'butterflywings', { count: 1, can_eat: true, hunger_value: 9.375, health_value: 8, sanity_value: 0 });
   assert.deepEqual(planSurvival(healState, goal, createSurvivalMemory(healState, goal)).command,
     { verb: 'eat', args: { item_id: wings.item_id } }, 'Should prefer zero-sanity-cost heals over cutlichen');
+
+  // Caves find_poi must not step across visible dropperwebs on non-BRICK turf or spam webbed cone retries.
+  const webState = caveScoutState();
+  webState.terrain = { terrain_type: 'FUNGUS', passable: true };
+  webState.structures = [{ prefab: 'dropperweb', target_id: 'dw1', x: 10, z: 0 }];
+  webState.exploration_points = [
+    { x: 20, z: 0, passable: true },
+    { x: -16, z: 0, passable: true },
+  ];
+  const webPlan = planSurvival(webState, goal, createSurvivalMemory(webState, goal));
+  assert.equal(webPlan.command?.verb, 'move_to');
+  assert.equal(webPlan.command?.args?.x, -16, 'Must avoid exploration leg crossing dropperweb at (10, 0)');
 });
