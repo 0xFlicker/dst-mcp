@@ -235,7 +235,20 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     ("spider_mound", &[("full", 0xff, 30.0, 5)]),
     ("spider_hider", &[("cower", 0xff, 30.0, 3), ("cower_loop", 0xff, 30.0, 30)]),
     ("spider_spitter", &[("cower", 0xff, 30.0, 3), ("cower_loop", 0xff, 30.0, 30), ("spit", 0xff, 30.0, 16), ("taunt", 0xff, 30.0, 18), ("walk_pre", 0xff, 30.0, 6), ("walk_loop", 0xff, 30.0, 16), ("walk_pst", 0xff, 30.0, 6), ("atk", 0xff, 30.0, 18), ("hit", 0xff, 30.0, 8), ("death", 0xff, 30.0, 18), ("idle", 0xff, 30.0, 18)]),
-    ("hound", &[("taunt", 0xff, 30.0, 39)]),
+    (
+        "hound",
+        &[
+            ("taunt", 0xff, 30.0, 39),
+            ("howl", 0xff, 30.0, 30),
+            ("eat_pre", 0xff, 30.0, 12),
+            ("eat_loop", 0xff, 30.0, 18),
+            ("eat_pst", 0xff, 30.0, 12),
+            ("scared_pre", 0xff, 30.0, 10),
+            ("scared_loop", 0xff, 30.0, 18),
+            ("sleep_loop", 0xff, 30.0, 24),
+            ("death_idle", 0xff, 30.0, 12),
+        ],
+    ),
     (
         "pigman",
         &[

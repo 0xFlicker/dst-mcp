@@ -463,6 +463,8 @@ pub fn boot_world_runtime(
         Profile = {
             GetMovementPredictionEnabled = function() return false end,
             GetAutoLoginEnabled = function() return false end,
+            GetPlayInstance = function() return 1 end,
+            GetInstallID = function() return "dst-sim" end,
             GetValue = function() return nil end,
             SetValue = function() end,
             GetSkillTree = function() return {} end,
@@ -1118,6 +1120,10 @@ pub fn boot_world_runtime(
         end
         world.minimap = { MiniMap = world.MiniMap }
         world.topology = { ids = {}, nodes = {}, edges = {}, overrides = {} }
+        world.meta = {
+            session_identifier = TheNet:GetSessionIdentifier(),
+            level_id = is_caves and "DST_CAVE" or "SURVIVAL_TOGETHER",
+        }
         TheWorld = world
         world.net = CreateEntity(is_caves and "cave_network" or "forest_network")
         world.net.entity:AddNetwork()

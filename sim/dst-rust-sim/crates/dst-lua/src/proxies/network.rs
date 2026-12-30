@@ -257,6 +257,23 @@ impl UserData for TheNetProxy {
             };
             Ok(Value::Table(build_client_table_entry(lua, &st, client)?))
         });
+        methods.add_method("GetClientMetricsForUser", |lua, this, uid: Option<String>| {
+            let Some(uid) = uid.filter(|s| !s.is_empty()) else {
+                return Ok(Value::Nil);
+            };
+            let st = this.state.borrow();
+            if !st
+                .registered_clients
+                .get(&uid)
+                .is_some_and(|c| is_client_active(&st, c))
+            {
+                return Ok(Value::Nil);
+            }
+            let tbl = lua.create_table_with_capacity(0, 2)?;
+            tbl.raw_set("play_instance", 1i32)?;
+            tbl.raw_set("install_id", "dst-sim")?;
+            Ok(Value::Table(tbl))
+        });
         methods.add_method("GetServerModsEnabled", |_, _, ()| Ok(false));
         methods.add_method("GetWorldSessionFile", |_, _, ()| {
             Ok("session/0000000001".to_owned())

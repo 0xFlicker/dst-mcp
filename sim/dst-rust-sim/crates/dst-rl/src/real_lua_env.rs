@@ -4143,4 +4143,43 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn feeding_beefalo_metrics_and_trader_succeed_without_nil_profile_error() {
+        let Some(mut ow_assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut ow_assets).unwrap().mix = vec![Scenario::OwS1Beefalo];
+        let mut env = RealLuaEnv::new(ow_assets, 0).unwrap();
+        let (accepted, play_inst, remote_ok, unknown_nil): (bool, i32, bool, bool) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local beefalo = s.mobs[1].ent
+                assert(beefalo.prefab == "beefalo" and beefalo.components.trader ~= nil)
+                local food = SpawnPrefab("carrot")
+                assert(food ~= nil)
+                local accepted = beefalo.components.trader:AcceptGift(s.player, food)
+                local m = TheNet:GetClientMetricsForUser(s.player.userid)
+                local miss = TheNet:GetClientMetricsForUser("KU_unknown_absent")
+                return accepted == true,
+                    Profile:GetPlayInstance(),
+                    m ~= nil and m.play_instance == 1 and type(m.install_id) == "string",
+                    miss == nil
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert!(accepted, "beefalo trader must accept carrot and emit beefalometrics cleanly");
+        assert_eq!(play_inst, 1);
+        assert!(remote_ok);
+        assert!(unknown_nil);
+        // Step a few ticks to verify zero deferred stategraph or metrics errors.
+        for _ in 0..4 {
+            env.step(NativeAction::default()).unwrap();
+        }
+    }
 }
