@@ -65,18 +65,52 @@ fn read_reply(input: &mut impl BufRead) -> io::Result<Response> {
     Ok(serde_json::from_str(&line)?)
 }
 
-fn publish_pair(stage: StagedReplay, side: StagedReplay) -> Result<(), RlError> {
+fn file_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(None)
+    }
+}
+
+fn publish_pair_with_hook(
+    stage: StagedReplay,
+    side: StagedReplay,
+    after_replay: impl FnOnce(&Path),
+) -> Result<(), RlError> {
+    let expected_id =
+        file_identity(stage.staged_path()).map_err(|e| RlError::io(stage.staged_path(), e))?;
     let replay = stage.publish()?;
+    after_replay(&replay);
     if let Err(error) = side.publish() {
-        if let Err(cleanup) = std::fs::remove_file(&replay) {
-            return Err(RlError::Pool(format!(
-                "{error}; failed to remove {}: {cleanup}",
-                replay.display()
-            )));
+        let same_owner = match (expected_id, file_identity(&replay)) {
+            (Some(want), Ok(Some(actual))) => want == actual,
+            (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => false,
+            _ => false,
+        };
+        if same_owner {
+            if let Err(cleanup) = std::fs::remove_file(&replay) {
+                if cleanup.kind() != io::ErrorKind::NotFound {
+                    return Err(RlError::Pool(format!(
+                        "{error}; failed to remove {}: {cleanup}",
+                        replay.display()
+                    )));
+                }
+            }
         }
         return Err(error);
     }
     Ok(())
+}
+
+fn publish_pair(stage: StagedReplay, side: StagedReplay) -> Result<(), RlError> {
+    publish_pair_with_hook(stage, side, |_| {})
 }
 
 fn terminal_outcome(reward: f32, mode: TaskMode, scenario: Scenario) -> &'static str {
@@ -273,5 +307,35 @@ mod tests {
             std::fs::remove_file(conflict).unwrap();
             assert!(!path.exists() && !side.exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacement_replay_survives_sidecar_failure() {
+        let path = std::env::temp_dir().join(format!(
+            "record-pair-replace-{}.dstreplay",
+            std::process::id()
+        ));
+        let side = path.with_extension("rl.jsonl");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&side);
+        let a = StagedReplay::create(path.clone(), &[]).unwrap();
+        let b = StagedReplay::create(side.clone(), &[]).unwrap();
+        std::fs::write(a.staged_path(), "staged-replay").unwrap();
+        std::fs::write(b.staged_path(), "staged-sidecar").unwrap();
+        std::fs::File::create_new(&side)
+            .unwrap()
+            .write_all(b"existing-sidecar")
+            .unwrap();
+        let result = publish_pair_with_hook(a, b, |published| {
+            let tmp = published.with_extension("replacement");
+            std::fs::write(&tmp, b"other-writer-replay").unwrap();
+            std::fs::rename(&tmp, published).unwrap();
+        });
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"other-writer-replay");
+        assert_eq!(std::fs::read(&side).unwrap(), b"existing-sidecar");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&side).unwrap();
     }
 }
