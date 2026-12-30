@@ -363,7 +363,14 @@ struct ExtractionTags {
     structure: TagId,
     hazard: TagId,
     noattack: TagId,
+    notarget: TagId,
+    debugnoattack: TagId,
     invisible: TagId,
+    catchable: TagId,
+    smolder: TagId,
+    lighter: TagId,
+    torch: TagId,
+    heavylift_lmb: TagId,
     trader: TagId,
     activatable: TagId,
     obstacles: [TagId; 5],
@@ -446,7 +453,14 @@ impl ExtractionTags {
             structure: tags.intern("structure"),
             hazard: tags.intern("hazard"),
             noattack: tags.intern("noattack"),
+            notarget: tags.intern("notarget"),
+            debugnoattack: tags.intern("debugnoattack"),
             invisible: tags.intern("invisible"),
+            catchable: tags.intern("catchable"),
+            smolder: tags.intern("smolder"),
+            lighter: tags.intern("lighter"),
+            torch: tags.intern("torch"),
+            heavylift_lmb: tags.intern("heavylift_lmb"),
             trader: tags.intern("trader"),
             activatable: tags.intern("activatable"),
             obstacles: ["blocker", "wall", "pillar", "tree", "boulder"].map(|s| tags.intern(s)),
@@ -946,6 +960,7 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
         inv = {},
         recipes = {{}, {}, {}, {}},
         aggro_set = {},
+        cannot_pickup_set = {},
     }
 
     if TheWorld and TheWorld.state then
@@ -1171,8 +1186,9 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
         end
     end
 
-    -- Candidates are networked, unparented, within 34u and tagged _combat. Read
-    -- only replicated targets. Rust applies the same vision gate to all output.
+    -- Candidates are networked, unparented, within 34u and tagged _combat or
+    -- _inventoryitem. Read only replicated combat target and pickup eligibility.
+    -- Rust applies the same vision gate to all output.
     if not out.inked then
         for i = 1, combat_count * 3, 3 do
             local guid = combat[i]
@@ -1180,10 +1196,18 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
             if (lit or out.has_nightvision ~= false)
                 and (inside_storm_range or not out.in_storm_without_vision) then
                 local ent = Ents[guid]
-                local replica = ent and ent.replica and ent.replica.combat
-                if replica and replica.GetTarget and ent:IsValid() then
-                    local ok, target = pcall(replica.GetTarget, replica)
-                    if ok and target == p then out.aggro_set[guid] = true end
+                local replica = ent and ent:IsValid() and ent.replica or nil
+                if replica then
+                    local c_rep = replica.combat
+                    if c_rep and c_rep.GetTarget then
+                        local ok, target = pcall(c_rep.GetTarget, c_rep)
+                        if ok and target == p then out.aggro_set[guid] = true end
+                    end
+                    local i_rep = replica.inventoryitem
+                    if i_rep and i_rep.CanBePickedUp then
+                        local ok, can = pcall(i_rep.CanBePickedUp, i_rep, p)
+                        if not ok or can ~= true then out.cannot_pickup_set[guid] = true end
+                    end
                 end
             end
         end
@@ -1418,7 +1442,7 @@ fn extract_view(
             continue;
         }
         candidates.push((d2.sqrt().to_bits(), rec.guid, pos));
-        if rec.tags.contains(tags.combat) {
+        if rec.tags.contains(tags.combat) || rec.tags.contains(tags.inventoryitem) {
             let index = combat_count * 3 + 1;
             let close = ZeroCheatView::dist_sq_xz_f64(player_pos.x, player_pos.z, pos.x, pos.z)
                 < f64::from(SANDSTORM_VISION_RANGE_SQ);
@@ -1445,6 +1469,7 @@ fn extract_view(
         inked_tag,
     ))?;
     let aggro_set: Table = lua_batch.raw_get("aggro_set")?;
+    let cannot_pickup_set: Table = lua_batch.raw_get("cannot_pickup_set")?;
 
     let mut inv_slots: Vec<Option<ClientInvSlot>> = vec![None; NATIVE_V1_MAX_INV_SLOTS];
 
@@ -1766,7 +1791,12 @@ fn extract_view(
         let is_aggroed = has_combat && aggro_set.raw_get::<bool>(g.0)?;
         let is_character_or_player =
             entity_tags.contains(tags.character) || entity_tags.contains(tags.player);
-        let is_inventoryitem = entity_tags.contains(tags.inventoryitem);
+        // Build 768999 `componentactions.lua:479-489`: living insects/critters like `bee`,
+        // `butterfly`, `rabbit`, `mole`, and `spider` carry `_inventoryitem` with
+        // `canbepickedup = false`, so `replica.inventoryitem:CanBePickedUp(player)` gates
+        // pickupable item identity and left-click `PICKUP` eligibility.
+        let has_inventoryitem_tag = entity_tags.contains(tags.inventoryitem);
+        let is_inventoryitem = has_inventoryitem_tag && !cannot_pickup_set.raw_get::<bool>(g.0)?;
         let is_pickable = entity_tags.contains(tags.pickable);
         let ready_harvest = entity_tags.any(&tags.harvest);
         let can_chop = entity_tags.contains(tags.chop_workable);
@@ -1784,8 +1814,18 @@ fn extract_view(
             || prefab == "dropperweb"
             || prefab == "sporecloud"
             || (is_fire && !is_cooker);
-        let has_noattack = entity_tags.contains(tags.noattack);
+        let has_noattack = entity_tags.contains(tags.noattack)
+            || entity_tags.contains(tags.notarget)
+            || entity_tags.contains(tags.debugnoattack);
         let has_invisible = entity_tags.contains(tags.invisible);
+        let can_pickup = is_inventoryitem
+            && !is_structure
+            && !entity_tags.contains(tags.catchable)
+            && !entity_tags.contains(tags.smolder)
+            && !(is_fire
+                && !entity_tags.contains(tags.lighter)
+                && !entity_tags.contains(tags.torch))
+            && !(entity_tags.contains(tags.heavy) && !entity_tags.contains(tags.heavylift_lmb));
         let is_trader = entity_tags.contains(tags.trader);
         let is_activatable = entity_tags.contains(tags.activatable);
 
@@ -1822,7 +1862,7 @@ fn extract_view(
         let attackable = has_combat && !is_dead_or_corpse && !has_noattack && !has_invisible;
         let (primary_action, primary_kind) = if attackable && (is_hostile || is_aggroed) {
             (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
-        } else if is_inventoryitem && !is_structure {
+        } else if can_pickup {
             (Some("PICKUP".to_owned()), PrimaryActionKind::Pickup)
         } else if is_pickable {
             (Some("PICK".to_owned()), PrimaryActionKind::PickOrHarvest)
@@ -7343,5 +7383,196 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Real-DST regression: non-pickupable living creatures with `_inventoryitem` (`bee` in
+    /// autumn, `butterfly`) must advertise and execute `WORLD_PRIMARY -> ATTACK` (not `PICKUP`),
+    /// whereas dropped items (`twigs`, lit `torch`) advertise `PICKUP`, burning non-torch items
+    /// do not advertise `PICKUP`, and `notarget` entities do not advertise `ATTACK`.
+    #[test]
+    fn non_pickupable_insects_advertise_and_execute_attack_not_pickup() {
+        let Some(zip_path) = find_scripts_zip() else {
+            if require_live_tests() {
+                panic!("DST_REQUIRE_LIVE_TESTS=1 forbids skipping non-pickupable insect test");
+            }
+            return;
+        };
+
+        let mut world = spawn_native_sim_world(
+            NativeScenario::OverworldSurvival,
+            &zip_path,
+            None,
+            require_live_tests(),
+            2026,
+            None,
+        )
+        .unwrap();
+        let pg = world.player_guid();
+        let sim = world.sim_mut().expect("non-recording world allows setup");
+        let (bee_guid, bfly_guid, twigs_guid, burn_guid, torch_guid, notarget_guid): (
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+            u32,
+        ) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                for _, pair in ipairs({
+                    {"bee", "prefabs/bee"},
+                    {"butterfly", "prefabs/butterfly"},
+                    {"twigs", "prefabs/twigs"},
+                    {"torch", "prefabs/torch"},
+                    {"axe", "prefabs/axe"},
+                    {"spider", "prefabs/spider"},
+                }) do
+                    if not Prefabs[pair[1]] and LoadPrefabFile then
+                        RegisterPrefabs(LoadPrefabFile(pair[2]))
+                    end
+                end
+                local w = ThePlayer
+                local px, py, pz = w.Transform:GetWorldPosition()
+                local axe = SpawnPrefab("axe")
+                assert(axe and w.components.inventory:Equip(axe))
+
+                local bee = SpawnPrefab("bee")
+                bee.Transform:SetPosition(px + 1.5, 0, pz)
+                local bfly = SpawnPrefab("butterfly")
+                bfly.Transform:SetPosition(px - 1.5, 0, pz)
+                local twigs = SpawnPrefab("twigs")
+                twigs.Transform:SetPosition(px, 0, pz + 2.5)
+                local burn = SpawnPrefab("twigs")
+                burn.Transform:SetPosition(px, 0, pz - 2.5)
+                burn:AddTag("fire")
+                local lit_torch = SpawnPrefab("torch")
+                lit_torch.Transform:SetPosition(px + 2.5, 0, pz + 2.5)
+                lit_torch:AddTag("fire")
+                local nt = SpawnPrefab("spider")
+                nt.Transform:SetPosition(px - 3.0, 0, pz - 3.0)
+                nt:AddTag("notarget")
+                return bee.GUID, bfly.GUID, twigs.GUID, burn.GUID, lit_torch.GUID, nt.GUID
+                "#,
+            )
+            .eval()
+            .unwrap();
+
+        let view = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&view).unwrap();
+
+        let by_guid = |g: u32| {
+            view.entities
+                .iter()
+                .enumerate()
+                .find(|(_, e)| e.guid.0 == g)
+                .unwrap_or_else(|| panic!("expected entity guid {g} in view"))
+        };
+
+        let (_bee_slot, bee) = by_guid(bee_guid);
+        assert!(!bee.is_inventoryitem, "living bee must not set is_inventoryitem");
+        assert_eq!(bee.primary_action.as_deref(), Some("ATTACK"));
+        assert_eq!(bee.primary_kind, PrimaryActionKind::Attack);
+
+        let (bfly_slot, bfly) = by_guid(bfly_guid);
+        assert!(!bfly.is_inventoryitem, "living butterfly must not set is_inventoryitem");
+        assert_eq!(bfly.primary_action.as_deref(), Some("ATTACK"));
+        assert_eq!(bfly.primary_kind, PrimaryActionKind::Attack);
+
+        let (_, twigs) = by_guid(twigs_guid);
+        assert!(twigs.is_inventoryitem, "ground twigs must set is_inventoryitem");
+        assert_eq!(twigs.primary_action.as_deref(), Some("PICKUP"));
+        assert_eq!(twigs.primary_kind, PrimaryActionKind::Pickup);
+
+        let (_, burn) = by_guid(burn_guid);
+        assert_eq!(burn.primary_action, None, "burning twigs must not advertise PICKUP");
+
+        let (_, lit_torch) = by_guid(torch_guid);
+        assert!(lit_torch.is_inventoryitem);
+        assert_eq!(lit_torch.primary_action.as_deref(), Some("PICKUP"));
+
+        let (_, nt) = by_guid(notarget_guid);
+        assert_eq!(nt.primary_action, None, "notarget mob must not advertise ATTACK");
+
+        // Execute WORLD_PRIMARY against the butterfly and verify it actually dies.
+        let rpcs = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: crate::latency::NativeVerb::WorldPrimary as u8,
+                arg1: bfly_slot as u8,
+                arg2: 0,
+            },
+            &view,
+        )
+        .unwrap();
+        assert!(
+            rpcs.iter().any(|r| matches!(r, ClientRpc::LeftClick { action, target, .. } if action == "ATTACK" && *target == Some(Guid(bfly_guid)))),
+            "WORLD_PRIMARY on butterfly must emit LeftClick ATTACK: {rpcs:?}"
+        );
+        for rpc in &rpcs {
+            dispatch_client_rpc(sim, rpc).unwrap();
+        }
+        for _ in 0..30 {
+            sim.step_tick().unwrap();
+        }
+        let bfly_alive: bool = sim
+            .host()
+            .lua()
+            .load(format!(
+                "local e = Ents[{bfly_guid}]; return e ~= nil and e:IsValid() and e.components.health ~= nil and not e.components.health:IsDead()"
+            ))
+            .eval()
+            .unwrap();
+        assert!(!bfly_alive, "WORLD_PRIMARY ATTACK must actually kill the butterfly");
+
+        // Execute WORLD_PRIMARY against the autumn bee and verify it actually takes damage.
+        let view2 = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let (bee_slot2, bee2) = view2
+            .entities
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.guid.0 == bee_guid)
+            .expect("bee still visible");
+        assert_eq!(bee2.primary_action.as_deref(), Some("ATTACK"));
+        let rpcs_bee = translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: crate::latency::NativeVerb::WorldPrimary as u8,
+                arg1: bee_slot2 as u8,
+                arg2: 0,
+            },
+            &view2,
+        )
+        .unwrap();
+        for rpc in &rpcs_bee {
+            dispatch_client_rpc(sim, rpc).unwrap();
+        }
+        for _ in 0..45 {
+            sim.step_tick().unwrap();
+        }
+        let bee_hp: f32 = sim
+            .host()
+            .lua()
+            .load(format!(
+                "local e = Ents[{bee_guid}]; if not (e and e:IsValid() and e.components.health) then return 0 end; return e.components.health.currenthealth"
+            ))
+            .eval()
+            .unwrap();
+        assert!(bee_hp < 100.0, "WORLD_PRIMARY ATTACK must actually damage the autumn bee (hp={bee_hp})");
     }
 }
