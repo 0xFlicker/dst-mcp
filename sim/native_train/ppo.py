@@ -60,9 +60,9 @@ class PPOConfig:
     lib_path: Path | None = None
     resume: Path | None = None
     real_lua: bool = False
-    compile: bool = False
     pool_options: dict | None = None
     eval_pool_options: dict | None = None
+    compile: bool = False
 
     def __post_init__(self):
         if type(self.compile) is not bool:
@@ -187,19 +187,6 @@ def _make_pool(cfg):
     configs = scenario_configs(cfg.shard, cfg.num_envs, cfg.seed, cfg.real_lua,
                                cfg.pool_options, training=True)
     return MultiScenarioPool.from_configs(configs, cfg.lib_path)
-
-
-def _privileged(pool, device):
-    priv = pool.priv_obs
-    if priv is None:
-        return None
-    if not np.isfinite(priv).all():
-        raise ValueError("non-finite privileged observation")
-    arr = priv.copy() if not priv.flags.writeable else priv
-    dev = torch.device(device)
-    if dev.type == "cuda":
-        return torch.from_numpy(arr).pin_memory().to(dev, non_blocking=True)
-    return torch.from_numpy(arr).to(dev)
 
 
 def _aux_step_labels(batch, next_obs, next_ids):
@@ -392,7 +379,10 @@ class RolloutCollector:
             raise ValueError("non-finite privileged observation")
         if self._pinned is None:
             obs, ids, masks = client_tensors(batch, self.device)
-            priv = _privileged(self.pool, self.device) if priv_raw is not None else None
+            priv = None
+            if priv_raw is not None:
+                arr = priv_raw.copy() if not priv_raw.flags.writeable else priv_raw
+                priv = torch.from_numpy(arr).to(self.device)
             return obs, ids, masks, priv
         obs_np, ids_np, masks_np = batch
         p = self._pinned
@@ -425,7 +415,7 @@ class RolloutCollector:
         completed = []
         hp_step_dmg = np.zeros((length, n), dtype=np.float32)
         rewards_cpu = np.empty((length, n), dtype=np.float32)
-        dones_cpu = np.empty((length, n), dtype=np.float32)
+        dones_cpu = np.empty((length, n), dtype=np.uint8)
         aux_on = model.config.aux_heads
         if aux_on:
             watching_cpu = np.empty((length, n, 32), dtype=np.bool_)
