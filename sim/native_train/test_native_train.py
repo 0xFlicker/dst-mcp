@@ -1517,6 +1517,23 @@ class EvaluationTests(unittest.TestCase):
                 self.assertTrue(torch.equal(rollout["dones"][:-1].bool(), rollout["prev_done"][1:]))
                 rollout["prev_done"][2, 1] = True  # exercise mid-BPTT GRU reset path
                 rollout["priv"] = torch.randn(4, 4, PRIV_OBS, device=dev)
+                # Inject deterministic, non-uniform risk supervision so risk_head gradients are active.
+                rollout["risk_win_valid"] = torch.tensor(
+                    [[True, False, True, False], [False, True, True, False],
+                     [True, True, False, True], [False, True, False, True]], device=dev)
+                rollout["risk_win"] = torch.tensor(
+                    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
+                     [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], device=dev)
+                rollout["risk_death_valid"] = torch.tensor(
+                    [[True, True, False, True], [True, False, True, True],
+                     [False, True, True, False], [True, False, True, True]], device=dev)
+                rollout["risk_death"] = torch.tensor(
+                    [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0],
+                     [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], device=dev)
+                rollout["risk_dmg_valid"] = rollout["risk_death_valid"].clone()
+                rollout["risk_dmg"] = torch.tensor(
+                    [[0.0, 12.5, 0.0, 4.0], [28.0, 0.0, 3.0, 19.0],
+                     [0.0, 7.5, 15.0, 0.0], [2.0, 0.0, 31.0, 6.0]], device=dev)
 
                 def run_joint_reference(use_bf16):
                     m = DstNativeV1ActorCritic(cfg.model).to(dev)
@@ -1585,6 +1602,12 @@ class EvaluationTests(unittest.TestCase):
                     modes.append((True, 2e-2, 2))
                 for use_bf16, tol, places in modes:
                     res_ref, g_ref = run_joint_reference(use_bf16)
+                    self.assertGreater(res_ref["risk_loss"], 0.0)
+                    risk_names = [n for n, _ in base.named_parameters() if n.startswith("actor.risk_head.")]
+                    self.assertGreater(len(risk_names), 0)
+                    for rname in risk_names:
+                        self.assertIn(rname, g_ref)
+                        self.assertGreater(g_ref[rname].abs().max().item(), 0.0)
                     res_e, g_e, _ = run_update(False, use_bf16)
                     res_c, g_c, m_c = run_update(True, use_bf16)
                     for label, res_got, g_got in (("split_eager", res_e, g_e), ("split_compiled", res_c, g_c)):
