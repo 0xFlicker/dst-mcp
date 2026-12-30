@@ -805,6 +805,8 @@ pub fn boot_world_runtime(
             spider_spitter = "spider",
             spider_dropper = "spider",
             spider_spit = "spider_web_spit",
+            spiderden_2 = "spiderden",
+            spiderden_3 = "spiderden",
             spiderhole_rock = "spiderhole",
             mushtree_tall_webbed = "mushtree_webbed",
             killerbee = "bee",
@@ -1206,6 +1208,31 @@ pub fn boot_world_runtime(
         }
         world.components.charlie_tracker = {
             IsCharlieDefeated = function() return false end,
+        }
+        -- Required by Build 768999 `merm.lua:594` (`ShouldSleep` evaluates
+        -- `not mermkingmanager and mermkingmanager:IsCandidate(inst)`).
+        world.components.mermkingmanager = {
+            inst = world,
+            king = nil,
+            king_dying = false,
+            main_throne = nil,
+            thrones = {},
+            HasKingLocal = function() return false end,
+            HasKingAnywhere = function() return false end,
+            HasTridentLocal = function() return false end,
+            HasTridentAnywhere = function() return false end,
+            HasCrownLocal = function() return false end,
+            HasCrownAnywhere = function() return false end,
+            HasPauldronLocal = function() return false end,
+            HasPauldronAnywhere = function() return false end,
+            IsCandidate = function() return false end,
+            IsThrone = function() return false end,
+            IsThroneValid = function() return false end,
+            ShouldGoToThrone = function() return false end,
+            ShouldTransform = function() return false end,
+            GetThrone = function() return nil end,
+            GetMainThrone = function() return nil end,
+            FindMermCandidate = function() return nil end,
         }
         local ws = world.components.worldstate
         world.state = ws.data

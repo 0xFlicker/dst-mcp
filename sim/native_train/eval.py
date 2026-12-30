@@ -93,7 +93,6 @@ SCENARIO_DURATIONS = {
     "ow_s1_tallbird": 90,
     "ow_s1_pig_werepig": 90,
     "ow_s1_tentacle_solo": 90,
-    "ow_s2_spider_pack_den": 90,
     "cv_s1_slurtle_snurtle": 90,
     "cv_s1_bunnyman_solo": 90,
     "cv_s1_molebat": 90,
@@ -106,9 +105,11 @@ SCENARIO_DURATIONS = {
     "ow_s2_killerbee_frog_group": 105,
     "cv_s1_mushgnome": 105,
     "cv_s1_shadow_monkey_single": 105,
+    "ow_s1_spider_den_t1": 120,
     "ow_s1_beefalo": 120,
     "ow_s1_clockwork_single": 120,
     "ow_s1_shadow_surface": 120,
+    "ow_s2_spider_pack_den": 120,
     "ow_s2_hounds_with_pigs": 120,
     "ow_s2_swamp_tentacle_hazard": 120,
     "ow_s2_midfight_gear_light": 120,
@@ -126,9 +127,11 @@ SCENARIO_DURATIONS = {
     "ow_s2_shadow_pair": 150,
     "cv_s2_ruins_clockwork_pair": 150,
     "cv_s2_shadow_pair": 150,
+    "ow_s2_spider_den_t2": 180,
     "ow_s2_beefalo_herd_split": 180,
     "ow_s2_clockwork_trio_hambat": 180,
     "cv_s2_depthworm_wave": 180,
+    "ow_s2_spider_den_t3": 210,
 }
 
 

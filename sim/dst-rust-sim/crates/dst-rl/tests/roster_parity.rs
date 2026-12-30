@@ -110,15 +110,18 @@ fn boot_loaded(loaded: LoadedWorld, ambient: [f32; 3]) -> Option<(Simulation, Gu
         let rec = st.entities.get(guid).unwrap();
         assert!(rec.valid && rec.awake, "{}", rec.prefab);
         let requested = sim.hydrated_entities()[index].prefab.as_str();
-        // The evergreen factories set the canonical prefab name and select a growth stage.
+        // Factory aliases like evergreen_* and spiderden_* set the canonical prefab name
+        // and select a growth stage.
         let expected_stage = match requested {
-            "evergreen_short" => Some(1),
-            "evergreen_normal" => Some(2),
-            "evergreen_tall" => Some(3),
+            "evergreen_short" => Some(("evergreen", 1)),
+            "evergreen_normal" => Some(("evergreen", 2)),
+            "evergreen_tall" => Some(("evergreen", 3)),
+            "spiderden_2" => Some(("spiderden", 2)),
+            "spiderden_3" => Some(("spiderden", 3)),
             _ => None,
         };
-        if let Some(stage) = expected_stage {
-            assert_eq!(rec.prefab, "evergreen");
+        if let Some((canonical, stage)) = expected_stage {
+            assert_eq!(rec.prefab, canonical);
             let actual: u8 = sim
                 .host()
                 .lua()
@@ -248,6 +251,9 @@ fn spiders() {
             "dropperweb",
             "spiderhole",
             "spiderden",
+            "spiderden_2",
+            "spiderden_3",
+            "spidereggsack",
         ],
     );
 }

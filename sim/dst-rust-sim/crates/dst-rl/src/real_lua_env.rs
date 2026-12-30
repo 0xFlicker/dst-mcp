@@ -900,6 +900,9 @@ impl EpisodePlan {
         t.set("x", world.spawn_pos.x)?;
         t.set("z", world.spawn_pos.z)?;
         t.set("phase", self.phase)?;
+        t.set("season", self.season)?;
+        t.set("live_den", self.live_den)?;
+        t.set("den_is_goal", self.den_is_goal)?;
         t.set("hp", self.hp)?;
         t.set("sanity", self.sanity)?;
         t.set("wild", self.wild_nightmare)?;
@@ -931,8 +934,13 @@ impl EpisodePlan {
             occupied.push(layout.objective);
         }
         let mobs = lua.create_table_with_capacity(self.mobs.len(), 0)?;
+        let mob_spread = if self.live_den && !self.den_is_goal {
+            0.38
+        } else {
+            0.85
+        };
         for (i, m) in self.mobs.iter().enumerate() {
-            let angle = base_angle + i as f32 * 0.85;
+            let angle = base_angle + i as f32 * mob_spread;
             let pos = place(world, m.dist, angle, 2.8, &occupied, Some(1))?;
             occupied.push(pos);
             mobs.raw_set(i + 1, mob_spec(lua, m, pos)?)?;
@@ -981,7 +989,11 @@ impl EpisodePlan {
                     };
                     (web_dist, web_bearing)
                 } else if name == "spiderden" {
-                    (7.5, base_angle)
+                    avoid.push((world.spawn_pos, 6.5));
+                    (8.5, base_angle)
+                } else if matches!(name, "spiderden_2" | "spiderden_3") {
+                    avoid.push((world.spawn_pos, 10.0));
+                    (11.5, base_angle)
                 } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
                     (4.2, base_angle + 2.1 + i as f32 * 1.2)
                 } else if matches!(
@@ -1006,12 +1018,29 @@ impl EpisodePlan {
                     zones: &avoid,
                     avoid_creep: false,
                 };
+                let fallback_dist = distance.max(9.0);
                 place_avoiding(world, distance, angle, 1.4, &occupied, strict_excl, None)
                     .or_else(|_| {
-                        place_avoiding(world, 9.0, angle + 0.5, 1.4, &occupied, strict_excl, None)
+                        place_avoiding(
+                            world,
+                            fallback_dist,
+                            angle + 0.5,
+                            1.4,
+                            &occupied,
+                            strict_excl,
+                            None,
+                        )
                     })
                     .or_else(|_| {
-                        place_avoiding(world, 9.0, angle + 0.5, 1.4, &occupied, relaxed_excl, None)
+                        place_avoiding(
+                            world,
+                            fallback_dist,
+                            angle + 0.5,
+                            1.4,
+                            &occupied,
+                            relaxed_excl,
+                            None,
+                        )
                     })?
             };
             if name == "dropperweb" {
@@ -1047,18 +1076,20 @@ function score.begin(w, plan, wild)
         owned={}, valuable_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
+        den_dmg=0, den_dmg_cap=0, den_kills=0, den_kills_cap=0,
         evade_mode=(plan.evade_mode == true),
         required=0, collected=0,
         pending=pending, charlie_target=0,
     }
     return s
 end
-function score.mob(state, m, index, is_goal, is_bystander)
+function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den)
     local c = m.components
     assert(c.health and c.combat, m.prefab.." has no health or combat component")
     local row = {
         ent=m, hp=c.health.currenthealth, maxhp=c.health.maxhealth,
         goal=(is_goal ~= false), bystander=(is_bystander == true),
+        no_reward=(no_reward == true), from_den=(from_den == true),
     }
     state.mobs[#state.mobs + 1] = row
     state.by_id[m.GUID] = row
@@ -1067,9 +1098,17 @@ function score.mob(state, m, index, is_goal, is_bystander)
         if data and data.attacker == p then
             if row.bystander then
                 state.bystander_hits = state.bystander_hits + 1
-            elseif not state.evade_mode then
+            elseif not state.evade_mode and not row.no_reward then
                 local dealt = math.min(row.hp, math.max(0, data.damageresolved or 0))
-                state.damage = state.damage + dealt / row.maxhp
+                local frac = dealt / row.maxhp
+                if row.from_den then
+                    local rem = math.max(0, state.den_dmg_cap - state.den_dmg)
+                    local add = math.min(frac, rem)
+                    state.den_dmg = state.den_dmg + add
+                    state.damage = state.damage + add
+                else
+                    state.damage = state.damage + frac
+                end
                 row.hp = row.hp - dealt
             end
         end
@@ -1178,7 +1217,16 @@ function score.listen(s)
     listen("attacked", function() s.hits = s.hits + 1 end)
     listen("killed", function(_, data)
         local row = data and data.victim and s.by_id[data.victim.GUID]
-        if not s.evade_mode and row and row.goal and not row.bystander then s.kills = s.kills + 1 end
+        if not s.evade_mode and row and row.goal and not row.bystander and not row.no_reward then
+            if row.from_den then
+                if s.den_kills < s.den_kills_cap then
+                    s.den_kills = s.den_kills + 1
+                    s.kills = s.kills + 1
+                end
+            else
+                s.kills = s.kills + 1
+            end
+        end
     end)
     listen("itemget", function(_, data)
         if data and data.item then
@@ -1476,13 +1524,20 @@ local function clear(s, nextplan)
     error("episode entities did not retire")
 end
 
-local function setphase(phase, frac, nm_phase)
+local function setphase(phase, frac, nm_phase, season)
     local ws = TheWorld.state
+    season = season or "autumn"
     ws.cycles, ws.phase, ws.cavephase, ws.timeinphase = 0, phase, phase, frac
     ws.isday, ws.isdusk, ws.isnight = phase == "day", phase == "dusk", phase == "night"
     ws.iscaveday, ws.iscavedusk, ws.iscavenight = ws.isday, ws.isdusk, ws.isnight
     ws.time = ws.isday and frac * .625 or (ws.isdusk and .625 + frac * .25 or .875 + frac * .125)
     ws.isnewmoon = ws.isnight
+    ws.season = season
+    ws.isautumn = (season == "autumn")
+    ws.iswinter = (season == "winter")
+    ws.isspring = (season == "spring")
+    ws.issummer = (season == "summer")
+    ws.temperature = 25
     if ws.nightmarephase ~= nm_phase then
         TheWorld:PushEvent("nightmarephasechanged", nm_phase)
     end
@@ -1531,12 +1586,12 @@ local function mob(state, index)
         m:setcharged(true)
     elseif modifier == "shadow_monkey" then
         m:PushEvent("ms_forcenightmarestate", { duration = 300 })
-    elseif modifier == "asleep" and m.components.sleeper then
+    elseif modifier == "asleep" then
         assert(stance ~= "hostile", "asleep modifier cannot be combined with hostile stance")
+        assert(m.components.sleeper ~= nil, m.prefab .. " lacks sleeper component for asleep modifier")
+        assert(m.sg and m.sg:HasState("sleeping"), m.prefab .. " lacks sleeping state for asleep modifier")
         m.components.sleeper:GoToSleep()
-        if m.sg and m.sg:HasState("sleeping") then
-            m.sg:GoToState("sleeping")
-        end
+        m.sg:GoToState("sleeping")
     end
     local c = m.components
     -- The initial cooldown is relative to episode zero. Lua's scheduler
@@ -1554,7 +1609,7 @@ end
 
 local function setup(plan)
     local nm_phase = plan.wild and "wild" or "calm"
-    setphase(plan.phase, 0, nm_phase)
+    setphase(plan.phase, 0, nm_phase, plan.season)
     local w = rawget(_G, "ThePlayer")
     if not w then
         w = require_spawn("wilson")
@@ -1615,6 +1670,10 @@ local function setup(plan)
     math.randomseed(plan.spawn_seed)
     local wake = {}
     for _, spec in ipairs(plan.props) do
+        if spec[1] == "spiderden" or spec[1] == "spiderden_2" or spec[1] == "spiderden_3" then
+            LoadPrefabFile("spider")
+            LoadPrefabFile("spidereggsack")
+        end
         local obj = put(spec)
         wake[#wake+1] = obj.GUID
         local pname = obj.prefab
@@ -1625,8 +1684,58 @@ local function setup(plan)
             if obj.OnNightmarePhaseChanged then
                 obj:OnNightmarePhaseChanged(TheWorld.state.nightmarephase, true)
             end
-        elseif pname == "spiderden" then
-            if obj.components.childspawner then obj:RemoveComponent("childspawner") end
+        elseif pname == "spiderden" or spec[1] == "spiderden_2" or spec[1] == "spiderden_3" then
+            if plan.live_den then
+                if obj.anims and obj.anims.idle then
+                    obj.AnimState:PlayAnimation(obj.anims.idle, true)
+                end
+                local cs = obj.components.childspawner
+                if cs then
+                    cs:StopRegen()
+                    cs.StartRegen = function() end
+                    if plan.den_is_goal then
+                        local cap = 1 + (cs.childreninside or 0)
+                        s.den_dmg_cap = s.den_dmg_cap + cap
+                        s.den_kills_cap = s.den_kills_cap + cap
+                        score.mob(s, obj, #s.mobs + 1, true, false, false, true)
+                    else
+                        score.mob(s, obj, #s.mobs + 1, false, true, true, true)
+                    end
+                    local orig_do_spawn = cs.DoSpawnChild
+                    function cs:DoSpawnChild(target, prefab, radius, isemergency)
+                        local child = orig_do_spawn(self, target, prefab, radius, isemergency)
+                        if child and child:IsValid() and not s.by_id[child.GUID] then
+                            local child_goal = (plan.den_is_goal == true)
+                            local no_rew = (isemergency == true) or not child_goal
+                            score.mob(s, child, #s.mobs + 1, child_goal, false, no_rew, true)
+                            child:ListenForEvent("goinghome", function()
+                                local row = s.by_id[child.GUID]
+                                if row then row.dead = true end
+                            end)
+                            if child.sleepstatepending then
+                                OnEntityWake(child.GUID)
+                            end
+                        end
+                        return child
+                    end
+                    if plan.den_is_goal then
+                        local inside = cs.childreninside or 0
+                        local release = 0
+                        if plan.phase == "night" then
+                            release = inside
+                        elseif plan.phase == "dusk" then
+                            release = math.max(1, math.floor(inside / 2))
+                        end
+                        for _ = 1, release do
+                            local child = cs:SpawnChild(nil, "spider", 3.0 + math.random() * 2.5)
+                            if not child then break end
+                            wake[#wake+1] = child.GUID
+                        end
+                    end
+                end
+            else
+                if obj.components.childspawner then obj:RemoveComponent("childspawner") end
+            end
         elseif pname == "flower_cave" or pname == "flower_cave_double" or pname == "flower_cave_triple" then
             s.dim_flowers[#s.dim_flowers + 1] = obj
         elseif obj.components.inventoryitem then
@@ -1648,13 +1757,13 @@ local function setup(plan)
 end
 
 local pulse_phases = { "wild", "dawn", "calm", "warn" }
-local function advance(s, tick, phase, frac)
+local function advance(s, tick, phase, frac, season)
     local nm_phase = s.wild and "wild" or "calm"
     if s.plan.fissure_pulse then
         local idx = (math.floor(tick / 300) % 4) + 1
         nm_phase = pulse_phases[idx]
     end
-    setphase(phase, frac, nm_phase)
+    setphase(phase, frac, nm_phase, season)
     if nm_phase ~= s.last_nm_phase then
         s.last_nm_phase = nm_phase
     end
@@ -1872,6 +1981,8 @@ pub struct RealLuaEnv {
     crisis_switch: Option<(CrisisSwitch, [f32; 2])>,
     reward_cfg: RewardConfig,
     phase: &'static str,
+    season: &'static str,
+    dusk_to_night_tick: u32,
     start_tick: u64,
     steps: u32,
     horizon: u32,
@@ -1948,6 +2059,8 @@ impl RealLuaEnv {
             crisis_switch: None,
             reward_cfg: RewardConfig::default(),
             phase: "day",
+            season: "autumn",
+            dusk_to_night_tick: 150,
             start_tick: 0,
             steps: 0,
             horizon: 0,
@@ -2050,6 +2163,8 @@ impl RealLuaEnv {
             world.lights.upsert_watcher(LightWatcher::new(self.player));
         }
         self.phase = plan.phase;
+        self.season = plan.season;
+        self.dusk_to_night_tick = plan.dusk_to_night_tick;
         let ambient = match self.phase {
             "day" => 0.84524,
             "dusk" => 0.32,
@@ -2153,10 +2268,11 @@ impl RealLuaEnv {
 
     fn tick(&mut self) -> Result<(), RlError> {
         let tick = self.sim.tick() - self.start_tick;
-        let (phase, phase_tick, length) = if self.phase == "dusk" && tick >= 150 {
-            ("night", tick - 150, 1800)
+        let dusk_limit = u64::from(self.dusk_to_night_tick);
+        let (phase, phase_tick, length) = if self.phase == "dusk" && tick >= dusk_limit {
+            ("night", tick - dusk_limit, 1800)
         } else if self.phase == "dusk" {
-            ("dusk", tick, 150)
+            ("dusk", tick, dusk_limit.max(1))
         } else {
             (
                 self.phase,
@@ -2164,7 +2280,7 @@ impl RealLuaEnv {
                 if self.phase == "day" { 9000 } else { 1800 },
             )
         };
-        if self.phase == "dusk" && tick == 150 {
+        if self.phase == "dusk" && tick == dusk_limit {
             self.sim
                 .host()
                 .state()
@@ -2177,6 +2293,7 @@ impl RealLuaEnv {
             tick,
             phase,
             (phase_tick % length) as f32 / length as f32,
+            self.season,
         ))?;
         if let Some(mobs) = wave {
             for guid in mobs {
@@ -2637,9 +2754,9 @@ mod tests {
 
     #[test]
     fn canonical_roster_in_a_warm_vm_per_shard() {
-        assert_eq!(OVERWORLD_STAGE_A.len(), 13);
-        assert_eq!(OVERWORLD_STAGE_B.len(), 13);
-        assert_eq!(OVERWORLD.len(), 26);
+        assert_eq!(OVERWORLD_STAGE_A.len(), 14);
+        assert_eq!(OVERWORLD_STAGE_B.len(), 15);
+        assert_eq!(OVERWORLD.len(), 29);
         assert_eq!(CAVES_STAGE_A.len(), 11);
         assert_eq!(CAVES_STAGE_B.len(), 11);
         assert_eq!(CAVES.len(), 22);
@@ -4450,7 +4567,9 @@ mod tests {
         let mut saw_charged_day = false;
         for seed in 1u64..60 {
             env.reset(Some(seed)).unwrap();
-            let (is_charged, is_night, is_asleep, sg_name, gx0, gz0): (
+            let (is_charged, is_day, is_night, is_asleep, targets_wilson_init, sg_name, gx0, gz0): (
+                bool,
+                bool,
                 bool,
                 bool,
                 bool,
@@ -4467,8 +4586,10 @@ mod tests {
                     local g = s.mobs[1].ent
                     local gx, _, gz = g.Transform:GetWorldPosition()
                     return g:HasTag("charged"),
+                        TheWorld.state.isday == true,
                         TheWorld.state.isnight == true,
                         g.components.sleeper ~= nil and g.components.sleeper:IsAsleep() == true,
+                        g.components.combat ~= nil and g.components.combat.target == s.player,
                         g.sg and g.sg.currentstate and g.sg.currentstate.name or "",
                         gx, gz
                 "#,
@@ -4477,15 +4598,17 @@ mod tests {
                 .unwrap();
 
             if is_charged {
-                assert!(!is_night, "charged voltgoat should default to daytime");
+                assert!(is_day, "charged voltgoat should spawn during daytime");
                 assert!(!is_asleep, "charged voltgoat must start awake and hostile");
+                assert_eq!(env.view().player.task.mode, TaskMode::FightClear);
                 assert!(
-                    env.view()
-                        .inv
-                        .iter()
-                        .flatten()
-                        .any(|it| it.prefab == "eyebrellahat"),
-                    "charged voltgoat must grant insulated headgear"
+                    targets_wilson_init,
+                    "charged voltgoat must start aggroed on Wilson"
+                );
+                assert_eq!(
+                    env.view().inv[1].as_ref().map(|it| it.prefab.as_str()),
+                    Some("eyebrellahat"),
+                    "charged voltgoat must equip insulated headgear in head slot"
                 );
                 saw_charged_day = true;
             } else {
@@ -4504,26 +4627,36 @@ mod tests {
                     "Wilson's light must illuminate the sleeping designated-target voltgoat at tick 0"
                 );
                 if !saw_sleeping_night {
-                    // Place Wilson right next to the sleeping goat under his lantern and step
-                    // past sleeper.testperiod (~4.5s = 70 RL steps) to confirm it stays asleep
-                    // instead of waking or sprinting away.
-                    env.sim
-                        .host()
-                        .lua()
-                        .load(
-                            r#"
-                            local s = ...
-                            local g = s.mobs[1].ent
-                            local gx, _, gz = g.Transform:GetWorldPosition()
-                            s.player.Physics:Teleport(gx + 1.5, 0, gz)
-                        "#,
-                        )
-                        .call::<()>(&env.state)
-                        .unwrap();
+                    // Walk toward the sleeping goat using native movement actions until within
+                    // melee approach distance (~2.5u), then wait past sleeper.testperiod (~4.5s)
+                    // to verify it stays asleep and does not flee under Wilson's lantern.
+                    for _ in 0..45 {
+                        let goat = env
+                            .view()
+                            .entities
+                            .iter()
+                            .find(|e| e.prefab == "lightninggoat" && e.is_designated_target)
+                            .expect("sleeping goat remains visible under lantern");
+                        let dx = goat.x - env.view().player.x;
+                        let dz = goat.z - env.view().player.z;
+                        let dist = dx.hypot(dz);
+                        if dist <= 2.6 {
+                            break;
+                        }
+                        let oct = ((dz.atan2(dx).rem_euclid(std::f32::consts::TAU)
+                            / std::f32::consts::FRAC_PI_4)
+                            .round() as u8)
+                            % 8;
+                        let act = NativeAction {
+                            move_dir: oct + 1,
+                            ..NativeAction::default()
+                        };
+                        env.step(act).unwrap();
+                    }
                     for _ in 0..75 {
                         env.step(NativeAction::default()).unwrap();
                     }
-                    let (still_asleep, gx1, gz1): (bool, f32, f32) = env
+                    let (still_asleep, gx1, gz1, max_hp): (bool, f32, f32, f32) = env
                         .sim
                         .host()
                         .lua()
@@ -4532,7 +4665,8 @@ mod tests {
                             local s = ...
                             local g = s.mobs[1].ent
                             local gx, _, gz = g.Transform:GetWorldPosition()
-                            return g.components.sleeper:IsAsleep() == true, gx, gz
+                            return g.components.sleeper:IsAsleep() == true, gx, gz,
+                                g.components.health.maxhealth
                         "#,
                         )
                         .call(&env.state)
@@ -4546,7 +4680,83 @@ mod tests {
                         "sleeping voltgoat must not flee before being struck"
                     );
 
-                    // Strike the sleeping goat: it must wake up and aggro Wilson.
+                    // Drop held lantern on ground, equip weapon from bag, and execute native
+                    // WORLD_PRIMARY (ATTACK) against the visible sleeping Volt Goat slot!
+                    let hand_lantern = env.view().inv[0]
+                        .as_ref()
+                        .is_some_and(|it| it.prefab == "lantern");
+                    assert!(
+                        hand_lantern,
+                        "T2 night voltgoat should start holding lit lantern"
+                    );
+                    env.step(NativeAction {
+                        verb: crate::NativeVerb::InvDrop as u8,
+                        arg1: 0,
+                        ..NativeAction::default()
+                    })
+                    .unwrap();
+                    for _ in 0..6 {
+                        if env.view().inv[0].is_none() {
+                            break;
+                        }
+                        env.step(NativeAction::default()).unwrap();
+                    }
+                    let weapon_slot = env
+                        .view()
+                        .inv
+                        .iter()
+                        .enumerate()
+                        .skip(3)
+                        .find_map(|(i, it)| {
+                            it.as_ref()
+                                .filter(|x| matches!(x.prefab.as_str(), "spear" | "hambat"))
+                                .map(|_| i as u8)
+                        })
+                        .expect("weapon in bag");
+                    env.step(NativeAction {
+                        verb: crate::NativeVerb::InvEquip as u8,
+                        arg1: weapon_slot,
+                        ..NativeAction::default()
+                    })
+                    .unwrap();
+
+                    let mut landed_hit = false;
+                    for _ in 0..60 {
+                        let goat_slot = env
+                            .view()
+                            .entities
+                            .iter()
+                            .enumerate()
+                            .find_map(|(i, e)| {
+                                (e.prefab == "lightninggoat"
+                                    && e.is_designated_target
+                                    && env.view().masks.world_primary_mask[i] != 0)
+                                    .then_some(i as u8)
+                            })
+                            .expect("sleeping voltgoat attackable under ground lantern");
+                        env.step(NativeAction {
+                            verb: crate::NativeVerb::WorldPrimary as u8,
+                            arg1: goat_slot,
+                            ..NativeAction::default()
+                        })
+                        .unwrap();
+                        let hp_now: f32 = env
+                            .sim
+                            .host()
+                            .lua()
+                            .load("local s=...; return s.mobs[1].ent.components.health.currenthealth")
+                            .call(&env.state)
+                            .unwrap();
+                        if hp_now < max_hp {
+                            landed_hit = true;
+                            break;
+                        }
+                    }
+                    assert!(
+                        landed_hit,
+                        "native ATTACK action must land melee damage on sleeping voltgoat"
+                    );
+
                     let (awake_after_hit, targets_wilson): (bool, bool) = env
                         .sim
                         .host()
@@ -4555,38 +4765,49 @@ mod tests {
                             r#"
                             local s = ...
                             local g = s.mobs[1].ent
-                            g.components.combat:GetAttacked(s.player, 34)
                             return g.components.sleeper:IsAsleep() == false,
                                 g.components.combat.target == s.player
                         "#,
                         )
                         .call(&env.state)
                         .unwrap();
-                    assert!(awake_after_hit, "attacking sleeping voltgoat must wake it");
+                    assert!(awake_after_hit, "native melee strike must wake sleeping voltgoat");
                     assert!(
                         targets_wilson,
-                        "attacking sleeping voltgoat must aggro it onto Wilson for melee combat"
+                        "native melee strike must aggro voltgoat onto Wilson"
                     );
-                    // Step through the wake animation (`sleep_pst`, 56f) and confirm it remains aggroed.
-                    for _ in 0..40 {
+
+                    // Step past sleep_pst (56f = 28 RL steps) and confirm the goat leaves wake
+                    // state and actively engages in combat rather than freezing in wake.
+                    let mut left_wake = false;
+                    for _ in 0..45 {
                         env.step(NativeAction::default()).unwrap();
+                        let (still_targeting, cur_sg): (bool, String) = env
+                            .sim
+                            .host()
+                            .lua()
+                            .load(
+                                r#"
+                                local s = ...
+                                local g = s.mobs[1].ent
+                                return g:IsValid() and g.components.combat.target == s.player,
+                                    g.sg and g.sg.currentstate and g.sg.currentstate.name or ""
+                            "#,
+                            )
+                            .call(&env.state)
+                            .unwrap();
+                        assert!(
+                            still_targeting,
+                            "woken voltgoat must remain aggroed on Wilson during combat"
+                        );
+                        if !matches!(cur_sg.as_str(), "sleeping" | "sleep" | "wake") {
+                            left_wake = true;
+                            break;
+                        }
                     }
-                    let still_targeting: bool = env
-                        .sim
-                        .host()
-                        .lua()
-                        .load(
-                            r#"
-                            local s = ...
-                            local g = s.mobs[1].ent
-                            return g:IsValid() and g.components.combat.target == s.player
-                        "#,
-                        )
-                        .call(&env.state)
-                        .unwrap();
                     assert!(
-                        still_targeting,
-                        "woken voltgoat must remain aggroed on Wilson after sleep_pst"
+                        left_wake,
+                        "woken voltgoat must transition out of wake state into active combat"
                     );
                     saw_sleeping_night = true;
                 }
@@ -4600,5 +4821,358 @@ mod tests {
             "expected non-charged night sleeping voltgoat draw"
         );
         assert!(saw_charged_day, "expected charged daytime voltgoat draw");
+    }
+
+    #[test]
+    fn season_input_and_spring_bee_spider_mechanics() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::OwS1CatcoonFrogBee];
+        let mut env = RealLuaEnv::new(a, 1).unwrap();
+        let mut seen_seasons = [false; 4];
+        let mut saw_autumn_bee = false;
+        let mut saw_spring_bee = false;
+        let mut obs = vec![0.0f32; crate::NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![0u32; crate::NATIVE_V1_FLAT_ID_DIM];
+        let mut mask = vec![0u8; crate::NATIVE_V1_FLAT_MASK_DIM];
+        let mut priv_obs = vec![0.0f32; crate::priv_obs::PRIV_DIM];
+
+        for seed in 1u64..160 {
+            env.reset(Some(seed)).unwrap();
+            env.encode(&mut obs, &mut ids, &mut mask, Some(&mut priv_obs))
+                .unwrap();
+            let s_idx = env.view().env.season_index as usize;
+            assert!(s_idx < 4);
+            seen_seasons[s_idx] = true;
+            for k in 0..4 {
+                assert_eq!(
+                    obs[36 + k],
+                    if k == s_idx { 1.0 } else { 0.0 },
+                    "self_obs[36..40] must encode exact season one-hot"
+                );
+            }
+            let (prefab, is_spring, angry_build): (String, bool, bool) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local m = s.mobs[1].ent
+                    return m.prefab, TheWorld.state.isspring == true,
+                        m.AnimState:GetBuild() == "bee_angry_build"
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            if prefab == "bee" {
+                if is_spring {
+                    assert!(angry_build, "Spring worker bee must adopt bee_angry_build");
+                    assert_eq!(env.view().player.task.mode, TaskMode::FightClear);
+                    saw_spring_bee = true;
+                } else {
+                    assert!(!angry_build, "non-Spring worker bee must keep neutral build");
+                    assert_eq!(env.view().player.task.mode, TaskMode::TargetMobs);
+                    saw_autumn_bee = true;
+                }
+            }
+            if seen_seasons.iter().all(|&x| x) && saw_autumn_bee && saw_spring_bee {
+                break;
+            }
+        }
+        assert!(
+            seen_seasons.iter().all(|&x| x),
+            "expected all 4 seasons across draws: {seen_seasons:?}"
+        );
+        assert!(saw_autumn_bee, "expected non-Spring bee draw");
+        assert!(saw_spring_bee, "expected Spring hostile bee draw");
+
+        // Verify exact SpringCombatMod warrior-summon distance on a live Tier 2 spiderden:
+        // At 14.0u (> 12.0u Autumn radius, < 15.96u Spring radius), striking a spider summons
+        // a spider_warrior in Spring but NOT in Autumn!
+        let check_summon = |env: &mut RealLuaEnv, season: &str| -> u32 {
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s, season = ...
+                    local ws = TheWorld.state
+                    ws.season = season
+                    ws.isautumn = (season == "autumn")
+                    ws.isspring = (season == "spring")
+                    ws.iswinter, ws.issummer = false, false
+                    ws.phase, ws.cavephase = "day", "day"
+                    ws.isday, ws.iscaveday = true, true
+                    ws.isdusk, ws.isnight, ws.iscavedusk, ws.iscavenight = false, false, false, false
+                    LoadPrefabFile("spider")
+                    local px, _, pz = s.player.Transform:GetWorldPosition()
+                    local den = SpawnPrefab("spiderden_2")
+                    den.Transform:SetPosition(px + 14.0, 0, pz)
+                    local sp = SpawnPrefab("spider")
+                    sp.Transform:SetPosition(px, 0, pz)
+                    sp.components.combat:GetAttacked(s.player, 10)
+                    local warriors = 0
+                    for _, e in pairs(Ents) do
+                        if e:IsValid() and e.prefab == "spider_warrior" then
+                            warriors = warriors + 1
+                        end
+                    end
+                    den:Remove()
+                    sp:Remove()
+                    for _, e in pairs(Ents) do
+                        if e:IsValid() and (e.prefab == "spider_warrior" or e.prefab == "spider") then
+                            e:Remove()
+                        end
+                    end
+                    return warriors
+                "#,
+                )
+                .call((&env.state, season))
+                .unwrap()
+        };
+        assert_eq!(
+            check_summon(&mut env, "autumn"),
+            0,
+            "Autumn spider hit at 14.0u (>12u) must not summon warriors from T2 den"
+        );
+        assert!(
+            check_summon(&mut env, "spring") >= 1,
+            "Spring spider hit at 14.0u (<15.96u) must summon spider_warrior from T2 den"
+        );
+    }
+
+    #[test]
+    fn spider_den_tiers_baiting_and_day_dusk_night() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        // 1. Verify T1 (day/dusk/night), T2, T3 live dens and OwS2SpiderPackDen.
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::OwS1SpiderDenT1];
+        let mut env = RealLuaEnv::new(a, 7).unwrap();
+        let mut saw_phases = [false; 3]; // day, dusk, night
+        for seed in 1u64..40 {
+            env.reset(Some(seed)).unwrap();
+            let (phase, stage, inside, outside, emerg, on_creep): (
+                String,
+                u32,
+                u32,
+                u32,
+                u32,
+                bool,
+            ) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local den = s.mobs[1].ent
+                    local px, _, pz = s.player.Transform:GetWorldPosition()
+                    local cs = den.components.childspawner
+                    return TheWorld.state.phase,
+                        den.data and den.data.stage or 0,
+                        cs.childreninside or 0,
+                        cs.numchildrenoutside or 0,
+                        cs.emergencychildreninside or 0,
+                        TheWorld.GroundCreep:OnCreep(px, 0, pz) == true
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            assert_eq!(stage, 1, "OwS1SpiderDenT1 must spawn stage-1 den");
+            assert_eq!(emerg, 0, "Tier 1 den has 0 emergency warriors");
+            assert!(!on_creep, "Wilson must spawn outside T1 5u web");
+            match phase.as_str() {
+                "day" => {
+                    assert_eq!(outside, 0, "daytime den starts with all spiders inside");
+                    assert_eq!(inside, 3, "T1 den holds 3 spiders");
+                    saw_phases[0] = true;
+                }
+                "dusk" => {
+                    assert!(outside >= 1 && inside >= 1, "dusk den starts partially exited");
+                    saw_phases[1] = true;
+                }
+                "night" => {
+                    assert_eq!(inside, 0, "night den starts with all normal spiders exited");
+                    assert_eq!(outside, 3, "T1 night den has all 3 spiders outside");
+                    assert!(
+                        !env.view().entities.is_empty(),
+                        "Wilson must see den or spiders under own light at night"
+                    );
+                    saw_phases[2] = true;
+                }
+                other => panic!("unexpected phase {other}"),
+            }
+            if saw_phases.iter().all(|&x| x) {
+                break;
+            }
+        }
+        assert!(
+            saw_phases.iter().all(|&x| x),
+            "expected day, dusk, and night T1 den draws: {saw_phases:?}"
+        );
+
+        // 2. Verify T3 den: stage 3, 9u web clear of Wilson, dusk stays lit past tick 150,
+        // night releases all normal spiders while keeping emergency warriors inside, and
+        // destroying T3 drops spidereggsack + silk and releases remaining children.
+        Arc::get_mut(&mut env.assets).unwrap().mix = vec![Scenario::OwS2SpiderDenT3];
+        let mut saw_t3_night = false;
+        let mut saw_t3_dusk = false;
+        for seed in 1u64..40 {
+            env.reset(Some(seed)).unwrap();
+            let (phase, stage, inside, outside, emerg, on_creep): (
+                String,
+                u32,
+                u32,
+                u32,
+                u32,
+                bool,
+            ) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local den = s.mobs[1].ent
+                    local px, _, pz = s.player.Transform:GetWorldPosition()
+                    local cs = den.components.childspawner
+                    return TheWorld.state.phase,
+                        den.data and den.data.stage or 0,
+                        cs.childreninside or 0,
+                        cs.numchildrenoutside or 0,
+                        cs.emergencychildreninside or 0,
+                        TheWorld.GroundCreep:OnCreep(px, 0, pz) == true
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            assert_eq!(stage, 3, "OwS2SpiderDenT3 must spawn stage-3 den");
+            assert!(!on_creep, "Wilson must spawn outside T3 9u web");
+            if phase == "night" && !saw_t3_night {
+                assert_eq!(inside, 0, "T3 night must release all normal spiders");
+                assert!(outside >= 9, "T3 night must have >=9 normal spiders outside");
+                assert!(emerg > 0, "T3 night must keep emergency warriors inside den");
+                assert!(
+                    env.view()
+                        .entities
+                        .iter()
+                        .any(|e| e.prefab == "spiderden" && e.anim == "cocoon_large"),
+                    "T3 night lantern must illuminate cocoon_large den at tick 0"
+                );
+                saw_t3_night = true;
+            }
+            if phase == "dusk" && !saw_t3_dusk {
+                // Step 85 RL steps (170 ticks > old 150-tick cutoff) and verify dusk persists.
+                for _ in 0..85 {
+                    let (_, done) = env.step(NativeAction::default()).unwrap();
+                    if done {
+                        break;
+                    }
+                }
+                let still_dusk: bool = env
+                    .sim
+                    .host()
+                    .lua()
+                    .load("return TheWorld.state.isdusk == true")
+                    .eval()
+                    .unwrap();
+                assert!(still_dusk, "evening spider den battle must remain in dusk past tick 150");
+                saw_t3_dusk = true;
+            }
+            if saw_t3_night && saw_t3_dusk {
+                break;
+            }
+        }
+        assert!(saw_t3_night, "expected T3 night draw");
+        assert!(saw_t3_dusk, "expected T3 dusk draw");
+
+        // 3. Verify T3 den destruction drops spidereggsack + silk, does not falsely win while
+        // released spiders remain alive, and handles goinghome without deadlocking victory.
+        env.reset(Some(1)).unwrap();
+        let (has_eggsack, silk_count, premature_win, win_after_clear): (bool, u32, bool, bool) =
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local den = s.mobs[1].ent
+                    local cs = den.components.childspawner
+                    -- Spawn one investigator and return it home via TakeInChild to exercise goinghome.
+                    if cs.childreninside > 0 then
+                        local sp = cs:SpawnChild(nil, "spider", 2.0)
+                        if sp then cs:GoHome(sp) end
+                    end
+                    -- Destroy the den: remaining children must release and block premature victory.
+                    den.components.health:Kill()
+                    local eggsack, silk = false, 0
+                    for _, e in pairs(Ents) do
+                        if e:IsValid() then
+                            if e.prefab == "spidereggsack" then eggsack = true end
+                            if e.prefab == "silk" then silk = silk + 1 end
+                        end
+                    end
+                    local _, vic_before = ...
+                    local live_spiders = 0
+                    for _, row in ipairs(s.mobs) do
+                        if row.goal and not row.dead and row.ent:IsValid() then
+                            live_spiders = live_spiders + 1
+                        end
+                    end
+                    -- Kill all remaining released goal spiders and verify victory now triggers.
+                    for _, row in ipairs(s.mobs) do
+                        if row.goal and not row.dead and row.ent:IsValid() then
+                            row.ent.components.health:Kill()
+                        end
+                    end
+                    local all_dead = true
+                    for _, row in ipairs(s.mobs) do
+                        if row.goal and not row.dead then all_dead = false end
+                    end
+                    return eggsack, silk, (live_spiders == 0), all_dead
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+        assert!(has_eggsack, "destroying T3 spiderden must drop spidereggsack");
+        assert!(silk_count >= 6, "destroying T3 spiderden must drop 6 silk");
+        assert!(
+            !premature_win,
+            "destroying T3 den with spiders remaining must not trigger premature victory"
+        );
+        assert!(
+            win_after_clear,
+            "killing all released spiders after goinghome must complete victory without deadlock"
+        );
+    }
+
+    #[test]
+    fn merm_daytime_sleeptest_runs_without_nil_mermkingmanager() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::OwS1MermSwamp];
+        let mut env = RealLuaEnv::new(a, 1).unwrap();
+        // Drop combat target so NocturnalSleepTest reaches merm.lua:594 (mermkingmanager check).
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local m = s.mobs[1].ent
+                m.components.combat:DropTarget()
+                assert(TheWorld.components.mermkingmanager ~= nil)
+                assert(m.components.sleeper.sleeptestfn(m) == false)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        for _ in 0..75 {
+            env.step(NativeAction::default()).unwrap();
+        }
     }
 }

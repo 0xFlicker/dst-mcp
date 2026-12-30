@@ -69,6 +69,9 @@ Every combat scenario draws from the **plausible progression tier(s)** a real Wi
   - `Neutral`: Passive until provoked (or meat-triggered for `bunnyman`) — tests `StandGround` restraint, `TargetMobs` selection, and real pulls.
   - `SocialPack`: Neutral/semi-spaced group (`beefalo` herd, `pigman`, `bunnyman`, `lightninggoat` herd, `spiderden`) where engaging one triggers DST's real Lua social-aggro / herd split mechanics.
   - `NaturalFaction`: Real DST faction behavior left intact (e.g., `pigman` vs `hound` in `ow_pig_hound_pack` fights the hounds naturally!).
+- **Seasonal Variation (`self_obs[36..40]` = `autumn` / `winter` / `spring` / `summer`):**
+  - Seasons are already exposed in `dst_native_v1.1` (`self_obs[36..40]` one-hot — zero ABI change) and randomized across Overworld episodes (`50%` Spring on spider/bee scenarios, balanced across all 4 seasons elsewhere).
+  - Real Build `768999` `SpringCombatMod (1.33×)` runs natively: in **Spring**, spiders summon warriors from **`15.96u`** (vs `12.0u`), spider dens hold `{3, 7, 11}` spiders (vs `{3, 6, 9}`), and worker `bee`s turn red & hostile (`SpringBeeRetarget`).
 - **Real Map Geometry (`train.bin` `3,206` arenas / `val.bin` `673` arenas) Matched by Archetype:**
   - Archetype `0` (open field / Ruins room), Archetype `1` (forest / rocky / corridor / stalagmite), Archetype `2` (coast / chasm / labyrinth bridge) matched to biome-appropriate scenarios rather than uniform random rolls.
 - **Realistic Cave Lighting Varieties:**
@@ -104,7 +107,8 @@ Organized into **3 curriculum stages** (all using realistic randomized kits & re
 | Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
 |---|---|---|---|---|
 | `ow_s1_spider_zero_hit` | 1× `spider` (`Hostile`) | `FightClear` | **`T0_BARE` (no armor!)** | Clean 0-hit stunlock (`axe`/`spear`); **extreme hit penalty**. |
-| `ow_s1_spider_warrior` | 1× `spider_warrior` (`Hostile`) | `FightClear` | `T1_EARLY` (single armor) | Bait leap, punish recovery, avoid web slow. |
+| `ow_s1_spider_warrior` | 1× `spider_warrior` (`Hostile`, all seasons) | `FightClear` | `T1_EARLY` (single armor) | Bait leap, punish recovery, avoid web slow. |
+| `ow_s1_spider_den_t1` | Live Tier 1 `spiderden` (`3` spiders, `0` warriors, `5u` web) across **Day** (inside), **Dusk** (exiting), **Night** (all exited, own light) & **Seasons (50% Spring)** | `FightClear` | `T1_EARLY` | Step on web / charge in safely right next to a T1 den (0 warriors), fight dusk/night spiders under light, clear the nest. |
 | `ow_s1_tallbird` | 1× `tallbird` (day or dusk→night, `Hostile`) | `FightClear` / `TargetMobs` | `T1_EARLY` / `T2_MID_SURFACE` | 2-hit kite cadence; at dusk/night Wilson carries own torch/lantern (no free ground lantern!). |
 | `ow_s1_beefalo` | 1× `beefalo` (`Neutral` / `TargetMobs`) | `TargetMobs` | `T1_EARLY` / `T2_MID_SURFACE` | Bait charge, 5–6 hit kite, collect `meat` if dropped. |
 | `ow_s1_hound_types` | 1× `hound` / `firehound` / `icehound` (`Hostile`) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` | 2-hit kite + dodge elemental death burst (`firehound` fire / `icehound` freeze). |
@@ -120,7 +124,9 @@ Organized into **3 curriculum stages** (all using realistic randomized kits & re
 #### Stage B — Realistic Packs, Bystanders, Lighting, Gear Stress & Mode Switching
 | Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
 |---|---|---|---|---|
-| `ow_s2_spider_pack_den` | `2–3× spider` or `2× spider + warrior` (with `spiderden` & web) | `FightClear` / `TargetMobs` | `T1_EARLY` | Pull off web, don't get surrounded by warrior leap. |
+| `ow_s2_spider_pack_den` | `2–3× spider` (or `2× spider + warrior`) near a **live Tier 2/3 den** (`spiderden_2`/`spiderden_3`) across **Day / Dusk / Night** & **Seasons (50% Spring)** | `TargetMobs` | `T1_EARLY` / `T2_MID_SURFACE` | Pull target spiders past **`12u` (`16u` in Spring!)** so hitting them does not summon Spider Warriors from the bystander den. |
+| `ow_s2_spider_den_t2` | Full live **Tier 2 `spiderden_2`** clear (`6` spiders [`7` Spring], `1` warrior + `1` emergency warrior, `500 HP`, `9u` web) across **Day / Dusk / Night** (all normal spiders exited at night, warrior inside) & **Seasons (50% Spring)** | `FightClear` | `T1_EARLY` (`spear`) / `T2_MID_SURFACE` (`lantern` at night) | Lure off web, bait past `12u` (`16u` in Spring) to avoid warrior swarm, clear den & all spiders. |
+| `ow_s2_spider_den_t3` | Full live **Tier 3 `spiderden_3`** clear (`9` spiders [`11` Spring], `3` warriors + `1` emergency warrior, `1000 HP`, `9u` web) across **Day / Dusk / Night** (all normal spiders exited at night, warrior inside) & **Seasons (50% Spring)** | `FightClear` | `T2_MID_SURFACE` (`lantern` at night) | Disciplined multi-wave baiting past `12u` (`16u` in Spring) to prevent lethal 4-warrior ambushes, then clear den & drops (`silk` + `spidereggsack`). |
 | `ow_s2_beefalo_herd_split` | 2–3× `beefalo` (`SocialPack`, day or dusk→night) | `TargetMobs` (1 target) | `T1_EARLY` / `T2_MID_SURFACE` | Pull herd away until non-target drops pursuit, bait remaining target outside social aggro, fight under own stationary light at night. |
 | `ow_s2_hounds_with_pigs` | `2–3× hound` (incl. fire/ice) + `1–2× pigman` (**`NaturalFaction`**, neutral to Wilson!) | `FightClear` / `TargetMobs` (hounds) | `T1_EARLY` / `T2_MID_SURFACE` | Fight hounds alongside pigs; **penalty for hitting neutral pigs**! |
 | `ow_s2_clockwork_pair` | `knight + rook` (Rook spacing rule!) *or* `bishop + knight` | `FightClear` | **`T2_MID_SURFACE` (`hambat`+)** | Give Rook room while fighting Knight; use Rook charges / cover cleanly. |

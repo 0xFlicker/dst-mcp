@@ -6,7 +6,7 @@ import numpy as np
 
 from . import OBS_SPEC, SCHEMA_VERSION, VERB_NAMES, VERBS
 
-# Locked val.bin pass gates (min_win_rate, max_avg_hp_drops) for all 52 scenarios
+# Locked val.bin pass gates (min_win_rate, max_avg_hp_drops) for all 55 scenarios
 # in docs/TRAINING_CURRICULUM_AND_POLICY_SPEC.md plus shard aggregates.
 TIER_TARGETS = {
     # Base C-ABI scenarios (4)
@@ -17,9 +17,10 @@ TIER_TARGETS = {
     # Shard aggregate pools
     "overworld_mix": (0.85, 2.5),
     "caves_mix": (0.82, 2.8),
-    # Overworld Stage A — Fundamentals, Clean Kiting & Mode Discipline (13)
+    # Overworld Stage A — Fundamentals, Clean Kiting & Mode Discipline (14)
     "ow_s1_spider_zero_hit": (0.98, 0.15),
     "ow_s1_spider_warrior": (0.90, 1.5),
+    "ow_s1_spider_den_t1": (0.88, 1.5),
     "ow_s1_tallbird": (0.90, 1.5),
     "ow_s1_beefalo": (0.90, 1.5),
     "ow_s1_hound_types": (0.90, 1.5),
@@ -31,8 +32,10 @@ TIER_TARGETS = {
     "ow_s1_marotter": (0.90, 1.5),
     "ow_s1_catcoon_frog_bee": (0.92, 1.2),
     "ow_s1_voltgoat": (0.88, 1.8),
-    # Overworld Stage B — Realistic Packs, Bystanders, Lighting, Gear Stress & Switching (13)
+    # Overworld Stage B — Realistic Packs, Dens, Bystanders, Lighting, Gear Stress & Switching (15)
     "ow_s2_spider_pack_den": (0.85, 2.5),
+    "ow_s2_spider_den_t2": (0.82, 2.5),
+    "ow_s2_spider_den_t3": (0.78, 3.5),
     "ow_s2_beefalo_herd_split": (0.82, 2.5),
     "ow_s2_hounds_with_pigs": (0.85, 2.5),
     "ow_s2_clockwork_pair": (0.80, 3.0),

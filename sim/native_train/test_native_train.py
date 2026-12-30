@@ -1146,12 +1146,12 @@ class EvaluationTests(unittest.TestCase):
                 command, = recorder.call_args.args
                 self.assertEqual(command[command.index("--shard") + 1], "caves")
 
-    def test_all_52_scenarios_have_tier_targets_durations_and_shards(self):
-        self.assertEqual(len(ALL_REAL_LUA_SCENARIOS), 52)
-        self.assertEqual(len(set(ALL_REAL_LUA_SCENARIOS)), 52)
-        self.assertEqual(len(OVERWORLD_STAGE_A), 13)
-        self.assertEqual(len(OVERWORLD_STAGE_B), 13)
-        self.assertEqual(len(OVERWORLD_SCENARIOS), 26)
+    def test_all_55_scenarios_have_tier_targets_durations_and_shards(self):
+        self.assertEqual(len(ALL_REAL_LUA_SCENARIOS), 55)
+        self.assertEqual(len(set(ALL_REAL_LUA_SCENARIOS)), 55)
+        self.assertEqual(len(OVERWORLD_STAGE_A), 14)
+        self.assertEqual(len(OVERWORLD_STAGE_B), 15)
+        self.assertEqual(len(OVERWORLD_SCENARIOS), 29)
         self.assertEqual(len(CAVES_STAGE_A), 11)
         self.assertEqual(len(CAVES_STAGE_B), 11)
         self.assertEqual(len(CAVES_SCENARIOS), 22)

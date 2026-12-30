@@ -94,6 +94,9 @@ fn is_full_hydration_prefab(prefab: &str) -> bool {
             | "dropperweb"
             | "spiderhole"
             | "spiderden"
+            | "spiderden_2"
+            | "spiderden_3"
+            | "spidereggsack"
             | "molehat"
             | "minerhat"
             | "yellowamulet"
@@ -166,25 +169,26 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     (
         "spider_cocoon",
         &[
-            ("grow_sac_to_small", 0xff, 30.0, 12),
-            ("grow_small_to_medium", 0xff, 30.0, 12),
-            ("grow_medium_to_large", 0xff, 30.0, 12),
-            ("grow_small_to_med", 0xff, 30.0, 12),
-            ("grow_med_to_large", 0xff, 30.0, 12),
-            ("cocoon_small", 0xff, 30.0, 4),
-            ("cocoon_medium", 0xff, 30.0, 4),
-            ("cocoon_large", 0xff, 30.0, 4),
-            ("cocoon_small_hit", 0xff, 30.0, 8),
-            ("cocoon_medium_hit", 0xff, 30.0, 8),
-            ("cocoon_large_hit", 0xff, 30.0, 8),
-            ("cocoon_small_hit_combat", 0xff, 30.0, 8),
-            ("cocoon_medium_hit_combat", 0xff, 30.0, 8),
-            ("cocoon_large_hit_combat", 0xff, 30.0, 8),
-            ("cocoon_enter", 0xff, 30.0, 8),
-            ("cocoon_sleep_loop", 0xff, 30.0, 12),
+            ("grow_sac_to_small", 0xff, 30.0, 14),
+            ("grow_small_to_medium", 0xff, 30.0, 21),
+            ("grow_medium_to_large", 0xff, 30.0, 21),
+            ("grow_small_to_med", 0xff, 30.0, 21),
+            ("grow_med_to_large", 0xff, 30.0, 21),
+            ("cocoon_small", 0xff, 30.0, 1),
+            ("cocoon_medium", 0xff, 30.0, 1),
+            ("cocoon_large", 0xff, 30.0, 1),
+            ("cocoon_small_hit", 0xff, 30.0, 16),
+            ("cocoon_medium_hit", 0xff, 30.0, 17),
+            ("cocoon_large_hit", 0xff, 30.0, 21),
+            ("cocoon_small_hit_combat", 0xff, 30.0, 17),
+            ("cocoon_medium_hit_combat", 0xff, 30.0, 21),
+            ("cocoon_large_hit_combat", 0xff, 30.0, 23),
+            ("cocoon_enter", 0xff, 30.0, 17),
+            ("cocoon_sleep_loop", 0xff, 30.0, 77),
             ("cocoon_dead", 0xff, 30.0, 4),
         ],
     ),
+    ("spider_egg_sac", &[("idle", 0xff, 30.0, 1)]),
     (
         "campfire_fire",
         &[

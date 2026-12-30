@@ -85,6 +85,7 @@ SCENARIOS = (
 OVERWORLD_STAGE_A = (
     "ow_s1_spider_zero_hit",
     "ow_s1_spider_warrior",
+    "ow_s1_spider_den_t1",
     "ow_s1_tallbird",
     "ow_s1_beefalo",
     "ow_s1_hound_types",
@@ -100,6 +101,8 @@ OVERWORLD_STAGE_A = (
 
 OVERWORLD_STAGE_B = (
     "ow_s2_spider_pack_den",
+    "ow_s2_spider_den_t2",
+    "ow_s2_spider_den_t3",
     "ow_s2_beefalo_herd_split",
     "ow_s2_hounds_with_pigs",
     "ow_s2_clockwork_pair",

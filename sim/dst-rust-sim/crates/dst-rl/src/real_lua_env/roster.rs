@@ -15,9 +15,10 @@ pub(super) enum Scenario {
     SpiderCombat,
     CavesSurvival,
     AncientGuardian,
-    // Overworld Stage A — Fundamentals, Clean Kiting & Mode Discipline (13)
+    // Overworld Stage A — Fundamentals, Clean Kiting & Mode Discipline (14)
     OwS1SpiderZeroHit,
     OwS1SpiderWarrior,
+    OwS1SpiderDenT1,
     OwS1Tallbird,
     OwS1Beefalo,
     OwS1HoundTypes,
@@ -29,8 +30,10 @@ pub(super) enum Scenario {
     OwS1Marotter,
     OwS1CatcoonFrogBee,
     OwS1Voltgoat,
-    // Overworld Stage B — Realistic Packs, Bystanders, Lighting, Gear Stress & Mode Switching (13)
+    // Overworld Stage B — Realistic Packs, Dens, Bystanders, Lighting, Gear Stress & Switching (15)
     OwS2SpiderPackDen,
+    OwS2SpiderDenT2,
+    OwS2SpiderDenT3,
     OwS2BeefaloHerdSplit,
     OwS2HoundsWithPigs,
     OwS2ClockworkPair,
@@ -82,6 +85,7 @@ pub(super) const BASE: [Scenario; 4] = [
 pub(super) const OVERWORLD_STAGE_A: &[Scenario] = &[
     OwS1SpiderZeroHit,
     OwS1SpiderWarrior,
+    OwS1SpiderDenT1,
     OwS1Tallbird,
     OwS1Beefalo,
     OwS1HoundTypes,
@@ -98,6 +102,8 @@ pub(super) const OVERWORLD_STAGE_A: &[Scenario] = &[
 #[cfg(test)]
 pub(super) const OVERWORLD_STAGE_B: &[Scenario] = &[
     OwS2SpiderPackDen,
+    OwS2SpiderDenT2,
+    OwS2SpiderDenT3,
     OwS2BeefaloHerdSplit,
     OwS2HoundsWithPigs,
     OwS2ClockworkPair,
@@ -115,6 +121,7 @@ pub(super) const OVERWORLD_STAGE_B: &[Scenario] = &[
 pub(super) const OVERWORLD: &[Scenario] = &[
     OwS1SpiderZeroHit,
     OwS1SpiderWarrior,
+    OwS1SpiderDenT1,
     OwS1Tallbird,
     OwS1Beefalo,
     OwS1HoundTypes,
@@ -127,6 +134,8 @@ pub(super) const OVERWORLD: &[Scenario] = &[
     OwS1CatcoonFrogBee,
     OwS1Voltgoat,
     OwS2SpiderPackDen,
+    OwS2SpiderDenT2,
+    OwS2SpiderDenT3,
     OwS2BeefaloHerdSplit,
     OwS2HoundsWithPigs,
     OwS2ClockworkPair,
@@ -203,6 +212,7 @@ impl Scenario {
             | SpiderCombat
             | OwS1SpiderZeroHit
             | OwS1SpiderWarrior
+            | OwS1SpiderDenT1
             | OwS1Tallbird
             | OwS1Beefalo
             | OwS1HoundTypes
@@ -215,6 +225,8 @@ impl Scenario {
             | OwS1CatcoonFrogBee
             | OwS1Voltgoat
             | OwS2SpiderPackDen
+            | OwS2SpiderDenT2
+            | OwS2SpiderDenT3
             | OwS2BeefaloHerdSplit
             | OwS2HoundsWithPigs
             | OwS2ClockworkPair
@@ -282,12 +294,15 @@ impl Scenario {
             | CvS2ShadowPair
             | CvS2StandGroundCaves => Some(0),
             OwS1SpiderWarrior
+            | OwS1SpiderDenT1
             | OwS1Tallbird
             | OwS1PigWerepig
             | OwS1MermSwamp
             | OwS1TentacleSolo
             | OwS1CatcoonFrogBee
             | OwS2SpiderPackDen
+            | OwS2SpiderDenT2
+            | OwS2SpiderDenT3
             | OwS2SwampTentacleHazard
             | OwS2MidfightGearLight
             | OwS2ForageScavenge
@@ -330,7 +345,6 @@ impl Scenario {
             OwS1Tallbird
             | OwS1PigWerepig
             | OwS1TentacleSolo
-            | OwS2SpiderPackDen
             | CvS1SlurtleSnurtle
             | CvS1BunnymanSolo
             | CvS1Molebat
@@ -343,9 +357,11 @@ impl Scenario {
             | OwS2KillerbeeFrogGroup
             | CvS1Mushgnome
             | CvS1ShadowMonkeySingle => 105,
-            OwS1Beefalo
+            OwS1SpiderDenT1
+            | OwS1Beefalo
             | OwS1ClockworkSingle
             | OwS1ShadowSurface
+            | OwS2SpiderPackDen
             | OwS2HoundsWithPigs
             | OwS2SwampTentacleHazard
             | OwS2MidfightGearLight
@@ -360,7 +376,11 @@ impl Scenario {
             | CvS2StandGroundCaves
             | CvS2ForageCaves => 120,
             OwS2ClockworkPair | OwS2ShadowPair | CvS2RuinsClockworkPair | CvS2ShadowPair => 150,
-            OwS2BeefaloHerdSplit | OwS2ClockworkTrioHambat | CvS2DepthwormWave => 180,
+            OwS2SpiderDenT2
+            | OwS2BeefaloHerdSplit
+            | OwS2ClockworkTrioHambat
+            | CvS2DepthwormWave => 180,
+            OwS2SpiderDenT3 => 210,
         }
     }
 }
@@ -517,6 +537,8 @@ pub(super) enum KitTier {
 pub(super) struct EpisodePlan {
     pub(super) mode: TaskMode,
     pub(super) phase: &'static str,
+    pub(super) season: &'static str,
+    pub(super) dusk_to_night_tick: u32,
     pub(super) horizon_seconds: u32,
     pub(super) mobs: Vec<MobPlan>,
     pub(super) equipment: Vec<ItemGrant>,
@@ -531,6 +553,8 @@ pub(super) struct EpisodePlan {
     pub(super) wild_nightmare: bool,
     pub(super) crisis_switch: Option<CrisisSwitch>,
     pub(super) scavenging: bool,
+    pub(super) live_den: bool,
+    pub(super) den_is_goal: bool,
 }
 
 fn pick_idx(rng: &mut DeterministicRng, len: usize) -> usize {
@@ -545,11 +569,33 @@ fn rand_range(rng: &mut DeterministicRng, lo: f32, hi: f32) -> f32 {
     lo + rng.next_f32() * (hi - lo)
 }
 
+fn sample_season(rng: &mut DeterministicRng, spring_heavy: bool) -> &'static str {
+    if spring_heavy {
+        // 50% spring, 25% autumn, 12.5% winter, 12.5% summer for spider/bee seasonal mastery.
+        match pick_idx(rng, 8) {
+            0..=3 => "spring",
+            4..=5 => "autumn",
+            6 => "winter",
+            _ => "summer",
+        }
+    } else {
+        // Balanced all-season coverage (40% autumn, 30% spring, 15% winter, 15% summer).
+        match pick_idx(rng, 20) {
+            0..=7 => "autumn",
+            8..=13 => "spring",
+            14..=16 => "winter",
+            _ => "summer",
+        }
+    }
+}
+
 #[derive(Default)]
 struct KitOptions {
     force_weapon: Option<&'static str>,
     force_double_armor: bool,
     force_insulated_head: bool,
+    force_lantern: bool,
+    min_weapon_pct: f32,
     include_panflute: bool,
     include_meat: bool,
     stressed: bool,
@@ -605,9 +651,10 @@ fn sample_kit(
             _ => "tentaclespike",
         },
     });
+    let min_pct = opts.min_weapon_pct.clamp(0.0, 0.95);
     let weapon_pct = match weapon {
-        "hambat" => rand_range(rng, 0.38, 1.0),
-        _ => rand_range(rng, 0.35, 1.0),
+        "hambat" => rand_range(rng, 0.38f32.max(min_pct), 1.0),
+        _ => rand_range(rng, 0.35f32.max(min_pct), 1.0),
     };
     let mut hand_item = ItemGrant::one(weapon, weapon_pct);
     let mut head_item: Option<ItemGrant> = None;
@@ -656,12 +703,22 @@ fn sample_kit(
                 };
                 bag.push(ItemGrant::one(spare, rand_range(rng, 0.65, 1.0)));
             }
-            let torch_pct = if opts.stressed {
-                rand_range(rng, 0.14, 0.24)
+            if opts.force_lantern {
+                let fuel = if opts.stressed {
+                    rand_range(rng, 0.14, 0.24)
+                } else {
+                    rand_range(rng, 0.35, 1.0)
+                };
+                bag.push(ItemGrant::one("lantern", fuel));
+                bag.push(ItemGrant::stack("lightbulb", 2));
             } else {
-                rand_range(rng, 0.25, 1.0)
-            };
-            bag.push(ItemGrant::one("torch", torch_pct));
+                let torch_pct = if opts.stressed {
+                    rand_range(rng, 0.14, 0.24)
+                } else {
+                    rand_range(rng, 0.25, 1.0)
+                };
+                bag.push(ItemGrant::one("torch", torch_pct));
+            }
             bag.push(ItemGrant::stack("twigs", 2));
             bag.push(ItemGrant::stack("cutgrass", 2));
             let food = pick_from(
@@ -843,9 +900,31 @@ fn sample_kit(
 impl EpisodePlan {
     pub(super) fn sample(scenario: Scenario, shard: ShardKind, rng: &mut DeterministicRng) -> Self {
         let cave = shard == ShardKind::Caves;
+        let spring_heavy = matches!(
+            scenario,
+            OwS1SpiderZeroHit
+                | OwS1SpiderWarrior
+                | OwS1SpiderDenT1
+                | OwS1CatcoonFrogBee
+                | OwS2SpiderPackDen
+                | OwS2SpiderDenT2
+                | OwS2SpiderDenT3
+                | OwS2KillerbeeFrogGroup
+                | OwS2StandGround
+        );
+        let season = if matches!(
+            scenario,
+            OverworldSurvival | SpiderCombat | CavesSurvival | AncientGuardian
+        ) {
+            "autumn"
+        } else {
+            sample_season(rng, spring_heavy)
+        };
         let mut plan = Self {
             mode: TaskMode::FightClear,
             phase: if cave { "night" } else { "day" },
+            season,
+            dusk_to_night_tick: 150,
             horizon_seconds: scenario.horizon_seconds(),
             mobs: Vec::new(),
             equipment: Vec::new(),
@@ -860,6 +939,8 @@ impl EpisodePlan {
             wild_nightmare: false,
             crisis_switch: None,
             scavenging: scenario.is_scavenging(),
+            live_den: false,
+            den_is_goal: false,
         };
 
         let mut opts = KitOptions {
@@ -941,6 +1022,19 @@ impl EpisodePlan {
             OwS1SpiderWarrior => {
                 tier = KitTier::T1Early;
                 plan.mobs = vec![MobPlan::hostile("spider_warrior")];
+            }
+            OwS1SpiderDenT1 => {
+                // Live Tier 1 spiderden (0 warriors, 3 spiders, 5u web) across
+                // day (inside), evening/dusk (exiting), and night (all exited).
+                tier = KitTier::T1Early;
+                plan.live_den = true;
+                plan.den_is_goal = true;
+                plan.phase = pick_from(rng, &["day", "dusk", "night"]);
+                plan.dusk_to_night_tick = 1800;
+                if plan.phase == "night" {
+                    opts.dark_need_light = true;
+                }
+                plan.ground = vec!["spiderden"];
             }
             OwS1Tallbird => {
                 tier = if rng.gen_bool(0.5) {
@@ -1051,8 +1145,14 @@ impl EpisodePlan {
                     1 => plan.mobs = vec![MobPlan::hostile("frog").with_dist(7.0)],
                     2 => plan.mobs = vec![MobPlan::hostile("killerbee").with_dist(7.5)],
                     3 => {
-                        plan.mode = TaskMode::TargetMobs;
-                        plan.mobs = vec![MobPlan::neutral_goal("bee").with_dist(7.0)];
+                        // Worker bees turn red and hostile in Spring (`SpringBeeRetarget`),
+                        // while staying neutral in autumn/winter/summer.
+                        if plan.season == "spring" {
+                            plan.mobs = vec![MobPlan::hostile("bee").with_dist(7.0)];
+                        } else {
+                            plan.mode = TaskMode::TargetMobs;
+                            plan.mobs = vec![MobPlan::neutral_goal("bee").with_dist(7.0)];
+                        }
                     }
                     _ => {
                         plan.mode = TaskMode::TargetMobs;
@@ -1080,29 +1180,83 @@ impl EpisodePlan {
                 }
             }
 
-            // ---------------- Overworld Stage B (13) ----------------
+            // ---------------- Overworld Stage B (15) ----------------
             OwS2SpiderPackDen => {
-                tier = KitTier::T1Early;
-                if rng.gen_bool(0.35) {
-                    plan.mode = TaskMode::TargetMobs;
+                // Bait spiders outside a live Tier 2/3 den past 12u (16u in Spring!)
+                // so hitting them does not summon Spider Warriors from the bystander den.
+                tier = if rng.gen_bool(0.5) {
+                    KitTier::T1Early
+                } else {
+                    KitTier::T2MidSurface
+                };
+                plan.mode = TaskMode::TargetMobs;
+                plan.live_den = true;
+                plan.den_is_goal = false;
+                plan.phase = pick_from(rng, &["day", "dusk", "night"]);
+                plan.dusk_to_night_tick = 1800;
+                if plan.phase == "night" {
+                    opts.dark_need_light = true;
+                    opts.force_lantern = true;
                 }
-                plan.ground = vec!["spiderden"];
+                let den = if rng.gen_bool(0.55) {
+                    "spiderden_2"
+                } else {
+                    "spiderden_3"
+                };
+                plan.ground = vec![den];
                 plan.mobs = match pick_idx(rng, 3) {
                     0 => vec![
                         MobPlan::hostile("spider").with_dist(7.0),
-                        MobPlan::hostile("spider").with_dist(8.5),
+                        MobPlan::hostile("spider").with_dist(8.0),
                     ],
                     1 => vec![
-                        MobPlan::hostile("spider").with_dist(7.0),
+                        MobPlan::hostile("spider").with_dist(6.5),
+                        MobPlan::hostile("spider").with_dist(7.5),
                         MobPlan::hostile("spider").with_dist(8.5),
-                        MobPlan::hostile("spider").with_dist(10.0),
                     ],
                     _ => vec![
-                        MobPlan::hostile("spider").with_dist(7.0),
-                        MobPlan::hostile("spider").with_dist(8.5),
-                        MobPlan::hostile("spider_warrior").with_dist(9.5),
+                        MobPlan::hostile("spider").with_dist(6.5),
+                        MobPlan::hostile("spider").with_dist(7.5),
+                        MobPlan::hostile("spider_warrior").with_dist(8.5),
                     ],
                 };
+            }
+            OwS2SpiderDenT2 => {
+                // Full live Tier 2 spider nest clear (6 spiders / 7 Spring, 1 warrior
+                // + 1 emergency warrior, 9u web) across day, evening/dusk, and night.
+                tier = if rng.gen_bool(0.4) {
+                    KitTier::T1Early
+                } else {
+                    KitTier::T2MidSurface
+                };
+                if tier == KitTier::T1Early {
+                    opts.force_weapon = Some("spear");
+                }
+                opts.min_weapon_pct = 0.55;
+                plan.live_den = true;
+                plan.den_is_goal = true;
+                plan.phase = pick_from(rng, &["day", "dusk", "night"]);
+                plan.dusk_to_night_tick = 1800;
+                if plan.phase == "night" {
+                    opts.dark_need_light = true;
+                    opts.force_lantern = true;
+                }
+                plan.ground = vec!["spiderden_2"];
+            }
+            OwS2SpiderDenT3 => {
+                // Full live Tier 3 spider nest clear (9 spiders / 11 Spring, 3 warriors
+                // + 1 emergency warrior, 9u web, 1000 HP) across day, evening/dusk, and night.
+                tier = KitTier::T2MidSurface;
+                opts.min_weapon_pct = 0.65;
+                plan.live_den = true;
+                plan.den_is_goal = true;
+                plan.phase = pick_from(rng, &["day", "dusk", "night"]);
+                plan.dusk_to_night_tick = 1800;
+                if plan.phase == "night" {
+                    opts.dark_need_light = true;
+                    opts.force_lantern = true;
+                }
+                plan.ground = vec!["spiderden_3"];
             }
             OwS2BeefaloHerdSplit => {
                 tier = if rng.gen_bool(0.4) {
@@ -1292,13 +1446,23 @@ impl EpisodePlan {
                 plan.mode = TaskMode::DefendOnly;
                 let atk_count = if rng.gen_bool(0.5) { 1 } else { 2 };
                 for i in 0..atk_count {
-                    let m = pick_from(rng, &["hound", "spider_warrior", "tallbird"]);
+                    let m = if plan.season == "spring" {
+                        pick_from(rng, &["hound", "spider_warrior", "tallbird", "bee"])
+                    } else {
+                        pick_from(rng, &["hound", "spider_warrior", "tallbird"])
+                    };
                     plan.mobs
                         .push(MobPlan::hostile(m).with_dist(8.5 + i as f32 * 2.0));
                 }
                 let by_count = if rng.gen_bool(0.5) { 1 } else { 2 };
                 for i in 0..by_count {
-                    let m = pick_from(rng, &["pigman", "beefalo", "bee"]);
+                    // Bees are hostile in Spring, so only include them as neutral bystanders
+                    // during autumn/winter/summer.
+                    let m = if plan.season == "spring" {
+                        pick_from(rng, &["pigman", "beefalo"])
+                    } else {
+                        pick_from(rng, &["pigman", "beefalo", "bee"])
+                    };
                     plan.mobs.push(MobPlan::bystander(
                         m,
                         Stance::Neutral,
