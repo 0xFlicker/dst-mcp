@@ -108,6 +108,39 @@ class AbiTests(unittest.TestCase):
             with DstNativePool.from_config(cfg) as pool:
                 self.assertIsNone(pool.priv_obs)
 
+    def test_outcomes_borrow_batch_refresh_and_alias_preflight(self):
+        lib = ct.CDLL(str(library_path()))
+        a, b = (ct.c_uint8 * 2)(), (ct.c_uint8 * 1)()
+        lib.dst_pool_outcomes_ptr = Mock(side_effect=[ct.addressof(a), ct.addressof(b), None])
+        with patch.object(ct, "CDLL", return_value=lib), DstNativePool(num_envs=2) as first, \
+                DstNativePool() as second, DstNativePool() as missing:
+            self.assertEqual(lib.dst_pool_outcomes_ptr.argtypes, [ct.c_void_p])
+            self.assertIs(lib.dst_pool_outcomes_ptr.restype, ct.c_void_p)
+            self.assertIsNone(missing.outcomes)
+            self.assertIsNone(MultiScenarioPool([missing]).outcomes)
+            with self.assertRaisesRegex(ValueError, "outcome availability"):
+                MultiScenarioPool([first, missing])
+            pool = MultiScenarioPool([first, second])
+            pool.reset()
+            view = pool.outcomes
+            self.assertEqual(view.shape, (3,))
+            self.assertEqual(view.dtype, np.uint8)
+            self.assertFalse(view.flags.writeable)
+            with self.assertRaises(ValueError):
+                first.outcomes.setflags(write=True)
+            a[0], a[1], b[0] = 4, 1, 3
+            self.assertEqual(first.outcomes.tolist(), [4, 1])
+            pool.step(np.zeros((3, 4), np.uint8))
+            self.assertEqual(view.tolist(), [4, 1, 3])
+            a[0], a[1], b[0] = 0, 0, 0
+            pool.reset()
+            self.assertEqual(view.tolist(), [0, 0, 0])
+            for mask in (view, first.outcomes, second.outcomes):
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    pool.reset(mask)
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    pool.step(mask)
+
     def test_optional_real_constructor_and_fail_closed(self):
         lib = ct.CDLL(str(library_path()))
         core = SimpleNamespace()
@@ -120,6 +153,7 @@ class AbiTests(unittest.TestCase):
         )
         with patch.object(ct, "CDLL", return_value=real_only):
             with DstNativePool(real_lua=True) as pool:
+                self.assertIsNone(pool.outcomes)
                 pool.step(np.zeros((1, 4), np.uint8))
             real_only.dst_pool_create_real_lua.assert_called_once_with(1, 1, 42)
         with patch.object(ct, "CDLL", return_value=core):
@@ -561,7 +595,7 @@ class TrainingTests(unittest.TestCase):
                                              pool_options=dict(num_workers=workers, scenario_mix=names)))
                 self.assertEqual(shared.options["scenario_mix"], names)
                 self.assertEqual(shared.options["num_workers"], min(lanes, workers))
-            shard, = _make_pool(replace(cfg, pool_options=dict(shard="caves", num_workers=12)))
+            shard, = _make_pool(replace(cfg, shard="all", pool_options=dict(shard="caves", num_workers=12)))
             self.assertEqual((shard.spec.name, shard.num_envs), ("caves_mix", 16))
             self.assertNotIn("scenario_mix", shard.options)
         cur = Curriculum(42)
@@ -571,6 +605,39 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(set(cur.scenarios), set(names))
         weights = cur.weights([c.spec for c in configs])
         self.assertLess(weights[0], weights[1])
+
+    def test_shard_conflicts_before_pool_creation(self):
+        with patch.object(MultiScenarioPool, "from_configs") as create:
+            for shard, opts in [("overworld", {"shard": "caves"}), ("all", {"shard": "bad"}),
+                                ("overworld", {"scenario_mix": ["cv_depthworm_wave", "ancient_guardian"]}),
+                                ("caves", {"scenario_mix": ["ow_tallbird_night", "overworld_survival"]}),
+                                ("all", {"shard": "caves", "scenario_mix": ["spider_combat"]})]:
+                with self.subTest(shard=shard, opts=opts), self.assertRaisesRegex(ValueError, "shard"):
+                    train_ppo(PPOConfig(real_lua=True, shard=shard, pool_options=opts))
+                with self.assertRaisesRegex(ValueError, "shard"):
+                    validation_configs(shard, 1, 1000000, True, opts)
+            create.assert_not_called()
+        configs = validation_configs("all", 1, 1000000, True,
+                                     {"scenario_mix": ["boss_ancient_guardian", "lc_wanted_loot_scavenge"]})
+        self.assertEqual([c.spec.shard for c in configs], ["caves", "caves"])
+
+    def test_resolved_checkpoint_shard_and_resume(self):
+        cfg = PPOConfig(shard="all", real_lua=True, pool_options={"shard": "caves"},
+                        num_envs=2, total_steps=4, rollout_len=2, bptt_len=2, num_minibatches=1,
+                        ppo_epochs=1, eval_steps=1, eval_episodes=1, device="cpu", out_dir=self.root, model=SMALL)
+        lib = ct.CDLL(str(library_path()))
+        def create(raw):
+            opts = json.loads(raw)
+            return lib.dst_pool_create(opts["num_envs"], opts["scenario"], opts["seed"])
+        lib.dst_pool_create_with_config = Mock(side_effect=create)
+        with patch.object(ct, "CDLL", return_value=lib), contextlib.redirect_stdout(io.StringIO()):
+            train_ppo(cfg)
+            checkpoint = self.root / "latest.pt"
+            self.assertEqual(load_checkpoint(checkpoint)[1]["shard"], "caves")
+            resume = replace(cfg, resume=checkpoint, total_steps=8)
+            with self.assertRaisesRegex(ValueError, "resume shard mismatch"):
+                train_ppo(replace(resume, pool_options={"shard": "overworld"}))
+            self.assertEqual(train_ppo(resume)[1]["steps"], 8)
 
     def test_seed_cap_and_numeric_checkpoint_restore(self):
         cur = Curriculum(42, max_seeds_per_scenario=2)
@@ -809,7 +876,7 @@ class EvaluationTests(unittest.TestCase):
         with DstNativePool(num_envs=1, scenario=0) as native:
             batch = native.reset()
         batch[0][0, 44] = 1
-        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None)
+        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None)
         pool.reset.return_value = batch
         pool.step.return_value = (*batch, np.array([-.101]), np.array([1]))
         episodes, _ = _evaluate_batch(DstNativeV1ActorCritic(SMALL), pool, np.array([1000000]),
@@ -820,6 +887,34 @@ class EvaluationTests(unittest.TestCase):
         cfg = PPOConfig(num_envs=1, real_lua=True, pool_options=options)
         RolloutCollector(pool, DstNativeV1ActorCritic(SMALL), cfg, cur).collect(1)
         self.assertEqual(cur.scenarios[config.spec.name].win, 0.)
+
+    def test_authoritative_grading_before_lane_reset(self):
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=1) as native:
+            batch = native.reset()
+        cfg = PPOConfig(num_envs=1, real_lua=True, pool_options={"max_episode_steps": 1})
+        pool = Mock(scenarios=[SCENARIOS[1]], num_envs=1, priv_obs=None, outcomes=np.zeros(1, np.uint8))
+        def reset(*args, **kwargs):
+            pool.outcomes.fill(0)
+            return batch
+        pool.reset.side_effect = reset
+        def step(actions):
+            pool.outcomes[0] = code
+            return (*batch, np.array([reward], np.float32), np.ones(1, np.uint8))
+        pool.step.side_effect = step
+        def evaluate():
+            return _evaluate_batch(model, pool, np.array([1000000]), 1, None, None, cfg.pool_options, True)[0][0]
+        for code, reward, expected in [(4, -2.601, "timeout"), (1, 1.399, "victory"),
+                                       (2, 2., "death"), (3, -3., "survived")]:
+            self.assertEqual(evaluate()["outcome"], expected)
+            cur = Curriculum(42)
+            RolloutCollector(pool, model, cfg, cur).collect(1)
+            self.assertEqual(cur.scenarios["spider_combat"].win, float(expected in ("victory", "survived")))
+        for code in (0, 255):
+            with self.assertRaisesRegex(ValueError, "terminal outcome code"):
+                evaluate()
+            with self.assertRaisesRegex(ValueError, "terminal outcome code"):
+                RolloutCollector(pool, model, cfg, Curriculum(42)).collect(1)
 
     def test_shard_native_timeouts_separate_survival_and_scavenge(self):
         config, = validation_configs("all", 1, 1000000, True, {"shard": "overworld"})
@@ -842,6 +937,21 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(command.count("--shard"), int(expected is not None))
             if expected:
                 self.assertEqual(command[command.index("--shard") + 1], expected)
+
+    def test_cross_shard_recorder_requires_unambiguous_shard(self):
+        argv = ["--checkpoint", "model.pt", "--scenarios", "lc_wanted_loot_scavenge",
+                "--out-dir", str(self.root), "--scripts-zip", "scripts.zip", "--device", "cpu"]
+        for state in ({}, {"shard": "all"}, {"shard": "bad"}):
+            with patch.object(record_replay, "load_checkpoint", return_value=(Mock(), state)), \
+                    patch.object(record_replay, "_recorder", side_effect=StopIteration) as recorder, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ValueError, "--shard"):
+                    record_replay.main(argv)
+                recorder.assert_not_called()
+                with self.assertRaises(StopIteration):
+                    record_replay.main(argv + ["--shard", "caves"])
+                command, = recorder.call_args.args
+                self.assertEqual(command[command.index("--shard") + 1], "caves")
 
     def test_recorder_protocol_error_reaps_child_and_reports_stderr(self):
         script = ("import sys, time; sys.stderr.write('x'*100000 + 'bad frame\\n'); "
@@ -866,6 +976,25 @@ class EvaluationTests(unittest.TestCase):
         result["return"] = 100.1
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             record_replay.verify_pair(path, result)
+
+    def test_evaluation_null_and_invalid_ticks(self):
+        model = DstNativeV1ActorCritic(SMALL)
+        with patch.object(MultiScenarioPool, "from_configs") as create:
+            for invalid in (0, 61, True, "2", 2.0):
+                with self.assertRaisesRegex(ValueError, "ticks_per_step"):
+                    evaluate_policy(model, pool_options={"ticks_per_step": invalid})
+            create.assert_not_called()
+        with patch.object(MultiScenarioPool, "from_configs", wraps=MultiScenarioPool.from_configs) as create:
+            evaluate_policy(model, episodes_per_scenario=1, max_steps=2, telemetry_dir=self.root,
+                            pool_options={"ticks_per_step": None})
+            for config in create.call_args.args[0]:
+                self.assertEqual(config.options["ticks_per_step"], 2)
+        paths = list(self.root.glob("*.rl.jsonl"))
+        self.assertEqual(len(paths), 4)
+        for path in paths:
+            header, *steps = map(json.loads, path.read_text().splitlines())
+            self.assertEqual(header["ticks_per_step"], 2)
+            self.assertEqual([s["tick"] for s in steps], [0, 2])
 
     def test_evaluation_tick_interval_and_sidecar_publication(self):
         model = DstNativeV1ActorCritic(SMALL)

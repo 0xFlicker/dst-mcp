@@ -146,10 +146,11 @@ def _bind(lib: ct.CDLL) -> None:
         "dst_pool_create_with_config": ([ct.c_char_p], handle),
         "dst_pool_create_real_lua": (create_args, handle),
         "dst_pool_priv_spec": ([ct.POINTER(DstPoolPrivSpec)], ct.c_int32),
+        "dst_pool_outcomes_ptr": ([handle], ct.c_void_p),
         "dst_pool_priv_ptr": ([handle], floats),
     }
     for name, signature in optional.items():
-        if hasattr(lib, name):
+        if getattr(lib, name, None) is not None:
             signatures[name] = signature
     for name, (args, result) in signatures.items():
         fn = getattr(lib, name)
@@ -286,12 +287,12 @@ def validate_actions(actions: np.ndarray, masks: np.ndarray) -> None:
 class DstNativePool(_NonCopyable):
     """Single ABI owner. Default step/reset return stable snapshots per §7.1.
 
-    `views`, `priv_obs` and `copy=False` borrow live, read-only native data.
+    `views`, `outcomes`, `priv_obs` and `copy=False` borrow live, read-only native data.
     For step(copy=False), reward and done arrays are reusable output buffers.
     Consume before the next step/reset. Never read borrowed data concurrently
     with a native write. The handle stays alive until the last borrow expires.
     """
-    __slots__ = ("_owner", "_config", "_views", "_priv", "_rewards", "_dones", "_lock")
+    __slots__ = ("_owner", "_config", "_views", "_priv", "_outcomes", "_rewards", "_dones", "_lock")
     OVERWORLD_SURVIVAL, SPIDER_COMBAT, CAVES_SURVIVAL, ANCIENT_GUARDIAN = range(4)
 
     def __init__(self, lib_path: str | Path | None = None, num_envs: int = 1,
@@ -315,6 +316,9 @@ class DstNativePool(_NonCopyable):
         object.__setattr__(self, "_config", config)
         object.__setattr__(self, "_views", views)
         object.__setattr__(self, "_priv", owner.privileged(n))
+        outcomes_ptr = getattr(lib, "dst_pool_outcomes_ptr", None)
+        ptr = outcomes_ptr(owner.ptr) if outcomes_ptr is not None else None
+        object.__setattr__(self, "_outcomes", owner.view(ptr, n, 1, np.uint8).reshape(n) if ptr else None)
         object.__setattr__(self, "_rewards", np.empty(n, dtype=np.float32))
         object.__setattr__(self, "_dones", np.empty(n, dtype=np.uint8))
 
@@ -362,6 +366,12 @@ class DstNativePool(_NonCopyable):
             self._require_open()
             return self._priv
 
+    @property
+    def outcomes(self) -> np.ndarray | None:
+        with self._lock:
+            self._require_open()
+            return self._outcomes
+
     def reset(self, env_mask: np.ndarray | None = None, seeds: np.ndarray | None = None, *, copy=True):
         with self._lock:
             owner = self._require_open()
@@ -393,7 +403,7 @@ class DstNativePool(_NonCopyable):
 
     def close(self) -> None:
         with self._lock:
-            for field in ("_views", "_priv", "_owner"):
+            for field in ("_views", "_priv", "_outcomes", "_owner"):
                 object.__setattr__(self, field, None)
 
 
@@ -410,6 +420,23 @@ class MultiScenarioPool(_NonCopyable):
         self.slices = tuple(slice(i, j) for i, j in zip(ends, ends[1:]))
         if len({p.priv_obs is None for p in pools}) != 1:
             raise ValueError("all component pools must have the same privileged channel availability")
+
+        available = [p.outcomes is not None for p in pools]
+        if any(available) and not all(available):
+            raise ValueError("all component pools must have the same outcome availability")
+        self._outcomes = np.empty(self.num_envs, np.uint8) if all(available) else None
+        self._refresh_outcomes()
+
+    @property
+    def outcomes(self) -> np.ndarray | None:
+        if self._outcomes is None:
+            return None
+        return np.frombuffer(memoryview(self._outcomes).toreadonly(), dtype=np.uint8)
+
+    def _refresh_outcomes(self):
+        if self._outcomes is not None:
+            for pool, lanes in zip(self.pools, self.slices):
+                self._outcomes[lanes] = pool.outcomes
 
     @classmethod
     def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None):
@@ -444,7 +471,7 @@ class MultiScenarioPool(_NonCopyable):
 
     def _check_inputs(self, **inputs):
         for pool in self.pools:
-            outputs = (*pool.views, pool._rewards, pool._dones, pool.priv_obs)
+            outputs = (*pool.views, pool._rewards, pool._dones, pool.priv_obs, pool.outcomes, self._outcomes)
             for name, array in inputs.items():
                 if isinstance(array, np.ndarray) and any(
                         np.shares_memory(array, out) for out in outputs if out is not None):
@@ -460,6 +487,7 @@ class MultiScenarioPool(_NonCopyable):
             raise ValueError("env_mask must be binary (0 or 1)")
         parts = [p.reset(None if env_mask is None else env_mask[s], None if seeds is None else seeds[s],
                          copy=False) for p, s in zip(self.pools, self.slices)]
+        self._refresh_outcomes()
         return tuple(np.concatenate(arrays) for arrays in zip(*parts))
 
     def step(self, actions_u8):
@@ -467,6 +495,7 @@ class MultiScenarioPool(_NonCopyable):
         actions = _buffer("actions_u8", actions_u8, (self.num_envs, 4), np.uint8)
         validate_actions(actions, np.concatenate([p.views[2] for p in self.pools]))
         parts = [p.step(actions[s], copy=False) for p, s in zip(self.pools, self.slices)]
+        self._refresh_outcomes()
         return tuple(np.concatenate(arrays) for arrays in zip(*parts))
 
     def close(self):

@@ -22,9 +22,9 @@ import torch.nn.functional as F
 
 from . import ENT_END, INV_END
 from .behavior_runner import format_behavior_runner_report
-from .env import DstNativePool, MultiScenarioPool, SCENARIOS, scenarios_for_shard
-from .eval import (VAL_SEED_MIN, client_tensors, episode_outcome,
-                   evaluate_policy, scenario_configs, write_report)
+from .env import DstNativePool, MultiScenarioPool, SCENARIOS
+from .eval import (VAL_SEED_MIN, client_tensors, decode_terminal_outcome, episode_outcome,
+                   evaluate_policy, resolve_effective_shard, scenario_configs, write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
 
@@ -62,7 +62,8 @@ class PPOConfig:
     eval_pool_options: dict | None = None
 
     def __post_init__(self):
-        scenarios_for_shard(self.shard)
+        effective_shard = resolve_effective_shard(self.shard, self.pool_options)
+        resolve_effective_shard(effective_shard, self.eval_pool_options)
         for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
                     "num_minibatches", "eval_every", "eval_episodes", "eval_steps"):
             if key == "eval_steps" and self.eval_steps is None:
@@ -274,8 +275,12 @@ class RolloutCollector:
             self.lengths += 1
             self.batch = (new_obs, new_ids, new_masks)
             if dones.any():
+                outcomes = self.pool.outcomes
                 for i in np.flatnonzero(dones):
-                    completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], rewards[i]))
+                    outcome = (decode_terminal_outcome(int(outcomes[i])) if outcomes is not None
+                               else episode_outcome(self.specs[i], self.lengths[i], rewards[i],
+                                                    real_lua=cfg.real_lua, pool_options=cfg.pool_options))
+                    completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], outcome))
                     self.returns[i] = self.lengths[i] = 0
                     self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
                 # Replace only auto-reset lanes with explicit, recorded PLR seeds.
@@ -293,9 +298,8 @@ class RolloutCollector:
         # Segmented episode TD residuals include partial episodes across updates.
         regrets = td_errors(*inputs).abs().cpu().numpy()
         starts = np.zeros(self.pool.num_envs, dtype=np.int64)
-        for t, i, seed, count, ret, reward in completed:
+        for t, i, seed, count, ret, outcome in completed:
             spec = self.specs[i]
-            outcome = episode_outcome(spec, count, reward, real_lua=cfg.real_lua, pool_options=cfg.pool_options)
             won = outcome in ("victory", "survived")
             total = self.regret[i] + regrets[starts[i]:t + 1, i].sum()
             self.curriculum.observe(spec.name, seed, won, ret, total / count)
@@ -402,6 +406,7 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
 
 
 def _train(cfg, pool):
+    effective_shard = resolve_effective_shard(cfg.shard, cfg.pool_options)
     if pool.num_envs != cfg.num_envs:
         raise ValueError("pool and PPO num_envs disagree")
     device = resolve_device(cfg.device)
@@ -412,8 +417,8 @@ def _train(cfg, pool):
     state = {}
     if cfg.resume:
         _, state = load_checkpoint(cfg.resume, device, model=model, actor_opt=actor_opt, critic_opt=critic_opt)
-        if state["shard"] != cfg.shard:
-            raise ValueError("resume shard mismatch")
+        if state.get("shard") != effective_shard:
+            raise ValueError(f"resume shard mismatch: checkpoint {state.get('shard')!r}, training {effective_shard!r}")
     steps, update = state.get("steps", 0), state.get("update", 0)
     if steps >= cfg.total_steps:
         raise ValueError("total_steps must exceed checkpoint steps")
@@ -433,7 +438,7 @@ def _train(cfg, pool):
             metrics.update(steps=steps, update=update, device=str(device), bf16=collector.bf16,
                            samples_per_second=length * cfg.num_envs / (time.monotonic() - started),
                            reward_sum=rollout["rewards"].sum().item(), episodes=int(rollout["dones"].sum().item()),
-                           privileged="priv" in rollout, shard=cfg.shard,
+                           privileged="priv" in rollout, shard=effective_shard,
                            scenario_weights={s.name: float(w) for s, w in zip(
                                collector.specs, rollout["weights"][0].tolist())},
                            ema={sid: asdict(stats) for sid, stats in curriculum.scenarios.items()})
@@ -442,7 +447,7 @@ def _train(cfg, pool):
             if update % cfg.eval_every == 0 or steps >= cfg.total_steps:
                 eval_dir = out / f"eval-{steps:09d}"
                 report = evaluate_policy(
-                    model, shard=cfg.shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
+                    model, shard=effective_shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
                     lib_path=cfg.lib_path, telemetry_dir=eval_dir, checkpoint_step=steps,
                     label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options)
                 write_report(report, eval_dir / "report.json")
@@ -456,7 +461,7 @@ def _train(cfg, pool):
                 metrics.update(validation=ov, gates_passed=report["passed"], new_best=improved,
                                buried_verbs=report["buried_verbs"], spammed_verbs=report["spammed_verbs"],
                                standoff=report["standoff"]["passed"])
-            state = dict(steps=steps, update=update, best_score=best, shard=cfg.shard,
+            state = dict(steps=steps, update=update, best_score=best, shard=effective_shard,
                          curriculum=curriculum.state_dict(), seed=cfg.seed)
             payload = dict(actor_opt=actor_opt, critic_opt=critic_opt, training_state=state)
             save_checkpoint(out / "latest.pt", model, **payload)

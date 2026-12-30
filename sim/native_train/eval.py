@@ -6,6 +6,7 @@ import argparse
 import itertools
 import json
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from .behavior_runner import VerbCensus, build_report, format_behavior_runner_re
 from .env import (DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
                   scenarios_for_shard, validate_actions, validate_masks)
 from .model import configure_torch_fast, klei_hash, load_checkpoint, make_autocast, resolve_device
-from .replay_io import export_episode_telemetry, telemetry_step
+from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
 
 VAL_SEED_MIN = 1_000_000
 SIM_HORIZON = 900
@@ -25,6 +26,43 @@ SIM_HORIZON = 900
 
 # RealLuaEnv uses ForageSurvive for wanted loot too. Only these tasks win on time.
 SURVIVAL = {"overworld_survival", "caves_survival", "surv_overworld_opening", "surv_caves_ruins"}
+
+
+def effective_ticks_per_step(pool_options: Mapping | None) -> int:
+    ticks = (pool_options or {}).get("ticks_per_step")
+    if ticks is None:
+        return 2
+    validate_ticks_per_step(ticks)
+    return ticks
+
+
+def resolve_effective_shard(shard: str, pool_options: Mapping | None) -> str:
+    if shard not in ("overworld", "caves", "all"):
+        raise ValueError(f"unknown shard {shard!r}")
+    opts = pool_options or {}
+    if "shard" in opts:
+        selected = opts["shard"]
+        if selected not in ("overworld", "caves"):
+            raise ValueError("pool shard must be overworld or caves")
+        if shard not in ("all", selected):
+            raise ValueError(f"pool shard {selected!r} conflicts with shard {shard!r}")
+        shard = selected
+    required = set()
+    for name in opts.get("scenario_mix") or ():
+        if name.startswith(("cv_", "surv_caves_", "boss_")) or name in ("caves_survival", "ancient_guardian"):
+            required.add("caves")
+        elif name.startswith(("ow_", "surv_overworld_")) or name in ("overworld_survival", "spider_combat"):
+            required.add("overworld")
+    if shard != "all" and required - {shard}:
+        raise ValueError(f"scenario_mix conflicts with shard {shard!r}")
+    return next(iter(required)) if len(required) == 1 else shard
+
+
+def decode_terminal_outcome(code: int) -> str:
+    try:
+        return {1: "victory", 2: "death", 3: "survived", 4: "timeout"}[code]
+    except KeyError:
+        raise ValueError(f"invalid terminal outcome code {code}") from None
 
 
 def _duration(name):
@@ -90,6 +128,7 @@ def _training_lanes(size, weights):
 
 def scenario_configs(shard, size, seed, real_lua, options, *, training):
     """Training splits a lane budget. Validation runs size episodes per scenario."""
+    shard = resolve_effective_shard(shard, options)
     specs = scenarios_for_shard(shard)
     opts = options or {}
     workers = opts.get("num_workers") if real_lua else None
@@ -203,6 +242,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     """One episode per lane. Mask completions out of every subsequent metric."""
     device = next(model.parameters()).device
     bf16 = configure_torch_fast(device)
+    if (pool_options or {}).get("ticks_per_step") is None:
+        pool_options = dict(pool_options or {}, ticks_per_step=effective_ticks_per_step(pool_options))
     batch = pool.reset(seeds=seeds)
     n = len(seeds)
     active = np.ones(n, dtype=bool)
@@ -239,6 +280,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         if not np.isfinite(rewards).all() or not np.isfinite(next_obs).all():
             raise ValueError("non-finite validation transition")
         next_hp, next_armor, next_food = _vitals(next_obs)
+        outcomes = pool.outcomes
         for i in np.flatnonzero(active):
             ep = episodes[i]
             ep["return"] += float(rewards[i])
@@ -251,8 +293,9 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 ))
             if dones[i]:
                 active[i] = False
-                ep["outcome"] = episode_outcome(specs[i], t + 1, rewards[i], real_lua=real_lua,
-                                                pool_options=pool_options)
+                ep["outcome"] = (decode_terminal_outcome(int(outcomes[i])) if outcomes is not None
+                                 else episode_outcome(specs[i], t + 1, rewards[i], real_lua=real_lua,
+                                                      pool_options=pool_options))
                 ep["won"] = ep["outcome"] in ("survived", "victory")
             else:
                 ep["damage_taken"] += max(0., float(hp[i] - next_hp[i]))
@@ -269,16 +312,19 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             dest = Path(telemetry_dir) / f"{ep['scenario']}-{ep['seed']}.rl.jsonl"
             ep["telemetry"] = str(export_episode_telemetry(
                 dest, records, scenario=ep["scenario"], seed=ep["seed"], checkpoint_step=checkpoint_step,
-                ticks_per_step=(pool_options or {}).get("ticks_per_step", 2), overwrite=False))
+                ticks_per_step=pool_options["ticks_per_step"], overwrite=False))
     return episodes, census
 
 
 def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=None,
                     seed=VAL_SEED_MIN, lib_path=None, telemetry_dir=None, checkpoint_step=None,
                     worst_k=3, label="validation", real_lua=False, pool_options=None):
-    configs = validation_configs(shard, episodes_per_scenario, seed, real_lua, pool_options)
+    ticks = effective_ticks_per_step(pool_options)
+    normalized = dict(pool_options or {}, ticks_per_step=ticks)
+    configs = validation_configs(shard, episodes_per_scenario, seed, real_lua,
+                                 normalized if pool_options or real_lua else None)
     n = episodes_per_scenario * len(configs)
-    horizon = (pool_options or {}).get("max_episode_steps")
+    horizon = normalized.get("max_episode_steps")
     if max_steps is None:
         # Without an override RealLuaEnv terminates each scenario at its own horizon.
         max_steps = horizon or (None if real_lua else SIM_HORIZON)
@@ -291,7 +337,7 @@ def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=No
         with MultiScenarioPool.from_configs(configs, lib_path) as pool:
             episodes, census = _evaluate_batch(
                 model, pool, np.arange(seed, seed + n, dtype=np.uint64),
-                max_steps, telemetry_dir, checkpoint_step, pool_options, real_lua)
+                max_steps, telemetry_dir, checkpoint_step, normalized, real_lua)
             abi = pool.spec.as_tuple()
         standoff = run_standoff_probe(model.actor, lib_path=lib_path)
         return build_report(episodes, census, standoff, spec=abi, worst_k=worst_k, label=label,

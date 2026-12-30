@@ -1,4 +1,4 @@
-"""dst-viewer JSONL sidecars. Step t describes the decision at tick 2*t.
+"""dst-viewer JSONL sidecars. Step t describes the decision at tick ticks_per_step * t.
 
 The reward belongs to the ensuing transition. Nothing in the actor observation
 identifies hidden GUIDs, the server's Charlie timer, or the RPC queue.
@@ -75,11 +75,15 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
                 **{k: policy[k] for k in ("reward", "cum_reward", "value", "entropy")})
 
 
+def validate_ticks_per_step(ticks_per_step):
+    if type(ticks_per_step) is not int or not 1 <= ticks_per_step <= 60:
+        raise ValueError("ticks_per_step must be an integer in [1, 60]")
+
+
 def export_episode_telemetry(path, rows, *, scenario=None, seed=None, checkpoint_step=None,
                              rtt_ms=None, obs_delay_ticks=None, ticks_per_step=2, overwrite: bool = False) -> Path:
     """Write one complete, ordered episode beside a replay or to a .rl.jsonl path."""
-    if type(ticks_per_step) is not int or not 1 <= ticks_per_step <= 60:
-        raise ValueError("ticks_per_step must be an integer in [1, 60]")
+    validate_ticks_per_step(ticks_per_step)
     path = Path(path)
     if not path.name.endswith(".rl.jsonl"):
         path = path.with_suffix(".rl.jsonl")
