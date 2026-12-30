@@ -143,23 +143,31 @@ class ViewerProxyManager:
                     proc.wait()
 
     def _stage_file_pair(self, src_replay: Path, run_id: str, rel_path: str) -> str:
-        """Atomically stage a content-addressed .dstreplay (+ optional .rl.jsonl) into stage_dir."""
-        src_tel = src_replay.with_suffix(".rl.jsonl")
-        rep_sha = sha256_file(src_replay) or ""
-        tel_sha = sha256_file(src_tel) if src_tel.is_file() else ""
-        stem = _safe_stage_stem(run_id, rel_path, f"{rep_sha}:{tel_sha}")
-        dst_replay = self.stage_dir / f"{stem}.dstreplay"
-        if not dst_replay.is_file():
-            tmp = dst_replay.with_suffix(".dstreplay.tmp")
-            shutil.copy2(src_replay, tmp)
-            tmp.replace(dst_replay)
-        if src_tel.is_file():
-            dst_tel = self.stage_dir / f"{stem}.rl.jsonl"
-            if not dst_tel.is_file():
-                tmp_t = dst_tel.with_suffix(".rl.jsonl.tmp")
-                shutil.copy2(src_tel, tmp_t)
-                tmp_t.replace(dst_tel)
-        return dst_replay.name
+        """Copy source pair to private temp files first, hash those exact bytes, then atomically publish."""
+        with self._lock:
+            token = uuid.uuid4().hex[:12]
+            tmp_rep = self.stage_dir / f".stage_{token}.dstreplay.tmp"
+            tmp_tel = self.stage_dir / f".stage_{token}.rl.jsonl.tmp"
+            has_tel = False
+            try:
+                shutil.copy2(src_replay, tmp_rep)
+                rep_sha = sha256_file(tmp_rep, use_cache=False) or ""
+                src_tel = src_replay.with_suffix(".rl.jsonl")
+                tel_sha = ""
+                if src_tel.is_file():
+                    shutil.copy2(src_tel, tmp_tel)
+                    tel_sha = sha256_file(tmp_tel, use_cache=False) or ""
+                    has_tel = True
+                stem = _safe_stage_stem(run_id, rel_path, f"{rep_sha}:{tel_sha}")
+                dst_replay = self.stage_dir / f"{stem}.dstreplay"
+                dst_tel = self.stage_dir / f"{stem}.rl.jsonl"
+                if has_tel:
+                    tmp_tel.replace(dst_tel)
+                tmp_rep.replace(dst_replay)
+                return dst_replay.name
+            finally:
+                tmp_rep.unlink(missing_ok=True)
+                tmp_tel.unlink(missing_ok=True)
 
     def stage_and_select(
         self,
@@ -310,8 +318,8 @@ class ReplayJobManager:
             return False
         if meta.get("identity") != identity:
             return False
-        rep_sha = sha256_file(expected)
-        tel_sha = sha256_file(expected.with_suffix(".rl.jsonl"))
+        rep_sha = sha256_file(expected, use_cache=False)
+        tel_sha = sha256_file(expected.with_suffix(".rl.jsonl"), use_cache=False)
         return bool(rep_sha and tel_sha and meta.get("replay_sha256") == rep_sha and meta.get("rl_sha256") == tel_sha)
 
     def _record_one(
@@ -335,7 +343,7 @@ class ReplayJobManager:
         with tempfile.TemporaryDirectory(prefix="dst_pin_") as tmp_dir:
             pinned_ckpt = Path(tmp_dir) / "pinned.pt"
             shutil.copy2(ckpt_src, pinned_ckpt)
-            ckpt_sha = sha256_file(pinned_ckpt)
+            ckpt_sha = sha256_file(pinned_ckpt, use_cache=False)
             if not ckpt_sha:
                 raise FileNotFoundError(f"cannot hash pinned checkpoint {ckpt_src}")
 
@@ -418,8 +426,8 @@ class ReplayJobManager:
 
             meta_doc = {
                 "identity": identity,
-                "replay_sha256": sha256_file(expected),
-                "rl_sha256": sha256_file(expected.with_suffix(".rl.jsonl")),
+                "replay_sha256": sha256_file(expected, use_cache=False),
+                "rl_sha256": sha256_file(expected.with_suffix(".rl.jsonl"), use_cache=False),
                 "ts": time.time(),
             }
             meta_tmp = expected.with_suffix(".meta.json.tmp")

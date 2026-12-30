@@ -818,20 +818,28 @@ def _train(cfg, pool):
     out.mkdir(parents=True, exist_ok=True)
     import os as _os
     import shutil as _shutil
-    from ..train_monitor.lineage import classify_stage
+    from ..train_monitor.lineage import classify_stage, sha256_file
     from ..train_monitor.reporter import TrainingReporter
+    tracking_configured = bool(cfg.tracker_url or _os.environ.get("DST_TRACKER_URL"))
     pinned_resume: Path | None = None
-    if cfg.resume and Path(cfg.resume).is_file():
+    parent_sha_override: str | None = None
+    if tracking_configured and cfg.resume and Path(cfg.resume).is_file():
         # Pin the exact resume checkpoint bytes before the training loop can overwrite latest.pt.
+        # Never fall back to passing the mutable resume path to the async background thread.
+        snap_dir = out / ".tracker_snapshots"
+        tmp_pin: Path | None = None
         try:
-            snap_dir = out / ".tracker_snapshots"
             snap_dir.mkdir(parents=True, exist_ok=True)
-            pinned_resume = snap_dir / f"resume-parent-{_os.getpid()}-{int(time.time() * 1000)}.pt"
-            tmp_pin = pinned_resume.with_suffix(".pt.tmp")
+            cand = snap_dir / f"resume-parent-{_os.getpid()}-{int(time.time() * 1000)}.pt"
+            tmp_pin = cand.with_suffix(".pt.tmp")
             _shutil.copy2(cfg.resume, tmp_pin)
-            tmp_pin.replace(pinned_resume)
+            tmp_pin.replace(cand)
+            pinned_resume = cand
         except OSError:
-            pinned_resume = Path(cfg.resume)
+            if tmp_pin is not None:
+                tmp_pin.unlink(missing_ok=True)
+            parent_sha_override = sha256_file(cfg.resume, use_cache=False)
+            pinned_resume = None
     mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
     stage_label = classify_stage(explicit_stage=cfg.stage, scenario_names=mix_names, run_name=out.name)
     reporter = TrainingReporter.from_env(
@@ -858,8 +866,11 @@ def _train(cfg, pool):
         start_step=steps,
         start_update=update,
         parent_checkpoint=pinned_resume,
+        parent_checkpoint_sha256=parent_sha_override,
         auto_milestone_replays=cfg.auto_milestone_replays,
     )
+    if reporter is None and pinned_resume is not None:
+        pinned_resume.unlink(missing_ok=True)
     completed_cleanly = False
     try:
         with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:

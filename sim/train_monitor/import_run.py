@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import time
 from typing import Any
 
-from .lineage import capture_dataset_digests, classify_stage, sha256_file
+from .lineage import capture_dataset_digests, classify_stage
 from .reporter import _post_binary, _post_json
 from .store import MonitorStore
 
@@ -32,21 +34,31 @@ def _read_metrics(run_dir: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _checkpoint_step_from_file(ckpt_path: Path) -> int | None:
-    """Safely read training_state['steps'] from a .pt checkpoint without arbitrary code execution."""
+def _read_verified_checkpoint_snapshot(ckpt_path: Path, evals: list[dict[str, Any]]) -> tuple[bytes | None, str | None, int | None]:
+    """Read best.pt ONCE into memory and derive bytes, SHA-256, and verified embedded step atomically."""
     if not ckpt_path.is_file():
-        return None
+        return None, None, None
+    try:
+        raw = ckpt_path.read_bytes()
+    except OSError:
+        return None, None, None
+    digest = hashlib.sha256(raw).hexdigest()
+    ckpt_step: int | None = None
     try:
         import torch
 
-        data = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        data = torch.load(io.BytesIO(raw), map_location="cpu", weights_only=True)
         if isinstance(data, dict):
             ts = data.get("training_state") or {}
-            if isinstance(ts, dict) and isinstance(ts.get("steps"), (int, float)):
-                return int(ts["steps"])
+            if isinstance(ts, dict):
+                s = ts.get("steps")
+                if isinstance(s, int) and not isinstance(s, bool) and s >= 0:
+                    ckpt_step = s
     except Exception:
-        return None
-    return None
+        ckpt_step = None
+    eval_steps = {int(e["step"]) for e in evals}
+    matched = ckpt_step if (ckpt_step is not None and ckpt_step in eval_steps) else None
+    return raw, digest, matched
 
 
 def _score_eval(report: dict[str, Any]) -> tuple:
@@ -72,7 +84,7 @@ def _collect_evals(run_dir: Path, rows: list[dict[str, Any]]) -> list[dict[str, 
         step = int(suffix)
         report = json.loads(rp.read_text(encoding="utf-8"))
         bt_path = d / "behavior.txt"
-        btxt = bt_path.read_text(encoding="utf-8") if bt_path.is_file() else None
+        btxt = bt_path.read_text(encoding="utf-8").rstrip("\r\n") if bt_path.is_file() else None
         row = row_by_step.get(step, {})
         evals.append({
             "step": step,
@@ -165,17 +177,6 @@ def _discover_replays(run_dir: Path, extra_replays_dir: Path | None) -> list[tup
     return discovered
 
 
-def _match_best_checkpoint_step(best_pt: Path, evals: list[dict[str, Any]]) -> int | None:
-    """Return the exact verified eval step matching best.pt's embedded training_state['steps'], else None."""
-    if not best_pt.is_file() or not evals:
-        return None
-    ckpt_step = _checkpoint_step_from_file(best_pt)
-    if ckpt_step is None:
-        return None
-    eval_steps = {int(e["step"]) for e in evals}
-    return ckpt_step if ckpt_step in eval_steps else None
-
-
 def _build_explicit_digests(
     *,
     train_bin: Path | None = None,
@@ -239,15 +240,12 @@ def import_run_local(
     added_metrics = store.record_metrics(run_id, rows)
 
     best_pt = run_dir / "best.pt"
-    matched_best_step = _match_best_checkpoint_step(best_pt, evals)
+    best_raw, best_digest, matched_best_step = _read_verified_checkpoint_snapshot(best_pt, evals)
     best_rel = None
-    if copy_best_pt and best_pt.is_file():
-        raw = best_pt.read_bytes()
-        store.store_artifact(run_id, "checkpoints/best.pt", raw)
-        if matched_best_step is not None:
-            digest = sha256_file(best_pt) or "unknown"
-            best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{digest[:8]}.pt"
-            store.store_artifact(run_id, best_rel, raw)
+    if copy_best_pt and best_raw is not None and best_digest is not None and matched_best_step is not None:
+        best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{best_digest[:8]}.pt"
+        store.store_artifact(run_id, best_rel, best_raw)
+        store.store_artifact(run_id, "checkpoints/best.pt", best_raw)
 
     registered_step: int | None = None
     for ev in evals:
@@ -281,7 +279,7 @@ def import_run_local(
         "total_steps": total_steps,
         "update": int(rows[-1].get("update", 0)) if rows else 0,
         "samples_per_second": rows[-1].get("samples_per_second") if rows else None,
-        "best_pt_sha256": sha256_file(best_pt),
+        "best_pt_sha256": best_digest,
     })
     return {
         "run_id": run_id,
@@ -340,15 +338,12 @@ def import_run_remote(
         added += int(resp.get("added", 0))
 
     best_pt = run_dir / "best.pt"
-    matched_best_step = _match_best_checkpoint_step(best_pt, evals)
+    best_raw, best_digest, matched_best_step = _read_verified_checkpoint_snapshot(best_pt, evals)
     best_rel = None
-    if upload_best_pt and best_pt.is_file():
-        raw = best_pt.read_bytes()
-        _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, raw, extra_headers={"X-Artifact-Path": "checkpoints/best.pt"})
-        if matched_best_step is not None:
-            digest = sha256_file(best_pt) or "unknown"
-            best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{digest[:8]}.pt"
-            _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, raw, extra_headers={"X-Artifact-Path": best_rel})
+    if upload_best_pt and best_raw is not None and best_digest is not None and matched_best_step is not None:
+        best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{best_digest[:8]}.pt"
+        _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, best_raw, extra_headers={"X-Artifact-Path": best_rel})
+        _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, best_raw, extra_headers={"X-Artifact-Path": "checkpoints/best.pt"})
 
     registered_step: int | None = None
     for ev in evals:

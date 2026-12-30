@@ -37,7 +37,42 @@ SCALAR_METRIC_KEYS = (
 )
 
 RESERVED_TAG_PREFIXES = ("dst.", "mlflow.")
-_IMMUTABLE_CKPT_RE = re.compile(r"^best-step-\d+-[0-9a-fA-F]{8,}\.pt$")
+_IMMUTABLE_CKPT_RE = re.compile(r"^best-step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
+_REGISTERED_CKPT_RE = re.compile(r"^step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
+
+
+def _normalize_behavior_text(text: str | None) -> str | None:
+    """Canonicalize behavior report text so trailing newline differences never cause digest conflicts."""
+    if text is None:
+        return None
+    return str(text).rstrip("\r\n")
+
+
+def _verify_immutable_ckpt_identity(
+    safe_path: Path,
+    actual_sha: str,
+    *,
+    expected_step: int | None = None,
+) -> tuple[int, str]:
+    """Parse an immutable/registered checkpoint filename and verify its encoded step and SHA-256 prefix."""
+    m = _IMMUTABLE_CKPT_RE.match(safe_path.name)
+    if m is None and len(safe_path.parts) == 3 and safe_path.parts[1] == "registered":
+        m = _REGISTERED_CKPT_RE.match(safe_path.name)
+    if m is None:
+        raise ValueError(
+            f"model registration requires an immutable best-step-<step>-<sha>.pt checkpoint, got {safe_path.as_posix()!r}"
+        )
+    parsed_step = int(m.group(1))
+    parsed_hex = m.group(2).lower()
+    if not actual_sha.lower().startswith(parsed_hex):
+        raise ValueError(
+            f"checkpoint digest mismatch for {safe_path.as_posix()!r}: expected prefix {parsed_hex}, got {actual_sha[:16]}"
+        )
+    if expected_step is not None and parsed_step != int(expected_step):
+        raise ValueError(
+            f"checkpoint step mismatch for {safe_path.as_posix()!r}: encoded step {parsed_step} != eval step {expected_step}"
+        )
+    return parsed_step, parsed_hex
 
 
 def _safe_rel_path(rel_path: str) -> Path:
@@ -279,8 +314,11 @@ class MonitorStore:
         rows = _read_jsonl(art / "monitor" / "metrics_cache.jsonl")
         steps = {int(r["steps"]) for r in rows if isinstance(r.get("steps"), (int, float))}
         self._metric_steps[run_id] = steps
-        if rows and run_id not in self._latest_metric:
-            self._latest_metric[run_id] = rows[-1]
+        if rows:
+            best_row = max(rows, key=lambda r: int(r.get("steps", 0)))
+            cur = self._latest_metric.get(run_id)
+            if cur is None or int(best_row.get("steps", 0)) > int(cur.get("steps", 0)):
+                self._latest_metric[run_id] = best_row
         return steps
 
     def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
@@ -447,8 +485,34 @@ class MonitorStore:
                 "provenance": record.get("provenance"),
                 "note": record.get("note"),
             }))
-            for prev in existing:
+            for i, prev in enumerate(existing):
                 if prev.get("segment_id") == seg_id:
+                    # F-038: Enrich previously missing dataset provenance on repeat backfill; reject conflicts.
+                    incoming_digests = record.get("dataset_digests") or {}
+                    prev_digests = dict(prev.get("dataset_digests") or {})
+                    enriched_keys: dict[str, Any] = {}
+                    for dk, dv in incoming_digests.items():
+                        if dv is None or dv == "":
+                            continue
+                        cur_v = prev_digests.get(dk)
+                        if cur_v is not None and cur_v != "" and cur_v != dv:
+                            raise ValueError(f"conflicting dataset provenance for {dk}: existing={cur_v!r} vs incoming={dv!r}")
+                        if cur_v != dv:
+                            prev_digests[dk] = dv
+                            enriched_keys[dk] = dv
+                    if enriched_keys:
+                        updated_prev = dict(prev)
+                        updated_prev["dataset_digests"] = prev_digests
+                        tag_updates = [
+                            RunTag(f"dst.data.{dk}", str(prev_digests[dk]))
+                            for dk in ("train_bin_sha256", "val_bin_sha256", "scripts_zip_sha256", "dst_build", "obs_schema")
+                            if dk in enriched_keys
+                        ]
+                        if tag_updates:
+                            self.client.log_batch(run_id, tags=tag_updates)
+                        existing[i] = updated_prev
+                        _atomic_write_text(seg_path, "".join(json.dumps(r, allow_nan=False) + "\n" for r in existing))
+                        return updated_prev
                     return prev
 
             seg_idx = len(existing)
@@ -490,13 +554,25 @@ class MonitorStore:
             self.client.log_batch(run_id, tags=tags)
             _append_jsonl(seg_path, record)
             # Legitimate live resume segment reactivates a previously terminated MLflow run
-            # (unless this exact segment_id has already been terminated).
+            # and reconciles displayed heartbeat status (unless this segment_id was already terminated).
             if record.get("provenance", "live") != "backfilled":
                 rstate = self._load_run_state_locked(run_id, art)
                 if seg_id not in rstate["terminated_segments"]:
                     rstate["active_segment_id"] = seg_id
                     self._save_run_state_locked(run_id, art, rstate)
                     self._reactivate_mlflow_run_locked(run_id)
+                    prev_hb = self._heartbeats.get(run_id)
+                    if prev_hb and prev_hb.get("status") in ("finished", "failed", "stopped"):
+                        resumed_hb = {
+                            **prev_hb,
+                            "ts": time.time(),
+                            "status": "running",
+                            "segment_id": seg_id,
+                            "hostname": record.get("hostname") or prev_hb.get("hostname", ""),
+                            "host_type": record.get("host_type") or prev_hb.get("host_type", "unknown"),
+                        }
+                        self._heartbeats[run_id] = resumed_hb
+                        _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(resumed_hb, allow_nan=False) + "\n")
 
         self.publish_event("segment", {"run_id": run_id, "segment": record})
         return record
@@ -506,13 +582,26 @@ class MonitorStore:
             raise ValueError("metric row must be an object")
         row = dict(raw)
         steps_val = row.get("steps")
-        if isinstance(steps_val, bool) or not isinstance(steps_val, (int, float)) or not math.isfinite(steps_val) or steps_val < 0:
-            raise ValueError(f"metric row requires non-negative finite steps, got {steps_val!r}")
+        if (
+            isinstance(steps_val, bool)
+            or not isinstance(steps_val, (int, float))
+            or not math.isfinite(steps_val)
+            or steps_val < 0
+            or (isinstance(steps_val, float) and not steps_val.is_integer())
+        ):
+            raise ValueError(f"metric row requires non-negative integer steps, got {steps_val!r}")
         row["steps"] = int(steps_val)
-        upd_val = row.get("update")
-        if upd_val is not None:
-            if isinstance(upd_val, bool) or not isinstance(upd_val, (int, float)) or not math.isfinite(upd_val) or upd_val < 0:
-                raise ValueError(f"metric row update must be non-negative finite number, got {upd_val!r}")
+        if "update" in row:
+            upd_val = row["update"]
+            if (
+                upd_val is None
+                or isinstance(upd_val, bool)
+                or not isinstance(upd_val, (int, float))
+                or not math.isfinite(upd_val)
+                or upd_val < 0
+                or (isinstance(upd_val, float) and not upd_val.is_integer())
+            ):
+                raise ValueError(f"metric row update must be a non-negative integer, got {upd_val!r}")
             row["update"] = int(upd_val)
         for vkey in ("spammed_verbs", "buried_verbs"):
             v = row.get(vkey)
@@ -522,7 +611,7 @@ class MonitorStore:
         return row
 
     def record_metrics(self, run_id: str, rows: list[Mapping[str, Any]]) -> int:
-        """Validate and record update metrics into MLflow FIRST; keep latest progress monotonic by step."""
+        """Validate and record update metrics into MLflow FIRST; keep durable latest progress monotonic by step."""
         if not rows:
             return 0
         validated = [self._validate_metric_row(r) for r in rows]
@@ -560,18 +649,28 @@ class MonitorStore:
                                        float(sstats["win"]), ts_ms, step)
                             )
 
+            lm_file = art / "monitor" / "latest_metric.json"
+            disk_latest: dict[str, Any] | None = None
+            if lm_file.is_file():
+                try:
+                    disk_latest = json.loads(lm_file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    disk_latest = None
+            cur_latest = self._latest_metric.get(run_id) or disk_latest
+
             if not pending_rows:
+                # F-034: Reconcile durable latest_metric.json on duplicate retry if a previous write failed.
+                candidates = list(validated)
+                if isinstance(cur_latest, dict) and isinstance(cur_latest.get("steps"), (int, float)):
+                    candidates.append(cur_latest)
+                highest = max(candidates, key=lambda r: int(r.get("steps", 0)))
+                disk_step = int(disk_latest.get("steps", -1)) if isinstance(disk_latest, dict) and isinstance(disk_latest.get("steps"), (int, float)) else -1
+                if int(highest["steps"]) > disk_step:
+                    _atomic_write_text(lm_file, json.dumps(highest, allow_nan=False) + "\n")
+                    self._latest_metric[run_id] = highest
                 return 0
 
             # Determine the highest-step metric across existing + incoming rows so late/backfill batches never regress progress.
-            cur_latest = self._latest_metric.get(run_id)
-            if cur_latest is None:
-                lm_file = art / "monitor" / "latest_metric.json"
-                if lm_file.is_file():
-                    try:
-                        cur_latest = json.loads(lm_file.read_text(encoding="utf-8"))
-                    except (OSError, json.JSONDecodeError):
-                        cur_latest = None
             candidates = list(pending_rows)
             if isinstance(cur_latest, dict) and isinstance(cur_latest.get("steps"), (int, float)):
                 candidates.append(cur_latest)
@@ -581,21 +680,21 @@ class MonitorStore:
             for idx in range(0, len(ml_metrics), 900):
                 self.client.log_batch(run_id, metrics=ml_metrics[idx:idx + 900])
 
-            tags = [
-                RunTag("dst.latest_step", str(int(highest_row.get("steps", 0)))),
-                RunTag("dst.latest_update", str(int(highest_row.get("update", 0)))),
-            ]
+            tags = [RunTag("dst.latest_step", str(int(highest_row["steps"])))]
+            if highest_row.get("update") is not None:
+                tags.append(RunTag("dst.latest_update", str(int(highest_row["update"]))))
             if _is_finite_number(highest_row.get("samples_per_second")):
                 tags.append(RunTag("dst.latest_sps", f"{float(highest_row['samples_per_second']):.1f}"))
             self.client.log_batch(run_id, tags=tags)
 
-            # 2. Only AFTER MLflow accepts all writes, commit to cache & O(1) indexes.
+            # 2. Only AFTER MLflow accepts all writes, persist latest_metric.json and commit cache & O(1) indexes.
             cache_path = art / "monitor" / "metrics_cache.jsonl"
             for row in pending_rows:
                 _append_jsonl(cache_path, row)
+            _atomic_write_text(lm_file, json.dumps(highest_row, allow_nan=False) + "\n")
+            for row in pending_rows:
                 committed_steps.add(int(row["steps"]))
             self._latest_metric[run_id] = highest_row
-            _atomic_write_text(art / "monitor" / "latest_metric.json", json.dumps(highest_row, allow_nan=False) + "\n")
             added = len(pending_rows)
 
         self.publish_event("metrics", {"run_id": run_id, "added": added, "latest": highest_row})
@@ -610,12 +709,9 @@ class MonitorStore:
         expected_sha: str,
     ) -> str:
         """Copy an immutable snapshot into hub-owned write-once checkpoints/registered/ for Model Registry."""
-        src_name = Path(src_rel).name
-        if not _IMMUTABLE_CKPT_RE.match(src_name):
-            raise ValueError(
-                f"model registration requires an immutable best-step-<step>-<sha>.pt checkpoint, got {src_rel!r}"
-            )
-        src_abs = (art / src_rel).resolve()
+        safe_src = _validate_upload_artifact_path(src_rel, allow_hub_namespaces=True)
+        _verify_immutable_ckpt_identity(safe_src, expected_sha, expected_step=step)
+        src_abs = (art / safe_src).resolve()
         if art not in src_abs.parents or not src_abs.is_file():
             raise ValueError(f"checkpoint artifact missing: {src_rel!r}")
         reg_rel = f"checkpoints/registered/step-{int(step):09d}-{expected_sha[:16]}.pt"
@@ -624,12 +720,12 @@ class MonitorStore:
             raise ValueError("registered checkpoint escapes artifact root")
         reg_abs.parent.mkdir(parents=True, exist_ok=True)
         if reg_abs.is_file():
-            if sha256_file(reg_abs) != expected_sha:
+            if sha256_file(reg_abs, use_cache=False) != expected_sha:
                 raise ValueError(f"conflicting bytes at registered checkpoint {reg_rel!r}")
             return reg_rel
         tmp = reg_abs.with_suffix(".pt.tmp")
         shutil.copy2(src_abs, tmp)
-        if sha256_file(tmp) != expected_sha:
+        if sha256_file(tmp, use_cache=False) != expected_sha:
             tmp.unlink(missing_ok=True)
             raise ValueError(f"checkpoint bytes changed during registration copy: {src_rel!r}")
         tmp.replace(reg_abs)
@@ -668,21 +764,19 @@ class MonitorStore:
                 if art not in ckpt_abs.parents or not ckpt_abs.is_file():
                     raise ValueError(f"checkpoint artifact does not exist: {checkpoint_relpath!r}")
                 verified_ckpt_rel = safe_ckpt.as_posix()
-                verified_ckpt_sha = sha256_file(ckpt_abs)
-                if is_best and register_model and not (
-                    _IMMUTABLE_CKPT_RE.match(safe_ckpt.name)
-                    or (len(safe_ckpt.parts) == 3 and safe_ckpt.parts[1] == "registered")
-                ):
-                    raise ValueError(
-                        f"model registration requires an immutable best-step-<step>-<sha>.pt checkpoint, got {checkpoint_relpath!r}"
-                    )
+                verified_ckpt_sha = sha256_file(ckpt_abs, use_cache=False)
+                if not verified_ckpt_sha:
+                    raise ValueError(f"cannot hash checkpoint artifact: {checkpoint_relpath!r}")
+                if is_best and register_model:
+                    _verify_immutable_ckpt_identity(safe_ckpt, verified_ckpt_sha, expected_step=step)
 
-            # Canonical digest covers the COMPLETE immutable evaluation content.
+            norm_behavior = _normalize_behavior_text(behavior_text)
+            # Canonical digest covers the COMPLETE immutable evaluation content with canonical behavior_text.
             report_digest = _canonical_event_id({
                 "step": step,
                 "update": update,
                 "report": report,
-                "behavior_text": behavior_text,
+                "behavior_text": norm_behavior,
                 "is_best": bool(is_best),
             })
 
@@ -710,10 +804,17 @@ class MonitorStore:
             meta_path = eval_dir / "meta.json"
             meta: dict[str, Any] = {}
             if meta_path.is_file():
+                # F-012 / F-032: Never swallow OSError or corrupt JSON on existing meta.json; enforce persisted report_digest immediately!
+                raw_meta = meta_path.read_text(encoding="utf-8")
                 try:
-                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    meta = {}
+                    parsed_meta = json.loads(raw_meta)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"corrupt evaluation metadata at {meta_path.name}: {exc}") from exc
+                if not isinstance(parsed_meta, dict) or not parsed_meta.get("report_digest"):
+                    raise ValueError(f"invalid evaluation metadata structure at {meta_path.name}")
+                if parsed_meta["report_digest"] != report_digest:
+                    raise ValueError(f"conflicting evaluation report already persisted for step {step}")
+                meta = parsed_meta
 
             # Deduplicate only when report, checkpoint binding, metrics, AND requested registration are all satisfied.
             needs_registration = bool(is_best and register_model and eff_ckpt_rel and eff_ckpt_sha and existing_mv is None)
@@ -727,10 +828,10 @@ class MonitorStore:
                 return {"run_id": run_id, "eval": prev, "model_version": existing_mv, "deduplicated": True}
 
             ts_ms = int(meta.get("ts_ms") or int(time.time() * 1000))
-            if meta.get("report_digest") != report_digest:
+            if not meta:
                 _atomic_write_text(eval_dir / "report.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
-                if behavior_text is not None:
-                    _atomic_write_text(eval_dir / "behavior.txt", behavior_text)
+                if norm_behavior is not None:
+                    _atomic_write_text(eval_dir / "behavior.txt", norm_behavior + "\n")
                 meta = {"report_digest": report_digest, "ts_ms": ts_ms, "metrics_logged": False}
                 _atomic_write_text(meta_path, json.dumps(meta, sort_keys=True) + "\n")
 
@@ -890,6 +991,8 @@ class MonitorStore:
             rstate = self._load_run_state_locked(run_id, art)
             prev = self._heartbeats.get(run_id)
             hb_seg = hb.get("segment_id")
+            active_seg = rstate.get("active_segment_id")
+            active_seg_live = bool(active_seg and active_seg not in rstate["terminated_segments"])
 
             # Reject stale/out-of-order "running" heartbeats from terminated segments or older timestamps.
             if hb.get("status") == "running":
@@ -907,19 +1010,31 @@ class MonitorStore:
                     rstate["active_segment_id"] = hb_seg
                     self._save_run_state_locked(run_id, art, rstate)
                 self._reactivate_mlflow_run_locked(run_id)
+                self._heartbeats[run_id] = hb
+                _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
+            elif hb.get("status") in ("finished", "failed", "stopped"):
+                # F-033: Scope terminal transitions strictly to the owning active segment.
+                # A delayed terminal beat for an older segment OR an unsegmented backfill beat
+                # must NEVER terminate a newer active live segment!
+                if hb_seg and active_seg_live and hb_seg != active_seg:
+                    if hb_seg not in rstate["terminated_segments"]:
+                        rstate["terminated_segments"].append(hb_seg)
+                        self._save_run_state_locked(run_id, art, rstate)
+                    return prev or hb
+                if not hb_seg and active_seg_live:
+                    return prev or hb
 
-            self._heartbeats[run_id] = hb
-            _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
-            if hb.get("status") in ("finished", "failed", "stopped"):
-                term_seg = hb_seg or rstate.get("active_segment_id")
-                if term_seg and term_seg not in rstate["terminated_segments"]:
-                    rstate["terminated_segments"].append(term_seg)
-                    self._save_run_state_locked(run_id, art, rstate)
+                # F-005: Propagate MLflow set_terminated failures so transient DB errors return 503 and retry!
                 ml_status = {"finished": "FINISHED", "failed": "FAILED", "stopped": "KILLED"}[hb["status"]]
-                try:
-                    self.client.set_terminated(run_id, status=ml_status)
-                except MlflowException:
-                    pass
+                self.client.set_terminated(run_id, status=ml_status)
+                if hb_seg and hb_seg not in rstate["terminated_segments"]:
+                    rstate["terminated_segments"].append(hb_seg)
+                    self._save_run_state_locked(run_id, art, rstate)
+                self._heartbeats[run_id] = hb
+                _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
+            else:
+                self._heartbeats[run_id] = hb
+                _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
         self.publish_event("heartbeat", {"run_id": run_id, "heartbeat": hb})
         return hb
 
@@ -936,6 +1051,9 @@ class MonitorStore:
             raise ValueError(f"artifact exceeds {MAX_ARTIFACT_BYTES} byte limit ({len(data)} bytes)")
         safe = _validate_upload_artifact_path(rel_path, allow_hub_namespaces=False)
         incoming_sha = hashlib.sha256(data).hexdigest()
+        # F-037: Verify digest-shaped immutable checkpoint filenames actually match the uploaded bytes!
+        if safe.parts[0] == "checkpoints" and _IMMUTABLE_CKPT_RE.match(safe.name):
+            _verify_immutable_ckpt_identity(safe, incoming_sha)
         with self._lock:
             art = self.run_artifact_dir(run_id).resolve()
             dest = (art / safe).resolve()
@@ -943,7 +1061,7 @@ class MonitorStore:
                 raise ValueError(f"artifact path escapes run root: {rel_path!r}")
             # Immutable digest-named checkpoints are write-once (identical re-upload is idempotent; conflict is rejected).
             if safe.parts[0] == "checkpoints" and _IMMUTABLE_CKPT_RE.match(safe.name) and dest.is_file():
-                existing_sha = sha256_file(dest)
+                existing_sha = sha256_file(dest, use_cache=False)
                 if existing_sha == incoming_sha:
                     return {
                         "run_id": run_id,

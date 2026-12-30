@@ -67,6 +67,11 @@ def _validate_spool_item(item: Any) -> Mapping[str, Any]:
     elif kind == "artifact_file":
         if not isinstance(item.get("rel_path"), str) or not isinstance(item.get("local_path"), str):
             raise _MalformedSpoolError("artifact_file record missing rel_path/local_path")
+    # F-014: Reject nested NaN/Infinity (e.g. 1e400) before dispatch so outbound JSON serialization never loops.
+    try:
+        json.dumps(item, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise _MalformedSpoolError(f"non-serializable or non-finite JSON payload: {exc}") from exc
     return item
 
 
@@ -156,6 +161,7 @@ class TrainingReporter:
         start_update: int = 0,
         parent_run_id: str | None = None,
         parent_checkpoint: Path | None = None,
+        parent_checkpoint_sha256: str | None = None,
         auto_milestone_replays: bool = True,
         heartbeat_interval: float = 15.0,
     ):
@@ -187,6 +193,7 @@ class TrainingReporter:
         self._start_update = int(start_update)
         self._parent_run_id = parent_run_id
         self._parent_checkpoint = Path(parent_checkpoint) if parent_checkpoint else None
+        self._parent_checkpoint_sha256 = parent_checkpoint_sha256
         self._segment_id = uuid.uuid4().hex[:16]
 
         self._spool_path = self.out_dir / "tracker_spool.jsonl"
@@ -269,20 +276,22 @@ class TrainingReporter:
         except OSError as exc:
             self._record_error(f"spool write error: {exc}")
 
-    def _append_spool_durable(self, item: Mapping[str, Any]) -> None:
+    def _append_spool_durable(self, item: Mapping[str, Any]) -> bool:
         """Append a single record directly to tracker_spool.jsonl (safe even after sender thread exits)."""
         enriched = dict(item)
         enriched.setdefault("campaign", dict(self._campaign))
-        line = json.dumps(enriched, allow_nan=False) + "\n"
         try:
+            line = json.dumps(enriched, allow_nan=False) + "\n"
             with self._spool_lock:
                 with self._spool_path.open("a", encoding="utf-8") as f:
                     f.write(line)
                     f.flush()
                     os.fsync(f.fileno())
             self._wake.set()
-        except OSError as exc:
+            return True
+        except (OSError, TypeError, ValueError) as exc:
             self._record_error(f"durable spool write error: {exc}")
+            return False
 
     def _repair_truncated_spool_tail_locked(self) -> None:
         """Isolate any partial/unterminated trailing line left by a prior crash BEFORE appending new records."""
@@ -327,29 +336,36 @@ class TrainingReporter:
                 with self._replay_pending_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(dict(job), allow_nan=False) + "\n")
                     f.flush()
+                    os.fsync(f.fileno())
         except OSError as exc:
             self._record_error(f"persist replay job failed: {exc}")
 
-    def _remove_persisted_replay_job(self, job_id: str) -> None:
+    def _update_or_remove_persisted_replay_job(self, job_id: str, replacement: Mapping[str, Any] | None) -> None:
         try:
             with self._replay_file_lock:
                 if not self._replay_pending_path.is_file():
                     return
-                kept = []
+                kept: list[str] = []
                 for line in self._replay_pending_path.read_text(encoding="utf-8").splitlines():
                     if not line.strip():
                         continue
                     try:
                         rec = json.loads(line)
-                        if rec.get("job_id") != job_id:
+                        if rec.get("job_id") == job_id:
+                            if replacement is not None:
+                                kept.append(json.dumps(dict(replacement), allow_nan=False))
+                        else:
                             kept.append(line)
                     except json.JSONDecodeError:
                         continue
                 tmp = self._replay_pending_path.with_suffix(".jsonl.tmp")
-                tmp.write_text("\n".join(kept) + ("\n" if kept else ""), encoding="utf-8")
+                with tmp.open("w", encoding="utf-8") as f:
+                    f.write("\n".join(kept) + ("\n" if kept else ""))
+                    f.flush()
+                    os.fsync(f.fileno())
                 tmp.replace(self._replay_pending_path)
-        except OSError:
-            pass
+        except OSError as exc:
+            self._record_error(f"update pending replay job failed: {exc}")
 
     def _load_persisted_replay_jobs(self) -> list[dict[str, Any]]:
         try:
@@ -556,7 +572,9 @@ class TrainingReporter:
         # Expensive git/SHA-256/host probes run on the background thread, NEVER on the PPO thread.
         git_info = capture_git_lineage()
         digests = capture_dataset_digests(self.pool_options, self.eval_pool_options)
-        parent_sha = sha256_file(self._parent_checkpoint) if self._parent_checkpoint else None
+        parent_sha = self._parent_checkpoint_sha256 or (
+            sha256_file(self._parent_checkpoint, use_cache=False) if self._parent_checkpoint else None
+        )
         if (
             self._parent_checkpoint is not None
             and self._parent_checkpoint.name.startswith("resume-parent-")
@@ -808,14 +826,18 @@ class TrainingReporter:
             ckpt_snap = Path(job["ckpt_snap"])
             targets = list(job.get("targets") or [])
             campaign = dict(job.get("campaign") or self._campaign)
-            ckpt_sha = sha256_file(ckpt_snap) or ""
+            ckpt_sha = sha256_file(ckpt_snap, use_cache=False) or ""
             if not ckpt_snap.is_file() or not ckpt_sha:
-                self._remove_persisted_replay_job(job_id)
+                self._write_deadletter("milestone_replay_missing_checkpoint", job)
+                self._update_or_remove_persisted_replay_job(job_id, None)
                 continue
             out_replays = self.out_dir / "replays" / f"step-{step:09d}-{ckpt_sha[:8]}"
             out_replays.mkdir(parents=True, exist_ok=True)
+            remaining_targets: list[dict[str, Any]] = []
             for tgt in targets:
-                scen, seed = tgt["scenario"], int(tgt["seed"])
+                tgt_rec = dict(tgt)
+                attempts = int(tgt_rec.get("attempts", 0))
+                scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
                 cmd = [
                     sys.executable, "-m", "sim.native_train.record_replay",
                     "--checkpoint", str(ckpt_snap),
@@ -829,35 +851,52 @@ class TrainingReporter:
                     cmd.extend(["--data-dir", str(data_dir)])
                 if arena_bank:
                     cmd.extend(["--arena-bank", str(arena_bank)])
+                fail_reason: str | None = None
                 try:
                     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-                except (OSError, subprocess.SubprocessError):
-                    continue
-                if proc.returncode != 0:
-                    continue
+                    if proc.returncode != 0:
+                        fail_reason = f"record_replay rc={proc.returncode}"
+                except (OSError, subprocess.SubprocessError) as exc:
+                    fail_reason = f"record_replay error: {exc}"
+
                 rpath = out_replays / f"{scen}-{seed}.dstreplay"
                 spath = out_replays / f"{scen}-{seed}.rl.jsonl"
-                meta = {
-                    "scenario": scen, "seed": seed, "step": step,
-                    "checkpoint": ckpt_snap.name, "checkpoint_sha256": ckpt_sha,
-                    "reason": tgt.get("reason", "milestone"),
-                }
-                subdir = f"replays/step-{step:09d}-{ckpt_sha[:8]}"
-                # Write directly to durable spool so late replay results are NEVER dropped after sender exit.
-                if spath.is_file():
-                    self._append_spool_durable({
+                if fail_reason is None and (not rpath.is_file() or not spath.is_file()):
+                    fail_reason = f"record_replay missing output pair for {scen}-{seed}"
+
+                if fail_reason is None:
+                    meta = {
+                        "scenario": scen, "seed": seed, "step": step,
+                        "checkpoint": ckpt_snap.name, "checkpoint_sha256": ckpt_sha,
+                        "reason": tgt_rec.get("reason", "milestone"),
+                    }
+                    subdir = f"replays/step-{step:09d}-{ckpt_sha[:8]}"
+                    ok_s = self._append_spool_durable({
                         "kind": "artifact_file",
                         "campaign": campaign,
                         "rel_path": f"{subdir}/{spath.name}",
                         "local_path": str(spath.resolve()),
                         "metadata": meta,
                     })
-                if rpath.is_file():
-                    self._append_spool_durable({
+                    ok_r = ok_s and self._append_spool_durable({
                         "kind": "artifact_file",
                         "campaign": campaign,
                         "rel_path": f"{subdir}/{rpath.name}",
                         "local_path": str(rpath.resolve()),
                         "metadata": meta,
                     })
-            self._remove_persisted_replay_job(job_id)
+                    if not ok_r:
+                        fail_reason = "durable spool append failed for milestone replay"
+
+                if fail_reason is not None:
+                    tgt_rec["attempts"] = attempts + 1
+                    tgt_rec["last_error"] = fail_reason
+                    if tgt_rec["attempts"] >= 3:
+                        self._write_deadletter(f"milestone_replay_exhausted: {fail_reason}", {"job_id": job_id, "target": tgt_rec})
+                    else:
+                        remaining_targets.append(tgt_rec)
+
+            if remaining_targets:
+                self._update_or_remove_persisted_replay_job(job_id, {**job, "targets": remaining_targets})
+            else:
+                self._update_or_remove_persisted_replay_job(job_id, None)

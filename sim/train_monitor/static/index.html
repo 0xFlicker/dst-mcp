@@ -292,6 +292,9 @@ const state = {
   refreshInFlight: false,
   refreshQueued: false,
   runLoadGen: {},
+  selectRunGen: 0,
+  scRunGen: 0,
+  scCmpGen: 0,
   scorecardGen: 0,
   replaysGen: 0,
   jobsGen: 0,
@@ -524,9 +527,9 @@ function renderFleet() {
 }
 
 async function selectRun(runId) {
+  const gen = ++state.selectRunGen;
   state.selectedRunId = runId;
   state.overlayIds.add(runId);
-  await ensureLoaded([runId]);
   renderFleet();
   const scRun = document.getElementById('scRunSel');
   if (scRun.value !== runId) {
@@ -534,8 +537,11 @@ async function selectRun(runId) {
     state.scSelectedRun = runId;
     state.scSelectedStep = null;
   }
+  await ensureLoaded([runId]);
+  if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
   renderCharts();
   await loadScorecardEvals();
+  if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
   renderLineage();
 }
 
@@ -705,9 +711,11 @@ function renderCharts() {
 
 // ----- 55-Scenario Behavior Runner Scorecard (step-matched PFSP/EMA & bound checkpoint) -----
 async function loadScorecardEvals() {
+  const gen = ++state.scRunGen;
   const rid = document.getElementById('scRunSel').value || state.selectedRunId;
   if (!rid) return;
   await ensureLoaded([rid]);
+  if (gen !== state.scRunGen || (document.getElementById('scRunSel').value || state.selectedRunId) !== rid) return;
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
   const sel = document.getElementById('scEvalSel');
   const prevStep = (state.scSelectedRun === rid) ? (state.scSelectedStep || sel.value) : null;
@@ -724,10 +732,12 @@ async function loadScorecardEvals() {
 }
 
 async function loadCompareEvals() {
+  const gen = ++state.scCmpGen;
   const rid = document.getElementById('scCmpRunSel').value;
   const sel = document.getElementById('scCmpEvalSel');
   if (!rid) { sel.replaceChildren(h('option', { value: '' }, '-')); await renderScorecard(); return; }
   await ensureLoaded([rid]);
+  if (gen !== state.scCmpGen || document.getElementById('scCmpRunSel').value !== rid) return;
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
   const prev = sel.value;
   sel.replaceChildren(...evals.map(e =>
@@ -761,17 +771,27 @@ async function renderScorecard() {
     tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'No validation report available')));
     return;
   }
+  // F-022: Immediately invalidate previous scorecard rows/buttons before awaiting so stale Record callbacks cannot fire.
+  tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'Loading evaluation report...')));
   const stepNum = Number(step);
   const evalEntry = (state.detailByRun[rid]?.evals || []).find(e => Number(e.step) === stepNum) || {};
   const cmpEntry = (cmpRid && cmpStep)
     ? ((state.detailByRun[cmpRid]?.evals || []).find(e => Number(e.step) === Number(cmpStep)) || {})
     : {};
-  const rep = await getEval(rid, step, evalEntry.report_digest || evalEntry.eval_digest || '');
-  if (gen !== state.scorecardGen) return;
-  const cmpRep = (cmpRid && cmpStep)
-    ? await getEval(cmpRid, cmpStep, cmpEntry.report_digest || cmpEntry.eval_digest || '')
-    : null;
-  if (gen !== state.scorecardGen) return;
+  let rep, cmpRep = null;
+  try {
+    rep = await getEval(rid, step, evalEntry.report_digest || evalEntry.eval_digest || '');
+    if (gen !== state.scorecardGen) return;
+    if (cmpRid && cmpStep) {
+      cmpRep = await getEval(cmpRid, cmpStep, cmpEntry.report_digest || cmpEntry.eval_digest || '');
+      if (gen !== state.scorecardGen) return;
+    }
+  } catch (err) {
+    if (gen === state.scorecardGen) {
+      tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, className: 'fail', style: 'text-align:center;' }, `Failed to load report: ${err.message || err}`)));
+    }
+    return;
+  }
   if (
     document.getElementById('scRunSel').value !== rid ||
     document.getElementById('scEvalSel').value !== step ||
@@ -843,7 +863,7 @@ async function renderScorecard() {
       className: 'btn sm',
       disabled: !boundCkpt,
       title: boundCkpt ? `Record with ${boundCkpt}` : 'No verified checkpoint saved for this historical eval step',
-      onClick: () => quickRecord(rid, boundCkpt, r.scenario, r.worst_seed),
+      onClick: () => quickRecord(rid, step, boundCkpt, r.scenario, r.worst_seed),
     }, 'Record');
     return h('tr', null,
       h('td', { style: 'font-family:var(--mono);' }, r.scenario),
@@ -864,8 +884,9 @@ async function renderScorecard() {
   tbody.replaceChildren(...trNodes);
 }
 
-async function quickRecord(runId, checkpointRef, scenario, seed) {
+async function quickRecord(runId, expectedStep, checkpointRef, scenario, seed) {
   if (!checkpointRef) return;
+  if (document.getElementById('scRunSel').value !== runId || document.getElementById('scEvalSel').value !== String(expectedStep)) return;
   document.getElementById('recRunSel').value = runId;
   document.getElementById('recCkpt').value = checkpointRef;
   document.getElementById('recScenario').value = scenario;

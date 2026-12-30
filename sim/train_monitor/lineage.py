@@ -78,27 +78,33 @@ def classify_stage(
     return "full"
 
 
-def sha256_file(path: str | Path | None) -> str | None:
-    """Compute SHA-256 hex digest of a file, cached by (path, size, mtime_ns)."""
+def sha256_file(path: str | Path | None, *, use_cache: bool = True) -> str | None:
+    """Compute SHA-256 hex digest of a file (optionally cached by resolved path, size, mtime_ns)."""
     if not path:
         return None
     p = Path(path).expanduser()
     if not p.is_file():
         return None
+    key: tuple[str, int, int] | None = None
+    if use_cache:
+        try:
+            st = p.stat()
+            key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
+            cached = _SHA_CACHE.get(key)
+            if cached is not None:
+                return cached
+        except OSError:
+            return None
+    h = hashlib.sha256()
     try:
-        st = p.stat()
+        with p.open("rb") as f:
+            while chunk := f.read(1024 * 1024):
+                h.update(chunk)
     except OSError:
         return None
-    key = (str(p.resolve()), st.st_size, st.st_mtime_ns)
-    cached = _SHA_CACHE.get(key)
-    if cached is not None:
-        return cached
-    h = hashlib.sha256()
-    with p.open("rb") as f:
-        while chunk := f.read(1024 * 1024):
-            h.update(chunk)
     digest = h.hexdigest()
-    _SHA_CACHE[key] = digest
+    if use_cache and key is not None:
+        _SHA_CACHE[key] = digest
     return digest
 
 

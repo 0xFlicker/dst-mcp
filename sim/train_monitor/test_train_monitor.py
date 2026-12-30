@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -211,26 +212,57 @@ class TrainMonitorTests(unittest.TestCase):
         listed_a = {r["run_id"]: r for r in self.store.list_runs()}[rid]
         self.assertEqual(listed_a["steps"], 100)
 
-        # F-028: Malformed metric field rejected on ingest.
+        # F-028: Malformed metric fields (non-list verbs, explicit update:null) rejected on ingest.
         with self.assertRaises(ValueError):
             self.store.record_metrics(rid, [{"steps": 150, "spammed_verbs": 123}])
+        with self.assertRaises(ValueError):
+            self.store.record_metrics(rid, [{"steps": 150, "update": None}])
 
-        # F-012 / F-025 / F-032: Segment dedup, immutable checkpoint write-once, partial eval retry, and late registration.
+        # F-034: Reconcile missing/stale latest_metric.json on duplicate retry!
+        lm_path = self.store.run_artifact_dir(rid) / "monitor" / "latest_metric.json"
+        lm_path.unlink()
+        self.assertEqual(self.store.record_metrics(rid, [{"steps": 100, "update": 1, "actor_loss": -0.05}]), 0)
+        self.assertTrue(lm_path.is_file())
+        self.assertEqual(json.loads(lm_path.read_text(encoding="utf-8"))["steps"], 100)
+
+        # F-012 / F-025 / F-032 / F-037 / F-038: Segment dedup + provenance enrichment, immutable checkpoint identity.
         s1 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
         s2 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
         self.assertEqual(s1["segment_idx"], s2["segment_idx"])
+        # F-038: Enrich missing dataset provenance on repeat segment; reject conflicting digest.
+        s3 = self.store.record_segment(rid, {
+            "segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111",
+            "dataset_digests": {"train_bin_sha256": "aaa111"},
+        })
+        self.assertEqual(s3["dataset_digests"]["train_bin_sha256"], "aaa111")
+        with self.assertRaises(ValueError):
+            self.store.record_segment(rid, {
+                "segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111",
+                "dataset_digests": {"train_bin_sha256": "bbb222"},
+            })
         self.assertEqual(len(self.store.get_run_detail(rid)["segments"]), 1)
 
         # Eval without checkpoint must NOT register a bare directory as a Model Version.
         ev_no_ckpt = self.store.record_eval(rid, step=100, update=1, report=_sample_report(), is_best=True)
         self.assertIsNone(ev_no_ckpt["model_version"])
 
-        # F-025: Immutable snapshot re-upload is idempotent for identical bytes and rejected for conflicting bytes.
-        snap_rel = "checkpoints/best-step-000000200-deadbeef.pt"
-        self.store.store_artifact(rid, snap_rel, b"WEIGHTS_200")
-        self.assertTrue(self.store.store_artifact(rid, snap_rel, b"WEIGHTS_200").get("deduplicated"))
+        # F-025 / F-037: Digest-shaped immutable snapshot MUST match its real SHA-256 prefix & step!
+        weights_200 = b"WEIGHTS_200"
+        sha_200 = hashlib.sha256(weights_200).hexdigest()
+        snap_rel = f"checkpoints/best-step-000000200-{sha_200[:8]}.pt"
+        # Mismatched hex prefix rejected on upload!
+        with self.assertRaises(ValueError):
+            self.store.store_artifact(rid, "checkpoints/best-step-000000200-deadbeef.pt", weights_200)
+        self.store.store_artifact(rid, snap_rel, weights_200)
+        self.assertTrue(self.store.store_artifact(rid, snap_rel, weights_200).get("deduplicated"))
         with self.assertRaises(ValueError):
             self.store.store_artifact(rid, snap_rel, b"TAMPERED_200")
+        # Step mismatch (step 200 snapshot registered under eval step 250) rejected!
+        with self.assertRaises(ValueError):
+            self.store.record_eval(
+                rid, step=250, update=2, report=_sample_report(), is_best=True,
+                checkpoint_relpath=snap_rel, register_model=True,
+            )
 
         # F-025: Mutable best.pt cannot be registered as a Model Version.
         self.store.store_artifact(rid, "checkpoints/best.pt", b"MUTABLE")
@@ -240,9 +272,9 @@ class TrainMonitorTests(unittest.TestCase):
                 checkpoint_relpath="checkpoints/best.pt", register_model=True,
             )
 
-        # F-032: Recording with register_model=False then retrying with register_model=True registers without re-logging metrics!
+        # F-032 / F-035: Canonical behavior_text ignores trailing newline; register_model=False -> True registers without duplicate metrics!
         ev_unreg = self.store.record_eval(
-            rid, step=200, update=2, report=_sample_report(), is_best=True,
+            rid, step=200, update=2, report=_sample_report(), behavior_text="table_body", is_best=True,
             checkpoint_relpath=snap_rel, register_model=False,
         )
         self.assertIsNone(ev_unreg["model_version"])
@@ -250,22 +282,22 @@ class TrainMonitorTests(unittest.TestCase):
         with patch.object(self.store.client, "create_model_version", side_effect=RuntimeError("registry busy")):
             with self.assertRaises(RuntimeError):
                 self.store.record_eval(
-                    rid, step=200, update=2, report=_sample_report(), is_best=True,
+                    rid, step=200, update=2, report=_sample_report(), behavior_text="table_body\n", is_best=True,
                     checkpoint_relpath=snap_rel, register_model=True,
                 )
         ev1 = self.store.record_eval(
-            rid, step=200, update=2, report=_sample_report(), is_best=True,
+            rid, step=200, update=2, report=_sample_report(), behavior_text="table_body\n", is_best=True,
             checkpoint_relpath=snap_rel, register_model=True,
         )
         ev2 = self.store.record_eval(
-            rid, step=200, update=2, report=_sample_report(), is_best=True,
+            rid, step=200, update=2, report=_sample_report(), behavior_text="table_body", is_best=True,
             checkpoint_relpath=snap_rel, register_model=True,
         )
         self.assertIsNotNone(ev1["model_version"])
         self.assertIn("checkpoints/registered/", ev1["model_version"]["source"])
         self.assertTrue(ev2.get("deduplicated"))
         self.assertEqual(len(self.store.client.get_metric_history(rid, "val/win_rate")), 2)  # step 100 and step 200 once each
-        # F-032: Conflicting report for existing step is rejected.
+        # F-032: Conflicting report for existing step is rejected even against meta.json before index commit.
         with self.assertRaises(ValueError):
             self.store.record_eval(rid, step=200, update=2, report=_sample_report(0.99), is_best=True)
 
@@ -274,12 +306,18 @@ class TrainMonitorTests(unittest.TestCase):
         self.store.promote_model_alias(models[0]["name"], ev1["model_version"]["version"], "champion")
         self.assertEqual(self.store.list_models()[0]["aliases"]["champion"], ev1["model_version"]["version"])
 
-        # F-033: Terminated run reactivates in MLflow on new live segment; stale heartbeat from old segment ignored.
+        # F-033: Terminated run reactivates in MLflow AND list_runs on new live segment; delayed terminal beat
+        # for old segment OR unsegmented backfill beat MUST NOT terminate the active resumed segment!
         self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-abc", "steps": 200})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
         self.store.record_heartbeat(rid, {"status": "running", "segment_id": "seg-abc", "steps": 180})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
         self.store.record_segment(rid, {"segment_id": "seg-resumed", "start_step": 200, "git_sha": "2222222", "provenance": "live"})
+        self.assertEqual(self.store.get_run_detail(rid)["status"], "running")
+        self.assertEqual({r["run_id"]: r for r in self.store.list_runs()}[rid]["status"], "running")
+        # Stale terminal beat for old seg-abc AND unsegmented backfill beat must NOT terminate seg-resumed!
+        self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-abc", "steps": 200})
+        self.store.record_heartbeat(rid, {"status": "finished", "steps": 200})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "running")
 
     def test_f006_f007_two_listener_guards_size_limits_and_csrf(self):
@@ -307,9 +345,19 @@ class TrainMonitorTests(unittest.TestCase):
             ic.post(f"/ingest/v1/runs/{rid}/metrics", headers=hdrs, json={"rows": [{"steps": 1, "spammed_verbs": 99}]}).status_code,
             400,
         )
+        self.assertEqual(
+            ic.post(f"/ingest/v1/runs/{rid}/metrics", headers=hdrs, json={"rows": [{"steps": 1, "update": None}]}).status_code,
+            400,
+        )
         with patch.object(self.store.client, "log_batch", side_effect=RuntimeError("sqlite busy")):
             self.assertEqual(
                 ic.post(f"/ingest/v1/runs/{rid}/metrics", headers=hdrs, json={"rows": [{"steps": 1, "actor_loss": -0.1}]}).status_code,
+                503,
+            )
+        # F-005: Transient set_terminated failure returns 503 instead of swallowing!
+        with patch.object(self.store.client, "set_terminated", side_effect=RuntimeError("sqlite locked")):
+            self.assertEqual(
+                ic.post(f"/ingest/v1/runs/{rid}/heartbeat", headers=hdrs, json={"heartbeat": {"status": "finished"}}).status_code,
                 503,
             )
 
@@ -393,6 +441,7 @@ class TrainMonitorTests(unittest.TestCase):
                 "local_path": str(best_pt),
             }) + "\n")
             f.write(json.dumps({"kind": "metrics"}) + "\n")  # missing campaign & row
+            f.write('{"kind":"metrics","campaign":{"experiment":"exp-snap","run_key":"snap_a"},"row":{"steps":999,"actor_loss":1e400}}\n')  # F-014 non-finite float!
             f.write('{"kind":"metrics","truncated_no_newline":true')  # truncated tail without \n
 
         with _InProcessIngestTransport(ingest_app) as srv:
@@ -434,6 +483,20 @@ class TrainMonitorTests(unittest.TestCase):
                 train_ppo(cfg)
         live_run = next(r for r in self.store.list_runs() if r["run_key"] == "ppo_live_full")
         self.assertEqual(live_run["stage"], "full")
+        # F-035: Backfilling the live PPO output directory succeeds cleanly (behavior.txt trailing newline normalized)!
+        bf = import_run_local(self.store, self.root / "ppo_live", experiment="ppo-e2e", run_key="ppo_live_full")
+        self.assertEqual(bf["run_id"], live_run["run_id"])
+        # F-036: Resuming train_ppo with tracking DISABLED does NOT leak .tracker_snapshots/resume-parent-*.pt!
+        no_track_dir = self.root / "ppo_no_track"
+        cfg_nt = PPOConfig(
+            shard="overworld", stage="full", num_envs=2, total_steps=16, rollout_len=4, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=2, eval_episodes=1, eval_steps=3,
+            eval_telemetry=False, device="cpu", out_dir=no_track_dir, model=small,
+            resume=self.root / "ppo_live" / "latest.pt",
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            train_ppo(cfg_nt)
+        self.assertFalse((no_track_dir / ".tracker_snapshots").exists())
 
     def test_f016_f017_f018_backfill_provenance_checkpoints_and_replays(self):
         run_dir = self.root / "hist_run"
@@ -584,7 +647,10 @@ function makeEl(tag, id) {
     setAttribute(k, v) { this[k] = v; },
     addEventListener(ev, fn) { this.listeners[ev] = fn; },
     appendChild(c) { this.children.push(c); return c; },
-    replaceChildren(...cs) { this.children = cs; },
+    replaceChildren(...cs) {
+      this.children = cs;
+      if (this.id && this.id.endsWith('Sel')) this.value = cs.length ? String(cs[0].value ?? '') : '';
+    },
     classList: { add(){}, remove(){} },
   };
   if (id) elements[id] = el;
@@ -634,6 +700,38 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
   const btnTitle = rows[0].children[12].children[0].title;
   if (scenText !== 'scen_200') throw new Error('stale scenario rendered: ' + scenText);
   if (!btnTitle.includes('step-200.pt')) throw new Error('stale checkpoint bound: ' + btnTitle);
+
+  // F-021: Reverse-order loadScorecardEvals (run B resolves before run A -> run B's steps stay displayed).
+  elements['scRunSel'].value = 'rA';
+  const lA = loadScorecardEvals();
+  elements['scRunSel'].value = 'rB';
+  const lB = loadScorecardEvals();
+  pending['/monitor/api/runs/rB/metrics']({ ok: true, json: async () => ({ rows: [] }) });
+  pending['/monitor/api/runs/rB']({ ok: true, json: async () => ({ evals: [{ step: 500, report_digest: 'db', overall: { win_rate: 0.8 } }] }) });
+  await new Promise(r => setTimeout(r, 0));
+  pending['/monitor/api/runs/rB/evals/500']({ ok: true, json: async () => mkRep('scen_B', 0.8) });
+  await lB;
+  pending['/monitor/api/runs/rA/metrics']({ ok: true, json: async () => ({ rows: [] }) });
+  pending['/monitor/api/runs/rA']({ ok: true, json: async () => ({ evals: [{ step: 100, report_digest: 'da', overall: { win_rate: 0.2 } }] }) });
+  await lA;
+  if (state.scSelectedRun !== 'rB') throw new Error('stale run overwrote scSelectedRun: ' + state.scSelectedRun);
+  if (elements['scEvalSel'].children.length !== 1 || elements['scEvalSel'].children[0].value !== '500') {
+    throw new Error('stale run overwrote scEvalSel options');
+  }
+
+  // F-022: Failed fetch clears previous rows and displays error state (no stale Record buttons left behind).
+  elements['scRunSel'].value = 'rB';
+  elements['scEvalSel'].value = '999';
+  const pErr = renderScorecard();
+  // Immediately after starting renderScorecard, previous rows must already be replaced with Loading placeholder.
+  if (elements['scTbody'].children[0].children[0].children[0].text !== 'Loading evaluation report...') {
+    throw new Error('old rows were not immediately cleared during loading');
+  }
+  pending['/monitor/api/runs/rB/evals/999']({ ok: false, status: 500, text: async () => 'boom' });
+  await pErr;
+  if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load report')) {
+    throw new Error('expected error row after failed eval fetch');
+  }
   console.log('OK_SCORECARD_RACE');
 })().catch(e => { console.error(e); process.exit(1); });
 """
