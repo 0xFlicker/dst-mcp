@@ -76,9 +76,10 @@ def build_report(episodes, census, standoff, *, spec, worst_k=3, label="validati
     for name in sorted({ep["scenario"] for ep in episodes}):
         group = [e for e in episodes if e["scenario"] == name]
         stats = _summarize(group)
-        wins, hits = TIER_TARGETS[name]
+        wins, hits = TIER_TARGETS.get(name, (None, None))
         stats.update(target_win_rate=wins, target_avg_hits=hits,
-                     win_pass=stats["win_rate"] >= wins, hits_pass=stats["avg_hits_taken"] <= hits)
+                     win_pass=wins is not None and stats["win_rate"] >= wins,
+                     hits_pass=hits is not None and stats["avg_hits_taken"] <= hits)
         stats["passed"] = stats["win_pass"] and stats["hits_pass"] and not stats["truncated"]
         tiers[name] = stats
         worst[name] = sorted(group, key=lambda e: (
@@ -120,6 +121,10 @@ def format_behavior_runner_report(report):
         "  Scenario                 Win / target   HP drops / limit   Cut short   Gate",
     ]
     for name, t in report["tiers"].items():
+        if t["target_win_rate"] is None:
+            lines.append(f"  {name:22} {t['win_rate']:6.1%} /    —   {t['avg_hits_taken']:7.2f} /    —     "
+                         f"{t['truncated']:6}      [UNRATED]")
+            continue
         lines.append(f"  {name:22} {t['win_rate']:6.1%} / {t['target_win_rate']:4.0%}  "
                      f"{t['avg_hits_taken']:7.2f} / {t['target_avg_hits']:4.1f}     "
                      f"{t['truncated']:6}      [{badge(t['passed'])}]")

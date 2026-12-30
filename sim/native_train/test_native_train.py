@@ -19,7 +19,7 @@ from . import env, truth_gate
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (DstNativePool, MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec,
                   library_path, validate_actions, validate_masks)
-from .eval import episode_outcome, evaluate_policy, main as eval_main
+from .eval import episode_outcome, evaluate_policy, main as eval_main, validation_configs
 from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConfig,
                     PrivilegedCriticNet, _run_gru_with_resets, configure_torch_fast,
                     klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
@@ -629,6 +629,35 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(episode_outcome(SCENARIOS[0], 900, 0), "survived")
         self.assertEqual(episode_outcome(SCENARIOS[0], 10, 0), "unknown")
         self.assertEqual(episode_outcome(SCENARIOS[0], 900, -5.1), "death")
+
+    def test_real_lua_validation_configs(self):
+        options = dict(scenario_mix=["spider_combat", "ow_tallbird_night", "spider_combat"],
+                       max_episode_steps=1300)
+        configs = validation_configs("all", 2, 1000000, True, options)
+        self.assertEqual([c.spec.name for c in configs], ["spider_combat", "ow_tallbird_night"])
+        for config in configs:
+            self.assertEqual(config.options["scenario_mix"], [config.spec.name])
+            self.assertEqual(config.options["max_episode_steps"], 1300)
+        caves, = validation_configs("all", 2, 1000000, True, {"shard": "caves"})
+        self.assertEqual((caves.spec.shard, caves.spec.name), ("caves", "caves_mix"))
+
+    def test_actor_only_checkpoint(self):
+        path = self.root / "actor-only.pt"
+        model = DstNativeV1ActorCritic()
+        save_checkpoint(path, model, training_state={"steps": 12})
+        loaded, state = load_checkpoint(path, load_critic=False)
+        self.assertIsNone(loaded.critic)
+        self.assertEqual(state["steps"], 12)
+        for a, b in zip(model.actor.parameters(), loaded.actor.parameters()):
+            torch.testing.assert_close(a, b)
+
+    def test_real_lua_terminal_classification(self):
+        for reward, expected in [(-3., "death"), (-2.2, "death"), (2.2, "victory"),
+                                 (3., "victory"), (4., "victory"), (-1., "timeout")]:
+            self.assertEqual(episode_outcome(SCENARIOS[1], 675, reward, real_lua=True), expected)
+        self.assertEqual(episode_outcome(SCENARIOS[0], 15, -.1, real_lua=True), "survived")
+        self.assertEqual(episode_outcome(SCENARIOS[0], 15, 3., real_lua=True), "victory")
+        self.assertEqual(episode_outcome(SCENARIOS[1], 15, 3.), "unknown")
 
     def test_viewer_sidecar_units_masks_and_order(self):
         with DstNativePool(num_envs=1, scenario=0) as pool:

@@ -26,6 +26,9 @@ use crate::{
     TaskMode, ZeroCheatView,
 };
 
+mod record;
+pub use record::RecordPolicy;
+
 const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 const SIDE: u32 = 24;
 
@@ -1533,12 +1536,25 @@ impl RealLuaEnv {
     }
 
     pub fn step(&mut self, action: NativeAction) -> Result<(f32, bool), RlError> {
+        let result = self.step_episode(action, |_| Ok(()))?;
+        if result.1 {
+            self.reset(None)?;
+        }
+        Ok(result)
+    }
+
+    fn step_episode(
+        &mut self,
+        action: NativeAction,
+        mut capture: impl FnMut(&Simulation) -> Result<(), RlError>,
+    ) -> Result<(f32, bool), RlError> {
         for rpc in translate_native_action(&action, &self.delivered)? {
             self.rpc.enqueue(self.sim.tick() - self.start_tick, rpc);
         }
         let delayed = self.ring.delay_ticks() > 0;
         for _ in 0..self.ticks_per_step() {
             self.tick()?;
+            capture(&self.sim)?;
             if delayed {
                 let view = self.snapshot()?;
                 self.ring.push(view.tick, view);
@@ -1567,9 +1583,7 @@ impl RealLuaEnv {
         if !reward.is_finite() {
             return Err(RlError::Sim("non-finite reward".into()));
         }
-        if done {
-            self.reset(None)?;
-        } else {
+        if !done {
             self.delivered = if delayed {
                 self.ring
                     .read_at(self.sim.tick() - self.start_tick)

@@ -2728,6 +2728,57 @@ fn test_native_v1_real_dst_7_trap_fixes_2tier_aggro_molehat_and_zero_ground_fuel
 }
 
 #[test]
+fn record_policy_protocol_and_replay_alignment() {
+    use std::process::{Command, Stdio};
+    let Some(zip) = find_scripts_zip() else {
+        skip_or_fail_live("policy recording requires scripts.zip");
+        return;
+    };
+    let dir = OwnedTempDir::create_unique("dst_rl_policy");
+    let replay = dir.path().join("episode.dstreplay");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dst-sim-cli"))
+        .args(["record-policy", "--scenario", "spider_combat", "--max-steps", "2",
+               "--checkpoint-step", "123", "--scripts-zip"])
+        .arg(zip)
+        .arg("--replay")
+        .arg(&replay)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stop = serde_json::json!({
+        "move_dir":0, "verb":0, "arg1":0, "arg2":0, "value":0.25,
+        "entropy":0.0, "log_prob":0.0, "move_probs":[1,0,0,0,0,0,0,0,0],
+        "verb_probs":[1,0,0,0,0,0,0,0,0],
+    });
+    writeln!(child.stdin.take().unwrap(), "{stop}\n{stop}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let parse = |line: &str| serde_json::from_str::<serde_json::Value>(line).unwrap();
+    let lines: Vec<_> = std::str::from_utf8(&output.stdout).unwrap().lines().map(parse).collect();
+    assert_eq!(lines.len(), 3);
+    for (i, obs) in lines[..2].iter().enumerate() {
+        assert_eq!(obs["type"], "obs");
+        assert_eq!(obs["tick"], 2 * i);
+        for (key, n) in [("obs", 2313), ("ids", 120), ("masks", 2250)] {
+            assert_eq!(obs[key].as_array().unwrap().len(), n);
+        }
+    }
+    assert_eq!(lines[2]["outcome"], "truncated");
+    let mut reader = ReplayReader::open(&replay).unwrap();
+    assert_eq!(reader.meta().checkpoint_step, Some(123));
+    assert_eq!(reader.total_ticks(), 5);
+    let frame = reader.frame_at(2).unwrap();
+    let snap = frame.rl_step.as_ref().unwrap();
+    assert!(frame.entities.iter().any(|e| e.slot == Some(0)));
+    let text = std::fs::read_to_string(replay.with_extension("rl.jsonl")).unwrap();
+    let row = parse(text.lines().nth(2).unwrap());
+    assert_eq!(row["tick"], 2);
+    assert_eq!(row["policy"]["value"], 0.25);
+    assert_eq!(row["policy"]["reward"].as_f64().unwrap() as f32, snap.reward);
+}
+
+#[test]
 fn test_native_v1_real_sim_trial_and_replay_export() {
     let Some(zip_path) = find_scripts_zip() else {
         skip_or_fail_live("native_v1 real sim trial: scripts.zip not found");
@@ -2786,6 +2837,10 @@ fn test_native_v1_real_sim_trial_and_replay_export() {
 
     let mut reader = ReplayReader::open(&replay_out).unwrap();
     assert_eq!(reader.total_ticks(), 60);
+    let first = reader.frame_by_index(0).unwrap();
+    assert!(first.rl_step.is_some());
+    assert!(first.entities.iter().any(|e| e.slot.is_some()));
+    assert!(reader.frame_by_index(1).unwrap().rl_step.is_none());
     let (_t0, t1) = reader.tick_range().unwrap();
     assert!(reader.frame_at(t1).unwrap().player.is_some());
 }

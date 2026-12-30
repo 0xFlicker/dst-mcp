@@ -591,7 +591,8 @@ def load_actor(path, device="cpu", *, expected_config=None) -> DstNativeV1Actor:
     return actor.to(device).eval()
 
 
-def load_checkpoint(path, device="cpu", *, model=None, actor_opt=None, critic_opt=None, expected_config=None):
+def load_checkpoint(path, device="cpu", *, model=None, actor_opt=None, critic_opt=None, expected_config=None,
+                    load_critic=True):
     """Return (model, training_state). To restore optimizers pass their bound model."""
     if model is None and (actor_opt is not None or critic_opt is not None):
         raise ValueError("optimizer restore requires the model bound to those optimizers")
@@ -601,7 +602,12 @@ def load_checkpoint(path, device="cpu", *, model=None, actor_opt=None, critic_op
     if model.config != config:
         raise ValueError("model and checkpoint architecture mismatch")
     model.actor.load_state_dict(data["actor_state_dict"], strict=True)
-    model.critic.load_state_dict(data["critic_state_dict"], strict=True)
+    if load_critic:
+        model.critic.load_state_dict(data["critic_state_dict"], strict=True)
+    elif critic_opt is not None:
+        raise ValueError("critic optimizer requires load_critic=True")
+    else:
+        model.critic = None
     model.aux_heads.load_state_dict(data["aux_state_dict"], strict=True)
     model.to(device)
     for key, optimizer in (("actor_opt", actor_opt), ("critic_opt", critic_opt)):

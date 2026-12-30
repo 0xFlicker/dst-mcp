@@ -26,6 +26,21 @@ Live expedition trials are **closed cleanly** (`0` DST servers, `0` Steam client
    - Implement the locked §7.2 9-verb autoregressive pointer-head PPO architecture upgraded with SwiGLU + QK-Norm + pairwise 2D relative spatial bias + circular ray Conv1d + fused reset-span GRU BPTT + Gumbel-Max sampling + Asymmetric Privileged HL-Gauss Critic + aux physics heads + dual-level PFSP/PLR + `$0` Truth Gate + 4-Table Behavior Runner.
    - Smoke-test on `SimPool`, then train real-Lua Overworld and Caves models (Mac M5 Max 36G / Colab GPU / Windows RTX 3070), exporting held-out validation metrics, Behavior Runner reports, and `.dstreplay` + `.rl.jsonl` bundles for operator inspection in `dst-viewer`.
 
+### Real-Lua policy replay verification
+
+Build the release binaries for `dst-rl` and `dst-viewer` in `sim/dst-rust-sim`. From the repository root, record into a fresh private directory.
+
+```sh
+python -m sim.native_train.record_replay --checkpoint .local/best.pt \
+  --scenarios spider_combat,ow_tallbird_night --out-dir .local/replays \
+  --scripts-zip .local/scripts.zip --arena-bank .local/combat_arenas/val.bin
+sim/dst-rust-sim/target/release/dst-viewer serve --dir .local/replays
+```
+
+The actor receives only client tensors. Add `--critic` for value estimates from the same client inputs. The recorder marks early cutoffs as truncated. Real-Lua evaluation defaults to the environment horizon and reports scenarios without tier targets as unrated.
+
+Local verification covered all 25 scenario constructors, a 675-step spider timeout, and a 20-decision untrained checkpoint replay with 41 frames and 20 sidecar rows through the gallery, frame and telemetry APIs. Trained-policy acceptance remains pending.
+
 ---
 
 ## 2. Verified Baseline State (`main` at `ac192d6`)

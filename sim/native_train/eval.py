@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -21,19 +22,34 @@ VAL_SEED_MIN = 1_000_000
 SIM_HORIZON = 900
 
 
-def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, horizon=SIM_HORIZON):
-    """Infer from pool.rs terminal bonuses. The ABI auto-resets before emitting obs.
-
-    A terminal -5 is a death, a final combat kill earns +5. Never report
-    short evaluation truncations or unknown early terminations as survival.
-    """
-    if terminal_reward <= -4:
+def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, horizon=SIM_HORIZON,
+                    *, real_lua=False):
+    """Classify a done transition before the ABI's automatic reset obscures its outcome."""
+    threshold = 2.2 if real_lua else 4
+    if terminal_reward <= -threshold:
         return "death"
-    if spec.combat and terminal_reward >= 4:
+    if (real_lua or spec.combat) and terminal_reward >= threshold:
         return "victory"
-    if steps >= horizon:
+    if real_lua or steps >= horizon:
         return "timeout" if spec.combat else "survived"
     return "unknown"
+
+
+def validation_configs(shard, episodes, seed, real_lua, options):
+    listed = scenarios_for_shard(shard)
+    opts = options or {}
+    if not real_lua or not (opts.get("scenario_mix") or opts.get("shard")):
+        return [PoolConfig(episodes, s, seed, real_lua, options) for s in listed]
+    # Give each named scenario its own pool so a random draw cannot be
+    # attributed to an unrelated built-in tier. A shard-only pool samples Rust's mix.
+    mix = opts.get("scenario_mix")
+    selected = opts.get("shard") or ("caves" if shard == "caves" else "overworld")
+    base = scenarios_for_shard(selected)[0]
+    configs = []
+    for name in dict.fromkeys(mix or [f"{selected}_mix"]):
+        config = dict(opts, scenario_mix=[name]) if mix else opts
+        configs.append(PoolConfig(episodes, replace(base, name=name), seed, True, config))
+    return configs
 
 
 def client_tensors(batch, device):
@@ -102,7 +118,7 @@ def _vitals(obs):
 
 
 @torch.inference_mode()
-def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, horizon):
+def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, horizon, real_lua):
     """One episode per lane. Mask completions out of every subsequent metric."""
     device = next(model.parameters()).device
     bf16 = configure_torch_fast(device)
@@ -111,14 +127,20 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     active = np.ones(n, dtype=bool)
     episodes, rows = [], [[] for _ in range(n)]
     hp, armor, food = _vitals(batch[0])
-    for spec, seed, health in zip(pool.scenarios, seeds, hp):
+    specs = pool.scenarios
+    if real_lua:
+        # Named mixes override the constructor scenario. Use client-visible
+        # shard and ForageSurvive task bits from the first observation.
+        specs = [replace(spec, shard="caves" if obs[35] else "overworld", combat=not bool(obs[44]))
+                 for spec, obs in zip(specs, batch[0])]
+    for spec, seed, health in zip(specs, seeds, hp):
         episodes.append(dict(scenario=spec.name, shard=spec.shard, seed=int(seed), steps=0,
                              damage_taken=0., hp_drops=0, armor_lost=0., food_lost=0.,
                              last_visible_hp=float(health), outcome="truncated", won=False,
                              **{"return": 0.}))
     census = VerbCensus()
     hx = critic_hx = None
-    for t in range(max_steps):
+    for t in itertools.count() if max_steps is None else range(max_steps):
         obs, ids, masks = batch
         validate_masks(masks)
         if not np.isfinite(obs).all():
@@ -150,7 +172,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 ))
             if dones[i]:
                 active[i] = False
-                ep["outcome"] = episode_outcome(pool.scenarios[i], t + 1, rewards[i], horizon)
+                ep["outcome"] = episode_outcome(specs[i], t + 1, rewards[i], horizon, real_lua=real_lua)
                 ep["won"] = ep["outcome"] in ("survived", "victory")
             else:
                 ep["damage_taken"] += max(0., float(hp[i] - next_hp[i]))
@@ -170,22 +192,25 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     return episodes, census
 
 
-def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=SIM_HORIZON,
+def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=None,
                     seed=VAL_SEED_MIN, lib_path=None, telemetry_dir=None, checkpoint_step=None,
                     worst_k=3, label="validation", real_lua=False, pool_options=None):
-    listed = scenarios_for_shard(shard)
-    n = episodes_per_scenario * len(listed)
-    if episodes_per_scenario < 1 or max_steps < 1 or not VAL_SEED_MIN <= seed <= 2 * VAL_SEED_MIN - n:
+    configs = validation_configs(shard, episodes_per_scenario, seed, real_lua, pool_options)
+    n = episodes_per_scenario * len(configs)
+    horizon = (pool_options or {}).get("max_episode_steps")
+    if max_steps is None:
+        # Without an override RealLuaEnv terminates each scenario at its own horizon.
+        max_steps = horizon or (None if real_lua else SIM_HORIZON)
+    if (episodes_per_scenario < 1 or (max_steps is not None and max_steps < 1)
+            or not VAL_SEED_MIN <= seed <= 2 * VAL_SEED_MIN - n):
         raise ValueError("require positive evaluation sizes and validation seeds in [1000000,2000000)")
-    configs = [PoolConfig(episodes_per_scenario, spec, seed, real_lua, pool_options) for spec in listed]
-    horizon = (pool_options or {}).get("max_episode_steps", SIM_HORIZON)
     was_training = model.training
     model.eval()
     try:
         with MultiScenarioPool.from_configs(configs, lib_path) as pool:
             episodes, census = _evaluate_batch(
                 model, pool, np.arange(seed, seed + n, dtype=np.uint64),
-                max_steps, telemetry_dir, checkpoint_step, horizon)
+                max_steps, telemetry_dir, checkpoint_step, horizon or SIM_HORIZON, real_lua)
             abi = pool.spec.as_tuple()
         standoff = run_standoff_probe(model.actor, lib_path=lib_path)
         return build_report(episodes, census, standoff, spec=abi, worst_k=worst_k, label=label,
@@ -205,7 +230,7 @@ def main(argv=None):
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--shard", choices=("overworld", "caves", "all"), default="all")
     parser.add_argument("--episodes-per-scenario", type=int, default=4)
-    parser.add_argument("--max-steps", type=int, default=SIM_HORIZON)
+    parser.add_argument("--max-steps", type=int)
     parser.add_argument("--seed", type=int, default=VAL_SEED_MIN)
     parser.add_argument("--worst-k", type=int, default=3)
     parser.add_argument("--device", default="auto")

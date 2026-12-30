@@ -125,6 +125,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Record a real-Lua episode driven by a JSON-lines policy on stdin/stdout.
+    RecordPolicy(dst_rl::real_lua_env::RecordPolicy),
     /// Run a zero-cheat `dst_native_v1` trial using strictly `NativeAction` & legal `ZeroCheatView` masks.
     NativeTrial {
         /// Built-in training/evaluation scenario.
@@ -468,6 +470,7 @@ fn main() {
 
 fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
+        Commands::RecordPolicy(args) => args.run()?,
         Commands::ProfileStep {
             scenario,
             scripts_zip,

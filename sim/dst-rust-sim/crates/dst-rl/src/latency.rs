@@ -241,6 +241,10 @@ impl RpcDelayQueue {
         self.last_deliver_tick = 0;
     }
 
+    pub(crate) fn pending(&self) -> impl Iterator<Item = &QueuedRpc> {
+        self.queue.iter()
+    }
+
     pub fn pending_len(&self) -> usize {
         self.queue.len()
     }

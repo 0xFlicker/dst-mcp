@@ -126,19 +126,22 @@ impl NativeScenario {
 }
 
 /// Failure-safe, atomic, no-clobber private replay staging handle bound inside [`StagedTrialWorld`] (`F-001`, `F-042`).
-struct StagedReplay {
+pub(crate) struct StagedReplay {
     dest: PathBuf,
     guard: ReplayStagingGuard,
 }
 
 impl StagedReplay {
-    fn create(dest: PathBuf, protected_inputs: &[(&str, &Path)]) -> Result<Self, RlError> {
+    pub(crate) fn create(
+        dest: PathBuf,
+        protected_inputs: &[(&str, &Path)],
+    ) -> Result<Self, RlError> {
         check_replay_destination_no_clobber(&dest, protected_inputs)?;
         let guard = ReplayStagingGuard::create_for_dest(&dest)?;
         Ok(Self { dest, guard })
     }
 
-    fn staged_path(&self) -> &Path {
+    pub(crate) fn staged_path(&self) -> &Path {
         self.guard.staged_path()
     }
 
@@ -146,7 +149,7 @@ impl StagedReplay {
         &self.dest
     }
 
-    fn publish(self) -> Result<PathBuf, RlError> {
+    pub(crate) fn publish(self) -> Result<PathBuf, RlError> {
         let dest = self.dest;
         self.guard.publish_no_clobber(&dest)?;
         Ok(dest)
@@ -2243,13 +2246,164 @@ pub fn update_darkness_ticks(sim: &Simulation, player_guid: Guid, previous: u32)
     }
 }
 
+pub(crate) fn frame_extras(
+    view: &ZeroCheatView,
+    action: NativeAction,
+) -> Result<dst_sim::replay_bridge::FrameReplayExtras, RlError> {
+    use crate::NativeVerb;
+    let verb =
+        NativeVerb::from_u8(action.verb).ok_or_else(|| RlError::Policy("invalid verb".into()))?;
+    let (move_dx, move_dz) = crate::latency::move_dir_to_vec(action.move_dir);
+    let target_guid = match verb {
+        NativeVerb::WorldPrimary | NativeVerb::WorldSecondary => {
+            view.entities.get(action.arg1 as usize)
+        }
+        NativeVerb::InvApplyWorld => view.entities.get(action.arg2 as usize),
+        _ => None,
+    }
+    .map(|e| e.guid);
+    let verb_mask = view
+        .masks
+        .verb_mask
+        .iter()
+        .enumerate()
+        .fold(0, |bits, (i, &b)| bits | ((b as u64) << i));
+    Ok(dst_sim::replay_bridge::FrameReplayExtras {
+        rl_step: Some(dst_replay::RlStepSnap {
+            move_dir: action.move_dir,
+            move_dx,
+            move_dz,
+            verb_id: action.verb.into(),
+            verb_name: verb.name().into(),
+            target_guid,
+            verb_mask,
+            ..Default::default()
+        }),
+        ent_slots: view
+            .entities
+            .iter()
+            .take(crate::NATIVE_V1_MAX_ENT_SLOTS)
+            .enumerate()
+            .map(|(i, e)| (e.guid.0, i as u8))
+            .collect(),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn decision(
+    queue: &RpcDelayQueue,
+    step: u32,
+    tick: u64,
+    view: &ZeroCheatView,
+    action: NativeAction,
+) -> serde_json::Value {
+    use crate::zero_cheat::*;
+    use serde_json::{json, Value};
+    let NativeV1Encoded { obs, ids, masks } = view.encode_native_v1();
+    let offsets = [
+        NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET,
+        NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET,
+        NATIVE_V1_MASK_INV_EQUIP_OFFSET,
+        NATIVE_V1_MASK_INV_USE_OFFSET,
+        NATIVE_V1_MASK_INV_DROP_OFFSET,
+        NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
+        NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET,
+        NATIVE_V1_MASK_CRAFT_OFFSET,
+        NATIVE_V1_FLAT_MASK_DIM,
+    ];
+    let mut slots = serde_json::Map::new();
+    let moves = &masks[NATIVE_V1_MASK_MOVE_OFFSET..NATIVE_V1_MASK_VERB_OFFSET];
+    let mut counts = vec![moves.iter().filter(|&&b| b == 1).count()];
+    for (i, bounds) in offsets.windows(2).enumerate() {
+        let verb = crate::NativeVerb::from_u8(i as u8 + 1).unwrap();
+        let pair = matches!(
+            verb,
+            crate::NativeVerb::InvApplyInv | crate::NativeVerb::InvApplyWorld
+        );
+        let args: Vec<_> = masks[bounds[0]..bounds[1]]
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == 1)
+            .map(|(k, _)| {
+                if pair {
+                    json!([k / 32, k % 32])
+                } else {
+                    json!(k)
+                }
+            })
+            .collect();
+        counts.push(args.len());
+        slots.insert(verb.name().into(), Value::Array(args));
+    }
+    let legal = json!({
+        "move_mask":moves, "verb_mask":&masks[NATIVE_V1_MASK_VERB_OFFSET..offsets[0]],
+        "legal_counts":counts,
+    });
+    let vision = json!({
+        "in_light":obs[25] != 0.0, "light_val":obs[26]*2.0,
+        "vis_radius":obs[27]*20.0, "darkness_ticks":(obs[28]*30.0).round_ties_even() as u32,
+        "has_nightvision":obs[29] != 0.0,
+    });
+    let task = json!({
+        "mode":obs[41..45].iter().position(|&b| b != 0.0).unwrap_or(0),
+        "waypoint_active":obs[45] != 0.0, "dx":obs[46]*32.0, "dz":obs[47]*32.0,
+        "dist":obs[48]*32.0,
+    });
+    let rays = json!({"clr8":&obs[49..57], "light8":&obs[57..65], "web8":&obs[65..73]});
+    let recipes: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
+        .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r[0] != 0.0)
+        .map(|(i, r)| {
+            let hash = ids[NATIVE_V1_ID_REC_NAME_OFFSET + i];
+            json!({
+                "slot":i, "name":format!("{hash:08x}"), "name_hash":hash,
+                "can_build":r[1] != 0.0, "knows":r[2] != 0.0,
+                "num_ingredients_norm":r[3], "categories":&r[4..],
+            })
+        })
+        .collect();
+    let entities: Vec<_> = obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_REC_OFFSET]
+            .as_chunks::<NATIVE_V1_ENT_FEAT_DIM>().0.iter().enumerate()
+            .filter(|(_, e)| e[0] != 0.0).map(|(i,e)| json!({
+                "slot":i, "prefab_hash":ids[NATIVE_V1_ID_ENT_PREFAB_OFFSET+i],
+                "anim_hash":ids[NATIVE_V1_ID_ENT_ANIM_OFFSET+i],
+                "dx":e[1]*32.0, "dz":e[2]*32.0, "dist":e[3]*32.0,
+                "cos_rot":e[6], "sin_rot":e[7], "anim_frame":(e[9]*30.0).round_ties_even() as u32,
+                "is_aggroed":e[14] != 0.0, "effect_radius":e[27]*10.0, "is_hazard_or_web":e[29] != 0.0,
+            })).collect();
+
+    let pending: Vec<_> = queue.pending().map(|q| {
+        let eta = q.deliver_tick - tick;
+        json!({
+            "rpc":q.rpc.rpc_name(), "deliver_tick":q.deliver_tick,
+            "eta_ticks":eta, "eta_ms":eta as f64 * 1000.0/30.0,
+        })
+    }).collect();
+    let mut row = json!({
+        "type":"step", "tick":tick, "step":step, "action":action, "task":task, "rays":rays,
+        "vision":vision, "masks":legal, "recipes":recipes, "entities_obs":entities,
+        "obs_x":view.player.x, "obs_z":view.player.z,
+        "in_storm_without_vision":view.player.in_storm_without_vision,
+        "pending_rpcs":pending,
+    });
+    // The viewer also reads flattened scalar fields for its time series.
+    for key in ["action", "rays", "vision", "masks"] {
+        let fields = row[key].as_object().unwrap().clone();
+        row.as_object_mut().unwrap().extend(fields);
+    }
+    row["masks"]["arg_slots"] = Value::Object(slots);
+    row
+}
+
 /// Optional native-v1 decision stream. The actor receives only the delayed
 /// client view. The score and RPC timings are collected for the viewer.
 struct TrialTelemetry {
     stage: StagedReplay,
     writer: std::io::BufWriter<std::fs::File>,
     score: crate::real_lua_env::TrialScore,
-    pending: Vec<(u64, &'static str)>,
     total: f64,
 }
 
@@ -2275,7 +2429,6 @@ impl TrialTelemetry {
             writer: std::io::BufWriter::new(file),
             score: crate::real_lua_env::TrialScore::new(world.sim(), world.player_guid())?,
             stage,
-            pending: Vec::new(),
             total: 0.0,
         };
         out.line(&json!({
@@ -2294,110 +2447,6 @@ impl TrialTelemetry {
         self.writer
             .write_all(b"\n")
             .map_err(|e| RlError::io(self.stage.staged_path(), e))
-    }
-
-    fn decision(
-        &mut self,
-        step: u32,
-        tick: u64,
-        view: &ZeroCheatView,
-        action: NativeAction,
-    ) -> serde_json::Value {
-        use crate::zero_cheat::*;
-        use serde_json::{json, Value};
-        let NativeV1Encoded { obs, ids, masks } = view.encode_native_v1();
-        let offsets = [
-            NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET,
-            NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET,
-            NATIVE_V1_MASK_INV_EQUIP_OFFSET,
-            NATIVE_V1_MASK_INV_USE_OFFSET,
-            NATIVE_V1_MASK_INV_DROP_OFFSET,
-            NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
-            NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET,
-            NATIVE_V1_MASK_CRAFT_OFFSET,
-            NATIVE_V1_FLAT_MASK_DIM,
-        ];
-        let mut slots = serde_json::Map::new();
-        let moves = &masks[NATIVE_V1_MASK_MOVE_OFFSET..NATIVE_V1_MASK_VERB_OFFSET];
-        let mut counts = vec![moves.iter().filter(|&&b| b == 1).count()];
-        for (i, bounds) in offsets.windows(2).enumerate() {
-            let verb = crate::NativeVerb::from_u8(i as u8 + 1).unwrap();
-            let pair = matches!(
-                verb,
-                crate::NativeVerb::InvApplyInv | crate::NativeVerb::InvApplyWorld
-            );
-            let args: Vec<_> = masks[bounds[0]..bounds[1]]
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| **b == 1)
-                .map(|(k, _)| {
-                    if pair {
-                        json!([k / 32, k % 32])
-                    } else {
-                        json!(k)
-                    }
-                })
-                .collect();
-            counts.push(args.len());
-            slots.insert(verb.name().into(), Value::Array(args));
-        }
-        let legal = json!({
-            "move_mask":moves, "verb_mask":&masks[NATIVE_V1_MASK_VERB_OFFSET..offsets[0]],
-            "legal_counts":counts,
-        });
-        let vision = json!({
-            "in_light":obs[25] != 0.0, "light_val":obs[26]*2.0,
-            "vis_radius":obs[27]*20.0, "darkness_ticks":(obs[28]*30.0).round_ties_even() as u32,
-            "has_nightvision":obs[29] != 0.0,
-        });
-        let task = json!({
-            "mode":obs[41..45].iter().position(|&b| b != 0.0).unwrap_or(0),
-            "waypoint_active":obs[45] != 0.0, "dx":obs[46]*32.0, "dz":obs[47]*32.0,
-            "dist":obs[48]*32.0,
-        });
-        let rays = json!({"clr8":&obs[49..57], "light8":&obs[57..65], "web8":&obs[65..73]});
-        let recipes: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
-            .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| r[0] != 0.0)
-            .map(|(i, r)| {
-                let hash = ids[NATIVE_V1_ID_REC_NAME_OFFSET + i];
-                json!({
-                    "slot":i, "name":format!("{hash:08x}"), "name_hash":hash,
-                    "can_build":r[1] != 0.0, "knows":r[2] != 0.0,
-                    "num_ingredients_norm":r[3], "categories":&r[4..],
-                })
-            })
-            .collect();
-        let entities: Vec<_> = obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_REC_OFFSET]
-            .as_chunks::<NATIVE_V1_ENT_FEAT_DIM>().0.iter().enumerate()
-            .filter(|(_, e)| e[0] != 0.0).map(|(i,e)| json!({
-                "slot":i, "prefab_hash":ids[NATIVE_V1_ID_ENT_PREFAB_OFFSET+i],
-                "anim_hash":ids[NATIVE_V1_ID_ENT_ANIM_OFFSET+i],
-                "dx":e[1]*32.0, "dz":e[2]*32.0, "dist":e[3]*32.0,
-                "cos_rot":e[6], "sin_rot":e[7], "anim_frame":(e[9]*30.0).round_ties_even() as u32,
-                "is_aggroed":e[14] != 0.0, "effect_radius":e[27]*10.0, "is_hazard_or_web":e[29] != 0.0,
-            })).collect();
-        self.pending.retain(|&(t, _)| t >= tick);
-        let pending: Vec<_> = self.pending.iter().map(|&(t,name)| json!({
-            "rpc":name, "deliver_tick":t, "eta_ticks":t-tick, "eta_ms":(t-tick) as f64 * 1000.0/30.0,
-        })).collect();
-        let mut row = json!({
-            "type":"step", "tick":tick, "step":step, "action":action, "task":task, "rays":rays,
-            "vision":vision, "masks":legal, "recipes":recipes, "entities_obs":entities,
-            "obs_x":view.player.x, "obs_z":view.player.z,
-            "in_storm_without_vision":view.player.in_storm_without_vision,
-            "pending_rpcs":pending,
-        });
-        // The viewer also reads flattened scalar fields for its time series.
-        for key in ["action", "rays", "vision", "masks"] {
-            let fields = row[key].as_object().unwrap().clone();
-            row.as_object_mut().unwrap().extend(fields);
-        }
-        row["masks"]["arg_slots"] = Value::Object(slots);
-        row
     }
 
     fn transition(
@@ -2456,7 +2505,9 @@ where
 {
     let ticks_per_step = ticks_per_step.max(1);
     if world.telemetry.is_some() && steps == 0 {
-        return Err(RlError::InvalidArg("telemetry requires at least one decision".into()));
+        return Err(RlError::InvalidArg(
+            "telemetry requires at least one decision".into(),
+        ));
     }
     let mut telemetry = TrialTelemetry::start(&world, latency, seed, ticks_per_step)?;
     let player_guid = world.player_guid;
@@ -2498,14 +2549,13 @@ where
 
         let rpcs = translate_native_action(&action, &obs)?;
         let row = telemetry
-            .as_mut()
-            .map(|t| t.decision(steps_run - 1, cur_tick, &obs, action));
+            .as_ref()
+            .map(|_| decision(&rpc_queue, steps_run - 1, cur_tick, &obs, action));
+        if world.staged_replay.is_some() {
+            sim.set_next_frame_extras(frame_extras(&obs, action)?);
+        }
         for rpc in rpcs {
-            let name = rpc.rpc_name();
-            let due = rpc_queue.enqueue(cur_tick, rpc);
-            if let Some(t) = &mut telemetry {
-                t.pending.push((due, name));
-            }
+            rpc_queue.enqueue(cur_tick, rpc);
             rpcs_enqueued += 1;
         }
 

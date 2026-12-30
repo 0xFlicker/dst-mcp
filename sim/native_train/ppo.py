@@ -13,7 +13,7 @@ import math
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -50,7 +50,7 @@ class PPOConfig:
     aux_coef: float = 0.1
     eval_every: int = 10
     eval_episodes: int = 2
-    eval_steps: int = SIM_HORIZON
+    eval_steps: int | None = None
     seed: int = 42
     device: str = "auto"
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -65,6 +65,8 @@ class PPOConfig:
         scenarios_for_shard(self.shard)
         for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
                     "num_minibatches", "eval_every", "eval_episodes", "eval_steps"):
+            if key == "eval_steps" and self.eval_steps is None:
+                continue
             if getattr(self, key) <= 0:
                 raise ValueError(f"{key} must be positive")
         for key in ("gamma", "gae_lambda", "clip_coef"):
@@ -278,7 +280,9 @@ class RolloutCollector:
         horizon = (cfg.pool_options or {}).get("max_episode_steps", SIM_HORIZON)
         for t, i, seed, count, ret, reward in completed:
             spec = self.specs[i]
-            won = episode_outcome(spec, count, reward, horizon) in ("victory", "survived")
+            if cfg.real_lua:
+                spec = replace(spec, combat=not bool(batch["obs"][t, i, 44]))
+            won = episode_outcome(spec, count, reward, horizon, real_lua=cfg.real_lua) in ("victory", "survived")
             total = self.regret[i] + regrets[starts[i]:t + 1, i].sum()
             self.curriculum.observe(spec.scenario_id, seed, won, ret, total / count)
             self.regret[i] = 0
