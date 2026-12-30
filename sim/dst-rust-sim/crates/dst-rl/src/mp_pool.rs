@@ -79,6 +79,7 @@ struct Layout {
     rewards: Region<f32>,
     dones: Region<u8>,
     outcomes: Region<u8>,
+    step_damage: Region<f32>,
     critic: Option<Region<f32>>,
     controls: Region<WorkerCtrl>,
     bytes: usize,
@@ -103,6 +104,7 @@ impl Layout {
             rewards: Region::reserve(&mut size, n),
             dones: Region::reserve(&mut size, n),
             outcomes: Region::reserve(&mut size, n),
+            step_damage: Region::reserve(&mut size, n),
             critic: options
                 .enable_priv_obs
                 .unwrap_or(false)
@@ -122,6 +124,7 @@ impl Layout {
         unsafe {
             self.outcomes.row_mut(map.ptr, i, 1)[0] =
                 env.last_terminal_outcome().map_or(0, |o| o as u8);
+            self.step_damage.row_mut(map.ptr, i, 1)[0] = env.last_step_damage();
             env.encode(
                 self.obs.row_mut(map.ptr, i, NATIVE_V1_FLAT_OBS_DIM),
                 self.ids.row_mut(map.ptr, i, NATIVE_V1_FLAT_ID_DIM),
@@ -551,6 +554,9 @@ impl MpSimPool {
     }
     pub fn outcomes(&self) -> &[u8] {
         self.map.read(&self.layout.outcomes)
+    }
+    pub fn step_damage(&self) -> &[f32] {
+        self.map.read(&self.layout.step_damage)
     }
     pub fn priv_flat(&self) -> Option<&[f32]> {
         self.layout

@@ -458,7 +458,8 @@ def main(argv=None):
     pool_options = dict(args.pool_options) if args.pool_options else None
     if args.stage is not None:
         pool_options = dict(pool_options or {})
-        pool_options.setdefault("scenario_mix", list(stage_scenarios(args.shard, args.stage)))
+        eff_shard = resolve_effective_shard(args.shard, pool_options)
+        pool_options.setdefault("scenario_mix", list(stage_scenarios(eff_shard, args.stage)))
     model, state = load_checkpoint(args.checkpoint, resolve_device(args.device))
     report = evaluate_policy(
         model, shard=args.shard, episodes_per_scenario=args.episodes_per_scenario,

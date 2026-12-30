@@ -439,6 +439,7 @@ struct WorkerEnv {
     // Delivered client-observable delayed view handed to the actor/encoder.
     delivered_view: ZeroCheatView,
     due_buf: Vec<QueuedRpc>,
+    last_step_damage: f32,
 }
 
 impl WorkerEnv {
@@ -501,6 +502,7 @@ impl WorkerEnv {
             auth_recipes: Vec::new(),
             delivered_view: ZeroCheatView::default(),
             due_buf: Vec::new(),
+            last_step_damage: 0.0,
         };
         env.reset(initial_seed);
         env
@@ -542,6 +544,7 @@ impl WorkerEnv {
         self.explorer.reset();
         self.tick = 0;
         self.step_count = 0;
+        self.last_step_damage = 0.0;
         self.player_vel = Vec3::ZERO;
         self.observed_darkness_ticks = 0;
         self.charlie_timer_ticks = 0;
@@ -2282,7 +2285,9 @@ impl WorkerEnv {
         }
 
         let mut reward = 0.0f32;
+        let mut step_dmg = 0.0f32;
         for _ in 0..self.ticks_per_step {
+            let hp_before = self.auth_player.hp;
             self.due_buf.clear();
             self.rpc_queue.drain_due(self.tick, &mut self.due_buf);
             let mut due_list = std::mem::take(&mut self.due_buf);
@@ -2309,6 +2314,7 @@ impl WorkerEnv {
             }
 
             self.advance_combat_and_survival_tick(&mut reward);
+            step_dmg += (hp_before - self.auth_player.hp).max(0.0);
 
             self.tick += 1;
             let live_snap = self.project_live_view();
@@ -2346,6 +2352,7 @@ impl WorkerEnv {
                 .wrapping_add(self.episode_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
             self.reset(next_seed);
         }
+        self.last_step_damage = step_dmg;
         (reward, done)
     }
 
@@ -2444,6 +2451,7 @@ pub struct SimPool {
     id_buf: Vec<u32>,
     mask_buf: Vec<u8>,
     priv_buf: Vec<f32>,
+    step_damage_buf: Vec<f32>,
 }
 
 impl SimPool {
@@ -2513,6 +2521,7 @@ impl SimPool {
             id_buf,
             mask_buf,
             priv_buf: try_alloc_zeroed(priv_elems, 0.0f32, "priv_buf")?,
+            step_damage_buf: try_alloc_zeroed(cfg.num_envs, 0.0f32, "step_damage_buf")?,
             cfg,
             envs,
         };
@@ -2554,6 +2563,10 @@ impl SimPool {
 
     pub fn priv_flat(&self) -> Option<&[f32]> {
         (!self.priv_buf.is_empty()).then_some(&self.priv_buf)
+    }
+
+    pub fn step_damage(&self) -> &[f32] {
+        &self.step_damage_buf
     }
 
     pub fn obs_ptr(&self) -> *const f32 {
@@ -2619,8 +2632,9 @@ impl SimPool {
             .zip(self.obs_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_OBS_DIM))
             .zip(self.id_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_ID_DIM))
             .zip(self.mask_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_MASK_DIM))
+            .zip(self.step_damage_buf.par_iter_mut())
             .enumerate()
-            .for_each(|(i, (((env, obs), ids), mask_row))| {
+            .for_each(|(i, ((((env, obs), ids), mask_row), dmg))| {
                 let do_reset = mask.map(|m| m[i] != 0).unwrap_or(true);
                 if do_reset {
                     let s = seeds.map(|arr| arr[i]).unwrap_or_else(|| {
@@ -2630,6 +2644,7 @@ impl SimPool {
                             .wrapping_add(env.episode_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                     });
                     env.reset(s);
+                    *dmg = 0.0;
                     env.write_encoded(obs, ids, mask_row);
                 }
             });
@@ -2673,10 +2688,12 @@ impl SimPool {
             .zip(self.mask_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_MASK_DIM))
             .zip(rewards_out.par_iter_mut())
             .zip(dones_out.par_iter_mut())
-            .for_each(|((((((env, rpcs), obs), ids), mask_row), rew), done)| {
+            .zip(self.step_damage_buf.par_iter_mut())
+            .for_each(|(((((((env, rpcs), obs), ids), mask_row), rew), done), dmg)| {
                 let (r, d) = env.step_with_rpcs(rpcs);
                 *rew = r;
                 *done = u8::from(d);
+                *dmg = env.last_step_damage;
                 env.write_encoded(obs, ids, mask_row);
             });
         self.refresh_priv();
@@ -2707,10 +2724,12 @@ impl SimPool {
             .zip(self.mask_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_MASK_DIM))
             .zip(rewards_out.par_iter_mut())
             .zip(dones_out.par_iter_mut())
-            .for_each(|((((((env, rpcs), obs), ids), mask_row), rew), done)| {
+            .zip(self.step_damage_buf.par_iter_mut())
+            .for_each(|(((((((env, rpcs), obs), ids), mask_row), rew), done), dmg)| {
                 let (r, d) = env.step_with_rpcs(rpcs);
                 rew.write(r);
                 done.write(u8::from(d));
+                *dmg = env.last_step_damage;
                 env.write_encoded(obs, ids, mask_row);
             });
         self.refresh_priv();

@@ -2051,9 +2051,10 @@
       (rl.obs_delay_ticks ?? h?.obs_delay_ticks ?? '—') +
       't';
     const taskModes = ['FightClear', 'StandGround', 'EvadeEscape', 'ForageSurvive', 'TargetMobs'];
-    const modeIdx = rl.task?.mode;
+    const rawMode = rl.task && typeof rl.task === 'object' ? rl.task.mode : null;
+    const modeIdx = Number.isInteger(rawMode) && rawMode >= 0 && rawMode < taskModes.length ? rawMode : -1;
     const modeTag =
-      modeIdx != null && taskModes[modeIdx]
+      modeIdx >= 0
         ? '<span class="tag-pill ' +
           (modeIdx === 2 ? 'eval' : modeIdx === 4 ? 'equip' : '') +
           '">' +
@@ -2124,6 +2125,7 @@
     ['entropy', '#ce96ff', null],
     ['p_win', '#52e3a4', [0, 1]],
     ['p_death_5s', '#ff5b62', [0, 1]],
+    ['expected_dmg_5s', '#ffae67', 'hp'],
   ];
   function sparkline(rl) {
     if (!state.summary?.length) return;
@@ -2141,12 +2143,12 @@
       plot.height = c.height = h;
       const g = plot.getContext('2d');
       activeMetrics.forEach(([key, color, bounds]) => {
-        let lo = bounds ? bounds[0] : Infinity,
-          hi = bounds ? bounds[1] : -Infinity;
-        if (!bounds) {
+        let lo = Array.isArray(bounds) ? bounds[0] : bounds === 'hp' ? 0 : Infinity,
+          hi = Array.isArray(bounds) ? bounds[1] : bounds === 'hp' ? 150 : -Infinity;
+        if (!Array.isArray(bounds)) {
           for (const row of state.summary)
             if (Number.isFinite(row[key])) {
-              lo = Math.min(lo, row[key]);
+              if (bounds !== 'hp') lo = Math.min(lo, row[key]);
               hi = Math.max(hi, row[key]);
             }
         }
@@ -2160,7 +2162,10 @@
       });
     }
     $('series').innerHTML = activeMetrics
-      .map(([k, color]) => '<span style="color:' + color + '">' + k + ' ' + fmtNum(rl?.[k], 2) + '</span>')
+      .map(([k, color, bounds]) =>
+        '<span style="color:' + color + '">' + (k === 'expected_dmg_5s' ? 'E[dmg5s]' : k) + ' ' +
+        fmtNum(rl?.[k], bounds === 'hp' ? 1 : 2) + (bounds === 'hp' ? 'HP' : '') + '</span>'
+      )
       .join('');
     const g = c.getContext('2d');
     g.clearRect(0, 0, w, h);

@@ -535,9 +535,19 @@ class DstNativeV1ActorCritic(nn.Module):
                 "windup_next": nn.Linear(self.config.d_model, 1),
             })
 
-    def actor_parameters(self):
-        yield from self.actor.parameters()
+    def policy_parameters(self):
+        risk_ids = {id(p) for p in self.actor.risk_head.parameters()}
+        for p in self.actor.parameters():
+            if id(p) not in risk_ids:
+                yield p
         yield from self.aux_heads.parameters()
+
+    def risk_parameters(self):
+        yield from self.actor.risk_head.parameters()
+
+    def actor_parameters(self):
+        yield from self.policy_parameters()
+        yield from self.risk_parameters()
 
     def act_and_evaluate(self, obs, ids, masks, hx=None, actions=None, deterministic=False,
                          *, priv_obs=None, critic_hx=None, done_mask=None, validate_inputs=True):

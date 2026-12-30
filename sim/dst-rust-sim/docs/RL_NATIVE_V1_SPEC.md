@@ -135,7 +135,7 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 | `tool_mask_norm` | Normalized bitmask `f32` (`inv_obs[25]`) | `(tool_mask as f32) / 31.0` where bits are `CHOP=1`, `MINE=2`, `DIG=4`, `HAMMER=8`, `NET=16` |
 | Season one-hot | 4-bit one-hot (`self_obs[36..40]`) | `season_index`: `0=autumn`, `1=winter`, `2=spring`, `3=summer` |
 
-### 3.3 Flat Observation Tensor `obs[2313]` (`f32`)
+### 3.3 Flat Observation Tensor `obs[2346]` (`f32`)
 
 #### Block A — `self_obs[74]` at `obs[0..74]`
 
@@ -153,7 +153,7 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 
 #### Block B — `inv_obs[32, 32]` at `obs[74..1098]`
 
-Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `73 + slot * 32`):
+Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `74 + slot * 32`):
 - `slot 0`: `EQUIPSLOTS.HANDS`
 - `slot 1`: `EQUIPSLOTS.HEAD`
 - `slot 2`: `EQUIPSLOTS.BODY`
@@ -298,7 +298,7 @@ typedef struct DstPoolObsSpec {
 ### 4.3 Exported Functions
 
 ```c
-// Writes locked `dst_native_v1` v1.0 Final layout constants into `*out`.
+// Writes locked `dst_native_v1.1` layout constants into `*out`.
 // Returns 0 on success, -1 if `out` is null or misaligned.
 int32_t dst_pool_obs_spec(DstPoolObsSpec *out);
 
@@ -327,7 +327,7 @@ int32_t dst_pool_step(
 );
 
 // Read-only pointers to contiguous pool-owned flat buffers:
-//   obs  : [num_envs, 2313] float32
+//   obs  : [num_envs, 2346] float32
 //   ids  : [num_envs, 120]  uint32
 //   masks: [num_envs, 2250] uint8
 // Valid while `handle` is alive and not inside `dst_pool_reset` / `dst_pool_step`.
@@ -345,7 +345,7 @@ void dst_pool_destroy(DstPoolHandle *handle);
 - **No aliasing / overlap:** `actions_ptr`, `rewards_out`, `dones_out`, `env_mask_ptr`, and `seeds_ptr` must be properly aligned, mutually non-overlapping (for writable outputs), and disjoint from the pool's internal `obs`/`id`/`mask` buffers; violations return `-1` without mutating worker state.
 - **Uninitialized outputs allowed:** `rewards_out`, `dones_out`, and `dst_pool_obs_spec`'s `out` may point to uninitialized `malloc` memory (written strictly via `MaybeUninit<T>`).
 - **Panic containment:** Every `extern "C"` entrypoint wraps execution in `catch_unwind`; Rust panics never unwind across FFI.
-- **Bounded allocation:** `num_envs` and total contiguous flat buffer bytes (`num_envs * (2313*4 + 120*4 + 2250) = num_envs * 11,982` bytes) are checked against `MAX_POOL_ENVS` (`4096`) and `MAX_POOL_BUFFER_BYTES` (`256 MiB`) using fallible `try_reserve_exact`.
+- **Bounded allocation:** `num_envs` and total contiguous flat buffer bytes (`num_envs * (2346*4 + 120*4 + 2250) = num_envs * 12,114` bytes) are checked against `MAX_POOL_ENVS` (`4096`) and `MAX_POOL_BUFFER_BYTES` (`256 MiB`) using fallible `try_reserve_exact`.
 
 ---
 
@@ -411,25 +411,25 @@ Applies to sibling legacy simulators and training pipelines in `dst-mcp/sim/`:
 
 | Legacy Observation Block | Legacy Slice | `dst_native_v1` Slice | Key Structural Change |
 |---|---|---|---|
-| `combat_v2` `self[69]` | `0..69` | `self_obs[73]` (`0..73`) + `inv_obs[32, 32]` (`73..1097`) | Fixed per-item counters (`hambat_cnt`, `quick_heal_cnt`, `meat_heal_cnt`, `bulb_cnt`, etc.) move into uniform 32-slot `inv_obs`; adds `has_nightvision` (`29`), `light8` (`57..65`), `web8` (`65..73`) |
-| `combat_v2` `goal[16]` | `69..85` | `self_obs[41..49]` (`task_mode[8]`) | Preserves all 4 tactical directives (`FightClear`, `DefendOnly`/Standoff, `EvadeEscape`/Evade, `ForageSurvive`) + optional ego-relative waypoint `(dx, dz, dist)` cleanly inside `self_obs` |
-| `combat_v2` `mobs[16, 33]` | `85..613` | `ent_obs[32, 32]` (`1097..2121`) + `ids[32..96]` | Replaces 43-species one-hot + 10-anim enum with open-vocabulary `klei_hash` IDs, client-replicated `is_aggroed`, and 2-tier priority sorting |
-| `combat_v2` `hazards[12, 16]` | `613..805` | Unified into `ent_obs[32, 32]` (`is_hazard_or_web`, `light_radius`, `effect_radius`, `is_obstacle`) | Ground lights, webs, pillars, fires, projectiles appear natively as Tier-0 visible entities with explicit `effect_radius` |
-| `combat_v2` `loot[8, 12]` | `805..901` | Unified into `ent_obs[32, 32]` (`is_inventoryitem`, `can_primary_or_secondary`) | Dropped items share Tier-0 priority alongside combat/light/hazard entities |
-| `combat_v2` `rays[16, 4]` | `901..965` | `self_obs[49..73]` (`clr8`, `light8`, `web8`, all `20.0u`) | 3-channel 8-compass `20.0u` spatial sensing (obstacle clearance + distance-weighted light + web/hazard clearance) aligned 1:1 with the 8 move directions |
-| `ag_v2` `wilson[36]` | `0..36` | `self_obs[73]` + `inv_obs[32, 32]` + `rec_obs[24, 8]` | Full survival vitals + nightvision + dynamic inventory & crafting |
-| `ag_v2` `ag[23]`, `pillars[36]`, `shadows[36]`, `tentacles[16]`, `lights[9]`, `torches[16]`, `spiders[18]`, `arena_obj[6]` | `36..196` | Unified into `ent_obs[32, 32]` (`1097..2121`) + `ids[32..96]` | Eliminates all 8 arena-specific fixed entity slots |
+| `combat_v2` `self[69]` | `0..69` | `self_obs[74]` (`0..74`) + `inv_obs[32, 32]` (`74..1098`) | Fixed per-item counters (`hambat_cnt`, `quick_heal_cnt`, `meat_heal_cnt`, `bulb_cnt`, etc.) move into uniform 32-slot `inv_obs`; adds `has_nightvision` (`29`), `light8` (`58..66`), `web8` (`66..74`) |
+| `combat_v2` `goal[16]` | `69..85` | `self_obs[41..50]` (`task_mode[9]`) | Preserves all 5 tactical directives (`FightClear`, `DefendOnly`/StandGround, `EvadeEscape`/Evade, `ForageSurvive`, `TargetMobs`) + optional ego-relative waypoint `(dx, dz, dist)` cleanly inside `self_obs` |
+| `combat_v2` `mobs[16, 33]` | `85..613` | `ent_obs[32, 33]` (`1098..2154`) + `ids[32..96]` | Replaces 43-species one-hot + 10-anim enum with open-vocabulary `klei_hash` IDs, client-replicated `is_aggroed`, `is_designated_target` (`32`), and 2-tier priority sorting |
+| `combat_v2` `hazards[12, 16]` | `613..805` | Unified into `ent_obs[32, 33]` (`is_hazard_or_web`, `light_radius`, `effect_radius`, `is_obstacle`) | Ground lights, webs, pillars, fires, projectiles appear natively as Tier-0 visible entities with explicit `effect_radius` |
+| `combat_v2` `loot[8, 12]` | `805..901` | Unified into `ent_obs[32, 33]` (`is_inventoryitem`, `can_primary_or_secondary`) | Dropped items share Tier-0 priority alongside combat/light/hazard entities |
+| `combat_v2` `rays[16, 4]` | `901..965` | `self_obs[50..74]` (`clr8`, `light8`, `web8`, all `20.0u`) | 3-channel 8-compass `20.0u` spatial sensing (obstacle clearance + distance-weighted light + web/hazard clearance) aligned 1:1 with the 8 move directions |
+| `ag_v2` `wilson[36]` | `0..36` | `self_obs[74]` + `inv_obs[32, 32]` + `rec_obs[24, 8]` | Full survival vitals + nightvision + dynamic inventory & crafting |
+| `ag_v2` `ag[23]`, `pillars[36]`, `shadows[36]`, `tentacles[16]`, `lights[9]`, `torches[16]`, `spiders[18]`, `arena_obj[6]` | `36..196` | Unified into `ent_obs[32, 33]` (`1098..2154`) + `ids[32..96]` | Eliminates all 8 arena-specific fixed entity slots |
 | Movement space `move_17` | 17 directions | `move_dir` `0..=8` (`9` directions) | 8-way compass + `STOP` halves move branching while keeping full 2D kiting control |
 
 ### 5.4 Checklist for Upgrading Legacy `dst-mcp/sim/*` Repos
 
 1. **Rust simulators (`dst-combat-sim`, `dst-ag-sim`)**:
-   - Either replace their bespoke Rust engines directly with `dst-rust-sim/crates/dst-rl` (`libdst_rl`), OR update `src/obs.rs` and `src/ffi.rs` to emit the exact `obs[2313]`, `ids[120]`, `masks[2250]` buffers and consume `NativeAction` via the `dst_pool_*` C-ABI in Section 4.
+   - Either replace their bespoke Rust engines directly with `dst-rust-sim/crates/dst-rl` (`libdst_rl`), OR update `src/obs.rs` and `src/ffi.rs` to emit the exact `obs[2346]`, `ids[120]`, `masks[2250]` buffers and consume `NativeAction` via the `dst_pool_*` C-ABI in Section 4.
    - Delete `COMBAT_QUICK_HEALS`, `COMBAT_MEAT_HEALS`, `COMBAT_GLOW_FOODS`, `SPECIES_NAME_TO_ID`, `HAZARD_KINDS`, `LOOT_KINDS`, and `combat_verb` / `ag_v2` verb translators.
 2. **Python trainers (`sim/combat_train/`, `sim/train/`)**:
    - Retire `combat_lua_runtime.lua` and `ag_lua_runtime.lua` shadow trackers; load `libdst_rl` using the `ctypes` wrapper in Section 7.1.
    - Replace flat MLP/fixed-head networks with the 9-verb autoregressive pointer-head PPO architecture in Section 7.2.
-   - Update checkpoint metadata locks to check `schema_version == "dst_native_v1"` and `DstPoolObsSpec` tuple `(2313, 120, 2250, 9, 9)`.
+   - Update checkpoint metadata locks to check `schema_version == "dst_native_v1.1"` and `DstPoolObsSpec` tuple `(2, 9, 9, 74, 32, 32, 32, 33, 24, 8, 2346, 120, 2250)`.
 
 ---
 
@@ -458,7 +458,7 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
 
 ### 6.2 Client-Side Extraction Mapping (`ThePlayer`, Replicas & `WorldState`)
 
-1. **`self_obs[73]`**:
+1. **`self_obs[74]`**:
    - Kinematics: `ThePlayer.Transform:GetWorldPosition()`, `GetRotation()`, `Physics:GetVelocity()` (or finite-difference `(x - prev_x) / dt` when client prediction is OFF).
    - Vitals: `ThePlayer.replica.health` (`GetPercent()`, `Max()`), `replica.hunger:GetPercent()`, `replica.sanity:GetPercent()`, verified Build `768999` moisture accessors `local max_m = (ThePlayer.GetMaxMoisture and ThePlayer:GetMaxMoisture()) or 0; local wet_pct = (max_m > 0 and ThePlayer.GetMoisture) and (ThePlayer:GetMoisture() / max_m) or 0` (`player_common.lua:234,244` — `replica.moisture:GetMoisturePercent()` does NOT exist!), `ThePlayer:GetTemperature()`, `not ThePlayer:HasTag("playerghost") and not ThePlayer:HasTag("corpse")`.
    - State tags: `moving`, `busy` (`ThePlayer:HasTag("busy") or (ThePlayer.sg ~= nil and ThePlayer.sg:HasStateTag("busy"))` — stategraph/entity busy ONLY, matching Rust bridge & `SimPool`; keep `replica.builder:IsBusy()` / pending classified inventory ops strictly on the craft gate below), `attacking` (`ThePlayer:HasTag("attack")`), `electrocuted` / `frozen` / `on_web` (`TheWorld.GroundCreep:OnCreep(px, 0, pz)`), `on_road` (`RoadManager:IsOnRoad(px, pz)`), `fire_dmg` (`ThePlayer:HasTag("fire")`), `has_active_item` (`inv:GetActiveItem() ~= nil`). Also sample client-visible `is_riding = ThePlayer.replica.rider ~= nil and ThePlayer.replica.rider:IsRiding() == true` and `is_heavy_lifting = inv ~= nil and inv:IsHeavyLifting() == true` for `REPAIR`/`SEW` mask gating (`componentactions.lua:1690-1696,1719-1720`).
@@ -476,8 +476,8 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
        (Captures both `molehat` and forced nightvision buffs like `ancienttree_fruits`; ghosts without nightvision return `false`.)
      - `vis_radius` (`27`, encoded as `vis_radius / 20`): shared formula across live client, bridge, and pool — `0.0` when `inked`; else `base = 34.0` if `has_nightvision` else `(math.max(0.0, math.min(light_val, 2.0)) * 10.0)` clamped `>= 4.0` if `in_light` else `0.0`; capped to `math.min(base, 5.0)` when `in_storm_without_vision`.
    - World phase/season/weather: `TheWorld.state` (`isday`, `isdusk`, `isnight`, `timeinphase`, `cycles`, `season`, `israining`, `TheWorld:HasTag("cave")`).
-   - `task_mode[8]` (`41..49`): supplied by the active MCP autonomy/encounter mode (`FightClear`, `DefendOnly`, `EvadeEscape`, `ForageSurvive`) and optional target waypoint.
-   - `clr8[0..8]`, `light8[0..8]`, `web8[0..8]` (`49..73`, all **`20.0u`** — matching Rust geometry identically):
+   - `task_mode[9]` (`41..50`): supplied by the active MCP autonomy/encounter mode (`FightClear`, `DefendOnly`, `EvadeEscape`, `ForageSurvive`, `TargetMobs`) and optional target waypoint.
+   - `clr8[0..8]`, `light8[0..8]`, `web8[0..8]` (`50..74`, all **`20.0u`** — matching Rust geometry identically):
      - `clr8`: **40 samples** along each compass ray at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `TheWorld.Map:IsPassableAtPoint(x, 0, z)` and visible obstacle circles using radius `math.max(phys_radius, 0.5)` (no `+0.5` inflation!).
      - `light8`: **20 samples** along each compass ray at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`), distance weights `w_s = 1 / (1 + 0.1 * s)`, unified predicate `not inked and (has_nightvision or light_at_point > 0.0)` (no unconditional `is_ghost` override and no separate daylight override — daylight already yields `light_at_point > 0.0`, matching Rust bridge & pool identically!).
      - `web8`: returns `0.0` immediately if player is on `GroundCreep` or inside any visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0`.
@@ -493,7 +493,7 @@ To keep **zero hardcoded whitelists** while staying 100% client-legal:
    - `ids[slot] = item and G.hash(item.prefab) or 0`
    - Record `slot_ent[slot] = item` (Lua entity ref / `item.GUID`) and `slot_wet[slot] = item:GetIsWet()` (Build `768999` `entityscript.lua:794-805`) for mask evaluation & RPC dispatch.
 
-3. **`ent_obs[32, 32]` & `ids[32..96]`**:
+3. **`ent_obs[32, 33]` & `ids[32..96]`**:
    - Query using the exact common **`34.0u` 3D Euclidean sphere evaluated in `f64`** around `(px, py, pz)`: `TheSim:FindEntities(px, py, pz, 34.0, nil, { "INLIMBO", "FX", "NOCLICK", "DECOR", "CLASSIFIED" })` (excluding `ThePlayer`), matching Rust bridge & `SimPool`'s exact `f64` `(ex - px)^2 + (ey - py)^2 + (ez - pz)^2 <= 1156.0` (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, promoting coordinates to `f64` before subtraction) domain 1:1 with zero XZ-cylinder vs 3D-sphere or `f32`-rounding mismatch.
    - Filter strictly by `ent:IsValid()`, `ent.Network ~= nil`, `ent.Transform ~= nil`, `ent.entity:IsVisible()`, `ent.entity:GetParent() == nil`, `f64` 3D `(ex - px)^2 + (ey - py)^2 + (ez - pz)^2 <= 1156.0`, and Build `768999` `CanEntitySeePoint` visibility (`not inked`, **horizontal XZ `f64`** `(ex - px)^2 + (ez - pz)^2 < 25.0` when `in_storm_without_vision` per `simutil.lua:549` -> `entityscript.lua:1443-1450`, and `has_nightvision or light_at_ent > 0.0` — **no** unconditional `is_ghost` dark sight and **no** 2u dark proximity exception!).
    - Apply the **2-Tier Engine-Native Entity Priority Sort** (Section 3.3 Block C) and take the first 32.
@@ -596,15 +596,15 @@ end
 
 Keep the same loopback security posture as `combat_train/serve.py` (`127.0.0.1` bind only, `Host` allowlist `127.0.0.1:<port>`/`localhost:<port>`, reject browser `Origin` with `403`, cap body `<= 512 KiB`):
 
-- `GET /health` -> returns `{"schema_version": "dst_native_v1", "obs_dim": 2313, "id_dim": 120, "mask_dim": 2250, "move_actions": 9, "verb_actions": 9, "ckpt_sha256": "...", "steps": 1234}`
+- `GET /health` -> returns `{"schema_version": "dst_native_v1.1", "obs_dim": 2346, "id_dim": 120, "mask_dim": 2250, "move_actions": 9, "verb_actions": 9, "ckpt_sha256": "...", "steps": 1234}`
 - `POST /reset` -> clears recurrent policy hidden state (`h_actor = None`) and frame trackers.
 - `POST /act` -> **Request JSON:**
   ```json
   {
-    "schema_version": "dst_native_v1",
+    "schema_version": "dst_native_v1.1",
     "req_id": 42,
     "sim_t": 12.667,
-    "obs": [/* 2313 finite floats */],
+    "obs": [/* 2346 finite floats */],
     "ids": [/* 120 uint32 Klei hashes */],
     "masks": [/* 2250 ints strictly 0 or 1 */],
     "ent_guids": [/* 32 uint32 GUIDs (0 if empty), aligned 1:1 with ent_obs[0..32] */],
@@ -615,7 +615,7 @@ Keep the same loopback security posture as `combat_train/serve.py` (`127.0.0.1` 
 - `POST /act` -> **Response JSON:**
   ```json
   {
-    "schema_version": "dst_native_v1",
+    "schema_version": "dst_native_v1.1",
     "req_id": 42,
     "move_dir": 1,
     "move_dx": 1.0,
@@ -692,7 +692,7 @@ def _require_int_in_range(name: str, value: object, lo: int, hi: int) -> int:
 
 
 class DstNativePool:
-    """Zero-copy `python -O`-safe, non-copyable ctypes wrapper over `libdst_rl` (`dst_native_v1` v1.0 Final)."""
+    """Zero-copy `python -O`-safe, non-copyable ctypes wrapper over `libdst_rl` (`dst_native_v1.1`)."""
 
     __slots__ = (
         "_lib",
@@ -744,17 +744,17 @@ class DstNativePool:
             raise RuntimeError(f"dst_pool_obs_spec failed with code {rc}")
 
         expected_spec = {
-            "schema_version": 1,
+            "schema_version": 2,
             "move_actions": 9,
             "verb_actions": 9,
-            "self_dim": 73,
+            "self_dim": 74,
             "max_inv_slots": 32,
             "inv_feat_dim": 32,
             "max_ent_slots": 32,
-            "ent_feat_dim": 32,
+            "ent_feat_dim": 33,
             "max_rec_slots": 24,
             "rec_feat_dim": 8,
-            "flat_obs_dim": 2313,
+            "flat_obs_dim": 2346,
             "flat_id_dim": 120,
             "flat_mask_dim": 2250,
         }
@@ -762,7 +762,7 @@ class DstNativePool:
             actual_val = getattr(spec, field_name)
             if actual_val != expected_val:
                 raise RuntimeError(
-                    f"dst_native_v1 ABI mismatch on {field_name}: got {actual_val}, expected {expected_val}"
+                    f"dst_native_v1.1 ABI mismatch on {field_name}: got {actual_val}, expected {expected_val}"
                 )
 
         handle = lib.dst_pool_create(
@@ -975,11 +975,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
-# Locked `dst_native_v1` v1.0 Final slice offsets
-SELF_END = 73
-INV_END = 73 + 32 * 32           # 1097
-ENT_END = 1097 + 32 * 32         # 2121
-REC_END = 2121 + 24 * 8          # 2313
+# Locked `dst_native_v1.1` slice offsets
+SELF_END = 74
+INV_END = 74 + 32 * 32           # 1098
+ENT_END = 1098 + 32 * 33         # 2154
+REC_END = 2154 + 24 * 8          # 2346
 
 MASK_MOVE_SL = slice(0, 9)       # [9]
 MASK_VERB_SL = slice(9, 18)      # [9]
@@ -1080,7 +1080,7 @@ def masked_log_probs_and_entropy(
 
 
 class DstNativeV1Policy(nn.Module):
-    """9-verb autoregressive pointer-head Actor-Critic for `dst_native_v1` (v1.0 Final)."""
+    """9-verb autoregressive pointer-head Actor-Critic for `dst_native_v1.1`."""
 
     def __init__(
         self,
@@ -1101,9 +1101,9 @@ class DstNativeV1Policy(nn.Module):
         self.anim_emb = nn.Embedding(anim_buckets, emb_dim, padding_idx=0)
         self.recipe_emb = nn.Embedding(recipe_buckets, emb_dim, padding_idx=0)
 
-        self.self_enc = nn.Sequential(nn.Linear(73, d_model), nn.LayerNorm(d_model), nn.SiLU())
+        self.self_enc = nn.Sequential(nn.Linear(74, d_model), nn.LayerNorm(d_model), nn.SiLU())
         self.inv_enc = nn.Sequential(nn.Linear(32 + emb_dim, d_model), nn.LayerNorm(d_model), nn.SiLU())
-        self.ent_enc = nn.Sequential(nn.Linear(32 + 2 * emb_dim, d_model), nn.LayerNorm(d_model), nn.SiLU())
+        self.ent_enc = nn.Sequential(nn.Linear(33 + 2 * emb_dim, d_model), nn.LayerNorm(d_model), nn.SiLU())
         self.rec_enc = nn.Sequential(nn.Linear(8 + emb_dim, d_model), nn.LayerNorm(d_model), nn.SiLU())
 
         enc_layer = nn.TransformerEncoderLayer(
@@ -1149,7 +1149,7 @@ class DstNativeV1Policy(nn.Module):
         B = obs.shape[0]
         self_x = obs[:, :SELF_END]
         inv_x = obs[:, SELF_END:INV_END].view(B, 32, 32)
-        ent_x = obs[:, INV_END:ENT_END].view(B, 32, 32)
+        ent_x = obs[:, INV_END:ENT_END].view(B, 32, 33)
         rec_x = obs[:, ENT_END:REC_END].view(B, 24, 8)
 
         inv_pid = klei_hash_to_bucket(ids[:, 0:32], self.prefab_buckets)

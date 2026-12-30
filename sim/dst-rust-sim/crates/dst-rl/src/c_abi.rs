@@ -50,7 +50,7 @@ use crate::RlError;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DstPoolObsSpec {
-    /// Numeric schema revision (`1` = `"dst_native_v1"`).
+    /// Numeric schema revision (`2` = `"dst_native_v1.1"`).
     pub schema_version: u32,
     pub move_actions: u32,
     pub verb_actions: u32,
@@ -260,6 +260,14 @@ impl Backend {
         }
     }
 
+    fn step_damage(&self) -> &[f32] {
+        match self {
+            Self::Synthetic(pool) => pool.step_damage(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.step_damage(),
+        }
+    }
+
     fn reset(&mut self, mask: Option<&[u8]>, seeds: Option<&[u64]>) -> Result<(), RlError> {
         match self {
             Self::Synthetic(pool) => pool.reset(mask, seeds),
@@ -304,7 +312,7 @@ fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
 }
 
 #[inline]
-fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize, usize); 6] {
+fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize, usize); 7] {
     let h_start = handle as usize;
     let obs_start = pool.obs_flat().as_ptr() as usize;
     let id_start = pool.id_flat().as_ptr() as usize;
@@ -320,7 +328,8 @@ fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize
         pool.priv_flat()
             .and_then(|p| byte_range(p.as_ptr(), p.len()))
             .unwrap_or_default(),
-        // Protect all shared memory, including outcomes, action, reset, reward and control segments too.
+        byte_range(pool.step_damage().as_ptr(), pool.step_damage().len()).unwrap_or_default(),
+        // Protect all shared memory, including outcomes, step_damage, action, reset, reward and control segments too.
         match pool {
             Backend::Synthetic(_) => (0, 0),
             #[cfg(unix)]
@@ -329,7 +338,7 @@ fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize
     ]
 }
 
-/// Writes the locked `dst_native_v1` layout constants into `*out`.
+/// Writes the locked `dst_native_v1.1` layout constants into `*out`.
 /// Returns `0` on success, `-1` if `out` is null, misaligned, or wraps address space.
 ///
 /// # Safety
@@ -397,6 +406,22 @@ pub unsafe extern "C" fn dst_pool_outcomes_ptr(handle: *const DstPoolHandle) -> 
             #[cfg(unix)]
             Backend::Real(pool) => pool.outcomes().as_ptr(),
         }
+    }))
+    .unwrap_or(ptr::null())
+}
+
+/// Stable read-only per-lane authoritative HP damage taken during the most recent step,
+/// retained through automatic reset and zeroed on explicit reset.
+///
+/// # Safety
+/// Same handle and synchronization contract as [`dst_pool_obs_ptr`].
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_step_damage_ptr(handle: *const DstPoolHandle) -> *const f32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !check_aligned(handle) {
+            return ptr::null();
+        }
+        (*handle).pool.step_damage().as_ptr()
     }))
     .unwrap_or(ptr::null())
 }
@@ -615,7 +640,7 @@ pub unsafe extern "C" fn dst_pool_step(
     .unwrap_or(-1)
 }
 
-/// Returns a read-only pointer to the contiguous `[num_envs, 2313]` float32 observation buffer.
+/// Returns a read-only pointer to the contiguous `[num_envs, 2346]` float32 observation buffer.
 /// Valid until [`dst_pool_destroy`] (do not read concurrently with `dst_pool_step`/`dst_pool_reset`).
 ///
 /// # Safety

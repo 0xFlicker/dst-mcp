@@ -299,6 +299,7 @@ def _bind(lib: ct.CDLL) -> None:
         "dst_pool_create_real_lua": (create_args, handle),
         "dst_pool_priv_spec": ([ct.POINTER(DstPoolPrivSpec)], ct.c_int32),
         "dst_pool_outcomes_ptr": ([handle], ct.c_void_p),
+        "dst_pool_step_damage_ptr": ([handle], floats),
         "dst_pool_priv_ptr": ([handle], floats),
     }
     for name, signature in optional.items():
@@ -444,7 +445,7 @@ class DstNativePool(_NonCopyable):
     Consume before the next step/reset. Never read borrowed data concurrently
     with a native write. The handle stays alive until the last borrow expires.
     """
-    __slots__ = ("_owner", "_config", "_views", "_priv", "_outcomes", "_rewards", "_dones", "_lock")
+    __slots__ = ("_owner", "_config", "_views", "_priv", "_outcomes", "_step_damage", "_rewards", "_dones", "_lock")
     OVERWORLD_SURVIVAL, SPIDER_COMBAT, CAVES_SURVIVAL, ANCIENT_GUARDIAN = range(4)
 
     def __init__(self, lib_path: str | Path | None = None, num_envs: int = 1,
@@ -476,6 +477,9 @@ class DstNativePool(_NonCopyable):
                 "rebuild sim/dst-rust-sim release library"
             )
         object.__setattr__(self, "_outcomes", owner.view(ptr, n, 1, np.uint8).reshape(n) if ptr else None)
+        dmg_ptr = getattr(lib, "dst_pool_step_damage_ptr", None)
+        dptr = dmg_ptr(owner.ptr) if dmg_ptr is not None else None
+        object.__setattr__(self, "_step_damage", owner.view(dptr, n, 1, np.float32).reshape(n) if dptr else None)
         object.__setattr__(self, "_rewards", np.empty(n, dtype=np.float32))
         object.__setattr__(self, "_dones", np.empty(n, dtype=np.uint8))
 
@@ -529,6 +533,12 @@ class DstNativePool(_NonCopyable):
             self._require_open()
             return self._outcomes
 
+    @property
+    def step_damage(self) -> np.ndarray | None:
+        with self._lock:
+            self._require_open()
+            return self._step_damage
+
     def reset(self, env_mask: np.ndarray | None = None, seeds: np.ndarray | None = None, *, copy=True):
         with self._lock:
             owner = self._require_open()
@@ -560,7 +570,7 @@ class DstNativePool(_NonCopyable):
 
     def close(self) -> None:
         with self._lock:
-            for field in ("_views", "_priv", "_outcomes", "_owner"):
+            for field in ("_views", "_priv", "_outcomes", "_step_damage", "_owner"):
                 object.__setattr__(self, field, None)
 
 
@@ -582,6 +592,10 @@ class MultiScenarioPool(_NonCopyable):
         if any(available) and not all(available):
             raise ValueError("all component pools must have the same outcome availability")
         self._outcomes = np.empty(self.num_envs, np.uint8) if all(available) else None
+        dmg_avail = [p.step_damage is not None for p in pools]
+        if any(dmg_avail) and not all(dmg_avail):
+            raise ValueError("all component pools must have the same step_damage availability")
+        self._step_damage = np.empty(self.num_envs, np.float32) if all(dmg_avail) else None
         self._refresh_outcomes()
 
     @property
@@ -590,10 +604,19 @@ class MultiScenarioPool(_NonCopyable):
             return None
         return np.frombuffer(memoryview(self._outcomes).toreadonly(), dtype=np.uint8)
 
+    @property
+    def step_damage(self) -> np.ndarray | None:
+        if self._step_damage is None:
+            return None
+        return np.frombuffer(memoryview(self._step_damage).toreadonly(), dtype=np.float32)
+
     def _refresh_outcomes(self):
         if self._outcomes is not None:
             for pool, lanes in zip(self.pools, self.slices):
                 self._outcomes[lanes] = pool.outcomes
+        if self._step_damage is not None:
+            for pool, lanes in zip(self.pools, self.slices):
+                self._step_damage[lanes] = pool.step_damage
 
     @classmethod
     def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None):
@@ -628,7 +651,8 @@ class MultiScenarioPool(_NonCopyable):
 
     def _check_inputs(self, **inputs):
         for pool in self.pools:
-            outputs = (*pool.views, pool._rewards, pool._dones, pool.priv_obs, pool.outcomes, self._outcomes)
+            outputs = (*pool.views, pool._rewards, pool._dones, pool.priv_obs,
+                       pool.outcomes, self._outcomes, pool.step_damage, self._step_damage)
             for name, array in inputs.items():
                 if isinstance(array, np.ndarray) and any(
                         np.shares_memory(array, out) for out in outputs if out is not None):

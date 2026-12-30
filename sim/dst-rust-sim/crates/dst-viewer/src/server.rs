@@ -114,6 +114,16 @@ pub enum VerbMask {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
+pub struct RlTaskTelemetry {
+    pub mode: Option<u8>,
+    pub waypoint_active: Option<bool>,
+    pub dx: Option<f32>,
+    pub dz: Option<f32>,
+    pub dist: Option<f32>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct RlTelemetryStep {
     pub tick: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -130,7 +140,7 @@ pub struct RlTelemetryStep {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_dmg_5s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub task: Option<serde_json::Value>,
+    pub task: Option<RlTaskTelemetry>,
     pub darkness_ticks: Option<u32>,
     pub vis_radius: Option<f32>,
     pub in_light: Option<bool>,

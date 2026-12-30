@@ -2113,6 +2113,8 @@ mod tests {
         assert!(html.contains("id=\"risk\""));
         assert!(html.contains("EVADE ADVISED"));
         assert!(html.contains("is_designated_target"));
+        assert!(html.contains("Number.isInteger(rawMode)"));
+        assert!(html.contains("['expected_dmg_5s', '#ffae67', 'hp']"));
     }
 
     #[test]
@@ -2152,7 +2154,7 @@ mod tests {
         });
         std::fs::write(&side, format!("{header}\n{row0}\n")).unwrap();
         let srv = ViewerServer::bind(ViewerConfig {
-            replay_path: replay,
+            replay_path: replay.clone(),
             diff_path: None,
             assets_dir: None,
             port: 0,
@@ -2169,6 +2171,20 @@ mod tests {
         let frame: serde_json::Value = serde_json::from_slice(&f_body).unwrap();
         assert_eq!(frame["rl_telemetry"]["task"]["mode"], 4);
         assert_eq!(frame["rl_telemetry"]["entities_obs"][0]["is_designated_target"], true);
+
+        // F-013: Malformed task.mode (object instead of integer) must be rejected cleanly by typed deserialization.
+        let bad_row = serde_json::json!({
+            "type": "step", "step": 0, "tick": 0,
+            "task": {"mode": {"toString": null}}
+        });
+        std::fs::write(&side, format!("{header}\n{bad_row}\n")).unwrap();
+        assert!(ViewerServer::bind(ViewerConfig {
+            replay_path: replay,
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        })
+        .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -23,8 +23,9 @@ import torch.nn.functional as F
 from . import ENT_END, ENT_FEAT, INV_END
 from .behavior_runner import format_behavior_runner_report
 from .env import DstNativePool, MultiScenarioPool, SCENARIOS, stage_scenarios
-from .eval import (VAL_SEED_MIN, client_tensors, decode_terminal_outcome, episode_outcome,
-                   evaluate_policy, resolve_effective_shard, scenario_configs, write_report)
+from .eval import (VAL_SEED_MIN, client_tensors, decode_terminal_outcome, effective_ticks_per_step,
+                   episode_outcome, evaluate_policy, resolve_effective_shard, scenario_configs,
+                   write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
 
@@ -235,7 +236,15 @@ def _aux_loss(out, batch, denoms=None):
     return loss
 
 
-RISK_HORIZON_STEPS = 75  # 5 seconds at 15 Hz
+RISK_HORIZON_SECONDS = 5.0
+RISK_SIM_HZ = 30
+RISK_HORIZON_STEPS = 75  # 5 seconds at default 15 Hz (ticks_per_step == 2)
+
+
+def risk_horizon_steps(ticks_per_step: int = 2) -> int:
+    """Convert the 5-second Risk Advisor window into policy decision steps."""
+    ticks = effective_ticks_per_step({"ticks_per_step": ticks_per_step})
+    return max(1, round(RISK_HORIZON_SECONDS * RISK_SIM_HZ / ticks))
 
 
 def compute_risk_targets(length: int, num_envs: int, completed, hp_step_dmg: np.ndarray,
@@ -343,7 +352,11 @@ class RolloutCollector:
             if not np.isfinite(new_obs).all() or not np.isfinite(rewards).all():
                 raise ValueError("non-finite environment transition")
             next_hp = np.round(new_obs[:, 5] * new_obs[:, 6] * 300.0)
-            hp_step_dmg[t] = np.where(dones == 0, np.maximum(0.0, cur_hp - next_hp), 0.0)
+            native_dmg = getattr(self.pool, "step_damage", None)
+            if native_dmg is not None:
+                hp_step_dmg[t] = np.maximum(0.0, np.asarray(native_dmg, dtype=np.float32))
+            else:
+                hp_step_dmg[t] = np.where(dones == 0, np.maximum(0.0, cur_hp - next_hp), 0.0)
             for key, x in (("obs", obs), ("ids", ids), ("masks", masks), ("hx", self.hx),
                            ("critic_hx", self.critic_hx), ("prev_done", self.prev_done),
                            ("actions", out["actions"]), ("log_prob", out["log_prob"]),
@@ -367,7 +380,7 @@ class RolloutCollector:
                     outcome = (decode_terminal_outcome(int(outcomes[i])) if cfg.real_lua or outcomes is not None
                                else episode_outcome(self.specs[i], self.lengths[i], rewards[i],
                                                     real_lua=False, pool_options=cfg.pool_options))
-                    if outcome == "death":
+                    if outcome == "death" and native_dmg is None:
                         hp_step_dmg[t, i] = max(0.0, float(cur_hp[i]))
                     completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], outcome))
                     self.returns[i] = self.lengths[i] = 0
@@ -380,7 +393,10 @@ class RolloutCollector:
             bootstrap = model.critic(obs, ids, _privileged(self.pool, device),
                                      self.critic_hx, self.prev_done)["value"]
         batch = {k: torch.stack(v) for k, v in data.items()}
-        for rk, rv in compute_risk_targets(length, self.pool.num_envs, completed, hp_step_dmg).items():
+        horizon = risk_horizon_steps(effective_ticks_per_step(cfg.pool_options))
+        for rk, rv in compute_risk_targets(
+            length, self.pool.num_envs, completed, hp_step_dmg, horizon=horizon
+        ).items():
             batch[rk] = torch.from_numpy(rv).to(device)
         inputs = (batch["rewards"], batch["dones"], batch["values"], bootstrap, cfg.gamma)
         adv, batch["returns"] = compute_gae(*inputs, cfg.gae_lambda)
@@ -526,7 +542,9 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
                 critic_opt.zero_grad(set_to_none=True)
                 early_stop = True
                 break
-            for params in (model.actor_parameters(), model.critic.parameters()):
+            # Clip policy+aux, risk_head, and critic strictly independently so
+            # supervised risk gradients can never shrink clipped PPO policy updates.
+            for params in (model.policy_parameters(), model.risk_parameters(), model.critic.parameters()):
                 torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             actor_opt.step()
             critic_opt.step()
@@ -652,12 +670,14 @@ def main(argv=None):
     args = vars(parser.parse_args(argv))
     stage = args.pop("stage")
     if stage is not None:
-        names = list(stage_scenarios(args["shard"], stage))
         pool_opts = dict(args["pool_options"] or {})
-        pool_opts.setdefault("scenario_mix", names)
+        eff_shard = resolve_effective_shard(args["shard"], pool_opts)
+        train_names = list(stage_scenarios(eff_shard, stage))
+        pool_opts.setdefault("scenario_mix", train_names)
         args["pool_options"] = pool_opts
         eval_opts = dict(args["eval_pool_options"] or {})
-        eval_opts.setdefault("scenario_mix", names)
+        eval_shard = resolve_effective_shard(eff_shard, eval_opts)
+        eval_opts.setdefault("scenario_mix", list(stage_scenarios(eval_shard, stage)))
         args["eval_pool_options"] = eval_opts
     model = ModelConfig(**{k: args.pop(k) for k in asdict(defaults.model) if k in args})
     train_ppo(PPOConfig(model=model, **args))

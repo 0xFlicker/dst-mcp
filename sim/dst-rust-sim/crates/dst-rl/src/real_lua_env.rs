@@ -552,7 +552,7 @@ function score.mob(state, m, index, is_goal, is_bystander)
         if data and data.attacker == p then
             if row.bystander then
                 state.bystander_hits = state.bystander_hits + 1
-            else
+            elseif not state.evade_mode then
                 local dealt = math.min(row.hp, math.max(0, data.damageresolved or 0))
                 state.damage = state.damage + dealt / row.maxhp
                 row.hp = row.hp - dealt
@@ -661,7 +661,7 @@ function score.listen(s)
     listen("attacked", function() s.hits = s.hits + 1 end)
     listen("killed", function(_, data)
         local row = data and data.victim and s.by_id[data.victim.GUID]
-        if row and row.goal and not row.bystander then s.kills = s.kills + 1 end
+        if not s.evade_mode and row and row.goal and not row.bystander then s.kills = s.kills + 1 end
     end)
     listen("itemget", function(_, data)
         if data and data.item then
@@ -911,6 +911,8 @@ local function clear(s, nextplan)
     local keep = p:IsValid() and c.health and not c.health:IsDead()
         and not p:HasTag("playerghost") and not p:HasTag("frozen")
         and not p:HasTag("fire") and not p:HasTag("sleeping")
+        and not (c.freezable and ((c.freezable.coldness or 0) > 0 or c.freezable:IsFrozen()))
+        and not (c.grogginess and (c.grogginess.grog_amount or 0) > 0)
         and not (p.sg and (p.sg:HasStateTag("drowning") or p.sg:HasStateTag("falling")))
     if p:IsValid() then
         p:ClearBufferedAction()
@@ -964,6 +966,9 @@ local function setphase(phase, frac, nm_phase)
     ws.iscaveday, ws.iscavedusk, ws.iscavenight = ws.isday, ws.isdusk, ws.isnight
     ws.time = ws.isday and frac * .625 or (ws.isdusk and .625 + frac * .25 or .875 + frac * .125)
     ws.isnewmoon = ws.isnight
+    if ws.nightmarephase ~= nm_phase then
+        TheWorld:PushEvent("nightmarephasechanged", nm_phase)
+    end
     ws.nightmarephase = nm_phase
     ws.isnightmarewild = nm_phase == "wild"
     ws.isnightmarecalm = nm_phase == "calm"
@@ -983,7 +988,7 @@ local function put(spec)
 end
 
 local function apply_condition(item, pct)
-    if not pct or pct >= 0.999 then return end
+    if not pct then return end
     local c = item.components
     if c.finiteuses then c.finiteuses:SetPercent(pct) end
     if c.armor then c.armor:SetPercent(pct) end
@@ -1129,11 +1134,6 @@ local function advance(s, tick, phase, frac)
     setphase(phase, frac, nm_phase)
     if nm_phase ~= s.last_nm_phase then
         s.last_nm_phase = nm_phase
-        for _, f in ipairs(s.fissures) do
-            if f:IsValid() and f.OnNightmarePhaseChanged then
-                f:OnNightmarePhaseChanged(nm_phase, false)
-            end
-        end
     end
     if s.plan.dim_flower_tick > 0 and tick == s.plan.dim_flower_tick then
         for _, fl in ipairs(s.dim_flowers) do
@@ -1353,6 +1353,8 @@ pub struct RealLuaEnv {
     steps: u32,
     horizon: u32,
     darkness: u32,
+    prev_hurt: f32,
+    last_step_damage: f32,
     last_terminal: Option<TerminalOutcome>,
     reward: Reward,
     rpc: RpcDelayQueue,
@@ -1427,6 +1429,8 @@ impl RealLuaEnv {
             steps: 0,
             horizon: 0,
             darkness: 0,
+            prev_hurt: 0.0,
+            last_step_damage: 0.0,
             last_terminal: None,
             reward: Reward::default(),
             rpc: RpcDelayQueue::new(LatencyConfig::headless_zero(), seed),
@@ -1449,6 +1453,7 @@ impl RealLuaEnv {
         });
         self.start_episode(seed)?;
         self.last_terminal = None;
+        self.last_step_damage = 0.0;
         Ok(())
     }
 
@@ -1568,6 +1573,8 @@ impl RealLuaEnv {
             .max_episode_steps
             .unwrap_or_else(|| (plan.horizon_seconds * 30).div_ceil(self.ticks_per_step()));
         self.darkness = 0;
+        self.prev_hurt = 0.0;
+        self.last_step_damage = 0.0;
         self.reward = Reward::default();
         self.due.clear();
         self.rpc = RpcDelayQueue::new(latency, seed ^ SEED_STRIDE);
@@ -1643,8 +1650,10 @@ impl RealLuaEnv {
         let result = self.step_episode(action, |_| Ok(()))?;
         if result.1 {
             let terminal = self.last_terminal;
+            let step_dmg = self.last_step_damage;
             self.reset(None)?;
             self.last_terminal = terminal;
+            self.last_step_damage = step_dmg;
         }
         Ok(result)
     }
@@ -1669,6 +1678,9 @@ impl RealLuaEnv {
         self.steps += 1;
         let outcome: Outcome = self.outcome.call(&self.state)?;
         let dead = outcome.0;
+        let hurt_total = outcome.4;
+        self.last_step_damage = (hurt_total - self.prev_hurt).max(0.0);
+        self.prev_hurt = hurt_total;
         let hp = outcome.15;
         let elapsed = self.sim.tick() - self.start_tick;
         // Mid-episode crisis switch: planner flips directive to EvadeEscape.
@@ -1695,11 +1707,13 @@ impl RealLuaEnv {
                 .task
                 .waypoint
                 .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) < 2.5);
+        let lit_or_nv = self.darkness == 0 || self.nightvision.call::<bool>(&self.state)?;
         let at_anchor = self.task.mode != TaskMode::DefendOnly
-            || self
-                .task
-                .waypoint
-                .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) <= 3.0);
+            || (lit_or_nv
+                && self
+                    .task
+                    .waypoint
+                    .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) <= 3.0));
         let (reward, done) = self.reward.update(
             outcome,
             self.task.mode,
@@ -1721,6 +1735,9 @@ impl RealLuaEnv {
                     .clone();
                 // Directive updates arrive immediately from the local client planner.
                 view.player.task = self.task;
+                for ent in &mut view.entities {
+                    ent.is_designated_target = self.target_guids.contains(&ent.guid);
+                }
                 view
             } else {
                 self.snapshot()?
@@ -1734,6 +1751,11 @@ impl RealLuaEnv {
     /// Outcome of the last step, retained through automatic episode reset.
     pub fn last_terminal_outcome(&self) -> Option<TerminalOutcome> {
         self.last_terminal
+    }
+
+    /// Authoritative HP damage taken during the last step, retained through auto-reset.
+    pub fn last_step_damage(&self) -> f32 {
+        self.last_step_damage
     }
 
     pub fn view(&self) -> &ZeroCheatView {
@@ -2719,5 +2741,359 @@ mod tests {
             bank_env.step(NativeAction::default()).unwrap();
             check(&bank_env);
         }
+    }
+
+    #[test]
+    fn evade_escape_accrues_no_offensive_combat_reward() {
+        // F-001: Neither initial EvadeEscape nor post-crisis EvadeEscape rewards damage or kills.
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut seed_evade = None;
+        for seed in 1u64..200 {
+            let mut rng = DeterministicRng::seed_from_u64(seed);
+            let _ = pick(&mut rng, 1);
+            let plan =
+                EpisodePlan::sample(Scenario::OwS2EvadeOverwhelmed, ShardKind::Surface, &mut rng);
+            if plan.mode == TaskMode::EvadeEscape {
+                seed_evade = Some(seed);
+                break;
+            }
+        }
+        let seed = seed_evade.expect("evade seed");
+        let cfg = Arc::get_mut(&mut assets).unwrap();
+        cfg.mix = vec![Scenario::OwS2EvadeOverwhelmed];
+        cfg.options.seed = seed;
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::EvadeEscape);
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local m = s.mobs[1].ent
+                m:PushEvent("attacked", { attacker = s.player, damageresolved = 50 })
+                s.player:PushEvent("killed", { victim = m })
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (r, done) = env.step(NativeAction::default()).unwrap();
+        assert!(!done);
+        assert!(r <= 0.0, "EvadeEscape must not award offensive reward, got {r}");
+        let dmg: f32 = env.state.get("damage").unwrap();
+        let kills: u32 = env.state.get("kills").unwrap();
+        assert_eq!(dmg, 0.0);
+        assert_eq!(kills, 0);
+    }
+
+    #[test]
+    fn stand_ground_caves_requires_light_or_nightvision_for_victory() {
+        // F-002: DefendOnly in darkness must not declare victory without light or nightvision.
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::CvS2StandGroundCaves];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::DefendOnly);
+        // Remove props/lights, unequip Wilson's light, and kill all goal attackers at anchor.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, fl in ipairs(s.dim_flowers) do if fl:IsValid() then fl:Remove() end end
+                for _, f in ipairs(s.fissures) do if f:IsValid() then f:Remove() end end
+                local inv = s.player.components.inventory
+                for _, slot in pairs({EQUIPSLOTS.HANDS, EQUIPSLOTS.HEAD}) do
+                    local it = inv:GetEquippedItem(slot)
+                    if it and (it.prefab == "lantern" or it.prefab == "minerhat" or it.prefab == "molehat" or it.prefab == "torch") then
+                        inv:Unequip(slot)
+                        inv:GiveItem(it)
+                    end
+                end
+                for _, row in ipairs(s.mobs) do
+                    if row.goal then row.ent.components.health:Kill() end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_dark) = env.step(NativeAction::default()).unwrap();
+        assert!(!done_dark, "StandGround must not win in darkness");
+        assert!(env.darkness > 0);
+        // Enable nightvision -> immediate Victory at anchor!
+        env.sim
+            .host()
+            .lua()
+            .load(r#"ThePlayer.components.playervision:PushForcedNightVision("test", 1)"#)
+            .exec()
+            .unwrap();
+        let (_, done_nv) = env.step(NativeAction::default()).unwrap();
+        assert!(done_nv);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
+    }
+
+    #[test]
+    fn simultaneous_victory_and_damage_preserves_step_damage_through_auto_reset() {
+        // F-003: Nonfatal terminal-step damage must survive auto-reset via step_damage().
+        let Some(assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut env = RealLuaEnv::new(assets.clone(), 0).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                s.player.components.health:DoDelta(-27)
+                for _, row in ipairs(s.mobs) do
+                    if row.goal then row.ent.components.health:Kill() end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done) = env.step(NativeAction::default()).unwrap();
+        assert!(done);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
+        assert!(
+            (env.last_step_damage() - 27.0).abs() < 0.5,
+            "expected ~27 terminal damage, got {}",
+            env.last_step_damage()
+        );
+        #[cfg(unix)]
+        {
+            let pool = crate::MpSimPool::encoded_fixture(&assets.options, &env);
+            let handle = crate::DstPoolHandle::from_fixture(pool);
+            unsafe {
+                let d = *crate::dst_pool_step_damage_ptr(&handle);
+                assert!((d - 27.0).abs() < 0.5, "C-ABI step_damage={d}");
+            }
+        }
+        env.reset(Some(193)).unwrap();
+        assert_eq!(env.last_step_damage(), 0.0);
+    }
+
+    #[test]
+    fn crisis_switch_clears_delayed_designated_targets() {
+        // F-004: TargetMobs -> EvadeEscape switch under obs_delay must clear stale is_designated_target.
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut chosen = None;
+        for seed in 1u64..600 {
+            let mut rng = DeterministicRng::seed_from_u64(seed);
+            let _ = pick(&mut rng, 1);
+            let plan =
+                EpisodePlan::sample(Scenario::OwS2HoundsWithPigs, ShardKind::Surface, &mut rng);
+            if plan.mode == TaskMode::TargetMobs && plan.crisis_switch.is_some() {
+                chosen = Some(seed);
+                break;
+            }
+        }
+        let seed = chosen.expect("expected TargetMobs crisis seed");
+        let cfg = Arc::get_mut(&mut assets).unwrap();
+        cfg.mix = vec![Scenario::OwS2HoundsWithPigs];
+        cfg.options.seed = seed;
+        cfg.options.obs_delay_ticks = Some(4);
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::TargetMobs);
+        assert!(env.view().entities.iter().any(|e| e.is_designated_target));
+        env.sim
+            .host()
+            .lua()
+            .load("ThePlayer.components.health:SetCurrentHealth(30)")
+            .exec()
+            .unwrap();
+        let (_, done) = env.step(NativeAction::default()).unwrap();
+        assert!(!done);
+        assert_eq!(env.task.mode, TaskMode::EvadeEscape);
+        assert_eq!(env.view().player.task.mode, TaskMode::EvadeEscape);
+        assert!(
+            env.view().entities.iter().all(|e| !e.is_designated_target),
+            "delayed observation retained stale is_designated_target after EvadeEscape switch"
+        );
+    }
+
+    #[test]
+    fn partial_coldness_forces_clean_respawn_matching_cold_start() {
+        // F-005: Partial freezable coldness from icehound must not leak across warm reset.
+        let Some(assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let original = env.player;
+        env.sim
+            .host()
+            .lua()
+            .load("ThePlayer.components.freezable:AddColdness(1.5)")
+            .exec()
+            .unwrap();
+        let cold_before: f32 = env
+            .sim
+            .host()
+            .lua()
+            .load("return ThePlayer.components.freezable.coldness")
+            .eval()
+            .unwrap();
+        assert!(cold_before > 0.0);
+        env.reset(Some(193)).unwrap();
+        assert_ne!(
+            env.player, original,
+            "partially chilled player must not be warm-reused"
+        );
+        let cold_after: f32 = env
+            .sim
+            .host()
+            .lua()
+            .load("return ThePlayer.components.freezable.coldness")
+            .eval()
+            .unwrap();
+        assert_eq!(cold_after, 0.0);
+    }
+
+    #[test]
+    fn nightmarelight_and_fissure_pulse_across_nightmare_phases() {
+        // F-006: Both nightmarelight (WatchWorldState) and fissure must change light across phases.
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let mut seed_light = None;
+        let mut seed_fissure = None;
+        for seed in 1u64..200 {
+            let mut rng = DeterministicRng::seed_from_u64(seed);
+            let _ = pick(&mut rng, 1);
+            let plan = EpisodePlan::sample(Scenario::CvS2ShadowPair, ShardKind::Caves, &mut rng);
+            if plan.ground.contains(&"nightmarelight") && seed_light.is_none() {
+                seed_light = Some(seed);
+            }
+            if plan.ground.contains(&"fissure") && seed_fissure.is_none() {
+                seed_fissure = Some(seed);
+            }
+            if seed_light.is_some() && seed_fissure.is_some() {
+                break;
+            }
+        }
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::CvS2ShadowPair];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        for (name, seed) in [
+            ("nightmarelight", seed_light.expect("nightmarelight seed")),
+            ("fissure", seed_fissure.expect("fissure seed")),
+        ] {
+            env.reset(Some(seed)).unwrap();
+            let read_radius = |env: &RealLuaEnv| -> f32 {
+                env.sim
+                    .host()
+                    .lua()
+                    .load("local s = ...; return s.fissures[1].Light:GetRadius()")
+                    .call(&env.state)
+                    .unwrap()
+            };
+            // Wild at tick 0 -> lit (radius > 0).
+            let r_wild = read_radius(&env);
+            assert!(r_wild > 1.0, "{name} expected wild light radius > 1, got {r_wild}");
+            // Step past tick 600 (calm phase) + light fade + random 0..2s phase task delay.
+            env.sim
+                .host()
+                .lua()
+                .load("local s = ...; for _, m in ipairs(s.mobs) do m.ent:Remove() end")
+                .call::<()>(&env.state)
+                .unwrap();
+            for _ in 0..760 {
+                env.tick().unwrap();
+            }
+            let r_calm = read_radius(&env);
+            assert!(
+                r_calm < r_wild,
+                "{name} did not dim in calm phase (wild={r_wild}, calm={r_calm})"
+            );
+        }
+    }
+
+    #[test]
+    fn privileged_impact_frames_match_native_stategraphs() {
+        // F-010: Verify catcoon (16), bee (15), molebat (10) report accurate windup countdown.
+        let Some(mut ow_assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut ow_assets).unwrap().mix = vec![Scenario::OwS1CatcoonFrogBee];
+        let mut ow_env = RealLuaEnv::new(ow_assets, 0).unwrap();
+        for (prefab, expected_frame) in [("catcoon", 16.0f32), ("bee", 15.0f32)] {
+            ow_env.reset(Some(77)).unwrap();
+            ow_env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s, name = ...
+                    for _, row in ipairs(s.mobs) do row.ent:Remove() end
+                    local m = SpawnPrefab(name)
+                    local px, _, pz = s.player.Transform:GetWorldPosition()
+                    m.Transform:SetPosition(px + 2, 0, pz)
+                    m.sg:GoToState("attack", s.player)
+                "#,
+                )
+                .call::<()>((&ow_env.state, prefab))
+                .unwrap();
+            let view = ow_env.snapshot().unwrap();
+            let slot = view
+                .entities
+                .iter()
+                .position(|e| e.prefab == prefab)
+                .unwrap();
+            let mut priv_buf = [0.0f32; PRIV_DIM];
+            ow_env
+                .critic
+                .as_ref()
+                .unwrap()
+                .write(&ow_env.state, &view, &ow_env.rpc, 0, 1.0, &mut priv_buf)
+                .unwrap();
+            let windup_norm = priv_buf[16 + slot * 16 + 3];
+            let expected_norm = (expected_frame / 30.0) / 2.0;
+            assert!(
+                (windup_norm - expected_norm).abs() < 1e-3,
+                "{prefab}: got windup_norm={windup_norm}, expected {expected_norm}"
+            );
+        }
+        let Some(mut cv_assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut cv_assets).unwrap().mix = vec![Scenario::CvS1Molebat];
+        let mut cv_env = RealLuaEnv::new(cv_assets, 0).unwrap();
+        cv_env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local m = s.mobs[1].ent
+                local px, _, pz = s.player.Transform:GetWorldPosition()
+                m.Transform:SetPosition(px + 2, 0, pz)
+                m.sg:GoToState("attack", s.player)
+            "#,
+            )
+            .call::<()>(&cv_env.state)
+            .unwrap();
+        let view = cv_env.snapshot().unwrap();
+        let slot = view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "molebat")
+            .unwrap();
+        let mut priv_buf = [0.0f32; PRIV_DIM];
+        cv_env
+            .critic
+            .as_ref()
+            .unwrap()
+            .write(&cv_env.state, &view, &cv_env.rpc, 0, 1.0, &mut priv_buf)
+            .unwrap();
+        let expected_norm = (10.0 / 30.0) / 2.0;
+        assert!((priv_buf[16 + slot * 16 + 3] - expected_norm).abs() < 1e-3);
     }
 }

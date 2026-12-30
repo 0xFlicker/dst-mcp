@@ -31,7 +31,8 @@ from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConf
                     make_adam_fast, make_autocast, masked_log_probs_and_entropy,
                     save_checkpoint, symexp, symlog)
 from .ppo import (Curriculum, PPOConfig, RolloutCollector, _make_pool, checkpoint_score, compute_gae,
-                  compute_risk_targets, ppo_update, recurrent_minibatches, schedule, train_ppo)
+                  compute_risk_targets, main as ppo_main, ppo_update, recurrent_minibatches,
+                  risk_horizon_steps, schedule, train_ppo)
 from .replay_io import export_episode_telemetry, telemetry_step
 
 SMALL = ModelConfig(d_model=32, n_layers=1, n_heads=4, gru_dim=48,
@@ -1019,7 +1020,8 @@ class EvaluationTests(unittest.TestCase):
         with DstNativePool(num_envs=1, scenario=0) as native:
             batch = native.reset()
         batch[0][0, 44] = 1
-        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=np.array([4], np.uint8))
+        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None,
+                    outcomes=np.array([4], np.uint8), step_damage=None)
         pool.reset.return_value = batch
         pool.step.return_value = (*batch, np.array([-.101]), np.array([1]))
         episodes, _ = _evaluate_batch(DstNativeV1ActorCritic(SMALL), pool, np.array([1000000]),
@@ -1031,7 +1033,7 @@ class EvaluationTests(unittest.TestCase):
         RolloutCollector(pool, DstNativeV1ActorCritic(SMALL), cfg, cur).collect(1)
         self.assertEqual(cur.scenarios[config.spec.name].win, 0.)
         # Missing outcomes on real_lua must fail fast instead of falling back to reward heuristics.
-        no_out = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None)
+        no_out = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None, step_damage=None)
         no_out.reset.return_value = batch
         no_out.step.return_value = (*batch, np.array([-.101]), np.array([1]))
         with self.assertRaisesRegex(RuntimeError, "pool.outcomes"):
@@ -1045,7 +1047,8 @@ class EvaluationTests(unittest.TestCase):
         with DstNativePool(num_envs=1) as native:
             batch = native.reset()
         cfg = PPOConfig(num_envs=1, real_lua=True, pool_options={"max_episode_steps": 1})
-        pool = Mock(scenarios=[SCENARIOS[1]], num_envs=1, priv_obs=None, outcomes=np.zeros(1, np.uint8))
+        pool = Mock(scenarios=[SCENARIOS[1]], num_envs=1, priv_obs=None,
+                    outcomes=np.zeros(1, np.uint8), step_damage=None)
         def reset(*args, **kwargs):
             pool.outcomes.fill(0)
             return batch
@@ -1123,26 +1126,139 @@ class EvaluationTests(unittest.TestCase):
             self.assertIn(scenario_shard(name), ("overworld", "caves"))
 
     def test_grad_accum_matches_single_minibatch_gradients(self):
-        cfg_1 = PPOConfig(num_envs=4, rollout_len=4, bptt_len=4, num_minibatches=1,
+        # F-012: Exercise active non-uniform risk supervision, padded recurrent spans (T=5, bptt=4),
+        # uneven lane count (N=5), and grad_accum_steps > mb_lanes, comparing pre-step gradients directly.
+        cfg_1 = PPOConfig(num_envs=5, rollout_len=5, bptt_len=4, num_minibatches=1,
                           grad_accum_steps=1, ppo_epochs=1, target_kl=10.0,
                           model=replace(SMALL, aux_heads=True), device="cpu")
-        cfg_2 = replace(cfg_1, grad_accum_steps=2)
         torch.manual_seed(101)
-        m1 = DstNativeV1ActorCritic(cfg_1.model)
-        m2 = DstNativeV1ActorCritic(cfg_1.model)
-        m2.load_state_dict(m1.state_dict())
+        base = DstNativeV1ActorCritic(cfg_1.model)
+        with DstNativePool(num_envs=5) as pool:
+            rollout = RolloutCollector(pool, base, cfg_1, Curriculum(42)).collect(5)
+        # Inject non-uniform active risk labels across completed wins, deaths, and uneven damage.
+        dmg = np.array([
+            [5.0, 0.0, 12.0, 0.0, 3.0],
+            [0.0, 40.0, 0.0, 20.0, 0.0],
+            [18.0, 10.0, 0.0, 0.0, 25.0],
+            [0.0, 0.0, 30.0, 15.0, 0.0],
+            [7.0, 0.0, 0.0, 0.0, 10.0],
+        ], dtype=np.float32)
+        completed = [(1, 1, 10, 2, -3.0, "death"), (2, 0, 11, 3, 4.0, "victory"),
+                     (4, 3, 12, 5, -1.0, "timeout")]
+        for k, v in compute_risk_targets(5, 5, completed, dmg, horizon=3).items():
+            rollout[k] = torch.from_numpy(v)
+        self.assertTrue(rollout["risk_win_valid"].any())
+        self.assertTrue(rollout["risk_death_valid"].any())
+        self.assertTrue(rollout["risk_dmg_valid"].any())
+
+        def run_with(accum):
+            m = DstNativeV1ActorCritic(cfg_1.model)
+            m.load_state_dict(base.state_dict())
+            ao = make_adam_fast(m.actor_parameters(), cfg_1.lr)
+            co = make_adam_fast(m.critic.parameters(), cfg_1.lr * 1.5)
+            captured = []
+            orig_step = ao.step
+            def capture_step(*args, **kwargs):
+                captured.append([p.grad.detach().clone() for p in m.parameters() if p.grad is not None])
+                return orig_step(*args, **kwargs)
+            ao.step = capture_step
+            torch.manual_seed(777)
+            res = ppo_update(m, rollout, ao, co, replace(cfg_1, grad_accum_steps=accum), 0.25, False)
+            return res, captured[0], m
+
+        r1, g1, m1 = run_with(1)
+        self.assertGreater(r1["risk_loss"], 0.0)
+        for accum in (2, 3, 8):
+            with self.subTest(grad_accum_steps=accum):
+                rk, gk, mk = run_with(accum)
+                for key in ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl"):
+                    self.assertAlmostEqual(r1[key], rk[key], places=5, msg=key)
+                self.assertEqual(len(g1), len(gk))
+                for ga, gb in zip(g1, gk, strict=True):
+                    torch.testing.assert_close(ga, gb, atol=1e-5, rtol=1e-5)
+                for p1, pk in zip(m1.parameters(), mk.parameters(), strict=True):
+                    torch.testing.assert_close(p1, pk, atol=1e-5, rtol=1e-5)
+
+    def test_risk_labels_never_perturb_clipped_policy_gradients(self):
+        # F-008: Risk head gradient clipping must be strictly isolated from policy+aux clipping.
+        cfg = PPOConfig(num_envs=4, rollout_len=4, bptt_len=4, num_minibatches=1,
+                        ppo_epochs=1, target_kl=10.0, max_grad_norm=1e-4,
+                        model=replace(SMALL, aux_heads=True), device="cpu")
+        torch.manual_seed(202)
+        base = DstNativeV1ActorCritic(cfg.model)
         with DstNativePool(num_envs=4) as pool:
-            rollout = RolloutCollector(pool, m1, cfg_1, Curriculum(42)).collect(4)
-        ao1, co1 = make_adam_fast(m1.actor_parameters(), cfg_1.lr), make_adam_fast(m1.critic.parameters(), cfg_1.lr * 1.5)
-        ao2, co2 = make_adam_fast(m2.actor_parameters(), cfg_2.lr), make_adam_fast(m2.critic.parameters(), cfg_2.lr * 1.5)
-        torch.manual_seed(777)
-        r1 = ppo_update(m1, rollout, ao1, co1, cfg_1, 0.25, False)
-        torch.manual_seed(777)
-        r2 = ppo_update(m2, rollout, ao2, co2, cfg_2, 0.25, False)
-        for key in ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl"):
-            self.assertAlmostEqual(r1[key], r2[key], places=5, msg=key)
-        for p1, p2 in zip(m1.parameters(), m2.parameters(), strict=True):
-            torch.testing.assert_close(p1, p2, atol=1e-5, rtol=1e-5)
+            rollout_a = RolloutCollector(pool, base, cfg, Curriculum(42)).collect(4)
+        rollout_b = {k: v.clone() for k, v in rollout_a.items()}
+        rollout_a["risk_win_valid"].fill_(True)
+        rollout_a["risk_death_valid"].fill_(True)
+        rollout_a["risk_dmg_valid"].fill_(True)
+        rollout_a["risk_win_target"].fill_(1.0)
+        rollout_a["risk_death_target"].fill_(0.0)
+        rollout_a["risk_dmg_target"].fill_(0.0)
+        rollout_b["risk_win_valid"].fill_(True)
+        rollout_b["risk_death_valid"].fill_(True)
+        rollout_b["risk_dmg_valid"].fill_(True)
+        rollout_b["risk_win_target"].fill_(0.0)
+        rollout_b["risk_death_target"].fill_(1.0)
+        rollout_b["risk_dmg_target"].fill_(2.0)
+
+        def run(rollout):
+            m = DstNativeV1ActorCritic(cfg.model)
+            m.load_state_dict(base.state_dict())
+            ao = make_adam_fast(m.actor_parameters(), cfg.lr)
+            co = make_adam_fast(m.critic.parameters(), cfg.lr * 1.5)
+            torch.manual_seed(55)
+            ppo_update(m, rollout, ao, co, cfg, 0.0, False)
+            return m
+
+        ma, mb = run(rollout_a), run(rollout_b)
+        for pa, pb in zip(ma.policy_parameters(), mb.policy_parameters(), strict=True):
+            self.assertTrue(torch.equal(pa, pb), "risk labels perturbed clipped policy parameters")
+        self.assertTrue(any(
+            not torch.equal(pa, pb)
+            for pa, pb in zip(ma.risk_parameters(), mb.risk_parameters(), strict=True)
+        ))
+
+    def test_terminal_nonfatal_damage_recorded_in_risk_targets(self):
+        # F-003: Simultaneous victory + nonfatal HP damage captured via pool.step_damage.
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=1) as native:
+            batch = native.reset()
+        cfg = PPOConfig(num_envs=1, real_lua=True, pool_options={"max_episode_steps": 1})
+        pool = Mock(scenarios=[SCENARIOS[1]], num_envs=1, priv_obs=None,
+                    outcomes=np.array([1], np.uint8), step_damage=np.array([37.5], np.float32))
+        pool.reset.return_value = batch
+        pool.step.return_value = (*batch, np.array([3.5], np.float32), np.array([1], np.uint8))
+        rollout = RolloutCollector(pool, model, cfg, Curriculum(42)).collect(1)
+        self.assertTrue(bool(rollout["risk_dmg_valid"][0, 0]))
+        self.assertAlmostEqual(float(rollout["risk_dmg_target"][0, 0]), 37.5 / 150.0, places=5)
+        self.assertAlmostEqual(float(rollout["risk_win_target"][0, 0]), 1.0, places=5)
+        self.assertAlmostEqual(float(rollout["risk_death_target"][0, 0]), 0.0, places=5)
+
+    def test_risk_horizon_scales_with_ticks_per_step(self):
+        # F-007: 5-second horizon adapts to configured ticks_per_step at 30 Hz.
+        self.assertEqual(risk_horizon_steps(1), 150)
+        self.assertEqual(risk_horizon_steps(2), 75)
+        self.assertEqual(risk_horizon_steps(3), 50)
+        self.assertEqual(risk_horizon_steps(6), 25)
+
+    def test_stage_preset_resolves_effective_shard_before_expanding(self):
+        # F-009: --shard all --stage stage_a with pool_options={"shard": "caves"} expands only Caves Stage A.
+        ckpt = self.root / "stage_eval.pt"
+        save_checkpoint(ckpt, DstNativeV1ActorCritic(SMALL))
+        with patch("sim.native_train.eval.evaluate_policy", return_value={"passed": False}) as ev, \
+                patch("sim.native_train.eval.write_report"), \
+                patch("sim.native_train.eval.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            eval_main(["--checkpoint", str(ckpt), "--shard", "all", "--stage", "stage_a",
+                       "--real-lua", "--pool-options", '{"shard":"caves"}'])
+        self.assertEqual(ev.call_args.kwargs["pool_options"]["scenario_mix"], list(CAVES_STAGE_A))
+        with patch("sim.native_train.ppo.train_ppo") as tr:
+            ppo_main(["--shard", "all", "--stage", "stage_a", "--real-lua",
+                      "--pool-options", '{"shard":"caves"}'])
+        cfg = tr.call_args.args[0]
+        self.assertEqual(cfg.pool_options["scenario_mix"], list(CAVES_STAGE_A))
+        self.assertEqual(cfg.eval_pool_options["scenario_mix"], list(CAVES_STAGE_A))
 
     def test_recorder_protocol_error_reaps_child_and_reports_stderr(self):
         script = ("import sys, time; sys.stderr.write('x'*100000 + 'bad frame\\n'); "
