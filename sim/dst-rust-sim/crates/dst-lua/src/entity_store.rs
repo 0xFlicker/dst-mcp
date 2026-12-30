@@ -218,6 +218,12 @@ impl EntityStore {
         self.active_count
     }
 
+    /// Discard tombstones at an episode boundary. GUIDs remain monotonic so
+    /// a stale Lua proxy or delayed RPC can never refer to a later entity.
+    pub fn purge_retired(&mut self) {
+        self.records.retain(|_, record| record.valid);
+    }
+
     pub fn iter_valid(&self) -> impl Iterator<Item = &EntityRecord> {
         self.records.values().filter(|r| r.valid)
     }
@@ -295,5 +301,28 @@ impl EntityStore {
             .map(|r| r.rotation_deg.to_radians())
             .unwrap_or(0.0);
         (world - origin).world_to_local_vel(yaw_rad)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn episode_purge_bounds_storage_without_recycling_guids() {
+        let mut store = EntityStore::new();
+        let world = store.create();
+        let mut previous = world;
+        for _ in 0..500 {
+            let player = store.create();
+            assert!(player.0 > previous.0);
+            assert!(store.retire(player));
+            store.purge_retired();
+            assert!(store.get(player).is_none());
+            assert!(store.is_valid(world));
+            assert_eq!(store.active_count(), 1);
+            assert_eq!(store.records.len(), 1);
+            previous = player;
+        }
     }
 }

@@ -109,14 +109,18 @@ class AbiTests(unittest.TestCase):
 
     def test_optional_real_constructor_and_fail_closed(self):
         lib = ct.CDLL(str(library_path()))
-        lib.dst_pool_create_real_lua = Mock(side_effect=lambda *args: lib.dst_pool_create(*args))
-        with patch.object(ct, "CDLL", return_value=lib):
-            with DstNativePool(real_lua=True) as pool:
-                pool.step(np.zeros((1, 4), np.uint8))
-            lib.dst_pool_create_real_lua.assert_called_once_with(1, 1, 42)
         core = SimpleNamespace()
         for name in ("obs_spec", "create", "destroy", "obs_ptr", "id_ptr", "mask_ptr", "step", "reset"):
             setattr(core, "dst_pool_" + name, getattr(lib, "dst_pool_" + name))
+        # Exercise the optional real-only constructor even when the installed
+        # library also exports the higher-priority JSON constructor.
+        real_only = SimpleNamespace(
+            **vars(core), dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create)
+        )
+        with patch.object(ct, "CDLL", return_value=real_only):
+            with DstNativePool(real_lua=True) as pool:
+                pool.step(np.zeros((1, 4), np.uint8))
+            real_only.dst_pool_create_real_lua.assert_called_once_with(1, 1, 42)
         with patch.object(ct, "CDLL", return_value=core):
             with self.assertRaisesRegex(RuntimeError, "real Lua"):
                 DstNativePool(real_lua=True)

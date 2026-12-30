@@ -149,6 +149,9 @@ enum Commands {
         /// Optional `.dstreplay` output path (requires `--scripts-zip`, `F-028`).
         #[arg(long, requires = "scripts_zip")]
         replay: Option<PathBuf>,
+        /// Also write the viewer's <stem>.rl.jsonl decision stream beside --replay.
+        #[arg(long, requires = "replay")]
+        telemetry: bool,
     },
     /// Run a fog-gated MapUNet frontier prediction trial on a `.npz` map.
     MapunetTrial {
@@ -231,6 +234,33 @@ enum Commands {
         steps: u32,
         #[arg(long, default_value_t = 30)]
         warmup: u32,
+    },
+    /// Compare in-process and multi-process real-Lua decisions (2 x 30 Hz ticks).
+    #[cfg(unix)]
+    MpBench {
+        #[arg(long, value_delimiter = ',', default_value = "1,4,8,12,16")]
+        workers: Vec<usize>,
+        /// Number of independent VMs per worker, including the in-process baseline.
+        #[arg(long, default_value_t = 4)]
+        envs_per_worker: u32,
+        #[arg(long, default_value_t = 500)]
+        steps: u32,
+        #[arg(long, default_value_t = 64)]
+        warmup: u32,
+        #[arg(long, value_enum, default_value_t = CliScenario::SpiderCombat)]
+        scenario: CliScenario,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        scripts_zip: Option<String>,
+        #[arg(long)]
+        data_dir: Option<String>,
+        #[arg(long)]
+        arena_bank_path: Option<String>,
+        #[arg(long)]
+        enable_priv_obs: bool,
+        #[arg(long)]
+        max_episode_steps: Option<u32>,
     },
     /// Benchmark multi-threaded `dst_native_v1` `SimPool` throughput.
     Bench {
@@ -455,6 +485,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             seed,
             latency_ms,
             replay,
+            telemetry,
         } => {
             let latency = LatencyConfig {
                 rtt_mean_ms: latency_ms.max(0.0),
@@ -463,7 +494,7 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             };
             if let Some(zip_path) = scripts_zip {
                 let native_scenario: NativeScenario = scenario.into();
-                let world = spawn_native_sim_world(
+                let mut world = spawn_native_sim_world(
                     native_scenario,
                     &zip_path,
                     data_dir.as_deref(),
@@ -471,6 +502,9 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     seed,
                     replay,
                 )?;
+                if telemetry {
+                    world.enable_telemetry(native_scenario)?;
+                }
                 let sum = run_native_sim_trial(
                     world,
                     latency,
@@ -756,6 +790,34 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 println!("  replay: {}", rpath.display());
             }
         }
+        #[cfg(unix)]
+        Commands::MpBench {
+            workers,
+            envs_per_worker,
+            steps,
+            warmup,
+            scenario,
+            seed,
+            scripts_zip,
+            data_dir,
+            arena_bank_path,
+            enable_priv_obs,
+            max_episode_steps,
+        } => {
+            let options = dst_rl::PoolOptions {
+                num_envs: envs_per_worker,
+                scenario: NativeScenario::from(scenario) as u32,
+                real_lua: true,
+                seed,
+                scripts_zip,
+                data_dir,
+                arena_bank_path,
+                max_episode_steps,
+                enable_priv_obs: Some(enable_priv_obs),
+                ..Default::default()
+            };
+            mp_bench(options, &workers, steps, warmup)?;
+        }
         Commands::Bench {
             envs,
             steps,
@@ -793,6 +855,110 @@ fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         Commands::TruthGate => {
             run_truth_gate_checks()?;
         }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn mp_bench(
+    options: dst_rl::PoolOptions,
+    workers: &[usize],
+    steps: u32,
+    warmup: u32,
+) -> Result<(), dst_rl::RlError> {
+    use dst_rl::{MpSimPool, RealLuaAssets, RealLuaEnv, RlError};
+    use std::sync::Arc;
+
+    let per_worker = options.num_envs as usize;
+    if steps == 0
+        || per_worker == 0
+        || per_worker > dst_rl::MAX_POOL_ENVS
+        || workers.is_empty()
+        || workers
+            .iter()
+            .any(|&w| !(1..=256).contains(&w) || w * per_worker > dst_rl::MAX_POOL_ENVS)
+    {
+        return Err(RlError::InvalidArg(
+            "invalid benchmark batch size, worker count or steps".into(),
+        ));
+    }
+    println!("mp-bench scenario={} seed={} warmup={} batches={} ticks_per_step=2 critic={} arena_bank={}",
+        NativeScenario::from_u8(options.scenario as u8).unwrap().id(), options.seed, warmup, steps,
+        options.enable_priv_obs.unwrap_or(false), options.arena_bank_path.is_some());
+    println!(
+        "backend,workers,envs,decisions,terminals,startup_s,wall_s,steps_per_s,relative_to_direct"
+    );
+    let mut baseline = 0.0;
+    let mut run = |w: usize,
+                   startup: Duration,
+                   tick: &mut dyn FnMut() -> Result<usize, RlError>|
+     -> Result<(), RlError> {
+        for _ in 0..warmup {
+            tick()?;
+        }
+        let mut terminals = 0;
+        let start = Instant::now();
+        for _ in 0..steps {
+            terminals += tick()?;
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let n = w.max(1) * per_worker;
+        let decisions = n as u64 * u64::from(steps);
+        let rate = decisions as f64 / elapsed;
+        if w == 0 {
+            baseline = rate;
+        }
+        println!(
+            "{},{},{n},{decisions},{terminals},{:.6},{elapsed:.6},{rate:.2},{:.3}",
+            if w == 0 { "direct" } else { "mp" },
+            w.max(1),
+            startup.as_secs_f64(),
+            rate / baseline
+        );
+        Ok(())
+    };
+    // STOP/NONE is legal even while dead or stunned. Both paths include
+    // action translation, two real Lua ticks, reward, reset and full encoding.
+    {
+        let start = Instant::now();
+        let scripts = Arc::new(dst_rl::mp_pool::load_scripts(&options)?);
+        let assets = RealLuaAssets::new(options.clone(), scripts)?;
+        let mut envs = (0..per_worker)
+            .map(|i| RealLuaEnv::new(assets.clone(), i))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut obs = vec![0.0; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![0; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = vec![0; NATIVE_V1_FLAT_MASK_DIM];
+        let mut critic = options
+            .enable_priv_obs
+            .unwrap_or(false)
+            .then(|| vec![0.0; dst_rl::priv_obs::PRIV_DIM]);
+        run(0, start.elapsed(), &mut || {
+            let mut terminals = 0;
+            for env in &mut envs {
+                let (reward, done) = env.step(NativeAction::default())?;
+                env.encode(&mut obs, &mut ids, &mut masks, critic.as_deref_mut())?;
+                std::hint::black_box((&obs, &ids, &masks, &critic, reward));
+                terminals += usize::from(done);
+            }
+            Ok(terminals)
+        })?;
+    }
+    for &w in workers {
+        let start = Instant::now();
+        let n = w * per_worker;
+        let mut pool = MpSimPool::new(dst_rl::PoolOptions {
+            num_envs: n as u32,
+            num_workers: Some(w),
+            ..options.clone()
+        })?;
+        let actions = vec![NativeAction::default(); n];
+        let mut rewards = vec![0.0; n];
+        let mut dones = vec![0; n];
+        run(w, start.elapsed(), &mut || {
+            pool.step(&actions, &mut rewards, &mut dones)?;
+            Ok(dones.iter().map(|&d| d as usize).sum())
+        })?;
     }
     Ok(())
 }

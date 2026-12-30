@@ -2,7 +2,8 @@ use crate::error::LuaHostError;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
 use zip::ZipArchive;
@@ -687,13 +688,23 @@ fn validate_raw_zip_central_directory(
     ))
 }
 
+#[derive(Debug)]
+enum Payload {
+    Owned(Vec<u8>),
+    Shared(Range<usize>),
+}
+
+trait SharedBytes: AsRef<[u8]> + std::fmt::Debug + Send + Sync {}
+impl<T: AsRef<[u8]> + std::fmt::Debug + Send + Sync> SharedBytes for T {}
+
 /// Immutable in-memory `scripts.zip` archive shared across parallel simulation workers via `Arc`.
 ///
 /// Stores raw `&[u8]` byte payloads (never UTF-8 decoded) so files with Latin-1 comment bytes
 /// (such as `scripts/easing.lua` containing byte `0xA9`) compile identically to native DST.
 #[derive(Debug, Default)]
 pub struct ScriptsArchive {
-    entries: FxHashMap<String, Vec<u8>>,
+    entries: FxHashMap<String, Payload>,
+    shared: Option<Box<dyn SharedBytes>>,
 }
 
 impl ScriptsArchive {
@@ -706,10 +717,11 @@ impl ScriptsArchive {
     pub fn from_entries(entries: FxHashMap<String, Vec<u8>>) -> Self {
         let mut normalized = FxHashMap::with_capacity_and_hasher(entries.len(), Default::default());
         for (k, v) in entries {
-            normalized.insert(normalize_path(&k), v);
+            normalized.insert(normalize_path(&k), Payload::Owned(v));
         }
         Self {
             entries: normalized,
+            shared: None,
         }
     }
 
@@ -836,10 +848,100 @@ impl ScriptsArchive {
                     ))
                 })?;
 
-            entries.insert(key, buf);
+            entries.insert(key, Payload::Owned(buf));
         }
 
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            shared: None,
+        })
+    }
+
+    /// Flatten a validated archive for a private worker mapping. No ZIP
+    /// decoding or per-script body allocations are needed in child processes.
+    pub fn write_flat(&self, mut out: impl Write) -> io::Result<()> {
+        let write_len = |n: usize| {
+            u32::try_from(n)
+                .map(u32::to_le_bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "oversized script archive"))
+        };
+        out.write_all(b"DSTSCR01")?;
+        out.write_all(&write_len(self.len())?)?;
+        for (name, payload) in self.iter() {
+            out.write_all(&write_len(name.len())?)?;
+            out.write_all(&write_len(payload.len())?)?;
+            out.write_all(name.as_bytes())?;
+            out.write_all(payload)?;
+        }
+        out.flush()
+    }
+
+    /// Own an immutable backing store for the entire archive lifetime. The
+    /// directory contains normalized keys and checked offsets only. The caller
+    /// owns the OS mapping implementation, keeping this crate free of unsafe.
+    pub fn from_shared_bytes(
+        backing: impl AsRef<[u8]> + std::fmt::Debug + Send + Sync + 'static,
+    ) -> Result<Self, LuaHostError> {
+        let bytes = backing.as_ref();
+        let bad = || LuaHostError::InvalidState("invalid flat scripts archive".into());
+        if bytes.len() < 12 || &bytes[..8] != b"DSTSCR01" {
+            return Err(bad());
+        }
+        let count = read_u32_le(bytes, 8) as usize;
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(bad());
+        }
+        let mut entries = FxHashMap::default();
+        let mut cursor = 12usize;
+        let mut total = 0u64;
+        for _ in 0..count {
+            if bytes.len() - cursor < 8 {
+                return Err(bad());
+            }
+            let name_len = read_u32_le(bytes, cursor) as usize;
+            let len = read_u32_le(bytes, cursor + 4) as usize;
+            cursor += 8;
+            total += len as u64;
+            if name_len > 4 * u16::MAX as usize
+                || len as u64 > MAX_SCRIPT_FILE_BYTES
+                || total > MAX_ARCHIVE_TOTAL_BYTES
+                || name_len > bytes.len() - cursor
+            {
+                return Err(bad());
+            }
+            let name = std::str::from_utf8(&bytes[cursor..cursor + name_len]).map_err(|_| bad())?;
+            cursor += name_len;
+            if len > bytes.len() - cursor || normalize_path(name) != name {
+                return Err(bad());
+            }
+            let payload = Payload::Shared(cursor..cursor + len);
+            if entries.insert(name.to_owned(), payload).is_some() {
+                return Err(LuaHostError::DuplicateArchiveEntry {
+                    path: name.to_owned(),
+                });
+            }
+            cursor += len;
+        }
+        if cursor != bytes.len() {
+            return Err(bad());
+        }
+        Ok(Self {
+            entries,
+            shared: Some(Box::new(backing)),
+        })
+    }
+
+    fn slice<'a>(&'a self, payload: &'a Payload) -> &'a [u8] {
+        match payload {
+            Payload::Owned(bytes) => bytes,
+            Payload::Shared(range) => {
+                let storage = self
+                    .shared
+                    .as_deref()
+                    .expect("shared directory owns its mapping");
+                &storage.as_ref()[range.clone()]
+            }
+        }
     }
 
     /// Number of `.lua` script files stored in this archive.
@@ -855,7 +957,7 @@ impl ScriptsArchive {
 
     /// Iterates over all normalized archive paths and their raw byte slices.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
-        self.entries.iter().map(|(k, v)| (k.as_str(), v.as_slice()))
+        self.entries.iter().map(|(k, v)| (k.as_str(), self.slice(v)))
     }
 
     /// Returns raw bytes for an exact or relative script path (with or without `scripts/` prefix
@@ -873,25 +975,25 @@ impl ScriptsArchive {
     pub fn resolve_path(&self, raw_path: &str) -> Option<(&str, &[u8])> {
         let norm = normalize_path(raw_path);
         if let Some((k, v)) = self.entries.get_key_value(&norm) {
-            return Some((k.as_str(), v.as_slice()));
+            return Some((k.as_str(), self.slice(v)));
         }
 
         if !norm.ends_with(".lua") {
             let with_ext = format!("{norm}.lua");
             if let Some((k, v)) = self.entries.get_key_value(&with_ext) {
-                return Some((k.as_str(), v.as_slice()));
+                return Some((k.as_str(), self.slice(v)));
             }
         }
 
         if !norm.starts_with("scripts/") {
             let with_prefix = format!("scripts/{norm}");
             if let Some((k, v)) = self.entries.get_key_value(&with_prefix) {
-                return Some((k.as_str(), v.as_slice()));
+                return Some((k.as_str(), self.slice(v)));
             }
             if !with_prefix.ends_with(".lua") {
                 let with_both = format!("{with_prefix}.lua");
                 if let Some((k, v)) = self.entries.get_key_value(&with_both) {
-                    return Some((k.as_str(), v.as_slice()));
+                    return Some((k.as_str(), self.slice(v)));
                 }
             }
         }
@@ -962,4 +1064,33 @@ pub fn normalize_path(path: &str) -> String {
         s = s.replace("//", "/");
     }
     s
+}
+
+#[cfg(test)]
+mod shared_tests {
+    use super::*;
+
+    #[test]
+    fn mapped_archive_borrows_payload_and_rejects_truncation() {
+        let archive = ScriptsArchive::from_entries(
+            [
+                ("scripts/a.lua".into(), vec![0xa9, 2]),
+                ("b.lua".into(), vec![3]),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let mut bytes = Vec::new();
+        archive.write_flat(&mut bytes).unwrap();
+        for n in 0..bytes.len() {
+            assert!(ScriptsArchive::from_shared_bytes(bytes[..n].to_vec()).is_err());
+        }
+        let range = bytes.as_ptr_range();
+        let mapped = ScriptsArchive::from_shared_bytes(bytes).unwrap();
+        assert_eq!(mapped.get("a"), Some(&[0xa9, 2][..]));
+        assert_eq!(mapped.get("b"), Some(&[3][..]));
+        assert!(mapped
+            .iter()
+            .all(|(_, script)| range.contains(&script.as_ptr())));
+    }
 }

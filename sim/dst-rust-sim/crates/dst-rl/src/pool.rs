@@ -42,6 +42,7 @@ use crate::latency::{
     translate_native_action, ClientRpc, LatencyConfig, NativeAction, ObsDelayRing, QueuedRpc,
     RpcDelayQueue,
 };
+use crate::priv_obs::{fraction, PrivEntity, PrivGlobal, PRIV_DIM};
 use crate::zero_cheat::{
     encode_native_v1_into, ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap,
     ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
@@ -164,6 +165,7 @@ struct AuthEntity {
     snap: ClientEntitySnap,
     /// Evaluator-only authoritative HP (`None` for non-combat props/items/fires).
     hp: Option<f32>,
+    max_hp: f32,
     /// Evaluator-only authoritative ground fuel percentage (NEVER replicated into `ClientEntitySnap`).
     fuel_pct: Option<f32>,
     /// Marks encounter combat targets tracked for combat victory & `eval_alive_mob_count`.
@@ -195,6 +197,7 @@ impl AuthEntity {
         Self {
             snap,
             hp: None,
+            max_hp: 0.0,
             fuel_pct: None,
             is_mob: false,
             move_speed: 0.0,
@@ -960,6 +963,9 @@ impl WorkerEnv {
             }
         }
 
+        for entity in &mut self.auth_entities {
+            entity.max_hp = entity.hp.unwrap_or_default();
+        }
         let snap = self.project_live_view();
         self.obs_ring.push(0, snap.clone());
         self.delivered_view = snap;
@@ -2343,6 +2349,79 @@ impl WorkerEnv {
         (reward, done)
     }
 
+    fn write_priv(&self, dst: &mut [f32]) {
+        let player = &self.auth_player;
+        let mut global = PrivGlobal {
+            charlie_elapsed: self.charlie_timer_ticks as f32 / 30.0,
+            charlie_target: CHARLIE_DARK_STRIKE_TICKS as f32 / 30.0,
+            hp_frac: fraction(player.hp, player.hp_max),
+            hunger_frac: fraction(player.hunger, player.hunger_max),
+            sanity_frac: fraction(player.sanity, player.sanity_max),
+            rtt_ms: self.rpc_queue.config().rtt_mean_ms,
+            pending: self.rpc_queue.pending_len(),
+            remaining_frac: fraction(
+                self.max_episode_steps.saturating_sub(self.step_count) as f32,
+                self.max_episode_steps as f32,
+            ),
+            attack_cd: self.player_attack_cd_ticks as f32 / 30.0,
+            impact: self.player_attack_impact_ticks as f32 / 30.0,
+            ..PrivGlobal::default()
+        };
+        let visible = &self.delivered_view.entities;
+        let mut hp = 0.0;
+        let mut max_hp = 0.0;
+        let urgent = |e: &AuthEntity| {
+            !e.player_dropped
+                && e.snap.is_inventoryitem
+                && matches!(
+                    e.snap.prefab.as_str(),
+                    "twigs" | "cutgrass" | "meat" | "pigskin" | "lightbulb"
+                )
+        };
+        for entity in &self.auth_entities {
+            global.urgent_loot += usize::from(urgent(entity));
+            if !entity.is_mob {
+                continue;
+            }
+            let current = entity.hp.unwrap_or_default();
+            hp += current;
+            max_hp += entity.max_hp;
+            if current > 0.0 && !visible.iter().any(|e| e.guid == entity.snap.guid) {
+                let distance = (player.x - entity.snap.x).hypot(player.z - entity.snap.z);
+                if global.offscreen_count == 0 || distance < global.offscreen_nearest {
+                    global.offscreen_nearest = distance;
+                }
+                global.offscreen_count += 1;
+            }
+        }
+        global.hostile_hp_frac = fraction(hp, max_hp);
+        global.write(dst);
+        for (slot, snap) in visible.iter().enumerate() {
+            let Some(e) = self.auth_entities.iter().find(|e| e.snap.guid == snap.guid) else {
+                continue;
+            };
+            PrivEntity {
+                hp: e.hp.unwrap_or_default(),
+                max_hp: e.max_hp,
+                attack_cd: e.attack_cd_ticks as f32 / 30.0,
+                windup: e.attack_telegraph_ticks as f32 / 30.0,
+                fuel: e.fuel_pct.unwrap_or_default(),
+                armor_dr: e.pickup_item.as_ref().map_or(0.0, |item| item.armor_absorb),
+                targets_player: e.snap.is_aggroed,
+                brain_state: if e.snap.attacking {
+                    1.0
+                } else if e.snap.is_aggroed {
+                    0.5
+                } else {
+                    0.0
+                },
+                goal: (e.is_mob && player.task.mode == TaskMode::FightClear) || urgent(e),
+                ..PrivEntity::default()
+            }
+            .write(dst, slot);
+        }
+    }
+
     fn write_encoded(&self, obs_slice: &mut [f32], id_slice: &mut [u32], mask_slice: &mut [u8]) {
         encode_native_v1_into(&self.delivered_view, obs_slice, id_slice, mask_slice)
             .expect("pool flat buffer slices always match exact dst_native_v1 dimensions");
@@ -2364,10 +2443,15 @@ pub struct SimPool {
     obs_buf: Vec<f32>,
     id_buf: Vec<u32>,
     mask_buf: Vec<u8>,
+    priv_buf: Vec<f32>,
 }
 
 impl SimPool {
     pub fn new(cfg: SimPoolConfig) -> Result<Self, RlError> {
+        Self::with_priv_obs(cfg, false)
+    }
+
+    pub fn with_priv_obs(cfg: SimPoolConfig, enable: bool) -> Result<Self, RlError> {
         if cfg.num_envs == 0 || cfg.num_envs > MAX_POOL_ENVS {
             return Err(RlError::Pool(format!(
                 "num_envs {} out of supported range 1..={MAX_POOL_ENVS}",
@@ -2394,9 +2478,11 @@ impl SimPool {
         let id_bytes = id_elems
             .checked_mul(std::mem::size_of::<u32>())
             .ok_or_else(|| RlError::Pool("id byte size overflow".to_string()))?;
+        let priv_elems = if enable { cfg.num_envs * PRIV_DIM } else { 0 };
         let total_bytes = obs_bytes
             .checked_add(id_bytes)
             .and_then(|b| b.checked_add(mask_elems))
+            .and_then(|b| b.checked_add(priv_elems * std::mem::size_of::<f32>()))
             .ok_or_else(|| RlError::Pool("total pool byte size overflow".to_string()))?;
         if total_bytes > MAX_POOL_BUFFER_BYTES {
             return Err(RlError::Pool(format!(
@@ -2426,6 +2512,7 @@ impl SimPool {
             obs_buf,
             id_buf,
             mask_buf,
+            priv_buf: try_alloc_zeroed(priv_elems, 0.0f32, "priv_buf")?,
             cfg,
             envs,
         };
@@ -2463,6 +2550,10 @@ impl SimPool {
 
     pub fn mask_flat(&self) -> &[u8] {
         &self.mask_buf
+    }
+
+    pub fn priv_flat(&self) -> Option<&[f32]> {
+        (!self.priv_buf.is_empty()).then_some(&self.priv_buf)
     }
 
     pub fn obs_ptr(&self) -> *const f32 {
@@ -2542,6 +2633,7 @@ impl SimPool {
                     env.write_encoded(obs, ids, mask_row);
                 }
             });
+        self.refresh_priv();
         Ok(())
     }
 
@@ -2587,6 +2679,7 @@ impl SimPool {
                 *done = u8::from(d);
                 env.write_encoded(obs, ids, mask_row);
             });
+        self.refresh_priv();
 
         Ok(())
     }
@@ -2620,8 +2713,18 @@ impl SimPool {
                 done.write(u8::from(d));
                 env.write_encoded(obs, ids, mask_row);
             });
+        self.refresh_priv();
 
         Ok(())
+    }
+
+    fn refresh_priv(&mut self) {
+        if !self.priv_buf.is_empty() {
+            self.envs
+                .par_iter()
+                .zip(self.priv_buf.par_chunks_exact_mut(PRIV_DIM))
+                .for_each(|(env, dst)| env.write_priv(dst));
+        }
     }
 
     fn refresh_buffers(&mut self) {
@@ -2633,6 +2736,7 @@ impl SimPool {
             .for_each(|(((env, obs), ids), mask_row)| {
                 env.write_encoded(obs, ids, mask_row);
             });
+        self.refresh_priv();
     }
 }
 

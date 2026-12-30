@@ -302,6 +302,7 @@ dependencies = [
  "dst-replay",
  "dst-sim",
  "dst-world",
+ "libc",
  "mlua",
  "rayon",
  "rustc-hash",

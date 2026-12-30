@@ -5,8 +5,8 @@
 //! - **Handle lifetime & thread safety:** Every [`DstPoolHandle`] returned by [`dst_pool_create`]
 //!   is NOT internally locked; callers MUST synchronize external access so no two threads invoke
 //!   any `dst_pool_*` function concurrently on the same handle.
-//! - **Buffer invalidation:** Pointers returned by [`dst_pool_obs_ptr`], [`dst_pool_id_ptr`], and
-//!   [`dst_pool_mask_ptr`] remain valid for read-only inspection while the handle is alive and not
+//! - **Buffer invalidation:** Pointers returned by [`dst_pool_obs_ptr`], [`dst_pool_id_ptr`],
+//!   [`dst_pool_mask_ptr`] and [`dst_pool_priv_ptr`] remain valid while the handle is alive and not
 //!   currently inside [`dst_pool_reset`] or [`dst_pool_step`]. They become invalid once
 //!   [`dst_pool_destroy`] is called.
 //! - **Alignment, initialization & non-overlap:**
@@ -19,26 +19,32 @@
 //!     `malloc` allocations) and are written exclusively through `ptr::write` / `MaybeUninit<T>` —
 //!     NEVER turned into initialized `&mut [T]` slices prior to writing (`F-041`). On return `0`,
 //!     all output elements are fully initialized; on return `-1`, outputs may remain uninitialized
-//!     and worker environments are left unmodified.
+//!     and invalid input leaves all environments unmodified. A worker crash
+//!     closes the whole real-Lua pool, since delivered RPCs cannot be retried.
 //!   - Output buffers MUST NOT overlap each other, any input buffer, the handle, or the pool's own
-//!     internal `obs`/`id`/`mask` buffers. Computable alignment, range-overflow, and overlap
+//!     internal `obs`/`id`/`mask`/`priv` buffers. Computable alignment, range-overflow, and overlap
 //!     violations are rejected with `-1`.
 //! - **Panic containment:** Every `extern "C"` entry point catches Rust unwinds so panics never
 //!   cross the FFI boundary.
 
+use std::ffi::{c_char, CStr};
 use std::mem::{align_of, size_of, MaybeUninit};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
+use serde::{Deserialize, Serialize};
+
 use crate::latency::{LatencyConfig, NativeAction};
-use crate::pool::{PoolScenario, SimPool, SimPoolConfig};
+use crate::pool::{PoolScenario, SimPool, SimPoolConfig, MAX_POOL_ENVS};
+use crate::priv_obs::{PRIV_DIM, PRIV_ENT_DIM, PRIV_GLOBAL_DIM};
 use crate::zero_cheat::{
-    NATIVE_V1_ENT_FEAT_DIM, NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM,
-    NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_MAX_ENT_SLOTS,
-    NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_MOVE_ACTIONS,
-    NATIVE_V1_REC_FEAT_DIM, NATIVE_V1_SELF_DIM, NATIVE_V1_VERB_ACTIONS,
+    NATIVE_V1_ENT_FEAT_DIM, NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM, NATIVE_V1_FLAT_OBS_DIM,
+    NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS,
+    NATIVE_V1_MAX_REC_SLOTS, NATIVE_V1_MOVE_ACTIONS, NATIVE_V1_REC_FEAT_DIM, NATIVE_V1_SELF_DIM,
+    NATIVE_V1_VERB_ACTIONS,
 };
+use crate::RlError;
 
 /// Locked 52-byte C-ABI tensor layout descriptor matching `docs/RL_NATIVE_V1_SPEC.md` §4.2.
 #[repr(C)]
@@ -95,9 +101,175 @@ const _: () = {
     assert!(spec.flat_mask_dim == 2250);
 };
 
-/// Opaque FFI handle owning a heap-allocated [`SimPool`].
+/// Independent, additive training-only descriptor. The actor descriptor remains 52 bytes.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DstPoolPrivSpec {
+    pub schema_version: u32,
+    pub global_dim: u32,
+    pub max_ent_slots: u32,
+    pub ent_feat_dim: u32,
+    pub flat_priv_dim: u32,
+}
+
+impl DstPoolPrivSpec {
+    pub const fn native_v1() -> Self {
+        Self {
+            schema_version: 1,
+            global_dim: PRIV_GLOBAL_DIM as u32,
+            max_ent_slots: NATIVE_V1_MAX_ENT_SLOTS as u32,
+            ent_feat_dim: PRIV_ENT_DIM as u32,
+            flat_priv_dim: PRIV_DIM as u32,
+        }
+    }
+}
+
+const _: () = {
+    assert!(size_of::<DstPoolPrivSpec>() == 20);
+    assert!(align_of::<DstPoolPrivSpec>() == 4);
+    assert!(PRIV_DIM == 528);
+};
+
+/// JSON accepted by the Python wrapper. Missing and misspelled constructor
+/// fields are errors, in particular a typo must never change the backend.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PoolOptions {
+    pub num_envs: u32,
+    pub scenario: u32,
+    pub seed: u64,
+    #[serde(default)]
+    pub real_lua: bool,
+    pub num_workers: Option<usize>,
+    pub ticks_per_step: Option<u32>,
+    pub max_episode_steps: Option<u32>,
+    pub enable_priv_obs: Option<bool>,
+    pub rtt_mean_ms: Option<f32>,
+    pub rtt_jitter_ms: Option<f32>,
+    pub obs_delay_ticks: Option<u32>,
+    pub scripts_zip: Option<String>,
+    pub data_dir: Option<String>,
+    pub arena_bank_path: Option<String>,
+    pub shard: Option<String>,
+    pub scenario_mix: Option<Vec<String>>,
+}
+
+impl PoolOptions {
+    pub(crate) fn validate(&self) -> Result<PoolScenario, RlError> {
+        let scenario = PoolScenario::from_u32(self.scenario)?;
+        let n = self.num_envs as usize;
+        if !(1..=MAX_POOL_ENVS).contains(&n)
+            || self
+                .num_workers
+                .is_some_and(|w| !(1..=n.min(256)).contains(&w))
+            || !(1..=60).contains(&self.ticks_per_step.unwrap_or(2))
+            || !(1..=1_000_000).contains(&self.max_episode_steps.unwrap_or(900))
+            || self.obs_delay_ticks.unwrap_or(0) > 300
+            || [self.rtt_mean_ms, self.rtt_jitter_ms]
+                .into_iter()
+                .flatten()
+                .any(|ms| !(0.0..=10_000.0).contains(&ms))
+        {
+            return Err(RlError::Pool(
+                "pool size, latency or horizon out of range".into(),
+            ));
+        }
+        if !self.real_lua
+            && (self.num_workers.is_some()
+                || self.scripts_zip.is_some()
+                || self.data_dir.is_some()
+                || self.arena_bank_path.is_some()
+                || self.shard.is_some()
+                || self.scenario_mix.is_some())
+        {
+            return Err(RlError::Pool(
+                "worker, asset and scenario bank options require real_lua".into(),
+            ));
+        }
+        Ok(scenario)
+    }
+
+    pub(crate) fn latency(&self) -> LatencyConfig {
+        LatencyConfig {
+            rtt_mean_ms: self.rtt_mean_ms.unwrap_or(0.0),
+            rtt_jitter_ms: self.rtt_jitter_ms.unwrap_or(0.0),
+            obs_delay_ticks: self.obs_delay_ticks.unwrap_or(0),
+        }
+    }
+}
+
+/// Opaque FFI handle owning the pool.
 pub struct DstPoolHandle {
-    pool: SimPool,
+    pool: Backend,
+}
+
+enum Backend {
+    Synthetic(SimPool),
+    #[cfg(unix)]
+    Real(crate::MpSimPool),
+}
+
+impl Backend {
+    fn num_envs(&self) -> usize {
+        match self {
+            Self::Synthetic(pool) => pool.num_envs(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.num_envs(),
+        }
+    }
+
+    fn obs_flat(&self) -> &[f32] {
+        match self {
+            Self::Synthetic(pool) => pool.obs_flat(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.obs_flat(),
+        }
+    }
+
+    fn id_flat(&self) -> &[u32] {
+        match self {
+            Self::Synthetic(pool) => pool.id_flat(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.id_flat(),
+        }
+    }
+
+    fn mask_flat(&self) -> &[u8] {
+        match self {
+            Self::Synthetic(pool) => pool.mask_flat(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.mask_flat(),
+        }
+    }
+
+    fn priv_flat(&self) -> Option<&[f32]> {
+        match self {
+            Self::Synthetic(pool) => pool.priv_flat(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.priv_flat(),
+        }
+    }
+
+    fn reset(&mut self, mask: Option<&[u8]>, seeds: Option<&[u64]>) -> Result<(), RlError> {
+        match self {
+            Self::Synthetic(pool) => pool.reset(mask, seeds),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.reset(mask, seeds),
+        }
+    }
+
+    fn step_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        rewards: &mut [MaybeUninit<f32>],
+        dones: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        match self {
+            Self::Synthetic(pool) => pool.step_into_uninit(actions, rewards, dones),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.step_into_uninit(actions, rewards, dones),
+        }
+    }
 }
 
 #[inline]
@@ -122,16 +294,28 @@ fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
 }
 
 #[inline]
-fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &SimPool) -> [(usize, usize); 4] {
+fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize, usize); 6] {
     let h_start = handle as usize;
-    let obs_start = pool.obs_ptr() as usize;
-    let id_start = pool.id_ptr() as usize;
-    let mask_start = pool.mask_ptr() as usize;
+    let obs_start = pool.obs_flat().as_ptr() as usize;
+    let id_start = pool.id_flat().as_ptr() as usize;
+    let mask_start = pool.mask_flat().as_ptr() as usize;
     [
         (h_start, h_start + size_of::<DstPoolHandle>()),
-        (obs_start, obs_start + std::mem::size_of_val(pool.obs_flat())),
+        (
+            obs_start,
+            obs_start + std::mem::size_of_val(pool.obs_flat()),
+        ),
         (id_start, id_start + std::mem::size_of_val(pool.id_flat())),
         (mask_start, mask_start + pool.mask_flat().len()),
+        pool.priv_flat()
+            .and_then(|p| byte_range(p.as_ptr(), p.len()))
+            .unwrap_or_default(),
+        // Protect the action, reset, reward and control segments too.
+        match pool {
+            Backend::Synthetic(_) => (0, 0),
+            #[cfg(unix)]
+            Backend::Real(real) => real.shared_range(),
+        },
     ]
 }
 
@@ -153,6 +337,118 @@ pub unsafe extern "C" fn dst_pool_obs_spec(out: *mut DstPoolObsSpec) -> i32 {
     .unwrap_or(-1)
 }
 
+/// Write the additive privileged tensor layout.
+///
+/// # Safety
+/// `out` must be null or writable for one aligned, possibly uninitialized descriptor.
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_priv_spec(out: *mut DstPoolPrivSpec) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if byte_range(out, 1).is_none() {
+            return -1;
+        }
+        ptr::write(out, DstPoolPrivSpec::native_v1());
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+/// Read-only [num_envs, 528] critic labels, or null when disabled.
+///
+/// # Safety
+/// Same handle and synchronization contract as [`dst_pool_obs_ptr`].
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_priv_ptr(handle: *const DstPoolHandle) -> *const f32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !check_aligned(handle) {
+            return ptr::null();
+        }
+        (*handle)
+            .pool
+            .priv_flat()
+            .map_or(ptr::null(), <[f32]>::as_ptr)
+    }))
+    .unwrap_or(ptr::null())
+}
+
+fn configured_pool(options: PoolOptions) -> Result<*mut DstPoolHandle, RlError> {
+    let scenario = options.validate()?;
+    let pool = if options.real_lua {
+        #[cfg(unix)]
+        {
+            Backend::Real(crate::MpSimPool::new(options)?)
+        }
+        #[cfg(not(unix))]
+        return Err(RlError::Pool("real Lua workers require Unix".into()));
+    } else {
+        Backend::Synthetic(SimPool::with_priv_obs(
+            SimPoolConfig {
+                num_envs: options.num_envs as usize,
+                scenario,
+                base_seed: options.seed,
+                ticks_per_step: options.ticks_per_step.unwrap_or(2),
+                max_episode_steps: options.max_episode_steps.unwrap_or(900),
+                latency: options.latency(),
+            },
+            options.enable_priv_obs.unwrap_or(false),
+        )?)
+    };
+    Ok(Box::into_raw(Box::new(DstPoolHandle { pool })))
+}
+
+/// Create a real-Lua process pool, or return null if it cannot start.
+///
+/// # Safety
+/// A non-null returned handle must be destroyed once with [`dst_pool_destroy`].
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_create_real_lua(
+    num_envs: u32,
+    scenario: u32,
+    seed: u64,
+) -> *mut DstPoolHandle {
+    catch_unwind(|| {
+        configured_pool(PoolOptions {
+            num_envs,
+            scenario,
+            seed,
+            real_lua: true,
+            ..PoolOptions::default()
+        })
+        .unwrap_or_else(|error| {
+            eprintln!("dst_pool_create_real_lua: {error}");
+            ptr::null_mut()
+        })
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
+/// Create an explicitly configured pool. Invalid options return null.
+///
+/// # Safety
+/// `cfg_json` is null or a valid NUL-terminated UTF-8 JSON string for this call.
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_create_with_config(
+    cfg_json: *const c_char,
+) -> *mut DstPoolHandle {
+    catch_unwind(|| {
+        if cfg_json.is_null() {
+            return ptr::null_mut();
+        }
+        let bytes = CStr::from_ptr(cfg_json).to_bytes();
+        if bytes.len() > 65536 || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            return ptr::null_mut();
+        }
+        let result = serde_json::from_slice(bytes)
+            .map_err(RlError::from)
+            .and_then(configured_pool);
+        result.unwrap_or_else(|error| {
+            eprintln!("dst_pool_create_with_config: {error}");
+            ptr::null_mut()
+        })
+    })
+    .unwrap_or(ptr::null_mut())
+}
+
 /// Creates a new parallel `SimPool` (`scenario`: `0=OverworldSurvival`, `1=SpiderCombat`,
 /// `2=CavesSurvival`, `3=AncientGuardian`).
 /// Returns null on invalid parameters, oversized `num_envs`, or allocation failure.
@@ -171,7 +467,9 @@ pub extern "C" fn dst_pool_create(num_envs: u32, scenario: u32, seed: u64) -> *m
             latency: LatencyConfig::headless_zero(),
         };
         match SimPool::new(cfg) {
-            Ok(pool) => Box::into_raw(Box::new(DstPoolHandle { pool })),
+            Ok(pool) => Box::into_raw(Box::new(DstPoolHandle {
+                pool: Backend::Synthetic(pool),
+            })),
             Err(_) => ptr::null_mut(),
         }
     })
@@ -264,9 +562,7 @@ pub unsafe extern "C" fn dst_pool_step(
             return -1;
         };
         // Output buffers MUST be mutually disjoint and disjoint from actions & internal pool buffers.
-        if ranges_overlap(r_rw, r_dn)
-            || ranges_overlap(r_rw, r_act)
-            || ranges_overlap(r_dn, r_act)
+        if ranges_overlap(r_rw, r_dn) || ranges_overlap(r_rw, r_act) || ranges_overlap(r_dn, r_act)
         {
             return -1;
         }
@@ -302,7 +598,7 @@ pub unsafe extern "C" fn dst_pool_obs_ptr(handle: *const DstPoolHandle) -> *cons
         }
         handle
             .as_ref()
-            .map(|h| h.pool.obs_ptr())
+            .map(|h| h.pool.obs_flat().as_ptr())
             .unwrap_or(ptr::null())
     }))
     .unwrap_or(ptr::null())
@@ -321,7 +617,7 @@ pub unsafe extern "C" fn dst_pool_id_ptr(handle: *const DstPoolHandle) -> *const
         }
         handle
             .as_ref()
-            .map(|h| h.pool.id_ptr())
+            .map(|h| h.pool.id_flat().as_ptr())
             .unwrap_or(ptr::null())
     }))
     .unwrap_or(ptr::null())
@@ -340,7 +636,7 @@ pub unsafe extern "C" fn dst_pool_mask_ptr(handle: *const DstPoolHandle) -> *con
         }
         handle
             .as_ref()
-            .map(|h| h.pool.mask_ptr())
+            .map(|h| h.pool.mask_flat().as_ptr())
             .unwrap_or(ptr::null())
     }))
     .unwrap_or(ptr::null())

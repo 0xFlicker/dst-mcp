@@ -2,20 +2,26 @@
 //! (`dst_native_v1` **v1.0 Final**) encoder, Lag-Comp-OFF FIFO `RpcDelayQueue` driving typed
 //! GUID-addressed DST `networkclientrpc.lua` actions, isolated client-sandboxed Lua runtime
 //! (`client_lua`) for `MapOracle` (`HttpMapUNetOracle` / `LuaMobileUNetOracle`), real DST save
-//! loader (`load-save`), and multi-threaded C-ABI `SimPool`.
+//! loader (`load-save`), and the C-ABI for synthetic `SimPool` and real-Lua `MpSimPool`.
 
 pub mod c_abi;
 pub mod client_lua;
 pub mod error;
 pub mod latency;
 pub mod map_oracle;
+#[cfg(unix)]
+pub mod mp_pool;
 pub mod pool;
+pub mod priv_obs;
+pub mod real_lua_env;
 pub mod sim_bridge;
 pub mod zero_cheat;
 
 pub use c_abi::{
-    dst_pool_create, dst_pool_destroy, dst_pool_id_ptr, dst_pool_mask_ptr, dst_pool_obs_ptr,
-    dst_pool_obs_spec, dst_pool_reset, dst_pool_step, DstPoolHandle, DstPoolObsSpec,
+    dst_pool_create, dst_pool_create_real_lua, dst_pool_create_with_config, dst_pool_destroy,
+    dst_pool_id_ptr, dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_priv_ptr,
+    dst_pool_priv_spec, dst_pool_reset, dst_pool_step, DstPoolHandle, DstPoolObsSpec,
+    DstPoolPrivSpec, PoolOptions,
 };
 pub use client_lua::{create_isolated_client_lua, json_to_lua};
 pub use error::RlError;
@@ -30,6 +36,9 @@ pub use map_oracle::{
     MapPredictResponse, OracleHeatCell, RankedFrontier, TargetPrediction, VisitedBranch,
     MAX_FRONTIERS, MAX_TARGETS,
 };
+#[cfg(unix)]
+pub use mp_pool::MpSimPool;
+pub use real_lua_env::{RealLuaAssets, RealLuaEnv};
 pub use pool::{PoolScenario, SimPool, SimPoolConfig, MAX_POOL_BUFFER_BYTES, MAX_POOL_ENVS};
 pub use sim_bridge::{
     build_synthetic_anim_bin, client_rpc_to_sim_rpc, dispatch_client_rpc,
