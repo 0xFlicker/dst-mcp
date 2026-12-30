@@ -243,3 +243,12 @@ fn collision_masks_and_rng_and_guids() {
     gen.advance_past(Guid(100));
     assert_eq!(gen.alloc(), Guid(101));
 }
+
+#[test]
+#[should_panic(expected = "dynamic GUID range exhausted")]
+fn entity_guids_stop_before_static_arena_range() {
+    let mut ids = GuidGenerator::new();
+    ids.advance_past(Guid(Guid::STATIC_BASE - 2));
+    assert_eq!(ids.alloc(), Guid(Guid::STATIC_BASE - 1));
+    ids.alloc();
+}

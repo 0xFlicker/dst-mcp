@@ -197,6 +197,11 @@ impl RealLuaAssets {
                 return Err(RlError::Pool("expected train or validation bank".into()));
             }
             for (i, rec) in bank.arenas.iter().enumerate() {
+                if rec.split > 1 || u32::from(rec.split) != bank.split {
+                    return Err(RlError::Pool(format!(
+                        "invalid training split at index {i}"
+                    )));
+                }
                 if rec.shard != u8::from(shard == ShardKind::Caves) {
                     continue;
                 }
@@ -236,6 +241,7 @@ impl RealLuaAssets {
                         "invalid arena geometry at index {i}"
                     )));
                 }
+                bank.player_spawn(rec)?;
                 indices.push(i);
             }
             if indices.is_empty() {
@@ -748,6 +754,7 @@ function score.begin(w, plan, wild)
     local s = {
         plan=plan, player=w, wild=wild, mobs={}, by_id={}, loot={}, urgent=urgent, owned={}, listeners={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
+        required=0, collected=0,
         pending=#plan.mobs-plan.initial_mobs, charlie_target=0,
     }
     return s
@@ -791,16 +798,28 @@ end
 function score.loot(s, obj)
     if s.owned[obj.GUID] or s.loot[obj.GUID] then return end
     s.loot[obj.GUID] = obj
-    -- onpickup fires even when the incoming stack is immediately merged.
-    obj:ListenForEvent("onpickup", function(_, data)
-        if data and data.owner == s.player and s.loot[obj.GUID] and not s.owned[obj.GUID] then
-            s.forage = s.forage + 1
-            s.loot[obj.GUID] = nil
-        end
-    end)
+    if urgent[obj.prefab] then s.required = s.required + 1 end
+end
+local function acquired(s, item)
+    if not s.loot[item.GUID] then return end
+    s.loot[item.GUID] = nil
+    s.forage = s.forage + 1
+    if urgent[item.prefab] then s.collected = s.collected + 1 end
 end
 function score.listen(s)
     local w, c = s.player, s.player.components
+    -- A merged stack emits no itemget, and onpickup precedes capacity checks.
+    -- Measure the change inside this specific transfer, including the active slot.
+    s.give = c.inventory.GiveItem
+    function c.inventory:GiveItem(item, ...)
+        if not item or not s.loot[item.GUID] then return s.give(self, item, ...) end
+        local prefab = item.prefab
+        local _, before = self:Has(prefab, 1)
+        local result = s.give(self, item, ...)
+        local _, after = self:Has(prefab, 1)
+        if after > before then acquired(s, item) end
+        return result
+    end
     local function listen(event, fn)
         s.listeners[event] = fn
         w:ListenForEvent(event, fn)
@@ -816,17 +835,14 @@ function score.listen(s)
     listen("itemget", function(_, data)
         if data and data.item then
             local item = data.item
-            if not s.owned[item.GUID] and s.loot[item.GUID] then
-                s.forage = s.forage + 1
-                s.loot[item.GUID] = nil
-            end
+            if item.components.inventoryitem.owner == w then acquired(s, item) end
             score.own(s, item)
         end
     end)
     listen("dropitem", function(_, data)
-        if data and data.item then
+        -- A full inventory can drop unaccepted loot. It remains collectible.
+        if data and data.item and not s.loot[data.item.GUID] then
             s.owned[data.item.GUID] = true
-            s.loot[data.item.GUID] = nil
         end
     end)
     listen("picksomething", function() s.forage = s.forage + 1 end)
@@ -837,10 +853,7 @@ function score.outcome(s)
     for _,row in ipairs(s.mobs) do
         if row.goal and not row.dead then victory = false end
     end
-    local remaining = 0
-    for _,item in pairs(s.loot) do
-        if item:IsValid() and urgent[item.prefab] then remaining = remaining + 1 end
-    end
+    local remaining = s.required - s.collected
     local health = s.player.components.health
     local dead = not health or health:IsDead() or s.player:HasTag("playerghost")
     return dead, victory, s.damage, s.kills, s.hurt, s.healed, s.hits, s.forage, s.crafts, s.fuels, remaining
@@ -1033,6 +1046,7 @@ local function clear(s, nextplan)
     local p = s.player
     for name, fn in pairs(s.listeners) do p:RemoveEventCallback(name, fn) end
     local c = p.components
+    if c.inventory then c.inventory.GiveItem = s.give end
     local keep = p:IsValid() and c.health and not c.health:IsDead()
         and not p:HasTag("playerghost") and not p:HasTag("frozen")
         and not p:HasTag("fire") and not p:HasTag("sleeping")
@@ -1199,7 +1213,20 @@ local function advance(s, tick, phase, frac)
     end
 end
 
-return clear, setup, advance, score.outcome
+local function nightvision(s)
+    local p = s.player
+    local vision = p.components.playervision
+    if vision then return vision:HasNightVision() == true end
+    return p:HasTag("nightvision") or p.components.inventory:EquipHasTag("nightvision")
+end
+local function reset_light(s, lit)
+    local p = s.player
+    p:PushEvent(lit and "enterlight" or "enterdark")
+    local g = p.components.grue
+    -- Removing an already absent light immunity does not restart a stopped Grue.
+    if g and not lit and next(g.immunity) == nil then g:Start() end
+end
+return clear, setup, advance, score.outcome, nightvision, reset_light
 "#;
 
 #[derive(Debug, Default)]
@@ -1259,6 +1286,8 @@ pub struct RealLuaEnv {
     setup: Function,
     advance: Function,
     outcome: Function,
+    nightvision: Function,
+    reset_light: Function,
     state: Table,
     critic: Option<PrivReader>,
     player: Guid,
@@ -1307,7 +1336,7 @@ impl RealLuaEnv {
             .set_name("@training_vm")
             .exec()?;
         lua.load(ORDER_UPDATES).set_name("@stable_updates").exec()?;
-        let (clear, setup, advance, outcome): (Function, Function, Function, Function) = lua
+        let (clear, setup, advance, outcome, nightvision, reset_light) = lua
             .load(EPISODE_LUA)
             .set_name("@episode")
             .call(score_functions(lua)?)?;
@@ -1328,6 +1357,8 @@ impl RealLuaEnv {
             setup,
             advance,
             outcome,
+            nightvision,
+            reset_light,
             state,
             critic,
             player: Guid(0),
@@ -1453,10 +1484,7 @@ impl RealLuaEnv {
             let st = self.sim.host().state().borrow();
             let lit = st.lights.watcher(self.player).is_some_and(|w| w.in_light);
             drop(st);
-            self.sim
-                .host()
-                .call_push_entity_event(self.player, if lit { "enterlight" } else { "enterdark" })
-                .map_err(|e| RlError::Sim(e.to_string()))?;
+            self.reset_light.call::<()>((&self.state, lit))?;
         }
         self.steps = 0;
         self.horizon = self
@@ -1529,7 +1557,7 @@ impl RealLuaEnv {
         }
         self.sim.step_tick()?;
         self.darkness = update_darkness_ticks(&self.sim, self.player, self.darkness);
-        if self.darkness > 0 && !self.delivered.player.has_nightvision {
+        if self.darkness > 0 && !self.nightvision.call::<bool>(&self.state)? {
             self.reward.dark_ticks += 1;
         }
         Ok(())
@@ -1887,6 +1915,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn warm_dark_reset_restarts_charlie() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![CvDarkRuinsEscape];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let player = env.player;
+        for _ in 0..5 {
+            env.tick().unwrap();
+        }
+        env.sim
+            .host()
+            .lua()
+            .load("assert(ThePlayer.components.grue.level == 0)")
+            .exec()
+            .unwrap();
+        env.reset(Some(193)).unwrap();
+        assert_eq!(player, env.player);
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+            -- Isolate the strike from rook knockback into a glowing flower.
+            for _,m in ipairs((...).mobs) do m.ent:Remove() end
+            ThePlayer:ListenForEvent("attackedbygrue", function(p) p.struck = true end)
+        "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        for _ in 0..310 {
+            env.tick().unwrap();
+        }
+        env.sim
+            .host()
+            .lua()
+            .load("assert(ThePlayer.struck)")
+            .exec()
+            .unwrap();
+    }
+
+    #[test]
+    fn darkness_reward_ignores_delayed_vision() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let cfg = Arc::get_mut(&mut assets).unwrap();
+        cfg.mix = vec![CvDarkRuinsEscape];
+        cfg.options.obs_delay_ticks = Some(8);
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        env.step(NativeAction::default()).unwrap();
+        let before = env.reward.dark_ticks;
+        assert!(before > 0);
+        env.sim
+            .host()
+            .lua()
+            .load(r#"ThePlayer.components.playervision:PushForcedNightVision("test", 1)"#)
+            .exec()
+            .unwrap();
+        env.step(NativeAction::default()).unwrap();
+        assert!(!env.view().player.has_nightvision);
+        assert_eq!(env.reward.dark_ticks, before);
+    }
+
+    #[test]
+    fn failed_and_destroyed_loot_do_not_complete_scavenging() {
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![LcWantedLootScavenge];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+            local s = ...
+            local inv = s.player.components.inventory
+            local items, lost = {}, nil
+            for _,item in pairs(s.loot) do
+                if item.prefab == "meat" then lost = item else table.insert(items, item) end
+            end
+            for i=1,inv.maxslots do
+                if not inv.itemslots[i] then assert(inv:GiveItem(SpawnPrefab("axe"))) end
+            end
+            inv.ignorefull = true
+            assert(not inv:GiveItem(items[1]))
+            assert(s.forage == 0)
+            inv.ignorefull = false
+            inv:DestroyContents()
+            lost:Remove()
+            for _,item in ipairs(items) do assert(inv:GiveItem(item)) end
+            assert(inv:Has("pigskin", 2) and s.forage == 5)
+        "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let result: Outcome = env.outcome.call(&env.state).unwrap();
+        assert_eq!(result.10, 1);
+        assert!(!env.step(NativeAction::default()).unwrap().1);
     }
 
     #[test]

@@ -771,10 +771,8 @@ pub fn worker_main() -> std::process::ExitCode {
 }
 
 fn worker_loop(out: &mut File) -> Result<(), RlError> {
-    #[cfg(target_os = "linux")]
-    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } != 0 {
-        return Err(ipc(io::Error::last_os_error()));
-    }
+    // Command pipe EOF follows process lifetime. Linux PDEATHSIG would
+    // kill workers when just the thread that created the pool exits.
     let args: Vec<_> = env::args_os().skip(1).collect();
     let usage = || RlError::Pool("expected a launch from MpSimPool".into());
     let [parent, index, shm_file, scripts_file, config] = args.as_slice() else {

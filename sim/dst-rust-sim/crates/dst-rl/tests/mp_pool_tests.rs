@@ -263,6 +263,28 @@ fn worker_count_invariance_and_atomic_batch() {
 
 #[cfg(unix)]
 #[test]
+fn real_lua_pool_survives_creator_thread_exit() {
+    if !local_scripts() {
+        return;
+    }
+    let addr =
+        std::thread::spawn(|| unsafe { dst_pool_create_real_lua(1, 2, 678).expose_provenance() })
+            .join()
+            .unwrap();
+    let handle: *mut DstPoolHandle = ptr::with_exposed_provenance_mut(addr);
+    assert!(!handle.is_null());
+    unsafe {
+        let mut reward = 0.0;
+        let mut done = 0;
+        assert_eq!(
+            dst_pool_step(handle, &NativeAction::default(), &mut reward, &mut done),
+            0
+        );
+        dst_pool_destroy(handle);
+    }
+}
+
+#[test]
 fn real_lua_abi_disabled_critic_and_overlap() {
     if !local_scripts() {
         return;

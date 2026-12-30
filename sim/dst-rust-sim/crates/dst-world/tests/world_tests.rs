@@ -821,8 +821,7 @@ fn test_arena_json_hydration() {
     assert!(lv > 0.85 && lv < 0.87, "expected ~0.8595 warm light at d=2, got {lv}");
 }
 
-#[test]
-fn test_synthetic_dstca001_bank_roundtrip() {
+fn synthetic_dstca001() -> Vec<u8> {
     let mut buf = Vec::new();
     // 64B header: 1 arena, 1 obstacle, 1 light, 1 web, 1 spawn.
     buf.extend_from_slice(b"DSTCA001");
@@ -867,7 +866,12 @@ fn test_synthetic_dstca001_bank_roundtrip() {
         buf.extend_from_slice(&0u16.to_le_bytes());
     }
 
-    let bank = CombatArenaBank::from_bytes(&buf).unwrap();
+    buf
+}
+
+#[test]
+fn test_synthetic_dstca001_bank_roundtrip() {
+    let bank = CombatArenaBank::from_bytes(&synthetic_dstca001()).unwrap();
     assert_eq!(bank.arenas.len(), 1);
     let world = bank.hydrate_arena(0, 99).unwrap();
     assert!(world.map.is_passable_at_point(0.0, 0.0, 0.0, false));
@@ -877,6 +881,42 @@ fn test_synthetic_dstca001_bank_roundtrip() {
     assert!(world.creep.on_creep(&world.map, 10.0, -10.0));
     assert!(world.lights.get_light_at_point(Vec3::new(-5.0, 0.0, 0.0)) > 0.5);
     assert_eq!(world.entities.len(), 3);
+}
+
+#[test]
+fn static_arena_emitters_do_not_alias_dynamic_guids() {
+    let bank = CombatArenaBank::from_bytes(&synthetic_dstca001()).unwrap();
+    let world = bank.hydrate_arena(0, 99).unwrap();
+    let mut ids = dst_core::GuidGenerator::new();
+    ids.advance_past(dst_core::Guid(900_000));
+    assert!(world.lights.emitter(ids.alloc()).is_none());
+    let mut creep = world.creep;
+    creep.remove_circle(ids.alloc());
+    assert!(creep.on_creep(&world.map, 10.0, -10.0));
+}
+
+#[test]
+fn mixed_split_bank_is_rejected() {
+    let buf = synthetic_dstca001();
+    let mut mixed = buf.clone();
+    mixed[16..20].copy_from_slice(&2u32.to_le_bytes());
+    mixed.splice(64..64, buf[64..1664].iter().copied());
+    mixed[1664 + 4] = 2;
+    assert!(CombatArenaBank::from_bytes(&mixed).is_err());
+}
+
+#[test]
+fn player_anchor_must_be_clear_and_passable() {
+    let mut bad = CombatArenaBank::from_bytes(&synthetic_dstca001()).unwrap();
+    bad.spawns[0].role = 1;
+    assert!(bad.hydrate_arena(0, 99).is_err());
+    bad.spawns[0].role = 0;
+    bad.spawns[0].x = 7.4;
+    bad.spawns[0].z = 6.0;
+    assert!(bad.hydrate_arena(0, 99).is_err());
+    bad.spawns[0].x = 0.0;
+    bad.arenas[0].passable_grid.fill(0);
+    assert!(bad.hydrate_arena(0, 99).is_err());
 }
 
 // =========================================================================
