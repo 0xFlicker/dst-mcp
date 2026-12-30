@@ -1,7 +1,7 @@
 # Unified Handoff & Next-Stage Plan: DST MCP + `dst-rust-sim` (`dst_native_v1`)
 
 > **Single authoritative handoff document** (collapsed from root `docs/HANDOFF.md` and `sim/dst-rust-sim/docs/HANDOFF.md` after merging the 10-crate full-game Rust DST simulator into `sim/dst-rust-sim/` at `9cb09cc`..`ac192d6`).
-> **Last updated:** December 30, 2026 (`main` at `c51117c` + this handoff update, DST Build `768999`).
+> **Last updated:** December 30, 2026 (`main` at `6dd0d5c` + this handoff update, DST Build `768999`).
 
 ---
 
@@ -72,7 +72,29 @@ All **Tier 1 + Tier 2** items (`T1-1` through `T2-8`) from the 3-model competiti
   - `profile-step spider-combat`: `446.77 µs` → **`282.07 µs`** (`extract_view = 62.5 µs`, **`3,545 sps`**).
   - Stage A `48` envs / `12` workers (`train.bin` + `priv` + RTT + `next_seeds`): **`24,756.6 sps`** (`0.25s` per 128-step rollout).
   - 56-lane parallel active-only `val.bin` eval (`120` max_steps, `12` workers, CPU `d=192, L=3`): **`4.82s`** total incl. worker boot & standoff probe (`action_ok = 1.0000`).
-- **Pending live verification on `user@borg-pc-1` (WSL2 RTX 3070 + i9-9900K):** Stop `ow_v1_1_stage_a`, pull & rebuild `libdst_rl.so` + `dst-rl-worker`, A/B `DST_RL_LUAJIT_MODE=tuned` vs `off`, verify CUDA `torch.compile` fullgraph + `eval_actor_fn` parity & VRAM, and resume/restart training with `--compile --grad-accum-steps 2 --no-eval-telemetry`.
+- **Completed live verification on `user@borg-pc-1` (WSL2 RTX 3070 + i9-9900K, `055684c`, `DST_RL_LUAJIT_MODE=off`):** `ow_v1_1_stage_a` completed cleanly at **`4,000,032` steps** (`Update 326/326`) with **`1,058.6 sps`** train-only throughput, **`19.36s`** warm parallel active-only `val.bin` evaluation (down from `~330s`), and **`82.1%`** final `val.bin` win rate.
+
+---
+
+## 1.6 Hybrid Training Monitor & Model Registry (`sim/train_monitor/`, `2643826..6dd0d5c` — LANDED)
+
+Implemented a cross-host (Mac / WSL2 / Google Colab) **Hybrid Training Monitor & Model Registry** pairing **MLflow 3.x** (SQLite WAL + local artifact store) as authoritative System of Record with a DST-native **FastAPI** two-listener hub, zero-build single-bundle SPA (vendored `uPlot 1.6.31`), and embedded Rust `dst-viewer`:
+
+- **Two-Listener Hub (`sim/train_monitor/server.py`):**
+  - **Private Dashboard (`--ui-host`, default port `8780`):** Serves the interactive SPA (`/`), JSON & SSE endpoints (`/monitor/api/*`), and loopback `dst-viewer` reverse proxy (`/viewer`, `/api/*`, `/assets/*` → `127.0.0.1:8770`), guarded by a strict Host allowlist and same-origin / `Sec-Fetch-Site` mutation protection. Optional `--start-mlflow` launches MLflow UI on port `5000`.
+  - **Token-Only Ingest (`127.0.0.1:8781`, `/ingest/v1/*`):** Designed for **Tailscale Funnel** (`tailscale funnel --bg 8781`) HTTPS exposure to Google Colab and remote hosts; protected by pure-ASGI pre-auth token-bucket rate limiting, constant-time Bearer auth (`DST_TRACKER_TOKEN` / `.local/train_monitor/token`), and bounded streaming payload caps (`4 MiB` JSON, `256 MiB` artifacts).
+- **Stdlib-Only Resilient Trainer Reporter (`sim/train_monitor/reporter.py`, wired in `sim/native_train/ppo.py`):**
+  - Zero extra pip dependencies on trainers or Colab; local `metrics.jsonl` remains primary.
+  - Campaign-bound durable spool (`tracker_spool.jsonl`) with dead-letter quarantine, immutable step-addressed `best.pt` snapshots, 15s GPU/RAM/worker heartbeats, and durable milestone replay queue (`tracker_replay_pending.jsonl`).
+  - Enable from any host (WSL2, Mac, Colab) with `DST_TRACKER_URL=https://<tailscale-funnel-host>` and `DST_TRACKER_TOKEN=<token>` (or `http://127.0.0.1:8781` locally on `borg-pc-1`).
+- **Lineage, Model Registry, Replays & Backfill (`lineage.py`, `store.py`, `replay_jobs.py`, `import_run.py`):**
+  - Continuous MLflow run per `(experiment, run_key)` with immutable **Revision Segments** (`git_sha`, dirty diff, resume parent, command, host hardware), auto-registered write-once MLflow Model Versions (`checkpoints/registered/`) on `new_best`, one-click alias promotion (`champion`, `live-candidate`, `archived`), on-demand **Record Replay** and **Checkpoint-vs-Checkpoint Diff** jobs in `dst-viewer`, and 5 dashboard views (Fleet Bar, multi-run `uPlot` charts with commit markers, 55-scenario Behavior Runner matrix + PFSP heatmap, Replay Theater & Diff, and Anomaly badges).
+  - Historical runs import idempotently via:
+    ```sh
+    .local/venv/bin/python -m sim.train_monitor.import_run .local/native_train/ow_v1_1_stage_a \
+      --host-type wsl2 --hostname borg-pc-1 --git-sha 055684c
+    ```
+- **Verification & Review Lineage:** `sim/train_monitor/test_train_monitor.py` `8/8` PASS (including Node.js SPA concurrency/XSS tests), `sim/native_train/test_native_train.py` `69/69` PASS (`-W error` & `-O -W error`). Audited through 7 rounds of multi-agent Codex CLI (`gpt-6.3-astra`, medium) review (`40/42` findings resolved; final 2 synthetic edge-case items `F-040` and `F-022` patched & tested in `6dd0d5c`, Round 8 explicitly waived by operator).
 
 ### Original 3-Model Audit Context (Reference)
 
