@@ -116,6 +116,8 @@ pub enum VerbMask {
 #[serde(default)]
 pub struct RlTelemetryStep {
     pub tick: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_tick: Option<u32>,
     pub step: u64,
     pub reward: f64,
     pub cum_reward: f64,
@@ -301,8 +303,8 @@ impl Telemetry {
         Ok(out)
     }
 
-    // Reconstruct an observation outline only from a recorded delay and past player samples.
-    // A sidecar pose takes precedence in the renderer.
+    // Reconstruct an observation outline from recorded coordinates when available, or from the
+    // actual decision tick minus obs_delay_ticks.
     fn delayed_position(
         &self,
         replay: &mut ReplayReader,
@@ -317,10 +319,19 @@ impl Telemetry {
         else {
             return Ok(None);
         };
-        let Some(target) = step.tick.checked_sub(delay) else {
+        if delay == 0 {
+            return Ok(None);
+        }
+        if let (Some(x), Some(z)) = (step.obs_x, step.obs_z) {
+            if x.is_finite() && z.is_finite() {
+                return Ok(Some([x, z]));
+            }
+        }
+        let anchor_tick = step.decision_tick.unwrap_or(step.tick);
+        let Some(target) = anchor_tick.checked_sub(delay) else {
             return Ok(None);
         };
-        if delay == 0 || replay.tick_range().is_none_or(|(start, _)| target < start) {
+        if replay.tick_range().is_none_or(|(start, _)| target < start) {
             return Ok(None);
         }
         let sample = replay.frame_at(target)?;

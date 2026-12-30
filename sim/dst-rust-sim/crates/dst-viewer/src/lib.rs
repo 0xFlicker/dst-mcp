@@ -1956,6 +1956,84 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn delayed_position_uses_obs_coords_or_decision_tick_without_off_by_one() {
+        // Reproduces F-030: native-trial aligns row.tick to cur_tick + 1 while decision_tick = cur_tick.
+        // With delay = 2 and distinct player positions on adjacent ticks 1..=6:
+        // - Step at decision_tick=4 (row.tick=5) without obs_x/obs_z must sample tick 4-2 = 2 (x=20), NOT tick 3 (x=30).
+        // - Step at decision_tick=6 (row.tick=7) with obs_x/obs_z must return [obs_x, obs_z] directly.
+        let root = unique_tmp("f030_delayed_pos");
+        std::fs::create_dir_all(&root).unwrap();
+        let replay = root.join("delay.dstreplay");
+        let meta = ReplayMetadata {
+            recording_id: Some("rec-f030".into()),
+            ..Default::default()
+        };
+        let mut w = ReplayWriter::create(&replay, meta, ReplayStaticWorld::default()).unwrap();
+        for tick in 1u32..=8 {
+            w.push_frame(&ReplayFrame {
+                tick,
+                sim_t: f64::from(tick) / 30.0,
+                player: Some(dst_replay::PlayerSnap {
+                    pos: dst_core::Vec3::new(tick as f32 * 10.0, 0.0, tick as f32 * -5.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        w.finish().unwrap();
+
+        let side = replay.with_extension("rl.jsonl");
+        let header = serde_json::json!({
+            "type": "header",
+            "schema": "dst_native_v1_telemetry",
+            "version": 1,
+            "ticks_per_step": 2,
+            "obs_delay_ticks": 2,
+            "recording_id": "rec-f030"
+        });
+        let row_decision_tick = serde_json::json!({
+            "type": "step",
+            "step": 2,
+            "tick": 5,
+            "decision_tick": 4
+        });
+        let row_obs_coords = serde_json::json!({
+            "type": "step",
+            "step": 3,
+            "tick": 7,
+            "decision_tick": 6,
+            "obs_x": 42.5,
+            "obs_z": -19.25
+        });
+        std::fs::write(
+            &side,
+            format!("{header}\n{row_decision_tick}\n{row_obs_coords}\n"),
+        )
+        .unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: replay,
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        })
+        .unwrap();
+
+        let (st5, body5) = dispatch_get(&srv, "/api/frame?tick=5", "127.0.0.1");
+        assert_eq!(st5, 200);
+        let f5: serde_json::Value = serde_json::from_slice(&body5).unwrap();
+        assert_eq!(f5["delayed_position"], serde_json::json!([20.0, -10.0]));
+
+        let (st7, body7) = dispatch_get(&srv, "/api/frame?tick=7", "127.0.0.1");
+        assert_eq!(st7, 200);
+        let f7: serde_json::Value = serde_json::from_slice(&body7).unwrap();
+        assert_eq!(f7["delayed_position"], serde_json::json!([42.5, -19.25]));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn extraction_rejects_symlink_above_existing_dir_and_missing_leaf() {

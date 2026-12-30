@@ -2574,7 +2574,8 @@ where
             let mut row = decision(&rpc_queue, steps_run - 1, cur_tick, &obs, action);
             // `sim.step_tick()` writes frames at `cur_tick + 1 ..= cur_tick + ticks_per_step`.
             // Align telemetry timestamps with the first recorded frame of each decision interval
-            // while keeping pending RPC ETAs evaluated at the actual decision tick `cur_tick`.
+            // while preserving the actual decision tick `cur_tick` for RPC ETAs & obs delay lookup.
+            row["decision_tick"] = serde_json::json!(cur_tick);
             row["tick"] = serde_json::json!(cur_tick + 1);
             row
         });

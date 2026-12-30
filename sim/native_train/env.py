@@ -106,10 +106,8 @@ def scenarios_for_shard(shard: str) -> tuple[ScenarioSpec, ...]:
 def _resolve_pool_spec(scenario: int | ScenarioSpec, real_lua: bool,
                        options: Mapping[str, Any] | None) -> ScenarioSpec:
     base = scenario if isinstance(scenario, ScenarioSpec) else SCENARIOS[scenario]
-    if not options:
-        return base
-    opt_shard = options.get("shard")
-    opt_mix = options.get("scenario_mix")
+    opt_shard = options.get("shard") if options else None
+    opt_mix = options.get("scenario_mix") if options else None
     if not real_lua and (opt_shard is not None or opt_mix is not None):
         raise ValueError("shard and scenario_mix pool options require real_lua=True")
     if opt_shard is not None and opt_shard not in ("overworld", "caves"):
@@ -127,9 +125,15 @@ def _resolve_pool_spec(scenario: int | ScenarioSpec, real_lua: bool,
             raise ValueError(f"scenario_mix conflicts with pool shard {opt_shard!r}")
     inferred = opt_shard or (next(iter(required)) if required else None)
     if isinstance(scenario, ScenarioSpec):
-        if inferred is not None and inferred != scenario.shard:
+        abi_shard = (
+            SCENARIOS[scenario.scenario_id].shard
+            if scenario.scenario_id < len(SCENARIOS)
+            else scenario.shard
+        )
+        effective = inferred or abi_shard
+        if scenario.shard != effective:
             raise ValueError(
-                f"scenario {scenario.name!r} ({scenario.shard}) conflicts with pool options shard {inferred!r}"
+                f"scenario {scenario.name!r} ({scenario.shard}) conflicts with effective native shard {effective!r}"
             )
         return scenario
     if not real_lua:

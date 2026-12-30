@@ -657,8 +657,18 @@ class TrainingTests(unittest.TestCase):
         cfg_named = PoolConfig(2, real_lua=True, options={"scenario_mix": ["ancient_guardian"]})
         self.assertEqual((cfg_named.spec.shard, cfg_named.spec.name, cfg_named.spec.scenario_id),
                          ("caves", "ancient_guardian", 2))
-        with self.assertRaisesRegex(ValueError, "conflicts with pool options shard"):
+        with self.assertRaisesRegex(ValueError, "effective native shard"):
             PoolConfig(2, SCENARIOS[1], real_lua=True, options={"shard": "caves"})
+        with self.assertRaisesRegex(ValueError, "effective native shard"):
+            PoolConfig(2, ScenarioSpec(0, "lc_wanted_loot_scavenge", "caves", True), real_lua=True,
+                       options={"scenario_mix": ["lc_wanted_loot_scavenge"]})
+        with self.assertRaisesRegex(ValueError, "effective native shard"):
+            PoolConfig(2, ScenarioSpec(0, "mislabeled_caves", "caves", True))
+        with self.assertRaisesRegex(ValueError, "effective native shard"):
+            PoolConfig(2, ScenarioSpec(2, "mislabeled_overworld", "overworld", False), real_lua=True)
+        ok_cross = PoolConfig(2, ScenarioSpec(2, "lc_wanted_loot_scavenge", "caves", True), real_lua=True,
+                              options={"scenario_mix": ["lc_wanted_loot_scavenge"]})
+        self.assertEqual((ok_cross.spec.shard, ok_cross.spec.scenario_id), ("caves", 2))
         with self.assertRaisesRegex(ValueError, "cannot span both overworld and caves"):
             PoolConfig(2, real_lua=True, options={"scenario_mix": ["spider_combat", "ancient_guardian"]})
         with self.assertRaisesRegex(ValueError, "require real_lua=True"):
