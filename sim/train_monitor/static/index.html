@@ -458,19 +458,28 @@ async function ensureLoaded(runIds) {
     const rgen = (state.runLoadGen[id] || 0) + 1;
     state.runLoadGen[id] = rgen;
     const p = (async () => {
-      const [m, d] = await Promise.all([
-        api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
-        api(`/monitor/api/runs/${encodeURIComponent(id)}`),
-      ]);
-      if (rgen !== state.runLoadGen[id]) {
-        // Wait for the newer overlapping request so callers never observe missing detailByRun[id].
-        if (state.runLoadPromise[id] && state.runLoadPromise[id] !== p) {
-          await state.runLoadPromise[id];
+      try {
+        const [m, d] = await Promise.all([
+          api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
+          api(`/monitor/api/runs/${encodeURIComponent(id)}`),
+        ]);
+        if (rgen !== state.runLoadGen[id]) {
+          if (state.runLoadPromise[id] && state.runLoadPromise[id] !== p) {
+            await state.runLoadPromise[id];
+          }
+          return;
         }
-        return;
+        state.metricsByRun[id] = m.rows || [];
+        state.detailByRun[id] = d;
+      } catch (err) {
+        if (rgen !== state.runLoadGen[id]) {
+          if (state.runLoadPromise[id] && state.runLoadPromise[id] !== p) {
+            await state.runLoadPromise[id];
+          }
+          return;
+        }
+        throw err;
       }
-      state.metricsByRun[id] = m.rows || [];
-      state.detailByRun[id] = d;
     })();
     state.runLoadPromise[id] = p;
     await p;
@@ -553,7 +562,13 @@ async function selectRun(runId) {
   try {
     await ensureLoaded([runId]);
   } catch (err) {
-    if (gen === state.selectRunGen && state.selectedRunId === runId) {
+    if (
+      gen === state.selectRunGen
+      && state.selectedRunId === runId
+      && document.getElementById('scRunSel').value === runId
+      && state.scSelectedRun === runId
+    ) {
+      ++state.scorecardGen;
       _resetScorecardDisplay(`Failed to load run details: ${err.message || err}`, true);
     }
     return;

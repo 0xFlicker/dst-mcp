@@ -777,6 +777,8 @@ class MonitorStore:
                     raise ValueError(f"evaluation report tier {tname!r} must be a non-empty name mapping to an object")
                 for prefix in ("tier_win/", "tier_hits/"):
                     mname = _sanitize_mlflow_metric_name(f"{prefix}{tname}")
+                    if len(mname) > 250:
+                        raise ValueError(f"evaluation report tier metric name exceeds 250 chars: {tname!r}")
                     try:
                         _validate_metric_name(mname)
                     except MlflowException as exc:
