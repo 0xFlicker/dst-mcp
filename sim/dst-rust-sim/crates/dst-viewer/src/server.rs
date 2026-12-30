@@ -166,7 +166,7 @@ pub struct PendingRpc {
 #[serde(default)]
 pub struct Recipe {
     pub slot: Option<u8>,
-    #[serde(alias = "prefab")]
+    pub prefab: Option<String>,
     pub name: String,
     pub can_build: bool,
     pub knows: bool,
@@ -289,6 +289,12 @@ impl Telemetry {
                 }
             }
         }
+        if out.header.as_ref().is_some_and(|h| {
+            h.schema == "dst_native_v1_telemetry"
+                && h.recording_id.as_deref().is_none_or(str::is_empty)
+        }) {
+            return Err(invalid("missing native telemetry recording_id"));
+        }
         if out.header.as_ref().and_then(|h| h.recording_id.as_deref()) != recording_id {
             return Err(invalid("telemetry recording_id does not match replay"));
         }
@@ -319,6 +325,33 @@ impl Telemetry {
         }
         let sample = replay.frame_at(target)?;
         Ok(sample.player.as_ref().map(|p| [p.pos.x, p.pos.z]))
+    }
+
+    fn restore_slots(
+        &self,
+        replay: &mut ReplayReader,
+        frame: &mut Arc<dst_replay::ReplayFrame>,
+    ) -> Result<(), ReplayError> {
+        let Some(step) = self.at(frame.tick) else {
+            return Ok(());
+        };
+        if step.tick != frame.tick && frame.entities.iter().any(|e| e.slot.is_none()) {
+            let decision = replay.frame_at(step.tick)?;
+            if decision.tick != step.tick {
+                return Ok(());
+            }
+            let slots: HashMap<_, _> = decision
+                .entities
+                .iter()
+                .filter_map(|e| Some((e.guid, e.slot?)))
+                .collect();
+            if !slots.is_empty() {
+                for e in &mut Arc::make_mut(frame).entities {
+                    e.slot = e.slot.or_else(|| slots.get(&e.guid).copied());
+                }
+            }
+        }
+        Ok(())
     }
 
     fn at(&self, tick: u32) -> Option<&RlTelemetryStep> {
@@ -377,8 +410,20 @@ fn gallery_list(root: &Path) -> Result<Vec<serde_json::Value>, ViewerError> {
         .collect()
 }
 
+fn session_nonce() -> u64 {
+    use std::sync::{atomic::AtomicU64, OnceLock};
+    static START: OnceLock<u64> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let base = START.get_or_init(|| {
+        let nanos = UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos() as u64;
+        nanos ^ (u64::from(std::process::id()) << 32)
+    });
+    base.wrapping_add(NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
 struct ViewerState {
-    selection_id: u64,
+    session: u64,
+    revision: u64,
     root: Option<PathBuf>,
     telemetry: Telemetry,
     diff_telemetry: Telemetry,
@@ -398,6 +443,10 @@ struct ViewerState {
 }
 
 impl ViewerState {
+    fn selection_id(&self) -> String {
+        format!("{:016x}-{}", self.session, self.revision)
+    }
+
     fn gallery(
         root: PathBuf,
         name: &str,
@@ -477,7 +526,8 @@ impl ViewerState {
         };
 
         Ok(Self {
-            selection_id: 1,
+            session: session_nonce(),
+            revision: 1,
             root: None,
             telemetry: Telemetry::load(
                 replay_path.as_deref(),
@@ -503,7 +553,10 @@ impl ViewerState {
 }
 
 fn assets_available(dir: Option<&Path>) -> bool {
-    dir.is_some_and(|d| resolve_sandboxed_asset(d, "manifest.json").is_ok())
+    dir.and_then(|d| resolve_sandboxed_asset(d, "manifest.json").ok())
+        .and_then(|path| read_asset(&path).ok())
+        .and_then(|bytes| serde_json::from_slice::<AssetManifest>(&bytes).ok())
+        .is_some_and(|m| m.available && m.has_assets())
 }
 
 /// Validates that an HTTP `Host` header refers strictly to loopback (`127.0.0.1`, `localhost`, or `[::1]`).
@@ -748,15 +801,12 @@ fn handle_request(
         () => {{
             let st = state.lock().unwrap();
             if let Some(id) = params.get("selection_id") {
-                let Ok(id) = id.parse::<u64>() else {
-                    return HttpResponse::error(400, "Bad Request", "invalid selection_id");
-                };
-                if id != st.selection_id {
+                if id != &st.selection_id() {
                     return HttpResponse {
                         status: 409,
                         reason: "Conflict",
                         cache_control: "no-store",
-                        ..HttpResponse::ok_json(&serde_json::json!({"error":"selection_changed","selection_id":st.selection_id}))
+                        ..HttpResponse::ok_json(&serde_json::json!({"error":"selection_changed","selection_id":st.selection_id()}))
                     };
                 }
             }
@@ -807,10 +857,11 @@ fn handle_request(
         match ViewerState::gallery(root, name, params.get("diff").map(String::as_str), assets) {
             Ok(mut next) => {
                 let mut st = selected!();
-                next.selection_id = st.selection_id + 1;
+                next.session = st.session;
+                next.revision = st.revision + 1;
                 *st = next;
                 return HttpResponse::ok_json(
-                    &serde_json::json!({"primary":name,"selection_id":st.selection_id}),
+                    &serde_json::json!({"primary":name,"selection_id":st.selection_id()}),
                 );
             }
             Err(e) => return HttpResponse::error(400, "Bad Request", &e.to_string()),
@@ -832,7 +883,7 @@ fn handle_request(
         "/api/replays" => {
             let st = selected!();
             let root = st.root.clone();
-            let selection_id = st.selection_id;
+            let selection_id = st.selection_id();
             drop(st);
             match root.as_deref().map(gallery_list).transpose() {
                 Ok(list) => HttpResponse::ok_json(
@@ -855,7 +906,9 @@ fn handle_request(
                     })
                 })
                 .collect();
-            HttpResponse::ok_json(&serde_json::json!({"selection_id":st.selection_id,"rows":rows}))
+            HttpResponse::ok_json(
+                &serde_json::json!({"selection_id":st.selection_id(),"rows":rows}),
+            )
         }
         "/api/meta" => {
             let dir = state.lock().unwrap().assets_dir.clone();
@@ -863,7 +916,7 @@ fn handle_request(
             let st = selected!();
             let sw = st.primary.static_world();
             let payload = serde_json::json!({
-                "selection_id":st.selection_id,
+                "selection_id":st.selection_id(),
                 "meta": st.primary.meta(),
                 "filename":st.replay_path.as_deref().and_then(Path::file_name).and_then(|p|p.to_str()),
                 "gallery": st.root.is_some(),
@@ -961,7 +1014,7 @@ fn handle_request(
             };
 
             let t0 = Instant::now();
-            let frame = match st.primary.frame_at(tick) {
+            let mut frame = match st.primary.frame_at(tick) {
                 Ok(f) => f,
                 Err(e) => return HttpResponse::error(404, "Not Found", &e.to_string()),
             };
@@ -1068,6 +1121,14 @@ fn handle_request(
                 diff_telemetry,
                 ..
             } = &mut *st;
+            if let Err(e) = telemetry.restore_slots(primary, &mut frame).and_then(|_| {
+                if let (Some(reader), Some(candidate)) = (diff.as_mut(), diff_frame.as_mut()) {
+                    diff_telemetry.restore_slots(reader, candidate)?;
+                }
+                Ok(())
+            }) {
+                return HttpResponse::error(500, "Internal Server Error", &e.to_string());
+            }
             let delayed = telemetry.delayed_position(primary, frame.tick);
             let diff_delayed = match (diff, diff_frame.as_ref()) {
                 (Some(reader), Some(candidate)) => {
@@ -1083,7 +1144,7 @@ fn handle_request(
             };
             let server_us = t0.elapsed().as_micros() as u64;
             let payload = serde_json::json!({
-                "selection_id":st.selection_id,
+                "selection_id":st.selection_id(),
                 "tick": frame.tick,
                 "sim_t": frame.sim_t,
                 "diff_tick": diff_frame.as_ref().map(|df| df.tick),
@@ -1195,7 +1256,7 @@ fn handle_request(
                     Err(_) => (),
                     Ok(bytes) => {
                         if let Ok(mut manifest) = serde_json::from_slice::<AssetManifest>(&bytes) {
-                            manifest.available = true;
+                            manifest.available &= manifest.has_assets();
                             return HttpResponse::ok_json(&manifest);
                         }
                     }

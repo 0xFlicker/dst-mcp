@@ -6,7 +6,7 @@
 //!   is NOT internally locked; callers MUST synchronize external access so no two threads invoke
 //!   any `dst_pool_*` function concurrently on the same handle.
 //! - **Buffer invalidation:** Pointers returned by [`dst_pool_obs_ptr`], [`dst_pool_id_ptr`],
-//!   [`dst_pool_mask_ptr`] and [`dst_pool_priv_ptr`] remain valid while the handle is alive and not
+//!   [`dst_pool_mask_ptr`], [`dst_pool_priv_ptr`] and [`dst_pool_outcomes_ptr`] remain valid while the handle is alive and not
 //!   currently inside [`dst_pool_reset`] or [`dst_pool_step`]. They become invalid once
 //!   [`dst_pool_destroy`] is called.
 //! - **Alignment, initialization & non-overlap:**
@@ -22,7 +22,7 @@
 //!     and invalid input leaves all environments unmodified. A worker crash
 //!     closes the whole real-Lua pool, since delivered RPCs cannot be retried.
 //!   - Output buffers MUST NOT overlap each other, any input buffer, the handle, or the pool's own
-//!     internal `obs`/`id`/`mask`/`priv` buffers. Computable alignment, range-overflow, and overlap
+//!     internal `obs`/`id`/`mask`/`priv`/`outcomes` buffers. Computable alignment, range-overflow, and overlap
 //!     violations are rejected with `-1`.
 //! - **Panic containment:** Every `extern "C"` entry point catches Rust unwinds so panics never
 //!   cross the FFI boundary.
@@ -203,6 +203,15 @@ pub struct DstPoolHandle {
     pool: Backend,
 }
 
+#[cfg(all(test, unix))]
+impl DstPoolHandle {
+    pub(crate) fn from_fixture(pool: crate::MpSimPool) -> Self {
+        Self {
+            pool: Backend::Real(pool),
+        }
+    }
+}
+
 enum Backend {
     Synthetic(SimPool),
     #[cfg(unix)]
@@ -310,7 +319,7 @@ fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize
         pool.priv_flat()
             .and_then(|p| byte_range(p.as_ptr(), p.len()))
             .unwrap_or_default(),
-        // Protect the action, reset, reward and control segments too.
+        // Protect all shared memory, including outcomes, action, reset, reward and control segments too.
         match pool {
             Backend::Synthetic(_) => (0, 0),
             #[cfg(unix)]
@@ -367,6 +376,26 @@ pub unsafe extern "C" fn dst_pool_priv_ptr(handle: *const DstPoolHandle) -> *con
             .pool
             .priv_flat()
             .map_or(ptr::null(), <[f32]>::as_ptr)
+    }))
+    .unwrap_or(ptr::null())
+}
+
+/// Stable read-only per-lane terminal results through automatic reset. Zero for ongoing
+/// or explicitly reset lanes, 1 victory, 2 death, 3 survived, 4 timeout. Null for synthetic pools.
+///
+/// # Safety
+/// Same handle and synchronization contract as [`dst_pool_obs_ptr`].
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_outcomes_ptr(handle: *const DstPoolHandle) -> *const u8 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !check_aligned(handle) {
+            return ptr::null();
+        }
+        match &(*handle).pool {
+            Backend::Synthetic(_) => ptr::null(),
+            #[cfg(unix)]
+            Backend::Real(pool) => pool.outcomes().as_ptr(),
+        }
     }))
     .unwrap_or(ptr::null())
 }

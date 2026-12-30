@@ -4,25 +4,24 @@
  * character avatars, minimap icons, and inventory icons strictly into gitignored
  * `.local/textures/`. Never writes into tracked repository paths.
  */
-import { existsSync } from 'node:fs';
+import { existsSync, lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { gameContents, localRoot, projectRoot } from './paths.mjs';
 
 const args = process.argv.slice(2);
 let dstDir = null;
-let outDir = join(localRoot, 'textures');
+const outDir = join(localRoot, 'textures');
 
 for (let i = 0; i < args.length; i += 1) {
-  if (args[i] === '--dst-dir' || args[i] === '--out') {
-    if (!args[i + 1]) {
+  if (args[i] === '--dst-dir') {
+    if (!args[i + 1] || args[i + 1].startsWith('-')) {
       console.error(`Missing value for ${args[i]}`);
       process.exit(2);
     }
-    if (args[i] === '--dst-dir') dstDir = args[++i];
-    else outDir = args[++i];
+    dstDir = args[++i];
   } else if (args[i] === '--help' || args[i] === '-h') {
-    console.log('Usage: node scripts/extract-viewer-assets.mjs [--dst-dir <DST data dir>] [--out <dir>]');
+    console.log('Usage: node scripts/extract-viewer-assets.mjs [--dst-dir <DST data dir>]');
     process.exit(0);
   } else {
     console.error(`Unknown argument: ${args[i]}`);
@@ -41,6 +40,14 @@ if (!dstDir) {
 if (!existsSync(dstDir)) {
   console.error(`DST data directory not found at ${dstDir}. Install Don't Starve Together or pass --dst-dir.`);
   process.exit(1);
+}
+
+for (const dir of [localRoot, outDir]) {
+  const stats = lstatSync(dir, { throwIfNoEntry: false });
+  if (stats && (stats.isSymbolicLink() || !stats.isDirectory())) {
+    console.error(`Expected a real directory at ${dir}`);
+    process.exit(1);
+  }
 }
 
 const exe = process.platform === 'win32' ? 'dst-viewer.exe' : 'dst-viewer';

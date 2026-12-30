@@ -2360,7 +2360,7 @@ pub(crate) fn decision(
         .map(|(i, r)| {
             let hash = ids[NATIVE_V1_ID_REC_NAME_OFFSET + i];
             json!({
-                "slot":i, "name":format!("{hash:08x}"), "name_hash":hash,
+                "slot":i, "prefab":view.recipes[i].name, "name":format!("{hash:08x}"), "name_hash":hash,
                 "pending_inv_gate":pending_inv_gate,
                 "can_build":r[1] != 0.0, "knows":r[2] != 0.0,
                 "num_ingredients_norm":r[3], "categories":&r[4..],
@@ -2370,7 +2370,7 @@ pub(crate) fn decision(
     let entities: Vec<_> = obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_REC_OFFSET]
             .as_chunks::<NATIVE_V1_ENT_FEAT_DIM>().0.iter().enumerate()
             .filter(|(_, e)| e[0] != 0.0).map(|(i,e)| json!({
-                "slot":i, "prefab_hash":ids[NATIVE_V1_ID_ENT_PREFAB_OFFSET+i],
+                "slot":i, "guid":view.entities[i].guid.0, "prefab_hash":ids[NATIVE_V1_ID_ENT_PREFAB_OFFSET+i],
                 "anim_hash":ids[NATIVE_V1_ID_ENT_ANIM_OFFSET+i],
                 "dx":e[1]*32.0, "dz":e[2]*32.0, "dist":e[3]*32.0,
                 "cos_rot":e[6], "sin_rot":e[7], "anim_frame":(e[9]*30.0).round_ties_even() as u32,
@@ -2400,6 +2400,20 @@ pub(crate) fn decision(
     row
 }
 
+pub(crate) fn recording_id(seed: u64) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let time = std::time::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_nanos();
+    format!(
+        "{time}-{}-{}-{seed}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Optional native-v1 decision stream. The actor receives only the delayed
 /// client view. The score and RPC timings are collected for the viewer.
 struct TrialTelemetry {
@@ -2412,6 +2426,7 @@ struct TrialTelemetry {
 impl TrialTelemetry {
     fn start(
         world: &StagedTrialWorld,
+        recording_id: Option<&str>,
         latency: LatencyConfig,
         seed: u64,
         ticks_per_step: u64,
@@ -2434,7 +2449,7 @@ impl TrialTelemetry {
             total: 0.0,
         };
         out.line(&json!({
-            "type":"header", "schema":"dst_native_v1_telemetry", "version":1,
+            "type":"header", "recording_id":recording_id, "schema":"dst_native_v1_telemetry", "version":1,
             "tick_rate_hz":30, "ticks_per_step":ticks_per_step,
             "scenario":scenario.id(), "seed":seed, "checkpoint_step":null,
             "rtt_ms":latency.rtt_mean_ms, "obs_delay_ticks":latency.obs_delay_ticks,
@@ -2511,7 +2526,12 @@ where
             "telemetry requires at least one decision".into(),
         ));
     }
-    let mut telemetry = TrialTelemetry::start(&world, latency, seed, ticks_per_step)?;
+    let id = world.replay_dest().map(|_| recording_id(seed));
+    if let Some(id) = &id {
+        world.sim.set_recording_id(id.clone())?;
+    }
+    let mut telemetry =
+        TrialTelemetry::start(&world, id.as_deref(), latency, seed, ticks_per_step)?;
     let player_guid = world.player_guid;
     let sim = &mut world.sim;
     sim.set_player_guid(Some(player_guid));
@@ -2601,13 +2621,17 @@ where
     sim.finish_replay()
         .map_err(|e| RlError::Sim(e.to_string()))?;
     let sidecar = telemetry.map(TrialTelemetry::finish).transpose()?;
-    let replay_path = match world.staged_replay {
-        Some(staged) => Some(staged.publish()?),
-        None => None,
-    };
+    if let Some(side) = &sidecar {
+        check_replay_destination_no_clobber(side.dest_path(), &[])?;
+    }
+    if let Some(stage) = &world.staged_replay {
+        check_replay_destination_no_clobber(stage.dest_path(), &[])?;
+    }
+    // Publish the gallery-visible replay last so readers can load its sidecar immediately.
     if let Some(sidecar) = sidecar {
         sidecar.publish()?;
     }
+    let replay_path = world.staged_replay.map(StagedReplay::publish).transpose()?;
 
     Ok(NativeSimTrialSummary {
         schema_version: NATIVE_V1_SCHEMA_VERSION.to_owned(),
@@ -5233,9 +5257,12 @@ mod load_save_unit_tests {
     fn telemetry_names_pending_rpc_and_recipe_gate() {
         let mut queue = RpcDelayQueue::new(LatencyConfig::headless_zero(), 1);
         let mut view = ZeroCheatView::default();
-        view.recipes
-            .push(crate::zero_cheat::ClientRecipeSnap::default());
+        view.recipes.push(crate::zero_cheat::ClientRecipeSnap {
+            name: "torch".into(),
+            ..Default::default()
+        });
         let row = decision(&queue, 0, 0, &view, NativeAction::default());
+        assert_eq!(row["recipes"][0]["prefab"], "torch");
         assert_eq!(row["recipes"][0]["pending_inv_gate"], false);
         queue.enqueue(
             0,
