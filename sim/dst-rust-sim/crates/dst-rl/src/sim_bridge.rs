@@ -1392,13 +1392,14 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
             local can_fn = builder.CanBuild
             local BuilderClass = _loaded and _loaded["components/builder"] or nil
             local InventoryClass = _loaded and _loaded["components/inventory"] or nil
+            local ContainerClass = _loaded and _loaded["components/container"] or nil
             local use_ing_index = (not freebuild)
                 and has_fn ~= nil
                 and BuilderClass ~= nil and has_fn == BuilderClass.HasIngredients
                 and InventoryClass ~= nil and inv ~= nil and inv.Has == InventoryClass.Has
 
+            local present_n = 0
             if use_ing_index then
-                local present_n = 0
                 local function mark_prefab(pf)
                     if pf and present_stamp[pf] ~= stamp then
                         present_stamp[pf] = stamp
@@ -1406,34 +1407,54 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
                         present_list[present_n] = pf
                     end
                 end
-                if inv.itemslots then
-                    for _, it in pairs(inv.itemslots) do
-                        if it and it.prefab then mark_prefab(it.prefab) end
-                    end
-                end
-                if inv.activeitem and inv.activeitem.prefab then
-                    mark_prefab(inv.activeitem.prefab)
-                end
-                local ov = inv.GetOverflowContainer and inv:GetOverflowContainer() or nil
-                if ov and ov.slots then
-                    for _, it in pairs(ov.slots) do
-                        if it and it.prefab then mark_prefab(it.prefab) end
-                    end
-                end
-                if inv.opencontainers then
-                    for c_inst in pairs(inv.opencontainers) do
-                        local c_cmp = c_inst and c_inst.components
-                        local ctr = c_cmp and (c_cmp.container or c_cmp.inventory) or nil
-                        if ctr and ctr ~= ov and not ctr.excludefromcrafting and not ctr.readonlycontainer then
-                            local slots = ctr.slots or ctr.itemslots
-                            if slots then
-                                for _, it in pairs(slots) do
-                                    if it and it.prefab then mark_prefab(it.prefab) end
+                local visited_ctrs = {}
+                local function collect_container(ctr, is_inventory)
+                    if ctr == nil or visited_ctrs[ctr] then return true end
+                    visited_ctrs[ctr] = true
+                    if is_inventory then
+                        if ctr.Has ~= InventoryClass.Has then return false end
+                        if ctr.itemslots then
+                            for _, it in pairs(ctr.itemslots) do
+                                if it and it.prefab then mark_prefab(it.prefab) end
+                            end
+                        end
+                        if ctr.activeitem and ctr.activeitem.prefab then
+                            mark_prefab(ctr.activeitem.prefab)
+                        end
+                        local ov = ctr.GetOverflowContainer and ctr:GetOverflowContainer() or nil
+                        if ov and not collect_container(ov, false) then return false end
+                        if ctr.opencontainers then
+                            for c_inst in pairs(ctr.opencontainers) do
+                                local c_cmp = c_inst and c_inst.components
+                                local child_ctr = c_cmp and (c_cmp.container or c_cmp.inventory) or nil
+                                if child_ctr and child_ctr ~= ov
+                                    and not child_ctr.excludefromcrafting
+                                    and not child_ctr.readonlycontainer
+                                then
+                                    local child_is_inv = (c_cmp.container == nil and c_cmp.inventory ~= nil)
+                                    if not collect_container(child_ctr, child_is_inv) then
+                                        return false
+                                    end
                                 end
                             end
                         end
+                        return true
+                    else
+                        if ContainerClass == nil or ctr.Has ~= ContainerClass.Has then return false end
+                        if ctr.slots then
+                            for _, it in pairs(ctr.slots) do
+                                if it and it.prefab then mark_prefab(it.prefab) end
+                            end
+                        end
+                        return true
                     end
                 end
+                if not collect_container(inv, true) then
+                    use_ing_index = false
+                end
+            end
+
+            if use_ing_index then
 
                 local cand_n = 0
                 for p_i = 1, present_n do

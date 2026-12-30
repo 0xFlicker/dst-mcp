@@ -16,7 +16,8 @@ import torch
 from . import IDS, INV_END, MASKS, OBS, SELF_END
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
-                  scenario_shard, scenarios_for_shard, stage_scenarios, validate_actions, validate_masks)
+                  _pack_real_lua_configs, scenario_shard, scenarios_for_shard, stage_scenarios,
+                  validate_actions, validate_masks)
 from .model import configure_torch_fast, klei_hash, load_checkpoint, make_autocast, resolve_device
 from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
 
@@ -194,7 +195,7 @@ def _training_lanes(size, weights):
 
 
 def scenario_configs(shard, size, seed, real_lua, options, *, training):
-    """Training splits a lane budget. Validation runs size episodes per scenario."""
+    """Training splits a lane budget independently of worker count; validation runs size episodes per scenario."""
     shard = resolve_effective_shard(shard, options)
     specs = scenarios_for_shard(shard)
     opts = options or {}
@@ -205,7 +206,9 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
     weights = None
     if real_lua and (mix or opts.get("shard")):
         names = Counter(mix or []) if training else dict.fromkeys(mix or [])
-        if not names or (training and len(names) > min(size, workers or size)):
+        # Decouple curriculum topology from worker count: collapse into an aggregate
+        # mix only when no scenario list was supplied or there are fewer lanes than scenarios.
+        if not names or (training and len(names) > size):
             if shard == "all":
                 raise ValueError(
                     "mixed overworld and caves scenario_mix cannot collapse into a single "
@@ -234,17 +237,30 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
             if training:
                 weights = list(names.values())
     count = len(specs)
-    if training and (size < count or (workers is not None and workers < count)):
-        raise ValueError(f"{shard} requires at least {count} environments and workers for a mixed batch")
+    if training and size < count:
+        raise ValueError(f"{shard} requires at least {count} environments for a mixed batch")
     allocation = _training_lanes(size, weights or [1] * count) if training else [size] * count
     configs = []
     for i, spec in enumerate(specs):
         lanes = allocation[i]
-        config = dict(opts, scenario_mix=[spec.name]) if mix else options
-        if workers is not None:
-            share = workers // count + (i < workers % count)
-            config = dict(config, num_workers=min(lanes, 256, max(1, share)))
+        config = dict(opts, scenario_mix=[spec.name]) if mix else (dict(opts) if opts else None)
+        if config is not None:
+            config.pop("num_workers", None)
         configs.append(PoolConfig(lanes, spec, seed, real_lua, config))
+    if training and real_lua:
+        # Pack same-shard fixed-scenario configs into lane_scenarios pools first, then
+        # allocate the single global worker budget across the resulting native pools.
+        return _pack_real_lua_configs(configs, pack_workers=workers)
+    if workers is not None:
+        if training and workers < len(configs):
+            raise ValueError(f"{shard} requires at least {len(configs)} workers for a mixed batch")
+        packed_count = len(configs)
+        out = []
+        for i, c in enumerate(configs):
+            share = workers // packed_count + (i < workers % packed_count)
+            out.append(PoolConfig(c.num_envs, c.scenario, c.seed, c.real_lua,
+                                  dict(c.options or {}, num_workers=min(c.num_envs, 256, max(1, share)))))
+        return out
     return configs
 
 
@@ -494,10 +510,9 @@ def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=No
     was_training = model.training
     model.eval()
     eval_workers = normalized.get("num_workers") if real_lua else None
+    pool_configs = _pack_real_lua_configs(configs, pack_workers=eval_workers) if real_lua else configs
     try:
-        pool_ctx = (MultiScenarioPool.from_configs(configs, lib_path, pack_workers=eval_workers)
-                    if eval_workers is not None else MultiScenarioPool.from_configs(configs, lib_path))
-        with pool_ctx as pool:
+        with MultiScenarioPool.from_configs(pool_configs, lib_path) as pool:
             episodes, census = _evaluate_batch(
                 model, pool, np.arange(seed, seed + n, dtype=np.uint64),
                 max_steps, telemetry_dir, checkpoint_step, normalized, real_lua,

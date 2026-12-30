@@ -347,13 +347,21 @@ def check_abi(lib: ct.CDLL) -> DstPoolObsSpec:
     return spec
 
 
+MAX_CONSTRUCTOR_JSON_BYTES = 65536
+
+
+def _constructor_json(config: PoolConfig) -> bytes:
+    cfg = dict(config.options or {}, num_envs=config.num_envs,
+               scenario=config.spec.scenario_id, seed=config.seed, real_lua=config.real_lua)
+    return json.dumps(cfg, allow_nan=False).encode()
+
+
 def _create(lib: ct.CDLL, config: PoolConfig) -> int:
     n, scenario, seed = config.num_envs, config.spec.scenario_id, config.seed
     if config.options or (config.real_lua and hasattr(lib, "dst_pool_create_with_config")):
         if not hasattr(lib, "dst_pool_create_with_config"):
             raise RuntimeError("pool options require dst_pool_create_with_config")
-        cfg = dict(config.options or {}, num_envs=n, scenario=scenario, seed=seed, real_lua=config.real_lua)
-        ptr = lib.dst_pool_create_with_config(json.dumps(cfg, allow_nan=False).encode())
+        ptr = lib.dst_pool_create_with_config(_constructor_json(config))
     elif config.real_lua:
         if not hasattr(lib, "dst_pool_create_real_lua"):
             raise RuntimeError("real Lua requested but this libdst_rl lacks the real-Lua constructors")
@@ -657,14 +665,58 @@ class DstNativePool(_NonCopyable):
                 object.__setattr__(self, field, None)
 
 
+def _allocate_worker_budget(lane_counts: Sequence[int], total_workers: int) -> list[int]:
+    """Distribute one global worker budget across packed pools (respecting [1, min(lanes, 256)])."""
+    if type(total_workers) is not int or total_workers < 1:
+        raise ValueError("num_workers must be a positive integer")
+    count = len(lane_counts)
+    if total_workers < count:
+        raise ValueError(f"num_workers={total_workers} is smaller than the {count} required native pools")
+    caps = [min(lanes, 256) for lanes in lane_counts]
+    budget = min(total_workers, sum(caps))
+    alloc = [1] * count
+    remaining = budget - count
+    if remaining <= 0:
+        return alloc
+    # Proportional largest-remainder distribution among pools with spare capacity.
+    while remaining > 0:
+        spare = [i for i in range(count) if alloc[i] < caps[i]]
+        if not spare:
+            break
+        weight_sum = sum(lane_counts[i] for i in spare)
+        quotas = [(i, remaining * lane_counts[i] / weight_sum) for i in spare]
+        added = 0
+        for i, q in quotas:
+            inc = min(caps[i] - alloc[i], int(q))
+            alloc[i] += inc
+            added += inc
+        remaining -= added
+        if remaining > 0:
+            remainders = {i: q - int(q) for i, q in quotas}
+            order = sorted(
+                (i for i in spare if alloc[i] < caps[i]),
+                key=lambda i: remainders[i],
+                reverse=True,
+            )
+            if not order:
+                break
+            for i in order[:remaining]:
+                if alloc[i] < caps[i]:
+                    alloc[i] += 1
+                    remaining -= 1
+    return alloc
+
+
 def _pack_real_lua_configs(configs: Sequence[PoolConfig],
                            pack_workers: int | None = None) -> list[PoolConfig]:
-    """Merge contiguous same-shard fixed-scenario real-Lua configs into one lane_scenarios pool.
+    """Merge contiguous same-shard fixed-scenario real-Lua configs into lane_scenarios pools.
 
-    Eliminates serial multi-pool IPC barriers during validation and multi-scenario training while
-    preserving exact lane ordering, scenario assignments, and seed semantics.
+    Respects both MAX_POOL_ENVS and the 65,536-byte dst_pool_create_with_config JSON limit,
+    derives each lane strictly from the validated singleton scenario_mix name (never a
+    caller-provided ScenarioSpec alias), and distributes a single global worker budget across
+    all resulting pools. Callers using this helper must supply explicit per-lane seeds.
     """
-    packed: list[PoolConfig] = []
+    raw_groups: list[list[PoolConfig]] = []
     i = 0
     n_cfg = len(configs)
     while i < n_cfg:
@@ -672,11 +724,13 @@ def _pack_real_lua_configs(configs: Sequence[PoolConfig],
         opts = cfg.options or {}
         mix = opts.get("scenario_mix")
         if not (cfg.real_lua and mix is not None and len(set(mix)) == 1):
-            packed.append(cfg)
+            raw_groups.append([cfg])
             i += 1
             continue
         base_key = {k: v for k, v in opts.items() if k not in ("scenario_mix", "lane_scenarios", "num_workers")}
+        base_spec = scenarios_for_shard(cfg.spec.shard)[0]
         group = [cfg]
+        lane_names = [mix[0]] * cfg.num_envs
         j = i + 1
         while j < n_cfg:
             nxt = configs[j]
@@ -688,26 +742,47 @@ def _pack_real_lua_configs(configs: Sequence[PoolConfig],
             nkey = {k: v for k, v in nopts.items() if k not in ("scenario_mix", "lane_scenarios", "num_workers")}
             if nkey != base_key:
                 break
+            cand_envs = len(lane_names) + nxt.num_envs
+            if cand_envs > MAX_POOL_ENVS:
+                break
+            cand_lanes = lane_names + [nmix[0]] * nxt.num_envs
+            # Reserve worst-case JSON size (incl. 3-digit num_workers) against the C-ABI 64 KiB cap.
+            probe_opts = dict(base_key, lane_scenarios=cand_lanes, num_workers=256)
+            probe_cfg = PoolConfig(cand_envs, base_spec.scenario_id, cfg.seed, True, probe_opts)
+            if len(_constructor_json(probe_cfg)) > MAX_CONSTRUCTOR_JSON_BYTES:
+                break
             group.append(nxt)
+            lane_names = cand_lanes
             j += 1
-        if len(group) == 1:
-            packed.append(cfg)
-        else:
-            total_envs = sum(c.num_envs for c in group)
-            if total_envs > MAX_POOL_ENVS:
-                packed.extend(group)
-            else:
-                lane_scenarios = [c.spec.name for c in group for _ in range(c.num_envs)]
-                merged_opts = dict(base_key, lane_scenarios=lane_scenarios)
-                if pack_workers is not None:
-                    merged_opts["num_workers"] = min(total_envs, 256, max(1, pack_workers))
-                elif all((c.options or {}).get("num_workers") is not None for c in group):
-                    merged_opts["num_workers"] = min(
-                        total_envs, 256, sum(int(c.options["num_workers"]) for c in group)
-                    )
-                base_spec = scenarios_for_shard(cfg.spec.shard)[0]
-                packed.append(PoolConfig(total_envs, base_spec.scenario_id, cfg.seed, True, merged_opts))
+        raw_groups.append(group)
         i = j
+
+    packed: list[PoolConfig] = []
+    for group in raw_groups:
+        if len(group) == 1:
+            packed.append(group[0])
+            continue
+        cfg0 = group[0]
+        opts0 = cfg0.options or {}
+        base_key = {k: v for k, v in opts0.items() if k not in ("scenario_mix", "lane_scenarios", "num_workers")}
+        lane_scenarios = [c.options["scenario_mix"][0] for c in group for _ in range(c.num_envs)]
+        total_envs = len(lane_scenarios)
+        base_spec = scenarios_for_shard(cfg0.spec.shard)[0]
+        merged_opts = dict(base_key, lane_scenarios=lane_scenarios)
+        if all((c.options or {}).get("num_workers") is not None for c in group):
+            merged_opts["num_workers"] = min(
+                total_envs, 256, sum(int(c.options["num_workers"]) for c in group)
+            )
+        packed.append(PoolConfig(total_envs, base_spec.scenario_id, cfg0.seed, True, merged_opts))
+
+    if pack_workers is not None:
+        real_indices = [idx for idx, c in enumerate(packed) if c.real_lua]
+        if real_indices:
+            alloc = _allocate_worker_budget([packed[idx].num_envs for idx in real_indices], pack_workers)
+            for idx, w in zip(real_indices, alloc, strict=True):
+                c = packed[idx]
+                packed[idx] = PoolConfig(c.num_envs, c.scenario, c.seed, c.real_lua,
+                                         dict(c.options or {}, num_workers=w))
     return packed
 
 
@@ -774,11 +849,10 @@ class MultiScenarioPool(_NonCopyable):
                 self._step_damage[lanes] = pool.step_damage
 
     @classmethod
-    def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None, *, pack_workers: int | None = None):
-        packed = _pack_real_lua_configs(configs, pack_workers=pack_workers)
+    def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None):
         pools = []
         try:
-            for config in packed:
+            for config in configs:
                 pools.append(DstNativePool.from_config(config, lib_path))
             return cls(pools)
         except BaseException:

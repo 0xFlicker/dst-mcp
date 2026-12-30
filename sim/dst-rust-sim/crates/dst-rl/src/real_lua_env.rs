@@ -5820,7 +5820,68 @@ mod tests {
             .unwrap();
         check(&mut env, "freebuild_off");
 
-        // 4. Warm reset into another scenario and check across several steps
+        // 4. First ingredient held exclusively inside an open inventory's activeitem or overflow (F-006).
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local p = ThePlayer
+                p.components.inventory:DestroyContents()
+                -- Give flint directly, and place twigs exclusively in an open secondary inventory's activeitem.
+                local flint = SpawnPrefab("flint")
+                flint.components.stackable:SetStackSize(2)
+                p.components.inventory:GiveItem(flint)
+                local holder = SpawnPrefab("pigman")
+                holder.components.inventory:Open()
+                local twigs = SpawnPrefab("twigs")
+                twigs.components.stackable:SetStackSize(2)
+                holder.components.inventory:SetActiveItem(twigs)
+                p.components.inventory.opencontainers[holder] = true
+            "#,
+            )
+            .exec()
+            .unwrap();
+        check(&mut env, "open_inventory_activeitem");
+
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local p = ThePlayer
+                for c_inst in pairs(p.components.inventory.opencontainers) do
+                    if c_inst ~= p and c_inst.components.inventory then
+                        local tw = c_inst.components.inventory:GetActiveItem()
+                        c_inst.components.inventory:SetActiveItem(nil)
+                        local bp = SpawnPrefab("backpack")
+                        c_inst.components.inventory:Equip(bp)
+                        bp.components.container:GiveItem(tw)
+                    end
+                end
+            "#,
+            )
+            .exec()
+            .unwrap();
+        check(&mut env, "open_inventory_overflow");
+
+        // Clean up extra holder before warm reset check.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local p = ThePlayer
+                for c_inst in pairs(p.components.inventory.opencontainers) do
+                    p.components.inventory.opencontainers[c_inst] = nil
+                    if c_inst:IsValid() then c_inst:Remove() end
+                end
+            "#,
+            )
+            .exec()
+            .unwrap();
+
+        // 5. Warm reset into another scenario and check across several steps
         Arc::get_mut(&mut env.assets).unwrap().mix = vec![Scenario::OwS2MidfightGearLight];
         env.reset(Some(99)).unwrap();
         check(&mut env, "after_warm_reset");

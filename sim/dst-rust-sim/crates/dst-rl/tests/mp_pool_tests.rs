@@ -775,7 +775,7 @@ fn lane_scenarios_masked_step_and_next_seeds_parity() {
             );
         }
 
-        // Reject invalid binary mask / overlapping output pointers.
+        // Reject invalid binary mask.
         assert_eq!(
             dst_pool_step_masked(
                 packed,
@@ -787,5 +787,182 @@ fn lane_scenarios_masked_step_and_next_seeds_parity() {
             -1
         );
         dst_pool_destroy(packed);
+    }
+}
+
+/// Direct synthetic C-ABI boundary tests for `dst_pool_step_masked` and
+/// `dst_pool_step_with_next_seeds` (runs without local Steam scripts, F-008).
+#[test]
+fn synthetic_step_masked_and_next_seeds_c_abi_safety() {
+    unsafe {
+        let h = dst_pool_create(2, 1, 42);
+        assert!(!h.is_null());
+        let obs_len = 2 * dst_rl::NATIVE_V1_FLAT_OBS_DIM;
+        let obs_ptr = dst_pool_obs_ptr(h);
+        let mask_ptr = dst_pool_mask_ptr(h);
+        let dmg_ptr = dst_pool_step_damage_ptr(h);
+        assert!(!obs_ptr.is_null() && !mask_ptr.is_null() && !dmg_ptr.is_null());
+
+        let snapshot_obs = || std::slice::from_raw_parts(obs_ptr, obs_len).to_vec();
+        let before = snapshot_obs();
+        let actions = [NativeAction::default(); 2];
+        let mut rewards = [-7.5f32; 2];
+        let mut dones = [222u8; 2];
+        let active = [1u8, 0];
+        let seeds = [9001u64, 9002];
+
+        // 1. Overlapping outputs, input/output overlaps, misaligned pointers, internal aliases,
+        //    non-binary mask, and illegal active action must all return -1 without mutating state
+        //    or caller output sentinels.
+        // rewards == dones overlap
+        assert_eq!(
+            dst_pool_step_masked(
+                h,
+                actions.as_ptr(),
+                active.as_ptr(),
+                rewards.as_mut_ptr(),
+                rewards.as_mut_ptr().cast::<u8>(),
+            ),
+            -1
+        );
+        assert_eq!(
+            dst_pool_step_with_next_seeds(
+                h,
+                actions.as_ptr(),
+                seeds.as_ptr(),
+                rewards.as_mut_ptr(),
+                rewards.as_mut_ptr().cast::<u8>(),
+            ),
+            -1
+        );
+        // active_mask / next_seeds overlaps dones_out
+        let mut shared_mask = [1u8, 0];
+        assert_eq!(
+            dst_pool_step_masked(
+                h,
+                actions.as_ptr(),
+                shared_mask.as_ptr(),
+                rewards.as_mut_ptr(),
+                shared_mask.as_mut_ptr(),
+            ),
+            -1
+        );
+        let mut shared_seeds = [10u64, 20];
+        assert_eq!(
+            dst_pool_step_with_next_seeds(
+                h,
+                actions.as_ptr(),
+                shared_seeds.as_ptr(),
+                shared_seeds.as_mut_ptr().cast::<f32>(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        // Misaligned next_seeds_ptr (offset by 1 byte)
+        let misaligned_seeds = (seeds.as_ptr() as *const u8).add(1).cast::<u64>();
+        assert_eq!(
+            dst_pool_step_with_next_seeds(
+                h,
+                actions.as_ptr(),
+                misaligned_seeds,
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        // Internal pool buffer alias (dones_out -> mask_ptr, rewards_out -> step_damage_ptr)
+        assert_eq!(
+            dst_pool_step_masked(
+                h,
+                actions.as_ptr(),
+                active.as_ptr(),
+                rewards.as_mut_ptr(),
+                mask_ptr.cast_mut(),
+            ),
+            -1
+        );
+        assert_eq!(
+            dst_pool_step_with_next_seeds(
+                h,
+                actions.as_ptr(),
+                seeds.as_ptr(),
+                dmg_ptr.cast_mut(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        // Non-binary active_mask
+        assert_eq!(
+            dst_pool_step_masked(
+                h,
+                actions.as_ptr(),
+                [2u8, 0].as_ptr(),
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        // Illegal action on active lane 0
+        let bad_actions = [
+            NativeAction {
+                move_dir: 0,
+                verb: 0,
+                arg1: 1,
+                arg2: 0,
+            },
+            NativeAction::default(),
+        ];
+        assert_eq!(
+            dst_pool_step_masked(
+                h,
+                bad_actions.as_ptr(),
+                [1u8, 1].as_ptr(),
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(
+            dst_pool_step_with_next_seeds(
+                h,
+                bad_actions.as_ptr(),
+                seeds.as_ptr(),
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(snapshot_obs(), before, "rejected calls must not mutate pool obs");
+        assert_eq!(rewards, [-7.5f32; 2], "rejected calls must not clobber rewards");
+        assert_eq!(dones, [222u8; 2], "rejected calls must not clobber dones");
+
+        // 2. Null optional inputs fall back identically to dst_pool_step.
+        let h_ref = dst_pool_create(2, 1, 42);
+        assert!(!h_ref.is_null());
+        let mut r_ref = [0.0f32; 2];
+        let mut d_ref = [0u8; 2];
+        assert_eq!(
+            dst_pool_step_masked(h, actions.as_ptr(), ptr::null(), rewards.as_mut_ptr(), dones.as_mut_ptr()),
+            0
+        );
+        assert_eq!(
+            dst_pool_step(h_ref, actions.as_ptr(), r_ref.as_mut_ptr(), d_ref.as_mut_ptr()),
+            0
+        );
+        assert_eq!(rewards, r_ref);
+        assert_eq!(dones, d_ref);
+        assert_eq!(
+            dst_pool_step_with_next_seeds(h, actions.as_ptr(), ptr::null(), rewards.as_mut_ptr(), dones.as_mut_ptr()),
+            0
+        );
+        assert_eq!(
+            dst_pool_step(h_ref, actions.as_ptr(), r_ref.as_mut_ptr(), d_ref.as_mut_ptr()),
+            0
+        );
+        assert_eq!(rewards, r_ref);
+        assert_eq!(dones, d_ref);
+
+        dst_pool_destroy(h);
+        dst_pool_destroy(h_ref);
     }
 }

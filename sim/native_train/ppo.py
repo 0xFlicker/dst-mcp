@@ -681,11 +681,28 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16, *,
                     raise FloatingPointError("non-finite PPO KL divergence")
                 kl_acc += kl_part_val
                 # Check KL before backward (expm1(x) - x >= 0, so partial sums are monotonic):
-                # avoids wasted actor backward + critic forward/backward on early-stop minibatches.
+                # avoids actor backward + critic forward/backward on early-stop minibatches while
+                # still computing exact full-minibatch last_kl via lightweight no_grad forward.
                 if kl_acc > cfg.target_kl:
                     del out, logratio, kl_part
                     actor_opt.zero_grad(set_to_none=True)
                     critic_opt.zero_grad(set_to_none=True)
+                    if c + 1 < chunks:
+                        with torch.no_grad():
+                            for rem_c in range(c + 1, chunks):
+                                rsub = _slice_microbatch(mb, slice(int(bounds[rem_c]), int(bounds[rem_c + 1])))
+                                with make_autocast(device, bf16):
+                                    rout = model.evaluate_actor(
+                                        rsub["obs"], rsub["ids"], rsub["masks"], rsub["hx"],
+                                        rsub["actions"], done_mask=rsub["prev_done"],
+                                        validate_inputs=False, trunk_fn=actor_trunk_fn,
+                                    )
+                                rlogratio = rout["log_prob"] - rsub["log_prob"]
+                                rkl = ((rlogratio.expm1() - rlogratio) * rsub["valid"]).sum() / denom
+                                rkl_val = rkl.item()
+                                if not math.isfinite(rkl_val):
+                                    raise FloatingPointError("non-finite PPO KL divergence")
+                                kl_acc += rkl_val
                     kl_value = kl_acc
                     early_stop = True
                     break

@@ -706,18 +706,31 @@ class TrainingTests(unittest.TestCase):
         for workers in (1, 2, 4):
             opts = dict(num_workers=workers, scenario_mix=names)
             configs = scenario_configs("all", 8, 42, True, opts, training=True)
-            if workers == 1:
-                shared, = configs
-                self.assertEqual(shared.options["scenario_mix"], names)
-            else:
-                self.assertEqual([(c.spec.name, c.num_envs) for c in configs],
-                                 [("spider_combat", 6), ("overworld_survival", 2)])
+            # Worker count never alters the per-lane curriculum topology: all worker counts
+            # produce one packed lane_scenarios pool with the exact 6:2 scenario allocation.
+            packed, = configs
+            self.assertEqual(packed.num_envs, 8)
+            self.assertEqual(packed.options["num_workers"], workers)
+            self.assertEqual(packed.options["lane_scenarios"],
+                             ["spider_combat"] * 6 + ["overworld_survival"] * 2)
             self.assertEqual([(c.spec.name, c.num_envs) for c in validation_configs("all", 8, 1000000, True, opts)],
                              [("spider_combat", 8), ("overworld_survival", 8)])
+        # Verify Stage A 48-env topology is 100% invariant across W=8, 12, 14, 16.
+        stage_a_lanes = None
+        for workers in (8, 12, 14, 16):
+            cfg, = scenario_configs("overworld", 48, 42, True,
+                                    dict(num_workers=workers, scenario_mix=list(OVERWORLD_STAGE_A)),
+                                    training=True)
+            self.assertEqual(cfg.options["num_workers"], workers)
+            if stage_a_lanes is None:
+                stage_a_lanes = cfg.options["lane_scenarios"]
+            else:
+                self.assertEqual(cfg.options["lane_scenarios"], stage_a_lanes)
         for size, expected in [(7, [5, 2]), (3, [1, 1, 1])]:
             mix = names if size == 7 else ["spider_combat"] * 20 + ["overworld_survival", "ow_s1_tallbird"]
-            configs = scenario_configs("all", size, 42, True, dict(scenario_mix=mix), training=True)
-            self.assertEqual([c.num_envs for c in configs], expected)
+            packed, = scenario_configs("all", size, 42, True, dict(scenario_mix=mix), training=True)
+            counts = [packed.options["lane_scenarios"].count(s) for s in dict.fromkeys(mix)]
+            self.assertEqual(counts, expected)
 
     def test_aggregate_horizon_requires_unambiguous_outcome(self):
         opts = dict(num_workers=1, max_episode_steps=10,
@@ -725,13 +738,16 @@ class TrainingTests(unittest.TestCase):
         shared, = scenario_configs("all", 8, 42, True, opts, training=True)
         self.assertFalse(shared.spec.combat)
         self.assertEqual(episode_outcome(shared.spec, 10, 0., real_lua=True, pool_options=opts), "survived")
+        # Aggregate collapse occurs only when size < len(unique scenarios); with max_episode_steps
+        # set on a mixed survival+combat collapse, outcome classification is rejected.
         opts["scenario_mix"] = ["overworld_survival", "spider_combat"]
         with self.assertRaisesRegex(ValueError, "max_episode_steps"):
-            scenario_configs("all", 8, 42, True, opts, training=True)
-        split = scenario_configs("all", 8, 42, True, dict(opts, num_workers=2), training=True)
-        self.assertEqual([c.spec.combat for c in split], [False, True])
+            scenario_configs("all", 1, 42, True, opts, training=True)
+        packed, = scenario_configs("all", 8, 42, True, dict(opts, num_workers=1), training=True)
+        self.assertEqual(packed.options["lane_scenarios"],
+                         ["overworld_survival"] * 4 + ["spider_combat"] * 4)
         del opts["max_episode_steps"]
-        shared, = scenario_configs("all", 8, 42, True, opts, training=True)
+        shared, = scenario_configs("all", 1, 42, True, opts, training=True)
         for steps, expected in [(3900, "survived"), (675, "timeout")]:
             self.assertEqual(episode_outcome(shared.spec, steps, 0., real_lua=True, pool_options=opts), expected)
 
@@ -739,27 +755,29 @@ class TrainingTests(unittest.TestCase):
         names = ["ow_s1_spider_zero_hit", "ow_s1_tallbird", "ow_s2_forage_scavenge"]
         cfg = PPOConfig(num_envs=16, real_lua=True, pool_options=dict(num_workers=12, scenario_mix=names))
         with patch.object(MultiScenarioPool, "from_configs", side_effect=lambda configs, _: configs):
-            configs = _make_pool(cfg)
-            self.assertEqual([c.spec.name for c in configs], names)
-            self.assertEqual(sum(c.num_envs for c in configs), 16)
-            self.assertEqual(sum(c.options["num_workers"] for c in configs), 12)
-            for c in configs:
-                self.assertTrue(1 <= c.options["num_workers"] <= c.num_envs)
-                self.assertEqual(c.options["scenario_mix"], [c.spec.name])
-            for lanes, workers in [(2, 12), (16, 2)]:
-                shared, = _make_pool(replace(cfg, num_envs=lanes,
-                                             pool_options=dict(num_workers=workers, scenario_mix=names)))
-                self.assertEqual(shared.options["scenario_mix"], names)
-                self.assertEqual(shared.options["num_workers"], min(lanes, workers))
+            packed, = _make_pool(cfg)
+            self.assertEqual(packed.num_envs, 16)
+            self.assertEqual(packed.options["num_workers"], 12)
+            self.assertEqual(list(dict.fromkeys(packed.options["lane_scenarios"])), names)
+            # Fewer workers than scenarios keeps the exact same lane_scenarios topology!
+            packed_w2, = _make_pool(replace(cfg, pool_options=dict(num_workers=2, scenario_mix=names)))
+            self.assertEqual(packed_w2.options["lane_scenarios"], packed.options["lane_scenarios"])
+            self.assertEqual(packed_w2.options["num_workers"], 2)
+            # Only fewer lanes than scenarios collapses into an aggregate mix.
+            shared, = _make_pool(replace(cfg, num_envs=2,
+                                         pool_options=dict(num_workers=12, scenario_mix=names)))
+            self.assertEqual(shared.options["scenario_mix"], names)
+            self.assertEqual(shared.options["num_workers"], 2)
             shard, = _make_pool(replace(cfg, shard="all", pool_options=dict(shard="caves", num_workers=12)))
             self.assertEqual((shard.spec.name, shard.num_envs), ("caves_mix", 16))
             self.assertNotIn("scenario_mix", shard.options)
         cur = Curriculum(42)
-        for i, c in enumerate(configs):
-            cur.observe(c.spec.name, 42, i == 0, 1., .5)
+        specs = [replace(SCENARIOS[0], name=n, combat=True) for n in names]
+        for i, s in enumerate(specs):
+            cur.observe(s.name, 42, i == 0, 1., .5)
         self.assertEqual(set(cur.seeds), set(names))
         self.assertEqual(set(cur.scenarios), set(names))
-        weights = cur.weights([c.spec for c in configs])
+        weights = cur.weights(specs)
         self.assertLess(weights[0], weights[1])
 
     def test_shard_conflicts_before_pool_creation(self):
@@ -838,6 +856,8 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual([(c.spec.name, c.spec.shard, c.spec.scenario_id) for c in val_cfgs],
                          [("spider_combat", "overworld", 0), ("ancient_guardian", "caves", 2)])
         with self.assertRaisesRegex(ValueError, "cannot collapse into a single native pool"):
+            scenario_configs("all", 1, 42, True, {"scenario_mix": mix}, training=True)
+        with self.assertRaisesRegex(ValueError, "num_workers=1 is smaller than the 2 required native pools"):
             scenario_configs("all", 4, 42, True, {"num_workers": 1, "scenario_mix": mix}, training=True)
         with self.assertRaisesRegex(ValueError, "unambiguous shard"):
             scenario_configs("all", 6, 42, True,
@@ -1822,7 +1842,10 @@ class EvaluationTests(unittest.TestCase):
             obs_ref, _, _ = pool.reset(env_mask=np.array([0, 1], dtype=np.uint8), seeds=next_seeds)
             np.testing.assert_array_equal(obs2[1], obs_ref[1])
 
-        # 2. _pack_real_lua_configs merges same-shard fixed-scenario configs and keeps shards separate.
+        # 2. _pack_real_lua_configs merges same-shard fixed-scenario configs, respects explicit
+        #    singleton scenario_mix over ScenarioSpec aliases (F-002), distributes a single global
+        #    worker budget across shards (F-003), and splits before the 64 KiB JSON ABI cap (F-004).
+        from .env import MAX_CONSTRUCTOR_JSON_BYTES, _constructor_json
         ow_cfgs = validation_configs(
             "overworld", 4, 1_000_000, True,
             {"scenario_mix": ["ow_s1_spider_zero_hit", "ow_s1_tallbird", "ow_s1_beefalo"], "num_workers": 6},
@@ -1833,13 +1856,46 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(packed[0].options["num_workers"], 6)
         self.assertEqual(packed[0].options["lane_scenarios"],
                          ["ow_s1_spider_zero_hit"] * 4 + ["ow_s1_tallbird"] * 4 + ["ow_s1_beefalo"] * 4)
+
+        # F-002: ScenarioSpec alias whose name differs from explicit singleton scenario_mix.
+        alias_cfgs = [
+            PoolConfig(1, SCENARIOS[1], 42, True, {"scenario_mix": ["ow_s1_spider_zero_hit"]}),
+            PoolConfig(1, SCENARIOS[1], 42, True, {"scenario_mix": ["ow_s1_tentacle_solo"]}),
+        ]
+        packed_alias = _pack_real_lua_configs(alias_cfgs)
+        self.assertEqual(len(packed_alias), 1)
+        self.assertEqual(packed_alias[0].options["lane_scenarios"],
+                         ["ow_s1_spider_zero_hit", "ow_s1_tentacle_solo"])
+
+        # F-003: Single global worker budget split across multiple shards (total == 4, not 8).
         mixed_cfgs = validation_configs(
-            "all", 2, 1_000_000, True,
-            {"scenario_mix": ["ow_s1_tallbird", "ow_s1_beefalo", "cv_s1_bat_group", "cv_s1_slurper"]},
+            "all", 4, 1_000_000, True,
+            {"scenario_mix": ["ow_s1_tallbird", "ow_s1_beefalo", "cv_s1_bat_group", "cv_s1_slurper"],
+             "num_workers": 4},
         )
-        packed_mixed = _pack_real_lua_configs(mixed_cfgs)
+        packed_mixed = _pack_real_lua_configs(mixed_cfgs, pack_workers=4)
         self.assertEqual([c.spec.shard for c in packed_mixed], ["overworld", "caves"])
-        self.assertEqual([c.num_envs for c in packed_mixed], [4, 4])
+        self.assertEqual([c.num_envs for c in packed_mixed], [8, 8])
+        self.assertEqual([c.options["num_workers"] for c in packed_mixed], [2, 2])
+        self.assertEqual(sum(c.options["num_workers"] for c in packed_mixed), 4)
+        with self.assertRaisesRegex(ValueError, "num_workers"):
+            _pack_real_lua_configs(mixed_cfgs, pack_workers=1)
+
+        # F-004: Oversized packed JSON (> 65,536 bytes) splits into valid constructor chunks.
+        huge_cfgs = [
+            PoolConfig(1536, SCENARIOS[1], 42, True, {"scenario_mix": ["ow_s1_spider_zero_hit"]}),
+            PoolConfig(1536, SCENARIOS[1], 42, True, {"scenario_mix": ["ow_s1_tentacle_solo"]}),
+        ]
+        packed_huge = _pack_real_lua_configs(huge_cfgs)
+        self.assertEqual(len(packed_huge), 2)
+        for c in packed_huge:
+            self.assertLessEqual(len(_constructor_json(c)), MAX_CONSTRUCTOR_JSON_BYTES)
+
+        # F-005: MultiScenarioPool.from_configs does not silently repack caller configs.
+        with patch.object(DstNativePool, "from_config", side_effect=lambda cfg, _: cfg) as mk:
+            with patch.object(MultiScenarioPool, "__init__", return_value=None):
+                MultiScenarioPool.from_configs(alias_cfgs)
+        self.assertEqual(mk.call_count, 2)
 
         # 3. eval_telemetry=False skips .rl.jsonl sidecars and logs split timers.
         cfg = PPOConfig(shard="overworld", num_envs=2, total_steps=8, rollout_len=4, bptt_len=2,
@@ -1864,8 +1920,16 @@ class EvaluationTests(unittest.TestCase):
         critic_opt = torch.optim.Adam(model.critic.parameters(), lr=cfg.lr)
         with DstNativePool(num_envs=4) as pool:
             rollout = RolloutCollector(pool, model, cfg, Curriculum(42)).collect(4)
+        # Keep an identical clone to verify multi-chunk early-stop last_kl matches single-chunk exact KL (F-007).
+        ref_model = DstNativeV1ActorCritic(SMALL)
+        ref_model.load_state_dict(model.state_dict())
+        ref_aopt = torch.optim.Adam(ref_model.actor_parameters(), lr=cfg.lr)
+        ref_copt = torch.optim.Adam(ref_model.critic.parameters(), lr=cfg.lr)
+        torch.manual_seed(555)
+        ref_metrics = ppo_update(ref_model, rollout, ref_aopt, ref_copt,
+                                 replace(cfg, grad_accum_steps=1), 0.0, False)
         # First epoch updates actor (on-policy KL=0); second epoch has KL >> 1e-6 on chunk 0
-        # and must abort BEFORE calling model.critic on epoch 2!
+        # and must abort BEFORE calling model.critic on epoch 2, while reporting exact full-minibatch last_kl.
         critic_calls = 0
         orig_critic = model.critic.forward
 
@@ -1874,12 +1938,14 @@ class EvaluationTests(unittest.TestCase):
             critic_calls += 1
             return orig_critic(*args, **kwargs)
 
+        torch.manual_seed(555)
         with patch.object(model.critic, "forward", side_effect=counted_critic):
             metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, 0.0, False)
         self.assertTrue(metrics["early_stop"])
         self.assertEqual(metrics["minibatches"], 1)
         # Only the 2 microbatch chunks of epoch 1 ran critic; epoch 2 stopped before chunk 0 critic.
         self.assertEqual(critic_calls, 2)
+        self.assertAlmostEqual(metrics["last_kl"], ref_metrics["last_kl"], places=5)
 
 
 if __name__ == "__main__":
