@@ -156,19 +156,23 @@ class AbiTests(unittest.TestCase):
         # Exercise the optional real-only constructor even when the installed
         # library also exports the higher-priority JSON constructor.
         outcomes_buf = (ct.c_uint8 * 1)(0)
+        dmg_buf = (ct.c_float * 1)(0.0)
         real_only = SimpleNamespace(
             **vars(core),
             dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
             dst_pool_outcomes_ptr=Mock(return_value=ct.addressof(outcomes_buf)),
+            dst_pool_step_damage_ptr=Mock(return_value=ct.cast(dmg_buf, ct.POINTER(ct.c_float))),
         )
         with patch.object(ct, "CDLL", return_value=real_only):
             with DstNativePool(real_lua=True) as pool:
                 self.assertIsNotNone(pool.outcomes)
+                self.assertIsNotNone(pool.step_damage)
                 pool.step(np.zeros((1, 4), np.uint8))
             real_only.dst_pool_create_real_lua.assert_called_once_with(1, 1, 42)
         real_no_outcomes = SimpleNamespace(
             **vars(core),
             dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
+            dst_pool_step_damage_ptr=Mock(return_value=ct.cast(dmg_buf, ct.POINTER(ct.c_float))),
         )
         with patch.object(ct, "CDLL", return_value=real_no_outcomes):
             with self.assertRaisesRegex(RuntimeError, "dst_pool_outcomes_ptr"):
@@ -177,11 +181,32 @@ class AbiTests(unittest.TestCase):
             **vars(core),
             dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
             dst_pool_outcomes_ptr=Mock(return_value=None),
+            dst_pool_step_damage_ptr=Mock(return_value=ct.cast(dmg_buf, ct.POINTER(ct.c_float))),
         )
         with patch.object(ct, "CDLL", return_value=real_null_outcomes):
             with self.assertRaisesRegex(RuntimeError, "dst_pool_outcomes_ptr"):
                 DstNativePool(real_lua=True)
+        # F-003: Missing or NULL dst_pool_step_damage_ptr must fail fast instead of falling back.
+        real_no_damage = SimpleNamespace(
+            **vars(core),
+            dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
+            dst_pool_outcomes_ptr=Mock(return_value=ct.addressof(outcomes_buf)),
+        )
+        with patch.object(ct, "CDLL", return_value=real_no_damage):
+            with self.assertRaisesRegex(RuntimeError, "dst_pool_step_damage_ptr"):
+                DstNativePool(real_lua=True)
+        real_null_damage = SimpleNamespace(
+            **vars(core),
+            dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
+            dst_pool_outcomes_ptr=Mock(return_value=ct.addressof(outcomes_buf)),
+            dst_pool_step_damage_ptr=Mock(return_value=None),
+        )
+        with patch.object(ct, "CDLL", return_value=real_null_damage):
+            with self.assertRaisesRegex(RuntimeError, "dst_pool_step_damage_ptr"):
+                DstNativePool(real_lua=True)
         with patch.object(ct, "CDLL", return_value=core):
+            with self.assertRaisesRegex(RuntimeError, "dst_pool_step_damage_ptr"):
+                DstNativePool()
             with self.assertRaisesRegex(RuntimeError, "real Lua"):
                 DstNativePool(real_lua=True)
             with self.assertRaisesRegex(RuntimeError, "with_config"):
@@ -1021,7 +1046,8 @@ class EvaluationTests(unittest.TestCase):
             batch = native.reset()
         batch[0][0, 44] = 1
         pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None,
-                    outcomes=np.array([4], np.uint8), step_damage=None)
+                    outcomes=np.array([4], np.uint8), step_damage=np.zeros(1, np.float32),
+                    ticks_per_step=2)
         pool.reset.return_value = batch
         pool.step.return_value = (*batch, np.array([-.101]), np.array([1]))
         episodes, _ = _evaluate_batch(DstNativeV1ActorCritic(SMALL), pool, np.array([1000000]),
@@ -1033,7 +1059,8 @@ class EvaluationTests(unittest.TestCase):
         RolloutCollector(pool, DstNativeV1ActorCritic(SMALL), cfg, cur).collect(1)
         self.assertEqual(cur.scenarios[config.spec.name].win, 0.)
         # Missing outcomes on real_lua must fail fast instead of falling back to reward heuristics.
-        no_out = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None, step_damage=None)
+        no_out = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None,
+                      step_damage=np.zeros(1, np.float32), ticks_per_step=2)
         no_out.reset.return_value = batch
         no_out.step.return_value = (*batch, np.array([-.101]), np.array([1]))
         with self.assertRaisesRegex(RuntimeError, "pool.outcomes"):
@@ -1041,6 +1068,16 @@ class EvaluationTests(unittest.TestCase):
                             1, None, None, options, True)
         with self.assertRaisesRegex(RuntimeError, "pool.outcomes"):
             RolloutCollector(no_out, DstNativeV1ActorCritic(SMALL), cfg, Curriculum(42)).collect(1)
+        # Missing step_damage must also fail fast in both evaluation and rollout collection.
+        no_dmg = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None,
+                      outcomes=np.array([4], np.uint8), step_damage=None, ticks_per_step=2)
+        no_dmg.reset.return_value = batch
+        no_dmg.step.return_value = (*batch, np.array([-.101]), np.array([1]))
+        with self.assertRaisesRegex(RuntimeError, "pool.step_damage"):
+            _evaluate_batch(DstNativeV1ActorCritic(SMALL), no_dmg, np.array([1000000]),
+                            1, None, None, options, True)
+        with self.assertRaisesRegex(RuntimeError, "pool.step_damage"):
+            RolloutCollector(no_dmg, DstNativeV1ActorCritic(SMALL), cfg, Curriculum(42))
 
     def test_authoritative_grading_before_lane_reset(self):
         model = DstNativeV1ActorCritic(SMALL)
@@ -1048,7 +1085,8 @@ class EvaluationTests(unittest.TestCase):
             batch = native.reset()
         cfg = PPOConfig(num_envs=1, real_lua=True, pool_options={"max_episode_steps": 1})
         pool = Mock(scenarios=[SCENARIOS[1]], num_envs=1, priv_obs=None,
-                    outcomes=np.zeros(1, np.uint8), step_damage=None)
+                    outcomes=np.zeros(1, np.uint8), step_damage=np.zeros(1, np.float32),
+                    ticks_per_step=2)
         def reset(*args, **kwargs):
             pool.outcomes.fill(0)
             return batch
@@ -1168,7 +1206,7 @@ class EvaluationTests(unittest.TestCase):
 
         r1, g1, m1 = run_with(1)
         self.assertGreater(r1["risk_loss"], 0.0)
-        for accum in (2, 3, 8):
+        for accum in (2, 3, 8, 12):
             with self.subTest(grad_accum_steps=accum):
                 rk, gk, mk = run_with(accum)
                 for key in ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl"):
@@ -1220,13 +1258,16 @@ class EvaluationTests(unittest.TestCase):
         ))
 
     def test_terminal_nonfatal_damage_recorded_in_risk_targets(self):
-        # F-003: Simultaneous victory + nonfatal HP damage captured via pool.step_damage.
+        # F-003 & F-016: Simultaneous victory + nonfatal HP damage captured via pool.step_damage
+        # in both PPO risk targets AND evaluation/behavior-runner zero-hit tier gates.
         model = DstNativeV1ActorCritic(SMALL)
         with DstNativePool(num_envs=1) as native:
             batch = native.reset()
+        spec = ScenarioSpec(1, "ow_s1_spider_zero_hit", "overworld", True)
         cfg = PPOConfig(num_envs=1, real_lua=True, pool_options={"max_episode_steps": 1})
-        pool = Mock(scenarios=[SCENARIOS[1]], num_envs=1, priv_obs=None,
-                    outcomes=np.array([1], np.uint8), step_damage=np.array([37.5], np.float32))
+        pool = Mock(scenarios=[spec], num_envs=1, priv_obs=None,
+                    outcomes=np.array([1], np.uint8), step_damage=np.array([37.5], np.float32),
+                    ticks_per_step=2)
         pool.reset.return_value = batch
         pool.step.return_value = (*batch, np.array([3.5], np.float32), np.array([1], np.uint8))
         rollout = RolloutCollector(pool, model, cfg, Curriculum(42)).collect(1)
@@ -1234,13 +1275,37 @@ class EvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(float(rollout["risk_dmg_target"][0, 0]), 37.5 / 150.0, places=5)
         self.assertAlmostEqual(float(rollout["risk_win_target"][0, 0]), 1.0, places=5)
         self.assertAlmostEqual(float(rollout["risk_death_target"][0, 0]), 0.0, places=5)
+        episodes, census = _evaluate_batch(model, pool, np.array([1000000], np.uint64), 1,
+                                           None, None, cfg.pool_options, True)
+        self.assertEqual(episodes[0]["outcome"], "victory")
+        self.assertTrue(episodes[0]["won"])
+        self.assertAlmostEqual(episodes[0]["damage_taken"], 37.5, places=5)
+        self.assertEqual(episodes[0]["hp_drops"], 1)
+        report = build_report(episodes, census, {"passed": 32, "total": 32}, spec=OBS_SPEC)
+        self.assertFalse(report["tiers"]["ow_s1_spider_zero_hit"]["passed"])
+        self.assertFalse(report["passed"])
 
     def test_risk_horizon_scales_with_ticks_per_step(self):
-        # F-007: 5-second horizon adapts to configured ticks_per_step at 30 Hz.
+        # F-007: 5-second horizon requires exact divisor of 150 ticks and matches supplied pool cadence.
         self.assertEqual(risk_horizon_steps(1), 150)
         self.assertEqual(risk_horizon_steps(2), 75)
         self.assertEqual(risk_horizon_steps(3), 50)
         self.assertEqual(risk_horizon_steps(6), 25)
+        for bad in (4, 7, 60):
+            with self.assertRaisesRegex(ValueError, "dividing 150"):
+                risk_horizon_steps(bad)
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=1, options={"ticks_per_step": 6}) as pool6:
+            self.assertEqual(pool6.ticks_per_step, 6)
+            collector = RolloutCollector(pool6, model, PPOConfig(num_envs=1), Curriculum(42))
+            self.assertEqual(collector.risk_horizon, 25)
+            with self.assertRaisesRegex(ValueError, "disagrees"):
+                RolloutCollector(pool6, model, PPOConfig(num_envs=1, pool_options={"ticks_per_step": 2}),
+                                 Curriculum(42))
+        with DstNativePool(num_envs=1, options={"ticks_per_step": 2}) as p2, \
+                DstNativePool(num_envs=1, options={"ticks_per_step": 6}) as p6:
+            with self.assertRaisesRegex(ValueError, "ticks_per_step"):
+                MultiScenarioPool([p2, p6])
 
     def test_stage_preset_resolves_effective_shard_before_expanding(self):
         # F-009: --shard all --stage stage_a with pool_options={"shard": "caves"} expands only Caves Stage A.

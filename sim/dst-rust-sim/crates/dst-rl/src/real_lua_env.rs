@@ -346,12 +346,13 @@ fn episode_latency(options: &PoolOptions, rng: &mut DeterministicRng) -> Latency
 /// Pick a legal near-spawn location without placing training entities on
 /// static obstacles or in the void. Bank-specific role 1 anchors are preferred
 /// for mobs, role 3 for objective waypoints, with role 2 as the player origin.
-fn place(
+fn place_avoiding(
     world: &LoadedWorld,
     radius: f32,
     angle: f32,
     separation: f32,
     occupied: &[Vec3],
+    avoid: &[(Vec3, f32)],
     role: Option<u8>,
 ) -> Result<Vec3, RlError> {
     let valid = |p: Vec3| {
@@ -359,6 +360,7 @@ fn place(
             && occupied
                 .iter()
                 .all(|o| o.dist_sq_xz(p) >= separation * separation)
+            && avoid.iter().all(|(c, r)| c.dist_sq_xz(p) >= r * r)
             && world
                 .entities
                 .iter()
@@ -399,6 +401,17 @@ fn place(
         }
     }
     Err(RlError::Pool("no passable spawn position in arena".into()))
+}
+
+fn place(
+    world: &LoadedWorld,
+    radius: f32,
+    angle: f32,
+    separation: f32,
+    occupied: &[Vec3],
+    role: Option<u8>,
+) -> Result<Vec3, RlError> {
+    place_avoiding(world, radius, angle, separation, occupied, &[], role)
 }
 
 fn object_spec(lua: &mlua::Lua, name: &str, pos: Vec3) -> mlua::Result<Table> {
@@ -479,29 +492,66 @@ impl EpisodePlan {
         t.set("mobs", mobs)?;
 
         let props = lua.create_table_with_capacity(self.ground.len(), 0)?;
-        let goal_angle = escape_goal.map(|g| (g.z - world.spawn_pos.z).atan2(g.x - world.spawn_pos.x));
-        for (i, &name) in self.ground.iter().enumerate() {
+        let goal_angle =
+            escape_goal.map(|g| (g.z - world.spawn_pos.z).atan2(g.x - world.spawn_pos.x));
+        let web_bearing = goal_angle.unwrap_or(base_angle + 1.2);
+        let mut dropperwebs: Vec<Vec3> = Vec::new();
+        // Place dropperwebs first so all other ground props respect their 5.0u hazard radius.
+        let mut ordered_ground: Vec<&str> = self
+            .ground
+            .iter()
+            .copied()
+            .filter(|&n| n == "dropperweb")
+            .collect();
+        ordered_ground.extend(self.ground.iter().copied().filter(|&n| n != "dropperweb"));
+        for (i, name) in ordered_ground.into_iter().enumerate() {
+            let mut avoid: Vec<(Vec3, f32)> = Vec::new();
             let (distance, angle) = if name.starts_with("pillar") {
                 (9.0, base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2)
             } else if name == "dropperweb" {
-                // Place dropperweb near the path toward the escape/forage direction.
-                (4.5, goal_angle.unwrap_or(base_angle + 1.2))
+                // Keep Wilson and any escape objective strictly outside the 5.0u web radius.
+                avoid.push((world.spawn_pos, 6.0));
+                let web_dist = if let Some(g) = escape_goal {
+                    avoid.push((g, 6.0));
+                    (world.spawn_pos.dist_sq_xz(g).sqrt() * 0.5).clamp(6.0, 8.5)
+                } else {
+                    7.0
+                };
+                (web_dist, web_bearing)
             } else if name == "spiderden" {
                 (7.5, base_angle)
             } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
                 (4.2, base_angle + 2.1 + i as f32 * 1.2)
-            } else if matches!(name, "flower_cave" | "flower_cave_double" | "flower_cave_triple") {
+            } else if matches!(
+                name,
+                "flower_cave" | "flower_cave_double" | "flower_cave_triple"
+            ) {
+                for &w in &dropperwebs {
+                    avoid.push((w, 6.0));
+                }
                 (3.5, base_angle + 2.4 + i as f32 * 1.1)
             } else {
-                let d = if goal_angle.is_some() && name == "lightbulb" {
-                    9.5
+                for &w in &dropperwebs {
+                    avoid.push((w, 6.0));
+                }
+                if self.scavenging && !dropperwebs.is_empty() && name == "lightbulb" {
+                    // Place forage objective on the far side of the actual placed web.
+                    let w = dropperwebs[0];
+                    let w_dist = world.spawn_pos.dist_sq_xz(w).sqrt();
+                    let w_ang = (w.z - world.spawn_pos.z).atan2(w.x - world.spawn_pos.x);
+                    (w_dist + 6.5, w_ang)
                 } else {
-                    3.5 + i as f32 * 0.65
-                };
-                let a = goal_angle.unwrap_or(base_angle + 0.7) + i as f32 * 0.9;
-                (d, a)
+                    (3.5 + i as f32 * 0.65, base_angle + 0.7 + i as f32 * 0.9)
+                }
             };
-            let pos = place(world, distance, angle, 1.4, &occupied, None)?;
+            let pos = place_avoiding(world, distance, angle, 1.4, &occupied, &avoid, None)
+                .or_else(|_| {
+                    // In narrow arenas, relax distance band while still enforcing web clearance.
+                    place_avoiding(world, 9.0, angle + 0.5, 1.4, &occupied, &avoid, None)
+                })?;
+            if name == "dropperweb" {
+                dropperwebs.push(pos);
+            }
             occupied.push(pos);
             props.raw_set(i + 1, object_spec(lua, name, pos)?)?;
         }
@@ -578,16 +628,18 @@ function score.own(s, item)
     if s.owned[item.GUID] then return end
     s.owned[item.GUID] = true
     if valuable[item.prefab] then s.valuable_owned[item.GUID] = item end
-    if item.components.fueled then
-        item:ListenForEvent("takefuel", function(_, data)
-            local f = item.components.fueled
-            if data and data.fuelvalue > 0 and owned_by(item, w) and f and f.maxfuel > 0 then
-                local before = (f.currentfuel - data.fuelvalue) / f.maxfuel
-                if before < 0.55 and s.fuels < 3 then
-                    s.fuels = s.fuels + 1
-                end
+    if item.components.fueled and not item._rl_fuel_hooked then
+        item._rl_fuel_hooked = true
+        local f = item.components.fueled
+        local orig_take = f.TakeFuelItem
+        function f:TakeFuelItem(fuel_item, doer)
+            local before = self.maxfuel > 0 and (self.currentfuel / self.maxfuel) or 1
+            local ok = orig_take(self, fuel_item, doer)
+            if ok and owned_by(self.inst, w) and before < 0.50 and s.fuels < 3 then
+                s.fuels = s.fuels + 1
             end
-        end)
+            return ok
+        end
     end
     if item.prefab == "panflute" and item.components.instrument and not item._rl_pf_hooked then
         item._rl_pf_hooked = true
@@ -3095,5 +3147,178 @@ mod tests {
             .unwrap();
         let expected_norm = (10.0 / 30.0) / 2.0;
         assert!((priv_buf[16 + slot * 16 + 3] - expected_norm).abs() < 1e-3);
+
+        // F-010: spider_spitter ranged spitter_attack launches at frame 21.
+        Arc::get_mut(&mut cv_env.assets).unwrap().mix = vec![Scenario::CvS1CaveSpiders];
+        cv_env.reset(Some(77)).unwrap();
+        cv_env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, row in ipairs(s.mobs) do row.ent:Remove() end
+                local sp = SpawnPrefab("spider_spitter")
+                local px, _, pz = s.player.Transform:GetWorldPosition()
+                sp.Transform:SetPosition(px + 6, 0, pz)
+                sp.sg:GoToState("spitter_attack", s.player)
+            "#,
+            )
+            .call::<()>(&cv_env.state)
+            .unwrap();
+        let sp_view = cv_env.snapshot().unwrap();
+        let sp_slot = sp_view
+            .entities
+            .iter()
+            .position(|e| e.prefab == "spider_spitter")
+            .unwrap();
+        let mut sp_priv = [0.0f32; PRIV_DIM];
+        cv_env
+            .critic
+            .as_ref()
+            .unwrap()
+            .write(&cv_env.state, &sp_view, &cv_env.rpc, 0, 1.0, &mut sp_priv)
+            .unwrap();
+        let expected_spit = (21.0 / 30.0) / 2.0;
+        assert!(
+            (sp_priv[16 + sp_slot * 16 + 3] - expected_spit).abs() < 1e-3,
+            "spitter_attack windup_norm={}, expected {expected_spit}",
+            sp_priv[16 + sp_slot * 16 + 3]
+        );
+    }
+
+    #[test]
+    fn dropperweb_avoid_keeps_spawn_and_objective_clear_with_detour() {
+        // F-018: Both Wilson and required loot / escape waypoint stay outside the 5.0u web radius.
+        let Some(mut cv_assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut cv_assets).unwrap().mix = vec![Scenario::CvS2DropperwebAvoid];
+        let mut env = RealLuaEnv::new(cv_assets, 0).unwrap();
+        let mut saw_evade = false;
+        let mut saw_forage = false;
+        for seed in 1u64..40 {
+            env.reset(Some(seed)).unwrap();
+            assert!(!env.view().player.on_web, "seed {seed} started on web");
+            let web = env
+                .view()
+                .entities
+                .iter()
+                .find(|e| e.prefab == "dropperweb")
+                .expect("expected dropperweb");
+            let px = env.view().player.x;
+            let pz = env.view().player.z;
+            let dist_player = (web.x - px).hypot(web.z - pz);
+            assert!(
+                dist_player > 5.0,
+                "seed {seed}: Wilson within web radius ({dist_player}u)"
+            );
+            let (gx, gz) = if env.task.mode == TaskMode::EvadeEscape {
+                saw_evade = true;
+                let [x, z] = env.task.waypoint.unwrap();
+                (x, z)
+            } else {
+                saw_forage = true;
+                let bulb = env
+                    .view()
+                    .entities
+                    .iter()
+                    .find(|e| e.prefab == "lightbulb")
+                    .expect("expected lightbulb");
+                (bulb.x, bulb.z)
+            };
+            let dist_goal = (web.x - gx).hypot(web.z - gz);
+            assert!(
+                dist_goal > 5.0,
+                "seed {seed}: objective within web radius ({dist_goal}u)"
+            );
+            // Confirm the web sits along the direct line between Wilson and the objective.
+            let sx = gx - px;
+            let sz = gz - pz;
+            let seg_len_sq = sx * sx + sz * sz;
+            let t = (((web.x - px) * sx + (web.z - pz) * sz) / seg_len_sq.max(1e-6)).clamp(0.0, 1.0);
+            let seg_dist = (px + t * sx - web.x).hypot(pz + t * sz - web.z);
+            assert!(
+                seg_dist < 5.0,
+                "seed {seed}: web is not between spawn and objective (seg_dist={seg_dist}u)"
+            );
+            // Verify a continuous passable 2D grid route from Wilson to objective staying >5.0u from web.
+            let st = env.sim.host().state().borrow();
+            let step = 0.5f32;
+            let start = ((px / step).round() as i32, (pz / step).round() as i32);
+            let goal = ((gx / step).round() as i32, (gz / step).round() as i32);
+            let mut visited = std::collections::HashSet::new();
+            let mut q = std::collections::VecDeque::new();
+            visited.insert(start);
+            q.push_back(start);
+            let mut reached = false;
+            while let Some((cx, cz)) = q.pop_front() {
+                if (cx - goal.0).abs() <= 1 && (cz - goal.1).abs() <= 1 {
+                    reached = true;
+                    break;
+                }
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let nx = cx + dx;
+                    let nz = cz + dz;
+                    if (nx - start.0).abs() > 60 || (nz - start.1).abs() > 60 || !visited.insert((nx, nz)) {
+                        continue;
+                    }
+                    let wx = nx as f32 * step;
+                    let wz = nz as f32 * step;
+                    if (wx - web.x).hypot(wz - web.z) > 5.05
+                        && st.map.is_passable_at_point(wx, 0.0, wz, false)
+                    {
+                        q.push_back((nx, nz));
+                    }
+                }
+            }
+            assert!(reached, "seed {seed}: no passable web-free route from spawn to objective");
+            if saw_evade && saw_forage {
+                break;
+            }
+        }
+        assert!(saw_evade && saw_forage);
+    }
+
+    #[test]
+    fn refuel_credit_requires_strictly_below_50_percent_pre_transfer() {
+        // F-019: Pre-transfer fuel >= 50% (even when capped at 100%) earns 0 credit; < 50% earns 1.
+        let Some(mut cv_assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut cv_assets).unwrap().mix = vec![Scenario::CvS1CaveSpiders];
+        let env = RealLuaEnv::new(cv_assets, 0).unwrap();
+        let (fuels_at_50, fuels_capped_80, fuels_at_49): (u32, u32, u32) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local l = inv:FindItem(function(i) return i.prefab == "lantern" end)
+                    or inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+                assert(l and l.prefab == "lantern")
+                -- 50% exact boundary -> 0 credit
+                l.components.fueled:SetPercent(0.50)
+                assert(l.components.fueled:TakeFuelItem(SpawnPrefab("lightbulb"), s.player))
+                local a = s.fuels
+                -- 80% capped by huge fuel value (would look < 50% if subtracting offered fuel from clamped total) -> 0 credit
+                l.components.fueled:SetPercent(0.80)
+                local big = SpawnPrefab("lightbulb")
+                big.components.fuel.fuelvalue = l.components.fueled.maxfuel
+                assert(l.components.fueled:TakeFuelItem(big, s.player))
+                local b = s.fuels
+                -- 49% pre-transfer -> +1 credit
+                l.components.fueled:SetPercent(0.49)
+                assert(l.components.fueled:TakeFuelItem(SpawnPrefab("lightbulb"), s.player))
+                local c = s.fuels
+                return a, b, c
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert_eq!((fuels_at_50, fuels_capped_80, fuels_at_49), (0, 0, 1));
     }
 }

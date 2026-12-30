@@ -170,7 +170,7 @@ Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `74 + slot
 
 #### Block C — `ent_obs[32, 33]` at `obs[1098..2154]`
 
-Contains up to 32 strictly client-visible replicated world entities within a common **`34.0u` 3D Euclidean sphere evaluated in `f64`** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, promoting coordinates to `f64` before subtraction: `(ex - px)^2 + (ey - py)^2 + (ez - pz)^2 <= 1156.0`, matching `TheSim:FindEntities(px, py, pz, 34.0, ...)` across live client, Rust bridge, and `SimPool`), excluding the local player, `!has_network`, `!entity:IsVisible()`, parented entities (`entity:GetParent() ~= nil`), tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing Build `768999` `CanEntitySeePoint` (`!inked && (!in_storm_without_vision || dist_sq_xz_f64 < 25.0) && (has_nightvision || light_at_point > 0.0)` where `dist_sq_xz_f64 = (ex - px)^2 + (ez - pz)^2` in `f64` per `entityscript.lua:1443-1450` — **no** unconditional `is_ghost` dark sight and **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
+Contains up to 32 strictly client-visible replicated world entities within a common **`34.0u` 3D Euclidean sphere evaluated in `f64`** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, promoting coordinates to `f64` before subtraction: `(ex - px)^2 + (ey - py)^2 + (ez - pz)^2 <= 1156.0`, matching `TheSim:FindEntities(px, py, pz, 34.0, ...)` across live client, Rust bridge, and `SimPool`), excluding the local player, `!has_network`, `!entity:IsVisible()`, parented entities (`entity:GetParent() ~= nil`), tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing Build `768999` `CanEntitySeePoint` (`!inked && (!in_storm_without_vision || dist_sq_xz_f64 < 25.0) && (has_nightvision || light_at_point > 0.0)` where `dist_sq_xz_f64 = (ex - px)^2 + (ez - pz)^2` in `f64` per `entityscript.lua:1443-1450` — **no** unconditional `is_ghost` dark sight and **no** 2u dark proximity exception). Row offset `1098 + slot * 33`.
 
 **2-Tier Engine-Native Entity Priority Sort (Zero Prefab Whitelists):**
 1. **Tier 0 (tactical/interactive priority):** Any entity satisfying `has_combat || is_hostile || is_aggroed || is_monster || is_epic || light_radius > 0.0 || is_hazard_or_web || is_inventoryitem || accepts_fuel_type != None || is_cooker_or_fire`, sorted by ascending 3D Euclidean distance (`f64`), tie-broken by ascending `GUID` (`u32`).
@@ -188,7 +188,7 @@ Contains up to 32 strictly client-visible replicated world entities within a com
 Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` and `builder`, **pre-filtered BEFORE sorting/truncation** strictly to `rec.placer == nil && (builder:KnowsRecipe(rec) || (builder:CanLearn(rec.name) && CanPrototypeRecipe(rec.level, builder:GetTechTrees())))` (using Build `768999`'s global `CanPrototypeRecipe(level, techtrees)` per `builder_replica.lua:141,396-414` — `ThePlayer.replica.builder` has no `:CanPrototypeRecipe` method!). Category bits (`4..8`) derive strictly from Build `768999` `CRAFTING_FILTERS`: `LIGHT` | `FIRES` -> `is_light_or_fire` (`4`), `TOOLS` | `WEAPONS` -> `is_tool_or_weapon` (`5`), **`ARMOUR` ONLY** -> `is_armor` (`6`), **`STRUCTURES` | `SURVIVAL` | `RESTORATION` ONLY** -> `is_structure_or_survival` (`7`, never `CLOTHING`, `RAIN`, `WINTER`, or `SUMMER`).
 **Deterministic 2-stage sort, truncation & pending-op overlay:**
 1. **Rank & truncate to 24 on pre-overlay eligibility:** Compute `pre_overlay_can_build = menu_eligible && can_act && inv_open && has_ingredients` strictly **before** pending-op state (`replica.builder:IsBusy()` and client-local `has_pending_inv_rpc`), sort deterministically by `pre_overlay_can_build desc`, `knows_recipe desc`, `sortkey asc`, `name asc`, and truncate to the top 24 slots.
-2. **Apply two gates after selection.** Stage 2a samples `builder_busy` at extraction time (`replica.builder:IsBusy()` and pending classified inventory or overflow operations per `builder_replica.lua:440-451`) before inserting the snapshot into `ObsDelayRing`. Stage 2b checks client-local `has_pending_inv_rpc` at decision time after delivery from the ring. Either gate clears `rec_obs[:, 1]`, `craft_mask`, and `verb_mask[8]`. Both preserve the selected 24 recipe identities and order. Row offset `2121 + slot * 8`.
+2. **Apply two gates after selection.** Stage 2a samples `builder_busy` at extraction time (`replica.builder:IsBusy()` and pending classified inventory or overflow operations per `builder_replica.lua:440-451`) before inserting the snapshot into `ObsDelayRing`. Stage 2b checks client-local `has_pending_inv_rpc` at decision time after delivery from the ring. Either gate clears `rec_obs[:, 1]`, `craft_mask`, and `verb_mask[8]`. Both preserve the selected 24 recipe identities and order. Row offset `2154 + slot * 8`.
 
 | Local Idx | Feature | Formula / Domain |
 |---:|---|---|
@@ -327,13 +327,18 @@ int32_t dst_pool_step(
 );
 
 // Read-only pointers to contiguous pool-owned flat buffers:
-//   obs  : [num_envs, 2346] float32
-//   ids  : [num_envs, 120]  uint32
-//   masks: [num_envs, 2250] uint8
+//   obs        : [num_envs, 2346] float32
+//   ids        : [num_envs, 120]  uint32
+//   masks      : [num_envs, 2250] uint8
+//   outcomes   : [num_envs]       uint8   (real-Lua only; 0=ongoing, 1=victory, 2=death, 3=survived, 4=timeout; preserved through auto-reset, zeroed on explicit reset)
+//   step_damage: [num_envs]       float32 (authoritative non-negative HP loss during the last step, summed over negative health deltas; preserved through auto-reset, zeroed on explicit reset)
 // Valid while `handle` is alive and not inside `dst_pool_reset` / `dst_pool_step`.
+// All pool-owned buffers are protected against caller pointer overlap (`dst_pool_step`/`dst_pool_reset` return -1).
 const float    *dst_pool_obs_ptr(const DstPoolHandle *handle);
 const uint32_t *dst_pool_id_ptr(const DstPoolHandle *handle);
 const uint8_t  *dst_pool_mask_ptr(const DstPoolHandle *handle);
+const uint8_t  *dst_pool_outcomes_ptr(const DstPoolHandle *handle);
+const float    *dst_pool_step_damage_ptr(const DstPoolHandle *handle);
 
 // Frees `handle` and all pool buffers. Safe to call with NULL.
 void dst_pool_destroy(DstPoolHandle *handle);

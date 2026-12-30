@@ -236,15 +236,34 @@ def _aux_loss(out, batch, denoms=None):
     return loss
 
 
-RISK_HORIZON_SECONDS = 5.0
-RISK_SIM_HZ = 30
-RISK_HORIZON_STEPS = 75  # 5 seconds at default 15 Hz (ticks_per_step == 2)
+RISK_HORIZON_TICKS = 150  # 5.0 seconds at 30 Hz DST sim rate
+RISK_HORIZON_STEPS = 75   # 5.0 seconds at default 15 Hz (ticks_per_step == 2)
 
 
 def risk_horizon_steps(ticks_per_step: int = 2) -> int:
-    """Convert the 5-second Risk Advisor window into policy decision steps."""
+    """Convert the exact 5-second (150-tick) Risk Advisor window into policy steps."""
     ticks = effective_ticks_per_step({"ticks_per_step": ticks_per_step})
-    return max(1, round(RISK_HORIZON_SECONDS * RISK_SIM_HZ / ticks))
+    if RISK_HORIZON_TICKS % ticks != 0:
+        raise ValueError(
+            f"Risk Advisor 5s horizon requires ticks_per_step dividing {RISK_HORIZON_TICKS} "
+            f"(30 Hz * 5s); got {ticks}"
+        )
+    return RISK_HORIZON_TICKS // ticks
+
+
+def _resolve_pool_ticks(pool, cfg: PPOConfig) -> int:
+    pool_ticks = getattr(pool, "ticks_per_step", None)
+    cfg_has_ticks = cfg.pool_options is not None and cfg.pool_options.get("ticks_per_step") is not None
+    cfg_ticks = effective_ticks_per_step(cfg.pool_options)
+    if pool_ticks is not None:
+        if not isinstance(pool_ticks, int) or isinstance(pool_ticks, bool):
+            raise TypeError(f"pool.ticks_per_step must be an int, got {pool_ticks!r}")
+        if cfg_has_ticks and pool_ticks != cfg_ticks:
+            raise ValueError(
+                f"supplied pool ticks_per_step ({pool_ticks}) disagrees with PPOConfig ({cfg_ticks})"
+            )
+        return effective_ticks_per_step({"ticks_per_step": pool_ticks})
+    return cfg_ticks
 
 
 def compute_risk_targets(length: int, num_envs: int, completed, hp_step_dmg: np.ndarray,
@@ -319,6 +338,9 @@ def _risk_loss(out, batch, denoms=None):
 class RolloutCollector:
     def __init__(self, pool: DstNativePool | MultiScenarioPool, model, cfg, curriculum):
         self.pool, self.model, self.cfg, self.curriculum = pool, model, cfg, curriculum
+        self.risk_horizon = risk_horizon_steps(_resolve_pool_ticks(pool, cfg))
+        if getattr(pool, "step_damage", None) is None:
+            raise RuntimeError("rollout collection requires authoritative pool.step_damage")
         self.device = next(model.parameters()).device
         self.bf16 = configure_torch_fast(self.device)
         self.specs = pool.scenarios
@@ -342,7 +364,6 @@ class RolloutCollector:
         weights = self.curriculum.weights(self.specs)
         for t in range(length):
             obs, ids, masks = client_tensors(self.batch, device)
-            cur_hp = np.round(self.batch[0][:, 5] * self.batch[0][:, 6] * 300.0)
             priv = _privileged(self.pool, device)
             with make_autocast(device, self.bf16):
                 out = model(obs, ids, masks, self.hx, priv_obs=priv, critic_hx=self.critic_hx,
@@ -351,12 +372,13 @@ class RolloutCollector:
             new_obs, new_ids, new_masks, rewards, dones = self.pool.step(action)
             if not np.isfinite(new_obs).all() or not np.isfinite(rewards).all():
                 raise ValueError("non-finite environment transition")
-            next_hp = np.round(new_obs[:, 5] * new_obs[:, 6] * 300.0)
-            native_dmg = getattr(self.pool, "step_damage", None)
-            if native_dmg is not None:
-                hp_step_dmg[t] = np.maximum(0.0, np.asarray(native_dmg, dtype=np.float32))
-            else:
-                hp_step_dmg[t] = np.where(dones == 0, np.maximum(0.0, cur_hp - next_hp), 0.0)
+            native_dmg = self.pool.step_damage
+            if native_dmg is None:
+                raise RuntimeError("rollout collection requires authoritative pool.step_damage")
+            dmg_arr = np.asarray(native_dmg, dtype=np.float32)
+            if not np.isfinite(dmg_arr).all():
+                raise ValueError("non-finite environment step_damage")
+            hp_step_dmg[t] = np.maximum(0.0, dmg_arr)
             for key, x in (("obs", obs), ("ids", ids), ("masks", masks), ("hx", self.hx),
                            ("critic_hx", self.critic_hx), ("prev_done", self.prev_done),
                            ("actions", out["actions"]), ("log_prob", out["log_prob"]),
@@ -380,8 +402,6 @@ class RolloutCollector:
                     outcome = (decode_terminal_outcome(int(outcomes[i])) if cfg.real_lua or outcomes is not None
                                else episode_outcome(self.specs[i], self.lengths[i], rewards[i],
                                                     real_lua=False, pool_options=cfg.pool_options))
-                    if outcome == "death" and native_dmg is None:
-                        hp_step_dmg[t, i] = max(0.0, float(cur_hp[i]))
                     completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], outcome))
                     self.returns[i] = self.lengths[i] = 0
                     self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
@@ -393,9 +413,8 @@ class RolloutCollector:
             bootstrap = model.critic(obs, ids, _privileged(self.pool, device),
                                      self.critic_hx, self.prev_done)["value"]
         batch = {k: torch.stack(v) for k, v in data.items()}
-        horizon = risk_horizon_steps(effective_ticks_per_step(cfg.pool_options))
         for rk, rv in compute_risk_targets(
-            length, self.pool.num_envs, completed, hp_step_dmg, horizon=horizon
+            length, self.pool.num_envs, completed, hp_step_dmg, horizon=self.risk_horizon
         ).items():
             batch[rk] = torch.from_numpy(rv).to(device)
         inputs = (batch["rewards"], batch["dones"], batch["values"], bootstrap, cfg.gamma)
@@ -567,6 +586,9 @@ def _train(cfg, pool):
         raise ValueError("pool and PPO num_envs disagree")
     if cfg.real_lua and pool.outcomes is None:
         raise RuntimeError("real_lua training requires authoritative pool.outcomes")
+    if getattr(pool, "step_damage", None) is None:
+        raise RuntimeError("training requires authoritative pool.step_damage")
+    risk_horizon_steps(_resolve_pool_ticks(pool, cfg))
     pool_shards = {spec.shard for spec in pool.scenarios}
     if effective_shard != "all" and pool_shards - {effective_shard}:
         raise ValueError(

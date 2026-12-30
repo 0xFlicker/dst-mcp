@@ -148,6 +148,7 @@ local function state_times(e)
         hit = impact_frame[e.prefab]
         if e.prefab == "tentacle" and t > 7/30 then hit = 17 end
     elseif name == "warrior_attack" then hit = 19
+    elseif name == "spitter_attack" then hit = 21
     elseif name == "throw" then hit = 14
     elseif name == "leap_attack_pre" then eta = math.max(0, sg.timeout or 0) + 15/30
     elseif name == "leap_attack" then eta = math.max(0, 15/30-t) end

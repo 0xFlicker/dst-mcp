@@ -327,7 +327,11 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     device = next(model.parameters()).device
     bf16 = configure_torch_fast(device)
     if (pool_options or {}).get("ticks_per_step") is None:
-        pool_options = dict(pool_options or {}, ticks_per_step=effective_ticks_per_step(pool_options))
+        pool_ticks = getattr(pool, "ticks_per_step", None)
+        ticks = (effective_ticks_per_step({"ticks_per_step": pool_ticks})
+                 if isinstance(pool_ticks, int) and not isinstance(pool_ticks, bool)
+                 else effective_ticks_per_step(pool_options))
+        pool_options = dict(pool_options or {}, ticks_per_step=ticks)
     batch = pool.reset(seeds=seeds)
     n = len(seeds)
     active = np.ones(n, dtype=bool)
@@ -366,12 +370,20 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             raise ValueError("non-finite validation transition")
         next_hp, next_armor, next_food = _vitals(next_obs)
         outcomes = pool.outcomes
+        step_damage = pool.step_damage
         if real_lua and outcomes is None:
             raise RuntimeError("real_lua evaluation requires authoritative pool.outcomes")
+        if step_damage is None:
+            raise RuntimeError("evaluation requires authoritative pool.step_damage")
+        if not np.isfinite(step_damage).all():
+            raise ValueError("non-finite validation step_damage")
         for i in np.flatnonzero(active):
             ep = episodes[i]
             ep["return"] += float(rewards[i])
             ep["steps"] += 1
+            dmg = max(0.0, float(step_damage[i]))
+            ep["damage_taken"] += dmg
+            ep["hp_drops"] += int(dmg > 0.0)
             if telemetry_dir is not None:
                 rows[i].append(telemetry_step(
                     step=t, obs=obs[i], ids=ids[i], masks=masks[i], action=actions[i],
@@ -385,8 +397,6 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                                                       pool_options=pool_options))
                 ep["won"] = ep["outcome"] in ("survived", "victory")
             else:
-                ep["damage_taken"] += max(0., float(hp[i] - next_hp[i]))
-                ep["hp_drops"] += int(hp[i] > next_hp[i])
                 ep["armor_lost"] += max(0., float(armor[i] - next_armor[i]))
                 ep["food_lost"] += max(0., float(food[i] - next_food[i]))
                 ep["last_visible_hp"] = float(next_hp[i])

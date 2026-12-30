@@ -479,7 +479,12 @@ class DstNativePool(_NonCopyable):
         object.__setattr__(self, "_outcomes", owner.view(ptr, n, 1, np.uint8).reshape(n) if ptr else None)
         dmg_ptr = getattr(lib, "dst_pool_step_damage_ptr", None)
         dptr = dmg_ptr(owner.ptr) if dmg_ptr is not None else None
-        object.__setattr__(self, "_step_damage", owner.view(dptr, n, 1, np.float32).reshape(n) if dptr else None)
+        if not dptr:
+            raise RuntimeError(
+                "libdst_rl missing dst_pool_step_damage_ptr; "
+                "rebuild sim/dst-rust-sim release library"
+            )
+        object.__setattr__(self, "_step_damage", owner.view(dptr, n, 1, np.float32).reshape(n))
         object.__setattr__(self, "_rewards", np.empty(n, dtype=np.float32))
         object.__setattr__(self, "_dones", np.empty(n, dtype=np.uint8))
 
@@ -539,6 +544,11 @@ class DstNativePool(_NonCopyable):
             self._require_open()
             return self._step_damage
 
+    @property
+    def ticks_per_step(self) -> int:
+        ticks = (self._config.options or {}).get("ticks_per_step")
+        return 2 if ticks is None else int(ticks)
+
     def reset(self, env_mask: np.ndarray | None = None, seeds: np.ndarray | None = None, *, copy=True):
         with self._lock:
             owner = self._require_open()
@@ -596,6 +606,10 @@ class MultiScenarioPool(_NonCopyable):
         if any(dmg_avail) and not all(dmg_avail):
             raise ValueError("all component pools must have the same step_damage availability")
         self._step_damage = np.empty(self.num_envs, np.float32) if all(dmg_avail) else None
+        cadences = {p.ticks_per_step for p in pools}
+        if len(cadences) != 1:
+            raise ValueError("all component pools must have the same ticks_per_step")
+        self.ticks_per_step = next(iter(cadences))
         self._refresh_outcomes()
 
     @property

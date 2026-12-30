@@ -439,6 +439,7 @@ struct WorkerEnv {
     // Delivered client-observable delayed view handed to the actor/encoder.
     delivered_view: ZeroCheatView,
     due_buf: Vec<QueuedRpc>,
+    step_damage_acc: f32,
     last_step_damage: f32,
 }
 
@@ -502,6 +503,7 @@ impl WorkerEnv {
             auth_recipes: Vec::new(),
             delivered_view: ZeroCheatView::default(),
             due_buf: Vec::new(),
+            step_damage_acc: 0.0,
             last_step_damage: 0.0,
         };
         env.reset(initial_seed);
@@ -544,6 +546,7 @@ impl WorkerEnv {
         self.explorer.reset();
         self.tick = 0;
         self.step_count = 0;
+        self.step_damage_acc = 0.0;
         self.last_step_damage = 0.0;
         self.player_vel = Vec3::ZERO;
         self.observed_darkness_ticks = 0;
@@ -1138,7 +1141,9 @@ impl WorkerEnv {
             // pending tick-8 impact while preserving the remaining 12-tick combat cooldown!
             self.cancel_active_attack();
         }
+        let prev_hp = self.auth_player.hp;
         self.auth_player.hp = (self.auth_player.hp - hp_dmg).max(0.0);
+        self.step_damage_acc += (prev_hp - self.auth_player.hp).max(0.0);
         *reward -= hp_dmg * 0.01;
         if self.auth_player.hp <= 0.0 {
             self.auth_player.hp = 0.0;
@@ -1212,7 +1217,9 @@ impl WorkerEnv {
             (self.auth_player.hunger - WILSON_HUNGER_DRAIN_PER_SEC * TICK_DT_F32).max(0.0);
         if self.auth_player.hunger <= 0.0 {
             let starve_dmg = STARVATION_HP_DRAIN_PER_SEC * TICK_DT_F32;
+            let prev_hp = self.auth_player.hp;
             self.auth_player.hp = (self.auth_player.hp - starve_dmg).max(0.0);
+            self.step_damage_acc += (prev_hp - self.auth_player.hp).max(0.0);
             if self.auth_player.hp <= 0.0 {
                 self.auth_player.alive = false;
                 self.player_vel = Vec3::ZERO;
@@ -2080,8 +2087,10 @@ impl WorkerEnv {
                     }
                     "EAT" => {
                         if let Some(slot) = self.auth_inv[idx].as_ref() {
+                            let prev_hp = self.auth_player.hp;
                             self.auth_player.hp = (self.auth_player.hp + slot.eat_hp)
                                 .clamp(0.0, self.auth_player.hp_max);
+                            self.step_damage_acc += (prev_hp - self.auth_player.hp).max(0.0);
                             self.auth_player.hunger = (self.auth_player.hunger + slot.eat_hunger)
                                 .clamp(0.0, self.auth_player.hunger_max);
                             self.auth_player.sanity = (self.auth_player.sanity + slot.eat_sanity)
@@ -2094,8 +2103,10 @@ impl WorkerEnv {
                     }
                     "HEAL" => {
                         if let Some(slot) = self.auth_inv[idx].as_ref() {
+                            let prev_hp = self.auth_player.hp;
                             self.auth_player.hp = (self.auth_player.hp + slot.healer_hp)
                                 .clamp(0.0, self.auth_player.hp_max);
+                            self.step_damage_acc += (prev_hp - self.auth_player.hp).max(0.0);
                         }
                         self.decrement_inv_slot(idx);
                     }
@@ -2285,9 +2296,8 @@ impl WorkerEnv {
         }
 
         let mut reward = 0.0f32;
-        let mut step_dmg = 0.0f32;
+        self.step_damage_acc = 0.0;
         for _ in 0..self.ticks_per_step {
-            let hp_before = self.auth_player.hp;
             self.due_buf.clear();
             self.rpc_queue.drain_due(self.tick, &mut self.due_buf);
             let mut due_list = std::mem::take(&mut self.due_buf);
@@ -2314,7 +2324,6 @@ impl WorkerEnv {
             }
 
             self.advance_combat_and_survival_tick(&mut reward);
-            step_dmg += (hp_before - self.auth_player.hp).max(0.0);
 
             self.tick += 1;
             let live_snap = self.project_live_view();
@@ -2342,6 +2351,7 @@ impl WorkerEnv {
                 .iter()
                 .filter(|e| e.is_mob)
                 .all(|e| e.hp.unwrap_or(0.0) <= 0.0);
+        let step_dmg = self.step_damage_acc;
         let done =
             combat_victory || !self.auth_player.alive || self.step_count >= self.max_episode_steps;
         if done {
@@ -4100,5 +4110,70 @@ mod tests {
             "F-047: 9th item must remain on ground when 8-slot backpack + main are full"
         );
         assert!(env.auth_inv[26..32].iter().all(|s| s.is_none()));
+    }
+
+    #[test]
+    fn f017_synthetic_step_damage_counts_combat_hit_despite_same_tick_heal() {
+        // Same-tick heal (+40 HP) + smaller combat hit (-4.0 HP through 80% armor)
+        // must still report 4.0 damage rather than collapsing net HP change to 0.
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::SpiderCombat,
+            42,
+            1,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        env.auth_player.hp = 100.0;
+        let mut pie = mk_inv_slot(env.alloc_guid(), InvSlotKind::Main, "dragonpie");
+        pie.is_edible = true;
+        pie.eat_hp = 40.0;
+        pie.eat_hunger = 75.0;
+        refresh_inv_actions(&mut pie, 5);
+        let pie_guid = pie.guid;
+        env.auth_inv[5] = Some(pie);
+        let spider = env.auth_entities.iter_mut().find(|e| e.is_mob).unwrap();
+        spider.snap.x = env.auth_player.x + 1.0;
+        spider.snap.z = env.auth_player.z;
+        spider.snap.is_aggroed = true;
+        spider.attack_telegraph_ticks = 1;
+
+        let (_, done) = env.step_with_rpcs(vec![ClientRpc::UseItemFromInvTile {
+            action: "EAT".to_owned(),
+            item_guid: pie_guid,
+        }]);
+        assert!(!done);
+        // Net HP rose from 100 -> 136 (+40 heal, -4 armor-mitigated spider hit),
+        // yet step_damage MUST report the full 4.0 HP hit.
+        assert!((env.auth_player.hp - 136.0).abs() < 1e-3);
+        assert!(
+            (env.last_step_damage - 4.0).abs() < 1e-3,
+            "expected 4.0 combat damage despite same-tick heal, got {}",
+            env.last_step_damage
+        );
+
+        // Harmful consumption (negative eat_hp) and starvation also accumulate step_damage.
+        let mut poison = mk_inv_slot(env.alloc_guid(), InvSlotKind::Main, "monstermeat");
+        poison.is_edible = true;
+        poison.eat_hp = -20.0;
+        refresh_inv_actions(&mut poison, 6);
+        let poison_guid = poison.guid;
+        env.auth_inv[6] = Some(poison);
+        env.auth_player.hunger = 0.0;
+        let spider = env.auth_entities.iter_mut().find(|e| e.is_mob).unwrap();
+        spider.snap.x = env.auth_player.x + 20.0;
+        spider.attack_telegraph_ticks = 0;
+
+        let (_, done2) = env.step_with_rpcs(vec![ClientRpc::UseItemFromInvTile {
+            action: "EAT".to_owned(),
+            item_guid: poison_guid,
+        }]);
+        assert!(!done2);
+        let expected = 20.0 + STARVATION_HP_DRAIN_PER_SEC * TICK_DT_F32;
+        assert!(
+            (env.last_step_damage - expected).abs() < 1e-3,
+            "expected {expected} (harmful eat + starvation), got {}",
+            env.last_step_damage
+        );
     }
 }
