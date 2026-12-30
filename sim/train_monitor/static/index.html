@@ -293,6 +293,7 @@ const state = {
   refreshInFlight: false,
   refreshQueued: false,
   runLoadGen: {},
+  runLoadPromise: {},
   selectRunGen: 0,
   scRunGen: 0,
   scCmpGen: 0,
@@ -456,13 +457,23 @@ async function ensureLoaded(runIds) {
   await Promise.all([...new Set(runIds)].map(async id => {
     const rgen = (state.runLoadGen[id] || 0) + 1;
     state.runLoadGen[id] = rgen;
-    const [m, d] = await Promise.all([
-      api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
-      api(`/monitor/api/runs/${encodeURIComponent(id)}`),
-    ]);
-    if (rgen !== state.runLoadGen[id]) return;
-    state.metricsByRun[id] = m.rows || [];
-    state.detailByRun[id] = d;
+    const p = (async () => {
+      const [m, d] = await Promise.all([
+        api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
+        api(`/monitor/api/runs/${encodeURIComponent(id)}`),
+      ]);
+      if (rgen !== state.runLoadGen[id]) {
+        // Wait for the newer overlapping request so callers never observe missing detailByRun[id].
+        if (state.runLoadPromise[id] && state.runLoadPromise[id] !== p) {
+          await state.runLoadPromise[id];
+        }
+        return;
+      }
+      state.metricsByRun[id] = m.rows || [];
+      state.detailByRun[id] = d;
+    })();
+    state.runLoadPromise[id] = p;
+    await p;
   }));
 }
 
@@ -532,6 +543,7 @@ async function selectRun(runId) {
   renderFleet();
   const scRun = document.getElementById('scRunSel');
   if (scRun.value !== runId) {
+    ++state.scorecardGen;
     scRun.value = runId;
     state.scSelectedRun = runId;
     state.scSelectedStep = null;
@@ -737,7 +749,8 @@ async function loadScorecardEvals() {
   const sel = document.getElementById('scEvalSel');
   const runChanged = state.scSelectedRun !== rid;
   if (runChanged) {
-    // F-022: Synchronously invalidate previous run's options, rows, pills, verb strip, and note BEFORE awaiting.
+    // F-022: Synchronously invalidate pending scorecard renders AND clear previous options, rows, pills, verb strip, note.
+    ++state.scorecardGen;
     state.scSelectedRun = rid;
     state.scSelectedStep = null;
     sel.replaceChildren();
@@ -793,6 +806,12 @@ async function loadCompareEvals() {
     return;
   }
   if (gen !== state.scCmpGen || document.getElementById('scCmpRunSel').value !== rid) return;
+  if (!state.detailByRun[rid]) {
+    state.scCmpStatus = 'error';
+    sel.replaceChildren(h('option', { value: '' }, 'Load failed'));
+    _resetScorecardDisplay('Failed to load comparison run details', true);
+    return;
+  }
   state.scCmpStatus = 'ready';
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
   const prev = sel.value;

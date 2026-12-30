@@ -232,7 +232,7 @@ class HeartbeatPayload(BaseModel):
     hostname: str | None = Field(default=None, max_length=128)
     host_type: str | None = Field(default=None, max_length=32)
     pid: int | None = Field(default=None, ge=0)
-    status: str = Field(default="running", max_length=32)
+    status: str = Field(default="running", min_length=1, max_length=32)
     steps: int | None = Field(default=None, ge=0)
     total_steps: int | None = Field(default=None, ge=0)
     update: int | None = Field(default=None, ge=0)

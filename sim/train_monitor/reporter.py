@@ -821,137 +821,145 @@ class TrainingReporter:
                 if self._replay_stop.is_set():
                     break
                 continue
-            job_id = str(job.get("job_id") or "")
-            step = int(job["step"])
-            ckpt_snap = Path(job["ckpt_snap"])
-            targets = list(job.get("targets") or [])
-            campaign = dict(job.get("campaign") or self._campaign)
-            ckpt_sha = sha256_file(ckpt_snap, use_cache=False) or ""
-            if not ckpt_snap.is_file() or not ckpt_sha:
-                if self._write_deadletter("milestone_replay_missing_checkpoint", job):
-                    self._update_or_remove_persisted_replay_job(job_id, None)
-                continue
-            out_replays = self.out_dir / "replays" / f"step-{step:09d}-{ckpt_sha[:8]}"
-            out_replays.mkdir(parents=True, exist_ok=True)
-            remaining_targets: list[dict[str, Any]] = []
-            for tgt in targets:
-                tgt_rec = dict(tgt)
-                attempts = int(tgt_rec.get("attempts", 0))
-                scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
-                rpath = out_replays / f"{scen}-{seed}.dstreplay"
-                spath = out_replays / f"{scen}-{seed}.rl.jsonl"
-                vpath = out_replays / f"{scen}-{seed}.verified.json"
+            try:
+                job_id = str(job.get("job_id") or "")
+                step = int(job["step"])
+                ckpt_snap = Path(job["ckpt_snap"])
+                targets = list(job.get("targets") or [])
+                campaign = dict(job.get("campaign") or self._campaign)
+                ckpt_sha = sha256_file(ckpt_snap, use_cache=False) or ""
+                if not ckpt_snap.is_file() or not ckpt_sha:
+                    if self._write_deadletter("milestone_replay_missing_checkpoint", job):
+                        self._update_or_remove_persisted_replay_job(job_id, None)
+                    continue
+                out_replays = self.out_dir / "replays" / f"step-{step:09d}-{ckpt_sha[:8]}"
+                out_replays.mkdir(parents=True, exist_ok=True)
+                remaining_targets: list[dict[str, Any]] = []
+                for tgt in targets:
+                    tgt_rec = dict(tgt)
+                    attempts = int(tgt_rec.get("attempts", 0))
+                    scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
+                    rpath = out_replays / f"{scen}-{seed}.dstreplay"
+                    spath = out_replays / f"{scen}-{seed}.rl.jsonl"
+                    vpath = out_replays / f"{scen}-{seed}.verified.json"
 
-                def _has_verified_marker(rp: Path, sp: Path, vp: Path) -> bool:
-                    try:
-                        if not (rp.is_file() and sp.is_file() and vp.is_file()):
-                            return False
-                        marker = json.loads(vp.read_text(encoding="utf-8"))
-                        r_sha = sha256_file(rp, use_cache=False)
-                        s_sha = sha256_file(sp, use_cache=False)
-                        return bool(
-                            r_sha and s_sha
-                            and marker.get("replay_sha256") == r_sha
-                            and marker.get("rl_sha256") == s_sha
-                        )
-                    except (OSError, json.JSONDecodeError):
-                        return False
-
-                fail_reason: str | None = None
-                # Reuse an existing pair ONLY when a previous rc==0 run wrote a digest-verified marker
-                # (so outputs from a failed record_replay verification can never be published on retry).
-                if not _has_verified_marker(rpath, spath, vpath):
-                    for leftover in (rpath, spath, vpath):
-                        if leftover.is_file():
-                            try:
-                                leftover.unlink()
-                            except OSError:
-                                pass
-                    cmd = [
-                        sys.executable, "-m", "sim.native_train.record_replay",
-                        "--checkpoint", str(ckpt_snap),
-                        "--scenarios", scen,
-                        "--seed", str(seed),
-                        "--out-dir", str(out_replays),
-                        "--scripts-zip", str(scripts),
-                        "--device", "cpu",
-                    ]
-                    if data_dir:
-                        cmd.extend(["--data-dir", str(data_dir)])
-                    if arena_bank:
-                        cmd.extend(["--arena-bank", str(arena_bank)])
-                    try:
-                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-                        if proc.returncode != 0:
-                            fail_reason = f"record_replay rc={proc.returncode}"
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        fail_reason = f"record_replay error: {exc}"
-                    if fail_reason is None:
-                        r_sha = sha256_file(rpath, use_cache=False) if rpath.is_file() else None
-                        s_sha = sha256_file(spath, use_cache=False) if spath.is_file() else None
-                        if not (r_sha and s_sha and rpath.stat().st_size >= 8 and spath.stat().st_size > 0):
-                            fail_reason = f"record_replay missing valid output pair for {scen}-{seed}"
-                        else:
-                            tmp_v = vpath.with_suffix(".verified.json.tmp")
-                            with tmp_v.open("w", encoding="utf-8") as vf:
-                                vf.write(json.dumps({"replay_sha256": r_sha, "rl_sha256": s_sha}) + "\n")
-                                vf.flush()
-                                os.fsync(vf.fileno())
-                            tmp_v.replace(vpath)
-                    else:
-                        # Clean unverified files produced by a failed recorder immediately.
-                        for bad in (rpath, spath, vpath):
-                            try:
-                                bad.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-
-                if fail_reason is None:
-                    meta = {
-                        "scenario": scen, "seed": seed, "step": step,
-                        "checkpoint": ckpt_snap.name, "checkpoint_sha256": ckpt_sha,
-                        "reason": tgt_rec.get("reason", "milestone"),
-                    }
-                    subdir = f"replays/step-{step:09d}-{ckpt_sha[:8]}"
-                    ok_s = self._append_spool_durable({
-                        "kind": "artifact_file",
-                        "campaign": campaign,
-                        "rel_path": f"{subdir}/{spath.name}",
-                        "local_path": str(spath.resolve()),
-                        "metadata": meta,
-                    })
-                    ok_r = ok_s and self._append_spool_durable({
-                        "kind": "artifact_file",
-                        "campaign": campaign,
-                        "rel_path": f"{subdir}/{rpath.name}",
-                        "local_path": str(rpath.resolve()),
-                        "metadata": meta,
-                    })
-                    if not ok_r:
-                        fail_reason = "durable spool append failed for milestone replay"
-
-                if fail_reason is not None:
-                    tgt_rec["attempts"] = attempts + 1
-                    tgt_rec["last_error"] = fail_reason
-                    if tgt_rec["attempts"] >= 3:
-                        if not self._write_deadletter(
-                            f"milestone_replay_exhausted: {fail_reason}",
-                            {"job_id": job_id, "target": tgt_rec},
-                        ):
-                            # Retain pending target if deadletter itself could not be durably written.
-                            remaining_targets.append(tgt_rec)
-                    else:
-                        remaining_targets.append(tgt_rec)
-
-            if remaining_targets:
-                updated_job = {**job, "targets": remaining_targets}
-                self._update_or_remove_persisted_replay_job(job_id, updated_job)
-                # Schedule bounded in-process retry if reporter is still active and targets remain under retry budget.
-                if not self._replay_stop.is_set() and any(int(t.get("attempts", 0)) < 3 for t in remaining_targets):
-                    if not self._replay_stop.wait(timeout=1.0):
+                    def _has_verified_marker(rp: Path, sp: Path, vp: Path) -> bool:
                         try:
-                            self._replay_queue.put_nowait(updated_job)
-                        except queue.Full:
-                            pass
-            else:
-                self._update_or_remove_persisted_replay_job(job_id, None)
+                            if not (rp.is_file() and sp.is_file() and vp.is_file()):
+                                return False
+                            marker = json.loads(vp.read_text(encoding="utf-8"))
+                            if not isinstance(marker, dict):
+                                return False
+                            r_sha = sha256_file(rp, use_cache=False)
+                            s_sha = sha256_file(sp, use_cache=False)
+                            return bool(
+                                r_sha and s_sha
+                                and marker.get("replay_sha256") == r_sha
+                                and marker.get("rl_sha256") == s_sha
+                            )
+                        except (OSError, json.JSONDecodeError, TypeError, ValueError):
+                            return False
+
+                    fail_reason: str | None = None
+                    # Reuse an existing pair ONLY when a previous rc==0 run wrote a digest-verified marker
+                    # (so outputs from a failed record_replay verification can never be published on retry).
+                    if not _has_verified_marker(rpath, spath, vpath):
+                        for leftover in (rpath, spath, vpath):
+                            if leftover.is_file():
+                                try:
+                                    leftover.unlink()
+                                except OSError:
+                                    pass
+                        cmd = [
+                            sys.executable, "-m", "sim.native_train.record_replay",
+                            "--checkpoint", str(ckpt_snap),
+                            "--scenarios", scen,
+                            "--seed", str(seed),
+                            "--out-dir", str(out_replays),
+                            "--scripts-zip", str(scripts),
+                            "--device", "cpu",
+                        ]
+                        if data_dir:
+                            cmd.extend(["--data-dir", str(data_dir)])
+                        if arena_bank:
+                            cmd.extend(["--arena-bank", str(arena_bank)])
+                        try:
+                            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+                            if proc.returncode != 0:
+                                fail_reason = f"record_replay rc={proc.returncode}"
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            fail_reason = f"record_replay error: {exc}"
+                        if fail_reason is None:
+                            try:
+                                r_sha = sha256_file(rpath, use_cache=False) if rpath.is_file() else None
+                                s_sha = sha256_file(spath, use_cache=False) if spath.is_file() else None
+                                if not (r_sha and s_sha and rpath.stat().st_size >= 8 and spath.stat().st_size > 0):
+                                    fail_reason = f"record_replay missing valid output pair for {scen}-{seed}"
+                                else:
+                                    tmp_v = vpath.with_suffix(".verified.json.tmp")
+                                    with tmp_v.open("w", encoding="utf-8") as vf:
+                                        vf.write(json.dumps({"replay_sha256": r_sha, "rl_sha256": s_sha}) + "\n")
+                                        vf.flush()
+                                        os.fsync(vf.fileno())
+                                    tmp_v.replace(vpath)
+                            except OSError as exc:
+                                fail_reason = f"verification marker write error: {exc}"
+                        if fail_reason is not None:
+                            # Clean unverified files produced by a failed recorder or marker failure immediately.
+                            for bad in (rpath, spath, vpath, vpath.with_suffix(".verified.json.tmp")):
+                                try:
+                                    bad.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+
+                    if fail_reason is None:
+                        meta = {
+                            "scenario": scen, "seed": seed, "step": step,
+                            "checkpoint": ckpt_snap.name, "checkpoint_sha256": ckpt_sha,
+                            "reason": tgt_rec.get("reason", "milestone"),
+                        }
+                        subdir = f"replays/step-{step:09d}-{ckpt_sha[:8]}"
+                        ok_s = self._append_spool_durable({
+                            "kind": "artifact_file",
+                            "campaign": campaign,
+                            "rel_path": f"{subdir}/{spath.name}",
+                            "local_path": str(spath.resolve()),
+                            "metadata": meta,
+                        })
+                        ok_r = ok_s and self._append_spool_durable({
+                            "kind": "artifact_file",
+                            "campaign": campaign,
+                            "rel_path": f"{subdir}/{rpath.name}",
+                            "local_path": str(rpath.resolve()),
+                            "metadata": meta,
+                        })
+                        if not ok_r:
+                            fail_reason = "durable spool append failed for milestone replay"
+
+                    if fail_reason is not None:
+                        tgt_rec["attempts"] = attempts + 1
+                        tgt_rec["last_error"] = fail_reason
+                        if tgt_rec["attempts"] >= 3:
+                            if not self._write_deadletter(
+                                f"milestone_replay_exhausted: {fail_reason}",
+                                {"job_id": job_id, "target": tgt_rec},
+                            ):
+                                # Retain pending target if deadletter itself could not be durably written.
+                                remaining_targets.append(tgt_rec)
+                        else:
+                            remaining_targets.append(tgt_rec)
+
+                if remaining_targets:
+                    updated_job = {**job, "targets": remaining_targets}
+                    self._update_or_remove_persisted_replay_job(job_id, updated_job)
+                    # Schedule bounded in-process retry if reporter is still active and targets remain under retry budget.
+                    if not self._replay_stop.is_set() and any(int(t.get("attempts", 0)) < 3 for t in remaining_targets):
+                        if not self._replay_stop.wait(timeout=1.0):
+                            try:
+                                self._replay_queue.put_nowait(updated_job)
+                            except queue.Full:
+                                pass
+                else:
+                    self._update_or_remove_persisted_replay_job(job_id, None)
+            except Exception as exc:
+                self._record_error(f"replay worker job error: {exc}")

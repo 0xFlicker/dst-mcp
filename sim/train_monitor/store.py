@@ -21,6 +21,7 @@ os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 from mlflow.entities import Metric, Param, RunStatus, RunTag
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
+from mlflow.utils.validation import _validate_metric_name
 
 from . import ALLOWED_MODEL_ALIASES, MAX_ARTIFACT_BYTES, MAX_GIT_DIFF_BYTES
 from .lineage import compute_anomalies, sha256_file
@@ -705,12 +706,15 @@ class MonitorStore:
                 tags.append(RunTag("dst.latest_sps", f"{float(highest_row['samples_per_second']):.1f}"))
             self.client.log_batch(run_id, tags=tags)
 
-            # 2. Only AFTER MLflow accepts all writes, append to cache and update in-memory step/highest
-            #    indexes BEFORE the fallible summary write so mixed retries cannot regress progress.
+            # 2. Only AFTER MLflow accepts all writes, append to cache and advance committed_steps AND
+            #    in-memory _latest_metric after EACH appended row so partial-batch failures cannot regress progress.
             cache_path = art / "monitor" / "metrics_cache.jsonl"
             for row in pending_rows:
                 _append_jsonl(cache_path, row)
                 committed_steps.add(int(row["steps"]))
+                cur_m = self._latest_metric.get(run_id)
+                if cur_m is None or int(row["steps"]) >= int(cur_m.get("steps", -1)):
+                    self._latest_metric[run_id] = row
             self._latest_metric[run_id] = highest_row
             _atomic_write_text(lm_file, json.dumps(highest_row, allow_nan=False) + "\n")
             added = len(pending_rows)
@@ -750,7 +754,7 @@ class MonitorStore:
         return reg_rel
 
     def _validate_eval_report(self, report: Any) -> dict[str, Any]:
-        """Validate evaluation report structure, scalar types, metric names & finite JSON BEFORE persistence."""
+        """Validate evaluation report structure, scalar types, MLflow metric names & finite JSON BEFORE persistence."""
         if not isinstance(report, Mapping):
             raise ValueError("evaluation report must be a JSON object")
         for obj_key in ("overall", "tiers", "standoff"):
@@ -764,22 +768,26 @@ class MonitorStore:
                 "avg_hits_taken", "avg_steps", "action_ok_rate",
                 "nonfinite_observations", "illegal_action_attempts",
             ):
-                if num_k in ov and ov[num_k] is not None and not _is_finite_number(ov[num_k]):
+                if num_k in ov and not _is_finite_number(ov[num_k]):
                     raise ValueError(f"evaluation report overall.{num_k} must be a finite number, got {ov[num_k]!r}")
         tiers = report.get("tiers")
         if isinstance(tiers, Mapping):
             for tname, tval in tiers.items():
                 if not isinstance(tname, str) or not tname.strip() or not isinstance(tval, Mapping):
                     raise ValueError(f"evaluation report tier {tname!r} must be a non-empty name mapping to an object")
-                if len(_sanitize_mlflow_metric_name(f"tier_hits/{tname}")) > 250:
-                    raise ValueError(f"evaluation report tier name too long for MLflow metric: {tname!r}")
+                for prefix in ("tier_win/", "tier_hits/"):
+                    mname = _sanitize_mlflow_metric_name(f"{prefix}{tname}")
+                    try:
+                        _validate_metric_name(mname)
+                    except MlflowException as exc:
+                        raise ValueError(f"invalid MLflow metric name derived from tier {tname!r}: {exc}") from exc
                 for tnum_k in ("win_rate", "avg_hits_taken", "avg_dmg_taken", "avg_return"):
-                    if tnum_k in tval and tval[tnum_k] is not None and not _is_finite_number(tval[tnum_k]):
+                    if tnum_k in tval and not _is_finite_number(tval[tnum_k]):
                         raise ValueError(f"evaluation report tier {tname!r}.{tnum_k} must be a finite number")
         st = report.get("standoff")
         if isinstance(st, Mapping):
             for sk in ("passed", "total"):
-                if sk in st and st[sk] is not None and not _is_finite_number(st[sk]):
+                if sk in st and not _is_finite_number(st[sk]):
                     raise ValueError(f"evaluation report standoff.{sk} must be a finite number")
         for list_key in ("buried_verbs", "spammed_verbs"):
             val = report.get(list_key)
@@ -1046,9 +1054,11 @@ class MonitorStore:
         return res
 
     def record_heartbeat(self, run_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
-        hb_status = str(payload.get("status") or "running")
-        if hb_status not in ALLOWED_HEARTBEAT_STATUSES:
-            raise ValueError(f"unsupported heartbeat status {hb_status!r}; expected one of {sorted(ALLOWED_HEARTBEAT_STATUSES)}")
+        # Default to "running" ONLY when "status" key is absent; reject explicit empty/null/unknown statuses.
+        raw_status = payload["status"] if "status" in payload else "running"
+        if not isinstance(raw_status, str) or raw_status not in ALLOWED_HEARTBEAT_STATUSES:
+            raise ValueError(f"unsupported heartbeat status {raw_status!r}; expected one of {sorted(ALLOWED_HEARTBEAT_STATUSES)}")
+        hb_status = raw_status
         with self._lock:
             hb = dict(payload)
             hb["status"] = hb_status

@@ -218,20 +218,25 @@ class TrainMonitorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.record_metrics(rid, [{"steps": 150, "update": None}])
 
-        # F-034: Failed latest_metric.json write after JSONL append must NOT cause duplicate rows on in-process retry!
-        orig_atomic = __import__("sim.train_monitor.store", fromlist=["_atomic_write_text"])._atomic_write_text
-        fail_once = {"hit": False}
+        # F-034: Partial JSONL append failure (step 120 succeeds, step 110 raises OSError) MUST NOT regress
+        # latest progress on mixed retry [120, 110]!
+        orig_append = __import__("sim.train_monitor.store", fromlist=["_append_jsonl"])._append_jsonl
+        append_calls = {"n": 0}
 
-        def _fail_lm(path, text):
-            if path.name == "latest_metric.json" and not fail_once["hit"]:
-                fail_once["hit"] = True
-                raise OSError("disk full on latest_metric.json")
-            return orig_atomic(path, text)
+        def _fail_second_append(path, row):
+            if path.name == "metrics_cache.jsonl":
+                append_calls["n"] += 1
+                if append_calls["n"] == 2:
+                    raise OSError("disk full on second row")
+            return orig_append(path, row)
 
-        with patch("sim.train_monitor.store._atomic_write_text", side_effect=_fail_lm):
+        with patch("sim.train_monitor.store._append_jsonl", side_effect=_fail_second_append):
             with self.assertRaises(OSError):
-                self.store.record_metrics(rid, [{"steps": 120, "update": 2, "actor_loss": -0.04}])
-        # F-034: Mixed retry [120, 110] after latest_metric.json OSError MUST NOT regress latest step from 120 to 110!
+                self.store.record_metrics(rid, [
+                    {"steps": 120, "update": 2, "actor_loss": -0.04},
+                    {"steps": 110, "update": 1, "actor_loss": -0.06},
+                ])
+        # Retry [120, 110]: step 120 already committed + _latest_metric=120 -> step 110 added WITHOUT regressing latest step!
         self.assertEqual(self.store.record_metrics(rid, [
             {"steps": 120, "update": 2, "actor_loss": -0.04},
             {"steps": 110, "update": 1, "actor_loss": -0.06},
@@ -268,16 +273,19 @@ class TrainMonitorTests(unittest.TestCase):
             })
         self.assertEqual(len(self.store.get_run_detail(rid)["segments"]), 2)
 
-        # F-040: Malformed eval reports (list tiers, string overall.win_rate, huge overflow int) are rejected
-        # BEFORE persisting meta.json, allowing a valid retry at the same step!
+        # F-040: Malformed eval reports (list tiers, string/null overall.win_rate, overflow int, path-traversal tier name)
+        # are rejected BEFORE persisting report.json or meta.json, allowing a valid retry at the same step!
         for bad_rep in (
             {"tiers": ["bad_list"]},
             {"overall": {"win_rate": "bad"}},
+            {"overall": {"win_rate": None}},
             {"overall": {"win_rate": 10**400}},
+            {"tiers": {"a/../b": {"win_rate": 1.0}}},
         ):
             with self.assertRaises(ValueError):
                 self.store.record_eval(rid, step=100, update=1, report=bad_rep, is_best=True)
             self.assertFalse((self.store.run_artifact_dir(rid) / "evals" / "eval-000000100" / "meta.json").exists())
+            self.assertFalse((self.store.run_artifact_dir(rid) / "evals" / "eval-000000100" / "report.json").exists())
 
         # Eval without checkpoint must NOT register a bare directory as a Model Version.
         ev_no_ckpt = self.store.record_eval(rid, step=100, update=1, report=_sample_report(), is_best=True)
@@ -360,12 +368,13 @@ class TrainMonitorTests(unittest.TestCase):
         # seg-super-b finishes cleanly.
         self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-super-b", "steps": 350})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
-        # Delayed failed beat from superseded seg-resumed, unsegmented running beat >5s later, and unknown status
+        # Delayed failed beat from superseded seg-resumed, unsegmented running beat >5s later, empty/unknown status
         # MUST NOT overwrite or reactivate terminated owner seg-super-b!
         self.store.record_heartbeat(rid, {"status": "failed", "segment_id": "seg-resumed", "steps": 215})
         self.store.record_heartbeat(rid, {"status": "running", "ts": time.time() + 100.0, "steps": 220})
-        with self.assertRaises(ValueError):
-            self.store.record_heartbeat(rid, {"status": "bogus_status"})
+        for bad_st in ("", None, "bogus_status"):
+            with self.assertRaises(ValueError):
+                self.store.record_heartbeat(rid, {"status": bad_st})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
         self.assertEqual({r["run_id"]: r for r in self.store.list_runs()}[rid]["status"], "finished")
 
@@ -623,6 +632,45 @@ class TrainMonitorTests(unittest.TestCase):
         rec_run = next(r for r in self.store.list_runs() if r["run_key"] == "rec_run")
         self.assertEqual(len(self.store.list_replays(rec_run["run_id"])), 1)
         self.assertEqual((rec_dir / "tracker_replay_pending.jsonl").read_text(encoding="utf-8").strip(), "")
+
+        # F-042: Non-object marker JSON (`[]`) does NOT crash the replay worker thread; worker treats as unverified!
+        bad_m_dir = self.root / "replay_bad_marker"
+        bad_m_dir.mkdir()
+        snap2 = bad_m_dir / "snap2.pt"
+        snap2.write_bytes(b"SNAP2")
+        sha2 = hashlib.sha256(b"SNAP2").hexdigest()
+        out2 = bad_m_dir / "replays" / f"step-000000100-{sha2[:8]}"
+        out2.mkdir(parents=True)
+        (out2 / "ow_s1_tallbird-1000014.dstreplay").write_bytes(b"DSTRPL01_BAD")
+        (out2 / "ow_s1_tallbird-1000014.rl.jsonl").write_bytes(b"{}\n")
+        (out2 / "ow_s1_tallbird-1000014.verified.json").write_text("[]\n", encoding="utf-8")
+        (bad_m_dir / "tracker_replay_pending.jsonl").write_text(
+            json.dumps({
+                "job_id": "job_bad", "step": 100, "ckpt_snap": str(snap2),
+                "targets": [{"scenario": "ow_s1_tallbird", "seed": 1000014, "reason": "worst_fail", "attempts": 2}],
+                "campaign": {"experiment": "exp-rec", "run_key": "rec_bad", "run_name": "rec_bad", "shard": "overworld", "stage": "stage_a"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        fake_fail = subprocess.CompletedProcess(["record_replay"], 1, stdout="", stderr="failed")
+
+        def _fail_record(cmd, *a, **kw):
+            if any("record_replay" in str(x) for x in (cmd if isinstance(cmd, (list, tuple)) else [cmd])):
+                return fake_fail
+            return orig_sub_run(cmd, *a, **kw)
+
+        with _InProcessIngestTransport(ingest_app) as srv:
+            with patch("sim.train_monitor.reporter.subprocess.run", side_effect=_fail_record):
+                rep_bad = TrainingReporter(
+                    tracker_url=srv.url, token=TEST_TOKEN, out_dir=bad_m_dir,
+                    experiment="exp-rec", run_key="rec_bad",
+                    pool_options={"scripts_zip": str(self.root / "fake.zip")},
+                    auto_milestone_replays=True, heartbeat_interval=60.0,
+                )
+                rep_bad.finish(flush_timeout=3.0, replay_drain_timeout=3.0)
+        # Worker stayed alive, quarantined the exhausted target, and cleaned up unverified files!
+        self.assertTrue((bad_m_dir / "tracker_deadletter.jsonl").is_file())
+        self.assertFalse((out2 / "ow_s1_tallbird-1000014.dstreplay").exists())
 
     def test_f016_f017_f018_backfill_provenance_checkpoints_and_replays(self):
         run_dir = self.root / "hist_run"
