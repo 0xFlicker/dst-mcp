@@ -1307,6 +1307,26 @@ class EvaluationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ticks_per_step"):
                 MultiScenarioPool([p2, p6])
 
+    def test_configure_torch_fast_supports_legacy_and_modern_cuda_tf32_apis(self):
+        legacy_cuda = SimpleNamespace(matmul=SimpleNamespace(allow_tf32=False))
+        legacy_cudnn = SimpleNamespace(benchmark=False, allow_tf32=False)
+        with patch.object(torch.backends, "cuda", legacy_cuda), \
+                patch.object(torch.backends, "cudnn", legacy_cudnn), \
+                patch.object(torch.cuda, "is_bf16_supported", return_value=True):
+            self.assertTrue(configure_torch_fast(torch.device("cuda")))
+        self.assertTrue(legacy_cuda.matmul.allow_tf32)
+        self.assertTrue(legacy_cudnn.benchmark)
+        self.assertTrue(legacy_cudnn.allow_tf32)
+        modern_cuda = SimpleNamespace(matmul=SimpleNamespace(fp32_precision="ieee"))
+        modern_cudnn = SimpleNamespace(benchmark=False, conv=SimpleNamespace(fp32_precision="ieee"))
+        with patch.object(torch.backends, "cuda", modern_cuda), \
+                patch.object(torch.backends, "cudnn", modern_cudnn), \
+                patch.object(torch.cuda, "is_bf16_supported", return_value=False):
+            self.assertFalse(configure_torch_fast(torch.device("cuda")))
+        self.assertEqual(modern_cuda.matmul.fp32_precision, "tf32")
+        self.assertTrue(modern_cudnn.benchmark)
+        self.assertEqual(modern_cudnn.conv.fp32_precision, "tf32")
+
     def test_stage_preset_resolves_effective_shard_before_expanding(self):
         # F-009: --shard all --stage stage_a with pool_options={"shard": "caves"} expands only Caves Stage A.
         ckpt = self.root / "stage_eval.pt"

@@ -34,9 +34,16 @@ def _mps_bf16() -> bool:
 def configure_torch_fast(device: torch.device) -> bool:
     """Configure CUDA and return whether this device can autocast to BF16."""
     if device.type == "cuda":
-        torch.backends.cuda.matmul.fp32_precision = "tf32"
+        if hasattr(torch.backends.cuda.matmul, "fp32_precision"):
+            torch.backends.cuda.matmul.fp32_precision = "tf32"
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
-        torch.backends.cudnn.conv.fp32_precision = "tf32"
+        cudnn_conv = getattr(torch.backends.cudnn, "conv", None)
+        if cudnn_conv is not None and hasattr(cudnn_conv, "fp32_precision"):
+            cudnn_conv.fp32_precision = "tf32"
+        else:
+            torch.backends.cudnn.allow_tf32 = True
         return torch.cuda.is_bf16_supported()
     return device.type == "mps" and _mps_bf16()
 
