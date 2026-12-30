@@ -1152,12 +1152,24 @@ local function setup(plan)
             assert(inv:GetEquippedItem(item.components.equippable.equipslot) == item, "cannot equip "..name)
             if name == "lantern" and not item.components.machine:IsOn() then item.components.machine:TurnOn() end
         end
+        return item
     end
     for _,name in ipairs(plan.equipment) do
         if retained[name] then score.own(s, retained[name]) else grant(name, true) end
     end
     retained = {}
-    for _,name in ipairs(plan.items) do grant(name, false) end
+    -- Set up repeated supplies through their native stackable component.
+    -- Spawning a second entity for each extra twig or grass would retire it
+    -- again in the same GiveItem call.
+    local stacks = {}
+    for _,name in ipairs(plan.items) do
+        local stack = stacks[name]
+        if stack and not stack:IsFull() then
+            stack:SetStackSize(stack:StackSize() + 1)
+        else
+            stacks[name] = grant(name, false).components.stackable
+        end
+    end
 
     -- The optional persistent loadout must not change world spawn RNG.
     math.randomseed(plan.spawn_seed)
@@ -1648,6 +1660,59 @@ mod tests {
         assert!(labels[16 + env.view().entities.len() * 16..]
             .iter()
             .all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn starting_stacks_build_a_torch_across_warm_resets() {
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![OverworldSurvival];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        for _ in 0..2 {
+            for prefab in ["twigs", "cutgrass"] {
+                let supply = env
+                    .view()
+                    .inv
+                    .iter()
+                    .flatten()
+                    .find(|item| item.prefab == prefab)
+                    .unwrap();
+                assert_eq!(supply.count, 2);
+            }
+            let slot = env
+                .view()
+                .recipes
+                .iter()
+                .position(|r| r.name == "torch" && r.can_build)
+                .unwrap();
+            let craft = NativeAction {
+                verb: crate::NativeVerb::Craft as u8,
+                arg1: slot as u8,
+                ..NativeAction::default()
+            };
+            let mut total = env.step(craft).unwrap().0;
+            for _ in 0..30 {
+                if env
+                    .view()
+                    .inv
+                    .iter()
+                    .flatten()
+                    .any(|item| item.prefab == "torch")
+                {
+                    break;
+                }
+                total += env.step(NativeAction::default()).unwrap().0;
+            }
+            assert!(env
+                .view()
+                .inv
+                .iter()
+                .flatten()
+                .any(|item| item.prefab == "torch"));
+            assert!(total > 0.0, "craft reward {total}");
+            env.reset(Some(193)).unwrap();
+        }
     }
 
     #[test]
