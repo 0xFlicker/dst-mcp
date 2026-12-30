@@ -226,6 +226,77 @@ def _aux_loss(out, batch):
     return loss
 
 
+RISK_HORIZON_STEPS = 75  # 5 seconds at 15 Hz
+
+
+def compute_risk_targets(length: int, num_envs: int, completed, hp_step_dmg: np.ndarray,
+                         *, horizon: int = RISK_HORIZON_STEPS):
+    """Exact masked supervised targets for the zero-cheat Risk Advisor head."""
+    win_target = np.zeros((length, num_envs), dtype=np.float32)
+    win_valid = np.zeros((length, num_envs), dtype=np.bool_)
+    death_target = np.zeros((length, num_envs), dtype=np.float32)
+    death_valid = np.zeros((length, num_envs), dtype=np.bool_)
+    dmg_target = np.zeros((length, num_envs), dtype=np.float32)
+    dmg_valid = np.zeros((length, num_envs), dtype=np.bool_)
+    by_lane = defaultdict(list)
+    for t, i, _, _, _, outcome in completed:
+        by_lane[int(i)].append((int(t), outcome))
+    for i in range(num_envs):
+        start = 0
+        for end, outcome in by_lane.get(i, ()):
+            won = float(outcome in ("victory", "survived"))
+            died = outcome == "death"
+            win_target[start:end + 1, i] = won
+            win_valid[start:end + 1, i] = True
+            for t in range(start, end + 1):
+                death_target[t, i] = 1.0 if (died and (end - t) < horizon) else 0.0
+                death_valid[t, i] = True
+                dmg_end = min(end + 1, t + horizon)
+                dmg_target[t, i] = min(300.0, float(hp_step_dmg[t:dmg_end, i].sum())) / 150.0
+                dmg_valid[t, i] = True
+            start = end + 1
+        # Unfinished trailing episode: any step with a full observed survival window is valid.
+        safe_end = length - horizon
+        for t in range(start, safe_end + 1):
+            death_target[t, i] = 0.0
+            death_valid[t, i] = True
+            dmg_target[t, i] = min(300.0, float(hp_step_dmg[t:t + horizon, i].sum())) / 150.0
+            dmg_valid[t, i] = True
+    return dict(
+        risk_win_target=win_target, risk_win_valid=win_valid,
+        risk_death_target=death_target, risk_death_valid=death_valid,
+        risk_dmg_target=dmg_target, risk_dmg_valid=dmg_valid,
+    )
+
+
+def _risk_loss(out, batch):
+    def mean(loss, mask):
+        return (loss * mask).sum() / mask.sum().clamp_min(1)
+    valid = batch["valid"]
+    w_mask = valid & batch["risk_win_valid"]
+    d_mask = valid & batch["risk_death_valid"]
+    g_mask = valid & batch["risk_dmg_valid"]
+    loss = out["risk_win_logit"].new_zeros(())
+    if w_mask.any():
+        loss = loss + mean(
+            F.binary_cross_entropy_with_logits(out["risk_win_logit"], batch["risk_win_target"], reduction="none"),
+            w_mask,
+        )
+    if d_mask.any():
+        loss = loss + mean(
+            F.binary_cross_entropy_with_logits(
+                out["risk_death_5s_logit"], batch["risk_death_target"], reduction="none",
+            ),
+            d_mask,
+        )
+    if g_mask.any():
+        loss = loss + mean(
+            F.smooth_l1_loss(out["risk_dmg_norm"], batch["risk_dmg_target"], reduction="none", beta=0.25),
+            g_mask,
+        )
+    return loss
+
+
 class RolloutCollector:
     def __init__(self, pool: DstNativePool | MultiScenarioPool, model, cfg, curriculum):
         self.pool, self.model, self.cfg, self.curriculum = pool, model, cfg, curriculum
@@ -248,9 +319,11 @@ class RolloutCollector:
         model.eval()
         data = defaultdict(list)
         completed = []
+        hp_step_dmg = np.zeros((length, self.pool.num_envs), dtype=np.float32)
         weights = self.curriculum.weights(self.specs)
         for t in range(length):
             obs, ids, masks = client_tensors(self.batch, device)
+            cur_hp = np.round(self.batch[0][:, 5] * self.batch[0][:, 6] * 300.0)
             priv = _privileged(self.pool, device)
             with make_autocast(device, self.bf16):
                 out = model(obs, ids, masks, self.hx, priv_obs=priv, critic_hx=self.critic_hx,
@@ -259,6 +332,8 @@ class RolloutCollector:
             new_obs, new_ids, new_masks, rewards, dones = self.pool.step(action)
             if not np.isfinite(new_obs).all() or not np.isfinite(rewards).all():
                 raise ValueError("non-finite environment transition")
+            next_hp = np.round(new_obs[:, 5] * new_obs[:, 6] * 300.0)
+            hp_step_dmg[t] = np.where(dones == 0, np.maximum(0.0, cur_hp - next_hp), 0.0)
             for key, x in (("obs", obs), ("ids", ids), ("masks", masks), ("hx", self.hx),
                            ("critic_hx", self.critic_hx), ("prev_done", self.prev_done),
                            ("actions", out["actions"]), ("log_prob", out["log_prob"]),
@@ -282,6 +357,8 @@ class RolloutCollector:
                     outcome = (decode_terminal_outcome(int(outcomes[i])) if cfg.real_lua or outcomes is not None
                                else episode_outcome(self.specs[i], self.lengths[i], rewards[i],
                                                     real_lua=False, pool_options=cfg.pool_options))
+                    if outcome == "death":
+                        hp_step_dmg[t, i] = max(0.0, float(cur_hp[i]))
                     completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], outcome))
                     self.returns[i] = self.lengths[i] = 0
                     self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
@@ -293,6 +370,8 @@ class RolloutCollector:
             bootstrap = model.critic(obs, ids, _privileged(self.pool, device),
                                      self.critic_hx, self.prev_done)["value"]
         batch = {k: torch.stack(v) for k, v in data.items()}
+        for rk, rv in compute_risk_targets(length, self.pool.num_envs, completed, hp_step_dmg).items():
+            batch[rk] = torch.from_numpy(rv).to(device)
         inputs = (batch["rewards"], batch["dones"], batch["values"], bootstrap, cfg.gamma)
         adv, batch["returns"] = compute_gae(*inputs, cfg.gae_lambda)
         batch["adv"] = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-8)
@@ -384,25 +463,31 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
             entropy = sum(out[key] * rates[key + "_coef"] for key in ("ent_verb", "ent_move", "ent_arg"))
             actor_loss = -reduce(objective + entropy)
             aux = _aux_loss(out, mb) if model.config.aux_heads else actor_loss.new_zeros(())
+            risk = _risk_loss(out, mb)
             critic_loss = reduce(model.critic.loss(out, mb["returns"], reduction="none"))
             actor_opt.zero_grad(set_to_none=True)
             critic_opt.zero_grad(set_to_none=True)
-            (actor_loss + cfg.aux_coef * aux + critic_loss).backward()
+            (actor_loss + cfg.aux_coef * aux + risk + critic_loss).backward()
             for params in (model.actor_parameters(), model.critic.parameters()):
                 torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             actor_opt.step()
             critic_opt.step()
             model.actor.enforce_survival_bias_floor()
             logs.append(torch.stack([
-                actor_loss.detach().float(), critic_loss.detach(), aux.detach().float(), kl.float(),
+                actor_loss.detach().float(), critic_loss.detach(), aux.detach().float(),
+                risk.detach().float(), kl.float(),
                 *(reduce(out[k].detach()) for k in ("ent_verb", "ent_move", "ent_arg")),
                 reduce((ratio.detach() != clipped.detach()).float()),
+                reduce(out["p_win"].detach()), reduce(out["p_death_5s"].detach()),
+                reduce(out["expected_dmg_5s"].detach()),
             ]))
         if early_stop:
             break
     if not logs:
         raise RuntimeError(f"first on-policy minibatch exceeded target KL ({kl_value:g}). Check recurrent states")
-    names = ("actor_loss", "critic_loss", "aux_loss", "approx_kl", "ent_verb", "ent_move", "ent_arg", "clip_frac")
+    names = ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl",
+             "ent_verb", "ent_move", "ent_arg", "clip_frac",
+             "risk_p_win", "risk_p_death_5s", "risk_exp_dmg_5s")
     metrics = dict(zip(names, torch.stack(logs).mean(0).tolist(), strict=True))
     return dict(**rates, **metrics, early_stop=early_stop, last_kl=kl_value, minibatches=len(logs))
 

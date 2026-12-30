@@ -295,7 +295,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         hx, critic_hx = out["next_hx"], out["next_critic_hx"]
         actions = out["actions"].cpu().numpy()
         validate_actions(actions, masks)
-        keys = ["verb_logits", "log_prob", "entropy", "value", "verb_probs", "move_probs"]
+        keys = ["verb_logits", "log_prob", "entropy", "value", "verb_probs", "move_probs",
+                "p_win", "p_death_5s", "expected_dmg_5s"]
         metrics = {k: out[k].cpu().numpy() for k in keys}
         if not all(np.isfinite(v).all() for v in metrics.values()):
             raise ValueError("non-finite validation policy output")

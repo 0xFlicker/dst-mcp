@@ -29,7 +29,8 @@ def _probs(values, mask):
 
 
 def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
-                   entropy, log_prob, move_probs, verb_probs, tick=None):
+                   entropy, log_prob, move_probs, verb_probs, tick=None,
+                   p_win=None, p_death_5s=None, expected_dmg_5s=None):
     """Convert a single client observation + decision to the viewer's wire units."""
     if obs.shape != (OBS,) or ids.shape != (IDS,) or masks.shape != (MASKS,) or not np.isfinite(obs).all():
         raise ValueError("invalid native observation for telemetry")
@@ -38,6 +39,14 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
     policy = dict(reward=float(reward), cum_reward=float(cum_reward), value=float(value),
                   entropy=float(entropy), log_prob=float(log_prob),
                   move_probs=_probs(move_probs, masks[:9]), verb_probs=_probs(verb_probs, masks[9:18]))
+    risk_fields = {}
+    for key, val in (("p_win", p_win), ("p_death_5s", p_death_5s), ("expected_dmg_5s", expected_dmg_5s)):
+        if val is not None:
+            fval = float(val)
+            if not np.isfinite(fval):
+                raise ValueError(f"non-finite {key}")
+            policy[key] = fval
+            risk_fields[key] = fval
     rays = dict(clr8=obs[50:58].tolist(), light8=obs[58:66].tolist(), web8=obs[66:74].tolist())
     vision = dict(in_light=bool(obs[25]), light_val=float(obs[26]) * 2,
                   vis_radius=float(obs[27]) * 20, darkness_ticks=round(float(obs[28]) * 30),
@@ -71,7 +80,7 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
     return dict(type="step", tick=tick, step=step,
                 action=act, policy=policy, rays=rays, vision=vision, task=task,
                 masks=dict(**legal, arg_slots=slots), recipes=recipes, entities_obs=entities,
-                **act, **rays, **vision, **legal,
+                **act, **rays, **vision, **legal, **risk_fields,
                 **{k: policy[k] for k in ("reward", "cum_reward", "value", "entropy")})
 
 

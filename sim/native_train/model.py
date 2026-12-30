@@ -320,6 +320,9 @@ class DstNativeV1Actor(_ClientTrunk):
         self.arg2_q = nn.Linear(g + 2 * d, d)
         self.arg2_inv_k = nn.Linear(d, d)
         self.arg2_ent_k = nn.Linear(d, d)
+        # Zero-cheat client-only Tactical Risk Advisor head (runs on detached GRU context so
+        # supervised risk loss never perturbs PPO action gradients).
+        self.risk_head = nn.Sequential(nn.Linear(g, 64), nn.SiLU(), nn.Linear(64, 3))
         self.register_buffer("move_verbs", torch.tensor(MOVE_VERBS), persistent=False)
         self.register_buffer("stop_probs", (torch.arange(MOVES) == 0).float(), persistent=False)
 
@@ -366,6 +369,10 @@ class DstNativeV1Actor(_ClientTrunk):
         with torch.amp.autocast(ctx.device.type, enabled=False):
             logits = self.verb_head(ctx)
             ml, al, bl = self._pointer_logits(ctx, inv, ent, rec)
+            risk_raw = self.risk_head(ctx.detach().float())
+            p_win = risk_raw[..., 0].sigmoid()
+            p_death_5s = risk_raw[..., 1].sigmoid()
+            expected_dmg_5s = F.softplus(risk_raw[..., 2]) * 150.0
 
         def dist(x, mask, active=None):
             return masked_log_probs_and_entropy(x, mask, active, validate_inputs=validate_inputs)
@@ -414,11 +421,14 @@ class DstNativeV1Actor(_ClientTrunk):
                    log_prob=log_prob, entropy=hverb + hmove + harg,
                    ent_verb=hverb, ent_move=hmove, ent_arg=harg,
                    verb_logits=logits.float(), verb_probs=vp, move_active=moving,
-                   move_probs=torch.where(moving[:, None], mp[row, mi], self.stop_probs))
+                   move_probs=torch.where(moving[:, None], mp[row, mi], self.stop_probs),
+                   p_win=p_win, p_death_5s=p_death_5s, expected_dmg_5s=expected_dmg_5s)
         if return_factors:
             out.update(move_cond=mp, arg1_cond=ap, arg2_cond=bp)
         if return_features:
-            out.update(context=ctx, entity_tokens=ent)
+            out.update(context=ctx, entity_tokens=ent,
+                       risk_win_logit=risk_raw[..., 0], risk_death_5s_logit=risk_raw[..., 1],
+                       risk_dmg_norm=expected_dmg_5s / 150.0)
         out = {key: x.reshape(*shape, *x.shape[1:]) for key, x in out.items()}
         out["next_hx"] = next_hx
         return out
@@ -532,14 +542,16 @@ class DstNativeV1ActorCritic(nn.Module):
     def act_and_evaluate(self, obs, ids, masks, hx=None, actions=None, deterministic=False,
                          *, priv_obs=None, critic_hx=None, done_mask=None, validate_inputs=True):
         aux = self.training and bool(self.aux_heads)
+        need_features = self.training
         out = self.actor(obs, ids, masks, hx, actions, deterministic, done_mask, validate_inputs,
-                         return_features=aux)
-        if aux:
+                         return_features=need_features)
+        if need_features:
             context, entities = out.pop("context"), out.pop("entity_tokens")
-            with torch.amp.autocast(context.device.type, enabled=False):
-                for name, head in self.aux_heads.items():
-                    x = context if name == "incoming_hit" else entities
-                    out[name] = head(x).squeeze(-1)
+            if aux:
+                with torch.amp.autocast(context.device.type, enabled=False):
+                    for name, head in self.aux_heads.items():
+                        x = context if name == "incoming_hit" else entities
+                        out[name] = head(x).squeeze(-1)
         critic = self.critic(obs, ids, priv_obs, critic_hx, done_mask)
         out.update(value=critic["value"], value_logits=critic["value_logits"],
                    next_critic_hx=critic["next_hx"])

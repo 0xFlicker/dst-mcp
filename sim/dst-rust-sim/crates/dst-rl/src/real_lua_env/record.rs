@@ -47,6 +47,12 @@ struct Response {
     log_prob: f32,
     move_probs: [f32; 9],
     verb_probs: [f32; 9],
+    #[serde(default)]
+    p_win: Option<f32>,
+    #[serde(default)]
+    p_death_5s: Option<f32>,
+    #[serde(default)]
+    expected_dmg_5s: Option<f32>,
 }
 
 const MAX_REPLY: u64 = 64 * 1024;
@@ -216,9 +222,23 @@ impl RecordPolicy {
             snap.action_probs_top4 = probs;
             writer.push_frame(&frame)?;
             writer.push_frame(&intermediate.ok_or("missing intermediate tick")?)?;
-            row["policy"] = json!({"reward":reward,"cum_reward":total,"value":reply.value,
+            let mut policy = json!({"reward":reward,"cum_reward":total,"value":reply.value,
                 "entropy":reply.entropy,"log_prob":reply.log_prob,"move_probs":reply.move_probs,
                 "verb_probs":reply.verb_probs});
+            for (k, v) in [
+                ("p_win", reply.p_win),
+                ("p_death_5s", reply.p_death_5s),
+                ("expected_dmg_5s", reply.expected_dmg_5s),
+            ] {
+                if let Some(val) = v {
+                    if !val.is_finite() {
+                        return Err(format!("non-finite policy {k}").into());
+                    }
+                    policy[k] = json!(val);
+                    row[k] = json!(val);
+                }
+            }
+            row["policy"] = policy;
             for key in ["reward", "cum_reward", "value", "entropy"] {
                 row[key] = row["policy"][key].clone();
             }

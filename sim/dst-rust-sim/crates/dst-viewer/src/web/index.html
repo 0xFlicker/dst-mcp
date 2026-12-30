@@ -326,6 +326,7 @@
       <div id="equipWrap"></div><div id="recipes"></div>
     </div>
     <div class="card" id="policy"><h2>Native action <span id="rtt"></span></h2>
+      <div id="risk"></div>
       <div id="verbs" class="pill-group"></div><div id="queue"></div>
     </div>
 
@@ -1553,6 +1554,16 @@
         ctx.stroke();
       }
 
+      if (obs?.is_designated_target) {
+        ctx.save();
+        ctx.strokeStyle = '#ffd166';
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(rPx, 14) + 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
       const spr = getSprite(ent.prefab);
       const hasIcon = Boolean(spr && spr.complete && spr.naturalWidth > 0);
       const entWorldSpan = Math.max(2.1, (ent.phys_radius || 0.5) * 3.1);
@@ -2039,6 +2050,37 @@
       'ms · ObsDelay ' +
       (rl.obs_delay_ticks ?? h?.obs_delay_ticks ?? '—') +
       't';
+    const taskModes = ['FightClear', 'StandGround', 'EvadeEscape', 'ForageSurvive', 'TargetMobs'];
+    const modeIdx = rl.task?.mode;
+    const modeTag =
+      modeIdx != null && taskModes[modeIdx]
+        ? '<span class="tag-pill ' +
+          (modeIdx === 2 ? 'eval' : modeIdx === 4 ? 'equip' : '') +
+          '">' +
+          taskModes[modeIdx] +
+          '</span>'
+        : '';
+    const hasRisk = rl.p_win != null || rl.p_death_5s != null || rl.expected_dmg_5s != null;
+    if (modeTag || hasRisk) {
+      let riskHtml = modeTag ? '<div class="pill-group" style="margin-bottom:4px">' + modeTag : '';
+      if (rl.p_death_5s != null && rl.p_death_5s >= 0.55) {
+        riskHtml += '<span class="tag-pill" style="background:#5a1922;color:#ff9aa2;border-color:#ff5b62">EVADE ADVISED</span>';
+      }
+      if (modeTag) riskHtml += '</div>';
+      if (rl.p_win != null) {
+        riskHtml += bar('P(win)', fmtNum(rl.p_win * 100, 1) + '%', clamp(rl.p_win), '#52e3a4');
+      }
+      if (rl.p_death_5s != null) {
+        const dCol = rl.p_death_5s >= 0.55 ? '#ff5b62' : rl.p_death_5s >= 0.30 ? '#ffae67' : '#65d6ac';
+        riskHtml += bar('P(death 5s)', fmtNum(rl.p_death_5s * 100, 1) + '%', clamp(rl.p_death_5s), dCol);
+      }
+      if (rl.expected_dmg_5s != null) {
+        riskHtml += bar('E[dmg 5s]', fmtNum(rl.expected_dmg_5s, 1) + ' HP', clamp(rl.expected_dmg_5s / 150), '#ffae67');
+      }
+      $('risk').innerHTML = riskHtml;
+    } else {
+      $('risk').innerHTML = '';
+    }
     const mask = rl.verb_mask,
       counts = rl.legal_counts ?? rl.verb_legal_counts;
     $('verbs').innerHTML = verbs
@@ -2076,10 +2118,12 @@
   }
 
   const metrics = [
-    ['reward', '#65d6ac'],
-    ['cum_reward', '#ffcf70'],
-    ['value', '#7db6ff'],
-    ['entropy', '#ce96ff'],
+    ['reward', '#65d6ac', null],
+    ['cum_reward', '#ffcf70', null],
+    ['value', '#7db6ff', null],
+    ['entropy', '#ce96ff', null],
+    ['p_win', '#52e3a4', [0, 1]],
+    ['p_death_5s', '#ff5b62', [0, 1]],
   ];
   function sparkline(rl) {
     if (!state.summary?.length) return;
@@ -2088,19 +2132,24 @@
       h = c.clientHeight;
     if (!w || !h) return;
     const x = (t) => (w * (t - state.minTick)) / Math.max(1, state.maxTick - state.minTick);
+    const activeMetrics = metrics.filter(([key]) =>
+      state.summary.some((row) => Number.isFinite(row[key]))
+    );
     if (!state.plot || state.plot.width !== w) {
       const plot = (state.plot = document.createElement('canvas'));
       plot.width = c.width = w;
       plot.height = c.height = h;
       const g = plot.getContext('2d');
-      metrics.forEach(([key, color]) => {
-        let lo = Infinity,
-          hi = -Infinity;
-        for (const row of state.summary)
-          if (Number.isFinite(row[key])) {
-            lo = Math.min(lo, row[key]);
-            hi = Math.max(hi, row[key]);
-          }
+      activeMetrics.forEach(([key, color, bounds]) => {
+        let lo = bounds ? bounds[0] : Infinity,
+          hi = bounds ? bounds[1] : -Infinity;
+        if (!bounds) {
+          for (const row of state.summary)
+            if (Number.isFinite(row[key])) {
+              lo = Math.min(lo, row[key]);
+              hi = Math.max(hi, row[key]);
+            }
+        }
         g.strokeStyle = color;
         g.beginPath();
         for (const row of state.summary)
@@ -2110,7 +2159,7 @@
         g.stroke();
       });
     }
-    $('series').innerHTML = metrics
+    $('series').innerHTML = activeMetrics
       .map(([k, color]) => '<span style="color:' + color + '">' + k + ' ' + fmtNum(rl?.[k], 2) + '</span>')
       .join('');
     const g = c.getContext('2d');

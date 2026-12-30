@@ -27,8 +27,8 @@ from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConf
                     klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
                     make_adam_fast, make_autocast, masked_log_probs_and_entropy,
                     save_checkpoint, symexp, symlog)
-from .ppo import (Curriculum, PPOConfig, RolloutCollector, _make_pool, checkpoint_score, compute_gae, ppo_update,
-                  recurrent_minibatches, schedule, train_ppo)
+from .ppo import (Curriculum, PPOConfig, RolloutCollector, _make_pool, checkpoint_score, compute_gae,
+                  compute_risk_targets, ppo_update, recurrent_minibatches, schedule, train_ppo)
 from .replay_io import export_episode_telemetry, telemetry_step
 
 SMALL = ModelConfig(d_model=32, n_layers=1, n_heads=4, gru_dim=48,
@@ -379,6 +379,15 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(result["hp_frac"].shape, (3, 32))
         self.assertIn("windup_next", result)
         self.assertIn("incoming_hit", result)
+        # Risk Advisor head runs on detached GRU context: zero gradient into actor trunk/verb head.
+        model.zero_grad(set_to_none=True)
+        (result["p_win"].sum() + result["p_death_5s"].sum() + result["expected_dmg_5s"].sum()).backward(
+            retain_graph=True
+        )
+        self.assertGreater(model.actor.risk_head[0].weight.grad.norm().item(), 0)
+        self.assertIsNone(model.actor.verb_head.weight.grad)
+        self.assertIsNone(model.actor.gru.weight_ih_l0.grad)
+        model.zero_grad(set_to_none=True)
         result["log_prob"].sum().backward()
         self.assertIsNone(priv.grad)
         self.assertTrue(all(p.grad is None for p in model.critic.parameters()))
@@ -392,6 +401,27 @@ class PolicyTests(unittest.TestCase):
         torch.testing.assert_close(without["value"], zero["value"])
         with self.assertRaises(ValueError):
             model.critic(*self.batch[:2], priv_obs=torch.zeros(3, 527))
+
+    def test_risk_advisor_targets_respect_horizon_and_episode_boundaries(self):
+        # Lane 0: death at step 4 (horizon=3 -> steps 2,3,4 have death=1; steps 0,1 have death=0),
+        # then unfinished tail steps 5..9 (only steps 5..7 have full 3-step survival window).
+        # Lane 1: victory at step 2, then unfinished tail steps 3..9.
+        dmg = np.zeros((10, 2), dtype=np.float32)
+        dmg[:, 0] = [5, 10, 15, 20, 50, 0, 10, 0, 30, 0]
+        dmg[:, 1] = [0, 25, 0, 5, 5, 5, 0, 0, 0, 0]
+        completed = [(4, 0, 1, 5, -3.0, "death"), (2, 1, 2, 3, 4.0, "victory")]
+        t = compute_risk_targets(10, 2, completed, dmg, horizon=3)
+        self.assertTrue(t["risk_win_valid"][:5, 0].all())
+        self.assertFalse(t["risk_win_valid"][5:, 0].any())
+        self.assertEqual(t["risk_win_target"][:5, 0].tolist(), [0., 0., 0., 0., 0.])
+        self.assertEqual(t["risk_win_target"][:3, 1].tolist(), [1., 1., 1.])
+        self.assertEqual(t["risk_death_target"][:5, 0].tolist(), [0., 0., 1., 1., 1.])
+        # Step 4 death dmg must not leak into step 5 tail; step 8,9 lack full 3-step future window.
+        self.assertTrue(t["risk_death_valid"][:8, 0].all())
+        self.assertFalse(t["risk_death_valid"][8:, 0].any())
+        self.assertAlmostEqual(float(t["risk_dmg_target"][2, 0]), (15 + 20 + 50) / 150.0, places=5)
+        self.assertAlmostEqual(float(t["risk_dmg_target"][5, 0]), (0 + 10 + 0) / 150.0, places=5)
+        self.assertAlmostEqual(float(t["risk_dmg_target"][0, 1]), 25 / 150.0, places=5)
 
 
 class RecurrentValueTests(unittest.TestCase):

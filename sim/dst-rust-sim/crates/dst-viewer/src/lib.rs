@@ -2110,5 +2110,65 @@ mod tests {
         assert!(html.contains("id=\"optRays\">Rays"));
         assert!(html.contains("baseLandTid"));
         assert!(html.contains("liveGuids.has(ob.id)"));
+        assert!(html.contains("id=\"risk\""));
+        assert!(html.contains("EVADE ADVISED"));
+        assert!(html.contains("is_designated_target"));
+    }
+
+    #[test]
+    fn viewer_exposes_risk_advisor_and_designated_target_fields() {
+        let root = unique_tmp("risk_advisor_hud");
+        std::fs::create_dir_all(&root).unwrap();
+        let replay = root.join("risk.dstreplay");
+        let meta = ReplayMetadata {
+            recording_id: Some("rec-risk".into()),
+            ..Default::default()
+        };
+        let mut w = ReplayWriter::create(&replay, meta, ReplayStaticWorld::default()).unwrap();
+        w.push_frame(&ReplayFrame {
+            tick: 0,
+            sim_t: 0.0,
+            entities: vec![EntitySnap {
+                guid: Guid(77),
+                prefab: "beefalo".into(),
+                slot: Some(0),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        w.finish().unwrap();
+        let side = replay.with_extension("rl.jsonl");
+        let header = serde_json::json!({
+            "type": "header", "schema": "dst_native_v1_telemetry",
+            "version": 1, "recording_id": "rec-risk"
+        });
+        let row0 = serde_json::json!({
+            "type": "step", "step": 0, "tick": 0,
+            "reward": 0.0, "cum_reward": 0.0, "value": 1.2, "entropy": 0.4,
+            "p_win": 0.82, "p_death_5s": 0.61, "expected_dmg_5s": 42.5,
+            "task": {"mode": 4, "waypoint_active": false},
+            "entities_obs": [{"guid": 77, "slot": 0, "is_designated_target": true}]
+        });
+        std::fs::write(&side, format!("{header}\n{row0}\n")).unwrap();
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: replay,
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        })
+        .unwrap();
+        let (st, sum_body) = dispatch_get(&srv, "/api/telemetry_summary", "127.0.0.1");
+        assert_eq!(st, 200);
+        let sum: serde_json::Value = serde_json::from_slice(&sum_body).unwrap();
+        assert_eq!(sum["rows"][0]["p_win"], 0.82);
+        assert_eq!(sum["rows"][0]["p_death_5s"], 0.61);
+        assert_eq!(sum["rows"][0]["expected_dmg_5s"], 42.5);
+        let (st2, f_body) = dispatch_get(&srv, "/api/frame?tick=0", "127.0.0.1");
+        assert_eq!(st2, 200);
+        let frame: serde_json::Value = serde_json::from_slice(&f_body).unwrap();
+        assert_eq!(frame["rl_telemetry"]["task"]["mode"], 4);
+        assert_eq!(frame["rl_telemetry"]["entities_obs"][0]["is_designated_target"], true);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

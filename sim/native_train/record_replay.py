@@ -105,7 +105,10 @@ def record(args, model, state, scenario):
             out = model.actor(obs, ids, masks, hx=hx, deterministic=True)
             hx = out["next_hx"]
             response = dict(zip(("move_dir", "verb", "arg1", "arg2"), out["actions"][0].tolist()))
-            response.update({k: out[k][0].tolist() for k in ("entropy", "log_prob", "move_probs", "verb_probs")})
+            response.update({k: out[k][0].tolist() for k in (
+                "entropy", "log_prob", "move_probs", "verb_probs",
+                "p_win", "p_death_5s", "expected_dmg_5s",
+            )})
             response["value"] = None
             if args.critic:
                 critic = model.critic(obs, ids, hx=critic_hx)

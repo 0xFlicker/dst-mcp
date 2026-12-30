@@ -123,6 +123,14 @@ pub struct RlTelemetryStep {
     pub cum_reward: f64,
     pub value: Option<f64>,
     pub entropy: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_win: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p_death_5s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_dmg_5s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<serde_json::Value>,
     pub darkness_ticks: Option<u32>,
     pub vis_radius: Option<f32>,
     pub in_light: Option<bool>,
@@ -182,6 +190,8 @@ pub struct EntityObservation {
     pub guid: Option<u64>,
     pub effect_radius: Option<f32>,
     pub is_aggroed: Option<bool>,
+    #[serde(default)]
+    pub is_designated_target: bool,
     pub anim_progress: Option<f32>,
     pub dx: Option<f32>,
     pub dz: Option<f32>,
@@ -927,11 +937,23 @@ fn handle_request(
                 .steps
                 .values()
                 .map(|s| {
-                    serde_json::json!({
+                    let mut row = serde_json::json!({
                         "tick":s.tick,"step":s.step,"reward":s.reward,"cum_reward":s.cum_reward,
                         "value":s.value,"entropy":s.entropy,"darkness_ticks":s.darkness_ticks,
                         "pending_rpc_cnt":s.pending_rpcs.as_ref().map(Vec::len),"verb":s.verb,"move_dir":s.move_dir
-                    })
+                    });
+                    if let Some(obj) = row.as_object_mut() {
+                        if let Some(v) = s.p_win {
+                            obj.insert("p_win".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = s.p_death_5s {
+                            obj.insert("p_death_5s".into(), serde_json::json!(v));
+                        }
+                        if let Some(v) = s.expected_dmg_5s {
+                            obj.insert("expected_dmg_5s".into(), serde_json::json!(v));
+                        }
+                    }
+                    row
                 })
                 .collect();
             HttpResponse::ok_json(
