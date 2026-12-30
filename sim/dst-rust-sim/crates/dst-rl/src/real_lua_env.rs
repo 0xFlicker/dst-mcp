@@ -1531,6 +1531,12 @@ local function mob(state, index)
         m:setcharged(true)
     elseif modifier == "shadow_monkey" then
         m:PushEvent("ms_forcenightmarestate", { duration = 300 })
+    elseif modifier == "asleep" and m.components.sleeper then
+        assert(stance ~= "hostile", "asleep modifier cannot be combined with hostile stance")
+        m.components.sleeper:GoToSleep()
+        if m.sg and m.sg:HasState("sleeping") then
+            m.sg:GoToState("sleeping")
+        end
     end
     local c = m.components
     -- The initial cooldown is relative to episode zero. Lua's scheduler
@@ -4431,5 +4437,168 @@ mod tests {
                 assert_eq!(mush_raw, 0, "burning mushgnome must not drop raw moon_cap");
             }
         }
+    }
+
+    #[test]
+    fn non_charged_voltgoat_sleeps_at_night_until_attacked() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::OwS1Voltgoat];
+        let mut env = RealLuaEnv::new(a, 1).unwrap();
+        let mut saw_sleeping_night = false;
+        let mut saw_charged_day = false;
+        for seed in 1u64..60 {
+            env.reset(Some(seed)).unwrap();
+            let (is_charged, is_night, is_asleep, sg_name, gx0, gz0): (
+                bool,
+                bool,
+                bool,
+                String,
+                f32,
+                f32,
+            ) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local g = s.mobs[1].ent
+                    local gx, _, gz = g.Transform:GetWorldPosition()
+                    return g:HasTag("charged"),
+                        TheWorld.state.isnight == true,
+                        g.components.sleeper ~= nil and g.components.sleeper:IsAsleep() == true,
+                        g.sg and g.sg.currentstate and g.sg.currentstate.name or "",
+                        gx, gz
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+
+            if is_charged {
+                assert!(!is_night, "charged voltgoat should default to daytime");
+                assert!(!is_asleep, "charged voltgoat must start awake and hostile");
+                assert!(
+                    env.view()
+                        .inv
+                        .iter()
+                        .flatten()
+                        .any(|it| it.prefab == "eyebrellahat"),
+                    "charged voltgoat must grant insulated headgear"
+                );
+                saw_charged_day = true;
+            } else {
+                assert!(
+                    is_night,
+                    "non-charged voltgoat must spawn at night for melee initiation"
+                );
+                assert!(is_asleep, "non-charged voltgoat must spawn asleep");
+                assert_eq!(sg_name, "sleeping");
+                assert_eq!(env.view().player.task.mode, TaskMode::TargetMobs);
+                assert!(
+                    env.view()
+                        .entities
+                        .iter()
+                        .any(|e| e.prefab == "lightninggoat" && e.is_designated_target),
+                    "Wilson's light must illuminate the sleeping designated-target voltgoat at tick 0"
+                );
+                if !saw_sleeping_night {
+                    // Place Wilson right next to the sleeping goat under his lantern and step
+                    // past sleeper.testperiod (~4.5s = 70 RL steps) to confirm it stays asleep
+                    // instead of waking or sprinting away.
+                    env.sim
+                        .host()
+                        .lua()
+                        .load(
+                            r#"
+                            local s = ...
+                            local g = s.mobs[1].ent
+                            local gx, _, gz = g.Transform:GetWorldPosition()
+                            s.player.Physics:Teleport(gx + 1.5, 0, gz)
+                        "#,
+                        )
+                        .call::<()>(&env.state)
+                        .unwrap();
+                    for _ in 0..75 {
+                        env.step(NativeAction::default()).unwrap();
+                    }
+                    let (still_asleep, gx1, gz1): (bool, f32, f32) = env
+                        .sim
+                        .host()
+                        .lua()
+                        .load(
+                            r#"
+                            local s = ...
+                            local g = s.mobs[1].ent
+                            local gx, _, gz = g.Transform:GetWorldPosition()
+                            return g.components.sleeper:IsAsleep() == true, gx, gz
+                        "#,
+                        )
+                        .call(&env.state)
+                        .unwrap();
+                    assert!(
+                        still_asleep,
+                        "sleeping voltgoat must stay asleep at night when Wilson walks up with light"
+                    );
+                    assert!(
+                        (gx1 - gx0).hypot(gz1 - gz0) < 0.1,
+                        "sleeping voltgoat must not flee before being struck"
+                    );
+
+                    // Strike the sleeping goat: it must wake up and aggro Wilson.
+                    let (awake_after_hit, targets_wilson): (bool, bool) = env
+                        .sim
+                        .host()
+                        .lua()
+                        .load(
+                            r#"
+                            local s = ...
+                            local g = s.mobs[1].ent
+                            g.components.combat:GetAttacked(s.player, 34)
+                            return g.components.sleeper:IsAsleep() == false,
+                                g.components.combat.target == s.player
+                        "#,
+                        )
+                        .call(&env.state)
+                        .unwrap();
+                    assert!(awake_after_hit, "attacking sleeping voltgoat must wake it");
+                    assert!(
+                        targets_wilson,
+                        "attacking sleeping voltgoat must aggro it onto Wilson for melee combat"
+                    );
+                    // Step through the wake animation (`sleep_pst`, 56f) and confirm it remains aggroed.
+                    for _ in 0..40 {
+                        env.step(NativeAction::default()).unwrap();
+                    }
+                    let still_targeting: bool = env
+                        .sim
+                        .host()
+                        .lua()
+                        .load(
+                            r#"
+                            local s = ...
+                            local g = s.mobs[1].ent
+                            return g:IsValid() and g.components.combat.target == s.player
+                        "#,
+                        )
+                        .call(&env.state)
+                        .unwrap();
+                    assert!(
+                        still_targeting,
+                        "woken voltgoat must remain aggroed on Wilson after sleep_pst"
+                    );
+                    saw_sleeping_night = true;
+                }
+            }
+            if saw_sleeping_night && saw_charged_day {
+                break;
+            }
+        }
+        assert!(
+            saw_sleeping_night,
+            "expected non-charged night sleeping voltgoat draw"
+        );
+        assert!(saw_charged_day, "expected charged daytime voltgoat draw");
     }
 }

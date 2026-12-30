@@ -3278,8 +3278,9 @@ pub(crate) fn populate_default_gameplay_anims(
             ("walk_pst", 9),
         ]),
         ("lightning_goat", &[
-            ("atk", 30), ("death", 43), ("hit", 17), ("taunt", 78), ("taunt_pre", 12), ("taunt_pst", 12),
-            ("walk", 17), ("walk_pre", 7), ("walk_pst", 14),
+            ("atk", 30), ("death", 43), ("death_2", 43), ("hit", 17), ("sleep_loop", 56),
+            ("sleep_pre", 79), ("sleep_pst", 56), ("taunt", 78), ("taunt_pre", 12),
+            ("taunt_pst", 12), ("walk", 17), ("walk_pre", 7), ("walk_pst", 14),
         ]),
         ("manrabbit", &[
             ("atk", 34), ("death", 31), ("eat", 48), ("hit", 10), ("idle_angry", 49), ("run_loop", 10),

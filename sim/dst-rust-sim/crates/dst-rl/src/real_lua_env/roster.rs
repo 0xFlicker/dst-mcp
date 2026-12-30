@@ -390,6 +390,7 @@ pub(super) enum MobModifier {
     Werepig,
     ChargedGoat,
     ShadowMonkey,
+    Asleep,
 }
 
 impl MobModifier {
@@ -399,6 +400,7 @@ impl MobModifier {
             Self::Werepig => "werepig",
             Self::ChargedGoat => "charged_goat",
             Self::ShadowMonkey => "shadow_monkey",
+            Self::Asleep => "asleep",
         }
     }
 }
@@ -1061,8 +1063,15 @@ impl EpisodePlan {
             OwS1Voltgoat => {
                 tier = KitTier::T2MidSurface;
                 if rng.gen_bool(0.55) {
+                    // Non-charged Volt Goats flee at 8.0 u/s during day/dusk (faster
+                    // than Wilson even with a walking cane); melee fights initiate at
+                    // night while the herd sleeps under Wilson's light.
+                    plan.phase = "night";
+                    opts.dark_need_light = true;
                     plan.mode = TaskMode::TargetMobs;
-                    plan.mobs = vec![MobPlan::neutral_goal("lightninggoat").with_dist(8.5)];
+                    plan.mobs = vec![MobPlan::neutral_goal("lightninggoat")
+                        .with_modifier(MobModifier::Asleep)
+                        .with_dist(7.5)];
                 } else {
                     opts.force_insulated_head = true;
                     plan.mobs = vec![MobPlan::hostile("lightninggoat")

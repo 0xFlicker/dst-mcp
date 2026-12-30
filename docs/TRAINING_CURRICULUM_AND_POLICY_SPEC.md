@@ -115,7 +115,7 @@ Organized into **3 curriculum stages** (all using realistic randomized kits & re
 | `ow_s1_shadow_surface` | 1× `crawlinghorror` *or* `terrorbeak` (`sanity=10`, day/night) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` (optional `panflute` trap) | `>= 2` hits/teleport (pre-hit + dodge + post-whiff); **extreme penalty for Pan Flute on shadows**. |
 | `ow_s1_marotter` | 1× `otter` (Marotter, coast arch `2`) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` | Coastline kiting without getting pinned on water edge. |
 | `ow_s1_catcoon_frog_bee` | 1× `catcoon` *or* `frog` *or* `killerbee` / `bee` *or* `butterfly` | `TargetMobs` / `FightClear` | `T0_BARE` / `T1_EARLY` | Fast small-mob timing, frog item-drop recovery, butterfly opportunistic catch. |
-| `ow_s1_voltgoat` | 1× `lightninggoat` (calm `TargetMobs`, or charged with insulated gear) | `TargetMobs` / `FightClear` | `T2_MID_SURFACE` | Bait horn charge, 2-hit kite. |
+| `ow_s1_voltgoat` | 1× `lightninggoat` (non-charged **sleeping at night** under Wilson's light for melee initiation, `TargetMobs`; or charged hostile with insulated headgear) | `TargetMobs` / `FightClear` | `T2_MID_SURFACE` | Approach sleeping goat under own light, wake & aggro in melee, 2-hit kite (or fight charged goat with insulated gear). |
 
 #### Stage B — Realistic Packs, Bystanders, Lighting, Gear Stress & Mode Switching
 | Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
