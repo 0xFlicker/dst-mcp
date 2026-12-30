@@ -4,6 +4,7 @@
 use crate::bootstrap::boot_world_runtime;
 use crate::config::{PhysicsBackendKind, SimConfig, SimPopulationMode, WorldInput};
 use crate::error::SimError;
+pub use crate::replay_bridge::FrameReplayExtras;
 use crate::replay_bridge::{build_static_world, capture_frame, classify_event_kind, shard_to_replay};
 use crate::rpc::{RpcHandlers, SimRpc, SimRpcQueue};
 use dst_anim::AnimCatalog;
@@ -12,7 +13,7 @@ use dst_core::{
 };
 use dst_lua::{ClientUserRecord, DstLuaHost, HostState, ScriptsArchive};
 use dst_physics::{ContactEvent, FastDstPhysics, PhysicsBackend};
-use dst_replay::{ReplayEvent, ReplayFrame, ReplayMetadata, ReplayWriter, TileDelta};
+use dst_replay::{EventKind, ReplayEvent, ReplayFrame, ReplayMetadata, ReplayWriter, TileDelta};
 use dst_world::{
     load_dst_save, load_world, GroundCreep, HydratedEntity, LoadedWorld, PopulationMode,
     RoadManager, ShardKind, TopologyGraph, WorldMap, WorldSource,
@@ -341,6 +342,8 @@ pub struct Simulation {
     rpc_queue: SimRpcQueue,
     rpc_handlers: RpcHandlers,
     recorder: Option<ReplayWriter>,
+    next_frame_extras: RefCell<FrameReplayExtras>,
+    rpc_events: Vec<ReplayEvent>,
     player_guid: Option<Guid>,
     summary: WorldSummary,
     hydrated_entities: Vec<HydratedEntity>,
@@ -516,6 +519,8 @@ impl Simulation {
             rpc_queue: SimRpcQueue::new(),
             rpc_handlers,
             recorder,
+            next_frame_extras: RefCell::default(),
+            rpc_events: Vec::new(),
             player_guid: None,
             summary,
             hydrated_entities,
@@ -626,7 +631,9 @@ impl Simulation {
                 let st = self.host.state().borrow();
                 self.recorder_tile_tracker.peek_deltas(&st.map)
             };
-            let frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
+            let mut frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
+            std::mem::take(self.next_frame_extras.get_mut()).apply(&mut frame);
+            frame.events.append(&mut self.rpc_events);
             if let Some(ref mut writer) = self.recorder {
                 writer.push_frame(&frame)?;
                 let st = self.host.state().borrow();
@@ -716,8 +723,46 @@ impl Simulation {
         Ok((to_wake.len(), to_sleep.len()))
     }
 
+    /// Replace telemetry for the next recorded tick (or next manual capture without a writer).
+    pub fn set_next_frame_extras(&mut self, extras: FrameReplayExtras) {
+        *self.next_frame_extras.get_mut() = extras;
+    }
+
+    fn record_rpc(&mut self, kind: EventKind, rpc: &SimRpc) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let (name, target) = match rpc {
+            SimRpc::EvalLua(_) => return, // Scenario scripts are not client RPCs.
+            SimRpc::DirectWalking { .. } => ("DirectWalking", None),
+            SimRpc::StopWalking => ("StopWalking", None),
+            SimRpc::LeftClick { target, .. } => ("LeftClick", *target),
+            SimRpc::RightClick { target, .. } => ("RightClick", *target),
+            SimRpc::AttackButton { target, .. } => ("AttackButton", *target),
+            SimRpc::UseItemFromInvTile { item, .. } => ("UseItemFromInvTile", Some(*item)),
+            SimRpc::DropItemFromInvTile { item, .. } => ("DropItemFromInvTile", Some(*item)),
+            SimRpc::ControllerUseItemOnItemFromInvTile { item, .. } => {
+                ("ControllerUseItemOnItemFromInvTile", Some(*item))
+            }
+            SimRpc::ControllerUseItemOnSceneFromInvTile { target, .. } => {
+                ("ControllerUseItemOnSceneFromInvTile", Some(*target))
+            }
+            SimRpc::MakeRecipeFromMenu { .. } => ("MakeRecipeFromMenu", None),
+        };
+        self.rpc_events.push(ReplayEvent {
+            tick: self.tick() as u32,
+            sim_t: self.sim_time(),
+            kind,
+            actor: self.player_guid,
+            target,
+            detail: name.to_owned(),
+            ..Default::default()
+        });
+    }
+
     /// Enqueues a client RPC for delivery at `deliver_tick` (enforcing FIFO monotonicity).
     pub fn enqueue_rpc(&mut self, deliver_tick: u64, rpc: SimRpc) -> u64 {
+        self.record_rpc(EventKind::RpcQueued, &rpc);
         self.rpc_queue.push(deliver_tick, rpc)
     }
 
@@ -790,6 +835,7 @@ impl Simulation {
                 h.craft.call::<()>((pg.0, recipe_name.as_str()))?;
             }
         }
+        self.record_rpc(EventKind::RpcDelivered, rpc);
         Ok(())
     }
 
@@ -818,7 +864,11 @@ impl Simulation {
             out.push(ReplayEvent {
                 tick,
                 sim_t,
-                kind: classify_event_kind(&ev),
+                kind: if ev == "death" && guid != 0 && Some(Guid(guid)) != self.player_guid {
+                    EventKind::Kill
+                } else {
+                    classify_event_kind(&ev)
+                },
                 actor: if guid > 0 { Some(Guid(guid)) } else { None },
                 target: None,
                 value: 0.0,
@@ -867,7 +917,10 @@ impl Simulation {
             (st.clock.tick as u32, st.clock.time(), deltas)
         };
         let events = self.drain_lua_traced_events(tick, sim_t)?;
-        let frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
+        let mut frame = capture_frame(&self.host, self.player_guid, events, tile_deltas)?;
+        if self.recorder.is_none() {
+            self.next_frame_extras.take().apply(&mut frame);
+        }
         let st = self.host.state().borrow();
         self.manual_tile_tracker.borrow_mut().commit(&st.map);
         Ok(frame)
