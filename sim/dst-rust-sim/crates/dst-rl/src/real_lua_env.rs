@@ -4182,4 +4182,62 @@ mod tests {
             env.step(NativeAction::default()).unwrap();
         }
     }
+
+    #[test]
+    fn offline_hound_eat_pre_reaches_frame_16_action_before_animover() {
+        // Build with purely offline synthetic AnimCatalog (no Steam data_dir).
+        let Some(base) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let cfg = PoolOptions {
+            real_lua: true,
+            scenario: 1,
+            seed: 7,
+            num_envs: 1,
+            shard: Some("overworld".into()),
+            scenario_mix: Some(vec!["ow_s1_hound_types".into()]),
+            rtt_mean_ms: Some(0.0),
+            obs_delay_ticks: Some(0),
+            enable_priv_obs: Some(false),
+            ..Default::default()
+        };
+        let offline_anims =
+            load_rl_anim_catalog(None, false, cfg.seed, ShardKind::Surface).unwrap();
+        let mut offline_assets = RealLuaAssets::new(cfg, base.scripts.clone()).unwrap();
+        Arc::get_mut(&mut offline_assets).unwrap().anims = offline_anims;
+        let mut env = RealLuaEnv::new(offline_assets, 0).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local h = SpawnPrefab("firehound")
+                local px, _, pz = s.player.Transform:GetWorldPosition()
+                h.Transform:SetPosition(px + 8, 0, pz)
+                local meat = SpawnPrefab("monstermeat")
+                meat.Transform:SetPosition(px + 8, 0, pz)
+                s._test_hound = h
+                s._test_meat = meat
+                local ba = BufferedAction(h, meat, ACTIONS.EAT)
+                h:PushBufferedAction(ba)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        for _ in 0..14 {
+            env.step(NativeAction::default()).unwrap();
+        }
+        let eaten: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return not s._test_meat:IsValid()")
+            .call(&env.state)
+            .unwrap();
+        assert!(
+            eaten,
+            "offline hound eat_pre (23f) must fire SGhound FrameEvent(16) PerformBufferedAction before animover"
+        );
+    }
 }
