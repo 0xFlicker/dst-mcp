@@ -61,6 +61,9 @@ fn is_full_hydration_prefab(prefab: &str) -> bool {
             | "frog"
             | "bee"
             | "butterfly"
+            | "otter"
+            | "catcoon"
+            | "merm"
             | "crawlinghorror"
             | "terrorbeak"
             | "crawlingnightmare"
@@ -81,6 +84,8 @@ fn is_full_hydration_prefab(prefab: &str) -> bool {
             | "bat"
             | "slurtle"
             | "snurtle"
+            | "mushgnome"
+            | "molebat"
             | "spider"
             | "spider_warrior"
             | "spider_hider"
@@ -93,6 +98,7 @@ fn is_full_hydration_prefab(prefab: &str) -> bool {
             | "minerhat"
             | "yellowamulet"
             | "hambat"
+            | "ruins_bat"
             | "footballhat"
             | "panflute"
             | "torch"
@@ -139,6 +145,9 @@ fn is_full_hydration_prefab(prefab: &str) -> bool {
             | "flower_cave_withered"
             | "flower_cave_double_withered"
             | "flower_cave_triple_withered"
+            | "fissure"
+            | "fissure_lower"
+            | "nightmarelight"
             | "cave_fern"
     )
 }
@@ -227,7 +236,26 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     ("spider_hider", &[("cower", 0xff, 30.0, 3), ("cower_loop", 0xff, 30.0, 30)]),
     ("spider_spitter", &[("cower", 0xff, 30.0, 3), ("cower_loop", 0xff, 30.0, 30)]),
     ("hound", &[("taunt", 0xff, 30.0, 39)]),
-    ("pigman", &[("idle_loop", 0xff, 30.0, 16)]),
+    (
+        "pigman",
+        &[
+            ("idle_loop", 0xff, 30.0, 16),
+            ("transform_pig_were", 0xff, 30.0, 20),
+            ("transform_were_pig", 0xff, 30.0, 20),
+            ("were_idle_loop", 0xff, 30.0, 24),
+            ("were_walk_pre", 0xff, 30.0, 6),
+            ("were_walk_loop", 0xff, 30.0, 16),
+            ("were_walk_pst", 0xff, 30.0, 6),
+            ("were_run_pre", 0xff, 30.0, 6),
+            ("were_run_loop", 0xff, 30.0, 12),
+            ("were_run_pst", 0xff, 30.0, 6),
+            ("were_atk_pre", 0xff, 30.0, 6),
+            ("were_atk", 0xff, 30.0, 16),
+            ("were_hit", 0xff, 30.0, 8),
+            ("howl", 0xff, 30.0, 30),
+            ("death", 0xff, 30.0, 18),
+        ],
+    ),
     ("bat", &[("fly_loop", 0xff, 30.0, 20)]),
     ("bee", &[("idle", 0xff, 30.0, 3), ("idle_angry", 0xff, 30.0, 4)]),
     ("lightning_goat", &[("idle_loop", 0xff, 30.0, 44)]),
@@ -264,6 +292,79 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     ("bulb_plant_double", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
     ("bulb_plant_triple", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
     ("bulb_plant_springy", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
+    (
+        "otter_basics",
+        &[
+            ("idle", 0xff, 30.0, 24),
+            ("idle_loop", 0xff, 30.0, 24),
+            ("walk_pre", 0xff, 30.0, 6),
+            ("walk_loop", 0xff, 30.0, 16),
+            ("walk_pst", 0xff, 30.0, 6),
+            ("run_pre", 0xff, 30.0, 6),
+            ("run_loop", 0xff, 30.0, 12),
+            ("run_pst", 0xff, 30.0, 6),
+            ("attack", 0xff, 30.0, 18),
+            ("hit", 0xff, 30.0, 8),
+            ("death", 0xff, 30.0, 18),
+            ("death_idle", 0xff, 30.0, 12),
+        ],
+    ),
+    (
+        "catcoon",
+        &[
+            ("idle_loop", 0xff, 30.0, 24),
+            ("walk_pre", 0xff, 30.0, 6),
+            ("walk_loop", 0xff, 30.0, 16),
+            ("walk_pst", 0xff, 30.0, 6),
+            ("taunt_pre", 0xff, 30.0, 8),
+            ("taunt", 0xff, 30.0, 16),
+            ("taunt_pst", 0xff, 30.0, 8),
+            ("jump_atk", 0xff, 30.0, 20),
+            ("atk", 0xff, 30.0, 16),
+            ("hit", 0xff, 30.0, 8),
+            ("death", 0xff, 30.0, 18),
+        ],
+    ),
+    (
+        "grotto_mushgnome",
+        &[
+            ("idle_loop", 0xff, 30.0, 30),
+            ("tree_idle", 0xff, 30.0, 30),
+            ("walk_pre", 0xff, 30.0, 6),
+            ("walk_loop", 0xff, 30.0, 20),
+            ("walk_pst", 0xff, 30.0, 6),
+            ("atk_pre", 0xff, 30.0, 10),
+            ("atk_loop", 0xff, 30.0, 20),
+            ("atk_pst", 0xff, 30.0, 10),
+            ("taunt", 0xff, 30.0, 20),
+            ("hit", 0xff, 30.0, 8),
+            ("death", 0xff, 30.0, 20),
+        ],
+    ),
+    (
+        "molebat",
+        &[
+            ("idle", 0xff, 30.0, 24),
+            ("idle_loop", 0xff, 30.0, 24),
+            ("idle_sit", 0xff, 30.0, 24),
+            ("idle_smell", 0xff, 30.0, 24),
+            ("walk_pre", 0xff, 30.0, 6),
+            ("walk_loop", 0xff, 30.0, 16),
+            ("walk_pst", 0xff, 30.0, 6),
+            ("taunt", 0xff, 30.0, 20),
+            ("atk", 0xff, 30.0, 16),
+            ("hit", 0xff, 30.0, 8),
+            ("death", 0xff, 30.0, 18),
+        ],
+    ),
+    ("ruins_bat", &[("idle", 0xff, 30.0, 2)]),
+    ("nightmare_crack_upper", &[("idle_closed", 0xff, 30.0, 2), ("idle_open", 0xff, 30.0, 12)]),
+    ("nightmare_crack_ruins", &[("idle_closed", 0xff, 30.0, 2), ("idle_open", 0xff, 30.0, 12)]),
+    ("rock_light", &[("idle_closed", 0xff, 30.0, 2), ("idle_open", 0xff, 30.0, 12)]),
+    ("rock_light_fx", &[("idle_closed", 0xff, 30.0, 2)]),
+    ("nightmare_crack_upper_fx", &[("idle_closed", 0xff, 30.0, 2)]),
+    ("nightmare_crack_ruins_fx", &[("idle_closed", 0xff, 30.0, 2)]),
+    ("spore", &[("flight_cycle", 0xff, 30.0, 12)]),
 ];
 
 /// Summary metadata about the loaded world snapshot/map/arena.

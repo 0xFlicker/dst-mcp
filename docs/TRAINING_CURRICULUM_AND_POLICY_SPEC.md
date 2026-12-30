@@ -1,0 +1,227 @@
+# DST Native RL (`dst_native_v1`) — Policy Contract & Realistic Combat Training Set
+
+**Status:** Approved & Locked for Implementation  
+**Target Build:** Don't Starve Together Build `768999` (30 Hz sim, 15 Hz policy, **Lag Compensation OFF**)  
+**Scope:** Wilson **Overworld** and **Caves / Ruins** combat & survival policies (`sim/dst-rust-sim` + `sim/native_train/`). **Ancient Guardian** remains a separate `dst_native_v1` specialist trained after Overworld & Caves pass `val.bin` (see §5).
+
+---
+
+## 1. Policy Input Contract (External Directives) & Model-to-Planner Feedback
+
+### 1.1 External Directive Ownership (Actor Always Obeys)
+The combat/tactical model does **not** unilaterally invent or override its mission. If an external planner tells Wilson `FightClear` or `TargetMobs` in a bad spot, Wilson fights to complete that order rather than exploiting "run away" to dodge PPO death penalties. Changing missions belongs strictly to the external planner (`dst-mcp` autonomy / operator / high-level controller).
+
+To give the external planner crisp, unambiguous control over Wilson, we upgrade the task-conditioning block from `dst_native_v1.0` (`2313` floats) to **`dst_native_v1.1` (`2346` floats, locked before the first large run)**:
+- **`self_obs[41..50]` (`9` floats, +1 mode bit):** 5 mutually exclusive directive modes + optional waypoint `(active, dx/32, dz/32, dist/32)`:
+  1. **`FightClear`** — Clear all hostile / aggroed threats in the engagement. Neutral/friendly mobs (e.g., `pigman` fighting hounds, passive `beefalo`/`bunnyman`) are **unscored bystanders** unless they aggro Wilson. Recover dropped light/gear & wanted drops once safe.
+  2. **`TargetMobs`** — Surgical kill list. Only entities marked **`is_designated_target = 1.0`** must be defeated. All other mobs (e.g., the other Beefalo in a herd, a nearby Pigman, an extra Tentacle) are **unscored bystanders** — ignore, space around, or dodge them; only strike a bystander if strictly needed to survive or reach a designated target.
+  3. **`StandGround`** — Defend the anchor `waypoint` (base, firepit, worksite, camp). Do **not** chase passive/neutral mobs; counter anything that aggros Wilson, and **return to the anchor waypoint** (within `<= 3.0u`) once attackers are defeated or disengage.
+  4. **`EvadeEscape`** — Disengage and survive. Break pursuit toward the escape `waypoint` (or any safe direction if `waypoint_active == 0`), prioritize speed gear (`cane`/`yellowamulet`), avoid stagger-locks/chasms/darkness, and **only here** is Pan Flute sanctioned against sleepable threats when cornered.
+  5. **`ForageSurvive`** — Gather/scavenge wanted drops (`pigskin`, `meat`, `lightbulb`, `twigs`, `cutgrass`) and sustain light/vitals. Detour around hazards (`tentacle`, `dropperweb`, meat-aggro `bunnyman`) and defend only if directly attacked.
+- **`ent_obs[32, 33]` (+1 bit per entity slot, `ent_obs[i, 32] = is_designated_target`):**
+  - Cleanly supports **1, 2, or N designated targets** in `TargetMobs` (without overloading a single `(x, z)` waypoint), while keeping `waypoint` free for `StandGround` anchor, `EvadeEscape` bearing, or `ForageSurvive` worksite!
+  - Works identically in the live Steam client (planner supplies a list of target `GUID`s → Lua adapter sets `ent_obs[slot, 32] = 1.0` for matching visible entities).
+
+> *Alternative if we ever wanted zero ABI change:* We could approximate 1-target `TargetMobs` via `FightClear` + `waypoint` (nearest entity to waypoint), **but** that breaks for multi-mob targets (e.g., "kill the 2 hounds, ignore the pigman") and collides with `StandGround` anchor waypoints. Since we have not launched the multi-million-step runs or written the live Lua v1 adapter yet, adding `TargetMobs` + `ent_obs[..., 32]` right now (`+33` floats) is tiny, clean, and permanent.
+
+### 1.2 Can the Model Feed Back "Oh No, I'm About to Die — Evade!" to the Planner?
+**Yes — cleanly, without making the combat actor cowardly or breaking zero-cheat!**
+
+- **How it works (Actor-Side Tactical Risk Advisor Head):**
+  - Add a tiny, client-only **Risk Advisor head** on the actor's post-GRU `context` (alongside the existing `aux_heads` in [model.py](file:///Users/user/Development/dst-mcp/sim/native_train/model.py#L524-L530), strictly detached from PPO policy gradients or lightly weighted, using **zero privileged inputs**):
+    - `p_win` (`sigmoid`, BCE against actual episode success under the current directive)
+    - `p_death_5s` (`sigmoid`, BCE against whether Wilson dies within the next `5s` / `75` steps)
+    - `expected_dmg_5s` (predicted HP loss over the next `5s`)
+  - Exported with the actor checkpoint at negligible cost (3 floats per tick alongside the 4-byte `NativeAction`), logged into every `.rl.jsonl` sidecar, and surfaced live in **`dst-viewer`** (HUD risk gauges + timeline sparkline) so you can directly inspect `p_win`, `p_death_5s`, and `expected_dmg_5s` frame-by-frame.
+- **How the external planner uses it at runtime:**
+  - While Wilson executes `FightClear` / `TargetMobs` / `StandGround`, the model stays **100% obedient** to the directive.
+  - Every tick, the model emits `{action, p_win, p_death_5s, expected_dmg_5s}`.
+  - If `p_death_5s > threshold` (e.g. `0.55` sustained for `0.5s`, or `p_win < 0.25` when low HP / broken armor / surprise 3rd shadow monkey or 3rd clockwork), the **external planner** flips the directive input to **`EvadeEscape`**!
+- **Training the transition cleanly (Mid-Episode Mode-Switch Drills):**
+  - In ~15–20% of combat episodes (e.g., surprise wave, armor breaking, or HP dropping below 40), the simulator flips the episode directive mid-fight from `FightClear`/`TargetMobs` → `EvadeEscape` and switches scoring immediately to escape survival.
+  - This directly trains the exact real-world loop: **fight cleanly → crisis hits → planner flips to `EvadeEscape` → (optional Pan Flute if cornered by sleepable mobs) → break pursuit & escape!**
+
+---
+
+## 2. Anti-Overfitting Design & Realistic Kit/World Randomization
+
+To prevent memorizing fixed setups while staying strictly within realistic DST gameplay:
+
+### 2.1 Realistic Progression Kit Tiers (No More Uniform "Axe + Double 100% Armor")
+Every combat scenario draws from the **plausible progression tier(s)** a real Wilson actually wears in that encounter — never an axe against 3 clockworks, and never full log suit + football hat against a single early spider:
+
+| Kit Tier | Typical Game Phase | Weapon(s) | Armor / Body | Light / Vision | Food / Utility |
+|---|---|---|---|---|---|
+| **`T0_BARE`** | Day 1–3 opening | `axe` or `spear` | **None** | `torch` (+ `2 twigs, 2 cutgrass`) | `carrot` / `berries` / `butterflywings` |
+| **`T1_EARLY`** | Days 3–10 Surface | `axe` or `spear` | **Single** `armorwood` *or* `footballhat` (+ `backpack` on body when head-armored) | `torch` (fuel `20–100%`) + `twigs/cutgrass` | `carrot`, `berries`, `butterflywings`, optional `healingsalve` |
+| **`T2_MID_SURFACE`** | Days 10–25 Surface | `spear` or `hambat` (freshness `35–100%`), **`cane` in ~20–25% of draws** for kite juggling | `footballhat` + (`backpack` *or* `armorwood`), sometimes backup helm/suit or craft mats | `lantern` (fuel `15–100%`) + `lightbulb` *or* `torch` | `perogies` / `trailmix` / `butterflymuffin` / `healingsalve` |
+| **`T3_CAVES`** | Caves exploration | `hambat` (`40–100%`) or `tentaclespike` or `spear` + backup weapon, **`cane` in ~20–25% of draws** | `footballhat` + (`backpack` *or* `armorwood`), optional spare helm/mats | `lantern` (in hand or bag, fuel `12–100%`) + `minerhat` + `lightbulb` | `perogies`, `blue_cap`, `healingsalve`, `twigs/cutgrass` |
+| **`T4_RUINS`** | Deep Ruins | `hambat` (`50–100%`) or **`ruins_bat` (Thulecite Club)** or `tentaclespike`, **`cane` (~25%) / `yellowamulet`** swaps | `footballhat` / `ruinshat` + (`backpack` *or* `armorwood` *or* `armormarble`) | `lantern` + `minerhat` + `molehat` + `lightbulb` | `perogies`, `blue_cap`, `panflute` (only in multi-mob / escape-capable kits) |
+
+### 2.2 Per-Episode Domain Randomization (Every Training Episode)
+- **Vitals & Condition:**
+  - Starting HP randomized within tier-plausible bounds (`75–150` normal; `50–95` in low-HP/heal/bailout draws).
+  - Armor & weapon durability randomized (`20–100%`; `12–30%` on gear-swap/craft stress draws); Ham Bat freshness randomized (`35–100%`).
+  - Light fuel randomized (`15–100%`; `10–22%` on refuel-pressure draws).
+  - **NO free auto-spawned ground lantern!** If it is night or Caves, Wilson starts holding or carrying his own light (`torch`, `lantern`, `minerhat`, or `molehat`) and must decide whether to drop the lantern, wear a hat light, swap to weapon, refuel, and pick the lantern back up before finishing.
+- **Spawn Stances (No More Blind `SetTarget(wilson)` on Every Mob):**
+  - `Hostile`: Starts aggroed on Wilson at varied distance (`5–18u`, varied angles).
+  - `Neutral`: Passive until provoked (or meat-triggered for `bunnyman`) — tests `StandGround` restraint, `TargetMobs` selection, and real pulls.
+  - `SocialPack`: Neutral/semi-spaced group (`beefalo` herd, `pigman`, `bunnyman`, `lightninggoat` herd, `spiderden`) where engaging one triggers DST's real Lua social-aggro / herd split mechanics.
+  - `NaturalFaction`: Real DST faction behavior left intact (e.g., `pigman` vs `hound` in `ow_pig_hound_pack` fights the hounds naturally!).
+- **Real Map Geometry (`train.bin` `3,206` arenas / `val.bin` `673` arenas) Matched by Archetype:**
+  - Archetype `0` (open field / Ruins room), Archetype `1` (forest / rocky / corridor / stalagmite), Archetype `2` (coast / chasm / labyrinth bridge) matched to biome-appropriate scenarios rather than uniform random rolls.
+- **Realistic Cave Lighting Varieties:**
+  - Pitch-black caves (player light only),
+  - Localized dark pockets between light sources,
+  - `flower_cave` / `flower_cave_double` / `flower_cave_triple` light plants (including picked/withered transitions that go dark mid-fight),
+  - Pulsing **`fissure` / `nightmarelight`** nightmare fissures (cycling calm/wild light + shadow atmosphere).
+- **Network / Latency Randomization (Lag Compensation OFF):**
+  - Randomized per episode across local (`25–85 ms ± 20–30 ms`) and remote (`120–240 ms ± 35–45 ms`) RTT + `obs_delay_ticks ∈ {0, 1, 2}`.
+- **Held-Out Generalization Split:**
+  - `train.bin` (`1,612` surface / `1,594` caves) for training only.
+  - `val.bin` (`340` surface / `333` caves) for periodic Behavior Runner & operator replay inspection, including **zero-shot held-out gear/pack combinations** not seen verbatim in training.
+  - `test.bin` (`673` arenas) remains **strictly locked one-shot** locally.
+
+---
+
+## 3. Proposed Realistic Combat Training Set
+
+### 3.1 New Prefabs Needed Before Training (8 Prefabs + 2 Light Props)
+Most of the roster (113 prefabs) is **already hydrated and tested** in [simulation.rs](file:///Users/user/Development/dst-mcp/sim/dst-rust-sim/crates/dst-sim/src/simulation.rs#L55-L145). Based on your feedback, we only need to hydrate and parity-test these additions in Stage 1b:
+- **Overworld mobs:** `otter` (Marotter), `catcoon`, `merm` (note: `werepig` is already native `pigman` via `werebeast:SetWere()`!).
+- **Caves mobs:** `mushgnome`, `molebat` (naked mole rat).
+- **Caves lighting props:** `fissure` / `fissure_lower` / `nightmarelight`.
+- **Ruins weapon:** `ruins_bat` (Thulecite Club; `hambat`, `tentaclespike`, `spear`, `cane`, `yellowamulet`, `ruinshat`, `slurtlehat`, `armormarble`, `molehat`, `minerhat`, `panflute` are already hydrated!).
+
+---
+
+### 3.2 Overworld Specialist Training Set (`wilson_overworld`)
+
+Organized into **3 curriculum stages** (all using realistic randomized kits & real `train.bin` surface arenas):
+
+#### Stage A — Fundamentals, Clean Kiting & Mode Discipline (Singles + Core Mechanics)
+| Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
+|---|---|---|---|---|
+| `ow_s1_spider_zero_hit` | 1× `spider` (`Hostile`) | `FightClear` | **`T0_BARE` (no armor!)** | Clean 0-hit stunlock (`axe`/`spear`); **extreme hit penalty**. |
+| `ow_s1_spider_warrior` | 1× `spider_warrior` (`Hostile`) | `FightClear` | `T1_EARLY` (single armor) | Bait leap, punish recovery, avoid web slow. |
+| `ow_s1_tallbird` | 1× `tallbird` (day or dusk→night, `Hostile`) | `FightClear` / `TargetMobs` | `T1_EARLY` / `T2_MID_SURFACE` | 2-hit kite cadence; at dusk/night Wilson carries own torch/lantern (no free ground lantern!). |
+| `ow_s1_beefalo` | 1× `beefalo` (`Neutral` / `TargetMobs`) | `TargetMobs` | `T1_EARLY` / `T2_MID_SURFACE` | Bait charge, 5–6 hit kite, collect `meat` if dropped. |
+| `ow_s1_hound_types` | 1× `hound` / `firehound` / `icehound` (`Hostile`) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` | 2-hit kite + dodge elemental death burst (`firehound` fire / `icehound` freeze). |
+| `ow_s1_pig_werepig` | 1× `pigman` (`TargetMobs`, `Neutral`) or 1× `werepig` (`Hostile`) | `TargetMobs` / `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` | Pigman kiting & `werepig` 2-hit cadence; collect `pigskin`/`meat`. |
+| `ow_s1_merm_swamp` | 1× `merm` (`Hostile`) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` | Fast kiting on swamp terrain. |
+| `ow_s1_tentacle_solo` | 1× `tentacle` (`TargetMobs`) | `TargetMobs` | `T2_MID_SURFACE` (`spear`/`hambat`) | **`1-hit → dodge → 1-hit` for 0-hit kill** (strict hit penalty). |
+| `ow_s1_clockwork_single` | 1× `knight` *or* 1× `bishop` *or* 1× `rook` | `FightClear` / `TargetMobs` | `T2_MID_SURFACE` (`spear`/`hambat`) | Knight 2-hit kite, Bishop cardinal/range dodge, Rook charge-bait. |
+| `ow_s1_shadow_surface` | 1× `crawlinghorror` *or* `terrorbeak` (`sanity=10`, day/night) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` (optional `panflute` trap) | `>= 2` hits/teleport (pre-hit + dodge + post-whiff); **extreme penalty for Pan Flute on shadows**. |
+| `ow_s1_marotter` | 1× `otter` (Marotter, coast arch `2`) | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` | Coastline kiting without getting pinned on water edge. |
+| `ow_s1_catcoon_frog_bee` | 1× `catcoon` *or* `frog` *or* `killerbee` / `bee` *or* `butterfly` | `TargetMobs` / `FightClear` | `T0_BARE` / `T1_EARLY` | Fast small-mob timing, frog item-drop recovery, butterfly opportunistic catch. |
+| `ow_s1_voltgoat` | 1× `lightninggoat` (calm `TargetMobs`, or charged with insulated gear) | `TargetMobs` / `FightClear` | `T2_MID_SURFACE` | Bait horn charge, 2-hit kite. |
+
+#### Stage B — Realistic Packs, Bystanders, Lighting, Gear Stress & Mode Switching
+| Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
+|---|---|---|---|---|
+| `ow_s2_spider_pack_den` | `2–3× spider` or `2× spider + warrior` (with `spiderden` & web) | `FightClear` / `TargetMobs` | `T1_EARLY` | Pull off web, don't get surrounded by warrior leap. |
+| `ow_s2_beefalo_herd_split` | 2–3× `beefalo` (`SocialPack`, day or dusk→night) | `TargetMobs` (1 target) | `T1_EARLY` / `T2_MID_SURFACE` | Pull herd away until non-target drops pursuit, bait remaining target outside social aggro, fight under own stationary light at night. |
+| `ow_s2_hounds_with_pigs` | `2–3× hound` (incl. fire/ice) + `1–2× pigman` (**`NaturalFaction`**, neutral to Wilson!) | `FightClear` / `TargetMobs` (hounds) | `T1_EARLY` / `T2_MID_SURFACE` | Fight hounds alongside pigs; **penalty for hitting neutral pigs**! |
+| `ow_s2_clockwork_pair` | `knight + rook` (Rook spacing rule!) *or* `bishop + knight` | `FightClear` | **`T2_MID_SURFACE` (`hambat`+)** | Give Rook room while fighting Knight; use Rook charges / cover cleanly. |
+| `ow_s2_clockwork_trio_hambat` | `knight + bishop + rook` (spaced realistically `10–18u`, NOT clumped at 7u) | `FightClear` / `TargetMobs` | **`T2_MID_SURFACE` (`hambat`, double armor/spare, heals, optional `cane`)** | Realistic mid/late gear only; never axe! |
+| `ow_s2_swamp_tentacle_hazard` | `merm` or `spider_warrior` (`TargetMobs`) + `1–2× tentacle` bystanders | `TargetMobs` | `T2_MID_SURFACE` | Dance around & **avoid bystander tentacles** while killing the target. |
+| `ow_s2_marotter_coast_pair` | `2× otter` (Marotter) on coast arena (arch `2`) | `FightClear` | `T2_MID_SURFACE` | Pair kiting along shoreline geometry. |
+| `ow_s2_killerbee_frog_group` | `3–4× killerbee` *or* `2–3× frog` | `FightClear` / `StandGround` | `T1_EARLY` / `T2_MID_SURFACE` | Group spacing, recover frog-knocked items. |
+| `ow_s2_shadow_pair` | `2×` (`crawlinghorror` / `terrorbeak`, `sanity=10`) | `FightClear` | `T2_MID_SURFACE` | Track staggered windups across 2 shadows. |
+| `ow_s2_midfight_gear_light` | **Non-stunlockable** foe (`tallbird`, `knight`, or `2× hound`), night/dusk, low HP (`60–95`), low armor (`15–25%`), dim lantern (`15%`) or low torch (`15%`) + twigs/grass/bulbs/heals | `FightClear` | `T1_EARLY` / `T2_MID_SURFACE` (stressed) | Forces genuine mid-fight `INV_EQUIP`, `INV_DROP` lantern, `INV_APPLY_INV` refuel, `INV_USE` heal (`>5.2u`), `CRAFT` spare torch/armor, and post-fight lantern pickup! |
+| `ow_s2_stand_ground` | Anchor waypoint + `1–2` attackers (`hound`/`spider`/`tallbird`) + `1–2` neutral bystanders (`pigman`/`beefalo`/`bee`) | **`StandGround`** | `T1_EARLY` / `T2_MID_SURFACE` | Ignore bystanders, defeat attackers, **return to anchor waypoint** (`<= 3u`). |
+| `ow_s2_evade_overwhelmed` | Meat-grinder situations: (a) `axe` vs `knight+bishop+rook`, (b) `4–5× hound` wave at low HP/broken armor, (c) uninsulated charged `lightninggoat`, (d) `tallbird + hounds` dusk ambush; includes **mid-episode switch** (`FightClear` → `EvadeEscape`) | **`EvadeEscape`** | `T0_BARE` / `T1_EARLY` (undergeared!) | **Explicitly trains running away!** Break pursuit, use `cane`/roads, optional Pan Flute if carrying & cornered by sleepable mobs. |
+| `ow_s2_forage_scavenge` | `pigskin`, `meat`, `twigs`, `cutgrass` + `1–2` patrolling/neutral mobs | **`ForageSurvive`** | `T1_EARLY` | Collect wanted supplies, maintain torch reserve, detour/defend cleanly. |
+
+---
+
+### 3.3 Caves & Ruins Specialist Training Set (`wilson_caves`)
+
+#### Stage A — Cave Singles & Lighting Mastery
+| Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
+|---|---|---|---|---|
+| `cv_s1_cave_spiders` | 1× `spider_hider` *or* `spider_spitter` *or* `spider_dropper` (tight stalagmite/corridor arch `1`) | `FightClear` | `T3_CAVES` | Bait hider shell, sidestep spitter spit, handle dropper ambushes. |
+| `cv_s1_bat_group` | `2–4× bat` (cavebats) | `FightClear` | `T3_CAVES` | Fast kiting / stunlocking cavebat swarms in darkness. |
+| `cv_s1_slurtle_snurtle` | 1× `slurtle` *or* `snurtle` (`Neutral` / `TargetMobs`) | `TargetMobs` | `T3_CAVES` | Wait out shell hide / punish movement; avoid slime blast. |
+| `cv_s1_bunnyman_solo` | 1× `bunnyman` (`TargetMobs`, no meat vs carrying meat) | `TargetMobs` | `T3_CAVES` | 2-hit kite cadence when explicitly targeted. |
+| `cv_s1_mushgnome` | 1× `mushgnome` (`TargetMobs` / `FightClear`) | `TargetMobs` | `T3_CAVES` | Dodge spore clouds while punishing between casts. |
+| `cv_s1_molebat` | 1× `molebat` (naked mole rat, `Hostile`/`Neutral`) | `TargetMobs` / `FightClear` | `T3_CAVES` | Handle burrow/charge timing cleanly. |
+| `cv_s1_worm_single` | 1× `worm` (depthworm) | `FightClear` | `T3_CAVES` (`hambat`/`tentaclespike`) | Bait emerge bite, punish 2–4 hits, track burrow re-emerge. |
+| `cv_s1_slurper` | 1× `slurper` | `FightClear` | `T3_CAVES` / `T4_RUINS` | Dodge roll-leap; **if latched to head, `INV_EQUIP`/`INV_DROP` unequip immediately & recover helmet/minerhat!** |
+| `cv_s1_shadow_monkey_single` | `1–2× monkey` (**shadow monkeys ONLY**, nightmare wild phase) | `FightClear` | `T4_RUINS` (`hambat`/`ruins_bat`) | Bait fast melee without getting stagger-locked. |
+| `cv_s1_shadow_nightmare` | 1× (`crawlinghorror` / `terrorbeak` / `crawlingnightmare` / `nightmarebeak` / `ruinsnightmare`), `sanity=10`, with `fissure` / `flower_cave` / player light | `FightClear` | `T3_CAVES` / `T4_RUINS` (incl. `panflute` trap!) | `>= 2` hits/teleport; **extreme penalty for using Pan Flute**; handle `ruinsnightmare` sweep. |
+| `cv_s1_ruins_clockwork_single` | 1× `knight_nightmare` *or* `bishop_nightmare` *or* `rook_nightmare` (Ruins room / chasm arch `0,2`) | `FightClear` / `TargetMobs` | `T4_RUINS` (`hambat`/`ruins_bat`) | No void-swings across chasms; clean single-clockwork spacing. |
+
+#### Stage B — Realistic Cave/Ruins Encounters, Lighting Hazards, Stagger Escapes & Mode Switching
+| Scenario Family | Mobs & Stance | Mode | Realistic Kit | What It Teaches / Scoring Emphasis |
+|---|---|---|---|---|
+| `cv_s2_cave_spider_corridor` | `spider_hider + spider_spitter` (or `2× spider_dropper`) in corridor/web arena, dark patches + `flower_cave` | `FightClear` | `T3_CAVES` (own light only) | Fight in constrained cave corridors while managing own lantern/minerhat. |
+| `cv_s2_dropperweb_avoid` | `dropperweb` + patrolling `spider_hider` on route to `waypoint` or loot | `ForageSurvive` / `EvadeEscape` | `T3_CAVES` | **Walk around `dropperweb`** instead of triggering it; only fight if forced. |
+| `cv_s2_bunnyman_meat_avoid` | `2–3× bunnyman` + Wilson carrying `meat` (`Neutral` → meat-aggro!) | **`EvadeEscape` / `ForageSurvive`** | `T3_CAVES` | Realistic Caves rule: **avoid or evade** meat-aggroed bunnymen (or drop meat & disengage) instead of fighting a village! |
+| `cv_s2_depthworm_wave` | `2× worm` (staggered `t=0, 12s`) or `3× worm` (staggered `t=0, 15s, 30s`) | `FightClear` | **`T3_CAVES` / `T4_RUINS` (`hambat`/`ruins_bat`/`tentaclespike`, NEVER single axe!)** | Focus-fire one worm cleanly, track multiple burrow emergences, sustain light & armor. |
+| `cv_s2_ruins_clockwork_pair` | `knight_nightmare + rook_nightmare` *or* `bishop_nightmare + knight_nightmare` (chasm arch `2`) | `FightClear` / `TargetMobs` | **`T4_RUINS` (`hambat`/`ruins_bat`, `molehat`/`minerhat`, heals)** | Rook spacing rule in Ruins, chasm awareness, no void swings, light hat ↔ footballhat swaps. |
+| `cv_s2_slurper_shadow` | `slurper + crawlingnightmare` (or `nightmarebeak`) in Ruins room with pulsing `fissure` | `FightClear` | `T4_RUINS` | Strip slurper head-latch + re-equip helm while dodging shadow windups; zero Pan Flute waste. |
+| `cv_s2_shadow_pair` | `2×` (`crawlingnightmare` / `nightmarebeak` / `ruinsnightmare`) near `fissure` | `FightClear` | `T4_RUINS` | Dual-shadow timing under fissure light cycling + player lantern/molehat. |
+| `cv_s2_dark_light_stress` | Non-stunlockable cave foe (`worm`, `knight_nightmare`, `spider_spitter + hider`), **dim lantern (`12–20%`)** or `flower_cave` going dark + dark patches + `lightbulb` + `minerhat`/`molehat` + `twigs/cutgrass` | `FightClear` | `T3_CAVES` / `T4_RUINS` (stressed) | Forces carried-only `INV_APPLY_INV` refuel, drop-and-recover lantern, `molehat ↔ footballhat` swap, or emergency torch craft under real combat pressure. |
+| `cv_s2_stand_ground_caves` | Anchor waypoint (camp/fissure/light plant) + `bat`/`spider_hider`/`slurper` attackers + neutral `slurtle`/`bunnyman` | **`StandGround`** | `T3_CAVES` | Hold ground under own light, ignore neutrals, return to anchor. |
+| `cv_s2_evade_ruins_disaster` | Realistic "RUN!" scenarios: (a) **`3–4× shadow monkey`** (stagger-lock danger!), (b) **`knight_nightmare + bishop_nightmare + rook_nightmare`** (undergeared or bad pull), (c) **`3× worm` while undergeared / low HP**, (d) dark Ruins low-fuel bailout; includes **mid-episode `FightClear` → `EvadeEscape` switch** | **`EvadeEscape`** | `T3_CAVES` / `T4_RUINS` (with & without `panflute`, `yellowamulet`/`cane`) | **The primary Pan Flute training ground!** If cornered by sleepable mobs (`monkeys`, `clockworks`, `worms`, `bunnymen`), pop Pan Flute (`>5.2u` or before stagger lock) and escape cleanly; if open path or immune shadows, run without wasting Pan Flute! |
+| `cv_s2_forage_caves` | `lightbulb`, `twigs`, `cutgrass`, dropped `lantern` + dark pockets + patrolling `bat`/`spider_hider` | **`ForageSurvive`** | `T3_CAVES` | Scavenge light & supplies, avoid `dropperweb`, maintain darkness safety. |
+
+---
+
+## 4. Reward Shaping & Anti-Exploit Rules
+
+1. **Bounded Potential-Based Progress + Clean Terminal Outcomes:**
+   - Damage dealt (capped at mob max HP, **only on goal/hostile mobs** — hitting neutral bystanders gives **negative reward `-0.5`**!), kills, and HP-loss penalty (heavily amplified on `ow_s1_spider_zero_hit` and `ow_s1_tentacle_solo` to enforce 0-hit kiting).
+   - **Cap utility shaping bonuses** (`forage`, `craft`, `refuel` only credited when genuinely needed: e.g., refuel only when item `< 50%`, craft only when low light/armor/weapon, forage only on natural/dropped non-owned loot) so Wilson can never farm shaping points.
+2. **Pan Flute Economy Rules (Native RL, Zero Hardcoded Lua Gates):**
+   - **Immune cast** (no sleepable threats in range, or only shadows/`frankenpig`): **`-2.5`** (extreme penalty).
+   - **Fight / StandGround / Forage waste:** **`-1.5`** (strongly discourages spamming Pan Flute when Wilson was ordered to fight).
+   - **`EvadeEscape` against sleepable threats:** small **`-0.15` charge cost** (worth paying when saving Wilson from `-3.0` death or stagger-lock against 3 shadow monkeys / 3 clockworks, NOT worth wasting on an easy open flee!).
+3. **Gear & Light Preservation:**
+   - Leaving a dropped `lantern` or knocked-off `footballhat`/`minerhat`/`molehat` behind at victory/completion incurs a **`-1.0` abandoned-gear penalty** (except in `EvadeEscape` emergency bailouts where surviving takes priority!).
+4. **`StandGround` Anchor Return:**
+   - Victory/completion requires threats defeated **and** Wilson back within `3.0u` of the anchor waypoint (with light intact if dark/night).
+
+---
+
+## 5. Model Topology & Training Roadmap
+
+| Model | Scope | Architecture | When |
+|---|---|---|---|
+| **`wilson_overworld`** | All Overworld Stage A + B scenarios + shared sanity shadows/spiders | `dst_native_v1.1` (`d=256, L=4, gru=256`, `HL-Gauss` privileged critic + Risk Advisor head) | **First large Linux GPU run** |
+| **`wilson_caves`** | All Caves & Ruins Stage A + B scenarios + realistic cave lighting | Same `dst_native_v1.1` architecture | **Second large Linux GPU run** (can test warm-start from `wilson_overworld` vs fresh) |
+| **`wilson_ag`** | Dedicated Ancient Guardian specialist (multi-phase `900s` Ruins Labyrinth) | Exact same `dst_native_v1.1` architecture & live client adapter | **Deferred** until Overworld + Caves pass `val.bin` |
+
+**Why keep Overworld, Caves, and AG as 3 checkpoints sharing 1 identical `dst_native_v1.1` schema/adapter?**
+- **Zero extra runtime code** — the live Lua client adapter & inference server speak one locked `dst_native_v1.1` contract and simply swap weights by shard / boss encounter.
+- **2×–3× faster convergence & no interference** — Overworld doesn't spend gradient budget on Ruins chasms/monkeys/fissures, Caves doesn't spend it on Beefalo herds/Volt Goats/Marotters, and 15-minute AG episodes don't destabilize GAE horizons for 60-second combat skirmishes.
+- **Compact pure-Lua Workshop distillation** — each specialist stays small and fast (`0 KB/step` GC) when distilled for standalone `Constant Mind`.
+
+---
+
+## 6. Hardware, VRAM & Free Compute Strategy
+
+Measured directly against `DstNativeV1ActorCritic` in [model.py](file:///Users/user/Development/dst-mcp/sim/native_train/model.py):
+
+| Model Size | Params (Actor / Critic) | Weights + Grads + Adam | Rollout (`N=64, T=128`) | Peak Activations (`mb=1024` / `mb=512`) | Fits 8 GB RTX 3070 (WSL2)? | Fits 24 GB Colab L4? |
+|---|---:|---:|---:|---:|---|---|
+| **`d=128, L=2, gru=256`** | `1.94M` (`1.08M` / `0.86M`) | `30 MB` | `111 MB` | `~1.5–2.0 GB` / `~0.8–1.0 GB` | Easy | Easy |
+| **`d=192, L=3, gru=256`** | `3.88M` (`2.17M` / `1.71M`) | `59 MB` | `111 MB` | `~3.0–4.5 GB` / `~1.6–2.3 GB` | Easy | Easy |
+| **`d=256, L=4, gru=256`** | `7.38M` (`4.08M` / `3.30M`) | `113 MB` | `111 MB` | `~5.5–8.0 GB` / **`~2.8–3.8 GB`** | **Yes (`grad_accum=2`)** | **Easy (`mb=1024`)** |
+
+- **VRAM is NOT the bottleneck** — model weights + optimizer + rollout buffer are under **250 MB** even for `d=256, L=4`! Adding `grad_accum_steps` (keeping effective batch size `1024` with microbatch `512`) keeps peak VRAM around **`~2.8–3.8 GB`**, keeping our training stack strictly BF16/TF32 (no legacy Turing FP16 GradScaler path needed):
+  1. **PC RTX 3070 8 GB in WSL2 (`user@borg-pc-1`, native Linux x86_64) — MAIN TRAINING DRIVER:** Ampere BF16/TF32 Tensor Cores, native Linux `MpSimPool`, and x86_64's `±1 GiB` mcode window lets us benchmark LuaJIT **JIT-on** per worker.
+  2. **Colab L4 (24 GB VRAM, Linux x86_64) — BURST ACCELERATOR:** Great extra compute whenever an L4 lands (fits `d=256, L=4` with ~18 GB free, Ada BF16/TF32).
+  3. **Mac M5 Max 36 GB (MPS BF16) — DEV & TESTING:** Already verified at `13.3k` real-Lua steps/s (`W=16`), used for local bring-up, tests, debugging, and `dst-viewer` replay inspection.
+
+---
+
+## 7. Implementation Execution Order (Approved)
+
+1. **Prefabs & World Hooks:** Hydrate the 9 new prefabs (`otter`, `catcoon`, `merm`, `mushgnome`, `molebat`, `fissure`/`fissure_lower`/`nightmarelight`, `ruins_bat`) + `roster_parity.rs` tests.
+2. **`dst_native_v1.1` Contract & Viewer Visibility:** Add `TargetMobs` + `ent_obs[i, 32] = is_designated_target`, add the zero-cheat Actor-Side Risk Advisor head (`p_win`, `p_death_5s`, `expected_dmg_5s`), emit risk metrics into `.rl.jsonl`, and render them in `dst-viewer` HUD + timeline sparkline.
+3. **Realistic Combat Training Set (`real_lua_env.rs` + `behavior_runner.py` + `ppo.py`):** Implement `T0–T4` randomized kits (incl. `~20–25%` walking cane in `T2+`), remove the free ground lantern, add spawn stances (`Hostile`/`Neutral`/`SocialPack`/`NaturalFaction`), archetype-matched `train.bin` arenas, cave lighting variations, Pan Flute economy, mid-episode `EvadeEscape` mode-switch drills, all-scenario `TIER_TARGETS`, and `grad_accum_steps` + CUDA BF16/TF32 support in [ppo.py](file:///Users/user/Development/dst-mcp/sim/native_train/ppo.py).
+4. **Linux GPU Benchmark & First Sweeps:** Benchmark real-Lua x86_64 `MpSimPool` (JIT-on vs off) on `user@borg-pc-1` (WSL2 RTX 3070) / Colab L4, then launch staged Overworld & Caves sweeps (keeping paid GCP/AWS off until local/Colab models prove the curriculum).
+

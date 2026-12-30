@@ -785,6 +785,11 @@ pub fn boot_world_runtime(
             flower_cave_withered = "flower_cave",
             flower_cave_double_withered = "flower_cave",
             flower_cave_triple_withered = "flower_cave",
+            fissure = "nightmarefissure",
+            fissure_lower = "nightmarefissure",
+            nightmarefissurefx = "nightmarelightfx",
+            upper_nightmarefissurefx = "nightmarelightfx",
+            spore_moon = "mushtree_moonspore",
             berrybush_juicy = "berrybush",
             evergreen = "evergreens",
             evergreen_short = "evergreens",
@@ -1191,7 +1196,7 @@ pub fn boot_world_runtime(
         world.state.isnightmaredawn = (init_nm == "dawn")
 
         -- PeriodicSpawner checks registration at construction, before its first spawn.
-        for _, file in ipairs({ "poop", "guano", "slurtleslime" }) do
+        for _, file in ipairs({ "poop", "guano", "slurtleslime", "mushtree_moonspore" }) do
             LoadPrefabFile(file)
         end
         -- Defines FindClosestQueenTorch and FindClosestQueenTorchAtXZ for shadow brains.

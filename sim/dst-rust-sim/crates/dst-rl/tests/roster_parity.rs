@@ -179,6 +179,9 @@ fn surface() {
             "frog",
             "bee",
             "butterfly",
+            "otter",
+            "catcoon",
+            "merm",
         ],
     );
 }
@@ -226,6 +229,8 @@ fn cave_creatures() {
             "bat",
             "slurtle",
             "snurtle",
+            "mushgnome",
+            "molebat",
         ],
     );
 }
@@ -256,6 +261,7 @@ fn equipment() {
             "minerhat",
             "yellowamulet",
             "hambat",
+            "ruins_bat",
             "footballhat",
             "panflute",
             "torch",
@@ -329,6 +335,9 @@ fn cave_landmarks() {
             "flower_cave_withered",
             "flower_cave_double_withered",
             "flower_cave_triple_withered",
+            "fissure",
+            "fissure_lower",
+            "nightmarelight",
             "cave_fern",
         ],
     );
@@ -429,6 +438,31 @@ fn equipped_gear_and_play() {
     let helm = view.inv[1].as_ref().unwrap();
     assert_eq!(helm.prefab, "footballhat");
     assert_eq!(helm.armor_absorb, 0.8);
+
+    sim.exec_lua(
+        r#"assert(ThePlayer.components.inventory:Equip(assert(SpawnPrefab("ruins_bat"))))"#,
+    )
+    .unwrap();
+    let view = step(&mut sim, pg);
+    let club = view.inv[0].as_ref().unwrap();
+    assert_eq!(club.prefab, "ruins_bat");
+    assert!((club.weapon_dmg - 59.5).abs() < 1e-3);
+    assert!((club.speed_mult - 1.1).abs() < 1e-3);
+
+    sim.exec_lua(
+        r#"
+        assert(ThePlayer.components.inventory:Equip(assert(SpawnPrefab("cane"))))
+        local pig = assert(SpawnPrefab("pigman"))
+        pig.Transform:SetPosition(8, 0, 0)
+        pig.components.werebeast:SetWere(60)
+    "#,
+    )
+    .unwrap();
+    let view = step(&mut sim, pg);
+    let cane = view.inv[0].as_ref().unwrap();
+    assert_eq!(cane.prefab, "cane");
+    assert!((cane.speed_mult - 1.25).abs() < 1e-3);
+    assert!(view.entities.iter().any(|e| e.prefab == "pigman" && e.is_hostile));
 }
 
 /// A single marked road cell at the center of a 4u tile, with a grid-only web 3u east.
