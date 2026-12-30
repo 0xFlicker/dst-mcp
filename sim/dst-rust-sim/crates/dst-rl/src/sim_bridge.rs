@@ -7448,12 +7448,14 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 _G._test_bfly_hit = false
                 _G._test_bfly_dead = false
                 _G._test_bee_hit = false
+                _G._test_bee_dead = false
 
                 local bee = SpawnPrefab("bee")
                 bee.Transform:SetPosition(px + 1.5, 0, pz)
                 bee:ListenForEvent("attacked", function(_, data)
                     if data and data.attacker == w then _G._test_bee_hit = true end
                 end)
+                bee:ListenForEvent("death", function() _G._test_bee_dead = true end)
 
                 local bfly = SpawnPrefab("butterfly")
                 bfly.Transform:SetPosition(px - 1.5, 0, pz)
@@ -7645,17 +7647,17 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         for _ in 0..45 {
             sim.step_tick().unwrap();
         }
-        let (bee_hit, bee_hp_after): (bool, f32) = sim
+        let (bee_hit, bee_dead, bee_hp_after): (bool, bool, Option<f32>) = sim
             .host()
             .lua()
             .load(format!(
-                "local e = Ents[{bee_guid}]; local hp = (e and e:IsValid() and e.components.health) and e.components.health.currenthealth or 0; return _G._test_bee_hit == true, hp"
+                "local e = Ents[{bee_guid}]; local hp = (e and e:IsValid() and e.components.health) and e.components.health.currenthealth or nil; return _G._test_bee_hit == true, _G._test_bee_dead == true, hp"
             ))
             .eval()
             .unwrap();
         assert!(
-            bee_hit && bee_hp_after < bee_hp_before,
-            "Wilson ATTACK must damage autumn bee (hit={bee_hit}, before={bee_hp_before}, after={bee_hp_after})"
+            bee_hit && (bee_dead || bee_hp_after.is_some_and(|hp| hp < bee_hp_before)),
+            "Wilson ATTACK must damage or kill autumn bee (hit={bee_hit}, dead={bee_dead}, before={bee_hp_before}, after={bee_hp_after:?})"
         );
 
         // Zero-cheat visibility check: CanBePickedUp MUST NOT be queried for dark, inked, or

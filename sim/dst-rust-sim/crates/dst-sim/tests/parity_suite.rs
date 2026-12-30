@@ -2349,6 +2349,10 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
                 "unknown CLIENT_RPC key must error")
             assert(not pcall(function() SendRPCToClient("UnsupportedGameplayRpc") end),
                 "SendRPCToClient with unallowlisted code must error")
+            assert(not pcall(function() return CLIENT_RPC.TryToTeachScrapbookData end),
+                "TryToTeachScrapbookData requires server acknowledgement and must remain unallowlisted")
+            assert(not pcall(function() SendRPCToClient("TryToTeachScrapbookData") end),
+                "SendRPCToClient(TryToTeachScrapbookData) must error until server callback is supported")
             assert(not pcall(function() return SHARD_RPC.SyncWorld end),
                 "unknown SHARD_RPC key must error")
             assert(not pcall(function() SendRPCToShard("SyncWorld") end),

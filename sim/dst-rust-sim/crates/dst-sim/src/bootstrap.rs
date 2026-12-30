@@ -549,7 +549,6 @@ pub fn boot_world_runtime(
             SetSkillActivatedState = "SetSkillActivatedState",
             UpdateAccomplishment = "UpdateAccomplishment",
             UpdateCountAccomplishment = "UpdateCountAccomplishment",
-            TryToTeachScrapbookData = "TryToTeachScrapbookData",
         }
         CLIENT_RPC = setmetatable({}, {
             __index = function(_, k)
