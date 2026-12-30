@@ -288,7 +288,7 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("caves-record-{}.dstreplay", std::process::id()));
         let policy = RecordPolicy {
-            scenario: "lc_wanted_loot_scavenge".into(),
+            scenario: "cv_s2_forage_caves".into(),
             shard: Some("caves".into()),
             seed: 193,
             max_steps: 1,
@@ -374,13 +374,13 @@ mod tests {
     #[test]
     fn rejects_invalid_recording_shards() {
         for (shard, scenario) in [
-            ("invalid", "lc_wanted_loot_scavenge"),
+            ("invalid", "ow_s2_forage_scavenge"),
             ("caves", "spider_combat"),
-            ("caves", "ow_spider_skirmish"),
-            ("caves", "surv_overworld_opening"),
+            ("caves", "ow_s1_spider_zero_hit"),
+            ("caves", "ow_s2_forage_scavenge"),
             ("overworld", "caves_survival"),
-            ("overworld", "boss_ancient_guardian"),
-            ("overworld", "cv_dark_ruins_escape"),
+            ("overworld", "ancient_guardian"),
+            ("overworld", "cv_s2_evade_ruins_disaster"),
         ] {
             let options = PoolOptions {
                 real_lua: true,
@@ -401,11 +401,15 @@ mod tests {
         assert_eq!(
             Reward::default()
                 .update(
-                    (false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1),
+                    (false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0, 0., 0, 0, 150.),
                     TaskMode::ForageSurvive,
                     true,
                     false,
-                    true
+                    true,
+                    RewardConfig {
+                        hit_penalty_mult: 1.0,
+                        scavenging: true,
+                    },
                 )
                 .1
                 .unwrap()
@@ -418,11 +422,14 @@ mod tests {
     fn terminal_labels_ignore_large_final_damage() {
         for (won, expected) in [(false, "timeout"), (true, "victory")] {
             let (reward, terminal) = Reward::default().update(
-                (false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0),
+                (
+                    false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0, 0, 0., 0, 0, 30.,
+                ),
                 TaskMode::FightClear,
                 true,
                 false,
-                false,
+                true,
+                RewardConfig::default(),
             );
             assert!(if won { reward < 2.2 } else { reward <= -2.2 });
             assert_eq!(terminal.unwrap().as_str(), expected);

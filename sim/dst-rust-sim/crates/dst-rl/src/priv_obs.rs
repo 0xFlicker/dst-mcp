@@ -130,11 +130,13 @@ local function chase_time(node)
     return 0
 end
 local impact_frame = {
-    spider=25, spider_hider=25, spider_dropper=25, spider_warrior=25,
-    tallbird=12, beefalo=12, hound=16, pigman=13,
+    spider=25, spider_hider=25, spider_dropper=25, spider_warrior=25, spider_spitter=25,
+    tallbird=12, beefalo=12, hound=16, firehound=16, icehound=16, pigman=13,
+    merm=13, otter=12, catcoon=12, killerbee=10, bee=10, lightninggoat=12,
     knight=14, knight_nightmare=14, bishop=24, bishop_nightmare=24,
-    crawlinghorror=16, terrorbeak=16, crawlingnightmare=16, nightmarebeak=16,
+    crawlinghorror=16, terrorbeak=16, crawlingnightmare=16, nightmarebeak=16, ruinsnightmare=16,
     worm=25, bat=10, frog=25, slurper=30, minotaur=16, bunnyman=13, tentacle=7,
+    monkey=11, slurtle=16, snurtle=16, mushgnome=18, molebat=14,
 }
 local function state_times(e)
     local sg = e.sg

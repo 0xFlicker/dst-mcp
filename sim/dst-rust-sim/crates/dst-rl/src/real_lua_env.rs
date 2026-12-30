@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use crate::priv_obs::PrivReader;
 use crate::sim_bridge::{
-    extract_native_actor_view, sync_enabled_light_emitters, update_darkness_ticks,
+    extract_native_actor_view_with_targets, sync_enabled_light_emitters, update_darkness_ticks,
 };
 use crate::{
     dispatch_client_rpc, load_rl_anim_catalog, translate_native_action, LatencyConfig,
@@ -27,76 +27,14 @@ use crate::{
 };
 
 mod record;
+mod roster;
 pub use record::RecordPolicy;
+use roster::{CrisisSwitch, EpisodePlan, ItemGrant, MobPlan, Scenario, BASE, CAVES, OVERWORLD};
+#[cfg(test)]
+use roster::{CAVES_STAGE_A, CAVES_STAGE_B, OVERWORLD_STAGE_A, OVERWORLD_STAGE_B};
 
 const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 const SIDE: u32 = 24;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum Scenario {
-    OverworldSurvival,
-    SpiderCombat,
-    CavesSurvival,
-    AncientGuardian,
-    OwSpiderSkirmish,
-    OwTallbirdNight,
-    OwBeefaloPairDayNight,
-    OwPigHoundPack,
-    OwClockworkRookInterference,
-    OwSwampGoatCoastMisc,
-    CvShadowNightmareMastery,
-    CvRuinsClockworkChasm,
-    CvCaveSpidersWebsDark,
-    CvDepthwormWave,
-    CvMonkeyPanfluteEcon,
-    CvSlurperFrogGearRecovery,
-    CvBunnymanBatSlurtle,
-    CvDarkRuinsEscape,
-    LcMidfightEquipRefuel,
-    LcMidfightHealCraft,
-    LcTentacleHazardKite,
-    LcWantedLootScavenge,
-    SurvOverworldOpening,
-    SurvCavesRuins,
-    BossAncientGuardian,
-}
-
-use Scenario::*;
-
-const BASE: [Scenario; 4] = [
-    OverworldSurvival,
-    SpiderCombat,
-    CavesSurvival,
-    AncientGuardian,
-];
-const SURFACE: &[Scenario] = &[
-    OwSpiderSkirmish,
-    OwTallbirdNight,
-    OwBeefaloPairDayNight,
-    OwPigHoundPack,
-    OwClockworkRookInterference,
-    OwSwampGoatCoastMisc,
-    SurvOverworldOpening,
-];
-const CAVES: &[Scenario] = &[
-    CvShadowNightmareMastery,
-    CvRuinsClockworkChasm,
-    CvCaveSpidersWebsDark,
-    CvDepthwormWave,
-    CvMonkeyPanfluteEcon,
-    CvSlurperFrogGearRecovery,
-    CvBunnymanBatSlurtle,
-    CvDarkRuinsEscape,
-    SurvCavesRuins,
-    BossAncientGuardian,
-];
-const CROSS: &[Scenario] = &[
-    LcMidfightEquipRefuel,
-    LcMidfightHealCraft,
-    LcTentacleHazardKite,
-    LcWantedLootScavenge,
-];
 
 /// Every VM stays on one shard. A named mix may infer that shard. Repeated
 /// entries intentionally weight the distribution without a separate schema.
@@ -117,30 +55,21 @@ fn scenarios(options: &PoolOptions) -> Result<(ShardKind, Vec<Scenario>), RlErro
         }
         for name in names {
             let scenario = Scenario::deserialize(serde_json::Value::String(name.clone()))?;
-            if !CROSS.contains(&scenario) {
-                let expected = if CAVES.contains(&scenario)
-                    || matches!(scenario, CavesSurvival | AncientGuardian)
-                {
-                    ShardKind::Caves
-                } else {
-                    ShardKind::Surface
-                };
-                if shard.is_some_and(|existing| existing != expected) {
-                    return Err(RlError::Pool(format!(
-                        "scenario {name} conflicts with shard"
-                    )));
-                }
-                shard = Some(expected);
+            let expected = scenario.shard();
+            if shard.is_some_and(|existing| existing != expected) {
+                return Err(RlError::Pool(format!(
+                    "scenario {name} conflicts with shard"
+                )));
             }
+            shard = Some(expected);
             mix.push(scenario);
         }
     } else if let Some(shard) = shard {
         mix.extend_from_slice(if shard == ShardKind::Caves {
             CAVES
         } else {
-            SURFACE
+            OVERWORLD
         });
-        mix.extend_from_slice(CROSS);
     } else {
         mix.push(BASE[base as usize]);
     }
@@ -161,6 +90,7 @@ pub struct RealLuaAssets {
     anims: Arc<AnimCatalog>,
     bank: Option<Arc<CombatArenaBank>>,
     indices: Vec<usize>,
+    archetype_indices: [Vec<usize>; 3],
     shard: ShardKind,
     mix: Vec<Scenario>,
 }
@@ -177,6 +107,7 @@ impl RealLuaAssets {
             shard,
         )?;
         let mut indices = Vec::new();
+        let mut archetype_indices: [Vec<usize>; 3] = Default::default();
         let bank = if let Some(path) = &options.arena_bank_path {
             let path = Path::new(path);
             if path.file_name().is_some_and(|name| name == "test.bin") {
@@ -243,6 +174,9 @@ impl RealLuaAssets {
                 }
                 bank.player_spawn(rec)?;
                 indices.push(i);
+                if let Some(bucket) = archetype_indices.get_mut(rec.archetype as usize) {
+                    bucket.push(i);
+                }
             }
             if indices.is_empty() {
                 return Err(RlError::Pool(format!("no arenas for {shard:?}")));
@@ -257,6 +191,7 @@ impl RealLuaAssets {
             anims,
             bank,
             indices,
+            archetype_indices,
             shard,
             mix,
         }))
@@ -269,7 +204,12 @@ impl RealLuaAssets {
         scenario: Scenario,
     ) -> Result<LoadedWorld, RlError> {
         if let Some(bank) = &self.bank {
-            let index = self.indices[pick(rng, self.indices.len())];
+            let pool = scenario
+                .preferred_archetype()
+                .and_then(|a| self.archetype_indices.get(a as usize))
+                .filter(|b| !b.is_empty())
+                .map_or(self.indices.as_slice(), Vec::as_slice);
+            let index = pool[pick(rng, pool.len())];
             let mut world = bank.hydrate_arena(index, seed)?;
             let count = bank.arenas[index].obs_cnt as usize;
             // The bank's light and web records are already in LightWorld and GroundCreep.
@@ -284,7 +224,7 @@ impl RealLuaAssets {
         };
         let mut map = WorldMap::new(SIDE, SIDE, tile);
         let mut grid = [u64::MAX; 64];
-        if matches!(scenario, CvRuinsClockworkChasm | CvDarkRuinsEscape) {
+        if scenario.uses_synthetic_chasm() {
             for row in &mut grid[17..44] {
                 *row &= !(0b111 << 36);
             }
@@ -391,214 +331,16 @@ fn episode_latency(options: &PoolOptions, rng: &mut DeterministicRng) -> Latency
         cfg.rtt_mean_ms = if local {
             rng.range_i64(25, 85) as f32
         } else {
-            rng.range_i64(120, 260) as f32
+            rng.range_i64(120, 240) as f32
         };
         cfg.rtt_jitter_ms = options
             .rtt_jitter_ms
-            .unwrap_or(if local { 30.0 } else { 45.0 });
+            .unwrap_or(if local { 25.0 } else { 40.0 });
+    }
+    if options.obs_delay_ticks.is_none() && options.rtt_mean_ms.is_none() {
+        cfg.obs_delay_ticks = rng.range_i64(0, 2) as u32;
     }
     cfg
-}
-
-struct Episode {
-    mode: TaskMode,
-    phase: &'static str,
-    horizon_seconds: u32,
-    mobs: &'static [&'static str],
-    items: &'static [&'static str],
-    equipment: &'static [&'static str],
-    ground: &'static [&'static str],
-    wave: usize,
-    engage_one: bool,
-    hp: f32,
-    sanity: f32,
-    dim_lantern: bool,
-}
-
-impl Episode {
-    fn sample(scenario: Scenario, shard: ShardKind, rng: &mut DeterministicRng) -> Self {
-        let cave = shard == ShardKind::Caves;
-        let mut plan = Self {
-            mode: TaskMode::FightClear,
-            phase: if cave { "night" } else { "day" },
-            horizon_seconds: 90,
-            mobs: &["spider"],
-            items: if cave {
-                &["lantern", "lightbulb", "perogies"]
-            } else {
-                &["carrot"]
-            },
-            equipment: &["axe", "armorwood", "footballhat"],
-            ground: &[],
-            wave: 0,
-            engage_one: false,
-            hp: 150.0,
-            sanity: 200.0,
-            dim_lantern: false,
-        };
-        match scenario {
-            OverworldSurvival | SurvOverworldOpening => {
-                plan.mode = TaskMode::ForageSurvive;
-                plan.horizon_seconds = 260;
-                plan.equipment = &["axe"];
-                plan.items = &["twigs", "cutgrass", "flint", "cutgrass", "twigs"];
-                plan.ground = &[
-                    "carrot",
-                    "twigs",
-                    "cutgrass",
-                    "flint",
-                    "grass",
-                    "sapling",
-                    "evergreen",
-                ];
-                if scenario == SurvOverworldOpening && rng.gen_bool(0.5) {
-                    plan.phase = "dusk";
-                }
-            }
-            CavesSurvival | SurvCavesRuins => {
-                plan.mode = TaskMode::ForageSurvive;
-                plan.horizon_seconds = 260;
-                plan.equipment = &["lantern"];
-                plan.items = &["axe", "lightbulb", "footballhat", "twigs", "cutgrass"];
-                plan.ground = &["lightbulb", "rocks", "flower_cave", "pillar_cave"];
-                plan.mobs = if scenario == SurvCavesRuins {
-                    &["spider_hider", "bat"]
-                } else {
-                    &["spider"]
-                };
-                plan.dim_lantern = true;
-            }
-            SpiderCombat => plan.horizon_seconds = 45,
-            AncientGuardian | BossAncientGuardian => {
-                plan.horizon_seconds = 900;
-                plan.mobs = &["minotaur"];
-                plan.equipment = &["hambat", "footballhat", "armorwood"];
-                plan.items = &["lantern", "lightbulb", "perogies", "perogies"];
-                plan.ground = &[
-                    "pillar_ruins",
-                    "pillar_ruins",
-                    "pillar_ruins",
-                    "pillar_ruins",
-                ];
-            }
-            OwSpiderSkirmish => {
-                plan.mobs = match pick(rng, 3) {
-                    0 => &["spider"],
-                    1 => &["spider", "spider_warrior"],
-                    _ => &["spider", "spider", "spider_warrior"],
-                };
-            }
-            OwTallbirdNight => {
-                plan.phase = if rng.gen_bool(0.5) { "dusk" } else { "night" };
-                plan.mobs = &["tallbird"];
-                plan.equipment = &["lantern", "armorwood", "footballhat"];
-                plan.items = &["axe", "lightbulb", "perogies"];
-            }
-            OwBeefaloPairDayNight => {
-                plan.horizon_seconds = 180;
-                plan.phase = if rng.gen_bool(0.5) { "day" } else { "night" };
-                plan.mobs = &["beefalo", "beefalo"];
-                plan.engage_one = true;
-                plan.items = &["lantern", "lightbulb", "perogies"];
-            }
-            OwPigHoundPack => plan.mobs = &["hound", "pigman", "hound"],
-            OwClockworkRookInterference => plan.mobs = &["knight", "bishop", "rook"],
-            OwSwampGoatCoastMisc => {
-                plan.mobs = if rng.gen_bool(0.5) {
-                    &["lightninggoat", "frog"]
-                } else {
-                    &["tentacle", "killerbee"]
-                }
-            }
-            CvShadowNightmareMastery => {
-                plan.sanity = 10.0;
-                plan.mobs = match pick(rng, 4) {
-                    0 => &["crawlinghorror"],
-                    1 => &["terrorbeak"],
-                    2 => &["crawlingnightmare"],
-                    _ => &["nightmarebeak"],
-                };
-                plan.items = &["molehat", "lantern", "lightbulb", "panflute"];
-            }
-            CvRuinsClockworkChasm => {
-                plan.mobs = &["knight_nightmare", "bishop_nightmare", "rook_nightmare"];
-                plan.items = &["molehat", "minerhat", "lightbulb", "lantern"];
-            }
-            CvCaveSpidersWebsDark => {
-                plan.mobs = &["spider_hider", "spider_dropper"];
-                plan.ground = &["dropperweb", "lightbulb"];
-                plan.dim_lantern = true;
-            }
-            CvDepthwormWave => {
-                plan.mobs = &["worm"];
-                plan.wave = 2;
-                plan.horizon_seconds = 180;
-            }
-            CvMonkeyPanfluteEcon => {
-                plan.mobs = &["monkey", "monkey", "monkey"];
-                plan.items = &[
-                    "panflute",
-                    "molehat",
-                    "minerhat",
-                    "yellowamulet",
-                    "lightbulb",
-                    "lantern",
-                ];
-            }
-            CvSlurperFrogGearRecovery => {
-                plan.mobs = &["slurper", "bunnyman", "frog"];
-                plan.items = &["molehat", "minerhat", "lightbulb", "lantern"];
-            }
-            CvBunnymanBatSlurtle => plan.mobs = &["bunnyman", "bat", "slurtle"],
-            CvDarkRuinsEscape => {
-                plan.mode = TaskMode::EvadeEscape;
-                plan.mobs = &["rook_nightmare", "slurper"];
-                plan.items = &["minerhat", "twigs", "cutgrass", "lantern"];
-                plan.ground = &["lightbulb", "flower_cave", "pillar_ruins"];
-                plan.dim_lantern = true;
-            }
-            LcMidfightEquipRefuel => {
-                plan.items = &[
-                    "lantern",
-                    "lightbulb",
-                    "minerhat",
-                    "molehat",
-                    "yellowamulet",
-                    "armormarble",
-                ];
-                plan.dim_lantern = true;
-                plan.phase = "night";
-            }
-            LcMidfightHealCraft => {
-                plan.items = &[
-                    "perogies",
-                    "healingsalve",
-                    "twigs",
-                    "twigs",
-                    "cutgrass",
-                    "cutgrass",
-                ];
-                plan.hp = 90.0;
-            }
-            LcTentacleHazardKite => {
-                plan.mobs = &["tentacle", "spider"];
-                plan.ground = &["tentacle"];
-                plan.engage_one = true;
-            }
-            LcWantedLootScavenge => {
-                plan.mode = TaskMode::ForageSurvive;
-                plan.ground = &[
-                    "pigskin",
-                    "meat",
-                    "twigs",
-                    "cutgrass",
-                    "pigskin",
-                    "lightbulb",
-                ];
-            }
-        }
-        plan
-    }
 }
 
 /// Pick a legal near-spawn location without placing training entities on
@@ -667,12 +409,34 @@ fn object_spec(lua: &mlua::Lua, name: &str, pos: Vec3) -> mlua::Result<Table> {
     Ok(t)
 }
 
-impl Episode {
+fn grant_spec(lua: &mlua::Lua, item: &ItemGrant) -> mlua::Result<Table> {
+    let t = lua.create_table_with_capacity(3, 0)?;
+    t.raw_set(1, item.prefab)?;
+    t.raw_set(2, item.count)?;
+    t.raw_set(3, item.pct)?;
+    Ok(t)
+}
+
+fn mob_spec(lua: &mlua::Lua, mob: &MobPlan, pos: Vec3) -> mlua::Result<Table> {
+    let t = lua.create_table_with_capacity(8, 0)?;
+    t.raw_set(1, mob.prefab)?;
+    t.raw_set(2, pos.x)?;
+    t.raw_set(3, pos.z)?;
+    t.raw_set(4, mob.stance.as_str())?;
+    t.raw_set(5, mob.is_goal)?;
+    t.raw_set(6, mob.is_bystander)?;
+    t.raw_set(7, mob.modifier.as_str())?;
+    t.raw_set(8, mob.delay_ticks)?;
+    Ok(t)
+}
+
+impl EpisodePlan {
     fn setup_table(
         &self,
         lua: &mlua::Lua,
         world: &LoadedWorld,
         rng: &mut DeterministicRng,
+        escape_goal: Option<Vec3>,
     ) -> Result<Table, RlError> {
         let t = lua.create_table()?;
         t.set("x", world.spawn_pos.x)?;
@@ -680,63 +444,66 @@ impl Episode {
         t.set("phase", self.phase)?;
         t.set("hp", self.hp)?;
         t.set("sanity", self.sanity)?;
-        t.set("dim", self.dim_lantern)?;
-        t.set("engage", self.engage_one)?;
-        t.set("aggressive", self.mode != TaskMode::ForageSurvive)?;
+        t.set("wild", self.wild_nightmare)?;
+        t.set("fissure_pulse", self.fissure_pulse)?;
+        t.set("dim_flower_tick", self.dim_flower_tick)?;
+        t.set("evade_mode", self.mode == TaskMode::EvadeEscape)?;
+        t.set("target_mode", self.mode == TaskMode::TargetMobs)?;
         t.set(
-            "items",
-            lua.create_sequence_from(self.items.iter().copied())?,
+            "aggressive",
+            matches!(
+                self.mode,
+                TaskMode::FightClear | TaskMode::TargetMobs | TaskMode::DefendOnly
+            ),
         )?;
-        t.set(
-            "equipment",
-            lua.create_sequence_from(self.equipment.iter().copied())?,
-        )?;
+        let equip_tbl = lua.create_table_with_capacity(self.equipment.len(), 0)?;
+        for (i, item) in self.equipment.iter().enumerate() {
+            equip_tbl.raw_set(i + 1, grant_spec(lua, item)?)?;
+        }
+        t.set("equipment", equip_tbl)?;
+        let item_tbl = lua.create_table_with_capacity(self.items.len(), 0)?;
+        for (i, item) in self.items.iter().enumerate() {
+            item_tbl.raw_set(i + 1, grant_spec(lua, item)?)?;
+        }
+        t.set("items", item_tbl)?;
+
         let mut occupied = vec![world.spawn_pos];
         let base_angle = rng.next_f32() * std::f32::consts::TAU;
-        let mobs = lua.create_table()?;
-        let distance = match self.mode {
-            TaskMode::ForageSurvive => 16.0,
-            _ if self.mobs[0] == "minotaur" => 11.0,
-            _ => 7.0,
-        };
-        for (i, name) in self
-            .mobs
-            .iter()
-            .copied()
-            .chain(std::iter::repeat_n("worm", self.wave))
-            .enumerate()
-        {
-            let pos = place(
-                world,
-                distance,
-                base_angle + i as f32 * 0.75,
-                3.0,
-                &occupied,
-                Some(1),
-            )?;
+        let mobs = lua.create_table_with_capacity(self.mobs.len(), 0)?;
+        for (i, m) in self.mobs.iter().enumerate() {
+            let angle = base_angle + i as f32 * 0.85;
+            let pos = place(world, m.dist, angle, 2.8, &occupied, Some(1))?;
             occupied.push(pos);
-            mobs.raw_set(i + 1, object_spec(lua, name, pos)?)?;
+            mobs.raw_set(i + 1, mob_spec(lua, m, pos)?)?;
         }
         t.set("mobs", mobs)?;
-        t.set("initial_mobs", self.mobs.len())?;
-        let props = lua.create_table()?;
-        for (i, name) in self.ground.iter().enumerate() {
-            let distance = if name.starts_with("pillar") {
-                9.0
+
+        let props = lua.create_table_with_capacity(self.ground.len(), 0)?;
+        let goal_angle = escape_goal.map(|g| (g.z - world.spawn_pos.z).atan2(g.x - world.spawn_pos.x));
+        for (i, &name) in self.ground.iter().enumerate() {
+            let (distance, angle) = if name.starts_with("pillar") {
+                (9.0, base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2)
+            } else if name == "dropperweb" {
+                // Place dropperweb near the path toward the escape/forage direction.
+                (4.5, goal_angle.unwrap_or(base_angle + 1.2))
+            } else if name == "spiderden" {
+                (7.5, base_angle)
+            } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
+                (4.2, base_angle + 2.1 + i as f32 * 1.2)
+            } else if matches!(name, "flower_cave" | "flower_cave_double" | "flower_cave_triple") {
+                (3.5, base_angle + 2.4 + i as f32 * 1.1)
             } else {
-                3.5 + i as f32 * 0.6
+                let d = if goal_angle.is_some() && name == "lightbulb" {
+                    9.5
+                } else {
+                    3.5 + i as f32 * 0.65
+                };
+                let a = goal_angle.unwrap_or(base_angle + 0.7) + i as f32 * 0.9;
+                (d, a)
             };
-            let angle = base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2;
             let pos = place(world, distance, angle, 1.4, &occupied, None)?;
             occupied.push(pos);
             props.raw_set(i + 1, object_spec(lua, name, pos)?)?;
-        }
-        let ground_light = self.phase == "night"
-            && !self.equipment.contains(&"lantern")
-            && self.mode != TaskMode::EvadeEscape;
-        if ground_light {
-            let pos = place(world, 1.8, base_angle + 2.5, 0.9, &occupied, None)?;
-            props.raw_set(self.ground.len() + 1, object_spec(lua, "lantern", pos)?)?;
         }
         t.set("props", props)?;
         // Separate world spawn randomness from the one-time Wilson construction.
@@ -750,27 +517,46 @@ impl Episode {
 const SCORE_LUA: &str = r#"
 local score = {}
 local urgent = { twigs=true, cutgrass=true, pigskin=true, meat=true, lightbulb=true }
+local valuable = {
+    lantern=true, footballhat=true, minerhat=true, molehat=true, ruinshat=true,
+    cane=true, yellowamulet=true, panflute=true, hambat=true, ruins_bat=true,
+    tentaclespike=true, eyebrellahat=true,
+}
 function score.begin(w, plan, wild)
+    local pending = 0
+    for _, spec in ipairs(plan.mobs) do
+        if (spec[8] or 0) > 0 then pending = pending + 1 end
+    end
     local s = {
-        plan=plan, player=w, wild=wild, mobs={}, by_id={}, loot={}, urgent=urgent, owned={}, listeners={},
+        plan=plan, player=w, wild=wild, mobs={}, by_id={}, loot={}, urgent=urgent,
+        owned={}, valuable_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
+        bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
+        evade_mode=(plan.evade_mode == true),
         required=0, collected=0,
-        pending=#plan.mobs-plan.initial_mobs, charlie_target=0,
+        pending=pending, charlie_target=0,
     }
     return s
 end
-function score.mob(state, m, index)
+function score.mob(state, m, index, is_goal, is_bystander)
     local c = m.components
     assert(c.health and c.combat, m.prefab.." has no health or combat component")
-    local row = { ent=m, hp=c.health.currenthealth, maxhp=c.health.maxhealth, goal=not state.plan.engage or index==1 }
-    state.mobs[index] = row
+    local row = {
+        ent=m, hp=c.health.currenthealth, maxhp=c.health.maxhealth,
+        goal=(is_goal ~= false), bystander=(is_bystander == true),
+    }
+    state.mobs[#state.mobs + 1] = row
     state.by_id[m.GUID] = row
     local p = state.player
     m:ListenForEvent("attacked", function(_, data)
         if data and data.attacker == p then
-            local dealt = math.min(row.hp, math.max(0, data.damageresolved or 0))
-            state.damage = state.damage + dealt / row.maxhp
-            row.hp = row.hp - dealt
+            if row.bystander then
+                state.bystander_hits = state.bystander_hits + 1
+            else
+                local dealt = math.min(row.hp, math.max(0, data.damageresolved or 0))
+                state.damage = state.damage + dealt / row.maxhp
+                row.hp = row.hp - dealt
+            end
         end
     end)
     m:ListenForEvent("loot_prefab_spawned", function(_, data)
@@ -783,14 +569,58 @@ function score.mob(state, m, index)
         row.dead = true
     end)
 end
+local function owned_by(item, w)
+    local inv_item = item and item.components and item.components.inventoryitem
+    return inv_item ~= nil and inv_item:GetGrandOwner() == w
+end
 function score.own(s, item)
     local w = s.player
     if s.owned[item.GUID] then return end
     s.owned[item.GUID] = true
+    if valuable[item.prefab] then s.valuable_owned[item.GUID] = item end
     if item.components.fueled then
         item:ListenForEvent("takefuel", function(_, data)
-            if data and data.fuelvalue > 0 and item.components.inventoryitem.owner == w then
-                s.fuels = s.fuels + 1
+            local f = item.components.fueled
+            if data and data.fuelvalue > 0 and owned_by(item, w) and f and f.maxfuel > 0 then
+                local before = (f.currentfuel - data.fuelvalue) / f.maxfuel
+                if before < 0.55 and s.fuels < 3 then
+                    s.fuels = s.fuels + 1
+                end
+            end
+        end)
+    end
+    if item.prefab == "panflute" and item.components.instrument and not item._rl_pf_hooked then
+        item._rl_pf_hooked = true
+        local orig = item.components.instrument.onplayed
+        item.components.instrument:SetOnPlayedFn(function(inst, musician)
+            if orig then orig(inst, musician) end
+            if musician == w then
+                local range = (TUNING and TUNING.PANFLUTE_SLEEPRANGE) or 15
+                local range_sq = range * range
+                local sleepable = 0
+                for _, row in ipairs(s.mobs) do
+                    local m = row.ent
+                    if not row.dead and m:IsValid() and m:GetDistanceSqToInst(w) <= range_sq then
+                        local mc = m.components
+                        local immune = m:HasTag("shadowcreature") or m:HasTag("nightmarecreature")
+                            or (mc.freezable and mc.freezable:IsFrozen())
+                            or (mc.pinnable and mc.pinnable:IsStuck())
+                            or (mc.fossilizable and mc.fossilizable:IsFossilized())
+                            or (not mc.sleeper and not mc.grogginess)
+                        local asleep = mc.sleeper and mc.sleeper:IsAsleep()
+                        local threat = (mc.combat and mc.combat.target == w) or not row.bystander
+                        if not immune and not asleep and threat then
+                            sleepable = sleepable + 1
+                        end
+                    end
+                end
+                if sleepable == 0 then
+                    s.pf_immune = s.pf_immune + 1
+                elseif s.evade_mode then
+                    s.pf_escape = s.pf_escape + 1
+                else
+                    s.pf_waste = s.pf_waste + 1
+                end
             end
         end)
     end
@@ -830,12 +660,13 @@ function score.listen(s)
     end)
     listen("attacked", function() s.hits = s.hits + 1 end)
     listen("killed", function(_, data)
-        if data and data.victim and s.by_id[data.victim.GUID] then s.kills = s.kills + 1 end
+        local row = data and data.victim and s.by_id[data.victim.GUID]
+        if row and row.goal and not row.bystander then s.kills = s.kills + 1 end
     end)
     listen("itemget", function(_, data)
         if data and data.item then
             local item = data.item
-            if item.components.inventoryitem.owner == w then acquired(s, item) end
+            if owned_by(item, w) then acquired(s, item) end
             score.own(s, item)
         end
     end)
@@ -848,27 +679,52 @@ function score.listen(s)
     listen("picksomething", function() s.forage = s.forage + 1 end)
     listen("builditem", function() s.crafts = s.crafts + 1 end)
 end
+local function has_room_for(inv, item)
+    if not inv then return false end
+    if not inv:IsFull() then return true end
+    local overflow = inv:GetOverflowContainer()
+    if overflow and not overflow:IsFull() then return true end
+    local eq = item.components.equippable
+    if eq and not inv:GetEquippedItem(eq.equipslot) then return true end
+    return false
+end
 function score.outcome(s)
     local victory = s.pending == 0
-    for _,row in ipairs(s.mobs) do
+    for _, row in ipairs(s.mobs) do
         if row.goal and not row.dead then victory = false end
     end
     local remaining = s.required - s.collected
     local health = s.player.components.health
     local dead = not health or health:IsDead() or s.player:HasTag("playerghost")
-    return dead, victory, s.damage, s.kills, s.hurt, s.healed, s.hits, s.forage, s.crafts, s.fuels, remaining
+    local hp = health and health.currenthealth or 0
+    local abandoned, recoverable = 0, 0
+    local inv = s.player.components.inventory
+    for guid, item in pairs(s.valuable_owned) do
+        if item:IsValid() and item.components.inventoryitem then
+            if not owned_by(item, s.player) then
+                abandoned = abandoned + 1
+                if has_room_for(inv, item) then recoverable = recoverable + 1 end
+            end
+        else
+            s.valuable_owned[guid] = nil
+        end
+    end
+    local pf_penalty = 2.5 * s.pf_immune + 1.5 * s.pf_waste + 0.15 * s.pf_escape
+    return dead, victory, s.damage, s.kills, s.hurt, s.healed, s.hits,
+           s.forage, s.crafts, s.fuels, remaining, s.bystander_hits,
+           pf_penalty, abandoned, recoverable, hp
 end
 
 -- The four native-trial worlds are already populated when recording starts.
 function score.trial(guid)
     local w = Ents[guid]
-    local s = score.begin(w, {mobs={}, initial_mobs=0}, false)
-    for _,e in pairs(Ents) do
+    local s = score.begin(w, {mobs={}, evade_mode=false}, false)
+    for _, e in pairs(Ents) do
         local c = e.components
         if e ~= w and c.health and c.combat and not e:HasTag("player") then
-            score.mob(s, e, #s.mobs+1)
+            score.mob(s, e, #s.mobs + 1, true, false)
         elseif c.inventoryitem then
-            if c.inventoryitem.owner == w then score.own(s, e)
+            if owned_by(e, w) then score.own(s, e)
             elseif not c.inventoryitem.owner then score.loot(s, e) end
         end
     end
@@ -911,7 +767,9 @@ impl TrialScore {
             return Ok(0.0);
         }
         let outcome: Outcome = self.sample.call(&self.state)?;
-        let (reward, done) = self.reward.update(outcome, mode, timeout, false, false);
+        let (reward, done) =
+            self.reward
+                .update(outcome, mode, timeout, false, true, RewardConfig::default());
         self.finished = done.is_some();
         Ok(reward)
     }
@@ -1004,17 +862,18 @@ LoadPrefabFile("electrocute_fx")
 local persistent = {}
 for guid, ent in pairs(Ents) do persistent[guid] = ent end
 local player_entities = {}
--- Wilson's ordinary equipped tools/armor can stay mounted across identical
--- loadouts. Restore their condition, and always respawn ground items, supplies
--- and anything with autonomous fuel, perish, sleep or burn behaviour.
+-- Simple equipped tools/armor can stay mounted across identical loadouts.
+-- Restore their exact sampled condition, and always respawn ground items,
+-- backpacks, supplies and anything with autonomous fuel/perish/sleep/burn state.
 local retained = {}
+local retainable = { axe=true, spear=true, footballhat=true, armorwood=true, cane=true }
 local function retain_kit(inv, nextplan)
     if inv:GetActiveItem() or inv:GetOverflowContainer() then return false end
     local equipped = {}
     local n = 0
-    for _,item in pairs(inv.equipslots) do
+    for _, item in pairs(inv.equipslots) do
         local c = item.components
-        if not (item.prefab == "axe" or item.prefab == "footballhat" or item.prefab == "armorwood")
+        if not retainable[item.prefab]
             or c.inventoryitem:IsWet() or (c.burnable and c.burnable.burning)
             or c.fueled or c.perishable then
             return false
@@ -1023,8 +882,8 @@ local function retain_kit(inv, nextplan)
         equipped[item.prefab] = item
     end
     if n ~= #nextplan.equipment then return false end
-    for _,name in ipairs(nextplan.equipment) do
-        if not equipped[name] then return false end
+    for _, spec in ipairs(nextplan.equipment) do
+        if not equipped[spec[1]] then return false end
     end
     for i = inv:GetNumSlots(), 1, -1 do
         local item = inv:GetItemInSlot(i)
@@ -1033,10 +892,12 @@ local function retain_kit(inv, nextplan)
             item:Remove()
         end
     end
-    for _,item in pairs(equipped) do
+    for _, spec in ipairs(nextplan.equipment) do
+        local item = equipped[spec[1]]
+        local pct = spec[3] or 1
         local c = item.components
-        if c.finiteuses then c.finiteuses:SetPercent(1) end
-        if c.armor then c.armor:SetPercent(1) end
+        if c.finiteuses then c.finiteuses:SetPercent(pct) end
+        if c.armor then c.armor:SetPercent(pct) end
         retained[item.GUID] = item
         retained[item.prefab] = item
     end
@@ -1096,15 +957,18 @@ local function clear(s, nextplan)
     error("episode entities did not retire")
 end
 
-local function setphase(phase, frac, wild)
+local function setphase(phase, frac, nm_phase)
     local ws = TheWorld.state
     ws.cycles, ws.phase, ws.cavephase, ws.timeinphase = 0, phase, phase, frac
     ws.isday, ws.isdusk, ws.isnight = phase == "day", phase == "dusk", phase == "night"
     ws.iscaveday, ws.iscavedusk, ws.iscavenight = ws.isday, ws.isdusk, ws.isnight
     ws.time = ws.isday and frac * .625 or (ws.isdusk and .625 + frac * .25 or .875 + frac * .125)
     ws.isnewmoon = ws.isnight
-    ws.nightmarephase = wild and "wild" or "calm"
-    ws.isnightmarewild, ws.isnightmarecalm = wild, not wild
+    ws.nightmarephase = nm_phase
+    ws.isnightmarewild = nm_phase == "wild"
+    ws.isnightmarecalm = nm_phase == "calm"
+    ws.isnightmarewarn = nm_phase == "warn"
+    ws.isnightmaredawn = nm_phase == "dawn"
 end
 
 local function require_spawn(name)
@@ -1118,28 +982,51 @@ local function put(spec)
     return obj
 end
 
+local function apply_condition(item, pct)
+    if not pct or pct >= 0.999 then return end
+    local c = item.components
+    if c.finiteuses then c.finiteuses:SetPercent(pct) end
+    if c.armor then c.armor:SetPercent(pct) end
+    if c.perishable then c.perishable:SetPercent(pct) end
+    if c.fueled then c.fueled:SetPercent(pct) end
+end
+
 local function mob(state, index)
-    if state.plan.mobs[index][1] == "beefalo" then
-        -- The herd component validates the offspring factory before it spawns.
+    local spec = state.plan.mobs[index]
+    local prefab = spec[1]
+    if prefab == "beefalo" then
         LoadPrefabFile("babybeefalo")
-    elseif state.plan.mobs[index][1] == "bishop" or state.plan.mobs[index][1] == "bishop_nightmare" then
+    elseif prefab == "bishop" or prefab == "bishop_nightmare" then
         LoadPrefabFile("bishop_charge")
+    elseif prefab == "spider_spitter" then
+        LoadPrefabFile("spider_web_spit")
     end
-    local m = put(state.plan.mobs[index])
+    local m = put(spec)
+    local stance, is_goal, is_bystander, modifier = spec[4], spec[5], spec[6], spec[7]
+    if modifier == "werepig" and m.components.werebeast then
+        m.components.werebeast:SetWere(180)
+    elseif modifier == "charged_goat" and m.setcharged then
+        m:setcharged(true)
+    elseif modifier == "shadow_monkey" then
+        m:PushEvent("ms_forcenightmarestate", { duration = 300 })
+    end
     local c = m.components
     -- The initial cooldown is relative to episode zero. Lua's scheduler
     -- keeps advancing across episodes even though the client clock restarts.
-    if c.combat and c.combat.laststartattacktime == 0 and index <= state.plan.initial_mobs then
+    if c.combat and c.combat.laststartattacktime == 0 and (spec[8] or 0) == 0 then
         c.combat.laststartattacktime = GetTime()
     end
-    score.mob(state, m, index)
-    if state.plan.aggressive then c.combat:SetTarget(state.player) end
+    score.mob(state, m, index, is_goal, is_bystander)
+    if stance == "hostile" and c.combat then
+        c.combat:SetTarget(state.player)
+    end
+    state.spawned[index] = true
     return m.GUID
 end
 
 local function setup(plan)
-    local wild = plan.sanity < 30 or plan.mobs[1][1] == "monkey"
-    setphase(plan.phase, 0, wild)
+    local nm_phase = plan.wild and "wild" or "calm"
+    setphase(plan.phase, 0, nm_phase)
     local w = rawget(_G, "ThePlayer")
     if not w then
         w = require_spawn("wilson")
@@ -1163,59 +1050,111 @@ local function setup(plan)
     c.hunger:SetCurrent(150)
     if c.temperature then c.temperature:SetTemperature(35) end
     if c.moisture then c.moisture:SetPercent(0) end
-    local s = score.begin(w, plan, wild)
-    local function grant(name, equip)
+    local s = score.begin(w, plan, plan.wild)
+    s.last_nm_phase = nm_phase
+    local function grant(spec, equip)
+        local name, count, pct = spec[1], spec[2] or 1, spec[3] or 1
         local item = require_spawn(name)
+        if count > 1 and item.components.stackable then
+            item.components.stackable:SetStackSize(count)
+        end
+        apply_condition(item, pct)
         score.own(s, item)
-        if plan.dim and name == "lantern" then item.components.fueled:SetPercent(0.18) end
         assert(inv:GiveItem(item), "cannot give "..name)
         if equip then
             inv:Equip(item)
             assert(inv:GetEquippedItem(item.components.equippable.equipslot) == item, "cannot equip "..name)
-            if name == "lantern" and not item.components.machine:IsOn() then item.components.machine:TurnOn() end
+            if name == "lantern" and item.components.machine and not item.components.machine:IsOn() then
+                item.components.machine:TurnOn()
+            end
         end
         return item
     end
-    for _,name in ipairs(plan.equipment) do
-        if retained[name] then score.own(s, retained[name]) else grant(name, true) end
+    for _, spec in ipairs(plan.equipment) do
+        local name = spec[1]
+        if retained[name] then
+            score.own(s, retained[name])
+        else
+            grant(spec, true)
+        end
     end
     retained = {}
-    -- Set up repeated supplies through their native stackable component.
-    -- Spawning a second entity for each extra twig or grass would retire it
-    -- again in the same GiveItem call.
-    local stacks = {}
-    for _,name in ipairs(plan.items) do
-        local stack = stacks[name]
-        if stack and not stack:IsFull() then
-            stack:SetStackSize(stack:StackSize() + 1)
-        else
-            stacks[name] = grant(name, false).components.stackable
-        end
+    for _, spec in ipairs(plan.items) do
+        grant(spec, false)
     end
 
     -- The optional persistent loadout must not change world spawn RNG.
     math.randomseed(plan.spawn_seed)
     local wake = {}
-    for _,spec in ipairs(plan.props) do
+    for _, spec in ipairs(plan.props) do
         local obj = put(spec)
         wake[#wake+1] = obj.GUID
-        if obj.prefab == "lantern" then
-            if not obj.components.machine:IsOn() then obj.components.machine:TurnOn() end
+        local pname = obj.prefab
+        if pname == "fissure" or pname == "fissure_lower" or pname == "nightmarelight" then
+            obj._nofissurechildren = true
+            if obj.components.childspawner then obj:RemoveComponent("childspawner") end
+            s.fissures[#s.fissures + 1] = obj
+            if obj.OnNightmarePhaseChanged then
+                obj:OnNightmarePhaseChanged(TheWorld.state.nightmarephase, true)
+            end
+        elseif pname == "spiderden" then
+            if obj.components.childspawner then obj:RemoveComponent("childspawner") end
+        elseif pname == "flower_cave" or pname == "flower_cave_double" or pname == "flower_cave_triple" then
+            s.dim_flowers[#s.dim_flowers + 1] = obj
         elseif obj.components.inventoryitem then
             score.loot(s, obj)
         end
     end
-    for i = 1, plan.initial_mobs do wake[#wake+1] = mob(s, i) end
+    local targets = {}
+    for i, spec in ipairs(plan.mobs) do
+        if (spec[8] or 0) == 0 then
+            local guid = mob(s, i)
+            wake[#wake+1] = guid
+            if plan.target_mode and spec[5] then
+                targets[#targets+1] = guid
+            end
+        end
+    end
     score.listen(s)
-    return w.GUID, wake, s, plan.engage and s.mobs[1].ent.GUID or nil
+    return w.GUID, wake, s, targets
 end
 
+local pulse_phases = { "wild", "dawn", "calm", "warn" }
 local function advance(s, tick, phase, frac)
-    setphase(phase, frac, s.wild)
-    if s.pending > 0 and tick >= 90 * #s.mobs then
-        s.pending = s.pending - 1
-        return mob(s, #s.mobs+1)
+    local nm_phase = s.wild and "wild" or "calm"
+    if s.plan.fissure_pulse then
+        local idx = (math.floor(tick / 300) % 4) + 1
+        nm_phase = pulse_phases[idx]
     end
+    setphase(phase, frac, nm_phase)
+    if nm_phase ~= s.last_nm_phase then
+        s.last_nm_phase = nm_phase
+        for _, f in ipairs(s.fissures) do
+            if f:IsValid() and f.OnNightmarePhaseChanged then
+                f:OnNightmarePhaseChanged(nm_phase, false)
+            end
+        end
+    end
+    if s.plan.dim_flower_tick > 0 and tick == s.plan.dim_flower_tick then
+        for _, fl in ipairs(s.dim_flowers) do
+            if fl:IsValid() and fl.components.pickable then
+                fl.components.pickable:MakeEmpty()
+            end
+        end
+    end
+    local spawned = nil
+    if s.pending > 0 then
+        for i, spec in ipairs(s.plan.mobs) do
+            local delay = spec[8] or 0
+            if not s.spawned[i] and delay > 0 and tick >= delay then
+                s.pending = s.pending - 1
+                local guid = mob(s, i)
+                spawned = spawned or {}
+                spawned[#spawned + 1] = guid
+            end
+        end
+    end
+    return spawned
 end
 
 local function nightvision(s)
@@ -1248,7 +1187,39 @@ struct Reward {
     dark_ticks: u32,
 }
 
-type Outcome = (bool, bool, f32, u32, f32, f32, u32, u32, u32, u32, usize);
+#[derive(Debug, Clone, Copy)]
+struct RewardConfig {
+    hit_penalty_mult: f32,
+    scavenging: bool,
+}
+
+impl Default for RewardConfig {
+    fn default() -> Self {
+        Self {
+            hit_penalty_mult: 1.0,
+            scavenging: false,
+        }
+    }
+}
+
+type Outcome = (
+    bool,  // dead
+    bool,  // killed_all
+    f32,   // damage
+    u32,   // kills
+    f32,   // hurt
+    f32,   // healed
+    u32,   // hits
+    u32,   // forage
+    u32,   // crafts
+    u32,   // fuels
+    usize, // remaining_loot
+    u32,   // bystander_hits
+    f32,   // pf_penalty
+    u32,   // abandoned_gear
+    u32,   // recoverable_abandoned_gear
+    f32,   // current_hp
+);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1277,20 +1248,52 @@ impl Reward {
         mode: TaskMode,
         timed_out: bool,
         escaped: bool,
-        scavenging: bool,
+        at_anchor: bool,
+        cfg: RewardConfig,
     ) -> (f32, Option<TerminalOutcome>) {
-        let (dead, killed_all, damage, kills, lost, healed, hits, forage, crafts, fuels, loot) =
-            result;
+        let (
+            dead,
+            killed_all,
+            damage,
+            kills,
+            lost,
+            healed,
+            hits,
+            forage,
+            crafts,
+            fuels,
+            loot,
+            bystander_hits,
+            pf_penalty,
+            abandoned,
+            recoverable_abandoned,
+            _hp,
+        ) = result;
+        let combat_done = killed_all && recoverable_abandoned == 0;
         let win = !dead
-            && ((mode == TaskMode::FightClear && killed_all)
-                || (mode == TaskMode::EvadeEscape && escaped)
-                || (scavenging && loot == 0));
+            && match mode {
+                TaskMode::FightClear | TaskMode::TargetMobs => combat_done,
+                TaskMode::DefendOnly => combat_done && at_anchor,
+                TaskMode::EvadeEscape => escaped,
+                TaskMode::ForageSurvive => cfg.scavenging && loot == 0,
+            };
+        let abandoned_potential = if mode == TaskMode::EvadeEscape {
+            0.0
+        } else {
+            0.25 * abandoned as f32
+        };
         // Difference of bounded episode totals: no positive cycle for healing
-        // after self-damage, re-killing a healed mob, or re-picking owned gear.
-        let score = damage + kills as f32 * 0.5 - (lost - healed.min(0.9 * lost)) / 75.0
-            + 0.08 * forage as f32
-            + 0.15 * crafts as f32
-            + 0.1 * fuels as f32
+        // after self-damage, re-killing a healed mob, dropping/picking owned
+        // gear, or spamming crafts/refuels/forage.
+        let score = damage
+            + kills as f32 * 0.5
+            - cfg.hit_penalty_mult * (lost - healed.min(0.9 * lost)) / 75.0
+            + 0.08 * forage.min(10) as f32
+            + 0.15 * crafts.min(3) as f32
+            + 0.10 * fuels.min(3) as f32
+            - 0.50 * bystander_hits as f32
+            - pf_penalty
+            - abandoned_potential
             - self.dark_ticks as f32 * 0.002;
         let mut reward = score - self.cumulative - 0.001;
         self.cumulative = score;
@@ -1299,14 +1302,20 @@ impl Reward {
             Some(TerminalOutcome::Death)
         } else if win {
             reward += 3.0 + (1.0 - hits as f32 / 4.0).max(0.0);
+            if mode != TaskMode::EvadeEscape && abandoned > 0 {
+                reward -= 1.0 * abandoned as f32;
+            }
             Some(TerminalOutcome::Victory)
         } else if timed_out {
-            reward -= if mode == TaskMode::ForageSurvive {
+            reward -= if mode == TaskMode::ForageSurvive && !cfg.scavenging {
                 0.1
             } else {
                 1.0
             };
-            Some(if mode == TaskMode::ForageSurvive && !scavenging {
+            if mode != TaskMode::EvadeEscape && abandoned > 0 {
+                reward -= 1.0 * abandoned as f32;
+            }
+            Some(if mode == TaskMode::ForageSurvive && !cfg.scavenging {
                 TerminalOutcome::Survived
             } else {
                 TerminalOutcome::Timeout
@@ -1336,7 +1345,9 @@ pub struct RealLuaEnv {
     scenario: Scenario,
     archetype: u8,
     task: TaskConditioning,
-    target: Option<Guid>,
+    target_guids: Vec<Guid>,
+    crisis_switch: Option<(CrisisSwitch, [f32; 2])>,
+    reward_cfg: RewardConfig,
     phase: &'static str,
     start_tick: u64,
     steps: u32,
@@ -1405,10 +1416,12 @@ impl RealLuaEnv {
             state,
             critic,
             player: Guid(0),
-            scenario: SpiderCombat,
+            scenario: Scenario::SpiderCombat,
             archetype: 0,
             task: TaskConditioning::default(),
-            target: None,
+            target_guids: Vec::new(),
+            crisis_switch: None,
+            reward_cfg: RewardConfig::default(),
             phase: "day",
             start_tick: 0,
             steps: 0,
@@ -1442,7 +1455,7 @@ impl RealLuaEnv {
     fn start_episode(&mut self, seed: u64) -> Result<(), RlError> {
         let mut rng = DeterministicRng::seed_from_u64(seed);
         self.scenario = self.assets.mix[pick(&mut rng, self.assets.mix.len())];
-        let plan = Episode::sample(self.scenario, self.assets.shard, &mut rng);
+        let plan = EpisodePlan::sample(self.scenario, self.assets.shard, &mut rng);
         let latency = episode_latency(&self.assets.options, &mut rng);
         let mut world = self.assets.geometry(seed, &mut rng, self.scenario)?;
         self.archetype = world.arena_archetype.unwrap_or(0) as u8;
@@ -1450,11 +1463,27 @@ impl RealLuaEnv {
             mode: plan.mode,
             waypoint: None,
         };
-        if plan.mode == TaskMode::EvadeEscape {
+        let escape_goal = if plan.mode == TaskMode::EvadeEscape || plan.crisis_switch.is_some() {
             let goal = place(&world, 15.0, 2.5, 5.0, &[world.spawn_pos], Some(3))?;
-            self.task.waypoint = Some([goal.x, goal.z]);
+            Some(goal)
+        } else {
+            None
+        };
+        if plan.mode == TaskMode::EvadeEscape {
+            let g = escape_goal.expect("escape goal");
+            self.task.waypoint = Some([g.x, g.z]);
+        } else if plan.mode == TaskMode::DefendOnly {
+            self.task.waypoint = Some([world.spawn_pos.x, world.spawn_pos.z]);
         }
-        let setup = plan.setup_table(self.sim.host().lua(), &world, &mut rng)?;
+        self.crisis_switch = plan
+            .crisis_switch
+            .zip(escape_goal)
+            .map(|(sw, g)| (sw, [g.x, g.z]));
+        self.reward_cfg = RewardConfig {
+            hit_penalty_mult: plan.hit_penalty_mult,
+            scavenging: plan.scavenging,
+        };
+        let setup = plan.setup_table(self.sim.host().lua(), &world, &mut rng, escape_goal)?;
         // Lua Update/StaticUpdate and the schedulers own monotonic tick
         // cursors. Reset the world and episode clocks, never rewind those
         // private cursors (which would freeze updates until they caught up).
@@ -1507,15 +1536,15 @@ impl RealLuaEnv {
                     .map(|spec| install_obstacle(&mut st, spec)),
             );
         }
-        let (player, wake, state, target): (u32, Vec<u32>, Table, Option<u32>) =
+        let (player, wake, state, targets): (u32, Vec<u32>, Table, Vec<u32>) =
             self.setup.call(setup)?;
         self.player = Guid(player);
         self.state = state;
+        self.target_guids = targets.into_iter().map(Guid).collect();
         if !reused {
             self.sim.set_player_guid(Some(self.player));
             self.sim.wake_entity(self.player)?;
         }
-        self.target = target.map(Guid);
         for guid in wake {
             self.sim.wake_entity(Guid(guid))?;
         }
@@ -1551,15 +1580,14 @@ impl RealLuaEnv {
     }
 
     fn snapshot(&mut self) -> Result<ZeroCheatView, RlError> {
-        let mut view = extract_native_actor_view(&self.sim, self.player, self.darkness, self.task)?;
+        let mut view = extract_native_actor_view_with_targets(
+            &self.sim,
+            self.player,
+            self.darkness,
+            self.task,
+            &self.target_guids,
+        )?;
         view.tick -= self.start_tick;
-        // EngageTarget follows the last visible position, never hidden motion.
-        if let Some(id) = self.target {
-            if let Some(ent) = view.entities.iter().find(|ent| ent.guid == id) {
-                self.task.waypoint = Some([ent.x, ent.z]);
-                view.player.task = self.task;
-            }
-        }
         Ok(view)
     }
 
@@ -1588,14 +1616,16 @@ impl RealLuaEnv {
                 .lights
                 .set_ambient_colour(0.0, 0.0, 0.0);
         }
-        let wave: Option<u32> = self.advance.call((
+        let wave: Option<Vec<u32>> = self.advance.call((
             &self.state,
             tick,
             phase,
             (phase_tick % length) as f32 / length as f32,
         ))?;
-        if let Some(mob) = wave {
-            self.sim.wake_entity(Guid(mob))?;
+        if let Some(mobs) = wave {
+            for guid in mobs {
+                self.sim.wake_entity(Guid(guid))?;
+            }
         }
         self.rpc.drain_due(tick, &mut self.due);
         for q in self.due.drain(..) {
@@ -1638,23 +1668,45 @@ impl RealLuaEnv {
         }
         self.steps += 1;
         let outcome: Outcome = self.outcome.call(&self.state)?;
+        let dead = outcome.0;
+        let hp = outcome.15;
+        let elapsed = self.sim.tick() - self.start_tick;
+        // Mid-episode crisis switch: planner flips directive to EvadeEscape.
+        if !dead {
+            if let Some((sw, goal)) = self.crisis_switch {
+                if elapsed >= u64::from(sw.trigger_tick) || hp <= sw.trigger_hp {
+                    self.crisis_switch = None;
+                    self.task.mode = TaskMode::EvadeEscape;
+                    self.task.waypoint = Some(goal);
+                    self.target_guids.clear();
+                    self.state.set("evade_mode", true)?;
+                }
+            }
+        }
+        let player_pos = self
+            .sim
+            .host()
+            .state()
+            .borrow()
+            .entities
+            .world_position(self.player);
         let escaped = self.task.mode == TaskMode::EvadeEscape
-            && self.task.waypoint.is_some_and(|[x, z]| {
-                let p = self
-                    .sim
-                    .host()
-                    .state()
-                    .borrow()
-                    .entities
-                    .world_position(self.player);
-                (p.x - x).hypot(p.z - z) < 2.0
-            });
+            && self
+                .task
+                .waypoint
+                .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) < 2.5);
+        let at_anchor = self.task.mode != TaskMode::DefendOnly
+            || self
+                .task
+                .waypoint
+                .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) <= 3.0);
         let (reward, done) = self.reward.update(
             outcome,
             self.task.mode,
             self.steps >= self.horizon,
             escaped,
-            self.scenario == LcWantedLootScavenge,
+            at_anchor,
+            self.reward_cfg,
         );
         if !reward.is_finite() {
             return Err(RlError::Sim("non-finite reward".into()));
@@ -1662,10 +1714,14 @@ impl RealLuaEnv {
         self.last_terminal = done;
         if done.is_none() {
             self.delivered = if delayed {
-                self.ring
+                let mut view = self
+                    .ring
                     .read_at(self.sim.tick() - self.start_tick)
                     .expect("seeded delay ring")
-                    .clone()
+                    .clone();
+                // Directive updates arrive immediately from the local client planner.
+                view.player.task = self.task;
+                view
             } else {
                 self.snapshot()?
             };
@@ -1738,6 +1794,7 @@ mod tests {
             num_envs: 1,
             enable_priv_obs: Some(true),
             rtt_mean_ms: Some(0.0),
+            obs_delay_ticks: Some(0),
             ..Default::default()
         };
         Some(RealLuaAssets::new(config, scripts.clone()).unwrap())
@@ -1758,12 +1815,24 @@ mod tests {
             .all(|&x| x == 0.0));
     }
 
+    fn find_dark_ruins_bailout_seed() -> u64 {
+        for seed in 1u64..2000 {
+            let mut rng = DeterministicRng::seed_from_u64(seed);
+            let _ = pick(&mut rng, 1);
+            let plan = EpisodePlan::sample(Scenario::CvS2EvadeRuinsDisaster, ShardKind::Caves, &mut rng);
+            if plan.start_unlit {
+                return seed;
+            }
+        }
+        panic!("expected a dark ruins bailout seed");
+    }
+
     #[test]
     fn starting_stacks_build_a_torch_across_warm_resets() {
         let Some(mut assets) = assets(ShardKind::Surface) else {
             return;
         };
-        Arc::get_mut(&mut assets).unwrap().mix = vec![OverworldSurvival];
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OverworldSurvival];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         for _ in 0..2 {
             for prefab in ["twigs", "cutgrass"] {
@@ -1816,7 +1885,7 @@ mod tests {
         let Some(mut assets) = assets(ShardKind::Surface) else {
             return;
         };
-        Arc::get_mut(&mut assets).unwrap().mix = vec![OverworldSurvival];
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OverworldSurvival];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         let blocker = install_obstacle(
             &mut env.sim.host().state().borrow_mut(),
@@ -1865,12 +1934,16 @@ mod tests {
         for (won, expected) in [(false, 4), (true, 1)] {
             env.horizon = 1;
             env.task.mode = TaskMode::FightClear;
+            env.reward_cfg.hit_penalty_mult = 1.0;
             env.outcome = env
                 .sim
                 .host()
                 .lua()
                 .create_function(move |_, _: Table| {
-                    Ok((false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0))
+                    Ok((
+                        false, won, 0.0f32, 0u32, 120.0f32, 0.0f32, 4u32, 0u32, 0u32, 0u32,
+                        0usize, 0u32, 0.0f32, 0u32, 0u32, 30.0f32,
+                    ))
                 })
                 .unwrap();
             let (reward, done) = env.step(NativeAction::default()).unwrap();
@@ -1904,6 +1977,8 @@ mod tests {
             return;
         };
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        // SpiderCombat uses T0Bare (no armor!) + 4x hit penalty.
+        assert!(env.view().inv[1].is_none() && env.view().inv[2].is_none());
         let first = env.view().encode_native_v1();
         let address = env.sim.host().lua().globals().to_pointer();
         let start = Instant::now();
@@ -1991,27 +2066,248 @@ mod tests {
 
     #[test]
     fn canonical_roster_in_a_warm_vm_per_shard() {
+        assert_eq!(OVERWORLD_STAGE_A.len(), 13);
+        assert_eq!(OVERWORLD_STAGE_B.len(), 13);
+        assert_eq!(OVERWORLD.len(), 26);
+        assert_eq!(CAVES_STAGE_A.len(), 11);
+        assert_eq!(CAVES_STAGE_B.len(), 11);
+        assert_eq!(CAVES.len(), 22);
         for shard in [ShardKind::Surface, ShardKind::Caves] {
             let Some(assets) = assets(shard) else {
                 return;
             };
             let mut env = RealLuaEnv::new(assets, 0).unwrap();
-            let mix = if shard == ShardKind::Surface {
-                SURFACE
+            let list: Vec<Scenario> = if shard == ShardKind::Surface {
+                std::iter::once(Scenario::OverworldSurvival)
+                    .chain(std::iter::once(Scenario::SpiderCombat))
+                    .chain(OVERWORLD.iter().copied())
+                    .collect()
             } else {
-                CAVES
+                std::iter::once(Scenario::CavesSurvival)
+                    .chain(std::iter::once(Scenario::AncientGuardian))
+                    .chain(CAVES.iter().copied())
+                    .collect()
             };
-            for &scenario in mix.iter().chain(CROSS) {
-                eprintln!("scenario {scenario:?} {shard:?}");
+            for scenario in list {
                 Arc::get_mut(&mut env.assets).unwrap().mix = vec![scenario];
-                env.reset(Some(77)).unwrap();
-                check(&env);
-                for _ in 0..105 {
-                    env.step(NativeAction::default()).unwrap();
+                for seed in [77u64, 193, 404] {
+                    env.reset(Some(seed)).unwrap();
                     check(&env);
+                    for _ in 0..12 {
+                        env.step(NativeAction::default()).unwrap();
+                        check(&env);
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn target_mobs_marks_designated_targets_and_penalizes_bystander_hits() {
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OwS2SwampTentacleHazard];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::TargetMobs);
+        assert_eq!(env.target_guids.len(), 1);
+        let designated: Vec<_> = env
+            .view()
+            .entities
+            .iter()
+            .filter(|e| e.is_designated_target)
+            .collect();
+        assert_eq!(designated.len(), 1);
+        assert_eq!(designated[0].guid, env.target_guids[0]);
+        assert!(matches!(designated[0].prefab.as_str(), "merm" | "spider_warrior"));
+        let enc = env.view().encode_native_v1();
+        assert_eq!(enc.obs[45], 1.0); // TargetMobs bit
+        // Strike a bystander tentacle directly and verify -0.5 penalty + zero damage credit.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, row in ipairs(s.mobs) do
+                    if row.bystander then
+                        row.ent:PushEvent("attacked", { attacker = s.player, damageresolved = 34 })
+                        break
+                    end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (r, done) = env.step(NativeAction::default()).unwrap();
+        assert!(!done);
+        assert!(r <= -0.45, "expected bystander hit penalty, got {r}");
+    }
+
+    #[test]
+    fn panflute_economy_prices_immune_waste_and_evade_correctly() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::CvS1ShadowNightmare];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        // Force a panflute in bag and play it against a shadow creature -> immune (-2.5).
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local pf = inv:FindItem(function(i) return i.prefab == "panflute" end)
+                if not pf then
+                    pf = SpawnPrefab("panflute")
+                    inv:GiveItem(pf)
+                    -- score.own runs on itemget!
+                end
+                pf.components.instrument:Play(s.player)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (r_immune, _) = env.step(NativeAction::default()).unwrap();
+        assert!(r_immune <= -2.4, "expected -2.5 immune panflute penalty, got {r_immune}");
+
+        // Now test against sleepable shadow monkeys in FightClear (-1.5) vs EvadeEscape (-0.15).
+        Arc::get_mut(&mut env.assets).unwrap().mix = vec![Scenario::CvS1ShadowMonkeySingle];
+        env.reset(Some(55)).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local pf = SpawnPrefab("panflute")
+                s.player.components.inventory:GiveItem(pf)
+                pf.components.instrument:Play(s.player)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (r_waste, _) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            (-1.8..-1.3).contains(&r_waste),
+            "expected ~-1.5 fight-mode panflute waste, got {r_waste}"
+        );
+        // Wake monkeys and switch to evade_mode -> small -0.15 cost.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                s.evade_mode = true
+                for _, row in ipairs(s.mobs) do
+                    if row.ent.components.sleeper then row.ent.components.sleeper:WakeUp() end
+                end
+                local pf = s.player.components.inventory:FindItem(function(i) return i.prefab == "panflute" end)
+                pf.components.instrument:Play(s.player)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (r_evade, _) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            (-0.35..-0.10).contains(&r_evade),
+            "expected ~-0.15 evade panflute cost, got {r_evade}"
+        );
+    }
+
+    #[test]
+    fn stand_ground_requires_returning_to_anchor_after_kills() {
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OwS2StandGround];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::DefendOnly);
+        let anchor = env.task.waypoint.unwrap();
+        // Move Wilson far from anchor and kill all goal attackers: should NOT win yet.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s, ax, az = ...
+                s.player.Physics:Teleport(ax + 6.0, 0, az)
+                for _, row in ipairs(s.mobs) do
+                    if row.goal then row.ent.components.health:Kill() end
+                end
+            "#,
+            )
+            .call::<()>((&env.state, anchor[0], anchor[1]))
+            .unwrap();
+        let (_, done_far) = env.step(NativeAction::default()).unwrap();
+        assert!(!done_far, "StandGround must not win while away from anchor");
+        // Return Wilson within 3u of anchor -> immediate Victory!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s, ax, az = ...
+                s.player.Physics:Teleport(ax + 1.0, 0, az)
+            "#,
+            )
+            .call::<()>((&env.state, anchor[0], anchor[1]))
+            .unwrap();
+        let (_, done_home) = env.step(NativeAction::default()).unwrap();
+        assert!(done_home);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
+    }
+
+    #[test]
+    fn abandoned_lantern_waits_for_recovery_and_zero_farms() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::CvS1CaveSpiders];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        // Drop owned lantern and kill the spider -> victory waits until lantern is recovered.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local l = inv:FindItem(function(i) return i.prefab == "lantern" end)
+                    or inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+                assert(l and l.prefab == "lantern")
+                inv:DropItem(l, true, true)
+                s._test_lantern = l
+                for _, row in ipairs(s.mobs) do
+                    if row.goal then row.ent.components.health:Kill() end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_dropped) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            !done_dropped,
+            "victory should wait for recoverable dropped lantern"
+        );
+        // Recover lantern -> Victory!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                assert(s.player.components.inventory:GiveItem(s._test_lantern))
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_recovered) = env.step(NativeAction::default()).unwrap();
+        assert!(done_recovered);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
     }
 
     #[test]
@@ -2019,7 +2315,10 @@ mod tests {
         let Some(mut assets) = assets(ShardKind::Caves) else {
             return;
         };
-        Arc::get_mut(&mut assets).unwrap().mix = vec![CvDarkRuinsEscape];
+        let seed = find_dark_ruins_bailout_seed();
+        let cfg = Arc::get_mut(&mut assets).unwrap();
+        cfg.mix = vec![Scenario::CvS2EvadeRuinsDisaster];
+        cfg.options.seed = seed;
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         let player = env.player;
         let measure = |env: &mut RealLuaEnv| {
@@ -2038,7 +2337,6 @@ mod tests {
                 .lua()
                 .load(
                     r#"
-                -- Keep rook knockback from moving Wilson into a glowing flower.
                 local s = ...
                 for _,m in ipairs(s.mobs) do m.ent:Remove() end
                 s.player:ListenForEvent("attackedbygrue", function() s.struck = true end)
@@ -2055,7 +2353,7 @@ mod tests {
             panic!("Charlie never struck")
         };
         let cold = measure(&mut env);
-        env.reset(Some(193)).unwrap();
+        env.reset(Some(seed)).unwrap();
         assert_eq!(player, env.player);
         assert_eq!(cold, measure(&mut env));
     }
@@ -2065,8 +2363,10 @@ mod tests {
         let Some(mut assets) = assets(ShardKind::Caves) else {
             return;
         };
+        let seed = find_dark_ruins_bailout_seed();
         let cfg = Arc::get_mut(&mut assets).unwrap();
-        cfg.mix = vec![CvDarkRuinsEscape];
+        cfg.mix = vec![Scenario::CvS2EvadeRuinsDisaster];
+        cfg.options.seed = seed;
         cfg.options.obs_delay_ticks = Some(8);
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         env.step(NativeAction::default()).unwrap();
@@ -2088,7 +2388,7 @@ mod tests {
         let Some(mut assets) = assets(ShardKind::Surface) else {
             return;
         };
-        Arc::get_mut(&mut assets).unwrap().mix = vec![LcWantedLootScavenge];
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OwS2ForageScavenge];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         env.sim
             .host()
@@ -2104,6 +2404,12 @@ mod tests {
             for i=1,inv.maxslots do
                 if not inv.itemslots[i] then assert(inv:GiveItem(SpawnPrefab("axe"))) end
             end
+            local ov = inv:GetOverflowContainer()
+            if ov then
+                for i=1,ov.numslots do
+                    if not ov.slots[i] then assert(ov:GiveItem(SpawnPrefab("axe"))) end
+                end
+            end
             inv.ignorefull = true
             assert(not inv:GiveItem(items[1]))
             assert(s.forage == 0)
@@ -2111,7 +2417,7 @@ mod tests {
             inv:DestroyContents()
             lost:Remove()
             for _,item in ipairs(items) do assert(inv:GiveItem(item)) end
-            assert(inv:Has("pigskin", 2) and s.forage == 5)
+            assert(inv:Has("pigskin", 2) and s.forage == 4)
         "#,
             )
             .call::<()>(&env.state)
@@ -2126,7 +2432,7 @@ mod tests {
         let Some(mut assets) = assets(ShardKind::Surface) else {
             return;
         };
-        Arc::get_mut(&mut assets).unwrap().mix = vec![LcWantedLootScavenge];
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OwS2ForageScavenge];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         let loot = env
             .view()
@@ -2143,7 +2449,7 @@ mod tests {
             Some(&mut labels),
         )
         .unwrap();
-        assert_eq!(labels[14], 6.0 / 16.0);
+        assert_eq!(labels[14], 5.0 / 16.0);
         assert_eq!(labels[16 + loot * 16 + 15], 1.0);
         let id = env.view().entities[loot].guid.0;
         let transfer: Function = env
@@ -2174,18 +2480,34 @@ mod tests {
             Some(&mut labels),
         )
         .unwrap();
-        assert_eq!(labels[14], 5.0 / 16.0);
+        assert_eq!(labels[14], 4.0 / 16.0);
     }
 
     #[test]
     fn score_never_pays_for_more_healing_than_loss() {
-        let outcome = (false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1);
+        let outcome = (
+            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0, 0.0, 0, 0, 150.0,
+        );
         let mut reward = Reward::default();
-        let (r, done) = reward.update(outcome, TaskMode::FightClear, false, false, false);
+        let (r, done) = reward.update(
+            outcome,
+            TaskMode::FightClear,
+            false,
+            false,
+            true,
+            RewardConfig::default(),
+        );
         assert!(r < 0.0 && done.is_none());
         assert!((r + 1.0 / 75.0 + 0.001).abs() < 1e-6);
         assert_eq!(
-            reward.update(outcome, TaskMode::FightClear, false, false, false),
+            reward.update(
+                outcome,
+                TaskMode::FightClear,
+                false,
+                false,
+                true,
+                RewardConfig::default(),
+            ),
             (-0.001, None)
         );
     }
@@ -2195,14 +2517,12 @@ mod tests {
         let Some(mut assets) = assets(ShardKind::Caves) else {
             return;
         };
-        Arc::get_mut(&mut assets).unwrap().mix = vec![CvRuinsClockworkChasm];
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::CvS2RuinsClockworkPair];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         env.reset(Some(11)).unwrap();
         let original = env.sim.player_guid().unwrap();
         // Advance 1 step so Drownable's DoTaskInTime(0) sets `enabled = true`.
         assert!(!env.step(NativeAction::default()).unwrap().1);
-        // Move Wilson onto an impassable cave void tile and trigger fall-in-void,
-        // verifying Drownable:OnFallInVoid -> Drownable:Teleport() returns him to passable ground.
         env.sim
             .host()
             .lua()
@@ -2242,7 +2562,6 @@ mod tests {
             if entered_fall && px.hypot(pz) < 25.0 {
                 let state = env.sim.host().state().borrow();
                 assert!(state.map.is_passable_at_point(px, 0.0, pz, false));
-                // Visual ground can overhang the void. Require actual land too.
                 assert!(state.map.is_above_ground_at_point(px, 0.0, pz, false));
                 returned_to_land = true;
                 break;
@@ -2256,9 +2575,149 @@ mod tests {
             returned_to_land,
             "expected Drownable:Teleport() to return Wilson onto arena ground"
         );
-        // Warm reset after fall/drown state must also stay error-free.
         env.reset(Some(12)).unwrap();
         env.step(NativeAction::default()).unwrap();
         check(&env);
+    }
+
+    #[test]
+    fn crisis_switch_flips_mode_to_evade_escape_mid_episode() {
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        // Find a seed for OwS2EvadeOverwhelmed that starts in FightClear with a crisis switch.
+        let mut chosen = None;
+        for seed in 1u64..500 {
+            let mut rng = DeterministicRng::seed_from_u64(seed);
+            let _ = pick(&mut rng, 1);
+            let plan = EpisodePlan::sample(Scenario::OwS2EvadeOverwhelmed, ShardKind::Surface, &mut rng);
+            if plan.mode == TaskMode::FightClear && plan.crisis_switch.is_some() {
+                chosen = Some(seed);
+                break;
+            }
+        }
+        let seed = chosen.expect("expected crisis switch seed");
+        let cfg = Arc::get_mut(&mut assets).unwrap();
+        cfg.mix = vec![Scenario::OwS2EvadeOverwhelmed];
+        cfg.options.seed = seed;
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::FightClear);
+        assert!(env.crisis_switch.is_some());
+        // Drop HP below trigger threshold -> immediately flips to EvadeEscape!
+        env.sim
+            .host()
+            .lua()
+            .load("ThePlayer.components.health:SetCurrentHealth(35)")
+            .exec()
+            .unwrap();
+        let (_, done) = env.step(NativeAction::default()).unwrap();
+        assert!(!done);
+        assert_eq!(env.task.mode, TaskMode::EvadeEscape);
+        assert!(env.task.waypoint.is_some());
+        assert!(env.state.get::<bool>("evade_mode").unwrap());
+        assert_eq!(env.view().player.task.mode, TaskMode::EvadeEscape);
+    }
+
+    #[test]
+    fn mob_modifiers_and_archetype_bucketing_work_end_to_end() {
+        // Verify werepig, charged_goat, shadow_monkey, and walking cane in T2+ kits.
+        let Some(mut ow_assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut saw_werepig = false;
+        let mut saw_charged_goat = false;
+        let mut saw_cane = false;
+        Arc::get_mut(&mut ow_assets).unwrap().mix = vec![Scenario::OwS1PigWerepig];
+        let mut env = RealLuaEnv::new(ow_assets, 0).unwrap();
+        for seed in 1u64..40 {
+            env.reset(Some(seed)).unwrap();
+            let is_were: bool = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local m = s.mobs[1].ent
+                    return m.components.werebeast ~= nil and m.components.werebeast:IsInWereState()
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            saw_werepig |= is_were;
+            saw_cane |= env
+                .view()
+                .inv
+                .iter()
+                .flatten()
+                .any(|item| item.prefab == "cane");
+            if saw_werepig && saw_cane {
+                break;
+            }
+        }
+        assert!(saw_werepig, "expected werepig transform in OwS1PigWerepig");
+        assert!(saw_cane, "expected walking cane in T2+ draws");
+
+        Arc::get_mut(&mut env.assets).unwrap().mix = vec![Scenario::OwS1Voltgoat];
+        for seed in 1u64..40 {
+            env.reset(Some(seed)).unwrap();
+            let is_charged: bool = env
+                .sim
+                .host()
+                .lua()
+                .load("local s = ...; return s.mobs[1].ent:HasTag('charged')")
+                .call(&env.state)
+                .unwrap();
+            if is_charged {
+                saw_charged_goat = true;
+                break;
+            }
+        }
+        assert!(
+            saw_charged_goat,
+            "expected charged volt goat in OwS1Voltgoat"
+        );
+
+        let Some(mut cv_assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut cv_assets).unwrap().mix = vec![Scenario::CvS1ShadowMonkeySingle];
+        let cv_env = RealLuaEnv::new(cv_assets, 0).unwrap();
+        let is_shadow_monkey: bool = cv_env
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return s.mobs[1].ent:HasTag('nightmare')")
+            .call(&cv_env.state)
+            .unwrap();
+        assert!(
+            is_shadow_monkey,
+            "expected nightmare shadow monkey in CvS1ShadowMonkeySingle"
+        );
+
+        // If local train.bin is present, confirm archetype-matched hydration works cleanly.
+        let bank_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../.local/combat_arenas/train.bin");
+        if bank_path.exists() {
+            let scripts = cv_env.assets.scripts.clone();
+            let cfg = PoolOptions {
+                real_lua: true,
+                scenario: 1,
+                seed: 7,
+                num_envs: 1,
+                shard: Some("overworld".into()),
+                scenario_mix: Some(vec!["ow_s1_marotter".into()]),
+                arena_bank_path: Some(bank_path.to_string_lossy().into_owned()),
+                rtt_mean_ms: Some(0.0),
+                obs_delay_ticks: Some(0),
+                enable_priv_obs: Some(true),
+                ..Default::default()
+            };
+            let bank_assets = RealLuaAssets::new(cfg, scripts).unwrap();
+            let mut bank_env = RealLuaEnv::new(bank_assets, 0).unwrap();
+            assert_eq!(bank_env.archetype, 2, "marotter must pick coast arch 2");
+            bank_env.step(NativeAction::default()).unwrap();
+            check(&bank_env);
+        }
     }
 }
