@@ -397,7 +397,8 @@ pub fn boot_world_runtime(
             "RemovePhysicsColliders", "ChangeToObstaclePhysics", "ChangeToCharacterPhysics",
             "ChangeToInventoryPhysics", "ChangeToGhostPhysics", "ChangeToInventoryItemPhysics",
             "Launch", "Launch2", "LaunchAt", "LaunchAndClearArea",
-            "SetDebugEntity", "GetDebugEntity", "dprint", "print",
+            "SetDebugEntity", "GetDebugEntity", "GetDebugString", "dprint", "print",
+            "InGamePlay", "IsPaused", "PrefabExists",
             "c_find", "c_findnext", "c_spawn", "c_give", "c_gonext",
             "IsSpecialEventActive", "WORLD_SPECIAL_EVENT", "SPECIAL_EVENTS",
             "IsAny_YearOfThe_SpecialEventActive", "IsFestivalEventActive",
@@ -522,6 +523,9 @@ pub fn boot_world_runtime(
         POPULATING = false
         function GetDebugEntity() return nil end
         function SetDebugEntity() end
+        function GetDebugString() return "" end
+        function InGamePlay() return true end
+        function IsPaused() return TheNet:IsServerPaused() end
         function AwardPlayerAchievement() end
         function AwardRadialAchievement() end
         function NotifyPlayerProgress() end
@@ -738,12 +742,38 @@ pub fn boot_world_runtime(
             monstermeat = "meats",
             cookedmonstermeat = "meats",
             meat = "meats",
+            cookedmeat = "meats",
             smallmeat = "meats",
+            cookedsmallmeat = "meats",
+            drumstick = "meats",
+            drumstick_cooked = "meats",
+            batwing = "meats",
+            batwing_cooked = "meats",
+            batnose = "meats",
+            batnose_cooked = "meats",
+            fishmeat = "meats",
+            fishmeat_cooked = "meats",
+            fishmeat_small = "meats",
+            fishmeat_small_cooked = "meats",
+            froglegs_cooked = "froglegs",
+            tallbirdegg_cooked = "tallbirdegg",
             carrot = "veggies",
+            carrot_cooked = "veggies",
             berries = "veggies",
+            berries_cooked = "veggies",
+            berries_juicy = "veggies",
+            berries_juicy_cooked = "veggies",
             red_cap = "mushrooms",
+            red_cap_cooked = "mushrooms",
             green_cap = "mushrooms",
+            green_cap_cooked = "mushrooms",
             blue_cap = "mushrooms",
+            blue_cap_cooked = "mushrooms",
+            moon_cap_cooked = "moon_mushroom",
+            cave_banana = "veggies",
+            cave_banana_cooked = "veggies",
+            kelp = "veggies",
+            kelp_cooked = "veggies",
             perogies = "preparedfoods",
             trailmix = "preparedfoods",
             butterflymuffin = "preparedfoods",
@@ -850,6 +880,21 @@ pub fn boot_world_runtime(
                     RegisterPrefabs(p)
                 end
             end
+        end
+
+        function PrefabExists(name)
+            if type(name) ~= "string" or name == "" then
+                return false
+            end
+            if Prefabs[name] ~= nil then
+                return true
+            end
+            local file = PREFAB_FILE_ALIASES[name] or name
+            if PREFAB_FILE_ALIASES[name] or kleifileexists("scripts/prefabs/" .. file .. ".lua") then
+                LoadPrefabFile(file)
+                return Prefabs[name] ~= nil
+            end
+            return false
         end
 
         function SpawnPrefab(name, skin, skin_id, creator)

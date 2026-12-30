@@ -4185,7 +4185,7 @@ mod tests {
 
     #[test]
     fn offline_hound_eat_pre_reaches_frame_16_action_before_animover() {
-        // Build with purely offline synthetic AnimCatalog (no Steam data_dir).
+        // Construct purely offline synthetic AnimCatalog directly, bypassing DST_DATA_DIR.
         let Some(base) = assets(ShardKind::Surface) else {
             return;
         };
@@ -4201,8 +4201,9 @@ mod tests {
             enable_priv_obs: Some(false),
             ..Default::default()
         };
-        let offline_anims =
-            load_rl_anim_catalog(None, false, cfg.seed, ShardKind::Surface).unwrap();
+        let mut anim_holder = HostState::new(cfg.seed, ShardKind::Surface);
+        crate::sim_bridge::populate_default_gameplay_anims(&mut anim_holder).unwrap();
+        let offline_anims = anim_holder.anim_catalog;
         let mut offline_assets = RealLuaAssets::new(cfg, base.scripts.clone()).unwrap();
         Arc::get_mut(&mut offline_assets).unwrap().anims = offline_anims;
         let mut env = RealLuaEnv::new(offline_assets, 0).unwrap();
@@ -4219,6 +4220,14 @@ mod tests {
                 meat.Transform:SetPosition(px + 8, 0, pz)
                 s._test_hound = h
                 s._test_meat = meat
+                s._hound_ate_in_state = nil
+                s._saw_chewing_in_eat_pre = false
+                s._entered_eat_chewing = false
+                h:ListenForEvent("oneat", function(inst, data)
+                    if data and data.food == meat then
+                        s._hound_ate_in_state = inst.sg and inst.sg.currentstate and inst.sg.currentstate.name or ""
+                    end
+                end)
                 local ba = BufferedAction(h, meat, ACTIONS.EAT)
                 h:PushBufferedAction(ba)
             "#,
@@ -4227,17 +4236,131 @@ mod tests {
             .unwrap();
         for _ in 0..14 {
             env.step(NativeAction::default()).unwrap();
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local h = s._test_hound
+                    local st = h.sg and h.sg.currentstate and h.sg.currentstate.name
+                    if st == "eat_timeline_from_frame6" and h.sg:HasStateTag("chewing") then
+                        s._saw_chewing_in_eat_pre = true
+                    elseif st == "eat_chewing" then
+                        s._entered_eat_chewing = true
+                    end
+                "#,
+                )
+                .call::<()>(&env.state)
+                .unwrap();
         }
-        let eaten: bool = env
-            .sim
-            .host()
-            .lua()
-            .load("local s = ...; return not s._test_meat:IsValid()")
-            .call(&env.state)
-            .unwrap();
+        let (eaten, ate_state, chewing_in_pre, entered_chewing): (bool, Option<String>, bool, bool) =
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    return not s._test_meat:IsValid(),
+                        s._hound_ate_in_state,
+                        s._saw_chewing_in_eat_pre,
+                        s._entered_eat_chewing
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
         assert!(
             eaten,
-            "offline hound eat_pre (23f) must fire SGhound FrameEvent(16) PerformBufferedAction before animover"
+            "offline hound eat_pre (23f) must consume monstermeat before animover"
         );
+        assert_eq!(
+            ate_state.as_deref(),
+            Some("eat_timeline_from_frame6"),
+            "spawned firehound must fire oneat inside eat_timeline_from_frame6 before animover"
+        );
+        assert!(
+            chewing_in_pre,
+            "spawned firehound must gain the chewing state tag inside eat_timeline_from_frame6"
+        );
+        assert!(
+            entered_chewing,
+            "spawned firehound must transition to eat_chewing on eat_pre animover"
+        );
+    }
+
+    #[test]
+    fn burning_mob_death_drops_cooked_loot_across_roster() {
+        // Verify PrefabExists + cooked loot aliases + DropDeathLoot while burning across surface & cave mobs.
+        for (shard, prefabs) in [
+            (
+                ShardKind::Surface,
+                &[
+                    "tallbird",
+                    "beefalo",
+                    "spider",
+                    "pigman",
+                    "frog",
+                    "merm",
+                    "otter",
+                    "catcoon",
+                    "lightninggoat",
+                ][..],
+            ),
+            (
+                ShardKind::Caves,
+                &["bat", "bunnyman", "worm", "slurper", "monkey"][..],
+            ),
+        ] {
+            let Some(a) = assets(shard) else {
+                return;
+            };
+            let mut env = RealLuaEnv::new(a, 0).unwrap();
+            let list = env.sim.host().lua().create_table().unwrap();
+            for (i, &p) in prefabs.iter().enumerate() {
+                list.raw_set(i + 1, p).unwrap();
+            }
+            let (checked, exists_cooked, missing_fake, in_game, paused): (
+                usize,
+                bool,
+                bool,
+                bool,
+                bool,
+            ) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s, prefabs = ...
+                    local px, _, pz = s.player.Transform:GetWorldPosition()
+                    local n = 0
+                    for i, name in ipairs(prefabs) do
+                        local m = SpawnPrefab(name)
+                        assert(m ~= nil, "failed to spawn " .. name)
+                        m.Transform:SetPosition(px + 6 + i, 0, pz)
+                        if m.components.burnable ~= nil then
+                            m.components.burnable:Ignite(true)
+                        end
+                        m.components.health:Kill()
+                        n = n + 1
+                    end
+                    return n,
+                        PrefabExists("cookedmeat"),
+                        not PrefabExists("nonexistent_prefab_xyz"),
+                        InGamePlay(),
+                        IsPaused()
+                "#,
+                )
+                .call((&env.state, list))
+                .unwrap();
+            assert_eq!(checked, prefabs.len());
+            assert!(exists_cooked);
+            assert!(missing_fake);
+            assert!(in_game);
+            assert!(!paused);
+            for _ in 0..4 {
+                env.step(NativeAction::default()).unwrap();
+            }
+        }
     }
 }

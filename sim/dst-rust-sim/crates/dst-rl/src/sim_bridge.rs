@@ -2901,7 +2901,7 @@ pub fn build_synthetic_anim_bin(bank: &str, clips: &[(&str, u8, f32, u32)]) -> V
     buf
 }
 
-fn populate_default_gameplay_anims(
+pub(crate) fn populate_default_gameplay_anims(
     host_state: &mut HostState,
 ) -> Result<(), RlError> {
     let cat = Arc::get_mut(&mut host_state.anim_catalog)
