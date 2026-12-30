@@ -199,6 +199,8 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
     shard = resolve_effective_shard(shard, options)
     specs = scenarios_for_shard(shard)
     opts = options or {}
+    if not real_lua and opts.get("num_workers") is not None:
+        raise ValueError("num_workers requires real_lua=True")
     workers = opts.get("num_workers") if real_lua else None
     if workers is not None and (type(workers) is not int or workers < 1):
         raise ValueError("num_workers must be a positive integer")
@@ -244,7 +246,7 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
     for i, spec in enumerate(specs):
         lanes = allocation[i]
         config = dict(opts, scenario_mix=[spec.name]) if mix else (dict(opts) if opts else None)
-        if config is not None:
+        if real_lua and config is not None:
             config.pop("num_workers", None)
         configs.append(PoolConfig(lanes, spec, seed, real_lua, config))
     if training and real_lua:
@@ -340,10 +342,19 @@ def _vitals(obs):
     return hp, armor, food
 
 
+def _actor_finite_mask(out) -> torch.Tensor:
+    ok = torch.isfinite(out["verb_logits"]).all(dim=-1)
+    for k in ("verb_probs", "move_probs", "log_prob", "entropy",
+              "p_win", "p_death_5s", "expected_dmg_5s", "next_hx"):
+        t = out[k]
+        ok = ok & (torch.isfinite(t).all(dim=-1) if t.ndim > 1 else torch.isfinite(t))
+    return ok
+
+
 def _build_eval_actor_fn(actor, device: torch.device, compiled: bool):
     def _step(obs, ids, masks, hx):
         out = actor(obs, ids, masks, hx, None, True, None, False, False, False)
-        return out["actions"], out["verb_logits"], out["next_hx"]
+        return out["actions"], out["verb_logits"], out["next_hx"], _actor_finite_mask(out)
 
     if not compiled or device.type != "cuda":
         return _step
@@ -411,17 +422,19 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 torch.compiler.cudagraph_mark_step_begin()
             with make_autocast(device, bf16):
                 if step_actor is not None:
-                    act_t, verb_logits_t, next_hx = step_actor(*tensors, hx)
+                    act_t, verb_logits_t, next_hx, finite_t = step_actor(*tensors, hx)
                 else:
                     out = model.actor(*tensors, hx=hx, deterministic=True, validate_inputs=False)
                     act_t, verb_logits_t, next_hx = out["actions"], out["verb_logits"], out["next_hx"]
+                    finite_t = _actor_finite_mask(out)
             if step_actor is not None and cudagraphs:
                 hx = next_hx.clone()
             else:
                 hx = next_hx
             actions = act_t.cpu().numpy()
             verb_logits = verb_logits_t.cpu().numpy()
-            if not np.isfinite(verb_logits[active]).all():
+            finite = finite_t.cpu().numpy()
+            if not finite[active].all():
                 raise ValueError("non-finite validation policy output")
             validate_actions(actions[active], masks[active])
             census.observe(actions[active], masks[active, 9:18], verb_logits[active])
@@ -507,10 +520,10 @@ def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=No
     if (episodes_per_scenario < 1 or (max_steps is not None and max_steps < 1)
             or not VAL_SEED_MIN <= seed <= 2 * VAL_SEED_MIN - n):
         raise ValueError("require positive evaluation sizes and validation seeds in [1000000,2000000)")
-    was_training = model.training
-    model.eval()
     eval_workers = normalized.get("num_workers") if real_lua else None
     pool_configs = _pack_real_lua_configs(configs, pack_workers=eval_workers) if real_lua else configs
+    was_training = model.training
+    model.eval()
     try:
         with MultiScenarioPool.from_configs(pool_configs, lib_path) as pool:
             episodes, census = _evaluate_batch(

@@ -1947,6 +1947,41 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(critic_calls, 2)
         self.assertAlmostEqual(metrics["last_kl"], ref_metrics["last_kl"], places=5)
 
+    def test_r2_eval_finiteness_model_mode_and_synthetic_workers(self):
+        from sim.native_train.eval import _build_eval_actor_fn
+        # F-012: Synthetic pools explicitly reject num_workers instead of silently discarding it.
+        for training in (False, True):
+            with self.assertRaisesRegex(ValueError, "num_workers requires real_lua=True"):
+                scenario_configs("overworld", 2, 42, False, {"num_workers": 2}, training=training)
+
+        # F-010: Failed packing / insufficient worker budget leaves model.training untouched.
+        model = DstNativeV1ActorCritic(SMALL)
+        model.train(True)
+        with self.assertRaisesRegex(ValueError, "num_workers"):
+            evaluate_policy(
+                model, shard="all", episodes_per_scenario=1, max_steps=1, real_lua=True,
+                pool_options={"scenario_mix": ["spider_combat", "ancient_guardian"], "num_workers": 1},
+            )
+        self.assertTrue(model.training)
+
+        # F-009: Non-finite movement head with finite verb_logits (selecting verb 0) must be
+        # rejected in both actor-only paths (default & compiled/actor_fn) and telemetry-enabled eval.
+        bad = DstNativeV1ActorCritic(SMALL)
+        with torch.no_grad():
+            bad.actor.verb_head.weight.zero_()
+            bad.actor.verb_head.bias.zero_()
+            bad.actor.verb_head.bias[0] = 10.0  # force deterministic verb 0 (NONE) with finite verb_logits
+            bad.actor.move_head.bias.fill_(float("nan"))
+        with self.assertRaisesRegex(ValueError, "non-finite validation policy output"):
+            evaluate_policy(bad, shard="overworld", episodes_per_scenario=1, max_steps=1, telemetry_dir=None)
+        actor_fn = _build_eval_actor_fn(bad.actor, torch.device("cpu"), False)
+        with self.assertRaisesRegex(ValueError, "non-finite validation policy output"):
+            evaluate_policy(bad, shard="overworld", episodes_per_scenario=1, max_steps=1,
+                            telemetry_dir=None, actor_fn=actor_fn)
+        with self.assertRaisesRegex(ValueError, "non-finite validation policy output"):
+            evaluate_policy(bad, shard="overworld", episodes_per_scenario=1, max_steps=1,
+                            telemetry_dir=self.root / "bad_tel")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2184,6 +2184,14 @@ pub struct RealLuaEnv {
 
 impl RealLuaEnv {
     pub fn new(assets: Arc<RealLuaAssets>, index: usize) -> Result<Self, RlError> {
+        if let Some(lanes) = &assets.lane_scenarios {
+            if index >= lanes.len() {
+                return Err(RlError::Pool(format!(
+                    "lane index {index} out of range for lane_scenarios of len {}",
+                    lanes.len()
+                )));
+            }
+        }
         let seed = assets.options.seed.wrapping_add(index as u64);
         let cfg = SimConfig {
             world: WorldInput::EmptyFlat {
@@ -2300,7 +2308,13 @@ impl RealLuaEnv {
         self.scenario = if let Some(lanes) = &self.assets.lane_scenarios {
             // Preserve exact RNG stream parity with single-scenario pools (`mix.len() == 1`).
             let _ = pick(&mut rng, 1);
-            lanes[self.index]
+            lanes.get(self.index).copied().ok_or_else(|| {
+                RlError::Pool(format!(
+                    "lane index {} out of range for lane_scenarios of len {}",
+                    self.index,
+                    lanes.len()
+                ))
+            })?
         } else {
             self.assets.mix[pick(&mut rng, self.assets.mix.len())]
         };
@@ -5996,5 +6010,23 @@ mod tests {
                 "seed {seed}: tentacle must remain emerged and attackable at 4.8u"
             );
         }
+    }
+
+    #[test]
+    fn out_of_range_lane_index_returns_pool_error_without_panic() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().lane_scenarios =
+            Some(vec![Scenario::SpiderCombat, Scenario::OwS1TentacleSolo]);
+        let err = match RealLuaEnv::new(a, 2) {
+            Ok(_) => panic!("expected Pool error for out-of-range lane index"),
+            Err(e) => e,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains("lane index 2") && msg.contains("len 2"),
+            "unexpected error: {msg}"
+        );
     }
 }
