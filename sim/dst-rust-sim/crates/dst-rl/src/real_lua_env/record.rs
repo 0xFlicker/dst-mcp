@@ -3,7 +3,9 @@ use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use super::*;
-use crate::sim_bridge::{decision, frame_extras, StagedReplay};
+use crate::sim_bridge::{
+    check_replay_destination_no_clobber, decision, frame_extras, StagedReplay,
+};
 use dst_replay::{ReplayMetadata, ReplayReader, ReplayWriter};
 use dst_sim::replay_bridge::{build_static_world, shard_to_replay};
 use serde_json::json;
@@ -65,47 +67,21 @@ fn read_reply(input: &mut impl BufRead) -> io::Result<Response> {
     Ok(serde_json::from_str(&line)?)
 }
 
-fn file_identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-    let meta = std::fs::symlink_metadata(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        Ok(Some((meta.dev(), meta.ino())))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        Ok(None)
-    }
-}
-
 fn publish_pair_with_hook(
     stage: StagedReplay,
     side: StagedReplay,
     after_replay: impl FnOnce(&Path),
 ) -> Result<(), RlError> {
-    let expected_id =
-        file_identity(stage.staged_path()).map_err(|e| RlError::io(stage.staged_path(), e))?;
+    check_replay_destination_no_clobber(stage.dest_path(), &[])?;
+    check_replay_destination_no_clobber(side.dest_path(), &[])?;
     let replay = stage.publish()?;
     after_replay(&replay);
-    if let Err(error) = side.publish() {
-        let same_owner = match (expected_id, file_identity(&replay)) {
-            (Some(want), Ok(Some(actual))) => want == actual,
-            (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => false,
-            _ => false,
-        };
-        if same_owner {
-            if let Err(cleanup) = std::fs::remove_file(&replay) {
-                if cleanup.kind() != io::ErrorKind::NotFound {
-                    return Err(RlError::Pool(format!(
-                        "{error}; failed to remove {}: {cleanup}",
-                        replay.display()
-                    )));
-                }
-            }
-        }
-        return Err(error);
-    }
+    side.publish().map_err(|error| {
+        RlError::Pool(format!(
+            "{error} (verified replay retained at {})",
+            replay.display()
+        ))
+    })?;
     Ok(())
 }
 
@@ -309,7 +285,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn replacement_replay_survives_sidecar_failure() {
         let path = std::env::temp_dir().join(format!(
@@ -323,18 +298,19 @@ mod tests {
         let b = StagedReplay::create(side.clone(), &[]).unwrap();
         std::fs::write(a.staged_path(), "staged-replay").unwrap();
         std::fs::write(b.staged_path(), "staged-sidecar").unwrap();
-        std::fs::File::create_new(&side)
-            .unwrap()
-            .write_all(b"existing-sidecar")
-            .unwrap();
+        let side_for_hook = side.clone();
         let result = publish_pair_with_hook(a, b, |published| {
             let tmp = published.with_extension("replacement");
             std::fs::write(&tmp, b"other-writer-replay").unwrap();
             std::fs::rename(&tmp, published).unwrap();
+            std::fs::File::create_new(&side_for_hook)
+                .unwrap()
+                .write_all(b"concurrent-sidecar")
+                .unwrap();
         });
         assert!(result.is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"other-writer-replay");
-        assert_eq!(std::fs::read(&side).unwrap(), b"existing-sidecar");
+        assert_eq!(std::fs::read(&side).unwrap(), b"concurrent-sidecar");
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_file(&side).unwrap();
     }

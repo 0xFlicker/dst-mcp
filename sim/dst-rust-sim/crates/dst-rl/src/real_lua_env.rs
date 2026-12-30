@@ -1050,6 +1050,7 @@ local function clear(s, nextplan)
     local keep = p:IsValid() and c.health and not c.health:IsDead()
         and not p:HasTag("playerghost") and not p:HasTag("frozen")
         and not p:HasTag("fire") and not p:HasTag("sleeping")
+        and not (p.sg and (p.sg:HasStateTag("drowning") or p.sg:HasStateTag("falling")))
     if p:IsValid() then
         p:ClearBufferedAction()
         if c.inventory and not (keep and retain_kit(c.inventory, nextplan)) then
@@ -1149,8 +1150,12 @@ local function setup(plan)
         end
     end
     w.Physics:Teleport(plan.x, 0, plan.z)
+    TheWorld._fallback_spawn_x, TheWorld._fallback_spawn_z = plan.x, plan.z
     w.components.combat:ResetCooldown()
     local c = w.components
+    if c.drownable then
+        c.drownable:PushTeleportPt("arena_spawn", Vector3(plan.x, 0, plan.z))
+    end
     local inv = c.inventory
     if not inv.isopen then inv:Open() end
     c.health:SetCurrentHealth(plan.hp)
@@ -2087,5 +2092,31 @@ mod tests {
             reward.update(outcome, TaskMode::FightClear, false, false, false),
             (-0.001, false)
         );
+    }
+
+    #[test]
+    fn falling_into_cave_void_teleports_without_nil_physics_error() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![CvRuinsClockworkChasm];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        env.reset(Some(11)).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(r#"ThePlayer:PushEvent("onfallinvoid")"#)
+            .exec()
+            .unwrap();
+        for _ in 0..80 {
+            let (_r, done) = env.step(NativeAction::default()).unwrap();
+            if done {
+                break;
+            }
+        }
+        // Warm reset after fall/drown state must also stay error-free.
+        env.reset(Some(12)).unwrap();
+        env.step(NativeAction::default()).unwrap();
+        check(&env);
     }
 }

@@ -145,7 +145,7 @@ impl StagedReplay {
         self.guard.staged_path()
     }
 
-    fn dest_path(&self) -> &Path {
+    pub(crate) fn dest_path(&self) -> &Path {
         &self.dest
     }
 
@@ -4625,7 +4625,7 @@ fn paths_alias_existing_file(a: &Path, b: &Path) -> bool {
 }
 
 /// Pre-flight no-clobber & read-only input alias protection for `--replay` (`F-001`).
-fn check_replay_destination_no_clobber(
+pub(crate) fn check_replay_destination_no_clobber(
     dest: &Path,
     protected_inputs: &[(&str, &Path)],
 ) -> Result<(), RlError> {

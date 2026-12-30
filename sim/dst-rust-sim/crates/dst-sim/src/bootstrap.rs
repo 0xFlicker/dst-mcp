@@ -1141,6 +1141,13 @@ pub fn boot_world_runtime(
         -- Load real `components/worldstate` onto `TheWorld` + single-shard `charlie_tracker`
         world:AddComponent("worldstate")
         world:AddComponent("uniqueprefabids")
+        world._fallback_spawn_x = 0
+        world._fallback_spawn_z = 0
+        world.components.playerspawner = {
+            GetAnySpawnPoint = function()
+                return world._fallback_spawn_x or 0, 0, world._fallback_spawn_z or 0
+            end,
+        }
         world.components.charlie_tracker = {
             IsCharlieDefeated = function() return false end,
         }
