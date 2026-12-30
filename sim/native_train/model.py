@@ -14,7 +14,7 @@ from torch import nn
 import torch.nn.functional as F
 
 from . import (
-    ARG_SLICES, ENT_END, IDS, INV_END, MASK_MOVE_SL, MASK_VERB_SL, MASKS,
+    ARG_SLICES, ENT_END, ENT_FEAT, IDS, INV_END, MASK_MOVE_SL, MASK_VERB_SL, MASKS,
     MOVE_VERBS, MOVES, OBS, OBS_SPEC, PRIV_OBS, SCHEMA_VERSION, SELF_END, VERBS,
 )
 
@@ -224,8 +224,8 @@ class _ClientTrunk(nn.Module):
             nn.Conv1d(3, 16, 3, padding=1, padding_mode="circular"), nn.SiLU(),
             nn.Conv1d(16, 16, 3, padding=1, padding_mode="circular"), nn.SiLU(), nn.Flatten(),
         )
-        self.self_enc = nn.Linear(49 + 16 * 8, d)
-        self.ent_enc = nn.Linear(32 + 2 * c.emb_dim, d)
+        self.self_enc = nn.Linear((SELF_END - 24) + 16 * 8, d)
+        self.ent_enc = nn.Linear(ENT_FEAT + 2 * c.emb_dim, d)
         self.inv_enc = nn.Linear(32 + c.emb_dim, d)
         self.rec_enc = nn.Linear(8 + c.emb_dim, d)
         self.spatial_bias = SpatialBias(c.n_heads)
@@ -236,14 +236,14 @@ class _ClientTrunk(nn.Module):
     def _tokens(self, obs, ids):
         flat = obs.reshape(-1, OBS)
         ids = ids.reshape(-1, IDS)
-        ent = flat[:, INV_END:ENT_END].reshape(-1, 32, 32)
+        ent = flat[:, INV_END:ENT_END].reshape(-1, 32, ENT_FEAT)
         inv = flat[:, SELF_END:INV_END].reshape(-1, 32, 32)
         rec = flat[:, ENT_END:].reshape(-1, 24, 8)
         pf = self.prefab_emb(klei_hash_to_bucket(ids[:, :64], self.prefab_emb.num_embeddings))
         anim = self.anim_emb(klei_hash_to_bucket(ids[:, 64:96], self.anim_emb.num_embeddings))
         recipe = self.recipe_emb(klei_hash_to_bucket(ids[:, 96:], self.recipe_emb.num_embeddings))
-        rays = self.rays(flat[:, 49:SELF_END].reshape(-1, 3, 8))
-        ego = self.self_enc(torch.cat((flat[:, :49], rays), dim=-1))
+        rays = self.rays(flat[:, SELF_END - 24:SELF_END].reshape(-1, 3, 8))
+        ego = self.self_enc(torch.cat((flat[:, :SELF_END - 24], rays), dim=-1))
         tokens = torch.cat((
             ego[:, None],
             self.ent_enc(torch.cat((ent, pf[:, 32:], anim), dim=-1)),
@@ -288,7 +288,7 @@ def _action_masks(masks, validate_inputs):
 def _check_inputs(obs, ids, masks, actions, validate_inputs):
     shape = obs.shape[:-1]
     if obs.ndim not in (2, 3) or obs.shape[-1] != OBS or ids.shape != (*shape, IDS):
-        raise ValueError("expected [B,2313]/[B,120] or time-major [T,B,...] observations/IDs")
+        raise ValueError(f"expected [B,{OBS}]/[B,{IDS}] or time-major [T,B,...] observations/IDs")
     if masks.shape != (*shape, MASKS):
         raise ValueError("masks shape mismatch")
     if validate_inputs and not torch.isfinite(obs).all():

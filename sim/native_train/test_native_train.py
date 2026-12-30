@@ -15,7 +15,8 @@ from unittest.mock import Mock, patch
 import numpy as np
 import torch
 
-from . import ARG_SLICES, INV_END, MASKS, MOVE_VERBS, OBS_SPEC, PRIV_OBS
+from . import (ARG_SLICES, ENT_END, ENT_FEAT, INV_END, MASKS, MOVE_VERBS,
+               OBS, OBS_SPEC, PRIV_OBS, SELF_END)
 from . import env, record_replay, truth_gate
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (DstNativePool, MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec,
@@ -205,7 +206,7 @@ class AbiTests(unittest.TestCase):
                 np.testing.assert_array_equal(pool.pools[0].views[0], obs[pool.slices[0]])
                 a[-1] = 0
                 new = pool.step(a)
-                self.assertEqual([x.shape for x in new], [(5, 2313), (5, 120), (5, 2250), (5,), (5,)])
+                self.assertEqual([x.shape for x in new], [(5, OBS), (5, 120), (5, 2250), (5,), (5,)])
                 self.assertFalse(np.array_equal(new[0], obs))
 
     def test_reset_validates_every_slice_before_mutation(self):
@@ -348,7 +349,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_spatial_bias_padding_permutation_and_circular_rays(self):
         obs, ids, _ = self.batch
-        entities = obs[:, INV_END:2121].view(-1, 32, 32)
+        entities = obs[:, INV_END:ENT_END].view(-1, 32, ENT_FEAT)
         bias = self.actor.spatial_bias(obs, entities)
         self.assertEqual(bias.shape, (3, 4, 89, 89))
         self.assertTrue((bias[:, :, 33:, :] == 0).all())
@@ -359,12 +360,12 @@ class PolicyTests(unittest.TestCase):
         other = self.actor.spatial_bias(obs, swapped)
         torch.testing.assert_close(other[:, :, 0, 1], bias[:, :, 0, 2])
         torch.testing.assert_close(other[:, :, 1, 2], bias[:, :, 2, 1])
-        rays = obs[:, 49:73].reshape(-1, 3, 8)
+        rays = obs[:, SELF_END - 24:SELF_END].reshape(-1, 3, 8)
         conv = self.actor.rays[:-1]
         torch.testing.assert_close(conv(rays.roll(1, -1)), conv(rays).roll(1, -1))
         obs[:, INV_END] = 0
         ctx = self.actor.encode(obs, ids)[0]
-        obs[:, INV_END + 1:INV_END + 32] = 17
+        obs[:, INV_END + 1:INV_END + ENT_FEAT] = 17
         ids[:, 32] = 111
         torch.testing.assert_close(ctx, self.actor.encode(obs, ids)[0], rtol=0, atol=0)
 

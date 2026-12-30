@@ -13,7 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ARG_SLICES, ENT_END, IDS, INV_END, MASKS, OBS, VERB_NAMES
+from . import ARG_SLICES, ENT_END, ENT_FEAT, IDS, INV_END, MASKS, OBS, SELF_END, VERB_NAMES
 
 TELEMETRY_SCHEMA = "dst_native_v1_telemetry"
 TELEMETRY_VERSION = 1
@@ -38,12 +38,12 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
     policy = dict(reward=float(reward), cum_reward=float(cum_reward), value=float(value),
                   entropy=float(entropy), log_prob=float(log_prob),
                   move_probs=_probs(move_probs, masks[:9]), verb_probs=_probs(verb_probs, masks[9:18]))
-    rays = dict(clr8=obs[49:57].tolist(), light8=obs[57:65].tolist(), web8=obs[65:73].tolist())
+    rays = dict(clr8=obs[50:58].tolist(), light8=obs[58:66].tolist(), web8=obs[66:74].tolist())
     vision = dict(in_light=bool(obs[25]), light_val=float(obs[26]) * 2,
                   vis_radius=float(obs[27]) * 20, darkness_ticks=round(float(obs[28]) * 30),
                   has_nightvision=bool(obs[29]))
-    task = dict(mode=int(obs[41:45].argmax()), waypoint_active=bool(obs[45]),
-                dx=float(obs[46]) * 32, dz=float(obs[47]) * 32, dist=float(obs[48]) * 32)
+    task = dict(mode=int(obs[41:46].argmax()), waypoint_active=bool(obs[46]),
+                dx=float(obs[47]) * 32, dz=float(obs[48]) * 32, dist=float(obs[49]) * 32)
     # Sparse indices retain the complete hierarchy without 2,048 mostly-zero bytes.
     slots = {}
     for v, sl in enumerate(ARG_SLICES, 1):
@@ -63,8 +63,8 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
              dx=float(e[1]) * 32, dz=float(e[2]) * 32, dist=float(e[3]) * 32,
              cos_rot=float(e[6]), sin_rot=float(e[7]), anim_frame=round(float(e[9]) * 30),
              is_aggroed=bool(e[14]), effect_radius=float(e[27]) * 10,
-             is_hazard_or_web=bool(e[29]))
-        for i, e in enumerate(obs[INV_END:ENT_END].reshape(32, 32)) if e[0]
+             is_hazard_or_web=bool(e[29]), is_designated_target=bool(e[32]))
+        for i, e in enumerate(obs[INV_END:ENT_END].reshape(32, ENT_FEAT)) if e[0]
     ]
     # dst-viewer's typed frame and sparkline index read the scalar fields at
     # the top level. Derive them from the same structured decision record.

@@ -217,8 +217,8 @@ def run_standoff_probe(actor, *, lib_path=None):
     ids[:, 32] = [klei_hash(c[0]) for c in cases]
     ids[:, 64] = klei_hash("idle_loop")
     obs[:, INV_END + 14] = 0  # no aggro
-    obs[:, 45] = waypoint
-    obs[:, 49:73] = 1  # illuminated, uncluttered, no web
+    obs[:, 46] = waypoint
+    obs[:, 50:74] = 1  # illuminated, uncluttered, no web
     angles = (np.arange(9) - 1) * (np.pi / 4)
     velocity = (np.stack((np.cos(angles), np.sin(angles)), axis=1) * 6).astype(np.float32)
     velocity[0] = 0
@@ -228,7 +228,7 @@ def run_standoff_probe(actor, *, lib_path=None):
     for _ in range(30):
         obs[:, INV_END + 1:INV_END + 3] = relative / 32
         obs[:, INV_END + 3] = np.linalg.norm(relative, axis=1) / 32
-        obs[waypoint, 46:49] = obs[waypoint, INV_END + 1:INV_END + 4]
+        obs[waypoint, 47:50] = obs[waypoint, INV_END + 1:INV_END + 4]
         out = actor(*client_tensors((obs, ids, masks), device), hx=hx,
                     deterministic=True, validate_inputs=False)
         hx = out["next_hx"]

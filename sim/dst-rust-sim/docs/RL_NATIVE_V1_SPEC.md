@@ -1,8 +1,8 @@
 # DST Native RL v1 Specification (`dst_native_v1`)
 
-**Status:** Locked **v1.0 Final** contract (replaces legacy `combat_v2` and `ag_v2` schemas across simulators, trainers, and live Steam MCP clients)
+**Status:** Locked **v1.1** contract (`TargetMobs` + per-entity `is_designated_target`, replacing v1.0 across simulators, trainers, and live Steam MCP clients)
 **Target Game Build:** Don't Starve Together Build `768999` (30 Hz authoritative simulation)
-**Schema Identifier:** `NATIVE_V1_SCHEMA_VERSION = "dst_native_v1"`
+**Schema Identifier:** `NATIVE_V1_SCHEMA_VERSION = "dst_native_v1.1"` (`DstPoolObsSpec.schema_version = 2`)
 
 ---
 
@@ -105,18 +105,18 @@ Every submitted `NativeAction` MUST satisfy the legal action mask `masks` (Secti
 
 | Constant | Value | Dtype | Meaning |
 |---|---:|---|---|
-| `NATIVE_V1_SCHEMA_VERSION` | `"dst_native_v1"` | `&str` | Canonical schema identifier |
+| `NATIVE_V1_SCHEMA_VERSION` | `"dst_native_v1.1"` | `&str` | Canonical schema identifier (`DstPoolObsSpec.schema_version = 2`) |
 | `NATIVE_V1_MOVE_ACTIONS` | `9` | `u8` | `0=STOP`, `1..=8` 8-way compass |
 | `NATIVE_V1_VERB_ACTIONS` | `9` | `u8` | `NativeVerb` `0..=8` |
-| `NATIVE_V1_SELF_DIM` | `73` | `f32` | Player + world + `task_mode[8]` + 20u `clr8`/`light8`/`web8` |
+| `NATIVE_V1_SELF_DIM` | `74` | `f32` | Player + world + `task_mode[9]` (5 modes + waypoint) + 20u `clr8`/`light8`/`web8` |
 | `NATIVE_V1_RAY_RANGE` | `20.0` | `f32` | Directional ray horizon (`clr8`, `light8`, `web8`) |
 | `NATIVE_V1_MAX_INV_SLOTS` | `32` | — | `3` equip + `15` main + `14` overflow |
 | `NATIVE_V1_INV_FEAT_DIM` | `32` | `f32` | Engine-derived per-slot inventory features |
 | `NATIVE_V1_MAX_ENT_SLOTS` | `32` | — | 2-tier priority-sorted client-visible replicated entities |
-| `NATIVE_V1_ENT_FEAT_DIM` | `32` | `f32` | Engine-derived per-entity client features |
+| `NATIVE_V1_ENT_FEAT_DIM` | `33` | `f32` | Engine-derived per-entity client features (`0..32`) + `is_designated_target` (`32`) |
 | `NATIVE_V1_MAX_REC_SLOTS` | `24` | — | Buildable-first dynamic recipes |
 | `NATIVE_V1_REC_FEAT_DIM` | `8` | `f32` | Per-recipe features |
-| **`NATIVE_V1_FLAT_OBS_DIM`** | **`2313`** | `f32` | `73 + 32*32 + 32*32 + 24*8` |
+| **`NATIVE_V1_FLAT_OBS_DIM`** | **`2346`** | `f32` | `74 + 32*32 + 32*33 + 24*8` |
 | **`NATIVE_V1_FLAT_ID_DIM`** | **`120`** | `u32` | `32 + 32 + 32 + 24` Klei SDBM hash IDs |
 | **`NATIVE_V1_FLAT_MASK_DIM`** | **`2250`** | `u8` | Strictly `0` or `1` across all hierarchical masks |
 
@@ -131,13 +131,13 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 | `PrimaryActionKind` | Scalar `f32` (`primary_action_kind_norm`) | `0.0 = None`, `0.2 = Attack`, `0.4 = Pickup`, `0.6 = PickOrHarvest`, `0.8 = Work`, `1.0 = Other` |
 | `FoodTypeKind` | 4-bit one-hot (`inv_obs[9..13]`) | `None` = `[0,0,0,0]`, `Veggie` = `[1,0,0,0]`, `Meat` = `[0,1,0,0]`, `Goodies` = `[0,0,1,0]`, `Other` = `[0,0,0,1]` |
 | `InvSlotKind` | 5-bit one-hot (`inv_obs[1..6]`) | `Hands`, `Head`, `Body`, `Main`, `Overflow` |
-| `TaskMode` | 4-bit one-hot (`self_obs[41..45]`) | `0 = FightClear`, `1 = DefendOnly` (Standoff), `2 = EvadeEscape` (Evade), `3 = ForageSurvive` |
+| `TaskMode` | 5-bit one-hot (`self_obs[41..46]`) | `0 = FightClear`, `1 = DefendOnly` (StandGround), `2 = EvadeEscape` (Evade), `3 = ForageSurvive`, `4 = TargetMobs` (surgical target list via `ent_obs[..., 32]`) |
 | `tool_mask_norm` | Normalized bitmask `f32` (`inv_obs[25]`) | `(tool_mask as f32) / 31.0` where bits are `CHOP=1`, `MINE=2`, `DIG=4`, `HAMMER=8`, `NET=16` |
 | Season one-hot | 4-bit one-hot (`self_obs[36..40]`) | `season_index`: `0=autumn`, `1=winter`, `2=spring`, `3=summer` |
 
 ### 3.3 Flat Observation Tensor `obs[2313]` (`f32`)
 
-#### Block A — `self_obs[73]` at `obs[0..73]`
+#### Block A — `self_obs[74]` at `obs[0..74]`
 
 | Local Idx | Count | Group | Exact Features & Formulas |
 |---:|---:|---|---|
@@ -146,12 +146,12 @@ All `f32` values MUST be finite (no `NaN` or `±Inf`). Unused/empty slots MUST b
 | `13..25` | 12 | State & inventory capacity | `moving`, `busy` (`14`, stategraph/entity `busy` tag only — NOT pending classified inventory/builder ops, which gate crafting separately), `attacking`, `electrocuted`, `frozen`, `on_web`, `on_road`, `fire_dmg`, `has_active_item`, `free_main_slots / 15`, `free_overflow_slots / 14`, `has_overflow_container` |
 | `25..30` | 5 | Lighting, Charlie & nightvision | `in_light` (`25`, `LightWatcher` hysteresis `<= 0.05` dark / `>= 0.075` light), `light_val.clamp(0, 2) / 2` (`26`), `vis_radius / 20` (`27`, `0.0` if `inked`, else `min(base, 5.0)` if `in_storm_without_vision` else `base`, where `base = 34.0` if `has_nightvision` else `(light_val.clamp(0, 2) * 10).max(4.0)` if `in_light` else `0.0`), `min(darkness_ticks, 30) / 30` (`28`, `LightWatcher`-gated continuous darkness counter, separate from Charlie strike reset), `has_nightvision` (`29`, Build `768999` `CanEntitySeeInDark`: `playervision:HasNightVision()` when present — including `molehat` and forced buffs like `ancienttree_fruits` — else fallback `HasTag("canseeindark")` or `inventory:EquipHasTag("nightvision")`; never unconditional `is_ghost`) |
 | `30..41` | 11 | World clock, season & weather | `is_day` (`30`), `is_dusk` (`31`), `is_night` (`32`), `time_in_phase` (`33`, `0..1`), `min(cycles / 100, 2)` (`34`), `is_caves` (`35`), `season_autumn` (`36`), `season_winter` (`37`), `season_spring` (`38`), `season_summer` (`39`), `is_raining` (`40`) |
-| `41..49` | 8 | `task_mode[8]` conditioning | `mode_fight_clear` (`41`), `mode_defend_only` (`42`, Standoff), `mode_evade_escape` (`43`, Evade), `mode_forage_survive` (`44`), `waypoint_active` (`45`), `((wx - px) / 32).clamp(-2, 2)` (`46`), `((wz - pz) / 32).clamp(-2, 2)` (`47`), `(wdist / 32).clamp(0, 2)` (`48`) *(last 3 are `0` when `waypoint_active == 0`)* |
-| `49..57` | 8 | `clr8[0..8]` (`20.0u`) | 8-ray passable/obstacle clearance along compass rays `E, NE, N, NW, W, SW, S, SE`: **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `IsPassableAtPoint` and visible obstacle circles with radius `max(phys_radius, 0.5)` (no `+0.5` inflation); returns `dist_clear / 20.0` (`[0, 1]`) |
-| `57..65` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and unified predicate `is_lit(pt) = !inked && (has_nightvision || light_at_point(pt) > 0.0)` (no unconditional `is_ghost` override), strictly `[0, 1]` |
-| `65..73` | 8 | `web8[0..8]` (`20.0u`) | 8-ray normalized clearance: returns `0.0` immediately if player stands on `GroundCreep` or within a visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0` (`[0, 1]`) |
+| `41..50` | 9 | `task_mode[9]` conditioning | `mode_fight_clear` (`41`), `mode_defend_only` (`42`, StandGround), `mode_evade_escape` (`43`, Evade), `mode_forage_survive` (`44`), `mode_target_mobs` (`45`, surgical kill list), `waypoint_active` (`46`), `((wx - px) / 32).clamp(-2, 2)` (`47`), `((wz - pz) / 32).clamp(-2, 2)` (`48`), `(wdist / 32).clamp(0, 2)` (`49`) *(last 3 are `0` when `waypoint_active == 0`)* |
+| `50..58` | 8 | `clr8[0..8]` (`20.0u`) | 8-ray passable/obstacle clearance along compass rays `E, NE, N, NW, W, SW, S, SE`: **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), testing `IsPassableAtPoint` and visible obstacle circles with radius `max(phys_radius, 0.5)` (no `+0.5` inflation); returns `dist_clear / 20.0` (`[0, 1]`) |
+| `58..66` | 8 | `light8[0..8]` (`20.0u`) | 8-ray distance-weighted lit fraction along each `20.0u` compass ray: **20 samples** at `s = 1.0, 2.0, ..., 20.0u` (`step = 1.0u`) with weights `w_s = 1 / (1 + 0.1 * s)` and unified predicate `is_lit(pt) = !inked && (has_nightvision || light_at_point(pt) > 0.0)` (no unconditional `is_ghost` override), strictly `[0, 1]` |
+| `66..74` | 8 | `web8[0..8]` (`20.0u`) | 8-ray normalized clearance: returns `0.0` immediately if player stands on `GroundCreep` or within a visible `is_hazard_or_web` `effect_radius` at `s = 0.0`; otherwise **40 samples** at `s = 0.5, 1.0, ..., 20.0u` (`step = 0.5u`), returning `dist_clear / 20.0` (`[0, 1]`) |
 
-#### Block B — `inv_obs[32, 32]` at `obs[73..1097]`
+#### Block B — `inv_obs[32, 32]` at `obs[74..1098]`
 
 Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `73 + slot * 32`):
 - `slot 0`: `EQUIPSLOTS.HANDS`
@@ -168,7 +168,7 @@ Fixed deterministic slot assignment (`slot_index = 0..32`, row offset `73 + slot
 | `19..26` | 7 | Equipment, weapon, armor, tool | `is_equippable`, `equip_slot_norm`, `(weapon_dmg / 100).clamp(0, 2)`, `(weapon_range / 10).clamp(0, 2)`, `armor_absorb` (`0..1`), `(speed_mult - 1.0).clamp(-1, 1)`, `tool_mask_norm` |
 | `26..32` | 6 | Light, fuel & nightvision | `light_active` (`26`), `(light_radius / 10).clamp(0, 2)` (`27`), `fuel_type_norm` (`28`), `(fuel_value / 180).clamp(0, 2)` (`29`), `accepts_fuel_type_norm` (`30`), `has_nightvision` (`31`, `1` if item carries `nightvision` tag, e.g. `molehat`) |
 
-#### Block C — `ent_obs[32, 32]` at `obs[1097..2121]`
+#### Block C — `ent_obs[32, 33]` at `obs[1098..2154]`
 
 Contains up to 32 strictly client-visible replicated world entities within a common **`34.0u` 3D Euclidean sphere evaluated in `f64`** (`DEFAULT_ENTITY_OBS_RANGE = 34.0`, promoting coordinates to `f64` before subtraction: `(ex - px)^2 + (ey - py)^2 + (ez - pz)^2 <= 1156.0`, matching `TheSim:FindEntities(px, py, pz, 34.0, ...)` across live client, Rust bridge, and `SimPool`), excluding the local player, `!has_network`, `!entity:IsVisible()`, parented entities (`entity:GetParent() ~= nil`), tags `INLIMBO`, `CLASSIFIED`, `NOCLICK`, `FX`, `DECOR`, and any point failing Build `768999` `CanEntitySeePoint` (`!inked && (!in_storm_without_vision || dist_sq_xz_f64 < 25.0) && (has_nightvision || light_at_point > 0.0)` where `dist_sq_xz_f64 = (ex - px)^2 + (ez - pz)^2` in `f64` per `entityscript.lua:1443-1450` — **no** unconditional `is_ghost` dark sight and **no** 2u dark proximity exception). Row offset `1097 + slot * 32`.
 
@@ -181,9 +181,9 @@ Contains up to 32 strictly client-visible replicated world entities within a com
 | `0..9` | 9 | Relative kinematics & size | `present` (`0`), `(dx / 32).clamp(-2, 2)` (`1`), `(dz / 32).clamp(-2, 2)` (`2`), `(dist / 32).clamp(0, 2)` (`3`), `(vx / 10).clamp(-2, 2)` (`4`), `(vz / 10).clamp(-2, 2)` (`5`), `cos(rot_rad)` (`6`), `sin(rot_rad)` (`7`), `(phys_radius / 4).clamp(0, 2)` (`8`) |
 | `9..15` | 6 | Visible animation, hostility & aggro | `(anim_frame / 30).clamp(0, 2)` (`9`), `moving` (`10`), `attacking` (`11`), `is_dead_or_corpse` (`12`), `is_hostile` (`13`), `is_aggroed` (`14`, `1` iff `replica.combat:GetTarget() == ThePlayer` via Build 768999 `combat._target` netvar) |
 | `15..26` | 11 | Native DST tags & replicas *(no unreplicated ground `fuel_pct`!)* | `has_combat` (`15`), `is_monster` (`16`), `is_epic` (`17`), `is_character_or_player` (`18`), `is_inventoryitem` (`19`), `is_pickable` (`20`), `is_workable` (`21`), `is_structure` (`22`), `is_container` (`23`), `is_cooker_or_fire` (`24`), `accepts_fuel_type_norm` (`25`, derived strictly from replicated `<FUELTYPE>_fueled` tags) |
-| `26..32` | 6 | Lighting, effect AoE, hazards & actions | `(light_radius / 10).clamp(0, 2)` (`26`, honest visible light/fuel signal), `(effect_radius / 10).clamp(0, 2)` (`27`, e.g. `dropperweb`/`spiderden` `5.0u`, tier 2/3 `9.0u`, hazard AoE, else `phys_radius`), `is_obstacle` (`28`), `is_hazard_or_web` (`29`), `can_primary_or_secondary` (`30`), `primary_action_kind_norm` (`31`) |
+| `26..33` | 7 | Lighting, effect AoE, hazards, actions & target flag | `(light_radius / 10).clamp(0, 2)` (`26`, honest visible light/fuel signal), `(effect_radius / 10).clamp(0, 2)` (`27`, e.g. `dropperweb`/`spiderden` `5.0u`, tier 2/3 `9.0u`, hazard AoE, else `phys_radius`), `is_obstacle` (`28`), `is_hazard_or_web` (`29`), `can_primary_or_secondary` (`30`), `primary_action_kind_norm` (`31`), `is_designated_target` (`32`, planner `TargetMobs` kill-list flag; qualifies entity for Tier 0 priority) |
 
-#### Block D — `rec_obs[24, 8]` at `obs[2121..2313]`
+#### Block D — `rec_obs[24, 8]` at `obs[2154..2346]`
 
 Contains up to 24 dynamic menu-craftable recipes discovered from `AllRecipes` and `builder`, **pre-filtered BEFORE sorting/truncation** strictly to `rec.placer == nil && (builder:KnowsRecipe(rec) || (builder:CanLearn(rec.name) && CanPrototypeRecipe(rec.level, builder:GetTechTrees())))` (using Build `768999`'s global `CanPrototypeRecipe(level, techtrees)` per `builder_replica.lua:141,396-414` — `ThePlayer.replica.builder` has no `:CanPrototypeRecipe` method!). Category bits (`4..8`) derive strictly from Build `768999` `CRAFTING_FILTERS`: `LIGHT` | `FIRES` -> `is_light_or_fire` (`4`), `TOOLS` | `WEAPONS` -> `is_tool_or_weapon` (`5`), **`ARMOUR` ONLY** -> `is_armor` (`6`), **`STRUCTURES` | `SURVIVAL` | `RESTORATION` ONLY** -> `is_structure_or_survival` (`7`, never `CLOTHING`, `RAIN`, `WINTER`, or `SUMMER`).
 **Deterministic 2-stage sort, truncation & pending-op overlay:**
@@ -279,17 +279,17 @@ typedef struct NativeAction {
 } NativeAction; // sizeof == 4, alignof == 1
 
 typedef struct DstPoolObsSpec {
-    uint32_t schema_version;  // 1 ("dst_native_v1")
+    uint32_t schema_version;  // 2 ("dst_native_v1.1")
     uint32_t move_actions;    // 9
     uint32_t verb_actions;    // 9
-    uint32_t self_dim;        // 73
+    uint32_t self_dim;        // 74
     uint32_t max_inv_slots;   // 32
     uint32_t inv_feat_dim;    // 32
     uint32_t max_ent_slots;   // 32
-    uint32_t ent_feat_dim;    // 32
+    uint32_t ent_feat_dim;    // 33
     uint32_t max_rec_slots;   // 24
     uint32_t rec_feat_dim;    // 8
-    uint32_t flat_obs_dim;    // 2313
+    uint32_t flat_obs_dim;    // 2346
     uint32_t flat_id_dim;     // 120
     uint32_t flat_mask_dim;   // 2250
 } DstPoolObsSpec; // sizeof == 52, alignof == 4

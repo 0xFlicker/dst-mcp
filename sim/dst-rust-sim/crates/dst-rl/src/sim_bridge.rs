@@ -1293,7 +1293,7 @@ pub fn extract_native_zero_cheat_view(
     darkness_ticks: u32,
     task: TaskConditioning,
 ) -> Result<ZeroCheatView, RlError> {
-    extract_view(sim, player_guid, poi_memory, darkness_ticks, task, true)
+    extract_view(sim, player_guid, poi_memory, darkness_ticks, task, &[], true)
 }
 
 /// Local native observation. The fixed actor buffers have no map tile or POI channels.
@@ -1303,7 +1303,26 @@ pub fn extract_native_actor_view(
     darkness_ticks: u32,
     task: TaskConditioning,
 ) -> Result<ZeroCheatView, RlError> {
-    extract_view(sim, player_guid, None, darkness_ticks, task, false)
+    extract_view(sim, player_guid, None, darkness_ticks, task, &[], false)
+}
+
+/// Local native observation with optional planner-designated target GUIDs (`TargetMobs`).
+pub fn extract_native_actor_view_with_targets(
+    sim: &Simulation,
+    player_guid: Guid,
+    darkness_ticks: u32,
+    task: TaskConditioning,
+    designated_targets: &[Guid],
+) -> Result<ZeroCheatView, RlError> {
+    extract_view(
+        sim,
+        player_guid,
+        None,
+        darkness_ticks,
+        task,
+        designated_targets,
+        false,
+    )
 }
 
 fn extract_view(
@@ -1312,6 +1331,7 @@ fn extract_view(
     mut poi_memory: Option<&mut WitnessedPoiMemory>,
     darkness_ticks: u32,
     task: TaskConditioning,
+    designated_targets: &[Guid],
     include_fog_tiles: bool,
 ) -> Result<ZeroCheatView, RlError> {
     let mut cache = native_extractor(sim)?;
@@ -1878,6 +1898,7 @@ fn extract_view(
             primary_action,
             primary_kind,
             secondary_action,
+            is_designated_target: designated_targets.contains(&g),
         };
         let tier = ZeroCheatView::entity_priority_tier(&snap);
         ranked_entities.push((tier, d3_bits, g, snap, EntAuxCaps { is_trader }));
@@ -2345,11 +2366,11 @@ pub(crate) fn decision(
         "has_nightvision":obs[29] != 0.0,
     });
     let task = json!({
-        "mode":obs[41..45].iter().position(|&b| b != 0.0).unwrap_or(0),
-        "waypoint_active":obs[45] != 0.0, "dx":obs[46]*32.0, "dz":obs[47]*32.0,
-        "dist":obs[48]*32.0,
+        "mode":obs[41..46].iter().position(|&b| b != 0.0).unwrap_or(0),
+        "waypoint_active":obs[46] != 0.0, "dx":obs[47]*32.0, "dz":obs[48]*32.0,
+        "dist":obs[49]*32.0,
     });
-    let rays = json!({"clr8":&obs[49..57], "light8":&obs[57..65], "web8":&obs[65..73]});
+    let rays = json!({"clr8":&obs[50..58], "light8":&obs[58..66], "web8":&obs[66..74]});
     let pending_inv_gate = queue.has_pending_inventory_rpc();
     let recipes: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
         .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()
@@ -2375,6 +2396,7 @@ pub(crate) fn decision(
                 "dx":e[1]*32.0, "dz":e[2]*32.0, "dist":e[3]*32.0,
                 "cos_rot":e[6], "sin_rot":e[7], "anim_frame":(e[9]*30.0).round_ties_even() as u32,
                 "is_aggroed":e[14] != 0.0, "effect_radius":e[27]*10.0, "is_hazard_or_web":e[29] != 0.0,
+                "is_designated_target":e[32] != 0.0,
             })).collect();
 
     let pending: Vec<_> = queue.pending().map(|q| {

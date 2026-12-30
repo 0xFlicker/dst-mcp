@@ -69,7 +69,7 @@ pub struct DstPoolObsSpec {
 impl DstPoolObsSpec {
     pub const fn native_v1() -> Self {
         Self {
-            schema_version: 1,
+            schema_version: 2,
             move_actions: NATIVE_V1_MOVE_ACTIONS as u32,
             verb_actions: NATIVE_V1_VERB_ACTIONS as u32,
             self_dim: NATIVE_V1_SELF_DIM as u32,
@@ -92,11 +92,12 @@ const _: () = {
     assert!(size_of::<NativeAction>() == 4);
     assert!(align_of::<NativeAction>() == 1);
     let spec = DstPoolObsSpec::native_v1();
-    assert!(spec.schema_version == 1);
+    assert!(spec.schema_version == 2);
     assert!(spec.move_actions == 9);
     assert!(spec.verb_actions == 9);
-    assert!(spec.self_dim == 73);
-    assert!(spec.flat_obs_dim == 2313);
+    assert!(spec.self_dim == 74);
+    assert!(spec.ent_feat_dim == 33);
+    assert!(spec.flat_obs_dim == 2346);
     assert!(spec.flat_id_dim == 120);
     assert!(spec.flat_mask_dim == 2250);
 };

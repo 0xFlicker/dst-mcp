@@ -21,7 +21,8 @@ from pathlib import Path
 
 import numpy as np
 
-from . import ARG_SLICES, IDS, INV_END, MASKS, MOVE_VERBS, OBS, OBS_SPEC, PRIV_OBS
+from . import (ARG_SLICES, ENT_END, ENT_FEAT, IDS, INV_END, MASKS, MOVE_VERBS,
+               OBS, OBS_SPEC, PRIV_OBS, SELF_END)
 from .env import (DstNativePool, DstPoolObsSpec, MultiScenarioPool, NativeAction, SCENARIOS,
                   library_path, validate_actions, validate_masks)
 
@@ -96,9 +97,9 @@ def adversarial_batch(n=3):
     gen = torch.Generator().manual_seed(111)
     obs = torch.randn(n, OBS, generator=gen) * 0.35
     obs[:, 11] = 1
-    obs[:, 73:INV_END:32] = 1
-    obs[:, INV_END:2121:32] = 1
-    obs[:, 2121::8] = 1
+    obs[:, SELF_END:INV_END:32] = 1
+    obs[:, INV_END:ENT_END:ENT_FEAT] = 1
+    obs[:, ENT_END::8] = 1
     ids = torch.randint(1, 2**32, (n, IDS), generator=gen)
     masks = torch.zeros(n, MASKS, dtype=torch.uint8)
     masks[:, [0, 2, 8]] = 1

@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from . import ENT_END, INV_END
+from . import ENT_END, ENT_FEAT, INV_END
 from .behavior_runner import format_behavior_runner_report
 from .env import DstNativePool, MultiScenarioPool, SCENARIOS
 from .eval import (VAL_SEED_MIN, client_tensors, decode_terminal_outcome, episode_outcome,
@@ -196,8 +196,8 @@ def _privileged(pool, device):
 def _aux_labels(data, batch, next_obs, next_ids, device):
     """Predict visible damage and attack starts, excluding ambiguous prefab matches."""
     obs, ids, _ = batch
-    curr = obs[:, INV_END:ENT_END].reshape(-1, 32, 32)
-    nxt = next_obs[:, INV_END:ENT_END].reshape(-1, 32, 32)
+    curr = obs[:, INV_END:ENT_END].reshape(-1, 32, ENT_FEAT)
+    nxt = next_obs[:, INV_END:ENT_END].reshape(-1, 32, ENT_FEAT)
     # Slots are distance-ranked and may reorder. Hashes identify a prefab,
     # not an individual. Do not label an identity swap in a pack as a windup.
     before, after = ids[:, 32:64], next_ids[:, 32:64]
@@ -221,7 +221,7 @@ def _aux_loss(out, batch):
     if "priv" in batch:
         # Privileged HP labels are loss targets only, and only for visible combatants.
         frac = batch["priv"][..., 16::16]
-        has_combat = batch["obs"][..., INV_END + 15:ENT_END:32] > 0
+        has_combat = batch["obs"][..., INV_END + 15:ENT_END:ENT_FEAT] > 0
         loss = loss + mean((out["hp_frac"].sigmoid() - frac).square(), has_combat & batch["valid"][..., None])
     return loss
 

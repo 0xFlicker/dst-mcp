@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RlError;
 
-/// Canonical schema version for DST Native RL v1 (v1.0 Final).
-pub const NATIVE_V1_SCHEMA_VERSION: &str = "dst_native_v1";
+/// Canonical schema version for DST Native RL v1.1 (`TargetMobs` + per-entity `is_designated_target`).
+pub const NATIVE_V1_SCHEMA_VERSION: &str = "dst_native_v1.1";
 
 /// 9-way discrete movement: `0 = STOP`, `1..=8 = E, NE, N, NW, W, SW, S, SE`.
 pub const NATIVE_V1_MOVE_ACTIONS: usize = 9;
@@ -33,22 +33,22 @@ pub const NATIVE_V1_MOVE_ACTIONS: usize = 9;
 /// `InvEquip=3` from buffered `InvUse=4`).
 pub const NATIVE_V1_VERB_ACTIONS: usize = 9;
 
-/// Local survivor + world environment + task conditioning + 20u `clr8`/`light8`/`web8`.
-pub const NATIVE_V1_SELF_DIM: usize = 73;
+/// Local survivor + world environment + 5-mode task conditioning + 20u `clr8`/`light8`/`web8`.
+pub const NATIVE_V1_SELF_DIM: usize = 74;
 /// Total inventory slots (`0=hands, 1=head, 2=body, 3..18=main 1..=15, 18..32=overflow 1..=14`).
 pub const NATIVE_V1_MAX_INV_SLOTS: usize = 32;
 /// Features per inventory slot.
 pub const NATIVE_V1_INV_FEAT_DIM: usize = 32;
 /// Priority-sorted client-visible replicated world entities.
 pub const NATIVE_V1_MAX_ENT_SLOTS: usize = 32;
-/// Features per world entity slot.
-pub const NATIVE_V1_ENT_FEAT_DIM: usize = 32;
+/// Features per world entity slot (`0..32` native features + `32 = is_designated_target`).
+pub const NATIVE_V1_ENT_FEAT_DIM: usize = 33;
 /// Dynamic recipe slots (`AllRecipes` / `builder`, buildable-first).
 pub const NATIVE_V1_MAX_REC_SLOTS: usize = 24;
 /// Features per recipe slot.
 pub const NATIVE_V1_REC_FEAT_DIM: usize = 8;
 
-/// Flat `f32` observation length: `73 + 32*32 + 32*32 + 24*8 = 2313`.
+/// Flat `f32` observation length: `74 + 32*32 + 32*33 + 24*8 = 2346`.
 pub const NATIVE_V1_FLAT_OBS_DIM: usize = NATIVE_V1_SELF_DIM
     + NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_INV_FEAT_DIM
     + NATIVE_V1_MAX_ENT_SLOTS * NATIVE_V1_ENT_FEAT_DIM
@@ -122,16 +122,17 @@ pub const NATIVE_V1_LIGHT_CUTOFF: f32 = 0.0;
 /// `simutil.lua:549` when in a sandstorm/moonstorm/miasma cloud without goggles (`F-004`).
 pub const SANDSTORM_VISION_RANGE_SQ: f32 = 25.0;
 
-// Compile-time assertions locking the exact `dst_native_v1` v1.0 Final tensor dimensions.
+// Compile-time assertions locking the exact `dst_native_v1.1` tensor dimensions.
 const _: () = {
     assert!(NATIVE_V1_VERB_ACTIONS == 9);
-    assert!(NATIVE_V1_SELF_DIM == 73);
-    assert!(NATIVE_V1_FLAT_OBS_DIM == 2313);
+    assert!(NATIVE_V1_SELF_DIM == 74);
+    assert!(NATIVE_V1_ENT_FEAT_DIM == 33);
+    assert!(NATIVE_V1_FLAT_OBS_DIM == 2346);
     assert!(NATIVE_V1_FLAT_ID_DIM == 120);
     assert!(NATIVE_V1_FLAT_MASK_DIM == 2250);
-    assert!(NATIVE_V1_OBS_INV_OFFSET == 73);
-    assert!(NATIVE_V1_OBS_ENT_OFFSET == 1097);
-    assert!(NATIVE_V1_OBS_REC_OFFSET == 2121);
+    assert!(NATIVE_V1_OBS_INV_OFFSET == 74);
+    assert!(NATIVE_V1_OBS_ENT_OFFSET == 1098);
+    assert!(NATIVE_V1_OBS_REC_OFFSET == 2154);
     assert!(NATIVE_V1_MASK_VERB_OFFSET == 9);
     assert!(NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET == 18);
     assert!(NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET == 50);
@@ -143,7 +144,7 @@ const _: () = {
     assert!(NATIVE_V1_MASK_CRAFT_OFFSET == 2226);
 };
 
-/// High-level policy task/mode conditioning fed via `self_obs[41..49]`.
+/// High-level policy task/mode conditioning fed via `self_obs[41..50]`.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TaskMode {
@@ -152,6 +153,7 @@ pub enum TaskMode {
     EvadeEscape = 2,
     #[default]
     ForageSurvive = 3,
+    TargetMobs = 4,
 }
 
 impl TaskMode {
@@ -162,12 +164,13 @@ impl TaskMode {
             1 => Some(Self::DefendOnly),
             2 => Some(Self::EvadeEscape),
             3 => Some(Self::ForageSurvive),
+            4 => Some(Self::TargetMobs),
             _ => None,
         }
     }
 }
 
-/// Optional planner task mode and world-space `(x, z)` waypoint conditioning (`self_obs[41..49]`).
+/// Optional planner task mode and world-space `(x, z)` waypoint conditioning (`self_obs[41..50]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TaskConditioning {
     pub mode: TaskMode,
@@ -536,6 +539,9 @@ pub struct ClientEntitySnap {
     /// Native DST `ACTIONS.*` identifier for `WORLD_SECONDARY` (`RightClick`; `None` if identical
     /// to `primary_action`).
     pub secondary_action: Option<String>,
+    /// `true` iff the external planner designated this entity as a `TargetMobs` kill target (`ent_obs` idx `32`).
+    #[serde(default)]
+    pub is_designated_target: bool,
 }
 
 /// Dynamic recipe entry from `AllRecipes` + `ThePlayer.components.builder` (`0..24`).
@@ -904,7 +910,8 @@ impl ZeroCheatView {
     /// - **Tier 1**: all remaining client-visible entities (ferns, trees, rocks, saplings, etc.).
     #[inline]
     pub fn entity_priority_tier(ent: &ClientEntitySnap) -> u8 {
-        if ent.has_combat
+        if ent.is_designated_target
+            || ent.has_combat
             || ent.is_hostile
             || ent.is_aggroed
             || ent.is_monster
@@ -2033,14 +2040,15 @@ pub fn encode_native_v1_into(
     s[42] = bool_f32(p.task.mode == TaskMode::DefendOnly);
     s[43] = bool_f32(p.task.mode == TaskMode::EvadeEscape);
     s[44] = bool_f32(p.task.mode == TaskMode::ForageSurvive);
-    s[45] = wp_active;
-    s[46] = wp_dx_norm;
-    s[47] = wp_dz_norm;
-    s[48] = wp_dist_norm;
+    s[45] = bool_f32(p.task.mode == TaskMode::TargetMobs);
+    s[46] = wp_active;
+    s[47] = wp_dx_norm;
+    s[48] = wp_dz_norm;
+    s[49] = wp_dist_norm;
     for k in 0..8 {
-        s[49 + k] = sanitize_f32(e.clr8[k]).clamp(0.0, NATIVE_V1_RAY_RANGE) / NATIVE_V1_RAY_RANGE;
-        s[57 + k] = sanitize_f32(e.light8[k]).clamp(0.0, 1.0);
-        s[65 + k] = sanitize_f32(e.web8[k]).clamp(0.0, 1.0);
+        s[50 + k] = sanitize_f32(e.clr8[k]).clamp(0.0, NATIVE_V1_RAY_RANGE) / NATIVE_V1_RAY_RANGE;
+        s[58 + k] = sanitize_f32(e.light8[k]).clamp(0.0, 1.0);
+        s[66 + k] = sanitize_f32(e.web8[k]).clamp(0.0, 1.0);
     }
 
     // -------------------------------------------------------------------------
@@ -2167,6 +2175,7 @@ pub fn encode_native_v1_into(
                 || masks_out[NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET + j] != 0,
         );
         row[31] = ent.primary_kind.norm();
+        row[32] = bool_f32(ent.is_designated_target);
     }
 
     // -------------------------------------------------------------------------
@@ -2994,5 +3003,42 @@ mod tests {
         assert_eq!(view.masks.move_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(view.masks.verb_mask, [1, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(validate_native_masks(&view).is_ok());
+    }
+
+    #[test]
+    fn target_mobs_mode_and_designated_target_encoding() {
+        let mut view = ZeroCheatView::default();
+        view.player.task = TaskConditioning {
+            mode: TaskMode::TargetMobs,
+            waypoint: Some([16.0, -8.0]),
+        };
+        let mut passive = ClientEntitySnap {
+            guid: Guid(500),
+            prefab: "butterfly".to_owned(),
+            ..ClientEntitySnap::default()
+        };
+        assert_eq!(ZeroCheatView::entity_priority_tier(&passive), 1);
+        passive.is_designated_target = true;
+        assert_eq!(ZeroCheatView::entity_priority_tier(&passive), 0);
+        let bystander = ClientEntitySnap {
+            guid: Guid(501),
+            prefab: "pigman".to_owned(),
+            has_combat: true,
+            is_designated_target: false,
+            ..ClientEntitySnap::default()
+        };
+        view.entities.push(passive);
+        view.entities.push(bystander);
+        let enc = encode_native_v1(&view);
+        assert_eq!(enc.obs.len(), 2346);
+        assert_eq!(enc.obs[41..46], [0.0, 0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(enc.obs[46], 1.0);
+        assert!((enc.obs[47] - 0.5).abs() < 1e-6);
+        assert!((enc.obs[48] - (-0.25)).abs() < 1e-6);
+        let e0 = &enc.obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_ENT_OFFSET + NATIVE_V1_ENT_FEAT_DIM];
+        let e1 = &enc.obs[NATIVE_V1_OBS_ENT_OFFSET + NATIVE_V1_ENT_FEAT_DIM
+            ..NATIVE_V1_OBS_ENT_OFFSET + 2 * NATIVE_V1_ENT_FEAT_DIM];
+        assert_eq!(e0[32], 1.0);
+        assert_eq!(e1[32], 0.0);
     }
 }

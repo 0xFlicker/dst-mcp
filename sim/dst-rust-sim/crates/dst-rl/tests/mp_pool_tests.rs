@@ -310,8 +310,11 @@ fn real_lua_abi_disabled_critic_and_overlap() {
         assert_eq!((reward, done), (-1.0, 255));
         for _ in 0..4 {
             assert!(
-                std::slice::from_raw_parts(dst_pool_obs_ptr(plain), 2313)
-                    == std::slice::from_raw_parts(dst_pool_obs_ptr(h), 2313)
+                std::slice::from_raw_parts(dst_pool_obs_ptr(plain), dst_rl::NATIVE_V1_FLAT_OBS_DIM)
+                    == std::slice::from_raw_parts(
+                        dst_pool_obs_ptr(h),
+                        dst_rl::NATIVE_V1_FLAT_OBS_DIM,
+                    )
             );
             assert!(
                 std::slice::from_raw_parts(dst_pool_mask_ptr(plain), 2250)

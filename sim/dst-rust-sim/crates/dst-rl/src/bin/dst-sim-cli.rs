@@ -1269,12 +1269,12 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         {
             return Err("v1.0 Final encoded tensor dimensions mismatch".to_owned());
         }
-        // self_obs[29] = has_nightvision, [42] = DefendOnly, [45..49] = waypoint (1, 0.5, 0, 0.5)
+        // self_obs[29] = has_nightvision, [42] = DefendOnly, [46..50] = waypoint (1, 0.5, 0, 0.5)
         if enc.obs[29] != 1.0
             || enc.obs[42] != 1.0
-            || enc.obs[45] != 1.0
-            || (enc.obs[46] - 0.5).abs() > 1e-5
-            || (enc.obs[48] - 0.5).abs() > 1e-5
+            || enc.obs[46] != 1.0
+            || (enc.obs[47] - 0.5).abs() > 1e-5
+            || (enc.obs[49] - 0.5).abs() > 1e-5
         {
             return Err("self_obs nightvision/task_mode/waypoint encoding mismatch".to_owned());
         }
@@ -1694,12 +1694,13 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         let spec = spec_uninit.assume_init();
         if spec != DstPoolObsSpec::native_v1()
             || spec.verb_actions != 9
-            || spec.self_dim != 73
-            || spec.flat_obs_dim != 2313
+            || spec.self_dim != 74
+            || spec.ent_feat_dim != 33
+            || spec.flat_obs_dim != 2346
             || spec.flat_id_dim != 120
             || spec.flat_mask_dim != 2250
         {
-            return Err(format!("DstPoolObsSpec v1.0 Final mismatch: {spec:?}"));
+            return Err(format!("DstPoolObsSpec v1.1 mismatch: {spec:?}"));
         }
         if dst_pool_obs_spec(std::ptr::null_mut()) != -1 {
             return Err("dst_pool_obs_spec accepted null pointer".to_owned());
