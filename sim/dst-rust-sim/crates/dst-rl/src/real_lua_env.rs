@@ -4290,7 +4290,8 @@ mod tests {
 
     #[test]
     fn burning_mob_death_drops_cooked_loot_across_roster() {
-        // Verify PrefabExists + cooked loot aliases + DropDeathLoot while burning across surface & cave mobs.
+        // Verify PrefabExists + cooked loot aliases + DropDeathLoot while burning across surface & cave mobs
+        // using pure offline synthetic animations (including guaranteed cooked drops for tallbird, frog, mushgnome).
         for (shard, prefabs) in [
             (
                 ShardKind::Surface,
@@ -4308,13 +4309,27 @@ mod tests {
             ),
             (
                 ShardKind::Caves,
-                &["bat", "bunnyman", "worm", "slurper", "monkey"][..],
+                &["mushgnome", "bat", "bunnyman", "worm", "slurper", "monkey"][..],
             ),
         ] {
-            let Some(a) = assets(shard) else {
+            let Some(base) = assets(shard) else {
                 return;
             };
-            let mut env = RealLuaEnv::new(a, 0).unwrap();
+            let cfg = PoolOptions {
+                real_lua: true,
+                scenario: if shard == ShardKind::Caves { 2 } else { 1 },
+                seed: 7,
+                num_envs: 1,
+                rtt_mean_ms: Some(0.0),
+                obs_delay_ticks: Some(0),
+                enable_priv_obs: Some(false),
+                ..Default::default()
+            };
+            let mut anim_holder = HostState::new(cfg.seed, shard);
+            crate::sim_bridge::populate_default_gameplay_anims(&mut anim_holder).unwrap();
+            let mut offline_assets = RealLuaAssets::new(cfg, base.scripts.clone()).unwrap();
+            Arc::get_mut(&mut offline_assets).unwrap().anims = anim_holder.anim_catalog;
+            let mut env = RealLuaEnv::new(offline_assets, 0).unwrap();
             let list = env.sim.host().lua().create_table().unwrap();
             for (i, &p) in prefabs.iter().enumerate() {
                 list.raw_set(i + 1, p).unwrap();
@@ -4334,18 +4349,29 @@ mod tests {
                     local s, prefabs = ...
                     local px, _, pz = s.player.Transform:GetWorldPosition()
                     local n = 0
+                    local drops = {}
+                    s._burn_drops = drops
                     for i, name in ipairs(prefabs) do
                         local m = SpawnPrefab(name)
                         assert(m ~= nil, "failed to spawn " .. name)
                         m.Transform:SetPosition(px + 6 + i, 0, pz)
+                        drops[name] = {}
+                        m:ListenForEvent("loot_prefab_spawned", function(_, data)
+                            if data and data.loot then
+                                local lp = data.loot.prefab
+                                drops[name][lp] = (drops[name][lp] or 0) + 1
+                            end
+                        end)
                         if m.components.burnable ~= nil then
                             m.components.burnable:Ignite(true)
+                            assert(m.components.burnable:IsBurning(), name .. " must be burning before Kill")
                         end
                         m.components.health:Kill()
                         n = n + 1
                     end
                     return n,
-                        PrefabExists("cookedmeat"),
+                        PrefabExists("cookedmeat") and PrefabExists("moon_cap_cooked")
+                            and PrefabExists("berries_juicy_cooked") and PrefabExists("tallbirdegg_cooked"),
                         not PrefabExists("nonexistent_prefab_xyz"),
                         InGamePlay(),
                         IsPaused()
@@ -4360,6 +4386,49 @@ mod tests {
             assert!(!paused);
             for _ in 0..4 {
                 env.step(NativeAction::default()).unwrap();
+            }
+            let (
+                tallbird_cooked,
+                tallbird_raw,
+                beefalo_cooked,
+                beefalo_raw,
+                frog_raw,
+                mush_cooked,
+                mush_raw,
+            ): (u32, u32, u32, u32, u32, u32, u32) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local drops = s._burn_drops
+                    local function cnt(mob, item)
+                        return drops[mob] and drops[mob][item] or 0
+                    end
+                    return cnt("tallbird", "cookedmeat"),
+                        cnt("tallbird", "meat"),
+                        cnt("beefalo", "cookedmeat"),
+                        cnt("beefalo", "meat"),
+                        cnt("frog", "froglegs"),
+                        cnt("mushgnome", "moon_cap_cooked"),
+                        cnt("mushgnome", "moon_cap")
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            if shard == ShardKind::Surface {
+                assert_eq!(tallbird_cooked, 2, "burning tallbird must drop 2 cookedmeat");
+                assert_eq!(tallbird_raw, 0, "burning tallbird must not drop raw meat");
+                assert_eq!(beefalo_cooked, 4, "burning beefalo must drop 4 cookedmeat");
+                assert_eq!(beefalo_raw, 0, "burning beefalo must not drop raw meat");
+                assert_eq!(frog_raw, 1, "non-burnable frog must drop 1 froglegs");
+            } else {
+                assert!(
+                    mush_cooked >= 2,
+                    "burning mushgnome must drop >=2 moon_cap_cooked, got {mush_cooked}"
+                );
+                assert_eq!(mush_raw, 0, "burning mushgnome must not drop raw moon_cap");
             }
         }
     }
