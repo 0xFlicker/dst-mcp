@@ -164,9 +164,20 @@ pub struct StagedTrialWorld {
     sim: Simulation,
     player_guid: Guid,
     staged_replay: Option<StagedReplay>,
+    telemetry: Option<NativeScenario>,
 }
 
 impl StagedTrialWorld {
+    /// Record a companion .rl.jsonl for the deterministic native-trial policy.
+    pub fn enable_telemetry(&mut self, scenario: NativeScenario) -> Result<(), RlError> {
+        let replay = self
+            .replay_dest()
+            .ok_or_else(|| RlError::InvalidArg("telemetry requires a replay".into()))?;
+        check_replay_destination_no_clobber(&replay.with_extension("rl.jsonl"), &[])?;
+        self.telemetry = Some(scenario);
+        Ok(())
+    }
+
     /// Immutable access to the underlying authoritative `Simulation`.
     pub fn sim(&self) -> &Simulation {
         &self.sim
@@ -2232,6 +2243,200 @@ pub fn update_darkness_ticks(sim: &Simulation, player_guid: Guid, previous: u32)
     }
 }
 
+/// Optional native-v1 decision stream. The actor receives only the delayed
+/// client view. The score and RPC timings are collected for the viewer.
+struct TrialTelemetry {
+    stage: StagedReplay,
+    writer: std::io::BufWriter<std::fs::File>,
+    score: crate::real_lua_env::TrialScore,
+    pending: Vec<(u64, &'static str)>,
+    total: f64,
+}
+
+impl TrialTelemetry {
+    fn start(
+        world: &StagedTrialWorld,
+        latency: LatencyConfig,
+        seed: u64,
+        ticks_per_step: u64,
+    ) -> Result<Option<Self>, RlError> {
+        use serde_json::json;
+        let Some(scenario) = world.telemetry else {
+            return Ok(None);
+        };
+        let replay = world
+            .replay_dest()
+            .ok_or_else(|| RlError::InvalidArg("telemetry requires a replay".into()))?;
+        let stage =
+            StagedReplay::create(replay.with_extension("rl.jsonl"), &[("--replay", replay)])?;
+        let file = std::fs::File::create_new(stage.staged_path())
+            .map_err(|e| RlError::io(stage.staged_path(), e))?;
+        let mut out = Self {
+            writer: std::io::BufWriter::new(file),
+            score: crate::real_lua_env::TrialScore::new(world.sim(), world.player_guid())?,
+            stage,
+            pending: Vec::new(),
+            total: 0.0,
+        };
+        out.line(&json!({
+            "type":"header", "schema":"dst_native_v1_telemetry", "version":1,
+            "tick_rate_hz":30, "ticks_per_step":ticks_per_step,
+            "scenario":scenario.id(), "seed":seed, "checkpoint_step":null,
+            "rtt_ms":latency.rtt_mean_ms, "obs_delay_ticks":latency.obs_delay_ticks,
+            "policy_kind":"deterministic", "value_baseline":0.0,
+        }))?;
+        Ok(Some(out))
+    }
+
+    fn line(&mut self, row: &serde_json::Value) -> Result<(), RlError> {
+        use std::io::Write;
+        serde_json::to_writer(&mut self.writer, row)?;
+        self.writer
+            .write_all(b"\n")
+            .map_err(|e| RlError::io(self.stage.staged_path(), e))
+    }
+
+    fn decision(
+        &mut self,
+        step: u32,
+        tick: u64,
+        view: &ZeroCheatView,
+        action: NativeAction,
+    ) -> serde_json::Value {
+        use crate::zero_cheat::*;
+        use serde_json::{json, Value};
+        let NativeV1Encoded { obs, ids, masks } = view.encode_native_v1();
+        let offsets = [
+            NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET,
+            NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET,
+            NATIVE_V1_MASK_INV_EQUIP_OFFSET,
+            NATIVE_V1_MASK_INV_USE_OFFSET,
+            NATIVE_V1_MASK_INV_DROP_OFFSET,
+            NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
+            NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET,
+            NATIVE_V1_MASK_CRAFT_OFFSET,
+            NATIVE_V1_FLAT_MASK_DIM,
+        ];
+        let mut slots = serde_json::Map::new();
+        let moves = &masks[NATIVE_V1_MASK_MOVE_OFFSET..NATIVE_V1_MASK_VERB_OFFSET];
+        let mut counts = vec![moves.iter().filter(|&&b| b == 1).count()];
+        for (i, bounds) in offsets.windows(2).enumerate() {
+            let verb = crate::NativeVerb::from_u8(i as u8 + 1).unwrap();
+            let pair = matches!(
+                verb,
+                crate::NativeVerb::InvApplyInv | crate::NativeVerb::InvApplyWorld
+            );
+            let args: Vec<_> = masks[bounds[0]..bounds[1]]
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b == 1)
+                .map(|(k, _)| {
+                    if pair {
+                        json!([k / 32, k % 32])
+                    } else {
+                        json!(k)
+                    }
+                })
+                .collect();
+            counts.push(args.len());
+            slots.insert(verb.name().into(), Value::Array(args));
+        }
+        let legal = json!({
+            "move_mask":moves, "verb_mask":&masks[NATIVE_V1_MASK_VERB_OFFSET..offsets[0]],
+            "legal_counts":counts,
+        });
+        let vision = json!({
+            "in_light":obs[25] != 0.0, "light_val":obs[26]*2.0,
+            "vis_radius":obs[27]*20.0, "darkness_ticks":(obs[28]*30.0).round_ties_even() as u32,
+            "has_nightvision":obs[29] != 0.0,
+        });
+        let task = json!({
+            "mode":obs[41..45].iter().position(|&b| b != 0.0).unwrap_or(0),
+            "waypoint_active":obs[45] != 0.0, "dx":obs[46]*32.0, "dz":obs[47]*32.0,
+            "dist":obs[48]*32.0,
+        });
+        let rays = json!({"clr8":&obs[49..57], "light8":&obs[57..65], "web8":&obs[65..73]});
+        let recipes: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
+            .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r[0] != 0.0)
+            .map(|(i, r)| {
+                let hash = ids[NATIVE_V1_ID_REC_NAME_OFFSET + i];
+                json!({
+                    "slot":i, "name":format!("{hash:08x}"), "name_hash":hash,
+                    "can_build":r[1] != 0.0, "knows":r[2] != 0.0,
+                    "num_ingredients_norm":r[3], "categories":&r[4..],
+                })
+            })
+            .collect();
+        let entities: Vec<_> = obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_REC_OFFSET]
+            .as_chunks::<NATIVE_V1_ENT_FEAT_DIM>().0.iter().enumerate()
+            .filter(|(_, e)| e[0] != 0.0).map(|(i,e)| json!({
+                "slot":i, "prefab_hash":ids[NATIVE_V1_ID_ENT_PREFAB_OFFSET+i],
+                "anim_hash":ids[NATIVE_V1_ID_ENT_ANIM_OFFSET+i],
+                "dx":e[1]*32.0, "dz":e[2]*32.0, "dist":e[3]*32.0,
+                "cos_rot":e[6], "sin_rot":e[7], "anim_frame":(e[9]*30.0).round_ties_even() as u32,
+                "is_aggroed":e[14] != 0.0, "effect_radius":e[27]*10.0, "is_hazard_or_web":e[29] != 0.0,
+            })).collect();
+        self.pending.retain(|&(t, _)| t >= tick);
+        let pending: Vec<_> = self.pending.iter().map(|&(t,name)| json!({
+            "rpc":name, "deliver_tick":t, "eta_ticks":t-tick, "eta_ms":(t-tick) as f64 * 1000.0/30.0,
+        })).collect();
+        let mut row = json!({
+            "type":"step", "tick":tick, "step":step, "action":action, "task":task, "rays":rays,
+            "vision":vision, "masks":legal, "recipes":recipes, "entities_obs":entities,
+            "obs_x":view.player.x, "obs_z":view.player.z,
+            "in_storm_without_vision":view.player.in_storm_without_vision,
+            "pending_rpcs":pending,
+        });
+        // The viewer also reads flattened scalar fields for its time series.
+        for key in ["action", "rays", "vision", "masks"] {
+            let fields = row[key].as_object().unwrap().clone();
+            row.as_object_mut().unwrap().extend(fields);
+        }
+        row["masks"]["arg_slots"] = Value::Object(slots);
+        row
+    }
+
+    fn transition(
+        &mut self,
+        mut row: serde_json::Value,
+        mode: TaskMode,
+        timeout: bool,
+    ) -> Result<(), RlError> {
+        use serde_json::json;
+        let reward = self.score.step(mode, timeout)?;
+        self.total += f64::from(reward);
+        if !self.total.is_finite() {
+            return Err(RlError::Sim("non-finite telemetry reward".into()));
+        }
+        // A deterministic baseline has a one-hot policy, log p = 0, entropy
+        // zero and no trained value estimate. Use the declared zero baseline.
+        let one_hot = |value: &serde_json::Value| {
+            let chosen = value.as_u64().unwrap() as usize;
+            std::array::from_fn::<_, 9, _>(|i| if i == chosen { 1.0 } else { 0.0 })
+        };
+        row["policy"] = json!({
+            "reward":reward, "cum_reward":self.total, "value":0.0, "entropy":0.0, "log_prob":0.0,
+            "move_probs":one_hot(&row["move_dir"]), "verb_probs":one_hot(&row["verb"]),
+        });
+        for key in ["reward", "cum_reward", "value", "entropy"] {
+            row[key] = row["policy"][key].clone();
+        }
+        self.line(&row)
+    }
+
+    fn finish(mut self) -> Result<StagedReplay, RlError> {
+        use std::io::Write;
+        self.writer
+            .flush()
+            .map_err(|e| RlError::io(self.stage.staged_path(), e))?;
+        Ok(self.stage)
+    }
+}
+
 /// Runs a zero-cheat **DST Native RL v1** rollout on an owned [`StagedTrialWorld`] using a
 /// caller-supplied policy closure `FnMut(&ZeroCheatView) -> NativeAction`, Lag-Comp-OFF FIFO
 /// [`RpcDelayQueue`] + [`ObsDelayRing`], optional [`TaskConditioning`], and atomic no-clobber
@@ -2249,10 +2454,14 @@ pub fn run_native_sim_trial<F>(
 where
     F: FnMut(&ZeroCheatView) -> NativeAction,
 {
+    let ticks_per_step = ticks_per_step.max(1);
+    if world.telemetry.is_some() && steps == 0 {
+        return Err(RlError::InvalidArg("telemetry requires at least one decision".into()));
+    }
+    let mut telemetry = TrialTelemetry::start(&world, latency, seed, ticks_per_step)?;
     let player_guid = world.player_guid;
     let sim = &mut world.sim;
     sim.set_player_guid(Some(player_guid));
-    let ticks_per_step = ticks_per_step.max(1);
 
     let mut darkness_ticks = 0u32;
     let init_view = extract_native_actor_view(sim, player_guid, darkness_ticks, task)?;
@@ -2288,8 +2497,15 @@ where
         steps_run += 1;
 
         let rpcs = translate_native_action(&action, &obs)?;
+        let row = telemetry
+            .as_mut()
+            .map(|t| t.decision(steps_run - 1, cur_tick, &obs, action));
         for rpc in rpcs {
-            rpc_queue.enqueue(cur_tick, rpc);
+            let name = rpc.rpc_name();
+            let due = rpc_queue.enqueue(cur_tick, rpc);
+            if let Some(t) = &mut telemetry {
+                t.pending.push((due, name));
+            }
             rpcs_enqueued += 1;
         }
 
@@ -2305,6 +2521,11 @@ where
             ticks_run += 1;
 
             darkness_ticks = update_darkness_ticks(sim, player_guid, darkness_ticks);
+            if let Some(t) = &mut telemetry {
+                if darkness_ticks > 0 && !latest_live_view.player.has_nightvision {
+                    t.score.dark_tick();
+                }
+            }
             if delayed || sub_tick == ticks_per_step {
                 // Positive delays can select any prior 30 Hz tick, including odd ticks.
                 // The latest live snapshot stays outside the ring until it becomes history.
@@ -2316,6 +2537,9 @@ where
             }
         }
 
+        if let (Some(t), Some(row)) = (&mut telemetry, row) {
+            t.transition(row, task.mode, steps_run == steps)?;
+        }
         if !latest_live_view.player.alive || latest_live_view.player.is_ghost {
             break;
         }
@@ -2324,10 +2548,14 @@ where
     let end_view = latest_live_view;
     sim.finish_replay()
         .map_err(|e| RlError::Sim(e.to_string()))?;
+    let sidecar = telemetry.map(TrialTelemetry::finish).transpose()?;
     let replay_path = match world.staged_replay {
         Some(staged) => Some(staged.publish()?),
         None => None,
     };
+    if let Some(sidecar) = sidecar {
+        sidecar.publish()?;
+    }
 
     Ok(NativeSimTrialSummary {
         schema_version: NATIVE_V1_SCHEMA_VERSION.to_owned(),
@@ -2887,6 +3115,109 @@ fn populate_default_gameplay_anims(
         cat.insert_anim_bin(&bin)
             .map_err(|e| RlError::Sim(e.to_string()))?;
     }
+    // Additional 30 Hz timings for the named encounters, measured in local
+    // trials. The fixtures supply a uniform facing mask and retain strict
+    // missing-clip errors for everything outside this roster.
+    type TimingBank = (&'static str, &'static [(&'static str, u32)]);
+    let encounter_timings: &[TimingBank] = &[
+        ("bat", &[("atk", 21), ("hit", 12), ("taunt", 48)]),
+        ("bee", &[
+            ("atk", 27), ("death", 26), ("hit", 24), ("walk_loop", 30), ("walk_pre", 6), ("walk_pst", 7),
+        ]),
+        ("beefalo", &[
+            ("atk", 21), ("atk_pre", 5), ("bellow", 51), ("death", 34), ("graze2_loop", 28),
+            ("graze2_pre", 13), ("graze2_pst", 9), ("graze_loop", 28), ("hit", 15), ("run_loop", 12),
+            ("run_pre", 3), ("run_pst", 21), ("shake", 24), ("sleep_loop", 72), ("sleep_pre", 34),
+            ("sleep_pst", 33), ("walk_loop", 56), ("walk_pre", 12), ("walk_pst", 9),
+        ]),
+        ("bishop", &[
+            ("atk", 37), ("atk2_loop", 16), ("atk2_pre", 9), ("atk2_pst", 19), ("death", 43), ("hit", 17),
+            ("reticule_loop", 12), ("reticule_pre", 8), ("reticule_pst", 7), ("taunt", 42),
+            ("walk_loop", 20), ("walk_pre", 4), ("walk_pst", 9),
+        ]),
+        ("bulb_plant_double", &[("idle", 84), ("picked", 2), ("picking", 14)]),
+        ("bulb_plant_single", &[("idle", 84), ("picked", 2), ("picking", 14)]),
+        ("bulb_plant_springy", &[("idle", 50), ("picked", 2), ("picking", 18)]),
+        ("bulb_plant_triple", &[("idle", 73), ("picked", 2), ("picking", 35)]),
+        ("frog", &[
+            ("atk", 28), ("atk_pre", 17), ("death", 27), ("hit", 11), ("jump", 17), ("jump_pre", 4),
+            ("jump_pst", 6), ("sleep_loop", 30), ("sleep_pre", 16), ("sleep_pst", 15),
+        ]),
+        ("frog_legs", &[("idle", 3)]),
+        ("hound", &[
+            ("atk", 9), ("atk_pre", 14), ("atk_pst", 4), ("death", 25), ("hit", 13), ("idle", 10),
+            ("run_loop", 8), ("run_pre", 3), ("run_pst", 8), ("sleep_loop", 47), ("sleep_pre", 17),
+            ("sleep_pst", 27),
+        ]),
+        ("kiki", &[
+            ("atk", 34), ("death", 32), ("eat", 43), ("hit", 12), ("sleep_loop", 55), ("sleep_pre", 17),
+            ("sleep_pst", 14), ("taunt", 41), ("throw", 29), ("walk_loop", 12), ("walk_pre", 4),
+            ("walk_pst", 4),
+        ]),
+        ("knight", &[
+            ("atk", 30), ("death", 27), ("hit", 17), ("taunt", 54), ("walk_loop", 20), ("walk_pre", 4),
+            ("walk_pst", 9),
+        ]),
+        ("lightning_goat", &[
+            ("atk", 30), ("death", 43), ("hit", 17), ("taunt", 78), ("taunt_pre", 12), ("taunt_pst", 12),
+            ("walk", 17), ("walk_pre", 7), ("walk_pst", 14),
+        ]),
+        ("manrabbit", &[
+            ("atk", 34), ("death", 31), ("eat", 48), ("hit", 10), ("idle_angry", 49), ("run_loop", 10),
+            ("run_pre", 3), ("run_pst", 3), ("sleep_loop", 61), ("sleep_pre", 20), ("sleep_pst", 32),
+            ("walk_loop", 15), ("walk_pre", 4), ("walk_pst", 4),
+        ]),
+        ("manrabbit_tail", &[("idle", 4)]),
+        ("pigman", &[
+            ("atk", 32), ("death", 31), ("eat", 47), ("hit", 14), ("idle_angry", 48), ("run_loop", 16),
+            ("run_pre", 6), ("run_pst", 6), ("sleep_loop", 61), ("sleep_pre", 20), ("sleep_pst", 32),
+            ("walk_loop", 20), ("walk_pre", 6), ("walk_pst", 5),
+        ]),
+        ("rook", &[("atk_collide", 18), ("atk_skid", 18)]),
+        ("shadowcreature1", &[
+            ("atk", 17), ("atk_pre", 9), ("disappear", 13), ("taunt", 59), ("walk_loop", 20),
+            ("walk_pre", 12), ("walk_pst", 9),
+        ]),
+        ("shadowcreature2", &[
+            ("atk", 16), ("atk_pre", 6), ("disappear", 13), ("taunt", 40), ("walk_loop", 25),
+            ("walk_pre", 6), ("walk_pst", 9),
+        ]),
+        ("slurper", &[
+            ("atk", 37), ("burp", 43), ("death", 43), ("headslurp", 24), ("headslurpmiss", 17),
+            ("hit", 12), ("idle_rumble", 56), ("roll_loop", 12), ("roll_pre", 7), ("roll_pst", 7),
+            ("sleep_loop", 31), ("sleep_pre", 7), ("sleep_pst", 26), ("taunt", 53),
+        ]),
+        ("slurtle", &[
+            ("atk", 25), ("death", 33), ("hide_loop", 6), ("hit_out", 12), ("taunt", 47),
+            ("walk_loop", 21), ("walk_pre", 1), ("walk_pst", 5),
+        ]),
+        ("spider", &[("enter", 79)]),
+        ("spider_hider", &[
+            ("atk", 43), ("death", 36), ("hide", 18), ("hide_loop", 1), ("hit", 16), ("hit_shield", 10),
+            ("idle", 2), ("taunt", 31), ("walk_loop", 17), ("walk_pre", 6), ("walk_pst", 7),
+        ]),
+        ("stinger", &[("idle", 1)]),
+        ("tallbird", &[
+            ("atk", 21), ("atk_pre", 10), ("death", 30), ("hit", 16), ("idle", 40), ("sleep_loop", 2),
+            ("sleep_pre", 48), ("taunt", 64), ("walk_loop", 24), ("walk_pre", 5), ("walk_pst", 7),
+        ]),
+        ("tentacle", &[
+            ("atk_idle", 30), ("atk_loop", 22), ("atk_pre", 25), ("atk_pst", 43), ("breach_loop", 21),
+            ("breach_pre", 18), ("breach_pst", 37), ("death", 43), ("ground_loop", 30),
+            ("ground_pre", 13), ("ground_pst", 28), ("hit", 17),
+        ]),
+        ("tentaclespots", &[("idle", 1)]),
+        ("worm", &[
+            ("atk", 64), ("death", 48), ("hit", 43), ("mound", 36), ("taunt", 62), ("walk_loop", 27),
+            ("walk_pre", 7), ("walk_pst", 7),
+        ]),
+        ("wx78_taser_blast_fx", &[("crackle_hit", 25)]),
+    ];
+    for &(bank, durations) in encounter_timings {
+        let clips: Vec<_> = durations.iter().map(|&(name, n)| (name, 0xff, 30.0, n)).collect();
+        cat.insert_anim_bin(&build_synthetic_anim_bin(bank, &clips))
+            .map_err(|e| RlError::Sim(e.to_string()))?;
+    }
     Ok(())
 }
 
@@ -2910,6 +3241,14 @@ fn load_real_anim_catalog_from_dir(dir: &Path, label: &str) -> Result<Arc<AnimCa
         )));
     }
     Ok(Arc::new(cat))
+}
+
+pub(crate) fn steam_anim_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|s| !s.is_empty())?;
+    let dir = PathBuf::from(home).join(
+        "Library/Application Support/Steam/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data",
+    );
+    dir.join("anim").is_dir().then_some(dir)
 }
 
 /// Resolves an [`AnimCatalog`] for `dst-rl` simulation trials (`#104`, `F-053`).
@@ -2938,16 +3277,8 @@ pub fn load_rl_anim_catalog(
         return load_real_anim_catalog_from_dir(&pb, "DST_DATA_DIR");
     }
     if require_real_anims {
-        if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
-            let mac_data = PathBuf::from(home).join(
-                "Library/Application Support/Steam/steamapps/common/Don't Starve Together/dontstarve_steam.app/Contents/data",
-            );
-            if mac_data.join("anim").is_dir() {
-                return load_real_anim_catalog_from_dir(
-                    &mac_data,
-                    "DST_REQUIRE_LIVE_TESTS Steam data dir",
-                );
-            }
+        if let Some(mac_data) = steam_anim_dir() {
+            return load_real_anim_catalog_from_dir(&mac_data, "Steam data dir");
         }
         return Err(RlError::Sim(
             "DST_REQUIRE_LIVE_TESTS=1 requires a readable DST data/anim directory (set DST_DATA_DIR); refusing synthetic anim fallback"
@@ -3262,6 +3593,7 @@ pub fn spawn_native_sim_world(
         sim,
         player_guid: pg,
         staged_replay,
+        telemetry: None,
     })
 }
 
@@ -3365,6 +3697,7 @@ pub fn spawn_mapunet_sim_world_with_options(
         sim,
         player_guid: pg,
         staged_replay,
+        telemetry: None,
     })
 }
 
@@ -4421,7 +4754,7 @@ fn observe_wilson_lantern_state(
     Ok((light_guid.is_some(), light_guid))
 }
 
-fn sync_enabled_light_emitters(sim: &Simulation) {
+pub(crate) fn sync_enabled_light_emitters(sim: &Simulation) {
     let mut st = sim.host().state().borrow_mut();
     let em_positions: Vec<(Guid, Vec3)> = st
         .lights
