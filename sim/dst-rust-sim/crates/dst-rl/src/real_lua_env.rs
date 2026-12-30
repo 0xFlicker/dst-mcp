@@ -305,28 +305,211 @@ struct PlaceExclusion<'a> {
     avoid_creep: bool,
 }
 
-fn point_clears_world(world: &LoadedWorld, p: Vec3) -> bool {
-    const PLAYER_RADIUS: f32 = 0.5;
-    world.map.is_passable_at_point(p.x, 0.0, p.z, false)
-        && [
-            (PLAYER_RADIUS, 0.0),
-            (-PLAYER_RADIUS, 0.0),
-            (0.0, PLAYER_RADIUS),
-            (0.0, -PLAYER_RADIUS),
-        ]
-        .into_iter()
-        .all(|(dx, dz)| world.map.is_passable_at_point(p.x + dx, 0.0, p.z + dz, false))
-        && world
-            .entities
-            .iter()
-            .all(|e| e.pos.dist_sq_xz(p) >= (e.radius.unwrap_or(0.0) + 0.6).powi(2))
+fn point_to_segment_dist_sq(a: Vec3, b: Vec3, p: Vec3) -> f32 {
+    let dx = b.x - a.x;
+    let dz = b.z - a.z;
+    let len_sq = dx * dx + dz * dz;
+    let t = if len_sq < 1e-8 {
+        0.0
+    } else {
+        (((p.x - a.x) * dx + (p.z - a.z) * dz) / len_sq).clamp(0.0, 1.0)
+    };
+    let cx = a.x + t * dx;
+    let cz = a.z + t * dz;
+    (cx - p.x).powi(2) + (cz - p.z).powi(2)
 }
 
-fn point_is_web_free(world: &LoadedWorld, p: Vec3, extra_webs: &[Vec3]) -> bool {
-    !world.creep.on_creep(&world.map, p.x, p.z)
-        && extra_webs
-            .iter()
-            .all(|w| w.dist_sq_xz(p) > 5.05 * 5.05)
+/// Exact intersection of closed segment `a -> b` with open rectangle `(x0, x1) × (z0, z1)`.
+fn seg_intersects_open_box(a: Vec3, b: Vec3, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    let mut tmin_open = false;
+    let mut tmax_open = false;
+    for (p0, p1, lo, hi) in [(a.x, b.x, x0, x1), (a.z, b.z, z0, z1)] {
+        let d = p1 - p0;
+        if d.abs() < 1e-8 {
+            if !(p0 > lo && p0 < hi) {
+                return false;
+            }
+        } else {
+            let (t_lo, t_hi) = if d > 0.0 {
+                ((lo - p0) / d, (hi - p0) / d)
+            } else {
+                ((hi - p0) / d, (lo - p0) / d)
+            };
+            if t_lo > tmin || (t_lo == tmin && !tmin_open) {
+                tmin = t_lo;
+                tmin_open = true;
+            }
+            if t_hi < tmax || (t_hi == tmax && !tmax_open) {
+                tmax = t_hi;
+                tmax_open = true;
+            }
+        }
+    }
+    tmin < tmax || (tmin == tmax && !tmin_open && !tmax_open)
+}
+
+/// Exact intersection of closed segment `a -> b` with half-open rectangle `[x0, x1) × [z0, z1)`.
+fn seg_intersects_half_open_box(a: Vec3, b: Vec3, x0: f32, z0: f32, x1: f32, z1: f32) -> bool {
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    let mut tmin_open = false;
+    let mut tmax_open = false;
+    for (p0, p1, lo, hi) in [(a.x, b.x, x0, x1), (a.z, b.z, z0, z1)] {
+        let d = p1 - p0;
+        if d.abs() < 1e-8 {
+            if !(p0 >= lo && p0 < hi) {
+                return false;
+            }
+        } else {
+            let (t_lo, lo_open, t_hi, hi_open) = if d > 0.0 {
+                ((lo - p0) / d, false, (hi - p0) / d, true)
+            } else {
+                ((hi - p0) / d, true, (lo - p0) / d, false)
+            };
+            if t_lo > tmin || (t_lo == tmin && lo_open) {
+                tmin = t_lo;
+                tmin_open = lo_open;
+            }
+            if t_hi < tmax || (t_hi == tmax && hi_open) {
+                tmax = t_hi;
+                tmax_open = hi_open;
+            }
+        }
+    }
+    tmin < tmax || (tmin == tmax && !tmin_open && !tmax_open)
+}
+
+/// True iff segment `a -> b` comes strictly closer than `r` to closed rectangle `[x0, x1] × [z0, z1]`.
+fn seg_hits_capsule_box(a: Vec3, b: Vec3, x0: f32, z0: f32, x1: f32, z1: f32, r: f32) -> bool {
+    if seg_intersects_open_box(a, b, x0 - r, z0, x1 + r, z1)
+        || seg_intersects_open_box(a, b, x0, z0 - r, x1, z1 + r)
+    {
+        return true;
+    }
+    let r_sq = r * r;
+    [(x0, z0), (x1, z0), (x0, z1), (x1, z1)]
+        .into_iter()
+        .any(|(cx, cz)| point_to_segment_dist_sq(a, b, Vec3::new(cx, 0.0, cz)) < r_sq)
+}
+
+fn segment_is_clear(
+    map: &WorldMap,
+    creep: Option<&GroundCreep>,
+    obstacles: &[(Vec3, f32)],
+    a: Vec3,
+    b: Vec3,
+    extra_webs: &[Vec3],
+) -> bool {
+    const PLAYER_RADIUS: f32 = 0.5;
+    // 1. Exact minimum segment distance against all circular creep zones and added webs.
+    if let Some(creep) = creep {
+        for c in &creep.circles {
+            if c.radius > 0.0
+                && point_to_segment_dist_sq(a, b, Vec3::new(c.x, 0.0, c.z)) <= c.radius * c.radius
+            {
+                return false;
+            }
+        }
+    }
+    for &w in extra_webs {
+        if point_to_segment_dist_sq(a, b, w) <= 5.05 * 5.05 {
+            return false;
+        }
+    }
+    // 2. Exact swept-capsule clearance against all static obstacles.
+    for &(pos, rad) in obstacles {
+        let min_dist = rad + 0.6;
+        if point_to_segment_dist_sq(a, b, pos) < min_dist * min_dist {
+            return false;
+        }
+    }
+    // 3. Exact subtile terrain capsule clearance & half-open web_grid cell intersection.
+    if let Some(mask) = map.subtile_override.as_ref() {
+        let cell = mask.grid_res;
+        let side = mask.dim as f32 * cell;
+        let min_x = a.x.min(b.x);
+        let max_x = a.x.max(b.x);
+        let min_z = a.z.min(b.z);
+        let max_z = a.z.max(b.z);
+        if min_x - PLAYER_RADIUS < mask.origin_x
+            || min_z - PLAYER_RADIUS < mask.origin_z
+            || max_x + PLAYER_RADIUS > mask.origin_x + side
+            || max_z + PLAYER_RADIUS > mask.origin_z + side
+        {
+            return false;
+        }
+        let ix_lo = (((min_x - PLAYER_RADIUS - mask.origin_x) / cell).floor() as isize)
+            .clamp(0, mask.dim as isize - 1) as usize;
+        let ix_hi = (((max_x + PLAYER_RADIUS - mask.origin_x) / cell).floor() as isize)
+            .clamp(0, mask.dim as isize - 1) as usize;
+        let iz_lo = (((min_z - PLAYER_RADIUS - mask.origin_z) / cell).floor() as isize)
+            .clamp(0, mask.dim as isize - 1) as usize;
+        let iz_hi = (((max_z + PLAYER_RADIUS - mask.origin_z) / cell).floor() as isize)
+            .clamp(0, mask.dim as isize - 1) as usize;
+        for iz in iz_lo..=iz_hi {
+            let z0 = mask.origin_z + iz as f32 * cell;
+            let z1 = z0 + cell;
+            for ix in ix_lo..=ix_hi {
+                let x0 = mask.origin_x + ix as f32 * cell;
+                let x1 = x0 + cell;
+                if mask.passable_grid[iz] & (1u64 << ix) == 0
+                    && seg_hits_capsule_box(a, b, x0, z0, x1, z1, PLAYER_RADIUS)
+                {
+                    return false;
+                }
+                if creep.is_some()
+                    && mask.web_grid[iz] & (1u64 << ix) != 0
+                    && seg_intersects_half_open_box(a, b, x0, z0, x1, z1)
+                {
+                    return false;
+                }
+            }
+        }
+    } else {
+        let len = (b.x - a.x).hypot(b.z - a.z);
+        let samples = (len / 0.25).ceil().max(1.0) as usize;
+        for i in 0..=samples {
+            let t = i as f32 / samples as f32;
+            let x = a.x + (b.x - a.x) * t;
+            let z = a.z + (b.z - a.z) * t;
+            if !map.is_passable_at_point(x, 0.0, z, false)
+                || creep.is_some_and(|c| c.on_creep(map, x, z))
+            {
+                return false;
+            }
+        }
+    }
+    // 4. Coarse tile_creep grid if populated.
+    if let Some(creep) = creep {
+        if !creep.tile_creep.is_empty() && creep.width == map.width && creep.height == map.height {
+            let len = (b.x - a.x).hypot(b.z - a.z);
+            let samples = (len / 0.25).ceil().max(1.0) as usize;
+            for i in 0..=samples {
+                let t = i as f32 / samples as f32;
+                let x = a.x + (b.x - a.x) * t;
+                let z = a.z + (b.z - a.z) * t;
+                if creep.on_creep(map, x, z) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn world_obstacles(world: &LoadedWorld) -> Vec<(Vec3, f32)> {
+    world
+        .entities
+        .iter()
+        .map(|e| (e.pos, e.radius.unwrap_or(0.0)))
+        .collect()
+}
+
+fn point_clears_world(world: &LoadedWorld, p: Vec3) -> bool {
+    let obs = world_obstacles(world);
+    segment_is_clear(&world.map, None, &obs, p, p, &[])
 }
 
 fn relocate_spawn_off_creep(world: &mut LoadedWorld) -> bool {
@@ -365,17 +548,17 @@ fn web_intersects_segment(start: Vec3, goal: Vec3, web: Vec3) -> bool {
     (cx - web.x).hypot(cz - web.z) < 4.5
 }
 
-fn has_web_free_detour(
-    world: &LoadedWorld,
+fn has_web_free_detour_in(
+    map: &WorldMap,
+    creep: &GroundCreep,
+    obstacles: &[(Vec3, f32)],
     start: Vec3,
     goal: Vec3,
     extra_webs: &[Vec3],
     step: f32,
 ) -> bool {
-    if !point_clears_world(world, start)
-        || !point_clears_world(world, goal)
-        || !point_is_web_free(world, start, extra_webs)
-        || !point_is_web_free(world, goal, extra_webs)
+    if !segment_is_clear(map, Some(creep), obstacles, start, start, extra_webs)
+        || !segment_is_clear(map, Some(creep), obstacles, goal, goal, extra_webs)
     {
         return false;
     }
@@ -386,30 +569,36 @@ fn has_web_free_detour(
     queue.push_back((0i32, 0i32));
     while let Some((gx, gz)) = queue.pop_front() {
         let cur = Vec3::new(start.x + gx as f32 * step, 0.0, start.z + gz as f32 * step);
-        if (cur.x - goal.x).hypot(cur.z - goal.z) <= step {
-            let mid = Vec3::new((cur.x + goal.x) * 0.5, 0.0, (cur.z + goal.z) * 0.5);
-            if point_clears_world(world, mid) && point_is_web_free(world, mid, extra_webs) {
-                return true;
-            }
+        if (cur.x - goal.x).hypot(cur.z - goal.z) <= step
+            && segment_is_clear(map, Some(creep), obstacles, cur, goal, extra_webs)
+        {
+            return true;
         }
         for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
             let nx = gx + dx;
             let nz = gz + dz;
-            if nx.abs() > max_cells || nz.abs() > max_cells || !visited.insert((nx, nz)) {
+            if nx.abs() > max_cells || nz.abs() > max_cells || visited.contains(&(nx, nz)) {
                 continue;
             }
             let p = Vec3::new(start.x + nx as f32 * step, 0.0, start.z + nz as f32 * step);
-            let mid = Vec3::new((cur.x + p.x) * 0.5, 0.0, (cur.z + p.z) * 0.5);
-            if point_clears_world(world, p)
-                && point_is_web_free(world, p, extra_webs)
-                && point_clears_world(world, mid)
-                && point_is_web_free(world, mid, extra_webs)
-            {
+            if segment_is_clear(map, Some(creep), obstacles, cur, p, extra_webs) {
+                visited.insert((nx, nz));
                 queue.push_back((nx, nz));
             }
         }
     }
     false
+}
+
+fn has_web_free_detour(
+    world: &LoadedWorld,
+    start: Vec3,
+    goal: Vec3,
+    extra_webs: &[Vec3],
+    step: f32,
+) -> bool {
+    let obs = world_obstacles(world);
+    has_web_free_detour_in(&world.map, &world.creep, &obs, start, goal, extra_webs, step)
 }
 
 fn try_dropperweb_avoid_layout(
@@ -3722,6 +3911,107 @@ mod tests {
             "corridor narrower than web diameter must reject unsolvable avoidance layout"
         );
 
+        // F-018 continuous-edge regression: overlapping radius-5 creep circles at (0.25, ±4.999)
+        // completely seal x=0.25 in a -9 <= z < 9 strip even though x=0, 0.5, 1 at z=0 are outside.
+        let mut strip_map = WorldMap::new(SIDE, SIDE, world_tiles::BRICK);
+        let mut strip_grid = [0u64; 64];
+        for row in &mut strip_grid[23..41] {
+            *row = u64::MAX;
+        }
+        strip_map.subtile_override = Some(SubtileArenaMask {
+            origin_x: -32.0,
+            origin_z: -32.0,
+            grid_res: 1.0,
+            dim: 64,
+            passable_grid: strip_grid,
+            road_grid: [0; 64],
+            web_grid: [0; 64],
+        });
+        let mut sealed_creep = GroundCreep::new(SIDE, SIDE);
+        sealed_creep.upsert_circle(dst_world::CreepCircle {
+            guid: Guid(900_010),
+            x: 0.25,
+            z: 4.999,
+            radius: 5.0,
+            spawner_guid: None,
+        });
+        sealed_creep.upsert_circle(dst_world::CreepCircle {
+            guid: Guid(900_011),
+            x: 0.25,
+            z: -4.999,
+            radius: 5.0,
+            spawner_guid: None,
+        });
+        let sealed_world = LoadedWorld::from_parts(
+            ShardKind::Caves,
+            strip_map,
+            RoadManager::new(),
+            TopologyGraph::new(),
+            sealed_creep,
+            Vec3::ZERO,
+            Vec::new(),
+        );
+        for step in [1.0f32, 0.5] {
+            assert!(
+                !has_web_free_detour(
+                    &sealed_world,
+                    Vec3::ZERO,
+                    Vec3::new(24.0, 0.0, 0.0),
+                    &[Vec3::new(12.0, 0.0, 0.0)],
+                    step,
+                ),
+                "overlapping creep circles sealing x=0.25 must reject detour at step={step}"
+            );
+        }
+
+        // F-020 BFS visited-order regression: radius-0.4 creep circle at (1, 0.5) blocks the first
+        // approach (1,0)->(1,1) to the sole opening at 1 <= z < 2 in a web-grid barrier across
+        // 2 <= x < 3; the second incoming edge (0,1)->(1,1) must still discover (1,1) and succeed.
+        let mut gate_map = WorldMap::new(SIDE, SIDE, world_tiles::BRICK);
+        let mut gate_web = [0u64; 64];
+        for (iz, row) in gate_web.iter_mut().enumerate() {
+            if iz != 33 {
+                // iz = 33 is 1 <= z < 2 (origin_z = -32), ix = 34 is 2 <= x < 3.
+                *row |= 1u64 << 34;
+            }
+        }
+        gate_map.subtile_override = Some(SubtileArenaMask {
+            origin_x: -32.0,
+            origin_z: -32.0,
+            grid_res: 1.0,
+            dim: 64,
+            passable_grid: [u64::MAX; 64],
+            road_grid: [0; 64],
+            web_grid: gate_web,
+        });
+        let mut gate_creep = GroundCreep::new(SIDE, SIDE);
+        gate_creep.upsert_circle(dst_world::CreepCircle {
+            guid: Guid(900_012),
+            x: 1.0,
+            z: 0.5,
+            radius: 0.4,
+            spawner_guid: None,
+        });
+        let gate_world = LoadedWorld::from_parts(
+            ShardKind::Caves,
+            gate_map,
+            RoadManager::new(),
+            TopologyGraph::new(),
+            gate_creep,
+            Vec3::ZERO,
+            Vec::new(),
+        );
+        assert!(
+            has_web_free_detour(
+                &gate_world,
+                Vec3::ZERO,
+                Vec3::new(24.0, 0.0, 0.0),
+                &[Vec3::new(12.0, 0.0, 0.0)],
+                1.0,
+            ),
+            "blocked first edge (1,0)->(1,1) must not poison valid second approach (0,1)->(1,1)"
+        );
+
         // Real DSTCA001 bank-backed check (when local train.bin / val.bin exist):
         // specifically verify reviewer-cited arenas and 40 deterministic episodes across both banks.
         let Some(base_assets) = assets(ShardKind::Caves) else {
@@ -3739,9 +4029,15 @@ mod tests {
                 if let Some(idx) = bank.arenas.iter().position(|r| r.id == arena_id) {
                     let mut w = bank.hydrate_arena(idx, 42).unwrap();
                     w.entities.truncate(bank.arenas[idx].obs_cnt as usize);
-                    if let Some(lay) =
-                        try_dropperweb_avoid_layout(&mut w, TaskMode::EvadeEscape, 0.0)
-                    {
+                    let layout_opt =
+                        try_dropperweb_avoid_layout(&mut w, TaskMode::EvadeEscape, 0.0);
+                    if arena_id == 3376 {
+                        assert!(
+                            layout_opt.is_some(),
+                            "val.bin arena 3376 must admit a valid web-free layout"
+                        );
+                    }
+                    if let Some(lay) = layout_opt {
                         assert!(
                             !w.creep.on_creep(&w.map, w.spawn_pos.x, w.spawn_pos.z),
                             "{bank_name} arena {arena_id}: spawn still on creep"
@@ -3804,6 +4100,18 @@ mod tests {
                     (bulb.x, bulb.z)
                 };
                 let st = env.sim.host().state().borrow();
+                let obs: Vec<(Vec3, f32)> = env
+                    .obstacles
+                    .iter()
+                    .filter_map(|&g| {
+                        let rec = st.entities.get(g)?;
+                        let rad = rec
+                            .physics_body
+                            .map(|b| st.physics.get_radius(b))
+                            .unwrap_or(0.0);
+                        Some((rec.local_pos, rad))
+                    })
+                    .collect();
                 assert!(
                     !st.creep.on_creep(&st.map, px, pz),
                     "{bank_name} seed {seed}: spawn ({px},{pz}) on creep"
@@ -3820,46 +4128,17 @@ mod tests {
                     ),
                     "{bank_name} seed {seed}: dropperweb off direct route"
                 );
-                // Reconstruct a minimal LoadedWorld view from live HostState? Check BFS directly on st!
-                let start = Vec3::new(px, 0.0, pz);
-                let goal = Vec3::new(gx, 0.0, gz);
-                let step = 0.5f32;
-                let max_cells = 60i32;
-                let mut visited = std::collections::HashSet::new();
-                let mut q = std::collections::VecDeque::new();
-                visited.insert((0i32, 0i32));
-                q.push_back((0i32, 0i32));
-                let mut reached = false;
-                while let Some((cx, cz)) = q.pop_front() {
-                    let wx = start.x + cx as f32 * step;
-                    let wz = start.z + cz as f32 * step;
-                    if (wx - goal.x).hypot(wz - goal.z) <= step {
-                        reached = true;
-                        break;
-                    }
-                    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
-                        let nx = cx + dx;
-                        let nz = cz + dz;
-                        if nx.abs() > max_cells || nz.abs() > max_cells || !visited.insert((nx, nz)) {
-                            continue;
-                        }
-                        let tx = start.x + nx as f32 * step;
-                        let tz = start.z + nz as f32 * step;
-                        let clear = st.map.is_passable_at_point(tx, 0.0, tz, false)
-                            && [(0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5)]
-                                .into_iter()
-                                .all(|(ox, oz)| {
-                                    st.map.is_passable_at_point(tx + ox, 0.0, tz + oz, false)
-                                })
-                            && !st.creep.on_creep(&st.map, tx, tz);
-                        if clear {
-                            q.push_back((nx, nz));
-                        }
-                    }
-                }
                 assert!(
-                    reached,
-                    "{bank_name} seed {seed}: no passable creep-free route in live state"
+                    has_web_free_detour_in(
+                        &st.map,
+                        &st.creep,
+                        &obs,
+                        Vec3::new(px, 0.0, pz),
+                        Vec3::new(gx, 0.0, gz),
+                        &[],
+                        0.5,
+                    ),
+                    "{bank_name} seed {seed}: no continuous obstacle- and creep-free route in live state"
                 );
             }
         }
