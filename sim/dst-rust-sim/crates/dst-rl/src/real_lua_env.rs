@@ -197,25 +197,60 @@ impl RealLuaAssets {
         }))
     }
 
-    fn geometry(
+    fn hydrate_bank_arena(
+        &self,
+        bank: &CombatArenaBank,
+        index: usize,
+        seed: u64,
+    ) -> Result<LoadedWorld, RlError> {
+        let mut world = bank.hydrate_arena(index, seed)?;
+        let count = bank.arenas[index].obs_cnt as usize;
+        // The bank's light and web records are already in LightWorld and GroundCreep.
+        // Only solid geometry needs bodies. Interactive objects are scenario prefabs.
+        world.entities.truncate(count);
+        Ok(world)
+    }
+
+    fn select_geometry(
         &self,
         seed: u64,
         rng: &mut DeterministicRng,
         scenario: Scenario,
-    ) -> Result<LoadedWorld, RlError> {
+        plan: &EpisodePlan,
+        base_angle: f32,
+    ) -> Result<(LoadedWorld, Option<AvoidLayout>), RlError> {
+        let is_avoid = scenario == Scenario::CvS2DropperwebAvoid;
+        let needs_web_free_spawn = is_avoid || plan.ground.contains(&"dropperweb");
         if let Some(bank) = &self.bank {
             let pool = scenario
                 .preferred_archetype()
                 .and_then(|a| self.archetype_indices.get(a as usize))
                 .filter(|b| !b.is_empty())
                 .map_or(self.indices.as_slice(), Vec::as_slice);
-            let index = pool[pick(rng, pool.len())];
-            let mut world = bank.hydrate_arena(index, seed)?;
-            let count = bank.arenas[index].obs_cnt as usize;
-            // The bank's light and web records are already in LightWorld and GroundCreep.
-            // Only solid geometry needs bodies. Interactive objects are scenario prefabs.
-            world.entities.truncate(count);
-            return Ok(world);
+            let start = pick(rng, pool.len());
+            if !needs_web_free_spawn {
+                return Ok((self.hydrate_bank_arena(bank, pool[start], seed)?, None));
+            }
+            let candidates = pool[start..]
+                .iter()
+                .chain(pool[..start].iter())
+                .chain(self.indices.iter().filter(|idx| !pool.contains(idx)))
+                .copied();
+            for index in candidates {
+                let mut world = self.hydrate_bank_arena(bank, index, seed)?;
+                if is_avoid {
+                    if let Some(layout) =
+                        try_dropperweb_avoid_layout(&mut world, plan.mode, base_angle)
+                    {
+                        return Ok((world, Some(layout)));
+                    }
+                } else if relocate_spawn_off_creep(&mut world) {
+                    return Ok((world, None));
+                }
+            }
+            return Err(RlError::Pool(
+                "no arena in bank satisfies web-free dropperweb avoidance constraints".into(),
+            ));
         }
         let tile = if self.shard == ShardKind::Caves {
             world_tiles::BRICK
@@ -238,7 +273,7 @@ impl RealLuaAssets {
             road_grid: [0; 64],
             web_grid: [0; 64],
         });
-        let world = LoadedWorld::from_parts(
+        let mut world = LoadedWorld::from_parts(
             self.shard,
             map,
             RoadManager::new(),
@@ -247,8 +282,215 @@ impl RealLuaAssets {
             Vec3::ZERO,
             Vec::new(),
         );
-        Ok(world)
+        if is_avoid {
+            let layout = try_dropperweb_avoid_layout(&mut world, plan.mode, base_angle)
+                .ok_or_else(|| {
+                    RlError::Pool("synthetic arena failed dropperweb avoidance layout".into())
+                })?;
+            return Ok((world, Some(layout)));
+        }
+        Ok((world, None))
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AvoidLayout {
+    objective: Vec3,
+    web: Vec3,
+}
+
+#[derive(Clone, Copy)]
+struct PlaceExclusion<'a> {
+    zones: &'a [(Vec3, f32)],
+    avoid_creep: bool,
+}
+
+fn point_clears_world(world: &LoadedWorld, p: Vec3) -> bool {
+    const PLAYER_RADIUS: f32 = 0.5;
+    world.map.is_passable_at_point(p.x, 0.0, p.z, false)
+        && [
+            (PLAYER_RADIUS, 0.0),
+            (-PLAYER_RADIUS, 0.0),
+            (0.0, PLAYER_RADIUS),
+            (0.0, -PLAYER_RADIUS),
+        ]
+        .into_iter()
+        .all(|(dx, dz)| world.map.is_passable_at_point(p.x + dx, 0.0, p.z + dz, false))
+        && world
+            .entities
+            .iter()
+            .all(|e| e.pos.dist_sq_xz(p) >= (e.radius.unwrap_or(0.0) + 0.6).powi(2))
+}
+
+fn point_is_web_free(world: &LoadedWorld, p: Vec3, extra_webs: &[Vec3]) -> bool {
+    !world.creep.on_creep(&world.map, p.x, p.z)
+        && extra_webs
+            .iter()
+            .all(|w| w.dist_sq_xz(p) > 5.05 * 5.05)
+}
+
+fn relocate_spawn_off_creep(world: &mut LoadedWorld) -> bool {
+    if !world
+        .creep
+        .on_creep(&world.map, world.spawn_pos.x, world.spawn_pos.z)
+    {
+        return true;
+    }
+    if let Some(p) = world
+        .arena_spawns
+        .iter()
+        .filter(|a| matches!(a.role, 0 | 2))
+        .map(|a| Vec3::new(a.x, 0.0, a.z))
+        .find(|&p| point_clears_world(world, p) && !world.creep.on_creep(&world.map, p.x, p.z))
+    {
+        world.spawn_pos = p;
+        return true;
+    }
+    false
+}
+
+fn web_intersects_segment(start: Vec3, goal: Vec3, web: Vec3) -> bool {
+    let sx = goal.x - start.x;
+    let sz = goal.z - start.z;
+    let len_sq = sx * sx + sz * sz;
+    if len_sq < 1e-4 {
+        return false;
+    }
+    let t = ((web.x - start.x) * sx + (web.z - start.z) * sz) / len_sq;
+    if !(0.05..=0.95).contains(&t) {
+        return false;
+    }
+    let cx = start.x + t * sx;
+    let cz = start.z + t * sz;
+    (cx - web.x).hypot(cz - web.z) < 4.5
+}
+
+fn has_web_free_detour(
+    world: &LoadedWorld,
+    start: Vec3,
+    goal: Vec3,
+    extra_webs: &[Vec3],
+    step: f32,
+) -> bool {
+    if !point_clears_world(world, start)
+        || !point_clears_world(world, goal)
+        || !point_is_web_free(world, start, extra_webs)
+        || !point_is_web_free(world, goal, extra_webs)
+    {
+        return false;
+    }
+    let max_cells = (28.0 / step).ceil() as i32;
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    visited.insert((0i32, 0i32));
+    queue.push_back((0i32, 0i32));
+    while let Some((gx, gz)) = queue.pop_front() {
+        let cur = Vec3::new(start.x + gx as f32 * step, 0.0, start.z + gz as f32 * step);
+        if (cur.x - goal.x).hypot(cur.z - goal.z) <= step {
+            let mid = Vec3::new((cur.x + goal.x) * 0.5, 0.0, (cur.z + goal.z) * 0.5);
+            if point_clears_world(world, mid) && point_is_web_free(world, mid, extra_webs) {
+                return true;
+            }
+        }
+        for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+            let nx = gx + dx;
+            let nz = gz + dz;
+            if nx.abs() > max_cells || nz.abs() > max_cells || !visited.insert((nx, nz)) {
+                continue;
+            }
+            let p = Vec3::new(start.x + nx as f32 * step, 0.0, start.z + nz as f32 * step);
+            let mid = Vec3::new((cur.x + p.x) * 0.5, 0.0, (cur.z + p.z) * 0.5);
+            if point_clears_world(world, p)
+                && point_is_web_free(world, p, extra_webs)
+                && point_clears_world(world, mid)
+                && point_is_web_free(world, mid, extra_webs)
+            {
+                queue.push_back((nx, nz));
+            }
+        }
+    }
+    false
+}
+
+fn try_dropperweb_avoid_layout(
+    world: &mut LoadedWorld,
+    mode: TaskMode,
+    base_angle: f32,
+) -> Option<AvoidLayout> {
+    if !relocate_spawn_off_creep(world) {
+        return None;
+    }
+    let spawn = world.spawn_pos;
+    let pref_angle = if mode == TaskMode::EvadeEscape {
+        2.5
+    } else {
+        base_angle + 1.2
+    };
+    let mut objectives: Vec<Vec3> = Vec::new();
+    if mode == TaskMode::EvadeEscape {
+        let desired = Vec3::new(
+            spawn.x + 15.0 * pref_angle.cos(),
+            0.0,
+            spawn.z + 15.0 * pref_angle.sin(),
+        );
+        let mut anchors: Vec<Vec3> = world
+            .arena_spawns
+            .iter()
+            .filter(|a| a.role == 3 && a.clearance >= 1.0)
+            .map(|a| Vec3::new(a.x, 0.0, a.z))
+            .filter(|&p| {
+                p.dist_sq_xz(spawn) >= 12.2 * 12.2
+                    && point_clears_world(world, p)
+                    && !world.creep.on_creep(&world.map, p.x, p.z)
+            })
+            .collect();
+        anchors.sort_by(|a, b| a.dist_sq_xz(desired).total_cmp(&b.dist_sq_xz(desired)));
+        objectives.extend(anchors);
+    }
+    for radius in [15.0f32, 13.5, 16.5, 12.5, 18.0] {
+        for i in 0..32 {
+            let theta = pref_angle + i as f32 * std::f32::consts::TAU / 32.0;
+            let p = Vec3::new(
+                spawn.x + radius * theta.cos(),
+                0.0,
+                spawn.z + radius * theta.sin(),
+            );
+            if point_clears_world(world, p) && !world.creep.on_creep(&world.map, p.x, p.z) {
+                objectives.push(p);
+            }
+        }
+    }
+    for obj in objectives {
+        let dist = spawn.dist_sq_xz(obj).sqrt();
+        if dist < 12.2 {
+            continue;
+        }
+        let dx = (obj.x - spawn.x) / dist;
+        let dz = (obj.z - spawn.z) / dist;
+        let px = -dz;
+        let pz = dx;
+        for t in [0.5f32, 0.45, 0.55] {
+            for lat in [0.0f32, 1.5, -1.5, 3.0, -3.0] {
+                let web = Vec3::new(
+                    spawn.x + dx * (dist * t) + px * lat,
+                    0.0,
+                    spawn.z + dz * (dist * t) + pz * lat,
+                );
+                if web.dist_sq_xz(spawn) >= 6.0 * 6.0
+                    && web.dist_sq_xz(obj) >= 6.0 * 6.0
+                    && point_clears_world(world, web)
+                    && web_intersects_segment(spawn, obj, web)
+                    && has_web_free_detour(world, spawn, obj, &[web], 1.0)
+                {
+                    return Some(AvoidLayout {
+                        objective: obj,
+                        web,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 fn pick(rng: &mut DeterministicRng, len: usize) -> usize {
@@ -352,7 +594,7 @@ fn place_avoiding(
     angle: f32,
     separation: f32,
     occupied: &[Vec3],
-    avoid: &[(Vec3, f32)],
+    excl: PlaceExclusion<'_>,
     role: Option<u8>,
 ) -> Result<Vec3, RlError> {
     let valid = |p: Vec3| {
@@ -360,7 +602,8 @@ fn place_avoiding(
             && occupied
                 .iter()
                 .all(|o| o.dist_sq_xz(p) >= separation * separation)
-            && avoid.iter().all(|(c, r)| c.dist_sq_xz(p) >= r * r)
+            && excl.zones.iter().all(|(c, r)| c.dist_sq_xz(p) >= r * r)
+            && (!excl.avoid_creep || !world.creep.on_creep(&world.map, p.x, p.z))
             && world
                 .entities
                 .iter()
@@ -411,7 +654,18 @@ fn place(
     occupied: &[Vec3],
     role: Option<u8>,
 ) -> Result<Vec3, RlError> {
-    place_avoiding(world, radius, angle, separation, occupied, &[], role)
+    place_avoiding(
+        world,
+        radius,
+        angle,
+        separation,
+        occupied,
+        PlaceExclusion {
+            zones: &[],
+            avoid_creep: false,
+        },
+        role,
+    )
 }
 
 fn object_spec(lua: &mlua::Lua, name: &str, pos: Vec3) -> mlua::Result<Table> {
@@ -449,7 +703,9 @@ impl EpisodePlan {
         lua: &mlua::Lua,
         world: &LoadedWorld,
         rng: &mut DeterministicRng,
+        base_angle: f32,
         escape_goal: Option<Vec3>,
+        avoid_layout: Option<AvoidLayout>,
     ) -> Result<Table, RlError> {
         let t = lua.create_table()?;
         t.set("x", world.spawn_pos.x)?;
@@ -481,7 +737,10 @@ impl EpisodePlan {
         t.set("items", item_tbl)?;
 
         let mut occupied = vec![world.spawn_pos];
-        let base_angle = rng.next_f32() * std::f32::consts::TAU;
+        if let Some(layout) = avoid_layout {
+            occupied.push(layout.web);
+            occupied.push(layout.objective);
+        }
         let mobs = lua.create_table_with_capacity(self.mobs.len(), 0)?;
         for (i, m) in self.mobs.iter().enumerate() {
             let angle = base_angle + i as f32 * 0.85;
@@ -496,6 +755,7 @@ impl EpisodePlan {
             escape_goal.map(|g| (g.z - world.spawn_pos.z).atan2(g.x - world.spawn_pos.x));
         let web_bearing = goal_angle.unwrap_or(base_angle + 1.2);
         let mut dropperwebs: Vec<Vec3> = Vec::new();
+        let mut used_avoid_objective = false;
         // Place dropperwebs first so all other ground props respect their 5.0u hazard radius.
         let mut ordered_ground: Vec<&str> = self
             .ground
@@ -505,50 +765,66 @@ impl EpisodePlan {
             .collect();
         ordered_ground.extend(self.ground.iter().copied().filter(|&n| n != "dropperweb"));
         for (i, name) in ordered_ground.into_iter().enumerate() {
-            let mut avoid: Vec<(Vec3, f32)> = Vec::new();
-            let (distance, angle) = if name.starts_with("pillar") {
-                (9.0, base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2)
-            } else if name == "dropperweb" {
-                // Keep Wilson and any escape objective strictly outside the 5.0u web radius.
-                avoid.push((world.spawn_pos, 6.0));
-                let web_dist = if let Some(g) = escape_goal {
-                    avoid.push((g, 6.0));
-                    (world.spawn_pos.dist_sq_xz(g).sqrt() * 0.5).clamp(6.0, 8.5)
-                } else {
-                    7.0
-                };
-                (web_dist, web_bearing)
-            } else if name == "spiderden" {
-                (7.5, base_angle)
-            } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
-                (4.2, base_angle + 2.1 + i as f32 * 1.2)
-            } else if matches!(
-                name,
-                "flower_cave" | "flower_cave_double" | "flower_cave_triple"
+            let pos = if let (true, Some(layout)) = (
+                name == "dropperweb" && dropperwebs.is_empty(),
+                avoid_layout,
             ) {
-                for &w in &dropperwebs {
-                    avoid.push((w, 6.0));
-                }
-                (3.5, base_angle + 2.4 + i as f32 * 1.1)
+                layout.web
+            } else if let (true, Some(layout)) = (
+                name == "lightbulb" && self.scavenging && !used_avoid_objective,
+                avoid_layout,
+            ) {
+                used_avoid_objective = true;
+                layout.objective
             } else {
-                for &w in &dropperwebs {
-                    avoid.push((w, 6.0));
-                }
-                if self.scavenging && !dropperwebs.is_empty() && name == "lightbulb" {
-                    // Place forage objective on the far side of the actual placed web.
-                    let w = dropperwebs[0];
-                    let w_dist = world.spawn_pos.dist_sq_xz(w).sqrt();
-                    let w_ang = (w.z - world.spawn_pos.z).atan2(w.x - world.spawn_pos.x);
-                    (w_dist + 6.5, w_ang)
+                let mut avoid: Vec<(Vec3, f32)> = Vec::new();
+                let prefer_web_free = name != "dropperweb" && !name.starts_with("pillar");
+                let (distance, angle) = if name.starts_with("pillar") {
+                    (9.0, base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2)
+                } else if name == "dropperweb" {
+                    // Keep Wilson and any escape objective strictly outside the 5.0u web radius.
+                    avoid.push((world.spawn_pos, 6.0));
+                    let web_dist = if let Some(g) = escape_goal {
+                        avoid.push((g, 6.0));
+                        (world.spawn_pos.dist_sq_xz(g).sqrt() * 0.5).clamp(6.0, 8.5)
+                    } else {
+                        7.0
+                    };
+                    (web_dist, web_bearing)
+                } else if name == "spiderden" {
+                    (7.5, base_angle)
+                } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
+                    (4.2, base_angle + 2.1 + i as f32 * 1.2)
+                } else if matches!(
+                    name,
+                    "flower_cave" | "flower_cave_double" | "flower_cave_triple"
+                ) {
+                    for &w in &dropperwebs {
+                        avoid.push((w, 6.0));
+                    }
+                    (3.5, base_angle + 2.4 + i as f32 * 1.1)
                 } else {
+                    for &w in &dropperwebs {
+                        avoid.push((w, 6.0));
+                    }
                     (3.5 + i as f32 * 0.65, base_angle + 0.7 + i as f32 * 0.9)
-                }
+                };
+                let strict_excl = PlaceExclusion {
+                    zones: &avoid,
+                    avoid_creep: prefer_web_free,
+                };
+                let relaxed_excl = PlaceExclusion {
+                    zones: &avoid,
+                    avoid_creep: false,
+                };
+                place_avoiding(world, distance, angle, 1.4, &occupied, strict_excl, None)
+                    .or_else(|_| {
+                        place_avoiding(world, 9.0, angle + 0.5, 1.4, &occupied, strict_excl, None)
+                    })
+                    .or_else(|_| {
+                        place_avoiding(world, 9.0, angle + 0.5, 1.4, &occupied, relaxed_excl, None)
+                    })?
             };
-            let pos = place_avoiding(world, distance, angle, 1.4, &occupied, &avoid, None)
-                .or_else(|_| {
-                    // In narrow arenas, relax distance band while still enforcing web clearance.
-                    place_avoiding(world, 9.0, angle + 0.5, 1.4, &occupied, &avoid, None)
-                })?;
             if name == "dropperweb" {
                 dropperwebs.push(pos);
             }
@@ -1514,15 +1790,34 @@ impl RealLuaEnv {
         self.scenario = self.assets.mix[pick(&mut rng, self.assets.mix.len())];
         let plan = EpisodePlan::sample(self.scenario, self.assets.shard, &mut rng);
         let latency = episode_latency(&self.assets.options, &mut rng);
-        let mut world = self.assets.geometry(seed, &mut rng, self.scenario)?;
+        let base_angle = rng.next_f32() * std::f32::consts::TAU;
+        let (mut world, avoid_layout) =
+            self.assets
+                .select_geometry(seed, &mut rng, self.scenario, &plan, base_angle)?;
         self.archetype = world.arena_archetype.unwrap_or(0) as u8;
         self.task = TaskConditioning {
             mode: plan.mode,
             waypoint: None,
         };
         let escape_goal = if plan.mode == TaskMode::EvadeEscape || plan.crisis_switch.is_some() {
-            let goal = place(&world, 15.0, 2.5, 5.0, &[world.spawn_pos], Some(3))?;
-            Some(goal)
+            if let Some(layout) = avoid_layout {
+                Some(layout.objective)
+            } else {
+                let goal = place_avoiding(
+                    &world,
+                    15.0,
+                    2.5,
+                    5.0,
+                    &[world.spawn_pos],
+                    PlaceExclusion {
+                        zones: &[],
+                        avoid_creep: true,
+                    },
+                    Some(3),
+                )
+                .or_else(|_| place(&world, 15.0, 2.5, 5.0, &[world.spawn_pos], Some(3)))?;
+                Some(goal)
+            }
         } else {
             None
         };
@@ -1540,7 +1835,14 @@ impl RealLuaEnv {
             hit_penalty_mult: plan.hit_penalty_mult,
             scavenging: plan.scavenging,
         };
-        let setup = plan.setup_table(self.sim.host().lua(), &world, &mut rng, escape_goal)?;
+        let setup = plan.setup_table(
+            self.sim.host().lua(),
+            &world,
+            &mut rng,
+            base_angle,
+            escape_goal,
+            avoid_layout,
+        )?;
         // Lua Update/StaticUpdate and the schedulers own monotonic tick
         // cursors. Reset the world and episode clocks, never rewind those
         // private cursors (which would freeze updates until they caught up).
@@ -3320,5 +3622,246 @@ mod tests {
             .call(&env.state)
             .unwrap();
         assert_eq!((fuels_at_50, fuels_capped_80, fuels_at_49), (0, 0, 1));
+    }
+
+    #[test]
+    fn dropperweb_avoid_respects_existing_creep_narrow_bridges_and_real_banks() {
+        // F-018: Synthetic existing creep on default spawn + narrow unsolvable bridge rejection.
+        let mut map = WorldMap::new(SIDE, SIDE, world_tiles::BRICK);
+        map.subtile_override = Some(SubtileArenaMask {
+            origin_x: -32.0,
+            origin_z: -32.0,
+            grid_res: 1.0,
+            dim: 64,
+            passable_grid: [u64::MAX; 64],
+            road_grid: [0; 64],
+            web_grid: [0; 64],
+        });
+        let mut creep = GroundCreep::new(SIDE, SIDE);
+        creep.upsert_circle(dst_world::CreepCircle {
+            guid: Guid(900_001),
+            x: 0.0,
+            z: 0.0,
+            radius: 5.0,
+            spawner_guid: None,
+        });
+        creep.upsert_circle(dst_world::CreepCircle {
+            guid: Guid(900_002),
+            x: -12.0,
+            z: 9.0,
+            radius: 5.0,
+            spawner_guid: None,
+        });
+        let mut world = LoadedWorld::from_parts(
+            ShardKind::Caves,
+            map,
+            RoadManager::new(),
+            TopologyGraph::new(),
+            creep,
+            Vec3::ZERO,
+            Vec::new(),
+        );
+        world.arena_spawns.push(dst_world::SpawnRec {
+            x: 10.0,
+            z: 0.0,
+            role: 2,
+            flags: 0,
+            clearance: 4.0,
+        });
+        let layout = try_dropperweb_avoid_layout(&mut world, TaskMode::EvadeEscape, 0.0)
+            .expect("must relocate off existing spawn creep and find web-free route");
+        assert!(
+            !world
+                .creep
+                .on_creep(&world.map, world.spawn_pos.x, world.spawn_pos.z)
+        );
+        assert!(
+            !world
+                .creep
+                .on_creep(&world.map, layout.objective.x, layout.objective.z)
+        );
+        assert!(web_intersects_segment(
+            world.spawn_pos,
+            layout.objective,
+            layout.web
+        ));
+        assert!(has_web_free_detour(
+            &world,
+            world.spawn_pos,
+            layout.objective,
+            &[layout.web],
+            0.5
+        ));
+
+        // Narrow 5u corridor: any 5u-radius web placed on the centerline blocks every detour.
+        let mut narrow_map = WorldMap::new(SIDE, SIDE, world_tiles::BRICK);
+        let mut narrow_grid = [0u64; 64];
+        for row in &mut narrow_grid[30..35] {
+            *row = u64::MAX;
+        }
+        narrow_map.subtile_override = Some(SubtileArenaMask {
+            origin_x: -32.0,
+            origin_z: -32.0,
+            grid_res: 1.0,
+            dim: 64,
+            passable_grid: narrow_grid,
+            road_grid: [0; 64],
+            web_grid: [0; 64],
+        });
+        let mut narrow = LoadedWorld::from_parts(
+            ShardKind::Caves,
+            narrow_map,
+            RoadManager::new(),
+            TopologyGraph::new(),
+            GroundCreep::new(SIDE, SIDE),
+            Vec3::ZERO,
+            Vec::new(),
+        );
+        assert!(
+            try_dropperweb_avoid_layout(&mut narrow, TaskMode::EvadeEscape, 0.0).is_none(),
+            "corridor narrower than web diameter must reject unsolvable avoidance layout"
+        );
+
+        // Real DSTCA001 bank-backed check (when local train.bin / val.bin exist):
+        // specifically verify reviewer-cited arenas and 40 deterministic episodes across both banks.
+        let Some(base_assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        for bank_name in ["train.bin", "val.bin"] {
+            let bank_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../.local/combat_arenas")
+                .join(bank_name);
+            if !bank_path.exists() {
+                continue;
+            }
+            let bank = CombatArenaBank::open(&bank_path).unwrap();
+            for arena_id in [1388u32, 1580, 3376] {
+                if let Some(idx) = bank.arenas.iter().position(|r| r.id == arena_id) {
+                    let mut w = bank.hydrate_arena(idx, 42).unwrap();
+                    w.entities.truncate(bank.arenas[idx].obs_cnt as usize);
+                    if let Some(lay) =
+                        try_dropperweb_avoid_layout(&mut w, TaskMode::EvadeEscape, 0.0)
+                    {
+                        assert!(
+                            !w.creep.on_creep(&w.map, w.spawn_pos.x, w.spawn_pos.z),
+                            "{bank_name} arena {arena_id}: spawn still on creep"
+                        );
+                        assert!(
+                            !w.creep.on_creep(&w.map, lay.objective.x, lay.objective.z),
+                            "{bank_name} arena {arena_id}: objective still on creep"
+                        );
+                        assert!(web_intersects_segment(
+                            w.spawn_pos,
+                            lay.objective,
+                            lay.web
+                        ));
+                        assert!(has_web_free_detour(
+                            &w,
+                            w.spawn_pos,
+                            lay.objective,
+                            &[lay.web],
+                            0.5
+                        ));
+                    }
+                }
+            }
+            let cfg = PoolOptions {
+                real_lua: true,
+                scenario: 2,
+                seed: 1000,
+                num_envs: 1,
+                shard: Some("caves".into()),
+                scenario_mix: Some(vec!["cv_s2_dropperweb_avoid".into()]),
+                arena_bank_path: Some(bank_path.to_string_lossy().into_owned()),
+                rtt_mean_ms: Some(0.0),
+                obs_delay_ticks: Some(0),
+                enable_priv_obs: Some(false),
+                ..Default::default()
+            };
+            let bank_assets = RealLuaAssets::new(cfg, base_assets.scripts.clone()).unwrap();
+            let mut env = RealLuaEnv::new(bank_assets, 0).unwrap();
+            for seed in 1000u64..1040 {
+                env.reset(Some(seed)).unwrap();
+                assert!(!env.view().player.on_web, "{bank_name} seed {seed} on_web");
+                let px = env.view().player.x;
+                let pz = env.view().player.z;
+                let web = env
+                    .view()
+                    .entities
+                    .iter()
+                    .find(|e| e.prefab == "dropperweb")
+                    .expect("expected dropperweb");
+                let (gx, gz) = if env.task.mode == TaskMode::EvadeEscape {
+                    let [x, z] = env.task.waypoint.unwrap();
+                    (x, z)
+                } else {
+                    let bulb = env
+                        .view()
+                        .entities
+                        .iter()
+                        .find(|e| e.prefab == "lightbulb")
+                        .expect("expected lightbulb");
+                    (bulb.x, bulb.z)
+                };
+                let st = env.sim.host().state().borrow();
+                assert!(
+                    !st.creep.on_creep(&st.map, px, pz),
+                    "{bank_name} seed {seed}: spawn ({px},{pz}) on creep"
+                );
+                assert!(
+                    !st.creep.on_creep(&st.map, gx, gz),
+                    "{bank_name} seed {seed}: objective ({gx},{gz}) on creep"
+                );
+                assert!(
+                    web_intersects_segment(
+                        Vec3::new(px, 0.0, pz),
+                        Vec3::new(gx, 0.0, gz),
+                        Vec3::new(web.x, 0.0, web.z)
+                    ),
+                    "{bank_name} seed {seed}: dropperweb off direct route"
+                );
+                // Reconstruct a minimal LoadedWorld view from live HostState? Check BFS directly on st!
+                let start = Vec3::new(px, 0.0, pz);
+                let goal = Vec3::new(gx, 0.0, gz);
+                let step = 0.5f32;
+                let max_cells = 60i32;
+                let mut visited = std::collections::HashSet::new();
+                let mut q = std::collections::VecDeque::new();
+                visited.insert((0i32, 0i32));
+                q.push_back((0i32, 0i32));
+                let mut reached = false;
+                while let Some((cx, cz)) = q.pop_front() {
+                    let wx = start.x + cx as f32 * step;
+                    let wz = start.z + cz as f32 * step;
+                    if (wx - goal.x).hypot(wz - goal.z) <= step {
+                        reached = true;
+                        break;
+                    }
+                    for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                        let nx = cx + dx;
+                        let nz = cz + dz;
+                        if nx.abs() > max_cells || nz.abs() > max_cells || !visited.insert((nx, nz)) {
+                            continue;
+                        }
+                        let tx = start.x + nx as f32 * step;
+                        let tz = start.z + nz as f32 * step;
+                        let clear = st.map.is_passable_at_point(tx, 0.0, tz, false)
+                            && [(0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5)]
+                                .into_iter()
+                                .all(|(ox, oz)| {
+                                    st.map.is_passable_at_point(tx + ox, 0.0, tz + oz, false)
+                                })
+                            && !st.creep.on_creep(&st.map, tx, tz);
+                        if clear {
+                            q.push_back((nx, nz));
+                        }
+                    }
+                }
+                assert!(
+                    reached,
+                    "{bank_name} seed {seed}: no passable creep-free route in live state"
+                );
+            }
+        }
     }
 }
