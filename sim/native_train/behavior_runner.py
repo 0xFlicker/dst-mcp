@@ -6,13 +6,69 @@ import numpy as np
 
 from . import OBS_SPEC, SCHEMA_VERSION, VERB_NAMES, VERBS
 
-# Baseline gates for built-in pools. Damage events count visible HP decreases.
-# SpiderCombat is a single. The Guardian uses the Ruins thresholds.
+# Locked val.bin pass gates (min_win_rate, max_avg_hp_drops) for all 52 scenarios
+# in docs/TRAINING_CURRICULUM_AND_POLICY_SPEC.md plus shard aggregates.
 TIER_TARGETS = {
+    # Base C-ABI scenarios (4)
     "overworld_survival": (0.90, 2.0),
-    "spider_combat": (0.95, 1.0),
+    "spider_combat": (0.95, 0.25),
     "caves_survival": (0.90, 2.0),
     "ancient_guardian": (0.85, 3.5),
+    # Shard aggregate pools
+    "overworld_mix": (0.85, 2.5),
+    "caves_mix": (0.82, 2.8),
+    # Overworld Stage A — Fundamentals, Clean Kiting & Mode Discipline (13)
+    "ow_s1_spider_zero_hit": (0.98, 0.15),
+    "ow_s1_spider_warrior": (0.90, 1.5),
+    "ow_s1_tallbird": (0.90, 1.5),
+    "ow_s1_beefalo": (0.90, 1.5),
+    "ow_s1_hound_types": (0.90, 1.5),
+    "ow_s1_pig_werepig": (0.90, 1.5),
+    "ow_s1_merm_swamp": (0.90, 1.5),
+    "ow_s1_tentacle_solo": (0.90, 0.35),
+    "ow_s1_clockwork_single": (0.85, 2.0),
+    "ow_s1_shadow_surface": (0.90, 1.5),
+    "ow_s1_marotter": (0.90, 1.5),
+    "ow_s1_catcoon_frog_bee": (0.92, 1.2),
+    "ow_s1_voltgoat": (0.88, 1.8),
+    # Overworld Stage B — Realistic Packs, Bystanders, Lighting, Gear Stress & Switching (13)
+    "ow_s2_spider_pack_den": (0.85, 2.5),
+    "ow_s2_beefalo_herd_split": (0.82, 2.5),
+    "ow_s2_hounds_with_pigs": (0.85, 2.5),
+    "ow_s2_clockwork_pair": (0.80, 3.0),
+    "ow_s2_clockwork_trio_hambat": (0.75, 4.0),
+    "ow_s2_swamp_tentacle_hazard": (0.85, 2.0),
+    "ow_s2_marotter_coast_pair": (0.85, 2.5),
+    "ow_s2_killerbee_frog_group": (0.82, 2.5),
+    "ow_s2_shadow_pair": (0.80, 2.5),
+    "ow_s2_midfight_gear_light": (0.82, 2.5),
+    "ow_s2_stand_ground": (0.85, 2.0),
+    "ow_s2_evade_overwhelmed": (0.85, 2.5),
+    "ow_s2_forage_scavenge": (0.88, 1.5),
+    # Caves Stage A — Cave Singles & Lighting Mastery (11)
+    "cv_s1_cave_spiders": (0.88, 2.0),
+    "cv_s1_bat_group": (0.90, 2.0),
+    "cv_s1_slurtle_snurtle": (0.92, 1.0),
+    "cv_s1_bunnyman_solo": (0.88, 1.8),
+    "cv_s1_mushgnome": (0.85, 2.0),
+    "cv_s1_molebat": (0.88, 1.8),
+    "cv_s1_worm_single": (0.88, 2.0),
+    "cv_s1_slurper": (0.88, 2.0),
+    "cv_s1_shadow_monkey_single": (0.82, 2.5),
+    "cv_s1_shadow_nightmare": (0.88, 2.0),
+    "cv_s1_ruins_clockwork_single": (0.85, 2.2),
+    # Caves Stage B — Realistic Cave/Ruins Encounters, Lighting, Stagger Escapes & Switching (11)
+    "cv_s2_cave_spider_corridor": (0.82, 2.5),
+    "cv_s2_dropperweb_avoid": (0.88, 1.5),
+    "cv_s2_bunnyman_meat_avoid": (0.85, 2.0),
+    "cv_s2_depthworm_wave": (0.78, 3.5),
+    "cv_s2_ruins_clockwork_pair": (0.78, 3.0),
+    "cv_s2_slurper_shadow": (0.80, 2.8),
+    "cv_s2_shadow_pair": (0.78, 2.8),
+    "cv_s2_dark_light_stress": (0.80, 2.5),
+    "cv_s2_stand_ground_caves": (0.82, 2.2),
+    "cv_s2_evade_ruins_disaster": (0.82, 2.8),
+    "cv_s2_forage_caves": (0.88, 1.8),
 }
 
 
@@ -119,24 +175,24 @@ def format_behavior_runner_report(report):
         "  Spammed verbs  " + (", ".join(report["spammed_verbs"]) or "none"),
         "[Table 3] Scenario tier gates",
         "  Outcomes inferred from terminal bonuses and the episode horizon",
-        "  Scenario                 Win / target   HP drops / limit   Cut short   Gate",
+        "  Scenario                       Win / target   HP drops / limit   Cut short   Gate",
     ]
     for name, t in report["tiers"].items():
         if t["target_win_rate"] is None:
-            lines.append(f"  {name:22} {t['win_rate']:6.1%} /    —   {t['avg_hits_taken']:7.2f} /    —     "
+            lines.append(f"  {name:28} {t['win_rate']:6.1%} /    —   {t['avg_hits_taken']:7.2f} /    —     "
                          f"{t['truncated']:6}      [UNRATED]")
             continue
-        lines.append(f"  {name:22} {t['win_rate']:6.1%} / {t['target_win_rate']:4.0%}  "
+        lines.append(f"  {name:28} {t['win_rate']:6.1%} / {t['target_win_rate']:4.0%}  "
                      f"{t['avg_hits_taken']:7.2f} / {t['target_avg_hits']:4.1f}     "
                      f"{t['truncated']:6}      [{badge(t['passed'])}]")
     st = report["standoff"]
     lines += [f"  Synthetic Standoff approach or attack intent {st['passed']}/{st['total']} "
               f"[{badge(st['passed'] == st['total'] == 32)}]",
               "[Table 4] Stratified worst-K episodes",
-              "  Scenario                 Seed       Outcome       Return    HP lost   Steps"]
+              "  Scenario                       Seed       Outcome       Return    HP lost   Steps"]
     for name, episodes in report["worst_episodes"].items():
         for e in episodes:
-            lines.append(f"  {name:22} {e['seed']:8}   {e['outcome']:12} {e['return']:8.2f}  "
+            lines.append(f"  {name:28} {e['seed']:8}   {e['outcome']:12} {e['return']:8.2f}  "
                          f"{e['damage_taken']:8.2f} {e['steps']:7}")
     lines.append(f"Overall [{badge(report['passed'])}]")
     return "\n".join(lines)

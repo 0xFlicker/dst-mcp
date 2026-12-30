@@ -16,7 +16,7 @@ import torch
 from . import INV_END, SELF_END
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
-                  scenario_shard, scenarios_for_shard, validate_actions, validate_masks)
+                  scenario_shard, scenarios_for_shard, stage_scenarios, validate_actions, validate_masks)
 from .model import configure_torch_fast, klei_hash, load_checkpoint, make_autocast, resolve_device
 from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
 
@@ -76,11 +76,64 @@ def decode_terminal_outcome(code: int) -> str:
         raise ValueError(f"invalid terminal outcome code {code}") from None
 
 
+SCENARIO_DURATIONS = {
+    "overworld_survival": 260,
+    "caves_survival": 260,
+    "ancient_guardian": 900,
+    "spider_combat": 45,
+    "ow_s1_spider_zero_hit": 45,
+    "ow_s1_spider_warrior": 60,
+    "ow_s1_catcoon_frog_bee": 60,
+    "ow_s1_hound_types": 75,
+    "ow_s1_merm_swamp": 75,
+    "ow_s1_marotter": 75,
+    "ow_s2_evade_overwhelmed": 75,
+    "cv_s1_cave_spiders": 75,
+    "cv_s1_bat_group": 75,
+    "ow_s1_tallbird": 90,
+    "ow_s1_pig_werepig": 90,
+    "ow_s1_tentacle_solo": 90,
+    "ow_s2_spider_pack_den": 90,
+    "cv_s1_slurtle_snurtle": 90,
+    "cv_s1_bunnyman_solo": 90,
+    "cv_s1_molebat": 90,
+    "cv_s1_slurper": 90,
+    "cv_s2_dropperweb_avoid": 90,
+    "cv_s2_bunnyman_meat_avoid": 90,
+    "cv_s2_evade_ruins_disaster": 90,
+    "ow_s1_voltgoat": 105,
+    "ow_s2_marotter_coast_pair": 105,
+    "ow_s2_killerbee_frog_group": 105,
+    "cv_s1_mushgnome": 105,
+    "cv_s1_shadow_monkey_single": 105,
+    "ow_s1_beefalo": 120,
+    "ow_s1_clockwork_single": 120,
+    "ow_s1_shadow_surface": 120,
+    "ow_s2_hounds_with_pigs": 120,
+    "ow_s2_swamp_tentacle_hazard": 120,
+    "ow_s2_midfight_gear_light": 120,
+    "ow_s2_stand_ground": 120,
+    "ow_s2_forage_scavenge": 120,
+    "cv_s1_worm_single": 120,
+    "cv_s1_shadow_nightmare": 120,
+    "cv_s1_ruins_clockwork_single": 120,
+    "cv_s2_cave_spider_corridor": 120,
+    "cv_s2_slurper_shadow": 120,
+    "cv_s2_dark_light_stress": 120,
+    "cv_s2_stand_ground_caves": 120,
+    "cv_s2_forage_caves": 120,
+    "ow_s2_clockwork_pair": 150,
+    "ow_s2_shadow_pair": 150,
+    "cv_s2_ruins_clockwork_pair": 150,
+    "cv_s2_shadow_pair": 150,
+    "ow_s2_beefalo_herd_split": 180,
+    "ow_s2_clockwork_trio_hambat": 180,
+    "cv_s2_depthworm_wave": 180,
+}
+
+
 def _duration(name):
-    return 260 if name in SURVIVAL else {
-        "spider_combat": 45, "ancient_guardian": 900, "boss_ancient_guardian": 900,
-        "ow_beefalo_pair_day_night": 180, "cv_depthworm_wave": 180,
-    }.get(name, 90)
+    return SCENARIO_DURATIONS.get(name, 260 if name in SURVIVAL else 90)
 
 
 def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, horizon=None,
@@ -101,7 +154,7 @@ def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, hori
             # Random draws can time out only at a native duration. Only survival
             # lasts 260 seconds, even though scavenge shares its task bit.
             mix = opts.get("scenario_mix")
-            durations = {_duration(name) for name in mix} if mix else {90, 180, 260, 900}
+            durations = {_duration(name) for name in mix} if mix else set(SCENARIO_DURATIONS.values())
             early = steps not in map(to_steps, durations)
             spec = replace(spec, combat=steps != to_steps(260))
         else:
@@ -198,8 +251,15 @@ def validation_configs(shard, episodes, seed, real_lua, options):
 
 def client_tensors(batch, device):
     obs, ids, masks = batch
-    return (torch.from_numpy(obs).to(device), torch.from_numpy(ids.astype(np.int64)).to(device),
-            torch.from_numpy(masks).to(device))
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return (
+            torch.from_numpy(obs).pin_memory().to(dev, non_blocking=True),
+            torch.from_numpy(ids.astype(np.int64)).pin_memory().to(dev, non_blocking=True),
+            torch.from_numpy(masks).pin_memory().to(dev, non_blocking=True),
+        )
+    return (torch.from_numpy(obs).to(dev), torch.from_numpy(ids.astype(np.int64)).to(dev),
+            torch.from_numpy(masks).to(dev))
 
 
 @torch.inference_mode()
@@ -383,6 +443,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--shard", choices=("overworld", "caves", "all"), default="all")
+    parser.add_argument("--stage", choices=("stage_a", "stage_b", "full"))
     parser.add_argument("--episodes-per-scenario", type=int, default=4)
     parser.add_argument("--max-steps", type=int)
     parser.add_argument("--seed", type=int, default=VAL_SEED_MIN)
@@ -394,13 +455,17 @@ def main(argv=None):
     parser.add_argument("--telemetry-dir", type=Path)
     parser.add_argument("--out", type=Path, default=Path(".local/native_train/validation.json"))
     args = parser.parse_args(argv)
+    pool_options = dict(args.pool_options) if args.pool_options else None
+    if args.stage is not None:
+        pool_options = dict(pool_options or {})
+        pool_options.setdefault("scenario_mix", list(stage_scenarios(args.shard, args.stage)))
     model, state = load_checkpoint(args.checkpoint, resolve_device(args.device))
     report = evaluate_policy(
         model, shard=args.shard, episodes_per_scenario=args.episodes_per_scenario,
         max_steps=args.max_steps, seed=args.seed, lib_path=args.lib_path,
         telemetry_dir=args.telemetry_dir, checkpoint_step=state.get("steps"),
         worst_k=args.worst_k, label=args.checkpoint.name, real_lua=args.real_lua,
-        pool_options=args.pool_options)
+        pool_options=pool_options)
     write_report(report, args.out)
     print(format_behavior_runner_report(report))
 

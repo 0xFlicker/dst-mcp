@@ -82,17 +82,97 @@ SCENARIOS = (
     ScenarioSpec(3, "ancient_guardian", "caves", True),
 )
 
+OVERWORLD_STAGE_A = (
+    "ow_s1_spider_zero_hit",
+    "ow_s1_spider_warrior",
+    "ow_s1_tallbird",
+    "ow_s1_beefalo",
+    "ow_s1_hound_types",
+    "ow_s1_pig_werepig",
+    "ow_s1_merm_swamp",
+    "ow_s1_tentacle_solo",
+    "ow_s1_clockwork_single",
+    "ow_s1_shadow_surface",
+    "ow_s1_marotter",
+    "ow_s1_catcoon_frog_bee",
+    "ow_s1_voltgoat",
+)
+
+OVERWORLD_STAGE_B = (
+    "ow_s2_spider_pack_den",
+    "ow_s2_beefalo_herd_split",
+    "ow_s2_hounds_with_pigs",
+    "ow_s2_clockwork_pair",
+    "ow_s2_clockwork_trio_hambat",
+    "ow_s2_swamp_tentacle_hazard",
+    "ow_s2_marotter_coast_pair",
+    "ow_s2_killerbee_frog_group",
+    "ow_s2_shadow_pair",
+    "ow_s2_midfight_gear_light",
+    "ow_s2_stand_ground",
+    "ow_s2_evade_overwhelmed",
+    "ow_s2_forage_scavenge",
+)
+
+OVERWORLD_SCENARIOS = OVERWORLD_STAGE_A + OVERWORLD_STAGE_B
+
+CAVES_STAGE_A = (
+    "cv_s1_cave_spiders",
+    "cv_s1_bat_group",
+    "cv_s1_slurtle_snurtle",
+    "cv_s1_bunnyman_solo",
+    "cv_s1_mushgnome",
+    "cv_s1_molebat",
+    "cv_s1_worm_single",
+    "cv_s1_slurper",
+    "cv_s1_shadow_monkey_single",
+    "cv_s1_shadow_nightmare",
+    "cv_s1_ruins_clockwork_single",
+)
+
+CAVES_STAGE_B = (
+    "cv_s2_cave_spider_corridor",
+    "cv_s2_dropperweb_avoid",
+    "cv_s2_bunnyman_meat_avoid",
+    "cv_s2_depthworm_wave",
+    "cv_s2_ruins_clockwork_pair",
+    "cv_s2_slurper_shadow",
+    "cv_s2_shadow_pair",
+    "cv_s2_dark_light_stress",
+    "cv_s2_stand_ground_caves",
+    "cv_s2_evade_ruins_disaster",
+    "cv_s2_forage_caves",
+)
+
+CAVES_SCENARIOS = CAVES_STAGE_A + CAVES_STAGE_B
+
+ALL_REAL_LUA_SCENARIOS = tuple(s.name for s in SCENARIOS) + OVERWORLD_SCENARIOS + CAVES_SCENARIOS
+
 SURVIVAL_SCENARIOS = frozenset({
-    "overworld_survival", "caves_survival", "surv_overworld_opening", "surv_caves_ruins",
+    "overworld_survival", "caves_survival",
 })
+
+
+def stage_scenarios(shard: str, stage: str) -> tuple[str, ...]:
+    if shard not in ("overworld", "caves", "all"):
+        raise ValueError(f"unknown shard {shard!r}")
+    if stage not in ("stage_a", "stage_b", "full"):
+        raise ValueError(f"unknown curriculum stage {stage!r}")
+    ow = {"stage_a": OVERWORLD_STAGE_A, "stage_b": OVERWORLD_STAGE_B, "full": OVERWORLD_SCENARIOS}[stage]
+    cv = {"stage_a": CAVES_STAGE_A, "stage_b": CAVES_STAGE_B, "full": CAVES_SCENARIOS}[stage]
+    if shard == "overworld":
+        return ow
+    if shard == "caves":
+        return cv
+    return ow + cv
 
 
 def scenario_shard(name: str) -> str | None:
     if not isinstance(name, str) or not name:
         raise ValueError(f"invalid scenario name {name!r}")
-    if name.startswith(("cv_", "surv_caves_", "boss_")) or name in ("caves_survival", "ancient_guardian"):
+    if name.startswith("cv_") or name in ("caves_survival", "ancient_guardian"):
         return "caves"
-    if name.startswith(("ow_", "surv_overworld_")) or name in ("overworld_survival", "spider_combat"):
+    if name.startswith("ow_") or name in ("overworld_survival", "spider_combat"):
         return "overworld"
     return None
 

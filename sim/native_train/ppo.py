@@ -22,7 +22,7 @@ import torch.nn.functional as F
 
 from . import ENT_END, ENT_FEAT, INV_END
 from .behavior_runner import format_behavior_runner_report
-from .env import DstNativePool, MultiScenarioPool, SCENARIOS
+from .env import DstNativePool, MultiScenarioPool, SCENARIOS, stage_scenarios
 from .eval import (VAL_SEED_MIN, client_tensors, decode_terminal_outcome, episode_outcome,
                    evaluate_policy, resolve_effective_shard, scenario_configs, write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
@@ -38,6 +38,7 @@ class PPOConfig:
     bptt_len: int = 64
     ppo_epochs: int = 4
     num_minibatches: int = 8
+    grad_accum_steps: int = 1
     gamma: float = 0.995
     gae_lambda: float = 0.95
     lr: float = 3e-4
@@ -65,7 +66,7 @@ class PPOConfig:
         effective_shard = resolve_effective_shard(self.shard, self.pool_options)
         resolve_effective_shard(effective_shard, self.eval_pool_options)
         for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
-                    "num_minibatches", "eval_every", "eval_episodes", "eval_steps"):
+                    "num_minibatches", "grad_accum_steps", "eval_every", "eval_episodes", "eval_steps"):
             if key == "eval_steps" and self.eval_steps is None:
                 continue
             if getattr(self, key) <= 0:
@@ -190,7 +191,11 @@ def _privileged(pool, device):
         return None
     if not np.isfinite(priv).all():
         raise ValueError("non-finite privileged observation")
-    return torch.from_numpy(priv.copy() if not priv.flags.writeable else priv).to(device)
+    arr = priv.copy() if not priv.flags.writeable else priv
+    dev = torch.device(device)
+    if dev.type == "cuda":
+        return torch.from_numpy(arr).pin_memory().to(dev, non_blocking=True)
+    return torch.from_numpy(arr).to(dev)
 
 
 def _aux_labels(data, batch, next_obs, next_ids, device):
@@ -211,18 +216,22 @@ def _aux_labels(data, batch, next_obs, next_ids, device):
     data["hit"].append(torch.from_numpy(hit).to(device))
 
 
-def _aux_loss(out, batch):
-    def mean(loss, mask):
-        return (loss * mask).sum() / mask.sum().clamp_min(1)
+def _aux_loss(out, batch, denoms=None):
+    def mean(loss, mask, denom=None):
+        d = mask.sum().clamp_min(1) if denom is None else denom
+        return (loss * mask).sum() / d
     valid = batch["valid"] & ~batch["dones"].bool()
     hit = F.binary_cross_entropy_with_logits(out["incoming_hit"], batch["hit"].float(), reduction="none")
     wind = F.binary_cross_entropy_with_logits(out["windup_next"], batch["windup"], reduction="none")
-    loss = mean(hit, valid) + mean(wind, valid[..., None] & batch["watching"])
+    loss = (mean(hit, valid, denoms["hit"] if denoms else None)
+            + mean(wind, valid[..., None] & batch["watching"], denoms["wind"] if denoms else None))
     if "priv" in batch:
         # Privileged HP labels are loss targets only, and only for visible combatants.
         frac = batch["priv"][..., 16::16]
         has_combat = batch["obs"][..., INV_END + 15:ENT_END:ENT_FEAT] > 0
-        loss = loss + mean((out["hp_frac"].sigmoid() - frac).square(), has_combat & batch["valid"][..., None])
+        loss = loss + mean((out["hp_frac"].sigmoid() - frac).square(),
+                           has_combat & batch["valid"][..., None],
+                           denoms["hp"] if denoms else None)
     return loss
 
 
@@ -269,9 +278,10 @@ def compute_risk_targets(length: int, num_envs: int, completed, hp_step_dmg: np.
     )
 
 
-def _risk_loss(out, batch):
-    def mean(loss, mask):
-        return (loss * mask).sum() / mask.sum().clamp_min(1)
+def _risk_loss(out, batch, denoms=None):
+    def mean(loss, mask, denom=None):
+        d = mask.sum().clamp_min(1) if denom is None else denom
+        return (loss * mask).sum() / d
     valid = batch["valid"]
     w_mask = valid & batch["risk_win_valid"]
     d_mask = valid & batch["risk_death_valid"]
@@ -280,19 +290,19 @@ def _risk_loss(out, batch):
     if w_mask.any():
         loss = loss + mean(
             F.binary_cross_entropy_with_logits(out["risk_win_logit"], batch["risk_win_target"], reduction="none"),
-            w_mask,
+            w_mask, denoms["win"] if denoms else None,
         )
     if d_mask.any():
         loss = loss + mean(
             F.binary_cross_entropy_with_logits(
                 out["risk_death_5s_logit"], batch["risk_death_target"], reduction="none",
             ),
-            d_mask,
+            d_mask, denoms["death"] if denoms else None,
         )
     if g_mask.any():
         loss = loss + mean(
             F.smooth_l1_loss(out["risk_dmg_norm"], batch["risk_dmg_target"], reduction="none", beta=0.25),
-            g_mask,
+            g_mask, denoms["dmg"] if denoms else None,
         )
     return loss
 
@@ -426,6 +436,30 @@ def checkpoint_score(report):
             overall["avg_return"], -overall["avg_dmg_taken"], -alarms, report["standoff"]["passed"])
 
 
+def _slice_microbatch(mb, sl):
+    return {k: (v[sl] if k in ("hx", "critic_hx") else v[:, sl]) for k, v in mb.items()}
+
+
+def _microbatch_denoms(mb, aux_heads):
+    valid = mb["valid"]
+    aux_denoms = None
+    if aux_heads:
+        av = valid & ~mb["dones"].bool()
+        aux_denoms = dict(
+            hit=av.sum().clamp_min(1),
+            wind=(av[..., None] & mb["watching"]).sum().clamp_min(1),
+        )
+        if "priv" in mb:
+            has_combat = mb["obs"][..., INV_END + 15:ENT_END:ENT_FEAT] > 0
+            aux_denoms["hp"] = (has_combat & valid[..., None]).sum().clamp_min(1)
+    risk_denoms = dict(
+        win=(valid & mb["risk_win_valid"]).sum().clamp_min(1),
+        death=(valid & mb["risk_death_valid"]).sum().clamp_min(1),
+        dmg=(valid & mb["risk_dmg_valid"]).sum().clamp_min(1),
+    )
+    return valid.sum().clamp_min(1), aux_denoms, risk_denoms
+
+
 def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
     model.train()
     device = next(model.parameters()).device
@@ -435,52 +469,69 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
             group["lr"] = rates[key]
     logs = []
     early_stop = False
+    kl_value = 0.0
     for _ in range(cfg.ppo_epochs):
         for mb in recurrent_minibatches(rollout, cfg.bptt_len, cfg.num_minibatches):
-            with make_autocast(device, bf16):
-                out = model(mb["obs"], mb["ids"], mb["masks"], mb["hx"], mb["actions"],
-                            priv_obs=mb.get("priv"), critic_hx=mb["critic_hx"],
-                            done_mask=mb["prev_done"], validate_inputs=False)
-            valid = mb["valid"]
-            weight = mb["weights"] * valid
-            denom = valid.sum().clamp_min(1)
-
-            def reduce(x):
-                return (x * weight).sum() / denom
-
-            logratio = out["log_prob"] - mb["log_prob"]
-            ratio = logratio.exp()
-            kl = ((logratio.detach().expm1() - logratio.detach()) * valid).sum() / denom
-            kl_value = kl.item()
-            if not math.isfinite(kl_value):
-                raise FloatingPointError("non-finite PPO KL divergence")
-            if kl_value > cfg.target_kl:
-                early_stop = True
-                break
-
-            clipped = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
-            objective = torch.minimum(ratio * mb["adv"], clipped * mb["adv"])
-            entropy = sum(out[key] * rates[key + "_coef"] for key in ("ent_verb", "ent_move", "ent_arg"))
-            actor_loss = -reduce(objective + entropy)
-            aux = _aux_loss(out, mb) if model.config.aux_heads else actor_loss.new_zeros(())
-            risk = _risk_loss(out, mb)
-            critic_loss = reduce(model.critic.loss(out, mb["returns"], reduction="none"))
+            mb_lanes = mb["valid"].shape[1]
+            chunks = min(cfg.grad_accum_steps, mb_lanes)
+            denom, aux_denoms, risk_denoms = _microbatch_denoms(mb, model.config.aux_heads)
             actor_opt.zero_grad(set_to_none=True)
             critic_opt.zero_grad(set_to_none=True)
-            (actor_loss + cfg.aux_coef * aux + risk + critic_loss).backward()
+            acc = torch.zeros(12, device=device, dtype=torch.float32)
+            # Split minibatch lanes across grad_accum_steps microbatches to keep peak
+            # activation VRAM bounded on 8 GB GPUs while matching full-minibatch gradients.
+            bounds = np.linspace(0, mb_lanes, chunks + 1, dtype=np.int64)
+            for c in range(chunks):
+                sub = mb if chunks == 1 else _slice_microbatch(mb, slice(int(bounds[c]), int(bounds[c + 1])))
+                with make_autocast(device, bf16):
+                    out = model(sub["obs"], sub["ids"], sub["masks"], sub["hx"], sub["actions"],
+                                priv_obs=sub.get("priv"), critic_hx=sub["critic_hx"],
+                                done_mask=sub["prev_done"], validate_inputs=False)
+                valid = sub["valid"]
+                weight = sub["weights"] * valid
+
+                def reduce(x):
+                    return (x * weight).sum() / denom
+
+                logratio = out["log_prob"] - sub["log_prob"]
+                ratio = logratio.exp()
+                kl_part = ((logratio.detach().expm1() - logratio.detach()) * valid).sum() / denom
+                if not math.isfinite(kl_part.item()):
+                    actor_opt.zero_grad(set_to_none=True)
+                    critic_opt.zero_grad(set_to_none=True)
+                    raise FloatingPointError("non-finite PPO KL divergence")
+                clipped = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
+                objective = torch.minimum(ratio * sub["adv"], clipped * sub["adv"])
+                entropy = sum(out[key] * rates[key + "_coef"] for key in ("ent_verb", "ent_move", "ent_arg"))
+                actor_loss = -reduce(objective + entropy)
+                aux = _aux_loss(out, sub, aux_denoms) if model.config.aux_heads else actor_loss.new_zeros(())
+                risk = _risk_loss(out, sub, risk_denoms)
+                critic_loss = reduce(model.critic.loss(out, sub["returns"], reduction="none"))
+                (actor_loss + cfg.aux_coef * aux + risk + critic_loss).backward()
+                acc = acc + torch.stack([
+                    actor_loss.detach().float(), critic_loss.detach().float(), aux.detach().float(),
+                    risk.detach().float(), kl_part.float(),
+                    *(reduce(out[k].detach()) for k in ("ent_verb", "ent_move", "ent_arg")),
+                    reduce((ratio.detach() != clipped.detach()).float()),
+                    reduce(out["p_win"].detach()), reduce(out["p_death_5s"].detach()),
+                    reduce(out["expected_dmg_5s"].detach()),
+                ])
+            kl_value = acc[4].item()
+            if not math.isfinite(kl_value):
+                actor_opt.zero_grad(set_to_none=True)
+                critic_opt.zero_grad(set_to_none=True)
+                raise FloatingPointError("non-finite PPO KL divergence")
+            if kl_value > cfg.target_kl:
+                actor_opt.zero_grad(set_to_none=True)
+                critic_opt.zero_grad(set_to_none=True)
+                early_stop = True
+                break
             for params in (model.actor_parameters(), model.critic.parameters()):
                 torch.nn.utils.clip_grad_norm_(params, cfg.max_grad_norm, error_if_nonfinite=True)
             actor_opt.step()
             critic_opt.step()
             model.actor.enforce_survival_bias_floor()
-            logs.append(torch.stack([
-                actor_loss.detach().float(), critic_loss.detach(), aux.detach().float(),
-                risk.detach().float(), kl.float(),
-                *(reduce(out[k].detach()) for k in ("ent_verb", "ent_move", "ent_arg")),
-                reduce((ratio.detach() != clipped.detach()).float()),
-                reduce(out["p_win"].detach()), reduce(out["p_death_5s"].detach()),
-                reduce(out["expected_dmg_5s"].detach()),
-            ]))
+            logs.append(acc)
         if early_stop:
             break
     if not logs:
@@ -579,9 +630,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     defaults = PPOConfig()
     parser.add_argument("--shard", choices=("overworld", "caves", "all"), default=defaults.shard)
+    parser.add_argument("--stage", choices=("stage_a", "stage_b", "full"),
+                        help="curriculum stage preset (populates scenario_mix for real_lua)")
     parser.add_argument("--device", default="auto", help="auto, cpu, mps, or cuda")
     for name in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs", "num_minibatches",
-                 "eval_every", "eval_episodes", "eval_steps", "seed"):
+                 "grad_accum_steps", "eval_every", "eval_episodes", "eval_steps", "seed"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults, name))
     for name in ("gamma", "gae_lambda", "lr", "target_kl", "max_grad_norm", "clip_coef",
                  "ent_verb", "ent_move", "ent_arg", "aux_coef"):
@@ -597,6 +650,15 @@ def main(argv=None):
     parser.add_argument("--pool-options", type=json.loads, help="JSON training pool options")
     parser.add_argument("--eval-pool-options", type=json.loads, help="JSON validation pool options")
     args = vars(parser.parse_args(argv))
+    stage = args.pop("stage")
+    if stage is not None:
+        names = list(stage_scenarios(args["shard"], stage))
+        pool_opts = dict(args["pool_options"] or {})
+        pool_opts.setdefault("scenario_mix", names)
+        args["pool_options"] = pool_opts
+        eval_opts = dict(args["eval_pool_options"] or {})
+        eval_opts.setdefault("scenario_mix", names)
+        args["eval_pool_options"] = eval_opts
     model = ModelConfig(**{k: args.pop(k) for k in asdict(defaults.model) if k in args})
     train_ppo(PPOConfig(model=model, **args))
 

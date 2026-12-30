@@ -18,10 +18,13 @@ import torch
 from . import (ARG_SLICES, ENT_END, ENT_FEAT, INV_END, MASKS, MOVE_VERBS,
                OBS, OBS_SPEC, PRIV_OBS, SELF_END)
 from . import env, record_replay, truth_gate
-from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
-from .env import (DstNativePool, MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec,
-                  library_path, validate_actions, validate_masks)
-from .eval import _evaluate_batch, episode_outcome, evaluate_policy, main as eval_main, scenario_configs, validation_configs
+from .behavior_runner import TIER_TARGETS, VerbCensus, build_report, format_behavior_runner_report
+from .env import (ALL_REAL_LUA_SCENARIOS, CAVES_SCENARIOS, CAVES_STAGE_A, CAVES_STAGE_B,
+                  OVERWORLD_SCENARIOS, OVERWORLD_STAGE_A, OVERWORLD_STAGE_B, DstNativePool,
+                  MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec, library_path,
+                  scenario_shard, stage_scenarios, validate_actions, validate_masks)
+from .eval import (SCENARIO_DURATIONS, _evaluate_batch, episode_outcome, evaluate_policy,
+                   main as eval_main, scenario_configs, validation_configs)
 from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConfig,
                     PrivilegedCriticNet, _run_gru_with_resets, configure_torch_fast,
                     klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
@@ -610,13 +613,13 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual([(c.spec.name, c.num_envs) for c in validation_configs("all", 8, 1000000, True, opts)],
                              [("spider_combat", 8), ("overworld_survival", 8)])
         for size, expected in [(7, [5, 2]), (3, [1, 1, 1])]:
-            mix = names if size == 7 else ["spider_combat"] * 20 + ["overworld_survival", "ow_tallbird_night"]
+            mix = names if size == 7 else ["spider_combat"] * 20 + ["overworld_survival", "ow_s1_tallbird"]
             configs = scenario_configs("all", size, 42, True, dict(scenario_mix=mix), training=True)
             self.assertEqual([c.num_envs for c in configs], expected)
 
     def test_aggregate_horizon_requires_unambiguous_outcome(self):
         opts = dict(num_workers=1, max_episode_steps=10,
-                    scenario_mix=["overworld_survival", "surv_overworld_opening"])
+                    scenario_mix=["overworld_survival"])
         shared, = scenario_configs("all", 8, 42, True, opts, training=True)
         self.assertFalse(shared.spec.combat)
         self.assertEqual(episode_outcome(shared.spec, 10, 0., real_lua=True, pool_options=opts), "survived")
@@ -631,7 +634,7 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(episode_outcome(shared.spec, steps, 0., real_lua=True, pool_options=opts), expected)
 
     def test_real_lua_worker_budget_and_distinct_curriculum(self):
-        names = ["ow_spider_skirmish", "ow_tallbird_night", "lc_wanted_loot_scavenge"]
+        names = ["ow_s1_spider_zero_hit", "ow_s1_tallbird", "ow_s2_forage_scavenge"]
         cfg = PPOConfig(num_envs=16, real_lua=True, pool_options=dict(num_workers=12, scenario_mix=names))
         with patch.object(MultiScenarioPool, "from_configs", side_effect=lambda configs, _: configs):
             configs = _make_pool(cfg)
@@ -660,10 +663,10 @@ class TrainingTests(unittest.TestCase):
     def test_shard_conflicts_before_pool_creation(self):
         with patch.object(MultiScenarioPool, "from_configs") as create:
             for shard, opts in [("overworld", {"shard": "caves"}), ("all", {"shard": "bad"}),
-                                ("overworld", {"scenario_mix": ["cv_depthworm_wave", "ancient_guardian"]}),
-                                ("caves", {"scenario_mix": ["ow_tallbird_night", "overworld_survival"]}),
+                                ("overworld", {"scenario_mix": ["cv_s2_depthworm_wave", "ancient_guardian"]}),
+                                ("caves", {"scenario_mix": ["ow_s1_tallbird", "overworld_survival"]}),
                                 ("all", {"shard": "caves", "scenario_mix": ["spider_combat"]}),
-                                ("all", {"scenario_mix": ["lc_wanted_loot_scavenge"]})]:
+                                ("all", {"scenario_mix": ["custom_cross_scenario"]})]:
                 with self.subTest(shard=shard, opts=opts), self.assertRaisesRegex(ValueError, "shard"):
                     train_ppo(PPOConfig(real_lua=True, shard=shard, pool_options=opts))
                 with self.assertRaisesRegex(ValueError, "shard"):
@@ -676,7 +679,7 @@ class TrainingTests(unittest.TestCase):
                                     eval_episodes=1, device="cpu", out_dir=self.root, model=SMALL),
                           pool=ow_pool)
         configs = validation_configs("all", 1, 1000000, True,
-                                     {"scenario_mix": ["boss_ancient_guardian", "lc_wanted_loot_scavenge"]})
+                                     {"scenario_mix": ["ancient_guardian", "cv_s2_forage_caves"]})
         self.assertEqual([c.spec.shard for c in configs], ["caves", "caves"])
 
     def test_real_lua_supplied_pool_resolves_option_shard_and_blocks_mismatch(self):
@@ -691,14 +694,14 @@ class TrainingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "effective native shard"):
             PoolConfig(2, SCENARIOS[1], real_lua=True, options={"shard": "caves"})
         with self.assertRaisesRegex(ValueError, "effective native shard"):
-            PoolConfig(2, ScenarioSpec(0, "lc_wanted_loot_scavenge", "caves", True), real_lua=True,
-                       options={"scenario_mix": ["lc_wanted_loot_scavenge"]})
+            PoolConfig(2, ScenarioSpec(0, "custom_cross_scenario", "caves", True), real_lua=True,
+                       options={"scenario_mix": ["custom_cross_scenario"]})
         with self.assertRaisesRegex(ValueError, "effective native shard"):
             PoolConfig(2, ScenarioSpec(0, "mislabeled_caves", "caves", True))
         with self.assertRaisesRegex(ValueError, "effective native shard"):
             PoolConfig(2, ScenarioSpec(2, "mislabeled_overworld", "overworld", False), real_lua=True)
-        ok_cross = PoolConfig(2, ScenarioSpec(2, "lc_wanted_loot_scavenge", "caves", True), real_lua=True,
-                              options={"scenario_mix": ["lc_wanted_loot_scavenge"]})
+        ok_cross = PoolConfig(2, ScenarioSpec(2, "custom_cross_scenario", "caves", True), real_lua=True,
+                              options={"scenario_mix": ["custom_cross_scenario"]})
         self.assertEqual((ok_cross.spec.shard, ok_cross.spec.scenario_id), ("caves", 2))
         with self.assertRaisesRegex(ValueError, "cannot span both overworld and caves"):
             PoolConfig(2, real_lua=True, options={"scenario_mix": ["spider_combat", "ancient_guardian"]})
@@ -736,7 +739,7 @@ class TrainingTests(unittest.TestCase):
             scenario_configs("all", 4, 42, True, {"num_workers": 1, "scenario_mix": mix}, training=True)
         with self.assertRaisesRegex(ValueError, "unambiguous shard"):
             scenario_configs("all", 6, 42, True,
-                             {"scenario_mix": [*mix, "lc_wanted_loot_scavenge"]}, training=True)
+                             {"scenario_mix": [*mix, "custom_cross_scenario"]}, training=True)
 
         cfg = PPOConfig(shard="all", real_lua=True, pool_options={"scenario_mix": mix},
                         num_envs=4, total_steps=8, rollout_len=2, bptt_len=2, num_minibatches=1,
@@ -979,10 +982,10 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(episode_outcome(SCENARIOS[0], 900, -5.1), "death")
 
     def test_real_lua_validation_configs(self):
-        options = dict(scenario_mix=["spider_combat", "ow_tallbird_night", "spider_combat"],
+        options = dict(scenario_mix=["spider_combat", "ow_s1_tallbird", "spider_combat"],
                        max_episode_steps=1300)
         configs = validation_configs("all", 2, 1000000, True, options)
-        self.assertEqual([c.spec.name for c in configs], ["spider_combat", "ow_tallbird_night"])
+        self.assertEqual([c.spec.name for c in configs], ["spider_combat", "ow_s1_tallbird"])
         for config in configs:
             self.assertEqual(config.options["scenario_mix"], [config.spec.name])
             self.assertEqual(config.options["max_episode_steps"], 1300)
@@ -1010,7 +1013,7 @@ class EvaluationTests(unittest.TestCase):
     def test_early_real_lua_rewards_and_failed_scavenge(self):
         for reward, expected in [(-1.6, "death"), (1.7, "victory"), (0., "victory")]:
             self.assertEqual(episode_outcome(SCENARIOS[1], 1, reward, real_lua=True), expected)
-        options = dict(scenario_mix=["lc_wanted_loot_scavenge"], max_episode_steps=1)
+        options = dict(scenario_mix=["ow_s2_forage_scavenge"], max_episode_steps=1)
         config, = validation_configs("overworld", 1, 1000000, True, options)
         self.assertTrue(config.spec.combat)
         with DstNativePool(num_envs=1, scenario=0) as native:
@@ -1071,9 +1074,9 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(episode_outcome(config.spec, steps, -.101, real_lua=True), expected)
 
     def test_recorder_shard_override_and_cross_shard_inference(self):
-        cross = "lc_wanted_loot_scavenge"
+        cross = "custom_cross_scenario"
         for scenario, override, expected in [(cross, "overworld", "overworld"), (cross, None, "caves"),
-                                             ("ow_tallbird_night", None, None), ("spider_combat", None, None)]:
+                                             ("ow_s1_tallbird", None, None), ("spider_combat", None, None)]:
             argv = ["--checkpoint", "model.pt", "--scenarios", scenario, "--out-dir", str(self.root),
                     "--scripts-zip", "scripts.zip", "--device", "cpu"]
             if override:
@@ -1088,7 +1091,7 @@ class EvaluationTests(unittest.TestCase):
                 self.assertEqual(command[command.index("--shard") + 1], expected)
 
     def test_cross_shard_recorder_requires_unambiguous_shard(self):
-        argv = ["--checkpoint", "model.pt", "--scenarios", "lc_wanted_loot_scavenge",
+        argv = ["--checkpoint", "model.pt", "--scenarios", "custom_cross_scenario",
                 "--out-dir", str(self.root), "--scripts-zip", "scripts.zip", "--device", "cpu"]
         for state in ({}, {"shard": "all"}, {"shard": "bad"}):
             with patch.object(record_replay, "load_checkpoint", return_value=(Mock(), state)), \
@@ -1101,6 +1104,45 @@ class EvaluationTests(unittest.TestCase):
                     record_replay.main(argv + ["--shard", "caves"])
                 command, = recorder.call_args.args
                 self.assertEqual(command[command.index("--shard") + 1], "caves")
+
+    def test_all_52_scenarios_have_tier_targets_durations_and_shards(self):
+        self.assertEqual(len(ALL_REAL_LUA_SCENARIOS), 52)
+        self.assertEqual(len(set(ALL_REAL_LUA_SCENARIOS)), 52)
+        self.assertEqual(len(OVERWORLD_STAGE_A), 13)
+        self.assertEqual(len(OVERWORLD_STAGE_B), 13)
+        self.assertEqual(len(OVERWORLD_SCENARIOS), 26)
+        self.assertEqual(len(CAVES_STAGE_A), 11)
+        self.assertEqual(len(CAVES_STAGE_B), 11)
+        self.assertEqual(len(CAVES_SCENARIOS), 22)
+        self.assertEqual(stage_scenarios("overworld", "full"), OVERWORLD_SCENARIOS)
+        self.assertEqual(stage_scenarios("caves", "full"), CAVES_SCENARIOS)
+        self.assertEqual(stage_scenarios("all", "stage_a"), OVERWORLD_STAGE_A + CAVES_STAGE_A)
+        for name in ALL_REAL_LUA_SCENARIOS:
+            self.assertIn(name, TIER_TARGETS, f"missing TIER_TARGETS for {name}")
+            self.assertIn(name, SCENARIO_DURATIONS, f"missing SCENARIO_DURATIONS for {name}")
+            self.assertIn(scenario_shard(name), ("overworld", "caves"))
+
+    def test_grad_accum_matches_single_minibatch_gradients(self):
+        cfg_1 = PPOConfig(num_envs=4, rollout_len=4, bptt_len=4, num_minibatches=1,
+                          grad_accum_steps=1, ppo_epochs=1, target_kl=10.0,
+                          model=replace(SMALL, aux_heads=True), device="cpu")
+        cfg_2 = replace(cfg_1, grad_accum_steps=2)
+        torch.manual_seed(101)
+        m1 = DstNativeV1ActorCritic(cfg_1.model)
+        m2 = DstNativeV1ActorCritic(cfg_1.model)
+        m2.load_state_dict(m1.state_dict())
+        with DstNativePool(num_envs=4) as pool:
+            rollout = RolloutCollector(pool, m1, cfg_1, Curriculum(42)).collect(4)
+        ao1, co1 = make_adam_fast(m1.actor_parameters(), cfg_1.lr), make_adam_fast(m1.critic.parameters(), cfg_1.lr * 1.5)
+        ao2, co2 = make_adam_fast(m2.actor_parameters(), cfg_2.lr), make_adam_fast(m2.critic.parameters(), cfg_2.lr * 1.5)
+        torch.manual_seed(777)
+        r1 = ppo_update(m1, rollout, ao1, co1, cfg_1, 0.25, False)
+        torch.manual_seed(777)
+        r2 = ppo_update(m2, rollout, ao2, co2, cfg_2, 0.25, False)
+        for key in ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl"):
+            self.assertAlmostEqual(r1[key], r2[key], places=5, msg=key)
+        for p1, p2 in zip(m1.parameters(), m2.parameters(), strict=True):
+            torch.testing.assert_close(p1, p2, atol=1e-5, rtol=1e-5)
 
     def test_recorder_protocol_error_reaps_child_and_reports_stderr(self):
         script = ("import sys, time; sys.stderr.write('x'*100000 + 'bad frame\\n'); "

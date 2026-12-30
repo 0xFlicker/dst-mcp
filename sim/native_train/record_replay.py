@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from . import IDS, MASKS, OBS
+from .env import scenario_shard
 from .eval import client_tensors
 from .model import load_checkpoint, resolve_device
 from .replay_io import TELEMETRY_SCHEMA
@@ -76,7 +77,7 @@ def record(args, model, state, scenario):
                "--rtt-mean-ms", str(args.rtt_mean_ms), "--rtt-jitter-ms", str(args.rtt_jitter_ms),
                "--policy-name", args.checkpoint.stem]
     shard = args.shard
-    if shard is None and scenario.startswith("lc_"):
+    if shard is None and scenario_shard(scenario) is None:
         shard = state.get("shard")
         if shard not in ("overworld", "caves"):
             raise ValueError(f"{scenario} requires --shard <overworld|caves> when checkpoint shard is ambiguous")
