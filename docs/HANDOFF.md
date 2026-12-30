@@ -19,7 +19,7 @@ Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam cli
    - Expanded full-Lua hydration from 26 -> **113 prefabs + 12 child FX**; `crates/dst-rl/tests/roster_parity.rs` passed **17/17** on both offline synthetic and real Steam animation catalogs.
    - Added `dst-sim-cli profile-step` and 1-call cached Lua extraction + cached RPC closures (**8.1×–13.0×** offline / **4.8×–14.7×** real Steam anim single-core speedup; **3,153/3,153** bit-exact obs parity).
 2. **Stage 2 — Zero-Copy Multi-Process Real-Lua `DstNativePool` + Arena Seeding + Privileged Critic (`8648e66`, `db5eec9`, `b9bca1f`) — LANDED:**
-   - Implemented cross-platform `MAP_SHARED` `mmap` + anonymous-pipe multi-process `MpSimPool` + `dst-rl-worker` (`libc 0.2.192` only, `--offline`), shared RO `mmap` `ScriptsArchive`, `EntityStore::purge_retired()`, and command-pipe EOF worker lifecycle (thread-safe across creator thread exit).
+   - Implemented Unix `MAP_SHARED` `mmap` + anonymous-pipe multi-process `MpSimPool` + `dst-rl-worker` (`libc 0.2.192` only, `--offline`), shared RO `mmap` `ScriptsArchive`, `EntityStore::purge_retired()`, and command-pipe EOF worker lifecycle (thread-safe across creator thread exit).
    - Implemented all **25 real-Lua scenarios** (`4` base + `6` `ow_*` + `8` `cv_*` + `4` `lc_*` + `2` `surv_*` + `1` `boss_*`) with `DSTCA001` arena seeding, strict split-mismatch rejection (`rec.split != bank.split`, `test.bin` guard), passable player anchor selection, warm in-VM resets (`1.04–1.83 ms`), and additive zero-cheat `priv_obs[528]` C-ABI (`dst_pool_create_real_lua`, `dst_pool_create_with_config`, `dst_pool_priv_spec`, `dst_pool_priv_ptr`).
    - Measured M5 Max `W=16` (`64` envs) real-Lua throughput: **`13,258.76` steps/s** (`train.bin` + critic, **`9.38×`** in-process) / **`14,282.35` steps/s** (flat).
 3. **Stage 3 — `dst-viewer` Operator Acceptance Visibility Upgrade & Policy Recorder (`da22cca`, `76ecb12`, `3230810`, `b9bca1f`, `13cde91`) — LANDED:**
@@ -41,13 +41,13 @@ sim/dst-rust-sim/target/release/dst-viewer serve \
   --port 8770
 ```
 
-To record additional replays from any checkpoint into a fresh private directory:
+To record additional replays at the same `675`-step (`45s`) evaluation cap from any checkpoint into a fresh private directory:
 
 ```sh
 .local/venv/bin/python3 -m sim.native_train.record_replay \
   --checkpoint .local/native_train/overworld_reallua_v1/best.pt \
   --scenarios spider_combat,ow_spider_skirmish,ow_beefalo_pair_day_night \
-  --out-dir .local/replays --scripts-zip .local/scripts.zip \
+  --max-steps 675 --out-dir .local/replays --scripts-zip .local/scripts.zip \
   --data-dir "/path/to/DST/data" --arena-bank .local/combat_arenas/val.bin --critic
 ```
 
