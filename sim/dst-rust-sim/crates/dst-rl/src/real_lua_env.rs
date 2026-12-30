@@ -835,6 +835,50 @@ fn place_avoiding(
     Err(RlError::Pool("no passable spawn position in arena".into()))
 }
 
+/// Place an entity around an explicit world `center` (e.g. a live spiderden) within the
+/// provided ring distances while staying passable, clear of obstacles, and outside `avoid`.
+fn place_around(
+    world: &LoadedWorld,
+    center: Vec3,
+    radii: &[f32],
+    pref_angle: f32,
+    separation: f32,
+    occupied: &[Vec3],
+    avoid: &[(Vec3, f32)],
+) -> Option<Vec3> {
+    let valid = |p: Vec3| {
+        world.map.is_passable_at_point(p.x, 0.0, p.z, false)
+            && occupied
+                .iter()
+                .all(|o| o.dist_sq_xz(p) >= separation * separation)
+            && avoid.iter().all(|(c, r)| c.dist_sq_xz(p) >= r * r)
+            && world
+                .entities
+                .iter()
+                .all(|e| e.pos.dist_sq_xz(p) >= (e.radius.unwrap_or(0.0) + 0.6).powi(2))
+    };
+    for &radius in radii {
+        for i in 0..32 {
+            // Search symmetrically outward from `pref_angle` (0, +1, -1, +2, -2, ...).
+            let step = if i % 2 == 0 {
+                (i / 2) as f32
+            } else {
+                -((i / 2 + 1) as f32)
+            };
+            let theta = pref_angle + step * std::f32::consts::TAU / 32.0;
+            let p = Vec3::new(
+                center.x + radius * theta.cos(),
+                0.0,
+                center.z + radius * theta.sin(),
+            );
+            if valid(p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
 fn place(
     world: &LoadedWorld,
     radius: f32,
@@ -933,19 +977,6 @@ impl EpisodePlan {
             occupied.push(layout.web);
             occupied.push(layout.objective);
         }
-        let mobs = lua.create_table_with_capacity(self.mobs.len(), 0)?;
-        let mob_spread = if self.live_den && !self.den_is_goal {
-            0.38
-        } else {
-            0.85
-        };
-        for (i, m) in self.mobs.iter().enumerate() {
-            let angle = base_angle + i as f32 * mob_spread;
-            let pos = place(world, m.dist, angle, 2.8, &occupied, Some(1))?;
-            occupied.push(pos);
-            mobs.raw_set(i + 1, mob_spec(lua, m, pos)?)?;
-        }
-        t.set("mobs", mobs)?;
 
         let props = lua.create_table_with_capacity(self.ground.len(), 0)?;
         let goal_angle =
@@ -953,7 +984,7 @@ impl EpisodePlan {
         let web_bearing = goal_angle.unwrap_or(base_angle + 1.2);
         let mut dropperwebs: Vec<Vec3> = Vec::new();
         let mut used_avoid_objective = false;
-        // Place dropperwebs first so all other ground props respect their 5.0u hazard radius.
+        let mut pack_den_pos: Option<Vec3> = None;
         let mut ordered_ground: Vec<&str> = self
             .ground
             .iter()
@@ -961,94 +992,164 @@ impl EpisodePlan {
             .filter(|&n| n == "dropperweb")
             .collect();
         ordered_ground.extend(self.ground.iter().copied().filter(|&n| n != "dropperweb"));
-        for (i, name) in ordered_ground.into_iter().enumerate() {
-            let pos = if let (true, Some(layout)) = (
-                name == "dropperweb" && dropperwebs.is_empty(),
-                avoid_layout,
-            ) {
-                layout.web
-            } else if let (true, Some(layout)) = (
-                name == "lightbulb" && self.scavenging && !used_avoid_objective,
-                avoid_layout,
-            ) {
-                used_avoid_objective = true;
-                layout.objective
-            } else {
-                let mut avoid: Vec<(Vec3, f32)> = Vec::new();
-                let prefer_web_free = name != "dropperweb" && !name.starts_with("pillar");
-                let (distance, angle) = if name.starts_with("pillar") {
-                    (9.0, base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2)
-                } else if name == "dropperweb" {
-                    // Keep Wilson and any escape objective strictly outside the 5.0u web radius.
-                    avoid.push((world.spawn_pos, 6.0));
-                    let web_dist = if let Some(g) = escape_goal {
-                        avoid.push((g, 6.0));
-                        (world.spawn_pos.dist_sq_xz(g).sqrt() * 0.5).clamp(6.0, 8.5)
-                    } else {
-                        7.0
-                    };
-                    (web_dist, web_bearing)
-                } else if name == "spiderden" {
-                    avoid.push((world.spawn_pos, 6.5));
-                    (8.5, base_angle)
-                } else if matches!(name, "spiderden_2" | "spiderden_3") {
-                    avoid.push((world.spawn_pos, 10.0));
-                    (11.5, base_angle)
-                } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
-                    (4.2, base_angle + 2.1 + i as f32 * 1.2)
-                } else if matches!(
-                    name,
-                    "flower_cave" | "flower_cave_double" | "flower_cave_triple"
+
+        let place_ground_props = |occupied: &mut Vec<Vec3>,
+                                  dropperwebs: &mut Vec<Vec3>,
+                                  used_avoid_objective: &mut bool,
+                                  pack_den_pos: &mut Option<Vec3>|
+         -> Result<(), RlError> {
+            for (i, &name) in ordered_ground.iter().enumerate() {
+                let pos = if let (true, Some(layout)) = (
+                    name == "dropperweb" && dropperwebs.is_empty(),
+                    avoid_layout,
                 ) {
-                    for &w in &dropperwebs {
-                        avoid.push((w, 6.0));
-                    }
-                    (3.5, base_angle + 2.4 + i as f32 * 1.1)
+                    layout.web
+                } else if let (true, Some(layout)) = (
+                    name == "lightbulb" && self.scavenging && !*used_avoid_objective,
+                    avoid_layout,
+                ) {
+                    *used_avoid_objective = true;
+                    layout.objective
                 } else {
-                    for &w in &dropperwebs {
-                        avoid.push((w, 6.0));
-                    }
-                    (3.5 + i as f32 * 0.65, base_angle + 0.7 + i as f32 * 0.9)
+                    let mut avoid: Vec<(Vec3, f32)> = Vec::new();
+                    let prefer_web_free = name != "dropperweb" && !name.starts_with("pillar");
+                    let (distance, angle) = if name.starts_with("pillar") {
+                        (9.0, base_angle + 0.7 + i as f32 * std::f32::consts::FRAC_PI_2)
+                    } else if name == "dropperweb" {
+                        // Keep Wilson and any escape objective strictly outside the 5.0u web radius.
+                        avoid.push((world.spawn_pos, 6.0));
+                        let web_dist = if let Some(g) = escape_goal {
+                            avoid.push((g, 6.0));
+                            (world.spawn_pos.dist_sq_xz(g).sqrt() * 0.5).clamp(6.0, 8.5)
+                        } else {
+                            7.0
+                        };
+                        (web_dist, web_bearing)
+                    } else if name == "spiderden" {
+                        avoid.push((world.spawn_pos, 6.5));
+                        (8.5, base_angle)
+                    } else if matches!(name, "spiderden_2" | "spiderden_3") {
+                        avoid.push((world.spawn_pos, 10.0));
+                        (11.5, base_angle)
+                    } else if matches!(name, "fissure" | "fissure_lower" | "nightmarelight") {
+                        (4.2, base_angle + 2.1 + i as f32 * 1.2)
+                    } else if matches!(
+                        name,
+                        "flower_cave" | "flower_cave_double" | "flower_cave_triple"
+                    ) {
+                        for &w in dropperwebs.iter() {
+                            avoid.push((w, 6.0));
+                        }
+                        (3.5, base_angle + 2.4 + i as f32 * 1.1)
+                    } else {
+                        for &w in dropperwebs.iter() {
+                            avoid.push((w, 6.0));
+                        }
+                        (3.5 + i as f32 * 0.65, base_angle + 0.7 + i as f32 * 0.9)
+                    };
+                    let strict_excl = PlaceExclusion {
+                        zones: &avoid,
+                        avoid_creep: prefer_web_free,
+                    };
+                    let relaxed_excl = PlaceExclusion {
+                        zones: &avoid,
+                        avoid_creep: false,
+                    };
+                    let fallback_dist = distance.max(9.0);
+                    place_avoiding(world, distance, angle, 1.4, occupied, strict_excl, None)
+                        .or_else(|_| {
+                            place_avoiding(
+                                world,
+                                fallback_dist,
+                                angle + 0.5,
+                                1.4,
+                                occupied,
+                                strict_excl,
+                                None,
+                            )
+                        })
+                        .or_else(|_| {
+                            place_avoiding(
+                                world,
+                                fallback_dist,
+                                angle + 0.5,
+                                1.4,
+                                occupied,
+                                relaxed_excl,
+                                None,
+                            )
+                        })?
                 };
-                let strict_excl = PlaceExclusion {
-                    zones: &avoid,
-                    avoid_creep: prefer_web_free,
-                };
-                let relaxed_excl = PlaceExclusion {
-                    zones: &avoid,
-                    avoid_creep: false,
-                };
-                let fallback_dist = distance.max(9.0);
-                place_avoiding(world, distance, angle, 1.4, &occupied, strict_excl, None)
-                    .or_else(|_| {
-                        place_avoiding(
-                            world,
-                            fallback_dist,
-                            angle + 0.5,
-                            1.4,
-                            &occupied,
-                            strict_excl,
-                            None,
-                        )
-                    })
-                    .or_else(|_| {
-                        place_avoiding(
-                            world,
-                            fallback_dist,
-                            angle + 0.5,
-                            1.4,
-                            &occupied,
-                            relaxed_excl,
-                            None,
-                        )
-                    })?
-            };
-            if name == "dropperweb" {
-                dropperwebs.push(pos);
+                if name == "dropperweb" {
+                    dropperwebs.push(pos);
+                }
+                if matches!(name, "spiderden" | "spiderden_2" | "spiderden_3") {
+                    *pack_den_pos = Some(pos);
+                }
+                occupied.push(pos);
+                props.raw_set(i + 1, object_spec(lua, name, pos)?)?;
             }
-            occupied.push(pos);
-            props.raw_set(i + 1, object_spec(lua, name, pos)?)?;
+            Ok(())
+        };
+
+        let mobs = lua.create_table_with_capacity(self.mobs.len(), 0)?;
+        if self.live_den && !self.den_is_goal {
+            // Place the live bystander den first so every pack target starts strictly inside
+            // warrior-summon range (<12u Autumn / <15.96u Spring) and must genuinely be baited.
+            place_ground_props(
+                &mut occupied,
+                &mut dropperwebs,
+                &mut used_avoid_objective,
+                &mut pack_den_pos,
+            )?;
+            let den_pos = pack_den_pos.expect("live pack-den scenario must include a spiderden");
+            let to_player =
+                (world.spawn_pos.z - den_pos.z).atan2(world.spawn_pos.x - den_pos.x);
+            let count = self.mobs.len() as f32;
+            for (i, m) in self.mobs.iter().enumerate() {
+                let offset = (i as f32 - (count - 1.0) * 0.5) * 0.45;
+                let pref = to_player + offset;
+                let pos = place_around(
+                    world,
+                    den_pos,
+                    &[4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 3.5, 10.5],
+                    pref,
+                    2.2,
+                    &occupied,
+                    &[(world.spawn_pos, 4.0)],
+                )
+                .or_else(|| {
+                    place_around(
+                        world,
+                        den_pos,
+                        &[4.5, 6.0, 7.5, 9.0, 10.5, 3.0],
+                        pref,
+                        1.5,
+                        &occupied,
+                        &[(world.spawn_pos, 2.5)],
+                    )
+                })
+                .ok_or_else(|| {
+                    RlError::Pool("no passable pack-spider spawn inside den summon radius".into())
+                })?;
+                occupied.push(pos);
+                mobs.raw_set(i + 1, mob_spec(lua, m, pos)?)?;
+            }
+        } else {
+            for (i, m) in self.mobs.iter().enumerate() {
+                let angle = base_angle + i as f32 * 0.85;
+                let pos = place(world, m.dist, angle, 2.8, &occupied, Some(1))?;
+                occupied.push(pos);
+                mobs.raw_set(i + 1, mob_spec(lua, m, pos)?)?;
+            }
+            place_ground_props(
+                &mut occupied,
+                &mut dropperwebs,
+                &mut used_avoid_objective,
+                &mut pack_den_pos,
+            )?;
         }
+        t.set("mobs", mobs)?;
         t.set("props", props)?;
         // Separate world spawn randomness from the one-time Wilson construction.
         t.set("spawn_seed", rng.next_u32())?;
@@ -1076,20 +1177,21 @@ function score.begin(w, plan, wild)
         owned={}, valuable_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
-        den_dmg=0, den_dmg_cap=0, den_kills=0, den_kills_cap=0,
+        den_child_dmg=0, den_child_dmg_cap=0, den_child_kills=0, den_child_kills_cap=0,
         evade_mode=(plan.evade_mode == true),
         required=0, collected=0,
         pending=pending, charlie_target=0,
     }
     return s
 end
-function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den)
+function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_child)
     local c = m.components
     assert(c.health and c.combat, m.prefab.." has no health or combat component")
     local row = {
         ent=m, hp=c.health.currenthealth, maxhp=c.health.maxhealth,
         goal=(is_goal ~= false), bystander=(is_bystander == true),
-        no_reward=(no_reward == true), from_den=(from_den == true),
+        no_reward=(no_reward == true), from_den_child=(from_den_child == true),
+        credited_dmg=0,
     }
     state.mobs[#state.mobs + 1] = row
     state.by_id[m.GUID] = row
@@ -1101,14 +1203,14 @@ function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den)
             elseif not state.evade_mode and not row.no_reward then
                 local dealt = math.min(row.hp, math.max(0, data.damageresolved or 0))
                 local frac = dealt / row.maxhp
-                if row.from_den then
-                    local rem = math.max(0, state.den_dmg_cap - state.den_dmg)
-                    local add = math.min(frac, rem)
-                    state.den_dmg = state.den_dmg + add
-                    state.damage = state.damage + add
-                else
-                    state.damage = state.damage + frac
+                local add = frac
+                if row.from_den_child then
+                    local rem = math.max(0, state.den_child_dmg_cap - state.den_child_dmg)
+                    add = math.min(frac, rem)
+                    state.den_child_dmg = state.den_child_dmg + add
                 end
+                state.damage = state.damage + add
+                row.credited_dmg = row.credited_dmg + add
                 row.hp = row.hp - dealt
             end
         end
@@ -1218,9 +1320,9 @@ function score.listen(s)
     listen("killed", function(_, data)
         local row = data and data.victim and s.by_id[data.victim.GUID]
         if not s.evade_mode and row and row.goal and not row.bystander and not row.no_reward then
-            if row.from_den then
-                if s.den_kills < s.den_kills_cap then
-                    s.den_kills = s.den_kills + 1
+            if row.from_den_child then
+                if s.den_child_kills < s.den_child_kills_cap then
+                    s.den_child_kills = s.den_child_kills + 1
                     s.kills = s.kills + 1
                 end
             else
@@ -1694,12 +1796,13 @@ local function setup(plan)
                     cs:StopRegen()
                     cs.StartRegen = function() end
                     if plan.den_is_goal then
-                        local cap = 1 + (cs.childreninside or 0)
-                        s.den_dmg_cap = s.den_dmg_cap + cap
-                        s.den_kills_cap = s.den_kills_cap + cap
-                        score.mob(s, obj, #s.mobs + 1, true, false, false, true)
+                        local child_cap = cs.childreninside or 0
+                        s.den_child_dmg_cap = s.den_child_dmg_cap + child_cap
+                        s.den_child_kills_cap = s.den_child_kills_cap + child_cap
+                        -- Den keeps its own independent 1.0 damage / 1 kill budget (`from_den_child = false`).
+                        score.mob(s, obj, #s.mobs + 1, true, false, false, false)
                     else
-                        score.mob(s, obj, #s.mobs + 1, false, true, true, true)
+                        score.mob(s, obj, #s.mobs + 1, false, true, true, false)
                     end
                     local orig_do_spawn = cs.DoSpawnChild
                     function cs:DoSpawnChild(target, prefab, radius, isemergency)
@@ -1710,11 +1813,19 @@ local function setup(plan)
                             score.mob(s, child, #s.mobs + 1, child_goal, false, no_rew, true)
                             child:ListenForEvent("goinghome", function()
                                 local row = s.by_id[child.GUID]
-                                if row then row.dead = true end
+                                if row and not row.dead then
+                                    row.dead = true
+                                    -- Reverse unconverted partial damage credit so poking and
+                                    -- retreating spiders yields exact 0 net shaping reward.
+                                    if row.credited_dmg and row.credited_dmg > 0 then
+                                        s.damage = s.damage - row.credited_dmg
+                                        if row.from_den_child then
+                                            s.den_child_dmg = s.den_child_dmg - row.credited_dmg
+                                        end
+                                        row.credited_dmg = 0
+                                    end
+                                end
                             end)
-                            if child.sleepstatepending then
-                                OnEntityWake(child.GUID)
-                            end
                         end
                         return child
                     end
@@ -5065,21 +5176,58 @@ mod tests {
                 saw_t3_night = true;
             }
             if phase == "dusk" && !saw_t3_dusk {
-                // Step 85 RL steps (170 ticks > old 150-tick cutoff) and verify dusk persists.
-                for _ in 0..85 {
-                    let (_, done) = env.step(NativeAction::default()).unwrap();
-                    if done {
-                        break;
-                    }
-                }
-                let still_dusk: bool = env
-                    .sim
+                // Keep Wilson invulnerable so we can verify the exact 1800-tick dusk->night
+                // boundary and ambient drop without early combat death resetting the episode.
+                env.sim
                     .host()
                     .lua()
-                    .load("return TheWorld.state.isdusk == true")
-                    .eval()
+                    .load("local s=...; s.player.components.health:SetInvincible(true)")
+                    .call::<()>(&env.state)
                     .unwrap();
-                assert!(still_dusk, "evening spider den battle must remain in dusk past tick 150");
+                // Step 899 RL steps (1798 ticks): must remain dusk with dusk ambient illumination.
+                for _ in 0..899 {
+                    let (_, done) = env.step(NativeAction::default()).unwrap();
+                    assert!(!done, "controlled dusk episode must stay active before tick 1800");
+                }
+                let (dusk_before, amb_before): (bool, f32) = (
+                    env.sim
+                        .host()
+                        .lua()
+                        .load("return TheWorld.state.isdusk == true")
+                        .eval()
+                        .unwrap(),
+                    env.sim.host().state().borrow().lights.ambient_luminance(),
+                );
+                assert!(dusk_before, "evening spider den must remain dusk at tick 1798");
+                assert!(
+                    amb_before > 0.25,
+                    "dusk ambient illumination must remain >0.25 before tick 1800, got {amb_before}"
+                );
+                // Step 2 more RL steps (4 ticks -> tick 1802): must transition to night with 0 ambient.
+                for _ in 0..2 {
+                    let (_, done) = env.step(NativeAction::default()).unwrap();
+                    assert!(!done, "controlled dusk episode must survive tick 1800 transition");
+                }
+                let (night_after, amb_after): (bool, f32) = (
+                    env.sim
+                        .host()
+                        .lua()
+                        .load("return TheWorld.state.isnight == true")
+                        .eval()
+                        .unwrap(),
+                    env.sim.host().state().borrow().lights.ambient_luminance(),
+                );
+                assert!(night_after, "evening spider den must transition to night after tick 1800");
+                assert_eq!(
+                    amb_after, 0.0,
+                    "night ambient illumination must drop to 0.0 after tick 1800"
+                );
+                env.sim
+                    .host()
+                    .lua()
+                    .load("local s=...; s.player.components.health:SetInvincible(false)")
+                    .call::<()>(&env.state)
+                    .unwrap();
                 saw_t3_dusk = true;
             }
             if saw_t3_night && saw_t3_dusk {
@@ -5089,64 +5237,289 @@ mod tests {
         assert!(saw_t3_night, "expected T3 night draw");
         assert!(saw_t3_dusk, "expected T3 dusk draw");
 
-        // 3. Verify T3 den destruction drops spidereggsack + silk, does not falsely win while
-        // released spiders remain alive, and handles goinghome without deadlocking victory.
-        env.reset(Some(1)).unwrap();
-        let (has_eggsack, silk_count, premature_win, win_after_clear): (bool, u32, bool, bool) =
-            env.sim
+        // 3. Select a DAYTIME T3 draw so childreninside >= 9, then verify:
+        //    (a) single wake event per spawned child (F-004),
+        //    (b) repeated damage + GoHome reverses unconverted damage credit to 0 and keeps
+        //        the den's own 1.0 damage share intact (F-007),
+        //    (c) emergency warrior damage/kills give 0 shaping credit while still gating victory,
+        //    (d) den destruction drops spidereggsack + 6 silk, releases remaining children,
+        //        and production step() does NOT win until all released children die (F-006).
+        let mut day_seed = None;
+        for seed in 1u64..60 {
+            env.reset(Some(seed)).unwrap();
+            let (is_day, inside): (bool, u32) = env
+                .sim
                 .host()
                 .lua()
                 .load(
-                    r#"
-                    local s = ...
-                    local den = s.mobs[1].ent
-                    local cs = den.components.childspawner
-                    -- Spawn one investigator and return it home via TakeInChild to exercise goinghome.
-                    if cs.childreninside > 0 then
-                        local sp = cs:SpawnChild(nil, "spider", 2.0)
-                        if sp then cs:GoHome(sp) end
-                    end
-                    -- Destroy the den: remaining children must release and block premature victory.
-                    den.components.health:Kill()
-                    local eggsack, silk = false, 0
-                    for _, e in pairs(Ents) do
-                        if e:IsValid() then
-                            if e.prefab == "spidereggsack" then eggsack = true end
-                            if e.prefab == "silk" then silk = silk + 1 end
-                        end
-                    end
-                    local _, vic_before = ...
-                    local live_spiders = 0
-                    for _, row in ipairs(s.mobs) do
-                        if row.goal and not row.dead and row.ent:IsValid() then
-                            live_spiders = live_spiders + 1
-                        end
-                    end
-                    -- Kill all remaining released goal spiders and verify victory now triggers.
-                    for _, row in ipairs(s.mobs) do
-                        if row.goal and not row.dead and row.ent:IsValid() then
-                            row.ent.components.health:Kill()
-                        end
-                    end
-                    local all_dead = true
-                    for _, row in ipairs(s.mobs) do
-                        if row.goal and not row.dead then all_dead = false end
-                    end
-                    return eggsack, silk, (live_spiders == 0), all_dead
-                "#,
+                    "local s=...; local cs=s.mobs[1].ent.components.childspawner; return TheWorld.state.isday==true, cs.childreninside or 0",
                 )
                 .call(&env.state)
                 .unwrap();
+            if is_day && inside >= 9 {
+                day_seed = Some((seed, inside));
+                break;
+            }
+        }
+        let (_day_seed, initial_inside) = day_seed.expect("expected daytime T3 den draw");
+        // Verify repeated damage + GoHome yields exact 0 net damage and preserves den share,
+        // and verify single entitywake per runtime-spawned child.
+        let (wake_count, dmg_after_gohome, inside_after_gohome, emerg_dmg, emerg_kills): (
+            u32,
+            f32,
+            u32,
+            f32,
+            u32,
+        ) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local den = s.mobs[1].ent
+                local cs = den.components.childspawner
+                local orig_wake = OnEntityWake
+                local wakes = {}
+                OnEntityWake = function(guid)
+                    wakes[guid] = (wakes[guid] or 0) + 1
+                    return orig_wake(guid)
+                end
+                local dx, _, dz = den.Transform:GetWorldPosition()
+                local sp = assert(cs:SpawnChild(nil, "spider", 2.0), "daytime spawn must succeed")
+                local sp_guid = sp.GUID
+                -- Repeatedly damage spiders outside summon range and return them home:
+                -- credit must unwind back to 0 without triggering SpawnDefenders.
+                sp.Transform:SetPosition(dx + 22.0, 0, dz)
+                sp.components.combat:GetAttacked(s.player, 50)
+                assert(s.damage > 0.4, "expected positive damage credit before GoHome")
+                cs:GoHome(sp)
+                for _ = 1, 3 do
+                    local sp2 = assert(cs:SpawnChild(nil, "spider", 2.0))
+                    sp2.Transform:SetPosition(dx + 22.0, 0, dz)
+                    sp2.components.combat:GetAttacked(s.player, 60)
+                    cs:GoHome(sp2)
+                end
+                local dmg_after = s.damage
+                local inside_after = cs.childreninside
+                -- Emergency warrior must award 0 damage and 0 kills.
+                local ew = assert(cs:TrySpawnEmergencyChild(s.player), "expected emergency warrior")
+                ew.components.combat:GetAttacked(s.player, ew.components.health.maxhealth + 10)
+                local e_dmg, e_kills = s.damage, s.kills
+                OnEntityWake = orig_wake
+                return wakes[sp_guid] or 0, dmg_after, inside_after, e_dmg, e_kills
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert_eq!(
+            wake_count, 0,
+            "DoSpawnChild must not fire direct Lua OnEntityWake before host wake pass (F-004)"
+        );
+        assert!(
+            dmg_after_gohome.abs() < 1e-5,
+            "goinghome must reverse unconverted damage credit to 0, got {dmg_after_gohome}"
+        );
+        assert_eq!(
+            inside_after_gohome, initial_inside,
+            "GoHome must restore childreninside count"
+        );
+        assert!(
+            emerg_dmg.abs() < 1e-5 && emerg_kills == 0,
+            "emergency warrior must earn 0 damage/kill shaping: dmg={emerg_dmg}, kills={emerg_kills}"
+        );
+
+        // Verify a runtime-spawned spider receives exactly one host-driven entitywake on step().
+        let spawned_guid: u32 = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local cs = s.mobs[1].ent.components.childspawner
+                local sp = assert(cs:SpawnChild(nil, "spider", 2.5))
+                s._wake_cnt = 0
+                sp:ListenForEvent("entitywake", function() s._wake_cnt = s._wake_cnt + 1 end)
+                return sp.GUID
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert_ne!(spawned_guid, 0);
+        let (_, done_mid) = env.step(NativeAction::default()).unwrap();
+        assert!(!done_mid);
+        let runtime_wakes: u32 = env
+            .sim
+            .host()
+            .lua()
+            .load("local s=...; return s._wake_cnt")
+            .call(&env.state)
+            .unwrap();
+        assert_eq!(
+            runtime_wakes, 1,
+            "runtime-spawned spider must receive exactly one host entitywake"
+        );
+
+        // Destroy the den: must drop spidereggsack + >=6 silk, release all remaining children,
+        // award the den's own 1.0 damage credit, and NOT trigger production victory yet.
+        let (has_eggsack, silk_count, live_released, den_dmg_credit): (bool, u32, u32, f32) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local den = s.mobs[1].ent
+                -- Hit the T3 den with realistic multi-hit damage so OnHit -> SpawnDefenders
+                -- drains childreninside across swings before the killing blow, matching DST.
+                den.components.combat:GetAttacked(s.player, 200)
+                den.components.combat:GetAttacked(s.player, 200)
+                den.components.combat:GetAttacked(s.player, den.components.health.maxhealth)
+                local eggsack, silk = false, 0
+                for _, e in pairs(Ents) do
+                    if e:IsValid() then
+                        if e.prefab == "spidereggsack" then eggsack = true end
+                        if e.prefab == "silk" then silk = silk + 1 end
+                    end
+                end
+                local live = 0
+                for _, row in ipairs(s.mobs) do
+                    if row.goal and not row.dead and row.ent:IsValid() then
+                        live = live + 1
+                    end
+                end
+                return eggsack, silk, live, s.damage
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
         assert!(has_eggsack, "destroying T3 spiderden must drop spidereggsack");
         assert!(silk_count >= 6, "destroying T3 spiderden must drop 6 silk");
         assert!(
-            !premature_win,
-            "destroying T3 den with spiders remaining must not trigger premature victory"
+            live_released >= initial_inside,
+            "destroying T3 den must release all remaining spiders ({live_released} < {initial_inside})"
         );
         assert!(
-            win_after_clear,
-            "killing all released spiders after goinghome must complete victory without deadlock"
+            (den_dmg_credit - 1.0).abs() < 1e-4,
+            "den must retain its own full 1.0 damage budget independent of child GoHome cycles, got {den_dmg_credit}"
         );
+        // Step through production Reward::update: must NOT declare victory while spiders live.
+        let (_, done_before_clear) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            !done_before_clear,
+            "production Reward::update must not declare victory while released spiders live"
+        );
+        // Kill every remaining released goal spider and verify production step() reports Victory!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, row in ipairs(s.mobs) do
+                    if row.goal and not row.dead and row.ent:IsValid() then
+                        row.ent.components.health:Kill()
+                    end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_after_clear) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            done_after_clear,
+            "production step() must finish once den and all released spiders are dead"
+        );
+        assert_eq!(
+            env.last_terminal_outcome(),
+            Some(TerminalOutcome::Victory),
+            "production outcome must be Victory after clearing den and all children (even after GoHome)"
+        );
+
+        // 4. Verify OwS2SpiderPackDen bystander-den penalty/zero-reward AND pack-to-den summon
+        //    range invariant (F-005), including across the real local val.bin arena bank!
+        Arc::get_mut(&mut env.assets).unwrap().mix = vec![Scenario::OwS2SpiderPackDen];
+        env.reset(Some(5)).unwrap();
+        let (by_hits, by_dmg, by_kills): (u32, f32, u32) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local den = nil
+                for _, row in ipairs(s.mobs) do
+                    if row.bystander and row.ent.prefab == "spiderden" then den = row.ent; break end
+                end
+                assert(den ~= nil, "OwS2SpiderPackDen must register bystander spiderden")
+                den.components.combat:GetAttacked(s.player, 34)
+                return s.bystander_hits, s.damage, s.kills
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert_eq!(by_hits, 1, "hitting bystander den must increment bystander_hits");
+        assert!(
+            by_dmg.abs() < 1e-5 && by_kills == 0,
+            "hitting bystander den must earn 0 damage/kills: dmg={by_dmg}, kills={by_kills}"
+        );
+
+        let val_bank =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../.local/combat_arenas/val.bin");
+        if val_bank.exists() {
+            let cfg = PoolOptions {
+                real_lua: true,
+                scenario: 1,
+                seed: 1,
+                num_envs: 1,
+                shard: Some("overworld".into()),
+                scenario_mix: Some(vec!["ow_s2_spider_pack_den".into()]),
+                arena_bank_path: Some(val_bank.to_string_lossy().into_owned()),
+                ..PoolOptions::default()
+            };
+            let bank_assets = RealLuaAssets::new(cfg, env.assets.scripts.clone()).unwrap();
+            let mut bank_env = RealLuaEnv::new(bank_assets, 0).unwrap();
+            for seed in 1u64..=30 {
+                bank_env.reset(Some(seed)).unwrap();
+                let (max_dist, summon_r, on_creep): (f32, f32, bool) = bank_env
+                    .sim
+                    .host()
+                    .lua()
+                    .load(
+                        r#"
+                        local s = ...
+                        local den = nil
+                        for _, row in ipairs(s.mobs) do
+                            if row.bystander and row.ent.prefab == "spiderden" then den = row.ent; break end
+                        end
+                        assert(den ~= nil, "missing pack-den")
+                        local dx0, _, dz0 = den.Transform:GetWorldPosition()
+                        local px, _, pz = s.player.Transform:GetWorldPosition()
+                        local max_d = 0
+                        for _, row in ipairs(s.mobs) do
+                            if row.goal and not row.bystander then
+                                local x, _, z = row.ent.Transform:GetWorldPosition()
+                                local d = math.sqrt((x - dx0)^2 + (z - dz0)^2)
+                                if d > max_d then max_d = d end
+                            end
+                        end
+                        local r = TheWorld.state.isspring and (12.0 * 1.33) or 12.0
+                        return max_d, r, TheWorld.GroundCreep:OnCreep(px, 0, pz) == true
+                    "#,
+                    )
+                    .call(&bank_env.state)
+                    .unwrap();
+                assert!(
+                    !on_creep,
+                    "seed {seed}: Wilson must spawn off 9u web in val.bin pack-den"
+                );
+                assert!(
+                    max_dist < summon_r,
+                    "seed {seed}: every pack spider must start inside warrior summon radius ({max_dist:.2}u < {summon_r:.2}u)"
+                );
+            }
+        }
     }
 
     #[test]
