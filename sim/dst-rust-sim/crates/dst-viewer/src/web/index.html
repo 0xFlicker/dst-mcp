@@ -497,24 +497,33 @@
     207:'ocean_hazardous', 208:'ocean_waterlog'
   };
 
-  async function loadGround() {
+  const groundLoads = new Map();
+  const ground = new Map();
+  async function loadGround(ids) {
     const tiles = state.manifest.tiles || {};
-    state.ground = new Map();
-    await Promise.all(
-      [...new Set(state.terrain.tiles.concat(state.diffTerrain?.tiles || []))].map(async (id) => {
-        const name = groundNames[id];
-        const path = tiles[name] || tiles['noise_' + name] || tiles[id];
-        if (!path) return;
-        const img = new Image();
-        img.src = '/assets/' + path;
-        try {
-          await img.decode();
-          state.ground.set(id, img);
-        } catch (error) {
-          console.warn('Using fallback turf for', name, error);
-        }
-      })
-    );
+    await Promise.all([...new Set(ids)].map(id => {
+      if (groundLoads.has(id)) return groundLoads.get(id);
+      const name = groundNames[id];
+      const path = tiles[name] || tiles['noise_' + name] || tiles[id];
+      if (!path) return;
+      const img = new Image();
+      img.src = '/assets/' + path;
+      const ready = img.decode().then(() => ground.set(id, img)).catch(error => {
+        console.warn('Using fallback turf for', name, error);
+      });
+      groundLoads.set(id, ready);
+      return ready;
+    }));
+  }
+
+  function groundStyle(ctx, patterns, id, tx, ty, size, x = 0, y = 0) {
+    const img = ground.get(id);
+    if (patterns.has(id)) return patterns.get(id);
+    const pattern = img && ctx.createPattern(img, 'repeat');
+    if (!pattern) return id === 12 && (tx + ty) % 2 ? '#524f48' : tileColor(id);
+    pattern.setTransform(new DOMMatrix().translate(x, y).scale(size / img.width, size / img.height));
+    patterns.set(id, pattern);
+    return pattern;
   }
 
   function buildStaticTerrainCache(tr) {
@@ -587,16 +596,10 @@
         pxPerUnit: cellPx / ts,
       };
       const patterns = new Map();
-      for (const [id, img] of state.ground) {
-        const pattern = c.createPattern(img, 'repeat');
-        if (!pattern) continue;
-        pattern.setTransform(new DOMMatrix().scale(cellPx / img.width, cellPx / img.height));
-        patterns.set(id, pattern);
-      }
       for (let ty = 0; ty < h; ty++) {
         for (let tx = 0; tx < w; tx++) {
           const tid = tr.tiles[ty * w + tx];
-          c.fillStyle = patterns.get(tid) || (tid === 12 && (tx + ty) % 2 ? '#524f48' : tileColor(tid));
+          c.fillStyle = groundStyle(c, patterns, tid, tx, ty, cellPx);
           c.fillRect(tx * cellPx, (h - 1 - ty) * cellPx, cellPx, cellPx);
         }
       }
@@ -968,9 +971,10 @@
       const ts = tr.tile_scale || 4.0;
       const halfW = (tr.width * ts) / 2, halfH = (tr.height * ts) / 2;
       const cellW = ts * state.cam.scale + 0.5;
+      const patterns = new Map();
       for (const td of tileEdits) {
         const [sx, sy] = worldToScreen(canvas, td.tx * ts - halfW, (td.ty + 1) * ts - halfH);
-        ctx.fillStyle = tileColor(td.new_tile);
+        ctx.fillStyle = groundStyle(ctx, patterns, td.new_tile, td.tx, td.ty, cellW - 0.5, sx, sy);
         ctx.fillRect(sx, sy, cellW, cellW);
       }
     }
@@ -1545,7 +1549,7 @@
             : (rl?.charlie_timer_ticks == null ? '≈' : '') + remaining + 't left';
     $('vitals').innerHTML =
       bar('Temperature', fmtNum(p.temperature, 1) + ' °C', (p.temperature + 20) / 100, '#ffae67') +
-      bar('Wetness', fmtNum(p.moisture, 1) + '%', p.moisture / 100, '#67c8e9') +
+      bar('Wetness', fmtNum(p.moisture * 100, 1) + '%', clamp(p.moisture), '#67c8e9') +
       bar(
         'Charlie · ' + (dark ?? '—') + (capped ? '+' : '') + 't dark',
         timer,
@@ -1914,7 +1918,11 @@
     if (state.inflight.has(key)) return state.inflight.get(key);
     const q = buildFrameUrl(tick, diffOffset);
     const promise = apiJson(q)
-      .then((data) => {
+      .then(async (data) => {
+        for (const edits of [data.cumulative_tile_deltas, data.diff_cumulative_tile_deltas,
+                             data.frame?.tile_deltas, data.diff_frame?.tile_deltas]) {
+          if (edits?.length) await loadGround(edits.map(td => td.new_tile));
+        }
         if (state.frameCache.size > 400) {
           const firstKey = state.frameCache.keys().next().value;
           state.frameCache.delete(firstKey);
@@ -2313,7 +2321,7 @@
     state.events = (evResp.events || []).sort((a,b)=>a.tick-b.tick);
     populateEvents();
 
-    await loadGround();
+    await loadGround(state.terrain.tiles.concat(state.diffTerrain?.tiles || []));
     buildStaticTerrainCache(state.terrain);
     buildStaticTerrainCache(state.diffTerrain);
     state.staticBounds = state.terrain.bounds;

@@ -1,5 +1,5 @@
 //! One private, staged replay. Only client tensors cross the actor boundary.
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 
 use super::*;
@@ -45,6 +45,52 @@ struct Response {
     verb_probs: [f32; 9],
 }
 
+const MAX_REPLY: u64 = 64 * 1024;
+
+fn read_reply(input: &mut impl BufRead) -> io::Result<Response> {
+    let mut line = String::new();
+    let n = input.take(MAX_REPLY + 1).read_line(&mut line)?;
+    if n as u64 > MAX_REPLY {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "policy reply exceeds 64 KiB",
+        ));
+    }
+    if !line.ends_with('\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "policy disconnected",
+        ));
+    }
+    Ok(serde_json::from_str(&line)?)
+}
+
+fn publish_pair(stage: StagedReplay, side: StagedReplay) -> Result<(), RlError> {
+    let replay = stage.publish()?;
+    if let Err(error) = side.publish() {
+        if let Err(cleanup) = std::fs::remove_file(&replay) {
+            return Err(RlError::Pool(format!(
+                "{error}; failed to remove {}: {cleanup}",
+                replay.display()
+            )));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn terminal_outcome(reward: f32, mode: TaskMode, scenario: Scenario) -> &'static str {
+    if reward <= -2.2 {
+        "death"
+    } else if reward >= 2.2 {
+        "victory"
+    } else if mode == TaskMode::ForageSurvive && scenario != LcWantedLootScavenge {
+        "survived"
+    } else {
+        "timeout"
+    }
+}
+
 impl RecordPolicy {
     pub fn run(self) -> Result<(), Box<dyn std::error::Error>> {
         if self.replay.extension().and_then(|s| s.to_str()) != Some("dstreplay") {
@@ -67,6 +113,9 @@ impl RecordPolicy {
         let scripts = Arc::new(ScriptsArchive::load_zip(&self.scripts_zip)?);
         let assets = RealLuaAssets::new(options, scripts)?;
         let mut env = RealLuaEnv::new(assets, 0)?;
+        if env.ticks_per_step() != 2 {
+            return Err("record-policy requires exactly two ticks per step".into());
+        }
         let latency = env.rpc.config();
         let meta = ReplayMetadata {
             label: self.scenario.clone(),
@@ -104,7 +153,7 @@ impl RecordPolicy {
             "checkpoint_step":self.checkpoint_step,"policy_kind":"deterministic",
             "rtt_ms":latency.rtt_mean_ms,"obs_delay_ticks":latency.obs_delay_ticks})
         )?;
-        let mut input = io::stdin().lock().lines();
+        let mut input = io::stdin().lock();
         let mut output = io::stdout().lock();
         let mut total = 0.0_f64;
         let mut outcome = "truncated";
@@ -118,8 +167,7 @@ impl RecordPolicy {
                 "obs":encoded.obs,"ids":encoded.ids,"masks":encoded.masks})
             )?;
             output.flush()?;
-            let reply: Response =
-                serde_json::from_str(&input.next().ok_or("policy disconnected")??)?;
+            let reply = read_reply(&mut input)?;
             let action = reply.action;
             let mut row = decision(&env.rpc, env.steps, tick, env.view(), action);
             env.sim
@@ -156,15 +204,7 @@ impl RecordPolicy {
             }
             writeln!(log, "{row}")?;
             if done {
-                outcome = if reward <= -2.2 {
-                    "death"
-                } else if reward >= 2.2 {
-                    "victory"
-                } else if env.task.mode == TaskMode::ForageSurvive {
-                    "survived"
-                } else {
-                    "timeout"
-                };
+                outcome = terminal_outcome(reward, env.task.mode, env.scenario);
                 break;
             }
         }
@@ -182,8 +222,7 @@ impl RecordPolicy {
             reader.frame_by_index(i)?;
         }
         drop(reader);
-        side.publish()?;
-        stage.publish()?;
+        publish_pair(stage, side)?;
         writeln!(
             output,
             "{}",
@@ -191,5 +230,48 @@ impl RecordPolicy {
             "outcome":outcome,"pass":pass,"replay":self.replay,"telemetry":telemetry})
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unfinished_scavenging_is_not_survival() {
+        assert_eq!(
+            terminal_outcome(-0.101, TaskMode::ForageSurvive, LcWantedLootScavenge),
+            "timeout"
+        );
+    }
+
+    #[test]
+    fn policy_reply_stops_at_limit_without_newline() {
+        let mut input = io::Cursor::new(vec![b'x'; 100_000]);
+        let err = read_reply(&mut input).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(input.position(), MAX_REPLY + 1);
+    }
+
+    #[test]
+    fn failed_publication_leaves_only_the_conflicting_file() {
+        let path =
+            std::env::temp_dir().join(format!("record-pair-{}.dstreplay", std::process::id()));
+        let side = path.with_extension("rl.jsonl");
+        for conflict in [&path, &side] {
+            let a = StagedReplay::create(path.clone(), &[]).unwrap();
+            let b = StagedReplay::create(side.clone(), &[]).unwrap();
+            for stage in [&a, &b] {
+                std::fs::write(stage.staged_path(), "new").unwrap();
+            }
+            std::fs::File::create_new(conflict)
+                .unwrap()
+                .write_all(b"original")
+                .unwrap();
+            assert!(publish_pair(a, b).is_err());
+            assert_eq!(std::fs::read(conflict).unwrap(), b"original");
+            std::fs::remove_file(conflict).unwrap();
+            assert!(!path.exists() && !side.exists());
+        }
     }
 }

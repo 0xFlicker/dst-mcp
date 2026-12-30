@@ -204,6 +204,26 @@ fn sidecar(path: &Path) -> Result<Option<PathBuf>, ViewerError> {
     }
 }
 
+const MAX_SIDECAR: u64 = 64 * 1024 * 1024;
+const MAX_ROW: u64 = 256 * 1024;
+const MAX_STEPS: usize = 100_000;
+const MAX_ASSET: u64 = 16 * 1024 * 1024;
+
+fn read_asset(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let too_large = || std::io::Error::new(ErrorKind::InvalidData, "asset exceeds 16 MiB");
+    if size > MAX_ASSET {
+        return Err(too_large());
+    }
+    let mut body = Vec::with_capacity(size as usize);
+    file.take(MAX_ASSET + 1).read_to_end(&mut body)?;
+    if body.len() as u64 > MAX_ASSET {
+        return Err(too_large());
+    }
+    Ok(body)
+}
+
 impl Telemetry {
     fn load(replay: Option<&Path>, explicit: Option<PathBuf>) -> Result<Self, ViewerError> {
         let mut out = Self::default();
@@ -217,11 +237,31 @@ impl Telemetry {
             }
             _ => return Ok(out),
         };
-        let reader = BufReader::new(fs::File::open(&path)?);
-        for (i, line) in reader.lines().enumerate() {
-            let line = line?;
+        let file = fs::File::open(&path)?;
+        if file.metadata()?.len() > MAX_SIDECAR {
+            return Err(invalid("telemetry exceeds 64 MiB"));
+        }
+        let mut reader = BufReader::new(file.take(MAX_SIDECAR + 1));
+        let mut line = String::new();
+        let mut bytes = 0;
+        for i in 0.. {
+            line.clear();
+            let n = (&mut reader).take(MAX_ROW + 1).read_line(&mut line)? as u64;
+            if n == 0 {
+                break;
+            }
+            bytes += n;
+            if bytes > MAX_SIDECAR {
+                return Err(invalid("telemetry exceeds 64 MiB"));
+            }
+            if n > MAX_ROW {
+                return Err(invalid("telemetry line exceeds 256 KiB"));
+            }
             if line.trim().is_empty() {
                 continue;
+            }
+            if out.steps.len() >= MAX_STEPS {
+                return Err(invalid("too many telemetry steps"));
             }
             let err = |e: serde_json::Error| invalid(format!("telemetry line {}: {e}", i + 1));
             let row: serde_json::Value = serde_json::from_str(&line).map_err(err)?;
@@ -638,8 +678,13 @@ impl HttpResponse {
 
     fn write_to<W: Write>(&self, stream: &mut W, keep_alive: bool) -> std::io::Result<()> {
         let conn = if keep_alive { "keep-alive" } else { "close" };
+        let csp = if self.content_type.starts_with("text/html") {
+            "Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'\r\n"
+        } else {
+            ""
+        };
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: {}\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: {}\r\nX-Content-Type-Options: nosniff\r\n{csp}Connection: {}\r\n\r\n",
             self.status,
             self.reason,
             self.content_type,
@@ -680,7 +725,7 @@ fn handle_request(
     if method == "POST" && path == "/api/select" {
         if headers
             .get("origin")
-            .is_some_and(|o| !o.eq_ignore_ascii_case(&format!("http://{}", headers["host"])))
+            .is_none_or(|o| !o.eq_ignore_ascii_case(&format!("http://{}", headers["host"])))
             || headers
                 .get("sec-fetch-site")
                 .is_some_and(|s| s != "same-origin")
@@ -1078,10 +1123,16 @@ fn handle_request(
             let st = state.lock().unwrap();
             if let Some(dir) = &st.assets_dir {
                 let mpath = dir.join("manifest.json");
-                if let Ok(bytes) = fs::read(&mpath) {
-                    if let Ok(mut manifest) = serde_json::from_slice::<AssetManifest>(&bytes) {
-                        manifest.available = true;
-                        return HttpResponse::ok_json(&manifest);
+                match read_asset(&mpath) {
+                    Err(e) if e.kind() == ErrorKind::InvalidData => {
+                        return HttpResponse::error(400, "Bad Request", &e.to_string())
+                    }
+                    Err(_) => (),
+                    Ok(bytes) => {
+                        if let Ok(mut manifest) = serde_json::from_slice::<AssetManifest>(&bytes) {
+                            manifest.available = true;
+                            return HttpResponse::ok_json(&manifest);
+                        }
                     }
                 }
             }
@@ -1110,7 +1161,7 @@ fn handle_request(
                 return HttpResponse::error(404, "Not Found", "assets directory not configured");
             };
             match resolve_sandboxed_asset(&dir, rel) {
-                Ok(full_path) => match fs::read(&full_path) {
+                Ok(full_path) => match read_asset(&full_path) {
                     Ok(body) => HttpResponse {
                         status: 200,
                         reason: "OK",
@@ -1118,6 +1169,9 @@ fn handle_request(
                         cache_control: "public, max-age=3600",
                         body,
                     },
+                    Err(e) if e.kind() == ErrorKind::InvalidData => {
+                        HttpResponse::error(400, "Bad Request", &e.to_string())
+                    }
                     Err(_) => HttpResponse::error(404, "Not Found", "asset unreadable"),
                 },
                 Err(AssetPathError::Forbidden) => {

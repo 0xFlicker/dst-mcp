@@ -1091,6 +1091,10 @@ mod tests {
         );
         let html = include_str!("web/index.html");
         for pair in [
+            "fmtNum(p.moisture * 100, 1) + '%', clamp(p.moisture)",
+            "await loadGround(edits.map(td => td.new_tile))",
+            "groundStyle(ctx, patterns, td.new_tile",
+            "groundStyle(c, patterns, tid",
             "11:'carpet'",
             "12:'checker'",
             "id >= 151 && id <= 163",
@@ -1167,6 +1171,42 @@ mod tests {
     }
 
     #[test]
+    fn gallery_rejects_oversized_telemetry_and_assets() {
+        let dir = unique_tmp("limits");
+        std::fs::create_dir(&dir).unwrap();
+        generate_test_replay(&dir.join("a.dstreplay"), 0.0);
+        let srv = ViewerServer::bind_gallery(dir.clone(), 0, Some(dir.clone())).unwrap();
+        let headers = "Host: localhost\r\nOrigin: http://localhost";
+        let path = dir.join("a.rl.jsonl");
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(64 * 1024 * 1024 + 1)
+            .unwrap();
+        assert_eq!(select(&srv, "primary=a.dstreplay", headers), 400);
+        std::fs::write(&path, vec![b' '; 256 * 1024 + 1]).unwrap();
+        assert_eq!(select(&srv, "primary=a.dstreplay", headers), 400);
+        let mut rows = String::new();
+        for i in 0..=100_000 {
+            use std::fmt::Write;
+            writeln!(rows, r#"{{"tick":{i}}}"#).unwrap();
+        }
+        std::fs::write(&path, rows).unwrap();
+        assert_eq!(select(&srv, "primary=a.dstreplay", headers), 400);
+        std::fs::File::create(dir.join("manifest.json"))
+            .unwrap()
+            .set_len(16 * 1024 * 1024 + 1)
+            .unwrap();
+        for path in ["/api/assets/manifest", "/assets/manifest.json"] {
+            assert_eq!(dispatch_get(&srv, path, "localhost").0, 400);
+        }
+        let html = srv.dispatch_raw_http(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(String::from_utf8(html)
+            .unwrap()
+            .contains("Content-Security-Policy: default-src 'self'"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn gallery_rejects_traversal_and_cross_origin_then_swaps_both_readers() {
         let dir = unique_tmp("gallery");
         let root = dir.join("runs");
@@ -1206,6 +1246,7 @@ mod tests {
         }
         for headers in [
             "Host: evil.test",
+            "Host: localhost",
             "Host: localhost\r\nOrigin: http://localhost:8123",
             "Host: localhost\r\nSec-Fetch-Site: cross-site",
             "Host: localhost\r\nOrigin: null",

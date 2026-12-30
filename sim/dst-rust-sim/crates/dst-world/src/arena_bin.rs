@@ -168,6 +168,13 @@ impl CombatArenaBank {
             LittleEndian::read_u64_into(&r[576..1088], &mut road_grid);
             LittleEndian::read_u64_into(&r[1088..1600], &mut web_grid);
 
+            if u32::from(r[4]) != split {
+                return Err(WorldError::ArenaBin(format!(
+                    "arena {} split {} differs from bank split {split}",
+                    arenas.len(),
+                    r[4]
+                )));
+            }
             arenas.push(ArenaRecord {
                 id: LittleEndian::read_u32(&r[0..4]),
                 split: r[4],
@@ -281,6 +288,36 @@ impl CombatArenaBank {
         &self.spawns[start.min(end)..end]
     }
 
+    fn mask(rec: &ArenaRecord) -> SubtileArenaMask {
+        SubtileArenaMask {
+            origin_x: rec.origin_x,
+            origin_z: rec.origin_z,
+            grid_res: rec.grid_res,
+            dim: 64,
+            passable_grid: rec.passable_grid,
+            road_grid: rec.road_grid,
+            web_grid: rec.web_grid,
+        }
+    }
+
+    /// Select a player or general anchor with room for Wilson's 0.5-unit capsule.
+    pub fn player_spawn(&self, rec: &ArenaRecord) -> Result<Vec3, WorldError> {
+        let mask = Self::mask(rec);
+        self.spawns_for(rec)
+            .iter()
+            .find(|s| {
+                matches!(s.role, 0 | 2)
+                    && mask.is_passable(s.x, s.z)
+                    && self.obstacles_for(rec).iter().all(|o| {
+                        (s.x - o.x).powi(2) + (s.z - o.z).powi(2) >= (o.radius + 0.5).powi(2)
+                    })
+            })
+            .map(|s| Vec3::new(s.x, 0.0, s.z))
+            .ok_or_else(|| {
+                WorldError::ArenaBin(format!("arena {} has no clear player anchor", rec.id))
+            })
+    }
+
     /// Hydrates arena `arena_index` into a playable `24x24`-tile (`96x96u`) [`LoadedWorld`] with
     /// exact 1.0u `SubtileArenaMask` passability/road/web grids and typed DST prefab entities.
     pub fn hydrate_arena(&self, arena_index: usize, seed: u64) -> Result<LoadedWorld, WorldError> {
@@ -302,15 +339,8 @@ impl CombatArenaBank {
 
         // 24x24 tiles = 96x96u centered around (0, 0), comfortably enclosing the 64x64u arena.
         let mut map = WorldMap::new(24, 24, world_tiles::IMPASSABLE);
-        let mask = SubtileArenaMask {
-            origin_x: rec.origin_x,
-            origin_z: rec.origin_z,
-            grid_res: rec.grid_res,
-            dim: 64,
-            passable_grid: rec.passable_grid,
-            road_grid: rec.road_grid,
-            web_grid: rec.web_grid,
-        };
+        let mask = Self::mask(rec);
+        let spawn_pos = self.player_spawn(rec)?;
         // Populate underlying coarse 4x4 terrain tiles from the 1.0u passable_grid for visual parity.
         for ty in 0..24i32 {
             for tx in 0..24i32 {
@@ -333,7 +363,7 @@ impl CombatArenaBank {
         let topology = TopologyGraph::new();
         let mut creep = GroundCreep::new(24, 24);
         let mut entities = Vec::new();
-        let mut synth_guid = 900_000u32;
+        let mut synth_guid = Guid::STATIC_BASE;
 
         for o in self.obstacles_for(rec) {
             entities.push(HydratedEntity {
@@ -388,16 +418,10 @@ impl CombatArenaBank {
         let spawns = self.spawns_for(rec);
         if spawns.len() != rec.spawn_cnt as usize {
             return Err(WorldError::ArenaBin(format!(
-                "arena {} references missing spawn anchors", rec.id
+                "arena {} references missing spawn anchors",
+                rec.id
             )));
         }
-        let spawn_pos = spawns
-            .iter()
-            .find(|s| s.role == 0 || s.role == 2)
-            .or_else(|| spawns.first())
-            .map(|s| Vec3::new(s.x, 0.0, s.z))
-            .unwrap_or(Vec3::ZERO);
-
         let mut loaded =
             LoadedWorld::from_parts(shard, map, roads, topology, creep, spawn_pos, entities);
         loaded.arena_spawns = spawns.to_vec();

@@ -7,6 +7,8 @@ use std::fmt;
 pub struct Guid(pub u32);
 
 impl Guid {
+    /// High bit reserved for static arena lights and creep circles.
+    pub const STATIC_BASE: u32 = 1 << 31;
     pub const INVALID: Self = Self(0);
 
     #[inline]
@@ -57,11 +59,12 @@ impl GuidGenerator {
         Self { next: 1 }
     }
 
-    /// Allocates the next unique monotonic [`Guid`]. Panics on u32 overflow.
+    /// Allocates the next unique monotonic [`Guid`]. Panics when dynamic IDs are exhausted.
     #[inline]
     pub fn alloc(&mut self) -> Guid {
         let g = self.next;
-        self.next = self.next.checked_add(1).expect("GUID counter overflow");
+        assert!(g < Guid::STATIC_BASE, "dynamic GUID range exhausted");
+        self.next += 1;
         Guid(g)
     }
 
