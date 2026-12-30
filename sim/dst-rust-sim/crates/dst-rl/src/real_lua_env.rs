@@ -2102,18 +2102,56 @@ mod tests {
         Arc::get_mut(&mut assets).unwrap().mix = vec![CvRuinsClockworkChasm];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         env.reset(Some(11)).unwrap();
+        // Advance 1 step so Drownable's DoTaskInTime(0) sets `enabled = true`.
+        env.step(NativeAction::default()).unwrap();
+        // Move Wilson onto an impassable cave void tile and trigger fall-in-void,
+        // verifying Drownable:OnFallInVoid -> Drownable:Teleport() returns him to passable ground.
         env.sim
             .host()
             .lua()
-            .load(r#"ThePlayer:PushEvent("onfallinvoid")"#)
+            .load(
+                r#"
+                TheWorld.Map:SetTile(0, 0, WORLD_TILES.INVALID)
+                local vx, _, vz = TheWorld.Map:GetTileCenterPoint(0, 0)
+                ThePlayer.Physics:Teleport(vx, 0, vz)
+                assert(ThePlayer.components.drownable:ShouldFallInVoid(), "expected void tile")
+                ThePlayer:PushEvent("onfallinvoid")
+            "#,
+            )
             .exec()
             .unwrap();
-        for _ in 0..80 {
+        let mut entered_fall = false;
+        let mut returned_to_land = false;
+        for _ in 0..100 {
             let (_r, done) = env.step(NativeAction::default()).unwrap();
+            let (in_fall, px, pz): (bool, f64, f64) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local x, _, z = ThePlayer.Transform:GetWorldPosition()
+                    local st = ThePlayer.sg and ThePlayer.sg.currentstate and ThePlayer.sg.currentstate.name or ""
+                    local f = st == "abyss_fall" or st == "abyss_drop" or (ThePlayer.sg ~= nil and ThePlayer.sg:HasStateTag("falling"))
+                    return f, x, z
+                "#,
+                )
+                .eval()
+                .unwrap();
+            entered_fall |= in_fall;
+            if entered_fall && px.hypot(pz) < 25.0 {
+                returned_to_land = true;
+                break;
+            }
             if done {
                 break;
             }
         }
+        assert!(entered_fall, "expected Wilson to enter abyss_fall over void");
+        assert!(
+            returned_to_land,
+            "expected Drownable:Teleport() to return Wilson onto arena ground"
+        );
         // Warm reset after fall/drown state must also stay error-free.
         env.reset(Some(12)).unwrap();
         env.step(NativeAction::default()).unwrap();
