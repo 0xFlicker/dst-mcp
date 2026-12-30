@@ -6,7 +6,7 @@ import argparse
 import itertools
 import json
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,8 +15,8 @@ import torch
 
 from . import INV_END, SELF_END
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
-from .env import (DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
-                  scenarios_for_shard, validate_actions, validate_masks)
+from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
+                  scenario_shard, scenarios_for_shard, validate_actions, validate_masks)
 from .model import configure_torch_fast, klei_hash, load_checkpoint, make_autocast, resolve_device
 from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
 
@@ -25,7 +25,7 @@ SIM_HORIZON = 900
 
 
 # RealLuaEnv uses ForageSurvive for wanted loot too. Only these tasks win on time.
-SURVIVAL = {"overworld_survival", "caves_survival", "surv_overworld_opening", "surv_caves_ruins"}
+SURVIVAL = set(SURVIVAL_SCENARIOS)
 
 
 def effective_ticks_per_step(pool_options: Mapping | None) -> int:
@@ -40,27 +40,33 @@ def resolve_effective_shard(shard: str, pool_options: Mapping | None) -> str:
     if shard not in ("overworld", "caves", "all"):
         raise ValueError(f"unknown shard {shard!r}")
     opts = pool_options or {}
-    if "shard" in opts:
+    if opts.get("shard") is not None:
         selected = opts["shard"]
         if selected not in ("overworld", "caves"):
             raise ValueError("pool shard must be overworld or caves")
         if shard not in ("all", selected):
             raise ValueError(f"pool shard {selected!r} conflicts with shard {shard!r}")
         shard = selected
-    mix = opts.get("scenario_mix") or ()
-    required = set()
-    for name in mix:
-        if name.startswith(("cv_", "surv_caves_", "boss_")) or name in ("caves_survival", "ancient_guardian"):
-            required.add("caves")
-        elif name.startswith(("ow_", "surv_overworld_")) or name in ("overworld_survival", "spider_combat"):
-            required.add("overworld")
-    if shard != "all" and required - {shard}:
-        raise ValueError(f"scenario_mix conflicts with shard {shard!r}")
-    if shard == "all" and mix and not required:
-        raise ValueError(
-            "cross-shard-only scenario_mix requires explicit shard ('overworld' or 'caves')"
-        )
-    return next(iter(required)) if len(required) == 1 else shard
+    mix = opts.get("scenario_mix")
+    if mix is not None:
+        if isinstance(mix, (str, bytes)) or not isinstance(mix, Sequence) or not (1 <= len(mix) <= 256):
+            raise ValueError("scenario_mix must be a sequence of 1..=256 scenario names")
+        required = set()
+        has_cross = False
+        for name in mix:
+            item_shard = scenario_shard(name)
+            if item_shard is None:
+                has_cross = True
+            else:
+                required.add(item_shard)
+        if shard != "all" and required - {shard}:
+            raise ValueError(f"scenario_mix conflicts with shard {shard!r}")
+        if shard == "all" and has_cross and len(required) != 1:
+            raise ValueError(
+                "cross-shard scenarios in scenario_mix require an unambiguous shard ('overworld' or 'caves')"
+            )
+        return next(iter(required)) if len(required) == 1 else shard
+    return shard
 
 
 def decode_terminal_outcome(code: int) -> str:
@@ -142,10 +148,15 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
     mix = opts.get("scenario_mix") if real_lua else None
     weights = None
     if real_lua and (mix or opts.get("shard")):
-        selected = opts.get("shard") or ("caves" if shard == "caves" else "overworld")
-        base = scenarios_for_shard(selected)[0]
         names = Counter(mix or []) if training else dict.fromkeys(mix or [])
         if not names or (training and len(names) > min(size, workers or size)):
+            if shard == "all":
+                raise ValueError(
+                    "mixed overworld and caves scenario_mix cannot collapse into a single "
+                    "native pool; provide enough environments and workers for separate pools"
+                )
+            selected = opts.get("shard") or shard
+            base = scenarios_for_shard(selected)[0]
             # The ABI doesn't identify a random draw. Default shard pools include both kinds.
             has_survival = not names or any(name in SURVIVAL for name in names)
             has_combat = not names or any(name not in SURVIVAL for name in names)
@@ -155,7 +166,15 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
             specs = [replace(base, name=f"{selected}_mix", combat=has_combat)]
             mix = None
         else:
-            specs = [replace(base, name=name, combat=name not in SURVIVAL) for name in names]
+            specs = []
+            for name in names:
+                item_shard = scenario_shard(name) or opts.get("shard") or shard
+                if item_shard not in ("overworld", "caves"):
+                    raise ValueError(
+                        f"cross-shard scenario {name!r} requires an unambiguous shard ('overworld' or 'caves')"
+                    )
+                base = scenarios_for_shard(item_shard)[0]
+                specs.append(replace(base, name=name, combat=name not in SURVIVAL))
             if training:
                 weights = list(names.values())
     count = len(specs)

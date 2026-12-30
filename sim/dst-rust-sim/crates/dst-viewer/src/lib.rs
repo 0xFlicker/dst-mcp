@@ -1864,6 +1864,163 @@ mod tests {
     }
 
     #[test]
+    fn decision_boundary_keeps_subtick_slots_and_telemetry_aligned() {
+        // Reproduces F-019: frames 1..=2 belong to decision 0 (tick=1) and frames 3..=4 belong
+        // to decision 1 (tick=3), with visible GUID->slot assignments changing across the boundary.
+        let root = unique_tmp("f019_boundary");
+        std::fs::create_dir_all(&root).unwrap();
+        let replay = root.join("trial.dstreplay");
+        let meta = ReplayMetadata {
+            recording_id: Some("rec-f019".into()),
+            ..Default::default()
+        };
+        let mut w = ReplayWriter::create(&replay, meta, ReplayStaticWorld::default()).unwrap();
+        let ent = |guid: u32, slot: Option<u8>| EntitySnap {
+            guid: Guid(guid),
+            prefab: "spider".into(),
+            slot,
+            ..Default::default()
+        };
+        let frames = [
+            (1u32, vec![ent(10, Some(0)), ent(20, Some(1))]),
+            // Sub-tick 2 of decision 0: Guid(30) appears without a slot yet; must NOT pick up
+            // decision 1's slot 1 and collide with Guid(20)'s slot 1.
+            (2u32, vec![ent(10, Some(0)), ent(20, Some(1)), ent(30, None)]),
+            // Decision 1: Guid(20) shifted to slot 0, Guid(30) took slot 1.
+            (3u32, vec![ent(20, Some(0)), ent(30, Some(1))]),
+            // Sub-tick 2 of decision 1 (unslotted legacy frame): recovers decision 1 slots cleanly.
+            (4u32, vec![ent(20, None), ent(30, None)]),
+        ];
+        for (tick, entities) in frames {
+            w.push_frame(&ReplayFrame {
+                tick,
+                sim_t: f64::from(tick) / 30.0,
+                entities,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        w.finish().unwrap();
+
+        let side = replay.with_extension("rl.jsonl");
+        let header = serde_json::json!({
+            "type": "header",
+            "schema": "dst_native_v1_telemetry",
+            "version": 1,
+            "ticks_per_step": 2,
+            "recording_id": "rec-f019"
+        });
+        let row0 = serde_json::json!({
+            "type": "step",
+            "step": 0,
+            "tick": 1,
+            "entities_obs": [{"guid": 10, "slot": 0}, {"guid": 20, "slot": 1}]
+        });
+        let row1 = serde_json::json!({
+            "type": "step",
+            "step": 1,
+            "tick": 3,
+            "entities_obs": [{"guid": 20, "slot": 0}, {"guid": 30, "slot": 1}]
+        });
+        std::fs::write(&side, format!("{header}\n{row0}\n{row1}\n")).unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: replay,
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        })
+        .unwrap();
+
+        for (tick, expected_step, expected_slots) in [
+            (1u32, 0u64, vec![(10u64, Some(0u64)), (20, Some(1))]),
+            (2u32, 0u64, vec![(10, Some(0)), (20, Some(1)), (30, None)]),
+            (3u32, 1u64, vec![(20, Some(0)), (30, Some(1))]),
+            (4u32, 1u64, vec![(20, Some(0)), (30, Some(1))]),
+        ] {
+            let (st, body) = dispatch_get(&srv, &format!("/api/frame?tick={tick}"), "127.0.0.1");
+            assert_eq!(st, 200, "tick {tick}: {}", String::from_utf8_lossy(&body));
+            let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["rl_telemetry"]["step"].as_u64(), Some(expected_step));
+            let got: Vec<(u64, Option<u64>)> = json["frame"]["entities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| (e["guid"].as_u64().unwrap(), e["slot"].as_u64()))
+                .collect();
+            assert_eq!(got, expected_slots, "tick {tick} slot mismatch");
+            let assigned: Vec<u64> = got.iter().filter_map(|(_, s)| *s).collect();
+            let unique: std::collections::BTreeSet<u64> = assigned.iter().copied().collect();
+            assert_eq!(assigned.len(), unique.len(), "tick {tick} duplicate slots");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_rejects_symlink_above_existing_dir_and_missing_leaf() {
+        use std::os::unix::fs::symlink;
+        let root = unique_tmp("f020_deep_link");
+        let src = root.join("data");
+        let outside = root.join("outside");
+        let existing = outside.join("existing");
+        std::fs::create_dir_all(src.join("levels/tiles")).unwrap();
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::write(
+            src.join("levels/tiles/grass.tex"),
+            build_synthetic_ktex(KtexPixelFormat::Dxt5, 4, 4, &[0; 16]),
+        )
+        .unwrap();
+        let linked = root.join("link");
+        symlink(&outside, &linked).unwrap();
+        let dest = linked.join("existing").join("textures");
+        assert!(dest.is_absolute());
+        let err = extract_dst_assets(&src, &dest).unwrap_err();
+        assert!(err.to_string().contains("symlink refused"), "{err}");
+        assert!(!existing.join("textures").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loose_tile_enumeration_fails_explicitly_on_excess_candidates_or_entries() {
+        let root = unique_tmp("f029_tile_budget");
+        let src = root.join("data");
+        let tiles = src.join("levels/tiles");
+        std::fs::create_dir_all(&tiles).unwrap();
+        let valid_tex = build_synthetic_ktex(KtexPixelFormat::Dxt5, 4, 4, &[0; 16]);
+        // Mix of 3 malformed .tex files + 2 valid .tex files = 5 candidates > max_sprites=3.
+        for i in 0..3 {
+            std::fs::write(tiles.join(format!("a_bad_{i}.tex")), b"NOTKTEX").unwrap();
+        }
+        for i in 0..2 {
+            std::fs::write(tiles.join(format!("z_good_{i}.tex")), &valid_tex).unwrap();
+        }
+        let err = ktex::extract_dst_assets_with_tile_limits(&src, &root.join("out_cand"), 3, 64)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("extraction tiles budget exceeded"),
+            "{err}"
+        );
+
+        // Excess non-matching directory entries must also fail explicitly rather than scanning unboundedly.
+        let src2 = root.join("data2");
+        let tiles2 = src2.join("levels/tiles");
+        std::fs::create_dir_all(&tiles2).unwrap();
+        for i in 0..5 {
+            std::fs::write(tiles2.join(format!("junk_{i}.txt")), b"x").unwrap();
+        }
+        std::fs::write(tiles2.join("good.tex"), &valid_tex).unwrap();
+        let err2 = ktex::extract_dst_assets_with_tile_limits(&src2, &root.join("out_dir"), 16, 4)
+            .unwrap_err();
+        assert!(
+            err2.to_string()
+                .contains("tiles directory entry budget exceeded"),
+            "{err2}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn viewer_html_eliminates_slot_flicker_and_wires_arena_turf_and_icons() {
         let html = include_str!("web/index.html");
         assert!(html.contains("const entSlot = ent.slot ?? obs?.slot ?? null;"));

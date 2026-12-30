@@ -2570,9 +2570,14 @@ where
         steps_run += 1;
 
         let rpcs = translate_native_action(&action, &obs)?;
-        let row = telemetry
-            .as_ref()
-            .map(|_| decision(&rpc_queue, steps_run - 1, cur_tick, &obs, action));
+        let row = telemetry.as_ref().map(|_| {
+            let mut row = decision(&rpc_queue, steps_run - 1, cur_tick, &obs, action);
+            // `sim.step_tick()` writes frames at `cur_tick + 1 ..= cur_tick + ticks_per_step`.
+            // Align telemetry timestamps with the first recorded frame of each decision interval
+            // while keeping pending RPC ETAs evaluated at the actual decision tick `cur_tick`.
+            row["tick"] = serde_json::json!(cur_tick + 1);
+            row
+        });
         let step_extras = if world.staged_replay.is_some() {
             Some(frame_extras(&obs, action)?)
         } else {
@@ -7267,7 +7272,8 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             );
         }
 
-        // Verify telemetry rows start at tick 1, 3, 5 (aligned with recorded frames) and match recording_id.
+        // Verify telemetry rows start at tick 1, 3, 5 (aligned with recorded frames) and match
+        // recording_id and every frame's recorded (guid, slot) assignments across sub-ticks.
         let side = std::fs::read_to_string(replay.with_extension("rl.jsonl")).unwrap();
         let mut lines = side.lines();
         let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
@@ -7275,10 +7281,43 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             header["recording_id"].as_str(),
             reader.meta().recording_id.as_deref()
         );
-        let ticks: Vec<u64> = lines
-            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["tick"].as_u64().unwrap())
+        let rows: Vec<serde_json::Value> = lines
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
             .collect();
-        assert_eq!(ticks, vec![0, 2, 4]);
+        let ticks: Vec<u64> = rows
+            .iter()
+            .map(|r| r["tick"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ticks, vec![1, 3, 5]);
+        for frame_tick in 1..=6u32 {
+            let covering = rows
+                .iter()
+                .rev()
+                .find(|r| r["tick"].as_u64().unwrap() <= u64::from(frame_tick))
+                .expect("every frame must have a covering telemetry row");
+            assert_eq!(covering["step"].as_u64().unwrap(), u64::from((frame_tick - 1) / 2));
+            let f = reader.frame_at(frame_tick).unwrap();
+            let frame_slots: std::collections::BTreeMap<u32, u8> = f
+                .entities
+                .iter()
+                .filter_map(|e| Some((e.guid.0, e.slot?)))
+                .collect();
+            let telem_slots: std::collections::BTreeMap<u32, u8> = covering["entities_obs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|o| {
+                    (
+                        o["guid"].as_u64().unwrap() as u32,
+                        o["slot"].as_u64().unwrap() as u8,
+                    )
+                })
+                .collect();
+            assert_eq!(
+                frame_slots, telem_slots,
+                "frame {frame_tick} entity slots must match its covering decision telemetry row"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

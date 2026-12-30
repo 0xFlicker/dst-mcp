@@ -484,9 +484,10 @@ fn native_trial_records_complete_ordered_sidecar_without_clobbering() {
     assert!(rows[2]["pending_rpcs"]
         .as_array()
         .is_some_and(|r| !r.is_empty()));
+    assert_eq!(reader.tick_range(), Some((1, 16)));
     let mut cumulative = 0.0;
     for (i, row) in rows[1..].iter().enumerate() {
-        assert_eq!(row["tick"], 2 * i);
+        assert_eq!(row["tick"], 2 * i + 1);
         assert_eq!(row["step"], i);
         assert_eq!(row["action"]["verb"], row["verb"]);
         assert_eq!(row["masks"]["verb_mask"], row["verb_mask"]);

@@ -648,6 +648,76 @@ class TrainingTests(unittest.TestCase):
                                      {"scenario_mix": ["boss_ancient_guardian", "lc_wanted_loot_scavenge"]})
         self.assertEqual([c.spec.shard for c in configs], ["caves", "caves"])
 
+    def test_real_lua_supplied_pool_resolves_option_shard_and_blocks_mismatch(self):
+        # F-009: DstNativePool(real_lua=True, options={"shard": "caves"}) must resolve its
+        # ScenarioSpec from the same options Rust uses, so _train rejects overworld mismatches.
+        cfg_caves = PoolConfig(2, real_lua=True, options={"shard": "caves"})
+        self.assertEqual((cfg_caves.spec.shard, cfg_caves.spec.name, cfg_caves.spec.scenario_id),
+                         ("caves", "caves_mix", 2))
+        cfg_named = PoolConfig(2, real_lua=True, options={"scenario_mix": ["ancient_guardian"]})
+        self.assertEqual((cfg_named.spec.shard, cfg_named.spec.name, cfg_named.spec.scenario_id),
+                         ("caves", "ancient_guardian", 2))
+        with self.assertRaisesRegex(ValueError, "conflicts with pool options shard"):
+            PoolConfig(2, SCENARIOS[1], real_lua=True, options={"shard": "caves"})
+        with self.assertRaisesRegex(ValueError, "cannot span both overworld and caves"):
+            PoolConfig(2, real_lua=True, options={"scenario_mix": ["spider_combat", "ancient_guardian"]})
+        with self.assertRaisesRegex(ValueError, "require real_lua=True"):
+            PoolConfig(2, real_lua=False, options={"shard": "caves"})
+
+        lib = ct.CDLL(str(library_path()))
+        outcomes_buf = (ct.c_uint8 * 4)(4, 4, 4, 4)
+        def create(raw):
+            opts = json.loads(raw)
+            return lib.dst_pool_create(opts["num_envs"], opts["scenario"], opts["seed"])
+        lib.dst_pool_create_with_config = Mock(side_effect=create)
+        lib.dst_pool_outcomes_ptr = Mock(return_value=ct.addressof(outcomes_buf))
+        with patch.object(ct, "CDLL", return_value=lib):
+            with DstNativePool(num_envs=2, real_lua=True, options={"shard": "caves"}) as caves_pool:
+                self.assertEqual([s.shard for s in caves_pool.scenarios], ["caves", "caves"])
+                with self.assertRaisesRegex(ValueError, "conflict with shard"):
+                    train_ppo(PPOConfig(shard="overworld", real_lua=True, num_envs=2, total_steps=4,
+                                        rollout_len=2, bptt_len=2, num_minibatches=1, ppo_epochs=1,
+                                        eval_steps=1, eval_episodes=1, device="cpu",
+                                        out_dir=self.root, model=SMALL),
+                              pool=caves_pool)
+
+    def test_mixed_shard_scenario_mix_preserves_all_and_rejects_single_pool_collapse(self):
+        # F-028: shard="all" with scenarios from both overworld and caves must give each lane its
+        # real shard, preserve effective_shard="all" in checkpoints, and never collapse into one pool.
+        mix = ["spider_combat", "ancient_guardian"]
+        train_cfgs = scenario_configs("all", 4, 42, True, {"scenario_mix": mix}, training=True)
+        self.assertEqual([(c.spec.name, c.spec.shard, c.spec.scenario_id) for c in train_cfgs],
+                         [("spider_combat", "overworld", 0), ("ancient_guardian", "caves", 2)])
+        val_cfgs = validation_configs("all", 2, 1000000, True, {"scenario_mix": mix})
+        self.assertEqual([(c.spec.name, c.spec.shard, c.spec.scenario_id) for c in val_cfgs],
+                         [("spider_combat", "overworld", 0), ("ancient_guardian", "caves", 2)])
+        with self.assertRaisesRegex(ValueError, "cannot collapse into a single native pool"):
+            scenario_configs("all", 4, 42, True, {"num_workers": 1, "scenario_mix": mix}, training=True)
+        with self.assertRaisesRegex(ValueError, "unambiguous shard"):
+            scenario_configs("all", 6, 42, True,
+                             {"scenario_mix": [*mix, "lc_wanted_loot_scavenge"]}, training=True)
+
+        cfg = PPOConfig(shard="all", real_lua=True, pool_options={"scenario_mix": mix},
+                        num_envs=4, total_steps=8, rollout_len=2, bptt_len=2, num_minibatches=1,
+                        ppo_epochs=1, eval_steps=1, eval_episodes=1, device="cpu",
+                        out_dir=self.root / "mixed_all", model=SMALL)
+        lib = ct.CDLL(str(library_path()))
+        outcomes_buf = (ct.c_uint8 * 8)(*([4] * 8))
+        def create(raw):
+            opts = json.loads(raw)
+            return lib.dst_pool_create(opts["num_envs"], opts["scenario"], opts["seed"])
+        lib.dst_pool_create_with_config = Mock(side_effect=create)
+        lib.dst_pool_outcomes_ptr = Mock(return_value=ct.addressof(outcomes_buf))
+        with patch.object(ct, "CDLL", return_value=lib), contextlib.redirect_stdout(io.StringIO()):
+            _, state = train_ppo(cfg)
+        self.assertEqual(state["shard"], "all")
+        self.assertEqual(load_checkpoint(cfg.out_dir / "latest.pt")[1]["shard"], "all")
+        report = json.loads((cfg.out_dir / "eval-000000008" / "report.json").read_text())
+        self.assertEqual(
+            {ep["scenario"] for ep in report["episodes"]},
+            {"overworld_survival", "spider_combat", "caves_survival", "ancient_guardian"},
+        )
+
     def test_resolved_checkpoint_shard_and_resume(self):
         cfg = PPOConfig(shard="all", real_lua=True, pool_options={"shard": "caves"},
                         num_envs=2, total_steps=4, rollout_len=2, bptt_len=2, num_minibatches=1,

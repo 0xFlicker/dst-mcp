@@ -15,7 +15,7 @@ import math
 import os
 import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -82,11 +82,71 @@ SCENARIOS = (
     ScenarioSpec(3, "ancient_guardian", "caves", True),
 )
 
+SURVIVAL_SCENARIOS = frozenset({
+    "overworld_survival", "caves_survival", "surv_overworld_opening", "surv_caves_ruins",
+})
+
+
+def scenario_shard(name: str) -> str | None:
+    if not isinstance(name, str) or not name:
+        raise ValueError(f"invalid scenario name {name!r}")
+    if name.startswith(("cv_", "surv_caves_", "boss_")) or name in ("caves_survival", "ancient_guardian"):
+        return "caves"
+    if name.startswith(("ow_", "surv_overworld_")) or name in ("overworld_survival", "spider_combat"):
+        return "overworld"
+    return None
+
 
 def scenarios_for_shard(shard: str) -> tuple[ScenarioSpec, ...]:
     if shard not in ("overworld", "caves", "all"):
         raise ValueError(f"unknown shard {shard!r}")
     return tuple(s for s in SCENARIOS if shard in ("all", s.shard))
+
+
+def _resolve_pool_spec(scenario: int | ScenarioSpec, real_lua: bool,
+                       options: Mapping[str, Any] | None) -> ScenarioSpec:
+    base = scenario if isinstance(scenario, ScenarioSpec) else SCENARIOS[scenario]
+    if not options:
+        return base
+    opt_shard = options.get("shard")
+    opt_mix = options.get("scenario_mix")
+    if not real_lua and (opt_shard is not None or opt_mix is not None):
+        raise ValueError("shard and scenario_mix pool options require real_lua=True")
+    if opt_shard is not None and opt_shard not in ("overworld", "caves"):
+        raise ValueError("pool shard must be overworld or caves")
+    mix_names: tuple[str, ...] = ()
+    required: set[str] = set()
+    if opt_mix is not None:
+        if isinstance(opt_mix, (str, bytes)) or not isinstance(opt_mix, Sequence) or not (1 <= len(opt_mix) <= 256):
+            raise ValueError("scenario_mix must be a sequence of 1..=256 scenario names")
+        mix_names = tuple(opt_mix)
+        required = {s for name in mix_names if (s := scenario_shard(name)) is not None}
+        if len(required) > 1:
+            raise ValueError("single native pool scenario_mix cannot span both overworld and caves")
+        if opt_shard is not None and required and required != {opt_shard}:
+            raise ValueError(f"scenario_mix conflicts with pool shard {opt_shard!r}")
+    inferred = opt_shard or (next(iter(required)) if required else None)
+    if isinstance(scenario, ScenarioSpec):
+        if inferred is not None and inferred != scenario.shard:
+            raise ValueError(
+                f"scenario {scenario.name!r} ({scenario.shard}) conflicts with pool options shard {inferred!r}"
+            )
+        return scenario
+    if not real_lua:
+        return base
+    resolved_shard = inferred or base.shard
+    if resolved_shard != base.shard:
+        base = scenarios_for_shard(resolved_shard)[0]
+    if mix_names:
+        unique = tuple(dict.fromkeys(mix_names))
+        if len(unique) == 1:
+            name = unique[0]
+            return replace(base, name=name, combat=name not in SURVIVAL_SCENARIOS)
+        return replace(base, name=f"{resolved_shard}_mix",
+                       combat=any(name not in SURVIVAL_SCENARIOS for name in unique))
+    if opt_shard is not None:
+        return replace(base, name=f"{resolved_shard}_mix", combat=True)
+    return base
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,10 +168,18 @@ class PoolConfig:
             raise TypeError("pool options must be a JSON object")
         if self.options and {"num_envs", "scenario", "seed", "real_lua"}.intersection(self.options):
             raise ValueError("pool options must not override constructor fields")
+        if self.options is not None:
+            copied = dict(self.options)
+            if isinstance(copied.get("scenario_mix"), Sequence) and not isinstance(
+                copied.get("scenario_mix"), (str, bytes)
+            ):
+                copied["scenario_mix"] = list(copied["scenario_mix"])
+            object.__setattr__(self, "options", copied)
+        _resolve_pool_spec(self.scenario, self.real_lua, self.options)
 
     @property
     def spec(self) -> ScenarioSpec:
-        return self.scenario if isinstance(self.scenario, ScenarioSpec) else SCENARIOS[self.scenario]
+        return _resolve_pool_spec(self.scenario, self.real_lua, self.options)
 
 
 def library_path(override: str | Path | None = None) -> Path:

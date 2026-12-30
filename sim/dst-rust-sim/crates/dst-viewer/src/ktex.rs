@@ -26,41 +26,47 @@ fn reject_link(path: &Path) -> Result<(), KtexError> {
     }
 }
 
-fn output_dir(path: &Path) -> Result<(), KtexError> {
-    // Reject symlinked destination or symlinked deepest existing ancestor (including any relative
-    // path prefixes like `.local` when `.local/textures` does not yet exist) without tripping on
-    // OS root symlinks such as macOS `/var -> /private/var`.
-    if path.is_relative() {
-        let mut prefix = PathBuf::new();
-        for comp in path.components() {
-            prefix.push(comp);
-            reject_link(&prefix)?;
-        }
-    } else {
-        for anc in path.ancestors() {
-            if anc.as_os_str().is_empty() {
-                break;
-            }
-            match anc.symlink_metadata() {
-                Ok(meta) => {
-                    if meta.is_symlink() {
-                        return Err(KtexError::Malformed(format!(
-                            "symlink refused: {}",
-                            anc.display()
-                        )));
-                    }
-                    // Stop at the first existing real directory ancestor (and also verify the
-                    // immediate parent of `path` itself when `path` already exists).
-                    if anc != path {
-                        break;
-                    }
+fn is_trusted_os_root_alias(prefix: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(raw) = prefix.to_str() {
+            if matches!(raw, "/var" | "/tmp" | "/etc") {
+                if let Ok(target) = fs::read_link(prefix) {
+                    let expected = format!("private{raw}");
+                    return target == Path::new(&expected)
+                        || target == Path::new(&format!("/{expected}"));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
             }
         }
     }
-    reject_link(path)?;
+    let _ = prefix;
+    false
+}
+
+fn output_dir(path: &Path) -> Result<(), KtexError> {
+    // Reject parent traversal and any symlinked component along either relative or absolute
+    // destination paths, allowing only verified macOS top-level OS root aliases
+    // (`/var`, `/tmp`, `/etc`).
+    let mut prefix = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(KtexError::Malformed(format!(
+                "parent traversal refused in output path: {}",
+                path.display()
+            )));
+        }
+        prefix.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::RootDir | std::path::Component::Prefix(_)
+        ) {
+            continue;
+        }
+        if is_trusted_os_root_alias(&prefix) {
+            continue;
+        }
+        reject_link(&prefix)?;
+    }
     fs::create_dir_all(path)?;
     reject_link(path)
 }
@@ -111,6 +117,7 @@ struct ExtractionBudget {
     pixels: u64,
     crop_pixels: u64,
     sprites: u64,
+    dir_entries: usize,
 }
 
 impl Default for ExtractionBudget {
@@ -122,6 +129,7 @@ impl Default for ExtractionBudget {
             pixels: 128 * 1024 * 1024,
             crop_pixels: 128 * 1024 * 1024,
             sprites: 12_000,
+            dir_entries: MAX_DIR_ENTRIES,
         }
     }
 }
@@ -1046,6 +1054,39 @@ fn resolve_dst_data_dir(dst_dir: &Path) -> PathBuf {
     dst_dir.to_path_buf()
 }
 
+/// Maximum directory entries examined when scanning a loose asset directory.
+const MAX_DIR_ENTRIES: usize = 16_384;
+
+fn collect_dir_candidates(
+    dir: &Path,
+    max_entries: usize,
+    max_matches: usize,
+    kind: &str,
+    matches: impl Fn(&Path) -> bool,
+) -> Result<Vec<PathBuf>, KtexError> {
+    let mut out = Vec::new();
+    let mut seen = 0usize;
+    for entry in fs::read_dir(dir)? {
+        seen += 1;
+        if seen > max_entries {
+            return Err(KtexError::Malformed(format!(
+                "{kind} directory entry budget exceeded"
+            )));
+        }
+        let path = entry?.path();
+        if matches(&path) {
+            if out.len() >= max_matches {
+                return Err(KtexError::Malformed(format!(
+                    "extraction {kind} budget exceeded"
+                )));
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 fn extract_atlas_group(
     src_dir: &Path,
     xml_prefix: &str,
@@ -1059,17 +1100,18 @@ fn extract_atlas_group(
     if !src_dir.is_dir() {
         return Ok(combined);
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(src_dir)?
-        .filter_map(|e| e.ok().map(|d| d.path()))
-        .filter(|p| {
+    let entries = collect_dir_candidates(
+        src_dir,
+        budget.dir_entries,
+        budget.xml as usize,
+        "XML",
+        |p| {
             p.extension().and_then(|e| e.to_str()) == Some("xml")
                 && p.file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with(xml_prefix))
-        })
-        .take(budget.xml as usize + 1)
-        .collect();
-    entries.sort();
+        },
+    )?;
 
     let root = src_dir.canonicalize()?;
     for xml_path in entries {
@@ -1102,6 +1144,29 @@ fn extract_atlas_group(
 /// Extracts ground tiles, minimap icons, and inventory icons from a local DST installation
 /// strictly into `out_dir` (e.g. `.local/textures/`). Never modifies the source directory.
 pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifest, KtexError> {
+    extract_dst_assets_with_limits(dst_dir, out_dir, ExtractionBudget::default())
+}
+
+#[cfg(test)]
+pub(crate) fn extract_dst_assets_with_tile_limits(
+    dst_dir: &Path,
+    out_dir: &Path,
+    max_sprites: u64,
+    max_dir_entries: usize,
+) -> Result<AssetManifest, KtexError> {
+    let budget = ExtractionBudget {
+        sprites: max_sprites,
+        dir_entries: max_dir_entries,
+        ..Default::default()
+    };
+    extract_dst_assets_with_limits(dst_dir, out_dir, budget)
+}
+
+fn extract_dst_assets_with_limits(
+    dst_dir: &Path,
+    out_dir: &Path,
+    mut budget: ExtractionBudget,
+) -> Result<AssetManifest, KtexError> {
     let data_dir = resolve_dst_data_dir(dst_dir);
     if !["levels/tiles", "levels/textures", "minimap", "images"]
         .iter()
@@ -1112,7 +1177,6 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             "expected DST asset directories".into(),
         ));
     }
-    let mut budget = ExtractionBudget::default();
     let mut manifest = AssetManifest::default();
     output_dir(out_dir)?;
     for name in ["tiles", "minimap", "inventory", "entities", "manifest.json"] {
@@ -1124,12 +1188,13 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
     let tiles_dir = data_dir.join("levels").join("tiles");
     if tiles_dir.is_dir() {
         output_dir(&out_tiles)?;
-        let mut tex_paths: Vec<PathBuf> = fs::read_dir(&tiles_dir)?
-            .filter_map(|e| e.ok().map(|d| d.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tex"))
-            .take(budget.sprites as usize + 1)
-            .collect();
-        tex_paths.sort();
+        let tex_paths = collect_dir_candidates(
+            &tiles_dir,
+            budget.dir_entries,
+            budget.sprites as usize,
+            "tiles",
+            |p| p.extension().and_then(|e| e.to_str()) == Some("tex"),
+        )?;
 
         for tex_path in tex_paths {
             let Some(stem) = tex_path.file_stem().and_then(|s| s.to_str()) else {
