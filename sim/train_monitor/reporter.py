@@ -828,8 +828,8 @@ class TrainingReporter:
             campaign = dict(job.get("campaign") or self._campaign)
             ckpt_sha = sha256_file(ckpt_snap, use_cache=False) or ""
             if not ckpt_snap.is_file() or not ckpt_sha:
-                self._write_deadletter("milestone_replay_missing_checkpoint", job)
-                self._update_or_remove_persisted_replay_job(job_id, None)
+                if self._write_deadletter("milestone_replay_missing_checkpoint", job):
+                    self._update_or_remove_persisted_replay_job(job_id, None)
                 continue
             out_replays = self.out_dir / "replays" / f"step-{step:09d}-{ckpt_sha[:8]}"
             out_replays.mkdir(parents=True, exist_ok=True)
@@ -838,31 +838,49 @@ class TrainingReporter:
                 tgt_rec = dict(tgt)
                 attempts = int(tgt_rec.get("attempts", 0))
                 scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
-                cmd = [
-                    sys.executable, "-m", "sim.native_train.record_replay",
-                    "--checkpoint", str(ckpt_snap),
-                    "--scenarios", scen,
-                    "--seed", str(seed),
-                    "--out-dir", str(out_replays),
-                    "--scripts-zip", str(scripts),
-                    "--device", "cpu",
-                ]
-                if data_dir:
-                    cmd.extend(["--data-dir", str(data_dir)])
-                if arena_bank:
-                    cmd.extend(["--arena-bank", str(arena_bank)])
-                fail_reason: str | None = None
-                try:
-                    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
-                    if proc.returncode != 0:
-                        fail_reason = f"record_replay rc={proc.returncode}"
-                except (OSError, subprocess.SubprocessError) as exc:
-                    fail_reason = f"record_replay error: {exc}"
-
                 rpath = out_replays / f"{scen}-{seed}.dstreplay"
                 spath = out_replays / f"{scen}-{seed}.rl.jsonl"
-                if fail_reason is None and (not rpath.is_file() or not spath.is_file()):
-                    fail_reason = f"record_replay missing output pair for {scen}-{seed}"
+
+                def _valid_pair(rp: Path, sp: Path) -> bool:
+                    try:
+                        if not rp.is_file() or rp.stat().st_size < 8 or not sp.is_file() or sp.stat().st_size <= 0:
+                            return False
+                        with rp.open("rb") as f:
+                            return f.read(8) == b"DSTRPL01"
+                    except OSError:
+                        return False
+
+                fail_reason: str | None = None
+                # Reuse an already-completed valid replay pair (e.g. retrying after a transient spool failure)
+                # so the native recorder's no-clobber check never blocks upload recovery.
+                if not _valid_pair(rpath, spath):
+                    for leftover in (rpath, spath):
+                        if leftover.is_file():
+                            try:
+                                leftover.unlink()
+                            except OSError:
+                                pass
+                    cmd = [
+                        sys.executable, "-m", "sim.native_train.record_replay",
+                        "--checkpoint", str(ckpt_snap),
+                        "--scenarios", scen,
+                        "--seed", str(seed),
+                        "--out-dir", str(out_replays),
+                        "--scripts-zip", str(scripts),
+                        "--device", "cpu",
+                    ]
+                    if data_dir:
+                        cmd.extend(["--data-dir", str(data_dir)])
+                    if arena_bank:
+                        cmd.extend(["--arena-bank", str(arena_bank)])
+                    try:
+                        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180, check=False)
+                        if proc.returncode != 0:
+                            fail_reason = f"record_replay rc={proc.returncode}"
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        fail_reason = f"record_replay error: {exc}"
+                    if fail_reason is None and not _valid_pair(rpath, spath):
+                        fail_reason = f"record_replay missing valid output pair for {scen}-{seed}"
 
                 if fail_reason is None:
                     meta = {
@@ -892,11 +910,24 @@ class TrainingReporter:
                     tgt_rec["attempts"] = attempts + 1
                     tgt_rec["last_error"] = fail_reason
                     if tgt_rec["attempts"] >= 3:
-                        self._write_deadletter(f"milestone_replay_exhausted: {fail_reason}", {"job_id": job_id, "target": tgt_rec})
+                        if not self._write_deadletter(
+                            f"milestone_replay_exhausted: {fail_reason}",
+                            {"job_id": job_id, "target": tgt_rec},
+                        ):
+                            # Retain pending target if deadletter itself could not be durably written.
+                            remaining_targets.append(tgt_rec)
                     else:
                         remaining_targets.append(tgt_rec)
 
             if remaining_targets:
-                self._update_or_remove_persisted_replay_job(job_id, {**job, "targets": remaining_targets})
+                updated_job = {**job, "targets": remaining_targets}
+                self._update_or_remove_persisted_replay_job(job_id, updated_job)
+                # Schedule bounded in-process retry if reporter is still active and targets remain under retry budget.
+                if not self._replay_stop.is_set() and any(int(t.get("attempts", 0)) < 3 for t in remaining_targets):
+                    if not self._replay_stop.wait(timeout=1.0):
+                        try:
+                            self._replay_queue.put_nowait(updated_job)
+                        except queue.Full:
+                            pass
             else:
                 self._update_or_remove_persisted_replay_job(job_id, None)

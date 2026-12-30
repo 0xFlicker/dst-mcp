@@ -818,6 +818,7 @@ def _train(cfg, pool):
     out.mkdir(parents=True, exist_ok=True)
     import os as _os
     import shutil as _shutil
+    import sys as _sys
     from ..train_monitor.lineage import classify_stage, sha256_file
     from ..train_monitor.reporter import TrainingReporter
     tracking_configured = bool(cfg.tracker_url or _os.environ.get("DST_TRACKER_URL"))
@@ -835,9 +836,13 @@ def _train(cfg, pool):
             _shutil.copy2(cfg.resume, tmp_pin)
             tmp_pin.replace(cand)
             pinned_resume = cand
-        except OSError:
+        except OSError as exc:
             if tmp_pin is not None:
-                tmp_pin.unlink(missing_ok=True)
+                try:
+                    tmp_pin.unlink(missing_ok=True)
+                except OSError as clean_exc:
+                    print(f"[train_monitor] resume snapshot cleanup failed: {clean_exc}", file=_sys.stderr)
+            print(f"[train_monitor] resume snapshot failed ({exc}); falling back to synchronous digest", file=_sys.stderr)
             parent_sha_override = sha256_file(cfg.resume, use_cache=False)
             pinned_resume = None
     mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
@@ -870,7 +875,10 @@ def _train(cfg, pool):
         auto_milestone_replays=cfg.auto_milestone_replays,
     )
     if reporter is None and pinned_resume is not None:
-        pinned_resume.unlink(missing_ok=True)
+        try:
+            pinned_resume.unlink(missing_ok=True)
+        except OSError as clean_exc:
+            print(f"[train_monitor] unused resume snapshot cleanup failed: {clean_exc}", file=_sys.stderr)
     completed_cleanly = False
     try:
         with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:

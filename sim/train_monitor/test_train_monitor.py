@@ -218,35 +218,62 @@ class TrainMonitorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.record_metrics(rid, [{"steps": 150, "update": None}])
 
-        # F-034: Reconcile missing/stale latest_metric.json on duplicate retry!
-        lm_path = self.store.run_artifact_dir(rid) / "monitor" / "latest_metric.json"
-        lm_path.unlink()
-        self.assertEqual(self.store.record_metrics(rid, [{"steps": 100, "update": 1, "actor_loss": -0.05}]), 0)
-        self.assertTrue(lm_path.is_file())
-        self.assertEqual(json.loads(lm_path.read_text(encoding="utf-8"))["steps"], 100)
+        # F-034: Failed latest_metric.json write after JSONL append must NOT cause duplicate rows on in-process retry!
+        orig_atomic = __import__("sim.train_monitor.store", fromlist=["_atomic_write_text"])._atomic_write_text
+        fail_once = {"hit": False}
 
-        # F-012 / F-025 / F-032 / F-037 / F-038: Segment dedup + provenance enrichment, immutable checkpoint identity.
+        def _fail_lm(path, text):
+            if path.name == "latest_metric.json" and not fail_once["hit"]:
+                fail_once["hit"] = True
+                raise OSError("disk full on latest_metric.json")
+            return orig_atomic(path, text)
+
+        with patch("sim.train_monitor.store._atomic_write_text", side_effect=_fail_lm):
+            with self.assertRaises(OSError):
+                self.store.record_metrics(rid, [{"steps": 120, "update": 2, "actor_loss": -0.04}])
+        # Retry sees step 120 already committed -> adds 0 duplicate rows AND repairs latest_metric.json!
+        self.assertEqual(self.store.record_metrics(rid, [{"steps": 120, "update": 2, "actor_loss": -0.04}]), 0)
+        self.assertEqual(sum(1 for r in self.store.get_run_metrics(rid) if r["steps"] == 120), 1)
+        lm_path = self.store.run_artifact_dir(rid) / "monitor" / "latest_metric.json"
+        self.assertEqual(json.loads(lm_path.read_text(encoding="utf-8"))["steps"], 120)
+
+        # F-012 / F-025 / F-032 / F-037 / F-038 / F-039: Segment dedup, provenance enrichment + newest-segment tag precedence.
         s1 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
         s2 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
         self.assertEqual(s1["segment_idx"], s2["segment_idx"])
-        # F-038: Enrich missing dataset provenance on repeat segment; reject conflicting digest.
+        # Add a newer segment with val_bin_sha256="newest_val", then enrich older seg-abc with "older_val":
+        # run-wide dst.data.val_bin_sha256 tag MUST remain "newest_val" (F-039)!
+        self.store.record_segment(rid, {
+            "segment_id": "seg-newer-data", "start_step": 10, "git_sha": "1111112",
+            "dataset_digests": {"val_bin_sha256": "newest_val"},
+            "provenance": "backfilled",
+        })
         s3 = self.store.record_segment(rid, {
             "segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111",
-            "dataset_digests": {"train_bin_sha256": "aaa111"},
+            "dataset_digests": {"train_bin_sha256": "aaa111", "val_bin_sha256": "older_val"},
         })
         self.assertEqual(s3["dataset_digests"]["train_bin_sha256"], "aaa111")
+        self.assertEqual(s3["dataset_digests"]["val_bin_sha256"], "older_val")
+        det_tags = self.store.get_run_detail(rid)["tags"]
+        self.assertEqual(det_tags.get("dst.data.train_bin_sha256"), "aaa111")
+        self.assertEqual(det_tags.get("dst.data.val_bin_sha256"), "newest_val")
         with self.assertRaises(ValueError):
             self.store.record_segment(rid, {
                 "segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111",
                 "dataset_digests": {"train_bin_sha256": "bbb222"},
             })
-        self.assertEqual(len(self.store.get_run_detail(rid)["segments"]), 1)
+        self.assertEqual(len(self.store.get_run_detail(rid)["segments"]), 2)
+
+        # F-040: Malformed eval report (e.g. tiers=[1]) is rejected BEFORE persisting meta.json, allowing valid retry!
+        with self.assertRaises(ValueError):
+            self.store.record_eval(rid, step=100, update=1, report={"tiers": ["bad_list"]}, is_best=False)
+        self.assertFalse((self.store.run_artifact_dir(rid) / "evals" / "eval-000000100" / "meta.json").exists())
 
         # Eval without checkpoint must NOT register a bare directory as a Model Version.
         ev_no_ckpt = self.store.record_eval(rid, step=100, update=1, report=_sample_report(), is_best=True)
         self.assertIsNone(ev_no_ckpt["model_version"])
 
-        # F-025 / F-037: Digest-shaped immutable snapshot MUST match its real SHA-256 prefix & step!
+        # F-025 / F-037: Digest-shaped immutable snapshot MUST match its real SHA-256 prefix & step even when register_model=False!
         weights_200 = b"WEIGHTS_200"
         sha_200 = hashlib.sha256(weights_200).hexdigest()
         snap_rel = f"checkpoints/best-step-000000200-{sha_200[:8]}.pt"
@@ -257,19 +284,19 @@ class TrainMonitorTests(unittest.TestCase):
         self.assertTrue(self.store.store_artifact(rid, snap_rel, weights_200).get("deduplicated"))
         with self.assertRaises(ValueError):
             self.store.store_artifact(rid, snap_rel, b"TAMPERED_200")
-        # Step mismatch (step 200 snapshot registered under eval step 250) rejected!
+        # Step mismatch rejected even with register_model=False and is_best=False!
         with self.assertRaises(ValueError):
             self.store.record_eval(
-                rid, step=250, update=2, report=_sample_report(), is_best=True,
-                checkpoint_relpath=snap_rel, register_model=True,
+                rid, step=250, update=2, report=_sample_report(), is_best=False,
+                checkpoint_relpath=snap_rel, register_model=False,
             )
 
-        # F-025: Mutable best.pt cannot be registered as a Model Version.
+        # F-025 / F-037: Mutable best.pt cannot be bound to an eval even with register_model=False!
         self.store.store_artifact(rid, "checkpoints/best.pt", b"MUTABLE")
         with self.assertRaises(ValueError):
             self.store.record_eval(
                 rid, step=150, update=1, report=_sample_report(), is_best=True,
-                checkpoint_relpath="checkpoints/best.pt", register_model=True,
+                checkpoint_relpath="checkpoints/best.pt", register_model=False,
             )
 
         # F-032 / F-035: Canonical behavior_text ignores trailing newline; register_model=False -> True registers without duplicate metrics!
@@ -315,10 +342,18 @@ class TrainMonitorTests(unittest.TestCase):
         self.store.record_segment(rid, {"segment_id": "seg-resumed", "start_step": 200, "git_sha": "2222222", "provenance": "live"})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "running")
         self.assertEqual({r["run_id"]: r for r in self.store.list_runs()}[rid]["status"], "running")
-        # Stale terminal beat for old seg-abc AND unsegmented backfill beat must NOT terminate seg-resumed!
-        self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-abc", "steps": 200})
-        self.store.record_heartbeat(rid, {"status": "finished", "steps": 200})
-        self.assertEqual(self.store.get_run_detail(rid)["status"], "running")
+        # F-033: Segment B superseding unterminated segment A: delayed running/terminal beats from A
+        # cannot reclaim ownership or overwrite B's terminal status!
+        self.store.record_segment(rid, {"segment_id": "seg-super-b", "start_step": 300, "git_sha": "3333333", "provenance": "live"})
+        # Delayed running beat from superseded seg-resumed MUST NOT reclaim ownership.
+        self.store.record_heartbeat(rid, {"status": "running", "segment_id": "seg-resumed", "steps": 210})
+        # seg-super-b finishes cleanly.
+        self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-super-b", "steps": 350})
+        self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
+        # Delayed failed beat from superseded seg-resumed MUST NOT overwrite seg-super-b's finished status!
+        self.store.record_heartbeat(rid, {"status": "failed", "segment_id": "seg-resumed", "steps": 215})
+        self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
+        self.assertEqual({r["run_id"]: r for r in self.store.list_runs()}[rid]["status"], "finished")
 
     def test_f006_f007_two_listener_guards_size_limits_and_csrf(self):
         ingest_app = create_ingest_app(self.store, token=TEST_TOKEN)
@@ -498,6 +533,73 @@ class TrainMonitorTests(unittest.TestCase):
             train_ppo(cfg_nt)
         self.assertFalse((no_track_dir / ".tracker_snapshots").exists())
 
+        # F-041: Copy failure + PermissionError on cleanup still resumes PPO and captures synchronous parent digest!
+        with _InProcessIngestTransport(ingest_app) as srv:
+            f41_dir = self.root / "ppo_f41"
+            cfg_f41 = PPOConfig(
+                shard="overworld", stage="full", num_envs=2, total_steps=16, rollout_len=4, bptt_len=2,
+                ppo_epochs=1, num_minibatches=1, eval_every=2, eval_episodes=1, eval_steps=3,
+                eval_telemetry=False, device="cpu", out_dir=f41_dir, model=small,
+                resume=self.root / "ppo_live" / "latest.pt",
+                tracker_url=srv.url, tracker_token=TEST_TOKEN,
+                tracker_experiment="ppo-e2e", tracker_run_name="ppo_f41_res",
+                auto_milestone_replays=False,
+            )
+            orig_unlink = Path.unlink
+
+            def _perm_on_tmp(self_p, *a, **kw):
+                if self_p.name.endswith(".pt.tmp"):
+                    raise PermissionError("read-only dir")
+                return orig_unlink(self_p, *a, **kw)
+
+            with patch("shutil.copy2", side_effect=OSError("copy denied")), patch.object(Path, "unlink", _perm_on_tmp):
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    train_ppo(cfg_f41)
+        f41_run = next(r for r in self.store.list_runs() if r["run_key"] == "ppo_f41_res")
+        f41_seg = self.store.get_run_detail(f41_run["run_id"])["segments"][0]
+        self.assertEqual(
+            f41_seg["parent_checkpoint_sha256"],
+            hashlib.sha256((self.root / "ppo_live" / "latest.pt").read_bytes()).hexdigest(),
+        )
+
+        # F-013: Persisted replay recovery reuses an existing valid replay pair without re-running subprocess!
+        rec_dir = self.root / "replay_recover"
+        rec_dir.mkdir()
+        ckpt_snap = rec_dir / "snap.pt"
+        ckpt_snap.write_bytes(b"SNAP_BYTES")
+        ckpt_sha = hashlib.sha256(b"SNAP_BYTES").hexdigest()
+        out_rep = rec_dir / "replays" / f"step-000000100-{ckpt_sha[:8]}"
+        out_rep.mkdir(parents=True)
+        (out_rep / "ow_s1_tallbird-1000014.dstreplay").write_bytes(b"DSTRPL01_VALID")
+        (out_rep / "ow_s1_tallbird-1000014.rl.jsonl").write_text("{}\n", encoding="utf-8")
+        (rec_dir / "tracker_replay_pending.jsonl").write_text(
+            json.dumps({
+                "job_id": "job1", "step": 100, "ckpt_snap": str(ckpt_snap),
+                "targets": [{"scenario": "ow_s1_tallbird", "seed": 1000014, "reason": "worst_fail"}],
+                "campaign": {"experiment": "exp-rec", "run_key": "rec_run", "run_name": "rec_run", "shard": "overworld", "stage": "stage_a"},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        orig_sub_run = subprocess.run
+
+        def _guard_record_replay(cmd, *a, **kw):
+            if any("record_replay" in str(x) for x in (cmd if isinstance(cmd, (list, tuple)) else [cmd])):
+                raise AssertionError("should reuse valid pair instead of re-invoking record_replay")
+            return orig_sub_run(cmd, *a, **kw)
+
+        with _InProcessIngestTransport(ingest_app) as srv:
+            with patch("sim.train_monitor.reporter.subprocess.run", side_effect=_guard_record_replay):
+                rep_rec = TrainingReporter(
+                    tracker_url=srv.url, token=TEST_TOKEN, out_dir=rec_dir,
+                    experiment="exp-rec", run_key="rec_run",
+                    pool_options={"scripts_zip": str(self.root / "fake.zip")},
+                    auto_milestone_replays=True, heartbeat_interval=60.0,
+                )
+                rep_rec.finish(flush_timeout=5.0, replay_drain_timeout=5.0)
+        rec_run = next(r for r in self.store.list_runs() if r["run_key"] == "rec_run")
+        self.assertEqual(len(self.store.list_replays(rec_run["run_id"])), 1)
+        self.assertEqual((rec_dir / "tracker_replay_pending.jsonl").read_text(encoding="utf-8").strip(), "")
+
     def test_f016_f017_f018_backfill_provenance_checkpoints_and_replays(self):
         run_dir = self.root / "hist_run"
         (run_dir / "eval-000012288").mkdir(parents=True)
@@ -575,14 +677,24 @@ class TrainMonitorTests(unittest.TestCase):
     def test_f019_f024_f029_replay_cache_scenario_validation_and_viewer_staging(self):
         rid = self.store.upsert_run(experiment="exp-cache", run_key="r_cache")["run_id"]
         self.store.store_artifact(rid, "checkpoints/best.pt", b"WEIGHTS_V1")
-        jm = ReplayJobManager(self.store, scripts_zip=self.root / "scripts.zip")
-        (self.root / "scripts.zip").write_bytes(b"PK")
+        # F-019: Same-size, preserved-mtime replacement of scripts.zip or val.bin MUST change cache identity!
+        scripts_f = self.root / "scripts.zip"
+        val_f = self.root / "val.bin"
+        scripts_f.write_bytes(b"PK_1111")
+        val_f.write_bytes(b"VB_1111")
+        jm = ReplayJobManager(self.store, scripts_zip=scripts_f, val_bank=val_f)
         try:
             k1 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="overworld", with_critic=True)
             k2 = jm._cache_dir_name(ckpt_sha="b" * 64, max_steps=675, shard="overworld", with_critic=True)
             k3 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=1350, shard="overworld", with_critic=True)
             k4 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="caves", with_critic=True)
             self.assertEqual(len({k1, k2, k3, k4}), 4)
+            st_s = scripts_f.stat()
+            scripts_f.write_bytes(b"PK_2222")
+            import os as _os
+            _os.utime(scripts_f, ns=(st_s.st_atime_ns, st_s.st_mtime_ns))
+            k5 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="overworld", with_critic=True)
+            self.assertNotEqual(k1, k5)
             # F-024: Path-like or unknown scenario names are rejected before queueing or cleanup!
             for bad_scen in ("../../escape", "ow_s1_spider/evil", "not_a_real_scenario"):
                 with self.assertRaises(ValueError):
@@ -590,7 +702,8 @@ class TrainMonitorTests(unittest.TestCase):
         finally:
             jm.shutdown()
 
-        # F-029: Replacing a replay or its telemetry sidecar produces a new staged file with updated bytes!
+        # F-029: Replacing a replay or its telemetry sidecar produces a new staged file with updated bytes,
+        # and hash failure raises without publishing!
         self.store.store_artifact(rid, "replays/run/s-1.dstreplay", b"DSTRPL01_V1")
         self.store.store_artifact(rid, "replays/run/s-1.rl.jsonl", b'{"v":1}\n')
         vm = ViewerProxyManager(stage_dir=self.root / "stage_f029", viewer_bin=self.root / "nonexistent")
@@ -602,6 +715,11 @@ class TrainMonitorTests(unittest.TestCase):
         name2 = vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")
         self.assertNotEqual(name1, name2)
         self.assertEqual((vm.stage_dir / name2).read_bytes(), b"DSTRPL01_V2")
+        # F-029: Hash failure raises RuntimeError and leaves no partial temp files!
+        with patch("sim.train_monitor.replay_jobs.sha256_file", return_value=None):
+            with self.assertRaises(RuntimeError):
+                vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")
+        self.assertEqual(list(vm.stage_dir.glob("*.tmp")), [])
 
     def test_anomalies_milestone_selection_and_token_file(self):
         tok_path = self.root / "tok"
@@ -731,6 +849,22 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
   await pErr;
   if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load report')) {
     throw new Error('expected error row after failed eval fetch');
+  }
+  if (elements['scOverallPill'].textContent !== '-' || elements['verbStrip'].children.length !== 0) {
+    throw new Error('failed eval fetch left stale pills or verbStrip behind');
+  }
+
+  // F-022: Switching to a run whose detail load rejects clears previous options, rows, pills, and shows error!
+  elements['scRunSel'].value = 'rFail';
+  const lFail = loadScorecardEvals();
+  if (elements['scEvalSel'].children.length !== 0) {
+    throw new Error('switching runs did not synchronously clear previous eval options');
+  }
+  pending['/monitor/api/runs/rFail/metrics']({ ok: false, status: 503, text: async () => 'offline' });
+  pending['/monitor/api/runs/rFail']({ ok: false, status: 503, text: async () => 'offline' });
+  await lFail;
+  if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load run details')) {
+    throw new Error('rejected ensureLoaded did not render error state');
   }
   console.log('OK_SCORECARD_RACE');
 })().catch(e => { console.error(e); process.exit(1); });

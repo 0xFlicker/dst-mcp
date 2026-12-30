@@ -151,12 +151,16 @@ class ViewerProxyManager:
             has_tel = False
             try:
                 shutil.copy2(src_replay, tmp_rep)
-                rep_sha = sha256_file(tmp_rep, use_cache=False) or ""
+                rep_sha = sha256_file(tmp_rep, use_cache=False)
+                if not rep_sha:
+                    raise RuntimeError(f"failed to hash staged replay copy for {rel_path!r}")
                 src_tel = src_replay.with_suffix(".rl.jsonl")
                 tel_sha = ""
                 if src_tel.is_file():
                     shutil.copy2(src_tel, tmp_tel)
-                    tel_sha = sha256_file(tmp_tel, use_cache=False) or ""
+                    tel_sha = sha256_file(tmp_tel, use_cache=False)
+                    if not tel_sha:
+                        raise RuntimeError(f"failed to hash staged telemetry copy for {rel_path!r}")
                     has_tel = True
                 stem = _safe_stage_stem(run_id, rel_path, f"{rep_sha}:{tel_sha}")
                 dst_replay = self.stage_dir / f"{stem}.dstreplay"
@@ -288,9 +292,14 @@ class ReplayJobManager:
             "max_steps": int(max_steps),
             "shard": shard or "auto",
             "with_critic": bool(with_critic),
-            "val_bank": sha256_file(self.val_bank) if self.val_bank and self.val_bank.is_file() else None,
-            "scripts": sha256_file(self.scripts_zip) if self.scripts_zip.is_file() else None,
+            "val_bank": sha256_file(self.val_bank, use_cache=False) if self.val_bank and self.val_bank.is_file() else None,
+            "scripts": sha256_file(self.scripts_zip, use_cache=False) if self.scripts_zip.is_file() else None,
         }
+
+    def _cache_dir_from_identity(self, ckpt_sha: str, identity: dict[str, Any]) -> str:
+        params_key = json.dumps(identity, sort_keys=True)
+        digest = hashlib.sha256(params_key.encode("utf-8")).hexdigest()[:12]
+        return f"ondemand-{ckpt_sha[:10]}-{digest}"
 
     def _cache_dir_name(
         self,
@@ -301,12 +310,8 @@ class ReplayJobManager:
         with_critic: bool,
     ) -> str:
         # Content-addressed key covers weights SHA-256 and every parameter that changes output.
-        params_key = json.dumps(
-            self._cache_identity(ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic),
-            sort_keys=True,
-        )
-        digest = hashlib.sha256(params_key.encode("utf-8")).hexdigest()[:12]
-        return f"ondemand-{ckpt_sha[:10]}-{digest}"
+        identity = self._cache_identity(ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic)
+        return self._cache_dir_from_identity(ckpt_sha, identity)
 
     def _cache_meta_matches(self, expected: Path, identity: dict[str, Any]) -> bool:
         meta_path = expected.with_suffix(".meta.json")
@@ -350,9 +355,7 @@ class ReplayJobManager:
             identity = self._cache_identity(
                 ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
             )
-            cache_dir = self._cache_dir_name(
-                ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
-            )
+            cache_dir = self._cache_dir_from_identity(ckpt_sha, identity)
             # Hub-owned reserved generated namespace (blocked from remote generic artifact uploads).
             out_dir = (art / "replays" / "_generated" / cache_dir).resolve()
             if art.resolve() not in out_dir.parents:

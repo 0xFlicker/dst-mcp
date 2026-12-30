@@ -227,12 +227,13 @@ class MonitorStore:
                     st = {
                         "active_segment_id": data.get("active_segment_id"),
                         "terminated_segments": list(data.get("terminated_segments") or []),
+                        "superseded_segments": list(data.get("superseded_segments") or []),
                     }
                     self._run_states[run_id] = st
                     return st
             except (OSError, json.JSONDecodeError):
                 pass
-        st = {"active_segment_id": None, "terminated_segments": []}
+        st = {"active_segment_id": None, "terminated_segments": [], "superseded_segments": []}
         self._run_states[run_id] = st
         return st
 
@@ -503,14 +504,22 @@ class MonitorStore:
                     if enriched_keys:
                         updated_prev = dict(prev)
                         updated_prev["dataset_digests"] = prev_digests
-                        tag_updates = [
-                            RunTag(f"dst.data.{dk}", str(prev_digests[dk]))
-                            for dk in ("train_bin_sha256", "val_bin_sha256", "scripts_zip_sha256", "dst_build", "obs_schema")
-                            if dk in enriched_keys
-                        ]
+                        existing[i] = updated_prev
+                        # F-039: Derive each run-wide dataset tag from the newest segment that has a known value for that key.
+                        tag_updates: list[RunTag] = []
+                        for dk in ("train_bin_sha256", "val_bin_sha256", "scripts_zip_sha256", "dst_build", "obs_schema"):
+                            if dk not in enriched_keys:
+                                continue
+                            newest_val = None
+                            for seg_item in reversed(existing):
+                                v = (seg_item.get("dataset_digests") or {}).get(dk)
+                                if v is not None and v != "":
+                                    newest_val = v
+                                    break
+                            if newest_val is not None:
+                                tag_updates.append(RunTag(f"dst.data.{dk}", str(newest_val)))
                         if tag_updates:
                             self.client.log_batch(run_id, tags=tag_updates)
-                        existing[i] = updated_prev
                         _atomic_write_text(seg_path, "".join(json.dumps(r, allow_nan=False) + "\n" for r in existing))
                         return updated_prev
                     return prev
@@ -553,11 +562,14 @@ class MonitorStore:
             # Commit MLflow tags BEFORE appending to durable segment log.
             self.client.log_batch(run_id, tags=tags)
             _append_jsonl(seg_path, record)
-            # Legitimate live resume segment reactivates a previously terminated MLflow run
-            # and reconciles displayed heartbeat status (unless this segment_id was already terminated).
+            # Legitimate live resume segment takes authoritative ownership, marks any prior active
+            # segment superseded, reactivates a previously terminated MLflow run, and reconciles heartbeat status.
             if record.get("provenance", "live") != "backfilled":
                 rstate = self._load_run_state_locked(run_id, art)
-                if seg_id not in rstate["terminated_segments"]:
+                if seg_id not in rstate["terminated_segments"] and seg_id not in rstate["superseded_segments"]:
+                    prev_active = rstate.get("active_segment_id")
+                    if prev_active and prev_active != seg_id and prev_active not in rstate["superseded_segments"]:
+                        rstate["superseded_segments"].append(prev_active)
                     rstate["active_segment_id"] = seg_id
                     self._save_run_state_locked(run_id, art, rstate)
                     self._reactivate_mlflow_run_locked(run_id)
@@ -687,13 +699,13 @@ class MonitorStore:
                 tags.append(RunTag("dst.latest_sps", f"{float(highest_row['samples_per_second']):.1f}"))
             self.client.log_batch(run_id, tags=tags)
 
-            # 2. Only AFTER MLflow accepts all writes, persist latest_metric.json and commit cache & O(1) indexes.
+            # 2. Only AFTER MLflow accepts all writes, append to cache (updating committed_steps per row
+            #    so a subsequent summary write failure cannot cause duplicate MLflow/JSONL appends on retry).
             cache_path = art / "monitor" / "metrics_cache.jsonl"
             for row in pending_rows:
                 _append_jsonl(cache_path, row)
-            _atomic_write_text(lm_file, json.dumps(highest_row, allow_nan=False) + "\n")
-            for row in pending_rows:
                 committed_steps.add(int(row["steps"]))
+            _atomic_write_text(lm_file, json.dumps(highest_row, allow_nan=False) + "\n")
             self._latest_metric[run_id] = highest_row
             added = len(pending_rows)
 
@@ -731,6 +743,29 @@ class MonitorStore:
         tmp.replace(reg_abs)
         return reg_rel
 
+    def _validate_eval_report(self, report: Any) -> dict[str, Any]:
+        """Validate evaluation report structure & finite JSON BEFORE writing any artifacts or metadata."""
+        if not isinstance(report, Mapping):
+            raise ValueError("evaluation report must be a JSON object")
+        for obj_key in ("overall", "tiers", "standoff"):
+            val = report.get(obj_key)
+            if val is not None and not isinstance(val, Mapping):
+                raise ValueError(f"evaluation report {obj_key!r} must be an object")
+        tiers = report.get("tiers")
+        if isinstance(tiers, Mapping):
+            for tname, tval in tiers.items():
+                if not isinstance(tname, str) or not isinstance(tval, Mapping):
+                    raise ValueError(f"evaluation report tier {tname!r} must be an object")
+        for list_key in ("buried_verbs", "spammed_verbs"):
+            val = report.get(list_key)
+            if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
+                raise ValueError(f"evaluation report {list_key!r} must be a list of strings")
+        try:
+            json.dumps(report, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"evaluation report is not strict finite JSON: {exc}") from exc
+        return dict(report)
+
     def record_eval(
         self,
         run_id: str,
@@ -747,6 +782,8 @@ class MonitorStore:
         step = int(step)
         if step < 0:
             raise ValueError("eval step must be non-negative")
+        # F-040: Validate full report structure BEFORE touching disk, meta.json, or MLflow!
+        report = self._validate_eval_report(report)
         with self._lock:
             run = self.client.get_run(run_id)
             art = self._contained_artifact_dir(run.info.artifact_uri)
@@ -767,8 +804,8 @@ class MonitorStore:
                 verified_ckpt_sha = sha256_file(ckpt_abs, use_cache=False)
                 if not verified_ckpt_sha:
                     raise ValueError(f"cannot hash checkpoint artifact: {checkpoint_relpath!r}")
-                if is_best and register_model:
-                    _verify_immutable_ckpt_identity(safe_ckpt, verified_ckpt_sha, expected_step=step)
+                # F-037: Validate immutable digest-matching & step-matching checkpoint identity UNCONDITIONALLY!
+                _verify_immutable_ckpt_identity(safe_ckpt, verified_ckpt_sha, expected_step=step)
 
             norm_behavior = _normalize_behavior_text(behavior_text)
             # Canonical digest covers the COMPLETE immutable evaluation content with canonical behavior_text.
@@ -992,11 +1029,14 @@ class MonitorStore:
             prev = self._heartbeats.get(run_id)
             hb_seg = hb.get("segment_id")
             active_seg = rstate.get("active_segment_id")
-            active_seg_live = bool(active_seg and active_seg not in rstate["terminated_segments"])
 
-            # Reject stale/out-of-order "running" heartbeats from terminated segments or older timestamps.
+            # F-033: Accepted live segments own run lifecycle; superseded/terminated segments cannot reclaim ownership
+            # or overwrite a newer segment's running/terminal state.
             if hb.get("status") == "running":
-                if hb_seg and hb_seg in rstate["terminated_segments"]:
+                if hb_seg and (hb_seg in rstate["terminated_segments"] or hb_seg in rstate["superseded_segments"]):
+                    return prev or hb
+                if active_seg and hb_seg and hb_seg != active_seg:
+                    # Do not let an unregistered or non-owning segment reclaim ownership via heartbeat.
                     return prev or hb
                 if (
                     not hb_seg
@@ -1005,23 +1045,23 @@ class MonitorStore:
                     and hb["ts"] <= float(prev.get("ts", 0.0)) + 5.0
                 ):
                     return prev
-                # Legitimate resumed "running" heartbeat: ensure MLflow run status matches RUNNING.
-                if hb_seg:
+                if not active_seg and hb_seg:
                     rstate["active_segment_id"] = hb_seg
                     self._save_run_state_locked(run_id, art, rstate)
                 self._reactivate_mlflow_run_locked(run_id)
                 self._heartbeats[run_id] = hb
                 _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
             elif hb.get("status") in ("finished", "failed", "stopped"):
-                # F-033: Scope terminal transitions strictly to the owning active segment.
-                # A delayed terminal beat for an older segment OR an unsegmented backfill beat
-                # must NEVER terminate a newer active live segment!
-                if hb_seg and active_seg_live and hb_seg != active_seg:
+                if hb_seg and hb_seg in rstate["superseded_segments"]:
                     if hb_seg not in rstate["terminated_segments"]:
                         rstate["terminated_segments"].append(hb_seg)
                         self._save_run_state_locked(run_id, art, rstate)
                     return prev or hb
-                if not hb_seg and active_seg_live:
+                if active_seg and hb_seg != active_seg:
+                    # Ignore delayed beats for non-owning segments AND unsegmented backfill beats once a live segment owns the run.
+                    if hb_seg and hb_seg not in rstate["terminated_segments"]:
+                        rstate["terminated_segments"].append(hb_seg)
+                        self._save_run_state_locked(run_id, art, rstate)
                     return prev or hb
 
                 # F-005: Propagate MLflow set_terminated failures so transient DB errors return 503 and retry!

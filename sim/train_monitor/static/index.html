@@ -536,8 +536,17 @@ async function selectRun(runId) {
     scRun.value = runId;
     state.scSelectedRun = runId;
     state.scSelectedStep = null;
+    document.getElementById('scEvalSel').replaceChildren();
+    _resetScorecardDisplay('Loading run evaluations...');
   }
-  await ensureLoaded([runId]);
+  try {
+    await ensureLoaded([runId]);
+  } catch (err) {
+    if (gen === state.selectRunGen && state.selectedRunId === runId) {
+      _resetScorecardDisplay(`Failed to load run details: ${err.message || err}`, true);
+    }
+    return;
+  }
   if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
   renderCharts();
   await loadScorecardEvals();
@@ -709,17 +718,44 @@ function renderCharts() {
   ], { y2: {} });
 }
 
+function _resetScorecardDisplay(message, isError = false) {
+  document.getElementById('scOverallPill').textContent = '-';
+  const stEl = document.getElementById('standoffPill');
+  stEl.textContent = '-';
+  stEl.className = 'pill';
+  document.getElementById('verbStrip').replaceChildren();
+  document.getElementById('scWeightNote').textContent = '';
+  document.getElementById('scTbody').replaceChildren(
+    h('tr', null, h('td', { colspan: 13, className: isError ? 'fail' : '', style: isError ? 'text-align:center;' : 'text-align:center;color:var(--muted);' }, message))
+  );
+}
+
 // ----- 55-Scenario Behavior Runner Scorecard (step-matched PFSP/EMA & bound checkpoint) -----
 async function loadScorecardEvals() {
   const gen = ++state.scRunGen;
   const rid = document.getElementById('scRunSel').value || state.selectedRunId;
   if (!rid) return;
-  await ensureLoaded([rid]);
+  const sel = document.getElementById('scEvalSel');
+  const runChanged = state.scSelectedRun !== rid;
+  if (runChanged) {
+    // F-022: Synchronously invalidate previous run's options, rows, pills, verb strip, and note BEFORE awaiting.
+    state.scSelectedRun = rid;
+    state.scSelectedStep = null;
+    sel.replaceChildren();
+    _resetScorecardDisplay('Loading run evaluations...');
+  }
+  try {
+    await ensureLoaded([rid]);
+  } catch (err) {
+    if (gen === state.scRunGen && (document.getElementById('scRunSel').value || state.selectedRunId) === rid) {
+      sel.replaceChildren();
+      _resetScorecardDisplay(`Failed to load run details: ${err.message || err}`, true);
+    }
+    return;
+  }
   if (gen !== state.scRunGen || (document.getElementById('scRunSel').value || state.selectedRunId) !== rid) return;
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
-  const sel = document.getElementById('scEvalSel');
-  const prevStep = (state.scSelectedRun === rid) ? (state.scSelectedStep || sel.value) : null;
-  state.scSelectedRun = rid;
+  const prevStep = !runChanged ? (state.scSelectedStep || sel.value) : null;
   sel.replaceChildren(...evals.map(e =>
     h('option', { value: String(e.step) },
       `step ${fmtSteps(e.step)} (u=${e.update ?? '?'}) — ${((e.overall?.win_rate||0)*100).toFixed(1)}%${e.is_best?' ★':''}`)
@@ -736,7 +772,16 @@ async function loadCompareEvals() {
   const rid = document.getElementById('scCmpRunSel').value;
   const sel = document.getElementById('scCmpEvalSel');
   if (!rid) { sel.replaceChildren(h('option', { value: '' }, '-')); await renderScorecard(); return; }
-  await ensureLoaded([rid]);
+  sel.replaceChildren(h('option', { value: '' }, 'Loading...'));
+  try {
+    await ensureLoaded([rid]);
+  } catch (err) {
+    if (gen === state.scCmpGen && document.getElementById('scCmpRunSel').value === rid) {
+      sel.replaceChildren(h('option', { value: '' }, 'Load failed'));
+      _resetScorecardDisplay(`Failed to load comparison run: ${err.message || err}`, true);
+    }
+    return;
+  }
   if (gen !== state.scCmpGen || document.getElementById('scCmpRunSel').value !== rid) return;
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
   const prev = sel.value;
@@ -768,11 +813,11 @@ async function renderScorecard() {
   const tbody = document.getElementById('scTbody');
   const noteEl = document.getElementById('scWeightNote');
   if (!rid || !step) {
-    tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'No validation report available')));
+    _resetScorecardDisplay('No validation report available');
     return;
   }
-  // F-022: Immediately invalidate previous scorecard rows/buttons before awaiting so stale Record callbacks cannot fire.
-  tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'Loading evaluation report...')));
+  // F-022: Immediately invalidate previous scorecard rows, pills, verb strip, note, and buttons before awaiting.
+  _resetScorecardDisplay('Loading evaluation report...');
   const stepNum = Number(step);
   const evalEntry = (state.detailByRun[rid]?.evals || []).find(e => Number(e.step) === stepNum) || {};
   const cmpEntry = (cmpRid && cmpStep)
@@ -788,7 +833,7 @@ async function renderScorecard() {
     }
   } catch (err) {
     if (gen === state.scorecardGen) {
-      tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, className: 'fail', style: 'text-align:center;' }, `Failed to load report: ${err.message || err}`)));
+      _resetScorecardDisplay(`Failed to load report: ${err.message || err}`, true);
     }
     return;
   }
