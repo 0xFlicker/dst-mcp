@@ -541,6 +541,15 @@ pub fn boot_world_runtime(
             PostActivateHandshake = "PostActivateHandshake",
             LearnFoodStats = "LearnFoodStats",
             LearnRecipe = "LearnRecipe",
+            LearnBuilderRecipe = "LearnBuilderRecipe",
+            LearnPlantStage = "LearnPlantStage",
+            LearnFertilizerStage = "LearnFertilizerStage",
+            TakeOversizedPicture = "TakeOversizedPicture",
+            AddSkillXP = "AddSkillXP",
+            SetSkillActivatedState = "SetSkillActivatedState",
+            UpdateAccomplishment = "UpdateAccomplishment",
+            UpdateCountAccomplishment = "UpdateCountAccomplishment",
+            TryToTeachScrapbookData = "TryToTeachScrapbookData",
         }
         CLIENT_RPC = setmetatable({}, {
             __index = function(_, k)

@@ -2408,9 +2408,22 @@ fn regression_79_real_wilson_charlie_and_combat_death_lifecycle() {
                 "registered local player client record must resolve")
             assert(TheNet:GetClientTableForUser("KU_UNKNOWN_999") == nil,
                 "unknown user ID must return nil (F-065)")
+            -- Verify periodic experiencecollector XP grant (`CLIENT_RPC.AddSkillXP`) runs cleanly
+            -- on long-lived warm players without crashing headless dst-sim.
+            assert(D_WILSON.components.experiencecollector ~= nil,
+                "Wilson must have experiencecollector component")
+            D_WILSON.components.experiencecollector:UpdateXp()
+            local saw_skill_xp = false
+            for _, ev in ipairs(_DST_SIM_EVENTS or {}) do
+                if ev.event == "client_rpc" and ev.detail == "AddSkillXP" then
+                    saw_skill_xp = true
+                    break
+                end
+            end
+            assert(saw_skill_xp, "experiencecollector:UpdateXp must emit allowlisted CLIENT_RPC.AddSkillXP")
             "#,
         )
-        .expect("F-065 registered vs unknown user client lookup");
+        .expect("F-065 registered vs unknown user client lookup and AddSkillXP allowlist");
 
         let mut died_tick = None;
         for t in 1..=600 {

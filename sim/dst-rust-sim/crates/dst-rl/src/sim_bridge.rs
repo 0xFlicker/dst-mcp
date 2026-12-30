@@ -365,6 +365,8 @@ struct ExtractionTags {
     noattack: TagId,
     notarget: TagId,
     debugnoattack: TagId,
+    flight: TagId,
+    noplayertarget: TagId,
     invisible: TagId,
     catchable: TagId,
     smolder: TagId,
@@ -455,6 +457,8 @@ impl ExtractionTags {
             noattack: tags.intern("noattack"),
             notarget: tags.intern("notarget"),
             debugnoattack: tags.intern("debugnoattack"),
+            flight: tags.intern("flight"),
+            noplayertarget: tags.intern("noplayertarget"),
             invisible: tags.intern("invisible"),
             catchable: tags.intern("catchable"),
             smolder: tags.intern("smolder"),
@@ -1204,9 +1208,15 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
                         if ok and target == p then out.aggro_set[guid] = true end
                     end
                     local i_rep = replica.inventoryitem
-                    if i_rep and i_rep.CanBePickedUp then
+                    if i_rep ~= nil then
+                        if type(i_rep.CanBePickedUp) ~= "function" then
+                            error("inventoryitem replica missing CanBePickedUp for guid " .. tostring(guid))
+                        end
                         local ok, can = pcall(i_rep.CanBePickedUp, i_rep, p)
-                        if not ok or can ~= true then out.cannot_pickup_set[guid] = true end
+                        if not ok then
+                            error("inventoryitem replica CanBePickedUp failed for guid " .. tostring(guid) .. ": " .. tostring(can))
+                        end
+                        if can ~= true then out.cannot_pickup_set[guid] = true end
                     end
                 end
             end
@@ -1816,7 +1826,9 @@ fn extract_view(
             || (is_fire && !is_cooker);
         let has_noattack = entity_tags.contains(tags.noattack)
             || entity_tags.contains(tags.notarget)
-            || entity_tags.contains(tags.debugnoattack);
+            || entity_tags.contains(tags.debugnoattack)
+            || entity_tags.contains(tags.flight)
+            || entity_tags.contains(tags.noplayertarget);
         let has_invisible = entity_tags.contains(tags.invisible);
         let can_pickup = is_inventoryitem
             && !is_structure
@@ -7387,8 +7399,10 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
 
     /// Real-DST regression: non-pickupable living creatures with `_inventoryitem` (`bee` in
     /// autumn, `butterfly`) must advertise and execute `WORLD_PRIMARY -> ATTACK` (not `PICKUP`),
-    /// whereas dropped items (`twigs`, lit `torch`) advertise `PICKUP`, burning non-torch items
-    /// do not advertise `PICKUP`, and `notarget` entities do not advertise `ATTACK`.
+    /// Build `768999` pickup/attack tag exclusions (`catchable`, `smolder`, `fire`/`lighter`/`torch`,
+    /// `heavy`/`heavylift_lmb`, `notarget`, `debugnoattack`, `flight`, `noplayertarget`) hold,
+    /// `CanBePickedUp` replica errors fail fast with GUID context, and hidden entities never
+    /// invoke `CanBePickedUp`.
     #[test]
     fn non_pickupable_insects_advertise_and_execute_attack_not_pickup() {
         let Some(zip_path) = find_scripts_zip() else {
@@ -7409,14 +7423,7 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         .unwrap();
         let pg = world.player_guid();
         let sim = world.sim_mut().expect("non-recording world allows setup");
-        let (bee_guid, bfly_guid, twigs_guid, burn_guid, torch_guid, notarget_guid): (
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-            u32,
-        ) = sim
+        let guids: Vec<u32> = sim
             .host()
             .lua()
             .load(
@@ -7438,26 +7445,73 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 local axe = SpawnPrefab("axe")
                 assert(axe and w.components.inventory:Equip(axe))
 
+                _G._test_bfly_hit = false
+                _G._test_bfly_dead = false
+                _G._test_bee_hit = false
+
                 local bee = SpawnPrefab("bee")
                 bee.Transform:SetPosition(px + 1.5, 0, pz)
+                bee:ListenForEvent("attacked", function(_, data)
+                    if data and data.attacker == w then _G._test_bee_hit = true end
+                end)
+
                 local bfly = SpawnPrefab("butterfly")
                 bfly.Transform:SetPosition(px - 1.5, 0, pz)
-                local twigs = SpawnPrefab("twigs")
-                twigs.Transform:SetPosition(px, 0, pz + 2.5)
-                local burn = SpawnPrefab("twigs")
-                burn.Transform:SetPosition(px, 0, pz - 2.5)
-                burn:AddTag("fire")
-                local lit_torch = SpawnPrefab("torch")
-                lit_torch.Transform:SetPosition(px + 2.5, 0, pz + 2.5)
-                lit_torch:AddTag("fire")
-                local nt = SpawnPrefab("spider")
-                nt.Transform:SetPosition(px - 3.0, 0, pz - 3.0)
-                nt:AddTag("notarget")
-                return bee.GUID, bfly.GUID, twigs.GUID, burn.GUID, lit_torch.GUID, nt.GUID
+                bfly:ListenForEvent("attacked", function(_, data)
+                    if data and data.attacker == w then _G._test_bfly_hit = true end
+                end)
+                bfly:ListenForEvent("death", function() _G._test_bfly_dead = true end)
+
+                local function place_item(prefab, dx, dz, tags)
+                    local e = SpawnPrefab(prefab)
+                    e.Transform:SetPosition(px + dx, 0, pz + dz)
+                    for _, t in ipairs(tags) do e:AddTag(t) end
+                    return e
+                end
+
+                local twigs = place_item("twigs", 0, 2.5, {})
+                local burn = place_item("twigs", 0, -2.5, {"fire"})
+                local lit_torch = place_item("torch", 2.5, 2.5, {"fire"})
+                local lit_lighter = place_item("twigs", 2.5, -2.5, {"fire", "lighter"})
+                local catchable = place_item("twigs", -2.5, 2.5, {"catchable"})
+                local smolder = place_item("twigs", -2.5, -2.5, {"smolder"})
+                local heavy = place_item("twigs", 3.5, 0, {"heavy"})
+                local heavy_lmb = place_item("twigs", -3.5, 0, {"heavy", "heavylift_lmb"})
+
+                local nt = place_item("spider", -3.0, -3.0, {"notarget"})
+                local dbg_noatk = place_item("spider", 3.0, -3.0, {"debugnoattack"})
+                local flying_bee = place_item("bee", 3.0, 3.0, {"flight"})
+                local no_player = place_item("bee", -3.0, 3.0, {"noplayertarget"})
+
+                return {
+                    bee.GUID, bfly.GUID, twigs.GUID, burn.GUID, lit_torch.GUID,
+                    lit_lighter.GUID, catchable.GUID, smolder.GUID, heavy.GUID, heavy_lmb.GUID,
+                    nt.GUID, dbg_noatk.GUID, flying_bee.GUID, no_player.GUID,
+                }
                 "#,
             )
             .eval()
             .unwrap();
+
+        let (
+            bee_guid,
+            bfly_guid,
+            twigs_guid,
+            burn_guid,
+            torch_guid,
+            lighter_guid,
+            catchable_guid,
+            smolder_guid,
+            heavy_guid,
+            heavy_lmb_guid,
+            nt_guid,
+            dbg_noatk_guid,
+            flying_bee_guid,
+            no_player_guid,
+        ) = (
+            guids[0], guids[1], guids[2], guids[3], guids[4], guids[5], guids[6], guids[7],
+            guids[8], guids[9], guids[10], guids[11], guids[12], guids[13],
+        );
 
         let view = extract_native_zero_cheat_view(
             sim,
@@ -7469,40 +7523,65 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         .unwrap();
         crate::zero_cheat::validate_native_masks(&view).unwrap();
 
-        let by_guid = |g: u32| {
-            view.entities
+        fn by_guid(v: &ZeroCheatView, g: u32) -> (usize, &ClientEntitySnap) {
+            v.entities
                 .iter()
                 .enumerate()
                 .find(|(_, e)| e.guid.0 == g)
                 .unwrap_or_else(|| panic!("expected entity guid {g} in view"))
-        };
+        }
 
-        let (_bee_slot, bee) = by_guid(bee_guid);
+        // Non-pickupable living insects: not inventoryitem, primary action is ATTACK.
+        let (_, bee) = by_guid(&view, bee_guid);
         assert!(!bee.is_inventoryitem, "living bee must not set is_inventoryitem");
         assert_eq!(bee.primary_action.as_deref(), Some("ATTACK"));
         assert_eq!(bee.primary_kind, PrimaryActionKind::Attack);
 
-        let (bfly_slot, bfly) = by_guid(bfly_guid);
+        let (bfly_slot, bfly) = by_guid(&view, bfly_guid);
         assert!(!bfly.is_inventoryitem, "living butterfly must not set is_inventoryitem");
         assert_eq!(bfly.primary_action.as_deref(), Some("ATTACK"));
         assert_eq!(bfly.primary_kind, PrimaryActionKind::Attack);
 
-        let (_, twigs) = by_guid(twigs_guid);
-        assert!(twigs.is_inventoryitem, "ground twigs must set is_inventoryitem");
-        assert_eq!(twigs.primary_action.as_deref(), Some("PICKUP"));
-        assert_eq!(twigs.primary_kind, PrimaryActionKind::Pickup);
+        // Table-driven pickup eligibility & item identity checks (Build 768999 componentactions.lua).
+        for (label, g, expect_item, expect_action) in [
+            ("twigs", twigs_guid, true, Some("PICKUP")),
+            ("burning twigs", burn_guid, true, None),
+            ("lit torch", torch_guid, true, Some("PICKUP")),
+            ("lit lighter", lighter_guid, true, Some("PICKUP")),
+            ("catchable twigs", catchable_guid, true, None),
+            ("smoldering twigs", smolder_guid, true, None),
+            ("heavy twigs", heavy_guid, true, None),
+            ("heavy+heavylift_lmb twigs", heavy_lmb_guid, true, Some("PICKUP")),
+            ("notarget spider", nt_guid, false, None),
+            ("debugnoattack spider", dbg_noatk_guid, false, None),
+            ("flight bee", flying_bee_guid, false, None),
+            ("noplayertarget bee", no_player_guid, false, None),
+        ] {
+            let (_, ent) = by_guid(&view, g);
+            assert_eq!(ent.is_inventoryitem, expect_item, "{label}: is_inventoryitem");
+            assert_eq!(ent.primary_action.as_deref(), expect_action, "{label}: primary_action");
+        }
 
-        let (_, burn) = by_guid(burn_guid);
-        assert_eq!(burn.primary_action, None, "burning twigs must not advertise PICKUP");
+        // Removing `flight` from a visible non-pickupable combat entity unlocks ATTACK (F-001).
+        sim.host()
+            .lua()
+            .load(format!("Ents[{flying_bee_guid}]:RemoveTag('flight')"))
+            .exec()
+            .unwrap();
+        let view_landed = extract_native_zero_cheat_view(
+            sim,
+            pg,
+            None,
+            0,
+            TaskConditioning::default(),
+        )
+        .unwrap();
+        let (_, landed_bee) = by_guid(&view_landed, flying_bee_guid);
+        assert!(!landed_bee.is_inventoryitem);
+        assert_eq!(landed_bee.primary_action.as_deref(), Some("ATTACK"));
+        assert_eq!(landed_bee.primary_kind, PrimaryActionKind::Attack);
 
-        let (_, lit_torch) = by_guid(torch_guid);
-        assert!(lit_torch.is_inventoryitem);
-        assert_eq!(lit_torch.primary_action.as_deref(), Some("PICKUP"));
-
-        let (_, nt) = by_guid(notarget_guid);
-        assert_eq!(nt.primary_action, None, "notarget mob must not advertise ATTACK");
-
-        // Execute WORLD_PRIMARY against the butterfly and verify it actually dies.
+        // Execute WORLD_PRIMARY against the butterfly and verify Wilson-attributed hit & death.
         let rpcs = translate_native_action(
             &NativeAction {
                 move_dir: 0,
@@ -7523,17 +7602,15 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         for _ in 0..30 {
             sim.step_tick().unwrap();
         }
-        let bfly_alive: bool = sim
+        let (bfly_hit, bfly_dead): (bool, bool) = sim
             .host()
             .lua()
-            .load(format!(
-                "local e = Ents[{bfly_guid}]; return e ~= nil and e:IsValid() and e.components.health ~= nil and not e.components.health:IsDead()"
-            ))
+            .load("return _G._test_bfly_hit == true, _G._test_bfly_dead == true")
             .eval()
             .unwrap();
-        assert!(!bfly_alive, "WORLD_PRIMARY ATTACK must actually kill the butterfly");
+        assert!(bfly_hit && bfly_dead, "Wilson ATTACK must hit and kill butterfly (hit={bfly_hit}, dead={bfly_dead})");
 
-        // Execute WORLD_PRIMARY against the autumn bee and verify it actually takes damage.
+        // Execute WORLD_PRIMARY against the autumn bee and verify Wilson-attributed damage vs pre-RPC HP.
         let view2 = extract_native_zero_cheat_view(
             sim,
             pg,
@@ -7542,13 +7619,16 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             TaskConditioning::default(),
         )
         .unwrap();
-        let (bee_slot2, bee2) = view2
-            .entities
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.guid.0 == bee_guid)
-            .expect("bee still visible");
+        let (bee_slot2, bee2) = by_guid(&view2, bee_guid);
         assert_eq!(bee2.primary_action.as_deref(), Some("ATTACK"));
+        let bee_hp_before: f32 = sim
+            .host()
+            .lua()
+            .load(format!(
+                "local e = Ents[{bee_guid}]; assert(e and e:IsValid() and e.components.health); return e.components.health.currenthealth"
+            ))
+            .eval()
+            .unwrap();
         let rpcs_bee = translate_native_action(
             &NativeAction {
                 move_dir: 0,
@@ -7565,14 +7645,130 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         for _ in 0..45 {
             sim.step_tick().unwrap();
         }
-        let bee_hp: f32 = sim
+        let (bee_hit, bee_hp_after): (bool, f32) = sim
             .host()
             .lua()
             .load(format!(
-                "local e = Ents[{bee_guid}]; if not (e and e:IsValid() and e.components.health) then return 0 end; return e.components.health.currenthealth"
+                "local e = Ents[{bee_guid}]; local hp = (e and e:IsValid() and e.components.health) and e.components.health.currenthealth or 0; return _G._test_bee_hit == true, hp"
             ))
             .eval()
             .unwrap();
-        assert!(bee_hp < 100.0, "WORLD_PRIMARY ATTACK must actually damage the autumn bee (hp={bee_hp})");
+        assert!(
+            bee_hit && bee_hp_after < bee_hp_before,
+            "Wilson ATTACK must damage autumn bee (hit={bee_hit}, before={bee_hp_before}, after={bee_hp_after})"
+        );
+
+        // Zero-cheat visibility check: CanBePickedUp MUST NOT be queried for dark, inked, or
+        // storm-occluded candidates, and MUST be queried when nightvision reveals a dark item.
+        sim.host()
+            .lua()
+            .load(format!(
+                r#"
+                _G._test_pickup_calls = 0
+                local t = Ents[{twigs_guid}]
+                local orig = t.replica.inventoryitem.CanBePickedUp
+                t.replica.inventoryitem._orig_can_pickup = orig
+                t.replica.inventoryitem.CanBePickedUp = function(self, doer)
+                    _G._test_pickup_calls = _G._test_pickup_calls + 1
+                    return orig(self, doer)
+                end
+                "#
+            ))
+            .exec()
+            .unwrap();
+        // 1) Inked: 0 queries
+        sim.host().lua().load("ThePlayer:AddTag('inked')").exec().unwrap();
+        let _ = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        let calls_inked: i32 = sim.host().lua().load("return _G._test_pickup_calls").eval().unwrap();
+        assert_eq!(calls_inked, 0, "inked player must not query CanBePickedUp");
+        sim.host().lua().load("ThePlayer:RemoveTag('inked')").exec().unwrap();
+
+        // 2) Storm without goggles (> 5u away): 0 queries
+        sim.host()
+            .lua()
+            .load(format!(
+                r#"
+                local w = ThePlayer
+                local px, _, pz = w.Transform:GetWorldPosition()
+                Ents[{twigs_guid}].Transform:SetPosition(px + 8.0, 0, pz)
+                w._orig_storm = w.IsInAnyStormOrCloud
+                w.IsInAnyStormOrCloud = function() return true end
+                "#
+            ))
+            .exec()
+            .unwrap();
+        let _ = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        let calls_storm: i32 = sim.host().lua().load("return _G._test_pickup_calls").eval().unwrap();
+        assert_eq!(calls_storm, 0, "storm-occluded item (>5u) must not query CanBePickedUp");
+        sim.host()
+            .lua()
+            .load("ThePlayer.IsInAnyStormOrCloud = ThePlayer._orig_storm")
+            .exec()
+            .unwrap();
+
+        // 3) Pitch dark without nightvision: 0 queries; with forced nightvision: queried once!
+        sim.host()
+            .lua()
+            .load(format!(
+                "TheSim:SetAmbientColour(0, 0, 0); local px, _, pz = ThePlayer.Transform:GetWorldPosition(); Ents[{twigs_guid}].Transform:SetPosition(px + 12.0, 0, pz)"
+            ))
+            .exec()
+            .unwrap();
+        let _ = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        let calls_dark: i32 = sim.host().lua().load("return _G._test_pickup_calls").eval().unwrap();
+        assert_eq!(calls_dark, 0, "dark unlit item without nightvision must not query CanBePickedUp");
+        sim.host()
+            .lua()
+            .load("ThePlayer.components.playervision:ForceNightVision(true)")
+            .exec()
+            .unwrap();
+        let _ = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        let calls_nv: i32 = sim.host().lua().load("return _G._test_pickup_calls").eval().unwrap();
+        assert_eq!(calls_nv, 1, "forced nightvision must query visible dark item once");
+
+        // F-002: Throwing or missing CanBePickedUp on a live replica MUST propagate RlError::Lua
+        // with the entity GUID rather than silently suppressing PICKUP.
+        sim.host()
+            .lua()
+            .load(format!(
+                "Ents[{twigs_guid}].replica.inventoryitem.CanBePickedUp = function() error('boom_pickup') end"
+            ))
+            .exec()
+            .unwrap();
+        let err_throw = extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
+            .expect_err("throwing CanBePickedUp must propagate error");
+        let msg_throw = err_throw.to_string();
+        assert!(
+            msg_throw.contains(&twigs_guid.to_string()) && msg_throw.contains("boom_pickup"),
+            "expected GUID + cause in error, got: {msg_throw}"
+        );
+
+        sim.host()
+            .lua()
+            .load(format!(
+                "Ents[{twigs_guid}].replica.inventoryitem = {{}}"
+            ))
+            .exec()
+            .unwrap();
+        let err_missing =
+            extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default())
+                .expect_err("missing CanBePickedUp on live replica must propagate error");
+        let msg_missing = err_missing.to_string();
+        assert!(
+            msg_missing.contains(&twigs_guid.to_string()) && msg_missing.contains("missing CanBePickedUp"),
+            "expected GUID + missing getter message, got: {msg_missing}"
+        );
+
+        // Synthetic entity with `_inventoryitem` tag and no `replica` table remains allowed.
+        sim.host()
+            .lua()
+            .load(format!("Ents[{twigs_guid}].replica = nil"))
+            .exec()
+            .unwrap();
+        let synth_view =
+            extract_native_zero_cheat_view(sim, pg, None, 0, TaskConditioning::default()).unwrap();
+        let (_, synth_twigs) = by_guid(&synth_view, twigs_guid);
+        assert!(synth_twigs.is_inventoryitem);
+        assert_eq!(synth_twigs.primary_action.as_deref(), Some("PICKUP"));
     }
 }
