@@ -76,8 +76,10 @@ def record(args, model, state, scenario):
                "--rtt-mean-ms", str(args.rtt_mean_ms), "--rtt-jitter-ms", str(args.rtt_jitter_ms),
                "--policy-name", args.checkpoint.stem]
     shard = args.shard
-    if shard is None and scenario.startswith("lc_") and state.get("shard") in ("overworld", "caves"):
-        shard = state["shard"]
+    if shard is None and scenario.startswith("lc_"):
+        shard = state.get("shard")
+        if shard not in ("overworld", "caves"):
+            raise ValueError(f"{scenario} requires --shard <overworld|caves> when checkpoint shard is ambiguous")
     for key, value in (("--shard", shard), ("--checkpoint-step", state.get("steps")),
                        ("--arena-bank", args.arena_bank),
                        ("--data-dir", args.data_dir)):
