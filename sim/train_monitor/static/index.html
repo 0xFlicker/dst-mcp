@@ -375,6 +375,11 @@ document.getElementById('diffRunA').addEventListener('change', () => {
 document.getElementById('diffRunB').addEventListener('change', () => {
   syncCheckpointSelector('diffCkptB', document.getElementById('diffRunB').value, 'latest.pt', null, true);
 });
+for (const ckptId of ['recCkpt', 'diffCkptA', 'diffCkptB']) {
+  document.getElementById(ckptId).addEventListener('change', (e) => {
+    if (e.target.value) delete e.target.dataset.needsReselect;
+  });
+}
 document.getElementById('replayFilter').addEventListener('input', renderReplayList);
 document.getElementById('btnReloadReplays').addEventListener('click', loadReplays);
 document.getElementById('btnSubmitRec').addEventListener('click', submitRecordJob);
@@ -491,10 +496,16 @@ function _checkpointOptionsForRun(runId) {
 function _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValue = null) {
   const sel = document.getElementById(selectId);
   const sameRun = sel.dataset.runId === runId;
+  if (!sameRun) delete sel.dataset.needsReselect;
   const prev = sameRun ? sel.value : '';
+  const needsReselect = sameRun && sel.dataset.needsReselect === '1';
   const opts = _checkpointOptionsForRun(runId);
   if (!opts.length && !explicitValue) {
-    sel.replaceChildren(h('option', { value: '', disabled: true }, 'No checkpoints available'));
+    const msg = (sameRun && (prev || needsReselect))
+      ? 'Previous checkpoint unavailable — select another'
+      : 'No checkpoints available';
+    if (sameRun && prev) sel.dataset.needsReselect = '1';
+    sel.replaceChildren(h('option', { value: '', disabled: true }, msg));
     sel.value = '';
     sel.dataset.runId = runId || '';
     return;
@@ -506,19 +517,23 @@ function _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValu
     valid.add(explicitValue);
   }
   if (explicitValue && valid.has(explicitValue)) {
+    delete sel.dataset.needsReselect;
     sel.replaceChildren(...nodes);
     sel.value = explicitValue;
   } else if (prev && valid.has(prev)) {
+    delete sel.dataset.needsReselect;
     sel.replaceChildren(...nodes);
     sel.value = prev;
-  } else if (sameRun && prev && !valid.has(prev)) {
+  } else if (sameRun && (needsReselect || (prev && !valid.has(prev)))) {
     // Previously chosen checkpoint disappeared (e.g., pruned): never silently substitute another weight file!
+    sel.dataset.needsReselect = '1';
     sel.replaceChildren(
       h('option', { value: '', disabled: true }, 'Previous checkpoint unavailable — select another'),
       ...nodes,
     );
     sel.value = '';
   } else {
+    delete sel.dataset.needsReselect;
     sel.replaceChildren(...nodes);
     if (preferredDefault && valid.has(preferredDefault)) sel.value = preferredDefault;
     else if (preferredDefault === 'latest.pt' && opts.length > 1) sel.value = opts[1].value;
@@ -539,6 +554,7 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
   const gen = (state.ckptSelectGen[selectId] || 0) + 1;
   state.ckptSelectGen[selectId] = gen;
   if (!runId) {
+    delete sel.dataset.needsReselect;
     sel.replaceChildren(h('option', { value: '', disabled: true }, 'No run selected'));
     sel.value = '';
     sel.dataset.runId = '';
@@ -549,6 +565,7 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
     _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValue);
     if (!forceRefresh) return;
   } else {
+    if (sel.dataset.runId !== runId) delete sel.dataset.needsReselect;
     sel.replaceChildren(h('option', { value: '', disabled: true }, 'Loading checkpoints...'));
     sel.value = '';
     sel.dataset.runId = runId;
@@ -559,6 +576,7 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
     const pairSel = document.getElementById(_CKPT_PAIR_RUN_SEL[selectId]);
     if (gen !== state.ckptSelectGen[selectId] || (pairSel && pairSel.value !== runId)) return;
     if (explicitValue) {
+      delete sel.dataset.needsReselect;
       sel.replaceChildren(h('option', { value: explicitValue }, explicitValue));
       sel.value = explicitValue;
     } else if (!hasCached) {
@@ -572,36 +590,49 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
   _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValue);
 }
 
-async function syncAllCheckpointSelectors() {
+async function syncAllCheckpointSelectors(opts = {}) {
+  const snapGens = opts.snapGens || null;
+  const attempted = opts.attempted || null;
+  const loadErrors = opts.loadErrors || {};
   const pairs = [
     ['recCkpt', document.getElementById('recRunSel').value, 'best.pt'],
     ['diffCkptA', document.getElementById('diffRunA').value, 'best.pt'],
     ['diffCkptB', document.getElementById('diffRunB').value, 'latest.pt'],
   ];
   const gens = {};
+  const activePairs = [];
   const missing = [];
-  for (const [selectId, runId] of pairs) {
+  for (const pair of pairs) {
+    const [selectId, runId] = pair;
+    // F-001: Preserve ownership of user-initiated selector switches started after the refresh snapshot.
+    if (snapGens && (state.ckptSelectGen[selectId] || 0) !== snapGens[selectId]) {
+      continue;
+    }
     gens[selectId] = (state.ckptSelectGen[selectId] || 0) + 1;
     state.ckptSelectGen[selectId] = gens[selectId];
-    if (runId && !state.detailByRun[runId] && !missing.includes(runId)) {
+    activePairs.push(pair);
+    const alreadyAttempted = Boolean(attempted && attempted.has(runId));
+    if (runId && !state.detailByRun[runId] && !alreadyAttempted && !missing.includes(runId)) {
       missing.push(runId);
     }
   }
   if (missing.length) {
     await Promise.allSettled(missing.map(id => ensureLoaded([id])));
   }
-  for (const [selectId, runId, preferredDefault] of pairs) {
+  for (const [selectId, runId, preferredDefault] of activePairs) {
     const pairSel = document.getElementById(_CKPT_PAIR_RUN_SEL[selectId]);
     if (gens[selectId] !== state.ckptSelectGen[selectId] || (pairSel && pairSel.value !== runId)) continue;
     const sel = document.getElementById(selectId);
     if (!runId) {
+      delete sel.dataset.needsReselect;
       sel.replaceChildren(h('option', { value: '', disabled: true }, 'No run selected'));
       sel.value = '';
       sel.dataset.runId = '';
     } else if (state.detailByRun[runId]) {
       _renderCheckpointSelect(selectId, runId, preferredDefault);
     } else {
-      sel.replaceChildren(h('option', { value: '', disabled: true }, 'Failed to load checkpoints'));
+      if (sel.dataset.runId !== runId) delete sel.dataset.needsReselect;
+      sel.replaceChildren(h('option', { value: '', disabled: true }, loadErrors[runId] ? 'Failed to load checkpoints' : 'Failed to load checkpoints'));
       sel.value = '';
       sel.dataset.runId = runId;
     }
@@ -654,6 +685,12 @@ async function refreshAll() {
     }
     renderFleet();
     populateRunSelectors(false);
+    const ckptSnap = {
+      recCkpt: state.ckptSelectGen.recCkpt || 0,
+      diffCkptA: state.ckptSelectGen.diffCkptA || 0,
+      diffCkptB: state.ckptSelectGen.diffCkptB || 0,
+    };
+    const scSnap = state.scRunGen;
     const needed = [...new Set([
       ...state.overlayIds,
       state.selectedRunId,
@@ -662,12 +699,22 @@ async function refreshAll() {
       document.getElementById('diffRunA').value,
       document.getElementById('diffRunB').value,
     ].filter(Boolean))];
-    await Promise.allSettled(needed.map(id => ensureLoaded([id])));
+    const settled = await Promise.allSettled(needed.map(id => ensureLoaded([id])));
     if (gen !== state.refreshGen) return;
-    await syncAllCheckpointSelectors();
+    const attempted = new Set(needed);
+    const loadErrors = {};
+    needed.forEach((id, idx) => {
+      if (settled[idx] && settled[idx].status === 'rejected') {
+        loadErrors[id] = settled[idx].reason;
+      }
+    });
+    await syncAllCheckpointSelectors({ snapGens: ckptSnap, attempted, loadErrors });
     renderCharts();
-    const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
-    await loadScorecardEvals(Boolean(scRid && state.detailByRun[scRid]));
+    if (state.scRunGen === scSnap) {
+      const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
+      const scErr = scRid && attempted.has(scRid) && loadErrors[scRid] ? loadErrors[scRid] : null;
+      await loadScorecardEvals(Boolean(scRid && (state.detailByRun[scRid] || scErr)), scErr);
+    }
     if (gen !== state.refreshGen) return;
     await loadModels();
     if (gen !== state.refreshGen) return;
@@ -987,7 +1034,7 @@ function _resetScorecardDisplay(message, isError = false) {
 }
 
 // ----- 55-Scenario Behavior Runner Scorecard (step-matched PFSP/EMA & bound checkpoint) -----
-async function loadScorecardEvals(skipFetch = false) {
+async function loadScorecardEvals(skipFetch = false, preloadedError = null) {
   const gen = ++state.scRunGen;
   const rid = document.getElementById('scRunSel').value || state.selectedRunId;
   if (!rid) return;
@@ -1000,6 +1047,13 @@ async function loadScorecardEvals(skipFetch = false) {
     state.scSelectedStep = null;
     sel.replaceChildren();
     _resetScorecardDisplay('Loading run evaluations...');
+  }
+  if (preloadedError && !state.detailByRun[rid]) {
+    if (gen === state.scRunGen && (document.getElementById('scRunSel').value || state.selectedRunId) === rid) {
+      sel.replaceChildren();
+      _resetScorecardDisplay(`Failed to load run details: ${preloadedError.message || preloadedError}`, true);
+    }
+    return;
   }
   if (!skipFetch || !state.detailByRun[rid]) {
     try {

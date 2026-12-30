@@ -1402,7 +1402,7 @@ class MonitorStore:
                     continue
                 label = alias_name
                 if alias_name == "best.pt":
-                    resolved_sha = sha256_file(resolved_alias)
+                    resolved_sha = sha256_file(resolved_alias, use_cache=False)
                     matched_ev = best_evals_by_sha.get(resolved_sha) if resolved_sha else None
                     if matched_ev is not None:
                         meta = _eval_meta_text(matched_ev)

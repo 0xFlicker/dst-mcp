@@ -857,8 +857,7 @@ function makeEl(tag, id) {
       const s = v == null ? '' : String(v);
       if (isSelect) {
         const vals = optionValuesOf(this);
-        if (vals.length === 0) _val = s;
-        else _val = vals.includes(s) ? s : '';
+        _val = vals.includes(s) ? s : '';
       } else {
         _val = s;
       }
@@ -1081,12 +1080,85 @@ global.fetch = (url, opts) => {
     throw new Error('replay-only runReplayOnly checkpoints were not refreshed: ' + elements['recCkpt'].value);
   }
 
-  // F-004: Disappearing selected intermediate checkpoint clears selection instead of silently switching to best.pt!
+  // F-010: Native empty select rejects arbitrary value assignment.
+  elements['recCkpt'].replaceChildren();
+  elements['recCkpt'].value = 'nonexistent.pt';
+  if (elements['recCkpt'].value !== '') {
+    throw new Error('empty select accepted nonexistent value: ' + elements['recCkpt'].value);
+  }
+
+  // F-004: Disappearing selected intermediate checkpoint clears selection AND stays cleared across repeated refreshes!
+  elements['recRunSel'].replaceChildren(h('option', { value: 'runReplayOnly' }, 'runReplayOnly'));
+  elements['recRunSel'].value = 'runReplayOnly';
+  state.detailByRun['runReplayOnly'].checkpoint_options = [
+    { value: 'best.pt', label: 'best.pt' },
+    { value: 'checkpoints/step-000000200.pt', label: 'step-000000200.pt' },
+  ];
+  await syncCheckpointSelector('recCkpt', 'runReplayOnly', 'best.pt');
   elements['recCkpt'].value = 'checkpoints/step-000000200.pt';
   state.detailByRun['runReplayOnly'].checkpoint_options = [{ value: 'best.pt', label: 'best.pt' }];
   await syncCheckpointSelector('recCkpt', 'runReplayOnly', 'best.pt');
   if (elements['recCkpt'].value !== '') {
-    throw new Error('pruned checkpoint was silently replaced with: ' + elements['recCkpt'].value);
+    throw new Error('pruned checkpoint was silently replaced on 1st refresh: ' + elements['recCkpt'].value);
+  }
+  await syncAllCheckpointSelectors();
+  if (elements['recCkpt'].value !== '') {
+    throw new Error('pruned checkpoint was silently replaced on 2nd refresh: ' + elements['recCkpt'].value);
+  }
+  const postsBeforeBlocked = fetchBodies.length;
+  await submitRecordJob();
+  if (fetchBodies.length !== postsBeforeBlocked) {
+    throw new Error('submitRecordJob should be blocked while reselection is required');
+  }
+
+  // F-001: Switching to cached run B while refreshAll is fetching run A must NOT discard B's fresh response!
+  state.selectedRunId = 'runA';
+  state.overlayIds = new Set(['runA']);
+  state.detailByRun['runB'] = { checkpoint_options: [{ value: 'best.pt', label: 'best.pt' }], evals: [], segments: [] };
+  const pBgRef = refreshAll();
+  resolveNext('/monitor/api/runs', { ok: true, json: async () => ({ runs: [
+    { run_id: 'runA', run_key: 'runA', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 10, total_steps: 100, update: 1, segment_count: 1, replay_count: 0 },
+    { run_id: 'runB', run_key: 'runB', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 20, total_steps: 100, update: 2, segment_count: 1, replay_count: 0 },
+  ] }) });
+  await new Promise(r => setTimeout(r, 0));
+  // User switches recRunSel to cached runB while refreshAll is still fetching runA.
+  elements['recRunSel'].value = 'runB';
+  const pUserB = syncCheckpointSelector('recCkpt', 'runB', 'best.pt', null, true);
+  // Now refreshAll's runA fetch completes BEFORE runB's forced fetch completes!
+  resolveNext('/monitor/api/runs/runA/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/runA', { ok: true, json: async () => ({
+    run_key: 'runA', evals: [], segments: [], checkpoint_options: [{ value: 'best.pt', label: 'best.pt' }],
+  }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/models', { ok: true, json: async () => ({ models: [] }) });
+  await pBgRef;
+  // Now runB's forced fetch resolves with ONLY latest.pt!
+  resolveNext('/monitor/api/runs/runB/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/runB', { ok: true, json: async () => ({
+    run_key: 'runB', evals: [], segments: [], checkpoint_options: [{ value: 'latest.pt', label: 'latest.pt' }],
+  }) });
+  await pUserB;
+  if (!optionValuesOf(elements['recCkpt']).includes('latest.pt') || optionValuesOf(elements['recCkpt']).includes('best.pt')) {
+    throw new Error('background refreshAll discarded fresh runB checkpoints: ' + JSON.stringify(optionValuesOf(elements['recCkpt'])));
+  }
+
+  // F-006: Uncached failing run triggers EXACTLY 1 metrics+detail request pair during refreshAll!
+  delete state.detailByRun['runBad'];
+  state.selectedRunId = 'runBad';
+  state.overlayIds = new Set(['runBad']);
+  const badBefore = fetchCounts['/monitor/api/runs/runBad'] || 0;
+  const pBadRef = refreshAll();
+  resolveNext('/monitor/api/runs', { ok: true, json: async () => ({ runs: [
+    { run_id: 'runBad', run_key: 'runBad', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 1, total_steps: 100, update: 1, segment_count: 1, replay_count: 0 },
+  ] }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/runs/runBad/metrics', { ok: false, status: 500, text: async () => 'err' });
+  resolveNext('/monitor/api/runs/runBad', { ok: false, status: 500, text: async () => 'err' });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/models', { ok: true, json: async () => ({ models: [] }) });
+  await pBadRef;
+  if ((fetchCounts['/monitor/api/runs/runBad'] || 0) - badBefore !== 1) {
+    throw new Error('failing uncached run retried multiple times in one refreshAll: ' + ((fetchCounts['/monitor/api/runs/runBad'] || 0) - badBefore));
   }
 
   // Rapid switch race: rSlow resolves AFTER rFast -> rFast wins.
@@ -1208,7 +1280,7 @@ global.fetch = (url, opts) => {
                 p = self.store.resolve_checkpoint_file(rid_dd, v)
                 self.assertTrue(p.is_file(), f"checkpoint option {v!r} failed to resolve")
 
-            # F-005: A newer unsaved is_best eval (no snapshot) MUST NOT mislabel older best.pt!
+            # F-005 & F-011: Newer unsaved is_best eval must NOT mislabel older best.pt, and equal-size/same-mtime replacement drops stale label!
             rep2 = _sample_report()
             rep2["overall"]["win_rate"] = 0.95
             self.store.record_eval(rid_dd, step=24576, update=2, report=rep2, is_best=True, checkpoint_relpath=None)
@@ -1216,6 +1288,13 @@ global.fetch = (url, opts) => {
             best_lbl2 = next(o["label"] for o in det2["checkpoint_options"] if o["value"] == "best.pt")
             self.assertIn("step 12,288", best_lbl2)
             self.assertNotIn("24,576", best_lbl2)
+            best_file = art_dd / "checkpoints" / "best.pt"
+            st_b = best_file.stat()
+            best_file.write_bytes(b"DIFF")
+            _os.utime(best_file, ns=(st_b.st_atime_ns, st_b.st_mtime_ns))
+            det3 = ui_client.get(f"/monitor/api/runs/{rid_dd}").json()
+            best_lbl3 = next(o["label"] for o in det3["checkpoint_options"] if o["value"] == "best.pt")
+            self.assertEqual(best_lbl3, "best.pt")
 
             # F-008: Cyclic symlink alias MUST NOT break get_run_detail (returns 200 and skips cyclic latest.pt).
             (art_dd / "checkpoints" / "latest.pt").unlink()
