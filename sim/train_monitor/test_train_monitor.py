@@ -8,15 +8,19 @@ import io
 import json
 from pathlib import Path
 import secrets
+import shutil
+import subprocess
 import tempfile
 import time
 import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import httpx
+import torch
 
 from sim.native_train.model import ModelConfig
-from sim.native_train.ppo import PPOConfig, train_ppo
+from sim.native_train.ppo import PPOConfig, main as ppo_main, train_ppo
 from sim.train_monitor.import_run import import_run_local, import_run_remote
 from sim.train_monitor.lineage import (
     classify_stage,
@@ -133,11 +137,13 @@ class TrainMonitorTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_f001_f015_cli_token_redaction_and_stage_classification(self):
-        # F-001: Redact both `--tracker-token val` and `--tracker-token=val`.
+        # F-001: Redact both `--tracker-token val` and `--tracker-token=val`, plus abbreviated spellings,
+        # and verify PPO's ArgumentParser disables option abbreviation (`allow_abbrev=False`).
         clean = sanitize_cli_args([
             "--shard", "overworld",
             "--tracker-token", TEST_TOKEN,
             f"--tracker-token={TEST_TOKEN}",
+            "--tracker-t", TEST_TOKEN,
             "--api-key=secret123",
             "--lr", "3e-4",
         ])
@@ -145,6 +151,9 @@ class TrainMonitorTests(unittest.TestCase):
         self.assertNotIn(TEST_TOKEN, joined)
         self.assertNotIn("secret123", joined)
         self.assertIn("--lr 3e-4", joined)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                ppo_main(["--tracker-t", TEST_TOKEN])
 
         # F-015: Mixed S1+S2 scenarios -> `full`, never `stage_a`.
         self.assertEqual(classify_stage("full", ["ow_s1_spider_zero_hit"]), "full")
@@ -177,15 +186,18 @@ class TrainMonitorTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.store.resolve_checkpoint_file(a["run_id"], "best.pt")
 
-        # F-003: Reject uploads outside checkpoints/*.pt and replays/**.{dstreplay,rl.jsonl}.
+        # F-003 / F-019 / F-025: Reject uploads outside checkpoints/*.pt and replays/**.{dstreplay,rl.jsonl}
+        # and block hub-owned checkpoints/registered/* and replays/_generated/*.
         rid = a["run_id"]
-        for bad_path in ("monitor/evals_index.jsonl", "evals/eval-000000001/report.json",
-                         "checkpoints/sub/a.pt", "checkpoints/bad.txt", "replays/bad.sh", "../x.pt"):
+        for bad_path in (
+            "monitor/evals_index.jsonl", "evals/eval-000000001/report.json",
+            "checkpoints/sub/a.pt", "checkpoints/registered/step-000000001-deadbeef.pt",
+            "checkpoints/bad.txt", "replays/bad.sh", "replays/_generated/k/a.dstreplay", "../x.pt",
+        ):
             with self.assertRaises(ValueError, msg=f"expected rejection for {bad_path}"):
                 self.store.store_artifact(rid, bad_path, b"evil")
 
         # F-005: Failed MLflow write does NOT suppress retry!
-        orig_log_batch = self.store.client.log_batch
         with patch.object(self.store.client, "log_batch", side_effect=RuntimeError("db locked")):
             with self.assertRaises(RuntimeError):
                 self.store.record_metrics(rid, [{"steps": 100, "update": 1, "actor_loss": -0.05}])
@@ -193,9 +205,17 @@ class TrainMonitorTests(unittest.TestCase):
         self.assertEqual(self.store.record_metrics(rid, [{"steps": 100, "update": 1, "actor_loss": -0.05}]), 1)
         self.assertEqual(self.store.record_metrics(rid, [{"steps": 100, "update": 1, "actor_loss": -0.05}]), 0)
         self.assertEqual(len(self.store.get_run_metrics(rid)), 1)
-        _ = orig_log_batch
 
-        # F-012: Duplicate segment & eval retries are idempotent; no duplicate model versions.
+        # F-034: Out-of-order late metric batch (step 50 after step 100) preserves history without regressing latest progress!
+        self.assertEqual(self.store.record_metrics(rid, [{"steps": 50, "update": 0, "actor_loss": -0.2}]), 1)
+        listed_a = {r["run_id"]: r for r in self.store.list_runs()}[rid]
+        self.assertEqual(listed_a["steps"], 100)
+
+        # F-028: Malformed metric field rejected on ingest.
+        with self.assertRaises(ValueError):
+            self.store.record_metrics(rid, [{"steps": 150, "spammed_verbs": 123}])
+
+        # F-012 / F-025 / F-032: Segment dedup, immutable checkpoint write-once, partial eval retry, and late registration.
         s1 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
         s2 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
         self.assertEqual(s1["segment_idx"], s2["segment_idx"])
@@ -205,34 +225,96 @@ class TrainMonitorTests(unittest.TestCase):
         ev_no_ckpt = self.store.record_eval(rid, step=100, update=1, report=_sample_report(), is_best=True)
         self.assertIsNone(ev_no_ckpt["model_version"])
 
-        # Eval with verified immutable checkpoint registers once and deduplicates on retry.
-        self.store.store_artifact(rid, "checkpoints/best-step-000000200-deadbeef.pt", b"WEIGHTS_200")
+        # F-025: Immutable snapshot re-upload is idempotent for identical bytes and rejected for conflicting bytes.
+        snap_rel = "checkpoints/best-step-000000200-deadbeef.pt"
+        self.store.store_artifact(rid, snap_rel, b"WEIGHTS_200")
+        self.assertTrue(self.store.store_artifact(rid, snap_rel, b"WEIGHTS_200").get("deduplicated"))
+        with self.assertRaises(ValueError):
+            self.store.store_artifact(rid, snap_rel, b"TAMPERED_200")
+
+        # F-025: Mutable best.pt cannot be registered as a Model Version.
+        self.store.store_artifact(rid, "checkpoints/best.pt", b"MUTABLE")
+        with self.assertRaises(ValueError):
+            self.store.record_eval(
+                rid, step=150, update=1, report=_sample_report(), is_best=True,
+                checkpoint_relpath="checkpoints/best.pt", register_model=True,
+            )
+
+        # F-032: Recording with register_model=False then retrying with register_model=True registers without re-logging metrics!
+        ev_unreg = self.store.record_eval(
+            rid, step=200, update=2, report=_sample_report(), is_best=True,
+            checkpoint_relpath=snap_rel, register_model=False,
+        )
+        self.assertIsNone(ev_unreg["model_version"])
+        # F-012: Simulate failure during model version creation; retry must NOT duplicate val/win_rate metric!
+        with patch.object(self.store.client, "create_model_version", side_effect=RuntimeError("registry busy")):
+            with self.assertRaises(RuntimeError):
+                self.store.record_eval(
+                    rid, step=200, update=2, report=_sample_report(), is_best=True,
+                    checkpoint_relpath=snap_rel, register_model=True,
+                )
         ev1 = self.store.record_eval(
             rid, step=200, update=2, report=_sample_report(), is_best=True,
-            checkpoint_relpath="checkpoints/best-step-000000200-deadbeef.pt",
+            checkpoint_relpath=snap_rel, register_model=True,
         )
         ev2 = self.store.record_eval(
             rid, step=200, update=2, report=_sample_report(), is_best=True,
-            checkpoint_relpath="checkpoints/best-step-000000200-deadbeef.pt",
+            checkpoint_relpath=snap_rel, register_model=True,
         )
         self.assertIsNotNone(ev1["model_version"])
+        self.assertIn("checkpoints/registered/", ev1["model_version"]["source"])
         self.assertTrue(ev2.get("deduplicated"))
+        self.assertEqual(len(self.store.client.get_metric_history(rid, "val/win_rate")), 2)  # step 100 and step 200 once each
+        # F-032: Conflicting report for existing step is rejected.
+        with self.assertRaises(ValueError):
+            self.store.record_eval(rid, step=200, update=2, report=_sample_report(0.99), is_best=True)
+
         models = self.store.list_models()
         self.assertEqual(len(models[0]["versions"]), 1)
         self.store.promote_model_alias(models[0]["name"], ev1["model_version"]["version"], "champion")
         self.assertEqual(self.store.list_models()[0]["aliases"]["champion"], ev1["model_version"]["version"])
+
+        # F-033: Terminated run reactivates in MLflow on new live segment; stale heartbeat from old segment ignored.
+        self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-abc", "steps": 200})
+        self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
+        self.store.record_heartbeat(rid, {"status": "running", "segment_id": "seg-abc", "steps": 180})
+        self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
+        self.store.record_segment(rid, {"segment_id": "seg-resumed", "start_step": 200, "git_sha": "2222222", "provenance": "live"})
+        self.assertEqual(self.store.get_run_detail(rid)["status"], "running")
 
     def test_f006_f007_two_listener_guards_size_limits_and_csrf(self):
         ingest_app = create_ingest_app(self.store, token=TEST_TOKEN)
         ic = TestClient(ingest_app)
         hdrs = {"Authorization": f"Bearer {TEST_TOKEN}"}
 
-        # F-006: Pre-auth rejects unauthorized oversized JSON before parsing; authorized oversized JSON gets 413.
+        # F-006 / F-031: Pre-auth rejects unauthorized requests; oversized JSON with OR without Content-Length gets 413!
         self.assertEqual(ic.post("/ingest/v1/runs/upsert", content=b"{" * 100).status_code, 401)
         big_json = b'{"x":"' + b"a" * (MAX_JSON_INGEST_BYTES + 1024) + b'"}'
         self.assertEqual(ic.post("/ingest/v1/runs/upsert", headers=hdrs, content=big_json).status_code, 413)
 
-        # F-007: Dashboard Host allowlist, Origin required on mutations, scheme/host/Sec-Fetch-Site enforced.
+        def _chunked_big():
+            yield b'{"x":"'
+            for _ in range((MAX_JSON_INGEST_BYTES // 65536) + 2):
+                yield b"b" * 65536
+            yield b'"}'
+
+        self.assertEqual(ic.post("/ingest/v1/runs/upsert", headers=hdrs, content=_chunked_big()).status_code, 413)
+
+        # F-005 / F-028: Transient MLflow failure returns 503 (retryable), malformed metric returns 400 (permanent).
+        up = ic.post("/ingest/v1/runs/upsert", headers=hdrs, json={"experiment": "exp-http", "run_key": "r_http"}).json()
+        rid = up["run_id"]
+        self.assertEqual(
+            ic.post(f"/ingest/v1/runs/{rid}/metrics", headers=hdrs, json={"rows": [{"steps": 1, "spammed_verbs": 99}]}).status_code,
+            400,
+        )
+        with patch.object(self.store.client, "log_batch", side_effect=RuntimeError("sqlite busy")):
+            self.assertEqual(
+                ic.post(f"/ingest/v1/runs/{rid}/metrics", headers=hdrs, json={"rows": [{"steps": 1, "actor_loss": -0.1}]}).status_code,
+                503,
+            )
+
+        # F-007 / F-030: Dashboard Host allowlist, Origin required on mutations, scheme/host/Sec-Fetch-Site enforced,
+        # and viewer proxy forwards CSP + X-Content-Type-Options.
         viewer_mgr = ViewerProxyManager(stage_dir=self.root / "stage", viewer_bin=self.root / "nonexistent")
         job_mgr = ReplayJobManager(self.store)
         try:
@@ -256,6 +338,21 @@ class TrainMonitorTests(unittest.TestCase):
                     "/api/select?primary=a.dstreplay",
                     headers={"Host": "borg-pc-1:8780", "Origin": "http://borg-pc-1:8780", "Sec-Fetch-Site": "cross-site"},
                 ).status_code, 403)
+                # F-030: Proxied viewer response preserves CSP and X-Content-Type-Options.
+                fake_upstream = httpx.Response(
+                    200,
+                    content=b"<html>viewer</html>",
+                    headers={
+                        "content-type": "text/html; charset=utf-8",
+                        "content-security-policy": "default-src 'self'",
+                        "x-content-type-options": "nosniff",
+                    },
+                )
+                with patch("httpx.AsyncClient.request", return_value=fake_upstream):
+                    vr = uc.get("/viewer", headers={"Host": "borg-pc-1:8780"})
+                    self.assertEqual(vr.status_code, 200)
+                    self.assertEqual(vr.headers.get("content-security-policy"), "default-src 'self'")
+                    self.assertEqual(vr.headers.get("x-content-type-options"), "nosniff")
         finally:
             job_mgr.shutdown()
             viewer_mgr.stop()
@@ -286,8 +383,8 @@ class TrainMonitorTests(unittest.TestCase):
         spool_text = (out_dir / "tracker_spool.jsonl").read_text(encoding="utf-8")
         self.assertNotIn(ephemeral_token, spool_text)
 
-        # F-011: Restarting in the SAME out_dir with a NEW run_key delivers pending snap_a records to snap_a!
-        # F-014: Inject a permanently rejected record ahead of valid records; spool dead-letters it and advances.
+        # F-011 / F-014: Inject a permanently rejected record, a structurally invalid JSON object (missing fields),
+        # AND an unterminated truncated tail line before restart; all must quarantine cleanly without blocking snap_b!
         with (out_dir / "tracker_spool.jsonl").open("a", encoding="utf-8") as f:
             f.write(json.dumps({
                 "kind": "artifact_file",
@@ -295,6 +392,8 @@ class TrainMonitorTests(unittest.TestCase):
                 "rel_path": "monitor/forbidden.json",
                 "local_path": str(best_pt),
             }) + "\n")
+            f.write(json.dumps({"kind": "metrics"}) + "\n")  # missing campaign & row
+            f.write('{"kind":"metrics","truncated_no_newline":true')  # truncated tail without \n
 
         with _InProcessIngestTransport(ingest_app) as srv:
             rep2 = TrainingReporter(
@@ -349,30 +448,47 @@ class TrainMonitorTests(unittest.TestCase):
         )
         (run_dir / "eval-000012288" / "report.json").write_text(json.dumps(_sample_report(0.6)), encoding="utf-8")
         (run_dir / "eval-000024576" / "report.json").write_text(json.dumps(_sample_report(0.85)), encoding="utf-8")
-        (run_dir / "best.pt").write_bytes(b"FINAL_BEST_24576")
+        # F-016: Unreadable/non-torch best.pt MUST NOT auto-register unverified weights!
+        (run_dir / "best.pt").write_bytes(b"UNVERIFIED_BYTES")
+        res_unverified = import_run_local(self.store, run_dir, run_key="hist_unverified")
+        self.assertIsNone(res_unverified["registered_checkpoint_step"])
+        self.assertEqual(len(self.store.list_models()), 0)
+
+        # Now save a real verifiable torch checkpoint with embedded training_state['steps'] == 24576.
+        torch.save({"training_state": {"steps": 24576, "update": 2}}, run_dir / "best.pt")
         # F-017: Identically named replays in two different milestone subdirs must BOTH survive!
         (run_dir / "replays" / "step-000012288" / "ow_s1_tallbird-1000014.dstreplay").write_bytes(b"DSTRPL01_OLD")
         (run_dir / "replays" / "step-000012288" / "ow_s1_tallbird-1000014.rl.jsonl").write_text("{}\n", encoding="utf-8")
         (run_dir / "replays" / "step-000024576" / "ow_s1_tallbird-1000014.dstreplay").write_bytes(b"DSTRPL01_NEW")
         (run_dir / "replays" / "step-000024576" / "ow_s1_tallbird-1000014.rl.jsonl").write_text("{}\n", encoding="utf-8")
 
-        res1 = import_run_local(self.store, run_dir)
+        # F-018: Even with explicit --train-bin override, do NOT fabricate dst_build or obs_schema!
+        fake_train = self.root / "train.bin"
+        fake_train.write_bytes(b"TRAIN_BANK")
+        res1 = import_run_local(self.store, run_dir, train_bin=fake_train)
         self.assertEqual(res1["replays_imported"], 2)
         self.assertEqual(res1["registered_checkpoint_step"], 24576)
 
-        # F-018: No fabricated current git SHA, git_dirty=False, or dataset digests without explicit input!
         det = self.store.get_run_detail(res1["run_id"])
         seg = det["segments"][0]
         self.assertIsNone(seg["git_sha"])
         self.assertIsNone(seg["git_dirty"])
-        self.assertEqual(seg["dataset_digests"], {})
+        self.assertIn("train_bin_sha256", seg["dataset_digests"])
+        self.assertNotIn("dst_build", seg["dataset_digests"])
+        self.assertNotIn("obs_schema", seg["dataset_digests"])
         self.assertEqual(seg["provenance"], "backfilled")
 
-        # F-016: Only the final matching eval (24576) got a registered Model Version (not 12288!).
+        # F-016: Only the verified matching eval (24576) got a registered Model Version (not 12288!).
         models = self.store.list_models()
         self.assertEqual(len(models), 1)
         self.assertEqual(len(models[0]["versions"]), 1)
         self.assertEqual(models[0]["versions"][0]["tags"]["dst.step"], "24576")
+
+        # F-026: Re-importing with copy_best_pt=False (--no-copy-best) preserves existing checkpoint & model bindings!
+        import_run_local(self.store, run_dir, copy_best_pt=False)
+        ev24 = next(e for e in self.store.get_run_detail(res1["run_id"])["evals"] if e["step"] == 24576)
+        self.assertIsNotNone(ev24.get("checkpoint_relpath"))
+        self.assertIsNotNone(ev24.get("model_version"))
 
         # F-017: Both replay files exist with distinct bytes.
         replays = self.store.list_replays(res1["run_id"])
@@ -380,16 +496,20 @@ class TrainMonitorTests(unittest.TestCase):
         bytes_set = {self.store.resolve_replay_file(res1["run_id"], r["rel_path"]).read_bytes() for r in replays}
         self.assertEqual(bytes_set, {b"DSTRPL01_OLD", b"DSTRPL01_NEW"})
 
-        # Remote backfill shares discovery and is idempotent on repeat.
+        # Remote backfill shares discovery, preserves bindings on --no-copy-best, and is idempotent on repeat.
         ingest_app = create_ingest_app(self.store, token=TEST_TOKEN)
         with _InProcessIngestTransport(ingest_app) as srv:
             r1 = import_run_remote(srv.url, TEST_TOKEN, run_dir, run_key="hist_remote")
-            r2 = import_run_remote(srv.url, TEST_TOKEN, run_dir, run_key="hist_remote")
+            r2 = import_run_remote(srv.url, TEST_TOKEN, run_dir, run_key="hist_remote", upload_best_pt=False)
             self.assertEqual(r1["replays_imported"], 2)
+            self.assertEqual(r1["registered_checkpoint_step"], 24576)
             self.assertEqual(r2["metrics_added"], 0)
             self.assertEqual(len(self.store.get_run_detail(r1["run_id"])["segments"]), 1)
+            ev_rem = next(e for e in self.store.get_run_detail(r1["run_id"])["evals"] if e["step"] == 24576)
+            self.assertIsNotNone(ev_rem.get("checkpoint_relpath"))
+            self.assertIsNotNone(ev_rem.get("model_version"))
 
-    def test_f019_replay_cache_key_changes_with_weights_and_horizon(self):
+    def test_f019_f024_f029_replay_cache_scenario_validation_and_viewer_staging(self):
         rid = self.store.upsert_run(experiment="exp-cache", run_key="r_cache")["run_id"]
         self.store.store_artifact(rid, "checkpoints/best.pt", b"WEIGHTS_V1")
         jm = ReplayJobManager(self.store, scripts_zip=self.root / "scripts.zip")
@@ -400,8 +520,25 @@ class TrainMonitorTests(unittest.TestCase):
             k3 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=1350, shard="overworld", with_critic=True)
             k4 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="caves", with_critic=True)
             self.assertEqual(len({k1, k2, k3, k4}), 4)
+            # F-024: Path-like or unknown scenario names are rejected before queueing or cleanup!
+            for bad_scen in ("../../escape", "ow_s1_spider/evil", "not_a_real_scenario"):
+                with self.assertRaises(ValueError):
+                    jm.submit_record(run_id=rid, checkpoint_ref="best.pt", scenario=bad_scen)
         finally:
             jm.shutdown()
+
+        # F-029: Replacing a replay or its telemetry sidecar produces a new staged file with updated bytes!
+        self.store.store_artifact(rid, "replays/run/s-1.dstreplay", b"DSTRPL01_V1")
+        self.store.store_artifact(rid, "replays/run/s-1.rl.jsonl", b'{"v":1}\n')
+        vm = ViewerProxyManager(stage_dir=self.root / "stage_f029", viewer_bin=self.root / "nonexistent")
+        src = self.store.resolve_replay_file(rid, "replays/run/s-1.dstreplay")
+        name1 = vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")
+        self.assertEqual((vm.stage_dir / name1).read_bytes(), b"DSTRPL01_V1")
+        # Atomically replace replay bytes -> staging name updates and serves new bytes.
+        self.store.store_artifact(rid, "replays/run/s-1.dstreplay", b"DSTRPL01_V2")
+        name2 = vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")
+        self.assertNotEqual(name1, name2)
+        self.assertEqual((vm.stage_dir / name2).read_bytes(), b"DSTRPL01_V2")
 
     def test_anomalies_milestone_selection_and_token_file(self):
         tok_path = self.root / "tok"
@@ -431,6 +568,78 @@ class TrainMonitorTests(unittest.TestCase):
         self.assertNotIn("onchange=", html)
         self.assertIn("refreshGen", html)
         self.assertIn("scSelectedStep", html)
+        self.assertIn("scorecardGen", html)
+
+        # F-022 behavioral test: verify reverse-order async renderScorecard completion never mixes rows/buttons!
+        if shutil.which("node"):
+            script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
+            # Strip top-level bootstrap calls at bottom of script.
+            script_defs = script.split("loadInfo();", 1)[0]
+            harness = r"""
+const elements = {};
+function makeEl(tag, id) {
+  const el = {
+    tagName: tag, id: id || '', value: '', textContent: '', className: '',
+    disabled: false, style: {}, dataset: {}, children: [], listeners: {},
+    setAttribute(k, v) { this[k] = v; },
+    addEventListener(ev, fn) { this.listeners[ev] = fn; },
+    appendChild(c) { this.children.push(c); return c; },
+    replaceChildren(...cs) { this.children = cs; },
+    classList: { add(){}, remove(){} },
+  };
+  if (id) elements[id] = el;
+  return el;
+}
+for (const id of ['btnRefresh','xAxisSel','showSegMarkers','scRunSel','scEvalSel','scCmpRunSel','scCmpEvalSel',
+  'replayFilter','btnReloadReplays','btnSubmitRec','btnSubmitDiff','scTbody','scWeightNote','scOverallPill',
+  'standoffPill','verbStrip','recRunSel','recCkpt','recScenario','recSeed','mlflowLink','runCountPill']) {
+  makeEl('div', id);
+}
+global.document = {
+  getElementById: (id) => elements[id] || makeEl('div', id),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (t) => ({ text: String(t) }),
+  querySelectorAll: () => [],
+  querySelector: () => ({ click(){} }),
+};
+global.window = { addEventListener(){} };
+global.EventSource = class { addEventListener(){} };
+const pending = {};
+global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
+""" + script_defs + r"""
+(async () => {
+  state.detailByRun['r1'] = { evals: [
+    { step: 100, report_digest: 'd1', checkpoint_relpath: 'checkpoints/registered/step-100.pt' },
+    { step: 200, report_digest: 'd2', checkpoint_relpath: 'checkpoints/registered/step-200.pt' },
+  ]};
+  state.metricsByRun['r1'] = [];
+  elements['scRunSel'].value = 'r1';
+  elements['scEvalSel'].value = '100';
+  const p1 = renderScorecard();
+  elements['scEvalSel'].value = '200';
+  const p2 = renderScorecard();
+  // Resolve step 200 FIRST, then step 100 SECOND (reverse order!).
+  const mkRep = (scen, wr) => ({
+    overall: { win_rate: wr, avg_hits_taken: 0, avg_return: 1 },
+    standoff: { passed: 32, total: 32 }, verb_census: [],
+    tiers: { [scen]: { win_rate: wr, avg_hits_taken: 0, avg_dmg_taken: 0, avg_return: 1, passed: true } },
+  });
+  pending['/monitor/api/runs/r1/evals/200']({ ok: true, json: async () => mkRep('scen_200', 0.9) });
+  await p2;
+  pending['/monitor/api/runs/r1/evals/100']({ ok: true, json: async () => mkRep('scen_100', 0.1) });
+  await p1;
+  const rows = elements['scTbody'].children;
+  if (rows.length !== 1) throw new Error('expected 1 row, got ' + rows.length);
+  const scenText = rows[0].children[0].children[0].text;
+  const btnTitle = rows[0].children[12].children[0].title;
+  if (scenText !== 'scen_200') throw new Error('stale scenario rendered: ' + scenText);
+  if (!btnTitle.includes('step-200.pt')) throw new Error('stale checkpoint bound: ' + btnTitle);
+  console.log('OK_SCORECARD_RACE');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+            proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(proc.returncode, 0, msg=f"Node SPA race test failed: {proc.stderr}\n{proc.stdout}")
+            self.assertIn("OK_SCORECARD_RACE", proc.stdout)
 
         # F-023: latest_metric.json persisted and reloaded across fresh MonitorStore instances.
         rid = self.store.upsert_run(experiment="exp-o1", run_key="o1_run")["run_id"]

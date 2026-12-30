@@ -816,8 +816,22 @@ def _train(cfg, pool):
                      if (cfg.compile and not cfg.eval_telemetry) else None)
     collector = RolloutCollector(pool, model, cfg, curriculum, critic_trunk_fn=critic_trunk_fn)
     out.mkdir(parents=True, exist_ok=True)
+    import os as _os
+    import shutil as _shutil
     from ..train_monitor.lineage import classify_stage
     from ..train_monitor.reporter import TrainingReporter
+    pinned_resume: Path | None = None
+    if cfg.resume and Path(cfg.resume).is_file():
+        # Pin the exact resume checkpoint bytes before the training loop can overwrite latest.pt.
+        try:
+            snap_dir = out / ".tracker_snapshots"
+            snap_dir.mkdir(parents=True, exist_ok=True)
+            pinned_resume = snap_dir / f"resume-parent-{_os.getpid()}-{int(time.time() * 1000)}.pt"
+            tmp_pin = pinned_resume.with_suffix(".pt.tmp")
+            _shutil.copy2(cfg.resume, tmp_pin)
+            tmp_pin.replace(pinned_resume)
+        except OSError:
+            pinned_resume = Path(cfg.resume)
     mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
     stage_label = classify_stage(explicit_stage=cfg.stage, scenario_names=mix_names, run_name=out.name)
     reporter = TrainingReporter.from_env(
@@ -843,7 +857,7 @@ def _train(cfg, pool):
         eval_pool_options=cfg.eval_pool_options,
         start_step=steps,
         start_update=update,
-        parent_checkpoint=cfg.resume,
+        parent_checkpoint=pinned_resume,
         auto_milestone_replays=cfg.auto_milestone_replays,
     )
     completed_cleanly = False
@@ -931,7 +945,11 @@ def train_ppo(config: PPOConfig, pool: DstNativePool | MultiScenarioPool | None 
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        allow_abbrev=False,
+    )
     defaults = PPOConfig()
     parser.add_argument("--shard", choices=("overworld", "caves", "all"), default=defaults.shard)
     parser.add_argument("--stage", choices=("stage_a", "stage_b", "full"),

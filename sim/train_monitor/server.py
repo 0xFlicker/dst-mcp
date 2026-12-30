@@ -22,6 +22,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
+from mlflow.exceptions import MlflowException
 from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
@@ -88,7 +89,8 @@ class _IngestGuardMiddleware:
             return
 
         path = scope.get("path", "")
-        max_bytes = MAX_ARTIFACT_BYTES if path.endswith("/artifact") else MAX_JSON_INGEST_BYTES
+        is_artifact = path.endswith("/artifact")
+        max_bytes = MAX_ARTIFACT_BYTES if is_artifact else MAX_JSON_INGEST_BYTES
         cl = headers.get("content-length")
         if cl is not None:
             if not cl.isdigit() or int(cl) > max_bytes:
@@ -96,31 +98,50 @@ class _IngestGuardMiddleware:
                 await resp(scope, receive, send)
                 return
 
-        # Enforce streaming byte ceiling even when Content-Length is omitted (chunked encoding).
+        if not is_artifact:
+            # Pre-read bounded JSON body BEFORE FastAPI parses JSON so chunked/no-Content-Length
+            # oversized payloads ALWAYS receive HTTP 413 (never translated to 400).
+            buf = bytearray()
+            while True:
+                msg = await receive()
+                if msg.get("type") == "http.disconnect":
+                    return
+                if msg.get("type") == "http.request":
+                    chunk = msg.get("body", b"")
+                    if len(buf) + len(chunk) > max_bytes:
+                        resp = JSONResponse({"detail": "payload too large"}, status_code=413)
+                        await resp(scope, receive, send)
+                        return
+                    buf.extend(chunk)
+                    if not msg.get("more_body", False):
+                        break
+            delivered = False
+            body_bytes = bytes(buf)
+
+            async def _replay_receive():
+                nonlocal delivered
+                if not delivered:
+                    delivered = True
+                    return {"type": "http.request", "body": body_bytes, "more_body": False}
+                return {"type": "http.disconnect"}
+
+            await self.app(scope, _replay_receive, send)
+            return
+
+        # Binary artifact streaming guard (enforces byte ceiling even without Content-Length).
         seen = 0
-        too_large = False
 
         async def _bounded_receive():
-            nonlocal seen, too_large
+            nonlocal seen
             msg = await receive()
             if msg.get("type") == "http.request":
                 body = msg.get("body", b"")
                 seen += len(body)
                 if seen > max_bytes:
-                    too_large = True
-                    raise _PayloadTooLarge()
+                    raise HTTPException(status_code=413, detail="payload too large")
             return msg
 
-        try:
-            await self.app(scope, _bounded_receive, send)
-        except _PayloadTooLarge:
-            if too_large:
-                resp = JSONResponse({"detail": "payload too large"}, status_code=413)
-                await resp(scope, receive, send)
-
-
-class _PayloadTooLarge(Exception):
-    pass
+        await self.app(scope, _bounded_receive, send)
 
 
 class _DashboardSecurityMiddleware:
@@ -207,6 +228,7 @@ class EvalRequest(BaseModel):
 class HeartbeatPayload(BaseModel):
     model_config = ConfigDict(extra="allow")
     ts: float | None = None
+    segment_id: str | None = Field(default=None, max_length=64)
     hostname: str | None = Field(default=None, max_length=128)
     host_type: str | None = Field(default=None, max_length=32)
     pid: int | None = Field(default=None, ge=0)
@@ -262,6 +284,19 @@ class DiffReplayRequest(BaseModel):
     shard: str | None = None
 
 
+def _raise_ingest_error(exc: Exception) -> None:
+    """Map permanent client errors to 4xx while letting transient DB/IO/MLflow errors return 503."""
+    if isinstance(exc, HTTPException):
+        raise exc
+    if isinstance(exc, (ValueError, KeyError)):
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if isinstance(exc, FileNotFoundError):
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if isinstance(exc, MlflowException) and getattr(exc, "error_code", None) == "RESOURCE_DOES_NOT_EXIST":
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    raise HTTPException(status_code=503, detail=f"transient storage error: {exc}") from exc
+
+
 # ----- Listener 2: Public-Facing Minimal Token-Only Ingest App -----
 
 def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
@@ -291,8 +326,8 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
                 tags=req.tags,
                 allow_reserved_tags=False,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            _raise_ingest_error(exc)
 
     @app.post("/ingest/v1/runs/{run_id}/segment")
     def ingest_segment(run_id: str, req: SegmentRequest) -> dict[str, Any]:
@@ -305,7 +340,7 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
         try:
             return store.record_segment(run_id, seg, git_diff=git_diff)
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _raise_ingest_error(exc)
 
     @app.post("/ingest/v1/runs/{run_id}/metrics")
     def ingest_metrics(run_id: str, req: MetricsRequest) -> dict[str, Any]:
@@ -313,7 +348,7 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
             added = store.record_metrics(run_id, req.rows)
             return {"run_id": run_id, "added": added}
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _raise_ingest_error(exc)
 
     @app.post("/ingest/v1/runs/{run_id}/eval")
     def ingest_eval(run_id: str, req: EvalRequest) -> dict[str, Any]:
@@ -328,17 +363,15 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
                 checkpoint_relpath=req.checkpoint_relpath,
                 register_model=req.register_model,
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            _raise_ingest_error(exc)
 
     @app.post("/ingest/v1/runs/{run_id}/heartbeat")
     def ingest_heartbeat(run_id: str, req: HeartbeatRequest) -> dict[str, Any]:
         try:
             return store.record_heartbeat(run_id, req.heartbeat.model_dump(exclude_none=True))
         except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            _raise_ingest_error(exc)
 
     @app.post("/ingest/v1/runs/{run_id}/artifact")
     async def ingest_artifact(
@@ -360,10 +393,8 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
                 raise HTTPException(status_code=400, detail=f"invalid X-Artifact-Meta-B64: {exc}") from exc
         try:
             return store.store_artifact(run_id, x_artifact_path, bytes(buf), metadata=meta)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except Exception as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            _raise_ingest_error(exc)
 
     return app
 
@@ -548,7 +579,7 @@ def create_ui_app(
         async with httpx.AsyncClient(timeout=15.0) as client:
             upstream = await client.request(request.method, url, headers=headers)
         resp_headers = {}
-        for h in ("content-type", "cache-control"):
+        for h in ("content-type", "cache-control", "content-security-policy", "x-content-type-options"):
             if h in upstream.headers:
                 resp_headers[h] = upstream.headers[h]
         return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)

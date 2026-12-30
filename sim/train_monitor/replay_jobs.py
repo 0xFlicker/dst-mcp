@@ -7,9 +7,11 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -24,12 +26,31 @@ from .store import MonitorStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VIEWER_BIN = REPO_ROOT / "sim" / "dst-rust-sim" / "target" / "release" / "dst-viewer"
+_SCENARIO_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
-def _safe_stage_stem(run_id: str, rel_path: str) -> str:
-    digest = hashlib.sha256(f"{run_id}:{rel_path}".encode("utf-8")).hexdigest()[:12]
+def _allowed_scenarios() -> frozenset[str]:
+    from sim.native_train.env import ALL_REAL_LUA_SCENARIOS
+
+    return frozenset(ALL_REAL_LUA_SCENARIOS)
+
+
+def validate_scenario_name(scenario: str) -> str:
+    """Strictly validate a single supported scenario name before queueing or touching the filesystem."""
+    if not isinstance(scenario, str):
+        raise ValueError("scenario must be a string")
+    s = scenario.strip()
+    if not s or not _SCENARIO_TOKEN_RE.match(s) or ".." in s or s in (".", ".."):
+        raise ValueError(f"invalid scenario name: {scenario!r}")
+    if s not in _allowed_scenarios():
+        raise ValueError(f"unsupported scenario name: {s!r}")
+    return s
+
+
+def _safe_stage_stem(run_id: str, rel_path: str, pair_digest: str) -> str:
+    digest = hashlib.sha256(f"{run_id}:{rel_path}:{pair_digest}".encode("utf-8")).hexdigest()[:12]
     stem = Path(rel_path).stem
-    clean = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in stem)[:48]
+    clean = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in stem)[:40]
     return f"{clean}_{digest}"
 
 
@@ -121,22 +142,23 @@ class ViewerProxyManager:
                     proc.kill()
                     proc.wait()
 
-    def _stage_file_pair(self, src_replay: Path, stem: str) -> str:
-        """Copy/hard-link a regular .dstreplay (+ optional .rl.jsonl) into stage_dir."""
+    def _stage_file_pair(self, src_replay: Path, run_id: str, rel_path: str) -> str:
+        """Atomically stage a content-addressed .dstreplay (+ optional .rl.jsonl) into stage_dir."""
+        src_tel = src_replay.with_suffix(".rl.jsonl")
+        rep_sha = sha256_file(src_replay) or ""
+        tel_sha = sha256_file(src_tel) if src_tel.is_file() else ""
+        stem = _safe_stage_stem(run_id, rel_path, f"{rep_sha}:{tel_sha}")
         dst_replay = self.stage_dir / f"{stem}.dstreplay"
         if not dst_replay.is_file():
-            try:
-                os.link(src_replay, dst_replay)
-            except OSError:
-                shutil.copy2(src_replay, dst_replay)
-        src_tel = src_replay.with_suffix(".rl.jsonl")
+            tmp = dst_replay.with_suffix(".dstreplay.tmp")
+            shutil.copy2(src_replay, tmp)
+            tmp.replace(dst_replay)
         if src_tel.is_file():
             dst_tel = self.stage_dir / f"{stem}.rl.jsonl"
             if not dst_tel.is_file():
-                try:
-                    os.link(src_tel, dst_tel)
-                except OSError:
-                    shutil.copy2(src_tel, dst_tel)
+                tmp_t = dst_tel.with_suffix(".rl.jsonl.tmp")
+                shutil.copy2(src_tel, tmp_t)
+                tmp_t.replace(dst_tel)
         return dst_replay.name
 
     def stage_and_select(
@@ -149,11 +171,11 @@ class ViewerProxyManager:
         diff_rel_path: str | None = None,
     ) -> dict[str, Any]:
         primary_src = store.resolve_replay_file(primary_run_id, primary_rel_path)
-        primary_name = self._stage_file_pair(primary_src, _safe_stage_stem(primary_run_id, primary_rel_path))
+        primary_name = self._stage_file_pair(primary_src, primary_run_id, primary_rel_path)
         diff_name = None
         if diff_run_id and diff_rel_path:
             diff_src = store.resolve_replay_file(diff_run_id, diff_rel_path)
-            diff_name = self._stage_file_pair(diff_src, _safe_stage_stem(diff_run_id, diff_rel_path))
+            diff_name = self._stage_file_pair(diff_src, diff_run_id, diff_rel_path)
 
         if not self.ensure_started():
             raise RuntimeError(f"dst-viewer binary unavailable or failed to start ({self.viewer_bin})")
@@ -245,6 +267,23 @@ class ReplayJobManager:
         self.store.publish_event("replay_job", snap)
         return snap
 
+    def _cache_identity(
+        self,
+        *,
+        ckpt_sha: str,
+        max_steps: int,
+        shard: str | None,
+        with_critic: bool,
+    ) -> dict[str, Any]:
+        return {
+            "ckpt_sha": ckpt_sha,
+            "max_steps": int(max_steps),
+            "shard": shard or "auto",
+            "with_critic": bool(with_critic),
+            "val_bank": sha256_file(self.val_bank) if self.val_bank and self.val_bank.is_file() else None,
+            "scripts": sha256_file(self.scripts_zip) if self.scripts_zip.is_file() else None,
+        }
+
     def _cache_dir_name(
         self,
         *,
@@ -254,16 +293,26 @@ class ReplayJobManager:
         with_critic: bool,
     ) -> str:
         # Content-addressed key covers weights SHA-256 and every parameter that changes output.
-        params_key = json.dumps({
-            "ckpt_sha": ckpt_sha,
-            "max_steps": int(max_steps),
-            "shard": shard or "auto",
-            "with_critic": bool(with_critic),
-            "val_bank": sha256_file(self.val_bank) if self.val_bank and self.val_bank.is_file() else None,
-            "scripts": sha256_file(self.scripts_zip) if self.scripts_zip.is_file() else None,
-        }, sort_keys=True)
+        params_key = json.dumps(
+            self._cache_identity(ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic),
+            sort_keys=True,
+        )
         digest = hashlib.sha256(params_key.encode("utf-8")).hexdigest()[:12]
         return f"ondemand-{ckpt_sha[:10]}-{digest}"
+
+    def _cache_meta_matches(self, expected: Path, identity: dict[str, Any]) -> bool:
+        meta_path = expected.with_suffix(".meta.json")
+        if not meta_path.is_file() or not _is_valid_replay_pair(expected):
+            return False
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return False
+        if meta.get("identity") != identity:
+            return False
+        rep_sha = sha256_file(expected)
+        tel_sha = sha256_file(expected.with_suffix(".rl.jsonl"))
+        return bool(rep_sha and tel_sha and meta.get("replay_sha256") == rep_sha and meta.get("rl_sha256") == tel_sha)
 
     def _record_one(
         self,
@@ -276,90 +325,116 @@ class ReplayJobManager:
         shard: str | None = None,
         with_critic: bool = True,
     ) -> dict[str, Any]:
-        ckpt = self.store.resolve_checkpoint_file(run_id, checkpoint_ref)
-        ckpt_sha = sha256_file(ckpt)
-        if not ckpt_sha:
-            raise FileNotFoundError(f"cannot hash checkpoint {ckpt}")
+        scenario = validate_scenario_name(scenario)
+        ckpt_src = self.store.resolve_checkpoint_file(run_id, checkpoint_ref)
         if not self.scripts_zip.is_file():
             raise FileNotFoundError(f"scripts.zip not found at {self.scripts_zip}")
         art = self.store.run_artifact_dir(run_id)
-        cache_dir = self._cache_dir_name(
-            ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
-        )
-        out_dir = art / "replays" / cache_dir
-        out_dir.mkdir(parents=True, exist_ok=True)
-        expected = out_dir / f"{scenario}-{seed}.dstreplay"
-        base_meta = {
-            "scenario": scenario,
-            "seed": seed,
-            "checkpoint": ckpt.name,
-            "checkpoint_sha256": ckpt_sha,
-            "max_steps": int(max_steps),
-            "shard": shard,
-            "reason": "on_demand",
-        }
-        # Reuse only when BOTH replay header and sidecar exist under the exact content-addressed key.
-        if _is_valid_replay_pair(expected):
-            return self.store.register_local_replay(run_id, expected, metadata=base_meta)
 
-        # Clean any partial/corrupt leftovers from an aborted recording under this cache key.
-        for leftover in (expected, expected.with_suffix(".rl.jsonl")):
-            if leftover.is_file():
-                leftover.unlink()
+        # Pin the exact checkpoint bytes BEFORE hashing or spawning the recorder so best.pt replacement cannot race.
+        with tempfile.TemporaryDirectory(prefix="dst_pin_") as tmp_dir:
+            pinned_ckpt = Path(tmp_dir) / "pinned.pt"
+            shutil.copy2(ckpt_src, pinned_ckpt)
+            ckpt_sha = sha256_file(pinned_ckpt)
+            if not ckpt_sha:
+                raise FileNotFoundError(f"cannot hash pinned checkpoint {ckpt_src}")
 
-        cmd = [
-            sys.executable,
-            "-m",
-            "sim.native_train.record_replay",
-            "--checkpoint",
-            str(ckpt),
-            "--scenarios",
-            scenario,
-            "--seed",
-            str(seed),
-            "--max-steps",
-            str(max_steps),
-            "--out-dir",
-            str(out_dir),
-            "--scripts-zip",
-            str(self.scripts_zip),
-            "--device",
-            "cpu",
-        ]
-        if shard:
-            cmd.extend(["--shard", shard])
-        if self.data_dir and self.data_dir.is_dir():
-            cmd.extend(["--data-dir", str(self.data_dir)])
-        if self.val_bank and self.val_bank.is_file():
-            cmd.extend(["--arena-bank", str(self.val_bank)])
-        if with_critic:
-            cmd.append("--critic")
+            identity = self._cache_identity(
+                ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
+            )
+            cache_dir = self._cache_dir_name(
+                ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
+            )
+            # Hub-owned reserved generated namespace (blocked from remote generic artifact uploads).
+            out_dir = (art / "replays" / "_generated" / cache_dir).resolve()
+            if art.resolve() not in out_dir.parents:
+                raise ValueError(f"generated replay dir escapes artifact root: {out_dir}")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            expected = (out_dir / f"{scenario}-{int(seed)}.dstreplay").resolve()
+            if expected.parent != out_dir:
+                raise ValueError(f"replay output escapes cache dir: {expected}")
 
-        proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=240, check=False)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or "").strip()[-800:]
-            raise RuntimeError(f"record_replay failed (rc={proc.returncode}): {err}")
-        parsed = {}
-        for line in reversed(proc.stdout.splitlines()):
-            line = line.strip()
-            if line.startswith("{"):
-                try:
-                    parsed = json.loads(line)
-                    break
-                except json.JSONDecodeError:
-                    pass
-        if not _is_valid_replay_pair(expected):
-            raise RuntimeError(f"record_replay succeeded but valid pair {expected.name} missing")
-        return self.store.register_local_replay(
-            run_id,
-            expected,
-            metadata={
-                **base_meta,
-                "outcome": parsed.get("outcome"),
-                "return": parsed.get("return"),
-                "steps": parsed.get("steps"),
-            },
-        )
+            base_meta = {
+                "scenario": scenario,
+                "seed": int(seed),
+                "checkpoint": ckpt_src.name,
+                "checkpoint_sha256": ckpt_sha,
+                "max_steps": int(max_steps),
+                "shard": shard,
+                "reason": "on_demand",
+            }
+            if self._cache_meta_matches(expected, identity):
+                return self.store.register_local_replay(run_id, expected, metadata=base_meta)
+
+            # Clean only verified worker-owned leftovers strictly inside out_dir.
+            for leftover in (expected, expected.with_suffix(".rl.jsonl"), expected.with_suffix(".meta.json")):
+                resolved_l = leftover.resolve()
+                if resolved_l.parent == out_dir and resolved_l.is_file():
+                    resolved_l.unlink()
+
+            cmd = [
+                sys.executable,
+                "-m",
+                "sim.native_train.record_replay",
+                "--checkpoint",
+                str(pinned_ckpt),
+                "--scenarios",
+                scenario,
+                "--seed",
+                str(int(seed)),
+                "--max-steps",
+                str(int(max_steps)),
+                "--out-dir",
+                str(out_dir),
+                "--scripts-zip",
+                str(self.scripts_zip),
+                "--device",
+                "cpu",
+            ]
+            if shard:
+                cmd.extend(["--shard", shard])
+            if self.data_dir and self.data_dir.is_dir():
+                cmd.extend(["--data-dir", str(self.data_dir)])
+            if self.val_bank and self.val_bank.is_file():
+                cmd.extend(["--arena-bank", str(self.val_bank)])
+            if with_critic:
+                cmd.append("--critic")
+
+            proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=240, check=False)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()[-800:]
+                raise RuntimeError(f"record_replay failed (rc={proc.returncode}): {err}")
+            parsed = {}
+            for line in reversed(proc.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        parsed = json.loads(line)
+                        break
+                    except json.JSONDecodeError:
+                        pass
+            if not _is_valid_replay_pair(expected):
+                raise RuntimeError(f"record_replay succeeded but valid pair {expected.name} missing")
+
+            meta_doc = {
+                "identity": identity,
+                "replay_sha256": sha256_file(expected),
+                "rl_sha256": sha256_file(expected.with_suffix(".rl.jsonl")),
+                "ts": time.time(),
+            }
+            meta_tmp = expected.with_suffix(".meta.json.tmp")
+            meta_tmp.write_text(json.dumps(meta_doc, sort_keys=True) + "\n", encoding="utf-8")
+            meta_tmp.replace(expected.with_suffix(".meta.json"))
+            return self.store.register_local_replay(
+                run_id,
+                expected,
+                metadata={
+                    **base_meta,
+                    "outcome": parsed.get("outcome"),
+                    "return": parsed.get("return"),
+                    "steps": parsed.get("steps"),
+                },
+            )
 
     def submit_record(
         self,
@@ -371,6 +446,7 @@ class ReplayJobManager:
         max_steps: int = 675,
         shard: str | None = None,
     ) -> dict[str, Any]:
+        scenario = validate_scenario_name(scenario)
         self.store.resolve_checkpoint_file(run_id, checkpoint_ref)
         job_id = uuid.uuid4().hex[:12]
         job = {
@@ -421,6 +497,7 @@ class ReplayJobManager:
         max_steps: int = 675,
         shard: str | None = None,
     ) -> dict[str, Any]:
+        scenario = validate_scenario_name(scenario)
         self.store.resolve_checkpoint_file(primary_run_id, primary_checkpoint)
         self.store.resolve_checkpoint_file(diff_run_id, diff_checkpoint)
         job_id = uuid.uuid4().hex[:12]

@@ -51,7 +51,7 @@ def _checkpoint_step_from_file(ckpt_path: Path) -> int | None:
 
 def _score_eval(report: dict[str, Any]) -> tuple:
     try:
-        from sim.native_train.eval import checkpoint_score
+        from sim.native_train.ppo import checkpoint_score
 
         return checkpoint_score(report)
     except Exception:
@@ -166,16 +166,14 @@ def _discover_replays(run_dir: Path, extra_replays_dir: Path | None) -> list[tup
 
 
 def _match_best_checkpoint_step(best_pt: Path, evals: list[dict[str, Any]]) -> int | None:
-    """Return the exact eval step whose weights match best.pt, never attributing final weights to older evals."""
+    """Return the exact verified eval step matching best.pt's embedded training_state['steps'], else None."""
     if not best_pt.is_file() or not evals:
         return None
     ckpt_step = _checkpoint_step_from_file(best_pt)
+    if ckpt_step is None:
+        return None
     eval_steps = {int(e["step"]) for e in evals}
-    if ckpt_step is not None:
-        return ckpt_step if ckpt_step in eval_steps else None
-    # Non-torch/unreadable checkpoint fallback: match ONLY the final is_best eval step.
-    best_steps = [int(e["step"]) for e in evals if e["is_best"]]
-    return max(best_steps) if best_steps else None
+    return ckpt_step if ckpt_step in eval_steps else None
 
 
 def _build_explicit_digests(
@@ -186,9 +184,11 @@ def _build_explicit_digests(
 ) -> dict[str, Any]:
     if not (train_bin or val_bin or scripts_zip):
         return {}
+    # Never fabricate current hardcoded DST build / observation schema for historical backfills.
     return capture_dataset_digests(
         {"arena_bank_path": str(train_bin) if train_bin else None, "scripts_zip": str(scripts_zip) if scripts_zip else None},
         {"arena_bank_path": str(val_bin) if val_bin else None},
+        include_runtime_defaults=False,
     )
 
 
@@ -241,16 +241,18 @@ def import_run_local(
     best_pt = run_dir / "best.pt"
     matched_best_step = _match_best_checkpoint_step(best_pt, evals)
     best_rel = None
-    if copy_best_pt and best_pt.is_file() and matched_best_step is not None:
-        digest = sha256_file(best_pt) or "unknown"
-        best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{digest[:8]}.pt"
+    if copy_best_pt and best_pt.is_file():
         raw = best_pt.read_bytes()
-        store.store_artifact(run_id, best_rel, raw)
         store.store_artifact(run_id, "checkpoints/best.pt", raw)
+        if matched_best_step is not None:
+            digest = sha256_file(best_pt) or "unknown"
+            best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{digest[:8]}.pt"
+            store.store_artifact(run_id, best_rel, raw)
 
+    registered_step: int | None = None
     for ev in evals:
         matches_ckpt = (matched_best_step is not None and int(ev["step"]) == matched_best_step and best_rel is not None)
-        store.record_eval(
+        ev_res = store.record_eval(
             run_id,
             step=ev["step"],
             update=ev["update"],
@@ -260,6 +262,8 @@ def import_run_local(
             checkpoint_relpath=(best_rel if matches_ckpt else None),
             register_model=matches_ckpt,
         )
+        if ev_res.get("model_version") is not None:
+            registered_step = int(ev["step"])
 
     replays = _discover_replays(run_dir, replays_dir)
     for dest_rel, rp, sidecar in replays:
@@ -287,7 +291,7 @@ def import_run_local(
         "metrics_added": added_metrics,
         "evals_imported": len(evals),
         "replays_imported": len(replays),
-        "registered_checkpoint_step": matched_best_step if best_rel else None,
+        "registered_checkpoint_step": registered_step,
     }
 
 
@@ -338,21 +342,25 @@ def import_run_remote(
     best_pt = run_dir / "best.pt"
     matched_best_step = _match_best_checkpoint_step(best_pt, evals)
     best_rel = None
-    if upload_best_pt and best_pt.is_file() and matched_best_step is not None:
-        digest = sha256_file(best_pt) or "unknown"
-        best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{digest[:8]}.pt"
+    if upload_best_pt and best_pt.is_file():
         raw = best_pt.read_bytes()
-        _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, raw, extra_headers={"X-Artifact-Path": best_rel})
         _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, raw, extra_headers={"X-Artifact-Path": "checkpoints/best.pt"})
+        if matched_best_step is not None:
+            digest = sha256_file(best_pt) or "unknown"
+            best_rel = f"checkpoints/best-step-{matched_best_step:09d}-{digest[:8]}.pt"
+            _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, raw, extra_headers={"X-Artifact-Path": best_rel})
 
+    registered_step: int | None = None
     for ev in evals:
         matches_ckpt = (matched_best_step is not None and int(ev["step"]) == matched_best_step and best_rel is not None)
-        _post_json(f"{base}/ingest/v1/runs/{run_id}/eval", token, {
+        ev_res = _post_json(f"{base}/ingest/v1/runs/{run_id}/eval", token, {
             "step": ev["step"], "update": ev["update"], "report": ev["report"],
             "behavior_text": ev["behavior_text"], "is_best": ev["is_best"],
             "checkpoint_relpath": best_rel if matches_ckpt else None,
             "register_model": matches_ckpt,
         }, timeout=30.0)
+        if ev_res.get("model_version") is not None:
+            registered_step = int(ev["step"])
 
     replays = _discover_replays(run_dir, replays_dir)
     meta_b64 = base64.b64encode(json.dumps({"reason": "imported"}).encode()).decode("ascii")
@@ -377,7 +385,7 @@ def import_run_remote(
         "metrics_added": added,
         "evals_imported": len(evals),
         "replays_imported": len(replays),
-        "registered_checkpoint_step": matched_best_step if best_rel else None,
+        "registered_checkpoint_step": registered_step,
     }
 
 

@@ -18,7 +18,10 @@ from . import MAX_GIT_DIFF_BYTES
 _SHA_CACHE: dict[tuple[str, int, int], str] = {}
 DST_BUILD_ID = "768999"
 OBS_SCHEMA_LABEL = "dst_native_v1.1"
-_SECRET_FLAG_RE = re.compile(r"^--?[a-z0-9_-]*(token|secret|password|passwd|apikey|api-key|auth|key)[a-z0-9_-]*$", re.I)
+_SECRET_FLAG_RE = re.compile(
+    r"^--?(?:[a-z0-9_-]*(?:token|secret|password|passwd|apikey|api-key|auth|key)[a-z0-9_-]*|tracker-t[a-z0-9_-]*)$",
+    re.I,
+)
 
 
 def sanitize_cli_args(argv: Sequence[str]) -> list[str]:
@@ -147,23 +150,38 @@ def capture_git_lineage(repo_root: str | Path | None = None) -> dict[str, Any]:
 def capture_dataset_digests(
     pool_options: Mapping[str, Any] | None = None,
     eval_pool_options: Mapping[str, Any] | None = None,
+    *,
+    include_runtime_defaults: bool = True,
 ) -> dict[str, Any]:
-    """Fingerprint arena banks, scripts.zip, DST build, and observation schema."""
+    """Fingerprint arena banks, scripts.zip, and (for live runs) current DST build & schema."""
     p = pool_options or {}
     e = eval_pool_options or {}
     train_bank = p.get("arena_bank_path")
     val_bank = e.get("arena_bank_path")
     scripts = p.get("scripts_zip") or e.get("scripts_zip")
-    return {
-        "train_bin_path": str(train_bank) if train_bank else None,
-        "train_bin_sha256": sha256_file(train_bank),
-        "val_bin_path": str(val_bank) if val_bank else None,
-        "val_bin_sha256": sha256_file(val_bank),
-        "scripts_zip_path": str(scripts) if scripts else None,
-        "scripts_zip_sha256": sha256_file(scripts),
-        "dst_build": DST_BUILD_ID,
-        "obs_schema": OBS_SCHEMA_LABEL,
-    }
+    out: dict[str, Any] = {}
+    if train_bank:
+        out["train_bin_path"] = str(train_bank)
+        out["train_bin_sha256"] = sha256_file(train_bank)
+    elif include_runtime_defaults:
+        out["train_bin_path"] = None
+        out["train_bin_sha256"] = None
+    if val_bank:
+        out["val_bin_path"] = str(val_bank)
+        out["val_bin_sha256"] = sha256_file(val_bank)
+    elif include_runtime_defaults:
+        out["val_bin_path"] = None
+        out["val_bin_sha256"] = None
+    if scripts:
+        out["scripts_zip_path"] = str(scripts)
+        out["scripts_zip_sha256"] = sha256_file(scripts)
+    elif include_runtime_defaults:
+        out["scripts_zip_path"] = None
+        out["scripts_zip_sha256"] = None
+    if include_runtime_defaults:
+        out["dst_build"] = DST_BUILD_ID
+        out["obs_schema"] = OBS_SCHEMA_LABEL
+    return out
 
 
 def detect_host_type() -> str:
@@ -339,42 +357,47 @@ def compute_anomalies(
                     "detail": f"{used:.0f} / {total:.0f} MiB",
                 })
 
-    if latest_metric:
+    if latest_metric and isinstance(latest_metric, Mapping):
         kl = latest_metric.get("approx_kl")
-        if isinstance(kl, (int, float)) and kl > 0.03:
+        if isinstance(kl, (int, float)) and not isinstance(kl, bool) and kl > 0.03:
             alerts.append({
                 "code": "kl_spike",
                 "severity": "warn",
                 "label": f"KL {kl:.3f}",
                 "detail": f"approx_kl={kl:.4f} exceeds 0.03",
             })
-        spammed = latest_metric.get("spammed_verbs") or []
+        raw_spammed = latest_metric.get("spammed_verbs")
+        spammed = [str(v) for v in raw_spammed] if isinstance(raw_spammed, (list, tuple)) else []
         if spammed:
             alerts.append({
                 "code": "spammed_verbs",
                 "severity": "error",
-                "label": f"Spam: {','.join(str(v) for v in spammed)}",
+                "label": f"Spam: {','.join(spammed)}",
                 "detail": "Utility verb exceeded 35% of non-idle actions",
             })
-        buried = latest_metric.get("buried_verbs") or []
+        raw_buried = latest_metric.get("buried_verbs")
+        buried = [str(v) for v in raw_buried] if isinstance(raw_buried, (list, tuple)) else []
         if buried:
             alerts.append({
                 "code": "buried_verbs",
                 "severity": "warn",
-                "label": f"Buried: {','.join(str(v) for v in buried)}",
+                "label": f"Buried: {','.join(buried)}",
                 "detail": "Legal verbs had 0 uses and severe negative logit gap",
             })
 
-    if latest_eval:
-        ov = latest_eval.get("overall") or {}
-        if ov.get("nonfinite_observations", 0) > 0:
+    if latest_eval and isinstance(latest_eval, Mapping):
+        ov = latest_eval.get("overall")
+        ov = ov if isinstance(ov, Mapping) else {}
+        nonfinite = ov.get("nonfinite_observations", 0)
+        if isinstance(nonfinite, (int, float)) and not isinstance(nonfinite, bool) and nonfinite > 0:
             alerts.append({
                 "code": "nonfinite",
                 "severity": "error",
                 "label": "Non-finite Obs",
-                "detail": f"{ov['nonfinite_observations']} non-finite observations",
+                "detail": f"{nonfinite} non-finite observations",
             })
-        if ov.get("illegal_action_attempts", 0) > 0:
+        illegal = ov.get("illegal_action_attempts", 0)
+        if isinstance(illegal, (int, float)) and not isinstance(illegal, bool) and illegal > 0:
             alerts.append({
                 "code": "illegal_actions",
                 "severity": "error",

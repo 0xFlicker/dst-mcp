@@ -289,9 +289,15 @@ const state = {
   charts: {},
   diffSelection: null,
   refreshGen: 0,
+  refreshInFlight: false,
+  refreshQueued: false,
+  runLoadGen: {},
+  scorecardGen: 0,
+  replaysGen: 0,
+  jobsGen: 0,
+  modelsGen: 0,
   lastRefreshMs: 0,
   refreshTimer: null,
-  sseConnectedOnce: false,
 };
 
 function h(tag, attrs, ...children) {
@@ -384,8 +390,12 @@ async function loadInfo() {
   } catch (e) {}
 }
 
-// Bounded throttle (800ms) + monotonic generation guard so bursts never starve and stale responses never overwrite.
+// Bounded throttle (800ms) + in-flight coalescing + monotonic generation guards.
 function scheduleRefresh(immediate = false) {
+  if (state.refreshInFlight) {
+    state.refreshQueued = true;
+    return;
+  }
   const now = Date.now();
   const elapsed = now - state.lastRefreshMs;
   if (immediate || elapsed >= 800) {
@@ -405,31 +415,50 @@ function scheduleRefresh(immediate = false) {
 }
 
 async function refreshAll() {
-  const gen = ++state.refreshGen;
-  const data = await api('/monitor/api/runs');
-  if (gen !== state.refreshGen) return;
-  state.runs = data.runs || [];
-  document.getElementById('runCountPill').textContent = `${state.runs.length} run${state.runs.length===1?'':'s'}`;
-  if (!state.selectedRunId && state.runs.length) {
-    state.selectedRunId = state.runs[0].run_id;
-    state.overlayIds.add(state.selectedRunId);
+  if (state.refreshInFlight) {
+    state.refreshQueued = true;
+    return;
   }
-  renderFleet();
-  populateRunSelectors();
-  await ensureLoaded([...state.overlayIds, state.selectedRunId].filter(Boolean));
-  if (gen !== state.refreshGen) return;
-  renderCharts();
-  await loadScorecardEvals();
-  await loadModels();
-  renderLineage();
+  state.refreshInFlight = true;
+  state.refreshQueued = false;
+  const gen = ++state.refreshGen;
+  try {
+    const data = await api('/monitor/api/runs');
+    if (gen !== state.refreshGen) return;
+    state.runs = data.runs || [];
+    document.getElementById('runCountPill').textContent = `${state.runs.length} run${state.runs.length===1?'':'s'}`;
+    if (!state.selectedRunId && state.runs.length) {
+      state.selectedRunId = state.runs[0].run_id;
+      state.overlayIds.add(state.selectedRunId);
+    }
+    renderFleet();
+    populateRunSelectors();
+    await ensureLoaded([...state.overlayIds, state.selectedRunId].filter(Boolean));
+    if (gen !== state.refreshGen) return;
+    renderCharts();
+    await loadScorecardEvals();
+    if (gen !== state.refreshGen) return;
+    await loadModels();
+    if (gen !== state.refreshGen) return;
+    renderLineage();
+  } finally {
+    state.refreshInFlight = false;
+    if (state.refreshQueued) {
+      state.refreshQueued = false;
+      scheduleRefresh(false);
+    }
+  }
 }
 
 async function ensureLoaded(runIds) {
   await Promise.all([...new Set(runIds)].map(async id => {
+    const rgen = (state.runLoadGen[id] || 0) + 1;
+    state.runLoadGen[id] = rgen;
     const [m, d] = await Promise.all([
       api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
       api(`/monitor/api/runs/${encodeURIComponent(id)}`),
     ]);
+    if (rgen !== state.runLoadGen[id]) return;
     state.metricsByRun[id] = m.rows || [];
     state.detailByRun[id] = d;
   }));
@@ -708,8 +737,8 @@ async function loadCompareEvals() {
   await renderScorecard();
 }
 
-async function getEval(rid, step) {
-  const k = `${rid}:${step}`;
+async function getEval(rid, step, digest = '') {
+  const k = `${rid}:${step}:${digest || ''}`;
   if (!state.evalCache[k]) state.evalCache[k] = await api(`/monitor/api/runs/${encodeURIComponent(rid)}/evals/${encodeURIComponent(step)}`);
   return state.evalCache[k];
 }
@@ -721,28 +750,44 @@ function sortScorecard(key) {
 }
 
 async function renderScorecard() {
+  const gen = ++state.scorecardGen;
   const rid = document.getElementById('scRunSel').value;
   const step = document.getElementById('scEvalSel').value;
-  const tbody = document.getElementById('scTbody');
-  const noteEl = document.getElementById('scWeightNote');
-  tbody.replaceChildren();
-  if (!rid || !step) {
-    tbody.appendChild(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'No validation report available')));
-    return;
-  }
-  const rep = await getEval(rid, step);
   const cmpRid = document.getElementById('scCmpRunSel').value;
   const cmpStep = document.getElementById('scCmpEvalSel').value;
-  const cmpRep = (cmpRid && cmpStep) ? await getEval(cmpRid, cmpStep) : null;
+  const tbody = document.getElementById('scTbody');
+  const noteEl = document.getElementById('scWeightNote');
+  if (!rid || !step) {
+    tbody.replaceChildren(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'No validation report available')));
+    return;
+  }
+  const stepNum = Number(step);
+  const evalEntry = (state.detailByRun[rid]?.evals || []).find(e => Number(e.step) === stepNum) || {};
+  const cmpEntry = (cmpRid && cmpStep)
+    ? ((state.detailByRun[cmpRid]?.evals || []).find(e => Number(e.step) === Number(cmpStep)) || {})
+    : {};
+  const rep = await getEval(rid, step, evalEntry.report_digest || evalEntry.eval_digest || '');
+  if (gen !== state.scorecardGen) return;
+  const cmpRep = (cmpRid && cmpStep)
+    ? await getEval(cmpRid, cmpStep, cmpEntry.report_digest || cmpEntry.eval_digest || '')
+    : null;
+  if (gen !== state.scorecardGen) return;
+  if (
+    document.getElementById('scRunSel').value !== rid ||
+    document.getElementById('scEvalSel').value !== step ||
+    document.getElementById('scCmpRunSel').value !== cmpRid ||
+    document.getElementById('scCmpEvalSel').value !== cmpStep
+  ) {
+    return;
+  }
 
   // Match curriculum PFSP/EMA strictly to the selected historical eval step!
-  const stepNum = Number(step);
   const metrics = state.metricsByRun[rid] || [];
   const stepMetric = metrics.find(m => Number(m.steps) === stepNum) || null;
   const pfsp = stepMetric?.scenario_weights || {};
   const ema = stepMetric?.ema || {};
-  const evalEntry = (state.detailByRun[rid]?.evals || []).find(e => Number(e.step) === stepNum) || {};
-  const boundCkpt = evalEntry.checkpoint_relpath || null;
+  const freshEntry = (state.detailByRun[rid]?.evals || []).find(e => Number(e.step) === stepNum) || evalEntry;
+  const boundCkpt = freshEntry.checkpoint_relpath || null;
 
   noteEl.textContent = stepMetric
     ? `Curriculum weights & EMA matched to step ${fmtSteps(stepNum)}.` + (boundCkpt ? ` Bound checkpoint: ${boundCkpt}` : ' No immutable checkpoint saved for this step.')
@@ -789,7 +834,7 @@ async function renderScorecard() {
     return (va < vb ? -1 : va > vb ? 1 : 0) * (asc ? 1 : -1);
   });
 
-  for (const r of rows) {
+  const trNodes = rows.map(r => {
     const dwNode = r.d_win == null ? '-' : h('span', { className: r.d_win >= 0 ? 'delta-pos' : 'delta-neg' }, `${r.d_win>=0?'+':''}${(r.d_win*100).toFixed(1)}%`);
     const dhNode = r.d_hits == null ? '-' : h('span', { className: r.d_hits <= 0 ? 'delta-pos' : 'delta-neg' }, `${r.d_hits>=0?'+':''}${r.d_hits.toFixed(2)}`);
     const pfspBg = r.pfsp != null ? `rgba(245,158,11,${Math.min(0.45, r.pfsp/6).toFixed(2)})` : 'transparent';
@@ -800,7 +845,7 @@ async function renderScorecard() {
       title: boundCkpt ? `Record with ${boundCkpt}` : 'No verified checkpoint saved for this historical eval step',
       onClick: () => quickRecord(rid, boundCkpt, r.scenario, r.worst_seed),
     }, 'Record');
-    tbody.appendChild(h('tr', null,
+    return h('tr', null,
       h('td', { style: 'font-family:var(--mono);' }, r.scenario),
       h('td', { className: 'num' }, `${(r.win_rate*100).toFixed(1)}%`),
       h('td', { className: 'num' }, dwNode),
@@ -814,8 +859,9 @@ async function renderScorecard() {
       h('td', { className: 'num' }, h('span', { className: 'heat', style: `background:${emaBg};` }, r.ema!=null?(r.ema*100).toFixed(0)+'%':'-')),
       h('td', { className: r.passed ? 'pass' : 'fail' }, r.passed ? 'PASS' : 'FAIL'),
       h('td', null, recBtn),
-    ));
-  }
+    );
+  });
+  tbody.replaceChildren(...trNodes);
 }
 
 async function quickRecord(runId, checkpointRef, scenario, seed) {
@@ -830,7 +876,9 @@ async function quickRecord(runId, checkpointRef, scenario, seed) {
 
 // ----- Replay Theater & Diff -----
 async function loadReplays() {
+  const gen = ++state.replaysGen;
   const data = await api('/monitor/api/replays');
+  if (gen !== state.replaysGen) return;
   state.replays = data.replays || [];
   document.getElementById('replayCountPill').textContent = String(state.replays.length);
   renderReplayList();
@@ -916,7 +964,9 @@ async function submitDiffJob() {
 }
 
 async function loadJobs() {
+  const gen = ++state.jobsGen;
   const data = await api('/monitor/api/jobs');
+  if (gen !== state.jobsGen) return;
   state.jobs = data.jobs || [];
   const el = document.getElementById('jobsList');
   el.replaceChildren();
@@ -939,7 +989,9 @@ async function loadJobs() {
 
 // ----- Lineage & Model Registry -----
 async function loadModels() {
+  const gen = ++state.modelsGen;
   const data = await api('/monitor/api/models');
+  if (gen !== state.modelsGen) return;
   state.models = data.models || [];
   const el = document.getElementById('modelsPane');
   el.replaceChildren();
@@ -1033,13 +1085,10 @@ function connectSSE() {
   es.onopen = () => {
     pill.className = 'pill live';
     pill.replaceChildren(h('span', { className: 'dot' }), 'LIVE');
-    if (state.sseConnectedOnce) {
-      // Reconcile any terminal or metric updates missed while disconnected.
-      scheduleRefresh(true);
-      loadReplays();
-      loadJobs();
-    }
-    state.sseConnectedOnce = true;
+    // Reconcile on EVERY open (including initial connect) to close the gap before SSE subscription.
+    scheduleRefresh(true);
+    loadReplays();
+    loadJobs();
   };
   es.onerror = () => {
     pill.className = 'pill warn';

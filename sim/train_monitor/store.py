@@ -8,15 +8,17 @@ import json
 import math
 import os
 from pathlib import Path
+import re
+import shutil
 import sqlite3
 import threading
 import time
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 from urllib.parse import unquote, urlparse
 
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 
-from mlflow.entities import Metric, Param, RunTag
+from mlflow.entities import Metric, Param, RunStatus, RunTag
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
 
@@ -35,6 +37,7 @@ SCALAR_METRIC_KEYS = (
 )
 
 RESERVED_TAG_PREFIXES = ("dst.", "mlflow.")
+_IMMUTABLE_CKPT_RE = re.compile(r"^best-step-\d+-[0-9a-fA-F]{8,}\.pt$")
 
 
 def _safe_rel_path(rel_path: str) -> Path:
@@ -47,17 +50,24 @@ def _safe_rel_path(rel_path: str) -> Path:
     return p
 
 
-def _validate_upload_artifact_path(rel_path: str) -> Path:
-    """Allow caller artifact uploads ONLY inside checkpoints/*.pt or replays/**.{dstreplay,rl.jsonl}."""
+def _validate_upload_artifact_path(rel_path: str, *, allow_hub_namespaces: bool = False) -> Path:
+    """Allow caller artifact uploads ONLY inside checkpoints/*.pt or replays/**.{dstreplay,rl.jsonl}.
+
+    Hub-owned namespaces (`checkpoints/registered/*` and `replays/_generated/*`) are blocked for remote uploads.
+    """
     p = _safe_rel_path(rel_path)
     if len(p.parts) < 2:
         raise ValueError(f"artifact path must be inside checkpoints/ or replays/: {rel_path!r}")
     top = p.parts[0]
     if top == "checkpoints":
+        if allow_hub_namespaces and len(p.parts) == 3 and p.parts[1] == "registered" and p.suffix == ".pt":
+            return p
         if len(p.parts) != 2 or p.suffix != ".pt":
             raise ValueError(f"checkpoint uploads must be checkpoints/<name>.pt: {rel_path!r}")
         return p
     if top == "replays":
+        if not allow_hub_namespaces and p.parts[1] == "_generated":
+            raise ValueError(f"replays/_generated/ is reserved for hub-owned replay workers: {rel_path!r}")
         if p.name.endswith(".dstreplay") or p.name.endswith(".rl.jsonl"):
             return p
         raise ValueError(f"replay uploads must end with .dstreplay or .rl.jsonl: {rel_path!r}")
@@ -132,12 +142,78 @@ class MonitorStore:
         self._enable_wal()
         self._lock = threading.RLock()
         self._heartbeats: dict[str, dict[str, Any]] = {}
+        self._run_states: dict[str, dict[str, Any]] = {}
         self._trusted_local_dirs: dict[str, str] = self._load_trusted_dirs()
         self._run_key_index: dict[tuple[str, str], str] = {}
         self._metric_steps: dict[str, set[int]] = {}
         self._latest_metric: dict[str, dict[str, Any]] = {}
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
         self._hydrate_indexes()
+
+    def _iter_experiments(self) -> Iterator[Any]:
+        token: str | None = None
+        while True:
+            page = self.client.search_experiments(max_results=500, page_token=token)
+            for exp in page:
+                yield exp
+            token = getattr(page, "token", None)
+            if not token:
+                break
+
+    def _iter_runs(self, exp_id: str, **kwargs: Any) -> Iterator[Any]:
+        token: str | None = None
+        while True:
+            page = self.client.search_runs([exp_id], max_results=500, page_token=token, **kwargs)
+            for run in page:
+                yield run
+            token = getattr(page, "token", None)
+            if not token:
+                break
+
+    def _iter_model_versions(self, filter_string: str) -> Iterator[Any]:
+        token: str | None = None
+        while True:
+            page = self.client.search_model_versions(filter_string, max_results=200, page_token=token)
+            for mv in page:
+                yield mv
+            token = getattr(page, "token", None)
+            if not token:
+                break
+
+    def _load_run_state_locked(self, run_id: str, art: Path) -> dict[str, Any]:
+        st = self._run_states.get(run_id)
+        if st is not None:
+            return st
+        p = art / "monitor" / "run_state.json"
+        if p.is_file():
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    st = {
+                        "active_segment_id": data.get("active_segment_id"),
+                        "terminated_segments": list(data.get("terminated_segments") or []),
+                    }
+                    self._run_states[run_id] = st
+                    return st
+            except (OSError, json.JSONDecodeError):
+                pass
+        st = {"active_segment_id": None, "terminated_segments": []}
+        self._run_states[run_id] = st
+        return st
+
+    def _save_run_state_locked(self, run_id: str, art: Path, state: dict[str, Any]) -> None:
+        self._run_states[run_id] = state
+        _atomic_write_text(art / "monitor" / "run_state.json", json.dumps(state, sort_keys=True) + "\n")
+
+    def _reactivate_mlflow_run_locked(self, run_id: str) -> None:
+        run = self.client.get_run(run_id)
+        if run.info.status != "RUNNING":
+            self.client._tracking_client.store.update_run_info(
+                run_id,
+                run_status=RunStatus.RUNNING,
+                end_time=None,
+                run_name=None,
+            )
 
     def _enable_wal(self) -> None:
         try:
@@ -172,8 +248,8 @@ class MonitorStore:
         return art
 
     def _hydrate_indexes(self) -> None:
-        for exp in self.client.search_experiments():
-            for run in self.client.search_runs([exp.experiment_id], max_results=500):
+        for exp in self._iter_experiments():
+            for run in self._iter_runs(exp.experiment_id):
                 rid = run.info.run_id
                 rkey = run.data.tags.get("dst.run_key")
                 if rkey:
@@ -194,6 +270,7 @@ class MonitorStore:
                         self._latest_metric[rid] = json.loads(lm_file.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError):
                         pass
+                self._load_run_state_locked(rid, art)
 
     def _ensure_step_index_locked(self, run_id: str, art: Path) -> set[int]:
         steps = self._metric_steps.get(run_id)
@@ -274,7 +351,7 @@ class MonitorStore:
         run_key = run_key.strip()
         with self._lock:
             exp_id = self.get_or_create_experiment(experiment)
-            # Lossless exact-identity lookup (no filter string escaping ambiguity).
+            # Lossless exact-identity lookup with full pagination (never treats transient MLflow error as missing).
             existing_id = self._run_key_index.get((exp_id, run_key))
             run = None
             if existing_id:
@@ -282,10 +359,11 @@ class MonitorStore:
                     cand = self.client.get_run(existing_id)
                     if cand.data.tags.get("dst.run_key") == run_key:
                         run = cand
-                except MlflowException:
-                    pass
+                except MlflowException as exc:
+                    if getattr(exc, "error_code", None) != "RESOURCE_DOES_NOT_EXIST":
+                        raise
             if run is None:
-                for cand in self.client.search_runs([exp_id], max_results=500):
+                for cand in self._iter_runs(exp_id):
                     if cand.data.tags.get("dst.run_key") == run_key:
                         run = cand
                         self._run_key_index[(exp_id, run_key)] = cand.info.run_id
@@ -411,14 +489,43 @@ class MonitorStore:
             # Commit MLflow tags BEFORE appending to durable segment log.
             self.client.log_batch(run_id, tags=tags)
             _append_jsonl(seg_path, record)
+            # Legitimate live resume segment reactivates a previously terminated MLflow run
+            # (unless this exact segment_id has already been terminated).
+            if record.get("provenance", "live") != "backfilled":
+                rstate = self._load_run_state_locked(run_id, art)
+                if seg_id not in rstate["terminated_segments"]:
+                    rstate["active_segment_id"] = seg_id
+                    self._save_run_state_locked(run_id, art, rstate)
+                    self._reactivate_mlflow_run_locked(run_id)
 
         self.publish_event("segment", {"run_id": run_id, "segment": record})
         return record
 
+    def _validate_metric_row(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        if not isinstance(raw, Mapping):
+            raise ValueError("metric row must be an object")
+        row = dict(raw)
+        steps_val = row.get("steps")
+        if isinstance(steps_val, bool) or not isinstance(steps_val, (int, float)) or not math.isfinite(steps_val) or steps_val < 0:
+            raise ValueError(f"metric row requires non-negative finite steps, got {steps_val!r}")
+        row["steps"] = int(steps_val)
+        upd_val = row.get("update")
+        if upd_val is not None:
+            if isinstance(upd_val, bool) or not isinstance(upd_val, (int, float)) or not math.isfinite(upd_val) or upd_val < 0:
+                raise ValueError(f"metric row update must be non-negative finite number, got {upd_val!r}")
+            row["update"] = int(upd_val)
+        for vkey in ("spammed_verbs", "buried_verbs"):
+            v = row.get(vkey)
+            if v is not None:
+                if not isinstance(v, list) or not all(isinstance(x, str) for x in v):
+                    raise ValueError(f"metric row {vkey} must be a list of strings")
+        return row
+
     def record_metrics(self, run_id: str, rows: list[Mapping[str, Any]]) -> int:
-        """Record update metrics into MLflow FIRST, committing cache/dedup only after MLflow succeeds."""
+        """Validate and record update metrics into MLflow FIRST; keep latest progress monotonic by step."""
         if not rows:
             return 0
+        validated = [self._validate_metric_row(r) for r in rows]
         with self._lock:
             art = self.run_artifact_dir(run_id)
             committed_steps = self._ensure_step_index_locked(run_id, art)
@@ -426,14 +533,15 @@ class MonitorStore:
             seen_batch: set[int] = set()
             ml_metrics: list[Metric] = []
 
-            for raw in rows:
-                row = dict(raw)
-                step = int(row.get("steps", 0))
+            for row in validated:
+                step = int(row["steps"])
                 if step in committed_steps or step in seen_batch:
                     continue
                 seen_batch.add(step)
-                ts_ms = int(float(row.get("ts", time.time())) * 1000)
-                row.setdefault("ts", ts_ms / 1000.0)
+                ts_val = row.get("ts")
+                ts_sec = float(ts_val) if _is_finite_number(ts_val) else time.time()
+                ts_ms = int(ts_sec * 1000)
+                row["ts"] = ts_sec
                 pending_rows.append(row)
 
                 for key in SCALAR_METRIC_KEYS:
@@ -455,17 +563,30 @@ class MonitorStore:
             if not pending_rows:
                 return 0
 
-            # 1. Write all MLflow batches + summary tags FIRST so failures remain safely retryable.
+            # Determine the highest-step metric across existing + incoming rows so late/backfill batches never regress progress.
+            cur_latest = self._latest_metric.get(run_id)
+            if cur_latest is None:
+                lm_file = art / "monitor" / "latest_metric.json"
+                if lm_file.is_file():
+                    try:
+                        cur_latest = json.loads(lm_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        cur_latest = None
+            candidates = list(pending_rows)
+            if isinstance(cur_latest, dict) and isinstance(cur_latest.get("steps"), (int, float)):
+                candidates.append(cur_latest)
+            highest_row = max(candidates, key=lambda r: int(r.get("steps", 0)))
+
+            # 1. Write all MLflow batches + highest-step summary tags FIRST so failures remain safely retryable.
             for idx in range(0, len(ml_metrics), 900):
                 self.client.log_batch(run_id, metrics=ml_metrics[idx:idx + 900])
 
-            last_row = pending_rows[-1]
             tags = [
-                RunTag("dst.latest_step", str(int(last_row.get("steps", 0)))),
-                RunTag("dst.latest_update", str(int(last_row.get("update", 0)))),
+                RunTag("dst.latest_step", str(int(highest_row.get("steps", 0)))),
+                RunTag("dst.latest_update", str(int(highest_row.get("update", 0)))),
             ]
-            if _is_finite_number(last_row.get("samples_per_second")):
-                tags.append(RunTag("dst.latest_sps", f"{float(last_row['samples_per_second']):.1f}"))
+            if _is_finite_number(highest_row.get("samples_per_second")):
+                tags.append(RunTag("dst.latest_sps", f"{float(highest_row['samples_per_second']):.1f}"))
             self.client.log_batch(run_id, tags=tags)
 
             # 2. Only AFTER MLflow accepts all writes, commit to cache & O(1) indexes.
@@ -473,12 +594,46 @@ class MonitorStore:
             for row in pending_rows:
                 _append_jsonl(cache_path, row)
                 committed_steps.add(int(row["steps"]))
-            self._latest_metric[run_id] = last_row
-            _atomic_write_text(art / "monitor" / "latest_metric.json", json.dumps(last_row, allow_nan=False) + "\n")
+            self._latest_metric[run_id] = highest_row
+            _atomic_write_text(art / "monitor" / "latest_metric.json", json.dumps(highest_row, allow_nan=False) + "\n")
             added = len(pending_rows)
 
-        self.publish_event("metrics", {"run_id": run_id, "added": added, "latest": last_row})
+        self.publish_event("metrics", {"run_id": run_id, "added": added, "latest": highest_row})
         return added
+
+    def _pin_registered_checkpoint_locked(
+        self,
+        art: Path,
+        *,
+        step: int,
+        src_rel: str,
+        expected_sha: str,
+    ) -> str:
+        """Copy an immutable snapshot into hub-owned write-once checkpoints/registered/ for Model Registry."""
+        src_name = Path(src_rel).name
+        if not _IMMUTABLE_CKPT_RE.match(src_name):
+            raise ValueError(
+                f"model registration requires an immutable best-step-<step>-<sha>.pt checkpoint, got {src_rel!r}"
+            )
+        src_abs = (art / src_rel).resolve()
+        if art not in src_abs.parents or not src_abs.is_file():
+            raise ValueError(f"checkpoint artifact missing: {src_rel!r}")
+        reg_rel = f"checkpoints/registered/step-{int(step):09d}-{expected_sha[:16]}.pt"
+        reg_abs = (art / reg_rel).resolve()
+        if art not in reg_abs.parents:
+            raise ValueError("registered checkpoint escapes artifact root")
+        reg_abs.parent.mkdir(parents=True, exist_ok=True)
+        if reg_abs.is_file():
+            if sha256_file(reg_abs) != expected_sha:
+                raise ValueError(f"conflicting bytes at registered checkpoint {reg_rel!r}")
+            return reg_rel
+        tmp = reg_abs.with_suffix(".pt.tmp")
+        shutil.copy2(src_abs, tmp)
+        if sha256_file(tmp) != expected_sha:
+            tmp.unlink(missing_ok=True)
+            raise ValueError(f"checkpoint bytes changed during registration copy: {src_rel!r}")
+        tmp.replace(reg_abs)
+        return reg_rel
 
     def record_eval(
         self,
@@ -492,7 +647,7 @@ class MonitorStore:
         checkpoint_relpath: str | None = None,
         register_model: bool = True,
     ) -> dict[str, Any]:
-        """Idempotently persist eval report + single-path validation metrics + verified Model Version."""
+        """Idempotently persist eval report + single-path validation metrics + immutable Model Version."""
         step = int(step)
         if step < 0:
             raise ValueError("eval step must be non-negative")
@@ -501,11 +656,12 @@ class MonitorStore:
             art = self._contained_artifact_dir(run.info.artifact_uri)
             idx_path = art / "monitor" / "evals_index.jsonl"
             existing_rows = _read_jsonl(idx_path)
+            prev = next((r for r in existing_rows if int(r.get("step", -1)) == step), None)
 
             verified_ckpt_rel: str | None = None
             verified_ckpt_sha: str | None = None
             if checkpoint_relpath:
-                safe_ckpt = _validate_upload_artifact_path(checkpoint_relpath)
+                safe_ckpt = _validate_upload_artifact_path(checkpoint_relpath, allow_hub_namespaces=True)
                 if safe_ckpt.parts[0] != "checkpoints":
                     raise ValueError(f"checkpoint_relpath must be inside checkpoints/: {checkpoint_relpath!r}")
                 ckpt_abs = (art / safe_ckpt).resolve()
@@ -513,53 +669,107 @@ class MonitorStore:
                     raise ValueError(f"checkpoint artifact does not exist: {checkpoint_relpath!r}")
                 verified_ckpt_rel = safe_ckpt.as_posix()
                 verified_ckpt_sha = sha256_file(ckpt_abs)
+                if is_best and register_model and not (
+                    _IMMUTABLE_CKPT_RE.match(safe_ckpt.name)
+                    or (len(safe_ckpt.parts) == 3 and safe_ckpt.parts[1] == "registered")
+                ):
+                    raise ValueError(
+                        f"model registration requires an immutable best-step-<step>-<sha>.pt checkpoint, got {checkpoint_relpath!r}"
+                    )
 
-            eval_digest = _canonical_event_id({
+            # Canonical digest covers the COMPLETE immutable evaluation content.
+            report_digest = _canonical_event_id({
                 "step": step,
-                "overall": report.get("overall"),
-                "passed": report.get("passed"),
+                "update": update,
+                "report": report,
+                "behavior_text": behavior_text,
                 "is_best": bool(is_best),
-                "checkpoint_sha256": verified_ckpt_sha,
             })
-            for prev in existing_rows:
-                if int(prev.get("step", -1)) == step and prev.get("eval_digest") == eval_digest:
-                    return {"run_id": run_id, "eval": prev, "model_version": prev.get("model_version"), "deduplicated": True}
+
+            # Preserve existing verified checkpoint/model bindings when a repeat import supplies no replacement.
+            eff_ckpt_rel = verified_ckpt_rel
+            eff_ckpt_sha = verified_ckpt_sha
+            existing_mv = None
+            if prev is not None:
+                prev_r_digest = prev.get("report_digest") or prev.get("eval_digest")
+                if prev_r_digest != report_digest:
+                    raise ValueError(f"conflicting evaluation report already recorded for step {step}")
+                if eff_ckpt_rel is None and prev.get("checkpoint_relpath"):
+                    eff_ckpt_rel = prev.get("checkpoint_relpath")
+                    eff_ckpt_sha = prev.get("checkpoint_sha256")
+                    existing_mv = prev.get("model_version")
+                elif eff_ckpt_sha and prev.get("checkpoint_sha256") and eff_ckpt_sha != prev.get("checkpoint_sha256"):
+                    raise ValueError(f"conflicting checkpoint SHA already bound for step {step}")
+                else:
+                    existing_mv = prev.get("model_version")
+                    if eff_ckpt_sha and eff_ckpt_sha == prev.get("checkpoint_sha256") and prev.get("checkpoint_relpath"):
+                        eff_ckpt_rel = prev.get("checkpoint_relpath")
 
             eval_dir = art / "evals" / f"eval-{step:09d}"
             eval_dir.mkdir(parents=True, exist_ok=True)
-            _atomic_write_text(eval_dir / "report.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
-            if behavior_text is not None:
-                _atomic_write_text(eval_dir / "behavior.txt", behavior_text)
+            meta_path = eval_dir / "meta.json"
+            meta: dict[str, Any] = {}
+            if meta_path.is_file():
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    meta = {}
+
+            # Deduplicate only when report, checkpoint binding, metrics, AND requested registration are all satisfied.
+            needs_registration = bool(is_best and register_model and eff_ckpt_rel and eff_ckpt_sha and existing_mv is None)
+            if (
+                prev is not None
+                and meta.get("report_digest") == report_digest
+                and meta.get("metrics_logged") is True
+                and not needs_registration
+                and prev.get("checkpoint_sha256") == eff_ckpt_sha
+            ):
+                return {"run_id": run_id, "eval": prev, "model_version": existing_mv, "deduplicated": True}
+
+            ts_ms = int(meta.get("ts_ms") or int(time.time() * 1000))
+            if meta.get("report_digest") != report_digest:
+                _atomic_write_text(eval_dir / "report.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
+                if behavior_text is not None:
+                    _atomic_write_text(eval_dir / "behavior.txt", behavior_text)
+                meta = {"report_digest": report_digest, "ts_ms": ts_ms, "metrics_logged": False}
+                _atomic_write_text(meta_path, json.dumps(meta, sort_keys=True) + "\n")
 
             tiers = report.get("tiers") or {}
             tier_total = len(tiers)
-            tier_passed = sum(1 for t in tiers.values() if t.get("passed"))
+            tier_passed = sum(1 for t in tiers.values() if isinstance(t, Mapping) and t.get("passed"))
             ov = report.get("overall") or {}
-            ts_ms = int(time.time() * 1000)
 
-            ml_metrics: list[Metric] = [
-                Metric("val/tier_passed", float(tier_passed), ts_ms, step),
-                Metric("val/tier_total", float(tier_total), ts_ms, step),
-            ]
-            for vk in ("win_rate", "avg_return", "death_rate", "avg_dmg_taken",
-                       "avg_hits_taken", "avg_steps", "action_ok_rate"):
-                if _is_finite_number(ov.get(vk)):
-                    ml_metrics.append(Metric(f"val/{vk}", float(ov[vk]), ts_ms, step))
-            for sname, st in tiers.items():
-                if _is_finite_number(st.get("win_rate")):
-                    ml_metrics.append(Metric(_sanitize_mlflow_metric_name(f"tier_win/{sname}"),
-                                             float(st["win_rate"]), ts_ms, step))
-                if _is_finite_number(st.get("avg_hits_taken")):
-                    ml_metrics.append(Metric(_sanitize_mlflow_metric_name(f"tier_hits/{sname}"),
-                                             float(st["avg_hits_taken"]), ts_ms, step))
-            for idx in range(0, len(ml_metrics), 900):
-                self.client.log_batch(run_id, metrics=ml_metrics[idx:idx + 900])
+            if not meta.get("metrics_logged"):
+                ml_metrics: list[Metric] = [
+                    Metric("val/tier_passed", float(tier_passed), ts_ms, step),
+                    Metric("val/tier_total", float(tier_total), ts_ms, step),
+                ]
+                for vk in ("win_rate", "avg_return", "death_rate", "avg_dmg_taken",
+                           "avg_hits_taken", "avg_steps", "action_ok_rate"):
+                    if _is_finite_number(ov.get(vk)):
+                        ml_metrics.append(Metric(f"val/{vk}", float(ov[vk]), ts_ms, step))
+                for sname, st in tiers.items():
+                    if isinstance(st, Mapping):
+                        if _is_finite_number(st.get("win_rate")):
+                            ml_metrics.append(Metric(_sanitize_mlflow_metric_name(f"tier_win/{sname}"),
+                                                     float(st["win_rate"]), ts_ms, step))
+                        if _is_finite_number(st.get("avg_hits_taken")):
+                            ml_metrics.append(Metric(_sanitize_mlflow_metric_name(f"tier_hits/{sname}"),
+                                                     float(st["avg_hits_taken"]), ts_ms, step))
+                for idx in range(0, len(ml_metrics), 900):
+                    self.client.log_batch(run_id, metrics=ml_metrics[idx:idx + 900])
+                meta["metrics_logged"] = True
+                _atomic_write_text(meta_path, json.dumps(meta, sort_keys=True) + "\n")
 
             entry = {
                 "step": step,
                 "update": update,
-                "ts": time.time(),
-                "eval_digest": eval_digest,
+                "ts": ts_ms / 1000.0,
+                "report_digest": report_digest,
+                "eval_digest": _canonical_event_id({
+                    "report_digest": report_digest,
+                    "checkpoint_sha256": eff_ckpt_sha,
+                }),
                 "is_best": bool(is_best),
                 "passed": bool(report.get("passed")),
                 "tier_passed": tier_passed,
@@ -568,21 +778,26 @@ class MonitorStore:
                 "buried_verbs": list(report.get("buried_verbs") or []),
                 "spammed_verbs": list(report.get("spammed_verbs") or []),
                 "standoff": (report.get("standoff") or {}).get("passed"),
-                "checkpoint_relpath": verified_ckpt_rel,
-                "checkpoint_sha256": verified_ckpt_sha,
+                "checkpoint_relpath": eff_ckpt_rel,
+                "checkpoint_sha256": eff_ckpt_sha,
             }
+            if existing_mv is not None:
+                entry["model_version"] = existing_mv
 
-            model_version_info = None
-            # Only register a Model Version when verified checkpoint weights exist.
-            if is_best and register_model and verified_ckpt_rel and verified_ckpt_sha:
+            model_version_info = existing_mv
+            if needs_registration and eff_ckpt_rel and eff_ckpt_sha:
+                reg_ckpt_rel = self._pin_registered_checkpoint_locked(
+                    art, step=step, src_rel=eff_ckpt_rel, expected_sha=eff_ckpt_sha
+                )
                 model_version_info = self._register_best_version_idempotent(
                     run,
                     step=step,
                     update=update,
                     entry=entry,
-                    checkpoint_relpath=verified_ckpt_rel,
-                    checkpoint_sha256=verified_ckpt_sha,
+                    checkpoint_relpath=reg_ckpt_rel,
+                    checkpoint_sha256=eff_ckpt_sha,
                 )
+                entry["checkpoint_relpath"] = reg_ckpt_rel
                 entry["model_version"] = model_version_info
                 tags = [
                     RunTag("dst.best_step", str(step)),
@@ -622,8 +837,8 @@ class MonitorStore:
         except MlflowException:
             self.client.create_registered_model(model_name)
 
-        # Deduplicate against existing versions for the same (run_id, step, checkpoint_sha256).
-        for prev in self.client.search_model_versions(f"name='{model_name}'", max_results=200):
+        # Deduplicate against ALL existing versions (paginated) for (run_id, step, checkpoint_sha256).
+        for prev in self._iter_model_versions(f"name='{model_name}'"):
             ptags = prev.tags or {}
             if (
                 prev.run_id == run.info.run_id
@@ -671,19 +886,35 @@ class MonitorStore:
         with self._lock:
             hb = dict(payload)
             hb["ts"] = float(hb.get("ts") or time.time())
-            prev = self._heartbeats.get(run_id)
-            # Never let a late out-of-order "running" heartbeat overwrite a newer terminal status.
-            if (
-                prev
-                and prev.get("status") in ("finished", "failed", "stopped")
-                and hb.get("status") == "running"
-                and hb["ts"] <= float(prev.get("ts", 0.0)) + 5.0
-            ):
-                return prev
-            self._heartbeats[run_id] = hb
             art = self.run_artifact_dir(run_id)
+            rstate = self._load_run_state_locked(run_id, art)
+            prev = self._heartbeats.get(run_id)
+            hb_seg = hb.get("segment_id")
+
+            # Reject stale/out-of-order "running" heartbeats from terminated segments or older timestamps.
+            if hb.get("status") == "running":
+                if hb_seg and hb_seg in rstate["terminated_segments"]:
+                    return prev or hb
+                if (
+                    not hb_seg
+                    and prev
+                    and prev.get("status") in ("finished", "failed", "stopped")
+                    and hb["ts"] <= float(prev.get("ts", 0.0)) + 5.0
+                ):
+                    return prev
+                # Legitimate resumed "running" heartbeat: ensure MLflow run status matches RUNNING.
+                if hb_seg:
+                    rstate["active_segment_id"] = hb_seg
+                    self._save_run_state_locked(run_id, art, rstate)
+                self._reactivate_mlflow_run_locked(run_id)
+
+            self._heartbeats[run_id] = hb
             _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
             if hb.get("status") in ("finished", "failed", "stopped"):
+                term_seg = hb_seg or rstate.get("active_segment_id")
+                if term_seg and term_seg not in rstate["terminated_segments"]:
+                    rstate["terminated_segments"].append(term_seg)
+                    self._save_run_state_locked(run_id, art, rstate)
                 ml_status = {"finished": "FINISHED", "failed": "FAILED", "stopped": "KILLED"}[hb["status"]]
                 try:
                     self.client.set_terminated(run_id, status=ml_status)
@@ -703,12 +934,27 @@ class MonitorStore:
         """Store an uploaded checkpoint or replay safely inside a run's MLflow artifact directory."""
         if len(data) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"artifact exceeds {MAX_ARTIFACT_BYTES} byte limit ({len(data)} bytes)")
-        safe = _validate_upload_artifact_path(rel_path)
+        safe = _validate_upload_artifact_path(rel_path, allow_hub_namespaces=False)
+        incoming_sha = hashlib.sha256(data).hexdigest()
         with self._lock:
             art = self.run_artifact_dir(run_id).resolve()
             dest = (art / safe).resolve()
             if art not in dest.parents:
                 raise ValueError(f"artifact path escapes run root: {rel_path!r}")
+            # Immutable digest-named checkpoints are write-once (identical re-upload is idempotent; conflict is rejected).
+            if safe.parts[0] == "checkpoints" and _IMMUTABLE_CKPT_RE.match(safe.name) and dest.is_file():
+                existing_sha = sha256_file(dest)
+                if existing_sha == incoming_sha:
+                    return {
+                        "run_id": run_id,
+                        "rel_path": safe.as_posix(),
+                        "bytes": len(data),
+                        "sha256": incoming_sha,
+                        "ts": time.time(),
+                        "deduplicated": True,
+                    }
+                raise ValueError(f"conflicting overwrite of immutable checkpoint {rel_path!r}")
+
             dest.parent.mkdir(parents=True, exist_ok=True)
             tmp = dest.with_suffix(dest.suffix + ".tmp")
             tmp.write_bytes(data)
@@ -718,7 +964,7 @@ class MonitorStore:
                 "run_id": run_id,
                 "rel_path": safe.as_posix(),
                 "bytes": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
+                "sha256": incoming_sha,
                 "ts": time.time(),
             }
             if safe.name.endswith(".dstreplay"):
@@ -741,7 +987,7 @@ class MonitorStore:
             if art not in resolved.parents:
                 raise ValueError("replay file must reside inside the run's artifact directory")
             rel = resolved.relative_to(art)
-            _validate_upload_artifact_path(rel.as_posix())
+            _validate_upload_artifact_path(rel.as_posix(), allow_hub_namespaces=True)
             entry = self._index_replay_locked(run_id, art, rel, metadata or {})
         self.publish_event("replay_ready", {"run_id": run_id, "replay": entry})
         return entry
@@ -790,9 +1036,17 @@ class MonitorStore:
         ckpt_dir = art / "checkpoints"
         if not ckpt_dir.is_dir():
             return []
+        protected = {
+            str(e.get("checkpoint_relpath"))
+            for e in _read_jsonl(art / "monitor" / "evals_index.jsonl")
+            if e.get("checkpoint_relpath")
+        }
         inter = sorted(ckpt_dir.glob("step-*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
         removed: list[str] = []
         for stale in inter[keep_recent:]:
+            rel = stale.relative_to(art).as_posix()
+            if rel in protected:
+                continue
             try:
                 stale.unlink()
                 removed.append(stale.name)
@@ -806,101 +1060,99 @@ class MonitorStore:
         now = time.time()
         with self._lock:
             out: list[dict[str, Any]] = []
-            for exp in self.client.search_experiments():
-                runs = self.client.search_runs(
-                    [exp.experiment_id],
-                    order_by=["attributes.start_time DESC"],
-                    max_results=200,
-                )
-                for run in runs:
+            for exp in self._iter_experiments():
+                for run in self._iter_runs(exp.experiment_id, order_by=["attributes.start_time DESC"]):
                     rid = run.info.run_id
                     try:
                         art = self._contained_artifact_dir(run.info.artifact_uri)
                     except ValueError:
                         continue
-                    latest_m = self._latest_metric.get(rid)
-                    if latest_m is None:
-                        lm_file = art / "monitor" / "latest_metric.json"
-                        if lm_file.is_file():
-                            try:
-                                latest_m = json.loads(lm_file.read_text(encoding="utf-8"))
-                                self._latest_metric[rid] = latest_m
-                            except (OSError, json.JSONDecodeError):
-                                latest_m = None
-                    evals = _read_jsonl(art / "monitor" / "evals_index.jsonl")
-                    latest_e = evals[-1] if evals else None
-                    best_e = max(
-                        (e for e in evals if e.get("is_best")),
-                        key=lambda e: int(e.get("step", 0)),
-                        default=latest_e,
-                    )
-                    segments = _read_jsonl(art / "monitor" / "revision_segments.jsonl")
-                    replays = _read_jsonl(art / "monitor" / "replays_index.jsonl")
-                    hb = self._heartbeats.get(rid)
-                    tags = run.data.tags
-                    params = run.data.params
+                    try:
+                        latest_m = self._latest_metric.get(rid)
+                        if latest_m is None:
+                            lm_file = art / "monitor" / "latest_metric.json"
+                            if lm_file.is_file():
+                                try:
+                                    latest_m = json.loads(lm_file.read_text(encoding="utf-8"))
+                                    self._latest_metric[rid] = latest_m
+                                except (OSError, json.JSONDecodeError):
+                                    latest_m = None
+                        evals = _read_jsonl(art / "monitor" / "evals_index.jsonl")
+                        latest_e = evals[-1] if evals else None
+                        best_e = max(
+                            (e for e in evals if e.get("is_best")),
+                            key=lambda e: int(e.get("step", 0)),
+                            default=latest_e,
+                        )
+                        segments = _read_jsonl(art / "monitor" / "revision_segments.jsonl")
+                        replays = _read_jsonl(art / "monitor" / "replays_index.jsonl")
+                        hb = self._heartbeats.get(rid)
+                        tags = run.data.tags
+                        params = run.data.params
 
-                    status = run.info.status.lower()
-                    if hb and hb.get("status"):
-                        hb_status = str(hb["status"])
-                        if hb_status == "running" and (now - float(hb.get("ts", 0))) > 300:
-                            status = "stalled"
-                        else:
-                            status = hb_status
-                    elif status == "running" and latest_m and (now - float(latest_m.get("ts", 0))) > 600:
-                        status = "idle"
+                        status = run.info.status.lower()
+                        if hb and hb.get("status"):
+                            hb_status = str(hb["status"])
+                            if hb_status == "running" and (now - float(hb.get("ts", 0))) > 300:
+                                status = "stalled"
+                            else:
+                                status = hb_status
+                        elif status == "running" and latest_m and (now - float(latest_m.get("ts", 0))) > 600:
+                            status = "idle"
 
-                    # Derive report path strictly from integer step (never trusting stored path strings).
-                    latest_eval_full = None
-                    if latest_e and isinstance(latest_e.get("step"), int):
-                        ep = (art / "evals" / f"eval-{int(latest_e['step']):09d}" / "report.json").resolve()
-                        if art in ep.parents and ep.is_file():
-                            try:
-                                latest_eval_full = json.loads(ep.read_text(encoding="utf-8"))
-                            except (OSError, json.JSONDecodeError):
-                                pass
+                        # Derive report path strictly from integer step (never trusting stored path strings).
+                        latest_eval_full = None
+                        if latest_e and isinstance(latest_e.get("step"), int):
+                            ep = (art / "evals" / f"eval-{int(latest_e['step']):09d}" / "report.json").resolve()
+                            if art in ep.parents and ep.is_file():
+                                try:
+                                    latest_eval_full = json.loads(ep.read_text(encoding="utf-8"))
+                                except (OSError, json.JSONDecodeError):
+                                    pass
 
-                    alerts = compute_anomalies(latest_m, latest_eval_full, hb, now=now)
-                    total_steps = None
-                    if hb and hb.get("total_steps"):
-                        total_steps = int(hb["total_steps"])
-                    elif params.get("total_steps") and str(params["total_steps"]).isdigit():
-                        total_steps = int(params["total_steps"])
+                        alerts = compute_anomalies(latest_m, latest_eval_full, hb, now=now)
+                        total_steps = None
+                        if hb and hb.get("total_steps"):
+                            total_steps = int(hb["total_steps"])
+                        elif params.get("total_steps") and str(params["total_steps"]).isdigit():
+                            total_steps = int(params["total_steps"])
 
-                    out.append({
-                        "run_id": rid,
-                        "experiment": exp.name,
-                        "run_key": tags.get("dst.run_key") or run.info.run_name or rid,
-                        "run_name": run.info.run_name or rid,
-                        "status": status,
-                        "shard": tags.get("dst.shard") or (latest_m or {}).get("shard") or "overworld",
-                        "stage": tags.get("dst.stage") or "full",
-                        "host_type": (hb or {}).get("host_type") or tags.get("dst.host_type") or "unknown",
-                        "hostname": (hb or {}).get("hostname") or tags.get("dst.hostname") or "",
-                        "git_short_sha": tags.get("dst.latest_git_short_sha") or "",
-                        "git_sha": tags.get("dst.latest_git_sha") or "",
-                        "start_time": run.info.start_time,
-                        "steps": int((latest_m or {}).get("steps", 0)),
-                        "total_steps": total_steps,
-                        "update": int((latest_m or {}).get("update", 0)),
-                        "samples_per_second": (latest_m or {}).get("samples_per_second"),
-                        "t_rollout": (latest_m or {}).get("t_rollout"),
-                        "t_update": (latest_m or {}).get("t_update"),
-                        "t_eval": (latest_m or {}).get("t_eval"),
-                        "best_win_rate": ((best_e or {}).get("overall") or {}).get("win_rate"),
-                        "best_avg_hits": ((best_e or {}).get("overall") or {}).get("avg_hits_taken"),
-                        "best_avg_return": ((best_e or {}).get("overall") or {}).get("avg_return"),
-                        "best_tier_passed": (best_e or {}).get("tier_passed"),
-                        "best_tier_total": (best_e or {}).get("tier_total"),
-                        "latest_win_rate": ((latest_e or {}).get("overall") or {}).get("win_rate"),
-                        "segment_count": len(segments),
-                        "eval_count": len(evals),
-                        "replay_count": len(replays),
-                        "heartbeat": hb,
-                        "alerts": alerts,
-                        "params": params,
-                        "tags": tags,
-                    })
+                        out.append({
+                            "run_id": rid,
+                            "experiment": exp.name,
+                            "run_key": tags.get("dst.run_key") or run.info.run_name or rid,
+                            "run_name": run.info.run_name or rid,
+                            "status": status,
+                            "shard": tags.get("dst.shard") or (latest_m or {}).get("shard") or "overworld",
+                            "stage": tags.get("dst.stage") or "full",
+                            "host_type": (hb or {}).get("host_type") or tags.get("dst.host_type") or "unknown",
+                            "hostname": (hb or {}).get("hostname") or tags.get("dst.hostname") or "",
+                            "git_short_sha": tags.get("dst.latest_git_short_sha") or "",
+                            "git_sha": tags.get("dst.latest_git_sha") or "",
+                            "start_time": run.info.start_time,
+                            "steps": int((latest_m or {}).get("steps", 0)),
+                            "total_steps": total_steps,
+                            "update": int((latest_m or {}).get("update", 0)),
+                            "samples_per_second": (latest_m or {}).get("samples_per_second"),
+                            "t_rollout": (latest_m or {}).get("t_rollout"),
+                            "t_update": (latest_m or {}).get("t_update"),
+                            "t_eval": (latest_m or {}).get("t_eval"),
+                            "best_win_rate": ((best_e or {}).get("overall") or {}).get("win_rate"),
+                            "best_avg_hits": ((best_e or {}).get("overall") or {}).get("avg_hits_taken"),
+                            "best_avg_return": ((best_e or {}).get("overall") or {}).get("avg_return"),
+                            "best_tier_passed": (best_e or {}).get("tier_passed"),
+                            "best_tier_total": (best_e or {}).get("tier_total"),
+                            "latest_win_rate": ((latest_e or {}).get("overall") or {}).get("win_rate"),
+                            "segment_count": len(segments),
+                            "eval_count": len(evals),
+                            "replay_count": len(replays),
+                            "heartbeat": hb,
+                            "alerts": alerts,
+                            "params": params,
+                            "tags": tags,
+                        })
+                    except Exception:
+                        continue
             out.sort(key=lambda r: (r["status"] != "running", -(r["start_time"] or 0)))
             return out
 
@@ -914,7 +1166,7 @@ class MonitorStore:
             replays = _read_jsonl(art / "monitor" / "replays_index.jsonl")
             ckpts = sorted(
                 p.relative_to(art).as_posix()
-                for p in (art / "checkpoints").glob("*.pt")
+                for p in (art / "checkpoints").rglob("*.pt")
             ) if (art / "checkpoints").is_dir() else []
             return {
                 "run_id": run_id,
@@ -962,8 +1214,8 @@ class MonitorStore:
                 art = self.run_artifact_dir(run_id)
                 out.extend(_read_jsonl(art / "monitor" / "replays_index.jsonl"))
             else:
-                for exp in self.client.search_experiments():
-                    for run in self.client.search_runs([exp.experiment_id], max_results=200):
+                for exp in self._iter_experiments():
+                    for run in self._iter_runs(exp.experiment_id):
                         try:
                             art = self._contained_artifact_dir(run.info.artifact_uri)
                         except ValueError:
@@ -977,7 +1229,7 @@ class MonitorStore:
             return out
 
     def resolve_replay_file(self, run_id: str, rel_path: str) -> Path:
-        safe = _validate_upload_artifact_path(rel_path)
+        safe = _validate_upload_artifact_path(rel_path, allow_hub_namespaces=True)
         if safe.parts[0] != "replays" or not safe.name.endswith(".dstreplay"):
             raise ValueError(f"invalid replay path: {rel_path!r}")
         art = self.run_artifact_dir(run_id).resolve()
@@ -994,10 +1246,12 @@ class MonitorStore:
             candidates = [art / "checkpoints" / "best.pt"]
             if (art / "checkpoints").is_dir():
                 candidates.extend(sorted((art / "checkpoints").glob("best-step-*.pt"), reverse=True))
+                if (art / "checkpoints" / "registered").is_dir():
+                    candidates.extend(sorted((art / "checkpoints" / "registered").glob("step-*.pt"), reverse=True))
         elif checkpoint_ref in ("latest", "latest.pt"):
             candidates = [art / "checkpoints" / "latest.pt"]
         else:
-            safe = _validate_upload_artifact_path(checkpoint_ref)
+            safe = _validate_upload_artifact_path(checkpoint_ref, allow_hub_namespaces=True)
             if safe.parts[0] != "checkpoints":
                 raise ValueError(f"checkpoint_ref must be inside checkpoints/: {checkpoint_ref!r}")
             candidates = [art / safe]
@@ -1022,26 +1276,32 @@ class MonitorStore:
     def list_models(self) -> list[dict[str, Any]]:
         with self._lock:
             models = []
-            for rm in self.client.search_registered_models(max_results=100):
-                versions = self.client.search_model_versions(f"name='{rm.name}'", max_results=200)
-                aliases_by_ver: dict[str, list[str]] = {}
-                for alias, ver in (rm.aliases or {}).items():
-                    aliases_by_ver.setdefault(str(ver), []).append(alias)
-                ver_list = []
-                for v in sorted(versions, key=lambda mv: int(mv.version), reverse=True):
-                    ver_list.append({
-                        "version": str(v.version),
-                        "run_id": v.run_id,
-                        "source": v.source,
-                        "status": v.status,
-                        "description": v.description or "",
-                        "tags": dict(v.tags or {}),
-                        "aliases": sorted(aliases_by_ver.get(str(v.version), [])),
-                        "creation_timestamp": v.creation_timestamp,
+            token: str | None = None
+            while True:
+                page = self.client.search_registered_models(max_results=100, page_token=token)
+                for rm in page:
+                    versions = list(self._iter_model_versions(f"name='{rm.name}'"))
+                    aliases_by_ver: dict[str, list[str]] = {}
+                    for alias, ver in (rm.aliases or {}).items():
+                        aliases_by_ver.setdefault(str(ver), []).append(alias)
+                    ver_list = []
+                    for v in sorted(versions, key=lambda mv: int(mv.version), reverse=True):
+                        ver_list.append({
+                            "version": str(v.version),
+                            "run_id": v.run_id,
+                            "source": v.source,
+                            "status": v.status,
+                            "description": v.description or "",
+                            "tags": dict(v.tags or {}),
+                            "aliases": sorted(aliases_by_ver.get(str(v.version), [])),
+                            "creation_timestamp": v.creation_timestamp,
+                        })
+                    models.append({
+                        "name": rm.name,
+                        "aliases": {str(k): str(v) for k, v in (rm.aliases or {}).items()},
+                        "versions": ver_list,
                     })
-                models.append({
-                    "name": rm.name,
-                    "aliases": {str(k): str(v) for k, v in (rm.aliases or {}).items()},
-                    "versions": ver_list,
-                })
+                token = getattr(page, "token", None)
+                if not token:
+                    break
             return models
