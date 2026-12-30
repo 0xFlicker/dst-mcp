@@ -16,6 +16,40 @@ use crate::topology::TopologyGraph;
 use crate::world_map::{SubtileArenaMask, WorldMap};
 use crate::{HydratedEntity, LoadedWorld, ShardKind};
 
+const PLAYER_RADIUS: f32 = 0.5;
+
+fn clears_terrain(mask: &SubtileArenaMask, x: f32, z: f32) -> bool {
+    let r = PLAYER_RADIUS;
+    let cell = mask.grid_res;
+    let side = mask.dim as f32 * cell;
+    if !mask.is_passable(x, z)
+        || x - r < mask.origin_x
+        || z - r < mask.origin_z
+        || x + r > mask.origin_x + side
+        || z + r > mask.origin_z + side
+    {
+        return false;
+    }
+    let cells = |v: f32, origin: f32| {
+        ((v - r - origin) / cell) as usize..=(((v + r - origin) / cell) as usize).min(mask.dim - 1)
+    };
+    for iz in cells(z, mask.origin_z) {
+        for ix in cells(x, mask.origin_x) {
+            if mask.passable_grid[iz] & (1 << ix) != 0 {
+                continue;
+            }
+            let left = mask.origin_x + ix as f32 * cell;
+            let top = mask.origin_z + iz as f32 * cell;
+            let dx = x - x.clamp(left, left + cell);
+            let dz = z - z.clamp(top, top + cell);
+            if dx * dx + dz * dz < r * r {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub const DSTCA_MAGIC: [u8; 8] = *b"DSTCA001";
 pub const DSTCA_VERSION: u32 = 1;
 pub const HEADER_BYTES: usize = 64;
@@ -307,9 +341,10 @@ impl CombatArenaBank {
             .iter()
             .find(|s| {
                 matches!(s.role, 0 | 2)
-                    && mask.is_passable(s.x, s.z)
+                    && clears_terrain(&mask, s.x, s.z)
                     && self.obstacles_for(rec).iter().all(|o| {
-                        (s.x - o.x).powi(2) + (s.z - o.z).powi(2) >= (o.radius + 0.5).powi(2)
+                        (s.x - o.x).powi(2) + (s.z - o.z).powi(2)
+                            >= (o.radius + PLAYER_RADIUS).powi(2)
                     })
             })
             .map(|s| Vec3::new(s.x, 0.0, s.z))

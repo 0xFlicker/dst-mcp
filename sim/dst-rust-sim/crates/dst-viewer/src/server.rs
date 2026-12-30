@@ -93,6 +93,7 @@ impl From<&DivergenceReport> for DivergenceSummary {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RlTelemetryHeader {
+    pub recording_id: Option<String>,
     pub schema: String,
     pub version: Option<u32>,
     pub ticks_per_step: Option<u32>,
@@ -225,7 +226,11 @@ fn read_asset(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl Telemetry {
-    fn load(replay: Option<&Path>, explicit: Option<PathBuf>) -> Result<Self, ViewerError> {
+    fn load(
+        replay: Option<&Path>,
+        explicit: Option<PathBuf>,
+        recording_id: Option<&str>,
+    ) -> Result<Self, ViewerError> {
         let mut out = Self::default();
         let path = match (explicit, replay) {
             (Some(p), _) => p,
@@ -283,6 +288,9 @@ impl Telemetry {
                     )));
                 }
             }
+        }
+        if out.header.as_ref().and_then(|h| h.recording_id.as_deref()) != recording_id {
+            return Err(invalid("telemetry recording_id does not match replay"));
         }
         Ok(out)
     }
@@ -370,6 +378,7 @@ fn gallery_list(root: &Path) -> Result<Vec<serde_json::Value>, ViewerError> {
 }
 
 struct ViewerState {
+    selection_id: u64,
     root: Option<PathBuf>,
     telemetry: Telemetry,
     diff_telemetry: Telemetry,
@@ -468,9 +477,18 @@ impl ViewerState {
         };
 
         Ok(Self {
+            selection_id: 1,
             root: None,
-            telemetry: Telemetry::load(replay_path.as_deref(), explicit)?,
-            diff_telemetry: Telemetry::load(diff_path.as_deref(), None)?,
+            telemetry: Telemetry::load(
+                replay_path.as_deref(),
+                explicit,
+                primary.meta().recording_id.as_deref(),
+            )?,
+            diff_telemetry: Telemetry::load(
+                diff_path.as_deref(),
+                None,
+                diff.as_ref().and_then(|r| r.meta().recording_id.as_deref()),
+            )?,
             primary,
             primary_ticks,
             diff,
@@ -482,12 +500,10 @@ impl ViewerState {
             diff_opts,
         })
     }
+}
 
-    fn assets_available(&self) -> bool {
-        self.assets_dir
-            .as_ref()
-            .is_some_and(|d| d.join("manifest.json").is_file())
-    }
+fn assets_available(dir: Option<&Path>) -> bool {
+    dir.is_some_and(|d| resolve_sandboxed_asset(d, "manifest.json").is_ok())
 }
 
 /// Validates that an HTTP `Host` header refers strictly to loopback (`127.0.0.1`, `localhost`, or `[::1]`).
@@ -586,6 +602,11 @@ pub fn resolve_sandboxed_asset(
 
     let canon_root = fs::canonicalize(assets_dir).map_err(|_| AssetPathError::NotFound)?;
     let joined = canon_root.join(rel);
+    match joined.symlink_metadata() {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => (),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(AssetPathError::NotFound),
+        _ => return Err(AssetPathError::Forbidden),
+    }
     let canon_target = match fs::canonicalize(&joined) {
         Ok(p) => p,
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(AssetPathError::NotFound),
@@ -722,6 +743,27 @@ fn handle_request(
     };
     let params = parse_query_params(query);
 
+    // Check and read under one guard so a concurrent selection cannot slip between them.
+    macro_rules! selected {
+        () => {{
+            let st = state.lock().unwrap();
+            if let Some(id) = params.get("selection_id") {
+                let Ok(id) = id.parse::<u64>() else {
+                    return HttpResponse::error(400, "Bad Request", "invalid selection_id");
+                };
+                if id != st.selection_id {
+                    return HttpResponse {
+                        status: 409,
+                        reason: "Conflict",
+                        cache_control: "no-store",
+                        ..HttpResponse::ok_json(&serde_json::json!({"error":"selection_changed","selection_id":st.selection_id}))
+                    };
+                }
+            }
+            st
+        }};
+    }
+
     if method == "POST" && path == "/api/select" {
         if headers
             .get("origin")
@@ -733,7 +775,9 @@ fn handle_request(
             return HttpResponse::error(403, "Forbidden", "same-origin requests only");
         }
         if params.len() != query.split('&').count()
-            || params.keys().any(|k| k != "primary" && k != "diff")
+            || params
+                .keys()
+                .any(|k| k != "primary" && k != "diff" && k != "selection_id")
         {
             return HttpResponse::error(
                 400,
@@ -761,9 +805,13 @@ fn handle_request(
             return HttpResponse::error(400, "Bad Request", "missing primary");
         };
         match ViewerState::gallery(root, name, params.get("diff").map(String::as_str), assets) {
-            Ok(next) => {
-                *state.lock().unwrap() = next;
-                return HttpResponse::ok_json(&serde_json::json!({"primary":name}));
+            Ok(mut next) => {
+                let mut st = selected!();
+                next.selection_id = st.selection_id + 1;
+                *st = next;
+                return HttpResponse::ok_json(
+                    &serde_json::json!({"primary":name,"selection_id":st.selection_id}),
+                );
             }
             Err(e) => return HttpResponse::error(400, "Bad Request", &e.to_string()),
         }
@@ -782,14 +830,19 @@ fn handle_request(
         },
 
         "/api/replays" => {
-            let root = state.lock().unwrap().root.clone();
+            let st = selected!();
+            let root = st.root.clone();
+            let selection_id = st.selection_id;
+            drop(st);
             match root.as_deref().map(gallery_list).transpose() {
-                Ok(list) => HttpResponse::ok_json(&list.unwrap_or_default()),
+                Ok(list) => HttpResponse::ok_json(
+                    &serde_json::json!({"selection_id":selection_id,"replays":list.unwrap_or_default()}),
+                ),
                 Err(e) => HttpResponse::error(500, "Internal Server Error", &e.to_string()),
             }
         }
-        "/api/telemetry_summary" => {
-            let st = state.lock().unwrap();
+        "/api/telemetry_summary" | "/api/summary" => {
+            let st = selected!();
             let rows: Vec<_> = st
                 .telemetry
                 .steps
@@ -802,12 +855,15 @@ fn handle_request(
                     })
                 })
                 .collect();
-            HttpResponse::ok_json(&rows)
+            HttpResponse::ok_json(&serde_json::json!({"selection_id":st.selection_id,"rows":rows}))
         }
         "/api/meta" => {
-            let st = state.lock().unwrap();
+            let dir = state.lock().unwrap().assets_dir.clone();
+            let available = assets_available(dir.as_deref());
+            let st = selected!();
             let sw = st.primary.static_world();
             let payload = serde_json::json!({
+                "selection_id":st.selection_id,
                 "meta": st.primary.meta(),
                 "filename":st.replay_path.as_deref().and_then(Path::file_name).and_then(|p|p.to_str()),
                 "gallery": st.root.is_some(),
@@ -824,13 +880,13 @@ fn handle_request(
                 "diff_total_ticks": st.diff.as_ref().map(|d| d.total_ticks()),
                 "diff_tick_range": st.diff.as_ref().and_then(|d| d.tick_range()),
                 "divergence_summary": st.divergence_summary,
-                "assets_available": st.assets_available(),
+                "assets_available": available,
             });
             HttpResponse::ok_json(&payload)
         }
 
         "/api/terrain" => {
-            let st = state.lock().unwrap();
+            let st = selected!();
             let sw = if params.get("diff").is_some_and(|v| v == "1") {
                 let Some(diff) = &st.diff else {
                     return HttpResponse::error(404, "Not Found", "no candidate selected");
@@ -867,6 +923,7 @@ fn handle_request(
         }
 
         "/api/frame" => {
+            let mut st = selected!();
             let tick: u32 = match params.get("tick").and_then(|s| s.parse::<u32>().ok()) {
                 Some(t) => t,
                 None => return HttpResponse::error(400, "Bad Request", "missing/invalid 'tick'"),
@@ -904,7 +961,6 @@ fn handle_request(
             };
 
             let t0 = Instant::now();
-            let mut st = state.lock().unwrap();
             let frame = match st.primary.frame_at(tick) {
                 Ok(f) => f,
                 Err(e) => return HttpResponse::error(404, "Not Found", &e.to_string()),
@@ -1027,6 +1083,7 @@ fn handle_request(
             };
             let server_us = t0.elapsed().as_micros() as u64;
             let payload = serde_json::json!({
+                "selection_id":st.selection_id,
                 "tick": frame.tick,
                 "sim_t": frame.sim_t,
                 "diff_tick": diff_frame.as_ref().map(|df| df.tick),
@@ -1051,7 +1108,7 @@ fn handle_request(
                 Some(t) => t,
                 None => return HttpResponse::error(400, "Bad Request", "missing/invalid 'tick'"),
             };
-            let mut st = state.lock().unwrap();
+            let mut st = selected!();
             let w = st.primary.static_world().width;
             let h = st.primary.static_world().height;
             match st.primary.fog_at(tick) {
@@ -1071,7 +1128,7 @@ fn handle_request(
         }
 
         "/api/events" => {
-            let mut st = state.lock().unwrap();
+            let mut st = selected!();
             let (def_from, def_to) = st.primary.tick_range().unwrap_or((0, 0));
             let from = params
                 .get("from")
@@ -1100,7 +1157,7 @@ fn handle_request(
                 None => return HttpResponse::error(400, "Bad Request", "missing/invalid 'tick'"),
             };
             let target = params.get("target").map(String::as_str);
-            let mut st = state.lock().unwrap();
+            let mut st = selected!();
             match st.primary.map_overlay_with_tick_at(tick, target) {
                 Ok(res) => {
                     let (source_tick, overlay) = match res {
@@ -1120,9 +1177,17 @@ fn handle_request(
         }
 
         "/api/assets/manifest" => {
-            let st = state.lock().unwrap();
-            if let Some(dir) = &st.assets_dir {
-                let mpath = dir.join("manifest.json");
+            let assets = state.lock().unwrap().assets_dir.clone();
+            if let Some(dir) = assets {
+                let mpath = match resolve_sandboxed_asset(&dir, "manifest.json") {
+                    Ok(path) => path,
+                    Err(AssetPathError::Forbidden) => {
+                        return HttpResponse::error(403, "Forbidden", "invalid manifest")
+                    }
+                    Err(AssetPathError::NotFound) => {
+                        return HttpResponse::ok_json(&AssetManifest::default())
+                    }
+                };
                 match read_asset(&mpath) {
                     Err(e) if e.kind() == ErrorKind::InvalidData => {
                         return HttpResponse::error(400, "Bad Request", &e.to_string())
@@ -1140,13 +1205,20 @@ fn handle_request(
         }
 
         "/api/version" => {
-            let st = state.lock().unwrap();
+            let st = selected!();
+            let (replay, diff, assets, ticks) = (
+                st.replay_path.clone(),
+                st.diff_path.clone(),
+                st.assets_dir.clone(),
+                st.primary.total_ticks(),
+            );
+            drop(st);
             let payload = serde_json::json!({
                 "version": VIEWER_VERSION,
-                "replay_mtime_ms": file_mtime_ms(st.replay_path.as_ref()),
-                "diff_mtime_ms": file_mtime_ms(st.diff_path.as_ref()),
-                "total_ticks": st.primary.total_ticks(),
-                "assets_available": st.assets_available(),
+                "replay_mtime_ms": file_mtime_ms(replay.as_ref()),
+                "diff_mtime_ms": file_mtime_ms(diff.as_ref()),
+                "total_ticks": ticks,
+                "assets_available": assets_available(assets.as_deref()),
             });
             HttpResponse::ok_json(&payload)
         }

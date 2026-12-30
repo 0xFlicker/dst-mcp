@@ -2350,6 +2350,7 @@ pub(crate) fn decision(
         "dist":obs[48]*32.0,
     });
     let rays = json!({"clr8":&obs[49..57], "light8":&obs[57..65], "web8":&obs[65..73]});
+    let pending_inv_gate = queue.has_pending_inventory_rpc();
     let recipes: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
         .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()
         .0
@@ -2360,6 +2361,7 @@ pub(crate) fn decision(
             let hash = ids[NATIVE_V1_ID_REC_NAME_OFFSET + i];
             json!({
                 "slot":i, "name":format!("{hash:08x}"), "name_hash":hash,
+                "pending_inv_gate":pending_inv_gate,
                 "can_build":r[1] != 0.0, "knows":r[2] != 0.0,
                 "num_ingredients_norm":r[3], "categories":&r[4..],
             })
@@ -5226,6 +5228,25 @@ fn run_dst_save_session_inner(
 #[cfg(test)]
 mod load_save_unit_tests {
     use super::*;
+
+    #[test]
+    fn telemetry_names_pending_rpc_and_recipe_gate() {
+        let mut queue = RpcDelayQueue::new(LatencyConfig::headless_zero(), 1);
+        let mut view = ZeroCheatView::default();
+        view.recipes
+            .push(crate::zero_cheat::ClientRecipeSnap::default());
+        let row = decision(&queue, 0, 0, &view, NativeAction::default());
+        assert_eq!(row["recipes"][0]["pending_inv_gate"], false);
+        queue.enqueue(
+            0,
+            ClientRpc::MakeRecipeFromMenu {
+                recipe: "torch".into(),
+            },
+        );
+        let row = decision(&queue, 0, 0, &view, NativeAction::default());
+        assert_eq!(row["pending_rpcs"][0]["rpc"], "MakeRecipeFromMenu");
+        assert_eq!(row["recipes"][0]["pending_inv_gate"], true);
+    }
 
     struct UnitTempDir(PathBuf);
 

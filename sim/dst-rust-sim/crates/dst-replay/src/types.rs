@@ -244,6 +244,8 @@ pub struct ReplayMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_metrics: Option<std::collections::BTreeMap<String, f64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_sidecar: Option<String>,
     pub label: String,
     pub world_source: String,
@@ -298,6 +300,7 @@ impl Default for ReplayMetadata {
             checkpoint_step: None,
             arena_archetype: None,
             eval_metrics: None,
+            recording_id: None,
             telemetry_sidecar: None,
             label: "untitled".to_string(),
             world_source: "sim".to_string(),
