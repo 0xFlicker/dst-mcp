@@ -68,14 +68,18 @@ def _recorder(command):
 
 
 @torch.inference_mode()
-def record(args, model, checkpoint_step, scenario):
+def record(args, model, state, scenario):
     path = args.out_dir / f"{scenario}-{args.seed}.dstreplay"
     command = [RELEASE / "dst-sim-cli", "record-policy", "--scenario", scenario,
                "--seed", str(args.seed), "--max-steps", str(args.max_steps),
                "--scripts-zip", args.scripts_zip, "--replay", path,
                "--rtt-mean-ms", str(args.rtt_mean_ms), "--rtt-jitter-ms", str(args.rtt_jitter_ms),
                "--policy-name", args.checkpoint.stem]
-    for key, value in (("--checkpoint-step", checkpoint_step), ("--arena-bank", args.arena_bank),
+    shard = args.shard
+    if shard is None and scenario.startswith("lc_") and state.get("shard") in ("overworld", "caves"):
+        shard = state["shard"]
+    for key, value in (("--shard", shard), ("--checkpoint-step", state.get("steps")),
+                       ("--arena-bank", args.arena_bank),
                        ("--data-dir", args.data_dir)):
         if value is not None:
             command.extend([key, str(value)])
@@ -114,6 +118,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--scenarios", required=True)
+    parser.add_argument("--shard", choices=("overworld", "caves"))
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--scripts-zip", type=Path, required=True)
     parser.add_argument("--arena-bank", type=Path)
@@ -134,7 +139,7 @@ def main(argv=None):
     args.out_dir.mkdir(parents=True, exist_ok=True)
     print(f"{'Scenario':32} {'Steps':>6} {'Return':>10}  Outcome")
     for scenario in scenarios:
-        result = record(args, model, state.get("steps"), scenario)
+        result = record(args, model, state, scenario)
         print(f"{scenario:32} {result['steps']:6} {result['return']:10.3f}  {result['outcome']}")
     print(shlex.join([str(RELEASE / "dst-viewer"), "serve", "--dir", str(args.out_dir)]))
 

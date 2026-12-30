@@ -20,7 +20,7 @@ from . import env, record_replay, truth_gate
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (DstNativePool, MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec,
                   library_path, validate_actions, validate_masks)
-from .eval import _evaluate_batch, episode_outcome, evaluate_policy, main as eval_main, validation_configs
+from .eval import _evaluate_batch, episode_outcome, evaluate_policy, main as eval_main, scenario_configs, validation_configs
 from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConfig,
                     PrivilegedCriticNet, _run_gru_with_resets, configure_torch_fast,
                     klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
@@ -167,6 +167,28 @@ class AbiTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "closed"):
                 pool.reset()
             np.testing.assert_array_equal(pool.pools[0].views[0], current)
+
+    def test_component_output_aliases_rejected_before_first_mutation(self):
+        with MultiScenarioPool.for_shard("overworld", 2) as pool, MultiScenarioPool.for_shard("overworld", 2) as control:
+            actions = np.zeros((2, 4), np.uint8)
+            for batch in (pool, control):
+                batch.reset()
+                batch.step(actions)
+            first, later = pool.pools
+            outputs = (*first.views, first._rewards, first._dones)
+            before = [x.copy() for x in outputs]
+            obs = later.views[0].ravel()
+            zeros = np.flatnonzero((obs[:-1] == 0) & (obs[1:] == 0))[0]
+            borrowed = obs[zeros:zeros + 2].view(np.uint8)
+            for call in (lambda: pool.reset(seeds=obs[:4].view(np.uint64)),
+                         lambda: pool.reset(env_mask=borrowed[:2]),
+                         lambda: pool.step(borrowed.reshape(2, 4))):
+                with self.assertRaisesRegex(ValueError, "overlaps"):
+                    call()
+                for actual, expected in zip(outputs, before):
+                    np.testing.assert_array_equal(actual, expected)
+            for actual, expected in zip(pool.step(actions), control.step(actions)):
+                np.testing.assert_array_equal(actual, expected)
 
     def test_rust_hashes_and_slot_buckets(self):
         with DstNativePool(num_envs=1) as pool:
@@ -475,6 +497,54 @@ class TrainingTests(unittest.TestCase):
         self.assertAlmostEqual(c.seeds[SCENARIOS[1].name][3].win, 0.1)
         self.assertLess(c.seeds[SCENARIOS[1].name][3].regret, 7.5)
 
+    def test_training_seed_domain_on_observe_and_restore(self):
+        cur = Curriculum(42)
+        cur.observe("test", 999999, True, 1., 1.)
+        original = cur.state_dict()
+        for seed in (1000000, 1000001, -1, True, "4", 4., np.int64(4)):
+            with self.subTest(seed=seed):
+                state = cur.state_dict()
+                state["seeds"]["test"][seed] = dict(state["seeds"]["test"][999999], regret=0.)
+                with self.assertRaisesRegex(ValueError, "training seed"):
+                    Curriculum(42, state, max_seeds_per_scenario=1)
+                with self.assertRaisesRegex(ValueError, "training seed"):
+                    cur.observe("test", seed, False, -1., 0.)
+                self.assertEqual(cur.state_dict(), original)
+
+    def test_weighted_mix_across_worker_budgets(self):
+        names = ["spider_combat"] * 3 + ["overworld_survival"]
+        for workers in (1, 2, 4):
+            opts = dict(num_workers=workers, scenario_mix=names)
+            configs = scenario_configs("all", 8, 42, True, opts, training=True)
+            if workers == 1:
+                shared, = configs
+                self.assertEqual(shared.options["scenario_mix"], names)
+            else:
+                self.assertEqual([(c.spec.name, c.num_envs) for c in configs],
+                                 [("spider_combat", 6), ("overworld_survival", 2)])
+            self.assertEqual([(c.spec.name, c.num_envs) for c in validation_configs("all", 8, 1000000, True, opts)],
+                             [("spider_combat", 8), ("overworld_survival", 8)])
+        for size, expected in [(7, [5, 2]), (3, [1, 1, 1])]:
+            mix = names if size == 7 else ["spider_combat"] * 20 + ["overworld_survival", "ow_tallbird_night"]
+            configs = scenario_configs("all", size, 42, True, dict(scenario_mix=mix), training=True)
+            self.assertEqual([c.num_envs for c in configs], expected)
+
+    def test_aggregate_horizon_requires_unambiguous_outcome(self):
+        opts = dict(num_workers=1, max_episode_steps=10,
+                    scenario_mix=["overworld_survival", "surv_overworld_opening"])
+        shared, = scenario_configs("all", 8, 42, True, opts, training=True)
+        self.assertFalse(shared.spec.combat)
+        self.assertEqual(episode_outcome(shared.spec, 10, 0., real_lua=True, pool_options=opts), "survived")
+        opts["scenario_mix"] = ["overworld_survival", "spider_combat"]
+        with self.assertRaisesRegex(ValueError, "max_episode_steps"):
+            scenario_configs("all", 8, 42, True, opts, training=True)
+        split = scenario_configs("all", 8, 42, True, dict(opts, num_workers=2), training=True)
+        self.assertEqual([c.spec.combat for c in split], [False, True])
+        del opts["max_episode_steps"]
+        shared, = scenario_configs("all", 8, 42, True, opts, training=True)
+        for steps, expected in [(3900, "survived"), (675, "timeout")]:
+            self.assertEqual(episode_outcome(shared.spec, steps, 0., real_lua=True, pool_options=opts), expected)
+
     def test_real_lua_worker_budget_and_distinct_curriculum(self):
         names = ["ow_spider_skirmish", "ow_tallbird_night", "lc_wanted_loot_scavenge"]
         cfg = PPOConfig(num_envs=16, real_lua=True, pool_options=dict(num_workers=12, scenario_mix=names))
@@ -756,6 +826,23 @@ class EvaluationTests(unittest.TestCase):
         for steps, expected in [(1350, "timeout"), (3900, "survived"), (2500, "death")]:
             self.assertEqual(episode_outcome(config.spec, steps, -.101, real_lua=True), expected)
 
+    def test_recorder_shard_override_and_cross_shard_inference(self):
+        cross = "lc_wanted_loot_scavenge"
+        for scenario, override, expected in [(cross, "overworld", "overworld"), (cross, None, "caves"),
+                                             ("ow_tallbird_night", None, None), ("spider_combat", None, None)]:
+            argv = ["--checkpoint", "model.pt", "--scenarios", scenario, "--out-dir", str(self.root),
+                    "--scripts-zip", "scripts.zip", "--device", "cpu"]
+            if override:
+                argv.extend(["--shard", override])
+            with patch.object(record_replay, "load_checkpoint", return_value=(Mock(), {"shard": "caves"})), \
+                    patch.object(record_replay, "_recorder", side_effect=StopIteration) as recorder, \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(StopIteration):
+                record_replay.main(argv)
+            command, = recorder.call_args.args
+            self.assertEqual(command.count("--shard"), int(expected is not None))
+            if expected:
+                self.assertEqual(command[command.index("--shard") + 1], expected)
+
     def test_recorder_protocol_error_reaps_child_and_reports_stderr(self):
         script = ("import sys, time; sys.stderr.write('x'*100000 + 'bad frame\\n'); "
                   "print('malformed', flush=True); time.sleep(30)")
@@ -779,6 +866,26 @@ class EvaluationTests(unittest.TestCase):
         result["return"] = 100.1
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             record_replay.verify_pair(path, result)
+
+    def test_evaluation_tick_interval_and_sidecar_publication(self):
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=1) as pool:
+            episodes, _ = _evaluate_batch(model, pool, np.array([1000000], np.uint64), 3,
+                                          self.root, 0, {"ticks_per_step": 4}, False)
+        path = Path(episodes[0]["telemetry"])
+        header, *rows = map(json.loads, path.read_text().splitlines())
+        self.assertEqual(header["ticks_per_step"], 4)
+        self.assertEqual([row["tick"] for row in rows], [0, 4, 8])
+        original = path.read_bytes()
+        with self.assertRaises(FileExistsError):
+            export_episode_telemetry(path, rows[:1])
+        self.assertEqual(path.read_bytes(), original)
+        for invalid in (True, 0, 61, 1.5, "2"):
+            with self.assertRaisesRegex(ValueError, "ticks_per_step"):
+                export_episode_telemetry(path, rows, ticks_per_step=invalid, overwrite=True)
+        export_episode_telemetry(path, rows[:1], overwrite=True)
+        self.assertEqual(len(path.read_text().splitlines()), 2)
+        self.assertEqual(list(self.root.iterdir()), [path])
 
     def test_viewer_sidecar_units_masks_and_order(self):
         with DstNativePool(num_envs=1, scenario=0) as pool:

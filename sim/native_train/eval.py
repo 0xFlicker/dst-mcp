@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import itertools
 import json
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 
@@ -71,6 +72,22 @@ def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, hori
     return "timeout" if spec.combat else "survived"
 
 
+def _training_lanes(size, weights):
+    """Largest remainders with a one-lane minimum and stable ties."""
+    total = sum(weights)
+    quotas = [size * weight for weight in weights]
+    lanes = [max(1, quota // total) for quota in quotas]
+    # Tiny groups can push the minimum allocation over budget. Take from
+    # the most overrepresented eligible group until the budget fits.
+    while sum(lanes) > size:
+        eligible = (i for i in reversed(range(len(lanes))) if lanes[i] > 1)
+        lanes[max(eligible, key=lambda i: lanes[i] * total - quotas[i])] -= 1
+    order = sorted(range(len(lanes)), key=lambda i: quotas[i] - lanes[i] * total, reverse=True)
+    for i in order[:size - sum(lanes)]:
+        lanes[i] += 1
+    return lanes
+
+
 def scenario_configs(shard, size, seed, real_lua, options, *, training):
     """Training splits a lane budget. Validation runs size episodes per scenario."""
     specs = scenarios_for_shard(shard)
@@ -79,24 +96,31 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
     if workers is not None and (type(workers) is not int or workers < 1):
         raise ValueError("num_workers must be a positive integer")
     mix = opts.get("scenario_mix") if real_lua else None
+    weights = None
     if real_lua and (mix or opts.get("shard")):
         selected = opts.get("shard") or ("caves" if shard == "caves" else "overworld")
         base = scenarios_for_shard(selected)[0]
-        names = list(dict.fromkeys(mix or []))
-        if training and len(names) > min(size, workers or size):
-            # The ABI doesn't identify a random draw. Track it as one aggregate.
-            names = []
-        specs = [replace(base, name=name, combat=name not in SURVIVAL)
-                 for name in names or [f"{selected}_mix"]]
-        if not names:
+        names = Counter(mix or []) if training else dict.fromkeys(mix or [])
+        if not names or (training and len(names) > min(size, workers or size)):
+            # The ABI doesn't identify a random draw. Default shard pools include both kinds.
+            has_survival = not names or any(name in SURVIVAL for name in names)
+            has_combat = not names or any(name not in SURVIVAL for name in names)
+            if has_survival and has_combat and opts.get("max_episode_steps") is not None:
+                raise ValueError("max_episode_steps makes aggregate survival and combat outcomes "
+                                 "ambiguous; specify separate scenarios with enough workers and lanes")
+            specs = [replace(base, name=f"{selected}_mix", combat=has_combat)]
             mix = None
+        else:
+            specs = [replace(base, name=name, combat=name not in SURVIVAL) for name in names]
+            if training:
+                weights = list(names.values())
     count = len(specs)
     if training and (size < count or (workers is not None and workers < count)):
         raise ValueError(f"{shard} requires at least {count} environments and workers for a mixed batch")
-    q, r = divmod(size, count) if training else (size, 0)
+    allocation = _training_lanes(size, weights or [1] * count) if training else [size] * count
     configs = []
     for i, spec in enumerate(specs):
-        lanes = q + (i < r)
+        lanes = allocation[i]
         config = dict(opts, scenario_mix=[spec.name]) if mix else options
         if workers is not None:
             share = workers // count + (i < workers % count)
@@ -244,7 +268,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         for ep, records in zip(episodes, rows):
             dest = Path(telemetry_dir) / f"{ep['scenario']}-{ep['seed']}.rl.jsonl"
             ep["telemetry"] = str(export_episode_telemetry(
-                dest, records, scenario=ep["scenario"], seed=ep["seed"], checkpoint_step=checkpoint_step))
+                dest, records, scenario=ep["scenario"], seed=ep["seed"], checkpoint_step=checkpoint_step,
+                ticks_per_step=(pool_options or {}).get("ticks_per_step", 2), overwrite=False))
     return episodes, census
 
 

@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes as ct
 import json
 import math
+import os
 import sys
 import threading
 from dataclasses import dataclass
@@ -114,6 +115,8 @@ class PoolConfig:
 
 
 def library_path(override: str | Path | None = None) -> Path:
+    if override is None:
+        override = os.environ.get("DST_RL_LIB")
     if override is not None:
         path = Path(override).expanduser().resolve()
     else:
@@ -439,20 +442,28 @@ class MultiScenarioPool(_NonCopyable):
         parts = [p.priv_obs for p in self.pools]
         return None if parts[0] is None else np.concatenate(parts)
 
+    def _check_inputs(self, **inputs):
+        for pool in self.pools:
+            outputs = (*pool.views, pool._rewards, pool._dones, pool.priv_obs)
+            for name, array in inputs.items():
+                if isinstance(array, np.ndarray) and any(
+                        np.shares_memory(array, out) for out in outputs if out is not None):
+                    raise ValueError(f"{name} overlaps a component pool output buffer")
+
     def reset(self, env_mask=None, seeds=None):
+        self._check_inputs(env_mask=env_mask, seeds=seeds)
         if env_mask is not None:
             env_mask = _buffer("env_mask", env_mask, (self.num_envs,), np.uint8)
         if seeds is not None:
             seeds = _buffer("seeds", seeds, (self.num_envs,), np.uint64)
         if env_mask is not None and (env_mask > 1).any():
             raise ValueError("env_mask must be binary (0 or 1)")
-        for pool in self.pools:
-            pool._require_open()
         parts = [p.reset(None if env_mask is None else env_mask[s], None if seeds is None else seeds[s],
                          copy=False) for p, s in zip(self.pools, self.slices)]
         return tuple(np.concatenate(arrays) for arrays in zip(*parts))
 
     def step(self, actions_u8):
+        self._check_inputs(actions=actions_u8)
         actions = _buffer("actions_u8", actions_u8, (self.num_envs, 4), np.uint8)
         validate_actions(actions, np.concatenate([p.views[2] for p in self.pools]))
         parts = [p.step(actions[s], copy=False) for p, s in zip(self.pools, self.slices)]

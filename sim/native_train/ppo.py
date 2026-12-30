@@ -97,6 +97,11 @@ class Performance:
         self.episodes += 1
 
 
+def _validate_training_seed(seed):
+    if type(seed) is not int or not 0 <= seed < VAL_SEED_MIN:
+        raise ValueError(f"training seed must be an int in [0, {VAL_SEED_MIN}), got {seed!r}")
+
+
 class Curriculum:
     """PFSP across scenarios and prioritized level replay within each scenario.
 
@@ -118,6 +123,8 @@ class Curriculum:
             for key, stats in state["scenarios"].items():
                 self.scenarios[names.get(key, key)] = Performance(**stats)
             for sid, entries in state["seeds"].items():
+                for key in entries:
+                    _validate_training_seed(key)
                 if len(entries) > max_seeds_per_scenario:
                     best = sorted(entries, key=lambda k: entries[k]["regret"], reverse=True)
                     entries = {k: entries[k] for k in best[:max_seeds_per_scenario]}
@@ -129,11 +136,12 @@ class Curriculum:
                     seeds={s: {k: asdict(v) for k, v in entries.items()} for s, entries in self.seeds.items()})
 
     def observe(self, sid, seed, won, episode_return, regret):
+        _validate_training_seed(seed)
         self.scenarios[sid].update(won, episode_return, regret)
         entries = self.seeds[sid]
         if seed not in entries and len(entries) >= self.max_seeds_per_scenario:
             del entries[min(entries, key=lambda k: entries[k].regret)]
-        entries.setdefault(int(seed), Performance()).update(won, episode_return, regret)
+        entries.setdefault(seed, Performance()).update(won, episode_return, regret)
 
     def weights(self, scenarios):
         raw = []

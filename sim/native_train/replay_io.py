@@ -68,7 +68,7 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
     ]
     # dst-viewer's typed frame and sparkline index read the scalar fields at
     # the top level. Derive them from the same structured decision record.
-    return dict(type="step", tick=2 * step if tick is None else tick, step=step,
+    return dict(type="step", tick=tick, step=step,
                 action=act, policy=policy, rays=rays, vision=vision, task=task,
                 masks=dict(**legal, arg_slots=slots), recipes=recipes, entities_obs=entities,
                 **act, **rays, **vision, **legal,
@@ -76,14 +76,16 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
 
 
 def export_episode_telemetry(path, rows, *, scenario=None, seed=None, checkpoint_step=None,
-                             rtt_ms=None, obs_delay_ticks=None) -> Path:
+                             rtt_ms=None, obs_delay_ticks=None, ticks_per_step=2, overwrite: bool = False) -> Path:
     """Write one complete, ordered episode beside a replay or to a .rl.jsonl path."""
+    if type(ticks_per_step) is not int or not 1 <= ticks_per_step <= 60:
+        raise ValueError("ticks_per_step must be an integer in [1, 60]")
     path = Path(path)
     if not path.name.endswith(".rl.jsonl"):
         path = path.with_suffix(".rl.jsonl")
     path.parent.mkdir(parents=True, exist_ok=True)
     header = dict(type="header", schema=TELEMETRY_SCHEMA, version=TELEMETRY_VERSION,
-                  tick_rate_hz=30, ticks_per_step=2, scenario=scenario, seed=seed,
+                  tick_rate_hz=30, ticks_per_step=ticks_per_step, scenario=scenario, seed=seed,
                   checkpoint_step=checkpoint_step, rtt_ms=rtt_ms, obs_delay_ticks=obs_delay_ticks)
     stream = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False)
     tmp = Path(stream.name)
@@ -92,13 +94,18 @@ def export_episode_telemetry(path, rows, *, scenario=None, seed=None, checkpoint
             f.write(json.dumps(header, allow_nan=False) + "\n")
             prev_step = prev_tick = -1
             for record in rows:
+                if record.get("tick") is None:
+                    record = dict(record, tick=record["step"] * ticks_per_step)
                 if record["tick"] <= prev_tick or record["step"] <= prev_step:
                     raise ValueError("telemetry ticks and steps must be strictly increasing")
                 prev_tick, prev_step = record["tick"], record["step"]
                 f.write(json.dumps(record, separators=(",", ":"), allow_nan=False) + "\n")
             if prev_tick < 0:
                 raise ValueError("cannot export an empty episode")
-        os.replace(tmp, path)
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
     return path
