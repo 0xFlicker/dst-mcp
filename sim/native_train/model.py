@@ -215,6 +215,10 @@ class AttentionBlock(nn.Module):
         return x + self.down(F.silu(gate) * up)
 
 
+def _refresh_gru_cell_params_hook(module, _incompatible):
+    module._refresh_gru_cell_params()
+
+
 class _ClientTrunk(nn.Module):
     """Same construction for both networks. They never share weights or state."""
 
@@ -239,6 +243,24 @@ class _ClientTrunk(nn.Module):
         self.layers = nn.ModuleList(AttentionBlock(d, c.n_heads) for _ in range(c.n_layers))
         self.norm = nn.RMSNorm(d, eps=1e-6)
         self.gru = nn.GRU(d, g)
+        # Plain parameter tuple for branchless t==1 gru_cell (0 graph breaks under torch.compile).
+        self._refresh_gru_cell_params()
+        self.register_load_state_dict_post_hook(_refresh_gru_cell_params_hook)
+
+    def _refresh_gru_cell_params(self):
+        g = self._modules.get("gru")
+        if g is not None:
+            self._gru_cell_params = (g.weight_ih_l0, g.weight_hh_l0, g.bias_ih_l0, g.bias_hh_l0)
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name == "gru":
+            self._refresh_gru_cell_params()
+
+    def _apply(self, fn, recurse=True):
+        out = super()._apply(fn, recurse=recurse)
+        self._refresh_gru_cell_params()
+        return out
 
     def _tokens(self, obs, ids):
         flat = obs.reshape(-1, OBS)
@@ -262,16 +284,30 @@ class _ClientTrunk(nn.Module):
         bias = self.spatial_bias(flat, ent).masked_fill(~valid[:, None, None, :], -torch.inf)
         return tokens, bias
 
-    def _context(self, tokens, bias, batch_size, hx, done_mask):
+    def _encode_trunk(self, obs, ids):
+        tokens, bias = self._tokens(obs, ids)
         for block in self.layers:
             tokens = block(tokens, bias)
-        tokens = self.norm(tokens.float())
+        return self.norm(tokens.float())
+
+    def _context_from_tokens(self, tokens, batch_size, hx, done_mask):
         with torch.amp.autocast(tokens.device.type, enabled=False):
             x = tokens[:, 0].reshape(-1, batch_size, self.d_model).float()
             if hx is None:
                 hx = x.new_zeros((batch_size, self.gru_dim))
+            if x.shape[0] == 1:
+                h0 = hx.reshape(batch_size, self.gru_dim)
+                if done_mask is not None:
+                    h0 = h0.masked_fill(done_mask.reshape(batch_size, 1).bool(), 0)
+                h1 = torch._VF.gru_cell(x[0], h0, *self._gru_cell_params)
+                return h1, tokens, h1
             y, h = _run_gru_with_resets(self.gru, x, hx.reshape(1, batch_size, self.gru_dim), done_mask)
         return y.reshape(-1, self.gru_dim), tokens, h.squeeze(0)
+
+    def _context(self, tokens, bias, batch_size, hx, done_mask):
+        for block in self.layers:
+            tokens = block(tokens, bias)
+        return self._context_from_tokens(self.norm(tokens.float()), batch_size, hx, done_mask)
 
 
 def _action_masks(masks, validate_inputs):
@@ -337,9 +373,9 @@ class DstNativeV1Actor(_ClientTrunk):
     def enforce_survival_bias_floor(self):
         self.verb_head.bias[1:].clamp_(min=-6.0)
 
-    def encode(self, obs, ids, hx=None, done_mask=None):
-        tokens, bias = self._tokens(obs, ids)
-        ctx, out, next_hx = self._context(tokens, bias, obs.shape[-2], hx, done_mask)
+    def encode(self, obs, ids, hx=None, done_mask=None, *, trunk_fn=None):
+        tokens = (self._encode_trunk if trunk_fn is None else trunk_fn)(obs, ids)
+        ctx, out, next_hx = self._context_from_tokens(tokens, obs.shape[-2], hx, done_mask)
         return ctx, out[:, 33:65], out[:, 1:33], out[:, 65:], next_hx
 
     def _pointer_logits(self, ctx, inv, ent, rec):
@@ -367,12 +403,12 @@ class DstNativeV1Actor(_ClientTrunk):
 
     def act_and_evaluate(self, obs, ids, masks, hx=None, actions=None, deterministic=False,
                          done_mask=None, validate_inputs=True, return_factors=False,
-                         return_features=False):
+                         return_features=False, *, trunk_fn=None):
         """Sample or rescore [B,4] or [T,B,4]. Entropy integrates all legal branches."""
         _check_inputs(obs, ids, masks, actions, validate_inputs)
         shape = obs.shape[:-1]
         vm, mm, am, bm = _action_masks(masks.reshape(-1, MASKS), validate_inputs)
-        ctx, inv, ent, rec, next_hx = self.encode(obs, ids, hx, done_mask)
+        ctx, inv, ent, rec, next_hx = self.encode(obs, ids, hx, done_mask, trunk_fn=trunk_fn)
         with torch.amp.autocast(ctx.device.type, enabled=False):
             logits = self.verb_head(ctx)
             ml, al, bl = self._pointer_logits(ctx, inv, ent, rec)
@@ -514,7 +550,7 @@ class PrivilegedCriticNet(_ClientTrunk):
         self.distribution = HLGauss() if self.config.value_mode == "hl_gauss" else None
         self.value_head = nn.Linear(self.gru_dim, HLGauss.bins if self.distribution else 1)
 
-    def forward(self, obs, ids, priv_obs=None, hx=None, done_mask=None):
+    def _encode_trunk(self, obs, ids, priv_obs=None):
         tokens, bias = self._tokens(obs, ids)
         if priv_obs is not None:
             if priv_obs.shape != (*obs.shape[:-1], PRIV_OBS):
@@ -524,7 +560,13 @@ class PrivilegedCriticNet(_ClientTrunk):
             entity_tok = self.priv_ent(priv[:, 16:].reshape(-1, 32, 16))
             tokens = torch.cat((tokens[:, :1] + global_tok[:, None],
                                 tokens[:, 1:33] + entity_tok, tokens[:, 33:]), dim=1)
-        ctx, _, next_hx = self._context(tokens, bias, obs.shape[-2], hx, done_mask)
+        for block in self.layers:
+            tokens = block(tokens, bias)
+        return self.norm(tokens.float())
+
+    def forward(self, obs, ids, priv_obs=None, hx=None, done_mask=None, *, trunk_fn=None):
+        tokens = (self._encode_trunk if trunk_fn is None else trunk_fn)(obs, ids, priv_obs)
+        ctx, _, next_hx = self._context_from_tokens(tokens, obs.shape[-2], hx, done_mask)
         with torch.amp.autocast(ctx.device.type, enabled=False):
             logits = self.value_head(ctx).reshape(*obs.shape[:-1], -1)
         value = self.distribution.decode(logits) if self.distribution else logits.squeeze(-1)
@@ -564,12 +606,13 @@ class DstNativeV1ActorCritic(nn.Module):
         yield from self.policy_parameters()
         yield from self.risk_parameters()
 
-    def act_and_evaluate(self, obs, ids, masks, hx=None, actions=None, deterministic=False,
-                         *, priv_obs=None, critic_hx=None, done_mask=None, validate_inputs=True):
+    def evaluate_actor(self, obs, ids, masks, hx=None, actions=None, deterministic=False,
+                       *, done_mask=None, validate_inputs=True, trunk_fn=None):
+        """Client-only actor + optional training aux heads, strictly independent of the critic."""
         aux = self.training and bool(self.aux_heads)
         need_features = self.training
         out = self.actor(obs, ids, masks, hx, actions, deterministic, done_mask, validate_inputs,
-                         return_features=need_features)
+                         return_features=need_features, trunk_fn=trunk_fn)
         if need_features:
             context, entities = out.pop("context"), out.pop("entity_tokens")
             if aux:
@@ -577,6 +620,12 @@ class DstNativeV1ActorCritic(nn.Module):
                     for name, head in self.aux_heads.items():
                         x = context if name == "incoming_hit" else entities
                         out[name] = head(x).squeeze(-1)
+        return out
+
+    def act_and_evaluate(self, obs, ids, masks, hx=None, actions=None, deterministic=False,
+                         *, priv_obs=None, critic_hx=None, done_mask=None, validate_inputs=True):
+        out = self.evaluate_actor(obs, ids, masks, hx, actions, deterministic,
+                                  done_mask=done_mask, validate_inputs=validate_inputs)
         critic = self.critic(obs, ids, priv_obs, critic_hx, done_mask)
         out.update(value=critic["value"], value_logits=critic["value_logits"],
                    next_critic_hx=critic["next_hx"])

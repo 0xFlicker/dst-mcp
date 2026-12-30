@@ -30,7 +30,8 @@ from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConf
                     klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
                     make_adam_fast, make_autocast, masked_log_probs_and_entropy,
                     save_checkpoint, symexp, symlog)
-from .ppo import (Curriculum, PPOConfig, RolloutCollector, _make_pool, checkpoint_score, compute_gae,
+from .ppo import (Curriculum, PPOConfig, RolloutCollector, _build_rollout_step_fn,
+                  _check_compile_device, _make_pool, checkpoint_score, compute_gae,
                   compute_risk_targets, main as ppo_main, ppo_update, recurrent_minibatches,
                   risk_horizon_steps, schedule, train_ppo)
 from .replay_io import export_episode_telemetry, telemetry_step
@@ -1401,6 +1402,149 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(modern_cuda.matmul.fp32_precision, "tf32")
         self.assertTrue(modern_cudnn.benchmark)
         self.assertEqual(modern_cudnn.conv.fp32_precision, "tf32")
+
+    def test_compile_flag_validation_split_backward_and_compiled_parity(self):
+        with self.assertRaisesRegex(ValueError, "compile must be a bool"):
+            PPOConfig(compile="yes")
+        with self.assertRaisesRegex(ValueError, "MPS"):
+            _check_compile_device(torch.device("mps"), True)
+        _check_compile_device(torch.device("mps"), False)
+        with patch("sim.native_train.ppo.train_ppo") as run:
+            ppo_main(["--device", "cpu", "--compile", "--num-envs", "2", "--total-steps", "4",
+                      "--rollout-len", "2", "--bptt-len", "2", "--num-minibatches", "1"])
+        self.assertTrue(run.call_args.args[0].compile)
+
+        # Verify compiled rollout + compiled split-backward PPO preserve gradients, RNG diversity,
+        # zero-cheat isolation, and clean unwrapped checkpoint keys (CPU, plus CUDA when present).
+        devices = [torch.device("cpu")]
+        if torch.cuda.is_available():
+            devices.append(torch.device("cuda"))
+        for dev in devices:
+            with self.subTest(device=dev):
+                bf16 = configure_torch_fast(dev)
+                torch.manual_seed(303)
+                cfg = PPOConfig(num_envs=4, rollout_len=4, bptt_len=4, num_minibatches=1,
+                                grad_accum_steps=2, ppo_epochs=1, target_kl=10.0,
+                                model=replace(SMALL, aux_heads=True), device=str(dev), compile=True)
+                base = DstNativeV1ActorCritic(cfg.model).to(dev)
+
+                # 1) Compiled stochastic rollout samples distinct actions across repeated identical inputs
+                #    (proving RNG advances cleanly under compiled / CUDA-Graph execution) and stays
+                #    strictly invariant to privileged critic observations.
+                rollout_fn = _build_rollout_step_fn(base, dev, compiled=True)
+                base.eval()
+                obs0, ids0, masks0 = (x.to(dev) for x in truth_gate.adversarial_batch(4))
+                priv_a = torch.randn(4, PRIV_OBS, device=dev)
+                priv_b = priv_a + 10.0
+                hx0 = torch.zeros(4, SMALL.gru_dim, device=dev)
+                done0 = torch.tensor([False, True, False, False], device=dev)
+                seen_actions = []
+                with torch.no_grad():
+                    for _ in range(6):
+                        if dev.type == "cuda":
+                            torch.compiler.cudagraph_mark_step_begin()
+                        with make_autocast(dev, bf16):
+                            act, lp, val, nhx, nchx = rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
+                        seen_actions.append(act.clone().cpu())
+                        self.assertTrue(torch.isfinite(lp).all() and torch.isfinite(val).all())
+                        self.assertTrue(torch.isfinite(nhx).all() and torch.isfinite(nchx).all())
+                    # Zero-cheat check: perturbing priv_obs must leave actor outputs identical (same seed).
+                    torch.manual_seed(909)
+                    if dev.type == "cuda":
+                        torch.compiler.cudagraph_mark_step_begin()
+                    with make_autocast(dev, bf16):
+                        act_a, lp_a, val_a, nhx_a, _ = rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
+                    act_a, lp_a, val_a, nhx_a = act_a.clone(), lp_a.clone(), val_a.clone(), nhx_a.clone()
+                    torch.manual_seed(909)
+                    if dev.type == "cuda":
+                        torch.compiler.cudagraph_mark_step_begin()
+                    with make_autocast(dev, bf16):
+                        act_b, lp_b, val_b, nhx_b, _ = rollout_fn(obs0, ids0, masks0, hx0, priv_b, hx0, done0)
+                    act_b, lp_b, val_b, nhx_b = act_b.clone(), lp_b.clone(), val_b.clone(), nhx_b.clone()
+                self.assertTrue(any(not torch.equal(seen_actions[0], a) for a in seen_actions[1:]),
+                                "compiled rollout repeated identical stochastic actions")
+                torch.testing.assert_close(act_a, act_b, atol=0, rtol=0)
+                torch.testing.assert_close(lp_a, lp_b, atol=0, rtol=0)
+                torch.testing.assert_close(nhx_a, nhx_b, atol=0, rtol=0)
+                self.assertGreater((val_a - val_b).abs().max().item(), 1e-4)
+
+                # In-place weight updates (as performed by Adam) must take effect immediately on
+                # the already-compiled rollout function (including CUDA Graphs).
+                with torch.no_grad():
+                    delta = torch.linspace(-0.5, 0.5, base.critic.value_head.bias.numel(), device=dev)
+                    base.critic.value_head.bias.add_(delta)
+                    if dev.type == "cuda":
+                        torch.compiler.cudagraph_mark_step_begin()
+                    with make_autocast(dev, bf16):
+                        _, _, val_updated, _, _ = rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
+                        val_eager = base.critic(obs0, ids0, priv_a, hx0, done0)["value"]
+                    val_updated = val_updated.clone()
+                    base.critic.value_head.bias.sub_(delta)
+                torch.testing.assert_close(val_updated, val_eager, atol=1e-2 if bf16 else 1e-4, rtol=1e-2 if bf16 else 1e-4)
+                self.assertGreater((val_updated - val_a).abs().max().item(), 1e-3)
+
+                # load_state_dict(..., assign=True) must keep _gru_cell_params synchronized with self.gru.
+                assigned = DstNativeV1ActorCritic(cfg.model).to(dev)
+                shifted = {k: v.detach().clone() + 0.05 for k, v in base.state_dict().items()}
+                assigned.load_state_dict(shifted, assign=True)
+                self.assertIs(assigned.actor._gru_cell_params[0], assigned.actor.gru.weight_ih_l0)
+                self.assertIs(assigned.critic._gru_cell_params[0], assigned.critic.gru.weight_ih_l0)
+
+                # 2) End-to-end compiled RolloutCollector (back-to-back calls verify pinned-buffer
+                #    safety) + compiled split-backward ppo_update + unwrapped checkpoint round-trip.
+                with DstNativePool(num_envs=4) as pool:
+                    collector = RolloutCollector(pool, base, cfg, Curriculum(42))
+                    collector.collect(2)
+                    rollout = collector.collect(4)
+                rollout["prev_done"][2, 1] = True  # exercise mid-BPTT GRU reset path
+                rollout["priv"] = torch.randn(4, 4, PRIV_OBS, device=dev)
+
+                def run_update(compiled):
+                    m = DstNativeV1ActorCritic(cfg.model).to(dev)
+                    m.load_state_dict(base.state_dict())
+                    ao = make_adam_fast(m.actor_parameters(), cfg.lr, device=dev)
+                    co = make_adam_fast(m.critic.parameters(), cfg.lr * 1.5, device=dev)
+                    afn = (torch.compile(m.actor._encode_trunk, mode="default", fullgraph=True)
+                           if compiled else None)
+                    cfn = (torch.compile(m.critic._encode_trunk, mode="default", fullgraph=True)
+                           if compiled else None)
+                    grads = {}
+                    orig_a_step, orig_c_step = ao.step, co.step
+                    def snap_a(*a, **kw):
+                        for name, p in m.named_parameters():
+                            if p.grad is not None and not name.startswith("critic."):
+                                grads[name] = p.grad.detach().float().clone()
+                        return orig_a_step(*a, **kw)
+                    def snap_c(*a, **kw):
+                        for name, p in m.named_parameters():
+                            if p.grad is not None and name.startswith("critic."):
+                                grads[name] = p.grad.detach().float().clone()
+                        return orig_c_step(*a, **kw)
+                    ao.step, co.step = snap_a, snap_c
+                    torch.manual_seed(555)
+                    res = ppo_update(m, rollout, ao, co, cfg, 0.1, False,
+                                     actor_trunk_fn=afn, critic_trunk_fn=cfn)
+                    return res, grads, m
+
+                res_e, g_e, m_e = run_update(False)
+                res_c, g_c, m_c = run_update(True)
+                for key in ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl"):
+                    self.assertAlmostEqual(res_e[key], res_c[key], places=4, msg=key)
+                self.assertGreater(len(g_e), 0)
+                for name, ge in g_e.items():
+                    self.assertIn(name, g_c, msg=f"missing compiled grad for {name}")
+                    torch.testing.assert_close(ge, g_c[name], atol=1e-4, rtol=1e-4, msg=name)
+                # Checkpoint keys must stay 100% unwrapped (zero _orig_mod. prefix).
+                ckpt = Path(self.tmp.name) / f"compiled_{dev.type}.pt"
+                save_checkpoint(ckpt, m_c, training_state={"shard": "overworld", "steps": 16, "update": 1})
+                for sd_name, sd in (("actor", m_c.actor.state_dict()),
+                                    ("critic", m_c.critic.state_dict()),
+                                    ("aux", m_c.aux_heads.state_dict())):
+                    self.assertTrue(all("_orig_mod" not in k for k in sd), f"{sd_name} leaked _orig_mod")
+                reloaded, state = load_checkpoint(ckpt, dev)
+                self.assertEqual(state["steps"], 16)
+                for p1, p2 in zip(m_c.parameters(), reloaded.parameters(), strict=True):
+                    torch.testing.assert_close(p1, p2, atol=0, rtol=0)
 
     def test_stage_preset_resolves_effective_shard_before_expanding(self):
         # F-009: --shard all --stage stage_a with pool_options={"shard": "caves"} expands only Caves Stage A.
