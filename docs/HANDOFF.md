@@ -31,9 +31,10 @@ Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam cli
 
 ### Operator Replay Viewer & Trained Model Scorecards (Gitignored `.local/native_train/`)
 
-Launch the upgraded local viewer against the 13 recorded held-out `val.bin` replays (with extracted KTEX ground tiles & 562 minimap icons in `.local/textures/`):
+Launch the upgraded local viewer against the 13 recorded held-out `val.bin` replays. Zero Klei image assets are committed to the repository; generate local textures/icons (`52` colored turf tiles, `767` mob/avatar entity icons, `562` minimap icons, `3,508` inventory icons) strictly from your local Steam DST installation into gitignored `.local/textures/` first (or omit `--assets-dir` for high-contrast vector fallback):
 
 ```sh
+npm run viewer:extract-assets
 sim/dst-rust-sim/target/release/dst-viewer serve \
   --dir .local/native_train/operator_replays \
   --assets-dir .local/textures \

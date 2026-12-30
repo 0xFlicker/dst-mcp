@@ -1406,4 +1406,111 @@ mod tests {
         }
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn ktex_extracts_images_zip_and_colored_turf_and_rejects_traversal() {
+        use std::io::Write;
+        let fake_dst = unique_tmp("fake_dst_zip");
+        let out_dir = unique_tmp("fake_zip_out");
+        std::fs::create_dir_all(fake_dst.join("levels/tiles")).unwrap();
+        std::fs::create_dir_all(fake_dst.join("levels/textures")).unwrap();
+        std::fs::create_dir_all(fake_dst.join("databundles")).unwrap();
+
+        // Grayscale edge-mask fallback (blue) vs colored turf override (green).
+        let blue_px = [0u8, 0, 255, 255].repeat(4);
+        let green_px = [40u8, 180, 50, 255].repeat(4);
+        let red_px = [220u8, 60, 40, 255].repeat(4);
+        std::fs::write(
+            fake_dst.join("levels/tiles/grass.tex"),
+            build_synthetic_ktex(KtexPixelFormat::Rgba8, 2, 2, &blue_px),
+        )
+        .unwrap();
+        std::fs::write(
+            fake_dst.join("levels/textures/mini_grass_noise.tex"),
+            build_synthetic_ktex(KtexPixelFormat::Rgba8, 2, 2, &green_px),
+        )
+        .unwrap();
+
+        let atlas_tex = build_synthetic_ktex(KtexPixelFormat::Rgba8, 2, 2, &red_px);
+        let zip_path = fake_dst.join("databundles/images.zip");
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, bytes) in [
+                (
+                    "images/inventoryimages1.xml",
+                    br#"<Atlas><Texture filename="inventoryimages1.tex" /><Elements><Element name="hambat.tex" u1="0" u2="1" v1="0" v2="1" /></Elements></Atlas>"#.as_slice(),
+                ),
+                ("images/inventoryimages1.tex", atlas_tex.as_slice()),
+                (
+                    "images/scrapbook_icons1.xml",
+                    br#"<Atlas><Texture filename="scrapbook_icons1.tex" /><Elements><Element name="beefalo.tex" u1="0" u2="1" v1="0" v2="1" /></Elements></Atlas>"#.as_slice(),
+                ),
+                ("images/scrapbook_icons1.tex", atlas_tex.as_slice()),
+                (
+                    "images/avatars.xml",
+                    br#"<Atlas><Texture filename="avatars.tex" /><Elements><Element name="avatar_wilson.tex" u1="0" u2="1" v1="0" v2="1" /></Elements></Atlas>"#.as_slice(),
+                ),
+                ("images/avatars.tex", atlas_tex.as_slice()),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(bytes).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let manifest = extract_dst_assets(&fake_dst, &out_dir).unwrap();
+        assert_eq!(
+            manifest.tiles.get("grass").map(String::as_str),
+            Some("tiles/grass.png")
+        );
+        assert_eq!(
+            manifest.inventory.get("hambat").map(String::as_str),
+            Some("inventory/hambat.png")
+        );
+        assert_eq!(
+            manifest.entities.get("beefalo").map(String::as_str),
+            Some("entities/beefalo.png")
+        );
+        assert_eq!(
+            manifest.entities.get("avatar_wilson").map(String::as_str),
+            Some("entities/avatar_wilson.png")
+        );
+
+        // Verify colored mini_grass_noise.tex overrode the grayscale/blue levels/tiles/grass.tex.
+        let decoder = png::Decoder::new(std::fs::File::open(out_dir.join("tiles/grass.png")).unwrap());
+        let mut reader = decoder.read_info().unwrap();
+        let mut out_px = vec![0u8; reader.output_buffer_size()];
+        reader.next_frame(&mut out_px).unwrap();
+        assert_eq!(&out_px[0..4], &[40, 180, 50, 255]);
+
+        // Verify unsafe zip traversal path inside atlas XML is rejected.
+        {
+            let file = std::fs::File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(file);
+            let opts = zip::write::SimpleFileOptions::default();
+            zw.start_file("images/inventoryimages1.xml", opts).unwrap();
+            zw.write_all(br#"<Atlas><Texture filename="../escape.tex" /><Elements /></Atlas>"#)
+                .unwrap();
+            zw.finish().unwrap();
+        }
+        assert!(matches!(
+            extract_dst_assets(&fake_dst, &out_dir),
+            Err(KtexError::Malformed(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&fake_dst);
+        let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn viewer_html_eliminates_slot_flicker_and_wires_arena_turf_and_icons() {
+        let html = include_str!("web/index.html");
+        assert!(html.contains("const entSlot = ent.slot ?? obs?.slot ?? null;"));
+        assert!(html.contains("avatar_wilson"));
+        assert!(html.contains("manifest.entities"));
+        assert!(html.contains("coarseTile(wx, wz)"));
+        assert!(html.contains("liveGuids.has(ob.id)"));
+    }
 }

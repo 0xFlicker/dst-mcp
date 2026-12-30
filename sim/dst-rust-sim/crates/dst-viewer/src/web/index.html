@@ -379,55 +379,55 @@
 (() => {
   'use strict';
 
-  // DST WORLD_TILES color palette (vector fallback when .local/textures/ not extracted).
+  // DST WORLD_TILES color palette (high-contrast fallback when .local/textures/ not extracted).
   const TILE_COLORS = {
-    1: '#0a0c10',   // IMPASSABLE
-    2: '#8a7a5c',   // ROAD
-    3: '#5a5347',   // ROCKY
-    4: '#544636',   // DIRT
-    5: '#968443',   // SAVANNA
-    6: '#476b38',   // GRASS
-    7: '#2d4728',   // FOREST
-    8: '#3f4b3e',   // MARSH
-    9: '#423b44',   // WEB
-    10: '#6e5c47',  // WOODFLOOR
-    11: '#874755',  // CARPET
-    12: '#7a756c',  // CHECKER
-    13: '#3c4048',  // CAVE
-    14: '#3b4e4c',  // FUNGUS
-    15: '#443c32',  // SINKHOLE
-    16: '#363331',  // UNDERROCK
-    17: '#473e30',  // MUD
-    18: '#4d4640',  // BRICK / RUINS
-    19: '#595046',  // BRICK_GLOW
-    20: '#5e5245',  // TILES / LABYRINTH
-    22: '#6b5e4e',  // TRIM
-    24: '#3f5240',  // FUNGUSRED
-    25: '#354d40',  // FUNGUSGREEN
-    30: '#5e6b3a',  // DECIDUOUS
-    31: '#a8915c',  // DESERT_DIRT
-    201: '#153447', // OCEAN_COASTAL
-    202: '#214456', // OCEAN_COASTAL_SHORE
-    203: '#10293b', // OCEAN_SWELL
-    204: '#0b1d2b', // OCEAN_ROUGH
-    205: '#215657', // OCEAN_BRINEPOOL
-    206: '#2a6a69', // OCEAN_BRINEPOOL_SHORE
-    207: '#081521', // OCEAN_HAZARDOUS
-    208: '#364c48', // OCEAN_WATERLOG
+    1: '#0b0e14',   // IMPASSABLE
+    2: '#ab946c',   // ROAD
+    3: '#746c5e',   // ROCKY
+    4: '#78624a',   // DIRT
+    5: '#b7a054',   // SAVANNA
+    6: '#5a8a47',   // GRASS
+    7: '#3a5e35',   // FOREST
+    8: '#4e6150',   // MARSH
+    9: '#595060',   // WEB
+    10: '#8a7357',  // WOODFLOOR
+    11: '#a05566',  // CARPET
+    12: '#8c867c',  // CHECKER
+    13: '#515763',  // CAVE
+    14: '#486865',  // FUNGUS
+    15: '#615647',  // SINKHOLE
+    16: '#4b4744',  // UNDERROCK
+    17: '#635643',  // MUD
+    18: '#6c6158',  // BRICK / RUINS
+    19: '#7d7061',  // BRICK_GLOW
+    20: '#7f705e',  // TILES / LABYRINTH
+    22: '#8a7a65',  // TRIM
+    24: '#6e4e4a',  // FUNGUSRED
+    25: '#466a54',  // FUNGUSGREEN
+    30: '#758547',  // DECIDUOUS
+    31: '#c0a76d',  // DESERT_DIRT
+    201: '#1a425b', // OCEAN_COASTAL
+    202: '#27576e', // OCEAN_COASTAL_SHORE
+    203: '#14344c', // OCEAN_SWELL
+    204: '#0e2538', // OCEAN_ROUGH
+    205: '#276869', // OCEAN_BRINEPOOL
+    206: '#327c7b', // OCEAN_BRINEPOOL_SHORE
+    207: '#0a1c2d', // OCEAN_HAZARDOUS
+    208: '#42605a', // OCEAN_WATERLOG
   };
   const tileColor = (id) => {
     if (TILE_COLORS[id]) return TILE_COLORS[id];
-    if (id >= 151 && id <= 163) return '#262329';
-    if ((id >= 201 && id <= 247) || (id >= 10498 && id <= 14594)) return '#122f42';
-    if (id >= 14595) return '#0a0c10';
-    return '#364536';
+    if (id >= 151 && id <= 163) return '#38343d';
+    if ((id >= 201 && id <= 247) || (id >= 10498 && id <= 14594)) return '#183e56';
+    if (id >= 14595) return '#0b0e14';
+    return '#4d634d';
   };
 
   const state = {
     meta: null,
     terrain: null,
     events: [],
-    manifest: { available: false, tiles: {}, minimap: {}, inventory: {} },
+    manifest: { available: false, tiles: {}, entities: {}, minimap: {}, inventory: {} },
     sprites: new Map(),
     frameCache: new Map(),
     fogCache: new Map(),
@@ -545,7 +545,7 @@
     return pattern;
   }
 
-  function buildStaticTerrainCache(tr) {
+  function buildStaticTerrainCache(tr, shardHint) {
     if (!tr) return;
     const off = document.createElement('canvas');
     const c = off.getContext('2d');
@@ -556,7 +556,7 @@
       const cols = Math.min(1024, Math.max(1, Math.round(ag.size_u / res) || 64));
       const stride = Math.ceil(cols / 64);
       const rows = Math.min(cols, Math.ceil(ag.passable_grid.length / stride));
-      const px = Math.min(8, Math.floor(4096 / cols));
+      const px = Math.max(8, Math.min(16, Math.floor(2048 / cols)));
       off.width = cols * px;
       off.height = rows * px;
       tr.bounds = {
@@ -573,23 +573,74 @@
       const pass = grid(ag.passable_grid),
         road = grid(ag.road_grid),
         web = grid(ag.web_grid);
-      c.fillStyle = '#090b10';
-      c.fillRect(0, 0, off.width, off.height);
+      const isCaves = (shardHint || state.meta?.meta?.shard) === 'caves';
+      const ts = tr.tile_scale || 4.0;
+      const tilePx = Math.max(16, Math.round((ts / res) * px));
+      const patterns = new Map();
+
+      // Backdrop: textured ocean on surface, deep chasm slate on caves.
+      if (isCaves) {
+        c.fillStyle = '#0c1018';
+        c.fillRect(0, 0, off.width, off.height);
+        c.strokeStyle = 'rgba(38, 49, 72, 0.32)';
+        c.lineWidth = 1;
+        const step = Math.max(12, px * 2);
+        c.beginPath();
+        for (let k = -off.height; k < off.width + off.height; k += step) {
+          c.moveTo(k, 0);
+          c.lineTo(k - off.height, off.height);
+        }
+        c.stroke();
+      } else {
+        c.fillStyle = groundStyle(c, patterns, 201, 0, 0, tilePx);
+        c.fillRect(0, 0, off.width, off.height);
+        c.fillStyle = 'rgba(6, 16, 26, 0.28)';
+        c.fillRect(0, 0, off.width, off.height);
+      }
+
+      const hasCoarse = tr.width > 0 && tr.height > 0 && tr.tiles && tr.tiles.length >= tr.width * tr.height;
+      const halfW = hasCoarse ? (tr.width * ts) / 2 : 0;
+      const halfH = hasCoarse ? (tr.height * ts) / 2 : 0;
+      const defaultTid = isCaves ? 13 : 6;
+      const coarseTile = (wx, wz) => {
+        if (!hasCoarse) return defaultTid;
+        const tx = Math.floor((wx + halfW) / ts);
+        const ty = Math.floor((wz + halfH) / ts);
+        if (tx < 0 || tx >= tr.width || ty < 0 || ty >= tr.height) return defaultTid;
+        const tid = tr.tiles[ty * tr.width + tx];
+        if (!tid || tid === 1 || tid >= 200) return defaultTid;
+        return tid;
+      };
+
       for (let z = 0; z < rows; z++)
         for (let x = 0; x < cols; x++) {
           if (!pass(x, z)) continue;
           const u = x * px,
             v = (rows - 1 - z) * px;
-          const alternate = (Math.floor((x * res) / 4) + Math.floor((z * res) / 4)) % 2;
-          c.fillStyle = road(x, z) ? '#786a50' : alternate ? '#313932' : '#292f2b';
+          const wx = ag.origin_x + (x + 0.5) * res;
+          const wz = ag.origin_z + (z + 0.5) * res;
+          const tid = road(x, z) ? 2 : coarseTile(wx, wz);
+          c.fillStyle = groundStyle(c, patterns, tid, Math.floor(wx / ts), Math.floor(wz / ts), tilePx);
           c.fillRect(u, v, px, px);
-          c.fillStyle = '#ab9673';
-          if (!pass(x - 1, z)) c.fillRect(u, v, 1, px);
-          if (!pass(x + 1, z)) c.fillRect(u + px - 1, v, 1, px);
-          if (!pass(x, z + 1)) c.fillRect(u, v, px, 1);
-          if (!pass(x, z - 1)) c.fillRect(u, v + px - 1, px, 1);
+          if (!ground.has(tid) && !road(x, z)) {
+            const alt = (Math.floor((x * res) / 4) + Math.floor((z * res) / 4)) % 2;
+            if (alt) {
+              c.fillStyle = 'rgba(255, 255, 255, 0.045)';
+              c.fillRect(u, v, px, px);
+            }
+          }
+          // High-contrast chasm / shoreline rim along impassable boundaries.
+          const rim = Math.max(2, Math.round(px * 0.18));
+          c.fillStyle = isCaves ? '#d4be92' : '#e6cf9b';
+          if (!pass(x - 1, z)) c.fillRect(u, v, rim, px);
+          if (!pass(x + 1, z)) c.fillRect(u + px - rim, v, rim, px);
+          if (!pass(x, z + 1)) c.fillRect(u, v, px, rim);
+          if (!pass(x, z - 1)) c.fillRect(u, v + px - rim, px, rim);
           if (web(x, z)) {
-            c.strokeStyle = '#bdc8e180';
+            c.fillStyle = 'rgba(220, 232, 255, 0.22)';
+            c.fillRect(u, v, px, px);
+            c.strokeStyle = 'rgba(235, 242, 255, 0.62)';
+            c.lineWidth = 1;
             c.beginPath();
             c.moveTo(u, v);
             c.lineTo(u + px, v + px);
@@ -686,15 +737,67 @@
     return '#6ec1e4';
   }
 
-  function getSprite(prefab) {
+  const SPRITE_ALIASES = {
+    player: ['avatar_wilson'],
+    crawlingnightmare: ['crawlinghorror'],
+    nightmarebeak: ['terrorbeak'],
+    dropperweb: ['spiderden'],
+    ancient_guardian: ['minotaur'],
+    evergreen_short: ['evergreen'],
+    evergreen_normal: ['evergreen'],
+    evergreen_tall: ['evergreen'],
+    evergreen_sparse: ['evergreen'],
+    deciduoustree_short: ['deciduoustree'],
+    deciduoustree_normal: ['deciduoustree'],
+    deciduoustree_tall: ['deciduoustree'],
+    spiderden_2: ['spiderden'],
+    spiderden_3: ['spiderden'],
+    berrybush2: ['berrybush'],
+    berrybush_juicy: ['berrybush_juicy', 'berrybush'],
+    pigtorch: ['pighouse', 'torch'],
+    rock_flintless: ['rock1', 'rocks'],
+    rock_moon: ['rock1', 'rocks'],
+    rock2: ['rock1', 'rocks'],
+    pillar_ruins: ['ruins_statue_mage', 'basalt'],
+    pillar_cave: ['stalagmite', 'basalt'],
+    pillar_cave_rock: ['stalagmite', 'basalt'],
+    flower_cave_double: ['flower_cave'],
+    flower_cave_triple: ['flower_cave'],
+  };
+
+  function resolveSpritePath(prefab, isGhost = false) {
+    if (!state.manifest.available || !prefab) return null;
+    const candidates = [];
+    if (prefab === 'wilson') {
+      candidates.push(isGhost ? 'avatar_ghost_wilson' : 'avatar_wilson', 'avatar_wilson');
+    }
+    candidates.push(prefab);
+    if (SPRITE_ALIASES[prefab]) candidates.push(...SPRITE_ALIASES[prefab]);
+    const stripped = prefab.replace(/_(tall|normal|short|burnt|stump|full|med|low|2|3)$/, '');
+    if (stripped && stripped !== prefab) candidates.push(stripped);
+    const entities = state.manifest.entities || {};
+    const minimap = state.manifest.minimap || {};
+    const inventory = state.manifest.inventory || {};
+    for (const key of candidates) {
+      const rel = entities[key] || minimap[key] || inventory[key];
+      if (rel) return rel;
+    }
+    return null;
+  }
+
+  function getSprite(prefab, isGhost = false) {
     if (!state.manifest.available) return null;
-    if (state.sprites.has(prefab)) return state.sprites.get(prefab);
-    const rel = state.manifest.minimap[prefab] || state.manifest.inventory[prefab];
-    if (!rel) return null;
+    const cacheKeyName = isGhost ? `${prefab}#ghost` : prefab;
+    if (state.sprites.has(cacheKeyName)) return state.sprites.get(cacheKeyName);
+    const rel = resolveSpritePath(prefab, isGhost);
+    if (!rel) {
+      state.sprites.set(cacheKeyName, null);
+      return null;
+    }
     const img = new Image();
     img.onload = () => requestAnimationFrame(renderFrame);
     img.src = `/assets/${rel}`;
-    state.sprites.set(prefab, img);
+    state.sprites.set(cacheKeyName, img);
     return img;
   }
 
@@ -1036,11 +1139,13 @@
         }
       }
       if (tr.static_obstacles) {
+        const liveGuids = new Set((frame?.entities || []).map((e) => e.guid));
         for (const ob of tr.static_obstacles) {
+          if (liveGuids.has(ob.id)) continue;
           const [sx, sy] = worldToScreen(canvas, ob.x, ob.z);
           const sr = Math.max(3, ob.radius * state.cam.scale);
-          ctx.fillStyle = 'rgba(120, 130, 148, 0.42)';
-          ctx.strokeStyle = 'rgba(185, 195, 212, 0.72)';
+          ctx.fillStyle = 'rgba(130, 144, 166, 0.45)';
+          ctx.strokeStyle = 'rgba(205, 215, 232, 0.78)';
           ctx.lineWidth = 1.2;
           shape(ctx, family(ob)==='other'?'rock':family(ob),sx,sy,sr,roleColor(ob.prefab,0));
         }
@@ -1119,7 +1224,7 @@
     // Layer 2: Lights & Darkness tint.
     if (showLights) {
       if (!$('optFullbright').checked && frame.world_env?.phase === 'night') {
-        ctx.fillStyle = 'rgba(4, 8, 22, 0.34)';
+        ctx.fillStyle = 'rgba(8, 16, 38, 0.22)';
         ctx.fillRect(0, 0, w, h);
       }
       const allLights = [...(frame.lights || [])];
@@ -1135,8 +1240,8 @@
         const [sx, sy] = worldToScreen(canvas, l.x, l.z);
         const sr = l.radius * state.cam.scale;
         const grad = ctx.createRadialGradient(sx, sy, 1, sx, sy, sr);
-        grad.addColorStop(0, 'rgba(255, 222, 130, 0.28)');
-        grad.addColorStop(0.65, 'rgba(255, 190, 95, 0.11)');
+        grad.addColorStop(0, 'rgba(255, 232, 148, 0.34)');
+        grad.addColorStop(0.65, 'rgba(255, 198, 102, 0.14)');
         grad.addColorStop(1, 'rgba(255, 180, 80, 0)');
         ctx.fillStyle = grad;
         ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
@@ -1150,46 +1255,39 @@
     if ($('optTrails').checked) trails(canvas,ctx,isDiffPane);
     if (frame.player && !(rl?.in_light ?? frame.player.in_light) && !$('optFullbright').checked) {
       const vignette=ctx.createRadialGradient(w/2,h/2,0,w/2,h/2,Math.hypot(w,h)/2);
-      vignette.addColorStop(.45,'#7e000000'); vignette.addColorStop(1,'#b9112288');
+      vignette.addColorStop(.55,'#7e000000'); vignette.addColorStop(1,'#b9112266');
       ctx.fillStyle=vignette; ctx.fillRect(0,0,w,h);
     }
-    // Reserve each visible body before placing labels so adjacent mobs stay readable.
-    const occupied = new Set();
+    // Track placed label boxes so adjacent labels never overlap without flickering on body movement.
+    const labelBoxes = [];
     function reserve(x, y, width, height) {
-      const cells = [];
-      for (let col = Math.floor(x / 12); col <= Math.floor((x + width) / 12); col++) {
-        for (let row = Math.floor(y / 12); row <= Math.floor((y + height) / 12); row++) {
-          const key = col + ',' + row;
-          if (occupied.has(key)) return false;
-          cells.push(key);
+      for (const box of labelBoxes) {
+        if (x < box.x + box.w + 4 && x + width + 4 > box.x && y < box.y + box.h + 2 && y + height + 2 > box.y) {
+          return false;
         }
       }
-      cells.forEach((k) => occupied.add(k));
+      labelBoxes.push({ x, y, w: width, h: height });
       return true;
-    }
-    for (const e of frame.entities) {
-      if (!hasFinitePos(e)) continue;
-      const [x, y] = worldToScreen(canvas, e.pos.x, e.pos.z);
-      if (x >= 0 && x < w && y >= 0 && y < h) occupied.add(Math.floor(x / 12) + ',' + Math.floor(y / 12));
     }
     // Layer 3: Entities.
     for (const ent of frame.entities || []) {
       if (!hasFinitePos(ent)) continue;
       const [sx, sy] = worldToScreen(canvas, ent.pos.x, ent.pos.z);
-      const rPx = Math.max(4, (ent.phys_radius || 0.5) * state.cam.scale);
+      const rPx = Math.max(5, (ent.phys_radius || 0.5) * state.cam.scale);
       const margin = Math.max(100, rPx + 30, 20 * state.cam.scale);
       if ((sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) && !(ent.flags & 2)) continue;
       const col = roleColor(ent.prefab, ent.flags || 0);
       const isSelected = state.selectedGuid === ent.guid && !!state.selectedDiff === isDiffPane;
-      const obs = side?.entities_obs?.find((o, i) => (o.guid != null ? o.guid === ent.guid : (o.slot ?? i) === ent.slot));
+      const obs = side?.entities_obs?.find((o, i) => (o.guid != null ? o.guid === ent.guid : ent.slot != null && (o.slot ?? i) === ent.slot));
+      const entSlot = ent.slot ?? obs?.slot ?? null;
       const dir = facing(ent, meta),
         badge = phase(ent);
       ctx.save();
-      if (!(ent.flags & 64)) ctx.globalAlpha = 0.45;
-      if (ent.flags & 32) ctx.globalAlpha *= 0.32;
+      if (!(ent.flags & 64)) ctx.globalAlpha = 0.72;
+      if (ent.flags & 32) ctx.globalAlpha *= 0.65;
       warnings(ctx, ent, obs, sx, sy, player, dir, badge);
       const worldSlot = rl?.verb === 7 ? rl.arg2 : [1, 2].includes(rl?.verb) ? rl.arg1 : null;
-      if (player && ((worldSlot != null && ent.slot === worldSlot) || rl?.target_guid === ent.guid)) {
+      if (player && ((worldSlot != null && entSlot === worldSlot) || rl?.target_guid === ent.guid)) {
         ctx.strokeStyle = rl.verb === 7 ? '#52e5ff' : '#ffcf59';
         ctx.lineWidth = 2.5;
         ctx.beginPath();
@@ -1198,55 +1296,76 @@
         ctx.stroke();
       }
 
-      if (showCapsules) {
+      const spr = getSprite(ent.prefab);
+      const medalR = Math.max(11, Math.min(26, rPx * 1.12));
+      if (spr && spr.complete && spr.naturalWidth > 0) {
+        // High-contrast backing medallion so dark Klei sprites pop cleanly against all turfs.
+        ctx.fillStyle = 'rgba(12, 16, 26, 0.82)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, medalR, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = isSelected ? '#ffffff' : col;
+        ctx.lineWidth = isSelected ? 2.6 : 1.8;
+        ctx.stroke();
+        const sz = medalR * 1.78;
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(sx, sy, medalR - 1, 0, Math.PI * 2);
+        ctx.clip();
+        ctx.drawImage(spr, sx - sz / 2, sy - sz / 2, sz, sz);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = 'rgba(12, 16, 26, 0.75)';
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(7, rPx * 0.95), 0, Math.PI * 2);
+        ctx.fill();
+        shape(ctx, family(ent), sx, sy, Math.max(5.5, rPx * 0.82), col, Math.atan2(-dir[1], dir[0]));
+      }
+      if (showCapsules && (rPx > medalR + 1 || !(spr && spr.complete && spr.naturalWidth > 0))) {
         ctx.strokeStyle = isSelected ? '#ffffff' : col;
         ctx.lineWidth = isSelected ? 2.4 : 1.4;
         ctx.beginPath();
         ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
         ctx.stroke();
       }
-
-      const spr = getSprite(ent.prefab);
-      if (spr && spr.complete && spr.naturalWidth > 0) {
-        const sz = Math.max(18, rPx * 2.1);
-        ctx.drawImage(spr, sx - sz / 2, sy - sz / 2, sz, sz);
-      } else {
-        shape(ctx, family(ent), sx, sy, Math.max(5, rPx * 0.8), col, Math.atan2(-dir[1], dir[0]));
-      }
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 1.4;
+      const tickR = Math.max(rPx, spr && spr.complete && spr.naturalWidth > 0 ? medalR : rPx);
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.lineTo(sx + dir[0] * (rPx + 4), sy - dir[1] * (rPx + 4));
+      ctx.moveTo(sx + dir[0] * (tickR - 2), sy - dir[1] * (tickR - 2));
+      ctx.lineTo(sx + dir[0] * (tickR + 5), sy - dir[1] * (tickR + 5));
       ctx.stroke();
       if (badge) {
         const color = badge === 'REC' ? '#64ddbb' : badge === 'PRE' ? '#ffc655' : '#ff7b7b';
-        arc(ctx, sx, sy, rPx + 3, obs?.anim_progress ?? ent.sg_elapsed, color);
+        arc(ctx, sx, sy, tickR + 3, obs?.anim_progress ?? ent.sg_elapsed, color);
         ctx.font = 'bold 10px monospace';
         ctx.textAlign = 'center';
         const bw = ctx.measureText(badge).width + 8;
-        ctx.fillStyle = '#111520';
-        ctx.fillRect(sx - bw / 2, sy - rPx - 24, bw, 13);
+        ctx.fillStyle = 'rgba(13, 17, 28, 0.92)';
+        ctx.fillRect(sx - bw / 2, sy - tickR - 24, bw, 13);
         ctx.fillStyle = color;
-        ctx.fillText(badge, sx, sy - rPx - 14);
+        ctx.fillText(badge, sx, sy - tickR - 14);
         ctx.textAlign = 'left';
       }
-      if (ent.slot != null) {
-        ctx.fillStyle = '#171c28';
-        ctx.fillRect(sx - 11, sy + rPx + 4, 23, 12);
+      if (entSlot != null) {
+        ctx.fillStyle = 'rgba(16, 22, 34, 0.9)';
+        ctx.fillRect(sx - 11, sy + tickR + 3, 23, 12);
         ctx.font = 'bold 10px monospace';
         ctx.fillStyle = '#a3d7ff';
-        ctx.fillText('#' + ent.slot, sx - 9, sy + rPx + 14);
+        ctx.fillText('#' + entSlot, sx - 9, sy + tickR + 13);
       }
 
-      // Label + anim/SG badge.
+      // Label + anim/SG badge with crisp dark pill backdrop.
       if (state.cam.scale >= 6 || isSelected) {
         ctx.font = '10px ui-monospace, monospace';
-        ctx.fillStyle = '#eae3d5';
-        const badge = ent.anim ? `${ent.prefab} [${ent.anim}:${ent.anim_frame}]` : ent.prefab;
-        const lx = sx + rPx + 5;
-        if (isSelected || reserve(lx, sy - 10, ctx.measureText(badge).width, 10)) {
-          ctx.fillText(badge, lx, sy - 2);
+        const label = ent.anim ? `${ent.prefab} [${ent.anim}:${ent.anim_frame}]` : ent.prefab;
+        const tw = ctx.measureText(label).width;
+        const lx = sx + tickR + 5;
+        if (isSelected || reserve(lx - 2, sy - 12, tw + 6, 13)) {
+          ctx.fillStyle = 'rgba(10, 14, 22, 0.84)';
+          ctx.fillRect(lx - 2, sy - 12, tw + 5, 13);
+          ctx.fillStyle = '#f3ede0';
+          ctx.fillText(label, lx, sy - 2);
         }
       }
 
@@ -1254,11 +1373,11 @@
       if (showEvalHp && ent.hp !== null && ent.hp !== undefined) {
         const maxHp = ent.hp_max || Math.max(ent.hp, 100);
         const frac = Math.max(0, Math.min(1, ent.hp / maxHp));
-        const bw = Math.max(24, rPx * 1.8);
-        ctx.fillStyle = 'rgba(0,0,0,0.75)';
-        ctx.fillRect(sx - bw / 2, sy - rPx - 8, bw, 4);
-        ctx.fillStyle = '#e04f4a';
-        ctx.fillRect(sx - bw / 2, sy - rPx - 8, bw * frac, 4);
+        const bw = Math.max(26, tickR * 1.8);
+        ctx.fillStyle = 'rgba(0,0,0,0.85)';
+        ctx.fillRect(sx - bw / 2, sy - tickR - 8, bw, 5);
+        ctx.fillStyle = '#ff5b56';
+        ctx.fillRect(sx - bw / 2, sy - tickR - 8, bw * frac, 5);
       }
       ctx.restore();
     }
@@ -1267,12 +1386,13 @@
     const p = frame.player;
     if (hasFinitePos(p)) {
       const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
-      const pr = Math.max(5, (p.phys_radius || 0.5) * state.cam.scale);
+      const pr = Math.max(6, (p.phys_radius || 0.5) * state.cam.scale);
+      const pMedalR = Math.max(13, Math.min(24, pr * 1.25));
 
       // 16-ray clearance fan.
       if (showRays && !rl?.clr8?.length && p.clr_rays && p.clr_rays.length > 0) {
         const n = p.clr_rays.length;
-        ctx.strokeStyle = 'rgba(122, 168, 232, 0.35)';
+        ctx.strokeStyle = 'rgba(122, 168, 232, 0.42)';
         ctx.lineWidth = 1;
         for (let i = 0; i < n; i++) {
           const ang = (i / n) * Math.PI * 2;
@@ -1284,35 +1404,62 @@
         }
       }
 
-      // RL movement vector.
-      if (frame.rl_step && !buffered(rl.verb) && (frame.rl_step.move_dx || frame.rl_step.move_dz)) {
-        ctx.strokeStyle = '#5bc28c';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(px, py);
-        ctx.lineTo(px + frame.rl_step.move_dx * 24, py - frame.rl_step.move_dz * 24);
-        ctx.stroke();
+      // RL movement vector (steady across both even and odd 30 Hz frames via rl.move_dir).
+      if (rl && !buffered(rl.verb)) {
+        let mdx = frame.rl_step?.move_dx || 0;
+        let mdz = frame.rl_step?.move_dz || 0;
+        if (!mdx && !mdz && rl.move_dir >= 1 && rl.move_dir <= 8) {
+          const a = ((rl.move_dir - 1) * tau) / 8;
+          mdx = Math.cos(a);
+          mdz = Math.sin(a);
+        }
+        if (mdx || mdz) {
+          ctx.strokeStyle = '#62e39c';
+          ctx.lineWidth = 2.4;
+          ctx.beginPath();
+          ctx.moveTo(px, py);
+          ctx.lineTo(px + mdx * 26, py - mdz * 26);
+          ctx.stroke();
+        }
       }
 
-      if (showCapsules) {
-        ctx.strokeStyle = state.selectedGuid === p.guid ? '#fff' : '#d4a652';
-        ctx.lineWidth = 2.2;
+      const wSpr = getSprite(p.prefab || 'wilson', Boolean(p.flags & (1 << 7)));
+      ctx.fillStyle = wSpr && wSpr.complete && wSpr.naturalWidth > 0 ? 'rgba(242, 228, 198, 0.94)' : 'rgba(18, 22, 34, 0.9)';
+      ctx.beginPath(); ctx.arc(px, py, pMedalR, 0, Math.PI * 2); ctx.fill();
+      if (wSpr && wSpr.complete && wSpr.naturalWidth > 0) {
+        const sz = pMedalR * 1.95;
+        ctx.save();
+        ctx.beginPath(); ctx.arc(px, py, pMedalR - 1.5, 0, Math.PI * 2); ctx.clip();
+        ctx.drawImage(wSpr, px - sz / 2, py - sz / 2, sz, sz);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = '#f5d484';
+        ctx.beginPath(); ctx.arc(px, py, Math.max(5, pMedalR * 0.78), 0, Math.PI * 2); ctx.fill();
+      }
+      ctx.strokeStyle = state.selectedGuid === p.guid ? '#ffffff' : '#ffd166';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath(); ctx.arc(px, py, pMedalR, 0, Math.PI * 2); ctx.stroke();
+      if (showCapsules && pr > pMedalR + 1) {
+        ctx.strokeStyle = '#d4a652';
+        ctx.lineWidth = 1.6;
         ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.stroke();
       }
-      ctx.fillStyle = '#f2cf7e';
-      ctx.beginPath(); ctx.arc(px, py, Math.max(4, pr * 0.78), 0, Math.PI * 2); ctx.fill();
-      policyOverlay(canvas,ctx,p,rl,px,py,pr);
+      policyOverlay(canvas,ctx,p,rl,px,py,pMedalR);
       const [dx,dz] = facing(p,meta);
-      ctx.strokeStyle = '#1b1408';
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = '#ffd166';
+      ctx.lineWidth = 2.4;
       ctx.beginPath();
-      ctx.moveTo(px, py);
-      ctx.lineTo(px + dx * (pr + 6), py - dz * (pr + 6));
+      ctx.moveTo(px + dx * (pMedalR - 1), py - dz * (pMedalR - 1));
+      ctx.lineTo(px + dx * (pMedalR + 8), py - dz * (pMedalR + 8));
       ctx.stroke();
 
       ctx.font = 'bold 10.5px ui-monospace, monospace';
-      ctx.fillStyle = '#ffe5a3';
-      ctx.fillText(`${p.prefab} [${p.anim}:${p.anim_frame}]`, px + pr + 5, py + 3);
+      const pLabel = `${p.prefab} [${p.anim}:${p.anim_frame}]`;
+      const ptw = ctx.measureText(pLabel).width;
+      ctx.fillStyle = 'rgba(12, 16, 26, 0.88)';
+      ctx.fillRect(px + pMedalR + 4, py - 8, ptw + 6, 14);
+      ctx.fillStyle = '#ffe9a8';
+      ctx.fillText(pLabel, px + pMedalR + 7, py + 3);
     }
 
     // Layer 4: Ghost Diff Overlay (cyan translucent candidate + Δpos error vectors).
@@ -1523,6 +1670,10 @@
             name = r?.name || '';
           const status = r?.pending_inv_gate ? 'blocked' : r?.can_build ? 'ready' : r?.knows ? 'known' : '';
           const selected = rl.verb === 8 && rl.arg1 === i;
+          const rIcon = state.manifest.inventory?.[name] || state.manifest.entities?.[name];
+          const rArt = rIcon
+            ? '<img src="/assets/' + esc(rIcon) + '" alt="' + esc(name) + '">'
+            : esc(name.slice(0, 4) || '·');
           return (
             '<div class="slot ' +
             status +
@@ -1532,7 +1683,7 @@
             '"><small>' +
             i +
             '</small>' +
-            esc(name.slice(0, 4) || '·') +
+            rArt +
             '</div>'
           );
         }).join('') +
@@ -2309,8 +2460,8 @@
     $('metaBadge').textContent = `${m.label || 'replay'} · ${m.shard || 'surface'} · seed=${m.seed ?? 0} · ${meta.total_ticks}t${m.outcome ? ` · ${m.outcome}` : ''}`;
     $('chipMain').textContent = `Primary: ${m.label || 'replay'}${m.is_live_trace ? ' [LIVE]' : ' [SIM]'}`;
     $('chipAssets').textContent = manifest.available
-      ? `Assets: ${Object.keys(manifest.tiles||{}).length} tiles / ${Object.keys(manifest.minimap||{}).length} icons`
-      : 'Vector Fallback (no .local/textures)';
+      ? `Assets: ${Object.keys(manifest.tiles||{}).length} tiles / ${Object.keys(manifest.entities||{}).length} mobs / ${Object.keys(manifest.minimap||{}).length} map / ${Object.keys(manifest.inventory||{}).length} inv`
+      : 'Vector Fallback (run npm run viewer:extract-assets)';
 
     if (meta.tick_range) {
       state.minTick = meta.tick_range[0];
@@ -2342,9 +2493,9 @@
     state.events = (evResp.events || []).sort((a,b)=>a.tick-b.tick);
     populateEvents();
 
-    await loadGround(state.terrain.tiles.concat(state.diffTerrain?.tiles || []));
-    buildStaticTerrainCache(state.terrain);
-    buildStaticTerrainCache(state.diffTerrain);
+    await loadGround([2, 6, 9, 13, 15, 201].concat(state.terrain.tiles || [], state.diffTerrain?.tiles || []));
+    buildStaticTerrainCache(state.terrain, m.shard);
+    buildStaticTerrainCache(state.diffTerrain, meta.diff_meta?.shard);
     state.staticBounds = state.terrain.bounds;
     resizeCanvases();
     fitCamera();

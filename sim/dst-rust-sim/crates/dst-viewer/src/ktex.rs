@@ -12,12 +12,15 @@ use std::path::{Path, PathBuf};
 use byteorder::{LittleEndian, ReadBytesExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zip::ZipArchive;
 
 pub const KTEX_MAGIC: [u8; 4] = *b"KTEX";
 /// Maximum supported single texture dimension (DST atlases are 2048x2048; 8192 caps worst-case RGBA at 256 MiB).
 pub const MAX_KTEX_DIM: usize = 8192;
 /// Maximum supported pixel count per decoded mip (`8192 * 8192`).
 pub const MAX_KTEX_PIXELS: usize = MAX_KTEX_DIM * MAX_KTEX_DIM;
+/// Maximum single uncompressed entry size read from DST's `images.zip` bundle (64 MiB).
+const MAX_ZIP_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum KtexError {
@@ -565,7 +568,7 @@ pub fn extract_atlas_sprites(
             .trim_end_matches(".tex")
             .trim_end_matches(".png")
             .replace(['/', '\\', ' '], "_");
-        if stem.is_empty() || stem.contains("..") {
+        if stem.is_empty() || stem.contains("..") || stem.starts_with('.') || stem.contains('\0') {
             continue;
         }
         let filename = format!("{stem}.png");
@@ -583,10 +586,141 @@ pub struct AssetManifest {
     #[serde(default)]
     pub tiles: BTreeMap<String, String>,
     #[serde(default)]
+    pub entities: BTreeMap<String, String>,
+    #[serde(default)]
     pub minimap: BTreeMap<String, String>,
     #[serde(default)]
     pub inventory: BTreeMap<String, String>,
 }
+
+fn read_zip_entry_bounded(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+) -> Result<Option<Vec<u8>>, KtexError> {
+    if entry_name.starts_with('/') || entry_name.contains("..") || entry_name.contains('\\') {
+        return Err(KtexError::Malformed(format!(
+            "unsafe zip atlas path: {entry_name}"
+        )));
+    }
+    let Ok(entry) = archive.by_name(entry_name) else {
+        return Ok(None);
+    };
+    if entry.size() > MAX_ZIP_ENTRY_BYTES {
+        return Err(KtexError::Malformed(format!(
+            "zip entry {entry_name} exceeds {} bytes",
+            MAX_ZIP_ENTRY_BYTES
+        )));
+    }
+    let mut buf = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
+    let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
+    limited.read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+        return Err(KtexError::Malformed(format!(
+            "zip entry {entry_name} decompressed size exceeds {} bytes",
+            MAX_ZIP_ENTRY_BYTES
+        )));
+    }
+    Ok(Some(buf))
+}
+
+fn extract_atlas_group_from_zip(
+    zip_path: &Path,
+    xml_prefix: &str,
+    out_root: &Path,
+    subdir: &str,
+    mip_level: usize,
+) -> Result<BTreeMap<String, String>, KtexError> {
+    let mut combined = BTreeMap::new();
+    if !zip_path.is_file() {
+        return Ok(combined);
+    }
+    let file = File::open(zip_path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| KtexError::Malformed(format!("cannot open {}: {e}", zip_path.display())))?;
+    let mut xml_entries: Vec<String> = (0..archive.len())
+        .filter_map(|i| {
+            let name = archive.by_index(i).ok()?.name().to_string();
+            if name.ends_with(".xml") && name.starts_with(xml_prefix) {
+                Some(name)
+            } else {
+                None
+            }
+        })
+        .collect();
+    xml_entries.sort();
+
+    for xml_name in xml_entries {
+        let Some(xml_bytes) = read_zip_entry_bounded(&mut archive, &xml_name)? else {
+            continue;
+        };
+        let Ok(xml_text) = std::str::from_utf8(&xml_bytes) else {
+            continue;
+        };
+        let Ok(atlas) = parse_atlas_xml(xml_text) else {
+            continue;
+        };
+        let parent = xml_name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
+        let tex_entry = if atlas.texture_filename.contains('/') || parent.is_empty() {
+            atlas.texture_filename.clone()
+        } else {
+            format!("{parent}/{}", atlas.texture_filename)
+        };
+        let Some(tex_bytes) = read_zip_entry_bounded(&mut archive, &tex_entry)? else {
+            continue;
+        };
+        let Ok((hdr, _)) = parse_ktex_header(&tex_bytes) else {
+            continue;
+        };
+        let chosen_mip = mip_level.min(hdr.mips.len().saturating_sub(1));
+        if let Ok(img) = decode_ktex(&tex_bytes, chosen_mip) {
+            let extracted = extract_atlas_sprites(&img, &atlas, out_root, subdir)?;
+            combined.extend(extracted);
+        }
+    }
+    Ok(combined)
+}
+
+/// Official DST pre-colored seamless turf textures (`levels/textures/*.tex`) mapped to canonical
+/// tile keys used by `dst-viewer`. These replace grayscale marching-squares edge masks in
+/// `levels/tiles/*.tex`.
+const COLORED_TURF_TEXTURES: &[(&str, &[&str])] = &[
+    ("mini_grass_noise.tex", &["grass"]),
+    ("mini_grass2_noise.tex", &["savanna"]),
+    ("mini_forest_noise.tex", &["forest"]),
+    ("mini_marsh_noise.tex", &["marsh"]),
+    ("mini_rocky_noise.tex", &["rocky"]),
+    ("mini_dirt_noise.tex", &["dirt"]),
+    ("mini_cobblestone_noise.tex", &["road", "cobblestone"]),
+    ("mini_carpet_noise.tex", &["carpet"]),
+    ("mini_checker_noise.tex", &["checker"]),
+    ("mini_woodfloor_noise.tex", &["woodfloor"]),
+    ("mini_cave_noise.tex", &["cave"]),
+    ("mini_fungus_noise.tex", &["fungus"]),
+    ("mini_fungus_red_noise.tex", &["fungusred"]),
+    ("mini_fungus_green_noise.tex", &["fungusgreen"]),
+    ("mini_sinkhole_noise.tex", &["sinkhole"]),
+    ("mini_rock_noise.tex", &["underrock"]),
+    ("mini_mud_noise.tex", &["mud"]),
+    ("mini_ruinsbrick_noise.tex", &["brick", "brick_glow"]),
+    ("mini_ruinstile_noise.tex", &["tiles", "tiles_glow"]),
+    ("mini_ruinstrim_noise.tex", &["trim", "trim_glow"]),
+    ("mini_deciduous_noise.tex", &["deciduous"]),
+    ("mini_desert_dirt_noise.tex", &["desert_dirt"]),
+    ("mini_meteor.tex", &["meteor"]),
+    ("mini_pebblebeach.tex", &["pebblebeach"]),
+    ("mini_shellbeach.tex", &["shellbeach"]),
+    ("Ground_noise_archive_mini.tex", &["archive"]),
+    ("Ground_noise_moon_fungus_mini.tex", &["fungusmoon"]),
+    ("mini_dragonfly_noise.tex", &["scale"]),
+    ("mini_dock_noise.tex", &["dock"]),
+    ("mini_oceanice_noise.tex", &["ocean_ice"]),
+    (
+        "mini_water_shallow.tex",
+        &["ocean_coastal", "ocean_coastal_shore"],
+    ),
+    ("mini_water_coral.tex", &["ocean_swell"]),
+    ("ocean_noise.tex", &["ocean_rough"]),
+];
 
 fn resolve_dst_data_dir(dst_dir: &Path) -> PathBuf {
     let direct_tiles = dst_dir.join("levels").join("tiles");
@@ -656,10 +790,10 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         ..AssetManifest::default()
     };
 
-    // 1. Ground tiles (`levels/tiles/*.tex` — decode mip 1 or 0 for fast canvas pattern blitting).
+    // 1a. Ground tiles (`levels/tiles/*.tex` fallback — edge masks + web).
+    let out_tiles = out_dir.join("tiles");
     let tiles_dir = data_dir.join("levels").join("tiles");
     if tiles_dir.is_dir() {
-        let out_tiles = out_dir.join("tiles");
         fs::create_dir_all(&out_tiles)?;
         let mut tex_paths: Vec<PathBuf> = fs::read_dir(&tiles_dir)?
             .filter_map(|e| e.ok().map(|d| d.path()))
@@ -675,7 +809,6 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             let Ok((hdr, _)) = parse_ktex_header(&bytes) else {
                 continue;
             };
-            // Prefer a compact tile size (~128px or 256px) if mips exist.
             let mip = if hdr.mips.len() > 2 && hdr.mips[0].width >= 512 {
                 2
             } else {
@@ -691,6 +824,39 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         }
     }
 
+    // 1b. Pre-colored seamless ground turf textures (`levels/textures/*.tex`) override edge masks.
+    let textures_dir = data_dir.join("levels").join("textures");
+    if textures_dir.is_dir() {
+        fs::create_dir_all(&out_tiles)?;
+        for &(src_name, canonical_keys) in COLORED_TURF_TEXTURES {
+            let tex_path = textures_dir.join(src_name);
+            if !tex_path.is_file() {
+                continue;
+            }
+            let Ok(bytes) = fs::read(&tex_path) else {
+                continue;
+            };
+            let Ok((hdr, _)) = parse_ktex_header(&bytes) else {
+                continue;
+            };
+            let mip = if hdr.mips.len() > 1 && hdr.mips[0].width >= 512 {
+                1
+            } else {
+                0
+            };
+            if let Ok(img) = decode_ktex(&bytes, mip) {
+                let primary = canonical_keys[0];
+                let filename = format!("{primary}.png");
+                img.write_png(&out_tiles.join(&filename))?;
+                for &key in canonical_keys {
+                    manifest
+                        .tiles
+                        .insert(key.to_string(), format!("tiles/{filename}"));
+                }
+            }
+        }
+    }
+
     // 2. Minimap atlas sprites (`minimap/minimap_data*.xml`).
     manifest.minimap = extract_atlas_group(
         &data_dir.join("minimap"),
@@ -700,14 +866,47 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         0,
     )?;
 
-    // 3. Inventory item icons (`images/inventoryimages*.xml`).
-    manifest.inventory = extract_atlas_group(
+    // 3. Bundled `databundles/images.zip` (inventory icons, mob/structure scrapbook icons, character avatars).
+    let images_zip = data_dir.join("databundles").join("images.zip");
+    if images_zip.is_file() {
+        manifest.inventory.extend(extract_atlas_group_from_zip(
+            &images_zip,
+            "images/inventoryimages",
+            out_dir,
+            "inventory",
+            0,
+        )?);
+        manifest.entities.extend(extract_atlas_group_from_zip(
+            &images_zip,
+            "images/scrapbook_icons",
+            out_dir,
+            "entities",
+            0,
+        )?);
+        manifest.entities.extend(extract_atlas_group_from_zip(
+            &images_zip,
+            "images/avatars.xml",
+            out_dir,
+            "entities",
+            0,
+        )?);
+    }
+
+    // 4. Loose inventory/entity atlases in `images/` override or supplement bundled archives.
+    manifest.inventory.extend(extract_atlas_group(
         &data_dir.join("images"),
         "inventoryimages",
         out_dir,
         "inventory",
         0,
-    )?;
+    )?);
+    manifest.entities.extend(extract_atlas_group(
+        &data_dir.join("images"),
+        "scrapbook_icons",
+        out_dir,
+        "entities",
+        0,
+    )?);
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     fs::write(out_dir.join("manifest.json"), manifest_bytes)?;
