@@ -1,0 +1,927 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dst-mcp Training Monitor</title>
+<link rel="stylesheet" href="/static/uPlot.min.css">
+<style>
+  :root {
+    --bg: #0c1017;
+    --panel: #131924;
+    --panel2: #192130;
+    --border: #253046;
+    --text: #e6edf7;
+    --muted: #8b9bb4;
+    --accent: #4ea1ff;
+    --ok: #34d399;
+    --warn: #f59e0b;
+    --err: #f87171;
+    --purple: #a78bfa;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    position: sticky; top: 0; z-index: 20;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+  }
+  .pill.live { color: var(--ok); border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.12); }
+  .pill.err { color: var(--err); border-color: rgba(248,113,113,.4); background: rgba(248,113,113,.14); }
+  .pill.info { color: var(--accent); border-color: rgba(78,161,255,.35); background: rgba(78,161,255,.12); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+
+  nav.tabs { display: flex; gap: 6px; }
+  nav.tabs button, .btn {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  nav.tabs button.active, .btn.primary {
+    background: rgba(78,161,255,.18); border-color: var(--accent); color: #dbeafe;
+  }
+  .btn.sm { padding: 3px 7px; font-size: 11px; }
+  .btn:hover { filter: brightness(1.15); }
+
+  main { padding: 14px 16px; max-width: 1760px; margin: 0 auto; }
+
+  /* Fleet Bar */
+  .fleet-grid {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+    gap: 10px; margin-bottom: 14px;
+  }
+  .run-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; cursor: pointer; transition: border-color .15s;
+  }
+  .run-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(78,161,255,.35); }
+  .run-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
+  .run-title { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .run-title span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .run-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 7px; }
+  .prog { height: 5px; background: var(--panel2); border-radius: 3px; overflow: hidden; margin: 6px 0; }
+  .prog > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); }
+  .kv-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+  .alerts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+
+  /* Panels & Charts */
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 12px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+  }
+  .card h3 {
+    margin: 0 0 8px 0; font-size: 13px; font-weight: 700; color: var(--text);
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  }
+  .chart-box { width: 100%; min-height: 240px; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px;
+  }
+  select, input[type="text"], input[type="number"] {
+    background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 8px; font-size: 12px;
+  }
+  label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--panel); }
+  td.num { font-family: var(--mono); text-align: right; }
+  tr:hover td { background: rgba(78,161,255,.05); }
+  .pass { color: var(--ok); font-weight: 700; }
+  .fail { color: var(--err); font-weight: 700; }
+  .delta-pos { color: var(--ok); font-family: var(--mono); }
+  .delta-neg { color: var(--err); font-family: var(--mono); }
+  .heat { display: inline-block; padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
+
+  /* Replay Theater */
+  .theater { display: grid; grid-template-columns: 380px 1fr; gap: 12px; min-height: 76vh; }
+  @media (max-width: 1080px) { .theater { grid-template-columns: 1fr; } }
+  .replay-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .replay-item {
+    background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+  }
+  iframe.viewer-frame {
+    width: 100%; height: 78vh; border: 1px solid var(--border); border-radius: 8px; background: #070a0f;
+  }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+  .form-grid .full { grid-column: 1 / -1; }
+  pre.diff-box {
+    background: #080b10; border: 1px solid var(--border); border-radius: 6px;
+    padding: 8px; max-height: 280px; overflow: auto; font: 11px/1.4 var(--mono); color: #cbd5e1;
+  }
+  .verb-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  .uplot, .u-legend { color: var(--text) !important; font-family: var(--mono) !important; font-size: 11px !important; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>dst-mcp Training Monitor</span>
+    <span id="ssePill" class="pill"><span class="dot"></span>Connecting</span>
+    <span id="runCountPill" class="pill">0 runs</span>
+  </div>
+  <nav class="tabs">
+    <button class="active" data-tab="charts">Charts &amp; Timers</button>
+    <button data-tab="scorecard">55-Scenario Scorecard</button>
+    <button data-tab="replays">Replay Theater</button>
+    <button data-tab="registry">Lineage &amp; Registry</button>
+  </nav>
+  <div style="display:flex;gap:6px;align-items:center;">
+    <a id="mlflowLink" class="btn sm" href="#" target="_blank" style="display:none;text-decoration:none;">MLflow UI ↗</a>
+    <button class="btn sm" onclick="refreshAll()">Refresh</button>
+  </div>
+</header>
+
+<main>
+  <!-- Fleet & Live Health Bar -->
+  <div id="fleetGrid" class="fleet-grid"></div>
+
+  <!-- Tab 1: Multi-Run Charts -->
+  <section id="tab-charts" class="tab-pane active">
+    <div class="toolbar">
+      <span style="font-weight:600;color:var(--muted);">X-Axis:</span>
+      <select id="xAxisSel" onchange="renderCharts()">
+        <option value="steps">Env Steps</option>
+        <option value="update">Update #</option>
+      </select>
+      <label class="chk"><input type="checkbox" id="showSegMarkers" checked onchange="renderCharts()"> Show revision commit markers</label>
+      <span id="overlayHint" style="color:var(--muted);font-size:11px;margin-left:auto;">Check multiple runs above to overlay curves</span>
+    </div>
+    <div class="charts-grid">
+      <div class="card"><h3>Validation Win Rate &amp; Return <span class="pill info" id="valSummaryPill">-</span></h3><div id="chartVal" class="chart-box"></div></div>
+      <div class="card"><h3>PPO Losses (Actor / Critic / Aux / Risk)</h3><div id="chartLoss" class="chart-box"></div></div>
+      <div class="card"><h3>Policy Health (KL / Entropies)</h3><div id="chartHealth" class="chart-box"></div></div>
+      <div class="card"><h3>Throughput &amp; Split Timers (SPS / Rollout / Update / Eval)</h3><div id="chartPerf" class="chart-box"></div></div>
+    </div>
+  </section>
+
+  <!-- Tab 2: 55-Scenario Behavior Runner Scorecard -->
+  <section id="tab-scorecard" class="tab-pane">
+    <div class="toolbar">
+      <span style="font-weight:600;">Run:</span>
+      <select id="scRunSel" onchange="loadScorecardEvals()"></select>
+      <span style="font-weight:600;">Eval Step:</span>
+      <select id="scEvalSel" onchange="renderScorecard()"></select>
+      <span style="font-weight:600;margin-left:10px;">Compare vs:</span>
+      <select id="scCmpRunSel" onchange="loadCompareEvals()"><option value="">None</option></select>
+      <select id="scCmpEvalSel" onchange="renderScorecard()"><option value="">-</option></select>
+      <span id="scOverallPill" class="pill" style="margin-left:auto;">-</span>
+    </div>
+    <div class="card" style="margin-bottom:12px;">
+      <h3>Verb Census &amp; Standoff <span id="standoffPill" class="pill">-</span></h3>
+      <div id="verbStrip" class="verb-strip"></div>
+    </div>
+    <div class="card" style="overflow-x:auto;">
+      <h3>Per-Scenario Tier Matrix &amp; PFSP Weights</h3>
+      <table id="scTable">
+        <thead>
+          <tr>
+            <th onclick="sortScorecard('scenario')">Scenario</th>
+            <th onclick="sortScorecard('win_rate')">Win %</th>
+            <th>Δ Win</th>
+            <th>Target Win</th>
+            <th onclick="sortScorecard('avg_hits_taken')">Avg Hits</th>
+            <th>Δ Hits</th>
+            <th>Target Hits</th>
+            <th onclick="sortScorecard('avg_dmg_taken')">Avg Dmg</th>
+            <th onclick="sortScorecard('avg_return')">Return</th>
+            <th onclick="sortScorecard('pfsp')">PFSP Wt</th>
+            <th onclick="sortScorecard('ema')">Train EMA</th>
+            <th onclick="sortScorecard('passed')">Gate</th>
+            <th>Replay</th>
+          </tr>
+        </thead>
+        <tbody id="scTbody"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Tab 3: Embedded dst-viewer Replay Theater & Diff -->
+  <section id="tab-replays" class="tab-pane">
+    <div class="theater">
+      <div style="display:flex;flex-direction:column;gap:10px;">
+        <div class="card">
+          <h3>Recorded Replays <span id="replayCountPill" class="pill">0</span></h3>
+          <div style="display:flex;gap:6px;margin-bottom:8px;">
+            <input id="replayFilter" type="text" placeholder="Filter scenario/run..." oninput="renderReplayList()" style="flex:1;">
+            <button class="btn sm" onclick="loadReplays()">Reload</button>
+          </div>
+          <div id="replayList" class="replay-list"></div>
+        </div>
+        <div class="card">
+          <h3>On-Demand Record Replay</h3>
+          <div class="form-grid">
+            <select id="recRunSel" class="full"></select>
+            <input id="recCkpt" type="text" value="best.pt" placeholder="best.pt / latest.pt">
+            <input id="recScenario" type="text" value="ow_s1_tentacle_solo" placeholder="scenario">
+            <input id="recSeed" type="number" value="1000032" placeholder="seed">
+            <input id="recMaxSteps" type="number" value="675" placeholder="max_steps">
+            <button class="btn primary full" onclick="submitRecordJob()">Queue Recording</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Checkpoint-vs-Checkpoint Split Diff</h3>
+          <div class="form-grid">
+            <select id="diffRunA"></select>
+            <input id="diffCkptA" type="text" value="best.pt" placeholder="ckpt A">
+            <select id="diffRunB"></select>
+            <input id="diffCkptB" type="text" value="latest.pt" placeholder="ckpt B">
+            <input id="diffScenario" type="text" value="ow_s1_tallbird" placeholder="scenario">
+            <input id="diffSeed" type="number" value="1000014" placeholder="seed">
+            <button class="btn primary full" onclick="submitDiffJob()">Record &amp; Open Split Diff</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Background Replay Jobs</h3>
+          <div id="jobsList" style="font-size:11px;font-family:var(--mono);max-height:150px;overflow:auto;"></div>
+        </div>
+      </div>
+      <div class="card" style="padding:8px;display:flex;flex-direction:column;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <span id="viewerBanner" style="font-size:12px;color:var(--muted);">Select a replay on the left to watch in dst-viewer</span>
+          <a class="btn sm" href="/viewer" target="_blank" style="text-decoration:none;">Open Fullscreen ↗</a>
+        </div>
+        <iframe id="viewerFrame" class="viewer-frame" src="about:blank"></iframe>
+      </div>
+    </div>
+  </section>
+
+  <!-- Tab 4: Lineage & Model Registry -->
+  <section id="tab-registry" class="tab-pane">
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+      <div class="card">
+        <h3>MLflow Registered Models &amp; Alias Promotion</h3>
+        <div id="modelsPane"></div>
+      </div>
+      <div class="card">
+        <h3>Revision Segments &amp; Dataset Lineage <span id="lineageRunPill" class="pill info">-</span></h3>
+        <div id="segmentsPane"></div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/uPlot.iife.min.js"></script>
+<script>
+const PALETTE = ['#4ea1ff','#34d399','#f59e0b','#f87171','#a78bfa','#22d3ee','#fb7185','#facc15'];
+const state = {
+  runs: [],
+  selectedRunId: null,
+  overlayIds: new Set(),
+  metricsByRun: {},
+  detailByRun: {},
+  evalCache: {},
+  replays: [],
+  models: [],
+  jobs: [],
+  scSort: { key: 'scenario', asc: true },
+  charts: {},
+  diffSelection: null,
+};
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtSteps(n) {
+  if (n == null) return '-';
+  if (n >= 1e6) return (n/1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n/1e3).toFixed(1) + 'k';
+  return String(n);
+}
+function fmtEta(sec) {
+  if (sec == null || !isFinite(sec) || sec <= 0) return '-';
+  const m = Math.round(sec / 60);
+  if (m < 60) return m + 'm';
+  return Math.floor(m/60) + 'h ' + (m%60) + 'm';
+}
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  if (!r.ok) {
+    const t = await r.text();
+    throw new Error(`${r.status}: ${t}`);
+  }
+  return r.json();
+}
+
+// Tabs
+document.querySelectorAll('nav.tabs button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'charts') renderCharts();
+    if (btn.dataset.tab === 'scorecard') renderScorecard();
+    if (btn.dataset.tab === 'replays') { loadReplays(); loadJobs(); }
+    if (btn.dataset.tab === 'registry') { loadModels(); renderLineage(); }
+  });
+});
+
+async function loadInfo() {
+  try {
+    const info = await api('/monitor/api/info');
+    if (info.mlflow_url) {
+      const a = document.getElementById('mlflowLink');
+      a.href = info.mlflow_url;
+      a.style.display = 'inline-block';
+    }
+  } catch (e) {}
+}
+
+async function refreshAll() {
+  const data = await api('/monitor/api/runs');
+  state.runs = data.runs || [];
+  document.getElementById('runCountPill').textContent = `${state.runs.length} run${state.runs.length===1?'':'s'}`;
+  if (!state.selectedRunId && state.runs.length) {
+    state.selectedRunId = state.runs[0].run_id;
+    state.overlayIds.add(state.selectedRunId);
+  }
+  renderFleet();
+  populateRunSelectors();
+  await ensureLoaded([...state.overlayIds, state.selectedRunId].filter(Boolean));
+  renderCharts();
+  await loadScorecardEvals();
+  await loadModels();
+  renderLineage();
+}
+
+async function ensureLoaded(runIds) {
+  await Promise.all([...new Set(runIds)].map(async id => {
+    const [m, d] = await Promise.all([
+      api(`/monitor/api/runs/${id}/metrics`),
+      api(`/monitor/api/runs/${id}`),
+    ]);
+    state.metricsByRun[id] = m.rows || [];
+    state.detailByRun[id] = d;
+  }));
+}
+
+function renderFleet() {
+  const el = document.getElementById('fleetGrid');
+  if (!state.runs.length) {
+    el.innerHTML = '<div class="card">No runs recorded yet. Launch training with <code>DST_TRACKER_URL</code> or run <code>python -m sim.train_monitor.import_run</code>.</div>';
+    return;
+  }
+  el.innerHTML = state.runs.map(r => {
+    const sel = r.run_id === state.selectedRunId ? 'selected' : '';
+    const checked = state.overlayIds.has(r.run_id) ? 'checked' : '';
+    const stCls = r.status === 'running' ? 'live' : (r.status === 'stalled' || r.status === 'failed' ? 'err' : '');
+    const pct = r.total_steps ? Math.min(100, (100 * r.steps / r.total_steps)).toFixed(1) : 0;
+    const hb = r.heartbeat || {};
+    const vram = (hb.gpu_vram_used_mib != null && hb.gpu_vram_total_mib)
+      ? `${Math.round(hb.gpu_vram_used_mib)}/${Math.round(hb.gpu_vram_total_mib)} MiB (${hb.gpu_util_pct ?? '-'}% ${hb.gpu_temp_c ?? '-'}°C)`
+      : (hb.gpu_name || '-');
+    const winStr = r.best_win_rate != null ? `${(r.best_win_rate*100).toFixed(1)}%` : '-';
+    const tierStr = r.best_tier_total ? `${r.best_tier_passed}/${r.best_tier_total}` : '-';
+    const alerts = (r.alerts || []).map(a =>
+      `<span class="pill ${a.severity==='error'?'err':'warn'}" title="${esc(a.detail)}">${esc(a.label)}</span>`
+    ).join('');
+    return `
+      <div class="run-card ${sel}" onclick="selectRun('${r.run_id}')">
+        <div class="run-head">
+          <div class="run-title">
+            <input type="checkbox" ${checked} onclick="event.stopPropagation();toggleOverlay('${r.run_id}',this.checked)">
+            <span class="name" title="${esc(r.run_key)}">${esc(r.run_key)}</span>
+          </div>
+          <span class="pill ${stCls}"><span class="dot"></span>${esc(r.status)}</span>
+        </div>
+        <div class="run-meta">
+          <span class="pill info">${esc(r.host_type)}</span>
+          <span class="pill">${esc(r.shard)}/${esc(r.stage)}</span>
+          ${r.git_short_sha ? `<span class="pill" style="font-family:var(--mono);">${esc(r.git_short_sha)}</span>` : ''}
+          <span class="pill">${r.segment_count} seg · ${r.replay_count} repl</span>
+        </div>
+        <div class="prog"><div style="width:${pct}%"></div></div>
+        <div class="kv-row">
+          <span>${fmtSteps(r.steps)} / ${fmtSteps(r.total_steps)} (u=${r.update})</span>
+          <span>${r.samples_per_second ? Math.round(r.samples_per_second)+' sps' : '-'} · ETA ${fmtEta(hb.eta_sec)}</span>
+        </div>
+        <div class="kv-row" style="margin-top:3px;">
+          <span>Best: <b>${winStr}</b> (${tierStr} tiers, ${r.best_avg_hits!=null?r.best_avg_hits.toFixed(2):'-'} hits)</span>
+          <span>W=${hb.worker_count ?? '-'}</span>
+        </div>
+        <div class="kv-row" style="margin-top:2px;"><span>GPU: ${esc(vram)}</span></div>
+        ${alerts ? `<div class="alerts">${alerts}</div>` : ''}
+      </div>`;
+  }).join('');
+}
+
+async function selectRun(runId) {
+  state.selectedRunId = runId;
+  state.overlayIds.add(runId);
+  await ensureLoaded([runId]);
+  renderFleet();
+  document.getElementById('scRunSel').value = runId;
+  renderCharts();
+  await loadScorecardEvals();
+  renderLineage();
+}
+
+async function toggleOverlay(runId, on) {
+  if (on) state.overlayIds.add(runId); else state.overlayIds.delete(runId);
+  await ensureLoaded([...state.overlayIds]);
+  renderCharts();
+}
+
+function populateRunSelectors() {
+  const opts = state.runs.map(r => `<option value="${r.run_id}">${esc(r.run_key)} (${esc(r.host_type)})</option>`).join('');
+  for (const id of ['scRunSel','recRunSel','diffRunA','diffRunB']) {
+    const sel = document.getElementById(id);
+    const prev = sel.value;
+    sel.innerHTML = opts;
+    if (prev && state.runs.some(r => r.run_id === prev)) sel.value = prev;
+    else if (state.selectedRunId) sel.value = state.selectedRunId;
+  }
+  const cmp = document.getElementById('scCmpRunSel');
+  const prevCmp = cmp.value;
+  cmp.innerHTML = '<option value="">None</option>' + opts;
+  if (prevCmp) cmp.value = prevCmp;
+}
+
+// ----- uPlot Multi-Run Charts with Commit Markers -----
+function makeCommitPlugin(markers) {
+  return {
+    hooks: {
+      draw: [(u) => {
+        if (!document.getElementById('showSegMarkers').checked || !markers.length) return;
+        const ctx = u.ctx;
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        ctx.font = '10px ui-monospace, monospace';
+        for (const m of markers) {
+          const x = u.valToPos(m.x, 'x', true);
+          if (x < u.bbox.left || x > u.bbox.left + u.bbox.width) continue;
+          ctx.strokeStyle = 'rgba(250, 204, 21, 0.7)';
+          ctx.beginPath();
+          ctx.moveTo(x, u.bbox.top);
+          ctx.lineTo(x, u.bbox.top + u.bbox.height);
+          ctx.stroke();
+          ctx.fillStyle = '#facc15';
+          ctx.fillText(m.label, x + 3, u.bbox.top + 11);
+        }
+        ctx.restore();
+      }]
+    }
+  };
+}
+
+function buildAlignedSeries(runIds, xKey, extractors) {
+  const xSet = new Set();
+  const perRunMaps = {};
+  for (const rid of runIds) {
+    const map = new Map();
+    for (const row of (state.metricsByRun[rid] || [])) {
+      const xv = row[xKey];
+      if (typeof xv === 'number' && isFinite(xv)) {
+        xSet.add(xv);
+        map.set(xv, row);
+      }
+    }
+    perRunMaps[rid] = map;
+  }
+  const xs = [...xSet].sort((a, b) => a - b);
+  const data = [xs];
+  const series = [{}];
+  let ci = 0;
+  for (const rid of runIds) {
+    const run = state.runs.find(r => r.run_id === rid);
+    const rlabel = run ? run.run_key : rid.slice(0, 6);
+    const map = perRunMaps[rid];
+    for (const ex of extractors) {
+      const ys = xs.map(x => {
+        const row = map.get(x);
+        if (!row) return null;
+        const v = ex.fn(row);
+        return (typeof v === 'number' && isFinite(v)) ? v : null;
+      });
+      if (ys.some(v => v !== null)) {
+        const color = PALETTE[ci % PALETTE.length];
+        ci++;
+        data.push(ys);
+        series.push({
+          label: runIds.length > 1 ? `${rlabel}:${ex.label}` : ex.label,
+          stroke: color,
+          width: 1.8,
+          spanGaps: true,
+          scale: ex.scale || 'y',
+        });
+      }
+    }
+  }
+  return { data, series };
+}
+
+function mountChart(domId, runIds, xKey, extractors, extraScales) {
+  const el = document.getElementById(domId);
+  if (state.charts[domId]) { state.charts[domId].destroy(); delete state.charts[domId]; }
+  el.innerHTML = '';
+  const { data, series } = buildAlignedSeries(runIds, xKey, extractors);
+  if (!data[0].length || series.length <= 1) {
+    el.innerHTML = '<div style="padding:32px;text-align:center;color:var(--muted);">No data points yet</div>';
+    return;
+  }
+  const markers = [];
+  for (const rid of runIds) {
+    const det = state.detailByRun[rid];
+    for (const seg of (det?.segments || [])) {
+      const xv = xKey === 'steps' ? seg.start_step : seg.start_update;
+      if (xv != null && seg.git_sha) {
+        markers.push({ x: xv, label: seg.git_sha.slice(0, 7) });
+      }
+    }
+  }
+  const width = Math.max(460, el.clientWidth - 4);
+  const scales = Object.assign({ x: { time: false }, y: {} }, extraScales || {});
+  const axes = [
+    { stroke: '#8b9bb4', grid: { stroke: 'rgba(139,155,180,.12)' }, values: (u, vals) => vals.map(v => xKey==='steps' ? fmtSteps(v) : String(v)) },
+    { stroke: '#8b9bb4', grid: { stroke: 'rgba(139,155,180,.12)' } },
+  ];
+  if (extraScales && extraScales.y2) {
+    axes.push({ side: 1, scale: 'y2', stroke: '#a78bfa', grid: { show: false } });
+  }
+  state.charts[domId] = new uPlot({
+    width, height: 240, series, scales, axes,
+    cursor: { sync: { key: 'dst' } },
+    plugins: [makeCommitPlugin(markers)],
+  }, data, el);
+}
+
+function renderCharts() {
+  const runIds = [...state.overlayIds];
+  if (!runIds.length && state.selectedRunId) runIds.push(state.selectedRunId);
+  const xKey = document.getElementById('xAxisSel').value;
+  const sel = state.runs.find(r => r.run_id === state.selectedRunId);
+  document.getElementById('valSummaryPill').textContent = sel && sel.best_win_rate != null
+    ? `Best ${(sel.best_win_rate*100).toFixed(1)}% · ${sel.best_avg_hits?.toFixed(2) ?? '-'} hits` : '-';
+
+  mountChart('chartVal', runIds, xKey, [
+    { label: 'val_win%', fn: r => r.validation ? r.validation.win_rate * 100 : null, scale: 'y' },
+    { label: 'val_hits', fn: r => r.validation ? r.validation.avg_hits_taken : null, scale: 'y2' },
+    { label: 'val_ret', fn: r => r.validation ? r.validation.avg_return : null, scale: 'y2' },
+  ], { y: { range: [0, 105] }, y2: {} });
+
+  mountChart('chartLoss', runIds, xKey, [
+    { label: 'critic_loss', fn: r => r.critic_loss },
+    { label: 'risk_loss', fn: r => r.risk_loss },
+    { label: 'aux_loss', fn: r => r.aux_loss },
+    { label: 'actor_loss', fn: r => r.actor_loss },
+  ]);
+
+  mountChart('chartHealth', runIds, xKey, [
+    { label: 'ent_verb', fn: r => r.ent_verb, scale: 'y' },
+    { label: 'ent_move', fn: r => r.ent_move, scale: 'y' },
+    { label: 'ent_arg', fn: r => r.ent_arg, scale: 'y' },
+    { label: 'approx_kl', fn: r => r.approx_kl, scale: 'y2' },
+    { label: 'clip_frac', fn: r => r.clip_frac, scale: 'y2' },
+  ], { y2: {} });
+
+  mountChart('chartPerf', runIds, xKey, [
+    { label: 'sps', fn: r => r.samples_per_second, scale: 'y' },
+    { label: 't_step(s)', fn: r => r.t_step, scale: 'y2' },
+    { label: 't_fwd(s)', fn: r => r.t_fwd, scale: 'y2' },
+    { label: 't_critic(s)', fn: r => r.t_critic, scale: 'y2' },
+    { label: 't_update(s)', fn: r => r.t_update, scale: 'y2' },
+    { label: 't_eval(s)', fn: r => r.t_eval, scale: 'y2' },
+  ], { y2: {} });
+}
+
+// ----- 55-Scenario Behavior Runner Scorecard -----
+async function loadScorecardEvals() {
+  const rid = document.getElementById('scRunSel').value || state.selectedRunId;
+  if (!rid) return;
+  await ensureLoaded([rid]);
+  const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
+  const sel = document.getElementById('scEvalSel');
+  sel.innerHTML = evals.map(e =>
+    `<option value="${e.step}">step ${fmtSteps(e.step)} (u=${e.update ?? '?'}) — ${((e.overall?.win_rate||0)*100).toFixed(1)}%${e.is_best?' ★':''}</option>`
+  ).join('');
+  await renderScorecard();
+}
+
+async function loadCompareEvals() {
+  const rid = document.getElementById('scCmpRunSel').value;
+  const sel = document.getElementById('scCmpEvalSel');
+  if (!rid) { sel.innerHTML = '<option value="">-</option>'; await renderScorecard(); return; }
+  await ensureLoaded([rid]);
+  const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
+  sel.innerHTML = evals.map(e =>
+    `<option value="${e.step}">step ${fmtSteps(e.step)} — ${((e.overall?.win_rate||0)*100).toFixed(1)}%</option>`
+  ).join('');
+  await renderScorecard();
+}
+
+async function getEval(rid, step) {
+  const k = `${rid}:${step}`;
+  if (!state.evalCache[k]) state.evalCache[k] = await api(`/monitor/api/runs/${rid}/evals/${step}`);
+  return state.evalCache[k];
+}
+
+function sortScorecard(key) {
+  if (state.scSort.key === key) state.scSort.asc = !state.scSort.asc;
+  else { state.scSort.key = key; state.scSort.asc = true; }
+  renderScorecard();
+}
+
+async function renderScorecard() {
+  const rid = document.getElementById('scRunSel').value;
+  const step = document.getElementById('scEvalSel').value;
+  const tbody = document.getElementById('scTbody');
+  if (!rid || !step) { tbody.innerHTML = '<tr><td colspan="13" style="text-align:center;color:var(--muted);">No validation report available</td></tr>'; return; }
+  const rep = await getEval(rid, step);
+  const cmpRid = document.getElementById('scCmpRunSel').value;
+  const cmpStep = document.getElementById('scCmpEvalSel').value;
+  const cmpRep = (cmpRid && cmpStep) ? await getEval(cmpRid, cmpStep) : null;
+
+  const metrics = state.metricsByRun[rid] || [];
+  const lastM = metrics[metrics.length - 1] || {};
+  const pfsp = lastM.scenario_weights || {};
+  const ema = lastM.ema || {};
+
+  const tiers = rep.tiers || {};
+  const passedCnt = Object.values(tiers).filter(t => t.passed).length;
+  const ov = rep.overall || {};
+  document.getElementById('scOverallPill').textContent =
+    `${passedCnt}/${Object.keys(tiers).length} gates · Win ${(ov.win_rate*100).toFixed(1)}% · Hits ${ov.avg_hits_taken.toFixed(2)} · Ret ${ov.avg_return>=0?'+':''}${ov.avg_return.toFixed(2)}`;
+  const st = rep.standoff || {};
+  const stEl = document.getElementById('standoffPill');
+  stEl.textContent = `Standoff ${st.passed ?? 0}/${st.total ?? 32}`;
+  stEl.className = 'pill ' + (st.passed === st.total && st.total === 32 ? 'live' : 'err');
+
+  document.getElementById('verbStrip').innerHTML = (rep.verb_census || []).map(v => {
+    const cls = v.spammed ? 'err' : (v.buried ? 'warn' : '');
+    return `<span class="pill ${cls}">${esc(v.verb)} ${v.pct.toFixed(1)}%</span>`;
+  }).join('');
+
+  const rows = Object.entries(tiers).map(([name, t]) => {
+    const c = cmpRep?.tiers?.[name];
+    const worstEp = (rep.worst_episodes?.[name] || [])[0];
+    return {
+      scenario: name,
+      win_rate: t.win_rate,
+      d_win: c ? (t.win_rate - c.win_rate) : null,
+      target_win_rate: t.target_win_rate,
+      avg_hits_taken: t.avg_hits_taken,
+      d_hits: c ? (t.avg_hits_taken - c.avg_hits_taken) : null,
+      target_avg_hits: t.target_avg_hits,
+      avg_dmg_taken: t.avg_dmg_taken,
+      avg_return: t.avg_return,
+      pfsp: pfsp[name] ?? null,
+      ema: ema[name]?.win ?? null,
+      passed: t.passed ? 1 : 0,
+      worst_seed: worstEp?.seed ?? 1000000,
+    };
+  });
+  const { key, asc } = state.scSort;
+  rows.sort((a, b) => {
+    const va = a[key] ?? -999, vb = b[key] ?? -999;
+    return (va < vb ? -1 : va > vb ? 1 : 0) * (asc ? 1 : -1);
+  });
+
+  tbody.innerHTML = rows.map(r => {
+    const dw = r.d_win == null ? '-' : `<span class="${r.d_win>=0?'delta-pos':'delta-neg'}">${r.d_win>=0?'+':''}${(r.d_win*100).toFixed(1)}%</span>`;
+    const dh = r.d_hits == null ? '-' : `<span class="${r.d_hits<=0?'delta-pos':'delta-neg'}">${r.d_hits>=0?'+':''}${r.d_hits.toFixed(2)}</span>`;
+    const pfspBg = r.pfsp != null ? `rgba(245,158,11,${Math.min(0.45, r.pfsp/6).toFixed(2)})` : 'transparent';
+    const emaBg = r.ema != null ? `rgba(52,211,153,${(r.ema*0.35).toFixed(2)})` : 'transparent';
+    return `<tr>
+      <td style="font-family:var(--mono);">${esc(r.scenario)}</td>
+      <td class="num">${(r.win_rate*100).toFixed(1)}%</td>
+      <td class="num">${dw}</td>
+      <td class="num" style="color:var(--muted);">${r.target_win_rate!=null?(r.target_win_rate*100).toFixed(0)+'%':'-'}</td>
+      <td class="num">${r.avg_hits_taken.toFixed(2)}</td>
+      <td class="num">${dh}</td>
+      <td class="num" style="color:var(--muted);">${r.target_avg_hits!=null?r.target_avg_hits.toFixed(2):'-'}</td>
+      <td class="num">${r.avg_dmg_taken.toFixed(1)}</td>
+      <td class="num">${r.avg_return>=0?'+':''}${r.avg_return.toFixed(2)}</td>
+      <td class="num"><span class="heat" style="background:${pfspBg};">${r.pfsp!=null?r.pfsp.toFixed(2)+'×':'-'}</span></td>
+      <td class="num"><span class="heat" style="background:${emaBg};">${r.ema!=null?(r.ema*100).toFixed(0)+'%':'-'}</span></td>
+      <td class="${r.passed?'pass':'fail'}">${r.passed?'PASS':'FAIL'}</td>
+      <td><button class="btn sm" onclick="quickRecord('${rid}','${esc(r.scenario)}',${r.worst_seed})">Record</button></td>
+    </tr>`;
+  }).join('');
+}
+
+async function quickRecord(runId, scenario, seed) {
+  document.getElementById('recRunSel').value = runId;
+  document.getElementById('recScenario').value = scenario;
+  document.getElementById('recSeed').value = seed;
+  document.querySelector('nav.tabs button[data-tab="replays"]').click();
+  await submitRecordJob();
+}
+
+// ----- Replay Theater & Diff -----
+async function loadReplays() {
+  const data = await api('/monitor/api/replays');
+  state.replays = data.replays || [];
+  document.getElementById('replayCountPill').textContent = String(state.replays.length);
+  renderReplayList();
+}
+
+function renderReplayList() {
+  const q = (document.getElementById('replayFilter').value || '').toLowerCase();
+  const list = state.replays.filter(r =>
+    !q || `${r.run_key||''} ${r.scenario||''} ${r.filename||''}`.toLowerCase().includes(q)
+  );
+  const el = document.getElementById('replayList');
+  if (!list.length) {
+    el.innerHTML = '<div style="color:var(--muted);padding:12px;">No replays yet. Use On-Demand Record below or import existing replays.</div>';
+    return;
+  }
+  el.innerHTML = list.map((r, i) => `
+    <div class="replay-item">
+      <div style="min-width:0;">
+        <div style="font-weight:700;font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;">${esc(r.scenario)} #${esc(r.seed ?? '?')}</div>
+        <div style="font-size:11px;color:var(--muted);">${esc(r.run_key || r.run_id.slice(0,8))} · ${esc(r.outcome || r.reason || '')} ${r.step ? '· '+fmtSteps(r.step) : ''}</div>
+      </div>
+      <div style="display:flex;gap:4px;">
+        <button class="btn sm primary" onclick="watchReplay('${r.run_id}','${esc(r.rel_path)}')">Watch</button>
+        <button class="btn sm" onclick="pickForDiff('${r.run_id}','${esc(r.rel_path)}')">Diff</button>
+      </div>
+    </div>`).join('');
+}
+
+async function watchReplay(runId, relPath, diffRunId=null, diffRelPath=null) {
+  try {
+    const res = await api('/monitor/api/replays/select', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        primary_run_id: runId, primary_rel_path: relPath,
+        diff_run_id: diffRunId, diff_rel_path: diffRelPath,
+      }),
+    });
+    document.getElementById('viewerBanner').textContent =
+      `Playing: ${res.primary}` + (res.diff ? `  vs  ${res.diff} (Split/Ghost Diff)` : '');
+    document.getElementById('viewerFrame').src = '/viewer?_=' + Date.now();
+  } catch (e) {
+    document.getElementById('viewerBanner').textContent = 'Viewer error: ' + e.message;
+  }
+}
+
+function pickForDiff(runId, relPath) {
+  if (!state.diffSelection) {
+    state.diffSelection = { runId, relPath };
+    document.getElementById('viewerBanner').textContent = `Selected primary for diff: ${relPath}. Click Diff on a second replay to compare.`;
+  } else {
+    const first = state.diffSelection;
+    state.diffSelection = null;
+    watchReplay(first.runId, first.relPath, runId, relPath);
+  }
+}
+
+async function submitRecordJob() {
+  const body = {
+    run_id: document.getElementById('recRunSel').value,
+    checkpoint: document.getElementById('recCkpt').value.trim() || 'best.pt',
+    scenario: document.getElementById('recScenario').value.trim(),
+    seed: Number(document.getElementById('recSeed').value) || 1000000,
+    max_steps: Number(document.getElementById('recMaxSteps').value) || 675,
+  };
+  await api('/monitor/api/replays/record', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  await loadJobs();
+}
+
+async function submitDiffJob() {
+  const body = {
+    primary_run_id: document.getElementById('diffRunA').value,
+    primary_checkpoint: document.getElementById('diffCkptA').value.trim() || 'best.pt',
+    diff_run_id: document.getElementById('diffRunB').value,
+    diff_checkpoint: document.getElementById('diffCkptB').value.trim() || 'latest.pt',
+    scenario: document.getElementById('diffScenario').value.trim(),
+    seed: Number(document.getElementById('diffSeed').value) || 1000000,
+  };
+  await api('/monitor/api/replays/diff', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
+  await loadJobs();
+}
+
+async function loadJobs() {
+  const data = await api('/monitor/api/jobs');
+  state.jobs = data.jobs || [];
+  const el = document.getElementById('jobsList');
+  if (!state.jobs.length) { el.textContent = 'No replay jobs queued.'; return; }
+  el.innerHTML = state.jobs.map(j => {
+    const cls = j.status === 'completed' ? 'pass' : (j.status === 'failed' ? 'fail' : '');
+    let act = '';
+    if (j.status === 'completed' && j.result?.primary) {
+      const p = j.result.primary, d = j.result.diff;
+      act = d
+        ? `<button class="btn sm primary" onclick="watchReplay('${p.run_id}','${esc(p.rel_path)}','${d.run_id}','${esc(d.rel_path)}')">Open Diff</button>`
+        : `<button class="btn sm primary" onclick="watchReplay('${p.run_id}','${esc(p.rel_path)}')">Watch</button>`;
+    }
+    return `<div style="padding:4px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
+      <span>[${esc(j.kind)}] ${esc(j.scenario)} #${j.seed} — <b class="${cls}">${esc(j.status)}</b> ${j.error?esc(j.error):''}</span>
+      ${act}
+    </div>`;
+  }).join('');
+}
+
+// ----- Lineage & Model Registry -----
+async function loadModels() {
+  const data = await api('/monitor/api/models');
+  state.models = data.models || [];
+  const el = document.getElementById('modelsPane');
+  if (!state.models.length) { el.innerHTML = '<div style="color:var(--muted);">No registered model versions yet (auto-registered on new best.pt).</div>'; return; }
+  el.innerHTML = state.models.map(m => `
+    <div style="margin-bottom:14px;">
+      <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(m.name)}</div>
+      ${m.versions.map(v => `
+        <div class="replay-item" style="flex-direction:column;align-items:stretch;margin-bottom:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span><b>v${esc(v.version)}</b> · ${esc(v.description)}</span>
+            <span>${v.aliases.map(a => `<span class="pill live">${esc(a)}</span>`).join(' ')}</span>
+          </div>
+          <div style="font-size:11px;color:var(--muted);font-family:var(--mono);margin:4px 0;">
+            git=${esc((v.tags['dst.git_sha']||'').slice(0,7))} · win=${esc(v.tags['dst.win_rate']||'')} · hits=${esc(v.tags['dst.avg_hits']||'')} · tiers=${esc(v.tags['dst.tier_pass']||'')}
+          </div>
+          <div style="display:flex;gap:5px;">
+            <button class="btn sm" onclick="promote('${esc(m.name)}','${esc(v.version)}','champion')">Set champion</button>
+            <button class="btn sm" onclick="promote('${esc(m.name)}','${esc(v.version)}','live-candidate')">Set live-candidate</button>
+            <button class="btn sm" onclick="promote('${esc(m.name)}','${esc(v.version)}','archived')">Archive</button>
+          </div>
+        </div>`).join('')}
+    </div>`).join('');
+}
+
+async function promote(modelName, version, alias) {
+  await api(`/monitor/api/models/${encodeURIComponent(modelName)}/alias`, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ version, alias }),
+  });
+  await loadModels();
+}
+
+function renderLineage() {
+  const rid = state.selectedRunId;
+  const det = rid ? state.detailByRun[rid] : null;
+  document.getElementById('lineageRunPill').textContent = det ? det.run_key : '-';
+  const el = document.getElementById('segmentsPane');
+  if (!det || !(det.segments || []).length) {
+    el.innerHTML = '<div style="color:var(--muted);">No revision segments logged for this run.</div>';
+    return;
+  }
+  el.innerHTML = det.segments.map(s => {
+    const d = s.dataset_digests || {};
+    return `
+      <div class="replay-item" style="flex-direction:column;align-items:stretch;margin-bottom:8px;">
+        <div style="display:flex;justify-content:space-between;">
+          <b>Segment #${s.segment_idx} @ step ${fmtSteps(s.start_step)} (u=${s.start_update ?? 0})</b>
+          <span class="pill ${s.git_dirty?'warn':'live'}">${esc((s.git_sha||'unknown').slice(0,7))}${s.git_dirty?' (dirty)':''}</span>
+        </div>
+        <div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:4px;">
+          host=${esc(s.host_type)} (${esc(s.hostname)}) · gpu=${esc(s.gpu_name||'-')} · luajit=${esc(s.luajit_mode||'-')}
+        </div>
+        <div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:2px;">
+          train.bin=${esc((d.train_bin_sha256||'-').slice(0,12))} · val.bin=${esc((d.val_bin_sha256||'-').slice(0,12))} · scripts=${esc((d.scripts_zip_sha256||'-').slice(0,12))} · build=${esc(d.dst_build||'-')}
+        </div>
+        ${s.parent_run_id ? `<div style="font-size:11px;color:var(--purple);margin-top:2px;">Warm-start parent: ${esc(s.parent_run_id)} (ckpt ${(s.parent_checkpoint_sha256||'').slice(0,12)})</div>` : ''}
+        ${s.git_diff_artifact ? `<div style="margin-top:5px;"><button class="btn sm" onclick="toggleDiff('${rid}',${s.segment_idx},this)">Show Dirty Diff</button><pre id="diff-${s.segment_idx}" class="diff-box" style="display:none;margin-top:5px;"></pre></div>` : ''}
+      </div>`;
+  }).join('');
+}
+
+async function toggleDiff(rid, segIdx, btn) {
+  const pre = document.getElementById('diff-' + segIdx);
+  if (pre.style.display === 'block') { pre.style.display = 'none'; btn.textContent = 'Show Dirty Diff'; return; }
+  const data = await api(`/monitor/api/runs/${rid}/segments/${segIdx}/diff`);
+  pre.textContent = data.diff || '(empty)';
+  pre.style.display = 'block';
+  btn.textContent = 'Hide Dirty Diff';
+}
+
+// ----- Live SSE Stream -----
+function connectSSE() {
+  const pill = document.getElementById('ssePill');
+  const es = new EventSource('/monitor/api/events');
+  es.onopen = () => { pill.className = 'pill live'; pill.innerHTML = '<span class="dot"></span>LIVE'; };
+  es.onerror = () => { pill.className = 'pill warn'; pill.innerHTML = '<span class="dot"></span>Reconnecting'; };
+  for (const evt of ['metrics','eval','heartbeat','segment','run_upserted','model_promoted']) {
+    es.addEventListener(evt, () => { clearTimeout(window._rfT); window._rfT = setTimeout(refreshAll, 500); });
+  }
+  for (const evt of ['replay_job','replay_ready','artifact']) {
+    es.addEventListener(evt, () => { loadJobs(); loadReplays(); });
+  }
+}
+
+loadInfo();
+refreshAll();
+connectSSE();
+window.addEventListener('resize', () => { clearTimeout(window._rsT); window._rsT = setTimeout(renderCharts, 200); });
+</script>
+</body>
+</html>

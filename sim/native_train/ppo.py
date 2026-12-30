@@ -64,6 +64,11 @@ class PPOConfig:
     real_lua: bool = False
     pool_options: dict | None = None
     eval_pool_options: dict | None = None
+    tracker_url: str | None = None
+    tracker_token: str | None = None
+    tracker_experiment: str | None = None
+    tracker_run_name: str | None = None
+    auto_milestone_replays: bool = True
     compile: bool = False
 
     def __post_init__(self):
@@ -810,62 +815,111 @@ def _train(cfg, pool):
                      if (cfg.compile and not cfg.eval_telemetry) else None)
     collector = RolloutCollector(pool, model, cfg, curriculum, critic_trunk_fn=critic_trunk_fn)
     out.mkdir(parents=True, exist_ok=True)
-    with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:
-        while steps < cfg.total_steps:
-            started = time.monotonic()
-            length = min(cfg.rollout_len, math.ceil((cfg.total_steps - steps) / cfg.num_envs))
-            rollout = collector.collect(length)
-            t_after_rollout = time.monotonic()
-            metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, steps / cfg.total_steps,
-                                 collector.bf16, actor_trunk_fn=actor_trunk_fn,
-                                 critic_trunk_fn=critic_trunk_fn)
-            t_after_update = time.monotonic()
-            steps += length * cfg.num_envs
-            update += 1
-            metrics.update(steps=steps, update=update, device=str(device), bf16=collector.bf16,
-                           compiled=cfg.compile,
-                           samples_per_second=length * cfg.num_envs / (t_after_update - started),
-                           t_rollout=t_after_rollout - started,
-                           t_update=t_after_update - t_after_rollout,
-                           **collector.last_timings,
-                           reward_sum=rollout["rewards"].sum().item(), episodes=int(rollout["dones"].sum().item()),
-                           privileged="priv" in rollout, shard=effective_shard,
-                           scenario_weights={s.name: float(w) for s, w in zip(
-                               collector.specs, rollout["weights"][0].tolist())},
-                           ema={sid: asdict(stats) for sid, stats in curriculum.scenarios.items()})
-            del rollout
-            improved = False
-            if update % cfg.eval_every == 0 or steps >= cfg.total_steps:
-                t_eval0 = time.monotonic()
-                eval_dir = out / f"eval-{steps:09d}"
-                report = evaluate_policy(
-                    model, shard=effective_shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
-                    lib_path=cfg.lib_path,
-                    telemetry_dir=(eval_dir if cfg.eval_telemetry else None),
-                    checkpoint_step=steps,
-                    label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options,
-                    actor_fn=eval_actor_fn, cudagraphs=(eval_actor_fn is not None))
-                write_report(report, eval_dir / "report.json")
-                tables = format_behavior_runner_report(report)
-                (eval_dir / "behavior.txt").write_text(tables + "\n", encoding="utf-8")
-                print(tables, flush=True)
-                ov = report["overall"]
-                score = checkpoint_score(report)
-                if best is None or score > best:
-                    best, improved = score, True
-                metrics.update(validation=ov, gates_passed=report["passed"], new_best=improved,
-                               buried_verbs=report["buried_verbs"], spammed_verbs=report["spammed_verbs"],
-                               standoff=report["standoff"]["passed"],
-                               t_eval=time.monotonic() - t_eval0)
-            state = dict(steps=steps, update=update, best_score=best, shard=effective_shard,
-                         curriculum=curriculum.state_dict(), seed=cfg.seed)
-            payload = dict(actor_opt=actor_opt, critic_opt=critic_opt, training_state=state)
-            save_checkpoint(out / "latest.pt", model, **payload)
-            if improved:
-                save_checkpoint(out / "best.pt", model, **payload)
-            line = json.dumps(metrics, allow_nan=False)
-            print(line, file=log, flush=True)
-            print(line, flush=True)
+    from ..train_monitor.reporter import TrainingReporter
+    stage_label = "full"
+    mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
+    if any("_s1_" in s for s in mix_names):
+        stage_label = "stage_a"
+    elif any("_s2_" in s for s in mix_names):
+        stage_label = "stage_b"
+    reporter = TrainingReporter.from_env(
+        tracker_url=cfg.tracker_url,
+        token=cfg.tracker_token,
+        out_dir=out,
+        experiment=cfg.tracker_experiment or f"{effective_shard}-{stage_label}",
+        run_key=cfg.tracker_run_name or out.name,
+        run_name=cfg.tracker_run_name or out.name,
+        shard=effective_shard,
+        stage=stage_label,
+        total_steps=cfg.total_steps,
+        params={
+            "shard": effective_shard, "stage": stage_label, "num_envs": cfg.num_envs,
+            "total_steps": cfg.total_steps, "rollout_len": cfg.rollout_len,
+            "bptt_len": cfg.bptt_len, "ppo_epochs": cfg.ppo_epochs,
+            "num_minibatches": cfg.num_minibatches, "grad_accum_steps": cfg.grad_accum_steps,
+            "lr": cfg.lr, "target_kl": cfg.target_kl, "compile": cfg.compile,
+            "eval_telemetry": cfg.eval_telemetry, "real_lua": cfg.real_lua,
+            **{f"model.{k}": v for k, v in asdict(cfg.model).items()},
+        },
+        pool_options=cfg.pool_options,
+        eval_pool_options=cfg.eval_pool_options,
+        start_step=steps,
+        start_update=update,
+        parent_checkpoint=cfg.resume,
+        auto_milestone_replays=cfg.auto_milestone_replays,
+    )
+    completed_cleanly = False
+    try:
+        with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:
+            while steps < cfg.total_steps:
+                started = time.monotonic()
+                length = min(cfg.rollout_len, math.ceil((cfg.total_steps - steps) / cfg.num_envs))
+                rollout = collector.collect(length)
+                t_after_rollout = time.monotonic()
+                metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, steps / cfg.total_steps,
+                                     collector.bf16, actor_trunk_fn=actor_trunk_fn,
+                                     critic_trunk_fn=critic_trunk_fn)
+                t_after_update = time.monotonic()
+                steps += length * cfg.num_envs
+                update += 1
+                metrics.update(steps=steps, update=update, device=str(device), bf16=collector.bf16,
+                               compiled=cfg.compile,
+                               samples_per_second=length * cfg.num_envs / (t_after_update - started),
+                               t_rollout=t_after_rollout - started,
+                               t_update=t_after_update - t_after_rollout,
+                               **collector.last_timings,
+                               reward_sum=rollout["rewards"].sum().item(), episodes=int(rollout["dones"].sum().item()),
+                               privileged="priv" in rollout, shard=effective_shard,
+                               scenario_weights={s.name: float(w) for s, w in zip(
+                                   collector.specs, rollout["weights"][0].tolist())},
+                               ema={sid: asdict(stats) for sid, stats in curriculum.scenarios.items()})
+                del rollout
+                improved = False
+                eval_report = None
+                eval_tables = None
+                if update % cfg.eval_every == 0 or steps >= cfg.total_steps:
+                    t_eval0 = time.monotonic()
+                    eval_dir = out / f"eval-{steps:09d}"
+                    report = evaluate_policy(
+                        model, shard=effective_shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
+                        lib_path=cfg.lib_path,
+                        telemetry_dir=(eval_dir if cfg.eval_telemetry else None),
+                        checkpoint_step=steps,
+                        label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options,
+                        actor_fn=eval_actor_fn, cudagraphs=(eval_actor_fn is not None))
+                    write_report(report, eval_dir / "report.json")
+                    tables = format_behavior_runner_report(report)
+                    (eval_dir / "behavior.txt").write_text(tables + "\n", encoding="utf-8")
+                    print(tables, flush=True)
+                    ov = report["overall"]
+                    score = checkpoint_score(report)
+                    if best is None or score > best:
+                        best, improved = score, True
+                    metrics.update(validation=ov, gates_passed=report["passed"], new_best=improved,
+                                   buried_verbs=report["buried_verbs"], spammed_verbs=report["spammed_verbs"],
+                                   standoff=report["standoff"]["passed"],
+                                   t_eval=time.monotonic() - t_eval0)
+                    eval_report, eval_tables = report, tables
+                state = dict(steps=steps, update=update, best_score=best, shard=effective_shard,
+                             curriculum=curriculum.state_dict(), seed=cfg.seed)
+                payload = dict(actor_opt=actor_opt, critic_opt=critic_opt, training_state=state)
+                save_checkpoint(out / "latest.pt", model, **payload)
+                if improved:
+                    save_checkpoint(out / "best.pt", model, **payload)
+                line = json.dumps(metrics, allow_nan=False)
+                print(line, file=log, flush=True)
+                print(line, flush=True)
+                if reporter is not None:
+                    reporter.log_update(metrics)
+                    if eval_report is not None:
+                        reporter.log_eval(
+                            step=steps, update=update, report=eval_report, behavior_text=eval_tables,
+                            is_best=improved, best_checkpoint=(out / "best.pt") if improved else None,
+                        )
+        completed_cleanly = True
+    finally:
+        if reporter is not None:
+            reporter.finish("finished" if completed_cleanly else "failed")
     return model, state
 
 
@@ -900,6 +954,12 @@ def main(argv=None):
                         help="enable torch.compile (CUDA Graphs rollout + Triton PPO on CUDA)")
     parser.add_argument("--no-eval-telemetry", dest="eval_telemetry", action="store_false",
                         help="skip writing per-episode .rl.jsonl sidecars during training eval")
+    parser.add_argument("--tracker-url", default=None, help="Training Monitor ingest URL (or set DST_TRACKER_URL)")
+    parser.add_argument("--tracker-token", default=None, help="Bearer token for tracker (or set DST_TRACKER_TOKEN)")
+    parser.add_argument("--tracker-experiment", default=None, help="MLflow experiment name override")
+    parser.add_argument("--tracker-run-name", default=None, help="Campaign run_key / display name override")
+    parser.add_argument("--no-auto-replays", dest="auto_milestone_replays", action="store_false",
+                        help="disable automatic milestone replay recording on new best.pt")
     parser.add_argument("--pool-options", type=json.loads, help="JSON training pool options")
     parser.add_argument("--eval-pool-options", type=json.loads, help="JSON validation pool options")
     args = vars(parser.parse_args(argv))
