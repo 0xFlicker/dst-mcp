@@ -1,49 +1,67 @@
 # Unified Handoff & Next-Stage Plan: DST MCP + `dst-rust-sim` (`dst_native_v1`)
 
 > **Single authoritative handoff document** (collapsed from root `docs/HANDOFF.md` and `sim/dst-rust-sim/docs/HANDOFF.md` after merging the 10-crate full-game Rust DST simulator into `sim/dst-rust-sim/` at `9cb09cc`..`ac192d6`).
-> **Last updated:** December 29, 2026 (`main` baseline `ac192d6`, DST Build `768999`).
+> **Last updated:** December 29, 2026 (`main` post-Stage 1–4 at `205a634` + this update, DST Build `768999`).
 
 ---
 
-## 1. Current Focus & End-to-End Goal
+## 1. Current Focus & Landed Stage 1–4 Status
 
 **Active Objective:** Train new **`dst_native_v1`** models on the real-Lua full-game Rust simulator (`sim/dst-rust-sim/`) against the locked [RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md) contract for **Wilson Overworld and Caves**, verified with upgraded `dst-viewer` operator acceptance replays and ready for operator review.
 
-Live expedition trials are **closed cleanly** (`0` DST servers, `0` Steam clients, `0` stale map-model servers). Root `main` remains at a clean, fully tested baseline (Pure MapUNet v3 + Adapter `0.29.0` live `r8` combat intact).
+Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam clients, `0` stale map-model servers). Pure MapUNet v3 + Adapter `0.29.0` live `r8` combat remain intact on `main`.
 
-### Active Execution Roadmap (Spec-Locked -> Trained `dst_native_v1` Models)
+### Landed Execution Milestones (`ac192d6..205a634`)
 
-1. **Stage 1 — Training-Sim Readiness Profile, Combat Roster Parity Gate & Round 7 Cleanup (`F-065`..`F-069`):**
-   - Clean up waived Round 7 Codex items (`F-065`..`F-069`: RMB+LMB `GetInventoryActions` for equipped lantern `TURNON`/`TURNOFF`, crafted torch `17.0` dmg/`2.0` range, Stage 2a/2b timing clarity, `IsRiding`/`IsHeavyLifting` getter error propagation).
-   - Fix all 5 P0 + key P1 host hooks discovered across `.local/scripts.zip` (Build `768999`) and expand full-Lua hydration beyond the initial 26 prefabs to the full Overworld + Caves combat/survival roster.
-   - Profile the real-Lua `dst_native_v1` 15 Hz step loop and replace per-tick `lua.load(...)` recompilation with a **1-call cached Lua extractor + Rust O(1) `TagSet` bitsets + cached RPC closures** (`~100–300×` fewer FFI crossings, `~3.5–5×` single-core speedup).
-2. **Stage 2 — Zero-Copy Multi-Process Real-Lua `DstNativePool` + Arena/Map Seeding + Legacy Parity:**
-   - Back `DstNativePool` (`libdst_rl` C-ABI) with a cross-platform (macOS ARM64 + Linux x86_64/ARM64) `MAP_SHARED` `mmap` + anonymous-pipe multi-process worker pool (`MpSimPool` + `dst-rl-worker`) + shared RO `mmap` `ScriptsArchive`, sidestepping LuaJIT 2.1 `mprotect()`/`libmalloc` single-process contention.
-   - Fix `DSTCA001`/`.npz` geometry parity gaps (`road_grid`, `web_grid`, multi-role spawns/archetypes, taxonomy hash validation), implement the canonical Overworld + Caves scenario bank, and add an additive zero-cheat training-only `priv_obs[528]` Critic side-channel (`dst_pool_priv_spec`, `dst_pool_priv_ptr`).
-3. **Stage 3 — `dst-viewer` Operator Acceptance Visibility Upgrade:**
-   - Fix coordinate/facing parity (`+Z` = UP, DST `rot_deg`) and dead KTEX ground-tile rendering, populate missing Tier-0 `DSTRPL01` v2 fields (`rl_step`, `static_*`, `temperature`/`moisture`, `TARGETING`, 32-slot inventory, `RpcQueued`/`RpcDelivered`), support optional `<stem>.rl.jsonl` sidecar telemetry (`dst_native_v1` 9-verb compass, `arg1`/`arg2` target beams, `clr8`/`light8`/`web8` 20u rays, 34u vision ring, Charlie timer, `rec_obs[24]` recipe strip, reward/value/entropy sparkline), and add `--dir` multi-replay gallery mode.
-4. **Stage 4 — `dst_native_v1` PyTorch PPO Trainer (`sim/native_train/`) & Wilson Overworld + Caves Training:**
-   - Implement the locked §7.2 9-verb autoregressive pointer-head PPO architecture upgraded with SwiGLU + QK-Norm + pairwise 2D relative spatial bias + circular ray Conv1d + fused reset-span GRU BPTT + Gumbel-Max sampling + Asymmetric Privileged HL-Gauss Critic + aux physics heads + dual-level PFSP/PLR + `$0` Truth Gate + 4-Table Behavior Runner.
-   - Smoke-test on `SimPool`, then train real-Lua Overworld and Caves models (Mac M5 Max 36G / Colab GPU / Windows RTX 3070), exporting held-out validation metrics, Behavior Runner reports, and `.dstreplay` + `.rl.jsonl` bundles for operator inspection in `dst-viewer`.
+1. **Stage 1 — Training-Sim Readiness Profile, Combat Roster Parity Gate & Round 7 Cleanup (`bc1550e`..`2986471`) — LANDED:**
+   - Resolved all Round 7 waived items (`F-065`..`F-069`: RMB+LMB `GetInventoryActions` for equipped lantern `TURNON`/`TURNOFF`, crafted torch `17.0` dmg/`2.0` range, Stage 2a/2b timing clarity, `IsRiding`/`IsHeavyLifting` getter error propagation).
+   - Fixed all P0 + key P1 host hooks (`PREFAB_FILE_ALIASES` + `berries="veggies"`, `precipitationrate=0`, `uniqueprefabids`, 4 brain behaviours, `AnimState` hat methods, stock skin registry, `GroundCreep` clamp, `LightWatcher` initial `in_light`, `DSTCA001` `road_grid`/`web_grid`/anchors, `.npz` v2/v3 taxonomy validation, `TheWorld.components.playerspawner` + `drownable` cave-chasm teleport in `13cde91`).
+   - Expanded full-Lua hydration from 26 -> **113 prefabs + 12 child FX**; `crates/dst-rl/tests/roster_parity.rs` passed **17/17** on both offline synthetic and real Steam animation catalogs.
+   - Added `dst-sim-cli profile-step` and 1-call cached Lua extraction + cached RPC closures (**8.1×–13.0×** offline / **4.8×–14.7×** real Steam anim single-core speedup; **3,153/3,153** bit-exact obs parity).
+2. **Stage 2 — Zero-Copy Multi-Process Real-Lua `DstNativePool` + Arena Seeding + Privileged Critic (`8648e66`, `db5eec9`, `b9bca1f`) — LANDED:**
+   - Implemented cross-platform `MAP_SHARED` `mmap` + anonymous-pipe multi-process `MpSimPool` + `dst-rl-worker` (`libc 0.2.192` only, `--offline`), shared RO `mmap` `ScriptsArchive`, `EntityStore::purge_retired()`, and command-pipe EOF worker lifecycle (thread-safe across creator thread exit).
+   - Implemented all **25 real-Lua scenarios** (`4` base + `6` `ow_*` + `8` `cv_*` + `4` `lc_*` + `2` `surv_*` + `1` `boss_*`) with `DSTCA001` arena seeding, strict split-mismatch rejection (`rec.split != bank.split`, `test.bin` guard), passable player anchor selection, warm in-VM resets (`1.04–1.83 ms`), and additive zero-cheat `priv_obs[528]` C-ABI (`dst_pool_create_real_lua`, `dst_pool_create_with_config`, `dst_pool_priv_spec`, `dst_pool_priv_ptr`).
+   - Measured M5 Max `W=16` (`64` envs) real-Lua throughput: **`13,258.76` steps/s** (`train.bin` + critic, **`9.38×`** in-process) / **`14,282.35` steps/s** (flat).
+3. **Stage 3 — `dst-viewer` Operator Acceptance Visibility Upgrade & Policy Recorder (`da22cca`, `76ecb12`, `3230810`, `b9bca1f`, `13cde91`) — LANDED:**
+   - Fixed `+Z` = UP & DST `rot_deg` facing, KTEX `CanvasPattern` ground tiles (including terraforming `tile_deltas`), chasm rims, web cross-hatch, `optTopology`, family silhouettes, aggro tethers, telegraphs, `effect_radius` rings, Temp/Wetness (`p.moisture * 100`), 3+15+14 inv durability grid, `rec_obs[24]` craft strip, Charlie/NV HUD, bounded `<stem>.rl.jsonl` sidecar telemetry (9-verb compass, beams, rays, 34u ring, sparklines), hardened `--dir` gallery (`Origin`/CSP/asset-size guards), and Split Diff upgrades.
+   - Populated Tier-0 `DSTRPL01` v2 fields (`REPLAY_VERSION == 2` untouched) and added `dst-sim-cli record-policy` + `sim.native_train.record_replay` with no-clobber pre-checked pair publication.
+4. **Stage 4 — `dst_native_v1` PyTorch PPO Trainer (`sim/native_train/`) & Initial Wilson Overworld + Caves Models (`85c2c20`, `cf43521`) — LANDED (Initial 524k Real-Lua Models Ready for Operator Review):**
+   - Implemented `sim/native_train/` (9 files: zero-copy `python -O`-safe `DstNativePool`/`MultiScenarioPool`, SwiGLU + QK-Norm + pairwise 2D relative spatial bias + circular ray Conv1d Actor, fused reset-span GRU BPTT, FP32 post-GRU heads under BF16 autocast, `float64` chain-rule 9-verb entropy + Gumbel-Max sampling, structurally zero-cheat Asymmetric Privileged `HL-Gauss` Critic + aux physics heads, bounded PFSP/PLR curriculum, `$0` Adversarial Truth Gate, 4-Table Behavior Runner).
+   - Trained real-Lua **Wilson Overworld** (`overworld_reallua_v1/best.pt`, `524k` steps, **`Overall [PASS]`** on `val.bin`) and warm-started **Wilson Caves v2** (`caves_reallua_v2/best.pt`, `393k`/`524k` steps, **`13/16` / `81.25%`** held-out `val.bin` wins, `0` deaths, `caves_survival [PASS]`, `Standoff 32/32 [PASS]`), and recorded 13 real-Steam-anim replays into `.local/native_train/operator_replays/`.
 
-### Real-Lua policy replay verification
+### Operator Replay Viewer & Trained Model Scorecards (Gitignored `.local/native_train/`)
 
-Build the release binaries for `dst-rl` and `dst-viewer` in `sim/dst-rust-sim`. From the repository root, record into a fresh private directory.
+Launch the upgraded local viewer against the 13 recorded held-out `val.bin` replays (with extracted KTEX ground tiles & 562 minimap icons in `.local/textures/`):
 
 ```sh
-python -m sim.native_train.record_replay --checkpoint .local/best.pt \
-  --scenarios spider_combat,ow_tallbird_night --out-dir .local/replays \
-  --scripts-zip .local/scripts.zip --arena-bank .local/combat_arenas/val.bin
-sim/dst-rust-sim/target/release/dst-viewer serve --dir .local/replays
+sim/dst-rust-sim/target/release/dst-viewer serve \
+  --dir .local/native_train/operator_replays \
+  --assets-dir .local/textures \
+  --port 8770
 ```
 
-The actor receives only client tensors. Add `--critic` for value estimates from the same client inputs. The recorder marks early cutoffs as truncated. Real-Lua evaluation defaults to the environment horizon and reports scenarios without tier targets as unrated.
+To record additional replays from any checkpoint into a fresh private directory:
 
-Local verification covered all 25 scenario constructors, a 675-step spider timeout, and a 20-decision untrained checkpoint replay with 41 frames and 20 sidecar rows through the gallery, frame and telemetry APIs. Trained-policy acceptance remains pending.
+```sh
+.local/venv/bin/python3 -m sim.native_train.record_replay \
+  --checkpoint .local/native_train/overworld_reallua_v1/best.pt \
+  --scenarios spider_combat,ow_spider_skirmish,ow_beefalo_pair_day_night \
+  --out-dir .local/replays --scripts-zip .local/scripts.zip \
+  --data-dir "/path/to/DST/data" --arena-bank .local/combat_arenas/val.bin --critic
+```
+
+The actor receives only client tensors (`obs[2313]`/`ids[120]`/`masks[2250]`). `--critic` adds value estimates from the same client inputs (privileged critic inputs are never fed at eval/record time). Held-out `val.bin` (`50 ± 20 ms` Lag Comp OFF RTT, deterministic seeds, real Build `768999` Lua) results:
+
+| Trained Real-Lua Model (`.local/native_train/`, M5 Max MPS BF16, 16 workers, `train.bin`, `priv_obs[528]`, `55 ± 25 ms` RTT) | Held-Out `val.bin` Behavior Runner Scorecard | Recorded Real-Steam-Anim `val.bin` Replays (`operator_replays/`) |
+|---|---|---|
+| **Wilson Overworld v1** (`overworld_reallua_v1/best.pt`, `524,288` steps, `11m13s`, `d=128`, `L=2`, `gru=256`, `hl_gauss`, `aux`) | **`Overall [PASS]`**: `Action OK 100.00%`, `0` illegal/nonfinite, `0` buried/spammed verbs; `overworld_survival` **`100.0%`** (`0.25` HP drops) `[PASS]`; `spider_combat` **`100.0%`** (`0.00` HP lost, 38–56 step kills) `[PASS]`; Standoff **`32/32`** `[PASS]` | 6 replays: `spider_combat` (`victory`, `+5.45`), `overworld_survival` (`survived/truncated`, `+1.99`), zero-shot `ow_spider_skirmish` (`victory`, `+6.60`), zero-shot `ow_beefalo_pair_day_night` (`victory`, `+4.43`), `ow_tallbird_night` (`death`), `ow_clockwork_rook_interference` (`death`) |
+| **Wilson Caves v2** (`caves_reallua_v2/best.pt`, step `393,216` of `524,288`, `11m59s`, warm-started from Overworld `best.pt`, 4 Caves scenarios) | `Action OK 100.00%`, `0` illegal/nonfinite, **`0.0%` death rate** (`0/16` deaths), `0` buried/spammed verbs; `caves_survival` **`100.0%`** (`0.25` HP drops) `[PASS]`; `cv_cave_spiders_webs_dark` **`100.0%`** (`4/4`); `cv_shadow_nightmare_mastery` **`75.0%`** (`3/4`); `cv_slurper_frog_gear_recovery` **`50.0%`** (`2/4`, up to `+6.59`); **`13/16` (`81.25%`)** held-out wins; Standoff **`32/32`** `[PASS]` (`cv_*` scenarios are `[UNRATED]`) | 7 replays: `cv_cave_spiders_webs_dark` (`victory`, `+4.47`), `cv_shadow_nightmare_mastery` (`victory`, `+3.63`), `caves_survival` (`survived/truncated`), `cv_slurper_frog_gear_recovery` (`truncated`, `+1.75`), zero-shot `cv_ruins_clockwork_chasm` (`truncated`), zero-shot `cv_monkey_panflute_econ` (`truncated`), zero-shot `cv_depthworm_wave` (`death`) |
+
+*Honest scope & next training step:* These initial 524k-step Mac M5 Max models prove end-to-end real-Lua `dst_native_v1` learning, zero-cheat privileged critic stability, and replay-viewer observability on both shards. Full 25-scenario roster mastery (including multi-million-step `d=256`, `L=4` sweeps covering tallbird/clockwork/depthworm/monkey/panflute/AG, plus Linux host execution, live Steam client `dst_native_v1` migration, and locked one-shot `test.bin` grading) remains next work for Colab GPU / Windows RTX 3070 / extended M5 Max sweeps.
 
 ---
 
-## 2. Verified Baseline State (`main` at `ac192d6`)
+## 2. Verified Baseline State (`main` at `205a634`)
 
 ### 2.1 Full-Game DST Rust Simulator (`sim/dst-rust-sim/`, Build `768999`)
 
@@ -64,18 +82,26 @@ Documented in [LIVE_DST_MEASUREMENTS.md](../sim/dst-rust-sim/docs/research/LIVE_
 - **G5 Caves Live Save, Caves `.npz` & `DSTCA001` Arena:** Loads `saves/caves/0000000004` (`425×425`, `10,318` ents, `cave` tag, `has_ocean=false`, `Nightmare` topology), Caves `.npz`, and `DSTCA001` `val.bin` (`SubtileArenaMask`).
 - **Death/ghost & strict regressions (`#79`, `F-015`..`F-070`):** Charlie darkness death & lethal spider kill assert `death` -> `ms_becameghost` -> `playerghost` -> `SGwilsonghost` + 30 ticks; allowlisted UI-only `CLIENT_RPC` tracing; arrival-time inventory/controller RPC eligibility guards; `Builder:MakeRecipeFromMenu`.
 
-#### Locked `dst_native_v1` Contract & Test Matrices (Pre-Stage-1 Baseline)
-- Contract ([RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md)): `obs[2313]` (`self[73]` + `inv[32,32]` + `ent[32,32]` + `rec[24,8]`), `ids[120]` (`klei_hash` `u32`), `masks[2250]` (`u8`), 9 native verbs (`0=NONE`, `1=WORLD_PRIMARY`, `2=WORLD_SECONDARY`, `3=INV_EQUIP`, `4=INV_USE`, `5=INV_DROP`, `6=INV_APPLY_INV`, `7=INV_APPLY_WORLD`, `8=CRAFT`), 52-byte `DstPoolObsSpec`, 8 `dst_pool_*` C-ABI symbols.
-- Verification matrices (`--offline`, 0 clippy code warnings):
-  - Default LuaJIT 2.1: **`222/222` passed**; Bullet3 (`-p dst-physics -p dst-sim --features bullet3`): **`45/45` passed**; PUC Lua 5.1.5 (`--no-default-features --features lua51`): **`42/42` passed**; Strict real Steam assets (`DST_REQUIRE_LIVE_TESTS=1 DST_DATA_DIR=...`): **`98/98` passed**; `dst-sim-cli truth-gate`: **`8/8` PASSED**.
-  - Python `ctypes` + PyTorch §7.1–§7.3 verification (`python3 -W error` & `python3 -O -W error`, `numpy 2.5.5`, `torch 2.16.0`): 0 warnings, exact 9-verb brute-force chain-rule joint entropy (`max_diff = 0.00e+00`), `float64`-stabilized `-inf` masking on extreme logits.
-  - Prior review lineage: 22-round core review (`118/118`), `load-save` hardening (`20/20`), and 7-round `dst_native_v1` review (`64/64` prior findings resolved, `0` P0/P1; 3 waived P2s `F-065`..`F-067` + 2 P3s `F-068`..`F-069` targeted in Stage 1).
-- Single-process `sim_bench` baseline (Apple Silicon 18 HW threads, `FastDst`):
-  - Cold boot `539.0 ms`, warm `Simulation::new` `363.9 ms`, in-VM reset **`27.1 µs`**, Lua heap `40.03 / 30.65 MiB/worker` (pre/post GC).
-  - AG Arena (`10` ents): `1T = 420.6× RT (79.2 µs/t)` -> `8T = 138.0× RT` -> `16T = 44.5× RT`.
-  - Spider Combat (`9` ents): `1T = 539.9× RT (61.7 µs/t)` -> `8T = 138.4× RT` -> `16T = 49.0× RT`.
-  - Live Save `RoiCrop(64u)` (`140` ents): `1T = 907.6× RT (36.7 µs/t)` -> `8T = 177.3× RT`.
-  - Standalone `Bullet3Backend`: `8.13–9.03×` scaling at `8T` (`~79,000× RT`).
+#### Locked `dst_native_v1` Contract, Test Matrices & Measured Performance (`205a634`)
+- Contract ([RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md)): `obs[2313]` (`self[73]` + `inv[32,32]` + `ent[32,32]` + `rec[24,8]`), `ids[120]` (`klei_hash` `u32`), `masks[2250]` (`u8`), 9 native verbs (`0=NONE`, `1=WORLD_PRIMARY`, `2=WORLD_SECONDARY`, `3=INV_EQUIP`, `4=INV_USE`, `5=INV_DROP`, `6=INV_APPLY_INV`, `7=INV_APPLY_WORLD`, `8=CRAFT`), 52-byte `DstPoolObsSpec`, 8 core `dst_pool_*` C-ABI symbols + 4 additive exports (`dst_pool_create_real_lua`, `dst_pool_create_with_config`, `dst_pool_priv_spec`, `dst_pool_priv_ptr`).
+- Verification matrices (`--offline`, 0 clippy code warnings; Cargo retains 2 pre-existing unused-dependency manifest warnings in `dst-physics`):
+  - Default LuaJIT 2.1 workspace: **`287+` tests passing** (`dst-rl 102+`, `dst-world 36`, `dst-lua 29`, `dst-sim 18`, `dst-replay 39`, `dst-viewer 19`, plus `roster_parity` `17/17` offline & real Steam); Bullet3 (`-p dst-physics -p dst-sim --features bullet3`): **`45/45` passed**; PUC Lua 5.1.5 (`--no-default-features --features lua51`): **`42/42` passed**; `dst-sim-cli truth-gate`: **`8/8` PASSED**.
+  - Python `sim/native_train/` (`python3 -W error` & `python3 -O -W error`, `numpy 2.5.5`, `torch 2.16.0`): **`40/40` tests passing**, `$0` Adversarial Truth Gate **`6/6` PASSED**, brute-force 9-verb entropy (`max_diff <= 1.62e-7`), actor privileged-isolation delta `0.0`, all 15 post-GRU linear heads verified FP32 under BF16 autocast.
+  - Review lineage: 22-round core review (`118/118`), `load-save` hardening (`20/20`), 7-round `dst_native_v1` review (`69/69` incl. `F-065`..`F-069`), plus Stage 1–4 mixed multi-model reviews (Codex Astra 6.3 Med R1–R4 `PASS`, Grok 4.7 High R1–R2 `PASS`, Gemini Neon XHigh R1–R2 `PASS`).
+- **Measured Stage 1 `profile-step` Single-Core Speedup (Release, real Build `768999` Lua, offline anim fixtures, seed 42, median of 15 paired runs, µs / 15 Hz decision):**
+  - Overworld: `3322.18 -> 255.49 µs` (`301.0 -> 3,914.1` steps/s, **`13.0×`**)
+  - Spider: `3605.44 -> 446.77 µs` (`277.4 -> 2,238.3` steps/s, **`8.1×`**)
+  - Caves: `3364.97 -> 283.91 µs` (`297.2 -> 3,522.2` steps/s, **`11.9×`**)
+  - Guardian: `3672.46 -> 423.60 µs` (`272.3 -> 2,360.7` steps/s, **`8.7×`**)
+  - Real Steam-animation paired runs showed **`4.79×–14.71×`** speedups; **3,153/3,153** same-state observations matched bit-for-bit across original and optimized extractors.
+- **Measured Stage 2 Multi-Process `MpSimPool` Scaling on M5 Max (4 envs/worker, Spider Combat, 2×30 Hz ticks, 128 warmup + 700 measured batches, 15 Hz decisions/s):**
+  - In-process (`4` envs): `1,487.88` flat / `1,491.83` +critic / `1,413.24` `train.bin`+critic
+  - `W=1` (`4` envs): `1,519.44` / `1,484.86` / `1,439.96`
+  - `W=4` (`16` envs): `5,268.20` / `5,387.36` / `5,136.78`
+  - `W=8` (`32` envs): `8,577.90` / `8,524.79` / `8,087.89`
+  - `W=12` (`48` envs): `11,581.34` / `11,405.71` / `10,576.69`
+  - `W=16` (`64` envs): **`14,282.35`** flat / **`13,872.18`** +critic / **`13,258.76`** `train.bin`+critic (**`9.38×`** in-process; warm arena swap mean `1.035–1.832 ms`, p95 `<= 2.70 ms`).
+  - *Platform caveat:* Apple Silicon workers switch LuaJIT to interpreter mode after startup to avoid measured trace-allocation stalls (yielding steady `9.38×` scaling, below earlier optimistic JIT-on projections). Linux worker lifecycle compiles cleanly but has not yet been executed on a Linux host.
 
 ### 2.2 Pure MapUNet v3 Cutover (`9a7db86`, See [MAP_UNET.md](MAP_UNET.md))
 - Local v3 checkpoints (`format_version = 3`, `taxonomy_hash = f45853067b132027`, `pad_size = 512`, gitignored in `.local/map_model/v3/`):
@@ -93,37 +119,22 @@ Documented in [LIVE_DST_MEASUREMENTS.md](../sim/dst-rust-sim/docs/research/LIVE_
 
 ---
 
-## 3. Next-Stage Engineering Plans (4 Preparation Pillars)
+## 3. Architecture & Implementation Reference (4 Pillars — Landed vs Remaining)
 
 ### Pillar 1: Hydrating Entities Beyond the Initial 26 Prefabs & FFI Extraction Batching
 
-#### A. Current 26-Prefab Gate & Host-Hook Gap Matrix
-Full-Lua `SpawnPrefab` hydration is currently gated by `is_full_hydration_prefab` (`sim/dst-rust-sim/crates/dst-sim/src/simulation.rs:158-188`) and `RoiCrop` / `<= 256` / `76.8u` active radius (`simulation.rs:1245-1363`). Non-whitelisted prefabs become inert stubs (no `AddNetwork`, no `AnimState`, invisible to `ZeroCheatView`).
+#### A. Hydration Roster (113 Prefabs + 12 Child FX Landed; Deferred World-Driver & Save-Persistence Items)
+Full-Lua `SpawnPrefab` hydration was expanded from 26 -> **113 prefabs + 12 child FX** (`bc1550e`..`5e189ae`), verified across 17/17 `roster_parity` tests on both synthetic and real Steam animation catalogs. All 6 P0 items + `GroundCreep` clamp + `LightWatcher` initial `in_light` + `playerspawner`/`drownable` cave-chasm teleport are **LANDED**; two P1 items remain deferred for full multi-day survival / live-save resumption:
 
-In-memory inspection of Build `768999` `.local/scripts.zip` across the 58-prefab target Overworld + Caves combat/survival roster surfaced these exact blockers:
+| Priority | Status | Gap / Blocker | Exact Location | Affected Prefabs / Scope | Resolution / Next Action |
+|---|---|---|---|---|---|
+| **P0** | **LANDED** | `PREFAB_FILE_ALIASES`, `berries = "veggies"`, `precipitationrate = 0`, `uniqueprefabids`, 4 brain behaviours, `AnimState` hat methods, stock skin registry, offline anim fixtures | `dst-sim/src/bootstrap.rs`, `dst-lua/src/proxies/anim.rs`, `dst-rl/src/sim_bridge.rs` | All 113 target Overworld + Caves prefabs & 12 child FX | Verified `17/17` in `crates/dst-rl/tests/roster_parity.rs` (synthetic + real Steam anims). |
+| **P1** | **LANDED** | `GroundCreep::set_circle_radius` clamp, `LightWatcher::new` initial `in_light`, `playerspawner` + `drownable` cave-chasm teleport | `dst-world/src/ground_creep.rs`, `dst-world/src/light.rs`, `dst-sim/src/bootstrap.rs`, `dst-rl/src/real_lua_env.rs` | `spiderden`, `dropperweb`, Caves darkness, chasm void falls | Verified in unit + real-Lua `WORLD_TILES.INVALID` void-fall regression (`13cde91`, `205a634`). |
+| **P1** | **OPEN** | Dynamic `world.net` drivers (`clock`, `seasons`, `nightmareclock`, `weather`, `caveweather`) | `dst-sim/src/bootstrap.rs` | Multi-day nightmare cycles (`crawlingnightmare`/`monkey`), diurnal sleep (`tallbird`/`beefalo`/`bunnyman`), full-moon `werebeast`, acid rain | Attach shard-appropriate `world.net` components for full-survival / dynamic-clock scenarios (LuaJIT `LJ_MAX_UPVAL=120` already supports `weather.lua`). |
+| **P1** | **OPEN** | Full save persistence (`SpawnSaveRecord` / `SetPersistData` / `LoadPostPass`) | `dst-world/src/dst_save.rs`, `dst-sim/src/simulation.rs` | Saved entity component state, `herdmember`<->`herd`, `homeseeker`<->`childspawner`, `entitytracker`, container contents, player `UserSession` inventory/vitals | Retain per-entity `data_lua`/`scenario` in `HydratedEntity` and wire DST's 2-pass `POPULATING = true` -> `SetPersistData` -> `LoadPostPass` sequence (with ROI dependency closure). |
 
-| Priority | Gap / Blocker | Exact Location | Affected Target Prefabs | Fix |
-|---|---|---|---|---|
-| **P0** | Incomplete `PREFAB_FILE_ALIASES` & wrong `berries = "berries"` | `dst-sim/src/bootstrap.rs:732-812` | 23+ multi-prefab factories & child FX (`shadowcreature`, `nightmarecreature`, `rook`/`bishop`/`knight`, `spider`, `bee`, `hats`, `amulet`, `armor_marble`, `preparedfoods` [`perogies`, `trailmix`], `mushrooms` [`blue_cap`], `veggies` [`berries`], `treasurechest` [`minotaurchest`], `slurper`, `bishop_charge`, shadow/combat FX) | Fix `berries = "veggies"` and populate complete deterministic prefab->file aliases for all roster & child FX prefabs. |
-| **P0** | `TheWorld.state.precipitationrate` is `nil` | `dst-sim/src/bootstrap.rs:1085-1115` | `torch`, `campfire`, `firepit`, `burnable`, `perishable` (unguarded `1.8 * precipitationrate` arithmetic crash) | Initialize `precipitationrate = 0`, `iswet = false`, `iscave = is_caves`, `startrain = false`, `stopday = false`. |
-| **P0** | `TheWorld.components.uniqueprefabids` missing | `dst-sim/src/bootstrap.rs:1079-1122` | `beefalo` (`components/uniqueid.lua:5` unguarded deref) | Attach `world:AddComponent("uniqueprefabids")` at bootstrap. |
-| **P0** | 4 unpreloaded global Brain behaviours (`strict.lua`) | `dst-sim/src/bootstrap.rs:952-966` | `pigman`, `bunnyman`, `beefalo`, `bat`, `killerbee` (`ChattyNode`, `AvoidElectricFence`, `MinPeriod`, `FindFlower`) | Preload `behaviours/{chattynode,avoidelectricfence,minperiod,findflower}` at bootstrap. |
-| **P0** | Missing `AnimState` hat methods | `dst-lua/src/proxies/anim.rs:640-697` | Full-helm & skinned hats (`UseHeadHatExchange`, `OverrideSkinSymbol`) | Add zero-FFI no-op entries in `register_anim_state`. |
-| **P0** | Synthetic offline `AnimCatalog` (~45 banks) | `dst-rl/src/sim_bridge.rs:2415-2694` | New roster prefabs when `DST_DATA_DIR` is unset (`step_animations` hard-errors on `MissingAnimation`) | Require real `DST_DATA_DIR` for full-roster runs and expand offline synthetic bank fixtures for unit tests. |
-| **P1** | `GroundCreep::set_circle_radius` clamp bug | `dst-world/src/ground_creep.rs:88` | `spiderden`, `dropperweb` creep radius clamping (`radius.min(self.max_radius.max(radius))` never clamps) | Fix to `radius.clamp(0.0, self.max_radius)`. |
-| **P1** | `LightWatcher::new` defaults `in_light = true` | `dst-world/src/light.rs:124-137` | Spurious tick-1 `enterdark` on Caves spawns | Initialize `in_light` from `get_light_at_point(pos) >= light_thresh`. |
-| **P1** | Dynamic `world.net` drivers (`clock`, `seasons`, `nightmareclock`, `weather`, `caveweather`) | `dst-sim/src/bootstrap.rs:1054-1056` | Nightmare phase transitions (`crawlingnightmare`/`monkey`), diurnal sleep (`tallbird`/`beefalo`/`bunnyman`), full-moon `werebeast`, acid rain (`acidinfusible`) | Attach shard-appropriate `world.net` components for full-survival / dynamic-clock scenarios (LuaJIT `LJ_MAX_UPVAL=120` already supports `weather.lua`). |
-| **P1** | Full save persistence (`SpawnSaveRecord` / `SetPersistData` / `LoadPostPass`) | `dst-world/src/dst_save.rs:130-137`, `dst-sim/src/simulation.rs:367-391` | Saved entity component state, `herdmember`<->`herd`, `homeseeker`<->`childspawner`, `entitytracker`, container contents, player `UserSession` inventory/vitals | Retain per-entity `data_lua`/`scenario` in `HydratedEntity` and wire DST's 2-pass `POPULATING = true` -> `SetPersistData` -> `LoadPostPass` sequence (with ROI dependency closure). |
-
-#### B. Real-Lua 15 Hz Step Loop FFI Batching
-Current `extract_native_zero_cheat_view` (`sim_bridge.rs:483-1517`) + `dispatch_rpc_now` (`simulation.rs:644-995`) performs **5–6 full Lua `lua.load(...)` chunk recompilations** and **~4,000–14,000 Lua<->Rust FFI crossings per 15 Hz step**, rebuilds `CRAFTING_FILTERS` across all `969` `AllRecipes` every tick, invokes extraction on both sub-ticks of `ticks_per_step = 2` even when `obs_delay_ticks == 0`, and scans all `W×H` map tiles (`181,476` on 426²) in `collect_fog_gated_map_state` (`sim_bridge.rs:1895-1907`).
-
-**Batched 1-Call Architecture (bit-exact `dst_native_v1` parity):**
-1. Pre-compile and cache 1 unified `_DST_RL_EXTRACT` Lua function + 9 cached RPC dispatch closures once at `Simulation` boot (`0` `lua.load` compiles/step).
-2. Precompute `RECIPE_CAT_BITS[name]` and dense `MENU_RECIPES[]` once after `recipes.lua` loads (zero `CRAFTING_FILTERS` rebuilds, zero `pcall(function()...end)` closure allocations).
-3. Shift all fuel/repair/drop/nightvision/machine tag queries out of Lua into Rust O(1) pre-interned `TagId` checks on `EntityRecord.tags` (`0` FFI calls, `0` `format!()` allocations).
-4. Merge Chunk 1 (player/inv/recipes) + Chunk 2 (`aggro_set` for pre-filtered 34u `_combat` GUIDs) into ONE Lua call writing directly into a reusable Rust scratch sink.
-5. Extract once per 15 Hz step when `obs_delay_ticks == 0` (keeping pure-Rust `LightWatcher` darkness ticking every 30 Hz tick) and gate `collect_fog_gated_map_state` behind `include_fog_tiles: bool` (`false` in RL training, `true` in `mapunet-trial`).
+#### B. Real-Lua 15 Hz Step Loop FFI Batching (**LANDED** in `2986471`)
+Pre-compiled cached Lua extraction (`_DST_RL_EXTRACT`) + 9 cached RPC dispatch closures + once-at-boot recipe/category tables + Rust O(1) pre-interned `TagId` queries + single-extraction-per-step (`obs_delay_ticks == 0`) + gated `include_fog_tiles` eliminated per-tick `lua.load` churn, delivering **8.1×–13.0×** offline (**4.79×–14.71×** real Steam) single-core speedups with **3,153/3,153** bit-exact observation parity.
 
 ---
 
@@ -136,27 +147,24 @@ Before deprecating `sim/dst-combat-sim` (`combat_v2`, 86 active scenarios, 43 sp
    - **Chasms & Pan Flute economy:** Never void-swing or waste Pan Flute on unreachable chasm mobs, immune mobs (`frankenpig`, shadows), or lone safe mobs; enforce `> 5.2u` cast spacing (avoid hitstun cancel).
    - **Equipment/slot & carried-only refuel:** Mid-fight `molehat <-> footballhat`, `minerhat`, `yellowamulet <-> armorwood/armormarble/backpack`, stale `< 50%` Ham Bat swap, carried/worn-only `InvApplyInv` refueling (no ground-fuel leaks), Slurper head-latch strip & knocked-off helmet recovery.
    - **Hazards, darkness & multi-mob tactics:** `dropperweb` (`r = 5.0u`), `tentacle`/`bigshadowtentacle` (`r = 4.0u`), localized dark pockets & `< 15%` torch stub discipline (never self-cancel `CRAFT`), `> 5.2u` quick-heal spacing, `beefalo_pair[axe]` real `6.0 u/s` herd split, `rook`/`rook_nightmare` spacing (`AGENTS.md`), `depthworm_wave` focus-fire, `tallbird_night` carried-lantern recovery.
-2. **25 Canonical Parameterized Scenarios** (collapsing 86 redundant legacy scenarios + AG without losing coverage):
-   - **6 Surface (`ow_*`):** `ow_spider_skirmish`, `ow_tallbird_night`, `ow_beefalo_pair_day_night`, `ow_pig_hound_pack`, `ow_clockwork_rook_interference`, `ow_swamp_goat_coast_misc`.
+2. **25 Canonical Parameterized Scenarios (LANDED in `dst-rl/src/real_lua_env.rs`):**
+   - **4 Base (`overworld_survival`, `spider_combat`, `caves_survival`, `ancient_guardian`)** + **6 Surface (`ow_*`):** `ow_spider_skirmish`, `ow_tallbird_night`, `ow_beefalo_pair_day_night`, `ow_pig_hound_pack`, `ow_clockwork_rook_interference`, `ow_swamp_goat_coast_misc`.
    - **8 Caves (`cv_*`):** `cv_shadow_nightmare_mastery`, `cv_ruins_clockwork_chasm`, `cv_cave_spiders_webs_dark`, `cv_depthworm_wave`, `cv_monkey_panflute_econ`, `cv_slurper_frog_gear_recovery`, `cv_bunnyman_bat_slurtle`, `cv_dark_ruins_escape`.
    - **4 Cross-Shard Lifecycle (`lc_*`):** `lc_midfight_equip_refuel`, `lc_midfight_heal_craft`, `lc_tentacle_hazard_kite`, `lc_wanted_loot_scavenge`.
-   - **2 Survival (`surv_*`) + 1 Deferred Boss:** `surv_overworld_opening`, `surv_caves_ruins`, `boss_ancient_guardian` (deferred until Overworld/Caves mob RL lands).
+   - **2 Survival (`surv_*`) + 1 Deferred Boss:** `surv_overworld_opening`, `surv_caves_ruins`, `boss_ancient_guardian` (deferred until Overworld/Caves mob RL sweeps land).
    - *`EngageTarget` mapping without changing `obs[2313]`:* place the designated target's `(x, z)` in `TaskConditioning.waypoint` (`self_obs[45..49]`) under `TaskMode::FightClear`.
-3. **4 `DSTCA001` / `.npz` Geometry Hydration Gaps to Close:**
-   - Wire `SubtileArenaMask.road_grid` into `RoadManager::is_on_road` (`arena_bin.rs:299` currently drops roads, losing 1.3× road speed).
-   - Wire `SubtileArenaMask.web_grid` into `GroundCreep::on_creep` & `compute_web8` (beyond `CreepCircle`s).
-   - Preserve all `SpawnRec` (`role=0..3`) and `archetype` on `LoadedWorld` (`arena_bin.rs:359-366`).
-   - Validate `.npz` taxonomy hash (`3ad1b680272899b5` v2 vs `f45853067b132027` v3) explicitly on load (`npz.rs:21`).
-4. **Lag-Comp-OFF RTT & Horizon Parity:**
-   - Replace hardcoded `max_episode_steps = 900` (`60s`) & zero-RTT default in `c_abi.rs:144-152` with configurable per-scenario horizons (`45–260s`, `900s` for AG) and randomized Lag-Comp-OFF RTT covering both local loopback (`55 ± 30 ms` `[25..85 ms]`) and WAN (`180 ± 45 ms` `[120..260 ms]`).
-5. **Zero-Cheat Asymmetric Privileged Critic Side-Channel (`priv_obs[528]`):**
-   - Strictly additive (never modifies locked `obs[2313]`/`ids[120]`/`masks[2250]` or 52-byte `DstPoolObsSpec`): `priv_global[16]` (Charlie timer/target, unquantized vitals, episode RTT, pending RPCs, time rem, wave counters, archetype) + `priv_ent[32, 16]` (hidden HP %, max HP, attack CD, windup/recovery, chase timer, leash, burn/sleep, armor DR, true ground fuel, Pan Flute immunity, brain state, goal/loot bit).
-   - Exposed via `dst_pool_priv_spec` + `dst_pool_priv_ptr` (returns `NULL` whenever disabled on eval/live pools). Actor module never accepts `priv_obs`; checkpoints split `actor_state_dict`, `critic_state_dict`, and `aux_state_dict`.
-6. **PyTorch Trainer (`sim/native_train/`):**
-   - Actor: `d=256`, 4–6 layers Pre-RMSNorm + SwiGLU + QK-Norm + circular Conv1d (`clr8`/`light8`/`web8`) + pairwise 2D relative spatial bias + fused `nn.GRU` with `_run_gru_with_resets` (`rollout_len=128`, `bptt_len=64`) + §7.2 exact `float64` chain-rule joint `log_prob`/`entropy` + Gumbel-Max zero-CPU-sync sampling + survival verb bias floor (`-6.0`).
-   - Critic: Separate asymmetric privileged Critic + Two-Hot Symlog `HL-Gauss` (`K=51` bins) + optional training-only aux physics heads (`hp_frac`, `incoming_hit`, `windup_next`).
-   - Curriculum/Eval: Dual-level PFSP + arena-seed PLR over `train.bin` (`3,206` arenas) + `.npz` `RoiCrop(64u)`, continuous validation on `val.bin` (`673` arenas), 4-Table Behavior Runner gates (`action_ok >= 99%`, `0%` takeover, `0` buried verbs, Standoff 32/32), **LOCKED ONE-SHOT `test.bin` (`673` arenas)** strictly for final local grading.
-   - Deprecation gate: retire `dst-combat-sim`/`combat_train` only after `sim/native_train/` passes Table 1–4 gates on `val.bin` + live Steam verification (Lag Comp OFF); retire `dst-ag-sim`/`train` after `boss_ancient_guardian` matches World 7 Day 9.74 parity.
+3. **4 `DSTCA001` / `.npz` Geometry Hydration Gaps — CLOSED (`bc1550e`, `b9bca1f`):**
+   - `SubtileArenaMask.road_grid` wired into `RoadManager::is_on_road` (verified 1.3× road speed).
+   - `SubtileArenaMask.web_grid` wired into `GroundCreep::on_creep` & `compute_web8`.
+   - `SpawnRec` (`role=0..3`) and `archetype` preserved on `LoadedWorld`, with strict passable/obstacle-cleared player anchor selection and per-record `rec.split == bank.split` validation.
+   - `.npz` taxonomy hash (`3ad1b680272899b5` v2 vs `f45853067b132027` v3) validated explicitly on load.
+4. **Lag-Comp-OFF RTT & Horizon Parity — LANDED (`8648e66`, `3230810`, `cf43521`):**
+   - Configurable per-scenario horizons (`45–260s`, `900s` for AG) and randomized Lag-Comp-OFF RTT (`rtt_mean_ms`, `rtt_jitter_ms`) wired through `dst_pool_create_with_config`.
+5. **Zero-Cheat Asymmetric Privileged Critic Side-Channel (`priv_obs[528]`) — LANDED (`8648e66`, `85c2c20`):**
+   - Strictly additive (never modifies locked `obs[2313]`/`ids[120]`/`masks[2250]` or 52-byte `DstPoolObsSpec`): `priv_global[16]` + `priv_ent[32, 16]`, exposed via `dst_pool_priv_spec` + `dst_pool_priv_ptr` (`NULL` when disabled on eval/live pools). Actor never accepts `priv_obs`; checkpoints split `actor_state_dict`, `critic_state_dict`, and `aux_state_dict`.
+6. **PyTorch Trainer (`sim/native_train/`) — LANDED (`85c2c20`, `cf43521`), Multi-Million-Step Sweep Pending:**
+   - Implemented Actor (SwiGLU + QK-Norm + circular Conv1d + pairwise 2D relative spatial bias + fused reset-span `nn.GRU` + FP32 post-GRU heads + §7.2 `float64` chain-rule 9-verb entropy + Gumbel-Max sampling), Asymmetric Privileged `HL-Gauss` Critic + aux physics heads, bounded PFSP/PLR (`<= 4096` seeds/scenario) over `train.bin` (`3,206` arenas), continuous validation on `val.bin` (`673` arenas), `$0` Truth Gate, and 4-Table Behavior Runner. **LOCKED ONE-SHOT `test.bin` (`673` arenas)** remains untouched strictly for final local grading.
+   - Deprecation gate (still OPEN): retire `dst-combat-sim`/`combat_train` only after `sim/native_train/` passes full Table 1–4 gates across the entire Overworld/Caves combat roster on `val.bin` + live Steam verification (Lag Comp OFF); retire `dst-ag-sim`/`train` after `boss_ancient_guardian` matches World 7 Day 9.74 parity.
 
 ---
 
@@ -169,40 +177,32 @@ Binary inspection (`nm -u`, `otool`, `sim_bench` disassembly) and `dst-luajit-sr
 3. **`mlua 0.10.5` routes 100% of Lua heap allocations through system `malloc`:** Under `LJ_GC64=1`, `RawLua::new` passes `mlua::memory::ALLOCATOR` -> `std::alloc::System`, funneling all `~31–40 MiB/VM` Lua allocations & GC churn into global `libmalloc` magazine locks (macOS) / `ptmalloc2` arenas (Linux).
 4. **Thread-safety rule:** `Simulation` is `!Send`/`!Sync` (`Rc<RefCell<HostState>>`, no `mlua/send`). Never migrate Lua VMs across Rayon work-stealing queues; any multi-thread worker must pin 1 VM per OS thread.
 
-#### Cross-Platform Multi-Process Zero-Copy `MpSimPool` Architecture (Zero New External Crates)
+#### Cross-Platform Multi-Process Zero-Copy `MpSimPool` Architecture (**LANDED** in `8648e66`, `b9bca1f`)
 Uses only `std` + `libc 0.2.192` (already locked in `Cargo.lock` for 100% `--offline` builds):
 
-- **Topology:** **`W = 12–16` processes × `T = 1` thread** on macOS ARM64 (M5 Max 18c/36G) and **`W = P` processes × `T = 1` thread** on Linux x86_64/ARM64 (Colab/Modal/CUDA) and Windows x86_64 (RTX 3070). Each worker process gets an independent `vm_map_lock`, `pmap` (zero cross-process TLB shootdowns), `±62 MiB` mcode space, `libunwind` lock, and `libmalloc` arenas.
+- **Topology:** **`W = 12–16` processes × `T = 1` thread** on macOS ARM64 (M5 Max 18c/36G) and **`W = P` processes × `T = 1` thread** on Linux x86_64/ARM64 (Colab/Modal/CUDA). Each worker process gets an independent `vm_map_lock`, `pmap`, `±62 MiB` mcode space, `libunwind` lock, and `libmalloc` arenas. Apple Silicon workers disable LuaJIT JIT compilation after startup to prevent measured trace-allocation stalls.
 - **Zero-Copy `MAP_SHARED` `mmap` Layout (`ShmRegion`, 64 B array / 128 B cache-line aligned):**
   - Backing `0600` file in `/dev/shm` (Linux, fallback `$TMPDIR`) or `$TMPDIR` (macOS), unlinked immediately after all `W` workers attach & ack `READY` (automatic kernel reclamation on `SIGKILL`, zero leaked files).
-  - Contiguous `[N, 2313]` `obs`, `[N, 120]` `ids`, `[N, 2250]` `masks`, `[N, 4]` `actions`, `[N]` `rewards`/`dones`, plus optional `[N, 528]` `priv_obs` (`12.0 KiB/env` base + `2.1 KiB/env` critic -> only `~3.5 MiB` SHM at `N = 256`).
-  - Coordinator shares a single read-only `MAP_SHARED` flat `ScriptsArchive` (`~51 MiB` total physical RAM shared across all `W` workers instead of `~55 MiB × W` duplicated heap).
-- **Synchronization & Crash Safety:** Per-worker anonymous OS pipes (`cmd_pipe` -> stdin, `ack_pipe` <- stdout) exchanging 8-byte atomic `CmdMsg`/`AckMsg` (`~20–40 µs` RTT across `W=16` vs `~0.8–1.6 ms` batched step = `< 2.5%` IPC overhead, zero idle CPU spin during GPU updates, immediate EOF crash detection + Linux `PR_SET_PDEATHSIG`).
-- **Memory & Throughput Projections (15 Hz Real-Lua Steps/s = 2×30 Hz ticks, after 1-call cached Lua extraction):**
+  - Contiguous `[N, 2313]` `obs`, `[N, 120]` `ids`, `[N, 2250]` `masks`, `[N, 4]` `actions`, `[N]` `rewards`/`dones`, plus optional `[N, 528]` `priv_obs` (`12.0 KiB/env` base + `2.1 KiB/env` critic -> `~3.5 MiB` SHM at `N = 256`).
+  - Coordinator shares a single read-only `MAP_SHARED` flat `ScriptsArchive` (`~51 MiB` total physical RAM shared across all `W` workers).
+- **Synchronization & Crash Safety:** Per-worker anonymous OS pipes (`cmd_pipe` -> stdin, `ack_pipe` <- stdout) exchanging 8-byte atomic `CmdMsg`/`AckMsg` (zero idle CPU spin during GPU updates, immediate EOF crash/parent-exit termination without thread-bound `PR_SET_PDEATHSIG` hazards; cross-thread pool creation/drop verified on macOS ARM64).
+- **Measured M5 Max vs Unverified Linux Projections (15 Hz Real-Lua Steps/s = 2×30 Hz ticks):**
 
-| Host Target | Pool Config (`W × E = N`) | Estimated Sim RSS (Shared RO Archive) | Projected 15 Hz Real-Lua Steps/s | Wall Time / 1M Steps |
-|---|---:|---:|---:|---:|
-| **Mac M5 Max (18c, 36 GiB)** | `16 × 4 = 64` / `16 × 8 = 128` | `~3.5 / 6.7 GiB` (`~4.4 / 8.6 GiB` RoiCrop) | **~58k–94k steps/s** (`3,870–6,270× RT`) | **~11–17 s** |
-| **Linux / Colab (8 vCPU, 16 GiB)** | `8 × 4 = 32` / `8 × 8 = 64` | `~1.8 / 3.4 GiB` | **~19k–27k steps/s** | ~37–53 s |
-| **Linux Cloud (32–64 vCPU, 64 GiB)** | `32 × 4 = 128` / `64 × 4 = 256` | `~6.9 / 13.6 GiB` | **~75k–203k steps/s** (`5,000–13,500× RT`) | **~5–13 s** |
+| Host Target | Pool Config (`W × E = N`) | Measurement Status | 15 Hz Real-Lua Steps/s (Spider / `train.bin`+critic) |
+|---|---:|---|---:|
+| **Mac M5 Max (18c, 36 GiB)** | `16 × 4 = 64` | **Measured (`db5eec9`)** | **`14,282.35`** flat / **`13,258.76`** `train.bin`+critic (**`9.38×`** in-process) |
+| **Linux / Colab (8 vCPU, 16 GiB)** | `8 × 4 = 32` / `8 × 8 = 64` | Unexecuted projection | ~10k–25k steps/s (depends on x86_64 JIT-on stability) |
+| **Linux Cloud (32–64 vCPU, 64 GiB)** | `32 × 4 = 128` / `64 × 4 = 256` | Unexecuted projection | ~40k–120k steps/s |
 
 ---
 
-### Pillar 4: Viewer Visibility (`dst-viewer`) for Operator Acceptance
+### Pillar 4: Viewer Visibility (`dst-viewer`) for Operator Acceptance (**LANDED** in `da22cca`, `76ecb12`, `3230810`, `b9bca1f`, `13cde91`)
 
-Audit of `dst-viewer` + `dst-replay` vs `sim/combat_viewer` and `sim/viewer` found a strong hardened loopback backend (`<1 ms` O(1)-chunk seeking, automated `diff_replays`, pure-Rust KTEX BC3 extraction) held back by concrete visibility gaps and active bugs:
-
-1. **Active Bugs to Fix Immediately (T1):**
-   - **Coordinate & facing inversion:** `dst-viewer` maps `+Z` downward and draws `(cos, +sin)` while DST `Transform:SetRotation(90)` moves along `-Z`. Unify `+Z` = UP (matching `combat_viewer`/`viewer` & `DSTCA001` compass) and fix forward vector sign.
-   - **Dead KTEX ground tiles & wrong `TILE_COLORS`:** `extract-assets` extracts `tiles/*.png` into `manifest.tiles`, but `buildStaticTerrainCache()` never draws them and mislabels `CARPET=11`/`CHECKER=12`/walls/ocean. Wire `CanvasPattern` tile rendering, chasm-edge rim highlights, 4u checker turf, web cross-hatch, and `optTopology` polygons.
-2. **Tier-0 Zero-Schema-Breakage `DSTRPL01` v2 Population (T2):**
-   - Keep `REPLAY_VERSION == 2` untouched (0 breakage to existing parity tests). Populate already-defined v2 fields currently left empty in `replay_bridge.rs`: `static_{obstacles,lights,webs}`, `PlayerSnap.{temperature,moisture,vis_radius,flags,inventory[3+15+14] with real pct,tags}`, `EntitySnap.{flags(TARGETING/BURNING/CAN_SEE/HAZARD/LOOT),slot,tags}`, `ReplayFrame.{rl_step,map_overlay}`, all 12 `EventKind` variants (`Kill`/`Craft`/`Pickup`/`RpcQueued`/`RpcDelivered`), and backward-compatible optional JSON metadata (`pass`, `checkpoint_step`, `arena_archetype`, `eval_metrics`, `telemetry_sidecar`).
-3. **Rich Entity & Player HUD Parity (T3–T4):**
-   - Port family silhouettes, obstacle shapes, hazard glyphs, and Legend drawer; add dashed crimson `TARGETING` (`is_aggroed`) aggro tethers, unified anim/SG state badges + progress arcs, AG/Rook/Bishop/Shadow/Tentacle telegraphs, `effect_radius` AoE rings (`dropperweb` 5u, `spiderden` 9u, `tentacle` 4u), `#slot` pills, and unmistakable `SIM GROUND TRUTH HP — HIDDEN FROM ACTOR` banner on Eval HP.
-   - Upgrade HUD with Temp/Wetness bars, sanity 15% tick, `player_flags` pills + Wilson armor durability arcs, compact numbered 3+15+14 inventory grid (KTEX icons + durability bars), active `rec_obs[24]` craftable recipe strip, Charlie `darkness_ticks` countdown bar + vignette, and both actor `NV` badge + operator `N` fullbright viewer toggle.
-4. **Tier-1 Optional `<stem>.rl.jsonl` Sidecar + Multi-Replay Operator Gallery (T5–T6):**
-   - Auto-discover `<stem>.rl.jsonl` beside `.dstreplay` (or `--telemetry`), serving `/api/telemetry_summary` and merging `rl_telemetry` into `/api/frame`: renders 8-way move compass (dimmed on buffered verbs), 9-verb mask chips + legal counts, `arg1`/`arg2` world/inventory target beams, 3-channel 20u `clr8`/`light8`/`web8` rays, `34.0u` vision circle (+ `5.0u` storm cap), Lag-Comp-OFF `pending_rpcs` ETA queue, and synchronized `reward`/`value`/`entropy` timeline sparkline.
-   - Add `dst-viewer serve --dir <replays_dir>` (sandboxed scan, `/api/replays`, hot-swap primary/diff via `/api/select`, PASS/FAIL/scenario/policy filters), `◀/▶` Event Jump buttons (`Hit`, `Kill/Death`, `Craft/Drop`, `RPC`, `Div`), `[`/`]` shortcuts, `16x` speed, trajectory trails, and Split Diff hover + delta strip.
+All 4 tiers of visibility upgrades landed without breaking `REPLAY_VERSION == 2`:
+1. **Coordinate/Facing & KTEX Ground Tiles (T1 — LANDED):** Unified `+Z` = UP, fixed native DST `rot_deg` `(cos θ, -sin θ)` forward vector, wired `CanvasPattern` KTEX ground textures (both static terrain and cumulative `tile_deltas` terraforming), fixed `TILE_COLORS`, added chasm rims, web cross-hatch, and `optTopology` polygons.
+2. **Tier-0 `DSTRPL01` v2 Population (T2 — LANDED):** Populated `static_{obstacles,lights,webs}`, `PlayerSnap.{temperature,moisture,vis_radius,flags,inventory[3+15+14] with real pct,tags}`, `EntitySnap.{flags(TARGETING/BURNING/CAN_SEE/HAZARD/LOOT),slot,tags}`, `ReplayFrame.{rl_step}`, `RpcDelivered`, and backward-compatible optional JSON metadata (`pass`, `checkpoint_step`, `arena_archetype`, `eval_metrics`, `telemetry_sidecar`).
+3. **Rich Entity & Player HUD Parity (T3–T4 — LANDED):** Added family silhouettes, obstacle shapes, hazard glyphs, Legend drawer, dashed crimson `TARGETING` aggro tethers, anim/SG progress arcs, telegraphs, `effect_radius` rings, `#slot` pills, `SIM GROUND TRUTH HP — HIDDEN FROM ACTOR` banner, Temp/Wetness (`p.moisture * 100`) bars, compact 3+15+14 inventory grid, `rec_obs[24]` recipe strip, Charlie countdown bar + vignette, and actor `NV` badge + operator `N` fullbright toggle.
+4. **Tier-1 `<stem>.rl.jsonl` Sidecar + Hardened `--dir` Gallery (T5–T6 — LANDED):** Auto-discovers bounded `<stem>.rl.jsonl` (64 MiB / 256 KiB line / 100k step caps) serving `/api/telemetry_summary` and merging `rl_telemetry` into `/api/frame` (8-way move compass, 9-verb mask chips, `arg1`/`arg2` target beams, `clr8`/`light8`/`web8` rays, `34.0u` vision ring, Lag-Comp-OFF `pending_rpcs`, sparkline). Hardened `--dir` gallery enforces loopback `Host`, same-origin `Origin` on `POST /api/select`, 16 MiB asset caps, CSP header, symlink/traversal rejection, `[`/`]` Event Jumps, `16x` speed, trails, and Split Diff hover + delta strip.
 
 ---
 
@@ -231,6 +231,7 @@ Audit of `dst-viewer` + `dst-replay` vs `sim/combat_viewer` and `sim/viewer` fou
 | 2026-12-20–27 | Clean-room Rust simulators (`dst-ag-sim`, `dst-combat-sim`), `GRU-256` AG RL (`rev 14`), `Constant Mind` Workshop bundle | `91c6b52`, `167396b`, `28c56ee` |
 | 2026-12-28 | Adapter `0.27.0` (`r8` dual-shard pure-Lua `15 Hz`), expedition recorder `0.28.0–0.28.1`, 3 human AG runs (`167k` frames) | `2bc07c4`, `886625f`, `9/11` live Surface wins |
 | 2026-12-29 | Pure MapUNet v3 cutover (`56` Surface / `42` Caves targets), merged 10-crate `sim/dst-rust-sim/` (`dst_native_v1` v1.0 Final, `222/222` tests, G1–G5 parity) | `9a7db86`, `9cb09cc`, `ac192d6` |
+| 2026-12-29 | Stage 1–4 `dst-rust-sim` + `sim/native_train/`: 113-prefab hydration, 1-call Lua FFI (`8–13×`), multi-process `MpSimPool` (`13.3k–14.3k` steps/s, `9.38×`), `dst-viewer` visibility/gallery upgrade, real-Lua Wilson Overworld (`Overall [PASS]`) & Caves v2 (`13/16` held-out wins, `0` deaths) models + 13 Steam-anim `val.bin` replays | `47515a1`..`205a634`, `.local/native_train/{overworld_reallua_v1,caves_reallua_v2,operator_replays}` |
 
 **Key Reference Documents:**
 - [sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md) — Locked `dst_native_v1` v1.0 Final contract, C-ABI, migration tables, live client spec, PyTorch reference.
