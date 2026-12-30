@@ -1,17 +1,17 @@
 # Unified Handoff & Next-Stage Plan: DST MCP + `dst-rust-sim` (`dst_native_v1`)
 
 > **Single authoritative handoff document** (collapsed from root `docs/HANDOFF.md` and `sim/dst-rust-sim/docs/HANDOFF.md` after merging the 10-crate full-game Rust DST simulator into `sim/dst-rust-sim/` at `9cb09cc`..`ac192d6`).
-> **Last updated:** December 29, 2026 (`main` post-Stage 1–4 at `205a634` + this update, DST Build `768999`).
+> **Last updated:** December 30, 2026 (`main` post-`dst_native_v1.1` realistic curriculum & 5-round Codex review gate at `d31b4af` + this update, DST Build `768999`).
 
 ---
 
-## 1. Current Focus & Landed Stage 1–4 Status
+## 1. Current Focus & Landed Stage 1–5 Status
 
-**Active Objective:** Train new **`dst_native_v1`** models on the real-Lua full-game Rust simulator (`sim/dst-rust-sim/`) against the locked [RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md) contract for **Wilson Overworld and Caves**, verified with upgraded `dst-viewer` operator acceptance replays and ready for operator review.
+**Active Objective:** Train realistic **`dst_native_v1.1`** Overworld and Caves combat/survival policies (`52`-scenario curriculum, randomized `T0_BARE`–`T4_RUINS` kits with ~22% `cane` in `T2+`, `TargetMobs` + `is_designated_target`, and zero-cheat Actor-Side Risk Advisor) on **`user@borg-pc-1` (WSL2 Ubuntu + NVIDIA RTX 3070 8 GiB, i9-9900K)** as the primary free driver, Colab L4 for burst compute, and Mac M5 Max for dev/test. Ancient Guardian (`boss_ancient_guardian`) training remains deferred until Overworld and Caves pass `val.bin`.
 
 Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam clients, `0` stale map-model servers). Pure MapUNet v3 + Adapter `0.29.0` live `r8` combat remain intact on `main`.
 
-### Landed Execution Milestones (`ac192d6..205a634`)
+### Landed Execution Milestones (`ac192d6..d31b4af`)
 
 1. **Stage 1 — Training-Sim Readiness Profile, Combat Roster Parity Gate & Round 7 Cleanup (`bc1550e`..`2986471`) — LANDED:**
    - Resolved all Round 7 waived items (`F-065`..`F-069`: RMB+LMB `GetInventoryActions` for equipped lantern `TURNON`/`TURNOFF`, crafted torch `17.0` dmg/`2.0` range, Stage 2a/2b timing clarity, `IsRiding`/`IsHeavyLifting` getter error propagation).
@@ -28,6 +28,13 @@ Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam cli
 4. **Stage 4 — `dst_native_v1` PyTorch PPO Trainer (`sim/native_train/`) & Initial Wilson Overworld + Caves Models (`85c2c20`, `cf43521`) — LANDED (Initial 524k Real-Lua Models Ready for Operator Review):**
    - Implemented `sim/native_train/` (9 files: zero-copy `python -O`-safe `DstNativePool`/`MultiScenarioPool`, SwiGLU + QK-Norm + pairwise 2D relative spatial bias + circular ray Conv1d Actor, fused reset-span GRU BPTT, FP32 post-GRU heads under BF16 autocast, §7.2 exact chain-rule 9-verb entropy — `float64` normalized log-probs on CPU/CUDA, saturated `float32` log-probs on Metal/MPS due to lack of `float64`, returning probabilities and entropy in `float32` — + Gumbel-Max sampling, structurally zero-cheat Asymmetric Privileged `HL-Gauss` Critic + aux physics heads, bounded PFSP/PLR curriculum, `$0` Adversarial Truth Gate, 4-Table Behavior Runner).
    - Trained real-Lua **Wilson Overworld** (`overworld_reallua_v1/best.pt`, `524k` steps, **`Overall [PASS]`** at 675-step / 45s validation horizon on `val.bin`) and warm-started **Wilson Caves v2** (`caves_reallua_v2/best.pt`, step `393k` of `524k`, `13/16` / `81.25%` held-out `val.bin` wins at 675-step / 45s horizon, `0` deaths, `caves_survival [PASS]`, `Overall [FAIL]` because `cv_*` tiers are `[UNRATED]`), and recorded 13 real-Steam-anim replays into `.local/native_train/operator_replays/`.
+5. **Stage 5 — `dst_native_v1.1` Realistic 52-Scenario Curriculum, Risk Advisor & Review Gate (`f5c2552`..`d31b4af`) — LANDED (Ready for WSL2 RTX 3070 Stage A Training):**
+   - Locked [TRAINING_CURRICULUM_AND_POLICY_SPEC.md](TRAINING_CURRICULUM_AND_POLICY_SPEC.md) and expanded full-Lua hydration by 9 prefabs (`otter`, `catcoon`, `merm`, `mushgnome`, `molebat`, `fissure`, `fissure_lower`, `nightmarelight`, `ruins_bat` -> **122 prefabs + 12 child FX**, `roster_parity` `17/17` offline & Steam).
+   - Upgraded contract to **`dst_native_v1.1`** (`schema_version = 2`, `obs[2346] = self[74] + inv[32,32] + ent[32,33] + rec[24,8]`, `TaskMode::TargetMobs = 4`, `ent_obs[..., 32] = is_designated_target`, additive `dst_pool_outcomes_ptr` + `dst_pool_step_damage_ptr` C-ABI exports, zero-cheat Actor-Side Risk Advisor head `p_win`/`p_death_5s`/`expected_dmg_5s` on `ctx.detach()` with isolated gradient clipping, and `dst-viewer` Risk Advisor HUD + sparkline + target ring).
+   - Built all **52 realistic scenarios** in `dst-rl/src/real_lua_env/roster.rs` (`26` Overworld `Stage A`/`B`, `22` Caves `Stage A`/`B`, `4` Base) with randomized `T0_BARE`–`T4_RUINS` kits (~22% walking `cane` in `T2+`, no free ground lanterns), mob stances/modifiers (`werepig`, `charged_goat`, `shadow_monkey`), Pan Flute / bystander / abandoned-gear / `< 50%` refuel economies, `StandGround` anchor+light victory, mid-episode `EvadeEscape` crisis switches, and exact analytic creep-free dropperweb detour layout validation across real `train.bin`/`val.bin` cave arenas.
+   - Upgraded `sim/native_train/` with `--stage stage_a|stage_b|full`, all 52 `TIER_TARGETS` & `SCENARIO_DURATIONS`, exact 150-tick (`5.0s`) Risk Advisor horizon scaling, `grad_accum_steps`, CUDA pinned H2D, and authoritative `pool.step_damage` grading across PPO and evaluation.
+   - Passed **5-round multi-agent Codex CLI (`gpt-6.3-astra`, medium) pre-delivery review** (`verdict: "pass"`, `20/20` findings `F-001`..`F-020` resolved, `0` open/reopened P0–P2): `dst-rl` `130/130`, `dst-viewer` `39/39`, Clippy (`-D warnings`) PASS, Python `-W error` & `-O -W error` `61/61`, `$0` Adversarial Truth Gate `6/6` (`actor_max_delta = 0.0`).
+   - Verified target training host **`user@borg-pc-1`** via SSH: WSL2 Linux (`6.18.58.1-microsoft-standard-WSL2 x86_64`), **NVIDIA GeForce RTX 3070 (8192 MiB, driver `621.01`)**, Intel Core i9-9900K (8c/16t), `15 GiB` WSL2 RAM (`13 GiB` avail), `420 GB` free disk, `rustc 1.92.0`, `cargo 1.92.0`, `Python 3.12.3`, Steam `scripts.zip` already mounted at `/mnt/c/Program Files (x86)/Steam/steamapps/common/Don't Starve Together/data/databundles/scripts.zip`, repo at `/home/user/Development/dst-mcp` (needs pull/sync + `.local/venv` CUDA PyTorch + `.local/combat_arenas/{train,val}.bin` before running the Linux x86_64 real-Lua throughput benchmark and Stage A training).
 
 ### Operator Replay Viewer & Trained Model Scorecards (Gitignored `.local/native_train/`)
 
@@ -234,9 +241,11 @@ All 4 tiers of visibility upgrades landed without breaking `REPLAY_VERSION == 2`
 | 2026-12-28 | Adapter `0.27.0` (`r8` dual-shard pure-Lua `15 Hz`), expedition recorder `0.28.0–0.28.1`, 3 human AG runs (`167k` frames) | `2bc07c4`, `886625f`, `9/11` live Surface wins |
 | 2026-12-29 | Pure MapUNet v3 cutover (`56` Surface / `42` Caves targets), merged 10-crate `sim/dst-rust-sim/` (`dst_native_v1` v1.0 Final, `222/222` tests, G1–G5 parity) | `9a7db86`, `9cb09cc`, `ac192d6` |
 | 2026-12-29 | Stage 1–4 `dst-rust-sim` + `sim/native_train/`: 113-prefab hydration, 1-call Lua FFI (`8–13×`), multi-process `MpSimPool` (`13.3k–14.3k` steps/s, `9.38×`), `dst-viewer` visibility/gallery upgrade, real-Lua Wilson Overworld (`Overall [PASS]` at 45s horizon) & Caves v2 (`13/16` held-out wins, `0` deaths, `Overall [FAIL]` due to `[UNRATED]` `cv_*` tiers) models + 13 Steam-anim `val.bin` replays | `47515a1`..`205a634`, `.local/native_train/{overworld_reallua_v1,caves_reallua_v2,operator_replays}` |
+| 2026-12-30 | Stage 5 `dst_native_v1.1` realistic curriculum (`52` scenarios, `122` prefabs, `obs[2346]`, `TargetMobs`, zero-cheat Risk Advisor + `dst-viewer` HUD/sparkline, `dst_pool_step_damage_ptr`, `grad_accum_steps`, CUDA pinned H2D, 5-round Codex CLI review `PASS` `20/20`, `user@borg-pc-1` WSL2 RTX 3070 verified) | `f5c2552`..`d31b4af`, `dst-rl 130/130`, `dst-viewer 39/39`, Python `61/61`, Truth Gate `6/6` |
 
 **Key Reference Documents:**
-- [sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md) — Locked `dst_native_v1` v1.0 Final contract, C-ABI, migration tables, live client spec, PyTorch reference.
+- [docs/TRAINING_CURRICULUM_AND_POLICY_SPEC.md](TRAINING_CURRICULUM_AND_POLICY_SPEC.md) — Approved `dst_native_v1.1` 52-scenario realistic combat curriculum, `T0–T4` kit tiers, Risk Advisor spec, and compute plan.
+- [sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md](../sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md) — Locked `dst_native_v1.1` contract (`obs[2346]`), C-ABI (`dst_pool_outcomes_ptr`, `dst_pool_step_damage_ptr`), migration tables, live client spec, PyTorch reference.
 - [sim/dst-rust-sim/docs/research/ARCHITECTURE_SPEC.md](../sim/dst-rust-sim/docs/research/ARCHITECTURE_SPEC.md) & [LIVE_DST_MEASUREMENTS.md](../sim/dst-rust-sim/docs/research/LIVE_DST_MEASUREMENTS.md) — Crate boundaries & authoritative Build `768999` server measurements.
 - [sim/dst-rust-sim/docs/FINDINGS.md](../sim/dst-rust-sim/docs/FINDINGS.md), [ARCHITECTURE.md](../sim/dst-rust-sim/docs/ARCHITECTURE.md), [VALIDATION.md](../sim/dst-rust-sim/docs/VALIDATION.md), [RUNTIME_PLAN.md](../sim/dst-rust-sim/docs/RUNTIME_PLAN.md).
 - [docs/MAP_UNET.md](MAP_UNET.md) — MapUNet v3 architecture, taxonomy, and inference service.
