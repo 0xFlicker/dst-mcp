@@ -691,6 +691,7 @@ async function refreshAll() {
       diffCkptB: state.ckptSelectGen.diffCkptB || 0,
     };
     const scSnap = state.scRunGen;
+    const selectSnap = state.selectRunGen;
     const needed = [...new Set([
       ...state.overlayIds,
       state.selectedRunId,
@@ -710,7 +711,7 @@ async function refreshAll() {
     });
     await syncAllCheckpointSelectors({ snapGens: ckptSnap, attempted, loadErrors });
     renderCharts();
-    if (state.scRunGen === scSnap) {
+    if (state.scRunGen === scSnap && state.selectRunGen === selectSnap) {
       const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
       const scErr = scRid && attempted.has(scRid) && loadErrors[scRid] ? loadErrors[scRid] : null;
       await loadScorecardEvals(Boolean(scRid && (state.detailByRun[scRid] || scErr)), scErr);

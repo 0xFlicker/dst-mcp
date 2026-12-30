@@ -1457,11 +1457,9 @@ class MonitorStore:
                             continue
                         if p.name in ("best.pt", "latest.pt"):
                             continue
-                        ref = f"checkpoints/{p.name}"
-                        try:
-                            _validate_upload_artifact_path(ref, allow_hub_namespaces=True)
-                        except ValueError:
+                        if "/" in p.name or "\\" in p.name or p.name in (".", "..") or ".." in p.name:
                             continue
+                        ref = f"local/{p.name}"
                         _add(ref, f"{p.name} (local)", "local")
 
             return options
@@ -1553,6 +1551,25 @@ class MonitorStore:
     def resolve_checkpoint_file(self, run_id: str, checkpoint_ref: str) -> Path:
         """Resolve checkpoint strictly from validated run artifacts or hub-owned trusted local imports."""
         art = self.run_artifact_dir(run_id).resolve()
+        if checkpoint_ref.startswith("local/"):
+            name = checkpoint_ref[len("local/"):]
+            if not name.endswith(".pt") or "/" in name or "\\" in name or name in (".", "..") or ".." in name:
+                raise ValueError(f"invalid local checkpoint_ref: {checkpoint_ref!r}")
+            with self._lock:
+                trusted = self._trusted_local_dirs.get(run_id)
+            if trusted:
+                try:
+                    base = Path(trusted).resolve()
+                except (OSError, RuntimeError):
+                    base = None
+                if base is not None:
+                    try:
+                        cand = (base / name).resolve()
+                    except (OSError, RuntimeError):
+                        cand = None
+                    if cand is not None and base in cand.parents and cand.is_file():
+                        return cand
+            raise FileNotFoundError(f"checkpoint {checkpoint_ref!r} not found for run {run_id}")
         if checkpoint_ref in ("best", "best.pt"):
             # Prefer checkpoints/best.pt, else most recent immutable checkpoints/best-step-*.pt.
             candidates = [art / "checkpoints" / "best.pt"]

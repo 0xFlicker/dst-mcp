@@ -1142,6 +1142,29 @@ global.fetch = (url, opts) => {
     throw new Error('background refreshAll discarded fresh runB checkpoints: ' + JSON.stringify(optionValuesOf(elements['recCkpt'])));
   }
 
+  // F-001 (fleet card): selectRun(runFleetB) during refreshAll() must NOT trigger a duplicate scorecard fetch!
+  state.selectedRunId = 'runFleetA';
+  state.overlayIds = new Set(['runFleetA']);
+  const fleetBBefore = fetchCounts['/monitor/api/runs/runFleetB'] || 0;
+  const pRefFleet = refreshAll();
+  resolveNext('/monitor/api/runs', { ok: true, json: async () => ({ runs: [
+    { run_id: 'runFleetA', run_key: 'runFleetA', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 10, total_steps: 100, update: 1, segment_count: 1, replay_count: 0 },
+    { run_id: 'runFleetB', run_key: 'runFleetB', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 20, total_steps: 100, update: 2, segment_count: 1, replay_count: 0 },
+  ] }) });
+  await new Promise(r => setTimeout(r, 0));
+  const pSelFleetB = selectRun('runFleetB');
+  resolveNext('/monitor/api/runs/runFleetA/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/runFleetA', { ok: true, json: async () => ({ run_key: 'runFleetA', evals: [], segments: [], checkpoint_options: [] }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/models', { ok: true, json: async () => ({ models: [] }) });
+  await pRefFleet;
+  resolveNext('/monitor/api/runs/runFleetB/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/runFleetB', { ok: true, json: async () => ({ run_key: 'runFleetB', evals: [], segments: [], checkpoint_options: [] }) });
+  await pSelFleetB;
+  if ((fetchCounts['/monitor/api/runs/runFleetB'] || 0) - fleetBBefore !== 1) {
+    throw new Error('background refreshAll issued duplicate fetch for fleet-selected runFleetB: ' + ((fetchCounts['/monitor/api/runs/runFleetB'] || 0) - fleetBBefore));
+  }
+
   // F-006: Uncached failing run triggers EXACTLY 1 metrics+detail request pair during refreshAll!
   delete state.detailByRun['runBad'];
   state.selectedRunId = 'runBad';
@@ -1268,9 +1291,13 @@ global.fetch = (url, opts) => {
             opt_vals = [o["value"] for o in det["checkpoint_options"]]
             self.assertEqual(opt_vals[:2], ["best.pt", "latest.pt"])
             self.assertIn(reg_rel, opt_vals)
-            self.assertIn("checkpoints/ckpt_u050.pt", opt_vals)
+            self.assertIn("local/ckpt_u050.pt", opt_vals)
             self.assertNotIn("checkpoints/archive/nested.pt", opt_vals)
             self.assertNotIn("checkpoints/escape.pt", opt_vals)
+            # F-012: Uploading a same-name artifact checkpoint keeps local/ckpt_u050.pt distinct!
+            self.store.store_artifact(rid_dd, "checkpoints/ckpt_u050.pt", b"ARTIFACT50")
+            self.assertEqual(self.store.resolve_checkpoint_file(rid_dd, "local/ckpt_u050.pt").read_bytes(), b"LOCAL50")
+            self.assertEqual(self.store.resolve_checkpoint_file(rid_dd, "checkpoints/ckpt_u050.pt").read_bytes(), b"ARTIFACT50")
             # F-009: Real eval labels include step AND nested overall.win_rate percentage!
             self.assertIn("step 12,288", opts_by_val["best.pt"])
             self.assertIn("75.0% win", opts_by_val["best.pt"])
