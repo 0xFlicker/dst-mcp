@@ -1759,3 +1759,38 @@ fn test_f027_map_explorer_cumulative_decompression_budget_enforced() {
         "F-027: expected cumulative 64 MiB session budget rejection on record 3, got: {err:?}"
     );
 }
+
+#[test]
+fn player_capsule_clears_perimeter_and_blocked_cell_corners() {
+    let mut bank = CombatArenaBank::from_bytes(&synthetic_dstca001()).unwrap();
+    let anchor = bank.spawns[0];
+    bank.spawns = [(-31.9, 0.0), (-0.1, 0.5), (-0.3, -0.3), (-0.4, -0.4)]
+        .into_iter()
+        .map(|(x, z)| dst_world::SpawnRec { x, z, ..anchor })
+        .collect();
+    let rec = &mut bank.arenas[0];
+    rec.spawn_cnt = bank.spawns.len() as u32;
+    rec.passable_grid[32] &= !(1 << 32);
+    assert_eq!(bank.player_spawn(&bank.arenas[0]).unwrap().x, -0.4);
+    bank.spawns[0].x = -31.5;
+    assert_eq!(bank.player_spawn(&bank.arenas[0]).unwrap().x, -31.5);
+}
+
+#[test]
+fn local_player_anchors() {
+    let Some(root) = std::env::var_os("DST_ARENA_DIR") else {
+        return;
+    };
+    for (file, count) in [("val.bin", 673), ("train.bin", 3206)] {
+        let bank = CombatArenaBank::open(&std::path::Path::new(&root).join(file)).unwrap();
+        assert_eq!(bank.arenas.len(), count);
+        let failed: Vec<_> = bank
+            .arenas
+            .iter()
+            .filter(|r| bank.player_spawn(r).is_err())
+            .map(|r| r.id)
+            .collect();
+        assert!(failed.is_empty(), "{file}: {failed:?}");
+        eprintln!("{file}: {count} clear spawns");
+    }
+}

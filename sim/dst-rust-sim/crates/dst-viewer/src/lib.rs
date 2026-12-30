@@ -65,6 +65,10 @@ mod tests {
     }
 
     fn generate_test_replay(path: &std::path::Path, x_shift: f32) {
+        generate_with_id(path, x_shift, None);
+    }
+
+    fn generate_with_id(path: &std::path::Path, x_shift: f32, id: Option<&str>) {
         let w = 16u16;
         let h = 16u16;
         let mut init_fog = vec![0u64; ((w as usize) * (h as usize)).div_ceil(64)];
@@ -78,6 +82,7 @@ mod tests {
             ..ReplayStaticWorld::default()
         };
         let meta = ReplayMetadata {
+            recording_id: id.map(str::to_owned),
             label: if x_shift == 0.0 { "ref_run" } else { "cand_run" }.to_string(),
             world_source: "unit_test".to_string(),
             shard: ReplayShard::Surface,
@@ -1126,13 +1131,13 @@ mod tests {
         let side = file.with_extension("rl.jsonl");
         std::fs::write(&side, r#"{"type":"header","schema":"dst_native_v1","rtt_ms":80,"obs_delay_ticks":2}
     {"tick":12,"step":6}
-    {"tick":4,"step":2,"reward":1.25,"cum_reward":2.5,"value":3.5,"entropy":0.5,"darkness_ticks":3,"verb":7,"move_dir":1,"arg1":3,"arg2":6,"pending_rpcs":[{"eta_ticks":2}],"recipes":[{"name":"torch","can_build":true}],"entities_obs":[{"slot":6,"effect_radius":4.5}],"clr8":[1.0]}"#).unwrap();
+    {"tick":4,"step":2,"reward":1.25,"cum_reward":2.5,"value":3.5,"entropy":0.5,"darkness_ticks":3,"verb":7,"move_dir":1,"arg1":3,"arg2":6,"pending_rpcs":[{"rpc":"MakeRecipeFromMenu","eta_ticks":2}],"recipes":[{"name":"torch","can_build":false,"pending_inv_gate":true}],"entities_obs":[{"slot":6,"effect_radius":4.5}],"clr8":[1.0]}"#).unwrap();
         let srv = ViewerServer::bind(cfg.clone()).unwrap();
         assert_eq!(
             get_json(&srv, "/api/meta")["telemetry_header"]["rtt_ms"],
             80.0
         );
-        let summary = get_json(&srv, "/api/telemetry_summary");
+        let summary = &get_json(&srv, "/api/telemetry_summary")["rows"];
         assert_eq!(
             summary[0],
             serde_json::json!({"tick":4,"step":2,"reward":1.25,"cum_reward":2.5,"value":3.5,"entropy":0.5,"darkness_ticks":3,"pending_rpc_cnt":1,"verb":7,"move_dir":1})
@@ -1146,7 +1151,12 @@ mod tests {
         let rl = &frame["rl_telemetry"];
         assert_eq!(rl["tick"], 4);
         assert_eq!(rl["entities_obs"][0]["effect_radius"], 4.5);
-        assert_eq!(rl["recipes"][0]["can_build"], true);
+        assert_eq!(rl["recipes"][0]["can_build"], false);
+        assert_eq!(rl["recipes"][0]["pending_inv_gate"], true);
+        assert_eq!(rl["pending_rpcs"][0]["rpc"], "MakeRecipeFromMenu");
+        let hud = include_str!("web/index.html");
+        assert!(hud.contains("r.rpc ?? r.kind"));
+        assert!(hud.contains("r?.pending_inv_gate ? 'blocked'"));
         assert_eq!(
             get_json(&srv, "/api/frame?tick=12")["rl_telemetry"]["step"],
             6
@@ -1218,7 +1228,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(dir.join("outside.dstreplay"), root.join("link.dstreplay")).unwrap();
         let srv = ViewerServer::bind_gallery(root.clone(), 0, None).unwrap();
-        let runs = get_json(&srv, "/api/replays");
+        let runs = &get_json(&srv, "/api/replays")["replays"];
         assert_eq!(runs.as_array().unwrap().len(), 2);
         assert_eq!(runs[0]["filename"], "a.dstreplay");
         assert_eq!(runs[0]["has_telemetry"], true);
@@ -1279,5 +1289,121 @@ mod tests {
         assert_eq!(parse_http_response(&raw).0, 200);
         handle.shutdown();
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_tab_cannot_mix_replays_after_another_client_selects() {
+        let root = unique_tmp("tabs");
+        std::fs::create_dir(&root).unwrap();
+        generate_test_replay(&root.join("a.dstreplay"), 0.0);
+        generate_test_replay(&root.join("b.dstreplay"), 1.0);
+        let srv = ViewerServer::bind_gallery(root.clone(), 0, None).unwrap();
+        let id = get_json(&srv, "/api/meta")["selection_id"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(id, 1);
+        let headers = "Host: localhost\r\nOrigin: http://localhost";
+        assert_eq!(select(&srv, "primary=b.dstreplay", headers), 200);
+        for route in [
+            "frame",
+            "terrain",
+            "summary",
+            "telemetry_summary",
+            "events",
+            "fog",
+            "map_overlay",
+        ] {
+            let (status, body) = dispatch_get(
+                &srv,
+                &format!("/api/{route}?tick=1&selection_id={id}"),
+                "localhost",
+            );
+            assert_eq!(status, 409, "{route}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                serde_json::json!({"error":"selection_changed","selection_id":2})
+            );
+        }
+        for route in ["meta", "replays", "telemetry_summary", "frame"] {
+            assert_eq!(
+                get_json(&srv, &format!("/api/{route}?tick=1&selection_id=2"))["selection_id"],
+                2
+            );
+        }
+        assert_eq!(select(&srv, "primary=b.dstreplay", headers), 200);
+        assert_eq!(get_json(&srv, "/api/meta")["selection_id"], 3);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sidecar_identity_matches_or_both_are_legacy() {
+        let root = unique_tmp("identity");
+        std::fs::create_dir(&root).unwrap();
+        for (i, (replay, side)) in [
+            (None, None),
+            (Some("a"), Some("a")),
+            (Some("a"), None),
+            (None, Some("b")),
+            (Some("a"), Some("b")),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = root.join(format!("{i}.dstreplay"));
+            generate_with_id(&path, 0.0, replay);
+            let mut header = serde_json::json!({"type":"header"});
+            if let Some(id) = side {
+                header["recording_id"] = id.into();
+            }
+            std::fs::write(
+                path.with_extension("rl.jsonl"),
+                format!("{header}\n{{\"tick\":1,\"step\":9}}"),
+            )
+            .unwrap();
+            let result = ViewerServer::bind(ViewerConfig {
+                replay_path: path,
+                diff_path: None,
+                assets_dir: None,
+                port: 0,
+            });
+            if replay == side {
+                assert_eq!(
+                    get_json(&result.unwrap(), "/api/frame?tick=1")["rl_telemetry"]["step"],
+                    9
+                );
+            } else {
+                assert!(result.err().unwrap().to_string().contains("recording_id"));
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manifest_rejects_nonregular_files_and_symlinks() {
+        let root = unique_tmp("manifest");
+        let assets = root.join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        generate_test_replay(&root.join("a.dstreplay"), 0.0);
+        let srv = ViewerServer::bind_gallery(root.clone(), 0, Some(assets.clone())).unwrap();
+        let manifest = assets.join("manifest.json");
+        let rejected = || {
+            for path in ["/api/assets/manifest", "/assets/manifest.json"] {
+                assert_eq!(dispatch_get(&srv, path, "localhost").0, 403);
+            }
+            assert_eq!(get_json(&srv, "/api/meta")["assets_available"], false);
+        };
+        std::fs::create_dir(&manifest).unwrap();
+        rejected();
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&manifest).unwrap();
+            for target in [root.join("outside.json"), assets.join("inside.json")] {
+                std::fs::write(&target, "{}").unwrap();
+                std::os::unix::fs::symlink(target, &manifest).unwrap();
+                rejected();
+                std::fs::remove_file(&manifest).unwrap();
+            }
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

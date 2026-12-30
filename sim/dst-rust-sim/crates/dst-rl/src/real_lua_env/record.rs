@@ -1,6 +1,7 @@
 //! One private, staged replay. Only client tensors cross the actor boundary.
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::sim_bridge::{
@@ -14,6 +15,8 @@ use serde_json::json;
 pub struct RecordPolicy {
     #[arg(long)]
     scenario: String,
+    #[arg(long, value_parser = ["overworld", "caves"])]
+    shard: Option<String>,
     #[arg(long, default_value_t = 1_000_000)]
     seed: u64,
     #[arg(long, default_value_t=600, value_parser=clap::value_parser!(u32).range(1..))]
@@ -89,20 +92,16 @@ fn publish_pair(stage: StagedReplay, side: StagedReplay) -> Result<(), RlError> 
     publish_pair_with_hook(stage, side, |_| {})
 }
 
-fn terminal_outcome(reward: f32, mode: TaskMode, scenario: Scenario) -> &'static str {
-    if reward <= -2.2 {
-        "death"
-    } else if reward >= 2.2 {
-        "victory"
-    } else if mode == TaskMode::ForageSurvive && scenario != LcWantedLootScavenge {
-        "survived"
-    } else {
-        "timeout"
-    }
-}
-
 impl RecordPolicy {
     pub fn run(self) -> Result<(), Box<dyn std::error::Error>> {
+        self.record(io::stdin().lock(), io::stdout().lock())
+    }
+
+    fn record(
+        self,
+        mut input: impl BufRead,
+        mut output: impl Write,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         if self.replay.extension().and_then(|s| s.to_str()) != Some("dstreplay") {
             return Err("expected .dstreplay output".into());
         }
@@ -111,6 +110,12 @@ impl RecordPolicy {
         let side = StagedReplay::create(telemetry.clone(), &[])?;
         let options = PoolOptions {
             num_envs: 1,
+            scenario: if self.shard.as_deref() == Some("caves") {
+                2
+            } else {
+                0
+            },
+            shard: self.shard,
             real_lua: true,
             seed: self.seed,
             scenario_mix: Some(vec![self.scenario.clone()]),
@@ -127,7 +132,18 @@ impl RecordPolicy {
             return Err("record-policy requires exactly two ticks per step".into());
         }
         let latency = env.rpc.config();
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let recording_id = format!(
+            "{time}-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            self.seed
+        );
         let meta = ReplayMetadata {
+            recording_id: Some(recording_id.clone()),
             label: self.scenario.clone(),
             scenario_id: self.scenario.clone(),
             seed: self.seed,
@@ -159,12 +175,10 @@ impl RecordPolicy {
             log,
             "{}",
             json!({"type":"header","schema":"dst_native_v1_telemetry","version":1,
-            "scenario":self.scenario,"seed":self.seed,"tick_rate_hz":30,"ticks_per_step":env.ticks_per_step(),
+            "recording_id":recording_id,"scenario":self.scenario,"seed":self.seed,"tick_rate_hz":30,"ticks_per_step":env.ticks_per_step(),
             "checkpoint_step":self.checkpoint_step,"policy_kind":"deterministic",
             "rtt_ms":latency.rtt_mean_ms,"obs_delay_ticks":latency.obs_delay_ticks})
         )?;
-        let mut input = io::stdin().lock();
-        let mut output = io::stdout().lock();
         let mut total = 0.0_f64;
         let mut outcome = "truncated";
         while env.steps < self.max_steps {
@@ -214,7 +228,10 @@ impl RecordPolicy {
             }
             writeln!(log, "{row}")?;
             if done {
-                outcome = terminal_outcome(reward, env.task.mode, env.scenario);
+                outcome = env
+                    .last_terminal_outcome()
+                    .ok_or("missing terminal outcome")?
+                    .as_str();
                 break;
             }
         }
@@ -248,11 +265,139 @@ mod tests {
     use super::*;
 
     #[test]
+    fn caves_scavenge_records_matching_identity_and_lantern_light() {
+        let Some(zip) = std::env::var_os("DST_SCRIPTS_ZIP") else {
+            return;
+        };
+        let path =
+            std::env::temp_dir().join(format!("caves-record-{}.dstreplay", std::process::id()));
+        let policy = RecordPolicy {
+            scenario: "lc_wanted_loot_scavenge".into(),
+            shard: Some("caves".into()),
+            seed: 193,
+            max_steps: 1,
+            scripts_zip: zip.into(),
+            data_dir: None,
+            arena_bank: None,
+            rtt_mean_ms: 0.,
+            rtt_jitter_ms: 0.,
+            replay: path.clone(),
+            policy_name: "test".into(),
+            checkpoint_step: None,
+        };
+        let input = format!(
+            "{}\n",
+            json!({"move_dir":0,"verb":0,"arg1":0,"arg2":0,"entropy":0,"log_prob":0,"move_probs":vec![0.;9],"verb_probs":vec![0.;9]})
+        );
+        let mut output = Vec::new();
+        policy.record(input.as_bytes(), &mut output).unwrap();
+        let replay = ReplayReader::open(&path).unwrap();
+        let side = path.with_extension("rl.jsonl");
+        let header: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(&side)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let initial: serde_json::Value =
+            serde_json::from_slice(output.split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(replay.meta().shard, dst_replay::ReplayShard::Caves);
+        assert_eq!(
+            header["recording_id"].as_str().unwrap(),
+            replay.meta().recording_id.as_deref().unwrap()
+        );
+        assert_eq!(initial["obs"][35], 1.0);
+        assert_eq!(initial["obs"][32], 1.0);
+        // The caves setup places a stationary lantern beside Wilson.
+        assert_eq!(initial["obs"][25], 1.0);
+        assert!((0.0..0.5).contains(&initial["obs"][26].as_f64().unwrap()));
+        drop(replay);
+
+        // Re-publish the verified pair while an unrelated writer wins the sidecar race.
+        let a = StagedReplay::create(path.with_extension("race.dstreplay"), &[]).unwrap();
+        let collision = path.with_extension("race.rl.jsonl");
+        let b = StagedReplay::create(collision.clone(), &[]).unwrap();
+        std::fs::rename(&path, a.staged_path()).unwrap();
+        std::fs::rename(&side, b.staged_path()).unwrap();
+        let result = publish_pair_with_hook(a, b, |_| {
+            std::fs::File::create_new(&collision)
+                .unwrap()
+                .write_all(br#"{"type":"header","recording_id":"unrelated"}"#)
+                .unwrap();
+        });
+        assert!(result.is_err());
+        let path = path.with_extension("race.dstreplay");
+        let retained = ReplayReader::open(&path).unwrap();
+        assert_eq!(
+            retained.meta().recording_id.as_deref(),
+            header["recording_id"].as_str()
+        );
+        let foreign: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&collision).unwrap()).unwrap();
+        assert_eq!(foreign["recording_id"], "unrelated");
+        drop(retained);
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(collision).unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_recording_shards() {
+        for (shard, scenario) in [
+            ("invalid", "lc_wanted_loot_scavenge"),
+            ("caves", "spider_combat"),
+            ("caves", "ow_spider_skirmish"),
+            ("caves", "surv_overworld_opening"),
+            ("overworld", "caves_survival"),
+            ("overworld", "boss_ancient_guardian"),
+            ("overworld", "cv_dark_ruins_escape"),
+        ] {
+            let options = PoolOptions {
+                real_lua: true,
+                num_envs: 1,
+                shard: Some(shard.into()),
+                scenario_mix: Some(vec![scenario.into()]),
+                ..Default::default()
+            };
+            assert!(scenarios(&options)
+                .unwrap_err()
+                .to_string()
+                .contains("shard"));
+        }
+    }
+
+    #[test]
     fn unfinished_scavenging_is_not_survival() {
         assert_eq!(
-            terminal_outcome(-0.101, TaskMode::ForageSurvive, LcWantedLootScavenge),
+            Reward::default()
+                .update(
+                    (false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1),
+                    TaskMode::ForageSurvive,
+                    true,
+                    false,
+                    true
+                )
+                .1
+                .unwrap()
+                .as_str(),
             "timeout"
         );
+    }
+
+    #[test]
+    fn terminal_labels_ignore_large_final_damage() {
+        for (won, expected) in [(false, "timeout"), (true, "victory")] {
+            let (reward, terminal) = Reward::default().update(
+                (false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0),
+                TaskMode::FightClear,
+                true,
+                false,
+                false,
+            );
+            assert!(if won { reward < 2.2 } else { reward <= -2.2 });
+            assert_eq!(terminal.unwrap().as_str(), expected);
+        }
     }
 
     #[test]

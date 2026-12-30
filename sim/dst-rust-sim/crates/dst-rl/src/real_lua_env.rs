@@ -912,7 +912,7 @@ impl TrialScore {
         }
         let outcome: Outcome = self.sample.call(&self.state)?;
         let (reward, done) = self.reward.update(outcome, mode, timeout, false, false);
-        self.finished = done;
+        self.finished = done.is_some();
         Ok(reward)
     }
 }
@@ -1229,7 +1229,15 @@ local function reset_light(s, lit)
     p:PushEvent(lit and "enterlight" or "enterdark")
     local g = p.components.grue
     -- Removing an already absent light immunity does not restart a stopped Grue.
-    if g and not lit and next(g.immunity) == nil then g:Start() end
+    if g and not lit and next(g.immunity) == nil then
+        g:Start()
+        -- A newly spawned Wilson joins the component update loop after tick one.
+        -- Requeue reused Wilson at that same boundary, including Grue's countdown.
+        if UpdatingEnts[p.GUID] then
+            UpdatingEnts[p.GUID] = nil
+            NewUpdatingEnts[p.GUID] = p
+        end
+    end
 end
 return clear, setup, advance, score.outcome, nightvision, reset_light
 "#;
@@ -1242,6 +1250,25 @@ struct Reward {
 
 type Outcome = (bool, bool, f32, u32, f32, f32, u32, u32, u32, u32, usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalOutcome {
+    Death,
+    Victory,
+    Survived,
+    Timeout,
+}
+
+impl TerminalOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Death => "death",
+            Self::Victory => "victory",
+            Self::Survived => "survived",
+            Self::Timeout => "timeout",
+        }
+    }
+}
+
 impl Reward {
     fn update(
         &mut self,
@@ -1250,7 +1277,7 @@ impl Reward {
         timed_out: bool,
         escaped: bool,
         scavenging: bool,
-    ) -> (f32, bool) {
+    ) -> (f32, Option<TerminalOutcome>) {
         let (dead, killed_all, damage, kills, lost, healed, hits, forage, crafts, fuels, loot) =
             result;
         let win = !dead
@@ -1266,18 +1293,27 @@ impl Reward {
             - self.dark_ticks as f32 * 0.002;
         let mut reward = score - self.cumulative - 0.001;
         self.cumulative = score;
-        if dead {
+        let terminal = if dead {
             reward -= 3.0;
+            Some(TerminalOutcome::Death)
         } else if win {
             reward += 3.0 + (1.0 - hits as f32 / 4.0).max(0.0);
+            Some(TerminalOutcome::Victory)
         } else if timed_out {
             reward -= if mode == TaskMode::ForageSurvive {
                 0.1
             } else {
                 1.0
             };
-        }
-        (reward, dead || win || timed_out)
+            Some(if mode == TaskMode::ForageSurvive && !scavenging {
+                TerminalOutcome::Survived
+            } else {
+                TerminalOutcome::Timeout
+            })
+        } else {
+            None
+        };
+        (reward, terminal)
     }
 }
 
@@ -1305,6 +1341,7 @@ pub struct RealLuaEnv {
     steps: u32,
     horizon: u32,
     darkness: u32,
+    last_terminal: Option<TerminalOutcome>,
     reward: Reward,
     rpc: RpcDelayQueue,
     due: Vec<QueuedRpc>,
@@ -1376,6 +1413,7 @@ impl RealLuaEnv {
             steps: 0,
             horizon: 0,
             darkness: 0,
+            last_terminal: None,
             reward: Reward::default(),
             rpc: RpcDelayQueue::new(LatencyConfig::headless_zero(), seed),
             due: Vec::new(),
@@ -1485,7 +1523,7 @@ impl RealLuaEnv {
             .borrow_mut()
             .lights
             .initialize_watcher_at(self.player, world.spawn_pos);
-        if reused {
+        {
             let st = self.sim.host().state().borrow();
             let lit = st.lights.watcher(self.player).is_some_and(|w| w.in_light);
             drop(st);
@@ -1616,7 +1654,8 @@ impl RealLuaEnv {
         if !reward.is_finite() {
             return Err(RlError::Sim("non-finite reward".into()));
         }
-        if !done {
+        self.last_terminal = done;
+        if done.is_none() {
             self.delivered = if delayed {
                 self.ring
                     .read_at(self.sim.tick() - self.start_tick)
@@ -1628,7 +1667,12 @@ impl RealLuaEnv {
             self.delivered
                 .apply_client_pending_inventory_gate(self.rpc.has_pending_inventory_rpc());
         }
-        Ok((reward, done))
+        Ok((reward, done.is_some()))
+    }
+
+    /// Outcome of the last step, retained through automatic episode reset.
+    pub fn last_terminal_outcome(&self) -> Option<TerminalOutcome> {
+        self.last_terminal
     }
 
     pub fn view(&self) -> &ZeroCheatView {
@@ -1807,6 +1851,20 @@ mod tests {
     }
 
     #[test]
+    fn auto_reset_preserves_terminal_outcome_until_next_step() {
+        let Some(assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        env.horizon = 1;
+        assert!(env.step(NativeAction::default()).unwrap().1);
+        assert_eq!(env.steps, 0);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Timeout));
+        assert!(!env.step(NativeAction::default()).unwrap().1);
+        assert_eq!(env.last_terminal_outcome(), None);
+    }
+
+    #[test]
     fn warm_resets_and_combat() {
         let Some(assets) = assets(ShardKind::Surface) else {
             return;
@@ -1923,45 +1981,49 @@ mod tests {
     }
 
     #[test]
-    fn warm_dark_reset_restarts_charlie() {
+    fn cold_and_warm_dark_starts_match_charlie_timer_and_strike_tick() {
         let Some(mut assets) = assets(ShardKind::Caves) else {
             return;
         };
         Arc::get_mut(&mut assets).unwrap().mix = vec![CvDarkRuinsEscape];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         let player = env.player;
-        for _ in 0..5 {
-            env.tick().unwrap();
-        }
-        env.sim
-            .host()
-            .lua()
-            .load("assert(ThePlayer.components.grue.level == 0)")
-            .exec()
+        let measure = |env: &mut RealLuaEnv| {
+            let mut labels = [0.0; PRIV_DIM];
+            env.encode(
+                &mut [0.0; NATIVE_V1_FLAT_OBS_DIM],
+                &mut [0; NATIVE_V1_FLAT_ID_DIM],
+                &mut [0; NATIVE_V1_FLAT_MASK_DIM],
+                Some(&mut labels),
+            )
             .unwrap();
+            let timer = [labels[0], labels[1]];
+            assert!(timer[1] > 0.0);
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                -- Keep rook knockback from moving Wilson into a glowing flower.
+                local s = ...
+                for _,m in ipairs(s.mobs) do m.ent:Remove() end
+                s.player:ListenForEvent("attackedbygrue", function() s.struck = true end)
+            "#,
+                )
+                .call::<()>(&env.state)
+                .unwrap();
+            for tick in 1..=310 {
+                env.tick().unwrap();
+                if env.state.get::<bool>("struck").unwrap() {
+                    return (timer, tick);
+                }
+            }
+            panic!("Charlie never struck")
+        };
+        let cold = measure(&mut env);
         env.reset(Some(193)).unwrap();
         assert_eq!(player, env.player);
-        env.sim
-            .host()
-            .lua()
-            .load(
-                r#"
-            -- Isolate the strike from rook knockback into a glowing flower.
-            for _,m in ipairs((...).mobs) do m.ent:Remove() end
-            ThePlayer:ListenForEvent("attackedbygrue", function(p) p.struck = true end)
-        "#,
-            )
-            .call::<()>(&env.state)
-            .unwrap();
-        for _ in 0..310 {
-            env.tick().unwrap();
-        }
-        env.sim
-            .host()
-            .lua()
-            .load("assert(ThePlayer.struck)")
-            .exec()
-            .unwrap();
+        assert_eq!(cold, measure(&mut env));
     }
 
     #[test]
@@ -2086,11 +2148,11 @@ mod tests {
         let outcome = (false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1);
         let mut reward = Reward::default();
         let (r, done) = reward.update(outcome, TaskMode::FightClear, false, false, false);
-        assert!(r < 0.0 && !done);
+        assert!(r < 0.0 && done.is_none());
         assert!((r + 1.0 / 75.0 + 0.001).abs() < 1e-6);
         assert_eq!(
             reward.update(outcome, TaskMode::FightClear, false, false, false),
-            (-0.001, false)
+            (-0.001, None)
         );
     }
 
@@ -2102,8 +2164,9 @@ mod tests {
         Arc::get_mut(&mut assets).unwrap().mix = vec![CvRuinsClockworkChasm];
         let mut env = RealLuaEnv::new(assets, 0).unwrap();
         env.reset(Some(11)).unwrap();
+        let original = env.sim.player_guid().unwrap();
         // Advance 1 step so Drownable's DoTaskInTime(0) sets `enabled = true`.
-        env.step(NativeAction::default()).unwrap();
+        assert!(!env.step(NativeAction::default()).unwrap().1);
         // Move Wilson onto an impassable cave void tile and trigger fall-in-void,
         // verifying Drownable:OnFallInVoid -> Drownable:Teleport() returns him to passable ground.
         env.sim
@@ -2124,7 +2187,9 @@ mod tests {
         let mut returned_to_land = false;
         for _ in 0..100 {
             let (_r, done) = env.step(NativeAction::default()).unwrap();
-            let (in_fall, px, pz): (bool, f64, f64) = env
+            assert!(!done, "episode ended during void recovery");
+            assert_eq!(env.sim.player_guid(), Some(original));
+            let (in_fall, px, pz): (bool, f32, f32) = env
                 .sim
                 .host()
                 .lua()
@@ -2133,6 +2198,7 @@ mod tests {
                     local x, _, z = ThePlayer.Transform:GetWorldPosition()
                     local st = ThePlayer.sg and ThePlayer.sg.currentstate and ThePlayer.sg.currentstate.name or ""
                     local f = st == "abyss_fall" or st == "abyss_drop" or (ThePlayer.sg ~= nil and ThePlayer.sg:HasStateTag("falling"))
+                    assert(not ThePlayer:HasTag("playerghost") and ThePlayer.components.health.currenthealth > 0)
                     return f, x, z
                 "#,
                 )
@@ -2140,14 +2206,18 @@ mod tests {
                 .unwrap();
             entered_fall |= in_fall;
             if entered_fall && px.hypot(pz) < 25.0 {
+                let state = env.sim.host().state().borrow();
+                assert!(state.map.is_passable_at_point(px, 0.0, pz, false));
+                // Visual ground can overhang the void. Require actual land too.
+                assert!(state.map.is_above_ground_at_point(px, 0.0, pz, false));
                 returned_to_land = true;
                 break;
             }
-            if done {
-                break;
-            }
         }
-        assert!(entered_fall, "expected Wilson to enter abyss_fall over void");
+        assert!(
+            entered_fall,
+            "expected Wilson to enter abyss_fall over void"
+        );
         assert!(
             returned_to_land,
             "expected Drownable:Teleport() to return Wilson onto arena ground"

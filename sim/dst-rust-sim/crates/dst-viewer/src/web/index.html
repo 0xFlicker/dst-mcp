@@ -467,10 +467,29 @@
   const markerCanvas = $('markerCanvas');
   const ctxMark = markerCanvas.getContext('2d');
 
+  let activeSelectionId = null;
+  let resyncing = false;
+  function resync() {
+    if (!resyncing) {
+      resyncing = true;
+      state.playing = false;
+      for (const cache of [state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
+        cache.clear();
+      }
+      location.reload();
+    }
+    throw new Error('Replay selection changed');
+  }
+
   async function apiJson(url) {
-    const r = await fetch(url);
+    const request = new URL(url, location.href);
+    if (activeSelectionId !== null) request.searchParams.set('selection_id', activeSelectionId);
+    const r = await fetch(request);
+    if (r.status === 409) resync();
     if (!r.ok) throw new Error(`${url} → ${r.status} · ${(await r.json()).error}`);
-    return r.json();
+    const data = await r.json();
+    if (resyncing || (activeSelectionId !== null && data.selection_id != null && data.selection_id !== activeSelectionId)) resync();
+    return data;
   }
 
   function decodeHexWords(hexArr) {
@@ -1621,7 +1640,7 @@
               .map((r) => {
                 const eta = r.eta_ticks ?? (Number.isFinite(r.deliver_tick) ? r.deliver_tick - rl.tick : null);
                 return (
-                  (r.kind ?? r.name ?? verbs[r.verb] ?? 'RPC') +
+                  (r.rpc ?? r.kind ?? r.name ?? verbs[r.verb] ?? 'RPC') +
                   ' ETA ' +
                   (eta != null
                     ? Math.max(0, eta - (state.latestFrameData.frame.tick - rl.tick)) + 't'
@@ -1720,14 +1739,15 @@
 
   async function gallery() {
     if (!state.meta.gallery) return;
-    const list = await apiJson('/api/replays'),
+    const { replays: list } = await apiJson('/api/replays'),
       filters = new Map();
     $('gallery').hidden = false;
     async function select(name, diff) {
       const query = 'primary=' + encodeURIComponent(name) + (diff ? '&diff=' + encodeURIComponent(diff) : '');
       $('runs').inert = true;
       try {
-        const r = await fetch('/api/select?' + query, { method: 'POST' });
+        const r = await fetch('/api/select?' + query + '&selection_id=' + activeSelectionId, { method: 'POST' });
+        if (r.status === 409) resync();
         if (!r.ok) throw new Error((await r.json()).error);
         // A fresh document discards all pending frame, terrain, fog and prediction requests.
         location.replace(location.pathname + (diff ? '?split=1' : ''));
@@ -1895,7 +1915,7 @@
   }
 
   function cacheKey(tick, diffOffset = state.diffOffset) {
-    return `${tick}:${diffOffset}`;
+    return `${activeSelectionId}:${tick}:${diffOffset}`;
   }
 
   function buildFrameUrl(tick, diffOffset) {
@@ -2267,8 +2287,9 @@
 
   async function init() {
     bindInteractions();
-    const [meta, terrain, manifest, summary] = await Promise.all([
-      apiJson('/api/meta'),
+    const meta = await apiJson('/api/meta');
+    activeSelectionId = meta.selection_id;
+    const [terrain, manifest, { rows: summary }] = await Promise.all([
       apiJson('/api/terrain'),
       apiJson('/api/assets/manifest'),
       apiJson('/api/telemetry_summary'),
