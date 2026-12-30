@@ -286,6 +286,8 @@ const state = {
   jobs: [],
   scenarioGroups: [],
   scenarios: [],
+  infoLoaded: false,
+  infoPromise: null,
   scSort: { key: 'scenario', asc: true },
   scSelectedRun: null,
   scSelectedStep: null,
@@ -365,13 +367,13 @@ document.getElementById('scEvalSel').addEventListener('change', () => {
 document.getElementById('scCmpRunSel').addEventListener('change', loadCompareEvals);
 document.getElementById('scCmpEvalSel').addEventListener('change', renderScorecard);
 document.getElementById('recRunSel').addEventListener('change', () => {
-  syncCheckpointSelector('recCkpt', document.getElementById('recRunSel').value, 'best.pt');
+  syncCheckpointSelector('recCkpt', document.getElementById('recRunSel').value, 'best.pt', null, true);
 });
 document.getElementById('diffRunA').addEventListener('change', () => {
-  syncCheckpointSelector('diffCkptA', document.getElementById('diffRunA').value, 'best.pt');
+  syncCheckpointSelector('diffCkptA', document.getElementById('diffRunA').value, 'best.pt', null, true);
 });
 document.getElementById('diffRunB').addEventListener('change', () => {
-  syncCheckpointSelector('diffCkptB', document.getElementById('diffRunB').value, 'latest.pt');
+  syncCheckpointSelector('diffCkptB', document.getElementById('diffRunB').value, 'latest.pt', null, true);
 });
 document.getElementById('replayFilter').addEventListener('input', renderReplayList);
 document.getElementById('btnReloadReplays').addEventListener('click', loadReplays);
@@ -396,17 +398,35 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
 });
 
 async function loadInfo() {
-  try {
-    const info = await api('/monitor/api/info');
-    if (info.mlflow_url && /^https?:\/\//.test(info.mlflow_url)) {
-      const a = document.getElementById('mlflowLink');
-      a.href = info.mlflow_url;
-      a.style.display = 'inline-block';
+  if (state.infoPromise) return state.infoPromise;
+  const p = (async () => {
+    try {
+      const info = await api('/monitor/api/info');
+      if (info.mlflow_url && /^https?:\/\//.test(info.mlflow_url)) {
+        const a = document.getElementById('mlflowLink');
+        a.href = info.mlflow_url;
+        a.style.display = 'inline-block';
+      }
+      state.scenarioGroups = Array.isArray(info.scenario_groups) ? info.scenario_groups : [];
+      state.scenarios = Array.isArray(info.scenarios) ? info.scenarios : [];
+      state.infoLoaded = state.scenarioGroups.length > 0 || state.scenarios.length > 0;
+      populateScenarioSelectors();
+    } catch (e) {
+      if (!state.infoLoaded) {
+        for (const id of ['recScenario', 'diffScenario']) {
+          const sel = document.getElementById(id);
+          if (!_selectOptionValues(sel).size) {
+            sel.replaceChildren(h('option', { value: '', disabled: true }, 'Failed to load scenarios — click Refresh'));
+            sel.value = '';
+          }
+        }
+      }
+    } finally {
+      if (state.infoPromise === p) state.infoPromise = null;
     }
-    state.scenarioGroups = Array.isArray(info.scenario_groups) ? info.scenario_groups : [];
-    state.scenarios = Array.isArray(info.scenarios) ? info.scenarios : [];
-    populateScenarioSelectors();
-  } catch (e) {}
+  })();
+  state.infoPromise = p;
+  return p;
 }
 
 function _selectOptionValues(sel) {
@@ -470,7 +490,8 @@ function _checkpointOptionsForRun(runId) {
 
 function _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValue = null) {
   const sel = document.getElementById(selectId);
-  const prev = sel.dataset.runId === runId ? sel.value : '';
+  const sameRun = sel.dataset.runId === runId;
+  const prev = sameRun ? sel.value : '';
   const opts = _checkpointOptionsForRun(runId);
   if (!opts.length && !explicitValue) {
     sel.replaceChildren(h('option', { value: '', disabled: true }, 'No checkpoints available'));
@@ -478,14 +499,32 @@ function _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValu
     sel.dataset.runId = runId || '';
     return;
   }
-  sel.replaceChildren(...opts.map(o => h('option', { value: o.value }, o.label)));
-  if (explicitValue) _ensureSelectOption(sel, explicitValue, explicitValue);
-  const valid = _selectOptionValues(sel);
-  if (explicitValue && valid.has(explicitValue)) sel.value = explicitValue;
-  else if (prev && valid.has(prev)) sel.value = prev;
-  else if (preferredDefault && valid.has(preferredDefault)) sel.value = preferredDefault;
-  else if (preferredDefault === 'latest.pt' && opts.length > 1) sel.value = opts[1].value;
-  else if (opts.length) sel.value = opts[0].value;
+  const nodes = opts.map(o => h('option', { value: o.value }, o.label));
+  const valid = new Set(opts.map(o => o.value));
+  if (explicitValue && !valid.has(explicitValue)) {
+    nodes.push(h('option', { value: explicitValue }, explicitValue));
+    valid.add(explicitValue);
+  }
+  if (explicitValue && valid.has(explicitValue)) {
+    sel.replaceChildren(...nodes);
+    sel.value = explicitValue;
+  } else if (prev && valid.has(prev)) {
+    sel.replaceChildren(...nodes);
+    sel.value = prev;
+  } else if (sameRun && prev && !valid.has(prev)) {
+    // Previously chosen checkpoint disappeared (e.g., pruned): never silently substitute another weight file!
+    sel.replaceChildren(
+      h('option', { value: '', disabled: true }, 'Previous checkpoint unavailable — select another'),
+      ...nodes,
+    );
+    sel.value = '';
+  } else {
+    sel.replaceChildren(...nodes);
+    if (preferredDefault && valid.has(preferredDefault)) sel.value = preferredDefault;
+    else if (preferredDefault === 'latest.pt' && opts.length > 1) sel.value = opts[1].value;
+    else if (opts.length) sel.value = opts[0].value;
+    else sel.value = '';
+  }
   sel.dataset.runId = runId || '';
 }
 
@@ -495,7 +534,7 @@ const _CKPT_PAIR_RUN_SEL = {
   diffCkptB: 'diffRunB',
 };
 
-async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.pt', explicitValue = null) {
+async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.pt', explicitValue = null, forceRefresh = false) {
   const sel = document.getElementById(selectId);
   const gen = (state.ckptSelectGen[selectId] || 0) + 1;
   state.ckptSelectGen[selectId] = gen;
@@ -505,13 +544,15 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
     sel.dataset.runId = '';
     return;
   }
-  if (state.detailByRun[runId]) {
+  const hasCached = Boolean(state.detailByRun[runId]);
+  if (hasCached) {
     _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValue);
-    return;
+    if (!forceRefresh) return;
+  } else {
+    sel.replaceChildren(h('option', { value: '', disabled: true }, 'Loading checkpoints...'));
+    sel.value = '';
+    sel.dataset.runId = runId;
   }
-  sel.replaceChildren(h('option', { value: '', disabled: true }, 'Loading checkpoints...'));
-  sel.value = '';
-  sel.dataset.runId = runId;
   try {
     await ensureLoaded([runId]);
   } catch (err) {
@@ -520,7 +561,7 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
     if (explicitValue) {
       sel.replaceChildren(h('option', { value: explicitValue }, explicitValue));
       sel.value = explicitValue;
-    } else {
+    } else if (!hasCached) {
       sel.replaceChildren(h('option', { value: '', disabled: true }, 'Failed to load checkpoints'));
       sel.value = '';
     }
@@ -531,10 +572,40 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
   _renderCheckpointSelect(selectId, runId, preferredDefault, explicitValue);
 }
 
-function syncAllCheckpointSelectors() {
-  syncCheckpointSelector('recCkpt', document.getElementById('recRunSel').value, 'best.pt');
-  syncCheckpointSelector('diffCkptA', document.getElementById('diffRunA').value, 'best.pt');
-  syncCheckpointSelector('diffCkptB', document.getElementById('diffRunB').value, 'latest.pt');
+async function syncAllCheckpointSelectors() {
+  const pairs = [
+    ['recCkpt', document.getElementById('recRunSel').value, 'best.pt'],
+    ['diffCkptA', document.getElementById('diffRunA').value, 'best.pt'],
+    ['diffCkptB', document.getElementById('diffRunB').value, 'latest.pt'],
+  ];
+  const gens = {};
+  const missing = [];
+  for (const [selectId, runId] of pairs) {
+    gens[selectId] = (state.ckptSelectGen[selectId] || 0) + 1;
+    state.ckptSelectGen[selectId] = gens[selectId];
+    if (runId && !state.detailByRun[runId] && !missing.includes(runId)) {
+      missing.push(runId);
+    }
+  }
+  if (missing.length) {
+    await Promise.allSettled(missing.map(id => ensureLoaded([id])));
+  }
+  for (const [selectId, runId, preferredDefault] of pairs) {
+    const pairSel = document.getElementById(_CKPT_PAIR_RUN_SEL[selectId]);
+    if (gens[selectId] !== state.ckptSelectGen[selectId] || (pairSel && pairSel.value !== runId)) continue;
+    const sel = document.getElementById(selectId);
+    if (!runId) {
+      sel.replaceChildren(h('option', { value: '', disabled: true }, 'No run selected'));
+      sel.value = '';
+      sel.dataset.runId = '';
+    } else if (state.detailByRun[runId]) {
+      _renderCheckpointSelect(selectId, runId, preferredDefault);
+    } else {
+      sel.replaceChildren(h('option', { value: '', disabled: true }, 'Failed to load checkpoints'));
+      sel.value = '';
+      sel.dataset.runId = runId;
+    }
+  }
 }
 
 // Bounded throttle (800ms) + in-flight coalescing + monotonic generation guards.
@@ -570,6 +641,9 @@ async function refreshAll() {
   state.refreshQueued = false;
   const gen = ++state.refreshGen;
   try {
+    if (!state.infoLoaded) {
+      await loadInfo();
+    }
     const data = await api('/monitor/api/runs');
     if (gen !== state.refreshGen) return;
     state.runs = data.runs || [];
@@ -579,12 +653,21 @@ async function refreshAll() {
       state.overlayIds.add(state.selectedRunId);
     }
     renderFleet();
-    populateRunSelectors();
-    await ensureLoaded([...state.overlayIds, state.selectedRunId].filter(Boolean));
+    populateRunSelectors(false);
+    const needed = [...new Set([
+      ...state.overlayIds,
+      state.selectedRunId,
+      document.getElementById('scRunSel').value,
+      document.getElementById('recRunSel').value,
+      document.getElementById('diffRunA').value,
+      document.getElementById('diffRunB').value,
+    ].filter(Boolean))];
+    await Promise.allSettled(needed.map(id => ensureLoaded([id])));
     if (gen !== state.refreshGen) return;
-    syncAllCheckpointSelectors();
+    await syncAllCheckpointSelectors();
     renderCharts();
-    await loadScorecardEvals();
+    const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
+    await loadScorecardEvals(Boolean(scRid && state.detailByRun[scRid]));
     if (gen !== state.refreshGen) return;
     await loadModels();
     if (gen !== state.refreshGen) return;
@@ -720,7 +803,8 @@ async function selectRun(runId) {
   }
   if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
   renderCharts();
-  await loadScorecardEvals();
+  const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
+  await loadScorecardEvals(Boolean(scRid && scRid === runId && state.detailByRun[scRid]));
   if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
   renderLineage();
 }
@@ -731,7 +815,7 @@ async function toggleOverlay(runId, on) {
   renderCharts();
 }
 
-function populateRunSelectors() {
+function populateRunSelectors(syncCheckpoints = true) {
   for (const id of ['scRunSel','recRunSel','diffRunA','diffRunB']) {
     const sel = document.getElementById(id);
     const prev = sel.value;
@@ -743,7 +827,7 @@ function populateRunSelectors() {
   const prevCmp = cmp.value;
   cmp.replaceChildren(h('option', { value: '' }, 'None'), ...state.runs.map(r => h('option', { value: r.run_id }, `${r.run_key} (${r.host_type})`)));
   if (prevCmp && state.runs.some(r => r.run_id === prevCmp)) cmp.value = prevCmp;
-  syncAllCheckpointSelectors();
+  if (syncCheckpoints) syncAllCheckpointSelectors();
 }
 
 // ----- uPlot Multi-Run Charts -----
@@ -903,7 +987,7 @@ function _resetScorecardDisplay(message, isError = false) {
 }
 
 // ----- 55-Scenario Behavior Runner Scorecard (step-matched PFSP/EMA & bound checkpoint) -----
-async function loadScorecardEvals() {
+async function loadScorecardEvals(skipFetch = false) {
   const gen = ++state.scRunGen;
   const rid = document.getElementById('scRunSel').value || state.selectedRunId;
   if (!rid) return;
@@ -917,14 +1001,16 @@ async function loadScorecardEvals() {
     sel.replaceChildren();
     _resetScorecardDisplay('Loading run evaluations...');
   }
-  try {
-    await ensureLoaded([rid]);
-  } catch (err) {
-    if (gen === state.scRunGen && (document.getElementById('scRunSel').value || state.selectedRunId) === rid) {
-      sel.replaceChildren();
-      _resetScorecardDisplay(`Failed to load run details: ${err.message || err}`, true);
+  if (!skipFetch || !state.detailByRun[rid]) {
+    try {
+      await ensureLoaded([rid]);
+    } catch (err) {
+      if (gen === state.scRunGen && (document.getElementById('scRunSel').value || state.selectedRunId) === rid) {
+        sel.replaceChildren();
+        _resetScorecardDisplay(`Failed to load run details: ${err.message || err}`, true);
+      }
+      return;
     }
-    return;
   }
   if (gen !== state.scRunGen || (document.getElementById('scRunSel').value || state.selectedRunId) !== rid) return;
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
@@ -1219,11 +1305,19 @@ async function submitRecordJob() {
     seed: Number(document.getElementById('recSeed').value) || 1000000,
     max_steps: Number(document.getElementById('recMaxSteps').value) || 675,
   };
+  let queued = null;
   try {
-    await api('/monitor/api/replays/record', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-    await loadJobs();
+    queued = await api('/monitor/api/replays/record', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
   } catch (e) {
     document.getElementById('viewerBanner').textContent = 'Record failed: ' + (e.message || e);
+    return;
+  }
+  const jobId = queued && queued.job_id ? queued.job_id : 'queued';
+  document.getElementById('viewerBanner').textContent = `Queued recording job ${jobId} (${scenario} #${body.seed}).`;
+  try {
+    await loadJobs();
+  } catch (e) {
+    document.getElementById('viewerBanner').textContent = `Queued recording job ${jobId}, but failed to refresh jobs list: ${e.message || e}`;
   }
 }
 
@@ -1245,11 +1339,19 @@ async function submitDiffJob() {
     scenario,
     seed: Number(document.getElementById('diffSeed').value) || 1000000,
   };
+  let queued = null;
   try {
-    await api('/monitor/api/replays/diff', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
-    await loadJobs();
+    queued = await api('/monitor/api/replays/diff', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
   } catch (e) {
     document.getElementById('viewerBanner').textContent = 'Diff failed: ' + (e.message || e);
+    return;
+  }
+  const jobId = queued && queued.job_id ? queued.job_id : 'queued';
+  document.getElementById('viewerBanner').textContent = `Queued diff job ${jobId} (${scenario} #${body.seed}).`;
+  try {
+    await loadJobs();
+  } catch (e) {
+    document.getElementById('viewerBanner').textContent = `Queued diff job ${jobId}, but failed to refresh jobs list: ${e.message || e}`;
   }
 }
 

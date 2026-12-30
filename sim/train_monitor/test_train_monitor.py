@@ -827,32 +827,66 @@ class TrainMonitorTests(unittest.TestCase):
         if shutil.which("node"):
             script = html.split("<script>", 1)[1].rsplit("</script>", 1)[0]
             # Strip top-level bootstrap calls at bottom of script.
-            script_defs = script.split("loadInfo();", 1)[0]
-            harness = r"""
+            script_defs = script.rsplit("\nloadInfo();", 1)[0]
+            import re as _re
+            html_ids = _re.findall(r'\bid="([^"]+)"', html)
+            select_ids = _re.findall(r'<select\b[^>]*\bid="([^"]+)"', html)
+            harness = f"const HTML_IDS = {json.dumps(html_ids)};\nconst SELECT_IDS = new Set({json.dumps(select_ids)});\n" + r"""
 const elements = {};
+function optionValuesOf(el) {
+  const vals = [];
+  for (const ch of el.children) {
+    if (String(ch.tagName || '').toLowerCase() === 'optgroup') {
+      for (const opt of ch.children) {
+        if (opt.value !== undefined) vals.push(String(opt.value));
+      }
+    } else if (ch.value !== undefined) {
+      vals.push(String(ch.value));
+    }
+  }
+  return vals;
+}
 function makeEl(tag, id) {
+  const isSelect = String(tag).toLowerCase() === 'select' || (id && SELECT_IDS.has(id));
+  let _val = '';
   const el = {
-    tagName: tag, id: id || '', value: '', textContent: '', className: '',
-    disabled: false, style: {}, dataset: {}, children: [], listeners: {},
+    tagName: isSelect ? 'select' : tag, id: id || '', textContent: '', className: '',
+    disabled: false, checked: false, clientWidth: 600, style: {}, dataset: {}, children: [], listeners: {},
+    get value() { return _val; },
+    set value(v) {
+      const s = v == null ? '' : String(v);
+      if (isSelect) {
+        const vals = optionValuesOf(this);
+        if (vals.length === 0) _val = s;
+        else _val = vals.includes(s) ? s : '';
+      } else {
+        _val = s;
+      }
+    },
     setAttribute(k, v) { this[k] = v; },
     addEventListener(ev, fn) { this.listeners[ev] = fn; },
     appendChild(c) { this.children.push(c); return c; },
     replaceChildren(...cs) {
       this.children = cs;
-      if (this.id && this.id.endsWith('Sel')) this.value = cs.length ? String(cs[0].value ?? '') : '';
+      if (isSelect) {
+        const vals = optionValuesOf(this);
+        _val = vals.length ? vals[0] : '';
+      }
     },
     classList: { add(){}, remove(){} },
   };
   if (id) elements[id] = el;
   return el;
 }
-for (const id of ['btnRefresh','xAxisSel','showSegMarkers','scRunSel','scEvalSel','scCmpRunSel','scCmpEvalSel',
-  'replayFilter','btnReloadReplays','btnSubmitRec','btnSubmitDiff','scTbody','scWeightNote','scOverallPill',
-  'standoffPill','verbStrip','recRunSel','recCkpt','recScenario','recSeed','mlflowLink','runCountPill']) {
-  makeEl('div', id);
+for (const id of HTML_IDS) {
+  makeEl(SELECT_IDS.has(id) ? 'select' : 'div', id);
 }
+global.uPlot = class { constructor() {} destroy() {} };
 global.document = {
-  getElementById: (id) => elements[id] || makeEl('div', id),
+  getElementById: (id) => {
+    if (!elements[id]) throw new Error('unexpected getElementById: ' + id);
+    return elements[id];
+  },
   createElement: (tag) => makeEl(tag),
   createTextNode: (t) => ({ text: String(t) }),
   querySelectorAll: () => [],
@@ -860,10 +894,42 @@ global.document = {
 };
 global.window = { addEventListener(){} };
 global.EventSource = class { addEventListener(){} };
-const pending = {};
-global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
+const pendingQueues = {};
+const fetchCounts = {};
+const fetchBodies = [];
+function resolveNext(url, response) {
+  const q = pendingQueues[url];
+  if (!q || !q.length) throw new Error('no pending fetch for ' + url);
+  q.shift()(response);
+}
+global.fetch = (url, opts) => {
+  fetchCounts[url] = (fetchCounts[url] || 0) + 1;
+  if (opts && opts.body) fetchBodies.push({ url, body: JSON.parse(opts.body) });
+  return new Promise(resolve => {
+    if (!pendingQueues[url]) pendingQueues[url] = [];
+    pendingQueues[url].push(resolve);
+  });
+};
 """ + script_defs + r"""
 (async () => {
+  // Seed select options needed for scorecard tests
+  elements['scRunSel'].replaceChildren(
+    h('option', { value: 'r1' }, 'r1'),
+    h('option', { value: 'rA' }, 'rA'),
+    h('option', { value: 'rB' }, 'rB'),
+    h('option', { value: 'rFail' }, 'rFail'),
+  );
+  elements['scCmpRunSel'].replaceChildren(
+    h('option', { value: '' }, 'None'),
+    h('option', { value: 'rCmpBad' }, 'rCmpBad'),
+  );
+  elements['scEvalSel'].replaceChildren(
+    h('option', { value: '100' }, '100'),
+    h('option', { value: '200' }, '200'),
+    h('option', { value: '500' }, '500'),
+    h('option', { value: '999' }, '999'),
+  );
+
   state.detailByRun['r1'] = { evals: [
     { step: 100, report_digest: 'd1', checkpoint_relpath: 'checkpoints/registered/step-100.pt' },
     { step: 200, report_digest: 'd2', checkpoint_relpath: 'checkpoints/registered/step-200.pt' },
@@ -874,15 +940,14 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
   const p1 = renderScorecard();
   elements['scEvalSel'].value = '200';
   const p2 = renderScorecard();
-  // Resolve step 200 FIRST, then step 100 SECOND (reverse order!).
   const mkRep = (scen, wr) => ({
     overall: { win_rate: wr, avg_hits_taken: 0, avg_return: 1 },
     standoff: { passed: 32, total: 32 }, verb_census: [],
     tiers: { [scen]: { win_rate: wr, avg_hits_taken: 0, avg_dmg_taken: 0, avg_return: 1, passed: true } },
   });
-  pending['/monitor/api/runs/r1/evals/200']({ ok: true, json: async () => mkRep('scen_200', 0.9) });
+  resolveNext('/monitor/api/runs/r1/evals/200', { ok: true, json: async () => mkRep('scen_200', 0.9) });
   await p2;
-  pending['/monitor/api/runs/r1/evals/100']({ ok: true, json: async () => mkRep('scen_100', 0.1) });
+  resolveNext('/monitor/api/runs/r1/evals/100', { ok: true, json: async () => mkRep('scen_100', 0.1) });
   await p1;
   const rows = elements['scTbody'].children;
   if (rows.length !== 1) throw new Error('expected 1 row, got ' + rows.length);
@@ -896,28 +961,28 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
   const lA = loadScorecardEvals();
   elements['scRunSel'].value = 'rB';
   const lB = loadScorecardEvals();
-  pending['/monitor/api/runs/rB/metrics']({ ok: true, json: async () => ({ rows: [] }) });
-  pending['/monitor/api/runs/rB']({ ok: true, json: async () => ({ evals: [{ step: 500, report_digest: 'db', overall: { win_rate: 0.8 } }] }) });
+  resolveNext('/monitor/api/runs/rB/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/rB', { ok: true, json: async () => ({ evals: [{ step: 500, report_digest: 'db', overall: { win_rate: 0.8 } }] }) });
   await new Promise(r => setTimeout(r, 0));
-  pending['/monitor/api/runs/rB/evals/500']({ ok: true, json: async () => mkRep('scen_B', 0.8) });
+  resolveNext('/monitor/api/runs/rB/evals/500', { ok: true, json: async () => mkRep('scen_B', 0.8) });
   await lB;
-  pending['/monitor/api/runs/rA/metrics']({ ok: true, json: async () => ({ rows: [] }) });
-  pending['/monitor/api/runs/rA']({ ok: true, json: async () => ({ evals: [{ step: 100, report_digest: 'da', overall: { win_rate: 0.2 } }] }) });
+  resolveNext('/monitor/api/runs/rA/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/rA', { ok: true, json: async () => ({ evals: [{ step: 100, report_digest: 'da', overall: { win_rate: 0.2 } }] }) });
   await lA;
   if (state.scSelectedRun !== 'rB') throw new Error('stale run overwrote scSelectedRun: ' + state.scSelectedRun);
   if (elements['scEvalSel'].children.length !== 1 || elements['scEvalSel'].children[0].value !== '500') {
     throw new Error('stale run overwrote scEvalSel options');
   }
 
-  // F-022: Failed fetch clears previous rows and displays error state (no stale Record buttons left behind).
+  // F-022: Failed fetch clears previous rows and displays error state.
   elements['scRunSel'].value = 'rB';
+  elements['scEvalSel'].appendChild(h('option', { value: '999' }, '999'));
   elements['scEvalSel'].value = '999';
   const pErr = renderScorecard();
-  // Immediately after starting renderScorecard, previous rows must already be replaced with Loading placeholder.
   if (elements['scTbody'].children[0].children[0].children[0].text !== 'Loading evaluation report...') {
     throw new Error('old rows were not immediately cleared during loading');
   }
-  pending['/monitor/api/runs/rB/evals/999']({ ok: false, status: 500, text: async () => 'boom' });
+  resolveNext('/monitor/api/runs/rB/evals/999', { ok: false, status: 500, text: async () => 'boom' });
   await pErr;
   if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load report')) {
     throw new Error('expected error row after failed eval fetch');
@@ -926,17 +991,17 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
     throw new Error('failed eval fetch left stale pills or verbStrip behind');
   }
 
-  // F-022: Switching runs via the actual #scRunSel change listener synchronously clears previous options, rows, pills!
+  // F-022: Switching runs via #scRunSel change listener synchronously clears previous options, rows, pills!
   elements['scRunSel'].value = 'rFail';
-  const lFailPromise = elements['scRunSel'].listeners['change']();
+  elements['scRunSel'].listeners['change']();
   if (elements['scEvalSel'].children.length !== 0) {
     throw new Error('dropdown change listener did not synchronously clear previous eval options');
   }
   if (elements['scOverallPill'].textContent !== '-' || elements['scTbody'].children[0].children[0].children[0].text !== 'Loading run evaluations...') {
     throw new Error('dropdown change listener left previous run pills or rows visible while loading');
   }
-  pending['/monitor/api/runs/rFail/metrics']({ ok: false, status: 503, text: async () => 'offline' });
-  pending['/monitor/api/runs/rFail']({ ok: false, status: 503, text: async () => 'offline' });
+  resolveNext('/monitor/api/runs/rFail/metrics', { ok: false, status: 503, text: async () => 'offline' });
+  resolveNext('/monitor/api/runs/rFail', { ok: false, status: 503, text: async () => 'offline' });
   await new Promise(r => setTimeout(r, 0));
   if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load run details')) {
     throw new Error('rejected ensureLoaded did not render error state');
@@ -944,12 +1009,13 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
 
   // F-022: Comparison-run load failure invalidates in-flight renderScorecard and stays in error state!
   elements['scRunSel'].value = 'rB';
+  elements['scEvalSel'].replaceChildren(h('option', { value: '500' }, '500'));
   elements['scEvalSel'].value = '500';
   const pPrimary = renderScorecard();
   elements['scCmpRunSel'].value = 'rCmpBad';
   const pCmp = loadCompareEvals();
-  pending['/monitor/api/runs/rCmpBad/metrics']({ ok: false, status: 500, text: async () => 'cmp_err' });
-  pending['/monitor/api/runs/rCmpBad']({ ok: false, status: 500, text: async () => 'cmp_err' });
+  resolveNext('/monitor/api/runs/rCmpBad/metrics', { ok: false, status: 500, text: async () => 'cmp_err' });
+  resolveNext('/monitor/api/runs/rCmpBad', { ok: false, status: 500, text: async () => 'cmp_err' });
   await pCmp;
   await pPrimary;
   if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load comparison run')) {
@@ -957,46 +1023,124 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
   }
   console.log('OK_SCORECARD_RACE');
 
-  // Checkpoint & scenario dropdowns: grouped scenarios, per-run checkpoints, and rapid run-switch race safety.
-  state.scenarioGroups = [
-    { label: 'Overworld Stage A (2)', scenarios: ['ow_s1_spider_zero_hit', 'ow_s1_tentacle_solo'] },
-    { label: 'Caves Stage A (1)', scenarios: ['cv_s1_cave_spiders'] },
-  ];
-  populateScenarioSelectors();
-  if (elements['recScenario'].value !== 'ow_s1_tentacle_solo') {
-    throw new Error('recScenario did not default to ow_s1_tentacle_solo: ' + elements['recScenario'].value);
+  // F-003: Failed loadInfo shows placeholder and retries on next refreshAll.
+  const pInfoFail = loadInfo();
+  resolveNext('/monitor/api/info', { ok: false, status: 503, text: async () => 'down' });
+  await pInfoFail;
+  if (state.infoLoaded || !elements['recScenario'].children[0].children[0].text.includes('Failed to load scenarios')) {
+    throw new Error('failed loadInfo did not render error placeholder');
   }
-  if (elements['recScenario'].children.length !== 2 || elements['recScenario'].children[0].tagName !== 'optgroup') {
-    throw new Error('recScenario did not render grouped optgroups');
-  }
-  state.detailByRun['rCkptA'] = {
-    checkpoint_options: [
-      { value: 'best.pt', label: 'best.pt (step 100 · 80.0% win)' },
-      { value: 'checkpoints/registered/step-000000100.pt', label: 'registered/step-000000100.pt' },
+
+  // F-001 + F-006: refreshAll deduplicates requests (1 fetch per unique run) AND refreshes replay-only run B!
+  state.selectedRunId = 'runChart';
+  state.overlayIds = new Set(['runChart']);
+  state.detailByRun['runReplayOnly'] = { checkpoint_options: [], evals: [], segments: [] };
+  elements['recRunSel'].replaceChildren(
+    h('option', { value: 'runChart' }, 'runChart'),
+    h('option', { value: 'runReplayOnly' }, 'runReplayOnly'),
+  );
+  elements['recRunSel'].value = 'runReplayOnly';
+  const beforeChartCount = fetchCounts['/monitor/api/runs/runChart'] || 0;
+  const pRef = refreshAll();
+  resolveNext('/monitor/api/info', { ok: true, json: async () => ({
+    scenario_groups: [
+      { label: 'Overworld Stage A (2)', scenarios: ['ow_s1_spider_zero_hit', 'ow_s1_tentacle_solo'] },
+      { label: 'Caves Stage A (1)', scenarios: ['cv_s1_cave_spiders'] },
     ],
-  };
-  elements['recRunSel'].value = 'rCkptA';
-  await syncCheckpointSelector('recCkpt', 'rCkptA', 'best.pt');
-  if (elements['recCkpt'].value !== 'best.pt' || elements['recCkpt'].children.length !== 2) {
-    throw new Error('recCkpt did not populate checkpoint options for rCkptA');
+    scenarios: ['ow_s1_spider_zero_hit', 'ow_s1_tentacle_solo', 'cv_s1_cave_spiders'],
+  }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/runs', { ok: true, json: async () => ({ runs: [
+    { run_id: 'runChart', run_key: 'chart_run', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 100, total_steps: 1000, update: 1, segment_count: 1, replay_count: 0 },
+    { run_id: 'runReplayOnly', run_key: 'replay_run', host_type: 'wsl2', status: 'running', shard: 'overworld', stage: 'stage_a', steps: 200, total_steps: 1000, update: 2, segment_count: 1, replay_count: 0 },
+  ] }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/runs/runChart/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/runChart', { ok: true, json: async () => ({
+    run_key: 'chart_run', evals: [], segments: [],
+    checkpoint_options: [{ value: 'best.pt', label: 'best.pt' }, { value: 'latest.pt', label: 'latest.pt' }],
+  }) });
+  resolveNext('/monitor/api/runs/runReplayOnly/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/runReplayOnly', { ok: true, json: async () => ({
+    run_key: 'replay_run', evals: [], segments: [],
+    checkpoint_options: [
+      { value: 'best.pt', label: 'best.pt' },
+      { value: 'checkpoints/step-000000200.pt', label: 'step-000000200.pt' },
+    ],
+  }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/models', { ok: true, json: async () => ({ models: [] }) });
+  await pRef;
+  if (!state.infoLoaded || elements['recScenario'].value !== 'ow_s1_tentacle_solo') {
+    throw new Error('refreshAll did not recover scenario catalog: ' + elements['recScenario'].value);
   }
-  // Rapid switch: rSlow starts loading, then user switches to rFast; rSlow resolving later must NOT overwrite rFast!
+  if ((fetchCounts['/monitor/api/runs/runChart'] || 0) - beforeChartCount !== 1) {
+    throw new Error('expected exactly 1 detail fetch for runChart during refreshAll, got ' + ((fetchCounts['/monitor/api/runs/runChart'] || 0) - beforeChartCount));
+  }
+  if (elements['recCkpt'].value !== 'best.pt' || elements['recCkpt'].children.length !== 2) {
+    throw new Error('replay-only runReplayOnly checkpoints were not refreshed: ' + elements['recCkpt'].value);
+  }
+
+  // F-004: Disappearing selected intermediate checkpoint clears selection instead of silently switching to best.pt!
+  elements['recCkpt'].value = 'checkpoints/step-000000200.pt';
+  state.detailByRun['runReplayOnly'].checkpoint_options = [{ value: 'best.pt', label: 'best.pt' }];
+  await syncCheckpointSelector('recCkpt', 'runReplayOnly', 'best.pt');
+  if (elements['recCkpt'].value !== '') {
+    throw new Error('pruned checkpoint was silently replaced with: ' + elements['recCkpt'].value);
+  }
+
+  // Rapid switch race: rSlow resolves AFTER rFast -> rFast wins.
+  elements['recRunSel'].replaceChildren(
+    h('option', { value: 'rSlow' }, 'rSlow'),
+    h('option', { value: 'rFast' }, 'rFast'),
+  );
   elements['recRunSel'].value = 'rSlow';
   const pSlow = syncCheckpointSelector('recCkpt', 'rSlow', 'best.pt');
   elements['recRunSel'].value = 'rFast';
   const pFast = syncCheckpointSelector('recCkpt', 'rFast', 'best.pt');
-  pending['/monitor/api/runs/rFast/metrics']({ ok: true, json: async () => ({ rows: [] }) });
-  pending['/monitor/api/runs/rFast']({ ok: true, json: async () => ({
+  resolveNext('/monitor/api/runs/rFast/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/rFast', { ok: true, json: async () => ({
     checkpoint_options: [{ value: 'checkpoints/fast.pt', label: 'fast.pt' }],
   }) });
   await pFast;
-  pending['/monitor/api/runs/rSlow/metrics']({ ok: true, json: async () => ({ rows: [] }) });
-  pending['/monitor/api/runs/rSlow']({ ok: true, json: async () => ({
+  resolveNext('/monitor/api/runs/rSlow/metrics', { ok: true, json: async () => ({ rows: [] }) });
+  resolveNext('/monitor/api/runs/rSlow', { ok: true, json: async () => ({
     checkpoint_options: [{ value: 'checkpoints/slow.pt', label: 'slow.pt' }],
   }) });
   await pSlow;
   if (elements['recCkpt'].value !== 'checkpoints/fast.pt') {
     throw new Error('stale checkpoint response overwrote newer run selection: ' + elements['recCkpt'].value);
+  }
+
+  // F-007: Accepted POST followed by rejected /monitor/api/jobs keeps queued job_id in banner!
+  elements['recSeed'].value = '42';
+  elements['recMaxSteps'].value = '675';
+  const pSub = submitRecordJob();
+  resolveNext('/monitor/api/replays/record', { ok: true, json: async () => ({ job_id: 'job_abc123', status: 'queued' }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/jobs', { ok: false, status: 500, text: async () => 'jobs_down' });
+  await pSub;
+  if (!elements['viewerBanner'].textContent.includes('job_abc123') || elements['viewerBanner'].textContent.includes('Record failed')) {
+    throw new Error('jobs refresh failure misreported accepted submission: ' + elements['viewerBanner'].textContent);
+  }
+  const lastPost = fetchBodies[fetchBodies.length - 1];
+  if (lastPost.body.checkpoint !== 'checkpoints/fast.pt' || lastPost.body.scenario !== 'ow_s1_tentacle_solo') {
+    throw new Error('unexpected record payload: ' + JSON.stringify(lastPost.body));
+  }
+  // F-010: quickRecord binds the exact eval checkpoint and scenario into the POST payload.
+  elements['scRunSel'].replaceChildren(h('option', { value: 'rFast' }, 'rFast'));
+  elements['scRunSel'].value = 'rFast';
+  elements['scEvalSel'].replaceChildren(h('option', { value: '300' }, '300'));
+  elements['scEvalSel'].value = '300';
+  const pQuick = quickRecord('rFast', 300, 'checkpoints/registered/step-000000300.pt', 'cv_s1_cave_spiders', 77);
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/replays/record', { ok: true, json: async () => ({ job_id: 'job_q1', status: 'queued' }) });
+  await new Promise(r => setTimeout(r, 0));
+  resolveNext('/monitor/api/jobs', { ok: true, json: async () => ({ jobs: [] }) });
+  await pQuick;
+  const qPost = fetchBodies[fetchBodies.length - 1];
+  if (qPost.body.run_id !== 'rFast' || qPost.body.checkpoint !== 'checkpoints/registered/step-000000300.pt' || qPost.body.scenario !== 'cv_s1_cave_spiders' || qPost.body.seed !== 77) {
+    throw new Error('unexpected quickRecord payload: ' + JSON.stringify(qPost.body));
   }
   console.log('OK_DROPDOWNS');
 })().catch(e => { console.error(e); process.exit(1); });
@@ -1018,6 +1162,7 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
             self.assertEqual(set(flat_from_groups), set(ALL_REAL_LUA_SCENARIOS))
 
             import hashlib as _hl
+            import os as _os
             rid_dd = self.store.upsert_run(experiment="exp-dd", run_key="dd_run")["run_id"]
             best_sha16 = _hl.sha256(b"BEST").hexdigest()[:16]
             imm_ckpt = f"checkpoints/best-step-000012288-{best_sha16}.pt"
@@ -1032,20 +1177,54 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
                 is_best=True,
                 checkpoint_relpath=imm_ckpt,
             )
+            # F-002: Unsupported nested checkpoint & escaping symlink MUST NOT be advertised.
+            art_dd = self.store.run_artifact_dir(rid_dd)
+            (art_dd / "checkpoints" / "archive").mkdir(parents=True, exist_ok=True)
+            (art_dd / "checkpoints" / "archive" / "nested.pt").write_bytes(b"NESTED")
+            outside_pt = self.root / "outside.pt"
+            outside_pt.write_bytes(b"OUTSIDE")
+            _os.symlink(outside_pt, art_dd / "checkpoints" / "escape.pt")
+
             local_dir = self.root / "local_dd"
             local_dir.mkdir()
             (local_dir / "ckpt_u050.pt").write_bytes(b"LOCAL50")
             self.store.set_trusted_local_dir(rid_dd, local_dir)
+
             det = ui_client.get(f"/monitor/api/runs/{rid_dd}").json()
             reg_rel = det["evals"][-1]["checkpoint_relpath"]
+            opts_by_val = {o["value"]: o["label"] for o in det["checkpoint_options"]}
             opt_vals = [o["value"] for o in det["checkpoint_options"]]
             self.assertEqual(opt_vals[:2], ["best.pt", "latest.pt"])
             self.assertIn(reg_rel, opt_vals)
             self.assertIn("checkpoints/ckpt_u050.pt", opt_vals)
+            self.assertNotIn("checkpoints/archive/nested.pt", opt_vals)
+            self.assertNotIn("checkpoints/escape.pt", opt_vals)
+            # F-009: Real eval labels include step AND nested overall.win_rate percentage!
+            self.assertIn("step 12,288", opts_by_val["best.pt"])
+            self.assertIn("75.0% win", opts_by_val["best.pt"])
+            self.assertIn("75.0% win", opts_by_val[reg_rel])
             # Every advertised checkpoint_option MUST resolve through resolve_checkpoint_file!
             for v in opt_vals:
                 p = self.store.resolve_checkpoint_file(rid_dd, v)
                 self.assertTrue(p.is_file(), f"checkpoint option {v!r} failed to resolve")
+
+            # F-005: A newer unsaved is_best eval (no snapshot) MUST NOT mislabel older best.pt!
+            rep2 = _sample_report()
+            rep2["overall"]["win_rate"] = 0.95
+            self.store.record_eval(rid_dd, step=24576, update=2, report=rep2, is_best=True, checkpoint_relpath=None)
+            det2 = ui_client.get(f"/monitor/api/runs/{rid_dd}").json()
+            best_lbl2 = next(o["label"] for o in det2["checkpoint_options"] if o["value"] == "best.pt")
+            self.assertIn("step 12,288", best_lbl2)
+            self.assertNotIn("24,576", best_lbl2)
+
+            # F-008: Cyclic symlink alias MUST NOT break get_run_detail (returns 200 and skips cyclic latest.pt).
+            (art_dd / "checkpoints" / "latest.pt").unlink()
+            _os.symlink(art_dd / "checkpoints" / "latest.pt", art_dd / "checkpoints" / "latest.pt")
+            r_cyc = ui_client.get(f"/monitor/api/runs/{rid_dd}")
+            self.assertEqual(r_cyc.status_code, 200)
+            cyc_vals = [o["value"] for o in r_cyc.json()["checkpoint_options"]]
+            self.assertNotIn("latest.pt", cyc_vals)
+            self.assertIn("best.pt", cyc_vals)
         finally:
             jm.shutdown()
 
