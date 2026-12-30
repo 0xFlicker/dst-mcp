@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -19,8 +20,8 @@ from mlflow.entities import Metric, Param, RunTag
 from mlflow.exceptions import MlflowException
 from mlflow.tracking import MlflowClient
 
-from . import ALLOWED_MODEL_ALIASES, MAX_ARTIFACT_BYTES
-from .lineage import compute_anomalies
+from . import ALLOWED_MODEL_ALIASES, MAX_ARTIFACT_BYTES, MAX_GIT_DIFF_BYTES
+from .lineage import compute_anomalies, sha256_file
 
 SCALAR_METRIC_KEYS = (
     "actor_lr", "critic_lr", "ent_verb_coef", "ent_move_coef", "ent_arg_coef",
@@ -33,15 +34,34 @@ SCALAR_METRIC_KEYS = (
     "standoff",
 )
 
+RESERVED_TAG_PREFIXES = ("dst.", "mlflow.")
+
 
 def _safe_rel_path(rel_path: str) -> Path:
     """Validate strictly relative artifact path with no traversal or absolute roots."""
-    if not rel_path or rel_path.startswith("/") or "\\" in rel_path:
+    if not rel_path or rel_path.startswith("/") or "\\" in rel_path or "\x00" in rel_path:
         raise ValueError(f"invalid relative artifact path: {rel_path!r}")
     p = Path(rel_path)
     if p.is_absolute() or any(part in ("", ".", "..") for part in p.parts):
         raise ValueError(f"unsafe relative artifact path: {rel_path!r}")
     return p
+
+
+def _validate_upload_artifact_path(rel_path: str) -> Path:
+    """Allow caller artifact uploads ONLY inside checkpoints/*.pt or replays/**.{dstreplay,rl.jsonl}."""
+    p = _safe_rel_path(rel_path)
+    if len(p.parts) < 2:
+        raise ValueError(f"artifact path must be inside checkpoints/ or replays/: {rel_path!r}")
+    top = p.parts[0]
+    if top == "checkpoints":
+        if len(p.parts) != 2 or p.suffix != ".pt":
+            raise ValueError(f"checkpoint uploads must be checkpoints/<name>.pt: {rel_path!r}")
+        return p
+    if top == "replays":
+        if p.name.endswith(".dstreplay") or p.name.endswith(".rl.jsonl"):
+            return p
+        raise ValueError(f"replay uploads must end with .dstreplay or .rl.jsonl: {rel_path!r}")
+    raise ValueError(f"unsupported upload namespace {top!r} (allowed: checkpoints, replays)")
 
 
 def _artifact_dir_from_uri(uri: str) -> Path:
@@ -55,8 +75,19 @@ def _sanitize_mlflow_metric_name(name: str) -> str:
     return "".join(ch if (ch.isalnum() or ch in ("_", "-", ".", "/", " ")) else "_" for ch in name)
 
 
+def _sanitize_model_name(name: str) -> str:
+    return "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in name)
+
+
 def _is_finite_number(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    tmp.replace(path)
 
 
 def _append_jsonl(path: Path, row: Mapping[str, Any]) -> None:
@@ -81,8 +112,13 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _canonical_event_id(payload: Mapping[str, Any]) -> str:
+    raw = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:20]
+
+
 class MonitorStore:
-    """Thread-safe MLflow + fast local-index store for training campaigns, evals, models, and replays."""
+    """Thread-safe MLflow + O(1) indexed store for training campaigns, evals, models, and replays."""
 
     def __init__(self, root_dir: str | Path):
         self.root = Path(root_dir).expanduser().resolve()
@@ -90,17 +126,20 @@ class MonitorStore:
         self.db_path = self.root / "mlflow.db"
         self.artifacts_root = self.root / "artifacts"
         self.artifacts_root.mkdir(parents=True, exist_ok=True)
+        self._trusted_dirs_path = self.root / "trusted_local_dirs.json"
         self.tracking_uri = f"sqlite:///{self.db_path}"
         self.client = MlflowClient(tracking_uri=self.tracking_uri, registry_uri=self.tracking_uri)
-        # Ensure SQLite WAL mode for concurrent reads from UI + writes from ingest.
         self._enable_wal()
         self._lock = threading.RLock()
         self._heartbeats: dict[str, dict[str, Any]] = {}
+        self._trusted_local_dirs: dict[str, str] = self._load_trusted_dirs()
+        self._run_key_index: dict[tuple[str, str], str] = {}
+        self._metric_steps: dict[str, set[int]] = {}
+        self._latest_metric: dict[str, dict[str, Any]] = {}
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
-        self._load_persisted_heartbeats()
+        self._hydrate_indexes()
 
     def _enable_wal(self) -> None:
-        # Force MLflow to initialize schema first, then set WAL pragma.
         try:
             self.client.search_experiments(max_results=1)
         except Exception:
@@ -110,16 +149,62 @@ class MonitorStore:
                 conn.execute("PRAGMA journal_mode=WAL;")
                 conn.execute("PRAGMA synchronous=NORMAL;")
 
-    def _load_persisted_heartbeats(self) -> None:
+    def _load_trusted_dirs(self) -> dict[str, str]:
+        if not self._trusted_dirs_path.is_file():
+            return {}
+        try:
+            data = json.loads(self._trusted_dirs_path.read_text(encoding="utf-8"))
+            return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def set_trusted_local_dir(self, run_id: str, local_dir: Path) -> None:
+        """Record a hub-authorized local checkpoint directory (never writable via remote tags)."""
+        resolved = str(Path(local_dir).expanduser().resolve())
+        with self._lock:
+            self._trusted_local_dirs[run_id] = resolved
+            _atomic_write_text(self._trusted_dirs_path, json.dumps(self._trusted_local_dirs, indent=2) + "\n")
+
+    def _contained_artifact_dir(self, uri: str) -> Path:
+        art = _artifact_dir_from_uri(uri).resolve()
+        if art != self.artifacts_root and self.artifacts_root not in art.parents:
+            raise ValueError(f"run artifact directory escapes configured root: {art}")
+        return art
+
+    def _hydrate_indexes(self) -> None:
         for exp in self.client.search_experiments():
             for run in self.client.search_runs([exp.experiment_id], max_results=500):
-                art = _artifact_dir_from_uri(run.info.artifact_uri)
+                rid = run.info.run_id
+                rkey = run.data.tags.get("dst.run_key")
+                if rkey:
+                    self._run_key_index[(exp.experiment_id, rkey)] = rid
+                try:
+                    art = self._contained_artifact_dir(run.info.artifact_uri)
+                except ValueError:
+                    continue
                 hb_file = art / "monitor" / "heartbeat.json"
                 if hb_file.is_file():
                     try:
-                        self._heartbeats[run.info.run_id] = json.loads(hb_file.read_text(encoding="utf-8"))
+                        self._heartbeats[rid] = json.loads(hb_file.read_text(encoding="utf-8"))
                     except (OSError, json.JSONDecodeError):
                         pass
+                lm_file = art / "monitor" / "latest_metric.json"
+                if lm_file.is_file():
+                    try:
+                        self._latest_metric[rid] = json.loads(lm_file.read_text(encoding="utf-8"))
+                    except (OSError, json.JSONDecodeError):
+                        pass
+
+    def _ensure_step_index_locked(self, run_id: str, art: Path) -> set[int]:
+        steps = self._metric_steps.get(run_id)
+        if steps is not None:
+            return steps
+        rows = _read_jsonl(art / "monitor" / "metrics_cache.jsonl")
+        steps = {int(r["steps"]) for r in rows if isinstance(r.get("steps"), (int, float))}
+        self._metric_steps[run_id] = steps
+        if rows and run_id not in self._latest_metric:
+            self._latest_metric[run_id] = rows[-1]
+        return steps
 
     def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
         q: asyncio.Queue = asyncio.Queue(maxsize=256)
@@ -157,11 +242,17 @@ class MonitorStore:
 
     def get_or_create_experiment(self, name: str) -> str:
         exp_name = (name or "default").strip() or "default"
+        if len(exp_name) > 128 or "\x00" in exp_name:
+            raise ValueError(f"invalid experiment name: {name!r}")
         with self._lock:
             existing = self.client.get_experiment_by_name(exp_name)
             if existing is not None:
+                # Enforce containment even for pre-existing experiments.
+                self._contained_artifact_dir(existing.artifact_location)
                 return existing.experiment_id
-            exp_art = self.artifacts_root / _sanitize_mlflow_metric_name(exp_name)
+            # Opaque single-component directory prevents any path traversal from experiment names.
+            opaque = "exp_" + hashlib.sha256(exp_name.encode("utf-8")).hexdigest()[:16]
+            exp_art = (self.artifacts_root / opaque).resolve()
             exp_art.mkdir(parents=True, exist_ok=True)
             return self.client.create_experiment(exp_name, artifact_location=exp_art.as_uri())
 
@@ -175,21 +266,32 @@ class MonitorStore:
         stage: str | None = None,
         params: Mapping[str, Any] | None = None,
         tags: Mapping[str, Any] | None = None,
+        allow_reserved_tags: bool = False,
     ) -> dict[str, Any]:
         """Idempotently find or create one continuous MLflow run per (experiment, run_key)."""
-        if not run_key or not run_key.strip():
-            raise ValueError("run_key must be non-empty")
+        if not run_key or not run_key.strip() or len(run_key.strip()) > 160 or "\x00" in run_key:
+            raise ValueError("run_key must be 1..=160 printable characters")
         run_key = run_key.strip()
         with self._lock:
             exp_id = self.get_or_create_experiment(experiment)
-            # Search existing campaign run by exact dst.run_key tag.
-            matches = self.client.search_runs(
-                [exp_id],
-                filter_string=f"tags.`dst.run_key` = '{run_key.replace(chr(39), '')}'",
-                max_results=5,
-            )
-            if matches:
-                run = matches[0]
+            # Lossless exact-identity lookup (no filter string escaping ambiguity).
+            existing_id = self._run_key_index.get((exp_id, run_key))
+            run = None
+            if existing_id:
+                try:
+                    cand = self.client.get_run(existing_id)
+                    if cand.data.tags.get("dst.run_key") == run_key:
+                        run = cand
+                except MlflowException:
+                    pass
+            if run is None:
+                for cand in self.client.search_runs([exp_id], max_results=500):
+                    if cand.data.tags.get("dst.run_key") == run_key:
+                        run = cand
+                        self._run_key_index[(exp_id, run_key)] = cand.info.run_id
+                        break
+
+            if run is not None:
                 run_id = run.info.run_id
                 created = False
             else:
@@ -198,15 +300,11 @@ class MonitorStore:
                     init_tags["dst.shard"] = str(shard)
                 if stage:
                     init_tags["dst.stage"] = str(stage)
-                run = self.client.create_run(
-                    exp_id,
-                    run_name=run_name or run_key,
-                    tags=init_tags,
-                )
+                run = self.client.create_run(exp_id, run_name=run_name or run_key, tags=init_tags)
                 run_id = run.info.run_id
+                self._run_key_index[(exp_id, run_key)] = run_id
                 created = True
 
-            # Record params only for keys not yet set (MLflow params are immutable once written).
             existing_params = set(run.data.params.keys())
             new_params: list[Param] = []
             for k, v in (params or {}).items():
@@ -225,13 +323,17 @@ class MonitorStore:
             for k, v in (tags or {}).items():
                 if v is None:
                     continue
+                sk = str(k)
+                # Prevent remote callers from overwriting reserved campaign/trust tags.
+                if not allow_reserved_tags and sk.startswith(RESERVED_TAG_PREFIXES):
+                    continue
                 sval = json.dumps(v, sort_keys=True) if isinstance(v, (dict, list)) else str(v)
-                tag_objs.append(RunTag(str(k)[:250], sval[:4990]))
+                tag_objs.append(RunTag(sk[:250], sval[:4990]))
 
             if new_params or tag_objs:
                 self.client.log_batch(run_id, params=new_params, tags=tag_objs)
 
-            art_dir = _artifact_dir_from_uri(run.info.artifact_uri)
+            art_dir = self._contained_artifact_dir(run.info.artifact_uri)
             (art_dir / "monitor").mkdir(parents=True, exist_ok=True)
             res = {"run_id": run_id, "experiment_id": exp_id, "run_key": run_key, "created": created}
         self.publish_event("run_upserted", res)
@@ -239,7 +341,7 @@ class MonitorStore:
 
     def run_artifact_dir(self, run_id: str) -> Path:
         run = self.client.get_run(run_id)
-        art = _artifact_dir_from_uri(run.info.artifact_uri)
+        art = self._contained_artifact_dir(run.info.artifact_uri)
         art.mkdir(parents=True, exist_ok=True)
         return art
 
@@ -250,25 +352,40 @@ class MonitorStore:
         *,
         git_diff: str | None = None,
     ) -> dict[str, Any]:
-        """Append an immutable revision segment (code/flag/host transition) to a campaign run."""
+        """Idempotently append an immutable revision segment (deduplicated by segment_id)."""
         with self._lock:
             art = self.run_artifact_dir(run_id)
             seg_path = art / "monitor" / "revision_segments.jsonl"
             existing = _read_jsonl(seg_path)
-            seg_idx = len(existing)
             record = dict(segment)
+            record.pop("git_diff", None)
+            seg_id = str(record.get("segment_id") or _canonical_event_id({
+                "start_step": record.get("start_step", 0),
+                "start_update": record.get("start_update", 0),
+                "git_sha": record.get("git_sha"),
+                "hostname": record.get("hostname"),
+                "host_type": record.get("host_type"),
+                "luajit_mode": record.get("luajit_mode"),
+                "provenance": record.get("provenance"),
+                "note": record.get("note"),
+            }))
+            for prev in existing:
+                if prev.get("segment_id") == seg_id:
+                    return prev
+
+            seg_idx = len(existing)
             record.setdefault("ts", time.time())
+            record["segment_id"] = seg_id
             record["segment_idx"] = seg_idx
 
             if git_diff:
+                raw_bytes = git_diff.encode("utf-8", errors="replace")
+                if len(raw_bytes) > MAX_GIT_DIFF_BYTES:
+                    git_diff = raw_bytes[:MAX_GIT_DIFF_BYTES].decode("utf-8", errors="ignore") + "\n... [truncated]\n"
+                    record["git_diff_truncated"] = True
                 diff_rel = f"monitor/segment_{seg_idx:03d}.diff"
-                diff_path = art / diff_rel
-                diff_path.parent.mkdir(parents=True, exist_ok=True)
-                diff_path.write_text(git_diff, encoding="utf-8")
+                _atomic_write_text(art / diff_rel, git_diff)
                 record["git_diff_artifact"] = diff_rel
-
-            record.pop("git_diff", None)
-            _append_jsonl(seg_path, record)
 
             tags = [
                 RunTag("dst.segment_count", str(seg_idx + 1)),
@@ -291,34 +408,33 @@ class MonitorStore:
             for dk in ("train_bin_sha256", "val_bin_sha256", "scripts_zip_sha256", "dst_build", "obs_schema"):
                 if digests.get(dk):
                     tags.append(RunTag(f"dst.data.{dk}", str(digests[dk])))
+            # Commit MLflow tags BEFORE appending to durable segment log.
             self.client.log_batch(run_id, tags=tags)
+            _append_jsonl(seg_path, record)
+
         self.publish_event("segment", {"run_id": run_id, "segment": record})
         return record
 
     def record_metrics(self, run_id: str, rows: list[Mapping[str, Any]]) -> int:
-        """Record a batch of update metric dicts into MLflow and the fast local cache."""
+        """Record update metrics into MLflow FIRST, committing cache/dedup only after MLflow succeeds."""
         if not rows:
             return 0
         with self._lock:
             art = self.run_artifact_dir(run_id)
-            cache_path = art / "monitor" / "metrics_cache.jsonl"
-            existing_steps = {
-                int(r["steps"]) for r in _read_jsonl(cache_path) if isinstance(r.get("steps"), (int, float))
-            }
+            committed_steps = self._ensure_step_index_locked(run_id, art)
+            pending_rows: list[dict[str, Any]] = []
+            seen_batch: set[int] = set()
             ml_metrics: list[Metric] = []
-            added = 0
-            last_row: dict[str, Any] | None = None
+
             for raw in rows:
                 row = dict(raw)
                 step = int(row.get("steps", 0))
-                if step in existing_steps:
+                if step in committed_steps or step in seen_batch:
                     continue
-                existing_steps.add(step)
+                seen_batch.add(step)
                 ts_ms = int(float(row.get("ts", time.time())) * 1000)
                 row.setdefault("ts", ts_ms / 1000.0)
-                _append_jsonl(cache_path, row)
-                added += 1
-                last_row = row
+                pending_rows.append(row)
 
                 for key in SCALAR_METRIC_KEYS:
                     val = row.get(key)
@@ -326,13 +442,7 @@ class MonitorStore:
                         ml_metrics.append(Metric(key, float(val), ts_ms, step))
                 if isinstance(row.get("early_stop"), bool):
                     ml_metrics.append(Metric("early_stop", 1.0 if row["early_stop"] else 0.0, ts_ms, step))
-                val_ov = row.get("validation")
-                if isinstance(val_ov, Mapping):
-                    for vk in ("win_rate", "avg_return", "death_rate", "avg_dmg_taken",
-                               "avg_hits_taken", "avg_steps", "action_ok_rate"):
-                        vv = val_ov.get(vk)
-                        if _is_finite_number(vv):
-                            ml_metrics.append(Metric(f"val/{vk}", float(vv), ts_ms, step))
+                # Validation scalars are logged authoritatively in record_eval (single source of truth).
                 ema = row.get("ema")
                 if isinstance(ema, Mapping):
                     for sname, sstats in ema.items():
@@ -342,21 +452,32 @@ class MonitorStore:
                                        float(sstats["win"]), ts_ms, step)
                             )
 
-            # MLflow caps log_batch at 1000 metrics per call.
+            if not pending_rows:
+                return 0
+
+            # 1. Write all MLflow batches + summary tags FIRST so failures remain safely retryable.
             for idx in range(0, len(ml_metrics), 900):
                 self.client.log_batch(run_id, metrics=ml_metrics[idx:idx + 900])
 
-            if last_row is not None:
-                tags = [
-                    RunTag("dst.latest_step", str(int(last_row.get("steps", 0)))),
-                    RunTag("dst.latest_update", str(int(last_row.get("update", 0)))),
-                ]
-                if _is_finite_number(last_row.get("samples_per_second")):
-                    tags.append(RunTag("dst.latest_sps", f"{float(last_row['samples_per_second']):.1f}"))
-                self.client.log_batch(run_id, tags=tags)
+            last_row = pending_rows[-1]
+            tags = [
+                RunTag("dst.latest_step", str(int(last_row.get("steps", 0)))),
+                RunTag("dst.latest_update", str(int(last_row.get("update", 0)))),
+            ]
+            if _is_finite_number(last_row.get("samples_per_second")):
+                tags.append(RunTag("dst.latest_sps", f"{float(last_row['samples_per_second']):.1f}"))
+            self.client.log_batch(run_id, tags=tags)
 
-        if last_row is not None:
-            self.publish_event("metrics", {"run_id": run_id, "added": added, "latest": last_row})
+            # 2. Only AFTER MLflow accepts all writes, commit to cache & O(1) indexes.
+            cache_path = art / "monitor" / "metrics_cache.jsonl"
+            for row in pending_rows:
+                _append_jsonl(cache_path, row)
+                committed_steps.add(int(row["steps"]))
+            self._latest_metric[run_id] = last_row
+            _atomic_write_text(art / "monitor" / "latest_metric.json", json.dumps(last_row, allow_nan=False) + "\n")
+            added = len(pending_rows)
+
+        self.publish_event("metrics", {"run_id": run_id, "added": added, "latest": last_row})
         return added
 
     def record_eval(
@@ -369,17 +490,46 @@ class MonitorStore:
         behavior_text: str | None = None,
         is_best: bool = False,
         checkpoint_relpath: str | None = None,
+        register_model: bool = True,
     ) -> dict[str, Any]:
-        """Persist full 55-scenario Behavior Runner report + auto-register MLflow Model Version on new_best."""
+        """Idempotently persist eval report + single-path validation metrics + verified Model Version."""
+        step = int(step)
+        if step < 0:
+            raise ValueError("eval step must be non-negative")
         with self._lock:
             run = self.client.get_run(run_id)
-            art = _artifact_dir_from_uri(run.info.artifact_uri)
+            art = self._contained_artifact_dir(run.info.artifact_uri)
+            idx_path = art / "monitor" / "evals_index.jsonl"
+            existing_rows = _read_jsonl(idx_path)
+
+            verified_ckpt_rel: str | None = None
+            verified_ckpt_sha: str | None = None
+            if checkpoint_relpath:
+                safe_ckpt = _validate_upload_artifact_path(checkpoint_relpath)
+                if safe_ckpt.parts[0] != "checkpoints":
+                    raise ValueError(f"checkpoint_relpath must be inside checkpoints/: {checkpoint_relpath!r}")
+                ckpt_abs = (art / safe_ckpt).resolve()
+                if art not in ckpt_abs.parents or not ckpt_abs.is_file():
+                    raise ValueError(f"checkpoint artifact does not exist: {checkpoint_relpath!r}")
+                verified_ckpt_rel = safe_ckpt.as_posix()
+                verified_ckpt_sha = sha256_file(ckpt_abs)
+
+            eval_digest = _canonical_event_id({
+                "step": step,
+                "overall": report.get("overall"),
+                "passed": report.get("passed"),
+                "is_best": bool(is_best),
+                "checkpoint_sha256": verified_ckpt_sha,
+            })
+            for prev in existing_rows:
+                if int(prev.get("step", -1)) == step and prev.get("eval_digest") == eval_digest:
+                    return {"run_id": run_id, "eval": prev, "model_version": prev.get("model_version"), "deduplicated": True}
+
             eval_dir = art / "evals" / f"eval-{step:09d}"
             eval_dir.mkdir(parents=True, exist_ok=True)
-            report_path = eval_dir / "report.json"
-            report_path.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+            _atomic_write_text(eval_dir / "report.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
             if behavior_text is not None:
-                (eval_dir / "behavior.txt").write_text(behavior_text, encoding="utf-8")
+                _atomic_write_text(eval_dir / "behavior.txt", behavior_text)
 
             tiers = report.get("tiers") or {}
             tier_total = len(tiers)
@@ -391,7 +541,8 @@ class MonitorStore:
                 Metric("val/tier_passed", float(tier_passed), ts_ms, step),
                 Metric("val/tier_total", float(tier_total), ts_ms, step),
             ]
-            for vk in ("win_rate", "avg_return", "death_rate", "avg_dmg_taken", "avg_hits_taken", "avg_steps"):
+            for vk in ("win_rate", "avg_return", "death_rate", "avg_dmg_taken",
+                       "avg_hits_taken", "avg_steps", "action_ok_rate"):
                 if _is_finite_number(ov.get(vk)):
                     ml_metrics.append(Metric(f"val/{vk}", float(ov[vk]), ts_ms, step))
             for sname, st in tiers.items():
@@ -405,9 +556,10 @@ class MonitorStore:
                 self.client.log_batch(run_id, metrics=ml_metrics[idx:idx + 900])
 
             entry = {
-                "step": int(step),
+                "step": step,
                 "update": update,
                 "ts": time.time(),
+                "eval_digest": eval_digest,
                 "is_best": bool(is_best),
                 "passed": bool(report.get("passed")),
                 "tier_passed": tier_passed,
@@ -416,58 +568,72 @@ class MonitorStore:
                 "buried_verbs": list(report.get("buried_verbs") or []),
                 "spammed_verbs": list(report.get("spammed_verbs") or []),
                 "standoff": (report.get("standoff") or {}).get("passed"),
-                "report_relpath": f"evals/eval-{step:09d}/report.json",
-                "checkpoint_relpath": checkpoint_relpath,
+                "checkpoint_relpath": verified_ckpt_rel,
+                "checkpoint_sha256": verified_ckpt_sha,
             }
-            idx_path = art / "monitor" / "evals_index.jsonl"
-            existing = [r for r in _read_jsonl(idx_path) if int(r.get("step", -1)) != int(step)]
-            existing.append(entry)
-            existing.sort(key=lambda r: int(r.get("step", 0)))
-            idx_path.write_text(
-                "".join(json.dumps(r, allow_nan=False) + "\n" for r in existing),
-                encoding="utf-8",
-            )
 
             model_version_info = None
-            if is_best:
-                model_version_info = self._register_best_version(
-                    run, step=step, update=update, entry=entry, checkpoint_relpath=checkpoint_relpath
+            # Only register a Model Version when verified checkpoint weights exist.
+            if is_best and register_model and verified_ckpt_rel and verified_ckpt_sha:
+                model_version_info = self._register_best_version_idempotent(
+                    run,
+                    step=step,
+                    update=update,
+                    entry=entry,
+                    checkpoint_relpath=verified_ckpt_rel,
+                    checkpoint_sha256=verified_ckpt_sha,
                 )
+                entry["model_version"] = model_version_info
                 tags = [
                     RunTag("dst.best_step", str(step)),
                     RunTag("dst.best_win_rate", f"{float(ov.get('win_rate', 0.0)):.4f}"),
                     RunTag("dst.best_avg_hits", f"{float(ov.get('avg_hits_taken', 0.0)):.2f}"),
                     RunTag("dst.best_tier_pass", f"{tier_passed}/{tier_total}"),
+                    RunTag("dst.best_model_name", model_version_info["model_name"]),
+                    RunTag("dst.best_model_version", str(model_version_info["version"])),
                 ]
-                if model_version_info:
-                    tags.append(RunTag("dst.best_model_name", model_version_info["model_name"]))
-                    tags.append(RunTag("dst.best_model_version", str(model_version_info["version"])))
                 self.client.log_batch(run_id, tags=tags)
+
+            updated = [r for r in existing_rows if int(r.get("step", -1)) != step]
+            updated.append(entry)
+            updated.sort(key=lambda r: int(r.get("step", 0)))
+            _atomic_write_text(idx_path, "".join(json.dumps(r, allow_nan=False) + "\n" for r in updated))
 
         payload = {"run_id": run_id, "eval": entry, "model_version": model_version_info}
         self.publish_event("eval", payload)
         return payload
 
-    def _register_best_version(
+    def _register_best_version_idempotent(
         self,
         run: Any,
         *,
         step: int,
         update: int | None,
         entry: Mapping[str, Any],
-        checkpoint_relpath: str | None,
+        checkpoint_relpath: str,
+        checkpoint_sha256: str,
     ) -> dict[str, Any]:
         tags = run.data.tags
         shard = tags.get("dst.shard") or "overworld"
         stage = tags.get("dst.stage") or "full"
-        model_name = _sanitize_mlflow_metric_name(f"dst-{shard}-{stage}")
+        model_name = _sanitize_model_name(f"dst-{shard}-{stage}")
         try:
             self.client.get_registered_model(model_name)
         except MlflowException:
             self.client.create_registered_model(model_name)
 
+        # Deduplicate against existing versions for the same (run_id, step, checkpoint_sha256).
+        for prev in self.client.search_model_versions(f"name='{model_name}'", max_results=200):
+            ptags = prev.tags or {}
+            if (
+                prev.run_id == run.info.run_id
+                and ptags.get("dst.step") == str(step)
+                and ptags.get("dst.checkpoint_sha256") == checkpoint_sha256
+            ):
+                return {"model_name": model_name, "version": str(prev.version), "source": prev.source, "tags": dict(ptags)}
+
         art_uri = run.info.artifact_uri.rstrip("/")
-        source = f"{art_uri}/{checkpoint_relpath}" if checkpoint_relpath else f"{art_uri}/evals/eval-{step:09d}"
+        source = f"{art_uri}/{checkpoint_relpath}"
         ov = entry.get("overall") or {}
         mv_tags = {
             "dst.run_key": tags.get("dst.run_key", run.info.run_name or run.info.run_id),
@@ -480,7 +646,8 @@ class MonitorStore:
             "dst.tier_pass": f"{entry['tier_passed']}/{entry['tier_total']}",
             "dst.standoff": str(entry.get("standoff", "")),
             "dst.git_sha": tags.get("dst.latest_git_sha", ""),
-            "dst.checkpoint_relpath": checkpoint_relpath or "",
+            "dst.checkpoint_relpath": checkpoint_relpath,
+            "dst.checkpoint_sha256": checkpoint_sha256,
         }
         mv = self.client.create_model_version(
             name=model_name,
@@ -504,11 +671,18 @@ class MonitorStore:
         with self._lock:
             hb = dict(payload)
             hb["ts"] = float(hb.get("ts") or time.time())
+            prev = self._heartbeats.get(run_id)
+            # Never let a late out-of-order "running" heartbeat overwrite a newer terminal status.
+            if (
+                prev
+                and prev.get("status") in ("finished", "failed", "stopped")
+                and hb.get("status") == "running"
+                and hb["ts"] <= float(prev.get("ts", 0.0)) + 5.0
+            ):
+                return prev
             self._heartbeats[run_id] = hb
             art = self.run_artifact_dir(run_id)
-            hb_path = art / "monitor" / "heartbeat.json"
-            hb_path.parent.mkdir(parents=True, exist_ok=True)
-            hb_path.write_text(json.dumps(hb, allow_nan=False) + "\n", encoding="utf-8")
+            _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
             if hb.get("status") in ("finished", "failed", "stopped"):
                 ml_status = {"finished": "FINISHED", "failed": "FAILED", "stopped": "KILLED"}[hb["status"]]
                 try:
@@ -526,10 +700,10 @@ class MonitorStore:
         *,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Store an uploaded artifact safely inside a run's MLflow artifact directory."""
+        """Store an uploaded checkpoint or replay safely inside a run's MLflow artifact directory."""
         if len(data) > MAX_ARTIFACT_BYTES:
             raise ValueError(f"artifact exceeds {MAX_ARTIFACT_BYTES} byte limit ({len(data)} bytes)")
-        safe = _safe_rel_path(rel_path)
+        safe = _validate_upload_artifact_path(rel_path)
         with self._lock:
             art = self.run_artifact_dir(run_id).resolve()
             dest = (art / safe).resolve()
@@ -544,9 +718,10 @@ class MonitorStore:
                 "run_id": run_id,
                 "rel_path": safe.as_posix(),
                 "bytes": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
                 "ts": time.time(),
             }
-            if safe.suffix == ".dstreplay":
+            if safe.name.endswith(".dstreplay"):
                 self._index_replay_locked(run_id, art, safe, metadata or {})
             elif safe.name.startswith("step-") and safe.suffix == ".pt":
                 self._prune_intermediate_checkpoints_locked(art)
@@ -560,13 +735,13 @@ class MonitorStore:
         *,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Index a replay file already written inside the run's artifact directory."""
         with self._lock:
             art = self.run_artifact_dir(run_id).resolve()
             resolved = replay_path.resolve()
             if art not in resolved.parents:
                 raise ValueError("replay file must reside inside the run's artifact directory")
             rel = resolved.relative_to(art)
+            _validate_upload_artifact_path(rel.as_posix())
             entry = self._index_replay_locked(run_id, art, rel, metadata or {})
         self.publish_event("replay_ready", {"run_id": run_id, "replay": entry})
         return entry
@@ -593,19 +768,22 @@ class MonitorStore:
             "rel_path": rel_path.as_posix(),
             "telemetry_relpath": sidecar.as_posix() if (art / sidecar).is_file() else None,
             "filename": rel_path.name,
-            "scenario": scenario or stem,
+            "scenario": str(scenario or stem),
             "seed": int(seed) if seed is not None else None,
             "checkpoint": metadata.get("checkpoint"),
+            "checkpoint_sha256": metadata.get("checkpoint_sha256"),
             "step": metadata.get("step"),
+            "max_steps": metadata.get("max_steps"),
+            "shard": metadata.get("shard"),
             "outcome": metadata.get("outcome"),
             "return": metadata.get("return"),
             "steps": metadata.get("steps"),
-            "reason": metadata.get("reason", "recorded"),
+            "reason": str(metadata.get("reason", "recorded")),
             "ts": time.time(),
         }
         rows = [r for r in _read_jsonl(idx_path) if r.get("rel_path") != entry["rel_path"]]
         rows.append(entry)
-        idx_path.write_text("".join(json.dumps(r, allow_nan=False) + "\n" for r in rows), encoding="utf-8")
+        _atomic_write_text(idx_path, "".join(json.dumps(r, allow_nan=False) + "\n" for r in rows))
         return entry
 
     def _prune_intermediate_checkpoints_locked(self, art: Path, keep_recent: int = 2) -> list[str]:
@@ -622,7 +800,7 @@ class MonitorStore:
                 pass
         return removed
 
-    # ----- Read APIs for Dashboard -----
+    # ----- Read APIs for Dashboard (O(1) per run in list_runs) -----
 
     def list_runs(self) -> list[dict[str, Any]]:
         now = time.time()
@@ -636,9 +814,19 @@ class MonitorStore:
                 )
                 for run in runs:
                     rid = run.info.run_id
-                    art = _artifact_dir_from_uri(run.info.artifact_uri)
-                    metrics = _read_jsonl(art / "monitor" / "metrics_cache.jsonl")
-                    latest_m = metrics[-1] if metrics else None
+                    try:
+                        art = self._contained_artifact_dir(run.info.artifact_uri)
+                    except ValueError:
+                        continue
+                    latest_m = self._latest_metric.get(rid)
+                    if latest_m is None:
+                        lm_file = art / "monitor" / "latest_metric.json"
+                        if lm_file.is_file():
+                            try:
+                                latest_m = json.loads(lm_file.read_text(encoding="utf-8"))
+                                self._latest_metric[rid] = latest_m
+                            except (OSError, json.JSONDecodeError):
+                                latest_m = None
                     evals = _read_jsonl(art / "monitor" / "evals_index.jsonl")
                     latest_e = evals[-1] if evals else None
                     best_e = max(
@@ -662,12 +850,15 @@ class MonitorStore:
                     elif status == "running" and latest_m and (now - float(latest_m.get("ts", 0))) > 600:
                         status = "idle"
 
+                    # Derive report path strictly from integer step (never trusting stored path strings).
                     latest_eval_full = None
-                    if latest_e and (art / latest_e["report_relpath"]).is_file():
-                        try:
-                            latest_eval_full = json.loads((art / latest_e["report_relpath"]).read_text(encoding="utf-8"))
-                        except (OSError, json.JSONDecodeError):
-                            pass
+                    if latest_e and isinstance(latest_e.get("step"), int):
+                        ep = (art / "evals" / f"eval-{int(latest_e['step']):09d}" / "report.json").resolve()
+                        if art in ep.parents and ep.is_file():
+                            try:
+                                latest_eval_full = json.loads(ep.read_text(encoding="utf-8"))
+                            except (OSError, json.JSONDecodeError):
+                                pass
 
                     alerts = compute_anomalies(latest_m, latest_eval_full, hb, now=now)
                     total_steps = None
@@ -717,7 +908,7 @@ class MonitorStore:
         with self._lock:
             run = self.client.get_run(run_id)
             exp = self.client.get_experiment(run.info.experiment_id)
-            art = _artifact_dir_from_uri(run.info.artifact_uri)
+            art = self._contained_artifact_dir(run.info.artifact_uri)
             segments = _read_jsonl(art / "monitor" / "revision_segments.jsonl")
             evals = _read_jsonl(art / "monitor" / "evals_index.jsonl")
             replays = _read_jsonl(art / "monitor" / "replays_index.jsonl")
@@ -733,7 +924,6 @@ class MonitorStore:
                 "status": run.info.status.lower(),
                 "params": run.data.params,
                 "tags": run.data.tags,
-                "artifact_dir": str(art),
                 "segments": segments,
                 "evals": evals,
                 "replays": replays,
@@ -746,16 +936,22 @@ class MonitorStore:
         return _read_jsonl(art / "monitor" / "metrics_cache.jsonl")
 
     def get_eval_report(self, run_id: str, step: int) -> dict[str, Any]:
-        art = self.run_artifact_dir(run_id)
-        p = art / "evals" / f"eval-{step:09d}" / "report.json"
-        if not p.is_file():
+        step = int(step)
+        if step < 0:
+            raise ValueError("eval step must be non-negative")
+        art = self.run_artifact_dir(run_id).resolve()
+        p = (art / "evals" / f"eval-{step:09d}" / "report.json").resolve()
+        if art not in p.parents or not p.is_file():
             raise FileNotFoundError(f"eval report not found for run={run_id} step={step}")
         return json.loads(p.read_text(encoding="utf-8"))
 
     def get_segment_diff(self, run_id: str, segment_idx: int) -> str:
-        art = self.run_artifact_dir(run_id)
-        p = art / "monitor" / f"segment_{segment_idx:03d}.diff"
-        if not p.is_file():
+        segment_idx = int(segment_idx)
+        if segment_idx < 0:
+            raise ValueError("segment_idx must be non-negative")
+        art = self.run_artifact_dir(run_id).resolve()
+        p = (art / "monitor" / f"segment_{segment_idx:03d}.diff").resolve()
+        if art not in p.parents or not p.is_file():
             return ""
         return p.read_text(encoding="utf-8")
 
@@ -768,7 +964,10 @@ class MonitorStore:
             else:
                 for exp in self.client.search_experiments():
                     for run in self.client.search_runs([exp.experiment_id], max_results=200):
-                        art = _artifact_dir_from_uri(run.info.artifact_uri)
+                        try:
+                            art = self._contained_artifact_dir(run.info.artifact_uri)
+                        except ValueError:
+                            continue
                         rkey = run.data.tags.get("dst.run_key") or run.info.run_name or run.info.run_id
                         for item in _read_jsonl(art / "monitor" / "replays_index.jsonl"):
                             item = dict(item)
@@ -778,7 +977,9 @@ class MonitorStore:
             return out
 
     def resolve_replay_file(self, run_id: str, rel_path: str) -> Path:
-        safe = _safe_rel_path(rel_path)
+        safe = _validate_upload_artifact_path(rel_path)
+        if safe.parts[0] != "replays" or not safe.name.endswith(".dstreplay"):
+            raise ValueError(f"invalid replay path: {rel_path!r}")
         art = self.run_artifact_dir(run_id).resolve()
         dest = (art / safe).resolve()
         if art not in dest.parents or not dest.is_file():
@@ -786,29 +987,36 @@ class MonitorStore:
         return dest
 
     def resolve_checkpoint_file(self, run_id: str, checkpoint_ref: str) -> Path:
+        """Resolve checkpoint strictly from validated run artifacts or hub-owned trusted local imports."""
         art = self.run_artifact_dir(run_id).resolve()
         if checkpoint_ref in ("best", "best.pt"):
-            candidates = [art / "checkpoints" / "best.pt", art / "best.pt"]
+            # Prefer checkpoints/best.pt, else most recent immutable checkpoints/best-step-*.pt.
+            candidates = [art / "checkpoints" / "best.pt"]
+            if (art / "checkpoints").is_dir():
+                candidates.extend(sorted((art / "checkpoints").glob("best-step-*.pt"), reverse=True))
         elif checkpoint_ref in ("latest", "latest.pt"):
-            candidates = [art / "checkpoints" / "latest.pt", art / "latest.pt"]
+            candidates = [art / "checkpoints" / "latest.pt"]
         else:
-            safe = _safe_rel_path(checkpoint_ref)
+            safe = _validate_upload_artifact_path(checkpoint_ref)
+            if safe.parts[0] != "checkpoints":
+                raise ValueError(f"checkpoint_ref must be inside checkpoints/: {checkpoint_ref!r}")
             candidates = [art / safe]
         for c in candidates:
             r = c.resolve()
-            if (art in r.parents or r == art) and r.is_file():
+            if art in r.parents and r.is_file():
                 return r
-        # Fallback: check local_out_dir tag (for runs imported with pointer to originating host).
-        run = self.client.get_run(run_id)
-        local_dir = run.data.tags.get("dst.local_out_dir")
-        if local_dir:
-            base = Path(local_dir).expanduser().resolve()
+        # Hub-owned trusted local import directory (never settable from remote ingest tags!).
+        with self._lock:
+            trusted = self._trusted_local_dirs.get(run_id)
+        if trusted:
+            base = Path(trusted).resolve()
             name = "best.pt" if checkpoint_ref in ("best", "best.pt") else (
                 "latest.pt" if checkpoint_ref in ("latest", "latest.pt") else Path(checkpoint_ref).name
             )
-            cand = (base / name).resolve()
-            if base in cand.parents and cand.is_file():
-                return cand
+            if name.endswith(".pt") and "/" not in name and "\\" not in name:
+                cand = (base / name).resolve()
+                if base in cand.parents and cand.is_file():
+                    return cand
         raise FileNotFoundError(f"checkpoint {checkpoint_ref!r} not found for run {run_id}")
 
     def list_models(self) -> list[dict[str, Any]]:

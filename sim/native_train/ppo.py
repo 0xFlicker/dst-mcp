@@ -64,6 +64,7 @@ class PPOConfig:
     real_lua: bool = False
     pool_options: dict | None = None
     eval_pool_options: dict | None = None
+    stage: str | None = None
     tracker_url: str | None = None
     tracker_token: str | None = None
     tracker_experiment: str | None = None
@@ -815,13 +816,10 @@ def _train(cfg, pool):
                      if (cfg.compile and not cfg.eval_telemetry) else None)
     collector = RolloutCollector(pool, model, cfg, curriculum, critic_trunk_fn=critic_trunk_fn)
     out.mkdir(parents=True, exist_ok=True)
+    from ..train_monitor.lineage import classify_stage
     from ..train_monitor.reporter import TrainingReporter
-    stage_label = "full"
     mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
-    if any("_s1_" in s for s in mix_names):
-        stage_label = "stage_a"
-    elif any("_s2_" in s for s in mix_names):
-        stage_label = "stage_b"
+    stage_label = classify_stage(explicit_stage=cfg.stage, scenario_names=mix_names, run_name=out.name)
     reporter = TrainingReporter.from_env(
         tracker_url=cfg.tracker_url,
         token=cfg.tracker_token,
@@ -919,7 +917,10 @@ def _train(cfg, pool):
         completed_cleanly = True
     finally:
         if reporter is not None:
-            reporter.finish("finished" if completed_cleanly else "failed")
+            try:
+                reporter.finish("finished" if completed_cleanly else "failed")
+            except Exception:
+                pass
     return model, state
 
 
@@ -963,7 +964,7 @@ def main(argv=None):
     parser.add_argument("--pool-options", type=json.loads, help="JSON training pool options")
     parser.add_argument("--eval-pool-options", type=json.loads, help="JSON validation pool options")
     args = vars(parser.parse_args(argv))
-    stage = args.pop("stage")
+    stage = args["stage"]
     if stage is not None:
         pool_opts = dict(args["pool_options"] or {})
         eff_shard = resolve_effective_shard(args["shard"], pool_opts)

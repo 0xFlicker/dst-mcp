@@ -51,11 +51,11 @@
     background: rgba(78,161,255,.18); border-color: var(--accent); color: #dbeafe;
   }
   .btn.sm { padding: 3px 7px; font-size: 11px; }
-  .btn:hover { filter: brightness(1.15); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn:hover:not(:disabled) { filter: brightness(1.15); }
 
   main { padding: 14px 16px; max-width: 1760px; margin: 0 auto; }
 
-  /* Fleet Bar */
   .fleet-grid {
     display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
     gap: 10px; margin-bottom: 14px;
@@ -74,7 +74,6 @@
   .kv-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
   .alerts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
 
-  /* Panels & Charts */
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
   .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 12px; }
@@ -96,7 +95,6 @@
   }
   label.chk { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
 
-  /* Tables */
   table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td { padding: 6px 8px; text-align: left; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 600; cursor: pointer; user-select: none; position: sticky; top: 0; background: var(--panel); }
@@ -108,7 +106,6 @@
   .delta-neg { color: var(--err); font-family: var(--mono); }
   .heat { display: inline-block; padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
 
-  /* Replay Theater */
   .theater { display: grid; grid-template-columns: 380px 1fr; gap: 12px; min-height: 76vh; }
   @media (max-width: 1080px) { .theater { grid-template-columns: 1fr; } }
   .replay-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
@@ -143,25 +140,23 @@
     <button data-tab="registry">Lineage &amp; Registry</button>
   </nav>
   <div style="display:flex;gap:6px;align-items:center;">
-    <a id="mlflowLink" class="btn sm" href="#" target="_blank" style="display:none;text-decoration:none;">MLflow UI ↗</a>
-    <button class="btn sm" onclick="refreshAll()">Refresh</button>
+    <a id="mlflowLink" class="btn sm" href="#" target="_blank" rel="noopener" style="display:none;text-decoration:none;">MLflow UI ↗</a>
+    <button id="btnRefresh" class="btn sm">Refresh</button>
   </div>
 </header>
 
 <main>
-  <!-- Fleet & Live Health Bar -->
   <div id="fleetGrid" class="fleet-grid"></div>
 
-  <!-- Tab 1: Multi-Run Charts -->
   <section id="tab-charts" class="tab-pane active">
     <div class="toolbar">
       <span style="font-weight:600;color:var(--muted);">X-Axis:</span>
-      <select id="xAxisSel" onchange="renderCharts()">
+      <select id="xAxisSel">
         <option value="steps">Env Steps</option>
         <option value="update">Update #</option>
       </select>
-      <label class="chk"><input type="checkbox" id="showSegMarkers" checked onchange="renderCharts()"> Show revision commit markers</label>
-      <span id="overlayHint" style="color:var(--muted);font-size:11px;margin-left:auto;">Check multiple runs above to overlay curves</span>
+      <label class="chk"><input type="checkbox" id="showSegMarkers" checked> Show revision commit markers</label>
+      <span style="color:var(--muted);font-size:11px;margin-left:auto;">Check multiple runs above to overlay curves</span>
     </div>
     <div class="charts-grid">
       <div class="card"><h3>Validation Win Rate &amp; Return <span class="pill info" id="valSummaryPill">-</span></h3><div id="chartVal" class="chart-box"></div></div>
@@ -171,39 +166,39 @@
     </div>
   </section>
 
-  <!-- Tab 2: 55-Scenario Behavior Runner Scorecard -->
   <section id="tab-scorecard" class="tab-pane">
     <div class="toolbar">
       <span style="font-weight:600;">Run:</span>
-      <select id="scRunSel" onchange="loadScorecardEvals()"></select>
+      <select id="scRunSel"></select>
       <span style="font-weight:600;">Eval Step:</span>
-      <select id="scEvalSel" onchange="renderScorecard()"></select>
+      <select id="scEvalSel"></select>
       <span style="font-weight:600;margin-left:10px;">Compare vs:</span>
-      <select id="scCmpRunSel" onchange="loadCompareEvals()"><option value="">None</option></select>
-      <select id="scCmpEvalSel" onchange="renderScorecard()"><option value="">-</option></select>
+      <select id="scCmpRunSel"><option value="">None</option></select>
+      <select id="scCmpEvalSel"><option value="">-</option></select>
       <span id="scOverallPill" class="pill" style="margin-left:auto;">-</span>
     </div>
     <div class="card" style="margin-bottom:12px;">
       <h3>Verb Census &amp; Standoff <span id="standoffPill" class="pill">-</span></h3>
       <div id="verbStrip" class="verb-strip"></div>
+      <div id="scWeightNote" style="font-size:11px;color:var(--muted);"></div>
     </div>
     <div class="card" style="overflow-x:auto;">
       <h3>Per-Scenario Tier Matrix &amp; PFSP Weights</h3>
       <table id="scTable">
         <thead>
           <tr>
-            <th onclick="sortScorecard('scenario')">Scenario</th>
-            <th onclick="sortScorecard('win_rate')">Win %</th>
+            <th data-sort="scenario">Scenario</th>
+            <th data-sort="win_rate">Win %</th>
             <th>Δ Win</th>
             <th>Target Win</th>
-            <th onclick="sortScorecard('avg_hits_taken')">Avg Hits</th>
+            <th data-sort="avg_hits_taken">Avg Hits</th>
             <th>Δ Hits</th>
             <th>Target Hits</th>
-            <th onclick="sortScorecard('avg_dmg_taken')">Avg Dmg</th>
-            <th onclick="sortScorecard('avg_return')">Return</th>
-            <th onclick="sortScorecard('pfsp')">PFSP Wt</th>
-            <th onclick="sortScorecard('ema')">Train EMA</th>
-            <th onclick="sortScorecard('passed')">Gate</th>
+            <th data-sort="avg_dmg_taken">Avg Dmg</th>
+            <th data-sort="avg_return">Return</th>
+            <th data-sort="pfsp">PFSP Wt</th>
+            <th data-sort="ema">Train EMA</th>
+            <th data-sort="passed">Gate</th>
             <th>Replay</th>
           </tr>
         </thead>
@@ -212,15 +207,14 @@
     </div>
   </section>
 
-  <!-- Tab 3: Embedded dst-viewer Replay Theater & Diff -->
   <section id="tab-replays" class="tab-pane">
     <div class="theater">
       <div style="display:flex;flex-direction:column;gap:10px;">
         <div class="card">
           <h3>Recorded Replays <span id="replayCountPill" class="pill">0</span></h3>
           <div style="display:flex;gap:6px;margin-bottom:8px;">
-            <input id="replayFilter" type="text" placeholder="Filter scenario/run..." oninput="renderReplayList()" style="flex:1;">
-            <button class="btn sm" onclick="loadReplays()">Reload</button>
+            <input id="replayFilter" type="text" placeholder="Filter scenario/run..." style="flex:1;">
+            <button id="btnReloadReplays" class="btn sm">Reload</button>
           </div>
           <div id="replayList" class="replay-list"></div>
         </div>
@@ -232,7 +226,7 @@
             <input id="recScenario" type="text" value="ow_s1_tentacle_solo" placeholder="scenario">
             <input id="recSeed" type="number" value="1000032" placeholder="seed">
             <input id="recMaxSteps" type="number" value="675" placeholder="max_steps">
-            <button class="btn primary full" onclick="submitRecordJob()">Queue Recording</button>
+            <button id="btnSubmitRec" class="btn primary full">Queue Recording</button>
           </div>
         </div>
         <div class="card">
@@ -244,7 +238,7 @@
             <input id="diffCkptB" type="text" value="latest.pt" placeholder="ckpt B">
             <input id="diffScenario" type="text" value="ow_s1_tallbird" placeholder="scenario">
             <input id="diffSeed" type="number" value="1000014" placeholder="seed">
-            <button class="btn primary full" onclick="submitDiffJob()">Record &amp; Open Split Diff</button>
+            <button id="btnSubmitDiff" class="btn primary full">Record &amp; Open Split Diff</button>
           </div>
         </div>
         <div class="card">
@@ -255,14 +249,13 @@
       <div class="card" style="padding:8px;display:flex;flex-direction:column;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
           <span id="viewerBanner" style="font-size:12px;color:var(--muted);">Select a replay on the left to watch in dst-viewer</span>
-          <a class="btn sm" href="/viewer" target="_blank" style="text-decoration:none;">Open Fullscreen ↗</a>
+          <a class="btn sm" href="/viewer" target="_blank" rel="noopener" style="text-decoration:none;">Open Fullscreen ↗</a>
         </div>
         <iframe id="viewerFrame" class="viewer-frame" src="about:blank"></iframe>
       </div>
     </div>
   </section>
 
-  <!-- Tab 4: Lineage & Model Registry -->
   <section id="tab-registry" class="tab-pane">
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
       <div class="card">
@@ -291,22 +284,46 @@ const state = {
   models: [],
   jobs: [],
   scSort: { key: 'scenario', asc: true },
+  scSelectedRun: null,
+  scSelectedStep: null,
   charts: {},
   diffSelection: null,
+  refreshGen: 0,
+  lastRefreshMs: 0,
+  refreshTimer: null,
+  sseConnectedOnce: false,
 };
 
-function esc(s) {
-  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+function h(tag, attrs, ...children) {
+  const el = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === 'className') el.className = v;
+      else if (k === 'style' && typeof v === 'string') el.setAttribute('style', v);
+      else if (k.startsWith('on') && typeof v === 'function') el.addEventListener(k.slice(2).toLowerCase(), v);
+      else if (k === 'checked') el.checked = Boolean(v);
+      else if (k === 'disabled') el.disabled = Boolean(v);
+      else el.setAttribute(k, String(v));
+    }
+  }
+  for (const ch of children) {
+    if (ch === undefined || ch === null || ch === false) continue;
+    el.appendChild(typeof ch === 'string' || typeof ch === 'number' ? document.createTextNode(String(ch)) : ch);
+  }
+  return el;
 }
+
 function fmtSteps(n) {
-  if (n == null) return '-';
-  if (n >= 1e6) return (n/1e6).toFixed(2) + 'M';
-  if (n >= 1e3) return (n/1e3).toFixed(1) + 'k';
-  return String(n);
+  if (n == null || !isFinite(Number(n))) return '-';
+  const v = Number(n);
+  if (v >= 1e6) return (v/1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return (v/1e3).toFixed(1) + 'k';
+  return String(Math.round(v));
 }
 function fmtEta(sec) {
-  if (sec == null || !isFinite(sec) || sec <= 0) return '-';
-  const m = Math.round(sec / 60);
+  if (sec == null || !isFinite(Number(sec)) || Number(sec) <= 0) return '-';
+  const m = Math.round(Number(sec) / 60);
   if (m < 60) return m + 'm';
   return Math.floor(m/60) + 'h ' + (m%60) + 'm';
 }
@@ -319,7 +336,30 @@ async function api(path, opts) {
   return r.json();
 }
 
-// Tabs
+// Static control bindings (zero inline HTML event handlers)
+document.getElementById('btnRefresh').addEventListener('click', () => refreshAll());
+document.getElementById('xAxisSel').addEventListener('change', renderCharts);
+document.getElementById('showSegMarkers').addEventListener('change', renderCharts);
+document.getElementById('scRunSel').addEventListener('change', () => {
+  state.scSelectedRun = document.getElementById('scRunSel').value;
+  state.scSelectedStep = null;
+  loadScorecardEvals();
+});
+document.getElementById('scEvalSel').addEventListener('change', () => {
+  state.scSelectedStep = document.getElementById('scEvalSel').value;
+  renderScorecard();
+});
+document.getElementById('scCmpRunSel').addEventListener('change', loadCompareEvals);
+document.getElementById('scCmpEvalSel').addEventListener('change', renderScorecard);
+document.getElementById('replayFilter').addEventListener('input', renderReplayList);
+document.getElementById('btnReloadReplays').addEventListener('click', loadReplays);
+document.getElementById('btnSubmitRec').addEventListener('click', submitRecordJob);
+document.getElementById('btnSubmitDiff').addEventListener('click', submitDiffJob);
+
+document.querySelectorAll('#scTable th[data-sort]').forEach(th => {
+  th.addEventListener('click', () => sortScorecard(th.dataset.sort));
+});
+
 document.querySelectorAll('nav.tabs button').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
@@ -336,7 +376,7 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
 async function loadInfo() {
   try {
     const info = await api('/monitor/api/info');
-    if (info.mlflow_url) {
+    if (info.mlflow_url && /^https?:\/\//.test(info.mlflow_url)) {
       const a = document.getElementById('mlflowLink');
       a.href = info.mlflow_url;
       a.style.display = 'inline-block';
@@ -344,8 +384,30 @@ async function loadInfo() {
   } catch (e) {}
 }
 
+// Bounded throttle (800ms) + monotonic generation guard so bursts never starve and stale responses never overwrite.
+function scheduleRefresh(immediate = false) {
+  const now = Date.now();
+  const elapsed = now - state.lastRefreshMs;
+  if (immediate || elapsed >= 800) {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = null;
+    state.lastRefreshMs = now;
+    refreshAll();
+    return;
+  }
+  if (!state.refreshTimer) {
+    state.refreshTimer = setTimeout(() => {
+      state.refreshTimer = null;
+      state.lastRefreshMs = Date.now();
+      refreshAll();
+    }, 800 - elapsed);
+  }
+}
+
 async function refreshAll() {
+  const gen = ++state.refreshGen;
   const data = await api('/monitor/api/runs');
+  if (gen !== state.refreshGen) return;
   state.runs = data.runs || [];
   document.getElementById('runCountPill').textContent = `${state.runs.length} run${state.runs.length===1?'':'s'}`;
   if (!state.selectedRunId && state.runs.length) {
@@ -355,6 +417,7 @@ async function refreshAll() {
   renderFleet();
   populateRunSelectors();
   await ensureLoaded([...state.overlayIds, state.selectedRunId].filter(Boolean));
+  if (gen !== state.refreshGen) return;
   renderCharts();
   await loadScorecardEvals();
   await loadModels();
@@ -364,8 +427,8 @@ async function refreshAll() {
 async function ensureLoaded(runIds) {
   await Promise.all([...new Set(runIds)].map(async id => {
     const [m, d] = await Promise.all([
-      api(`/monitor/api/runs/${id}/metrics`),
-      api(`/monitor/api/runs/${id}`),
+      api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
+      api(`/monitor/api/runs/${encodeURIComponent(id)}`),
     ]);
     state.metricsByRun[id] = m.rows || [];
     state.detailByRun[id] = d;
@@ -374,52 +437,61 @@ async function ensureLoaded(runIds) {
 
 function renderFleet() {
   const el = document.getElementById('fleetGrid');
+  el.replaceChildren();
   if (!state.runs.length) {
-    el.innerHTML = '<div class="card">No runs recorded yet. Launch training with <code>DST_TRACKER_URL</code> or run <code>python -m sim.train_monitor.import_run</code>.</div>';
+    el.appendChild(h('div', { className: 'card' },
+      'No runs recorded yet. Launch training with DST_TRACKER_URL or run python -m sim.train_monitor.import_run.'));
     return;
   }
-  el.innerHTML = state.runs.map(r => {
-    const sel = r.run_id === state.selectedRunId ? 'selected' : '';
-    const checked = state.overlayIds.has(r.run_id) ? 'checked' : '';
+  for (const r of state.runs) {
     const stCls = r.status === 'running' ? 'live' : (r.status === 'stalled' || r.status === 'failed' ? 'err' : '');
-    const pct = r.total_steps ? Math.min(100, (100 * r.steps / r.total_steps)).toFixed(1) : 0;
+    const pct = r.total_steps ? Math.min(100, Math.max(0, (100 * r.steps / r.total_steps))) : 0;
     const hb = r.heartbeat || {};
     const vram = (hb.gpu_vram_used_mib != null && hb.gpu_vram_total_mib)
-      ? `${Math.round(hb.gpu_vram_used_mib)}/${Math.round(hb.gpu_vram_total_mib)} MiB (${hb.gpu_util_pct ?? '-'}% ${hb.gpu_temp_c ?? '-'}°C)`
+      ? `${Math.round(Number(hb.gpu_vram_used_mib))}/${Math.round(Number(hb.gpu_vram_total_mib))} MiB (${hb.gpu_util_pct ?? '-'}% ${hb.gpu_temp_c ?? '-'}°C)`
       : (hb.gpu_name || '-');
-    const winStr = r.best_win_rate != null ? `${(r.best_win_rate*100).toFixed(1)}%` : '-';
+    const winStr = r.best_win_rate != null ? `${(Number(r.best_win_rate)*100).toFixed(1)}%` : '-';
     const tierStr = r.best_tier_total ? `${r.best_tier_passed}/${r.best_tier_total}` : '-';
-    const alerts = (r.alerts || []).map(a =>
-      `<span class="pill ${a.severity==='error'?'err':'warn'}" title="${esc(a.detail)}">${esc(a.label)}</span>`
-    ).join('');
-    return `
-      <div class="run-card ${sel}" onclick="selectRun('${r.run_id}')">
-        <div class="run-head">
-          <div class="run-title">
-            <input type="checkbox" ${checked} onclick="event.stopPropagation();toggleOverlay('${r.run_id}',this.checked)">
-            <span class="name" title="${esc(r.run_key)}">${esc(r.run_key)}</span>
-          </div>
-          <span class="pill ${stCls}"><span class="dot"></span>${esc(r.status)}</span>
-        </div>
-        <div class="run-meta">
-          <span class="pill info">${esc(r.host_type)}</span>
-          <span class="pill">${esc(r.shard)}/${esc(r.stage)}</span>
-          ${r.git_short_sha ? `<span class="pill" style="font-family:var(--mono);">${esc(r.git_short_sha)}</span>` : ''}
-          <span class="pill">${r.segment_count} seg · ${r.replay_count} repl</span>
-        </div>
-        <div class="prog"><div style="width:${pct}%"></div></div>
-        <div class="kv-row">
-          <span>${fmtSteps(r.steps)} / ${fmtSteps(r.total_steps)} (u=${r.update})</span>
-          <span>${r.samples_per_second ? Math.round(r.samples_per_second)+' sps' : '-'} · ETA ${fmtEta(hb.eta_sec)}</span>
-        </div>
-        <div class="kv-row" style="margin-top:3px;">
-          <span>Best: <b>${winStr}</b> (${tierStr} tiers, ${r.best_avg_hits!=null?r.best_avg_hits.toFixed(2):'-'} hits)</span>
-          <span>W=${hb.worker_count ?? '-'}</span>
-        </div>
-        <div class="kv-row" style="margin-top:2px;"><span>GPU: ${esc(vram)}</span></div>
-        ${alerts ? `<div class="alerts">${alerts}</div>` : ''}
-      </div>`;
-  }).join('');
+
+    const chk = h('input', {
+      type: 'checkbox',
+      checked: state.overlayIds.has(r.run_id),
+      onClick: (e) => { e.stopPropagation(); toggleOverlay(r.run_id, e.target.checked); },
+    });
+    const metaNodes = [
+      h('span', { className: 'pill info' }, r.host_type || 'unknown'),
+      h('span', { className: 'pill' }, `${r.shard}/${r.stage}`),
+    ];
+    if (r.git_short_sha) metaNodes.push(h('span', { className: 'pill', style: 'font-family:var(--mono);' }, r.git_short_sha));
+    metaNodes.push(h('span', { className: 'pill' }, `${r.segment_count} seg · ${r.replay_count} repl`));
+
+    const card = h('div', {
+      className: 'run-card' + (r.run_id === state.selectedRunId ? ' selected' : ''),
+      onClick: () => selectRun(r.run_id),
+    },
+      h('div', { className: 'run-head' },
+        h('div', { className: 'run-title' }, chk, h('span', { className: 'name', title: r.run_key }, r.run_key)),
+        h('span', { className: `pill ${stCls}` }, h('span', { className: 'dot' }), r.status),
+      ),
+      h('div', { className: 'run-meta' }, ...metaNodes),
+      h('div', { className: 'prog' }, h('div', { style: `width:${pct.toFixed(1)}%` })),
+      h('div', { className: 'kv-row' },
+        h('span', null, `${fmtSteps(r.steps)} / ${fmtSteps(r.total_steps)} (u=${r.update})`),
+        h('span', null, `${r.samples_per_second ? Math.round(Number(r.samples_per_second)) + ' sps' : '-'} · ETA ${fmtEta(hb.eta_sec)}`),
+      ),
+      h('div', { className: 'kv-row', style: 'margin-top:3px;' },
+        h('span', null, 'Best: ', h('b', null, winStr), ` (${tierStr} tiers, ${r.best_avg_hits!=null?Number(r.best_avg_hits).toFixed(2):'-'} hits)`),
+        h('span', null, `W=${hb.worker_count ?? '-'}`),
+      ),
+      h('div', { className: 'kv-row', style: 'margin-top:2px;' }, h('span', null, `GPU: ${vram}`)),
+    );
+    if ((r.alerts || []).length) {
+      card.appendChild(h('div', { className: 'alerts' }, ...(r.alerts || []).map(a =>
+        h('span', { className: `pill ${a.severity === 'error' ? 'err' : 'warn'}`, title: a.detail || '' }, a.label)
+      )));
+    }
+    el.appendChild(card);
+  }
 }
 
 async function selectRun(runId) {
@@ -427,7 +499,12 @@ async function selectRun(runId) {
   state.overlayIds.add(runId);
   await ensureLoaded([runId]);
   renderFleet();
-  document.getElementById('scRunSel').value = runId;
+  const scRun = document.getElementById('scRunSel');
+  if (scRun.value !== runId) {
+    scRun.value = runId;
+    state.scSelectedRun = runId;
+    state.scSelectedStep = null;
+  }
   renderCharts();
   await loadScorecardEvals();
   renderLineage();
@@ -440,21 +517,20 @@ async function toggleOverlay(runId, on) {
 }
 
 function populateRunSelectors() {
-  const opts = state.runs.map(r => `<option value="${r.run_id}">${esc(r.run_key)} (${esc(r.host_type)})</option>`).join('');
   for (const id of ['scRunSel','recRunSel','diffRunA','diffRunB']) {
     const sel = document.getElementById(id);
     const prev = sel.value;
-    sel.innerHTML = opts;
+    sel.replaceChildren(...state.runs.map(r => h('option', { value: r.run_id }, `${r.run_key} (${r.host_type})`)));
     if (prev && state.runs.some(r => r.run_id === prev)) sel.value = prev;
     else if (state.selectedRunId) sel.value = state.selectedRunId;
   }
   const cmp = document.getElementById('scCmpRunSel');
   const prevCmp = cmp.value;
-  cmp.innerHTML = '<option value="">None</option>' + opts;
-  if (prevCmp) cmp.value = prevCmp;
+  cmp.replaceChildren(h('option', { value: '' }, 'None'), ...state.runs.map(r => h('option', { value: r.run_id }, `${r.run_key} (${r.host_type})`)));
+  if (prevCmp && state.runs.some(r => r.run_id === prevCmp)) cmp.value = prevCmp;
 }
 
-// ----- uPlot Multi-Run Charts with Commit Markers -----
+// ----- uPlot Multi-Run Charts -----
 function makeCommitPlugin(markers) {
   return {
     hooks: {
@@ -531,10 +607,10 @@ function buildAlignedSeries(runIds, xKey, extractors) {
 function mountChart(domId, runIds, xKey, extractors, extraScales) {
   const el = document.getElementById(domId);
   if (state.charts[domId]) { state.charts[domId].destroy(); delete state.charts[domId]; }
-  el.innerHTML = '';
+  el.replaceChildren();
   const { data, series } = buildAlignedSeries(runIds, xKey, extractors);
   if (!data[0].length || series.length <= 1) {
-    el.innerHTML = '<div style="padding:32px;text-align:center;color:var(--muted);">No data points yet</div>';
+    el.appendChild(h('div', { style: 'padding:32px;text-align:center;color:var(--muted);' }, 'No data points yet'));
     return;
   }
   const markers = [];
@@ -542,9 +618,7 @@ function mountChart(domId, runIds, xKey, extractors, extraScales) {
     const det = state.detailByRun[rid];
     for (const seg of (det?.segments || [])) {
       const xv = xKey === 'steps' ? seg.start_step : seg.start_update;
-      if (xv != null && seg.git_sha) {
-        markers.push({ x: xv, label: seg.git_sha.slice(0, 7) });
-      }
+      if (xv != null && seg.git_sha) markers.push({ x: xv, label: String(seg.git_sha).slice(0, 7) });
     }
   }
   const width = Math.max(460, el.clientWidth - 4);
@@ -553,9 +627,7 @@ function mountChart(domId, runIds, xKey, extractors, extraScales) {
     { stroke: '#8b9bb4', grid: { stroke: 'rgba(139,155,180,.12)' }, values: (u, vals) => vals.map(v => xKey==='steps' ? fmtSteps(v) : String(v)) },
     { stroke: '#8b9bb4', grid: { stroke: 'rgba(139,155,180,.12)' } },
   ];
-  if (extraScales && extraScales.y2) {
-    axes.push({ side: 1, scale: 'y2', stroke: '#a78bfa', grid: { show: false } });
-  }
+  if (extraScales && extraScales.y2) axes.push({ side: 1, scale: 'y2', stroke: '#a78bfa', grid: { show: false } });
   state.charts[domId] = new uPlot({
     width, height: 240, series, scales, axes,
     cursor: { sync: { key: 'dst' } },
@@ -569,7 +641,7 @@ function renderCharts() {
   const xKey = document.getElementById('xAxisSel').value;
   const sel = state.runs.find(r => r.run_id === state.selectedRunId);
   document.getElementById('valSummaryPill').textContent = sel && sel.best_win_rate != null
-    ? `Best ${(sel.best_win_rate*100).toFixed(1)}% · ${sel.best_avg_hits?.toFixed(2) ?? '-'} hits` : '-';
+    ? `Best ${(Number(sel.best_win_rate)*100).toFixed(1)}% · ${sel.best_avg_hits!=null?Number(sel.best_avg_hits).toFixed(2):'-'} hits` : '-';
 
   mountChart('chartVal', runIds, xKey, [
     { label: 'val_win%', fn: r => r.validation ? r.validation.win_rate * 100 : null, scale: 'y' },
@@ -602,34 +674,43 @@ function renderCharts() {
   ], { y2: {} });
 }
 
-// ----- 55-Scenario Behavior Runner Scorecard -----
+// ----- 55-Scenario Behavior Runner Scorecard (step-matched PFSP/EMA & bound checkpoint) -----
 async function loadScorecardEvals() {
   const rid = document.getElementById('scRunSel').value || state.selectedRunId;
   if (!rid) return;
   await ensureLoaded([rid]);
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
   const sel = document.getElementById('scEvalSel');
-  sel.innerHTML = evals.map(e =>
-    `<option value="${e.step}">step ${fmtSteps(e.step)} (u=${e.update ?? '?'}) — ${((e.overall?.win_rate||0)*100).toFixed(1)}%${e.is_best?' ★':''}</option>`
-  ).join('');
+  const prevStep = (state.scSelectedRun === rid) ? (state.scSelectedStep || sel.value) : null;
+  state.scSelectedRun = rid;
+  sel.replaceChildren(...evals.map(e =>
+    h('option', { value: String(e.step) },
+      `step ${fmtSteps(e.step)} (u=${e.update ?? '?'}) — ${((e.overall?.win_rate||0)*100).toFixed(1)}%${e.is_best?' ★':''}`)
+  ));
+  if (prevStep && evals.some(e => String(e.step) === String(prevStep))) {
+    sel.value = String(prevStep);
+  }
+  state.scSelectedStep = sel.value || null;
   await renderScorecard();
 }
 
 async function loadCompareEvals() {
   const rid = document.getElementById('scCmpRunSel').value;
   const sel = document.getElementById('scCmpEvalSel');
-  if (!rid) { sel.innerHTML = '<option value="">-</option>'; await renderScorecard(); return; }
+  if (!rid) { sel.replaceChildren(h('option', { value: '' }, '-')); await renderScorecard(); return; }
   await ensureLoaded([rid]);
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
-  sel.innerHTML = evals.map(e =>
-    `<option value="${e.step}">step ${fmtSteps(e.step)} — ${((e.overall?.win_rate||0)*100).toFixed(1)}%</option>`
-  ).join('');
+  const prev = sel.value;
+  sel.replaceChildren(...evals.map(e =>
+    h('option', { value: String(e.step) }, `step ${fmtSteps(e.step)} — ${((e.overall?.win_rate||0)*100).toFixed(1)}%`)
+  ));
+  if (prev && evals.some(e => String(e.step) === String(prev))) sel.value = prev;
   await renderScorecard();
 }
 
 async function getEval(rid, step) {
   const k = `${rid}:${step}`;
-  if (!state.evalCache[k]) state.evalCache[k] = await api(`/monitor/api/runs/${rid}/evals/${step}`);
+  if (!state.evalCache[k]) state.evalCache[k] = await api(`/monitor/api/runs/${encodeURIComponent(rid)}/evals/${encodeURIComponent(step)}`);
   return state.evalCache[k];
 }
 
@@ -643,16 +724,29 @@ async function renderScorecard() {
   const rid = document.getElementById('scRunSel').value;
   const step = document.getElementById('scEvalSel').value;
   const tbody = document.getElementById('scTbody');
-  if (!rid || !step) { tbody.innerHTML = '<tr><td colspan="13" style="text-align:center;color:var(--muted);">No validation report available</td></tr>'; return; }
+  const noteEl = document.getElementById('scWeightNote');
+  tbody.replaceChildren();
+  if (!rid || !step) {
+    tbody.appendChild(h('tr', null, h('td', { colspan: 13, style: 'text-align:center;color:var(--muted);' }, 'No validation report available')));
+    return;
+  }
   const rep = await getEval(rid, step);
   const cmpRid = document.getElementById('scCmpRunSel').value;
   const cmpStep = document.getElementById('scCmpEvalSel').value;
   const cmpRep = (cmpRid && cmpStep) ? await getEval(cmpRid, cmpStep) : null;
 
+  // Match curriculum PFSP/EMA strictly to the selected historical eval step!
+  const stepNum = Number(step);
   const metrics = state.metricsByRun[rid] || [];
-  const lastM = metrics[metrics.length - 1] || {};
-  const pfsp = lastM.scenario_weights || {};
-  const ema = lastM.ema || {};
+  const stepMetric = metrics.find(m => Number(m.steps) === stepNum) || null;
+  const pfsp = stepMetric?.scenario_weights || {};
+  const ema = stepMetric?.ema || {};
+  const evalEntry = (state.detailByRun[rid]?.evals || []).find(e => Number(e.step) === stepNum) || {};
+  const boundCkpt = evalEntry.checkpoint_relpath || null;
+
+  noteEl.textContent = stepMetric
+    ? `Curriculum weights & EMA matched to step ${fmtSteps(stepNum)}.` + (boundCkpt ? ` Bound checkpoint: ${boundCkpt}` : ' No immutable checkpoint saved for this step.')
+    : `Historical PFSP weights & EMA unavailable for step ${fmtSteps(stepNum)}.` + (boundCkpt ? ` Bound checkpoint: ${boundCkpt}` : '');
 
   const tiers = rep.tiers || {};
   const passedCnt = Object.values(tiers).filter(t => t.passed).length;
@@ -664,10 +758,11 @@ async function renderScorecard() {
   stEl.textContent = `Standoff ${st.passed ?? 0}/${st.total ?? 32}`;
   stEl.className = 'pill ' + (st.passed === st.total && st.total === 32 ? 'live' : 'err');
 
-  document.getElementById('verbStrip').innerHTML = (rep.verb_census || []).map(v => {
+  const vStrip = document.getElementById('verbStrip');
+  vStrip.replaceChildren(...(rep.verb_census || []).map(v => {
     const cls = v.spammed ? 'err' : (v.buried ? 'warn' : '');
-    return `<span class="pill ${cls}">${esc(v.verb)} ${v.pct.toFixed(1)}%</span>`;
-  }).join('');
+    return h('span', { className: `pill ${cls}` }, `${v.verb} ${Number(v.pct).toFixed(1)}%`);
+  }));
 
   const rows = Object.entries(tiers).map(([name, t]) => {
     const c = cmpRep?.tiers?.[name];
@@ -694,33 +789,41 @@ async function renderScorecard() {
     return (va < vb ? -1 : va > vb ? 1 : 0) * (asc ? 1 : -1);
   });
 
-  tbody.innerHTML = rows.map(r => {
-    const dw = r.d_win == null ? '-' : `<span class="${r.d_win>=0?'delta-pos':'delta-neg'}">${r.d_win>=0?'+':''}${(r.d_win*100).toFixed(1)}%</span>`;
-    const dh = r.d_hits == null ? '-' : `<span class="${r.d_hits<=0?'delta-pos':'delta-neg'}">${r.d_hits>=0?'+':''}${r.d_hits.toFixed(2)}</span>`;
+  for (const r of rows) {
+    const dwNode = r.d_win == null ? '-' : h('span', { className: r.d_win >= 0 ? 'delta-pos' : 'delta-neg' }, `${r.d_win>=0?'+':''}${(r.d_win*100).toFixed(1)}%`);
+    const dhNode = r.d_hits == null ? '-' : h('span', { className: r.d_hits <= 0 ? 'delta-pos' : 'delta-neg' }, `${r.d_hits>=0?'+':''}${r.d_hits.toFixed(2)}`);
     const pfspBg = r.pfsp != null ? `rgba(245,158,11,${Math.min(0.45, r.pfsp/6).toFixed(2)})` : 'transparent';
     const emaBg = r.ema != null ? `rgba(52,211,153,${(r.ema*0.35).toFixed(2)})` : 'transparent';
-    return `<tr>
-      <td style="font-family:var(--mono);">${esc(r.scenario)}</td>
-      <td class="num">${(r.win_rate*100).toFixed(1)}%</td>
-      <td class="num">${dw}</td>
-      <td class="num" style="color:var(--muted);">${r.target_win_rate!=null?(r.target_win_rate*100).toFixed(0)+'%':'-'}</td>
-      <td class="num">${r.avg_hits_taken.toFixed(2)}</td>
-      <td class="num">${dh}</td>
-      <td class="num" style="color:var(--muted);">${r.target_avg_hits!=null?r.target_avg_hits.toFixed(2):'-'}</td>
-      <td class="num">${r.avg_dmg_taken.toFixed(1)}</td>
-      <td class="num">${r.avg_return>=0?'+':''}${r.avg_return.toFixed(2)}</td>
-      <td class="num"><span class="heat" style="background:${pfspBg};">${r.pfsp!=null?r.pfsp.toFixed(2)+'×':'-'}</span></td>
-      <td class="num"><span class="heat" style="background:${emaBg};">${r.ema!=null?(r.ema*100).toFixed(0)+'%':'-'}</span></td>
-      <td class="${r.passed?'pass':'fail'}">${r.passed?'PASS':'FAIL'}</td>
-      <td><button class="btn sm" onclick="quickRecord('${rid}','${esc(r.scenario)}',${r.worst_seed})">Record</button></td>
-    </tr>`;
-  }).join('');
+    const recBtn = h('button', {
+      className: 'btn sm',
+      disabled: !boundCkpt,
+      title: boundCkpt ? `Record with ${boundCkpt}` : 'No verified checkpoint saved for this historical eval step',
+      onClick: () => quickRecord(rid, boundCkpt, r.scenario, r.worst_seed),
+    }, 'Record');
+    tbody.appendChild(h('tr', null,
+      h('td', { style: 'font-family:var(--mono);' }, r.scenario),
+      h('td', { className: 'num' }, `${(r.win_rate*100).toFixed(1)}%`),
+      h('td', { className: 'num' }, dwNode),
+      h('td', { className: 'num', style: 'color:var(--muted);' }, r.target_win_rate!=null?(r.target_win_rate*100).toFixed(0)+'%':'-'),
+      h('td', { className: 'num' }, r.avg_hits_taken.toFixed(2)),
+      h('td', { className: 'num' }, dhNode),
+      h('td', { className: 'num', style: 'color:var(--muted);' }, r.target_avg_hits!=null?r.target_avg_hits.toFixed(2):'-'),
+      h('td', { className: 'num' }, r.avg_dmg_taken.toFixed(1)),
+      h('td', { className: 'num' }, `${r.avg_return>=0?'+':''}${r.avg_return.toFixed(2)}`),
+      h('td', { className: 'num' }, h('span', { className: 'heat', style: `background:${pfspBg};` }, r.pfsp!=null?r.pfsp.toFixed(2)+'×':'-')),
+      h('td', { className: 'num' }, h('span', { className: 'heat', style: `background:${emaBg};` }, r.ema!=null?(r.ema*100).toFixed(0)+'%':'-')),
+      h('td', { className: r.passed ? 'pass' : 'fail' }, r.passed ? 'PASS' : 'FAIL'),
+      h('td', null, recBtn),
+    ));
+  }
 }
 
-async function quickRecord(runId, scenario, seed) {
+async function quickRecord(runId, checkpointRef, scenario, seed) {
+  if (!checkpointRef) return;
   document.getElementById('recRunSel').value = runId;
+  document.getElementById('recCkpt').value = checkpointRef;
   document.getElementById('recScenario').value = scenario;
-  document.getElementById('recSeed').value = seed;
+  document.getElementById('recSeed').value = String(seed);
   document.querySelector('nav.tabs button[data-tab="replays"]').click();
   await submitRecordJob();
 }
@@ -739,21 +842,23 @@ function renderReplayList() {
     !q || `${r.run_key||''} ${r.scenario||''} ${r.filename||''}`.toLowerCase().includes(q)
   );
   const el = document.getElementById('replayList');
+  el.replaceChildren();
   if (!list.length) {
-    el.innerHTML = '<div style="color:var(--muted);padding:12px;">No replays yet. Use On-Demand Record below or import existing replays.</div>';
+    el.appendChild(h('div', { style: 'color:var(--muted);padding:12px;' }, 'No replays yet. Use On-Demand Record below or import existing replays.'));
     return;
   }
-  el.innerHTML = list.map((r, i) => `
-    <div class="replay-item">
-      <div style="min-width:0;">
-        <div style="font-weight:700;font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;">${esc(r.scenario)} #${esc(r.seed ?? '?')}</div>
-        <div style="font-size:11px;color:var(--muted);">${esc(r.run_key || r.run_id.slice(0,8))} · ${esc(r.outcome || r.reason || '')} ${r.step ? '· '+fmtSteps(r.step) : ''}</div>
-      </div>
-      <div style="display:flex;gap:4px;">
-        <button class="btn sm primary" onclick="watchReplay('${r.run_id}','${esc(r.rel_path)}')">Watch</button>
-        <button class="btn sm" onclick="pickForDiff('${r.run_id}','${esc(r.rel_path)}')">Diff</button>
-      </div>
-    </div>`).join('');
+  for (const r of list) {
+    el.appendChild(h('div', { className: 'replay-item' },
+      h('div', { style: 'min-width:0;' },
+        h('div', { style: 'font-weight:700;font-family:var(--mono);font-size:11px;overflow:hidden;text-overflow:ellipsis;' }, `${r.scenario} #${r.seed ?? '?'}`),
+        h('div', { style: 'font-size:11px;color:var(--muted);' }, `${r.run_key || String(r.run_id).slice(0,8)} · ${r.outcome || r.reason || ''}${r.step ? ' · '+fmtSteps(r.step) : ''}`),
+      ),
+      h('div', { style: 'display:flex;gap:4px;' },
+        h('button', { className: 'btn sm primary', onClick: () => watchReplay(r.run_id, r.rel_path) }, 'Watch'),
+        h('button', { className: 'btn sm', onClick: () => pickForDiff(r.run_id, r.rel_path) }, 'Diff'),
+      ),
+    ));
+  }
 }
 
 async function watchReplay(runId, relPath, diffRunId=null, diffRelPath=null) {
@@ -814,21 +919,22 @@ async function loadJobs() {
   const data = await api('/monitor/api/jobs');
   state.jobs = data.jobs || [];
   const el = document.getElementById('jobsList');
+  el.replaceChildren();
   if (!state.jobs.length) { el.textContent = 'No replay jobs queued.'; return; }
-  el.innerHTML = state.jobs.map(j => {
+  for (const j of state.jobs) {
     const cls = j.status === 'completed' ? 'pass' : (j.status === 'failed' ? 'fail' : '');
-    let act = '';
+    let actBtn = null;
     if (j.status === 'completed' && j.result?.primary) {
       const p = j.result.primary, d = j.result.diff;
-      act = d
-        ? `<button class="btn sm primary" onclick="watchReplay('${p.run_id}','${esc(p.rel_path)}','${d.run_id}','${esc(d.rel_path)}')">Open Diff</button>`
-        : `<button class="btn sm primary" onclick="watchReplay('${p.run_id}','${esc(p.rel_path)}')">Watch</button>`;
+      actBtn = d
+        ? h('button', { className: 'btn sm primary', onClick: () => watchReplay(p.run_id, p.rel_path, d.run_id, d.rel_path) }, 'Open Diff')
+        : h('button', { className: 'btn sm primary', onClick: () => watchReplay(p.run_id, p.rel_path) }, 'Watch');
     }
-    return `<div style="padding:4px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;">
-      <span>[${esc(j.kind)}] ${esc(j.scenario)} #${j.seed} — <b class="${cls}">${esc(j.status)}</b> ${j.error?esc(j.error):''}</span>
-      ${act}
-    </div>`;
-  }).join('');
+    el.appendChild(h('div', { style: 'padding:4px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;align-items:center;' },
+      h('span', null, `[${j.kind}] ${j.scenario} #${j.seed} — `, h('b', { className: cls }, j.status), j.error ? ` ${j.error}` : ''),
+      actBtn,
+    ));
+  }
 }
 
 // ----- Lineage & Model Registry -----
@@ -836,26 +942,33 @@ async function loadModels() {
   const data = await api('/monitor/api/models');
   state.models = data.models || [];
   const el = document.getElementById('modelsPane');
-  if (!state.models.length) { el.innerHTML = '<div style="color:var(--muted);">No registered model versions yet (auto-registered on new best.pt).</div>'; return; }
-  el.innerHTML = state.models.map(m => `
-    <div style="margin-bottom:14px;">
-      <div style="font-weight:700;font-size:13px;margin-bottom:6px;">${esc(m.name)}</div>
-      ${m.versions.map(v => `
-        <div class="replay-item" style="flex-direction:column;align-items:stretch;margin-bottom:6px;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <span><b>v${esc(v.version)}</b> · ${esc(v.description)}</span>
-            <span>${v.aliases.map(a => `<span class="pill live">${esc(a)}</span>`).join(' ')}</span>
-          </div>
-          <div style="font-size:11px;color:var(--muted);font-family:var(--mono);margin:4px 0;">
-            git=${esc((v.tags['dst.git_sha']||'').slice(0,7))} · win=${esc(v.tags['dst.win_rate']||'')} · hits=${esc(v.tags['dst.avg_hits']||'')} · tiers=${esc(v.tags['dst.tier_pass']||'')}
-          </div>
-          <div style="display:flex;gap:5px;">
-            <button class="btn sm" onclick="promote('${esc(m.name)}','${esc(v.version)}','champion')">Set champion</button>
-            <button class="btn sm" onclick="promote('${esc(m.name)}','${esc(v.version)}','live-candidate')">Set live-candidate</button>
-            <button class="btn sm" onclick="promote('${esc(m.name)}','${esc(v.version)}','archived')">Archive</button>
-          </div>
-        </div>`).join('')}
-    </div>`).join('');
+  el.replaceChildren();
+  if (!state.models.length) {
+    el.appendChild(h('div', { style: 'color:var(--muted);' }, 'No registered model versions yet (auto-registered on new best.pt).'));
+    return;
+  }
+  for (const m of state.models) {
+    const block = h('div', { style: 'margin-bottom:14px;' },
+      h('div', { style: 'font-weight:700;font-size:13px;margin-bottom:6px;' }, m.name)
+    );
+    for (const v of m.versions) {
+      const aliases = (v.aliases || []).map(a => h('span', { className: 'pill live' }, a));
+      block.appendChild(h('div', { className: 'replay-item', style: 'flex-direction:column;align-items:stretch;margin-bottom:6px;' },
+        h('div', { style: 'display:flex;justify-content:space-between;align-items:center;' },
+          h('span', null, h('b', null, `v${v.version}`), ` · ${v.description || ''}`),
+          h('span', { style: 'display:flex;gap:4px;' }, ...aliases),
+        ),
+        h('div', { style: 'font-size:11px;color:var(--muted);font-family:var(--mono);margin:4px 0;' },
+          `git=${String(v.tags['dst.git_sha']||'').slice(0,7)} · win=${v.tags['dst.win_rate']||''} · hits=${v.tags['dst.avg_hits']||''} · tiers=${v.tags['dst.tier_pass']||''}`),
+        h('div', { style: 'display:flex;gap:5px;' },
+          h('button', { className: 'btn sm', onClick: () => promote(m.name, v.version, 'champion') }, 'Set champion'),
+          h('button', { className: 'btn sm', onClick: () => promote(m.name, v.version, 'live-candidate') }, 'Set live-candidate'),
+          h('button', { className: 'btn sm', onClick: () => promote(m.name, v.version, 'archived') }, 'Archive'),
+        ),
+      ));
+    }
+    el.appendChild(block);
+  }
 }
 
 async function promote(modelName, version, alias) {
@@ -871,47 +984,69 @@ function renderLineage() {
   const det = rid ? state.detailByRun[rid] : null;
   document.getElementById('lineageRunPill').textContent = det ? det.run_key : '-';
   const el = document.getElementById('segmentsPane');
+  el.replaceChildren();
   if (!det || !(det.segments || []).length) {
-    el.innerHTML = '<div style="color:var(--muted);">No revision segments logged for this run.</div>';
+    el.appendChild(h('div', { style: 'color:var(--muted);' }, 'No revision segments logged for this run.'));
     return;
   }
-  el.innerHTML = det.segments.map(s => {
+  for (const s of det.segments) {
     const d = s.dataset_digests || {};
-    return `
-      <div class="replay-item" style="flex-direction:column;align-items:stretch;margin-bottom:8px;">
-        <div style="display:flex;justify-content:space-between;">
-          <b>Segment #${s.segment_idx} @ step ${fmtSteps(s.start_step)} (u=${s.start_update ?? 0})</b>
-          <span class="pill ${s.git_dirty?'warn':'live'}">${esc((s.git_sha||'unknown').slice(0,7))}${s.git_dirty?' (dirty)':''}</span>
-        </div>
-        <div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:4px;">
-          host=${esc(s.host_type)} (${esc(s.hostname)}) · gpu=${esc(s.gpu_name||'-')} · luajit=${esc(s.luajit_mode||'-')}
-        </div>
-        <div style="font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:2px;">
-          train.bin=${esc((d.train_bin_sha256||'-').slice(0,12))} · val.bin=${esc((d.val_bin_sha256||'-').slice(0,12))} · scripts=${esc((d.scripts_zip_sha256||'-').slice(0,12))} · build=${esc(d.dst_build||'-')}
-        </div>
-        ${s.parent_run_id ? `<div style="font-size:11px;color:var(--purple);margin-top:2px;">Warm-start parent: ${esc(s.parent_run_id)} (ckpt ${(s.parent_checkpoint_sha256||'').slice(0,12)})</div>` : ''}
-        ${s.git_diff_artifact ? `<div style="margin-top:5px;"><button class="btn sm" onclick="toggleDiff('${rid}',${s.segment_idx},this)">Show Dirty Diff</button><pre id="diff-${s.segment_idx}" class="diff-box" style="display:none;margin-top:5px;"></pre></div>` : ''}
-      </div>`;
-  }).join('');
+    const shaLabel = s.git_sha ? String(s.git_sha).slice(0, 7) : 'unknown';
+    const dirtyTag = s.git_dirty === true ? ' (dirty)' : (s.git_dirty === false ? '' : ' (unverified)');
+    const pillCls = s.git_dirty === true ? 'warn' : (s.git_dirty === false ? 'live' : '');
+    const card = h('div', { className: 'replay-item', style: 'flex-direction:column;align-items:stretch;margin-bottom:8px;' },
+      h('div', { style: 'display:flex;justify-content:space-between;' },
+        h('b', null, `Segment #${s.segment_idx} @ step ${fmtSteps(s.start_step)} (u=${s.start_update ?? 0})`),
+        h('span', { className: `pill ${pillCls}` }, shaLabel + dirtyTag),
+      ),
+      h('div', { style: 'font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:4px;' },
+        `host=${s.host_type || 'unknown'} (${s.hostname || '-'}) · gpu=${s.gpu_name || '-'} · luajit=${s.luajit_mode || '-'} · src=${s.provenance || 'live'}`),
+      h('div', { style: 'font-size:11px;font-family:var(--mono);color:var(--muted);margin-top:2px;' },
+        `train.bin=${String(d.train_bin_sha256||'-').slice(0,12)} · val.bin=${String(d.val_bin_sha256||'-').slice(0,12)} · scripts=${String(d.scripts_zip_sha256||'-').slice(0,12)} · build=${d.dst_build||'-'}`),
+    );
+    if (s.parent_run_id) {
+      card.appendChild(h('div', { style: 'font-size:11px;color:var(--purple);margin-top:2px;' },
+        `Warm-start parent: ${s.parent_run_id} (ckpt ${String(s.parent_checkpoint_sha256||'').slice(0,12)})`));
+    }
+    if (s.git_diff_artifact) {
+      const pre = h('pre', { className: 'diff-box', style: 'display:none;margin-top:5px;' });
+      const btn = h('button', {
+        className: 'btn sm',
+        onClick: async () => {
+          if (pre.style.display === 'block') { pre.style.display = 'none'; btn.textContent = 'Show Dirty Diff'; return; }
+          const data = await api(`/monitor/api/runs/${encodeURIComponent(rid)}/segments/${encodeURIComponent(s.segment_idx)}/diff`);
+          pre.textContent = data.diff || '(empty)';
+          pre.style.display = 'block';
+          btn.textContent = 'Hide Dirty Diff';
+        },
+      }, 'Show Dirty Diff');
+      card.appendChild(h('div', { style: 'margin-top:5px;' }, btn, pre));
+    }
+    el.appendChild(card);
+  }
 }
 
-async function toggleDiff(rid, segIdx, btn) {
-  const pre = document.getElementById('diff-' + segIdx);
-  if (pre.style.display === 'block') { pre.style.display = 'none'; btn.textContent = 'Show Dirty Diff'; return; }
-  const data = await api(`/monitor/api/runs/${rid}/segments/${segIdx}/diff`);
-  pre.textContent = data.diff || '(empty)';
-  pre.style.display = 'block';
-  btn.textContent = 'Hide Dirty Diff';
-}
-
-// ----- Live SSE Stream -----
+// ----- Live SSE Stream with Reconnect Reconciliation -----
 function connectSSE() {
   const pill = document.getElementById('ssePill');
   const es = new EventSource('/monitor/api/events');
-  es.onopen = () => { pill.className = 'pill live'; pill.innerHTML = '<span class="dot"></span>LIVE'; };
-  es.onerror = () => { pill.className = 'pill warn'; pill.innerHTML = '<span class="dot"></span>Reconnecting'; };
+  es.onopen = () => {
+    pill.className = 'pill live';
+    pill.replaceChildren(h('span', { className: 'dot' }), 'LIVE');
+    if (state.sseConnectedOnce) {
+      // Reconcile any terminal or metric updates missed while disconnected.
+      scheduleRefresh(true);
+      loadReplays();
+      loadJobs();
+    }
+    state.sseConnectedOnce = true;
+  };
+  es.onerror = () => {
+    pill.className = 'pill warn';
+    pill.replaceChildren(h('span', { className: 'dot' }), 'Reconnecting');
+  };
   for (const evt of ['metrics','eval','heartbeat','segment','run_upserted','model_promoted']) {
-    es.addEventListener(evt, () => { clearTimeout(window._rfT); window._rfT = setTimeout(refreshAll, 500); });
+    es.addEventListener(evt, () => scheduleRefresh(false));
   }
   for (const evt of ['replay_job','replay_ready','artifact']) {
     es.addEventListener(evt, () => { loadJobs(); loadReplays(); });

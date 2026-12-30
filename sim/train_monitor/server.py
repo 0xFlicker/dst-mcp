@@ -15,14 +15,14 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Iterable
 from urllib.parse import urlparse
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import uvicorn
 
 from . import (
@@ -32,15 +32,17 @@ from . import (
     DEFAULT_UI_PORT,
     DEFAULT_VIEWER_PORT,
     MAX_ARTIFACT_BYTES,
+    MAX_GIT_DIFF_BYTES,
 )
 from .replay_jobs import ReplayJobManager, ViewerProxyManager
 from .store import MonitorStore
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+MAX_JSON_INGEST_BYTES = 4 * 1024 * 1024  # 4 MiB hard cap for JSON ingest routes
 
 
 class _TokenBucket:
-    def __init__(self, rate_per_sec: float = 4.0, burst: float = 120.0):
+    def __init__(self, rate_per_sec: float = 10.0, burst: float = 200.0):
         self.rate = rate_per_sec
         self.burst = burst
         self._lock = threading.Lock()
@@ -56,6 +58,120 @@ class _TokenBucket:
                 return False
             self._buckets[key] = (tokens - 1.0, now)
             return True
+
+
+class _IngestGuardMiddleware:
+    """Pure ASGI pre-auth, rate-limit, and streaming body-size guard (runs BEFORE JSON parsing)."""
+
+    def __init__(self, app, *, expected_token: str, limiter: _TokenBucket):
+        self.app = app
+        self.expected_token = expected_token
+        self.limiter = limiter
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        client = scope.get("client")
+        client_key = client[0] if client else "unknown"
+        if not self.limiter.allow(client_key):
+            resp = JSONResponse({"detail": "rate limit exceeded"}, status_code=429)
+            await resp(scope, receive, send)
+            return
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", ())}
+        auth = headers.get("authorization", "")
+        if not auth.startswith("Bearer ") or not hmac.compare_digest(auth[7:].strip(), self.expected_token):
+            resp = JSONResponse({"detail": "unauthorized"}, status_code=401)
+            await resp(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        max_bytes = MAX_ARTIFACT_BYTES if path.endswith("/artifact") else MAX_JSON_INGEST_BYTES
+        cl = headers.get("content-length")
+        if cl is not None:
+            if not cl.isdigit() or int(cl) > max_bytes:
+                resp = JSONResponse({"detail": "payload too large"}, status_code=413)
+                await resp(scope, receive, send)
+                return
+
+        # Enforce streaming byte ceiling even when Content-Length is omitted (chunked encoding).
+        seen = 0
+        too_large = False
+
+        async def _bounded_receive():
+            nonlocal seen, too_large
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                body = msg.get("body", b"")
+                seen += len(body)
+                if seen > max_bytes:
+                    too_large = True
+                    raise _PayloadTooLarge()
+            return msg
+
+        try:
+            await self.app(scope, _bounded_receive, send)
+        except _PayloadTooLarge:
+            if too_large:
+                resp = JSONResponse({"detail": "payload too large"}, status_code=413)
+                await resp(scope, receive, send)
+
+
+class _PayloadTooLarge(Exception):
+    pass
+
+
+class _DashboardSecurityMiddleware:
+    """Enforce configured Host allowlist and strict same-origin browser metadata on mutations."""
+
+    def __init__(self, app, *, allowed_hosts: set[str]):
+        self.app = app
+        self.allowed_hosts = {h.lower() for h in allowed_hosts}
+
+    def _host_allowed(self, host_header: str) -> bool:
+        if not host_header:
+            return False
+        low = host_header.strip().lower()
+        if low in self.allowed_hosts:
+            return True
+        # Match host without port if bare hostname is allowlisted.
+        bare = low.split(":", 1)[0]
+        return bare in self.allowed_hosts
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", ())}
+        host = headers.get("host", "")
+        if not self._host_allowed(host):
+            resp = JSONResponse({"detail": "unauthorized host"}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        method = scope.get("method", "GET").upper()
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            scheme = scope.get("scheme", "http").lower()
+            origin = headers.get("origin")
+            sfs = headers.get("sec-fetch-site")
+            if sfs is not None and sfs.lower() != "same-origin":
+                resp = JSONResponse({"detail": "cross-site mutation blocked"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+            if not origin:
+                resp = JSONResponse({"detail": "missing Origin header on mutation"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+            parsed = urlparse(origin)
+            if parsed.scheme.lower() != scheme or parsed.netloc.lower() != host.strip().lower():
+                resp = JSONResponse({"detail": "origin mismatch"}, status_code=403)
+                await resp(scope, receive, send)
+                return
+
+        await self.app(scope, receive, send)
 
 
 # ----- Pydantic Schemas -----
@@ -85,10 +201,33 @@ class EvalRequest(BaseModel):
     behavior_text: str | None = None
     is_best: bool = False
     checkpoint_relpath: str | None = None
+    register_model: bool = True
+
+
+class HeartbeatPayload(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    ts: float | None = None
+    hostname: str | None = Field(default=None, max_length=128)
+    host_type: str | None = Field(default=None, max_length=32)
+    pid: int | None = Field(default=None, ge=0)
+    status: str = Field(default="running", max_length=32)
+    steps: int | None = Field(default=None, ge=0)
+    total_steps: int | None = Field(default=None, ge=0)
+    update: int | None = Field(default=None, ge=0)
+    samples_per_second: float | None = None
+    eta_sec: float | None = None
+    ram_used_mib: float | None = None
+    ram_total_mib: float | None = None
+    worker_count: int | None = Field(default=None, ge=0)
+    gpu_name: str | None = Field(default=None, max_length=128)
+    gpu_vram_used_mib: float | None = None
+    gpu_vram_total_mib: float | None = None
+    gpu_util_pct: float | None = None
+    gpu_temp_c: float | None = None
 
 
 class HeartbeatRequest(BaseModel):
-    heartbeat: dict[str, Any]
+    heartbeat: HeartbeatPayload
 
 
 class PromoteAliasRequest(BaseModel):
@@ -126,32 +265,20 @@ class DiffReplayRequest(BaseModel):
 # ----- Listener 2: Public-Facing Minimal Token-Only Ingest App -----
 
 def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
-    """Write-only ingest API intended for Tailscale Funnel (strictly bearer-token gated)."""
+    """Write-only ingest API intended for Tailscale Funnel (pre-auth, bounded streaming ASGI guard)."""
     if not token or len(token.strip()) < 16:
         raise ValueError("ingest token must be at least 16 non-whitespace characters")
     expected_token = token.strip()
     limiter = _TokenBucket()
 
     app = FastAPI(title="dst-mcp Training Ingest", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(_IngestGuardMiddleware, expected_token=expected_token, limiter=limiter)
 
-    def _require_auth(
-        request: Request,
-        authorization: str | None = Header(default=None),
-    ) -> None:
-        client_key = request.client.host if request.client else "unknown"
-        if not limiter.allow(client_key):
-            raise HTTPException(status_code=429, detail="rate limit exceeded")
-        if not authorization or not authorization.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="missing bearer token")
-        supplied = authorization[7:].strip()
-        if not hmac.compare_digest(supplied, expected_token):
-            raise HTTPException(status_code=401, detail="invalid bearer token")
-
-    @app.get("/ingest/v1/health", dependencies=[Depends(_require_auth)])
+    @app.get("/ingest/v1/health")
     def health() -> dict[str, Any]:
         return {"ok": True, "ts": time.time()}
 
-    @app.post("/ingest/v1/runs/upsert", dependencies=[Depends(_require_auth)])
+    @app.post("/ingest/v1/runs/upsert")
     def upsert_run(req: UpsertRunRequest) -> dict[str, Any]:
         try:
             return store.upsert_run(
@@ -162,20 +289,25 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
                 stage=req.stage,
                 params=req.params,
                 tags=req.tags,
+                allow_reserved_tags=False,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/ingest/v1/runs/{run_id}/segment", dependencies=[Depends(_require_auth)])
+    @app.post("/ingest/v1/runs/{run_id}/segment")
     def ingest_segment(run_id: str, req: SegmentRequest) -> dict[str, Any]:
         seg = dict(req.segment)
         git_diff = seg.pop("git_diff", None)
+        if git_diff is not None and not isinstance(git_diff, str):
+            raise HTTPException(status_code=400, detail="git_diff must be a string")
+        if isinstance(git_diff, str) and len(git_diff.encode("utf-8", errors="replace")) > MAX_GIT_DIFF_BYTES * 2:
+            raise HTTPException(status_code=413, detail="git_diff exceeds server limit")
         try:
             return store.record_segment(run_id, seg, git_diff=git_diff)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/ingest/v1/runs/{run_id}/metrics", dependencies=[Depends(_require_auth)])
+    @app.post("/ingest/v1/runs/{run_id}/metrics")
     def ingest_metrics(run_id: str, req: MetricsRequest) -> dict[str, Any]:
         try:
             added = store.record_metrics(run_id, req.rows)
@@ -183,7 +315,7 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/ingest/v1/runs/{run_id}/eval", dependencies=[Depends(_require_auth)])
+    @app.post("/ingest/v1/runs/{run_id}/eval")
     def ingest_eval(run_id: str, req: EvalRequest) -> dict[str, Any]:
         try:
             return store.record_eval(
@@ -194,27 +326,27 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
                 behavior_text=req.behavior_text,
                 is_best=req.is_best,
                 checkpoint_relpath=req.checkpoint_relpath,
+                register_model=req.register_model,
             )
-        except Exception as exc:
+        except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/ingest/v1/runs/{run_id}/heartbeat", dependencies=[Depends(_require_auth)])
+    @app.post("/ingest/v1/runs/{run_id}/heartbeat")
     def ingest_heartbeat(run_id: str, req: HeartbeatRequest) -> dict[str, Any]:
         try:
-            return store.record_heartbeat(run_id, req.heartbeat)
+            return store.record_heartbeat(run_id, req.heartbeat.model_dump(exclude_none=True))
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/ingest/v1/runs/{run_id}/artifact", dependencies=[Depends(_require_auth)])
+    @app.post("/ingest/v1/runs/{run_id}/artifact")
     async def ingest_artifact(
         run_id: str,
         request: Request,
         x_artifact_path: str = Header(..., alias="X-Artifact-Path"),
         x_artifact_meta_b64: str | None = Header(default=None, alias="X-Artifact-Meta-B64"),
     ) -> dict[str, Any]:
-        cl = request.headers.get("content-length")
-        if cl and cl.isdigit() and int(cl) > MAX_ARTIFACT_BYTES:
-            raise HTTPException(status_code=413, detail="artifact exceeds size limit")
         buf = bytearray()
         async for chunk in request.stream():
             if len(buf) + len(chunk) > MAX_ARTIFACT_BYTES:
@@ -244,9 +376,12 @@ def create_ui_app(
     job_mgr: ReplayJobManager,
     *,
     mlflow_url: str | None = None,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> FastAPI:
     """Private dashboard, SSE stream, model promotion, replay jobs, and loopback dst-viewer proxy."""
+    hosts = set(allowed_hosts or ("127.0.0.1", "localhost", "testserver"))
     app = FastAPI(title="dst-mcp Training Monitor", docs_url="/monitor/docs", redoc_url=None)
+    app.add_middleware(_DashboardSecurityMiddleware, allowed_hosts=hosts)
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -397,7 +532,7 @@ def create_ui_app(
         )
 
     # ----- Managed Loopback dst-viewer Reverse Proxy (/viewer, /api/*, /assets/*) -----
-    # Preserves dst-viewer's §5.8 loopback & Host-header security contract untouched.
+    # _DashboardSecurityMiddleware has ALREADY validated Host, Origin, and Sec-Fetch-Site.
 
     async def _proxy_to_viewer(request: Request, upstream_path: str) -> Response:
         if not viewer_mgr.ensure_started():
@@ -405,12 +540,6 @@ def create_ui_app(
         host_hdr = f"127.0.0.1:{viewer_mgr.port}"
         headers = {"Host": host_hdr}
         if request.method == "POST":
-            # Enforce same-origin on the outer browser request before forwarding to loopback viewer.
-            origin = request.headers.get("origin")
-            outer_host = request.headers.get("host")
-            if origin and outer_host:
-                if urlparse(origin).netloc.lower() != outer_host.lower():
-                    raise HTTPException(status_code=403, detail="cross-origin POST blocked")
             headers["Origin"] = f"http://{host_hdr}"
             headers["Sec-Fetch-Site"] = "same-origin"
             headers["Content-Length"] = "0"
@@ -475,6 +604,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--root", type=Path, default=Path(".local/train_monitor"))
     parser.add_argument("--ui-host", default="127.0.0.1", help="Private UI bind host (Tailscale IP or 127.0.0.1)")
     parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT)
+    parser.add_argument("--allowed-host", action="append", default=[],
+                        help="Additional allowed Host header authority (e.g. borg-pc-1 or borg-pc-1:8780)")
     parser.add_argument("--ingest-host", default="127.0.0.1", help="Ingest listener host (exposed via Tailscale Funnel)")
     parser.add_argument("--ingest-port", type=int, default=DEFAULT_INGEST_PORT)
     parser.add_argument("--viewer-port", type=int, default=DEFAULT_VIEWER_PORT)
@@ -504,10 +635,17 @@ def main(argv: list[str] | None = None) -> None:
         val_bank=args.val_bank if args.val_bank.is_file() else None,
     )
 
+    import socket
+    hostname = socket.gethostname()
+    allowed_hosts = {"127.0.0.1", "localhost", hostname, args.ui_host, *args.allowed_host}
+    if args.ui_host == "0.0.0.0":
+        allowed_hosts.discard("0.0.0.0")
+
     mlflow_proc = None
     mlflow_url = None
     if args.start_mlflow:
-        mlflow_url = f"http://{args.ui_host}:{args.mlflow_port}"
+        display_host = hostname if args.ui_host == "0.0.0.0" else args.ui_host
+        mlflow_url = f"http://{display_host}:{args.mlflow_port}"
         mlflow_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -525,12 +663,12 @@ def main(argv: list[str] | None = None) -> None:
             stderr=subprocess.DEVNULL,
         )
 
-    ui_app = create_ui_app(store, viewer_mgr, job_mgr, mlflow_url=mlflow_url)
+    ui_app = create_ui_app(store, viewer_mgr, job_mgr, mlflow_url=mlflow_url, allowed_hosts=allowed_hosts)
     ingest_app = create_ingest_app(store, token=token)
 
     print(
         f"dst-mcp Training Monitor starting:\n"
-        f"  Private Dashboard : http://{args.ui_host}:{args.ui_port}/\n"
+        f"  Private Dashboard : http://{args.ui_host}:{args.ui_port}/ (allowed hosts: {sorted(allowed_hosts)})\n"
         f"  Token Ingest API  : http://{args.ingest_host}:{args.ingest_port}/ingest/v1/* (token file: {token_file})\n"
         f"  MLflow SQLite DB  : {store.db_path}",
         flush=True,

@@ -1,4 +1,4 @@
-"""Stdlib-only non-blocking training reporter with disk-backed retry spool for Mac, WSL2, and Colab."""
+"""Stdlib-only non-blocking training reporter with campaign-bound spool & dead-letter isolation."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shutil
 import subprocess
 import sys
 import threading
@@ -14,13 +15,27 @@ import time
 from typing import Any, Mapping
 import urllib.error
 import urllib.request
+import uuid
 
 from .lineage import (
     capture_dataset_digests,
     capture_git_lineage,
     sample_host_health,
+    sanitize_cli_args,
     select_milestone_replay_targets,
+    sha256_file,
 )
+
+PERMANENT_HTTP_CODES = frozenset({400, 404, 413, 422})
+
+
+class PermanentRejectError(Exception):
+    """Raised when the ingest hub permanently rejects a malformed/invalid payload."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(f"HTTP {status}: {detail}")
+        self.status = status
+        self.detail = detail
 
 
 def _post_json(
@@ -35,9 +50,19 @@ def _post_json(
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            pass
+        if exc.code in PERMANENT_HTTP_CODES:
+            raise PermanentRejectError(exc.code, detail) from exc
+        raise
 
 
 def _post_binary(
@@ -54,13 +79,30 @@ def _post_binary(
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-        return json.loads(raw.decode("utf-8")) if raw else {}
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return json.loads(raw.decode("utf-8")) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="replace")[:400]
+        except Exception:
+            pass
+        if exc.code in PERMANENT_HTTP_CODES:
+            raise PermanentRejectError(exc.code, detail) from exc
+        raise
 
 
 class TrainingReporter:
-    """Async background reporter that never stalls PPO training when the hub is unreachable."""
+    """Async background reporter isolated from PPO training control flow.
+
+    - Never leaks credentials into CLI args, spool, or segments.
+    - Snapshots `best.pt` into immutable step-addressed files before enqueueing upload or replays.
+    - Embeds campaign identity on every spool record so restarts with a different run_key never cross-contaminate.
+    - Moves expensive git/hash/host probes off the training thread and isolates all I/O failures.
+    - Stops periodic heartbeats and drains replays before sending the terminal heartbeat.
+    """
 
     def __init__(
         self,
@@ -89,6 +131,7 @@ class TrainingReporter:
         self.token = token
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._snap_dir = self.out_dir / ".tracker_snapshots"
         self.experiment = experiment
         self.run_key = run_key
         self.run_name = run_name or run_key
@@ -100,59 +143,44 @@ class TrainingReporter:
         self.eval_pool_options = dict(eval_pool_options or {})
         self.auto_milestone_replays = bool(auto_milestone_replays)
         self.heartbeat_interval = max(2.0, float(heartbeat_interval))
-
-        self._spool_path = self.out_dir / "tracker_spool.jsonl"
-        self._cursor_path = self.out_dir / "tracker_spool.cursor"
-        self._spool_lock = threading.Lock()
-        self._wake = threading.Event()
-        self._stop = threading.Event()
-        self._state_lock = threading.Lock()
-        self._run_id: str | None = None
-        self._steps = int(start_step)
-        self._update = int(start_update)
-        self._last_sps: float | None = None
-        self._replay_queue: queue.Queue = queue.Queue(maxsize=4)
-
-        # Enqueue campaign upsert + immutable revision segment immediately (disk-spooled).
-        git_info = capture_git_lineage()
-        digests = capture_dataset_digests(self.pool_options, self.eval_pool_options)
-        from .lineage import sha256_file
-
-        parent_sha = sha256_file(parent_checkpoint) if parent_checkpoint else None
-        host_probe = sample_host_health(steps=start_step, total_steps=self.total_steps, update=start_update)
-        self._enqueue({
-            "kind": "init",
+        self._campaign = {
             "experiment": self.experiment,
             "run_key": self.run_key,
             "run_name": self.run_name,
             "shard": self.shard,
             "stage": self.stage,
-            "params": self.params,
-            "tags": {"dst.local_out_dir": str(self.out_dir.resolve())},
-            "segment": {
-                "start_step": int(start_step),
-                "start_update": int(start_update),
-                "git_sha": git_info["git_sha"],
-                "git_branch": git_info["git_branch"],
-                "git_dirty": git_info["git_dirty"],
-                "git_diff": git_info["git_diff"],
-                "hostname": host_probe["hostname"],
-                "host_type": host_probe["host_type"],
-                "gpu_name": host_probe.get("gpu_name"),
-                "luajit_mode": os.environ.get("DST_RL_LUAJIT_MODE", "tuned"),
-                "cli_args": cli_args or sys.argv[1:],
-                "pool_options": self.pool_options,
-                "eval_pool_options": self.eval_pool_options,
-                "parent_run_id": parent_run_id,
-                "parent_checkpoint_sha256": parent_sha,
-                "dataset_digests": digests,
-            },
-        })
+        }
+        self._sanitized_cli = sanitize_cli_args(cli_args if cli_args is not None else sys.argv[1:])
+        self._start_step = int(start_step)
+        self._start_update = int(start_update)
+        self._parent_run_id = parent_run_id
+        self._parent_checkpoint = Path(parent_checkpoint) if parent_checkpoint else None
+        self._segment_id = uuid.uuid4().hex[:16]
 
-        self._sender = threading.Thread(target=self._sender_loop, name="dst-tracker-sender", daemon=True)
+        self._spool_path = self.out_dir / "tracker_spool.jsonl"
+        self._cursor_path = self.out_dir / "tracker_spool.cursor"
+        self._deadletter_path = self.out_dir / "tracker_deadletter.jsonl"
+        self._spool_lock = threading.Lock()
+        self._mem_queue: queue.Queue = queue.Queue(maxsize=4096)
+        self._wake = threading.Event()
+        self._hb_stop = threading.Event()
+        self._replay_stop = threading.Event()
+        self._stop = threading.Event()
+        self._state_lock = threading.Lock()
+        self._run_ids: dict[tuple[str, str], str] = {}
+        self._steps = int(start_step)
+        self._update = int(start_update)
+        self._last_sps: float | None = None
+        self._consecutive_failures = 0
+        self.rejected_count = 0
+        self.failed_count = 0
+        self.last_error: str | None = None
+        self._replay_queue: queue.Queue = queue.Queue(maxsize=8)
+
+        self._writer = threading.Thread(target=self._writer_and_sender_loop, name="dst-tracker-sender", daemon=True)
         self._hb_thread = threading.Thread(target=self._heartbeat_loop, name="dst-tracker-hb", daemon=True)
         self._replay_thread = threading.Thread(target=self._replay_loop, name="dst-tracker-replays", daemon=True)
-        self._sender.start()
+        self._writer.start()
         self._hb_thread.start()
         self._replay_thread.start()
 
@@ -168,24 +196,84 @@ class TrainingReporter:
         if not url:
             return None
         tok = token if token is not None else os.environ.get("DST_TRACKER_TOKEN")
-        return cls(tracker_url=url, token=tok, **kwargs)
+        try:
+            return cls(tracker_url=url, token=tok, **kwargs)
+        except Exception:
+            return None
 
-    def _enqueue(self, item: Mapping[str, Any]) -> None:
-        line = json.dumps(item, allow_nan=False) + "\n"
-        with self._spool_lock:
-            with self._spool_path.open("a", encoding="utf-8") as f:
-                f.write(line)
-        self._wake.set()
+    def _record_error(self, msg: str) -> None:
+        self.failed_count += 1
+        self.last_error = msg
+
+    def _enqueue_mem(self, item: Mapping[str, Any]) -> None:
+        enriched = dict(item)
+        enriched.setdefault("campaign", dict(self._campaign))
+        try:
+            self._mem_queue.put_nowait(enriched)
+            self._wake.set()
+        except queue.Full:
+            self._record_error("in-memory reporter queue full; dropped item")
+
+    def _flush_mem_to_spool(self) -> None:
+        batch: list[str] = []
+        while True:
+            try:
+                item = self._mem_queue.get_nowait()
+                batch.append(json.dumps(item, allow_nan=False) + "\n")
+            except queue.Empty:
+                break
+            except Exception as exc:
+                self._record_error(f"serialize error: {exc}")
+        if not batch:
+            return
+        try:
+            with self._spool_lock:
+                with self._spool_path.open("a", encoding="utf-8") as f:
+                    f.writelines(batch)
+                    f.flush()
+        except OSError as exc:
+            self._record_error(f"spool write error: {exc}")
+
+    def _write_deadletter(self, reason: str, raw_record: Any) -> None:
+        self.rejected_count += 1
+        try:
+            with self._deadletter_path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"ts": time.time(), "reason": reason, "record": raw_record}, default=str) + "\n")
+        except OSError:
+            pass
+
+    def _snapshot_checkpoint(self, src: Path, step: int) -> tuple[Path, str] | None:
+        """Create an immutable step-addressed snapshot of best.pt before PPO can overwrite it."""
+        if not src.is_file():
+            self._record_error(f"milestone checkpoint missing: {src}")
+            return None
+        try:
+            self._snap_dir.mkdir(parents=True, exist_ok=True)
+            digest = sha256_file(src)
+            if not digest:
+                return None
+            dest = self._snap_dir / f"best-step-{step:09d}-{digest[:8]}.pt"
+            if not dest.is_file():
+                tmp = dest.with_suffix(".pt.tmp")
+                shutil.copy2(src, tmp)
+                tmp.replace(dest)
+            return dest, digest
+        except OSError as exc:
+            self._record_error(f"checkpoint snapshot failed: {exc}")
+            return None
 
     def log_update(self, metrics: Mapping[str, Any]) -> None:
-        with self._state_lock:
-            self._steps = int(metrics.get("steps", self._steps))
-            self._update = int(metrics.get("update", self._update))
-            if isinstance(metrics.get("samples_per_second"), (int, float)):
-                self._last_sps = float(metrics["samples_per_second"])
-        row = dict(metrics)
-        row.setdefault("ts", time.time())
-        self._enqueue({"kind": "metrics", "row": row})
+        try:
+            with self._state_lock:
+                self._steps = int(metrics.get("steps", self._steps))
+                self._update = int(metrics.get("update", self._update))
+                if isinstance(metrics.get("samples_per_second"), (int, float)):
+                    self._last_sps = float(metrics["samples_per_second"])
+            row = dict(metrics)
+            row.setdefault("ts", time.time())
+            self._enqueue_mem({"kind": "metrics", "row": row})
+        except Exception as exc:
+            self._record_error(f"log_update failed: {exc}")
 
     def log_eval(
         self,
@@ -197,48 +285,82 @@ class TrainingReporter:
         is_best: bool,
         best_checkpoint: Path | None = None,
     ) -> None:
-        ckpt_rel = f"checkpoints/best-step-{step:09d}.pt" if (is_best and best_checkpoint and best_checkpoint.is_file()) else None
-        if ckpt_rel and best_checkpoint is not None:
-            self._enqueue({
-                "kind": "artifact_file",
-                "rel_path": ckpt_rel,
-                "local_path": str(best_checkpoint.resolve()),
-                "also_alias_rel": "checkpoints/best.pt",
+        try:
+            ckpt_rel = None
+            snap_path = None
+            if is_best and best_checkpoint is not None:
+                snap = self._snapshot_checkpoint(Path(best_checkpoint), int(step))
+                if snap is not None:
+                    snap_path, digest = snap
+                    ckpt_rel = f"checkpoints/best-step-{int(step):09d}-{digest[:8]}.pt"
+                    self._enqueue_mem({
+                        "kind": "artifact_file",
+                        "rel_path": ckpt_rel,
+                        "local_path": str(snap_path.resolve()),
+                        "also_alias_rel": "checkpoints/best.pt",
+                    })
+            self._enqueue_mem({
+                "kind": "eval",
+                "step": int(step),
+                "update": int(update),
+                "report": dict(report),
+                "behavior_text": behavior_text,
+                "is_best": bool(is_best),
+                "checkpoint_relpath": ckpt_rel,
+                "register_model": bool(is_best and ckpt_rel is not None),
             })
-        self._enqueue({
-            "kind": "eval",
-            "step": int(step),
-            "update": int(update),
-            "report": dict(report),
-            "behavior_text": behavior_text,
-            "is_best": bool(is_best),
-            "checkpoint_relpath": ckpt_rel,
-        })
-        if is_best and self.auto_milestone_replays and best_checkpoint is not None and best_checkpoint.is_file():
-            targets = select_milestone_replay_targets(report, max_fail=3, max_pass=2)
-            if targets:
-                try:
-                    self._replay_queue.put_nowait((int(step), Path(best_checkpoint), targets))
-                except queue.Full:
-                    pass
+            if is_best and self.auto_milestone_replays and snap_path is not None:
+                targets = select_milestone_replay_targets(report, max_fail=3, max_pass=2)
+                if targets:
+                    try:
+                        self._replay_queue.put_nowait((int(step), snap_path, targets))
+                    except queue.Full:
+                        self._record_error("milestone replay queue full; skipped replay pack")
+        except Exception as exc:
+            self._record_error(f"log_eval failed: {exc}")
 
-    def finish(self, status: str = "finished", *, flush_timeout: float = 10.0) -> None:
-        with self._state_lock:
-            steps, update, sps = self._steps, self._update, self._last_sps
-        hb = sample_host_health(
-            steps=steps, total_steps=self.total_steps, update=update,
-            samples_per_second=sps, status=status,
-        )
-        self._enqueue({"kind": "heartbeat", "heartbeat": hb})
-        deadline = time.monotonic() + max(0.5, flush_timeout)
-        while time.monotonic() < deadline:
-            if self._is_spool_drained():
-                break
+    def finish(
+        self,
+        status: str = "finished",
+        *,
+        flush_timeout: float = 10.0,
+        replay_drain_timeout: float = 20.0,
+    ) -> None:
+        """Stop heartbeats, drain bounded replay work, enqueue terminal heartbeat, and drain spool."""
+        try:
+            # 1. Stop periodic heartbeat thread FIRST so no late "running" beat races terminal status.
+            self._hb_stop.set()
+            self._hb_thread.join(timeout=2.0)
+
+            # 2. Drain queued/in-flight milestone replay jobs (bounded) before closing sender.
+            self._replay_stop.set()
+            self._replay_thread.join(timeout=max(0.1, replay_drain_timeout))
+
+            # 3. Enqueue terminal heartbeat.
+            with self._state_lock:
+                steps, update, sps = self._steps, self._update, self._last_sps
+            hb = sample_host_health(
+                steps=steps, total_steps=self.total_steps, update=update,
+                samples_per_second=sps, status=status,
+            )
+            self._enqueue_mem({"kind": "heartbeat", "heartbeat": hb})
+
+            # 4. If hub is already known offline, exit quickly without stalling trainer shutdown.
+            effective_wait = 0.5 if self._consecutive_failures > 0 else max(0.5, flush_timeout)
+            deadline = time.monotonic() + effective_wait
+            while time.monotonic() < deadline:
+                if self._mem_queue.empty() and self._is_spool_drained():
+                    break
+                if self._consecutive_failures >= 2:
+                    break
+                self._wake.set()
+                time.sleep(0.05)
+
+            self._stop.set()
             self._wake.set()
-            time.sleep(0.1)
-        self._stop.set()
-        self._wake.set()
-        self._sender.join(timeout=2.0)
+            self._writer.join(timeout=2.0)
+        except Exception as exc:
+            self._record_error(f"finish failed: {exc}")
 
     def _read_cursor(self) -> int:
         if not self._cursor_path.is_file():
@@ -249,59 +371,106 @@ class TrainingReporter:
             return 0
 
     def _write_cursor(self, offset: int) -> None:
-        self._cursor_path.write_text(str(offset), encoding="utf-8")
+        tmp = self._cursor_path.with_suffix(".cursor.tmp")
+        tmp.write_text(str(offset), encoding="utf-8")
+        tmp.replace(self._cursor_path)
 
     def _is_spool_drained(self) -> bool:
-        with self._spool_lock:
-            if not self._spool_path.is_file():
-                return True
-            return self._read_cursor() >= self._spool_path.stat().st_size
+        try:
+            with self._spool_lock:
+                if not self._spool_path.is_file():
+                    return True
+                return self._read_cursor() >= self._spool_path.stat().st_size
+        except OSError:
+            return True
 
-    def _ensure_run_id(self) -> str:
-        if self._run_id:
-            return self._run_id
+    def _resolve_run_id(self, campaign: Mapping[str, Any]) -> str:
+        exp = str(campaign.get("experiment") or self.experiment)
+        rkey = str(campaign.get("run_key") or self.run_key)
+        cache_key = (exp, rkey)
+        existing = self._run_ids.get(cache_key)
+        if existing:
+            return existing
         resp = _post_json(
             f"{self.base_url}/ingest/v1/runs/upsert",
             self.token,
             {
-                "experiment": self.experiment,
-                "run_key": self.run_key,
-                "run_name": self.run_name,
-                "shard": self.shard,
-                "stage": self.stage,
-                "params": self.params,
-                "tags": {"dst.local_out_dir": str(self.out_dir.resolve())},
+                "experiment": exp,
+                "run_key": rkey,
+                "run_name": campaign.get("run_name") or rkey,
+                "shard": campaign.get("shard") or self.shard,
+                "stage": campaign.get("stage") or self.stage,
+                "params": self.params if cache_key == (self.experiment, self.run_key) else {},
+                "tags": {},
             },
         )
-        self._run_id = str(resp["run_id"])
-        return self._run_id
+        rid = str(resp["run_id"])
+        self._run_ids[cache_key] = rid
+        return rid
+
+    def _build_initial_segment_item(self) -> dict[str, Any]:
+        # Expensive git/SHA-256/host probes run on the background thread, NEVER on the PPO thread.
+        git_info = capture_git_lineage()
+        digests = capture_dataset_digests(self.pool_options, self.eval_pool_options)
+        parent_sha = sha256_file(self._parent_checkpoint) if self._parent_checkpoint else None
+        host_probe = sample_host_health(
+            steps=self._start_step, total_steps=self.total_steps, update=self._start_update
+        )
+        return {
+            "kind": "init",
+            "campaign": dict(self._campaign),
+            "params": self.params,
+            "segment": {
+                "segment_id": self._segment_id,
+                "start_step": self._start_step,
+                "start_update": self._start_update,
+                "git_sha": git_info["git_sha"],
+                "git_branch": git_info["git_branch"],
+                "git_dirty": git_info["git_dirty"],
+                "git_diff": git_info["git_diff"],
+                "hostname": host_probe["hostname"],
+                "host_type": host_probe["host_type"],
+                "gpu_name": host_probe.get("gpu_name"),
+                "luajit_mode": os.environ.get("DST_RL_LUAJIT_MODE", "tuned"),
+                "cli_args": self._sanitized_cli,
+                "pool_options": self.pool_options,
+                "eval_pool_options": self.eval_pool_options,
+                "parent_run_id": self._parent_run_id,
+                "parent_checkpoint_sha256": parent_sha,
+                "dataset_digests": digests,
+                "provenance": "live",
+            },
+        }
 
     def _dispatch_item(self, item: Mapping[str, Any]) -> None:
         kind = item["kind"]
+        campaign = item.get("campaign") or self._campaign
         if kind == "init":
+            exp = str(campaign["experiment"])
+            rkey = str(campaign["run_key"])
             resp = _post_json(
                 f"{self.base_url}/ingest/v1/runs/upsert",
                 self.token,
                 {
-                    "experiment": item["experiment"],
-                    "run_key": item["run_key"],
-                    "run_name": item["run_name"],
-                    "shard": item["shard"],
-                    "stage": item["stage"],
+                    "experiment": exp,
+                    "run_key": rkey,
+                    "run_name": campaign.get("run_name") or rkey,
+                    "shard": campaign.get("shard"),
+                    "stage": campaign.get("stage"),
                     "params": item.get("params") or {},
-                    "tags": item.get("tags") or {},
+                    "tags": {},
                 },
             )
-            self._run_id = str(resp["run_id"])
-            seg = dict(item["segment"])
+            rid = str(resp["run_id"])
+            self._run_ids[(exp, rkey)] = rid
             _post_json(
-                f"{self.base_url}/ingest/v1/runs/{self._run_id}/segment",
+                f"{self.base_url}/ingest/v1/runs/{rid}/segment",
                 self.token,
-                {"segment": seg},
+                {"segment": dict(item["segment"])},
             )
             return
 
-        run_id = self._ensure_run_id()
+        run_id = self._resolve_run_id(campaign)
         if kind == "metrics":
             _post_json(
                 f"{self.base_url}/ingest/v1/runs/{run_id}/metrics",
@@ -319,6 +488,7 @@ class TrainingReporter:
                     "behavior_text": item.get("behavior_text"),
                     "is_best": item.get("is_best", False),
                     "checkpoint_relpath": item.get("checkpoint_relpath"),
+                    "register_model": item.get("register_model", True),
                 },
                 timeout=30.0,
             )
@@ -331,7 +501,7 @@ class TrainingReporter:
         elif kind == "artifact_file":
             p = Path(item["local_path"])
             if not p.is_file():
-                return
+                raise PermanentRejectError(404, f"local snapshot missing: {p}")
             data = p.read_bytes()
             meta = item.get("metadata") or {}
             hdrs = {
@@ -344,48 +514,96 @@ class TrainingReporter:
                 hdrs["X-Artifact-Path"] = alias_rel
                 _post_binary(f"{self.base_url}/ingest/v1/runs/{run_id}/artifact", self.token, data, extra_headers=hdrs)
 
-    def _sender_loop(self) -> None:
+    def _writer_and_sender_loop(self) -> None:
+        # Enqueue init segment asynchronously on startup.
+        try:
+            init_item = self._build_initial_segment_item()
+            with self._spool_lock:
+                with self._spool_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(init_item, allow_nan=False) + "\n")
+                    f.flush()
+        except Exception as exc:
+            self._record_error(f"init segment failed: {exc}")
+
         backoff = 1.0
-        while not self._stop.is_set() or not self._is_spool_drained():
-            self._wake.wait(timeout=1.0)
-            self._wake.clear()
+        while not self._stop.is_set() or not self._mem_queue.empty() or not self._is_spool_drained():
+            self._flush_mem_to_spool()
+            sent_any = False
             while True:
-                with self._spool_lock:
-                    if not self._spool_path.is_file():
-                        break
-                    cursor = self._read_cursor()
-                    size = self._spool_path.stat().st_size
-                    if cursor >= size:
-                        break
-                    with self._spool_path.open("rb") as f:
-                        f.seek(cursor)
-                        raw_line = f.readline()
-                        next_cursor = f.tell()
+                self._flush_mem_to_spool()
+                try:
+                    with self._spool_lock:
+                        if not self._spool_path.is_file():
+                            break
+                        cursor = self._read_cursor()
+                        size = self._spool_path.stat().st_size
+                        if cursor >= size:
+                            break
+                        with self._spool_path.open("rb") as f:
+                            f.seek(cursor)
+                            raw_line = f.readline()
+                            next_cursor = f.tell()
+                except OSError as exc:
+                    self._record_error(f"spool read error: {exc}")
+                    break
+
                 if not raw_line:
                     break
+                # Incomplete trailing line (no newline yet): pause unless stopping.
+                if not raw_line.endswith(b"\n"):
+                    if next_cursor < size:
+                        self._write_deadletter("truncated_midfile_line", raw_line.decode("utf-8", errors="replace"))
+                        with self._spool_lock:
+                            self._write_cursor(next_cursor)
+                        continue
+                    if self._stop.is_set():
+                        self._write_deadletter("truncated_tail_line", raw_line.decode("utf-8", errors="replace"))
+                        with self._spool_lock:
+                            self._write_cursor(next_cursor)
+                    break
+
                 try:
                     item = json.loads(raw_line.decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    self._write_deadletter(f"malformed_json: {exc}", raw_line.decode("utf-8", errors="replace"))
                     with self._spool_lock:
                         self._write_cursor(next_cursor)
                     continue
+
                 try:
                     self._dispatch_item(item)
                     with self._spool_lock:
                         self._write_cursor(next_cursor)
                     backoff = 1.0
-                except (OSError, urllib.error.URLError, ValueError, KeyError):
+                    self._consecutive_failures = 0
+                    sent_any = True
+                except PermanentRejectError as exc:
+                    # Permanently rejected record: preserve diagnostic & advance so spool never deadlocks.
+                    self._write_deadletter(str(exc), item)
+                    with self._spool_lock:
+                        self._write_cursor(next_cursor)
+                    continue
+                except Exception as exc:
+                    self._consecutive_failures += 1
+                    self._record_error(f"dispatch transient error: {exc}")
                     if self._stop.is_set():
                         return
-                    time.sleep(backoff)
+                    self._wake.wait(timeout=backoff)
+                    self._wake.clear()
                     backoff = min(30.0, backoff * 2.0)
                     break
 
+            if self._stop.is_set() and self._mem_queue.empty() and (self._is_spool_drained() or self._consecutive_failures > 0):
+                break
+            if not sent_any:
+                self._wake.wait(timeout=0.5)
+                self._wake.clear()
+
     def _heartbeat_loop(self) -> None:
-        while not self._stop.wait(timeout=self.heartbeat_interval):
+        while not self._hb_stop.wait(timeout=self.heartbeat_interval):
             try:
-                run_id = self._run_id
-                if not run_id:
+                rid = self._run_ids.get((self.experiment, self.run_key))
+                if not rid or self._hb_stop.is_set():
                     continue
                 with self._state_lock:
                     steps, update, sps = self._steps, self._update, self._last_sps
@@ -393,8 +611,10 @@ class TrainingReporter:
                     steps=steps, total_steps=self.total_steps, update=update,
                     samples_per_second=sps, status="running",
                 )
+                if self._hb_stop.is_set():
+                    break
                 _post_json(
-                    f"{self.base_url}/ingest/v1/runs/{run_id}/heartbeat",
+                    f"{self.base_url}/ingest/v1/runs/{rid}/heartbeat",
                     self.token,
                     {"heartbeat": hb},
                     timeout=5.0,
@@ -408,20 +628,21 @@ class TrainingReporter:
             return
         data_dir = self.eval_pool_options.get("data_dir") or self.pool_options.get("data_dir")
         arena_bank = self.eval_pool_options.get("arena_bank_path") or self.pool_options.get("arena_bank_path")
-        while not self._stop.is_set():
+        while not self._replay_stop.is_set() or not self._replay_queue.empty():
             try:
-                step, ckpt, targets = self._replay_queue.get(timeout=1.0)
+                step, ckpt_snap, targets = self._replay_queue.get(timeout=0.5)
             except queue.Empty:
+                if self._replay_stop.is_set():
+                    break
                 continue
-            out_replays = self.out_dir / "replays" / f"step-{step:09d}"
+            ckpt_sha = sha256_file(ckpt_snap) or ""
+            out_replays = self.out_dir / "replays" / f"step-{step:09d}-{ckpt_sha[:8]}"
             out_replays.mkdir(parents=True, exist_ok=True)
             for tgt in targets:
-                if self._stop.is_set():
-                    break
                 scen, seed = tgt["scenario"], int(tgt["seed"])
                 cmd = [
                     sys.executable, "-m", "sim.native_train.record_replay",
-                    "--checkpoint", str(ckpt),
+                    "--checkpoint", str(ckpt_snap),
                     "--scenarios", scen,
                     "--seed", str(seed),
                     "--out-dir", str(out_replays),
@@ -440,18 +661,23 @@ class TrainingReporter:
                     continue
                 rpath = out_replays / f"{scen}-{seed}.dstreplay"
                 spath = out_replays / f"{scen}-{seed}.rl.jsonl"
-                meta = {"scenario": scen, "seed": seed, "step": step, "checkpoint": ckpt.name, "reason": tgt.get("reason", "milestone")}
+                meta = {
+                    "scenario": scen, "seed": seed, "step": step,
+                    "checkpoint": ckpt_snap.name, "checkpoint_sha256": ckpt_sha,
+                    "reason": tgt.get("reason", "milestone"),
+                }
+                subdir = f"replays/step-{step:09d}-{ckpt_sha[:8]}"
                 if spath.is_file():
-                    self._enqueue({
+                    self._enqueue_mem({
                         "kind": "artifact_file",
-                        "rel_path": f"replays/step-{step:09d}/{spath.name}",
+                        "rel_path": f"{subdir}/{spath.name}",
                         "local_path": str(spath.resolve()),
                         "metadata": meta,
                     })
                 if rpath.is_file():
-                    self._enqueue({
+                    self._enqueue_mem({
                         "kind": "artifact_file",
-                        "rel_path": f"replays/step-{step:09d}/{rpath.name}",
+                        "rel_path": f"{subdir}/{rpath.name}",
                         "local_path": str(rpath.resolve()),
                         "metadata": meta,
                     })

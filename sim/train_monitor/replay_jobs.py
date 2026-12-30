@@ -19,6 +19,7 @@ import uuid
 import httpx
 
 from . import DEFAULT_VIEWER_PORT
+from .lineage import sha256_file
 from .store import MonitorStore
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -30,6 +31,19 @@ def _safe_stage_stem(run_id: str, rel_path: str) -> str:
     stem = Path(rel_path).stem
     clean = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in stem)[:48]
     return f"{clean}_{digest}"
+
+
+def _is_valid_replay_pair(replay_path: Path) -> bool:
+    if not replay_path.is_file() or replay_path.stat().st_size < 8:
+        return False
+    try:
+        with replay_path.open("rb") as f:
+            if f.read(8) != b"DSTRPL01":
+                return False
+    except OSError:
+        return False
+    sidecar = replay_path.with_suffix(".rl.jsonl")
+    return sidecar.is_file() and sidecar.stat().st_size > 0
 
 
 class ViewerProxyManager:
@@ -146,7 +160,6 @@ class ViewerProxyManager:
 
         with self._lock:
             host = f"127.0.0.1:{self.port}"
-            # Fetch fresh selection_id before POST /api/select.
             rep_resp = httpx.get(f"{self.base_url}/api/replays", headers={"Host": host}, timeout=3.0)
             rep_resp.raise_for_status()
             sel_id = rep_resp.json().get("selection_id")
@@ -232,6 +245,26 @@ class ReplayJobManager:
         self.store.publish_event("replay_job", snap)
         return snap
 
+    def _cache_dir_name(
+        self,
+        *,
+        ckpt_sha: str,
+        max_steps: int,
+        shard: str | None,
+        with_critic: bool,
+    ) -> str:
+        # Content-addressed key covers weights SHA-256 and every parameter that changes output.
+        params_key = json.dumps({
+            "ckpt_sha": ckpt_sha,
+            "max_steps": int(max_steps),
+            "shard": shard or "auto",
+            "with_critic": bool(with_critic),
+            "val_bank": sha256_file(self.val_bank) if self.val_bank and self.val_bank.is_file() else None,
+            "scripts": sha256_file(self.scripts_zip) if self.scripts_zip.is_file() else None,
+        }, sort_keys=True)
+        digest = hashlib.sha256(params_key.encode("utf-8")).hexdigest()[:12]
+        return f"ondemand-{ckpt_sha[:10]}-{digest}"
+
     def _record_one(
         self,
         *,
@@ -244,20 +277,36 @@ class ReplayJobManager:
         with_critic: bool = True,
     ) -> dict[str, Any]:
         ckpt = self.store.resolve_checkpoint_file(run_id, checkpoint_ref)
+        ckpt_sha = sha256_file(ckpt)
+        if not ckpt_sha:
+            raise FileNotFoundError(f"cannot hash checkpoint {ckpt}")
         if not self.scripts_zip.is_file():
             raise FileNotFoundError(f"scripts.zip not found at {self.scripts_zip}")
         art = self.store.run_artifact_dir(run_id)
-        safe_ckpt = "".join(ch if (ch.isalnum() or ch in ("_", "-")) else "_" for ch in ckpt.stem)[:32]
-        out_dir = art / "replays" / f"ondemand-{safe_ckpt}"
+        cache_dir = self._cache_dir_name(
+            ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
+        )
+        out_dir = art / "replays" / cache_dir
         out_dir.mkdir(parents=True, exist_ok=True)
         expected = out_dir / f"{scenario}-{seed}.dstreplay"
-        # Reuse existing identical recording if already present to avoid clobbering.
-        if expected.is_file():
-            return self.store.register_local_replay(
-                run_id,
-                expected,
-                metadata={"scenario": scenario, "seed": seed, "checkpoint": ckpt.name, "reason": "on_demand"},
-            )
+        base_meta = {
+            "scenario": scenario,
+            "seed": seed,
+            "checkpoint": ckpt.name,
+            "checkpoint_sha256": ckpt_sha,
+            "max_steps": int(max_steps),
+            "shard": shard,
+            "reason": "on_demand",
+        }
+        # Reuse only when BOTH replay header and sidecar exist under the exact content-addressed key.
+        if _is_valid_replay_pair(expected):
+            return self.store.register_local_replay(run_id, expected, metadata=base_meta)
+
+        # Clean any partial/corrupt leftovers from an aborted recording under this cache key.
+        for leftover in (expected, expected.with_suffix(".rl.jsonl")):
+            if leftover.is_file():
+                leftover.unlink()
+
         cmd = [
             sys.executable,
             "-m",
@@ -299,19 +348,16 @@ class ReplayJobManager:
                     break
                 except json.JSONDecodeError:
                     pass
-        if not expected.is_file():
-            raise RuntimeError(f"record_replay succeeded but {expected.name} missing")
+        if not _is_valid_replay_pair(expected):
+            raise RuntimeError(f"record_replay succeeded but valid pair {expected.name} missing")
         return self.store.register_local_replay(
             run_id,
             expected,
             metadata={
-                "scenario": scenario,
-                "seed": seed,
-                "checkpoint": ckpt.name,
+                **base_meta,
                 "outcome": parsed.get("outcome"),
                 "return": parsed.get("return"),
                 "steps": parsed.get("steps"),
-                "reason": "on_demand",
             },
         )
 
@@ -325,7 +371,6 @@ class ReplayJobManager:
         max_steps: int = 675,
         shard: str | None = None,
     ) -> dict[str, Any]:
-        # Validate checkpoint upfront so callers get immediate 404/400 on missing files.
         self.store.resolve_checkpoint_file(run_id, checkpoint_ref)
         job_id = uuid.uuid4().hex[:12]
         job = {

@@ -6,17 +6,73 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import socket
 import subprocess
 import time
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from . import MAX_GIT_DIFF_BYTES
 
 _SHA_CACHE: dict[tuple[str, int, int], str] = {}
 DST_BUILD_ID = "768999"
 OBS_SCHEMA_LABEL = "dst_native_v1.1"
+_SECRET_FLAG_RE = re.compile(r"^--?[a-z0-9_-]*(token|secret|password|passwd|apikey|api-key|auth|key)[a-z0-9_-]*$", re.I)
+
+
+def sanitize_cli_args(argv: Sequence[str]) -> list[str]:
+    """Strip credential-bearing CLI flags (both `--flag val` and `--flag=val`) before logging."""
+    out: list[str] = []
+    skip_next = False
+    for arg in argv:
+        s = str(arg)
+        if skip_next:
+            out.append("[REDACTED]")
+            skip_next = False
+            continue
+        if "=" in s and s.startswith("-"):
+            flag, _ = s.split("=", 1)
+            if _SECRET_FLAG_RE.match(flag):
+                out.append(f"{flag}=[REDACTED]")
+                continue
+        if _SECRET_FLAG_RE.match(s):
+            out.append(s)
+            skip_next = True
+            continue
+        out.append(s)
+    return out
+
+
+def classify_stage(
+    explicit_stage: str | None = None,
+    scenario_names: Sequence[str] | None = None,
+    run_name: str | None = None,
+) -> str:
+    """Classify curriculum stage consistently across PPO and backfill (never mislabeling `full` as `stage_a`)."""
+    if explicit_stage in ("stage_a", "stage_b", "full"):
+        return explicit_stage
+    names = tuple(scenario_names or ())
+    if names:
+        has_s1 = any("_s1_" in str(n) for n in names)
+        has_s2 = any("_s2_" in str(n) for n in names)
+        if has_s1 and has_s2:
+            return "full"
+        if has_s1:
+            return "stage_a"
+        if has_s2:
+            return "stage_b"
+    if run_name:
+        low = run_name.lower()
+        has_a = "stage_a" in low or "_s1_" in low
+        has_b = "stage_b" in low or "_s2_" in low
+        if has_a and has_b:
+            return "full"
+        if has_a:
+            return "stage_a"
+        if has_b:
+            return "stage_b"
+    return "full"
 
 
 def sha256_file(path: str | Path | None) -> str | None:
@@ -112,7 +168,9 @@ def capture_dataset_digests(
 
 def detect_host_type() -> str:
     """Classify execution environment: colab, wsl2, mac, linux, or windows."""
-    if os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU") or Path("/content").is_dir() and "google.colab" in os.environ.get("PYTHONPATH", ""):
+    if os.environ.get("COLAB_RELEASE_TAG") or os.environ.get("COLAB_GPU") or (
+        Path("/content").is_dir() and "google.colab" in os.environ.get("PYTHONPATH", "")
+    ):
         return "colab"
     sysname = platform.system().lower()
     if sysname == "darwin":
@@ -295,7 +353,7 @@ def compute_anomalies(
             alerts.append({
                 "code": "spammed_verbs",
                 "severity": "error",
-                "label": f"Spam: {','.join(spammed)}",
+                "label": f"Spam: {','.join(str(v) for v in spammed)}",
                 "detail": "Utility verb exceeded 35% of non-idle actions",
             })
         buried = latest_metric.get("buried_verbs") or []
@@ -303,7 +361,7 @@ def compute_anomalies(
             alerts.append({
                 "code": "buried_verbs",
                 "severity": "warn",
-                "label": f"Buried: {','.join(buried)}",
+                "label": f"Buried: {','.join(str(v) for v in buried)}",
                 "detail": "Legal verbs had 0 uses and severe negative logit gap",
             })
 
@@ -328,14 +386,14 @@ def compute_anomalies(
                 alerts.append({
                     "code": "spammed_verbs",
                     "severity": "error",
-                    "label": f"Spam: {','.join(latest_eval['spammed_verbs'])}",
+                    "label": f"Spam: {','.join(str(v) for v in latest_eval['spammed_verbs'])}",
                     "detail": "Utility verb exceeded 35% of non-idle actions",
                 })
             if latest_eval.get("buried_verbs"):
                 alerts.append({
                     "code": "buried_verbs",
                     "severity": "warn",
-                    "label": f"Buried: {','.join(latest_eval['buried_verbs'])}",
+                    "label": f"Buried: {','.join(str(v) for v in latest_eval['buried_verbs'])}",
                     "detail": "Legal verbs had 0 uses and severe negative logit gap",
                 })
 
