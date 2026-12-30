@@ -11,6 +11,7 @@ import argparse
 import json
 import math
 import time
+import warnings
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
@@ -324,8 +325,8 @@ def _risk_loss(out, batch, denoms=None):
 
 
 def _check_compile_device(device: torch.device, enabled: bool) -> None:
-    if enabled and device.type == "mps":
-        raise ValueError("compile=True is not supported on MPS; use CUDA or CPU")
+    if enabled and device.type != "cuda":
+        raise ValueError(f"compile=True is only supported on CUDA (got {device.type})")
 
 
 def _build_rollout_step_fn(model: DstNativeV1ActorCritic, device: torch.device, compiled: bool):
@@ -337,8 +338,11 @@ def _build_rollout_step_fn(model: DstNativeV1ActorCritic, device: torch.device, 
     if not compiled:
         return _step
     _check_compile_device(device, True)
-    mode = "reduce-overhead" if device.type == "cuda" else "default"
-    return torch.compile(_step, mode=mode, fullgraph=True)
+    # PyTorch 2.6 CUDAGraphTreeManager.__init__ captures a dummy empty graph under
+    # warnings.catch_warnings(record=True), which still raises under `python -W error`.
+    warnings.filterwarnings("ignore", message=r"^The CUDA Graph is empty\.",
+                            category=UserWarning, module=r"^torch\.cuda\.graphs$")
+    return torch.compile(_step, mode="reduce-overhead", fullgraph=True)
 
 
 class RolloutCollector:

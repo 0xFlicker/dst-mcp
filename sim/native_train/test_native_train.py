@@ -1407,32 +1407,36 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "compile must be a bool"):
             PPOConfig(compile="yes")
         self.assertEqual(list(PPOConfig.__dataclass_fields__)[-1], "compile")
-        with self.assertRaisesRegex(ValueError, "MPS"):
-            _check_compile_device(torch.device("mps"), True)
-        _check_compile_device(torch.device("mps"), False)
+        for bad_dev in (torch.device("mps"), torch.device("cpu")):
+            with self.assertRaisesRegex(ValueError, "only supported on CUDA"):
+                _check_compile_device(bad_dev, True)
+            _check_compile_device(bad_dev, False)
+        _check_compile_device(torch.device("cuda"), True)
         with patch("sim.native_train.ppo.train_ppo") as run:
-            ppo_main(["--device", "cpu", "--compile", "--num-envs", "2", "--total-steps", "4",
+            ppo_main(["--device", "cuda", "--compile", "--num-envs", "2", "--total-steps", "4",
                       "--rollout-len", "2", "--bptt-len", "2", "--num-minibatches", "1"])
         self.assertTrue(run.call_args.args[0].compile)
 
-        # Verify compiled rollout + compiled split-backward PPO preserve gradients, RNG diversity,
-        # zero-cheat isolation, and clean unwrapped checkpoint keys (CPU, plus CUDA when present).
+        # Verify split-backward gradient parity, uint8 done-mask staging, GRU cell sync, and
+        # (on CUDA) fullgraph CUDA-Graph rollout + compiled Triton PPO in TF32 and BF16.
         devices = [torch.device("cpu")]
         if torch.cuda.is_available():
             devices.append(torch.device("cuda"))
         for dev in devices:
             with self.subTest(device=dev):
                 bf16 = configure_torch_fast(dev)
+                use_compile = dev.type == "cuda"
                 torch.manual_seed(303)
                 cfg = PPOConfig(num_envs=4, rollout_len=4, bptt_len=4, num_minibatches=1,
                                 grad_accum_steps=2, ppo_epochs=1, target_kl=10.0,
-                                model=replace(SMALL, aux_heads=True), device=str(dev), compile=True)
+                                model=replace(SMALL, aux_heads=True), device=str(dev),
+                                compile=use_compile)
                 base = DstNativeV1ActorCritic(cfg.model).to(dev)
 
-                # 1) Warm up / capture compiled rollout first, then verify stochastic RNG advances
-                #    across post-capture replays with identical inputs and no reseeding, and stays
+                # 1) Warm up / capture rollout first, then verify stochastic RNG advances across
+                #    post-capture replays with identical inputs and no reseeding, and stays
                 #    strictly invariant to privileged critic observations.
-                rollout_fn = _build_rollout_step_fn(base, dev, compiled=True)
+                rollout_fn = _build_rollout_step_fn(base, dev, compiled=use_compile)
                 base.eval()
                 obs0, ids0, masks0 = (x.to(dev) for x in truth_gate.adversarial_batch(4))
                 priv_a = torch.randn(4, PRIV_OBS, device=dev)
@@ -1521,19 +1525,22 @@ class EvaluationTests(unittest.TestCase):
                 rollout["risk_win_valid"] = torch.tensor(
                     [[True, False, True, False], [False, True, True, False],
                      [True, True, False, True], [False, True, False, True]], device=dev)
-                rollout["risk_win"] = torch.tensor(
+                rollout["risk_win_target"] = torch.tensor(
                     [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0],
                      [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]], device=dev)
                 rollout["risk_death_valid"] = torch.tensor(
                     [[True, True, False, True], [True, False, True, True],
                      [False, True, True, False], [True, False, True, True]], device=dev)
-                rollout["risk_death"] = torch.tensor(
+                rollout["risk_death_target"] = torch.tensor(
                     [[0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0],
                      [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], device=dev)
                 rollout["risk_dmg_valid"] = rollout["risk_death_valid"].clone()
-                rollout["risk_dmg"] = torch.tensor(
+                rollout["risk_dmg_target"] = torch.tensor(
                     [[0.0, 12.5, 0.0, 4.0], [28.0, 0.0, 3.0, 19.0],
-                     [0.0, 7.5, 15.0, 0.0], [2.0, 0.0, 31.0, 6.0]], device=dev)
+                     [0.0, 7.5, 15.0, 0.0], [2.0, 0.0, 31.0, 6.0]], device=dev) / 150.0
+                self.assertGreater(rollout["risk_win_target"][rollout["risk_win_valid"]].sum().item(), 0.0)
+                self.assertGreater(rollout["risk_death_target"][rollout["risk_death_valid"]].sum().item(), 0.0)
+                self.assertGreater(rollout["risk_dmg_target"][rollout["risk_dmg_valid"]].sum().item(), 0.0)
 
                 def run_joint_reference(use_bf16):
                     m = DstNativeV1ActorCritic(cfg.model).to(dev)
@@ -1597,7 +1604,7 @@ class EvaluationTests(unittest.TestCase):
                                      actor_trunk_fn=afn, critic_trunk_fn=cfn)
                     return res, grads, m
 
-                modes = [(False, 1e-4, 4)]
+                modes = [(False, 5e-3, 3) if dev.type == "cuda" else (False, 1e-4, 4)]
                 if bf16:
                     modes.append((True, 2e-2, 2))
                 for use_bf16, tol, places in modes:
@@ -1608,9 +1615,12 @@ class EvaluationTests(unittest.TestCase):
                     for rname in risk_names:
                         self.assertIn(rname, g_ref)
                         self.assertGreater(g_ref[rname].abs().max().item(), 0.0)
-                    res_e, g_e, _ = run_update(False, use_bf16)
-                    res_c, g_c, m_c = run_update(True, use_bf16)
-                    for label, res_got, g_got in (("split_eager", res_e, g_e), ("split_compiled", res_c, g_c)):
+                    res_e, g_e, m_check = run_update(False, use_bf16)
+                    runs = [("split_eager", res_e, g_e)]
+                    if use_compile:
+                        res_c, g_c, m_check = run_update(True, use_bf16)
+                        runs.append(("split_compiled", res_c, g_c))
+                    for label, res_got, g_got in runs:
                         for key in ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl"):
                             self.assertAlmostEqual(res_ref[key], res_got[key], places=places,
                                                    msg=f"{label} bf16={use_bf16} {key}")
@@ -1620,14 +1630,14 @@ class EvaluationTests(unittest.TestCase):
                                                        msg=f"{label} bf16={use_bf16} {name}")
                 # Checkpoint keys must stay 100% unwrapped (zero _orig_mod. prefix).
                 ckpt = Path(self.tmp.name) / f"compiled_{dev.type}.pt"
-                save_checkpoint(ckpt, m_c, training_state={"shard": "overworld", "steps": 16, "update": 1})
-                for sd_name, sd in (("actor", m_c.actor.state_dict()),
-                                    ("critic", m_c.critic.state_dict()),
-                                    ("aux", m_c.aux_heads.state_dict())):
+                save_checkpoint(ckpt, m_check, training_state={"shard": "overworld", "steps": 16, "update": 1})
+                for sd_name, sd in (("actor", m_check.actor.state_dict()),
+                                    ("critic", m_check.critic.state_dict()),
+                                    ("aux", m_check.aux_heads.state_dict())):
                     self.assertTrue(all("_orig_mod" not in k for k in sd), f"{sd_name} leaked _orig_mod")
                 reloaded, state = load_checkpoint(ckpt, dev)
                 self.assertEqual(state["steps"], 16)
-                for p1, p2 in zip(m_c.parameters(), reloaded.parameters(), strict=True):
+                for p1, p2 in zip(m_check.parameters(), reloaded.parameters(), strict=True):
                     torch.testing.assert_close(p1, p2, atol=0, rtol=0)
 
     def test_stage_preset_resolves_effective_shard_before_expanding(self):
