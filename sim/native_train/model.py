@@ -390,6 +390,13 @@ class DstNativeV1Actor(_ClientTrunk):
         blp, bp, bh = dist(bl, bm, am[:, 5:7] & vm[:, 6:8, None])
         hmove = (vp.index_select(1, self.move_verbs) * mh).sum(-1)
         harg = (vp[:, 1:] * ah).sum(-1) + (vp[:, 6:8] * (ap[:, 5:7] * bh).sum(-1)).sum(-1)
+        # Branch-unbiased conditional entropy for PPO regularization: detach parent
+        # selection probabilities so high-cardinality verbs (INV_EQUIP, INV_APPLY_WORLD)
+        # cannot farm sub-branch entropy through verb_head at the expense of WORLD_PRIMARY/NONE.
+        hmove_reg = (vp.detach().index_select(1, self.move_verbs) * mh).sum(-1)
+        harg_reg = (vp.detach()[:, 1:] * ah).sum(-1) + (
+            vp.detach()[:, 6:8] * (ap.detach()[:, 5:7] * bh).sum(-1)
+        ).sum(-1)
 
         row = torch.arange(len(ctx), device=ctx.device)
         if actions is None:
@@ -427,6 +434,7 @@ class DstNativeV1Actor(_ClientTrunk):
         out = dict(actions=torch.stack((move, verb, arg1, arg2), -1).byte(),
                    log_prob=log_prob, entropy=hverb + hmove + harg,
                    ent_verb=hverb, ent_move=hmove, ent_arg=harg,
+                   ent_move_reg=hmove_reg, ent_arg_reg=harg_reg,
                    verb_logits=logits.float(), verb_probs=vp, move_active=moving,
                    move_probs=torch.where(moving[:, None], mp[row, mi], self.stop_probs),
                    p_win=p_win, p_death_5s=p_death_5s, expected_dmg_5s=expected_dmg_5s)

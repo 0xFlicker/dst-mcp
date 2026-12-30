@@ -537,7 +537,11 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16):
                     raise FloatingPointError("non-finite PPO KL divergence")
                 clipped = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
                 objective = torch.minimum(ratio * sub["adv"], clipped * sub["adv"])
-                entropy = sum(out[key] * rates[key + "_coef"] for key in ("ent_verb", "ent_move", "ent_arg"))
+                entropy = (
+                    out["ent_verb"] * rates["ent_verb_coef"]
+                    + out["ent_move_reg"] * rates["ent_move_coef"]
+                    + out["ent_arg_reg"] * rates["ent_arg_coef"]
+                )
                 actor_loss = -reduce(objective + entropy)
                 aux = _aux_loss(out, sub, aux_denoms) if model.config.aux_heads else actor_loss.new_zeros(())
                 risk = _risk_loss(out, sub, risk_denoms)

@@ -306,6 +306,80 @@ class PolicyTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(head.weight.grad).all())
             self.assertGreater(head.weight.grad.norm().item(), 0)
 
+    def test_conditional_entropy_reg_does_not_bribe_verb_head(self):
+        self.actor.zero_grad(set_to_none=True)
+        out = self.actor(*self.batch)
+        torch.testing.assert_close(out["ent_move_reg"], out["ent_move"])
+        torch.testing.assert_close(out["ent_arg_reg"], out["ent_arg"])
+        self.assertEqual(out["ent_move_reg"].dtype, torch.float32)
+        self.assertEqual(out["ent_arg_reg"].dtype, torch.float32)
+        (out["ent_move_reg"] + out["ent_arg_reg"]).sum().backward()
+        self.assertIsNone(self.actor.verb_head.weight.grad)
+        self.assertIsNone(self.actor.verb_head.bias.grad)
+        for head in (self.actor.move_head, self.actor.inv_equip_head, self.actor.inv_use_head,
+                     self.actor.arg1_q, self.actor.arg2_q, self.actor.arg2_ent_k):
+            self.assertIsNotNone(head.weight.grad)
+            self.assertTrue(torch.isfinite(head.weight.grad).all())
+            self.assertGreater(head.weight.grad.norm().item(), 0)
+
+        # Verify ap.detach(): asymmetric arg2 fanout must not bias arg1_q at uniform arg1 probs.
+        obs, ids, _ = truth_gate.adversarial_batch(1)
+        asym = torch.zeros(1, MASKS, dtype=torch.uint8)
+        asym[0, 0] = 1      # move STOP legal
+        asym[0, 9] = 1      # verb NONE legal
+        asym[0, 9 + 7] = 1  # verb INV_APPLY_WORLD legal
+        base = 178 + 1024   # INV_APPLY_WORLD pair mask [32, 32]
+        asym[0, base + 0 * 32 + 0] = 1              # arg1 slot 0: 1 arg2 target (bh = 0)
+        asym[0, base + 1 * 32:base + 1 * 32 + 16] = 1  # arg1 slot 1: 16 arg2 targets (bh = ln 16)
+        actor = DstNativeV1Actor(SMALL)
+        with torch.no_grad():
+            actor.arg1_q.weight.zero_()
+            actor.arg1_q.bias.zero_()
+        actor.zero_grad(set_to_none=True)
+        out_asym = actor(obs, ids, asym)
+        out_asym["ent_arg"].sum().backward(retain_graph=True)
+        biased_norm = actor.arg1_q.weight.grad.norm().item()
+        self.assertGreater(biased_norm, 1e-4)
+        actor.zero_grad(set_to_none=True)
+        out_asym["ent_arg_reg"].sum().backward()
+        self.assertLess(actor.arg1_q.weight.grad.norm().item(), 1e-7)
+        self.assertIsNone(actor.verb_head.weight.grad)
+
+        # End-to-end ppo_update with zero advantages and ent_verb=0 leaves verb_head unchanged.
+        model = DstNativeV1ActorCritic(replace(SMALL, aux_heads=False))
+        with torch.no_grad():
+            model.actor.move_head.bias[0] = 3.0
+        t_len, b_sz = 4, 2
+        obs_t, ids_t, masks_t = (x[:b_sz].unsqueeze(0).expand(t_len, -1, -1).contiguous()
+                                 if x.ndim == 2 else x[:b_sz].unsqueeze(0).expand(t_len, -1).contiguous()
+                                 for x in self.batch)
+        with torch.no_grad():
+            init = model(obs_t, ids_t, masks_t)
+        rollout = dict(
+            obs=obs_t, ids=ids_t, masks=masks_t,
+            hx=torch.zeros(t_len, b_sz, SMALL.gru_dim),
+            critic_hx=torch.zeros(t_len, b_sz, SMALL.gru_dim),
+            prev_done=torch.zeros(t_len, b_sz, dtype=torch.bool),
+            actions=init["actions"], log_prob=init["log_prob"],
+            adv=torch.zeros(t_len, b_sz), returns=torch.zeros(t_len, b_sz),
+            rewards=torch.zeros(t_len, b_sz), dones=torch.zeros(t_len, b_sz),
+            weights=torch.ones(t_len, b_sz),
+            risk_win_target=torch.zeros(t_len, b_sz), risk_win_valid=torch.zeros(t_len, b_sz, dtype=torch.bool),
+            risk_death_target=torch.zeros(t_len, b_sz), risk_death_valid=torch.zeros(t_len, b_sz, dtype=torch.bool),
+            risk_dmg_target=torch.zeros(t_len, b_sz), risk_dmg_valid=torch.zeros(t_len, b_sz, dtype=torch.bool),
+        )
+        cfg = PPOConfig(lr=0.05, ppo_epochs=1, bptt_len=4, num_minibatches=1,
+                        ent_verb=0.0, ent_move=0.05, ent_arg=0.05)
+        w_before = model.actor.verb_head.weight.detach().clone()
+        b_before = model.actor.verb_head.bias.detach().clone()
+        m_before = model.actor.move_head.weight.detach().clone()
+        actor_opt = torch.optim.SGD(model.actor.parameters(), lr=0.1)
+        critic_opt = torch.optim.SGD(model.critic.parameters(), lr=0.1)
+        ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress=0.0, bf16=False)
+        torch.testing.assert_close(model.actor.verb_head.weight, w_before, atol=0, rtol=0)
+        torch.testing.assert_close(model.actor.verb_head.bias, b_before, atol=0, rtol=0)
+        self.assertGreater((model.actor.move_head.weight - m_before).abs().max().item(), 1e-4)
+
     def test_move_activation_and_unused_bytes(self):
         obs, ids, masks = truth_gate.adversarial_batch(9)
         actions = torch.zeros(9, 4, dtype=torch.long)
@@ -355,7 +429,8 @@ class PolicyTests(unittest.TestCase):
         actions = out["actions"]
         validate_actions(actions.numpy(), self.batch[2].numpy())
         check = self.actor(*self.batch, actions=actions)
-        for key in ("actions", "entropy", "log_prob", "ent_verb", "ent_arg", "ent_move"):
+        for key in ("actions", "entropy", "log_prob", "ent_verb", "ent_arg", "ent_move",
+                    "ent_move_reg", "ent_arg_reg"):
             torch.testing.assert_close(out[key], check[key], atol=0, rtol=0)
         with torch.no_grad():
             self.actor.verb_head.bias.fill_(-99)
