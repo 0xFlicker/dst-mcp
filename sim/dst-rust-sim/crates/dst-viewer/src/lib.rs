@@ -108,6 +108,7 @@ mod tests {
                 }),
                 entities: vec![EntitySnap {
                     guid: Guid(2),
+                    slot: (tick == 0).then_some(0),
                     prefab: "spider".to_string(),
                     pos: Vec3::new(6.0, 0.0, 2.0),
                     phys_radius: 0.5,
@@ -1299,11 +1300,73 @@ mod tests {
         generate_test_replay(&root.join("b.dstreplay"), 1.0);
         let srv = ViewerServer::bind_gallery(root.clone(), 0, None).unwrap();
         let id = get_json(&srv, "/api/meta")["selection_id"]
-            .as_u64()
-            .unwrap();
-        assert_eq!(id, 1);
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(id.len(), 18);
+        assert!(id.ends_with("-1"));
         let headers = "Host: localhost\r\nOrigin: http://localhost";
         assert_eq!(select(&srv, "primary=b.dstreplay", headers), 200);
+        let current = get_json(&srv, "/api/meta")["selection_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(current, format!("{}-2", &id[..16]));
+        assert_stale(&srv, &id, &current);
+        for route in ["meta", "replays", "telemetry_summary", "frame"] {
+            assert_eq!(
+                get_json(&srv, &format!("/api/{route}?tick=1&selection_id={current}"))
+                    ["selection_id"],
+                current
+            );
+        }
+        assert_eq!(select(&srv, "primary=b.dstreplay", headers), 200);
+        assert_eq!(
+            get_json(&srv, "/api/meta")["selection_id"],
+            format!("{}-3", &id[..16])
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn restarted_viewer_rejects_previous_session_and_restores_legacy_slots() {
+        let root = unique_tmp("restart");
+        std::fs::create_dir(&root).unwrap();
+        let bind = |name: &str, shift| {
+            let path = root.join(name);
+            generate_test_replay(&path, shift);
+            std::fs::write(
+                path.with_extension("rl.jsonl"),
+                r#"{"type":"header","ticks_per_step":2}
+{"tick":0,"entities_obs":[{"slot":0}],"recipes":[{"name":"12345678","prefab":"torch"}]}"#,
+            )
+            .unwrap();
+            ViewerServer::bind(ViewerConfig {
+                replay_path: path,
+                diff_path: None,
+                assets_dir: None,
+                port: 0,
+            })
+            .unwrap()
+        };
+        let first = bind("a.dstreplay", 0.0);
+        let old = get_json(&first, "/api/meta");
+        drop(first);
+        let second = bind("b.dstreplay", 1.0);
+        let current = get_json(&second, "/api/meta");
+        assert_stale(
+            &second,
+            old["selection_id"].as_str().unwrap(),
+            current["selection_id"].as_str().unwrap(),
+        );
+        let data = get_json(&second, "/api/frame?tick=1");
+        assert_eq!(data["frame"]["entities"][0]["slot"], 0);
+        assert_eq!(data["rl_telemetry"]["recipes"][0]["prefab"], "torch");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    fn assert_stale(srv: &ViewerServer, id: &str, current: &str) {
+        assert_ne!(id, current);
         for route in [
             "frame",
             "terrain",
@@ -1314,25 +1377,16 @@ mod tests {
             "map_overlay",
         ] {
             let (status, body) = dispatch_get(
-                &srv,
+                srv,
                 &format!("/api/{route}?tick=1&selection_id={id}"),
                 "localhost",
             );
             assert_eq!(status, 409, "{route}");
             assert_eq!(
                 serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-                serde_json::json!({"error":"selection_changed","selection_id":2})
+                serde_json::json!({"error":"selection_changed","selection_id":current})
             );
         }
-        for route in ["meta", "replays", "telemetry_summary", "frame"] {
-            assert_eq!(
-                get_json(&srv, &format!("/api/{route}?tick=1&selection_id=2"))["selection_id"],
-                2
-            );
-        }
-        assert_eq!(select(&srv, "primary=b.dstreplay", headers), 200);
-        assert_eq!(get_json(&srv, "/api/meta")["selection_id"], 3);
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1340,6 +1394,7 @@ mod tests {
         let root = unique_tmp("identity");
         std::fs::create_dir(&root).unwrap();
         for (i, (replay, side)) in [
+            (None, None),
             (None, None),
             (Some("a"), Some("a")),
             (Some("a"), None),
@@ -1352,6 +1407,9 @@ mod tests {
             let path = root.join(format!("{i}.dstreplay"));
             generate_with_id(&path, 0.0, replay);
             let mut header = serde_json::json!({"type":"header"});
+            if i > 0 {
+                header["schema"] = "dst_native_v1_telemetry".into();
+            }
             if let Some(id) = side {
                 header["recording_id"] = id.into();
             }
@@ -1366,7 +1424,7 @@ mod tests {
                 assets_dir: None,
                 port: 0,
             });
-            if replay == side {
+            if replay == side && i != 1 {
                 assert_eq!(
                     get_json(&result.unwrap(), "/api/frame?tick=1")["rl_telemetry"]["step"],
                     9
@@ -1392,6 +1450,16 @@ mod tests {
             }
             assert_eq!(get_json(&srv, "/api/meta")["assets_available"], false);
         };
+        for bad in [
+            "invalid",
+            r#"{"available":true}"#,
+            r#"{"available":false,"tiles":{"grass":"grass.png"}}"#,
+        ] {
+            std::fs::write(&manifest, bad).unwrap();
+            assert_eq!(get_json(&srv, "/api/meta")["assets_available"], false);
+            assert_eq!(get_json(&srv, "/api/assets/manifest")["available"], false);
+        }
+        std::fs::remove_file(&manifest).unwrap();
         std::fs::create_dir(&manifest).unwrap();
         rejected();
         #[cfg(unix)]
@@ -1502,6 +1570,139 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&fake_dst);
         let _ = std::fs::remove_dir_all(&out_dir);
+    }
+
+    #[test]
+    fn invalid_sources_and_unsafe_atlases_preserve_manifest() {
+        let root = unique_tmp("invalid_source");
+        let src = root.join("data");
+        let out = root.join("out");
+        let manifest = out.join("manifest.json");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(&manifest, "original").unwrap();
+        let reject = || {
+            assert!(extract_dst_assets(&src, &out).is_err());
+            assert_eq!(std::fs::read(&manifest).unwrap(), b"original");
+        };
+        reject();
+        let images = src.join("images");
+        std::fs::create_dir(&images).unwrap();
+        reject();
+        let tex = build_synthetic_ktex(KtexPixelFormat::Dxt5, 4, 4, &[0; 16]);
+        std::fs::write(src.join("escape.tex"), &tex).unwrap();
+        std::fs::write(images.join("safe.tex"), &tex).unwrap();
+        let xml = images.join("inventoryimages.xml");
+        for (file, name) in [("../escape.tex", "item.tex"), ("safe.tex", "C:evil.tex")] {
+            std::fs::write(&xml,format!(r#"<Atlas><Texture filename="{file}"/><Element name="{name}" u1="0" u2="1" v1="0" v2="1"/></Atlas>"#)).unwrap();
+            reject();
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(src.join("escape.tex"), images.join("link.tex")).unwrap();
+            std::fs::write(&xml,r#"<Atlas><Texture filename="link.tex"/><Element name="item.tex" u1="0" u2="1" v1="0" v2="1"/></Atlas>"#).unwrap();
+            reject();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_rejects_linked_directories_png_and_manifest() {
+        use std::os::unix::fs::symlink;
+        let root = unique_tmp("output_links");
+        let src = root.join("data");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(src.join("levels/tiles")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(
+            src.join("levels/tiles/grass.tex"),
+            build_synthetic_ktex(KtexPixelFormat::Dxt5, 4, 4, &[0; 16]),
+        )
+        .unwrap();
+        let victim = outside.join("victim");
+        std::fs::write(&victim, b"unchanged").unwrap();
+        for (i, name) in [
+            "",
+            "tiles",
+            "entities",
+            "inventory",
+            "minimap",
+            "tiles/grass.png",
+            "manifest.json",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let out = root.join(format!("out{i}"));
+            let target = if name.is_empty() {
+                out.clone()
+            } else {
+                out.join(name)
+            };
+            std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+            symlink(
+                if name.contains('.') {
+                    &victim
+                } else {
+                    &outside
+                },
+                &target,
+            )
+            .unwrap();
+            assert!(extract_dst_assets(&src, &out).is_err(), "{name}");
+            assert!(target.is_symlink());
+            assert_eq!(std::fs::read(&victim).unwrap(), b"unchanged");
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn zip_and_loose_atlases_share_xml_budget() {
+        let root = unique_tmp("budget");
+        std::fs::create_dir_all(root.join("databundles")).unwrap();
+        std::fs::create_dir(root.join("images")).unwrap();
+        let file = std::fs::File::create(root.join("databundles/images.zip")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        for i in 0..64 {
+            zip.start_file(
+                format!("images/inventoryimages{i}.xml"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(br#"<Atlas><Texture filename="missing.tex"/></Atlas>"#)
+                .unwrap();
+        }
+        zip.finish().unwrap();
+        std::fs::write(root.join("images/inventoryimages.xml"), "").unwrap();
+        let error = extract_dst_assets(&root, &root.join("out")).unwrap_err();
+        assert!(error.to_string().contains("XML budget"), "{error}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn recipe_icon_hash_matches_core() {
+        let html = include_str!("web/index.html");
+        let js = html
+            .split_once("function kleiHash")
+            .unwrap()
+            .1
+            .split_once("const decisionSlots")
+            .unwrap()
+            .0;
+        let result = std::process::Command::new("node")
+            .args([
+                "-e",
+                &format!("function kleiHash{js}console.log(kleiHash('torch'))"),
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap().trim(),
+            format!("{:08x}", dst_core::klei_hash("torch"))
+        );
     }
 
     #[test]

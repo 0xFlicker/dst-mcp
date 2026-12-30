@@ -1251,11 +1251,12 @@ struct Reward {
 type Outcome = (bool, bool, f32, u32, f32, f32, u32, u32, u32, u32, usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum TerminalOutcome {
-    Death,
-    Victory,
-    Survived,
-    Timeout,
+    Death = 2,
+    Victory = 1,
+    Survived = 3,
+    Timeout = 4,
 }
 
 impl TerminalOutcome {
@@ -1433,7 +1434,9 @@ impl RealLuaEnv {
                 .wrapping_add(self.index as u64)
                 .wrapping_add(self.sequence.wrapping_mul(SEED_STRIDE))
         });
-        self.start_episode(seed)
+        self.start_episode(seed)?;
+        self.last_terminal = None;
+        Ok(())
     }
 
     fn start_episode(&mut self, seed: u64) -> Result<(), RlError> {
@@ -1609,7 +1612,9 @@ impl RealLuaEnv {
     pub fn step(&mut self, action: NativeAction) -> Result<(f32, bool), RlError> {
         let result = self.step_episode(action, |_| Ok(()))?;
         if result.1 {
+            let terminal = self.last_terminal;
             self.reset(None)?;
+            self.last_terminal = terminal;
         }
         Ok(result)
     }
@@ -1848,6 +1853,35 @@ mod tests {
             .is_none());
         let moved = walk(&mut env);
         assert!(moved > 3.5, "stale collider at {moved}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn large_damage_terminal_outcomes_reach_abi_after_reset() {
+        let Some(assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut env = RealLuaEnv::new(assets.clone(), 0).unwrap();
+        for (won, expected) in [(false, 4), (true, 1)] {
+            env.horizon = 1;
+            env.task.mode = TaskMode::FightClear;
+            env.outcome = env
+                .sim
+                .host()
+                .lua()
+                .create_function(move |_, _: Table| {
+                    Ok((false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0))
+                })
+                .unwrap();
+            let (reward, done) = env.step(NativeAction::default()).unwrap();
+            assert!(done && env.steps == 0);
+            assert!(if won { reward < 2.2 } else { reward <= -2.2 });
+            let pool = crate::MpSimPool::encoded_fixture(&assets.options, &env);
+            let handle = crate::DstPoolHandle::from_fixture(pool);
+            unsafe {
+                assert_eq!(*crate::dst_pool_outcomes_ptr(&handle), expected);
+            }
+        }
     }
 
     #[test]

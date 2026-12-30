@@ -1,7 +1,6 @@
 //! One private, staged replay. Only client tensors cross the actor boundary.
 use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
 use crate::sim_bridge::{
@@ -132,16 +131,7 @@ impl RecordPolicy {
             return Err("record-policy requires exactly two ticks per step".into());
         }
         let latency = env.rpc.config();
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let time = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let recording_id = format!(
-            "{time}-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-            self.seed
-        );
+        let recording_id = crate::sim_bridge::recording_id(self.seed);
         let meta = ReplayMetadata {
             recording_id: Some(recording_id.clone()),
             label: self.scenario.clone(),
@@ -194,10 +184,16 @@ impl RecordPolicy {
             let reply = read_reply(&mut input)?;
             let action = reply.action;
             let mut row = decision(&env.rpc, env.steps, tick, env.view(), action);
-            env.sim
-                .set_next_frame_extras(frame_extras(env.view(), action)?);
+            let extras = frame_extras(env.view(), action)?;
+            let ent_slots = extras.ent_slots.clone();
+            env.sim.set_next_frame_extras(extras);
             // Hold only this decision's frames until its transition reward is known.
             let mut frame = env.sim.capture_replay_frame()?;
+            env.sim
+                .set_next_frame_extras(dst_sim::replay_bridge::FrameReplayExtras {
+                    ent_slots,
+                    ..Default::default()
+                });
             let mut intermediate = None;
             let (reward, done) = env.step_episode(action, |sim| {
                 if sim.tick() == tick + 1 {
@@ -291,7 +287,7 @@ mod tests {
         );
         let mut output = Vec::new();
         policy.record(input.as_bytes(), &mut output).unwrap();
-        let replay = ReplayReader::open(&path).unwrap();
+        let mut replay = ReplayReader::open(&path).unwrap();
         let side = path.with_extension("rl.jsonl");
         let header: serde_json::Value = serde_json::from_str(
             std::fs::read_to_string(&side)
@@ -313,6 +309,19 @@ mod tests {
         // The caves setup places a stationary lantern beside Wilson.
         assert_eq!(initial["obs"][25], 1.0);
         assert!((0.0..0.5).contains(&initial["obs"][26].as_f64().unwrap()));
+        let even = replay.frame_at(0).unwrap();
+        let odd = replay.frame_at(1).unwrap();
+        assert!(even.entities.iter().any(|e| e.slot.is_some()));
+        for e in even.entities.iter().filter(|e| e.slot.is_some()) {
+            assert_eq!(
+                odd.entities
+                    .iter()
+                    .find(|other| other.guid == e.guid)
+                    .unwrap()
+                    .slot,
+                e.slot
+            );
+        }
         drop(replay);
 
         // Re-publish the verified pair while an unrelated writer wins the sidecar race.
@@ -397,6 +406,7 @@ mod tests {
             );
             assert!(if won { reward < 2.2 } else { reward <= -2.2 });
             assert_eq!(terminal.unwrap().as_str(), expected);
+            assert_eq!(terminal.unwrap() as u8, if won { 1 } else { 4 });
         }
     }
 

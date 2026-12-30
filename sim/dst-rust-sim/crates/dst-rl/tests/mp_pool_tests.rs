@@ -34,9 +34,11 @@ fn additive_privileged_abi_and_borrow_safety() {
         );
         assert_eq!(dst_pool_priv_spec(ptr::null_mut()), -1);
         assert!(dst_pool_priv_ptr(ptr::null()).is_null());
+        assert!(dst_pool_outcomes_ptr(ptr::null()).is_null());
         let disabled = dst_pool_create(2, 1, 64);
         assert!(!disabled.is_null());
         assert!(dst_pool_priv_ptr(disabled).is_null());
+        assert!(dst_pool_outcomes_ptr(disabled).is_null());
         let h = create(
             r#"{"num_envs":2,"scenario":1,"seed":64,"enable_priv_obs":true,
             "rtt_mean_ms":150,"rtt_jitter_ms":0,"max_episode_steps":2}"#,
@@ -472,6 +474,11 @@ fn native_trial_records_complete_ordered_sidecar_without_clobbering() {
         .collect();
     assert_eq!(rows.len(), 9);
     assert_eq!(rows[0]["schema"], "dst_native_v1_telemetry");
+    let reader = dst_replay::ReplayReader::open(&replay).unwrap();
+    let id = rows[0]["recording_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    assert_eq!(reader.meta().recording_id.as_deref(), Some(id));
+    assert!(!rows[1]["entities_obs"].as_array().unwrap().is_empty());
     assert_eq!(rows[0]["ticks_per_step"], 2);
     assert_eq!(rows[0]["scenario"], "spider_combat");
     assert!(rows[2]["pending_rpcs"]
@@ -495,8 +502,14 @@ fn native_trial_records_complete_ordered_sidecar_without_clobbering() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|e| e.get("guid").is_none()));
+            .all(|e| e["guid"].is_u64()));
     }
+    let taken = dir.join("taken.dstreplay");
+    fs::write(&taken, b"original").unwrap();
+    assert!(!trial(&taken).status.success());
+    assert!(!taken.with_extension("rl.jsonl").exists());
+    assert_eq!(fs::read(&taken).unwrap(), b"original");
+    fs::remove_file(taken).unwrap();
     let other = dir.join("other.dstreplay");
     let existing = other.with_extension("rl.jsonl");
     fs::write(&existing, b"existing").unwrap();
@@ -590,4 +603,46 @@ fn arena_swap_filters_shard_and_replaces_road_and_creep_masks() {
         );
     }
     fs::remove_file(file).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn real_outcomes_are_stable_and_lane_local() {
+    if !local_scripts() {
+        return;
+    }
+    for workers in [1, 2] {
+        let h = create(&serde_json::json!({"real_lua":true,"num_workers":workers,"num_envs":2,"scenario":1,"seed":64,"max_episode_steps":2}).to_string());
+        unsafe {
+            assert!(!h.is_null());
+            let p = dst_pool_outcomes_ptr(h);
+            assert!(!p.is_null());
+            let outcomes = || [*p, *p.add(1)];
+            assert_eq!(outcomes(), [0, 0]);
+            let a = [NativeAction::default(); 2];
+            let mut r = [0.; 2];
+            let mut d = [0; 2];
+            assert_eq!(dst_pool_reset(h, p, ptr::null()), -1);
+            assert_eq!(
+                dst_pool_step(h, a.as_ptr(), r.as_mut_ptr(), p.cast_mut()),
+                -1
+            );
+            for expected in [[0, 0], [4, 4]] {
+                assert_eq!(
+                    dst_pool_step(h, a.as_ptr(), r.as_mut_ptr(), d.as_mut_ptr()),
+                    0
+                );
+                assert_eq!(outcomes(), expected);
+            }
+            assert_eq!(dst_pool_reset(h, [1, 0].as_ptr(), ptr::null()), 0);
+            assert_eq!(outcomes(), [0, 4]);
+            assert_eq!(
+                dst_pool_step(h, a.as_ptr(), r.as_mut_ptr(), d.as_mut_ptr()),
+                0
+            );
+            assert_eq!(outcomes(), [0, 0]);
+            assert_eq!(dst_pool_outcomes_ptr(h), p);
+            dst_pool_destroy(h);
+        }
+    }
 }

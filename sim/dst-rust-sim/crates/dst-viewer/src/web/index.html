@@ -467,13 +467,36 @@
   const markerCanvas = $('markerCanvas');
   const ctxMark = markerCanvas.getContext('2d');
 
+  const hashToIcon = new Map();
+  function kleiHash(name) {
+    let hash = 0;
+    for (const byte of new TextEncoder().encode(name)) {
+      const lower = byte >= 65 && byte <= 90 ? byte + 32 : byte;
+      hash = (Math.imul(hash, 65599) + lower) >>> 0;
+    }
+    return hash.toString(16).padStart(8, '0');
+  }
+
+  const decisionSlots = new Map();
+  function restoreSlots(frame, rl, lane) {
+    if (!frame || !rl) return;
+    const key = lane + ':' + rl.tick;
+    if (frame.tick === rl.tick) {
+      if (decisionSlots.size >= 400) decisionSlots.delete(decisionSlots.keys().next().value);
+      decisionSlots.set(key, new Map(frame.entities.filter(e => e.slot != null).map(e => [e.guid, e.slot])));
+    } else {
+      const slots = decisionSlots.get(key);
+      if (slots) for (const e of frame.entities) e.slot ??= slots.get(e.guid);
+    }
+  }
+
   let activeSelectionId = null;
   let resyncing = false;
   function resync() {
     if (!resyncing) {
       resyncing = true;
       state.playing = false;
-      for (const cache of [state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
+      for (const cache of [decisionSlots, hashToIcon, state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
         cache.clear();
       }
       location.reload();
@@ -1667,10 +1690,10 @@
       ? '<h2>Recipes <span>Build · Known · Pending</span></h2><div class="slots">' +
         Array.from({ length: 24 }, (_, i) => {
           const r = recipes.get(i),
-            name = r?.name || '';
+            name = r?.prefab || r?.name || '';
           const status = r?.pending_inv_gate ? 'blocked' : r?.can_build ? 'ready' : r?.knows ? 'known' : '';
           const selected = rl.verb === 8 && rl.arg1 === i;
-          const rIcon = state.manifest.inventory?.[name] || state.manifest.entities?.[name];
+          const rIcon = state.manifest.inventory?.[name] || state.manifest.entities?.[name] || (r && hashToIcon.get(r.name));
           const rArt = rIcon
             ? '<img src="/assets/' + esc(rIcon) + '" alt="' + esc(name) + '">'
             : esc(name.slice(0, 4) || '·');
@@ -2090,6 +2113,8 @@
     const q = buildFrameUrl(tick, diffOffset);
     const promise = apiJson(q)
       .then(async (data) => {
+        restoreSlots(data.frame, data.rl_telemetry, 'primary');
+        restoreSlots(data.diff_frame, data.diff_rl_telemetry, 'diff');
         for (const edits of [data.cumulative_tile_deltas, data.diff_cumulative_tile_deltas,
                              data.frame?.tile_deltas, data.diff_frame?.tile_deltas]) {
           if (edits?.length) await loadGround(edits.map(td => td.new_tile));
@@ -2439,6 +2464,7 @@
   async function init() {
     bindInteractions();
     const meta = await apiJson('/api/meta');
+    if (typeof meta.selection_id !== 'string') throw new Error('Missing selection token');
     activeSelectionId = meta.selection_id;
     const [terrain, manifest, { rows: summary }] = await Promise.all([
       apiJson('/api/terrain'),
@@ -2449,6 +2475,9 @@
     state.terrain = terrain;
     if (meta.has_diff) state.diffTerrain = await apiJson('/api/terrain?diff=1');
     state.manifest = manifest;
+    for (const icons of [manifest.entities, manifest.inventory]) {
+      for (const [name, path] of Object.entries(icons || {})) hashToIcon.set(kleiHash(name), path);
+    }
     state.summary=summary;
     $('chart').hidden=!summary.length;
     gallery().catch(error => {

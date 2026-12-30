@@ -6,13 +6,130 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufWriter, Cursor, Read};
+use std::io::{BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use byteorder::{LittleEndian, ReadBytesExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zip::ZipArchive;
+
+fn reject_link(path: &Path) -> Result<(), KtexError> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_symlink() => Err(KtexError::Malformed(format!(
+            "symlink refused: {}",
+            path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn output_dir(path: &Path) -> Result<(), KtexError> {
+    reject_link(path)?;
+    fs::create_dir_all(path)?;
+    reject_link(path)
+}
+
+// A fresh sibling file and rename never open an existing destination for writing.
+fn atomic_write(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> Result<(), KtexError>,
+) -> Result<(), KtexError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    reject_link(path)?;
+    let tmp = path.with_file_name(format!(
+        ".dst-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = File::create_new(&tmp)?;
+    let result = write(&mut file);
+    drop(file);
+    let result = result.and_then(|()| {
+        reject_link(path)?;
+        Ok(fs::rename(&tmp, path)?)
+    });
+    if result.is_err() {
+        fs::remove_file(tmp)?;
+    }
+    result
+}
+
+fn validate_stem(stem: &str) -> Result<(), KtexError> {
+    if stem.is_empty()
+        || stem.len() > 128
+        || stem.contains("..")
+        || stem.starts_with('.')
+        || stem.contains([':', '/', '\\'])
+        || stem.chars().any(char::is_control)
+    {
+        return Err(KtexError::Malformed("unsafe sprite name".into()));
+    }
+    Ok(())
+}
+
+struct ExtractionBudget {
+    xml: u64,
+    bytes: u64,
+    elements: u64,
+    pixels: u64,
+    sprites: u64,
+}
+
+impl Default for ExtractionBudget {
+    fn default() -> Self {
+        Self {
+            xml: 64,
+            bytes: 256 * 1024 * 1024,
+            elements: 16_384,
+            pixels: 128 * 1024 * 1024,
+            sprites: 12_000,
+        }
+    }
+}
+
+fn charge(remaining: &mut u64, count: u64, kind: &str) -> Result<(), KtexError> {
+    *remaining = remaining
+        .checked_sub(count)
+        .ok_or_else(|| KtexError::Malformed(format!("extraction {kind} budget exceeded")))?;
+    Ok(())
+}
+
+impl ExtractionBudget {
+    fn read(&mut self, reader: impl Read) -> Result<Vec<u8>, KtexError> {
+        let mut buf = Vec::new();
+        reader
+            .take(self.bytes.min(MAX_ZIP_ENTRY_BYTES) + 1)
+            .read_to_end(&mut buf)?;
+        if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+            return Err(KtexError::Malformed("entry exceeds 64 MiB".into()));
+        }
+        charge(&mut self.bytes, buf.len() as u64, "bytes")?;
+        Ok(buf)
+    }
+
+    fn loose(&mut self, path: &Path) -> Result<Vec<u8>, KtexError> {
+        let meta = path.symlink_metadata()?;
+        if !meta.is_file() || meta.len() > MAX_ZIP_ENTRY_BYTES || meta.len() > self.bytes {
+            return Err(KtexError::Malformed(format!(
+                "unsafe or oversized input: {}",
+                path.display()
+            )));
+        }
+        self.read(File::open(path)?)
+    }
+
+    fn pixels(&mut self, mip: KtexMipHeader) -> Result<(), KtexError> {
+        charge(
+            &mut self.pixels,
+            u64::from(mip.width) * u64::from(mip.height),
+            "pixels",
+        )
+    }
+}
 
 pub const KTEX_MAGIC: [u8; 4] = *b"KTEX";
 /// Maximum supported single texture dimension (DST atlases are 2048x2048; 8192 caps worst-case RGBA at 256 MiB).
@@ -111,21 +228,24 @@ impl RgbaImage {
     pub fn write_png(&self, path: &Path) -> Result<(), KtexError> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
+                output_dir(parent)?;
             }
         }
-        let file = File::create(path)?;
-        let w = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(w, self.width.max(1), self.height.max(1));
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header()?;
-        if self.width == 0 || self.height == 0 {
-            writer.write_image_data(&[0, 0, 0, 0])?;
-        } else {
-            writer.write_image_data(&self.data)?;
-        }
-        Ok(())
+        atomic_write(path, |file| {
+            let mut w = BufWriter::new(file);
+            let mut encoder = png::Encoder::new(&mut w, self.width.max(1), self.height.max(1));
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header()?;
+            if self.width == 0 || self.height == 0 {
+                writer.write_image_data(&[0, 0, 0, 0])?;
+            } else {
+                writer.write_image_data(&self.data)?;
+            }
+            writer.finish()?;
+            w.flush()?;
+            Ok(())
+        })
     }
 }
 
@@ -495,6 +615,10 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
 
 /// Minimal zero-dependency parser for Klei `<Atlas>` XML files.
 pub fn parse_atlas_xml(xml: &str) -> Result<AtlasXml, KtexError> {
+    parse_atlas(xml, &mut ExtractionBudget::default())
+}
+
+fn parse_atlas(xml: &str, budget: &mut ExtractionBudget) -> Result<AtlasXml, KtexError> {
     let mut texture_filename = String::new();
     let mut elements = Vec::new();
 
@@ -510,6 +634,7 @@ pub fn parse_atlas_xml(xml: &str) -> Result<AtlasXml, KtexError> {
                 texture_filename = f;
             }
         } else if tag.starts_with("Element") && !tag.starts_with("Elements") {
+            charge(&mut budget.elements, 1, "elements")?;
             if let (Some(name), Some(u1), Some(u2), Some(v1), Some(v2)) = (
                 extract_xml_attr(tag, "name"),
                 extract_xml_attr(tag, "u1").and_then(|s| s.parse::<f32>().ok()),
@@ -548,8 +673,26 @@ pub fn extract_atlas_sprites(
     out_root: &Path,
     subdir: &str,
 ) -> Result<BTreeMap<String, String>, KtexError> {
+    extract_sprites(
+        img,
+        atlas,
+        out_root,
+        subdir,
+        &mut ExtractionBudget::default(),
+    )
+}
+
+fn extract_sprites(
+    img: &RgbaImage,
+    atlas: &AtlasXml,
+    out_root: &Path,
+    subdir: &str,
+    budget: &mut ExtractionBudget,
+) -> Result<BTreeMap<String, String>, KtexError> {
+    validate_stem(subdir)?;
+    output_dir(out_root)?;
     let dir = out_root.join(subdir);
-    fs::create_dir_all(&dir)?;
+    output_dir(&dir)?;
     let mut map = BTreeMap::new();
     let wf = img.width as f32;
     let hf = img.height as f32;
@@ -568,9 +711,8 @@ pub fn extract_atlas_sprites(
             .trim_end_matches(".tex")
             .trim_end_matches(".png")
             .replace(['/', '\\', ' '], "_");
-        if stem.is_empty() || stem.contains("..") || stem.starts_with('.') || stem.contains('\0') {
-            continue;
-        }
+        validate_stem(&stem)?;
+        charge(&mut budget.sprites, 1, "sprites")?;
         let filename = format!("{stem}.png");
         let sprite = img.crop(x0, y0, x1, y1);
         sprite.write_png(&dir.join(&filename))?;
@@ -593,9 +735,18 @@ pub struct AssetManifest {
     pub inventory: BTreeMap<String, String>,
 }
 
+impl AssetManifest {
+    pub fn has_assets(&self) -> bool {
+        [&self.tiles, &self.entities, &self.minimap, &self.inventory]
+            .iter()
+            .any(|m| !m.is_empty())
+    }
+}
+
 fn read_zip_entry_bounded(
     archive: &mut ZipArchive<File>,
     entry_name: &str,
+    budget: &mut ExtractionBudget,
 ) -> Result<Option<Vec<u8>>, KtexError> {
     if entry_name.starts_with('/') || entry_name.contains("..") || entry_name.contains('\\') {
         return Err(KtexError::Malformed(format!(
@@ -611,16 +762,7 @@ fn read_zip_entry_bounded(
             MAX_ZIP_ENTRY_BYTES
         )));
     }
-    let mut buf = Vec::with_capacity(entry.size().min(1024 * 1024) as usize);
-    let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
-    limited.read_to_end(&mut buf)?;
-    if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
-        return Err(KtexError::Malformed(format!(
-            "zip entry {entry_name} decompressed size exceeds {} bytes",
-            MAX_ZIP_ENTRY_BYTES
-        )));
-    }
-    Ok(Some(buf))
+    budget.read(entry).map(Some)
 }
 
 fn extract_atlas_group_from_zip(
@@ -629,6 +771,7 @@ fn extract_atlas_group_from_zip(
     out_root: &Path,
     subdir: &str,
     mip_level: usize,
+    budget: &mut ExtractionBudget,
 ) -> Result<BTreeMap<String, String>, KtexError> {
     let mut combined = BTreeMap::new();
     if !zip_path.is_file() {
@@ -646,34 +789,35 @@ fn extract_atlas_group_from_zip(
                 None
             }
         })
+        .take(budget.xml as usize + 1)
         .collect();
     xml_entries.sort();
 
     for xml_name in xml_entries {
-        let Some(xml_bytes) = read_zip_entry_bounded(&mut archive, &xml_name)? else {
+        charge(&mut budget.xml, 1, "XML")?;
+        let Some(xml_bytes) = read_zip_entry_bounded(&mut archive, &xml_name, budget)? else {
             continue;
         };
         let Ok(xml_text) = std::str::from_utf8(&xml_bytes) else {
             continue;
         };
-        let Ok(atlas) = parse_atlas_xml(xml_text) else {
-            continue;
-        };
+        let atlas = parse_atlas(xml_text, budget)?;
         let parent = xml_name.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
         let tex_entry = if atlas.texture_filename.contains('/') || parent.is_empty() {
             atlas.texture_filename.clone()
         } else {
             format!("{parent}/{}", atlas.texture_filename)
         };
-        let Some(tex_bytes) = read_zip_entry_bounded(&mut archive, &tex_entry)? else {
+        let Some(tex_bytes) = read_zip_entry_bounded(&mut archive, &tex_entry, budget)? else {
             continue;
         };
         let Ok((hdr, _)) = parse_ktex_header(&tex_bytes) else {
             continue;
         };
         let chosen_mip = mip_level.min(hdr.mips.len().saturating_sub(1));
+        budget.pixels(hdr.mips[chosen_mip])?;
         if let Ok(img) = decode_ktex(&tex_bytes, chosen_mip) {
-            let extracted = extract_atlas_sprites(&img, &atlas, out_root, subdir)?;
+            let extracted = extract_sprites(&img, &atlas, out_root, subdir, budget)?;
             combined.extend(extracted);
         }
     }
@@ -744,6 +888,7 @@ fn extract_atlas_group(
     out_root: &Path,
     subdir: &str,
     mip_level: usize,
+    budget: &mut ExtractionBudget,
 ) -> Result<BTreeMap<String, String>, KtexError> {
     let mut combined = BTreeMap::new();
     if !src_dir.is_dir() {
@@ -757,23 +902,33 @@ fn extract_atlas_group(
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with(xml_prefix))
         })
+        .take(budget.xml as usize + 1)
         .collect();
     entries.sort();
 
+    let root = src_dir.canonicalize()?;
     for xml_path in entries {
-        let xml_text = fs::read_to_string(&xml_path)?;
-        let Ok(atlas) = parse_atlas_xml(&xml_text) else {
-            continue;
-        };
+        charge(&mut budget.xml, 1, "XML")?;
+        let xml = budget.loose(&xml_path)?;
+        let atlas = parse_atlas(
+            std::str::from_utf8(&xml)
+                .map_err(|_| KtexError::Malformed("invalid atlas UTF-8".into()))?,
+            budget,
+        )?;
+        validate_stem(&atlas.texture_filename)?;
         let tex_path = src_dir.join(&atlas.texture_filename);
-        if !tex_path.is_file() {
-            continue;
+        reject_link(&tex_path)?;
+        if tex_path.canonicalize()?.parent() != Some(&root) {
+            return Err(KtexError::Malformed(
+                "texture outside atlas directory".into(),
+            ));
         }
-        let tex_bytes = fs::read(&tex_path)?;
+        let tex_bytes = budget.loose(&tex_path)?;
         let (hdr, _) = parse_ktex_header(&tex_bytes)?;
         let chosen_mip = mip_level.min(hdr.mips.len().saturating_sub(1));
+        budget.pixels(hdr.mips[chosen_mip])?;
         let img = decode_ktex(&tex_bytes, chosen_mip)?;
-        let extracted = extract_atlas_sprites(&img, &atlas, out_root, subdir)?;
+        let extracted = extract_sprites(&img, &atlas, out_root, subdir, budget)?;
         combined.extend(extracted);
     }
     Ok(combined)
@@ -783,18 +938,27 @@ fn extract_atlas_group(
 /// strictly into `out_dir` (e.g. `.local/textures/`). Never modifies the source directory.
 pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifest, KtexError> {
     let data_dir = resolve_dst_data_dir(dst_dir);
-    fs::create_dir_all(out_dir)?;
-
-    let mut manifest = AssetManifest {
-        available: true,
-        ..AssetManifest::default()
-    };
+    if !["levels/tiles", "levels/textures", "minimap", "images"]
+        .iter()
+        .any(|d| data_dir.join(d).is_dir())
+        && !data_dir.join("databundles/images.zip").is_file()
+    {
+        return Err(KtexError::Malformed(
+            "expected DST asset directories".into(),
+        ));
+    }
+    let mut budget = ExtractionBudget::default();
+    let mut manifest = AssetManifest::default();
+    output_dir(out_dir)?;
+    for name in ["tiles", "minimap", "inventory", "entities", "manifest.json"] {
+        reject_link(&out_dir.join(name))?;
+    }
 
     // 1a. Ground tiles (`levels/tiles/*.tex` fallback — edge masks + web).
     let out_tiles = out_dir.join("tiles");
     let tiles_dir = data_dir.join("levels").join("tiles");
     if tiles_dir.is_dir() {
-        fs::create_dir_all(&out_tiles)?;
+        output_dir(&out_tiles)?;
         let mut tex_paths: Vec<PathBuf> = fs::read_dir(&tiles_dir)?
             .filter_map(|e| e.ok().map(|d| d.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tex"))
@@ -805,7 +969,8 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             let Some(stem) = tex_path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let bytes = fs::read(&tex_path)?;
+            validate_stem(stem)?;
+            let bytes = budget.loose(&tex_path)?;
             let Ok((hdr, _)) = parse_ktex_header(&bytes) else {
                 continue;
             };
@@ -814,7 +979,9 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             } else {
                 0
             };
+            budget.pixels(hdr.mips[mip])?;
             if let Ok(img) = decode_ktex(&bytes, mip) {
+                charge(&mut budget.sprites, 1, "sprites")?;
                 let filename = format!("{stem}.png");
                 img.write_png(&out_tiles.join(&filename))?;
                 manifest
@@ -827,15 +994,13 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
     // 1b. Pre-colored seamless ground turf textures (`levels/textures/*.tex`) override edge masks.
     let textures_dir = data_dir.join("levels").join("textures");
     if textures_dir.is_dir() {
-        fs::create_dir_all(&out_tiles)?;
+        output_dir(&out_tiles)?;
         for &(src_name, canonical_keys) in COLORED_TURF_TEXTURES {
             let tex_path = textures_dir.join(src_name);
             if !tex_path.is_file() {
                 continue;
             }
-            let Ok(bytes) = fs::read(&tex_path) else {
-                continue;
-            };
+            let bytes = budget.loose(&tex_path)?;
             let Ok((hdr, _)) = parse_ktex_header(&bytes) else {
                 continue;
             };
@@ -844,7 +1009,9 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             } else {
                 0
             };
+            budget.pixels(hdr.mips[mip])?;
             if let Ok(img) = decode_ktex(&bytes, mip) {
+                charge(&mut budget.sprites, 1, "sprites")?;
                 let primary = canonical_keys[0];
                 let filename = format!("{primary}.png");
                 img.write_png(&out_tiles.join(&filename))?;
@@ -864,6 +1031,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         out_dir,
         "minimap",
         0,
+        &mut budget,
     )?;
 
     // 3. Bundled `databundles/images.zip` (inventory icons, mob/structure scrapbook icons, character avatars).
@@ -875,6 +1043,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             out_dir,
             "inventory",
             0,
+            &mut budget,
         )?);
         manifest.entities.extend(extract_atlas_group_from_zip(
             &images_zip,
@@ -882,6 +1051,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             out_dir,
             "entities",
             0,
+            &mut budget,
         )?);
         manifest.entities.extend(extract_atlas_group_from_zip(
             &images_zip,
@@ -889,6 +1059,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             out_dir,
             "entities",
             0,
+            &mut budget,
         )?);
     }
 
@@ -899,6 +1070,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         out_dir,
         "inventory",
         0,
+        &mut budget,
     )?);
     manifest.entities.extend(extract_atlas_group(
         &data_dir.join("images"),
@@ -906,10 +1078,17 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         out_dir,
         "entities",
         0,
+        &mut budget,
     )?);
 
+    manifest.available = manifest.has_assets();
+    if !manifest.available {
+        return Err(KtexError::Malformed("no DST assets extracted".into()));
+    }
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-    fs::write(out_dir.join("manifest.json"), manifest_bytes)?;
+    atomic_write(&out_dir.join("manifest.json"), |file| {
+        Ok(file.write_all(&manifest_bytes)?)
+    })?;
     Ok(manifest)
 }
 
@@ -919,4 +1098,34 @@ pub fn decode_ktex_file(path: &Path) -> Result<RgbaImage, KtexError> {
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes)?;
     decode_ktex(&bytes, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn budgets_accumulate_before_allocation() {
+        let mut budget = ExtractionBudget {
+            bytes: 3,
+            elements: 1,
+            pixels: 16,
+            ..Default::default()
+        };
+        budget.read(&b"ab"[..]).unwrap();
+        assert!(budget.read(&b"cd"[..]).is_err());
+        let xml = r#"<Atlas><Texture filename="a.tex"/><Element name="x"/></Atlas>"#;
+        parse_atlas(xml, &mut budget).unwrap();
+        assert!(parse_atlas(xml, &mut budget).is_err());
+        let mip = KtexMipHeader {
+            width: 4,
+            height: 4,
+            pitch: 4,
+            data_size: 16,
+        };
+        budget.pixels(mip).unwrap();
+        assert!(budget.pixels(mip).is_err());
+        charge(&mut budget.sprites, 12_000, "sprites").unwrap();
+        assert!(charge(&mut budget.sprites, 1, "sprites").is_err());
+    }
 }

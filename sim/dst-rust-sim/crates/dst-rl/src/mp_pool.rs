@@ -78,6 +78,7 @@ struct Layout {
     masks: Region<u8>,
     rewards: Region<f32>,
     dones: Region<u8>,
+    outcomes: Region<u8>,
     critic: Option<Region<f32>>,
     controls: Region<WorkerCtrl>,
     bytes: usize,
@@ -101,6 +102,7 @@ impl Layout {
             masks: Region::reserve(&mut size, n * NATIVE_V1_FLAT_MASK_DIM),
             rewards: Region::reserve(&mut size, n),
             dones: Region::reserve(&mut size, n),
+            outcomes: Region::reserve(&mut size, n),
             critic: options
                 .enable_priv_obs
                 .unwrap_or(false)
@@ -118,6 +120,8 @@ impl Layout {
         // SAFETY: The shard owns row i during boot or after a request, before its
         // ack. No slice covering another worker's row is ever constructed.
         unsafe {
+            self.outcomes.row_mut(map.ptr, i, 1)[0] =
+                env.last_terminal_outcome().map_or(0, |o| o as u8);
             env.encode(
                 self.obs.row_mut(map.ptr, i, NATIVE_V1_FLAT_OBS_DIM),
                 self.ids.row_mut(map.ptr, i, NATIVE_V1_FLAT_ID_DIM),
@@ -461,6 +465,21 @@ pub struct MpSimPool {
 }
 
 impl MpSimPool {
+    #[cfg(test)]
+    pub(crate) fn encoded_fixture(options: &PoolOptions, env: &RealLuaEnv) -> Self {
+        // Exercise the real worker encoder and mapping with an in-process controlled episode.
+        let layout = Layout::new(options).unwrap();
+        let (_shm, mut map) = PrivateFile::tensors(layout.bytes).unwrap();
+        layout.encode(&mut map, 0, env).unwrap();
+        Self {
+            layout,
+            map,
+            workers: Vec::new(),
+            pollfds: Vec::new(),
+            sequence: 1,
+        }
+    }
+
     pub fn new(mut options: PoolOptions) -> Result<Self, RlError> {
         let layout = Layout::new(&options)?;
         let count = layout.controls.count;
@@ -529,6 +548,9 @@ impl MpSimPool {
     }
     pub fn mask_flat(&self) -> &[u8] {
         self.map.read(&self.layout.masks)
+    }
+    pub fn outcomes(&self) -> &[u8] {
+        self.map.read(&self.layout.outcomes)
     }
     pub fn priv_flat(&self) -> Option<&[f32]> {
         self.layout

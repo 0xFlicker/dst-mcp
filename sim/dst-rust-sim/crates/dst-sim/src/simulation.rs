@@ -926,6 +926,16 @@ impl Simulation {
         Ok(frame)
     }
 
+    /// Bind a staged replay to the telemetry generated for this run.
+    pub fn set_recording_id(&mut self, id: String) -> Result<(), SimError> {
+        self.recorder
+            .as_mut()
+            .ok_or_else(|| SimError::InvalidConfig("recording requires a replay writer".into()))?
+            .meta_mut()
+            .recording_id = Some(id);
+        Ok(())
+    }
+
     /// Finalizes and flushes the `.dstreplay` footer seek index (must be called before dropping
     /// a recording simulation to produce a valid seekable `DSTRPL01` file!).
     pub fn finish_replay(&mut self) -> Result<(), SimError> {
