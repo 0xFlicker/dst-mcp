@@ -4,6 +4,7 @@ import contextlib
 import ctypes as ct
 import io
 import json
+import sys
 import tempfile
 import unittest
 from dataclasses import asdict, replace
@@ -15,17 +16,17 @@ import numpy as np
 import torch
 
 from . import ARG_SLICES, INV_END, MASKS, MOVE_VERBS, OBS_SPEC, PRIV_OBS
-from . import env, truth_gate
+from . import env, record_replay, truth_gate
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (DstNativePool, MultiScenarioPool, PoolConfig, SCENARIOS, ScenarioSpec,
                   library_path, validate_actions, validate_masks)
-from .eval import episode_outcome, evaluate_policy, main as eval_main, validation_configs
+from .eval import _evaluate_batch, episode_outcome, evaluate_policy, main as eval_main, validation_configs
 from .model import (DstNativeV1Actor, DstNativeV1ActorCritic, HLGauss, ModelConfig,
                     PrivilegedCriticNet, _run_gru_with_resets, configure_torch_fast,
                     klei_hash, klei_hash_to_bucket, load_actor, load_checkpoint,
                     make_adam_fast, make_autocast, masked_log_probs_and_entropy,
                     save_checkpoint, symexp, symlog)
-from .ppo import (Curriculum, PPOConfig, RolloutCollector, checkpoint_score, compute_gae, ppo_update,
+from .ppo import (Curriculum, PPOConfig, RolloutCollector, _make_pool, checkpoint_score, compute_gae, ppo_update,
                   recurrent_minibatches, schedule, train_ppo)
 from .replay_io import export_episode_telemetry, telemetry_step
 
@@ -152,6 +153,20 @@ class AbiTests(unittest.TestCase):
                 new = pool.step(a)
                 self.assertEqual([x.shape for x in new], [(5, 2313), (5, 120), (5, 2250), (5,), (5,)])
                 self.assertFalse(np.array_equal(new[0], obs))
+
+    def test_reset_validates_every_slice_before_mutation(self):
+        with MultiScenarioPool.for_shard("overworld", 2) as pool:
+            before = pool.reset()[0][:1]
+            pool.step(np.zeros((2, 4), np.uint8))
+            current = pool.pools[0].views[0].copy()
+            self.assertFalse(np.array_equal(before, current))
+            with self.assertRaisesRegex(ValueError, "binary"):
+                pool.reset(np.array([1, 2], np.uint8))
+            np.testing.assert_array_equal(pool.pools[0].views[0], current)
+            pool.pools[1].close()
+            with self.assertRaisesRegex(RuntimeError, "closed"):
+                pool.reset()
+            np.testing.assert_array_equal(pool.pools[0].views[0], current)
 
     def test_rust_hashes_and_slot_buckets(self):
         with DstNativePool(num_envs=1) as pool:
@@ -376,6 +391,21 @@ class RecurrentValueTests(unittest.TestCase):
         self.assertEqual(out["value_logits"].shape, (3, 1))
         self.assertTrue(torch.isfinite(scalar.loss(out, torch.ones(3))))
 
+    def test_heads_compute_in_float32_under_bfloat16_autocast(self):
+        model = DstNativeV1ActorCritic(replace(SMALL, aux_heads=True))
+        # Observe actual linear outputs before any cast in the public result.
+        heads = [model.actor.verb_head, model.actor.move_head, model.actor.arg1_q,
+                 model.actor.arg2_q, model.critic.value_head, *model.aux_heads.values()]
+        seen = []
+        for head in heads:
+            hook = head.register_forward_hook(lambda m, args, out: seen.append(out.dtype))
+            self.addCleanup(hook.remove)
+        with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            out = model(*truth_gate.adversarial_batch())
+        self.assertEqual(seen, [torch.float32] * len(heads))
+        for key in ("verb_logits", "value", "value_logits", *model.aux_heads):
+            self.assertEqual(out[key].dtype, torch.float32)
+
     def test_cpu_and_available_fast_devices(self):
         devices = [torch.device("cpu")]
         if torch.backends.mps.is_available():
@@ -429,21 +459,62 @@ class TrainingTests(unittest.TestCase):
 
     def test_pfsp_and_plr_are_applied_and_restorable(self):
         c = Curriculum(31)
-        c.observe(0, 4, True, 10., 0.1)
-        c.observe(1, 2, False, -6., 0.02)
-        c.observe(1, 3, False, -6., 7.5)
+        c.observe(SCENARIOS[0].name, 4, True, 10., 0.1)
+        c.observe(SCENARIOS[1].name, 2, False, -6., 0.02)
+        c.observe(SCENARIOS[1].name, 3, False, -6., 7.5)
         w = c.weights(SCENARIOS[:2])
         self.assertGreater(w[1], w[0])
         self.assertAlmostEqual(w.mean(), 1.0, places=6)
-        draws = [c.sample_seed(1) for _ in range(500)]
+        draws = [c.sample_seed(SCENARIOS[1].name) for _ in range(500)]
         self.assertGreater(draws.count(3), 150)
         self.assertLess(draws.count(2), 10)
         self.assertLess(max(draws), 1_000_000)
         clone = Curriculum(0, c.state_dict())
-        self.assertEqual([c.sample_seed(1) for _ in range(20)], [clone.sample_seed(1) for _ in range(20)])
-        c.observe(1, 3, True, 1.5, 0.01)
-        self.assertAlmostEqual(c.seeds[1][3].win, 0.1)
-        self.assertLess(c.seeds[1][3].regret, 7.5)
+        self.assertEqual([c.sample_seed(SCENARIOS[1].name) for _ in range(20)], [clone.sample_seed(SCENARIOS[1].name) for _ in range(20)])
+        c.observe(SCENARIOS[1].name, 3, True, 1.5, 0.01)
+        self.assertAlmostEqual(c.seeds[SCENARIOS[1].name][3].win, 0.1)
+        self.assertLess(c.seeds[SCENARIOS[1].name][3].regret, 7.5)
+
+    def test_real_lua_worker_budget_and_distinct_curriculum(self):
+        names = ["ow_spider_skirmish", "ow_tallbird_night", "lc_wanted_loot_scavenge"]
+        cfg = PPOConfig(num_envs=16, real_lua=True, pool_options=dict(num_workers=12, scenario_mix=names))
+        with patch.object(MultiScenarioPool, "from_configs", side_effect=lambda configs, _: configs):
+            configs = _make_pool(cfg)
+            self.assertEqual([c.spec.name for c in configs], names)
+            self.assertEqual(sum(c.num_envs for c in configs), 16)
+            self.assertEqual(sum(c.options["num_workers"] for c in configs), 12)
+            for c in configs:
+                self.assertTrue(1 <= c.options["num_workers"] <= c.num_envs)
+                self.assertEqual(c.options["scenario_mix"], [c.spec.name])
+            for lanes, workers in [(2, 12), (16, 2)]:
+                shared, = _make_pool(replace(cfg, num_envs=lanes,
+                                             pool_options=dict(num_workers=workers, scenario_mix=names)))
+                self.assertEqual(shared.options["scenario_mix"], names)
+                self.assertEqual(shared.options["num_workers"], min(lanes, workers))
+            shard, = _make_pool(replace(cfg, pool_options=dict(shard="caves", num_workers=12)))
+            self.assertEqual((shard.spec.name, shard.num_envs), ("caves_mix", 16))
+            self.assertNotIn("scenario_mix", shard.options)
+        cur = Curriculum(42)
+        for i, c in enumerate(configs):
+            cur.observe(c.spec.name, 42, i == 0, 1., .5)
+        self.assertEqual(set(cur.seeds), set(names))
+        self.assertEqual(set(cur.scenarios), set(names))
+        weights = cur.weights([c.spec for c in configs])
+        self.assertLess(weights[0], weights[1])
+
+    def test_seed_cap_and_numeric_checkpoint_restore(self):
+        cur = Curriculum(42, max_seeds_per_scenario=2)
+        key = SCENARIOS[1].name
+        for seed, regret in enumerate([3., 1., 2.]):
+            cur.observe(key, seed, True, 1., regret)
+        cur.observe(key, 2, True, 1., 2.)
+        self.assertEqual(set(cur.seeds[key]), {0, 2})
+        saved = cur.state_dict()
+        for field in ("seeds", "scenarios"):
+            saved[field][1] = saved[field].pop(key)
+        restored = Curriculum(7, saved, max_seeds_per_scenario=1)
+        self.assertEqual(set(restored.seeds[key]), {0})
+        self.assertEqual(restored.scenarios[key].episodes, 4)
 
     def test_behavior_pass_supersedes_equal_return_standoff_failure(self):
         report = dict(health_pass=True, passed=False, standoff={"passed": 23},
@@ -652,12 +723,62 @@ class EvaluationTests(unittest.TestCase):
             torch.testing.assert_close(a, b)
 
     def test_real_lua_terminal_classification(self):
-        for reward, expected in [(-3., "death"), (-2.2, "death"), (2.2, "victory"),
+        for reward, expected in [(-3., "death"), (-2., "death"), (1.5, "victory"),
                                  (3., "victory"), (4., "victory"), (-1., "timeout")]:
             self.assertEqual(episode_outcome(SCENARIOS[1], 675, reward, real_lua=True), expected)
-        self.assertEqual(episode_outcome(SCENARIOS[0], 15, -.1, real_lua=True), "survived")
+        self.assertEqual(episode_outcome(SCENARIOS[0], 15, -.1, horizon=15, real_lua=True), "survived")
         self.assertEqual(episode_outcome(SCENARIOS[0], 15, 3., real_lua=True), "victory")
         self.assertEqual(episode_outcome(SCENARIOS[1], 15, 3.), "unknown")
+
+    def test_early_real_lua_rewards_and_failed_scavenge(self):
+        for reward, expected in [(-1.6, "death"), (1.7, "victory"), (0., "victory")]:
+            self.assertEqual(episode_outcome(SCENARIOS[1], 1, reward, real_lua=True), expected)
+        options = dict(scenario_mix=["lc_wanted_loot_scavenge"], max_episode_steps=1)
+        config, = validation_configs("overworld", 1, 1000000, True, options)
+        self.assertTrue(config.spec.combat)
+        with DstNativePool(num_envs=1, scenario=0) as native:
+            batch = native.reset()
+        batch[0][0, 44] = 1
+        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None)
+        pool.reset.return_value = batch
+        pool.step.return_value = (*batch, np.array([-.101]), np.array([1]))
+        episodes, _ = _evaluate_batch(DstNativeV1ActorCritic(SMALL), pool, np.array([1000000]),
+                                      1, None, None, options, True)
+        self.assertEqual(episodes[0]["outcome"], "timeout")
+        self.assertFalse(episodes[0]["won"])
+        cur = Curriculum(42)
+        cfg = PPOConfig(num_envs=1, real_lua=True, pool_options=options)
+        RolloutCollector(pool, DstNativeV1ActorCritic(SMALL), cfg, cur).collect(1)
+        self.assertEqual(cur.scenarios[config.spec.name].win, 0.)
+
+    def test_shard_native_timeouts_separate_survival_and_scavenge(self):
+        config, = validation_configs("all", 1, 1000000, True, {"shard": "overworld"})
+        for steps, expected in [(1350, "timeout"), (3900, "survived"), (2500, "death")]:
+            self.assertEqual(episode_outcome(config.spec, steps, -.101, real_lua=True), expected)
+
+    def test_recorder_protocol_error_reaps_child_and_reports_stderr(self):
+        script = ("import sys, time; sys.stderr.write('x'*100000 + 'bad frame\\n'); "
+                  "print('malformed', flush=True); time.sleep(30)")
+        with self.assertRaisesRegex(RuntimeError, "bad frame"):
+            with record_replay._recorder([sys.executable, "-c", script]) as proc:
+                json.loads(proc.stdout.readline())
+        self.assertIsNotNone(proc.returncode)
+        self.assertTrue(proc.stdin.closed)
+
+    def test_verify_pair_requires_steps_and_tolerates_roundoff(self):
+        path = self.root / "sample.dstreplay"
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            record_replay.verify_pair(path, {"steps": 0})
+        path.write_bytes(b"DSTRPL01")
+        sidecar = path.with_suffix(".rl.jsonl")
+        header = dict(type="header", schema=record_replay.TELEMETRY_SCHEMA, version=1)
+        row = dict(type="step", step=0, tick=0, policy=dict(cum_reward=100.0005))
+        sidecar.write_text(json.dumps(header) + "\n" + json.dumps(row) + "\n")
+        result = {"steps": 1, "return": 100., "replay": path, "telemetry": sidecar}
+        record_replay.verify_pair(path, result)
+        result["return"] = 100.1
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            record_replay.verify_pair(path, result)
 
     def test_viewer_sidecar_units_masks_and_order(self):
         with DstNativePool(num_envs=1, scenario=0) as pool:

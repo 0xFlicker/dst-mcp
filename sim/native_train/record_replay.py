@@ -1,10 +1,13 @@
 """Record deterministic real-Lua policy episodes for dst-viewer."""
 
 import argparse
+from contextlib import contextmanager, suppress
 import json
+import math
 from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 
 import numpy as np
 import torch
@@ -19,6 +22,8 @@ RELEASE = Path(__file__).resolve().parents[1] / "dst-rust-sim" / "target" / "rel
 
 def verify_pair(path, result):
     # The Rust producer decodes every replay frame before publishing the pair.
+    if result["steps"] <= 0:
+        raise ValueError("recorder must produce at least one step")
     sidecar = path.with_suffix(".rl.jsonl")
     if Path(result["replay"]) != path or Path(result["telemetry"]) != sidecar:
         raise ValueError("recorder returned unexpected output paths")
@@ -33,8 +38,33 @@ def verify_pair(path, result):
             row = json.loads(stream.readline())
             if (row["type"], row["step"], row["tick"]) != ("step", step, step * 2):
                 raise ValueError(f"invalid telemetry sequence in {sidecar}")
-        if stream.read() or row["policy"]["cum_reward"] != result["return"]:
+        if stream.read() or not math.isclose(row["policy"]["cum_reward"], result["return"],
+                                             rel_tol=1e-5, abs_tol=1e-4):
             raise ValueError(f"inconsistent episode in {sidecar}")
+
+
+@contextmanager
+def _recorder(command):
+    # A full stderr pipe must never block the child during the interactive exchange.
+    with tempfile.TemporaryFile() as errors, subprocess.Popen(
+            command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+            text=True, encoding="utf-8") as proc:
+        try:
+            yield proc
+        except BaseException as exc:
+            with suppress(BrokenPipeError):
+                proc.stdin.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            errors.seek(max(0, errors.tell() - 8192))
+            detail = errors.read().decode("utf-8", errors="replace").strip()
+            if detail and isinstance(exc, Exception):
+                raise RuntimeError(f"{exc}\nRecorder stderr: {detail}") from exc
+            raise
 
 
 @torch.inference_mode()
@@ -51,12 +81,12 @@ def record(args, model, checkpoint_step, scenario):
             command.extend([key, str(value)])
     hx = critic_hx = None
     step = 0
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          text=True, encoding="utf-8") as proc:
+    with _recorder(command) as proc:
         for line in proc.stdout:
             msg = json.loads(line)
             if msg["type"] == "done":
-                if not step or msg["steps"] != step or proc.stdout.read() or proc.wait():
+                proc.stdin.close()
+                if not step or msg["steps"] != step or proc.wait(timeout=10) or proc.stdout.read():
                     raise RuntimeError("invalid recorder completion")
                 verify_pair(path, msg)
                 return msg
@@ -77,7 +107,7 @@ def record(args, model, checkpoint_step, scenario):
                 response["value"] = critic["value"].item()
             print(json.dumps(response, allow_nan=False), file=proc.stdin, flush=True)
             step += 1
-        raise RuntimeError(f"recorder exited without completion (status {proc.wait()})")
+        raise RuntimeError("recorder exited without completion")
 
 
 def main(argv=None):

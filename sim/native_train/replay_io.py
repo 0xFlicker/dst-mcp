@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -84,9 +85,10 @@ def export_episode_telemetry(path, rows, *, scenario=None, seed=None, checkpoint
     header = dict(type="header", schema=TELEMETRY_SCHEMA, version=TELEMETRY_VERSION,
                   tick_rate_hz=30, ticks_per_step=2, scenario=scenario, seed=seed,
                   checkpoint_step=checkpoint_step, rtt_ms=rtt_ms, obs_delay_ticks=obs_delay_ticks)
-    tmp = path.with_suffix(".jsonl.tmp")
+    stream = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False)
+    tmp = Path(stream.name)
     try:
-        with tmp.open("w", encoding="utf-8") as f:
+        with stream as f:
             f.write(json.dumps(header, allow_nan=False) + "\n")
             prev_step = prev_tick = -1
             for record in rows:

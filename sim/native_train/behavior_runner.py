@@ -26,6 +26,7 @@ class VerbCensus:
     def observe(self, actions, verb_mask, logits):
         self.counts += np.bincount(actions[:, 1], minlength=VERBS)
         self.legal += verb_mask.sum(0, dtype=np.int64)
+        logits = np.asarray(logits, dtype=np.float64)
         best = np.where(verb_mask, logits, -np.inf).max(1, keepdims=True)
         self.gaps += np.where(verb_mask, logits - best, 0).sum(0)
         self.logits += np.where(verb_mask, logits, 0).sum(0)

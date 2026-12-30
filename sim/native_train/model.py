@@ -168,7 +168,7 @@ class SpatialBias(nn.Module):
     def forward(self, obs, ent):
         # Slots 0..32 are ego and entities. Inventory/recipe pairs get zero bias.
         pos = F.pad(ent[..., 1:3], (0, 0, 1, 0))
-        radius = F.pad(ent[..., 3], (1, 0))
+        ego_dist = F.pad(ent[..., 3], (1, 0))
         facing = torch.cat((obs[:, None, 2:4], ent[..., 6:8]), dim=1)
         delta = pos[:, None, :, :] - pos[:, :, None, :]
         dx, dz = delta.unbind(-1)
@@ -176,7 +176,7 @@ class SpatialBias(nn.Module):
         # DST positive rotation faces toward -Z.
         features = torch.stack((
             dx, dz, torch.linalg.vector_norm(delta, dim=-1),
-            radius[:, None, :] - radius[:, :, None],
+            ego_dist[:, None, :] - ego_dist[:, :, None],
             dx * cos[:, :, None] - dz * sin[:, :, None],
             dx * sin[:, :, None] + dz * cos[:, :, None],
             cos[:, :, None] * cos[:, None, :] + sin[:, :, None] * sin[:, None, :],
@@ -363,8 +363,9 @@ class DstNativeV1Actor(_ClientTrunk):
         shape = obs.shape[:-1]
         vm, mm, am, bm = _action_masks(masks.reshape(-1, MASKS), validate_inputs)
         ctx, inv, ent, rec, next_hx = self.encode(obs, ids, hx, done_mask)
-        logits = self.verb_head(ctx)
-        ml, al, bl = self._pointer_logits(ctx, inv, ent, rec)
+        with torch.amp.autocast(ctx.device.type, enabled=False):
+            logits = self.verb_head(ctx)
+            ml, al, bl = self._pointer_logits(ctx, inv, ent, rec)
 
         def dist(x, mask, active=None):
             return masked_log_probs_and_entropy(x, mask, active, validate_inputs=validate_inputs)
@@ -499,7 +500,8 @@ class PrivilegedCriticNet(_ClientTrunk):
             tokens = torch.cat((tokens[:, :1] + global_tok[:, None],
                                 tokens[:, 1:33] + entity_tok, tokens[:, 33:]), dim=1)
         ctx, _, next_hx = self._context(tokens, bias, obs.shape[-2], hx, done_mask)
-        logits = self.value_head(ctx).float().reshape(*obs.shape[:-1], -1)
+        with torch.amp.autocast(ctx.device.type, enabled=False):
+            logits = self.value_head(ctx).reshape(*obs.shape[:-1], -1)
         value = self.distribution.decode(logits) if self.distribution else logits.squeeze(-1)
         return {"value": value, "value_logits": logits, "next_hx": next_hx}
 
@@ -534,9 +536,10 @@ class DstNativeV1ActorCritic(nn.Module):
                          return_features=aux)
         if aux:
             context, entities = out.pop("context"), out.pop("entity_tokens")
-            for name, head in self.aux_heads.items():
-                x = context if name == "incoming_hit" else entities
-                out[name] = head(x).float().squeeze(-1)
+            with torch.amp.autocast(context.device.type, enabled=False):
+                for name, head in self.aux_heads.items():
+                    x = context if name == "incoming_hit" else entities
+                    out[name] = head(x).squeeze(-1)
         critic = self.critic(obs, ids, priv_obs, critic_hx, done_mask)
         out.update(value=critic["value"], value_logits=critic["value_logits"],
                    next_critic_hx=critic["next_hx"])

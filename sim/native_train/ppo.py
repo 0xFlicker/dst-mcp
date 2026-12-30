@@ -13,7 +13,7 @@ import math
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -22,9 +22,9 @@ import torch.nn.functional as F
 
 from . import ENT_END, INV_END
 from .behavior_runner import format_behavior_runner_report
-from .env import DstNativePool, MultiScenarioPool, PoolConfig, scenarios_for_shard
-from .eval import (SIM_HORIZON, VAL_SEED_MIN, client_tensors, episode_outcome,
-                   evaluate_policy, write_report)
+from .env import DstNativePool, MultiScenarioPool, SCENARIOS, scenarios_for_shard
+from .eval import (VAL_SEED_MIN, client_tensors, episode_outcome,
+                   evaluate_policy, scenario_configs, write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
 
@@ -104,15 +104,24 @@ class Curriculum:
     on-policy loss of their lanes. PLR resamples seeds only on done.
     """
 
-    def __init__(self, seed, state=None):
+    def __init__(self, seed, state=None, *, max_seeds_per_scenario=4096):
+        if max_seeds_per_scenario < 1:
+            raise ValueError("max_seeds_per_scenario must be positive")
+        self.max_seeds_per_scenario = max_seeds_per_scenario
         self.rng = np.random.default_rng(seed)
         self.scenarios = defaultdict(Performance)
         self.seeds = defaultdict(dict)
         if state is not None:
             self.rng.bit_generator.state = state["rng"]
-            self.scenarios.update({k: Performance(**v) for k, v in state["scenarios"].items()})
+            # Earlier checkpoints used numeric built-in IDs.
+            names = {s.scenario_id: s.name for s in SCENARIOS}
+            for key, stats in state["scenarios"].items():
+                self.scenarios[names.get(key, key)] = Performance(**stats)
             for sid, entries in state["seeds"].items():
-                self.seeds[sid] = {k: Performance(**v) for k, v in entries.items()}
+                if len(entries) > max_seeds_per_scenario:
+                    best = sorted(entries, key=lambda k: entries[k]["regret"], reverse=True)
+                    entries = {k: entries[k] for k in best[:max_seeds_per_scenario]}
+                self.seeds[names.get(sid, sid)] = {k: Performance(**v) for k, v in entries.items()}
 
     def state_dict(self):
         return dict(rng=self.rng.bit_generator.state,
@@ -121,12 +130,15 @@ class Curriculum:
 
     def observe(self, sid, seed, won, episode_return, regret):
         self.scenarios[sid].update(won, episode_return, regret)
-        self.seeds[sid].setdefault(int(seed), Performance()).update(won, episode_return, regret)
+        entries = self.seeds[sid]
+        if seed not in entries and len(entries) >= self.max_seeds_per_scenario:
+            del entries[min(entries, key=lambda k: entries[k].regret)]
+        entries.setdefault(int(seed), Performance()).update(won, episode_return, regret)
 
     def weights(self, scenarios):
         raw = []
         for spec in scenarios:
-            stats = self.scenarios[spec.scenario_id]
+            stats = self.scenarios[spec.name]
             deficit = 0.7 * (1 - stats.win) + 0.15 * (1 - math.tanh(stats.returns / 5))
             raw.append(0.1 + deficit ** 2)
         w = np.asarray(raw, dtype=np.float32)
@@ -158,12 +170,8 @@ def compute_gae(rewards, dones, values, next_value, gamma=0.995, gae_lambda=0.95
 
 
 def _make_pool(cfg):
-    specs = scenarios_for_shard(cfg.shard)
-    if cfg.num_envs < len(specs):
-        raise ValueError(f"{cfg.shard} requires at least {len(specs)} environments for a mixed batch")
-    q, r = divmod(cfg.num_envs, len(specs))
-    configs = [PoolConfig(q + (i < r), spec, cfg.seed, cfg.real_lua, cfg.pool_options)
-               for i, spec in enumerate(specs)]
+    configs = scenario_configs(cfg.shard, cfg.num_envs, cfg.seed, cfg.real_lua,
+                               cfg.pool_options, training=True)
     return MultiScenarioPool.from_configs(configs, cfg.lib_path)
 
 
@@ -216,7 +224,7 @@ class RolloutCollector:
         self.bf16 = configure_torch_fast(self.device)
         self.specs = pool.scenarios
         n = pool.num_envs
-        self.seeds = np.array([curriculum.sample_seed(s.scenario_id) for s in self.specs], dtype=np.uint64)
+        self.seeds = np.array([curriculum.sample_seed(s.name) for s in self.specs], dtype=np.uint64)
         self.batch = pool.reset(seeds=self.seeds)
         self.hx = torch.zeros(n, model.config.gru_dim, device=self.device)
         self.critic_hx = torch.zeros_like(self.hx)
@@ -261,7 +269,7 @@ class RolloutCollector:
                 for i in np.flatnonzero(dones):
                     completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], rewards[i]))
                     self.returns[i] = self.lengths[i] = 0
-                    self.seeds[i] = self.curriculum.sample_seed(self.specs[i].scenario_id)
+                    self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
                 # Replace only auto-reset lanes with explicit, recorded PLR seeds.
                 self.batch = self.pool.reset(dones, self.seeds)
 
@@ -277,14 +285,12 @@ class RolloutCollector:
         # Segmented episode TD residuals include partial episodes across updates.
         regrets = td_errors(*inputs).abs().cpu().numpy()
         starts = np.zeros(self.pool.num_envs, dtype=np.int64)
-        horizon = (cfg.pool_options or {}).get("max_episode_steps", SIM_HORIZON)
         for t, i, seed, count, ret, reward in completed:
             spec = self.specs[i]
-            if cfg.real_lua:
-                spec = replace(spec, combat=not bool(batch["obs"][t, i, 44]))
-            won = episode_outcome(spec, count, reward, horizon, real_lua=cfg.real_lua) in ("victory", "survived")
+            outcome = episode_outcome(spec, count, reward, real_lua=cfg.real_lua, pool_options=cfg.pool_options)
+            won = outcome in ("victory", "survived")
             total = self.regret[i] + regrets[starts[i]:t + 1, i].sum()
-            self.curriculum.observe(spec.scenario_id, seed, won, ret, total / count)
+            self.curriculum.observe(spec.name, seed, won, ret, total / count)
             self.regret[i] = 0
             starts[i] = t + 1
         for i, start in enumerate(starts):

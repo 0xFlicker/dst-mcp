@@ -215,7 +215,9 @@ class _Owner(_NonCopyable):
         self.lib, self.ptr = lib, ptr
 
     def __del__(self):
-        self.lib.dst_pool_destroy(self.ptr)
+        ptr, self.ptr = self.ptr, None
+        if ptr:
+            self.lib.dst_pool_destroy(ptr)
 
     def view(self, ptr, n: int, width: int, dtype) -> np.ndarray:
         address = ct.cast(ptr, ct.c_void_p).value
@@ -442,6 +444,10 @@ class MultiScenarioPool(_NonCopyable):
             env_mask = _buffer("env_mask", env_mask, (self.num_envs,), np.uint8)
         if seeds is not None:
             seeds = _buffer("seeds", seeds, (self.num_envs,), np.uint64)
+        if env_mask is not None and (env_mask > 1).any():
+            raise ValueError("env_mask must be binary (0 or 1)")
+        for pool in self.pools:
+            pool._require_open()
         parts = [p.reset(None if env_mask is None else env_mask[s], None if seeds is None else seeds[s],
                          copy=False) for p, s in zip(self.pools, self.slices)]
         return tuple(np.concatenate(arrays) for arrays in zip(*parts))

@@ -22,34 +22,91 @@ VAL_SEED_MIN = 1_000_000
 SIM_HORIZON = 900
 
 
-def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, horizon=SIM_HORIZON,
-                    *, real_lua=False):
+# RealLuaEnv uses ForageSurvive for wanted loot too. Only these tasks win on time.
+SURVIVAL = {"overworld_survival", "caves_survival", "surv_overworld_opening", "surv_caves_ruins"}
+
+
+def _duration(name):
+    return 260 if name in SURVIVAL else {
+        "spider_combat": 45, "ancient_guardian": 900, "boss_ancient_guardian": 900,
+        "ow_beefalo_pair_day_night": 180, "cv_depthworm_wave": 180,
+    }.get(name, 90)
+
+
+def episode_outcome(spec: ScenarioSpec, steps: int, terminal_reward: float, horizon=None,
+                    *, real_lua=False, pool_options=None):
     """Classify a done transition before the ABI's automatic reset obscures its outcome."""
-    threshold = 2.2 if real_lua else 4
-    if terminal_reward <= -threshold:
+    opts = pool_options or {}
+    if horizon is None:
+        horizon = opts.get("max_episode_steps")
+    if real_lua:
+        ticks = opts.get("ticks_per_step") or 2
+
+        def to_steps(seconds):
+            return (seconds * 30 + ticks - 1) // ticks
+
+        if horizon is not None:
+            early = steps < horizon
+        elif spec.name in ("overworld_mix", "caves_mix"):
+            # Random draws can time out only at a native duration. Only survival
+            # lasts 260 seconds, even though scavenge shares its task bit.
+            mix = opts.get("scenario_mix")
+            durations = {_duration(name) for name in mix} if mix else {90, 180, 260, 900}
+            early = steps not in map(to_steps, durations)
+            spec = replace(spec, combat=steps != to_steps(260))
+        else:
+            early = steps < to_steps(_duration(spec.name))
+        if early:
+            return "death" if terminal_reward < 0 else "victory"
+        if terminal_reward <= -2.0:
+            return "death"
+        if terminal_reward >= 1.5:
+            return "victory"
+    elif terminal_reward <= -4:
         return "death"
-    if (real_lua or spec.combat) and terminal_reward >= threshold:
+    elif spec.combat and terminal_reward >= 4:
         return "victory"
-    if real_lua or steps >= horizon:
-        return "timeout" if spec.combat else "survived"
-    return "unknown"
+    elif steps < (horizon or SIM_HORIZON):
+        return "unknown"
+    return "timeout" if spec.combat else "survived"
+
+
+def scenario_configs(shard, size, seed, real_lua, options, *, training):
+    """Training splits a lane budget. Validation runs size episodes per scenario."""
+    specs = scenarios_for_shard(shard)
+    opts = options or {}
+    workers = opts.get("num_workers") if real_lua else None
+    if workers is not None and (type(workers) is not int or workers < 1):
+        raise ValueError("num_workers must be a positive integer")
+    mix = opts.get("scenario_mix") if real_lua else None
+    if real_lua and (mix or opts.get("shard")):
+        selected = opts.get("shard") or ("caves" if shard == "caves" else "overworld")
+        base = scenarios_for_shard(selected)[0]
+        names = list(dict.fromkeys(mix or []))
+        if training and len(names) > min(size, workers or size):
+            # The ABI doesn't identify a random draw. Track it as one aggregate.
+            names = []
+        specs = [replace(base, name=name, combat=name not in SURVIVAL)
+                 for name in names or [f"{selected}_mix"]]
+        if not names:
+            mix = None
+    count = len(specs)
+    if training and (size < count or (workers is not None and workers < count)):
+        raise ValueError(f"{shard} requires at least {count} environments and workers for a mixed batch")
+    q, r = divmod(size, count) if training else (size, 0)
+    configs = []
+    for i, spec in enumerate(specs):
+        lanes = q + (i < r)
+        config = dict(opts, scenario_mix=[spec.name]) if mix else options
+        if workers is not None:
+            share = workers // count + (i < workers % count)
+            config = dict(config, num_workers=min(lanes, 256, max(1, share)))
+        configs.append(PoolConfig(lanes, spec, seed, real_lua, config))
+    return configs
 
 
 def validation_configs(shard, episodes, seed, real_lua, options):
-    listed = scenarios_for_shard(shard)
-    opts = options or {}
-    if not real_lua or not (opts.get("scenario_mix") or opts.get("shard")):
-        return [PoolConfig(episodes, s, seed, real_lua, options) for s in listed]
-    # Give each named scenario its own pool so a random draw cannot be
-    # attributed to an unrelated built-in tier. A shard-only pool samples Rust's mix.
-    mix = opts.get("scenario_mix")
-    selected = opts.get("shard") or ("caves" if shard == "caves" else "overworld")
-    base = scenarios_for_shard(selected)[0]
-    configs = []
-    for name in dict.fromkeys(mix or [f"{selected}_mix"]):
-        config = dict(opts, scenario_mix=[name]) if mix else opts
-        configs.append(PoolConfig(episodes, replace(base, name=name), seed, True, config))
-    return configs
+    return scenario_configs(shard, episodes, seed, real_lua, options, training=False)
 
 
 def client_tensors(batch, device):
@@ -118,7 +175,7 @@ def _vitals(obs):
 
 
 @torch.inference_mode()
-def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, horizon, real_lua):
+def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, pool_options, real_lua):
     """One episode per lane. Mask completions out of every subsequent metric."""
     device = next(model.parameters()).device
     bf16 = configure_torch_fast(device)
@@ -129,9 +186,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     hp, armor, food = _vitals(batch[0])
     specs = pool.scenarios
     if real_lua:
-        # Named mixes override the constructor scenario. Use client-visible
-        # shard and ForageSurvive task bits from the first observation.
-        specs = [replace(spec, shard="caves" if obs[35] else "overworld", combat=not bool(obs[44]))
+        specs = [replace(spec, shard="caves" if obs[35] else "overworld")
                  for spec, obs in zip(specs, batch[0])]
     for spec, seed, health in zip(specs, seeds, hp):
         episodes.append(dict(scenario=spec.name, shard=spec.shard, seed=int(seed), steps=0,
@@ -172,7 +227,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 ))
             if dones[i]:
                 active[i] = False
-                ep["outcome"] = episode_outcome(specs[i], t + 1, rewards[i], horizon, real_lua=real_lua)
+                ep["outcome"] = episode_outcome(specs[i], t + 1, rewards[i], real_lua=real_lua,
+                                                pool_options=pool_options)
                 ep["won"] = ep["outcome"] in ("survived", "victory")
             else:
                 ep["damage_taken"] += max(0., float(hp[i] - next_hp[i]))
@@ -210,7 +266,7 @@ def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=No
         with MultiScenarioPool.from_configs(configs, lib_path) as pool:
             episodes, census = _evaluate_batch(
                 model, pool, np.arange(seed, seed + n, dtype=np.uint64),
-                max_steps, telemetry_dir, checkpoint_step, horizon or SIM_HORIZON, real_lua)
+                max_steps, telemetry_dir, checkpoint_step, pool_options, real_lua)
             abi = pool.spec.as_tuple()
         standoff = run_standoff_probe(model.actor, lib_path=lib_path)
         return build_report(episodes, census, standoff, spec=abi, worst_k=worst_k, label=label,
