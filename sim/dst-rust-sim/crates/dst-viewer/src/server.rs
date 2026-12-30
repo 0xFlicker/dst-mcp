@@ -335,20 +335,37 @@ impl Telemetry {
         let Some(step) = self.at(frame.tick) else {
             return Ok(());
         };
-        if step.tick != frame.tick && frame.entities.iter().any(|e| e.slot.is_none()) {
+        if !frame.entities.iter().any(|e| e.slot.is_none()) {
+            return Ok(());
+        }
+        // Prefer GUID-keyed slots directly from the covering telemetry row (works even when the
+        // decision tick precedes replay recording start, e.g. tick 0 vs tick 1).
+        let mut slots: HashMap<dst_core::Guid, u8> = step
+            .entities_obs
+            .iter()
+            .filter_map(|o| {
+                let guid = u32::try_from(o.guid?).ok()?;
+                Some((dst_core::Guid(guid), o.slot?))
+            })
+            .collect();
+        if slots.is_empty()
+            && step.tick != frame.tick
+            && replay
+                .tick_range()
+                .is_some_and(|(start, end)| step.tick >= start && step.tick <= end)
+        {
             let decision = replay.frame_at(step.tick)?;
-            if decision.tick != step.tick {
-                return Ok(());
+            if decision.tick == step.tick {
+                slots = decision
+                    .entities
+                    .iter()
+                    .filter_map(|e| Some((e.guid, e.slot?)))
+                    .collect();
             }
-            let slots: HashMap<_, _> = decision
-                .entities
-                .iter()
-                .filter_map(|e| Some((e.guid, e.slot?)))
-                .collect();
-            if !slots.is_empty() {
-                for e in &mut Arc::make_mut(frame).entities {
-                    e.slot = e.slot.or_else(|| slots.get(&e.guid).copied());
-                }
+        }
+        if !slots.is_empty() {
+            for e in &mut Arc::make_mut(frame).entities {
+                e.slot = e.slot.or_else(|| slots.get(&e.guid).copied());
             }
         }
         Ok(())

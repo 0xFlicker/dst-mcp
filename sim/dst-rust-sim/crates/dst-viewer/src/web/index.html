@@ -248,7 +248,7 @@
     <label class="toggle"><input type="checkbox" id="optRoads" checked>Roads</label>
     <label class="toggle"><input type="checkbox" id="optCapsules">Capsules</label>
     <label class="toggle"><input type="checkbox" id="optSlots">Slots</label>
-    <label class="toggle"><input type="checkbox" id="optRays" checked>Rays</label>
+    <label class="toggle"><input type="checkbox" id="optRays">Rays</label>
     <label class="toggle"><input type="checkbox" id="optLights" checked>Lights</label>
     <label class="toggle"><input type="checkbox" id="optCreep" checked>Creep</label>
     <label class="toggle"><input type="checkbox" id="optMapUNet" checked>MapUNet</label>
@@ -832,18 +832,66 @@
       };
       const patterns = new Map();
       const tileAt = (tx, ty) => (tx >= 0 && tx < w && ty >= 0 && ty < h ? tr.tiles[ty * w + tx] : 1);
-      const isLand = (tid) => tid && tid !== 1 && tid < 200;
+      const isLand = (tid) => Boolean(tid && tid !== 1 && tid < 200);
+      const isCavesWorld = (shardHint || state.meta?.meta?.shard) === 'caves';
       const roundR = cellPx >= 6 ? cellPx * 0.36 : 0;
-      // Paint water / void base first, then organic rounded land turfs.
-      c.fillStyle = groundStyle(c, patterns, 201, 0, 0, cellPx);
-      c.fillRect(0, 0, off.width, off.height);
+
+      // 1. Paint water/chasm backdrop, then continuous land mask rounded only against actual water/void.
+      if (isCavesWorld) {
+        c.fillStyle = '#0c1018';
+        c.fillRect(0, 0, off.width, off.height);
+      } else {
+        c.fillStyle = groundStyle(c, patterns, 201, 0, 0, cellPx);
+        c.fillRect(0, 0, off.width, off.height);
+      }
+      const counts = new Map();
+      for (let i = 0; i < tr.tiles.length; i++) {
+        const tid = tr.tiles[i];
+        if (isLand(tid)) counts.set(tid, (counts.get(tid) || 0) + 1);
+      }
+      let baseLandTid = isCavesWorld ? 13 : 6, bestLand = -1;
+      for (const [tid, n] of counts) {
+        if (n > bestLand) { bestLand = n; baseLandTid = tid; }
+      }
+      // Solid continuous land underlayer (rounded ONLY along real coastline/chasm edges) prevents
+      // artificial water/void gaps at interior biome junctions.
       for (let ty = 0; ty < h; ty++) {
         for (let tx = 0; tx < w; tx++) {
           const tid = tr.tiles[ty * w + tx];
           const x = tx * cellPx,
             y = (h - 1 - ty) * cellPx;
+          if (!isLand(tid)) {
+            if (!isCavesWorld && tid !== 201) {
+              c.fillStyle = groundStyle(c, patterns, tid, tx, ty, cellPx);
+              c.fillRect(x, y, cellPx, cellPx);
+            }
+            continue;
+          }
+          c.fillStyle = groundStyle(c, patterns, baseLandTid, tx, ty, cellPx);
+          if (roundR > 0) {
+            traceRoundedCell(
+              c, x, y, cellPx, cellPx,
+              isLand(tileAt(tx - 1, ty)),
+              isLand(tileAt(tx + 1, ty)),
+              isLand(tileAt(tx, ty + 1)),
+              isLand(tileAt(tx, ty - 1)),
+              roundR
+            );
+            c.fill();
+          } else {
+            c.fillRect(x, y, cellPx, cellPx);
+          }
+        }
+      }
+      // 2. Paint non-base biomes with rounded corners directly over the continuous land underlayer.
+      for (let ty = 0; ty < h; ty++) {
+        for (let tx = 0; tx < w; tx++) {
+          const tid = tr.tiles[ty * w + tx];
+          if (!isLand(tid) || tid === baseLandTid) continue;
+          const x = tx * cellPx,
+            y = (h - 1 - ty) * cellPx;
           c.fillStyle = groundStyle(c, patterns, tid, tx, ty, cellPx);
-          if (roundR > 0 && isLand(tid)) {
+          if (roundR > 0) {
             const same = (nx, ny) => tileAt(nx, ny) === tid;
             traceRoundedCell(c, x, y, cellPx, cellPx, same(tx - 1, ty), same(tx + 1, ty), same(tx, ty + 1), same(tx, ty - 1), roundR);
             c.fill();
@@ -1507,8 +1555,9 @@
 
       const spr = getSprite(ent.prefab);
       const hasIcon = Boolean(spr && spr.complete && spr.naturalWidth > 0);
-      const iconSz = Math.max(24, Math.min(54, rPx * 2.4));
-      const visualR = hasIcon ? iconSz * 0.48 : Math.max(6, rPx * 0.9);
+      const entWorldSpan = Math.max(2.1, (ent.phys_radius || 0.5) * 3.1);
+      const iconSz = Math.max(26, Math.min(240, entWorldSpan * state.cam.scale));
+      const visualR = hasIcon ? iconSz * 0.44 : Math.max(6, rPx * 0.9);
       if (hasIcon) {
         // Render clean transparent Klei sprite directly on the terrain with soft ground drop-shadow.
         ctx.save();
@@ -1606,8 +1655,8 @@
     if (hasFinitePos(p)) {
       const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
       const pr = Math.max(6, (p.phys_radius || 0.5) * state.cam.scale);
-      const pIconSz = Math.max(28, Math.min(46, pr * 2.7));
-      const pVisR = pIconSz * 0.48;
+      const pIconSz = Math.max(30, Math.min(240, Math.max(2.5, (p.phys_radius || 0.5) * 4.4) * state.cam.scale));
+      const pVisR = pIconSz * 0.44;
 
       // 16-ray clearance fan.
       if (showRays && !rl?.clr8?.length && p.clr_rays && p.clr_rays.length > 0) {

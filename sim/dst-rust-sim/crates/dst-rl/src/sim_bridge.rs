@@ -2378,7 +2378,7 @@ pub(crate) fn decision(
             })).collect();
 
     let pending: Vec<_> = queue.pending().map(|q| {
-        let eta = q.deliver_tick - tick;
+        let eta = q.deliver_tick.saturating_sub(tick);
         json!({
             "rpc":q.rpc.rpc_name(), "deliver_tick":q.deliver_tick,
             "eta_ticks":eta, "eta_ms":eta as f64 * 1000.0/30.0,
@@ -2573,15 +2573,27 @@ where
         let row = telemetry
             .as_ref()
             .map(|_| decision(&rpc_queue, steps_run - 1, cur_tick, &obs, action));
-        if world.staged_replay.is_some() {
-            sim.set_next_frame_extras(frame_extras(&obs, action)?);
-        }
+        let step_extras = if world.staged_replay.is_some() {
+            Some(frame_extras(&obs, action)?)
+        } else {
+            None
+        };
         for rpc in rpcs {
             rpc_queue.enqueue(cur_tick, rpc);
             rpcs_enqueued += 1;
         }
 
         for sub_tick in 1..=ticks_per_step {
+            if let Some(extras) = &step_extras {
+                if sub_tick == 1 {
+                    sim.set_next_frame_extras(extras.clone());
+                } else {
+                    sim.set_next_frame_extras(dst_sim::replay_bridge::FrameReplayExtras {
+                        ent_slots: extras.ent_slots.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
             let t = sim.tick();
             due_buf.clear();
             rpc_queue.drain_due(t, &mut due_buf);
@@ -7199,5 +7211,74 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
         assert!(during_busy.recipes.iter().all(|r| !r.can_build));
         assert_eq!(during_busy.masks.craft_mask, [0u8; NATIVE_V1_MAX_REC_SLOTS]);
         assert_eq!(during_busy.masks.verb_mask[crate::latency::NativeVerb::Craft as usize], 0);
+    }
+
+    #[test]
+    fn f019_native_trial_aligns_telemetry_ticks_and_preserves_slots_across_subticks() {
+        let Some(scripts_zip) = find_scripts_zip() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("dst_f019_trial_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let replay = root.join("trial.dstreplay");
+        let mut world = spawn_native_sim_world(
+            NativeScenario::SpiderCombat,
+            &scripts_zip,
+            None,
+            false,
+            42,
+            Some(replay.clone()),
+        )
+        .unwrap();
+        world.enable_telemetry(NativeScenario::SpiderCombat).unwrap();
+        let summary = run_native_sim_trial(
+            world,
+            crate::latency::LatencyConfig::default(),
+            42,
+            3,
+            2,
+            TaskConditioning::default(),
+            |_obs| crate::latency::NativeAction::move_only(0),
+        )
+        .unwrap();
+        assert_eq!(summary.steps_run, 3);
+
+        // Verify replay frames 1..=6 all carry matching entity slots on both sub-ticks of every decision.
+        let mut reader = dst_replay::ReplayReader::open(&replay).unwrap();
+        assert_eq!(reader.tick_range(), Some((1, 6)));
+        for step_idx in 0..3u32 {
+            let f_a = reader.frame_at(1 + step_idx * 2).unwrap();
+            let f_b = reader.frame_at(2 + step_idx * 2).unwrap();
+            let slots_a: Vec<_> = f_a
+                .entities
+                .iter()
+                .filter_map(|e| Some((e.guid, e.slot?)))
+                .collect();
+            let slots_b: Vec<_> = f_b
+                .entities
+                .iter()
+                .filter_map(|e| Some((e.guid, e.slot?)))
+                .collect();
+            assert!(!slots_a.is_empty(), "step {step_idx} frame 1 must have slotted entities");
+            assert_eq!(
+                slots_a, slots_b,
+                "step {step_idx} sub-tick 2 must preserve exact decision entity slots"
+            );
+        }
+
+        // Verify telemetry rows start at tick 1, 3, 5 (aligned with recorded frames) and match recording_id.
+        let side = std::fs::read_to_string(replay.with_extension("rl.jsonl")).unwrap();
+        let mut lines = side.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(
+            header["recording_id"].as_str(),
+            reader.meta().recording_id.as_deref()
+        );
+        let ticks: Vec<u64> = lines
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["tick"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ticks, vec![0, 2, 4]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -27,6 +27,39 @@ fn reject_link(path: &Path) -> Result<(), KtexError> {
 }
 
 fn output_dir(path: &Path) -> Result<(), KtexError> {
+    // Reject symlinked destination or symlinked deepest existing ancestor (including any relative
+    // path prefixes like `.local` when `.local/textures` does not yet exist) without tripping on
+    // OS root symlinks such as macOS `/var -> /private/var`.
+    if path.is_relative() {
+        let mut prefix = PathBuf::new();
+        for comp in path.components() {
+            prefix.push(comp);
+            reject_link(&prefix)?;
+        }
+    } else {
+        for anc in path.ancestors() {
+            if anc.as_os_str().is_empty() {
+                break;
+            }
+            match anc.symlink_metadata() {
+                Ok(meta) => {
+                    if meta.is_symlink() {
+                        return Err(KtexError::Malformed(format!(
+                            "symlink refused: {}",
+                            anc.display()
+                        )));
+                    }
+                    // Stop at the first existing real directory ancestor (and also verify the
+                    // immediate parent of `path` itself when `path` already exists).
+                    if anc != path {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
     reject_link(path)?;
     fs::create_dir_all(path)?;
     reject_link(path)
@@ -76,6 +109,7 @@ struct ExtractionBudget {
     bytes: u64,
     elements: u64,
     pixels: u64,
+    crop_pixels: u64,
     sprites: u64,
 }
 
@@ -86,6 +120,7 @@ impl Default for ExtractionBudget {
             bytes: 256 * 1024 * 1024,
             elements: 16_384,
             pixels: 128 * 1024 * 1024,
+            crop_pixels: 128 * 1024 * 1024,
             sprites: 12_000,
         }
     }
@@ -830,6 +865,12 @@ fn extract_sprites(
             .trim_end_matches(".png")
             .replace(['/', '\\', ' '], "_");
         validate_stem(&stem)?;
+        let crop_w = u64::from(x1 - x0);
+        let crop_h = u64::from(y1 - y0);
+        let crop_area = crop_w
+            .checked_mul(crop_h)
+            .ok_or_else(|| KtexError::Malformed("sprite crop pixel overflow".into()))?;
+        charge(&mut budget.crop_pixels, crop_area, "cropped pixels")?;
         charge(&mut budget.sprites, 1, "sprites")?;
         let filename = format!("{stem}.png");
         let mut sprite = img.crop(x0, y0, x1, y1);
@@ -1086,6 +1127,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         let mut tex_paths: Vec<PathBuf> = fs::read_dir(&tiles_dir)?
             .filter_map(|e| e.ok().map(|d| d.path()))
             .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tex"))
+            .take(budget.sprites as usize + 1)
             .collect();
         tex_paths.sort();
 

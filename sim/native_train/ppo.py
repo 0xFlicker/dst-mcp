@@ -276,10 +276,12 @@ class RolloutCollector:
             self.batch = (new_obs, new_ids, new_masks)
             if dones.any():
                 outcomes = self.pool.outcomes
+                if cfg.real_lua and outcomes is None:
+                    raise RuntimeError("real_lua training requires authoritative pool.outcomes")
                 for i in np.flatnonzero(dones):
-                    outcome = (decode_terminal_outcome(int(outcomes[i])) if outcomes is not None
+                    outcome = (decode_terminal_outcome(int(outcomes[i])) if cfg.real_lua or outcomes is not None
                                else episode_outcome(self.specs[i], self.lengths[i], rewards[i],
-                                                    real_lua=cfg.real_lua, pool_options=cfg.pool_options))
+                                                    real_lua=False, pool_options=cfg.pool_options))
                     completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], outcome))
                     self.returns[i] = self.lengths[i] = 0
                     self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
@@ -409,6 +411,15 @@ def _train(cfg, pool):
     effective_shard = resolve_effective_shard(cfg.shard, cfg.pool_options)
     if pool.num_envs != cfg.num_envs:
         raise ValueError("pool and PPO num_envs disagree")
+    if cfg.real_lua and pool.outcomes is None:
+        raise RuntimeError("real_lua training requires authoritative pool.outcomes")
+    pool_shards = {spec.shard for spec in pool.scenarios}
+    if effective_shard != "all" and pool_shards - {effective_shard}:
+        raise ValueError(
+            f"supplied pool scenarios ({sorted(pool_shards)}) conflict with shard {effective_shard!r}"
+        )
+    if effective_shard == "all" and len(pool_shards) == 1:
+        effective_shard = next(iter(pool_shards))
     device = resolve_device(cfg.device)
     torch.manual_seed(cfg.seed)
     model = DstNativeV1ActorCritic(cfg.model).to(device)

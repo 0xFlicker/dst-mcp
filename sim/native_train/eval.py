@@ -47,14 +47,19 @@ def resolve_effective_shard(shard: str, pool_options: Mapping | None) -> str:
         if shard not in ("all", selected):
             raise ValueError(f"pool shard {selected!r} conflicts with shard {shard!r}")
         shard = selected
+    mix = opts.get("scenario_mix") or ()
     required = set()
-    for name in opts.get("scenario_mix") or ():
+    for name in mix:
         if name.startswith(("cv_", "surv_caves_", "boss_")) or name in ("caves_survival", "ancient_guardian"):
             required.add("caves")
         elif name.startswith(("ow_", "surv_overworld_")) or name in ("overworld_survival", "spider_combat"):
             required.add("overworld")
     if shard != "all" and required - {shard}:
         raise ValueError(f"scenario_mix conflicts with shard {shard!r}")
+    if shard == "all" and mix and not required:
+        raise ValueError(
+            "cross-shard-only scenario_mix requires explicit shard ('overworld' or 'caves')"
+        )
     return next(iter(required)) if len(required) == 1 else shard
 
 
@@ -281,6 +286,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             raise ValueError("non-finite validation transition")
         next_hp, next_armor, next_food = _vitals(next_obs)
         outcomes = pool.outcomes
+        if real_lua and outcomes is None:
+            raise RuntimeError("real_lua evaluation requires authoritative pool.outcomes")
         for i in np.flatnonzero(active):
             ep = episodes[i]
             ep["return"] += float(rewards[i])
@@ -293,8 +300,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 ))
             if dones[i]:
                 active[i] = False
-                ep["outcome"] = (decode_terminal_outcome(int(outcomes[i])) if outcomes is not None
-                                 else episode_outcome(specs[i], t + 1, rewards[i], real_lua=real_lua,
+                ep["outcome"] = (decode_terminal_outcome(int(outcomes[i])) if real_lua or outcomes is not None
+                                 else episode_outcome(specs[i], t + 1, rewards[i], real_lua=False,
                                                       pool_options=pool_options))
                 ep["won"] = ep["outcome"] in ("survived", "victory")
             else:

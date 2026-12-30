@@ -318,6 +318,11 @@ class DstNativePool(_NonCopyable):
         object.__setattr__(self, "_priv", owner.privileged(n))
         outcomes_ptr = getattr(lib, "dst_pool_outcomes_ptr", None)
         ptr = outcomes_ptr(owner.ptr) if outcomes_ptr is not None else None
+        if config.real_lua and not ptr:
+            raise RuntimeError(
+                "real_lua pool requires dst_pool_outcomes_ptr in libdst_rl; "
+                "rebuild sim/dst-rust-sim release library"
+            )
         object.__setattr__(self, "_outcomes", owner.view(ptr, n, 1, np.uint8).reshape(n) if ptr else None)
         object.__setattr__(self, "_rewards", np.empty(n, dtype=np.float32))
         object.__setattr__(self, "_dones", np.empty(n, dtype=np.uint8))

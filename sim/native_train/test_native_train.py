@@ -90,7 +90,9 @@ class AbiTests(unittest.TestCase):
             return lib.dst_pool_create(2, 2, 22)
         lib.dst_pool_create_with_config = Mock(side_effect=create)
         raw = (ct.c_float * (2 * PRIV_OBS))()
+        out_buf = (ct.c_uint8 * 2)()
         lib.dst_pool_priv_ptr = Mock(return_value=ct.cast(raw, ct.POINTER(ct.c_float)))
+        lib.dst_pool_outcomes_ptr = Mock(return_value=ct.addressof(out_buf))
         def spec(out):
             ct.cast(out, ct.POINTER(env.DstPoolPrivSpec))[0] = env.DstPoolPrivSpec(1, 16, 32, 16, 528)
             return 0
@@ -148,14 +150,32 @@ class AbiTests(unittest.TestCase):
             setattr(core, "dst_pool_" + name, getattr(lib, "dst_pool_" + name))
         # Exercise the optional real-only constructor even when the installed
         # library also exports the higher-priority JSON constructor.
+        outcomes_buf = (ct.c_uint8 * 1)(0)
         real_only = SimpleNamespace(
-            **vars(core), dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create)
+            **vars(core),
+            dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
+            dst_pool_outcomes_ptr=Mock(return_value=ct.addressof(outcomes_buf)),
         )
         with patch.object(ct, "CDLL", return_value=real_only):
             with DstNativePool(real_lua=True) as pool:
-                self.assertIsNone(pool.outcomes)
+                self.assertIsNotNone(pool.outcomes)
                 pool.step(np.zeros((1, 4), np.uint8))
             real_only.dst_pool_create_real_lua.assert_called_once_with(1, 1, 42)
+        real_no_outcomes = SimpleNamespace(
+            **vars(core),
+            dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
+        )
+        with patch.object(ct, "CDLL", return_value=real_no_outcomes):
+            with self.assertRaisesRegex(RuntimeError, "dst_pool_outcomes_ptr"):
+                DstNativePool(real_lua=True)
+        real_null_outcomes = SimpleNamespace(
+            **vars(core),
+            dst_pool_create_real_lua=Mock(side_effect=core.dst_pool_create),
+            dst_pool_outcomes_ptr=Mock(return_value=None),
+        )
+        with patch.object(ct, "CDLL", return_value=real_null_outcomes):
+            with self.assertRaisesRegex(RuntimeError, "dst_pool_outcomes_ptr"):
+                DstNativePool(real_lua=True)
         with patch.object(ct, "CDLL", return_value=core):
             with self.assertRaisesRegex(RuntimeError, "real Lua"):
                 DstNativePool(real_lua=True)
@@ -611,12 +631,19 @@ class TrainingTests(unittest.TestCase):
             for shard, opts in [("overworld", {"shard": "caves"}), ("all", {"shard": "bad"}),
                                 ("overworld", {"scenario_mix": ["cv_depthworm_wave", "ancient_guardian"]}),
                                 ("caves", {"scenario_mix": ["ow_tallbird_night", "overworld_survival"]}),
-                                ("all", {"shard": "caves", "scenario_mix": ["spider_combat"]})]:
+                                ("all", {"shard": "caves", "scenario_mix": ["spider_combat"]}),
+                                ("all", {"scenario_mix": ["lc_wanted_loot_scavenge"]})]:
                 with self.subTest(shard=shard, opts=opts), self.assertRaisesRegex(ValueError, "shard"):
                     train_ppo(PPOConfig(real_lua=True, shard=shard, pool_options=opts))
                 with self.assertRaisesRegex(ValueError, "shard"):
                     validation_configs(shard, 1, 1000000, True, opts)
             create.assert_not_called()
+        with MultiScenarioPool.for_shard("overworld", 2) as ow_pool:
+            with self.assertRaisesRegex(ValueError, "conflict with shard"):
+                train_ppo(PPOConfig(shard="caves", num_envs=2, total_steps=4, rollout_len=2,
+                                    bptt_len=2, num_minibatches=1, ppo_epochs=1, eval_steps=1,
+                                    eval_episodes=1, device="cpu", out_dir=self.root, model=SMALL),
+                          pool=ow_pool)
         configs = validation_configs("all", 1, 1000000, True,
                                      {"scenario_mix": ["boss_ancient_guardian", "lc_wanted_loot_scavenge"]})
         self.assertEqual([c.spec.shard for c in configs], ["caves", "caves"])
@@ -626,10 +653,12 @@ class TrainingTests(unittest.TestCase):
                         num_envs=2, total_steps=4, rollout_len=2, bptt_len=2, num_minibatches=1,
                         ppo_epochs=1, eval_steps=1, eval_episodes=1, device="cpu", out_dir=self.root, model=SMALL)
         lib = ct.CDLL(str(library_path()))
+        outcomes_buf = (ct.c_uint8 * 4)(4, 4, 4, 4)
         def create(raw):
             opts = json.loads(raw)
             return lib.dst_pool_create(opts["num_envs"], opts["scenario"], opts["seed"])
         lib.dst_pool_create_with_config = Mock(side_effect=create)
+        lib.dst_pool_outcomes_ptr = Mock(return_value=ct.addressof(outcomes_buf))
         with patch.object(ct, "CDLL", return_value=lib), contextlib.redirect_stdout(io.StringIO()):
             train_ppo(cfg)
             checkpoint = self.root / "latest.pt"
@@ -876,7 +905,7 @@ class EvaluationTests(unittest.TestCase):
         with DstNativePool(num_envs=1, scenario=0) as native:
             batch = native.reset()
         batch[0][0, 44] = 1
-        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None)
+        pool = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=np.array([4], np.uint8))
         pool.reset.return_value = batch
         pool.step.return_value = (*batch, np.array([-.101]), np.array([1]))
         episodes, _ = _evaluate_batch(DstNativeV1ActorCritic(SMALL), pool, np.array([1000000]),
@@ -887,6 +916,15 @@ class EvaluationTests(unittest.TestCase):
         cfg = PPOConfig(num_envs=1, real_lua=True, pool_options=options)
         RolloutCollector(pool, DstNativeV1ActorCritic(SMALL), cfg, cur).collect(1)
         self.assertEqual(cur.scenarios[config.spec.name].win, 0.)
+        # Missing outcomes on real_lua must fail fast instead of falling back to reward heuristics.
+        no_out = Mock(scenarios=[config.spec], num_envs=1, priv_obs=None, outcomes=None)
+        no_out.reset.return_value = batch
+        no_out.step.return_value = (*batch, np.array([-.101]), np.array([1]))
+        with self.assertRaisesRegex(RuntimeError, "pool.outcomes"):
+            _evaluate_batch(DstNativeV1ActorCritic(SMALL), no_out, np.array([1000000]),
+                            1, None, None, options, True)
+        with self.assertRaisesRegex(RuntimeError, "pool.outcomes"):
+            RolloutCollector(no_out, DstNativeV1ActorCritic(SMALL), cfg, Curriculum(42)).collect(1)
 
     def test_authoritative_grading_before_lane_reset(self):
         model = DstNativeV1ActorCritic(SMALL)

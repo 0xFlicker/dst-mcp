@@ -1754,6 +1754,116 @@ mod tests {
     }
 
     #[test]
+    fn first_frame_slot_recovery_handles_preceding_tick_without_500() {
+        // Reproduces F-026: telemetry starts at tick 0 while replay frames begin at tick 1.
+        let root = unique_tmp("f026_tick0");
+        std::fs::create_dir_all(&root).unwrap();
+        let replay = root.join("trial.dstreplay");
+        let meta = ReplayMetadata {
+            recording_id: Some("rec-f026".into()),
+            ..Default::default()
+        };
+        let mut w = ReplayWriter::create(&replay, meta, ReplayStaticWorld::default()).unwrap();
+        let mut f1 = ReplayFrame {
+            tick: 1,
+            sim_t: 1.0 / 30.0,
+            ..Default::default()
+        };
+        f1.entities.push(EntitySnap {
+            guid: Guid(42),
+            prefab: "spider".into(),
+            slot: None,
+            ..Default::default()
+        });
+        f1.entities.push(EntitySnap {
+            guid: Guid(99),
+            prefab: "evergreen".into(),
+            slot: None,
+            ..Default::default()
+        });
+        w.push_frame(&f1).unwrap();
+        w.finish().unwrap();
+
+        let side = replay.with_extension("rl.jsonl");
+        let header = serde_json::json!({
+            "type": "header",
+            "schema": "dst_native_v1_telemetry",
+            "version": 1,
+            "recording_id": "rec-f026"
+        });
+        let row0 = serde_json::json!({
+            "type": "step",
+            "step": 0,
+            "tick": 0,
+            "entities_obs": [{"guid": 42, "slot": 0}]
+        });
+        std::fs::write(&side, format!("{header}\n{row0}\n")).unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: replay,
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        })
+        .unwrap();
+        let (st, body) = dispatch_get(&srv, "/api/frame?tick=1", "127.0.0.1");
+        assert_eq!(st, 200, "unexpected error: {}", String::from_utf8_lossy(&body));
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["frame"]["entities"][0]["slot"], 0);
+        assert!(json["frame"]["entities"][1]["slot"].is_null());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_rejects_symlinked_ancestor_with_missing_child() {
+        use std::os::unix::fs::symlink;
+        let root = unique_tmp("linked_ancestor");
+        let src = root.join("data");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(src.join("levels/tiles")).unwrap();
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(
+            src.join("levels/tiles/grass.tex"),
+            build_synthetic_ktex(KtexPixelFormat::Dxt5, 4, 4, &[0; 16]),
+        )
+        .unwrap();
+        let linked_parent = root.join("linked_local");
+        symlink(&outside, &linked_parent).unwrap();
+        let missing_child = linked_parent.join("textures");
+        assert!(extract_dst_assets(&src, &missing_child).is_err());
+        assert!(!outside.join("textures").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn overlapping_sprite_crops_hit_cumulative_pixel_budget() {
+        let root = unique_tmp("crop_budget");
+        let src = root.join("data");
+        let images = src.join("images");
+        std::fs::create_dir_all(&images).unwrap();
+        // 2048x2048 DXT5 texture (4 MiB pixels, 4 MiB compressed -> fits inside decode & byte limits),
+        // referenced by 40 overlapping full-frame elements (160M cropped pixels > 128M crop budget).
+        let payload = vec![0u8; (2048 / 4) * (2048 / 4) * 16];
+        std::fs::write(
+            images.join("big.tex"),
+            build_synthetic_ktex(KtexPixelFormat::Dxt5, 2048, 2048, &payload),
+        )
+        .unwrap();
+        let mut xml = String::from(r#"<Atlas><Texture filename="big.tex" /><Elements>"#);
+        for i in 0..40 {
+            xml.push_str(&format!(
+                r#"<Element name="s{i}.tex" u1="0" u2="1" v1="0" v2="1" />"#
+            ));
+        }
+        xml.push_str("</Elements></Atlas>");
+        std::fs::write(images.join("inventoryimages1.xml"), xml).unwrap();
+        let err = extract_dst_assets(&src, &root.join("out")).unwrap_err();
+        assert!(err.to_string().contains("cropped pixels"), "{err}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn viewer_html_eliminates_slot_flicker_and_wires_arena_turf_and_icons() {
         let html = include_str!("web/index.html");
         assert!(html.contains("const entSlot = ent.slot ?? obs?.slot ?? null;"));
@@ -1762,6 +1872,8 @@ mod tests {
         assert!(html.contains("traceRoundedCell"));
         assert!(html.contains("destination-out"));
         assert!(html.contains("id=\"optSlots\""));
+        assert!(html.contains("id=\"optRays\">Rays"));
+        assert!(html.contains("baseLandTid"));
         assert!(html.contains("liveGuids.has(ob.id)"));
     }
 }
