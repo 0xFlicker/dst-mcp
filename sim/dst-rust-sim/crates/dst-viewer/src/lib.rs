@@ -1706,12 +1706,62 @@ mod tests {
     }
 
     #[test]
+    fn scrapbook_card_background_stripping_preserves_ink_and_non_cards() {
+        // 48x48 synthetic scrapbook card: dark brown outer frame, warm parchment interior,
+        // and a black-outlined purple mob in the center.
+        let (w, h) = (48usize, 48usize);
+        let mut data = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                let px = if x < 4 || x >= w - 4 || y < 4 || y >= h - 4 {
+                    [58, 42, 24, 255] // wooden card border
+                } else if (16..32).contains(&x) && (16..32).contains(&y) {
+                    if x == 16 || x == 31 || y == 16 || y == 31 {
+                        [12, 12, 14, 255] // black ink outline
+                    } else {
+                        [130, 80, 175, 255] // mob interior color
+                    }
+                } else {
+                    [214, 182, 134, 255] // warm parchment background
+                };
+                data[i..i + 4].copy_from_slice(&px);
+            }
+        }
+        let mut card = RgbaImage {
+            width: w as u32,
+            height: h as u32,
+            data,
+        };
+        ktex::strip_scrapbook_card_bg(&mut card);
+        // Frame & parchment corners must be transparent.
+        assert_eq!(card.data[3], 0);
+        assert_eq!(card.data[(8 * w + 8) * 4 + 3], 0);
+        // Ink outline and mob center must remain opaque.
+        assert_eq!(card.data[(16 * w + 24) * 4 + 3], 255);
+        assert_eq!(card.data[(24 * w + 24) * 4 + 3], 255);
+
+        // Non-card transparent cutout (like avatar_wilson) must remain untouched.
+        let mut cutout = RgbaImage {
+            width: 48,
+            height: 48,
+            data: vec![0u8; 48 * 48 * 4],
+        };
+        let mid = (24 * 48 + 24) * 4;
+        cutout.data[mid..mid + 4].copy_from_slice(&[214, 182, 134, 255]);
+        ktex::strip_scrapbook_card_bg(&mut cutout);
+        assert_eq!(cutout.data[mid + 3], 255);
+    }
+
+    #[test]
     fn viewer_html_eliminates_slot_flicker_and_wires_arena_turf_and_icons() {
         let html = include_str!("web/index.html");
         assert!(html.contains("const entSlot = ent.slot ?? obs?.slot ?? null;"));
         assert!(html.contains("avatar_wilson"));
-        assert!(html.contains("manifest.entities"));
-        assert!(html.contains("coarseTile(wx, wz)"));
+        assert!(html.contains("minimap[key] || inventory[key] || entities[key]"));
+        assert!(html.contains("traceRoundedCell"));
+        assert!(html.contains("destination-out"));
+        assert!(html.contains("id=\"optSlots\""));
         assert!(html.contains("liveGuids.has(ob.id)"));
     }
 }

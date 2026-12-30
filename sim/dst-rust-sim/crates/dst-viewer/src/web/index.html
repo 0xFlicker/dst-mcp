@@ -246,7 +246,8 @@
     <label class="toggle"><input type="checkbox" id="optTiles" checked>Tiles</label>
     <label class="toggle"><input type="checkbox" id="optFog" checked>Fog</label>
     <label class="toggle"><input type="checkbox" id="optRoads" checked>Roads</label>
-    <label class="toggle"><input type="checkbox" id="optCapsules" checked>Capsules</label>
+    <label class="toggle"><input type="checkbox" id="optCapsules">Capsules</label>
+    <label class="toggle"><input type="checkbox" id="optSlots">Slots</label>
     <label class="toggle"><input type="checkbox" id="optRays" checked>Rays</label>
     <label class="toggle"><input type="checkbox" id="optLights" checked>Lights</label>
     <label class="toggle"><input type="checkbox" id="optCreep" checked>Creep</label>
@@ -568,6 +569,42 @@
     return pattern;
   }
 
+  // Trace one grid cell with DST-style organic rounded outer corners whenever two adjacent
+  // orthogonal neighbors are absent.
+  function traceRoundedCell(ctx, x, y, w, h, hasL, hasR, hasU, hasD, r) {
+    const rTL = !hasL && !hasU ? r : 0;
+    const rTR = !hasR && !hasU ? r : 0;
+    const rBR = !hasR && !hasD ? r : 0;
+    const rBL = !hasL && !hasD ? r : 0;
+    ctx.beginPath();
+    ctx.moveTo(x + rTL, y);
+    ctx.lineTo(x + w - rTR, y);
+    if (rTR) ctx.quadraticCurveTo(x + w, y, x + w, y + rTR);
+    ctx.lineTo(x + w, y + h - rBR);
+    if (rBR) ctx.quadraticCurveTo(x + w, y + h, x + w - rBR, y + h);
+    ctx.lineTo(x + rBL, y + h);
+    if (rBL) ctx.quadraticCurveTo(x, y + h, x, y + h - rBL);
+    ctx.lineTo(x, y + rTL);
+    if (rTL) ctx.quadraticCurveTo(x, y, x + rTL, y);
+    ctx.closePath();
+  }
+
+  // Fill smooth concave inner-corner fillets in an empty cell touching two orthogonal filled cells.
+  function fillConcaveFillets(ctx, x, y, w, h, hasL, hasR, hasU, hasD, r) {
+    const fillet = (cx, cy, ax, ay, bx, by) => {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(ax, ay);
+      ctx.quadraticCurveTo(cx, cy, bx, by);
+      ctx.closePath();
+      ctx.fill();
+    };
+    if (hasL && hasU) fillet(x, y, x + r, y, x, y + r);
+    if (hasR && hasU) fillet(x + w, y, x + w - r, y, x + w, y + r);
+    if (hasR && hasD) fillet(x + w, y + h, x + w - r, y + h, x + w, y + h - r);
+    if (hasL && hasD) fillet(x, y + h, x + r, y + h, x, y + h - r);
+  }
+
   function buildStaticTerrainCache(tr, shardHint) {
     if (!tr) return;
     const off = document.createElement('canvas');
@@ -601,11 +638,11 @@
       const tilePx = Math.max(16, Math.round((ts / res) * px));
       const patterns = new Map();
 
-      // Backdrop: textured ocean on surface, deep chasm slate on caves.
+      // 1. Backdrop: textured ocean on surface, deep chasm slate on caves.
       if (isCaves) {
         c.fillStyle = '#0c1018';
         c.fillRect(0, 0, off.width, off.height);
-        c.strokeStyle = 'rgba(38, 49, 72, 0.32)';
+        c.strokeStyle = 'rgba(38, 49, 72, 0.28)';
         c.lineWidth = 1;
         const step = Math.max(12, px * 2);
         c.beginPath();
@@ -621,57 +658,162 @@
         c.fillRect(0, 0, off.width, off.height);
       }
 
+      // 2. Build organic DST-rounded land silhouette (rounded outer corners + concave inner fillets).
+      const landMask = document.createElement('canvas');
+      landMask.width = off.width;
+      landMask.height = off.height;
+      const mc = landMask.getContext('2d');
+      const cornerR = px * 0.48;
+      const filletR = px * 0.38;
+      mc.fillStyle = '#ffffff';
+      for (let z = 0; z < rows; z++) {
+        for (let x = 0; x < cols; x++) {
+          const u = x * px,
+            v = (rows - 1 - z) * px;
+          const l = pass(x - 1, z),
+            r = pass(x + 1, z),
+            up = pass(x, z + 1),
+            dn = pass(x, z - 1);
+          if (pass(x, z)) {
+            traceRoundedCell(mc, u, v, px, px, l, r, up, dn, cornerR);
+            mc.fill();
+          } else {
+            fillConcaveFillets(mc, u, v, px, px, l, r, up, dn, filletR);
+          }
+        }
+      }
+
+      // 3. Soft shoreline / chasm rim halo underneath the clipped organic terrain.
+      const rimCanvas = document.createElement('canvas');
+      rimCanvas.width = off.width;
+      rimCanvas.height = off.height;
+      const rc = rimCanvas.getContext('2d');
+      rc.fillStyle = isCaves ? '#c7b084' : '#dfc792';
+      const rimPx = Math.max(2, Math.round(px * 0.16));
+      for (const [ox, oy] of [
+        [-rimPx, 0],
+        [rimPx, 0],
+        [0, -rimPx],
+        [0, rimPx],
+        [-rimPx, -rimPx],
+        [rimPx, -rimPx],
+        [-rimPx, rimPx],
+        [rimPx, rimPx],
+      ]) {
+        rc.drawImage(landMask, ox, oy);
+      }
+      rc.globalCompositeOperation = 'source-in';
+      rc.fillRect(0, 0, off.width, off.height);
+      c.save();
+      c.shadowColor = 'rgba(0, 0, 0, 0.72)';
+      c.shadowBlur = Math.max(4, px * 0.45);
+      c.drawImage(rimCanvas, 0, 0);
+      c.restore();
+
+      // 4. Paint biome ground turf with rounded turf corners, clipped strictly to the organic land mask.
+      const turfCanvas = document.createElement('canvas');
+      turfCanvas.width = off.width;
+      turfCanvas.height = off.height;
+      const tc = turfCanvas.getContext('2d');
+      const tcPatterns = new Map();
       const hasCoarse = tr.width > 0 && tr.height > 0 && tr.tiles && tr.tiles.length >= tr.width * tr.height;
       const halfW = hasCoarse ? (tr.width * ts) / 2 : 0;
       const halfH = hasCoarse ? (tr.height * ts) / 2 : 0;
       const defaultTid = isCaves ? 13 : 6;
-      const coarseTile = (wx, wz) => {
-        if (!hasCoarse) return defaultTid;
-        const tx = Math.floor((wx + halfW) / ts);
-        const ty = Math.floor((wz + halfH) / ts);
-        if (tx < 0 || tx >= tr.width || ty < 0 || ty >= tr.height) return defaultTid;
+      const coarseAt = (tx, ty) => {
+        if (!hasCoarse || tx < 0 || tx >= tr.width || ty < 0 || ty >= tr.height) return defaultTid;
         const tid = tr.tiles[ty * tr.width + tx];
         if (!tid || tid === 1 || tid >= 200) return defaultTid;
         return tid;
       };
-
-      for (let z = 0; z < rows; z++)
-        for (let x = 0; x < cols; x++) {
-          if (!pass(x, z)) continue;
-          const u = x * px,
-            v = (rows - 1 - z) * px;
-          const wx = ag.origin_x + (x + 0.5) * res;
-          const wz = ag.origin_z + (z + 0.5) * res;
-          const tid = road(x, z) ? 2 : coarseTile(wx, wz);
-          c.fillStyle = groundStyle(c, patterns, tid, Math.floor(wx / ts), Math.floor(wz / ts), tilePx);
-          c.fillRect(u, v, px, px);
-          if (!ground.has(tid) && !road(x, z)) {
-            const alt = (Math.floor((x * res) / 4) + Math.floor((z * res) / 4)) % 2;
-            if (alt) {
-              c.fillStyle = 'rgba(255, 255, 255, 0.045)';
-              c.fillRect(u, v, px, px);
-            }
-          }
-          // High-contrast chasm / shoreline rim along impassable boundaries.
-          const rim = Math.max(2, Math.round(px * 0.18));
-          c.fillStyle = isCaves ? '#d4be92' : '#e6cf9b';
-          if (!pass(x - 1, z)) c.fillRect(u, v, rim, px);
-          if (!pass(x + 1, z)) c.fillRect(u + px - rim, v, rim, px);
-          if (!pass(x, z + 1)) c.fillRect(u, v, px, rim);
-          if (!pass(x, z - 1)) c.fillRect(u, v + px - rim, px, rim);
-          if (web(x, z)) {
-            c.fillStyle = 'rgba(220, 232, 255, 0.22)';
-            c.fillRect(u, v, px, px);
-            c.strokeStyle = 'rgba(235, 242, 255, 0.62)';
-            c.lineWidth = 1;
-            c.beginPath();
-            c.moveTo(u, v);
-            c.lineTo(u + px, v + px);
-            c.moveTo(u + px, v);
-            c.lineTo(u, v + px);
-            c.stroke();
+      // Fill base turf across the island first so rounded biome transitions reveal natural neighbor ground.
+      const counts = new Map();
+      if (hasCoarse) {
+        for (let ty = 0; ty < tr.height; ty++) {
+          for (let tx = 0; tx < tr.width; tx++) {
+            const tid = coarseAt(tx, ty);
+            counts.set(tid, (counts.get(tid) || 0) + 1);
           }
         }
+      }
+      let baseTid = defaultTid, bestCount = -1;
+      for (const [tid, n] of counts) {
+        if (n > bestCount) { bestCount = n; baseTid = tid; }
+      }
+      tc.fillStyle = groundStyle(tc, tcPatterns, baseTid, 0, 0, tilePx);
+      tc.fillRect(0, 0, off.width, off.height);
+      if (hasCoarse) {
+        const biomeR = tilePx * 0.36;
+        for (let ty = 0; ty < tr.height; ty++) {
+          for (let tx = 0; tx < tr.width; tx++) {
+            const tid = coarseAt(tx, ty);
+            if (tid === baseTid) continue;
+            const wx0 = tx * ts - halfW;
+            const wz1 = (ty + 1) * ts - halfH;
+            const sx = ((wx0 - ag.origin_x) / res) * px;
+            const sy = off.height - ((wz1 - ag.origin_z) / res) * px;
+            const same = (nx, ny) => coarseAt(nx, ny) === tid;
+            tc.fillStyle = groundStyle(tc, tcPatterns, tid, tx, ty, tilePx);
+            traceRoundedCell(tc, sx, sy, tilePx, tilePx, same(tx - 1, ty), same(tx + 1, ty), same(tx, ty + 1), same(tx, ty - 1), biomeR);
+            tc.fill();
+          }
+        }
+      }
+
+      // 5. Paint organic rounded cobblestone road overlay.
+      const roadStyle = groundStyle(tc, tcPatterns, 2, 0, 0, tilePx);
+      tc.fillStyle = roadStyle;
+      for (let z = 0; z < rows; z++) {
+        for (let x = 0; x < cols; x++) {
+          const u = x * px,
+            v = (rows - 1 - z) * px;
+          const l = road(x - 1, z),
+            r = road(x + 1, z),
+            up = road(x, z + 1),
+            dn = road(x, z - 1);
+          if (road(x, z)) {
+            traceRoundedCell(tc, u, v, px, px, l, r, up, dn, cornerR);
+            tc.fill();
+          } else {
+            fillConcaveFillets(tc, u, v, px, px, l, r, up, dn, filletR);
+          }
+        }
+      }
+
+      // 6. Paint rounded silk web overlay.
+      for (let z = 0; z < rows; z++) {
+        for (let x = 0; x < cols; x++) {
+          if (!web(x, z)) continue;
+          const u = x * px,
+            v = (rows - 1 - z) * px;
+          traceRoundedCell(
+            tc,
+            u,
+            v,
+            px,
+            px,
+            web(x - 1, z),
+            web(x + 1, z),
+            web(x, z + 1),
+            web(x, z - 1),
+            px * 0.45
+          );
+          tc.fillStyle = 'rgba(225, 234, 250, 0.24)';
+          tc.fill();
+          tc.strokeStyle = 'rgba(235, 242, 255, 0.45)';
+          tc.lineWidth = 1;
+          tc.beginPath();
+          tc.moveTo(u + 1, v + 1);
+          tc.lineTo(u + px - 1, v + px - 1);
+          tc.moveTo(u + px - 1, v + 1);
+          tc.lineTo(u + 1, v + px - 1);
+          tc.stroke();
+        }
+      }
+
+      tc.globalCompositeOperation = 'destination-in';
+      tc.drawImage(landMask, 0, 0);
+      c.drawImage(turfCanvas, 0, 0);
     } else if (tr.width > 0 && tr.height > 0 && tr.tiles && tr.tiles.length > 0) {
       const w = tr.width,
         h = tr.height,
@@ -689,11 +831,25 @@
         pxPerUnit: cellPx / ts,
       };
       const patterns = new Map();
+      const tileAt = (tx, ty) => (tx >= 0 && tx < w && ty >= 0 && ty < h ? tr.tiles[ty * w + tx] : 1);
+      const isLand = (tid) => tid && tid !== 1 && tid < 200;
+      const roundR = cellPx >= 6 ? cellPx * 0.36 : 0;
+      // Paint water / void base first, then organic rounded land turfs.
+      c.fillStyle = groundStyle(c, patterns, 201, 0, 0, cellPx);
+      c.fillRect(0, 0, off.width, off.height);
       for (let ty = 0; ty < h; ty++) {
         for (let tx = 0; tx < w; tx++) {
           const tid = tr.tiles[ty * w + tx];
+          const x = tx * cellPx,
+            y = (h - 1 - ty) * cellPx;
           c.fillStyle = groundStyle(c, patterns, tid, tx, ty, cellPx);
-          c.fillRect(tx * cellPx, (h - 1 - ty) * cellPx, cellPx, cellPx);
+          if (roundR > 0 && isLand(tid)) {
+            const same = (nx, ny) => tileAt(nx, ny) === tid;
+            traceRoundedCell(c, x, y, cellPx, cellPx, same(tx - 1, ty), same(tx + 1, ty), same(tx, ty + 1), same(tx, ty - 1), roundR);
+            c.fill();
+          } else {
+            c.fillRect(x, y, cellPx, cellPx);
+          }
         }
       }
     } else {
@@ -786,23 +942,28 @@
     pillar_cave_rock: ['stalagmite', 'basalt'],
     flower_cave_double: ['flower_cave'],
     flower_cave_triple: ['flower_cave'],
+    mushtree_tall: ['mushroom_tree', 'mushtree_tall'],
+    mushtree_medium: ['mushroom_tree_med', 'mushroom_tree', 'mushtree_medium'],
+    mushtree_small: ['mushroom_tree_small', 'mushroom_tree', 'mushtree_small'],
   };
 
   function resolveSpritePath(prefab, isGhost = false) {
     if (!state.manifest.available || !prefab) return null;
-    const candidates = [];
-    if (prefab === 'wilson') {
-      candidates.push(isGhost ? 'avatar_ghost_wilson' : 'avatar_wilson', 'avatar_wilson');
-    }
-    candidates.push(prefab);
-    if (SPRITE_ALIASES[prefab]) candidates.push(...SPRITE_ALIASES[prefab]);
-    const stripped = prefab.replace(/_(tall|normal|short|burnt|stump|full|med|low|2|3)$/, '');
-    if (stripped && stripped !== prefab) candidates.push(stripped);
     const entities = state.manifest.entities || {};
     const minimap = state.manifest.minimap || {};
     const inventory = state.manifest.inventory || {};
+    if (prefab === 'wilson' || prefab === 'player') {
+      const avatarKey = isGhost ? 'avatar_ghost_wilson' : 'avatar_wilson';
+      if (entities[avatarKey]) return entities[avatarKey];
+      if (entities.avatar_wilson) return entities.avatar_wilson;
+    }
+    const candidates = [prefab];
+    if (SPRITE_ALIASES[prefab]) candidates.push(...SPRITE_ALIASES[prefab]);
+    const stripped = prefab.replace(/_(tall|normal|short|burnt|stump|full|med|low|2|3)$/, '');
+    if (stripped && stripped !== prefab) candidates.push(stripped);
+    // Prefer native transparent cutouts (minimap -> inventory) before scrapbook entity sprites.
     for (const key of candidates) {
-      const rel = entities[key] || minimap[key] || inventory[key];
+      const rel = minimap[key] || inventory[key] || entities[key];
       if (rel) return rel;
     }
     return null;
@@ -1244,16 +1405,42 @@
 
     if (!frame) return;
 
-    // Layer 2: Lights & Darkness tint.
-    if (showLights) {
-      if (!$('optFullbright').checked && frame.world_env?.phase === 'night') {
-        ctx.fillStyle = 'rgba(8, 16, 38, 0.22)';
-        ctx.fillRect(0, 0, w, h);
+    const meta=isDiffPane?state.meta.diff_meta:state.meta.meta;
+    const side=isDiffPane?state.latestFrameData.diff_rl_telemetry:state.latestFrameData.rl_telemetry;
+    const rl=action(frame,side);
+    const showSlots = $('optSlots')?.checked;
+    const player=hasFinitePos(frame.player)?worldToScreen(canvas,frame.player.pos.x,frame.player.pos.z):null;
+    const isCavesShard = (meta?.shard || state.meta?.meta?.shard) === 'caves';
+    const phaseName = frame.world_env?.phase || 'day';
+
+    // Layer 2: Purely subtractive ambient darkness mask (lack of light darkens; light never blows out).
+    let ambientDark = 0;
+    if (showLights && !$('optFullbright').checked) {
+      if (phaseName === 'night') ambientDark = 0.58;
+      else if (phaseName === 'dusk') ambientDark = isCavesShard ? 0.40 : 0.24;
+      else if (isCavesShard) ambientDark = 0.26;
+    }
+    if (ambientDark > 0) {
+      if (!state.lightCanvas) state.lightCanvas = document.createElement('canvas');
+      const lc = state.lightCanvas;
+      if (lc.width !== w || lc.height !== h) {
+        lc.width = w;
+        lc.height = h;
       }
+      const lctx = lc.getContext('2d');
+      lctx.globalCompositeOperation = 'source-over';
+      lctx.clearRect(0, 0, w, h);
+      lctx.fillStyle = phaseName === 'night'
+        ? `rgba(6, 10, 24, ${ambientDark})`
+        : isCavesShard
+          ? `rgba(8, 12, 22, ${ambientDark})`
+          : `rgba(14, 18, 36, ${ambientDark})`;
+      lctx.fillRect(0, 0, w, h);
+      lctx.globalCompositeOperation = 'destination-out';
       const allLights = [...(frame.lights || [])];
       if (tr && tr.static_lights) {
         for (const sl of tr.static_lights) {
-          allLights.push({ x: sl.x, z: sl.z, radius: sl.radius, colour: [1.0, 0.88, 0.55] });
+          allLights.push({ x: sl.x, z: sl.z, radius: sl.radius });
         }
       }
       for (const l of allLights) {
@@ -1262,23 +1449,21 @@
             || typeof l.z !== 'number' || !Number.isFinite(l.z)) continue;
         const [sx, sy] = worldToScreen(canvas, l.x, l.z);
         const sr = l.radius * state.cam.scale;
-        const grad = ctx.createRadialGradient(sx, sy, 1, sx, sy, sr);
-        grad.addColorStop(0, 'rgba(255, 232, 148, 0.34)');
-        grad.addColorStop(0.65, 'rgba(255, 198, 102, 0.14)');
-        grad.addColorStop(1, 'rgba(255, 180, 80, 0)');
-        ctx.fillStyle = grad;
-        ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill();
+        const grad = lctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
+        grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+        grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.88)');
+        grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        lctx.fillStyle = grad;
+        lctx.beginPath(); lctx.arc(sx, sy, sr, 0, Math.PI * 2); lctx.fill();
       }
+      lctx.globalCompositeOperation = 'source-over';
+      ctx.drawImage(lc, 0, 0);
     }
 
-    const meta=isDiffPane?state.meta.diff_meta:state.meta.meta;
-    const side=isDiffPane?state.latestFrameData.diff_rl_telemetry:state.latestFrameData.rl_telemetry;
-    const rl=action(frame,side);
-    const player=hasFinitePos(frame.player)?worldToScreen(canvas,frame.player.pos.x,frame.player.pos.z):null;
     if ($('optTrails').checked) trails(canvas,ctx,isDiffPane);
-    if (frame.player && !(rl?.in_light ?? frame.player.in_light) && !$('optFullbright').checked) {
+    if (ambientDark > 0 && frame.player && !(rl?.in_light ?? frame.player.in_light) && !$('optFullbright').checked) {
       const vignette=ctx.createRadialGradient(w/2,h/2,0,w/2,h/2,Math.hypot(w,h)/2);
-      vignette.addColorStop(.55,'#7e000000'); vignette.addColorStop(1,'#b9112266');
+      vignette.addColorStop(.60,'#7e000000'); vignette.addColorStop(1,'#9c142448');
       ctx.fillStyle=vignette; ctx.fillRect(0,0,w,h);
     }
     // Track placed label boxes so adjacent labels never overlap without flickering on body movement.
@@ -1310,7 +1495,8 @@
       if (ent.flags & 32) ctx.globalAlpha *= 0.65;
       warnings(ctx, ent, obs, sx, sy, player, dir, badge);
       const worldSlot = rl?.verb === 7 ? rl.arg2 : [1, 2].includes(rl?.verb) ? rl.arg1 : null;
-      if (player && ((worldSlot != null && entSlot === worldSlot) || rl?.target_guid === ent.guid)) {
+      const isTargeted = Boolean(player && ((worldSlot != null && entSlot === worldSlot) || rl?.target_guid === ent.guid));
+      if (isTargeted) {
         ctx.strokeStyle = rl.verb === 7 ? '#52e5ff' : '#ffcf59';
         ctx.lineWidth = 2.5;
         ctx.beginPath();
@@ -1320,44 +1506,54 @@
       }
 
       const spr = getSprite(ent.prefab);
-      const medalR = Math.max(11, Math.min(26, rPx * 1.12));
-      if (spr && spr.complete && spr.naturalWidth > 0) {
-        // High-contrast backing medallion so dark Klei sprites pop cleanly against all turfs.
-        ctx.fillStyle = 'rgba(12, 16, 26, 0.82)';
-        ctx.beginPath();
-        ctx.arc(sx, sy, medalR, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.strokeStyle = isSelected ? '#ffffff' : col;
-        ctx.lineWidth = isSelected ? 2.6 : 1.8;
-        ctx.stroke();
-        const sz = medalR * 1.78;
+      const hasIcon = Boolean(spr && spr.complete && spr.naturalWidth > 0);
+      const iconSz = Math.max(24, Math.min(54, rPx * 2.4));
+      const visualR = hasIcon ? iconSz * 0.48 : Math.max(6, rPx * 0.9);
+      if (hasIcon) {
+        // Render clean transparent Klei sprite directly on the terrain with soft ground drop-shadow.
         ctx.save();
-        ctx.beginPath();
-        ctx.arc(sx, sy, medalR - 1, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.drawImage(spr, sx - sz / 2, sy - sz / 2, sz, sz);
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+        ctx.shadowBlur = 5;
+        ctx.shadowOffsetY = 2;
+        ctx.drawImage(spr, sx - iconSz / 2, sy - iconSz / 2, iconSz, iconSz);
         ctx.restore();
+        if (isSelected) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.arc(sx, sy, visualR + 2, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (showCapsules) {
+          ctx.strokeStyle = col;
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       } else {
-        ctx.fillStyle = 'rgba(12, 16, 26, 0.75)';
+        ctx.fillStyle = 'rgba(12, 16, 26, 0.72)';
         ctx.beginPath();
         ctx.arc(sx, sy, Math.max(7, rPx * 0.95), 0, Math.PI * 2);
         ctx.fill();
         shape(ctx, family(ent), sx, sy, Math.max(5.5, rPx * 0.82), col, Math.atan2(-dir[1], dir[0]));
+        if (showCapsules || isSelected) {
+          ctx.strokeStyle = isSelected ? '#ffffff' : col;
+          ctx.lineWidth = isSelected ? 2.4 : 1.4;
+          ctx.beginPath();
+          ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
-      if (showCapsules && (rPx > medalR + 1 || !(spr && spr.complete && spr.naturalWidth > 0))) {
-        ctx.strokeStyle = isSelected ? '#ffffff' : col;
-        ctx.lineWidth = isSelected ? 2.4 : 1.4;
+      const tickR = Math.max(rPx, visualR);
+      if (!hasIcon || showCapsules || badge) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.5;
         ctx.beginPath();
-        ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
+        ctx.moveTo(sx + dir[0] * (tickR - 2), sy - dir[1] * (tickR - 2));
+        ctx.lineTo(sx + dir[0] * (tickR + 5), sy - dir[1] * (tickR + 5));
         ctx.stroke();
       }
-      const tickR = Math.max(rPx, spr && spr.complete && spr.naturalWidth > 0 ? medalR : rPx);
-      ctx.strokeStyle = '#ffffff';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(sx + dir[0] * (tickR - 2), sy - dir[1] * (tickR - 2));
-      ctx.lineTo(sx + dir[0] * (tickR + 5), sy - dir[1] * (tickR + 5));
-      ctx.stroke();
       if (badge) {
         const color = badge === 'REC' ? '#64ddbb' : badge === 'PRE' ? '#ffc655' : '#ff7b7b';
         arc(ctx, sx, sy, tickR + 3, obs?.anim_progress ?? ent.sg_elapsed, color);
@@ -1370,7 +1566,7 @@
         ctx.fillText(badge, sx, sy - tickR - 14);
         ctx.textAlign = 'left';
       }
-      if (entSlot != null) {
+      if (entSlot != null && (showSlots || isSelected || isTargeted)) {
         ctx.fillStyle = 'rgba(16, 22, 34, 0.9)';
         ctx.fillRect(sx - 11, sy + tickR + 3, 23, 12);
         ctx.font = 'bold 10px monospace';
@@ -1385,7 +1581,7 @@
         const tw = ctx.measureText(label).width;
         const lx = sx + tickR + 5;
         if (isSelected || reserve(lx - 2, sy - 12, tw + 6, 13)) {
-          ctx.fillStyle = 'rgba(10, 14, 22, 0.84)';
+          ctx.fillStyle = 'rgba(10, 14, 22, 0.82)';
           ctx.fillRect(lx - 2, sy - 12, tw + 5, 13);
           ctx.fillStyle = '#f3ede0';
           ctx.fillText(label, lx, sy - 2);
@@ -1396,7 +1592,7 @@
       if (showEvalHp && ent.hp !== null && ent.hp !== undefined) {
         const maxHp = ent.hp_max || Math.max(ent.hp, 100);
         const frac = Math.max(0, Math.min(1, ent.hp / maxHp));
-        const bw = Math.max(26, tickR * 1.8);
+        const bw = Math.max(26, tickR * 1.6);
         ctx.fillStyle = 'rgba(0,0,0,0.85)';
         ctx.fillRect(sx - bw / 2, sy - tickR - 8, bw, 5);
         ctx.fillStyle = '#ff5b56';
@@ -1410,7 +1606,8 @@
     if (hasFinitePos(p)) {
       const [px, py] = worldToScreen(canvas, p.pos.x, p.pos.z);
       const pr = Math.max(6, (p.phys_radius || 0.5) * state.cam.scale);
-      const pMedalR = Math.max(13, Math.min(24, pr * 1.25));
+      const pIconSz = Math.max(28, Math.min(46, pr * 2.7));
+      const pVisR = pIconSz * 0.48;
 
       // 16-ray clearance fan.
       if (showRays && !rl?.clr8?.length && p.clr_rays && p.clr_rays.length > 0) {
@@ -1447,42 +1644,47 @@
       }
 
       const wSpr = getSprite(p.prefab || 'wilson', Boolean(p.flags & (1 << 7)));
-      ctx.fillStyle = wSpr && wSpr.complete && wSpr.naturalWidth > 0 ? 'rgba(242, 228, 198, 0.94)' : 'rgba(18, 22, 34, 0.9)';
-      ctx.beginPath(); ctx.arc(px, py, pMedalR, 0, Math.PI * 2); ctx.fill();
-      if (wSpr && wSpr.complete && wSpr.naturalWidth > 0) {
-        const sz = pMedalR * 1.95;
+      const hasWilsonIcon = Boolean(wSpr && wSpr.complete && wSpr.naturalWidth > 0);
+      if (hasWilsonIcon) {
         ctx.save();
-        ctx.beginPath(); ctx.arc(px, py, pMedalR - 1.5, 0, Math.PI * 2); ctx.clip();
-        ctx.drawImage(wSpr, px - sz / 2, py - sz / 2, sz, sz);
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.72)';
+        ctx.shadowBlur = 6;
+        ctx.shadowOffsetY = 2;
+        ctx.drawImage(wSpr, px - pIconSz / 2, py - pIconSz / 2, pIconSz, pIconSz);
         ctx.restore();
+        if (state.selectedGuid === p.guid) {
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath(); ctx.arc(px, py, pVisR + 2, 0, Math.PI * 2); ctx.stroke();
+        }
+        if (showCapsules) {
+          ctx.strokeStyle = '#ffd166';
+          ctx.lineWidth = 1.6;
+          ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.stroke();
+        }
       } else {
         ctx.fillStyle = '#f5d484';
-        ctx.beginPath(); ctx.arc(px, py, Math.max(5, pMedalR * 0.78), 0, Math.PI * 2); ctx.fill();
-      }
-      ctx.strokeStyle = state.selectedGuid === p.guid ? '#ffffff' : '#ffd166';
-      ctx.lineWidth = 2.6;
-      ctx.beginPath(); ctx.arc(px, py, pMedalR, 0, Math.PI * 2); ctx.stroke();
-      if (showCapsules && pr > pMedalR + 1) {
-        ctx.strokeStyle = '#d4a652';
-        ctx.lineWidth = 1.6;
+        ctx.beginPath(); ctx.arc(px, py, Math.max(5, pr * 0.8), 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = state.selectedGuid === p.guid ? '#ffffff' : '#ffd166';
+        ctx.lineWidth = 2.2;
         ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.stroke();
       }
-      policyOverlay(canvas,ctx,p,rl,px,py,pMedalR);
+      policyOverlay(canvas,ctx,p,rl,px,py,hasWilsonIcon ? pVisR : pr);
       const [dx,dz] = facing(p,meta);
       ctx.strokeStyle = '#ffd166';
-      ctx.lineWidth = 2.4;
+      ctx.lineWidth = 2.2;
       ctx.beginPath();
-      ctx.moveTo(px + dx * (pMedalR - 1), py - dz * (pMedalR - 1));
-      ctx.lineTo(px + dx * (pMedalR + 8), py - dz * (pMedalR + 8));
+      ctx.moveTo(px + dx * (pVisR - 1), py - dz * (pVisR - 1));
+      ctx.lineTo(px + dx * (pVisR + 7), py - dz * (pVisR + 7));
       ctx.stroke();
 
       ctx.font = 'bold 10.5px ui-monospace, monospace';
       const pLabel = `${p.prefab} [${p.anim}:${p.anim_frame}]`;
       const ptw = ctx.measureText(pLabel).width;
-      ctx.fillStyle = 'rgba(12, 16, 26, 0.88)';
-      ctx.fillRect(px + pMedalR + 4, py - 8, ptw + 6, 14);
+      ctx.fillStyle = 'rgba(12, 16, 26, 0.86)';
+      ctx.fillRect(px + pVisR + 4, py - 8, ptw + 6, 14);
       ctx.fillStyle = '#ffe9a8';
-      ctx.fillText(pLabel, px + pMedalR + 7, py + 3);
+      ctx.fillText(pLabel, px + pVisR + 7, py + 3);
     }
 
     // Layer 4: Ghost Diff Overlay (cyan translucent candidate + Δpos error vectors).
@@ -2318,7 +2520,7 @@
     });
 
     // Toggles re-render immediately (and re-fetch fog / MapUNet for current tick when re-enabled!).
-    ['optTiles','optRoads','optCapsules','optRays','optLights','optCreep','optEvalHp','optFollow','optTopology','optFullbright','optTrails'].forEach((id) => {
+    ['optTiles','optRoads','optCapsules','optSlots','optRays','optLights','optCreep','optEvalHp','optFollow','optTopology','optFullbright','optTrails'].forEach((id) => {
       $(id).addEventListener('change', () => renderFrame());
     });
     $('optTrails').onchange=()=>{if ($('optTrails').checked) loadTrailHistory(state.tick);};

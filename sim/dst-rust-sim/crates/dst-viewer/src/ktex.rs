@@ -667,6 +667,122 @@ fn parse_atlas(xml: &str, budget: &mut ExtractionBudget) -> Result<AtlasXml, Kte
 
 /// Extracts all sub-sprites in an atlas XML + decoded texture image into `out_subdir`,
 /// returning a map of logical sprite name -> relative asset path.
+/// Removes the fixed dark wood frame and uniform warm parchment backdrop from Klei's
+/// `scrapbook_icons*.tex` portrait cards while preserving thick black ink outlines and mob art.
+/// Non-card sprites (avatars, inventory cutouts, minimap icons, synthetic fixtures) are untouched.
+pub(crate) fn strip_scrapbook_card_bg(img: &mut RgbaImage) {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    if w < 32 || h < 32 {
+        return;
+    }
+    let px = |data: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * w + x) * 4;
+        [data[i], data[i + 1], data[i + 2], data[i + 3]]
+    };
+    let border = ((w.min(h) * 9) / 100).max(5).min(w / 4).min(h / 4);
+    let border_b = (border + 2).min(h / 4);
+    let is_parchment = |p: [u8; 4]| -> bool {
+        if p[3] < 160 {
+            return false;
+        }
+        let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+        let lum = (r * 3 + g * 6 + b) / 10;
+        r >= 125 && g >= 92 && b >= 52 && r >= g && g >= b && (r - b) >= 14 && (r - b) <= 105 && lum >= 105
+    };
+
+    // Confirm this sprite actually carries a framed parchment card before modifying pixels.
+    let probe_pts = [
+        (border + 1, border + 1),
+        (w - 2 - border, border + 1),
+        (border + 1, h - 2 - border_b),
+        (w - 2 - border, h - 2 - border_b),
+    ];
+    let card_corners = probe_pts
+        .iter()
+        .filter(|&&(x, y)| is_parchment(px(&img.data, x, y)))
+        .count();
+    if card_corners < 2 || px(&img.data, 1, 1)[3] < 200 {
+        return;
+    }
+
+    // 1. Clear the outer square wooden card frame (including the bottom hairline).
+    let mut visited = vec![false; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if x < border || x >= w - border || y < border || y >= h - border_b {
+                let idx = y * w + x;
+                visited[idx] = true;
+                img.data[idx * 4 + 3] = 0;
+            }
+        }
+    }
+
+    // 2. Flood-fill parchment background inward from the inner border ring, stopping at ink lines.
+    let mut queue = std::collections::VecDeque::new();
+    for x in border..(w - border) {
+        for y in [border, h - 1 - border_b] {
+            let idx = y * w + x;
+            if !visited[idx] && is_parchment(px(&img.data, x, y)) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in border..(h - border_b) {
+        for x in [border, w - 1 - border] {
+            let idx = y * w + x;
+            if !visited[idx] && is_parchment(px(&img.data, x, y)) {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        img.data[(y * w + x) * 4 + 3] = 0;
+        for (nx, ny) in [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ] {
+            if nx < border || nx >= w - border || ny < border || ny >= h - border_b {
+                continue;
+            }
+            let nidx = ny * w + nx;
+            if !visited[nidx] && is_parchment(px(&img.data, nx, ny)) {
+                visited[nidx] = true;
+                queue.push_back((nx, ny));
+            }
+        }
+    }
+
+    // 3. Soften 1px warm parchment anti-alias fringe bordering cleared pixels without touching ink.
+    let mut fringe = Vec::new();
+    for y in border..(h - border_b) {
+        for x in border..(w - border) {
+            let idx = y * w + x;
+            if visited[idx] {
+                continue;
+            }
+            let p = px(&img.data, x, y);
+            let (r, g, b) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            let warm_edge = p[3] > 0 && r >= 95 && g >= 70 && b >= 40 && r >= g && g >= b && (r - b) >= 12;
+            if warm_edge
+                && [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)]
+                    .iter()
+                    .any(|&(nx, ny)| visited[ny * w + nx])
+            {
+                fringe.push(idx);
+            }
+        }
+    }
+    for idx in fringe {
+        img.data[idx * 4 + 3] /= 3;
+    }
+}
+
 pub fn extract_atlas_sprites(
     img: &RgbaImage,
     atlas: &AtlasXml,
@@ -678,6 +794,7 @@ pub fn extract_atlas_sprites(
         atlas,
         out_root,
         subdir,
+        false,
         &mut ExtractionBudget::default(),
     )
 }
@@ -687,6 +804,7 @@ fn extract_sprites(
     atlas: &AtlasXml,
     out_root: &Path,
     subdir: &str,
+    strip_card_bg: bool,
     budget: &mut ExtractionBudget,
 ) -> Result<BTreeMap<String, String>, KtexError> {
     validate_stem(subdir)?;
@@ -714,7 +832,10 @@ fn extract_sprites(
         validate_stem(&stem)?;
         charge(&mut budget.sprites, 1, "sprites")?;
         let filename = format!("{stem}.png");
-        let sprite = img.crop(x0, y0, x1, y1);
+        let mut sprite = img.crop(x0, y0, x1, y1);
+        if strip_card_bg {
+            strip_scrapbook_card_bg(&mut sprite);
+        }
         sprite.write_png(&dir.join(&filename))?;
         map.insert(stem, format!("{subdir}/{filename}"));
     }
@@ -771,6 +892,7 @@ fn extract_atlas_group_from_zip(
     out_root: &Path,
     subdir: &str,
     mip_level: usize,
+    strip_card_bg: bool,
     budget: &mut ExtractionBudget,
 ) -> Result<BTreeMap<String, String>, KtexError> {
     let mut combined = BTreeMap::new();
@@ -817,7 +939,8 @@ fn extract_atlas_group_from_zip(
         let chosen_mip = mip_level.min(hdr.mips.len().saturating_sub(1));
         budget.pixels(hdr.mips[chosen_mip])?;
         if let Ok(img) = decode_ktex(&tex_bytes, chosen_mip) {
-            let extracted = extract_sprites(&img, &atlas, out_root, subdir, budget)?;
+            let extracted =
+                extract_sprites(&img, &atlas, out_root, subdir, strip_card_bg, budget)?;
             combined.extend(extracted);
         }
     }
@@ -888,6 +1011,7 @@ fn extract_atlas_group(
     out_root: &Path,
     subdir: &str,
     mip_level: usize,
+    strip_card_bg: bool,
     budget: &mut ExtractionBudget,
 ) -> Result<BTreeMap<String, String>, KtexError> {
     let mut combined = BTreeMap::new();
@@ -928,7 +1052,7 @@ fn extract_atlas_group(
         let chosen_mip = mip_level.min(hdr.mips.len().saturating_sub(1));
         budget.pixels(hdr.mips[chosen_mip])?;
         let img = decode_ktex(&tex_bytes, chosen_mip)?;
-        let extracted = extract_sprites(&img, &atlas, out_root, subdir, budget)?;
+        let extracted = extract_sprites(&img, &atlas, out_root, subdir, strip_card_bg, budget)?;
         combined.extend(extracted);
     }
     Ok(combined)
@@ -1031,6 +1155,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         out_dir,
         "minimap",
         0,
+        false,
         &mut budget,
     )?;
 
@@ -1043,6 +1168,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             out_dir,
             "inventory",
             0,
+            false,
             &mut budget,
         )?);
         manifest.entities.extend(extract_atlas_group_from_zip(
@@ -1051,6 +1177,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             out_dir,
             "entities",
             0,
+            true,
             &mut budget,
         )?);
         manifest.entities.extend(extract_atlas_group_from_zip(
@@ -1059,6 +1186,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
             out_dir,
             "entities",
             0,
+            false,
             &mut budget,
         )?);
     }
@@ -1070,6 +1198,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         out_dir,
         "inventory",
         0,
+        false,
         &mut budget,
     )?);
     manifest.entities.extend(extract_atlas_group(
@@ -1078,6 +1207,7 @@ pub fn extract_dst_assets(dst_dir: &Path, out_dir: &Path) -> Result<AssetManifes
         out_dir,
         "entities",
         0,
+        true,
         &mut budget,
     )?);
 
