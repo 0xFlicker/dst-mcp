@@ -1093,10 +1093,15 @@ impl EpisodePlan {
                 plan.mobs = vec![MobPlan::hostile("merm").with_dist(8.0)];
             }
             OwS1TentacleSolo => {
+                // Tentacle stays submerged with `invisible` tag until targeted within
+                // `TENTACLE_ATTACK_DIST` (4u) and keeps aggro within `TENTACLE_STOPATTACK_DIST` (6u).
+                // Spawning hostile at 4.8u triggers `newcombattarget -> taunt` immediately
+                // outside whip range so Wilson sees an emerged, attackable tentacle without
+                // taking unfair tick-0 hits.
                 tier = KitTier::T2MidSurface;
                 plan.mode = TaskMode::TargetMobs;
                 plan.hit_penalty_mult = 3.5;
-                plan.mobs = vec![MobPlan::neutral_goal("tentacle").with_dist(7.5)];
+                plan.mobs = vec![MobPlan::hostile("tentacle").with_dist(4.8)];
             }
             OwS1ClockworkSingle => {
                 tier = KitTier::T2MidSurface;

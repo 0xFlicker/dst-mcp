@@ -400,54 +400,62 @@ impl AnimCatalog {
             inner_names.sort();
             catalog.stats.anim_dynamic_zips = inner_names.len();
 
-            // Read inner zip byte buffers sequentially from the outer zip with bounded reads,
-            // then parse inner archives in parallel.
-            let mut raw_inners: Vec<(String, Vec<u8>)> = Vec::new();
-            raw_inners
-                .try_reserve_exact(inner_names.len())
-                .map_err(|_| AnimError::AllocationFailed {
-                    kind: "zip",
-                    field: "anim_dynamic_inners",
-                    count: inner_names.len(),
-                })?;
-            for inner_name in inner_names {
-                let inner_ctx = format!("{context}:{inner_name}");
-                let entry = outer.by_name(&inner_name).map_err(|source| AnimError::Zip {
-                    context: inner_ctx.clone(),
-                    source,
-                })?;
-                let declared = entry.size();
-                let buf = read_zip_entry_bounded(
-                    entry,
-                    &inner_ctx,
-                    &dyn_bundle,
-                    declared,
-                    MAX_INNER_ZIP_BYTES,
-                    Some(budget),
-                )?;
-                raw_inners.push((inner_name, buf));
-            }
-
+            // Stream inner zip archives in small bounded chunks so workers (which run with
+            // RAYON_NUM_THREADS=1) never buffer the entire decompressed anim_dynamic.zip in RAM.
             #[cfg(feature = "parallel")]
-            let dyn_results: Vec<ZipParseOutput> = {
-                use rayon::prelude::*;
-                raw_inners
-                    .into_par_iter()
+            let chunk_size = rayon::current_num_threads().clamp(1, 16);
+            #[cfg(not(feature = "parallel"))]
+            let chunk_size = 1usize;
+
+            let mut chunk: Vec<(String, Vec<u8>)> = Vec::with_capacity(chunk_size);
+            for batch in inner_names.chunks(chunk_size) {
+                chunk.clear();
+                for inner_name in batch {
+                    let inner_ctx = format!("{context}:{inner_name}");
+                    let entry = outer.by_name(inner_name).map_err(|source| AnimError::Zip {
+                        context: inner_ctx.clone(),
+                        source,
+                    })?;
+                    let declared = entry.size();
+                    let buf = read_zip_entry_bounded(
+                        entry,
+                        &inner_ctx,
+                        &dyn_bundle,
+                        declared,
+                        MAX_INNER_ZIP_BYTES,
+                        Some(budget),
+                    )?;
+                    chunk.push((inner_name.clone(), buf));
+                }
+
+                #[cfg(feature = "parallel")]
+                let dyn_results: Vec<ZipParseOutput> = if chunk.len() > 1 {
+                    use rayon::prelude::*;
+                    chunk
+                        .par_drain(..)
+                        .map(|(inner, buf)| {
+                            parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs, budget)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                } else {
+                    chunk
+                        .drain(..)
+                        .map(|(inner, buf)| {
+                            parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs, budget)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?
+                };
+                #[cfg(not(feature = "parallel"))]
+                let dyn_results: Vec<ZipParseOutput> = chunk
+                    .drain(..)
                     .map(|(inner, buf)| {
                         parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs, budget)
                     })
-                    .collect::<Result<Vec<_>, _>>()?
-            };
-            #[cfg(not(feature = "parallel"))]
-            let dyn_results: Vec<ZipParseOutput> = raw_inners
-                .into_iter()
-                .map(|(inner, buf)| {
-                    parse_nested_zip_bytes(&dyn_bundle, inner, &buf, load_frame_bbs, budget)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()?;
 
-            for item in dyn_results {
-                catalog.merge_zip_output(item);
+                for item in dyn_results {
+                    catalog.merge_zip_output(item);
+                }
             }
         }
 

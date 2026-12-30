@@ -214,6 +214,20 @@ class AttentionBlock(nn.Module):
         gate, up = self.gate_up(self.ff_norm(x.float())).chunk(2, dim=-1)
         return x + self.down(F.silu(gate) * up)
 
+    def forward_first(self, x, bias):
+        """Query-0-only final layer for PrivilegedCriticNet (mathematically identical to forward()[:, :1])."""
+        b, n, d = x.shape
+        h_dim = d // self.heads
+        nx = self.norm(x.float())
+        q = F.linear(nx[:, :1], self.qkv.weight[:d]).reshape(b, 1, self.heads, h_dim).transpose(1, 2)
+        kv = F.linear(nx, self.qkv.weight[d:]).reshape(b, n, 2, self.heads, h_dim)
+        k, v = kv.transpose(1, 3).unbind(2)
+        q, k = self.q_norm(q.float()).to(v.dtype), self.k_norm(k.float()).to(v.dtype)
+        h = F.scaled_dot_product_attention(q, k, v, attn_mask=bias[:, :, :1, :].to(v.dtype))
+        x0 = x[:, :1] + self.out(h.transpose(1, 2).reshape(b, 1, d))
+        gate, up = self.gate_up(self.ff_norm(x0.float())).chunk(2, dim=-1)
+        return x0 + self.down(F.silu(gate) * up)
+
 
 def _refresh_gru_cell_params_hook(module, _incompatible):
     module._refresh_gru_cell_params()
@@ -560,17 +574,22 @@ class PrivilegedCriticNet(_ClientTrunk):
             entity_tok = self.priv_ent(priv[:, 16:].reshape(-1, 32, 16))
             tokens = torch.cat((tokens[:, :1] + global_tok[:, None],
                                 tokens[:, 1:33] + entity_tok, tokens[:, 33:]), dim=1)
-        for block in self.layers:
+        for block in self.layers[:-1]:
             tokens = block(tokens, bias)
+        tokens = self.layers[-1].forward_first(tokens, bias)
         return self.norm(tokens.float())
 
-    def forward(self, obs, ids, priv_obs=None, hx=None, done_mask=None, *, trunk_fn=None):
+    def forward(self, obs, ids, priv_obs=None, hx=None, done_mask=None, *,
+                trunk_fn=None, return_hidden: bool = False):
         tokens = (self._encode_trunk if trunk_fn is None else trunk_fn)(obs, ids, priv_obs)
         ctx, _, next_hx = self._context_from_tokens(tokens, obs.shape[-2], hx, done_mask)
         with torch.amp.autocast(ctx.device.type, enabled=False):
             logits = self.value_head(ctx).reshape(*obs.shape[:-1], -1)
         value = self.distribution.decode(logits) if self.distribution else logits.squeeze(-1)
-        return {"value": value, "value_logits": logits, "next_hx": next_hx}
+        out = {"value": value, "value_logits": logits, "next_hx": next_hx}
+        if return_hidden:
+            out["hidden"] = ctx.reshape(*obs.shape[:-1], self.gru_dim)
+        return out
 
     def loss(self, out, returns, *, reduction="mean"):
         if self.distribution is None:

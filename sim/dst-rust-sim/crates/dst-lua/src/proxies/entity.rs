@@ -95,7 +95,7 @@ impl UserData for EntityProxy {
         );
 
         // --- Case-insensitive Tags (`LIVE_DST_MEASUREMENTS.md` #17 §4) ---
-        methods.add_method("AddTag", |_, this, tag: String| {
+        methods.add_method("AddTag", |_, this, tag: mlua::BorrowedStr| {
             let mut st = this.state.borrow_mut();
             let id = st.tags.intern(&tag);
             if let Some(rec) = st.entities.get_mut(this.guid) {
@@ -105,7 +105,7 @@ impl UserData for EntityProxy {
             Ok(())
         });
 
-        methods.add_method("RemoveTag", |_, this, tag: String| {
+        methods.add_method("RemoveTag", |_, this, tag: mlua::BorrowedStr| {
             let mut st = this.state.borrow_mut();
             if let Some(id) = st.tags.lookup(&tag) {
                 if let Some(rec) = st.entities.get_mut(this.guid) {
@@ -116,7 +116,7 @@ impl UserData for EntityProxy {
             Ok(())
         });
 
-        methods.add_method("HasTag", |_, this, tag: String| {
+        methods.add_method("HasTag", |_, this, tag: mlua::BorrowedStr| {
             let st = this.state.borrow();
             let Some(id) = st.tags.lookup(&tag) else {
                 return Ok(false);
@@ -135,15 +135,23 @@ impl UserData for EntityProxy {
             for arg in args {
                 match arg {
                     Value::String(s) => {
-                        if let Some(id) = st.tags.lookup(&s.to_string_lossy()) {
+                        let id = match s.to_str() {
+                            Ok(utf8) => st.tags.lookup(&utf8),
+                            Err(_) => st.tags.lookup(&s.to_string_lossy()),
+                        };
+                        if let Some(id) = id {
                             if rec.tags.contains(id) {
                                 return Ok(true);
                             }
                         }
                     }
                     Value::Table(tbl) => {
-                        for v in tbl.sequence_values::<String>().flatten() {
-                            if let Some(id) = st.tags.lookup(&v) {
+                        for v in tbl.sequence_values::<mlua::String>().flatten() {
+                            let id = match v.to_str() {
+                                Ok(utf8) => st.tags.lookup(&utf8),
+                                Err(_) => st.tags.lookup(&v.to_string_lossy()),
+                            };
+                            if let Some(id) = id {
                                 if rec.tags.contains(id) {
                                     return Ok(true);
                                 }
@@ -164,7 +172,11 @@ impl UserData for EntityProxy {
             for arg in args {
                 match arg {
                     Value::String(s) => {
-                        let Some(id) = st.tags.lookup(&s.to_string_lossy()) else {
+                        let id = match s.to_str() {
+                            Ok(utf8) => st.tags.lookup(&utf8),
+                            Err(_) => st.tags.lookup(&s.to_string_lossy()),
+                        };
+                        let Some(id) = id else {
                             return Ok(false);
                         };
                         if !rec.tags.contains(id) {
@@ -172,8 +184,12 @@ impl UserData for EntityProxy {
                         }
                     }
                     Value::Table(tbl) => {
-                        for v in tbl.sequence_values::<String>().flatten() {
-                            let Some(id) = st.tags.lookup(&v) else {
+                        for v in tbl.sequence_values::<mlua::String>().flatten() {
+                            let id = match v.to_str() {
+                                Ok(utf8) => st.tags.lookup(&utf8),
+                                Err(_) => st.tags.lookup(&v.to_string_lossy()),
+                            };
+                            let Some(id) = id else {
                                 return Ok(false);
                             };
                             if !rec.tags.contains(id) {

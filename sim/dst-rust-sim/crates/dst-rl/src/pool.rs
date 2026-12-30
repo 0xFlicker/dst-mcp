@@ -2291,6 +2291,14 @@ impl WorkerEnv {
     }
 
     fn step_with_rpcs(&mut self, rpcs: Vec<ClientRpc>) -> (f32, bool) {
+        self.step_with_rpcs_and_next_seed(rpcs, None)
+    }
+
+    fn step_with_rpcs_and_next_seed(
+        &mut self,
+        rpcs: Vec<ClientRpc>,
+        next_seed_override: Option<u64>,
+    ) -> (f32, bool) {
         for rpc in rpcs {
             self.rpc_queue.enqueue(self.tick, rpc);
         }
@@ -2355,11 +2363,14 @@ impl WorkerEnv {
         let done =
             combat_victory || !self.auth_player.alive || self.step_count >= self.max_episode_steps;
         if done {
-            self.episode_seq = self.episode_seq.wrapping_add(1);
-            let next_seed = self
-                .base_seed
-                .wrapping_add(self.env_index as u64)
-                .wrapping_add(self.episode_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let next_seed = if let Some(s) = next_seed_override {
+                s
+            } else {
+                self.episode_seq = self.episode_seq.wrapping_add(1);
+                self.base_seed
+                    .wrapping_add(self.env_index as u64)
+                    .wrapping_add(self.episode_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            };
             self.reset(next_seed);
         }
         self.last_step_damage = step_dmg;
@@ -2717,14 +2728,92 @@ impl SimPool {
         rewards_out: &mut [MaybeUninit<f32>],
         dones_out: &mut [MaybeUninit<u8>],
     ) -> Result<(), RlError> {
+        self.step_with_next_seeds_into_uninit(actions, None, rewards_out, dones_out)
+    }
+
+    pub fn step_with_next_seeds_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        next_seeds: Option<&[u64]>,
+        rewards_out: &mut [MaybeUninit<f32>],
+        dones_out: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
         let n = self.cfg.num_envs;
-        if actions.len() != n || rewards_out.len() != n || dones_out.len() != n {
+        if actions.len() != n
+            || rewards_out.len() != n
+            || dones_out.len() != n
+            || next_seeds.is_some_and(|s| s.len() != n)
+        {
             return Err(RlError::Pool(format!(
                 "action/output slices must all have length num_envs ({n})"
             )));
         }
 
         let planned_rpcs = self.validate_and_plan_rpcs(actions)?;
+
+        self.envs
+            .par_iter_mut()
+            .enumerate()
+            .zip(planned_rpcs.into_par_iter())
+            .zip(self.obs_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_OBS_DIM))
+            .zip(self.id_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_ID_DIM))
+            .zip(self.mask_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_MASK_DIM))
+            .zip(rewards_out.par_iter_mut())
+            .zip(dones_out.par_iter_mut())
+            .zip(self.step_damage_buf.par_iter_mut())
+            .for_each(
+                |((((((((idx, env), rpcs), obs), ids), mask_row), rew), done), dmg)| {
+                    let seed = next_seeds.map(|s| s[idx]);
+                    let (r, d) = env.step_with_rpcs_and_next_seed(rpcs, seed);
+                    rew.write(r);
+                    done.write(u8::from(d));
+                    *dmg = env.last_step_damage;
+                    env.write_encoded(obs, ids, mask_row);
+                },
+            );
+        self.refresh_priv();
+
+        Ok(())
+    }
+
+    pub fn step_masked_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        active_mask: &[u8],
+        rewards_out: &mut [MaybeUninit<f32>],
+        dones_out: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        let n = self.cfg.num_envs;
+        if actions.len() != n
+            || active_mask.len() != n
+            || rewards_out.len() != n
+            || dones_out.len() != n
+        {
+            return Err(RlError::Pool(format!(
+                "action/mask/output slices must all have length num_envs ({n})"
+            )));
+        }
+        if active_mask.iter().any(|&m| m > 1) {
+            return Err(RlError::InvalidArg("active_mask must be binary".into()));
+        }
+
+        let mut planned_rpcs: Vec<Option<Vec<ClientRpc>>> = Vec::with_capacity(n);
+        for (idx, ((env, &act), &active)) in self
+            .envs
+            .iter()
+            .zip(actions.iter())
+            .zip(active_mask.iter())
+            .enumerate()
+        {
+            if active == 0 {
+                planned_rpcs.push(None);
+            } else {
+                let rpcs = translate_native_action(&act, &env.delivered_view).map_err(|e| {
+                    RlError::InvalidArg(format!("env {idx}: illegal native action {act:?}: {e}"))
+                })?;
+                planned_rpcs.push(Some(rpcs));
+            }
+        }
 
         self.envs
             .par_iter_mut()
@@ -2736,11 +2825,17 @@ impl SimPool {
             .zip(dones_out.par_iter_mut())
             .zip(self.step_damage_buf.par_iter_mut())
             .for_each(|(((((((env, rpcs), obs), ids), mask_row), rew), done), dmg)| {
-                let (r, d) = env.step_with_rpcs(rpcs);
-                rew.write(r);
-                done.write(u8::from(d));
-                *dmg = env.last_step_damage;
-                env.write_encoded(obs, ids, mask_row);
+                if let Some(rpcs) = rpcs {
+                    let (r, d) = env.step_with_rpcs(rpcs);
+                    rew.write(r);
+                    done.write(u8::from(d));
+                    *dmg = env.last_step_damage;
+                    env.write_encoded(obs, ids, mask_row);
+                } else {
+                    rew.write(0.0);
+                    done.write(0);
+                    *dmg = 0.0;
+                }
             });
         self.refresh_priv();
 

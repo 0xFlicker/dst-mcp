@@ -153,6 +153,7 @@ pub struct PoolOptions {
     pub arena_bank_path: Option<String>,
     pub shard: Option<String>,
     pub scenario_mix: Option<Vec<String>>,
+    pub lane_scenarios: Option<Vec<String>>,
 }
 
 impl PoolOptions {
@@ -181,7 +182,8 @@ impl PoolOptions {
                 || self.data_dir.is_some()
                 || self.arena_bank_path.is_some()
                 || self.shard.is_some()
-                || self.scenario_mix.is_some())
+                || self.scenario_mix.is_some()
+                || self.lane_scenarios.is_some())
         {
             return Err(RlError::Pool(
                 "worker, asset and scenario bank options require real_lua".into(),
@@ -286,6 +288,40 @@ impl Backend {
             Self::Synthetic(pool) => pool.step_into_uninit(actions, rewards, dones),
             #[cfg(unix)]
             Self::Real(pool) => pool.step_into_uninit(actions, rewards, dones),
+        }
+    }
+
+    fn step_with_next_seeds_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        next_seeds: Option<&[u64]>,
+        rewards: &mut [MaybeUninit<f32>],
+        dones: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        match self {
+            Self::Synthetic(pool) => {
+                pool.step_with_next_seeds_into_uninit(actions, next_seeds, rewards, dones)
+            }
+            #[cfg(unix)]
+            Self::Real(pool) => {
+                pool.step_with_next_seeds_into_uninit(actions, next_seeds, rewards, dones)
+            }
+        }
+    }
+
+    fn step_masked_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        active_mask: &[u8],
+        rewards: &mut [MaybeUninit<f32>],
+        dones: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        match self {
+            Self::Synthetic(pool) => {
+                pool.step_masked_into_uninit(actions, active_mask, rewards, dones)
+            }
+            #[cfg(unix)]
+            Self::Real(pool) => pool.step_masked_into_uninit(actions, active_mask, rewards, dones),
         }
     }
 }
@@ -633,6 +669,132 @@ pub unsafe extern "C" fn dst_pool_step(
         let rewards = slice::from_raw_parts_mut(rewards_out.cast::<MaybeUninit<f32>>(), n);
         let dones = slice::from_raw_parts_mut(dones_out.cast::<MaybeUninit<u8>>(), n);
         match h.pool.step_into_uninit(actions, rewards, dones) {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+/// Steps only lanes where `active_mask_ptr[i] == 1`, leaving inactive lanes untouched and
+/// writing zero reward/done/outcome/step_damage for them. When `active_mask_ptr` is null,
+/// steps all lanes identically to [`dst_pool_step`].
+///
+/// # Safety
+/// Same handle, alignment, initialization, and non-overlap contract as [`dst_pool_step`];
+/// any non-null `active_mask_ptr` must point to `num_envs` initialized `u8` values (`0` or `1`).
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_step_masked(
+    handle: *mut DstPoolHandle,
+    actions_ptr: *const NativeAction,
+    active_mask_ptr: *const u8,
+    rewards_out: *mut f32,
+    dones_out: *mut u8,
+) -> i32 {
+    if active_mask_ptr.is_null() {
+        return dst_pool_step(handle, actions_ptr, rewards_out, dones_out);
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if !check_aligned(handle) {
+            return -1;
+        }
+        let Some(h) = handle.as_mut() else {
+            return -1;
+        };
+        let n = h.pool.num_envs();
+        let (Some(r_act), Some(r_mask), Some(r_rw), Some(r_dn)) = (
+            byte_range(actions_ptr, n),
+            byte_range(active_mask_ptr, n),
+            byte_range(rewards_out as *const f32, n),
+            byte_range(dones_out as *const u8, n),
+        ) else {
+            return -1;
+        };
+        if ranges_overlap(r_rw, r_dn)
+            || ranges_overlap(r_rw, r_act)
+            || ranges_overlap(r_dn, r_act)
+            || ranges_overlap(r_rw, r_mask)
+            || ranges_overlap(r_dn, r_mask)
+        {
+            return -1;
+        }
+        let internal = internal_pool_ranges(handle as *const DstPoolHandle, &h.pool);
+        for r in [r_act, r_mask, r_rw, r_dn] {
+            if internal.iter().any(|&ir| ranges_overlap(r, ir)) {
+                return -1;
+            }
+        }
+        let actions = slice::from_raw_parts(actions_ptr, n);
+        let active_mask = slice::from_raw_parts(active_mask_ptr, n);
+        let rewards = slice::from_raw_parts_mut(rewards_out.cast::<MaybeUninit<f32>>(), n);
+        let dones = slice::from_raw_parts_mut(dones_out.cast::<MaybeUninit<u8>>(), n);
+        match h
+            .pool
+            .step_masked_into_uninit(actions, active_mask, rewards, dones)
+        {
+            Ok(()) => 0,
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-1)
+}
+
+/// Steps all lanes, using `next_seeds_ptr[i]` directly for any lane `i` that terminates and
+/// auto-resets during this step (eliminating double-reset overhead for PLR training).
+/// When `next_seeds_ptr` is null, behaves identically to [`dst_pool_step`].
+///
+/// # Safety
+/// Same handle, alignment, initialization, and non-overlap contract as [`dst_pool_step`];
+/// any non-null `next_seeds_ptr` must be 8-byte aligned and point to `num_envs` initialized `u64`s.
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_step_with_next_seeds(
+    handle: *mut DstPoolHandle,
+    actions_ptr: *const NativeAction,
+    next_seeds_ptr: *const u64,
+    rewards_out: *mut f32,
+    dones_out: *mut u8,
+) -> i32 {
+    if next_seeds_ptr.is_null() {
+        return dst_pool_step(handle, actions_ptr, rewards_out, dones_out);
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if !check_aligned(handle) {
+            return -1;
+        }
+        let Some(h) = handle.as_mut() else {
+            return -1;
+        };
+        let n = h.pool.num_envs();
+        let (Some(r_act), Some(r_seeds), Some(r_rw), Some(r_dn)) = (
+            byte_range(actions_ptr, n),
+            byte_range(next_seeds_ptr, n),
+            byte_range(rewards_out as *const f32, n),
+            byte_range(dones_out as *const u8, n),
+        ) else {
+            return -1;
+        };
+        if ranges_overlap(r_rw, r_dn)
+            || ranges_overlap(r_rw, r_act)
+            || ranges_overlap(r_dn, r_act)
+            || ranges_overlap(r_rw, r_seeds)
+            || ranges_overlap(r_dn, r_seeds)
+        {
+            return -1;
+        }
+        let internal = internal_pool_ranges(handle as *const DstPoolHandle, &h.pool);
+        for r in [r_act, r_seeds, r_rw, r_dn] {
+            if internal.iter().any(|&ir| ranges_overlap(r, ir)) {
+                return -1;
+            }
+        }
+        let actions = slice::from_raw_parts(actions_ptr, n);
+        let next_seeds = slice::from_raw_parts(next_seeds_ptr, n);
+        let rewards = slice::from_raw_parts_mut(rewards_out.cast::<MaybeUninit<f32>>(), n);
+        let dones = slice::from_raw_parts_mut(dones_out.cast::<MaybeUninit<u8>>(), n);
+        match h
+            .pool
+            .step_with_next_seeds_into_uninit(actions, Some(next_seeds), rewards, dones)
+        {
             Ok(()) => 0,
             Err(_) => -1,
         }

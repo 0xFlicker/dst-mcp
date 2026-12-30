@@ -20,9 +20,9 @@ pub mod zero_cheat;
 pub use c_abi::{
     dst_pool_create, dst_pool_create_real_lua, dst_pool_create_with_config, dst_pool_destroy,
     dst_pool_id_ptr, dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_outcomes_ptr,
-    dst_pool_step_damage_ptr,
-    dst_pool_priv_ptr, dst_pool_priv_spec, dst_pool_reset, dst_pool_step, DstPoolHandle,
-    DstPoolObsSpec, DstPoolPrivSpec, PoolOptions,
+    dst_pool_priv_ptr, dst_pool_priv_spec, dst_pool_reset, dst_pool_step, dst_pool_step_damage_ptr,
+    dst_pool_step_masked, dst_pool_step_with_next_seeds, DstPoolHandle, DstPoolObsSpec,
+    DstPoolPrivSpec, PoolOptions,
 };
 pub use client_lua::{create_isolated_client_lua, json_to_lua};
 pub use error::RlError;

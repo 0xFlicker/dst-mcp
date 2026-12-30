@@ -1433,9 +1433,9 @@ class EvaluationTests(unittest.TestCase):
                                 compile=use_compile)
                 base = DstNativeV1ActorCritic(cfg.model).to(dev)
 
-                # 1) Warm up / capture rollout first, then verify stochastic RNG advances across
-                #    post-capture replays with identical inputs and no reseeding, and stays
-                #    strictly invariant to privileged critic observations.
+                # 1) Warm up / capture actor-only rollout first, then verify stochastic RNG
+                #    advances across post-capture replays with identical inputs and no reseeding,
+                #    and verify in-place actor weight updates take effect immediately.
                 rollout_fn = _build_rollout_step_fn(base, dev, compiled=use_compile)
                 base.eval()
                 obs0, ids0, masks0 = (x.to(dev) for x in truth_gate.adversarial_batch(4))
@@ -1449,13 +1449,13 @@ class EvaluationTests(unittest.TestCase):
                         if dev.type == "cuda":
                             torch.compiler.cudagraph_mark_step_begin()
                         with make_autocast(dev, bf16):
-                            rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
+                            rollout_fn(obs0, ids0, masks0, hx0, done0)
                     replay_graph_ids = set()
                     for _ in range(6):
                         if dev.type == "cuda":
                             torch.compiler.cudagraph_mark_step_begin()
                         with make_autocast(dev, bf16):
-                            act, lp, val, nhx, nchx = rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
+                            act, lp, nhx = rollout_fn(obs0, ids0, masks0, hx0, done0)
                         if dev.type == "cuda":
                             from torch._inductor import cudagraph_trees
                             dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -1464,44 +1464,39 @@ class EvaluationTests(unittest.TestCase):
                             self.assertEqual(type(mgr.current_node).__name__, "CUDAGraphNode")
                             replay_graph_ids.add(getattr(mgr.current_node, "id", None))
                         seen_actions.append(act.clone().cpu())
-                        self.assertTrue(torch.isfinite(lp).all() and torch.isfinite(val).all())
-                        self.assertTrue(torch.isfinite(nhx).all() and torch.isfinite(nchx).all())
+                        self.assertTrue(torch.isfinite(lp).all() and torch.isfinite(nhx).all())
                     if dev.type == "cuda":
                         self.assertEqual(len(replay_graph_ids), 1)
-                    # Zero-cheat check: perturbing priv_obs must leave actor outputs identical (same seed).
-                    torch.manual_seed(909)
-                    if dev.type == "cuda":
-                        torch.compiler.cudagraph_mark_step_begin()
+                    # Verify critic value sensitivity to priv_obs and query-0-only final layer parity.
                     with make_autocast(dev, bf16):
-                        act_a, lp_a, val_a, nhx_a, _ = rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
-                    act_a, lp_a, val_a, nhx_a = act_a.clone(), lp_a.clone(), val_a.clone(), nhx_a.clone()
-                    torch.manual_seed(909)
-                    if dev.type == "cuda":
-                        torch.compiler.cudagraph_mark_step_begin()
-                    with make_autocast(dev, bf16):
-                        act_b, lp_b, val_b, nhx_b, _ = rollout_fn(obs0, ids0, masks0, hx0, priv_b, hx0, done0)
-                    act_b, lp_b, val_b, nhx_b = act_b.clone(), lp_b.clone(), val_b.clone(), nhx_b.clone()
+                        val_a = base.critic(obs0, ids0, priv_a, hx0, done0)["value"]
+                        val_b = base.critic(obs0, ids0, priv_b, hx0, done0)["value"]
                 self.assertTrue(any(not torch.equal(seen_actions[0], a) for a in seen_actions[1:]),
                                 "compiled rollout repeated identical stochastic actions after capture")
-                torch.testing.assert_close(act_a, act_b, atol=0, rtol=0)
-                torch.testing.assert_close(lp_a, lp_b, atol=0, rtol=0)
-                torch.testing.assert_close(nhx_a, nhx_b, atol=0, rtol=0)
                 self.assertGreater((val_a - val_b).abs().max().item(), 1e-4)
 
                 # In-place weight updates (as performed by Adam) must take effect immediately on
-                # the already-compiled rollout function (including CUDA Graphs).
+                # the already-compiled actor rollout function (including CUDA Graphs).
                 with torch.no_grad():
-                    delta = torch.linspace(-0.5, 0.5, base.critic.value_head.bias.numel(), device=dev)
-                    base.critic.value_head.bias.add_(delta)
+                    torch.manual_seed(909)
                     if dev.type == "cuda":
                         torch.compiler.cudagraph_mark_step_begin()
                     with make_autocast(dev, bf16):
-                        _, _, val_updated, _, _ = rollout_fn(obs0, ids0, masks0, hx0, priv_a, hx0, done0)
-                        val_eager = base.critic(obs0, ids0, priv_a, hx0, done0)["value"]
-                    val_updated = val_updated.clone()
-                    base.critic.value_head.bias.sub_(delta)
-                torch.testing.assert_close(val_updated, val_eager, atol=1e-2 if bf16 else 1e-4, rtol=1e-2 if bf16 else 1e-4)
-                self.assertGreater((val_updated - val_a).abs().max().item(), 1e-3)
+                        _, lp_before, _ = rollout_fn(obs0, ids0, masks0, hx0, done0)
+                    lp_before = lp_before.clone()
+                    delta = torch.linspace(-0.5, 0.5, base.actor.verb_head.bias.numel(), device=dev)
+                    base.actor.verb_head.bias.add_(delta)
+                    torch.manual_seed(909)
+                    if dev.type == "cuda":
+                        torch.compiler.cudagraph_mark_step_begin()
+                    with make_autocast(dev, bf16):
+                        act_u, lp_updated, _ = rollout_fn(obs0, ids0, masks0, hx0, done0)
+                        lp_eager = base.actor(obs0, ids0, masks0, hx0, act_u.clone(), False, done0,
+                                              False, False, False)["log_prob"]
+                    lp_updated = lp_updated.clone()
+                    base.actor.verb_head.bias.sub_(delta)
+                torch.testing.assert_close(lp_updated, lp_eager, atol=1e-2 if bf16 else 1e-4, rtol=1e-2 if bf16 else 1e-4)
+                self.assertGreater((lp_updated - lp_before).abs().max().item(), 1e-3)
 
                 # load_state_dict(..., assign=True) must keep _gru_cell_params synchronized with self.gru.
                 assigned = DstNativeV1ActorCritic(cfg.model).to(dev)
@@ -1753,6 +1748,138 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
         with self.assertRaises(ValueError):
             telemetry_step(step=1, **dict(args, move_probs=np.zeros(9)))
+
+    def test_critic_query_first_matches_full_attention_and_gradients(self):
+        torch.manual_seed(17)
+        cfg = ModelConfig(d_model=32, n_layers=2, n_heads=4, gru_dim=32)
+        critic = DstNativeV1ActorCritic(cfg).critic
+        obs, ids, _ = truth_gate.adversarial_batch(4)
+        priv = torch.randn(4, PRIV_OBS)
+        # Reference: run all layers with full AttentionBlock.forward and slice token 0.
+        tokens_ref, bias_ref = critic._tokens(obs, ids)
+        g_tok = critic.priv_global(priv[:, :16])
+        e_tok = critic.priv_ent(priv[:, 16:].reshape(-1, 32, 16))
+        tokens_ref = torch.cat((tokens_ref[:, :1] + g_tok[:, None],
+                                tokens_ref[:, 1:33] + e_tok, tokens_ref[:, 33:]), dim=1)
+        for block in critic.layers:
+            tokens_ref = block(tokens_ref, bias_ref)
+        ref_out = critic.norm(tokens_ref[:, :1].float())
+        fast_out = critic._encode_trunk(obs, ids, priv)
+        self.assertEqual(fast_out.shape, (4, 1, cfg.d_model))
+        torch.testing.assert_close(fast_out, ref_out, atol=1e-5, rtol=1e-5)
+        # Gradient parity through shared qkv/out/ffn weights.
+        critic.zero_grad()
+        ref_out.square().mean().backward()
+        ref_grads = [p.grad.clone() if p.grad is not None else None for p in critic.parameters()]
+        critic.zero_grad()
+        critic._encode_trunk(obs, ids, priv).square().mean().backward()
+        for p, rg in zip(critic.parameters(), ref_grads, strict=True):
+            if rg is None:
+                self.assertIsNone(p.grad)
+            else:
+                torch.testing.assert_close(p.grad, rg, atol=1e-5, rtol=1e-5)
+
+    def test_deferred_batched_critic_matches_stepwise_critic(self):
+        torch.manual_seed(29)
+        cfg = PPOConfig(num_envs=4, rollout_len=5, bptt_len=3, num_minibatches=1,
+                        device="cpu", model=SMALL)
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=4) as pool:
+            collector = RolloutCollector(pool, model, cfg, Curriculum(42))
+            rollout = collector.collect(5)
+            # Re-run critic step-by-step on the exact collected rollout tensors + resets.
+            chx = torch.zeros(4, SMALL.gru_dim)
+            for t in range(5):
+                torch.testing.assert_close(rollout["critic_hx"][t], chx, atol=1e-5, rtol=1e-5)
+                cout = model.critic(rollout["obs"][t], rollout["ids"][t], rollout.get("priv")[t]
+                                    if "priv" in rollout else None, chx, rollout["prev_done"][t])
+                torch.testing.assert_close(rollout["values"][t], cout["value"], atol=1e-5, rtol=1e-5)
+                chx = cout["next_hx"]
+            torch.testing.assert_close(collector.critic_hx, chx, atol=1e-5, rtol=1e-5)
+            for key in ("t_fwd", "t_step", "t_reset", "t_critic"):
+                self.assertIn(key, collector.last_timings)
+                self.assertGreaterEqual(collector.last_timings[key], 0.0)
+
+    def test_step_masked_next_seeds_lane_packing_and_no_eval_telemetry(self):
+        from .env import _pack_real_lua_configs
+        # 1. Synthetic pool supports masked step & next_seeds natively.
+        with DstNativePool(num_envs=2, scenario=1, options={"max_episode_steps": 2}) as pool:
+            self.assertTrue(pool.supports_masked_step)
+            self.assertTrue(pool.supports_next_seeds)
+            obs0, _, _ = pool.reset(seeds=np.array([11, 22], dtype=np.uint64))
+            actions = np.zeros((2, 4), dtype=np.uint8)
+            obs1, _, _, rew1, done1 = pool.step(actions, active_mask=np.array([0, 1], dtype=np.uint8))
+            np.testing.assert_array_equal(obs1[0], obs0[0])
+            self.assertEqual((float(rew1[0]), int(done1[0])), (0.0, 0))
+            with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+                pool.step(actions, active_mask=np.ones(2, np.uint8), next_seeds=np.array([1, 2], np.uint64))
+            with self.assertRaisesRegex(ValueError, "binary"):
+                pool.step(actions, active_mask=np.array([2, 1], dtype=np.uint8))
+            # Step with next_seeds until lane 1 hits max_episode_steps=2 and auto-resets.
+            next_seeds = np.array([701, 702], dtype=np.uint64)
+            obs2, _, _, _, done2 = pool.step(actions, next_seeds=next_seeds)
+            self.assertEqual(int(done2[1]), 1)
+            obs_ref, _, _ = pool.reset(env_mask=np.array([0, 1], dtype=np.uint8), seeds=next_seeds)
+            np.testing.assert_array_equal(obs2[1], obs_ref[1])
+
+        # 2. _pack_real_lua_configs merges same-shard fixed-scenario configs and keeps shards separate.
+        ow_cfgs = validation_configs(
+            "overworld", 4, 1_000_000, True,
+            {"scenario_mix": ["ow_s1_spider_zero_hit", "ow_s1_tallbird", "ow_s1_beefalo"], "num_workers": 6},
+        )
+        packed = _pack_real_lua_configs(ow_cfgs, pack_workers=6)
+        self.assertEqual(len(packed), 1)
+        self.assertEqual(packed[0].num_envs, 12)
+        self.assertEqual(packed[0].options["num_workers"], 6)
+        self.assertEqual(packed[0].options["lane_scenarios"],
+                         ["ow_s1_spider_zero_hit"] * 4 + ["ow_s1_tallbird"] * 4 + ["ow_s1_beefalo"] * 4)
+        mixed_cfgs = validation_configs(
+            "all", 2, 1_000_000, True,
+            {"scenario_mix": ["ow_s1_tallbird", "ow_s1_beefalo", "cv_s1_bat_group", "cv_s1_slurper"]},
+        )
+        packed_mixed = _pack_real_lua_configs(mixed_cfgs)
+        self.assertEqual([c.spec.shard for c in packed_mixed], ["overworld", "caves"])
+        self.assertEqual([c.num_envs for c in packed_mixed], [4, 4])
+
+        # 3. eval_telemetry=False skips .rl.jsonl sidecars and logs split timers.
+        cfg = PPOConfig(shard="overworld", num_envs=2, total_steps=8, rollout_len=4, bptt_len=2,
+                        ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=3,
+                        eval_telemetry=False, device="cpu", out_dir=self.root / "fast_eval", model=SMALL)
+        with contextlib.redirect_stdout(io.StringIO()):
+            train_ppo(cfg)
+        row = json.loads((self.root / "fast_eval" / "metrics.jsonl").read_text().splitlines()[-1])
+        for key in ("t_rollout", "t_update", "t_eval", "t_fwd", "t_step", "t_reset", "t_critic"):
+            self.assertIn(key, row)
+        eval_dir = self.root / "fast_eval" / f"eval-{row['steps']:09d}"
+        self.assertTrue((eval_dir / "report.json").is_file())
+        self.assertEqual(list(eval_dir.glob("*.rl.jsonl")), [])
+
+    def test_early_kl_stops_before_critic_backward(self):
+        torch.manual_seed(73)
+        cfg = PPOConfig(num_envs=4, rollout_len=4, bptt_len=4, num_minibatches=1,
+                        grad_accum_steps=2, ppo_epochs=2, target_kl=1e-6, lr=0.05,
+                        device="cpu", model=SMALL)
+        model = DstNativeV1ActorCritic(SMALL)
+        actor_opt = torch.optim.Adam(model.actor_parameters(), lr=cfg.lr)
+        critic_opt = torch.optim.Adam(model.critic.parameters(), lr=cfg.lr)
+        with DstNativePool(num_envs=4) as pool:
+            rollout = RolloutCollector(pool, model, cfg, Curriculum(42)).collect(4)
+        # First epoch updates actor (on-policy KL=0); second epoch has KL >> 1e-6 on chunk 0
+        # and must abort BEFORE calling model.critic on epoch 2!
+        critic_calls = 0
+        orig_critic = model.critic.forward
+
+        def counted_critic(*args, **kwargs):
+            nonlocal critic_calls
+            critic_calls += 1
+            return orig_critic(*args, **kwargs)
+
+        with patch.object(model.critic, "forward", side_effect=counted_critic):
+            metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, 0.0, False)
+        self.assertTrue(metrics["early_stop"])
+        self.assertEqual(metrics["minibatches"], 1)
+        # Only the 2 microbatch chunks of epoch 1 ran critic; epoch 2 stopped before chunk 0 critic.
+        self.assertEqual(critic_calls, 2)
 
 
 if __name__ == "__main__":

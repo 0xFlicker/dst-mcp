@@ -187,17 +187,31 @@ def scenarios_for_shard(shard: str) -> tuple[ScenarioSpec, ...]:
 
 
 def _resolve_pool_spec(scenario: int | ScenarioSpec, real_lua: bool,
-                       options: Mapping[str, Any] | None) -> ScenarioSpec:
+                       options: Mapping[str, Any] | None, num_envs: int | None = None) -> ScenarioSpec:
     base = scenario if isinstance(scenario, ScenarioSpec) else SCENARIOS[scenario]
     opt_shard = options.get("shard") if options else None
     opt_mix = options.get("scenario_mix") if options else None
-    if not real_lua and (opt_shard is not None or opt_mix is not None):
-        raise ValueError("shard and scenario_mix pool options require real_lua=True")
+    opt_lanes = options.get("lane_scenarios") if options else None
+    if not real_lua and (opt_shard is not None or opt_mix is not None or opt_lanes is not None):
+        raise ValueError("shard, scenario_mix, and lane_scenarios pool options require real_lua=True")
     if opt_shard is not None and opt_shard not in ("overworld", "caves"):
         raise ValueError("pool shard must be overworld or caves")
+    if opt_mix is not None and opt_lanes is not None:
+        raise ValueError("scenario_mix and lane_scenarios are mutually exclusive")
     mix_names: tuple[str, ...] = ()
     required: set[str] = set()
-    if opt_mix is not None:
+    if opt_lanes is not None:
+        if isinstance(opt_lanes, (str, bytes)) or not isinstance(opt_lanes, Sequence) or not opt_lanes:
+            raise ValueError("lane_scenarios must be a non-empty sequence of scenario names")
+        if num_envs is not None and len(opt_lanes) != num_envs:
+            raise ValueError(f"lane_scenarios length ({len(opt_lanes)}) must equal num_envs ({num_envs})")
+        mix_names = tuple(opt_lanes)
+        required = {s for name in mix_names if (s := scenario_shard(name)) is not None}
+        if len(required) > 1:
+            raise ValueError("single native pool lane_scenarios cannot span both overworld and caves")
+        if opt_shard is not None and required and required != {opt_shard}:
+            raise ValueError(f"lane_scenarios conflicts with pool shard {opt_shard!r}")
+    elif opt_mix is not None:
         if isinstance(opt_mix, (str, bytes)) or not isinstance(opt_mix, Sequence) or not (1 <= len(opt_mix) <= 256):
             raise ValueError("scenario_mix must be a sequence of 1..=256 scenario names")
         mix_names = tuple(opt_mix)
@@ -257,16 +271,17 @@ class PoolConfig:
             raise ValueError("pool options must not override constructor fields")
         if self.options is not None:
             copied = dict(self.options)
-            if isinstance(copied.get("scenario_mix"), Sequence) and not isinstance(
-                copied.get("scenario_mix"), (str, bytes)
-            ):
-                copied["scenario_mix"] = list(copied["scenario_mix"])
+            for list_key in ("scenario_mix", "lane_scenarios"):
+                if isinstance(copied.get(list_key), Sequence) and not isinstance(
+                    copied.get(list_key), (str, bytes)
+                ):
+                    copied[list_key] = list(copied[list_key])
             object.__setattr__(self, "options", copied)
-        _resolve_pool_spec(self.scenario, self.real_lua, self.options)
+        _resolve_pool_spec(self.scenario, self.real_lua, self.options, self.num_envs)
 
     @property
     def spec(self) -> ScenarioSpec:
-        return _resolve_pool_spec(self.scenario, self.real_lua, self.options)
+        return _resolve_pool_spec(self.scenario, self.real_lua, self.options, self.num_envs)
 
 
 def library_path(override: str | Path | None = None) -> Path:
@@ -304,6 +319,11 @@ def _bind(lib: ct.CDLL) -> None:
         "dst_pool_outcomes_ptr": ([handle], ct.c_void_p),
         "dst_pool_step_damage_ptr": ([handle], floats),
         "dst_pool_priv_ptr": ([handle], floats),
+        "dst_pool_step_masked": ([handle, ct.POINTER(NativeAction), byte, floats, byte], ct.c_int32),
+        "dst_pool_step_with_next_seeds": (
+            [handle, ct.POINTER(NativeAction), ct.POINTER(ct.c_uint64), floats, byte],
+            ct.c_int32,
+        ),
     }
     for name, signature in optional.items():
         if getattr(lib, name, None) is not None:
@@ -448,7 +468,8 @@ class DstNativePool(_NonCopyable):
     Consume before the next step/reset. Never read borrowed data concurrently
     with a native write. The handle stays alive until the last borrow expires.
     """
-    __slots__ = ("_owner", "_config", "_views", "_priv", "_outcomes", "_step_damage", "_rewards", "_dones", "_lock")
+    __slots__ = ("_owner", "_config", "_lane_scenarios", "_views", "_priv", "_outcomes",
+                 "_step_damage", "_rewards", "_dones", "_lock")
     OVERWORLD_SURVIVAL, SPIDER_COMBAT, CAVES_SURVIVAL, ANCIENT_GUARDIAN = range(4)
 
     def __init__(self, lib_path: str | Path | None = None, num_envs: int = 1,
@@ -467,9 +488,19 @@ class DstNativePool(_NonCopyable):
             owner.view(lib.dst_pool_id_ptr(owner.ptr), n, IDS, np.uint32),
             owner.view(lib.dst_pool_mask_ptr(owner.ptr), n, MASKS, np.uint8),
         )
+        lane_names = (config.options or {}).get("lane_scenarios")
+        if lane_names is not None:
+            base = config.spec
+            lane_specs = tuple(
+                replace(base, name=name, combat=name not in SURVIVAL_SCENARIOS)
+                for name in lane_names
+            )
+        else:
+            lane_specs = (config.spec,) * n
         object.__setattr__(self, "_lock", threading.RLock())
         object.__setattr__(self, "_owner", owner)
         object.__setattr__(self, "_config", config)
+        object.__setattr__(self, "_lane_scenarios", lane_specs)
         object.__setattr__(self, "_views", views)
         object.__setattr__(self, "_priv", owner.privileged(n))
         outcomes_ptr = getattr(lib, "dst_pool_outcomes_ptr", None)
@@ -512,7 +543,19 @@ class DstNativePool(_NonCopyable):
 
     @property
     def scenarios(self) -> tuple[ScenarioSpec, ...]:
-        return (self._config.spec,) * self.num_envs
+        return self._lane_scenarios
+
+    @property
+    def supports_masked_step(self) -> bool:
+        with self._lock:
+            owner = self._owner
+            return owner is not None and hasattr(owner.lib, "dst_pool_step_masked")
+
+    @property
+    def supports_next_seeds(self) -> bool:
+        with self._lock:
+            owner = self._owner
+            return owner is not None and hasattr(owner.lib, "dst_pool_step_with_next_seeds")
 
     @property
     def spec(self) -> DstPoolObsSpec:
@@ -566,16 +609,43 @@ class DstNativePool(_NonCopyable):
                 raise RuntimeError(f"dst_pool_reset failed with code {rc}")
             return tuple(x.copy() for x in self._views) if copy else self._views
 
-    def step(self, actions_u8: np.ndarray, *, copy=True):
+    def step(self, actions_u8: np.ndarray, *, copy=True,
+             active_mask: np.ndarray | None = None, next_seeds: np.ndarray | None = None):
+        if active_mask is not None and next_seeds is not None:
+            raise ValueError("active_mask and next_seeds are mutually exclusive")
         with self._lock:
             owner = self._require_open()
             act = _buffer("actions_u8", actions_u8, (self.num_envs, 4), np.uint8)
             rewards = _buffer("rewards", self._rewards, (self.num_envs,), np.float32)
             dones = _buffer("dones", self._dones, (self.num_envs,), np.uint8)
-            rc = owner.lib.dst_pool_step(
-                owner.ptr, act.ctypes.data_as(ct.POINTER(NativeAction)),
-                rewards.ctypes.data_as(ct.POINTER(ct.c_float)), dones.ctypes.data_as(ct.POINTER(ct.c_uint8)),
-            )
+            if active_mask is not None:
+                if not hasattr(owner.lib, "dst_pool_step_masked"):
+                    raise RuntimeError("libdst_rl missing dst_pool_step_masked")
+                mask = _buffer("active_mask", active_mask, (self.num_envs,), np.uint8)
+                if (mask > 1).any():
+                    raise ValueError("active_mask must be binary (0 or 1)")
+                rc = owner.lib.dst_pool_step_masked(
+                    owner.ptr, act.ctypes.data_as(ct.POINTER(NativeAction)),
+                    mask.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+                    rewards.ctypes.data_as(ct.POINTER(ct.c_float)),
+                    dones.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+                )
+            elif next_seeds is not None:
+                if not hasattr(owner.lib, "dst_pool_step_with_next_seeds"):
+                    raise RuntimeError("libdst_rl missing dst_pool_step_with_next_seeds")
+                seeds = _buffer("next_seeds", next_seeds, (self.num_envs,), np.uint64)
+                rc = owner.lib.dst_pool_step_with_next_seeds(
+                    owner.ptr, act.ctypes.data_as(ct.POINTER(NativeAction)),
+                    seeds.ctypes.data_as(ct.POINTER(ct.c_uint64)),
+                    rewards.ctypes.data_as(ct.POINTER(ct.c_float)),
+                    dones.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+                )
+            else:
+                rc = owner.lib.dst_pool_step(
+                    owner.ptr, act.ctypes.data_as(ct.POINTER(NativeAction)),
+                    rewards.ctypes.data_as(ct.POINTER(ct.c_float)),
+                    dones.ctypes.data_as(ct.POINTER(ct.c_uint8)),
+                )
             if rc:
                 raise RuntimeError(f"dst_pool_step failed with code {rc} (check legal masks and unused bytes)")
             result = (*self._views, rewards, dones)
@@ -587,8 +657,62 @@ class DstNativePool(_NonCopyable):
                 object.__setattr__(self, field, None)
 
 
+def _pack_real_lua_configs(configs: Sequence[PoolConfig],
+                           pack_workers: int | None = None) -> list[PoolConfig]:
+    """Merge contiguous same-shard fixed-scenario real-Lua configs into one lane_scenarios pool.
+
+    Eliminates serial multi-pool IPC barriers during validation and multi-scenario training while
+    preserving exact lane ordering, scenario assignments, and seed semantics.
+    """
+    packed: list[PoolConfig] = []
+    i = 0
+    n_cfg = len(configs)
+    while i < n_cfg:
+        cfg = configs[i]
+        opts = cfg.options or {}
+        mix = opts.get("scenario_mix")
+        if not (cfg.real_lua and mix is not None and len(set(mix)) == 1):
+            packed.append(cfg)
+            i += 1
+            continue
+        base_key = {k: v for k, v in opts.items() if k not in ("scenario_mix", "lane_scenarios", "num_workers")}
+        group = [cfg]
+        j = i + 1
+        while j < n_cfg:
+            nxt = configs[j]
+            nopts = nxt.options or {}
+            nmix = nopts.get("scenario_mix")
+            if (not nxt.real_lua or nmix is None or len(set(nmix)) != 1
+                    or nxt.spec.shard != cfg.spec.shard or nxt.seed != cfg.seed):
+                break
+            nkey = {k: v for k, v in nopts.items() if k not in ("scenario_mix", "lane_scenarios", "num_workers")}
+            if nkey != base_key:
+                break
+            group.append(nxt)
+            j += 1
+        if len(group) == 1:
+            packed.append(cfg)
+        else:
+            total_envs = sum(c.num_envs for c in group)
+            if total_envs > MAX_POOL_ENVS:
+                packed.extend(group)
+            else:
+                lane_scenarios = [c.spec.name for c in group for _ in range(c.num_envs)]
+                merged_opts = dict(base_key, lane_scenarios=lane_scenarios)
+                if pack_workers is not None:
+                    merged_opts["num_workers"] = min(total_envs, 256, max(1, pack_workers))
+                elif all((c.options or {}).get("num_workers") is not None for c in group):
+                    merged_opts["num_workers"] = min(
+                        total_envs, 256, sum(int(c.options["num_workers"]) for c in group)
+                    )
+                base_spec = scenarios_for_shard(cfg.spec.shard)[0]
+                packed.append(PoolConfig(total_envs, base_spec.scenario_id, cfg.seed, True, merged_opts))
+        i = j
+    return packed
+
+
 class MultiScenarioPool(_NonCopyable):
-    """Own one native pool per group. Only the concatenated batch is copied."""
+    """Own one native pool per group. Single-pool batches avoid extra copies."""
 
     def __init__(self, pools: Sequence[DstNativePool]):
         if not pools or len(set(pools)) != len(pools):
@@ -604,11 +728,13 @@ class MultiScenarioPool(_NonCopyable):
         available = [p.outcomes is not None for p in pools]
         if any(available) and not all(available):
             raise ValueError("all component pools must have the same outcome availability")
-        self._outcomes = np.empty(self.num_envs, np.uint8) if all(available) else None
+        self._outcomes = (np.empty(self.num_envs, np.uint8)
+                          if all(available) and len(self.pools) > 1 else None)
         dmg_avail = [p.step_damage is not None for p in pools]
         if any(dmg_avail) and not all(dmg_avail):
             raise ValueError("all component pools must have the same step_damage availability")
-        self._step_damage = np.empty(self.num_envs, np.float32) if all(dmg_avail) else None
+        self._step_damage = (np.empty(self.num_envs, np.float32)
+                             if all(dmg_avail) and len(self.pools) > 1 else None)
         cadences = {p.ticks_per_step for p in pools}
         if len(cadences) != 1:
             raise ValueError("all component pools must have the same ticks_per_step")
@@ -616,13 +742,25 @@ class MultiScenarioPool(_NonCopyable):
         self._refresh_outcomes()
 
     @property
+    def supports_masked_step(self) -> bool:
+        return all(p.supports_masked_step for p in self.pools)
+
+    @property
+    def supports_next_seeds(self) -> bool:
+        return all(p.supports_next_seeds for p in self.pools)
+
+    @property
     def outcomes(self) -> np.ndarray | None:
+        if len(self.pools) == 1:
+            return self.pools[0].outcomes
         if self._outcomes is None:
             return None
         return np.frombuffer(memoryview(self._outcomes).toreadonly(), dtype=np.uint8)
 
     @property
     def step_damage(self) -> np.ndarray | None:
+        if len(self.pools) == 1:
+            return self.pools[0].step_damage
         if self._step_damage is None:
             return None
         return np.frombuffer(memoryview(self._step_damage).toreadonly(), dtype=np.float32)
@@ -636,10 +774,11 @@ class MultiScenarioPool(_NonCopyable):
                 self._step_damage[lanes] = pool.step_damage
 
     @classmethod
-    def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None):
+    def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None, *, pack_workers: int | None = None):
+        packed = _pack_real_lua_configs(configs, pack_workers=pack_workers)
         pools = []
         try:
-            for config in configs:
+            for config in packed:
                 pools.append(DstNativePool.from_config(config, lib_path))
             return cls(pools)
         except BaseException:
@@ -663,6 +802,8 @@ class MultiScenarioPool(_NonCopyable):
 
     @property
     def priv_obs(self) -> np.ndarray | None:
+        if len(self.pools) == 1:
+            return self.pools[0].priv_obs
         parts = [p.priv_obs for p in self.pools]
         return None if parts[0] is None else np.concatenate(parts)
 
@@ -683,16 +824,44 @@ class MultiScenarioPool(_NonCopyable):
             seeds = _buffer("seeds", seeds, (self.num_envs,), np.uint64)
         if env_mask is not None and (env_mask > 1).any():
             raise ValueError("env_mask must be binary (0 or 1)")
+        if len(self.pools) == 1:
+            return self.pools[0].reset(env_mask, seeds, copy=True)
         parts = [p.reset(None if env_mask is None else env_mask[s], None if seeds is None else seeds[s],
                          copy=False) for p, s in zip(self.pools, self.slices)]
         self._refresh_outcomes()
         return tuple(np.concatenate(arrays) for arrays in zip(*parts))
 
-    def step(self, actions_u8):
-        self._check_inputs(actions=actions_u8)
+    def step(self, actions_u8, *, active_mask=None, next_seeds=None):
+        if active_mask is not None and next_seeds is not None:
+            raise ValueError("active_mask and next_seeds are mutually exclusive")
+        self._check_inputs(actions=actions_u8, active_mask=active_mask, next_seeds=next_seeds)
         actions = _buffer("actions_u8", actions_u8, (self.num_envs, 4), np.uint8)
-        validate_actions(actions, np.concatenate([p.views[2] for p in self.pools]))
-        parts = [p.step(actions[s], copy=False) for p, s in zip(self.pools, self.slices)]
+        if active_mask is not None:
+            active_mask = _buffer("active_mask", active_mask, (self.num_envs,), np.uint8)
+            if (active_mask > 1).any():
+                raise ValueError("active_mask must be binary (0 or 1)")
+        if next_seeds is not None:
+            next_seeds = _buffer("next_seeds", next_seeds, (self.num_envs,), np.uint64)
+        if len(self.pools) == 1:
+            p0 = self.pools[0]
+            if active_mask is None:
+                validate_actions(actions, p0.views[2])
+            else:
+                act_rows = active_mask != 0
+                if act_rows.any():
+                    validate_actions(actions[act_rows], p0.views[2][act_rows])
+            return p0.step(actions, copy=True, active_mask=active_mask, next_seeds=next_seeds)
+        masks = np.concatenate([p.views[2] for p in self.pools])
+        if active_mask is None:
+            validate_actions(actions, masks)
+        else:
+            act_rows = active_mask != 0
+            if act_rows.any():
+                validate_actions(actions[act_rows], masks[act_rows])
+        parts = [p.step(actions[s], copy=False,
+                        active_mask=None if active_mask is None else active_mask[s],
+                        next_seeds=None if next_seeds is None else next_seeds[s])
+                 for p, s in zip(self.pools, self.slices)]
         self._refresh_outcomes()
         return tuple(np.concatenate(arrays) for arrays in zip(*parts))
 

@@ -650,3 +650,142 @@ fn real_outcomes_are_stable_and_lane_local() {
         }
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn lane_scenarios_masked_step_and_next_seeds_parity() {
+    if !local_scripts() {
+        return;
+    }
+    let lanes = [
+        "ow_s1_spider_zero_hit",
+        "ow_s1_tentacle_solo",
+        "ow_s1_tallbird",
+        "ow_s1_beefalo",
+    ];
+    let seeds = [101u64, 202, 303, 404];
+    let packed = create(
+        &serde_json::json!({
+            "real_lua": true,
+            "num_workers": 2,
+            "num_envs": 4,
+            "scenario": 0,
+            "seed": 42,
+            "max_episode_steps": 2,
+            "rtt_mean_ms": 0.0,
+            "obs_delay_ticks": 0,
+            "lane_scenarios": lanes,
+        })
+        .to_string(),
+    );
+    assert!(!packed.is_null());
+
+    // 1. Verify lane_scenarios obs matches isolated single-scenario pools bit-for-bit on same seeds.
+    unsafe {
+        assert_eq!(dst_pool_reset(packed, ptr::null(), seeds.as_ptr()), 0);
+        let packed_obs =
+            std::slice::from_raw_parts(dst_pool_obs_ptr(packed), 4 * dst_rl::NATIVE_V1_FLAT_OBS_DIM);
+        for (i, &name) in lanes.iter().enumerate() {
+            let solo = create(
+                &serde_json::json!({
+                    "real_lua": true,
+                    "num_workers": 1,
+                    "num_envs": 1,
+                    "scenario": 0,
+                    "seed": 42,
+                    "max_episode_steps": 2,
+                    "rtt_mean_ms": 0.0,
+                    "obs_delay_ticks": 0,
+                    "scenario_mix": [name],
+                })
+                .to_string(),
+            );
+            assert!(!solo.is_null());
+            assert_eq!(dst_pool_reset(solo, ptr::null(), &seeds[i]), 0);
+            let solo_obs =
+                std::slice::from_raw_parts(dst_pool_obs_ptr(solo), dst_rl::NATIVE_V1_FLAT_OBS_DIM);
+            let lane_obs = &packed_obs
+                [i * dst_rl::NATIVE_V1_FLAT_OBS_DIM..(i + 1) * dst_rl::NATIVE_V1_FLAT_OBS_DIM];
+            assert_eq!(
+                lane_obs, solo_obs,
+                "lane_scenarios lane {i} ({name}) must match single-scenario pool bit-for-bit"
+            );
+            dst_pool_destroy(solo);
+        }
+
+        // 2. Masked step: deactivate lanes 0 & 2 -> their obs stay unchanged and outputs zeroed.
+        let before_l0 = packed_obs[..dst_rl::NATIVE_V1_FLAT_OBS_DIM].to_vec();
+        let before_l1 = packed_obs
+            [dst_rl::NATIVE_V1_FLAT_OBS_DIM..2 * dst_rl::NATIVE_V1_FLAT_OBS_DIM]
+            .to_vec();
+        let actions = [NativeAction::default(); 4];
+        let active_mask = [0u8, 1, 0, 1];
+        let mut rewards = [99.0f32; 4];
+        let mut dones = [9u8; 4];
+        assert_eq!(
+            dst_pool_step_masked(
+                packed,
+                actions.as_ptr(),
+                active_mask.as_ptr(),
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            0
+        );
+        assert_eq!((rewards[0], dones[0]), (0.0, 0));
+        assert_eq!((rewards[2], dones[2]), (0.0, 0));
+        let after_obs =
+            std::slice::from_raw_parts(dst_pool_obs_ptr(packed), 4 * dst_rl::NATIVE_V1_FLAT_OBS_DIM);
+        assert_eq!(&after_obs[..dst_rl::NATIVE_V1_FLAT_OBS_DIM], before_l0.as_slice());
+        assert_ne!(
+            &after_obs[dst_rl::NATIVE_V1_FLAT_OBS_DIM..2 * dst_rl::NATIVE_V1_FLAT_OBS_DIM],
+            before_l1.as_slice()
+        );
+
+        // 3. Single-reset step_with_next_seeds: step until done (step 2 on lane 1 & 3) and confirm
+        //    the auto-reset state matches an explicit reset(next_seeds) bit-for-bit.
+        let next_seeds = [5001u64, 5002, 5003, 5004];
+        assert_eq!(
+            dst_pool_step_with_next_seeds(
+                packed,
+                actions.as_ptr(),
+                next_seeds.as_ptr(),
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            0
+        );
+        assert_eq!((dones[1], dones[3]), (1, 1));
+        let post_auto =
+            std::slice::from_raw_parts(dst_pool_obs_ptr(packed), 4 * dst_rl::NATIVE_V1_FLAT_OBS_DIM)
+                .to_vec();
+        assert_eq!(
+            dst_pool_reset(packed, [0u8, 1, 0, 1].as_ptr(), next_seeds.as_ptr()),
+            0
+        );
+        let post_explicit =
+            std::slice::from_raw_parts(dst_pool_obs_ptr(packed), 4 * dst_rl::NATIVE_V1_FLAT_OBS_DIM);
+        for lane in [1usize, 3] {
+            let s = lane * dst_rl::NATIVE_V1_FLAT_OBS_DIM;
+            let e = s + dst_rl::NATIVE_V1_FLAT_OBS_DIM;
+            assert_eq!(
+                &post_auto[s..e],
+                &post_explicit[s..e],
+                "step_with_next_seeds lane {lane} must match explicit reset(next_seeds) bit-for-bit"
+            );
+        }
+
+        // Reject invalid binary mask / overlapping output pointers.
+        assert_eq!(
+            dst_pool_step_masked(
+                packed,
+                actions.as_ptr(),
+                [2u8, 1, 0, 1].as_ptr(),
+                rewards.as_mut_ptr(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        dst_pool_destroy(packed);
+    }
+}

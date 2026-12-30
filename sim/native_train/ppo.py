@@ -24,9 +24,9 @@ import torch.nn.functional as F
 from . import ENT_END, ENT_FEAT, IDS, INV_END, MASKS, OBS, PRIV_OBS
 from .behavior_runner import format_behavior_runner_report
 from .env import DstNativePool, MultiScenarioPool, SCENARIOS, stage_scenarios
-from .eval import (VAL_SEED_MIN, client_tensors, decode_terminal_outcome, effective_ticks_per_step,
-                   episode_outcome, evaluate_policy, resolve_effective_shard, scenario_configs,
-                   write_report)
+from .eval import (VAL_SEED_MIN, _build_eval_actor_fn, client_tensors, decode_terminal_outcome,
+                   effective_ticks_per_step, episode_outcome, evaluate_policy,
+                   resolve_effective_shard, scenario_configs, write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
 
@@ -54,6 +54,7 @@ class PPOConfig:
     eval_every: int = 10
     eval_episodes: int = 2
     eval_steps: int | None = None
+    eval_telemetry: bool = True
     seed: int = 42
     device: str = "auto"
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -68,6 +69,8 @@ class PPOConfig:
     def __post_init__(self):
         if type(self.compile) is not bool:
             raise ValueError(f"compile must be a bool, got {self.compile!r}")
+        if type(self.eval_telemetry) is not bool:
+            raise ValueError(f"eval_telemetry must be a bool, got {self.eval_telemetry!r}")
         effective_shard = resolve_effective_shard(self.shard, self.pool_options)
         resolve_effective_shard(effective_shard, self.eval_pool_options)
         for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
@@ -330,10 +333,10 @@ def _check_compile_device(device: torch.device, enabled: bool) -> None:
 
 
 def _build_rollout_step_fn(model: DstNativeV1ActorCritic, device: torch.device, compiled: bool):
-    def _step(obs, ids, masks, hx, priv, critic_hx, prev_done):
+    """Actor-only rollout step (critic evaluation is deferred to 1 post-rollout batch)."""
+    def _step(obs, ids, masks, hx, prev_done):
         out = model.actor(obs, ids, masks, hx, None, False, prev_done, False, False, False)
-        cout = model.critic(obs, ids, priv, critic_hx, prev_done)
-        return out["actions"], out["log_prob"], cout["value"], out["next_hx"], cout["next_hx"]
+        return out["actions"], out["log_prob"], out["next_hx"]
 
     if not compiled:
         return _step
@@ -346,8 +349,10 @@ def _build_rollout_step_fn(model: DstNativeV1ActorCritic, device: torch.device, 
 
 
 class RolloutCollector:
-    def __init__(self, pool: DstNativePool | MultiScenarioPool, model, cfg, curriculum):
+    def __init__(self, pool: DstNativePool | MultiScenarioPool, model, cfg, curriculum, *,
+                 critic_trunk_fn=None):
         self.pool, self.model, self.cfg, self.curriculum = pool, model, cfg, curriculum
+        self.critic_trunk_fn = critic_trunk_fn
         self.risk_horizon = risk_horizon_steps(_resolve_pool_ticks(pool, cfg))
         if getattr(pool, "step_damage", None) is None:
             raise RuntimeError("rollout collection requires authoritative pool.step_damage")
@@ -356,7 +361,12 @@ class RolloutCollector:
         self.bf16 = configure_torch_fast(self.device)
         self.specs = pool.scenarios
         n = pool.num_envs
+        self.use_next_seeds = getattr(pool, "supports_next_seeds", False) is True
         self.seeds = np.array([curriculum.sample_seed(s.name) for s in self.specs], dtype=np.uint64)
+        self.next_seeds = (
+            np.array([curriculum.sample_seed(s.name) for s in self.specs], dtype=np.uint64)
+            if self.use_next_seeds else None
+        )
         self.batch = pool.reset(seeds=self.seeds)
         self.hx = torch.zeros(n, model.config.gru_dim, device=self.device)
         self.critic_hx = torch.zeros_like(self.hx)
@@ -364,6 +374,7 @@ class RolloutCollector:
         self.returns = np.zeros(n)
         self.lengths = np.zeros(n, dtype=np.int64)
         self.regret = np.zeros(n)
+        self.last_timings: dict[str, float] = {}
         self._cudagraphs = cfg.compile and self.device.type == "cuda"
         self._rollout_fn = _build_rollout_step_fn(model, self.device, cfg.compile)
         # Reusable pinned host staging buffers eliminate per-step cudaHostAlloc overhead on CUDA/WSL2.
@@ -426,21 +437,31 @@ class RolloutCollector:
             windup_cpu = np.empty((length, n, 32), dtype=np.float32)
             hit_cpu = np.empty((length, n), dtype=np.bool_)
         weights = self.curriculum.weights(self.specs)
+        t_fwd = t_step = t_reset = 0.0
         for t in range(length):
+            t0 = time.monotonic()
             obs, ids, masks, priv = self._stage_inputs(self.batch, self.pool.priv_obs)
             if self._cudagraphs:
                 torch.compiler.cudagraph_mark_step_begin()
             with make_autocast(device, self.bf16):
-                actions, log_prob, value, next_hx, next_critic_hx = self._rollout_fn(
-                    obs, ids, masks, self.hx, priv, self.critic_hx, self.prev_done,
+                actions, log_prob, next_hx = self._rollout_fn(
+                    obs, ids, masks, self.hx, self.prev_done,
                 )
             if self._cudagraphs:
                 # Detach retained tensors from CUDA Graph Trees' reused output buffers.
-                actions, log_prob, value = actions.clone(), log_prob.clone(), value.clone()
-                next_hx, next_critic_hx = next_hx.clone(), next_critic_hx.clone()
+                actions, log_prob, next_hx = actions.clone(), log_prob.clone(), next_hx.clone()
             # Synchronizes CUDA stream before next step reuses pinned host buffers.
             action = actions.cpu().numpy()
-            new_obs, new_ids, new_masks, rewards, dones = self.pool.step(action)
+            t1 = time.monotonic()
+            t_fwd += t1 - t0
+            if self.use_next_seeds:
+                new_obs, new_ids, new_masks, rewards, dones = self.pool.step(
+                    action, next_seeds=self.next_seeds,
+                )
+            else:
+                new_obs, new_ids, new_masks, rewards, dones = self.pool.step(action)
+            t2 = time.monotonic()
+            t_step += t2 - t1
             if not np.isfinite(new_obs).all() or not np.isfinite(rewards).all():
                 raise ValueError("non-finite environment transition")
             native_dmg = self.pool.step_damage
@@ -453,15 +474,14 @@ class RolloutCollector:
             rewards_cpu[t] = rewards
             dones_cpu[t] = dones
             for key, x in (("obs", obs), ("ids", ids), ("masks", masks), ("hx", self.hx),
-                           ("critic_hx", self.critic_hx), ("prev_done", self.prev_done),
-                           ("actions", actions), ("log_prob", log_prob), ("values", value)):
+                           ("prev_done", self.prev_done), ("actions", actions), ("log_prob", log_prob)):
                 data[key].append(x)
             if priv is not None:
                 data["priv"].append(priv)
             if aux_on:
                 watching_cpu[t], windup_cpu[t], hit_cpu[t] = _aux_step_labels(self.batch, new_obs, new_ids)
             self.prev_done = self._stage_done(dones)
-            self.hx, self.critic_hx = next_hx, next_critic_hx
+            self.hx = next_hx
             self.returns += rewards
             self.lengths += 1
             self.batch = (new_obs, new_ids, new_masks)
@@ -475,15 +495,59 @@ class RolloutCollector:
                                                     real_lua=False, pool_options=cfg.pool_options))
                     completed.append((t, i, int(self.seeds[i]), self.lengths[i], self.returns[i], outcome))
                     self.returns[i] = self.lengths[i] = 0
-                    self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
-                # Replace only auto-reset lanes with explicit, recorded PLR seeds.
-                self.batch = self.pool.reset(dones, self.seeds)
+                    if self.use_next_seeds:
+                        # Done lane already reset directly into self.next_seeds[i] inside pool.step.
+                        self.seeds[i] = self.next_seeds[i]
+                        self.next_seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
+                    else:
+                        self.seeds[i] = self.curriculum.sample_seed(self.specs[i].name)
+                if not self.use_next_seeds:
+                    tr0 = time.monotonic()
+                    # Replace only auto-reset lanes with explicit, recorded PLR seeds.
+                    self.batch = self.pool.reset(dones, self.seeds)
+                    t_reset += time.monotonic() - tr0
 
-        # Synchronous staging drains all prior pinned H2D transfers before returning.
-        obs, ids, _, priv = self._stage_inputs(self.batch, self.pool.priv_obs, non_blocking=False)
-        with make_autocast(device, self.bf16):
-            bootstrap = model.critic(obs, ids, priv, self.critic_hx, self.prev_done)["value"]
+        # Synchronous staging drains all prior pinned H2D transfers before batched critic pass.
+        tc0 = time.monotonic()
+        boot_obs, boot_ids, _, boot_priv = self._stage_inputs(
+            self.batch, self.pool.priv_obs, non_blocking=False,
+        )
         batch = {k: torch.stack(v) for k, v in data.items()}
+        all_obs = torch.cat((batch["obs"], boot_obs[None]), dim=0)
+        all_ids = torch.cat((batch["ids"], boot_ids[None]), dim=0)
+        all_done = torch.cat((batch["prev_done"], self.prev_done[None]), dim=0)
+        all_priv = (torch.cat((batch["priv"], boot_priv[None]), dim=0)
+                    if "priv" in batch else None)
+        # Chunked batched critic evaluation keeps peak VRAM bounded on 8 GiB GPUs while
+        # replacing `length` tiny batch-N launches with a few wide matmuls.
+        val_chunks, hid_chunks = [], []
+        chx = self.critic_hx
+        chunk_t = max(1, min(cfg.bptt_len, length + 1))
+        for s in range(0, length + 1, chunk_t):
+            e = min(length + 1, s + chunk_t)
+            with make_autocast(device, self.bf16):
+                cout = model.critic(
+                    all_obs[s:e], all_ids[s:e],
+                    None if all_priv is None else all_priv[s:e],
+                    chx, all_done[s:e],
+                    trunk_fn=self.critic_trunk_fn, return_hidden=True,
+                )
+            val_chunks.append(cout["value"])
+            hid_chunks.append(cout["hidden"])
+            chx = cout["next_hx"]
+        all_values = torch.cat(val_chunks, dim=0)
+        all_hidden = torch.cat(hid_chunks, dim=0)
+        batch["values"] = all_values[:length]
+        bootstrap = all_values[length]
+        if length == 1:
+            batch["critic_hx"] = self.critic_hx[None]
+        else:
+            batch["critic_hx"] = torch.cat((self.critic_hx[None], all_hidden[:length - 1]), dim=0)
+        self.critic_hx = all_hidden[length - 1]
+        t_critic = time.monotonic() - tc0
+        self.last_timings = dict(
+            t_fwd=t_fwd, t_step=t_step, t_reset=t_reset, t_critic=t_critic,
+        )
         batch["rewards"] = torch.from_numpy(rewards_cpu).to(device)
         batch["dones"] = torch.from_numpy(dones_cpu).to(device)
         if aux_on:
@@ -595,6 +659,7 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16, *,
             # disjoint actor+aux and critic graphs sequentially (~2x lower peak VRAM on 8 GB
             # GPUs with mathematically identical gradients).
             bounds = np.linspace(0, mb_lanes, chunks + 1, dtype=np.int64)
+            kl_acc = 0.0
             for c in range(chunks):
                 sub = mb if chunks == 1 else _slice_microbatch(mb, slice(int(bounds[c]), int(bounds[c + 1])))
                 valid = sub["valid"]
@@ -608,12 +673,23 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16, *,
                                                sub["actions"], done_mask=sub["prev_done"],
                                                validate_inputs=False, trunk_fn=actor_trunk_fn)
                 logratio = out["log_prob"] - sub["log_prob"]
-                ratio = logratio.exp()
                 kl_part = ((logratio.detach().expm1() - logratio.detach()) * valid).sum() / denom
-                if not math.isfinite(kl_part.item()):
+                kl_part_val = kl_part.item()
+                if not math.isfinite(kl_part_val):
                     actor_opt.zero_grad(set_to_none=True)
                     critic_opt.zero_grad(set_to_none=True)
                     raise FloatingPointError("non-finite PPO KL divergence")
+                kl_acc += kl_part_val
+                # Check KL before backward (expm1(x) - x >= 0, so partial sums are monotonic):
+                # avoids wasted actor backward + critic forward/backward on early-stop minibatches.
+                if kl_acc > cfg.target_kl:
+                    del out, logratio, kl_part
+                    actor_opt.zero_grad(set_to_none=True)
+                    critic_opt.zero_grad(set_to_none=True)
+                    kl_value = kl_acc
+                    early_stop = True
+                    break
+                ratio = logratio.exp()
                 clipped = ratio.clamp(1 - cfg.clip_coef, 1 + cfg.clip_coef)
                 objective = torch.minimum(ratio * sub["adv"], clipped * sub["adv"])
                 entropy = (
@@ -645,6 +721,8 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16, *,
                 del cout, critic_loss
 
                 acc = acc + torch.cat((actor_metrics[:1], critic_val[None], actor_metrics[1:]))
+            if early_stop:
+                break
             kl_value = acc[4].item()
             if not math.isfinite(kl_value):
                 actor_opt.zero_grad(set_to_none=True)
@@ -707,25 +785,32 @@ def _train(cfg, pool):
     out = Path(cfg.out_dir)
     best = state.get("best_score") if (out / "best.pt").exists() else None
     curriculum = Curriculum(cfg.seed, state.get("curriculum"))
-    collector = RolloutCollector(pool, model, cfg, curriculum)
     actor_trunk_fn = (torch.compile(model.actor._encode_trunk, mode="default", fullgraph=True)
                       if cfg.compile else None)
     critic_trunk_fn = (torch.compile(model.critic._encode_trunk, mode="default", fullgraph=True)
                        if cfg.compile else None)
+    eval_actor_fn = (_build_eval_actor_fn(model.actor, device, True)
+                     if (cfg.compile and not cfg.eval_telemetry) else None)
+    collector = RolloutCollector(pool, model, cfg, curriculum, critic_trunk_fn=critic_trunk_fn)
     out.mkdir(parents=True, exist_ok=True)
     with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:
         while steps < cfg.total_steps:
             started = time.monotonic()
             length = min(cfg.rollout_len, math.ceil((cfg.total_steps - steps) / cfg.num_envs))
             rollout = collector.collect(length)
+            t_after_rollout = time.monotonic()
             metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, steps / cfg.total_steps,
                                  collector.bf16, actor_trunk_fn=actor_trunk_fn,
                                  critic_trunk_fn=critic_trunk_fn)
+            t_after_update = time.monotonic()
             steps += length * cfg.num_envs
             update += 1
             metrics.update(steps=steps, update=update, device=str(device), bf16=collector.bf16,
                            compiled=cfg.compile,
-                           samples_per_second=length * cfg.num_envs / (time.monotonic() - started),
+                           samples_per_second=length * cfg.num_envs / (t_after_update - started),
+                           t_rollout=t_after_rollout - started,
+                           t_update=t_after_update - t_after_rollout,
+                           **collector.last_timings,
                            reward_sum=rollout["rewards"].sum().item(), episodes=int(rollout["dones"].sum().item()),
                            privileged="priv" in rollout, shard=effective_shard,
                            scenario_weights={s.name: float(w) for s, w in zip(
@@ -734,11 +819,15 @@ def _train(cfg, pool):
             del rollout
             improved = False
             if update % cfg.eval_every == 0 or steps >= cfg.total_steps:
+                t_eval0 = time.monotonic()
                 eval_dir = out / f"eval-{steps:09d}"
                 report = evaluate_policy(
                     model, shard=effective_shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
-                    lib_path=cfg.lib_path, telemetry_dir=eval_dir, checkpoint_step=steps,
-                    label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options)
+                    lib_path=cfg.lib_path,
+                    telemetry_dir=(eval_dir if cfg.eval_telemetry else None),
+                    checkpoint_step=steps,
+                    label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options,
+                    actor_fn=eval_actor_fn, cudagraphs=(eval_actor_fn is not None))
                 write_report(report, eval_dir / "report.json")
                 tables = format_behavior_runner_report(report)
                 (eval_dir / "behavior.txt").write_text(tables + "\n", encoding="utf-8")
@@ -749,7 +838,8 @@ def _train(cfg, pool):
                     best, improved = score, True
                 metrics.update(validation=ov, gates_passed=report["passed"], new_best=improved,
                                buried_verbs=report["buried_verbs"], spammed_verbs=report["spammed_verbs"],
-                               standoff=report["standoff"]["passed"])
+                               standoff=report["standoff"]["passed"],
+                               t_eval=time.monotonic() - t_eval0)
             state = dict(steps=steps, update=update, best_score=best, shard=effective_shard,
                          curriculum=curriculum.state_dict(), seed=cfg.seed)
             payload = dict(actor_opt=actor_opt, critic_opt=critic_opt, training_state=state)
@@ -791,6 +881,8 @@ def main(argv=None):
     parser.add_argument("--real-lua", action="store_true")
     parser.add_argument("--compile", action="store_true",
                         help="enable torch.compile (CUDA Graphs rollout + Triton PPO on CUDA)")
+    parser.add_argument("--no-eval-telemetry", dest="eval_telemetry", action="store_false",
+                        help="skip writing per-episode .rl.jsonl sidecars during training eval")
     parser.add_argument("--pool-options", type=json.loads, help="JSON training pool options")
     parser.add_argument("--eval-pool-options", type=json.loads, help="JSON validation pool options")
     args = vars(parser.parse_args(argv))

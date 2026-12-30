@@ -125,6 +125,7 @@ pub struct NetVarStore {
     slots: Vec<NetVarSlot>,
     free_slots: Vec<u32>,
     by_entity_name: FxHashMap<(Guid, String), NetVarId>,
+    by_entity: FxHashMap<Guid, Vec<(String, NetVarId)>>,
     dirty_queue: Vec<NetVarId>,
 }
 
@@ -179,7 +180,8 @@ impl NetVarStore {
         dirty_event: Option<String>,
         kind: NetVarKind,
     ) -> NetVarId {
-        if let Some(old_id) = self.by_entity_name.remove(&(guid, name.clone())) {
+        let replaced = self.by_entity_name.remove(&(guid, name.clone()));
+        if let Some(old_id) = replaced {
             self.release_slot(old_id);
         }
         let record = NetVarRecord {
@@ -209,6 +211,16 @@ impl NetVarStore {
                 generation: 1,
             }
         };
+        let ent_list = self.by_entity.entry(guid).or_default();
+        if let Some(old_id) = replaced {
+            if let Some(entry) = ent_list.iter_mut().find(|(_, eid)| *eid == old_id) {
+                entry.1 = id;
+            } else {
+                ent_list.push((name.clone(), id));
+            }
+        } else {
+            ent_list.push((name.clone(), id));
+        }
         self.by_entity_name.insert((guid, name), id);
         id
     }
@@ -286,13 +298,11 @@ impl NetVarStore {
 
     /// Frees all netvar slots for a retired entity so payloads are dropped and slots recycled.
     pub fn remove_entity(&mut self, guid: Guid) {
-        let retired_ids: Vec<NetVarId> = self
-            .by_entity_name
-            .iter()
-            .filter_map(|((g, _), &id)| (*g == guid).then_some(id))
-            .collect();
-        self.by_entity_name.retain(|(g, _), _| *g != guid);
-        for id in retired_ids {
+        let Some(entries) = self.by_entity.remove(&guid) else {
+            return;
+        };
+        for (name, id) in entries {
+            self.by_entity_name.remove(&(guid, name));
             self.release_slot(id);
         }
     }

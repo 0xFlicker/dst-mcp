@@ -36,9 +36,17 @@ use roster::{CAVES_STAGE_A, CAVES_STAGE_B, OVERWORLD_STAGE_A, OVERWORLD_STAGE_B}
 const SEED_STRIDE: u64 = 0x9E37_79B9_7F4A_7C15;
 const SIDE: u32 = 24;
 
-/// Every VM stays on one shard. A named mix may infer that shard. Repeated
-/// entries intentionally weight the distribution without a separate schema.
-fn scenarios(options: &PoolOptions) -> Result<(ShardKind, Vec<Scenario>), RlError> {
+#[derive(Debug)]
+struct ScenarioSelection {
+    shard: ShardKind,
+    mix: Vec<Scenario>,
+    lane_scenarios: Option<Vec<Scenario>>,
+}
+
+/// Every VM stays on one shard. A named mix or per-lane list may infer that shard.
+/// Repeated entries in `scenario_mix` weight the distribution; `lane_scenarios`
+/// binds each lane index `0..num_envs` to a fixed scenario in one parallel pool.
+fn scenarios(options: &PoolOptions) -> Result<ScenarioSelection, RlError> {
     let base = options.validate()?;
     let mut shard = match options.shard.as_deref() {
         Some("overworld") => Some(ShardKind::Surface),
@@ -46,6 +54,38 @@ fn scenarios(options: &PoolOptions) -> Result<(ShardKind, Vec<Scenario>), RlErro
         None => None,
         Some(_) => return Err(RlError::Pool("shard must be overworld or caves".into())),
     };
+    if options.lane_scenarios.is_some() && options.scenario_mix.is_some() {
+        return Err(RlError::Pool(
+            "lane_scenarios and scenario_mix are mutually exclusive".into(),
+        ));
+    }
+    if let Some(names) = &options.lane_scenarios {
+        if names.len() != options.num_envs as usize {
+            return Err(RlError::Pool(format!(
+                "lane_scenarios length ({}) must equal num_envs ({})",
+                names.len(),
+                options.num_envs
+            )));
+        }
+        let mut lanes = Vec::with_capacity(names.len());
+        for name in names {
+            let scenario = Scenario::deserialize(serde_json::Value::String(name.clone()))?;
+            let expected = scenario.shard();
+            if shard.is_some_and(|existing| existing != expected) {
+                return Err(RlError::Pool(format!(
+                    "scenario {name} conflicts with shard"
+                )));
+            }
+            shard = Some(expected);
+            lanes.push(scenario);
+        }
+        let resolved = shard.unwrap_or_else(|| base.shard());
+        return Ok(ScenarioSelection {
+            shard: resolved,
+            mix: vec![lanes[0]],
+            lane_scenarios: Some(lanes),
+        });
+    }
     let mut mix = Vec::new();
     if let Some(names) = &options.scenario_mix {
         if names.is_empty() || names.len() > 256 {
@@ -73,7 +113,11 @@ fn scenarios(options: &PoolOptions) -> Result<(ShardKind, Vec<Scenario>), RlErro
     } else {
         mix.push(BASE[base as usize]);
     }
-    Ok((shard.unwrap_or_else(|| base.shard()), mix))
+    Ok(ScenarioSelection {
+        shard: shard.unwrap_or_else(|| base.shard()),
+        mix,
+        lane_scenarios: None,
+    })
 }
 
 pub(crate) fn validate_real_options(options: &PoolOptions) -> Result<(), RlError> {
@@ -93,11 +137,16 @@ pub struct RealLuaAssets {
     archetype_indices: [Vec<usize>; 3],
     shard: ShardKind,
     mix: Vec<Scenario>,
+    lane_scenarios: Option<Vec<Scenario>>,
 }
 
 impl RealLuaAssets {
     pub fn new(options: PoolOptions, scripts: Arc<ScriptsArchive>) -> Result<Arc<Self>, RlError> {
-        let (shard, mix) = scenarios(&options)?;
+        let ScenarioSelection {
+            shard,
+            mix,
+            lane_scenarios,
+        } = scenarios(&options)?;
         let strict = std::env::var("DST_REQUIRE_LIVE_TESTS")
             .is_ok_and(|s| s == "1" || s.eq_ignore_ascii_case("true"));
         let anims = load_rl_anim_catalog(
@@ -194,6 +243,7 @@ impl RealLuaAssets {
             archetype_indices,
             shard,
             mix,
+            lane_scenarios,
         }))
     }
 
@@ -1448,6 +1498,7 @@ impl TrialScore {
 // pairs untouched. Iterator keys are snapshots, deleted tasks are skipped.
 const ORDER_UPDATES: &str = r#"
 local order = setmetatable({}, {__mode="k"})
+local id_cache = setmetatable({}, {__mode="k"})
 local component = setmetatable({}, {__mode="k"})
 local serial = 0
 local periodic = scheduler.ExecutePeriodic
@@ -1456,6 +1507,7 @@ local function schedule(self, ...)
     if task then
         serial = serial + 1
         order[task] = serial
+        id_cache[task] = serial
     end
     return task
 end
@@ -1464,10 +1516,15 @@ staticScheduler.ExecutePeriodic = schedule
 
 local function key_id(key)
     if type(key) ~= "table" then return key end
-    local id = order[key] or rawget(key,"GUID") or rawget(key,"guid")
-    if id then return id end
-    local inst = rawget(key,"inst")
-    return inst and inst.GUID
+    local id = id_cache[key]
+    if id ~= nil then return id end
+    id = order[key] or rawget(key,"GUID") or rawget(key,"guid")
+    if not id then
+        local inst = rawget(key,"inst")
+        id = inst and inst.GUID
+    end
+    if id then id_cache[key] = id end
+    return id
 end
 local function component_name(key)
     local name = component[key]
@@ -1481,22 +1538,36 @@ local function component_name(key)
 end
 local function before(a, b)
     if a == b then return false end
-    local i, j = key_id(a), key_id(b)
+    local i, j = id_cache[a], id_cache[b]
     if i ~= j then return i < j end
     return component_name(a) < component_name(b)
 end
 local function ordered(t)
     local first = next(t)
     if not first or not next(t, first) then return next, t, nil end
+    local ft = type(first)
     local keys = {}
-    for k in next, t do
-        if not key_id(k) then return next, t, nil end
-        keys[#keys+1] = k
+    local n = 0
+    if ft == "table" then
+        for k in next, t do
+            if type(k) ~= "table" or not key_id(k) then return next, t, nil end
+            n = n + 1
+            keys[n] = k
+        end
+        table.sort(keys, before)
+    elseif ft == "number" or ft == "string" then
+        for k in next, t do
+            if type(k) ~= ft then return next, t, nil end
+            n = n + 1
+            keys[n] = k
+        end
+        table.sort(keys)
+    else
+        return next, t, nil
     end
-    if type(first) == "table" then table.sort(keys, before) else table.sort(keys) end
     local pos = 0
     return function()
-        while pos < #keys do
+        while pos < n do
             pos = pos + 1
             local k = keys[pos]
             if t[k] ~= nil then return k, t[k] end
@@ -1704,6 +1775,9 @@ local function mob(state, index)
     score.mob(state, m, index, is_goal, is_bystander)
     if stance == "hostile" and c.combat then
         c.combat:SetTarget(state.player)
+        if prefab == "tentacle" and m.sg and m.sg:HasState("taunt") then
+            m.sg:GoToState("taunt")
+        end
     end
     state.spawned[index] = true
     return m.GUID
@@ -2132,10 +2206,27 @@ impl RealLuaEnv {
         // allocation window in an ASLR-dependent subset of workers. Repeated
         // trace aborts stall the entire batch. Keep the LuaJIT interpreter,
         // cached script functions and native bindings on this platform.
+        // On Linux x86_64, default maxtrace=1000 / maxmcode=512 KiB causes
+        // full trace-cache flushes; raise limits by default and allow A/B
+        // override via `DST_RL_LUAJIT_MODE=tuned|off|default`.
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        lua.load("local vm=rawget(_G,'jit'); if vm then vm.off(); vm.flush() end")
-            .set_name("@training_vm")
-            .exec()?;
+        let jit_script: Option<&str> =
+            Some("local vm=rawget(_G,'jit'); if vm then vm.off(); vm.flush() end");
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        let jit_script: Option<&str> = match std::env::var("DST_RL_LUAJIT_MODE")
+            .unwrap_or_else(|_| "tuned".to_string())
+            .as_str()
+        {
+            "off" => Some("local vm=rawget(_G,'jit'); if vm then vm.off(); vm.flush() end"),
+            "default" => None,
+            _ => Some(
+                "local vm=rawget(_G,'jit'); if vm and vm.opt and vm.opt.start then \
+                 vm.opt.start('maxtrace=16000','maxmcode=32768','hotloop=200') end",
+            ),
+        };
+        if let Some(script) = jit_script {
+            lua.load(script).set_name("@training_vm").exec()?;
+        }
         lua.load(ORDER_UPDATES).set_name("@stable_updates").exec()?;
         let (clear, setup, advance, outcome, nightvision, reset_light) = lua
             .load(EPISODE_LUA)
@@ -2206,7 +2297,13 @@ impl RealLuaEnv {
 
     fn start_episode(&mut self, seed: u64) -> Result<(), RlError> {
         let mut rng = DeterministicRng::seed_from_u64(seed);
-        self.scenario = self.assets.mix[pick(&mut rng, self.assets.mix.len())];
+        self.scenario = if let Some(lanes) = &self.assets.lane_scenarios {
+            // Preserve exact RNG stream parity with single-scenario pools (`mix.len() == 1`).
+            let _ = pick(&mut rng, 1);
+            lanes[self.index]
+        } else {
+            self.assets.mix[pick(&mut rng, self.assets.mix.len())]
+        };
         let plan = EpisodePlan::sample(self.scenario, self.assets.shard, &mut rng);
         let latency = episode_latency(&self.assets.options, &mut rng);
         let base_angle = rng.next_f32() * std::f32::consts::TAU;
@@ -2424,11 +2521,19 @@ impl RealLuaEnv {
     }
 
     pub fn step(&mut self, action: NativeAction) -> Result<(f32, bool), RlError> {
+        self.step_with_next_seed(action, None)
+    }
+
+    pub fn step_with_next_seed(
+        &mut self,
+        action: NativeAction,
+        next_seed: Option<u64>,
+    ) -> Result<(f32, bool), RlError> {
         let result = self.step_episode(action, |_| Ok(()))?;
         if result.1 {
             let terminal = self.last_terminal;
             let step_dmg = self.last_step_damage;
-            self.reset(None)?;
+            self.reset(next_seed)?;
             self.last_terminal = terminal;
             self.last_step_damage = step_dmg;
         }
@@ -2443,13 +2548,21 @@ impl RealLuaEnv {
         for rpc in translate_native_action(&action, &self.delivered)? {
             self.rpc.enqueue(self.sim.tick() - self.start_tick, rpc);
         }
-        let delayed = self.ring.delay_ticks() > 0;
-        for _ in 0..self.ticks_per_step() {
+        let step_ticks = u64::from(self.ticks_per_step());
+        let delay = self.ring.delay_ticks();
+        let delayed = delay > 0;
+        for step_i in 0..step_ticks {
             self.tick()?;
             capture(&self.sim)?;
-            if delayed {
-                let view = self.snapshot()?;
-                self.ring.push(view.tick, view);
+            // Only extract delayed snapshots on ticks `(t + delay) % step_ticks == 0`
+            // that can actually be delivered at a future decision boundary; defer
+            // extraction on the final tick of the step until we know `!done`.
+            if delayed && step_i + 1 < step_ticks {
+                let t = self.sim.tick() - self.start_tick;
+                if (t + delay).is_multiple_of(step_ticks) {
+                    let view = self.snapshot()?;
+                    self.ring.push(view.tick, view);
+                }
             }
         }
         self.steps += 1;
@@ -2505,11 +2618,14 @@ impl RealLuaEnv {
         self.last_terminal = done;
         if done.is_none() {
             self.delivered = if delayed {
+                if (elapsed + delay).is_multiple_of(step_ticks) {
+                    let view = self.snapshot()?;
+                    self.ring.push(view.tick, view);
+                }
                 let mut view = self
                     .ring
-                    .read_at(self.sim.tick() - self.start_tick)
-                    .expect("seeded delay ring")
-                    .clone();
+                    .take_at(elapsed, step_ticks)
+                    .expect("seeded delay ring");
                 // Directive updates arrive immediately from the local client planner.
                 view.player.task = self.task;
                 for ent in &mut view.entities {
@@ -5546,6 +5662,278 @@ mod tests {
             .unwrap();
         for _ in 0..75 {
             env.step(NativeAction::default()).unwrap();
+        }
+    }
+
+    #[test]
+    fn cached_recipe_scan_bit_exact_across_mutations_and_scenarios() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::OwS2ForageScavenge];
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+
+        let ref_recipes = |env: &RealLuaEnv| -> Vec<(String, bool, bool)> {
+            let lua = env.sim.host().lua();
+            let tbl: Table = lua
+                .load(
+                    r#"
+                    local pguid = ...
+                    local p = Ents[pguid]
+                    local builder = p.components.builder
+                    local inv = p.components.inventory
+                    local inv_open = true
+                    if inv and inv.IsOpenedBy then
+                        local ok, io_res = pcall(inv.IsOpenedBy, inv, p)
+                        if ok then inv_open = (io_res == true) end
+                    end
+                    local dead = p.components.health and p.components.health:IsDead()
+                    local can_act = (not dead) and inv_open
+                        and not p:HasTag("playerghost") and not p:HasTag("busy")
+                        and not p:HasTag("frozen") and not p:HasTag("electrocuted")
+                    local menu = {}
+                    for _, rec in pairs(AllRecipes or {}) do
+                        if type(rec) == "table" and rec.name and rec.placer == nil then
+                            menu[#menu + 1] = rec
+                        end
+                    end
+                    local function sk(r) return math.modf((tonumber(r.sortkey) or 0) * 1000) end
+                    table.sort(menu, function(x, y)
+                        local kx, ky = sk(x), sk(y)
+                        if kx ~= ky then return kx < ky end
+                        return x.name < y.name
+                    end)
+                    local groups = {{}, {}, {}, {}}
+                    local trees = builder.accessible_tech_trees
+                    local known_levels, proto_levels = {}, {}
+                    for i = 1, #menu do
+                        local rec = menu[i]
+                        if rec.builder_tag == nil or p:HasTag(rec.builder_tag) then
+                            local ok_k, knows = pcall(builder.KnowsRecipe, builder, rec, false, known_levels)
+                            local known = ok_k and knows == true
+                            local eligible = known
+                            if not eligible and trees and CanPrototypeRecipe and rec.level then
+                                local proto = proto_levels[rec.level]
+                                if proto == nil then
+                                    local ok_p, cp = pcall(CanPrototypeRecipe, rec.level, trees)
+                                    proto = ok_p and cp == true
+                                    proto_levels[rec.level] = proto
+                                end
+                                if proto then
+                                    local ok_cl, cl = pcall(builder.CanLearn, builder, rec.name)
+                                    eligible = ok_cl and cl == true
+                                end
+                            end
+                            if eligible then
+                                local can_build = false
+                                if can_act then
+                                    local ok_h, has = pcall(builder.HasIngredients, builder, rec)
+                                    can_build = ok_h and has == true
+                                end
+                                local g = groups[(can_build and 0 or 2) + (known and 1 or 2)]
+                                g[#g + 1] = {rec.name, can_build, known}
+                            end
+                        end
+                    end
+                    local out = {}
+                    for gi = 1, 4 do
+                        for _, item in ipairs(groups[gi]) do
+                            if #out >= 24 then break end
+                            out[#out + 1] = item
+                        end
+                    end
+                    return out
+                "#,
+                )
+                .call(env.player.0)
+                .unwrap();
+            tbl.sequence_values::<Table>()
+                .map(|row| {
+                    let r = row.unwrap();
+                    (
+                        r.raw_get::<String>(1).unwrap(),
+                        r.raw_get::<bool>(2).unwrap(),
+                        r.raw_get::<bool>(3).unwrap(),
+                    )
+                })
+                .collect()
+        };
+
+        let check = |env: &mut RealLuaEnv, label: &str| {
+            let snap = env.snapshot().unwrap();
+            let got: Vec<(String, bool, bool)> = snap
+                .recipes
+                .iter()
+                .map(|r| (r.name.clone(), r.can_build, r.knows_recipe))
+                .collect();
+            let expected = ref_recipes(env);
+            assert_eq!(got, expected, "recipe parity mismatch at stage: {label}");
+        };
+
+        check(&mut env, "initial");
+        // 1. Add crafting ingredients to inventory
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local p = ThePlayer
+                for _, spec in ipairs({{"twigs", 4}, {"cutgrass", 4}, {"flint", 3}, {"log", 4}, {"goldnugget", 2}}) do
+                    local it = SpawnPrefab(spec[1])
+                    if it.components.stackable then it.components.stackable:SetStackSize(spec[2]) end
+                    p.components.inventory:GiveItem(it)
+                end
+            "#,
+            )
+            .exec()
+            .unwrap();
+        check(&mut env, "after_ingredients");
+
+        // 2. Unlock a recipe + grant science tech tree access
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local b = ThePlayer.components.builder
+                b:UnlockRecipe("spear")
+                b.accessible_tech_trees.SCIENCE = 2
+            "#,
+            )
+            .exec()
+            .unwrap();
+        check(&mut env, "after_unlock_and_tech");
+
+        // 3. Toggle freebuildmode ON and back OFF
+        env.sim
+            .host()
+            .lua()
+            .load("ThePlayer.components.builder.freebuildmode = true")
+            .exec()
+            .unwrap();
+        check(&mut env, "freebuild_on");
+        env.sim
+            .host()
+            .lua()
+            .load("ThePlayer.components.builder.freebuildmode = false")
+            .exec()
+            .unwrap();
+        check(&mut env, "freebuild_off");
+
+        // 4. Warm reset into another scenario and check across several steps
+        Arc::get_mut(&mut env.assets).unwrap().mix = vec![Scenario::OwS2MidfightGearLight];
+        env.reset(Some(99)).unwrap();
+        check(&mut env, "after_warm_reset");
+        for step in 0..4 {
+            env.step(NativeAction::default()).unwrap();
+            check(&mut env, &format!("step_{step}"));
+        }
+    }
+
+    #[test]
+    fn delayed_snapshot_cadence_bit_exact_parity() {
+        for &(k, d) in &[(1u64, 1u32), (2, 1), (2, 2), (2, 3), (2, 5), (3, 1), (3, 2), (3, 4)] {
+            let mut full = ObsDelayRing::<u64>::new(d);
+            let mut fast = ObsDelayRing::<u64>::new(d);
+            full.push(0, 0);
+            fast.push(0, 0);
+            for step in 1u64..=20 {
+                for sub in 1..=k {
+                    let t = (step - 1) * k + sub;
+                    full.push(t, t);
+                    if (t + u64::from(d)).is_multiple_of(k) {
+                        fast.push(t, t);
+                    }
+                }
+                let elapsed = step * k;
+                let expected = *full.read_at(elapsed).unwrap();
+                let actual = fast.take_at(elapsed, k).unwrap();
+                assert_eq!(
+                    actual, expected,
+                    "take_at mismatch for k={k}, d={d} at step={step} elapsed={elapsed}"
+                );
+            }
+        }
+
+        let Some(base_assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        for d in [1u32, 2, 3] {
+            let cfg = PoolOptions {
+                real_lua: true,
+                scenario: 1,
+                seed: 77,
+                num_envs: 1,
+                obs_delay_ticks: Some(d),
+                rtt_mean_ms: Some(0.0),
+                ticks_per_step: Some(2),
+                ..PoolOptions::default()
+            };
+            let a = RealLuaAssets::new(cfg, base_assets.scripts.clone()).unwrap();
+            let mut env = RealLuaEnv::new(a, 0).unwrap();
+            assert_eq!(env.view().tick, 0);
+            for step in 1u64..=8 {
+                let (_, done) = env.step(NativeAction::default()).unwrap();
+                if done {
+                    break;
+                }
+                let expected_tick = (step * 2).saturating_sub(u64::from(d));
+                assert_eq!(
+                    env.view().tick,
+                    expected_tick,
+                    "RealLuaEnv delayed tick mismatch for delay={d} step={step}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ow_s1_tentacle_solo_starts_emerged_and_attackable() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::OwS1TentacleSolo];
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+        for seed in 1u64..=6 {
+            env.reset(Some(seed)).unwrap();
+            let view = env.view();
+            let tentacle = view
+                .entities
+                .iter()
+                .find(|e| e.prefab == "tentacle")
+                .unwrap_or_else(|| panic!("seed {seed}: tentacle must be visible on step 0"));
+            assert!(
+                tentacle.is_designated_target,
+                "seed {seed}: tentacle must be marked as designated target"
+            );
+            assert_eq!(
+                tentacle.primary_action.as_deref(),
+                Some("ATTACK"),
+                "seed {seed}: emerged tentacle must expose legal WORLD_PRIMARY ATTACK on step 0"
+            );
+            let dist = (tentacle.x - view.player.x).hypot(tentacle.z - view.player.z);
+            assert!(
+                (4.0..=6.0).contains(&dist),
+                "seed {seed}: tentacle spawn dist {dist:.2}u must be in (4.0, 6.0)u"
+            );
+            assert_eq!(env.last_step_damage(), 0.0);
+            // Step 10 policy steps standing still at 4.8u: tentacle stays emerged & targetable
+            // (inside 6u stop-attack dist) without hitting Wilson (outside 4u attack dist).
+            for _ in 0..10 {
+                let (_, done) = env.step(NativeAction::default()).unwrap();
+                assert!(!done, "seed {seed}: must not terminate while standing at 4.8u");
+            }
+            let view_after = env.view();
+            let tentacle_after = view_after
+                .entities
+                .iter()
+                .find(|e| e.prefab == "tentacle")
+                .expect("tentacle stays visible");
+            assert_eq!(
+                tentacle_after.primary_action.as_deref(),
+                Some("ATTACK"),
+                "seed {seed}: tentacle must remain emerged and attackable at 4.8u"
+            );
         }
     }
 }

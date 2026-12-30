@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import INV_END, SELF_END
+from . import IDS, INV_END, MASKS, OBS, SELF_END
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
                   scenario_shard, scenarios_for_shard, stage_scenarios, validate_actions, validate_masks)
@@ -324,8 +324,19 @@ def _vitals(obs):
     return hp, armor, food
 
 
+def _build_eval_actor_fn(actor, device: torch.device, compiled: bool):
+    def _step(obs, ids, masks, hx):
+        out = actor(obs, ids, masks, hx, None, True, None, False, False, False)
+        return out["actions"], out["verb_logits"], out["next_hx"]
+
+    if not compiled or device.type != "cuda":
+        return _step
+    return torch.compile(_step, mode="reduce-overhead", fullgraph=True)
+
+
 @torch.inference_mode()
-def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, pool_options, real_lua):
+def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, pool_options,
+                    real_lua, *, actor_fn=None, cudagraphs: bool = False):
     """One episode per lane. Mask completions out of every subsequent metric."""
     device = next(model.parameters()).device
     bf16 = configure_torch_fast(device)
@@ -350,26 +361,74 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                              last_visible_hp=float(health), outcome="truncated", won=False,
                              **{"return": 0.}))
     census = VerbCensus()
-    hx = critic_hx = None
+    need_telemetry = telemetry_dir is not None
+    actor_only = not need_telemetry
+    hx = torch.zeros(n, model.config.gru_dim, device=device) if actor_only else None
+    critic_hx = None
+    use_masked_step = getattr(pool, "supports_masked_step", False) is True
+    pinned = None
+    if device.type == "cuda":
+        pinned = (
+            torch.empty((n, OBS), dtype=torch.float32, pin_memory=True),
+            torch.empty((n, IDS), dtype=torch.int64, pin_memory=True),
+            torch.empty((n, MASKS), dtype=torch.uint8, pin_memory=True),
+        )
+    step_actor = actor_fn if (actor_only and actor_fn is not None) else None
     for t in itertools.count() if max_steps is None else range(max_steps):
         obs, ids, masks = batch
-        validate_masks(masks)
-        if not np.isfinite(obs).all():
+        validate_masks(masks[active] if use_masked_step else masks)
+        if not np.isfinite(obs[active] if use_masked_step else obs).all():
             raise ValueError("non-finite validation observation")
-        with make_autocast(device, bf16):
-            out = model(*client_tensors(batch, device), hx=hx, critic_hx=critic_hx,
-                        deterministic=True, validate_inputs=False)
-        hx, critic_hx = out["next_hx"], out["next_critic_hx"]
-        actions = out["actions"].cpu().numpy()
-        validate_actions(actions, masks)
-        keys = ["verb_logits", "log_prob", "entropy", "value", "verb_probs", "move_probs",
-                "p_win", "p_death_5s", "expected_dmg_5s"]
-        metrics = {k: out[k].cpu().numpy() for k in keys}
-        if not all(np.isfinite(v).all() for v in metrics.values()):
-            raise ValueError("non-finite validation policy output")
-        census.observe(actions[active], masks[active, 9:18], metrics["verb_logits"][active])
-        next_obs, next_ids, next_masks, rewards, dones = pool.step(actions)
-        if not np.isfinite(rewards).all() or not np.isfinite(next_obs).all():
+        if pinned is not None:
+            np.copyto(pinned[0].numpy(), obs)
+            np.copyto(pinned[1].numpy(), ids)
+            np.copyto(pinned[2].numpy(), masks)
+            tensors = (
+                pinned[0].to(device, non_blocking=True),
+                pinned[1].to(device, non_blocking=True),
+                pinned[2].to(device, non_blocking=True),
+            )
+        else:
+            tensors = client_tensors(batch, device)
+        if actor_only:
+            if step_actor is not None and cudagraphs:
+                torch.compiler.cudagraph_mark_step_begin()
+            with make_autocast(device, bf16):
+                if step_actor is not None:
+                    act_t, verb_logits_t, next_hx = step_actor(*tensors, hx)
+                else:
+                    out = model.actor(*tensors, hx=hx, deterministic=True, validate_inputs=False)
+                    act_t, verb_logits_t, next_hx = out["actions"], out["verb_logits"], out["next_hx"]
+            if step_actor is not None and cudagraphs:
+                hx = next_hx.clone()
+            else:
+                hx = next_hx
+            actions = act_t.cpu().numpy()
+            verb_logits = verb_logits_t.cpu().numpy()
+            if not np.isfinite(verb_logits[active]).all():
+                raise ValueError("non-finite validation policy output")
+            validate_actions(actions[active], masks[active])
+            census.observe(actions[active], masks[active, 9:18], verb_logits[active])
+        else:
+            with make_autocast(device, bf16):
+                out = model(*tensors, hx=hx, critic_hx=critic_hx,
+                            deterministic=True, validate_inputs=False)
+            hx, critic_hx = out["next_hx"], out["next_critic_hx"]
+            actions = out["actions"].cpu().numpy()
+            validate_actions(actions[active] if use_masked_step else actions,
+                             masks[active] if use_masked_step else masks)
+            keys = ["verb_logits", "log_prob", "entropy", "value", "verb_probs", "move_probs",
+                    "p_win", "p_death_5s", "expected_dmg_5s"]
+            metrics = {k: out[k].cpu().numpy() for k in keys}
+            if not all(np.isfinite(v[active] if use_masked_step else v).all() for v in metrics.values()):
+                raise ValueError("non-finite validation policy output")
+            census.observe(actions[active], masks[active, 9:18], metrics["verb_logits"][active])
+        if use_masked_step:
+            active_u8 = active.astype(np.uint8)
+            next_obs, next_ids, next_masks, rewards, dones = pool.step(actions, active_mask=active_u8)
+        else:
+            next_obs, next_ids, next_masks, rewards, dones = pool.step(actions)
+        if not np.isfinite(rewards[active]).all() or not np.isfinite(next_obs[active]).all():
             raise ValueError("non-finite validation transition")
         next_hp, next_armor, next_food = _vitals(next_obs)
         outcomes = pool.outcomes
@@ -378,7 +437,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             raise RuntimeError("real_lua evaluation requires authoritative pool.outcomes")
         if step_damage is None:
             raise RuntimeError("evaluation requires authoritative pool.step_damage")
-        if not np.isfinite(step_damage).all():
+        if not np.isfinite(step_damage[active]).all():
             raise ValueError("non-finite validation step_damage")
         for i in np.flatnonzero(active):
             ep = episodes[i]
@@ -387,7 +446,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             dmg = max(0.0, float(step_damage[i]))
             ep["damage_taken"] += dmg
             ep["hp_drops"] += int(dmg > 0.0)
-            if telemetry_dir is not None:
+            if need_telemetry:
                 rows[i].append(telemetry_step(
                     step=t, obs=obs[i], ids=ids[i], masks=masks[i], action=actions[i],
                     reward=rewards[i], cum_reward=ep["return"],
@@ -418,7 +477,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
 
 def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=None,
                     seed=VAL_SEED_MIN, lib_path=None, telemetry_dir=None, checkpoint_step=None,
-                    worst_k=3, label="validation", real_lua=False, pool_options=None):
+                    worst_k=3, label="validation", real_lua=False, pool_options=None,
+                    actor_fn=None, cudagraphs: bool = False):
     ticks = effective_ticks_per_step(pool_options)
     normalized = dict(pool_options or {}, ticks_per_step=ticks)
     configs = validation_configs(shard, episodes_per_scenario, seed, real_lua,
@@ -433,11 +493,15 @@ def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=No
         raise ValueError("require positive evaluation sizes and validation seeds in [1000000,2000000)")
     was_training = model.training
     model.eval()
+    eval_workers = normalized.get("num_workers") if real_lua else None
     try:
-        with MultiScenarioPool.from_configs(configs, lib_path) as pool:
+        pool_ctx = (MultiScenarioPool.from_configs(configs, lib_path, pack_workers=eval_workers)
+                    if eval_workers is not None else MultiScenarioPool.from_configs(configs, lib_path))
+        with pool_ctx as pool:
             episodes, census = _evaluate_batch(
                 model, pool, np.arange(seed, seed + n, dtype=np.uint64),
-                max_steps, telemetry_dir, checkpoint_step, normalized, real_lua)
+                max_steps, telemetry_dir, checkpoint_step, normalized, real_lua,
+                actor_fn=actor_fn, cudagraphs=cudagraphs)
             abi = pool.spec.as_tuple()
         standoff = run_standoff_probe(model.actor, lib_path=lib_path)
         return build_report(episodes, census, standoff, spec=abi, worst_k=worst_k, label=label,

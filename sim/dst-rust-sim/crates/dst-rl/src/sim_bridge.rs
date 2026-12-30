@@ -669,12 +669,22 @@ end
 -- AllRecipes and the filter definitions are static after recipes.lua. Only builder
 -- knowledge, available technology, ingredients and inventory state vary across steps.
 local MENU_RECIPES, RECIPE_CAT_BITS, allowed_tags = {}, {}, {}
+local WATCHED_SKILLS, watched_skill_seen = {}, {}
 for _, rec in pairs(AllRecipes or {}) do
     if type(rec) == "table" and rec.name and rec.placer == nil then
         local lf, tw, ar, ss = classify_recipe(rec)
         RECIPE_CAT_BITS[rec.name] = (lf and 1 or 0) + (tw and 2 or 0) + (ar and 4 or 0) + (ss and 8 or 0)
         MENU_RECIPES[#MENU_RECIPES + 1] = rec
         if rec.builder_tag then allowed_tags[rec.builder_tag] = false end
+        if rec.no_builder_tag then allowed_tags[rec.no_builder_tag] = false end
+        if rec.builder_skill and not watched_skill_seen[rec.builder_skill] then
+            watched_skill_seen[rec.builder_skill] = true
+            WATCHED_SKILLS[#WATCHED_SKILLS + 1] = rec.builder_skill
+        end
+        if rec.no_builder_skill and not watched_skill_seen[rec.no_builder_skill] then
+            watched_skill_seen[rec.no_builder_skill] = true
+            WATCHED_SKILLS[#WATCHED_SKILLS + 1] = rec.no_builder_skill
+        end
     end
 end
 -- Match the Rust integer sort key, including truncation toward zero for negative keys.
@@ -686,6 +696,67 @@ table.sort(MENU_RECIPES, function(a, b)
     if ka ~= kb then return ka < kb end
     return a.name < b.name
 end)
+
+local ALLOWED_TAG_LIST = {}
+for tag_name in pairs(allowed_tags) do
+    ALLOWED_TAG_LIST[#ALLOWED_TAG_LIST + 1] = tag_name
+end
+table.sort(ALLOWED_TAG_LIST)
+
+local _pkg = rawget(_G, "package")
+local _loaded = _pkg and _pkg.loaded or nil
+local _TechTree = (_loaded and _loaded["techtree"]) or rawget(_G, "TechTree")
+if not _TechTree and rawget(_G, "require") then
+    local ok_tt, tt = pcall(require, "techtree")
+    if ok_tt and type(tt) == "table" then _TechTree = tt end
+end
+local TECH_NAMES, BONUS_KEYS, TEMPBONUS_KEYS = {}, {}, {}
+if _TechTree and type(_TechTree.AVAILABLE_TECH) == "table" then
+    for i = 1, #_TechTree.AVAILABLE_TECH do
+        local v = _TechTree.AVAILABLE_TECH[i]
+        TECH_NAMES[i] = v
+        local lv = string.lower(v)
+        BONUS_KEYS[i] = (_TechTree.AVAILABLE_TECH_BONUS and _TechTree.AVAILABLE_TECH_BONUS[v]) or (lv .. "_bonus")
+        TEMPBONUS_KEYS[i] = (_TechTree.AVAILABLE_TECH_TEMPBONUS and _TechTree.AVAILABLE_TECH_TEMPBONUS[v]) or (lv .. "_tempbonus")
+    end
+end
+
+-- Inverted index from first ingredient prefab -> sorted MENU_RECIPES indices.
+-- Every recipe lives in at most one bucket (either first ingredient or no-ingredient).
+local RECIPES_BY_FIRST_ING, RECIPES_NO_ING = {}, {}
+for i = 1, #MENU_RECIPES do
+    local rec = MENU_RECIPES[i]
+    local ings = rec.ingredients
+    local first = type(ings) == "table" and ings[1] or nil
+    if first and type(first.type) == "string" and first.type ~= "" and first.amount ~= nil then
+        local bucket = RECIPES_BY_FIRST_ING[first.type]
+        if not bucket then
+            bucket = {}
+            RECIPES_BY_FIRST_ING[first.type] = bucket
+        end
+        bucket[#bucket + 1] = i
+    else
+        RECIPES_NO_ING[#RECIPES_NO_ING + 1] = i
+    end
+end
+
+-- Per-VM dirty-checked recipe eligibility cache (rebuilt only when player/tech/tag/
+-- recipe/skill/freebuild state changes) + zero-alloc stamp tables for buildability.
+local elig_valid = false
+local elig_pguid, elig_userid, elig_builder = nil, nil, nil
+local elig_knows_fn, elig_canlearn_fn, elig_canproto_fn = nil, nil, nil
+local elig_freebuild, elig_trees, elig_stu = nil, nil, nil
+local elig_tree_vals, elig_bonus_vals, elig_tempbonus_vals = {}, {}, {}
+local elig_tag_vals, elig_skill_vals = {}, {}
+local elig_recipes, elig_recipes_n = {}, 0
+local elig_station, elig_station_n = {}, 0
+local elig_known, elig_proto, elig_kind = {}, {}, {}
+
+local call_stamp = 0
+local present_stamp = {}
+local present_list = {}
+local cand_build = {}
+local buildable_stamp = {}
 
 -- Build 768999 `player_classified.lua:11-14, 197-245` client vital quantization (`F-005`).
 local function q_ushort(v)
@@ -892,44 +963,46 @@ local function extract_item(p, cmps, it, slot_idx)
         use_action = "CASTSPELL"
     end
 
+    local flags = (is_edible and 1 or 0)
+        + (is_meat_aggro and 2 or 0)
+        + (is_fast_eat and 4 or 0)
+        + (is_equippable and 8 or 0)
+        + (light_active and 16 or 0)
+        + (replica_wet and 32 or 0)
+        + ((ic.machine ~= nil and (not is_equippable or slot_idx < 3)) and 64 or 0)
+        + ((is_equippable and cmps.inventory.noheavylifting == true) and 128 or 0)
+        + (prevent_unequipping and 256 or 0)
+        + (equip_restricted and 512 or 0)
+        + ((ic.cookable ~= nil) and 1024 or 0)
+        + ((ic.repairer ~= nil) and 2048 or 0)
+        + ((ic.repairable ~= nil) and 4096 or 0)
+        + ((ic.sewing ~= nil) and 8192 or 0)
+        + ((ic.deployable ~= nil) and 16384 or 0)
+
     return {
-        slot = slot_idx,
-        guid = it.GUID,
-        prefab = tostring(it.prefab or ""),
-        count = count,
-        max_stack = max_stack,
-        pct = item_pct,
-        is_edible = is_edible,
-        food_type = food_type,
-        is_meat_aggro = is_meat_aggro,
-        is_fast_eat = is_fast_eat,
-        eat_hp = eat_hp,
-        eat_hunger = eat_hunger,
-        eat_sanity = eat_sanity,
-        healer_hp = healer_hp,
-        is_equippable = is_equippable,
-        equip_slot = equip_slot,
-        weapon_dmg = weapon_dmg,
-        weapon_range = weapon_range,
-        armor_absorb = armor_absorb,
-        speed_mult = speed_mult,
-        tool_mask = tool_mask,
-        light_active = light_active,
-        light_radius = light_radius,
-        fuel_value = ic.fuel and tonumber(ic.fuel.fuelvalue) or 0,
-        replica_wet = replica_wet,
-        can_toggle = ic.machine ~= nil and (not is_equippable or slot_idx < 3),
-        no_heavy = is_equippable and cmps.inventory.noheavylifting == true,
-        prevent_unequipping = prevent_unequipping,
-        equip_restricted = equip_restricted,
-        restricted_tag = restricted_tag,
-        equip_action = equip_action,
-        use_action = use_action,
-        can_cook_item = (ic.cookable ~= nil),
-        can_repair = (ic.repairer ~= nil),
-        is_repairable = (ic.repairable ~= nil),
-        can_sew = (ic.sewing ~= nil),
-        can_deploy = (ic.deployable ~= nil),
+        slot_idx,
+        it.GUID,
+        tostring(it.prefab or ""),
+        count,
+        max_stack,
+        item_pct,
+        food_type,
+        eat_hp,
+        eat_hunger,
+        eat_sanity,
+        healer_hp,
+        equip_slot,
+        weapon_dmg,
+        weapon_range,
+        armor_absorb,
+        speed_mult,
+        tool_mask,
+        light_radius,
+        ic.fuel and tonumber(ic.fuel.fuelvalue) or 0,
+        restricted_tag or false,
+        equip_action,
+        use_action,
+        flags,
     }
 end
 
@@ -1144,47 +1217,325 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
 
         out.builder_busy = builder_busy
 
-        -- Distribute the pre-sorted menu into the four rank groups. Pending operations
-        -- are overlaid after selection and cannot change which recipes enter the top 24.
+        -- Distribute the pre-sorted menu into the four rank groups (top 24 total).
+        -- Pending operations are overlaid after selection and cannot change which
+        -- recipes enter the top 24.
         local trees = builder.accessible_tech_trees
-        -- Build 768999 accepts a per-query technology cache in KnowsRecipe. Rebuild
-        -- it on every observation so changing a bonus or visiting a station is visible.
-        local known_levels, prototype_levels = {}, {}
-        for i = 1, #MENU_RECIPES do
-            local rec = MENU_RECIPES[i]
-            if rec.builder_tag == nil or allowed_tags[rec.builder_tag] then
-                local ok_k, knows = pcall(builder.KnowsRecipe, builder, rec, false, known_levels)
-                local known = ok_k and knows == true
-                local eligible = known
-                if not eligible and trees and CanPrototypeRecipe and rec.level then
-                    local prototype = prototype_levels[rec.level]
-                    if prototype == nil then
-                        local ok, cp = pcall(CanPrototypeRecipe, rec.level, trees)
-                        prototype = ok and cp == true
-                        prototype_levels[rec.level] = prototype
+        local freebuild = (builder.freebuildmode == true)
+        local stu = cmps.skilltreeupdater
+        local br = builder.recipes
+        local sr = builder.station_recipes
+
+        local dirty = not elig_valid
+            or elig_pguid ~= pguid
+            or elig_userid ~= p.userid
+            or elig_builder ~= builder
+            or elig_knows_fn ~= builder.KnowsRecipe
+            or elig_canlearn_fn ~= builder.CanLearn
+            or elig_canproto_fn ~= CanPrototypeRecipe
+            or elig_freebuild ~= freebuild
+            or elig_trees ~= trees
+            or elig_stu ~= stu
+            or (#TECH_NAMES == 0 and trees ~= nil)
+
+        if not dirty then
+            for i = 1, #TECH_NAMES do
+                local k = TECH_NAMES[i]
+                if elig_tree_vals[i] ~= (trees and trees[k] or 0)
+                    or elig_bonus_vals[i] ~= (builder[BONUS_KEYS[i]] or 0)
+                    or elig_tempbonus_vals[i] ~= (builder[TEMPBONUS_KEYS[i]] or 0)
+                then
+                    dirty = true
+                    break
+                end
+            end
+        end
+        if not dirty then
+            for i = 1, #ALLOWED_TAG_LIST do
+                if elig_tag_vals[i] ~= (allowed_tags[ALLOWED_TAG_LIST[i]] == true) then
+                    dirty = true
+                    break
+                end
+            end
+        end
+        if not dirty then
+            local br_n = type(br) == "table" and #br or 0
+            if br_n ~= elig_recipes_n then
+                dirty = true
+            else
+                for i = 1, br_n do
+                    if br[i] ~= elig_recipes[i] then
+                        dirty = true
+                        break
                     end
-                    if prototype then
-                        if builder.CanLearn then
-                            local ok_cl, cl = pcall(builder.CanLearn, builder, rec.name)
-                            eligible = ok_cl and cl == true
+                end
+            end
+        end
+        if not dirty then
+            local sr_n = 0
+            if type(sr) == "table" then
+                for k, v in pairs(sr) do
+                    sr_n = sr_n + 1
+                    if elig_station[k] ~= v then
+                        dirty = true
+                        break
+                    end
+                end
+            end
+            if not dirty and sr_n ~= elig_station_n then
+                dirty = true
+            end
+        end
+        if not dirty and stu ~= nil then
+            if stu.IsActivated then
+                for i = 1, #WATCHED_SKILLS do
+                    local ok_sk, act = pcall(stu.IsActivated, stu, WATCHED_SKILLS[i])
+                    if elig_skill_vals[i] ~= (ok_sk and act == true) then
+                        dirty = true
+                        break
+                    end
+                end
+            else
+                dirty = true
+            end
+        end
+
+        if dirty then
+            elig_pguid = pguid
+            elig_userid = p.userid
+            elig_builder = builder
+            elig_knows_fn = builder.KnowsRecipe
+            elig_canlearn_fn = builder.CanLearn
+            elig_canproto_fn = CanPrototypeRecipe
+            elig_freebuild = freebuild
+            elig_trees = trees
+            elig_stu = stu
+            for i = 1, #TECH_NAMES do
+                local k = TECH_NAMES[i]
+                elig_tree_vals[i] = trees and trees[k] or 0
+                elig_bonus_vals[i] = builder[BONUS_KEYS[i]] or 0
+                elig_tempbonus_vals[i] = builder[TEMPBONUS_KEYS[i]] or 0
+            end
+            for i = 1, #ALLOWED_TAG_LIST do
+                elig_tag_vals[i] = (allowed_tags[ALLOWED_TAG_LIST[i]] == true)
+            end
+            elig_recipes = {}
+            elig_recipes_n = type(br) == "table" and #br or 0
+            for i = 1, elig_recipes_n do
+                elig_recipes[i] = br[i]
+            end
+            elig_station = {}
+            elig_station_n = 0
+            if type(sr) == "table" then
+                for k, v in pairs(sr) do
+                    elig_station[k] = v
+                    elig_station_n = elig_station_n + 1
+                end
+            end
+            if stu ~= nil and stu.IsActivated then
+                for i = 1, #WATCHED_SKILLS do
+                    local ok_sk, act = pcall(stu.IsActivated, stu, WATCHED_SKILLS[i])
+                    elig_skill_vals[i] = (ok_sk and act == true)
+                end
+            else
+                for i = 1, #WATCHED_SKILLS do
+                    elig_skill_vals[i] = false
+                end
+            end
+
+            elig_known = {}
+            elig_proto = {}
+            elig_kind = {}
+            local known_levels, prototype_levels = {}, {}
+            for i = 1, #MENU_RECIPES do
+                local rec = MENU_RECIPES[i]
+                if rec.builder_tag == nil or allowed_tags[rec.builder_tag] then
+                    local ok_k, knows = pcall(builder.KnowsRecipe, builder, rec, false, known_levels)
+                    local known = ok_k and knows == true
+                    local eligible = known
+                    if not eligible and trees and CanPrototypeRecipe and rec.level then
+                        local prototype = prototype_levels[rec.level]
+                        if prototype == nil then
+                            local ok, cp = pcall(CanPrototypeRecipe, rec.level, trees)
+                            prototype = ok and cp == true
+                            prototype_levels[rec.level] = prototype
+                        end
+                        if prototype then
+                            if builder.CanLearn then
+                                local ok_cl, cl = pcall(builder.CanLearn, builder, rec.name)
+                                eligible = ok_cl and cl == true
+                            else
+                                eligible = true
+                            end
+                        end
+                    end
+                    if eligible then
+                        if known then
+                            elig_known[#elig_known + 1] = i
+                            elig_kind[i] = 1
                         else
-                            eligible = true
+                            elig_proto[#elig_proto + 1] = i
+                            elig_kind[i] = 2
                         end
                     end
                 end
-                if eligible then
-                    local can_build = false
-                    if can_act and out.alive and inv_open then
-                        if builder.HasIngredients then
-                            local ok, has = pcall(builder.HasIngredients, builder, rec)
-                            can_build = ok and has == true
-                        elseif builder.CanBuild then
-                            local ok, has = pcall(builder.CanBuild, builder, rec.name)
-                            can_build = ok and has == true
+            end
+            elig_valid = true
+        end
+
+        local g1, g2, g3, g4 = out.recipes[1], out.recipes[2], out.recipes[3], out.recipes[4]
+        call_stamp = call_stamp + 1
+        local stamp = call_stamp
+
+        if can_act and out.alive and inv_open then
+            local has_fn = builder.HasIngredients
+            local can_fn = builder.CanBuild
+            local BuilderClass = _loaded and _loaded["components/builder"] or nil
+            local InventoryClass = _loaded and _loaded["components/inventory"] or nil
+            local use_ing_index = (not freebuild)
+                and has_fn ~= nil
+                and BuilderClass ~= nil and has_fn == BuilderClass.HasIngredients
+                and InventoryClass ~= nil and inv ~= nil and inv.Has == InventoryClass.Has
+
+            if use_ing_index then
+                local present_n = 0
+                local function mark_prefab(pf)
+                    if pf and present_stamp[pf] ~= stamp then
+                        present_stamp[pf] = stamp
+                        present_n = present_n + 1
+                        present_list[present_n] = pf
+                    end
+                end
+                if inv.itemslots then
+                    for _, it in pairs(inv.itemslots) do
+                        if it and it.prefab then mark_prefab(it.prefab) end
+                    end
+                end
+                if inv.activeitem and inv.activeitem.prefab then
+                    mark_prefab(inv.activeitem.prefab)
+                end
+                local ov = inv.GetOverflowContainer and inv:GetOverflowContainer() or nil
+                if ov and ov.slots then
+                    for _, it in pairs(ov.slots) do
+                        if it and it.prefab then mark_prefab(it.prefab) end
+                    end
+                end
+                if inv.opencontainers then
+                    for c_inst in pairs(inv.opencontainers) do
+                        local c_cmp = c_inst and c_inst.components
+                        local ctr = c_cmp and (c_cmp.container or c_cmp.inventory) or nil
+                        if ctr and ctr ~= ov and not ctr.excludefromcrafting and not ctr.readonlycontainer then
+                            local slots = ctr.slots or ctr.itemslots
+                            if slots then
+                                for _, it in pairs(slots) do
+                                    if it and it.prefab then mark_prefab(it.prefab) end
+                                end
+                            end
                         end
                     end
-                    local group = out.recipes[(can_build and 0 or 2) + (known and 1 or 2)]
-                    group[#group + 1] = i
+                end
+
+                local cand_n = 0
+                for p_i = 1, present_n do
+                    local bucket = RECIPES_BY_FIRST_ING[present_list[p_i]]
+                    if bucket then
+                        for b_i = 1, #bucket do
+                            local idx = bucket[b_i]
+                            if elig_kind[idx] ~= nil then
+                                cand_n = cand_n + 1
+                                cand_build[cand_n] = idx
+                            end
+                        end
+                    end
+                end
+                for b_i = 1, #RECIPES_NO_ING do
+                    local idx = RECIPES_NO_ING[b_i]
+                    if elig_kind[idx] ~= nil then
+                        cand_n = cand_n + 1
+                        cand_build[cand_n] = idx
+                    end
+                end
+                -- Clear any stale tail elements so table.sort only sorts 1..cand_n.
+                for k = cand_n + 1, #cand_build do
+                    cand_build[k] = nil
+                end
+                if cand_n > 1 then
+                    table.sort(cand_build)
+                end
+                for k = 1, cand_n do
+                    if #g1 >= 24 then break end
+                    local idx = cand_build[k]
+                    local kind = elig_kind[idx]
+                    if kind == 1 or (#g1 + #g2) < 24 then
+                        local ok, has = pcall(has_fn, builder, MENU_RECIPES[idx])
+                        if ok and has == true then
+                            buildable_stamp[idx] = stamp
+                            if kind == 1 then
+                                g1[#g1 + 1] = idx
+                            else
+                                g2[#g2 + 1] = idx
+                            end
+                        end
+                    end
+                end
+            else
+                -- Freebuild or custom mocked HasIngredients/CanBuild: scan eligible lists directly
+                -- and stop as soon as 24 buildable recipes are collected.
+                for k = 1, #elig_known do
+                    if #g1 >= 24 then break end
+                    local idx = elig_known[k]
+                    local rec = MENU_RECIPES[idx]
+                    local can_build = false
+                    if has_fn then
+                        local ok, has = pcall(has_fn, builder, rec)
+                        can_build = ok and has == true
+                    elseif can_fn then
+                        local ok, has = pcall(can_fn, builder, rec.name)
+                        can_build = ok and has == true
+                    end
+                    if can_build then
+                        buildable_stamp[idx] = stamp
+                        g1[#g1 + 1] = idx
+                    end
+                end
+                for k = 1, #elig_proto do
+                    if (#g1 + #g2) >= 24 then break end
+                    local idx = elig_proto[k]
+                    local rec = MENU_RECIPES[idx]
+                    local can_build = false
+                    if has_fn then
+                        local ok, has = pcall(has_fn, builder, rec)
+                        can_build = ok and has == true
+                    elseif can_fn then
+                        local ok, has = pcall(can_fn, builder, rec.name)
+                        can_build = ok and has == true
+                    end
+                    if can_build then
+                        buildable_stamp[idx] = stamp
+                        g2[#g2 + 1] = idx
+                    end
+                end
+            end
+        end
+
+        local need = 24 - (#g1 + #g2)
+        if need > 0 then
+            for k = 1, #elig_known do
+                local idx = elig_known[k]
+                if buildable_stamp[idx] ~= stamp then
+                    g3[#g3 + 1] = idx
+                    need = need - 1
+                    if need == 0 then break end
+                end
+            end
+        end
+        if need > 0 then
+            for k = 1, #elig_proto do
+                local idx = elig_proto[k]
+                if buildable_stamp[idx] ~= stamp then
+                    g4[#g4 + 1] = idx
+                    need = need - 1
+                    if need == 0 then break end
                 end
             end
         end
@@ -1486,7 +1837,7 @@ fn extract_view(
     let inv_tbl: Table = lua_batch.raw_get("inv")?;
     for row in inv_tbl.sequence_values::<Table>() {
         let row = row?;
-        let slot_idx: usize = row.raw_get("slot")?;
+        let slot_idx: usize = row.raw_get(1)?;
         let slot_kind = match slot_idx {
             0 => InvSlotKind::Hands,
             1 => InvSlotKind::Head,
@@ -1495,32 +1846,48 @@ fn extract_view(
             18..NATIVE_V1_MAX_INV_SLOTS => InvSlotKind::Overflow,
             _ => return Err(RlError::Lua(format!("invalid inventory slot {slot_idx}"))),
         };
-        let prefab = row.raw_get::<String>("prefab")?;
+        let guid = Guid(row.raw_get(2)?);
+        let prefab = row.raw_get::<String>(3)?;
         let prefab_hash = if prefab.is_empty() {
             0
         } else {
             klei_hash(&prefab)
         };
-        let equip_act_str = row.raw_get::<String>("equip_action")?;
+        let flags: u32 = row.raw_get(23)?;
+        let is_edible = (flags & 1) != 0;
+        let is_meat_aggro = (flags & 2) != 0;
+        let is_fast_eat_flag = (flags & 4) != 0;
+        let is_equippable = (flags & 8) != 0;
+        let light_active = (flags & 16) != 0;
+        let replica_wet = (flags & 32) != 0;
+        let can_toggle = (flags & 64) != 0;
+        let no_heavy = (flags & 128) != 0;
+        let prevent_unequipping = (flags & 256) != 0;
+        let equip_restricted_flag = (flags & 512) != 0;
+        let can_cook_item = (flags & 1024) != 0;
+        let can_repair = (flags & 2048) != 0;
+        let is_repairable = (flags & 4096) != 0;
+        let can_sew = (flags & 8192) != 0;
+        let can_deploy = (flags & 16384) != 0;
+
+        let equip_act_str = row.raw_get::<String>(21)?;
         let equip_action = (!equip_act_str.is_empty()).then_some(equip_act_str);
-        let guid = Guid(row.raw_get("guid")?);
         let item =
             st.entities.get(guid).filter(|r| r.valid).ok_or_else(|| {
                 RlError::Lua(format!("inventory item {} has no live entity", guid.0))
             })?;
         let item_tags = tag_bits.index(&item.tags);
-        let restricted = match row.raw_get::<Option<mlua::String>>("restricted_tag")? {
-            Some(name) => !st
+        let restricted = match row.raw_get::<mlua::Value>(20)? {
+            mlua::Value::String(name) => !st
                 .tags
                 .lookup(&name.to_str()?)
                 .is_some_and(|id| p_rec.tags.contains(id)),
-            None => false,
+            _ => false,
         };
-        let is_edible = row.raw_get::<bool>("is_edible")?;
-        let use_act_str: String = row.raw_get("use_action")?;
+        let use_act_str: String = row.raw_get(22)?;
         let use_action = if !use_act_str.is_empty() {
             Some(use_act_str)
-        } else if row.raw_get::<bool>("can_toggle")? && !item_tags.contains(tags.ground_only) {
+        } else if can_toggle && !item_tags.contains(tags.ground_only) {
             tags.machine_toggle(item_tags).map(str::to_owned)
         } else {
             None
@@ -1530,37 +1897,36 @@ fn extract_view(
         let repair_source_tags = tags.repair_sources(item_tags);
         let mut repair_target_tags = tags.repair_targets(item_tags);
         repair_target_tags.sort_unstable();
-        let is_wet_fuel = item_tags.contains(tags.wet)
-            || (!item_tags.contains(tags.moisture_immune) && row.raw_get::<bool>("replica_wet")?);
+        let is_wet_fuel =
+            item_tags.contains(tags.wet) || (!item_tags.contains(tags.moisture_immune) && replica_wet);
         inv_slots[slot_idx] = Some(ClientInvSlot {
             guid,
             slot_kind,
             prefab,
             prefab_hash,
-            count: row.raw_get::<u32>("count")?,
-            max_stack: row.raw_get::<u32>("max_stack")?,
-            pct: row.raw_get::<f64>("pct")? as f32,
+            count: row.raw_get::<u32>(4)?,
+            max_stack: row.raw_get::<u32>(5)?,
+            pct: row.raw_get::<f64>(6)? as f32,
             is_edible,
-            food_type: FoodTypeKind::from_dst_name(&row.raw_get::<String>("food_type")?),
-            is_meat_aggro: row.raw_get::<bool>("is_meat_aggro")?,
-            is_fast_eat: row.raw_get::<bool>("is_fast_eat")?
-                || (is_edible && item_tags.contains(tags.quick_eat)),
-            eat_hp: row.raw_get::<f64>("eat_hp")? as f32,
-            eat_hunger: row.raw_get::<f64>("eat_hunger")? as f32,
-            eat_sanity: row.raw_get::<f64>("eat_sanity")? as f32,
-            healer_hp: row.raw_get::<f64>("healer_hp")? as f32,
-            is_equippable: row.raw_get::<bool>("is_equippable")?,
-            equip_slot: EquipSlotKind::from_dst_name(&row.raw_get::<String>("equip_slot")?),
-            weapon_dmg: row.raw_get::<f64>("weapon_dmg")? as f32,
-            weapon_range: row.raw_get::<f64>("weapon_range")? as f32,
-            armor_absorb: row.raw_get::<f64>("armor_absorb")? as f32,
-            speed_mult: row.raw_get::<f64>("speed_mult")? as f32,
-            tool_mask: row.raw_get::<u8>("tool_mask")?,
-            light_active: row.raw_get::<bool>("light_active")?,
-            light_radius: row.raw_get::<f64>("light_radius")? as f32,
+            food_type: FoodTypeKind::from_dst_name(&row.raw_get::<String>(7)?),
+            is_meat_aggro,
+            is_fast_eat: is_fast_eat_flag || (is_edible && item_tags.contains(tags.quick_eat)),
+            eat_hp: row.raw_get::<f64>(8)? as f32,
+            eat_hunger: row.raw_get::<f64>(9)? as f32,
+            eat_sanity: row.raw_get::<f64>(10)? as f32,
+            healer_hp: row.raw_get::<f64>(11)? as f32,
+            is_equippable,
+            equip_slot: EquipSlotKind::from_dst_name(&row.raw_get::<String>(12)?),
+            weapon_dmg: row.raw_get::<f64>(13)? as f32,
+            weapon_range: row.raw_get::<f64>(14)? as f32,
+            armor_absorb: row.raw_get::<f64>(15)? as f32,
+            speed_mult: row.raw_get::<f64>(16)? as f32,
+            tool_mask: row.raw_get::<u8>(17)?,
+            light_active,
+            light_radius: row.raw_get::<f64>(18)? as f32,
             fuel_type: fuel_tag.map_or(FuelTypeKind::None, FuelTypeKind::from_dst_name),
             fuel_value: if fuel_tag.is_some() {
-                row.raw_get::<f32>("fuel_value")?
+                row.raw_get::<f32>(19)?
             } else {
                 0.0
             },
@@ -1571,19 +1937,19 @@ fn extract_view(
             accepts_fuel_tags,
             is_wet_fuel,
             cannot_drop: item_tags.contains(tags.cannot_drop),
-            prevent_unequipping: row.raw_get::<bool>("prevent_unequipping")?,
-            equip_restricted: row.raw_get::<bool>("equip_restricted")?
-                || (row.raw_get::<bool>("no_heavy")? && item_tags.contains(tags.heavy))
+            prevent_unequipping,
+            equip_restricted: equip_restricted_flag
+                || (no_heavy && item_tags.contains(tags.heavy))
                 || restricted,
             has_nightvision: item_tags.contains(tags.nightvision),
-            can_repair: row.raw_get::<bool>("can_repair")?,
+            can_repair,
             repair_source_tags,
-            is_repairable: row.raw_get::<bool>("is_repairable")?,
+            is_repairable,
             repair_target_tags,
-            can_sew: row.raw_get::<bool>("can_sew")?,
+            can_sew,
             is_sewable: item_tags.contains(tags.needs_sewing),
-            can_cook_item: row.raw_get::<bool>("can_cook_item")?,
-            can_deploy: row.raw_get::<bool>("can_deploy")?,
+            can_cook_item,
+            can_deploy,
             equip_action,
             use_action,
         });

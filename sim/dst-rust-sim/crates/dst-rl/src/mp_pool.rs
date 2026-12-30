@@ -331,6 +331,8 @@ const STEP: u32 = 2;
 const RESET: u32 = 3;
 const RESET_SEEDED: u32 = 4;
 const SHUTDOWN: u32 = 5;
+const STEP_MASKED: u32 = 6;
+const STEP_SEEDED: u32 = 7;
 
 fn frame(op: u32, seq: u32) -> [u8; 8] {
     (u64::from(op) | (u64::from(seq) << 32)).to_le_bytes()
@@ -593,28 +595,44 @@ impl MpSimPool {
     fn advance(
         &mut self,
         actions: &[NativeAction],
+        active_mask: Option<&[u8]>,
+        next_seeds: Option<&[u64]>,
         rewards: usize,
         dones: usize,
     ) -> Result<(), RlError> {
         let n = self.num_envs();
-        if actions.len() != n || rewards != n || dones != n {
-            return Err(RlError::Pool("step buffer length mismatch".into()));
+        if actions.len() != n
+            || rewards != n
+            || dones != n
+            || active_mask.is_some_and(|m| m.len() != n || m.iter().any(|&x| x > 1))
+            || next_seeds.is_some_and(|s| s.len() != n)
+        {
+            return Err(RlError::Pool("step buffer length or mask mismatch".into()));
         }
         let (masks, _) = self.mask_flat().as_chunks::<NATIVE_V1_FLAT_MASK_DIM>();
-        if let Some(i) = actions
-            .iter()
-            .zip(masks)
-            .position(|(&a, mask)| !action_legal(a, mask))
-        {
-            return Err(RlError::InvalidArg(format!(
-                "illegal action at environment {i}"
-            )));
+        for (i, (&a, mask)) in actions.iter().zip(masks).enumerate() {
+            if active_mask.is_some_and(|m| m[i] == 0) {
+                continue;
+            }
+            if !action_legal(a, mask) {
+                return Err(RlError::InvalidArg(format!(
+                    "illegal action at environment {i}"
+                )));
+            }
         }
-        // No input write, command or sequence change until every row is valid.
+        // No input write, command or sequence change until every active row is valid.
         self.map
             .inputs(&self.layout.actions)
             .copy_from_slice(actions);
-        self.batch(STEP)
+        if let Some(m) = active_mask {
+            self.map.inputs(&self.layout.reset_mask).copy_from_slice(m);
+            self.batch(STEP_MASKED)
+        } else if let Some(s) = next_seeds {
+            self.map.inputs(&self.layout.reset_seeds).copy_from_slice(s);
+            self.batch(STEP_SEEDED)
+        } else {
+            self.batch(STEP)
+        }
     }
 
     pub fn step(
@@ -623,7 +641,7 @@ impl MpSimPool {
         rewards: &mut [f32],
         dones: &mut [u8],
     ) -> Result<(), RlError> {
-        self.advance(actions, rewards.len(), dones.len())?;
+        self.advance(actions, None, None, rewards.len(), dones.len())?;
         rewards.copy_from_slice(self.map.read(&self.layout.rewards));
         dones.copy_from_slice(self.map.read(&self.layout.dones));
         Ok(())
@@ -635,7 +653,34 @@ impl MpSimPool {
         rewards: &mut [MaybeUninit<f32>],
         dones: &mut [MaybeUninit<u8>],
     ) -> Result<(), RlError> {
-        self.advance(actions, rewards.len(), dones.len())?;
+        self.step_with_next_seeds_into_uninit(actions, None, rewards, dones)
+    }
+
+    pub fn step_with_next_seeds_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        next_seeds: Option<&[u64]>,
+        rewards: &mut [MaybeUninit<f32>],
+        dones: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        self.advance(actions, None, next_seeds, rewards.len(), dones.len())?;
+        for (out, &v) in rewards.iter_mut().zip(self.map.read(&self.layout.rewards)) {
+            out.write(v);
+        }
+        for (out, &v) in dones.iter_mut().zip(self.map.read(&self.layout.dones)) {
+            out.write(v);
+        }
+        Ok(())
+    }
+
+    pub fn step_masked_into_uninit(
+        &mut self,
+        actions: &[NativeAction],
+        active_mask: &[u8],
+        rewards: &mut [MaybeUninit<f32>],
+        dones: &mut [MaybeUninit<u8>],
+    ) -> Result<(), RlError> {
+        self.advance(actions, Some(active_mask), None, rewards.len(), dones.len())?;
         for (out, &v) in rewards.iter_mut().zip(self.map.read(&self.layout.rewards)) {
             out.write(v);
         }
@@ -837,6 +882,12 @@ fn worker_loop(out: &mut File) -> Result<(), RlError> {
         layout.encode(&mut map, i, &instance)?;
         envs.push(instance);
     }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Return freed zip-decompression and boot heap arenas to the OS before training
+        // so WSL2 does not retain hundreds of MiB of transient startup RSS per worker.
+        libc::malloc_trim(0);
+    }
     let mut seq = 1u32;
     map.read(&layout.controls)[index]
         .completed
@@ -856,7 +907,7 @@ fn worker_loop(out: &mut File) -> Result<(), RlError> {
         }
         seq = seq.wrapping_add(1);
         let op = u64::from_le_bytes(command) as u32;
-        if !matches!(op, STEP | RESET | RESET_SEEDED)
+        if !matches!(op, STEP | STEP_MASKED | STEP_SEEDED | RESET | RESET_SEEDED)
             || command != frame(op, seq)
             || map.read(&layout.controls)[index]
                 .requested
@@ -866,12 +917,31 @@ fn worker_loop(out: &mut File) -> Result<(), RlError> {
             return Err(RlError::Pool("invalid or out-of-order command".into()));
         }
         for (i, instance) in (start..end).zip(&mut envs) {
-            if op == STEP {
+            if op == STEP || op == STEP_SEEDED {
+                let action = map.read(&layout.actions)[i];
+                let next_seed = (op == STEP_SEEDED).then(|| map.read(&layout.reset_seeds)[i]);
+                let (reward, done) = instance
+                    .step_with_next_seed(action, next_seed)
+                    .map_err(|e| RlError::Sim(format!("environment {i}, batch {seq}: {e}")))?;
+                // SAFETY: as for Layout::encode, each child owns only its rows.
+                unsafe {
+                    layout.rewards.row_mut(map.ptr, i, 1)[0] = reward;
+                    layout.dones.row_mut(map.ptr, i, 1)[0] = u8::from(done);
+                }
+            } else if op == STEP_MASKED {
+                if map.read(&layout.reset_mask)[i] == 0 {
+                    unsafe {
+                        layout.rewards.row_mut(map.ptr, i, 1)[0] = 0.0;
+                        layout.dones.row_mut(map.ptr, i, 1)[0] = 0;
+                        layout.outcomes.row_mut(map.ptr, i, 1)[0] = 0;
+                        layout.step_damage.row_mut(map.ptr, i, 1)[0] = 0.0;
+                    }
+                    continue;
+                }
                 let action = map.read(&layout.actions)[i];
                 let (reward, done) = instance
                     .step(action)
                     .map_err(|e| RlError::Sim(format!("environment {i}, batch {seq}: {e}")))?;
-                // SAFETY: as for Layout::encode, each child owns only its rows.
                 unsafe {
                     layout.rewards.row_mut(map.ptr, i, 1)[0] = reward;
                     layout.dones.row_mut(map.ptr, i, 1)[0] = u8::from(done);

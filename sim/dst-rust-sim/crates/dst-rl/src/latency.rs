@@ -375,6 +375,34 @@ impl<T: Clone> ObsDelayRing<T> {
         best.or_else(|| self.ring.front().map(|(_, v)| v))
     }
 
+    /// Consumes and returns the same snapshot as [`Self::read_at`], avoiding `.clone()` once the
+    /// next periodic decision tick (`current_tick + next_step_ticks`) moves past this snapshot.
+    ///
+    /// Precondition: the caller pushes snapshots at every tick `t` where
+    /// `(t + delay_ticks) % next_step_ticks == 0` (so the next read at `current_tick + next_step_ticks`
+    /// is guaranteed to have a fresh entry at `next_target` once `next_target > front_tick`).
+    pub fn take_at(&mut self, current_tick: u64, next_step_ticks: u64) -> Option<T> {
+        if self.ring.is_empty() {
+            return None;
+        }
+        if self.delay_ticks == 0 {
+            return self.ring.pop_back().map(|(_, v)| v);
+        }
+        let target_tick = current_tick.saturating_sub(self.delay_ticks);
+        while self.ring.len() >= 2 && self.ring[1].0 <= target_tick {
+            self.ring.pop_front();
+        }
+        let next_target = current_tick
+            .saturating_add(next_step_ticks)
+            .saturating_sub(self.delay_ticks);
+        let front_tick = self.ring[0].0;
+        if next_step_ticks == 0 || next_target <= front_tick {
+            Some(self.ring[0].1.clone())
+        } else {
+            self.ring.pop_front().map(|(_, v)| v)
+        }
+    }
+
     /// Convenience helper stamping `latest` at `sim_tick` and returning the tick-delayed snapshot.
     pub fn push_and_read_at(&mut self, sim_tick: u64, latest: T) -> T {
         if self.delay_ticks == 0 {
