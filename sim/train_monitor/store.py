@@ -1349,6 +1349,102 @@ class MonitorStore:
             out.sort(key=lambda r: (r["status"] != "running", -(r["start_time"] or 0)))
             return out
 
+    def list_checkpoints(self, run_id: str) -> list[dict[str, Any]]:
+        """Return ordered selectable checkpoint options for a run (resolvable by resolve_checkpoint_file)."""
+        with self._lock:
+            run = self.client.get_run(run_id)
+            art = self._contained_artifact_dir(run.info.artifact_uri).resolve()
+            evals = _read_jsonl(art / "monitor" / "evals_index.jsonl")
+            eval_by_rel: dict[str, dict[str, Any]] = {}
+            best_eval: dict[str, Any] | None = None
+            for ev in evals:
+                rel = ev.get("checkpoint_relpath")
+                if isinstance(rel, str) and rel:
+                    eval_by_rel[rel] = ev
+                if ev.get("is_best"):
+                    if best_eval is None or int(ev.get("step", 0)) >= int(best_eval.get("step", 0)):
+                        best_eval = ev
+
+            options: list[dict[str, Any]] = []
+            seen: set[str] = set()
+
+            def _add(value: str, label: str, kind: str) -> None:
+                if value in seen:
+                    return
+                seen.add(value)
+                options.append({"value": value, "label": label, "kind": kind})
+
+            # 1. Canonical shortcuts if resolvable
+            for alias_name, kind in (("best.pt", "best"), ("latest.pt", "latest")):
+                try:
+                    self.resolve_checkpoint_file(run_id, alias_name)
+                except (FileNotFoundError, ValueError):
+                    continue
+                if alias_name == "best.pt" and best_eval is not None:
+                    win = best_eval.get("win_rate")
+                    step = best_eval.get("step")
+                    win_txt = f" · {float(win) * 100:.1f}% win" if isinstance(win, (int, float)) else ""
+                    step_txt = f"step {int(step):,}" if isinstance(step, int) else ""
+                    meta = f"{step_txt}{win_txt}".strip(" ·")
+                    label = f"best.pt ({meta})" if meta else "best.pt"
+                else:
+                    label = alias_name
+                _add(alias_name, label, kind)
+
+            # 2. Versioned/immutable checkpoints inside run artifacts (newest first)
+            ckpt_dir = art / "checkpoints"
+            if ckpt_dir.is_dir():
+                rel_paths: list[str] = []
+                for p in ckpt_dir.rglob("*.pt"):
+                    if not p.is_file():
+                        continue
+                    try:
+                        rp = p.resolve()
+                    except OSError:
+                        continue
+                    if art not in rp.parents:
+                        continue
+                    rel_paths.append(p.relative_to(art).as_posix())
+                for rel in sorted(rel_paths, reverse=True):
+                    if rel in ("checkpoints/best.pt", "checkpoints/latest.pt"):
+                        continue
+                    short = rel[len("checkpoints/"):] if rel.startswith("checkpoints/") else rel
+                    ev = eval_by_rel.get(rel)
+                    if ev is not None:
+                        win = ev.get("win_rate")
+                        step = ev.get("step")
+                        parts = []
+                        if isinstance(step, int):
+                            parts.append(f"step {step:,}")
+                        if isinstance(win, (int, float)):
+                            parts.append(f"{float(win) * 100:.1f}% win")
+                        label = f"{short} ({' · '.join(parts)})" if parts else short
+                    else:
+                        label = short
+                    _add(rel, label, "artifact")
+
+            # 3. Additional flat .pt files in trusted local import dir (never remote tags)
+            trusted = self._trusted_local_dirs.get(run_id)
+            if trusted:
+                base = Path(trusted).resolve()
+                if base.is_dir():
+                    for p in sorted(base.glob("*.pt"), reverse=True):
+                        if not p.is_file():
+                            continue
+                        r = p.resolve()
+                        if base not in r.parents:
+                            continue
+                        if p.name in ("best.pt", "latest.pt"):
+                            continue
+                        ref = f"checkpoints/{p.name}"
+                        try:
+                            _validate_upload_artifact_path(ref, allow_hub_namespaces=True)
+                        except ValueError:
+                            continue
+                        _add(ref, f"{p.name} (local)", "local")
+
+            return options
+
     def get_run_detail(self, run_id: str) -> dict[str, Any]:
         with self._lock:
             run = self.client.get_run(run_id)
@@ -1361,6 +1457,7 @@ class MonitorStore:
                 p.relative_to(art).as_posix()
                 for p in (art / "checkpoints").rglob("*.pt")
             ) if (art / "checkpoints").is_dir() else []
+            ckpt_options = self.list_checkpoints(run_id)
             return {
                 "run_id": run_id,
                 "experiment": exp.name,
@@ -1373,6 +1470,7 @@ class MonitorStore:
                 "evals": evals,
                 "replays": replays,
                 "checkpoints": ckpts,
+                "checkpoint_options": ckpt_options,
                 "heartbeat": self._heartbeats.get(run_id),
             }
 

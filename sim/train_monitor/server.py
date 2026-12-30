@@ -399,6 +399,26 @@ def create_ingest_app(store: MonitorStore, *, token: str) -> FastAPI:
     return app
 
 
+def _scenario_catalog() -> tuple[list[dict[str, Any]], list[str]]:
+    from sim.native_train.env import (
+        ALL_REAL_LUA_SCENARIOS,
+        CAVES_STAGE_A,
+        CAVES_STAGE_B,
+        OVERWORLD_STAGE_A,
+        OVERWORLD_STAGE_B,
+        SCENARIOS,
+    )
+
+    groups = [
+        {"label": f"Overworld Stage A ({len(OVERWORLD_STAGE_A)})", "shard": "overworld", "stage": "stage_a", "scenarios": list(OVERWORLD_STAGE_A)},
+        {"label": f"Overworld Stage B ({len(OVERWORLD_STAGE_B)})", "shard": "overworld", "stage": "stage_b", "scenarios": list(OVERWORLD_STAGE_B)},
+        {"label": f"Caves Stage A ({len(CAVES_STAGE_A)})", "shard": "caves", "stage": "stage_a", "scenarios": list(CAVES_STAGE_A)},
+        {"label": f"Caves Stage B ({len(CAVES_STAGE_B)})", "shard": "caves", "stage": "stage_b", "scenarios": list(CAVES_STAGE_B)},
+        {"label": f"Base ({len(SCENARIOS)})", "shard": "all", "stage": "base", "scenarios": [s.name for s in SCENARIOS]},
+    ]
+    return groups, list(ALL_REAL_LUA_SCENARIOS)
+
+
 # ----- Listener 1: Private Tailscale Dashboard + dst-viewer Proxy App -----
 
 def create_ui_app(
@@ -428,11 +448,14 @@ def create_ui_app(
 
     @app.get("/monitor/api/info")
     def monitor_info() -> dict[str, Any]:
+        scenario_groups, scenarios = _scenario_catalog()
         return {
             "mlflow_url": mlflow_url,
             "tracking_uri": store.tracking_uri,
             "viewer": viewer_mgr.status(),
             "allowed_aliases": sorted(ALLOWED_MODEL_ALIASES),
+            "scenario_groups": scenario_groups,
+            "scenarios": scenarios,
         }
 
     @app.get("/monitor/api/runs")

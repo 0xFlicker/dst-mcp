@@ -956,11 +956,98 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
     throw new Error('pending primary render overwrote comparison load failure');
   }
   console.log('OK_SCORECARD_RACE');
+
+  // Checkpoint & scenario dropdowns: grouped scenarios, per-run checkpoints, and rapid run-switch race safety.
+  state.scenarioGroups = [
+    { label: 'Overworld Stage A (2)', scenarios: ['ow_s1_spider_zero_hit', 'ow_s1_tentacle_solo'] },
+    { label: 'Caves Stage A (1)', scenarios: ['cv_s1_cave_spiders'] },
+  ];
+  populateScenarioSelectors();
+  if (elements['recScenario'].value !== 'ow_s1_tentacle_solo') {
+    throw new Error('recScenario did not default to ow_s1_tentacle_solo: ' + elements['recScenario'].value);
+  }
+  if (elements['recScenario'].children.length !== 2 || elements['recScenario'].children[0].tagName !== 'optgroup') {
+    throw new Error('recScenario did not render grouped optgroups');
+  }
+  state.detailByRun['rCkptA'] = {
+    checkpoint_options: [
+      { value: 'best.pt', label: 'best.pt (step 100 · 80.0% win)' },
+      { value: 'checkpoints/registered/step-000000100.pt', label: 'registered/step-000000100.pt' },
+    ],
+  };
+  elements['recRunSel'].value = 'rCkptA';
+  await syncCheckpointSelector('recCkpt', 'rCkptA', 'best.pt');
+  if (elements['recCkpt'].value !== 'best.pt' || elements['recCkpt'].children.length !== 2) {
+    throw new Error('recCkpt did not populate checkpoint options for rCkptA');
+  }
+  // Rapid switch: rSlow starts loading, then user switches to rFast; rSlow resolving later must NOT overwrite rFast!
+  elements['recRunSel'].value = 'rSlow';
+  const pSlow = syncCheckpointSelector('recCkpt', 'rSlow', 'best.pt');
+  elements['recRunSel'].value = 'rFast';
+  const pFast = syncCheckpointSelector('recCkpt', 'rFast', 'best.pt');
+  pending['/monitor/api/runs/rFast/metrics']({ ok: true, json: async () => ({ rows: [] }) });
+  pending['/monitor/api/runs/rFast']({ ok: true, json: async () => ({
+    checkpoint_options: [{ value: 'checkpoints/fast.pt', label: 'fast.pt' }],
+  }) });
+  await pFast;
+  pending['/monitor/api/runs/rSlow/metrics']({ ok: true, json: async () => ({ rows: [] }) });
+  pending['/monitor/api/runs/rSlow']({ ok: true, json: async () => ({
+    checkpoint_options: [{ value: 'checkpoints/slow.pt', label: 'slow.pt' }],
+  }) });
+  await pSlow;
+  if (elements['recCkpt'].value !== 'checkpoints/fast.pt') {
+    throw new Error('stale checkpoint response overwrote newer run selection: ' + elements['recCkpt'].value);
+  }
+  console.log('OK_DROPDOWNS');
 })().catch(e => { console.error(e); process.exit(1); });
 """
             proc = subprocess.run(["node", "-e", harness], capture_output=True, text=True, timeout=10, check=False)
             self.assertEqual(proc.returncode, 0, msg=f"Node SPA race test failed: {proc.stderr}\n{proc.stdout}")
             self.assertIn("OK_SCORECARD_RACE", proc.stdout)
+            self.assertIn("OK_DROPDOWNS", proc.stdout)
+
+        # Verify backend /monitor/api/info scenario catalog & store.list_checkpoints / get_run_detail checkpoint_options.
+        from sim.native_train.env import ALL_REAL_LUA_SCENARIOS
+        vm = ViewerProxyManager(stage_dir=self.root / "stage_dd", viewer_bin=self.root / "nonexistent")
+        jm = ReplayJobManager(self.store)
+        try:
+            ui_client = TestClient(create_ui_app(self.store, vm, jm, allowed_hosts={"testserver"}))
+            info = ui_client.get("/monitor/api/info").json()
+            self.assertEqual(set(info["scenarios"]), set(ALL_REAL_LUA_SCENARIOS))
+            flat_from_groups = [sc for g in info["scenario_groups"] for sc in g["scenarios"]]
+            self.assertEqual(set(flat_from_groups), set(ALL_REAL_LUA_SCENARIOS))
+
+            import hashlib as _hl
+            rid_dd = self.store.upsert_run(experiment="exp-dd", run_key="dd_run")["run_id"]
+            best_sha16 = _hl.sha256(b"BEST").hexdigest()[:16]
+            imm_ckpt = f"checkpoints/best-step-000012288-{best_sha16}.pt"
+            self.store.store_artifact(rid_dd, "checkpoints/best.pt", b"BEST")
+            self.store.store_artifact(rid_dd, imm_ckpt, b"BEST")
+            self.store.store_artifact(rid_dd, "checkpoints/latest.pt", b"LATEST")
+            self.store.record_eval(
+                rid_dd,
+                step=12288,
+                update=1,
+                report=_sample_report(),
+                is_best=True,
+                checkpoint_relpath=imm_ckpt,
+            )
+            local_dir = self.root / "local_dd"
+            local_dir.mkdir()
+            (local_dir / "ckpt_u050.pt").write_bytes(b"LOCAL50")
+            self.store.set_trusted_local_dir(rid_dd, local_dir)
+            det = ui_client.get(f"/monitor/api/runs/{rid_dd}").json()
+            reg_rel = det["evals"][-1]["checkpoint_relpath"]
+            opt_vals = [o["value"] for o in det["checkpoint_options"]]
+            self.assertEqual(opt_vals[:2], ["best.pt", "latest.pt"])
+            self.assertIn(reg_rel, opt_vals)
+            self.assertIn("checkpoints/ckpt_u050.pt", opt_vals)
+            # Every advertised checkpoint_option MUST resolve through resolve_checkpoint_file!
+            for v in opt_vals:
+                p = self.store.resolve_checkpoint_file(rid_dd, v)
+                self.assertTrue(p.is_file(), f"checkpoint option {v!r} failed to resolve")
+        finally:
+            jm.shutdown()
 
         # F-023: latest_metric.json persisted and reloaded across fresh MonitorStore instances.
         rid = self.store.upsert_run(experiment="exp-o1", run_key="o1_run")["run_id"]
