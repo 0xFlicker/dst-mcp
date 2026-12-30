@@ -1,7 +1,7 @@
 # Unified Handoff & Next-Stage Plan: DST MCP + `dst-rust-sim` (`dst_native_v1`)
 
 > **Single authoritative handoff document** (collapsed from root `docs/HANDOFF.md` and `sim/dst-rust-sim/docs/HANDOFF.md` after merging the 10-crate full-game Rust DST simulator into `sim/dst-rust-sim/` at `9cb09cc`..`ac192d6`).
-> **Last updated:** December 30, 2026 (`main` at `8e646ec` + this handoff update, DST Build `768999`).
+> **Last updated:** December 30, 2026 (`main` at `c51117c` + this handoff update, DST Build `768999`).
 
 ---
 
@@ -53,7 +53,28 @@ Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam cli
 
 ---
 
-## 1.5 Next-Session Priority: CPU Lua Worker & Evaluation Speedup Plan (3-Model Competitive Audit)
+## 1.5 CPU Lua Worker, Parallel Active-Only Eval & PPO Speedup Implementation (`1518937`..`c51117c` — Tier 1 + Tier 2 LANDED & Codex R1–R3 PASS)
+
+All **Tier 1 + Tier 2** items (`T1-1` through `T2-8`) from the 3-model competitive audit landed on `main` in **`1518937`** with **Codex CLI (`gpt-6.3-astra`, medium) R1–R3 `PASS`** (`12/12` findings `F-001`..`F-012` resolved in `3658b80` and `c51117c`, `0` open/reopened P0–P2). **Tier 3 (`T3-9`, async 1-update overlap / ping-pong)** remains deferred until WSL2 RTX 3070 + i9-9900K live benchmarks show whether CPU rollout is now faster than GPU PPO.
+
+### Landed Changes & Local M5 Max Verification (`1518937`, `3658b80`, `c51117c`)
+- **T1-1 (`sim_bridge.rs`)**: Dirty-checked 907-recipe eligibility cache + first-ingredient inverted index (recursive open-container/inventory traversal with cycle guard & custom `Has` fallback) stopping early at 24 buildable recipes; positional 23-slot item array with 15-bit boolean mask (`T2-7`). Verified bit-exact across recipe/tech/inventory/freebuild/open-inventory mutations.
+- **T1-2 (`c_abi.rs`, `mp_pool.rs`, `pool.rs`, `real_lua_env.rs`, `env.py`, `eval.py`)**: `PoolOptions.lane_scenarios`, additive `dst_pool_step_masked` (`STEP_MASKED`) skipping finished lanes, global worker-budget allocation (`_allocate_worker_budget`) + 64 KiB constructor JSON splitting (`_pack_real_lua_configs`), actor-only evaluation when `--no-eval-telemetry` (`PPOConfig.eval_telemetry=False`) with per-lane finiteness validation, CUDA pinned staging buffers, and compiled `eval_actor_fn` (`reduce-overhead`, `fullgraph=True`).
+- **T1-3 (`latency.rs`, `real_lua_env.rs`)**: Zero-clone `ObsDelayRing::take_at` move semantics and exact delayed-snapshot cadence `(t + delay) % step_ticks == 0` with final-subtick deferral until `!done`.
+- **T1-4 (`real_lua_env.rs`, `ppo.py`)**: Linux LuaJIT mode control (`DST_RL_LUAJIT_MODE=tuned|off|default`, default `tuned`: `maxtrace=16000, maxmcode=32768, hotloop=200` on non-macOS-arm64) + per-update split timers (`t_fwd`, `t_step`, `t_reset`, `t_critic`, `t_rollout`, `t_update`, `t_eval`) in `metrics.jsonl`.
+- **T1-5 (`c_abi.rs`, `mp_pool.rs`, `pool.rs`, `real_lua_env.rs`, `catalog.rs`, `env.py`, `ppo.py`)**: Additive `dst_pool_step_with_next_seeds` (`STEP_SEEDED`) for single-reset PLR training directly into `next_seeds`; bounded chunked streaming of `anim_dynamic.zip`; `libc::malloc_trim(0)` after worker boot on Linux glibc.
+- **T2-6 (`model.py`, `ppo.py`, `env.py`)**: Query-0-only final attention layer (`AttentionBlock.forward_first`, 100% checkpoint-compatible) in `PrivilegedCriticNet`; deferred 1-pass chunked post-rollout critic; early KL check before actor backward & critic forward/backward (with exact full-minibatch `last_kl` via no-grad remainder); zero-copy single-pool `MultiScenarioPool` fast paths.
+- **T2-7 (`netvars.rs`, `proxies/entity.rs`, `host.rs`, `real_lua_env.rs`, `eval.py`)**: O(1) `NetVarStore::by_entity` obstacle retirement, `mlua::BorrowedStr` tag lookup, lazy `prefab.clone()` on animation error, cached `ORDER_UPDATES` sort keys, and curriculum topology fully decoupled from `num_workers`.
+- **T2-8 (`roster.rs`, `real_lua_env.rs`)**: `OwS1TentacleSolo` spawns hostile at `4.8u` (outside `4.0u` attack range, inside `6.0u` keep-target range) and enters `SGtentacle` `"taunt"` on spawn so it starts emerged and attackable on step 0 without unfair tick-0 hits.
+- **Local M5 Max Verification (Release, real Build `768999` Lua):**
+  - `cargo test --offline -p dst-lua -p dst-anim -p dst-rl`: **193/193 passed**, `clippy --all-targets -- -D warnings`: clean.
+  - Python `test_native_train.py`: **69/69 PASS** (`-W error` & `-O -W error`), `$0 Adversarial Truth Gate`: **6/6 PASS** (`actor_max_delta == 0.0`).
+  - `profile-step spider-combat`: `446.77 µs` → **`282.07 µs`** (`extract_view = 62.5 µs`, **`3,545 sps`**).
+  - Stage A `48` envs / `12` workers (`train.bin` + `priv` + RTT + `next_seeds`): **`24,756.6 sps`** (`0.25s` per 128-step rollout).
+  - 56-lane parallel active-only `val.bin` eval (`120` max_steps, `12` workers, CPU `d=192, L=3`): **`4.82s`** total incl. worker boot & standoff probe (`action_ok = 1.0000`).
+- **Pending live verification on `user@borg-pc-1` (WSL2 RTX 3070 + i9-9900K):** Stop `ow_v1_1_stage_a`, pull & rebuild `libdst_rl.so` + `dst-rl-worker`, A/B `DST_RL_LUAJIT_MODE=tuned` vs `off`, verify CUDA `torch.compile` fullgraph + `eval_actor_fn` parity & VRAM, and resume/restart training with `--compile --grad-accum-steps 2 --no-eval-telemetry`.
+
+### Original 3-Model Audit Context (Reference)
 
 Because `--compile` reduced GPU rollout to **`0.85s`** (`3.31 ms/step`) and split-backward PPO to **`2.1–8.5s`**, **~13–14s per update (~70% of training time)** is now spent in the 12 CPU Lua workers + rollout loop, AND **~5.5 min every 16 updates (~20s amortized/update)** is spent in `val.bin` evaluation (halving effective sustained throughput from `~652 sps` to `~273 sps`).
 
