@@ -840,21 +840,28 @@ class TrainingReporter:
                 scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
                 rpath = out_replays / f"{scen}-{seed}.dstreplay"
                 spath = out_replays / f"{scen}-{seed}.rl.jsonl"
+                vpath = out_replays / f"{scen}-{seed}.verified.json"
 
-                def _valid_pair(rp: Path, sp: Path) -> bool:
+                def _has_verified_marker(rp: Path, sp: Path, vp: Path) -> bool:
                     try:
-                        if not rp.is_file() or rp.stat().st_size < 8 or not sp.is_file() or sp.stat().st_size <= 0:
+                        if not (rp.is_file() and sp.is_file() and vp.is_file()):
                             return False
-                        with rp.open("rb") as f:
-                            return f.read(8) == b"DSTRPL01"
-                    except OSError:
+                        marker = json.loads(vp.read_text(encoding="utf-8"))
+                        r_sha = sha256_file(rp, use_cache=False)
+                        s_sha = sha256_file(sp, use_cache=False)
+                        return bool(
+                            r_sha and s_sha
+                            and marker.get("replay_sha256") == r_sha
+                            and marker.get("rl_sha256") == s_sha
+                        )
+                    except (OSError, json.JSONDecodeError):
                         return False
 
                 fail_reason: str | None = None
-                # Reuse an already-completed valid replay pair (e.g. retrying after a transient spool failure)
-                # so the native recorder's no-clobber check never blocks upload recovery.
-                if not _valid_pair(rpath, spath):
-                    for leftover in (rpath, spath):
+                # Reuse an existing pair ONLY when a previous rc==0 run wrote a digest-verified marker
+                # (so outputs from a failed record_replay verification can never be published on retry).
+                if not _has_verified_marker(rpath, spath, vpath):
+                    for leftover in (rpath, spath, vpath):
                         if leftover.is_file():
                             try:
                                 leftover.unlink()
@@ -879,8 +886,25 @@ class TrainingReporter:
                             fail_reason = f"record_replay rc={proc.returncode}"
                     except (OSError, subprocess.SubprocessError) as exc:
                         fail_reason = f"record_replay error: {exc}"
-                    if fail_reason is None and not _valid_pair(rpath, spath):
-                        fail_reason = f"record_replay missing valid output pair for {scen}-{seed}"
+                    if fail_reason is None:
+                        r_sha = sha256_file(rpath, use_cache=False) if rpath.is_file() else None
+                        s_sha = sha256_file(spath, use_cache=False) if spath.is_file() else None
+                        if not (r_sha and s_sha and rpath.stat().st_size >= 8 and spath.stat().st_size > 0):
+                            fail_reason = f"record_replay missing valid output pair for {scen}-{seed}"
+                        else:
+                            tmp_v = vpath.with_suffix(".verified.json.tmp")
+                            with tmp_v.open("w", encoding="utf-8") as vf:
+                                vf.write(json.dumps({"replay_sha256": r_sha, "rl_sha256": s_sha}) + "\n")
+                                vf.flush()
+                                os.fsync(vf.fileno())
+                            tmp_v.replace(vpath)
+                    else:
+                        # Clean unverified files produced by a failed recorder immediately.
+                        for bad in (rpath, spath, vpath):
+                            try:
+                                bad.unlink(missing_ok=True)
+                            except OSError:
+                                pass
 
                 if fail_reason is None:
                     meta = {

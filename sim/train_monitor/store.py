@@ -37,6 +37,7 @@ SCALAR_METRIC_KEYS = (
 )
 
 RESERVED_TAG_PREFIXES = ("dst.", "mlflow.")
+ALLOWED_HEARTBEAT_STATUSES = frozenset({"running", "finished", "failed", "stopped"})
 _IMMUTABLE_CKPT_RE = re.compile(r"^best-step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
 _REGISTERED_CKPT_RE = re.compile(r"^step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
 
@@ -125,7 +126,12 @@ def _sanitize_model_name(name: str) -> str:
 
 
 def _is_finite_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    if not isinstance(v, (int, float)) or isinstance(v, bool):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except (OverflowError, TypeError, ValueError):
+        return False
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -699,14 +705,14 @@ class MonitorStore:
                 tags.append(RunTag("dst.latest_sps", f"{float(highest_row['samples_per_second']):.1f}"))
             self.client.log_batch(run_id, tags=tags)
 
-            # 2. Only AFTER MLflow accepts all writes, append to cache (updating committed_steps per row
-            #    so a subsequent summary write failure cannot cause duplicate MLflow/JSONL appends on retry).
+            # 2. Only AFTER MLflow accepts all writes, append to cache and update in-memory step/highest
+            #    indexes BEFORE the fallible summary write so mixed retries cannot regress progress.
             cache_path = art / "monitor" / "metrics_cache.jsonl"
             for row in pending_rows:
                 _append_jsonl(cache_path, row)
                 committed_steps.add(int(row["steps"]))
-            _atomic_write_text(lm_file, json.dumps(highest_row, allow_nan=False) + "\n")
             self._latest_metric[run_id] = highest_row
+            _atomic_write_text(lm_file, json.dumps(highest_row, allow_nan=False) + "\n")
             added = len(pending_rows)
 
         self.publish_event("metrics", {"run_id": run_id, "added": added, "latest": highest_row})
@@ -744,18 +750,37 @@ class MonitorStore:
         return reg_rel
 
     def _validate_eval_report(self, report: Any) -> dict[str, Any]:
-        """Validate evaluation report structure & finite JSON BEFORE writing any artifacts or metadata."""
+        """Validate evaluation report structure, scalar types, metric names & finite JSON BEFORE persistence."""
         if not isinstance(report, Mapping):
             raise ValueError("evaluation report must be a JSON object")
         for obj_key in ("overall", "tiers", "standoff"):
             val = report.get(obj_key)
             if val is not None and not isinstance(val, Mapping):
                 raise ValueError(f"evaluation report {obj_key!r} must be an object")
+        ov = report.get("overall")
+        if isinstance(ov, Mapping):
+            for num_k in (
+                "win_rate", "avg_return", "death_rate", "avg_dmg_taken",
+                "avg_hits_taken", "avg_steps", "action_ok_rate",
+                "nonfinite_observations", "illegal_action_attempts",
+            ):
+                if num_k in ov and ov[num_k] is not None and not _is_finite_number(ov[num_k]):
+                    raise ValueError(f"evaluation report overall.{num_k} must be a finite number, got {ov[num_k]!r}")
         tiers = report.get("tiers")
         if isinstance(tiers, Mapping):
             for tname, tval in tiers.items():
-                if not isinstance(tname, str) or not isinstance(tval, Mapping):
-                    raise ValueError(f"evaluation report tier {tname!r} must be an object")
+                if not isinstance(tname, str) or not tname.strip() or not isinstance(tval, Mapping):
+                    raise ValueError(f"evaluation report tier {tname!r} must be a non-empty name mapping to an object")
+                if len(_sanitize_mlflow_metric_name(f"tier_hits/{tname}")) > 250:
+                    raise ValueError(f"evaluation report tier name too long for MLflow metric: {tname!r}")
+                for tnum_k in ("win_rate", "avg_hits_taken", "avg_dmg_taken", "avg_return"):
+                    if tnum_k in tval and tval[tnum_k] is not None and not _is_finite_number(tval[tnum_k]):
+                        raise ValueError(f"evaluation report tier {tname!r}.{tnum_k} must be a finite number")
+        st = report.get("standoff")
+        if isinstance(st, Mapping):
+            for sk in ("passed", "total"):
+                if sk in st and st[sk] is not None and not _is_finite_number(st[sk]):
+                    raise ValueError(f"evaluation report standoff.{sk} must be a finite number")
         for list_key in ("buried_verbs", "spammed_verbs"):
             val = report.get(list_key)
             if val is not None and (not isinstance(val, list) or not all(isinstance(x, str) for x in val)):
@@ -1021,8 +1046,12 @@ class MonitorStore:
         return res
 
     def record_heartbeat(self, run_id: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        hb_status = str(payload.get("status") or "running")
+        if hb_status not in ALLOWED_HEARTBEAT_STATUSES:
+            raise ValueError(f"unsupported heartbeat status {hb_status!r}; expected one of {sorted(ALLOWED_HEARTBEAT_STATUSES)}")
         with self._lock:
             hb = dict(payload)
+            hb["status"] = hb_status
             hb["ts"] = float(hb.get("ts") or time.time())
             art = self.run_artifact_dir(run_id)
             rstate = self._load_run_state_locked(run_id, art)
@@ -1030,13 +1059,16 @@ class MonitorStore:
             hb_seg = hb.get("segment_id")
             active_seg = rstate.get("active_segment_id")
 
-            # F-033: Accepted live segments own run lifecycle; superseded/terminated segments cannot reclaim ownership
-            # or overwrite a newer segment's running/terminal state.
-            if hb.get("status") == "running":
+            # F-033: Once a live segment owns the run, reject EVERY heartbeat (running or terminal)
+            # whose segment_id differs from active_seg — including omitted segment_id (None)!
+            if active_seg and hb_seg != active_seg:
+                if hb_status in ("finished", "failed", "stopped") and hb_seg and hb_seg not in rstate["terminated_segments"]:
+                    rstate["terminated_segments"].append(hb_seg)
+                    self._save_run_state_locked(run_id, art, rstate)
+                return prev or hb
+
+            if hb_status == "running":
                 if hb_seg and (hb_seg in rstate["terminated_segments"] or hb_seg in rstate["superseded_segments"]):
-                    return prev or hb
-                if active_seg and hb_seg and hb_seg != active_seg:
-                    # Do not let an unregistered or non-owning segment reclaim ownership via heartbeat.
                     return prev or hb
                 if (
                     not hb_seg
@@ -1051,28 +1083,19 @@ class MonitorStore:
                 self._reactivate_mlflow_run_locked(run_id)
                 self._heartbeats[run_id] = hb
                 _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
-            elif hb.get("status") in ("finished", "failed", "stopped"):
+            else:
                 if hb_seg and hb_seg in rstate["superseded_segments"]:
                     if hb_seg not in rstate["terminated_segments"]:
                         rstate["terminated_segments"].append(hb_seg)
                         self._save_run_state_locked(run_id, art, rstate)
                     return prev or hb
-                if active_seg and hb_seg != active_seg:
-                    # Ignore delayed beats for non-owning segments AND unsegmented backfill beats once a live segment owns the run.
-                    if hb_seg and hb_seg not in rstate["terminated_segments"]:
-                        rstate["terminated_segments"].append(hb_seg)
-                        self._save_run_state_locked(run_id, art, rstate)
-                    return prev or hb
 
                 # F-005: Propagate MLflow set_terminated failures so transient DB errors return 503 and retry!
-                ml_status = {"finished": "FINISHED", "failed": "FAILED", "stopped": "KILLED"}[hb["status"]]
+                ml_status = {"finished": "FINISHED", "failed": "FAILED", "stopped": "KILLED"}[hb_status]
                 self.client.set_terminated(run_id, status=ml_status)
                 if hb_seg and hb_seg not in rstate["terminated_segments"]:
                     rstate["terminated_segments"].append(hb_seg)
                     self._save_run_state_locked(run_id, art, rstate)
-                self._heartbeats[run_id] = hb
-                _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
-            else:
                 self._heartbeats[run_id] = hb
                 _atomic_write_text(art / "monitor" / "heartbeat.json", json.dumps(hb, allow_nan=False) + "\n")
         self.publish_event("heartbeat", {"run_id": run_id, "heartbeat": hb})

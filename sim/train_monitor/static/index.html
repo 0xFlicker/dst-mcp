@@ -286,6 +286,7 @@ const state = {
   scSort: { key: 'scenario', asc: true },
   scSelectedRun: null,
   scSelectedStep: null,
+  scCmpStatus: 'idle',
   charts: {},
   diffSelection: null,
   refreshGen: 0,
@@ -350,8 +351,6 @@ document.getElementById('btnRefresh').addEventListener('click', () => refreshAll
 document.getElementById('xAxisSel').addEventListener('change', renderCharts);
 document.getElementById('showSegMarkers').addEventListener('change', renderCharts);
 document.getElementById('scRunSel').addEventListener('change', () => {
-  state.scSelectedRun = document.getElementById('scRunSel').value;
-  state.scSelectedStep = null;
   loadScorecardEvals();
 });
 document.getElementById('scEvalSel').addEventListener('change', () => {
@@ -771,18 +770,30 @@ async function loadCompareEvals() {
   const gen = ++state.scCmpGen;
   const rid = document.getElementById('scCmpRunSel').value;
   const sel = document.getElementById('scCmpEvalSel');
-  if (!rid) { sel.replaceChildren(h('option', { value: '' }, '-')); await renderScorecard(); return; }
+  if (!rid) {
+    state.scCmpStatus = 'idle';
+    sel.replaceChildren(h('option', { value: '' }, '-'));
+    await renderScorecard();
+    return;
+  }
+  // F-022: Invalidate any in-flight scorecard render immediately while comparison run loads.
+  ++state.scorecardGen;
+  state.scCmpStatus = 'loading';
   sel.replaceChildren(h('option', { value: '' }, 'Loading...'));
+  _resetScorecardDisplay('Loading comparison run...');
   try {
     await ensureLoaded([rid]);
   } catch (err) {
     if (gen === state.scCmpGen && document.getElementById('scCmpRunSel').value === rid) {
+      ++state.scorecardGen;
+      state.scCmpStatus = 'error';
       sel.replaceChildren(h('option', { value: '' }, 'Load failed'));
       _resetScorecardDisplay(`Failed to load comparison run: ${err.message || err}`, true);
     }
     return;
   }
   if (gen !== state.scCmpGen || document.getElementById('scCmpRunSel').value !== rid) return;
+  state.scCmpStatus = 'ready';
   const evals = (state.detailByRun[rid]?.evals || []).slice().reverse();
   const prev = sel.value;
   sel.replaceChildren(...evals.map(e =>
@@ -814,6 +825,13 @@ async function renderScorecard() {
   const noteEl = document.getElementById('scWeightNote');
   if (!rid || !step) {
     _resetScorecardDisplay('No validation report available');
+    return;
+  }
+  if (cmpRid && state.scCmpStatus !== 'ready') {
+    _resetScorecardDisplay(
+      state.scCmpStatus === 'error' ? 'Failed to load comparison run' : 'Loading comparison run...',
+      state.scCmpStatus === 'error',
+    );
     return;
   }
   // F-022: Immediately invalidate previous scorecard rows, pills, verb strip, note, and buttons before awaiting.

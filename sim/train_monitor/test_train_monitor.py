@@ -231,11 +231,15 @@ class TrainMonitorTests(unittest.TestCase):
         with patch("sim.train_monitor.store._atomic_write_text", side_effect=_fail_lm):
             with self.assertRaises(OSError):
                 self.store.record_metrics(rid, [{"steps": 120, "update": 2, "actor_loss": -0.04}])
-        # Retry sees step 120 already committed -> adds 0 duplicate rows AND repairs latest_metric.json!
-        self.assertEqual(self.store.record_metrics(rid, [{"steps": 120, "update": 2, "actor_loss": -0.04}]), 0)
+        # F-034: Mixed retry [120, 110] after latest_metric.json OSError MUST NOT regress latest step from 120 to 110!
+        self.assertEqual(self.store.record_metrics(rid, [
+            {"steps": 120, "update": 2, "actor_loss": -0.04},
+            {"steps": 110, "update": 1, "actor_loss": -0.06},
+        ]), 1)
         self.assertEqual(sum(1 for r in self.store.get_run_metrics(rid) if r["steps"] == 120), 1)
         lm_path = self.store.run_artifact_dir(rid) / "monitor" / "latest_metric.json"
         self.assertEqual(json.loads(lm_path.read_text(encoding="utf-8"))["steps"], 120)
+        self.assertEqual(self.store.get_run_detail(rid)["tags"]["dst.latest_step"], "120")
 
         # F-012 / F-025 / F-032 / F-037 / F-038 / F-039: Segment dedup, provenance enrichment + newest-segment tag precedence.
         s1 = self.store.record_segment(rid, {"segment_id": "seg-abc", "start_step": 0, "git_sha": "1111111"})
@@ -264,10 +268,16 @@ class TrainMonitorTests(unittest.TestCase):
             })
         self.assertEqual(len(self.store.get_run_detail(rid)["segments"]), 2)
 
-        # F-040: Malformed eval report (e.g. tiers=[1]) is rejected BEFORE persisting meta.json, allowing valid retry!
-        with self.assertRaises(ValueError):
-            self.store.record_eval(rid, step=100, update=1, report={"tiers": ["bad_list"]}, is_best=False)
-        self.assertFalse((self.store.run_artifact_dir(rid) / "evals" / "eval-000000100" / "meta.json").exists())
+        # F-040: Malformed eval reports (list tiers, string overall.win_rate, huge overflow int) are rejected
+        # BEFORE persisting meta.json, allowing a valid retry at the same step!
+        for bad_rep in (
+            {"tiers": ["bad_list"]},
+            {"overall": {"win_rate": "bad"}},
+            {"overall": {"win_rate": 10**400}},
+        ):
+            with self.assertRaises(ValueError):
+                self.store.record_eval(rid, step=100, update=1, report=bad_rep, is_best=True)
+            self.assertFalse((self.store.run_artifact_dir(rid) / "evals" / "eval-000000100" / "meta.json").exists())
 
         # Eval without checkpoint must NOT register a bare directory as a Model Version.
         ev_no_ckpt = self.store.record_eval(rid, step=100, update=1, report=_sample_report(), is_best=True)
@@ -350,8 +360,12 @@ class TrainMonitorTests(unittest.TestCase):
         # seg-super-b finishes cleanly.
         self.store.record_heartbeat(rid, {"status": "finished", "segment_id": "seg-super-b", "steps": 350})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
-        # Delayed failed beat from superseded seg-resumed MUST NOT overwrite seg-super-b's finished status!
+        # Delayed failed beat from superseded seg-resumed, unsegmented running beat >5s later, and unknown status
+        # MUST NOT overwrite or reactivate terminated owner seg-super-b!
         self.store.record_heartbeat(rid, {"status": "failed", "segment_id": "seg-resumed", "steps": 215})
+        self.store.record_heartbeat(rid, {"status": "running", "ts": time.time() + 100.0, "steps": 220})
+        with self.assertRaises(ValueError):
+            self.store.record_heartbeat(rid, {"status": "bogus_status"})
         self.assertEqual(self.store.get_run_detail(rid)["status"], "finished")
         self.assertEqual({r["run_id"]: r for r in self.store.list_runs()}[rid]["status"], "finished")
 
@@ -562,7 +576,8 @@ class TrainMonitorTests(unittest.TestCase):
             hashlib.sha256((self.root / "ppo_live" / "latest.pt").read_bytes()).hexdigest(),
         )
 
-        # F-013: Persisted replay recovery reuses an existing valid replay pair without re-running subprocess!
+        # F-013: Persisted replay recovery reuses a digest-verified pair (with .verified.json) without re-running subprocess,
+        # while unverified leftovers (no .verified.json) are NOT blindly uploaded!
         rec_dir = self.root / "replay_recover"
         rec_dir.mkdir()
         ckpt_snap = rec_dir / "snap.pt"
@@ -570,8 +585,17 @@ class TrainMonitorTests(unittest.TestCase):
         ckpt_sha = hashlib.sha256(b"SNAP_BYTES").hexdigest()
         out_rep = rec_dir / "replays" / f"step-000000100-{ckpt_sha[:8]}"
         out_rep.mkdir(parents=True)
-        (out_rep / "ow_s1_tallbird-1000014.dstreplay").write_bytes(b"DSTRPL01_VALID")
-        (out_rep / "ow_s1_tallbird-1000014.rl.jsonl").write_text("{}\n", encoding="utf-8")
+        rep_bytes = b"DSTRPL01_VALID"
+        tel_bytes = b'{"t":0}\n'
+        (out_rep / "ow_s1_tallbird-1000014.dstreplay").write_bytes(rep_bytes)
+        (out_rep / "ow_s1_tallbird-1000014.rl.jsonl").write_bytes(tel_bytes)
+        (out_rep / "ow_s1_tallbird-1000014.verified.json").write_text(
+            json.dumps({
+                "replay_sha256": hashlib.sha256(rep_bytes).hexdigest(),
+                "rl_sha256": hashlib.sha256(tel_bytes).hexdigest(),
+            }) + "\n",
+            encoding="utf-8",
+        )
         (rec_dir / "tracker_replay_pending.jsonl").write_text(
             json.dumps({
                 "job_id": "job1", "step": 100, "ckpt_snap": str(ckpt_snap),
@@ -854,17 +878,34 @@ global.fetch = (url) => new Promise(resolve => { pending[url] = resolve; });
     throw new Error('failed eval fetch left stale pills or verbStrip behind');
   }
 
-  // F-022: Switching to a run whose detail load rejects clears previous options, rows, pills, and shows error!
+  // F-022: Switching runs via the actual #scRunSel change listener synchronously clears previous options, rows, pills!
   elements['scRunSel'].value = 'rFail';
-  const lFail = loadScorecardEvals();
+  const lFailPromise = elements['scRunSel'].listeners['change']();
   if (elements['scEvalSel'].children.length !== 0) {
-    throw new Error('switching runs did not synchronously clear previous eval options');
+    throw new Error('dropdown change listener did not synchronously clear previous eval options');
+  }
+  if (elements['scOverallPill'].textContent !== '-' || elements['scTbody'].children[0].children[0].children[0].text !== 'Loading run evaluations...') {
+    throw new Error('dropdown change listener left previous run pills or rows visible while loading');
   }
   pending['/monitor/api/runs/rFail/metrics']({ ok: false, status: 503, text: async () => 'offline' });
   pending['/monitor/api/runs/rFail']({ ok: false, status: 503, text: async () => 'offline' });
-  await lFail;
+  await new Promise(r => setTimeout(r, 0));
   if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load run details')) {
     throw new Error('rejected ensureLoaded did not render error state');
+  }
+
+  // F-022: Comparison-run load failure invalidates in-flight renderScorecard and stays in error state!
+  elements['scRunSel'].value = 'rB';
+  elements['scEvalSel'].value = '500';
+  const pPrimary = renderScorecard();
+  elements['scCmpRunSel'].value = 'rCmpBad';
+  const pCmp = loadCompareEvals();
+  pending['/monitor/api/runs/rCmpBad/metrics']({ ok: false, status: 500, text: async () => 'cmp_err' });
+  pending['/monitor/api/runs/rCmpBad']({ ok: false, status: 500, text: async () => 'cmp_err' });
+  await pCmp;
+  await pPrimary;
+  if (!elements['scTbody'].children[0].children[0].children[0].text.includes('Failed to load comparison run')) {
+    throw new Error('pending primary render overwrote comparison load failure');
   }
   console.log('OK_SCORECARD_RACE');
 })().catch(e => { console.error(e); process.exit(1); });
