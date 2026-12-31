@@ -663,11 +663,26 @@ pub fn translate_native_action(
                         action.arg1
                     ))
                 })?;
-            // Buffered inventory action — NEVER emit movement RPC on this tick!
-            rpcs.push(ClientRpc::UseItemFromInvTile {
-                action: act.to_owned(),
-                item_guid: item.guid,
-            });
+            // Buffered action — NEVER emit movement RPC on this tick!
+            if act == "TOSS" {
+                let [tx, tz] = item.toss_target.ok_or_else(|| {
+                    RlError::InvalidArg(format!(
+                        "INV_USE inventory slot {} TOSS missing client landing point",
+                        action.arg1
+                    ))
+                })?;
+                rpcs.push(ClientRpc::RightClick {
+                    action: "TOSS".to_owned(),
+                    x: tx,
+                    z: tz,
+                    target: None,
+                });
+            } else {
+                rpcs.push(ClientRpc::UseItemFromInvTile {
+                    action: act.to_owned(),
+                    item_guid: item.guid,
+                });
+            }
         }
         NativeVerb::InvDrop => {
             let slot = usize::from(action.arg1);
@@ -901,6 +916,67 @@ mod tests {
                 arg2: 0,
             },
             &padded,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn f001_inv_use_toss_translates_to_point_targeted_right_click() {
+        let mut view = ZeroCheatView::default();
+        view.player.has_torch_toss = true;
+        view.inv[0] = Some(ClientInvSlot {
+            guid: Guid(77),
+            slot_kind: InvSlotKind::Hands,
+            prefab: "torch".to_owned(),
+            pct: 0.8,
+            is_equippable: true,
+            equip_slot: crate::zero_cheat::EquipSlotKind::Hands,
+            can_toss_torch: true,
+            toss_target: Some([2.25, -1.5]),
+            use_action: Some("TOSS".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        view.masks.inv_use_mask[0] = 1;
+        view.masks.inv_use_actions[0] = Some("TOSS".to_owned());
+        view.masks.recompute_verb_mask();
+
+        let rpcs = translate_native_action(
+            &NativeAction {
+                move_dir: 3, // Buffered InvUse must NOT emit DirectWalking!
+                verb: NativeVerb::InvUse as u8,
+                arg1: 0,
+                arg2: 0,
+            },
+            &view,
+        )
+        .unwrap();
+        assert_eq!(rpcs.len(), 1);
+        match &rpcs[0] {
+            ClientRpc::RightClick {
+                action,
+                x,
+                z,
+                target,
+            } => {
+                assert_eq!(action, "TOSS");
+                assert!((*x - 2.25).abs() < 1e-6);
+                assert!((*z - (-1.5)).abs() < 1e-6);
+                assert_eq!(*target, None);
+            }
+            other => panic!("expected point-targeted RightClick TOSS, got {other:?}"),
+        }
+
+        // Missing client-resolved landing point must fail fast.
+        let mut missing_target = view.clone();
+        missing_target.inv[0].as_mut().unwrap().toss_target = None;
+        assert!(translate_native_action(
+            &NativeAction {
+                move_dir: 0,
+                verb: NativeVerb::InvUse as u8,
+                arg1: 0,
+                arg2: 0,
+            },
+            &missing_target,
         )
         .is_err());
     }

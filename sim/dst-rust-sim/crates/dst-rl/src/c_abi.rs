@@ -376,7 +376,7 @@ fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize
     ]
 }
 
-/// Writes the locked `dst_native_v1.1` layout constants into `*out`.
+/// Writes the locked `dst_native_v1.2` layout constants into `*out`.
 /// Returns `0` on success, `-1` if `out` is null, misaligned, or wraps address space.
 ///
 /// # Safety

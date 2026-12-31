@@ -948,8 +948,15 @@ local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
         equip_action = "EQUIP"
     end
 
+    local can_toss_torch = it:HasTag("torch")
+        and it:HasTag("special_action_toss")
+        and ic.complexprojectile ~= nil
+        and not it:HasTag("fueldepleted")
+    local toss_x, toss_z = false, false
+
     -- Buffered item use/toggle action (`INV_USE`, move inactive), mirroring
-    -- `componentactions.lua:2768-2781` for toggleable held machines (`lantern`).
+    -- `componentactions.lua:2768-2781` for toggleable held machines (`lantern`) and
+    -- `wilson.lua:29-43` for point-special `ACTIONS.TOSS` (`wilson_torch_7`).
     local use_action = ""
     if is_edible and can_eat then
         use_action = "EAT"
@@ -963,20 +970,23 @@ local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
         use_action = "CASTSPELL"
     elseif slot_idx == 0
         and has_torch_toss == true
+        and is_equippable
+        and equip_slot == ((EQUIPSLOTS and EQUIPSLOTS.HANDS) or "hands")
         and not prevent_unequipping
         and not equip_restricted
-        and it:HasTag("torch")
-        and it:HasTag("special_action_toss")
-        and ic.complexprojectile ~= nil
-        and not it:HasTag("fueldepleted")
+        and can_toss_torch
         and item_pct > 0
     then
         local px, _, pz = p.Transform:GetWorldPosition()
         local rot = (p.Transform:GetRotation() or 0) * DEGREES
         local tx, tz = px + 1.5 * math.cos(rot), pz - 1.5 * math.sin(rot)
         local map = TheWorld and TheWorld.Map
-        if map == nil or map:IsPassableAtPoint(tx, 0, tz) or map:IsPassableAtPoint(px, 0, pz) then
+        if map == nil or map:IsPassableAtPoint(tx, 0, tz) then
             use_action = "TOSS"
+            toss_x, toss_z = tx, tz
+        elseif map:IsPassableAtPoint(px, 0, pz) then
+            use_action = "TOSS"
+            toss_x, toss_z = px, pz
         end
     end
 
@@ -995,6 +1005,7 @@ local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
         + ((ic.repairable ~= nil) and 4096 or 0)
         + ((ic.sewing ~= nil) and 8192 or 0)
         + ((ic.deployable ~= nil) and 16384 or 0)
+        + (can_toss_torch and 32768 or 0)
 
     return {
         slot_idx,
@@ -1020,6 +1031,8 @@ local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
         equip_action,
         use_action,
         flags,
+        toss_x,
+        toss_z,
     }
 end
 
@@ -1911,6 +1924,23 @@ fn extract_view(
         let is_repairable = (flags & 4096) != 0;
         let can_sew = (flags & 8192) != 0;
         let can_deploy = (flags & 16384) != 0;
+        let can_toss_torch = (flags & 32768) != 0;
+        let num_f64 = |v: mlua::Value| -> Option<f64> {
+            match v {
+                mlua::Value::Number(x) => Some(x),
+                mlua::Value::Integer(x) => Some(x as f64),
+                _ => None,
+            }
+        };
+        let toss_target = match (
+            num_f64(row.raw_get::<mlua::Value>(24)?),
+            num_f64(row.raw_get::<mlua::Value>(25)?),
+        ) {
+            (Some(tx), Some(tz)) if tx.is_finite() && tz.is_finite() => {
+                Some([tx as f32, tz as f32])
+            }
+            _ => None,
+        };
 
         let equip_act_str = row.raw_get::<String>(21)?;
         let equip_action = (!equip_act_str.is_empty()).then_some(equip_act_str);
@@ -1926,9 +1956,15 @@ fn extract_view(
                 .is_some_and(|id| p_rec.tags.contains(id)),
             _ => false,
         };
+        let equip_restricted =
+            equip_restricted_flag || (no_heavy && item_tags.contains(tags.heavy)) || restricted;
         let use_act_str: String = row.raw_get(22)?;
         let use_action = if !use_act_str.is_empty() {
-            Some(use_act_str)
+            if use_act_str == "TOSS" && (equip_restricted || toss_target.is_none()) {
+                None
+            } else {
+                Some(use_act_str)
+            }
         } else if can_toggle && !item_tags.contains(tags.ground_only) {
             tags.machine_toggle(item_tags).map(str::to_owned)
         } else {
@@ -1980,9 +2016,7 @@ fn extract_view(
             is_wet_fuel,
             cannot_drop: item_tags.contains(tags.cannot_drop),
             prevent_unequipping,
-            equip_restricted: equip_restricted_flag
-                || (no_heavy && item_tags.contains(tags.heavy))
-                || restricted,
+            equip_restricted,
             has_nightvision: item_tags.contains(tags.nightvision),
             can_repair,
             repair_source_tags,
@@ -1992,6 +2026,12 @@ fn extract_view(
             is_sewable: item_tags.contains(tags.needs_sewing),
             can_cook_item,
             can_deploy,
+            can_toss_torch,
+            toss_target: if use_action.as_deref() == Some("TOSS") {
+                toss_target
+            } else {
+                None
+            },
             equip_action,
             use_action,
         });

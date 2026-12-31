@@ -1392,14 +1392,21 @@ function score.listen(s)
             score.own(s, item)
         end
     end)
+    listen("equip", function(_, data)
+        -- F-002: Native Builder directly equips crafted items into empty hands without
+        -- firing `itemget`, so register ownership & scoring categories on `equip` too.
+        if data and data.item then
+            local item = data.item
+            if owned_by(item, w) then acquired(s, item) end
+            score.own(s, item)
+        end
+    end)
     listen("dropitem", function(_, data)
         -- A full inventory can drop unaccepted loot. It remains collectible.
-        -- Stack-split single drops spawn a new entity GUID, so track owned lightbulb drops too.
+        -- Stack-split single drops spawn a new entity GUID, so register via `score.own`
+        -- so every dropped non-loot item lands in its proper scoring category.
         if data and data.item and not s.loot[data.item.GUID] then
-            s.owned[data.item.GUID] = true
-            if fuel_waste[data.item.prefab] then
-                s.fuel_owned[data.item.GUID] = data.item
-            end
+            score.own(s, data.item)
         end
     end)
     listen("picksomething", function() s.forage = s.forage + 1 end)
@@ -1850,14 +1857,27 @@ local function setup(plan)
     if c.temperature then c.temperature:SetTemperature(35) end
     if c.moisture then c.moisture:SetPercent(0) end
     if c.skilltreeupdater then
+        -- F-003: Use a legal 4-point Wilson Torch prerequisite path (3 `torch1` skills +
+        -- `wilson_torch_7`) so Torch Toss episodes match authentic DST skill progression,
+        -- and explicitly reset all four skills across warm resets.
         c.skilltreeupdater:SetSilent(true)
         c.skilltreeupdater:SetSkipValidation(true)
         local want_toss = (plan.torch_toss_skill == true)
-        local has_toss = c.skilltreeupdater:IsActivated("wilson_torch_7") == true
-        if want_toss and not has_toss then
-            c.skilltreeupdater:ActivateSkill("wilson_torch_7")
-        elseif not want_toss and has_toss then
-            c.skilltreeupdater:DeactivateSkill("wilson_torch_7")
+        local torch_skills = { "wilson_torch_1", "wilson_torch_2", "wilson_torch_3", "wilson_torch_7" }
+        if want_toss then
+            for i = 1, #torch_skills do
+                local sk = torch_skills[i]
+                if not c.skilltreeupdater:IsActivated(sk) then
+                    c.skilltreeupdater:ActivateSkill(sk)
+                end
+            end
+        else
+            for i = #torch_skills, 1, -1 do
+                local sk = torch_skills[i]
+                if c.skilltreeupdater:IsActivated(sk) then
+                    c.skilltreeupdater:DeactivateSkill(sk)
+                end
+            end
         end
     end
     local s = score.begin(w, plan, plan.wild)
@@ -2143,7 +2163,9 @@ impl Reward {
                 TaskMode::FightClear | TaskMode::TargetMobs => combat_done,
                 TaskMode::DefendOnly => combat_done && at_anchor,
                 TaskMode::EvadeEscape => escaped,
-                TaskMode::ForageSurvive => cfg.scavenging && remaining_loot == 0,
+                TaskMode::ForageSurvive => {
+                    cfg.scavenging && remaining_loot == 0 && recoverable_abandoned == 0
+                }
             };
         let abandoned_potential = if mode == TaskMode::EvadeEscape {
             0.0
@@ -2415,11 +2437,10 @@ impl RealLuaEnv {
             hit_penalty_mult: plan.hit_penalty_mult,
             scavenging: plan.scavenging,
         };
-        plan.torch_toss_skill = self
-            .assets
-            .options
-            .torch_toss_skill
-            .unwrap_or_else(|| rng.gen_bool(0.5));
+        // F-004: Always consume the skill draw so pinning `torch_toss_skill` to the
+        // sampled value preserves the exact same `spawn_seed` and initial state.
+        let sampled_toss = rng.gen_bool(0.5);
+        plan.torch_toss_skill = self.assets.options.torch_toss_skill.unwrap_or(sampled_toss);
         let setup = plan.setup_table(
             self.sim.host().lua(),
             &world,
@@ -6377,5 +6398,402 @@ mod tests {
             msg.contains("lane index 2") && msg.contains("len 2"),
             "unexpected error: {msg}"
         );
+    }
+
+    #[test]
+    fn f001_toss_rejects_use_item_rpc_and_delayed_turn_keeps_client_target() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let cfg = Arc::get_mut(&mut a).unwrap();
+            cfg.mix = vec![Scenario::OwS1SpiderZeroHit];
+            cfg.options.torch_toss_skill = Some(true);
+            cfg.options.rtt_mean_ms = Some(200.0);
+            cfg.options.rtt_jitter_ms = Some(0.0);
+            cfg.options.obs_delay_ticks = Some(0);
+        }
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+        // Equip a fresh torch, park Wilson facing East (rot = 0), and verify UseItemFromInvTile("TOSS")
+        // is rejected directly by dst-sim (matching live DST inventory.lua semantics).
+        let torch_guid: u32 = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local p = s.player
+                local inv = p.components.inventory
+                local t = SpawnPrefab("torch")
+                assert(inv:GiveItem(t))
+                inv:Equip(t)
+                p.Transform:SetRotation(0)
+                s._test_torch = t
+                return t.GUID
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        dispatch_client_rpc(
+            &mut env.sim,
+            &crate::ClientRpc::UseItemFromInvTile {
+                action: "TOSS".to_owned(),
+                item_guid: dst_core::Guid(torch_guid),
+            },
+        )
+        .unwrap();
+        for _ in 0..4 {
+            env.sim.step_tick().unwrap();
+        }
+        let still_held: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return s.player.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == s._test_torch")
+            .call(&env.state)
+            .unwrap();
+        assert!(
+            still_held,
+            "UseItemFromInvTile(TOSS) must be rejected and leave torch equipped"
+        );
+
+        // Now refresh obs facing East, capture the client-resolved target `(tx, tz)`,
+        // queue native INV_USE(0) TOSS under 200ms RTT, then turn 180 deg West BEFORE arrival!
+        env.step(NativeAction::default()).unwrap();
+        let (px0, pz0): (f32, f32) = (env.view().player.x, env.view().player.z);
+        let [tx, tz] = env.view().inv[0]
+            .as_ref()
+            .and_then(|s| s.toss_target)
+            .expect("equipped torch must advertise client-resolved toss_target");
+        assert!(
+            tx > px0 + 0.5,
+            "facing East (rot=0) must resolve toss_target east of player: px0={px0}, tx={tx}"
+        );
+
+        env.step(NativeAction {
+            verb: crate::NativeVerb::InvUse as u8,
+            arg1: 0,
+            ..NativeAction::default()
+        })
+        .unwrap();
+        // Rotate 180 deg West while the RightClick(TOSS, tx, tz) RPC is still in flight!
+        env.sim
+            .host()
+            .lua()
+            .load("local s = ...; s.player.Transform:SetRotation(180)")
+            .call::<()>(&env.state)
+            .unwrap();
+
+        let mut landed = false;
+        let mut land_pos = (0.0f32, 0.0f32);
+        for _ in 0..30 {
+            env.step(NativeAction::default()).unwrap();
+            let (is_ground, lx, lz): (bool, f32, f32) = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local t = s._test_torch
+                    if not (t and t:IsValid()) then return false, 0, 0 end
+                    local x, _, z = t.Transform:GetWorldPosition()
+                    local held = s.player.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == t
+                    local on_ground = (not held) and t.components.inventoryitem ~= nil and t.components.inventoryitem.canbepickedup == true
+                    return on_ground, x, z
+                "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            if is_ground {
+                landed = true;
+                land_pos = (lx, lz);
+                break;
+            }
+        }
+        assert!(landed, "tossed torch must land on the ground");
+        let dist_to_client_target = (land_pos.0 - tx).hypot(land_pos.1 - tz);
+        assert!(
+            land_pos.0 > px0 + 0.25 && dist_to_client_target < 1.25,
+            "delayed turn must not redirect landing point: player=({px0:.2},{pz0:.2}) target=({tx:.2},{tz:.2}) landed=({:.2},{:.2})",
+            land_pos.0,
+            land_pos.1
+        );
+    }
+
+    #[test]
+    fn f002_empty_hands_crafted_torch_auto_equip_toss_gates_victory() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let cfg = Arc::get_mut(&mut a).unwrap();
+            cfg.mix = vec![Scenario::OwS1SpiderZeroHit];
+            cfg.options.torch_toss_skill = Some(true);
+        }
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+        // Clear hands and give exact ingredients for a torch (2 twigs + 2 cutgrass).
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local held = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+                if held then inv:Unequip(EQUIPSLOTS.HANDS); held:Remove() end
+                for _, spec in ipairs({{"twigs", 2}, {"cutgrass", 2}}) do
+                    local it = SpawnPrefab(spec[1])
+                    it.components.stackable:SetStackSize(spec[2])
+                    assert(inv:GiveItem(it))
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        env.step(NativeAction::default()).unwrap();
+        assert!(env.view().inv[0].is_none(), "hands must start empty");
+        let torch_rec = env
+            .view()
+            .recipes
+            .iter()
+            .position(|r| r.name == "torch" && r.can_build)
+            .expect("torch recipe must be buildable");
+
+        // Native CRAFT -> Builder auto-equips the new torch into empty hands without firing itemget!
+        env.step(NativeAction {
+            verb: crate::NativeVerb::Craft as u8,
+            arg1: torch_rec as u8,
+            ..NativeAction::default()
+        })
+        .unwrap();
+        let mut crafted_equipped = false;
+        for _ in 0..20 {
+            env.step(NativeAction::default()).unwrap();
+            if env.view().inv[0].as_ref().is_some_and(|s| s.prefab == "torch") {
+                crafted_equipped = true;
+                break;
+            }
+        }
+        assert!(crafted_equipped, "crafted torch must auto-equip into empty hands");
+
+        // Record torch ref and toss it natively.
+        env.sim
+            .host()
+            .lua()
+            .load("local s = ...; s._crafted_torch = s.player.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS)")
+            .call::<()>(&env.state)
+            .unwrap();
+        assert_eq!(env.view().masks.inv_use_mask[0], 1);
+        env.step(NativeAction {
+            verb: crate::NativeVerb::InvUse as u8,
+            arg1: 0,
+            ..NativeAction::default()
+        })
+        .unwrap();
+        let mut landed = false;
+        for _ in 0..25 {
+            env.step(NativeAction::default()).unwrap();
+            let ok: bool = env
+                .sim
+                .host()
+                .lua()
+                .load("local s = ...; local t = s._crafted_torch; return t ~= nil and t:IsValid() and t.components.inventoryitem.owner == nil and t.components.inventoryitem.canbepickedup == true")
+                .call(&env.state)
+                .unwrap();
+            if ok {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "crafted auto-equipped torch must land on ground");
+
+        // Kill all goal mobs -> Victory MUST WAIT because the crafted torch is tracked in light_owned!
+        env.sim
+            .host()
+            .lua()
+            .load("local s = ...; for _, row in ipairs(s.mobs) do if row.goal then row.ent.components.health:Kill() end end")
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_while_dropped) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            !done_while_dropped,
+            "Victory must wait for recovery of auto-equipped crafted torch"
+        );
+
+        // Pick up the crafted torch -> Victory!
+        env.sim
+            .host()
+            .lua()
+            .load("local s = ...; assert(s.player.components.inventory:GiveItem(s._crafted_torch))")
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_recovered) = env.step(NativeAction::default()).unwrap();
+        assert!(done_recovered);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
+    }
+
+    #[test]
+    fn f003_torch_toss_skill_activates_legal_prerequisites_and_resets_cleanly() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let cfg = Arc::get_mut(&mut a).unwrap();
+            cfg.mix = vec![Scenario::OwS1SpiderZeroHit];
+            cfg.options.torch_toss_skill = Some(true);
+        }
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+
+        let check_skills = |env: &RealLuaEnv| -> (bool, bool, bool, bool, f32) {
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local stu = s.player.components.skilltreeupdater
+                    local s1 = stu:IsActivated("wilson_torch_1")
+                    local s2 = stu:IsActivated("wilson_torch_2")
+                    local s3 = stu:IsActivated("wilson_torch_3")
+                    local s7 = stu:IsActivated("wilson_torch_7")
+                    local t = SpawnPrefab("torch")
+                    s.player.components.inventory:Equip(t)
+                    local rate = t.components.fueled.rate * t.components.fueled.rate_modifiers:Get()
+                    s.player.components.inventory:Unequip(EQUIPSLOTS.HANDS)
+                    t:Remove()
+                    return s1, s2, s3, s7, rate
+                "#,
+                )
+                .call(&env.state)
+                .unwrap()
+        };
+
+        // 1. Enabled: all 3 prerequisite duration skills + wilson_torch_7 active; fuel rate < 1.0!
+        let (s1, s2, s3, s7, rate_on) = check_skills(&env);
+        assert!(s1 && s2 && s3 && s7, "all 4 legal torch skills must be active");
+        assert!(
+            rate_on < 0.99,
+            "wilson_torch_1..3 prerequisites must reduce torch fuel drain rate (<1.0), got {rate_on}"
+        );
+
+        // 2. Warm reset with skill OFF: all 4 skills deactivated; baseline fuel rate == 1.0!
+        Arc::get_mut(&mut env.assets).unwrap().options.torch_toss_skill = Some(false);
+        env.reset(Some(42)).unwrap();
+        let (s1, s2, s3, s7, rate_off) = check_skills(&env);
+        assert!(!s1 && !s2 && !s3 && !s7, "all 4 torch skills must deactivate on warm reset");
+        assert!(
+            (rate_off - 1.0).abs() < 1e-4,
+            "baseline torch fuel drain rate must return to 1.0 when skills are off, got {rate_off}"
+        );
+
+        // 3. Warm reset back ON: all 4 skills re-activated and rate matches enabled!
+        Arc::get_mut(&mut env.assets).unwrap().options.torch_toss_skill = Some(true);
+        env.reset(Some(43)).unwrap();
+        let (s1, s2, s3, s7, rate_back_on) = check_skills(&env);
+        assert!(s1 && s2 && s3 && s7, "all 4 torch skills must re-activate cleanly");
+        assert!((rate_back_on - rate_on).abs() < 1e-5);
+    }
+
+    #[test]
+    fn f004_forced_torch_toss_skill_preserves_spawn_seed_and_initial_obs() {
+        let Some(mut a_rand) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let cfg = Arc::get_mut(&mut a_rand).unwrap();
+            cfg.mix = vec![Scenario::OwS1SpiderZeroHit];
+            cfg.options.seed = 2026;
+            cfg.options.torch_toss_skill = None;
+        }
+        let env_rand = RealLuaEnv::new(a_rand, 0).unwrap();
+        let sampled_skill = env_rand.view().player.has_torch_toss;
+
+        let Some(mut a_pin) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let cfg = Arc::get_mut(&mut a_pin).unwrap();
+            cfg.mix = vec![Scenario::OwS1SpiderZeroHit];
+            cfg.options.seed = 2026;
+            cfg.options.torch_toss_skill = Some(sampled_skill);
+        }
+        let env_pin = RealLuaEnv::new(a_pin, 0).unwrap();
+
+        let mut obs_r = [0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids_r = [0u32; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks_r = [0u8; NATIVE_V1_FLAT_MASK_DIM];
+        let mut priv_r = [0.0f32; PRIV_DIM];
+        env_rand
+            .encode(&mut obs_r, &mut ids_r, &mut masks_r, Some(&mut priv_r))
+            .unwrap();
+
+        let mut obs_p = [0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids_p = [0u32; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks_p = [0u8; NATIVE_V1_FLAT_MASK_DIM];
+        let mut priv_p = [0.0f32; PRIV_DIM];
+        env_pin
+            .encode(&mut obs_p, &mut ids_p, &mut masks_p, Some(&mut priv_p))
+            .unwrap();
+
+        assert_eq!(obs_r, obs_p, "pinning sampled torch_toss_skill must preserve initial obs bit-for-bit");
+        assert_eq!(ids_r, ids_p, "pinning sampled torch_toss_skill must preserve initial ids bit-for-bit");
+        assert_eq!(masks_r, masks_p, "pinning sampled torch_toss_skill must preserve initial masks bit-for-bit");
+        assert_eq!(priv_r, priv_p, "pinning sampled torch_toss_skill must preserve initial priv_obs bit-for-bit");
+    }
+
+    #[test]
+    fn f005_scavenging_victory_waits_for_dropped_lantern_recovery() {
+        let Some(mut a) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::CvS2ForageCaves];
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+        assert_eq!(env.task.mode, TaskMode::ForageSurvive);
+
+        // Drop Wilson's starting lantern right at his feet (< 4u) and collect ALL required loot.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local l = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+                    or inv:FindItem(function(i) return i.prefab == "lantern" end)
+                assert(l and l.prefab == "lantern", "CvS2ForageCaves must start with a lantern")
+                inv:DropItem(l, true, true)
+                s._test_lantern = l
+                for _, item in pairs(s.loot) do
+                    if item:IsValid() then
+                        assert(inv:GiveItem(item))
+                    end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let o: Outcome = env.outcome.call(&env.state).unwrap();
+        assert_eq!(o.10, 0, "all required scavenging loot must be collected");
+        assert_eq!(o.14, 1, "dropped lantern must still count as recoverable_abandoned");
+        assert_eq!(o.13, 0.0, "lantern at Wilson's feet must have 0 far-end distance penalty");
+
+        let (_, done_while_dropped) = env.step(NativeAction::default()).unwrap();
+        assert!(
+            !done_while_dropped,
+            "CvS2ForageCaves scavenging Victory must wait until dropped lantern is recovered"
+        );
+
+        // Recover lantern -> immediate Victory!
+        env.sim
+            .host()
+            .lua()
+            .load("local s = ...; assert(s.player.components.inventory:GiveItem(s._test_lantern))")
+            .call::<()>(&env.state)
+            .unwrap();
+        let (_, done_recovered) = env.step(NativeAction::default()).unwrap();
+        assert!(done_recovered);
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
     }
 }

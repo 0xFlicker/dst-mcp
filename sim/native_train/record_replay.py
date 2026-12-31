@@ -86,6 +86,8 @@ def record(args, model, state, scenario):
                        ("--data-dir", args.data_dir)):
         if value is not None:
             command.extend([key, str(value)])
+    if getattr(args, "torch_toss_skill", None) is not None:
+        command.extend(["--torch-toss-skill", "true" if args.torch_toss_skill else "false"])
     hx = critic_hx = None
     step = 0
     with _recorder(command) as proc:
@@ -135,7 +137,15 @@ def main(argv=None):
     parser.add_argument("--rtt-jitter-ms", type=float, default=25)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--critic", action="store_true", help="plot client-only critic estimates")
+    parser.add_argument(
+        "--torch-toss-skill",
+        choices=("true", "false"),
+        default=None,
+        help="pin Wilson's wilson_torch_7 skill on/off (default: randomized by seed)",
+    )
     args = parser.parse_args(argv)
+    if args.torch_toss_skill is not None:
+        args.torch_toss_skill = args.torch_toss_skill == "true"
     args.device = resolve_device(args.device)
     scenarios = [name.strip() for name in args.scenarios.split(",")]
     if len(set(scenarios)) != len(scenarios) or not all(s.isidentifier() for s in scenarios):

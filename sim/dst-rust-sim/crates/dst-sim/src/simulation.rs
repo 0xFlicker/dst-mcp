@@ -214,6 +214,8 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
         ],
     ),
     ("torch", &[("idle", 0xff, 30.0, 2), ("spin_loop", 0xff, 30.0, 12), ("land", 0xff, 30.0, 10)]),
+    ("guano", &[("dump", 0xff, 30.0, 12), ("idle", 0xff, 30.0, 2)]),
+    ("flies", &[("swarm_pre", 0xff, 30.0, 10), ("swarm_loop", 0xff, 30.0, 20), ("swarm_pst", 0xff, 30.0, 10)]),
     ("bulb", &[("idle", 0xff, 30.0, 4)]),
     ("pickaxe", &[("idle", 0xff, 30.0, 2)]),
     ("campfire", &[("idle", 0xff, 30.0, 4), ("dead", 0xff, 30.0, 2)]),

@@ -436,10 +436,16 @@ pub struct ClientInvSlot {
     /// `true` if item has DST `components.deployable` (`INV_APPLY_WORLD` `DEPLOY`, `F-016`).
     #[serde(default)]
     pub can_deploy: bool,
+    /// `true` if item carries `"torch"`, `"special_action_toss"`, `complexprojectile`, and is not `"fueldepleted"`.
+    #[serde(default)]
+    pub can_toss_torch: bool,
+    /// Client-resolved passable landing `(x, z)` for `INV_USE(0)` `TOSS` (`RightClick` RPC).
+    #[serde(default)]
+    pub toss_target: Option<[f32; 2]>,
     /// Instant equipment action for `INV_EQUIP` (`"EQUIP"` or `"UNEQUIP"`).
     pub equip_action: Option<String>,
     /// Buffered inventory action for `INV_USE` (`"EAT"`, `"HEAL"`, `"PLAY"`, `"READ"`,
-    /// `"CASTSPELL"`, `"TURNON"`, `"TURNOFF"`).
+    /// `"CASTSPELL"`, `"TURNON"`, `"TURNOFF"`, `"TOSS"`).
     pub use_action: Option<String>,
 }
 
@@ -1616,9 +1622,22 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                     "inv_use_mask[{i}] carries unsupported or cross-verb action {act:?}"
                 )));
             }
-            if act == "TOSS" && (i != 0 || !view.player.has_torch_toss || slot.prevent_unequipping) {
+            if act == "TOSS"
+                && (i != 0
+                    || !view.player.has_torch_toss
+                    || !slot.is_equippable
+                    || slot.equip_slot != EquipSlotKind::Hands
+                    || slot.prevent_unequipping
+                    || slot.equip_restricted
+                    || !slot.can_toss_torch
+                    || !slot.pct.is_finite()
+                    || slot.pct <= 0.0
+                    || !slot
+                        .toss_target
+                        .is_some_and(|[x, z]| x.is_finite() && z.is_finite()))
+            {
                 return Err(RlError::InvalidArg(format!(
-                    "inv_use_mask[{i}] TOSS requires equipped hands slot 0, has_torch_toss == true, and unequip allowed"
+                    "inv_use_mask[{i}] TOSS requires equipped hands tossable torch with fuel, skill, and finite target"
                 )));
             }
             if act == "EAT" && !slot.is_edible {
@@ -3050,5 +3069,89 @@ mod tests {
             ..NATIVE_V1_OBS_ENT_OFFSET + 2 * NATIVE_V1_ENT_FEAT_DIM];
         assert_eq!(e0[32], 1.0);
         assert_eq!(e1[32], 0.0);
+    }
+
+    #[test]
+    fn f006_toss_mask_validation_requires_eligible_torch_and_target() {
+        let mut base = ZeroCheatView::default();
+        base.player.has_torch_toss = true;
+        base.inv[0] = Some(ClientInvSlot {
+            guid: Guid(600),
+            slot_kind: InvSlotKind::Hands,
+            prefab: "torch".to_owned(),
+            pct: 0.75,
+            is_equippable: true,
+            equip_slot: EquipSlotKind::Hands,
+            can_toss_torch: true,
+            toss_target: Some([1.5, 0.0]),
+            use_action: Some("TOSS".to_owned()),
+            ..ClientInvSlot::default()
+        });
+        base.masks.inv_use_mask[0] = 1;
+        base.masks.inv_use_actions[0] = Some("TOSS".to_owned());
+        base.masks.recompute_verb_mask();
+        assert!(
+            validate_native_masks(&base).is_ok(),
+            "valid equipped tossable torch with target must pass"
+        );
+
+        // 1. Missing skill (`has_torch_toss = false`) must fail.
+        let mut m = base.clone();
+        m.player.has_torch_toss = false;
+        assert!(validate_native_masks(&m).is_err());
+
+        // 2. Depleted or non-finite torch fuel must fail.
+        for bad_pct in [0.0f32, -0.1, f32::NAN, f32::INFINITY] {
+            let mut m = base.clone();
+            m.inv[0].as_mut().unwrap().pct = bad_pct;
+            assert!(
+                validate_native_masks(&m).is_err(),
+                "TOSS with pct={bad_pct} must fail"
+            );
+        }
+
+        // 3. Restricted or unequip-locked item must fail.
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().equip_restricted = true;
+        assert!(validate_native_masks(&m).is_err());
+
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().prevent_unequipping = true;
+        assert!(validate_native_masks(&m).is_err());
+
+        // 4. Non-torch (`can_toss_torch = false`) must fail.
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().can_toss_torch = false;
+        assert!(validate_native_masks(&m).is_err());
+
+        // 5. Non-equippable or non-Hands equip slot must fail.
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().is_equippable = false;
+        assert!(validate_native_masks(&m).is_err());
+
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().equip_slot = EquipSlotKind::Head;
+        assert!(validate_native_masks(&m).is_err());
+
+        // 6. Missing or non-finite `toss_target` must fail.
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().toss_target = None;
+        assert!(validate_native_masks(&m).is_err());
+
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().toss_target = Some([f32::NAN, 0.0]);
+        assert!(validate_native_masks(&m).is_err());
+
+        // 7. Stowed slot (index 3) advertising TOSS must fail.
+        let mut stowed = ZeroCheatView::default();
+        stowed.player.has_torch_toss = true;
+        stowed.inv[3] = base.inv[0].clone().map(|mut s| {
+            s.slot_kind = InvSlotKind::Main;
+            s
+        });
+        stowed.masks.inv_use_mask[3] = 1;
+        stowed.masks.inv_use_actions[3] = Some("TOSS".to_owned());
+        stowed.masks.recompute_verb_mask();
+        assert!(validate_native_masks(&stowed).is_err());
     }
 }

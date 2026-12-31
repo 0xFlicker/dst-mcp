@@ -1738,7 +1738,12 @@ class EvaluationTests(unittest.TestCase):
 
     def test_viewer_sidecar_units_masks_and_order(self):
         with DstNativePool(num_envs=1, scenario=0) as pool:
-            obs, ids, masks = (a[0] for a in pool.reset())
+            obs, ids, masks = (a[0].copy() for a in pool.reset())
+        # F-007: Populate distinct sentinels across all three ray bands (clr8, light8, web8)
+        # so an off-by-one ray slice can never pass accidentally.
+        obs[SELF_END - 24:SELF_END - 16] = np.linspace(0.11, 0.18, 8, dtype=np.float32)
+        obs[SELF_END - 16:SELF_END - 8] = np.linspace(0.21, 0.28, 8, dtype=np.float32)
+        obs[SELF_END - 8:SELF_END] = np.linspace(0.31, 0.38, 8, dtype=np.float32)
         args = dict(obs=obs, ids=ids, masks=masks, action=[0, 8, 0, 0], reward=0.2, cum_reward=0.2,
                     value=1.25, entropy=0., log_prob=0., move_probs=np.eye(9)[0], verb_probs=np.eye(9)[8])
         row = telemetry_step(step=0, **args)
@@ -1752,7 +1757,9 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(a["action"]["verb"], 8)
         self.assertEqual(a["policy"]["reward"], 0.2)
         self.assertEqual(a["policy"]["verb_probs"], args["verb_probs"].tolist())
-        self.assertEqual(a["rays"]["light8"], obs[57:65].tolist())
+        self.assertEqual(a["rays"]["clr8"], obs[SELF_END - 24:SELF_END - 16].tolist())
+        self.assertEqual(a["rays"]["light8"], obs[SELF_END - 16:SELF_END - 8].tolist())
+        self.assertEqual(a["rays"]["web8"], obs[SELF_END - 8:SELF_END].tolist())
         self.assertEqual(a["masks"]["verb_mask"], masks[9:18].tolist())
         self.assertEqual(a["masks"]["legal_counts"][7], int(masks[1202:2226].sum()))
         self.assertEqual(a["task"]["mode"], 3)

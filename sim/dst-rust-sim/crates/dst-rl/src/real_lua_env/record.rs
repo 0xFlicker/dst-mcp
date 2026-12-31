@@ -36,6 +36,8 @@ pub struct RecordPolicy {
     policy_name: String,
     #[arg(long)]
     checkpoint_step: Option<u64>,
+    #[arg(long)]
+    torch_toss_skill: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -128,6 +130,7 @@ impl RecordPolicy {
             arena_bank_path: self.arena_bank,
             rtt_mean_ms: Some(self.rtt_mean_ms),
             rtt_jitter_ms: Some(self.rtt_jitter_ms),
+            torch_toss_skill: self.torch_toss_skill,
             ..Default::default()
         };
         let scripts = Arc::new(ScriptsArchive::load_zip(&self.scripts_zip)?);
@@ -297,6 +300,7 @@ mod tests {
             arena_bank: None,
             rtt_mean_ms: 0.,
             rtt_jitter_ms: 0.,
+            torch_toss_skill: None,
             replay: path.clone(),
             policy_name: "test".into(),
             checkpoint_step: None,
