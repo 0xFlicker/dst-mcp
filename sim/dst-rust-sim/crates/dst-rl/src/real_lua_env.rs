@@ -2173,6 +2173,10 @@ struct Reward {
     closest_escape: Option<f32>,
     blind_weapon: Option<(Guid, bool)>,
     reversals: u32,
+    held_light: Option<bool>,
+    hand_switches: u32,
+    equip_gap: u8,
+    charged_switches: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2232,6 +2236,59 @@ impl TerminalOutcome {
 }
 
 impl Reward {
+    fn equip_cost(
+        &mut self,
+        action: NativeAction,
+        inv: &[Option<crate::ClientInvSlot>],
+        lit_or_nv: bool,
+    ) -> f32 {
+        let equipped = if action.verb == crate::NativeVerb::InvEquip as u8 {
+            inv[usize::from(action.arg1)].as_ref()
+        } else {
+            None
+        };
+        let blind_weapon = equipped
+            .filter(|item| {
+                !lit_or_nv && item.weapon_dmg > 0.0 && !item.light_active && item.light_radius == 0.0
+            })
+            .map(|item| (item.guid, item.slot_kind == crate::InvSlotKind::Hands));
+        let blind_cost = self.blind_reversal_cost(blind_weapon);
+
+        // Allow brief waits for queued RPCs. Any other interaction breaks the run.
+        if action.verb == crate::NativeVerb::None as u8 && self.equip_gap < 3 {
+            self.equip_gap += 1;
+            return blind_cost;
+        }
+        self.equip_gap = 0;
+        // A bag slot can alternate contents. Count changes in the delivered
+        // hand slot, never retries against the same delayed observation.
+        let held_light = match inv[0].as_ref() {
+            Some(item) if matches!(item.prefab.as_str(), "lantern" | "torch") => Some(true),
+            Some(item) if item.weapon_dmg > 0.0 => Some(false),
+            _ => None,
+        };
+        if !equipped.is_some_and(|item| item.equip_slot == crate::EquipSlotKind::Hands)
+            || held_light.is_none()
+        {
+            self.held_light = None;
+            self.hand_switches = 0;
+            return blind_cost;
+        }
+        let previous = self.held_light;
+        self.held_light = held_light;
+        if previous.is_some() && previous != held_light {
+            self.hand_switches += 1;
+            // Two tactical round trips are free. Never bill a blind reversal twice.
+            if self.hand_switches > 4 && blind_cost == 0.0 {
+                // Difference of n/(40+n), at most one point across all runs.
+                let n = self.charged_switches as f32;
+                self.charged_switches += 1;
+                return 40.0 / ((40.0 + n) * (41.0 + n));
+            }
+        }
+        blind_cost
+    }
+
     // Only consecutive requests that reverse the same weapon's observed
     // hand/bag state in darkness count. Repeated input during RPC lag,
     // changing items and restoring vision break or avoid the charge.
@@ -2844,15 +2901,7 @@ impl RealLuaEnv {
         if elapsed <= 150 {
             reward -= self.last_step_damage / 120.0;
         }
-        let blind_weapon = if !lit_or_nv && action.verb == crate::NativeVerb::InvEquip as u8 {
-            self.delivered.inv[usize::from(action.arg1)]
-                .as_ref()
-                .filter(|item| item.weapon_dmg > 0.0 && !item.light_active && item.light_radius == 0.0)
-                .map(|item| (item.guid, item.slot_kind == crate::InvSlotKind::Hands))
-        } else {
-            None
-        };
-        reward -= self.reward.blind_reversal_cost(blind_weapon);
+        reward -= self.reward.equip_cost(action, &self.delivered.inv, lit_or_nv);
         if let Some(distance) = escape_distance {
             reward += self.reward.escape_progress(distance);
         }
@@ -4024,6 +4073,86 @@ mod tests {
         assert!((total - 2000.0 / 1040.0).abs() < 1e-5);
         assert_eq!(reward.blind_reversal_cost(None), 0.0);
         assert_eq!(reward.blind_reversal_cost(stowed), 0.0);
+    }
+
+    #[test]
+    fn forage_lantern_and_spear_in_one_bag_slot_trigger_switch_cost() {
+        let Some(mut a) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut a).unwrap().mix = vec![Scenario::CvS2ForageCaves];
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+        let equip = NativeAction {
+            verb: crate::NativeVerb::InvEquip as u8,
+            arg1: 3,
+            ..Default::default()
+        };
+        let mut changes = 0u32;
+        let mut previous = None;
+        for _ in 0..20 {
+            let held = env.view().inv[0].as_ref().unwrap();
+            assert!(matches!(held.prefab.as_str(), "lantern" | "spear"));
+            if previous.replace(held.guid).is_some_and(|g| g != held.guid) {
+                changes += 1;
+            }
+            let (_, done) = env.step(equip).unwrap();
+            assert!(!done);
+            assert_eq!(env.reward.charged_switches, changes.saturating_sub(4));
+        }
+        assert!(changes > 4);
+    }
+
+    #[test]
+    fn hand_light_switches_allow_waits_reset_on_interaction_and_do_not_stack() {
+        use crate::{ClientInvSlot, EquipSlotKind, InvSlotKind, NativeVerb};
+        let torch = ClientInvSlot {
+            prefab: "torch".into(),
+            equip_slot: EquipSlotKind::Hands,
+            weapon_dmg: 17.0,
+            ..Default::default()
+        };
+        let weapon = ClientInvSlot {
+            guid: Guid(42),
+            prefab: "spear".into(),
+            weapon_dmg: 34.0,
+            ..torch.clone()
+        };
+        let mut held = weapon.clone();
+        held.slot_kind = InvSlotKind::Hands;
+        let light = [Some(torch.clone()), Some(weapon)];
+        let armed = [Some(held), Some(torch)];
+        let equip = NativeAction {
+            verb: NativeVerb::InvEquip as u8,
+            arg1: 1,
+            ..Default::default()
+        };
+        let wait = NativeAction::default();
+        let primary = NativeAction { verb: NativeVerb::WorldPrimary as u8, ..wait };
+        let mut reward = Reward::default();
+        for _ in 0..2 {
+            for inv in [&light, &armed, &light, &armed, &light] {
+                assert_eq!(reward.equip_cost(equip, inv, true), 0.0);
+            }
+            assert_eq!(reward.equip_cost(primary, &light, true), 0.0);
+        }
+        let mut total = 0.0;
+        for i in 0..1005 {
+            let inv = if i % 2 == 0 { &light } else { &armed };
+            let cost = reward.equip_cost(equip, inv, true);
+            assert_eq!(cost > 0.0, i > 4);
+            total += cost;
+            assert_eq!(reward.equip_cost(equip, inv, true), 0.0);
+            assert_eq!(reward.equip_cost(wait, inv, true), 0.0);
+        }
+        assert!((total - 1000.0 / 1040.0).abs() < 1e-5);
+        assert_eq!(reward.equip_cost(equip, &light, false), 0.0);
+        let unequip = NativeAction { arg1: 0, ..equip };
+        assert!((reward.equip_cost(unequip, &armed, false) - 2.0 / 41.0).abs() < 1e-6);
+        assert_eq!(reward.charged_switches, 1000);
+        for _ in 0..4 {
+            assert_eq!(reward.equip_cost(wait, &armed, true), 0.0);
+        }
+        assert_eq!(reward.equip_cost(equip, &light, true), 0.0);
     }
 
     #[test]
