@@ -793,6 +793,49 @@ class TrainMonitorTests(unittest.TestCase):
                 vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")
         self.assertEqual(list(vm.stage_dir.glob("*.tmp")), [])
 
+        # Viewer proxy uses a single pooled httpx.AsyncClient and gzips compressible GET payloads >= 1024 B.
+        import gzip as _gzip
+        import httpx as _httpx
+        big_json = json.dumps({"frames": [{"tick": i, "pad": "x" * 64} for i in range(40)]}).encode("utf-8")
+        created_clients: list[object] = []
+
+        class _FakeAsyncClient:
+            def __init__(self, **kwargs):
+                self.is_closed = False
+                self.calls = 0
+                created_clients.append(self)
+
+            async def request(self, method, url, headers=None):
+                self.calls += 1
+                return _httpx.Response(
+                    200,
+                    content=(b"" if method == "HEAD" else big_json),
+                    headers={"content-type": "application/json", "cache-control": "no-store"},
+                )
+
+            async def aclose(self):
+                self.is_closed = True
+
+        jm2 = ReplayJobManager(self.store)
+        try:
+            with patch.object(vm, "ensure_started", return_value=True), \
+                 patch("sim.train_monitor.server.httpx.AsyncClient", _FakeAsyncClient):
+                ui_app = create_ui_app(self.store, vm, jm2, allowed_hosts={"testserver"})
+                with TestClient(ui_app) as client:
+                    r1 = client.get("/api/frames?from=0&count=32", headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(r1.status_code, 200)
+                    self.assertEqual(r1.headers.get("content-encoding"), "gzip")
+                    self.assertEqual(r1.headers.get("vary"), "Accept-Encoding")
+                    self.assertEqual(len(r1.json()["frames"]), 40)
+                    r2 = client.head("/api/frames?from=0&count=32", headers={"Accept-Encoding": "gzip"})
+                    self.assertEqual(r2.status_code, 200)
+                    self.assertIsNone(r2.headers.get("content-encoding"))
+                    self.assertEqual(len(created_clients), 1)
+                    self.assertEqual(created_clients[0].calls, 2)
+                self.assertTrue(created_clients[0].is_closed)
+        finally:
+            jm2.shutdown()
+
     def test_anomalies_milestone_selection_and_token_file(self):
         tok_path = self.root / "tok"
         t1 = load_or_create_token(tok_path)

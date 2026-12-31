@@ -6,6 +6,8 @@ import argparse
 import asyncio
 import base64
 from collections import defaultdict
+from contextlib import asynccontextmanager
+import gzip
 import hmac
 import json
 import os
@@ -431,7 +433,29 @@ def create_ui_app(
 ) -> FastAPI:
     """Private dashboard, SSE stream, model promotion, replay jobs, and loopback dst-viewer proxy."""
     hosts = set(allowed_hosts or ("127.0.0.1", "localhost", "testserver"))
-    app = FastAPI(title="dst-mcp Training Monitor", docs_url="/monitor/docs", redoc_url=None)
+    viewer_client_box: dict[str, httpx.AsyncClient | None] = {"client": None}
+
+    def _get_viewer_client() -> httpx.AsyncClient:
+        cli = viewer_client_box["client"]
+        if cli is None or cli.is_closed:
+            cli = httpx.AsyncClient(
+                timeout=15.0,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+            viewer_client_box["client"] = cli
+        return cli
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            cli = viewer_client_box["client"]
+            viewer_client_box["client"] = None
+            if cli is not None and not cli.is_closed:
+                await cli.aclose()
+
+    app = FastAPI(title="dst-mcp Training Monitor", docs_url="/monitor/docs", redoc_url=None, lifespan=_lifespan)
     app.add_middleware(_DashboardSecurityMiddleware, allowed_hosts=hosts)
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -599,13 +623,34 @@ def create_ui_app(
             headers["Content-Length"] = "0"
         qs = request.url.query
         url = f"{viewer_mgr.base_url}{upstream_path}" + (f"?{qs}" if qs else "")
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        client = _get_viewer_client()
+        try:
             upstream = await client.request(request.method, url, headers=headers)
-        resp_headers = {}
+        except httpx.HTTPError as exc:
+            raise HTTPException(status_code=502, detail=f"dst-viewer proxy error: {exc}") from exc
+        resp_headers: dict[str, str] = {}
         for h in ("content-type", "cache-control", "content-security-policy", "x-content-type-options"):
             if h in upstream.headers:
                 resp_headers[h] = upstream.headers[h]
-        return Response(content=upstream.content, status_code=upstream.status_code, headers=resp_headers)
+        content = upstream.content
+        ctype = resp_headers.get("content-type", "").lower()
+        compressible = (
+            ctype.startswith("application/json")
+            or ctype.startswith("text/")
+            or "javascript" in ctype
+        )
+        ae = request.headers.get("accept-encoding", "").lower()
+        if (
+            request.method == "GET"
+            and compressible
+            and len(content) >= 1024
+            and "gzip" in ae
+            and "content-encoding" not in upstream.headers
+        ):
+            content = gzip.compress(content, compresslevel=4)
+            resp_headers["content-encoding"] = "gzip"
+            resp_headers["vary"] = "Accept-Encoding"
+        return Response(content=content, status_code=upstream.status_code, headers=resp_headers)
 
     @app.get("/viewer")
     @app.get("/viewer/")

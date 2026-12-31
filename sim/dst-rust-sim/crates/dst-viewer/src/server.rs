@@ -820,6 +820,162 @@ impl HttpResponse {
     }
 }
 
+const MAX_BATCH_FRAMES: usize = 64;
+
+fn build_frame_payload(
+    st: &mut ViewerState,
+    tick: u32,
+    diff_tick_param: Option<u32>,
+    diff_offset_ms_param: Option<f64>,
+    diff_offset_ticks_param: Option<i64>,
+) -> Result<serde_json::Value, HttpResponse> {
+    let t0 = Instant::now();
+    let mut frame = st
+        .primary
+        .frame_at(tick)
+        .map_err(|e| HttpResponse::error(404, "Not Found", &e.to_string()))?;
+    let cumulative_tile_deltas = st.primary.tile_overrides_at(frame.tick).map_err(|e| {
+        HttpResponse::error(
+            500,
+            "Internal Server Error",
+            &format!("primary terrain reconstruction error: {e}"),
+        )
+    })?;
+
+    let primary_idx = st
+        .primary_ticks
+        .binary_search(&frame.tick)
+        .unwrap_or_else(|ins| ins.saturating_sub(1));
+
+    let mut frame_diff_opts = st.diff_opts.clone();
+    let explicit_diff_tick = diff_tick_param.is_some();
+    let use_sim_t = !explicit_diff_tick
+        && (diff_offset_ms_param.is_some()
+            || (diff_offset_ticks_param.is_none() && frame_diff_opts.align_by_sim_t));
+    let diff_align_mode = if explicit_diff_tick {
+        "explicit_tick"
+    } else if use_sim_t {
+        "sim_t"
+    } else {
+        "index"
+    };
+
+    let mut diff_frame = None;
+    let mut diff_cumulative_tile_deltas = Vec::new();
+    if let Some(diff_r) = st.diff.as_mut() {
+        let candidate_res = if explicit_diff_tick {
+            frame_diff_opts.align_by_sim_t = false;
+            let target_t = diff_tick_param.unwrap();
+            let clamped = if let Some((lo, hi)) = diff_r.tick_range() {
+                target_t.clamp(lo, hi)
+            } else {
+                target_t
+            };
+            Some(diff_r.frame_at(clamped))
+        } else {
+            if use_sim_t {
+                let offset_secs = diff_offset_ms_param
+                    .map(|ms| ms / 1000.0)
+                    .unwrap_or(frame_diff_opts.time_offset_secs);
+                frame_diff_opts.align_by_sim_t = true;
+                frame_diff_opts.time_offset_secs = offset_secs;
+            } else {
+                frame_diff_opts.align_by_sim_t = false;
+            }
+            let cand_total = st.diff_sim_times.len();
+            let idx_off = diff_offset_ticks_param.unwrap_or(0);
+            let matched_idx = resolve_candidate_index(
+                primary_idx,
+                frame.sim_t,
+                &st.diff_sim_times,
+                cand_total,
+                &frame_diff_opts,
+                idx_off,
+            );
+            matched_idx.map(|ci| diff_r.frame_by_index(ci as u32))
+        };
+
+        if let Some(res) = candidate_res {
+            match res {
+                Ok(df) => {
+                    let d_tiles = diff_r.tile_overrides_at(df.tick).map_err(|e| {
+                        HttpResponse::error(
+                            500,
+                            "Internal Server Error",
+                            &format!("candidate terrain reconstruction error: {e}"),
+                        )
+                    })?;
+                    diff_cumulative_tile_deltas = d_tiles;
+                    diff_frame = Some(df);
+                }
+                Err(e) => {
+                    return Err(HttpResponse::error(
+                        500,
+                        "Internal Server Error",
+                        &format!("candidate frame decode error: {e}"),
+                    ));
+                }
+            }
+        }
+    }
+
+    let delta = diff_frame
+        .as_ref()
+        .map(|df| compare_frames(&frame, df, &frame_diff_opts));
+    let ViewerState {
+        primary,
+        diff,
+        telemetry,
+        diff_telemetry,
+        ..
+    } = &mut *st;
+    telemetry
+        .restore_slots(primary, &mut frame)
+        .and_then(|_| {
+            if let (Some(reader), Some(candidate)) = (diff.as_mut(), diff_frame.as_mut()) {
+                diff_telemetry.restore_slots(reader, candidate)?;
+            }
+            Ok(())
+        })
+        .map_err(|e| HttpResponse::error(500, "Internal Server Error", &e.to_string()))?;
+    let delayed = telemetry.delayed_position(primary, frame.tick);
+    let diff_delayed = match (diff, diff_frame.as_ref()) {
+        (Some(reader), Some(candidate)) => {
+            diff_telemetry.delayed_position(reader, candidate.tick)
+        }
+        _ => Ok(None),
+    };
+    let (delayed, diff_delayed) = match (delayed, diff_delayed) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => {
+            return Err(HttpResponse::error(
+                500,
+                "Internal Server Error",
+                &e.to_string(),
+            ));
+        }
+    };
+    let server_us = t0.elapsed().as_micros() as u64;
+    Ok(serde_json::json!({
+        "selection_id": st.selection_id(),
+        "tick": frame.tick,
+        "sim_t": frame.sim_t,
+        "diff_tick": diff_frame.as_ref().map(|df| df.tick),
+        "diff_sim_t": diff_frame.as_ref().map(|df| df.sim_t),
+        "diff_align_mode": diff_align_mode,
+        "cumulative_tile_deltas": cumulative_tile_deltas,
+        "diff_cumulative_tile_deltas": diff_cumulative_tile_deltas,
+        "frame": frame.as_ref(),
+        "delayed_position": delayed,
+        "diff_delayed_position": diff_delayed,
+        "rl_telemetry": st.telemetry.at(frame.tick),
+        "diff_rl_telemetry": diff_frame.as_ref().and_then(|f| st.diff_telemetry.at(f.tick)),
+        "diff_frame": diff_frame.as_deref(),
+        "delta": delta,
+        "server_us": server_us,
+    }))
+}
+
 fn handle_request(
     method: &str,
     target: &str,
@@ -1072,154 +1228,89 @@ fn handle_request(
                 },
                 None => None,
             };
+            match build_frame_payload(
+                &mut st,
+                tick,
+                diff_tick_param,
+                diff_offset_ms_param,
+                diff_offset_ticks_param,
+            ) {
+                Ok(payload) => HttpResponse::ok_json(&payload),
+                Err(resp) => resp,
+            }
+        }
 
-            let t0 = Instant::now();
-            let mut frame = match st.primary.frame_at(tick) {
-                Ok(f) => f,
-                Err(e) => return HttpResponse::error(404, "Not Found", &e.to_string()),
+        "/api/frames" => {
+            let mut st = selected!();
+            let from_tick: u32 = match params.get("from").and_then(|s| s.parse::<u32>().ok()) {
+                Some(t) => t,
+                None => return HttpResponse::error(400, "Bad Request", "missing/invalid 'from'"),
             };
-            let cumulative_tile_deltas = match st.primary.tile_overrides_at(frame.tick) {
-                Ok(v) => v,
-                Err(e) => {
-                    return HttpResponse::error(
-                        500,
-                        "Internal Server Error",
-                        &format!("primary terrain reconstruction error: {e}"),
-                    );
-                }
+            let count: usize = match params.get("count") {
+                Some(s) => match s.parse::<usize>() {
+                    Ok(v) if (1..=MAX_BATCH_FRAMES).contains(&v) => v,
+                    _ => {
+                        return HttpResponse::error(
+                            400,
+                            "Bad Request",
+                            "invalid 'count' (expected 1..=64)",
+                        )
+                    }
+                },
+                None => 32,
             };
-
-            let primary_idx = st
+            let diff_offset_ms_param: Option<f64> = match params.get("diff_offset_ms") {
+                Some(s) => match s.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Some(v),
+                    _ => {
+                        return HttpResponse::error(400, "Bad Request", "invalid 'diff_offset_ms'")
+                    }
+                },
+                None => None,
+            };
+            let diff_offset_ticks_param: Option<i64> = match params.get("diff_offset_ticks") {
+                Some(s) => match s.parse::<i64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        return HttpResponse::error(
+                            400,
+                            "Bad Request",
+                            "invalid 'diff_offset_ticks'",
+                        )
+                    }
+                },
+                None => None,
+            };
+            let start_idx = match st.primary_ticks.binary_search(&from_tick) {
+                Ok(i) => i,
+                Err(i) => i,
+            };
+            let batch_ticks: Vec<u32> = st
                 .primary_ticks
-                .binary_search(&frame.tick)
-                .unwrap_or_else(|ins| ins.saturating_sub(1));
-
-            let mut frame_diff_opts = st.diff_opts.clone();
-            let explicit_diff_tick = diff_tick_param.is_some();
-            let use_sim_t = !explicit_diff_tick
-                && (diff_offset_ms_param.is_some()
-                    || (diff_offset_ticks_param.is_none() && frame_diff_opts.align_by_sim_t));
-            let diff_align_mode = if explicit_diff_tick {
-                "explicit_tick"
-            } else if use_sim_t {
-                "sim_t"
-            } else {
-                "index"
-            };
-
-            let mut diff_frame = None;
-            let mut diff_cumulative_tile_deltas = Vec::new();
-            if st.diff.is_some() {
-                let candidate_res = if explicit_diff_tick {
-                    frame_diff_opts.align_by_sim_t = false;
-                    let diff_r = st.diff.as_mut().unwrap();
-                    let target_t = diff_tick_param.unwrap();
-                    let clamped = if let Some((lo, hi)) = diff_r.tick_range() {
-                        target_t.clamp(lo, hi)
-                    } else {
-                        target_t
-                    };
-                    Some(diff_r.frame_at(clamped))
-                } else {
-                    if use_sim_t {
-                        let offset_secs = diff_offset_ms_param
-                            .map(|ms| ms / 1000.0)
-                            .unwrap_or(frame_diff_opts.time_offset_secs);
-                        frame_diff_opts.align_by_sim_t = true;
-                        frame_diff_opts.time_offset_secs = offset_secs;
-                    } else {
-                        frame_diff_opts.align_by_sim_t = false;
-                    }
-                    let cand_total = st.diff_sim_times.len();
-                    let idx_off = diff_offset_ticks_param.unwrap_or(0);
-                    let matched_idx = resolve_candidate_index(
-                        primary_idx,
-                        frame.sim_t,
-                        &st.diff_sim_times,
-                        cand_total,
-                        &frame_diff_opts,
-                        idx_off,
-                    );
-                    matched_idx.map(|ci| st.diff.as_mut().unwrap().frame_by_index(ci as u32))
-                };
-
-                if let Some(res) = candidate_res {
-                    match res {
-                        Ok(df) => {
-                            let d_tiles = match st.diff.as_mut().unwrap().tile_overrides_at(df.tick)
-                            {
-                                Ok(v) => v,
-                                Err(e) => {
-                                    return HttpResponse::error(
-                                        500,
-                                        "Internal Server Error",
-                                        &format!("candidate terrain reconstruction error: {e}"),
-                                    );
-                                }
-                            };
-                            diff_cumulative_tile_deltas = d_tiles;
-                            diff_frame = Some(df);
-                        }
-                        Err(e) => {
-                            return HttpResponse::error(
-                                500,
-                                "Internal Server Error",
-                                &format!("candidate frame decode error: {e}"),
-                            );
-                        }
-                    }
+                .iter()
+                .skip(start_idx)
+                .copied()
+                .take(count)
+                .collect();
+            if batch_ticks.is_empty() {
+                return HttpResponse::error(404, "Not Found", "no frames at or after 'from'");
+            }
+            let mut frames = Vec::with_capacity(batch_ticks.len());
+            for tick in batch_ticks {
+                match build_frame_payload(
+                    &mut st,
+                    tick,
+                    None,
+                    diff_offset_ms_param,
+                    diff_offset_ticks_param,
+                ) {
+                    Ok(payload) => frames.push(payload),
+                    Err(resp) => return resp,
                 }
             }
-
-            let delta = diff_frame
-                .as_ref()
-                .map(|df| compare_frames(&frame, df, &frame_diff_opts));
-            let ViewerState {
-                primary,
-                diff,
-                telemetry,
-                diff_telemetry,
-                ..
-            } = &mut *st;
-            if let Err(e) = telemetry.restore_slots(primary, &mut frame).and_then(|_| {
-                if let (Some(reader), Some(candidate)) = (diff.as_mut(), diff_frame.as_mut()) {
-                    diff_telemetry.restore_slots(reader, candidate)?;
-                }
-                Ok(())
-            }) {
-                return HttpResponse::error(500, "Internal Server Error", &e.to_string());
-            }
-            let delayed = telemetry.delayed_position(primary, frame.tick);
-            let diff_delayed = match (diff, diff_frame.as_ref()) {
-                (Some(reader), Some(candidate)) => {
-                    diff_telemetry.delayed_position(reader, candidate.tick)
-                }
-                _ => Ok(None),
-            };
-            let (delayed, diff_delayed) = match (delayed, diff_delayed) {
-                (Ok(a), Ok(b)) => (a, b),
-                (Err(e), _) | (_, Err(e)) => {
-                    return HttpResponse::error(500, "Internal Server Error", &e.to_string())
-                }
-            };
-            let server_us = t0.elapsed().as_micros() as u64;
             let payload = serde_json::json!({
-                "selection_id":st.selection_id(),
-                "tick": frame.tick,
-                "sim_t": frame.sim_t,
-                "diff_tick": diff_frame.as_ref().map(|df| df.tick),
-                "diff_sim_t": diff_frame.as_ref().map(|df| df.sim_t),
-                "diff_align_mode": diff_align_mode,
-                "cumulative_tile_deltas": cumulative_tile_deltas,
-                "diff_cumulative_tile_deltas": diff_cumulative_tile_deltas,
-                "frame": frame.as_ref(),
-                "delayed_position": delayed,
-                "diff_delayed_position": diff_delayed,
-                "rl_telemetry": st.telemetry.at(frame.tick),
-                "diff_rl_telemetry":diff_frame.as_ref().and_then(|f|st.diff_telemetry.at(f.tick)),
-                "diff_frame": diff_frame.as_deref(),
-                "delta": delta,
-                "server_us": server_us,
+                "selection_id": st.selection_id(),
+                "frames": frames,
             });
             HttpResponse::ok_json(&payload)
         }

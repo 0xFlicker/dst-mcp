@@ -2187,4 +2187,64 @@ mod tests {
         .is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
+
+    #[test]
+    fn frames_batch_endpoint_returns_sequential_frames_and_validates_bounds() {
+        let root = unique_tmp("frames_batch");
+        std::fs::create_dir_all(&root).unwrap();
+        let replay = root.join("batch.dstreplay");
+        let mut w = ReplayWriter::create(
+            &replay,
+            ReplayMetadata::default(),
+            ReplayStaticWorld::default(),
+        )
+        .unwrap();
+        for t in [0u32, 1, 2, 4, 5] {
+            w.push_frame(&ReplayFrame {
+                tick: t,
+                sim_t: t as f64 / 30.0,
+                ..Default::default()
+            })
+            .unwrap();
+        }
+        w.finish().unwrap();
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: replay,
+            diff_path: None,
+            assets_dir: None,
+            port: 0,
+        })
+        .unwrap();
+
+        let (st, body) = dispatch_get(&srv, "/api/frames?from=1&count=3", "127.0.0.1");
+        assert_eq!(st, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let frames = parsed["frames"].as_array().unwrap();
+        let ticks: Vec<u64> = frames
+            .iter()
+            .map(|f| f["tick"].as_u64().unwrap())
+            .collect();
+        assert_eq!(ticks, vec![1, 2, 4]);
+        // Parity with single-frame /api/frame for tick 4.
+        let (st_one, one_body) = dispatch_get(&srv, "/api/frame?tick=4", "127.0.0.1");
+        assert_eq!(st_one, 200);
+        let one: serde_json::Value = serde_json::from_slice(&one_body).unwrap();
+        assert_eq!(frames[2]["tick"], one["tick"]);
+        assert_eq!(frames[2]["sim_t"], one["sim_t"]);
+
+        // Invalid count / out-of-range from.
+        assert_eq!(
+            dispatch_get(&srv, "/api/frames?from=0&count=0", "127.0.0.1").0,
+            400
+        );
+        assert_eq!(
+            dispatch_get(&srv, "/api/frames?from=0&count=65", "127.0.0.1").0,
+            400
+        );
+        assert_eq!(
+            dispatch_get(&srv, "/api/frames?from=99&count=4", "127.0.0.1").0,
+            404
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

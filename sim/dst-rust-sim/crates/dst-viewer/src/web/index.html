@@ -435,6 +435,9 @@
     fogCache: new Map(),
     overlayCache: new Map(),
     inflight: new Map(),
+    batchInflight: null,
+    batchDisabled: false,
+    batchRetryAfterMs: 0,
     minTick: 0,
     maxTick: 0,
     tick: 0,
@@ -498,6 +501,7 @@
     if (!resyncing) {
       resyncing = true;
       state.playing = false;
+      state.batchInflight = null;
       for (const cache of [decisionSlots, hashToIcon, state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
         cache.clear();
       }
@@ -2397,6 +2401,10 @@
     return `${activeSelectionId}:${tick}:${diffOffset}`;
   }
 
+  const FRAME_CACHE_MAX = 1600;
+  const BATCH_FRAME_COUNT = 32;
+  const PREFETCH_LOW_WATER = 24;
+
   function buildFrameUrl(tick, diffOffset) {
     if (!state.meta || !state.meta.has_diff) {
       return `/api/frame?tick=${tick}`;
@@ -2411,31 +2419,115 @@
       : `/api/frame?tick=${tick}`;
   }
 
+  function buildFramesBatchUrl(fromTick, count, diffOffset) {
+    const base = `/api/frames?from=${fromTick}&count=${count}`;
+    if (!state.meta || !state.meta.has_diff || diffOffset === 0) {
+      return base;
+    }
+    return state.meta.diff_align_by_sim_t
+      ? `${base}&diff_offset_ms=${diffOffset}`
+      : `${base}&diff_offset_ticks=${diffOffset}`;
+  }
+
+  async function ingestFrameData(cacheTick, data, diffOffset) {
+    restoreSlots(data.frame, data.rl_telemetry, 'primary');
+    restoreSlots(data.diff_frame, data.diff_rl_telemetry, 'diff');
+    for (const edits of [data.cumulative_tile_deltas, data.diff_cumulative_tile_deltas,
+                         data.frame?.tile_deltas, data.diff_frame?.tile_deltas]) {
+      if (edits?.length) await loadGround(edits.map(td => td.new_tile));
+    }
+    const key = cacheKey(cacheTick, diffOffset);
+    if (state.frameCache.size >= FRAME_CACHE_MAX) {
+      const firstKey = state.frameCache.keys().next().value;
+      state.frameCache.delete(firstKey);
+    }
+    state.frameCache.set(key, data);
+    if (data.tick !== undefined && data.tick !== cacheTick) {
+      state.frameCache.set(cacheKey(data.tick, diffOffset), data);
+    }
+    return data;
+  }
+
   function fetchFrame(tick, diffOffset = state.diffOffset) {
     const key = cacheKey(tick, diffOffset);
     if (state.frameCache.has(key)) return Promise.resolve(state.frameCache.get(key));
     if (state.inflight.has(key)) return state.inflight.get(key);
     const q = buildFrameUrl(tick, diffOffset);
     const promise = apiJson(q)
-      .then(async (data) => {
-        restoreSlots(data.frame, data.rl_telemetry, 'primary');
-        restoreSlots(data.diff_frame, data.diff_rl_telemetry, 'diff');
-        for (const edits of [data.cumulative_tile_deltas, data.diff_cumulative_tile_deltas,
-                             data.frame?.tile_deltas, data.diff_frame?.tile_deltas]) {
-          if (edits?.length) await loadGround(edits.map(td => td.new_tile));
-        }
-        if (state.frameCache.size > 400) {
-          const firstKey = state.frameCache.keys().next().value;
-          state.frameCache.delete(firstKey);
-        }
-        state.frameCache.set(key, data);
-        return data;
-      })
+      .then((data) => ingestFrameData(tick, data, diffOffset))
       .finally(() => {
         state.inflight.delete(key);
       });
     state.inflight.set(key, promise);
     return promise;
+  }
+
+  function fetchFramesBatch(fromTick, count = BATCH_FRAME_COUNT, diffOffset = state.diffOffset) {
+    if (state.batchDisabled || fromTick > state.maxTick) return null;
+    if (state.batchInflight) return state.batchInflight;
+    const reqOffset = diffOffset;
+    const reqSelection = activeSelectionId;
+    const url = buildFramesBatchUrl(fromTick, count, reqOffset);
+    const p = apiJson(url)
+      .then(async (resp) => {
+        if (reqSelection !== activeSelectionId || reqOffset !== state.diffOffset) return;
+        const list = Array.isArray(resp.frames) ? resp.frames : [];
+        if (!list.length) return;
+        const tileIds = [];
+        for (const data of list) {
+          restoreSlots(data.frame, data.rl_telemetry, 'primary');
+          restoreSlots(data.diff_frame, data.diff_rl_telemetry, 'diff');
+          for (const edits of [data.cumulative_tile_deltas, data.diff_cumulative_tile_deltas,
+                               data.frame?.tile_deltas, data.diff_frame?.tile_deltas]) {
+            if (edits?.length) {
+              for (const td of edits) tileIds.push(td.new_tile);
+            }
+          }
+        }
+        if (tileIds.length) await loadGround(tileIds);
+        if (reqSelection !== activeSelectionId || reqOffset !== state.diffOffset) return;
+        let prevData = null;
+        let prevTick = null;
+        for (const data of list) {
+          const ft = Number(data.tick);
+          if (prevData !== null && prevTick !== null && ft > prevTick + 1) {
+            for (let gt = prevTick + 1; gt < ft; gt++) {
+              state.frameCache.set(cacheKey(gt, reqOffset), prevData);
+            }
+          } else if (prevData === null && fromTick < ft) {
+            for (let gt = fromTick; gt < ft; gt++) {
+              state.frameCache.set(cacheKey(gt, reqOffset), data);
+            }
+          }
+          while (state.frameCache.size >= FRAME_CACHE_MAX) {
+            const firstKey = state.frameCache.keys().next().value;
+            state.frameCache.delete(firstKey);
+          }
+          state.frameCache.set(cacheKey(ft, reqOffset), data);
+          prevData = data;
+          prevTick = ft;
+        }
+        if (prevTick !== null && prevTick < state.maxTick && list.length < count) {
+          for (let gt = prevTick + 1; gt <= state.maxTick; gt++) {
+            state.frameCache.set(cacheKey(gt, reqOffset), prevData);
+          }
+        }
+      })
+      .catch((err) => {
+        if (err && /→ 404\b/.test(String(err.message || err))) {
+          state.batchDisabled = true;
+        } else {
+          state.batchRetryAfterMs = performance.now() + 500;
+        }
+      })
+      .finally(() => {
+        if (state.batchInflight === p) state.batchInflight = null;
+        if (state.playing && reqSelection === activeSelectionId && reqOffset === state.diffOffset && performance.now() >= state.batchRetryAfterMs) {
+          prefetchAround(state.tick);
+        }
+      });
+    state.batchInflight = p;
+    return p;
   }
 
   async function loadTrailHistory(tick) {
@@ -2451,9 +2543,24 @@
 
   function prefetchAround(tick) {
     const off = state.diffOffset;
-    for (let d = 1; d <= 16; d++) {
-      const nt = tick + d;
-      if (nt <= state.maxTick && !state.frameCache.has(cacheKey(nt, off))) {
+    let firstMissing = null;
+    const horizon = Math.min(state.maxTick, tick + BATCH_FRAME_COUNT + PREFETCH_LOW_WATER);
+    for (let nt = tick + 1; nt <= horizon; nt++) {
+      if (!state.frameCache.has(cacheKey(nt, off))) {
+        firstMissing = nt;
+        break;
+      }
+    }
+    if (firstMissing === null) return;
+    if (!state.batchDisabled) {
+      if (firstMissing <= tick + PREFETCH_LOW_WATER && performance.now() >= state.batchRetryAfterMs) {
+        fetchFramesBatch(firstMissing, BATCH_FRAME_COUNT, off);
+      }
+      return;
+    }
+    const maxInflight = 4;
+    for (let nt = firstMissing; nt <= Math.min(state.maxTick, firstMissing + 8) && state.inflight.size < maxInflight; nt++) {
+      if (!state.frameCache.has(cacheKey(nt, off))) {
         fetchFrame(nt, off).catch(() => {});
       }
     }
@@ -2645,14 +2752,20 @@
     $('btnPrev').addEventListener('click', () => seekTo(state.tick - 1));
     $('btnNext').addEventListener('click', () => seekTo(state.tick + 1));
     $('btnPlay').addEventListener('click', () => {
+      if (!state.playing && state.tick >= state.maxTick && state.maxTick > state.minTick) {
+        seekTo(state.minTick);
+      }
       state.playing = !state.playing;
       $('btnPlay').textContent = state.playing ? 'Pause' : 'Play';
+      state.accumSec = 0;
       state.lastRaf = performance.now();
+      if (state.playing) prefetchAround(state.tick);
     });
     $('selSpeed').addEventListener('change', (e) => { state.speed = Number(e.target.value); });
     $('inpDiffOff').addEventListener('change', (e) => {
       state.diffOffset = Number(e.target.value) || 0;
       state.frameCache.clear();
+      state.batchInflight = null;
       seekTo(state.tick);
     });
 
@@ -2747,18 +2860,49 @@
 
   function rafLoop(now) {
     if (state.playing) {
-      const dt = Math.min(0.1, (now - state.lastRaf) / 1000);
+      const dt = Math.min(0.1, Math.max(0, (now - state.lastRaf) / 1000));
       const hz = (state.meta && state.meta.meta && state.meta.meta.tick_rate_hz) || 30;
       state.accumSec += dt * state.speed;
       const step = Math.floor(state.accumSec * hz);
       if (step >= 1) {
-        state.accumSec -= step / hz;
-        if (state.tick + step > state.maxTick) {
+        if (state.tick >= state.maxTick) {
           state.playing = false;
           $('btnPlay').textContent = 'Play';
-          seekTo(state.maxTick);
+          state.accumSec = 0;
         } else {
-          seekTo(state.tick + step);
+          const desired = Math.min(state.maxTick, state.tick + step);
+          const off = state.diffOffset;
+          // Advance only to cached frames so playback/scrubber never outrun the canvas over high-latency links.
+          let target = null;
+          for (let cand = desired; cand > state.tick; cand--) {
+            if (state.frameCache.has(cacheKey(cand, off))) {
+              target = cand;
+              break;
+            }
+          }
+          if (target !== null) {
+            const advanced = target - state.tick;
+            state.accumSec = Math.max(0, state.accumSec - advanced / hz);
+            if (target >= state.maxTick) {
+              state.playing = false;
+              $('btnPlay').textContent = 'Play';
+              state.accumSec = 0;
+            }
+            seekTo(target);
+          } else {
+            // Buffer cleanly at current frame until the next batch/frame arrives.
+            state.accumSec = Math.min(state.accumSec, 1 / hz);
+            prefetchAround(state.tick);
+            if (state.batchDisabled) {
+              const nextTick = state.tick + 1;
+              if (!state.inflight.has(cacheKey(nextTick, off))) {
+                fetchFrame(nextTick, off).catch(() => {
+                  state.playing = false;
+                  $('btnPlay').textContent = 'Play';
+                });
+              }
+            }
+          }
         }
       }
     }
