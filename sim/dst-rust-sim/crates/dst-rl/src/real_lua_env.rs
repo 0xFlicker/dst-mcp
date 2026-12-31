@@ -2207,10 +2207,12 @@ struct Reward {
     cumulative: f32,
     dark_ticks: u32,
     closest_escape: Option<f32>,
+    anchor_deficit: Option<f32>,
     blind_weapon: Option<(Guid, bool)>,
     reversals: u32,
     held_light: Option<bool>,
-    hand_switches: u32,
+    head_pair: Option<(Guid, Guid)>,
+    equip_switches: u32,
     equip_gap: u8,
     charged_switches: u32,
 }
@@ -2272,6 +2274,26 @@ impl TerminalOutcome {
 }
 
 impl Reward {
+    fn defense_anchor(
+        &mut self,
+        mode: TaskMode,
+        outcome: &Outcome,
+        anchor_distance: f32,
+        lit_or_nv: bool,
+    ) -> bool {
+        const ANCHOR_RADIUS: f32 = 3.0;
+        let (dead, killed_all, .., recoverable_abandoned, _) = *outcome;
+        // Start only after cleanup: Wilson spawns at the anchor. Charge up
+        // to one point for the first eight units outside the victory radius.
+        // Only new minima refund it. Losing the gate freezes the balance.
+        if mode == TaskMode::DefendOnly && !dead && killed_all && recoverable_abandoned == 0 {
+            let deficit = ((anchor_distance - ANCHOR_RADIUS) / 8.0).clamp(0.0, 1.0);
+            let best = self.anchor_deficit.get_or_insert(deficit);
+            *best = best.min(deficit);
+        }
+        lit_or_nv && anchor_distance <= ANCHOR_RADIUS
+    }
+
     fn equip_cost(
         &mut self,
         action: NativeAction,
@@ -2296,31 +2318,51 @@ impl Reward {
             return blind_cost;
         }
         self.equip_gap = 0;
-        // A bag slot can alternate contents. Count changes in the delivered
-        // hand slot, never retries against the same delayed observation.
-        let held_light = match inv[0].as_ref() {
-            Some(item) if matches!(item.prefab.as_str(), "lantern" | "torch") => Some(true),
-            Some(item) if item.weapon_dmg > 0.0 => Some(false),
-            _ => None,
+        // Track the delivered items, not command counts. An unchanged pair
+        // is an RPC retry. A replacement or a different gear type starts over.
+        let switched = match equipped {
+            Some(item) if item.equip_slot == crate::EquipSlotKind::Head => {
+                self.held_light = None;
+                let pair = inv[1].as_ref()
+                    .filter(|hat| hat.prefab == item.prefab && hat.guid != item.guid)
+                    .map(|hat| (hat.guid, item.guid));
+                if pair.is_some() && pair == self.head_pair {
+                    return blind_cost;
+                }
+                let previous = self.head_pair;
+                self.head_pair = pair;
+                matches!((previous, pair), (Some((a, b)), Some((c, d))) if a == d && b == c)
+            }
+            Some(item) if item.equip_slot == crate::EquipSlotKind::Hands => {
+                self.head_pair = None;
+                let previous = self.held_light;
+                self.held_light = match inv[0].as_ref() {
+                    Some(held) if matches!(held.prefab.as_str(), "lantern" | "torch") => Some(true),
+                    Some(held) if held.weapon_dmg > 0.0 => Some(false),
+                    _ => None,
+                };
+                if previous.is_some() && previous == self.held_light {
+                    return blind_cost;
+                }
+                previous.is_some() && self.held_light.is_some()
+            }
+            _ => {
+                self.head_pair = None;
+                self.held_light = None;
+                false
+            }
         };
-        if !equipped.is_some_and(|item| item.equip_slot == crate::EquipSlotKind::Hands)
-            || held_light.is_none()
-        {
-            self.held_light = None;
-            self.hand_switches = 0;
-            return blind_cost;
-        }
-        let previous = self.held_light;
-        self.held_light = held_light;
-        if previous.is_some() && previous != held_light {
-            self.hand_switches += 1;
+        if switched {
+            self.equip_switches += 1;
             // Two tactical round trips are free. Never bill a blind reversal twice.
-            if self.hand_switches > 4 && blind_cost == 0.0 {
+            if self.equip_switches > 4 && blind_cost == 0.0 {
                 // Difference of n/(40+n), at most one point across all runs.
                 let n = self.charged_switches as f32;
                 self.charged_switches += 1;
                 return 40.0 / ((40.0 + n) * (41.0 + n));
             }
+        } else {
+            self.equip_switches = 0;
         }
         blind_cost
     }
@@ -2408,6 +2450,7 @@ impl Reward {
             + 0.10 * fuels.min(3) as f32
             - misc_penalty
             - abandoned_potential
+            - self.anchor_deficit.unwrap_or(0.0)
             - self.dark_ticks as f32 * 0.002;
         // At 15 decisions/s a 900s Guardian fight formerly cost 13.5
         // points in time alone, more than depleting the whole health bar.
@@ -2931,17 +2974,17 @@ impl RealLuaEnv {
             .borrow()
             .entities
             .world_position(self.player);
-        let escape_distance = self.task.waypoint
-            .filter(|_| self.task.mode == TaskMode::EvadeEscape)
+        let waypoint_distance = self.task.waypoint
             .map(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z));
+        let escape_distance = waypoint_distance.filter(|_| self.task.mode == TaskMode::EvadeEscape);
         let escaped = escape_distance.is_some_and(|d| d < 2.5);
         let lit_or_nv = self.darkness == 0 || self.nightvision.call::<bool>(&self.state)?;
-        let at_anchor = self.task.mode != TaskMode::DefendOnly
-            || (lit_or_nv
-                && self
-                    .task
-                    .waypoint
-                    .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) <= 3.0));
+        let at_anchor = self.reward.defense_anchor(
+            self.task.mode,
+            &outcome,
+            waypoint_distance.unwrap_or(f32::INFINITY),
+            lit_or_nv,
+        );
         let (mut reward, done) = self.reward.update(
             outcome,
             self.task.mode,
@@ -4101,6 +4144,66 @@ mod tests {
     }
 
     #[test]
+    fn defense_deficit_waits_for_clearance_and_refunds_only_new_minima() {
+        let clear: Outcome = (
+            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0,
+        );
+        let mut fighting = clear;
+        fighting.1 = false;
+        let mut dropped = clear;
+        dropped.14 = 1;
+        let mut reward = Reward::default();
+        let mut step = |outcome, distance, lit| {
+            let at_anchor = reward.defense_anchor(TaskMode::DefendOnly, &outcome, distance, lit);
+            let (r, done) = reward.update(
+                outcome,
+                TaskMode::DefendOnly,
+                false,
+                false,
+                at_anchor,
+                RewardConfig::default(),
+            );
+            // Remove only the ordinary step cost.
+            (r + 0.001, done)
+        };
+        assert_eq!(step(fighting, 0.0, true), (0.0, None));
+        assert_eq!(step(dropped, 20.0, true), (0.0, None));
+        assert_eq!(step(clear, 7.0, true), (-0.5, None));
+        for distance in [7.0, 30.0, 7.0] {
+            assert_eq!(step(clear, distance, true), (0.0, None));
+        }
+        assert_eq!(step(clear, 5.0, true), (0.25, None));
+        assert_eq!(step(dropped, 2.0, true), (0.0, None));
+        assert_eq!(step(fighting, 1.0, true), (0.0, None));
+        assert_eq!(step(clear, 15.0, true), (0.0, None));
+        assert_eq!(step(clear, 5.0, true), (0.0, None));
+        assert_eq!(step(clear, 3.0, false), (0.25, None));
+        assert_eq!(step(clear, 8.0, true), (0.0, None));
+        assert_eq!(step(clear, 3.0, true), (4.0, Some(TerminalOutcome::Victory)));
+    }
+
+    #[test]
+    fn defense_deficit_is_capped_and_only_applies_to_live_defenders() {
+        let clear: Outcome = (
+            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0,
+        );
+        let score = |mode, distance, outcome| {
+            let mut reward = Reward::default();
+            let at_anchor = reward.defense_anchor(mode, &outcome, distance, true);
+            reward.update(outcome, mode, true, false, at_anchor, RewardConfig::default())
+        };
+        let mut dead = clear;
+        dead.0 = true;
+        assert_eq!(score(TaskMode::DefendOnly, 50.0, dead), (-3.001, Some(TerminalOutcome::Death)));
+        for mode in [TaskMode::FightClear, TaskMode::TargetMobs, TaskMode::ForageSurvive, TaskMode::EvadeEscape] {
+            assert_eq!(score(mode, 50.0, clear), score(mode, 0.0, clear));
+        }
+        let (r, done) = score(TaskMode::DefendOnly, 50.0, clear);
+        assert_eq!(done, Some(TerminalOutcome::Timeout));
+        assert!((r + 2.001).abs() < 1e-6);
+    }
+
+    #[test]
     fn escape_progress_cannot_be_farmed_by_oscillating() {
         let mut reward = Reward::default();
         assert_eq!(reward.escape_progress(28.0), 0.0);
@@ -4155,6 +4258,39 @@ mod tests {
             assert_eq!(env.reward.charged_switches, changes.saturating_sub(4));
         }
         assert!(changes > 4);
+    }
+
+    #[test]
+    fn helmet_swaps_require_the_same_pair_and_ignore_retries_and_replacements() {
+        use crate::{ClientInvSlot, EquipSlotKind, NativeVerb};
+        let hat = |id, name: &str| ClientInvSlot {
+            guid: Guid(id),
+            prefab: name.into(),
+            equip_slot: EquipSlotKind::Head,
+            ..Default::default()
+        };
+        let pair = |a, b| [None, Some(hat(a, "footballhat")), None, Some(hat(b, "footballhat"))];
+        let equip = NativeAction { verb: NativeVerb::InvEquip as u8, arg1: 3, ..Default::default() };
+        let wait = NativeAction::default();
+        let mut reward = Reward::default();
+        let (ab, ba) = (pair(1, 2), pair(2, 1));
+        for i in 0..10 {
+            let inv = if i % 2 == 0 { &ab } else { &ba };
+            assert_eq!(reward.equip_cost(equip, inv, true) > 0.0, i > 4);
+            assert_eq!(reward.equip_cost(equip, inv, true), 0.0);
+            assert_eq!(reward.equip_cost(wait, inv, true), 0.0);
+        }
+        assert_eq!(reward.charged_switches, 5);
+        for i in 2..12 {
+            assert_eq!(reward.equip_cost(equip, &pair(i, i + 1), true), 0.0);
+        }
+        let mut other = ba.clone();
+        other[3] = Some(hat(1, "minerhat"));
+        for _ in 0..10 {
+            assert_eq!(reward.equip_cost(equip, &ab, true), 0.0);
+            assert_eq!(reward.equip_cost(equip, &other, true), 0.0);
+        }
+        assert_eq!(reward.charged_switches, 5);
     }
 
     #[test]
