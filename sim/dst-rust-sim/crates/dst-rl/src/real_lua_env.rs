@@ -1817,10 +1817,12 @@ local function mob(state, index)
         m.sg:GoToState("sleeping")
     end
     local c = m.components
-    -- The initial cooldown is relative to episode zero. Lua's scheduler
-    -- keeps advancing across episodes even though the client clock restarts.
-    if c.combat and c.combat.laststartattacktime == 0 and (spec[8] or 0) == 0 then
-        c.combat.laststartattacktime = GetTime()
+    -- Combat._ctor initializes laststartattacktime = 0, which only puts mobs on
+    -- cooldown during the first few seconds of a fresh Lua VM (GetTime() < min_attack_period).
+    -- ResetCooldown() makes every newly spawned mob hot on both Episode 0 and warm resets,
+    -- matching real DST worlds where GetTime() >> min_attack_period.
+    if c.combat and c.combat.laststartattacktime == 0 then
+        c.combat:ResetCooldown()
     end
     score.mob(state, m, index, is_goal, is_bystander)
     if stance == "hostile" and c.combat then
@@ -4377,6 +4379,162 @@ mod tests {
             .eval()
             .unwrap();
         assert!(!stuck_after, "respawned player must not be stuck");
+    }
+
+    #[test]
+    fn hot_mobs_and_mushgnome_immediate_spore_spray_and_hazard_obs() {
+        // Newly spawned mobs must start with combat cooldown cleared (matching real DST worlds
+        // where GetTime() >> min_attack_period) on both Episode 0 and warm resets.
+        // In particular, a hostile Mushgnome must spray its 12-spore ring immediately instead of
+        // waiting out its 8s MUSHGNOME_ATTACK_PERIOD, and every visible spore_moon must expose
+        // hazard + 3.0u blast radius + attacking state during rumble/explode.
+        let Some(base_assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let mut cfg = base_assets.options.clone();
+        cfg.shard = Some("caves".into());
+        cfg.scenario_mix = Some(vec!["cv_s1_mushgnome".into()]);
+        let assets = RealLuaAssets::new(cfg, base_assets.scripts.clone()).unwrap();
+
+        // Find a seed where cv_s1_mushgnome spawns hostile (50% of seeds).
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let mut hostile_seed = None;
+        for seed in 100..140u64 {
+            env.reset(Some(seed)).unwrap();
+            let is_hostile: bool = env
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local m = s.mobs[1] and s.mobs[1].ent
+                    return m ~= nil and m.components.combat ~= nil and m.components.combat.target == s.player
+                    "#,
+                )
+                .call(&env.state)
+                .unwrap();
+            if is_hostile {
+                hostile_seed = Some(seed);
+                break;
+            }
+        }
+        let hostile_seed = hostile_seed.expect("expected a hostile cv_s1_mushgnome seed");
+
+        // Verify hot spawn on BOTH a fresh cold VM (Episode 0, GetTime() == 0) and a warm reset.
+        let mut cold_cfg = env.assets.options.clone();
+        cold_cfg.seed = hostile_seed;
+        let cold_assets = RealLuaAssets::new(cold_cfg, env.assets.scripts.clone()).unwrap();
+        let mut cold_env = RealLuaEnv::new(cold_assets, 0).unwrap();
+        for (label, cur) in [("cold_ep0", &mut cold_env), ("warm_reset", &mut env)] {
+            if label == "warm_reset" {
+                cur.reset(Some(hostile_seed)).unwrap();
+            }
+            let (in_cd, has_target): (bool, bool) = cur
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local m = s.mobs[1].ent
+                    return m.components.combat:InCooldown(), m.components.combat.target == s.player
+                    "#,
+                )
+                .call(&cur.state)
+                .unwrap();
+            assert!(has_target, "{label}: mushgnome must target Wilson");
+            assert!(
+                !in_cd,
+                "{label}: newly spawned mushgnome must be hot (InCooldown == false)"
+            );
+        }
+
+        // Step cold_env up to 60 decision steps (~4.0s, well under the old 8.0s lockout) and
+        // confirm the Mushgnome executes its 12-spore spin attack and spawns >= 10 spore_moons.
+        let mut saw_spore_ring = false;
+        for _ in 0..60 {
+            cold_env.step(NativeAction::default()).unwrap();
+            let spores: Vec<_> = cold_env
+                .view()
+                .entities
+                .iter()
+                .filter(|e| e.prefab == "spore_moon")
+                .collect();
+            if spores.len() >= 10 {
+                saw_spore_ring = true;
+                for sp in &spores {
+                    assert!(
+                        sp.is_hazard_or_web,
+                        "spore_moon must be flagged is_hazard_or_web"
+                    );
+                    assert!(
+                        (sp.effect_radius - 3.0).abs() < 1e-3,
+                        "spore_moon effect_radius must match MOONSPORE_ATTACK_RANGE (3.0), got {}",
+                        sp.effect_radius
+                    );
+                }
+                break;
+            }
+        }
+        assert!(
+            saw_spore_ring,
+            "hot hostile mushgnome must spray >= 10 spore_moons within 4s (not locked out for 8s)"
+        );
+
+        // Move Wilson right onto a spore_moon and verify its 3.0u hazard circle zeroes web8,
+        // it arms (rumble -> attacking=true), detonates (pop), and damages Wilson.
+        let hp_before = cold_env.view().player.hp;
+        cold_env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                for _, e in pairs(Ents) do
+                    if e:IsValid() and e.prefab == "spore_moon" then
+                        local x, y, z = e.Transform:GetWorldPosition()
+                        ThePlayer.Transform:SetPosition(x + 0.5, y, z)
+                        break
+                    end
+                end
+                "#,
+            )
+            .exec()
+            .unwrap();
+        let mut saw_zero_hazard_clearance = false;
+        let mut saw_arming_attacking = false;
+        let mut took_spore_damage = false;
+        for _ in 0..45 {
+            cold_env.step(NativeAction::default()).unwrap();
+            if cold_env.view().env.web8.iter().all(|&r| r == 0.0) {
+                saw_zero_hazard_clearance = true;
+            }
+            if cold_env
+                .view()
+                .entities
+                .iter()
+                .any(|e| e.prefab == "spore_moon" && e.attacking)
+            {
+                saw_arming_attacking = true;
+            }
+            if cold_env.view().player.hp < hp_before - 0.1 {
+                took_spore_damage = true;
+                break;
+            }
+        }
+        assert!(
+            saw_zero_hazard_clearance,
+            "standing inside a spore_moon's 3.0u blast circle must zero web8 hazard clearance"
+        );
+        assert!(
+            saw_arming_attacking,
+            "arming/exploding spore_moon must advertise attacking=true in actor view"
+        );
+        assert!(
+            took_spore_damage,
+            "proximate spore_moon must detonate and damage Wilson (hp stayed {hp_before})"
+        );
     }
 
     #[test]

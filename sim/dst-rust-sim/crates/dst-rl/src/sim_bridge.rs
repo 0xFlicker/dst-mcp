@@ -2242,7 +2242,9 @@ fn extract_view(
             .max(owner_child_light_radius.get(&g).copied().unwrap_or(0.0));
 
         let moving = vel.length_sq_xz() > 0.04;
-        let attacking = entity_tags.contains(tags.attack) || is_client_attack_anim(&anim);
+        let attacking = entity_tags.contains(tags.attack)
+            || is_client_attack_anim(&anim)
+            || (prefab == "spore_moon" && matches!(anim.as_str(), "rumble" | "explode"));
         let is_dead_or_corpse = entity_tags.any(&tags.dead) || anim == "death";
         let is_monster = entity_tags.contains(tags.monster);
         let is_epic = entity_tags.contains(tags.epic);
@@ -2273,6 +2275,7 @@ fn extract_view(
             || entity_tags.contains(tags.hazard)
             || prefab == "dropperweb"
             || prefab == "sporecloud"
+            || prefab == "spore_moon"
             || (is_fire && !is_cooker);
         let has_noattack = entity_tags.contains(tags.noattack)
             || entity_tags.contains(tags.notarget)
@@ -2304,6 +2307,8 @@ fn extract_view(
             cr
         } else if prefab == "sporecloud" {
             3.5
+        } else if prefab == "spore_moon" {
+            3.0
         } else if anim.starts_with("cocoon_medium")
             || anim.starts_with("cocoon_large")
             || prefab == "spiderden_2"
