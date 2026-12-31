@@ -818,7 +818,7 @@ local function read_pct(it)
     return 1.0
 end
 
-local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
+local function extract_item(p, cmps, it, slot_idx, has_torch_toss, has_active_item)
     if not (it and it:IsValid()) then return nil end
     local ic = it.components or {}
     local count = 1
@@ -970,6 +970,7 @@ local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
         use_action = "CASTSPELL"
     elseif slot_idx == 0
         and has_torch_toss == true
+        and not has_active_item
         and is_equippable
         and equip_slot == ((EQUIPSLOTS and EQUIPSLOTS.HANDS) or "hands")
         and not prevent_unequipping
@@ -1177,7 +1178,7 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
         local hands_key = (EQUIPSLOTS and EQUIPSLOTS.HANDS) or "hands"
         local head_key = (EQUIPSLOTS and EQUIPSLOTS.HEAD) or "head"
         local body_key = (EQUIPSLOTS and EQUIPSLOTS.BODY) or "body"
-        local h_rec = extract_item(p, cmps, eq[hands_key], 0, has_torch_toss)
+        local h_rec = extract_item(p, cmps, eq[hands_key], 0, has_torch_toss, out.has_active_item)
         if h_rec then out.inv[#out.inv + 1] = h_rec end
         local hd_rec = extract_item(p, cmps, eq[head_key], 1)
         if hd_rec then out.inv[#out.inv + 1] = hd_rec end

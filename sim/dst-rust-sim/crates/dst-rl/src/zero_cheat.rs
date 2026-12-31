@@ -1625,6 +1625,8 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             if act == "TOSS"
                 && (i != 0
                     || !view.player.has_torch_toss
+                    || view.player.has_active_item
+                    || slot.slot_kind != InvSlotKind::Hands
                     || !slot.is_equippable
                     || slot.equip_slot != EquipSlotKind::Hands
                     || slot.prevent_unequipping
@@ -1637,7 +1639,7 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
                         .is_some_and(|[x, z]| x.is_finite() && z.is_finite()))
             {
                 return Err(RlError::InvalidArg(format!(
-                    "inv_use_mask[{i}] TOSS requires equipped hands tossable torch with fuel, skill, and finite target"
+                    "inv_use_mask[{i}] TOSS requires empty cursor and equipped hands tossable torch with fuel, skill, and finite target"
                 )));
             }
             if act == "EAT" && !slot.is_edible {
@@ -3095,9 +3097,18 @@ mod tests {
             "valid equipped tossable torch with target must pass"
         );
 
-        // 1. Missing skill (`has_torch_toss = false`) must fail.
+        // 1. Missing skill (`has_torch_toss = false`) or occupied active cursor must fail.
         let mut m = base.clone();
         m.player.has_torch_toss = false;
+        assert!(validate_native_masks(&m).is_err());
+
+        let mut m = base.clone();
+        m.player.has_active_item = true;
+        assert!(validate_native_masks(&m).is_err());
+
+        // Contradictory `slot_kind` at index 0 (`Main` while `equip_slot == Hands`) must fail (`F-012`).
+        let mut m = base.clone();
+        m.inv[0].as_mut().unwrap().slot_kind = InvSlotKind::Main;
         assert!(validate_native_masks(&m).is_err());
 
         // 2. Depleted or non-finite torch fuel must fail.

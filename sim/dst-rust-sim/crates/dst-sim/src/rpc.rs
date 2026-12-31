@@ -287,20 +287,27 @@ function rpc.stop(pg)
     end
 end
 
-function rpc.click(pg, act_name, x, z, tguid)
+function rpc.click(pg, act_name, x, z, tguid, is_right)
     local p = Ents[pg]
     local act = ACTIONS and ACTIONS[act_name]
     if not (p and act and p.components and p.components.locomotor) then
         return
     end
     if act == ACTIONS.TOSS then
+        if is_right ~= true then
+            return
+        end
         if not (is_player_alive_and_acting(p) and not is_player_busy(p)) then
             return
         end
         if tguid ~= 0 or type(x) ~= "number" or type(z) ~= "number" or x ~= x or z ~= z then
             return
         end
-        local tool = p.components.inventory and p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) or nil
+        local inv = p.components.inventory
+        if not inv or (inv.GetActiveItem and inv:GetActiveItem() ~= nil) then
+            return
+        end
+        local tool = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
         if not (tool and tool:IsValid()) then
             return
         end

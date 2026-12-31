@@ -176,6 +176,7 @@ impl RecordPolicy {
             json!({"type":"header","schema":"dst_native_v1_telemetry","version":1,
             "recording_id":recording_id,"scenario":self.scenario,"seed":self.seed,"tick_rate_hz":30,"ticks_per_step":env.ticks_per_step(),
             "checkpoint_step":self.checkpoint_step,"policy_kind":"deterministic",
+            "has_torch_toss":env.view().player.has_torch_toss,
             "rtt_ms":latency.rtt_mean_ms,"obs_delay_ticks":latency.obs_delay_ticks})
         )?;
         let mut total = 0.0_f64;
@@ -295,7 +296,7 @@ mod tests {
             shard: Some("caves".into()),
             seed: 193,
             max_steps: 1,
-            scripts_zip: zip.into(),
+            scripts_zip: zip.clone().into(),
             data_dir: None,
             arena_bank: None,
             rtt_mean_ms: 0.,
@@ -329,6 +330,52 @@ mod tests {
             replay.meta().recording_id.as_deref().unwrap()
         );
         assert_eq!(initial["obs"][35], 1.0);
+        assert_eq!(
+            header["has_torch_toss"].as_bool().unwrap(),
+            initial["obs"][50].as_f64().unwrap() > 0.5
+        );
+
+        // F-011: Verify both forced `torch_toss_skill` overrides persist accurately in header & obs[50].
+        for forced in [false, true] {
+            let fpath = std::env::temp_dir().join(format!(
+                "caves-record-toss-{forced}-{}.dstreplay",
+                std::process::id()
+            ));
+            let fside = fpath.with_extension("rl.jsonl");
+            let _ = std::fs::remove_file(&fpath);
+            let _ = std::fs::remove_file(&fside);
+            let fpolicy = RecordPolicy {
+                scenario: "cv_s2_forage_caves".into(),
+                shard: Some("caves".into()),
+                seed: 193,
+                max_steps: 1,
+                scripts_zip: zip.clone().into(),
+                data_dir: None,
+                arena_bank: None,
+                rtt_mean_ms: 0.,
+                rtt_jitter_ms: 0.,
+                torch_toss_skill: Some(forced),
+                replay: fpath.clone(),
+                policy_name: "test".into(),
+                checkpoint_step: None,
+            };
+            let mut fout = Vec::new();
+            fpolicy.record(input.as_bytes(), &mut fout).unwrap();
+            let fheader: serde_json::Value = serde_json::from_str(
+                std::fs::read_to_string(&fside)
+                    .unwrap()
+                    .lines()
+                    .next()
+                    .unwrap(),
+            )
+            .unwrap();
+            let finitial: serde_json::Value =
+                serde_json::from_slice(fout.split(|&b| b == b'\n').next().unwrap()).unwrap();
+            assert_eq!(fheader["has_torch_toss"].as_bool(), Some(forced));
+            assert_eq!(finitial["obs"][50].as_f64(), Some(if forced { 1.0 } else { 0.0 }));
+            let _ = std::fs::remove_file(&fpath);
+            let _ = std::fs::remove_file(&fside);
+        }
         assert_eq!(initial["obs"][32], 1.0);
         // The caves setup places a stationary lantern beside Wilson.
         assert_eq!(initial["obs"][25], 1.0);

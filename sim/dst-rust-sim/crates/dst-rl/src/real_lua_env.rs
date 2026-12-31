@@ -6458,6 +6458,33 @@ mod tests {
             "UseItemFromInvTile(TOSS) must be rejected and leave torch equipped"
         );
 
+        // F-010: Raw LeftClick(TOSS) must also be rejected (wilson.lua requires right-click).
+        let (px_lc, pz_lc): (f32, f32) = (env.view().player.x, env.view().player.z);
+        dispatch_client_rpc(
+            &mut env.sim,
+            &crate::ClientRpc::LeftClick {
+                action: "TOSS".to_owned(),
+                x: px_lc + 1.5,
+                z: pz_lc,
+                target: None,
+            },
+        )
+        .unwrap();
+        for _ in 0..4 {
+            env.sim.step_tick().unwrap();
+        }
+        let still_held_lc: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return s.player.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == s._test_torch")
+            .call(&env.state)
+            .unwrap();
+        assert!(
+            still_held_lc,
+            "LeftClick(TOSS) must be rejected and leave torch equipped"
+        );
+
         // Now refresh obs facing East, capture the client-resolved target `(tx, tz)`,
         // queue native INV_USE(0) TOSS under 200ms RTT, then turn 180 deg West BEFORE arrival!
         env.step(NativeAction::default()).unwrap();
@@ -6795,5 +6822,101 @@ mod tests {
         let (_, done_recovered) = env.step(NativeAction::default()).unwrap();
         assert!(done_recovered);
         assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Victory));
+    }
+
+    #[test]
+    fn f009_active_cursor_item_suppresses_toss_at_obs_and_delivery() {
+        let Some(mut a) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let cfg = Arc::get_mut(&mut a).unwrap();
+            cfg.mix = vec![Scenario::OwS1SpiderZeroHit];
+            cfg.options.torch_toss_skill = Some(true);
+            cfg.options.rtt_mean_ms = Some(200.0);
+            cfg.options.rtt_jitter_ms = Some(0.0);
+            cfg.options.obs_delay_ticks = Some(0);
+        }
+        let mut env = RealLuaEnv::new(a, 0).unwrap();
+
+        // 1. Equipped torch + active cursor item (twigs) at observation time -> TOSS suppressed!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local t = SpawnPrefab("torch")
+                assert(inv:GiveItem(t))
+                inv:Equip(t)
+                s._test_torch = t
+                local tw = SpawnPrefab("twigs")
+                inv:SetActiveItem(tw)
+                s._test_twigs = tw
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        env.step(NativeAction::default()).unwrap();
+        assert!(env.view().player.has_active_item);
+        assert_eq!(
+            env.view().masks.inv_use_mask[0], 0,
+            "active cursor item must suppress INV_USE(0) TOSS at observation time"
+        );
+        assert_eq!(env.view().inv[0].as_ref().unwrap().use_action, None);
+        assert_eq!(env.view().inv[0].as_ref().unwrap().toss_target, None);
+
+        // 2. Clear active cursor item -> TOSS is legal; queue INV_USE(0) under 200ms RTT,
+        //    then place twigs back onto active cursor BEFORE the RPC arrives -> delivery rejects TOSS!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                inv:SetActiveItem(nil)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        env.step(NativeAction::default()).unwrap();
+        assert!(!env.view().player.has_active_item);
+        assert_eq!(env.view().masks.inv_use_mask[0], 1);
+        assert_eq!(env.view().masks.inv_use_actions[0].as_deref(), Some("TOSS"));
+
+        env.step(NativeAction {
+            verb: crate::NativeVerb::InvUse as u8,
+            arg1: 0,
+            ..NativeAction::default()
+        })
+        .unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local tw = SpawnPrefab("twigs")
+                s.player.components.inventory:SetActiveItem(tw)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        for _ in 0..15 {
+            env.step(NativeAction::default()).unwrap();
+        }
+        let still_held: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return s.player.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) == s._test_torch")
+            .call(&env.state)
+            .unwrap();
+        assert!(
+            still_held,
+            "rpc.click must reject TOSS when cursor becomes occupied during RPC latency"
+        );
     }
 }

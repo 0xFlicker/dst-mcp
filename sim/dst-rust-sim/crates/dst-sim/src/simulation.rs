@@ -1023,8 +1023,20 @@ impl Simulation {
                     x,
                     z,
                     target,
-                }
-                | SimRpc::RightClick {
+                },
+            ) => {
+                h.click.call::<()>((
+                    pg.0,
+                    action_name.as_str(),
+                    *x,
+                    *z,
+                    target.map_or(0, |g| g.0),
+                    false,
+                ))?;
+            }
+            (
+                Some(pg),
+                SimRpc::RightClick {
                     action_name,
                     x,
                     z,
@@ -1037,6 +1049,7 @@ impl Simulation {
                     *x,
                     *z,
                     target.map_or(0, |g| g.0),
+                    true,
                 ))?;
             }
             (Some(pg), SimRpc::AttackButton { target, force }) => {
