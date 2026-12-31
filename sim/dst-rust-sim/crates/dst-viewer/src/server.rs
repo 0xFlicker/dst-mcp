@@ -799,6 +799,15 @@ impl HttpResponse {
     }
 
     fn write_to<W: Write>(&self, stream: &mut W, keep_alive: bool) -> std::io::Result<()> {
+        self.write_to_method(stream, keep_alive, false)
+    }
+
+    fn write_to_method<W: Write>(
+        &self,
+        stream: &mut W,
+        keep_alive: bool,
+        suppress_body: bool,
+    ) -> std::io::Result<()> {
         let conn = if keep_alive { "keep-alive" } else { "close" };
         let csp = if self.content_type.starts_with("text/html") {
             "Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'\r\n"
@@ -815,12 +824,15 @@ impl HttpResponse {
             conn
         );
         stream.write_all(header.as_bytes())?;
-        stream.write_all(&self.body)?;
+        if !suppress_body {
+            stream.write_all(&self.body)?;
+        }
         stream.flush()
     }
 }
 
 const MAX_BATCH_FRAMES: usize = 64;
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 fn build_frame_payload(
     st: &mut ViewerState,
@@ -1075,7 +1087,7 @@ fn handle_request(
         return HttpResponse::error(405, "Method Not Allowed", "only GET/HEAD supported");
     }
 
-    let mut resp = match path {
+    let resp = match path {
         "/" | "/index.html" => HttpResponse {
             status: 200,
             reason: "OK",
@@ -1281,38 +1293,68 @@ fn handle_request(
                 },
                 None => None,
             };
+            // F-002: Preserve ReplayReader::frame_at(from_tick) latest-at-or-before semantics
+            // when from_tick falls inside a sparse gap between recorded ticks.
             let start_idx = match st.primary_ticks.binary_search(&from_tick) {
                 Ok(i) => i,
-                Err(i) => i,
+                Err(0) => 0,
+                Err(ins) if ins <= st.primary_ticks.len() => ins - 1,
+                Err(_) => st.primary_ticks.len(),
             };
-            let batch_ticks: Vec<u32> = st
-                .primary_ticks
-                .iter()
-                .skip(start_idx)
-                .copied()
-                .take(count)
-                .collect();
-            if batch_ticks.is_empty() {
+            if st.primary_ticks.is_empty() || from_tick > *st.primary_ticks.last().unwrap() {
                 return HttpResponse::error(404, "Not Found", "no frames at or after 'from'");
             }
-            let mut frames = Vec::with_capacity(batch_ticks.len());
-            for tick in batch_ticks {
-                match build_frame_payload(
+            let max_end = (start_idx + count).min(st.primary_ticks.len());
+            let candidate_ticks: Vec<u32> = st.primary_ticks[start_idx..max_end].to_vec();
+            if candidate_ticks.is_empty() {
+                return HttpResponse::error(404, "Not Found", "no frames at or after 'from'");
+            }
+            // F-003: Serialize frames incrementally under an aggregate byte budget without
+            // holding all decoded JSON trees in memory simultaneously.
+            let sel_json = serde_json::to_string(&st.selection_id()).unwrap_or_else(|_| "null".into());
+            let mut body = Vec::with_capacity(64 * 1024);
+            body.extend_from_slice(b"{\"selection_id\":");
+            body.extend_from_slice(sel_json.as_bytes());
+            body.extend_from_slice(b",\"frames\":[");
+            let mut emitted: usize = 0;
+            for tick in &candidate_ticks {
+                let frame_json = match build_frame_payload(
                     &mut st,
-                    tick,
+                    *tick,
                     None,
                     diff_offset_ms_param,
                     diff_offset_ticks_param,
                 ) {
-                    Ok(payload) => frames.push(payload),
+                    Ok(payload) => serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec()),
                     Err(resp) => return resp,
+                };
+                if emitted > 0 && body.len() + frame_json.len() + 64 > MAX_BATCH_BYTES {
+                    break;
                 }
+                if emitted > 0 {
+                    body.push(b',');
+                }
+                body.extend_from_slice(&frame_json);
+                emitted += 1;
             }
-            let payload = serde_json::json!({
-                "selection_id": st.selection_id(),
-                "frames": frames,
-            });
-            HttpResponse::ok_json(&payload)
+            let next_idx = start_idx + emitted;
+            let next_from = st.primary_ticks.get(next_idx).copied();
+            let has_more = next_from.is_some();
+            body.extend_from_slice(b"],\"has_more\":");
+            body.extend_from_slice(if has_more { b"true" } else { b"false" });
+            body.extend_from_slice(b",\"next_from\":");
+            match next_from {
+                Some(nt) => body.extend_from_slice(nt.to_string().as_bytes()),
+                None => body.extend_from_slice(b"null"),
+            }
+            body.push(b'}');
+            HttpResponse {
+                status: 200,
+                reason: "OK",
+                content_type: "application/json; charset=utf-8",
+                cache_control: "no-store",
+                body,
+            }
         }
 
         "/api/fog" => {
@@ -1469,10 +1511,6 @@ fn handle_request(
 
         _ => HttpResponse::error(404, "Not Found", "unknown endpoint"),
     };
-
-    if method == "HEAD" {
-        resp.body.clear();
-    }
     resp
 }
 
@@ -1677,7 +1715,11 @@ fn serve_http_io<R: Read, W: Write>(
             method != "POST" && client_keep_alive && requests_served < MAX_KEEPALIVE_REQUESTS;
 
         let resp = handle_request(method, target, &headers, state);
-        if resp.write_to(write_stream, keep_alive).is_err() || !keep_alive {
+        if resp
+            .write_to_method(write_stream, keep_alive, method == "HEAD")
+            .is_err()
+            || !keep_alive
+        {
             break;
         }
     }

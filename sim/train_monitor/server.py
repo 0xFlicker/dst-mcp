@@ -421,6 +421,48 @@ def _scenario_catalog() -> tuple[list[dict[str, Any]], list[str]]:
     return groups, list(ALL_REAL_LUA_SCENARIOS)
 
 
+def _accepts_gzip(header: str) -> bool:
+    """RFC 9110 Accept-Encoding negotiation for gzip (honors q=0 refusal and wildcard *)."""
+    if not header:
+        return False
+    gzip_q: float | None = None
+    star_q: float | None = None
+    for part in header.split(","):
+        toks = [t.strip() for t in part.strip().split(";") if t.strip()]
+        if not toks:
+            continue
+        coding = toks[0].lower()
+        q = 1.0
+        valid_q = True
+        for param in toks[1:]:
+            if param.lower().startswith("q="):
+                try:
+                    q = float(param[2:].strip())
+                except ValueError:
+                    valid_q = False
+                    break
+        if not valid_q or q < 0.0:
+            continue
+        if coding == "gzip":
+            gzip_q = q
+        elif coding == "*":
+            star_q = q
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    if star_q is not None:
+        return star_q > 0.0
+    return False
+
+
+def _merge_vary(existing: str | None, token: str) -> str:
+    if not existing:
+        return token
+    parts = [p.strip() for p in existing.split(",") if p.strip()]
+    if any(p.lower() == token.lower() or p == "*" for p in parts):
+        return existing
+    return ", ".join([*parts, token])
+
+
 # ----- Listener 1: Private Tailscale Dashboard + dst-viewer Proxy App -----
 
 def create_ui_app(
@@ -629,7 +671,7 @@ def create_ui_app(
         except httpx.HTTPError as exc:
             raise HTTPException(status_code=502, detail=f"dst-viewer proxy error: {exc}") from exc
         resp_headers: dict[str, str] = {}
-        for h in ("content-type", "cache-control", "content-security-policy", "x-content-type-options"):
+        for h in ("content-type", "cache-control", "content-security-policy", "x-content-type-options", "vary"):
             if h in upstream.headers:
                 resp_headers[h] = upstream.headers[h]
         content = upstream.content
@@ -639,17 +681,17 @@ def create_ui_app(
             or ctype.startswith("text/")
             or "javascript" in ctype
         )
-        ae = request.headers.get("accept-encoding", "").lower()
-        if (
+        eligible = (
             request.method == "GET"
             and compressible
             and len(content) >= 1024
-            and "gzip" in ae
             and "content-encoding" not in upstream.headers
-        ):
-            content = gzip.compress(content, compresslevel=4)
-            resp_headers["content-encoding"] = "gzip"
-            resp_headers["vary"] = "Accept-Encoding"
+        )
+        if eligible:
+            resp_headers["vary"] = _merge_vary(resp_headers.get("vary"), "Accept-Encoding")
+            if _accepts_gzip(request.headers.get("accept-encoding", "")):
+                content = gzip.compress(content, compresslevel=4)
+                resp_headers["content-encoding"] = "gzip"
         return Response(content=content, status_code=upstream.status_code, headers=resp_headers)
 
     @app.get("/viewer")

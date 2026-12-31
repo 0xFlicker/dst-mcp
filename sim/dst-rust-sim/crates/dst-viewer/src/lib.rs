@@ -2225,12 +2225,28 @@ mod tests {
             .map(|f| f["tick"].as_u64().unwrap())
             .collect();
         assert_eq!(ticks, vec![1, 2, 4]);
+        assert_eq!(parsed["has_more"], true);
+        assert_eq!(parsed["next_from"], 5);
         // Parity with single-frame /api/frame for tick 4.
         let (st_one, one_body) = dispatch_get(&srv, "/api/frame?tick=4", "127.0.0.1");
         assert_eq!(st_one, 200);
         let one: serde_json::Value = serde_json::from_slice(&one_body).unwrap();
         assert_eq!(frames[2]["tick"], one["tick"]);
         assert_eq!(frames[2]["sim_t"], one["sim_t"]);
+
+        // F-002: Requesting from inside a sparse gap (tick=3 between 2 and 4) starts at predecessor tick 2!
+        let (st_gap, gap_body) = dispatch_get(&srv, "/api/frames?from=3&count=2", "127.0.0.1");
+        assert_eq!(st_gap, 200);
+        let gap: serde_json::Value = serde_json::from_slice(&gap_body).unwrap();
+        let gap_ticks: Vec<u64> = gap["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["tick"].as_u64().unwrap())
+            .collect();
+        assert_eq!(gap_ticks, vec![2, 4]);
+        assert_eq!(gap["has_more"], true);
+        assert_eq!(gap["next_from"], 5);
 
         // Invalid count / out-of-range from.
         assert_eq!(
@@ -2245,6 +2261,149 @@ mod tests {
             dispatch_get(&srv, "/api/frames?from=99&count=4", "127.0.0.1").0,
             404
         );
+
+        // F-008: Invalid HEAD /api/frames on a keep-alive connection must write ZERO body bytes
+        // so the subsequent GET on the same connection parses cleanly!
+        let pipelined = concat!(
+            "HEAD /api/frames?from=0&count=0 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+            "GET /api/frames?from=0&count=2 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        );
+        let raw = srv.dispatch_raw_http(pipelined.as_bytes());
+        let raw_str = String::from_utf8(raw).unwrap();
+        let mut parts = raw_str.split("HTTP/1.1 ");
+        assert_eq!(parts.next().unwrap(), "");
+        let first = parts.next().unwrap();
+        let second = parts.next().unwrap();
+        assert!(first.starts_with("400 Bad Request\r\n"), "first={first}");
+        assert!(first.ends_with("\r\n\r\n"), "HEAD response leaked body bytes: {first:?}");
+        assert!(second.starts_with("200 OK\r\n"), "second={second}");
+        let second_body = second.split_once("\r\n\r\n").unwrap().1;
+        let second_json: serde_json::Value = serde_json::from_str(second_body).unwrap();
+        assert_eq!(second_json["frames"].as_array().unwrap().len(), 2);
+
+        // Node behavioral test for viewer playback loop (F-001, F-002, F-004, F-005, F-006).
+        let html = include_str!("web/index.html");
+        let js_body = html
+            .split_once("<script>")
+            .unwrap()
+            .1
+            .rsplit_once("</script>")
+            .unwrap()
+            .0;
+        let script_defs = js_body.rsplit_once("init().catch").unwrap().0;
+        let node_harness = format!(
+            r#"
+const els = new Map();
+function mkEl(id) {{
+  const el = {{
+    id, value: '', textContent: '', checked: false, disabled: false, hidden: false, style: {{}}, dataset: {{}},
+    width: 100, height: 100, clientWidth: 100,
+    getContext: () => ({{
+      clearRect(){{}}, fillRect(){{}}, strokeRect(){{}}, beginPath(){{}}, moveTo(){{}}, lineTo(){{}}, closePath(){{}},
+      fill(){{}}, stroke(){{}}, save(){{}}, restore(){{}}, translate(){{}}, scale(){{}}, fillText(){{}}, arc(){{}},
+      setLineDash(){{}}, measureText: () => ({{ width: 10 }}), createPattern: () => null, drawImage(){{}},
+    }}),
+    getBoundingClientRect: () => ({{ width: 100, height: 100, left: 0, top: 0 }}),
+    addEventListener(ev, fn) {{ this['on_' + ev] = fn; }},
+    querySelectorAll: () => [],
+    add(){{}}, append(){{}},
+    classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }},
+  }};
+  els.set(id, el);
+  return el;
+}}
+global.document = {{
+  getElementById: (id) => els.get(id) || mkEl(id),
+  createElement: (t) => mkEl(t),
+}};
+global.window = {{ addEventListener(){{}} }};
+global.location = {{ href: 'http://127.0.0.1:8770/', search: '', reload(){{}} }};
+global.requestAnimationFrame = () => 0;
+global.performance = {{ now: () => nowMs }};
+let nowMs = 1000;
+let fetchImpl = null;
+global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
+{script_defs}
+(async () => {{
+  activeSelectionId = 'sel-1';
+  state.meta = {{ meta: {{ tick_rate_hz: 30 }}, has_diff: false }};
+  state.minTick = 0; state.maxTick = 2000; state.tick = 0; state.diffOffset = 0;
+
+  // F-001 + F-002: Sparse [0, 2000] batch does NOT overflow cache and maps tick 1 -> frame 0!
+  fetchImpl = async () => ({{
+    ok: true, status: 200,
+    json: async () => ({{
+      selection_id: 'sel-1', has_more: false, next_from: null,
+      frames: [
+        {{ tick: 0, sim_t: 0, frame: {{ tick: 0, entities: [] }} }},
+        {{ tick: 2000, sim_t: 66.6, frame: {{ tick: 2000, entities: [] }} }},
+      ],
+    }}),
+  }});
+  await fetchFramesBatch(1, 32, 0);
+  if (state.frameCache.size > 10) throw new Error('sparse gap expanded frameCache: ' + state.frameCache.size);
+  const f1 = getCachedFrame(1, 0);
+  if (!f1 || f1.tick !== 0) throw new Error('leading sparse gap did not map to predecessor tick 0');
+  const f1999 = getCachedFrame(1999, 0);
+  if (!f1999 || f1999.tick !== 0) throw new Error('sparse interior gap did not resolve to tick 0');
+
+  // F-004: Playback never jumps over uncached tick 1 when tick 0 and tick 2 are cached!
+  state.frameCache.clear(); state.frameSpans = [];
+  putFrameCache(0, {{ tick: 0, frame: {{ tick: 0, entities: [] }} }}, 0);
+  putFrameCache(2, {{ tick: 2, frame: {{ tick: 2, entities: [] }} }}, 0);
+  state.tick = 0; state.playing = true; state.accumSec = 0; state.lastRaf = 1000;
+  fetchImpl = () => new Promise(() => {{}});
+  rafLoop(1070); // 70ms -> desired=2, but tick 1 is missing so must stay at 0!
+  if (state.tick !== 0) throw new Error('rafLoop jumped across missing tick 1 to ' + state.tick);
+
+  // F-006: Seeking far away cancels stalled batch and starts a new request for the new window!
+  let abortedFirst = false;
+  let calls = [];
+  cancelBatchFetch();
+  fetchImpl = (url, opts) => {{
+    calls.push(url);
+    if (calls.length === 1) {{
+      return new Promise((_, reject) => {{
+        opts.signal.addEventListener('abort', () => {{
+          abortedFirst = true;
+          const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+        }});
+      }});
+    }}
+    return Promise.resolve({{
+      ok: true, status: 200,
+      json: async () => ({{ selection_id: 'sel-1', has_more: false, next_from: null, frames: [{{ tick: 500, frame: {{ tick: 500, entities: [] }} }}] }}),
+    }});
+  }};
+  const pStall = fetchFramesBatch(1, 32, 0);
+  state.tick = 500;
+  const pNew = fetchFramesBatch(500, 32, 0);
+  await Promise.allSettled([pStall, pNew]);
+  if (!abortedFirst || calls.length < 2) throw new Error('stalled batch was not aborted on far seek');
+
+  // F-005: Permanent HTTP 400 stops playback with diagnostic instead of retrying forever!
+  state.playing = true;
+  fetchImpl = async () => ({{ ok: false, status: 400, json: async () => ({{ error: 'invalid offset' }}) }});
+  await fetchFramesBatch(10, 32, 0);
+  if (state.playing) throw new Error('permanent 400 did not stop playback');
+  if (!$('metaBadge').textContent.includes('400')) throw new Error('permanent 400 missing diagnostic');
+  console.log('OK_VIEWER_PLAYBACK');
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+}})();
+"#
+        );
+        let node_out = std::process::Command::new("node")
+            .args(["-e", &node_harness])
+            .output()
+            .unwrap();
+        assert!(
+            node_out.status.success(),
+            "Node viewer playback test failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&node_out.stdout),
+            String::from_utf8_lossy(&node_out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&node_out.stdout).contains("OK_VIEWER_PLAYBACK"));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 }
