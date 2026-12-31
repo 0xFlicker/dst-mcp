@@ -1276,7 +1276,7 @@ function score.begin(w, plan, wild)
         owned={}, valuable_owned={}, light_owned={}, fuel_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
-        den_child_dmg=0, den_child_dmg_cap=0, den_child_kills=0, den_child_kills_cap=0,
+        den_child_dmg=0, den_child_count=0,
         evade_mode=(plan.evade_mode == true),
         required=0, collected=0,
         pending=pending, charlie_target=0,
@@ -1304,8 +1304,10 @@ function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_c
                 local frac = dealt / row.maxhp
                 local add = frac
                 if row.from_den_child then
-                    local rem = math.max(0, state.den_child_dmg_cap - state.den_child_dmg)
-                    add = math.min(frac, rem)
+                    -- The entire initial brood shares one damage budget. A
+                    -- partial clear followed by death must not pay per kill.
+                    local rem = math.max(0, 1 - state.den_child_dmg)
+                    add = state.den_child_count > 0 and math.min(frac / state.den_child_count, rem) or 0
                     state.den_child_dmg = state.den_child_dmg + add
                 end
                 state.damage = state.damage + add
@@ -1420,15 +1422,9 @@ function score.listen(s)
     listen("attacked", function() s.hits = s.hits + 1 end)
     listen("killed", function(_, data)
         local row = data and data.victim and s.by_id[data.victim.GUID]
-        if not s.evade_mode and row and row.goal and not row.bystander and not row.no_reward then
-            if row.from_den_child then
-                if s.den_child_kills < s.den_child_kills_cap then
-                    s.den_child_kills = s.den_child_kills + 1
-                    s.kills = s.kills + 1
-                end
-            else
-                s.kills = s.kills + 1
-            end
+        if not s.evade_mode and row and row.goal and not row.bystander
+            and not row.no_reward and not row.from_den_child then
+            s.kills = s.kills + 1
         end
     end)
     listen("itemget", function(_, data)
@@ -2003,9 +1999,7 @@ local function setup(plan)
                     cs:StopRegen()
                     cs.StartRegen = function() end
                     if plan.den_is_goal then
-                        local child_cap = cs.childreninside or 0
-                        s.den_child_dmg_cap = s.den_child_dmg_cap + child_cap
-                        s.den_child_kills_cap = s.den_child_kills_cap + child_cap
+                        s.den_child_count = s.den_child_count + (cs.childreninside or 0)
                         -- Den keeps its own independent 1.0 damage / 1 kill budget (`from_den_child = false`).
                         score.mob(s, obj, #s.mobs + 1, true, false, false, false)
                     else
@@ -6579,7 +6573,8 @@ mod tests {
                 -- credit must unwind back to 0 without triggering SpawnDefenders.
                 sp.Transform:SetPosition(dx + 22.0, 0, dz)
                 sp.components.combat:GetAttacked(s.player, 50)
-                assert(s.damage > 0.4, "expected positive damage credit before GoHome")
+                assert(math.abs(s.damage * s.den_child_count - 0.5) < 0.001,
+                       "half a spider should earn half its share of brood damage")
                 cs:GoHome(sp)
                 for _ = 1, 3 do
                     local sp2 = assert(cs:SpawnChild(nil, "spider", 2.0))
@@ -6704,11 +6699,15 @@ mod tests {
             .load(
                 r#"
                 local s = ...
+                local before = s.kills
                 for _, row in ipairs(s.mobs) do
                     if row.goal and not row.dead and row.ent:IsValid() then
-                        row.ent.components.health:Kill()
+                        row.ent.components.combat:GetAttacked(s.player, row.maxhp + 10)
                     end
                 end
+                assert(s.kills == before, "den children must not pay individual kill bonuses")
+                assert(math.abs(s.den_child_dmg - 1) < 0.001, "full brood damage budget must equal one")
+                assert(math.abs(s.damage - 2) < 0.001, "den and brood have independent budgets")
             "#,
             )
             .call::<()>(&env.state)
