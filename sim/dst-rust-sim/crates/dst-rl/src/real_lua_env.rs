@@ -4299,6 +4299,87 @@ mod tests {
     }
 
     #[test]
+    fn active_debuff_and_pin_force_clean_respawn_while_clean_player_reuses() {
+        // Independent regression coverage for the debuffable and pinnable warm-reset guards,
+        // paired with an unaffected control proving warm player reuse still fires otherwise.
+        let Some(assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+
+        // 1. Unaffected control: healthy player with no wormlight/debuff/pin retains its GUID.
+        let control_guid = env.player;
+        env.reset(Some(193)).unwrap();
+        assert_eq!(
+            env.player, control_guid,
+            "clean player must be warm-reused when no reset guard trips"
+        );
+
+        // 2. Active debuff only: must force a clean respawn and leave debuffs empty.
+        let before_debuff = env.player;
+        let (has_debuff_before, has_wl_before, stuck_before): (bool, bool, bool) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local d = ThePlayer.components.debuffable:AddDebuff("healthregenbuff", "healthregenbuff")
+                assert(d ~= nil and d:IsValid(), "healthregenbuff must attach")
+                return next(ThePlayer.components.debuffable.debuffs) ~= nil,
+                       ThePlayer.wormlight ~= nil,
+                       ThePlayer.components.pinnable:IsStuck()
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(has_debuff_before && !has_wl_before && !stuck_before);
+        env.reset(Some(193)).unwrap();
+        assert_ne!(
+            env.player, before_debuff,
+            "player with active debuff must not be warm-reused"
+        );
+        let has_debuff_after: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("return next(ThePlayer.components.debuffable.debuffs) ~= nil")
+            .eval()
+            .unwrap();
+        assert!(!has_debuff_after, "respawned player must have empty debuffs");
+
+        // 3. Stuck/pinned only: must force a clean respawn and clear IsStuck().
+        let before_pin = env.player;
+        let (has_debuff_p, has_wl_p, stuck_p): (bool, bool, bool) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                ThePlayer.components.pinnable:Stick(nil, nil)
+                return next(ThePlayer.components.debuffable.debuffs) ~= nil,
+                       ThePlayer.wormlight ~= nil,
+                       ThePlayer.components.pinnable:IsStuck()
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(!has_debuff_p && !has_wl_p && stuck_p);
+        env.reset(Some(193)).unwrap();
+        assert_ne!(
+            env.player, before_pin,
+            "pinned player must not be warm-reused"
+        );
+        let stuck_after: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("return ThePlayer.components.pinnable:IsStuck()")
+            .eval()
+            .unwrap();
+        assert!(!stuck_after, "respawned player must not be stuck");
+    }
+
+    #[test]
     fn nightmarelight_and_fissure_pulse_across_nightmare_phases() {
         // F-006: Both nightmarelight (WatchWorldState) and fissure must change light across phases.
         let Some(mut assets) = assets(ShardKind::Caves) else {
