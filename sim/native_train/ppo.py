@@ -621,8 +621,13 @@ def checkpoint_score(report):
     overall = report["overall"]
     alarms = len(report["buried_verbs"]) + len(report["spammed_verbs"])
     progress = overall["avg_return"] if not overall["win_rate"] else 0.0
+    # Only a fully instrumented Guardian-only evaluation has this aggregate.
+    # Keep its score distinct on resume, even after the first victory.
+    guardian = ()
+    if "avg_guardian_preterminal_depletion" in overall:
+        guardian = (overall["avg_guardian_preterminal_depletion"] if not overall["win_rate"] else 0.0,)
     return (report["health_pass"], report["passed"], overall["win_rate"],
-            progress, -overall["death_rate"], overall["clean_win_rate"],
+            *guardian, progress, -overall["death_rate"], overall["clean_win_rate"],
             -overall["avg_dmg_taken"], -overall["avg_dmg_first_5s"], -overall["avg_hits_taken"],
             overall["avg_return"], -alarms, report["standoff"]["passed"])
 
@@ -832,7 +837,10 @@ def _train(cfg, pool):
         # that was never saved. Compare against the policy actually on disk.
         saved, _ = _read_checkpoint(out / "best.pt", cfg.model)
         best = saved["training_state"]["best_score"]
-        if saved["training_state"]["shard"] != effective_shard or len(best) != 12:
+        opts = cfg.eval_pool_options or {}
+        guardian = (cfg.real_lua and opts.get("enable_priv_obs")
+                    and set(opts.get("scenario_mix") or ()) == {"ancient_guardian"})
+        if saved["training_state"]["shard"] != effective_shard or len(best) != (13 if guardian else 12):
             raise ValueError("incompatible best.pt shard or scoring; resume into a new output directory")
         del saved
     curriculum = Curriculum(cfg.seed, state.get("curriculum"))

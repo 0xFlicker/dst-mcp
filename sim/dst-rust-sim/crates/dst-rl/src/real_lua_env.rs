@@ -2137,12 +2137,14 @@ struct Reward {
     cumulative: f32,
     dark_ticks: u32,
     closest_escape: Option<f32>,
+    guardian_damage: f32,
+    last_injury_tick: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct RewardConfig {
     hit_penalty_mult: f32,
-    damage_credit: f32,
+    guardian: bool,
     scavenging: bool,
 }
 
@@ -2150,7 +2152,7 @@ impl Default for RewardConfig {
     fn default() -> Self {
         Self {
             hit_penalty_mult: 1.0,
-            damage_credit: 1.0,
+            guardian: false,
             scavenging: false,
         }
     }
@@ -2196,6 +2198,19 @@ impl TerminalOutcome {
 }
 
 impl Reward {
+    // Only Wilson's new, credited damage earns a bonus. A hit to Wilson
+    // discounts trades for three seconds, including the same step. Waiting
+    // out the window cannot reprice earlier strikes or earn a dodge reward.
+    fn guardian_progress(&mut self, tick: u64, damage: f32, hurt: f32) -> f32 {
+        if hurt > 0.0 {
+            self.last_injury_tick = Some(tick);
+        }
+        let before = self.guardian_damage;
+        self.guardian_damage = before.max(damage.min(1.0));
+        let trading = self.last_injury_tick.is_some_and(|last| tick - last < 90);
+        (self.guardian_damage - before) * if trading { 3.0 } else { 12.0 }
+    }
+
     // The escape waypoint is visible to the actor. Award at most one point
     // over the final 20 units, with no credit for retracing ground or for
     // the location at which a mid-fight escape directive is first issued.
@@ -2254,7 +2269,7 @@ impl Reward {
         // gear, or spamming crafts/refuels/forage.
         // A heal helps Wilson survive, but cannot erase the cost of taking a hit.
         // Charge the first few contacts immediately, even through strong armor.
-        let score = cfg.damage_credit * damage + kills as f32 * 0.5
+        let score = damage + kills as f32 * 0.5
             - cfg.hit_penalty_mult * (lost - 0.2 * healed.min(lost)) / 60.0
             - 0.08 * hits.min(8) as f32
             + 0.08 * forage.min(10) as f32
@@ -2263,7 +2278,10 @@ impl Reward {
             - misc_penalty
             - abandoned_potential
             - self.dark_ticks as f32 * 0.002;
-        let mut reward = score - self.cumulative - 0.001;
+        // At 15 decisions/s a 900s Guardian fight formerly cost 13.5
+        // points in time alone, more than depleting the whole health bar.
+        let step_cost = if cfg.guardian { 0.0002 } else { 0.001 };
+        let mut reward = score - self.cumulative - step_cost;
         self.cumulative = score;
         let terminal = if dead {
             reward -= 3.0;
@@ -2515,13 +2533,7 @@ impl RealLuaEnv {
             .map(|(sw, g)| (sw, [g.x, g.z]));
         self.reward_cfg = RewardConfig {
             hit_penalty_mult: plan.hit_penalty_mult,
-            // The Guardian's single 10,000 HP bar takes hundreds of strikes.
-            // Credit only the existing bounded fraction dealt by the player.
-            damage_credit: if self.scenario == Scenario::AncientGuardian {
-                10.0
-            } else {
-                1.0
-            },
+            guardian: self.scenario == Scenario::AncientGuardian,
             scavenging: plan.scavenging,
         };
         // F-004: Always consume the skill draw so pinning `torch_toss_skill` to the
@@ -2792,6 +2804,9 @@ impl RealLuaEnv {
         // once on the transition that incurred it, including a terminal hit.
         if elapsed <= 150 {
             reward -= self.last_step_damage / 120.0;
+        }
+        if self.reward_cfg.guardian {
+            reward += self.reward.guardian_progress(elapsed, outcome.2, self.last_step_damage);
         }
         if let Some(distance) = escape_distance {
             reward += self.reward.escape_progress(distance);
@@ -3929,7 +3944,7 @@ mod tests {
             false, false, 0.005, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0,
         );
         let cfg = RewardConfig {
-            damage_credit: 10.0,
+            guardian: true,
             ..RewardConfig::default()
         };
         let mut reward = Reward::default();
@@ -3938,11 +3953,26 @@ mod tests {
                 .update(obs, TaskMode::FightClear, false, false, true, cfg)
                 .0
         };
-        assert!((step(outcome) - 0.049).abs() < 1e-6);
-        assert_eq!(step(outcome), -0.001);
+        assert!((step(outcome) - 0.0048).abs() < 1e-6);
+        assert_eq!(step(outcome), -0.0002);
         outcome.6 = 1;
-        assert!((step(outcome) + 0.081).abs() < 1e-6);
-        assert_eq!(step(outcome), -0.001);
+        assert!((step(outcome) + 0.0802).abs() < 1e-6);
+        assert_eq!(step(outcome), -0.0002);
+    }
+
+    #[test]
+    fn guardian_bonus_requires_new_damage_and_discounts_trading() {
+        let mut r = Reward::default();
+        assert_eq!(r.guardian_progress(10, 0.125, 0.0), 1.5);
+        assert_eq!(r.guardian_progress(20, 0.25, 7.0), 0.375);
+        assert_eq!(r.guardian_progress(109, 0.375, 0.0), 0.375);
+        assert_eq!(r.guardian_progress(110, 0.375, 0.0), 0.0);
+        assert_eq!(r.guardian_progress(111, 0.5, 0.0), 1.5);
+        assert_eq!(r.guardian_progress(200, 0.5, 1.0), 0.0);
+        assert_eq!(r.guardian_progress(220, 0.25, 0.0), 0.0);
+        assert_eq!(r.guardian_progress(250, 0.5, 0.0), 0.0);
+        assert_eq!(r.guardian_progress(300, 1.5, 0.0), 6.0);
+        assert_eq!(r.guardian_progress(400, 2.0, 0.0), 0.0);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-"""Greedy held-out validation. No access to the locked test split or critic state inputs."""
+"""Greedy held-out validation. Privileged diagnostics stay outside policy inference."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from . import IDS, INV_END, MASKS, OBS, SELF_END
+from . import IDS, INV_END, MASKS, OBS, PRIV_OBS, SELF_END
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
                   _pack_real_lua_configs, scenario_shard, scenarios_for_shard, stage_scenarios,
@@ -386,6 +386,8 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     if real_lua:
         specs = [replace(spec, shard="caves" if obs[35] else "overworld")
                  for spec, obs in zip(specs, batch[0])]
+    guardians = [i for i, spec in enumerate(specs) if spec.name == "ancient_guardian"
+                 and real_lua and pool_options.get("enable_priv_obs")]
     for spec, seed, health in zip(specs, seeds, hp):
         # Re-simulation needs the evaluation limit, even when this seed won early.
         horizon = pool_options.get("max_episode_steps")
@@ -465,6 +467,19 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             if not all(np.isfinite(v[active] if use_masked_step else v).all() for v in metrics.values()):
                 raise ValueError("non-finite validation policy output")
             census.observe(actions[active], masks[active, 9:18], metrics["verb_logits"][active])
+        if guardians:
+            # PrivGlobal.hostile_hp_frac (priv_obs.rs) is the lone Guardian's HP.
+            # Read after inference and before step overwrites the borrowed view
+            # with a reset episode. This excludes damage on the final transition.
+            priv = pool.priv_obs
+            if priv is None or priv.shape != (n, PRIV_OBS):
+                raise RuntimeError("Guardian evaluation requires the enabled privileged observation channel")
+            for i in guardians:
+                if active[i]:
+                    hp_frac = float(priv[i, 11])
+                    if not 0 <= hp_frac <= 1:
+                        raise ValueError("invalid Guardian HP fraction in privileged observations")
+                    episodes[i]["guardian_preterminal_depletion"] = 1.0 - hp_frac
         if use_masked_step:
             active_u8 = active.astype(np.uint8)
             next_obs, next_ids, next_masks, rewards, dones = pool.step(actions, active_mask=active_u8)

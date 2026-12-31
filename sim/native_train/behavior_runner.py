@@ -113,6 +113,9 @@ def _summarize(episodes):
     n = len(episodes)
     def mean(field):
         return sum(e[field] for e in episodes) / n
+    progress = {}
+    if all("guardian_preterminal_depletion" in e for e in episodes):
+        progress["avg_guardian_preterminal_depletion"] = mean("guardian_preterminal_depletion")
     return dict(n=n, win_rate=mean("won"), avg_return=mean("return"),
                 clean_win_rate=sum(e["won"] and e["damage_taken"] == 0 for e in episodes) / n,
                 avg_dmg_first_5s=mean("damage_first_5s"),
@@ -120,7 +123,7 @@ def _summarize(episodes):
                 truncated=sum(e["outcome"] == "truncated" for e in episodes),
                 avg_dmg_taken=mean("damage_taken"), avg_hits_taken=mean("hp_drops"),
                 avg_armor_lost=mean("armor_lost"), avg_food_lost=mean("food_lost"),
-                avg_hp_last_seen=mean("last_visible_hp"), avg_steps=mean("steps"))
+                avg_hp_last_seen=mean("last_visible_hp"), avg_steps=mean("steps"), **progress)
 
 
 def build_report(episodes, census, standoff, *, spec, worst_k=3, label="validation",
@@ -192,6 +195,9 @@ def format_behavior_runner_report(report):
         lines.append(f"  {name:28} {t['win_rate']:6.1%} / {win_target}  {t['clean_win_rate']:9.1%}  "
                      f"{t['avg_dmg_taken']:8.2f}  {t['avg_dmg_first_5s']:9.2f}  "
                      f"{t['avg_hits_taken']:7.2f} / {hit_limit}     {t['truncated']:6}      [{gate}]")
+        if "avg_guardian_preterminal_depletion" in t:
+            lines.append(f"  Guardian preterminal HP depletion {t['avg_guardian_preterminal_depletion']:.2%} "
+                         "(before the last action, all damage sources)")
     st = report["standoff"]
     lines += [f"  Synthetic Standoff approach or attack intent {st['passed']}/{st['total']} "
               f"[{badge(st['passed'] == st['total'] == 32)}]",
