@@ -424,25 +424,25 @@ class TrainMonitorTests(unittest.TestCase):
         viewer_mgr = ViewerProxyManager(stage_dir=self.root / "stage", viewer_bin=self.root / "nonexistent")
         job_mgr = ReplayJobManager(self.store)
         try:
-            ui_app = create_ui_app(self.store, viewer_mgr, job_mgr, allowed_hosts={"borg-pc-1:8780", "127.0.0.1:8780"})
+            ui_app = create_ui_app(self.store, viewer_mgr, job_mgr, allowed_hosts={"wsl-cuda-host:8780", "127.0.0.1:8780"})
             uc = TestClient(ui_app)
             # Unauthorized Host rejected even on GET.
             self.assertEqual(uc.get("/", headers={"Host": "evil.attacker:8780"}).status_code, 403)
             # Authorized Host succeeds on GET.
-            self.assertEqual(uc.get("/", headers={"Host": "borg-pc-1:8780"}).status_code, 200)
+            self.assertEqual(uc.get("/", headers={"Host": "wsl-cuda-host:8780"}).status_code, 200)
             # Mutation missing Origin -> 403.
             self.assertEqual(uc.post("/monitor/api/models/m/alias",
-                                     headers={"Host": "borg-pc-1:8780"},
+                                     headers={"Host": "wsl-cuda-host:8780"},
                                      json={"version": "1", "alias": "champion"}).status_code, 403)
             # Scheme mismatch Origin -> 403.
             self.assertEqual(uc.post("/monitor/api/models/m/alias",
-                                     headers={"Host": "borg-pc-1:8780", "Origin": "https://borg-pc-1:8780"},
+                                     headers={"Host": "wsl-cuda-host:8780", "Origin": "https://wsl-cuda-host:8780"},
                                      json={"version": "1", "alias": "champion"}).status_code, 403)
             # Cross-site Sec-Fetch-Site -> 403.
             with patch.object(viewer_mgr, "ensure_started", return_value=True):
                 self.assertEqual(uc.post(
                     "/api/select?primary=a.dstreplay",
-                    headers={"Host": "borg-pc-1:8780", "Origin": "http://borg-pc-1:8780", "Sec-Fetch-Site": "cross-site"},
+                    headers={"Host": "wsl-cuda-host:8780", "Origin": "http://wsl-cuda-host:8780", "Sec-Fetch-Site": "cross-site"},
                 ).status_code, 403)
                 # F-030: Proxied viewer response preserves CSP and X-Content-Type-Options.
                 fake_upstream = httpx.Response(
@@ -455,7 +455,7 @@ class TrainMonitorTests(unittest.TestCase):
                     },
                 )
                 with patch("httpx.AsyncClient.request", return_value=fake_upstream):
-                    vr = uc.get("/viewer", headers={"Host": "borg-pc-1:8780"})
+                    vr = uc.get("/viewer", headers={"Host": "wsl-cuda-host:8780"})
                     self.assertEqual(vr.status_code, 200)
                     self.assertEqual(vr.headers.get("content-security-policy"), "default-src 'self'")
                     self.assertEqual(vr.headers.get("x-content-type-options"), "nosniff")
@@ -1300,19 +1300,19 @@ global.fetch = (url, opts) => {
   if (qPost.body.run_id !== 'rFast' || qPost.body.checkpoint !== 'checkpoints/registered/step-000000300.pt' || qPost.body.scenario !== 'cv_s1_cave_spiders' || qPost.body.seed !== 77) {
     throw new Error('unexpected quickRecord payload: ' + JSON.stringify(qPost.body));
   }
-  // MLflow UI link builds from current browser hostname + info.mlflow_port (fixes WSL2 BORG-PC vs borg-pc-1).
-  global.window.location = { protocol: 'http:', hostname: 'borg-pc-1' };
+  // MLflow UI link builds from current browser hostname + info.mlflow_port (fixes WSL2 local vs remote hostname).
+  global.window.location = { protocol: 'http:', hostname: 'wsl-cuda-host' };
   const pInfo = loadInfo();
   resolveNext('/monitor/api/info', { ok: true, json: async () => ({
-    mlflow_url: 'http://borg-pc:5000',
+    mlflow_url: 'http://wsl-cuda:5000',
     mlflow_port: 5000,
     allowed_aliases: ['champion'],
     scenario_groups: [],
     scenarios: [],
   }) });
   await pInfo;
-  if (elements['mlflowLink'].href !== 'http://borg-pc-1:5000') {
-    throw new Error('expected http://borg-pc-1:5000, got ' + elements['mlflowLink'].href);
+  if (elements['mlflowLink'].href !== 'http://wsl-cuda-host:5000') {
+    throw new Error('expected http://wsl-cuda-host:5000, got ' + elements['mlflowLink'].href);
   }
   console.log('OK_DROPDOWNS');
 })().catch(e => { console.error(e); process.exit(1); });
@@ -1326,19 +1326,19 @@ global.fetch = (url, opts) => {
         from sim.native_train.env import ALL_REAL_LUA_SCENARIOS
         from sim.train_monitor.server import _mlflow_host_config
         m_url, m_allowed, m_cors = _mlflow_host_config(
-            {"127.0.0.1", "localhost", "BORG-PC", "borg-pc-1", "100.111.84.40:8780"},
+            {"127.0.0.1", "localhost", "WSL-CUDA", "wsl-cuda-host", "100.64.0.10:8780"},
             ui_host="0.0.0.0",
             mlflow_port=5000,
-            fallback_hostname="BORG-PC",
-            preferred_hosts=["borg-pc-1", "100.111.84.40"],
+            fallback_hostname="WSL-CUDA",
+            preferred_hosts=["wsl-cuda-host", "100.64.0.10"],
         )
-        self.assertEqual(m_url, "http://borg-pc-1:5000")
+        self.assertEqual(m_url, "http://wsl-cuda-host:5000")
         allowed_set = set(m_allowed.split(","))
-        self.assertIn("borg-pc-1", allowed_set)
-        self.assertIn("borg-pc-1:5000", allowed_set)
-        self.assertIn("100.111.84.40:5000", allowed_set)
-        self.assertNotIn("100.111.84.40:8780", allowed_set)
-        self.assertIn("http://borg-pc-1:5000", set(m_cors.split(",")))
+        self.assertIn("wsl-cuda-host", allowed_set)
+        self.assertIn("wsl-cuda-host:5000", allowed_set)
+        self.assertIn("100.64.0.10:5000", allowed_set)
+        self.assertNotIn("100.64.0.10:8780", allowed_set)
+        self.assertIn("http://wsl-cuda-host:5000", set(m_cors.split(",")))
 
         vm = ViewerProxyManager(stage_dir=self.root / "stage_dd", viewer_bin=self.root / "nonexistent")
         jm = ReplayJobManager(self.store)
@@ -1346,13 +1346,13 @@ global.fetch = (url, opts) => {
             ui_client = TestClient(
                 create_ui_app(
                     self.store, vm, jm,
-                    mlflow_url="http://borg-pc-1:5000",
+                    mlflow_url="http://wsl-cuda-host:5000",
                     mlflow_port=5000,
                     allowed_hosts={"testserver"},
                 )
             )
             info = ui_client.get("/monitor/api/info").json()
-            self.assertEqual(info["mlflow_url"], "http://borg-pc-1:5000")
+            self.assertEqual(info["mlflow_url"], "http://wsl-cuda-host:5000")
             self.assertEqual(info["mlflow_port"], 5000)
             self.assertEqual(set(info["scenarios"]), set(ALL_REAL_LUA_SCENARIOS))
             flat_from_groups = [sc for g in info["scenario_groups"] for sc in g["scenarios"]]

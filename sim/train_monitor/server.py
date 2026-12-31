@@ -786,7 +786,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--ui-host", default="127.0.0.1", help="Private UI bind host (Tailscale IP or 127.0.0.1)")
     parser.add_argument("--ui-port", type=int, default=DEFAULT_UI_PORT)
     parser.add_argument("--allowed-host", action="append", default=[],
-                        help="Additional allowed Host header authority (e.g. borg-pc-1 or borg-pc-1:8780)")
+                        help="Additional allowed Host header authority (e.g. wsl-cuda-host or wsl-cuda-host:8780)")
     parser.add_argument("--ingest-host", default="127.0.0.1", help="Ingest listener host (exposed via Tailscale Funnel)")
     parser.add_argument("--ingest-port", type=int, default=DEFAULT_INGEST_PORT)
     parser.add_argument("--viewer-port", type=int, default=DEFAULT_VIEWER_PORT)

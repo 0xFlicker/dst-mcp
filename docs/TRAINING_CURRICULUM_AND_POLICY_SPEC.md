@@ -28,7 +28,7 @@ To give the external planner crisp, unambiguous control over Wilson, we upgrade 
 **Yes — cleanly, without making the combat actor cowardly or breaking zero-cheat!**
 
 - **How it works (Actor-Side Tactical Risk Advisor Head):**
-  - Add a tiny, client-only **Risk Advisor head** on the actor's post-GRU `context` (alongside the existing `aux_heads` in [model.py](file:///Users/user/Development/dst-mcp/sim/native_train/model.py#L524-L530), strictly detached from PPO policy gradients or lightly weighted, using **zero privileged inputs**):
+  - Add a tiny, client-only **Risk Advisor head** on the actor's post-GRU `context` (alongside the existing `aux_heads` in [model.py](../sim/native_train/model.py#L524-L530), strictly detached from PPO policy gradients or lightly weighted, using **zero privileged inputs**):
     - `p_win` (`sigmoid`, BCE against actual episode success under the current directive)
     - `p_death_5s` (`sigmoid`, BCE against whether Wilson dies within the next `5s` / `75` steps)
     - `expected_dmg_5s` (predicted HP loss over the next `5s`)
@@ -91,7 +91,7 @@ Every combat scenario draws from the **plausible progression tier(s)** a real Wi
 ## 3. Proposed Realistic Combat Training Set
 
 ### 3.1 New Prefabs Needed Before Training (8 Prefabs + 2 Light Props)
-Most of the roster (113 prefabs) is **already hydrated and tested** in [simulation.rs](file:///Users/user/Development/dst-mcp/sim/dst-rust-sim/crates/dst-sim/src/simulation.rs#L55-L145). Based on your feedback, we only need to hydrate and parity-test these additions in Stage 1b:
+Most of the roster (113 prefabs) is **already hydrated and tested** in [simulation.rs](../sim/dst-rust-sim/crates/dst-sim/src/simulation.rs#L55-L145). Based on your feedback, we only need to hydrate and parity-test these additions in Stage 1b:
 - **Overworld mobs:** `otter` (Marotter), `catcoon`, `merm` (note: `werepig` is already native `pigman` via `werebeast:SetWere()`!).
 - **Caves mobs:** `mushgnome`, `molebat` (naked mole rat).
 - **Caves lighting props:** `fissure` / `fissure_lower` / `nightmarelight`.
@@ -209,7 +209,7 @@ Organized into **3 curriculum stages** (all using realistic randomized kits & re
 
 ## 6. Hardware, VRAM & Free Compute Strategy
 
-Measured directly against `DstNativeV1ActorCritic` in [model.py](file:///Users/user/Development/dst-mcp/sim/native_train/model.py):
+Measured directly against `DstNativeV1ActorCritic` in [model.py](../sim/native_train/model.py):
 
 | Model Size | Params (Actor / Critic) | Weights + Grads + Adam | Rollout (`N=64, T=128`) | Peak Activations (`mb=1024` / `mb=512`) | Fits 8 GB RTX 3070 (WSL2)? | Fits 24 GB Colab L4? |
 |---|---:|---:|---:|---:|---|---|
@@ -218,7 +218,7 @@ Measured directly against `DstNativeV1ActorCritic` in [model.py](file:///Users/u
 | **`d=256, L=4, gru=256`** | `7.38M` (`4.08M` / `3.30M`) | `113 MB` | `111 MB` | `~5.5–8.0 GB` / **`~2.8–3.8 GB`** | **Yes (`grad_accum=2`)** | **Easy (`mb=1024`)** |
 
 - **VRAM is NOT the bottleneck** — model weights + optimizer + rollout buffer are under **250 MB** even for `d=256, L=4`! Adding `grad_accum_steps` (keeping effective batch size `1024` with microbatch `512`) keeps peak VRAM around **`~2.8–3.8 GB`**, keeping our training stack strictly BF16/TF32 (no legacy Turing FP16 GradScaler path needed):
-  1. **PC RTX 3070 8 GB in WSL2 (`user@borg-pc-1`, native Linux x86_64) — MAIN TRAINING DRIVER:** Ampere BF16/TF32 Tensor Cores, native Linux `MpSimPool`, and x86_64's `±1 GiB` mcode window lets us benchmark LuaJIT **JIT-on** per worker.
+  1. **WSL2 CUDA target (RTX 3070 8 GB, native Linux x86_64) — MAIN TRAINING DRIVER:** Ampere BF16/TF32 Tensor Cores, native Linux `MpSimPool`, and x86_64's `±1 GiB` mcode window lets us benchmark LuaJIT **JIT-on** per worker.
   2. **Colab L4 (24 GB VRAM, Linux x86_64) — BURST ACCELERATOR:** Great extra compute whenever an L4 lands (fits `d=256, L=4` with ~18 GB free, Ada BF16/TF32).
   3. **Mac M5 Max 36 GB (MPS BF16) — DEV & TESTING:** Already verified at `13.3k` real-Lua steps/s (`W=16`), used for local bring-up, tests, debugging, and `dst-viewer` replay inspection.
 
@@ -228,6 +228,6 @@ Measured directly against `DstNativeV1ActorCritic` in [model.py](file:///Users/u
 
 1. **Prefabs & World Hooks:** Hydrate the 9 new prefabs (`otter`, `catcoon`, `merm`, `mushgnome`, `molebat`, `fissure`/`fissure_lower`/`nightmarelight`, `ruins_bat`) + `roster_parity.rs` tests.
 2. **`dst_native_v1.1` Contract & Viewer Visibility:** Add `TargetMobs` + `ent_obs[i, 32] = is_designated_target`, add the zero-cheat Actor-Side Risk Advisor head (`p_win`, `p_death_5s`, `expected_dmg_5s`), emit risk metrics into `.rl.jsonl`, and render them in `dst-viewer` HUD + timeline sparkline.
-3. **Realistic Combat Training Set (`real_lua_env.rs` + `behavior_runner.py` + `ppo.py`):** Implement `T0–T4` randomized kits (incl. `~20–25%` walking cane in `T2+`), remove the free ground lantern, add spawn stances (`Hostile`/`Neutral`/`SocialPack`/`NaturalFaction`), archetype-matched `train.bin` arenas, cave lighting variations, Pan Flute economy, mid-episode `EvadeEscape` mode-switch drills, all-scenario `TIER_TARGETS`, and `grad_accum_steps` + CUDA BF16/TF32 support in [ppo.py](file:///Users/user/Development/dst-mcp/sim/native_train/ppo.py).
-4. **Linux GPU Benchmark & First Sweeps:** Benchmark real-Lua x86_64 `MpSimPool` (JIT-on vs off) on `user@borg-pc-1` (WSL2 RTX 3070) / Colab L4, then launch staged Overworld & Caves sweeps (keeping paid GCP/AWS off until local/Colab models prove the curriculum).
+3. **Realistic Combat Training Set (`real_lua_env.rs` + `behavior_runner.py` + `ppo.py`):** Implement `T0–T4` randomized kits (incl. `~20–25%` walking cane in `T2+`), remove the free ground lantern, add spawn stances (`Hostile`/`Neutral`/`SocialPack`/`NaturalFaction`), archetype-matched `train.bin` arenas, cave lighting variations, Pan Flute economy, mid-episode `EvadeEscape` mode-switch drills, all-scenario `TIER_TARGETS`, and `grad_accum_steps` + CUDA BF16/TF32 support in [ppo.py](../sim/native_train/ppo.py).
+4. **Linux GPU Benchmark & First Sweeps:** Benchmark real-Lua x86_64 `MpSimPool` (JIT-on vs off) on the WSL2 CUDA target (RTX 3070) / Colab L4, then launch staged Overworld & Caves sweeps (keeping paid GCP/AWS off until local/Colab models prove the curriculum).
 
