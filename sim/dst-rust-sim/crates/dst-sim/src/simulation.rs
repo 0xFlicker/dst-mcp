@@ -233,6 +233,36 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     ("knight", &[("idle_loop", 0xff, 30.0, 34)]),
     ("slurper", &[("idle_loop", 0xff, 30.0, 20), ("taunt", 0xff, 30.0, 20), ("roll_pre", 0xff, 30.0, 8), ("roll_loop", 0xff, 30.0, 16), ("roll_pst", 0xff, 30.0, 8), ("headslurp", 0xff, 30.0, 16), ("headslurpmiss", 0xff, 30.0, 16)]),
     ("slurtle", &[("idle", 0xff, 30.0, 59), ("taunt", 0xff, 30.0, 20), ("hide", 0xff, 30.0, 12), ("hide_loop", 0xff, 30.0, 20), ("emerge", 0xff, 30.0, 12)]),
+    ("slurtle_slime", &[("idle", 0xff, 30.0, 4)]),
+    ("slurtle_shellpieces", &[("idle", 0xff, 30.0, 4)]),
+    (
+        "fire_large_character",
+        &[
+            ("pre_small", 0xff, 30.0, 8),
+            ("loop_small", 0xff, 30.0, 12),
+            ("post_small", 0xff, 30.0, 8),
+            ("post_small_fast", 0xff, 30.0, 4),
+            ("pre_med", 0xff, 30.0, 8),
+            ("loop_med", 0xff, 30.0, 12),
+            ("post_med", 0xff, 30.0, 8),
+            ("post_med_fast", 0xff, 30.0, 4),
+            ("pre_large", 0xff, 30.0, 8),
+            ("loop_large", 0xff, 30.0, 12),
+            ("post_large", 0xff, 30.0, 8),
+            ("post_large_fast", 0xff, 30.0, 4),
+            ("loop_fire_flicker", 0xff, 30.0, 12),
+        ],
+    ),
+    (
+        "fire",
+        &[
+            ("level1", 0xff, 30.0, 12),
+            ("level2", 0xff, 30.0, 12),
+            ("level3", 0xff, 30.0, 12),
+            ("level4", 0xff, 30.0, 12),
+        ],
+    ),
+    ("smoke_out", &[("smoke_loop", 0xff, 30.0, 12)]),
     ("worm", &[("mound_idle", 0xff, 30.0, 3), ("mound", 0xff, 30.0, 12), ("mound_out", 0xff, 30.0, 14), ("idle_loop", 0xff, 30.0, 20), ("walk_pre", 0xff, 30.0, 6), ("walk_loop", 0xff, 30.0, 16), ("walk_pst", 0xff, 30.0, 6), ("atk_pre", 0xff, 30.0, 10), ("atk", 0xff, 30.0, 18), ("taunt", 0xff, 30.0, 18), ("eat", 0xff, 30.0, 14), ("pickup", 0xff, 30.0, 12), ("lure_enter", 0xff, 30.0, 12), ("lure_exit", 0xff, 30.0, 12), ("hit", 0xff, 30.0, 8), ("death", 0xff, 30.0, 18)]),
     ("kiki", &[("idle_loop", 0xff, 30.0, 18), ("taunt", 0xff, 30.0, 20), ("throw", 0xff, 30.0, 18), ("eat", 0xff, 30.0, 14), ("interact", 0xff, 30.0, 14)]),
     ("manrabbit", &[("idle_loop", 0xff, 30.0, 16), ("idle_creepy", 0xff, 30.0, 54), ("idle_angry", 0xff, 30.0, 24), ("idle_happy", 0xff, 30.0, 24), ("abandon", 0xff, 30.0, 16), ("hungry", 0xff, 30.0, 16), ("eat", 0xff, 30.0, 16)]),
@@ -1501,6 +1531,12 @@ mod tests {
     }
 
     fn build_synthetic_wilson_anim_catalog() -> Arc<AnimCatalog> {
+        build_synthetic_anim_catalog_with_banks(&[])
+    }
+
+    fn build_synthetic_anim_catalog_with_banks(
+        extra_banks: &[(&str, &[FixtureClip])],
+    ) -> Arc<AnimCatalog> {
         let make_bank = |bank: &str, clips: &[(&str, u32)]| -> Vec<u8> {
             let bank_hash = dst_core::klei_hash(bank);
             let total_frames: u32 = clips.iter().map(|c| c.1).sum();
@@ -1586,6 +1622,11 @@ mod tests {
             .expect("minimal synthetic axe anim catalog");
         cat.insert_anim_bin(&make_bank("armor_wood", &[("anim", 1)]))
             .expect("minimal synthetic armor_wood anim catalog");
+        for &(bank, clips) in extra_banks {
+            let pairs: Vec<(&str, u32)> = clips.iter().map(|&(name, _, _, n)| (name, n)).collect();
+            cat.insert_anim_bin(&make_bank(bank, &pairs))
+                .expect("synthetic extra bank anim catalog");
+        }
         Arc::new(cat)
     }
 
@@ -2620,5 +2661,127 @@ mod tests {
             .unwrap();
         assert!(!hands_after_drop, "DropItemFromInvTile must unequip dropped hands item");
         assert!(!in_limbo && !is_held, "dropped lantern must land cleanly in the world");
+    }
+
+    /// Regression test: igniting a Slurtle or Snurtle (e.g. with Wilson's torch) triggers
+    /// `slurtle.lua`'s `OnExplodeFn` -> `SpawnPrefab("explode_small_slurtle")`. Previously,
+    /// `explode_small_slurtle` was missing from `PREFAB_FILE_ALIASES`, causing a nil-index
+    /// crash if a Slurtle exploded before `explode_small.lua` was loaded by anything else.
+    #[test]
+    fn slurtle_ignition_explosion_spawns_explode_small_slurtle_without_error() {
+        let Some(zip_path) =
+            find_local_scripts_zip().expect("slurtle explosion test scripts.zip resolution failed")
+        else {
+            return;
+        };
+        let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
+        let anims = if std::env::var_os("DST_DATA_DIR").is_some() || require_live_tests() {
+            load_test_wilson_anim_catalog()
+                .expect("slurtle explosion test anim catalog resolution failed")
+        } else {
+            build_synthetic_anim_catalog_with_banks(ROSTER_ANIM_BANKS)
+        };
+        let cfg = SimConfig {
+            world: WorldInput::EmptyFlat {
+                shard: ShardKind::Caves,
+                width: 32,
+                height: 32,
+                default_tile: dst_world::world_tiles::CAVE,
+            },
+            seed: 91,
+            ..SimConfig::default()
+        };
+        let mut sim = Simulation::new(cfg, scripts, anims).expect("boot slurtle explosion sim");
+
+        let (slurtle_guid, wilson_guid): (u32, u32) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                -- Verify explode_small.lua is not yet loaded before the Slurtle explodes.
+                assert(Prefabs["explode_small_slurtle"] == nil, "explode_small_slurtle should load lazily")
+                assert(Prefabs["explode_small"] == nil, "explode_small must not be preloaded before slurtle test")
+
+                local w = SpawnPrefab("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+
+                local s = SpawnPrefab("slurtle")
+                s.Transform:SetPosition(6, 0, 0)
+                s.components.burnable:Ignite(true, w, w)
+
+                return s.GUID, w.GUID
+                "#,
+            )
+            .call(())
+            .expect("spawn and ignite slurtle");
+
+        // Ignite only the slurtle first so nothing else can load explode_small.lua beforehand.
+        // Slurtle default burntime is 10s (300 ticks); step up to 400 ticks until it explodes.
+        let mut slurtle_exploded = false;
+        for _ in 0..400 {
+            sim.step_tick()
+                .expect("tick during slurtle ignition must not error");
+            let s_valid: bool = sim
+                .host()
+                .lua()
+                .load("local sg = ...; return Ents[sg] ~= nil and Ents[sg]:IsValid()")
+                .call(slurtle_guid)
+                .unwrap();
+            if !s_valid {
+                slurtle_exploded = true;
+                break;
+            }
+        }
+        assert!(slurtle_exploded, "ignited slurtle must explode within 400 ticks");
+
+        // Also verify slurtleslime explosion and sibling aliases in explode_small.lua.
+        let slime_guid: u32 = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local wg = ...
+                local w = Ents[wg]
+                local slime = SpawnPrefab("slurtleslime")
+                slime.Transform:SetPosition(-6, 0, 0)
+                slime.components.burnable:Ignite(true, w, w)
+                return slime.GUID
+                "#,
+            )
+            .call(wilson_guid)
+            .expect("spawn and ignite slurtleslime");
+
+        let mut slime_exploded = false;
+        for _ in 0..200 {
+            sim.step_tick()
+                .expect("tick during slurtleslime ignition must not error");
+            let slime_valid: bool = sim
+                .host()
+                .lua()
+                .load("local mg = ...; return Ents[mg] ~= nil and Ents[mg]:IsValid()")
+                .call(slime_guid)
+                .unwrap();
+            if !slime_valid {
+                slime_exploded = true;
+                break;
+            }
+        }
+        assert!(slime_exploded, "ignited slurtleslime must explode within 200 ticks");
+
+        let (has_slurtle_fx, has_hole_fx): (bool, bool) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                return PrefabExists("explode_small_slurtle"),
+                       PrefabExists("explode_small_slurtlehole")
+                "#,
+            )
+            .call(())
+            .unwrap();
+        assert!(has_slurtle_fx, "explode_small_slurtle alias must resolve");
+        assert!(has_hole_fx, "explode_small_slurtlehole alias must resolve");
     }
 }
