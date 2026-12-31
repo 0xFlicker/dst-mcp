@@ -2675,7 +2675,9 @@ mod tests {
             return;
         };
         let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
-        let anims = if std::env::var_os("DST_DATA_DIR").is_some() || require_live_tests() {
+        let anims = if std::env::var_os("DST_DATA_DIR").is_some_and(|dir| !dir.is_empty())
+            || require_live_tests()
+        {
             load_test_wilson_anim_catalog()
                 .expect("slurtle explosion test anim catalog resolution failed")
         } else {
@@ -2691,7 +2693,8 @@ mod tests {
             seed: 91,
             ..SimConfig::default()
         };
-        let mut sim = Simulation::new(cfg, scripts, anims).expect("boot slurtle explosion sim");
+        let mut sim = Simulation::new(cfg, Arc::clone(&scripts), Arc::clone(&anims))
+            .expect("boot slurtle explosion sim");
 
         let (slurtle_guid, wilson_guid): (u32, u32) = sim
             .host()
@@ -2718,7 +2721,7 @@ mod tests {
             .expect("spawn and ignite slurtle");
 
         // Ignite only the slurtle first so nothing else can load explode_small.lua beforehand.
-        // Slurtle default burntime is 10s (300 ticks); step up to 400 ticks until it explodes.
+        // Slurtle uses MakeMediumBurnableCharacter (8s / 240 ticks); allow up to 400 ticks.
         let mut slurtle_exploded = false;
         for _ in 0..400 {
             sim.step_tick()
@@ -2770,18 +2773,44 @@ mod tests {
         }
         assert!(slime_exploded, "ignited slurtleslime must explode within 200 ticks");
 
-        let (has_slurtle_fx, has_hole_fx): (bool, bool) = sim
-            .host()
-            .lua()
-            .load(
-                r#"
-                return PrefabExists("explode_small_slurtle"),
-                       PrefabExists("explode_small_slurtlehole")
-                "#,
-            )
-            .call(())
-            .unwrap();
-        assert!(has_slurtle_fx, "explode_small_slurtle alias must resolve");
-        assert!(has_hole_fx, "explode_small_slurtlehole alias must resolve");
+        // Independently verify every added explode_small.lua alias cold-loads in a fresh VM
+        // (before anything else has populated Prefabs["explode_small"]).
+        for alias in [
+            "explode_small_slurtle",
+            "explode_small_slurtlehole",
+            "explode_reskin",
+            "explode_firecrackers",
+            "slingshotammo_gunpowder_explode",
+        ] {
+            let fresh_cfg = SimConfig {
+                world: WorldInput::EmptyFlat {
+                    shard: ShardKind::Caves,
+                    width: 16,
+                    height: 16,
+                    default_tile: dst_world::world_tiles::CAVE,
+                },
+                seed: 91,
+                ..SimConfig::default()
+            };
+            let fresh_sim = Simulation::new(fresh_cfg, Arc::clone(&scripts), Arc::clone(&anims))
+                .expect("boot fresh sim for cold-load alias check");
+            let (exists, spawned): (bool, bool) = fresh_sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local alias = ...
+                    assert(Prefabs[alias] == nil, alias .. " must be unloaded before cold-load check")
+                    assert(Prefabs["explode_small"] == nil, "explode_small must be unloaded before cold-load check")
+                    local ok_exists = PrefabExists(alias)
+                    local ent = SpawnPrefab(alias)
+                    return ok_exists, ent ~= nil and ent:IsValid()
+                    "#,
+                )
+                .call(alias)
+                .unwrap_or_else(|e| panic!("cold-load check for {alias} failed: {e}"));
+            assert!(exists, "{alias} must resolve via PREFAB_FILE_ALIASES on cold load");
+            assert!(spawned, "SpawnPrefab({alias}) must return a valid entity on cold load");
+        }
     }
 }
