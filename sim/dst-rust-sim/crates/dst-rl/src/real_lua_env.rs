@@ -2167,7 +2167,43 @@ return clear, setup, advance, score.outcome, nightvision, reset_light
 "#;
 
 #[derive(Debug, Default)]
+struct GuardianStall {
+    direction: u8,
+    origin: Vec3,
+    ticks: u32,
+    charged_units: u32,
+}
+
+impl GuardianStall {
+    // One second to start moving or turn. Measure from the start of a
+    // stationary run so even slow slides eventually count as displacement.
+    fn tick(&mut self, direction: u8, pos: Vec3, free: bool) -> f32 {
+        if !free || direction == 0 {
+            self.direction = 0;
+            self.ticks = 0;
+            return 0.0;
+        }
+        if direction != self.direction || self.origin.dist_sq_xz(pos) > 0.005 * 0.005 {
+            self.direction = direction;
+            self.origin = pos;
+            self.ticks = 0;
+        }
+        self.ticks += 1;
+        if self.ticks <= 30 {
+            return 0.0;
+        }
+        // 0.004 per two ticks. Double after five seconds of pushing into
+        // the same wall, capped at 16 points across all stalls this episode.
+        let units = if self.ticks > 150 { 2 } else { 1 };
+        let charge = units.min(8000 - self.charged_units);
+        self.charged_units += charge;
+        0.002 * charge as f32
+    }
+}
+
+#[derive(Debug, Default)]
 struct Reward {
+    stall: GuardianStall,
     cumulative: f32,
     dark_ticks: u32,
     closest_escape: Option<f32>,
@@ -2836,8 +2872,26 @@ impl RealLuaEnv {
         let step_ticks = u64::from(self.ticks_per_step());
         let delay = self.ring.delay_ticks();
         let delayed = delay > 0;
+        let mut stall_cost = 0.0;
+        let walking = self.reward_cfg.guardian
+            && action.move_dir != 0
+            && crate::NativeVerb::from_u8(action.verb).is_some_and(crate::NativeVerb::is_move_active);
+        if !walking {
+            self.reward.stall.direction = 0;
+        }
         for step_i in 0..step_ticks {
             self.tick()?;
+            if walking {
+                // Read actual motion and control locks, never the delayed actor view.
+                let st = self.sim.host().state().borrow();
+                let free = st.entities.get(self.player).is_some_and(|player| {
+                    !["busy", "hit", "attack", "frozen", "electrocuted", "playerghost"]
+                        .iter()
+                        .any(|tag| st.tags.lookup(tag).is_some_and(|id| player.tags.contains(id)))
+                });
+                let pos = st.entities.world_position(self.player);
+                stall_cost += self.reward.stall.tick(action.move_dir, pos, free);
+            }
             capture(&self.sim)?;
             // Only extract delayed snapshots on ticks `(t + delay) % step_ticks == 0`
             // that can actually be delivered at a future decision boundary; defer
@@ -2901,6 +2955,7 @@ impl RealLuaEnv {
         if elapsed <= 150 {
             reward -= self.last_step_damage / 120.0;
         }
+        reward -= stall_cost;
         reward -= self.reward.equip_cost(action, &self.delivered.inv, lit_or_nv);
         if let Some(distance) = escape_distance {
             reward += self.reward.escape_progress(distance);
@@ -4153,6 +4208,37 @@ mod tests {
             assert_eq!(reward.equip_cost(wait, &armed, true), 0.0);
         }
         assert_eq!(reward.equip_cost(equip, &light, true), 0.0);
+    }
+
+    #[test]
+    fn guardian_stall_requires_sustained_free_motion_requests() {
+        let mut stall = GuardianStall::default();
+        let pos = Vec3::ZERO;
+        for _ in 0..30 {
+            assert_eq!(stall.tick(7, pos, true), 0.0);
+        }
+        assert_eq!(stall.tick(7, pos, true) + stall.tick(7, pos, true), 0.004);
+        for (direction, free) in [(0, true), (7, false), (8, true)] {
+            assert_eq!(stall.tick(direction, pos, free), 0.0);
+            for _ in 0..30 {
+                assert_eq!(stall.tick(7, pos, true), 0.0);
+            }
+            assert_eq!(stall.tick(7, pos, true), 0.002);
+        }
+        for i in 0..100 {
+            let moving = Vec3::new(1.0 + i as f32 * 0.001, 0.0, 0.0);
+            assert_eq!(stall.tick(7, moving, true), 0.0);
+        }
+        for _ in 0..150 {
+            assert!(stall.tick(7, pos, true) <= 0.002);
+        }
+        assert_eq!(stall.tick(7, pos, true), 0.004);
+        assert_eq!(stall.tick(0, pos, true), 0.0);
+        for _ in 0..7000 {
+            stall.tick(7, pos, true);
+        }
+        assert_eq!(stall.charged_units, 8000);
+        assert_eq!(stall.tick(7, pos, true), 0.0);
     }
 
     #[test]
