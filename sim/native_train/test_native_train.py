@@ -646,6 +646,11 @@ class RecurrentValueTests(unittest.TestCase):
 
 
 class TrainingTests(unittest.TestCase):
+    def test_eval_max_lanes(self):
+        for invalid in (0, -1, 1.5, True):
+            with self.subTest(cap=invalid), self.assertRaisesRegex(ValueError, "eval_max_lanes"):
+                PPOConfig(eval_max_lanes=invalid)
+
     def setUp(self):
         torch.manual_seed(42)
         self.tmp = tempfile.TemporaryDirectory()
@@ -920,12 +925,20 @@ class TrainingTests(unittest.TestCase):
 
     def test_behavior_pass_supersedes_equal_return_standoff_failure(self):
         report = dict(health_pass=True, passed=False, standoff={"passed": 23},
-                      overall=dict(win_rate=1., avg_return=3.024, avg_dmg_taken=2.),
+                      overall=dict(win_rate=1., avg_return=3.024, avg_dmg_taken=2., avg_dmg_first_5s=1.,
+                                   avg_hits_taken=1., clean_win_rate=.5, death_rate=0.),
                       buried_verbs=[], spammed_verbs=[])
         better = dict(report, passed=True, standoff={"passed": 32})
         self.assertGreater(checkpoint_score(better), checkpoint_score(report))
         report["overall"] = dict(report["overall"], avg_return=10)
         self.assertGreater(checkpoint_score(better), checkpoint_score(report))
+        for metric, value in (("clean_win_rate", 1.), ("avg_dmg_taken", 1.), ("avg_dmg_first_5s", 0.)):
+            safer = dict(report, overall=dict(report["overall"], avg_return=1., **{metric: value}))
+            self.assertGreater(checkpoint_score(safer), checkpoint_score(report))
+        failed = dict(report, overall=dict(report["overall"], win_rate=0., clean_win_rate=0.))
+        progress = dict(failed, overall=dict(failed["overall"], avg_return=11., avg_dmg_taken=4.))
+        self.assertGreater(checkpoint_score(progress), checkpoint_score(failed))
+        self.assertLess(checkpoint_score(progress), checkpoint_score(report))
 
     def test_kl_stop_and_single_pool_training(self):
         cfg = PPOConfig(num_envs=2, rollout_len=4, bptt_len=2, num_minibatches=1,
@@ -1006,8 +1019,15 @@ class TrainingTests(unittest.TestCase):
             self.assertTrue((folder / "behavior.txt").is_file())
             self.assertEqual(len(list(folder.glob("*.rl.jsonl"))), 4)
         self.assertFalse(list(self.root.rglob("*.tmp")))
+        # An interrupted update may have advanced latest.pt but not best.pt.
+        phantom_score = (True, True, 2.) + (0.,) * 9
+        data["training_state"]["best_score"] = phantom_score
+        torch.save(data, checkpoint)
         with contextlib.redirect_stdout(io.StringIO()):
             _, resumed = train_ppo(replace(cfg, resume=checkpoint, total_steps=60))
+        self.assertNotEqual(resumed["best_score"], phantom_score)
+        with self.assertRaisesRegex(ValueError, "fresh output"):
+            train_ppo(cfg)
         self.assertEqual((resumed["update"], resumed["steps"]), (3, 60))
         updated = torch.load(checkpoint, weights_only=True)
         for opt in ("actor_opt", "critic_opt"):
@@ -1087,7 +1107,7 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(spammed, ["INV_EQUIP"])
         eps = [dict(scenario=s.name, seed=seed, steps=20, won=seed == 2,
                     outcome="victory" if seed == 2 else "death",
-                    damage_taken=1, hp_drops=1, armor_lost=0., food_lost=0., last_visible_hp=50.,
+                    damage_taken=1, damage_first_5s=1, hp_drops=1, armor_lost=0., food_lost=0., last_visible_hp=50.,
                     **{"return": float(seed)}) for seed in (1, 2) for s in SCENARIOS[:2]]
         report = build_report(eps, census, {"passed": 32, "total": 32}, spec=OBS_SPEC,
                               worst_k=1, illegal=1, takeovers=1)
@@ -1907,7 +1927,7 @@ class EvaluationTests(unittest.TestCase):
         # 3. eval_telemetry=False skips .rl.jsonl sidecars and logs split timers.
         cfg = PPOConfig(shard="overworld", num_envs=2, total_steps=8, rollout_len=4, bptt_len=2,
                         ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=3,
-                        eval_telemetry=False, device="cpu", out_dir=self.root / "fast_eval", model=SMALL)
+                        eval_telemetry=False, eval_max_lanes=1, device="cpu", out_dir=self.root / "fast_eval", model=SMALL)
         with contextlib.redirect_stdout(io.StringIO()):
             train_ppo(cfg)
         row = json.loads((self.root / "fast_eval" / "metrics.jsonl").read_text().splitlines()[-1])

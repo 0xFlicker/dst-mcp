@@ -114,6 +114,8 @@ def _summarize(episodes):
     def mean(field):
         return sum(e[field] for e in episodes) / n
     return dict(n=n, win_rate=mean("won"), avg_return=mean("return"),
+                clean_win_rate=sum(e["won"] and e["damage_taken"] == 0 for e in episodes) / n,
+                avg_dmg_first_5s=mean("damage_first_5s"),
                 death_rate=sum(e["outcome"] == "death" for e in episodes) / n,
                 truncated=sum(e["outcome"] == "truncated" for e in episodes),
                 avg_dmg_taken=mean("damage_taken"), avg_hits_taken=mean("hp_drops"),
@@ -166,7 +168,9 @@ def format_behavior_runner_report(report):
         f"Illegal {o['illegal_action_attempts']} | Takeovers {o['takeover_rate']:.2%} | "
         f"Nonfinite observations {o['nonfinite_observations']}",
         "[Table 2] Damage, supply & 9-verb census",
-        f"  Mean visible HP lost {o['avg_dmg_taken']:.2f} | HP drops {o['avg_hits_taken']:.2f} | "
+        f"  Mean damage {o['avg_dmg_taken']:.2f} | First 5s {o['avg_dmg_first_5s']:.2f} | "
+        f"Clean wins {o['clean_win_rate']:.1%} of episodes",
+        f"  HP drops {o['avg_hits_taken']:.2f} | "
         f"Armor condition lost {o['avg_armor_lost']:.2f} | Food stacks lost {o['avg_food_lost']:.2f}",
         "  Verb                 Used    Legal    Share    Mean legal logit gap",
     ]
@@ -177,17 +181,17 @@ def format_behavior_runner_report(report):
         "  Buried verbs  " + (", ".join(report["buried_verbs"]) or "none"),
         "  Spammed verbs  " + (", ".join(report["spammed_verbs"]) or "none"),
         "[Table 3] Scenario tier gates",
-        "  Outcomes inferred from terminal bonuses and the episode horizon",
-        "  Scenario                       Win / target   HP drops / limit   Cut short   Gate",
+        "  Clean wins require victory or survival with zero damage. HP drops count damaged steps.",
+        "  Scenario                       Win / target   Clean wins   Damage   First 5s   HP drops / limit   Cut short   Gate",
     ]
     for name, t in report["tiers"].items():
-        if t["target_win_rate"] is None:
-            lines.append(f"  {name:28} {t['win_rate']:6.1%} /    —   {t['avg_hits_taken']:7.2f} /    —     "
-                         f"{t['truncated']:6}      [UNRATED]")
-            continue
-        lines.append(f"  {name:28} {t['win_rate']:6.1%} / {t['target_win_rate']:4.0%}  "
-                     f"{t['avg_hits_taken']:7.2f} / {t['target_avg_hits']:4.1f}     "
-                     f"{t['truncated']:6}      [{badge(t['passed'])}]")
+        rated = t["target_win_rate"] is not None
+        win_target = f"{t['target_win_rate']:5.1%}" if rated else "    —"
+        hit_limit = f"{t['target_avg_hits']:5.2f}" if rated else "    —"
+        gate = badge(t["passed"]) if rated else "UNRATED"
+        lines.append(f"  {name:28} {t['win_rate']:6.1%} / {win_target}  {t['clean_win_rate']:9.1%}  "
+                     f"{t['avg_dmg_taken']:8.2f}  {t['avg_dmg_first_5s']:9.2f}  "
+                     f"{t['avg_hits_taken']:7.2f} / {hit_limit}     {t['truncated']:6}      [{gate}]")
     st = report["standoff"]
     lines += [f"  Synthetic Standoff approach or attack intent {st['passed']}/{st['total']} "
               f"[{badge(st['passed'] == st['total'] == 32)}]",

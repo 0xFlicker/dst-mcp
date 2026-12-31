@@ -458,8 +458,8 @@ mod tests {
                     false,
                     true,
                     RewardConfig {
-                        hit_penalty_mult: 1.0,
                         scavenging: true,
+                        ..RewardConfig::default()
                     },
                 )
                 .1

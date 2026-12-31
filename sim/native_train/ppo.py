@@ -27,7 +27,7 @@ from .env import DstNativePool, MultiScenarioPool, SCENARIOS, stage_scenarios
 from .eval import (VAL_SEED_MIN, _build_eval_actor_fn, client_tensors, decode_terminal_outcome,
                    effective_ticks_per_step, episode_outcome, evaluate_policy,
                    resolve_effective_shard, scenario_configs, write_report)
-from .model import (DstNativeV1ActorCritic, ModelConfig, configure_torch_fast, load_checkpoint,
+from .model import (DstNativeV1ActorCritic, ModelConfig, _read_checkpoint, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
 
 
@@ -54,6 +54,7 @@ class PPOConfig:
     eval_every: int = 10
     eval_episodes: int = 2
     eval_steps: int | None = None
+    eval_max_lanes: int | None = None
     eval_telemetry: bool = True
     seed: int = 42
     device: str = "auto"
@@ -61,6 +62,7 @@ class PPOConfig:
     out_dir: Path = Path(".local/native_train")
     lib_path: Path | None = None
     resume: Path | None = None
+    init_actor: Path | None = None
     real_lua: bool = False
     pool_options: dict | None = None
     eval_pool_options: dict | None = None
@@ -73,10 +75,14 @@ class PPOConfig:
     compile: bool = False
 
     def __post_init__(self):
+        if self.resume is not None and self.init_actor is not None:
+            raise ValueError("resume and init_actor are mutually exclusive")
         if type(self.compile) is not bool:
             raise ValueError(f"compile must be a bool, got {self.compile!r}")
         if type(self.eval_telemetry) is not bool:
             raise ValueError(f"eval_telemetry must be a bool, got {self.eval_telemetry!r}")
+        if self.eval_max_lanes is not None and (type(self.eval_max_lanes) is not int or self.eval_max_lanes < 1):
+            raise ValueError("eval_max_lanes must be a positive integer")
         effective_shard = resolve_effective_shard(self.shard, self.pool_options)
         resolve_effective_shard(effective_shard, self.eval_pool_options)
         for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
@@ -611,11 +617,14 @@ def schedule(cfg, progress):
 
 
 def checkpoint_score(report):
-    """A policy meeting all behavior gates outranks a higher-return failure."""
+    """Rank real wins first. Before the first win, retain progress on difficult fights."""
     overall = report["overall"]
     alarms = len(report["buried_verbs"]) + len(report["spammed_verbs"])
+    progress = overall["avg_return"] if not overall["win_rate"] else 0.0
     return (report["health_pass"], report["passed"], overall["win_rate"],
-            overall["avg_return"], -overall["avg_dmg_taken"], -alarms, report["standoff"]["passed"])
+            progress, -overall["death_rate"], overall["clean_win_rate"],
+            -overall["avg_dmg_taken"], -overall["avg_dmg_first_5s"], -overall["avg_hits_taken"],
+            overall["avg_return"], -alarms, report["standoff"]["passed"])
 
 
 def _slice_microbatch(mb, sl):
@@ -795,6 +804,15 @@ def _train(cfg, pool):
     _check_compile_device(device, cfg.compile)
     torch.manual_seed(cfg.seed)
     model = DstNativeV1ActorCritic(cfg.model).to(device)
+    if cfg.init_actor is not None:
+        # Read once for shard metadata and actor weights. Keep the freshly seeded
+        # critic, auxiliary heads and RNG stream untouched.
+        parent, _ = _read_checkpoint(cfg.init_actor, cfg.model)
+        shard = parent["training_state"].get("shard")
+        if shard != effective_shard:
+            raise ValueError(f"init_actor shard mismatch: checkpoint {shard!r}, training {effective_shard!r}")
+        model.actor.load_state_dict(parent["actor_state_dict"], strict=True)
+        del parent
     actor_opt = make_adam_fast(model.actor_parameters(), cfg.lr, device=device)
     critic_opt = make_adam_fast(model.critic.parameters(), 1.5 * cfg.lr, device=device)
     state = {}
@@ -806,7 +824,17 @@ def _train(cfg, pool):
     if steps >= cfg.total_steps:
         raise ValueError("total_steps must exceed checkpoint steps")
     out = Path(cfg.out_dir)
-    best = state.get("best_score") if (out / "best.pt").exists() else None
+    best = None
+    if (out / "best.pt").exists():
+        if not cfg.resume:
+            raise ValueError("best.pt already exists; resume training or choose a fresh output directory")
+        # An interrupted best.pt publish can leave latest.pt claiming a score
+        # that was never saved. Compare against the policy actually on disk.
+        saved, _ = _read_checkpoint(out / "best.pt", cfg.model)
+        best = saved["training_state"]["best_score"]
+        if saved["training_state"]["shard"] != effective_shard or len(best) != 12:
+            raise ValueError("incompatible best.pt shard or scoring; resume into a new output directory")
+        del saved
     curriculum = Curriculum(cfg.seed, state.get("curriculum"))
     actor_trunk_fn = (torch.compile(model.actor._encode_trunk, mode="default", fullgraph=True)
                       if cfg.compile else None)
@@ -822,29 +850,30 @@ def _train(cfg, pool):
     from ..train_monitor.lineage import classify_stage, sha256_file
     from ..train_monitor.reporter import TrainingReporter
     tracking_configured = bool(cfg.tracker_url or _os.environ.get("DST_TRACKER_URL"))
-    pinned_resume: Path | None = None
+    pinned_parent: Path | None = None
     parent_sha_override: str | None = None
-    if tracking_configured and cfg.resume and Path(cfg.resume).is_file():
-        # Pin the exact resume checkpoint bytes before the training loop can overwrite latest.pt.
-        # Never fall back to passing the mutable resume path to the async background thread.
+    parent_path = cfg.resume or cfg.init_actor
+    if tracking_configured and parent_path is not None:
+        # Pin the exact parent checkpoint bytes before the training loop can overwrite latest.pt.
+        # Never fall back to passing the mutable parent path to the async background thread.
         snap_dir = out / ".tracker_snapshots"
         tmp_pin: Path | None = None
         try:
             snap_dir.mkdir(parents=True, exist_ok=True)
             cand = snap_dir / f"resume-parent-{_os.getpid()}-{int(time.time() * 1000)}.pt"
             tmp_pin = cand.with_suffix(".pt.tmp")
-            _shutil.copy2(cfg.resume, tmp_pin)
+            _shutil.copy2(parent_path, tmp_pin)
             tmp_pin.replace(cand)
-            pinned_resume = cand
+            pinned_parent = cand
         except OSError as exc:
             if tmp_pin is not None:
                 try:
                     tmp_pin.unlink(missing_ok=True)
                 except OSError as clean_exc:
-                    print(f"[train_monitor] resume snapshot cleanup failed: {clean_exc}", file=_sys.stderr)
-            print(f"[train_monitor] resume snapshot failed ({exc}); falling back to synchronous digest", file=_sys.stderr)
-            parent_sha_override = sha256_file(cfg.resume, use_cache=False)
-            pinned_resume = None
+                    print(f"[train_monitor] parent snapshot cleanup failed: {clean_exc}", file=_sys.stderr)
+            print(f"[train_monitor] parent snapshot failed ({exc}); falling back to synchronous digest", file=_sys.stderr)
+            parent_sha_override = sha256_file(parent_path, use_cache=False)
+            pinned_parent = None
     mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
     stage_label = classify_stage(explicit_stage=cfg.stage, scenario_names=mix_names, run_name=out.name)
     reporter = TrainingReporter.from_env(
@@ -858,27 +887,30 @@ def _train(cfg, pool):
         stage=stage_label,
         total_steps=cfg.total_steps,
         params={
+            "initialization": "resume" if cfg.resume else "init_actor" if cfg.init_actor else "fresh",
             "shard": effective_shard, "stage": stage_label, "num_envs": cfg.num_envs,
             "total_steps": cfg.total_steps, "rollout_len": cfg.rollout_len,
             "bptt_len": cfg.bptt_len, "ppo_epochs": cfg.ppo_epochs,
             "num_minibatches": cfg.num_minibatches, "grad_accum_steps": cfg.grad_accum_steps,
             "lr": cfg.lr, "target_kl": cfg.target_kl, "compile": cfg.compile,
             "eval_telemetry": cfg.eval_telemetry, "real_lua": cfg.real_lua,
+            "eval_max_lanes": cfg.eval_max_lanes, "eval_episodes": cfg.eval_episodes,
+            "eval_steps": cfg.eval_steps, "gamma": cfg.gamma, "gae_lambda": cfg.gae_lambda,
             **{f"model.{k}": v for k, v in asdict(cfg.model).items()},
         },
         pool_options=cfg.pool_options,
         eval_pool_options=cfg.eval_pool_options,
         start_step=steps,
         start_update=update,
-        parent_checkpoint=pinned_resume,
+        parent_checkpoint=pinned_parent,
         parent_checkpoint_sha256=parent_sha_override,
         auto_milestone_replays=cfg.auto_milestone_replays,
     )
-    if reporter is None and pinned_resume is not None:
+    if reporter is None and pinned_parent is not None:
         try:
-            pinned_resume.unlink(missing_ok=True)
+            pinned_parent.unlink(missing_ok=True)
         except OSError as clean_exc:
-            print(f"[train_monitor] unused resume snapshot cleanup failed: {clean_exc}", file=_sys.stderr)
+            print(f"[train_monitor] unused parent snapshot cleanup failed: {clean_exc}", file=_sys.stderr)
     completed_cleanly = False
     try:
         with (out / "metrics.jsonl").open("a" if cfg.resume else "w", encoding="utf-8") as log:
@@ -913,6 +945,7 @@ def _train(cfg, pool):
                     eval_dir = out / f"eval-{steps:09d}"
                     report = evaluate_policy(
                         model, shard=effective_shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
+                        max_lanes=cfg.eval_max_lanes,
                         lib_path=cfg.lib_path,
                         telemetry_dir=(eval_dir if cfg.eval_telemetry else None),
                         checkpoint_step=steps,
@@ -983,9 +1016,12 @@ def main(argv=None):
     for name in ("d_model", "n_layers", "n_heads", "gru_dim"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults.model, name))
     parser.add_argument("--aux-heads", action="store_true")
+    parser.add_argument("--eval-max-lanes", type=int, help="Maximum simultaneous validation environments")
     parser.add_argument("--value-mode", choices=("hl_gauss", "scalar"), default="hl_gauss")
     parser.add_argument("--out-dir", type=Path, default=defaults.out_dir)
-    parser.add_argument("--resume", type=Path, help="restore learning state and start fresh episodes")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--resume", type=Path, help="restore learning state and start fresh episodes")
+    source.add_argument("--init-actor", type=Path, help="start a fresh run with only the checkpoint actor weights")
     parser.add_argument("--lib-path", type=Path)
     parser.add_argument("--real-lua", action="store_true")
     parser.add_argument("--compile", action="store_true",

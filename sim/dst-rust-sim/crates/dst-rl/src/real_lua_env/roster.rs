@@ -270,60 +270,29 @@ impl Scenario {
         matches!(self, OwS2ForageScavenge | CvS2ForageCaves)
     }
 
-    pub(super) fn preferred_archetype(self) -> Option<u8> {
+    /// DSTCA001 IDs from combat_train/extract_arenas.py. Mobile encounters
+    /// use the entire shard. Restrict encounters tied to a particular habitat.
+    pub(super) fn accepts_archetype(self, id: u8) -> bool {
         match self {
-            OverworldSurvival | SpiderCombat | CavesSurvival | OwS1SpiderZeroHit => None,
+            OwS1Marotter | OwS2MarotterCoastPair => id == 1, // coast
+            OwS1Tallbird => id == 4,                         // rocky
+            OwS1Beefalo | OwS2BeefaloHerdSplit => id == 5,   // savanna
+            OwS1MermSwamp | OwS1TentacleSolo | OwS2SwampTentacleHazard => id == 6,
+            OwS2HoundsWithPigs => id == 7, // pig village
+            OwS1SpiderDenT1 | OwS2SpiderPackDen | OwS2SpiderDenT2 | OwS2SpiderDenT3 => id == 8,
+            CvS1Mushgnome => id == 10, // fungal
+            CvS1CaveSpiders | CvS2CaveSpiderCorridor => id == 11, // stalagmite corridors
+            CvS2SlurperShadow => id == 12, // ruins room
+            CvS2RuinsClockworkPair => id == 13, // labyrinth bridge
             AncientGuardian
-            | OwS1Beefalo
-            | OwS1HoundTypes
-            | OwS1ClockworkSingle
-            | OwS1ShadowSurface
-            | OwS1Voltgoat
-            | OwS2BeefaloHerdSplit
-            | OwS2HoundsWithPigs
-            | OwS2ClockworkPair
-            | OwS2ClockworkTrioHambat
-            | OwS2KillerbeeFrogGroup
-            | OwS2ShadowPair
-            | OwS2StandGround
-            | OwS2EvadeOverwhelmed
-            | CvS1Slurper
-            | CvS1ShadowMonkeySingle
-            | CvS1ShadowNightmare
-            | CvS2SlurperShadow
-            | CvS2ShadowPair
-            | CvS2StandGroundCaves => Some(0),
-            OwS1SpiderWarrior
-            | OwS1SpiderDenT1
-            | OwS1Tallbird
-            | OwS1PigWerepig
-            | OwS1MermSwamp
-            | OwS1TentacleSolo
-            | OwS1CatcoonFrogBee
-            | OwS2SpiderPackDen
-            | OwS2SpiderDenT2
-            | OwS2SpiderDenT3
-            | OwS2SwampTentacleHazard
-            | OwS2MidfightGearLight
-            | OwS2ForageScavenge
-            | CvS1CaveSpiders
-            | CvS1BatGroup
-            | CvS1SlurtleSnurtle
-            | CvS1BunnymanSolo
-            | CvS1Mushgnome
-            | CvS1Molebat
-            | CvS1WormSingle
-            | CvS2CaveSpiderCorridor
-            | CvS2DropperwebAvoid
-            | CvS2BunnymanMeatAvoid
-            | CvS2DepthwormWave
-            | CvS2DarkLightStress
-            | CvS2ForageCaves => Some(1),
-            OwS1Marotter
-            | OwS2MarotterCoastPair
             | CvS1RuinsClockworkSingle
-            | CvS2RuinsClockworkPair
-            | CvS2EvadeRuinsDisaster => Some(2),
+            | CvS2EvadeRuinsDisaster => matches!(id, 12 | 13), // ruins room or labyrinth bridge
+            CvS1BunnymanSolo | CvS2BunnymanMeatAvoid => id == 14, // bunny village
+            _ => match self.shard() {
+                ShardKind::Surface => id <= 8,
+                ShardKind::Caves => (9..=14).contains(&id),
+                ShardKind::Arena => false,
+            },
         }
     }
 

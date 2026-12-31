@@ -363,7 +363,7 @@ def _build_eval_actor_fn(actor, device: torch.device, compiled: bool):
 
 @torch.inference_mode()
 def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, pool_options,
-                    real_lua, *, actor_fn=None, cudagraphs: bool = False):
+                    real_lua, *, actor_fn=None, cudagraphs: bool = False, census=None, actor_lanes=None):
     """One episode per lane. Mask completions out of every subsequent metric."""
     device = next(model.parameters()).device
     bf16 = configure_torch_fast(device)
@@ -373,6 +373,10 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                  if isinstance(pool_ticks, int) and not isinstance(pool_ticks, bool)
                  else effective_ticks_per_step(pool_options))
         pool_options = dict(pool_options or {}, ticks_per_step=ticks)
+    # The ABI reports damage per complete policy step. Only include steps
+    # ending by tick 150, so a straddling step cannot leak later damage.
+    ticks = effective_ticks_per_step(pool_options)
+    early_steps = 150 // ticks
     batch = pool.reset(seeds=seeds)
     n = len(seeds)
     active = np.ones(n, dtype=bool)
@@ -383,38 +387,47 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         specs = [replace(spec, shard="caves" if obs[35] else "overworld")
                  for spec, obs in zip(specs, batch[0])]
     for spec, seed, health in zip(specs, seeds, hp):
+        # Re-simulation needs the evaluation limit, even when this seed won early.
+        horizon = pool_options.get("max_episode_steps")
+        if horizon is None and real_lua and spec.name in SCENARIO_DURATIONS:
+            horizon = (_duration(spec.name) * 30 + ticks - 1) // ticks
+        if max_steps is not None:
+            horizon = min(max_steps, horizon) if horizon is not None else max_steps
         episodes.append(dict(scenario=spec.name, shard=spec.shard, seed=int(seed), steps=0,
-                             damage_taken=0., hp_drops=0, armor_lost=0., food_lost=0.,
+                             horizon_steps=horizon,
+                             damage_taken=0., damage_first_5s=0., hp_drops=0, armor_lost=0., food_lost=0.,
                              last_visible_hp=float(health), outcome="truncated", won=False,
                              **{"return": 0.}))
-    census = VerbCensus()
+    if census is None:
+        census = VerbCensus()
     need_telemetry = telemetry_dir is not None
     actor_only = not need_telemetry
-    hx = torch.zeros(n, model.config.gru_dim, device=device) if actor_only else None
+    step_actor = actor_fn if actor_only else None
+    width = actor_lanes if step_actor is not None and actor_lanes is not None else n
+    hx = torch.zeros(width, model.config.gru_dim, device=device) if actor_only else None
     critic_hx = None
     use_masked_step = getattr(pool, "supports_masked_step", False) is True
-    pinned = None
-    if device.type == "cuda":
-        pinned = (
-            torch.empty((n, OBS), dtype=torch.float32, pin_memory=True),
-            torch.empty((n, IDS), dtype=torch.int64, pin_memory=True),
-            torch.empty((n, MASKS), dtype=torch.uint8, pin_memory=True),
+    staging = None
+    pin = device.type == "cuda"
+    if pin or width > n:
+        staging = (
+            torch.empty((width, OBS), dtype=torch.float32, pin_memory=pin),
+            torch.empty((width, IDS), dtype=torch.int64, pin_memory=pin),
+            torch.empty((width, MASKS), dtype=torch.uint8, pin_memory=pin),
         )
-    step_actor = actor_fn if (actor_only and actor_fn is not None) else None
     for t in itertools.count() if max_steps is None else range(max_steps):
         obs, ids, masks = batch
         validate_masks(masks[active] if use_masked_step else masks)
         if not np.isfinite(obs[active] if use_masked_step else obs).all():
             raise ValueError("non-finite validation observation")
-        if pinned is not None:
-            np.copyto(pinned[0].numpy(), obs)
-            np.copyto(pinned[1].numpy(), ids)
-            np.copyto(pinned[2].numpy(), masks)
-            tensors = (
-                pinned[0].to(device, non_blocking=True),
-                pinned[1].to(device, non_blocking=True),
-                pinned[2].to(device, non_blocking=True),
-            )
+        # Keep the compiled actor shape fixed on a short final batch. Repeat a
+        # valid lane only for inference, never in the simulator or report.
+        if staging is not None:
+            for dst, src in zip(staging, batch):
+                np.copyto(dst[:n].numpy(), src)
+                if width > n:
+                    np.copyto(dst[n:].numpy(), src[-1])
+            tensors = tuple(x.to(device, non_blocking=pin) for x in staging)
         else:
             tensors = client_tensors(batch, device)
         if actor_only:
@@ -431,9 +444,9 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 hx = next_hx.clone()
             else:
                 hx = next_hx
-            actions = act_t.cpu().numpy()
-            verb_logits = verb_logits_t.cpu().numpy()
-            finite = finite_t.cpu().numpy()
+            actions = act_t[:n].cpu().numpy()
+            verb_logits = verb_logits_t[:n].cpu().numpy()
+            finite = finite_t[:n].cpu().numpy()
             if not finite[active].all():
                 raise ValueError("non-finite validation policy output")
             validate_actions(actions[active], masks[active])
@@ -474,6 +487,9 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             ep["steps"] += 1
             dmg = max(0.0, float(step_damage[i]))
             ep["damage_taken"] += dmg
+            if ep["steps"] <= early_steps:
+                ep["damage_first_5s"] += dmg
+            # Each damaged step counts once, including the auto-reset transition.
             ep["hp_drops"] += int(dmg > 0.0)
             if need_telemetry:
                 rows[i].append(telemetry_step(
@@ -504,10 +520,36 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
     return episodes, census
 
 
+def _validation_batches(configs, limit):
+    """Split before packing so each batch can reuse the entire worker budget."""
+    batch, remaining = [], limit
+    for config in configs:
+        start = 0
+        while start < config.num_envs:
+            size = min(remaining, config.num_envs - start)
+            part = config
+            if size != config.num_envs:
+                options = config.options
+                lanes = (options or {}).get("lane_scenarios")
+                if lanes is not None:
+                    options = dict(options, lane_scenarios=lanes[start:start + size])
+                part = replace(config, num_envs=size, options=options)
+            batch.append(part)
+            start += size
+            remaining -= size
+            if not remaining:
+                yield batch
+                batch, remaining = [], limit
+    if batch:
+        yield batch
+
+
 def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=None,
                     seed=VAL_SEED_MIN, lib_path=None, telemetry_dir=None, checkpoint_step=None,
                     worst_k=3, label="validation", real_lua=False, pool_options=None,
-                    actor_fn=None, cudagraphs: bool = False):
+                    actor_fn=None, cudagraphs: bool = False, max_lanes=None):
+    if max_lanes is not None and (type(max_lanes) is not int or max_lanes < 1):
+        raise ValueError("max_lanes must be a positive integer")
     ticks = effective_ticks_per_step(pool_options)
     normalized = dict(pool_options or {}, ticks_per_step=ticks)
     configs = validation_configs(shard, episodes_per_scenario, seed, real_lua,
@@ -521,16 +563,21 @@ def evaluate_policy(model, *, shard="all", episodes_per_scenario=4, max_steps=No
             or not VAL_SEED_MIN <= seed <= 2 * VAL_SEED_MIN - n):
         raise ValueError("require positive evaluation sizes and validation seeds in [1000000,2000000)")
     eval_workers = normalized.get("num_workers") if real_lua else None
-    pool_configs = _pack_real_lua_configs(configs, pack_workers=eval_workers) if real_lua else configs
+    width = min(max_lanes or n, n)
+    episodes, census = [], VerbCensus()
     was_training = model.training
     model.eval()
     try:
-        with MultiScenarioPool.from_configs(pool_configs, lib_path) as pool:
-            episodes, census = _evaluate_batch(
-                model, pool, np.arange(seed, seed + n, dtype=np.uint64),
-                max_steps, telemetry_dir, checkpoint_step, normalized, real_lua,
-                actor_fn=actor_fn, cudagraphs=cudagraphs)
-            abi = pool.spec.as_tuple()
+        for batch in _validation_batches(configs, width):
+            pool_configs = _pack_real_lua_configs(batch, pack_workers=eval_workers) if real_lua else batch
+            first = seed + len(episodes)
+            seeds = np.arange(first, first + sum(c.num_envs for c in batch), dtype=np.uint64)
+            with MultiScenarioPool.from_configs(pool_configs, lib_path) as pool:
+                results, _ = _evaluate_batch(
+                    model, pool, seeds, max_steps, telemetry_dir, checkpoint_step, normalized, real_lua,
+                    actor_fn=actor_fn, cudagraphs=cudagraphs, census=census, actor_lanes=width)
+                episodes.extend(results)
+                abi = pool.spec.as_tuple()
         standoff = run_standoff_probe(model.actor, lib_path=lib_path)
         return build_report(episodes, census, standoff, spec=abi, worst_k=worst_k, label=label,
                             backend="real_lua" if real_lua else "SimPool")
@@ -551,6 +598,7 @@ def main(argv=None):
     parser.add_argument("--stage", choices=("stage_a", "stage_b", "full"))
     parser.add_argument("--episodes-per-scenario", type=int, default=4)
     parser.add_argument("--max-steps", type=int)
+    parser.add_argument("--max-lanes", type=int, help="Maximum simultaneous validation environments")
     parser.add_argument("--seed", type=int, default=VAL_SEED_MIN)
     parser.add_argument("--worst-k", type=int, default=3)
     parser.add_argument("--device", default="auto")
@@ -568,7 +616,7 @@ def main(argv=None):
     model, state = load_checkpoint(args.checkpoint, resolve_device(args.device))
     report = evaluate_policy(
         model, shard=args.shard, episodes_per_scenario=args.episodes_per_scenario,
-        max_steps=args.max_steps, seed=args.seed, lib_path=args.lib_path,
+        max_steps=args.max_steps, max_lanes=args.max_lanes, seed=args.seed, lib_path=args.lib_path,
         telemetry_dir=args.telemetry_dir, checkpoint_step=state.get("steps"),
         worst_k=args.worst_k, label=args.checkpoint.name, real_lua=args.real_lua,
         pool_options=pool_options)

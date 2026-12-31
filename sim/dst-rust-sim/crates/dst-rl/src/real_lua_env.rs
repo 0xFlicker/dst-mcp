@@ -2,6 +2,7 @@
 //! and typed client RPCs cross the policy boundary. Setup, reward accounting
 //! and the optional critic have separate, cached Lua entry points.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -133,8 +134,7 @@ pub struct RealLuaAssets {
     scripts: Arc<ScriptsArchive>,
     anims: Arc<AnimCatalog>,
     bank: Option<Arc<CombatArenaBank>>,
-    indices: Vec<usize>,
-    archetype_indices: [Vec<usize>; 3],
+    arena_indices: HashMap<Scenario, Vec<usize>>,
     shard: ShardKind,
     mix: Vec<Scenario>,
     lane_scenarios: Option<Vec<Scenario>>,
@@ -155,8 +155,7 @@ impl RealLuaAssets {
             options.seed,
             shard,
         )?;
-        let mut indices = Vec::new();
-        let mut archetype_indices: [Vec<usize>; 3] = Default::default();
+        let mut arena_indices = HashMap::new();
         let bank = if let Some(path) = &options.arena_bank_path {
             let path = Path::new(path);
             if path.file_name().is_some_and(|name| name == "test.bin") {
@@ -175,6 +174,9 @@ impl RealLuaAssets {
             let bank = CombatArenaBank::open(&path)?;
             if bank.split > 1 {
                 return Err(RlError::Pool("expected train or validation bank".into()));
+            }
+            for &scenario in lane_scenarios.as_deref().unwrap_or(&mix) {
+                arena_indices.insert(scenario, Vec::new());
             }
             for (i, rec) in bank.arenas.iter().enumerate() {
                 if rec.split > 1 || u32::from(rec.split) != bank.split {
@@ -222,13 +224,19 @@ impl RealLuaAssets {
                     )));
                 }
                 bank.player_spawn(rec)?;
-                indices.push(i);
-                if let Some(bucket) = archetype_indices.get_mut(rec.archetype as usize) {
-                    bucket.push(i);
+                for (&scenario, indices) in &mut arena_indices {
+                    if scenario.accepts_archetype(rec.archetype) {
+                        indices.push(i);
+                    }
                 }
             }
-            if indices.is_empty() {
-                return Err(RlError::Pool(format!("no arenas for {shard:?}")));
+            for (scenario, indices) in &arena_indices {
+                if indices.is_empty() {
+                    return Err(RlError::Pool(format!(
+                        "no matching {shard:?} arenas for {scenario:?} in {}",
+                        path.display()
+                    )));
+                }
             }
             Some(Arc::new(bank))
         } else {
@@ -239,8 +247,7 @@ impl RealLuaAssets {
             scripts,
             anims,
             bank,
-            indices,
-            archetype_indices,
+            arena_indices,
             shard,
             mix,
             lane_scenarios,
@@ -272,20 +279,12 @@ impl RealLuaAssets {
         let is_avoid = scenario == Scenario::CvS2DropperwebAvoid;
         let needs_web_free_spawn = is_avoid || plan.ground.contains(&"dropperweb");
         if let Some(bank) = &self.bank {
-            let pool = scenario
-                .preferred_archetype()
-                .and_then(|a| self.archetype_indices.get(a as usize))
-                .filter(|b| !b.is_empty())
-                .map_or(self.indices.as_slice(), Vec::as_slice);
+            let pool = &self.arena_indices[&scenario];
             let start = pick(rng, pool.len());
             if !needs_web_free_spawn {
                 return Ok((self.hydrate_bank_arena(bank, pool[start], seed)?, None));
             }
-            let candidates = pool[start..]
-                .iter()
-                .chain(pool[..start].iter())
-                .chain(self.indices.iter().filter(|idx| !pool.contains(idx)))
-                .copied();
+            let candidates = pool[start..].iter().chain(pool[..start].iter()).copied();
             for index in candidates {
                 let mut world = self.hydrate_bank_arena(bank, index, seed)?;
                 if is_avoid {
@@ -824,11 +823,55 @@ fn episode_latency(options: &PoolOptions, rng: &mut DeterministicRng) -> Latency
     cfg
 }
 
+/// Static placement uses only terrain connected to Wilson. Keep the actual
+/// map (including visible islands) intact for physics and observations.
+struct Placement<'a> {
+    world: &'a LoadedWorld,
+    terrain: SubtileArenaMask,
+}
+
+impl<'a> Placement<'a> {
+    fn new(world: &'a LoadedWorld) -> Result<Self, RlError> {
+        let mut terrain = world
+            .map
+            .subtile_override
+            .clone()
+            .ok_or_else(|| RlError::Pool("arena lacks subtile passability".into()))?;
+        let spawn = world.spawn_pos;
+        if !terrain.is_passable(spawn.x, spawn.z) {
+            return Err(RlError::Pool(
+                "arena spawn is not on passable terrain".into(),
+            ));
+        }
+        // Flood four-neighbor cells once per reset, 64 columns at a time.
+        let x = ((spawn.x - terrain.origin_x) / terrain.grid_res) as usize;
+        let z = ((spawn.z - terrain.origin_z) / terrain.grid_res) as usize;
+        let mut rows = [0u64; 64];
+        rows[z] = 1 << x;
+        loop {
+            let mut changed = false;
+            for (i, &land) in terrain.passable_grid.iter().enumerate() {
+                let row = rows[i];
+                let above = rows[i.saturating_sub(1)];
+                let below = rows.get(i + 1).copied().unwrap_or(0);
+                let next = (row | (row << 1) | (row >> 1) | above | below) & land;
+                changed |= next != row;
+                rows[i] = next;
+            }
+            if !changed {
+                break;
+            }
+        }
+        terrain.passable_grid = rows;
+        Ok(Self { world, terrain })
+    }
+}
+
 /// Pick a legal near-spawn location without placing training entities on
 /// static obstacles or in the void. Bank-specific role 1 anchors are preferred
 /// for mobs, role 3 for objective waypoints, with role 2 as the player origin.
 fn place_avoiding(
-    world: &LoadedWorld,
+    placement: &Placement<'_>,
     radius: f32,
     angle: f32,
     separation: f32,
@@ -836,8 +879,9 @@ fn place_avoiding(
     excl: PlaceExclusion<'_>,
     role: Option<u8>,
 ) -> Result<Vec3, RlError> {
+    let world = placement.world;
     let valid = |p: Vec3| {
-        world.map.is_passable_at_point(p.x, 0.0, p.z, false)
+        placement.terrain.is_passable(p.x, p.z)
             && occupied
                 .iter()
                 .all(|o| o.dist_sq_xz(p) >= separation * separation)
@@ -888,7 +932,7 @@ fn place_avoiding(
 /// Place an entity around an explicit world `center` (e.g. a live spiderden) within the
 /// provided ring distances while staying passable, clear of obstacles, and outside `avoid`.
 fn place_around(
-    world: &LoadedWorld,
+    placement: &Placement<'_>,
     center: Vec3,
     radii: &[f32],
     pref_angle: f32,
@@ -896,8 +940,9 @@ fn place_around(
     occupied: &[Vec3],
     avoid: &[(Vec3, f32)],
 ) -> Option<Vec3> {
+    let world = placement.world;
     let valid = |p: Vec3| {
-        world.map.is_passable_at_point(p.x, 0.0, p.z, false)
+        placement.terrain.is_passable(p.x, p.z)
             && occupied
                 .iter()
                 .all(|o| o.dist_sq_xz(p) >= separation * separation)
@@ -930,7 +975,7 @@ fn place_around(
 }
 
 fn place(
-    world: &LoadedWorld,
+    placement: &Placement<'_>,
     radius: f32,
     angle: f32,
     separation: f32,
@@ -938,7 +983,7 @@ fn place(
     role: Option<u8>,
 ) -> Result<Vec3, RlError> {
     place_avoiding(
-        world,
+        placement,
         radius,
         angle,
         separation,
@@ -984,12 +1029,13 @@ impl EpisodePlan {
     fn setup_table(
         &self,
         lua: &mlua::Lua,
-        world: &LoadedWorld,
+        placement: &Placement<'_>,
         rng: &mut DeterministicRng,
         base_angle: f32,
         escape_goal: Option<Vec3>,
         avoid_layout: Option<AvoidLayout>,
     ) -> Result<Table, RlError> {
+        let world = placement.world;
         let t = lua.create_table()?;
         t.set("x", world.spawn_pos.x)?;
         t.set("z", world.spawn_pos.z)?;
@@ -1107,10 +1153,10 @@ impl EpisodePlan {
                         avoid_creep: false,
                     };
                     let fallback_dist = distance.max(9.0);
-                    place_avoiding(world, distance, angle, 1.4, occupied, strict_excl, None)
+                    place_avoiding(placement, distance, angle, 1.4, occupied, strict_excl, None)
                         .or_else(|_| {
                             place_avoiding(
-                                world,
+                                placement,
                                 fallback_dist,
                                 angle + 0.5,
                                 1.4,
@@ -1121,7 +1167,7 @@ impl EpisodePlan {
                         })
                         .or_else(|_| {
                             place_avoiding(
-                                world,
+                                placement,
                                 fallback_dist,
                                 angle + 0.5,
                                 1.4,
@@ -1161,7 +1207,7 @@ impl EpisodePlan {
                 let offset = (i as f32 - (count - 1.0) * 0.5) * 0.45;
                 let pref = to_player + offset;
                 let pos = place_around(
-                    world,
+                    placement,
                     den_pos,
                     &[4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 3.5, 10.5],
                     pref,
@@ -1171,7 +1217,7 @@ impl EpisodePlan {
                 )
                 .or_else(|| {
                     place_around(
-                        world,
+                        placement,
                         den_pos,
                         &[4.5, 6.0, 7.5, 9.0, 10.5, 3.0],
                         pref,
@@ -1189,7 +1235,7 @@ impl EpisodePlan {
         } else {
             for (i, m) in self.mobs.iter().enumerate() {
                 let angle = base_angle + i as f32 * 0.85;
-                let pos = place(world, m.dist, angle, 2.8, &occupied, Some(1))?;
+                let pos = place(placement, m.dist, angle, 2.8, &occupied, Some(1))?;
                 occupied.push(pos);
                 mobs.raw_set(i + 1, mob_spec(lua, m, pos)?)?;
             }
@@ -1589,9 +1635,15 @@ local function before(a, b)
     if i ~= j then return i < j end
     return component_name(a) < component_name(b)
 end
+-- A callback can remove itself and rehash t by scheduling more work.
+-- Never resume next with the removed key or visit new work this tick.
+local function singleton(t, previous)
+    if previous == nil then return next(t) end
+end
 local function ordered(t)
     local first = next(t)
-    if not first or not next(t, first) then return next, t, nil end
+    if first == nil then return next, t, nil end
+    if next(t, first) == nil then return singleton, t, nil end
     local ft = type(first)
     local keys = {}
     local n = 0
@@ -2084,11 +2136,13 @@ return clear, setup, advance, score.outcome, nightvision, reset_light
 struct Reward {
     cumulative: f32,
     dark_ticks: u32,
+    closest_escape: Option<f32>,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct RewardConfig {
     hit_penalty_mult: f32,
+    damage_credit: f32,
     scavenging: bool,
 }
 
@@ -2096,6 +2150,7 @@ impl Default for RewardConfig {
     fn default() -> Self {
         Self {
             hit_penalty_mult: 1.0,
+            damage_credit: 1.0,
             scavenging: false,
         }
     }
@@ -2141,6 +2196,17 @@ impl TerminalOutcome {
 }
 
 impl Reward {
+    // The escape waypoint is visible to the actor. Award at most one point
+    // over the final 20 units, with no credit for retracing ground or for
+    // the location at which a mid-fight escape directive is first issued.
+    fn escape_progress(&mut self, distance: f32) -> f32 {
+        let remaining = (distance - 2.5).clamp(0.0, 20.0);
+        let closest = self.closest_escape.get_or_insert(remaining);
+        let gain = (*closest - remaining).max(0.0);
+        *closest = closest.min(remaining);
+        gain / 20.0
+    }
+
     fn update(
         &mut self,
         result: Outcome,
@@ -2186,9 +2252,11 @@ impl Reward {
         // Difference of bounded episode totals: no positive cycle for healing
         // after self-damage, re-killing a healed mob, dropping/picking owned
         // gear, or spamming crafts/refuels/forage.
-        let score = damage
-            + kills as f32 * 0.5
-            - cfg.hit_penalty_mult * (lost - healed.min(0.9 * lost)) / 75.0
+        // A heal helps Wilson survive, but cannot erase the cost of taking a hit.
+        // Charge the first few contacts immediately, even through strong armor.
+        let score = cfg.damage_credit * damage + kills as f32 * 0.5
+            - cfg.hit_penalty_mult * (lost - 0.2 * healed.min(lost)) / 60.0
+            - 0.08 * hits.min(8) as f32
             + 0.08 * forage.min(10) as f32
             + 0.15 * crafts.min(3) as f32
             + 0.10 * fuels.min(3) as f32
@@ -2412,12 +2480,13 @@ impl RealLuaEnv {
             mode: plan.mode,
             waypoint: None,
         };
+        let placement = Placement::new(&world)?;
         let escape_goal = if plan.mode == TaskMode::EvadeEscape || plan.crisis_switch.is_some() {
             if let Some(layout) = avoid_layout {
                 Some(layout.objective)
             } else {
                 let goal = place_avoiding(
-                    &world,
+                    &placement,
                     15.0,
                     2.5,
                     5.0,
@@ -2428,7 +2497,7 @@ impl RealLuaEnv {
                     },
                     Some(3),
                 )
-                .or_else(|_| place(&world, 15.0, 2.5, 5.0, &[world.spawn_pos], Some(3)))?;
+                .or_else(|_| place(&placement, 15.0, 2.5, 5.0, &[world.spawn_pos], Some(3)))?;
                 Some(goal)
             }
         } else {
@@ -2446,6 +2515,13 @@ impl RealLuaEnv {
             .map(|(sw, g)| (sw, [g.x, g.z]));
         self.reward_cfg = RewardConfig {
             hit_penalty_mult: plan.hit_penalty_mult,
+            // The Guardian's single 10,000 HP bar takes hundreds of strikes.
+            // Credit only the existing bounded fraction dealt by the player.
+            damage_credit: if self.scenario == Scenario::AncientGuardian {
+                10.0
+            } else {
+                1.0
+            },
             scavenging: plan.scavenging,
         };
         // F-004: Always consume the skill draw so pinning `torch_toss_skill` to the
@@ -2454,7 +2530,7 @@ impl RealLuaEnv {
         plan.torch_toss_skill = self.assets.options.torch_toss_skill.unwrap_or(sampled_toss);
         let setup = plan.setup_table(
             self.sim.host().lua(),
-            &world,
+            &placement,
             &mut rng,
             base_angle,
             escape_goal,
@@ -2693,11 +2769,10 @@ impl RealLuaEnv {
             .borrow()
             .entities
             .world_position(self.player);
-        let escaped = self.task.mode == TaskMode::EvadeEscape
-            && self
-                .task
-                .waypoint
-                .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) < 2.5);
+        let escape_distance = self.task.waypoint
+            .filter(|_| self.task.mode == TaskMode::EvadeEscape)
+            .map(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z));
+        let escaped = escape_distance.is_some_and(|d| d < 2.5);
         let lit_or_nv = self.darkness == 0 || self.nightvision.call::<bool>(&self.state)?;
         let at_anchor = self.task.mode != TaskMode::DefendOnly
             || (lit_or_nv
@@ -2705,7 +2780,7 @@ impl RealLuaEnv {
                     .task
                     .waypoint
                     .is_some_and(|[x, z]| (player_pos.x - x).hypot(player_pos.z - z) <= 3.0));
-        let (reward, done) = self.reward.update(
+        let (mut reward, done) = self.reward.update(
             outcome,
             self.task.mode,
             self.steps >= self.horizon,
@@ -2713,6 +2788,14 @@ impl RealLuaEnv {
             at_anchor,
             self.reward_cfg,
         );
+        // Opening damage compounds through the rest of the fight. Charge it
+        // once on the transition that incurred it, including a terminal hit.
+        if elapsed <= 150 {
+            reward -= self.last_step_damage / 120.0;
+        }
+        if let Some(distance) = escape_distance {
+            reward += self.reward.escape_progress(distance);
+        }
         if !reward.is_finite() {
             return Err(RlError::Sim("non-finite reward".into()));
         }
@@ -2789,6 +2872,41 @@ mod tests {
     };
     use std::sync::OnceLock;
     use std::time::Instant;
+
+    #[test]
+    fn singleton_update_defers_tasks_added_by_its_callback() -> mlua::Result<()> {
+        let lua = mlua::Lua::new();
+        lua.load(
+            r#"
+            scheduler, staticScheduler, BrainManager, SGManager = {}, {}, {}, {}
+            function OnEntityWake(tasks)
+                local count = 0
+                for task in pairs(tasks) do
+                    count = count + 1
+                    if count == 1 then
+                        tasks[task] = nil
+                        -- Force a rehash that discards the removed key.
+                        for i = 2, 20 do tasks[{GUID=i}] = true end
+                    end
+                end
+                return count
+            end
+            "#,
+        )
+        .exec()?;
+        lua.load(ORDER_UPDATES).exec()?;
+        // Exercise the cold loop, then a sorted traversal that makes LuaJIT
+        // use its generic iterator at the same loop site.
+        lua.load(
+            r#"
+            assert(OnEntityWake({[{GUID=1}]=true}) == 1)
+            assert(OnEntityWake({[{GUID=1}]=true, [{GUID=21}]=true}) == 2)
+            assert(OnEntityWake({[{GUID=1}]=true}) == 1)
+            assert(OnEntityWake({[1234567]=true}) == 1)
+            "#,
+        )
+        .exec()
+    }
 
     fn assets(shard: ShardKind) -> Option<Arc<RealLuaAssets>> {
         let Some(path) = std::env::var_os("DST_SCRIPTS_ZIP") else {
@@ -3794,7 +3912,41 @@ mod tests {
     }
 
     #[test]
-    fn score_never_pays_for_more_healing_than_loss() {
+    fn escape_progress_cannot_be_farmed_by_oscillating() {
+        let mut reward = Reward::default();
+        assert_eq!(reward.escape_progress(28.0), 0.0);
+        assert_eq!(reward.escape_progress(12.5), 0.5);
+        for distance in [17.5, 12.5, 25.0, 12.5] {
+            assert_eq!(reward.escape_progress(distance), 0.0);
+        }
+        assert_eq!(reward.escape_progress(2.0), 0.5);
+        assert_eq!(reward.escape_progress(0.0), 0.0);
+    }
+
+    #[test]
+    fn guardian_progress_and_first_hits_are_charged_only_once() {
+        let mut outcome = (
+            false, false, 0.005, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0,
+        );
+        let cfg = RewardConfig {
+            damage_credit: 10.0,
+            ..RewardConfig::default()
+        };
+        let mut reward = Reward::default();
+        let mut step = |obs| {
+            reward
+                .update(obs, TaskMode::FightClear, false, false, true, cfg)
+                .0
+        };
+        assert!((step(outcome) - 0.049).abs() < 1e-6);
+        assert_eq!(step(outcome), -0.001);
+        outcome.6 = 1;
+        assert!((step(outcome) + 0.081).abs() < 1e-6);
+        assert_eq!(step(outcome), -0.001);
+    }
+
+    #[test]
+    fn healing_cannot_refund_more_than_a_fifth_of_damage() {
         let outcome = (
             false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0,
         );
@@ -3808,7 +3960,7 @@ mod tests {
             RewardConfig::default(),
         );
         assert!(r < 0.0 && done.is_none());
-        assert!((r + 1.0 / 75.0 + 0.001).abs() < 1e-6);
+        assert!((r + 8.0 / 60.0 + 0.001).abs() < 1e-6);
         assert_eq!(
             reward.update(
                 outcome,
@@ -3929,6 +4081,82 @@ mod tests {
     }
 
     #[test]
+    fn bank_archetypes_cover_both_shards_without_crossing_biomes() {
+        use Scenario::*;
+        let accepted = |s: Scenario| {
+            (0..=u8::MAX)
+                .filter(|&id| s.accepts_archetype(id))
+                .collect::<Vec<_>>()
+        };
+        for &s in BASE.iter().chain(OVERWORLD).chain(CAVES) {
+            let ids = accepted(s);
+            assert!(!ids.is_empty(), "{s:?}");
+            for id in ids {
+                assert!(id <= 14, "{s:?} accepted unknown archetype {id}");
+                assert_eq!(id >= 9, s.shard() == ShardKind::Caves, "{s:?} {id}");
+            }
+        }
+        assert_eq!(accepted(OwS1HoundTypes), (0..=8).collect::<Vec<_>>());
+        assert_eq!(accepted(CvS2DarkLightStress), (9..=14).collect::<Vec<_>>());
+        assert_eq!(accepted(OwS1Marotter), [1]);
+        assert_eq!(accepted(OwS2MarotterCoastPair), [1]);
+        assert_eq!(accepted(OwS2BeefaloHerdSplit), [5]);
+        assert_eq!(accepted(OwS2SwampTentacleHazard), [6]);
+        assert_eq!(accepted(OwS2SpiderDenT3), [8]);
+        assert_eq!(accepted(CvS1Mushgnome), [10]);
+        assert_eq!(accepted(CvS1CaveSpiders), [11]);
+        assert_eq!(accepted(CvS2CaveSpiderCorridor), [11]);
+        assert_eq!(accepted(CvS2SlurperShadow), [12]);
+        assert_eq!(accepted(CvS2RuinsClockworkPair), [13]);
+        assert_eq!(accepted(CvS2BunnymanMeatAvoid), [14]);
+    }
+
+    #[test]
+    fn local_bank_archetypes_cover_full_rosters_and_packed_lanes() {
+        let Some(base) = assets(ShardKind::Surface) else {
+            return;
+        };
+        for split in ["train.bin", "val.bin"] {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../../../.local/combat_arenas")
+                .join(split);
+            if !path.exists() {
+                eprintln!("skipping local arena check without {split}");
+                continue;
+            }
+            let mut options = PoolOptions {
+                real_lua: true,
+                num_envs: 3,
+                arena_bank_path: Some(path.to_string_lossy().into_owned()),
+                ..Default::default()
+            };
+            for (shard, roster) in [("overworld", OVERWORLD), ("caves", CAVES)] {
+                options.shard = Some(shard.into());
+                let assets = RealLuaAssets::new(options.clone(), base.scripts.clone()).unwrap();
+                assert_eq!(assets.arena_indices.len(), roster.len());
+                for s in roster {
+                    assert!(!assets.arena_indices[s].is_empty(), "{split} {s:?}");
+                }
+            }
+            options.lane_scenarios = Some(vec![
+                "cv_s2_ruins_clockwork_pair".into(),
+                "cv_s1_bunnyman_solo".into(),
+                "cv_s1_bunnyman_solo".into(),
+            ]);
+            let assets = RealLuaAssets::new(options, base.scripts.clone()).unwrap();
+            let bank = assets.bank.as_ref().unwrap();
+            let ids = |s: Scenario| {
+                assets.arena_indices[&s]
+                    .iter()
+                    .map(|&i| bank.arenas[i].archetype)
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            assert_eq!(ids(Scenario::CvS2RuinsClockworkPair), [13].into());
+            assert_eq!(ids(Scenario::CvS1BunnymanSolo), [14].into());
+        }
+    }
+
+    #[test]
     fn mob_modifiers_and_archetype_bucketing_work_end_to_end() {
         // Verify werepig, charged_goat, shadow_monkey, and walking cane in T2+ kits.
         let Some(mut ow_assets) = assets(ShardKind::Surface) else {
@@ -4025,7 +4253,7 @@ mod tests {
             };
             let bank_assets = RealLuaAssets::new(cfg, scripts).unwrap();
             let mut bank_env = RealLuaEnv::new(bank_assets, 0).unwrap();
-            assert_eq!(bank_env.archetype, 2, "marotter must pick coast arch 2");
+            assert_eq!(bank_env.archetype, 1, "marotter must pick a coast arena");
             bank_env.step(NativeAction::default()).unwrap();
             check(&bank_env);
         }
@@ -4517,11 +4745,14 @@ mod tests {
             "delayed mob spawned while GetTime() < min_attack_period must still start hot"
         );
 
-        // Step cold_env up to 75 decision steps (~5.0s, well under the old 8.0s lockout) and
-        // confirm the Mushgnome executes its 12-spore spin attack and spawns >= 10 spore_moons.
+        // Require the hot spray within 4s. The first launched spore then takes
+        // 50 native ticks in cough_out before it can enter idle_flight_loop.
+        const SPRAY_DEADLINE: usize = 4 * 15;
+        const LAUNCH_STEPS: usize = 50 / 2;
+        let mut first_spore_step = None;
         let mut saw_spore_ring = false;
         let mut tracked_spore_guid = None;
-        for _ in 0..75 {
+        for step in 1..=SPRAY_DEADLINE + LAUNCH_STEPS {
             cold_env.step(NativeAction::default()).unwrap();
             let spores: Vec<_> = cold_env
                 .view()
@@ -4529,20 +4760,23 @@ mod tests {
                 .iter()
                 .filter(|e| e.prefab == "spore_moon")
                 .collect();
-            if spores.len() >= 10 {
-                saw_spore_ring = true;
-                for sp in &spores {
-                    assert!(
-                        sp.is_hazard_or_web,
-                        "spore_moon must be flagged is_hazard_or_web"
-                    );
-                    assert!(
-                        (sp.effect_radius - 3.0).abs() < 1e-3,
-                        "spore_moon effect_radius must match MOONSPORE_ATTACK_RANGE (3.0), got {}",
-                        sp.effect_radius
-                    );
-                }
+            for sp in &spores {
+                first_spore_step.get_or_insert(step);
+                assert!(
+                    sp.is_hazard_or_web,
+                    "spore_moon must be flagged is_hazard_or_web"
+                );
+                assert!(
+                    (sp.effect_radius - 3.0).abs() < 1e-3,
+                    "spore_moon effect_radius must match MOONSPORE_ATTACK_RANGE (3.0), got {}",
+                    sp.effect_radius
+                );
             }
+            saw_spore_ring |= spores.len() >= 10;
+            assert!(
+                step < SPRAY_DEADLINE || saw_spore_ring,
+                "hot hostile mushgnome must spray >= 10 spore_moons within 4s"
+            );
             if saw_spore_ring {
                 if let Some(idle_sp) = spores.iter().find(|sp| sp.anim == "idle_flight_loop") {
                     assert!(
@@ -4553,12 +4787,12 @@ mod tests {
                     break;
                 }
             }
+            if first_spore_step.is_some_and(|first| step >= first + LAUNCH_STEPS) {
+                break;
+            }
         }
-        assert!(
-            saw_spore_ring,
-            "hot hostile mushgnome must spray >= 10 spore_moons within 4s (not locked out for 8s)"
-        );
-        let tracked_guid = tracked_spore_guid.expect("expected an idle_flight_loop spore_moon");
+        let tracked_guid = tracked_spore_guid
+            .expect("expected an idle_flight_loop spore_moon within 50 ticks of the first launch");
 
         // Move Wilson right onto the tracked spore_moon and verify (F-004):
         // 1. Standing inside its 3.0u blast circle zeroes web8 hazard clearance.
@@ -5015,6 +5249,59 @@ mod tests {
             .call(&env.state)
             .unwrap();
         assert_eq!((fuels_at_50, fuels_capped_80, fuels_at_49), (0, 0, 1));
+    }
+
+    #[test]
+    fn placement_rejects_island_anchors_and_radial_candidates() {
+        let mut map = WorldMap::new(SIDE, SIDE, world_tiles::BRICK);
+        map.subtile_override = Some(SubtileArenaMask {
+            origin_x: -32.0,
+            origin_z: -32.0,
+            grid_res: 1.0,
+            dim: 64,
+            passable_grid: [!(0b1111u64 << 24); 64], // gap from x=-8 to x=-4
+            road_grid: [0; 64],
+            web_grid: [0; 64],
+        });
+        let mut world = LoadedWorld::from_parts(
+            ShardKind::Caves,
+            map,
+            RoadManager::new(),
+            TopologyGraph::new(),
+            GroundCreep::new(SIDE, SIDE),
+            Vec3::ZERO,
+            Vec::new(),
+        );
+        for role in [1, 3] {
+            world.arena_spawns.push(dst_world::SpawnRec {
+                x: -12.0,
+                z: 9.0,
+                clearance: 4.0,
+                role,
+                flags: 0,
+            });
+        }
+        let placement = Placement::new(&world).unwrap();
+        assert!(world.map.is_passable_at_point(-12.0, 0.0, 9.0, false));
+        for role in [None, Some(1), Some(3)] {
+            let goal = place(&placement, 15.0, 2.5, 5.0, &[world.spawn_pos], role).unwrap();
+            assert!(
+                goal.x >= -4.0,
+                "disconnected placement {goal:?} for {role:?}"
+            );
+        }
+        let unchanged = place(&placement, 15.0, 0.0, 5.0, &[world.spawn_pos], None).unwrap();
+        assert_eq!(unchanged, Vec3::new(15.0, 0.0, 0.0));
+
+        // A corner contact between islands is not a walkable bridge.
+        let rows = &mut world.map.subtile_override.as_mut().unwrap().passable_grid;
+        rows[32] |= 0b1100 << 24;
+        rows[33] |= 0b0011 << 24;
+        let connected =
+            |w: &LoadedWorld| Placement::new(w).unwrap().terrain.is_passable(-12.0, 9.0);
+        assert!(!connected(&world));
+        world.map.subtile_override.as_mut().unwrap().passable_grid[32] = u64::MAX;
+        assert!(connected(&world));
     }
 
     #[test]

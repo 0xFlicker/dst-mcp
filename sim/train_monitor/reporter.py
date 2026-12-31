@@ -456,6 +456,22 @@ class TrainingReporter:
             if is_best and self.auto_milestone_replays and snap_path is not None:
                 targets = select_milestone_replay_targets(report, max_fail=3, max_pass=2)
                 if targets:
+                    # Persist the validation settings with each seed so a pending
+                    # recording cannot inherit a later training segment's limits.
+                    horizons = {(ep["scenario"], ep["seed"]): ep.get("horizon_steps")
+                                for ep in report.get("episodes", [])}
+                    opts = self.eval_pool_options
+                    mean = opts.get("rtt_mean_ms")
+                    jitter = opts.get("rtt_jitter_ms")
+                    if mean is not None and jitter is None:
+                        jitter = 0.0  # PoolOptions::latency with an explicit mean
+                    for target in targets:
+                        horizon = horizons.get((target["scenario"], target["seed"]))
+                        target["recording"] = {
+                            "max_steps": horizon or self.params.get("eval_steps") or opts.get("max_episode_steps"),
+                            "rtt_mean_ms": mean,
+                            "rtt_jitter_ms": jitter,
+                        }
                     job = {
                         "job_id": uuid.uuid4().hex[:12],
                         "step": int(step),
@@ -839,6 +855,7 @@ class TrainingReporter:
                     tgt_rec = dict(tgt)
                     attempts = int(tgt_rec.get("attempts", 0))
                     scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
+                    recording = tgt_rec.get("recording")
                     rpath = out_replays / f"{scen}-{seed}.dstreplay"
                     spath = out_replays / f"{scen}-{seed}.rl.jsonl"
                     vpath = out_replays / f"{scen}-{seed}.verified.json"
@@ -856,6 +873,7 @@ class TrainingReporter:
                                 r_sha and s_sha
                                 and marker.get("replay_sha256") == r_sha
                                 and marker.get("rl_sha256") == s_sha
+                                and marker.get("recording") == recording
                             )
                         except (OSError, json.JSONDecodeError, TypeError, ValueError):
                             return False
@@ -879,6 +897,10 @@ class TrainingReporter:
                             "--scripts-zip", str(scripts),
                             "--device", "cpu",
                         ]
+                        for key in ("max_steps", "rtt_mean_ms", "rtt_jitter_ms"):
+                            value = (recording or {}).get(key)
+                            if value is not None:
+                                cmd.extend(["--" + key.replace("_", "-"), str(value)])
                         if data_dir:
                             cmd.extend(["--data-dir", str(data_dir)])
                         if arena_bank:
@@ -898,7 +920,8 @@ class TrainingReporter:
                                 else:
                                     tmp_v = vpath.with_suffix(".verified.json.tmp")
                                     with tmp_v.open("w", encoding="utf-8") as vf:
-                                        vf.write(json.dumps({"replay_sha256": r_sha, "rl_sha256": s_sha}) + "\n")
+                                        marker = {"replay_sha256": r_sha, "rl_sha256": s_sha, "recording": recording}
+                                        vf.write(json.dumps(marker) + "\n")
                                         vf.flush()
                                         os.fsync(vf.fileno())
                                     tmp_v.replace(vpath)
