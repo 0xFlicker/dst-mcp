@@ -1791,6 +1791,17 @@ local function apply_condition(item, pct)
     if c.fueled then c.fueled:SetPercent(pct) end
 end
 
+local function make_hot(ent)
+    -- Combat._ctor initializes laststartattacktime = 0, which only puts mobs on
+    -- cooldown during the first few seconds of a fresh Lua VM (GetTime() < min_attack_period).
+    -- ResetCooldown() makes every newly spawned mob hot on both Episode 0 and warm resets,
+    -- matching real DST worlds where GetTime() >> min_attack_period.
+    local c = ent and ent.components
+    if c and c.combat and c.combat.laststartattacktime == 0 then
+        c.combat:ResetCooldown()
+    end
+end
+
 local function mob(state, index)
     local spec = state.plan.mobs[index]
     local prefab = spec[1]
@@ -1817,13 +1828,7 @@ local function mob(state, index)
         m.sg:GoToState("sleeping")
     end
     local c = m.components
-    -- Combat._ctor initializes laststartattacktime = 0, which only puts mobs on
-    -- cooldown during the first few seconds of a fresh Lua VM (GetTime() < min_attack_period).
-    -- ResetCooldown() makes every newly spawned mob hot on both Episode 0 and warm resets,
-    -- matching real DST worlds where GetTime() >> min_attack_period.
-    if c.combat and c.combat.laststartattacktime == 0 then
-        c.combat:ResetCooldown()
-    end
+    make_hot(m)
     score.mob(state, m, index, is_goal, is_bystander)
     if stance == "hostile" and c.combat then
         c.combat:SetTarget(state.player)
@@ -1958,6 +1963,7 @@ local function setup(plan)
                     function cs:DoSpawnChild(target, prefab, radius, isemergency)
                         local child = orig_do_spawn(self, target, prefab, radius, isemergency)
                         if child and child:IsValid() and not s.by_id[child.GUID] then
+                            make_hot(child)
                             local child_goal = (plan.den_is_goal == true)
                             local no_rew = (isemergency == true) or not child_goal
                             score.mob(s, child, #s.mobs + 1, child_goal, false, no_rew, true)
@@ -4394,10 +4400,10 @@ mod tests {
         let mut cfg = base_assets.options.clone();
         cfg.shard = Some("caves".into());
         cfg.scenario_mix = Some(vec!["cv_s1_mushgnome".into()]);
-        let assets = RealLuaAssets::new(cfg, base_assets.scripts.clone()).unwrap();
+        let mush_assets = RealLuaAssets::new(cfg, base_assets.scripts.clone()).unwrap();
 
         // Find a seed where cv_s1_mushgnome spawns hostile (50% of seeds).
-        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let mut env = RealLuaEnv::new(mush_assets, 0).unwrap();
         let mut hostile_seed = None;
         for seed in 100..140u64 {
             env.reset(Some(seed)).unwrap();
@@ -4421,15 +4427,32 @@ mod tests {
         }
         let hostile_seed = hostile_seed.expect("expected a hostile cv_s1_mushgnome seed");
 
-        // Verify hot spawn on BOTH a fresh cold VM (Episode 0, GetTime() == 0) and a warm reset.
+        // Verify hot spawn on BOTH a fresh cold VM (Episode 0, GetTime() == 0) and a genuinely
+        // advanced warm VM (GetTime() > 8.0s, past MUSHGNOME_ATTACK_PERIOD), plus a delayed spawn
+        // inside the initial cooldown window (delay_ticks = 30 -> GetTime() == 1.0s < 8.0s).
         let mut cold_cfg = env.assets.options.clone();
         cold_cfg.seed = hostile_seed;
         let cold_assets = RealLuaAssets::new(cold_cfg, env.assets.scripts.clone()).unwrap();
         let mut cold_env = RealLuaEnv::new(cold_assets, 0).unwrap();
+
+        // Advance `env` past 8.0s before resetting to `hostile_seed` so the warm-reset check runs
+        // at advanced Lua clock time (F-003).
+        for _ in 0..130 {
+            env.step(NativeAction::default()).unwrap();
+        }
+        let warm_t_before: f64 = env.sim.host().lua().load("return GetTime()").eval().unwrap();
+        assert!(
+            warm_t_before > 8.0,
+            "warm VM clock must exceed MUSHGNOME_ATTACK_PERIOD (8s), got {warm_t_before}"
+        );
+        env.reset(Some(hostile_seed)).unwrap();
+        let warm_t_after: f64 = env.sim.host().lua().load("return GetTime()").eval().unwrap();
+        assert!(
+            warm_t_after > 8.0,
+            "warm reset must retain advanced Lua clock (> 8s), got {warm_t_after}"
+        );
+
         for (label, cur) in [("cold_ep0", &mut cold_env), ("warm_reset", &mut env)] {
-            if label == "warm_reset" {
-                cur.reset(Some(hostile_seed)).unwrap();
-            }
             let (in_cd, has_target): (bool, bool) = cur
                 .sim
                 .host()
@@ -4450,10 +4473,55 @@ mod tests {
             );
         }
 
-        // Step cold_env up to 60 decision steps (~4.0s, well under the old 8.0s lockout) and
+        // Delayed spawn inside the initial 8.0s cooldown window on a fresh cold VM (F-003).
+        let mut delayed_cfg = env.assets.options.clone();
+        delayed_cfg.seed = hostile_seed;
+        let delayed_assets = RealLuaAssets::new(delayed_cfg, env.assets.scripts.clone()).unwrap();
+        let mut delayed_env = RealLuaEnv::new(delayed_assets, 0).unwrap();
+        delayed_env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                s.pending = s.pending + 1
+                s.plan.mobs[#s.plan.mobs + 1] = { "mushgnome", 10.0, 0.0, "hostile", false, false, "none", 30 }
+                "#,
+            )
+            .call::<()>(&delayed_env.state)
+            .unwrap();
+        for _ in 0..16 {
+            delayed_env.step(NativeAction::default()).unwrap();
+        }
+        let (delayed_t, delayed_spawned, delayed_in_cd): (f64, bool, bool) = delayed_env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local m = s.mobs[2] and s.mobs[2].ent
+                return GetTime(), m ~= nil and m:IsValid(), m ~= nil and m.components.combat:InCooldown()
+                "#,
+            )
+            .call(&delayed_env.state)
+            .unwrap();
+        assert!(
+            delayed_t > 0.5 && delayed_t < 8.0,
+            "delayed spawn must execute inside the initial 8s cooldown window, got t={delayed_t}"
+        );
+        assert!(delayed_spawned, "delayed mushgnome must spawn at tick 30");
+        assert!(
+            !delayed_in_cd,
+            "delayed mob spawned while GetTime() < min_attack_period must still start hot"
+        );
+
+        // Step cold_env up to 75 decision steps (~5.0s, well under the old 8.0s lockout) and
         // confirm the Mushgnome executes its 12-spore spin attack and spawns >= 10 spore_moons.
         let mut saw_spore_ring = false;
-        for _ in 0..60 {
+        let mut tracked_spore_guid = None;
+        for _ in 0..75 {
             cold_env.step(NativeAction::default()).unwrap();
             let spores: Vec<_> = cold_env
                 .view()
@@ -4474,16 +4542,28 @@ mod tests {
                         sp.effect_radius
                     );
                 }
-                break;
+            }
+            if saw_spore_ring {
+                if let Some(idle_sp) = spores.iter().find(|sp| sp.anim == "idle_flight_loop") {
+                    assert!(
+                        !idle_sp.attacking,
+                        "idle spore_moon must not be flagged attacking before proximity arming"
+                    );
+                    tracked_spore_guid = Some(idle_sp.guid);
+                    break;
+                }
             }
         }
         assert!(
             saw_spore_ring,
             "hot hostile mushgnome must spray >= 10 spore_moons within 4s (not locked out for 8s)"
         );
+        let tracked_guid = tracked_spore_guid.expect("expected an idle_flight_loop spore_moon");
 
-        // Move Wilson right onto a spore_moon and verify its 3.0u hazard circle zeroes web8,
-        // it arms (rumble -> attacking=true), detonates (pop), and damages Wilson.
+        // Move Wilson right onto the tracked spore_moon and verify (F-004):
+        // 1. Standing inside its 3.0u blast circle zeroes web8 hazard clearance.
+        // 2. It transitions through `rumble` (attacking=true) STRICTLY BEFORE damage lands.
+        // 3. It transitions through `explode` (attacking=true) and damages Wilson.
         let hp_before = cold_env.view().player.hp;
         cold_env
             .sim
@@ -4491,35 +4571,46 @@ mod tests {
             .lua()
             .load(
                 r#"
-                for _, e in pairs(Ents) do
-                    if e:IsValid() and e.prefab == "spore_moon" then
-                        local x, y, z = e.Transform:GetWorldPosition()
-                        ThePlayer.Transform:SetPosition(x + 0.5, y, z)
-                        break
-                    end
-                end
+                local sg = ...
+                local e = Ents[sg]
+                assert(e ~= nil and e:IsValid(), "tracked spore_moon must remain valid")
+                local x, y, z = e.Transform:GetWorldPosition()
+                ThePlayer.Transform:SetPosition(x + 0.5, y, z)
                 "#,
             )
-            .exec()
+            .call::<()>(tracked_guid.0)
             .unwrap();
         let mut saw_zero_hazard_clearance = false;
-        let mut saw_arming_attacking = false;
+        let mut saw_rumble_before_damage = false;
+        let mut saw_explode_attacking = false;
         let mut took_spore_damage = false;
         for _ in 0..45 {
             cold_env.step(NativeAction::default()).unwrap();
             if cold_env.view().env.web8.iter().all(|&r| r == 0.0) {
                 saw_zero_hazard_clearance = true;
             }
-            if cold_env
+            let damaged_now = cold_env.view().player.hp < hp_before - 0.1;
+            if let Some(sp) = cold_env
                 .view()
                 .entities
                 .iter()
-                .any(|e| e.prefab == "spore_moon" && e.attacking)
+                .find(|e| e.guid == tracked_guid)
             {
-                saw_arming_attacking = true;
+                if sp.anim == "rumble" && sp.attacking && !damaged_now && !took_spore_damage {
+                    saw_rumble_before_damage = true;
+                }
+                if sp.anim == "explode" && sp.attacking {
+                    saw_explode_attacking = true;
+                }
             }
-            if cold_env.view().player.hp < hp_before - 0.1 {
+            if damaged_now {
                 took_spore_damage = true;
+            }
+            if saw_zero_hazard_clearance
+                && saw_rumble_before_damage
+                && saw_explode_attacking
+                && took_spore_damage
+            {
                 break;
             }
         }
@@ -4528,13 +4619,88 @@ mod tests {
             "standing inside a spore_moon's 3.0u blast circle must zero web8 hazard clearance"
         );
         assert!(
-            saw_arming_attacking,
-            "arming/exploding spore_moon must advertise attacking=true in actor view"
+            saw_rumble_before_damage,
+            "tracked spore_moon must advertise anim=rumble & attacking=true strictly before damage lands"
+        );
+        assert!(
+            saw_explode_attacking,
+            "tracked spore_moon must advertise anim=explode & attacking=true during detonation"
         );
         assert!(
             took_spore_damage,
             "proximate spore_moon must detonate and damage Wilson (hp stayed {hp_before})"
         );
+
+        // F-001: Den-spawned spiders on a fresh cold Episode 0 night seed must start hot
+        // (matching warm-reset spiders after advancing Lua GetTime() > 3.0s).
+        let Some(surf_base) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let mut den_cfg = surf_base.options.clone();
+        den_cfg.shard = Some("overworld".into());
+        den_cfg.scenario_mix = Some(vec!["ow_s1_spider_den_t1".into()]);
+        let surf_assets = RealLuaAssets::new(den_cfg, surf_base.scripts.clone()).unwrap();
+        let mut den_env = RealLuaEnv::new(surf_assets, 0).unwrap();
+        let mut night_seed = None;
+        for seed in 1u64..40 {
+            den_env.reset(Some(seed)).unwrap();
+            let is_night: bool = den_env
+                .sim
+                .host()
+                .lua()
+                .load("return TheWorld.state.phase == 'night'")
+                .eval()
+                .unwrap();
+            if is_night {
+                night_seed = Some(seed);
+                break;
+            }
+        }
+        let night_seed = night_seed.expect("expected a night OwS1SpiderDenT1 seed");
+
+        let mut cold_den_cfg = den_env.assets.options.clone();
+        cold_den_cfg.seed = night_seed;
+        let cold_den_assets =
+            RealLuaAssets::new(cold_den_cfg, den_env.assets.scripts.clone()).unwrap();
+        let mut cold_den_env = RealLuaEnv::new(cold_den_assets, 0).unwrap();
+
+        // Advance warm `den_env` past spider's 3s attack period before resetting to `night_seed`.
+        for _ in 0..55 {
+            den_env.step(NativeAction::default()).unwrap();
+        }
+        den_env.reset(Some(night_seed)).unwrap();
+
+        for (label, cur) in [("cold_den_ep0", &mut cold_den_env), ("warm_den_reset", &mut den_env)] {
+            let (child_count, any_in_cd): (u32, bool) = cur
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local count, in_cd = 0, false
+                    for _, row in ipairs(s.mobs) do
+                        if row.from_den_child and row.ent:IsValid() then
+                            count = count + 1
+                            if row.ent.components.combat and row.ent.components.combat:InCooldown() then
+                                in_cd = true
+                            end
+                        end
+                    end
+                    return count, in_cd
+                    "#,
+                )
+                .call(&cur.state)
+                .unwrap();
+            assert!(
+                child_count > 0,
+                "{label}: night T1 den must release spiders on spawn"
+            );
+            assert!(
+                !any_in_cd,
+                "{label}: every den-spawned spider must start hot (InCooldown == false)"
+            );
+        }
     }
 
     #[test]

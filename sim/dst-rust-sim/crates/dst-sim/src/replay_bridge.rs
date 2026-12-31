@@ -554,7 +554,7 @@ pub fn capture_frame(
                 && Some(r.guid) != player_guid
                 && inlimbo_tag.is_none_or(|t| !r.tags.contains(t))
                 && classified_tag.is_none_or(|t| !r.tags.contains(t))
-                && fx_tag.is_none_or(|t| !r.tags.contains(t))
+                && (fx_tag.is_none_or(|t| !r.tags.contains(t)) || r.prefab == "sporecloud")
                 && decor_tag.is_none_or(|t| !r.tags.contains(t))
         })
         .map(|r| r.guid)
