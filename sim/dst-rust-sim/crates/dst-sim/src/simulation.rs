@@ -332,6 +332,7 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     ("mushrooms", &[("red_cap_cooked", 0xff, 30.0, 3), ("blue_cap_cooked", 0xff, 30.0, 3), ("green_cap_cooked", 0xff, 30.0, 3)]),
     ("cave_banana", &[("idle", 0xff, 30.0, 4), ("cooked", 0xff, 30.0, 4)]),
     ("worm_light", &[("idle", 0xff, 30.0, 4)]),
+    ("worm_light_lesser", &[("idle", 0xff, 30.0, 4)]),
     ("slurper_pelt", &[("idle", 0xff, 30.0, 4)]),
     ("manrabbit_tail", &[("idle", 0xff, 30.0, 4)]),
     ("coontail", &[("idle", 0xff, 30.0, 1)]),
@@ -2802,6 +2803,48 @@ mod tests {
                     local alias = ...
                     assert(Prefabs[alias] == nil, alias .. " must be unloaded before cold-load check")
                     assert(Prefabs["explode_small"] == nil, "explode_small must be unloaded before cold-load check")
+                    local ok_exists = PrefabExists(alias)
+                    local ent = SpawnPrefab(alias)
+                    return ok_exists, ent ~= nil and ent:IsValid()
+                    "#,
+                )
+                .call(alias)
+                .unwrap_or_else(|e| panic!("cold-load check for {alias} failed: {e}"));
+            assert!(exists, "{alias} must resolve via PREFAB_FILE_ALIASES on cold load");
+            assert!(spawned, "SpawnPrefab({alias}) must return a valid entity on cold load");
+        }
+
+        // Independently verify every added wormlight.lua alias cold-loads in a fresh VM
+        // (before anything else has populated Prefabs["wormlight"]).
+        for alias in [
+            "wormlight_lesser",
+            "wormlight_light",
+            "wormlight_light_lesser",
+            "wormlight_light_greater",
+            "wormlight_light_fx",
+            "wormlight_light_fx_lesser",
+            "wormlight_light_fx_greater",
+        ] {
+            let fresh_cfg = SimConfig {
+                world: WorldInput::EmptyFlat {
+                    shard: ShardKind::Caves,
+                    width: 16,
+                    height: 16,
+                    default_tile: dst_world::world_tiles::CAVE,
+                },
+                seed: 91,
+                ..SimConfig::default()
+            };
+            let fresh_sim = Simulation::new(fresh_cfg, Arc::clone(&scripts), Arc::clone(&anims))
+                .expect("boot fresh sim for wormlight cold-load alias check");
+            let (exists, spawned): (bool, bool) = fresh_sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local alias = ...
+                    assert(Prefabs[alias] == nil, alias .. " must be unloaded before cold-load check")
+                    assert(Prefabs["wormlight"] == nil, "wormlight must be unloaded before cold-load check")
                     local ok_exists = PrefabExists(alias)
                     local ent = SpawnPrefab(alias)
                     return ok_exists, ent ~= nil and ent:IsValid()
