@@ -15,6 +15,7 @@
     <a href="#architecture">Architecture</a> ·
     <a href="#mapunet-v3--fog-of-war-oracle">MapUNet v3</a> ·
     <a href="#headless-rust-simulator--native-rl">Rust Sim &amp; RL</a> ·
+    <a href="#replay-engine--training-monitor">Replay &amp; Monitor</a> ·
     <a href="#quick-start">Quick Start</a> ·
     <a href="#mcp-tools">MCP Tools</a> ·
     <a href="#repository--docs">Docs</a>
@@ -88,10 +89,10 @@ A 10-crate offline Rust workspace (+ vendored patched LuaJIT 2.1 `LJ_MAX_UPVAL=1
 
 | Component | Verified Specification & Measurements |
 | :--- | :--- |
-| **Live Parity (`G1–G5`)** | Tick-exact match vs. Build `768999` dedicated server: Overworld survival, Spider combat, Live saves (`13.6k` / `10.3k` ents), Ancient Guardian leap/pillar stun (`FastDst` & `Bullet3`), and Caves arenas. `122` hydrated prefabs + `12` child FX. |
-| **Throughput** | **`24,757 sps`** real-Lua multi-process zero-copy SHM (`48` envs / `12` workers, Apple M5 Max); **`1,059 sps`** end-to-end CUDA-Graph PPO on WSL2 RTX 3070 + i9-9900K (`19.4s` 56-lane `val.bin` eval). |
-| **Native RL (`dst_native_v1.2`)** | `9` GUID-addressed native verbs (`NONE`, `WORLD_PRIMARY/SECONDARY`, `INV_EQUIP/USE/DROP`, `INV_APPLY_INV/WORLD`, `CRAFT`), `34u` zero-cheat `ZeroCheatView`, `5` planner directives (`FightClear`, `TargetMobs`, `StandGround`, `EvadeEscape`, `ForageSurvive`), Actor-Side Risk Advisor, asymmetric privileged `HL-Gauss` critic, Wilson Torch Toss. |
-| **Curriculum & Progress** | `55` scenarios (`29` Overworld + `22` Caves + `4` base; `T0_BARE`–`T4_RUINS` randomized kits). Stage A Overworld (`ow_v1_1_stage_a`, `4M` steps on RTX 3070): **`82.1%`** held-out `val.bin` win rate. Live pure-Lua `combat_v2 r8` (Adapter `0.29.0`): **`83.8%`** Surface `CORE53`, **`85.1%`** Caves `ALL42`, **`9/11`** live Steam Surface wins. |
+| **Live Parity (`G1–G5`)** | Tick-exact match vs. Build `768999` dedicated server: Overworld survival, Spider combat, Live saves (`13.6k` / `10.3k` ents), Ancient Guardian leap/pillar stun (`FastDst` & `Bullet3`), and Caves arenas. `122` hydrated prefabs + `12` child FX; hot-spawned mobs matching live server uptime. |
+| **Throughput** | **`24,757 sps`** real-Lua multi-process zero-copy SHM (`48` envs / `12` workers, Apple M5 Max); **`1,059–1,444 sps`** end-to-end CUDA-Graph PPO on WSL2 RTX 3070 + i9-9900K (`19.4s` 56-lane `val.bin` eval). |
+| **Native RL (`dst_native_v1.2`)** | `9` GUID-addressed native verbs (`NONE`, `WORLD_PRIMARY/SECONDARY`, `INV_EQUIP/USE/DROP`, `INV_APPLY_INV/WORLD`, `CRAFT`), `34u` zero-cheat `ZeroCheatView` (incl. `spore_moon` hazard radius & arming cues), `5` planner directives (`FightClear`, `TargetMobs`, `StandGround`, `EvadeEscape`, `ForageSurvive`), Actor-Side Risk Advisor, asymmetric privileged `HL-Gauss` critic, Wilson Torch Toss (`wilson_torch_7`), portable-light recovery gate. |
+| **Curriculum & Progress** | `55` scenarios (`29` Overworld + `22` Caves + `4` base; `T0_BARE`–`T4_RUINS` randomized kits, `train/val/test` arena banks). Held-out `val.bin` Stage A on RTX 3070: **`100.0%`** Caves (`cv_v1_2_stage_a`, `1.73` hits, `7/11` tiers) and **`83.9%`** Overworld (`ow_v1_2_stage_a`, `5/14` tiers); Caves Full (`cv_v1_2_full`) active. Live pure-Lua `combat_v2 r8`: **`83.8%`** Surface `CORE53`, **`85.1%`** Caves `ALL42`, **`9/11`** live Steam Surface wins. |
 
 ### Ancient Guardian Combat RL (`GRU-256`)
 
@@ -112,11 +113,35 @@ python -m sim.train.eval --agent .local/hf_models/combat_rl/ancient_guardian/gru
 
 ---
 
-## Visual Replay & Telemetry Tooling
+## Replay Engine & Training Monitor
 
-- **`dst-viewer` (`:8770`):** Zero-dependency HTML5 Canvas replay & diff viewer with pure-Rust KTEX turf/icon extraction (`npm run viewer:extract-assets`), 9-verb policy compass, clearance/light/web rays, Risk Advisor sparklines, and checkpoint-vs-checkpoint split diffs.
-- **`sim/train_monitor` (`:8780` UI / `:8781` token ingest):** Cross-host training hub (Mac / WSL2 / Colab via Tailscale Funnel) pairing **MLflow 3.x** + SQLite WAL with a FastAPI + `uPlot` SPA, 55-scenario Behavior Runner heatmaps, commit markers, and embedded `dst-viewer`.
-- **OBS Expedition Recording & Replay:** `npm run record` captures passive 20 Hz human/AI state + spoken sync markers to `.local/human-demos/`; drop recordings into [scripts/replay.html](scripts/replay.html) or render chaptered highlight cuts with [scripts/reel/README.md](scripts/reel/README.md).
+### HTML5 Tactical Replay & Diff Engine (`dst-viewer`)
+
+Zero-dependency Rust + HTML5 Canvas replay viewer reading binary `DSTRPL01` v2 streams and paired `.rl.jsonl` telemetry (`35µs` random-access tick seek). Runs standalone with crisp tactical vector fallback or real local Steam KTEX textures (`npm run viewer:extract-assets`).
+
+<div align="center">
+  <img src="docs/media/dst-viewer-replay.png" alt="dst-viewer HTML5 replay of Wilson dodging Damaged Rook, Bishop, and Knight around a dropped lantern in the Caves Ruins" width="100%" /><br />
+  <sub><code>cv_ruins_clockwork_chasm</code> (Caves Ruins): Wilson dodging a charging Damaged Rook hitbox around a dropped lantern, with 8-ray clearance/light/web sensors, 9-verb policy compass, vitals/inventory HUD, and reward/value/entropy sparklines.</sub>
+</div>
+
+### Multi-Host Training Hub & 55-Scenario Scorecard (`sim/train_monitor`)
+
+Cross-host RL telemetry hub (Mac / WSL2 / Colab via token-authenticated Tailscale Funnel ingest on `:8781`, UI on `:8780`) backed by **MLflow 3.x** + SQLite WAL, `uPlot` multi-run learning curves, per-scenario PFSP tier scorecards, checkpoint-vs-checkpoint split diffs, and embedded `dst-viewer` on-demand recording.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/media/train-monitor-dashboard.png" alt="dst-mcp Training Monitor — multi-run fleet cards, validation curves to 100%, PPO losses, KL/entropy, and throughput timers" width="100%" /><br />
+      <strong>Fleet &amp; Curves</strong> — <code>cv_v1_2_stage_a</code> hitting <code>100.0%</code> held-out <code>val.bin</code> win rate alongside PPO losses, KL/entropy, and split timers
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/media/train-monitor-scorecard.png" alt="dst-mcp Training Monitor — 55-Scenario Scorecard with verb census, standoff check, and per-scenario tier pass/fail matrix" width="100%" /><br />
+      <strong>55-Scenario Scorecard</strong> — Verb census, standoff audit, PFSP weights, tier gates, and one-click replay recording
+    </td>
+  </tr>
+</table>
+
+- **OBS Expedition Recording:** `npm run record` captures passive 20 Hz human/AI state + spoken sync markers to `.local/human-demos/`; drop recordings into [scripts/replay.html](scripts/replay.html) or render chaptered highlight cuts with [scripts/reel/README.md](scripts/reel/README.md).
 
 ---
 
@@ -160,22 +185,30 @@ npm run call -- dst_play_start '{"until_day":8}'
 
 </details>
 
-### 2. Headless Rust Simulator, Viewer & Tests
+### 2. Headless Rust Simulator, PPO Trainer, Monitor & Replay Viewer
 
 ```sh
 # Node.js + Lua bridge test suite (reads scripts/json.lua in-memory from local DST install)
 npm test
 
-# Headless Rust simulator (offline workspace tests + zero-cheat truth gate)
+# Headless Rust simulator (offline workspace tests + $0 adversarial zero-cheat truth gate)
 cd sim/dst-rust-sim
 cargo test --workspace --offline
 cargo build --release -p dst-viewer -p dst-rl -p dst-sim --offline
 ./target/release/dst-sim-cli truth-gate
 
-# Extract local Steam textures into .local/textures/ and open the HTML5 replay viewer
+# Train a dst_native_v1.2 policy (CUDA / MPS / CPU; pairs with pueue for multi-run queues)
 cd ../..
-npm run viewer:extract-assets
-sim/dst-rust-sim/target/release/dst-viewer serve --dir .local/native_train/operator_replays --assets-dir .local/textures --port 8770
+.local/venv/bin/python -m sim.native_train.ppo \
+  --shard caves --stage stage_a --total-steps 4000000 \
+  --num-envs 48 --num-workers 12 --compile --grad-accum-steps 2 \
+  --out-dir .local/native_train/cv_v1_2_stage_a
+
+# Launch the MLflow + uPlot training monitor (:8780 UI / :8781 ingest)
+.local/venv/bin/python -m sim.train_monitor.server --port 8780
+
+# Open the HTML5 replay & diff viewer (:8770; add --assets-dir .local/textures after viewer:extract-assets)
+sim/dst-rust-sim/target/release/dst-viewer serve --dir .local/native_train/operator_replays --port 8770
 ```
 
 ---
