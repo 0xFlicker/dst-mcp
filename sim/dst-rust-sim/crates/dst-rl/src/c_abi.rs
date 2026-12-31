@@ -50,7 +50,7 @@ use crate::RlError;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DstPoolObsSpec {
-    /// Numeric schema revision (`2` = `"dst_native_v1.1"`).
+    /// Numeric schema revision (`3` = `"dst_native_v1.2"`).
     pub schema_version: u32,
     pub move_actions: u32,
     pub verb_actions: u32,
@@ -69,7 +69,7 @@ pub struct DstPoolObsSpec {
 impl DstPoolObsSpec {
     pub const fn native_v1() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             move_actions: NATIVE_V1_MOVE_ACTIONS as u32,
             verb_actions: NATIVE_V1_VERB_ACTIONS as u32,
             self_dim: NATIVE_V1_SELF_DIM as u32,
@@ -92,12 +92,12 @@ const _: () = {
     assert!(size_of::<NativeAction>() == 4);
     assert!(align_of::<NativeAction>() == 1);
     let spec = DstPoolObsSpec::native_v1();
-    assert!(spec.schema_version == 2);
+    assert!(spec.schema_version == 3);
     assert!(spec.move_actions == 9);
     assert!(spec.verb_actions == 9);
-    assert!(spec.self_dim == 74);
+    assert!(spec.self_dim == 75);
     assert!(spec.ent_feat_dim == 33);
-    assert!(spec.flat_obs_dim == 2346);
+    assert!(spec.flat_obs_dim == 2347);
     assert!(spec.flat_id_dim == 120);
     assert!(spec.flat_mask_dim == 2250);
 };
@@ -154,6 +154,7 @@ pub struct PoolOptions {
     pub shard: Option<String>,
     pub scenario_mix: Option<Vec<String>>,
     pub lane_scenarios: Option<Vec<String>>,
+    pub torch_toss_skill: Option<bool>,
 }
 
 impl PoolOptions {
@@ -183,7 +184,8 @@ impl PoolOptions {
                 || self.arena_bank_path.is_some()
                 || self.shard.is_some()
                 || self.scenario_mix.is_some()
-                || self.lane_scenarios.is_some())
+                || self.lane_scenarios.is_some()
+                || self.torch_toss_skill.is_some())
         {
             return Err(RlError::Pool(
                 "worker, asset and scenario bank options require real_lua".into(),
@@ -802,7 +804,7 @@ pub unsafe extern "C" fn dst_pool_step_with_next_seeds(
     .unwrap_or(-1)
 }
 
-/// Returns a read-only pointer to the contiguous `[num_envs, 2346]` float32 observation buffer.
+/// Returns a read-only pointer to the contiguous `[num_envs, 2347]` float32 observation buffer.
 /// Valid until [`dst_pool_destroy`] (do not read concurrently with `dst_pool_step`/`dst_pool_reset`).
 ///
 /// # Safety

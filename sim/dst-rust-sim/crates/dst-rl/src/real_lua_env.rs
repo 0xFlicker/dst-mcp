@@ -1004,6 +1004,7 @@ impl EpisodePlan {
         t.set("dim_flower_tick", self.dim_flower_tick)?;
         t.set("evade_mode", self.mode == TaskMode::EvadeEscape)?;
         t.set("target_mode", self.mode == TaskMode::TargetMobs)?;
+        t.set("torch_toss_skill", self.torch_toss_skill)?;
         t.set(
             "aggressive",
             matches!(
@@ -1213,10 +1214,12 @@ const SCORE_LUA: &str = r#"
 local score = {}
 local urgent = { twigs=true, cutgrass=true, pigskin=true, meat=true, lightbulb=true }
 local valuable = {
-    lantern=true, footballhat=true, minerhat=true, molehat=true, ruinshat=true,
+    footballhat=true, minerhat=true, molehat=true, ruinshat=true,
     cane=true, yellowamulet=true, panflute=true, hambat=true, ruins_bat=true,
     tentaclespike=true, eyebrellahat=true,
 }
+local portable_light = { lantern=true, torch=true }
+local fuel_waste = { lightbulb=true }
 function score.begin(w, plan, wild)
     local pending = 0
     for _, spec in ipairs(plan.mobs) do
@@ -1224,7 +1227,7 @@ function score.begin(w, plan, wild)
     end
     local s = {
         plan=plan, player=w, wild=wild, mobs={}, by_id={}, loot={}, urgent=urgent,
-        owned={}, valuable_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
+        owned={}, valuable_owned={}, light_owned={}, fuel_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
         den_child_dmg=0, den_child_dmg_cap=0, den_child_kills=0, den_child_kills_cap=0,
@@ -1284,6 +1287,8 @@ function score.own(s, item)
     if s.owned[item.GUID] then return end
     s.owned[item.GUID] = true
     if valuable[item.prefab] then s.valuable_owned[item.GUID] = item end
+    if portable_light[item.prefab] then s.light_owned[item.GUID] = item end
+    if fuel_waste[item.prefab] then s.fuel_owned[item.GUID] = item end
     if item.components.fueled and not item._rl_fuel_hooked then
         item._rl_fuel_hooked = true
         local f = item.components.fueled
@@ -1389,8 +1394,12 @@ function score.listen(s)
     end)
     listen("dropitem", function(_, data)
         -- A full inventory can drop unaccepted loot. It remains collectible.
+        -- Stack-split single drops spawn a new entity GUID, so track owned lightbulb drops too.
         if data and data.item and not s.loot[data.item.GUID] then
             s.owned[data.item.GUID] = true
+            if fuel_waste[data.item.prefab] then
+                s.fuel_owned[data.item.GUID] = data.item
+            end
         end
     end)
     listen("picksomething", function() s.forage = s.forage + 1 end)
@@ -1414,22 +1423,53 @@ function score.outcome(s)
     local health = s.player.components.health
     local dead = not health or health:IsDead() or s.player:HasTag("playerghost")
     local hp = health and health.currenthealth or 0
-    local abandoned, recoverable = 0, 0
+    local mid_abandoned_pen, end_abandoned_pen, recoverable = 0, 0, 0
     local inv = s.player.components.inventory
+    local px, _, pz = s.player.Transform:GetWorldPosition()
     for guid, item in pairs(s.valuable_owned) do
         if item:IsValid() and item.components.inventoryitem then
             if not owned_by(item, s.player) then
-                abandoned = abandoned + 1
+                mid_abandoned_pen = mid_abandoned_pen + 0.25
+                end_abandoned_pen = end_abandoned_pen + 1.0
                 if has_room_for(inv, item) then recoverable = recoverable + 1 end
             end
         else
             s.valuable_owned[guid] = nil
         end
     end
-    local pf_penalty = 2.5 * s.pf_immune + 1.5 * s.pf_waste + 0.15 * s.pf_escape
+    -- Portable lights (lantern, torch): zero mid-fight penalty so Wilson can freely set down a
+    -- lantern or toss a torch to fight; picking it back up gates Victory, and leaving it far away
+    -- (> 4u) at episode end incurs a distance-scaled terminal penalty up to 1.0.
+    for guid, item in pairs(s.light_owned) do
+        if item:IsValid() and item.components.inventoryitem then
+            if not owned_by(item, s.player) then
+                if has_room_for(inv, item) then recoverable = recoverable + 1 end
+                local ix, _, iz = item.Transform:GetWorldPosition()
+                local dist = math.sqrt((ix - px) * (ix - px) + (iz - pz) * (iz - pz))
+                if dist > 4.0 then
+                    end_abandoned_pen = end_abandoned_pen + math.min(1.0, (dist - 4.0) / 8.0)
+                end
+            end
+        else
+            s.light_owned[guid] = nil
+        end
+    end
+    -- Discourage dropping owned fuel lightbulbs on the floor as disposable mini-lights instead of
+    -- using a lantern/torch (consuming as fuel invalidates the entity and clears the penalty).
+    for guid, item in pairs(s.fuel_owned) do
+        if item:IsValid() and item.components.inventoryitem then
+            if not owned_by(item, s.player) then
+                mid_abandoned_pen = mid_abandoned_pen + 0.25
+                end_abandoned_pen = end_abandoned_pen + 0.5
+            end
+        else
+            s.fuel_owned[guid] = nil
+        end
+    end
+    local misc_penalty = 0.50 * s.bystander_hits + 2.5 * s.pf_immune + 1.5 * s.pf_waste + 0.15 * s.pf_escape
     return dead, victory, s.damage, s.kills, s.hurt, s.healed, s.hits,
-           s.forage, s.crafts, s.fuels, remaining, s.bystander_hits,
-           pf_penalty, abandoned, recoverable, hp
+           s.forage, s.crafts, s.fuels, remaining, misc_penalty,
+           mid_abandoned_pen, end_abandoned_pen, recoverable, hp
 end
 
 -- The four native-trial worlds are already populated when recording starts.
@@ -1809,6 +1849,17 @@ local function setup(plan)
     c.hunger:SetCurrent(150)
     if c.temperature then c.temperature:SetTemperature(35) end
     if c.moisture then c.moisture:SetPercent(0) end
+    if c.skilltreeupdater then
+        c.skilltreeupdater:SetSilent(true)
+        c.skilltreeupdater:SetSkipValidation(true)
+        local want_toss = (plan.torch_toss_skill == true)
+        local has_toss = c.skilltreeupdater:IsActivated("wilson_torch_7") == true
+        if want_toss and not has_toss then
+            c.skilltreeupdater:ActivateSkill("wilson_torch_7")
+        elseif not want_toss and has_toss then
+            c.skilltreeupdater:DeactivateSkill("wilson_torch_7")
+        end
+    end
     local s = score.begin(w, plan, plan.wild)
     s.last_nm_phase = nm_phase
     local function grant(spec, equip)
@@ -2031,10 +2082,10 @@ type Outcome = (
     u32,   // crafts
     u32,   // fuels
     usize, // remaining_loot
-    u32,   // bystander_hits
-    f32,   // pf_penalty
-    u32,   // abandoned_gear
-    u32,   // recoverable_abandoned_gear
+    f32,   // misc_penalty (bystander_hits + panflute penalties)
+    f32,   // mid_abandoned_pen (non-light valuables + dropped lightbulbs; 0 for dropped lights)
+    f32,   // end_abandoned_pen (terminal penalties incl. far-away dropped lights)
+    u32,   // recoverable_abandoned_gear (incl. dropped lantern/torch recovery gate)
     f32,   // current_hp
 );
 
@@ -2079,10 +2130,10 @@ impl Reward {
             forage,
             crafts,
             fuels,
-            loot,
-            bystander_hits,
-            pf_penalty,
-            abandoned,
+            remaining_loot,
+            misc_penalty,
+            mid_abandoned_pen,
+            end_abandoned_pen,
             recoverable_abandoned,
             _hp,
         ) = result;
@@ -2092,12 +2143,12 @@ impl Reward {
                 TaskMode::FightClear | TaskMode::TargetMobs => combat_done,
                 TaskMode::DefendOnly => combat_done && at_anchor,
                 TaskMode::EvadeEscape => escaped,
-                TaskMode::ForageSurvive => cfg.scavenging && loot == 0,
+                TaskMode::ForageSurvive => cfg.scavenging && remaining_loot == 0,
             };
         let abandoned_potential = if mode == TaskMode::EvadeEscape {
             0.0
         } else {
-            0.25 * abandoned as f32
+            mid_abandoned_pen
         };
         // Difference of bounded episode totals: no positive cycle for healing
         // after self-damage, re-killing a healed mob, dropping/picking owned
@@ -2108,8 +2159,7 @@ impl Reward {
             + 0.08 * forage.min(10) as f32
             + 0.15 * crafts.min(3) as f32
             + 0.10 * fuels.min(3) as f32
-            - 0.50 * bystander_hits as f32
-            - pf_penalty
+            - misc_penalty
             - abandoned_potential
             - self.dark_ticks as f32 * 0.002;
         let mut reward = score - self.cumulative - 0.001;
@@ -2119,8 +2169,8 @@ impl Reward {
             Some(TerminalOutcome::Death)
         } else if win {
             reward += 3.0 + (1.0 - hits as f32 / 4.0).max(0.0);
-            if mode != TaskMode::EvadeEscape && abandoned > 0 {
-                reward -= 1.0 * abandoned as f32;
+            if mode != TaskMode::EvadeEscape && end_abandoned_pen > 0.0 {
+                reward -= end_abandoned_pen;
             }
             Some(TerminalOutcome::Victory)
         } else if timed_out {
@@ -2129,8 +2179,8 @@ impl Reward {
             } else {
                 1.0
             };
-            if mode != TaskMode::EvadeEscape && abandoned > 0 {
-                reward -= 1.0 * abandoned as f32;
+            if mode != TaskMode::EvadeEscape && end_abandoned_pen > 0.0 {
+                reward -= end_abandoned_pen;
             }
             Some(if mode == TaskMode::ForageSurvive && !cfg.scavenging {
                 TerminalOutcome::Survived
@@ -2318,7 +2368,7 @@ impl RealLuaEnv {
         } else {
             self.assets.mix[pick(&mut rng, self.assets.mix.len())]
         };
-        let plan = EpisodePlan::sample(self.scenario, self.assets.shard, &mut rng);
+        let mut plan = EpisodePlan::sample(self.scenario, self.assets.shard, &mut rng);
         let latency = episode_latency(&self.assets.options, &mut rng);
         let base_angle = rng.next_f32() * std::f32::consts::TAU;
         let (mut world, avoid_layout) =
@@ -2365,6 +2415,11 @@ impl RealLuaEnv {
             hit_penalty_mult: plan.hit_penalty_mult,
             scavenging: plan.scavenging,
         };
+        plan.torch_toss_skill = self
+            .assets
+            .options
+            .torch_toss_skill
+            .unwrap_or_else(|| rng.gen_bool(0.5));
         let setup = plan.setup_table(
             self.sim.host().lua(),
             &world,
@@ -3240,6 +3295,300 @@ mod tests {
     }
 
     #[test]
+    fn lantern_drop_zero_midfight_penalty_far_end_penalty_and_lightbulb_waste() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::CvS1CaveSpiders];
+        let env = RealLuaEnv::new(assets, 0).unwrap();
+
+        // 1. Dropping owned lantern next to Wilson: 0 mid-fight penalty, 0 far-end penalty,
+        //    recoverable == 1 (part of victory gate).
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local l = inv:FindItem(function(i) return i.prefab == "lantern" end)
+                    or inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+                assert(l and l.prefab == "lantern")
+                inv:DropItem(l, true, true)
+                s._test_lantern = l
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let o_near: Outcome = env.outcome.call(&env.state).unwrap();
+        assert_eq!(o_near.12, 0.0, "dropping lantern must have 0 mid-fight penalty");
+        assert_eq!(o_near.13, 0.0, "lantern within 4u must have 0 end-of-fight distance penalty");
+        assert_eq!(o_near.14, 1, "dropped lantern must gate Victory recovery");
+
+        // 2. Moving lantern 12u away: still 0 mid-fight penalty, full 1.0 end-of-fight penalty!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local px, _, pz = s.player.Transform:GetWorldPosition()
+                s._test_lantern.Transform:SetPosition(px + 12.0, 0, pz)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let o_far: Outcome = env.outcome.call(&env.state).unwrap();
+        assert_eq!(o_far.12, 0.0, "far lantern still has 0 mid-fight penalty");
+        assert!((o_far.13 - 1.0).abs() < 1e-4, "lantern 12u away should incur 1.0 end penalty, got {}", o_far.13);
+        assert_eq!(o_far.14, 1);
+
+        // Recover lantern -> clears all light recovery state back to 0!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                assert(s.player.components.inventory:GiveItem(s._test_lantern))
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let o_rec: Outcome = env.outcome.call(&env.state).unwrap();
+        assert_eq!(o_rec.12, 0.0);
+        assert_eq!(o_rec.13, 0.0);
+        assert_eq!(o_rec.14, 0);
+
+        // 3. Stack-splitting and dropping an owned lightbulb incurs 0.25 mid + 0.5 end penalty,
+        //    and feeding/picking it back up clears the penalty cleanly.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local bulb = inv:FindItem(function(i) return i.prefab == "lightbulb" end)
+                if not bulb then
+                    bulb = SpawnPrefab("lightbulb")
+                    bulb.components.stackable:SetStackSize(2)
+                    assert(inv:GiveItem(bulb))
+                end
+                local dropped = inv:DropItem(bulb, false)
+                assert(dropped and dropped.prefab == "lightbulb")
+                s._test_bulb = dropped
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let o_bulb: Outcome = env.outcome.call(&env.state).unwrap();
+        assert!((o_bulb.12 - 0.25).abs() < 1e-4, "dropped owned lightbulb should incur 0.25 mid penalty, got {}", o_bulb.12);
+        assert!((o_bulb.13 - 0.5).abs() < 1e-4, "dropped owned lightbulb should incur 0.5 end penalty, got {}", o_bulb.13);
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                assert(s.player.components.inventory:GiveItem(s._test_bulb))
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let o_bulb_rec: Outcome = env.outcome.call(&env.state).unwrap();
+        assert_eq!(o_bulb_rec.12, 0.0);
+        assert_eq!(o_bulb_rec.13, 0.0);
+    }
+
+    #[test]
+    fn torch_toss_skill_input_mask_toss_and_recovery_gate() {
+        let Some(mut assets_off) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let a = Arc::get_mut(&mut assets_off).unwrap();
+            a.mix = vec![Scenario::OwS1SpiderZeroHit];
+            a.options.torch_toss_skill = Some(false);
+        }
+        let mut env = RealLuaEnv::new(assets_off, 0).unwrap();
+
+        // Equip a fresh torch with skill OFF -> self_obs[50] == 0.0 and inv_use_mask[0] == 0!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local t = SpawnPrefab("torch")
+                assert(inv:GiveItem(t))
+                inv:Equip(t)
+                assert(inv:GetEquippedItem(EQUIPSLOTS.HANDS) == t)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        env.step(NativeAction::default()).unwrap();
+        let mut obs = [0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = [0u32; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = [0u8; NATIVE_V1_FLAT_MASK_DIM];
+        let mut priv_obs = [0.0f32; PRIV_DIM];
+        env.encode(&mut obs, &mut ids, &mut masks, Some(&mut priv_obs))
+            .unwrap();
+        assert_eq!(obs[50], 0.0, "torch_toss_skill=false must set self_obs[50] = 0.0");
+        assert_eq!(
+            masks[crate::NATIVE_V1_MASK_INV_USE_OFFSET], 0,
+            "held torch must NOT have INV_USE TOSS when wilson_torch_7 is inactive"
+        );
+
+        // Now create env with torch_toss_skill = Some(true) and execute native INV_USE(0) TOSS!
+        let Some(mut assets_on) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let a = Arc::get_mut(&mut assets_on).unwrap();
+            a.mix = vec![Scenario::OwS1SpiderZeroHit];
+            a.options.torch_toss_skill = Some(true);
+        }
+        let mut env_on = RealLuaEnv::new(assets_on, 0).unwrap();
+        env_on
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local inv = s.player.components.inventory
+                local t = SpawnPrefab("torch")
+                assert(inv:GiveItem(t))
+                inv:Equip(t)
+                assert(inv:GetEquippedItem(EQUIPSLOTS.HANDS) == t)
+                s._test_torch = t
+            "#,
+            )
+            .call::<()>(&env_on.state)
+            .unwrap();
+        env_on.step(NativeAction::default()).unwrap();
+        env_on
+            .encode(&mut obs, &mut ids, &mut masks, Some(&mut priv_obs))
+            .unwrap();
+        assert_eq!(obs[50], 1.0, "torch_toss_skill=true must set self_obs[50] = 1.0");
+        assert_eq!(
+            masks[crate::NATIVE_V1_MASK_INV_USE_OFFSET], 1,
+            "held torch must expose INV_USE(0) TOSS when wilson_torch_7 is active"
+        );
+        assert_eq!(
+            env_on.view().masks.inv_use_actions[0].as_deref(),
+            Some("TOSS")
+        );
+
+        // Execute native INV_USE(0) TOSS and step until the tossed torch lands burning on the ground!
+        env_on
+            .step(NativeAction {
+                verb: crate::NativeVerb::InvUse as u8,
+                arg1: 0,
+                ..NativeAction::default()
+            })
+            .unwrap();
+        let mut landed = false;
+        for _ in 0..45 {
+            env_on.step(NativeAction::default()).unwrap();
+            let (is_ground, is_lit, can_pickup): (bool, bool, bool) = env_on
+                .sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    local t = s._test_torch
+                    local held = t.components.inventoryitem:IsHeld()
+                    local lit = t.fires ~= nil and #t.fires > 0
+                    local pickup = t.components.inventoryitem.canbepickedup == true
+                    return (not held), lit, pickup
+                "#,
+                )
+                .call(&env_on.state)
+                .unwrap();
+            if is_ground && is_lit && can_pickup {
+                landed = true;
+                break;
+            }
+        }
+        assert!(landed, "tossed torch must land burning and pickable on the ground");
+
+        // Zero mid-fight penalty while tossed torch is burning on ground; killing mob waits for recovery!
+        let o_tossed: Outcome = env_on.outcome.call(&env_on.state).unwrap();
+        assert_eq!(o_tossed.12, 0.0, "tossed torch must incur 0 mid-fight penalty");
+        assert_eq!(o_tossed.14, 1, "tossed torch must gate Victory until picked up");
+
+        env_on
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, row in ipairs(s.mobs) do
+                    if row.goal then row.ent.components.health:Kill() end
+                end
+            "#,
+            )
+            .call::<()>(&env_on.state)
+            .unwrap();
+        let (_, done_before_pickup) = env_on.step(NativeAction::default()).unwrap();
+        assert!(!done_before_pickup, "victory must wait until tossed torch is recovered");
+
+        // Recover tossed torch -> Victory!
+        env_on
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                assert(s.player.components.inventory:GiveItem(s._test_torch))
+            "#,
+            )
+            .call::<()>(&env_on.state)
+            .unwrap();
+        let (_, done_after_pickup) = env_on.step(NativeAction::default()).unwrap();
+        assert!(done_after_pickup);
+        assert_eq!(env_on.last_terminal_outcome(), Some(TerminalOutcome::Victory));
+
+        // Warm-reset toggling with torch_toss_skill=None exercises BOTH on and off cleanly on one VM.
+        let Some(mut assets_rand) = assets(ShardKind::Surface) else {
+            return;
+        };
+        {
+            let a = Arc::get_mut(&mut assets_rand).unwrap();
+            a.mix = vec![Scenario::OwS1SpiderZeroHit];
+            a.options.torch_toss_skill = None;
+        }
+        let mut env_rand = RealLuaEnv::new(assets_rand, 0).unwrap();
+        let (mut saw_on, mut saw_off) = (false, false);
+        for seed in 1u64..20 {
+            env_rand.reset(Some(seed)).unwrap();
+            env_rand
+                .encode(&mut obs, &mut ids, &mut masks, Some(&mut priv_obs))
+                .unwrap();
+            if obs[50] == 1.0 {
+                saw_on = true;
+            } else {
+                assert_eq!(obs[50], 0.0);
+                saw_off = true;
+            }
+            if saw_on && saw_off {
+                break;
+            }
+        }
+        assert!(
+            saw_on && saw_off,
+            "torch_toss_skill=None must randomize both ON and OFF across warm resets"
+        );
+    }
+
+    #[test]
     fn cold_and_warm_dark_starts_match_charlie_timer_and_strike_tick() {
         let Some(mut assets) = assets(ShardKind::Caves) else {
             return;
@@ -3415,7 +3764,7 @@ mod tests {
     #[test]
     fn score_never_pays_for_more_healing_than_loss() {
         let outcome = (
-            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0, 0.0, 0, 0, 150.0,
+            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0,
         );
         let mut reward = Reward::default();
         let (r, done) = reward.update(

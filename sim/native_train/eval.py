@@ -299,7 +299,7 @@ def run_standoff_probe(actor, *, lib_path=None):
     ids[:, 64] = klei_hash("idle_loop")
     obs[:, INV_END + 14] = 0  # no aggro
     obs[:, 46] = waypoint
-    obs[:, 50:74] = 1  # illuminated, uncluttered, no web
+    obs[:, SELF_END - 24:SELF_END] = 1  # illuminated, uncluttered, no web
     angles = (np.arange(9) - 1) * (np.pi / 4)
     velocity = (np.stack((np.cos(angles), np.sin(angles)), axis=1) * 6).astype(np.float32)
     velocity[0] = 0

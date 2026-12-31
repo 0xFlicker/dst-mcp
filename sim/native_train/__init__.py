@@ -5,8 +5,8 @@ From the repository root run `python -m sim.native_train.truth_gate`, then
 `python -m sim.native_train.ppo --help`. No game assets are bundled.
 """
 
-SCHEMA_VERSION = "dst_native_v1.1"
-OBS_SPEC = (2, 9, 9, 74, 32, 32, 32, 33, 24, 8, 2346, 120, 2250)
+SCHEMA_VERSION = "dst_native_v1.2"
+OBS_SPEC = (3, 9, 9, 75, 32, 32, 32, 33, 24, 8, 2347, 120, 2250)
 MOVES, VERBS = OBS_SPEC[1:3]
 SELF_DIM, INV_SLOTS, INV_FEAT, ENT_SLOTS, ENT_FEAT, REC_SLOTS, REC_FEAT = OBS_SPEC[3:10]
 OBS, IDS, MASKS = OBS_SPEC[-3:]

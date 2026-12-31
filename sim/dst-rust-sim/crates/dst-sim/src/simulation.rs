@@ -213,7 +213,7 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
             ("f10", 0xff, 30.0, 4),
         ],
     ),
-    ("torch", &[("idle", 0xff, 30.0, 2)]),
+    ("torch", &[("idle", 0xff, 30.0, 2), ("spin_loop", 0xff, 30.0, 12), ("land", 0xff, 30.0, 10)]),
     ("bulb", &[("idle", 0xff, 30.0, 4)]),
     ("pickaxe", &[("idle", 0xff, 30.0, 2)]),
     ("campfire", &[("idle", 0xff, 30.0, 4), ("dead", 0xff, 30.0, 2)]),

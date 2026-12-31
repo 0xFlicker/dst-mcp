@@ -344,6 +344,7 @@ function rpc.use_item(pg, act_name, iguid)
         end
     elseif p.components.locomotor then
         local eligible = false
+        local action_pos = nil
         if act == ACTIONS.EAT then
             eligible = item.components.edible ~= nil
                 and p.components.eater ~= nil
@@ -358,6 +359,39 @@ function rpc.use_item(pg, act_name, iguid)
                 or item.components.simplebook ~= nil
         elseif act == ACTIONS.CASTSPELL then
             eligible = item.components.spellcaster ~= nil
+        elseif act == ACTIONS.TOSS then
+            local eq = item.components.equippable
+            local stu = p.components.skilltreeupdater
+            local fueled = item.components.fueled
+            local can_toss = eq ~= nil
+                and eq:IsEquipped()
+                and eq.equipslot == EQUIPSLOTS.HANDS
+                and not eq:ShouldPreventUnequipping()
+                and item:HasTag("torch")
+                and item:HasTag("special_action_toss")
+                and item.components.complexprojectile ~= nil
+                and (fueled == nil or not fueled:IsEmpty())
+                and stu ~= nil
+                and stu.IsActivated ~= nil
+                and stu:IsActivated("wilson_torch_7") == true
+            if can_toss then
+                local px, _, pz = p.Transform:GetWorldPosition()
+                local rot = (p.Transform:GetRotation() or 0) * DEGREES
+                local tx, tz = px + 1.5 * math.cos(rot), pz - 1.5 * math.sin(rot)
+                local map = TheWorld and TheWorld.Map
+                if map ~= nil then
+                    if map:IsPassableAtPoint(tx, 0, tz) then
+                        action_pos = Vector3(tx, 0, tz)
+                        eligible = true
+                    elseif map:IsPassableAtPoint(px, 0, pz) then
+                        action_pos = Vector3(px, 0, pz)
+                        eligible = true
+                    end
+                else
+                    action_pos = Vector3(tx, 0, tz)
+                    eligible = true
+                end
+            end
         elseif act == ACTIONS.TURNON or act == ACTIONS.TURNOFF then
             -- Build 768999 `componentactions.lua:2768-2781`: held equippable machines
             -- (e.g. lantern) MUST still be equipped at arrival time!
@@ -381,7 +415,7 @@ function rpc.use_item(pg, act_name, iguid)
                 or (item.components.useableitem ~= nil and item.components.useableitem:CanInteract(p))
         end
         if eligible then
-            local ba = BufferedAction(p, nil, act, item)
+            local ba = BufferedAction(p, nil, act, item, action_pos)
             p.components.locomotor:PushAction(ba, true)
         end
     end

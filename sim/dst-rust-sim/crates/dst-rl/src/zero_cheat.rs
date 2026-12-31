@@ -24,8 +24,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RlError;
 
-/// Canonical schema version for DST Native RL v1.1 (`TargetMobs` + per-entity `is_designated_target`).
-pub const NATIVE_V1_SCHEMA_VERSION: &str = "dst_native_v1.1";
+/// Canonical schema version for DST Native RL v1.2 (`TargetMobs` + `is_designated_target` + `has_torch_toss`).
+pub const NATIVE_V1_SCHEMA_VERSION: &str = "dst_native_v1.2";
 
 /// 9-way discrete movement: `0 = STOP`, `1..=8 = E, NE, N, NW, W, SW, S, SE`.
 pub const NATIVE_V1_MOVE_ACTIONS: usize = 9;
@@ -33,8 +33,8 @@ pub const NATIVE_V1_MOVE_ACTIONS: usize = 9;
 /// `InvEquip=3` from buffered `InvUse=4`).
 pub const NATIVE_V1_VERB_ACTIONS: usize = 9;
 
-/// Local survivor + world environment + 5-mode task conditioning + 20u `clr8`/`light8`/`web8`.
-pub const NATIVE_V1_SELF_DIM: usize = 74;
+/// Local survivor + world environment + 5-mode task conditioning + `has_torch_toss` + 20u `clr8`/`light8`/`web8`.
+pub const NATIVE_V1_SELF_DIM: usize = 75;
 /// Total inventory slots (`0=hands, 1=head, 2=body, 3..18=main 1..=15, 18..32=overflow 1..=14`).
 pub const NATIVE_V1_MAX_INV_SLOTS: usize = 32;
 /// Features per inventory slot.
@@ -48,7 +48,7 @@ pub const NATIVE_V1_MAX_REC_SLOTS: usize = 24;
 /// Features per recipe slot.
 pub const NATIVE_V1_REC_FEAT_DIM: usize = 8;
 
-/// Flat `f32` observation length: `74 + 32*32 + 32*33 + 24*8 = 2346`.
+/// Flat `f32` observation length: `75 + 32*32 + 32*33 + 24*8 = 2347`.
 pub const NATIVE_V1_FLAT_OBS_DIM: usize = NATIVE_V1_SELF_DIM
     + NATIVE_V1_MAX_INV_SLOTS * NATIVE_V1_INV_FEAT_DIM
     + NATIVE_V1_MAX_ENT_SLOTS * NATIVE_V1_ENT_FEAT_DIM
@@ -122,17 +122,17 @@ pub const NATIVE_V1_LIGHT_CUTOFF: f32 = 0.0;
 /// `simutil.lua:549` when in a sandstorm/moonstorm/miasma cloud without goggles (`F-004`).
 pub const SANDSTORM_VISION_RANGE_SQ: f32 = 25.0;
 
-// Compile-time assertions locking the exact `dst_native_v1.1` tensor dimensions.
+// Compile-time assertions locking the exact `dst_native_v1.2` tensor dimensions.
 const _: () = {
     assert!(NATIVE_V1_VERB_ACTIONS == 9);
-    assert!(NATIVE_V1_SELF_DIM == 74);
+    assert!(NATIVE_V1_SELF_DIM == 75);
     assert!(NATIVE_V1_ENT_FEAT_DIM == 33);
-    assert!(NATIVE_V1_FLAT_OBS_DIM == 2346);
+    assert!(NATIVE_V1_FLAT_OBS_DIM == 2347);
     assert!(NATIVE_V1_FLAT_ID_DIM == 120);
     assert!(NATIVE_V1_FLAT_MASK_DIM == 2250);
-    assert!(NATIVE_V1_OBS_INV_OFFSET == 74);
-    assert!(NATIVE_V1_OBS_ENT_OFFSET == 1098);
-    assert!(NATIVE_V1_OBS_REC_OFFSET == 2154);
+    assert!(NATIVE_V1_OBS_INV_OFFSET == 75);
+    assert!(NATIVE_V1_OBS_ENT_OFFSET == 1099);
+    assert!(NATIVE_V1_OBS_REC_OFFSET == 2155);
     assert!(NATIVE_V1_MASK_VERB_OFFSET == 9);
     assert!(NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET == 18);
     assert!(NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET == 50);
@@ -606,6 +606,9 @@ pub struct ClientPlayerSnap {
     /// `true` when survivor is carrying a heavy body item (`replica.inventory:IsHeavyLifting()`, `componentactions.lua:1694`, `F-060`).
     #[serde(default)]
     pub is_heavy_lifting: bool,
+    /// `true` when Wilson's Torch Toss skill (`wilson_torch_7`) is active (`self_obs[50]`).
+    #[serde(default)]
+    pub has_torch_toss: bool,
     /// Planner task mode & optional `(x, z)` waypoint (`self_obs[41..49]`).
     pub task: TaskConditioning,
 }
@@ -650,6 +653,7 @@ impl Default for ClientPlayerSnap {
             in_storm_without_vision: false,
             is_riding: false,
             is_heavy_lifting: false,
+            has_torch_toss: false,
             task: TaskConditioning::default(),
         }
     }
@@ -1606,10 +1610,15 @@ pub fn validate_native_masks(view: &ZeroCheatView) -> Result<(), RlError> {
             }
             if !matches!(
                 act,
-                "EAT" | "HEAL" | "PLAY" | "READ" | "CASTSPELL" | "TURNON" | "TURNOFF"
+                "EAT" | "HEAL" | "PLAY" | "READ" | "CASTSPELL" | "TURNON" | "TURNOFF" | "TOSS"
             ) {
                 return Err(RlError::InvalidArg(format!(
                     "inv_use_mask[{i}] carries unsupported or cross-verb action {act:?}"
+                )));
+            }
+            if act == "TOSS" && (i != 0 || !view.player.has_torch_toss || slot.prevent_unequipping) {
+                return Err(RlError::InvalidArg(format!(
+                    "inv_use_mask[{i}] TOSS requires equipped hands slot 0, has_torch_toss == true, and unequip allowed"
                 )));
             }
             if act == "EAT" && !slot.is_edible {
@@ -2045,10 +2054,11 @@ pub fn encode_native_v1_into(
     s[47] = wp_dx_norm;
     s[48] = wp_dz_norm;
     s[49] = wp_dist_norm;
+    s[50] = bool_f32(p.has_torch_toss);
     for k in 0..8 {
-        s[50 + k] = sanitize_f32(e.clr8[k]).clamp(0.0, NATIVE_V1_RAY_RANGE) / NATIVE_V1_RAY_RANGE;
-        s[58 + k] = sanitize_f32(e.light8[k]).clamp(0.0, 1.0);
-        s[66 + k] = sanitize_f32(e.web8[k]).clamp(0.0, 1.0);
+        s[51 + k] = sanitize_f32(e.clr8[k]).clamp(0.0, NATIVE_V1_RAY_RANGE) / NATIVE_V1_RAY_RANGE;
+        s[59 + k] = sanitize_f32(e.light8[k]).clamp(0.0, 1.0);
+        s[67 + k] = sanitize_f32(e.web8[k]).clamp(0.0, 1.0);
     }
 
     // -------------------------------------------------------------------------
@@ -3030,7 +3040,7 @@ mod tests {
         view.entities.push(passive);
         view.entities.push(bystander);
         let enc = encode_native_v1(&view);
-        assert_eq!(enc.obs.len(), 2346);
+        assert_eq!(enc.obs.len(), 2347);
         assert_eq!(enc.obs[41..46], [0.0, 0.0, 0.0, 0.0, 1.0]);
         assert_eq!(enc.obs[46], 1.0);
         assert!((enc.obs[47] - 0.5).abs() < 1e-6);

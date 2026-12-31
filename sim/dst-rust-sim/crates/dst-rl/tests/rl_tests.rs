@@ -424,7 +424,7 @@ fn test_native_v1_engine_derived_inventory_task_mode_and_ent_features() {
     assert!(enc.masks.iter().all(|&b| b <= 1));
 
     // self_obs[29] = has_nightvision, [38] = spring, [40] = raining, [43] = EvadeEscape,
-    // [46..50] = waypoint (1.0, 0.5, -0.5, hypot(16,-16)/32), [50..74] = clr8/light8/web8!
+    // [46..50] = waypoint (1.0, 0.5, -0.5, hypot(16,-16)/32), [50] = has_torch_toss, [51..75] = clr8/light8/web8!
     assert_eq!(enc.obs[29], 1.0);
     assert_eq!(enc.obs[38], 1.0);
     assert_eq!(enc.obs[40], 1.0);
@@ -433,9 +433,10 @@ fn test_native_v1_engine_derived_inventory_task_mode_and_ent_features() {
     assert!((enc.obs[47] - 0.5).abs() < 1e-5);
     assert!((enc.obs[48] - (-0.5)).abs() < 1e-5);
     assert!((enc.obs[49] - (16.0f32.hypot(-16.0) / 32.0)).abs() < 1e-5);
-    assert!((enc.obs[50] - 1.0).abs() < 1e-5); // clr8[0]
-    assert!((enc.obs[58] - 0.5).abs() < 1e-5); // light8[0]
-    assert!((enc.obs[66] - 0.75).abs() < 1e-5); // web8[0]
+    assert_eq!(enc.obs[50], 0.0); // has_torch_toss
+    assert!((enc.obs[51] - 1.0).abs() < 1e-5); // clr8[0]
+    assert!((enc.obs[59] - 0.5).abs() < 1e-5); // light8[0]
+    assert!((enc.obs[67] - 0.75).abs() < 1e-5); // web8[0]
 
     let inv_row = |slot: usize| -> &[f32] {
         let off = NATIVE_V1_OBS_INV_OFFSET + slot * NATIVE_V1_INV_FEAT_DIM;
@@ -949,17 +950,17 @@ fn test_sim_pool_and_c_abi_lifecycle_all_scenarios() {
         let mut spec_uninit = MaybeUninit::<DstPoolObsSpec>::uninit();
         assert_eq!(dst_pool_obs_spec(spec_uninit.as_mut_ptr()), 0);
         let spec = spec_uninit.assume_init();
-        assert_eq!(spec.schema_version, 2);
+        assert_eq!(spec.schema_version, 3);
         assert_eq!(spec.move_actions, 9);
         assert_eq!(spec.verb_actions, 9);
-        assert_eq!(spec.self_dim, 74);
+        assert_eq!(spec.self_dim, 75);
         assert_eq!(spec.max_inv_slots, 32);
         assert_eq!(spec.inv_feat_dim, 32);
         assert_eq!(spec.max_ent_slots, 32);
         assert_eq!(spec.ent_feat_dim, 33);
         assert_eq!(spec.max_rec_slots, 24);
         assert_eq!(spec.rec_feat_dim, 8);
-        assert_eq!(spec.flat_obs_dim, 2346);
+        assert_eq!(spec.flat_obs_dim, 2347);
         assert_eq!(spec.flat_id_dim, 120);
         assert_eq!(spec.flat_mask_dim, 2250);
 
@@ -2760,7 +2761,7 @@ fn record_policy_protocol_and_replay_alignment() {
     for (i, obs) in lines[..2].iter().enumerate() {
         assert_eq!(obs["type"], "obs");
         assert_eq!(obs["tick"], 2 * i);
-        for (key, n) in [("obs", 2346), ("ids", 120), ("masks", 2250)] {
+        for (key, n) in [("obs", 2347), ("ids", 120), ("masks", 2250)] {
             assert_eq!(obs[key].as_array().unwrap().len(), n);
         }
     }

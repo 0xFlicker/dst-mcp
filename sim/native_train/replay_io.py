@@ -47,7 +47,11 @@ def telemetry_step(*, step, obs, ids, masks, action, reward, cum_reward, value,
                 raise ValueError(f"non-finite {key}")
             policy[key] = fval
             risk_fields[key] = fval
-    rays = dict(clr8=obs[50:58].tolist(), light8=obs[58:66].tolist(), web8=obs[66:74].tolist())
+    rays = dict(
+        clr8=obs[SELF_END - 24:SELF_END - 16].tolist(),
+        light8=obs[SELF_END - 16:SELF_END - 8].tolist(),
+        web8=obs[SELF_END - 8:SELF_END].tolist(),
+    )
     vision = dict(in_light=bool(obs[25]), light_val=float(obs[26]) * 2,
                   vis_radius=float(obs[27]) * 20, darkness_ticks=round(float(obs[28]) * 30),
                   has_nightvision=bool(obs[29]))

@@ -17,7 +17,7 @@ from . import MAX_GIT_DIFF_BYTES
 
 _SHA_CACHE: dict[tuple[str, int, int], str] = {}
 DST_BUILD_ID = "768999"
-OBS_SCHEMA_LABEL = "dst_native_v1.1"
+OBS_SCHEMA_LABEL = "dst_native_v1.2"
 _SECRET_FLAG_RE = re.compile(
     r"^--?(?:[a-z0-9_-]*(?:token|secret|password|passwd|apikey|api-key|auth|key)[a-z0-9_-]*|tracker-t[a-z0-9_-]*)$",
     re.I,

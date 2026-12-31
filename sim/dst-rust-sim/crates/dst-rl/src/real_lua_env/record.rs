@@ -401,7 +401,7 @@ mod tests {
         assert_eq!(
             Reward::default()
                 .update(
-                    (false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0, 0., 0, 0, 150.),
+                    (false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0., 0., 0., 0, 150.),
                     TaskMode::ForageSurvive,
                     true,
                     false,
@@ -423,7 +423,7 @@ mod tests {
         for (won, expected) in [(false, "timeout"), (true, "victory")] {
             let (reward, terminal) = Reward::default().update(
                 (
-                    false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0, 0, 0., 0, 0, 30.,
+                    false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0, 0., 0., 0., 0, 30.,
                 ),
                 TaskMode::FightClear,
                 true,

@@ -555,6 +555,7 @@ pub(super) struct EpisodePlan {
     pub(super) scavenging: bool,
     pub(super) live_den: bool,
     pub(super) den_is_goal: bool,
+    pub(super) torch_toss_skill: bool,
 }
 
 fn pick_idx(rng: &mut DeterministicRng, len: usize) -> usize {
@@ -941,6 +942,7 @@ impl EpisodePlan {
             scavenging: scenario.is_scavenging(),
             live_den: false,
             den_is_goal: false,
+            torch_toss_skill: false,
         };
 
         let mut opts = KitOptions {

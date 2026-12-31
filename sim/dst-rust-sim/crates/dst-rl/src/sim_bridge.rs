@@ -818,7 +818,7 @@ local function read_pct(it)
     return 1.0
 end
 
-local function extract_item(p, cmps, it, slot_idx)
+local function extract_item(p, cmps, it, slot_idx, has_torch_toss)
     if not (it and it:IsValid()) then return nil end
     local ic = it.components or {}
     local count = 1
@@ -961,6 +961,23 @@ local function extract_item(p, cmps, it, slot_idx)
         use_action = "READ"
     elseif ic.spellcaster then
         use_action = "CASTSPELL"
+    elseif slot_idx == 0
+        and has_torch_toss == true
+        and not prevent_unequipping
+        and not equip_restricted
+        and it:HasTag("torch")
+        and it:HasTag("special_action_toss")
+        and ic.complexprojectile ~= nil
+        and not it:HasTag("fueldepleted")
+        and item_pct > 0
+    then
+        local px, _, pz = p.Transform:GetWorldPosition()
+        local rot = (p.Transform:GetRotation() or 0) * DEGREES
+        local tx, tz = px + 1.5 * math.cos(rot), pz - 1.5 * math.sin(rot)
+        local map = TheWorld and TheWorld.Map
+        if map == nil or map:IsPassableAtPoint(tx, 0, tz) or map:IsPassableAtPoint(px, 0, pz) then
+            use_action = "TOSS"
+        end
     end
 
     local flags = (is_edible and 1 or 0)
@@ -1029,6 +1046,7 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
         wet_pct = 0, temp = 25,
         inked = false, in_storm_without_vision = false,
         is_riding = false, is_heavy_lifting = false,
+        has_torch_toss = false,
         builder_busy = false,
         has_active_item = false,
         free_main = 15, free_overflow = 0, has_overflow = false,
@@ -1061,6 +1079,9 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
     end
 
     local cmps = p.components or {}
+    local stu_init = cmps.skilltreeupdater
+    local has_torch_toss = (stu_init ~= nil and stu_init.IsActivated ~= nil and stu_init:IsActivated("wilson_torch_7") == true)
+    out.has_torch_toss = has_torch_toss
 
     if cmps.health then
         local raw_hp = tonumber(cmps.health.currenthealth) or 0
@@ -1143,7 +1164,7 @@ local function _DST_RL_EXTRACT(pguid, combat, combat_count, can_act, inked_tag)
         local hands_key = (EQUIPSLOTS and EQUIPSLOTS.HANDS) or "hands"
         local head_key = (EQUIPSLOTS and EQUIPSLOTS.HEAD) or "head"
         local body_key = (EQUIPSLOTS and EQUIPSLOTS.BODY) or "body"
-        local h_rec = extract_item(p, cmps, eq[hands_key], 0)
+        local h_rec = extract_item(p, cmps, eq[hands_key], 0, has_torch_toss)
         if h_rec then out.inv[#out.inv + 1] = h_rec end
         local hd_rec = extract_item(p, cmps, eq[head_key], 1)
         if hd_rec then out.inv[#out.inv + 1] = hd_rec end
@@ -2009,6 +2030,7 @@ fn extract_view(
     let player_in_storm_without_vision = lua_batch.raw_get::<bool>("in_storm_without_vision")?;
     let player_is_riding = lua_batch.raw_get::<bool>("is_riding")?;
     let player_is_heavy_lifting = lua_batch.raw_get::<bool>("is_heavy_lifting")?;
+    let player_has_torch_toss = lua_batch.raw_get::<bool>("has_torch_toss")?;
     let builder_busy = lua_batch.raw_get::<bool>("builder_busy")?;
     let alive = lua_batch.raw_get::<bool>("alive")?;
     let can_act = can_act && alive;
@@ -2583,6 +2605,7 @@ fn extract_view(
         in_storm_without_vision: player_in_storm_without_vision,
         is_riding: player_is_riding,
         is_heavy_lifting: player_is_heavy_lifting,
+        has_torch_toss: player_has_torch_toss,
         task,
     };
     masks.apply_player_state_gates(&player);
@@ -2809,7 +2832,12 @@ pub(crate) fn decision(
         "waypoint_active":obs[46] != 0.0, "dx":obs[47]*32.0, "dz":obs[48]*32.0,
         "dist":obs[49]*32.0,
     });
-    let rays = json!({"clr8":&obs[50..58], "light8":&obs[58..66], "web8":&obs[66..74]});
+    let ray_off = NATIVE_V1_SELF_DIM - 24;
+    let rays = json!({
+        "clr8": &obs[ray_off..ray_off + 8],
+        "light8": &obs[ray_off + 8..ray_off + 16],
+        "web8": &obs[ray_off + 16..ray_off + 24],
+    });
     let pending_inv_gate = queue.has_pending_inventory_rpc();
     let recipes: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
         .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()

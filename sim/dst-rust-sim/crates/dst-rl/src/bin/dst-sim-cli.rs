@@ -1694,13 +1694,13 @@ fn run_truth_gate_checks() -> Result<(), Box<dyn std::error::Error>> {
         let spec = spec_uninit.assume_init();
         if spec != DstPoolObsSpec::native_v1()
             || spec.verb_actions != 9
-            || spec.self_dim != 74
+            || spec.self_dim != 75
             || spec.ent_feat_dim != 33
-            || spec.flat_obs_dim != 2346
+            || spec.flat_obs_dim != 2347
             || spec.flat_id_dim != 120
             || spec.flat_mask_dim != 2250
         {
-            return Err(format!("DstPoolObsSpec v1.1 mismatch: {spec:?}"));
+            return Err(format!("DstPoolObsSpec v1.2 mismatch: {spec:?}"));
         }
         if dst_pool_obs_spec(std::ptr::null_mut()) != -1 {
             return Err("dst_pool_obs_spec accepted null pointer".to_owned());
