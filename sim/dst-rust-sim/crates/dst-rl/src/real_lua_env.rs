@@ -1295,6 +1295,23 @@ function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_c
     state.mobs[#state.mobs + 1] = row
     state.by_id[m.GUID] = row
     local p = state.player
+    if state.plan.guardian and m.prefab == "minotaur" then
+        -- Use resolved misses, not attack starts (which can be interrupted).
+        -- A missed leap and a pillar impact both open a real stun window.
+        state.counter_damage = 0
+        local function opening()
+            state.counter = { start=GetTime(), hits=state.hits, hurt=state.hurt }
+        end
+        m:ListenForEvent("onmissother", function(_, data)
+            if data and data.target == p then opening() end
+        end)
+        m:ListenForEvent("collision_stun", function(_, data)
+            if not (data and data.light_stun) then opening() end
+        end)
+        m:ListenForEvent("onhitother", function(_, data)
+            if data and data.target == p then state.counter = nil end
+        end)
+    end
     m:ListenForEvent("attacked", function(_, data)
         if data and data.attacker == p then
             if row.bystander then
@@ -1313,6 +1330,13 @@ function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_c
                 state.damage = state.damage + add
                 row.credited_dmg = row.credited_dmg + add
                 row.hp = row.hp - dealt
+                local counter = state.counter
+                if counter and add > 0 and not counter.strike then
+                    local elapsed = GetTime() - counter.start
+                    if elapsed > 0 and elapsed <= 3 then
+                        counter.strike = math.min(add, 0.006)
+                    end
+                end
             end
         end
     end)
@@ -1519,7 +1543,20 @@ function score.outcome(s)
     -- first hit at 0.5, then taper the cumulative cost toward one death.
     local collateral = 3 * s.bystander_hits / (5 + s.bystander_hits)
     local misc_penalty = collateral + 2.5 * s.pf_immune + 1.5 * s.pf_waste + 0.15 * s.pf_escape
-    return dead, victory, s.damage, s.kills, s.hurt, s.healed, s.hits,
+    local damage = s.damage
+    if s.plan.guardian then
+        -- Settle at the decision boundary so trading on the same step never
+        -- earns the bonus. At most one strike per opening, worth at most 0.3.
+        local counter = s.counter
+        if counter and counter.strike then
+            if counter.hits == s.hits and counter.hurt == s.hurt then
+                s.counter_damage = s.counter_damage + counter.strike
+            end
+            s.counter = nil
+        end
+        damage = 4 * damage + 50 * s.counter_damage
+    end
+    return dead, victory, damage, s.kills, s.hurt, s.healed, s.hits,
            s.forage, s.crafts, s.fuels, remaining, misc_penalty,
            mid_abandoned_pen, end_abandoned_pen, recoverable, hp
 end
@@ -2134,8 +2171,6 @@ struct Reward {
     cumulative: f32,
     dark_ticks: u32,
     closest_escape: Option<f32>,
-    guardian_damage: f32,
-    last_injury_tick: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2195,19 +2230,6 @@ impl TerminalOutcome {
 }
 
 impl Reward {
-    // Only Wilson's new, credited damage earns a bonus. A hit to Wilson
-    // discounts trades for three seconds, including the same step. Waiting
-    // out the window cannot reprice earlier strikes or earn a dodge reward.
-    fn guardian_progress(&mut self, tick: u64, damage: f32, hurt: f32) -> f32 {
-        if hurt > 0.0 {
-            self.last_injury_tick = Some(tick);
-        }
-        let before = self.guardian_damage;
-        self.guardian_damage = before.max(damage.min(1.0));
-        let trading = self.last_injury_tick.is_some_and(|last| tick - last < 90);
-        (self.guardian_damage - before) * if trading { 3.0 } else { 12.0 }
-    }
-
     // The escape waypoint is visible to the actor. Award at most one point
     // over the final 20 units, with no credit for retracing ground or for
     // the location at which a mid-fight escape directive is first issued.
@@ -2545,6 +2567,7 @@ impl RealLuaEnv {
             escape_goal,
             avoid_layout,
         )?;
+        setup.set("guardian", self.reward_cfg.guardian)?;
         // Lua Update/StaticUpdate and the schedulers own monotonic tick
         // cursors. Reset the world and episode clocks, never rewind those
         // private cursors (which would freeze updates until they caught up).
@@ -2801,9 +2824,6 @@ impl RealLuaEnv {
         // once on the transition that incurred it, including a terminal hit.
         if elapsed <= 150 {
             reward -= self.last_step_damage / 120.0;
-        }
-        if self.reward_cfg.guardian {
-            reward += self.reward.guardian_progress(elapsed, outcome.2, self.last_step_damage);
         }
         if let Some(distance) = escape_distance {
             reward += self.reward.escape_progress(distance);
@@ -3983,18 +4003,65 @@ mod tests {
     }
 
     #[test]
-    fn guardian_bonus_requires_new_damage_and_discounts_trading() {
-        let mut r = Reward::default();
-        assert_eq!(r.guardian_progress(10, 0.125, 0.0), 1.5);
-        assert_eq!(r.guardian_progress(20, 0.25, 7.0), 0.375);
-        assert_eq!(r.guardian_progress(109, 0.375, 0.0), 0.375);
-        assert_eq!(r.guardian_progress(110, 0.375, 0.0), 0.0);
-        assert_eq!(r.guardian_progress(111, 0.5, 0.0), 1.5);
-        assert_eq!(r.guardian_progress(200, 0.5, 1.0), 0.0);
-        assert_eq!(r.guardian_progress(220, 0.25, 0.0), 0.0);
-        assert_eq!(r.guardian_progress(250, 0.5, 0.0), 0.0);
-        assert_eq!(r.guardian_progress(300, 1.5, 0.0), 6.0);
-        assert_eq!(r.guardian_progress(400, 2.0, 0.0), 0.0);
+    fn guardian_counters_require_a_clean_strike_after_a_resolved_miss() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::AncientGuardian];
+        let env = RealLuaEnv::new(assets, 0).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s, outcome = ...
+                local p, boss = s.player, s.mobs[1].ent
+                local function miss()
+                    boss:PushEvent("onmissother", {target=p})
+                    s.counter.start = GetTime() - 2.1
+                end
+                local function strike(amount)
+                    boss:PushEvent("attacked", {attacker=p, damageresolved=amount})
+                end
+                local function check(expected)
+                    local _, _, credit = outcome(s)
+                    assert(math.abs(credit - 4*s.damage - expected) < 0.00001, credit)
+                end
+                boss:PushEvent("onmissother", {})
+                strike(50)
+                check(0)
+                miss()
+                check(0)
+                strike(0)
+                strike(50)
+                strike(50)
+                check(0.25)
+                check(0.25)
+                strike(50)
+                check(0.25)
+                miss()
+                strike(70)
+                s.hurt = s.hurt + 1
+                check(0.25)
+                miss()
+                boss:PushEvent("onhitother", {target=p})
+                strike(50)
+                check(0.25)
+                miss()
+                s.counter.start = GetTime() - 3.1
+                strike(50)
+                check(0.25)
+                boss:PushEvent("collision_stun", {light_stun=true})
+                assert(s.counter.start < GetTime() - 3)
+                boss:PushEvent("collision_stun", {})
+                assert(s.counter.start == GetTime())
+                s.counter.start = GetTime() - 2.1
+                strike(100)
+                check(0.55)
+                "#,
+            )
+            .call::<()>((&env.state, &env.outcome))
+            .unwrap();
     }
 
     #[test]

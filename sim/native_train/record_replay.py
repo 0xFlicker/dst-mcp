@@ -4,6 +4,7 @@ import argparse
 from contextlib import contextmanager, suppress
 import json
 import math
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -13,7 +14,7 @@ import numpy as np
 import torch
 
 from . import IDS, MASKS, OBS
-from .env import scenario_shard
+from .env import library_path, scenario_shard
 from .eval import client_tensors
 from .model import load_checkpoint, resolve_device
 from .replay_io import TELEMETRY_SCHEMA
@@ -71,7 +72,9 @@ def _recorder(command):
 @torch.inference_mode()
 def record(args, model, state, scenario):
     path = args.out_dir / f"{scenario}-{args.seed}.dstreplay"
-    command = [RELEASE / "dst-sim-cli", "record-policy", "--scenario", scenario,
+    # Use the recorder built with the training worker, including isolated builds.
+    directory = library_path().parent if "DST_RL_LIB" in os.environ else RELEASE
+    command = [directory / "dst-sim-cli", "record-policy", "--scenario", scenario,
                "--seed", str(args.seed), "--max-steps", str(args.max_steps),
                "--scripts-zip", args.scripts_zip, "--replay", path,
                "--rtt-mean-ms", str(args.rtt_mean_ms), "--rtt-jitter-ms", str(args.rtt_jitter_ms),
