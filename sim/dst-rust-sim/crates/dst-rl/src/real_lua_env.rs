@@ -1696,6 +1696,9 @@ local function clear(s, nextplan)
     local keep = p:IsValid() and c.health and not c.health:IsDead()
         and not p:HasTag("playerghost") and not p:HasTag("frozen")
         and not p:HasTag("fire") and not p:HasTag("sleeping")
+        and p.wormlight == nil
+        and not (c.debuffable and next(c.debuffable.debuffs) ~= nil)
+        and not (c.pinnable and c.pinnable:IsStuck())
         and not (c.freezable and ((c.freezable.coldness or 0) > 0 or c.freezable:IsFrozen()))
         and not (c.grogginess and (c.grogginess.grog_amount or 0) > 0)
         and not (p.sg and (p.sg:HasStateTag("drowning") or p.sg:HasStateTag("falling")))
@@ -4231,6 +4234,68 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(cold_after, 0.0);
+    }
+
+    #[test]
+    fn wormlight_glow_forces_clean_respawn_and_allows_eating_again_next_episode() {
+        // Eating a wormlight attaches `ThePlayer.wormlight` (spell + wormlight_light_fx).
+        // Warm-reusing the player while clear() sweeps the spell/fx leaves a dangling
+        // `ThePlayer.wormlight` whose retired fx netvars crash `wormlight.lua:346` on
+        // the next wormlight eaten.
+        let Some(assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let original = env.player;
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local berry = SpawnPrefab("wormlight")
+                assert(ThePlayer.components.eater:Eat(berry), "Wilson must eat wormlight")
+                assert(ThePlayer.wormlight ~= nil and ThePlayer.wormlight:IsValid(), "wormlight spell must attach")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        for _ in 0..5 {
+            env.sim.step_tick().unwrap();
+        }
+        env.reset(Some(197)).unwrap();
+        assert_ne!(
+            env.player, original,
+            "wormlight-glowing player must not be warm-reused across episodes"
+        );
+        let has_wormlight_after: bool = env
+            .sim
+            .host()
+            .lua()
+            .load("return ThePlayer.wormlight ~= nil")
+            .eval()
+            .unwrap();
+        assert!(
+            !has_wormlight_after,
+            "freshly respawned player must have no lingering wormlight spell"
+        );
+
+        // Eating both wormlight and wormlight_lesser in the new episode must succeed cleanly.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local b1 = SpawnPrefab("wormlight")
+                assert(ThePlayer.components.eater:Eat(b1), "Wilson must eat wormlight in next episode")
+                local b2 = SpawnPrefab("wormlight_lesser")
+                assert(ThePlayer.components.eater:Eat(b2), "Wilson must eat wormlight_lesser in next episode")
+                "#,
+            )
+            .exec()
+            .unwrap();
+        for _ in 0..10 {
+            env.sim.step_tick().unwrap();
+        }
     }
 
     #[test]
