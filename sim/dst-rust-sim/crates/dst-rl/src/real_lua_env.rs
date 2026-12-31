@@ -1515,7 +1515,10 @@ function score.outcome(s)
             s.fuel_owned[guid] = nil
         end
     end
-    local misc_penalty = 0.50 * s.bystander_hits + 2.5 * s.pf_immune + 1.5 * s.pf_waste + 0.15 * s.pf_escape
+    -- A shelled bystander can take hundreds of blocked attacks. Keep the
+    -- first hit at 0.5, then taper the cumulative cost toward one death.
+    local collateral = 3 * s.bystander_hits / (5 + s.bystander_hits)
+    local misc_penalty = collateral + 2.5 * s.pf_immune + 1.5 * s.pf_waste + 0.15 * s.pf_escape
     return dead, victory, s.damage, s.kills, s.hurt, s.healed, s.hits,
            s.forage, s.crafts, s.fuels, remaining, misc_penalty,
            mid_abandoned_pen, end_abandoned_pen, recoverable, hp
@@ -3285,6 +3288,31 @@ mod tests {
         let (r, done) = env.step(NativeAction::default()).unwrap();
         assert!(!done);
         assert!(r <= -0.45, "expected bystander hit penalty, got {r}");
+        // The Caves stand-ground loop produced 247 blocked strikes in one
+        // episode. Additional hits still cost something, waiting costs only time.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, row in ipairs(s.mobs) do
+                    if row.bystander then
+                        for _ = 2, 247 do
+                            row.ent:PushEvent("attacked", { attacker = s.player, damageresolved = 0 })
+                        end
+                        break
+                    end
+                end
+                assert(s.bystander_hits == 247 and s.damage == 0)
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let (more, _) = env.step(NativeAction::default()).unwrap();
+        let (idle, _) = env.step(NativeAction::default()).unwrap();
+        assert!((r + more + 0.002 + 3.0 * 247.0 / 252.0).abs() < 1e-5);
+        assert!((idle + 0.001).abs() < 1e-6);
     }
 
     #[test]
