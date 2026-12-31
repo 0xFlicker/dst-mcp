@@ -407,8 +407,16 @@ async function loadInfo() {
   const p = (async () => {
     try {
       const info = await api('/monitor/api/info');
-      if (info.mlflow_url && /^https?:\/\//.test(info.mlflow_url)) {
-        const a = document.getElementById('mlflowLink');
+      const a = document.getElementById('mlflowLink');
+      const mport = Number(info.mlflow_port);
+      const locHost = (typeof window !== 'undefined' && window.location && window.location.hostname)
+        ? String(window.location.hostname).trim()
+        : '';
+      if (Number.isInteger(mport) && mport >= 1 && mport <= 65535 && locHost) {
+        const hostPart = (locHost.includes(':') && !locHost.startsWith('[')) ? `[${locHost}]` : locHost;
+        a.href = `http://${hostPart}:${mport}`;
+        a.style.display = 'inline-block';
+      } else if (info.mlflow_url && /^https?:\/\//.test(info.mlflow_url)) {
         a.href = info.mlflow_url;
         a.style.display = 'inline-block';
       }

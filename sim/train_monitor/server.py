@@ -471,6 +471,7 @@ def create_ui_app(
     job_mgr: ReplayJobManager,
     *,
     mlflow_url: str | None = None,
+    mlflow_port: int | None = None,
     allowed_hosts: Iterable[str] | None = None,
 ) -> FastAPI:
     """Private dashboard, SSE stream, model promotion, replay jobs, and loopback dst-viewer proxy."""
@@ -517,6 +518,7 @@ def create_ui_app(
         scenario_groups, scenarios = _scenario_catalog()
         return {
             "mlflow_url": mlflow_url,
+            "mlflow_port": mlflow_port,
             "tracking_uri": store.tracking_uri,
             "viewer": viewer_mgr.status(),
             "allowed_aliases": sorted(ALLOWED_MODEL_ALIASES),
@@ -689,7 +691,8 @@ def create_ui_app(
         )
         if eligible:
             resp_headers["vary"] = _merge_vary(resp_headers.get("vary"), "Accept-Encoding")
-            if _accepts_gzip(request.headers.get("accept-encoding", "")):
+            ae_header = ",".join(request.headers.getlist("accept-encoding"))
+            if _accepts_gzip(ae_header):
                 content = gzip.compress(content, compresslevel=4)
                 resp_headers["content-encoding"] = "gzip"
         return Response(content=content, status_code=upstream.status_code, headers=resp_headers)
@@ -740,6 +743,43 @@ async def _run_dual_servers(
     await asyncio.gather(ui_srv.serve(), ingest_srv.serve())
 
 
+def _strip_host_port(host: str) -> str:
+    """Return a normalized bare host suitable for Host header / URL assembly."""
+    raw = host.strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    if raw.count(":") > 1:
+        # Bare IPv6 literal without brackets.
+        return f"[{raw}]"
+    return raw.split(":", 1)[0]
+
+
+def _mlflow_host_config(
+    allowed_hosts: Iterable[str],
+    *,
+    ui_host: str,
+    mlflow_port: int,
+    fallback_hostname: str,
+    preferred_hosts: Iterable[str] = (),
+) -> tuple[str, str, str]:
+    """Build (display_url, --allowed-hosts CSV, --cors-allowed-origins CSV) for mlflow ui."""
+    preferred = [_strip_host_port(h) for h in preferred_hosts]
+    preferred = [h for h in preferred if h]
+    if ui_host in ("0.0.0.0", "::", "[::]"):
+        display_host = preferred[0] if preferred else _strip_host_port(fallback_hostname)
+    else:
+        display_host = _strip_host_port(ui_host)
+    bare_hosts = sorted({bh for h in allowed_hosts if (bh := _strip_host_port(h))})
+    allowed_csv = ",".join(
+        sorted({entry for bh in bare_hosts for entry in (bh, f"{bh}:{mlflow_port}")})
+    )
+    cors_csv = ",".join(f"http://{bh}:{mlflow_port}" for bh in bare_hosts)
+    return f"http://{display_host}:{mlflow_port}", allowed_csv, cors_csv
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(".local/train_monitor"))
@@ -784,9 +824,16 @@ def main(argv: list[str] | None = None) -> None:
 
     mlflow_proc = None
     mlflow_url = None
+    mlflow_port: int | None = None
     if args.start_mlflow:
-        display_host = hostname if args.ui_host == "0.0.0.0" else args.ui_host
-        mlflow_url = f"http://{display_host}:{args.mlflow_port}"
+        mlflow_port = int(args.mlflow_port)
+        mlflow_url, mlflow_allowed_hosts, mlflow_cors_origins = _mlflow_host_config(
+            allowed_hosts,
+            ui_host=args.ui_host,
+            mlflow_port=mlflow_port,
+            fallback_hostname=hostname,
+            preferred_hosts=args.allowed_host,
+        )
         mlflow_proc = subprocess.Popen(
             [
                 sys.executable,
@@ -798,13 +845,24 @@ def main(argv: list[str] | None = None) -> None:
                 "--host",
                 args.ui_host,
                 "--port",
-                str(args.mlflow_port),
+                str(mlflow_port),
+                "--allowed-hosts",
+                mlflow_allowed_hosts,
+                "--cors-allowed-origins",
+                mlflow_cors_origins,
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
 
-    ui_app = create_ui_app(store, viewer_mgr, job_mgr, mlflow_url=mlflow_url, allowed_hosts=allowed_hosts)
+    ui_app = create_ui_app(
+        store,
+        viewer_mgr,
+        job_mgr,
+        mlflow_url=mlflow_url,
+        mlflow_port=mlflow_port,
+        allowed_hosts=allowed_hosts,
+    )
     ingest_app = create_ingest_app(store, token=token)
 
     print(

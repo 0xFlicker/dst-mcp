@@ -839,11 +839,19 @@ class TrainMonitorTests(unittest.TestCase):
                     r_star = client.get("/api/frames?from=0&count=32", headers={"Accept-Encoding": "*"})
                     self.assertEqual(r_star.status_code, 200)
                     self.assertEqual(r_star.headers.get("content-encoding"), "gzip")
+                    # F-007: Repeated Accept-Encoding header fields in either order honor explicit gzip;q=0 refusal!
+                    r_rep1 = client.get("/api/frames?from=0&count=32", headers=[("Accept-Encoding", "*"), ("Accept-Encoding", "gzip;q=0")])
+                    self.assertEqual(r_rep1.status_code, 200)
+                    self.assertIsNone(r_rep1.headers.get("content-encoding"))
+                    self.assertEqual(r_rep1.headers.get("vary"), "Accept-Encoding")
+                    r_rep2 = client.get("/api/frames?from=0&count=32", headers=[("Accept-Encoding", "gzip;q=0"), ("Accept-Encoding", "*")])
+                    self.assertEqual(r_rep2.status_code, 200)
+                    self.assertIsNone(r_rep2.headers.get("content-encoding"))
                     r2 = client.head("/api/frames?from=0&count=32", headers={"Accept-Encoding": "gzip"})
                     self.assertEqual(r2.status_code, 200)
                     self.assertIsNone(r2.headers.get("content-encoding"))
                     self.assertEqual(len(created_clients), 1)
-                    self.assertEqual(created_clients[0].calls, 5)
+                    self.assertEqual(created_clients[0].calls, 7)
                 self.assertTrue(created_clients[0].is_closed)
         finally:
             jm2.shutdown()
@@ -1292,6 +1300,20 @@ global.fetch = (url, opts) => {
   if (qPost.body.run_id !== 'rFast' || qPost.body.checkpoint !== 'checkpoints/registered/step-000000300.pt' || qPost.body.scenario !== 'cv_s1_cave_spiders' || qPost.body.seed !== 77) {
     throw new Error('unexpected quickRecord payload: ' + JSON.stringify(qPost.body));
   }
+  // MLflow UI link builds from current browser hostname + info.mlflow_port (fixes WSL2 BORG-PC vs borg-pc-1).
+  global.window.location = { protocol: 'http:', hostname: 'borg-pc-1' };
+  const pInfo = loadInfo();
+  resolveNext('/monitor/api/info', { ok: true, json: async () => ({
+    mlflow_url: 'http://borg-pc:5000',
+    mlflow_port: 5000,
+    allowed_aliases: ['champion'],
+    scenario_groups: [],
+    scenarios: [],
+  }) });
+  await pInfo;
+  if (elements['mlflowLink'].href !== 'http://borg-pc-1:5000') {
+    throw new Error('expected http://borg-pc-1:5000, got ' + elements['mlflowLink'].href);
+  }
   console.log('OK_DROPDOWNS');
 })().catch(e => { console.error(e); process.exit(1); });
 """
@@ -1300,13 +1322,38 @@ global.fetch = (url, opts) => {
             self.assertIn("OK_SCORECARD_RACE", proc.stdout)
             self.assertIn("OK_DROPDOWNS", proc.stdout)
 
-        # Verify backend /monitor/api/info scenario catalog & store.list_checkpoints / get_run_detail checkpoint_options.
+        # Verify backend /monitor/api/info scenario catalog, mlflow_port, _mlflow_host_config & store.list_checkpoints.
         from sim.native_train.env import ALL_REAL_LUA_SCENARIOS
+        from sim.train_monitor.server import _mlflow_host_config
+        m_url, m_allowed, m_cors = _mlflow_host_config(
+            {"127.0.0.1", "localhost", "BORG-PC", "borg-pc-1", "100.111.84.40:8780"},
+            ui_host="0.0.0.0",
+            mlflow_port=5000,
+            fallback_hostname="BORG-PC",
+            preferred_hosts=["borg-pc-1", "100.111.84.40"],
+        )
+        self.assertEqual(m_url, "http://borg-pc-1:5000")
+        allowed_set = set(m_allowed.split(","))
+        self.assertIn("borg-pc-1", allowed_set)
+        self.assertIn("borg-pc-1:5000", allowed_set)
+        self.assertIn("100.111.84.40:5000", allowed_set)
+        self.assertNotIn("100.111.84.40:8780", allowed_set)
+        self.assertIn("http://borg-pc-1:5000", set(m_cors.split(",")))
+
         vm = ViewerProxyManager(stage_dir=self.root / "stage_dd", viewer_bin=self.root / "nonexistent")
         jm = ReplayJobManager(self.store)
         try:
-            ui_client = TestClient(create_ui_app(self.store, vm, jm, allowed_hosts={"testserver"}))
+            ui_client = TestClient(
+                create_ui_app(
+                    self.store, vm, jm,
+                    mlflow_url="http://borg-pc-1:5000",
+                    mlflow_port=5000,
+                    allowed_hosts={"testserver"},
+                )
+            )
             info = ui_client.get("/monitor/api/info").json()
+            self.assertEqual(info["mlflow_url"], "http://borg-pc-1:5000")
+            self.assertEqual(info["mlflow_port"], 5000)
             self.assertEqual(set(info["scenarios"]), set(ALL_REAL_LUA_SCENARIOS))
             flat_from_groups = [sc for g in info["scenario_groups"] for sc in g["scenarios"]]
             self.assertEqual(set(flat_from_groups), set(ALL_REAL_LUA_SCENARIOS))

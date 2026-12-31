@@ -2484,8 +2484,11 @@
     while (state.frameCache.size >= FRAME_CACHE_MAX) {
       let evictKey = null;
       for (const k of state.frameCache.keys()) {
-        const tPart = Number(k.split(':', 1)[0]);
-        if (tPart < state.tick || tPart > state.tick + 64) {
+        // cacheKey format is `${selectionId}:${tick}:${diffOffset}` (split from the right so ':' in selectionId is safe).
+        const lastSep = k.lastIndexOf(':');
+        const prevSep = lastSep > 0 ? k.lastIndexOf(':', lastSep - 1) : -1;
+        const tPart = prevSep >= 0 ? Number(k.slice(prevSep + 1, lastSep)) : NaN;
+        if (!Number.isFinite(tPart) || tPart < state.tick || tPart > state.tick + 64) {
           evictKey = k;
           break;
         }
@@ -2549,6 +2552,36 @@
     return promise;
   }
 
+  function handlePlaybackFetchError(err, { isBatch = false, timedOut = false } = {}) {
+    if (err && err.name === 'AbortError' && !timedOut) {
+      return;
+    }
+    const status = err && typeof err.status === 'number' ? err.status : 0;
+    if (isBatch && status === 404) {
+      state.batchDisabled = true;
+      state.batchFailCount = 0;
+      state.batchRetryAfterMs = 0;
+      return;
+    }
+    if (status >= 400 && status < 500) {
+      state.playing = false;
+      $('btnPlay').textContent = 'Play';
+      $('metaBadge').textContent = `playback error (${status}): ${err.message || err}`;
+      state.batchFailCount = 0;
+      return;
+    }
+    state.batchFailCount += 1;
+    if (state.batchFailCount >= BATCH_MAX_TRANSIENT_RETRIES) {
+      state.playing = false;
+      $('btnPlay').textContent = 'Play';
+      $('metaBadge').textContent = `playback stalled: ${err && err.message ? err.message : 'network timeout'}`;
+      state.batchFailCount = 0;
+      return;
+    }
+    const backoffMs = Math.min(4000, 500 * (1 << (state.batchFailCount - 1)));
+    state.batchRetryAfterMs = performance.now() + backoffMs;
+  }
+
   function fetchFramesBatch(fromTick, count = BATCH_FRAME_COUNT, diffOffset = state.diffOffset) {
     if (state.batchDisabled || fromTick > state.maxTick) return null;
     if (state.batchInflight) {
@@ -2566,7 +2599,7 @@
     let timedOut = false;
     const timer = ctrl ? setTimeout(() => { timedOut = true; ctrl.abort(); }, BATCH_TIMEOUT_MS) : null;
     const p = apiJson(url, ctrl ? { signal: ctrl.signal } : {})
-      .then(async (resp) => {
+      .then((resp) => {
         if (reqSelection !== activeSelectionId || reqOffset !== state.diffOffset) return;
         state.batchFailCount = 0;
         state.batchRetryAfterMs = 0;
@@ -2583,8 +2616,7 @@
             }
           }
         }
-        if (tileIds.length) await loadGround(tileIds);
-        if (reqSelection !== activeSelectionId || reqOffset !== state.diffOffset) return;
+        // F-006: Publish decoded frames immediately; load optional terrain tiles without blocking batchInflight.
         const nextFrom = (resp.next_from !== undefined && resp.next_from !== null) ? Number(resp.next_from) : null;
         for (let i = 0; i < list.length; i++) {
           const data = list[i];
@@ -2602,33 +2634,13 @@
             insertFrameSpan(ft, spanEnd, data, reqOffset);
           }
         }
+        if (tileIds.length) {
+          loadGround(tileIds).then(() => {
+            if (reqSelection === activeSelectionId) renderFrame();
+          }).catch(() => {});
+        }
       })
-      .catch((err) => {
-        if (err && err.name === 'AbortError' && !timedOut) {
-          return;
-        }
-        const status = err && typeof err.status === 'number' ? err.status : 0;
-        if (status === 404) {
-          state.batchDisabled = true;
-          return;
-        }
-        if (status >= 400 && status < 500) {
-          state.playing = false;
-          $('btnPlay').textContent = 'Play';
-          $('metaBadge').textContent = `playback error (${status}): ${err.message || err}`;
-          return;
-        }
-        state.batchFailCount += 1;
-        if (state.batchFailCount >= BATCH_MAX_TRANSIENT_RETRIES) {
-          state.playing = false;
-          $('btnPlay').textContent = 'Play';
-          $('metaBadge').textContent = `playback stalled: ${err && err.message ? err.message : 'network timeout'}`;
-          state.batchFailCount = 0;
-          return;
-        }
-        const backoffMs = Math.min(4000, 500 * (1 << (state.batchFailCount - 1)));
-        state.batchRetryAfterMs = performance.now() + backoffMs;
-      })
+      .catch((err) => handlePlaybackFetchError(err, { isBatch: true, timedOut }))
       .finally(() => {
         if (timer !== null) clearTimeout(timer);
         if (state.batchInflight === p) {
@@ -2674,6 +2686,10 @@
       }
       return;
     }
+    if (performance.now() < state.batchRetryAfterMs) return;
+    // F-005: Never let speculative prefetch silently swallow failures for the required immediate next tick,
+    // and don't fan out ahead while tick + 1 itself is still uncached.
+    if (firstMissing <= tick + 1) return;
     const maxInflight = 4;
     for (let nt = firstMissing; nt <= Math.min(state.maxTick, firstMissing + 8) && state.inflight.size < maxInflight; nt++) {
       if (!getCachedFrame(nt, off)) {
@@ -2742,6 +2758,15 @@
     $('scrubber').value = clamped;
     const reqOffset = state.diffOffset;
     const reqKey = cacheKey(clamped, reqOffset);
+    // F-006: Cancel obsolete inflight batch immediately when seeking outside its window (even to cached end).
+    if (state.batchRange && (
+      state.batchRange.offset !== reqOffset
+      || clamped < state.batchRange.from - PREFETCH_LOW_WATER
+      || clamped > state.batchRange.to
+      || clamped >= state.maxTick
+    )) {
+      cancelBatchFetch();
+    }
 
     // Clear any stale fog/overlay from another tick immediately so toggling layers after
     // rewinding can NEVER display a future prediction or stale fog mask!
@@ -3016,13 +3041,12 @@
             // Buffer cleanly at current frame until the next batch/frame arrives.
             state.accumSec = Math.min(state.accumSec, 1 / hz);
             prefetchAround(state.tick);
-            if (state.batchDisabled) {
+            if (state.batchDisabled && performance.now() >= state.batchRetryAfterMs) {
               const nextTick = state.tick + 1;
               if (!state.inflight.has(cacheKey(nextTick, off))) {
-                fetchFrame(nextTick, off).catch(() => {
-                  state.playing = false;
-                  $('btnPlay').textContent = 'Play';
-                });
+                fetchFrame(nextTick, off)
+                  .then(() => { state.batchFailCount = 0; state.batchRetryAfterMs = 0; })
+                  .catch((err) => handlePlaybackFetchError(err, { isBatch: false }));
               }
             }
           }

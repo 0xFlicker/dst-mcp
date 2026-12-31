@@ -1659,7 +1659,7 @@ fn serve_http_io<R: Read, W: Write>(
                         "Request Timeout",
                         "request header deadline exceeded",
                     )
-                    .write_to(write_stream, false);
+                    .write_to_method(write_stream, false, method == "HEAD");
                     return;
                 }
                 LineReadOutcome::TooLarge => {
@@ -1668,7 +1668,7 @@ fn serve_http_io<R: Read, W: Write>(
                         "Request Header Fields Too Large",
                         "headers exceed 16 KiB",
                     )
-                    .write_to(write_stream, false);
+                    .write_to_method(write_stream, false, method == "HEAD");
                     return;
                 }
                 LineReadOutcome::Line(hline) => {
@@ -1689,7 +1689,7 @@ fn serve_http_io<R: Read, W: Write>(
                                 "Bad Request",
                                 "duplicate security header",
                             )
-                            .write_to(write_stream, false);
+                            .write_to_method(write_stream, false, method == "HEAD");
                             return;
                         }
                         headers.insert(key, v.trim().to_string());

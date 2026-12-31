@@ -2281,7 +2281,13 @@ mod tests {
         let second_json: serde_json::Value = serde_json::from_str(second_body).unwrap();
         assert_eq!(second_json["frames"].as_array().unwrap().len(), 2);
 
-        // Node behavioral test for viewer playback loop (F-001, F-002, F-004, F-005, F-006).
+        // F-008: Header parsing errors (duplicate Host) on HEAD must also emit zero body bytes!
+        let dup_head = "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+        let dup_raw = String::from_utf8(srv.dispatch_raw_http(dup_head.as_bytes())).unwrap();
+        assert!(dup_raw.starts_with("HTTP/1.1 400 Bad Request\r\n"), "dup_raw={dup_raw}");
+        assert!(dup_raw.ends_with("\r\n\r\n"), "HEAD header-error leaked body: {dup_raw:?}");
+
+        // Node behavioral test for viewer playback loop (F-001, F-002, F-004, F-005, F-006, F-009).
         let html = include_str!("web/index.html");
         let js_body = html
             .split_once("<script>")
@@ -2306,7 +2312,7 @@ function mkEl(id) {{
     getBoundingClientRect: () => ({{ width: 100, height: 100, left: 0, top: 0 }}),
     addEventListener(ev, fn) {{ this['on_' + ev] = fn; }},
     querySelectorAll: () => [],
-    add(){{}}, append(){{}},
+    add(){{}}, append(){{}}, appendChild(){{}}, replaceChildren(){{}},
     classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }},
   }};
   els.set(id, el);
@@ -2325,7 +2331,7 @@ let fetchImpl = null;
 global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
 {script_defs}
 (async () => {{
-  activeSelectionId = 'sel-1';
+  activeSelectionId = 'sel-token-abc';
   state.meta = {{ meta: {{ tick_rate_hz: 30 }}, has_diff: false }};
   state.minTick = 0; state.maxTick = 2000; state.tick = 0; state.diffOffset = 0;
 
@@ -2333,7 +2339,7 @@ global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
   fetchImpl = async () => ({{
     ok: true, status: 200,
     json: async () => ({{
-      selection_id: 'sel-1', has_more: false, next_from: null,
+      selection_id: 'sel-token-abc', has_more: false, next_from: null,
       frames: [
         {{ tick: 0, sim_t: 0, frame: {{ tick: 0, entities: [] }} }},
         {{ tick: 2000, sim_t: 66.6, frame: {{ tick: 2000, entities: [] }} }},
@@ -2347,55 +2353,73 @@ global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
   const f1999 = getCachedFrame(1999, 0);
   if (!f1999 || f1999.tick !== 0) throw new Error('sparse interior gap did not resolve to tick 0');
 
+  // F-001 (eviction): Filling cache past 1600 with real selection token preserves [state.tick, state.tick+64]!
+  state.frameCache.clear(); state.frameSpans = [];
+  state.tick = 100;
+  for (let t = 100; t <= 1705; t++) {{
+    putFrameCache(t, {{ tick: t, frame: {{ tick: t, entities: [] }} }}, 0);
+  }}
+  for (let t = 100; t <= 164; t++) {{
+    if (!state.frameCache.has(cacheKey(t, 0))) throw new Error('protected active window tick evicted: ' + t);
+  }}
+
   // F-004: Playback never jumps over uncached tick 1 when tick 0 and tick 2 are cached!
   state.frameCache.clear(); state.frameSpans = [];
   putFrameCache(0, {{ tick: 0, frame: {{ tick: 0, entities: [] }} }}, 0);
   putFrameCache(2, {{ tick: 2, frame: {{ tick: 2, entities: [] }} }}, 0);
   state.tick = 0; state.playing = true; state.accumSec = 0; state.lastRaf = 1000;
   fetchImpl = () => new Promise(() => {{}});
-  rafLoop(1070); // 70ms -> desired=2, but tick 1 is missing so must stay at 0!
+  rafLoop(1070);
   if (state.tick !== 0) throw new Error('rafLoop jumped across missing tick 1 to ' + state.tick);
 
-  // F-006: Seeking far away cancels stalled batch and starts a new request for the new window!
+  // F-006: Seeking to cached replay end aborts stalled batch immediately!
   let abortedFirst = false;
-  let calls = [];
   cancelBatchFetch();
-  fetchImpl = (url, opts) => {{
-    calls.push(url);
-    if (calls.length === 1) {{
-      return new Promise((_, reject) => {{
-        opts.signal.addEventListener('abort', () => {{
-          abortedFirst = true;
-          const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
-        }});
-      }});
-    }}
-    return Promise.resolve({{
-      ok: true, status: 200,
-      json: async () => ({{ selection_id: 'sel-1', has_more: false, next_from: null, frames: [{{ tick: 500, frame: {{ tick: 500, entities: [] }} }}] }}),
+  putFrameCache(2000, {{ tick: 2000, frame: {{ tick: 2000, entities: [] }} }}, 0);
+  state.tick = 0; state.playing = false;
+  fetchImpl = (url, opts) => new Promise((_, reject) => {{
+    opts.signal.addEventListener('abort', () => {{
+      abortedFirst = true;
+      const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
     }});
-  }};
+  }});
   const pStall = fetchFramesBatch(1, 32, 0);
-  state.tick = 500;
-  const pNew = fetchFramesBatch(500, 32, 0);
-  await Promise.allSettled([pStall, pNew]);
-  if (!abortedFirst || calls.length < 2) throw new Error('stalled batch was not aborted on far seek');
+  await seekTo(2000);
+  await Promise.allSettled([pStall]);
+  if (!abortedFirst) throw new Error('seeking to cached replay end did not abort stalled batch');
 
-  // F-005: Permanent HTTP 400 stops playback with diagnostic instead of retrying forever!
-  state.playing = true;
-  fetchImpl = async () => ({{ ok: false, status: 400, json: async () => ({{ error: 'invalid offset' }}) }});
-  await fetchFramesBatch(10, 32, 0);
-  if (state.playing) throw new Error('permanent 400 did not stop playback');
-  if (!$('metaBadge').textContent.includes('400')) throw new Error('permanent 400 missing diagnostic');
+  // F-005: Batch 404 -> fallback single-frame 404 stops playback cleanly without unbounded loop!
+  state.frameCache.clear(); state.frameSpans = [];
+  putFrameCache(0, {{ tick: 0, frame: {{ tick: 0, entities: [] }} }}, 0);
+  state.tick = 0; state.playing = true; state.batchDisabled = true; state.accumSec = 0; state.lastRaf = 1000;
+  let fbCalls = 0;
+  fetchImpl = async () => {{ fbCalls += 1; return {{ ok: false, status: 404, json: async () => ({{ error: 'missing' }}) }}; }};
+  rafLoop(1040);
+  await new Promise(r => setTimeout(r, 0));
+  if (state.playing) throw new Error('fallback single-frame 404 did not pause playback');
+  if (fbCalls > 2) throw new Error('fallback 404 spun too many requests: ' + fbCalls);
+  if (!$('metaBadge').textContent.includes('404')) throw new Error('fallback 404 missing diagnostic');
   console.log('OK_VIEWER_PLAYBACK');
 }})().catch(e => {{ console.error(e); process.exit(1); }});
 }})();
 "#
         );
-        let node_out = std::process::Command::new("node")
-            .args(["-e", &node_harness])
-            .output()
+        // F-009: Pipe script via stdin instead of -e argv so Windows command-line limits are never hit.
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(node_harness.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        let node_out = child.wait_with_output().unwrap();
         assert!(
             node_out.status.success(),
             "Node viewer playback test failed:\nstdout={}\nstderr={}",
