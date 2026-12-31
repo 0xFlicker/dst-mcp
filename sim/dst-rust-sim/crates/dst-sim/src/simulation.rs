@@ -328,6 +328,25 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
             ("explode", 0xff, 30.0, 24),
         ],
     ),
+    (
+        "sporecloud",
+        &[
+            ("sporecloud_pre", 0xff, 30.0, 12),
+            ("sporecloud_loop", 0xff, 30.0, 24),
+            ("sporecloud_pst", 0xff, 30.0, 12),
+            ("sporecloud_overlay_pre", 0xff, 30.0, 12),
+            ("sporecloud_overlay_loop", 0xff, 30.0, 24),
+            ("sporecloud_overlay_pst", 0xff, 30.0, 12),
+        ],
+    ),
+    (
+        "sporecloud_base",
+        &[
+            ("sporecloud_base_pre", 0xff, 30.0, 12),
+            ("sporecloud_base_idle", 0xff, 30.0, 24),
+            ("sporecloud_base_pst", 0xff, 30.0, 12),
+        ],
+    ),
     ("livinglog", &[("idle", 0xff, 30.0, 4)]),
     ("mushrooms", &[("red_cap_cooked", 0xff, 30.0, 3), ("blue_cap_cooked", 0xff, 30.0, 3), ("green_cap_cooked", 0xff, 30.0, 3)]),
     ("cave_banana", &[("idle", 0xff, 30.0, 4), ("cooked", 0xff, 30.0, 4)]),
@@ -2854,6 +2873,132 @@ mod tests {
                 .unwrap_or_else(|e| panic!("cold-load check for {alias} failed: {e}"));
             assert!(exists, "{alias} must resolve via PREFAB_FILE_ALIASES on cold load");
             assert!(spawned, "SpawnPrefab({alias}) must return a valid entity on cold load");
+        }
+    }
+
+    /// Regression test (F-002): replay capture must retain primary `sporecloud` hazards despite
+    /// their `FX` tag, exclude `sporecloud_overlay`, and mark `spore_moon` with `HAZARD` plus
+    /// `ATTACKING` strictly during `rumble` and `explode`.
+    #[test]
+    fn replay_capture_flags_spore_moon_and_primary_sporecloud_hazards() {
+        let Some(zip_path) =
+            find_local_scripts_zip().expect("replay hazard test scripts.zip resolution failed")
+        else {
+            return;
+        };
+        let scripts = Arc::new(ScriptsArchive::load_zip(&zip_path).unwrap());
+        let anims = if std::env::var_os("DST_DATA_DIR").is_some_and(|dir| !dir.is_empty())
+            || require_live_tests()
+        {
+            load_test_wilson_anim_catalog()
+                .expect("replay hazard test anim catalog resolution failed")
+        } else {
+            build_synthetic_anim_catalog_with_banks(ROSTER_ANIM_BANKS)
+        };
+        let cfg = SimConfig {
+            world: WorldInput::EmptyFlat {
+                shard: ShardKind::Caves,
+                width: 32,
+                height: 32,
+                default_tile: dst_world::world_tiles::CAVE,
+            },
+            seed: 93,
+            ..SimConfig::default()
+        };
+        let sim = Simulation::new(cfg, scripts, anims).expect("boot replay hazard sim");
+
+        let (player_guid, spore_guid, cloud_guid): (u32, u32, u32) = sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local w = SpawnPrefab("wilson")
+                w.Transform:SetPosition(0, 0, 0)
+                table.insert(AllPlayers, w)
+                ThePlayer = w
+
+                local sp = SpawnPrefab("spore_moon")
+                sp.Transform:SetPosition(8, 0, 0)
+                sp.sg:GoToState("idle")
+
+                local cloud = SpawnPrefab("sporecloud")
+                cloud.Transform:SetPosition(-8, 0, 0)
+                -- Also spawn a standalone overlay to verify overlay FX remains excluded.
+                local overlay = SpawnPrefab("sporecloud_overlay")
+                overlay.Transform:SetPosition(-8, 0, 1)
+
+                return w.GUID, sp.GUID, cloud.GUID
+                "#,
+            )
+            .call(())
+            .expect("spawn wilson, spore_moon, sporecloud, and sporecloud_overlay");
+
+        let frame_idle = crate::replay_bridge::capture_frame(
+            sim.host(),
+            Some(Guid(player_guid)),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("capture idle frame");
+
+        let cloud_ent = frame_idle
+            .entities
+            .iter()
+            .find(|e| e.guid == Guid(cloud_guid))
+            .expect("primary FX-tagged sporecloud must be captured in replay frame");
+        assert_ne!(
+            cloud_ent.flags & dst_replay::entity_flags::HAZARD,
+            0,
+            "primary sporecloud must carry entity_flags::HAZARD"
+        );
+        assert!(
+            !frame_idle
+                .entities
+                .iter()
+                .any(|e| e.prefab == "sporecloud_overlay"),
+            "sporecloud_overlay must remain excluded from replay frames"
+        );
+
+        let sp_idle = frame_idle
+            .entities
+            .iter()
+            .find(|e| e.guid == Guid(spore_guid))
+            .expect("spore_moon must be captured");
+        assert_ne!(
+            sp_idle.flags & dst_replay::entity_flags::HAZARD,
+            0,
+            "spore_moon must carry entity_flags::HAZARD"
+        );
+        assert_eq!(
+            sp_idle.flags & dst_replay::entity_flags::ATTACKING,
+            0,
+            "idle spore_moon must not carry entity_flags::ATTACKING"
+        );
+
+        for (sg_state, expected_anim) in [("pre_pop", "rumble"), ("pop", "explode")] {
+            sim.host()
+                .lua()
+                .load("local g, st = ...; Ents[g].sg:GoToState(st)")
+                .call::<()>((spore_guid, sg_state))
+                .unwrap();
+            let frame = crate::replay_bridge::capture_frame(
+                sim.host(),
+                Some(Guid(player_guid)),
+                Vec::new(),
+                Vec::new(),
+            )
+            .expect("capture arming/popping frame");
+            let sp = frame
+                .entities
+                .iter()
+                .find(|e| e.guid == Guid(spore_guid))
+                .expect("spore_moon must remain captured while arming/popping");
+            assert_eq!(sp.anim, expected_anim);
+            assert_ne!(
+                sp.flags & dst_replay::entity_flags::ATTACKING,
+                0,
+                "spore_moon in {sg_state} ({expected_anim}) must carry entity_flags::ATTACKING"
+            );
         }
     }
 }
