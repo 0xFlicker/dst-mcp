@@ -620,9 +620,12 @@ pub fn capture_frame(
         }
         if matches!(
             prefab.as_str(),
-            "web" | "dropperweb" | "tentacle" | "spiderden" | "spiderhole"
+            "web" | "dropperweb" | "tentacle" | "spiderden" | "spiderhole" | "spore_moon" | "sporecloud"
         ) {
             eflags |= entity_flags::HAZARD;
+        }
+        if prefab == "spore_moon" && matches!(anim.as_str(), "rumble" | "explode") {
+            eflags |= entity_flags::ATTACKING;
         }
         if rec.has_network
             && rec.visible

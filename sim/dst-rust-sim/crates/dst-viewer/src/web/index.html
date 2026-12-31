@@ -1053,9 +1053,9 @@
   const clamp = (v) => Math.max(0, Math.min(1, v || 0));
   const verbs = ['NONE', 'W1', 'W2', 'EQ', 'USE', 'DRP', 'I→I', 'I→W', 'CRF'];
   const buffered = (verb) => [1, 2, 4, 6, 7, 8].includes(verb);
-  const effects = { dropperweb: 5, spiderden_2: 9, spiderden_3: 9, tentacle: 4, bigshadowtentacle: 4.5, sporecloud: 3.5 };
+  const effects = { dropperweb: 5, spiderden_2: 9, spiderden_3: 9, tentacle: 4, bigshadowtentacle: 4.5, sporecloud: 3.5, spore_moon: 3 };
   const families = {
-    hazard: ['tentacle', 'dropperweb', 'spiderden', 'sporecloud', 'firepit_spike'],
+    hazard: ['tentacle', 'dropperweb', 'spiderden', 'sporecloud', 'spore_moon', 'firepit_spike'],
     spider: ['spider'],
     clockwork: ['knight', 'bishop', 'rook'],
     shadow: ['shadow', 'nightmare', 'terrorbeak', 'crawlinghorror'],
@@ -1144,7 +1144,7 @@
     ['REC', ['post', 'recovery', 'recover', 'cooldown', 'atkpost']],
     ['PRE', ['pre', 'windup', 'atkpre', 'prepare']],
     ['CHARGE', ['charge', 'charging', 'ram', 'roll', 'runningattack']],
-    ['ATK', ['attack', 'atk', 'active', 'shoot', 'bite', 'pound']],
+    ['ATK', ['attack', 'atk', 'active', 'shoot', 'bite', 'pound', 'explode']],
   ];
   function phase(e) {
     const tokens = (e.sg_state + '_' + e.anim).toLowerCase().split('_');
