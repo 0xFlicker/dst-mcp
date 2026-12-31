@@ -2171,6 +2171,8 @@ struct Reward {
     cumulative: f32,
     dark_ticks: u32,
     closest_escape: Option<f32>,
+    blind_weapon: Option<(Guid, bool)>,
+    reversals: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2230,6 +2232,23 @@ impl TerminalOutcome {
 }
 
 impl Reward {
+    // Only consecutive requests that reverse the same weapon's observed
+    // hand/bag state in darkness count. Repeated input during RPC lag,
+    // changing items and restoring vision break or avoid the charge.
+    fn blind_reversal_cost(&mut self, weapon: Option<(Guid, bool)>) -> f32 {
+        let previous = self.blind_weapon;
+        self.blind_weapon = weapon;
+        if let (Some((prev, held)), Some((now, equipped))) = (previous, weapon) {
+            if prev == now && held != equipped {
+                // Difference of 2*n/(40+n), at most two points per episode.
+                let n = self.reversals as f32;
+                self.reversals += 1;
+                return 80.0 / ((40.0 + n) * (41.0 + n));
+            }
+        }
+        0.0
+    }
+
     // The escape waypoint is visible to the actor. Award at most one point
     // over the final 20 units, with no credit for retracing ground or for
     // the location at which a mid-fight escape directive is first issued.
@@ -2825,6 +2844,15 @@ impl RealLuaEnv {
         if elapsed <= 150 {
             reward -= self.last_step_damage / 120.0;
         }
+        let blind_weapon = if !lit_or_nv && action.verb == crate::NativeVerb::InvEquip as u8 {
+            self.delivered.inv[usize::from(action.arg1)]
+                .as_ref()
+                .filter(|item| item.weapon_dmg > 0.0 && !item.light_active && item.light_radius == 0.0)
+                .map(|item| (item.guid, item.slot_kind == crate::InvSlotKind::Hands))
+        } else {
+            None
+        };
+        reward -= self.reward.blind_reversal_cost(blind_weapon);
         if let Some(distance) = escape_distance {
             reward += self.reward.escape_progress(distance);
         }
@@ -3978,6 +4006,24 @@ mod tests {
         }
         assert_eq!(reward.escape_progress(2.0), 0.5);
         assert_eq!(reward.escape_progress(0.0), 0.0);
+    }
+
+    #[test]
+    fn blind_weapon_reversals_are_bounded_and_require_a_slot_change() {
+        let mut reward = Reward::default();
+        let held = Some((Guid(41), true));
+        let stowed = Some((Guid(41), false));
+        for request in [held, held, None, stowed, Some((Guid(42), true)), held] {
+            assert_eq!(reward.blind_reversal_cost(request), 0.0);
+        }
+        let first = reward.blind_reversal_cost(stowed);
+        assert!((first - 2.0 / 41.0).abs() < 1e-6);
+        let total = first + (1..1000)
+            .map(|i| reward.blind_reversal_cost(if i % 2 == 0 { stowed } else { held }))
+            .sum::<f32>();
+        assert!((total - 2000.0 / 1040.0).abs() < 1e-5);
+        assert_eq!(reward.blind_reversal_cost(None), 0.0);
+        assert_eq!(reward.blind_reversal_cost(stowed), 0.0);
     }
 
     #[test]
