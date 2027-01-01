@@ -4185,6 +4185,45 @@ global.fetch = (url, opts) => {
         self.assertEqual(proc.returncode, 0, msg=f"Node Codex R5 regression test failed: {proc.stderr}\n{proc.stdout}")
         self.assertIn("OK_CODEX_R5", proc.stdout)
 
+    def test_non_best_eval_uploads_latest_and_step_checkpoint_for_replays(self):
+        ingest_app = create_ingest_app(self.store, token=TEST_TOKEN)
+        out_dir = self.root / "nonbest_run"
+        out_dir.mkdir()
+        latest_pt = out_dir / "latest.pt"
+        with _InProcessIngestTransport(ingest_app) as srv:
+            rep = TrainingReporter(
+                tracker_url=srv.url,
+                token=TEST_TOKEN,
+                out_dir=out_dir,
+                experiment="exp-nonbest",
+                run_key="nonbest_replay_run",
+                auto_milestone_replays=False,
+                heartbeat_interval=60.0,
+            )
+            latest_pt.write_bytes(b"NON_BEST_EVAL_WEIGHTS_100")
+            rep.log_eval(
+                step=100,
+                update=1,
+                report=_sample_report(0.67),
+                behavior_text=None,
+                is_best=False,
+                best_checkpoint=None,
+                latest_checkpoint=latest_pt,
+            )
+            rep.finish(flush_timeout=5.0)
+
+        run = next(r for r in self.store.list_runs() if r["run_key"] == "nonbest_replay_run")
+        rid = run["run_id"]
+        opts = self.store.list_checkpoints(rid)
+        values = [o["value"] for o in opts]
+        self.assertIn("latest.pt", values)
+        self.assertTrue(any(v.startswith("checkpoints/step-000000100-") and v.endswith(".pt") for v in values), values)
+        latest_opt = next(o for o in opts if o["value"] == "latest.pt")
+        self.assertIn("step 100", latest_opt["label"])
+        self.assertIn("67.0% win", latest_opt["label"])
+        # Non-best eval must NOT register a champion model version.
+        self.assertEqual(self.store.list_models(), [])
+
 
 if __name__ == "__main__":
     unittest.main()

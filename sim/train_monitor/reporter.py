@@ -396,8 +396,8 @@ class TrainingReporter:
         except OSError:
             return []
 
-    def _snapshot_checkpoint(self, src: Path, step: int) -> tuple[Path, str] | None:
-        """Create an immutable step-addressed snapshot of best.pt before PPO can overwrite it."""
+    def _snapshot_checkpoint(self, src: Path, step: int, prefix: str = "best-step") -> tuple[Path, str] | None:
+        """Create an immutable step-addressed snapshot before PPO can overwrite latest/best."""
         if not src.is_file():
             self._record_error(f"milestone checkpoint missing: {src}")
             return None
@@ -406,7 +406,7 @@ class TrainingReporter:
             digest = sha256_file(src)
             if not digest:
                 return None
-            dest = self._snap_dir / f"best-step-{step:09d}-{digest[:8]}.pt"
+            dest = self._snap_dir / f"{prefix}-{step:09d}-{digest[:8]}.pt"
             if not dest.is_file():
                 tmp = dest.with_suffix(".pt.tmp")
                 shutil.copy2(src, tmp)
@@ -438,12 +438,13 @@ class TrainingReporter:
         behavior_text: str | None,
         is_best: bool,
         best_checkpoint: Path | None = None,
+        latest_checkpoint: Path | None = None,
     ) -> None:
         try:
             ckpt_rel = None
             snap_path = None
             if is_best and best_checkpoint is not None:
-                snap = self._snapshot_checkpoint(Path(best_checkpoint), int(step))
+                snap = self._snapshot_checkpoint(Path(best_checkpoint), int(step), prefix="best-step")
                 if snap is not None:
                     snap_path, digest = snap
                     ckpt_rel = f"checkpoints/best-step-{int(step):09d}-{digest[:8]}.pt"
@@ -451,7 +452,18 @@ class TrainingReporter:
                         "kind": "artifact_file",
                         "rel_path": ckpt_rel,
                         "local_path": str(snap_path.resolve()),
-                        "also_alias_rel": "checkpoints/best.pt",
+                        "also_alias_rel": ["checkpoints/best.pt", "checkpoints/latest.pt"],
+                    })
+            elif latest_checkpoint is not None:
+                snap = self._snapshot_checkpoint(Path(latest_checkpoint), int(step), prefix="step")
+                if snap is not None:
+                    snap_path, digest = snap
+                    ckpt_rel = f"checkpoints/step-{int(step):09d}-{digest[:8]}.pt"
+                    self._enqueue_mem({
+                        "kind": "artifact_file",
+                        "rel_path": ckpt_rel,
+                        "local_path": str(snap_path.resolve()),
+                        "also_alias_rel": "checkpoints/latest.pt",
                     })
             self._enqueue_mem({
                 "kind": "eval",
@@ -707,9 +719,11 @@ class TrainingReporter:
             }
             _post_binary(f"{self.base_url}/ingest/v1/runs/{run_id}/artifact", self.token, data, extra_headers=hdrs)
             alias_rel = item.get("also_alias_rel")
-            if alias_rel:
-                hdrs["X-Artifact-Path"] = alias_rel
-                _post_binary(f"{self.base_url}/ingest/v1/runs/{run_id}/artifact", self.token, data, extra_headers=hdrs)
+            aliases = alias_rel if isinstance(alias_rel, (list, tuple)) else ([alias_rel] if alias_rel else [])
+            for a_rel in aliases:
+                if a_rel:
+                    hdrs["X-Artifact-Path"] = a_rel
+                    _post_binary(f"{self.base_url}/ingest/v1/runs/{run_id}/artifact", self.token, data, extra_headers=hdrs)
 
     def _writer_and_sender_loop(self) -> None:
         # Repair any truncated trailing spool line from a previous crash BEFORE appending init.

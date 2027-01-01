@@ -41,7 +41,7 @@ SCALAR_METRIC_KEYS = (
 
 RESERVED_TAG_PREFIXES = ("dst.", "mlflow.")
 ALLOWED_HEARTBEAT_STATUSES = frozenset({"running", "finished", "failed", "stopped"})
-_IMMUTABLE_CKPT_RE = re.compile(r"^best-step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
+_IMMUTABLE_CKPT_RE = re.compile(r"^(?:best-)?step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
 _REGISTERED_CKPT_RE = re.compile(r"^step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
 
 
@@ -1593,11 +1593,16 @@ class MonitorStore:
             evals = _read_jsonl(art / "monitor" / "evals_index.jsonl")
             eval_by_rel: dict[str, dict[str, Any]] = {}
             best_evals_by_sha: dict[str, dict[str, Any]] = {}
+            any_evals_by_sha: dict[str, dict[str, Any]] = {}
             for ev in evals:
                 rel = ev.get("checkpoint_relpath")
                 if isinstance(rel, str) and rel:
                     eval_by_rel[rel] = ev
                 ev_sha = ev.get("checkpoint_sha256")
+                if isinstance(ev_sha, str) and ev_sha:
+                    prev_any = any_evals_by_sha.get(ev_sha)
+                    if prev_any is None or int(ev.get("step", 0)) >= int(prev_any.get("step", 0)):
+                        any_evals_by_sha[ev_sha] = ev
                 if ev.get("is_best") and isinstance(ev_sha, str) and ev_sha:
                     prev_ev = best_evals_by_sha.get(ev_sha)
                     if prev_ev is None or int(ev.get("step", 0)) >= int(prev_ev.get("step", 0)):
@@ -1619,13 +1624,16 @@ class MonitorStore:
                 except (FileNotFoundError, ValueError, OSError, RuntimeError):
                     continue
                 label = alias_name
-                if alias_name == "best.pt":
-                    resolved_sha = sha256_file(resolved_alias, use_cache=False)
-                    matched_ev = best_evals_by_sha.get(resolved_sha) if resolved_sha else None
-                    if matched_ev is not None:
-                        meta = _eval_meta_text(matched_ev)
-                        if meta:
-                            label = f"best.pt ({meta})"
+                resolved_sha = sha256_file(resolved_alias, use_cache=False)
+                matched_ev = (
+                    best_evals_by_sha.get(resolved_sha)
+                    if alias_name == "best.pt"
+                    else any_evals_by_sha.get(resolved_sha)
+                ) if resolved_sha else None
+                if matched_ev is not None:
+                    meta = _eval_meta_text(matched_ev)
+                    if meta:
+                        label = f"{alias_name} ({meta})"
                 _add(alias_name, label, kind)
 
             # 2. Versioned/immutable checkpoints inside run artifacts (newest first)

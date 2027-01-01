@@ -1401,7 +1401,9 @@ def _train(cfg, pool):
                     if eval_report is not None:
                         reporter.log_eval(
                             step=steps, update=update, report=eval_report, behavior_text=eval_tables,
-                            is_best=improved, best_checkpoint=(out / "best.pt") if improved else None,
+                            is_best=improved,
+                            best_checkpoint=(out / "best.pt") if improved else None,
+                            latest_checkpoint=(out / "latest.pt"),
                         )
         completed_cleanly = True
     finally:
