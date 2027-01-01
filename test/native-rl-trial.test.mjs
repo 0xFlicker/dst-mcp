@@ -989,6 +989,9 @@ GLOBAL = {
     SPOILED_FOOD_HEALTH = 0, SPOILED_FOOD_HUNGER = 0.5,
   },
   ACTIONS = {
+    ATTACK = { code = 1, id = "ATTACK", canforce = true },
+    FEEDPLAYER = { code = 2, id = "FEEDPLAYER", canforce = true },
+    TOSS = { code = 3, id = "TOSS" },
     EAT = { code = 11, id = "EAT" },
     EQUIP = { code = 12, id = "EQUIP" },
     UNEQUIP = { code = 13, id = "UNEQUIP" },
@@ -996,6 +999,8 @@ GLOBAL = {
   RPC = {
     DirectWalking = "DirectWalking",
     StopWalking = "StopWalking",
+    LeftClick = "LeftClick",
+    RightClick = "RightClick",
     UseItemFromInvTile = "UseItemFromInvTile",
   },
   Ents = ents_by_guid,
@@ -1009,7 +1014,10 @@ GLOBAL = {
   },
   TheSim = { FindEntities = function() return {} end, GetLightAtPoint = function() return 1 end },
   CanEntitySeePoint = function() return true end,
-  SendRPCToServer = function(rpc, a, b) rpcs[#rpcs + 1] = { rpc = rpc, code = a, item = b } end,
+  SendRPCToServer = function(rpc, ...)
+    local args = { ... }
+    rpcs[#rpcs + 1] = { rpc = rpc, code = args[1], item = args[2], args = args }
+  end,
   json = { encode_compliant = function() return "{}" end, decode = function() return {} end },
 }
 
@@ -1059,6 +1067,27 @@ native_rl.dispatch_action({ dispatch = { verb = 3, move_active = true, move_dir 
 assert(#rpcs == 2, "expected 2 UseItemFromInvTile RPCs, got " .. tostring(#rpcs))
 assert(rpcs[1].rpc == "UseItemFromInvTile" and rpcs[1].code == 11 and rpcs[1].item == bp_blue, "backpack EAT must dispatch RPC.UseItemFromInvTile(ACTIONS.EAT.code, bp_blue)")
 assert(rpcs[2].rpc == "UseItemFromInvTile" and rpcs[2].code == 12 and rpcs[2].item == bp_hambat, "backpack EQUIP must dispatch RPC.UseItemFromInvTile(ACTIONS.EQUIP.code, bp_hambat)")
+
+-- WORLD_PRIMARY ATTACK & WORLD_SECONDARY canforce actions MUST pass noforce = act_obj.canforce (true)
+-- with Lag Comp OFF so server closes distance instead of forcing an in-place swing!
+local boss = {
+  GUID = 900, prefab = "minotaur",
+  IsValid = function() return true end,
+  Transform = { GetWorldPosition = function() return 8, 0, 0 end },
+}
+ents_by_guid[900] = boss
+native_rl.dispatch_action({ dispatch = { verb = 1, move_active = false, action_code = "ATTACK", target_guid = 900 } })
+native_rl.dispatch_action({ dispatch = { verb = 2, move_active = false, action_code = "FEEDPLAYER", target_guid = 900 } })
+native_rl.dispatch_action({ dispatch = { verb = 4, move_active = false, action_code = "TOSS", toss_target = { 3, 0 } } })
+assert(#rpcs == 5, "expected 5 total RPCs, got " .. tostring(#rpcs))
+-- LeftClick args: (code, x, z, target, isreleased, controlmods, noforce, mod_name, platform, is_on_platform)
+assert(rpcs[3].rpc == "LeftClick" and rpcs[3].args[1] == 1 and rpcs[3].args[4] == boss and rpcs[3].args[6] == 2 and rpcs[3].args[7] == true,
+  "WORLD_PRIMARY ATTACK must pass noforce=true (ACTIONS.ATTACK.canforce), got " .. tostring(rpcs[3].args[7]))
+-- RightClick args: (code, x, z, target, rotation, isreleased, controlmods, noforce, mod_name, platform, is_on_platform)
+assert(rpcs[4].rpc == "RightClick" and rpcs[4].args[1] == 2 and rpcs[4].args[4] == boss and rpcs[4].args[8] == true,
+  "WORLD_SECONDARY canforce action must pass noforce=true, got " .. tostring(rpcs[4].args[8]))
+assert(rpcs[5].rpc == "RightClick" and rpcs[5].args[1] == 3 and rpcs[5].args[8] == nil,
+  "TOSS (canforce=nil) must pass noforce=nil, got " .. tostring(rpcs[5].args[8]))
 return "OK"
 `;
     const rc = lauxlib.luaL_dostring(L, to_luastring(script));

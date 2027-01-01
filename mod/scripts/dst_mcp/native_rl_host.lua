@@ -1279,7 +1279,9 @@ function M.bind(ctx)
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
                 local mod = (act_code == "ATTACK") and 2 or 0
-                G.SendRPCToServer(G.RPC.LeftClick, act_obj.code, cx, cz, target, true, mod, nil, nil, nil, false)
+                -- Lag Comp OFF (`playercontroller.lua:4926`): pass `noforce = act_obj.canforce`
+                -- so server closes distance instead of forcing `ATTACK` in place (`lmb.forced = true`).
+                G.SendRPCToServer(G.RPC.LeftClick, act_obj.code, cx, cz, target, true, mod, act_obj.canforce, act_obj.mod_name, nil, false)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             end
         elseif verb == 2 then -- WORLD_SECONDARY
@@ -1287,7 +1289,7 @@ function M.bind(ctx)
             if target and target:IsValid() and target.Transform and act_obj then
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
-                G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, target, nil, true, 0, nil, nil, nil, false)
+                G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, target, nil, true, 0, act_obj.canforce, act_obj.mod_name, nil, false)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             end
         elseif verb == 3 then -- INV_EQUIP (instant)
@@ -1299,7 +1301,7 @@ function M.bind(ctx)
         elseif verb == 4 then -- INV_USE (buffered)
             if act_code == "TOSS" and type(d.toss_target) == "table" and G.ACTIONS.TOSS then
                 local cx, cz = clamp_click(px, pz, tonumber(d.toss_target[1]) or px, tonumber(d.toss_target[2]) or pz)
-                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, cx, cz, nil, nil, true, 0, nil, nil, nil, false)
+                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, cx, cz, nil, nil, true, 0, G.ACTIONS.TOSS.canforce, G.ACTIONS.TOSS.mod_name, nil, false)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             else
                 local item = d.src_guid and ents[tonumber(d.src_guid)] or nil
