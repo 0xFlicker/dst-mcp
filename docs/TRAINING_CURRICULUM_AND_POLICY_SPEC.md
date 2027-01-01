@@ -1,8 +1,9 @@
-# DST Native RL (`dst_native_v1`) — Policy Contract & Realistic Combat Training Set
+# DST Native RL (`dst_native_v1.2`) — Policy Contract & Realistic Combat Training Set
 
-**Status:** Approved & Locked for Implementation  
-**Target Build:** Don't Starve Together Build `768999` (30 Hz sim, 15 Hz policy, **Lag Compensation OFF**)  
-**Scope:** Wilson **Overworld** and **Caves / Ruins** combat & survival policies (`sim/dst-rust-sim` + `sim/native_train/`). **Ancient Guardian** remains a separate `dst_native_v1` specialist trained after Overworld & Caves pass `val.bin` (see §5).
+**Status:** Active Specification (`dst_native_v1.2`, `schema_version = 3`, `obs[2347]`)
+**Target Build:** Don't Starve Together Build `768999` (30 Hz sim, 15 Hz policy, **Lag Compensation OFF**)
+**Scope:** Wilson **Overworld**, **Caves / Ruins**, and **Ancient Guardian** combat & survival policies (`sim/dst-rust-sim` + `sim/native_train/`).
+**Editable Inventory Spec:** See [TRAINING_INVENTORIES.md](TRAINING_INVENTORIES.md) (`T0`–`T5` realistic survival inventories & full slot shuffling).
 
 ---
 
@@ -11,7 +12,7 @@
 ### 1.1 External Directive Ownership (Actor Always Obeys)
 The combat/tactical model does **not** unilaterally invent or override its mission. If an external planner tells Wilson `FightClear` or `TargetMobs` in a bad spot, Wilson fights to complete that order rather than exploiting "run away" to dodge PPO death penalties. Changing missions belongs strictly to the external planner (`dst-mcp` autonomy / operator / high-level controller).
 
-To give the external planner crisp, unambiguous control over Wilson, we upgrade the task-conditioning block from `dst_native_v1.0` (`2313` floats) to **`dst_native_v1.1` (`2346` floats, locked before the first large run)**:
+To give the external planner crisp, unambiguous control over Wilson, `dst_native_v1.2` (`obs[2347]`, `schema_version = 3`, adding `has_torch_toss` at `self_obs[50]`) defines:
 - **`self_obs[41..50]` (`9` floats, +1 mode bit):** 5 mutually exclusive directive modes + optional waypoint `(active, dx/32, dz/32, dist/32)`:
   1. **`FightClear`** — Clear all hostile / aggroed threats in the engagement. Neutral/friendly mobs (e.g., `pigman` fighting hounds, passive `beefalo`/`bunnyman`) are **unscored bystanders** unless they aggro Wilson. Recover dropped light/gear & wanted drops once safe.
   2. **`TargetMobs`** — Surgical kill list. Only entities marked **`is_designated_target = 1.0`** must be defeated. All other mobs (e.g., the other Beefalo in a herd, a nearby Pigman, an extra Tentacle) are **unscored bystanders** — ignore, space around, or dodge them; only strike a bystander if strictly needed to survive or reach a designated target.
@@ -47,20 +48,14 @@ To give the external planner crisp, unambiguous control over Wilson, we upgrade 
 
 To prevent memorizing fixed setups while staying strictly within realistic DST gameplay:
 
-### 2.1 Realistic Progression Kit Tiers (No More Uniform "Axe + Double 100% Armor")
-Every combat scenario draws from the **plausible progression tier(s)** a real Wilson actually wears in that encounter — never an axe against 3 clockworks, and never full log suit + football hat against a single early spider:
+### 2.1 Realistic Progression Kit Tiers (`T0`–`T5`, Cluttered & Randomly Shuffled)
+Every combat scenario draws from the **plausible progression tier(s)** a real Wilson actually carries — **with realistic survival clutter filling 35%–100% of main + backpack overflow slots and full random slot-order shuffling every reset** so the policy attends to `weapon_dmg`, `armor_absorb`, `eat_hp`, and `light_radius` instead of memorizing slot numbers.
 
-| Kit Tier | Typical Game Phase | Weapon(s) | Armor / Body | Light / Vision | Food / Utility |
-|---|---|---|---|---|---|
-| **`T0_BARE`** | Day 1–3 opening | `axe` or `spear` | **None** | `torch` (+ `2 twigs, 2 cutgrass`) | `carrot` / `berries` / `butterflywings` |
-| **`T1_EARLY`** | Days 3–10 Surface | `axe` or `spear` | **Single** `armorwood` *or* `footballhat` (+ `backpack` on body when head-armored) | `torch` (fuel `20–100%`) + `twigs/cutgrass` | `carrot`, `berries`, `butterflywings`, optional `healingsalve` |
-| **`T2_MID_SURFACE`** | Days 10–25 Surface | `spear` or `hambat` (freshness `35–100%`), **`cane` in ~20–25% of draws** for kite juggling | `footballhat` + (`backpack` *or* `armorwood`), sometimes backup helm/suit or craft mats | `lantern` (fuel `15–100%`) + `lightbulb` *or* `torch` | `perogies` / `trailmix` / `butterflymuffin` / `healingsalve` |
-| **`T3_CAVES`** | Caves exploration | `hambat` (`40–100%`) or `tentaclespike` or `spear` + backup weapon, **`cane` in ~20–25% of draws** | `footballhat` + (`backpack` *or* `armorwood`), optional spare helm/mats | `lantern` (in hand or bag, fuel `12–100%`) + `minerhat` + `lightbulb` | `perogies`, `blue_cap`, `healingsalve`, `twigs/cutgrass` |
-| **`T4_RUINS`** | Deep Ruins | `hambat` (`50–100%`) or **`ruins_bat` (Thulecite Club)** or `tentaclespike`, **`cane` (~25%) / `yellowamulet`** swaps | `footballhat` / `ruinshat` + (`backpack` *or* `armorwood` *or* `armormarble`) | `lantern` + `minerhat` + `molehat` + `lightbulb` | `perogies`, `blue_cap`, `panflute` (only in multi-mob / escape-capable kits) |
+**Authoritative editable tier definitions (tools, mats, foods, durability ranges, backpack splits, and AG sanity mix):** [TRAINING_INVENTORIES.md](TRAINING_INVENTORIES.md) (`T0` Day 1–2 Bare, `T1` Early Surface, `T2` Mid Surface, `T3` Caves, `T4` Deep Ruins, `T5` Endgame / Ancient Guardian Arrival).
 
 ### 2.2 Per-Episode Domain Randomization (Every Training Episode)
 - **Vitals & Condition:**
-  - Starting HP randomized within tier-plausible bounds (`75–150` normal; `50–95` in low-HP/heal/bailout draws).
+  - Starting HP randomized within tier-plausible bounds (`85–150` normal; **`35–75` in 20% of Fight-stance low-HP grit draws** and `50–95` in stressed draws).
   - Armor & weapon durability randomized (`20–100%`; `12–30%` on gear-swap/craft stress draws); Ham Bat freshness randomized (`35–100%`).
   - Light fuel randomized (`15–100%`; `10–22%` on refuel-pressure draws).
   - **NO free auto-spawned ground lantern!** If it is night or Caves, Wilson starts holding or carrying his own light (`torch`, `lantern`, `minerhat`, or `molehat`) and must decide whether to drop the lantern, wear a hat light, swap to weapon, refuel, and pick the lantern back up before finishing.
@@ -70,7 +65,7 @@ Every combat scenario draws from the **plausible progression tier(s)** a real Wi
   - `SocialPack`: Neutral/semi-spaced group (`beefalo` herd, `pigman`, `bunnyman`, `lightninggoat` herd, `spiderden`) where engaging one triggers DST's real Lua social-aggro / herd split mechanics.
   - `NaturalFaction`: Real DST faction behavior left intact (e.g., `pigman` vs `hound` in `ow_pig_hound_pack` fights the hounds naturally!).
 - **Seasonal Variation (`self_obs[36..40]` = `autumn` / `winter` / `spring` / `summer`):**
-  - Seasons are already exposed in `dst_native_v1.1` (`self_obs[36..40]` one-hot — zero ABI change) and randomized across Overworld episodes (`50%` Spring on spider/bee scenarios, balanced across all 4 seasons elsewhere).
+  - Seasons are exposed in `dst_native_v1.2` (`self_obs[36..40]` one-hot) and randomized across Overworld episodes (`50%` Spring on spider/bee scenarios, balanced across all 4 seasons elsewhere).
   - Real Build `768999` `SpringCombatMod (1.33×)` runs natively: in **Spring**, spiders summon warriors from **`15.96u`** (vs `12.0u`), spider dens hold `{3, 7, 11}` spiders (vs `{3, 6, 9}`), and worker `bee`s turn red & hostile (`SpringBeeRetarget`).
 - **Real Map Geometry (`train.bin` `3,206` arenas / `val.bin` `673` arenas) Matched by Archetype:**
   - Archetype `0` (open field / Ruins room), Archetype `1` (forest / rocky / corridor / stalagmite), Archetype `2` (coast / chasm / labyrinth bridge) matched to biome-appropriate scenarios rather than uniform random rolls.
@@ -88,14 +83,10 @@ Every combat scenario draws from the **plausible progression tier(s)** a real Wi
 
 ---
 
-## 3. Proposed Realistic Combat Training Set
+## 3. Realistic Combat Training Set
 
-### 3.1 New Prefabs Needed Before Training (8 Prefabs + 2 Light Props)
-Most of the roster (113 prefabs) is **already hydrated and tested** in [simulation.rs](../sim/dst-rust-sim/crates/dst-sim/src/simulation.rs#L55-L145). Based on your feedback, we only need to hydrate and parity-test these additions in Stage 1b:
-- **Overworld mobs:** `otter` (Marotter), `catcoon`, `merm` (note: `werepig` is already native `pigman` via `werebeast:SetWere()`!).
-- **Caves mobs:** `mushgnome`, `molebat` (naked mole rat).
-- **Caves lighting props:** `fissure` / `fissure_lower` / `nightmarelight`.
-- **Ruins weapon:** `ruins_bat` (Thulecite Club; `hambat`, `tentaclespike`, `spear`, `cane`, `yellowamulet`, `ruinshat`, `slurtlehat`, `armormarble`, `molehat`, `minerhat`, `panflute` are already hydrated!).
+### 3.1 Hydrated Prefab Roster
+All `122` core combat/world prefabs + `12` child FX (including `otter`, `catcoon`, `merm`, `mushgnome`, `molebat`, `fissure`/`fissure_lower`/`nightmarelight`, and `ruins_bat`) are hydrated and parity-tested in [simulation.rs](../sim/dst-rust-sim/crates/dst-sim/src/simulation.rs). Additional survival-clutter prefabs (tools, mats, cooked foods, Ruins loot marked `*` in [TRAINING_INVENTORIES.md](TRAINING_INVENTORIES.md)) are slated for Phase 1 hydration once the inventory spec is reviewed.
 
 ---
 
@@ -176,34 +167,42 @@ Organized into **3 curriculum stages** (all using realistic randomized kits & re
 
 ---
 
-## 4. Reward Shaping & Anti-Exploit Rules
+## 4. Reward Shaping & Anti-Exploit Rules (Optimize DPS + Damage Taken)
 
-1. **Bounded Potential-Based Progress + Clean Terminal Outcomes:**
-   - Damage dealt (capped at mob max HP, **only on goal/hostile mobs** — hitting neutral bystanders gives **negative reward `-0.5`**!), kills, and HP-loss penalty (heavily amplified on `ow_s1_spider_zero_hit` and `ow_s1_tentacle_solo` to enforce 0-hit kiting).
-   - **Cap utility shaping bonuses** (`forage`, `craft`, `refuel` only credited when genuinely needed: e.g., refuel only when item `< 50%`, craft only when low light/armor/weapon, forage only on natural/dropped non-owned loot) so Wilson can never farm shaping points.
-2. **Pan Flute Economy Rules (Native RL, Zero Hardcoded Lua Gates):**
+When ordered into a combat stance (`FightClear` or `TargetMobs`), **realized DPS and damage taken are the two primary scoring objectives**. Very few DST mobs require taking any damage at all — the reward must push Wilson toward optimal, relentless, animation-cancelled kiting and clean dodging rather than timid fleeing.
+
+1. **Close the Timeout Fleeing Loophole (`FightClear` & `TargetMobs`):**
+   - **Timeout must penalize at least as hard as Death** (scaled by remaining goal HP) so running out the clock is never cheaper than fighting.
+   - Disengagement belongs strictly to **`EvadeEscape`**, triggered by the external planner using the Risk Advisor (`p_win`, `p_death_5s`, `expected_dmg_5s`). At low HP in a Fight stance, Wilson should tighten dodging, armor swaps, and heal windows — never abandon the fight.
+2. **Maximize DPS & Clean Kiting (Zero/Low-Hit Tempo):**
+   - **Kill-tempo / DPS victory bonus:** Scale victory reward by kill speed / realized DPS alongside a strong **zero-hit / low-hit clean-win multiplier** so fast walk-cancelled kiting strictly beats slow, timid single-tap loops.
+   - **Active-combat engagement pressure:** Apply bounded no-damage stall pressure when a live target is visible and Wilson goes several seconds without dealing damage (paused during active enemy windup/dodge, healing, or light recovery).
+   - **Zero-damage pressure:** Heavily penalize HP loss and early contacts across all kiteable mobs (especially `ow_s1_spider_zero_hit`, `ow_s1_tentacle_solo`, and melee kiting matchups); healing helps survival but never erases the cost of taking an avoidable hit.
+   - **Bystander discipline:** Damage is credited only on goal/hostile mobs; hitting neutral bystanders incurs negative reward (`-0.5`).
+   - **Bounded utility shaping:** `forage`, `craft`, and `refuel` only credit when genuinely needed (`< 50%` fuel, low light/armor/weapon, non-owned loot) so Wilson cannot farm shaping points.
+3. **Pan Flute Economy Rules (Native RL, Zero Hardcoded Lua Gates):**
    - **Immune cast** (no sleepable threats in range, or only shadows/`frankenpig`): **`-2.5`** (extreme penalty).
    - **Fight / StandGround / Forage waste:** **`-1.5`** (strongly discourages spamming Pan Flute when Wilson was ordered to fight).
    - **`EvadeEscape` against sleepable threats:** small **`-0.15` charge cost** (worth paying when saving Wilson from `-3.0` death or stagger-lock against 3 shadow monkeys / 3 clockworks, NOT worth wasting on an easy open flee!).
-3. **Gear & Light Preservation:**
+4. **Gear & Light Preservation:**
    - Leaving a dropped `lantern` or knocked-off `footballhat`/`minerhat`/`molehat` behind at victory/completion incurs a **`-1.0` abandoned-gear penalty** (except in `EvadeEscape` emergency bailouts where surviving takes priority!).
-4. **`StandGround` Anchor Return:**
+5. **`StandGround` Anchor Return:**
    - Victory/completion requires threats defeated **and** Wilson back within `3.0u` of the anchor waypoint (with light intact if dark/night).
 
 ---
 
 ## 5. Model Topology & Training Roadmap
 
-| Model | Scope | Architecture | When |
+| Model | Scope | Architecture | Notes |
 |---|---|---|---|
-| **`wilson_overworld`** | All Overworld Stage A + B scenarios + shared sanity shadows/spiders | `dst_native_v1.1` (`d=256, L=4, gru=256`, `HL-Gauss` privileged critic + Risk Advisor head) | **First large Linux GPU run** |
-| **`wilson_caves`** | All Caves & Ruins Stage A + B scenarios + realistic cave lighting | Same `dst_native_v1.1` architecture | **Second large Linux GPU run** (can test warm-start from `wilson_overworld` vs fresh) |
-| **`wilson_ag`** | Dedicated Ancient Guardian specialist (multi-phase `900s` Ruins Labyrinth) | Exact same `dst_native_v1.1` architecture & live client adapter | **Deferred** until Overworld + Caves pass `val.bin` |
+| **`wilson_overworld`** | All 29 Overworld Stage A + B scenarios (`T0`–`T2` cluttered/shuffled kits) | `dst_native_v1.2` (`d=192–256, L=3–4, gru=256`, `HL-Gauss` privileged critic + Risk Advisor head) | Phase 1–2 upgrade: DPS/anti-flee reward + Stage B weak spots |
+| **`wilson_caves`** | All 22 Caves & Ruins Stage A + B scenarios (`T3`–`T4` cluttered/shuffled kits) | Same `dst_native_v1.2` architecture | Phase 1–2 upgrade: DPS/anti-flee reward + cluttered packs |
+| **`wilson_ag`** | Dedicated Ancient Guardian specialist (`dst_guardian_rooms_v2` quake+spawner rooms, `T5` cluttered/shuffled arrival kits) | Exact same `dst_native_v1.2` architecture & live client adapter | Phase 1–2 upgrade: **`65%` low-sanity (`<50%`) Terrorbeak/Crawling Horror co-spawns**, anti-corner-pinning geometry, DPS + damage-taken optimization |
 
-**Why keep Overworld, Caves, and AG as 3 checkpoints sharing 1 identical `dst_native_v1.1` schema/adapter?**
-- **Zero extra runtime code** — the live Lua client adapter & inference server speak one locked `dst_native_v1.1` contract and simply swap weights by shard / boss encounter.
+**Why keep Overworld, Caves, and AG as 3 checkpoints sharing 1 identical `dst_native_v1.2` schema/adapter?**
+- **Zero extra runtime code** — the live Lua client adapter ([native_rl_host.lua](../mod/scripts/dst_mcp/native_rl_host.lua)) & loopback server ([serve.py](../sim/native_train/serve.py)) speak one locked `dst_native_v1.2` contract and swap weights by shard / boss encounter.
 - **2×–3× faster convergence & no interference** — Overworld doesn't spend gradient budget on Ruins chasms/monkeys/fissures, Caves doesn't spend it on Beefalo herds/Volt Goats/Marotters, and 15-minute AG episodes don't destabilize GAE horizons for 60-second combat skirmishes.
-- **Compact pure-Lua Workshop distillation** — each specialist stays small and fast (`0 KB/step` GC) when distilled for standalone `Constant Mind`.
+- **Compact pure-Lua Workshop distillation (Phase 3)** — each specialist distills cleanly into zero-HTTP pure-Lua 5.1.4 inference (`0 KB/step` GC) for standalone `Constant Mind`.
 
 ---
 
@@ -224,10 +223,12 @@ Measured directly against `DstNativeV1ActorCritic` in [model.py](../sim/native_t
 
 ---
 
-## 7. Implementation Execution Order (Approved)
+## 7. Next-Phase Execution Order
 
-1. **Prefabs & World Hooks:** Hydrate the 9 new prefabs (`otter`, `catcoon`, `merm`, `mushgnome`, `molebat`, `fissure`/`fissure_lower`/`nightmarelight`, `ruins_bat`) + `roster_parity.rs` tests.
-2. **`dst_native_v1.1` Contract & Viewer Visibility:** Add `TargetMobs` + `ent_obs[i, 32] = is_designated_target`, add the zero-cheat Actor-Side Risk Advisor head (`p_win`, `p_death_5s`, `expected_dmg_5s`), emit risk metrics into `.rl.jsonl`, and render them in `dst-viewer` HUD + timeline sparkline.
-3. **Realistic Combat Training Set (`real_lua_env.rs` + `behavior_runner.py` + `ppo.py`):** Implement `T0–T4` randomized kits (incl. `~20–25%` walking cane in `T2+`), remove the free ground lantern, add spawn stances (`Hostile`/`Neutral`/`SocialPack`/`NaturalFaction`), archetype-matched `train.bin` arenas, cave lighting variations, Pan Flute economy, mid-episode `EvadeEscape` mode-switch drills, all-scenario `TIER_TARGETS`, and `grad_accum_steps` + CUDA BF16/TF32 support in [ppo.py](../sim/native_train/ppo.py).
-4. **Linux GPU Benchmark & First Sweeps:** Benchmark real-Lua x86_64 `MpSimPool` (JIT-on vs off) on the WSL2 CUDA target (RTX 3070) / Colab L4, then launch staged Overworld & Caves sweeps (keeping paid GCP/AWS off until local/Colab models prove the curriculum).
+See [HANDOFF.md](HANDOFF.md#2-active-next-stage-roadmap-phases-15) for the full 5-phase plan:
+1. **Phase 1:** Lock [TRAINING_INVENTORIES.md](TRAINING_INVENTORIES.md) into `config/training-inventories.json` + hydrate clutter prefabs + implement full main/overflow slot shuffling, DPS + damage-taken relentless Fight-stance reward redesign (closing the Timeout loophole), AG low-sanity shadow co-spawns, and anti-corner-pinning geometry.
+2. **Phase 2:** Re-train Overworld, Caves, and Ancient Guardian `dst_native_v1.2` champions on GPU, verify live on Steam (Lag Comp OFF, `4ef792a`), then grade on locked one-shot `test.bin` and locked AG test saves.
+3. **Phase 3:** Cut over live autonomous planners (`survival.mjs`, `expedition.mjs`, `labyrinth.mjs`) to `dst_native_rl_mode` + Risk Advisor, remove temporary Lua overrides, and distill `dst_native_v1.2` into zero-HTTP pure-Lua 5.1.4 inference for standalone `Constant Mind`.
+4. **Phase 4:** Extend `dst-rust-sim` with dynamic `world.net` drivers (`clock`, `seasons`, `nightmareclock`, `weather`, `caveweather`) and full 2-pass save persistence (`SpawnSaveRecord` → `SetPersistData` → `LoadPostPass`).
+5. **Phase 5:** Retire legacy simulators/trainers/viewers/hosts, run full privacy/minutia audit, refresh `README.md` + 2.5D/2D viewer GIFs/screenshots, and publish the release to GitHub and Hugging Face.
 

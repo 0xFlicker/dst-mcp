@@ -2,11 +2,11 @@
 
 ## Read first
 
-1. Read `docs/HANDOFF.md` for the verified state, operator preferences, unresolved movement issue, and PC acceptance plan.
+1. Read `docs/HANDOFF.md` for the verified state, active roadmap, operator preferences, and acceptance plan.
 2. Read `README.md` for setup and commands.
 3. Read `mod/AGENTS.md` before touching Lua. Consult `scripts/AGENTS.md` for installation or game-server lifecycle work and `src/AGENTS.md` for the MCP bridge.
 
-This repository is **intentionally public**. The project controls a real Don't Starve Together **Steam client** through MCP. On macOS and Windows, the client joined a dedicated server and selected Wilson. He collected a wild carrot, natural loose twigs and grass, then moved and stopped. Windows live evidence is in `validation.windows.json`. The operator reported smooth MCP walking with Lag Compensation OFF. A controlled same-route manual/MCP comparison remains outstanding.
+This repository is **intentionally public**. The project controls a real Don't Starve Together **Steam client** through MCP with **Lag Compensation OFF**, paired with the MapUNet v3 fog-of-war oracle (`map_model/`) and the headless Rust Build `768999` simulator + `dst_native_v1.2` RL stack (`sim/dst-rust-sim/`, `sim/native_train/`).
 
 ## Operator intent and boundaries
 
@@ -22,7 +22,7 @@ This repository is **intentionally public**. The project controls a real Don't S
   equipment/mob setup and native checkpoint resets. Keep trial setup and evaluator
   data separate from the client combat policy; do not feed hidden server state to
   the actor or label controlled trials as ordinary survival acceptance.
-- The operator prefers **lag compensation OFF** for manual play. Do not change that setting automatically or present enabling it as the permanent fix. Manual Mac play also exhibited walking interspersed with position jumps; enabling prediction removed the visible symptom. Root cause is unproven.
+- Keep **Lag Compensation OFF** for manual and autonomous play. Do not enable it automatically.
 - Carry one torch and keep two cut grass and two twigs for its replacement.
   Keep the torch stowed during day and dusk to conserve fuel. Prefer crafting
   a ready pickaxe first so that making the torch leaves it in inventory. Use
@@ -93,7 +93,8 @@ This repository is **intentionally public**. The project controls a real Don't S
 
 - `mod/`: client-only Lua adapter. Polls localhost and uses DST's native lobby, replicas, action picker, locomotor, and RPCs.
 - `map_model/`: offline DST worldgen dataset generator, 1:1 tile Overworld & Caves MapUNets, geodesic expected-travel-time frontier ranker, and loopback PyTorch inference server (`127.0.0.1:8768`). See `docs/MAP_UNET.md`.
-- `sim/dst-rust-sim/`: self-contained Cargo workspace for the full-game headless Rust DST simulator (`dst-sim`, `dst-rl` / `libdst_rl` C-ABI `SimPool`, `dst-replay`, `dst-viewer`, Build `768999` LuaJIT/Lua 5.1.5 + optional Bullet3) and authoritative DST Native RL v1.0 spec (`sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md`; unified session handoff in `docs/HANDOFF.md`).
+- `sim/dst-rust-sim/`: self-contained Cargo workspace for the full-game headless Rust DST simulator (`dst-sim`, `dst-rl` / `libdst_rl` C-ABI `MpSimPool`, `dst-replay`, `dst-viewer`, Build `768999` LuaJIT/Lua 5.1.5 + optional Bullet3) and authoritative DST Native RL v1.2 spec (`sim/dst-rust-sim/docs/RL_NATIVE_V1_SPEC.md`; unified roadmap & handoff in `docs/HANDOFF.md`).
+- `sim/native_train/` & `sim/train_monitor/`: `dst_native_v1.2` PyTorch PPO trainer, loopback live policy server (`serve.py`), Behavior Runner, and MLflow 3.x + FastAPI training hub.
 - `src/bridge.mjs`: one active command, lifecycle/session tracking, stale-session rejection, completion and timeout state.
 - `src/server.mjs`: Streamable HTTP MCP endpoint and game exchange endpoint, both loopback-only on port 8766.
 - `scripts/call.mjs`: real MCP SDK client for inspection and command calls.
