@@ -653,12 +653,15 @@
     bishop: 3.10, bishop_nightmare: 3.10,
     spider: 1.15, spider_warrior: 1.30, spider_hider: 1.30, spider_spitter: 1.30, spider_dropper: 1.25,
     tentacle: 3.40, bigshadowtentacle: 3.60, shadowtentacle: 2.60, tallbird: 3.30, beefalo: 3.05,
-    bunnyman: 2.75, pigman: 2.25, werepig: 2.50,
+    bunnyman: 2.75, bunnyman_beardlord: 2.75, pigman: 2.25, pigguard: 2.25, werepig: 2.50,
+    merm: 2.25, mermguard: 2.45, lightninggoat: 2.95, lightninggoat_charged: 3.10,
+    catcoon: 1.55, frog: 1.10, otter: 1.70, mushgnome: 2.15, molebat: 1.55, slurper: 1.45,
     hound: 1.55, firehound: 1.60, icehound: 1.60,
-    slurtle: 1.70, snurtle: 1.70, worm: 2.70, bat: 1.45, monkey: 1.65,
+    slurtle: 1.70, snurtle: 1.70, worm: 2.70, bat: 1.45, monkey: 1.65, monkey_nightmare: 1.65,
     crawlinghorror: 2.10, crawlingnightmare: 2.10, terrorbeak: 3.40, nightmarebeak: 3.40,
     deerclops: 5.80, dragonfly: 4.60, bearger: 4.80,
-    pighouse: 6.20,
+    pighouse: 6.20, mermhouse: 5.40, rabbithouse: 6.40, beehive: 2.30, wasphive: 2.45,
+    monkeybarrel: 2.60, tallbirdnest: 1.75, slurtlehole: 3.20, dropperweb: 9.0,
     ruins_statue_mage: 3.90, ruins_statue_mage_nogem: 3.90,
     ruins_statue_head: 2.90, ruins_statue_head_nogem: 2.90,
     pillar_ruins: 16.5, pillar_cave: 16.0, pillar_cave_rock: 16.0,
@@ -680,7 +683,7 @@
   const ONGROUND_PREFABS = new Set([
     'pond', 'pond_cave', 'pond_mos', 'lava_pond', 'oasislake',
     'bishop_targeting_fx', 'bishop_charge2_fx', 'antlion_sinkhole',
-    'burntground', 'animal_track', 'atrium_ritual_marking', 'book_web_ground',
+    'burntground', 'animal_track', 'atrium_ritual_marking', 'book_web_ground', 'dropperweb',
   ]);
   const DIRECTIONAL_ONGROUND_PREFABS = new Set([
     'animal_track', 'bishop_targeting_fx', 'bishop_charge2_fx',
@@ -1806,13 +1809,30 @@
     if (isMinotaurDamaged(entity) && getActorSheet('minotaur_damaged')) {
       return 'minotaur_damaged';
     }
+    const anim = String(entity.anim || '').toLowerCase();
+    const tags = Array.isArray(entity.tags) ? entity.tags : [];
+    if (entity.prefab === 'pigman' && (anim.startsWith('were_') || tags.includes('werepig'))) {
+      return 'werepig';
+    }
+    if (entity.prefab === 'bunnyman' && (anim.startsWith('beard_') || tags.includes('beardlord'))) {
+      return 'bunnyman_beardlord';
+    }
+    if (entity.prefab === 'monkey' && tags.includes('nightmare')) {
+      return 'monkey_nightmare';
+    }
+    if (entity.prefab === 'lightninggoat' && tags.includes('charged')) {
+      return 'lightninggoat_charged';
+    }
     return canonicalAnimKey(entity.prefab);
   }
 
   function getEntitySheet(entity) {
     if (!entity || !entity.prefab) return null;
     const key = resolveEntityAnimKey(entity);
-    return getActorSheet(key) || getActorSheet(entity.prefab);
+    const sheet = getActorSheet(key);
+    if (sheet) return sheet;
+    if (key !== canonicalAnimKey(entity.prefab)) return null;
+    return getActorSheet(entity.prefab);
   }
 
   function resolveAnimSheetRelPath(sheet, useCarry = false) {
@@ -2295,6 +2315,26 @@
       g.beginPath(); g.arc(64, 34, 16, 0, TAU); g.fill(); g.stroke();
       g.fillStyle = '#c45cff';
       g.beginPath(); g.arc(64, 34, 6, 0, TAU); g.fill();
+    } else if (p === 'dropperweb') {
+      // Translucent DST dangling-spider ground cobweb decal
+      g.strokeStyle = 'rgba(235, 232, 224, 0.72)';
+      g.lineWidth = 2.4;
+      for (let i = 0; i < 8; i++) {
+        const a = (i / 8) * TAU;
+        g.beginPath(); g.moveTo(64, 64); g.lineTo(64 + Math.cos(a) * 58, 64 + Math.sin(a) * 58); g.stroke();
+      }
+      for (const r of [16, 30, 44, 56]) {
+        g.beginPath();
+        for (let i = 0; i <= 8; i++) {
+          const a = (i / 8) * TAU;
+          const x = 64 + Math.cos(a) * r;
+          const y = 64 + Math.sin(a) * r;
+          if (i === 0) g.moveTo(x, y); else g.lineTo(x, y);
+        }
+        g.stroke();
+      }
+      g.fillStyle = 'rgba(240, 238, 230, 0.16)';
+      g.beginPath(); g.arc(64, 64, 56, 0, TAU); g.fill();
     } else if (p.includes('spider')) {
       ink(4.5);
       for (const side of [-1, 1]) {
@@ -2389,6 +2429,7 @@
     if (prefab.startsWith('wall_ruins')) return 'wall_ruins';
     if (prefab.startsWith('pillar_ruins')) return 'pillar_ruins';
     if (prefab === 'spiderden_1' || prefab === 'spiderden_2' || prefab === 'spiderden_3') return 'spiderden';
+    if (prefab === 'nightmarefissure') return 'fissure';
     return prefab;
   }
 
@@ -2396,6 +2437,7 @@
     const m = state.manifest;
     if (!m || !m.available || !prefab) return null;
     let p = prefab === 'player' ? 'wilson' : prefab;
+    if (p === 'dropperweb') return null;
     if (isGhost) return iconAt(m.entities, 'avatar_ghost_' + p);
     if (p === 'wilson') return iconAt(m.entities, 'avatar_wilson') || iconAt(m.minimap, 'wilson');
     if (p === 'wall_ruins' || p === 'wall_ruins_2') {
@@ -2894,7 +2936,8 @@
       }
     }
     const isGhost = entity.isPlayer && ((entity.flags & 128) !== 0);
-    const rel = resolveStaticSpritePath(entity.prefab, isGhost, entity.anim || '');
+    const rel = resolveStaticSpritePath(animKey || entity.prefab, isGhost, entity.anim || '')
+      || resolveStaticSpritePath(entity.prefab, isGhost, entity.anim || '');
     let texEntry = rel ? loadUrlTexture(rel) : null;
     let usedStaticRel = null;
     if (texEntry && texEntry.ready && texEntry.tex) {

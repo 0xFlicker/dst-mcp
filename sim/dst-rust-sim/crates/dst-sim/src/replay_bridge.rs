@@ -539,6 +539,10 @@ pub fn capture_frame(
         ("animal", 0),
         ("frozen", 0),
         ("busy", 0),
+        ("werepig", 0),
+        ("charged", 0),
+        ("nightmare", 0),
+        ("beardlord", 0),
         ("NOCLICK", 0),
     ]
     .into_iter()
