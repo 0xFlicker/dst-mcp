@@ -22,6 +22,7 @@
     --danger: #ff5b62;
     --live: #49e0b5;
     --sim: #f0b85b;
+    --hud-top-inset: 64px;
   }
   * { box-sizing: border-box; }
   html, body {
@@ -52,26 +53,26 @@
   /* Top Control Header */
   #topBar {
     position: fixed; top: 10px; left: 12px; right: 12px; z-index: 20;
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-    padding: 7px 11px; border-radius: 10px;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 6px 9px; border-radius: 10px;
     background: var(--glass); backdrop-filter: blur(10px);
     border: 1px solid var(--border);
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
     transition: opacity 180ms ease, transform 180ms ease;
   }
   .brand {
-    display: flex; align-items: center; gap: 7px; margin-right: 4px;
+    display: flex; align-items: center; gap: 5px; margin-right: 2px;
   }
   .brand-title {
-    font-size: 12.5px; font-weight: 800; letter-spacing: 0.08em;
-    color: var(--brass); text-transform: uppercase;
+    font-size: 11.5px; font-weight: 800; letter-spacing: 0.06em;
+    color: var(--brass); text-transform: uppercase; white-space: nowrap;
   }
   .badge {
     display: inline-flex; align-items: center; gap: 4px;
-    padding: 2px 7px; border-radius: 999px; font-size: 10px; font-weight: 700;
+    padding: 2px 6px; border-radius: 999px; font-size: 10px; font-weight: 700;
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     letter-spacing: 0.04em; border: 1px solid var(--border-dim);
-    background: rgba(25, 30, 42, 0.85); color: var(--text);
+    background: rgba(25, 30, 42, 0.85); color: var(--text); white-space: nowrap;
   }
   .badge.sim { color: var(--sim); border-color: rgba(240, 184, 91, 0.45); }
   .badge.live { color: var(--live); border-color: rgba(73, 224, 181, 0.5); }
@@ -79,14 +80,17 @@
   .badge.fail { color: var(--danger); border-color: rgba(255, 91, 98, 0.5); }
 
   .ctrl-group {
-    display: flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    display: flex; align-items: center; gap: 3px; flex-wrap: wrap;
   }
-  .sep { width: 1px; height: 18px; background: var(--border-dim); margin: 0 2px; }
+  .sep { width: 1px; height: 18px; background: var(--border-dim); margin: 0 1px; }
   .btn, select.ctrl {
     padding: 4px 8px; border-radius: 6px; cursor: pointer;
     background: rgba(26, 31, 44, 0.86); border: 1px solid var(--border-dim);
     color: var(--text); font-size: 11px; line-height: 1.2; text-decoration: none;
     transition: border-color 120ms, background 120ms;
+  }
+  #topBar .btn, #topBar select.ctrl {
+    padding: 3px 6px; font-size: 10.5px; white-space: nowrap;
   }
   .btn:hover, select.ctrl:hover { border-color: var(--brass); color: #fff; }
   .btn.active {
@@ -176,7 +180,7 @@
 
   /* Optional RL Policy Intent Panel (top-right) */
   #policyPanel {
-    position: fixed; top: 64px; right: 14px; z-index: 19; width: 248px;
+    position: fixed; top: var(--hud-top-inset, 64px); right: 14px; z-index: 19; width: 248px;
     padding: 9px 11px; border-radius: 10px;
     background: var(--glass); backdrop-filter: blur(10px);
     border: 1px solid var(--border);
@@ -3171,12 +3175,26 @@
   }
 
   // ---- HUD / Camera Mode Setters ----
+  function syncTopBarInset() {
+    const topBar = $('topBar');
+    if (!topBar) return;
+    const rect = topBar.getBoundingClientRect();
+    const inset = rect.height > 0 ? Math.ceil(rect.bottom + 10) : 64;
+    document.documentElement.style.setProperty('--hud-top-inset', `${inset}px`);
+  }
+  if (typeof ResizeObserver !== 'undefined' && $('topBar')) {
+    new ResizeObserver(syncTopBarInset).observe($('topBar'));
+  }
+  window.addEventListener('resize', syncTopBarInset);
+  syncTopBarInset();
+
   function applyHudMode(mode) {
     state.hudMode = mode;
     document.body.classList.remove('hud-clean', 'hud-hidden');
     if (mode === 'clean') document.body.classList.add('hud-clean');
     if (mode === 'hidden') document.body.classList.add('hud-hidden');
     $('btnHud').textContent = mode === 'full' ? 'HUD: Full' : mode === 'clean' ? 'HUD: Clean' : 'HUD: Hidden';
+    syncTopBarInset();
   }
   function setMinimapVisible(on) {
     state.showMinimap = Boolean(on);
@@ -3507,7 +3525,9 @@
       el.className = 'badge ' + (isLive ? 'live' : 'sim');
     }
     const title = m.scenario_id || m.label || meta.filename || 'DST Replay';
-    const ckpt = m.checkpoint_step != null ? `step ${m.checkpoint_step}` : (m.policy_name || '');
+    const rawStep = m.checkpoint_step ?? m.step;
+    const ckptStep = rawStep == null ? 0 : Number(rawStep);
+    const ckpt = Number.isFinite(ckptStep) && ckptStep > 0 ? `step ${ckptStep}` : (m.policy_name || '');
     $('badgeScenario').textContent = ckpt ? `${title} · ${ckpt}` : title;
     $('cleanTitle').textContent = title;
     $('cleanSub').textContent = [ckpt, m.outcome].filter(Boolean).join(' · ');
@@ -3518,6 +3538,7 @@
     } else {
       $('badgeOutcome').style.display = 'none';
     }
+    syncTopBarInset();
 
     // Load tile textures & events & opening batch in parallel
     const neededTiles = [2, 6, 13, 18, 201];
@@ -3569,6 +3590,7 @@
 
     $('btnPlay').textContent = state.playing ? 'Pause' : 'Play';
     $('btnPlay').classList.toggle('active', state.playing);
+    syncTopBarInset();
   }
 
   // ---- Main 60 fps Animation Loop ----
@@ -3680,6 +3702,7 @@
     },
     async renderAt(floatTick) {
       await readyPromise;
+      syncTopBarInset();
       state.playing = false;
       const ft = clamp(Number(floatTick), state.minTick, state.maxTick);
       if (!Number.isFinite(ft)) {
