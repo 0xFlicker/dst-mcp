@@ -716,11 +716,12 @@ fn parse_atlas(xml: &str, budget: &mut ExtractionBudget) -> Result<AtlasXml, Kte
 /// Removes the fixed dark wood frame and uniform warm parchment backdrop from Klei's
 /// `scrapbook_icons*.tex` portrait cards while preserving thick black ink outlines and mob art.
 /// Non-card sprites (avatars, inventory cutouts, minimap icons, synthetic fixtures) are untouched.
-pub(crate) fn strip_scrapbook_card_bg(img: &mut RgbaImage) {
+/// Returns `true` when a framed parchment card was detected and stripped.
+pub(crate) fn strip_scrapbook_card_bg(img: &mut RgbaImage) -> bool {
     let w = img.width as usize;
     let h = img.height as usize;
     if w < 32 || h < 32 {
-        return;
+        return false;
     }
     let px = |data: &[u8], x: usize, y: usize| -> [u8; 4] {
         let i = (y * w + x) * 4;
@@ -749,7 +750,7 @@ pub(crate) fn strip_scrapbook_card_bg(img: &mut RgbaImage) {
         .filter(|&&(x, y)| is_parchment(px(&img.data, x, y)))
         .count();
     if card_corners < 2 || px(&img.data, 1, 1)[3] < 200 {
-        return;
+        return false;
     }
 
     // 1. Clear the outer square wooden card frame (including the bottom hairline).
@@ -827,6 +828,38 @@ pub(crate) fn strip_scrapbook_card_bg(img: &mut RgbaImage) {
     for idx in fringe {
         img.data[idx * 4 + 3] /= 3;
     }
+    true
+}
+
+/// Re-crops `img` tightly to its opaque alpha bounding box (`alpha >= min_alpha`) with `pad`
+/// transparent pixels on each side (clamped to image bounds). Skips cropping when empty.
+pub(crate) fn crop_to_opaque_bounds(img: &mut RgbaImage, min_alpha: u8, pad: usize) {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut any_opaque = false;
+    for y in 0..h {
+        let row_off = y * w;
+        for x in 0..w {
+            if img.data[(row_off + x) * 4 + 3] >= min_alpha {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+                any_opaque = true;
+            }
+        }
+    }
+    if any_opaque {
+        let x0 = min_x.saturating_sub(pad) as u32;
+        let y0 = min_y.saturating_sub(pad) as u32;
+        let x1 = (max_x + 1 + pad).min(w) as u32;
+        let y1 = (max_y + 1 + pad).min(h) as u32;
+        *img = img.crop(x0, y0, x1, y1);
+    }
 }
 
 pub fn extract_atlas_sprites(
@@ -885,8 +918,8 @@ fn extract_sprites(
         charge(&mut budget.sprites, 1, "sprites")?;
         let filename = format!("{stem}.png");
         let mut sprite = img.crop(x0, y0, x1, y1);
-        if strip_card_bg {
-            strip_scrapbook_card_bg(&mut sprite);
+        if strip_card_bg && strip_scrapbook_card_bg(&mut sprite) {
+            crop_to_opaque_bounds(&mut sprite, 12, 2);
         }
         sprite.write_png(&dir.join(&filename))?;
         map.insert(stem, format!("{subdir}/{filename}"));
@@ -1370,5 +1403,66 @@ mod tests {
         assert!(budget.pixels(mip).is_err());
         charge(&mut budget.sprites, 12_000, "sprites").unwrap();
         assert!(charge(&mut budget.sprites, 1, "sprites").is_err());
+    }
+
+    #[test]
+    fn strip_scrapbook_card_bg_tightly_crops_to_opaque_art_with_2px_padding() {
+        let (w, h) = (100u32, 100u32);
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        // Fill with warm parchment inside a dark wooden frame.
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let is_frame = !(9..91).contains(&x) || !(9..89).contains(&y);
+                let px = if is_frame {
+                    [58, 38, 22, 255]
+                } else {
+                    [210, 180, 130, 255]
+                };
+                data[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        // Paint opaque blue creature art at x=[30..60), y=[20..55), leaving large bottom margin.
+        for y in 20..55u32 {
+            for x in 30..60u32 {
+                let off = ((y * w + x) * 4) as usize;
+                data[off..off + 4].copy_from_slice(&[35, 95, 190, 255]);
+            }
+        }
+        let mut img = RgbaImage { width: w, height: h, data };
+        assert!(strip_scrapbook_card_bg(&mut img));
+        crop_to_opaque_bounds(&mut img, 12, 2);
+
+        // Expect tight crop [30-2 .. 59+3] = 34px wide, [20-2 .. 54+3] = 39px tall.
+        assert_eq!(img.width, 34);
+        assert_eq!(img.height, 39);
+        // Outer 2px padding ring is transparent.
+        assert_eq!(img.data[3], 0);
+        // Interior art pixel at (2, 2) is opaque.
+        let inner = ((2 * img.width + 2) * 4) as usize;
+        assert_eq!(img.data[inner + 3], 255);
+        assert_eq!(&img.data[inner..inner + 3], &[35, 95, 190]);
+    }
+
+    #[test]
+    fn strip_scrapbook_card_bg_skips_crop_when_empty_after_strip() {
+        let (w, h) = (64u32, 64u32);
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        // Border width for 64x64 is (64*9)/100 = 5, bottom border = 7.
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let px = if !(5..59).contains(&x) || !(5..57).contains(&y) {
+                    [50, 32, 20, 255]
+                } else {
+                    [205, 175, 125, 255]
+                };
+                data[off..off + 4].copy_from_slice(&px);
+            }
+        }
+        let mut img = RgbaImage { width: w, height: h, data };
+        assert!(strip_scrapbook_card_bg(&mut img));
+        crop_to_opaque_bounds(&mut img, 12, 2);
+        assert_eq!((img.width, img.height), (w, h));
     }
 }

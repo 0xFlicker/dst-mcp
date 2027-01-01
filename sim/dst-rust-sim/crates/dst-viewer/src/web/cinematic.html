@@ -178,21 +178,38 @@
   }
   .env-pill strong { color: var(--brass); }
 
-  /* Optional RL Policy Intent Panel (top-right) */
+  /* Optional RL Policy Intent Panel (top-right, fixed geometry — zero reflow/jitter) */
   #policyPanel {
-    position: fixed; top: var(--hud-top-inset, 64px); right: 14px; z-index: 19; width: 248px;
+    position: fixed; top: var(--hud-top-inset, 64px); right: 14px; z-index: 19;
+    width: 264px; min-height: 162px;
     padding: 9px 11px; border-radius: 10px;
     background: var(--glass); backdrop-filter: blur(10px);
     border: 1px solid var(--border);
     box-shadow: 0 10px 26px rgba(0,0,0,0.45);
     display: none; flex-direction: column; gap: 6px;
+    font-variant-numeric: tabular-nums;
   }
   #policyPanel.visible { display: flex; }
   #policyPanel h3 {
     margin: 0; font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase;
-    color: var(--brass); display: flex; justify-content: space-between;
+    color: var(--brass); display: flex; justify-content: space-between; align-items: center;
+    gap: 6px; height: 15px; line-height: 15px; white-space: nowrap; overflow: hidden;
   }
-  .prob-row { display: grid; grid-template-columns: 74px 1fr 38px; gap: 5px; align-items: center; font-family: ui-monospace, monospace; font-size: 10px; }
+  #polVerb {
+    max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    text-align: right; color: #f6e1b2;
+  }
+  #polProbs {
+    display: flex; flex-direction: column; gap: 4px; height: 76px;
+  }
+  .prob-row {
+    display: grid; grid-template-columns: 78px 1fr 38px; gap: 6px; align-items: center;
+    height: 16px; line-height: 16px;
+    font-family: ui-monospace, monospace; font-size: 10px; font-variant-numeric: tabular-nums;
+  }
+  .prob-row > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prob-row > span:last-child { text-align: right; white-space: nowrap; }
+  .prob-row.muted { opacity: 0.38; }
   .prob-track { height: 6px; background: rgba(255,255,255,0.08); border-radius: 3px; overflow: hidden; }
   .prob-fill { height: 100%; background: linear-gradient(90deg, #d4a652, #f5d487); border-radius: 3px; }
   .risk-grid {
@@ -201,10 +218,69 @@
   .risk-box {
     background: rgba(16, 20, 30, 0.85); border: 1px solid var(--border-dim);
     border-radius: 6px; padding: 4px 5px; text-align: center;
-    font-family: ui-monospace, monospace;
+    font-family: ui-monospace, monospace; font-variant-numeric: tabular-nums;
   }
-  .risk-box small { display: block; font-size: 8.5px; color: var(--muted); }
-  .risk-box b { font-size: 11px; color: var(--text); }
+  .risk-box small { display: block; font-size: 8.5px; color: var(--muted); white-space: nowrap; }
+  .risk-box b { display: block; font-size: 11px; color: var(--text); white-space: nowrap; }
+
+  /* Toggleable Keyboard Shortcuts Cheatsheet Modal */
+  #keysModal {
+    position: fixed; inset: 0; z-index: 40;
+    display: none; align-items: center; justify-content: center;
+    background: rgba(4, 6, 11, 0.62); backdrop-filter: blur(4px);
+    padding: 18px;
+  }
+  #keysModal.open { display: flex; }
+  .keys-card {
+    width: min(520px, 94vw); max-height: 86vh; overflow-y: auto;
+    padding: 16px 18px; border-radius: 12px;
+    background: linear-gradient(180deg, rgba(18, 21, 30, 0.96) 0%, rgba(11, 13, 20, 0.97) 100%);
+    border: 1px solid rgba(224, 178, 92, 0.45);
+    box-shadow: 0 22px 60px rgba(0, 0, 0, 0.72), inset 0 1px 0 rgba(255, 236, 194, 0.12);
+    color: var(--text);
+  }
+  .keys-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding-bottom: 10px; margin-bottom: 12px;
+    border-bottom: 1px solid rgba(212, 166, 82, 0.25);
+  }
+  .keys-head h2 {
+    margin: 0; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase;
+    color: var(--brass);
+  }
+  .keys-sec {
+    margin-bottom: 11px;
+  }
+  .keys-sec:last-child { margin-bottom: 0; }
+  .keys-sec-title {
+    font-size: 9.5px; font-weight: 700; letter-spacing: 0.09em; text-transform: uppercase;
+    color: var(--muted); margin-bottom: 6px;
+  }
+  .keys-list {
+    display: flex; flex-direction: column; gap: 5px;
+  }
+  .keys-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    padding: 4px 7px; border-radius: 6px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(130, 142, 170, 0.12);
+    font-size: 11.5px;
+  }
+  .keys-row .keys-combo {
+    display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px;
+    color: #f6e1b2; white-space: nowrap;
+  }
+  .keys-row kbd {
+    display: inline-block; padding: 1px 6px; border-radius: 4px;
+    background: rgba(34, 39, 54, 0.95);
+    border: 1px solid rgba(224, 178, 92, 0.42);
+    box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.55);
+    color: #fff3d6; font: 700 10.5px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .keys-row .keys-desc {
+    color: var(--text); text-align: right; font-size: 11px;
+  }
 
   /* Corner 2D Tactical Minimap (bottom-right) */
   #minimapDock {
@@ -247,13 +323,16 @@
   body.hud-clean #topBar,
   body.hud-clean #vitalsDock,
   body.hud-clean #policyPanel,
-  body.hud-clean #timelineBar { display: none !important; }
+  body.hud-clean #timelineBar,
+  body.hud-clean #keysModal { display: none !important; }
   body.hud-hidden #topBar,
   body.hud-hidden #vitalsDock,
   body.hud-hidden #policyPanel,
   body.hud-hidden #timelineBar,
-  body.hud-hidden #cleanBadge { display: none !important; }
-  body.export-mode #helpToast { display: none !important; }
+  body.hud-hidden #cleanBadge,
+  body.hud-hidden #keysModal { display: none !important; }
+  body.export-mode #helpToast,
+  body.export-mode #keysModal { display: none !important; }
 
   #helpToast {
     position: fixed; bottom: 86px; left: 50%; transform: translateX(-50%);
@@ -290,7 +369,7 @@
   <div class="sep"></div>
   <div class="ctrl-group" id="camModeGroup">
     <button class="btn active" data-cam="follow" title="Damped follow (Wilson or clicked entity)">DST Follow</button>
-    <button class="btn" data-cam="free" title="5-DOF Free-Fly (WASD + Q/E + Right-drag)">Free 5-DOF</button>
+    <button class="btn" data-cam="free" title="5-DOF Free-Fly (WASD + Shift/Ctrl + Right-drag)">Free 5-DOF</button>
     <button class="btn" data-cam="boss_duo" title="Auto-frame Wilson + primary boss/target">Boss Duo</button>
     <button class="btn" data-cam="orbit" title="Smooth cinematic turntable">Orbit Hero</button>
   </div>
@@ -308,6 +387,8 @@
     <button class="btn" id="btnRings" title="Toggle tactical aggro & target rings">Rings</button>
     <button class="btn" id="btnHud" title="Cycle HUD: Full / Clean / Hidden (H)">HUD: Full</button>
     <button class="btn active" id="btnMap" title="Toggle 2D Tactical Minimap (M)">Map (M)</button>
+    <button class="btn active" id="btnLight" title="Toggle DST Dark vs Bright Inspection Lighting (L)">Light: DST Dark</button>
+    <button class="btn" id="btnKeys" title="Keyboard & Camera Shortcuts (?)">? Keys</button>
     <button class="btn rec" id="btnRecord" title="Record 60fps WebM clip in browser">● Rec WebM</button>
     <a class="btn" href="./" title="Back to 2D Tactical Viewer">2D Tactical</a>
   </div>
@@ -346,7 +427,40 @@
   <div id="minimapLbl">2D TACTICAL · M</div>
 </div>
 
-<div id="helpToast">Drag: Pan · Shift+Drag / Q,E: Altitude · Right-Drag: Orbit · Wheel: Zoom · WASD: Free-Fly · Space: Play · H: HUD · M: Map · R: Reset</div>
+<div id="helpToast">Q / E: Rotate ±45° · Right/Mid-Drag: Orbit · Scroll: Zoom · Space: Play · L: DST Dark/Bright · M: Map · ? : Keys</div>
+
+<div id="keysModal" role="dialog" aria-modal="true" aria-labelledby="keysModalTitle">
+  <div class="keys-card">
+    <div class="keys-head">
+      <h2 id="keysModalTitle">DST 2.5D Cinema — Controls &amp; Shortcuts</h2>
+      <button class="btn" id="btnKeysClose" title="Close (Esc)">✕ Close</button>
+    </div>
+    <div class="keys-sec">
+      <div class="keys-sec-title">Camera &amp; Orbit</div>
+      <div class="keys-list">
+        <div class="keys-row"><span class="keys-combo"><kbd>Q</kbd> / <kbd>E</kbd></span><span class="keys-desc">Rotate camera ±45° (DST default, all modes)</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>Right-Drag</kbd> / <kbd>Middle-Drag</kbd> / <kbd>Alt+Drag</kbd></span><span class="keys-desc">Free orbit yaw &amp; pitch</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>Left-Drag</kbd></span><span class="keys-desc">Orbit (Follow/Boss/Orbit) · Pan (Free 5-DOF)</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>Scroll</kbd></span><span class="keys-desc">Zoom camera in / out</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> + <kbd>Shift</kbd>/<kbd>Ctrl</kbd></span><span class="keys-desc">Fly &amp; altitude (Free 5-DOF)</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>1</kbd>–<kbd>4</kbd></span><span class="keys-desc">Camera presets (DST Follow · Free 5-DOF · Boss Duo · Orbit Hero)</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>R</kbd></span><span class="keys-desc">Reset camera &amp; yaw offset</span></div>
+      </div>
+    </div>
+    <div class="keys-sec">
+      <div class="keys-sec-title">Playback &amp; HUD</div>
+      <div class="keys-list">
+        <div class="keys-row"><span class="keys-combo"><kbd>Space</kbd></span><span class="keys-desc">Play / Pause replay</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>←</kbd> / <kbd>→</kbd> (<kbd>Shift</kbd> = ±10)</span><span class="keys-desc">Step frames</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>[</kbd> / <kbd>]</kbd></span><span class="keys-desc">Decrease / Increase playback speed</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>M</kbd></span><span class="keys-desc">Toggle 2D tactical minimap</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>L</kbd></span><span class="keys-desc">Toggle lighting (DST Dark / Bright inspection)</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>H</kbd></span><span class="keys-desc">Cycle HUD (Full / Clean / Hidden)</span></div>
+        <div class="keys-row"><span class="keys-combo"><kbd>?</kbd> / <kbd>Esc</kbd></span><span class="keys-desc">Toggle / Close this shortcuts cheatsheet</span></div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <footer id="timelineBar">
   <div class="scrub-wrap">
@@ -366,7 +480,7 @@
       <option value="2">2x</option>
       <option value="4">4x</option>
     </select>
-    <span id="camReadout">yaw 45° pitch 38° dist 24</span>
+    <span id="camReadout">yaw 45° pitch 38° dist 29</span>
     <div class="spacer"></div>
     <span id="tickReadout">tick 0.0 / 0 (0.00s)</span>
   </div>
@@ -520,28 +634,101 @@
     spiderden_1: 'spiderden', spiderden_2: 'spiderden', spiderden_3: 'spiderden',
   };
   const WORLD_HEIGHTS = {
-    wilson: 2.35, player: 2.35, minotaur: 4.4, ancient_guardian: 4.4,
-    deerclops: 5.4, dragonfly: 4.8, bearger: 4.8, rook: 3.4, bishop: 3.2, knight: 3.1,
-    beefalo: 3.15, tallbird: 3.15, pigman: 2.35, werepig: 2.6, bunnyman: 2.6,
-    spider: 1.45, spider_warrior: 1.75, spider_hider: 1.6, spider_spitter: 1.6,
-    hound: 1.75, firehound: 1.8, icehound: 1.8, tentacle: 3.35,
-    pillar_ruins: 5.5, pillar_cave: 5.4, pillar_cave_rock: 5.2, pillar_stalactite: 5.0,
-    wall_ruins: 1.9, wall_ruins_2: 1.9, brokenwall_ruins: 1.1,
-    ruins_cavein_obstacle: 2.4, rock1: 2.3, rock2: 2.3,
-    evergreen: 5.2, evergreen_short: 3.4, evergreen_normal: 4.8, evergreen_tall: 6.2,
-    deciduoustree: 5.0, mushtree_tall: 4.6, mushtree_medium: 3.5, mushtree_small: 2.4,
-    campfire: 1.5, firepit: 1.6, spiderden: 2.8, spiderhole: 2.6,
-    flower_cave: 1.5, fissure: 1.5, fissure_lower: 1.5,
+    wilson: 2.15, player: 2.15, minotaur: 4.20, ancient_guardian: 4.20,
+    rook: 2.80, rook_nightmare: 2.80, knight: 2.85, knight_nightmare: 2.85,
+    bishop: 3.10, bishop_nightmare: 3.10,
+    spider: 1.15, spider_warrior: 1.30, spider_hider: 1.30, spider_spitter: 1.30, spider_dropper: 1.25,
+    tentacle: 3.40, tallbird: 3.30, beefalo: 3.05,
+    bunnyman: 2.75, pigman: 2.25, werepig: 2.50,
+    hound: 1.55, firehound: 1.60, icehound: 1.60,
+    slurtle: 1.70, snurtle: 1.70, worm: 2.70, bat: 1.45, monkey: 1.65,
+    crawlinghorror: 2.10, crawlingnightmare: 2.10, terrorbeak: 3.40, nightmarebeak: 3.40,
+    deerclops: 5.80, dragonfly: 4.60, bearger: 4.80,
+    ruins_statue_mage: 3.90, ruins_statue_mage_nogem: 3.90,
+    ruins_statue_head: 2.90, ruins_statue_head_nogem: 2.90,
+    pillar_ruins: 5.60, pillar_cave: 5.60, pillar_cave_rock: 5.20, pillar_stalactite: 5.00,
+    wall_ruins: 1.85, wall_ruins_2: 1.85, brokenwall_ruins: 1.05,
+    flower_cave: 1.40, flower_cave_double: 1.65, flower_cave_triple: 1.85,
+    rock1: 2.10, rock2: 2.10, spiderden: 2.65, spiderhole: 2.40,
+    ancient_altar: 3.10, ancient_altar_broken: 3.10,
+    chessjunk1: 2.60, chessjunk2: 2.60, chessjunk3: 2.60,
+    ruins_cavein_obstacle: 2.40,
+    evergreen: 5.20, evergreen_short: 3.40, evergreen_normal: 4.80, evergreen_tall: 6.20,
+    deciduoustree: 5.00, mushtree_tall: 4.60, mushtree_medium: 3.50, mushtree_small: 2.40,
+    campfire: 1.50, firepit: 1.60, fissure: 1.50, fissure_lower: 1.50,
   };
+  // Exact DST DynamicShadow:SetSize(rx, rz) full-width/depth lookup (scaled by 0.5 for semi-axes)
+  const DST_SHADOW_SIZES = {
+    wilson: [1.3, 0.6], player: [1.3, 0.6],
+    minotaur: [5.0, 3.0], ancient_guardian: [5.0, 3.0],
+    rook: [3.0, 1.25], rook_nightmare: [3.0, 1.25],
+    knight: [1.5, 0.75], knight_nightmare: [1.5, 0.75],
+    bishop: [1.5, 0.75], bishop_nightmare: [1.5, 0.75],
+    pigman: [1.5, 0.75], werepig: [1.5, 0.75], bunnyman: [1.5, 0.75], bat: [1.5, 0.75],
+    spider: [1.5, 0.5], spider_warrior: [1.5, 0.5], spider_hider: [1.5, 0.5],
+    spider_spitter: [1.5, 0.5], spider_dropper: [1.5, 0.5],
+    tallbird: [2.75, 1.0],
+    beefalo: [6.0, 2.0],
+    hound: [2.5, 1.5], firehound: [2.5, 1.5], icehound: [2.5, 1.5],
+    slurtle: [2.0, 1.5], snurtle: [2.0, 1.5],
+    monkey: [2.0, 1.25],
+    deerclops: [6.0, 3.5], dragonfly: [6.0, 3.5], bearger: [6.0, 3.5],
+  };
+  const SHADOWLESS_PREFABS = new Set([
+    'warningshadow', 'tentacle', 'crawlinghorror', 'crawlingnightmare',
+    'terrorbeak', 'nightmarebeak', 'worm', 'shadowtentacle', 'bigshadowtentacle',
+  ]);
+  function isTallOccluderProp(prefab) {
+    if (!prefab) return false;
+    return prefab.startsWith('pillar_')
+      || prefab.startsWith('evergreen')
+      || prefab.startsWith('mushtree_')
+      || prefab === 'deciduoustree'
+      || prefab === 'twiggytree';
+  }
+  function isAmbientContactProp(prefab) {
+    if (!prefab) return false;
+    return prefab.startsWith('ruins_statue_')
+      || prefab.startsWith('pillar_')
+      || prefab.startsWith('rock')
+      || prefab.startsWith('flower_cave')
+      || prefab.startsWith('wall_ruins')
+      || prefab.startsWith('brokenwall_')
+      || prefab.startsWith('chessjunk')
+      || prefab.startsWith('ancient_altar')
+      || prefab.startsWith('spiderden')
+      || prefab === 'spiderhole'
+      || prefab.startsWith('fissure');
+  }
   const BOSS_PREFABS = new Set(['minotaur', 'ancient_guardian', 'deerclops', 'dragonfly', 'bearger', 'toadstool', 'klaus', 'antlion', 'malbatross', 'alterguardian_phase1', 'alterguardian_phase2', 'alterguardian_phase3']);
   const LIGHT_EQUIP = {
-    torch: { r: 6.2, c: [1.0, 0.68, 0.30], i: 1.15 },
-    lighter: { r: 5.2, c: [1.0, 0.72, 0.38], i: 1.0 },
-    lantern: { r: 8.4, c: [0.95, 0.88, 0.65], i: 1.25 },
-    minerhat: { r: 8.8, c: [0.92, 0.90, 0.72], i: 1.25 },
-    yellowamulet: { r: 7.5, c: [1.0, 0.86, 0.45], i: 1.1 },
-    yellowstaff: { r: 8.0, c: [1.0, 0.88, 0.50], i: 1.15 },
-    molehat: { r: 9.0, c: [0.65, 0.85, 0.75], i: 0.9 },
+    torch: { r: 6.4, c: [1.0, 0.68, 0.30], i: 1.20 },
+    lighter: { r: 5.4, c: [1.0, 0.72, 0.38], i: 1.05 },
+    lantern: { r: 8.6, c: [0.98, 0.88, 0.62], i: 1.32 },
+    minerhat: { r: 9.0, c: [0.96, 0.90, 0.68], i: 1.35 },
+    yellowamulet: { r: 7.8, c: [1.0, 0.86, 0.45], i: 1.18 },
+    yellowstaff: { r: 8.2, c: [1.0, 0.88, 0.50], i: 1.22 },
+    molehat: { r: 9.2, c: [0.65, 0.85, 0.75], i: 0.95 },
+  };
+  const BACKPACK_PREFABS = new Set(['backpack', 'piggyback', 'krampus_sack', 'icepack']);
+  const EQUIP_SLOT_SPECS = [
+    { idx: 2, slot: 'body',  socketKey: 'swap_body',   fbU: 0.50, fbV: 0.58, fbScale: 0.44, zOffFront: -0.08 },
+    { idx: 1, slot: 'head',  socketKey: 'swap_hat',    fbU: 0.50, fbV: 0.22, fbScale: 0.40, zOffFront: -0.10 },
+    { idx: 0, slot: 'hands', socketKey: 'swap_object', fbU: 0.68, fbV: 0.56, fbScale: 0.50, zOffFront: -0.12 },
+  ];
+  const WORLD_LIGHT_SPECS = {
+    flower_cave: { r: 4.5, c: [0.80, 0.94, 1.0], i: 0.92 },
+    flower_cave_double: { r: 5.8, c: [0.80, 0.94, 1.0], i: 1.00 },
+    flower_cave_triple: { r: 6.8, c: [0.82, 0.95, 1.0], i: 1.08 },
+    campfire: { r: 7.8, c: [1.0, 0.68, 0.30], i: 1.28 },
+    firepit: { r: 8.2, c: [1.0, 0.68, 0.30], i: 1.30 },
+    ancient_altar: { r: 5.4, c: [0.96, 0.82, 0.44], i: 0.88 },
+    ancient_altar_broken: { r: 4.6, c: [0.92, 0.76, 0.40], i: 0.78 },
+    mushtree_tall: { r: 4.0, c: [0.46, 0.84, 0.80], i: 0.58 },
+    mushtree_medium: { r: 3.6, c: [0.46, 0.84, 0.80], i: 0.52 },
+    mushtree_small: { r: 3.2, c: [0.46, 0.84, 0.80], i: 0.46 },
+    stafflight: { r: 9.6, c: [1.0, 0.88, 0.52], i: 1.35 },
+    staffcoldlight: { r: 9.2, c: [0.68, 0.90, 1.0], i: 1.25 },
   };
   const VERB_NAMES = ['NONE', 'WORK/ATK', 'WORK2', 'EQUIP', 'USE', 'DROP', 'INV→INV', 'INV→WLD', 'CRAFT'];
 
@@ -550,7 +737,7 @@
     dst_classic: {
       name: 'dst_classic',
       keyframes: [
-        { tick: 0, mode: 'follow', target: 'player', yawDeg: 45, pitchDeg: 38, dist: 24, fovDeg: 35, y: 0.6, ease: 'cubicInOut' },
+        { tick: 0, mode: 'follow', target: 'player', yawDeg: 45, pitchDeg: 38, dist: 29, fovDeg: 35, y: 0.6, ease: 'cubicInOut' },
       ],
       triggers: [
         { onEvent: 'Damage', shake: 0.35, slowmo: 1.0, durationTicks: 8 },
@@ -600,7 +787,7 @@
     events: [],
     replays: [],
     manifest: { available: false, tiles: {}, entities: {}, minimap: {}, inventory: {}, objects: {} },
-    animSheets: { version: 1, sheets: {} },
+    animSheets: { version: 1, sheets: {}, actors: {}, gear: {} },
     minTick: 0,
     maxTick: 0,
     totalTicks: 0,
@@ -613,13 +800,16 @@
     showDamageNumbers: true,
     showTacticalRings: false,
     showPolicyPanel: true,
+    lightingMode: urlParams.get('lighting') === 'bright' ? 'bright' : 'dst', // dst | bright
+    keysModalOpen: false,
+    isCaves: false,
     cam: {
       mode: 'follow', // follow | free | boss_duo | orbit
       x: 0, y: 0.6, z: 0,
-      yawDeg: 45, pitchDeg: 38, dist: 24, fovDeg: 35,
+      yawDeg: 45, userYawOffsetDeg: 0, pitchDeg: 38, dist: 29, fovDeg: 35,
       targetGuid: null,
     },
-    camSmooth: { x: 0, y: 0.6, z: 0, yawDeg: 45, pitchDeg: 38, dist: 24, fovDeg: 35, inited: false },
+    camSmooth: { x: 0, y: 0.6, z: 0, yawDeg: 45, pitchDeg: 38, dist: 29, fovDeg: 35, inited: false },
     rig: null,
     frameCache: new Map(),
     batchInflight: null,
@@ -845,14 +1035,15 @@
         vec3 d = worldPos - lp;
         float dist = length(vec3(d.x, d.y * 0.55, d.z));
         float t = clamp(1.0 - dist / rad, 0.0, 1.0);
-        float att = pow(t, 1.65) * (0.35 + 0.65 * t);
+        float att = pow(t, 1.50) * (0.40 + 0.60 * t);
         ptSum += uLightColInt[i].rgb * (uLightColInt[i].a * att);
       }
       // Softly compress stacked overlapping point lights before adding to ambient
-      ptSum = ptSum / (vec3(1.0) + ptSum * 0.55) * 1.15;
+      ptSum = ptSum / (vec3(1.0) + ptSum * 0.50) * 1.22;
       lit += ptSum;
-      // Subtle ruins nightmare crimson-violet tint
-      lit = mix(lit, lit * vec3(1.18, 0.72, 0.88) + vec3(0.05, 0.01, 0.04), uNightmare * 0.55);
+      // Subtle ruins nightmare crimson-violet tint (only on lit areas so pitch-black darkness stays dark)
+      float litMask = clamp(length(lit) * 3.0, 0.0, 1.0);
+      lit = mix(lit, lit * vec3(1.18, 0.72, 0.88) + vec3(0.04, 0.008, 0.032) * litMask, uNightmare * 0.55);
       return lit;
     }
 
@@ -863,7 +1054,7 @@
     }
   `;
 
-  // 1. Ground Plane (Shader-Side Crisp Multi-Turf Atlas) & Cliff Skirt Shader
+  // 1. Ground Plane (Shader-Side Crisp Multi-Turf Atlas), Cliff Skirt & Recessed Abyss/Ocean Shader
   const groundProg = createProgram(
     `#version 300 es
     precision highp float;
@@ -885,13 +1076,14 @@
     in vec3 vWorldPos;
     in vec2 vUv;
     in float vShade;
-    uniform sampler2D uTileMap;    // RGBA8 NEAREST: R=slot, G=road, B=web, A=land
+    uniform sampler2D uTileMap;    // RGBA8 NEAREST: R=slot, G=road, B=web, A=surface class (1.0=land, 0.5=ocean, 0.0=void)
     uniform sampler2D uTurfAtlas;  // 8x4 grid of 256x256 seamless DST turf tiles
     uniform vec2 uTileMapSize;
-    uniform float uTurfRepeatU;    // world units per turf tile repeat (e.g. 8.0)
+    uniform float uTurfRepeatU;    // world units per turf tile repeat (8.0 = 2 * TILE_SCALE)
     uniform float uIsCaves;
+    uniform float uTime;
     uniform vec3 uCamPos;
-    uniform int uUseTex;
+    uniform int uUseTex;           // 1=land ground, 2=3D cliff skirt, 3=recessed abyss/ocean, 0=solid
     uniform vec3 uSolidColor;
     ${LIGHT_GLSL}
     out vec4 fragColor;
@@ -911,6 +1103,18 @@
         mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
         f.y
       );
+    }
+
+    float fbm(vec2 p) {
+      float v = 0.0;
+      float a = 0.5;
+      mat2 rot = mat2(0.80, -0.60, 0.60, 0.80);
+      for (int i = 0; i < 3; i++) {
+        v += a * vnoise(p);
+        p = rot * p * 2.04 + vec2(13.7, 9.2);
+        a *= 0.5;
+      }
+      return v;
     }
 
     vec3 sampleTurfSlot(float slotIdx, vec2 repUv, vec2 dUdx, vec2 dUdy) {
@@ -933,12 +1137,12 @@
         vec2 dUdx = dFdx(worldTileCoord);
         vec2 dUdy = dFdy(worldTileCoord);
 
-        // Organic noise-perturbed bilinear sampling across adjacent biome cells
+        // Authentic DST organic uneven turf boundaries: 3-octave fBm domain warp + crisp feathered cutout
         vec2 texel = 1.0 / max(vec2(1.0), uTileMapSize);
-        vec2 jitter = (vec2(vnoise(vWorldPos.xz * 0.55), vnoise(vWorldPos.xz * 0.55 + 17.3)) - 0.5) * 0.28;
-        vec2 mapCoord = vUv * uTileMapSize - 0.5 + jitter;
+        vec2 warp = (vec2(fbm(vWorldPos.xz * 0.42), fbm(vWorldPos.xz * 0.42 + vec2(19.4, 7.2))) - 0.5) * 0.78;
+        vec2 mapCoord = vUv * uTileMapSize - 0.5 + warp;
         vec2 baseCell = floor(mapCoord);
-        vec2 f = smoothstep(0.18, 0.82, fract(mapCoord));
+        vec2 f = smoothstep(0.40, 0.60, fract(mapCoord));
 
         vec2 uv00 = clamp((baseCell + vec2(0.5, 0.5)) * texel, texel * 0.5, 1.0 - texel * 0.5);
         vec2 uv10 = clamp((baseCell + vec2(1.5, 0.5)) * texel, texel * 0.5, 1.0 - texel * 0.5);
@@ -950,18 +1154,49 @@
         vec4 m01 = texture(uTileMap, uv01);
         vec4 m11 = texture(uTileMap, uv11);
 
+        float land00 = step(0.75, m00.a);
+        float land10 = step(0.75, m10.a);
+        float land01 = step(0.75, m01.a);
+        float land11 = step(0.75, m11.a);
+        float landMask = mix(mix(land00, land10, f.x), mix(land01, land11, f.x), f.y);
+
+        // Drop non-land tiles away to reveal genuine 3D cliff skirts and recessed chasm/ocean below
+        if (landMask < 0.45) discard;
+
         vec3 t00 = sampleTurfSlot(m00.r * 255.0, repUv, dUdx, dUdy);
         vec3 t10 = sampleTurfSlot(m10.r * 255.0, repUv, dUdx, dUdy);
         vec3 t01 = sampleTurfSlot(m01.r * 255.0, repUv, dUdx, dUdy);
         vec3 t11 = sampleTurfSlot(m11.r * 255.0, repUv, dUdx, dUdy);
 
-        albedo = mix(mix(t00, t10, f.x), mix(t01, t11, f.x), f.y);
+        // Land-weighted blend prevents void/ocean slot bleeding onto cliff rims
+        float w00 = (1.0 - f.x) * (1.0 - f.y) * land00;
+        float w10 = f.x * (1.0 - f.y) * land10;
+        float w01 = (1.0 - f.x) * f.y * land01;
+        float w11 = f.x * f.y * land11;
+        float wSum = max(0.0001, w00 + w10 + w01 + w11);
+        albedo = (t00 * w00 + t10 * w10 + t01 * w01 + t11 * w11) / wSum;
+
+        // Subtle hand-inked contour darkening (0.06-0.09) where adjacent land turf types meet
+        float s00 = floor(m00.r * 255.0 + 0.5);
+        float s10 = floor(m10.r * 255.0 + 0.5);
+        float s01 = floor(m01.r * 255.0 + 0.5);
+        float s11 = floor(m11.r * 255.0 + 0.5);
+        float diffX = max(
+          (abs(s00 - s10) > 0.5 && land00 > 0.5 && land10 > 0.5) ? 1.0 : 0.0,
+          (abs(s01 - s11) > 0.5 && land01 > 0.5 && land11 > 0.5) ? 1.0 : 0.0
+        );
+        float diffY = max(
+          (abs(s00 - s01) > 0.5 && land00 > 0.5 && land01 > 0.5) ? 1.0 : 0.0,
+          (abs(s10 - s11) > 0.5 && land10 > 0.5 && land11 > 0.5) ? 1.0 : 0.0
+        );
+        float turfInk = clamp(max(4.0 * f.x * (1.0 - f.x) * diffX, 4.0 * f.y * (1.0 - f.y) * diffY), 0.0, 1.0);
+        albedo *= (1.0 - turfInk * 0.11);
 
         // Smooth road overlay (slot 1 = cobblestone)
         float roadW = mix(mix(m00.g, m10.g, f.x), mix(m01.g, m11.g, f.x), f.y);
         if (roadW > 0.05) {
           vec3 roadCol = sampleTurfSlot(1.0, repUv, dUdx, dUdy);
-          albedo = mix(albedo, roadCol, smoothstep(0.12, 0.72, roadW));
+          albedo = mix(albedo, roadCol, smoothstep(0.15, 0.72, roadW));
         }
 
         // Smooth silk spider-web overlay
@@ -973,20 +1208,52 @@
           albedo = mix(albedo, webCol, smoothstep(0.1, 0.7, webW) * 0.42);
         }
 
-        // Warm DST shoreline / chasm lip rim where land borders void
-        float landW = mix(mix(m00.a, m10.a, f.x), mix(m01.a, m11.a, f.x), f.y);
-        float rimBand = smoothstep(0.12, 0.48, landW) * (1.0 - smoothstep(0.55, 0.92, landW));
-        vec3 rimCol = uIsCaves > 0.5 ? vec3(0.56, 0.49, 0.38) : vec3(0.76, 0.67, 0.48);
-        albedo = mix(albedo, rimCol, rimBand * 0.55);
-
         // Caves stone depth: keep Ruins stonework rich weathered slate instead of chalky bright grey
         if (uIsCaves > 0.5) {
           albedo *= vec3(0.76, 0.77, 0.80);
         }
+
+        // Dark hand-inked chasm / shoreline rim along exact warped land edge
+        float edgeInk = 1.0 - smoothstep(0.45, 0.62, landMask);
+        vec3 rimInkCol = uIsCaves > 0.5 ? vec3(0.05, 0.055, 0.075) : vec3(0.16, 0.13, 0.10);
+        albedo = mix(albedo, rimInkCol, edgeInk * 0.72);
+      } else if (uUseTex == 2) {
+        // 3D Cliff Skirts: vertical dark-stone striations + Klei diagonal ink cross-hatching + abyss AO fade
+        float hCoord = vWorldPos.x + vWorldPos.z;
+        float vertStriation = fbm(vec2(hCoord * 1.35, vWorldPos.y * 0.45));
+        float rockLayers = vnoise(vec2(hCoord * 0.55, vWorldPos.y * 1.85));
+        float hatchA = smoothstep(0.76, 0.94, abs(sin((hCoord * 3.8 + vWorldPos.y * 4.4) * 3.14159)));
+        float hatchB = smoothstep(0.80, 0.96, abs(sin((hCoord * 3.8 - vWorldPos.y * 3.6) * 3.14159)));
+        float hatch = clamp(hatchA * 0.55 + hatchB * 0.35, 0.0, 1.0) * smoothstep(0.06, 0.72, vUv.y);
+        vec3 baseCliff = uIsCaves > 0.5
+          ? mix(vec3(0.11, 0.115, 0.145), vec3(0.22, 0.20, 0.23), vertStriation * 0.65 + rockLayers * 0.35)
+          : mix(vec3(0.24, 0.19, 0.14), vec3(0.42, 0.33, 0.23), vertStriation * 0.60 + rockLayers * 0.40);
+        float lipShadow = smoothstep(0.0, 0.09, vUv.y);
+        float abyssFade = 1.0 - smoothstep(0.22, 1.0, vUv.y) * (uIsCaves > 0.5 ? 0.90 : 0.42);
+        albedo = baseCliff * (0.72 + 0.28 * lipShadow) * abyssFade * (1.0 - hatch * 0.48);
+      } else if (uUseTex == 3) {
+        if (uIsCaves > 0.5) {
+          // Pure deep charcoal-obsidian cavern void (#050609 in bright mode, pitch-black in DST dark mode)
+          float darkScale = clamp(uAmbientRgb.b * 4.5 + 0.25, 0.25, 1.0);
+          float depthGrain = (fbm(vWorldPos.xz * 0.07) - 0.5) * 0.006 * darkScale;
+          vec3 voidCol = vec3(0.020, 0.023, 0.033) * darkScale + vec3(depthGrain);
+          float camDistV = length(uCamPos - vWorldPos);
+          float fogFV = smoothstep(uFogStart, uFogEnd, camDistV);
+          fragColor = vec4(mix(max(voidCol, vec3(0.004, 0.005, 0.007)), uFogColor, fogFV * 0.85), 1.0);
+          return;
+        } else {
+          // Overworld recessed coastal ocean plane with subtle animated ripples
+          float w1 = sin(vWorldPos.x * 0.52 + vWorldPos.z * 0.34 + uTime * 1.15);
+          float w2 = cos(vWorldPos.x * 0.36 - vWorldPos.z * 0.58 - uTime * 0.85);
+          float ripple = smoothstep(0.60, 0.96, 0.5 + 0.25 * w1 + 0.25 * w2);
+          float nPatch = fbm(vWorldPos.xz * 0.14 + vec2(uTime * 0.025, -uTime * 0.018));
+          albedo = mix(vec3(0.075, 0.21, 0.31), vec3(0.13, 0.32, 0.42), nPatch);
+          albedo += vec3(0.10, 0.16, 0.19) * ripple * 0.42;
+        }
       }
 
       // Very subtle organic hand-painted grain
-      float grain = (vnoise(vWorldPos.xz * 2.8) - 0.5) * 0.045;
+      float grain = (vnoise(vWorldPos.xz * 2.8) - 0.5) * 0.042;
       albedo = clamp(albedo + grain, 0.0, 1.0);
       vec3 lit = evalDstLighting(vWorldPos, vShade);
       vec3 col = toneMapDst(albedo * lit);
@@ -997,19 +1264,23 @@
     }`
   );
 
-  // 2. Soft Contact Shadow Shader
+  // 2. Soft Contact Shadow Shader (camera-aligned elliptical DST DynamicShadow)
   const shadowProg = createProgram(
     `#version 300 es
     precision highp float;
     layout(location=0) in vec2 aCorner;
     uniform mat4 uVP;
-    uniform vec3 uCenter; // GL space (x, 0.02, -z)
-    uniform vec2 uRadius; // rx, rz
-    uniform vec2 uSkew;   // light stretch vector in XZ
+    uniform vec3 uCenter;   // GL space (x, 0.015, -z)
+    uniform vec2 uRadius;   // elliptical semi-axes (rx, rz)
+    uniform vec2 uRightXZ;  // camera horizontal right in GL XZ
+    uniform vec2 uFwdXZ;    // camera horizontal forward in GL XZ
+    uniform vec2 uSkew;     // light stretch vector in GL XZ
     out vec2 vLocal;
     void main() {
       vLocal = aCorner;
-      vec2 offset = aCorner * uRadius + uSkew * max(0.0, dot(aCorner, normalize(uSkew + vec2(1e-5))));
+      vec2 local = aCorner * uRadius;
+      vec2 baseOff = uRightXZ * local.x + uFwdXZ * local.y;
+      vec2 offset = baseOff + uSkew * max(0.0, dot(aCorner, normalize(uSkew + vec2(1e-5))));
       vec3 pos = vec3(uCenter.x + offset.x, uCenter.y, uCenter.z + offset.y);
       gl_Position = uVP * vec4(pos, 1.0);
     }`,
@@ -1026,7 +1297,7 @@
     }`
   );
 
-  // 3. Camera-Facing 2.5D Billboard Sprite Shader
+  // 3. Camera-Facing 2.5D Billboard Sprite Shader (ground-locked with flip-safe pivot & y=0 depth guard)
   const spriteProg = createProgram(
     `#version 300 es
     precision highp float;
@@ -1036,7 +1307,7 @@
     uniform vec3 uCamRight;   // horizontal billboard right
     uniform vec3 uBillUp;     // slightly backward-tilted up vector
     uniform vec2 uSize;       // world width, height
-    uniform vec2 uPivot;      // anchor_x (0.5), anchor_y (from top, ~0.96)
+    uniform vec2 uPivot;      // anchor_x (0.5), anchor_y (from top)
     uniform vec4 uUvRect;     // u0, v0, uSize, vSize
     uniform float uFlipX;     // 1.0 or -1.0
     uniform float uTilt;      // dynamic roll/lunge lean radians
@@ -1044,9 +1315,8 @@
     out vec3 vWorldPos;
     out float vHeightFrac;
     void main() {
-      // Ground-locked foot pivot: never let lower feet/hooves dip into y=0 depth plane
-      float pivotY = clamp(uPivot.y, 0.94, 1.0);
-      float lx = (aQuad.x + (0.5 - uPivot.x)) * uSize.x;
+      float pivotY = uPivot.y;
+      float lx = (aQuad.x + (0.5 - uPivot.x) * uFlipX) * uSize.x;
       float ly = (aQuad.y - (1.0 - pivotY)) * uSize.y;
       float ct = cos(uTilt), st = sin(uTilt);
       float rx = lx * ct - ly * st;
@@ -1057,7 +1327,13 @@
       float uNorm = uFlipX < 0.0 ? (1.0 - (aQuad.x + 0.5)) : (aQuad.x + 0.5);
       float vNorm = 1.0 - aQuad.y; // top-down texture coords
       vUv = vec2(uUvRect.x + uNorm * uUvRect.z, uUvRect.y + vNorm * uUvRect.w);
-      gl_Position = uVP * vec4(wp, 1.0);
+      vec4 clip = uVP * vec4(wp, 1.0);
+      if (ry < 0.0) {
+        vec4 aClip = uVP * vec4(uAnchor, 1.0);
+        float anchorNdcZ = aClip.z / max(0.0001, aClip.w);
+        clip.z = min(clip.z, (anchorNdcZ - 0.0003) * clip.w);
+      }
+      gl_Position = clip;
     }`,
     `#version 300 es
     precision highp float;
@@ -1091,6 +1367,79 @@
       vec3 lit = evalDstLighting(vWorldPos, footAO);
       lit = max(lit, vec3(uEmissive));
       vec3 col = toneMapDst(baseRgb * uTint.rgb * lit);
+      col = mix(col, uFlash.rgb, uFlash.a);
+      float camDist = length(uCamPos - vWorldPos);
+      float fogF = smoothstep(uFogStart, uFogEnd, camDist);
+      col = mix(col, uFogColor, fogF * 0.72);
+      fragColor = vec4(col, a);
+    }`
+  );
+
+  // 3b. Dedicated Affine-Socket Worn Gear Shader (Hat, Armor, Held Weapon/Lantern on Wilson)
+  const gearProg = createProgram(
+    `#version 300 es
+    precision highp float;
+    layout(location=0) in vec2 aCorner; // [0, 1] x [0, 1]
+    uniform mat4 uVP;
+    uniform vec3 uAnchor;     // GL world foot position (x, y, -z)
+    uniform vec3 uCamRight;   // horizontal billboard right
+    uniform vec3 uBillUp;     // slightly backward-tilted up vector
+    uniform vec2 uSize;       // actor world width, height
+    uniform vec2 uPivot;      // actor anchor_x, anchor_y
+    uniform float uFlipX;     // 1.0 or -1.0
+    uniform float uTilt;      // actor dynamic roll/lunge lean radians
+    uniform vec4 uBbox;       // Klei local symbol bbox [x0, y0, x1, y1]
+    uniform vec4 uMatABCD;    // Socket affine [a, b, c, d]
+    uniform vec2 uMatT;       // Socket affine [tx, ty]
+    uniform vec4 uFit;        // [scale, origin_x, origin_y, 0]
+    uniform vec2 uFrameDim;   // [frame_w, frame_h]
+    uniform vec4 uUvRect;     // [u0, v0, uw, vh] in gear_atlas
+    out vec2 vUv;
+    out vec3 vWorldPos;
+    out float vHeightFrac;
+    void main() {
+      vec2 kp = vec2(mix(uBbox.x, uBbox.z, aCorner.x), mix(uBbox.y, uBbox.w, aCorner.y));
+      float vx = uMatABCD.x * kp.x + uMatABCD.z * kp.y + uMatT.x;
+      float vy = uMatABCD.y * kp.x + uMatABCD.w * kp.y + uMatT.y;
+      float uNorm = (vx * uFit.x + uFit.y) / max(1.0, uFrameDim.x);
+      float vNorm = (vy * uFit.x + uFit.z) / max(1.0, uFrameDim.y);
+      float lx = (uNorm - uPivot.x) * uFlipX * uSize.x;
+      float ly = (uPivot.y - vNorm) * uSize.y;
+      float ct = cos(uTilt), st = sin(uTilt);
+      float rx = lx * ct - ly * st;
+      float ry = lx * st + ly * ct;
+      vec3 wp = uAnchor + uCamRight * rx + uBillUp * ry;
+      vWorldPos = wp;
+      vHeightFrac = clamp(1.0 - vNorm, 0.0, 1.0);
+      vUv = vec2(uUvRect.x + aCorner.x * uUvRect.z, uUvRect.y + aCorner.y * uUvRect.w);
+      vec4 clip = uVP * vec4(wp, 1.0);
+      if (ry < 0.0) {
+        vec4 aClip = uVP * vec4(uAnchor, 1.0);
+        float anchorNdcZ = aClip.z / max(0.0001, aClip.w);
+        clip.z = min(clip.z, (anchorNdcZ - 0.0003) * clip.w);
+      }
+      gl_Position = clip;
+    }`,
+    `#version 300 es
+    precision highp float;
+    in vec2 vUv;
+    in vec3 vWorldPos;
+    in float vHeightFrac;
+    uniform sampler2D uTex;
+    uniform vec3 uCamPos;
+    uniform vec4 uTint;
+    uniform vec4 uFlash;
+    uniform float uEmissive;
+    ${LIGHT_GLSL}
+    out vec4 fragColor;
+    void main() {
+      vec4 tex = texture(uTex, vUv);
+      float a = tex.a * uTint.a;
+      if (a < 0.04) discard;
+      float footAO = mix(0.86, 1.06, smoothstep(0.0, 0.35, vHeightFrac));
+      vec3 lit = evalDstLighting(vWorldPos, footAO);
+      lit = max(lit, vec3(uEmissive));
+      vec3 col = toneMapDst(tex.rgb * uTint.rgb * lit);
       col = mix(col, uFlash.rgb, uFlash.a);
       float camDist = length(uCamPos - vWorldPos);
       float fogF = smoothstep(uFogStart, uFogEnd, camDist);
@@ -1151,9 +1500,10 @@
     return u;
   }
   const LIGHT_U_NAMES = ['uAmbientRgb', 'uLightCount', 'uLightPosRad', 'uLightColInt', 'uFogColor', 'uFogStart', 'uFogEnd', 'uNightmare'];
-  const uGround = getUniforms(groundProg, ['uVP', 'uTileMap', 'uTurfAtlas', 'uTileMapSize', 'uTurfRepeatU', 'uIsCaves', 'uCamPos', 'uUseTex', 'uSolidColor', ...LIGHT_U_NAMES]);
-  const uShadow = getUniforms(shadowProg, ['uVP', 'uCenter', 'uRadius', 'uSkew', 'uAlpha']);
+  const uGround = getUniforms(groundProg, ['uVP', 'uTileMap', 'uTurfAtlas', 'uTileMapSize', 'uTurfRepeatU', 'uIsCaves', 'uTime', 'uCamPos', 'uUseTex', 'uSolidColor', ...LIGHT_U_NAMES]);
+  const uShadow = getUniforms(shadowProg, ['uVP', 'uCenter', 'uRadius', 'uRightXZ', 'uFwdXZ', 'uSkew', 'uAlpha']);
   const uSprite = getUniforms(spriteProg, ['uVP', 'uAnchor', 'uCamRight', 'uBillUp', 'uSize', 'uPivot', 'uUvRect', 'uFlipX', 'uTilt', 'uTex', 'uCamPos', 'uTint', 'uFlash', 'uEmissive', 'uIsRuinsProp', ...LIGHT_U_NAMES]);
+  const uGear = getUniforms(gearProg, ['uVP', 'uAnchor', 'uCamRight', 'uBillUp', 'uSize', 'uPivot', 'uFlipX', 'uTilt', 'uBbox', 'uMatABCD', 'uMatT', 'uFit', 'uFrameDim', 'uUvRect', 'uTex', 'uCamPos', 'uTint', 'uFlash', 'uEmissive', ...LIGHT_U_NAMES]);
   const uFx = getUniforms(fxProg, ['uVP', 'uShape']);
 
   // Reusable Unit Geometry Buffers
@@ -1170,6 +1520,14 @@
   const spriteVbo = gl.createBuffer();
   gl.bindBuffer(gl.ARRAY_BUFFER, spriteVbo);
   gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.5,0, 0.5,0, 0.5,1, -0.5,0, 0.5,1, -0.5,1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  const gearVao = gl.createVertexArray();
+  gl.bindVertexArray(gearVao);
+  const gearVbo = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, gearVbo);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([0,0, 1,0, 1,1, 0,0, 1,1, 0,1]), gl.STATIC_DRAW);
   gl.enableVertexAttribArray(0);
   gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
 
@@ -1226,15 +1584,104 @@
     return true;
   }
 
-  function resolveAnimSheetRelPath(sheet) {
+  function getActorSheet(prefab) {
+    if (!prefab) return null;
+    const actors = state.animSheets?.actors;
+    const sheets = state.animSheets?.sheets;
+    const canon = canonicalAnimKey(prefab);
+    return (actors && (actors[prefab] || actors[canon]))
+      || (sheets && (sheets[prefab] || sheets[canon]))
+      || null;
+  }
+
+  function resolveAnimSheetRelPath(sheet, useCarry = false) {
     if (!sheet || typeof sheet !== 'object') return null;
+    if (useCarry && typeof sheet.carry_sheet === 'string' && isSafeAssetRelPath(sheet.carry_sheet)) {
+      return sheet.carry_sheet.startsWith('anim_sheets/') ? sheet.carry_sheet : ('anim_sheets/' + sheet.carry_sheet);
+    }
+    if (typeof sheet.sheet === 'string' && isSafeAssetRelPath(sheet.sheet)) {
+      return sheet.sheet.startsWith('anim_sheets/') ? sheet.sheet : ('anim_sheets/' + sheet.sheet);
+    }
     if (typeof sheet.sheet_file === 'string' && isSafeAssetRelPath(sheet.sheet_file)) {
-      return 'anim_sheets/' + sheet.sheet_file;
+      return sheet.sheet_file.startsWith('anim_sheets/') ? sheet.sheet_file : ('anim_sheets/' + sheet.sheet_file);
     }
     if (typeof sheet.path === 'string' && isSafeAssetRelPath(sheet.path)) {
       return sheet.path;
     }
     return null;
+  }
+
+  function resolveGearAtlasRelPath() {
+    const ga = state.animSheets?.gear_atlas;
+    if (typeof ga === 'string' && isSafeAssetRelPath(ga)) {
+      return ga.startsWith('anim_sheets/') ? ga : ('anim_sheets/' + ga);
+    }
+    return null;
+  }
+
+  function resolveGearFallbackPath(prefab) {
+    const m = state.manifest;
+    if (!m || !m.available || !prefab) return null;
+    const key = String(prefab).trim().toLowerCase();
+    const sh = SHARED_ART[key];
+    return (
+      iconAt(m.inventory, key) || iconAt(m.inventory, sh) ||
+      iconAt(m.objects, key) || iconAt(m.objects, sh) ||
+      iconAt(m.entities, key) || iconAt(m.entities, sh)
+    );
+  }
+
+  function lookupGearDef(prefab) {
+    if (!prefab) return null;
+    const gearMap = state.animSheets?.gear;
+    if (!gearMap) return null;
+    const key = String(prefab).trim().toLowerCase();
+    return gearMap[key] || gearMap[key.replace(/_/g, '')] || null;
+  }
+
+  function isTextureReady(relPath) {
+    return Boolean(relPath && (glTextures.has(relPath) || frameTransientImages.has(relPath)));
+  }
+
+  function isValidGearFrame(gf) {
+    return Boolean(
+      gf && Array.isArray(gf.uv) && gf.uv.length >= 4 &&
+      Array.isArray(gf.bbox) && gf.bbox.length >= 4
+    );
+  }
+
+  function resolveAtlasGearFrame(gearDef, socket, fallbackIdx = 0) {
+    if (!gearDef || !Array.isArray(gearDef.frames) || gearDef.frames.length === 0) return null;
+    const rawIdx = (socket && socket.frame != null && Number.isFinite(socket.frame)) ? socket.frame : fallbackIdx;
+    const gFrame = gearDef.frames[clamp(rawIdx, 0, gearDef.frames.length - 1)] || gearDef.frames[0];
+    return isValidGearFrame(gFrame) ? gFrame : null;
+  }
+
+  // Shared eligibility check used by BOTH prefetchFrameTextures() and renderScene()/drawGearList()
+  function canUseAtlasGear(sheet, gearDef, frameIdx, socketKey, requireLoaded = false, fallbackIdx = 0) {
+    const gearAtlasRel = resolveGearAtlasRelPath();
+    if (!gearAtlasRel || failedImageLoads.has(gearAtlasRel)) return false;
+    if (requireLoaded && !isTextureReady(gearAtlasRel)) return false;
+    if (!gearDef || !Array.isArray(gearDef.frames) || gearDef.frames.length === 0) return false;
+    if (!sheet || !sheet.fit || !Array.isArray(sheet.sockets) || sheet.sockets.length === 0) return false;
+    const hasValidSocketAndFrame = (fs, fbIdx) => {
+      const s = fs && fs[socketKey];
+      if (!s || !Array.isArray(s.m) || s.m.length < 6) return false;
+      if (fbIdx != null) return Boolean(resolveAtlasGearFrame(gearDef, s, fbIdx));
+      if (s.frame != null && Number.isFinite(s.frame)) {
+        return Boolean(resolveAtlasGearFrame(gearDef, s, 0));
+      }
+      return Boolean(
+        resolveAtlasGearFrame(gearDef, s, 0) &&
+        resolveAtlasGearFrame(gearDef, s, 1) &&
+        resolveAtlasGearFrame(gearDef, s, 2)
+      );
+    };
+    if (typeof frameIdx === 'number') {
+      return frameIdx >= 0 && hasValidSocketAndFrame(sheet.sockets[frameIdx], fallbackIdx);
+    }
+    // Conservative prefetch check when frameIdx is not fixed: require valid socket + gear frame across frames
+    return sheet.sockets.every((fs) => hasValidSocketAndFrame(fs, null));
   }
 
   function touchGlTexture(key) {
@@ -1418,20 +1865,43 @@
     };
     const waiters = [];
     const fallbackCandidates = [];
+    const gearFallbackCandidates = [];
     const actorPlan = [];
+    const gearAtlasRel = resolveGearAtlasRelPath();
+    if (gearAtlasRel && !failedImageLoads.has(gearAtlasRel)) {
+      queueRel(gearAtlasRel, waiters);
+    }
     for (const a of allActors) {
       if (!a || !a.prefab) continue;
-      const animKey = canonicalAnimKey(a.prefab);
-      const sheet = state.animSheets.sheets && state.animSheets.sheets[animKey];
-      const sheetRel = resolveAnimSheetRelPath(sheet);
+      const sheet = getActorSheet(a.prefab);
+      const wantsCarry = Boolean(a.isPlayer && a.equip && a.equip[0] && a.equip[0].prefab && sheet?.carry_sheet);
+      const sheetRel = resolveAnimSheetRelPath(sheet, false);
+      const carryRel = wantsCarry ? resolveAnimSheetRelPath(sheet, true) : null;
       const isGhost = Boolean(a.isPlayer && ((a.flags & 128) !== 0));
       const staticRel = resolveStaticSpritePath(a.prefab, isGhost, a.anim || '');
-      actorPlan.push({ a, sheetRel, staticRel });
+      actorPlan.push({ a, sheetRel, carryRel, staticRel });
+      if (carryRel && !failedImageLoads.has(carryRel)) {
+        queueRel(carryRel, waiters);
+      }
       if (sheetRel && !failedImageLoads.has(sheetRel)) {
         queueRel(sheetRel, waiters);
         if (staticRel) fallbackCandidates.push({ sheetRel, staticRel });
       } else if (staticRel) {
         queueRel(staticRel, waiters);
+      }
+      if (a.isPlayer && !isGhost && Array.isArray(a.equip)) {
+        for (const spec of EQUIP_SLOT_SPECS) {
+          const eq = a.equip[spec.idx];
+          if (!eq || !eq.prefab) continue;
+          const gearDef = lookupGearDef(eq.prefab);
+          const fbRel = resolveGearFallbackPath(eq.prefab);
+          if (!fbRel) continue;
+          if (!canUseAtlasGear(sheet, gearDef, null, spec.socketKey, false)) {
+            queueRel(fbRel, waiters);
+          } else {
+            gearFallbackCandidates.push({ sheet, sheetRel, carryRel, gearDef, socketKey: spec.socketKey, fbRel });
+          }
+        }
       }
     }
     if (waiters.length > 0) {
@@ -1444,6 +1914,15 @@
         queueRel(staticRel, fallbackWaiters);
       }
     }
+    for (const { sheet, sheetRel, carryRel, gearDef, socketKey, fbRel } of gearFallbackCandidates) {
+      const sheetReady = isTextureReady(carryRel) || isTextureReady(sheetRel);
+      if (!sheetReady || !canUseAtlasGear(sheet, gearDef, null, socketKey, true)) {
+        if (gearAtlasRel && failedImageLoads.has(gearAtlasRel)) {
+          frameReservedKeys.delete(gearAtlasRel);
+        }
+        queueRel(fbRel, fallbackWaiters);
+      }
+    }
     if (fallbackWaiters.length > 0) {
       await Promise.all(fallbackWaiters);
     }
@@ -1451,8 +1930,9 @@
     for (const k of [...frameReservedKeys]) {
       if (failedImageLoads.has(k)) frameReservedKeys.delete(k);
     }
-    for (const { a, sheetRel, staticRel } of actorPlan) {
-      const hasReal = (sheetRel && (glTextures.has(sheetRel) || frameTransientImages.has(sheetRel)))
+    for (const { a, sheetRel, carryRel, staticRel } of actorPlan) {
+      const hasReal = (carryRel && (glTextures.has(carryRel) || frameTransientImages.has(carryRel)))
+        || (sheetRel && (glTextures.has(sheetRel) || frameTransientImages.has(sheetRel)))
         || (staticRel && (glTextures.has(staticRel) || frameTransientImages.has(staticRel)));
       if (!hasReal) {
         const procKey = 'proc:' + a.prefab + ':' + ((a.flags || 0) & 1024 ? 'loot' : 'act');
@@ -1619,6 +2099,11 @@
     if (!prefab) return '';
     if (prefab === 'player') return 'wilson';
     if (prefab === 'ancient_guardian') return 'minotaur';
+    if (prefab === 'rook_nightmare') return 'rook';
+    if (prefab === 'knight_nightmare') return 'knight';
+    if (prefab === 'bishop_nightmare') return 'bishop';
+    if (prefab === 'crawlingnightmare') return 'crawlinghorror';
+    if (prefab === 'nightmarebeak') return 'terrorbeak';
     if (prefab.startsWith('evergreen')) return 'evergreen';
     if (prefab.startsWith('wall_ruins')) return 'wall_ruins';
     if (prefab.startsWith('pillar_ruins')) return 'pillar_ruins';
@@ -1645,12 +2130,110 @@
   }
 
   function classifyClip(entity, speed) {
-    if ((entity.flags & 32) !== 0 || (entity.sg_state || '').includes('death') || (entity.anim || '').includes('death')) return 'death';
+    if ((entity.flags & 32) !== 0 || (entity.sg_state || '').includes('death') || (entity.anim || '').includes('death') || (entity.anim || '').includes('corpse')) return 'death';
     const sg = ((entity.sg_state || '') + ' ' + (entity.anim || '')).toLowerCase();
-    if (sg.includes('hit') || sg.includes('flinch') || sg.includes('stun')) return 'hit';
-    if ((entity.flags & 4) !== 0 || sg.includes('atk') || sg.includes('attack') || sg.includes('bite') || sg.includes('pound')) return 'atk';
+    if (sg.includes('stun') || sg.includes('hit') || sg.includes('flinch')) return 'hit';
+    if ((entity.flags & 4) !== 0 || sg.includes('atk') || sg.includes('attack') || sg.includes('bite') || sg.includes('gore') || sg.includes('pound') || sg.includes('punch')) return 'atk';
     if (speed > 0.35 || sg.includes('run') || sg.includes('walk') || sg.includes('charge')) return 'run';
     return 'idle';
+  }
+
+  function buildClipCandidates(entity, speed) {
+    const out = [];
+    const push = (c) => { if (c && !out.includes(c)) out.push(c); };
+    const stripFacing = (s) => s.replace(/_(up|down|side)$/, '');
+
+    const animRaw = String(entity.anim || '').trim().toLowerCase();
+    const sgRaw = String(entity.sg_state || '').trim().toLowerCase();
+    const isDead = (entity.flags & 32) !== 0;
+
+    // 1. Exact entity.anim (and facing-stripped variant)
+    if (animRaw) {
+      push(animRaw);
+      push(stripFacing(animRaw));
+    }
+    // 2. Exact entity.sg_state
+    if (sgRaw) {
+      push(sgRaw);
+      push(stripFacing(sgRaw));
+    }
+
+    // 3. Smart prefix / canonical fallbacks for exact DST mob/boss anim states
+    const combined = `${animRaw} ${sgRaw}`;
+    if (isDead || combined.includes('death') || combined.includes('corpse')) {
+      push('death'); push('corpse');
+    }
+    if (combined.includes('paw')) {
+      push('paw_loop'); push('paw'); push('taunt');
+    }
+    if (combined.includes('stun')) {
+      if (combined.includes('pre')) { push('stun_pre'); push('stun_loop'); }
+      else if (combined.includes('pst')) { push('stun_pst'); push('stun_loop'); }
+      else { push('stun_loop'); push('stun_pre'); }
+      push('stun'); push('hit');
+    }
+    if (combined.includes('jump_atk')) {
+      if (combined.includes('pre')) { push('jump_atk_pre'); push('jump_atk_loop'); }
+      else if (combined.includes('pst')) { push('jump_atk_pst'); push('jump_atk_loop'); }
+      else { push('jump_atk_loop'); push('jump_atk_pre'); }
+      push('jump_atk'); push('atk');
+    }
+    if (combined.includes('warrior_atk')) {
+      push('warrior_atk'); push('atk');
+    }
+    if (combined.includes('atk_pre') || (combined.includes('pre') && combined.includes('atk'))) {
+      push('atk_pre'); push('pre'); push('atk');
+    }
+    if (combined.includes('atk_pst') || combined.includes('atk_lag')) {
+      push('atk_pst'); push('pst'); push('atk');
+    }
+    if (combined.includes('bite')) { push('bite'); push('atk'); }
+    if (combined.includes('gore')) { push('gore'); push('atk'); }
+    if (combined.includes('taunt')) { push('taunt'); push('paw_loop'); push('idle'); }
+    if (combined.includes('hide') || combined.includes('cower')) { push('hide_loop'); push('hide'); }
+    if (combined.includes('hit') || combined.includes('flinch')) { push('hit'); }
+    if (combined.includes('charge') || combined.includes('run')) { push('run_loop'); push('run'); push('walk_loop'); push('walk'); }
+    if (combined.includes('walk')) { push('walk_loop'); push('walk'); push('run_loop'); push('run'); }
+
+    // 4. Canonical clip classification & ultimate idle fallback
+    push(classifyClip(entity, speed));
+    push('idle');
+    push('idle_loop');
+    return out;
+  }
+
+  function isAnimSpan(obj) {
+    return Boolean(obj && typeof obj === 'object' && typeof obj.start === 'number' && typeof obj.count === 'number');
+  }
+
+  function lookupClipSpan(sheet, candidates, facing) {
+    const clips = sheet && sheet.clips;
+    if (!clips || typeof clips !== 'object') return null;
+
+    // Support both new `clips[clipName][facing]` and legacy `clips[facing][clipName]`
+    for (const cname of candidates) {
+      const byClip = clips[cname];
+      if (byClip && typeof byClip === 'object') {
+        if (isAnimSpan(byClip)) return { span: byClip, resolvedClip: cname };
+        const fSpan = byClip[facing] || byClip.down || byClip.side || byClip.up || Object.values(byClip).find(isAnimSpan);
+        if (isAnimSpan(fSpan)) return { span: fSpan, resolvedClip: cname };
+      }
+      const fMap = clips[facing] || clips.down || clips.side || clips.up;
+      if (fMap && typeof fMap === 'object' && !isAnimSpan(fMap)) {
+        const legacySpan = fMap[cname];
+        if (isAnimSpan(legacySpan)) return { span: legacySpan, resolvedClip: cname };
+      }
+    }
+
+    // Ultimate fallback: first valid span anywhere in clips
+    for (const [k, v] of Object.entries(clips)) {
+      if (isAnimSpan(v)) return { span: v, resolvedClip: k };
+      if (v && typeof v === 'object') {
+        const s = v[facing] || v.down || v.side || v.up || Object.values(v).find(isAnimSpan);
+        if (isAnimSpan(s)) return { span: s, resolvedClip: k };
+      }
+    }
+    return null;
   }
 
   function selectFacingAndFlip(entityRotDeg, camYawDeg, isLegacy) {
@@ -1675,49 +2258,97 @@
 
   function resolveSpriteVisual(entity, speed, simT, camYawDeg, isLegacy) {
     const animKey = canonicalAnimKey(entity.prefab);
-    const sheet = state.animSheets.sheets && state.animSheets.sheets[animKey];
-    const sheetRel = resolveAnimSheetRelPath(sheet);
-    if (sheet && sheetRel) {
-      const texEntry = loadUrlTexture(sheetRel);
+    const sheet = getActorSheet(entity.prefab);
+    const hasHandEquip = Boolean(entity.isPlayer && entity.equip && entity.equip[0] && entity.equip[0].prefab);
+    const carryRel = hasHandEquip ? resolveAnimSheetRelPath(sheet, true) : null;
+    const mainRel = resolveAnimSheetRelPath(sheet, false);
+    if (sheet && (carryRel || mainRel)) {
+      let chosenRel = null;
+      let texEntry = carryRel ? loadUrlTexture(carryRel) : null;
+      if (texEntry && texEntry.ready && texEntry.tex) {
+        chosenRel = carryRel;
+      } else {
+        texEntry = mainRel ? loadUrlTexture(mainRel) : null;
+        if (texEntry && texEntry.ready && texEntry.tex) chosenRel = mainRel;
+      }
       if (texEntry && texEntry.ready && texEntry.tex) {
         const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
-        const clipName = classifyClip(entity, speed);
-        const fMap = sheet.clips[facing] || sheet.clips.down || sheet.clips.side || Object.values(sheet.clips)[0];
-        const span = (fMap && (fMap[clipName] || fMap.idle || Object.values(fMap)[0])) || { start: 0, count: 1, fps: 10 };
-        const fps = span.fps || sheet.fps || 10;
-        const localFrame = span.count > 1
-          ? Math.floor(Math.max(0, simT * fps + (entity.anim_frame || 0) * 0.15)) % span.count
-          : 0;
+        const candidates = buildClipCandidates(entity, speed);
+        const found = lookupClipSpan(sheet, candidates, facing);
+        const span = found ? found.span : { start: 0, count: 1, fps: 10 };
+        const resolvedClip = found ? found.resolvedClip : 'idle';
+        let localFrame = 0;
+        if (span.count > 1) {
+          if (span.orig_frames > 0 && entity.anim_frame != null && Number.isFinite(entity.anim_frame)) {
+            if (span.looping === false) {
+              const clampedF = clamp(entity.anim_frame, 0, Math.max(0, span.orig_frames - 1));
+              const frac = span.orig_frames > 1 ? clampedF / (span.orig_frames - 1) : 0;
+              localFrame = clamp(Math.round(frac * (span.count - 1)), 0, span.count - 1);
+            } else {
+              const modF = ((entity.anim_frame % span.orig_frames) + span.orig_frames) % span.orig_frames;
+              localFrame = clamp(Math.floor((modF / span.orig_frames) * span.count), 0, span.count - 1);
+            }
+          } else {
+            const fps = span.fps || sheet.fps || 10;
+            const tFrame = Math.max(0, simT * fps + (entity.anim_frame || 0) * 0.15);
+            localFrame = span.looping === false
+              ? clamp(Math.floor(tFrame), 0, span.count - 1)
+              : Math.floor(tFrame) % span.count;
+          }
+        }
         const idx = span.start + localFrame;
         const col = idx % sheet.cols;
         const row = Math.floor(idx / sheet.cols);
         return {
           tex: texEntry.tex,
+          resolveBodyTex: () => {
+            const refreshed = chosenRel ? loadUrlTexture(chosenRel) : null;
+            return (refreshed && refreshed.ready && refreshed.tex) ? refreshed.tex : texEntry.tex;
+          },
           uvRect: [col / sheet.cols, row / sheet.rows, 1 / sheet.cols, 1 / sheet.rows],
           flipX,
-          pivot: [sheet.anchor_x || 0.5, sheet.anchor_y || 0.88],
+          facing,
+          pivot: [sheet.anchor_x ?? 0.5, sheet.anchor_y ?? 0.94],
           aspect: sheet.frame_w / Math.max(1, sheet.frame_h),
-          worldHeight: sheet.world_height || WORLD_HEIGHTS[animKey] || 2.4,
+          worldHeight: sheet.world_height || WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || 2.4,
           isAnimatedSheet: true,
+          sheet,
+          frameIndex: idx,
+          resolvedClip,
         };
       }
     }
     const isGhost = entity.isPlayer && ((entity.flags & 128) !== 0);
     const rel = resolveStaticSpritePath(entity.prefab, isGhost, entity.anim || '');
     let texEntry = rel ? loadUrlTexture(rel) : null;
-    if (!texEntry || !texEntry.ready || !texEntry.tex) {
+    let usedStaticRel = null;
+    if (texEntry && texEntry.ready && texEntry.tex) {
+      usedStaticRel = rel;
+    } else {
       texEntry = makeProceduralSprite(entity.prefab, entity.flags || 0);
     }
-    const { flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
+    const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
     const baseH = WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || Math.max(1.2, (entity.phys_radius || 0.5) * 3.1);
     return {
       tex: texEntry.tex,
+      resolveBodyTex: () => {
+        if (usedStaticRel) {
+          const refreshed = loadUrlTexture(usedStaticRel);
+          if (refreshed && refreshed.ready && refreshed.tex) return refreshed.tex;
+        }
+        const proc = makeProceduralSprite(entity.prefab, entity.flags || 0);
+        return (proc && proc.tex) ? proc.tex : texEntry.tex;
+      },
       uvRect: [0, 0, 1, 1],
       flipX,
-      pivot: [0.5, 0.90],
+      facing,
+      pivot: [0.5, 0.98],
       aspect: texEntry.w / Math.max(1, texEntry.h),
       worldHeight: (entity.flags & 1024) ? Math.min(1.15, baseH) : baseH,
       isAnimatedSheet: false,
+      sheet: null,
+      frameIndex: -1,
+      resolvedClip: classifyClip(entity, speed),
     };
   }
 
@@ -1758,13 +2389,46 @@
   ];
   const TILE_TO_SLOT = new Map();
   TURF_SLOTS.forEach((tid, idx) => TILE_TO_SLOT.set(tid, idx));
+
+  function isOceanTile(tid) {
+    return (tid >= 201 && tid <= 247) || (tid >= 10498 && tid <= 14594);
+  }
+  function isVoidTile(tid) {
+    return !tid || tid === 1 || (tid >= 128 && tid <= 200) || (tid >= 14595 && tid <= 18691) || tid === 65535;
+  }
+  function isLandTile(tid) {
+    return Boolean(tid && !isVoidTile(tid) && !isOceanTile(tid));
+  }
+  function hasCaveTiles(tiles) {
+    if (!tiles || !tiles.length) return false;
+    const stride = Math.max(1, Math.floor(tiles.length / 8192));
+    for (let i = 0; i < tiles.length; i += stride) {
+      const tid = tiles[i];
+      if (tid >= 13 && tid <= 25) return true;
+    }
+    return false;
+  }
+  function detectIsCaves(tr) {
+    if (state.meta?.meta?.shard === 'caves') return true;
+    if (tr?.shard === 'caves') return true;
+    if (tr?.tiles && tr.tiles.length && hasCaveTiles(tr.tiles)) return true;
+    return false;
+  }
+  function tileSurfaceClassAlpha(tid) {
+    if (isLandTile(tid)) return 255;
+    if (isOceanTile(tid)) return 128;
+    return 0;
+  }
   function tileIdToSlot(tid, isCaves) {
+    if (isVoidTile(tid)) return 0; // NEVER map IMPASSABLE (1) or INVALID (65535) to ocean!
+    if (isOceanTile(tid)) {
+      if (tid === 203) return TILE_TO_SLOT.get(203);
+      if (tid === 204) return TILE_TO_SLOT.get(204);
+      return TILE_TO_SLOT.get(201);
+    }
     if (TILE_TO_SLOT.has(tid)) return TILE_TO_SLOT.get(tid);
     if (tid === 21) return TILE_TO_SLOT.get(20);
     if (tid === 23) return TILE_TO_SLOT.get(22);
-    if (tid === 202) return TILE_TO_SLOT.get(201);
-    if (tid >= 201 && tid <= 247) return TILE_TO_SLOT.get(201);
-    if (!tid || tid === 1 || tid >= 14595) return isCaves ? 0 : TILE_TO_SLOT.get(201);
     return isCaves ? TILE_TO_SLOT.get(13) : TILE_TO_SLOT.get(6);
   }
 
@@ -1843,16 +2507,18 @@
 
   function buildTerrainAndCliffMesh(tr, tileDeltas) {
     if (!tr) return;
-    const isCaves = state.meta?.meta?.shard === 'caves';
+    const isCaves = detectIsCaves(tr);
+    state.isCaves = isCaves;
     buildTurfAtlasTexture(isCaves);
 
     const skirtVerts = []; // [x, y, z, u, v, shade]
     let minX = -32, minZ = -32, maxX = 32, maxZ = 32;
     let mapW = 64, mapH = 64;
     let mapRgba = null;
+    const yFloor = isCaves ? -5.5 : -0.9;
 
     const pushQuadSkirt = (ax, az, bx, bz, topShade, botShade) => {
-      const yTop = 0.0, yBot = -4.2;
+      const yTop = -0.02, yBot = yFloor;
       const gax = ax, gaz = -az, gbx = bx, gbz = -bz;
       skirtVerts.push(
         gax, yTop, gaz, 0, 0, topShade,
@@ -1868,7 +2534,7 @@
     const miniOff = document.createElement('canvas');
     miniOff.width = 512; miniOff.height = 512;
     const mc = miniOff.getContext('2d');
-    mc.fillStyle = isCaves ? '#090c14' : '#133147';
+    mc.fillStyle = isCaves ? '#05060a' : '#133147';
     mc.fillRect(0, 0, 512, 512);
 
     if (tr.arena_grid && tr.arena_grid.passable_grid && tr.arena_grid.passable_grid.length > 0) {
@@ -1904,7 +2570,7 @@
         const ty = Math.floor((wz - coarseMinZ) / ts);
         if (tx < 0 || tx >= tr.width || ty < 0 || ty >= tr.height) return baseTid;
         const tid = tr.tiles[ty * tr.width + tx];
-        return (!tid || tid === 1 || tid >= 200) ? baseTid : tid;
+        return isLandTile(tid) ? tid : baseTid;
       };
       const pxM = 512 / Math.max(cols, rows);
 
@@ -1920,7 +2586,7 @@
           mapRgba[idx] = slot;
           mapRgba[idx + 1] = isP && road(x, z) ? 255 : 0;
           mapRgba[idx + 2] = isP && web(x, z) ? 255 : 0;
-          mapRgba[idx + 3] = isP ? 255 : 0;
+          mapRgba[idx + 3] = isP ? 255 : (isCaves ? 0 : 128);
 
           if (isP) {
             mc.fillStyle = road(x, z) ? tileColor(2) : tileColor(tid);
@@ -1949,21 +2615,20 @@
           if (td.tx < w && td.ty < h) tilesCopy[td.ty * w + td.tx] = td.new_tile;
         }
       }
-      const isLand = (tid) => Boolean(tid && tid !== 1 && tid < 200);
       const tileAt = (tx, ty) => (tx >= 0 && tx < w && ty >= 0 && ty < h ? tilesCopy[ty * w + tx] : 1);
       const sxM = 512 / w, syM = 512 / h;
 
       for (let ty = 0; ty < h; ty++) {
         for (let tx = 0; tx < w; tx++) {
           const tid = tilesCopy[ty * w + tx];
-          const land = isLand(tid);
+          const land = isLandTile(tid);
           const slot = tileIdToSlot(tid, isCaves);
           const rowTop = h - 1 - ty;
           const idx = (rowTop * mapW + tx) * 4;
           mapRgba[idx] = slot;
           mapRgba[idx + 1] = tid === 2 ? 255 : 0;
           mapRgba[idx + 2] = tid === 9 ? 255 : 0;
-          mapRgba[idx + 3] = land ? 255 : 0;
+          mapRgba[idx + 3] = tileSurfaceClassAlpha(tid);
 
           if (land) {
             mc.fillStyle = tileColor(tid);
@@ -1971,10 +2636,10 @@
             if (skirtVerts.length < 120000) {
               const x0 = minX + tx * ts, x1 = x0 + ts;
               const z0 = minZ + ty * ts, z1 = z0 + ts;
-              if (!isLand(tileAt(tx, ty - 1))) pushQuadSkirt(x0, z0, x1, z0, 0.72, 0.14);
-              if (!isLand(tileAt(tx, ty + 1))) pushQuadSkirt(x1, z1, x0, z1, 0.55, 0.12);
-              if (!isLand(tileAt(tx - 1, ty))) pushQuadSkirt(x0, z1, x0, z0, 0.62, 0.13);
-              if (!isLand(tileAt(tx + 1, ty))) pushQuadSkirt(x1, z0, x1, z1, 0.68, 0.13);
+              if (!isLandTile(tileAt(tx, ty - 1))) pushQuadSkirt(x0, z0, x1, z0, 0.72, 0.14);
+              if (!isLandTile(tileAt(tx, ty + 1))) pushQuadSkirt(x1, z1, x0, z1, 0.55, 0.12);
+              if (!isLandTile(tileAt(tx - 1, ty))) pushQuadSkirt(x0, z1, x0, z0, 0.62, 0.13);
+              if (!isLandTile(tileAt(tx + 1, ty))) pushQuadSkirt(x1, z0, x1, z1, 0.68, 0.13);
             }
           }
         }
@@ -2086,16 +2751,16 @@
     gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 1, gl.FLOAT, false, 24, 20);
     groundMesh.skirtCount = skirtVerts.length / 6;
 
-    // Upload deep chasm / ocean floor at y = -4.2 extending wide around world
-    const pad = 160;
+    // Upload deep chasm (y = -5.5 in Caves) or recessed ocean floor (y = -0.9 in Overworld)
+    const pad = 180;
     const ax0 = minX - pad, ax1 = maxX + pad, az0 = minZ - pad, az1 = maxZ + pad;
     const abyssVerts = new Float32Array([
-      ax0, -4.2, -az1, 0, 0, 0.7,
-      ax1, -4.2, -az1, 1, 0, 0.7,
-      ax1, -4.2, -az0, 1, 1, 0.7,
-      ax0, -4.2, -az1, 0, 0, 0.7,
-      ax1, -4.2, -az0, 1, 1, 0.7,
-      ax0, -4.2, -az0, 0, 1, 0.7,
+      ax0, yFloor, -az1, 0, 0, 0.82,
+      ax1, yFloor, -az1, 1, 0, 0.82,
+      ax1, yFloor, -az0, 1, 1, 0.82,
+      ax0, yFloor, -az1, 0, 0, 0.82,
+      ax1, yFloor, -az0, 1, 1, 0.82,
+      ax0, yFloor, -az0, 0, 1, 0.82,
     ]);
     gl.bindVertexArray(groundMesh.abyssVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, groundMesh.abyssVbo);
@@ -2200,21 +2865,54 @@
       }
     }
     if (player && player.equip) {
-      const hasNearbyLight = lights.some((l) => Math.hypot(l.x - player.pos.x, l.z - player.pos.z) < 2.8);
-      if (!hasNearbyLight) {
-        for (const eq of player.equip) {
-          if (!eq || !eq.prefab) continue;
-          const spec = LIGHT_EQUIP[eq.prefab];
-          if (spec) {
-            lights.push({
-              guid: player.guid, prefab: eq.prefab,
-              x: player.pos.x, z: player.pos.z,
-              radius: spec.r, intensity: spec.i, colour: spec.c,
-            });
-            break;
-          }
+      let bestEqSpec = null, bestEqPrefab = null;
+      for (const eq of player.equip) {
+        if (!eq || !eq.prefab) continue;
+        const spec = LIGHT_EQUIP[eq.prefab];
+        if (spec && (!bestEqSpec || spec.r > bestEqSpec.r)) {
+          bestEqSpec = spec;
+          bestEqPrefab = eq.prefab;
         }
       }
+      if (bestEqSpec) {
+        const nearby = lights.find((l) => Math.hypot(l.x - player.pos.x, l.z - player.pos.z) < 2.8);
+        if (nearby) {
+          nearby.radius = Math.max(nearby.radius || 0, bestEqSpec.r);
+          nearby.intensity = Math.max(nearby.intensity || 0, bestEqSpec.i);
+        } else {
+          lights.push({
+            guid: player.guid, prefab: bestEqPrefab,
+            x: player.pos.x, z: player.pos.z,
+            radius: bestEqSpec.r, intensity: bestEqSpec.i, colour: bestEqSpec.c,
+          });
+        }
+      }
+    }
+    // Synthesize authentic DST dynamic lights for glowing world entities not already covered in f0.lights
+    const nmPhase = (f0.world_env?.nightmare_phase || '').toLowerCase();
+    const nmActive = nmPhase === 'wild' || nmPhase === 'warn';
+    const tryAddWorldLight = (guid, prefab, x, z, anim) => {
+      let spec = WORLD_LIGHT_SPECS[prefab];
+      if (!spec) {
+        const aLow = String(anim || '').toLowerCase();
+        if (prefab === 'lantern_lit' || (prefab === 'lantern' && (aLow.includes('on') || aLow.includes('lit')))) {
+          spec = LIGHT_EQUIP.lantern;
+        } else if (prefab === 'torch' && (aLow.includes('on') || aLow.includes('lit') || aLow.includes('loop'))) {
+          spec = LIGHT_EQUIP.torch;
+        } else if (nmActive && (prefab === 'fissure' || prefab === 'fissure_lower')) {
+          spec = { r: 5.2, c: [0.95, 0.28, 0.48], i: nmPhase === 'wild' ? 1.0 : 0.65 };
+        }
+      }
+      if (!spec) return;
+      if (lights.some((l) => Math.hypot(l.x - x, l.z - z) < 1.6)) return;
+      lights.push({ guid, prefab, x, z, radius: spec.r, intensity: spec.i, colour: spec.c });
+    };
+    for (const e of entities) {
+      if ((e.flags & 32) !== 0) continue;
+      tryAddWorldLight(e.guid, e.prefab, e.pos.x, e.pos.z, e.anim);
+    }
+    for (const ob of state.staticObstaclesFiltered) {
+      tryAddWorldLight(ob.id, ob.prefab, ob.x, ob.z, 'idle');
     }
 
     return {
@@ -2385,6 +3083,9 @@
       }
     }
 
+    // Apply persistent user Q/E (±45 deg) and free-orbit yaw offset across ALL camera modes
+    target.yawDeg += (cam.userYawOffsetDeg || 0);
+
     // Damped smoothing for interactive playback; exact target in deterministic export mode
     const sm = state.camSmooth;
     if (deterministic || !sm.inited) {
@@ -2447,36 +3148,36 @@
   // ---- Lighting Uniform Pack ----
   function packLights(interp, camInfo) {
     const env = interp.world_env || {};
-    const isCaves = state.meta?.meta?.shard === 'caves';
+    const isCaves = state.isCaves || detectIsCaves(state.terrain);
+    const isBright = state.lightingMode === 'bright';
     const rawAmb = env.ambient_rgb || [1, 1, 1];
     const phase = (env.phase || 'day').toLowerCase();
+    const isDarkScene = isCaves || phase === 'night';
     let amb;
-    if (isCaves) {
-      // Rich moody DST Caves/Ruins ambient outside light pools
-      amb = [
-        clamp(rawAmb[0] * 0.16, 0.11, 0.20),
-        clamp(rawAmb[1] * 0.19, 0.14, 0.24),
-        clamp(rawAmb[2] * 0.28, 0.20, 0.34),
-      ];
-    } else if (phase === 'dusk') {
-      amb = [
-        clamp(rawAmb[0] * 0.60, 0.34, 0.62),
-        clamp(rawAmb[1] * 0.44, 0.24, 0.46),
-        clamp(rawAmb[2] * 0.38, 0.22, 0.42),
-      ];
-    } else if (phase === 'night') {
-      amb = [
-        clamp(rawAmb[0] * 0.14, 0.09, 0.18),
-        clamp(rawAmb[1] * 0.18, 0.12, 0.22),
-        clamp(rawAmb[2] * 0.30, 0.20, 0.34),
-      ];
+    if (isBright) {
+      // Bright inspection mode: full-visibility lighting across Caves & Night
+      if (isCaves) {
+        amb = [0.36, 0.38, 0.44];
+      } else if (phase === 'night') {
+        amb = [0.34, 0.38, 0.46];
+      } else if (phase === 'dusk') {
+        amb = [0.62, 0.52, 0.50];
+      } else {
+        amb = [0.88, 0.86, 0.82];
+      }
     } else {
-      // Balanced sunlit DST daylight — crisp turf saturation without white clipping
-      amb = [
-        clamp(rawAmb[0] * 0.80, 0.45, 0.82),
-        clamp(rawAmb[1] * 0.78, 0.44, 0.80),
-        clamp(rawAmb[2] * 0.72, 0.40, 0.74),
-      ];
+      // True DST Darkness mode (default): pitch-black Caves & Night outside dynamic light pools
+      if (isDarkScene) {
+        amb = [0.008, 0.010, 0.014];
+      } else if (phase === 'dusk') {
+        amb = [0.38, 0.30, 0.42];
+      } else {
+        amb = [
+          clamp(rawAmb[0] * 1.0, 0.84, 1.0),
+          clamp(rawAmb[1] * 0.98, 0.82, 0.98),
+          clamp(rawAmb[2] * 0.94, 0.78, 0.94),
+        ];
+      }
     }
 
     const nightmare = (env.nightmare_phase || '').toLowerCase() === 'wild' ? 1.0
@@ -2503,6 +3204,9 @@
     const posRad = new Float32Array(32 * 4);
     const colInt = new Float32Array(32 * 4);
     const t = interp.simT || 0;
+    const radScale = (!isBright && isDarkScene) ? 1.40 : 1.32;
+    const intScale = (!isBright && isDarkScene) ? 1.34 : 0.92;
+    const maxInt = (!isBright && isDarkScene) ? 1.55 : 1.05;
     for (let i = 0; i < sorted.length; i++) {
       const l = sorted[i];
       const pf = (l.prefab || '').toLowerCase();
@@ -2512,21 +3216,19 @@
       posRad[i * 4] = l.x;
       posRad[i * 4 + 1] = isFire ? 1.2 : 1.5;
       posRad[i * 4 + 2] = -l.z;
-      posRad[i * 4 + 3] = Math.max(2.2, (l.radius || 6.5) * 1.32 * flicker);
+      posRad[i * 4 + 3] = Math.max(2.4, (l.radius || 6.5) * radScale * flicker);
       const col = l.colour || [1.0, 0.80, 0.48];
       // Warm golden DST tint for fire/lantern/minerhat so light pools glow naturally instead of bleaching white
-      const warmMul = isFire ? [1.0, 0.72, 0.36] : isLantern ? [1.0, 0.84, 0.54] : [0.96, 0.90, 0.76];
+      const warmMul = isFire ? [1.0, 0.72, 0.36] : isLantern ? [1.0, 0.86, 0.56] : [0.96, 0.92, 0.80];
       colInt[i * 4] = col[0] * warmMul[0];
       colInt[i * 4 + 1] = col[1] * warmMul[1];
       colInt[i * 4 + 2] = col[2] * warmMul[2];
-      colInt[i * 4 + 3] = clamp((l.intensity || 0.9) * 0.92 * flicker, 0.15, 1.05);
+      colInt[i * 4 + 3] = clamp((l.intensity || 0.95) * intScale * flicker, 0.18, maxInt);
     }
 
-    const fogColor = isCaves
-      ? [0.028, 0.038, 0.064]
-      : phase === 'night' ? [0.025, 0.040, 0.075]
-      : phase === 'dusk' ? [0.14, 0.10, 0.12]
-      : [0.11, 0.18, 0.24];
+    const fogColor = !isBright
+      ? (isDarkScene ? [0.005, 0.006, 0.009] : phase === 'dusk' ? [0.09, 0.07, 0.11] : [0.11, 0.18, 0.24])
+      : (isCaves ? [0.020, 0.023, 0.033] : phase === 'night' ? [0.04, 0.06, 0.10] : phase === 'dusk' ? [0.14, 0.10, 0.12] : [0.11, 0.18, 0.24]);
 
     return {
       amb, count: sorted.length, posRad, colInt, fogColor,
@@ -2595,31 +3297,33 @@
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
 
-    // 1. Render Abyss Floor, Cliff Skirt, and Ground Plane
+    // 1. Render Recessed Abyss/Ocean Floor, 3D Cliff Skirts, and Ground Plane
     gl.useProgram(groundProg);
     gl.uniformMatrix4fv(uGround.uVP, false, camInfo.vp);
     gl.uniform3fv(uGround.uCamPos, camInfo.eye);
+    const isCaves = state.isCaves || detectIsCaves(state.terrain);
+    gl.uniform1f(uGround.uIsCaves, isCaves ? 1.0 : 0.0);
+    gl.uniform1f(uGround.uTime, interp.simT || 0);
     uploadLightUniforms(uGround, L);
 
-    // Abyss floor
-    gl.uniform1i(uGround.uUseTex, 0);
-    const isCaves = state.meta?.meta?.shard === 'caves';
-    gl.uniform3fv(uGround.uSolidColor, isCaves ? [0.035, 0.045, 0.075] : [0.08, 0.21, 0.30]);
+    // 1a. Recessed cavern void (y = -5.5 in Caves) or coastal ocean plane (y = -0.9 in Overworld)
+    gl.uniform1i(uGround.uUseTex, 3);
+    gl.uniform3fv(uGround.uSolidColor, isCaves ? [0.020, 0.024, 0.039] : [0.08, 0.21, 0.30]);
     gl.bindVertexArray(groundMesh.abyssVao);
     gl.drawArrays(gl.TRIANGLES, 0, groundMesh.abyssCount);
 
-    // Cliff skirt
+    // 1b. 3D Cliff Skirts (procedural dark stone striations + Klei diagonal ink cross-hatching)
     if (groundMesh.skirtCount > 0) {
-      gl.uniform3fv(uGround.uSolidColor, isCaves ? [0.24, 0.21, 0.20] : [0.36, 0.28, 0.20]);
+      gl.uniform1i(uGround.uUseTex, 2);
+      gl.uniform3fv(uGround.uSolidColor, isCaves ? [0.16, 0.15, 0.18] : [0.34, 0.26, 0.19]);
       gl.bindVertexArray(groundMesh.skirtVao);
       gl.drawArrays(gl.TRIANGLES, 0, groundMesh.skirtCount);
     }
 
-    // Textured Ground Plane (Crisp Shader-Side Multi-Turf Atlas)
+    // 1c. Textured Ground Plane (Crisp Shader-Side Multi-Turf Atlas, fBm organic edges, non-land discard)
     gl.uniform1i(uGround.uUseTex, 1);
     gl.uniform2f(uGround.uTileMapSize, groundMesh.tileMapW, groundMesh.tileMapH);
-    gl.uniform1f(uGround.uTurfRepeatU, 7.5);
-    gl.uniform1f(uGround.uIsCaves, isCaves ? 1.0 : 0.0);
+    gl.uniform1f(uGround.uTurfRepeatU, 8.0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, groundMesh.tileMapTex);
     gl.uniform1i(uGround.uTileMap, 0);
@@ -2641,47 +3345,71 @@
     for (const e of interp.entities) actors.push(e);
     if (interp.player) actors.push(interp.player);
 
-    // 2. Render Soft Ground Contact Shadows (y = 0.02, grounded directly beneath feet)
+    // 2. Render Exact DST DynamicShadow Ellipses (y = 0.015, camera-aligned, skip shadowless ghosts/horrors)
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
     gl.useProgram(shadowProg);
     gl.uniformMatrix4fv(uShadow.uVP, false, camInfo.vp);
+    const camYawRad = camInfo.yawDeg * DEG2RAD;
+    gl.uniform2f(uShadow.uRightXZ, Math.cos(camYawRad), -Math.sin(camYawRad));
+    gl.uniform2f(uShadow.uFwdXZ, Math.sin(camYawRad), Math.cos(camYawRad));
     gl.bindVertexArray(shadowVao);
 
     const ambStrength = clamp((L.amb[0] + L.amb[1] + L.amb[2]) / 2.0, 0.28, 0.72);
     for (const a of actors) {
       if (!Number.isFinite(a.pos.x) || !Number.isFinite(a.pos.z)) continue;
-      if (a.prefab === 'warningshadow') continue;
-      const rad = Math.max(0.45, (a.phys_radius || 0.5) * 1.18);
-      // Stretch shadow subtly away from nearest light + boost readability inside lantern pools
-      let skX = 0.22, skZ = 0.18;
-      let bestD2 = 169;
-      let localLightBoost = 0.0;
-      for (const l of L.sorted) {
-        const dx = a.pos.x - l.x, dz = a.pos.z - l.z;
-        const d2 = dx * dx + dz * dz;
-        const r = Math.max(3, (l.radius || 7) * 1.3);
-        if (d2 < r * r) {
-          localLightBoost = Math.max(localLightBoost, (1.0 - Math.sqrt(d2) / r) * 0.48);
+      const pf = a.prefab || '';
+      if (SHADOWLESS_PREFABS.has(pf) || (a.isPlayer && (a.flags & 128) !== 0)) continue;
+
+      const canonPf = canonicalAnimKey(pf);
+      const dstSize = DST_SHADOW_SIZES[pf] || DST_SHADOW_SIZES[canonPf] || null;
+      const isProp = !dstSize && (a.isStatic || isAmbientContactProp(pf));
+
+      let radX, radZ, shAlpha, skX = 0.0, skZ = 0.0;
+      if (isProp) {
+        const pr = Math.max(0.42, (a.phys_radius || 0.7) * 1.05);
+        radX = pr;
+        radZ = pr * 0.62;
+        shAlpha = 0.18;
+      } else {
+        if (dstSize) {
+          radX = dstSize[0] * 0.5;
+          radZ = dstSize[1] * 0.5;
+        } else {
+          const fallbackR = Math.max(0.42, (a.phys_radius || 0.5) * 1.05);
+          radX = fallbackR;
+          radZ = fallbackR * 0.55;
         }
-        if (d2 > 0.1 && d2 < bestD2) {
-          bestD2 = d2;
-          const inv = 1 / Math.sqrt(d2);
-          const mag = clamp(1.0 - Math.sqrt(d2) / r, 0.05, 0.85) * rad * 0.75;
-          skX = dx * inv * mag;
-          skZ = -dz * inv * mag;
+        // Subtle light-aware skew + readability boost inside lantern pools
+        skX = 0.14; skZ = 0.10;
+        let bestD2 = 169;
+        let localLightBoost = 0.0;
+        for (const l of L.sorted) {
+          const dx = a.pos.x - l.x, dz = a.pos.z - l.z;
+          const d2 = dx * dx + dz * dz;
+          const r = Math.max(3, (l.radius || 7) * 1.3);
+          if (d2 < r * r) {
+            localLightBoost = Math.max(localLightBoost, (1.0 - Math.sqrt(d2) / r) * 0.44);
+          }
+          if (d2 > 0.1 && d2 < bestD2) {
+            bestD2 = d2;
+            const inv = 1 / Math.sqrt(d2);
+            const mag = clamp(1.0 - Math.sqrt(d2) / r, 0.04, 0.65) * radX * 0.45;
+            skX = dx * inv * mag;
+            skZ = -dz * inv * mag;
+          }
         }
+        shAlpha = clamp(ambStrength + localLightBoost, 0.28, 0.72) * ((a.flags & 32) ? 0.42 : 0.82);
       }
-      const shAlpha = clamp(ambStrength + localLightBoost, 0.28, 0.76) * ((a.flags & 32) ? 0.45 : 0.85);
-      gl.uniform3f(uShadow.uCenter, a.pos.x, 0.02, -a.pos.z);
-      gl.uniform2f(uShadow.uRadius, rad, rad * 0.76);
+      gl.uniform3f(uShadow.uCenter, a.pos.x, 0.015, -a.pos.z);
+      gl.uniform2f(uShadow.uRadius, radX, radZ);
       gl.uniform2f(uShadow.uSkew, skX, skZ);
       gl.uniform1f(uShadow.uAlpha, shAlpha);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
 
-    // 3. Render Camera-Facing 2.5D Billboarded Sprites (sorted back-to-front along view axis)
+    // 3. Render Camera-Facing 2.5D Billboarded Sprites & Z-Ordered Wilson Worn Gear (back-to-front)
     const sortedActors = actors
       .filter((a) => Number.isFinite(a.pos.x) && Number.isFinite(a.pos.z))
       .map((a) => {
@@ -2693,6 +3421,14 @@
       })
       .sort((u, v) => v.depth - u.depth);
 
+    // Pre-upload per-frame shared uniforms for spriteProg and gearProg
+    gl.useProgram(gearProg);
+    gl.uniformMatrix4fv(uGear.uVP, false, camInfo.vp);
+    gl.uniform3fv(uGear.uCamRight, camInfo.camRight);
+    gl.uniform3fv(uGear.uBillUp, camInfo.billUp);
+    gl.uniform3fv(uGear.uCamPos, camInfo.eye);
+    uploadLightUniforms(uGear, L);
+
     gl.useProgram(spriteProg);
     gl.uniformMatrix4fv(uSprite.uVP, false, camInfo.vp);
     gl.uniform3fv(uSprite.uCamRight, camInfo.camRight);
@@ -2703,19 +3439,111 @@
 
     const hitCandidates = [];
     const chargeDustBuf = [];
+    const wilsonSwingBuf = [];
     const t = interp.simT || 0;
+    const gearAtlasRel = resolveGearAtlasRelPath();
+
+    // Precompute camera-to-player sightline ray for DST-authentic foreground pillar/tree occlusion fade
+    let playerRay = null;
+    if (interp.player && Number.isFinite(interp.player.pos.x) && Number.isFinite(interp.player.pos.z)) {
+      const px = interp.player.pos.x;
+      const py = (interp.player.pos.y || 0) + 1.1;
+      const pz = -interp.player.pos.z;
+      const dx = px - camInfo.eye[0];
+      const dy = py - camInfo.eye[1];
+      const dz = pz - camInfo.eye[2];
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > 1.5) {
+        playerRay = { dx: dx / dist, dy: dy / dist, dz: dz / dist, dist };
+      }
+    }
+
+    // Resolves each gear item's GPU texture immediately before its own drawArrays call so the
+    // shared over-budget scratch texture can never clobber a pending actor/gear draw.
+    const drawGearList = (gearList, actorCtx) => {
+      if (!gearList.length) return;
+      const { vis, ax, ay, az, w, h, tilt, alpha, flashRgb, flashAmt, isAtk } = actorCtx;
+      for (const item of gearList) {
+        const isLitItem = Boolean(LIGHT_EQUIP[item.prefab]);
+        const itemEmissive = isLitItem ? 0.55 : 0.0;
+        const depthOff = item.behind ? 0.04 : item.spec.zOffFront;
+        const offX = camInfo.viewFwd[0] * depthOff;
+        const offY = camInfo.viewFwd[1] * depthOff;
+        const offZ = camInfo.viewFwd[2] * depthOff;
+        if (item.mode === 'atlas') {
+          const atlasTex = item.atlasRel ? loadUrlTexture(item.atlasRel) : null;
+          if (!atlasTex || !atlasTex.ready || !atlasTex.tex) continue;
+          gl.useProgram(gearProg);
+          gl.bindVertexArray(gearVao);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, atlasTex.tex);
+          gl.uniform1i(uGear.uTex, 0);
+          gl.uniform3f(uGear.uAnchor, ax + offX, ay + offY, -az + offZ);
+          gl.uniform2f(uGear.uSize, w, h);
+          gl.uniform2f(uGear.uPivot, vis.pivot[0], vis.pivot[1]);
+          gl.uniform1f(uGear.uFlipX, vis.flipX);
+          gl.uniform1f(uGear.uTilt, tilt);
+          gl.uniform4fv(uGear.uBbox, item.gFrame.bbox);
+          const m = item.socket.m;
+          gl.uniform4f(uGear.uMatABCD, m[0], m[1], m[2], m[3]);
+          gl.uniform2f(uGear.uMatT, m[4], m[5]);
+          gl.uniform4f(uGear.uFit, item.fit.scale, item.fit.origin_x, item.fit.origin_y, 0);
+          gl.uniform2f(uGear.uFrameDim, vis.sheet.frame_w, vis.sheet.frame_h);
+          gl.uniform4fv(uGear.uUvRect, item.gFrame.uv);
+          gl.uniform4f(uGear.uTint, 1.0, 1.0, 1.0, alpha);
+          gl.uniform4f(uGear.uFlash, flashRgb[0], flashRgb[1], flashRgb[2], flashAmt);
+          gl.uniform1f(uGear.uEmissive, itemEmissive);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        } else if (item.fbRel) {
+          const fbTex = loadUrlTexture(item.fbRel);
+          if (!fbTex || !fbTex.ready || !fbTex.tex) continue;
+          gl.useProgram(spriteProg);
+          gl.bindVertexArray(spriteVao);
+          const lx = (item.uNorm - vis.pivot[0]) * vis.flipX * w;
+          const ly = (vis.pivot[1] - item.vNorm) * h;
+          const ct = Math.cos(tilt), st = Math.sin(tilt);
+          const rx = lx * ct - ly * st;
+          const ry = lx * st + ly * ct;
+          const gx = ax + camInfo.camRight[0] * rx + camInfo.billUp[0] * ry + offX;
+          const gy = ay + camInfo.camRight[1] * rx + camInfo.billUp[1] * ry + offY;
+          const gz = -az + camInfo.camRight[2] * rx + camInfo.billUp[2] * ry + offZ;
+          const ih = h * item.spec.fbScale;
+          const iw = ih * (fbTex.w / Math.max(1, fbTex.h));
+          const swingTilt = (item.spec.slot === 'hands' && isAtk)
+            ? -0.62 * vis.flipX * Math.sin(t * 18.0)
+            : 0.0;
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, fbTex.tex);
+          gl.uniform1i(uSprite.uTex, 0);
+          gl.uniform3f(uSprite.uAnchor, gx, gy, gz);
+          gl.uniform2f(uSprite.uSize, iw, ih);
+          gl.uniform2f(uSprite.uPivot, 0.5, 0.5);
+          gl.uniform4f(uSprite.uUvRect, 0, 0, 1, 1);
+          gl.uniform1f(uSprite.uFlipX, vis.flipX);
+          gl.uniform1f(uSprite.uTilt, tilt + swingTilt);
+          gl.uniform4f(uSprite.uTint, 1.0, 1.0, 1.0, alpha);
+          gl.uniform4f(uSprite.uFlash, flashRgb[0], flashRgb[1], flashRgb[2], flashAmt);
+          gl.uniform1f(uSprite.uEmissive, itemEmissive);
+          gl.uniform1f(uSprite.uIsRuinsProp, 0.0);
+          gl.drawArrays(gl.TRIANGLES, 0, 6);
+        }
+      }
+      // Restore spriteProg + spriteVao for next draw
+      gl.useProgram(spriteProg);
+      gl.bindVertexArray(spriteVao);
+    };
 
     for (const { a } of sortedActors) {
       const vis = resolveSpriteVisual(a, a.speed || 0, t, camInfo.yawDeg, isLegacy);
       const clip = classifyClip(a, a.speed || 0);
       const juiceScale = vis.isAnimatedSheet ? 0.35 : 1.0;
 
-      // Procedural 2.5D squash/stretch, walk-bob, attack-lunge, death tilt
+      // Procedural 2.5D squash/stretch, walk-bob (disabled for animated sheets!), attack-lunge, death tilt
       let sx = 1.0, sy = 1.0, bobY = 0.0, tilt = 0.0, lungeX = 0.0, lungeZ = 0.0;
       if (clip === 'run') {
         const cyc = t * 12.0 + (a.guid % 17);
         const step = Math.abs(Math.sin(cyc));
-        bobY = step * 0.24 * juiceScale;
+        bobY = vis.isAnimatedSheet ? 0.0 : (step * 0.24 * juiceScale);
         sx = 1.0 + (0.5 - step) * 0.12 * juiceScale;
         sy = 1.0 + (step - 0.5) * 0.12 * juiceScale;
         tilt = Math.cos(cyc) * 0.08 * juiceScale;
@@ -2728,8 +3556,8 @@
         lungeX = Math.cos(rad) * 0.28 * juiceScale;
         lungeZ = (isLegacy ? Math.sin(rad) : -Math.sin(rad)) * 0.28 * juiceScale;
       } else if (clip === 'death') {
-        tilt = 1.15 * vis.flipX;
-        sy = 0.85;
+        tilt = vis.isAnimatedSheet ? 0.0 : (1.15 * vis.flipX);
+        sy = vis.isAnimatedSheet ? 1.0 : 0.85;
       } else if (!a.isStatic) {
         // Gentle idle breath
         const br = Math.sin(t * 3.2 + (a.guid % 13));
@@ -2759,7 +3587,7 @@
       const h = vis.worldHeight * sy;
       const w = vis.worldHeight * vis.aspect * sx;
       const ax = a.pos.x + lungeX;
-      const ay = (a.pos.y || 0) + bobY + 0.04;
+      const ay = (a.pos.y || 0) + bobY;
       const az = a.pos.z + lungeZ;
 
       const hitInfo = vfx.activeHits.get(a.guid);
@@ -2767,10 +3595,128 @@
       const flashRgb = hitInfo?.isDamage ? [1.0, 0.24, 0.22] : [1.0, 0.96, 0.85];
       const isEmissive = (a.prefab.includes('fire') || a.prefab.includes('flower_cave') || a.prefab.includes('fissure')) ? 0.85 : 0.0;
       const isRuinsProp = (a.prefab.includes('ruins') || a.prefab.includes('pillar')) ? 1.0 : 0.0;
-      const alpha = (a.flags & 32) ? 0.62 : (a.isPlayer && (a.flags & 128)) ? 0.76 : 1.0;
+      let alpha = (a.flags & 32) ? 0.62 : (a.isPlayer && (a.flags & 128)) ? 0.76 : 1.0;
 
+      // DST-authentic foreground tall pillar/tree occlusion fade (FadeObject) around camera->Wilson sightline
+      if (playerRay && !a.isPlayer && isTallOccluderProp(a.prefab)) {
+        const bx = ax - camInfo.eye[0];
+        const by = ay - camInfo.eye[1];
+        const bz = -az - camInfo.eye[2];
+        const tProj = bx * playerRay.dx + by * playerRay.dy + bz * playerRay.dz;
+        if (tProj > 1.0 && tProj < playerRay.dist - 0.5) {
+          const sxRay = camInfo.eye[0] + playerRay.dx * tProj;
+          const syRay = camInfo.eye[1] + playerRay.dy * tProj;
+          const szRay = camInfo.eye[2] + playerRay.dz * tProj;
+          const horizD = Math.hypot(ax - sxRay, (-az) - szRay);
+          if (horizD < 2.8 && syRay >= ay - 0.6 && syRay <= ay + h + 0.6) {
+            const occT = clamp((2.8 - horizD) / 1.6, 0, 1);
+            const smoothOcc = occT * occT * (3 - 2 * occT);
+            alpha *= lerp(1.0, 0.28, smoothOcc);
+          }
+        }
+      }
+
+      // Resolve Z-ordered worn gear for Wilson (skip when player is a ghost)
+      const behindGear = [];
+      const frontGear = [];
+      const isGhostPlayer = Boolean(a.isPlayer && (a.flags & 128) !== 0);
+      const isWilsonAtk = Boolean(
+        a.isPlayer && (
+          (a.flags & 4) !== 0
+          || sgLow.includes('atk') || sgLow.includes('punch') || sgLow.includes('attack')
+        )
+      );
+
+      if (a.isPlayer && !isGhostPlayer && Array.isArray(a.equip)) {
+        const frameSockets = (vis.sheet && Array.isArray(vis.sheet.sockets) && vis.frameIndex >= 0)
+          ? vis.sheet.sockets[vis.frameIndex]
+          : null;
+        const fit = vis.sheet?.fit || null;
+        const facingIdx = vis.facing === 'up' ? 2 : vis.facing === 'side' ? 1 : 0;
+
+        for (const spec of EQUIP_SLOT_SPECS) {
+          const eq = a.equip[spec.idx];
+          if (!eq || !eq.prefab) continue;
+          const prefab = String(eq.prefab).trim().toLowerCase();
+          const socket = frameSockets ? frameSockets[spec.socketKey] : null;
+          const gearDef = lookupGearDef(prefab);
+          const behind = socket ? Boolean(socket.behind) : (vis.facing === 'up' && spec.slot === 'hands');
+          const targetArr = behind ? behindGear : frontGear;
+
+          if (canUseAtlasGear(vis.sheet, gearDef, vis.frameIndex, spec.socketKey, false, facingIdx)) {
+            if (isTextureReady(gearAtlasRel)) {
+              const gFrame = resolveAtlasGearFrame(gearDef, socket, facingIdx);
+              if (gFrame) {
+                targetArr.push({ mode: 'atlas', atlasRel: gearAtlasRel, prefab, spec, socket, fit, gFrame, behind });
+                // Authentic DST side-view backpack: swap_body frame 3 draws front straps while frame 10 draws the pack behind Wilson's back
+                if (spec.slot === 'body' && vis.facing === 'side' && BACKPACK_PREFABS.has(prefab) && gearDef.frames.length > 10) {
+                  const backFrame = gearDef.frames[10];
+                  if (isValidGearFrame(backFrame)) {
+                    behindGear.push({ mode: 'atlas', atlasRel: gearAtlasRel, prefab, spec, socket, fit, gFrame: backFrame, behind: true });
+                  }
+                }
+                continue;
+              }
+            } else {
+              // Kick off async gear_atlas decode for interactive playback without touching scratch texture
+              loadUrlTexture(gearAtlasRel);
+            }
+          }
+          // Graceful fallback: store relPath ONLY (no GPU upload yet!) so scratch tex cannot clobber body draw
+          const fbRel = resolveGearFallbackPath(prefab);
+          if (fbRel) {
+            let uNorm = spec.fbU, vNorm = spec.fbV;
+            if (socket && Array.isArray(socket.m) && socket.m.length >= 6 && fit && vis.sheet) {
+              uNorm = (socket.m[4] * fit.scale + fit.origin_x) / Math.max(1, vis.sheet.frame_w);
+              vNorm = (socket.m[5] * fit.scale + fit.origin_y) / Math.max(1, vis.sheet.frame_h);
+            }
+            targetArr.push({ mode: 'fallback', fbRel, prefab, spec, uNorm, vNorm, behind });
+          }
+        }
+
+        // Subtle DST parchment/steel weapon swing crescent smear arc in front of Wilson during attack
+        const handPrefab = a.equip[0]?.prefab;
+        if (isWilsonAtk && handPrefab) {
+          const swingProg = (a.anim_frame != null && Number.isFinite(a.anim_frame))
+            ? clamp((a.anim_frame % 12) / 11, 0, 1)
+            : ((t * 3.4) % 1.0);
+          const swingEnv = Math.sin(swingProg * Math.PI);
+          if (swingEnv > 0.08) {
+            const rad = (a.rot_deg || 0) * DEG2RAD;
+            const fx = Math.cos(rad);
+            const fz = isLegacy ? Math.sin(rad) : -Math.sin(rad);
+            const sxPos = ax + fx * 0.92;
+            const szPos = az + fz * 0.92;
+            const swingRight = [camInfo.camRight[0] * vis.flipX, 0, camInfo.camRight[2] * vis.flipX];
+            const isFireWep = handPrefab.includes('torch') || handPrefab.includes('fire');
+            const isShadowWep = handPrefab.includes('nightsword') || handPrefab.includes('shadow');
+            const isRuinsWep = handPrefab.includes('ruins') || handPrefab.includes('thulecite');
+            const col = isFireWep ? [1.0, 0.72, 0.34]
+              : isShadowWep ? [0.76, 0.56, 0.96]
+              : isRuinsWep ? [0.98, 0.85, 0.48]
+              : [0.95, 0.91, 0.80];
+            const arcSize = 1.65 + swingProg * 0.55;
+            emitBillboardQuad(
+              wilsonSwingBuf,
+              sxPos, ay + h * 0.52, -szPos,
+              swingRight, [0, 1, 0],
+              arcSize, arcSize * 0.88,
+              col[0], col[1], col[2], swingEnv * 0.44
+            );
+          }
+        }
+      }
+
+      const actorCtx = { vis, ax, ay, az, w, h, tilt, alpha, flashRgb, flashAmt, isAtk: isWilsonAtk };
+
+      // 3a. Behind-body gear pass
+      drawGearList(behindGear, actorCtx);
+
+      // 3b. Actor body billboard (re-resolve texture right before binding when behindGear drew so
+      // over-budget scratch uploads never clobber the actor body texture)
+      const bodyTex = (behindGear.length > 0 && vis.resolveBodyTex) ? vis.resolveBodyTex() : vis.tex;
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, vis.tex);
+      gl.bindTexture(gl.TEXTURE_2D, bodyTex);
       gl.uniform1i(uSprite.uTex, 0);
       gl.uniform3f(uSprite.uAnchor, ax, ay, -az);
       gl.uniform2f(uSprite.uSize, w, h);
@@ -2783,6 +3729,9 @@
       gl.uniform1f(uSprite.uEmissive, isEmissive);
       gl.uniform1f(uSprite.uIsRuinsProp, isRuinsProp);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+      // 3c. Front-of-body gear pass (body -> head -> hands)
+      drawGearList(frontGear, actorCtx);
 
       // Save projected hit-test box for click-to-follow
       if (!a.isStatic) {
@@ -2822,8 +3771,9 @@
       }
     }
     // Deterministic atmospheric spores / dust motes around camera focus
-    const moteCount = 44;
-    const moteCol = isCaves ? [0.55, 0.88, 0.96] : (interp.world_env.phase === 'dusk' ? [1.0, 0.78, 0.42] : [0.92, 0.94, 0.84]);
+    const moteCount = isCaves ? 28 : 44;
+    const moteCol = isCaves ? [0.58, 0.62, 0.66] : (interp.world_env.phase === 'dusk' ? [1.0, 0.78, 0.42] : [0.92, 0.94, 0.84]);
+    const moteAlphaMul = isCaves ? 0.35 : 1.0;
     for (let i = 0; i < moteCount; i++) {
       const s1 = Math.sin(i * 12.9898) * 43758.5453;
       const s2 = Math.sin(i * 78.233) * 24634.6345;
@@ -2832,7 +3782,7 @@
       const mx = camInfo.x + rx + Math.sin(t * 0.7 + i) * 1.2;
       const mz = camInfo.z + rz + Math.cos(t * 0.6 + i * 1.3) * 1.2;
       const my = 0.6 + ((i * 0.37 + t * 0.22) % 5.5);
-      const pulse = 0.25 + 0.25 * Math.sin(t * 2.2 + i * 1.7);
+      const pulse = (0.25 + 0.25 * Math.sin(t * 2.2 + i * 1.7)) * moteAlphaMul;
       emitBillboardQuad(glowBuf, mx, my, -mz, camInfo.camRight, [0, 1, 0], 0.28, 0.28, moteCol[0], moteCol[1], moteCol[2], pulse);
     }
     if (glowBuf.length) {
@@ -2843,18 +3793,20 @@
       gl.drawArrays(gl.TRIANGLES, 0, glowBuf.length / 9);
     }
 
-    // 4c. Weapon Swing Slash Arcs
-    if (vfx.slashes.length) {
-      const slashBuf = [];
-      const byGuid = new Map();
-      if (interp.player) byGuid.set(interp.player.guid, interp.player);
-      for (const e of interp.entities) byGuid.set(e.guid, e);
-      for (const sl of vfx.slashes) {
-        const tgt = byGuid.get(sl.target) || byGuid.get(sl.actor);
-        if (!tgt) continue;
-        const size = 2.4 + sl.ageFrac * 1.6;
-        const col = sl.isDamage ? [1.0, 0.34, 0.30] : [1.0, 0.92, 0.64];
-        emitBillboardQuad(slashBuf, tgt.pos.x, 1.35, -tgt.pos.z, camInfo.camRight, [0, 1, 0], size, size, col[0], col[1], col[2], (1 - sl.ageFrac) * 0.92);
+    // 4c. Weapon Swing Slash Arcs (impact slashes + subtle Wilson weapon swing crescent)
+    if (vfx.slashes.length || wilsonSwingBuf.length) {
+      const slashBuf = wilsonSwingBuf.slice();
+      if (vfx.slashes.length) {
+        const byGuid = new Map();
+        if (interp.player) byGuid.set(interp.player.guid, interp.player);
+        for (const e of interp.entities) byGuid.set(e.guid, e);
+        for (const sl of vfx.slashes) {
+          const tgt = byGuid.get(sl.target) || byGuid.get(sl.actor);
+          if (!tgt) continue;
+          const size = 2.4 + sl.ageFrac * 1.6;
+          const col = sl.isDamage ? [1.0, 0.34, 0.30] : [1.0, 0.92, 0.64];
+          emitBillboardQuad(slashBuf, tgt.pos.x, 1.35, -tgt.pos.z, camInfo.camRight, [0, 1, 0], size, size, col[0], col[1], col[2], (1 - sl.ageFrac) * 0.92);
+        }
       }
       if (slashBuf.length) {
         gl.uniform1i(uFx.uShape, 1);
@@ -2967,9 +3919,10 @@
   }
 
   // ---- Corner 2D Tactical Minimap with Live Camera Frustum Cone ----
+  let miniMaskCanvas = null, miniMaskCtx = null;
   function drawMinimap(interp, camInfo) {
     const w = miniCanvas.width, h = miniCanvas.height;
-    miniCtx.fillStyle = '#070a10';
+    miniCtx.fillStyle = '#05070c';
     miniCtx.fillRect(0, 0, w, h);
     const b = state.staticBounds;
     const spanX = Math.max(1, b.maxX - b.minX);
@@ -2980,28 +3933,67 @@
     const toMx = (wx) => ox + (wx - b.minX) * scale;
     const toMy = (wz) => oy + (b.maxZ - wz) * scale;
 
+    const isCaves = state.isCaves || detectIsCaves(state.terrain);
+    const phase = (interp.world_env?.phase || 'day').toLowerCase();
+    const isDstDarkMap = state.lightingMode === 'dst' && (isCaves || phase === 'night');
+    const isDstDuskMap = state.lightingMode === 'dst' && !isCaves && phase === 'dusk';
+
     if (groundMesh.canvas) {
       miniCtx.globalAlpha = 0.85;
       miniCtx.drawImage(groundMesh.canvas, ox, oy, spanX * scale, spanZ * scale);
       miniCtx.globalAlpha = 1.0;
     }
 
-    // Lights
+    // DST Dark Mode minimap darkness mask: heavily darken unlit terrain while carving crisp radial light pools
+    if (isDstDarkMap || isDstDuskMap) {
+      if (!miniMaskCanvas) {
+        miniMaskCanvas = document.createElement('canvas');
+        miniMaskCanvas.width = w; miniMaskCanvas.height = h;
+        miniMaskCtx = miniMaskCanvas.getContext('2d');
+      } else if (miniMaskCanvas.width !== w || miniMaskCanvas.height !== h) {
+        miniMaskCanvas.width = w; miniMaskCanvas.height = h;
+      }
+      miniMaskCtx.globalCompositeOperation = 'source-over';
+      miniMaskCtx.clearRect(0, 0, w, h);
+      miniMaskCtx.fillStyle = isDstDarkMap ? 'rgba(2, 3, 6, 0.88)' : 'rgba(18, 12, 26, 0.42)';
+      miniMaskCtx.fillRect(0, 0, w, h);
+      miniMaskCtx.globalCompositeOperation = 'destination-out';
+      for (const l of interp.lights) {
+        const mx = toMx(l.x), my = toMy(l.z);
+        const mr = Math.max(8, (l.radius || 6) * 1.32 * scale);
+        const cg = miniMaskCtx.createRadialGradient(mx, my, mr * 0.12, mx, my, mr);
+        cg.addColorStop(0, 'rgba(0, 0, 0, 1)');
+        cg.addColorStop(0.55, 'rgba(0, 0, 0, 0.82)');
+        cg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+        miniMaskCtx.fillStyle = cg;
+        miniMaskCtx.beginPath(); miniMaskCtx.arc(mx, my, mr, 0, TAU); miniMaskCtx.fill();
+      }
+      miniMaskCtx.globalCompositeOperation = 'source-over';
+      miniCtx.drawImage(miniMaskCanvas, 0, 0);
+    }
+
+    // Warm light pool highlights
     for (const l of interp.lights) {
       const mx = toMx(l.x), my = toMy(l.z);
-      const mr = Math.max(3, (l.radius || 5) * scale);
+      const mr = Math.max(4, (l.radius || 5) * 1.15 * scale);
       const g = miniCtx.createRadialGradient(mx, my, 1, mx, my, mr);
-      g.addColorStop(0, 'rgba(255, 205, 110, 0.32)');
+      g.addColorStop(0, isDstDarkMap ? 'rgba(255, 212, 122, 0.42)' : 'rgba(255, 205, 110, 0.30)');
       g.addColorStop(1, 'rgba(255, 190, 90, 0)');
       miniCtx.fillStyle = g;
       miniCtx.beginPath(); miniCtx.arc(mx, my, mr, 0, TAU); miniCtx.fill();
     }
 
-    // Entities
+    // Entities (in DST Dark mode, dim unlit entities cleanly while lit entities & bosses remain crisp)
     for (const e of interp.entities) {
       if ((e.flags & 32) !== 0) continue;
       const mx = toMx(e.pos.x), my = toMy(e.pos.z);
       const isBoss = BOSS_PREFABS.has(e.prefab);
+      let entAlpha = 1.0;
+      if (isDstDarkMap) {
+        const inLight = interp.lights.some((l) => Math.hypot(e.pos.x - l.x, e.pos.z - l.z) <= (l.radius || 6) * 1.35);
+        entAlpha = inLight ? 1.0 : (isBoss ? 0.35 : 0.16);
+      }
+      miniCtx.globalAlpha = entAlpha;
       miniCtx.fillStyle = isBoss ? '#ff4d5a' : (e.flags & 1) ? '#eb7382' : (e.flags & 1024) ? '#ffd166' : '#85c4e8';
       miniCtx.beginPath();
       miniCtx.arc(mx, my, isBoss ? 4.8 : (e.flags & 1) ? 3.0 : 2.0, 0, TAU);
@@ -3010,6 +4002,7 @@
         miniCtx.strokeStyle = '#fff'; miniCtx.lineWidth = 1.2; miniCtx.stroke();
       }
     }
+    miniCtx.globalAlpha = 1.0;
 
     // Camera Frustum Cone (eye -> lookTarget with FOV spread)
     const eyeWx = camInfo.eye[0], eyeWz = -camInfo.eye[2];
@@ -3109,7 +4102,7 @@
       $('envSg').textContent = p.sg_state || p.anim || 'idle';
     }
 
-    // RL Policy Intent Panel
+    // RL Policy Intent Panel (always exactly 4 fixed-height rows — zero reflow/jitter)
     const rl = interp.rl_telemetry;
     const step = interp.rl_step;
     const hasPol = Boolean(state.showPolicyPanel && (rl || step));
@@ -3117,32 +4110,58 @@
     if (hasPol) {
       const vName = String(step?.verb_name || VERB_NAMES[rl?.verb ?? 0] || (rl?.verb ?? 'NONE'));
       $('polVerb').textContent = vName;
-      const top4 = step?.action_probs_top4 || [];
-      const makeProbRow = (lblText, widthPct, rightText) => {
-        const row = document.createElement('div');
-        row.className = 'prob-row';
-        const s1 = document.createElement('span');
-        s1.textContent = lblText;
-        const track = document.createElement('div');
-        track.className = 'prob-track';
-        const fill = document.createElement('div');
-        fill.className = 'prob-fill';
-        fill.style.width = `${widthPct.toFixed(1)}%`;
-        track.appendChild(fill);
-        const s2 = document.createElement('span');
-        s2.textContent = rightText;
-        row.append(s1, track, s2);
-        return row;
-      };
-      if (top4.length) {
-        const rows = top4.map(([vid, pr]) => {
-          const lbl = VERB_NAMES[vid] || ('V' + vid);
-          const pct = clamp(pr * 100, 0, 100);
-          return makeProbRow(lbl, pct, `${pct.toFixed(0)}%`);
-        });
-        $('polProbs').replaceChildren(...rows);
-      } else {
-        $('polProbs').replaceChildren(makeProbRow(vName, 100, 'ACT'));
+      const probRoot = $('polProbs');
+      if (!probRoot._fixedRows) {
+        const fixedRows = [];
+        for (let r = 0; r < 4; r++) {
+          const row = document.createElement('div');
+          row.className = 'prob-row muted';
+          const s1 = document.createElement('span');
+          s1.textContent = '—';
+          const track = document.createElement('div');
+          track.className = 'prob-track';
+          const fill = document.createElement('div');
+          fill.className = 'prob-fill';
+          fill.style.width = '0%';
+          track.appendChild(fill);
+          const s2 = document.createElement('span');
+          s2.textContent = '0%';
+          row.append(s1, track, s2);
+          fixedRows.push({ row, s1, fill, s2 });
+        }
+        probRoot.replaceChildren(...fixedRows.map((x) => x.row));
+        probRoot._fixedRows = fixedRows;
+      }
+      const fixedRows = probRoot._fixedRows;
+      const top4 = Array.isArray(step?.action_probs_top4) ? step.action_probs_top4 : [];
+      for (let r = 0; r < 4; r++) {
+        const slot = fixedRows[r];
+        if (top4.length > 0) {
+          if (r < top4.length) {
+            const [vid, pr] = top4[r];
+            const lbl = VERB_NAMES[vid] || ('V' + vid);
+            const pct = clamp((pr || 0) * 100, 0, 100);
+            slot.row.className = 'prob-row';
+            slot.s1.textContent = lbl;
+            slot.fill.style.width = `${pct.toFixed(1)}%`;
+            slot.s2.textContent = `${pct.toFixed(0)}%`;
+          } else {
+            slot.row.className = 'prob-row muted';
+            slot.s1.textContent = '—';
+            slot.fill.style.width = '0%';
+            slot.s2.textContent = '0%';
+          }
+        } else if (r === 0) {
+          slot.row.className = 'prob-row';
+          slot.s1.textContent = vName;
+          slot.fill.style.width = '100%';
+          slot.s2.textContent = 'ACT';
+        } else {
+          slot.row.className = 'prob-row muted';
+          slot.s1.textContent = '—';
+          slot.fill.style.width = '0%';
+          slot.s2.textContent = '0%';
+        }
       }
       $('polWin').textContent = rl?.p_win != null ? `${(rl.p_win * 100).toFixed(0)}%` : '-';
       $('polDeath').textContent = rl?.p_death_5s != null ? `${(rl.p_death_5s * 100).toFixed(0)}%` : '-';
@@ -3188,11 +4207,17 @@
   window.addEventListener('resize', syncTopBarInset);
   syncTopBarInset();
 
+  function setKeysModalOpen(open) {
+    state.keysModalOpen = Boolean(open);
+    $('keysModal').classList.toggle('open', state.keysModalOpen);
+    $('btnKeys').classList.toggle('active', state.keysModalOpen);
+  }
   function applyHudMode(mode) {
     state.hudMode = mode;
     document.body.classList.remove('hud-clean', 'hud-hidden');
     if (mode === 'clean') document.body.classList.add('hud-clean');
     if (mode === 'hidden') document.body.classList.add('hud-hidden');
+    if (mode !== 'full' && state.keysModalOpen) setKeysModalOpen(false);
     $('btnHud').textContent = mode === 'full' ? 'HUD: Full' : mode === 'clean' ? 'HUD: Clean' : 'HUD: Hidden';
     syncTopBarInset();
   }
@@ -3200,6 +4225,15 @@
     state.showMinimap = Boolean(on);
     $('minimapDock').classList.toggle('hidden', !state.showMinimap);
     $('btnMap').classList.toggle('active', state.showMinimap);
+  }
+  function setLightingMode(mode) {
+    const next = mode === 'bright' ? 'bright' : 'dst';
+    state.lightingMode = next;
+    const btn = $('btnLight');
+    if (btn) {
+      btn.textContent = next === 'dst' ? 'Light: DST Dark' : 'Light: Bright';
+      btn.classList.toggle('active', next === 'dst');
+    }
   }
   function setCamMode(mode) {
     state.cam.mode = mode;
@@ -3212,8 +4246,9 @@
     $('selRig').value = '';
     state.cam.mode = 'follow';
     state.cam.yawDeg = 45;
+    state.cam.userYawOffsetDeg = 0;
     state.cam.pitchDeg = 38;
-    state.cam.dist = 24;
+    state.cam.dist = 29;
     state.cam.fovDeg = 35;
     state.cam.y = 0.6;
     state.cam.targetGuid = null;
@@ -3281,7 +4316,9 @@
 
   // ---- Interactive Controls (Mouse + Keyboard) ----
   glCanvas.addEventListener('contextmenu', (e) => e.preventDefault());
+  glCanvas.addEventListener('auxclick', (e) => { if (e.button === 1) e.preventDefault(); });
   glCanvas.addEventListener('pointerdown', (e) => {
+    if (e.button === 1) e.preventDefault();
     glCanvas.setPointerCapture(e.pointerId);
     state.pointer = {
       down: true, button: e.button, shift: e.shiftKey, alt: e.altKey,
@@ -3298,18 +4335,23 @@
       state.pointer.moved = true;
     }
 
-    const isOrbit = state.pointer.button === 2 || state.pointer.alt;
+    // Right-drag, Middle-drag, Alt+Left-drag orbit in ALL modes; Left-drag orbits in follow/boss/orbit and pans in Free 5-DOF
+    const isOrbit = state.pointer.button === 2 || state.pointer.button === 1 || state.pointer.alt
+      || (state.pointer.button === 0 && !state.pointer.shift && !e.shiftKey && state.cam.mode !== 'free');
     if (isOrbit) {
-      state.cam.yawDeg -= dx * 0.35;
+      if (state.rig) {
+        if (state.camSmooth.inited) state.cam.pitchDeg = state.camSmooth.pitchDeg;
+        state.rig = null;
+        $('selRig').value = '';
+      }
+      state.cam.userYawOffsetDeg = (state.cam.userYawOffsetDeg || 0) - dx * 0.35;
       state.cam.pitchDeg = clamp(state.cam.pitchDeg + dy * 0.32, 8, 84);
-      if (state.rig) { state.rig = null; $('selRig').value = ''; }
     } else if (state.pointer.shift || e.shiftKey) {
       // Shift+drag: translate camera altitude y
       state.cam.y = clamp(state.cam.y - dy * (state.cam.dist * 0.003), -2.0, 45.0);
     } else {
-      // Pan (x, z) along camera horizontal basis
-      if (state.cam.mode !== 'free') setCamMode('free');
-      const yaw = state.cam.yawDeg * DEG2RAD;
+      // Pan (x, z) along effective camera horizontal basis in Free 5-DOF
+      const yaw = (state.camSmooth.inited ? state.camSmooth.yawDeg : (state.cam.yawDeg + (state.cam.userYawOffsetDeg || 0))) * DEG2RAD;
       const panScale = state.cam.dist * 0.0022;
       const rx = Math.cos(yaw), rz = Math.sin(yaw);
       const fx = -Math.sin(yaw), fz = Math.cos(yaw);
@@ -3353,8 +4395,27 @@
     setCamMode('free');
   });
 
+  const SPEED_STEPS = [0.25, 0.5, 1, 2, 4];
+  function stepPlaybackSpeed(dir) {
+    let idx = SPEED_STEPS.findIndex((s) => Math.abs(s - state.speed) < 0.01);
+    if (idx < 0) idx = 2;
+    const nextIdx = clamp(idx + dir, 0, SPEED_STEPS.length - 1);
+    state.speed = SPEED_STEPS[nextIdx];
+    $('selSpeed').value = String(state.speed);
+  }
+
   window.addEventListener('keydown', (e) => {
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(e.target?.tagName)) return;
+    if (e.key === 'Escape' && state.keysModalOpen) {
+      e.preventDefault();
+      setKeysModalOpen(false);
+      return;
+    }
+    if (e.key === '?' || e.key === '/') {
+      e.preventDefault();
+      if (state.hudMode === 'full') setKeysModalOpen(!state.keysModalOpen);
+      return;
+    }
     const k = e.key.toLowerCase();
     state.keys.add(k);
     if (e.code === 'Space') {
@@ -3366,12 +4427,36 @@
       e.preventDefault();
       state.playing = false;
       $('btnPlay').textContent = 'Play';
-      state.floatTick = clamp(Math.floor(state.floatTick) - 1, state.minTick, state.maxTick);
+      $('btnPlay').classList.remove('active');
+      const step = e.shiftKey ? 10 : 1;
+      state.floatTick = clamp(Math.floor(state.floatTick) - step, state.minTick, state.maxTick);
     } else if (e.key === 'ArrowRight') {
       e.preventDefault();
       state.playing = false;
       $('btnPlay').textContent = 'Play';
-      state.floatTick = clamp(Math.floor(state.floatTick) + 1, state.minTick, state.maxTick);
+      $('btnPlay').classList.remove('active');
+      const step = e.shiftKey ? 10 : 1;
+      state.floatTick = clamp(Math.floor(state.floatTick) + step, state.minTick, state.maxTick);
+    } else if (e.key === '[') {
+      e.preventDefault();
+      stepPlaybackSpeed(-1);
+    } else if (e.key === ']') {
+      e.preventDefault();
+      stepPlaybackSpeed(1);
+    } else if (k === 'q' && !e.repeat) {
+      // DST-native camera rotate -45° counter-clockwise in ALL modes
+      state.cam.userYawOffsetDeg = (state.cam.userYawOffsetDeg || 0) - 45;
+    } else if (k === 'e' && !e.repeat) {
+      // DST-native camera rotate +45° clockwise in ALL modes
+      state.cam.userYawOffsetDeg = (state.cam.userYawOffsetDeg || 0) + 45;
+    } else if (e.key === '1') {
+      state.rig = null; $('selRig').value = ''; setCamMode('follow');
+    } else if (e.key === '2') {
+      state.rig = null; $('selRig').value = ''; setCamMode('free');
+    } else if (e.key === '3') {
+      state.rig = null; $('selRig').value = ''; setCamMode('boss_duo');
+    } else if (e.key === '4') {
+      state.rig = null; $('selRig').value = ''; setCamMode('orbit');
     } else if (e.key === 'Home') {
       state.floatTick = state.minTick;
     } else if (e.key === 'End') {
@@ -3383,18 +4468,22 @@
       applyHudMode(next);
     } else if (k === 'm') {
       setMinimapVisible(!state.showMinimap);
+    } else if (k === 'l' && !e.repeat) {
+      setLightingMode(state.lightingMode === 'dst' ? 'bright' : 'dst');
     }
   });
   window.addEventListener('keyup', (e) => state.keys.delete(e.key.toLowerCase()));
+  window.addEventListener('blur', () => state.keys.clear());
 
   function applyKeyboardFlight(dtSec) {
     const move = state.keys.has('w') || state.keys.has('s') || state.keys.has('a') || state.keys.has('d');
-    const alt = state.keys.has('q') || state.keys.has('e');
-    if (!move && !alt) return;
+    const altUp = state.cam.mode === 'free' && state.keys.has('shift');
+    const altDown = state.cam.mode === 'free' && state.keys.has('control');
+    if (!move && !altUp && !altDown) return;
     const speed = state.cam.dist * 0.85 * dtSec;
     if (move) {
       if (state.cam.mode !== 'free') setCamMode('free');
-      const yaw = state.cam.yawDeg * DEG2RAD;
+      const yaw = (state.camSmooth.inited ? state.camSmooth.yawDeg : (state.cam.yawDeg + (state.cam.userYawOffsetDeg || 0))) * DEG2RAD;
       const rx = Math.cos(yaw), rz = Math.sin(yaw);
       const fx = -Math.sin(yaw), fz = Math.cos(yaw);
       if (state.keys.has('w')) { state.cam.x += fx * speed; state.cam.z += fz * speed; }
@@ -3402,8 +4491,8 @@
       if (state.keys.has('d')) { state.cam.x += rx * speed; state.cam.z += rz * speed; }
       if (state.keys.has('a')) { state.cam.x -= rx * speed; state.cam.z -= rz * speed; }
     }
-    if (state.keys.has('e')) state.cam.y = clamp(state.cam.y + speed * 0.65, -2, 45);
-    if (state.keys.has('q')) state.cam.y = clamp(state.cam.y - speed * 0.65, -2, 45);
+    if (altUp) state.cam.y = clamp(state.cam.y + speed * 0.65, -2, 45);
+    if (altDown) state.cam.y = clamp(state.cam.y - speed * 0.65, -2, 45);
   }
 
   // ---- UI Button Wiring ----
@@ -3436,6 +4525,12 @@
     applyHudMode(next);
   });
   $('btnMap').addEventListener('click', () => setMinimapVisible(!state.showMinimap));
+  $('btnLight').addEventListener('click', () => setLightingMode(state.lightingMode === 'dst' ? 'bright' : 'dst'));
+  $('btnKeys').addEventListener('click', () => setKeysModalOpen(!state.keysModalOpen));
+  $('btnKeysClose').addEventListener('click', () => setKeysModalOpen(false));
+  $('keysModal').addEventListener('click', (e) => {
+    if (e.target === $('keysModal')) setKeysModalOpen(false);
+  });
   $('btnRecord').addEventListener('click', toggleWebmRecording);
   $('btnPlay').addEventListener('click', () => {
     state.playing = !state.playing;
@@ -3498,8 +4593,9 @@
     state.meta = meta;
     state.terrain = terrain;
     state.manifest = manifest;
+    state.isCaves = detectIsCaves(terrain);
 
-    // Optional animated sprite-sheet index (graceful if not extracted yet)
+    // Optional animated sprite-sheet index (supports both new `actors` + `gear_atlas` and legacy `sheets`)
     try {
       const r = await fetch('./assets/anim_sheets/index.json');
       if (r.ok) state.animSheets = await r.json();
@@ -3639,6 +4735,7 @@
         playing: state.playing,
         speed: state.speed,
         mode: state.cam.mode,
+        lightingMode: state.lightingMode,
         camera: { ...state.cam },
         hud: {
           mode: state.hudMode,
@@ -3655,10 +4752,17 @@
     setCamera(partial) {
       if (!partial || typeof partial !== 'object') return;
       if (partial.mode) setCamMode(partial.mode);
-      for (const k of ['x', 'y', 'z', 'yawDeg', 'pitchDeg', 'dist', 'fovDeg', 'targetGuid']) {
+      if (partial.yawDeg !== undefined && partial.userYawOffsetDeg === undefined) {
+        state.cam.userYawOffsetDeg = 0;
+      }
+      for (const k of ['x', 'y', 'z', 'yawDeg', 'userYawOffsetDeg', 'pitchDeg', 'dist', 'fovDeg', 'targetGuid']) {
         if (partial[k] !== undefined) state.cam[k] = partial[k];
       }
       state.camSmooth.inited = false;
+    },
+    setLighting(mode) {
+      setLightingMode(mode);
+      return state.lightingMode;
     },
     setHud(opts) {
       if (!opts || typeof opts !== 'object') return;
@@ -3739,6 +4843,7 @@
   (async () => {
     try {
       setMinimapVisible(state.showMinimap);
+      setLightingMode(state.lightingMode);
       await loadCurrentReplay();
       state.ready = true;
       resolveReady();

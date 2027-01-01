@@ -43,7 +43,7 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
         if not demo_rec.failure then report_error("Recording incomplete: " .. reason) end
         demo_rec.failure = reason
     end
-    local animations = {"atk_pre", "atk", "atk_skid", "atk_collide", "atk_pst", "attack", "hit", "run_loop", "walk_loop", "idle_loop", "idle"}
+    local animations = {"atk_pre", "atk", "atk_skid", "atk_collide", "atk_pst", "paw_loop", "bite", "gore", "jump_atk_pre", "jump_atk_loop", "jump_atk_pst", "warrior_atk", "attack", "stun_pre", "stun_loop", "stun_pst", "taunt", "hit", "death", "run_loop", "walk_loop", "idle_loop", "idle"}
     function demo_rec.add_actor(out, player, ent, px, pz, detect_anim)
         local x, _, z = ent.Transform:GetWorldPosition()
         if (x-px)^2 + (z-pz)^2 > 32*32 or ent:HasTag("player") or ent:HasTag("FX")

@@ -1,9 +1,10 @@
-//! Local DST multi-frame animated sprite-sheet extractor (`ANIM v4` + `BILD v6` + `KTEX`).
+//! Local DST multi-frame animated sprite-sheet & worn-gear atlas extractor (`ANIM v4` + `BILD v6` + `KTEX`).
 //!
 //! Strictly reads local Steam DST `anim/*.zip` archives (read-only) and writes rasterized
-//! sprite sheets (`anim_sheets/<prefab>.png`) plus metadata (`anim_sheets/index.json`) ONLY
-//! to the operator-specified output directory (typically gitignored `.local/textures/`).
-//! Zero Klei assets are ever committed to this repository.
+//! sprite sheets (`anim_sheets/gen-.../<prefab>.png`), Wilson's companion carry sheet
+//! (`wilson_carry.png`), packed worn-gear atlas (`gear_atlas.png`), plus metadata
+//! (`anim_sheets/index.json`) ONLY to the operator-specified output directory (typically
+//! gitignored `.local/textures/`). Zero Klei assets are ever committed to this repository.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -23,10 +24,26 @@ use super::{
     MAX_ZIP_ENTRY_BYTES,
 };
 
+/// Manifest schema version; bumped whenever sheet layout, pivots, sockets, or gear atlas change.
+pub const SCHEMA_VERSION: u32 = 2;
+/// Native DST `ANIM v4` pixels per DST world unit (exact engine constant for `Transform:SetScale(1)`).
+pub const KLEI_ANIM_PX_PER_WORLD_UNIT: f32 = 150.0;
+
 const MAX_SHEET_WIDTH: u32 = 4096;
-const MAX_FRAMES_PER_CLIP: usize = 8;
-const MAX_RASTER_WORK_PER_FRAME: u64 = 12_000_000;
+const MAX_SHEET_HEIGHT: u32 = 4096;
+const MAX_FRAMES_PER_CLIP: usize = 10;
+const MAX_GEAR_ATLAS_DIM: u32 = 2048;
+const MAX_GEAR_FRAMES: u32 = 64;
+const MAX_GEAR_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+const GEAR_GUTTER_PX: u32 = 2;
+const GEAR_RASTER_SCALE: f32 = 0.45;
+const MAX_GEAR_SPRITE_DIM: u32 = 128;
+const MAX_RASTER_WORK_PER_FRAME: u64 = 20_000_000;
 const MAX_LOOKUP_STEPS_PER_POSE: u64 = 16_384;
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
 
 /// Metadata for one logical animation clip span inside a sprite sheet.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -37,6 +54,63 @@ pub struct AnimClipSpan {
     pub count: u32,
     /// Playback frame rate (adjusted for frame sub-sampling so wall-clock cadence matches DST).
     pub fps: f32,
+    /// Original unsampled frame count from DST's `ANIM v4` clip.
+    #[serde(default)]
+    pub orig_frames: u32,
+    /// Whether this clip loops continuously (`true`) or plays once and holds (`false`).
+    #[serde(default)]
+    pub looping: bool,
+}
+
+/// Shared Klei-px -> cell-px projection parameters used when rasterizing a sprite sheet.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SheetFitMeta {
+    pub scale: f32,
+    pub origin_x: f32,
+    pub origin_y: f32,
+}
+
+/// Per-frame Klei `ANIM v4` bone socket transform for attaching worn gear / held weapons.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SocketPose {
+    /// Exact 2D affine matrix `[a, b, c, d, tx, ty]` in Klei anim px (`layer.transform`).
+    pub m: [f32; 6],
+    /// Klei `BILD` symbol frame index requested by the animation layer.
+    pub frame: u32,
+    /// `true` when the socket layer sits behind `torso` (or behind `headbase` for `swap_hat`).
+    pub behind: bool,
+}
+
+/// Per-frame socket poses for an equippable actor (e.g. `wilson`), indexed by cell `0..total_frames`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct FrameSockets {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_object: Option<SocketPose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_hat: Option<SocketPose>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub swap_body: Option<SocketPose>,
+}
+
+/// Packed sprite UV + Klei local-space bounding box for one gear symbol frame.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GearFrameEntry {
+    /// Normalized `[u0, v0, uw, vh]` inside `gear_atlas.png` (top-down PNG coordinates).
+    pub uv: [f32; 4],
+    /// `[min_x, min_y, max_x, max_y]` in Klei `BILD` local coords (matches `layer.transform`).
+    pub bbox: [f32; 4],
+}
+
+/// Worn gear / held weapon atlas metadata entry.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct GearEntry {
+    /// Equipment slot: `"hands"`, `"head"`, or `"body"`.
+    pub slot: String,
+    /// `true` for open-top headwear (`flowerhat`, `eyebrellahat`) that keeps hair visible.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub open_top: bool,
+    /// Indexed by Klei `BILD` frame number (`0..n`).
+    pub frames: Vec<GearFrameEntry>,
 }
 
 /// Metadata for one extracted actor sprite sheet (`anim_sheets/<sheet_file>`).
@@ -48,31 +122,80 @@ pub struct AnimSheetEntry {
     /// Relative path under `anim_sheets/` (e.g. `gen-.../wilson.png`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_file: Option<String>,
+    /// Relative path under `anim_sheets/` for companion carry-arm sheet (e.g. `gen-.../wilson_carry.png`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carry_sheet: Option<String>,
     pub frame_w: u32,
     pub frame_h: u32,
     pub cols: u32,
     pub rows: u32,
     pub total_frames: u32,
-    /// Normalized `[0, 1]` horizontal foot anchor inside each frame cell.
+    /// Normalized `[0, 1]` horizontal ground origin (`origin_x / frame_w`).
     pub anchor_x: f32,
-    /// Normalized `[0, 1]` vertical ground anchor from top of each frame cell.
+    /// Normalized `[0, 1]` vertical ground origin from top of cell (`origin_y / frame_h`).
     pub anchor_y: f32,
-    /// Canonical in-world billboard height in DST world units.
+    /// Exact native DST billboard height in world units (`frame_h / (scale * 150.0) * transform_scale`).
     pub world_height: f32,
     /// Default animation FPS.
     pub fps: f32,
+    /// Shared projection parameters (`Klei anim px -> cell px`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<SheetFitMeta>,
     /// Available camera-relative facings (subset of `["down", "side", "up"]`).
     pub facings: Vec<String>,
-    /// Map: `facing -> logical_clip ("idle"|"run"|"atk"|"hit"|"death") -> AnimClipSpan`.
+    /// Map: `facing -> clip_name -> AnimClipSpan`.
     pub clips: BTreeMap<String, BTreeMap<String, AnimClipSpan>>,
+    /// Per-frame bone sockets (`0..total_frames`), populated for actors with gear attachment slots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sockets: Option<Vec<FrameSockets>>,
 }
 
 /// Root manifest written to `<out_dir>/anim_sheets/index.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct AnimSheetManifest {
     pub version: u32,
+    /// Relative path under `anim_sheets/` for the packed worn-gear sprite atlas (e.g. `gen-.../gear_atlas.png`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gear_atlas: Option<String>,
+    /// Map: gear prefab name -> `GearEntry` (hands, head, body).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub gear: BTreeMap<String, GearEntry>,
     #[serde(default)]
     pub sheets: BTreeMap<String, AnimSheetEntry>,
+}
+
+/// Convenience alias matching the manifest index filename (`anim_sheets/index.json`).
+pub type AnimSheetsIndex = AnimSheetManifest;
+
+#[derive(Clone, Copy)]
+struct ClipSpec {
+    name: &'static str,
+    candidates: &'static [&'static str],
+    aliases: &'static [&'static str],
+    looping: bool,
+}
+
+const fn clip(name: &'static str, looping: bool) -> ClipSpec {
+    ClipSpec {
+        name,
+        candidates: &[],
+        aliases: &[],
+        looping,
+    }
+}
+
+const fn clip_aliased(
+    name: &'static str,
+    candidates: &'static [&'static str],
+    aliases: &'static [&'static str],
+    looping: bool,
+) -> ClipSpec {
+    ClipSpec {
+        name,
+        candidates,
+        aliases,
+        looping,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -81,16 +204,333 @@ struct ActorSpec {
     build_zip: &'static str,
     bank_zips: &'static [&'static str],
     frame_size: u32,
-    world_height: f32,
+    transform_scale: f32,
     max_frames: usize,
     static_prop: bool,
     tone_ruins_magenta: bool,
-    idle_clips: &'static [&'static str],
-    run_clips: &'static [&'static str],
-    atk_clips: &'static [&'static str],
-    hit_clips: &'static [&'static str],
-    death_clips: &'static [&'static str],
+    wilson_rig: bool,
+    clips: &'static [ClipSpec],
 }
+
+const WILSON_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip("run_pre", false),
+    clip_aliased("run_loop", &["run_loop", "walk_loop"], &["run"], true),
+    clip("run_pst", false),
+    clip("atk_pre", false),
+    clip_aliased("atk", &["atk", "punch"], &[], false),
+    clip("atk_lag", false),
+    clip("punch", false),
+    clip_aliased("hit", &["hit", "hit_darkness"], &[], false),
+    clip("lighthit", false),
+    clip("knockback_low", false),
+    clip("hit_darkness", false),
+    clip_aliased("death", &["death", "corpse"], &[], false),
+    clip("corpse", false),
+    clip("eat", false),
+    clip("quick_eat", false),
+    clip("pickup", false),
+    clip("item_in", false),
+    clip("item_out", false),
+    clip("item_hat", false),
+    clip("build_loop", true),
+    clip("chop_loop", true),
+    clip("pickaxe_loop", true),
+];
+
+const ROOK_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop", "atk"], &["run"], true),
+    clip("paw_loop", true),
+    clip("atk_pre", false),
+    clip("atk", true),
+    clip("atk_skid", false),
+    clip("atk_collide", false),
+    clip("atk_pst", false),
+    clip("bite", false),
+    clip("gore", false),
+    clip("taunt", false),
+    clip("jump_atk_pre", false),
+    clip("jump_atk_loop", true),
+    clip("jump_atk_pst", false),
+    clip("stun_pre", false),
+    clip("stun_loop", true),
+    clip("stun_hit", false),
+    clip("stun_pst", false),
+    clip("hit", false),
+    clip("death", false),
+];
+
+const KNIGHT_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk", false),
+    clip("joust_pre", false),
+    clip("joust_loop", true),
+    clip("taunt", false),
+    clip("stun_pre", false),
+    clip("stun_loop", true),
+    clip("stun_pst", false),
+    clip("hit", false),
+    clip("death", false),
+];
+
+const BISHOP_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk", false),
+    clip("atk2_pre", false),
+    clip("atk2_loop", true),
+    clip("taunt", false),
+    clip("stun_pre", false),
+    clip("stun_loop", true),
+    clip("stun_pst", false),
+    clip("hit", false),
+    clip("death", false),
+];
+
+const SPIDER_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk", false),
+    clip("warrior_atk", false),
+    clip("taunt", false),
+    clip("evade", false),
+    clip("hit", false),
+    clip("eat", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const TENTACLE_CLIPS: &[ClipSpec] = &[
+    clip_aliased("breach_loop", &["breach_loop", "idle"], &["idle"], true),
+    clip_aliased("ground_loop", &["ground_loop", "breach_pre"], &["run"], true),
+    clip("breach_pre", false),
+    clip("breach_pst", false),
+    clip("atk_pre", false),
+    clip_aliased("atk_loop", &["atk_loop", "atk_pre"], &["atk"], true),
+    clip("atk_idle", true),
+    clip("atk_pst", false),
+    clip("hit", false),
+    clip("death", false),
+];
+
+const TALLBIRD_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk_pre", false),
+    clip("atk", false),
+    clip("taunt", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const BEEFALO_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip("walk_loop", true),
+    clip_aliased("run_loop", &["run_loop", "walk_loop"], &["run"], true),
+    clip("atk_pre", false),
+    clip("atk", false),
+    clip("bellow", false),
+    clip("alert_idle", true),
+    clip("graze_loop", true),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const BUNNYMAN_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip("idle_angry", true),
+    clip("walk_loop", true),
+    clip_aliased("run_loop", &["run_loop", "walk_loop"], &["run"], true),
+    clip("atk", false),
+    clip("hit", false),
+    clip("eat", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const PIGMAN_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip("idle_angry", true),
+    clip("walk_loop", true),
+    clip_aliased("run_loop", &["run_loop", "walk_loop"], &["run"], true),
+    clip("atk", false),
+    clip("hit", false),
+    clip("eat", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const HOUND_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip_aliased("run_loop", &["run_loop", "walk_loop"], &["run"], true),
+    clip("atk_pre", false),
+    clip("atk", false),
+    clip("taunt", false),
+    clip("howl", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const SLURTLE_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk", false),
+    clip("hide", false),
+    clip("hide_loop", true),
+    clip_aliased("hit_shield", &["hit_shield"], &["hit"], false),
+    clip("emerge", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const WORM_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop", "mound"], &["run"], true),
+    clip("mound", true),
+    clip("mound_idle", true),
+    clip("mound_out", false),
+    clip("atk_pre", false),
+    clip("atk", false),
+    clip("taunt", false),
+    clip("hit", false),
+    clip("eat", false),
+    clip("death", false),
+];
+
+const BAT_CLIPS: &[ClipSpec] = &[
+    clip_aliased("fly_loop", &["fly_loop", "fly_loop_nofaced"], &["idle", "run"], true),
+    clip("atk", false),
+    clip("taunt", false),
+    clip("hit", false),
+    clip("eat", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const MONKEY_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk", false),
+    clip("throw", false),
+    clip("taunt", false),
+    clip("hit", false),
+    clip("eat", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const SHADOW_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("atk_pre", false),
+    clip("atk", false),
+    clip("taunt", false),
+    clip("appear", false),
+    clip_aliased("disappear", &["disappear"], &["death"], false),
+];
+
+const DEERCLOPS_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop"], &["run"], true),
+    clip("atk", false),
+    clip("atk2", false),
+    clip("taunt", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const DRAGONFLY_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip("idle_angry", true),
+    clip_aliased("walk", &["walk", "walk_loop"], &["run"], true),
+    clip("walk_angry", true),
+    clip("atk", false),
+    clip("taunt", false),
+    clip("vomit", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const BEARGER_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip("standing_idle", true),
+    clip_aliased("walk_loop", &["walk_loop", "charge_loop"], &["run"], true),
+    clip("charge_loop", true),
+    clip("atk", false),
+    clip("ground_pound", false),
+    clip("taunt", false),
+    clip("yawn", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const STATUE_RUINS_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_full", &["idle_full", "idle"], &["idle"], true),
+    clip("hit_med", false),
+    clip("hit_low", false),
+];
+
+const PILLAR_RUINS_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("hit", false),
+];
+
+const FLOWER_CAVE_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("picked", true),
+    clip("off", true),
+];
+
+const ROCK_CLIPS: &[ClipSpec] = &[
+    clip_aliased("full", &["full", "rock", "rock2", "idle"], &["idle"], true),
+    clip("med", true),
+    clip("low", true),
+];
+
+const SPIDERDEN_CLIPS: &[ClipSpec] = &[
+    clip_aliased("cocoon_small", &["cocoon_small", "idle"], &["idle"], true),
+    clip("cocoon_medium", true),
+    clip("cocoon_large", true),
+];
+
+const SPIDERHOLE_CLIPS: &[ClipSpec] = &[
+    clip_aliased("full", &["full", "idle"], &["idle"], true),
+    clip("med", true),
+    clip("low", true),
+];
+
+const ANCIENT_ALTAR_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_full", &["idle_full", "idle"], &["idle"], true),
+    clip("idle_half", true),
+    clip("idle_broken", true),
+    clip("proximity_loop", true),
+    clip("hit", false),
+];
+
+const WALL_RUINS_CLIPS: &[ClipSpec] = &[
+    clip_aliased("fullA", &["fullA", "idle"], &["idle"], true),
+    clip_aliased("broken", &["broken"], &["death"], false),
+];
+
+const CAMPFIRE_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "preview"], &[], true),
+    clip_aliased("dead", &["dead"], &["death"], false),
+];
+
+const EVERGREEN_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_normal", &["idle_normal", "idle_tall", "idle_short", "idle"], &["idle"], true),
+    clip_aliased("sway1_loop_normal", &["sway1_loop_normal", "sway1_loop_short"], &["run"], true),
+    clip_aliased("chop_normal", &["chop_normal", "chop_short"], &["hit"], false),
+    clip_aliased("stump_normal", &["stump_normal", "stump_short"], &["death"], false),
+];
 
 const ACTOR_SPECS: &[ActorSpec] = &[
     ActorSpec {
@@ -100,289 +540,615 @@ const ACTOR_SPECS: &[ActorSpec] = &[
             "player_idles",
             "player_basic",
             "player_attacks",
+            "player_actions",
+            "player_actions_eat",
+            "player_actions_item",
+            "player_actions_axe",
+            "player_actions_pickaxe",
             "player_hit_darkness",
         ],
-        frame_size: 128,
-        world_height: 2.35,
-        max_frames: 8,
+        frame_size: 184,
+        transform_scale: 1.0,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["run_loop", "walk_loop"],
-        atk_clips: &["atk", "punch"],
-        hit_clips: &["hit", "hit_darkness"],
-        death_clips: &["death", "corpse"],
+        wilson_rig: true,
+        clips: WILSON_CLIPS,
     },
     ActorSpec {
         prefab: "minotaur",
         build_zip: "rook_rhino",
         bank_zips: &["rook", "rook_attacks"],
-        frame_size: 160,
-        world_height: 4.5,
-        max_frames: 8,
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk", "gore", "bite", "jump_atk_loop"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: ROOK_CLIPS,
     },
     ActorSpec {
         prefab: "rook",
         build_zip: "rook_build",
         bank_zips: &["rook", "rook_attacks"],
-        frame_size: 144,
-        world_height: 3.4,
-        max_frames: 8,
+        frame_size: 256,
+        transform_scale: 0.66,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk", "gore", "bite"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: ROOK_CLIPS,
     },
     ActorSpec {
-        prefab: "bishop",
-        build_zip: "bishop_build",
-        bank_zips: &["bishop", "bishop_attack"],
-        frame_size: 144,
-        world_height: 3.2,
-        max_frames: 8,
+        prefab: "rook_nightmare",
+        build_zip: "rook_nightmare",
+        bank_zips: &["rook", "rook_attacks"],
+        frame_size: 256,
+        transform_scale: 0.66,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk", "attack"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: ROOK_CLIPS,
     },
     ActorSpec {
         prefab: "knight",
         build_zip: "knight_build",
         bank_zips: &["knight"],
         frame_size: 144,
-        world_height: 3.1,
-        max_frames: 8,
+        transform_scale: 1.0,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk", "attack"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: KNIGHT_CLIPS,
+    },
+    ActorSpec {
+        prefab: "knight_nightmare",
+        build_zip: "knight_nightmare",
+        bank_zips: &["knight"],
+        frame_size: 144,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: KNIGHT_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bishop",
+        build_zip: "bishop_build",
+        bank_zips: &["bishop"],
+        frame_size: 144,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: BISHOP_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bishop_nightmare",
+        build_zip: "bishop_nightmare",
+        bank_zips: &["bishop"],
+        frame_size: 144,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: BISHOP_CLIPS,
     },
     ActorSpec {
         prefab: "spider",
         build_zip: "spider_build",
         bank_zips: &["ds_spider_basic"],
         frame_size: 112,
-        world_height: 1.45,
-        max_frames: 6,
+        transform_scale: 1.0,
+        max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk"],
-        hit_clips: &["hit", "evade"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: SPIDER_CLIPS,
     },
     ActorSpec {
         prefab: "spider_warrior",
         build_zip: "spider_warrior_build",
         bank_zips: &["ds_spider_basic", "ds_spider_warrior"],
         frame_size: 120,
-        world_height: 1.75,
-        max_frames: 6,
+        transform_scale: 1.0,
+        max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["warrior_atk", "atk"],
-        hit_clips: &["hit", "evade"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: SPIDER_CLIPS,
+    },
+    ActorSpec {
+        prefab: "tentacle",
+        build_zip: "tentacle",
+        bank_zips: &["tentacle"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: TENTACLE_CLIPS,
     },
     ActorSpec {
         prefab: "tallbird",
         build_zip: "ds_tallbird_basic",
         bank_zips: &["ds_tallbird_basic"],
-        frame_size: 144,
-        world_height: 3.15,
+        frame_size: 160,
+        transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk", "atk_pre"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: TALLBIRD_CLIPS,
     },
     ActorSpec {
         prefab: "beefalo",
         build_zip: "beefalo_build",
         bank_zips: &["beefalo_basic", "beefalo_actions"],
-        frame_size: 144,
-        world_height: 3.15,
+        frame_size: 256,
+        transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk", "atk_pre"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: BEEFALO_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bunnyman",
+        build_zip: "manrabbit_build",
+        bank_zips: &["manrabbit_basic", "manrabbit_attacks", "manrabbit_actions"],
+        frame_size: 128,
+        transform_scale: 1.25,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: BUNNYMAN_CLIPS,
     },
     ActorSpec {
         prefab: "pigman",
         build_zip: "pig_build",
         bank_zips: &["ds_pig_basic", "ds_pig_attacks", "ds_pig_actions"],
         frame_size: 128,
-        world_height: 2.35,
+        transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["walk_loop", "run_loop"],
-        atk_clips: &["atk"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: PIGMAN_CLIPS,
     },
     ActorSpec {
         prefab: "hound",
         build_zip: "hound",
         bank_zips: &["hound_basic"],
         frame_size: 120,
-        world_height: 1.75,
-        max_frames: 6,
+        transform_scale: 1.0,
+        max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["run_loop", "walk_loop"],
-        atk_clips: &["atk"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: HOUND_CLIPS,
     },
     ActorSpec {
-        prefab: "tentacle",
-        build_zip: "tentacle",
-        bank_zips: &["tentacle"],
-        frame_size: 144,
-        world_height: 3.35,
-        max_frames: 6,
+        prefab: "firehound",
+        build_zip: "hound_red",
+        bank_zips: &["hound_basic"],
+        frame_size: 120,
+        transform_scale: 1.0,
+        max_frames: 8,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["breach_loop", "idle"],
-        run_clips: &["ground_loop", "breach_pre"],
-        atk_clips: &["atk_loop", "atk_pre"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: HOUND_CLIPS,
+    },
+    ActorSpec {
+        prefab: "icehound",
+        build_zip: "hound_ice",
+        bank_zips: &["hound_basic"],
+        frame_size: 120,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: HOUND_CLIPS,
+    },
+    ActorSpec {
+        prefab: "slurtle",
+        build_zip: "slurtle",
+        bank_zips: &["slurtle"],
+        frame_size: 128,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: SLURTLE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "worm",
+        build_zip: "worm",
+        bank_zips: &["worm"],
+        frame_size: 136,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: WORM_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bat",
+        build_zip: "bat_basic",
+        bank_zips: &["bat_basic"],
+        frame_size: 120,
+        transform_scale: 0.75,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: BAT_CLIPS,
+    },
+    ActorSpec {
+        prefab: "monkey",
+        build_zip: "kiki_basic",
+        bank_zips: &["kiki_basic"],
+        frame_size: 120,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: MONKEY_CLIPS,
+    },
+    ActorSpec {
+        prefab: "crawlinghorror",
+        build_zip: "shadow_insanity1_basic",
+        bank_zips: &["shadow_insanity1_basic"],
+        frame_size: 144,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: SHADOW_CLIPS,
+    },
+    ActorSpec {
+        prefab: "terrorbeak",
+        build_zip: "shadow_insanity2_basic",
+        bank_zips: &["shadow_insanity2_basic"],
+        frame_size: 144,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: SHADOW_CLIPS,
     },
     ActorSpec {
         prefab: "deerclops",
         build_zip: "deerclops_build",
         bank_zips: &["deerclops_basic", "deerclops_actions"],
-        frame_size: 160,
-        world_height: 5.4,
-        max_frames: 8,
+        frame_size: 256,
+        transform_scale: 1.65,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["walk_loop"],
-        atk_clips: &["atk", "atk2"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: DEERCLOPS_CLIPS,
     },
     ActorSpec {
         prefab: "dragonfly",
         build_zip: "dragonfly_build",
         bank_zips: &["dragonfly_basic", "dragonfly_actions"],
-        frame_size: 160,
-        world_height: 4.8,
-        max_frames: 8,
+        frame_size: 256,
+        transform_scale: 1.30,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "idle_loop"],
-        run_clips: &["walk", "walk_loop"],
-        atk_clips: &["atk", "pound"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: DRAGONFLY_CLIPS,
     },
     ActorSpec {
         prefab: "bearger",
         build_zip: "bearger_build",
         bank_zips: &["bearger_basic", "bearger_actions"],
-        frame_size: 160,
-        world_height: 4.8,
-        max_frames: 8,
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
         static_prop: false,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_loop", "idle"],
-        run_clips: &["walk_loop", "charge_loop"],
-        atk_clips: &["atk", "ground_pound"],
-        hit_clips: &["hit"],
-        death_clips: &["death"],
+        wilson_rig: false,
+        clips: BEARGER_CLIPS,
+    },
+    ActorSpec {
+        prefab: "ruins_statue_mage",
+        build_zip: "statue_ruins",
+        bank_zips: &["statue_ruins"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: true,
+        wilson_rig: false,
+        clips: STATUE_RUINS_CLIPS,
+    },
+    ActorSpec {
+        prefab: "ruins_statue_head",
+        build_zip: "statue_ruins_small",
+        bank_zips: &["statue_ruins_small"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: true,
+        wilson_rig: false,
+        clips: STATUE_RUINS_CLIPS,
     },
     ActorSpec {
         prefab: "pillar_ruins",
         build_zip: "pillar_ruins",
         bank_zips: &["pillar_ruins"],
-        frame_size: 160,
-        world_height: 5.6,
+        frame_size: 256,
+        // `pillar_ruins.zip` includes ~977px of off-screen cave ceiling fade shaft (`y=-2406..112`,
+        // 17.8u unscaled). Scaling by 0.58 yields ~10.0u total billboard height matching real DST.
+        transform_scale: 0.58,
         max_frames: 1,
         static_prop: true,
         tone_ruins_magenta: true,
-        idle_clips: &["idle"],
-        run_clips: &[],
-        atk_clips: &[],
-        hit_clips: &[],
-        death_clips: &[],
+        wilson_rig: false,
+        clips: PILLAR_RUINS_CLIPS,
+    },
+    ActorSpec {
+        prefab: "flower_cave",
+        build_zip: "bulb_plant_single",
+        bank_zips: &["bulb_plant_single"],
+        frame_size: 112,
+        transform_scale: 1.0,
+        max_frames: 4,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: FLOWER_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "flower_cave_double",
+        build_zip: "bulb_plant_double",
+        bank_zips: &["bulb_plant_double"],
+        frame_size: 112,
+        transform_scale: 1.0,
+        max_frames: 4,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: FLOWER_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "flower_cave_triple",
+        build_zip: "bulb_plant_triple",
+        bank_zips: &["bulb_plant_triple"],
+        frame_size: 112,
+        transform_scale: 1.0,
+        max_frames: 4,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: FLOWER_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "rock1",
+        build_zip: "rock",
+        bank_zips: &["rock"],
+        frame_size: 112,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: ROCK_CLIPS,
+    },
+    ActorSpec {
+        prefab: "rock2",
+        build_zip: "rock2",
+        bank_zips: &["rock2"],
+        frame_size: 112,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: ROCK_CLIPS,
+    },
+    ActorSpec {
+        prefab: "spiderden",
+        build_zip: "spider_cocoon",
+        bank_zips: &["spider_cocoon"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: SPIDERDEN_CLIPS,
+    },
+    ActorSpec {
+        prefab: "spiderhole",
+        build_zip: "spider_mound",
+        bank_zips: &["spider_mound"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: SPIDERHOLE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "ancient_altar",
+        build_zip: "crafting_table",
+        bank_zips: &["crafting_table"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 4,
+        static_prop: true,
+        tone_ruins_magenta: true,
+        wilson_rig: false,
+        clips: ANCIENT_ALTAR_CLIPS,
     },
     ActorSpec {
         prefab: "wall_ruins",
         build_zip: "wall_ruins",
         bank_zips: &["wall"],
         frame_size: 128,
-        world_height: 1.9,
+        transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
         tone_ruins_magenta: true,
-        idle_clips: &["fullA", "idle"],
-        run_clips: &[],
-        atk_clips: &[],
-        hit_clips: &[],
-        death_clips: &["broken"],
+        wilson_rig: false,
+        clips: WALL_RUINS_CLIPS,
     },
     ActorSpec {
         prefab: "campfire",
         build_zip: "campfire",
         bank_zips: &["campfire"],
         frame_size: 112,
-        world_height: 1.5,
+        transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
         tone_ruins_magenta: false,
-        idle_clips: &["idle", "preview"],
-        run_clips: &[],
-        atk_clips: &[],
-        hit_clips: &[],
-        death_clips: &["dead"],
+        wilson_rig: false,
+        clips: CAMPFIRE_CLIPS,
     },
     ActorSpec {
         prefab: "evergreen",
         build_zip: "evergreen_new",
         bank_zips: &["evergreen_short_normal", "evergreen_tall_old"],
         frame_size: 160,
-        world_height: 5.2,
+        transform_scale: 1.0,
         max_frames: 4,
         static_prop: true,
         tone_ruins_magenta: false,
-        idle_clips: &["idle_normal", "idle_tall", "idle_short", "idle"],
-        run_clips: &["sway1_loop_normal", "sway1_loop_short"],
-        atk_clips: &[],
-        hit_clips: &["chop_normal", "chop_short"],
-        death_clips: &["stump_normal", "stump_short"],
+        wilson_rig: false,
+        clips: EVERGREEN_CLIPS,
     },
+];
+
+#[derive(Clone, Copy)]
+struct GearSpec {
+    prefab: &'static str,
+    slot: &'static str,
+    zip_stem: &'static str,
+    symbol: &'static str,
+    open_top: bool,
+}
+
+const fn gear_hand(prefab: &'static str, zip_stem: &'static str, symbol: &'static str) -> GearSpec {
+    GearSpec {
+        prefab,
+        slot: "hands",
+        zip_stem,
+        symbol,
+        open_top: false,
+    }
+}
+
+const fn gear_head(prefab: &'static str, zip_stem: &'static str, open_top: bool) -> GearSpec {
+    GearSpec {
+        prefab,
+        slot: "head",
+        zip_stem,
+        symbol: "swap_hat",
+        open_top,
+    }
+}
+
+const fn gear_body(prefab: &'static str, zip_stem: &'static str, symbol: &'static str) -> GearSpec {
+    GearSpec {
+        prefab,
+        slot: "body",
+        zip_stem,
+        symbol,
+        open_top: false,
+    }
+}
+
+const GEAR_SPECS: &[GearSpec] = &[
+    // Hands: weapons, lights, tools, umbrellas, staves
+    gear_hand("hambat", "swap_ham_bat", "swap_ham_bat"),
+    gear_hand("spear", "swap_spear", "swap_spear"),
+    gear_hand("tentaclespike", "swap_spike", "swap_spike"),
+    gear_hand("nightsword", "swap_nightmaresword", "swap_nightmaresword"),
+    gear_hand("ruins_bat", "swap_ruins_bat", "swap_ruins_bat"),
+    gear_hand("batbat", "swap_batbat", "swap_batbat"),
+    gear_hand("glasscutter", "swap_glasscutter", "swap_glasscutter"),
+    gear_hand("whip", "swap_whip", "swap_whip"),
+    gear_hand("cane", "swap_cane", "swap_cane"),
+    gear_hand("lantern", "swap_lantern", "swap_lantern"),
+    gear_hand("torch", "swap_torch", "swap_torch"),
+    gear_hand("lighter", "swap_lighter", "swap_lighter"),
+    gear_hand("axe", "swap_axe", "swap_axe"),
+    gear_hand("goldenaxe", "swap_goldenaxe", "swap_goldenaxe"),
+    gear_hand("pickaxe", "swap_pickaxe", "swap_pickaxe"),
+    gear_hand("goldenpickaxe", "swap_goldenpickaxe", "swap_goldenpickaxe"),
+    gear_hand("shovel", "swap_shovel", "swap_shovel"),
+    gear_hand("hammer", "swap_hammer", "swap_hammer"),
+    gear_hand("pitchfork", "swap_pitchfork", "swap_pitchfork"),
+    gear_hand("umbrella", "swap_umbrella", "swap_umbrella"),
+    gear_hand("grass_umbrella", "swap_parasol", "swap_parasol"),
+    gear_hand("icestaff", "swap_staffs", "swap_bluestaff"),
+    gear_hand("firestaff", "swap_staffs", "swap_redstaff"),
+    gear_hand("telestaff", "swap_staffs", "swap_purplestaff"),
+    gear_hand("orangestaff", "swap_staffs", "swap_orangestaff"),
+    gear_hand("greenstaff", "swap_staffs", "swap_greenstaff"),
+    gear_hand("yellowstaff", "swap_staffs", "swap_yellowstaff"),
+    gear_hand("opalstaff", "swap_staffs", "swap_opalstaff"),
+    // Head: helmets & hats
+    gear_head("footballhat", "hat_football", false),
+    gear_head("minerhat", "hat_miner", false),
+    gear_head("ruinshat", "hat_ruins", false),
+    gear_head("tophat", "hat_top", false),
+    gear_head("strawhat", "hat_straw", false),
+    gear_head("beefalohat", "hat_beefalo", false),
+    gear_head("winterhat", "hat_winter", false),
+    gear_head("walrushat", "hat_walrus", false),
+    gear_head("slurtlehat", "hat_slurtle", false),
+    gear_head("hivehat", "hat_hive", false),
+    gear_head("skeletonhat", "hat_skeleton", false),
+    gear_head("molehat", "hat_mole", false),
+    gear_head("eyemaskhat", "hat_eyemask", false),
+    gear_head("dreadstonehat", "hat_dreadstone", false),
+    gear_head("flowerhat", "hat_flower", true),
+    gear_head("eyebrellahat", "hat_eyebrella", true),
+    gear_head("rainhat", "hat_rain", false),
+    gear_head("watermelonhat", "hat_watermelon", false),
+    gear_head("icehat", "hat_ice", false),
+    gear_head("deserthat", "hat_desert", false),
+    // Body: armor, backpacks, amulets
+    gear_body("armorwood", "armor_wood", "swap_body"),
+    gear_body("armormarble", "armor_marble", "swap_body"),
+    gear_body("armorruins", "armor_ruins", "swap_body"),
+    gear_body("armor_slurper", "armor_slurper", "swap_body"),
+    gear_body("armorgrass", "armor_grass", "swap_body"),
+    gear_body("armor_sanity", "armor_sanity", "swap_body"),
+    gear_body("armordragonfly", "torso_dragonfly", "swap_body"),
+    gear_body("armorskeleton", "armor_skeleton", "swap_body"),
+    gear_body("armordreadstone", "armor_dreadstone", "swap_body"),
+    gear_body("backpack", "swap_backpack", "swap_body"),
+    gear_body("piggyback", "swap_piggyback", "swap_body"),
+    gear_body("krampus_sack", "swap_krampus_sack", "swap_body"),
+    gear_body("icepack", "swap_icepack", "swap_body"),
+    gear_body("amulet", "torso_amulets", "redamulet"),
+    gear_body("blueamulet", "torso_amulets", "blueamulet"),
+    gear_body("purpleamulet", "torso_amulets", "purpleamulet"),
+    gear_body("orangeamulet", "torso_amulets", "orangeamulet"),
+    gear_body("greenamulet", "torso_amulets", "greenamulet"),
+    gear_body("yellowamulet", "torso_amulets", "yellowamulet"),
 ];
 
 fn invalid(msg: &str) -> KtexError {
@@ -436,15 +1202,38 @@ fn parse_hash_table(mut bytes: &[u8]) -> HashMap<u32, String> {
     map
 }
 
-/// Klei canonical case-insensitive hash (matches `anim.bin` / `build.bin` symbol hashes).
-fn klei_hash(name: &str) -> u32 {
+/// Klei canonical case-insensitive hash (matches `anim.bin` / `build.bin` symbol & layer hashes).
+pub(crate) const fn klei_hash(name: &str) -> u32 {
+    let bytes = name.as_bytes();
     let mut h: u32 = 0;
-    for b in name.bytes() {
-        let lower = b.to_ascii_lowercase();
-        h = h.wrapping_mul(65_599).wrapping_add(u32::from(lower));
+    let mut i = 0;
+    while i < bytes.len() {
+        let lower = bytes[i].to_ascii_lowercase();
+        h = h.wrapping_mul(65_599).wrapping_add(lower as u32);
+        i += 1;
     }
     h
 }
+
+// Klei symbol hashes
+const H_SYM_SWAP_OBJECT: u32 = klei_hash("swap_object");
+const H_SYM_SWAP_HAT: u32 = klei_hash("swap_hat");
+const H_SYM_SWAP_BODY: u32 = klei_hash("swap_body");
+const H_SYM_SWAP_BODY_TALL: u32 = klei_hash("swap_body_tall");
+const H_SYM_BACKPACK: u32 = klei_hash("backpack");
+const H_SYM_LANTERN_OVERLAY: u32 = klei_hash("lantern_overlay");
+const H_SYM_TORSO: u32 = klei_hash("torso");
+const H_SYM_HEADBASE: u32 = klei_hash("headbase");
+
+// Klei layer-name hashes
+const H_LAYER_ARM_CARRY: u32 = klei_hash("ARM_carry");
+const H_LAYER_ARM_NORMAL: u32 = klei_hash("ARM_normal");
+const H_LAYER_HAT: u32 = klei_hash("HAT");
+const H_LAYER_HAIR_HAT: u32 = klei_hash("HAIR_HAT");
+const H_LAYER_HEAD_HAT: u32 = klei_hash("HEAD_HAT");
+const H_LAYER_HEAD_HAT_NOHELM: u32 = klei_hash("HEAD_HAT_NOHELM");
+const H_LAYER_HEAD_HAT_HELM: u32 = klei_hash("HEAD_HAT_HELM");
+const H_LAYER_LANTERN_OVERLAY: u32 = klei_hash("LANTERN_OVERLAY");
 
 /// Returns true for DST default-hidden seasonal/baked-shadow overlay symbols (e.g. winter `snow`
 /// on evergreens, baked flat `shdw` discs replaced by WebGL2 dynamic shadows, `swap_grown` overlays).
@@ -471,10 +1260,114 @@ fn is_hidden_symbol(symbol_hash: u32, symbol_names: &HashMap<u32, String>) -> bo
     false
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerFilter {
+    None,
+    /// Wilson base sheet: hide equip-only layers + hide `ARM_carry` (unless carry-arm swing clip).
+    WilsonBase { show_carry_arm: bool },
+    /// Wilson carry sheet: hide equip-only layers + always show `ARM_carry` and hide `ARM_normal`.
+    WilsonCarry,
+}
+
+fn is_wilson_equip_only_layer(layer_name_hash: u32, symbol_hash: u32) -> bool {
+    matches!(
+        layer_name_hash,
+        H_LAYER_HAT
+            | H_LAYER_HAIR_HAT
+            | H_LAYER_HEAD_HAT
+            | H_LAYER_HEAD_HAT_NOHELM
+            | H_LAYER_HEAD_HAT_HELM
+            | H_LAYER_LANTERN_OVERLAY
+    ) || matches!(symbol_hash, H_SYM_LANTERN_OVERLAY | H_SYM_BACKPACK)
+}
+
+fn should_hide_layer(layer: &Layer, filter: LayerFilter) -> bool {
+    match filter {
+        LayerFilter::None => false,
+        LayerFilter::WilsonBase { show_carry_arm } => {
+            if is_wilson_equip_only_layer(layer.layer_name_hash, layer.symbol) {
+                return true;
+            }
+            if show_carry_arm {
+                layer.layer_name_hash == H_LAYER_ARM_NORMAL
+            } else {
+                layer.layer_name_hash == H_LAYER_ARM_CARRY
+            }
+        }
+        LayerFilter::WilsonCarry => {
+            if is_wilson_equip_only_layer(layer.layer_name_hash, layer.symbol) {
+                return true;
+            }
+            layer.layer_name_hash == H_LAYER_ARM_NORMAL
+        }
+    }
+}
+
+fn is_wilson_base_carry_clip(clip_name: &str) -> bool {
+    matches!(
+        clip_name,
+        "atk" | "atk_pre" | "atk_lag" | "chop_loop" | "pickaxe_loop"
+    )
+}
+
+/// Extracts `swap_object`, `swap_hat`, and `swap_body` (with `swap_body_tall` fallback) sockets
+/// BEFORE layer-visibility filtering so worn gear transforms are always captured.
+fn extract_frame_sockets(layers: &[Layer]) -> FrameSockets {
+    // ANIM v4 layers are front-to-back (index 0 = frontmost, last = backmost).
+    let torso_index = layers
+        .iter()
+        .position(|l| l.symbol == H_SYM_TORSO)
+        .unwrap_or(layers.len());
+    let headbase_index = layers
+        .iter()
+        .position(|l| l.symbol == H_SYM_HEADBASE)
+        .unwrap_or(torso_index);
+
+    let mut swap_object: Option<SocketPose> = None;
+    let mut swap_hat: Option<SocketPose> = None;
+    let mut swap_body: Option<SocketPose> = None;
+    let mut swap_body_tall: Option<SocketPose> = None;
+
+    for (idx, layer) in layers.iter().enumerate() {
+        if swap_object.is_none() && layer.symbol == H_SYM_SWAP_OBJECT {
+            swap_object = Some(SocketPose {
+                m: layer.transform,
+                frame: layer.frame,
+                behind: idx > torso_index,
+            });
+        } else if swap_hat.is_none() && layer.symbol == H_SYM_SWAP_HAT {
+            swap_hat = Some(SocketPose {
+                m: layer.transform,
+                frame: layer.frame,
+                behind: idx > headbase_index,
+            });
+        } else if swap_body.is_none() && layer.symbol == H_SYM_SWAP_BODY {
+            swap_body = Some(SocketPose {
+                m: layer.transform,
+                frame: layer.frame,
+                behind: idx > torso_index,
+            });
+        } else if swap_body_tall.is_none() && layer.symbol == H_SYM_SWAP_BODY_TALL {
+            swap_body_tall = Some(SocketPose {
+                m: layer.transform,
+                frame: layer.frame,
+                behind: idx > torso_index,
+            });
+        }
+    }
+
+    FrameSockets {
+        swap_object,
+        swap_hat,
+        swap_body: swap_body.or(swap_body_tall),
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Layer {
     symbol: u32,
     frame: u32,
+    layer_name_hash: u32,
     transform: [f32; 6],
 }
 
@@ -486,7 +1379,7 @@ struct ParsedClip {
     frames: Vec<Vec<Layer>>,
 }
 
-/// Parses all clips from an `ANIM v4` binary buffer.
+/// Parses all clips from an `ANIM v4` binary buffer, preserving `layer_name_hash` (bytes `8..12`).
 fn parse_anim_v4(mut bytes: &[u8]) -> Result<Vec<ParsedClip>, KtexError> {
     if take(&mut bytes, 8)? != b"ANIM\x04\0\0\0" {
         return Err(invalid("expected ANIM v4"));
@@ -516,7 +1409,7 @@ fn parse_anim_v4(mut bytes: &[u8]) -> Result<Vec<ParsedClip>, KtexError> {
             for _ in 0..layer_count {
                 let symbol = layer_data.read_u32::<Le>()?;
                 let frame = layer_data.read_u32::<Le>()?;
-                take(&mut layer_data, 4)?; // layer name hash
+                let layer_name_hash = layer_data.read_u32::<Le>()?;
                 let mut transform = [0.0f32; 6];
                 for slot in &mut transform {
                     *slot = read_f32_finite(&mut layer_data)?;
@@ -525,6 +1418,7 @@ fn parse_anim_v4(mut bytes: &[u8]) -> Result<Vec<ParsedClip>, KtexError> {
                 layers.push(Layer {
                     symbol,
                     frame,
+                    layer_name_hash,
                     transform,
                 });
             }
@@ -690,24 +1584,20 @@ fn facing_match_rank(facing_mask: u8, target: &str) -> Option<u8> {
     }
 }
 
-fn pick_clip<'a>(
-    clips: &'a [ParsedClip],
-    candidates: &[&str],
-    facing: &str,
-) -> Option<&'a ParsedClip> {
+fn pick_clip_index(clips: &[ParsedClip], candidates: &[&str], facing: &str) -> Option<usize> {
     for &cand in candidates {
-        let mut best: Option<(u8, &'a ParsedClip)> = None;
-        for clip in clips {
+        let mut best: Option<(u8, usize)> = None;
+        for (idx, clip) in clips.iter().enumerate() {
             if clip.name == cand && !clip.frames.is_empty() {
                 if let Some(rank) = facing_match_rank(clip.facing, facing) {
                     if best.is_none_or(|(r, _)| rank < r) {
-                        best = Some((rank, clip));
+                        best = Some((rank, idx));
                     }
                 }
             }
         }
-        if let Some((_, found)) = best {
-            return Some(found);
+        if let Some((_, found_idx)) = best {
+            return Some(found_idx);
         }
     }
     None
@@ -745,11 +1635,9 @@ fn find_piece<'a>(
     if bucket.is_empty() {
         return Ok(None);
     }
-    // Find first piece whose `frames.start > frame` using binary search on sorted bucket.
     let pos = bucket.partition_point(|&idx| build.pieces[idx].frames.start <= frame);
     let steps = (bucket.len().ilog2() as u64).max(1);
     charge(lookup_budget, steps, "pose piece search")?;
-    // Check immediate predecessor (`pos - 1`) and scan backwards slightly only for overlapping ranges.
     let mut best_earlier: Option<&'a Piece> = None;
     let mut scan = pos;
     let mut scanned = 0usize;
@@ -765,8 +1653,6 @@ fn find_piece<'a>(
             best_earlier = Some(p);
         }
     }
-    // Only fill interior frame gaps (e.g. `rook_rhino` jaw frames [0, 2, 4, 5] missing 1).
-    // Trailing frames beyond the symbol's max frame (e.g. `pillar_ruins` frame 5) stay empty.
     if pos < bucket.len() {
         Ok(best_earlier)
     } else {
@@ -774,11 +1660,18 @@ fn find_piece<'a>(
     }
 }
 
-fn transform_pose(build: &ParsedBuild<'_>, layers: &[Layer]) -> Result<Vec<Vertex>, KtexError> {
+fn transform_pose(
+    build: &ParsedBuild<'_>,
+    layers: &[Layer],
+    filter: LayerFilter,
+) -> Result<Vec<Vertex>, KtexError> {
     let mut verts = Vec::new();
     let mut lookup_budget = MAX_LOOKUP_STEPS_PER_POSE;
     for layer in layers.iter().rev() {
         charge(&mut lookup_budget, 1, "pose layer")?;
+        if should_hide_layer(layer, filter) {
+            continue;
+        }
         if is_hidden_symbol(layer.symbol, &build.symbol_names) {
             continue;
         }
@@ -800,7 +1693,7 @@ fn transform_pose(build: &ParsedBuild<'_>, layers: &[Layer]) -> Result<Vec<Verte
     Ok(verts)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct SharedFrameFit {
     frame_w: u32,
     frame_h: u32,
@@ -811,59 +1704,34 @@ struct SharedFrameFit {
     anchor_y: f32,
 }
 
-/// Computes a uniform projection across all sampled poses, prioritizing standing poses so
-/// grounded feet align right at the bottom margin of each cell (`anchor_y ~= 0.96`) instead
-/// of sinking below `y = 0` into the WebGL2 ground depth buffer.
+/// Computes a uniform Klei-px -> cell-px projection across all sampled poses.
+///
+/// In Klei `ANIM v4`, world ground `(0, 0)` is ALREADY at `(origin_x, origin_y)` (`v.y = 0`),
+/// so `anchor_x = origin_x / frame_w` and `anchor_y = origin_y / frame_h` place feet, shadows,
+/// flying hover offsets, and ground holes accurately without heuristic foot clamping.
 fn compute_shared_fit(
-    poses: &[(Vec<Vertex>, bool)], // (verts, is_standing)
+    poses: &[Vec<Vertex>],
     frame_w: u32,
     frame_h: u32,
 ) -> Result<SharedFrameFit, KtexError> {
-    let has_standing = poses.iter().any(|(v, st)| *st && !v.is_empty());
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_y = f32::NEG_INFINITY;
-    let mut standing_max_y = f32::NEG_INFINITY;
     let mut any = false;
 
-    for (verts, is_standing) in poses {
-        if has_standing && !is_standing {
-            continue;
-        }
+    for verts in poses {
         for v in verts {
             min_x = min_x.min(v.x);
             max_x = max_x.max(v.x);
             min_y = min_y.min(v.y);
             max_y = max_y.max(v.y);
-            if *is_standing {
-                standing_max_y = standing_max_y.max(v.y);
-            }
             any = true;
-        }
-    }
-    // Expand horizontal/top bounds gently for death poses without shifting the standing foot line.
-    if has_standing {
-        for (verts, is_standing) in poses {
-            if *is_standing {
-                continue;
-            }
-            for v in verts {
-                min_x = min_x.min(v.x);
-                max_x = max_x.max(v.x);
-                min_y = min_y.min(v.y);
-                max_y = max_y.max(v.y);
-            }
         }
     }
     if !any {
         return Err(invalid("all sampled poses are empty"));
     }
-    let foot_y = if standing_max_y.is_finite() {
-        standing_max_y
-    } else {
-        max_y
-    };
     let span_x = (max_x - min_x).max(1.0);
     let span_y = (max_y - min_y).max(1.0);
     let pad = 4.0f32;
@@ -874,12 +1742,10 @@ fn compute_shared_fit(
         return Err(invalid("degenerate pose scale"));
     }
     let mid_x = (min_x + max_x) * 0.5;
-    let origin_x = (frame_w as f32) * 0.5 - mid_x * scale;
-    let origin_y = (frame_h as f32 - pad) - max_y * scale;
-    // Foot anchor pixel Y corresponds to the lowest point of standing feet in the cell!
-    let foot_px_y = foot_y * scale + origin_y;
-    let anchor_x = (origin_x / frame_w as f32).clamp(0.2, 0.8);
-    let anchor_y = (foot_px_y / frame_h as f32).clamp(0.88, 0.99);
+    let origin_x = (((frame_w as f32) * 0.5 - mid_x * scale) * 1000.0).round() / 1000.0;
+    let origin_y = (((frame_h as f32 - pad) - max_y * scale) * 1000.0).round() / 1000.0;
+    let anchor_x = origin_x / (frame_w as f32);
+    let anchor_y = origin_y / (frame_h as f32);
     Ok(SharedFrameFit {
         frame_w,
         frame_h,
@@ -889,6 +1755,12 @@ fn compute_shared_fit(
         anchor_x,
         anchor_y,
     })
+}
+
+/// Computes game-accurate native DST billboard height in world units (`4.0u` per ground tile).
+fn compute_world_height(fit: SharedFrameFit, transform_scale: f32) -> f32 {
+    let raw = (fit.frame_h as f32 / (fit.scale * KLEI_ANIM_PX_PER_WORLD_UNIT)) * transform_scale;
+    (raw.clamp(0.4, 14.0) * 1000.0).round() / 1000.0
 }
 
 /// Converts raw Klei Ruins nightmare-key hot-magenta patches (`#FF00C8`) into authentic weathered
@@ -902,7 +1774,6 @@ fn tone_ruins_magenta_pixels(rgba: &mut [u8]) {
         let g = f32::from(px[1]);
         let b = f32::from(px[2]);
         let rb_min = r.min(b);
-        // Detect saturated magenta/hot-pink crystal runes while leaving warm gold/grey stone intact.
         if r > 120.0 && b > 85.0 && g < rb_min * 0.68 {
             let magenta_strength = ((rb_min - g) / 140.0).clamp(0.0, 1.0);
             let lum = (0.299 * r + 0.587 * g + 0.114 * b) * 0.72;
@@ -916,19 +1787,29 @@ fn tone_ruins_magenta_pixels(rgba: &mut [u8]) {
     }
 }
 
-fn rasterize_pose_into_cell(
+#[derive(Clone, Copy)]
+struct RasterProj {
+    width: u32,
+    height: u32,
+    scale_x: f32,
+    scale_y: f32,
+    origin_x: f32,
+    origin_y: f32,
+}
+
+fn rasterize_triangles_projected(
     verts: &[Vertex],
-    fit: SharedFrameFit,
+    proj: RasterProj,
     textures: &[RgbaImage],
     tone_ruins_magenta: bool,
 ) -> Result<Vec<u8>, KtexError> {
-    let w = fit.frame_w as usize;
-    let h = fit.frame_h as usize;
+    let w = proj.width as usize;
+    let h = proj.height as usize;
     let mut data = vec![0u8; w * h * 4];
     let mut work = MAX_RASTER_WORK_PER_FRAME;
     let project = |v: Vertex| Vertex {
-        x: v.x * fit.scale + fit.origin_x,
-        y: v.y * fit.scale + fit.origin_y,
+        x: v.x * proj.scale_x + proj.origin_x,
+        y: v.y * proj.scale_y + proj.origin_y,
         ..v
     };
 
@@ -1008,6 +1889,27 @@ fn rasterize_pose_into_cell(
     Ok(data)
 }
 
+fn rasterize_pose_into_cell(
+    verts: &[Vertex],
+    fit: SharedFrameFit,
+    textures: &[RgbaImage],
+    tone_ruins_magenta: bool,
+) -> Result<Vec<u8>, KtexError> {
+    rasterize_triangles_projected(
+        verts,
+        RasterProj {
+            width: fit.frame_w,
+            height: fit.frame_h,
+            scale_x: fit.scale,
+            scale_y: fit.scale,
+            origin_x: fit.origin_x,
+            origin_y: fit.origin_y,
+        },
+        textures,
+        tone_ruins_magenta,
+    )
+}
+
 fn open_anim_zip(anim_root: &Path, stem: &str) -> Result<Option<ZipArchive<File>>, KtexError> {
     validate_stem(stem)?;
     let path = anim_root.join(format!("{stem}.zip"));
@@ -1022,6 +1924,81 @@ fn open_anim_zip(anim_root: &Path, stem: &str) -> Result<Option<ZipArchive<File>
     ZipArchive::new(File::open(path)?)
         .map(Some)
         .map_err(|e| invalid(&format!("cannot open {stem}.zip: {e}")))
+}
+
+fn decode_build_textures(
+    zip: &mut ZipArchive<File>,
+    pages: &[&str],
+    budget: &mut ExtractionBudget,
+) -> Result<Option<Vec<RgbaImage>>, KtexError> {
+    let mut textures = Vec::with_capacity(pages.len());
+    for page in pages {
+        let Some(tex_bytes) = read_zip_entry_bounded(zip, page, budget)? else {
+            return Ok(None);
+        };
+        let (hdr, _) = parse_ktex_header(&tex_bytes)?;
+        let mip = usize::from(hdr.mips.len() > 1 && hdr.mips[0].width >= 1024);
+        budget.pixels(hdr.mips[mip])?;
+        textures.push(decode_ktex(&tex_bytes, mip)?);
+    }
+    Ok(Some(textures))
+}
+
+fn render_poses_to_sheet(
+    poses: &[Vec<Vertex>],
+    fit: SharedFrameFit,
+    cols: u32,
+    rows: u32,
+    textures: &[RgbaImage],
+    tone_ruins_magenta: bool,
+    budget: &mut ExtractionBudget,
+) -> Result<RgbaImage, KtexError> {
+    let sheet_w = cols * fit.frame_w;
+    let sheet_h = rows * fit.frame_h;
+    charge(
+        &mut budget.crop_pixels,
+        u64::from(sheet_w) * u64::from(sheet_h),
+        "anim sheet pixels",
+    )?;
+    charge(&mut budget.sprites, 1, "sprites")?;
+
+    let mut sheet_data = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
+    for (idx, pose_verts) in poses.iter().enumerate() {
+        let cell = rasterize_pose_into_cell(pose_verts, fit, textures, tone_ruins_magenta)?;
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let dst_x0 = (col * fit.frame_w) as usize;
+        let dst_y0 = (row * fit.frame_h) as usize;
+        let cw = fit.frame_w as usize;
+        let ch = fit.frame_h as usize;
+        let sw = sheet_w as usize;
+        for y in 0..ch {
+            let src_off = y * cw * 4;
+            let dst_off = ((dst_y0 + y) * sw + dst_x0) * 4;
+            sheet_data[dst_off..dst_off + cw * 4].copy_from_slice(&cell[src_off..src_off + cw * 4]);
+        }
+    }
+    Ok(RgbaImage {
+        width: sheet_w,
+        height: sheet_h,
+        data: sheet_data,
+    })
+}
+
+/// Picks the largest multiple-of-8 cell size `<= preferred` (at least 64) such that
+/// `total_frames` fits cleanly inside `MAX_SHEET_WIDTH x MAX_SHEET_HEIGHT` (`4096x4096`).
+fn choose_cell_size(preferred: u32, total_frames: u32) -> u32 {
+    let mut size = preferred.clamp(64, MAX_SHEET_WIDTH);
+    size -= size % 8;
+    while size > 64 {
+        let cols = (MAX_SHEET_WIDTH / size).max(1);
+        let max_rows = (MAX_SHEET_HEIGHT / size).max(1);
+        if cols.saturating_mul(max_rows) >= total_frames.max(1) {
+            return size;
+        }
+        size = size.saturating_sub(8);
+    }
+    64
 }
 
 fn extract_actor_sheet(
@@ -1042,17 +2019,9 @@ fn extract_actor_sheet(
         return Ok(None);
     }
 
-    // Decode atlas textures (use mip 1 when atlas >= 1024px to keep extraction snappy).
-    let mut textures = Vec::with_capacity(build.pages.len());
-    for page in &build.pages {
-        let Some(tex_bytes) = read_zip_entry_bounded(&mut build_zip, page, budget)? else {
-            return Ok(None);
-        };
-        let (hdr, _) = parse_ktex_header(&tex_bytes)?;
-        let mip = usize::from(hdr.mips.len() > 1 && hdr.mips[0].width >= 1024);
-        budget.pixels(hdr.mips[mip])?;
-        textures.push(decode_ktex(&tex_bytes, mip)?);
-    }
+    let Some(textures) = decode_build_textures(&mut build_zip, &build.pages, budget)? else {
+        return Ok(None);
+    };
 
     // Parse all available animation banks for this actor.
     let mut all_clips = Vec::new();
@@ -1074,61 +2043,101 @@ fn extract_actor_sheet(
         return Ok(None);
     }
 
-    let logical_clips: [(&str, &[&str]); 5] = [
-        ("idle", spec.idle_clips),
-        ("run", spec.run_clips),
-        ("atk", spec.atk_clips),
-        ("hit", spec.hit_clips),
-        ("death", spec.death_clips),
-    ];
     let target_facings: &[&str] = if spec.static_prop {
         &["down"]
     } else {
         &["down", "side", "up"]
     };
 
-    // Collect sampled poses + clip metadata.
-    let mut sampled_poses: Vec<(Vec<Vertex>, bool)> = Vec::new();
+    // Safety cap at 64px cell density (4096 cells); final cell size is chosen adaptively after sampling
+    // so every actor gets maximum sharpness up to `spec.frame_size` while staying <= 4096x4096.
+    let max_total_cells = ((MAX_SHEET_WIDTH / 64) * (MAX_SHEET_HEIGHT / 64)) as usize;
+
+    // Collect sampled poses, optional carry poses & sockets, and clip spans (deduplicating
+    // identical source clips across facings/aliases so 0xFF clips aren't duplicated in PNG!).
+    let mut base_poses: Vec<Vec<Vertex>> = Vec::new();
+    let mut carry_poses: Vec<Vec<Vertex>> = Vec::new();
+    let mut frame_sockets: Vec<FrameSockets> = Vec::new();
     let mut clips_by_facing: BTreeMap<String, BTreeMap<String, AnimClipSpan>> = BTreeMap::new();
     let mut facings_found: Vec<String> = Vec::new();
     let mut default_fps = 12.0f32;
+    let mut sampled_clip_cache: HashMap<usize, (u32, u32, f32, u32)> = HashMap::new();
 
     for &facing in target_facings {
         let mut facing_clips: BTreeMap<String, AnimClipSpan> = BTreeMap::new();
-        for (logical_name, candidates) in logical_clips {
-            if candidates.is_empty() {
-                continue;
-            }
-            let Some(clip) = pick_clip(&all_clips, candidates, facing) else {
+        for cspec in spec.clips {
+            let single = [cspec.name];
+            let candidates = if cspec.candidates.is_empty() {
+                &single[..]
+            } else {
+                cspec.candidates
+            };
+            let Some(clip_idx) = pick_clip_index(&all_clips, candidates, facing) else {
                 continue;
             };
-            let indices = sample_indices(clip.frames.len(), spec.max_frames);
-            if indices.is_empty() {
-                continue;
-            }
-            let start = sampled_poses.len() as u32;
-            let is_standing = logical_name != "death";
-            let mut added = 0u32;
-            for idx in &indices {
-                let verts = transform_pose(&build, &clip.frames[*idx])?;
-                sampled_poses.push((verts, is_standing));
-                added += 1;
-            }
-            if added > 0 {
-                let sampled_fps = (clip.fps * (added as f32)
-                    / (clip.frames.len().max(1) as f32))
-                    .clamp(2.0, 30.0);
-                if logical_name == "idle" && facings_found.is_empty() {
-                    default_fps = sampled_fps;
+            let clip = &all_clips[clip_idx];
+            let span = if let Some(&(start, count, fps, orig_frames)) =
+                sampled_clip_cache.get(&clip_idx)
+            {
+                AnimClipSpan {
+                    start,
+                    count,
+                    fps,
+                    orig_frames,
+                    looping: cspec.looping,
                 }
-                facing_clips.insert(
-                    logical_name.to_owned(),
-                    AnimClipSpan {
-                        start,
-                        count: added,
-                        fps: (sampled_fps * 10.0).round() / 10.0,
-                    },
-                );
+            } else {
+                let remaining_cells = max_total_cells.saturating_sub(base_poses.len());
+                if remaining_cells == 0 {
+                    continue;
+                }
+                let cap = spec.max_frames.min(remaining_cells);
+                let indices = sample_indices(clip.frames.len(), cap);
+                if indices.is_empty() {
+                    continue;
+                }
+                let start = base_poses.len() as u32;
+                let base_filter = if spec.wilson_rig {
+                    LayerFilter::WilsonBase {
+                        show_carry_arm: is_wilson_base_carry_clip(cspec.name)
+                            || is_wilson_base_carry_clip(&clip.name),
+                    }
+                } else {
+                    LayerFilter::None
+                };
+                let mut added = 0u32;
+                for &idx in &indices {
+                    let layers = &clip.frames[idx];
+                    let verts = transform_pose(&build, layers, base_filter)?;
+                    base_poses.push(verts);
+                    if spec.wilson_rig {
+                        let cverts = transform_pose(&build, layers, LayerFilter::WilsonCarry)?;
+                        carry_poses.push(cverts);
+                        frame_sockets.push(extract_frame_sockets(layers));
+                    }
+                    added += 1;
+                }
+                let orig_frames = clip.frames.len() as u32;
+                let sampled_fps = (clip.fps * (added as f32) / (orig_frames.max(1) as f32))
+                    .clamp(2.0, 30.0);
+                let rounded_fps = (sampled_fps * 10.0).round() / 10.0;
+                sampled_clip_cache.insert(clip_idx, (start, added, rounded_fps, orig_frames));
+                AnimClipSpan {
+                    start,
+                    count: added,
+                    fps: rounded_fps,
+                    orig_frames,
+                    looping: cspec.looping,
+                }
+            };
+
+            if (cspec.name == "idle" || cspec.aliases.contains(&"idle")) && facings_found.is_empty()
+            {
+                default_fps = span.fps;
+            }
+            facing_clips.insert(cspec.name.to_owned(), span.clone());
+            for &alias in cspec.aliases {
+                facing_clips.entry(alias.to_owned()).or_insert_with(|| span.clone());
             }
         }
         if !facing_clips.is_empty() {
@@ -1137,66 +2146,408 @@ fn extract_actor_sheet(
         }
     }
 
-    if sampled_poses.is_empty() {
+    if base_poses.is_empty() {
         return Ok(None);
     }
 
-    let fit = compute_shared_fit(&sampled_poses, spec.frame_size, spec.frame_size)?;
-    let total_frames = sampled_poses.len() as u32;
-    let max_cols = (MAX_SHEET_WIDTH / fit.frame_w).max(1);
+    let total_frames = base_poses.len() as u32;
+    let cell_size = choose_cell_size(spec.frame_size, total_frames);
+
+    // Compute one shared projection across base (+ carry if Wilson) so both sheets align identically!
+    let fit = if spec.wilson_rig {
+        let combined: Vec<Vec<Vertex>> = base_poses
+            .iter()
+            .chain(carry_poses.iter())
+            .cloned()
+            .collect();
+        compute_shared_fit(&combined, cell_size, cell_size)?
+    } else {
+        compute_shared_fit(&base_poses, cell_size, cell_size)?
+    };
+
+    let max_cols = (MAX_SHEET_WIDTH / cell_size).max(1);
     let cols = total_frames.min(max_cols).max(1);
     let rows = total_frames.div_ceil(cols).max(1);
-    let sheet_w = cols * fit.frame_w;
-    let sheet_h = rows * fit.frame_h;
-    charge(
-        &mut budget.crop_pixels,
-        u64::from(sheet_w) * u64::from(sheet_h),
-        "anim sheet pixels",
+
+    let sheet_img = render_poses_to_sheet(
+        &base_poses,
+        fit,
+        cols,
+        rows,
+        &textures,
+        spec.tone_ruins_magenta,
+        budget,
     )?;
-    charge(&mut budget.sprites, 1, "sprites")?;
-
-    let mut sheet_data = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
-    for (idx, (pose_verts, _)) in sampled_poses.iter().enumerate() {
-        let cell = rasterize_pose_into_cell(pose_verts, fit, &textures, spec.tone_ruins_magenta)?;
-        let col = (idx as u32) % cols;
-        let row = (idx as u32) / cols;
-        let dst_x0 = (col * fit.frame_w) as usize;
-        let dst_y0 = (row * fit.frame_h) as usize;
-        let cw = fit.frame_w as usize;
-        let ch = fit.frame_h as usize;
-        let sw = sheet_w as usize;
-        for y in 0..ch {
-            let src_off = y * cw * 4;
-            let dst_off = ((dst_y0 + y) * sw + dst_x0) * 4;
-            sheet_data[dst_off..dst_off + cw * 4].copy_from_slice(&cell[src_off..src_off + cw * 4]);
-        }
-    }
-
-    let sheet_img = RgbaImage {
-        width: sheet_w,
-        height: sheet_h,
-        data: sheet_data,
-    };
     let png_name = format!("{}.png", spec.prefab);
     sheet_img.write_png(&gen_dir.join(&png_name))?;
     let sheet_file = format!("{gen_name}/{png_name}");
+
+    let carry_sheet = if spec.wilson_rig {
+        let carry_img = render_poses_to_sheet(
+            &carry_poses,
+            fit,
+            cols,
+            rows,
+            &textures,
+            spec.tone_ruins_magenta,
+            budget,
+        )?;
+        let carry_png_name = format!("{}_carry.png", spec.prefab);
+        carry_img.write_png(&gen_dir.join(&carry_png_name))?;
+        Some(format!("{gen_name}/{carry_png_name}"))
+    } else {
+        None
+    };
+
+    let world_height = compute_world_height(fit, spec.transform_scale);
 
     Ok(Some(AnimSheetEntry {
         prefab: spec.prefab.to_owned(),
         path: format!("anim_sheets/{sheet_file}"),
         sheet_file: Some(sheet_file),
+        carry_sheet,
         frame_w: fit.frame_w,
         frame_h: fit.frame_h,
         cols,
         rows,
         total_frames,
-        anchor_x: (fit.anchor_x * 1000.0).round() / 1000.0,
-        anchor_y: (fit.anchor_y * 1000.0).round() / 1000.0,
-        world_height: spec.world_height,
+        anchor_x: (fit.anchor_x * 1_000_000.0).round() / 1_000_000.0,
+        anchor_y: (fit.anchor_y * 1_000_000.0).round() / 1_000_000.0,
+        world_height,
         fps: (default_fps * 10.0).round() / 10.0,
+        fit: Some(SheetFitMeta {
+            scale: (fit.scale * 10_000.0).round() / 10_000.0,
+            origin_x: fit.origin_x,
+            origin_y: fit.origin_y,
+        }),
         facings: facings_found,
         clips: clips_by_facing,
+        sockets: if spec.wilson_rig {
+            Some(frame_sockets)
+        } else {
+            None
+        },
     }))
+}
+
+struct RasterizedGearPiece {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+    bbox: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// Shelf-packs `(id, width, height)` rectangles into `<= max_dim x max_dim` with `gutter` px padding.
+/// Returns `(atlas_w, atlas_h, placements)` where `placements[id]` is `Some(PackedRect)` if placed.
+fn shelf_pack_rects(
+    dims: &[(u32, u32)],
+    max_dim: u32,
+    gutter: u32,
+) -> (u32, u32, Vec<Option<PackedRect>>) {
+    let mut order: Vec<usize> = (0..dims.len()).collect();
+    order.sort_by(|&a, &b| {
+        dims[b]
+            .1
+            .cmp(&dims[a].1)
+            .then_with(|| dims[b].0.cmp(&dims[a].0))
+            .then_with(|| a.cmp(&b))
+    });
+
+    let mut placements = vec![None; dims.len()];
+    let mut cur_x = gutter;
+    let mut cur_y = gutter;
+    let mut row_h = 0u32;
+    let mut max_used_x = 0u32;
+
+    for idx in order {
+        let (w, h) = dims[idx];
+        if w == 0 || h == 0 || w + gutter * 2 > max_dim || h + gutter * 2 > max_dim {
+            continue;
+        }
+        if cur_x + w + gutter > max_dim {
+            cur_x = gutter;
+            cur_y = cur_y.saturating_add(row_h).saturating_add(gutter);
+            row_h = 0;
+        }
+        if cur_y + h + gutter > max_dim {
+            continue;
+        }
+        placements[idx] = Some(PackedRect {
+            x: cur_x,
+            y: cur_y,
+            w,
+            h,
+        });
+        cur_x += w + gutter;
+        max_used_x = max_used_x.max(cur_x);
+        row_h = row_h.max(h);
+    }
+
+    let atlas_w = max_used_x.clamp(1, max_dim);
+    let atlas_h = cur_y.saturating_add(row_h).saturating_add(gutter).clamp(1, max_dim);
+    (atlas_w, atlas_h, placements)
+}
+
+fn rasterize_gear_piece(
+    build: &ParsedBuild<'_>,
+    piece: &Piece,
+    textures: &[RgbaImage],
+    remaining_pixels: &mut u64,
+) -> Result<Option<RasterizedGearPiece>, KtexError> {
+    if piece.frames.is_empty() || piece.frames.start >= MAX_GEAR_FRAMES {
+        return Ok(None);
+    }
+    let verts = &build.vertices[piece.vertices.clone()];
+    if verts.is_empty() {
+        return Ok(None);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for v in verts {
+        min_x = min_x.min(v.x);
+        max_x = max_x.max(v.x);
+        min_y = min_y.min(v.y);
+        max_y = max_y.max(v.y);
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let mut scale = GEAR_RASTER_SCALE;
+    let max_span = span_x.max(span_y);
+    if max_span * scale > MAX_GEAR_SPRITE_DIM as f32 {
+        scale = (MAX_GEAR_SPRITE_DIM as f32) / max_span;
+    }
+    let pw = (span_x * scale).ceil().max(4.0) as u32;
+    let ph = (span_y * scale).ceil().max(4.0) as u32;
+    let piece_pixels = u64::from(pw).saturating_mul(u64::from(ph));
+    if piece_pixels > *remaining_pixels {
+        return Ok(None);
+    }
+    *remaining_pixels -= piece_pixels;
+    let sx = (pw as f32) / span_x;
+    let sy = (ph as f32) / span_y;
+    let rgba = rasterize_triangles_projected(
+        verts,
+        RasterProj {
+            width: pw,
+            height: ph,
+            scale_x: sx,
+            scale_y: sy,
+            origin_x: -min_x * sx,
+            origin_y: -min_y * sy,
+        },
+        textures,
+        false,
+    )?;
+    let r2 = |v: f32| (v * 100.0).round() / 100.0;
+    Ok(Some(RasterizedGearPiece {
+        width: pw,
+        height: ph,
+        rgba,
+        bbox: [r2(min_x), r2(min_y), r2(max_x), r2(max_y)],
+    }))
+}
+
+struct PendingGearItem {
+    prefab: &'static str,
+    slot: &'static str,
+    open_top: bool,
+    /// Ordered unique `(frames_range, raster_idx)` pairs from `build.bin`.
+    piece_refs: Vec<(Range<u32>, usize)>,
+}
+
+/// Extracts all available worn gear & held weapon sprites from local DST `anim/<stem>.zip`
+/// archives into a shelf-packed RGBA `gear_atlas.png` (up to `2048x2048`, 2px gutter padding).
+/// Missing optional gear zips are skipped gracefully without failing extraction.
+fn extract_gear_atlas(
+    anim_root: &Path,
+    stage_dir: &Path,
+    gen_name: &str,
+    budget: &mut ExtractionBudget,
+) -> Result<(Option<String>, BTreeMap<String, GearEntry>), KtexError> {
+    // Group gear specs by `zip_stem` so multi-item zips (`swap_staffs`, `torso_amulets`) decode once.
+    let mut by_zip: BTreeMap<&'static str, Vec<GearSpec>> = BTreeMap::new();
+    for &spec in GEAR_SPECS {
+        by_zip.entry(spec.zip_stem).or_default().push(spec);
+    }
+
+    let mut rasters: Vec<RasterizedGearPiece> = Vec::new();
+    let mut pending_items: Vec<PendingGearItem> = Vec::new();
+    let mut gear_raster_budget: u64 = MAX_GEAR_RASTER_PIXELS;
+
+    for (zip_stem, specs) in by_zip {
+        if gear_raster_budget == 0 {
+            break;
+        }
+        let mut zip = match open_anim_zip(anim_root, zip_stem) {
+            Ok(Some(z)) => z,
+            Ok(None) | Err(KtexError::Malformed(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let build_bytes = match read_zip_entry_bounded(&mut zip, "build.bin", budget) {
+            Ok(Some(b)) => b,
+            Ok(None) | Err(KtexError::Malformed(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        let build = match parse_build_v6(&build_bytes) {
+            Ok(b) if !b.pages.is_empty() => b,
+            _ => continue,
+        };
+        let textures = match decode_build_textures(&mut zip, &build.pages, budget) {
+            Ok(Some(t)) => t,
+            Ok(None) | Err(KtexError::Malformed(_)) => continue,
+            Err(e) => return Err(e),
+        };
+
+        for spec in specs {
+            let sym_hash = klei_hash(spec.symbol);
+            let Some(bucket) = build.pieces_by_symbol.get(&sym_hash) else {
+                continue;
+            };
+            let mut piece_refs = Vec::new();
+            for &piece_idx in bucket {
+                let piece = &build.pieces[piece_idx];
+                if piece.frames.is_empty() || piece.frames.start >= MAX_GEAR_FRAMES {
+                    continue;
+                }
+                if let Ok(Some(raster)) =
+                    rasterize_gear_piece(&build, piece, &textures, &mut gear_raster_budget)
+                {
+                    let raster_idx = rasters.len();
+                    rasters.push(raster);
+                    piece_refs.push((piece.frames.clone(), raster_idx));
+                }
+            }
+            if !piece_refs.is_empty() {
+                pending_items.push(PendingGearItem {
+                    prefab: spec.prefab,
+                    slot: spec.slot,
+                    open_top: spec.open_top,
+                    piece_refs,
+                });
+            }
+        }
+    }
+
+    if rasters.is_empty() {
+        return Ok((None, BTreeMap::new()));
+    }
+
+    let dims: Vec<(u32, u32)> = rasters.iter().map(|r| (r.width, r.height)).collect();
+    let (atlas_w, atlas_h, placements) = shelf_pack_rects(&dims, MAX_GEAR_ATLAS_DIM, GEAR_GUTTER_PX);
+    if !placements.iter().any(Option::is_some) {
+        return Ok((None, BTreeMap::new()));
+    }
+
+    charge(
+        &mut budget.crop_pixels,
+        u64::from(atlas_w) * u64::from(atlas_h),
+        "gear atlas pixels",
+    )?;
+    charge(&mut budget.sprites, 1, "sprites")?;
+
+    let mut atlas_data = vec![0u8; (atlas_w as usize) * (atlas_h as usize) * 4];
+    for (idx, placement) in placements.iter().enumerate() {
+        let Some(rect) = placement else { continue };
+        let sprite = &rasters[idx];
+        let sw = sprite.width as usize;
+        let sh = sprite.height as usize;
+        let aw = atlas_w as usize;
+        for y in 0..sh {
+            let src_off = y * sw * 4;
+            let dst_off = (((rect.y as usize) + y) * aw + (rect.x as usize)) * 4;
+            atlas_data[dst_off..dst_off + sw * 4]
+                .copy_from_slice(&sprite.rgba[src_off..src_off + sw * 4]);
+        }
+    }
+
+    let atlas_img = RgbaImage {
+        width: atlas_w,
+        height: atlas_h,
+        data: atlas_data,
+    };
+    atlas_img.write_png(&stage_dir.join("gear_atlas.png"))?;
+
+    let awf = atlas_w as f32;
+    let ahf = atlas_h as f32;
+    let r6 = |v: f32| (v * 1_000_000.0).round() / 1_000_000.0;
+    let make_frame_entry = |raster_idx: usize| -> Option<GearFrameEntry> {
+        let rect = placements[raster_idx]?;
+        let bbox = rasters[raster_idx].bbox;
+        Some(GearFrameEntry {
+            uv: [
+                r6(rect.x as f32 / awf),
+                r6(rect.y as f32 / ahf),
+                r6(rect.w as f32 / awf),
+                r6(rect.h as f32 / ahf),
+            ],
+            bbox,
+        })
+    };
+
+    let mut gear_map = BTreeMap::new();
+    for item in pending_items {
+        // Expand `BILD` frame ranges `(fnum..fnum+dur)` into direct-indexed `frames[0..max_end]`
+        // (sharing the exact same packed atlas UV/bbox with zero duplicate atlas pixels).
+        let max_end = item
+            .piece_refs
+            .iter()
+            .filter(|(_, ridx)| placements[*ridx].is_some())
+            .map(|(range, _)| range.end)
+            .max()
+            .unwrap_or(0)
+            .min(MAX_GEAR_FRAMES);
+        if max_end == 0 {
+            continue;
+        }
+        let first_placed = item
+            .piece_refs
+            .iter()
+            .find_map(|(_, ridx)| make_frame_entry(*ridx));
+        let Some(fallback_entry) = first_placed else {
+            continue;
+        };
+
+        let mut frames = Vec::with_capacity(max_end as usize);
+        for f in 0..max_end {
+            let exact = item
+                .piece_refs
+                .iter()
+                .find(|(range, _)| range.contains(&f))
+                .and_then(|(_, ridx)| make_frame_entry(*ridx));
+            let resolved = exact.unwrap_or_else(|| {
+                item.piece_refs
+                    .iter()
+                    .rev()
+                    .find(|(range, _)| range.start <= f)
+                    .and_then(|(_, ridx)| make_frame_entry(*ridx))
+                    .unwrap_or(fallback_entry)
+            });
+            frames.push(resolved);
+        }
+        gear_map.insert(
+            item.prefab.to_owned(),
+            GearEntry {
+                slot: item.slot.to_owned(),
+                open_top: item.open_top,
+                frames,
+            },
+        );
+    }
+
+    if gear_map.is_empty() {
+        return Ok((None, BTreeMap::new()));
+    }
+    Ok((Some(format!("{gen_name}/gear_atlas.png")), gear_map))
 }
 
 fn next_generation_name() -> String {
@@ -1237,10 +2588,10 @@ impl Drop for OwnDirGuard {
 }
 
 /// Scans local Steam DST `anim/*.zip` under `dst_data_dir` (read-only) and rasterizes multi-frame
-/// sprite sheets into a hidden `.tmp-gen-...` staging directory, renames it to `gen-...`, and
-/// commits atomically via a single rename of `<out_dir>/anim_sheets/index.json`.
-/// Previously published `gen-*` directories are retained non-destructively so concurrent readers
-/// using an earlier manifest never encounter 404s.
+/// sprite sheets + Wilson carry sheet + worn-gear sprite atlas into a hidden `.tmp-gen-...`
+/// staging directory, renames it to `gen-...`, and commits atomically via a single rename of
+/// `<out_dir>/anim_sheets/index.json`. Previously published `gen-*` directories are retained
+/// non-destructively so concurrent readers using an earlier manifest never encounter 404s.
 pub fn extract_anim_sheets(
     dst_data_dir: &Path,
     out_dir: &Path,
@@ -1271,16 +2622,18 @@ fn extract_anim_sheets_with_hook(
     let mut stage_guard = OwnDirGuard::new(stage_dir.clone());
 
     let mut manifest = AnimSheetManifest {
-        version: 1,
+        version: SCHEMA_VERSION,
+        gear_atlas: None,
+        gear: BTreeMap::new(),
         sheets: BTreeMap::new(),
     };
 
     if anim_root.is_dir() {
         let mut budget = ExtractionBudget {
-            bytes: 512 * 1024 * 1024,
-            pixels: 256 * 1024 * 1024,
-            crop_pixels: 256 * 1024 * 1024,
-            sprites: 16_384,
+            bytes: 1024 * 1024 * 1024,
+            pixels: 512 * 1024 * 1024,
+            crop_pixels: 512 * 1024 * 1024,
+            sprites: 32_768,
             ..Default::default()
         };
         for spec in ACTOR_SPECS {
@@ -1295,13 +2648,19 @@ fn extract_anim_sheets_with_hook(
                 Err(e) => return Err(e),
             }
         }
+        match extract_gear_atlas(&anim_root, &stage_dir, &gen_name, &mut budget) {
+            Ok((atlas_rel, gear_map)) => {
+                manifest.gear_atlas = atlas_rel;
+                manifest.gear = gear_map;
+            }
+            Err(KtexError::Malformed(_)) => {}
+            Err(e) => return Err(e),
+        }
     }
 
     before_publish(&stage_dir)?;
 
-    // Promote our staging directory to its immutable `gen-...` name only if sheets were staged;
-    // otherwise let `stage_guard` remove the empty `.tmp-gen-...` directory on drop.
-    let mut gen_guard = if manifest.sheets.is_empty() {
+    let mut gen_guard = if manifest.sheets.is_empty() && manifest.gear_atlas.is_none() {
         None
     } else {
         fs::rename(&stage_dir, &gen_dir)?;
@@ -1366,48 +2725,51 @@ mod tests {
         out
     }
 
-    /// Synthesizes a valid `BILD v6` with body symbol + optional snow symbol and hash table.
-    fn make_synthetic_bild(page_name: &str, include_snow: bool) -> Vec<u8> {
+    type TestPieceSpec = (u32, u32, f32, f32, f32, f32);
+    type TestAnimLayer<'a> = (&'a str, u32, &'a str, [f32; 6]);
+    type TestAnimClip<'a> = (&'a str, u8, f32, Vec<Vec<TestAnimLayer<'a>>>);
+
+    /// Synthesizes a `BILD v6` with arbitrary `(symbol_name, frame, dur, min_x, min_y, max_x, max_y)` pieces.
+    fn make_custom_bild(
+        page_name: &str,
+        pieces: &[(&str, u32, u32, f32, f32, f32, f32)],
+    ) -> Vec<u8> {
+        let mut grouped: BTreeMap<&str, Vec<TestPieceSpec>> = BTreeMap::new();
+        for &(sym, f, d, x0, y0, x1, y1) in pieces {
+            grouped.entry(sym).or_default().push((f, d, x0, y0, x1, y1));
+        }
+
         let mut out = Vec::new();
         out.extend_from_slice(b"BILD\x06\0\0\0");
-        let nsym = if include_snow { 2u32 } else { 1u32 };
-        out.extend_from_slice(&nsym.to_le_bytes());
-        out.extend_from_slice(&nsym.to_le_bytes()); // 1 frame per symbol
-        push_str(&mut out, "synthetic_actor");
+        out.extend_from_slice(&(grouped.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(pieces.len() as u32).to_le_bytes());
+        push_str(&mut out, "synthetic");
         out.extend_from_slice(&1u32.to_le_bytes());
         push_str(&mut out, page_name);
 
-        let body_hash = klei_hash("body");
-        out.extend_from_slice(&body_hash.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&1u32.to_le_bytes());
-        out.extend_from_slice(&[0u8; 16]);
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&6u32.to_le_bytes());
-
-        if include_snow {
-            let snow_hash = klei_hash("snow");
-            out.extend_from_slice(&snow_hash.to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&1u32.to_le_bytes());
-            out.extend_from_slice(&[0u8; 16]);
-            out.extend_from_slice(&6u32.to_le_bytes());
-            out.extend_from_slice(&6u32.to_le_bytes());
+        let mut all_verts = Vec::new();
+        for (&sym, sym_pieces) in &grouped {
+            out.extend_from_slice(&klei_hash(sym).to_le_bytes());
+            out.extend_from_slice(&(sym_pieces.len() as u32).to_le_bytes());
+            for &(f, d, x0, y0, x1, y1) in sym_pieces {
+                out.extend_from_slice(&f.to_le_bytes());
+                out.extend_from_slice(&d.to_le_bytes());
+                out.extend_from_slice(&[0u8; 16]);
+                let first = all_verts.len() as u32;
+                out.extend_from_slice(&first.to_le_bytes());
+                out.extend_from_slice(&6u32.to_le_bytes());
+                all_verts.extend_from_slice(&[
+                    (x0, y0, 0.0f32, 1.0f32),
+                    (x1, y0, 1.0, 1.0),
+                    (x1, y1, 1.0, 0.0),
+                    (x0, y0, 0.0, 1.0),
+                    (x1, y1, 1.0, 0.0),
+                    (x0, y1, 0.0, 0.0),
+                ]);
+            }
         }
-
-        let nverts = if include_snow { 12u32 } else { 6u32 };
-        out.extend_from_slice(&nverts.to_le_bytes());
-        let body_verts: [(f32, f32, f32, f32); 6] = [
-            (-30.0, -90.0, 0.0, 1.0),
-            (30.0, -90.0, 1.0, 1.0),
-            (30.0, 0.0, 1.0, 0.0),
-            (-30.0, -90.0, 0.0, 1.0),
-            (30.0, 0.0, 1.0, 0.0),
-            (-30.0, 0.0, 0.0, 0.0),
-        ];
-        for (x, y, u, v) in body_verts {
+        out.extend_from_slice(&(all_verts.len() as u32).to_le_bytes());
+        for (x, y, u, v) in all_verts {
             out.extend_from_slice(&x.to_le_bytes());
             out.extend_from_slice(&y.to_le_bytes());
             out.extend_from_slice(&0.0f32.to_le_bytes());
@@ -1415,76 +2777,80 @@ mod tests {
             out.extend_from_slice(&v.to_le_bytes());
             out.extend_from_slice(&0.0f32.to_le_bytes());
         }
-        if include_snow {
-            // Huge snow box far outside body that would bloat bounds if not skipped!
-            let snow_verts: [(f32, f32, f32, f32); 6] = [
-                (-120.0, -250.0, 0.0, 1.0),
-                (120.0, -250.0, 1.0, 1.0),
-                (120.0, -100.0, 1.0, 0.0),
-                (-120.0, -250.0, 0.0, 1.0),
-                (120.0, -100.0, 1.0, 0.0),
-                (-120.0, -100.0, 0.0, 0.0),
-            ];
-            for (x, y, u, v) in snow_verts {
-                out.extend_from_slice(&x.to_le_bytes());
-                out.extend_from_slice(&y.to_le_bytes());
-                out.extend_from_slice(&0.0f32.to_le_bytes());
-                out.extend_from_slice(&u.to_le_bytes());
-                out.extend_from_slice(&v.to_le_bytes());
-                out.extend_from_slice(&0.0f32.to_le_bytes());
-            }
-        }
-        // Hash table
-        out.extend_from_slice(&nsym.to_le_bytes());
-        out.extend_from_slice(&body_hash.to_le_bytes());
-        push_str(&mut out, "body");
-        if include_snow {
-            out.extend_from_slice(&klei_hash("snow").to_le_bytes());
-            push_str(&mut out, "snow");
+        out.extend_from_slice(&(grouped.len() as u32).to_le_bytes());
+        for &sym in grouped.keys() {
+            out.extend_from_slice(&klei_hash(sym).to_le_bytes());
+            push_str(&mut out, sym);
         }
         out
     }
 
-    /// Synthesizes a valid `ANIM v4` referencing `body` (and optional `snow`).
-    fn make_synthetic_anim(clips: &[(&str, u8, f32, usize)], include_snow: bool) -> Vec<u8> {
+    /// Synthesizes a valid `BILD v6` with torso/headbase/arm + optional snow symbol.
+    fn make_synthetic_bild(page_name: &str, include_snow: bool) -> Vec<u8> {
+        let mut pieces = vec![
+            ("torso", 0, 1, -30.0, -90.0, 30.0, 0.0),
+            ("headbase", 0, 1, -25.0, -160.0, 25.0, -90.0),
+            ("arm_lower", 0, 1, 20.0, -85.0, 50.0, -55.0),
+        ];
+        if include_snow {
+            pieces.push(("snow", 0, 1, -120.0, -250.0, 120.0, -100.0));
+        }
+        make_custom_bild(page_name, &pieces)
+    }
+
+    /// Synthesizes a valid `ANIM v4` with explicit `(symbol, frame, layer_name, transform)` layers.
+    fn make_custom_anim(clips: &[TestAnimClip<'_>]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"ANIM\x04\0\0\0");
         out.extend_from_slice(&[0u8; 12]);
         out.extend_from_slice(&(clips.len() as u32).to_le_bytes());
-        let body_hash = klei_hash("body");
-        let snow_hash = klei_hash("snow");
-        for &(cname, facing, fps, nframes) in clips {
+        for (cname, facing, fps, frames) in clips {
             push_str(&mut out, cname);
-            out.push(facing);
+            out.push(*facing);
             out.extend_from_slice(&0xCAFEBABEu32.to_le_bytes());
             out.extend_from_slice(&fps.to_le_bytes());
-            out.extend_from_slice(&(nframes as u32).to_le_bytes());
-            for fi in 0..nframes {
+            out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+            for layers in frames {
                 out.extend_from_slice(&[0u8; 16]);
                 out.extend_from_slice(&0u32.to_le_bytes());
-                let nlayers = if include_snow { 2u32 } else { 1u32 };
-                out.extend_from_slice(&nlayers.to_le_bytes());
-                if include_snow {
-                    out.extend_from_slice(&snow_hash.to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&snow_hash.to_le_bytes());
-                    for val in [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0] {
+                out.extend_from_slice(&(layers.len() as u32).to_le_bytes());
+                for &(sym, fr, lname, m) in layers {
+                    out.extend_from_slice(&klei_hash(sym).to_le_bytes());
+                    out.extend_from_slice(&fr.to_le_bytes());
+                    out.extend_from_slice(&klei_hash(lname).to_le_bytes());
+                    for val in m {
                         out.extend_from_slice(&val.to_le_bytes());
                     }
                     out.extend_from_slice(&0.0f32.to_le_bytes());
                 }
-                out.extend_from_slice(&body_hash.to_le_bytes());
-                out.extend_from_slice(&0u32.to_le_bytes());
-                out.extend_from_slice(&body_hash.to_le_bytes());
-                let tx = (fi as f32) * 3.0 - 6.0;
-                let ty = -((fi % 2) as f32) * 4.0;
-                for val in [1.0f32, 0.0, 0.0, 1.0, tx, ty] {
-                    out.extend_from_slice(&val.to_le_bytes());
-                }
-                out.extend_from_slice(&0.0f32.to_le_bytes());
             }
         }
         out
+    }
+
+    fn make_synthetic_anim(clips: &[(&str, u8, f32, usize)], include_snow: bool) -> Vec<u8> {
+        let mut built = Vec::new();
+        for &(cname, facing, fps, nframes) in clips {
+            let mut frames = Vec::new();
+            for fi in 0..nframes {
+                let tx = (fi as f32) * 3.0 - 6.0;
+                let ty = -((fi % 2) as f32) * 4.0;
+                let mut layers = Vec::new();
+                if include_snow {
+                    layers.push(("snow", 0, "snow", [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]));
+                }
+                layers.push(("swap_hat", 0, "HAT", [1.0, 0.0, 0.0, 1.0, tx, -120.0]));
+                layers.push(("headbase", 0, "head", [1.0, 0.0, 0.0, 1.0, tx, ty]));
+                layers.push(("swap_body", 0, "swap_body", [1.0, 0.0, 0.0, 1.0, tx, -45.0]));
+                layers.push(("torso", 0, "torso", [1.0, 0.0, 0.0, 1.0, tx, ty]));
+                layers.push(("arm_lower", 0, "ARM_normal", [1.0, 0.0, 0.0, 1.0, tx, ty]));
+                layers.push(("arm_lower", 0, "ARM_carry", [1.0, 0.0, 0.0, 1.0, tx + 20.0, ty - 20.0]));
+                layers.push(("swap_object", 1, "ARM_carry", [0.9, 0.1, -0.1, 0.9, 95.0, -100.0]));
+                frames.push(layers);
+            }
+            built.push((cname, facing, fps, frames));
+        }
+        make_custom_anim(&built)
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
@@ -1499,7 +2865,7 @@ mod tests {
     }
 
     #[test]
-    fn extracts_synthetic_multi_facing_sprite_sheet_and_manifest() {
+    fn extracts_synthetic_multi_facing_sprite_sheet_carry_sockets_and_gear() {
         let root = temp_dir("synth");
         let dst_data = root.join("dst_data");
         let anim_dir = dst_data.join("anim");
@@ -1550,23 +2916,71 @@ mod tests {
             &anim_dir.join("player_attacks.zip"),
             &[("anim.bin", &anim_atk)],
         );
+        // Add a weapon + hat + open-top hat to exercise GearAtlas packing too.
+        let hambat_bild = make_custom_bild(
+            "atlas-0.tex",
+            &[("swap_ham_bat", 0, 3, -40.0, -180.0, 80.0, 60.0)],
+        );
+        let flowerhat_bild = make_custom_bild(
+            "atlas-0.tex",
+            &[
+                ("swap_hat", 0, 1, -100.0, -200.0, 100.0, -20.0),
+                ("swap_hat", 1, 1, -90.0, -200.0, 90.0, -20.0),
+            ],
+        );
+        write_zip(
+            &anim_dir.join("swap_ham_bat.zip"),
+            &[("build.bin", &hambat_bild), ("atlas-0.tex", &ktex)],
+        );
+        write_zip(
+            &anim_dir.join("hat_flower.zip"),
+            &[("build.bin", &flowerhat_bild), ("atlas-0.tex", &ktex)],
+        );
 
         let manifest = extract_anim_sheets(&dst_data, &out_dir).expect("extraction succeeds");
-        assert_eq!(manifest.version, 1);
+        assert_eq!(manifest.version, SCHEMA_VERSION);
         let wilson = manifest.sheets.get("wilson").expect("wilson sheet present");
         let sf = wilson.sheet_file.as_deref().expect("sheet_file set");
         assert!(sf.starts_with("gen-") && sf.ends_with("/wilson.png"));
         assert_eq!(wilson.path, format!("anim_sheets/{sf}"));
-        assert_eq!(wilson.frame_w, 128);
-        assert_eq!(wilson.frame_h, 128);
+        let cs = wilson.carry_sheet.as_deref().expect("carry_sheet set");
+        assert!(cs.starts_with("gen-") && cs.ends_with("/wilson_carry.png"));
+        assert!(out_dir.join("anim_sheets").join(cs).is_file());
+        assert_eq!(wilson.frame_w, 184);
+        assert_eq!(wilson.frame_h, 184);
         assert_eq!(wilson.facings, vec!["down", "side", "up"]);
-        assert_eq!(wilson.total_frames, 60);
-        // Standing foot bottom must sit cleanly near bottom margin (>= 0.90) so feet never clip.
-        assert!(
-            wilson.anchor_y >= 0.90 && wilson.anchor_y <= 0.99,
-            "unexpected anchor_y {}",
-            wilson.anchor_y
-        );
+        // 3*4 (idle_loop) + 3*10 (run_loop capped at MAX_FRAMES_PER_CLIP=10) + 3*6 (atk) + 2 (0xFF corpse deduped) = 62
+        assert_eq!(wilson.total_frames, 62);
+        assert!(wilson.fit.is_some());
+        let sockets = wilson.sockets.as_ref().expect("wilson sockets present");
+        assert_eq!(sockets.len(), wilson.total_frames as usize);
+        let s0 = &sockets[0];
+        assert!(!s0.swap_hat.unwrap().behind);
+        assert!(!s0.swap_body.unwrap().behind);
+        assert!(s0.swap_object.unwrap().behind);
+        assert_eq!(s0.swap_object.unwrap().frame, 1);
+
+        // Verify canonical aliases + looping/orig_frames metadata
+        let down_clips = wilson.clips.get("down").unwrap();
+        assert_eq!(down_clips.get("idle"), down_clips.get("idle_loop"));
+        assert_eq!(down_clips.get("run"), down_clips.get("run_loop"));
+        assert_eq!(down_clips.get("run_loop").unwrap().orig_frames, 12);
+        assert!(down_clips.get("run_loop").unwrap().looping);
+        assert!(!down_clips.get("atk").unwrap().looping);
+
+        // Verify GearAtlas output
+        let gear_atlas_rel = manifest.gear_atlas.as_deref().expect("gear_atlas set");
+        assert!(gear_atlas_rel.ends_with("/gear_atlas.png"));
+        assert!(out_dir.join("anim_sheets").join(gear_atlas_rel).is_file());
+        let hambat = manifest.gear.get("hambat").expect("hambat gear present");
+        assert_eq!(hambat.slot, "hands");
+        assert!(!hambat.open_top);
+        assert_eq!(hambat.frames.len(), 3); // duration=3 expanded to indices 0,1,2
+        assert_eq!(hambat.frames[0].bbox, [-40.0, -180.0, 80.0, 60.0]);
+        let flowerhat = manifest.gear.get("flowerhat").expect("flowerhat gear present");
+        assert_eq!(flowerhat.slot, "head");
+        assert!(flowerhat.open_top);
+        assert_eq!(flowerhat.frames.len(), 2);
 
         let png_bytes = std::fs::read(out_dir.join(&wilson.path)).unwrap();
         let decoder = png::Decoder::new(Cursor::new(png_bytes));
@@ -1594,6 +3008,198 @@ mod tests {
     }
 
     #[test]
+    fn compute_shared_fit_uses_origin_y_ground_pivot_and_150px_world_height() {
+        // Pose extending from head y=-300 to perspective ground base y=+100 (400px tall, ground at y=0).
+        let poses = vec![vec![
+            Vertex { x: -100.0, y: -300.0, u: 0.0, v: 0.0, page: 0 },
+            Vertex { x: 100.0, y: -300.0, u: 1.0, v: 0.0, page: 0 },
+            Vertex { x: 100.0, y: 100.0, u: 1.0, v: 1.0, page: 0 },
+        ]];
+        let fit = compute_shared_fit(&poses, 128, 128).unwrap();
+        // avail_h = 120, span_y = 400 -> scale = 0.30
+        assert!((fit.scale - 0.30).abs() < 1e-4, "scale={}", fit.scale);
+        // origin_y = (128 - 4) - 100 * 0.30 = 94.0 -> anchor_y = 94.0 / 128.0 = 0.734375 (NOT clamped to 0.88!)
+        assert!((fit.origin_y - 94.0).abs() < 1e-3, "origin_y={}", fit.origin_y);
+        assert!(
+            (fit.anchor_y - (94.0 / 128.0)).abs() < 1e-4,
+            "anchor_y={}",
+            fit.anchor_y
+        );
+        // anchor_x = origin_x / 128 = 0.5
+        assert!((fit.anchor_x - 0.5).abs() < 1e-4, "anchor_x={}", fit.anchor_x);
+
+        // Native DST world_height formula: (frame_h / (scale * 150.0)) * transform_scale
+        let wh_1x = compute_world_height(fit, 1.0);
+        let expected_1x = (128.0 / (0.30 * KLEI_ANIM_PX_PER_WORLD_UNIT) * 1000.0).round() / 1000.0;
+        assert_eq!(wh_1x, expected_1x);
+        let wh_rook = compute_world_height(fit, 0.66);
+        let expected_rook =
+            ((128.0 / (0.30 * KLEI_ANIM_PX_PER_WORLD_UNIT)) * 0.66 * 1000.0).round() / 1000.0;
+        assert_eq!(wh_rook, expected_rook);
+    }
+
+    #[test]
+    fn compute_shared_fit_keeps_anchor_exact_even_for_extreme_poses() {
+        // Extreme hovering pose entirely above ground (`y in [-300, -120]`) AND shifted off-center (`x in [200, 320]`):
+        // raw `origin_y / frame_h > 1.0` and `origin_x / frame_w < 0.0` (both outside old clamps).
+        let hovering = vec![vec![
+            Vertex { x: 200.0, y: -300.0, u: 0.0, v: 0.0, page: 0 },
+            Vertex { x: 320.0, y: -300.0, u: 1.0, v: 0.0, page: 0 },
+            Vertex { x: 320.0, y: -120.0, u: 1.0, v: 1.0, page: 0 },
+        ]];
+        let fit_hover = compute_shared_fit(&hovering, 128, 128).unwrap();
+        assert!(fit_hover.anchor_y > 0.98, "expected hover anchor_y > 0.98, got {}", fit_hover.anchor_y);
+        assert!((fit_hover.anchor_x - fit_hover.origin_x / 128.0).abs() < 1e-5);
+        assert!((fit_hover.anchor_y - fit_hover.origin_y / 128.0).abs() < 1e-5);
+
+        // Extreme submerged pose (`y in [50, 250]`): raw `origin_y / frame_h < 0.45`.
+        let submerged = vec![vec![
+            Vertex { x: -40.0, y: 50.0, u: 0.0, v: 0.0, page: 0 },
+            Vertex { x: 40.0, y: 50.0, u: 1.0, v: 0.0, page: 0 },
+            Vertex { x: 40.0, y: 250.0, u: 1.0, v: 1.0, page: 0 },
+        ]];
+        let fit_sub = compute_shared_fit(&submerged, 128, 128).unwrap();
+        assert!(fit_sub.anchor_y < 0.45, "expected submerged anchor_y < 0.45, got {}", fit_sub.anchor_y);
+        assert!((fit_sub.anchor_x - fit_sub.origin_x / 128.0).abs() < 1e-5);
+        assert!((fit_sub.anchor_y - fit_sub.origin_y / 128.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rasterize_gear_piece_skips_out_of_range_frames_and_enforces_pixel_budget() {
+        let bild_bytes = make_custom_bild(
+            "atlas-0.tex",
+            &[
+                ("swap_hat", 0, 1, -100.0, -100.0, 100.0, 100.0), // 90x90 = 8100 px
+                ("swap_hat", 1, 0, -100.0, -100.0, 100.0, 100.0), // duration == 0 -> empty range
+                ("swap_hat", 64, 2, -100.0, -100.0, 100.0, 100.0), // start >= 64 -> skipped
+            ],
+        );
+        let build = parse_build_v6(&bild_bytes).unwrap();
+        let tex = decode_ktex(&make_synthetic_ktex([200, 150, 90, 255]), 0).unwrap();
+        let textures = [tex];
+
+        // Out-of-range (>= 64) and zero-duration pieces must skip without spending any pixel budget.
+        let mut budget = 10_000u64;
+        assert!(rasterize_gear_piece(&build, &build.pieces[1], &textures, &mut budget)
+            .unwrap()
+            .is_none());
+        assert!(rasterize_gear_piece(&build, &build.pieces[2], &textures, &mut budget)
+            .unwrap()
+            .is_none());
+        assert_eq!(budget, 10_000);
+
+        // In-range piece consumes its exact rasterized pixels.
+        let first = rasterize_gear_piece(&build, &build.pieces[0], &textures, &mut budget)
+            .unwrap()
+            .expect("first piece fits in 10_000 px budget");
+        assert_eq!(budget, 10_000 - u64::from(first.width) * u64::from(first.height));
+
+        // Second allocation exceeding remaining budget skips safely before allocating.
+        let before = budget;
+        assert!(rasterize_gear_piece(&build, &build.pieces[0], &textures, &mut budget)
+            .unwrap()
+            .is_none());
+        assert_eq!(budget, before);
+    }
+
+    #[test]
+    fn parses_layer_name_hash_and_computes_front_to_back_behind_flags() {
+        let anim_bytes = make_custom_anim(&[(
+            "test_clip",
+            0x08,
+            30.0,
+            vec![vec![
+                ("swap_hat", 2, "HAT", [1.0, 0.0, 0.0, 1.0, 5.0, -140.0]),
+                ("headbase", 0, "head", [1.0, 0.0, 0.0, 1.0, 0.0, -120.0]),
+                ("torso", 0, "torso", [1.0, 0.0, 0.0, 1.0, 0.0, -45.0]),
+                ("swap_body_tall", 3, "swap_body_tall", [1.0, 0.0, 0.0, 1.0, 1.0, -44.0]),
+                ("swap_object", 5, "ARM_carry", [0.5, -0.5, 0.5, 0.5, 80.0, -90.0]),
+            ]],
+        )]);
+        let clips = parse_anim_v4(&anim_bytes).unwrap();
+        assert_eq!(clips.len(), 1);
+        let layers = &clips[0].frames[0];
+        assert_eq!(layers[0].layer_name_hash, H_LAYER_HAT);
+        assert_eq!(layers[4].layer_name_hash, H_LAYER_ARM_CARRY);
+
+        // Visibility filter hides HAT on both base & carry, hides ARM_carry on base idle, shows on carry.
+        assert!(should_hide_layer(&layers[0], LayerFilter::WilsonBase { show_carry_arm: false }));
+        assert!(should_hide_layer(&layers[0], LayerFilter::WilsonCarry));
+        assert!(should_hide_layer(&layers[4], LayerFilter::WilsonBase { show_carry_arm: false }));
+        assert!(!should_hide_layer(&layers[4], LayerFilter::WilsonBase { show_carry_arm: true }));
+        assert!(!should_hide_layer(&layers[4], LayerFilter::WilsonCarry));
+
+        // Socket extraction captures swap_hat (in front of headbase), swap_body_tall fallback (behind torso), swap_object (behind torso).
+        let sock = extract_frame_sockets(layers);
+        let hat = sock.swap_hat.unwrap();
+        assert_eq!(hat.frame, 2);
+        assert!(!hat.behind);
+        let body = sock.swap_body.unwrap();
+        assert_eq!(body.frame, 3);
+        assert!(body.behind);
+        let obj = sock.swap_object.unwrap();
+        assert_eq!(obj.frame, 5);
+        assert!(obj.behind);
+        assert_eq!(obj.m, [0.5, -0.5, 0.5, 0.5, 80.0, -90.0]);
+    }
+
+    #[test]
+    fn gear_atlas_shelf_packer_respects_gutter_and_serializes_cleanly() {
+        let dims = vec![(100, 120), (80, 120), (60, 50), (2000, 100)];
+        let (aw, ah, rects) = shelf_pack_rects(&dims, 2048, GEAR_GUTTER_PX);
+        assert!(aw <= 2048 && ah <= 2048);
+        let placed: Vec<PackedRect> = rects.into_iter().map(Option::unwrap).collect();
+        // Verify no two placed rects overlap (including 2px gutter clearance!).
+        for i in 0..placed.len() {
+            for j in (i + 1)..placed.len() {
+                let a = placed[i];
+                let b = placed[j];
+                let sep_x = a.x + a.w + GEAR_GUTTER_PX <= b.x || b.x + b.w + GEAR_GUTTER_PX <= a.x;
+                let sep_y = a.y + a.h + GEAR_GUTTER_PX <= b.y || b.y + b.h + GEAR_GUTTER_PX <= a.y;
+                assert!(sep_x || sep_y, "rects overlapped or violated gutter: {a:?} vs {b:?}");
+            }
+        }
+
+        // Verify GearEntry serialization omits `open_top` when false and includes it when true.
+        let closed = GearEntry {
+            slot: "head".into(),
+            open_top: false,
+            frames: vec![GearFrameEntry {
+                uv: [0.0, 0.0, 0.5, 0.5],
+                bbox: [-50.0, -100.0, 50.0, 0.0],
+            }],
+        };
+        let open = GearEntry {
+            open_top: true,
+            ..closed.clone()
+        };
+        let s_closed = serde_json::to_string(&closed).unwrap();
+        let s_open = serde_json::to_string(&open).unwrap();
+        assert!(!s_closed.contains("open_top"));
+        assert!(s_open.contains("\"open_top\":true"));
+        assert_eq!(serde_json::from_str::<GearEntry>(&s_closed).unwrap(), closed);
+        assert_eq!(serde_json::from_str::<GearEntry>(&s_open).unwrap(), open);
+    }
+
+    #[test]
+    fn choose_cell_size_maximizes_sharpness_within_4096_atlas() {
+        assert_eq!(choose_cell_size(256, 2), 256);
+        assert_eq!(choose_cell_size(256, 256), 256);
+        // 270 frames (bearger): 256 fits 256, 240 fits 17*17=289 inside 4080x4080.
+        assert_eq!(choose_cell_size(256, 270), 240);
+        // 482 frames (minotaur/rook): 184 fits 22*22=484 inside 4048x4048.
+        assert_eq!(choose_cell_size(256, 482), 184);
+        // 451 frames (wilson): 184 fits 22*21=462 inside 4048x3864.
+        assert_eq!(choose_cell_size(184, 451), 184);
+        for &(pref, count) in &[(256, 2), (256, 270), (256, 482), (184, 451), (256, 1200)] {
+            let sz = choose_cell_size(pref, count);
+            let cols = (MAX_SHEET_WIDTH / sz).max(1);
+            let rows = count.div_ceil(cols);
+            assert!(cols * sz <= MAX_SHEET_WIDTH && rows * sz <= MAX_SHEET_HEIGHT);
+        }
+    }
+
+    #[test]
     fn hides_winter_snow_symbols_and_tones_ruins_magenta() {
         let mut names = HashMap::new();
         names.insert(klei_hash("snow"), "snow".to_owned());
@@ -1604,7 +3210,6 @@ mod tests {
 
         let mut px = [255u8, 10, 210, 255, 110, 105, 100, 255];
         tone_ruins_magenta_pixels(&mut px);
-        // Hot magenta neutralized to muted stone-amethyst; neutral grey stone untouched.
         assert!(px[0] < 160 && px[2] < 180, "expected toned magenta, got {:?}", &px[0..4]);
         assert_eq!(&px[4..8], &[110, 105, 100, 255]);
     }
@@ -1617,7 +3222,10 @@ mod tests {
         std::fs::create_dir_all(&dst_data).unwrap();
 
         let manifest = extract_anim_sheets(&dst_data, &out_dir).expect("empty ok");
+        assert_eq!(manifest.version, SCHEMA_VERSION);
         assert!(manifest.sheets.is_empty());
+        assert!(manifest.gear.is_empty());
+        assert!(manifest.gear_atlas.is_none());
         assert!(out_dir.join("anim_sheets/index.json").is_file());
 
         let _ = std::fs::remove_dir_all(&root);
@@ -1664,7 +3272,6 @@ mod tests {
         let first_index_bytes = fs::read(out_dir.join("anim_sheets/index.json")).unwrap();
         let first_png_bytes = fs::read(&first_png_path).unwrap();
 
-        // Fail mid-extraction AFTER staging wilson.png inside `.tmp-gen-*` and BEFORE publishing `index.json`.
         let mut saw_staged_png = false;
         let mid_err = extract_anim_sheets_with_hook(&dst_data, &out_dir, |stage_dir| {
             let staged_png = stage_dir.join("wilson.png");
@@ -1673,17 +3280,20 @@ mod tests {
                     .file_name()
                     .and_then(|n| n.to_str())
                     .is_some_and(|n| n.starts_with(".tmp-gen-"));
-            Err(KtexError::Io(std::io::Error::other("injected mid-staging failure")))
+            Err(KtexError::Io(std::io::Error::other(
+                "injected mid-staging failure",
+            )))
         });
         assert!(mid_err.is_err());
-        assert!(saw_staged_png, "expected staged .tmp-gen-*/wilson.png before failure");
-        // Prior manifest and prior generation PNG remain byte-for-byte intact.
+        assert!(
+            saw_staged_png,
+            "expected staged .tmp-gen-*/wilson.png before failure"
+        );
         assert_eq!(
             fs::read(out_dir.join("anim_sheets/index.json")).unwrap(),
             first_index_bytes
         );
         assert_eq!(fs::read(&first_png_path).unwrap(), first_png_bytes);
-        // Failed `.tmp-gen-*` staging directory was cleaned up by RAII guard.
         let tmp_dirs: Vec<_> = fs::read_dir(out_dir.join("anim_sheets"))
             .unwrap()
             .flatten()
@@ -1691,19 +3301,20 @@ mod tests {
             .collect();
         assert!(tmp_dirs.is_empty(), "leaked staging dirs: {tmp_dirs:?}");
 
-        // Clean second extraction publishes a new `gen-*` and retains the previous `gen-*` non-destructively!
         let second = extract_anim_sheets(&dst_data, &out_dir).expect("second extract ok");
         let second_entry = second.sheets.get("wilson").expect("wilson present");
         assert_ne!(first_entry.path, second_entry.path);
         assert!(out_dir.join(&second_entry.path).is_file());
-        assert!(first_png_path.is_file(), "prior generation must be retained for concurrent readers");
+        assert!(
+            first_png_path.is_file(),
+            "prior generation must be retained for concurrent readers"
+        );
 
-        let _ = fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
     fn high_layer_and_piece_counts_respect_o1_index_and_lookup_budget() {
-        // Build with 256 symbols × 32 pieces = 8,192 pieces (the BILD ceiling) — lookup must be O(log k).
         let mut pieces = Vec::new();
         let mut pieces_by_symbol: HashMap<u32, Vec<usize>> = HashMap::new();
         for sym in 0..256u32 {
@@ -1711,7 +3322,7 @@ mod tests {
                 let idx = pieces.len();
                 pieces.push(Piece {
                     symbol: sym,
-                    frames: (f * 2)..(f * 2 + 1), // interior gaps at odd frame indices
+                    frames: (f * 2)..(f * 2 + 1),
                     vertices: 0..0,
                 });
                 pieces_by_symbol.entry(sym).or_default().push(idx);
@@ -1725,24 +3336,24 @@ mod tests {
             symbol_names: HashMap::new(),
         };
 
-        // 1,000 layers hitting interior gaps & trailing frames terminate cleanly within budget.
         let ok_layers: Vec<Layer> = (0..1000u32)
             .map(|i| Layer {
                 symbol: i % 256,
-                frame: (i % 66),
+                frame: i % 66,
+                layer_name_hash: 0,
                 transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             })
             .collect();
-        assert!(transform_pose(&build, &ok_layers).is_ok());
+        assert!(transform_pose(&build, &ok_layers, LayerFilter::None).is_ok());
 
-        // Pathological layer count exceeding MAX_LOOKUP_STEPS_PER_POSE fails fast even with 0 vertices!
         let huge_layers: Vec<Layer> = (0..4096u32)
             .map(|i| Layer {
                 symbol: i % 256,
                 frame: 1,
+                layer_name_hash: 0,
                 transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             })
             .collect();
-        assert!(transform_pose(&build, &huge_layers).is_err());
+        assert!(transform_pose(&build, &huge_layers, LayerFilter::None).is_err());
     }
 }

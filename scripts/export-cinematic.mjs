@@ -39,6 +39,7 @@ Usage:
     [--rig <preset-or-rig.json>] \\
     [--hud full|clean|hidden] [--minimap on|off] \\
     [--rings on|off] [--damage-numbers on|off] \\
+    [--lighting dst|bright] \\
     [--crf <n>] [--viewer-bin <path>] [--chrome-bin <path>] [--ffmpeg-bin <path>] \\
     [--url <http://127.0.0.1:port>] \\
     [--dry-run] [--self-test]
@@ -70,6 +71,7 @@ export function parseArgs(argv) {
     minimap: false,
     rings: false,
     damageNumbers: true,
+    lighting: 'dst',
     crf: null,
     viewerBin: null,
     chromeBin: null,
@@ -130,6 +132,9 @@ export function parseArgs(argv) {
       case '--damage-numbers':
         opts.damageNumbers = parseBoolFlag(next(), '--damage-numbers');
         break;
+      case '--lighting':
+        opts.lighting = next().toLowerCase();
+        break;
       case '--crf':
         opts.crf = Number.parseInt(next(), 10);
         break;
@@ -158,6 +163,9 @@ export function parseArgs(argv) {
 
   if (!['full', 'clean', 'hidden'].includes(opts.hud)) {
     throw new Error(`Invalid --hud value "${opts.hud}" (expected full|clean|hidden)`);
+  }
+  if (!['dst', 'bright'].includes(opts.lighting)) {
+    throw new Error(`Invalid --lighting value "${opts.lighting}" (expected dst|bright)`);
   }
   if (!Number.isInteger(opts.width) || opts.width < 64 || opts.width > 7680 || opts.width % 2 !== 0) {
     throw new Error(`Invalid --width ${opts.width} (expected even integer in 64..7680)`);
@@ -723,6 +731,7 @@ async function main() {
     minimap: opts.minimap,
     rings: opts.rings,
     damageNumbers: opts.damageNumbers,
+    lighting: opts.lighting,
     rig: rigSpec?.kind === 'preset' ? rigSpec.value : rigSpec?.path ?? null,
     viewerBin,
     chromeBin,
@@ -816,7 +825,7 @@ async function main() {
     // Observe loadDone eagerly so a failing Page.navigate never strands an unhandled rejection.
     loadDone.catch(() => {});
     await Promise.all([
-      cdp.send('Page.navigate', { url: `${baseUrl}/cinematic?export=1` }, 30_000, signal),
+      cdp.send('Page.navigate', { url: `${baseUrl}/cinematic?export=1&lighting=${encodeURIComponent(opts.lighting)}` }, 30_000, signal),
       loadDone,
     ]);
 
@@ -835,6 +844,7 @@ async function main() {
           tacticalRings: opts.rings,
           damageNumbers: opts.damageNumbers,
         })});
+        window.__dstCine.setLighting?.(${JSON.stringify(opts.lighting)});
         return true;
       })()`,
       true,

@@ -276,6 +276,7 @@
     <label class="toggle"><input type="checkbox" id="optTopology">Topology</label>
     <label class="toggle"><input type="checkbox" id="optTrails">Trails</label>
     <label class="toggle"><input type="checkbox" id="optFullbright">Viewer Fullbright (N)</label>
+    <button class="btn active" id="btnLighting" title="Toggle True DST Darkness vs Bright tactical view (L)">Light: DST Dark</button>
     <button class="btn" id="btnFit" title="Fit world / arena (F)">Fit (F)</button>
     <button class="btn warn" id="btnJumpDiv" style="display:none">Jump 1st Div</button>
   </div>
@@ -483,6 +484,7 @@
     lastRaf: 0,
     accumSec: 0,
     mode: 'world', // world | split | ghost
+    lightingMode: (new URLSearchParams(location.search).get('lighting') || 'dst').toLowerCase() === 'bright' ? 'bright' : 'dst',
     selectedGuid: null,
     hoveredEntity: null,
     cam: { x: 0, z: 0, scale: 16 },
@@ -1545,6 +1547,168 @@
     ctx.restore();
   }
 
+  const CAVE_TURF_IDS = new Set([13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 45, 46]);
+  function isCaveTerrain(tr, meta) {
+    if ((tr?.shard || meta?.shard || state.meta?.meta?.shard) === 'caves') return true;
+    if (!tr || !Array.isArray(tr.tiles) || tr.tiles.length === 0) return false;
+    if (tr._hasCaveTurf === undefined) {
+      let caveCount = 0;
+      const step = Math.max(1, Math.floor(tr.tiles.length / 4096));
+      for (let i = 0; i < tr.tiles.length; i += step) {
+        if (CAVE_TURF_IDS.has(tr.tiles[i])) {
+          caveCount++;
+          if (caveCount >= 4) break;
+        }
+      }
+      tr._hasCaveTurf = caveCount >= 4;
+    }
+    return tr._hasCaveTurf;
+  }
+
+  function playerLightCutout(p, rl, side) {
+    if (!hasFinitePos(p)) return null;
+    let equipRadius = 0;
+    const equip = Array.isArray(p.equip) ? p.equip : [];
+    for (const item of equip) {
+      if (!item || !item.prefab) continue;
+      if (typeof item.pct === 'number' && item.pct <= 0) continue;
+      const name = String(item.prefab).toLowerCase();
+      if (name === 'lantern') equipRadius = Math.max(equipRadius, 6.5);
+      else if (name === 'minerhat') equipRadius = Math.max(equipRadius, 6.0);
+      else if (name === 'torch') equipRadius = Math.max(equipRadius, 4.5);
+      else if (name === 'lighter') equipRadius = Math.max(equipRadius, 3.2);
+      else if (name === 'yellowamulet' || name === 'yellowstaff') equipRadius = Math.max(equipRadius, 5.0);
+    }
+    if (equipRadius > 0) {
+      return { x: p.pos.x, z: p.pos.z, radius: equipRadius, alpha: 1.0 };
+    }
+    const lightLevel = side?.light_val ?? p.light_level ?? p.light_val ?? 0;
+    const inLight = rl?.in_light ?? side?.in_light ?? p.in_light;
+    if (lightLevel > 0.08 || inLight) {
+      return { x: p.pos.x, z: p.pos.z, radius: 1.8, alpha: 0.78 };
+    }
+    return { x: p.pos.x, z: p.pos.z, radius: 0.6, alpha: 0.55 };
+  }
+
+  function entityLightRadius(ent) {
+    if (!ent || !ent.prefab) return 0;
+    if (typeof ent.light_radius === 'number' && Number.isFinite(ent.light_radius)) {
+      return ent.light_radius > 0.05 ? ent.light_radius : 0;
+    }
+    const name = String(ent.prefab).toLowerCase();
+    const anim = String(ent.anim || '').toLowerCase();
+    const sg = String(ent.sg_state || '').toLowerCase();
+    const stateStr = `${anim} ${sg}`;
+    const tags = Array.isArray(ent.tags) ? ent.tags : [];
+
+    // Fuel-based lights: never illuminate extinguished/unlit campfires, firepits, lanterns, or torches.
+    const isFireStructure = name === 'campfire' || name === 'firepit' || name === 'coldfire' || name === 'coldfirepit';
+    const isGroundLightItem = name === 'lantern' || name === 'torch';
+    if (isFireStructure || isGroundLightItem) {
+      if (ent.pct === 0 || ent.fuel === 0) return 0;
+      if (/(empty|idle_empty|burnt|off|extinguished|unlit|dead|stump|ash)/.test(stateStr) || tags.includes('burnt')) {
+        return 0;
+      }
+      const hasPositiveLit = /(fire|burn|level|lit|_on\b|\bon\b)/.test(stateStr)
+        || tags.includes('fire')
+        || tags.includes('lightsource');
+      if (!hasPositiveLit) return 0;
+      return isFireStructure ? 6.5 : 4.5;
+    }
+
+    // Naturally glowing world entities (unless picked/burnt).
+    if (/(picked|burnt|stump|empty|dead)/.test(stateStr) || tags.includes('burnt')) return 0;
+    if (name === 'flower_cave') return 3.2;
+    if (name === 'flower_cave_double') return 4.0;
+    if (name === 'flower_cave_triple') return 4.8;
+    if (name === 'ancient_altar' || name === 'ancient_altar_broken') return 3.5;
+    if (name.startsWith('mushtree_')) return 2.2;
+    if (name === 'fireflies') return 2.5;
+    return 0;
+  }
+
+  function drawDstDarknessOverlay(canvas, ctx, w, h, frame, tr, rl, side, isCaves, phaseName) {
+    const isPitchDark = isCaves || phaseName === 'night';
+    const isDusk = !isPitchDark && phaseName === 'dusk';
+    if (!isPitchDark && !isDusk) return 0;
+
+    const darknessAlpha = isPitchDark ? 0.94 : 0.35;
+    if (!state.lightCanvas) state.lightCanvas = document.createElement('canvas');
+    const lc = state.lightCanvas;
+    if (lc.width !== w || lc.height !== h) {
+      lc.width = w;
+      lc.height = h;
+    }
+    const lctx = lc.getContext('2d');
+    lctx.globalCompositeOperation = 'source-over';
+    lctx.clearRect(0, 0, w, h);
+    lctx.fillStyle = isPitchDark
+      ? `rgba(2, 3, 7, ${darknessAlpha})`
+      : `rgba(26, 14, 8, ${darknessAlpha})`;
+    lctx.fillRect(0, 0, w, h);
+
+    lctx.globalCompositeOperation = 'destination-out';
+    const allLights = [];
+    const recordedLightGuids = new Set();
+    const recordedLights = Array.isArray(frame.lights) ? frame.lights : [];
+    for (const l of recordedLights) {
+      if (l.guid != null) recordedLightGuids.add(l.guid);
+      if (typeof l.radius === 'number' && Number.isFinite(l.radius) && l.radius > 0.05
+          && typeof l.x === 'number' && Number.isFinite(l.x)
+          && typeof l.z === 'number' && Number.isFinite(l.z)) {
+        allLights.push({ x: l.x, z: l.z, radius: l.radius, alpha: 1.0 });
+      }
+    }
+    if (tr && tr.static_lights) {
+      for (const sl of tr.static_lights) {
+        if (typeof sl.radius === 'number' && Number.isFinite(sl.radius) && sl.radius > 0.05
+            && typeof sl.x === 'number' && Number.isFinite(sl.x)
+            && typeof sl.z === 'number' && Number.isFinite(sl.z)) {
+          allLights.push({ x: sl.x, z: sl.z, radius: sl.radius, alpha: 1.0 });
+        }
+      }
+    }
+    for (const ent of (frame.entities || [])) {
+      if (!hasFinitePos(ent)) continue;
+      if (ent.guid != null && recordedLightGuids.has(ent.guid)) continue;
+      const r = entityLightRadius(ent);
+      if (r > 0.05) {
+        allLights.push({ x: ent.pos.x, z: ent.pos.z, radius: r, alpha: 1.0 });
+      }
+    }
+    const pLight = playerLightCutout(frame.player, rl, side);
+    if (pLight) allLights.push(pLight);
+
+    for (const l of allLights) {
+      const [sx, sy] = worldToScreen(canvas, l.x, l.z);
+      const sr = Math.max(4, l.radius * state.cam.scale);
+      if (sx + sr < 0 || sx - sr > w || sy + sr < 0 || sy - sr > h) continue;
+      const a = Math.max(0, Math.min(1, l.alpha ?? 1.0));
+      const grad = lctx.createRadialGradient(sx, sy, 0, sx, sy, sr);
+      grad.addColorStop(0, `rgba(0, 0, 0, ${a})`);
+      grad.addColorStop(0.45, `rgba(0, 0, 0, ${(a * 0.94).toFixed(3)})`);
+      grad.addColorStop(0.75, `rgba(0, 0, 0, ${(a * 0.52).toFixed(3)})`);
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      lctx.fillStyle = grad;
+      lctx.beginPath();
+      lctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      lctx.fill();
+    }
+
+    lctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(lc, 0, 0);
+    return darknessAlpha;
+  }
+
+  function updateLightingUi() {
+    const btn = $('btnLighting');
+    if (btn) {
+      const isDst = state.lightingMode === 'dst';
+      btn.textContent = isDst ? 'Light: DST Dark' : 'Light: Bright';
+      btn.classList.toggle('active', isDst);
+    }
+  }
+
   function drawWorldPane(canvas, ctx, frame, ghostFrame, isDiffPane, cumulativeTileDeltas) {
     const w = canvas.width, h = canvas.height;
     ctx.fillStyle = '#07090e';
@@ -1738,12 +1902,13 @@
     const rl=action(frame,side);
     const showSlots = $('optSlots')?.checked;
     const player=hasFinitePos(frame.player)?worldToScreen(canvas,frame.player.pos.x,frame.player.pos.z):null;
-    const isCavesShard = (meta?.shard || state.meta?.meta?.shard) === 'caves';
+    const isCavesShard = isCaveTerrain(tr, meta);
     const phaseName = frame.world_env?.phase || 'day';
+    const useDstDark = state.lightingMode === 'dst';
 
-    // Layer 2: Purely subtractive ambient darkness mask (lack of light darkens; light never blows out).
+    // Layer 2 (bright mode only): legacy subtle ambient darkness mask behind entities.
     let ambientDark = 0;
-    if (showLights && !$('optFullbright').checked) {
+    if (!useDstDark && showLights && !$('optFullbright').checked) {
       if (phaseName === 'night') ambientDark = 0.58;
       else if (phaseName === 'dusk') ambientDark = isCavesShard ? 0.40 : 0.24;
       else if (isCavesShard) ambientDark = 0.26;
@@ -1789,7 +1954,7 @@
     }
 
     if ($('optTrails').checked) trails(canvas,ctx,isDiffPane);
-    if (ambientDark > 0 && frame.player && !(rl?.in_light ?? frame.player.in_light) && !$('optFullbright').checked) {
+    if (!useDstDark && ambientDark > 0 && frame.player && !(rl?.in_light ?? frame.player.in_light) && !$('optFullbright').checked) {
       const vignette=ctx.createRadialGradient(w/2,h/2,0,w/2,h/2,Math.hypot(w,h)/2);
       vignette.addColorStop(.60,'#7e000000'); vignette.addColorStop(1,'#9c142448');
       ctx.fillStyle=vignette; ctx.fillRect(0,0,w,h);
@@ -2006,6 +2171,18 @@
       ctx.stroke();
 
       drawLabel(p, px, py, pVisR, 'player');
+    }
+
+    // Layer 3c (DST Dark mode): True pitch-black DST darkness overlay over map & entities.
+    if (useDstDark && showLights && !$('optFullbright').checked) {
+      const dstDark = drawDstDarknessOverlay(canvas, ctx, w, h, frame, tr, rl, side, isCavesShard, phaseName);
+      if (dstDark > 0.5 && frame.player && !(rl?.in_light ?? frame.player.in_light)) {
+        const vignette = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, Math.hypot(w, h) / 2);
+        vignette.addColorStop(0.60, '#7e000000');
+        vignette.addColorStop(1, '#9c142448');
+        ctx.fillStyle = vignette;
+        ctx.fillRect(0, 0, w, h);
+      }
     }
 
     // Layer 4: Ghost Diff Overlay (cyan translucent candidate + Δpos error vectors).
@@ -3309,6 +3486,12 @@
       else renderFrame();
     });
     $('btnFit').addEventListener('click', () => { $('optFollow').checked = false; fitCamera(); renderFrame(); });
+    $('btnLighting').addEventListener('click', () => {
+      state.lightingMode = state.lightingMode === 'dst' ? 'bright' : 'dst';
+      updateLightingUi();
+      renderFrame();
+    });
+    updateLightingUi();
     $('evFilter').addEventListener('change', populateEvents);
 
     // Scrubber & Transport.
@@ -3416,9 +3599,13 @@
 
     // Keyboard shortcuts.
     window.addEventListener('keydown', (e) => {
-      if (e.target.matches('input[type=number],select') || e.ctrlKey || e.metaKey || e.altKey) return;
+      const isEditable = (el) => Boolean(el && (
+        el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA' || el.isContentEditable
+      ));
+      if (isEditable(e.target) || isEditable(document.activeElement) || e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.key==='[' || e.key===']') jump(e.key==='['?-1:1);
       else if (e.code==='KeyN') $('optFullbright').click();
+      else if (e.code==='KeyL') $('btnLighting').click();
       else if (e.code === 'Space') { e.preventDefault(); $('btnPlay').click(); }
       else if (e.code === 'ArrowRight') { e.preventDefault(); seekTo(state.tick + (e.shiftKey ? 10 : 1)); }
       else if (e.code === 'ArrowLeft') { e.preventDefault(); seekTo(state.tick - (e.shiftKey ? 10 : 1)); }
