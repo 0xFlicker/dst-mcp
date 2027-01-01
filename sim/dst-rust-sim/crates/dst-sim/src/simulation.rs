@@ -152,6 +152,68 @@ fn is_full_hydration_prefab(prefab: &str) -> bool {
             | "fissure_lower"
             | "nightmarelight"
             | "cave_fern"
+            // Phase 1 Tier 0-5 realistic survival clutter, foods, tools, hats & caller staffs
+            | "shovel"
+            | "hammer"
+            | "razor"
+            | "charcoal"
+            | "nitre"
+            | "rope"
+            | "boards"
+            | "cutstone"
+            | "nightmarefuel"
+            | "thulecite"
+            | "thulecite_pieces"
+            | "gears"
+            | "redgem"
+            | "bluegem"
+            | "purplegem"
+            | "orangegem"
+            | "yellowgem"
+            | "greengem"
+            | "cookedmeat"
+            | "meat_dried"
+            | "smallmeat_dried"
+            | "monstermeat_dried"
+            | "honeyham"
+            | "bonestew"
+            | "meatballs"
+            | "cookedmonstermeat"
+            | "berries_cooked"
+            | "carrot_cooked"
+            | "blue_cap_cooked"
+            | "green_cap_cooked"
+            | "red_cap_cooked"
+            | "cave_banana"
+            | "cave_banana_cooked"
+            | "wormlight"
+            | "wormlight_lesser"
+            | "livinglog"
+            | "cutlichen"
+            | "bandage"
+            | "piggyback"
+            | "heatrock"
+            | "umbrella"
+            | "strawhat"
+            | "tophat"
+            | "winterhat"
+            | "sewing_kit"
+            | "seeds"
+            | "petals"
+            | "beefalowool"
+            | "stinger"
+            | "houndstooth"
+            | "ash"
+            | "poop"
+            | "guano"
+            | "foliage"
+            | "batwing"
+            | "slurtleslime"
+            | "slurper_pelt"
+            | "yellowstaff"
+            | "opalstaff"
+            | "stafflight"
+            | "staffcoldlight"
     )
 }
 
@@ -555,6 +617,113 @@ pub const ROSTER_ANIM_BANKS: &[(&str, &[FixtureClip])] = &[
     ("nightmare_crack_upper_fx", &[("idle_closed", 0xff, 30.0, 2), ("open_1", 0xff, 30.0, 12), ("open_2", 0xff, 30.0, 12), ("idle_open", 0xff, 30.0, 12), ("close_1", 0xff, 30.0, 12), ("close_2", 0xff, 30.0, 12)]),
     ("nightmare_crack_ruins_fx", &[("idle_closed", 0xff, 30.0, 2), ("open_1", 0xff, 30.0, 12), ("open_2", 0xff, 30.0, 12), ("idle_open", 0xff, 30.0, 12), ("close_1", 0xff, 30.0, 12), ("close_2", 0xff, 30.0, 12)]),
     ("spore", &[("flight_cycle", 0xff, 30.0, 12)]),
+    // Phase 1 Tier 0-5 clutter, foods, tools, hats & caller staffs
+    ("shovel", &[("idle", 0xff, 30.0, 2)]),
+    ("hammer", &[("idle", 0xff, 30.0, 2)]),
+    ("razor", &[("idle", 0xff, 30.0, 2)]),
+    ("charcoal", &[("idle", 0xff, 30.0, 2)]),
+    ("nitre", &[("idle", 0xff, 30.0, 2)]),
+    ("rope", &[("idle", 0xff, 30.0, 2)]),
+    ("boards", &[("idle", 0xff, 30.0, 2)]),
+    ("cutstone", &[("idle", 0xff, 30.0, 2)]),
+    ("nightmarefuel", &[("idle_loop", 0xff, 30.0, 24)]),
+    ("thulecite", &[("anim", 0xff, 30.0, 2)]),
+    ("thulecite_pieces", &[("anim", 0xff, 30.0, 2)]),
+    ("gears", &[("idle", 0xff, 30.0, 2)]),
+    (
+        "gems",
+        &[
+            ("redgem_idle", 0xff, 30.0, 2),
+            ("redgem_sparkle", 0xff, 30.0, 12),
+            ("bluegem_idle", 0xff, 30.0, 2),
+            ("bluegem_sparkle", 0xff, 30.0, 12),
+            ("purplegem_idle", 0xff, 30.0, 2),
+            ("purplegem_sparkle", 0xff, 30.0, 12),
+            ("orangegem_idle", 0xff, 30.0, 2),
+            ("orangegem_sparkle", 0xff, 30.0, 12),
+            ("yellowgem_idle", 0xff, 30.0, 2),
+            ("yellowgem_sparkle", 0xff, 30.0, 12),
+            ("greengem_idle", 0xff, 30.0, 2),
+            ("greengem_sparkle", 0xff, 30.0, 12),
+        ],
+    ),
+    (
+        "meat_rack_food",
+        &[
+            ("idle_dried_large", 0xff, 30.0, 2),
+            ("idle_dried_small", 0xff, 30.0, 2),
+            ("idle_dried_monster", 0xff, 30.0, 2),
+        ],
+    ),
+    ("algae", &[("idle", 0xff, 30.0, 2)]),
+    ("bandage", &[("idle", 0xff, 30.0, 2)]),
+    ("piggyback", &[("anim", 0xff, 30.0, 2)]),
+    (
+        "heat_rock",
+        &[
+            ("1", 0xff, 30.0, 2),
+            ("2", 0xff, 30.0, 2),
+            ("3", 0xff, 30.0, 2),
+            ("4", 0xff, 30.0, 2),
+            ("5", 0xff, 30.0, 2),
+        ],
+    ),
+    ("umbrella", &[("idle", 0xff, 30.0, 2)]),
+    ("strawhat", &[("anim", 0xff, 30.0, 2)]),
+    ("tophat", &[("anim", 0xff, 30.0, 2)]),
+    ("winterhat", &[("anim", 0xff, 30.0, 2)]),
+    ("sewing_kit", &[("idle", 0xff, 30.0, 2)]),
+    (
+        "seeds",
+        &[
+            ("idle", 0xff, 30.0, 2),
+            ("idle1", 0xff, 30.0, 2),
+            ("idle2", 0xff, 30.0, 2),
+            ("idle3", 0xff, 30.0, 2),
+        ],
+    ),
+    ("petals", &[("anim", 0xff, 30.0, 2)]),
+    ("stinger", &[("idle", 0xff, 30.0, 2)]),
+    ("houndstooth", &[("idle", 0xff, 30.0, 2), ("float", 0xff, 30.0, 2)]),
+    ("poop", &[("dump", 0xff, 30.0, 12), ("idle", 0xff, 30.0, 2)]),
+    ("foliage", &[("anim", 0xff, 30.0, 2), ("cooked", 0xff, 30.0, 2)]),
+    (
+        "staffs",
+        &[
+            ("yellowstaff", 0xff, 30.0, 2),
+            ("opalstaff", 0xff, 30.0, 2),
+            ("redstaff", 0xff, 30.0, 2),
+            ("bluestaff", 0xff, 30.0, 2),
+            ("purplestaff", 0xff, 30.0, 2),
+            ("orangestaff", 0xff, 30.0, 2),
+            ("greenstaff", 0xff, 30.0, 2),
+        ],
+    ),
+    (
+        "star_hot",
+        &[
+            ("appear", 0xff, 30.0, 14),
+            ("idle_loop", 0xff, 30.0, 24),
+            ("disappear", 0xff, 30.0, 14),
+        ],
+    ),
+    (
+        "star_cold",
+        &[
+            ("appear", 0xff, 30.0, 14),
+            ("idle_loop", 0xff, 30.0, 24),
+            ("idle_loop2", 0xff, 30.0, 24),
+            ("idle_loop3", 0xff, 30.0, 24),
+            ("disappear", 0xff, 30.0, 14),
+        ],
+    ),
+    (
+        "staff_fx",
+        &[
+            ("staff", 0xff, 30.0, 24),
+            ("staff_mount", 0xff, 30.0, 24),
+        ],
+    ),
 ];
 
 /// Summary metadata about the loaded world snapshot/map/arena.

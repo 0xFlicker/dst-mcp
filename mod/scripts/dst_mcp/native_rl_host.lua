@@ -665,6 +665,22 @@ function M.bind(ctx)
             use_action = "EAT"
         elseif has_tag(item, "flute") or prefab == "panflute" then
             use_action = "PLAY"
+        elseif has_tag(item, "castfrominventory") and not has_tag(item, "nomagiccast") then
+            use_action = "CASTSPELL"
+        elseif slot_idx == 0 and not has_active_item and has_tag(item, "castonpoint")
+            and not has_tag(item, "nomagiccast") and pct > 0 then
+            local px, _, pz = player.Transform:GetWorldPosition()
+            local rot_rad = math.rad((safe_call(player.Transform.GetRotation, player.Transform) or 0))
+            local tx = px + math.cos(rot_rad) * 1.5
+            local tz = pz - math.sin(rot_rad) * 1.5
+            local wmap = G.TheWorld and G.TheWorld.Map
+            if not (wmap and wmap.IsPassableAtPoint) or safe_call(wmap.IsPassableAtPoint, wmap, tx, 0, tz) == true then
+                use_action = "CASTSPELL"
+                toss_target = {r3(tx), r3(tz)}
+            elseif safe_call(wmap.IsPassableAtPoint, wmap, px, 0, pz) == true then
+                use_action = "CASTSPELL"
+                toss_target = {r3(px), r3(pz)}
+            end
         elseif slot_idx == 0 and has_torch_toss and not has_active_item and can_toss_torch and pct > 0 then
             local px, _, pz = player.Transform:GetWorldPosition()
             local rot_rad = math.rad((safe_call(player.Transform.GetRotation, player.Transform) or 0))
@@ -1299,9 +1315,9 @@ function M.bind(ctx)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             end
         elseif verb == 4 then -- INV_USE (buffered)
-            if act_code == "TOSS" and type(d.toss_target) == "table" and G.ACTIONS.TOSS then
+            if (act_code == "TOSS" or act_code == "CASTSPELL") and type(d.toss_target) == "table" and act_obj then
                 local cx, cz = clamp_click(px, pz, tonumber(d.toss_target[1]) or px, tonumber(d.toss_target[2]) or pz)
-                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, cx, cz, nil, nil, true, 0, G.ACTIONS.TOSS.canforce, G.ACTIONS.TOSS.mod_name, nil, false)
+                G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, nil, nil, true, 0, act_obj.canforce, act_obj.mod_name, nil, false)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             else
                 local item = d.src_guid and ents[tonumber(d.src_guid)] or nil

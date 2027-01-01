@@ -969,7 +969,26 @@ local function extract_item(p, cmps, it, slot_idx, has_torch_toss, has_active_it
     elseif ic.book then
         use_action = "READ"
     elseif ic.spellcaster then
-        use_action = "CASTSPELL"
+        if it:HasTag("castfrominventory") then
+            use_action = "CASTSPELL"
+        elseif slot_idx == 0
+            and not has_active_item
+            and it:HasTag("castonpoint")
+            and not it:HasTag("nomagiccast")
+            and item_pct > 0
+        then
+            local px, _, pz = p.Transform:GetWorldPosition()
+            local rot = (p.Transform:GetRotation() or 0) * DEGREES
+            local tx, tz = px + 1.5 * math.cos(rot), pz - 1.5 * math.sin(rot)
+            local map = TheWorld and TheWorld.Map
+            if map == nil or map:IsPassableAtPoint(tx, 0, tz) then
+                use_action = "CASTSPELL"
+                toss_x, toss_z = tx, tz
+            elseif map:IsPassableAtPoint(px, 0, pz) then
+                use_action = "CASTSPELL"
+                toss_x, toss_z = px, pz
+            end
+        end
     elseif slot_idx == 0
         and has_torch_toss == true
         and not has_active_item
@@ -2033,7 +2052,7 @@ fn extract_view(
             can_cook_item,
             can_deploy,
             can_toss_torch,
-            toss_target: if use_action.as_deref() == Some("TOSS") {
+            toss_target: if matches!(use_action.as_deref(), Some("TOSS" | "CASTSPELL")) {
                 toss_target
             } else {
                 None
@@ -3684,6 +3703,8 @@ pub(crate) fn populate_default_gameplay_anims(
                 ("build_pst", 0xff, 30.0, 12),
                 ("dial_loop", 0xff, 30.0, 52),
                 ("flute", 0xff, 30.0, 36),
+                ("staff_pre", 0xff, 30.0, 20),
+                ("staff", 0xff, 30.0, 50),
                 ("throw_pre", 0xff, 30.0, 8),
                 ("throw", 0xff, 30.0, 16),
                 ("deploytoss_pre", 0xff, 30.0, 8),

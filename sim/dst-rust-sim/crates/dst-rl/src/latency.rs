@@ -664,15 +664,15 @@ pub fn translate_native_action(
                     ))
                 })?;
             // Buffered action — NEVER emit movement RPC on this tick!
-            if act == "TOSS" {
+            if act == "TOSS" || (act == "CASTSPELL" && item.toss_target.is_some()) {
                 let [tx, tz] = item.toss_target.ok_or_else(|| {
                     RlError::InvalidArg(format!(
-                        "INV_USE inventory slot {} TOSS missing client landing point",
+                        "INV_USE inventory slot {} {act} missing client landing point",
                         action.arg1
                     ))
                 })?;
                 rpcs.push(ClientRpc::RightClick {
-                    action: "TOSS".to_owned(),
+                    action: act.to_owned(),
                     x: tx,
                     z: tz,
                     target: None,

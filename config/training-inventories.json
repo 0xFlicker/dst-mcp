@@ -1,0 +1,345 @@
+{
+  "schema_version": 1,
+  "rules": {
+    "shuffle_slot_order_prob": 1.0,
+    "overflow_split_min": 0.25,
+    "overflow_split_max": 0.55,
+    "low_hp_fight_start_prob": 0.20,
+    "low_hp_fight_min": 35.0,
+    "low_hp_fight_max": 75.0,
+    "normal_hp_min": 85.0,
+    "normal_hp_max": 150.0,
+    "stressed_hp_min": 55.0,
+    "stressed_hp_max": 95.0,
+    "stressed_cond_min": 0.14,
+    "stressed_cond_max": 0.28,
+    "stale_food_prob": 0.30,
+    "stale_food_min": 0.20,
+    "stale_food_max": 0.55,
+    "ag_low_sanity_prob": 0.65,
+    "ag_low_sanity_min": 12.0,
+    "ag_low_sanity_max": 95.0,
+    "ag_high_sanity_min": 110.0,
+    "ag_high_sanity_max": 190.0
+  },
+  "tiers": {
+    "T0": {
+      "fill_min": 0.35,
+      "fill_max": 0.65,
+      "full_inventory_stress_prob": 0.0,
+      "weapons": [
+        { "prefab": "axe", "weight": 60, "pct_min": 0.45, "pct_max": 1.0 },
+        { "prefab": "spear", "weight": 40, "pct_min": 0.45, "pct_max": 1.0 }
+      ],
+      "foods": [
+        { "prefab": "carrot", "count_min": 1, "count_max": 4, "pct_min": 0.45, "pct_max": 1.0 },
+        { "prefab": "berries", "count_min": 2, "count_max": 6, "pct_min": 0.45, "pct_max": 1.0 },
+        { "prefab": "butterflywings", "count_min": 1, "count_max": 3, "pct_min": 0.45, "pct_max": 1.0 }
+      ],
+      "food_stacks_min": 1,
+      "food_stacks_max": 2,
+      "clutter_tools": [
+        { "prefab": "pickaxe", "count_min": 1, "count_max": 1, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "axe", "count_min": 1, "count_max": 1, "pct_min": 0.20, "pct_max": 0.80 }
+      ],
+      "clutter_mats": [
+        { "prefab": "flint", "count_min": 1, "count_max": 8 },
+        { "prefab": "rocks", "count_min": 1, "count_max": 10 },
+        { "prefab": "log", "count_min": 1, "count_max": 8 },
+        { "prefab": "pinecone", "count_min": 1, "count_max": 4 },
+        { "prefab": "seeds", "count_min": 1, "count_max": 6, "pct_min": 0.45, "pct_max": 1.0 },
+        { "prefab": "petals", "count_min": 2, "count_max": 8, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "goldnugget", "count_min": 1, "count_max": 4 },
+        { "prefab": "silk", "count_min": 1, "count_max": 3 }
+      ],
+      "clutter_extra": []
+    },
+    "T1": {
+      "fill_min": 0.55,
+      "fill_max": 0.85,
+      "full_inventory_stress_prob": 0.0,
+      "weapons": [
+        { "prefab": "spear", "weight": 60, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "axe", "weight": 40, "pct_min": 0.35, "pct_max": 1.0 }
+      ],
+      "foods": [
+        { "prefab": "carrot", "count_min": 1, "count_max": 6, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "berries", "count_min": 2, "count_max": 8, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "butterflywings", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cookedmeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "healingsalve", "count_min": 1, "count_max": 2 },
+        { "prefab": "smallmeat", "count_min": 1, "count_max": 3, "pct_min": 0.45, "pct_max": 1.0 }
+      ],
+      "food_stacks_min": 2,
+      "food_stacks_max": 3,
+      "clutter_tools": [
+        { "prefab": "pickaxe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "axe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "shovel", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "hammer", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "razor", "count_min": 1, "count_max": 1 }
+      ],
+      "clutter_mats": [
+        { "prefab": "flint", "count_min": 2, "count_max": 15 },
+        { "prefab": "rocks", "count_min": 2, "count_max": 20 },
+        { "prefab": "log", "count_min": 2, "count_max": 15 },
+        { "prefab": "livinglog", "count_min": 1, "count_max": 3 },
+        { "prefab": "goldnugget", "count_min": 1, "count_max": 10 },
+        { "prefab": "nitre", "count_min": 1, "count_max": 8 },
+        { "prefab": "charcoal", "count_min": 2, "count_max": 10 },
+        { "prefab": "rope", "count_min": 1, "count_max": 4 },
+        { "prefab": "boards", "count_min": 1, "count_max": 4 },
+        { "prefab": "cutstone", "count_min": 1, "count_max": 3 },
+        { "prefab": "silk", "count_min": 1, "count_max": 8 },
+        { "prefab": "spidergland", "count_min": 1, "count_max": 4 },
+        { "prefab": "pigskin", "count_min": 1, "count_max": 4 },
+        { "prefab": "pinecone", "count_min": 1, "count_max": 6 },
+        { "prefab": "beefalowool", "count_min": 1, "count_max": 6 },
+        { "prefab": "stinger", "count_min": 1, "count_max": 4 },
+        { "prefab": "houndstooth", "count_min": 1, "count_max": 4 }
+      ],
+      "clutter_extra": [
+        { "prefab": "monstermeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cookedmonstermeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "red_cap", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "green_cap", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "berries_cooked", "count_min": 2, "count_max": 6, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "carrot_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "ash", "count_min": 1, "count_max": 5 },
+        { "prefab": "poop", "count_min": 1, "count_max": 4 }
+      ]
+    },
+    "T2": {
+      "fill_min": 0.65,
+      "fill_max": 1.00,
+      "full_inventory_stress_prob": 0.15,
+      "weapons": [
+        { "prefab": "hambat", "weight": 65, "pct_min": 0.38, "pct_max": 1.0 },
+        { "prefab": "spear", "weight": 35, "pct_min": 0.35, "pct_max": 1.0 }
+      ],
+      "foods": [
+        { "prefab": "perogies", "count_min": 2, "count_max": 6, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "meat_dried", "count_min": 1, "count_max": 5, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "smallmeat_dried", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "honeyham", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "bonestew", "count_min": 1, "count_max": 2, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "trailmix", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "butterflymuffin", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "meatballs", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "healingsalve", "count_min": 1, "count_max": 3 },
+        { "prefab": "green_cap_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "blue_cap_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 }
+      ],
+      "food_stacks_min": 2,
+      "food_stacks_max": 4,
+      "clutter_tools": [
+        { "prefab": "axe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "pickaxe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "shovel", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "hammer", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "razor", "count_min": 1, "count_max": 1 }
+      ],
+      "clutter_mats": [
+        { "prefab": "flint", "count_min": 2, "count_max": 20 },
+        { "prefab": "rocks", "count_min": 4, "count_max": 25 },
+        { "prefab": "log", "count_min": 4, "count_max": 20 },
+        { "prefab": "goldnugget", "count_min": 2, "count_max": 15 },
+        { "prefab": "nitre", "count_min": 2, "count_max": 12 },
+        { "prefab": "charcoal", "count_min": 2, "count_max": 12 },
+        { "prefab": "rope", "count_min": 1, "count_max": 6 },
+        { "prefab": "boards", "count_min": 1, "count_max": 6 },
+        { "prefab": "cutstone", "count_min": 1, "count_max": 4 },
+        { "prefab": "silk", "count_min": 2, "count_max": 12 },
+        { "prefab": "spidergland", "count_min": 1, "count_max": 6 },
+        { "prefab": "pigskin", "count_min": 1, "count_max": 6 },
+        { "prefab": "gears", "count_min": 1, "count_max": 4 },
+        { "prefab": "houndstooth", "count_min": 1, "count_max": 8 },
+        { "prefab": "meat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "monstermeat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cookedmonstermeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "livinglog", "count_min": 1, "count_max": 4 },
+        { "prefab": "nightmarefuel", "count_min": 1, "count_max": 6 },
+        { "prefab": "spidereggsack", "count_min": 1, "count_max": 1 }
+      ],
+      "clutter_extra": [
+        { "prefab": "heatrock", "count_min": 1, "count_max": 1, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "umbrella", "count_min": 1, "count_max": 1, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "strawhat", "count_min": 1, "count_max": 1, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "tophat", "count_min": 1, "count_max": 1, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "winterhat", "count_min": 1, "count_max": 1, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "sewing_kit", "count_min": 1, "count_max": 1, "pct_min": 0.40, "pct_max": 1.0 }
+      ]
+    },
+    "T3": {
+      "fill_min": 0.70,
+      "fill_max": 1.00,
+      "full_inventory_stress_prob": 0.20,
+      "weapons": [
+        { "prefab": "hambat", "weight": 55, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "tentaclespike", "weight": 25, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "spear", "weight": 20, "pct_min": 0.40, "pct_max": 1.0 }
+      ],
+      "foods": [
+        { "prefab": "perogies", "count_min": 2, "count_max": 6, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "meat_dried", "count_min": 1, "count_max": 5, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "honeyham", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "bonestew", "count_min": 1, "count_max": 2, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "blue_cap", "count_min": 2, "count_max": 6, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "blue_cap_cooked", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "green_cap_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "meatballs", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "cave_banana", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cave_banana_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "healingsalve", "count_min": 1, "count_max": 3 }
+      ],
+      "food_stacks_min": 3,
+      "food_stacks_max": 4,
+      "clutter_tools": [
+        { "prefab": "pickaxe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "axe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "shovel", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "hammer", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 }
+      ],
+      "clutter_mats": [
+        { "prefab": "rocks", "count_min": 4, "count_max": 30 },
+        { "prefab": "flint", "count_min": 2, "count_max": 20 },
+        { "prefab": "goldnugget", "count_min": 2, "count_max": 15 },
+        { "prefab": "nitre", "count_min": 2, "count_max": 12 },
+        { "prefab": "log", "count_min": 2, "count_max": 15 },
+        { "prefab": "livinglog", "count_min": 1, "count_max": 4 },
+        { "prefab": "rope", "count_min": 1, "count_max": 6 },
+        { "prefab": "silk", "count_min": 2, "count_max": 12 },
+        { "prefab": "pigskin", "count_min": 1, "count_max": 5 },
+        { "prefab": "guano", "count_min": 1, "count_max": 6 },
+        { "prefab": "foliage", "count_min": 1, "count_max": 6, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "batwing", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "slurtleslime", "count_min": 1, "count_max": 6 },
+        { "prefab": "green_cap", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "red_cap", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "monstermeat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cookedmonstermeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "nightmarefuel", "count_min": 1, "count_max": 8 },
+        { "prefab": "cutstone", "count_min": 1, "count_max": 4 },
+        { "prefab": "boards", "count_min": 1, "count_max": 4 }
+      ],
+      "clutter_extra": []
+    },
+    "T4": {
+      "fill_min": 0.75,
+      "fill_max": 1.00,
+      "full_inventory_stress_prob": 0.25,
+      "weapons": [
+        { "prefab": "hambat", "weight": 45, "pct_min": 0.45, "pct_max": 1.0 },
+        { "prefab": "ruins_bat", "weight": 40, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "tentaclespike", "weight": 15, "pct_min": 0.40, "pct_max": 1.0 }
+      ],
+      "foods": [
+        { "prefab": "perogies", "count_min": 2, "count_max": 8, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "meat_dried", "count_min": 2, "count_max": 6, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "honeyham", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "bonestew", "count_min": 1, "count_max": 2, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "blue_cap", "count_min": 2, "count_max": 6, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "blue_cap_cooked", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "green_cap_cooked", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "meatballs", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "cave_banana", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cave_banana_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cutlichen", "count_min": 1, "count_max": 5, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "bandage", "count_min": 1, "count_max": 3 },
+        { "prefab": "healingsalve", "count_min": 1, "count_max": 3 }
+      ],
+      "food_stacks_min": 3,
+      "food_stacks_max": 5,
+      "clutter_tools": [
+        { "prefab": "pickaxe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "axe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "shovel", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "hammer", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 }
+      ],
+      "clutter_mats": [
+        { "prefab": "thulecite", "count_min": 2, "count_max": 14 },
+        { "prefab": "thulecite_pieces", "count_min": 2, "count_max": 16 },
+        { "prefab": "nightmarefuel", "count_min": 3, "count_max": 20 },
+        { "prefab": "gears", "count_min": 1, "count_max": 8 },
+        { "prefab": "redgem", "count_min": 1, "count_max": 4 },
+        { "prefab": "bluegem", "count_min": 1, "count_max": 4 },
+        { "prefab": "purplegem", "count_min": 1, "count_max": 4 },
+        { "prefab": "orangegem", "count_min": 1, "count_max": 4 },
+        { "prefab": "yellowgem", "count_min": 1, "count_max": 4 },
+        { "prefab": "greengem", "count_min": 1, "count_max": 4 },
+        { "prefab": "rocks", "count_min": 4, "count_max": 30 },
+        { "prefab": "flint", "count_min": 2, "count_max": 20 },
+        { "prefab": "goldnugget", "count_min": 2, "count_max": 15 },
+        { "prefab": "cutstone", "count_min": 1, "count_max": 6 },
+        { "prefab": "rope", "count_min": 1, "count_max": 6 },
+        { "prefab": "silk", "count_min": 2, "count_max": 10 },
+        { "prefab": "slurper_pelt", "count_min": 1, "count_max": 4 },
+        { "prefab": "livinglog", "count_min": 1, "count_max": 6 },
+        { "prefab": "monstermeat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cookedmonstermeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 }
+      ],
+      "clutter_extra": []
+    },
+    "T5": {
+      "fill_min": 0.80,
+      "fill_max": 1.00,
+      "full_inventory_stress_prob": 0.30,
+      "weapons": [
+        { "prefab": "hambat", "weight": 65, "pct_min": 0.50, "pct_max": 1.0 },
+        { "prefab": "ruins_bat", "weight": 35, "pct_min": 0.40, "pct_max": 1.0 }
+      ],
+      "foods": [
+        { "prefab": "perogies", "count_min": 3, "count_max": 8, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "meat_dried", "count_min": 2, "count_max": 6, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "honeyham", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "bonestew", "count_min": 1, "count_max": 2, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "blue_cap", "count_min": 2, "count_max": 8, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "blue_cap_cooked", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "green_cap_cooked", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "meatballs", "count_min": 1, "count_max": 4, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "cave_banana", "count_min": 1, "count_max": 5, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cave_banana_cooked", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cutlichen", "count_min": 1, "count_max": 5, "pct_min": 0.35, "pct_max": 1.0 },
+        { "prefab": "bandage", "count_min": 1, "count_max": 4 },
+        { "prefab": "healingsalve", "count_min": 1, "count_max": 4 }
+      ],
+      "food_stacks_min": 3,
+      "food_stacks_max": 5,
+      "clutter_tools": [
+        { "prefab": "pickaxe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "axe", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "shovel", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "hammer", "count_min": 1, "count_max": 1, "pct_min": 0.30, "pct_max": 1.0 },
+        { "prefab": "razor", "count_min": 1, "count_max": 1 }
+      ],
+      "clutter_mats": [
+        { "prefab": "flint", "count_min": 2, "count_max": 20 },
+        { "prefab": "rocks", "count_min": 4, "count_max": 30 },
+        { "prefab": "goldnugget", "count_min": 2, "count_max": 20 },
+        { "prefab": "nitre", "count_min": 1, "count_max": 10 },
+        { "prefab": "log", "count_min": 2, "count_max": 15 },
+        { "prefab": "livinglog", "count_min": 1, "count_max": 6 },
+        { "prefab": "rope", "count_min": 1, "count_max": 6 },
+        { "prefab": "boards", "count_min": 1, "count_max": 4 },
+        { "prefab": "cutstone", "count_min": 1, "count_max": 6 },
+        { "prefab": "silk", "count_min": 2, "count_max": 12 },
+        { "prefab": "pigskin", "count_min": 1, "count_max": 4 },
+        { "prefab": "thulecite", "count_min": 2, "count_max": 16 },
+        { "prefab": "thulecite_pieces", "count_min": 2, "count_max": 16 },
+        { "prefab": "nightmarefuel", "count_min": 4, "count_max": 20 },
+        { "prefab": "gears", "count_min": 1, "count_max": 8 },
+        { "prefab": "redgem", "count_min": 1, "count_max": 4 },
+        { "prefab": "bluegem", "count_min": 1, "count_max": 4 },
+        { "prefab": "purplegem", "count_min": 1, "count_max": 4 },
+        { "prefab": "orangegem", "count_min": 1, "count_max": 4 },
+        { "prefab": "yellowgem", "count_min": 1, "count_max": 4 },
+        { "prefab": "greengem", "count_min": 1, "count_max": 4 },
+        { "prefab": "monstermeat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "cookedmonstermeat", "count_min": 1, "count_max": 3, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "smallmeat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 },
+        { "prefab": "meat", "count_min": 1, "count_max": 4, "pct_min": 0.40, "pct_max": 1.0 }
+      ],
+      "clutter_extra": []
+    }
+  }
+}

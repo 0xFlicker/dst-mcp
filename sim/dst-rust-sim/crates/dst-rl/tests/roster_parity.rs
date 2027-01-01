@@ -613,3 +613,144 @@ fn roster_child_effects() {
     }
     step(&mut sim, pg);
 }
+
+#[test]
+fn tier_clutter_foods_and_caller_staffs() {
+    exercise(
+        ShardKind::Surface,
+        &[
+            "shovel",
+            "hammer",
+            "razor",
+            "charcoal",
+            "nitre",
+            "rope",
+            "boards",
+            "cutstone",
+            "nightmarefuel",
+            "thulecite",
+            "thulecite_pieces",
+            "gears",
+            "redgem",
+            "bluegem",
+            "purplegem",
+            "orangegem",
+            "yellowgem",
+            "greengem",
+            "cookedmeat",
+            "meat_dried",
+            "smallmeat_dried",
+            "monstermeat_dried",
+            "honeyham",
+            "bonestew",
+            "meatballs",
+            "cookedmonstermeat",
+            "berries_cooked",
+            "carrot_cooked",
+            "blue_cap_cooked",
+            "green_cap_cooked",
+            "cave_banana",
+            "cave_banana_cooked",
+            "wormlight",
+            "wormlight_lesser",
+            "livinglog",
+            "cutlichen",
+            "bandage",
+            "piggyback",
+            "heatrock",
+            "umbrella",
+            "strawhat",
+            "tophat",
+            "winterhat",
+            "sewing_kit",
+            "seeds",
+            "petals",
+            "beefalowool",
+            "stinger",
+            "houndstooth",
+            "ash",
+            "poop",
+            "guano",
+            "foliage",
+            "batwing",
+            "slurtleslime",
+            "slurper_pelt",
+            "yellowstaff",
+            "opalstaff",
+        ],
+    );
+    // Verify yellowstaff / opalstaff point-cast mask & execution + glow berries.
+    let Some((mut sim, pg)) = boot(ShardKind::Caves, &[]) else {
+        return;
+    };
+    sim.exec_lua(
+        r#"
+        local inv = ThePlayer.components.inventory
+        local ys = assert(SpawnPrefab("yellowstaff"))
+        assert(inv:GiveItem(ys))
+        local os = assert(SpawnPrefab("opalstaff"))
+        assert(inv:GiveItem(os))
+        local wb = assert(SpawnPrefab("wormlight"))
+        assert(inv:GiveItem(wb))
+    "#,
+    )
+    .unwrap();
+    // Stowed point-only staffs must NOT advertise broken inventory CASTSPELL.
+    let view = checked_view(&sim, pg);
+    for s in 3..32 {
+        if let Some(it) = &view.inv[s] {
+            if matches!(it.prefab.as_str(), "yellowstaff" | "opalstaff") {
+                assert_eq!(
+                    view.masks.inv_use_mask[s], 0,
+                    "stowed {} must not advertise inventory CASTSPELL",
+                    it.prefab
+                );
+            }
+        }
+    }
+    // Equip yellowstaff -> slot 0 advertises point-targeted CASTSPELL with finite target.
+    sim.exec_lua(
+        r#"
+        local inv = ThePlayer.components.inventory
+        for i = 1, inv:GetNumSlots() do
+            local it = inv:GetItemInSlot(i)
+            if it and it.prefab == "yellowstaff" then
+                assert(inv:Equip(it))
+                break
+            end
+        end
+    "#,
+    )
+    .unwrap();
+    let view = checked_view(&sim, pg);
+    assert_eq!(view.masks.inv_use_mask[0], 1);
+    assert_eq!(view.masks.inv_use_actions[0].as_deref(), Some("CASTSPELL"));
+    assert!(view.inv[0].as_ref().unwrap().toss_target.is_some());
+    let act = dst_rl::NativeAction {
+        move_dir: 0,
+        verb: dst_rl::NativeVerb::InvUse as u8,
+        arg1: 0,
+        arg2: 0,
+    };
+    let rpcs = dst_rl::translate_native_action(&act, &view).unwrap();
+    for rpc in rpcs {
+        dst_rl::dispatch_client_rpc(&mut sim, &rpc).unwrap();
+    }
+    for _ in 0..75 {
+        sim.step_tick().unwrap();
+    }
+    let has_star: bool = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            for _, e in pairs(Ents) do
+                if e and e:IsValid() and e.prefab == "stafflight" then return true end
+            end
+            return false
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(has_star, "yellowstaff CASTSPELL should spawn stafflight");
+}

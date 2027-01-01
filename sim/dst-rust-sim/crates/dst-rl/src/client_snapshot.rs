@@ -655,7 +655,7 @@ pub fn build_zero_cheat_view_from_snapshot(
             }
             _ => None,
         };
-        let toss_target = if use_action.as_deref() == Some("TOSS") {
+        let toss_target = if matches!(use_action.as_deref(), Some("TOSS" | "CASTSPELL")) {
             valid_toss_target
         } else {
             None

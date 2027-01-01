@@ -346,6 +346,25 @@ function rpc.click(pg, act_name, x, z, tguid, is_right)
         p.components.locomotor:PushAction(ba, true)
         return
     end
+    if act == ACTIONS.CASTSPELL and tguid == 0 then
+        if is_right ~= true or not (is_player_alive_and_acting(p) and not is_player_busy(p)) then
+            return
+        end
+        if type(x) ~= "number" or type(z) ~= "number" or x ~= x or z ~= z then
+            return
+        end
+        local inv = p.components.inventory
+        if not inv or (inv.GetActiveItem and inv:GetActiveItem() ~= nil) then
+            return
+        end
+        local tool = inv:GetEquippedItem(EQUIPSLOTS.HANDS)
+        if not (tool and tool:IsValid() and tool.components.spellcaster and tool:HasTag("castonpoint") and not tool:HasTag("nomagiccast")) then
+            return
+        end
+        local ba = BufferedAction(p, nil, ACTIONS.CASTSPELL, tool, Vector3(x, 0, z))
+        p.components.locomotor:PushAction(ba, true)
+        return
+    end
     local tgt = tguid > 0 and Ents[tguid] or nil
     local tool = p.components.inventory and p.components.inventory:GetEquippedItem(EQUIPSLOTS.HANDS) or nil
     local ba = BufferedAction(p, tgt, act, tool, Vector3(x, 0, z))
@@ -411,7 +430,7 @@ function rpc.use_item(pg, act_name, iguid)
             eligible = (item.components.book ~= nil and p.components.reader ~= nil)
                 or item.components.simplebook ~= nil
         elseif act == ACTIONS.CASTSPELL then
-            eligible = item.components.spellcaster ~= nil
+            eligible = item.components.spellcaster ~= nil and item:HasTag("castfrominventory") and not item:HasTag("nomagiccast")
         elseif act == ACTIONS.TURNON or act == ACTIONS.TURNOFF then
             -- Build 768999 `componentactions.lua:2768-2781`: held equippable machines
             -- (e.g. lantern) MUST still be equipped at arrival time!

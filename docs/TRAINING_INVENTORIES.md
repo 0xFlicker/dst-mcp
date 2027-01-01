@@ -1,6 +1,6 @@
-# Training Inventory Tiers (`T0`–`T5`) — Operator Review Proposal
+# Training Inventory Tiers (`T0`–`T5`)
 
-> **Status:** Draft for operator review (docs only). Once approved, this spec becomes the single source of truth loaded by `sim/dst-rust-sim/crates/dst-rl` via `config/training-inventories.json`.
+> **Status:** Active Phase 1 specification, loaded by `sim/dst-rust-sim/crates/dst-rl` from [`config/training-inventories.json`](../config/training-inventories.json).
 > **Why this exists:** Live Steam trials (`ag_live_03`) showed that sparse 4–8 item fixed-order training kits cause out-of-distribution slot memorization (e.g., reaching for a `shovel` sitting in slot `16`). Every tier below combines core combat/light gear with realistic survival clutter and **full random slot-order shuffling** across main (`1..15`) and backpack overflow (`1..14`) slots.
 
 ---
@@ -71,7 +71,7 @@ Applied on every episode reset across all tiers (knobs editable before Phase 1 c
   - Heals/food (`2–4` stacks): `perogies` (`2–6`, freshness `30%–100%`), `meat_dried`* (`1–5`, jerky), `smallmeat_dried`* (`1–4`), `honeyham`* (`1–4`), `bonestew`* (`1–2`), `trailmix` (`1–4`), `butterflymuffin` (`1–4`), `meatballs`* (`1–4`), `healingsalve` (`1–3`), `green_cap_cooked`* (`1–4`), `blue_cap_cooked`* (`1–4`).
 - **Clutter pool** *(sample `5–11` items to reach target fullness)*:
   - Tools (`2–4`): `axe`, `pickaxe`, `shovel`*, `hammer`*, `razor`*.
-  - Seasonal/utility (`0–2`): `thermalstone`*, `umbrella`*, `strawhat`* / `tophat`* / `winterhat`*, `sewing_kit`*.
+  - Seasonal/utility (`0–2`): `heatrock` (Thermal Stone), `umbrella`, `strawhat` / `tophat` / `winterhat`, `sewing_kit`.
   - Mats & drops (`4–8`): `flint` (`2–20`), `rocks` (`4–25`), `log` (`4–20`), `goldnugget` (`2–15`), `nitre`* (`2–12`), `charcoal`* (`2–12`), `rope`* (`1–6`), `boards`* (`1–6`), `cutstone`* (`1–4`), `silk` (`2–12`), `spidergland` (`1–6`), `pigskin` (`1–6`), `gears`* (`1–4`), `houndstooth`* (`1–8`), `meat` (`1–4`), `monstermeat` (`1–4`), `cookedmonstermeat`* (`1–3`), `livinglog` (`1–4`), `nightmarefuel`* (`1–6`), `spidereggsack` (`0–1`).
 
 ---

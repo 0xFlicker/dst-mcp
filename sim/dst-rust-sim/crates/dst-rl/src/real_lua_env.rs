@@ -1028,10 +1028,12 @@ fn object_spec(lua: &mlua::Lua, name: &str, pos: Vec3) -> mlua::Result<Table> {
 }
 
 fn grant_spec(lua: &mlua::Lua, item: &ItemGrant) -> mlua::Result<Table> {
-    let t = lua.create_table_with_capacity(3, 0)?;
-    t.raw_set(1, item.prefab)?;
+    let t = lua.create_table_with_capacity(5, 0)?;
+    t.raw_set(1, item.prefab.as_ref())?;
     t.raw_set(2, item.count)?;
     t.raw_set(3, item.pct)?;
+    t.raw_set(4, item.container)?;
+    t.raw_set(5, item.slot)?;
     Ok(t)
 }
 
@@ -1069,6 +1071,7 @@ impl EpisodePlan {
         t.set("hp", self.hp)?;
         t.set("sanity", self.sanity)?;
         t.set("wild", self.wild_nightmare)?;
+        t.set("ag_shadow_spawns", self.ag_shadow_spawns)?;
         t.set("fissure_pulse", self.fissure_pulse)?;
         t.set("dim_flower_tick", self.dim_flower_tick)?;
         t.set("evade_mode", self.mode == TaskMode::EvadeEscape)?;
@@ -1285,7 +1288,8 @@ local urgent = { twigs=true, cutgrass=true, pigskin=true, meat=true, lightbulb=t
 local valuable = {
     footballhat=true, minerhat=true, molehat=true, ruinshat=true,
     cane=true, yellowamulet=true, panflute=true, hambat=true, ruins_bat=true,
-    tentaclespike=true, eyebrellahat=true,
+    tentaclespike=true, eyebrellahat=true, yellowstaff=true, opalstaff=true,
+    piggyback=true,
 }
 local portable_light = { lantern=true, torch=true }
 local fuel_waste = { lightbulb=true }
@@ -1299,20 +1303,21 @@ function score.begin(w, plan, wild)
         owned={}, valuable_owned={}, light_owned={}, fuel_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, charlie_hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
-        den_child_dmg=0, den_child_count=0,
+        den_child_dmg=0, den_child_count=0, ag_shadow_dmg=0,
         evade_mode=(plan.evade_mode == true),
         required=0, collected=0,
         pending=pending, charlie_target=0,
     }
     return s
 end
-function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_child)
+function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_child, is_ag_shadow)
     local c = m.components
     assert(c.health and c.combat, m.prefab.." has no health or combat component")
     local row = {
         ent=m, hp=c.health.currenthealth, maxhp=c.health.maxhealth,
         goal=(is_goal ~= false), bystander=(is_bystander == true),
         no_reward=(no_reward == true), from_den_child=(from_den_child == true),
+        ag_shadow=(is_ag_shadow == true),
         credited_dmg=0,
     }
     state.mobs[#state.mobs + 1] = row
@@ -1349,12 +1354,18 @@ function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_c
                     local rem = math.max(0, 1 - state.den_child_dmg)
                     add = state.den_child_count > 0 and math.min(frac / state.den_child_count, rem) or 0
                     state.den_child_dmg = state.den_child_dmg + add
+                elseif row.ag_shadow then
+                    -- Co-spawned AG shadows grant bounded combat credit (capped at 0.4 total
+                    -- across the episode) so Wilson clears them cleanly without farming them.
+                    local rem = math.max(0, 0.4 - state.ag_shadow_dmg)
+                    add = math.min(frac * 0.12, rem)
+                    state.ag_shadow_dmg = state.ag_shadow_dmg + add
                 end
                 state.damage = state.damage + add
                 row.credited_dmg = row.credited_dmg + add
                 row.hp = row.hp - dealt
                 local counter = state.counter
-                if counter and add > 0 and not counter.strike then
+                if counter and not row.ag_shadow and add > 0 and not counter.strike then
                     local elapsed = GetTime() - counter.start
                     if elapsed > 0 and elapsed <= 3 then
                         counter.strike = math.min(add, 0.006)
@@ -1450,7 +1461,12 @@ function score.listen(s)
     -- Measure the change inside this specific transfer, including the active slot.
     s.give = c.inventory.GiveItem
     function c.inventory:GiveItem(item, ...)
-        if not item or not s.loot[item.GUID] then return s.give(self, item, ...) end
+        if not item then return s.give(self, item, ...) end
+        if not s.loot[item.GUID] then
+            local result = s.give(self, item, ...)
+            if result then score.own(s, item) end
+            return result
+        end
         local prefab = item.prefab
         local _, before = self:Has(prefab, 1)
         local result = s.give(self, item, ...)
@@ -1514,8 +1530,28 @@ local function has_room_for(inv, item)
 end
 function score.outcome(s)
     local victory = s.pending == 0
+    local goal_rem_hp, goal_max_hp = 0, 0
     for _, row in ipairs(s.mobs) do
-        if row.goal and not row.dead then victory = false end
+        if row.goal then
+            goal_max_hp = goal_max_hp + (row.maxhp or 0)
+            if not row.dead then
+                victory = false
+                local cur_hp = row.hp or 0
+                if row.ent and row.ent:IsValid() and row.ent.components and row.ent.components.health then
+                    cur_hp = math.max(0, row.ent.components.health.currenthealth or cur_hp)
+                end
+                goal_rem_hp = goal_rem_hp + cur_hp
+            end
+        end
+    end
+    local remaining_goal_hp_frac = 0
+    if victory then
+        remaining_goal_hp_frac = 0
+    elseif s.pending > 0 and goal_max_hp <= 0 then
+        remaining_goal_hp_frac = 1
+    elseif goal_max_hp > 0 then
+        local pending_frac = s.pending > 0 and 0.25 or 0
+        remaining_goal_hp_frac = math.min(1, math.max(0, goal_rem_hp / goal_max_hp + pending_frac))
     end
     local remaining = s.required - s.collected
     local health = s.player.components.health
@@ -1584,7 +1620,7 @@ function score.outcome(s)
     return dead, victory, damage, s.kills, s.hurt, s.healed, s.hits,
            s.forage, s.crafts, s.fuels, remaining, misc_penalty,
            mid_abandoned_pen, end_abandoned_pen, recoverable, hp,
-           s.charlie_hits
+           s.charlie_hits, remaining_goal_hp_frac
 end
 
 -- The four native-trial worlds are already populated when recording starts.
@@ -1639,9 +1675,15 @@ impl TrialScore {
             return Ok(0.0);
         }
         let outcome: Outcome = self.sample.call(&self.state)?;
-        let (reward, done) =
-            self.reward
-                .update(outcome, mode, timeout, false, true, RewardConfig::default());
+        let (reward, done) = self.reward.update(
+            outcome,
+            mode,
+            timeout,
+            false,
+            true,
+            0.0,
+            RewardConfig::default(),
+        );
         self.finished = done.is_some();
         Ok(reward)
     }
@@ -2025,19 +2067,40 @@ local function setup(plan)
     s.last_nm_phase = nm_phase
     local function grant(spec, equip)
         local name, count, pct = spec[1], spec[2] or 1, spec[3] or 1
+        local container, target_slot = spec[4] or 0, spec[5] or 0
         local item = require_spawn(name)
         if count > 1 and item.components.stackable then
             item.components.stackable:SetStackSize(count)
         end
         apply_condition(item, pct)
         score.own(s, item)
-        assert(inv:GiveItem(item), "cannot give "..name)
         if equip then
+            assert(inv:GiveItem(item), "cannot give "..name)
             inv:Equip(item)
             assert(inv:GetEquippedItem(item.components.equippable.equipslot) == item, "cannot equip "..name)
             if name == "lantern" and item.components.machine and not item.components.machine:IsOn() then
                 item.components.machine:TurnOn()
             end
+        else
+            local placed = false
+            if container == 1 then
+                local ov = inv:GetOverflowContainer()
+                if ov and target_slot >= 1 and target_slot <= (ov.numslots or 0) then
+                    placed = ov:GiveItem(item, target_slot, nil, false) == true
+                end
+                if not placed and ov then
+                    placed = ov:GiveItem(item, nil, nil, false) == true
+                end
+            end
+            if not placed then
+                if target_slot >= 1 and target_slot <= inv:GetNumSlots() and inv:GetItemInSlot(target_slot) == nil then
+                    placed = inv:GiveItem(item, target_slot) and true or false
+                end
+                if not placed then
+                    placed = inv:GiveItem(item) and true or false
+                end
+            end
+            assert(placed, "cannot give "..name)
         end
         return item
     end
@@ -2056,6 +2119,11 @@ local function setup(plan)
 
     -- The optional persistent loadout must not change world spawn RNG.
     math.randomseed(plan.spawn_seed)
+    if plan.ag_shadow_spawns then
+        -- First low-sanity Ruins shadow arrives 8-18s into the boss fight if sanity < 50%.
+        s.ag_next_shadow_tick = math.random(240, 540)
+        s.ag_active_shadow = nil
+    end
     local wake = {}
     for _, spec in ipairs(plan.props) do
         if spec[1] == "spiderden" or spec[1] == "spiderden_2" or spec[1] == "spiderden_3" then
@@ -2182,6 +2250,59 @@ local function advance(s, tick, phase, frac, season)
             end
         end
     end
+    if s.plan.ag_shadow_spawns then
+        local sh = s.ag_active_shadow
+        if sh ~= nil then
+            local alive = sh:IsValid() and sh.components and sh.components.health and not sh.components.health:IsDead()
+            if not alive then
+                s.ag_active_shadow = nil
+                s.ag_next_shadow_tick = tick + math.random(750, 1350)
+            end
+        end
+        if s.ag_active_shadow == nil and s.ag_next_shadow_tick and tick >= s.ag_next_shadow_tick then
+            local w = s.player
+            local sanity = w and w:IsValid() and w.components and w.components.sanity
+            local health = w and w:IsValid() and w.components and w.components.health
+            if sanity and health and not health:IsDead() and sanity:GetPercent() < 0.50 then
+                local kind
+                if sanity:IsCrazy() then
+                    kind = (sanity:GetPercent() < 0.10 and math.random() < 0.50) and "terrorbeak" or "crawlinghorror"
+                else
+                    kind = (math.random() < 0.35) and "nightmarebeak" or "crawlingnightmare"
+                end
+                local px, _, pz = w.Transform:GetWorldPosition()
+                local map = TheWorld and TheWorld.Map
+                local sx, sz = nil, nil
+                local base_a = math.random() * 6.2831853
+                for attempt = 0, 15 do
+                    local a = base_a + attempt * 0.3926991
+                    local d = 10.0 + (attempt % 3) * 2.0
+                    local cx, cz = px + math.cos(a) * d, pz + math.sin(a) * d
+                    if map == nil or map:IsPassableAtPoint(cx, 0, cz) then
+                        sx, sz = cx, cz
+                        break
+                    end
+                end
+                if sx ~= nil then
+                    local m = require_spawn(kind)
+                    m.Transform:SetPosition(sx, 0, sz)
+                    make_hot(m)
+                    score.mob(s, m, #s.mobs + 1, false, false, false, false, true)
+                    if m.components.combat then
+                        m.components.combat:SetTarget(w)
+                    end
+                    s.ag_active_shadow = m
+                    spawned = spawned or {}
+                    spawned[#spawned + 1] = m.GUID
+                else
+                    s.ag_next_shadow_tick = tick + 120
+                end
+            else
+                -- Re-check in 5s if sanity recovers above 50% (rewards sanity management).
+                s.ag_next_shadow_tick = tick + 150
+            end
+        end
+    end
     return spawned
 end
 
@@ -2258,6 +2379,14 @@ struct Reward {
     equip_switches: u32,
     equip_gap: u8,
     charged_switches: u32,
+    // Bounded active-combat engagement stall tracker (FightClear / TargetMobs).
+    prev_damage_total: f32,
+    prev_healed_total: f32,
+    no_dmg_steps: u32,
+    engagement_stall_charged: f32,
+    // Bounded anti-corner-pinning tracker (AG / chasm rooms).
+    corner_pin_steps: u32,
+    corner_pin_charged: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2265,6 +2394,8 @@ struct RewardConfig {
     hit_penalty_mult: f32,
     guardian: bool,
     scavenging: bool,
+    bait_grace: bool,
+    chasm_room: bool,
 }
 
 impl Default for RewardConfig {
@@ -2273,6 +2404,8 @@ impl Default for RewardConfig {
             hit_penalty_mult: 1.0,
             guardian: false,
             scavenging: false,
+            bait_grace: false,
+            chasm_room: false,
         }
     }
 }
@@ -2296,12 +2429,14 @@ struct Outcome(
     u32,   // 14: recoverable_abandoned_gear (incl. dropped lantern/torch recovery gate)
     f32,   // 15: current_hp
     u32,   // 16: charlie_hits (authoritative `attackedbygrue` count)
+    f32,   // 17: remaining_goal_hp_frac (0.0..=1.0 surviving goal mob HP fraction)
 );
 
 impl mlua::FromLuaMulti for Outcome {
     fn from_lua_multi(mut values: mlua::MultiValue, lua: &mlua::Lua) -> mlua::Result<Self> {
         let mut next = || values.pop_front().unwrap_or(mlua::Value::Nil);
         Ok(Self(
+            mlua::FromLua::from_lua(next(), lua)?,
             mlua::FromLua::from_lua(next(), lua)?,
             mlua::FromLua::from_lua(next(), lua)?,
             mlua::FromLua::from_lua(next(), lua)?,
@@ -2326,7 +2461,7 @@ impl mlua::FromLuaMulti for Outcome {
 impl mlua::IntoLuaMulti for Outcome {
     fn into_lua_multi(self, lua: &mlua::Lua) -> mlua::Result<mlua::MultiValue> {
         use mlua::IntoLua;
-        let mut mv = mlua::MultiValue::with_capacity(17);
+        let mut mv = mlua::MultiValue::with_capacity(18);
         mv.push_back(self.0.into_lua(lua)?);
         mv.push_back(self.1.into_lua(lua)?);
         mv.push_back(self.2.into_lua(lua)?);
@@ -2344,6 +2479,7 @@ impl mlua::IntoLuaMulti for Outcome {
         mv.push_back(self.14.into_lua(lua)?);
         mv.push_back(self.15.into_lua(lua)?);
         mv.push_back(self.16.into_lua(lua)?);
+        mv.push_back(self.17.into_lua(lua)?);
         Ok(mv)
     }
 }
@@ -2377,7 +2513,7 @@ impl Reward {
         lit_or_nv: bool,
     ) -> bool {
         const ANCHOR_RADIUS: f32 = 3.0;
-        let Outcome(dead, killed_all, .., recoverable_abandoned, _, _) = *outcome;
+        let Outcome(dead, killed_all, .., recoverable_abandoned, _, _, _) = *outcome;
         // Start only after cleanup: Wilson spawns at the anchor. Charge up
         // to one point for the first eight units outside the victory radius.
         // Only new minima refund it. Losing the gate freezes the balance.
@@ -2490,6 +2626,109 @@ impl Reward {
         gain / 20.0
     }
 
+    /// Bounded active-combat engagement pressure in `FightClear` / `TargetMobs`.
+    /// Pauses when dark, healing, dodging an active attack windup, or no live target is visible.
+    fn engagement_stall_cost(
+        &mut self,
+        mode: TaskMode,
+        outcome: &Outcome,
+        view: &ZeroCheatView,
+        lit_or_nv: bool,
+        cfg: RewardConfig,
+    ) -> f32 {
+        if !matches!(mode, TaskMode::FightClear | TaskMode::TargetMobs)
+            || outcome.0
+            || outcome.1
+        {
+            self.no_dmg_steps = 0;
+            return 0.0;
+        }
+        let dealt_progress = outcome.2 > self.prev_damage_total + 1e-6;
+        let healed_now = outcome.5 > self.prev_healed_total + 1e-6;
+        self.prev_damage_total = outcome.2;
+        self.prev_healed_total = outcome.5;
+        if dealt_progress {
+            self.no_dmg_steps = 0;
+            return 0.0;
+        }
+        if !lit_or_nv || healed_now {
+            return 0.0;
+        }
+        let mut target_visible = false;
+        let mut in_dodge_window = false;
+        for e in &view.entities {
+            if e.is_dead_or_corpse {
+                continue;
+            }
+            let dist = (e.x - view.player.x).hypot(e.z - view.player.z);
+            let is_live_target = if mode == TaskMode::TargetMobs {
+                e.is_designated_target
+            } else {
+                e.has_combat && (e.is_hostile || e.is_aggroed || e.is_epic || e.is_monster)
+            };
+            if is_live_target && dist <= 22.0 {
+                target_visible = true;
+            }
+            if (e.is_hostile || e.is_aggroed || e.is_epic) && e.attacking && dist <= 7.0 {
+                in_dodge_window = true;
+            }
+        }
+        if !target_visible || in_dodge_window {
+            return 0.0;
+        }
+        self.no_dmg_steps += 1;
+        let grace_steps = if cfg.guardian || cfg.bait_grace {
+            150
+        } else {
+            90
+        };
+        if self.no_dmg_steps <= grace_steps {
+            return 0.0;
+        }
+        let rem = (2.0 - self.engagement_stall_charged).max(0.0);
+        let charge = 0.003f32.min(rem);
+        self.engagement_stall_charged += charge;
+        charge
+    }
+
+    /// Bounded anti-corner-pinning pressure for Ancient Guardian & chasm rooms when Wilson
+    /// backs into a tight chasm/wall dead-end while a hostile boss/mob is closing in.
+    fn corner_pin_cost(
+        &mut self,
+        outcome: &Outcome,
+        view: &ZeroCheatView,
+        cfg: RewardConfig,
+    ) -> f32 {
+        if !(cfg.guardian || cfg.chasm_room) || outcome.0 || outcome.1 {
+            self.corner_pin_steps = 0;
+            return 0.0;
+        }
+        let tight_rays = view
+            .env
+            .clr8
+            .iter()
+            .filter(|&&r| r < 3.5 / crate::NATIVE_V1_RAY_RANGE)
+            .count();
+        let hostile_close = view.entities.iter().any(|e| {
+            let dist = (e.x - view.player.x).hypot(e.z - view.player.z);
+            !e.is_dead_or_corpse
+                && dist <= 9.0
+                && (e.is_epic || (e.has_combat && (e.is_hostile || e.is_aggroed)))
+        });
+        if tight_rays >= 5 && hostile_close {
+            self.corner_pin_steps += 1;
+            if self.corner_pin_steps > 15 {
+                let rem = (1.5 - self.corner_pin_charged).max(0.0);
+                let charge = 0.004f32.min(rem);
+                self.corner_pin_charged += charge;
+                return charge;
+            }
+        } else {
+            self.corner_pin_steps = 0;
+        }
+        0.0
+    }
+
     fn update(
         &mut self,
         result: Outcome,
@@ -2497,6 +2736,7 @@ impl Reward {
         timed_out: bool,
         escaped: bool,
         at_anchor: bool,
+        elapsed_frac: f32,
         cfg: RewardConfig,
     ) -> (f32, Option<TerminalOutcome>) {
         let Outcome(
@@ -2517,6 +2757,7 @@ impl Reward {
             recoverable_abandoned,
             _hp,
             _charlie_hits,
+            remaining_goal_hp_frac,
         ) = result;
         let combat_done = killed_all && recoverable_abandoned == 0;
         let win = !dead
@@ -2537,10 +2778,10 @@ impl Reward {
         // after self-damage, re-killing a healed mob, dropping/picking owned
         // gear, or spamming crafts/refuels/forage.
         // A heal helps Wilson survive, but cannot erase the cost of taking a hit.
-        // Charge the first few contacts immediately, even through strong armor.
+        // Charge damage taken and first hits aggressively so clean kiting dominates.
         let score = damage + kills as f32 * 0.5
-            - cfg.hit_penalty_mult * (lost - 0.2 * healed.min(lost)) / 60.0
-            - 0.08 * hits.min(8) as f32
+            - cfg.hit_penalty_mult * (lost - 0.15 * healed.min(lost)) / 50.0
+            - 0.12 * hits.min(10) as f32
             + 0.08 * forage.min(10) as f32
             + 0.15 * crafts.min(3) as f32
             + 0.10 * fuels.min(3) as f32
@@ -2553,20 +2794,57 @@ impl Reward {
         let step_cost = if cfg.guardian { 0.0002 } else { 0.001 };
         let mut reward = score - self.cumulative - step_cost;
         self.cumulative = score;
+        let elapsed_frac = elapsed_frac.clamp(0.0, 1.0);
+        let rem_hp = remaining_goal_hp_frac.clamp(0.0, 1.0);
         let terminal = if dead {
             reward -= 3.0;
             Some(TerminalOutcome::Death)
         } else if win {
-            reward += 3.0 + (1.0 - hits as f32 / 4.0).max(0.0);
+            if cfg.guardian {
+                let speed_bonus = 3.0 * (1.0 - elapsed_frac);
+                let clean_bonus = 2.0 * (1.0 - hits as f32 / 12.0).clamp(0.0, 1.0);
+                reward += 6.0 + speed_bonus + clean_bonus;
+            } else if matches!(
+                mode,
+                TaskMode::FightClear | TaskMode::TargetMobs | TaskMode::DefendOnly
+            ) {
+                let clean_bonus = 2.0 * (1.0 - hits as f32 / 4.0).clamp(0.0, 1.0);
+                let clean_scale = (1.0 - hits as f32 / 6.0).clamp(0.35, 1.0);
+                let dps_bonus = 1.5 * (1.0 - elapsed_frac).powf(0.75) * clean_scale;
+                reward += 3.0 + clean_bonus + dps_bonus;
+            } else {
+                reward += 3.0 + (1.0 - hits as f32 / 4.0).max(0.0);
+            }
             if mode != TaskMode::EvadeEscape && end_abandoned_pen > 0.0 {
                 reward -= end_abandoned_pen;
             }
             Some(TerminalOutcome::Victory)
         } else if timed_out {
-            reward -= if mode == TaskMode::ForageSurvive && !cfg.scavenging {
-                0.1
-            } else {
-                1.0
+            // Close the Timeout fleeing loophole: running out the clock in FightClear/TargetMobs
+            // penalizes at least as hard as Death (scaled by remaining goal HP).
+            reward -= match mode {
+                TaskMode::FightClear | TaskMode::TargetMobs => {
+                    if cfg.guardian {
+                        3.5 + 3.5 * rem_hp
+                    } else {
+                        4.0 + 3.0 * rem_hp
+                    }
+                }
+                TaskMode::DefendOnly => {
+                    if killed_all {
+                        2.0
+                    } else {
+                        3.0 + 2.0 * rem_hp
+                    }
+                }
+                TaskMode::EvadeEscape => 2.0,
+                TaskMode::ForageSurvive => {
+                    if cfg.scavenging {
+                        1.5
+                    } else {
+                        0.1
+                    }
+                }
             };
             if mode != TaskMode::EvadeEscape && end_abandoned_pen > 0.0 {
                 reward -= end_abandoned_pen;
@@ -2823,6 +3101,9 @@ impl RealLuaEnv {
             hit_penalty_mult: plan.hit_penalty_mult,
             guardian: self.scenario == Scenario::AncientGuardian,
             scavenging: plan.scavenging,
+            bait_grace: plan.live_den || self.scenario == Scenario::OwS2BeefaloHerdSplit,
+            chasm_room: self.scenario == Scenario::AncientGuardian
+                || self.scenario.uses_synthetic_chasm(),
         };
         // F-004: Always consume the skill draw so pinning `torch_toss_skill` to the
         // sampled value preserves the exact same `spawn_seed` and initial state.
@@ -3112,12 +3393,14 @@ impl RealLuaEnv {
             waypoint_distance.unwrap_or(f32::INFINITY),
             lit_or_nv,
         );
+        let elapsed_frac = self.steps as f32 / self.horizon.max(1) as f32;
         let (mut reward, done) = self.reward.update(
             outcome,
             self.task.mode,
             self.steps >= self.horizon,
             escaped,
             at_anchor,
+            elapsed_frac,
             self.reward_cfg,
         );
         // Opening damage compounds through the rest of the fight. Charge it
@@ -3126,6 +3409,16 @@ impl RealLuaEnv {
             reward -= self.last_step_damage / 120.0;
         }
         reward -= stall_cost;
+        reward -= self.reward.engagement_stall_cost(
+            self.task.mode,
+            &outcome,
+            &self.delivered,
+            lit_or_nv,
+            self.reward_cfg,
+        );
+        reward -= self
+            .reward
+            .corner_pin_cost(&outcome, &self.delivered, self.reward_cfg);
         reward -= self.reward.equip_cost(action, &self.delivered.inv, lit_or_nv);
         if let Some(distance) = escape_distance {
             reward += self.reward.escape_progress(distance);
@@ -3421,13 +3714,30 @@ mod tests {
                 .lua()
                 .create_function(move |_, _: Table| {
                     Ok(Outcome(
-                        false, won, 0.0, 0, 120.0, 0.0, 4, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 30.0, 0,
+                        false,
+                        won,
+                        0.0,
+                        0,
+                        120.0,
+                        0.0,
+                        4,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0,
+                        30.0,
+                        0,
+                        if won { 0.0 } else { 1.0 },
                     ))
                 })
                 .unwrap();
             let (reward, done) = env.step(NativeAction::default()).unwrap();
             assert!(done && env.steps == 0);
-            assert!(if won { reward < 2.2 } else { reward <= -2.2 });
+            assert!(if won { reward < 2.2 } else { reward <= -6.0 });
             let pool = crate::MpSimPool::encoded_fixture(&assets.options, &env);
             let handle = crate::DstPoolHandle::from_fixture(pool);
             unsafe {
@@ -3665,9 +3975,12 @@ mod tests {
                 local inv = s.player.components.inventory
                 local pf = inv:FindItem(function(i) return i.prefab == "panflute" end)
                 if not pf then
+                    -- Clear slot 1 if full-inventory stress rolled so GiveItem succeeds.
+                    if inv:IsFull() and inv.itemslots[1] then
+                        inv:RemoveItemBySlot(1):Remove()
+                    end
                     pf = SpawnPrefab("panflute")
-                    inv:GiveItem(pf)
-                    -- score.own runs on itemget!
+                    assert(inv:GiveItem(pf), "give panflute failed")
                 end
                 pf.components.instrument:Play(s.player)
             "#,
@@ -3686,8 +3999,12 @@ mod tests {
             .load(
                 r#"
                 local s = ...
+                local inv = s.player.components.inventory
+                if inv:IsFull() and inv.itemslots[1] then
+                    inv:RemoveItemBySlot(1):Remove()
+                end
                 local pf = SpawnPrefab("panflute")
-                s.player.components.inventory:GiveItem(pf)
+                assert(inv:GiveItem(pf), "give panflute failed")
                 pf.components.instrument:Play(s.player)
             "#,
             )
@@ -4199,13 +4516,25 @@ mod tests {
             for _,item in pairs(s.loot) do
                 if item.prefab == "meat" then lost = item else table.insert(items, item) end
             end
+            -- Clear non-equipped bag/overflow stacks so pre-existing partial stacks (e.g. twigs/pigskin)
+            -- cannot absorb `items[1]` when testing a genuinely full inventory.
             for i=1,inv.maxslots do
-                if not inv.itemslots[i] then assert(inv:GiveItem(SpawnPrefab("axe"))) end
+                local cur = inv.itemslots[i]
+                if cur then inv:RemoveItemBySlot(i):Remove() end
             end
             local ov = inv:GetOverflowContainer()
             if ov then
                 for i=1,ov.numslots do
-                    if not ov.slots[i] then assert(ov:GiveItem(SpawnPrefab("axe"))) end
+                    local cur = ov.slots[i]
+                    if cur then ov:RemoveItemBySlot(i):Remove() end
+                end
+            end
+            for i=1,inv.maxslots do
+                if not inv.itemslots[i] then assert(inv:GiveItem(SpawnPrefab("axe"), i)) end
+            end
+            if ov then
+                for i=1,ov.numslots do
+                    if not ov.slots[i] then assert(ov:GiveItem(SpawnPrefab("axe"), i)) end
                 end
             end
             inv.ignorefull = true
@@ -4250,6 +4579,23 @@ mod tests {
         assert_eq!(labels[14], 5.0 / 16.0);
         assert_eq!(labels[16 + loot * 16 + 15], 1.0);
         let id = env.view().entities[loot].guid.0;
+        // Remove any pre-existing pigskin clutter stack so `Ents[id]` isn't destroyed by
+        // stack-merging before we test dropping and re-picking the exact same entity GUID.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+            local inv = ThePlayer.components.inventory
+            while true do
+                local cur = inv:FindItem(function(i) return i.prefab == "pigskin" end)
+                if not cur then break end
+                inv:RemoveItem(cur, true):Remove()
+            end
+        "#,
+            )
+            .exec()
+            .unwrap();
         let transfer: Function = env
             .sim
             .host()
@@ -4284,7 +4630,7 @@ mod tests {
     #[test]
     fn defense_deficit_waits_for_clearance_and_refunds_only_new_minima() {
         let clear = Outcome(
-            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0,
+            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0, 0.0,
         );
         let mut fighting = clear;
         fighting.1 = false;
@@ -4299,6 +4645,7 @@ mod tests {
                 false,
                 false,
                 at_anchor,
+                1.0,
                 RewardConfig::default(),
             );
             // Remove only the ordinary step cost.
@@ -4317,18 +4664,26 @@ mod tests {
         assert_eq!(step(clear, 5.0, true), (0.0, None));
         assert_eq!(step(clear, 3.0, false), (0.25, None));
         assert_eq!(step(clear, 8.0, true), (0.0, None));
-        assert_eq!(step(clear, 3.0, true), (4.0, Some(TerminalOutcome::Victory)));
+        assert_eq!(step(clear, 3.0, true), (5.0, Some(TerminalOutcome::Victory)));
     }
 
     #[test]
     fn defense_deficit_is_capped_and_only_applies_to_live_defenders() {
         let clear = Outcome(
-            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0, 0,
+            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0, 0, 0.0,
         );
         let score = |mode, distance, outcome| {
             let mut reward = Reward::default();
             let at_anchor = reward.defense_anchor(mode, &outcome, distance, true);
-            reward.update(outcome, mode, true, false, at_anchor, RewardConfig::default())
+            reward.update(
+                outcome,
+                mode,
+                true,
+                false,
+                at_anchor,
+                1.0,
+                RewardConfig::default(),
+            )
         };
         let mut dead = clear;
         dead.0 = true;
@@ -4338,7 +4693,7 @@ mod tests {
         }
         let (r, done) = score(TaskMode::DefendOnly, 50.0, clear);
         assert_eq!(done, Some(TerminalOutcome::Timeout));
-        assert!((r + 2.001).abs() < 1e-6);
+        assert!((r + 3.001).abs() < 1e-6);
     }
 
     #[test]
@@ -4518,7 +4873,7 @@ mod tests {
     #[test]
     fn guardian_progress_and_first_hits_are_charged_only_once() {
         let mut outcome = Outcome(
-            false, false, 0.005, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0,
+            false, false, 0.005, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0, 0.995,
         );
         let cfg = RewardConfig {
             guardian: true,
@@ -4527,13 +4882,13 @@ mod tests {
         let mut reward = Reward::default();
         let mut step = |obs| {
             reward
-                .update(obs, TaskMode::FightClear, false, false, true, cfg)
+                .update(obs, TaskMode::FightClear, false, false, true, 0.1, cfg)
                 .0
         };
         assert!((step(outcome) - 0.0048).abs() < 1e-6);
         assert_eq!(step(outcome), -0.0002);
         outcome.6 = 1;
-        assert!((step(outcome) + 0.0802).abs() < 1e-6);
+        assert!((step(outcome) + 0.1202).abs() < 1e-6);
         assert_eq!(step(outcome), -0.0002);
     }
 
@@ -4936,7 +5291,7 @@ mod tests {
     #[test]
     fn healing_cannot_refund_more_than_a_fifth_of_damage() {
         let outcome = Outcome(
-            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0, 0,
+            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0, 0, 1.0,
         );
         let mut reward = Reward::default();
         let (r, done) = reward.update(
@@ -4945,10 +5300,11 @@ mod tests {
             false,
             false,
             true,
+            0.0,
             RewardConfig::default(),
         );
         assert!(r < 0.0 && done.is_none());
-        assert!((r + 8.0 / 60.0 + 0.001).abs() < 1e-6);
+        assert!((r + 8.5 / 50.0 + 0.001).abs() < 1e-6);
         assert_eq!(
             reward.update(
                 outcome,
@@ -4956,6 +5312,7 @@ mod tests {
                 false,
                 false,
                 true,
+                0.0,
                 RewardConfig::default(),
             ),
             (-0.001, None)
@@ -5737,11 +6094,14 @@ mod tests {
             "delayed mob spawned while GetTime() < min_attack_period must still start hot"
         );
 
-        // Require the hot spray within 4s. The first launched spore then takes
+        // Require the hot spray within 4s. Each launched spore then takes
         // 50 native ticks in cough_out before it can enter idle_flight_loop.
+        // Anchor the 50-tick launch window to when the spray ring appears so an
+        // early single passive `periodicspawner` spore at t~2s cannot cut off
+        // the 12-spore attack spray mid-timeline.
         const SPRAY_DEADLINE: usize = 4 * 15;
         const LAUNCH_STEPS: usize = 50 / 2;
-        let mut first_spore_step = None;
+        let mut ring_step = None;
         let mut saw_spore_ring = false;
         let mut tracked_spore_guid = None;
         for step in 1..=SPRAY_DEADLINE + LAUNCH_STEPS {
@@ -5753,7 +6113,6 @@ mod tests {
                 .filter(|e| e.prefab == "spore_moon")
                 .collect();
             for sp in &spores {
-                first_spore_step.get_or_insert(step);
                 assert!(
                     sp.is_hazard_or_web,
                     "spore_moon must be flagged is_hazard_or_web"
@@ -5764,7 +6123,10 @@ mod tests {
                     sp.effect_radius
                 );
             }
-            saw_spore_ring |= spores.len() >= 10;
+            if spores.len() >= 10 {
+                saw_spore_ring = true;
+                ring_step.get_or_insert(step);
+            }
             assert!(
                 step < SPRAY_DEADLINE || saw_spore_ring,
                 "hot hostile mushgnome must spray >= 10 spore_moons within 4s"
@@ -5779,7 +6141,7 @@ mod tests {
                     break;
                 }
             }
-            if first_spore_step.is_some_and(|first| step >= first + LAUNCH_STEPS) {
+            if ring_step.is_some_and(|first| step >= first + LAUNCH_STEPS) {
                 break;
             }
         }
@@ -8672,5 +9034,254 @@ mod tests {
             still_held,
             "rpc.click must reject TOSS when cursor becomes occupied during RPC latency"
         );
+    }
+
+    #[test]
+    fn phase1_fight_timeout_closes_flee_loophole_and_rewards_fast_clean_dps() {
+        let untouched = Outcome(
+            false, false, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0, 1.0,
+        );
+        let dead = Outcome(
+            true, false, 0.5, 0, 150.0, 0.0, 5, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 0.0, 0, 0.5,
+        );
+        let (to_r, to_done) = Reward::default().update(
+            untouched,
+            TaskMode::FightClear,
+            true,
+            false,
+            true,
+            1.0,
+            RewardConfig::default(),
+        );
+        let (dead_r, dead_done) = Reward::default().update(
+            dead,
+            TaskMode::FightClear,
+            false,
+            false,
+            true,
+            0.3,
+            RewardConfig::default(),
+        );
+        assert_eq!(to_done, Some(TerminalOutcome::Timeout));
+        assert_eq!(dead_done, Some(TerminalOutcome::Death));
+        assert!(
+            to_r <= dead_r,
+            "untouched FightClear timeout ({to_r}) must be at least as costly as fighting & dying ({dead_r})"
+        );
+
+        let clean_win = Outcome(
+            false, true, 1.0, 1, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0, 0.0,
+        );
+        let fast_clean = Reward::default()
+            .update(
+                clean_win,
+                TaskMode::FightClear,
+                false,
+                false,
+                true,
+                0.15,
+                RewardConfig::default(),
+            )
+            .0;
+        let slow_clean = Reward::default()
+            .update(
+                clean_win,
+                TaskMode::FightClear,
+                false,
+                false,
+                true,
+                0.90,
+                RewardConfig::default(),
+            )
+            .0;
+        let sloppy_win = Outcome(
+            false, true, 1.0, 1, 60.0, 0.0, 3, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 90.0, 0, 0.0,
+        );
+        let fast_sloppy = Reward::default()
+            .update(
+                sloppy_win,
+                TaskMode::FightClear,
+                false,
+                false,
+                true,
+                0.15,
+                RewardConfig::default(),
+            )
+            .0;
+        assert!(
+            fast_clean > slow_clean + 0.8,
+            "fast clean kill ({fast_clean}) must strongly beat slow timid kill ({slow_clean})"
+        );
+        assert!(
+            fast_clean > fast_sloppy + 2.5,
+            "zero-hit fast kill ({fast_clean}) must strongly beat face-tank kill ({fast_sloppy})"
+        );
+
+        // Engagement stall: charges after 90-step grace when visible hostile is untouched,
+        // pauses during active attack windup or darkness, and stays capped at 2.0.
+        let mut view = ZeroCheatView::default();
+        view.entities.push(crate::ClientEntitySnap {
+            guid: Guid(99),
+            has_combat: true,
+            is_hostile: true,
+            x: 8.0,
+            z: 0.0,
+            ..Default::default()
+        });
+        let mut rew = Reward::default();
+        for _ in 0..90 {
+            assert_eq!(
+                rew.engagement_stall_cost(
+                    TaskMode::FightClear,
+                    &untouched,
+                    &view,
+                    true,
+                    RewardConfig::default()
+                ),
+                0.0
+            );
+        }
+        let charge1 = rew.engagement_stall_cost(
+            TaskMode::FightClear,
+            &untouched,
+            &view,
+            true,
+            RewardConfig::default(),
+        );
+        assert!(charge1 > 0.0);
+        // Pause during dodge window (enemy attacking within 7u).
+        view.entities[0].x = 5.0;
+        view.entities[0].attacking = true;
+        assert_eq!(
+            rew.engagement_stall_cost(
+                TaskMode::FightClear,
+                &untouched,
+                &view,
+                true,
+                RewardConfig::default()
+            ),
+            0.0
+        );
+        // Corner pinning charges when >= 5 clr8 rays < 3.5u and boss within 9u.
+        view.env.clr8 = [0.1, 0.1, 0.1, 0.1, 0.1, 0.5, 0.5, 0.5];
+        view.entities[0].is_epic = true;
+        let ag_cfg = RewardConfig {
+            guardian: true,
+            chasm_room: true,
+            ..Default::default()
+        };
+        for _ in 0..15 {
+            assert_eq!(rew.corner_pin_cost(&untouched, &view, ag_cfg), 0.0);
+        }
+        assert!(rew.corner_pin_cost(&untouched, &view, ag_cfg) > 0.0);
+    }
+
+    #[test]
+    fn phase1_shuffled_cluttered_inventories_and_ag_shadow_realism() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::AncientGuardian];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let mut saw_low_sanity = false;
+        let mut saw_high_sanity = false;
+        let mut saw_overflow_items = false;
+        let mut saw_shuffled_gaps = false;
+        let mut low_sanity_seed = None;
+        let mut high_sanity_seed = None;
+        for seed in 1u64..40 {
+            env.reset(Some(seed)).unwrap();
+            let v = env.view();
+            if v.player.sanity < 100.0 {
+                saw_low_sanity = true;
+                low_sanity_seed.get_or_insert(seed);
+            } else {
+                saw_high_sanity = true;
+                high_sanity_seed.get_or_insert(seed);
+            }
+            let main_occupied: Vec<usize> = (3..18).filter(|&s| v.inv[s].is_some()).collect();
+            let ov_occupied: Vec<usize> = (18..32).filter(|&s| v.inv[s].is_some()).collect();
+            if !ov_occupied.is_empty() {
+                saw_overflow_items = true;
+            }
+            if let Some(&max_s) = main_occupied.last() {
+                if main_occupied.len() < (max_s - 3 + 1) {
+                    saw_shuffled_gaps = true;
+                }
+            }
+            assert!(
+                main_occupied.len() + ov_occupied.len() >= 10,
+                "T5 AG kit should have cluttered survival inventory, got {}",
+                main_occupied.len() + ov_occupied.len()
+            );
+        }
+        assert!(saw_low_sanity && saw_high_sanity, "AG must mix low and high sanity arrivals");
+        assert!(saw_overflow_items, "AG T5 backpack episodes must place items in overflow slots");
+        assert!(saw_shuffled_gaps, "Fisher-Yates slot shuffling must leave random slot positions");
+
+        // Verify low-sanity AG spawns a shadow when sanity < 50% (advancing past 540 ticks
+        // with the Guardian paused so standing-still Wilson stays alive to see the spawn).
+        env.reset(low_sanity_seed).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, row in ipairs(s.mobs) do
+                    if row.ent and row.ent:IsValid() then row.ent:StopBrain() end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let mut saw_shadow = false;
+        for _ in 0..320 {
+            if env.step(NativeAction::default()).unwrap().1 {
+                break;
+            }
+            let has_sh: bool = env
+                .sim
+                .host()
+                .lua()
+                .load("return ... and (...).ag_active_shadow ~= nil")
+                .call(&env.state)
+                .unwrap();
+            if has_sh {
+                saw_shadow = true;
+                break;
+            }
+        }
+        assert!(saw_shadow, "low-sanity AG arrival should co-spawn a Ruins shadow");
+
+        // Verify high-sanity AG arrival (>= 50%) suppresses Ruins shadow spawns.
+        env.reset(high_sanity_seed).unwrap();
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                s.player.components.sanity:SetPercent(0.85)
+                for _, row in ipairs(s.mobs) do
+                    if row.ent and row.ent:IsValid() then row.ent:StopBrain() end
+                end
+            "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        for _ in 0..320 {
+            if env.step(NativeAction::default()).unwrap().1 {
+                break;
+            }
+            let has_sh: bool = env
+                .sim
+                .host()
+                .lua()
+                .load("return ... and (...).ag_active_shadow ~= nil")
+                .call(&env.state)
+                .unwrap();
+            assert!(!has_sh, "high-sanity AG arrival must not spawn a Ruins shadow");
+        }
     }
 }

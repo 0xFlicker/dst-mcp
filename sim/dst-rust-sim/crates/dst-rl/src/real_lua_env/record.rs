@@ -591,11 +591,14 @@ mod tests {
         assert_eq!(
             Reward::default()
                 .update(
-                    Outcome(false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0., 0., 0., 0, 150., 0),
+                    Outcome(
+                        false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0., 0., 0., 0, 150., 0, 0.0
+                    ),
                     TaskMode::ForageSurvive,
                     true,
                     false,
                     true,
+                    1.0,
                     RewardConfig {
                         scavenging: true,
                         ..RewardConfig::default()
@@ -613,15 +616,33 @@ mod tests {
         for (won, expected) in [(false, "timeout"), (true, "victory")] {
             let (reward, terminal) = Reward::default().update(
                 Outcome(
-                    false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0, 0., 0., 0., 0, 30., 0,
+                    false,
+                    won,
+                    0.,
+                    0,
+                    120.,
+                    0.,
+                    4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0.,
+                    0.,
+                    0.,
+                    0,
+                    30.,
+                    0,
+                    if won { 0.0 } else { 1.0 },
                 ),
                 TaskMode::FightClear,
                 true,
                 false,
                 true,
+                1.0,
                 RewardConfig::default(),
             );
-            assert!(if won { reward < 2.2 } else { reward <= -2.2 });
+            assert!(if won { reward < 2.2 } else { reward <= -6.0 });
             assert_eq!(terminal.unwrap().as_str(), expected);
             assert_eq!(terminal.unwrap() as u8, if won { 1 } else { 4 });
         }
