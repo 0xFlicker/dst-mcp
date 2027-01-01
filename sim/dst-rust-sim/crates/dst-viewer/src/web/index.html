@@ -663,6 +663,17 @@
     if (hasL && hasD) fillet(x, y + h, x + r, y + h, x, y + h - r);
   }
 
+  function coarseTileOrigin(tr) {
+    const ts = tr.tile_scale || 4.0;
+    const halfW = (tr.width * ts) / 2;
+    const halfH = (tr.height * ts) / 2;
+    return {
+      ts,
+      minX: Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW - ts * 0.5,
+      minZ: Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH - ts * 0.5,
+    };
+  }
+
   function buildStaticTerrainCache(tr, shardHint) {
     if (!tr) return;
     const off = document.createElement('canvas');
@@ -775,8 +786,7 @@
       const tc = turfCanvas.getContext('2d');
       const tcPatterns = new Map();
       const hasCoarse = tr.width > 0 && tr.height > 0 && tr.tiles && tr.tiles.length >= tr.width * tr.height;
-      const halfW = hasCoarse ? (tr.width * ts) / 2 : 0;
-      const halfH = hasCoarse ? (tr.height * ts) / 2 : 0;
+      const { minX: coarseMinX, minZ: coarseMinZ } = hasCoarse ? coarseTileOrigin(tr) : { minX: 0, minZ: 0 };
       const defaultTid = isCaves ? 13 : 6;
       const coarseAt = (tx, ty) => {
         if (!hasCoarse || tx < 0 || tx >= tr.width || ty < 0 || ty >= tr.height) return defaultTid;
@@ -806,8 +816,8 @@
           for (let tx = 0; tx < tr.width; tx++) {
             const tid = coarseAt(tx, ty);
             if (tid === baseTid) continue;
-            const wx0 = tx * ts - halfW;
-            const wz1 = (ty + 1) * ts - halfH;
+            const wx0 = coarseMinX + tx * ts;
+            const wz1 = coarseMinZ + (ty + 1) * ts;
             const sx = ((wx0 - ag.origin_x) / res) * px;
             const sy = off.height - ((wz1 - ag.origin_z) / res) * px;
             const same = (nx, ny) => coarseAt(nx, ny) === tid;
@@ -879,10 +889,7 @@
       const cellPx = Math.max(2, Math.min(32, Math.floor(4096 / Math.max(w, h))));
       off.width = w * cellPx;
       off.height = h * cellPx;
-      const halfW = (w * ts) / 2,
-        halfH = (h * ts) / 2;
-      const minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
-      const minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
+      const { minX, minZ } = coarseTileOrigin(tr);
       tr.bounds = {
         minX,
         minZ,
@@ -1764,10 +1771,7 @@
       ? cumulativeTileDeltas
       : (frame && frame.tile_deltas ? frame.tile_deltas : []);
     if (showTiles && tileEdits.length > 0 && tr && tr.width > 0 && tr.height > 0) {
-      const ts = tr.tile_scale || 4.0;
-      const halfW = (tr.width * ts) / 2, halfH = (tr.height * ts) / 2;
-      const minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
-      const minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
+      const { ts, minX, minZ } = coarseTileOrigin(tr);
       const cellW = ts * state.cam.scale + 0.5;
       const patterns = new Map();
       for (const td of tileEdits) {
@@ -1873,10 +1877,8 @@
     // Layer 1c: Fog of war veil on unrevealed tiles (strictly bound to current tick!).
     const activeFog = (state.latestFog && state.latestFog.tick === state.tick) ? state.latestFog : null;
     if (showFog && activeFog && activeFog.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
-      const fw = tr.width, fh = tr.height, ts = tr.tile_scale || 4.0;
-      const halfW = (fw * ts) / 2, halfH = (fh * ts) / 2;
-      const minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
-      const minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
+      const fw = tr.width, fh = tr.height;
+      const { ts, minX, minZ } = coarseTileOrigin(tr);
       const [wx0, wz0] = screenToWorld(canvas, 0, 0);
       const [wx1, wz1] = screenToWorld(canvas, w, h);
       const txMin = Math.max(0, Math.floor((wx0 - minX) / ts));
@@ -1968,8 +1970,31 @@
         if (groundEffects.has(e.prefab)) {
           const [sx, sy] = worldToScreen(canvas, e.pos.x, e.pos.z);
           drawGroundEffect(ctx, e, sx, sy, state.cam.scale);
-        } else if (e.prefab === 'ruins_cavein_obstacle') rocks.push(e);
-        else actors.push(e);
+        } else if (e.prefab === 'ruins_cavein_obstacle') {
+          if (e.anim === 'break_small' || e.anim === 'break_big') {
+            const breakTick = typeof e.anim_frame === 'number'
+              ? e.anim_frame
+              : (typeof e.sg_elapsed === 'number' ? e.sg_elapsed * 30 : 999);
+            if (breakTick >= 0 && breakTick < 10) {
+              const [sx, sy] = worldToScreen(canvas, e.pos.x, e.pos.z);
+              const t = breakTick / 10;
+              const r = Math.max(8, (e.anim === 'break_big' ? 1.45 : 1.05) * state.cam.scale * (0.85 + 0.45 * t));
+              ctx.save();
+              ctx.globalAlpha = 0.42 * (1 - t);
+              ctx.fillStyle = 'rgba(182, 162, 138, 0.35)';
+              ctx.strokeStyle = 'rgba(218, 198, 170, 0.75)';
+              ctx.lineWidth = Math.max(1, 1.8 * (1 - t));
+              ctx.setLineDash([4, 3]);
+              ctx.beginPath();
+              ctx.arc(sx, sy, r, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+              ctx.restore();
+            }
+          } else {
+            rocks.push(e);
+          }
+        } else actors.push(e);
       }
       entities = rocks.concat(actors);
     }

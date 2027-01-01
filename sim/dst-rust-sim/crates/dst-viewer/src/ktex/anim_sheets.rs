@@ -25,12 +25,14 @@ use super::{
 };
 
 /// Manifest schema version; bumped whenever sheet layout, pivots, sockets, or gear atlas change.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 /// Native DST `ANIM v4` pixels per DST world unit (exact engine constant for `Transform:SetScale(1)`).
 pub const KLEI_ANIM_PX_PER_WORLD_UNIT: f32 = 150.0;
 
 const MAX_SHEET_WIDTH: u32 = 4096;
 const MAX_SHEET_HEIGHT: u32 = 4096;
+const MAX_SHEET_PAGES: u32 = 8;
+const MULTIPAGE_MIN_CELL_SIZE: u32 = 384;
 const MAX_FRAMES_PER_CLIP: usize = 10;
 const MAX_GEAR_ATLAS_DIM: u32 = 2048;
 const MAX_GEAR_FRAMES: u32 = 64;
@@ -38,7 +40,7 @@ const MAX_GEAR_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
 const GEAR_GUTTER_PX: u32 = 2;
 const GEAR_RASTER_SCALE: f32 = 0.45;
 const MAX_GEAR_SPRITE_DIM: u32 = 128;
-const MAX_RASTER_WORK_PER_FRAME: u64 = 20_000_000;
+const MAX_RASTER_WORK_PER_FRAME: u64 = 32_000_000;
 const MAX_LOOKUP_STEPS_PER_POSE: u64 = 16_384;
 
 fn is_false(v: &bool) -> bool {
@@ -119,9 +121,16 @@ pub struct AnimSheetEntry {
     pub prefab: String,
     /// Relative path under `out_dir` (e.g. `anim_sheets/gen-.../wilson.png`).
     pub path: String,
-    /// Relative path under `anim_sheets/` (e.g. `gen-.../wilson.png`).
+    /// Relative path under `anim_sheets/` (e.g. `gen-.../wilson.png`; page 0 for multi-page sheets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sheet_file: Option<String>,
+    /// Relative paths under `anim_sheets/` for multi-page high-res boss sheets
+    /// (e.g. `["gen-.../minotaur_p0.png", ..., "gen-.../minotaur_p5.png"]`). Omitted when single-page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<Vec<String>>,
+    /// Uniform cell count per page (`cols * rows`) when `pages` has more than one page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells_per_page: Option<u32>,
     /// Relative path under `anim_sheets/` for companion carry-arm sheet (e.g. `gen-.../wilson_carry.png`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carry_sheet: Option<String>,
@@ -532,6 +541,32 @@ const EVERGREEN_CLIPS: &[ClipSpec] = &[
     clip_aliased("stump_normal", &["stump_normal", "stump_short"], &["death"], false),
 ];
 
+const RUINS_CAVEIN_CLIPS: &[ClipSpec] = &[
+    clip_aliased("full1", &["full1"], &["idle"], false),
+    clip("full2", false),
+    clip("full3", false),
+    clip("full4", false),
+    clip("fall1", false),
+    clip("fall2", false),
+    clip("fall3", false),
+    clip("fall4", false),
+    clip_aliased("break_big", &["break_big"], &["death"], false),
+    clip("break_small", false),
+];
+
+const CAVE_FERN_CLIPS: &[ClipSpec] = &[
+    clip_aliased("f1", &["f1"], &["idle"], true),
+    clip("f2", true),
+    clip("f3", true),
+    clip("f4", true),
+    clip("f5", true),
+    clip("f6", true),
+    clip("f7", true),
+    clip("f8", true),
+    clip("f9", true),
+    clip("f10", true),
+];
+
 const ACTOR_SPECS: &[ActorSpec] = &[
     ActorSpec {
         prefab: "wilson",
@@ -559,7 +594,7 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         prefab: "minotaur",
         build_zip: "rook_rhino",
         bank_zips: &["rook", "rook_attacks"],
-        frame_size: 256,
+        frame_size: 448,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
@@ -835,7 +870,7 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         prefab: "deerclops",
         build_zip: "deerclops_build",
         bank_zips: &["deerclops_basic", "deerclops_actions"],
-        frame_size: 256,
+        frame_size: 384,
         transform_scale: 1.65,
         max_frames: 10,
         static_prop: false,
@@ -847,7 +882,7 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         prefab: "dragonfly",
         build_zip: "dragonfly_build",
         bank_zips: &["dragonfly_basic", "dragonfly_actions"],
-        frame_size: 256,
+        frame_size: 384,
         transform_scale: 1.30,
         max_frames: 10,
         static_prop: false,
@@ -859,7 +894,7 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         prefab: "bearger",
         build_zip: "bearger_build",
         bank_zips: &["bearger_basic", "bearger_actions"],
-        frame_size: 256,
+        frame_size: 384,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
@@ -897,8 +932,8 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         bank_zips: &["pillar_ruins"],
         frame_size: 256,
         // `pillar_ruins.zip` includes ~977px of off-screen cave ceiling fade shaft (`y=-2406..112`,
-        // 17.8u unscaled). Scaling by 0.58 yields ~10.0u total billboard height matching real DST.
-        transform_scale: 0.58,
+        // 17.8u unscaled). Scaling by 0.48 yields ~8.4u total billboard height (~3.15u base width).
+        transform_scale: 0.48,
         max_frames: 1,
         static_prop: true,
         tone_ruins_magenta: true,
@@ -1036,6 +1071,30 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         tone_ruins_magenta: false,
         wilson_rig: false,
         clips: EVERGREEN_CLIPS,
+    },
+    ActorSpec {
+        prefab: "ruins_cavein_obstacle",
+        build_zip: "rock_ruins",
+        bank_zips: &["rock_ruins"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        tone_ruins_magenta: true,
+        wilson_rig: false,
+        clips: RUINS_CAVEIN_CLIPS,
+    },
+    ActorSpec {
+        prefab: "cave_fern",
+        build_zip: "cave_ferns",
+        bank_zips: &["cave_ferns"],
+        frame_size: 160,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        clips: CAVE_FERN_CLIPS,
     },
 ];
 
@@ -1944,6 +2003,16 @@ fn decode_build_textures(
     Ok(Some(textures))
 }
 
+fn is_batch_budget_error(err: &KtexError) -> bool {
+    matches!(
+        err,
+        KtexError::Malformed(msg)
+            if msg.ends_with("budget exceeded")
+                && !msg.contains("pose ")
+                && !msg.contains("anim raster")
+    )
+}
+
 fn render_poses_to_sheet(
     poses: &[Vec<Vertex>],
     fit: SharedFrameFit,
@@ -1951,16 +2020,9 @@ fn render_poses_to_sheet(
     rows: u32,
     textures: &[RgbaImage],
     tone_ruins_magenta: bool,
-    budget: &mut ExtractionBudget,
 ) -> Result<RgbaImage, KtexError> {
     let sheet_w = cols * fit.frame_w;
     let sheet_h = rows * fit.frame_h;
-    charge(
-        &mut budget.crop_pixels,
-        u64::from(sheet_w) * u64::from(sheet_h),
-        "anim sheet pixels",
-    )?;
-    charge(&mut budget.sprites, 1, "sprites")?;
 
     let mut sheet_data = vec![0u8; (sheet_w as usize) * (sheet_h as usize) * 4];
     for (idx, pose_verts) in poses.iter().enumerate() {
@@ -1999,6 +2061,70 @@ fn choose_cell_size(preferred: u32, total_frames: u32) -> u32 {
         size = size.saturating_sub(8);
     }
     64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SheetLayout {
+    cell_size: u32,
+    cols: u32,
+    rows: u32,
+    cells_per_page: u32,
+    page_count: u32,
+}
+
+/// Plans single-page or multi-page atlas layout (`<= 4096x4096` per page, `<= MAX_SHEET_PAGES`).
+/// When `page_count > 1`, every page uses identical `(cols, rows)` so WebGL2 cell UV math is uniform.
+fn plan_sheet_layout(preferred: u32, total_frames: u32, allow_multipage: bool) -> SheetLayout {
+    let frames = total_frames.max(1);
+    if !allow_multipage {
+        let cell_size = choose_cell_size(preferred, frames);
+        let max_cols = (MAX_SHEET_WIDTH / cell_size).max(1);
+        let cols = frames.min(max_cols).max(1);
+        let rows = frames.div_ceil(cols).max(1);
+        return SheetLayout {
+            cell_size,
+            cols,
+            rows,
+            cells_per_page: cols * rows,
+            page_count: 1,
+        };
+    }
+
+    let mut size = preferred.clamp(64, MAX_SHEET_WIDTH);
+    size -= size % 8;
+    while size > 64 {
+        let max_cols = (MAX_SHEET_WIDTH / size).max(1);
+        let max_rows = (MAX_SHEET_HEIGHT / size).max(1);
+        let cap_per_page = max_cols.saturating_mul(max_rows);
+        if cap_per_page.saturating_mul(MAX_SHEET_PAGES) >= frames {
+            let page_count = frames.div_ceil(cap_per_page).max(1);
+            let (cols, rows) = if page_count == 1 {
+                let c = frames.min(max_cols).max(1);
+                (c, frames.div_ceil(c).max(1))
+            } else {
+                (max_cols, max_rows)
+            };
+            return SheetLayout {
+                cell_size: size,
+                cols,
+                rows,
+                cells_per_page: cols * rows,
+                page_count,
+            };
+        }
+        size = size.saturating_sub(8);
+    }
+    let max_cols = (MAX_SHEET_WIDTH / 64).max(1);
+    let max_rows = (MAX_SHEET_HEIGHT / 64).max(1);
+    let cap_per_page = max_cols * max_rows;
+    let page_count = frames.div_ceil(cap_per_page).max(1);
+    SheetLayout {
+        cell_size: 64,
+        cols: max_cols,
+        rows: max_rows,
+        cells_per_page: cap_per_page,
+        page_count,
+    }
 }
 
 fn extract_actor_sheet(
@@ -2151,7 +2277,8 @@ fn extract_actor_sheet(
     }
 
     let total_frames = base_poses.len() as u32;
-    let cell_size = choose_cell_size(spec.frame_size, total_frames);
+    let allow_multipage = spec.frame_size >= MULTIPAGE_MIN_CELL_SIZE;
+    let layout = plan_sheet_layout(spec.frame_size, total_frames, allow_multipage);
 
     // Compute one shared projection across base (+ carry if Wilson) so both sheets align identically!
     let fit = if spec.wilson_rig {
@@ -2160,37 +2287,71 @@ fn extract_actor_sheet(
             .chain(carry_poses.iter())
             .cloned()
             .collect();
-        compute_shared_fit(&combined, cell_size, cell_size)?
+        compute_shared_fit(&combined, layout.cell_size, layout.cell_size)?
     } else {
-        compute_shared_fit(&base_poses, cell_size, cell_size)?
+        compute_shared_fit(&base_poses, layout.cell_size, layout.cell_size)?
     };
 
-    let max_cols = (MAX_SHEET_WIDTH / cell_size).max(1);
-    let cols = total_frames.min(max_cols).max(1);
-    let rows = total_frames.div_ceil(cols).max(1);
-
-    let sheet_img = render_poses_to_sheet(
-        &base_poses,
-        fit,
-        cols,
-        rows,
-        &textures,
-        spec.tone_ruins_magenta,
-        budget,
+    // Reserve the full pixel + sprite budget across all pages (and Wilson's carry sheet) upfront
+    // BEFORE writing page 0, while still allocating/dropping only one page RGBA buffer at a time.
+    let sheet_w = layout.cols * fit.frame_w;
+    let sheet_h = layout.rows * fit.frame_h;
+    let page_pixels = u64::from(sheet_w)
+        .checked_mul(u64::from(sheet_h))
+        .ok_or_else(|| invalid("anim sheet pixel count overflow"))?;
+    let total_sheet_pages = u64::from(layout.page_count) + u64::from(spec.wilson_rig);
+    let total_sheet_pixels = page_pixels
+        .checked_mul(total_sheet_pages)
+        .ok_or_else(|| invalid("anim sheet total pixel count overflow"))?;
+    charge(
+        &mut budget.crop_pixels,
+        total_sheet_pixels,
+        "anim sheet pixels",
     )?;
-    let png_name = format!("{}.png", spec.prefab);
-    sheet_img.write_png(&gen_dir.join(&png_name))?;
-    let sheet_file = format!("{gen_name}/{png_name}");
+    charge(&mut budget.sprites, total_sheet_pages, "sprites")?;
+
+    let (sheet_file, pages, cells_per_page) = if layout.page_count > 1 {
+        let mut page_files = Vec::with_capacity(layout.page_count as usize);
+        let cpp = layout.cells_per_page as usize;
+        for page_idx in 0..layout.page_count {
+            let start = (page_idx as usize) * cpp;
+            let end = (start + cpp).min(base_poses.len());
+            let page_img = render_poses_to_sheet(
+                &base_poses[start..end],
+                fit,
+                layout.cols,
+                layout.rows,
+                &textures,
+                spec.tone_ruins_magenta,
+            )?;
+            let png_name = format!("{}_p{page_idx}.png", spec.prefab);
+            page_img.write_png(&gen_dir.join(&png_name))?;
+            page_files.push(format!("{gen_name}/{png_name}"));
+        }
+        let first = page_files[0].clone();
+        (first, Some(page_files), Some(layout.cells_per_page))
+    } else {
+        let sheet_img = render_poses_to_sheet(
+            &base_poses,
+            fit,
+            layout.cols,
+            layout.rows,
+            &textures,
+            spec.tone_ruins_magenta,
+        )?;
+        let png_name = format!("{}.png", spec.prefab);
+        sheet_img.write_png(&gen_dir.join(&png_name))?;
+        (format!("{gen_name}/{png_name}"), None, None)
+    };
 
     let carry_sheet = if spec.wilson_rig {
         let carry_img = render_poses_to_sheet(
             &carry_poses,
             fit,
-            cols,
-            rows,
+            layout.cols,
+            layout.rows,
             &textures,
             spec.tone_ruins_magenta,
-            budget,
         )?;
         let carry_png_name = format!("{}_carry.png", spec.prefab);
         carry_img.write_png(&gen_dir.join(&carry_png_name))?;
@@ -2205,11 +2366,13 @@ fn extract_actor_sheet(
         prefab: spec.prefab.to_owned(),
         path: format!("anim_sheets/{sheet_file}"),
         sheet_file: Some(sheet_file),
+        pages,
+        cells_per_page,
         carry_sheet,
         frame_w: fit.frame_w,
         frame_h: fit.frame_h,
-        cols,
-        rows,
+        cols: layout.cols,
+        rows: layout.rows,
         total_frames,
         anchor_x: (fit.anchor_x * 1_000_000.0).round() / 1_000_000.0,
         anchor_y: (fit.anchor_y * 1_000_000.0).round() / 1_000_000.0,
@@ -2395,7 +2558,10 @@ fn extract_gear_atlas(
         };
         let build_bytes = match read_zip_entry_bounded(&mut zip, "build.bin", budget) {
             Ok(Some(b)) => b,
-            Ok(None) | Err(KtexError::Malformed(_)) => continue,
+            Ok(None) => continue,
+            Err(e) if !is_batch_budget_error(&e) && matches!(e, KtexError::Malformed(_)) => {
+                continue;
+            }
             Err(e) => return Err(e),
         };
         let build = match parse_build_v6(&build_bytes) {
@@ -2404,7 +2570,10 @@ fn extract_gear_atlas(
         };
         let textures = match decode_build_textures(&mut zip, &build.pages, budget) {
             Ok(Some(t)) => t,
-            Ok(None) | Err(KtexError::Malformed(_)) => continue,
+            Ok(None) => continue,
+            Err(e) if !is_batch_budget_error(&e) && matches!(e, KtexError::Malformed(_)) => {
+                continue;
+            }
             Err(e) => return Err(e),
         };
 
@@ -2599,9 +2768,33 @@ pub fn extract_anim_sheets(
     extract_anim_sheets_with_hook(dst_data_dir, out_dir, |_| Ok(())).map_err(|e| e.to_string())
 }
 
+fn default_anim_sheets_budget() -> ExtractionBudget {
+    ExtractionBudget {
+        bytes: 1024 * 1024 * 1024,
+        pixels: 512 * 1024 * 1024,
+        crop_pixels: 768 * 1024 * 1024,
+        sprites: 32_768,
+        ..Default::default()
+    }
+}
+
 fn extract_anim_sheets_with_hook(
     dst_data_dir: &Path,
     out_dir: &Path,
+    before_publish: impl FnOnce(&Path) -> Result<(), KtexError>,
+) -> Result<AnimSheetManifest, KtexError> {
+    extract_anim_sheets_with_budget_and_hook(
+        dst_data_dir,
+        out_dir,
+        default_anim_sheets_budget(),
+        before_publish,
+    )
+}
+
+fn extract_anim_sheets_with_budget_and_hook(
+    dst_data_dir: &Path,
+    out_dir: &Path,
+    mut budget: ExtractionBudget,
     before_publish: impl FnOnce(&Path) -> Result<(), KtexError>,
 ) -> Result<AnimSheetManifest, KtexError> {
     let data_dir = resolve_dst_data_dir(dst_data_dir);
@@ -2629,20 +2822,13 @@ fn extract_anim_sheets_with_hook(
     };
 
     if anim_root.is_dir() {
-        let mut budget = ExtractionBudget {
-            bytes: 1024 * 1024 * 1024,
-            pixels: 512 * 1024 * 1024,
-            crop_pixels: 512 * 1024 * 1024,
-            sprites: 32_768,
-            ..Default::default()
-        };
         for spec in ACTOR_SPECS {
             match extract_actor_sheet(&anim_root, &stage_dir, &gen_name, spec, &mut budget) {
                 Ok(Some(entry)) => {
                     manifest.sheets.insert(entry.prefab.clone(), entry);
                 }
                 Ok(None) => {}
-                Err(KtexError::Malformed(_)) => {
+                Err(e) if !is_batch_budget_error(&e) && matches!(e, KtexError::Malformed(_)) => {
                     // Skip individual incompatible/partial archive cleanly without aborting the batch.
                 }
                 Err(e) => return Err(e),
@@ -2653,7 +2839,7 @@ fn extract_anim_sheets_with_hook(
                 manifest.gear_atlas = atlas_rel;
                 manifest.gear = gear_map;
             }
-            Err(KtexError::Malformed(_)) => {}
+            Err(e) if !is_batch_budget_error(&e) && matches!(e, KtexError::Malformed(_)) => {}
             Err(e) => return Err(e),
         }
     }
@@ -3355,5 +3541,260 @@ mod tests {
             })
             .collect();
         assert!(transform_pose(&build, &huge_layers, LayerFilter::None).is_err());
+    }
+
+    #[test]
+    fn multipage_sheet_layout_and_extraction_emit_pages_and_new_caves_props() {
+        // Verify layout math for Minotaur (482 frames @ 448 -> 6 pages of 9x9=81, 4032x4032).
+        let mino = plan_sheet_layout(448, 482, true);
+        assert_eq!(mino.cell_size, 448);
+        assert_eq!((mino.cols, mino.rows, mino.cells_per_page, mino.page_count), (9, 9, 81, 6));
+        assert!(mino.cols * mino.cell_size <= MAX_SHEET_WIDTH);
+        assert!(mino.rows * mino.cell_size <= MAX_SHEET_HEIGHT);
+
+        // Verify Deerclops (180 frames @ 384 -> 2 pages of 10x10=100, 3840x3840).
+        let deer = plan_sheet_layout(384, 180, true);
+        assert_eq!((deer.cell_size, deer.cols, deer.rows, deer.cells_per_page, deer.page_count), (384, 10, 10, 100, 2));
+
+        // Single-page when frames <= cells_per_page even with multipage enabled.
+        let small = plan_sheet_layout(448, 20, true);
+        assert_eq!((small.cell_size, small.page_count), (448, 1));
+
+        // End-to-end extraction of multi-page minotaur (90 frames -> 2 pages of 81),
+        // ruins_cavein_obstacle (rock_ruins), and cave_fern (cave_ferns).
+        let root = temp_dir("multipage-caves");
+        let dst_data = root.join("dst_data");
+        let anim_dir = dst_data.join("anim");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+
+        let ktex = make_synthetic_ktex([180, 130, 95, 255]);
+        let bild = make_synthetic_bild("atlas-0.tex", false);
+        // 3 facings * 3 clips * 10 frames = 90 frames -> 2 pages at 448x448 (81 cells/page).
+        let mino_anim = make_synthetic_anim(
+            &[
+                ("idle", 0x08, 30.0, 10),
+                ("idle", 0x05, 30.0, 10),
+                ("idle", 0x02, 30.0, 10),
+                ("walk_loop", 0x08, 30.0, 10),
+                ("walk_loop", 0x05, 30.0, 10),
+                ("walk_loop", 0x02, 30.0, 10),
+                ("atk", 0x08, 30.0, 10),
+                ("atk", 0x05, 30.0, 10),
+                ("atk", 0x02, 30.0, 10),
+            ],
+            false,
+        );
+        let rock_anim = make_synthetic_anim(
+            &[
+                ("full1", 0xFF, 30.0, 2),
+                ("full2", 0xFF, 30.0, 2),
+                ("fall1", 0xFF, 30.0, 2),
+                ("break_big", 0xFF, 30.0, 4),
+                ("break_small", 0xFF, 30.0, 4),
+            ],
+            false,
+        );
+        let fern_anim = make_synthetic_anim(
+            &[("f1", 0xFF, 30.0, 1), ("f2", 0xFF, 30.0, 1), ("f10", 0xFF, 30.0, 1)],
+            false,
+        );
+
+        write_zip(
+            &anim_dir.join("rook_rhino.zip"),
+            &[("build.bin", &bild), ("atlas-0.tex", &ktex)],
+        );
+        write_zip(&anim_dir.join("rook.zip"), &[("anim.bin", &mino_anim)]);
+        write_zip(
+            &anim_dir.join("rock_ruins.zip"),
+            &[("build.bin", &bild), ("anim.bin", &rock_anim), ("atlas-0.tex", &ktex)],
+        );
+        write_zip(
+            &anim_dir.join("cave_ferns.zip"),
+            &[("build.bin", &bild), ("anim.bin", &fern_anim), ("atlas-0.tex", &ktex)],
+        );
+
+        let manifest = extract_anim_sheets(&dst_data, &out_dir).expect("multipage extract ok");
+        assert_eq!(manifest.version, SCHEMA_VERSION);
+
+        let m = manifest.sheets.get("minotaur").expect("minotaur present");
+        assert_eq!((m.frame_w, m.frame_h, m.cols, m.rows, m.total_frames), (448, 448, 9, 9, 90));
+        assert_eq!(m.cells_per_page, Some(81));
+        let pages = m.pages.as_ref().expect("multipage pages list");
+        assert_eq!(pages.len(), 2);
+        assert!(pages[0].ends_with("/minotaur_p0.png"));
+        assert!(pages[1].ends_with("/minotaur_p1.png"));
+        assert_eq!(m.sheet_file.as_deref(), Some(pages[0].as_str()));
+        assert_eq!(m.path, format!("anim_sheets/{}", pages[0]));
+        for p in pages {
+            let png_bytes = fs::read(out_dir.join("anim_sheets").join(p)).unwrap();
+            let decoder = png::Decoder::new(Cursor::new(png_bytes));
+            let reader = decoder.read_info().unwrap();
+            let info = reader.info();
+            assert_eq!((info.width, info.height), (4032, 4032));
+        }
+
+        let obs = manifest
+            .sheets
+            .get("ruins_cavein_obstacle")
+            .expect("ruins_cavein_obstacle present");
+        assert!(obs.pages.is_none());
+        assert!(obs.cells_per_page.is_none());
+        let obs_down = obs.clips.get("down").unwrap();
+        assert!(obs_down.contains_key("idle"));
+        assert!(obs_down.contains_key("full1"));
+        assert!(obs_down.contains_key("fall1"));
+        assert!(obs_down.contains_key("break_big"));
+        assert!(obs_down.contains_key("break_small"));
+
+        let fern = manifest.sheets.get("cave_fern").expect("cave_fern present");
+        let fern_down = fern.clips.get("down").unwrap();
+        assert!(fern_down.contains_key("idle"));
+        assert!(fern_down.contains_key("f1"));
+        assert!(fern_down.contains_key("f10"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multipage_budget_exhaustion_aborts_before_page_zero_and_preserves_prior_index() {
+        let root = temp_dir("multipage-budget-abort");
+        let dst_data = root.join("dst_data");
+        let anim_dir = dst_data.join("anim");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+
+        let ktex = make_synthetic_ktex([180, 130, 95, 255]);
+        let bild = make_synthetic_bild("atlas-0.tex", false);
+        // 90 frames -> 2 pages of 4032x4032 (16,257,024 px each; 32,514,048 px total).
+        let mino_anim = make_synthetic_anim(
+            &[
+                ("idle", 0x08, 30.0, 10),
+                ("idle", 0x05, 30.0, 10),
+                ("idle", 0x02, 30.0, 10),
+                ("walk_loop", 0x08, 30.0, 10),
+                ("walk_loop", 0x05, 30.0, 10),
+                ("walk_loop", 0x02, 30.0, 10),
+                ("atk", 0x08, 30.0, 10),
+                ("atk", 0x05, 30.0, 10),
+                ("atk", 0x02, 30.0, 10),
+            ],
+            false,
+        );
+        write_zip(
+            &anim_dir.join("rook_rhino.zip"),
+            &[("build.bin", &bild), ("atlas-0.tex", &ktex)],
+        );
+        write_zip(&anim_dir.join("rook.zip"), &[("anim.bin", &mino_anim)]);
+
+        // Initial extraction succeeds and establishes a valid published index.json.
+        let initial = extract_anim_sheets(&dst_data, &out_dir).expect("initial extract ok");
+        assert!(initial.sheets.contains_key("minotaur"));
+        let prior_index = fs::read(out_dir.join("anim_sheets/index.json")).unwrap();
+        let prior_gen_dirs: Vec<_> = fs::read_dir(out_dir.join("anim_sheets"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("gen-")))
+            .collect();
+        assert_eq!(prior_gen_dirs.len(), 1);
+
+        // Second extraction has enough crop_pixels for 1 page (~16.3M) but NOT 2 pages (~32.5M).
+        // Must fail loudly BEFORE writing page 0, clean up `.tmp-gen-*`, and preserve prior index.json.
+        let tight_budget = ExtractionBudget {
+            crop_pixels: 20_000_000,
+            ..default_anim_sheets_budget()
+        };
+        let mut hook_called = false;
+        let err = extract_anim_sheets_with_budget_and_hook(
+            &dst_data,
+            &out_dir,
+            tight_budget,
+            |_| {
+                hook_called = true;
+                Ok(())
+            },
+        )
+        .expect_err("must fail on multi-page budget exhaustion");
+        assert!(is_batch_budget_error(&err), "expected budget error, got {err}");
+        assert!(!hook_called, "must abort before publish hook");
+        assert_eq!(
+            fs::read(out_dir.join("anim_sheets/index.json")).unwrap(),
+            prior_index,
+            "prior index.json must remain byte-for-byte intact"
+        );
+        let remaining_entries: Vec<String> = fs::read_dir(out_dir.join("anim_sheets"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !remaining_entries.iter().any(|n| n.starts_with(".tmp-")),
+            "failed staging dir must be cleaned up: {remaining_entries:?}"
+        );
+        let gen_count = remaining_entries
+            .iter()
+            .filter(|n| n.starts_with("gen-"))
+            .count();
+        assert_eq!(gen_count, 1, "no partial new generation dir may be published");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gear_budget_exhaustion_aborts_cleanly_and_preserves_prior_index() {
+        let root = temp_dir("gear-budget-abort");
+        let dst_data = root.join("dst_data");
+        let anim_dir = dst_data.join("anim");
+        let out_dir = root.join("out");
+        std::fs::create_dir_all(&anim_dir).unwrap();
+
+        let ktex = make_synthetic_ktex([220, 180, 90, 255]); // 4x4 = 16 pixels
+        let hambat_bild = make_custom_bild(
+            "atlas-0.tex",
+            &[("swap_ham_bat", 0, 1, -40.0, -180.0, 80.0, 60.0)],
+        );
+        write_zip(
+            &anim_dir.join("swap_ham_bat.zip"),
+            &[("build.bin", &hambat_bild), ("atlas-0.tex", &ktex)],
+        );
+
+        let initial = extract_anim_sheets(&dst_data, &out_dir).expect("initial gear extract ok");
+        assert!(initial.gear.contains_key("hambat"));
+        let prior_index = fs::read(out_dir.join("anim_sheets/index.json")).unwrap();
+
+        // 1. Exhaust `bytes` during `read_zip_entry_bounded("build.bin")` in `extract_gear_atlas`.
+        let tight_bytes = ExtractionBudget {
+            bytes: 16,
+            ..default_anim_sheets_budget()
+        };
+        let err_bytes =
+            extract_anim_sheets_with_budget_and_hook(&dst_data, &out_dir, tight_bytes, |_| Ok(()))
+                .expect_err("must propagate gear bytes budget exhaustion");
+        assert!(is_batch_budget_error(&err_bytes), "unexpected err: {err_bytes}");
+        assert_eq!(fs::read(out_dir.join("anim_sheets/index.json")).unwrap(), prior_index);
+
+        // 2. Exhaust `pixels` during `decode_build_textures` in `extract_gear_atlas`.
+        let tight_pixels = ExtractionBudget {
+            pixels: 8, // ktex is 4x4 = 16 pixels
+            ..default_anim_sheets_budget()
+        };
+        let err_pixels =
+            extract_anim_sheets_with_budget_and_hook(&dst_data, &out_dir, tight_pixels, |_| Ok(()))
+                .expect_err("must propagate gear pixels budget exhaustion");
+        assert!(is_batch_budget_error(&err_pixels), "unexpected err: {err_pixels}");
+        assert_eq!(fs::read(out_dir.join("anim_sheets/index.json")).unwrap(), prior_index);
+
+        let remaining_entries: Vec<String> = fs::read_dir(out_dir.join("anim_sheets"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!remaining_entries.iter().any(|n| n.starts_with(".tmp-")));
+        assert_eq!(
+            remaining_entries.iter().filter(|n| n.starts_with("gen-")).count(),
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

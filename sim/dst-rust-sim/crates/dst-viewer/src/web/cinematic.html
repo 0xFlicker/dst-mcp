@@ -181,7 +181,7 @@
   /* Optional RL Policy Intent Panel (top-right, fixed geometry — zero reflow/jitter) */
   #policyPanel {
     position: fixed; top: var(--hud-top-inset, 64px); right: 14px; z-index: 19;
-    width: 264px; min-height: 162px;
+    width: 268px; min-height: 176px;
     padding: 9px 11px; border-radius: 10px;
     background: var(--glass); backdrop-filter: blur(10px);
     border: 1px solid var(--border);
@@ -198,22 +198,29 @@
   #polVerb {
     max-width: 112px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     text-align: right; color: #f6e1b2;
+    padding: 0 6px; border-radius: 999px;
+    background: rgba(224, 178, 92, 0.14); border: 1px solid rgba(224, 178, 92, 0.30);
+    font-size: 9px; line-height: 14px;
   }
-  #polProbs {
-    display: flex; flex-direction: column; gap: 4px; height: 76px;
+  #policyGraph {
+    display: block; width: 244px; height: 72px; border-radius: 6px;
+    background: rgba(7, 10, 16, 0.78);
+    border: 1px solid rgba(212, 166, 82, 0.20);
   }
-  .prob-row {
-    display: grid; grid-template-columns: 78px 1fr 38px; gap: 6px; align-items: center;
-    height: 16px; line-height: 16px;
-    font-family: ui-monospace, monospace; font-size: 10px; font-variant-numeric: tabular-nums;
+  .pol-legend {
+    display: flex; align-items: center; justify-content: space-between; gap: 4px;
+    height: 13px; line-height: 13px;
+    font: 700 8.5px/1 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--muted); letter-spacing: 0.02em; white-space: nowrap;
   }
-  .prob-row > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .prob-row > span:last-child { text-align: right; white-space: nowrap; }
-  .prob-row.muted { opacity: 0.38; }
-  .prob-track { height: 6px; background: rgba(255,255,255,0.08); border-radius: 3px; overflow: hidden; }
-  .prob-fill { height: 100%; background: linear-gradient(90deg, #d4a652, #f5d487); border-radius: 3px; }
+  .pol-leg-item {
+    display: inline-flex; align-items: center; gap: 3px;
+  }
+  .pol-dot {
+    width: 6px; height: 6px; border-radius: 50%; display: inline-block; flex: 0 0 auto;
+  }
   .risk-grid {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-top: 2px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-top: 1px;
   }
   .risk-box {
     background: rgba(16, 20, 30, 0.85); border: 1px solid var(--border-dim);
@@ -414,7 +421,14 @@
 
 <aside id="policyPanel">
   <h3>RL Policy Intent <span id="polVerb">NONE</span></h3>
-  <div id="polProbs"></div>
+  <canvas id="policyGraph" width="488" height="144"></canvas>
+  <div class="pol-legend" aria-label="Policy activity channels">
+    <span class="pol-leg-item"><i class="pol-dot" style="background:#e8c468"></i>ATK</span>
+    <span class="pol-leg-item"><i class="pol-dot" style="background:#5ec8f2"></i>MOVE</span>
+    <span class="pol-leg-item"><i class="pol-dot" style="background:#b88cff"></i>EQUIP</span>
+    <span class="pol-leg-item"><i class="pol-dot" style="background:#5ee290"></i>USE</span>
+    <span class="pol-leg-item"><i class="pol-dot" style="background:#f28868"></i>CRAFT</span>
+  </div>
   <div class="risk-grid">
     <div class="risk-box"><small>P(win)</small><b id="polWin">-</b></div>
     <div class="risk-box"><small>P(death 5s)</small><b id="polDeath">-</b></div>
@@ -649,6 +663,7 @@
     pillar_ruins: 5.60, pillar_cave: 5.60, pillar_cave_rock: 5.20, pillar_stalactite: 5.00,
     wall_ruins: 1.85, wall_ruins_2: 1.85, brokenwall_ruins: 1.05,
     flower_cave: 1.40, flower_cave_double: 1.65, flower_cave_triple: 1.85,
+    cave_fern: 0.95,
     rock1: 2.10, rock2: 2.10, spiderden: 2.65, spiderhole: 2.40,
     ancient_altar: 3.10, ancient_altar_broken: 3.10,
     chessjunk1: 2.60, chessjunk2: 2.60, chessjunk3: 2.60,
@@ -692,6 +707,7 @@
       || prefab.startsWith('pillar_')
       || prefab.startsWith('rock')
       || prefab.startsWith('flower_cave')
+      || prefab === 'cave_fern'
       || prefab.startsWith('wall_ruins')
       || prefab.startsWith('brokenwall_')
       || prefab.startsWith('chessjunk')
@@ -731,6 +747,15 @@
     staffcoldlight: { r: 9.2, c: [0.68, 0.90, 1.0], i: 1.25 },
   };
   const VERB_NAMES = ['NONE', 'WORK/ATK', 'WORK2', 'EQUIP', 'USE', 'DROP', 'INV→INV', 'INV→WLD', 'CRAFT'];
+  const POLICY_SERIES = [
+    { key: 'atk',   label: 'ATK',   color: '#e8c468' }, // WORLD_PRIMARY (1), WORLD_SECONDARY (2)
+    { key: 'move',  label: 'MOVE',  color: '#5ec8f2' }, // NONE (0)
+    { key: 'equip', label: 'EQUIP', color: '#b88cff' }, // INV_EQUIP (3)
+    { key: 'use',   label: 'USE',   color: '#5ee290' }, // INV_USE (4), INV_APPLY_INV (6), INV_APPLY_WORLD (7)
+    { key: 'craft', label: 'CRAFT', color: '#f28868' }, // INV_DROP (5), CRAFT (8)
+  ];
+  const POLICY_WINDOW_TICKS = 180; // 6.0s sliding telemetry window at 30 Hz
+  const BREAK_LOOKBACK = 60;       // 2.0s deterministic history scan for breaking obstacles
 
   // ---- Rig Presets ----
   const RIG_PRESETS = {
@@ -812,6 +837,8 @@
     camSmooth: { x: 0, y: 0.6, z: 0, yawDeg: 45, pitchDeg: 38, dist: 29, fovDeg: 35, inited: false },
     rig: null,
     frameCache: new Map(),
+    policySamples: new Map(), // tick -> { hasPolicy: boolean, probs: [5]|null, isOneHot: boolean }
+    policyPrefetchInflight: null,
     batchInflight: null,
     staticBounds: { minX: -32, minZ: -32, maxX: 32, maxZ: 32 },
     staticObstaclesFiltered: [],
@@ -867,6 +894,125 @@
     return t;
   }
 
+  function extractPolicyGroupProbs(item) {
+    if (!item || typeof item !== 'object') return null;
+    const step = item.frame?.rl_step;
+    const rl = item.rl_telemetry;
+    if (!step && !rl) return null;
+    const out = [0, 0, 0, 0, 0];
+    const verbToGroup = (vid) => {
+      if (vid === 1 || vid === 2) return 0; // ATK/WORK
+      if (vid === 0) return 1;              // MOVE/IDLE
+      if (vid === 3) return 2;              // EQUIP
+      if (vid === 4 || vid === 6 || vid === 7) return 3; // USE/HEAL
+      if (vid === 5 || vid === 8) return 4; // CRAFT/DROP
+      return 1;
+    };
+    const vp = step?.verb_probs || rl?.verb_probs;
+    if (Array.isArray(vp) && vp.length > 0) {
+      for (let vid = 0; vid < vp.length; vid++) {
+        const pr = Number(vp[vid]);
+        if (Number.isFinite(pr) && pr > 0) out[verbToGroup(vid)] += pr;
+      }
+      return { probs: out, isOneHot: false };
+    }
+    const top4 = step?.action_probs_top4;
+    if (Array.isArray(top4) && top4.length > 0) {
+      for (const pair of top4) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const vid = Number(pair[0]), pr = Number(pair[1]);
+        if (Number.isFinite(vid) && Number.isFinite(pr) && pr > 0) out[verbToGroup(vid)] += pr;
+      }
+      return { probs: out, isOneHot: false };
+    }
+    const vid = Number(step?.verb ?? rl?.verb ?? rl?.chosen_verb ?? 0);
+    out[verbToGroup(Number.isFinite(vid) ? vid : 0)] = 1.0;
+    return { probs: out, isOneHot: true };
+  }
+
+  function recordPolicySample(tick, item) {
+    const sample = extractPolicyGroupProbs(item);
+    if (sample) {
+      state.policySamples.set(tick, { hasPolicy: true, probs: sample.probs, isOneHot: sample.isOneHot });
+    } else {
+      state.policySamples.set(tick, { hasPolicy: false, probs: null, isOneHot: false });
+    }
+  }
+
+  async function ensurePolicyWindow(curTick, strict = false) {
+    const endT = clamp(Math.floor(curTick), state.minTick, state.maxTick);
+    const startT = Math.max(state.minTick, endT - POLICY_WINDOW_TICKS - 30);
+    // Backfill policySamples from any already-cached frames first
+    for (let tk = startT; tk <= endT; tk++) {
+      if (!state.policySamples.has(tk) && state.frameCache.has(tk)) {
+        recordPolicySample(tk, state.frameCache.get(tk));
+      }
+    }
+    const missingChunks = [];
+    let t = startT;
+    while (t <= endT) {
+      if (!state.policySamples.has(t)) {
+        const count = Math.min(64, endT - t + 1);
+        missingChunks.push({ from: t, count });
+        t += count;
+      } else {
+        t += 1;
+      }
+    }
+    if (!missingChunks.length) return;
+    if (strict) {
+      for (const ch of missingChunks) {
+        await fetchBatch(ch.from, ch.count, true);
+      }
+      // Backfill or strictly fetch any single-tick gaps if a batch returned short
+      for (let tk = startT; tk <= endT; tk++) {
+        if (!state.policySamples.has(tk)) {
+          if (state.frameCache.has(tk)) {
+            recordPolicySample(tk, state.frameCache.get(tk));
+          } else {
+            await ensureExactSingleFrame(tk, true);
+          }
+        }
+        if (!state.policySamples.has(tk)) {
+          throw new Error(`Incomplete strict policy window [${startT}..${endT}]: missing tick ${tk}`);
+        }
+      }
+    } else if (!state.policyPrefetchInflight) {
+      state.policyPrefetchInflight = Promise.all(
+        missingChunks.slice(0, 4).map((ch) => fetchBatch(ch.from, ch.count, false))
+      ).finally(() => { state.policyPrefetchInflight = null; });
+    }
+  }
+
+  async function ensureBreakHistoryWindow(curTick, strict = true) {
+    const endT = clamp(Math.floor(curTick), state.minTick, state.maxTick);
+    const startT = Math.max(state.minTick, endT - BREAK_LOOKBACK);
+    const missingChunks = [];
+    let t = startT;
+    while (t <= endT) {
+      if (!state.frameCache.has(t)) {
+        const count = Math.min(64, endT - t + 1);
+        missingChunks.push({ from: t, count });
+        t += count;
+      } else {
+        t += 1;
+      }
+    }
+    for (const ch of missingChunks) {
+      await fetchBatch(ch.from, ch.count, strict);
+    }
+    if (strict) {
+      for (let tk = startT; tk <= endT; tk++) {
+        if (!state.frameCache.has(tk)) {
+          await ensureExactSingleFrame(tk, true);
+        }
+        if (!state.frameCache.has(tk)) {
+          throw new Error(`Incomplete strict break history window [${startT}..${endT}]: missing tick ${tk}`);
+        }
+      }
+    }
+  }
+
   async function fetchBatch(fromTick, count = 64, strict = false) {
     const clampedFrom = clamp(Math.floor(fromTick), state.minTick, state.maxTick);
     let lastErr = null;
@@ -877,6 +1023,7 @@
           const validTick = extractValidatedFrameTick(item);
           if (validTick !== null) {
             state.frameCache.set(validTick, item);
+            recordPolicySample(validTick, item);
           } else if (strict) {
             throw new Error(`Invalid/mismatched frame tick in /api/frames batch (item.tick=${item?.tick}, frame.tick=${item?.frame?.tick})`);
           }
@@ -902,12 +1049,14 @@
       if (validTick !== null) {
         if (validTick === clampedFrom) {
           state.frameCache.set(validTick, single);
+          recordPolicySample(validTick, single);
           return true;
         }
         if (strict) {
           throw new Error(`Mismatched frame tick from /api/frame?tick=${clampedFrom}: got tick ${validTick}`);
         }
         state.frameCache.set(validTick, single);
+        recordPolicySample(validTick, single);
         return true;
       }
       if (strict) {
@@ -930,10 +1079,14 @@
         throw new Error(`Expected exact frame tick ${tick} from /api/frame, got ${validTick ?? 'invalid'}`);
       }
       state.frameCache.set(validTick, s);
+      recordPolicySample(validTick, s);
     } else {
       const s = await apiJson(`./api/frame?tick=${tick}`).catch(() => null);
       const validTick = extractValidatedFrameTick(s);
-      if (validTick !== null) state.frameCache.set(validTick, s);
+      if (validTick !== null) {
+        state.frameCache.set(validTick, s);
+        recordPolicySample(validTick, s);
+      }
     }
   }
 
@@ -1611,6 +1764,31 @@
     return null;
   }
 
+  function resolveAnimSheetPageRelPath(sheet, pageIdx = 0, useCarry = false) {
+    if (!sheet || typeof sheet !== 'object') return null;
+    if (useCarry) {
+      if (Array.isArray(sheet.carry_pages) && sheet.carry_pages.length > 0) {
+        const p = sheet.carry_pages[clamp(pageIdx || 0, 0, sheet.carry_pages.length - 1)];
+        if (typeof p === 'string' && isSafeAssetRelPath(p)) {
+          return p.startsWith('anim_sheets/') ? p : ('anim_sheets/' + p);
+        }
+      }
+      const c = resolveAnimSheetRelPath(sheet, true);
+      if (c) return c;
+    }
+    if (Array.isArray(sheet.pages) && sheet.pages.length > 0) {
+      const p = sheet.pages[clamp(pageIdx || 0, 0, sheet.pages.length - 1)];
+      if (typeof p === 'string' && isSafeAssetRelPath(p)) {
+        return p.startsWith('anim_sheets/') ? p : ('anim_sheets/' + p);
+      }
+    }
+    return resolveAnimSheetRelPath(sheet, false);
+  }
+
+  function isAtlasTexturePath(relPath) {
+    return typeof relPath === 'string' && (relPath.startsWith('anim_sheets/') || relPath.includes('gear_atlas'));
+  }
+
   function resolveGearAtlasRelPath() {
     const ga = state.animSheets?.gear_atlas;
     if (typeof ga === 'string' && isSafeAssetRelPath(ga)) {
@@ -1714,15 +1892,15 @@
     }
   }
 
-  function uploadToTransientTex(imgOrCanvas) {
+  function uploadToTransientTex(imgOrCanvas, useMipmaps = true) {
     if (!transientTex) transientTex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, transientTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imgOrCanvas);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, useMipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.generateMipmap(gl.TEXTURE_2D);
+    if (useMipmaps) gl.generateMipmap(gl.TEXTURE_2D);
     return {
       tex: transientTex,
       w: imgOrCanvas.naturalWidth || imgOrCanvas.width || 64,
@@ -1756,15 +1934,15 @@
     state.lastTileDeltaKey = '';
   }
 
-  function createGlTexFromSource(imgOrCanvas, repeat = false) {
+  function createGlTexFromSource(imgOrCanvas, repeat = false, useMipmaps = true) {
     const tex = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, imgOrCanvas);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, repeat ? gl.REPEAT : gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, useMipmaps ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.generateMipmap(gl.TEXTURE_2D);
+    if (useMipmaps) gl.generateMipmap(gl.TEXTURE_2D);
     return tex;
   }
 
@@ -1798,8 +1976,9 @@
     const existing = touchGlTexture(relPath);
     if (existing) return existing;
     if (!canStoreInGlCache(relPath)) return null;
+    const useMipmaps = !isAtlasTexturePath(relPath);
     const entry = {
-      tex: createGlTexFromSource(img, false),
+      tex: createGlTexFromSource(img, false, useMipmaps),
       w: img.naturalWidth || 64,
       h: img.naturalHeight || 64,
       ready: true,
@@ -1815,7 +1994,7 @@
     const existing = touchGlTexture(relPath);
     if (existing) return existing;
     const transientImg = frameTransientImages.get(relPath);
-    if (transientImg) return uploadToTransientTex(transientImg);
+    if (transientImg) return uploadToTransientTex(transientImg, !isAtlasTexturePath(relPath));
     if (failedImageLoads.has(relPath)) return null;
     const epoch = textureEpoch;
     const alreadyPending = pendingImageLoads.has(relPath);
@@ -1871,12 +2050,18 @@
     if (gearAtlasRel && !failedImageLoads.has(gearAtlasRel)) {
       queueRel(gearAtlasRel, waiters);
     }
+    const isLegacy = ['legacy_combat', 'legacy_ag', 'legacy_jsonl', 'heuristic_trace'].includes(state.meta?.meta?.world_source);
+    const camYawForPrefetch = evaluateCamera(interp, 1 / 60, true, 0).yawDeg;
+    const simT = interp.simT || 0;
+    const curTick = interp.tick ?? state.floatTick;
     for (const a of allActors) {
       if (!a || !a.prefab) continue;
       const sheet = getActorSheet(a.prefab);
-      const wantsCarry = Boolean(a.isPlayer && a.equip && a.equip[0] && a.equip[0].prefab && sheet?.carry_sheet);
-      const sheetRel = resolveAnimSheetRelPath(sheet, false);
-      const carryRel = wantsCarry ? resolveAnimSheetRelPath(sheet, true) : null;
+      const wantsCarry = Boolean(a.isPlayer && a.equip && a.equip[0] && a.equip[0].prefab && (sheet?.carry_sheet || (Array.isArray(sheet?.carry_pages) && sheet.carry_pages.length > 0)));
+      const cellInfo = sheet ? computeAnimSheetCell(a, sheet, a.speed || 0, simT, camYawForPrefetch, isLegacy, curTick) : null;
+      const pageIdx = cellInfo ? cellInfo.pageIdx : 0;
+      const sheetRel = resolveAnimSheetPageRelPath(sheet, pageIdx, false);
+      const carryRel = wantsCarry ? resolveAnimSheetPageRelPath(sheet, pageIdx, true) : null;
       const isGhost = Boolean(a.isPlayer && ((a.flags & 128) !== 0));
       const staticRel = resolveStaticSpritePath(a.prefab, isGhost, a.anim || '');
       actorPlan.push({ a, sheetRel, carryRel, staticRel });
@@ -2158,6 +2343,17 @@
       push(stripFacing(sgRaw));
     }
 
+    // 2b. Deterministic prop variants for cave_fern (f1..f10) and ruins_cavein_obstacle (full1..4)
+    if (entity.prefab === 'cave_fern') {
+      const idx = (Math.abs(entity.guid || 0) % 10) + 1;
+      push('f' + idx);
+      push('f1');
+    } else if (entity.prefab === 'ruins_cavein_obstacle' && !animRaw.startsWith('break_') && !animRaw.startsWith('fall')) {
+      const idx = (Math.abs(entity.guid || 0) % 4) + 1;
+      push('full' + idx);
+      push('full1');
+    }
+
     // 3. Smart prefix / canonical fallbacks for exact DST mob/boss anim states
     const combined = `${animRaw} ${sgRaw}`;
     if (isDead || combined.includes('death') || combined.includes('corpse')) {
@@ -2256,66 +2452,155 @@
     return { facing: dotFwd > 0 ? 'up' : 'down', flipX: 1.0 };
   }
 
-  function resolveSpriteVisual(entity, speed, simT, camYawDeg, isLegacy) {
+  function isBreakingCaveinObstacle(entity) {
+    if (!entity || entity.prefab !== 'ruins_cavein_obstacle') return false;
+    const a = String(entity.anim || '').trim().toLowerCase();
+    return a === 'break_small' || a === 'break_big';
+  }
+
+  // Pure deterministic elapsed break ticks over [max(minTick, curTick - BREAK_LOOKBACK)..curTick]
+  function computeBreakElapsedTicks(entity, curTick) {
+    const rawTick = Number.isFinite(curTick) ? curTick : state.floatTick;
+    const tInt = Math.floor(rawTick);
+    const guid = entity.guid;
+    const minScan = Math.max(state.minTick, tInt - BREAK_LOOKBACK);
+    let tStart = tInt;
+    let firstBreakEnt = entity;
+    for (let t = tInt - 1; t >= minScan; t--) {
+      const item = state.frameCache.get(t);
+      if (!item || !item.frame || !Array.isArray(item.frame.entities)) break;
+      const prevEnt = item.frame.entities.find((e) => e.guid === guid);
+      if (prevEnt && isBreakingCaveinObstacle(prevEnt)) {
+        tStart = t;
+        firstBreakEnt = prevEnt;
+      } else {
+        break;
+      }
+    }
+    let baseOffset = 0;
+    if (tStart === minScan && firstBreakEnt) {
+      if (firstBreakEnt.anim_frame != null && Number.isFinite(firstBreakEnt.anim_frame) && firstBreakEnt.anim_frame > 0) {
+        baseOffset = firstBreakEnt.anim_frame;
+      } else if (firstBreakEnt.sg_elapsed != null && Number.isFinite(firstBreakEnt.sg_elapsed) && firstBreakEnt.sg_elapsed > 0) {
+        baseOffset = firstBreakEnt.sg_elapsed * state.tickRateHz;
+      }
+    }
+    let elapsed = Math.max(0, rawTick - tStart) + baseOffset;
+    if (entity.anim_frame != null && Number.isFinite(entity.anim_frame) && entity.anim_frame > 0) {
+      elapsed = Math.max(elapsed, entity.anim_frame);
+    }
+    return elapsed;
+  }
+
+  // Shared multi-page cell & break-animation resolver used by BOTH prefetchFrameTextures() and resolveSpriteVisual()
+  function computeAnimSheetCell(entity, sheet, speed, simT, camYawDeg, isLegacy, curTick) {
+    const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
+    const candidates = buildClipCandidates(entity, speed);
+    const found = lookupClipSpan(sheet, candidates, facing);
+    const span = found ? found.span : { start: 0, count: 1, fps: 10 };
+    const resolvedClip = found ? found.resolvedClip : 'idle';
+    const isBreaking = isBreakingCaveinObstacle(entity);
+    let localFrame = 0;
+    let fadeAlpha = 1.0;
+
+    if (isBreaking) {
+      const hasActualBreakClip = resolvedClip === 'break_small' || resolvedClip === 'break_big';
+      if (!hasActualBreakClip) {
+        // Older/partial sheet lacks break_small/break_big: hide immediately instead of drawing an intact boulder
+        fadeAlpha = 0.0;
+      } else {
+        const elapsed = computeBreakElapsedTicks(entity, curTick);
+        const breakDurTicks = Math.max(
+          6,
+          span.orig_frames || Math.round((span.count / Math.max(1, span.fps || sheet.fps || 12)) * state.tickRateHz)
+        );
+        if (span.count > 1) {
+          const frac = clamp(elapsed / Math.max(1, breakDurTicks - 1), 0, 1);
+          localFrame = clamp(Math.round(frac * (span.count - 1)), 0, span.count - 1);
+        }
+        if (elapsed >= breakDurTicks) {
+          fadeAlpha = clamp(1.0 - (elapsed - breakDurTicks) / 12.0, 0.0, 1.0);
+        }
+      }
+    } else if (span.count > 1) {
+      if (span.orig_frames > 0 && entity.anim_frame != null && Number.isFinite(entity.anim_frame)) {
+        if (span.looping === false) {
+          const clampedF = clamp(entity.anim_frame, 0, Math.max(0, span.orig_frames - 1));
+          const frac = span.orig_frames > 1 ? clampedF / (span.orig_frames - 1) : 0;
+          localFrame = clamp(Math.round(frac * (span.count - 1)), 0, span.count - 1);
+        } else {
+          const modF = ((entity.anim_frame % span.orig_frames) + span.orig_frames) % span.orig_frames;
+          localFrame = clamp(Math.floor((modF / span.orig_frames) * span.count), 0, span.count - 1);
+        }
+      } else {
+        const fps = span.fps || sheet.fps || 10;
+        const tFrame = Math.max(0, simT * fps + (entity.anim_frame || 0) * 0.15);
+        localFrame = span.looping === false
+          ? clamp(Math.floor(tFrame), 0, span.count - 1)
+          : Math.floor(tFrame) % span.count;
+      }
+    }
+
+    const frameIdx = span.start + localFrame;
+    const cellsPerPage = (sheet.cells_per_page > 0) ? sheet.cells_per_page : (Math.max(1, sheet.cols) * Math.max(1, sheet.rows));
+    const hasPages = Array.isArray(sheet.pages) && sheet.pages.length > 0 && cellsPerPage > 0;
+    const pageIdx = hasPages ? clamp(Math.floor(frameIdx / cellsPerPage), 0, sheet.pages.length - 1) : 0;
+    const localIdx = hasPages ? (frameIdx % cellsPerPage) : frameIdx;
+    const col = localIdx % Math.max(1, sheet.cols);
+    const row = Math.floor(localIdx / Math.max(1, sheet.cols));
+    return { facing, flipX, span, resolvedClip, frameIdx, pageIdx, localIdx, col, row, fadeAlpha };
+  }
+
+  function resolveSpriteVisual(entity, speed, simT, camYawDeg, isLegacy, curTick = state.floatTick) {
     const animKey = canonicalAnimKey(entity.prefab);
     const sheet = getActorSheet(entity.prefab);
     const hasHandEquip = Boolean(entity.isPlayer && entity.equip && entity.equip[0] && entity.equip[0].prefab);
-    const carryRel = hasHandEquip ? resolveAnimSheetRelPath(sheet, true) : null;
-    const mainRel = resolveAnimSheetRelPath(sheet, false);
-    if (sheet && (carryRel || mainRel)) {
-      let chosenRel = null;
-      let texEntry = carryRel ? loadUrlTexture(carryRel) : null;
-      if (texEntry && texEntry.ready && texEntry.tex) {
-        chosenRel = carryRel;
-      } else {
-        texEntry = mainRel ? loadUrlTexture(mainRel) : null;
-        if (texEntry && texEntry.ready && texEntry.tex) chosenRel = mainRel;
-      }
-      if (texEntry && texEntry.ready && texEntry.tex) {
-        const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
-        const candidates = buildClipCandidates(entity, speed);
-        const found = lookupClipSpan(sheet, candidates, facing);
-        const span = found ? found.span : { start: 0, count: 1, fps: 10 };
-        const resolvedClip = found ? found.resolvedClip : 'idle';
-        let localFrame = 0;
-        if (span.count > 1) {
-          if (span.orig_frames > 0 && entity.anim_frame != null && Number.isFinite(entity.anim_frame)) {
-            if (span.looping === false) {
-              const clampedF = clamp(entity.anim_frame, 0, Math.max(0, span.orig_frames - 1));
-              const frac = span.orig_frames > 1 ? clampedF / (span.orig_frames - 1) : 0;
-              localFrame = clamp(Math.round(frac * (span.count - 1)), 0, span.count - 1);
-            } else {
-              const modF = ((entity.anim_frame % span.orig_frames) + span.orig_frames) % span.orig_frames;
-              localFrame = clamp(Math.floor((modF / span.orig_frames) * span.count), 0, span.count - 1);
-            }
-          } else {
-            const fps = span.fps || sheet.fps || 10;
-            const tFrame = Math.max(0, simT * fps + (entity.anim_frame || 0) * 0.15);
-            localFrame = span.looping === false
-              ? clamp(Math.floor(tFrame), 0, span.count - 1)
-              : Math.floor(tFrame) % span.count;
-          }
+    if (sheet) {
+      const cell = computeAnimSheetCell(entity, sheet, speed, simT, camYawDeg, isLegacy, curTick);
+      const carryRel = hasHandEquip ? resolveAnimSheetPageRelPath(sheet, cell.pageIdx, true) : null;
+      const mainRel = resolveAnimSheetPageRelPath(sheet, cell.pageIdx, false);
+      if (carryRel || mainRel) {
+        let chosenRel = null;
+        let texEntry = carryRel ? loadUrlTexture(carryRel) : null;
+        if (texEntry && texEntry.ready && texEntry.tex) {
+          chosenRel = carryRel;
+        } else {
+          texEntry = mainRel ? loadUrlTexture(mainRel) : null;
+          if (texEntry && texEntry.ready && texEntry.tex) chosenRel = mainRel;
         }
-        const idx = span.start + localFrame;
-        const col = idx % sheet.cols;
-        const row = Math.floor(idx / sheet.cols);
-        return {
-          tex: texEntry.tex,
-          resolveBodyTex: () => {
-            const refreshed = chosenRel ? loadUrlTexture(chosenRel) : null;
-            return (refreshed && refreshed.ready && refreshed.tex) ? refreshed.tex : texEntry.tex;
-          },
-          uvRect: [col / sheet.cols, row / sheet.rows, 1 / sheet.cols, 1 / sheet.rows],
-          flipX,
-          facing,
-          pivot: [sheet.anchor_x ?? 0.5, sheet.anchor_y ?? 0.94],
-          aspect: sheet.frame_w / Math.max(1, sheet.frame_h),
-          worldHeight: sheet.world_height || WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || 2.4,
-          isAnimatedSheet: true,
-          sheet,
-          frameIndex: idx,
-          resolvedClip,
-        };
+        if (texEntry && texEntry.ready && texEntry.tex) {
+          const fw = Math.max(1, sheet.frame_w || 128);
+          const fh = Math.max(1, sheet.frame_h || 128);
+          const texW = Math.max(1, texEntry.w || (sheet.cols * fw));
+          const texH = Math.max(1, texEntry.h || (sheet.rows * fh));
+          const pageCols = Math.max(1, Math.round(texW / fw) || sheet.cols);
+          const pageRows = Math.max(1, Math.round(texH / fh) || sheet.rows);
+          // 0.5-texel inset inside cell prevents inter-cell atlas bleed / shimmer at every zoom level
+          const du = 0.5 / texW;
+          const dv = 0.5 / texH;
+          const u0 = (cell.col / pageCols) + du;
+          const v0 = (cell.row / pageRows) + dv;
+          const uw = Math.max(0.0001, (1 / pageCols) - 2 * du);
+          const vh = Math.max(0.0001, (1 / pageRows) - 2 * dv);
+          return {
+            tex: texEntry.tex,
+            resolveBodyTex: () => {
+              const refreshed = chosenRel ? loadUrlTexture(chosenRel) : null;
+              return (refreshed && refreshed.ready && refreshed.tex) ? refreshed.tex : texEntry.tex;
+            },
+            uvRect: [u0, v0, uw, vh],
+            flipX: cell.flipX,
+            facing: cell.facing,
+            pivot: [sheet.anchor_x ?? 0.5, sheet.anchor_y ?? 0.94],
+            aspect: fw / fh,
+            worldHeight: sheet.world_height || WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || 2.4,
+            isAnimatedSheet: true,
+            sheet,
+            frameIndex: cell.frameIdx,
+            resolvedClip: cell.resolvedClip,
+            fadeAlpha: cell.fadeAlpha,
+          };
+        }
       }
     }
     const isGhost = entity.isPlayer && ((entity.flags & 128) !== 0);
@@ -2329,6 +2614,11 @@
     }
     const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
     const baseH = WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || Math.max(1.2, (entity.phys_radius || 0.5) * 3.1);
+    let fadeAlpha = 1.0;
+    if (isBreakingCaveinObstacle(entity)) {
+      // Without an actual break_small/break_big sprite sheet, hide immediately instead of drawing an intact boulder
+      fadeAlpha = 0.0;
+    }
     return {
       tex: texEntry.tex,
       resolveBodyTex: () => {
@@ -2342,13 +2632,14 @@
       uvRect: [0, 0, 1, 1],
       flipX,
       facing,
-      pivot: [0.5, 0.98],
+      pivot: [0.5, 0.90],
       aspect: texEntry.w / Math.max(1, texEntry.h),
       worldHeight: (entity.flags & 1024) ? Math.min(1.15, baseH) : baseH,
       isAnimatedSheet: false,
       sheet: null,
       frameIndex: -1,
       resolvedClip: classifyClip(entity, speed),
+      fadeAlpha,
     };
   }
 
@@ -2562,8 +2853,8 @@
       const hasCoarse = tr.width > 0 && tr.height > 0 && tr.tiles && tr.tiles.length >= tr.width * tr.height;
       const halfW = hasCoarse ? (tr.width * ts) / 2 : 0;
       const halfH = hasCoarse ? (tr.height * ts) / 2 : 0;
-      const coarseMinX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
-      const coarseMinZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
+      const coarseMinX = Number.isFinite(tr.origin_x) ? tr.origin_x : (-halfW - ts * 0.5);
+      const coarseMinZ = Number.isFinite(tr.origin_z) ? tr.origin_z : (-halfH - ts * 0.5);
       const coarseAt = (wx, wz) => {
         if (!hasCoarse) return baseTid;
         const tx = Math.floor((wx - coarseMinX) / ts);
@@ -2605,8 +2896,8 @@
       mapW = w; mapH = h;
       mapRgba = new Uint8Array(mapW * mapH * 4);
       const halfW = (w * ts) / 2, halfH = (h * ts) / 2;
-      minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
-      minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
+      minX = Number.isFinite(tr.origin_x) ? tr.origin_x : (-halfW - ts * 0.5);
+      minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : (-halfH - ts * 0.5);
       maxX = minX + w * ts;
       maxZ = minZ + h * ts;
       const tilesCopy = tr.tiles.slice();
@@ -3361,6 +3652,7 @@
       if (!Number.isFinite(a.pos.x) || !Number.isFinite(a.pos.z)) continue;
       const pf = a.prefab || '';
       if (SHADOWLESS_PREFABS.has(pf) || (a.isPlayer && (a.flags & 128) !== 0)) continue;
+      if (isBreakingCaveinObstacle(a)) continue;
 
       const canonPf = canonicalAnimKey(pf);
       const dstSize = DST_SHADOW_SIZES[pf] || DST_SHADOW_SIZES[canonPf] || null;
@@ -3489,7 +3781,16 @@
           gl.uniform2f(uGear.uMatT, m[4], m[5]);
           gl.uniform4f(uGear.uFit, item.fit.scale, item.fit.origin_x, item.fit.origin_y, 0);
           gl.uniform2f(uGear.uFrameDim, vis.sheet.frame_w, vis.sheet.frame_h);
-          gl.uniform4fv(uGear.uUvRect, item.gFrame.uv);
+          const gDu = 0.5 / Math.max(1, atlasTex.w);
+          const gDv = 0.5 / Math.max(1, atlasTex.h);
+          const gu = item.gFrame.uv;
+          gl.uniform4f(
+            uGear.uUvRect,
+            gu[0] + gDu,
+            gu[1] + gDv,
+            Math.max(0.0001, gu[2] - 2 * gDu),
+            Math.max(0.0001, gu[3] - 2 * gDv)
+          );
           gl.uniform4f(uGear.uTint, 1.0, 1.0, 1.0, alpha);
           gl.uniform4f(uGear.uFlash, flashRgb[0], flashRgb[1], flashRgb[2], flashAmt);
           gl.uniform1f(uGear.uEmissive, itemEmissive);
@@ -3534,7 +3835,8 @@
     };
 
     for (const { a } of sortedActors) {
-      const vis = resolveSpriteVisual(a, a.speed || 0, t, camInfo.yawDeg, isLegacy);
+      const vis = resolveSpriteVisual(a, a.speed || 0, t, camInfo.yawDeg, isLegacy, interp.tick);
+      if (vis.fadeAlpha <= 0.02) continue;
       const clip = classifyClip(a, a.speed || 0);
       const juiceScale = vis.isAnimatedSheet ? 0.35 : 1.0;
 
@@ -3595,7 +3897,7 @@
       const flashRgb = hitInfo?.isDamage ? [1.0, 0.24, 0.22] : [1.0, 0.96, 0.85];
       const isEmissive = (a.prefab.includes('fire') || a.prefab.includes('flower_cave') || a.prefab.includes('fissure')) ? 0.85 : 0.0;
       const isRuinsProp = (a.prefab.includes('ruins') || a.prefab.includes('pillar')) ? 1.0 : 0.0;
-      let alpha = (a.flags & 32) ? 0.62 : (a.isPlayer && (a.flags & 128)) ? 0.76 : 1.0;
+      let alpha = ((a.flags & 32) ? 0.62 : (a.isPlayer && (a.flags & 128)) ? 0.76 : 1.0) * (vis.fadeAlpha ?? 1.0);
 
       // DST-authentic foreground tall pillar/tree occlusion fade (FadeObject) around camera->Wilson sightline
       if (playerRay && !a.isPlayer && isTallOccluderProp(a.prefab)) {
@@ -4044,6 +4346,157 @@
     }
   }
 
+  // ---- Smooth Scrolling Multi-Line RL Policy Telemetry Graph ----
+  const policyCanvas = $('policyGraph');
+  const policyCtx = policyCanvas ? policyCanvas.getContext('2d') : null;
+  function drawPolicyGraph(interp) {
+    if (!policyCanvas || !policyCtx || !interp) return;
+    const dpr = EXPORT_MODE ? 2 : Math.min(2, window.devicePixelRatio || 1);
+    const cssW = 244, cssH = 72;
+    const cw = Math.round(cssW * dpr), ch = Math.round(cssH * dpr);
+    if (policyCanvas.width !== cw || policyCanvas.height !== ch) {
+      policyCanvas.width = cw;
+      policyCanvas.height = ch;
+    }
+    const ctx = policyCtx;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    // Subtle dark telemetry backdrop & gridlines
+    const padL = 6, padR = 7, padT = 6, padB = 6;
+    const plotW = cssW - padL - padR;
+    const plotH = cssH - padT - padB;
+    ctx.fillStyle = 'rgba(7, 10, 16, 0.72)';
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    // Horizontal reference gridlines (25%, 50%, 75%)
+    ctx.strokeStyle = 'rgba(180, 192, 220, 0.09)';
+    ctx.lineWidth = 1;
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const y = Math.round(padT + plotH * (1 - frac)) + 0.5;
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(cssW - padR, y); ctx.stroke();
+    }
+    // Vertical 2-second time markers (-4s, -2s)
+    for (const frac of [1 / 3, 2 / 3]) {
+      const x = Math.round(padL + plotW * frac) + 0.5;
+      ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, cssH - padB); ctx.stroke();
+    }
+
+    const curTick = interp.tick ?? state.floatTick;
+    const endT = Math.floor(curTick);
+    const winStart = curTick - POLICY_WINDOW_TICKS;
+    const warmupStart = Math.max(state.minTick, Math.floor(winStart) - 30);
+
+    // Seed fallback from current frame if history hasn't been fetched yet
+    const cachedCur = state.policySamples.get(endT);
+    const curSample = (cachedCur && cachedCur.hasPolicy) ? cachedCur : extractPolicyGroupProbs({
+      frame: { rl_step: interp.rl_step },
+      rl_telemetry: interp.rl_telemetry,
+    });
+    const ema = [0, 0, 0, 0, 0];
+    let emaInited = false;
+    let lastValid = curSample;
+    const pts = [[], [], [], [], []];
+
+    for (let tk = warmupStart; tk <= endT; tk++) {
+      let s = state.policySamples.get(tk);
+      if (!s) {
+        const cached = state.frameCache.get(tk);
+        if (cached) {
+          recordPolicySample(tk, cached);
+          s = state.policySamples.get(tk);
+        }
+      }
+      const activeSample = (s && s.hasPolicy) ? s : null;
+      if (activeSample) lastValid = activeSample;
+      const src = activeSample || lastValid;
+      if (!src) continue;
+      const a = src.isOneHot ? 0.18 : 0.28;
+      if (!emaInited) {
+        for (let g = 0; g < 5; g++) ema[g] = clamp(src.probs[g] || 0, 0, 1);
+        emaInited = true;
+      } else {
+        for (let g = 0; g < 5; g++) {
+          ema[g] += (clamp(src.probs[g] || 0, 0, 1) - ema[g]) * a;
+        }
+      }
+      if (tk >= winStart - 1) {
+        const nx = clamp((tk - winStart) / POLICY_WINDOW_TICKS, 0, 1);
+        const x = padL + nx * plotW;
+        for (let g = 0; g < 5; g++) {
+          const y = padT + (1 - clamp(ema[g], 0, 1)) * plotH;
+          pts[g].push([x, y, ema[g]]);
+        }
+      }
+    }
+
+    // Find currently dominant series for subtle area fill
+    let domIdx = 0, domVal = -1;
+    for (let g = 0; g < 5; g++) {
+      if (ema[g] > domVal) { domVal = ema[g]; domIdx = g; }
+    }
+
+    // Draw 5 fixed-order smooth curves (back-to-front with dominant series last)
+    const drawOrder = [4, 3, 2, 1, 0].filter((g) => g !== domIdx);
+    drawOrder.push(domIdx);
+
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (const g of drawOrder) {
+      const seriesPts = pts[g];
+      if (!seriesPts.length) continue;
+      const spec = POLICY_SERIES[g];
+      const isDom = g === domIdx;
+
+      if (isDom && seriesPts.length > 1) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(seriesPts[0][0], cssH - padB);
+        for (let i = 0; i < seriesPts.length; i++) ctx.lineTo(seriesPts[i][0], seriesPts[i][1]);
+        ctx.lineTo(seriesPts[seriesPts.length - 1][0], cssH - padB);
+        ctx.closePath();
+        ctx.fillStyle = spec.color;
+        ctx.globalAlpha = 0.11;
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.beginPath();
+      if (seriesPts.length === 1) {
+        ctx.moveTo(Math.max(padL, seriesPts[0][0] - 8), seriesPts[0][1]);
+        ctx.lineTo(seriesPts[0][0], seriesPts[0][1]);
+      } else {
+        for (let i = 0; i < seriesPts.length; i++) {
+          if (i === 0) ctx.moveTo(seriesPts[i][0], seriesPts[i][1]);
+          else ctx.lineTo(seriesPts[i][0], seriesPts[i][1]);
+        }
+      }
+      ctx.strokeStyle = spec.color;
+      ctx.globalAlpha = isDom ? 0.96 : 0.72;
+      ctx.lineWidth = isDom ? 1.85 : 1.3;
+      ctx.stroke();
+
+      // Current-tick endpoint indicator dot
+      const last = seriesPts[seriesPts.length - 1];
+      if (last && last[2] > 0.03) {
+        ctx.globalAlpha = isDom ? 1.0 : 0.8;
+        ctx.fillStyle = spec.color;
+        ctx.beginPath();
+        ctx.arc(last[0], last[1], isDom ? 2.6 : 1.8, 0, TAU);
+        ctx.fill();
+      }
+    }
+    ctx.globalAlpha = 1.0;
+
+    // Subtle right-edge "now" cursor line
+    const nowX = cssW - padR;
+    ctx.strokeStyle = 'rgba(246, 225, 178, 0.22)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(nowX + 0.5, padT); ctx.lineTo(nowX + 0.5, cssH - padB); ctx.stroke();
+    ctx.restore();
+  }
+
   // ---- HUD DOM Updater ----
   function updateHudDom(interp, camInfo) {
     const p = interp.player;
@@ -4102,7 +4555,7 @@
       $('envSg').textContent = p.sg_state || p.anim || 'idle';
     }
 
-    // RL Policy Intent Panel (always exactly 4 fixed-height rows — zero reflow/jitter)
+    // RL Policy Intent Panel (smooth scrolling 5-line telemetry graph + 3 Risk Advisor cards — zero reflow)
     const rl = interp.rl_telemetry;
     const step = interp.rl_step;
     const hasPol = Boolean(state.showPolicyPanel && (rl || step));
@@ -4110,59 +4563,8 @@
     if (hasPol) {
       const vName = String(step?.verb_name || VERB_NAMES[rl?.verb ?? 0] || (rl?.verb ?? 'NONE'));
       $('polVerb').textContent = vName;
-      const probRoot = $('polProbs');
-      if (!probRoot._fixedRows) {
-        const fixedRows = [];
-        for (let r = 0; r < 4; r++) {
-          const row = document.createElement('div');
-          row.className = 'prob-row muted';
-          const s1 = document.createElement('span');
-          s1.textContent = '—';
-          const track = document.createElement('div');
-          track.className = 'prob-track';
-          const fill = document.createElement('div');
-          fill.className = 'prob-fill';
-          fill.style.width = '0%';
-          track.appendChild(fill);
-          const s2 = document.createElement('span');
-          s2.textContent = '0%';
-          row.append(s1, track, s2);
-          fixedRows.push({ row, s1, fill, s2 });
-        }
-        probRoot.replaceChildren(...fixedRows.map((x) => x.row));
-        probRoot._fixedRows = fixedRows;
-      }
-      const fixedRows = probRoot._fixedRows;
-      const top4 = Array.isArray(step?.action_probs_top4) ? step.action_probs_top4 : [];
-      for (let r = 0; r < 4; r++) {
-        const slot = fixedRows[r];
-        if (top4.length > 0) {
-          if (r < top4.length) {
-            const [vid, pr] = top4[r];
-            const lbl = VERB_NAMES[vid] || ('V' + vid);
-            const pct = clamp((pr || 0) * 100, 0, 100);
-            slot.row.className = 'prob-row';
-            slot.s1.textContent = lbl;
-            slot.fill.style.width = `${pct.toFixed(1)}%`;
-            slot.s2.textContent = `${pct.toFixed(0)}%`;
-          } else {
-            slot.row.className = 'prob-row muted';
-            slot.s1.textContent = '—';
-            slot.fill.style.width = '0%';
-            slot.s2.textContent = '0%';
-          }
-        } else if (r === 0) {
-          slot.row.className = 'prob-row';
-          slot.s1.textContent = vName;
-          slot.fill.style.width = '100%';
-          slot.s2.textContent = 'ACT';
-        } else {
-          slot.row.className = 'prob-row muted';
-          slot.s1.textContent = '—';
-          slot.fill.style.width = '0%';
-          slot.s2.textContent = '0%';
-        }
-      }
+      if (!EXPORT_MODE) ensurePolicyWindow(interp.tick, false);
+      drawPolicyGraph(interp);
       $('polWin').textContent = rl?.p_win != null ? `${(rl.p_win * 100).toFixed(0)}%` : '-';
       $('polDeath').textContent = rl?.p_death_5s != null ? `${(rl.p_death_5s * 100).toFixed(0)}%` : '-';
       $('polDmg').textContent = rl?.expected_dmg_5s != null ? rl.expected_dmg_5s.toFixed(1) : '-';
@@ -4565,6 +4967,7 @@
     const res = await resp.json();
     state.selectionId = res.selection_id || null;
     state.frameCache.clear();
+    state.policySamples.clear();
     disposeReplayTextures();
     state.camSmooth.inited = false;
     await loadCurrentReplay();
@@ -4815,11 +5218,15 @@
       state.floatTick = ft;
       const t0 = clamp(Math.floor(ft), state.minTick, state.maxTick);
       const t1 = clamp(Math.ceil(ft), state.minTick, state.maxTick);
+      await ensurePolicyWindow(ft, true);
       await ensureFrames(t0, t1, true);
       if (!state.frameCache.has(t0) || !state.frameCache.has(t1)) {
         throw new Error(`Missing required bracketing frames [${t0}, ${t1}] for tick ${ft}`);
       }
       const interp = interpolateState(ft, true);
+      if ((interp.entities || []).some(isBreakingCaveinObstacle)) {
+        await ensureBreakHistoryWindow(ft, true);
+      }
       // Deterministically reserve & prefetch all frame textures BEFORE drawing (cold == warm identically)
       try {
         await prefetchFrameTextures(interp);
