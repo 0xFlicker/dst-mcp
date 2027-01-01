@@ -34,7 +34,8 @@ from .ppo import (Curriculum, PPOConfig, RolloutCollector, _aux_loss, _build_rol
                   _check_compile_device, _make_pool, _microbatch_denoms, _risk_loss,
                   checkpoint_score, compute_gae, compute_risk_targets, main as ppo_main,
                   ppo_update, recurrent_minibatches, risk_horizon_steps, schedule, train_ppo)
-from .replay_io import export_episode_telemetry, telemetry_step
+from .replay_io import (default_telemetry_suffix, export_episode_telemetry,
+                        read_telemetry_lines, telemetry_step)
 
 SMALL = ModelConfig(d_model=32, n_layers=1, n_heads=4, gru_dim=48,
                     prefab_buckets=128, anim_buckets=64, recipe_buckets=32, emb_dim=8)
@@ -1033,7 +1034,7 @@ class TrainingTests(unittest.TestCase):
             folder = self.root / f"eval-{row['steps']:09d}"
             self.assertTrue((folder / "report.json").is_file())
             self.assertTrue((folder / "behavior.txt").is_file())
-            self.assertEqual(len(list(folder.glob("*.rl.jsonl"))), 4)
+            self.assertEqual(len(list(folder.glob("*.rl.jsonl*"))), 4)
         self.assertFalse(list(self.root.rglob("*.tmp")))
         # An interrupted update may have advanced latest.pt but not best.pt.
         phantom_score = (True, True, 2.) + (0.,) * 9
@@ -1729,6 +1730,13 @@ class EvaluationTests(unittest.TestCase):
         sidecar.write_text(json.dumps(header) + "\n" + json.dumps(row) + "\n")
         result = {"steps": 1, "return": 100., "replay": path, "telemetry": sidecar}
         record_replay.verify_pair(path, result)
+        # Also verify compact v2 gzip and zstd sidecars pass verify_pair.
+        import gzip as _gzip
+        gz_sidecar = path.with_suffix(".rl.jsonl.gz")
+        header_v2 = dict(type="header", schema=record_replay.TELEMETRY_SCHEMA, version=2)
+        with _gzip.open(gz_sidecar, "wt", encoding="utf-8") as gz_f:
+            gz_f.write(json.dumps(header_v2) + "\n" + json.dumps(row) + "\n")
+        record_replay.verify_pair(path, {"steps": 1, "return": 100., "replay": path, "telemetry": gz_sidecar})
         result["return"] = 100.1
         with self.assertRaisesRegex(ValueError, "inconsistent"):
             record_replay.verify_pair(path, result)
@@ -1745,10 +1753,10 @@ class EvaluationTests(unittest.TestCase):
                             pool_options={"ticks_per_step": None})
             for config in create.call_args.args[0]:
                 self.assertEqual(config.options["ticks_per_step"], 2)
-        paths = list(self.root.glob("*.rl.jsonl"))
+        paths = list(self.root.glob("*.rl.jsonl*"))
         self.assertEqual(len(paths), 4)
         for path in paths:
-            header, *steps = map(json.loads, path.read_text().splitlines())
+            header, *steps = read_telemetry_lines(path)
             self.assertEqual(header["ticks_per_step"], 2)
             self.assertEqual([s["tick"] for s in steps], [0, 2])
 
@@ -1758,7 +1766,7 @@ class EvaluationTests(unittest.TestCase):
             episodes, _ = _evaluate_batch(model, pool, np.array([1000000], np.uint64), 3,
                                           self.root, 0, {"ticks_per_step": 4}, False)
         path = Path(episodes[0]["telemetry"])
-        header, *rows = map(json.loads, path.read_text().splitlines())
+        header, *rows = read_telemetry_lines(path)
         self.assertEqual(header["ticks_per_step"], 4)
         self.assertEqual([row["tick"] for row in rows], [0, 4, 8])
         original = path.read_bytes()
@@ -1769,7 +1777,7 @@ class EvaluationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "ticks_per_step"):
                 export_episode_telemetry(path, rows, ticks_per_step=invalid, overwrite=True)
         export_episode_telemetry(path, rows[:1], overwrite=True)
-        self.assertEqual(len(path.read_text().splitlines()), 2)
+        self.assertEqual(len(read_telemetry_lines(path)), 2)
         self.assertEqual(list(self.root.iterdir()), [path])
 
     def test_viewer_sidecar_units_masks_and_order(self):
@@ -1785,10 +1793,10 @@ class EvaluationTests(unittest.TestCase):
         row = telemetry_step(step=0, **args)
         row2 = telemetry_step(step=1, **args)
         path = export_episode_telemetry(self.root / "run.dstreplay", [row, row2], seed=7, checkpoint_step=10)
-        self.assertEqual(path.name, "run.rl.jsonl")
-        header, a, b = map(json.loads, path.read_text().splitlines())
+        self.assertEqual(path.name, f"run{default_telemetry_suffix()}")
+        header, a, b = read_telemetry_lines(path)
         self.assertEqual((header["type"], header["schema"], header["version"]),
-                         ("header", "dst_native_v1_telemetry", 1))
+                         ("header", "dst_native_v1_telemetry", 2))
         self.assertEqual((a["tick"], b["tick"], b["step"]), (0, 2, 1))
         self.assertEqual(a["action"]["verb"], 8)
         self.assertEqual(a["policy"]["reward"], 0.2)
@@ -1803,7 +1811,22 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(a["entities_obs"][0]["dx"], float(obs[INV_END + 1]) * 32)
         self.assertEqual(a["recipes"][0]["name_hash"], int(ids[96]))
         self.assertTrue(a["recipes"][0]["can_build"])
-        self.assertNotIn("priv", path.read_text())
+        # Compact v2: no duplicate top-level copies & unchanged recipes omitted on step 1.
+        self.assertNotIn("reward", a)
+        self.assertNotIn("clr8", a)
+        self.assertNotIn("recipes", b)
+        self.assertNotIn("priv", json.dumps([header, a, b]))
+        # Verify explicit .rl.jsonl.gz and .rl.jsonl paths round-trip cleanly too.
+        gz_path = export_episode_telemetry(self.root / "run_gz.rl.jsonl.gz", [row, row2], seed=7)
+        self.assertEqual(gz_path.name, "run_gz.rl.jsonl.gz")
+        self.assertEqual(len(read_telemetry_lines(gz_path)), 3)
+        plain_path = export_episode_telemetry(self.root / "run_plain.rl.jsonl", [row, row2], seed=7)
+        self.assertEqual(plain_path.name, "run_plain.rl.jsonl")
+        self.assertEqual(len(read_telemetry_lines(plain_path)), 3)
+        # P2 #6: Bounded streaming reader trips cleanly on .zst, .gz, and plain files exceeding cap.
+        for bounded_path in (path, gz_path, plain_path):
+            with self.assertRaisesRegex(ValueError, "decompressed limit"):
+                read_telemetry_lines(bounded_path, max_bytes=64)
         before = path.read_bytes()
         for bad in ([row, row], [row2, row], [dict(row, entropy=float("nan"))], []):
             with self.assertRaises(ValueError):
@@ -1951,7 +1974,7 @@ class EvaluationTests(unittest.TestCase):
             self.assertIn(key, row)
         eval_dir = self.root / "fast_eval" / f"eval-{row['steps']:09d}"
         self.assertTrue((eval_dir / "report.json").is_file())
-        self.assertEqual(list(eval_dir.glob("*.rl.jsonl")), [])
+        self.assertEqual(list(eval_dir.glob("*.rl.jsonl*")), [])
 
     def test_early_kl_stops_before_critic_backward(self):
         torch.manual_seed(73)

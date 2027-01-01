@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::sim_bridge::{
-    check_replay_destination_no_clobber, decision, frame_extras, StagedReplay,
+    check_replay_destination_no_clobber, decision_v2, frame_extras, StagedReplay,
 };
 use dst_replay::{ReplayMetadata, ReplayReader, ReplayWriter};
 use dst_sim::replay_bridge::{build_static_world, shard_to_replay};
@@ -32,6 +32,9 @@ pub struct RecordPolicy {
     rtt_jitter_ms: f32,
     #[arg(long)]
     replay: PathBuf,
+    /// Optional explicit telemetry sidecar path (defaults to `<stem>.rl.jsonl.zst`).
+    #[arg(long)]
+    telemetry: Option<PathBuf>,
     #[arg(long, default_value = "policy")]
     policy_name: String,
     #[arg(long)]
@@ -99,6 +102,53 @@ fn publish_pair(stage: StagedReplay, side: StagedReplay) -> Result<(), RlError> 
     publish_pair_with_hook(stage, side, |_| {})
 }
 
+enum TelemetrySink {
+    Plain(io::BufWriter<std::fs::File>),
+    Zstd(zstd::stream::write::Encoder<'static, io::BufWriter<std::fs::File>>),
+}
+
+impl TelemetrySink {
+    fn create(staged_path: &Path, dest_path: &Path) -> io::Result<Self> {
+        let file = std::fs::File::create_new(staged_path)?;
+        let buf = io::BufWriter::new(file);
+        if dest_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("zst"))
+        {
+            Ok(Self::Zstd(zstd::stream::write::Encoder::new(buf, 3)?))
+        } else {
+            Ok(Self::Plain(buf))
+        }
+    }
+
+    fn finish(self) -> io::Result<()> {
+        match self {
+            Self::Plain(mut w) => w.flush(),
+            Self::Zstd(enc) => {
+                let mut inner = enc.finish()?;
+                inner.flush()
+            }
+        }
+    }
+}
+
+impl Write for TelemetrySink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(w) => w.write(buf),
+            Self::Zstd(w) => w.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(w) => w.flush(),
+            Self::Zstd(w) => w.flush(),
+        }
+    }
+}
+
 impl RecordPolicy {
     pub fn run(self) -> Result<(), Box<dyn std::error::Error>> {
         self.record(io::stdin().lock(), io::stdout().lock())
@@ -112,7 +162,9 @@ impl RecordPolicy {
         if self.replay.extension().and_then(|s| s.to_str()) != Some("dstreplay") {
             return Err("expected .dstreplay output".into());
         }
-        let telemetry = self.replay.with_extension("rl.jsonl");
+        let telemetry = self
+            .telemetry
+            .unwrap_or_else(|| self.replay.with_extension("rl.jsonl.zst"));
         let stage = StagedReplay::create(self.replay.clone(), &[])?;
         let side = StagedReplay::create(telemetry.clone(), &[])?;
         let options = PoolOptions {
@@ -170,15 +222,16 @@ impl RecordPolicy {
                     .to_string_lossy()
                     .into_owned(),
             ),
+            source: Some("sim".into()),
             ..Default::default()
         };
         let world = build_static_world(&env.sim.host().state().borrow());
         let mut writer = ReplayWriter::create(stage.staged_path(), meta, world)?;
-        let mut log = io::BufWriter::new(std::fs::File::create_new(side.staged_path())?);
+        let mut log = TelemetrySink::create(side.staged_path(), &telemetry)?;
         writeln!(
             log,
             "{}",
-            json!({"type":"header","schema":"dst_native_v1_telemetry","version":1,
+            json!({"type":"header","schema":"dst_native_v1_telemetry","version":2,
             "recording_id":recording_id,"scenario":self.scenario,"seed":self.seed,"tick_rate_hz":30,"ticks_per_step":env.ticks_per_step(),
             "checkpoint_step":self.checkpoint_step,"policy_kind":"deterministic",
             "has_torch_toss":env.view().player.has_torch_toss,
@@ -186,6 +239,7 @@ impl RecordPolicy {
         )?;
         let mut total = 0.0_f64;
         let mut outcome = "truncated";
+        let mut prev_recipes: Option<serde_json::Value> = None;
         while env.steps < self.max_steps {
             let tick = env.sim.tick();
             let encoded = env.view().encode_native_v1();
@@ -198,7 +252,7 @@ impl RecordPolicy {
             output.flush()?;
             let reply = read_reply(&mut input)?;
             let action = reply.action;
-            let mut row = decision(&env.rpc, env.steps, tick, env.view(), action);
+            let mut row = decision_v2(&env.rpc, env.steps, tick, env.view(), action, &mut prev_recipes);
             let extras = frame_extras(env.view(), action)?;
             let ent_slots = extras.ent_slots.clone();
             env.sim.set_next_frame_extras(extras);
@@ -231,9 +285,19 @@ impl RecordPolicy {
             snap.action_probs_top4 = probs;
             writer.push_frame(&frame)?;
             writer.push_frame(&intermediate.ok_or("missing intermediate tick")?)?;
-            let mut policy = json!({"reward":reward,"cum_reward":total,"value":reply.value,
-                "entropy":reply.entropy,"log_prob":reply.log_prob,"move_probs":reply.move_probs,
-                "verb_probs":reply.verb_probs});
+            let round4 = |x: f32| (f64::from(x) * 10_000.0).round() / 10_000.0;
+            let round5 = |x: f64| (x * 100_000.0).round() / 100_000.0;
+            let move_probs: [f64; 9] = reply.move_probs.map(round4);
+            let verb_probs: [f64; 9] = reply.verb_probs.map(round4);
+            let mut policy = json!({
+                "reward": round5(f64::from(reward)),
+                "cum_reward": round5(total),
+                "value": reply.value.map(round4),
+                "entropy": round4(reply.entropy),
+                "log_prob": round4(reply.log_prob),
+                "move_probs": move_probs,
+                "verb_probs": verb_probs,
+            });
             for (k, v) in [
                 ("p_win", reply.p_win),
                 ("p_death_5s", reply.p_death_5s),
@@ -243,14 +307,10 @@ impl RecordPolicy {
                     if !val.is_finite() {
                         return Err(format!("non-finite policy {k}").into());
                     }
-                    policy[k] = json!(val);
-                    row[k] = json!(val);
+                    policy[k] = json!(round4(val));
                 }
             }
             row["policy"] = policy;
-            for key in ["reward", "cum_reward", "value", "entropy"] {
-                row[key] = row["policy"][key].clone();
-            }
             writeln!(log, "{row}")?;
             if done {
                 outcome = env
@@ -267,8 +327,7 @@ impl RecordPolicy {
         writer.meta_mut().eval_metrics =
             Some([("return".into(), total), ("steps".into(), env.steps.into())].into());
         writer.finish()?;
-        log.flush()?;
-        drop(log);
+        log.finish()?;
         let mut reader = ReplayReader::open(stage.staged_path())?;
         for i in 0..reader.total_ticks() {
             reader.frame_by_index(i)?;
@@ -310,6 +369,7 @@ mod tests {
             rtt_jitter_ms: 25.,
             torch_toss_skill: None,
             replay: path.clone(),
+            telemetry: None,
             policy_name: "test".into(),
             checkpoint_step: None,
         };
@@ -337,10 +397,24 @@ mod tests {
         assert_eq!((boss.pos.x, boss.pos.z), (2., 2.));
         assert!(!String::from_utf8(replies).unwrap().contains("dst_guardian_rooms"));
         drop(replay);
-        std::fs::remove_file(path.with_extension("rl.jsonl")).unwrap();
+        std::fs::remove_file(path.with_extension("rl.jsonl.zst")).unwrap();
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(bank).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    fn read_telemetry_lines(path: &Path) -> Vec<serde_json::Value> {
+        let raw = std::fs::read(path).unwrap();
+        let text = if path.extension().and_then(|e| e.to_str()) == Some("zst") {
+            let decoded = zstd::stream::decode_all(io::Cursor::new(raw)).unwrap();
+            String::from_utf8(decoded).unwrap()
+        } else {
+            String::from_utf8(raw).unwrap()
+        };
+        text.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .collect()
     }
 
     #[test]
@@ -354,7 +428,7 @@ mod tests {
             scenario: "cv_s2_forage_caves".into(),
             shard: Some("caves".into()),
             seed: 193,
-            max_steps: 1,
+            max_steps: 2,
             scripts_zip: zip.clone().into(),
             data_dir: None,
             arena_bank: None,
@@ -362,25 +436,31 @@ mod tests {
             rtt_jitter_ms: 0.,
             torch_toss_skill: None,
             replay: path.clone(),
+            telemetry: None,
             policy_name: "test".into(),
             checkpoint_step: None,
         };
-        let input = format!(
-            "{}\n",
-            json!({"move_dir":0,"verb":0,"arg1":0,"arg2":0,"entropy":0,"log_prob":0,"move_probs":vec![0.;9],"verb_probs":vec![0.;9]})
-        );
+        let line = json!({"move_dir":0,"verb":0,"arg1":0,"arg2":0,"entropy":0,"log_prob":0,"move_probs":vec![0.;9],"verb_probs":vec![0.;9]});
+        let input = format!("{line}\n{line}\n");
         let mut output = Vec::new();
         policy.record(input.as_bytes(), &mut output).unwrap();
         let mut replay = ReplayReader::open(&path).unwrap();
-        let side = path.with_extension("rl.jsonl");
-        let header: serde_json::Value = serde_json::from_str(
-            std::fs::read_to_string(&side)
-                .unwrap()
-                .lines()
-                .next()
-                .unwrap(),
-        )
-        .unwrap();
+        let side = path.with_extension("rl.jsonl.zst");
+        assert_eq!(
+            replay.meta().telemetry_sidecar.as_deref(),
+            side.file_name().and_then(|s| s.to_str())
+        );
+        assert_eq!(replay.meta().source.as_deref(), Some("sim"));
+        let rows = read_telemetry_lines(&side);
+        let header = &rows[0];
+        assert_eq!(header["version"], 2);
+        // Compact v2: no duplicate top-level scalars & unchanged recipes omitted on step 1.
+        assert!(rows[1].get("reward").is_none());
+        assert!(rows[1].get("clr8").is_none());
+        assert!(rows[1].get("recipes").is_some());
+        if rows.len() > 2 {
+            assert!(rows[2].get("recipes").is_none());
+        }
         let initial: serde_json::Value =
             serde_json::from_slice(output.split(|&b| b == b'\n').next().unwrap()).unwrap();
         assert_eq!(replay.meta().shard, dst_replay::ReplayShard::Caves);
@@ -394,13 +474,18 @@ mod tests {
             initial["obs"][50].as_f64().unwrap() > 0.5
         );
 
-        // F-011: Verify both forced `torch_toss_skill` overrides persist accurately in header & obs[50].
+        // F-011: Verify both forced `torch_toss_skill` overrides persist accurately in header & obs[50],
+        // and verify explicit `.rl.jsonl` telemetry path override writes uncompressed JSONL.
         for forced in [false, true] {
             let fpath = std::env::temp_dir().join(format!(
                 "caves-record-toss-{forced}-{}.dstreplay",
                 std::process::id()
             ));
-            let fside = fpath.with_extension("rl.jsonl");
+            let fside = if forced {
+                fpath.with_extension("rl.jsonl")
+            } else {
+                fpath.with_extension("rl.jsonl.zst")
+            };
             let _ = std::fs::remove_file(&fpath);
             let _ = std::fs::remove_file(&fside);
             let fpolicy = RecordPolicy {
@@ -415,19 +500,14 @@ mod tests {
                 rtt_jitter_ms: 0.,
                 torch_toss_skill: Some(forced),
                 replay: fpath.clone(),
+                telemetry: forced.then(|| fside.clone()),
                 policy_name: "test".into(),
                 checkpoint_step: None,
             };
             let mut fout = Vec::new();
-            fpolicy.record(input.as_bytes(), &mut fout).unwrap();
-            let fheader: serde_json::Value = serde_json::from_str(
-                std::fs::read_to_string(&fside)
-                    .unwrap()
-                    .lines()
-                    .next()
-                    .unwrap(),
-            )
-            .unwrap();
+            fpolicy.record(format!("{line}\n").as_bytes(), &mut fout).unwrap();
+            let frows = read_telemetry_lines(&fside);
+            let fheader = &frows[0];
             let finitial: serde_json::Value =
                 serde_json::from_slice(fout.split(|&b| b == b'\n').next().unwrap()).unwrap();
             assert_eq!(fheader["has_torch_toss"].as_bool(), Some(forced));

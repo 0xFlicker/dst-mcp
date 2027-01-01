@@ -461,9 +461,13 @@
         </div>
       </div>
       <div class="card" style="padding:8px;display:flex;flex-direction:column;">
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;gap:6px;flex-wrap:wrap;">
           <span id="viewerBanner" style="font-size:12px;color:var(--muted);">Select a replay on the left to watch in dst-viewer</span>
-          <a class="btn sm" href="/viewer" target="_blank" rel="noopener" style="text-decoration:none;">Open Fullscreen ↗</a>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button id="btnViewer2d" type="button" class="btn sm primary">2D Tactical</button>
+            <button id="btnViewerCinematic" type="button" class="btn sm">2.5D Cinematic</button>
+            <a id="viewerOpenFullscreen" class="btn sm" href="/viewer/" target="_blank" rel="noopener" style="text-decoration:none;">Open Fullscreen ↗</a>
+          </div>
         </div>
         <iframe id="viewerFrame" class="viewer-frame" src="about:blank"></iframe>
       </div>
@@ -514,6 +518,7 @@ const state = {
   scSelectedStep: null,
   scCmpStatus: 'idle',
   charts: {},
+  viewerMode: '2d',
   diffSelection: null,
   refreshGen: 0,
   refreshInFlight: false,
@@ -591,6 +596,8 @@ document.getElementById('btnRefresh').addEventListener('click', () => refreshAll
 document.getElementById('btnSidebarToggle').addEventListener('click', () => toggleSidebar());
 document.getElementById('btnSidebarCollapse').addEventListener('click', () => setSidebarCollapsed(true, { returnFocus: true }));
 document.getElementById('btnChartResetFilter').addEventListener('click', () => resetFleetFilters());
+document.getElementById('btnViewer2d')?.addEventListener('click', () => setViewerMode('2d'));
+document.getElementById('btnViewerCinematic')?.addEventListener('click', () => setViewerMode('cinematic'));
 for (const [filterKey, btnId] of Object.entries(FILTER_BTN_IDS)) {
   document.getElementById(btnId).addEventListener('click', () => setFleetFilter(filterKey));
 }
@@ -2363,6 +2370,21 @@ function renderReplayList() {
   }
 }
 
+function setViewerMode(mode) {
+  state.viewerMode = mode === 'cinematic' ? 'cinematic' : '2d';
+  const b2 = document.getElementById('btnViewer2d');
+  const bc = document.getElementById('btnViewerCinematic');
+  const fs = document.getElementById('viewerOpenFullscreen');
+  if (b2) b2.classList.toggle('primary', state.viewerMode === '2d');
+  if (bc) bc.classList.toggle('primary', state.viewerMode === 'cinematic');
+  const base = state.viewerMode === 'cinematic' ? '/viewer/cinematic' : '/viewer/';
+  if (fs) fs.href = base;
+  const frame = document.getElementById('viewerFrame');
+  if (frame && frame.src && !frame.src.startsWith('about:blank')) {
+    frame.src = base + '?_=' + Date.now();
+  }
+}
+
 async function watchReplay(runId, relPath, diffRunId=null, diffRelPath=null) {
   try {
     const res = await api('/monitor/api/replays/select', {
@@ -2375,7 +2397,11 @@ async function watchReplay(runId, relPath, diffRunId=null, diffRelPath=null) {
     });
     document.getElementById('viewerBanner').textContent =
       `Playing: ${res.primary}` + (res.diff ? `  vs  ${res.diff} (Split/Ghost Diff)` : '');
-    document.getElementById('viewerFrame').src = '/viewer?_=' + Date.now();
+    if (diffRunId && state.viewerMode === 'cinematic') {
+      setViewerMode('2d');
+    }
+    const base = state.viewerMode === 'cinematic' ? '/viewer/cinematic' : '/viewer/';
+    document.getElementById('viewerFrame').src = base + '?_=' + Date.now();
   } catch (e) {
     document.getElementById('viewerBanner').textContent = 'Viewer error: ' + e.message;
   }

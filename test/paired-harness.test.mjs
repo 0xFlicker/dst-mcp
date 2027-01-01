@@ -27,7 +27,7 @@ import {
   verifiedDeath,
   watchGuardianArrival,
 } from '../scripts/guardian-arrival.mjs';
-import { parseRecordArgs } from '../scripts/record-expedition.mjs';
+import { convertTraceToReplay, parseRecordArgs } from '../scripts/record-expedition.mjs';
 import { expeditionStock } from '../scripts/expedition-stock.mjs';
 import { analyzeTrace, resolveTracePath } from '../scripts/behavior-runner.mjs';
 
@@ -410,6 +410,35 @@ test('record-expedition supports --source bot|human and safe non-interactive def
   assert.throws(() => parseRecordArgs(['--source', 'alien'], { env: {} }), /Invalid --source/);
   assert.throws(() => parseRecordArgs(['--hz', '60'], { env: {} }), /--hz/);
   assert.throws(() => parseRecordArgs(['--url', 'http://example.com:8766'], { env: {} }), /loopback/);
+  assert.equal(parseRecordArgs([], { env: {}, isTTY: false }).convert, 'auto');
+  assert.equal(parseRecordArgs(['--convert'], { env: {}, isTTY: false }).convert, true);
+  assert.equal(parseRecordArgs(['--no-convert'], { env: {}, isTTY: false }).convert, false);
+});
+
+test('convertTraceToReplay invokes dst-viewer convert safely and skips when binary absent in auto mode', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'dst-convert-hook-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const trace = join(dir, 'demo-01.jsonl');
+  await writeFile(trace, '{"sim_t":0}\n');
+  const fakeBin = join(dir, 'dst-viewer');
+  const skipped = convertTraceToReplay('demo-01', { demoDir: dir, viewerBin: fakeBin, force: false });
+  assert.equal(skipped.converted, false);
+  assert.equal(skipped.skipped, 'viewer_missing');
+  assert.throws(() => convertTraceToReplay('demo-01', { demoDir: dir, viewerBin: fakeBin, force: true }), /dst-viewer binary/);
+  await writeFile(fakeBin, '#!/bin/sh\n');
+  let captured = null;
+  const ok = convertTraceToReplay('demo-01', {
+    demoDir: dir,
+    viewerBin: fakeBin,
+    force: true,
+    exec: (bin, args) => {
+      captured = { bin, args };
+      return 'converted demo-01';
+    },
+  });
+  assert.equal(ok.converted, true);
+  assert.equal(captured.bin, fakeBin);
+  assert.deepEqual(captured.args, ['convert', '--in', trace, '--out', join(dir, 'demo-01.dstreplay')]);
 });
 
 test('expeditionStock reports AG-rush kit, supplies, and sanitized beard items without leaking IDs', () => {

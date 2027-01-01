@@ -50,6 +50,17 @@
     font-size: 10.5px; color: var(--muted);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
+  .source-badge {
+    font-size: 9.5px; font-weight: 700; letter-spacing: 0.06em;
+    padding: 1px 6px; border-radius: 4px; text-transform: uppercase;
+    border: 1px solid var(--border); background: var(--panel-2); color: var(--muted);
+  }
+  .source-badge.live {
+    color: #7bf0c8; border-color: #256e57; background: #102a23;
+  }
+  .source-badge.sim {
+    color: #d7c39c; border-color: #5b4a2a; background: #221c12;
+  }
   .pill-group { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
   .btn {
     padding: 3px 8px; border-radius: 5px; cursor: pointer;
@@ -239,12 +250,14 @@
 <header>
   <div class="brand">
     <h1>DST-VIEWER</h1>
+    <span id="sourceBadge" class="source-badge" hidden></span>
     <span id="metaBadge">loading…</span>
   </div>
   <div class="pill-group" id="modeGroup">
     <button class="btn active" data-mode="world">World</button>
     <button class="btn" data-mode="split" id="btnSplit" disabled>Split Diff</button>
     <button class="btn" data-mode="ghost" id="btnGhost" disabled>Ghost Diff</button>
+    <a class="btn primary" id="btnCinematic" href="cinematic" title="Open 2.5D Cinematic WebGL2 Viewer" style="text-decoration:none;">2.5D Cinematic</a>
   </div>
   <div class="pill-group">
     <label class="toggle"><input type="checkbox" id="optTiles" checked>Tiles</label>
@@ -434,6 +447,19 @@
   const state = {
     meta: null,
     terrain: null,
+    diffTerrain: null,
+    terrainSegments: [],
+    terrainCache: new Map(),
+    terrainInflight: new Map(),
+    terrainActiveStart: null,
+    terrainDesiredStart: null,
+    terrainReqGen: 0,
+    candidateTerrainSegments: [],
+    candidateTerrainCache: new Map(),
+    candidateTerrainInflight: new Map(),
+    candidateTerrainActiveStart: null,
+    candidateTerrainDesiredStart: null,
+    candidateTerrainReqGen: 0,
     events: [],
     manifest: { available: false, tiles: {}, entities: {}, minimap: {}, inventory: {}, objects: {} },
     sprites: new Map(),
@@ -513,7 +539,15 @@
       state.playing = false;
       cancelBatchFetch();
       state.frameSpans = [];
-      for (const cache of [decisionSlots, hashToPrefab, state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
+      state.terrainSegments = [];
+      state.terrainActiveStart = null;
+      state.terrainDesiredStart = null;
+      state.terrainReqGen += 1;
+      state.candidateTerrainSegments = [];
+      state.candidateTerrainActiveStart = null;
+      state.candidateTerrainDesiredStart = null;
+      state.candidateTerrainReqGen += 1;
+      for (const cache of [decisionSlots, hashToPrefab, state.frameCache, state.fogCache, state.overlayCache, state.terrainCache, state.terrainInflight, state.candidateTerrainCache, state.candidateTerrainInflight, state.inflight, state.sprites, ground, groundLoads]) {
         cache.clear();
       }
       location.reload();
@@ -845,11 +879,13 @@
       off.height = h * cellPx;
       const halfW = (w * ts) / 2,
         halfH = (h * ts) / 2;
+      const minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
+      const minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
       tr.bounds = {
-        minX: -halfW,
-        minZ: -halfH,
-        maxX: halfW,
-        maxZ: halfH,
+        minX,
+        minZ,
+        maxX: minX + w * ts,
+        maxZ: minZ + h * ts,
         pxPerUnit: cellPx / ts,
       };
       const patterns = new Map();
@@ -1560,16 +1596,18 @@
     }
 
     // Cumulative terraforming deltas reconstructed up to current tick (handles forward/backward seeks).
-    const tileEdits = (cumulativeTileDeltas && cumulativeTileDeltas.length > 0)
+    const tileEdits = Array.isArray(cumulativeTileDeltas)
       ? cumulativeTileDeltas
       : (frame && frame.tile_deltas ? frame.tile_deltas : []);
     if (showTiles && tileEdits.length > 0 && tr && tr.width > 0 && tr.height > 0) {
       const ts = tr.tile_scale || 4.0;
       const halfW = (tr.width * ts) / 2, halfH = (tr.height * ts) / 2;
+      const minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
+      const minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
       const cellW = ts * state.cam.scale + 0.5;
       const patterns = new Map();
       for (const td of tileEdits) {
-        const [sx, sy] = worldToScreen(canvas, td.tx * ts - halfW, (td.ty + 1) * ts - halfH);
+        const [sx, sy] = worldToScreen(canvas, minX + td.tx * ts, minZ + (td.ty + 1) * ts);
         ctx.fillStyle = groundStyle(ctx, patterns, td.new_tile, td.tx, td.ty, cellW - 0.5, sx, sy);
         ctx.fillRect(sx, sy, cellW, cellW);
       }
@@ -1673,18 +1711,20 @@
     if (showFog && activeFog && activeFog.words.length > 0 && tr && tr.width > 0 && tr.height > 0 && !tr.arena_grid) {
       const fw = tr.width, fh = tr.height, ts = tr.tile_scale || 4.0;
       const halfW = (fw * ts) / 2, halfH = (fh * ts) / 2;
+      const minX = Number.isFinite(tr.origin_x) ? tr.origin_x : -halfW;
+      const minZ = Number.isFinite(tr.origin_z) ? tr.origin_z : -halfH;
       const [wx0, wz0] = screenToWorld(canvas, 0, 0);
       const [wx1, wz1] = screenToWorld(canvas, w, h);
-      const txMin = Math.max(0, Math.floor((wx0 + halfW) / ts));
-      const txMax = Math.min(fw - 1, Math.ceil((wx1 + halfW) / ts));
-      const tyMin = Math.max(0, Math.floor((wz1 + halfH) / ts));
-      const tyMax = Math.min(fh - 1, Math.ceil((wz0 + halfH) / ts));
+      const txMin = Math.max(0, Math.floor((wx0 - minX) / ts));
+      const txMax = Math.min(fw - 1, Math.ceil((wx1 - minX) / ts));
+      const tyMin = Math.max(0, Math.floor((wz1 - minZ) / ts));
+      const tyMax = Math.min(fh - 1, Math.ceil((wz0 - minZ) / ts));
       const cellW = ts * state.cam.scale + 0.6;
       ctx.fillStyle = 'rgba(4, 6, 10, 0.62)';
       for (let ty = tyMin; ty <= tyMax; ty++) {
         for (let tx = txMin; tx <= txMax; tx++) {
           if (!isBitSet(activeFog.words, ty * fw + tx)) {
-            const [sx, sy] = worldToScreen(canvas, tx * ts - halfW, (ty + 1) * ts - halfH);
+            const [sx, sy] = worldToScreen(canvas, minX + tx * ts, minZ + (ty + 1) * ts);
             ctx.fillRect(sx, sy, cellW, cellW);
           }
         }
@@ -2580,6 +2620,9 @@
     // Derive each pane's terrain-only names from its opening snapshot, even
     // when the split view is first opened later in the replay.
     if (frame && state.terrain) state.terrain.scenery ??= staticScenery(state.terrain.static_obstacles || [], frame.entities);
+    if (diffFrame && Number.isFinite(diffFrame.tick) && state.candidateTerrainSegments.length > 1) {
+      ensureCandidateTerrainForTick(diffFrame.tick, { renderOnSyncHit: false });
+    }
     if (diffFrame && state.diffTerrain) state.diffTerrain.scenery ??= staticScenery(state.diffTerrain.static_obstacles || [], diffFrame.entities);
 
     if (frame && hasFinitePos(frame.player) && $('optFollow').checked) {
@@ -2964,6 +3007,158 @@
     }).catch(() => {});
   }
 
+  function initTerrainSegments(tr) {
+    state.terrainSegments = Array.isArray(tr?.segments)
+      ? tr.segments.slice().sort((a, b) => Number(a.start_tick) - Number(b.start_tick))
+      : [];
+    state.terrainCache.clear();
+    state.terrainInflight.clear();
+    state.terrainActiveStart = null;
+    state.terrainDesiredStart = null;
+    if (state.terrainSegments.length > 0) {
+      const initialStart = tr.segment_start_tick != null
+        ? Number(tr.segment_start_tick)
+        : Number(state.terrainSegments[0].start_tick);
+      state.terrainActiveStart = initialStart;
+      state.terrainDesiredStart = initialStart;
+      state.terrainCache.set(initialStart, tr);
+    }
+  }
+
+  function initCandidateTerrainSegments(tr) {
+    state.candidateTerrainSegments = Array.isArray(tr?.segments)
+      ? tr.segments.slice().sort((a, b) => Number(a.start_tick) - Number(b.start_tick))
+      : [];
+    state.candidateTerrainCache.clear();
+    state.candidateTerrainInflight.clear();
+    state.candidateTerrainActiveStart = null;
+    state.candidateTerrainDesiredStart = null;
+    if (state.candidateTerrainSegments.length > 0) {
+      const initialStart = tr.segment_start_tick != null
+        ? Number(tr.segment_start_tick)
+        : Number(state.candidateTerrainSegments[0].start_tick);
+      state.candidateTerrainActiveStart = initialStart;
+      state.candidateTerrainDesiredStart = initialStart;
+      state.candidateTerrainCache.set(initialStart, tr);
+    }
+  }
+
+  function activeTerrainSegmentForTick(tick, segments = state.terrainSegments) {
+    if (!Array.isArray(segments) || segments.length === 0) return null;
+    let chosen = segments[0];
+    for (let i = 0; i < segments.length; i++) {
+      if (Number(segments[i].start_tick) <= tick) chosen = segments[i];
+      else break;
+    }
+    return chosen;
+  }
+
+  function ensureTerrainForTick(tick, { renderOnSyncHit = true } = {}) {
+    if (!state.terrainSegments || state.terrainSegments.length <= 1) return null;
+    const seg = activeTerrainSegmentForTick(tick);
+    if (!seg) return null;
+    const targetStart = Number(seg.start_tick);
+    if (state.terrainActiveStart === targetStart && state.terrain) {
+      state.terrainDesiredStart = targetStart;
+      return null;
+    }
+    if (state.terrainDesiredStart === targetStart && state.terrainInflight.has(targetStart)) {
+      return state.terrainInflight.get(targetStart);
+    }
+    const gen = ++state.terrainReqGen;
+    state.terrainDesiredStart = targetStart;
+    const cached = state.terrainCache.get(targetStart);
+    if (cached) {
+      state.terrain = cached;
+      state.terrainActiveStart = targetStart;
+      if (cached.bounds) state.staticBounds = cached.bounds;
+      if (renderOnSyncHit) renderFrame();
+      return null;
+    }
+    const reqSelection = activeSelectionId;
+    let loadPromise = state.terrainInflight.get(targetStart);
+    if (!loadPromise) {
+      loadPromise = apiJson(`/api/terrain?tick=${targetStart}`)
+        .then(async (nextTr) => {
+          if (reqSelection !== activeSelectionId) return null;
+          await loadGround(nextTr.tiles || []);
+          if (reqSelection !== activeSelectionId) return null;
+          buildStaticTerrainCache(nextTr, nextTr.shard || seg.shard || state.meta?.meta?.shard);
+          state.terrainCache.set(targetStart, nextTr);
+          return nextTr;
+        })
+        .finally(() => {
+          if (state.terrainInflight.get(targetStart) === loadPromise) {
+            state.terrainInflight.delete(targetStart);
+          }
+        });
+      state.terrainInflight.set(targetStart, loadPromise);
+    }
+    return loadPromise
+      .then((built) => {
+        if (!built || reqSelection !== activeSelectionId) return built;
+        if (gen !== state.terrainReqGen || state.terrainDesiredStart !== targetStart) return built;
+        state.terrain = built;
+        state.terrainActiveStart = targetStart;
+        if (built.bounds) state.staticBounds = built.bounds;
+        renderFrame();
+        return built;
+      })
+      .catch(() => null);
+  }
+
+  function ensureCandidateTerrainForTick(tick, { renderOnSyncHit = true } = {}) {
+    if (!state.candidateTerrainSegments || state.candidateTerrainSegments.length <= 1) return null;
+    const seg = activeTerrainSegmentForTick(tick, state.candidateTerrainSegments);
+    if (!seg) return null;
+    const targetStart = Number(seg.start_tick);
+    if (state.candidateTerrainActiveStart === targetStart && state.diffTerrain) {
+      state.candidateTerrainDesiredStart = targetStart;
+      return null;
+    }
+    if (state.candidateTerrainDesiredStart === targetStart && state.candidateTerrainInflight.has(targetStart)) {
+      return state.candidateTerrainInflight.get(targetStart);
+    }
+    const gen = ++state.candidateTerrainReqGen;
+    state.candidateTerrainDesiredStart = targetStart;
+    const cached = state.candidateTerrainCache.get(targetStart);
+    if (cached) {
+      state.diffTerrain = cached;
+      state.candidateTerrainActiveStart = targetStart;
+      if (renderOnSyncHit) renderFrame();
+      return null;
+    }
+    const reqSelection = activeSelectionId;
+    let loadPromise = state.candidateTerrainInflight.get(targetStart);
+    if (!loadPromise) {
+      loadPromise = apiJson(`/api/terrain?diff=1&tick=${targetStart}`)
+        .then(async (nextTr) => {
+          if (reqSelection !== activeSelectionId) return null;
+          await loadGround(nextTr.tiles || []);
+          if (reqSelection !== activeSelectionId) return null;
+          buildStaticTerrainCache(nextTr, nextTr.shard || seg.shard || state.meta?.diff_meta?.shard);
+          state.candidateTerrainCache.set(targetStart, nextTr);
+          return nextTr;
+        })
+        .finally(() => {
+          if (state.candidateTerrainInflight.get(targetStart) === loadPromise) {
+            state.candidateTerrainInflight.delete(targetStart);
+          }
+        });
+      state.candidateTerrainInflight.set(targetStart, loadPromise);
+    }
+    return loadPromise
+      .then((built) => {
+        if (!built || reqSelection !== activeSelectionId) return built;
+        if (gen !== state.candidateTerrainReqGen || state.candidateTerrainDesiredStart !== targetStart) return built;
+        state.diffTerrain = built;
+        state.candidateTerrainActiveStart = targetStart;
+        renderFrame();
+        return built;
+      })
+      .catch(() => null);
+  }
+
   async function seekTo(tick) {
     const clamped = Math.max(state.minTick, Math.min(state.maxTick, Math.round(tick)));
     state.tick = clamped;
@@ -2989,17 +3184,29 @@
       state.latestOverlay = null;
     }
 
+    // Synchronously switch to cached segment before renderFrame (flicker-free), or kick off fetch.
+    const terrainPending = ensureTerrainForTick(clamped, { renderOnSyncHit: false });
+    let diffTerrainPending = null;
+
     const cached = getCachedFrame(clamped, reqOffset);
     if (cached) {
       state.latestFrameData = cached;
+      if (cached.diff_frame && Number.isFinite(cached.diff_frame.tick)) {
+        diffTerrainPending = ensureCandidateTerrainForTick(cached.diff_frame.tick, { renderOnSyncHit: false });
+      }
       renderFrame();
     } else {
       const data = await fetchFrame(clamped, reqOffset);
       if (data && cacheKey(state.tick, state.diffOffset) === reqKey) {
         state.latestFrameData = data;
+        if (data.diff_frame && Number.isFinite(data.diff_frame.tick)) {
+          diffTerrainPending = ensureCandidateTerrainForTick(data.diff_frame.tick, { renderOnSyncHit: false });
+        }
         renderFrame();
       }
     }
+    if (terrainPending) await terrainPending;
+    if (diffTerrainPending) await diffTerrainPending;
     if (state.tick !== clamped || state.diffOffset !== reqOffset) return;
     if ($('optTrails').checked) loadTrailHistory(clamped);
     prefetchAround(clamped);
@@ -3300,8 +3507,19 @@
     });
 
     const m = meta.meta || {};
+    const isLive = m.source === 'live_dst' || (m.source == null && Boolean(m.is_live_trace));
+    const sb = $('sourceBadge');
+    sb.hidden = false;
+    sb.textContent = isLive ? 'LIVE DST' : 'SIM';
+    sb.className = 'source-badge ' + (isLive ? 'live' : 'sim');
+    const cineLink = $('btnCinematic');
+    if (cineLink) {
+      const cineBase = location.pathname === '/viewer' ? 'viewer/cinematic' : 'cinematic';
+      const replayParam = new URLSearchParams(location.search).get('replay') || (meta.gallery && meta.filename ? meta.filename : '');
+      cineLink.href = replayParam ? `${cineBase}?replay=${encodeURIComponent(replayParam)}` : cineBase;
+    }
     $('metaBadge').textContent = `${m.label || 'replay'} · ${m.shard || 'surface'} · seed=${m.seed ?? 0} · ${meta.total_ticks}t${m.outcome ? ` · ${m.outcome}` : ''}`;
-    $('chipMain').textContent = `Primary: ${m.label || 'replay'}${m.is_live_trace ? ' [LIVE]' : ' [SIM]'}`;
+    $('chipMain').textContent = `Primary: ${m.label || 'replay'}${isLive ? ' [LIVE DST]' : ' [SIM]'}`;
     $('chipAssets').textContent = manifest.available
       ? `Assets: ${Object.keys(manifest.tiles||{}).length} tiles / ${Object.keys(manifest.entities||{}).length} mobs / ${Object.keys(manifest.minimap||{}).length} map / ${Object.keys(manifest.inventory||{}).length} inv / ${Object.keys(manifest.objects||{}).length} poses`
       : 'Vector Fallback (run npm run viewer:extract-assets)';
@@ -3337,8 +3555,10 @@
     populateEvents();
 
     await loadGround([2, 6, 9, 13, 15, 201].concat(state.terrain.tiles || [], state.diffTerrain?.tiles || []));
-    buildStaticTerrainCache(state.terrain, m.shard);
-    buildStaticTerrainCache(state.diffTerrain, meta.diff_meta?.shard);
+    buildStaticTerrainCache(state.terrain, state.terrain.shard || m.shard);
+    buildStaticTerrainCache(state.diffTerrain, state.diffTerrain?.shard || meta.diff_meta?.shard);
+    initTerrainSegments(state.terrain);
+    initCandidateTerrainSegments(state.diffTerrain);
     state.staticBounds = state.terrain.bounds;
     resizeCanvases();
     fitCamera();

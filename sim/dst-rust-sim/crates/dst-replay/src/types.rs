@@ -232,6 +232,52 @@ impl StringTables {
     }
 }
 
+/// Optional camera track keyframe for Cinematic 2.5D replay rendering.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CameraKeyframe {
+    pub tick: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yaw_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pitch_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dist: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fov_deg: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ease: Option<String>,
+}
+
+/// Observed terrain snapshot segment for multi-shard or moved-origin live traces.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TerrainSegment {
+    pub start_tick: u32,
+    #[serde(default)]
+    pub shard: ReplayShard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world_id: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    #[serde(default = "default_tile_scale")]
+    pub tile_scale: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_x: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_z: Option<f32>,
+    #[serde(default)]
+    pub tiles: Vec<u16>,
+}
+
 /// Top-level replay metadata serialized as UTF-8 JSON.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReplayMetadata {
@@ -247,6 +293,18 @@ pub struct ReplayMetadata {
     pub recording_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub telemetry_sidecar: Option<String>,
+    /// Canonical provenance (`"sim"` or `"live_dst"`). When omitted, inferred from `is_live_trace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Optional camera keyframes for Cinematic 2.5D replay playback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_track: Option<Vec<CameraKeyframe>>,
+    /// Optional world-space `(origin_x, origin_z)` corner for local observed tile patches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_origin: Option<[f32; 2]>,
+    /// Optional ordered terrain segments emitted across shard transitions or moved patch origins.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terrain_segments: Vec<TerrainSegment>,
     pub label: String,
     pub world_source: String,
     #[serde(default)]
@@ -293,6 +351,33 @@ const fn default_keyframe_interval() -> u16 {
     KEYFRAME_INTERVAL
 }
 
+impl ReplayMetadata {
+    /// Returns canonical provenance (`"live_dst"` or `"sim"`), inferring from `is_live_trace`
+    /// when `source` is not explicitly set.
+    pub fn effective_source(&self) -> &str {
+        if let Some(s) = self.source.as_deref() {
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        if self.is_live_trace {
+            "live_dst"
+        } else {
+            "sim"
+        }
+    }
+
+    /// Returns the active [`TerrainSegment`] at or before `tick` when multi-segment terrain
+    /// transitions are present.
+    pub fn terrain_segment_at(&self, tick: u32) -> Option<&TerrainSegment> {
+        self.terrain_segments
+            .iter()
+            .rev()
+            .find(|seg| seg.start_tick <= tick)
+            .or_else(|| self.terrain_segments.first())
+    }
+}
+
 impl Default for ReplayMetadata {
     fn default() -> Self {
         Self {
@@ -302,6 +387,10 @@ impl Default for ReplayMetadata {
             eval_metrics: None,
             recording_id: None,
             telemetry_sidecar: None,
+            source: None,
+            camera_track: None,
+            tile_origin: None,
+            terrain_segments: Vec::new(),
             label: "untitled".to_string(),
             world_source: "sim".to_string(),
             shard: ReplayShard::Surface,

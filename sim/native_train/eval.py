@@ -19,7 +19,7 @@ from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConf
                   _pack_real_lua_configs, check_guardian_bank, scenario_shard, scenarios_for_shard, stage_scenarios,
                   validate_actions, validate_masks)
 from .model import configure_torch_fast, klei_hash, load_checkpoint, make_autocast, resolve_device
-from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
+from .replay_io import default_telemetry_suffix, export_episode_telemetry, telemetry_step, validate_ticks_per_step
 
 VAL_SEED_MIN = 1_000_000
 SIM_HORIZON = 900
@@ -557,8 +557,9 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         if not ep["charlie_telemetry_available"]:
             ep["charlie_hits"] = None
     if telemetry_dir is not None:
+        tel_suffix = default_telemetry_suffix()
         for ep, records in zip(episodes, rows):
-            dest = Path(telemetry_dir) / f"{ep['scenario']}-{ep['seed']}.rl.jsonl"
+            dest = Path(telemetry_dir) / f"{ep['scenario']}-{ep['seed']}{tel_suffix}"
             ep["telemetry"] = str(export_episode_telemetry(
                 dest, records, scenario=ep["scenario"], seed=ep["seed"], checkpoint_step=checkpoint_step,
                 ticks_per_step=pool_options["ticks_per_step"], overwrite=False))

@@ -4,6 +4,7 @@
 //! Strictly writes extracted PNGs and `manifest.json` ONLY to the operator-specified output
 //! directory (typically gitignored `.local/textures/`). Zero Klei assets are ever shipped here.
 
+pub mod anim_sheets;
 mod stills;
 
 use std::collections::BTreeMap;

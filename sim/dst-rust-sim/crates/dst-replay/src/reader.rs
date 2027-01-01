@@ -942,7 +942,65 @@ impl ReplayReader {
             return Ok(Vec::new());
         }
         let ci = self.find_chunk_for_tick(tick)?;
+        let active_seg_start = if self.meta.terrain_segments.len() > 1 {
+            let base_start = self
+                .meta
+                .terrain_segments
+                .first()
+                .map(|s| s.start_tick)
+                .unwrap_or(0);
+            self.meta
+                .terrain_segment_at(tick)
+                .filter(|seg| seg.start_tick > base_start)
+                .map(|seg| seg.start_tick)
+        } else {
+            None
+        };
         let mut merged: BTreeMap<(u16, u16), u16> = BTreeMap::new();
+        if let Some(seg_start) = active_seg_start {
+            // Scope cumulative tile deltas strictly to the active moved-origin terrain segment
+            // so earlier-patch cell deltas never bleed onto a subsequent moved-origin grid.
+            let start_c = self
+                .index_slice()
+                .partition_point(|e| e.end_tick < seg_start);
+            match &self.backing {
+                ReplayBacking::InMemory { chunk_frames, .. } => {
+                    'outer_seg: for frames in &chunk_frames[start_c..=ci] {
+                        for f in frames {
+                            if f.tick < seg_start {
+                                continue;
+                            }
+                            if f.tick > tick {
+                                break 'outer_seg;
+                            }
+                            for td in &f.tile_deltas {
+                                merged.insert((td.tx, td.ty), td.new_tile);
+                            }
+                        }
+                    }
+                }
+                ReplayBacking::Binary { .. } => {
+                    'outer_bin: for c_idx in start_c..=ci {
+                        let chunk = self.load_binary_chunk(c_idx)?;
+                        for f in &chunk.frames {
+                            if f.tick < seg_start {
+                                continue;
+                            }
+                            if f.tick > tick {
+                                break 'outer_bin;
+                            }
+                            for td in &f.tile_deltas {
+                                merged.insert((td.tx, td.ty), td.new_tile);
+                            }
+                        }
+                    }
+                }
+            }
+            return Ok(merged
+                .into_iter()
+                .map(|((tx, ty), new_tile)| TileDelta { tx, ty, new_tile })
+                .collect());
+        }
         match &self.backing {
             ReplayBacking::InMemory {
                 chunk_frames,

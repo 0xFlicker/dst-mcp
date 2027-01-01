@@ -16,7 +16,8 @@ use crate::types::{
     entity_flags, player_flags, ArenaSubtileGrid, EntitySnap, EquipSlotSnap, EventKind,
     InventoryItemSnap, LightSnap, PlayerSnap, ReplayError, ReplayEvent, ReplayFrame,
     ReplayMetadata, ReplayShard, ReplayStaticWorld, RlStepSnap, StaticLight, StaticObstacle,
-    StaticWeb, WorldEnv, KEYFRAME_INTERVAL, MAX_WORLD_DIM,
+    StaticWeb, TerrainSegment, TileDelta, WorldEnv, KEYFRAME_INTERVAL, MAX_TILE_DELTAS_PER_FRAME,
+    MAX_WORLD_DIM,
 };
 
 pub(crate) fn load_legacy_file(path: &Path) -> Result<ReplayReader, ReplayError> {
@@ -322,27 +323,40 @@ fn parse_player_value(p: &Value, lc: Option<&str>, is_live: bool) -> PlayerSnap 
 
     let rot_deg = if let Some(r_rad) = val_f32(p, "rot_rad") {
         r_rad.to_degrees()
-    } else if let Some(r_deg) = val_f32(p, "rot") {
+    } else if let Some(r_deg) = val_f32(p, "rot_deg").or_else(|| val_f32(p, "rot")) {
         if is_live { -r_deg } else { r_deg }
     } else {
         0.0
     };
 
+    let equip_obj = p.get("equip").and_then(Value::as_object);
+    let parse_equip_slot = |slot_key: &str, pct_key: &str, alt_pct_key: Option<&str>| -> Option<EquipSlotSnap> {
+        if let Some(pr) = val_str(p, slot_key) {
+            let pct = val_f32(p, pct_key)
+                .or_else(|| alt_pct_key.and_then(|k| val_f32(p, k)))
+                .unwrap_or(1.0);
+            return Some(EquipSlotSnap {
+                prefab: pr.to_string(),
+                pct,
+            });
+        }
+        let eq_v = equip_obj.and_then(|m| m.get(slot_key))?;
+        if let Some(pr) = eq_v.as_str() {
+            return Some(EquipSlotSnap {
+                prefab: pr.to_string(),
+                pct: 1.0,
+            });
+        }
+        let pr = val_str(eq_v, "prefab")?;
+        Some(EquipSlotSnap {
+            prefab: pr.to_string(),
+            pct: val_f32(eq_v, "pct").or_else(|| val_f32(eq_v, "percent")).unwrap_or(1.0),
+        })
+    };
     let equip = [
-        val_str(p, "hands").map(|pr| EquipSlotSnap {
-            prefab: pr.to_string(),
-            pct: val_f32(p, "hands_pct")
-                .or_else(|| val_f32(p, "hambat_pct"))
-                .unwrap_or(1.0),
-        }),
-        val_str(p, "head").map(|pr| EquipSlotSnap {
-            prefab: pr.to_string(),
-            pct: val_f32(p, "head_pct").unwrap_or(1.0),
-        }),
-        val_str(p, "body").map(|pr| EquipSlotSnap {
-            prefab: pr.to_string(),
-            pct: val_f32(p, "body_pct").unwrap_or(1.0),
-        }),
+        parse_equip_slot("hands", "hands_pct", Some("hambat_pct")),
+        parse_equip_slot("head", "head_pct", None),
+        parse_equip_slot("body", "body_pct", None),
     ];
 
     let mut inventory = Vec::new();
@@ -405,22 +419,32 @@ fn parse_player_value(p: &Value, lc: Option<&str>, is_live: bool) -> PlayerSnap 
         rot_deg,
         phys_radius: 0.5,
         hp: val_f32(p, "hp").unwrap_or(150.0),
-        hp_max: val_f32(p, "max_hp").unwrap_or(150.0),
+        hp_max: val_f32(p, "max_hp")
+            .or_else(|| val_f32(p, "hp_max"))
+            .unwrap_or(150.0),
         hunger: val_f32(p, "hun")
             .or_else(|| val_f32(p, "hunger"))
             .unwrap_or(150.0),
-        hunger_max: 150.0,
+        hunger_max: val_f32(p, "hunger_max").unwrap_or(150.0),
         sanity: val_f32(p, "san")
             .or_else(|| val_f32(p, "sanity"))
             .unwrap_or(200.0),
-        sanity_max: 200.0,
-        temperature: val_f32(p, "temp").unwrap_or(25.0),
-        moisture: val_f32(p, "wetness").unwrap_or(0.0),
+        sanity_max: val_f32(p, "sanity_max").unwrap_or(200.0),
+        temperature: val_f32(p, "temperature")
+            .or_else(|| val_f32(p, "temp"))
+            .unwrap_or(25.0),
+        moisture: val_f32(p, "moisture")
+            .or_else(|| val_f32(p, "wetness"))
+            .unwrap_or(0.0),
         in_light: val_bool(p, "lit")
             .or_else(|| val_bool(p, "in_light"))
             .unwrap_or(true),
-        light_val: val_f32(p, "lval").unwrap_or(1.0),
-        vis_radius: val_f32(p, "vis_r").unwrap_or(12.0),
+        light_val: val_f32(p, "lval")
+            .or_else(|| val_f32(p, "light_val"))
+            .unwrap_or(1.0),
+        vis_radius: val_f32(p, "vis_radius")
+            .or_else(|| val_f32(p, "vis_r"))
+            .unwrap_or(12.0),
         sg_state: val_str(p, "sg")
             .or_else(|| val_str(p, "phase"))
             .unwrap_or("")
@@ -767,6 +791,76 @@ fn parse_combat_frame(
         }
     }
 
+    if let Some(actors) = f.get("actors").and_then(Value::as_array) {
+        for (i, a) in actors.iter().enumerate() {
+            let guid = parse_guid_like(a.get("id"), 6000 + i as u32);
+            if entities.iter().any(|e| e.guid == guid) {
+                continue;
+            }
+            let mut flags = entity_flags::CAN_SEE;
+            if val_bool(a, "hostile").unwrap_or(false) {
+                flags |= entity_flags::HOSTILE;
+            }
+            if val_bool(a, "targeting_player")
+                .or_else(|| val_bool(a, "targeting"))
+                .unwrap_or(false)
+            {
+                flags |= entity_flags::TARGETING | entity_flags::HOSTILE;
+            }
+            if val_bool(a, "attacking")
+                .or_else(|| val_bool(a, "atk"))
+                .unwrap_or(false)
+            {
+                flags |= entity_flags::ATTACKING;
+            }
+            if val_bool(a, "dead").unwrap_or(false) {
+                flags |= entity_flags::DEAD;
+            }
+            let rot_deg = if let Some(rd) = val_f32(a, "rot_deg").or_else(|| val_f32(a, "rot")) {
+                if is_live { -rd } else { rd }
+            } else {
+                0.0
+            };
+            let mut tags = Vec::new();
+            if flags & entity_flags::HOSTILE != 0 {
+                tags.push("hostile".to_string());
+            }
+            if flags & entity_flags::ATTACKING != 0 {
+                tags.push("attack".to_string());
+            }
+            entities.push(EntitySnap {
+                guid,
+                prefab: val_str(a, "prefab").unwrap_or("actor").to_string(),
+                pos: Vec3::new(
+                    val_f32(a, "x").unwrap_or(0.0),
+                    val_f32(a, "y").unwrap_or(0.0),
+                    val_f32(a, "z").unwrap_or(0.0),
+                ),
+                vel: Vec3::ZERO,
+                rot_deg,
+                phys_radius: val_f32(a, "phys_r")
+                    .or_else(|| val_f32(a, "r"))
+                    .unwrap_or(0.5),
+                sg_state: val_str(a, "sg").unwrap_or("").to_string(),
+                sg_elapsed: 0.0,
+                anim: val_str(a, "anim").unwrap_or("").to_string(),
+                anim_frame: val_u32(a, "frame").unwrap_or(0) as i32,
+                tags,
+                light_radius: 0.0,
+                hp: None,
+                hp_max: None,
+                flags,
+                slot: val_u32(a, "slot").map(|s| s as u8),
+            });
+        }
+    }
+
+    // Deduplicate entity GUIDs within a single frame so wire validation never rejects overlapping live lists.
+    if entities.len() > 1 {
+        let mut seen = std::collections::HashSet::with_capacity(entities.len());
+        entities.retain(|e| seen.insert(e.guid));
+    }
+
     if let Some(ls) = f.get("lights").and_then(Value::as_array) {
         for (i, l) in ls.iter().enumerate() {
             let r = val_f32(l, "r").unwrap_or(0.0);
@@ -1073,6 +1167,93 @@ fn has_native_frame_markers(v: &Value) -> bool {
         || (v.get("type").is_none() && v.get("tick").is_some() && v.get("sim_t").is_some())
 }
 
+/// Unwraps a `{frame, action, rpcs}` or `{req, resp, rpcs}` JSONL envelope while preserving
+/// outer `action`/`resp`/`policy`/`rpcs`/`tick`/`sim_t` fields so frame decoding and telemetry
+/// extraction see identical normalized rows.
+pub fn unwrap_jsonl_envelope(val: &Value) -> Value {
+    if let Some(inner) = val.get("frame").or_else(|| val.get("req")) {
+        let mut obj = inner.clone();
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(resp) = val.get("action").or_else(|| val.get("resp")) {
+                map.entry("action".to_string())
+                    .or_insert_with(|| resp.clone());
+            }
+            if let Some(resp) = val.get("resp") {
+                map.entry("resp".to_string()).or_insert_with(|| resp.clone());
+            }
+            if let Some(pol) = val.get("policy") {
+                map.entry("policy".to_string()).or_insert_with(|| pol.clone());
+            }
+            if let Some(rpcs) = val.get("rpcs") {
+                map.entry("rpcs".to_string()).or_insert_with(|| rpcs.clone());
+            }
+            for k in ["tick", "sim_t", "reward", "cum_reward", "task", "rays", "vision", "masks", "recipes", "entities_obs", "pending_rpcs"] {
+                if let Some(v) = val.get(k) {
+                    map.entry(k.to_string()).or_insert_with(|| v.clone());
+                }
+            }
+        }
+        obj
+    } else {
+        val.clone()
+    }
+}
+
+/// Resolves the canonical tick for a normalized JSONL frame record using the exact rule shared
+/// between [`import_legacy_str`] and companion RL telemetry extraction.
+pub fn resolve_jsonl_frame_tick(merged: &Value, frame_idx: usize) -> u32 {
+    if val_str(merged, "type") == Some("tick") {
+        val_u32(merged, "rel_tick")
+            .or_else(|| val_u32(merged, "tick"))
+            .unwrap_or(frame_idx as u32)
+    } else {
+        val_u32(merged, "tick").unwrap_or(frame_idx as u32)
+    }
+}
+
+/// Returns `(canonical_tick, unwrapped_value)` for every gameplay frame record in a JSONL trace
+/// using the exact same line-filtering, envelope unwrapping, and tick assignment as
+/// [`import_legacy_str`].
+pub fn canonical_jsonl_frame_records(text: &str) -> Result<Vec<(u32, Value)>, ReplayError> {
+    let mut out = Vec::new();
+    let mut is_native_jsonl = false;
+    for (line_no, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val: Value = serde_json::from_str(trimmed).map_err(|e| {
+            ReplayError::LegacyImport(format!("line {}: invalid JSON: {e}", line_no + 1))
+        })?;
+        match val_str(&val, "type") {
+            Some("static_world" | "arena" | "header") => continue,
+            Some("meta") => {
+                is_native_jsonl = true;
+                continue;
+            }
+            Some("tick") => {
+                let tick = resolve_jsonl_frame_tick(&val, out.len());
+                out.push((tick, val));
+                continue;
+            }
+            _ => {}
+        }
+        let merged = unwrap_jsonl_envelope(&val);
+        if is_native_jsonl || (merged.get("p").is_none() && has_native_frame_markers(&merged)) {
+            is_native_jsonl = true;
+            let tick = resolve_jsonl_frame_tick(&merged, out.len());
+            out.push((tick, merged));
+            continue;
+        }
+        if merged.get("p").is_none() {
+            continue;
+        }
+        let tick = resolve_jsonl_frame_tick(&merged, out.len());
+        out.push((tick, merged));
+    }
+    Ok(out)
+}
+
 fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, ReplayError> {
     let mut static_world = ReplayStaticWorld {
         width: 24,
@@ -1085,13 +1266,20 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
         world_source: "legacy_jsonl".to_string(),
         shard: ReplayShard::Caves,
         is_live_trace: true,
+        source: Some("live_dst".to_string()),
         keyframe_interval: KEYFRAME_INTERVAL,
         ..ReplayMetadata::default()
     };
 
-    let mut frames = Vec::new();
+    let mut frames: Vec<ReplayFrame> = Vec::new();
     let mut t0: Option<f64> = None;
     let mut is_native_jsonl = false;
+    let mut has_base_static_world = false;
+    let mut base_world_id: Option<String> = None;
+    let mut current_tiles: Vec<u16> = Vec::new();
+    let mut pending_tile_deltas: Vec<TileDelta> = Vec::new();
+    let mut pending_world_events: Vec<String> = Vec::new();
+    let mut pending_terrain_segments: Vec<TerrainSegment> = Vec::new();
 
     for (line_no, line) in text.lines().enumerate() {
         let trimmed = line.trim();
@@ -1102,6 +1290,164 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             ReplayError::LegacyImport(format!("line {}: invalid JSON: {e}", line_no + 1))
         })?;
 
+        if val_str(&val, "type") == Some("static_world") {
+            let sw = val.get("static_world").unwrap_or(&val);
+            let w16 = parse_meta_dim_u16(sw, "width", line_no)?.ok_or_else(|| {
+                ReplayError::LegacyImport(format!(
+                    "line {}: static_world missing 'width'",
+                    line_no + 1
+                ))
+            })?;
+            let h16 = parse_meta_dim_u16(sw, "height", line_no)?.ok_or_else(|| {
+                ReplayError::LegacyImport(format!(
+                    "line {}: static_world missing 'height'",
+                    line_no + 1
+                ))
+            })?;
+            let dim_cells = validate_world_dims(w16, h16)?;
+            let tile_scale = val_f32(sw, "tile_scale").unwrap_or(dst_core::TILE_SCALE);
+            if !tile_scale.is_finite() || tile_scale <= 0.0 {
+                return Err(ReplayError::LegacyImport(format!(
+                    "line {}: invalid static_world tile_scale {tile_scale}",
+                    line_no + 1
+                )));
+            }
+            let mut tiles = Vec::new();
+            if let Some(arr) = sw.get("tiles").and_then(Value::as_array) {
+                if arr.len() > dim_cells {
+                    return Err(ReplayError::LegacyImport(format!(
+                        "line {}: static_world tiles length {} exceeds {}x{}={dim_cells}",
+                        line_no + 1,
+                        arr.len(),
+                        w16,
+                        h16
+                    )));
+                }
+                tiles.reserve(arr.len());
+                for item in arr {
+                    let tid = item.as_u64().unwrap_or(1).min(u16::MAX as u64) as u16;
+                    tiles.push(tid);
+                }
+            }
+            let incoming_origin = match (val_f32(sw, "origin_x"), val_f32(sw, "origin_z")) {
+                (Some(ox), Some(oz)) if ox.is_finite() && oz.is_finite() => Some([ox, oz]),
+                _ => None,
+            };
+            let incoming_shard = val_str(sw, "shard")
+                .or_else(|| val_str(&val, "shard"))
+                .map(ReplayShard::from_name);
+            let incoming_wid = val_str(sw, "world_id")
+                .or_else(|| val_str(&val, "world_id"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if !has_base_static_world {
+                has_base_static_world = true;
+                current_tiles = tiles.clone();
+                static_world = ReplayStaticWorld {
+                    width: w16,
+                    height: h16,
+                    tile_scale,
+                    tiles,
+                    ..ReplayStaticWorld::default()
+                };
+                if let Some(orig) = incoming_origin {
+                    meta.tile_origin = Some(orig);
+                }
+                if let Some(sh) = incoming_shard {
+                    meta.shard = sh;
+                }
+                if let Some(bld) = val_str(sw, "dst_build").or_else(|| val_str(&val, "dst_build")) {
+                    if !bld.is_empty() {
+                        meta.dst_build = bld.to_string();
+                    }
+                }
+                if let Some(wid) = incoming_wid.clone() {
+                    meta.world_source = format!("live_dst:{wid}");
+                    base_world_id = Some(wid);
+                } else {
+                    meta.world_source = "live_dst".to_string();
+                }
+                meta.is_live_trace = true;
+                meta.source = Some("live_dst".to_string());
+            } else {
+                // Subsequent static_world (e.g. shard transition or moved patch): NEVER overwrite
+                // earlier frames' base static_world or meta.shard backwards in time!
+                let same_origin = match (incoming_origin, meta.tile_origin) {
+                    (Some(a), Some(b)) => (a[0] - b[0]).abs() <= 1e-4 && (a[1] - b[1]).abs() <= 1e-4,
+                    (None, None) => true,
+                    _ => false,
+                };
+                let same_geometry = w16 == static_world.width
+                    && h16 == static_world.height
+                    && (tile_scale - static_world.tile_scale).abs() <= 1e-4
+                    && same_origin;
+                let seg_shard = incoming_shard.unwrap_or(meta.shard);
+                if same_geometry && meta.terrain_segments.is_empty() && pending_terrain_segments.is_empty() {
+                    // Identical geometry & origin: emit lossless per-cell TileDeltas on next frame.
+                    let base_w = static_world.width as usize;
+                    let base_h = static_world.height as usize;
+                    if current_tiles.len() < base_w * base_h {
+                        current_tiles.resize(base_w * base_h, 0);
+                    }
+                    for ty in 0..base_h {
+                        for tx in 0..base_w {
+                            let idx = ty * base_w + tx;
+                            if let Some(&new_tid) = tiles.get(idx) {
+                                if current_tiles[idx] != new_tid
+                                    && pending_tile_deltas.len() < MAX_TILE_DELTAS_PER_FRAME
+                                {
+                                    current_tiles[idx] = new_tid;
+                                    pending_tile_deltas.push(TileDelta {
+                                        tx: tx as u16,
+                                        ty: ty as u16,
+                                        new_tile: new_tid,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Moved origin or different patch dimensions: preserve initial base terrain
+                    // as segment 0 and append a dedicated TerrainSegment anchored at the next frame's tick!
+                    pending_tile_deltas.clear();
+                    if meta.terrain_segments.is_empty() {
+                        let first_tick = frames.first().map(|f| f.tick).unwrap_or(0);
+                        meta.terrain_segments.push(TerrainSegment {
+                            start_tick: first_tick,
+                            shard: meta.shard,
+                            world_id: base_world_id.clone(),
+                            width: static_world.width,
+                            height: static_world.height,
+                            tile_scale: static_world.tile_scale,
+                            origin_x: meta.tile_origin.map(|o| o[0]),
+                            origin_z: meta.tile_origin.map(|o| o[1]),
+                            tiles: static_world.tiles.clone(),
+                        });
+                    }
+                    pending_terrain_segments.push(TerrainSegment {
+                        start_tick: 0, // stamped with the next frame's canonical tick below
+                        shard: seg_shard,
+                        world_id: incoming_wid.clone(),
+                        width: w16,
+                        height: h16,
+                        tile_scale,
+                        origin_x: incoming_origin.map(|o| o[0]),
+                        origin_z: incoming_origin.map(|o| o[1]),
+                        tiles,
+                    });
+                }
+                let sh = val_str(sw, "shard")
+                    .or_else(|| val_str(&val, "shard"))
+                    .unwrap_or("unknown");
+                let wid = incoming_wid.as_deref().unwrap_or("");
+                pending_world_events.push(if wid.is_empty() {
+                    format!("shard_transition:{sh}")
+                } else {
+                    format!("shard_transition:{sh}:{wid}")
+                });
+            }
+            continue;
+        }
         if val_str(&val, "type") == Some("arena") {
             if let Some(ar) = val.get("arena") {
                 static_world = parse_arena_static_world(ar)?;
@@ -1149,6 +1495,7 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             }
             meta.world_source = "live_harness_jsonl".to_string();
             meta.is_live_trace = false;
+            meta.source = Some("sim".to_string());
             continue;
         }
         if val_str(&val, "type") == Some("tick") {
@@ -1162,21 +1509,8 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             continue;
         }
 
-        // Unwrap `{req, resp, rpcs}` or `{frame, action, rpcs}` envelopes if present.
-        let mut merged = if let Some(inner) = val.get("frame").or_else(|| val.get("req")) {
-            let mut obj = inner.clone();
-            if let Some(map) = obj.as_object_mut() {
-                if let Some(resp) = val.get("action").or_else(|| val.get("resp")) {
-                    map.insert("action".to_string(), resp.clone());
-                }
-                if let Some(rpcs) = val.get("rpcs") {
-                    map.insert("rpcs".to_string(), rpcs.clone());
-                }
-            }
-            obj
-        } else {
-            val
-        };
+        // Unwrap `{req, resp, rpcs}` or `{frame, action, rpcs}` envelopes using the shared helper.
+        let mut merged = unwrap_jsonl_envelope(&val);
 
         // Any file declared with native `type:"meta"` OR any record carrying ANY native
         // ReplayFrame marker (`world_env`, `player`, `entities`, `lights`, `tile_deltas`,
@@ -1208,7 +1542,26 @@ fn import_jsonl_trace(text: &str, label_hint: &str) -> Result<ReplayReader, Repl
             }
         }
         let idx = frames.len();
-        frames.push(parse_combat_frame(&merged, idx, true));
+        let mut frame = parse_combat_frame(&merged, idx, true);
+        if !pending_tile_deltas.is_empty() {
+            frame.tile_deltas.append(&mut pending_tile_deltas);
+        }
+        for mut seg in pending_terrain_segments.drain(..) {
+            seg.start_tick = frame.tick;
+            meta.terrain_segments.push(seg);
+        }
+        for detail in pending_world_events.drain(..) {
+            frame.events.push(ReplayEvent {
+                tick: frame.tick,
+                sim_t: frame.sim_t,
+                kind: EventKind::StateChange,
+                actor: None,
+                target: None,
+                value: 0.0,
+                detail,
+            });
+        }
+        frames.push(frame);
     }
 
     if frames.is_empty() {

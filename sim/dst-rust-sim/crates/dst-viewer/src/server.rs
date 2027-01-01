@@ -29,6 +29,7 @@ use thiserror::Error;
 use crate::ktex::AssetManifest;
 
 const INDEX_HTML: &str = include_str!("web/index.html");
+const CINEMATIC_HTML: &str = include_str!("web/cinematic.html");
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 pub const MAX_KEEPALIVE_REQUESTS: usize = 256;
@@ -182,7 +183,7 @@ pub struct PendingRpc {
     pub fields: BTreeMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Recipe {
     pub slot: Option<u8>,
@@ -193,11 +194,19 @@ pub struct Recipe {
     pub pending_inv_gate: bool,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EntityObservation {
     pub slot: Option<u8>,
     pub guid: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dist: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_hostile: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_primary_or_secondary: Option<bool>,
     pub effect_radius: Option<f32>,
     pub is_aggroed: Option<bool>,
     #[serde(default)]
@@ -208,29 +217,147 @@ pub struct EntityObservation {
 }
 
 #[derive(Default)]
-struct Telemetry {
-    header: Option<RlTelemetryHeader>,
-    steps: BTreeMap<u32, RlTelemetryStep>,
+pub(crate) struct Telemetry {
+    pub(crate) header: Option<RlTelemetryHeader>,
+    pub(crate) steps: BTreeMap<u32, RlTelemetryStep>,
+}
+
+pub(crate) struct CanonicalTelemetry {
+    pub(crate) telemetry: Telemetry,
+    pub(crate) header_json: Option<serde_json::Value>,
+    pub(crate) rows_json: BTreeMap<u32, serde_json::Value>,
 }
 
 fn invalid(msg: impl Into<String>) -> ViewerError {
     std::io::Error::new(ErrorKind::InvalidData, msg.into()).into()
 }
 
-fn sidecar(path: &Path) -> Result<Option<PathBuf>, ViewerError> {
-    let p = path.with_extension("rl.jsonl");
+fn is_safe_sidecar_filename(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains(['/', '\\', ':'])
+        || name == "."
+        || name == ".."
+        || name.contains("..")
+    {
+        return false;
+    }
+    let p = Path::new(name);
+    if p.file_name() != Some(p.as_os_str()) {
+        return false;
+    }
+    name.ends_with(".rl.jsonl.zst")
+        || name.ends_with(".rl.jsonl.gz")
+        || name.ends_with(".rl.jsonl")
+}
+
+fn check_regular_sidecar(p: &Path) -> Result<Option<PathBuf>, ViewerError> {
     match p.symlink_metadata() {
-        Ok(m) if m.is_file() => Ok(Some(p)),
+        Ok(m) if m.is_file() => Ok(Some(p.to_path_buf())),
         Ok(_) => Err(invalid("telemetry must be a regular file, not a symlink")),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
 
-const MAX_SIDECAR: u64 = 64 * 1024 * 1024;
+pub(crate) fn sidecar(path: &Path, meta_sidecar: Option<&str>) -> Result<Option<PathBuf>, ViewerError> {
+    if let Some(rel) = meta_sidecar {
+        if is_safe_sidecar_filename(rel) {
+            let candidate = path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(rel);
+            if let Some(found) = check_regular_sidecar(&candidate)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    for ext in ["rl.jsonl.zst", "rl.jsonl.gz", "rl.jsonl"] {
+        let candidate = path.with_extension(ext);
+        if let Some(found) = check_regular_sidecar(&candidate)? {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) const MAX_SIDECAR: u64 = 64 * 1024 * 1024;
 const MAX_ROW: u64 = 256 * 1024;
 const MAX_STEPS: usize = 100_000;
 const MAX_ASSET: u64 = 16 * 1024 * 1024;
+
+fn open_telemetry_stream(path: &Path, format_hint: Option<&str>) -> Result<Box<dyn Read>, ViewerError> {
+    let file = fs::File::open(path)?;
+    if file.metadata()?.len() > MAX_SIDECAR {
+        return Err(invalid("telemetry exceeds 64 MiB"));
+    }
+    let ext = format_hint
+        .map(str::to_ascii_lowercase)
+        .or_else(|| {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+        });
+    let boxed: Box<dyn Read> = match ext.as_deref() {
+        Some("zst") => Box::new(zstd::stream::read::Decoder::new(file)?),
+        Some("gz") => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        _ => Box::new(file),
+    };
+    Ok(boxed)
+}
+
+/// Hydrates compact Telemetry v2 rows by projecting nested `action`/`policy`/`rays`/`vision`/`masks`
+/// fields back to top-level keys expected by `RlTelemetryStep` and `index.html`, without clobbering
+/// any explicit top-level fields from legacy v1 rows.
+pub(crate) fn hydrate_telemetry_row(row: &mut serde_json::Value) {
+    let Some(obj) = row.as_object_mut() else {
+        return;
+    };
+    let groups: &[(&str, &[&str])] = &[
+        ("action", &["move_dir", "verb", "arg1", "arg2"]),
+        (
+            "policy",
+            &[
+                "reward",
+                "cum_reward",
+                "value",
+                "entropy",
+                "p_win",
+                "p_death_5s",
+                "expected_dmg_5s",
+            ],
+        ),
+        ("rays", &["clr8", "light8", "web8"]),
+        (
+            "vision",
+            &[
+                "in_light",
+                "light_val",
+                "vis_radius",
+                "darkness_ticks",
+                "has_nightvision",
+            ],
+        ),
+        ("masks", &["move_mask", "verb_mask", "legal_counts"]),
+    ];
+    let mut additions: Vec<(String, serde_json::Value)> = Vec::new();
+    for (section, keys) in groups {
+        if let Some(sub) = obj.get(*section).and_then(|v| v.as_object()) {
+            for key in *keys {
+                let missing_or_null = obj.get(*key).is_none_or(|v| v.is_null());
+                if missing_or_null {
+                    if let Some(val) = sub.get(*key) {
+                        if !val.is_null() {
+                            additions.push(((*key).to_string(), val.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (k, v) in additions {
+        obj.insert(k, v);
+    }
+}
 
 fn read_asset(path: &Path) -> std::io::Result<Vec<u8>> {
     let file = fs::File::open(path)?;
@@ -248,29 +375,24 @@ fn read_asset(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 impl Telemetry {
-    fn load(
-        replay: Option<&Path>,
-        explicit: Option<PathBuf>,
+    /// Loads a telemetry file and returns both the parsed [`Telemetry`] AND the exact
+    /// canonical hydrated JSON representation of the header and every step (used by
+    /// `compact` to verify 100% lossless record-by-record equality before deleting raw files).
+    pub(crate) fn load_file_canonical(
+        path: &Path,
         recording_id: Option<&str>,
-    ) -> Result<Self, ViewerError> {
+        format_hint: Option<&str>,
+    ) -> Result<CanonicalTelemetry, ViewerError> {
         let mut out = Self::default();
-        let path = match (explicit, replay) {
-            (Some(p), _) => p,
-            (_, Some(p)) if p.extension().is_some_and(|e| e == "dstreplay") => {
-                let Some(path) = sidecar(p)? else {
-                    return Ok(out);
-                };
-                path
-            }
-            _ => return Ok(out),
-        };
-        let file = fs::File::open(&path)?;
-        if file.metadata()?.len() > MAX_SIDECAR {
-            return Err(invalid("telemetry exceeds 64 MiB"));
-        }
-        let mut reader = BufReader::new(file.take(MAX_SIDECAR + 1));
+        let mut raw_header: Option<serde_json::Value> = None;
+        let mut canonical_rows: BTreeMap<u32, serde_json::Value> = BTreeMap::new();
+        let stream = open_telemetry_stream(path, format_hint)?;
+        let mut reader = BufReader::new(stream.take(MAX_SIDECAR + 1));
         let mut line = String::new();
-        let mut bytes = 0;
+        let mut bytes = 0u64;
+        let mut last_recipes: Vec<Recipe> = Vec::new();
+        let mut last_recipes_json: Option<serde_json::Value> = None;
+        let mut version: u32 = 1;
         for i in 0.. {
             line.clear();
             let n = (&mut reader).take(MAX_ROW + 1).read_line(&mut line)? as u64;
@@ -291,24 +413,66 @@ impl Telemetry {
                 return Err(invalid("too many telemetry steps"));
             }
             let err = |e: serde_json::Error| invalid(format!("telemetry line {}: {e}", i + 1));
-            let row: serde_json::Value = serde_json::from_str(&line).map_err(err)?;
+            let mut row: serde_json::Value = serde_json::from_str(&line).map_err(err)?;
             let kind = row
                 .get("type")
                 .or_else(|| row.get("kind"))
                 .and_then(|v| v.as_str());
             if kind == Some("header") && out.steps.is_empty() && out.header.is_none() {
-                out.header = Some(serde_json::from_value(row).map_err(err)?);
+                raw_header = Some(row.clone());
+                let hdr: RlTelemetryHeader = serde_json::from_value(row).map_err(err)?;
+                version = hdr.version.unwrap_or(1);
+                out.header = Some(hdr);
             } else {
                 if row.get("tick").is_none() {
                     return Err(invalid(format!("telemetry line {} missing tick", i + 1)));
                 }
-                let step: RlTelemetryStep = serde_json::from_value(row).map_err(err)?;
-                if out.steps.insert(step.tick, step).is_some() {
+                // Handle `recipes` explicitly before typed deserialization so explicit
+                // `"recipes": null` never fails serde `Vec<Recipe>` deserialization, and
+                // delta carry-forward is strictly gated to Telemetry v2+ (`version >= 2`).
+                let mut has_recipes_array = false;
+                if let Some(obj) = row.as_object_mut() {
+                    match obj.get("recipes") {
+                        Some(v) if v.is_array() => {
+                            has_recipes_array = true;
+                            last_recipes_json = Some(v.clone());
+                        }
+                        Some(v) if v.is_null() => {
+                            obj.remove("recipes");
+                        }
+                        _ => {}
+                    }
+                }
+                hydrate_telemetry_row(&mut row);
+                if !has_recipes_array {
+                    if let Some(obj) = row.as_object_mut() {
+                        if version >= 2 {
+                            let carried = last_recipes_json
+                                .clone()
+                                .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+                            obj.insert("recipes".to_string(), carried);
+                        } else {
+                            obj.insert("recipes".to_string(), serde_json::Value::Array(Vec::new()));
+                        }
+                    }
+                }
+                let canonical_row = row.clone();
+                let mut step: RlTelemetryStep = serde_json::from_value(row).map_err(err)?;
+                if has_recipes_array {
+                    last_recipes = step.recipes.clone();
+                } else if version >= 2 {
+                    step.recipes = last_recipes.clone();
+                } else {
+                    step.recipes.clear();
+                }
+                let tick = step.tick;
+                if out.steps.insert(tick, step).is_some() {
                     return Err(invalid(format!(
                         "duplicate telemetry tick at line {}",
                         i + 1
                     )));
                 }
+                canonical_rows.insert(tick, canonical_row);
             }
         }
         if out.header.as_ref().is_some_and(|h| {
@@ -320,7 +484,38 @@ impl Telemetry {
         if out.header.as_ref().and_then(|h| h.recording_id.as_deref()) != recording_id {
             return Err(invalid("telemetry recording_id does not match replay"));
         }
-        Ok(out)
+        Ok(CanonicalTelemetry {
+            telemetry: out,
+            header_json: raw_header,
+            rows_json: canonical_rows,
+        })
+    }
+
+    pub(crate) fn load_file(
+        path: &Path,
+        recording_id: Option<&str>,
+        format_hint: Option<&str>,
+    ) -> Result<Self, ViewerError> {
+        Ok(Self::load_file_canonical(path, recording_id, format_hint)?.telemetry)
+    }
+
+    fn load(
+        replay: Option<&Path>,
+        explicit: Option<PathBuf>,
+        recording_id: Option<&str>,
+        meta_sidecar: Option<&str>,
+    ) -> Result<Self, ViewerError> {
+        let path = match (explicit, replay) {
+            (Some(p), _) => p,
+            (_, Some(p)) if p.extension().is_some_and(|e| e == "dstreplay") => {
+                let Some(path) = sidecar(p, meta_sidecar)? else {
+                    return Ok(Self::default());
+                };
+                path
+            }
+            _ => return Ok(Self::default()),
+        };
+        Self::load_file(&path, recording_id, None)
     }
 
     // Reconstruct an observation outline from recorded coordinates when available, or from the
@@ -452,7 +647,9 @@ fn gallery_list(root: &Path) -> Result<Vec<serde_json::Value>, ViewerError> {
                 "filename": name, "scenario": m.scenario_id, "shard": m.shard,
                 "policy": m.policy_name, "checkpoint_step": m.checkpoint_step,
                 "ticks": reader.total_ticks(), "outcome": m.outcome, "pass": m.pass,
-                "eval_metrics": m.eval_metrics, "has_telemetry": sidecar(&path)?.is_some()
+                "source": m.effective_source(),
+                "eval_metrics": m.eval_metrics,
+                "has_telemetry": sidecar(&path, m.telemetry_sidecar.as_deref())?.is_some()
             }))
         })
         .collect()
@@ -581,11 +778,14 @@ impl ViewerState {
                 replay_path.as_deref(),
                 explicit,
                 primary.meta().recording_id.as_deref(),
+                primary.meta().telemetry_sidecar.as_deref(),
             )?,
             diff_telemetry: Telemetry::load(
                 diff_path.as_deref(),
                 None,
                 diff.as_ref().and_then(|r| r.meta().recording_id.as_deref()),
+                diff.as_ref()
+                    .and_then(|r| r.meta().telemetry_sidecar.as_deref()),
             )?,
             primary,
             primary_ticks,
@@ -1096,6 +1296,14 @@ fn handle_request(
             body: INDEX_HTML.as_bytes().to_vec(),
         },
 
+        "/cinematic" | "/cinematic.html" => HttpResponse {
+            status: 200,
+            reason: "OK",
+            content_type: "text/html; charset=utf-8",
+            cache_control: "no-cache",
+            body: CINEMATIC_HTML.as_bytes().to_vec(),
+        },
+
         "/api/replays" => {
             let st = selected!();
             let root = st.root.clone();
@@ -1168,14 +1376,22 @@ fn handle_request(
 
         "/api/terrain" => {
             let st = selected!();
-            let sw = if params.get("diff").is_some_and(|v| v == "1") {
+            let (sw, meta) = if params.get("diff").is_some_and(|v| v == "1") {
                 let Some(diff) = &st.diff else {
                     return HttpResponse::error(404, "Not Found", "no candidate selected");
                 };
-                diff.static_world()
+                (diff.static_world(), diff.meta())
             } else {
-                st.primary.static_world()
+                (st.primary.static_world(), st.primary.meta())
             };
+            let requested_tick: Option<u32> = match params.get("tick") {
+                Some(s) => match s.parse::<u32>() {
+                    Ok(v) => Some(v),
+                    Err(_) => return HttpResponse::error(400, "Bad Request", "invalid 'tick'"),
+                },
+                None => None,
+            };
+            let active_seg = requested_tick.and_then(|tk| meta.terrain_segment_at(tk));
             let arena_grid_json = sw.arena_grid.as_ref().map(|ag| {
                 serde_json::json!({
                     "size_u": ag.size_u,
@@ -1187,11 +1403,56 @@ fn handle_request(
                     "web_grid": u64_slice_to_hex(&ag.web_grid),
                 })
             });
+            let segments_summary: Vec<_> = meta
+                .terrain_segments
+                .iter()
+                .map(|seg| {
+                    serde_json::json!({
+                        "start_tick": seg.start_tick,
+                        "shard": seg.shard,
+                        "world_id": seg.world_id,
+                        "width": seg.width,
+                        "height": seg.height,
+                        "tile_scale": seg.tile_scale,
+                        "origin_x": seg.origin_x,
+                        "origin_z": seg.origin_z,
+                    })
+                })
+                .collect();
+            let (width, height, tile_scale, origin_x, origin_z, tiles, shard, seg_start_tick) =
+                if let Some(seg) = active_seg {
+                    (
+                        seg.width,
+                        seg.height,
+                        seg.tile_scale,
+                        seg.origin_x,
+                        seg.origin_z,
+                        &seg.tiles,
+                        seg.shard,
+                        Some(seg.start_tick),
+                    )
+                } else {
+                    (
+                        sw.width,
+                        sw.height,
+                        sw.tile_scale,
+                        meta.tile_origin.map(|o| o[0]),
+                        meta.tile_origin.map(|o| o[1]),
+                        &sw.tiles,
+                        meta.shard,
+                        None,
+                    )
+                };
             let payload = serde_json::json!({
-                "width": sw.width,
-                "height": sw.height,
-                "tile_scale": sw.tile_scale,
-                "tiles": sw.tiles,
+                "width": width,
+                "height": height,
+                "tile_scale": tile_scale,
+                "origin_x": origin_x,
+                "origin_z": origin_z,
+                "shard": shard,
+                "segment_start_tick": seg_start_tick,
+                "segments": segments_summary,
+                "tiles": tiles,
                 "arena_grid": arena_grid_json,
                 "roads": sw.roads,
                 "topology": sw.topology,

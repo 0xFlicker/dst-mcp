@@ -3,7 +3,11 @@
 
 pub mod ktex;
 pub mod server;
+pub mod tools;
 
+pub use ktex::anim_sheets::{
+    extract_anim_sheets, AnimClipSpan, AnimSheetEntry, AnimSheetManifest,
+};
 pub use ktex::{
     decode_bc1_block, decode_bc2_block, decode_bc3_block, decode_ktex, decode_ktex_file,
     extract_atlas_sprites, extract_dst_assets, parse_atlas_xml, parse_ktex_header, AssetManifest,
@@ -14,6 +18,10 @@ pub use server::{
     is_loopback_host, resolve_sandboxed_asset, AssetPathError, RlTelemetryHeader, RlTelemetryStep, ViewerConfig, ViewerError,
     ViewerHandle, ViewerServer, DEFAULT_REQUEST_DEADLINE, MAX_CONCURRENT_CONNECTIONS,
     MAX_HEADER_BYTES, MAX_KEEPALIVE_REQUESTS,
+};
+pub use tools::{
+    compact_telemetry_dir, compact_telemetry_file, convert_trace_to_dstreplay, CompactDirReport,
+    CompactFileReport, ConvertReport,
 };
 
 #[cfg(test)]
@@ -2431,5 +2439,1313 @@ global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
         assert!(String::from_utf8_lossy(&node_out.stdout).contains("OK_VIEWER_PLAYBACK"));
 
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn compact_v2_zst_and_gz_telemetry_hydration_zip_bomb_and_cli_tools() {
+        let dir = unique_tmp("compact_v2_tools");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Test Telemetry v2 zstd (.rl.jsonl.zst) & gzip (.rl.jsonl.gz) loading, recipe carry-forward,
+        //    nested-to-top-level scalar hydration, and compact entities_obs inspector fields.
+        let rpl_zst = dir.join("ep_zst.dstreplay");
+        generate_with_id(&rpl_zst, 0.0, Some("rec-v2"));
+        let v2_lines = concat!(
+            "{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":2,\"recording_id\":\"rec-v2\",\"tick_rate_hz\":30,\"ticks_per_step\":2,\"rtt_ms\":50.0,\"obs_delay_ticks\":1}\n",
+            "{\"type\":\"step\",\"tick\":0,\"step\":0,\"action\":{\"move_dir\":3,\"verb\":8,\"arg1\":0,\"arg2\":0},\"policy\":{\"reward\":0.5,\"cum_reward\":0.5,\"value\":1.2,\"entropy\":0.4,\"p_win\":0.82,\"p_death_5s\":0.04,\"expected_dmg_5s\":3.0},\"rays\":{\"clr8\":[1.0,0.5],\"light8\":[0.8,0.8],\"web8\":[1.0,1.0]},\"vision\":{\"in_light\":true,\"light_val\":1.2,\"vis_radius\":18.0,\"darkness_ticks\":0,\"has_nightvision\":false},\"masks\":{\"move_mask\":[1,1],\"verb_mask\":[1,0,0,0,0,0,0,0,1],\"legal_counts\":[2,0,0,0,0,0,0,0,1]},\"recipes\":[{\"slot\":0,\"prefab\":\"torch\",\"name\":\"abcd1234\",\"can_build\":true,\"knows\":true,\"pending_inv_gate\":false}],\"entities_obs\":[{\"slot\":0,\"guid\":2,\"prefab\":\"spider\",\"dist\":6.3,\"is_designated_target\":true,\"is_hostile\":true,\"is_aggroed\":true,\"effect_radius\":0.5,\"can_primary_or_secondary\":true}],\"pending_rpcs\":[]}\n",
+            "{\"type\":\"step\",\"tick\":2,\"step\":1,\"action\":{\"move_dir\":1,\"verb\":1,\"arg1\":0,\"arg2\":0},\"policy\":{\"reward\":1.0,\"cum_reward\":1.5,\"value\":1.4,\"entropy\":0.3},\"rays\":{\"clr8\":[0.9,0.5],\"light8\":[0.8,0.8],\"web8\":[1.0,1.0]},\"vision\":{\"in_light\":true,\"light_val\":1.2,\"vis_radius\":18.0,\"darkness_ticks\":0,\"has_nightvision\":false},\"masks\":{\"move_mask\":[1,1],\"verb_mask\":[1,1,0,0,0,0,0,0,1],\"legal_counts\":[2,1,0,0,0,0,0,0,1]},\"entities_obs\":[{\"slot\":0,\"guid\":2,\"prefab\":\"spider\",\"dist\":5.1,\"is_designated_target\":true,\"is_hostile\":true,\"is_aggroed\":true,\"effect_radius\":0.5,\"can_primary_or_secondary\":true}],\"pending_rpcs\":[]}\n"
+        );
+        let zst_path = rpl_zst.with_extension("rl.jsonl.zst");
+        {
+            let f = std::fs::File::create(&zst_path).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 3).unwrap();
+            enc.write_all(v2_lines.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let srv_zst = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_zst.clone(),
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv_zst.local_addr().port());
+        let (st, b0) = dispatch_get(&srv_zst, "/api/frame?tick=0", &host);
+        assert_eq!(st, 200);
+        let f0: serde_json::Value = serde_json::from_slice(&b0).unwrap();
+        let rl0 = &f0["rl_telemetry"];
+        assert_eq!(rl0["verb"], 8);
+        assert_eq!(rl0["move_dir"], 3);
+        assert_eq!(rl0["reward"], 0.5);
+        assert_eq!(rl0["p_win"], 0.82);
+        assert_eq!(rl0["clr8"][0], 1.0);
+        assert_eq!(rl0["recipes"][0]["prefab"], "torch");
+        assert_eq!(rl0["entities_obs"][0]["prefab"], "spider");
+        assert_eq!(rl0["entities_obs"][0]["is_hostile"], true);
+        assert_eq!(rl0["entities_obs"][0]["can_primary_or_secondary"], true);
+
+        // Tick 2 omitted "recipes" in v2 -> reader must carry forward step 0's recipes!
+        let (st, b2) = dispatch_get(&srv_zst, "/api/frame?tick=2", &host);
+        assert_eq!(st, 200);
+        let f2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(f2["rl_telemetry"]["verb"], 1);
+        assert_eq!(f2["rl_telemetry"]["cum_reward"], 1.5);
+        assert_eq!(f2["rl_telemetry"]["recipes"][0]["prefab"], "torch");
+
+        // 2. Test gzip (.rl.jsonl.gz) fallback loading seamlessly.
+        let rpl_gz = dir.join("ep_gz.dstreplay");
+        generate_with_id(&rpl_gz, 0.0, Some("rec-v2"));
+        {
+            let f = std::fs::File::create(rpl_gz.with_extension("rl.jsonl.gz")).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            enc.write_all(v2_lines.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let srv_gz = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_gz.clone(),
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host_gz = format!("127.0.0.1:{}", srv_gz.local_addr().port());
+        let (st_gz, bgz) = dispatch_get(&srv_gz, "/api/frame?tick=2", &host_gz);
+        assert_eq!(st_gz, 200);
+        let fgz: serde_json::Value = serde_json::from_slice(&bgz).unwrap();
+        assert_eq!(fgz["rl_telemetry"]["recipes"][0]["prefab"], "torch");
+        assert_eq!(fgz["rl_telemetry"]["cum_reward"], 1.5);
+
+        // 3. Zip-bomb protection: a tiny zstd file that decompresses > 64 MiB must fail cleanly.
+        let rpl_bomb = dir.join("bomb.dstreplay");
+        generate_with_id(&rpl_bomb, 0.0, None);
+        {
+            let f = std::fs::File::create(rpl_bomb.with_extension("rl.jsonl.zst")).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..65 {
+                enc.write_all(&chunk).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!(ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_bomb,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .is_err());
+
+        // 4. Test `compact_telemetry_dir` (atomic v1 -> v2 zstd + verified round-trip + delete_raw).
+        let cdir = dir.join("compact_test");
+        std::fs::create_dir_all(&cdir).unwrap();
+        let raw_v1 = cdir.join("sample.rl.jsonl");
+        let v1_step0 = r#"{"type":"step","tick":0,"step":0,"action":{"move_dir":1,"verb":8,"arg1":0,"arg2":0},"move_dir":1,"verb":8,"arg1":0,"arg2":0,"policy":{"reward":0.25,"cum_reward":0.25,"value":1.0,"entropy":0.2},"reward":0.25,"cum_reward":0.25,"value":1.0,"entropy":0.2,"rays":{"clr8":[1.0],"light8":[1.0],"web8":[1.0]},"clr8":[1.0],"light8":[1.0],"web8":[1.0],"vision":{"in_light":true,"light_val":1.0,"vis_radius":12.0,"darkness_ticks":0,"has_nightvision":false},"in_light":true,"light_val":1.0,"vis_radius":12.0,"darkness_ticks":0,"has_nightvision":false,"recipes":[{"slot":0,"prefab":"torch","name":"abcd","can_build":true,"knows":true}],"entities_obs":[{"slot":0,"guid":2,"effect_radius":0.5}]}"#;
+        let v1_step1 = r#"{"type":"step","tick":2,"step":1,"action":{"move_dir":2,"verb":0,"arg1":0,"arg2":0},"move_dir":2,"verb":0,"arg1":0,"arg2":0,"policy":{"reward":0.5,"cum_reward":0.75,"value":1.1,"entropy":0.1},"reward":0.5,"cum_reward":0.75,"value":1.1,"entropy":0.1,"rays":{"clr8":[0.9],"light8":[1.0],"web8":[1.0]},"clr8":[0.9],"light8":[1.0],"web8":[1.0],"vision":{"in_light":true,"light_val":1.0,"vis_radius":12.0,"darkness_ticks":0,"has_nightvision":false},"in_light":true,"light_val":1.0,"vis_radius":12.0,"darkness_ticks":0,"has_nightvision":false,"recipes":[{"slot":0,"prefab":"torch","name":"abcd","can_build":true,"knows":true}],"entities_obs":[{"slot":0,"guid":2,"effect_radius":0.5}]}"#;
+        std::fs::write(
+            &raw_v1,
+            format!(
+                "{{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":1,\"recording_id\":\"c1\",\"tick_rate_hz\":30}}\n{v1_step0}\n{v1_step1}\n"
+            ),
+        )
+        .unwrap();
+        let crep = compact_telemetry_dir(&cdir, true).unwrap();
+        assert_eq!(crep.files.len(), 1);
+        assert!(crep.files[0].deleted_raw);
+        assert!(!raw_v1.exists());
+        assert!(cdir.join("sample.rl.jsonl.zst").is_file());
+        assert!(crep.total_zst_bytes < crep.total_raw_bytes);
+
+        // 5. Test `convert_trace_to_dstreplay` (live JSONL with static_world + RL predictions) -> loads in ViewerServer!
+        let trace_in = dir.join("live_demo.jsonl.gz");
+        let trace_out = dir.join("live_demo.dstreplay");
+        let tiles_json = serde_json::to_string(&vec![6u16; 16]).unwrap();
+        let trace_body = format!(
+            concat!(
+                "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":-40.0,\"origin_z\":20.0,\"tiles\":{tiles},\"shard\":\"surface\",\"dst_build\":\"768999\",\"world_id\":\"w-live\"}}\n",
+                "{{\"sim_t\":0.0,\"tick\":0,\"p\":{{\"x\":-32.0,\"z\":28.0,\"rot_deg\":45.0,\"hp\":150.0,\"hun\":140.0,\"san\":190.0}},\"resp\":{{\"move\":1,\"verb\":1,\"value\":0.9,\"entropy\":0.2,\"move_probs\":[0,1,0,0,0,0,0,0,0],\"verb_probs\":[0,1,0,0,0,0,0,0,0]}}}}\n",
+                "{{\"sim_t\":0.05,\"tick\":1,\"p\":{{\"x\":-31.5,\"z\":28.0,\"rot_deg\":45.0,\"hp\":145.0,\"hun\":139.9,\"san\":189.9}},\"resp\":{{\"move\":0,\"verb\":0,\"value\":0.85,\"entropy\":0.15,\"move_probs\":[1,0,0,0,0,0,0,0,0],\"verb_probs\":[1,0,0,0,0,0,0,0,0]}}}}\n"
+            ),
+            tiles = tiles_json
+        );
+        {
+            let f = std::fs::File::create(&trace_in).unwrap();
+            let mut enc = flate2::write::GzEncoder::new(f, flate2::Compression::default());
+            enc.write_all(trace_body.as_bytes()).unwrap();
+            enc.finish().unwrap();
+        }
+        let conv = convert_trace_to_dstreplay(&trace_in, &trace_out).unwrap();
+        assert_eq!(conv.total_ticks, 2);
+        assert!(trace_out.is_file());
+        assert!(conv.sidecar_path.as_ref().is_some_and(|p| p.is_file()));
+
+        let srv_live = ViewerServer::bind(ViewerConfig {
+            replay_path: trace_out,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host_live = format!("127.0.0.1:{}", srv_live.local_addr().port());
+        let (st_m, bm) = dispatch_get(&srv_live, "/api/meta", &host_live);
+        assert_eq!(st_m, 200);
+        let jm: serde_json::Value = serde_json::from_slice(&bm).unwrap();
+        assert_eq!(jm["meta"]["source"], "live_dst");
+        assert_eq!(jm["meta"]["is_live_trace"], true);
+
+        let (st_t, bt) = dispatch_get(&srv_live, "/api/terrain", &host_live);
+        assert_eq!(st_t, 200);
+        let jt: serde_json::Value = serde_json::from_slice(&bt).unwrap();
+        assert_eq!(jt["origin_x"], -40.0);
+        assert_eq!(jt["origin_z"], 20.0);
+        assert_eq!(jt["tiles"].as_array().unwrap().len(), 16);
+
+        let (st_f, bf) = dispatch_get(&srv_live, "/api/frame?tick=0", &host_live);
+        assert_eq!(st_f, 200);
+        let jf: serde_json::Value = serde_json::from_slice(&bf).unwrap();
+        assert_eq!(jf["rl_telemetry"]["verb"], 1);
+        assert_eq!(jf["rl_telemetry"]["value"], 0.9);
+
+        // Verify provenance badge markup is embedded in index.html.
+        let html = include_str!("web/index.html");
+        assert!(html.contains("id=\"sourceBadge\""));
+        assert!(html.contains("LIVE DST"));
+        assert!(html.contains("href=\"cinematic\""));
+
+        // 6. P1 #3: Lossless compact preserves dx/dz/anim_hash/is_hazard_or_web & exact floats,
+        //    and refuses --delete-raw if round-trip equality verification fails!
+        let lossless_dir = dir.join("lossless_compact");
+        std::fs::create_dir_all(&lossless_dir).unwrap();
+        let raw_lossless = lossless_dir.join("exact.rl.jsonl");
+        let exact_dx = -3.732157707214355_f64;
+        let exact_dz = -3.018444061279297_f64;
+        let exact_ent = 3.0234739780426025_f64;
+        let raw_step0 = serde_json::json!({
+            "type": "step", "tick": 0, "step": 0,
+            "action": {"move_dir": 1, "verb": 2, "arg1": 0, "arg2": 0},
+            "move_dir": 1, "verb": 2, "arg1": 0, "arg2": 0,
+            "policy": {"reward": -0.0010000000474974513_f64, "cum_reward": -0.0010000000474974513_f64, "value": 1.23456789012345_f64, "entropy": exact_ent},
+            "reward": -0.0010000000474974513_f64, "cum_reward": -0.0010000000474974513_f64, "value": 1.23456789012345_f64, "entropy": exact_ent,
+            "rays": {"clr8": [0.875], "light8": [1.0], "web8": [0.5]},
+            "clr8": [0.875], "light8": [1.0], "web8": [0.5],
+            "vision": {"in_light": true, "light_val": 1.0, "vis_radius": 18.0, "darkness_ticks": 0, "has_nightvision": false},
+            "in_light": true, "light_val": 1.0, "vis_radius": 18.0, "darkness_ticks": 0, "has_nightvision": false,
+            "recipes": [{"slot": 0, "prefab": "torch", "name": "abcd", "can_build": true, "knows": true}],
+            "entities_obs": [{"slot": 0, "guid": 25, "dx": exact_dx, "dz": exact_dz, "anim_hash": 129828693_u64, "is_hazard_or_web": true, "effect_radius": 0.25}]
+        });
+        std::fs::write(
+            &raw_lossless,
+            format!(
+                "{{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":1,\"recording_id\":\"ex1\",\"tick_rate_hz\":30}}\n{}\n",
+                raw_step0
+            ),
+        )
+        .unwrap();
+        let fail_res = crate::tools::compact_telemetry_file_internal(&raw_lossless, true, |staged| {
+            let mut tampered = raw_step0.clone();
+            tampered["entities_obs"][0]["dx"] = serde_json::json!(999.0);
+            let f = std::fs::File::create(staged)?;
+            let mut enc = zstd::stream::write::Encoder::new(f, 3)?;
+            writeln!(
+                enc,
+                "{{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":2,\"recording_id\":\"ex1\",\"tick_rate_hz\":30}}"
+            )?;
+            writeln!(enc, "{tampered}")?;
+            enc.finish()?;
+            Ok(())
+        });
+        assert!(fail_res.is_err(), "tampered round-trip must fail verification");
+        assert!(raw_lossless.is_file(), "raw file must NOT be deleted on verification failure");
+        assert!(!lossless_dir.join("exact.rl.jsonl.zst").exists());
+
+        let ok_lossless = compact_telemetry_file(&raw_lossless, true).unwrap();
+        assert!(ok_lossless.deleted_raw && !raw_lossless.exists());
+        let reloaded_canonical = crate::server::Telemetry::load_file_canonical(
+            &ok_lossless.zst_path,
+            Some("ex1"),
+            Some("zst"),
+        )
+        .unwrap();
+        let r0 = &reloaded_canonical.rows_json[&0];
+        assert_eq!(r0["entities_obs"][0]["dx"].as_f64(), Some(exact_dx));
+        assert_eq!(r0["entities_obs"][0]["dz"].as_f64(), Some(exact_dz));
+        assert_eq!(r0["entities_obs"][0]["anim_hash"].as_u64(), Some(129828693));
+        assert_eq!(r0["entities_obs"][0]["is_hazard_or_web"].as_bool(), Some(true));
+        assert_eq!(r0["policy"]["entropy"].as_f64(), Some(exact_ent));
+
+        // 7. P2 #7: Version-gated recipe delta & explicit null handling (v1 vs v2).
+        let ver_dir = dir.join("version_gate");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let rpl_v1 = ver_dir.join("v1.dstreplay");
+        generate_with_id(&rpl_v1, 0.0, Some("vg1"));
+        std::fs::write(
+            rpl_v1.with_extension("rl.jsonl"),
+            concat!(
+                "{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":1,\"recording_id\":\"vg1\",\"tick_rate_hz\":30}\n",
+                "{\"type\":\"step\",\"tick\":0,\"step\":0,\"recipes\":[{\"slot\":0,\"prefab\":\"torch\",\"name\":\"t\",\"can_build\":true,\"knows\":true}]}\n",
+                "{\"type\":\"step\",\"tick\":2,\"step\":1}\n",
+                "{\"type\":\"step\",\"tick\":4,\"step\":2,\"recipes\":null}\n"
+            ),
+        )
+        .unwrap();
+        let srv_v1 = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_v1,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let h_v1 = format!("127.0.0.1:{}", srv_v1.local_addr().port());
+        let (_, v1_0) = dispatch_get(&srv_v1, "/api/frame?tick=0", &h_v1);
+        let (_, v1_2) = dispatch_get(&srv_v1, "/api/frame?tick=2", &h_v1);
+        let (_, v1_4) = dispatch_get(&srv_v1, "/api/frame?tick=4", &h_v1);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&v1_0).unwrap()["rl_telemetry"]["recipes"].as_array().unwrap().len(), 1);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&v1_2).unwrap()["rl_telemetry"]["recipes"].as_array().unwrap().len(), 0);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&v1_4).unwrap()["rl_telemetry"]["recipes"].as_array().unwrap().len(), 0);
+
+        let rpl_v2 = ver_dir.join("v2.dstreplay");
+        generate_with_id(&rpl_v2, 0.0, Some("vg2"));
+        std::fs::write(
+            rpl_v2.with_extension("rl.jsonl"),
+            concat!(
+                "{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":2,\"recording_id\":\"vg2\",\"tick_rate_hz\":30}\n",
+                "{\"type\":\"step\",\"tick\":0,\"step\":0,\"recipes\":[{\"slot\":0,\"prefab\":\"torch\",\"name\":\"t\",\"can_build\":true,\"knows\":true}]}\n",
+                "{\"type\":\"step\",\"tick\":2,\"step\":1}\n",
+                "{\"type\":\"step\",\"tick\":4,\"step\":2,\"recipes\":null}\n",
+                "{\"type\":\"step\",\"tick\":6,\"step\":3,\"recipes\":[{\"slot\":0,\"prefab\":\"axe\",\"name\":\"a\",\"can_build\":true,\"knows\":true}]}\n",
+                "{\"type\":\"step\",\"tick\":8,\"step\":4}\n"
+            ),
+        )
+        .unwrap();
+        let srv_v2 = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_v2,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let h_v2 = format!("127.0.0.1:{}", srv_v2.local_addr().port());
+        let (_, v2_2) = dispatch_get(&srv_v2, "/api/frame?tick=2", &h_v2);
+        let (_, v2_4) = dispatch_get(&srv_v2, "/api/frame?tick=4", &h_v2);
+        let (_, v2_8) = dispatch_get(&srv_v2, "/api/frame?tick=8", &h_v2);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&v2_2).unwrap()["rl_telemetry"]["recipes"][0]["prefab"], "torch");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&v2_4).unwrap()["rl_telemetry"]["recipes"][0]["prefab"], "torch");
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&v2_8).unwrap()["rl_telemetry"]["recipes"][0]["prefab"], "axe");
+
+        // 8. P2 #8: Wrapped `{req, resp}` sparse-tick JSONL aligns replay frames and extracted telemetry ticks!
+        let sparse_in = dir.join("wrapped_sparse.jsonl");
+        let sparse_out = dir.join("wrapped_sparse.dstreplay");
+        std::fs::write(
+            &sparse_in,
+            concat!(
+                "{\"req\":{\"sim_t\":0.0,\"tick\":10,\"p\":{\"x\":0.0,\"z\":0.0,\"hp\":150.0}},\"resp\":{\"move\":1,\"verb\":2,\"value\":0.4,\"move_probs\":[0,1,0,0,0,0,0,0,0],\"verb_probs\":[0,0,1,0,0,0,0,0,0]}}\n",
+                "{\"req\":{\"sim_t\":0.2,\"tick\":16,\"p\":{\"x\":1.0,\"z\":0.0,\"hp\":145.0}},\"resp\":{\"move\":2,\"verb\":3,\"value\":0.6,\"move_probs\":[0,0,1,0,0,0,0,0,0],\"verb_probs\":[0,0,0,1,0,0,0,0,0]}}\n",
+                "{\"req\":{\"sim_t\":0.4,\"tick\":24,\"p\":{\"x\":2.0,\"z\":0.0,\"hp\":140.0}},\"resp\":{\"move\":0,\"verb\":1,\"value\":0.8,\"move_probs\":[1,0,0,0,0,0,0,0,0],\"verb_probs\":[0,1,0,0,0,0,0,0,0]}}\n"
+            ),
+        )
+        .unwrap();
+        let sp_conv = convert_trace_to_dstreplay(&sparse_in, &sparse_out).unwrap();
+        assert_eq!(sp_conv.total_ticks, 3);
+        let srv_sp = ViewerServer::bind(ViewerConfig {
+            replay_path: sparse_out,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let h_sp = format!("127.0.0.1:{}", srv_sp.local_addr().port());
+        for (tk, exp_verb) in [(10u32, 2u64), (16, 3), (24, 1)] {
+            let (st_s, bs) = dispatch_get(&srv_sp, &format!("/api/frame?tick={tk}"), &h_sp);
+            assert_eq!(st_s, 200);
+            let js: serde_json::Value = serde_json::from_slice(&bs).unwrap();
+            assert_eq!(js["tick"], tk);
+            assert_eq!(js["rl_telemetry"]["tick"], tk);
+            assert_eq!(js["rl_telemetry"]["verb"], exp_verb);
+        }
+
+        // 9. P2 #4: Failed convert (output path is a directory) preserves pre-existing sidecar,
+        //    cleans all `.tmp.` staging files, and keeps verified published immutable sidecar intact!
+        let atomic_dir = dir.join("atomic_conv");
+        std::fs::create_dir_all(&atomic_dir).unwrap();
+        let blocking_dir = atomic_dir.join("out.dstreplay");
+        std::fs::create_dir_all(&blocking_dir).unwrap();
+        let existing_sidecar = atomic_dir.join("out.rl.jsonl.zst");
+        std::fs::write(&existing_sidecar, b"EXISTING_SIDECAR").unwrap();
+        assert!(convert_trace_to_dstreplay(&sparse_in, &blocking_dir).is_err());
+        assert_eq!(std::fs::read(&existing_sidecar).unwrap(), b"EXISTING_SIDECAR");
+        let leftovers: Vec<_> = std::fs::read_dir(&atomic_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !leftovers.iter().any(|n| n.contains(".tmp.")),
+            "all temporary staging files must be cleaned up on failure: {leftovers:?}"
+        );
+        // Verified content-addressed sidecar published before the failed rename remains immutable
+        // so a concurrent conversion that verified and reused it cannot lose its sidecar.
+        let published_immutable: Vec<_> = leftovers
+            .iter()
+            .filter(|n| n.starts_with("out.") && n.ends_with(".rl.jsonl.zst") && *n != "out.rl.jsonl.zst")
+            .cloned()
+            .collect();
+        assert_eq!(
+            published_immutable.len(),
+            1,
+            "verified content-addressed sidecar must remain immutable after failed persist: {leftovers:?}"
+        );
+        // Conversion B removes the blocking dir and commits `out.dstreplay`, reusing the exact
+        // immutable sidecar published by Conversion A and loading telemetry cleanly!
+        std::fs::remove_dir(&blocking_dir).unwrap();
+        let rep_reuse = convert_trace_to_dstreplay(&sparse_in, &blocking_dir).unwrap();
+        assert_eq!(
+            rep_reuse.sidecar_path.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            Some(published_immutable[0].as_str()),
+            "subsequent conversion must cleanly reuse immutable sidecar published by failed convert"
+        );
+        let srv_reuse = ViewerServer::bind(ViewerConfig {
+            replay_path: blocking_dir,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let h_reuse = format!("127.0.0.1:{}", srv_reuse.local_addr().port());
+        let (st_r, br) = dispatch_get(&srv_reuse, "/api/frame?tick=10", &h_reuse);
+        assert_eq!(st_r, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&br).unwrap()["rl_telemetry"]["verb"], 2);
+
+        // 10. P2 #6: Convert rejects > 64 MiB decompressed zip-bomb cleanly.
+        let bomb_in = dir.join("trace_bomb.jsonl.zst");
+        {
+            let f = std::fs::File::create(&bomb_in).unwrap();
+            let mut enc = zstd::stream::write::Encoder::new(f, 1).unwrap();
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..65 {
+                enc.write_all(&chunk).unwrap();
+            }
+            enc.finish().unwrap();
+        }
+        assert!(convert_trace_to_dstreplay(&bomb_in, &dir.join("bomb_out.dstreplay")).is_err());
+
+        // 11. P1 #2: Overwriting an existing replay whose untrusted `meta.telemetry_sidecar`
+        //     names an unrelated sibling file MUST NEVER delete that unrelated file!
+        let untrusted_dir = dir.join("untrusted_sidecar_cleanup");
+        std::fs::create_dir_all(&untrusted_dir).unwrap();
+        let keep_file = untrusted_dir.join("unrelated_keep.txt");
+        std::fs::write(&keep_file, b"DO_NOT_DELETE").unwrap();
+        let target_rpl = untrusted_dir.join("target.dstreplay");
+        {
+            let mut w = ReplayWriter::create(
+                &target_rpl,
+                ReplayMetadata {
+                    telemetry_sidecar: Some("unrelated_keep.txt".into()),
+                    ..ReplayMetadata::default()
+                },
+                ReplayStaticWorld::default(),
+            )
+            .unwrap();
+            w.push_frame(&ReplayFrame::default()).unwrap();
+            w.finish().unwrap();
+        }
+        convert_trace_to_dstreplay(&sparse_in, &target_rpl).unwrap();
+        assert_eq!(
+            std::fs::read(&keep_file).unwrap(),
+            b"DO_NOT_DELETE",
+            "untrusted telemetry_sidecar must never cause unrelated sibling deletion"
+        );
+
+        // 12. P2 #5: Lossless compaction of v1 `[recipes=[A], omitted, null, recipes=[B]]`
+        //     explicitly emits `"recipes": []` on transition so v2 hydration matches v1 identically!
+        let v1_null_dir = dir.join("v1_null_compact");
+        std::fs::create_dir_all(&v1_null_dir).unwrap();
+        let v1_null_raw = v1_null_dir.join("seq.rl.jsonl");
+        std::fs::write(
+            &v1_null_raw,
+            concat!(
+                "{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":1,\"recording_id\":\"v1n\",\"tick_rate_hz\":30}\n",
+                "{\"type\":\"step\",\"tick\":0,\"step\":0,\"recipes\":[{\"slot\":0,\"prefab\":\"torch\",\"name\":\"t\",\"can_build\":true,\"knows\":true}]}\n",
+                "{\"type\":\"step\",\"tick\":2,\"step\":1}\n",
+                "{\"type\":\"step\",\"tick\":4,\"step\":2,\"recipes\":null}\n",
+                "{\"type\":\"step\",\"tick\":6,\"step\":3,\"recipes\":[{\"slot\":0,\"prefab\":\"axe\",\"name\":\"a\",\"can_build\":true,\"knows\":true}]}\n"
+            ),
+        )
+        .unwrap();
+        let v1_null_rep = compact_telemetry_file(&v1_null_raw, true).unwrap();
+        assert!(v1_null_rep.deleted_raw && !v1_null_raw.exists());
+        let reloaded_v1n = crate::server::Telemetry::load_file_canonical(
+            &v1_null_rep.zst_path,
+            Some("v1n"),
+            Some("zst"),
+        )
+        .unwrap();
+        assert_eq!(reloaded_v1n.telemetry.steps[&0].recipes.len(), 1);
+        assert_eq!(reloaded_v1n.telemetry.steps[&0].recipes[0].prefab.as_deref(), Some("torch"));
+        assert_eq!(reloaded_v1n.telemetry.steps[&2].recipes.len(), 0);
+        assert_eq!(reloaded_v1n.telemetry.steps[&4].recipes.len(), 0);
+        assert_eq!(reloaded_v1n.telemetry.steps[&6].recipes.len(), 1);
+        assert_eq!(reloaded_v1n.telemetry.steps[&6].recipes[0].prefab.as_deref(), Some("axe"));
+
+        // 13. P2 #6: Multi-member concatenated `.gz` streams decode completely in BOTH
+        //     sidecar loading and `convert`, and cumulative >64 MiB multi-member bombs fail!
+        let gz_member = |bytes: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut enc = flate2::write::GzEncoder::new(&mut out, flate2::Compression::fast());
+            enc.write_all(bytes).unwrap();
+            enc.finish().unwrap();
+            out
+        };
+        let rpl_mgz = dir.join("multi_member.dstreplay");
+        generate_with_id(&rpl_mgz, 0.0, Some("mgz"));
+        let mut mgz_side = gz_member(concat!(
+            "{\"type\":\"header\",\"schema\":\"dst_native_v1_telemetry\",\"version\":2,\"recording_id\":\"mgz\",\"tick_rate_hz\":30}\n",
+            "{\"type\":\"step\",\"tick\":0,\"step\":0,\"action\":{\"move_dir\":1,\"verb\":2}}\n"
+        ).as_bytes());
+        mgz_side.extend_from_slice(&gz_member(
+            b"{\"type\":\"step\",\"tick\":2,\"step\":1,\"action\":{\"move_dir\":3,\"verb\":4}}\n",
+        ));
+        std::fs::write(rpl_mgz.with_extension("rl.jsonl.gz"), &mgz_side).unwrap();
+        let srv_mgz = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_mgz,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let h_mgz = format!("127.0.0.1:{}", srv_mgz.local_addr().port());
+        let (_, m0) = dispatch_get(&srv_mgz, "/api/frame?tick=0", &h_mgz);
+        let (_, m2) = dispatch_get(&srv_mgz, "/api/frame?tick=2", &h_mgz);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&m0).unwrap()["rl_telemetry"]["verb"], 2);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&m2).unwrap()["rl_telemetry"]["verb"], 4);
+
+        let mgz_trace_in = dir.join("multi_trace.jsonl.gz");
+        let mgz_trace_out = dir.join("multi_trace.dstreplay");
+        let mut mgz_trace = gz_member(b"{\"sim_t\":0.0,\"tick\":0,\"p\":{\"x\":0.0,\"z\":0.0,\"hp\":150.0}}\n");
+        mgz_trace.extend_from_slice(&gz_member(b"{\"sim_t\":0.1,\"tick\":1,\"p\":{\"x\":2.0,\"z\":0.0,\"hp\":145.0}}\n"));
+        std::fs::write(&mgz_trace_in, &mgz_trace).unwrap();
+        let mgz_conv = convert_trace_to_dstreplay(&mgz_trace_in, &mgz_trace_out).unwrap();
+        assert_eq!(mgz_conv.total_ticks, 2);
+
+        // Cumulative 35 MiB + 35 MiB = 70 MiB > 64 MiB multi-member gzip bomb rejected!
+        let half_bomb = {
+            let mut out = Vec::new();
+            let mut enc = flate2::write::GzEncoder::new(&mut out, flate2::Compression::fast());
+            let chunk = vec![b' '; 1024 * 1024];
+            for _ in 0..35 {
+                enc.write_all(&chunk).unwrap();
+            }
+            enc.finish().unwrap();
+            out
+        };
+        let mut full_mgz_bomb = half_bomb.clone();
+        full_mgz_bomb.extend_from_slice(&half_bomb);
+        let mgz_bomb_trace = dir.join("mgz_bomb.jsonl.gz");
+        std::fs::write(&mgz_bomb_trace, &full_mgz_bomb).unwrap();
+        assert!(convert_trace_to_dstreplay(&mgz_bomb_trace, &dir.join("mgz_bomb.dstreplay")).is_err());
+        let rpl_mgz_bomb = dir.join("rpl_mgz_bomb.dstreplay");
+        generate_with_id(&rpl_mgz_bomb, 0.0, None);
+        std::fs::write(rpl_mgz_bomb.with_extension("rl.jsonl.gz"), &full_mgz_bomb).unwrap();
+        assert!(ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_mgz_bomb,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .is_err());
+
+        // 14. P2 #3: `/api/terrain?tick=N` returns pre-transition vs post-transition TerrainSegment!
+        let seg_in = dir.join("shard_moved.jsonl");
+        let seg_out = dir.join("shard_moved.dstreplay");
+        let surf_t = serde_json::to_string(&vec![6u16; 16]).unwrap();
+        let cave_t = serde_json::to_string(&vec![13u16; 16]).unwrap();
+        std::fs::write(
+            &seg_in,
+            format!(
+                concat!(
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":0.0,\"origin_z\":0.0,\"tiles\":{surf},\"shard\":\"surface\",\"world_id\":\"w-s\"}}\n",
+                    "{{\"sim_t\":0.0,\"tick\":0,\"p\":{{\"x\":8.0,\"z\":8.0,\"hp\":150.0}}}}\n",
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":200.0,\"origin_z\":-120.0,\"tiles\":{cave},\"shard\":\"caves\",\"world_id\":\"w-c\"}}\n",
+                    "{{\"sim_t\":0.1,\"tick\":5,\"p\":{{\"x\":208.0,\"z\":-112.0,\"hp\":150.0}}}}\n"
+                ),
+                surf = surf_t,
+                cave = cave_t,
+            ),
+        )
+        .unwrap();
+        convert_trace_to_dstreplay(&seg_in, &seg_out).unwrap();
+        let srv_seg = ViewerServer::bind(ViewerConfig {
+            replay_path: seg_out,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let h_seg = format!("127.0.0.1:{}", srv_seg.local_addr().port());
+        let (_, bt0) = dispatch_get(&srv_seg, "/api/terrain?tick=0", &h_seg);
+        let (_, bt5) = dispatch_get(&srv_seg, "/api/terrain?tick=5", &h_seg);
+        let jt0: serde_json::Value = serde_json::from_slice(&bt0).unwrap();
+        let jt5: serde_json::Value = serde_json::from_slice(&bt5).unwrap();
+        assert_eq!(jt0["origin_x"], 0.0);
+        assert_eq!(jt0["origin_z"], 0.0);
+        assert_eq!(jt0["tiles"][0], 6);
+        assert_eq!(jt5["origin_x"], 200.0);
+        assert_eq!(jt5["origin_z"], -120.0);
+        assert_eq!(jt5["tiles"][0], 13);
+        assert_eq!(jt5["segments"].as_array().unwrap().len(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_corrupted_sidecar_collision_avoids_reuse_and_viewer_switches_terrain_segments() {
+        let dir = unique_tmp("p2_round3_sidecar_and_terrain_seg");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // P2 #2: Pre-creating a corrupted file (or symlink) at the first-choice 8-hex sidecar tag
+        // must NEVER be reused by `convert` — it must allocate a fresh non-colliding 8-hex name,
+        // update `meta.telemetry_sidecar`, and serve valid telemetry!
+        let trace_in = dir.join("collide.jsonl");
+        std::fs::write(
+            &trace_in,
+            concat!(
+                "{\"sim_t\":0.0,\"tick\":0,\"p\":{\"x\":0.0,\"z\":0.0,\"hp\":150.0},\"action\":{\"verb\":3,\"move_dir\":2},\"policy\":{\"value\":1.25,\"entropy\":0.5}}\n",
+                "{\"sim_t\":0.1,\"tick\":3,\"p\":{\"x\":2.0,\"z\":0.0,\"hp\":145.0},\"action\":{\"verb\":4,\"move_dir\":1},\"policy\":{\"value\":1.5,\"entropy\":0.4}}\n",
+            ),
+        )
+        .unwrap();
+
+        // Probe first-choice 8-hex sidecar filename and exact payload length in a separate dir.
+        let probe_dir = dir.join("probe");
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        let probe_out = probe_dir.join("out.dstreplay");
+        let probe_rep = convert_trace_to_dstreplay(&trace_in, &probe_out).unwrap();
+        let first_sc_name = probe_rep
+            .sidecar_path
+            .as_ref()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let valid_bytes = std::fs::read(probe_rep.sidecar_path.as_ref().unwrap()).unwrap();
+
+        // Case 1: Corrupted file with SAME length at exact first-choice 8-hex path!
+        let target_dir = dir.join("corrupt_same_len");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let corrupt_sc = target_dir.join(&first_sc_name);
+        let mut bad_bytes = vec![b'X'; valid_bytes.len()];
+        if bad_bytes == valid_bytes {
+            bad_bytes[0] ^= 0xff;
+        }
+        std::fs::write(&corrupt_sc, &bad_bytes).unwrap();
+        let out_rpl = target_dir.join("out.dstreplay");
+        let rep = convert_trace_to_dstreplay(&trace_in, &out_rpl).unwrap();
+        let chosen_sc = rep.sidecar_path.as_ref().unwrap();
+        assert_ne!(
+            chosen_sc, &corrupt_sc,
+            "convert must NOT reuse a corrupted sidecar at the first-choice tag path"
+        );
+        let chosen_name = chosen_sc.file_name().unwrap().to_str().unwrap();
+        let mid = chosen_name
+            .strip_prefix("out.")
+            .and_then(|s| s.strip_suffix(".rl.jsonl.zst"))
+            .expect("chosen sidecar must keep <stem>.<8hex>.rl.jsonl.zst contract");
+        assert_eq!(mid.len(), 8);
+        assert!(mid.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            std::fs::read(&corrupt_sc).unwrap(),
+            bad_bytes,
+            "pre-existing colliding file must remain untouched"
+        );
+        let rdr = dst_replay::ReplayReader::open(&out_rpl).unwrap();
+        assert_eq!(rdr.meta().telemetry_sidecar.as_deref(), Some(chosen_name));
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: out_rpl.clone(),
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+        let (st0, b0) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        assert_eq!(st0, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b0).unwrap()["rl_telemetry"]["verb"],
+            3
+        );
+        let (st3, b3) = dispatch_get(&srv, "/api/frame?tick=3", &host);
+        assert_eq!(st3, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b3).unwrap()["rl_telemetry"]["verb"],
+            4
+        );
+
+        // Case 2 (Unix): Symlink at first-choice path pointing to valid bytes must NOT be reused!
+        #[cfg(unix)]
+        {
+            let sym_dir = dir.join("symlink_collision");
+            std::fs::create_dir_all(&sym_dir).unwrap();
+            let real_backing = sym_dir.join("backing.bin");
+            std::fs::write(&real_backing, &valid_bytes).unwrap();
+            let sym_sc = sym_dir.join(&first_sc_name);
+            std::os::unix::fs::symlink(&real_backing, &sym_sc).unwrap();
+            let sym_out = sym_dir.join("out.dstreplay");
+            let sym_rep = convert_trace_to_dstreplay(&trace_in, &sym_out).unwrap();
+            let sym_chosen = sym_rep.sidecar_path.as_ref().unwrap();
+            assert_ne!(
+                sym_chosen, &sym_sc,
+                "convert must NOT reuse a symlink at the first-choice tag path"
+            );
+            assert!(sym_chosen.symlink_metadata().unwrap().is_file());
+        }
+
+        // P2 #1: Behavioral Node regression test on `web/index.html` verifying:
+        // - moved-origin terrain segment switching `(0, 0) -> (200, -120)` on seek/playback
+        // - instant cached rewind back to tick 0 (zero extra `/api/terrain` fetches)
+        // - stale out-of-order `/api/terrain` response blocked by generation guard
+        // - tile-delta rendering uses active `origin_x` / `origin_z` instead of centered coords
+        let html = include_str!("web/index.html");
+        let js_body = html
+            .split_once("<script>")
+            .unwrap()
+            .1
+            .rsplit_once("</script>")
+            .unwrap()
+            .0;
+        let script_defs = js_body.rsplit_once("init().catch").unwrap().0;
+        let node_harness = format!(
+            r#"
+const els = new Map();
+const mainFillRects = [];
+function mkCtx(recordRects) {{
+  return {{
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', globalAlpha: 1,
+    imageSmoothingEnabled: true, globalCompositeOperation: 'source-over', shadowColor: '', shadowBlur: 0,
+    clearRect(){{}},
+    fillRect(x, y, w, h) {{ if (recordRects) mainFillRects.push({{ x, y, w, h, fill: this.fillStyle }}); }},
+    strokeRect(){{}}, beginPath(){{}}, moveTo(){{}}, lineTo(){{}}, quadraticCurveTo(){{}}, closePath(){{}},
+    fill(){{}}, stroke(){{}}, save(){{}}, restore(){{}}, translate(){{}}, scale(){{}}, fillText(){{}}, arc(){{}},
+    setLineDash(){{}}, measureText: () => ({{ width: 10 }}), createPattern: () => null, drawImage(){{}},
+  }};
+}}
+function mkEl(id) {{
+  const el = {{
+    id, value: '', textContent: '', checked: id === 'optTiles', disabled: false, hidden: false, style: {{}}, dataset: {{}},
+    width: 400, height: 400, clientWidth: 400,
+    getContext: () => mkCtx(id === 'canvasMain'),
+    getBoundingClientRect: () => ({{ width: 400, height: 400, left: 0, top: 0 }}),
+    addEventListener(ev, fn) {{ this['on_' + ev] = fn; }},
+    querySelectorAll: () => [],
+    add(){{}}, append(){{}}, appendChild(){{}}, replaceChildren(){{}},
+    classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }},
+  }};
+  els.set(id, el);
+  return el;
+}}
+global.document = {{
+  getElementById: (id) => els.get(id) || mkEl(id),
+  createElement: (t) => mkEl(t + '_' + Math.random()),
+}};
+global.window = {{ addEventListener(){{}} }};
+global.location = {{ href: 'http://127.0.0.1:8770/', pathname: '/', search: '', reload(){{}} }};
+global.requestAnimationFrame = () => 0;
+global.performance = {{ now: () => 1000 }};
+let fetchImpl = null;
+global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
+{script_defs}
+(async () => {{
+  activeSelectionId = 'sel-seg-1';
+  state.meta = {{ meta: {{ tick_rate_hz: 30, shard: 'surface' }}, has_diff: false }};
+  state.minTick = 0; state.maxTick = 12; state.tick = 0; state.diffOffset = 0;
+  state.cam = {{ x: 208, z: -112, scale: 10 }};
+
+  const segmentsMeta = [
+    {{ start_tick: 0, shard: 'surface', width: 4, height: 4, tile_scale: 4.0, origin_x: 0.0, origin_z: 0.0 }},
+    {{ start_tick: 5, shard: 'caves', width: 4, height: 4, tile_scale: 4.0, origin_x: 200.0, origin_z: -120.0 }},
+    {{ start_tick: 10, shard: 'surface', width: 4, height: 4, tile_scale: 4.0, origin_x: 400.0, origin_z: 50.0 }},
+  ];
+  const seg0 = {{
+    width: 4, height: 4, tile_scale: 4.0, origin_x: 0.0, origin_z: 0.0, shard: 'surface',
+    segment_start_tick: null, segments: segmentsMeta, tiles: new Array(16).fill(6),
+  }};
+  const seg1 = {{
+    width: 4, height: 4, tile_scale: 4.0, origin_x: 200.0, origin_z: -120.0, shard: 'caves',
+    segment_start_tick: 5, segments: segmentsMeta, tiles: new Array(16).fill(13),
+  }};
+  const seg2 = {{
+    width: 4, height: 4, tile_scale: 4.0, origin_x: 400.0, origin_z: 50.0, shard: 'surface',
+    segment_start_tick: 10, segments: segmentsMeta, tiles: new Array(16).fill(7),
+  }};
+
+  buildStaticTerrainCache(seg0, 'surface');
+  state.terrain = seg0;
+  state.staticBounds = seg0.bounds;
+  initTerrainSegments(seg0);
+
+  const mkPlayer = (x, z) => ({{
+    guid: 1, prefab: 'wilson', pos: {{ x, y: 0, z }}, vel: {{ x: 0, z: 0 }},
+    hp: 150, hp_max: 150, hunger: 150, hunger_max: 150, sanity: 200, sanity_max: 200,
+    inventory: [], equip: [], tags: [],
+  }});
+  // Pre-populate frames with a tile delta at tick 5 so we can verify active-origin tile delta placement.
+  putFrameCache(0, {{ tick: 0, frame: {{ tick: 0, sim_t: 0, player: mkPlayer(8, 8), entities: [] }} }}, 0);
+  putFrameCache(5, {{
+    tick: 5,
+    frame: {{ tick: 5, sim_t: 0.5, player: mkPlayer(208, -112), entities: [] }},
+    cumulative_tile_deltas: [{{ tx: 1, ty: 2, new_tile: 2 }}],
+  }}, 0);
+  putFrameCache(10, {{ tick: 10, frame: {{ tick: 10, sim_t: 1.0, player: mkPlayer(408, 58), entities: [] }} }}, 0);
+
+  const terrainRequests = [];
+  let releaseSeg2 = null;
+  fetchImpl = (url) => {{
+    if (url.includes('/api/terrain?')) {{
+      terrainRequests.push(url);
+      if (url.includes('tick=5')) {{
+        return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ selection_id: 'sel-seg-1', ...seg1 }}) }});
+      }}
+      if (url.includes('tick=10')) {{
+        return new Promise((resolve) => {{
+          releaseSeg2 = () => resolve({{ ok: true, status: 200, json: async () => ({{ selection_id: 'sel-seg-1', ...seg2 }}) }});
+        }});
+      }}
+    }}
+    // Non-terrain background fetches (prefetch / frames batch) can return empty.
+    return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ selection_id: 'sel-seg-1', frames: [], has_more: false }}) }});
+  }};
+
+  // 1. Seek across moved-origin transition (0, 0) -> (200, -120).
+  mainFillRects.length = 0;
+  await seekTo(5);
+  if (state.terrain.origin_x !== 200 || state.terrain.origin_z !== -120) {{
+    throw new Error('did not switch to seg1 origin: ' + state.terrain.origin_x + ',' + state.terrain.origin_z);
+  }}
+  if (state.staticBounds.minX !== 200 || state.staticBounds.minZ !== -120) {{
+    throw new Error('staticBounds not updated for seg1: ' + JSON.stringify(state.staticBounds));
+  }}
+  // Expected screen coords for tile delta (tx=1, ty=2) on origin (200, -120), tile_scale=4:
+  // wx = 200 + 1*4 = 204, wz = -120 + (2+1)*4 = -108.
+  // With cam=(208, -112), scale=10, canvas 400x400:
+  // sx = 200 + (204 - 208)*10 = 160, sy = 200 - (-108 - (-112))*10 = 160.
+  const expectedDeltaRect = mainFillRects.find((r) => Math.abs(r.x - 160) < 0.01 && Math.abs(r.y - 160) < 0.01 && Math.abs(r.w - 40.5) < 0.01);
+  if (!expectedDeltaRect) {{
+    throw new Error('tile delta did not render at active-origin (160,160); got rects: ' + JSON.stringify(mainFillRects));
+  }}
+
+  // 2. Rewind to tick 0: must switch instantaneously from cache with ZERO additional /api/terrain fetch!
+  const countBeforeRewind = terrainRequests.length;
+  await seekTo(0);
+  if (state.terrain.origin_x !== 0 || state.terrain.origin_z !== 0 || state.terrain.tiles[0] !== 6) {{
+    throw new Error('rewind to tick 0 did not restore seg0');
+  }}
+  if (terrainRequests.length !== countBeforeRewind) {{
+    throw new Error('rewind to cached seg0 issued redundant terrain fetch');
+  }}
+
+  // 3. Stale-response generation guard: start slow fetch for seg2 (tick=10), immediately seek back to tick 0,
+  //    then resolve seg2 -> state.terrain MUST remain seg0, while seg2 becomes cached!
+  const pSlow = seekTo(10);
+  await seekTo(0);
+  if (!releaseSeg2) throw new Error('expected inflight seg2 request');
+  releaseSeg2();
+  await pSlow;
+  if (state.terrain.origin_x !== 0 || state.terrainActiveStart !== 0) {{
+    throw new Error('stale seg2 response clobbered active seg0 terrain: origin_x=' + state.terrain.origin_x);
+  }}
+  const countBeforeCachedSeg2 = terrainRequests.length;
+  await seekTo(10);
+  if (state.terrain.origin_x !== 400 || state.terrain.origin_z !== 50 || state.terrain.tiles[0] !== 7) {{
+    throw new Error('cached seg2 did not activate on subsequent seek');
+  }}
+  if (terrainRequests.length !== countBeforeCachedSeg2) {{
+    throw new Error('subsequent seek to cached seg2 issued redundant fetch');
+  }}
+  console.log('OK_TERRAIN_SEGMENTS');
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+}})();
+"#
+        );
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(node_harness.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "terrain segment JS regression failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("OK_TERRAIN_SEGMENTS"),
+            "missing OK_TERRAIN_SEGMENTS"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round4_segment_scoped_tile_deltas_candidate_terrain_and_exclusive_create() {
+        let dir = unique_tmp("round4_p2_checks");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // P2 #3: `create_sidecar_exclusive` uses POSIX O_CREAT|O_EXCL (create_new), never
+        // overwriting an existing regular file or symlink, disarms immediately once synced, and
+        // rejects byte mismatch.
+        let excl_path = dir.join("excl.rl.jsonl.zst");
+        let payload = b"verified-sidecar-bytes";
+        crate::tools::create_sidecar_exclusive(&excl_path, payload).unwrap();
+        assert_eq!(std::fs::read(&excl_path).unwrap(), payload);
+        // Same exact bytes -> safe reuse (no overwrite).
+        crate::tools::create_sidecar_exclusive(&excl_path, payload).unwrap();
+        // Different bytes -> MUST error without overwriting existing file!
+        assert!(crate::tools::create_sidecar_exclusive(&excl_path, b"different-bytes").is_err());
+        assert_eq!(std::fs::read(&excl_path).unwrap(), payload);
+        #[cfg(unix)]
+        {
+            let backing = dir.join("sym_target.bin");
+            std::fs::write(&backing, payload).unwrap();
+            let sym = dir.join("sym_dest.rl.jsonl.zst");
+            std::os::unix::fs::symlink(&backing, &sym).unwrap();
+            assert!(
+                crate::tools::create_sidecar_exclusive(&sym, payload).is_err(),
+                "create_new must refuse existing symlink even when target bytes match"
+            );
+            assert!(sym.symlink_metadata().unwrap().file_type().is_symlink());
+        }
+
+        // P2 #2: Sequential same-origin cell delta at tick 2 -> moved-origin segment at tick 5 ->
+        // new-segment terraforming delta at tick 7. Old segment-0 deltas must NEVER bleed onto tick 5+!
+        let mut tiles_base = vec![6u16; 16];
+        let mut tiles_t2 = tiles_base.clone();
+        tiles_t2[4 + 2] = 2; // (tx=2, ty=1) changes from 6 -> 2 at tick 2 (same origin!)
+        let tiles_cave = vec![13u16; 16];
+        let trace_path = dir.join("mixed_transitions.jsonl");
+        std::fs::write(
+            &trace_path,
+            format!(
+                concat!(
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":0.0,\"origin_z\":0.0,\"tiles\":{t0},\"shard\":\"surface\",\"world_id\":\"w-s\"}}\n",
+                    "{{\"sim_t\":0.0,\"tick\":0,\"p\":{{\"x\":8.0,\"z\":8.0,\"hp\":150.0}}}}\n",
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":0.0,\"origin_z\":0.0,\"tiles\":{t2},\"shard\":\"surface\",\"world_id\":\"w-s\"}}\n",
+                    "{{\"sim_t\":0.1,\"tick\":2,\"p\":{{\"x\":8.0,\"z\":8.0,\"hp\":150.0}}}}\n",
+                    "{{\"sim_t\":0.2,\"tick\":4,\"p\":{{\"x\":8.0,\"z\":8.0,\"hp\":150.0}}}}\n",
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":200.0,\"origin_z\":-120.0,\"tiles\":{t5},\"shard\":\"caves\",\"world_id\":\"w-c\"}}\n",
+                    "{{\"sim_t\":0.3,\"tick\":5,\"p\":{{\"x\":208.0,\"z\":-112.0,\"hp\":150.0}}}}\n",
+                    "{{\"sim_t\":0.4,\"tick\":7,\"p\":{{\"x\":208.0,\"z\":-112.0,\"hp\":150.0}}}}\n"
+                ),
+                t0 = serde_json::to_string(&tiles_base).unwrap(),
+                t2 = serde_json::to_string(&tiles_t2).unwrap(),
+                t5 = serde_json::to_string(&tiles_cave).unwrap(),
+            ),
+        )
+        .unwrap();
+        let rpl_primary = dir.join("mixed_primary.dstreplay");
+        convert_trace_to_dstreplay(&trace_path, &rpl_primary).unwrap();
+        // Rewrite with an additional new-segment delta on tick 7 so we verify BOTH empty tick 5
+        // and non-empty tick 7 scoped exclusively to segment 1.
+        let mut rdr = dst_replay::ReplayReader::open(&rpl_primary).unwrap();
+        let meta = rdr.meta().clone();
+        let sw = rdr.static_world().clone();
+        let total = rdr.total_ticks();
+        let rpl_scoped = dir.join("mixed_scoped.dstreplay");
+        {
+            let mut w = ReplayWriter::create(&rpl_scoped, meta, sw).unwrap();
+            for i in 0..total {
+                let mut f = (*rdr.frame_by_index(i).unwrap()).clone();
+                if f.tick == 7 {
+                    f.tile_deltas.push(dst_replay::TileDelta {
+                        tx: 0,
+                        ty: 3,
+                        new_tile: 18,
+                    });
+                }
+                w.push_frame(&f).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        // Build a candidate replay with moved-origin segment starting at tick 6 (different from primary!)
+        tiles_base[0] = 6;
+        let cand_trace = dir.join("cand_seg.jsonl");
+        std::fs::write(
+            &cand_trace,
+            format!(
+                concat!(
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":0.0,\"origin_z\":0.0,\"tiles\":{t0},\"shard\":\"surface\",\"world_id\":\"c-s\"}}\n",
+                    "{{\"sim_t\":0.0,\"tick\":0,\"p\":{{\"x\":8.0,\"z\":8.0,\"hp\":150.0}}}}\n",
+                    "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":-300.0,\"origin_z\":150.0,\"tiles\":{t6},\"shard\":\"caves\",\"world_id\":\"c-c\"}}\n",
+                    "{{\"sim_t\":0.3,\"tick\":6,\"p\":{{\"x\":-292.0,\"z\":158.0,\"hp\":150.0}}}}\n"
+                ),
+                t0 = serde_json::to_string(&tiles_base).unwrap(),
+                t6 = serde_json::to_string(&tiles_cave).unwrap(),
+            ),
+        )
+        .unwrap();
+        let rpl_cand = dir.join("cand_seg.dstreplay");
+        convert_trace_to_dstreplay(&cand_trace, &rpl_cand).unwrap();
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_scoped.clone(),
+            diff_path: Some(rpl_cand),
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        // Check /api/frame cumulative_tile_deltas across segment boundary!
+        let (_, b0) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        let (_, b2) = dispatch_get(&srv, "/api/frame?tick=2", &host);
+        let (_, b4) = dispatch_get(&srv, "/api/frame?tick=4", &host);
+        let (_, b5) = dispatch_get(&srv, "/api/frame?tick=5", &host);
+        let (_, b7) = dispatch_get(&srv, "/api/frame?tick=7", &host);
+        let j0: serde_json::Value = serde_json::from_slice(&b0).unwrap();
+        let j2: serde_json::Value = serde_json::from_slice(&b2).unwrap();
+        let j4: serde_json::Value = serde_json::from_slice(&b4).unwrap();
+        let j5: serde_json::Value = serde_json::from_slice(&b5).unwrap();
+        let j7: serde_json::Value = serde_json::from_slice(&b7).unwrap();
+        assert_eq!(j0["cumulative_tile_deltas"].as_array().unwrap().len(), 0);
+        assert_eq!(j2["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j2["cumulative_tile_deltas"][0]["new_tile"], 2);
+        assert_eq!(j4["cumulative_tile_deltas"].as_array().unwrap().len(), 1);
+        assert_eq!(j4["cumulative_tile_deltas"][0]["new_tile"], 2);
+        assert_eq!(
+            j5["cumulative_tile_deltas"].as_array().unwrap().len(),
+            0,
+            "old segment-0 tile deltas must NOT bleed onto moved-origin segment at tick 5"
+        );
+        let d7 = j7["cumulative_tile_deltas"].as_array().unwrap();
+        assert_eq!(d7.len(), 1, "tick 7 should carry ONLY segment-1 delta");
+        assert_eq!(d7[0]["tx"], 0);
+        assert_eq!(d7[0]["ty"], 3);
+        assert_eq!(d7[0]["new_tile"], 18);
+
+        // Also verify /api/frames batch endpoint returns identical segment-scoped deltas.
+        let (st_batch, b_batch) = dispatch_get(&srv, "/api/frames?from=0&count=10", &host);
+        assert_eq!(st_batch, 200);
+        let jb: serde_json::Value = serde_json::from_slice(&b_batch).unwrap();
+        let f5_batch = jb["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["tick"] == 5)
+            .unwrap();
+        assert_eq!(f5_batch["cumulative_tile_deltas"].as_array().unwrap().len(), 0);
+
+        // P2 #1: Verify /api/terrain?diff=1&tick=N serves candidate segments properly!
+        let (st_dt0, dt0) = dispatch_get(&srv, "/api/terrain?diff=1&tick=0", &host);
+        let (st_dt6, dt6) = dispatch_get(&srv, "/api/terrain?diff=1&tick=6", &host);
+        assert_eq!(st_dt0, 200);
+        assert_eq!(st_dt6, 200);
+        let jdt0: serde_json::Value = serde_json::from_slice(&dt0).unwrap();
+        let jdt6: serde_json::Value = serde_json::from_slice(&dt6).unwrap();
+        assert_eq!(jdt0["origin_x"], 0.0);
+        assert_eq!(jdt6["origin_x"], -300.0);
+        assert_eq!(jdt6["origin_z"], 150.0);
+        assert_eq!(jdt6["segments"].as_array().unwrap().len(), 2);
+
+        // P2 #1 (UI): Node behavioral check for split-pane candidate terrain segment switching
+        // with comparison offset, instant cached rewind, and stale-response generation guard!
+        let html = include_str!("web/index.html");
+        let js_body = html
+            .split_once("<script>")
+            .unwrap()
+            .1
+            .rsplit_once("</script>")
+            .unwrap()
+            .0;
+        let script_defs = js_body.rsplit_once("init().catch").unwrap().0;
+        let node_harness = format!(
+            r#"
+const els = new Map();
+function mkCtx() {{
+  return {{
+    fillStyle: '', strokeStyle: '', lineWidth: 1, font: '', textAlign: 'left', globalAlpha: 1,
+    imageSmoothingEnabled: true, globalCompositeOperation: 'source-over', shadowColor: '', shadowBlur: 0,
+    clearRect(){{}}, fillRect(){{}}, strokeRect(){{}}, beginPath(){{}}, moveTo(){{}}, lineTo(){{}},
+    quadraticCurveTo(){{}}, closePath(){{}}, fill(){{}}, stroke(){{}}, save(){{}}, restore(){{}},
+    translate(){{}}, scale(){{}}, fillText(){{}}, arc(){{}}, setLineDash(){{}},
+    measureText: () => ({{ width: 10 }}), createPattern: () => null, drawImage(){{}},
+  }};
+}}
+function mkEl(id) {{
+  const el = {{
+    id, value: '', textContent: '', checked: id === 'optTiles', disabled: false, hidden: false, style: {{}}, dataset: {{}},
+    width: 400, height: 400, clientWidth: 400,
+    getContext: () => mkCtx(),
+    getBoundingClientRect: () => ({{ width: 400, height: 400, left: 0, top: 0 }}),
+    addEventListener(ev, fn) {{ this['on_' + ev] = fn; }},
+    querySelectorAll: () => [],
+    add(){{}}, append(){{}}, appendChild(){{}}, replaceChildren(){{}},
+    classList: {{ toggle(){{}}, add(){{}}, remove(){{}} }},
+  }};
+  els.set(id, el);
+  return el;
+}}
+global.document = {{
+  getElementById: (id) => els.get(id) || mkEl(id),
+  createElement: (t) => mkEl(t + '_' + Math.random()),
+}};
+global.window = {{ addEventListener(){{}} }};
+global.location = {{ href: 'http://127.0.0.1:8770/', pathname: '/', search: '', reload(){{}} }};
+global.requestAnimationFrame = () => 0;
+global.performance = {{ now: () => 1000 }};
+let fetchImpl = null;
+global.fetch = (req, opts) => fetchImpl(String(req), opts || {{}});
+{script_defs}
+(async () => {{
+  activeSelectionId = 'sel-cand-1';
+  state.meta = {{ meta: {{ tick_rate_hz: 30, shard: 'surface' }}, diff_meta: {{ shard: 'surface' }}, has_diff: true }};
+  state.mode = 'split';
+  state.minTick = 0; state.maxTick = 10; state.tick = 0; state.diffOffset = 2;
+
+  const mkPlayer = (x, z) => ({{
+    guid: 1, prefab: 'wilson', pos: {{ x, y: 0, z }}, vel: {{ x: 0, z: 0 }},
+    hp: 150, hp_max: 150, hunger: 150, hunger_max: 150, sanity: 200, sanity_max: 200,
+    inventory: [], equip: [], tags: [],
+  }});
+  const primTr = {{ width: 4, height: 4, tile_scale: 4.0, origin_x: 0, origin_z: 0, tiles: new Array(16).fill(6) }};
+  buildStaticTerrainCache(primTr, 'surface');
+  state.terrain = primTr; state.staticBounds = primTr.bounds; initTerrainSegments(primTr);
+
+  const candSegs = [
+    {{ start_tick: 0, shard: 'surface', width: 4, height: 4, tile_scale: 4.0, origin_x: 0, origin_z: 0 }},
+    {{ start_tick: 6, shard: 'caves', width: 4, height: 4, tile_scale: 4.0, origin_x: -300, origin_z: 150 }},
+    {{ start_tick: 12, shard: 'surface', width: 4, height: 4, tile_scale: 4.0, origin_x: 500, origin_z: 500 }},
+  ];
+  const c0 = {{ width: 4, height: 4, tile_scale: 4.0, origin_x: 0, origin_z: 0, shard: 'surface', segments: candSegs, tiles: new Array(16).fill(6) }};
+  const c6 = {{ width: 4, height: 4, tile_scale: 4.0, origin_x: -300, origin_z: 150, shard: 'caves', segment_start_tick: 6, segments: candSegs, tiles: new Array(16).fill(13) }};
+  const c12 = {{ width: 4, height: 4, tile_scale: 4.0, origin_x: 500, origin_z: 500, shard: 'surface', segment_start_tick: 12, segments: candSegs, tiles: new Array(16).fill(7) }};
+  buildStaticTerrainCache(c0, 'surface');
+  state.diffTerrain = c0;
+  initCandidateTerrainSegments(c0);
+
+  // At primary tick 4 with diffOffset=2, candidate aligns to diff_frame.tick=6 (crossing into seg 6!).
+  putFrameCache(0, {{ tick: 0, frame: {{ tick: 0, sim_t: 0, player: mkPlayer(8, 8), entities: [] }}, diff_frame: {{ tick: 2, sim_t: 0.1, player: mkPlayer(8, 8), entities: [] }} }}, 2);
+  putFrameCache(4, {{ tick: 4, frame: {{ tick: 4, sim_t: 0.4, player: mkPlayer(8, 8), entities: [] }}, diff_frame: {{ tick: 6, sim_t: 0.6, player: mkPlayer(-292, 158), entities: [] }} }}, 2);
+  putFrameCache(10, {{ tick: 10, frame: {{ tick: 10, sim_t: 1.0, player: mkPlayer(8, 8), entities: [] }}, diff_frame: {{ tick: 12, sim_t: 1.2, player: mkPlayer(508, 508), entities: [] }} }}, 2);
+
+  const candTerrainReqs = [];
+  let releaseC12 = null;
+  fetchImpl = (url) => {{
+    if (url.includes('/api/terrain?') && url.includes('diff=1')) {{
+      candTerrainReqs.push(url);
+      if (url.includes('tick=6')) return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ selection_id: 'sel-cand-1', ...c6 }}) }});
+      if (url.includes('tick=12')) return new Promise((resolve) => {{
+        releaseC12 = () => resolve({{ ok: true, status: 200, json: async () => ({{ selection_id: 'sel-cand-1', ...c12 }}) }});
+      }});
+    }}
+    return Promise.resolve({{ ok: true, status: 200, json: async () => ({{ selection_id: 'sel-cand-1', frames: [], has_more: false }}) }});
+  }};
+
+  await seekTo(4);
+  if (state.diffTerrain.origin_x !== -300 || state.diffTerrain.origin_z !== 150) {{
+    throw new Error('candidate terrain did not switch on offset diff_frame.tick=6');
+  }}
+  const reqCountAfterC6 = candTerrainReqs.length;
+  await seekTo(0);
+  if (state.diffTerrain.origin_x !== 0 || candTerrainReqs.length !== reqCountAfterC6) {{
+    throw new Error('candidate rewind did not use cache cleanly');
+  }}
+  // Generation guard on slow candidate segment fetch:
+  const pSlow = seekTo(10);
+  await seekTo(0);
+  if (!releaseC12) throw new Error('expected inflight candidate seg 12 fetch');
+  releaseC12();
+  await pSlow;
+  if (state.diffTerrain.origin_x !== 0 || state.candidateTerrainActiveStart !== 0) {{
+    throw new Error('stale candidate segment response clobbered active candidate terrain');
+  }}
+  console.log('OK_CANDIDATE_TERRAIN_SEGMENTS');
+}})().catch(e => {{ console.error(e); process.exit(1); }});
+}})();
+"#
+        );
+        use std::io::Write as _;
+        let mut child = std::process::Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(node_harness.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "candidate terrain JS regression failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("OK_CANDIDATE_TERRAIN_SEGMENTS"),
+            "missing OK_CANDIDATE_TERRAIN_SEGMENTS"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn convert_retains_immutable_sidecars_across_s0_s1_s0_reconversion() {
+        let dir = unique_tmp("round5_immutable_sidecars");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let trace0 = dir.join("t0.jsonl");
+        let trace1 = dir.join("t1.jsonl");
+        std::fs::write(
+            &trace0,
+            concat!(
+                "{\"sim_t\":0.0,\"tick\":0,\"p\":{\"x\":0.0,\"z\":0.0,\"hp\":150.0},\"action\":{\"verb\":2,\"move_dir\":1},\"policy\":{\"value\":0.9,\"entropy\":0.3}}\n",
+                "{\"sim_t\":0.1,\"tick\":2,\"p\":{\"x\":1.0,\"z\":0.0,\"hp\":149.0},\"action\":{\"verb\":3,\"move_dir\":2},\"policy\":{\"value\":1.1,\"entropy\":0.2}}\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &trace1,
+            concat!(
+                "{\"sim_t\":0.0,\"tick\":0,\"p\":{\"x\":0.0,\"z\":0.0,\"hp\":150.0},\"action\":{\"verb\":5,\"move_dir\":4},\"policy\":{\"value\":0.4,\"entropy\":0.8}}\n",
+                "{\"sim_t\":0.1,\"tick\":2,\"p\":{\"x\":2.0,\"z\":1.0,\"hp\":140.0},\"action\":{\"verb\":6,\"move_dir\":3},\"policy\":{\"value\":0.6,\"entropy\":0.7}}\n",
+            ),
+        )
+        .unwrap();
+
+        let out = dir.join("shared.dstreplay");
+        // S0
+        let rep0 = convert_trace_to_dstreplay(&trace0, &out).unwrap();
+        let s0 = rep0.sidecar_path.clone().unwrap();
+        let s0_bytes = std::fs::read(&s0).unwrap();
+
+        // S1 (must NOT delete S0!)
+        let rep1 = convert_trace_to_dstreplay(&trace1, &out).unwrap();
+        let s1 = rep1.sidecar_path.clone().unwrap();
+        assert_ne!(s0, s1);
+        let s1_bytes = std::fs::read(&s1).unwrap();
+        assert_eq!(
+            std::fs::read(&s0).unwrap(),
+            s0_bytes,
+            "publishing S1 must retain immutable S0 non-destructively"
+        );
+
+        // Re-convert trace0 -> reuses S0, and S1 ALSO remains intact!
+        let rep0_again = convert_trace_to_dstreplay(&trace0, &out).unwrap();
+        let s0_again = rep0_again.sidecar_path.clone().unwrap();
+        assert_eq!(s0_again, s0);
+        assert_eq!(std::fs::read(&s0).unwrap(), s0_bytes);
+        assert_eq!(
+            std::fs::read(&s1).unwrap(),
+            s1_bytes,
+            "reusing S0 must retain immutable S1 non-destructively"
+        );
+
+        let rdr = dst_replay::ReplayReader::open(&out).unwrap();
+        assert_eq!(
+            rdr.meta().telemetry_sidecar.as_deref(),
+            s0.file_name().and_then(|n| n.to_str())
+        );
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: out,
+            diff_path: None,
+            port: 0,
+            assets_dir: None,
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+        let (st0, b0) = dispatch_get(&srv, "/api/frame?tick=0", &host);
+        assert_eq!(st0, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b0).unwrap()["rl_telemetry"]["verb"],
+            2
+        );
+        let (st2, b2) = dispatch_get(&srv, "/api/frame?tick=2", &host);
+        assert_eq!(st2, 200);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&b2).unwrap()["rl_telemetry"]["verb"],
+            3
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cinematic_routes_and_anim_sheets_static_serving() {
+        let dir = unique_tmp("cinematic_routes");
+        let assets_dir = dir.join("textures");
+        let sheets_dir = assets_dir.join("anim_sheets");
+        std::fs::create_dir_all(&sheets_dir).unwrap();
+        std::fs::write(
+            assets_dir.join("manifest.json"),
+            r#"{"available":true,"tiles":{},"minimap":{},"inventory":{},"entities":{"wilson":"entities/wilson.png"},"objects":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            sheets_dir.join("index.json"),
+            r#"{"version":1,"sheets":{"wilson":{"prefab":"wilson","path":"anim_sheets/wilson.png"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(sheets_dir.join("wilson.png"), b"\x89PNGSHEET").unwrap();
+
+        let rpl_path = dir.join("cine.dstreplay");
+        generate_test_replay(&rpl_path, 0.0);
+
+        let srv = ViewerServer::bind(ViewerConfig {
+            replay_path: rpl_path,
+            diff_path: None,
+            port: 0,
+            assets_dir: Some(assets_dir),
+        })
+        .unwrap();
+        let host = format!("127.0.0.1:{}", srv.local_addr().port());
+
+        for route in ["/cinematic", "/cinematic.html"] {
+            let raw = srv.dispatch_raw_http(
+                format!("GET {route} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            );
+            let (st, head, body) = parse_http_response(&raw);
+            assert_eq!(st, 200, "route {route}");
+            assert!(head.contains("Content-Type: text/html; charset=utf-8"));
+            assert!(head.contains("Content-Security-Policy:"));
+            assert!(head.contains("X-Content-Type-Options: nosniff"));
+            let html = String::from_utf8(body).unwrap();
+            assert!(html.contains("__dstCine"));
+            assert!(html.contains("./api/meta"));
+            assert!(html.contains("./assets/anim_sheets/index.json"));
+            assert!(html.contains("href=\"./\""));
+        }
+
+        let (st_idx, body_idx) = dispatch_get(&srv, "/assets/anim_sheets/index.json", &host);
+        assert_eq!(st_idx, 200);
+        let parsed: serde_json::Value = serde_json::from_slice(&body_idx).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["sheets"]["wilson"]["path"], "anim_sheets/wilson.png");
+
+        let (st_png, body_png) = dispatch_get(&srv, "/assets/anim_sheets/wilson.png", &host);
+        assert_eq!(st_png, 200);
+        assert_eq!(body_png, b"\x89PNGSHEET");
+
+        // Path traversal out of anim_sheets must remain blocked.
+        assert_eq!(
+            dispatch_get(&srv, "/assets/anim_sheets/../../etc/passwd", &host).0,
+            403
+        );
+        assert_eq!(
+            dispatch_get(&srv, "/assets/anim_sheets/%2e%2e/%2e%2e/cine.dstreplay", &host).0,
+            403
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

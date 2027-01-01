@@ -13,17 +13,20 @@ pub use diff::{
     DivergenceReport, MatchedEntityDrift, TickDivergence, MAX_RECORDED_DRIFT_BYTES,
     MAX_RECORDED_MATCHED_DRIFTS, MAX_REPORT_DIAGNOSTIC_BYTES,
 };
-pub use legacy::import_legacy_str;
+pub use legacy::{
+    canonical_jsonl_frame_records, import_legacy_str, resolve_jsonl_frame_tick,
+    unwrap_jsonl_envelope,
+};
 pub use reader::ReplayReader;
 pub use types::{
-    entity_flags, fog_is_tile_revealed, fog_set_tile, player_flags, ArenaSubtileGrid, EntitySnap,
-    EquipSlotSnap, EventKind, FileHeader, FooterSeekEntry, HeatCell, InventoryItemSnap, LightSnap,
-    MapOverlaySnap, MapPeak, PlayerSnap, RankedFrontier, ReplayError, ReplayEvent, ReplayFrame,
-    ReplayMetadata, ReplayShard, ReplayStaticWorld, RlStepSnap, RoadPolyline, StaticLight,
-    StaticObstacle, StaticWeb, StringTables, TileDelta, TopologyNodeSummary, WorldEnv,
-    DEFAULT_LRU_CHUNKS, DEFAULT_TICK_RATE_HZ, FLAG_HAS_ARENA_GRIDS, FLAG_HAS_FOG,
-    FLAG_HAS_MAP_OVERLAY, FLAG_HAS_RL_STEPS, FLAG_HAS_TILE_DELTAS, FLAG_LEGACY_IMPORTED,
-    HEADER_SIZE, INDEX_ENTRY_SIZE, KEYFRAME_INTERVAL, MAX_ACTION_PROBS_TOP4,
+    entity_flags, fog_is_tile_revealed, fog_set_tile, player_flags, ArenaSubtileGrid,
+    CameraKeyframe, EntitySnap, EquipSlotSnap, EventKind, FileHeader, FooterSeekEntry, HeatCell,
+    InventoryItemSnap, LightSnap, MapOverlaySnap, MapPeak, PlayerSnap, RankedFrontier,
+    ReplayError, ReplayEvent, ReplayFrame, ReplayMetadata, ReplayShard, ReplayStaticWorld,
+    RlStepSnap, RoadPolyline, StaticLight, StaticObstacle, StaticWeb, StringTables, TerrainSegment,
+    TileDelta, TopologyNodeSummary, WorldEnv, DEFAULT_LRU_CHUNKS, DEFAULT_TICK_RATE_HZ, FLAG_HAS_ARENA_GRIDS,
+    FLAG_HAS_FOG, FLAG_HAS_MAP_OVERLAY, FLAG_HAS_RL_STEPS, FLAG_HAS_TILE_DELTAS,
+    FLAG_LEGACY_IMPORTED, HEADER_SIZE, INDEX_ENTRY_SIZE, KEYFRAME_INTERVAL, MAX_ACTION_PROBS_TOP4,
     MAX_CHUNK_COMPRESSED_BYTES, MAX_CHUNK_DECODED_BYTES, MAX_CHUNK_DECOMPRESSED_BYTES,
     MAX_ENTITIES_PER_FRAME, MAX_EVENTS_PER_FRAME, MAX_FOG_DELTAS_PER_FRAME, MAX_INDEX_CHUNKS,
     MAX_IN_MEMORY_CHECKPOINT_BYTES, MAX_LIGHTS_PER_FRAME, MAX_META_JSON_BYTES, MAX_NESTED_COUNT,
@@ -2875,5 +2878,138 @@ mod tests {
         }
         let total_diag_bytes: usize = rep.per_tick.iter().map(|td| td.detail.len()).sum();
         assert_eq!(total_diag_bytes, tight_cap);
+    }
+
+    #[test]
+    fn metadata_source_camera_track_and_static_world_live_jsonl_import() {
+        // Backward compatibility: old metadata JSON omits source/camera_track/tile_origin.
+        let legacy_meta: ReplayMetadata =
+            serde_json::from_str(r#"{"label":"legacy","world_source":"sim","is_live_trace":true}"#)
+                .unwrap();
+        assert_eq!(legacy_meta.effective_source(), "live_dst");
+        assert!(legacy_meta.source.is_none());
+        assert!(legacy_meta.camera_track.is_none());
+        assert!(legacy_meta.tile_origin.is_none());
+
+        let meta_with_cam = ReplayMetadata {
+            source: Some("live_dst".into()),
+            camera_track: Some(vec![CameraKeyframe {
+                tick: 0,
+                mode: Some("follow".into()),
+                x: Some(1.0),
+                y: Some(0.0),
+                z: Some(-2.0),
+                yaw_deg: Some(45.0),
+                pitch_deg: Some(35.0),
+                dist: Some(24.0),
+                fov_deg: Some(45.0),
+                target: Some("wilson".into()),
+                ease: Some("smoothstep".into()),
+            }]),
+            tile_origin: Some([-128.0, 64.0]),
+            is_live_trace: true,
+            ..ReplayMetadata::default()
+        };
+        let encoded = serde_json::to_string(&meta_with_cam).unwrap();
+        let decoded: ReplayMetadata = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, meta_with_cam);
+        assert_eq!(decoded.effective_source(), "live_dst");
+
+        // Live JSONL with type="static_world" + actors + extended player vitals & equip.
+        let tiles_json = serde_json::to_string(&vec![6u16; 16]).unwrap();
+        let live_jsonl = format!(
+            concat!(
+                "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":-100.0,\"origin_z\":40.0,\"tiles\":{tiles},\"shard\":\"surface\",\"dst_build\":\"768999\",\"world_id\":\"live-w1\"}}\n",
+                "{{\"sim_t\":0.0,\"p\":{{\"x\":-92.0,\"z\":48.0,\"rot_deg\":90.0,\"hp\":140.0,\"hunger\":125.0,\"sanity\":180.0,\"temp\":31.5,\"moisture\":0.25,\"in_light\":true,\"vis_radius\":18.0,\"equip\":{{\"hands\":{{\"prefab\":\"spear\",\"pct\":0.8}},\"head\":{{\"prefab\":\"footballhat\",\"pct\":0.9}}}}}},\"actors\":[{{\"id\":\"777\",\"prefab\":\"spider\",\"x\":-88.0,\"z\":48.0,\"rot\":180.0,\"anim\":\"atk\",\"frame\":4,\"targeting_player\":true,\"attacking\":true,\"dead\":false}}],\"rpcs\":[{{\"rpc\":\"AttackButton\",\"action\":\"ATTACK\"}}]}}\n",
+                "{{\"sim_t\":0.05,\"p\":{{\"x\":-91.5,\"z\":48.0,\"rot_deg\":90.0,\"hp\":140.0,\"hunger\":124.9,\"sanity\":180.0,\"temp\":31.5,\"moisture\":0.25,\"in_light\":false,\"vis_radius\":12.0}},\"actors\":[{{\"id\":\"777\",\"prefab\":\"spider\",\"x\":-88.5,\"z\":48.0,\"rot\":180.0,\"anim\":\"idle\",\"frame\":0,\"targeting_player\":false,\"attacking\":false,\"dead\":true}}]}}\n"
+            ),
+            tiles = tiles_json,
+        );
+        let mut reader = import_legacy_str(&live_jsonl, "live_expedition").unwrap();
+        assert!(reader.meta().is_live_trace);
+        assert_eq!(reader.meta().effective_source(), "live_dst");
+        assert_eq!(reader.meta().shard, ReplayShard::Surface);
+        assert_eq!(reader.meta().dst_build, "768999");
+        assert_eq!(reader.meta().world_source, "live_dst:live-w1");
+        assert_eq!(reader.meta().tile_origin, Some([-100.0, 40.0]));
+        assert_eq!(reader.static_world().width, 4);
+        assert_eq!(reader.static_world().height, 4);
+        assert_eq!(reader.static_world().tiles.len(), 16);
+
+        let f0 = reader.frame_by_index(0).unwrap();
+        let p0 = f0.player.as_ref().unwrap();
+        assert_eq!(p0.rot_deg, -90.0);
+        assert_eq!(p0.hp, 140.0);
+        assert_eq!(p0.hunger, 125.0);
+        assert_eq!(p0.sanity, 180.0);
+        assert_eq!(p0.temperature, 31.5);
+        assert_eq!(p0.moisture, 0.25);
+        assert_eq!(p0.vis_radius, 18.0);
+        assert_eq!(p0.equip[0].as_ref().unwrap().prefab, "spear");
+        assert_eq!(p0.equip[1].as_ref().unwrap().prefab, "footballhat");
+        assert_eq!(f0.entities.len(), 1);
+        assert_eq!(f0.entities[0].prefab, "spider");
+        assert_ne!(f0.entities[0].flags & entity_flags::TARGETING, 0);
+        assert_ne!(f0.entities[0].flags & entity_flags::ATTACKING, 0);
+        assert_eq!(f0.events.len(), 1);
+
+        let f1 = reader.frame_by_index(1).unwrap();
+        assert!(!f1.player.as_ref().unwrap().in_light);
+        assert_ne!(f1.entities[0].flags & entity_flags::DEAD, 0);
+
+        // P2 #5: Shard transition (surface -> caves) MUST preserve earlier frames' surface
+        // terrain in static_world and apply caves terrain via TileDeltas on post-transition frames!
+        let surf_tiles = serde_json::to_string(&vec![6u16; 16]).unwrap();
+        let cave_tiles = serde_json::to_string(&vec![13u16; 16]).unwrap();
+        let shard_jsonl = format!(
+            concat!(
+                "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":-8.0,\"origin_z\":-8.0,\"tiles\":{surf},\"shard\":\"surface\",\"world_id\":\"w-surf\"}}\n",
+                "{{\"sim_t\":0.0,\"tick\":0,\"p\":{{\"x\":0.0,\"z\":0.0,\"hp\":150.0}}}}\n",
+                "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":-8.0,\"origin_z\":-8.0,\"tiles\":{cave},\"shard\":\"caves\",\"world_id\":\"w-cave\"}}\n",
+                "{{\"sim_t\":0.1,\"tick\":1,\"p\":{{\"x\":0.0,\"z\":0.0,\"hp\":150.0}}}}\n"
+            ),
+            surf = surf_tiles,
+            cave = cave_tiles,
+        );
+        let mut s_reader = import_legacy_str(&shard_jsonl, "shard_trip").unwrap();
+        assert_eq!(s_reader.meta().shard, ReplayShard::Surface);
+        assert_eq!(s_reader.static_world().tiles, vec![6u16; 16]);
+        // Before transition (tick 0): zero overrides -> original surface tile 6!
+        assert!(s_reader.tile_overrides_at(0).unwrap().is_empty());
+        // After transition (tick 1): all 16 cells overridden to caves tile 13 + StateChange event!
+        let ov1 = s_reader.tile_overrides_at(1).unwrap();
+        assert_eq!(ov1.len(), 16);
+        assert!(ov1.iter().all(|td| td.new_tile == 13));
+        assert!(s_reader
+            .frame_at(1)
+            .unwrap()
+            .events
+            .iter()
+            .any(|e| e.kind == EventKind::StateChange && e.detail.contains("caves")));
+        // Rewind to tick 0 still yields surface terrain!
+        assert!(s_reader.tile_overrides_at(0).unwrap().is_empty());
+
+        // P2 #3: Shard transition whose patch origin MOVES ((0, 0) -> (200, -120)) MUST NOT
+        // corrupt base tiles via index copy; instead it preserves both terrain_segments cleanly!
+        let moved_jsonl = format!(
+            concat!(
+                "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":0.0,\"origin_z\":0.0,\"tiles\":{surf},\"shard\":\"surface\",\"world_id\":\"w-surf\"}}\n",
+                "{{\"sim_t\":0.0,\"tick\":0,\"p\":{{\"x\":8.0,\"z\":8.0,\"hp\":150.0}}}}\n",
+                "{{\"type\":\"static_world\",\"width\":4,\"height\":4,\"tile_scale\":4.0,\"origin_x\":200.0,\"origin_z\":-120.0,\"tiles\":{cave},\"shard\":\"caves\",\"world_id\":\"w-cave\"}}\n",
+                "{{\"sim_t\":0.1,\"tick\":5,\"p\":{{\"x\":208.0,\"z\":-112.0,\"hp\":150.0}}}}\n"
+            ),
+            surf = surf_tiles,
+            cave = cave_tiles,
+        );
+        let mut m_reader = import_legacy_str(&moved_jsonl, "moved_origin").unwrap();
+        assert_eq!(m_reader.static_world().tiles, vec![6u16; 16]);
+        assert!(m_reader.tile_overrides_at(5).unwrap().is_empty(), "moved origin must not copy tiles by index onto base grid");
+        assert_eq!(m_reader.meta().terrain_segments.len(), 2);
+        let seg0 = m_reader.meta().terrain_segment_at(0).unwrap();
+        assert_eq!((seg0.start_tick, seg0.shard, seg0.origin_x, seg0.origin_z), (0, ReplayShard::Surface, Some(0.0), Some(0.0)));
+        assert_eq!(seg0.tiles, vec![6u16; 16]);
+        let seg5 = m_reader.meta().terrain_segment_at(5).unwrap();
+        assert_eq!((seg5.start_tick, seg5.shard, seg5.origin_x, seg5.origin_z), (5, ReplayShard::Caves, Some(200.0), Some(-120.0)));
+        assert_eq!(seg5.tiles, vec![13u16; 16]);
     }
 }

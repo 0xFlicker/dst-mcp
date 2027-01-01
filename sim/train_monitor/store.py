@@ -11,10 +11,12 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import struct
 import threading
 import time
 from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import unquote, urlparse
+import zlib
 
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
 
@@ -215,8 +217,83 @@ def _safe_rel_path(rel_path: str) -> Path:
     return p
 
 
+TELEMETRY_SUFFIXES = (".rl.jsonl.zst", ".rl.jsonl.gz", ".rl.jsonl")
+_DSTRPL_MAGIC = b"DSTRPL01"
+_DSTRPL_HEADER_SIZE = 64
+_DSTRPL_MAX_META_BYTES = 32 * 1024 * 1024
+
+
+def is_telemetry_filename(name: str) -> bool:
+    return any(name.endswith(sfx) for sfx in TELEMETRY_SUFFIXES)
+
+
+def _is_safe_sidecar_filename(name: str) -> bool:
+    if not name or "/" in name or "\\" in name or ":" in name or ".." in name or name in (".", ".."):
+        return False
+    return Path(name).name == name and is_telemetry_filename(name)
+
+
+def telemetry_suffix_of(path: Path | str) -> str:
+    name = path.name if isinstance(path, Path) else str(path)
+    for sfx in TELEMETRY_SUFFIXES:
+        if name.endswith(sfx):
+            return sfx
+    raise ValueError(f"not a telemetry sidecar filename: {name!r}")
+
+
+def read_dstreplay_telemetry_sidecar(replay_path: Path) -> str | None:
+    """Safely extract `meta.telemetry_sidecar` from a canonical `DSTRPL01` v2 header without external deps."""
+    try:
+        with replay_path.open("rb") as f:
+            hdr = f.read(_DSTRPL_HEADER_SIZE)
+            if len(hdr) < _DSTRPL_HEADER_SIZE or hdr[:8] != _DSTRPL_MAGIC:
+                return None
+            version = struct.unpack_from("<H", hdr, 8)[0]
+            if version != 2:
+                return None
+            meta_offset = struct.unpack_from("<Q", hdr, 56)[0]
+            f.seek(0, os.SEEK_END)
+            file_len = f.tell()
+            if meta_offset < _DSTRPL_HEADER_SIZE or meta_offset + 8 > file_len:
+                return None
+            f.seek(meta_offset)
+            meta_len, meta_crc = struct.unpack("<II", f.read(8))
+            if meta_len == 0 or meta_len > _DSTRPL_MAX_META_BYTES or meta_offset + 8 + meta_len > file_len:
+                return None
+            meta_bytes = f.read(meta_len)
+            if len(meta_bytes) != meta_len or (zlib.crc32(meta_bytes) & 0xFFFFFFFF) != meta_crc:
+                return None
+        meta = json.loads(meta_bytes.decode("utf-8"))
+        if not isinstance(meta, dict):
+            return None
+        sidecar = meta.get("telemetry_sidecar")
+        if isinstance(sidecar, str) and _is_safe_sidecar_filename(sidecar):
+            return sidecar
+    except (OSError, ValueError, struct.error, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return None
+
+
+def find_telemetry_sidecar(replay_path: Path) -> Path | None:
+    """Return the highest-priority existing telemetry sidecar beside a `.dstreplay` file.
+
+    Honors a validated `meta.telemetry_sidecar` (including content-hashed `<stem>.<hash8>.rl.jsonl.zst`
+    emitted by `dst-viewer convert`) before falling back to `<stem>.rl.jsonl[.zst|.gz]`.
+    """
+    meta_sidecar = read_dstreplay_telemetry_sidecar(replay_path)
+    if meta_sidecar is not None:
+        cand = replay_path.parent / meta_sidecar
+        if not cand.is_symlink() and cand.is_file():
+            return cand
+    for sfx in TELEMETRY_SUFFIXES:
+        cand = replay_path.with_suffix(sfx)
+        if not cand.is_symlink() and cand.is_file():
+            return cand
+    return None
+
+
 def _validate_upload_artifact_path(rel_path: str, *, allow_hub_namespaces: bool = False) -> Path:
-    """Allow caller artifact uploads ONLY inside checkpoints/*.pt or replays/**.{dstreplay,rl.jsonl}.
+    """Allow caller artifact uploads ONLY inside checkpoints/*.pt or replays/**.{dstreplay,rl.jsonl[.zst|.gz]}.
 
     Hub-owned namespaces (`checkpoints/registered/*` and `replays/_generated/*`) are blocked for remote uploads.
     """
@@ -233,9 +310,9 @@ def _validate_upload_artifact_path(rel_path: str, *, allow_hub_namespaces: bool 
     if top == "replays":
         if not allow_hub_namespaces and p.parts[1] == "_generated":
             raise ValueError(f"replays/_generated/ is reserved for hub-owned replay workers: {rel_path!r}")
-        if p.name.endswith(".dstreplay") or p.name.endswith(".rl.jsonl"):
+        if p.name.endswith(".dstreplay") or is_telemetry_filename(p.name):
             return p
-        raise ValueError(f"replay uploads must end with .dstreplay or .rl.jsonl: {rel_path!r}")
+        raise ValueError(f"replay uploads must end with .dstreplay or .rl.jsonl[.zst|.gz]: {rel_path!r}")
     raise ValueError(f"unsupported upload namespace {top!r} (allowed: checkpoints, replays)")
 
 
@@ -1321,7 +1398,8 @@ class MonitorStore:
         metadata: Mapping[str, Any],
     ) -> dict[str, Any]:
         idx_path = art / "monitor" / "replays_index.jsonl"
-        sidecar = rel_path.with_suffix(".rl.jsonl")
+        found_sidecar = find_telemetry_sidecar(art / rel_path)
+        telemetry_relpath = found_sidecar.relative_to(art).as_posix() if found_sidecar is not None else None
         stem = rel_path.stem
         scenario = metadata.get("scenario")
         seed = metadata.get("seed")
@@ -1333,7 +1411,7 @@ class MonitorStore:
             "id": f"{run_id}:{rel_path.as_posix()}",
             "run_id": run_id,
             "rel_path": rel_path.as_posix(),
-            "telemetry_relpath": sidecar.as_posix() if (art / sidecar).is_file() else None,
+            "telemetry_relpath": telemetry_relpath,
             "filename": rel_path.name,
             "scenario": str(scenario or stem),
             "seed": int(seed) if seed is not None else None,

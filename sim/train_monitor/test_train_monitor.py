@@ -454,11 +454,32 @@ class TrainMonitorTests(unittest.TestCase):
                         "x-content-type-options": "nosniff",
                     },
                 )
-                with patch("httpx.AsyncClient.request", return_value=fake_upstream):
+                with patch("httpx.AsyncClient.request", return_value=fake_upstream) as mock_req:
                     vr = uc.get("/viewer", headers={"Host": "wsl-cuda-host:8780"})
                     self.assertEqual(vr.status_code, 200)
                     self.assertEqual(vr.headers.get("content-security-policy"), "default-src 'self'")
                     self.assertEqual(vr.headers.get("x-content-type-options"), "nosniff")
+
+                    # Proxied /viewer/cinematic and /viewer/assets/anim_sheets/... forward cleanly.
+                    vc = uc.get("/viewer/cinematic?replay=demo.dstreplay", headers={"Host": "wsl-cuda-host:8780"})
+                    self.assertEqual(vc.status_code, 200)
+                    self.assertTrue(
+                        mock_req.call_args.args[1].endswith("/cinematic?replay=demo.dstreplay"),
+                        f"unexpected upstream url: {mock_req.call_args.args[1]}",
+                    )
+
+                    va = uc.get("/viewer/assets/anim_sheets/index.json", headers={"Host": "wsl-cuda-host:8780"})
+                    self.assertEqual(va.status_code, 200)
+                    self.assertTrue(
+                        mock_req.call_args.args[1].endswith("/assets/anim_sheets/index.json"),
+                        f"unexpected upstream url: {mock_req.call_args.args[1]}",
+                    )
+
+                    # Traversal under /viewer/{path} is rejected with 403.
+                    self.assertEqual(
+                        uc.get("/viewer/assets/%2e%2e/secret.txt", headers={"Host": "wsl-cuda-host:8780"}).status_code,
+                        403,
+                    )
         finally:
             job_mgr.shutdown()
             viewer_mgr.stop()
@@ -810,6 +831,49 @@ class TrainMonitorTests(unittest.TestCase):
         src = self.store.resolve_replay_file(rid, "replays/run/s-1.dstreplay")
         name1 = vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")
         self.assertEqual((vm.stage_dir / name1).read_bytes(), b"DSTRPL01_V1")
+        # Compact .rl.jsonl.zst and .rl.jsonl.gz sidecars are accepted in uploads, indexing, and staging!
+        self.store.store_artifact(rid, "replays/run/s-2.rl.jsonl.zst", b"\x28\xb5\x2f\xfdFAKEZST")
+        self.store.store_artifact(rid, "replays/run/s-2.dstreplay", b"DSTRPL01_ZST")
+        self.store.store_artifact(rid, "replays/run/s-3.rl.jsonl.gz", b"\x1f\x8bFAKEGZ")
+        self.store.store_artifact(rid, "replays/run/s-3.dstreplay", b"DSTRPL01_GZ")
+        replays_by_rel = {r["rel_path"]: r for r in self.store.list_replays(rid)}
+        self.assertEqual(replays_by_rel["replays/run/s-2.dstreplay"]["telemetry_relpath"], "replays/run/s-2.rl.jsonl.zst")
+        self.assertEqual(replays_by_rel["replays/run/s-3.dstreplay"]["telemetry_relpath"], "replays/run/s-3.rl.jsonl.gz")
+        src_zst = self.store.resolve_replay_file(rid, "replays/run/s-2.dstreplay")
+        name_zst = vm._stage_file_pair(src_zst, rid, "replays/run/s-2.dstreplay")
+        self.assertTrue((vm.stage_dir / Path(name_zst).with_suffix(".rl.jsonl.zst")).is_file())
+        src_gz = self.store.resolve_replay_file(rid, "replays/run/s-3.dstreplay")
+        name_gz = vm._stage_file_pair(src_gz, rid, "replays/run/s-3.dstreplay")
+        self.assertTrue((vm.stage_dir / Path(name_gz).with_suffix(".rl.jsonl.gz")).is_file())
+        # P2 #4: Real dst-viewer convert output with content-hashed `<stem>.<hash8>.rl.jsonl.zst`
+        # sidecar referenced in DSTRPL01 v2 metadata is discovered, indexed, and staged cleanly!
+        viewer_bin = Path(__file__).resolve().parents[2] / "sim" / "dst-rust-sim" / "target" / "release" / "dst-viewer"
+        if viewer_bin.is_file():
+            conv_dir = self.root / "conv_e2e"
+            conv_dir.mkdir()
+            trace_in = conv_dir / "live.jsonl"
+            trace_in.write_text(
+                json.dumps({
+                    "req": {"sim_t": 0.0, "tick": 0, "p": {"x": 0.0, "z": 0.0, "hp": 150.0}},
+                    "resp": {"move": 1, "verb": 2, "value": 0.5, "move_probs": [0, 1, 0, 0, 0, 0, 0, 0, 0], "verb_probs": [0, 0, 1, 0, 0, 0, 0, 0, 0]},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            conv_rpl = conv_dir / "converted-1.dstreplay"
+            proc = subprocess.run([str(viewer_bin), "convert", "--in", str(trace_in), "--out", str(conv_rpl)], capture_output=True, text=True, check=False)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            hashed_sidecars = list(conv_dir.glob("converted-1.*.rl.jsonl.zst"))
+            self.assertEqual(len(hashed_sidecars), 1)
+            hsc = hashed_sidecars[0]
+            self.store.store_artifact(rid, f"replays/conv/{hsc.name}", hsc.read_bytes())
+            self.store.store_artifact(rid, "replays/conv/converted-1.dstreplay", conv_rpl.read_bytes())
+            conv_idx = {r["rel_path"]: r for r in self.store.list_replays(rid)}
+            self.assertEqual(conv_idx["replays/conv/converted-1.dstreplay"]["telemetry_relpath"], f"replays/conv/{hsc.name}")
+            src_conv = self.store.resolve_replay_file(rid, "replays/conv/converted-1.dstreplay")
+            staged_conv = vm._stage_file_pair(src_conv, rid, "replays/conv/converted-1.dstreplay")
+            staged_sc = vm.stage_dir / Path(staged_conv).with_suffix(".rl.jsonl.zst")
+            self.assertTrue(staged_sc.is_file())
+            self.assertEqual(staged_sc.read_bytes(), hsc.read_bytes())
         # Atomically replace replay bytes -> staging name updates and serves new bytes.
         self.store.store_artifact(rid, "replays/run/s-1.dstreplay", b"DSTRPL01_V2")
         name2 = vm._stage_file_pair(src, rid, "replays/run/s-1.dstreplay")

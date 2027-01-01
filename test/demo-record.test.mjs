@@ -1919,3 +1919,140 @@ TEST_ADAPTER_0240_OK = true
   lua.lua_getglobal(L, to_luastring('TEST_ADAPTER_0240_OK'));
   assert.equal(lua.lua_toboolean(L, -1), true);
 });
+
+test('recorder emits static_world tile patch on start/shard change and enriches client vitals', t => {
+  if (!['darwin', 'win32'].includes(process.platform) && !process.env.DST_GAME_DIR) {
+    t.skip('Local integration requires installed DST; set DST_GAME_DIR to its Steam installation directory');
+    return;
+  }
+  const contents = ['darwin', 'win32'].includes(process.platform)
+    ? gameContents()
+    : process.env.DST_GAME_DIR;
+  const archive = join(contents, 'data/databundles/scripts.zip');
+  if (!existsSync(archive)) {
+    assert.equal(process.env.DST_GAME_DIR, undefined, `Missing DST scripts.zip: ${archive}`);
+    t.skip('Local integration requires installed DST; set DST_GAME_DIR to its Steam installation directory');
+    return;
+  }
+  const entries = unzipSync(readFileSync(archive), {
+    filter: entry => entry.name === 'scripts/json.lua',
+  });
+  const jsonSource = Buffer.from(entries['scripts/json.lua']).toString('utf8');
+
+  const luaHarness = `
+_G.loadstring = load
+local jsonenv = {_G = _G, require = require, module = function() end}
+assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
+
+local clock, demo_task = 10, nil
+local batches = {}
+local is_cave = false
+local fog_reads = 0
+local player_ent = {
+  GUID = 1001, prefab = "wilson",
+  IsValid = function() return true end,
+  Transform = {GetWorldPosition = function() return 16, 0, -24 end, GetRotation = function() return 135 end},
+  GetTemperature = function() return 28.4 end,
+  GetMoisture = function() return 30 end,
+  GetMaxMoisture = function() return 100 end,
+  components = {playervision = {HasNightVision = function() return true end}},
+  player_classified = {
+    MapExplorer = {
+      -- Only tiles with tile-x >= 0 are explored (wx >= 0); wx < 0 is under fog!
+      IsTileSeeable = function(_, tx, ty) return tx >= 0 end,
+    },
+  },
+}
+local G = {
+  pcall = pcall, pairs = pairs, type = type, tostring = tostring, tonumber = tonumber,
+  math = math, table = table, json = jsonenv, APP_VERSION = "768999",
+  -- Distant illuminated unexplored cell (wx < -24, dist > 40u from px=16): CanEntitySeePoint returns true,
+  -- but range-gating MUST prevent disclosing unexplored tiles beyond 34u!
+  CanEntitySeePoint = function(_, wx, _, wz) return wx < -24 end,
+  ThePlayer = player_ent,
+  TheNet = {GetSessionIdentifier = function() return is_cave and "cave-s1" or "surf-s1" end},
+  TheWorld = {
+    HasTag = function(_, tag) return tag == "cave" and is_cave end,
+    Map = {
+      GetTileCoordsAtPoint = function(_, wx, _, wz)
+        return math.floor(wx / 4), math.floor(wz / 4)
+      end,
+      GetTileAtPoint = function(_, wx, _, wz)
+        if wx < 0 then fog_reads = fog_reads + 1; return 6 else return 7 end
+      end,
+    },
+  },
+  TheGlobalInstance = {
+    DoStaticPeriodicTask = function(_, _, fn)
+      demo_task = fn
+      return {Cancel = function() demo_task = nil end}
+    end,
+  },
+  TheSim = {
+    QueryServer = function(_, _, cb, _, payload)
+      batches[#batches + 1] = payload
+      if cb then cb('{"ok":true}', true, 200) end
+    end,
+  },
+}
+local env = {GLOBAL = G}
+assert(load(RECORDER_SOURCE, "@mod/scripts/dst_mcp/recorder.lua", "t", env))()
+local demo_rec = {active = false, buffer = {}, rpcs = {}, ghost_frames = 0, seq = 0}
+local function r2(v) if type(v) ~= "number" then return nil end return math.floor(v * 100 + 0.5) / 100 end
+local function build_frame(lc, rpcs, seq)
+  return {seq = seq, sim_t = r2(clock), lc = lc, p = {x = 16, z = -24, rot = 135, hp = 140, hun = 130, san = 190, lit = true, hands = "spear", hands_pct = 0.75}, rpcs = rpcs}
+end
+env.DST_MCP_Recorder(demo_rec, {}, "sess-1", function() return clock end, r2, function() return "in_game" end, function() end, build_frame, function(e) error(e) end, {})
+demo_rec.sync({active = true, run_id = "static-world-test", source = "human", hz = 20, schema = "arena"})
+demo_task()
+clock = clock + 0.05
+demo_task()
+is_cave = true
+clock = clock + 0.05
+demo_task()
+demo_rec.sync({active = false})
+TEST_SW_BATCHES = batches
+TEST_FOG_READS = fog_reads
+`;
+  const state = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(state);
+  try {
+    lua.lua_pushstring(state, to_luastring(jsonSource));
+    lua.lua_setglobal(state, to_luastring('DST_JSON_SOURCE'));
+    lua.lua_pushstring(state, to_luastring(readFileSync(join(project, 'mod/scripts/dst_mcp/recorder.lua'), 'utf8')));
+    lua.lua_setglobal(state, to_luastring('RECORDER_SOURCE'));
+    const status = lauxlib.luaL_dostring(state, to_luastring(luaHarness));
+    assert.equal(status, lua.LUA_OK, status === lua.LUA_OK ? undefined : to_jsstring(lua.lua_tolstring(state, -1)));
+    lua.lua_getglobal(state, to_luastring('TEST_FOG_READS'));
+    assert.equal(lua.lua_tonumber(state, -1), 0, 'must never call GetTileAtPoint on unexplored tiles under fog');
+    lua.lua_pop(state, 1);
+    lua.lua_getglobal(state, to_luastring('TEST_SW_BATCHES'));
+    lua.lua_rawgeti(state, -1, 1);
+    const batch = JSON.parse(to_jsstring(lua.lua_tolstring(state, -1)));
+    // Expected frames: [static_world(surface), frame1, frame2, static_world(caves), frame3]
+    assert.equal(batch.frames.length, 5);
+    assert.equal(batch.frames[0].type, 'static_world');
+    assert.equal(batch.frames[0].width, 48);
+    assert.equal(batch.frames[0].height, 48);
+    assert.equal(batch.frames[0].tiles.length, 2304);
+    // Patch centered at wx=16 spans [-80, +112]: left columns (wx < 0) are unexplored (0), right columns (wx >= 0) are explored (7).
+    const zeros = batch.frames[0].tiles.filter(tid => tid === 0).length;
+    const sevens = batch.frames[0].tiles.filter(tid => tid === 7).length;
+    assert.equal(zeros, 20 * 48, 'unexplored columns must be masked to 0');
+    assert.equal(sevens, 28 * 48, 'explored columns must retain ground tile ID');
+    assert.equal(batch.frames[0].shard, 'surface');
+    assert.equal(batch.frames[0].dst_build, '768999');
+    assert.equal(batch.frames[0].world_id, 'surf-s1');
+    assert.equal(batch.frames[1].p.rot_deg, 135);
+    assert.equal(batch.frames[1].p.temp, 28.4);
+    assert.equal(batch.frames[1].p.moisture, 0.3);
+    assert.equal(batch.frames[1].p.in_light, true);
+    assert.equal(batch.frames[1].p.vis_radius, 34);
+    assert.equal(batch.frames[1].p.equip.hands.prefab, 'spear');
+    assert.equal(batch.frames[3].type, 'static_world');
+    assert.equal(batch.frames[3].shard, 'caves');
+    assert.equal(batch.frames[3].world_id, 'cave-s1');
+  } finally {
+    lua.lua_close(state);
+  }
+});

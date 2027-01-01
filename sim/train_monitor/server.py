@@ -702,6 +702,14 @@ def create_ui_app(
     async def viewer_root(request: Request) -> Response:
         return await _proxy_to_viewer(request, "/")
 
+    @app.api_route("/viewer/{path:path}", methods=["GET", "HEAD", "POST"])
+    async def viewer_subpath_proxy(request: Request, path: str) -> Response:
+        parts = [p for p in path.split("/") if p]
+        if any(p == ".." for p in parts):
+            raise HTTPException(status_code=403, detail="invalid viewer path")
+        upstream_path = "/" + path.lstrip("/")
+        return await _proxy_to_viewer(request, upstream_path)
+
     @app.api_route("/api/{path:path}", methods=["GET", "HEAD", "POST"])
     async def viewer_api_proxy(request: Request, path: str) -> Response:
         return await _proxy_to_viewer(request, f"/api/{path}")

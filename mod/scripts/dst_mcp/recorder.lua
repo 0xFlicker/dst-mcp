@@ -99,6 +99,167 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
             if not success or code ~= 200 then failed("upload HTTP " .. tostring(code)) end
         end, "POST", payload)
     end
+    local function is_tile_explored_or_visible(player, map, px, pz, wx, wz, max_sight_r)
+        local has_minimap_api = false
+        if type(player.CanSeePointOnMiniMap) == "function" then
+            has_minimap_api = true
+            local ok, seen = pcall(player.CanSeePointOnMiniMap, player, wx, 0, wz)
+            if ok and seen == true then return true end
+        end
+        local pc = player.player_classified
+        local me = pc and pc.MapExplorer
+        if me and type(me.IsTileSeeable) == "function" and type(map.GetTileCoordsAtPoint) == "function" then
+            has_minimap_api = true
+            local ok_c, tx, ty = pcall(map.GetTileCoordsAtPoint, map, wx, 0, wz)
+            if ok_c and type(tx) == "number" and type(ty) == "number" then
+                local ok_s, seeable = pcall(me.IsTileSeeable, me, tx, ty)
+                if ok_s and seeable == true then return true end
+            end
+        end
+        -- Strictly range-gate CanEntitySeePoint so distant illuminated tiles under fog
+        -- are never disclosed beyond direct client sight range (and never override
+        -- an authoritative minimap/MapExplorer false beyond direct sight).
+        local dx, dz = wx - px, wz - pz
+        local r = math.min(max_sight_r or 24, 34)
+        if dx * dx + dz * dz <= r * r and type(G.CanEntitySeePoint) == "function" then
+            local ok_v, vis = pcall(G.CanEntitySeePoint, player, wx, 0, wz)
+            if ok_v and vis == true then return true end
+        end
+        if has_minimap_api then return false end
+        return false
+    end
+
+    local function read_static_world_frame(player)
+        if not (player and player:IsValid() and player.Transform) then return nil end
+        local world = G.TheWorld
+        local map = world and world.Map
+        if not (map and type(map.GetTileAtPoint) == "function") then return nil end
+        local shard = "surface"
+        if world.HasTag then
+            local ok_c, is_cave = pcall(world.HasTag, world, "cave")
+            if ok_c and is_cave then shard = "caves" end
+        end
+        local world_id = nil
+        if G.TheNet and type(G.TheNet.GetSessionIdentifier) == "function" then
+            local ok_id, sid = pcall(G.TheNet.GetSessionIdentifier, G.TheNet)
+            if ok_id and type(sid) == "string" and #sid > 0 then world_id = sid end
+        end
+        if demo_rec.static_world_shard == shard and demo_rec.static_world_world == world_id then
+            return nil
+        end
+        local ok_pos, px, _, pz = pcall(player.Transform.GetWorldPosition, player.Transform)
+        if not (ok_pos and type(px) == "number" and type(pz) == "number") then return nil end
+        local max_sight_r = 24
+        local pv = player.components and player.components.playervision
+        if pv and type(pv.HasNightVision) == "function" then
+            local ok_nv, nv = pcall(pv.HasNightVision, pv)
+            if ok_nv and nv then max_sight_r = 34 end
+        end
+        local w, h, ts = 48, 48, 4
+        local cx = math.floor(px / ts + 0.5) * ts
+        local cz = math.floor(pz / ts + 0.5) * ts
+        local origin_x = cx - (w / 2) * ts
+        local origin_z = cz - (h / 2) * ts
+        local tiles = {}
+        for ty = 0, h - 1 do
+            local wz = origin_z + (ty + 0.5) * ts
+            for tx = 0, w - 1 do
+                local wx = origin_x + (tx + 0.5) * ts
+                if is_tile_explored_or_visible(player, map, px, pz, wx, wz, max_sight_r) then
+                    local ok_t, tid = pcall(map.GetTileAtPoint, map, wx, 0, wz)
+                    tiles[#tiles + 1] = (ok_t and type(tid) == "number") and math.floor(tid) or 1
+                else
+                    tiles[#tiles + 1] = 0
+                end
+            end
+        end
+        demo_rec.static_world_shard = shard
+        demo_rec.static_world_world = world_id
+        local dst_build = G.APP_VERSION ~= nil and tostring(G.APP_VERSION) or nil
+        return {
+            type = "static_world",
+            width = w,
+            height = h,
+            tile_scale = ts,
+            origin_x = r2(origin_x),
+            origin_z = r2(origin_z),
+            tiles = tiles,
+            shard = shard,
+            dst_build = dst_build,
+            world_id = world_id,
+            sim_t = r2(now()),
+        }
+    end
+
+    local function enrich_player_vitals(player, p)
+        if not (player and player:IsValid() and type(p) == "table") then return end
+        if p.rot_deg == nil then
+            if p.rot ~= nil then
+                p.rot_deg = p.rot
+            elseif player.Transform and type(player.Transform.GetRotation) == "function" then
+                local ok_r, rot = pcall(player.Transform.GetRotation, player.Transform)
+                if ok_r and type(rot) == "number" then p.rot_deg = r2(rot) end
+            end
+        end
+        if p.temp == nil and type(player.GetTemperature) == "function" then
+            local ok_t, temp = pcall(player.GetTemperature, player)
+            if ok_t and type(temp) == "number" then p.temp = r2(temp) end
+        end
+        if p.moisture == nil then
+            local wet = nil
+            if type(player.GetMoisture) == "function" and type(player.GetMaxMoisture) == "function" then
+                local ok_m, cur = pcall(player.GetMoisture, player)
+                local ok_mx, mx = pcall(player.GetMaxMoisture, player)
+                if ok_m and ok_mx and type(cur) == "number" and type(mx) == "number" and mx > 0 then
+                    wet = cur / mx
+                end
+            elseif player.replica and player.replica.moisture then
+                local mr = player.replica.moisture
+                if type(mr.GetMoisturePercent) == "function" then
+                    local ok_mp, mp = pcall(mr.GetMoisturePercent, mr)
+                    if ok_mp and type(mp) == "number" then wet = mp end
+                elseif type(mr.GetMoisture) == "function" and type(mr.GetMaxMoisture) == "function" then
+                    local ok_m, cur = pcall(mr.GetMoisture, mr)
+                    local ok_mx, mx = pcall(mr.GetMaxMoisture, mr)
+                    if ok_m and ok_mx and type(cur) == "number" and type(mx) == "number" and mx > 0 then
+                        wet = cur / mx
+                    end
+                end
+            end
+            if type(wet) == "number" then
+                if wet < 0 then wet = 0 elseif wet > 1 then wet = 1 end
+                p.moisture = r2(wet)
+            end
+        end
+        if p.in_light == nil and p.lit ~= nil then
+            p.in_light = p.lit == true
+        end
+        if p.vis_radius == nil then
+            if type(p.vis_r) == "number" then
+                p.vis_radius = p.vis_r
+            else
+                local pv = player.components and player.components.playervision
+                local has_nv = false
+                if pv and type(pv.HasNightVision) == "function" then
+                    local ok_nv, nv = pcall(pv.HasNightVision, pv)
+                    if ok_nv and nv then has_nv = true end
+                end
+                if has_nv then
+                    p.vis_radius = 34
+                elseif p.in_light ~= nil then
+                    p.vis_radius = p.in_light and 18 or 12
+                end
+            end
+        end
+        if p.equip == nil and (p.hands ~= nil or p.head ~= nil or p.body ~= nil) then
+            p.equip = {
+                hands = p.hands ~= nil and {prefab = p.hands, pct = p.hands_pct} or nil,
+                head = p.head ~= nil and {prefab = p.head, pct = p.head_pct} or nil,
+                body = p.body ~= nil and {prefab = p.body, pct = p.body_pct} or nil,
+            }
+        end
+    end
+
     local function capture_frame()
         if not demo_rec.active then return end
         local lc = lifecycle()
@@ -136,6 +297,13 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
             frame = build_arena_frame(lc, rpcs, demo_rec.seq)
         end
         if not frame then return end
+        local sw_frame = read_static_world_frame(G.ThePlayer)
+        if sw_frame ~= nil then
+            demo_rec.buffer[#demo_rec.buffer + 1] = sw_frame
+        end
+        if type(frame.p) == "table" then
+            enrich_player_vitals(G.ThePlayer, frame.p)
+        end
         local beard_data = read_beard_summary(G.ThePlayer)
         if beard_data ~= nil then
             frame.beard = beard_data
@@ -167,6 +335,8 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
             demo_rec.run_id = nil
             demo_rec.schema = "arena"
             demo_rec.rpcs = {}
+            demo_rec.static_world_shard = nil
+            demo_rec.static_world_world = nil
             return
         end
         local changed = (not demo_rec.active) or (demo_rec.run_id ~= cfg.run_id) or (demo_rec.hz ~= want_hz) or (demo_rec.schema ~= want_schema)
@@ -182,6 +352,8 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
             demo_rec.ghost_frames = 0
             demo_rec.buffer = {}
             demo_rec.rpcs = {}
+            demo_rec.static_world_shard = nil
+            demo_rec.static_world_world = nil
             install_rpc_hook()
             if demo_rec.task then demo_rec.task:Cancel(); demo_rec.task = nil end
             if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then

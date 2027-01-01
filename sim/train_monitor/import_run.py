@@ -14,7 +14,7 @@ from typing import Any
 
 from .lineage import capture_dataset_digests, classify_stage
 from .reporter import _post_binary, _post_json
-from .store import MonitorStore
+from .store import MonitorStore, find_telemetry_sidecar, telemetry_suffix_of
 
 
 def _read_metrics(run_dir: Path) -> list[dict[str, Any]]:
@@ -172,8 +172,8 @@ def _discover_replays(run_dir: Path, extra_replays_dir: Path | None) -> list[tup
             if dest_rel in seen_dests:
                 raise ValueError(f"replay destination collision during backfill: {dest_rel}")
             seen_dests.add(dest_rel)
-            sidecar = rp.with_suffix(".rl.jsonl")
-            discovered.append((dest_rel, rp, sidecar if sidecar.is_file() else None))
+            sidecar = find_telemetry_sidecar(rp)
+            discovered.append((dest_rel, rp, sidecar))
     return discovered
 
 
@@ -266,7 +266,7 @@ def import_run_local(
     replays = _discover_replays(run_dir, replays_dir)
     for dest_rel, rp, sidecar in replays:
         if sidecar is not None:
-            sc_rel = str(Path(dest_rel).with_suffix(".rl.jsonl").as_posix())
+            sc_rel = str(Path(dest_rel).with_name(sidecar.name).as_posix())
             store.store_artifact(run_id, sc_rel, sidecar.read_bytes())
         store.store_artifact(run_id, dest_rel, rp.read_bytes(), metadata={"reason": "imported"})
 
@@ -361,7 +361,7 @@ def import_run_remote(
     meta_b64 = base64.b64encode(json.dumps({"reason": "imported"}).encode()).decode("ascii")
     for dest_rel, rp, sidecar in replays:
         if sidecar is not None:
-            sc_rel = str(Path(dest_rel).with_suffix(".rl.jsonl").as_posix())
+            sc_rel = str(Path(dest_rel).with_name(sidecar.name).as_posix())
             _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, sidecar.read_bytes(),
                          extra_headers={"X-Artifact-Path": sc_rel})
         _post_binary(f"{base}/ingest/v1/runs/{run_id}/artifact", token, rp.read_bytes(),

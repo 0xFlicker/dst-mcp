@@ -17,7 +17,7 @@ from . import IDS, MASKS, OBS
 from .env import library_path, scenario_shard
 from .eval import client_tensors
 from .model import load_checkpoint, resolve_device
-from .replay_io import TELEMETRY_SCHEMA
+from .replay_io import TELEMETRY_SCHEMA, TELEMETRY_SUFFIXES, open_telemetry_text
 
 RELEASE = Path(__file__).resolve().parents[1] / "dst-rust-sim" / "target" / "release"
 
@@ -26,22 +26,25 @@ def verify_pair(path, result):
     # The Rust producer decodes every replay frame before publishing the pair.
     if result["steps"] <= 0:
         raise ValueError("recorder must produce at least one step")
-    sidecar = path.with_suffix(".rl.jsonl")
-    if Path(result["replay"]) != path or Path(result["telemetry"]) != sidecar:
+    allowed_sidecars = {path.with_suffix(sfx) for sfx in TELEMETRY_SUFFIXES}
+    sidecar = Path(result["telemetry"])
+    if Path(result["replay"]) != path or sidecar not in allowed_sidecars:
         raise ValueError("recorder returned unexpected output paths")
     with path.open("rb") as stream:
         if stream.read(8) != b"DSTRPL01":
             raise ValueError(f"invalid replay header in {path}")
-    with sidecar.open(encoding="utf-8") as stream:
+    with open_telemetry_text(sidecar) as stream:
         header = json.loads(stream.readline())
-        if header["type"] != "header" or header["schema"] != TELEMETRY_SCHEMA or header["version"] != 1:
+        if (header["type"] != "header" or header["schema"] != TELEMETRY_SCHEMA
+                or header.get("version") not in (1, 2)):
             raise ValueError(f"invalid telemetry header in {sidecar}")
+        row = None
         for step in range(result["steps"]):
             row = json.loads(stream.readline())
             if (row["type"], row["step"], row["tick"]) != ("step", step, step * 2):
                 raise ValueError(f"invalid telemetry sequence in {sidecar}")
-        if stream.read() or not math.isclose(row["policy"]["cum_reward"], result["return"],
-                                             rel_tol=1e-5, abs_tol=1e-4):
+        if stream.read() or row is None or not math.isclose(
+                row["policy"]["cum_reward"], result["return"], rel_tol=1e-5, abs_tol=1e-4):
             raise ValueError(f"inconsistent episode in {sidecar}")
 
 

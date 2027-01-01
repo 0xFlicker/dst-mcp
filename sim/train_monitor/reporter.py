@@ -26,6 +26,16 @@ from .lineage import (
     sha256_file,
 )
 
+TELEMETRY_SUFFIXES = (".rl.jsonl.zst", ".rl.jsonl.gz", ".rl.jsonl")
+
+
+def find_telemetry_sidecar(replay_path: Path) -> Path | None:
+    for sfx in TELEMETRY_SUFFIXES:
+        cand = replay_path.with_suffix(sfx)
+        if cand.is_file():
+            return cand
+    return None
+
 PERMANENT_HTTP_CODES = frozenset({400, 404, 413, 422})
 
 
@@ -857,32 +867,35 @@ class TrainingReporter:
                     scen, seed = tgt_rec["scenario"], int(tgt_rec["seed"])
                     recording = tgt_rec.get("recording")
                     rpath = out_replays / f"{scen}-{seed}.dstreplay"
-                    spath = out_replays / f"{scen}-{seed}.rl.jsonl"
                     vpath = out_replays / f"{scen}-{seed}.verified.json"
 
-                    def _has_verified_marker(rp: Path, sp: Path, vp: Path) -> bool:
+                    def _has_verified_marker(rp: Path, vp: Path) -> Path | None:
                         try:
-                            if not (rp.is_file() and sp.is_file() and vp.is_file()):
-                                return False
+                            sp = find_telemetry_sidecar(rp)
+                            if sp is None or not (rp.is_file() and sp.is_file() and vp.is_file()):
+                                return None
                             marker = json.loads(vp.read_text(encoding="utf-8"))
                             if not isinstance(marker, dict):
-                                return False
+                                return None
                             r_sha = sha256_file(rp, use_cache=False)
                             s_sha = sha256_file(sp, use_cache=False)
-                            return bool(
+                            if (
                                 r_sha and s_sha
                                 and marker.get("replay_sha256") == r_sha
                                 and marker.get("rl_sha256") == s_sha
                                 and marker.get("recording") == recording
-                            )
+                            ):
+                                return sp
+                            return None
                         except (OSError, json.JSONDecodeError, TypeError, ValueError):
-                            return False
+                            return None
 
                     fail_reason: str | None = None
                     # Reuse an existing pair ONLY when a previous rc==0 run wrote a digest-verified marker
                     # (so outputs from a failed record_replay verification can never be published on retry).
-                    if not _has_verified_marker(rpath, spath, vpath):
-                        for leftover in (rpath, spath, vpath):
+                    spath = _has_verified_marker(rpath, vpath)
+                    if spath is None:
+                        for leftover in (rpath, vpath, *(rpath.with_suffix(s) for s in TELEMETRY_SUFFIXES)):
                             if leftover.is_file():
                                 try:
                                     leftover.unlink()
@@ -913,9 +926,10 @@ class TrainingReporter:
                             fail_reason = f"record_replay error: {exc}"
                         if fail_reason is None:
                             try:
+                                spath = find_telemetry_sidecar(rpath)
                                 r_sha = sha256_file(rpath, use_cache=False) if rpath.is_file() else None
-                                s_sha = sha256_file(spath, use_cache=False) if spath.is_file() else None
-                                if not (r_sha and s_sha and rpath.stat().st_size >= 8 and spath.stat().st_size > 0):
+                                s_sha = sha256_file(spath, use_cache=False) if spath is not None else None
+                                if not (r_sha and s_sha and spath is not None and rpath.stat().st_size >= 8 and spath.stat().st_size > 0):
                                     fail_reason = f"record_replay missing valid output pair for {scen}-{seed}"
                                 else:
                                     tmp_v = vpath.with_suffix(".verified.json.tmp")
@@ -929,13 +943,13 @@ class TrainingReporter:
                                 fail_reason = f"verification marker write error: {exc}"
                         if fail_reason is not None:
                             # Clean unverified files produced by a failed recorder or marker failure immediately.
-                            for bad in (rpath, spath, vpath, vpath.with_suffix(".verified.json.tmp")):
+                            for bad in (rpath, vpath, vpath.with_suffix(".verified.json.tmp"), *(rpath.with_suffix(s) for s in TELEMETRY_SUFFIXES)):
                                 try:
                                     bad.unlink(missing_ok=True)
                                 except OSError:
                                     pass
 
-                    if fail_reason is None:
+                    if fail_reason is None and spath is not None:
                         meta = {
                             "scenario": scen, "seed": seed, "step": step,
                             "checkpoint": ckpt_snap.name, "checkpoint_sha256": ckpt_sha,

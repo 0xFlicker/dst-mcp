@@ -22,7 +22,12 @@ import httpx
 
 from . import DEFAULT_VIEWER_PORT
 from .lineage import sha256_file
-from .store import MonitorStore
+from .store import (
+    MonitorStore,
+    TELEMETRY_SUFFIXES,
+    find_telemetry_sidecar,
+    telemetry_suffix_of,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VIEWER_BIN = REPO_ROOT / "sim" / "dst-rust-sim" / "target" / "release" / "dst-viewer"
@@ -63,8 +68,8 @@ def _is_valid_replay_pair(replay_path: Path) -> bool:
                 return False
     except OSError:
         return False
-    sidecar = replay_path.with_suffix(".rl.jsonl")
-    return sidecar.is_file() and sidecar.stat().st_size > 0
+    sidecar = find_telemetry_sidecar(replay_path)
+    return sidecar is not None and sidecar.stat().st_size > 0
 
 
 class ViewerProxyManager:
@@ -147,16 +152,18 @@ class ViewerProxyManager:
         with self._lock:
             token = uuid.uuid4().hex[:12]
             tmp_rep = self.stage_dir / f".stage_{token}.dstreplay.tmp"
-            tmp_tel = self.stage_dir / f".stage_{token}.rl.jsonl.tmp"
+            tmp_tel = self.stage_dir / f".stage_{token}.telemetry.tmp"
             has_tel = False
+            tel_suffix = ".rl.jsonl"
             try:
                 shutil.copy2(src_replay, tmp_rep)
                 rep_sha = sha256_file(tmp_rep, use_cache=False)
                 if not rep_sha:
                     raise RuntimeError(f"failed to hash staged replay copy for {rel_path!r}")
-                src_tel = src_replay.with_suffix(".rl.jsonl")
+                src_tel = find_telemetry_sidecar(src_replay)
                 tel_sha = ""
-                if src_tel.is_file():
+                if src_tel is not None:
+                    tel_suffix = telemetry_suffix_of(src_tel)
                     shutil.copy2(src_tel, tmp_tel)
                     tel_sha = sha256_file(tmp_tel, use_cache=False)
                     if not tel_sha:
@@ -164,7 +171,7 @@ class ViewerProxyManager:
                     has_tel = True
                 stem = _safe_stage_stem(run_id, rel_path, f"{rep_sha}:{tel_sha}")
                 dst_replay = self.stage_dir / f"{stem}.dstreplay"
-                dst_tel = self.stage_dir / f"{stem}.rl.jsonl"
+                dst_tel = self.stage_dir / f"{stem}{tel_suffix}"
                 if has_tel:
                     tmp_tel.replace(dst_tel)
                 tmp_rep.replace(dst_replay)
@@ -336,7 +343,8 @@ class ReplayJobManager:
         if meta.get("identity") != identity:
             return False
         rep_sha = sha256_file(expected, use_cache=False)
-        tel_sha = sha256_file(expected.with_suffix(".rl.jsonl"), use_cache=False)
+        sidecar = find_telemetry_sidecar(expected)
+        tel_sha = sha256_file(sidecar, use_cache=False) if sidecar is not None else None
         return bool(rep_sha and tel_sha and meta.get("replay_sha256") == rep_sha and meta.get("rl_sha256") == tel_sha)
 
     def _record_one(
@@ -391,7 +399,8 @@ class ReplayJobManager:
                 return self.store.register_local_replay(run_id, expected, metadata=base_meta)
 
             # Clean only verified worker-owned leftovers strictly inside out_dir.
-            for leftover in (expected, expected.with_suffix(".rl.jsonl"), expected.with_suffix(".meta.json")):
+            leftovers = [expected, expected.with_suffix(".meta.json"), *(expected.with_suffix(s) for s in TELEMETRY_SUFFIXES)]
+            for leftover in leftovers:
                 resolved_l = leftover.resolve()
                 if resolved_l.parent == out_dir and resolved_l.is_file():
                     resolved_l.unlink()
@@ -440,10 +449,11 @@ class ReplayJobManager:
             if not _is_valid_replay_pair(expected):
                 raise RuntimeError(f"record_replay succeeded but valid pair {expected.name} missing")
 
+            sidecar = find_telemetry_sidecar(expected)
             meta_doc = {
                 "identity": identity,
                 "replay_sha256": sha256_file(expected, use_cache=False),
-                "rl_sha256": sha256_file(expected.with_suffix(".rl.jsonl"), use_cache=False),
+                "rl_sha256": sha256_file(sidecar, use_cache=False) if sidecar is not None else None,
                 "ts": time.time(),
             }
             meta_tmp = expected.with_suffix(".meta.json.tmp")

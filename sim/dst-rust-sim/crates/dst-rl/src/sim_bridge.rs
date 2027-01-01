@@ -2964,6 +2964,164 @@ pub(crate) fn decision(
     row
 }
 
+/// Compact Telemetry v2 decision record:
+/// - No duplicate top-level copies of `action`/`rays`/`vision`/`masks` (the viewer hydrates them).
+/// - Delta-encodes `recipes` (emitted on step 0 and whenever the recipe table changes).
+/// - Keeps `entities_obs` compact for the viewer inspector without duplicating `.dstreplay` kinematics.
+pub(crate) fn decision_v2(
+    queue: &RpcDelayQueue,
+    step: u32,
+    tick: u64,
+    view: &ZeroCheatView,
+    action: NativeAction,
+    prev_recipes: &mut Option<serde_json::Value>,
+) -> serde_json::Value {
+    use crate::zero_cheat::*;
+    use serde_json::{json, Value};
+    let NativeV1Encoded { obs, ids, masks } = view.encode_native_v1();
+    let offsets = [
+        NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET,
+        NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET,
+        NATIVE_V1_MASK_INV_EQUIP_OFFSET,
+        NATIVE_V1_MASK_INV_USE_OFFSET,
+        NATIVE_V1_MASK_INV_DROP_OFFSET,
+        NATIVE_V1_MASK_INV_APPLY_INV_OFFSET,
+        NATIVE_V1_MASK_INV_APPLY_WORLD_OFFSET,
+        NATIVE_V1_MASK_CRAFT_OFFSET,
+        NATIVE_V1_FLAT_MASK_DIM,
+    ];
+    let mut slots = serde_json::Map::new();
+    let moves = &masks[NATIVE_V1_MASK_MOVE_OFFSET..NATIVE_V1_MASK_VERB_OFFSET];
+    let mut counts = vec![moves.iter().filter(|&&b| b == 1).count()];
+    for (i, bounds) in offsets.windows(2).enumerate() {
+        let verb = crate::NativeVerb::from_u8(i as u8 + 1).unwrap();
+        let pair = matches!(
+            verb,
+            crate::NativeVerb::InvApplyInv | crate::NativeVerb::InvApplyWorld
+        );
+        let args: Vec<_> = masks[bounds[0]..bounds[1]]
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == 1)
+            .map(|(k, _)| {
+                if pair {
+                    json!([k / 32, k % 32])
+                } else {
+                    json!(k)
+                }
+            })
+            .collect();
+        counts.push(args.len());
+        slots.insert(verb.name().into(), Value::Array(args));
+    }
+    let legal = json!({
+        "move_mask": moves,
+        "verb_mask": &masks[NATIVE_V1_MASK_VERB_OFFSET..offsets[0]],
+        "legal_counts": counts,
+        "arg_slots": Value::Object(slots),
+    });
+    let vision = json!({
+        "in_light": obs[25] != 0.0,
+        "light_val": obs[26] * 2.0,
+        "vis_radius": obs[27] * 20.0,
+        "darkness_ticks": (obs[28] * 30.0).round_ties_even() as u32,
+        "has_nightvision": obs[29] != 0.0,
+    });
+    let task = json!({
+        "mode": obs[41..46].iter().position(|&b| b != 0.0).unwrap_or(0),
+        "waypoint_active": obs[46] != 0.0,
+        "dx": obs[47] * 32.0,
+        "dz": obs[48] * 32.0,
+        "dist": obs[49] * 32.0,
+    });
+    let ray_off = NATIVE_V1_SELF_DIM - 24;
+    let rays = json!({
+        "clr8": &obs[ray_off..ray_off + 8],
+        "light8": &obs[ray_off + 8..ray_off + 16],
+        "web8": &obs[ray_off + 16..ray_off + 24],
+    });
+    let pending_inv_gate = queue.has_pending_inventory_rpc();
+    let recipes_vec: Vec<_> = obs[NATIVE_V1_OBS_REC_OFFSET..]
+        .as_chunks::<NATIVE_V1_REC_FEAT_DIM>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r[0] != 0.0)
+        .map(|(i, r)| {
+            let hash = ids[NATIVE_V1_ID_REC_NAME_OFFSET + i];
+            json!({
+                "slot": i,
+                "prefab": view.recipes[i].name,
+                "name": format!("{hash:08x}"),
+                "name_hash": hash,
+                "pending_inv_gate": pending_inv_gate,
+                "can_build": r[1] != 0.0,
+                "knows": r[2] != 0.0,
+                "num_ingredients_norm": r[3],
+                "categories": &r[4..],
+            })
+        })
+        .collect();
+    let recipes_val = Value::Array(recipes_vec);
+    let entities: Vec<_> = obs[NATIVE_V1_OBS_ENT_OFFSET..NATIVE_V1_OBS_REC_OFFSET]
+        .as_chunks::<NATIVE_V1_ENT_FEAT_DIM>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e[0] != 0.0)
+        .map(|(i, e)| {
+            let ent = &view.entities[i];
+            let can_p_or_s = masks[NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET + i] == 1
+                || masks[NATIVE_V1_MASK_WORLD_SECONDARY_OFFSET + i] == 1;
+            let round2 = |x: f32| (f64::from(x) * 100.0).round() / 100.0;
+            json!({
+                "slot": i,
+                "guid": ent.guid.0,
+                "prefab": ent.prefab,
+                "dist": round2(e[3] * 32.0),
+                "is_designated_target": e[32] != 0.0,
+                "is_hostile": ent.is_hostile,
+                "is_aggroed": e[14] != 0.0,
+                "effect_radius": round2(e[27] * 10.0),
+                "can_primary_or_secondary": can_p_or_s,
+            })
+        })
+        .collect();
+
+    let pending: Vec<_> = queue
+        .pending()
+        .map(|q| {
+            let eta = q.deliver_tick.saturating_sub(tick);
+            json!({
+                "rpc": q.rpc.rpc_name(),
+                "deliver_tick": q.deliver_tick,
+                "eta_ticks": eta,
+                "eta_ms": eta as f64 * 1000.0 / 30.0,
+            })
+        })
+        .collect();
+    let mut row = json!({
+        "type": "step",
+        "tick": tick,
+        "step": step,
+        "action": action,
+        "task": task,
+        "rays": rays,
+        "vision": vision,
+        "masks": legal,
+        "entities_obs": entities,
+        "obs_x": view.player.x,
+        "obs_z": view.player.z,
+        "in_storm_without_vision": view.player.in_storm_without_vision,
+        "pending_rpcs": pending,
+    });
+    if step == 0 || prev_recipes.as_ref() != Some(&recipes_val) {
+        row["recipes"] = recipes_val.clone();
+        *prev_recipes = Some(recipes_val);
+    }
+    row
+}
+
 pub(crate) fn recording_id(seed: u64) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

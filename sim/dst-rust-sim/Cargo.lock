@@ -310,6 +310,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "ureq",
+ "zstd",
 ]
 
 [[package]]
@@ -337,12 +338,14 @@ dependencies = [
  "clap",
  "dst-core",
  "dst-replay",
+ "flate2",
  "lru",
  "png",
  "serde",
  "serde_json",
  "thiserror",
  "zip",
+ "zstd",
 ]
 
 [[package]]
