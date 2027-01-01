@@ -1206,12 +1206,21 @@
       (e.flags & 512 ? 'hazard' : 'other');
   }
 
-  function drawIcon(ctx, image, x, y, size, prefab = '') {
+  // OnGround flat world-space decals & water pools: rendered centered at calibrated world size underneath actors.
+  const onGroundWorldSizes = {
+    pond: 4.8, pond_cave: 4.8, pond_mos: 4.8, lava_pond: 4.8, oasislake: 12.5,
+    bishop_targeting_fx: 3.2, bishop_charge2_fx: 3.6, antlion_sinkhole: 5.0,
+    burntground: 3.0, animal_track: 1.5, atrium_ritual_marking: 4.0, book_web_ground: 4.0,
+  };
+
+  function drawIcon(ctx, image, x, y, size, prefab = '', onGround = false) {
     ctx.save();
     ctx.imageSmoothingEnabled = true;
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-    ctx.shadowBlur = 5;
-    ctx.shadowOffsetY = 2;
+    if (!onGround) {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+      ctx.shadowBlur = 5;
+      ctx.shadowOffsetY = 2;
+    }
     let scale = size / Math.max(image.naturalWidth, image.naturalHeight);
     // Adjacent wall segments sit one world unit apart, including the rubble.
     if (prefab.startsWith('wall_ruins') || prefab.startsWith('brokenwall_ruins')) {
@@ -1227,10 +1236,13 @@
     if (!Number.isFinite(entity.x) || !Number.isFinite(entity.z)) return;
     const [x, y] = worldToScreen(canvas, entity.x, entity.z);
     const r = Math.max(3, radius * state.cam.scale);
-    const size = Math.min(240, r * 3.1);
+    const isOnGround = Object.hasOwn(onGroundWorldSizes, entity.prefab);
+    const size = isOnGround
+      ? Math.max(16, Math.min(360, onGroundWorldSizes[entity.prefab] * state.cam.scale))
+      : Math.min(240, r * 3.1);
     if (x < -size || y < -size || x > canvas.width + size || y > canvas.height + size) return;
     const icon = getSprite(entity.prefab);
-    if (icon?.complete && icon.naturalWidth) drawIcon(ctx, icon, x, y, size, entity.prefab);
+    if (icon?.complete && icon.naturalWidth) drawIcon(ctx, icon, x, y, size, entity.prefab, isOnGround);
     else shape(ctx, family(entity), x, y, r, roleColor(entity.prefab, 0));
     label(entity, x, y, r);
   }
@@ -1961,49 +1973,13 @@
       vignette.addColorStop(.60,'#7e000000'); vignette.addColorStop(1,'#9c142448');
       ctx.fillStyle=vignette; ctx.fillRect(0,0,w,h);
     }
-    // Layer 3: Ground effects and fallen rocks sit behind combatants.
-    let entities = frame.entities || [];
-    if (entities.some((e) => groundEffects.has(e.prefab) || e.prefab === 'ruins_cavein_obstacle')) {
-      const rocks = [], actors = [];
-      for (const e of entities) {
-        if (!hasFinitePos(e)) continue;
-        if (groundEffects.has(e.prefab)) {
-          const [sx, sy] = worldToScreen(canvas, e.pos.x, e.pos.z);
-          drawGroundEffect(ctx, e, sx, sy, state.cam.scale);
-        } else if (e.prefab === 'ruins_cavein_obstacle') {
-          if (e.anim === 'break_small' || e.anim === 'break_big') {
-            const breakTick = typeof e.anim_frame === 'number'
-              ? e.anim_frame
-              : (typeof e.sg_elapsed === 'number' ? e.sg_elapsed * 30 : 999);
-            if (breakTick >= 0 && breakTick < 10) {
-              const [sx, sy] = worldToScreen(canvas, e.pos.x, e.pos.z);
-              const t = breakTick / 10;
-              const r = Math.max(8, (e.anim === 'break_big' ? 1.45 : 1.05) * state.cam.scale * (0.85 + 0.45 * t));
-              ctx.save();
-              ctx.globalAlpha = 0.42 * (1 - t);
-              ctx.fillStyle = 'rgba(182, 162, 138, 0.35)';
-              ctx.strokeStyle = 'rgba(218, 198, 170, 0.75)';
-              ctx.lineWidth = Math.max(1, 1.8 * (1 - t));
-              ctx.setLineDash([4, 3]);
-              ctx.beginPath();
-              ctx.arc(sx, sy, r, 0, Math.PI * 2);
-              ctx.fill();
-              ctx.stroke();
-              ctx.restore();
-            }
-          } else {
-            rocks.push(e);
-          }
-        } else actors.push(e);
-      }
-      entities = rocks.concat(actors);
-    }
-    for (const ent of entities) {
-      if (!hasFinitePos(ent)) continue;
+    // Layer 3: Strict bottom-to-top order: onGrounds (pools/decals) -> hazardFx (warningshadow/break dust) -> rocks -> actors.
+    const drawLiveEntity = (ent) => {
+      if (!hasFinitePos(ent)) return;
       const [sx, sy] = worldToScreen(canvas, ent.pos.x, ent.pos.z);
       const rPx = Math.max(5, (ent.phys_radius || 0.5) * state.cam.scale);
       const margin = Math.max(100, rPx + 30, 20 * state.cam.scale);
-      if ((sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) && !(ent.flags & 2)) continue;
+      if ((sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) && !(ent.flags & 2)) return;
       const displayPrefab = spriteVariant(ent.prefab, ent.anim || '', ent.tags) || ent.prefab;
       const col = roleColor(displayPrefab, ent.flags || 0);
       const isSelected = state.selectedGuid === ent.guid && !!state.selectedDiff === isDiffPane;
@@ -2038,13 +2014,16 @@
       }
       const spr = getSprite(displayPrefab);
       const hasIcon = Boolean(spr && spr.complete && spr.naturalWidth > 0);
-      const entWorldSpan = Math.max(2.1, (ent.phys_radius || 0.5) * 3.1);
+      const isOnGround = Object.hasOwn(onGroundWorldSizes, ent.prefab);
+      const entWorldSpan = isOnGround ? onGroundWorldSizes[ent.prefab] : Math.max(2.1, (ent.phys_radius || 0.5) * 3.1);
       const iconSz = ent.prefab === 'ruins_cavein_obstacle'
         ? Math.max(12, Math.min(80, 1.6 * state.cam.scale))
-        : Math.max(26, Math.min(240, entWorldSpan * state.cam.scale));
+        : isOnGround
+          ? Math.max(16, Math.min(360, entWorldSpan * state.cam.scale))
+          : Math.max(26, Math.min(240, entWorldSpan * state.cam.scale));
       let visualR = Math.max(6, rPx * 0.9);
       if (hasIcon) {
-        visualR = drawIcon(ctx, spr, sx, sy, iconSz, displayPrefab) * 0.44;
+        visualR = drawIcon(ctx, spr, sx, sy, iconSz, displayPrefab, isOnGround) * 0.44;
         if (isSelected) {
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 2.2;
@@ -2115,6 +2094,56 @@
         ctx.fillRect(sx - bw / 2, sy - tickR - 8, bw * frac, 5);
       }
       ctx.restore();
+    };
+
+    const entities = frame.entities || [];
+    if (entities.some((e) => groundEffects.has(e.prefab) || Object.hasOwn(onGroundWorldSizes, e.prefab) || e.prefab === 'ruins_cavein_obstacle')) {
+      const onGrounds = [], hazardFx = [], rocks = [], actors = [];
+      for (const e of entities) {
+        if (!hasFinitePos(e)) continue;
+        if (groundEffects.has(e.prefab)) {
+          hazardFx.push({ kind: 'groundEffect', ent: e });
+        } else if (Object.hasOwn(onGroundWorldSizes, e.prefab)) {
+          onGrounds.push(e);
+        } else if (e.prefab === 'ruins_cavein_obstacle') {
+          if (e.anim === 'break_small' || e.anim === 'break_big') {
+            const breakTick = typeof e.anim_frame === 'number'
+              ? e.anim_frame
+              : (typeof e.sg_elapsed === 'number' ? e.sg_elapsed * 30 : 999);
+            if (breakTick >= 0 && breakTick < 10) {
+              hazardFx.push({ kind: 'breakDust', ent: e, breakTick });
+            }
+          } else {
+            rocks.push(e);
+          }
+        } else actors.push(e);
+      }
+      for (const ent of onGrounds) drawLiveEntity(ent);
+      for (const fx of hazardFx) {
+        const e = fx.ent;
+        const [sx, sy] = worldToScreen(canvas, e.pos.x, e.pos.z);
+        if (fx.kind === 'groundEffect') {
+          drawGroundEffect(ctx, e, sx, sy, state.cam.scale);
+        } else {
+          const t = fx.breakTick / 10;
+          const r = Math.max(8, (e.anim === 'break_big' ? 1.45 : 1.05) * state.cam.scale * (0.85 + 0.45 * t));
+          ctx.save();
+          ctx.globalAlpha = 0.42 * (1 - t);
+          ctx.fillStyle = 'rgba(182, 162, 138, 0.35)';
+          ctx.strokeStyle = 'rgba(218, 198, 170, 0.75)';
+          ctx.lineWidth = Math.max(1, 1.8 * (1 - t));
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.arc(sx, sy, r, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+      for (const ent of rocks) drawLiveEntity(ent);
+      for (const ent of actors) drawLiveEntity(ent);
+    } else {
+      for (const ent of entities) drawLiveEntity(ent);
     }
 
     // Layer 3b: Player (Wilson).

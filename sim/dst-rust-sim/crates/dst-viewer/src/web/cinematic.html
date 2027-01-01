@@ -648,19 +648,24 @@
     spiderden_1: 'spiderden', spiderden_2: 'spiderden', spiderden_3: 'spiderden',
   };
   const WORLD_HEIGHTS = {
-    wilson: 2.15, player: 2.15, minotaur: 4.20, ancient_guardian: 4.20,
+    wilson: 2.15, player: 2.15, minotaur: 4.20, minotaur_damaged: 4.20, ancient_guardian: 4.20,
     rook: 2.80, rook_nightmare: 2.80, knight: 2.85, knight_nightmare: 2.85,
     bishop: 3.10, bishop_nightmare: 3.10,
     spider: 1.15, spider_warrior: 1.30, spider_hider: 1.30, spider_spitter: 1.30, spider_dropper: 1.25,
-    tentacle: 3.40, tallbird: 3.30, beefalo: 3.05,
+    tentacle: 3.40, bigshadowtentacle: 3.60, shadowtentacle: 2.60, tallbird: 3.30, beefalo: 3.05,
     bunnyman: 2.75, pigman: 2.25, werepig: 2.50,
     hound: 1.55, firehound: 1.60, icehound: 1.60,
     slurtle: 1.70, snurtle: 1.70, worm: 2.70, bat: 1.45, monkey: 1.65,
     crawlinghorror: 2.10, crawlingnightmare: 2.10, terrorbeak: 3.40, nightmarebeak: 3.40,
     deerclops: 5.80, dragonfly: 4.60, bearger: 4.80,
+    pighouse: 6.20,
     ruins_statue_mage: 3.90, ruins_statue_mage_nogem: 3.90,
     ruins_statue_head: 2.90, ruins_statue_head_nogem: 2.90,
-    pillar_ruins: 5.60, pillar_cave: 5.60, pillar_cave_rock: 5.20, pillar_stalactite: 5.00,
+    pillar_ruins: 16.5, pillar_cave: 16.0, pillar_cave_rock: 16.0,
+    pillar_cave_flintless: 16.0, pillar_stalactite: 16.0, pillar_algae: 16.0,
+    pond: 4.8, pond_cave: 4.8, pond_mos: 4.8, lava_pond: 4.8, oasislake: 12.5,
+    bishop_targeting_fx: 3.2, bishop_charge2_fx: 3.6, antlion_sinkhole: 5.0,
+    burntground: 3.0, animal_track: 1.5, atrium_ritual_marking: 4.0, book_web_ground: 4.0,
     wall_ruins: 1.85, wall_ruins_2: 1.85, brokenwall_ruins: 1.05,
     flower_cave: 1.40, flower_cave_double: 1.65, flower_cave_triple: 1.85,
     cave_fern: 0.95,
@@ -672,6 +677,23 @@
     deciduoustree: 5.00, mushtree_tall: 4.60, mushtree_medium: 3.50, mushtree_small: 2.40,
     campfire: 1.50, firepit: 1.60, fissure: 1.50, fissure_lower: 1.50,
   };
+  const ONGROUND_PREFABS = new Set([
+    'pond', 'pond_cave', 'pond_mos', 'lava_pond', 'oasislake',
+    'bishop_targeting_fx', 'bishop_charge2_fx', 'antlion_sinkhole',
+    'burntground', 'animal_track', 'atrium_ritual_marking', 'book_web_ground',
+  ]);
+  const DIRECTIONAL_ONGROUND_PREFABS = new Set([
+    'animal_track', 'bishop_targeting_fx', 'bishop_charge2_fx',
+  ]);
+  function isOnGroundEntity(prefab, sheet) {
+    return Boolean((sheet && sheet.on_ground) || (prefab && ONGROUND_PREFABS.has(prefab)));
+  }
+  const FLYING_HOVER_Y = {
+    bee: 0.95, killerbee: 0.95, butterfly: 1.05, moonbutterfly: 1.05,
+    mosquito: 0.95, bat: 1.10, lightflier: 1.25, fireflies: 0.85,
+    glommer: 1.15, beeguard: 1.15, beequeen: 1.25, dragonfly: 1.10,
+    ghost: 0.85, abigail: 0.95,
+  };
   // Exact DST DynamicShadow:SetSize(rx, rz) full-width/depth lookup (scaled by 0.5 for semi-axes)
   const DST_SHADOW_SIZES = {
     wilson: [1.3, 0.6], player: [1.3, 0.6],
@@ -680,6 +702,8 @@
     knight: [1.5, 0.75], knight_nightmare: [1.5, 0.75],
     bishop: [1.5, 0.75], bishop_nightmare: [1.5, 0.75],
     pigman: [1.5, 0.75], werepig: [1.5, 0.75], bunnyman: [1.5, 0.75], bat: [1.5, 0.75],
+    bee: [0.8, 0.5], killerbee: [0.8, 0.5], butterfly: [0.8, 0.5], moonbutterfly: [0.8, 0.5],
+    mosquito: [0.8, 0.5], lightflier: [1.0, 0.5], glommer: [2.0, 0.75],
     spider: [1.5, 0.5], spider_warrior: [1.5, 0.5], spider_hider: [1.5, 0.5],
     spider_spitter: [1.5, 0.5], spider_dropper: [1.5, 0.5],
     tallbird: [2.75, 1.0],
@@ -714,6 +738,8 @@
       || prefab.startsWith('ancient_altar')
       || prefab.startsWith('spiderden')
       || prefab === 'spiderhole'
+      || prefab === 'pighouse'
+      || prefab === 'rabbithouse'
       || prefab.startsWith('fissure');
   }
   const BOSS_PREFABS = new Set(['minotaur', 'ancient_guardian', 'deerclops', 'dragonfly', 'bearger', 'toadstool', 'klaus', 'antlion', 'malbatross', 'alterguardian_phase1', 'alterguardian_phase2', 'alterguardian_phase3']);
@@ -1405,10 +1431,16 @@
         }
       }
 
-      // Very subtle organic hand-painted grain
-      float grain = (vnoise(vWorldPos.xz * 2.8) - 0.5) * 0.042;
-      albedo = clamp(albedo + grain, 0.0, 1.0);
+      // Very subtle organic hand-painted grain (skip on vertical cliff skirts so abyss bottom fades cleanly)
+      if (uUseTex != 2) {
+        float grain = (vnoise(vWorldPos.xz * 2.8) - 0.5) * 0.042;
+        albedo = clamp(albedo + grain, 0.0, 1.0);
+      }
       vec3 lit = evalDstLighting(vWorldPos, vShade);
+      if (uUseTex == 2) {
+        // Clamp point-light wrap on vertical cliff walls so chasm edges stay stony and never bleach white
+        lit = min(lit, vec3(0.95)) * mix(1.0, 0.45, smoothstep(0.15, 0.95, vUv.y));
+      }
       vec3 col = toneMapDst(albedo * lit);
       float camDist = length(uCamPos - vWorldPos);
       float fogF = smoothstep(uFogStart, uFogEnd, camDist);
@@ -1464,6 +1496,7 @@
     uniform vec4 uUvRect;     // u0, v0, uSize, vSize
     uniform float uFlipX;     // 1.0 or -1.0
     uniform float uTilt;      // dynamic roll/lunge lean radians
+    uniform float uFlatGround;// >0.5 for OnGround horizontal quads (disables y<0 billboard depth clamp)
     out vec2 vUv;
     out vec3 vWorldPos;
     out float vHeightFrac;
@@ -1481,7 +1514,7 @@
       float vNorm = 1.0 - aQuad.y; // top-down texture coords
       vUv = vec2(uUvRect.x + uNorm * uUvRect.z, uUvRect.y + vNorm * uUvRect.w);
       vec4 clip = uVP * vec4(wp, 1.0);
-      if (ry < 0.0) {
+      if (uFlatGround < 0.5 && ry < 0.0) {
         vec4 aClip = uVP * vec4(uAnchor, 1.0);
         float anchorNdcZ = aClip.z / max(0.0001, aClip.w);
         clip.z = min(clip.z, (anchorNdcZ - 0.0003) * clip.w);
@@ -1499,6 +1532,7 @@
     uniform vec4 uFlash;       // rgb flash + amount [0..1]
     uniform float uEmissive;   // self-illumination for fire/glowing props
     uniform float uIsRuinsProp;// >0.5 tones Klei raw magenta runes into weathered stone / nightmare glow
+    uniform float uDisableFootAO;// >0.5 disables lower-edge footAO (for OnGround pools/decals & hovering flyers)
     ${LIGHT_GLSL}
     out vec4 fragColor;
     void main() {
@@ -1516,7 +1550,7 @@
           baseRgb = mix(baseRgb, mix(calmStone, wildGlow, uNightmare), mag);
         }
       }
-      float footAO = mix(0.86, 1.06, smoothstep(0.0, 0.35, vHeightFrac));
+      float footAO = uDisableFootAO > 0.5 ? 1.0 : mix(0.86, 1.06, smoothstep(0.0, 0.35, vHeightFrac));
       vec3 lit = evalDstLighting(vWorldPos, footAO);
       lit = max(lit, vec3(uEmissive));
       vec3 col = toneMapDst(baseRgb * uTint.rgb * lit);
@@ -1655,7 +1689,7 @@
   const LIGHT_U_NAMES = ['uAmbientRgb', 'uLightCount', 'uLightPosRad', 'uLightColInt', 'uFogColor', 'uFogStart', 'uFogEnd', 'uNightmare'];
   const uGround = getUniforms(groundProg, ['uVP', 'uTileMap', 'uTurfAtlas', 'uTileMapSize', 'uTurfRepeatU', 'uIsCaves', 'uTime', 'uCamPos', 'uUseTex', 'uSolidColor', ...LIGHT_U_NAMES]);
   const uShadow = getUniforms(shadowProg, ['uVP', 'uCenter', 'uRadius', 'uRightXZ', 'uFwdXZ', 'uSkew', 'uAlpha']);
-  const uSprite = getUniforms(spriteProg, ['uVP', 'uAnchor', 'uCamRight', 'uBillUp', 'uSize', 'uPivot', 'uUvRect', 'uFlipX', 'uTilt', 'uTex', 'uCamPos', 'uTint', 'uFlash', 'uEmissive', 'uIsRuinsProp', ...LIGHT_U_NAMES]);
+  const uSprite = getUniforms(spriteProg, ['uVP', 'uAnchor', 'uCamRight', 'uBillUp', 'uSize', 'uPivot', 'uUvRect', 'uFlipX', 'uTilt', 'uFlatGround', 'uTex', 'uCamPos', 'uTint', 'uFlash', 'uEmissive', 'uIsRuinsProp', 'uDisableFootAO', ...LIGHT_U_NAMES]);
   const uGear = getUniforms(gearProg, ['uVP', 'uAnchor', 'uCamRight', 'uBillUp', 'uSize', 'uPivot', 'uFlipX', 'uTilt', 'uBbox', 'uMatABCD', 'uMatT', 'uFit', 'uFrameDim', 'uUvRect', 'uTex', 'uCamPos', 'uTint', 'uFlash', 'uEmissive', ...LIGHT_U_NAMES]);
   const uFx = getUniforms(fxProg, ['uVP', 'uShape']);
 
@@ -1747,6 +1781,40 @@
       || null;
   }
 
+  // Klei minotaur.lua:78,181-183 — Ancient Guardian enters Phase 2 Shadow Form below 60% HP (through death);
+  // live Steam DST replays omit enemy HP and record tags ["phase2"] / ["shadow_aligned"] instead.
+  function isMinotaurDamaged(entity) {
+    if (!entity || canonicalAnimKey(entity.prefab) !== 'minotaur') return false;
+    if (entity.atphase2 === true || (typeof entity.phase === 'number' && entity.phase >= 2)) {
+      return true;
+    }
+    if (Array.isArray(entity.tags) && entity.tags.some((t) => {
+      const low = String(t).toLowerCase();
+      return low === 'phase2' || low === 'shadow_aligned';
+    })) {
+      return true;
+    }
+    const maxHp = entity.hp_max ?? entity.max_hp;
+    const hp = entity.hp;
+    return typeof maxHp === 'number' && Number.isFinite(maxHp) && maxHp > 0
+      && typeof hp === 'number' && Number.isFinite(hp)
+      && (hp / maxHp) < 0.6;
+  }
+
+  function resolveEntityAnimKey(entity) {
+    if (!entity || !entity.prefab) return '';
+    if (isMinotaurDamaged(entity) && getActorSheet('minotaur_damaged')) {
+      return 'minotaur_damaged';
+    }
+    return canonicalAnimKey(entity.prefab);
+  }
+
+  function getEntitySheet(entity) {
+    if (!entity || !entity.prefab) return null;
+    const key = resolveEntityAnimKey(entity);
+    return getActorSheet(key) || getActorSheet(entity.prefab);
+  }
+
   function resolveAnimSheetRelPath(sheet, useCarry = false) {
     if (!sheet || typeof sheet !== 'object') return null;
     if (useCarry && typeof sheet.carry_sheet === 'string' && isSafeAssetRelPath(sheet.carry_sheet)) {
@@ -1783,6 +1851,29 @@
       }
     }
     return resolveAnimSheetRelPath(sheet, false);
+  }
+
+  const preloadedMultiPageSheets = new Set();
+  const lastReadySheetVisual = new Map(); // entityKey -> last ready animated sheet texture/UV (prevents page-switch flicker)
+  let lastHoldFrameTick = null;
+  const activeHoldKeys = new Set();
+
+  function preloadMultiPageSheet(sheet, includeCarry = false) {
+    if (!sheet || typeof sheet !== 'object') return;
+    const pages = Array.isArray(sheet.pages) ? sheet.pages : [];
+    const carryPages = includeCarry && Array.isArray(sheet.carry_pages) ? sheet.carry_pages : [];
+    if (pages.length <= 1 && carryPages.length <= 1) return;
+    const key = (pages[0] || sheet.sheet || sheet.sheet_file || '') + (includeCarry ? ':carry' : '');
+    if (key && preloadedMultiPageSheets.has(key)) return;
+    if (key) preloadedMultiPageSheets.add(key);
+    for (let i = 0; i < pages.length; i++) {
+      const rel = resolveAnimSheetPageRelPath(sheet, i, false);
+      if (rel) loadUrlTexture(rel);
+    }
+    for (let i = 0; i < carryPages.length; i++) {
+      const rel = resolveAnimSheetPageRelPath(sheet, i, true);
+      if (rel) loadUrlTexture(rel);
+    }
   }
 
   function isAtlasTexturePath(relPath) {
@@ -1915,6 +2006,10 @@
     failedImageLoads.clear();
     frameReservedKeys.clear();
     frameTransientImages.clear();
+    preloadedMultiPageSheets.clear();
+    lastReadySheetVisual.clear();
+    lastHoldFrameTick = null;
+    activeHoldKeys.clear();
     if (transientTex) {
       gl.deleteTexture(transientTex);
       transientTex = null;
@@ -2056,9 +2151,10 @@
     const curTick = interp.tick ?? state.floatTick;
     for (const a of allActors) {
       if (!a || !a.prefab) continue;
-      const sheet = getActorSheet(a.prefab);
+      const sheet = getEntitySheet(a);
       const wantsCarry = Boolean(a.isPlayer && a.equip && a.equip[0] && a.equip[0].prefab && (sheet?.carry_sheet || (Array.isArray(sheet?.carry_pages) && sheet.carry_pages.length > 0)));
-      const cellInfo = sheet ? computeAnimSheetCell(a, sheet, a.speed || 0, simT, camYawForPrefetch, isLegacy, curTick) : null;
+      const cellYaw = isOnGroundEntity(a.prefab, sheet) ? 0 : camYawForPrefetch;
+      const cellInfo = sheet ? computeAnimSheetCell(a, sheet, a.speed || 0, simT, cellYaw, isLegacy, curTick) : null;
       const pageIdx = cellInfo ? cellInfo.pageIdx : 0;
       const sheetRel = resolveAnimSheetPageRelPath(sheet, pageIdx, false);
       const carryRel = wantsCarry ? resolveAnimSheetPageRelPath(sheet, pageIdx, true) : null;
@@ -2292,6 +2388,7 @@
     if (prefab.startsWith('evergreen')) return 'evergreen';
     if (prefab.startsWith('wall_ruins')) return 'wall_ruins';
     if (prefab.startsWith('pillar_ruins')) return 'pillar_ruins';
+    if (prefab === 'spiderden_1' || prefab === 'spiderden_2' || prefab === 'spiderden_3') return 'spiderden';
     return prefab;
   }
 
@@ -2330,6 +2427,8 @@
 
     const animRaw = String(entity.anim || '').trim().toLowerCase();
     const sgRaw = String(entity.sg_state || '').trim().toLowerCase();
+    const pf = String(entity.prefab || '').trim().toLowerCase();
+    const canonPf = canonicalAnimKey(pf);
     const isDead = (entity.flags & 32) !== 0;
 
     // 1. Exact entity.anim (and facing-stripped variant)
@@ -2343,19 +2442,129 @@
       push(stripFacing(sgRaw));
     }
 
-    // 2b. Deterministic prop variants for cave_fern (f1..f10) and ruins_cavein_obstacle (full1..4)
-    if (entity.prefab === 'cave_fern') {
+    // 2b. Deterministic prop variants & prefab-specific DST clip mappings
+    const combined = `${animRaw} ${sgRaw}`;
+    if (pf === 'cave_fern') {
       const idx = (Math.abs(entity.guid || 0) % 10) + 1;
       push('f' + idx);
       push('f1');
-    } else if (entity.prefab === 'ruins_cavein_obstacle' && !animRaw.startsWith('break_') && !animRaw.startsWith('fall')) {
+    } else if (pf === 'ruins_cavein_obstacle' && !animRaw.startsWith('break_') && !animRaw.startsWith('fall')) {
       const idx = (Math.abs(entity.guid || 0) % 4) + 1;
       push('full' + idx);
       push('full1');
+    } else if (pf === 'worm') {
+      if (animRaw === 'mound_idle' || sgRaw === 'mound_idle') {
+        push('mound_idle'); push('mound');
+      } else if (animRaw === 'idle_enter' || sgRaw === 'idle_enter' || combined.includes('mound')) {
+        push('mound'); push('mound_idle');
+      }
+      if (animRaw === 'lure_enter' || sgRaw === 'lure_enter') {
+        push('lure_enter'); push('idle_loop');
+      } else if (animRaw === 'lure_exit' || sgRaw === 'lure_exit') {
+        push('lure_exit'); push('idle_loop');
+      } else if (combined.includes('lure')) {
+        push('idle_loop'); push('lure_enter'); push('lure_exit');
+      }
+      if (combined.includes('walk_start') || combined.includes('walk_pre')) {
+        push('walk_pre'); push('walk_loop'); push('walk');
+      } else if (combined.includes('walk_stop') || combined.includes('walk_pst')) {
+        push('walk_pst'); push('walk_loop'); push('idle_loop');
+      }
+      if (animRaw === 'action' || sgRaw === 'action' || combined.includes('pickup')) {
+        push('pickup'); push('atk');
+      }
+    } else if (pf === 'tallbird') {
+      if (combined.includes('wake') || combined.includes('sleep_pst')) {
+        push('sleep_pst'); push('idle');
+      } else if (combined.includes('sleep_pre')) {
+        push('sleep_pre'); push('sleep_loop'); push('sleep');
+      } else if (combined.includes('sleep')) {
+        push('sleep_loop'); push('sleep_pre'); push('sleep_pst');
+      }
+      if (combined.includes('paw') || combined.includes('taunt')) {
+        push('taunt'); push('idle');
+      }
+      if (combined.includes('walk_start') || combined.includes('walk_pre')) {
+        push('walk_pre'); push('walk_loop'); push('walk');
+      } else if (combined.includes('walk_stop') || combined.includes('walk_pst')) {
+        push('walk_pst'); push('walk_loop'); push('idle');
+      }
+      if (combined.includes('blink')) {
+        push('idle_blink'); push('idle');
+      }
+    } else if (canonPf === 'minotaur') {
+      if (combined.includes('stun_jump_pre') || (combined.includes('stun') && combined.includes('jump'))) {
+        push('stun_jump_pre'); push('stun_pre'); push('stun_loop'); push('hit');
+      }
+      if (combined.includes('walk_start') || combined.includes('walk_pre')) {
+        push('walk_pre'); push('walk_loop'); push('run_loop');
+      } else if (combined.includes('walk_stop') || combined.includes('walk_pst')) {
+        push('walk_pst'); push('walk_loop'); push('idle');
+      }
+    } else if (pf === 'pond_cave') {
+      if (combined.includes('splash')) { push('splash_cave'); push('splash'); }
+      if (combined.includes('bubble')) { push('bubble_cave'); push('bubble'); }
+      if (combined.includes('nitre')) { push('idle_nitre'); }
+      push('idle_cave'); push('bubble_cave'); push('idle');
+    } else if (pf === 'pond_mos') {
+      if (combined.includes('splash')) { push('splash_mos'); push('splash'); }
+      if (combined.includes('bubble')) { push('bubble_mos'); push('bubble'); }
+      push('idle_mos'); push('idle');
+    } else if (pf === 'lava_pond') {
+      push('bubble_lava'); push('idle_lava'); push('idle');
+    } else if (canonPf === 'spiderden') {
+      if (isDead || combined.includes('dead')) {
+        push('cocoon_dead'); push('death');
+      }
+      const isHit = combined.includes('hit') || combined.includes('combat');
+      if (animRaw.includes('large') || pf === 'spiderden_3') {
+        if (isHit) { push('cocoon_large_hit_combat'); push('cocoon_large_hit'); }
+        push('cocoon_large');
+      } else if (animRaw.includes('medium') || pf === 'spiderden_2') {
+        if (isHit) push('cocoon_medium_hit');
+        push('cocoon_medium');
+      } else if (animRaw.includes('small') || pf === 'spiderden_1') {
+        if (isHit) push('cocoon_small_hit');
+        push('cocoon_small');
+      } else if (isHit) {
+        push('cocoon_small_hit'); push('cocoon_medium_hit'); push('cocoon_large_hit'); push('hit');
+      }
+      push('cocoon_small');
+    } else if (pf === 'pighouse') {
+      if (combined.includes('burnt') || combined.includes('burn')) push('burnt');
+      if (combined.includes('hit') || combined.includes('hammer')) push('hit');
+      if (combined.includes('lit') || combined.includes('light') || combined.includes('on')) push('lit');
+      push('idle'); push('lit');
+    } else if (pf === 'bee' || pf === 'killerbee' || pf === 'butterfly' || pf === 'moonbutterfly'
+        || pf === 'mosquito' || pf === 'lightflier' || pf === 'glommer') {
+      if (isDead || combined.includes('death') || combined.includes('corpse')) { push('death'); push('corpse'); }
+      if (combined.includes('hit')) push('hit');
+      if (combined.includes('atk') || combined.includes('attack') || combined.includes('sting')) { push('atk'); push('attack'); }
+      if (combined.includes('take_off') || combined.includes('takeoff')) { push('take_off'); push('fly_loop'); }
+      if (combined.includes('land')) { push('land'); push('idle'); }
+      if (speed > 0.25 || combined.includes('fly') || combined.includes('walk') || combined.includes('run')) {
+        push('fly_loop'); push('walk_loop');
+      }
+      push('idle'); push('fly_loop'); push('walk_loop'); push('idle_loop');
+    } else if (pf === 'bigshadowtentacle' || pf === 'shadowtentacle') {
+      if (isDead || combined.includes('death') || combined.includes('retract')) {
+        push('breach_pst'); push('death');
+      }
+      if (combined.includes('breach')) {
+        if (combined.includes('pre')) { push('breach_pre'); push('breach_loop'); }
+        else if (combined.includes('pst')) { push('breach_pst'); push('breach_loop'); }
+        else { push('breach_loop'); push('breach_pre'); }
+      }
+      if (combined.includes('atk') || combined.includes('attack')) {
+        if (combined.includes('pre')) { push('atk_pre'); push('atk_loop'); }
+        else if (combined.includes('pst')) { push('atk_pst'); push('atk_loop'); }
+        else if (combined.includes('idle')) { push('atk_idle'); push('atk_loop'); }
+        else { push('atk_loop'); push('atk_pre'); push('atk_idle'); }
+      }
+      push('idle'); push('breach_loop'); push('atk_idle');
     }
 
     // 3. Smart prefix / canonical fallbacks for exact DST mob/boss anim states
-    const combined = `${animRaw} ${sgRaw}`;
     if (isDead || combined.includes('death') || combined.includes('corpse')) {
       push('death'); push('corpse');
     }
@@ -2388,6 +2597,13 @@
     if (combined.includes('taunt')) { push('taunt'); push('paw_loop'); push('idle'); }
     if (combined.includes('hide') || combined.includes('cower')) { push('hide_loop'); push('hide'); }
     if (combined.includes('hit') || combined.includes('flinch')) { push('hit'); }
+    if (combined.includes('walk_start') || combined.includes('walk_pre')) { push('walk_pre'); push('walk_loop'); push('walk'); }
+    if (combined.includes('walk_stop') || combined.includes('walk_pst')) { push('walk_pst'); push('walk_loop'); push('idle'); }
+    if (combined.includes('sleep')) {
+      if (combined.includes('pre')) push('sleep_pre');
+      else if (combined.includes('pst')) push('sleep_pst');
+      push('sleep_loop'); push('sleep');
+    }
     if (combined.includes('charge') || combined.includes('run')) { push('run_loop'); push('run'); push('walk_loop'); push('walk'); }
     if (combined.includes('walk')) { push('walk_loop'); push('walk'); push('run_loop'); push('run'); }
 
@@ -2552,11 +2768,28 @@
   }
 
   function resolveSpriteVisual(entity, speed, simT, camYawDeg, isLegacy, curTick = state.floatTick) {
-    const animKey = canonicalAnimKey(entity.prefab);
-    const sheet = getActorSheet(entity.prefab);
+    const animKey = resolveEntityAnimKey(entity);
+    const sheet = getEntitySheet(entity);
+    const isOnGround = isOnGroundEntity(entity.prefab, sheet);
+    const effectiveYaw = isOnGround ? 0 : camYawDeg;
     const hasHandEquip = Boolean(entity.isPlayer && entity.equip && entity.equip[0] && entity.equip[0].prefab);
     if (sheet) {
-      const cell = computeAnimSheetCell(entity, sheet, speed, simT, camYawDeg, isLegacy, curTick);
+      // Eagerly preload all pages of multi-page sheets (e.g. minotaur / wilson) on first encounter
+      if ((Array.isArray(sheet.pages) && sheet.pages.length > 1) || (hasHandEquip && Array.isArray(sheet.carry_pages) && sheet.carry_pages.length > 1)) {
+        preloadMultiPageSheet(sheet, hasHandEquip);
+      }
+      // Also warm Ancient Guardian Phase 2 (minotaur_damaged) pages ahead of the 60% HP transition
+      if (!EXPORT_MODE && canonicalAnimKey(entity.prefab) === 'minotaur' && animKey !== 'minotaur_damaged') {
+        const dmgSheet = getActorSheet('minotaur_damaged');
+        if (dmgSheet && Array.isArray(dmgSheet.pages) && dmgSheet.pages.length > 1) {
+          preloadMultiPageSheet(dmgSheet, false);
+        }
+      }
+      const entityKey = entity.guid != null
+        ? `${entity.guid}:${entity.prefab || ''}:${animKey}`
+        : `static:${entity.prefab || ''}:${animKey}:${Math.round((entity.pos?.x || 0) * 10)}:${Math.round((entity.pos?.z || 0) * 10)}`;
+      activeHoldKeys.add(entityKey);
+      const cell = computeAnimSheetCell(entity, sheet, speed, simT, effectiveYaw, isLegacy, curTick);
       const carryRel = hasHandEquip ? resolveAnimSheetPageRelPath(sheet, cell.pageIdx, true) : null;
       const mainRel = resolveAnimSheetPageRelPath(sheet, cell.pageIdx, false);
       if (carryRel || mainRel) {
@@ -2568,9 +2801,11 @@
           texEntry = mainRel ? loadUrlTexture(mainRel) : null;
           if (texEntry && texEntry.ready && texEntry.tex) chosenRel = mainRel;
         }
+        const pivot = [sheet.anchor_x ?? 0.5, sheet.anchor_y ?? (sheet.on_ground ? 0.5 : 0.94)];
+        const fw = Math.max(1, sheet.frame_w || 128);
+        const fh = Math.max(1, sheet.frame_h || 128);
+        const worldHeight = sheet.world_height || WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || 2.4;
         if (texEntry && texEntry.ready && texEntry.tex) {
-          const fw = Math.max(1, sheet.frame_w || 128);
-          const fh = Math.max(1, sheet.frame_h || 128);
           const texW = Math.max(1, texEntry.w || (sheet.cols * fw));
           const texH = Math.max(1, texEntry.h || (sheet.rows * fh));
           const pageCols = Math.max(1, Math.round(texW / fw) || sheet.cols);
@@ -2582,24 +2817,79 @@
           const v0 = (cell.row / pageRows) + dv;
           const uw = Math.max(0.0001, (1 / pageCols) - 2 * du);
           const vh = Math.max(0.0001, (1 / pageRows) - 2 * dv);
+          const uvRect = [u0, v0, uw, vh];
+          if (lastReadySheetVisual.size > 1024 && !lastReadySheetVisual.has(entityKey)) {
+            const oldestKey = lastReadySheetVisual.keys().next().value;
+            if (oldestKey !== undefined) lastReadySheetVisual.delete(oldestKey);
+          }
+          lastReadySheetVisual.set(entityKey, {
+            rel: chosenRel,
+            uvRect,
+            flipX: cell.flipX,
+            facing: cell.facing,
+            includeCarry: hasHandEquip,
+            pivot,
+            aspect: fw / fh,
+            worldHeight,
+            sheet,
+            frameIndex: cell.frameIdx,
+            resolvedClip: cell.resolvedClip,
+          });
           return {
             tex: texEntry.tex,
             resolveBodyTex: () => {
               const refreshed = chosenRel ? loadUrlTexture(chosenRel) : null;
               return (refreshed && refreshed.ready && refreshed.tex) ? refreshed.tex : texEntry.tex;
             },
-            uvRect: [u0, v0, uw, vh],
+            uvRect,
             flipX: cell.flipX,
             facing: cell.facing,
-            pivot: [sheet.anchor_x ?? 0.5, sheet.anchor_y ?? 0.94],
+            pivot,
             aspect: fw / fh,
-            worldHeight: sheet.world_height || WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || 2.4,
+            worldHeight,
             isAnimatedSheet: true,
             sheet,
             frameIndex: cell.frameIdx,
             resolvedClip: cell.resolvedClip,
             fadeAlpha: cell.fadeAlpha,
           };
+        }
+        // Target page is still decoding: hold last-rendered ready sheet texture/UV ONLY when
+        // it matches the current sheet, clip, facing, flipX, and carry state (never stale or cross-clip/facing).
+        const stillDecoding = Boolean((carryRel && !failedImageLoads.has(carryRel)) || (mainRel && !failedImageLoads.has(mainRel)));
+        if (stillDecoding) {
+          const prev = lastReadySheetVisual.get(entityKey);
+          if (
+            prev
+            && prev.sheet === sheet
+            && prev.resolvedClip === cell.resolvedClip
+            && prev.facing === cell.facing
+            && prev.flipX === cell.flipX
+            && prev.includeCarry === hasHandEquip
+            && prev.rel
+          ) {
+            const prevTex = touchGlTexture(prev.rel) || loadUrlTexture(prev.rel);
+            if (prevTex && prevTex.ready && prevTex.tex) {
+              return {
+                tex: prevTex.tex,
+                resolveBodyTex: () => {
+                  const refreshed = loadUrlTexture(prev.rel);
+                  return (refreshed && refreshed.ready && refreshed.tex) ? refreshed.tex : prevTex.tex;
+                },
+                uvRect: prev.uvRect,
+                flipX: prev.flipX,
+                facing: prev.facing,
+                pivot: prev.pivot,
+                aspect: prev.aspect,
+                worldHeight: prev.worldHeight,
+                isAnimatedSheet: true,
+                sheet,
+                frameIndex: prev.frameIndex,
+                resolvedClip: prev.resolvedClip,
+                fadeAlpha: cell.fadeAlpha,
+              };
+            }
+          }
         }
       }
     }
@@ -2612,8 +2902,9 @@
     } else {
       texEntry = makeProceduralSprite(entity.prefab, entity.flags || 0);
     }
-    const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, camYawDeg, isLegacy);
+    const { facing, flipX } = selectFacingAndFlip(entity.rot_deg, effectiveYaw, isLegacy);
     const baseH = WORLD_HEIGHTS[entity.prefab] || WORLD_HEIGHTS[animKey] || Math.max(1.2, (entity.phys_radius || 0.5) * 3.1);
+    const onGround = isOnGroundEntity(entity.prefab, null);
     let fadeAlpha = 1.0;
     if (isBreakingCaveinObstacle(entity)) {
       // Without an actual break_small/break_big sprite sheet, hide immediately instead of drawing an intact boulder
@@ -2632,7 +2923,7 @@
       uvRect: [0, 0, 1, 1],
       flipX,
       facing,
-      pivot: [0.5, 0.90],
+      pivot: [0.5, onGround ? 0.5 : 0.90],
       aspect: texEntry.w / Math.max(1, texEntry.h),
       worldHeight: (entity.flags & 1024) ? Math.min(1.15, baseH) : baseH,
       isAnimatedSheet: false,
@@ -3560,6 +3851,12 @@
   // ---- Master Frame Render ----
   function renderScene(interp, dtSec, deterministic = false) {
     if (!interp) return;
+    const curFrameTick = Number.isFinite(interp.tick) ? interp.tick : state.floatTick;
+    if (deterministic || (lastHoldFrameTick !== null && Math.abs(curFrameTick - lastHoldFrameTick) > 2.0)) {
+      lastReadySheetVisual.clear();
+    }
+    lastHoldFrameTick = curFrameTick;
+    activeHoldKeys.clear();
     const dpr = EXPORT_MODE ? 1 : Math.min(2, window.devicePixelRatio || 1);
     const rw = Math.max(1, Math.round(glCanvas.clientWidth * dpr));
     const rh = Math.max(1, Math.round(glCanvas.clientHeight * dpr));
@@ -3587,6 +3884,11 @@
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
     gl.depthFunc(gl.LEQUAL);
+    // Reset blend/depth-write state unconditionally at the start of opaque Step 1 so
+    // Step 4 additive FX blending can never leak into abyss/cliff/ground passes on Frame 2+.
+    gl.disable(gl.BLEND);
+    gl.depthMask(true);
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
 
     // 1. Render Recessed Abyss/Ocean Floor, 3D Cliff Skirts, and Ground Plane
     gl.useProgram(groundProg);
@@ -3624,7 +3926,7 @@
     gl.bindVertexArray(groundMesh.vao);
     gl.drawArrays(gl.TRIANGLES, 0, groundMesh.vertCount);
 
-    // Collect all renderable actors & static scenery
+    // Collect all renderable actors & static scenery and partition OnGround vs upright billboards
     const actors = [];
     for (const ob of state.staticObstaclesFiltered) {
       actors.push({
@@ -3636,7 +3938,83 @@
     for (const e of interp.entities) actors.push(e);
     if (interp.player) actors.push(interp.player);
 
-    // 2. Render Exact DST DynamicShadow Ellipses (y = 0.015, camera-aligned, skip shadowless ghosts/horrors)
+    const onGroundActors = [];
+    const uprightActors = [];
+    for (const a of actors) {
+      if (isOnGroundEntity(a.prefab, getEntitySheet(a))) {
+        onGroundActors.push(a);
+      } else {
+        uprightActors.push(a);
+      }
+    }
+
+    const hitCandidates = [];
+    const t = interp.simT || 0;
+
+    // 1d. Dedicated ANIM_ORIENTATION.OnGround Horizontal Ground-Plane Pass (pools, lakes, ground FX)
+    // Drawn flat on XZ at y = 0.025 BEFORE shadows & upright billboards so actors walk cleanly over them.
+    if (onGroundActors.length > 0) {
+      const isPoolPrefab = (p) => p === 'pond' || p === 'pond_cave' || p === 'pond_mos' || p === 'lava_pond' || p === 'oasislake';
+      onGroundActors.sort((a, b) => {
+        const pa = isPoolPrefab(a.prefab) ? 0 : 1;
+        const pb = isPoolPrefab(b.prefab) ? 0 : 1;
+        return pa !== pb ? pa - pb : ((a.guid || 0) - (b.guid || 0));
+      });
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      gl.useProgram(spriteProg);
+      gl.uniformMatrix4fv(uSprite.uVP, false, camInfo.vp);
+      gl.uniform3fv(uSprite.uCamPos, camInfo.eye);
+      uploadLightUniforms(uSprite, L);
+      gl.bindVertexArray(spriteVao);
+      gl.uniform1f(uSprite.uFlatGround, 1.0);
+      gl.uniform1f(uSprite.uDisableFootAO, 1.0);
+      gl.uniform1f(uSprite.uFlipX, 1.0);
+      gl.uniform1f(uSprite.uTilt, 0.0);
+      gl.uniform4f(uSprite.uFlash, 0.0, 0.0, 0.0, 0.0);
+      gl.uniform1f(uSprite.uIsRuinsProp, 0.0);
+
+      for (const a of onGroundActors) {
+        if (!Number.isFinite(a.pos.x) || !Number.isFinite(a.pos.z)) continue;
+        // Fixed world-space yaw (0) keeps OnGround sprite frame/facing/flipX invariant to Q/E camera orbit
+        const vis = resolveSpriteVisual(a, 0, t, 0, isLegacy, interp.tick);
+        if (vis.fadeAlpha <= 0.02) continue;
+        const pf = a.prefab || '';
+        if (DIRECTIONAL_ONGROUND_PREFABS.has(pf)) {
+          const r = (isLegacy ? -1 : 1) * (a.rot_deg || 0) * DEG2RAD;
+          const cr = Math.cos(r), sr = Math.sin(r);
+          gl.uniform3f(uSprite.uCamRight, cr, 0.0, sr);
+          gl.uniform3f(uSprite.uBillUp, sr, 0.0, -cr);
+        } else {
+          // World-locked XZ basis (GL +X right, GL -Z north/up) so ponds stay fixed as camera orbits with Q/E
+          gl.uniform3f(uSprite.uCamRight, 1.0, 0.0, 0.0);
+          gl.uniform3f(uSprite.uBillUp, 0.0, 0.0, -1.0);
+        }
+        const h = vis.worldHeight;
+        const w = vis.worldHeight * vis.aspect;
+        const pivX = vis.isAnimatedSheet ? vis.pivot[0] : 0.5;
+        const pivY = vis.isAnimatedSheet ? vis.pivot[1] : 0.5;
+        const isEmissive = (pf === 'lava_pond' || pf.includes('bishop_targeting') || pf.includes('bishop_charge')) ? 0.85 : 0.0;
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, vis.tex);
+        gl.uniform1i(uSprite.uTex, 0);
+        gl.uniform3f(uSprite.uAnchor, a.pos.x, 0.025, -a.pos.z);
+        gl.uniform2f(uSprite.uSize, w, h);
+        gl.uniform2f(uSprite.uPivot, pivX, pivY);
+        gl.uniform4fv(uSprite.uUvRect, vis.uvRect);
+        gl.uniform4f(uSprite.uTint, 1.0, 1.0, 1.0, vis.fadeAlpha ?? 1.0);
+        gl.uniform1f(uSprite.uEmissive, isEmissive);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+
+        if (!a.isStatic) {
+          const proj = projectPoint(camInfo.vp, a.pos.x, 0.05, a.pos.z, rw, rh);
+          if (proj) hitCandidates.push({ guid: a.guid, prefab: a.prefab, sx: proj[0], sy: proj[1], r: clamp(460 / proj[2], 14, 72) });
+        }
+      }
+    }
+
+    // 2. Render Exact DST DynamicShadow Ellipses (y = 0.015, camera-aligned, skip OnGround & shadowless ghosts/horrors)
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
     gl.depthMask(false);
@@ -3648,7 +4026,7 @@
     gl.bindVertexArray(shadowVao);
 
     const ambStrength = clamp((L.amb[0] + L.amb[1] + L.amb[2]) / 2.0, 0.28, 0.72);
-    for (const a of actors) {
+    for (const a of uprightActors) {
       if (!Number.isFinite(a.pos.x) || !Number.isFinite(a.pos.z)) continue;
       const pf = a.prefab || '';
       if (SHADOWLESS_PREFABS.has(pf) || (a.isPlayer && (a.flags & 128) !== 0)) continue;
@@ -3702,7 +4080,7 @@
     }
 
     // 3. Render Camera-Facing 2.5D Billboarded Sprites & Z-Ordered Wilson Worn Gear (back-to-front)
-    const sortedActors = actors
+    const sortedActors = uprightActors
       .filter((a) => Number.isFinite(a.pos.x) && Number.isFinite(a.pos.z))
       .map((a) => {
         const gx = a.pos.x, gy = a.pos.y || 0, gz = -a.pos.z;
@@ -3726,13 +4104,13 @@
     gl.uniform3fv(uSprite.uCamRight, camInfo.camRight);
     gl.uniform3fv(uSprite.uBillUp, camInfo.billUp);
     gl.uniform3fv(uSprite.uCamPos, camInfo.eye);
+    gl.uniform1f(uSprite.uFlatGround, 0.0);
+    gl.uniform1f(uSprite.uDisableFootAO, 0.0);
     uploadLightUniforms(uSprite, L);
     gl.bindVertexArray(spriteVao);
 
-    const hitCandidates = [];
     const chargeDustBuf = [];
     const wilsonSwingBuf = [];
-    const t = interp.simT || 0;
     const gearAtlasRel = resolveGearAtlasRelPath();
 
     // Precompute camera-to-player sightline ray for DST-authentic foreground pillar/tree occlusion fade
@@ -3826,6 +4204,8 @@
           gl.uniform4f(uSprite.uFlash, flashRgb[0], flashRgb[1], flashRgb[2], flashAmt);
           gl.uniform1f(uSprite.uEmissive, itemEmissive);
           gl.uniform1f(uSprite.uIsRuinsProp, 0.0);
+          gl.uniform1f(uSprite.uFlatGround, 0.0);
+          gl.uniform1f(uSprite.uDisableFootAO, 0.0);
           gl.drawArrays(gl.TRIANGLES, 0, 6);
         }
       }
@@ -3839,13 +4219,19 @@
       if (vis.fadeAlpha <= 0.02) continue;
       const clip = classifyClip(a, a.speed || 0);
       const juiceScale = vis.isAnimatedSheet ? 0.35 : 1.0;
+      const canonPf = canonicalAnimKey(a.prefab);
+      const isFlying = Object.hasOwn(FLYING_HOVER_Y, a.prefab) || Object.hasOwn(FLYING_HOVER_Y, canonPf);
+      const baseHoverY = FLYING_HOVER_Y[a.prefab] ?? FLYING_HOVER_Y[canonPf] ?? 0.0;
+      const hoverY = (!vis.isAnimatedSheet && isFlying && (a.flags & 32) === 0)
+        ? (baseHoverY + 0.12 * Math.sin(t * 5.0 + (a.guid || 0) * 1.7))
+        : 0.0;
 
-      // Procedural 2.5D squash/stretch, walk-bob (disabled for animated sheets!), attack-lunge, death tilt
+      // Procedural 2.5D squash/stretch, walk-bob (disabled for animated sheets & flyers), attack-lunge, death tilt
       let sx = 1.0, sy = 1.0, bobY = 0.0, tilt = 0.0, lungeX = 0.0, lungeZ = 0.0;
       if (clip === 'run') {
         const cyc = t * 12.0 + (a.guid % 17);
         const step = Math.abs(Math.sin(cyc));
-        bobY = vis.isAnimatedSheet ? 0.0 : (step * 0.24 * juiceScale);
+        bobY = (vis.isAnimatedSheet || isFlying) ? 0.0 : (step * 0.24 * juiceScale);
         sx = 1.0 + (0.5 - step) * 0.12 * juiceScale;
         sy = 1.0 + (step - 0.5) * 0.12 * juiceScale;
         tilt = Math.cos(cyc) * 0.08 * juiceScale;
@@ -3889,15 +4275,19 @@
       const h = vis.worldHeight * sy;
       const w = vis.worldHeight * vis.aspect * sx;
       const ax = a.pos.x + lungeX;
-      const ay = (a.pos.y || 0) + bobY;
+      const ay = (a.pos.y || 0) + bobY + hoverY;
       const az = a.pos.z + lungeZ;
 
       const hitInfo = vfx.activeHits.get(a.guid);
       const flashAmt = hitInfo ? hitInfo.flashAmt * 0.88 : 0.0;
       const flashRgb = hitInfo?.isDamage ? [1.0, 0.24, 0.22] : [1.0, 0.96, 0.85];
-      const isEmissive = (a.prefab.includes('fire') || a.prefab.includes('flower_cave') || a.prefab.includes('fissure')) ? 0.85 : 0.0;
+      const isEmissive = (a.prefab.includes('fire') || a.prefab.includes('flower_cave') || a.prefab.includes('fissure') || a.prefab === 'lightflier') ? 0.85 : 0.0;
       const isRuinsProp = (a.prefab.includes('ruins') || a.prefab.includes('pillar')) ? 1.0 : 0.0;
-      let alpha = ((a.flags & 32) ? 0.62 : (a.isPlayer && (a.flags & 128)) ? 0.76 : 1.0) * (vis.fadeAlpha ?? 1.0);
+      const disableFootAO = (isFlying || vis.pivot[1] > 1.0 || hoverY > 0.05) ? 1.0 : 0.0;
+      const isShadowTentacle = a.prefab === 'bigshadowtentacle' || a.prefab === 'shadowtentacle';
+      let alpha = ((a.flags & 32) ? 0.62 : (a.isPlayer && (a.flags & 128)) ? 0.76 : 1.0)
+        * (isShadowTentacle ? 0.55 : 1.0)
+        * (vis.fadeAlpha ?? 1.0);
 
       // DST-authentic foreground tall pillar/tree occlusion fade (FadeObject) around camera->Wilson sightline
       if (playerRay && !a.isPlayer && isTallOccluderProp(a.prefab)) {
@@ -4030,6 +4420,8 @@
       gl.uniform4f(uSprite.uFlash, flashRgb[0], flashRgb[1], flashRgb[2], flashAmt);
       gl.uniform1f(uSprite.uEmissive, isEmissive);
       gl.uniform1f(uSprite.uIsRuinsProp, isRuinsProp);
+      gl.uniform1f(uSprite.uFlatGround, 0.0);
+      gl.uniform1f(uSprite.uDisableFootAO, disableFootAO);
       gl.drawArrays(gl.TRIANGLES, 0, 6);
 
       // 3c. Front-of-body gear pass (body -> head -> hands)
@@ -4037,7 +4429,8 @@
 
       // Save projected hit-test box for click-to-follow
       if (!a.isStatic) {
-        const proj = projectPoint(camInfo.vp, ax, ay + h * 0.45, az, rw, rh);
+        const hitCenterY = ay + Math.max(0.35, vis.pivot[1] - 0.5) * h;
+        const proj = projectPoint(camInfo.vp, ax, hitCenterY, az, rw, rh);
         if (proj) hitCandidates.push({ guid: a.guid, prefab: a.prefab, sx: proj[0], sy: proj[1], r: clamp(460 / proj[2], 14, 72) });
       }
     }
@@ -4140,8 +4533,15 @@
       gl.drawArrays(gl.TRIANGLES, 0, rainBuf.length / 9);
     }
 
+    gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+    gl.disable(gl.BLEND);
     gl.depthMask(true);
     gl.bindVertexArray(null);
+
+    // Prune page-loading holds for entities no longer present in this frame
+    for (const key of [...lastReadySheetVisual.keys()]) {
+      if (!activeHoldKeys.has(key)) lastReadySheetVisual.delete(key);
+    }
 
     // 5. Render 2D Post-Overlay (Charlie Darkness Vignette, Tactical Rings, Floating Damage Numbers)
     drawFxOverlay(interp, camInfo, vfx, rw, rh, dpr);
@@ -4939,8 +5339,14 @@
     $('btnPlay').textContent = state.playing ? 'Pause' : 'Play';
     $('btnPlay').classList.toggle('active', state.playing);
   });
-  $('btnStart').addEventListener('click', () => { state.floatTick = state.minTick; });
-  $('btnEnd').addEventListener('click', () => { state.floatTick = state.maxTick; });
+  $('btnStart').addEventListener('click', () => {
+    lastReadySheetVisual.clear(); lastHoldFrameTick = null;
+    state.floatTick = state.minTick;
+  });
+  $('btnEnd').addEventListener('click', () => {
+    lastReadySheetVisual.clear(); lastHoldFrameTick = null;
+    state.floatTick = state.maxTick;
+  });
   $('btnPrev').addEventListener('click', () => {
     state.playing = false; $('btnPlay').textContent = 'Play';
     state.floatTick = clamp(Math.floor(state.floatTick) - 1, state.minTick, state.maxTick);
@@ -4951,7 +5357,11 @@
   });
   $('selSpeed').addEventListener('change', (e) => { state.speed = parseFloat(e.target.value) || 1.0; });
   $('scrubber').addEventListener('input', (e) => {
-    state.floatTick = clamp(parseFloat(e.target.value) || state.minTick, state.minTick, state.maxTick);
+    const nextTick = clamp(parseFloat(e.target.value) || state.minTick, state.minTick, state.maxTick);
+    if (Math.abs(nextTick - state.floatTick) > 2.0) {
+      lastReadySheetVisual.clear(); lastHoldFrameTick = null;
+    }
+    state.floatTick = nextTick;
   });
   $('selReplay').addEventListener('change', async (e) => {
     if (e.target.value) await selectReplay(e.target.value);
@@ -4998,10 +5408,15 @@
     state.manifest = manifest;
     state.isCaves = detectIsCaves(terrain);
 
-    // Optional animated sprite-sheet index (supports both new `actors` + `gear_atlas` and legacy `sheets`)
+    // Optional animated sprite-sheet index (accepts schema version >= 3 including v4, plus legacy `sheets`)
     try {
       const r = await fetch('./assets/anim_sheets/index.json');
-      if (r.ok) state.animSheets = await r.json();
+      if (r.ok) {
+        const parsed = await r.json();
+        if (parsed && typeof parsed === 'object' && (parsed.version == null || parsed.version >= 1)) {
+          state.animSheets = parsed;
+        }
+      }
     } catch (_) {}
 
     const trange = meta.tick_range || [0, Math.max(0, (meta.total_ticks || 1) - 1)];
@@ -5062,6 +5477,33 @@
     state.staticObstaclesFiltered = (terrain.static_obstacles || []).filter(
       (ob) => !liveIds.has(ob.id) && ob.prefab !== 'warningshadow' && ob.prefab !== 'ruins_cavein_obstacle'
     );
+
+    // Eagerly preload all pages of any multi-page animated sheets present in this replay (eliminates page-switch flicker)
+    if (!EXPORT_MODE) {
+      const replayPrefabs = new Set(['wilson']);
+      if (f0?.player?.prefab) replayPrefabs.add(f0.player.prefab);
+      for (const e of (f0?.entities || [])) { if (e?.prefab) replayPrefabs.add(e.prefab); }
+      for (const ob of state.staticObstaclesFiltered) { if (ob?.prefab) replayPrefabs.add(ob.prefab); }
+      for (const list of [meta?.string_table, meta?.prefabs, meta?.meta?.prefabs]) {
+        if (Array.isArray(list)) {
+          for (const s of list) { if (typeof s === 'string' && s) replayPrefabs.add(s); }
+        }
+      }
+      const metaHint = `${meta?.filename || ''} ${meta?.meta?.scenario_id || ''} ${meta?.meta?.label || ''}`.toLowerCase();
+      if (metaHint.includes('minotaur') || metaHint.includes('guardian') || metaHint.includes('ag_')) {
+        replayPrefabs.add('minotaur');
+      }
+      if (replayPrefabs.has('minotaur') || replayPrefabs.has('ancient_guardian')) {
+        replayPrefabs.add('minotaur_damaged');
+      }
+      for (const pf of replayPrefabs) {
+        const sheet = getActorSheet(pf);
+        if (sheet && ((Array.isArray(sheet.pages) && sheet.pages.length > 1)
+            || (Array.isArray(sheet.carry_pages) && sheet.carry_pages.length > 1))) {
+          preloadMultiPageSheet(sheet, pf === 'wilson' || pf === 'player');
+        }
+      }
+    }
 
     if (f0?.player) {
       state.cam.x = f0.player.pos.x;
@@ -5214,6 +5656,10 @@
       const ft = clamp(Number(floatTick), state.minTick, state.maxTick);
       if (!Number.isFinite(ft)) {
         throw new Error(`Invalid floatTick for renderAt(): ${floatTick}`);
+      }
+      if (lastHoldFrameTick === null || Math.abs(ft - lastHoldFrameTick) > 2.0) {
+        lastReadySheetVisual.clear();
+        lastHoldFrameTick = null;
       }
       state.floatTick = ft;
       const t0 = clamp(Math.floor(ft), state.minTick, state.maxTick);

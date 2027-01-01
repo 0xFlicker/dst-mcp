@@ -25,15 +25,15 @@ use super::{
 };
 
 /// Manifest schema version; bumped whenever sheet layout, pivots, sockets, or gear atlas change.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 /// Native DST `ANIM v4` pixels per DST world unit (exact engine constant for `Transform:SetScale(1)`).
 pub const KLEI_ANIM_PX_PER_WORLD_UNIT: f32 = 150.0;
 
 const MAX_SHEET_WIDTH: u32 = 4096;
 const MAX_SHEET_HEIGHT: u32 = 4096;
 const MAX_SHEET_PAGES: u32 = 8;
-const MULTIPAGE_MIN_CELL_SIZE: u32 = 384;
-const MAX_FRAMES_PER_CLIP: usize = 10;
+const MULTIPAGE_MIN_CELL_SIZE: u32 = 320;
+const MAX_FRAMES_PER_CLIP: usize = 12;
 const MAX_GEAR_ATLAS_DIM: u32 = 2048;
 const MAX_GEAR_FRAMES: u32 = 64;
 const MAX_GEAR_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
@@ -139,14 +139,20 @@ pub struct AnimSheetEntry {
     pub cols: u32,
     pub rows: u32,
     pub total_frames: u32,
-    /// Normalized `[0, 1]` horizontal ground origin (`origin_x / frame_w`).
+    /// Cell-relative horizontal ground origin (`origin_x / frame_w`); may fall outside `[0, 1]`
+    /// when the ground pivot lies outside the sprite cell (e.g., off-center poses).
     pub anchor_x: f32,
-    /// Normalized `[0, 1]` vertical ground origin from top of cell (`origin_y / frame_h`).
+    /// Cell-relative vertical ground origin from top of cell (`origin_y / frame_h`); may fall
+    /// outside `[0, 1]` when the ground pivot lies outside the sprite cell (e.g., airborne flyers
+    /// or hanging ceiling props like `pillar_stalactite` with `anchor_y > 1.0`).
     pub anchor_y: f32,
     /// Exact native DST billboard height in world units (`frame_h / (scale * 150.0) * transform_scale`).
     pub world_height: f32,
     /// Default animation FPS.
     pub fps: f32,
+    /// `true` for flat Klei `ANIM_ORIENTATION.OnGround` prefabs (ponds, lava pools, oasis, ground FX).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub on_ground: bool,
     /// Shared projection parameters (`Klei anim px -> cell px`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<SheetFitMeta>,
@@ -216,8 +222,11 @@ struct ActorSpec {
     transform_scale: f32,
     max_frames: usize,
     static_prop: bool,
+    on_ground: bool,
     tone_ruins_magenta: bool,
     wilson_rig: bool,
+    hide_layers: &'static [&'static str],
+    hide_symbols: &'static [&'static str],
     clips: &'static [ClipSpec],
 }
 
@@ -250,6 +259,8 @@ const WILSON_CLIPS: &[ClipSpec] = &[
 const ROOK_CLIPS: &[ClipSpec] = &[
     clip_aliased("idle", &["idle", "idle_loop"], &[], true),
     clip_aliased("walk_loop", &["walk_loop", "run_loop", "atk"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
     clip("paw_loop", true),
     clip("atk_pre", false),
     clip("atk", true),
@@ -262,6 +273,27 @@ const ROOK_CLIPS: &[ClipSpec] = &[
     clip("jump_atk_pre", false),
     clip("jump_atk_loop", true),
     clip("jump_atk_pst", false),
+    clip("stun_jump_pre", false),
+    clip("stun_pre", false),
+    clip("stun_loop", true),
+    clip("stun_hit", false),
+    clip("stun_pst", false),
+    clip("hit", false),
+    clip("death", false),
+];
+
+const CLOCKWORK_ROOK_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip_aliased("walk_loop", &["walk_loop", "run_loop", "atk"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
+    clip("paw_loop", true),
+    clip("atk_pre", false),
+    clip("atk", true),
+    clip("atk_skid", false),
+    clip("atk_collide", false),
+    clip("atk_pst", false),
+    clip("taunt", false),
     clip("stun_pre", false),
     clip("stun_loop", true),
     clip("stun_hit", false),
@@ -324,14 +356,32 @@ const TENTACLE_CLIPS: &[ClipSpec] = &[
     clip("death", false),
 ];
 
+const SHADOW_TENTACLE_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("breach_pre", false),
+    clip("breach_loop", true),
+    clip("breach_pst", false),
+    clip("atk_pre", false),
+    clip_aliased("atk_loop", &["atk_loop", "atk_pre"], &["atk"], true),
+    clip("atk_idle", false),
+    clip("atk_pst", false),
+    clip("hit", false),
+    clip("death", false),
+];
+
 const TALLBIRD_CLIPS: &[ClipSpec] = &[
     clip_aliased("idle", &["idle", "idle_loop"], &[], true),
+    clip("idle_blink", false),
     clip_aliased("walk_loop", &["walk_loop", "run_loop"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
     clip("atk_pre", false),
     clip("atk", false),
     clip("taunt", false),
     clip("hit", false),
+    clip("sleep_pre", false),
     clip("sleep_loop", true),
+    clip("sleep_pst", false),
     clip("death", false),
 ];
 
@@ -398,11 +448,16 @@ const SLURTLE_CLIPS: &[ClipSpec] = &[
 ];
 
 const WORM_CLIPS: &[ClipSpec] = &[
-    clip_aliased("idle_loop", &["idle_loop", "idle"], &["idle"], true),
+    clip_aliased("mound_idle", &["mound_idle"], &["idle"], true),
+    clip("idle_loop", true),
     clip_aliased("walk_loop", &["walk_loop", "mound"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
     clip("mound", true),
-    clip("mound_idle", true),
     clip("mound_out", false),
+    clip("lure_enter", false),
+    clip("lure_exit", false),
+    clip("pickup", false),
     clip("atk_pre", false),
     clip("atk", false),
     clip("taunt", false),
@@ -492,6 +547,10 @@ const PILLAR_RUINS_CLIPS: &[ClipSpec] = &[
     clip("hit", false),
 ];
 
+const PILLAR_CAVE_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+];
+
 const FLOWER_CAVE_CLIPS: &[ClipSpec] = &[
     clip("idle", true),
     clip("picked", true),
@@ -508,6 +567,11 @@ const SPIDERDEN_CLIPS: &[ClipSpec] = &[
     clip_aliased("cocoon_small", &["cocoon_small", "idle"], &["idle"], true),
     clip("cocoon_medium", true),
     clip("cocoon_large", true),
+    clip("cocoon_small_hit", false),
+    clip("cocoon_medium_hit", false),
+    clip("cocoon_large_hit", false),
+    clip("cocoon_large_hit_combat", false),
+    clip_aliased("cocoon_dead", &["cocoon_dead"], &["death"], false),
 ];
 
 const SPIDERHOLE_CLIPS: &[ClipSpec] = &[
@@ -567,6 +631,111 @@ const CAVE_FERN_CLIPS: &[ClipSpec] = &[
     clip("f10", true),
 ];
 
+const PIGHOUSE_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("lit", true),
+    clip("hit", false),
+    clip("burnt", true),
+];
+
+const POND_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("frozen", true),
+];
+
+const POND_MOS_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_mos", &["idle_mos"], &["idle"], true),
+    clip("frozen", true),
+];
+
+const POND_CAVE_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_cave", &["idle_cave"], &["idle"], true),
+    clip("bubble_cave", true),
+    clip("splash_cave", false),
+    clip_aliased("idle_nitre", &["idle_nitre", "Idle_Nitre"], &[], true),
+];
+
+const LAVA_POND_CLIPS: &[ClipSpec] = &[
+    clip_aliased("bubble_lava", &["bubble_lava"], &["idle"], true),
+];
+
+const OASISLAKE_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("dry_idle", true),
+    clip("wet", true),
+];
+
+const BISHOP_TARGETING_FX_CLIPS: &[ClipSpec] = &[
+    clip("reticule_pre", false),
+    clip_aliased("reticule_loop", &["reticule_loop"], &["idle"], true),
+    clip("reticule_pst", false),
+];
+
+const BISHOP_CHARGE2_FX_CLIPS: &[ClipSpec] = &[
+    clip_aliased("crackle_hit", &["crackle_hit"], &["idle"], false),
+];
+
+const BEE_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("idle_angry", true),
+    clip_aliased("walk_loop", &["walk_loop"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
+    clip("atk", false),
+    clip("hit", false),
+    clip("land", false),
+    clip("land_idle", true),
+    clip("take_off", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const BUTTERFLY_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle", "idle_flight_loop"], &[], true),
+    clip_aliased("flight_cycle", &["flight_cycle", "idle_flight_loop"], &["run"], true),
+    clip("idle_flight_loop", true),
+    clip("land", false),
+    clip("take_off", false),
+    clip("death", false),
+];
+
+const MOSQUITO_CLIPS: &[ClipSpec] = &[
+    clip("idle", true),
+    clip("idle_angry", true),
+    clip_aliased("walk_loop", &["walk_loop"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
+    clip("atk", false),
+    clip("explode_pre", false),
+    clip("explode", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const LIGHTFLIER_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle", &["idle"], &["idle_loop"], true),
+    clip_aliased("walk_loop", &["walk_loop"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
+    clip_aliased("attack", &["attack"], &["atk"], false),
+    clip("hit", false),
+    clip("sleep_pre", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
+const GLOMMER_CLIPS: &[ClipSpec] = &[
+    clip_aliased("idle_loop", &["idle_loop"], &["idle"], true),
+    clip_aliased("walk_loop", &["walk_loop"], &["run"], true),
+    clip("walk_pre", false),
+    clip("walk_pst", false),
+    clip("bored", false),
+    clip("hit", false),
+    clip("sleep_loop", true),
+    clip("death", false),
+];
+
 const ACTOR_SPECS: &[ActorSpec] = &[
     ActorSpec {
         prefab: "wilson",
@@ -586,8 +755,11 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: true,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: WILSON_CLIPS,
     },
     ActorSpec {
@@ -598,308 +770,521 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: ROOK_CLIPS,
+    },
+    ActorSpec {
+        prefab: "minotaur_damaged",
+        build_zip: "rook_rhino_damaged_build",
+        bank_zips: &["rook", "rook_attacks"],
+        frame_size: 448,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: ROOK_CLIPS,
     },
     ActorSpec {
         prefab: "rook",
         build_zip: "rook_build",
         bank_zips: &["rook", "rook_attacks"],
-        frame_size: 256,
+        frame_size: 320,
         transform_scale: 0.66,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
-        clips: ROOK_CLIPS,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: CLOCKWORK_ROOK_CLIPS,
     },
     ActorSpec {
         prefab: "rook_nightmare",
         build_zip: "rook_nightmare",
         bank_zips: &["rook", "rook_attacks"],
-        frame_size: 256,
+        frame_size: 320,
         transform_scale: 0.66,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
-        clips: ROOK_CLIPS,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: CLOCKWORK_ROOK_CLIPS,
     },
     ActorSpec {
         prefab: "knight",
         build_zip: "knight_build",
         bank_zips: &["knight"],
-        frame_size: 144,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: KNIGHT_CLIPS,
     },
     ActorSpec {
         prefab: "knight_nightmare",
         build_zip: "knight_nightmare",
         bank_zips: &["knight"],
-        frame_size: 144,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: KNIGHT_CLIPS,
     },
     ActorSpec {
         prefab: "bishop",
         build_zip: "bishop_build",
         bank_zips: &["bishop"],
-        frame_size: 144,
+        frame_size: 320,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: BISHOP_CLIPS,
     },
     ActorSpec {
         prefab: "bishop_nightmare",
         build_zip: "bishop_nightmare",
         bank_zips: &["bishop"],
-        frame_size: 144,
+        frame_size: 320,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: BISHOP_CLIPS,
     },
     ActorSpec {
         prefab: "spider",
         build_zip: "spider_build",
         bank_zips: &["ds_spider_basic"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: SPIDER_CLIPS,
     },
     ActorSpec {
         prefab: "spider_warrior",
         build_zip: "spider_warrior_build",
         bank_zips: &["ds_spider_basic", "ds_spider_warrior"],
-        frame_size: 120,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: SPIDER_CLIPS,
     },
     ActorSpec {
         prefab: "tentacle",
         build_zip: "tentacle",
         bank_zips: &["tentacle"],
-        frame_size: 256,
+        frame_size: 384,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: TENTACLE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bigshadowtentacle",
+        build_zip: "tentacle_arm_black_build",
+        bank_zips: &["tentacle_arm"],
+        frame_size: 320,
+        transform_scale: 1.3,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: SHADOW_TENTACLE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "shadowtentacle",
+        build_zip: "tentacle_arm_black_build",
+        bank_zips: &["tentacle_arm"],
+        frame_size: 256,
+        transform_scale: 0.5,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: SHADOW_TENTACLE_CLIPS,
     },
     ActorSpec {
         prefab: "tallbird",
         build_zip: "ds_tallbird_basic",
         bank_zips: &["ds_tallbird_basic"],
-        frame_size: 160,
+        frame_size: 320,
         transform_scale: 1.0,
-        max_frames: 8,
+        max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &["beakfull"],
+        hide_symbols: &[],
         clips: TALLBIRD_CLIPS,
     },
     ActorSpec {
         prefab: "beefalo",
         build_zip: "beefalo_build",
         bank_zips: &["beefalo_basic", "beefalo_actions"],
-        frame_size: 256,
+        frame_size: 320,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &["HEAT"],
+        hide_symbols: &[],
         clips: BEEFALO_CLIPS,
     },
     ActorSpec {
         prefab: "bunnyman",
         build_zip: "manrabbit_build",
         bank_zips: &["manrabbit_basic", "manrabbit_attacks", "manrabbit_actions"],
-        frame_size: 128,
+        frame_size: 320,
         transform_scale: 1.25,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &["hat", "ARM_carry", "HAIR_HAT"],
+        hide_symbols: &[],
         clips: BUNNYMAN_CLIPS,
     },
     ActorSpec {
         prefab: "pigman",
         build_zip: "pig_build",
         bank_zips: &["ds_pig_basic", "ds_pig_attacks", "ds_pig_actions"],
-        frame_size: 128,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &["hat", "ARM_carry", "ARM_carry_up"],
+        hide_symbols: &[],
         clips: PIGMAN_CLIPS,
     },
     ActorSpec {
         prefab: "hound",
         build_zip: "hound",
         bank_zips: &["hound_basic"],
-        frame_size: 120,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: HOUND_CLIPS,
     },
     ActorSpec {
         prefab: "firehound",
         build_zip: "hound_red",
         bank_zips: &["hound_basic"],
-        frame_size: 120,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: HOUND_CLIPS,
     },
     ActorSpec {
         prefab: "icehound",
         build_zip: "hound_ice",
         bank_zips: &["hound_basic"],
-        frame_size: 120,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: HOUND_CLIPS,
     },
     ActorSpec {
         prefab: "slurtle",
         build_zip: "slurtle",
         bank_zips: &["slurtle"],
-        frame_size: 128,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: SLURTLE_CLIPS,
     },
     ActorSpec {
         prefab: "worm",
         build_zip: "worm",
         bank_zips: &["worm"],
-        frame_size: 136,
+        frame_size: 320,
         transform_scale: 1.0,
-        max_frames: 8,
+        max_frames: 12,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: WORM_CLIPS,
     },
     ActorSpec {
         prefab: "bat",
         build_zip: "bat_basic",
         bank_zips: &["bat_basic"],
-        frame_size: 120,
+        frame_size: 320,
         transform_scale: 0.75,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: BAT_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bee",
+        build_zip: "bee_build",
+        bank_zips: &["bee"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: BEE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "killerbee",
+        build_zip: "bee_angry_build",
+        bank_zips: &["bee"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: BEE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "butterfly",
+        build_zip: "butterfly_basic",
+        bank_zips: &["butterfly_basic"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: BUTTERFLY_CLIPS,
+    },
+    ActorSpec {
+        prefab: "mosquito",
+        build_zip: "mosquito",
+        bank_zips: &["mosquito"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &["body_2", "body_3", "body_4"],
+        hide_symbols: &[],
+        clips: MOSQUITO_CLIPS,
+    },
+    ActorSpec {
+        prefab: "lightflier",
+        build_zip: "lightflier",
+        bank_zips: &["lightflier"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: LIGHTFLIER_CLIPS,
+    },
+    ActorSpec {
+        prefab: "glommer",
+        build_zip: "glommer",
+        bank_zips: &["glommer"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 8,
+        static_prop: false,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: GLOMMER_CLIPS,
     },
     ActorSpec {
         prefab: "monkey",
         build_zip: "kiki_basic",
         bank_zips: &["kiki_basic"],
-        frame_size: 120,
+        frame_size: 320,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: MONKEY_CLIPS,
     },
     ActorSpec {
         prefab: "crawlinghorror",
         build_zip: "shadow_insanity1_basic",
         bank_zips: &["shadow_insanity1_basic"],
-        frame_size: 144,
+        frame_size: 320,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: SHADOW_CLIPS,
     },
     ActorSpec {
         prefab: "terrorbeak",
         build_zip: "shadow_insanity2_basic",
         bank_zips: &["shadow_insanity2_basic"],
-        frame_size: 144,
+        frame_size: 320,
         transform_scale: 1.0,
         max_frames: 8,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: SHADOW_CLIPS,
     },
     ActorSpec {
         prefab: "deerclops",
         build_zip: "deerclops_build",
         bank_zips: &["deerclops_basic", "deerclops_actions"],
-        frame_size: 384,
+        frame_size: 512,
         transform_scale: 1.65,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &["head_neutral", "gestalt_eye"],
+        hide_symbols: &[],
         clips: DEERCLOPS_CLIPS,
     },
     ActorSpec {
         prefab: "dragonfly",
         build_zip: "dragonfly_build",
         bank_zips: &["dragonfly_basic", "dragonfly_actions"],
-        frame_size: 384,
+        frame_size: 512,
         transform_scale: 1.30,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: DRAGONFLY_CLIPS,
     },
     ActorSpec {
         prefab: "bearger",
         build_zip: "bearger_build",
         bank_zips: &["bearger_basic", "bearger_actions"],
-        frame_size: 384,
+        frame_size: 512,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: false,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: BEARGER_CLIPS,
     },
     ActorSpec {
@@ -910,8 +1295,11 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: true,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: STATUE_RUINS_CLIPS,
     },
     ActorSpec {
@@ -922,94 +1310,191 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: true,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: STATUE_RUINS_CLIPS,
     },
     ActorSpec {
         prefab: "pillar_ruins",
         build_zip: "pillar_ruins",
         bank_zips: &["pillar_ruins"],
-        frame_size: 256,
-        // `pillar_ruins.zip` includes ~977px of off-screen cave ceiling fade shaft (`y=-2406..112`,
-        // 17.8u unscaled). Scaling by 0.48 yields ~8.4u total billboard height (~3.15u base width).
-        transform_scale: 0.48,
+        frame_size: 768,
+        transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: true,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: PILLAR_RUINS_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pillar_cave",
+        build_zip: "pillar_cave",
+        bank_zips: &["pillar_cave"],
+        frame_size: 768,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: PILLAR_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pillar_cave_rock",
+        build_zip: "pillar_cave_rock",
+        bank_zips: &["pillar_cave_rock"],
+        frame_size: 768,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: PILLAR_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pillar_cave_flintless",
+        build_zip: "pillar_cave_flintless",
+        bank_zips: &["pillar_cave_flintless"],
+        frame_size: 768,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: PILLAR_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pillar_stalactite",
+        build_zip: "pillar_stalactite",
+        bank_zips: &["pillar_stalactite"],
+        frame_size: 512,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: PILLAR_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pillar_algae",
+        build_zip: "pillar_algae",
+        bank_zips: &["pillar_algae"],
+        frame_size: 768,
+        transform_scale: 1.0,
+        max_frames: 1,
+        static_prop: true,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: PILLAR_CAVE_CLIPS,
     },
     ActorSpec {
         prefab: "flower_cave",
         build_zip: "bulb_plant_single",
         bank_zips: &["bulb_plant_single"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 4,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: FLOWER_CAVE_CLIPS,
     },
     ActorSpec {
         prefab: "flower_cave_double",
         build_zip: "bulb_plant_double",
         bank_zips: &["bulb_plant_double"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 4,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: FLOWER_CAVE_CLIPS,
     },
     ActorSpec {
         prefab: "flower_cave_triple",
         build_zip: "bulb_plant_triple",
         bank_zips: &["bulb_plant_triple"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 4,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: FLOWER_CAVE_CLIPS,
     },
     ActorSpec {
         prefab: "rock1",
         build_zip: "rock",
         bank_zips: &["rock"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: ROCK_CLIPS,
     },
     ActorSpec {
         prefab: "rock2",
         build_zip: "rock2",
         bank_zips: &["rock2"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: ROCK_CLIPS,
     },
     ActorSpec {
         prefab: "spiderden",
         build_zip: "spider_cocoon",
         bank_zips: &["spider_cocoon"],
-        frame_size: 256,
+        frame_size: 384,
         transform_scale: 1.0,
-        max_frames: 1,
+        max_frames: 6,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &["bedazzled_flare"],
         clips: SPIDERDEN_CLIPS,
     },
     ActorSpec {
@@ -1020,9 +1505,27 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: SPIDERHOLE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pighouse",
+        build_zip: "pig_house",
+        bank_zips: &["pig_house"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 6,
+        static_prop: true,
+        on_ground: false,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: PIGHOUSE_CLIPS,
     },
     ActorSpec {
         prefab: "ancient_altar",
@@ -1032,69 +1535,193 @@ const ACTOR_SPECS: &[ActorSpec] = &[
         transform_scale: 1.0,
         max_frames: 4,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: true,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: ANCIENT_ALTAR_CLIPS,
     },
     ActorSpec {
         prefab: "wall_ruins",
         build_zip: "wall_ruins",
         bank_zips: &["wall"],
-        frame_size: 128,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: true,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: WALL_RUINS_CLIPS,
     },
     ActorSpec {
         prefab: "campfire",
         build_zip: "campfire",
         bank_zips: &["campfire"],
-        frame_size: 112,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: CAMPFIRE_CLIPS,
     },
     ActorSpec {
         prefab: "evergreen",
         build_zip: "evergreen_new",
         bank_zips: &["evergreen_short_normal", "evergreen_tall_old"],
-        frame_size: 160,
+        frame_size: 384,
         transform_scale: 1.0,
         max_frames: 4,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: EVERGREEN_CLIPS,
     },
     ActorSpec {
         prefab: "ruins_cavein_obstacle",
         build_zip: "rock_ruins",
         bank_zips: &["rock_ruins"],
-        frame_size: 256,
+        frame_size: 384,
         transform_scale: 1.0,
         max_frames: 10,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: true,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: RUINS_CAVEIN_CLIPS,
     },
     ActorSpec {
         prefab: "cave_fern",
         build_zip: "cave_ferns",
         bank_zips: &["cave_ferns"],
-        frame_size: 160,
+        frame_size: 256,
         transform_scale: 1.0,
         max_frames: 1,
         static_prop: true,
+        on_ground: false,
         tone_ruins_magenta: false,
         wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
         clips: CAVE_FERN_CLIPS,
+    },
+    // Authentic Klei ANIM_ORIENTATION.OnGround prefabs (ponds, lava pools, oasis, ground FX)
+    ActorSpec {
+        prefab: "pond",
+        build_zip: "marsh_tile",
+        bank_zips: &["marsh_tile"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: POND_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pond_mos",
+        build_zip: "marsh_tile",
+        bank_zips: &["marsh_tile"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: POND_MOS_CLIPS,
+    },
+    ActorSpec {
+        prefab: "pond_cave",
+        build_zip: "marsh_tile",
+        bank_zips: &["marsh_tile"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: POND_CAVE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "lava_pond",
+        build_zip: "lava_tile",
+        bank_zips: &["lava_tile"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: LAVA_POND_CLIPS,
+    },
+    ActorSpec {
+        prefab: "oasislake",
+        build_zip: "oasis_tile",
+        bank_zips: &["oasis_tile"],
+        frame_size: 384,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: OASISLAKE_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bishop_targeting_fx",
+        build_zip: "bishop",
+        bank_zips: &["bishop"],
+        frame_size: 256,
+        transform_scale: 1.0,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: BISHOP_TARGETING_FX_CLIPS,
+    },
+    ActorSpec {
+        prefab: "bishop_charge2_fx",
+        build_zip: "wx78_taser_blast_fx",
+        bank_zips: &["wx78_taser_blast_fx"],
+        frame_size: 256,
+        transform_scale: 1.25,
+        max_frames: 10,
+        static_prop: true,
+        on_ground: true,
+        tone_ruins_magenta: false,
+        wilson_rig: false,
+        hide_layers: &[],
+        hide_symbols: &[],
+        clips: BISHOP_CHARGE2_FX_CLIPS,
     },
 ];
 
@@ -1340,7 +1967,16 @@ fn is_wilson_equip_only_layer(layer_name_hash: u32, symbol_hash: u32) -> bool {
     ) || matches!(symbol_hash, H_SYM_LANTERN_OVERLAY | H_SYM_BACKPACK)
 }
 
-fn should_hide_layer(layer: &Layer, filter: LayerFilter) -> bool {
+#[derive(Clone, Copy, Default)]
+struct ActorHideRules<'a> {
+    layers: &'a [u32],
+    symbols: &'a [u32],
+}
+
+fn should_hide_layer(layer: &Layer, filter: LayerFilter, hide: ActorHideRules<'_>) -> bool {
+    if hide.layers.contains(&layer.layer_name_hash) || hide.symbols.contains(&layer.symbol) {
+        return true;
+    }
     match filter {
         LayerFilter::None => false,
         LayerFilter::WilsonBase { show_carry_arm } => {
@@ -1681,6 +2317,9 @@ fn sample_indices(total: usize, max_frames: usize) -> Vec<usize> {
 }
 
 /// O(1) symbol bucket + O(log k) binary search lookup with explicit step accounting.
+///
+/// Strictly requires `p.frames.contains(&frame)` matching real Klei `BILD v6` semantics so
+/// intentional blank gaps between symbol frame spans never resurrect an earlier frame's piece.
 fn find_piece<'a>(
     build: &'a ParsedBuild<'_>,
     symbol: u32,
@@ -1697,7 +2336,6 @@ fn find_piece<'a>(
     let pos = bucket.partition_point(|&idx| build.pieces[idx].frames.start <= frame);
     let steps = (bucket.len().ilog2() as u64).max(1);
     charge(lookup_budget, steps, "pose piece search")?;
-    let mut best_earlier: Option<&'a Piece> = None;
     let mut scan = pos;
     let mut scanned = 0usize;
     while scan > 0 && scanned < 4 {
@@ -1708,27 +2346,21 @@ fn find_piece<'a>(
         if p.frames.contains(&frame) {
             return Ok(Some(p));
         }
-        if best_earlier.is_none() && p.frames.start <= frame {
-            best_earlier = Some(p);
-        }
     }
-    if pos < bucket.len() {
-        Ok(best_earlier)
-    } else {
-        Ok(None)
-    }
+    Ok(None)
 }
 
 fn transform_pose(
     build: &ParsedBuild<'_>,
     layers: &[Layer],
     filter: LayerFilter,
+    hide: ActorHideRules<'_>,
 ) -> Result<Vec<Vertex>, KtexError> {
     let mut verts = Vec::new();
     let mut lookup_budget = MAX_LOOKUP_STEPS_PER_POSE;
     for layer in layers.iter().rev() {
         charge(&mut lookup_budget, 1, "pose layer")?;
-        if should_hide_layer(layer, filter) {
+        if should_hide_layer(layer, filter, hide) {
             continue;
         }
         if is_hidden_symbol(layer.symbol, &build.symbol_names) {
@@ -1819,7 +2451,7 @@ fn compute_shared_fit(
 /// Computes game-accurate native DST billboard height in world units (`4.0u` per ground tile).
 fn compute_world_height(fit: SharedFrameFit, transform_scale: f32) -> f32 {
     let raw = (fit.frame_h as f32 / (fit.scale * KLEI_ANIM_PX_PER_WORLD_UNIT)) * transform_scale;
-    (raw.clamp(0.4, 14.0) * 1000.0).round() / 1000.0
+    (raw.clamp(0.4, 24.0) * 1000.0).round() / 1000.0
 }
 
 /// Converts raw Klei Ruins nightmare-key hot-magenta patches (`#FF00C8`) into authentic weathered
@@ -2179,6 +2811,13 @@ fn extract_actor_sheet(
     // so every actor gets maximum sharpness up to `spec.frame_size` while staying <= 4096x4096.
     let max_total_cells = ((MAX_SHEET_WIDTH / 64) * (MAX_SHEET_HEIGHT / 64)) as usize;
 
+    let hide_layer_hashes: Vec<u32> = spec.hide_layers.iter().map(|s| klei_hash(s)).collect();
+    let hide_symbol_hashes: Vec<u32> = spec.hide_symbols.iter().map(|s| klei_hash(s)).collect();
+    let hide_rules = ActorHideRules {
+        layers: &hide_layer_hashes,
+        symbols: &hide_symbol_hashes,
+    };
+
     // Collect sampled poses, optional carry poses & sockets, and clip spans (deduplicating
     // identical source clips across facings/aliases so 0xFF clips aren't duplicated in PNG!).
     let mut base_poses: Vec<Vec<Vertex>> = Vec::new();
@@ -2234,10 +2873,11 @@ fn extract_actor_sheet(
                 let mut added = 0u32;
                 for &idx in &indices {
                     let layers = &clip.frames[idx];
-                    let verts = transform_pose(&build, layers, base_filter)?;
+                    let verts = transform_pose(&build, layers, base_filter, hide_rules)?;
                     base_poses.push(verts);
                     if spec.wilson_rig {
-                        let cverts = transform_pose(&build, layers, LayerFilter::WilsonCarry)?;
+                        let cverts =
+                            transform_pose(&build, layers, LayerFilter::WilsonCarry, hide_rules)?;
                         carry_poses.push(cverts);
                         frame_sockets.push(extract_frame_sockets(layers));
                     }
@@ -2378,6 +3018,7 @@ fn extract_actor_sheet(
         anchor_y: (fit.anchor_y * 1_000_000.0).round() / 1_000_000.0,
         world_height,
         fps: (default_fps * 10.0).round() / 10.0,
+        on_ground: spec.on_ground,
         fit: Some(SheetFitMeta {
             scale: (fit.scale * 10_000.0).round() / 10_000.0,
             origin_x: fit.origin_x,
@@ -2770,10 +3411,10 @@ pub fn extract_anim_sheets(
 
 fn default_anim_sheets_budget() -> ExtractionBudget {
     ExtractionBudget {
-        bytes: 1024 * 1024 * 1024,
-        pixels: 512 * 1024 * 1024,
-        crop_pixels: 768 * 1024 * 1024,
-        sprites: 32_768,
+        bytes: 2 * 1024 * 1024 * 1024,
+        pixels: 1536 * 1024 * 1024,
+        crop_pixels: 3072 * 1024 * 1024,
+        sprites: 65_536,
         ..Default::default()
     }
 }
@@ -3309,11 +3950,24 @@ mod tests {
         assert_eq!(layers[4].layer_name_hash, H_LAYER_ARM_CARRY);
 
         // Visibility filter hides HAT on both base & carry, hides ARM_carry on base idle, shows on carry.
-        assert!(should_hide_layer(&layers[0], LayerFilter::WilsonBase { show_carry_arm: false }));
-        assert!(should_hide_layer(&layers[0], LayerFilter::WilsonCarry));
-        assert!(should_hide_layer(&layers[4], LayerFilter::WilsonBase { show_carry_arm: false }));
-        assert!(!should_hide_layer(&layers[4], LayerFilter::WilsonBase { show_carry_arm: true }));
-        assert!(!should_hide_layer(&layers[4], LayerFilter::WilsonCarry));
+        let no_hide = ActorHideRules::default();
+        assert!(should_hide_layer(
+            &layers[0],
+            LayerFilter::WilsonBase { show_carry_arm: false },
+            no_hide
+        ));
+        assert!(should_hide_layer(&layers[0], LayerFilter::WilsonCarry, no_hide));
+        assert!(should_hide_layer(
+            &layers[4],
+            LayerFilter::WilsonBase { show_carry_arm: false },
+            no_hide
+        ));
+        assert!(!should_hide_layer(
+            &layers[4],
+            LayerFilter::WilsonBase { show_carry_arm: true },
+            no_hide
+        ));
+        assert!(!should_hide_layer(&layers[4], LayerFilter::WilsonCarry, no_hide));
 
         // Socket extraction captures swap_hat (in front of headbase), swap_body_tall fallback (behind torso), swap_object (behind torso).
         let sock = extract_frame_sockets(layers);
@@ -3530,7 +4184,7 @@ mod tests {
                 transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             })
             .collect();
-        assert!(transform_pose(&build, &ok_layers, LayerFilter::None).is_ok());
+        assert!(transform_pose(&build, &ok_layers, LayerFilter::None, ActorHideRules::default()).is_ok());
 
         let huge_layers: Vec<Layer> = (0..4096u32)
             .map(|i| Layer {
@@ -3540,7 +4194,164 @@ mod tests {
                 transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
             })
             .collect();
-        assert!(transform_pose(&build, &huge_layers, LayerFilter::None).is_err());
+        assert!(transform_pose(&build, &huge_layers, LayerFilter::None, ActorHideRules::default()).is_err());
+    }
+
+    #[test]
+    fn find_piece_returns_none_in_blank_frame_gaps() {
+        let bild_bytes = make_custom_bild(
+            "atlas-0.tex",
+            &[
+                ("horn", 0, 5, -20.0, -40.0, 20.0, 0.0),   // frames 0..5
+                ("horn", 10, 5, -25.0, -45.0, 25.0, 0.0),  // frames 10..15
+            ],
+        );
+        let build = parse_build_v6(&bild_bytes).unwrap();
+        let sym = klei_hash("horn");
+        let mut budget = MAX_LOOKUP_STEPS_PER_POSE;
+
+        assert_eq!(
+            find_piece(&build, sym, 0, &mut budget).unwrap().map(|p| p.frames.clone()),
+            Some(0..5)
+        );
+        assert_eq!(
+            find_piece(&build, sym, 4, &mut budget).unwrap().map(|p| p.frames.clone()),
+            Some(0..5)
+        );
+        // Intentional blank gap between 0..5 and 10..15 must return None (never resurrect 0..5!).
+        assert!(find_piece(&build, sym, 5, &mut budget).unwrap().is_none());
+        assert!(find_piece(&build, sym, 7, &mut budget).unwrap().is_none());
+        assert!(find_piece(&build, sym, 9, &mut budget).unwrap().is_none());
+        assert_eq!(
+            find_piece(&build, sym, 10, &mut budget).unwrap().map(|p| p.frames.clone()),
+            Some(10..15)
+        );
+        assert!(find_piece(&build, sym, 15, &mut budget).unwrap().is_none());
+    }
+
+    #[test]
+    fn actor_hide_layers_and_hide_symbols_filter_matching_layers() {
+        let bild_bytes = make_custom_bild(
+            "atlas-0.tex",
+            &[
+                ("torso", 0, 1, -30.0, -90.0, 30.0, 0.0),
+                ("beak_sym", 0, 1, -15.0, -140.0, 15.0, -110.0),
+                ("bedazzled_flare", 0, 1, -50.0, -180.0, 50.0, -100.0),
+            ],
+        );
+        let build = parse_build_v6(&bild_bytes).unwrap();
+        let layers = vec![
+            Layer {
+                symbol: klei_hash("torso"),
+                frame: 0,
+                layer_name_hash: klei_hash("torso"),
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            },
+            Layer {
+                symbol: klei_hash("beak_sym"),
+                frame: 0,
+                layer_name_hash: klei_hash("BEAKFULL"),
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            },
+            Layer {
+                symbol: klei_hash("BEDAZZLED_FLARE"),
+                frame: 0,
+                layer_name_hash: klei_hash("flare_layer"),
+                transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            },
+        ];
+
+        // No hide rules: all 3 pieces (3 * 6 = 18 vertices).
+        let all = transform_pose(&build, &layers, LayerFilter::None, ActorHideRules::default())
+            .unwrap();
+        assert_eq!(all.len(), 18);
+
+        // Hide layer "beakfull" (case-insensitive match against "BEAKFULL"): 2 pieces (12 vertices).
+        let layer_hashes = [klei_hash("beakfull")];
+        let hide_layer = transform_pose(
+            &build,
+            &layers,
+            LayerFilter::None,
+            ActorHideRules {
+                layers: &layer_hashes,
+                symbols: &[],
+            },
+        )
+        .unwrap();
+        assert_eq!(hide_layer.len(), 12);
+
+        // Hide symbol "bedazzled_flare" (case-insensitive match): 2 pieces (12 vertices).
+        let sym_hashes = [klei_hash("bedazzled_flare")];
+        let hide_sym = transform_pose(
+            &build,
+            &layers,
+            LayerFilter::None,
+            ActorHideRules {
+                layers: &[],
+                symbols: &sym_hashes,
+            },
+        )
+        .unwrap();
+        assert_eq!(hide_sym.len(), 12);
+
+        // Hide both: only "torso" remains (6 vertices).
+        let hide_both = transform_pose(
+            &build,
+            &layers,
+            LayerFilter::None,
+            ActorHideRules {
+                layers: &layer_hashes,
+                symbols: &sym_hashes,
+            },
+        )
+        .unwrap();
+        assert_eq!(hide_both.len(), 6);
+    }
+
+    #[test]
+    fn on_ground_serializes_conditionally_and_world_height_supports_tall_pillars() {
+        // Tall pillar (~17.5u): must not be squashed to 14.0u, clamped only at 24.0u.
+        let pillar_poses = vec![vec![
+            Vertex { x: -350.0, y: -2400.0, u: 0.0, v: 0.0, page: 0 },
+            Vertex { x: 350.0, y: -2400.0, u: 1.0, v: 0.0, page: 0 },
+            Vertex { x: 350.0, y: 120.0, u: 1.0, v: 1.0, page: 0 },
+        ]];
+        let fit = compute_shared_fit(&pillar_poses, 768, 768).unwrap();
+        let wh = compute_world_height(fit, 1.0);
+        assert!(wh > 16.5 && wh < 18.0, "expected ~17.0u tall pillar, got {wh}");
+
+        let base_entry = AnimSheetEntry {
+            prefab: "pond".into(),
+            path: "anim_sheets/gen-0/pond.png".into(),
+            sheet_file: Some("gen-0/pond.png".into()),
+            pages: None,
+            cells_per_page: None,
+            carry_sheet: None,
+            frame_w: 256,
+            frame_h: 256,
+            cols: 1,
+            rows: 1,
+            total_frames: 1,
+            anchor_x: 0.5,
+            anchor_y: 0.5,
+            world_height: 4.0,
+            fps: 10.0,
+            on_ground: false,
+            fit: None,
+            facings: vec!["down".into()],
+            clips: BTreeMap::new(),
+            sockets: None,
+        };
+        let s_false = serde_json::to_string(&base_entry).unwrap();
+        assert!(!s_false.contains("on_ground"));
+        let ground_entry = AnimSheetEntry {
+            on_ground: true,
+            ..base_entry
+        };
+        let s_true = serde_json::to_string(&ground_entry).unwrap();
+        assert!(s_true.contains("\"on_ground\":true"));
+        assert!(serde_json::from_str::<AnimSheetEntry>(&s_true).unwrap().on_ground);
+        assert!(!serde_json::from_str::<AnimSheetEntry>(&s_false).unwrap().on_ground);
     }
 
     #[test]
