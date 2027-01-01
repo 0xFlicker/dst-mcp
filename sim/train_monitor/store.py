@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 from urllib.parse import unquote, urlparse
 
 os.environ.setdefault("MLFLOW_DISABLE_AGENT_HINT", "1")
@@ -41,6 +41,134 @@ RESERVED_TAG_PREFIXES = ("dst.", "mlflow.")
 ALLOWED_HEARTBEAT_STATUSES = frozenset({"running", "finished", "failed", "stopped"})
 _IMMUTABLE_CKPT_RE = re.compile(r"^best-step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
 _REGISTERED_CKPT_RE = re.compile(r"^step-(\d+)-([0-9a-fA-F]{8,})\.pt$")
+
+
+def _family_from_shard(shard: str | None) -> str:
+    s = str(shard or "").strip().lower()
+    if s in ("overworld", "ow"):
+        return "ow"
+    if s in ("caves", "cv"):
+        return "cv"
+    if s in ("ag", "guardian", "ancient_guardian"):
+        return "ag"
+    return "other"
+
+
+def _extract_segment_scenarios(seg: Mapping[str, Any]) -> set[str]:
+    names: set[str] = set()
+    for key in ("pool_options", "eval_pool_options"):
+        opts = seg.get(key)
+        if not isinstance(opts, Mapping):
+            continue
+        for mix_key in ("scenario_mix", "lane_scenarios"):
+            mix = opts.get(mix_key)
+            if isinstance(mix, str):
+                for part in mix.split(","):
+                    cleaned = part.strip().lower()
+                    if cleaned:
+                        names.add(cleaned)
+            elif isinstance(mix, Mapping):
+                for k in mix.keys():
+                    cleaned = str(k).strip().lower()
+                    if cleaned:
+                        names.add(cleaned)
+            elif isinstance(mix, (list, tuple, set)):
+                for item in mix:
+                    if isinstance(item, str) and item.strip():
+                        names.add(item.strip().lower())
+    return names
+
+
+def _non_guardian_family(shard: str | None, scenarios: set[str]) -> str:
+    """Resolve non-Guardian family (`'ow'`, `'cv'`, or `'other'`) when non-AG scenarios exist.
+
+    Never returns `'ag'` even when `shard` is `'ag'`/`'guardian'`/`'ancient_guardian'`.
+    """
+    other = {n for n in scenarios if n != "ancient_guardian"}
+    has_cv = any(n.startswith("cv_") or n == "caves_survival" for n in other)
+    has_ow = any(n.startswith("ow_") or n in ("overworld_survival", "spider_combat") for n in other)
+    if has_ow and not has_cv:
+        return "ow"
+    if has_cv and not has_ow:
+        return "cv"
+    shard_fam = _family_from_shard(shard)
+    if shard_fam in ("ow", "cv"):
+        return shard_fam
+    if has_cv or "ancient_guardian" in scenarios or shard_fam == "ag":
+        return "cv"
+    return "other"
+
+
+def _classify_run_family(
+    *,
+    shard: str | None,
+    experiment: str | None,
+    segments: Sequence[Mapping[str, Any]],
+    latest_eval: Mapping[str, Any] | None,
+    latest_metric: Mapping[str, Any] | None,
+    tags: Mapping[str, Any],
+) -> tuple[str, bool]:
+    """Derive authoritative `(run_family, is_guardian)` from recorded scenario/eval/shard metadata.
+
+    `run_family` is one of `'ow'`, `'cv'`, `'ag'`, or `'other'`, and strictly enforces the
+    invariant `is_guardian == (run_family == 'ag')`.
+    `'ag'` is assigned ONLY when aggregated observed scenario evidence across segment
+    `pool_options`/`eval_pool_options`, latest eval `tiers`/`episodes`, and latest metric
+    `scenario_weights`/`ema` is non-empty and exclusively `'ancient_guardian'` (zero
+    contradictory non-Guardian scenarios across any evidence source), OR when no scenario
+    evidence has been recorded yet and explicit metadata (`dst.run_family`, `dst.family`,
+    `shard`, or `experiment`) identifies a Guardian-only run.
+    """
+    observed: set[str] = set()
+    for seg in segments:
+        if isinstance(seg, Mapping):
+            observed.update(_extract_segment_scenarios(seg))
+
+    if isinstance(latest_eval, Mapping):
+        tiers = latest_eval.get("tiers")
+        if isinstance(tiers, Mapping):
+            for k in tiers.keys():
+                s = str(k).strip().lower()
+                if s:
+                    observed.add(s)
+        episodes = latest_eval.get("episodes")
+        if isinstance(episodes, list):
+            for ep in episodes:
+                if isinstance(ep, Mapping) and ep.get("scenario"):
+                    s = str(ep["scenario"]).strip().lower()
+                    if s:
+                        observed.add(s)
+
+    if isinstance(latest_metric, Mapping):
+        for mk in ("scenario_weights", "ema"):
+            obj = latest_metric.get(mk)
+            if isinstance(obj, Mapping):
+                for k in obj.keys():
+                    s = str(k).strip().lower()
+                    if s:
+                        observed.add(s)
+
+    if observed:
+        if observed == {"ancient_guardian"}:
+            return "ag", True
+        return _non_guardian_family(shard, observed), False
+
+    for tk in ("dst.run_family", "dst.family"):
+        tv = str(tags.get(tk) or "").strip().lower()
+        if tv in ("ag", "guardian", "ancient_guardian"):
+            return "ag", True
+        if tv in ("ow", "overworld"):
+            return "ow", False
+        if tv in ("cv", "caves"):
+            return "cv", False
+    shard_low = str(shard or "").strip().lower()
+    if shard_low in ("ag", "guardian", "ancient_guardian"):
+        return "ag", True
+    exp_low = str(experiment or "").strip().lower()
+    if exp_low in ("ag", "guardian", "ancient-guardian", "ancient_guardian"):
+        return "ag", True
+    fam = _family_from_shard(shard)
+    return fam, (fam == "ag")
 
 
 def _normalize_behavior_text(text: str | None) -> str | None:
@@ -1310,14 +1438,26 @@ class MonitorStore:
                         elif params.get("total_steps") and str(params["total_steps"]).isdigit():
                             total_steps = int(params["total_steps"])
 
+                        shard_val = tags.get("dst.shard") or (latest_m or {}).get("shard") or "overworld"
+                        run_family, is_guardian = _classify_run_family(
+                            shard=shard_val,
+                            experiment=exp.name,
+                            segments=segments,
+                            latest_eval=latest_eval_full,
+                            latest_metric=latest_m,
+                            tags=tags,
+                        )
+
                         out.append({
                             "run_id": rid,
                             "experiment": exp.name,
                             "run_key": tags.get("dst.run_key") or run.info.run_name or rid,
                             "run_name": run.info.run_name or rid,
                             "status": status,
-                            "shard": tags.get("dst.shard") or (latest_m or {}).get("shard") or "overworld",
+                            "shard": shard_val,
                             "stage": tags.get("dst.stage") or "full",
+                            "run_family": run_family,
+                            "is_guardian": is_guardian,
                             "host_type": (hb or {}).get("host_type") or tags.get("dst.host_type") or "unknown",
                             "hostname": (hb or {}).get("hostname") or tags.get("dst.hostname") or "",
                             "git_short_sha": tags.get("dst.latest_git_short_sha") or "",

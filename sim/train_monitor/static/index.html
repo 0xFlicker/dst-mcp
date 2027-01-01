@@ -19,6 +19,8 @@
     --err: #f87171;
     --purple: #a78bfa;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --header-h: 49px;
+    --sidebar-w: 316px;
   }
   * { box-sizing: border-box; }
   body {
@@ -26,23 +28,25 @@
     font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   header {
-    display: flex; align-items: center; justify-content: space-between;
-    padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px;
+    padding: 8px 14px; background: var(--panel); border-bottom: 1px solid var(--border);
     position: sticky; top: 0; z-index: 20;
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 15px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; font-size: 14.5px; min-width: 0; }
   .pill {
     display: inline-flex; align-items: center; gap: 5px;
     padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
     border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
   }
+  .pill.sm { padding: 1px 6px; font-size: 10px; gap: 4px; }
   .pill.live { color: var(--ok); border-color: rgba(52,211,153,.35); background: rgba(52,211,153,.1); }
   .pill.warn { color: var(--warn); border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.12); }
   .pill.err { color: var(--err); border-color: rgba(248,113,113,.4); background: rgba(248,113,113,.14); }
   .pill.info { color: var(--accent); border-color: rgba(78,161,255,.35); background: rgba(78,161,255,.12); }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; display: inline-block; flex: 0 0 auto; }
+  .pill.sm .dot { width: 6px; height: 6px; }
 
-  nav.tabs { display: flex; gap: 6px; }
+  nav.tabs { display: flex; flex-wrap: wrap; gap: 6px; }
   nav.tabs button, .btn {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 5px 11px; font-size: 12px; font-weight: 600; cursor: pointer;
@@ -53,41 +57,166 @@
   .btn.sm { padding: 3px 7px; font-size: 11px; }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .btn:hover:not(:disabled) { filter: brightness(1.15); }
-
-  main { padding: 14px 16px; max-width: 1760px; margin: 0 auto; }
-
-  .fleet-grid {
-    display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
-    gap: 10px; margin-bottom: 14px;
+  .sidebar-toggle-btn {
+    display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px;
   }
+
+  .app-shell {
+    display: grid;
+    grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+    align-items: start;
+    min-height: calc(100vh - var(--header-h));
+  }
+  .app-shell.sidebar-collapsed {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .app-shell.sidebar-collapsed .fleet-sidebar {
+    display: none;
+  }
+
+  .fleet-sidebar {
+    position: sticky;
+    top: var(--header-h);
+    height: calc(100vh - var(--header-h));
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border-right: 1px solid var(--border);
+    min-width: 0;
+    overflow: hidden;
+  }
+  .sidebar-head {
+    flex: 0 0 auto;
+    padding: 9px 10px 8px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    background: var(--panel);
+  }
+  .sidebar-title-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+  .sidebar-title {
+    display: flex; align-items: center; gap: 6px; font-weight: 700; font-size: 12px;
+    letter-spacing: 0.02em; color: var(--text); min-width: 0;
+  }
+  .sidebar-collapse-btn { padding: 2px 7px; line-height: 1.2; font-size: 13px; }
+  .filter-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+  .filter-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel2); color: var(--muted);
+    cursor: pointer; transition: border-color .12s, background-color .12s, color .12s;
+  }
+  .filter-pill:hover { color: var(--text); border-color: #3a4c6e; }
+  .filter-pill.active {
+    background: rgba(78,161,255,.18); border-color: var(--accent); color: #dbeafe;
+  }
+  .filter-pill .fp-cnt { font-family: var(--mono); font-size: 10px; opacity: 0.8; }
+  .sidebar-search { position: relative; display: flex; align-items: center; }
+  .sidebar-search input {
+    width: 100%; padding: 5px 24px 5px 8px; font-size: 11.5px;
+    background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
+    color: var(--text); min-width: 0;
+  }
+  .sidebar-search input:focus { outline: none; border-color: var(--accent); }
+  .search-clear {
+    position: absolute; right: 4px; background: transparent; border: none;
+    color: var(--muted); font-size: 14px; line-height: 1; padding: 2px 5px;
+    cursor: pointer; border-radius: 4px;
+  }
+  .search-clear:hover { color: var(--text); background: var(--panel2); }
+
+  .fleet-list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 8px 9px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border) transparent;
+  }
+  .fleet-list::-webkit-scrollbar { width: 6px; height: 6px; }
+  .fleet-list::-webkit-scrollbar-track { background: transparent; }
+  .fleet-list::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+
   .run-card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
-    padding: 10px 12px; cursor: pointer; transition: border-color .15s;
+    background: #101621; border: 1px solid var(--border); border-left: 3px solid transparent;
+    border-radius: 7px; padding: 8px 9px; cursor: pointer;
+    transition: border-color .15s, background-color .15s; min-width: 0;
   }
-  .run-card.selected { border-color: var(--accent); box-shadow: 0 0 0 1px rgba(78,161,255,.35); }
-  .run-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; }
-  .run-title { font-weight: 700; font-size: 13px; display: flex; align-items: center; gap: 6px; min-width: 0; }
-  .run-title span.name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .run-meta { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 7px; }
-  .prog { height: 5px; background: var(--panel2); border-radius: 3px; overflow: hidden; margin: 6px 0; }
+  .run-card:hover { border-color: #364766; background: #151d2b; }
+  .run-card.is-running { border-left-color: var(--ok); }
+  .run-card.selected {
+    border-color: var(--accent); border-left-color: var(--accent);
+    background: rgba(78,161,255,.08); box-shadow: 0 0 0 1px rgba(78,161,255,.22);
+  }
+  .run-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; min-width: 0; }
+  .run-title { font-weight: 700; font-size: 12px; display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+  .run-title input[type="checkbox"] { flex: 0 0 auto; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .run-select-btn {
+    appearance: none; background: transparent; border: none; padding: 0; margin: 0;
+    color: inherit; font: inherit; font-weight: 700; text-align: left; cursor: pointer;
+    min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    border-radius: 3px;
+  }
+  .run-select-btn:hover { color: #dbeafe; text-decoration: underline; text-underline-offset: 2px; }
+  .run-select-btn:focus-visible,
+  .run-title input[type="checkbox"]:focus-visible,
+  .sidebar-toggle-btn:focus-visible,
+  .sidebar-collapse-btn:focus-visible,
+  .filter-pill:focus-visible,
+  .search-clear:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .run-head .pill { flex: 0 0 auto; }
+  .run-meta { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 5px; min-width: 0; }
+  .run-meta .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .prog { height: 4px; background: var(--panel2); border-radius: 3px; overflow: hidden; margin: 4px 0 5px; }
   .prog > div { height: 100%; background: linear-gradient(90deg, var(--accent), var(--ok)); }
-  .kv-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
-  .alerts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+  .kv-row {
+    display: flex; justify-content: space-between; align-items: baseline; gap: 6px;
+    font-size: 10.5px; line-height: 1.35; color: var(--muted); font-family: var(--mono); min-width: 0;
+  }
+  .kv-row > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .kv-row > span.kv-right { flex: 0 0 auto; }
+  .kv-row b { color: var(--text); }
+  .alerts { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; min-width: 0; }
+  .alerts .pill { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .fleet-empty {
+    background: #101621; border: 1px dashed var(--border); border-radius: 7px;
+    padding: 14px 10px; text-align: center; color: var(--muted); font-size: 12px;
+    display: flex; flex-direction: column; align-items: center; gap: 8px;
+  }
+
+  main.workspace-main {
+    padding: 12px 16px 20px; min-width: 0; width: 100%; max-width: none; margin: 0;
+  }
 
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
-  .charts-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(560px, 1fr)); gap: 12px; }
+  .charts-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
   .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px; min-width: 0;
   }
   .card h3 {
     margin: 0 0 8px 0; font-size: 13px; font-weight: 700; color: var(--text);
     display: flex; align-items: center; justify-content: space-between; gap: 8px;
   }
-  .chart-box { width: 100%; min-height: 240px; }
+  .chart-box { width: 100%; min-width: 0; min-height: 240px; overflow: hidden; }
   .toolbar {
     display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 12px;
     background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px;
+  }
+  .chart-active-status {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; min-width: 0; max-width: 100%;
+  }
+  .chart-active-status .pill {
+    max-width: min(340px, 100%); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   select, input[type="text"], input[type="number"] {
     background: var(--panel2); color: var(--text); border: 1px solid var(--border);
@@ -106,8 +235,37 @@
   .delta-neg { color: var(--err); font-family: var(--mono); }
   .heat { display: inline-block; padding: 1px 6px; border-radius: 4px; font-family: var(--mono); font-size: 11px; }
 
-  .theater { display: grid; grid-template-columns: 380px 1fr; gap: 12px; min-height: 76vh; }
-  @media (max-width: 1080px) { .theater { grid-template-columns: 1fr; } }
+  .theater { display: grid; grid-template-columns: minmax(300px, 360px) minmax(0, 1fr); gap: 12px; min-height: 76vh; }
+  .registry-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1220px) {
+    .app-shell:not(.sidebar-collapsed) .charts-grid { grid-template-columns: 1fr; }
+    .app-shell:not(.sidebar-collapsed) .theater { grid-template-columns: 1fr; }
+    .app-shell:not(.sidebar-collapsed) .registry-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 1000px) {
+    .theater { grid-template-columns: 1fr; }
+    .registry-grid { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 900px) {
+    .app-shell { display: flex; flex-direction: column; min-height: auto; }
+    .fleet-sidebar {
+      position: static; top: auto; height: auto; width: 100%;
+      border-right: none; border-bottom: 1px solid var(--border);
+    }
+    .fleet-list {
+      flex-direction: row; flex-wrap: nowrap; overflow-x: auto; overflow-y: hidden;
+      gap: 8px; padding: 8px 10px 10px;
+      scroll-snap-type: x proximity; -webkit-overflow-scrolling: touch;
+    }
+    .fleet-list .run-card {
+      flex: 0 0 286px; width: 286px; max-width: 86vw; scroll-snap-align: start;
+    }
+    .fleet-list .fleet-empty { flex: 1 0 100%; }
+    main.workspace-main { padding: 10px 10px 16px; }
+    .card { padding: 10px; }
+    .chart-active-status { margin-left: 0; width: 100%; }
+    .charts-grid { grid-template-columns: 1fr; }
+  }
   .replay-list { max-height: 360px; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
   .replay-item {
     background: var(--panel2); border: 1px solid var(--border); border-radius: 6px; padding: 8px;
@@ -125,11 +283,37 @@
   }
   .verb-strip { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
   .uplot, .u-legend { color: var(--text) !important; font-family: var(--mono) !important; font-size: 11px !important; }
+  .uplot { max-width: 100%; }
+  .uplot .u-legend {
+    width: 100%; max-width: 100%; text-align: left; padding-top: 4px;
+  }
+  .uplot .u-legend.u-inline tr.u-series {
+    display: inline-flex; align-items: center; max-width: 100%; margin: 1px 10px 1px 0; vertical-align: top;
+  }
+  .uplot .u-legend th, .uplot .u-legend td {
+    border-bottom: none; position: static; background: transparent; padding: 2px 3px 2px 0;
+  }
+  .uplot .u-legend th {
+    display: inline-flex; align-items: center; min-width: 0; max-width: 100%;
+  }
+  .uplot .u-legend .u-marker { flex: 0 0 auto; }
+  .uplot .u-legend .u-label {
+    display: inline-block; min-width: 0; max-width: min(240px, 65vw);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom;
+  }
+  .uplot .u-legend td.u-value { flex: 0 0 auto; padding-left: 3px; }
 </style>
 </head>
 <body>
-<header>
+<header id="appHeader">
   <div class="brand">
+    <button id="btnSidebarToggle" class="btn sm sidebar-toggle-btn" type="button" aria-controls="fleetSidebar" aria-expanded="true" title="Collapse runs sidebar">
+      <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+        <rect x="1.5" y="2" width="13" height="12" rx="2" stroke="currentColor" stroke-width="1.4"/>
+        <line x1="6" y1="2.5" x2="6" y2="13.5" stroke="currentColor" stroke-width="1.4"/>
+      </svg>
+      <span>Runs</span>
+    </button>
     <span>dst-mcp Training Monitor</span>
     <span id="ssePill" class="pill"><span class="dot"></span>Connecting</span>
     <span id="runCountPill" class="pill">0 runs</span>
@@ -146,19 +330,48 @@
   </div>
 </header>
 
-<main>
-  <div id="fleetGrid" class="fleet-grid"></div>
-
-  <section id="tab-charts" class="tab-pane active">
-    <div class="toolbar">
-      <span style="font-weight:600;color:var(--muted);">X-Axis:</span>
-      <select id="xAxisSel">
-        <option value="steps">Env Steps</option>
-        <option value="update">Update #</option>
-      </select>
-      <label class="chk"><input type="checkbox" id="showSegMarkers" checked> Show revision commit markers</label>
-      <span style="color:var(--muted);font-size:11px;margin-left:auto;">Check multiple runs above to overlay curves</span>
+<div id="appShell" class="app-shell">
+  <aside id="fleetSidebar" class="fleet-sidebar" aria-label="Training Runs">
+    <div class="sidebar-head">
+      <div class="sidebar-title-row">
+        <div class="sidebar-title">
+          <span>Runs</span>
+          <span id="sidebarCountPill" class="pill sm">0</span>
+          <span id="sidebarOverlayPill" class="pill sm info" style="display:none;"></span>
+        </div>
+        <button id="btnSidebarCollapse" class="btn sm sidebar-collapse-btn" type="button" title="Collapse runs sidebar" aria-label="Collapse runs sidebar" aria-controls="fleetSidebar" aria-expanded="true">«</button>
+      </div>
+      <div id="fleetFilterPills" class="filter-pills" role="group" aria-label="Filter runs">
+        <button id="fpAll" type="button" class="filter-pill active" data-filter="all" aria-pressed="true">All <span id="fcAll" class="fp-cnt">0</span></button>
+        <button id="fpActive" type="button" class="filter-pill" data-filter="active" aria-pressed="false">Active <span id="fcActive" class="fp-cnt">0</span></button>
+        <button id="fpOw" type="button" class="filter-pill" data-filter="ow" aria-pressed="false">OW <span id="fcOw" class="fp-cnt">0</span></button>
+        <button id="fpCv" type="button" class="filter-pill" data-filter="cv" aria-pressed="false">CV <span id="fcCv" class="fp-cnt">0</span></button>
+        <button id="fpAg" type="button" class="filter-pill" data-filter="ag" aria-pressed="false">AG <span id="fcAg" class="fp-cnt">0</span></button>
+      </div>
+      <div class="sidebar-search">
+        <input id="fleetSearch" type="text" placeholder="Search run, host, sha, alert..." aria-label="Search runs" autocomplete="off">
+        <button id="btnFleetSearchClear" type="button" class="search-clear" title="Clear search" aria-label="Clear search" style="display:none;">×</button>
+      </div>
     </div>
+    <div id="fleetGrid" class="fleet-list"></div>
+  </aside>
+
+  <main id="workspaceMain" class="workspace-main">
+    <section id="tab-charts" class="tab-pane active">
+      <div class="toolbar chart-toolbar">
+        <span style="font-weight:600;color:var(--muted);">X-Axis:</span>
+        <select id="xAxisSel">
+          <option value="steps">Env Steps</option>
+          <option value="update">Update #</option>
+        </select>
+        <label class="chk"><input type="checkbox" id="showSegMarkers" checked> Show revision commit markers</label>
+        <div id="chartActiveStatus" class="chart-active-status">
+          <span id="chartDisplayedPill" class="pill" title="">No run selected</span>
+          <span id="chartErrorNotice" class="pill err" role="alert" style="display:none;"></span>
+          <span id="chartHiddenNotice" class="pill warn" style="display:none;"></span>
+          <button id="btnChartResetFilter" type="button" class="btn sm" style="display:none;">Show all runs</button>
+        </div>
+      </div>
     <div class="charts-grid">
       <div class="card"><h3>Validation Win Rate &amp; Return <span class="pill info" id="valSummaryPill">-</span></h3><div id="chartVal" class="chart-box"></div></div>
       <div class="card"><h3>PPO Losses (Actor / Critic / Aux / Risk)</h3><div id="chartLoss" class="chart-box"></div></div>
@@ -258,7 +471,7 @@
   </section>
 
   <section id="tab-registry" class="tab-pane">
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+    <div class="registry-grid">
       <div class="card">
         <h3>MLflow Registered Models &amp; Alias Promotion</h3>
         <div id="modelsPane"></div>
@@ -269,7 +482,8 @@
       </div>
     </div>
   </section>
-</main>
+  </main>
+</div>
 
 <script src="/static/uPlot.iife.min.js"></script>
 <script>
@@ -278,6 +492,13 @@ const state = {
   runs: [],
   selectedRunId: null,
   overlayIds: new Set(),
+  renderedChartRunIds: [],
+  committedChartSnapshot: null,
+  chartSyncGen: 0,
+  chartLoadInFlight: 0,
+  chartLoadError: null,
+  runsFetchGen: 0,
+  runsListError: null,
   metricsByRun: {},
   detailByRun: {},
   evalCache: {},
@@ -297,8 +518,11 @@ const state = {
   refreshGen: 0,
   refreshInFlight: false,
   refreshQueued: false,
-  runLoadGen: {},
-  runLoadPromise: {},
+  inFlightRunFetch: {},
+  inFlightEval: {},
+  runFetchSeq: {},
+  runMetricsCommitSeq: {},
+  runDetailCommitSeq: {},
   ckptSelectGen: {},
   selectRunGen: 0,
   scRunGen: 0,
@@ -309,7 +533,16 @@ const state = {
   modelsGen: 0,
   lastRefreshMs: 0,
   refreshTimer: null,
+  fleetFilter: 'all',
+  fleetSearch: '',
+  sidebarCollapsed: false,
+  chartResizeTimer: null,
+  chartResizeRaf: null,
 };
+
+const SIDEBAR_STORAGE_KEY = 'dst_monitor_sidebar_collapsed';
+const FILTER_BTN_IDS = { all: 'fpAll', active: 'fpActive', ow: 'fpOw', cv: 'fpCv', ag: 'fpAg' };
+const FILTER_CNT_IDS = { all: 'fcAll', active: 'fcActive', ow: 'fcOw', cv: 'fcCv', ag: 'fcAg' };
 
 function h(tag, attrs, ...children) {
   const el = document.createElement(tag);
@@ -355,8 +588,23 @@ async function api(path, opts) {
 
 // Static control bindings (zero inline HTML event handlers)
 document.getElementById('btnRefresh').addEventListener('click', () => refreshAll());
-document.getElementById('xAxisSel').addEventListener('change', renderCharts);
-document.getElementById('showSegMarkers').addEventListener('change', renderCharts);
+document.getElementById('btnSidebarToggle').addEventListener('click', () => toggleSidebar());
+document.getElementById('btnSidebarCollapse').addEventListener('click', () => setSidebarCollapsed(true, { returnFocus: true }));
+document.getElementById('btnChartResetFilter').addEventListener('click', () => resetFleetFilters());
+for (const [filterKey, btnId] of Object.entries(FILTER_BTN_IDS)) {
+  document.getElementById(btnId).addEventListener('click', () => setFleetFilter(filterKey));
+}
+document.getElementById('fleetSearch').addEventListener('input', (e) => setFleetSearch(e.target.value));
+document.getElementById('fleetSearch').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.fleetSearch) setFleetSearch('');
+});
+document.getElementById('btnFleetSearchClear').addEventListener('click', () => {
+  setFleetSearch('');
+  const inp = document.getElementById('fleetSearch');
+  if (inp && typeof inp.focus === 'function') inp.focus();
+});
+document.getElementById('xAxisSel').addEventListener('change', () => renderCharts({ preserveRendered: true }));
+document.getElementById('showSegMarkers').addEventListener('change', () => renderCharts({ preserveRendered: true }));
 document.getElementById('scRunSel').addEventListener('change', () => {
   loadScorecardEvals();
 });
@@ -395,7 +643,7 @@ document.querySelectorAll('nav.tabs button').forEach(btn => {
     document.querySelectorAll('.tab-pane').forEach(p => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
-    if (btn.dataset.tab === 'charts') renderCharts();
+    if (btn.dataset.tab === 'charts') { renderCharts({ preserveRendered: true }); scheduleChartResize(true); }
     if (btn.dataset.tab === 'scorecard') renderScorecard();
     if (btn.dataset.tab === 'replays') { loadReplays(); loadJobs(); }
     if (btn.dataset.tab === 'registry') { loadModels(); renderLineage(); }
@@ -579,7 +827,7 @@ async function syncCheckpointSelector(selectId, runId, preferredDefault = 'best.
     sel.dataset.runId = runId;
   }
   try {
-    await ensureLoaded([runId]);
+    await ensureLoaded([runId], { fresh: Boolean(forceRefresh) });
   } catch (err) {
     const pairSel = document.getElementById(_CKPT_PAIR_RUN_SEL[selectId]);
     if (gen !== state.ckptSelectGen[selectId] || (pairSel && pairSel.value !== runId)) return;
@@ -679,13 +927,28 @@ async function refreshAll() {
   state.refreshInFlight = true;
   state.refreshQueued = false;
   const gen = ++state.refreshGen;
+  const runsGen = ++state.runsFetchGen;
+  let scorecardReportP = null;
   try {
     if (!state.infoLoaded) {
       await loadInfo();
     }
-    const data = await api('/monitor/api/runs');
-    if (gen !== state.refreshGen) return;
+    let data;
+    try {
+      data = await api('/monitor/api/runs');
+    } catch (err) {
+      if (runsGen === state.runsFetchGen) {
+        const detail = err && err.message ? err.message : (err ? String(err) : 'network error');
+        state.runsListError = `Failed to refresh run list: ${detail}`;
+        updateValidationSummary();
+        updateChartSelectionStatus();
+      }
+      return;
+    }
+    if (runsGen !== state.runsFetchGen || gen !== state.refreshGen) return;
+    state.runsListError = null;
     state.runs = data.runs || [];
+    const refreshRunsSnap = cloneSnapshotData(state.runs);
     document.getElementById('runCountPill').textContent = `${state.runs.length} run${state.runs.length===1?'':'s'}`;
     if (!state.selectedRunId && state.runs.length) {
       state.selectedRunId = state.runs[0].run_id;
@@ -699,35 +962,91 @@ async function refreshAll() {
       diffCkptB: state.ckptSelectGen.diffCkptB || 0,
     };
     const scSnap = state.scRunGen;
-    const selectSnap = state.selectRunGen;
-    const needed = [...new Set([
-      ...state.overlayIds,
-      state.selectedRunId,
-      document.getElementById('scRunSel').value,
+    const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
+    const selectedRid = state.selectedRunId;
+    const selRefreshGen = ++state.selectRunGen;
+    const prefetched = {};
+    for (const id of new Set([selectedRid, scRid].filter(Boolean))) {
+      prefetched[id] = fetchRunBundle(id, { fresh: true });
+    }
+
+    // Settle selected/scorecard bundles & Lineage immediately without blocking checkpoint/model reconciliation on /evals/<step>.
+    const selectedTask = (async () => {
+      if (scRid) {
+        let scBundle = null;
+        let scErr = null;
+        try {
+          scBundle = await prefetched[scRid];
+        } catch (err) {
+          scErr = err;
+        }
+        if (gen !== state.refreshGen || selRefreshGen !== state.selectRunGen) return;
+        if (scBundle) {
+          commitSelectedRunBundle(scBundle);
+        }
+        if (state.scRunGen === scSnap && (document.getElementById('scRunSel').value || state.selectedRunId) === scRid) {
+          scorecardReportP = loadScorecardEvals(Boolean(state.detailByRun[scRid] || scErr), scErr).catch(() => {});
+        }
+      }
+      if (selectedRid && selectedRid !== scRid) {
+        try {
+          const selBundle = await prefetched[selectedRid];
+          if (gen === state.refreshGen && selRefreshGen === state.selectRunGen && state.selectedRunId === selectedRid) {
+            commitSelectedRunBundle(selBundle);
+          }
+        } catch (_) {}
+      }
+      if (gen === state.refreshGen && selRefreshGen === state.selectRunGen && state.selectedRunId === selectedRid) {
+        renderLineage();
+      }
+    })();
+
+    const desiredChartIds = getDesiredChartRunIds();
+    const desiredChartSet = new Set(desiredChartIds);
+    const otherNeeded = [...new Set([
+      selectedRid,
+      scRid,
       document.getElementById('recRunSel').value,
       document.getElementById('diffRunA').value,
       document.getElementById('diffRunB').value,
-    ].filter(Boolean))];
-    const settled = await Promise.allSettled(needed.map(id => ensureLoaded([id])));
+    ].filter(id => id && !desiredChartSet.has(id)))];
+    const [chartRes, otherBatch] = await Promise.all([
+      syncChartsForCurrentSelection({ runs: refreshRunsSnap, fresh: true, prefetched }),
+      fetchRunBundles(otherNeeded, { fresh: true, prefetched }),
+      selectedTask,
+    ]);
     if (gen !== state.refreshGen) return;
-    const attempted = new Set(needed);
-    const loadErrors = {};
-    needed.forEach((id, idx) => {
-      if (settled[idx] && settled[idx].status === 'rejected') {
-        loadErrors[id] = settled[idx].reason;
+    for (const id of otherBatch.ids) {
+      if (otherBatch.results[id]) {
+        commitRunBundle(otherBatch.results[id]);
       }
-    });
-    await syncAllCheckpointSelectors({ snapGens: ckptSnap, attempted, loadErrors });
-    renderCharts();
-    if (state.scRunGen === scSnap && state.selectRunGen === selectSnap) {
-      const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
-      const scErr = scRid && attempted.has(scRid) && loadErrors[scRid] ? loadErrors[scRid] : null;
-      await loadScorecardEvals(Boolean(scRid && (state.detailByRun[scRid] || scErr)), scErr);
     }
+    if (!chartRes.ok) {
+      const scRunVal = document.getElementById('scRunSel').value || state.selectedRunId;
+      const auxRunIds = new Set([
+        scRunVal,
+        state.selectedRunId,
+        document.getElementById('recRunSel').value,
+        document.getElementById('diffRunA').value,
+        document.getElementById('diffRunB').value,
+      ].filter(Boolean));
+      for (const id of chartRes.desiredIds) {
+        const bundle = chartRes.results[id];
+        if (!auxRunIds.has(id) || !bundle) continue;
+        if (id === scRunVal) {
+          commitSelectedRunBundle(bundle);
+        } else {
+          commitRunBundle(bundle, { metrics: false, detail: true });
+        }
+      }
+    }
+    const attempted = new Set([...chartRes.desiredIds, ...otherBatch.ids]);
+    const loadErrors = Object.assign({}, otherBatch.errors, chartRes.errors);
+    await syncAllCheckpointSelectors({ snapGens: ckptSnap, attempted, loadErrors });
     if (gen !== state.refreshGen) return;
-    await loadModels();
-    if (gen !== state.refreshGen) return;
-    renderLineage();
+    try {
+      await loadModels();
+    } catch (_) {}
   } finally {
     state.refreshInFlight = false;
     if (state.refreshQueued) {
@@ -735,50 +1054,565 @@ async function refreshAll() {
       scheduleRefresh(false);
     }
   }
+  if (scorecardReportP) {
+    await scorecardReportP;
+  }
 }
 
-async function ensureLoaded(runIds) {
-  await Promise.all([...new Set(runIds)].map(async id => {
-    const rgen = (state.runLoadGen[id] || 0) + 1;
-    state.runLoadGen[id] = rgen;
-    const p = (async () => {
-      try {
-        const [m, d] = await Promise.all([
-          api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
-          api(`/monitor/api/runs/${encodeURIComponent(id)}`),
-        ]);
-        if (rgen !== state.runLoadGen[id]) {
-          if (state.runLoadPromise[id] && state.runLoadPromise[id] !== p) {
-            await state.runLoadPromise[id];
-          }
-          return;
-        }
-        state.metricsByRun[id] = m.rows || [];
-        state.detailByRun[id] = d;
-      } catch (err) {
-        if (rgen !== state.runLoadGen[id]) {
-          if (state.runLoadPromise[id] && state.runLoadPromise[id] !== p) {
-            await state.runLoadPromise[id];
-          }
-          return;
-        }
-        throw err;
+function fetchRunBundle(id, opts = {}) {
+  const fresh = Boolean(opts && opts.fresh);
+  if (!fresh && state.inFlightRunFetch[id]) {
+    return state.inFlightRunFetch[id];
+  }
+  const fetchSeq = (state.runFetchSeq[id] || 0) + 1;
+  state.runFetchSeq[id] = fetchSeq;
+  let p;
+  p = (async () => {
+    try {
+      const [m, d] = await Promise.all([
+        api(`/monitor/api/runs/${encodeURIComponent(id)}/metrics`),
+        api(`/monitor/api/runs/${encodeURIComponent(id)}`),
+      ]);
+      return {
+        id,
+        fetchSeq,
+        metrics: Array.isArray(m && m.rows) ? m.rows : [],
+        detail: d,
+      };
+    } finally {
+      if (state.inFlightRunFetch[id] === p) {
+        delete state.inFlightRunFetch[id];
       }
-    })();
-    state.runLoadPromise[id] = p;
-    await p;
-  }));
+    }
+  })();
+  state.inFlightRunFetch[id] = p;
+  return p;
 }
 
-function renderFleet() {
+async function fetchRunBundles(runIds, opts = {}) {
+  const uniqueIds = [...new Set((runIds || []).filter(Boolean))];
+  if (!uniqueIds.length) {
+    return { ids: [], results: {}, errors: {}, failedIds: [] };
+  }
+  const prefetched = (opts && opts.prefetched) || null;
+  const settled = await Promise.allSettled(uniqueIds.map(id => (
+    prefetched && Object.prototype.hasOwnProperty.call(prefetched, id)
+      ? prefetched[id]
+      : fetchRunBundle(id, opts)
+  )));
+  const results = {};
+  const errors = {};
+  const failedIds = [];
+  uniqueIds.forEach((id, idx) => {
+    const s = settled[idx];
+    if (s && s.status === 'fulfilled') {
+      results[id] = s.value;
+    } else {
+      failedIds.push(id);
+      errors[id] = s ? s.reason : new Error('Unknown load error');
+    }
+  });
+  return { ids: uniqueIds, results, errors, failedIds };
+}
+
+function commitRunBundle(bundle, opts = {}) {
+  if (!bundle || !bundle.id) return;
+  const id = bundle.id;
+  const includeMetrics = opts.metrics !== false;
+  const includeDetail = opts.detail !== false;
+  if (includeMetrics && bundle.fetchSeq >= (state.runMetricsCommitSeq[id] || 0)) {
+    state.runMetricsCommitSeq[id] = bundle.fetchSeq;
+    state.metricsByRun[id] = bundle.metrics;
+  }
+  if (includeDetail && bundle.fetchSeq >= (state.runDetailCommitSeq[id] || 0)) {
+    state.runDetailCommitSeq[id] = bundle.fetchSeq;
+    state.detailByRun[id] = bundle.detail;
+  }
+}
+
+function commitSelectedRunBundle(bundle) {
+  if (!bundle || !bundle.id) return;
+  const id = bundle.id;
+  const hasExistingMetrics = Array.isArray(state.metricsByRun[id]) && state.metricsByRun[id].length > 0;
+  const commitMetrics = !hasExistingMetrics || bundle.metrics.length > 0;
+  commitRunBundle(bundle, { metrics: commitMetrics, detail: true });
+}
+
+async function ensureLoaded(runIds, opts = {}) {
+  const isCurrent = typeof opts.isCurrent === 'function' ? opts.isCurrent : null;
+  const batch = await fetchRunBundles(runIds, opts);
+  if (isCurrent && !isCurrent()) {
+    return batch;
+  }
+  if (batch.failedIds.length) {
+    throw batch.errors[batch.failedIds[0]];
+  }
+  for (const id of batch.ids) {
+    commitRunBundle(batch.results[id]);
+  }
+  return batch;
+}
+
+function getRunFamily(r) {
+  if (!r) return 'other';
+  const fam = String(r.run_family || '').trim().toLowerCase();
+  const shard = String(r.shard || '').trim().toLowerCase();
+  if (r.is_guardian === false) {
+    if (fam === 'ow' || fam === 'cv' || fam === 'other') return fam;
+    if (shard === 'overworld' || shard === 'ow') return 'ow';
+    if (shard === 'caves' || shard === 'cv' || shard === 'ag' || shard === 'guardian' || shard === 'ancient_guardian') return 'cv';
+    return 'other';
+  }
+  if (r.is_guardian === true) return 'ag';
+  if (fam === 'ow' || fam === 'cv' || fam === 'ag' || fam === 'other') return fam;
+  if (shard === 'ag' || shard === 'guardian' || shard === 'ancient_guardian') return 'ag';
+  const exp = String(r.experiment || '').trim().toLowerCase();
+  if (exp === 'ag' || exp === 'guardian' || exp === 'ancient-guardian' || exp === 'ancient_guardian') return 'ag';
+  if (shard === 'overworld' || shard === 'ow') return 'ow';
+  if (shard === 'caves' || shard === 'cv') return 'cv';
+  return 'other';
+}
+
+function matchesFleetFilter(r, filterKey = state.fleetFilter) {
+  if (!r) return false;
+  if (filterKey === 'all') return true;
+  if (filterKey === 'active') return r.status === 'running';
+  if (filterKey === 'ag') return getRunFamily(r) === 'ag';
+  if (filterKey === 'ow') return getRunFamily(r) === 'ow';
+  if (filterKey === 'cv') return getRunFamily(r) === 'cv';
+  return true;
+}
+
+function matchesFleetSearch(r, rawQuery = state.fleetSearch) {
+  const q = String(rawQuery || '').trim().toLowerCase();
+  if (!q) return true;
+  const hb = r.heartbeat || {};
+  const alertText = (r.alerts || []).map(a => `${a.label || ''} ${a.code || ''} ${a.detail || ''}`).join(' ');
+  const haystack = [
+    r.run_key, r.run_name, r.experiment, r.host_type, r.hostname,
+    r.shard, r.stage, r.status, getRunFamily(r), r.git_short_sha, r.git_sha, hb.gpu_name, alertText,
+  ].filter(Boolean).join(' ').toLowerCase();
+  return haystack.includes(q);
+}
+
+function cloneSnapshotData(val) {
+  if (val == null || typeof val !== 'object') return val;
+  if (typeof structuredClone === 'function') {
+    try { return structuredClone(val); } catch (_) {}
+  }
+  return JSON.parse(JSON.stringify(val));
+}
+
+function getDesiredChartRunIds() {
+  const runIds = [...state.overlayIds];
+  if (!runIds.length && state.selectedRunId) runIds.push(state.selectedRunId);
+  return orderDisplayedRunIds(runIds, state.selectedRunId);
+}
+
+function resolvePrimaryRunId(runIds, selectedRunId = state.selectedRunId) {
+  if (!Array.isArray(runIds) || !runIds.length) return null;
+  if (selectedRunId && runIds.includes(selectedRunId)) return selectedRunId;
+  return runIds[0];
+}
+
+function orderDisplayedRunIds(runIds, selectedRunId = state.selectedRunId) {
+  const unique = [];
+  const seen = new Set();
+  for (const id of (runIds || [])) {
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      unique.push(id);
+    }
+  }
+  const primaryId = resolvePrimaryRunId(unique, selectedRunId);
+  if (!primaryId || unique[0] === primaryId) return unique;
+  return [primaryId, ...unique.filter(id => id !== primaryId)];
+}
+
+function buildChartSnapshot(runIds, opts = {}) {
+  const selectedRunId = Object.prototype.hasOwnProperty.call(opts, 'selectedRunId')
+    ? opts.selectedRunId
+    : state.selectedRunId;
+  const runsList = Array.isArray(opts.runs) ? opts.runs : state.runs;
+  const metricsSource = opts.metricsByRun || state.metricsByRun;
+  const detailSource = opts.detailByRun || state.detailByRun;
+  const orderedIds = orderDisplayedRunIds(runIds, selectedRunId);
+  const runsById = {};
+  const metricsById = {};
+  const segmentsById = {};
+  for (const id of orderedIds) {
+    const runObj = runsList.find(r => r.run_id === id) || null;
+    if (runObj) runsById[id] = cloneSnapshotData(runObj);
+    const rows = Array.isArray(metricsSource[id]) ? metricsSource[id] : [];
+    metricsById[id] = cloneSnapshotData(rows);
+    const segs = detailSource[id] && Array.isArray(detailSource[id].segments) ? detailSource[id].segments : [];
+    segmentsById[id] = cloneSnapshotData(segs);
+  }
+  return {
+    runIds: orderedIds,
+    primaryRunId: orderedIds.length ? orderedIds[0] : null,
+    runsById,
+    metricsById,
+    segmentsById,
+  };
+}
+
+function commitChartSnapshot(runIds, opts = {}) {
+  const snap = buildChartSnapshot(runIds, opts);
+  state.committedChartSnapshot = snap;
+  state.renderedChartRunIds = snap.runIds.slice();
+  return snap;
+}
+
+function getRenderedChartContext() {
+  const snap = state.committedChartSnapshot;
+  if (!snap) {
+    return { runIds: [], primaryRunId: null, primaryRun: null, runsById: {}, metricsById: {}, segmentsById: {} };
+  }
+  const runIds = snap.runIds.slice();
+  const primaryRunId = snap.primaryRunId || (runIds.length ? runIds[0] : null);
+  const primaryRun = primaryRunId ? (snap.runsById[primaryRunId] || null) : null;
+  return {
+    runIds,
+    primaryRunId,
+    primaryRun,
+    runsById: snap.runsById,
+    metricsById: snap.metricsById,
+    segmentsById: snap.segmentsById,
+  };
+}
+
+function _runDisplayName(runId, runsById = null) {
+  if (runsById && runsById[runId] && runsById[runId].run_key) {
+    return runsById[runId].run_key;
+  }
+  const run = state.runs.find(r => r.run_id === runId);
+  return run ? run.run_key : String(runId || '').slice(0, 8);
+}
+
+function formatChartLoadError(failedIds, err) {
+  const names = [...new Set((failedIds || []).filter(Boolean))].map(id => _runDisplayName(id));
+  const target = names.length ? ` for ${names.join(', ')}` : '';
+  const detail = err && err.message ? err.message : (err ? String(err) : 'network error');
+  return `Failed to load metrics${target}: ${detail}`;
+}
+
+function getActiveNoticeError() {
+  const parts = [state.runsListError, state.chartLoadError].filter(Boolean);
+  return parts.length ? parts.join(' · ') : null;
+}
+
+function updateValidationSummary(ctxOverride = null) {
+  const pill = document.getElementById('valSummaryPill');
+  if (!pill) return;
+  const ctx = ctxOverride || getRenderedChartContext();
+  const primaryRun = ctx.primaryRun;
+  if (primaryRun && primaryRun.best_win_rate != null) {
+    const hits = primaryRun.best_avg_hits != null ? Number(primaryRun.best_avg_hits).toFixed(2) : '-';
+    pill.textContent = `Best ${(Number(primaryRun.best_win_rate) * 100).toFixed(1)}% · ${hits} hits`;
+    pill.setAttribute('title', `Best validation summary for ${primaryRun.run_key}`);
+  } else {
+    pill.textContent = '-';
+    pill.setAttribute('title', ctx.primaryRunId ? `No validation metrics yet for ${_runDisplayName(ctx.primaryRunId, ctx.runsById)}` : '');
+  }
+}
+
+function updateChartSelectionStatus(visibleIds = null, ctxOverride = null) {
+  const dispEl = document.getElementById('chartDisplayedPill');
+  const errEl = document.getElementById('chartErrorNotice');
+  const hidEl = document.getElementById('chartHiddenNotice');
+  const rstBtn = document.getElementById('btnChartResetFilter');
+  const ctx = ctxOverride || getRenderedChartContext();
+  const displayedIds = ctx.runIds;
+  const primaryId = ctx.primaryRunId;
+  const requestedIds = getDesiredChartRunIds();
+  const activeError = getActiveNoticeError();
+
+  if (dispEl) {
+    if (!displayedIds.length) {
+      dispEl.className = activeError ? 'pill err' : 'pill';
+      dispEl.textContent = activeError
+        ? 'No chart loaded'
+        : (requestedIds.length ? 'Loading charts...' : 'No run selected');
+      dispEl.setAttribute('title', activeError || '');
+    } else if (displayedIds.length === 1) {
+      const lbl = _runDisplayName(displayedIds[0], ctx.runsById);
+      dispEl.className = 'pill info';
+      dispEl.textContent = `Showing: ${lbl}`;
+      dispEl.setAttribute('title', `Currently displayed run: ${lbl}`);
+    } else {
+      const primaryLbl = _runDisplayName(primaryId, ctx.runsById);
+      const allLbls = displayedIds.map(id => _runDisplayName(id, ctx.runsById)).join(', ');
+      dispEl.className = 'pill info';
+      dispEl.textContent = `Showing: ${primaryLbl} +${displayedIds.length - 1} overlaid`;
+      dispEl.setAttribute('title', `Displayed runs: ${allLbls}`);
+    }
+  }
+
+  if (errEl) {
+    if (activeError) {
+      errEl.textContent = activeError;
+      errEl.setAttribute('title', activeError);
+      if (errEl.style) errEl.style.display = 'inline-flex';
+    } else {
+      errEl.textContent = '';
+      errEl.setAttribute('title', '');
+      if (errEl.style) errEl.style.display = 'none';
+    }
+  }
+
+  const isFiltered = state.fleetFilter !== 'all' || Boolean(state.fleetSearch.trim());
+  let visSet = visibleIds;
+  if (!visSet) {
+    visSet = new Set(
+      state.runs
+        .filter(r => matchesFleetSearch(r, state.fleetSearch) && matchesFleetFilter(r, state.fleetFilter))
+        .map(r => r.run_id)
+    );
+  }
+  const knownIds = new Set(state.runs.map(r => r.run_id));
+  const selectedHidden = Boolean(
+    isFiltered && state.selectedRunId && knownIds.has(state.selectedRunId) && !visSet.has(state.selectedRunId)
+  );
+  const hiddenOverlays = isFiltered
+    ? [...new Set([...state.overlayIds, ...displayedIds])].filter(id => knownIds.has(id) && !visSet.has(id))
+    : [];
+  const otherHiddenOverlays = hiddenOverlays.filter(id => id !== state.selectedRunId);
+  const anyHidden = selectedHidden || hiddenOverlays.length > 0;
+
+  if (hidEl) {
+    if (anyHidden) {
+      let msg = '';
+      if (selectedHidden && otherHiddenOverlays.length > 0) {
+        msg = `Selected + ${otherHiddenOverlays.length} overlaid hidden by filter`;
+      } else if (selectedHidden) {
+        msg = 'Selected run hidden by filter';
+      } else {
+        msg = `${hiddenOverlays.length} overlaid run${hiddenOverlays.length === 1 ? '' : 's'} hidden by filter`;
+      }
+      const hiddenNames = [...new Set([...(selectedHidden ? [state.selectedRunId] : []), ...hiddenOverlays])]
+        .map(id => _runDisplayName(id, ctx.runsById)).join(', ');
+      hidEl.textContent = msg;
+      hidEl.setAttribute('title', `Hidden by sidebar filter: ${hiddenNames}`);
+      if (hidEl.style) hidEl.style.display = 'inline-flex';
+    } else {
+      hidEl.textContent = '';
+      hidEl.setAttribute('title', '');
+      if (hidEl.style) hidEl.style.display = 'none';
+    }
+  }
+  if (rstBtn && rstBtn.style) {
+    rstBtn.style.display = anyHidden ? 'inline-block' : 'none';
+  }
+}
+
+function readStoredSidebarCollapsed() {
+  try {
+    return typeof localStorage !== 'undefined' && localStorage.getItem(SIDEBAR_STORAGE_KEY) === '1';
+  } catch (_) {
+    return false;
+  }
+}
+
+function writeStoredSidebarCollapsed(collapsed) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, collapsed ? '1' : '0');
+    }
+  } catch (_) {}
+}
+
+function setSidebarCollapsed(collapsed, opts = {}) {
+  const persist = opts.persist !== false;
+  const resize = opts.resize !== false;
+  const nextCollapsed = Boolean(collapsed);
+  const shell = document.getElementById('appShell');
+  const sidebar = document.getElementById('fleetSidebar');
+  const hdrBtn = document.getElementById('btnSidebarToggle');
+  const sideBtn = document.getElementById('btnSidebarCollapse');
+  const ae = typeof document !== 'undefined' ? document.activeElement : null;
+  const focusInsideSidebar = Boolean(
+    nextCollapsed && sidebar && ae && typeof sidebar.contains === 'function' && sidebar.contains(ae)
+  );
+  const shouldReturnFocus = Boolean(nextCollapsed && (opts.returnFocus || focusInsideSidebar));
+
+  state.sidebarCollapsed = nextCollapsed;
+  if (shell && shell.classList) {
+    if (state.sidebarCollapsed) shell.classList.add('sidebar-collapsed');
+    else shell.classList.remove('sidebar-collapsed');
+  }
+  if (hdrBtn) {
+    hdrBtn.setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
+    hdrBtn.title = state.sidebarCollapsed ? 'Expand runs sidebar' : 'Collapse runs sidebar';
+    if (hdrBtn.classList) {
+      if (state.sidebarCollapsed) hdrBtn.classList.add('primary');
+      else hdrBtn.classList.remove('primary');
+    }
+  }
+  if (sideBtn) {
+    sideBtn.setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
+  }
+  if (shouldReturnFocus && hdrBtn && typeof hdrBtn.focus === 'function') {
+    hdrBtn.focus();
+  }
+  if (persist) writeStoredSidebarCollapsed(state.sidebarCollapsed);
+  if (resize) scheduleChartResize(true);
+}
+
+function toggleSidebar() {
+  setSidebarCollapsed(!state.sidebarCollapsed);
+}
+
+function initSidebar() {
+  setSidebarCollapsed(readStoredSidebarCollapsed(), { persist: false, resize: false });
+  syncFleetFilterUI();
+}
+
+function syncFleetFilterUI() {
+  for (const [key, btnId] of Object.entries(FILTER_BTN_IDS)) {
+    const btn = document.getElementById(btnId);
+    if (!btn) continue;
+    const active = key === state.fleetFilter;
+    if (btn.classList) {
+      if (active) btn.classList.add('active');
+      else btn.classList.remove('active');
+    }
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  }
+}
+
+function setFleetFilter(filterKey) {
+  state.fleetFilter = Object.prototype.hasOwnProperty.call(FILTER_BTN_IDS, filterKey) ? filterKey : 'all';
+  syncFleetFilterUI();
+  renderFleet({ preserveScroll: false });
+}
+
+function setFleetSearch(value) {
+  state.fleetSearch = String(value || '');
+  const inp = document.getElementById('fleetSearch');
+  if (inp && inp.value !== state.fleetSearch) inp.value = state.fleetSearch;
+  const clr = document.getElementById('btnFleetSearchClear');
+  if (clr && clr.style) clr.style.display = state.fleetSearch ? 'inline-block' : 'none';
+  renderFleet({ preserveScroll: false });
+}
+
+function resetFleetFilters() {
+  state.fleetFilter = 'all';
+  state.fleetSearch = '';
+  const inp = document.getElementById('fleetSearch');
+  if (inp) inp.value = '';
+  const clr = document.getElementById('btnFleetSearchClear');
+  if (clr && clr.style) clr.style.display = 'none';
+  syncFleetFilterUI();
+  renderFleet({ preserveScroll: false });
+}
+
+function updateOverlayIndicator() {
+  const pill = document.getElementById('sidebarOverlayPill');
+  if (!pill) return;
+  const n = state.overlayIds.size;
+  if (n > 1) {
+    pill.textContent = `${n} overlaid`;
+    if (pill.style) pill.style.display = 'inline-flex';
+  } else {
+    pill.textContent = '';
+    if (pill.style) pill.style.display = 'none';
+  }
+}
+
+function captureFleetFocus(fleetEl) {
+  const ae = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!ae || !fleetEl || typeof fleetEl.contains !== 'function' || !fleetEl.contains(ae)) return null;
+  const controlType = (ae.dataset && ae.dataset.controlType)
+    || (typeof ae.getAttribute === 'function' && ae.getAttribute('data-control-type'))
+    || null;
+  const runKey = (ae.dataset && ae.dataset.runKey)
+    || (typeof ae.getAttribute === 'function' && ae.getAttribute('data-run-key'))
+    || null;
+  const runId = (ae.dataset && ae.dataset.runId)
+    || (typeof ae.getAttribute === 'function' && ae.getAttribute('data-run-id'))
+    || null;
+  if (!controlType || (!runKey && !runId)) return null;
+  return { runId, runKey, controlType };
+}
+
+function syncHeaderHeight() {
+  const hdr = document.getElementById('appHeader');
+  if (
+    hdr && hdr.offsetHeight > 0
+    && typeof document !== 'undefined'
+    && document.documentElement
+    && document.documentElement.style
+    && typeof document.documentElement.style.setProperty === 'function'
+  ) {
+    document.documentElement.style.setProperty('--header-h', `${hdr.offsetHeight}px`);
+  }
+}
+
+function initLayoutObservers() {
+  syncHeaderHeight();
+  if (typeof ResizeObserver !== 'function') return;
+  const mainEl = document.getElementById('workspaceMain');
+  if (mainEl) {
+    const roMain = new ResizeObserver(() => scheduleChartResize(false));
+    roMain.observe(mainEl);
+  }
+  const hdrEl = document.getElementById('appHeader');
+  if (hdrEl) {
+    const roHdr = new ResizeObserver(() => syncHeaderHeight());
+    roHdr.observe(hdrEl);
+  }
+}
+
+function renderFleet(opts = {}) {
+  const preserveScroll = opts.preserveScroll !== false;
   const el = document.getElementById('fleetGrid');
-  el.replaceChildren();
+  const prevTop = preserveScroll ? (el.scrollTop || 0) : 0;
+  const prevLeft = preserveScroll ? (el.scrollLeft || 0) : 0;
+  const savedFocus = captureFleetFocus(el);
+
+  const searchMatched = state.runs.filter(r => matchesFleetSearch(r, state.fleetSearch));
+  const counts = { all: searchMatched.length, active: 0, ow: 0, cv: 0, ag: 0 };
+  for (const r of searchMatched) {
+    if (matchesFleetFilter(r, 'active')) counts.active++;
+    if (matchesFleetFilter(r, 'ow')) counts.ow++;
+    if (matchesFleetFilter(r, 'cv')) counts.cv++;
+    if (matchesFleetFilter(r, 'ag')) counts.ag++;
+  }
+  for (const [key, cntId] of Object.entries(FILTER_CNT_IDS)) {
+    const cEl = document.getElementById(cntId);
+    if (cEl) cEl.textContent = String(counts[key]);
+  }
+  const visible = searchMatched.filter(r => matchesFleetFilter(r, state.fleetFilter));
+  const visibleIds = new Set(visible.map(r => r.run_id));
+  const isFiltered = state.fleetFilter !== 'all' || Boolean(state.fleetSearch.trim());
+  const sideCount = document.getElementById('sidebarCountPill');
+  if (sideCount) {
+    sideCount.textContent = isFiltered ? `${visible.length} / ${state.runs.length}` : String(state.runs.length);
+  }
+  updateOverlayIndicator();
+  updateChartSelectionStatus(visibleIds);
+
   if (!state.runs.length) {
-    el.appendChild(h('div', { className: 'card' },
+    el.replaceChildren(h('div', { className: 'fleet-empty' },
       'No runs recorded yet. Launch training with DST_TRACKER_URL or run python -m sim.train_monitor.import_run.'));
+    el.scrollTop = 0;
+    el.scrollLeft = 0;
     return;
   }
-  for (const r of state.runs) {
+  if (!visible.length) {
+    el.replaceChildren(h('div', { className: 'fleet-empty' },
+      h('span', null, 'No runs match the current filter.'),
+      h('button', { type: 'button', className: 'btn sm', onClick: () => resetFleetFilters() }, 'Reset filters'),
+    ));
+    el.scrollTop = 0;
+    el.scrollLeft = 0;
+    return;
+  }
+
+  const cards = [];
+  let focusTarget = null;
+  for (const r of visible) {
     const stCls = r.status === 'running' ? 'live' : (r.status === 'stalled' || r.status === 'failed' ? 'err' : '');
     const pct = r.total_steps ? Math.min(100, Math.max(0, (100 * r.steps / r.total_steps))) : 0;
     const hb = r.heartbeat || {};
@@ -787,50 +1621,148 @@ function renderFleet() {
       : (hb.gpu_name || '-');
     const winStr = r.best_win_rate != null ? `${(Number(r.best_win_rate)*100).toFixed(1)}%` : '-';
     const tierStr = r.best_tier_total ? `${r.best_tier_passed}/${r.best_tier_total}` : '-';
+    const hitsStr = r.best_avg_hits != null ? Number(r.best_avg_hits).toFixed(2) : '-';
+    const spsStr = r.samples_per_second ? `${Math.round(Number(r.samples_per_second))} sps` : '-';
 
     const chk = h('input', {
       type: 'checkbox',
       checked: state.overlayIds.has(r.run_id),
+      title: 'Overlay run on charts',
+      'aria-label': `Overlay ${r.run_key}`,
+      'data-run-id': r.run_id,
+      'data-run-key': r.run_key,
+      'data-control-type': 'overlay',
       onClick: (e) => { e.stopPropagation(); toggleOverlay(r.run_id, e.target.checked); },
     });
+    const selectBtn = h('button', {
+      type: 'button',
+      className: 'run-select-btn',
+      title: r.run_key,
+      'aria-pressed': r.run_id === state.selectedRunId ? 'true' : 'false',
+      'data-run-id': r.run_id,
+      'data-run-key': r.run_key,
+      'data-control-type': 'select',
+      onClick: (e) => { e.stopPropagation(); selectRun(r.run_id); },
+    }, r.run_key);
+    if (savedFocus) {
+      const matchesRun = savedFocus.runId
+        ? r.run_id === savedFocus.runId
+        : (savedFocus.runKey && r.run_key === savedFocus.runKey);
+      if (matchesRun) {
+        if (savedFocus.controlType === 'overlay') focusTarget = chk;
+        else if (savedFocus.controlType === 'select') focusTarget = selectBtn;
+      }
+    }
     const metaNodes = [
-      h('span', { className: 'pill info' }, r.host_type || 'unknown'),
-      h('span', { className: 'pill' }, `${r.shard}/${r.stage}`),
+      h('span', { className: 'pill sm info' }, r.host_type || 'unknown'),
+      h('span', { className: 'pill sm' }, `${r.shard}/${r.stage}`),
     ];
-    if (r.git_short_sha) metaNodes.push(h('span', { className: 'pill', style: 'font-family:var(--mono);' }, r.git_short_sha));
-    metaNodes.push(h('span', { className: 'pill' }, `${r.segment_count} seg · ${r.replay_count} repl`));
+    if (r.git_short_sha) metaNodes.push(h('span', { className: 'pill sm', style: 'font-family:var(--mono);' }, r.git_short_sha));
+    metaNodes.push(h('span', { className: 'pill sm' }, `${r.segment_count} seg · ${r.replay_count} repl`));
 
+    const cardCls = 'run-card'
+      + (r.status === 'running' ? ' is-running' : '')
+      + (r.run_id === state.selectedRunId ? ' selected' : '');
+    const bestTitle = `Best: ${winStr} (${tierStr} tiers, ${hitsStr} hits)`;
+    const stepTitle = `${fmtSteps(r.steps)} / ${fmtSteps(r.total_steps)} (u=${r.update})`;
     const card = h('div', {
-      className: 'run-card' + (r.run_id === state.selectedRunId ? ' selected' : ''),
+      className: cardCls,
+      'data-run-id': r.run_id,
+      'data-run-key': r.run_key,
       onClick: () => selectRun(r.run_id),
     },
       h('div', { className: 'run-head' },
-        h('div', { className: 'run-title' }, chk, h('span', { className: 'name', title: r.run_key }, r.run_key)),
-        h('span', { className: `pill ${stCls}` }, h('span', { className: 'dot' }), r.status),
+        h('div', { className: 'run-title' }, chk, selectBtn),
+        h('span', { className: `pill sm ${stCls}` }, h('span', { className: 'dot' }), r.status),
       ),
       h('div', { className: 'run-meta' }, ...metaNodes),
       h('div', { className: 'prog' }, h('div', { style: `width:${pct.toFixed(1)}%` })),
       h('div', { className: 'kv-row' },
-        h('span', null, `${fmtSteps(r.steps)} / ${fmtSteps(r.total_steps)} (u=${r.update})`),
-        h('span', null, `${r.samples_per_second ? Math.round(Number(r.samples_per_second)) + ' sps' : '-'} · ETA ${fmtEta(hb.eta_sec)}`),
+        h('span', { title: stepTitle }, `${fmtSteps(r.steps)}/${fmtSteps(r.total_steps)} (u=${r.update})`),
+        h('span', { className: 'kv-right' }, `${spsStr} · ETA ${fmtEta(hb.eta_sec)}`),
       ),
-      h('div', { className: 'kv-row', style: 'margin-top:3px;' },
-        h('span', null, 'Best: ', h('b', null, winStr), ` (${tierStr} tiers, ${r.best_avg_hits!=null?Number(r.best_avg_hits).toFixed(2):'-'} hits)`),
-        h('span', null, `W=${hb.worker_count ?? '-'}`),
+      h('div', { className: 'kv-row', style: 'margin-top:2px;' },
+        h('span', { title: bestTitle }, 'Best: ', h('b', null, winStr), ` (${tierStr} tiers, ${hitsStr} hits)`),
+        h('span', { className: 'kv-right' }, `W=${hb.worker_count ?? '-'}`),
       ),
-      h('div', { className: 'kv-row', style: 'margin-top:2px;' }, h('span', null, `GPU: ${vram}`)),
+      h('div', { className: 'kv-row', style: 'margin-top:2px;' },
+        h('span', { title: `GPU: ${vram}` }, `GPU: ${vram}`),
+      ),
     );
     if ((r.alerts || []).length) {
       card.appendChild(h('div', { className: 'alerts' }, ...(r.alerts || []).map(a =>
-        h('span', { className: `pill ${a.severity === 'error' ? 'err' : 'warn'}`, title: a.detail || '' }, a.label)
+        h('span', { className: `pill sm ${a.severity === 'error' ? 'err' : 'warn'}`, title: a.detail || '' }, a.label)
       )));
     }
-    el.appendChild(card);
+    cards.push(card);
+  }
+  el.replaceChildren(...cards);
+  el.scrollTop = prevTop;
+  el.scrollLeft = prevLeft;
+  if (focusTarget && typeof focusTarget.focus === 'function') {
+    try {
+      focusTarget.focus({ preventScroll: true });
+    } catch (_) {
+      focusTarget.focus();
+    }
   }
 }
 
+async function syncChartsForCurrentSelection(opts = {}) {
+  const syncGen = ++state.chartSyncGen;
+  const desiredIds = getDesiredChartRunIds();
+  const selectedSnap = state.selectedRunId;
+  const runsSnap = Array.isArray(opts.runs) ? cloneSnapshotData(opts.runs) : cloneSnapshotData(state.runs);
+  const fresh = Boolean(opts && opts.fresh);
+
+  if (!desiredIds.length) {
+    state.chartLoadError = null;
+    commitChartSnapshot([], { runs: runsSnap, metricsByRun: {}, detailByRun: {}, selectedRunId: selectedSnap });
+    renderCharts({ preserveRendered: true });
+    return { ok: true, stale: false, syncGen, desiredIds: [], results: {}, errors: {}, failedIds: [] };
+  }
+
+  state.chartLoadInFlight++;
+  let batch;
+  try {
+    batch = await fetchRunBundles(desiredIds, { fresh, prefetched: opts.prefetched });
+  } finally {
+    state.chartLoadInFlight = Math.max(0, state.chartLoadInFlight - 1);
+  }
+
+  if (syncGen !== state.chartSyncGen) {
+    return { ok: false, stale: true, syncGen, desiredIds, ...batch };
+  }
+
+  if (batch.failedIds.length) {
+    state.chartLoadError = formatChartLoadError(batch.failedIds, batch.errors[batch.failedIds[0]]);
+    updateValidationSummary();
+    updateChartSelectionStatus();
+    return { ok: false, stale: false, syncGen, desiredIds, ...batch };
+  }
+
+  const stagedMetrics = {};
+  const stagedDetails = {};
+  for (const id of desiredIds) {
+    const bundle = batch.results[id];
+    commitRunBundle(bundle);
+    stagedMetrics[id] = bundle.metrics;
+    stagedDetails[id] = bundle.detail;
+  }
+  state.chartLoadError = null;
+  commitChartSnapshot(desiredIds, {
+    runs: runsSnap,
+    metricsByRun: stagedMetrics,
+    detailByRun: stagedDetails,
+    selectedRunId: selectedSnap,
+  });
+  renderCharts({ preserveRendered: true });
+  return { ok: true, stale: false, syncGen, desiredIds, ...batch };
+}
+
 async function selectRun(runId) {
-  const gen = ++state.selectRunGen;
+  const selGen = ++state.selectRunGen;
+  const scGenSnap = state.scRunGen;
   state.selectedRunId = runId;
   state.overlayIds.add(runId);
   renderFleet();
@@ -843,32 +1775,42 @@ async function selectRun(runId) {
     document.getElementById('scEvalSel').replaceChildren();
     _resetScorecardDisplay('Loading run evaluations...');
   }
-  try {
-    await ensureLoaded([runId]);
-  } catch (err) {
-    if (
-      gen === state.selectRunGen
-      && state.selectedRunId === runId
-      && document.getElementById('scRunSel').value === runId
-      && state.scSelectedRun === runId
-    ) {
-      ++state.scorecardGen;
-      _resetScorecardDisplay(`Failed to load run details: ${err.message || err}`, true);
+
+  // Run selected-run Scorecard/Lineage load independently from chart overlay sync (sharing single-flight fetchRunBundle).
+  const runTask = (async () => {
+    let bundle;
+    try {
+      bundle = await fetchRunBundle(runId);
+    } catch (err) {
+      if (selGen !== state.selectRunGen || state.selectedRunId !== runId) return;
+      if (
+        state.scRunGen === scGenSnap
+        && (document.getElementById('scRunSel').value || state.selectedRunId) === runId
+      ) {
+        await loadScorecardEvals(true, err);
+      }
+      return;
     }
-    return;
-  }
-  if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
-  renderCharts();
-  const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
-  await loadScorecardEvals(Boolean(scRid && scRid === runId && state.detailByRun[scRid]));
-  if (gen !== state.selectRunGen || state.selectedRunId !== runId) return;
-  renderLineage();
+    if (selGen !== state.selectRunGen || state.selectedRunId !== runId) return;
+    commitSelectedRunBundle(bundle);
+    if (state.scRunGen === scGenSnap) {
+      const scRid = document.getElementById('scRunSel').value || state.selectedRunId;
+      if (scRid === runId) {
+        await loadScorecardEvals(true);
+      }
+    }
+    if (selGen !== state.selectRunGen || state.selectedRunId !== runId) return;
+    renderLineage();
+  })();
+
+  const chartSyncP = syncChartsForCurrentSelection();
+  await Promise.all([runTask, chartSyncP]);
 }
 
 async function toggleOverlay(runId, on) {
   if (on) state.overlayIds.add(runId); else state.overlayIds.delete(runId);
-  await ensureLoaded([...state.overlayIds]);
-  renderCharts();
+  updateOverlayIndicator();
+  await syncChartsForCurrentSelection();
 }
 
 function populateRunSelectors(syncCheckpoints = true) {
@@ -914,12 +1856,13 @@ function makeCommitPlugin(markers) {
   };
 }
 
-function buildAlignedSeries(runIds, xKey, extractors) {
+function buildAlignedSeries(runIds, xKey, extractors, ctx = null) {
+  const snapCtx = ctx || getRenderedChartContext();
   const xSet = new Set();
   const perRunMaps = {};
   for (const rid of runIds) {
     const map = new Map();
-    for (const row of (state.metricsByRun[rid] || [])) {
+    for (const row of (snapCtx.metricsById[rid] || [])) {
       const xv = row[xKey];
       if (typeof xv === 'number' && isFinite(xv)) {
         xSet.add(xv);
@@ -933,7 +1876,7 @@ function buildAlignedSeries(runIds, xKey, extractors) {
   const series = [{}];
   let ci = 0;
   for (const rid of runIds) {
-    const run = state.runs.find(r => r.run_id === rid);
+    const run = snapCtx.runsById[rid] || null;
     const rlabel = run ? run.run_key : rid.slice(0, 6);
     const map = perRunMaps[rid];
     for (const ex of extractors) {
@@ -960,24 +1903,51 @@ function buildAlignedSeries(runIds, xKey, extractors) {
   return { data, series };
 }
 
-function mountChart(domId, runIds, xKey, extractors, extraScales) {
+function makeLegendTitlePlugin(series) {
+  return {
+    hooks: {
+      init: [(u) => {
+        const root = u && u.root;
+        if (!root || typeof root.querySelectorAll !== 'function') return;
+        const knownLabels = new Set(series.map(s => s && s.label).filter(Boolean));
+        const rows = root.querySelectorAll('.u-legend .u-series');
+        rows.forEach((tr) => {
+          const lbl = typeof tr.querySelector === 'function' ? tr.querySelector('.u-label') : null;
+          const text = lbl ? String(lbl.textContent || '').trim() : '';
+          if (text && (!knownLabels.size || knownLabels.has(text))) {
+            tr.setAttribute('title', text);
+            lbl.setAttribute('title', text);
+          }
+        });
+      }],
+    },
+  };
+}
+
+function chartWidthFor(el) {
+  const cw = Number((el && el.clientWidth) || 0);
+  if (cw <= 0) return 220;
+  return Math.max(160, Math.floor(cw - 4));
+}
+
+function mountChart(domId, runIds, xKey, extractors, extraScales, ctx = null) {
+  const snapCtx = ctx || getRenderedChartContext();
   const el = document.getElementById(domId);
   if (state.charts[domId]) { state.charts[domId].destroy(); delete state.charts[domId]; }
   el.replaceChildren();
-  const { data, series } = buildAlignedSeries(runIds, xKey, extractors);
+  const { data, series } = buildAlignedSeries(runIds, xKey, extractors, snapCtx);
   if (!data[0].length || series.length <= 1) {
     el.appendChild(h('div', { style: 'padding:32px;text-align:center;color:var(--muted);' }, 'No data points yet'));
     return;
   }
   const markers = [];
   for (const rid of runIds) {
-    const det = state.detailByRun[rid];
-    for (const seg of (det?.segments || [])) {
+    for (const seg of (snapCtx.segmentsById[rid] || [])) {
       const xv = xKey === 'steps' ? seg.start_step : seg.start_update;
       if (xv != null && seg.git_sha) markers.push({ x: xv, label: String(seg.git_sha).slice(0, 7) });
     }
   }
-  const width = Math.max(460, el.clientWidth - 4);
+  const width = chartWidthFor(el);
   const scales = Object.assign({ x: { time: false }, y: {} }, extraScales || {});
   const axes = [
     { stroke: '#8b9bb4', grid: { stroke: 'rgba(139,155,180,.12)' }, values: (u, vals) => vals.map(v => xKey==='steps' ? fmtSteps(v) : String(v)) },
@@ -987,30 +1957,85 @@ function mountChart(domId, runIds, xKey, extractors, extraScales) {
   state.charts[domId] = new uPlot({
     width, height: 240, series, scales, axes,
     cursor: { sync: { key: 'dst' } },
-    plugins: [makeCommitPlugin(markers)],
+    plugins: [makeCommitPlugin(markers), makeLegendTitlePlugin(series)],
   }, data, el);
 }
 
-function renderCharts() {
-  const runIds = [...state.overlayIds];
-  if (!runIds.length && state.selectedRunId) runIds.push(state.selectedRunId);
+function resizeCharts() {
+  for (const [domId, chart] of Object.entries(state.charts)) {
+    const el = document.getElementById(domId);
+    if (!el || !chart || typeof chart.setSize !== 'function') continue;
+    const cw = Number(el.clientWidth || 0);
+    if (cw <= 0) continue;
+    const width = chartWidthFor(el);
+    if (chart.width !== width) {
+      chart.setSize({ width, height: 240 });
+    }
+  }
+}
+
+function scheduleChartResize(immediate = false) {
+  if (state.chartResizeTimer) {
+    clearTimeout(state.chartResizeTimer);
+    state.chartResizeTimer = null;
+  }
+  if (state.chartResizeRaf && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(state.chartResizeRaf);
+    state.chartResizeRaf = null;
+  }
+  if (immediate) {
+    if (typeof requestAnimationFrame === 'function') {
+      state.chartResizeRaf = requestAnimationFrame(() => {
+        state.chartResizeRaf = null;
+        resizeCharts();
+      });
+    } else {
+      resizeCharts();
+    }
+    return;
+  }
+  state.chartResizeTimer = setTimeout(() => {
+    state.chartResizeTimer = null;
+    resizeCharts();
+  }, 60);
+}
+
+function renderCharts(opts = {}) {
+  const isOptsObj = Boolean(
+    opts && typeof opts === 'object'
+    && !(typeof Event !== 'undefined' && opts instanceof Event)
+    && !('target' in opts && 'type' in opts)
+  );
+  const explicitRunIds = isOptsObj && Array.isArray(opts.runIds) ? opts.runIds : null;
+  const preserveRendered = Boolean(isOptsObj && opts.preserveRendered);
+
+  if (explicitRunIds) {
+    commitChartSnapshot(explicitRunIds, opts);
+  } else if (!preserveRendered && !state.chartLoadError && !state.runsListError && state.chartLoadInFlight === 0 && !state.refreshInFlight) {
+    const requested = getDesiredChartRunIds();
+    if (!requested.length || requested.every(id => Object.prototype.hasOwnProperty.call(state.metricsByRun, id))) {
+      commitChartSnapshot(requested);
+    }
+  }
+
+  const ctx = getRenderedChartContext();
+  const runIds = ctx.runIds;
   const xKey = document.getElementById('xAxisSel').value;
-  const sel = state.runs.find(r => r.run_id === state.selectedRunId);
-  document.getElementById('valSummaryPill').textContent = sel && sel.best_win_rate != null
-    ? `Best ${(Number(sel.best_win_rate)*100).toFixed(1)}% · ${sel.best_avg_hits!=null?Number(sel.best_avg_hits).toFixed(2):'-'} hits` : '-';
+  updateValidationSummary(ctx);
+  updateChartSelectionStatus(null, ctx);
 
   mountChart('chartVal', runIds, xKey, [
     { label: 'val_win%', fn: r => r.validation ? r.validation.win_rate * 100 : null, scale: 'y' },
     { label: 'val_hits', fn: r => r.validation ? r.validation.avg_hits_taken : null, scale: 'y2' },
     { label: 'val_ret', fn: r => r.validation ? r.validation.avg_return : null, scale: 'y2' },
-  ], { y: { range: [0, 105] }, y2: {} });
+  ], { y: { range: [0, 105] }, y2: {} }, ctx);
 
   mountChart('chartLoss', runIds, xKey, [
     { label: 'critic_loss', fn: r => r.critic_loss },
     { label: 'risk_loss', fn: r => r.risk_loss },
     { label: 'aux_loss', fn: r => r.aux_loss },
     { label: 'actor_loss', fn: r => r.actor_loss },
-  ]);
+  ], null, ctx);
 
   mountChart('chartHealth', runIds, xKey, [
     { label: 'ent_verb', fn: r => r.ent_verb, scale: 'y' },
@@ -1018,7 +2043,7 @@ function renderCharts() {
     { label: 'ent_arg', fn: r => r.ent_arg, scale: 'y' },
     { label: 'approx_kl', fn: r => r.approx_kl, scale: 'y2' },
     { label: 'clip_frac', fn: r => r.clip_frac, scale: 'y2' },
-  ], { y2: {} });
+  ], { y2: {} }, ctx);
 
   mountChart('chartPerf', runIds, xKey, [
     { label: 'sps', fn: r => r.samples_per_second, scale: 'y' },
@@ -1027,7 +2052,7 @@ function renderCharts() {
     { label: 't_critic(s)', fn: r => r.t_critic, scale: 'y2' },
     { label: 't_update(s)', fn: r => r.t_update, scale: 'y2' },
     { label: 't_eval(s)', fn: r => r.t_eval, scale: 'y2' },
-  ], { y2: {} });
+  ], { y2: {} }, ctx);
 }
 
 function _resetScorecardDisplay(message, isError = false) {
@@ -1059,6 +2084,7 @@ async function loadScorecardEvals(skipFetch = false, preloadedError = null) {
   }
   if (preloadedError && !state.detailByRun[rid]) {
     if (gen === state.scRunGen && (document.getElementById('scRunSel').value || state.selectedRunId) === rid) {
+      ++state.scorecardGen;
       sel.replaceChildren();
       _resetScorecardDisplay(`Failed to load run details: ${preloadedError.message || preloadedError}`, true);
     }
@@ -1134,8 +2160,21 @@ async function loadCompareEvals() {
 
 async function getEval(rid, step, digest = '') {
   const k = `${rid}:${step}:${digest || ''}`;
-  if (!state.evalCache[k]) state.evalCache[k] = await api(`/monitor/api/runs/${encodeURIComponent(rid)}/evals/${encodeURIComponent(step)}`);
-  return state.evalCache[k];
+  if (state.evalCache[k]) return state.evalCache[k];
+  if (state.inFlightEval[k]) return state.inFlightEval[k];
+  const p = (async () => {
+    try {
+      const data = await api(`/monitor/api/runs/${encodeURIComponent(rid)}/evals/${encodeURIComponent(step)}`);
+      state.evalCache[k] = data;
+      return data;
+    } finally {
+      if (state.inFlightEval[k] === p) {
+        delete state.inFlightEval[k];
+      }
+    }
+  })();
+  state.inFlightEval[k] = p;
+  return p;
 }
 
 function sortScorecard(key) {
@@ -1562,9 +2601,11 @@ function connectSSE() {
 }
 
 loadInfo();
+initSidebar();
+initLayoutObservers();
 refreshAll();
 connectSSE();
-window.addEventListener('resize', () => { clearTimeout(window._rsT); window._rsT = setTimeout(renderCharts, 200); });
+window.addEventListener('resize', () => { syncHeaderHeight(); scheduleChartResize(false); });
 </script>
 </body>
 </html>
