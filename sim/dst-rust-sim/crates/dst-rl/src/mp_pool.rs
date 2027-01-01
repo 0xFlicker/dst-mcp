@@ -80,6 +80,7 @@ struct Layout {
     dones: Region<u8>,
     outcomes: Region<u8>,
     step_damage: Region<f32>,
+    step_charlie_hits: Region<u32>,
     critic: Option<Region<f32>>,
     controls: Region<WorkerCtrl>,
     bytes: usize,
@@ -105,6 +106,7 @@ impl Layout {
             dones: Region::reserve(&mut size, n),
             outcomes: Region::reserve(&mut size, n),
             step_damage: Region::reserve(&mut size, n),
+            step_charlie_hits: Region::reserve(&mut size, n),
             critic: options
                 .enable_priv_obs
                 .unwrap_or(false)
@@ -125,6 +127,7 @@ impl Layout {
             self.outcomes.row_mut(map.ptr, i, 1)[0] =
                 env.last_terminal_outcome().map_or(0, |o| o as u8);
             self.step_damage.row_mut(map.ptr, i, 1)[0] = env.last_step_damage();
+            self.step_charlie_hits.row_mut(map.ptr, i, 1)[0] = env.last_step_charlie_hits();
             env.encode(
                 self.obs.row_mut(map.ptr, i, NATIVE_V1_FLAT_OBS_DIM),
                 self.ids.row_mut(map.ptr, i, NATIVE_V1_FLAT_ID_DIM),
@@ -560,6 +563,9 @@ impl MpSimPool {
     pub fn step_damage(&self) -> &[f32] {
         self.map.read(&self.layout.step_damage)
     }
+    pub fn step_charlie_hits(&self) -> &[u32] {
+        self.map.read(&self.layout.step_charlie_hits)
+    }
     pub fn priv_flat(&self) -> Option<&[f32]> {
         self.layout
             .critic
@@ -935,6 +941,7 @@ fn worker_loop(out: &mut File) -> Result<(), RlError> {
                         layout.dones.row_mut(map.ptr, i, 1)[0] = 0;
                         layout.outcomes.row_mut(map.ptr, i, 1)[0] = 0;
                         layout.step_damage.row_mut(map.ptr, i, 1)[0] = 0.0;
+                        layout.step_charlie_hits.row_mut(map.ptr, i, 1)[0] = 0;
                     }
                     continue;
                 }

@@ -272,6 +272,14 @@ impl Backend {
         }
     }
 
+    fn step_charlie_hits(&self) -> &[u32] {
+        match self {
+            Self::Synthetic(pool) => pool.step_charlie_hits(),
+            #[cfg(unix)]
+            Self::Real(pool) => pool.step_charlie_hits(),
+        }
+    }
+
     fn reset(&mut self, mask: Option<&[u8]>, seeds: Option<&[u64]>) -> Result<(), RlError> {
         match self {
             Self::Synthetic(pool) => pool.reset(mask, seeds),
@@ -350,7 +358,7 @@ fn ranges_overlap(a: (usize, usize), b: (usize, usize)) -> bool {
 }
 
 #[inline]
-fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize, usize); 7] {
+fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize, usize); 8] {
     let h_start = handle as usize;
     let obs_start = pool.obs_flat().as_ptr() as usize;
     let id_start = pool.id_flat().as_ptr() as usize;
@@ -367,7 +375,12 @@ fn internal_pool_ranges(handle: *const DstPoolHandle, pool: &Backend) -> [(usize
             .and_then(|p| byte_range(p.as_ptr(), p.len()))
             .unwrap_or_default(),
         byte_range(pool.step_damage().as_ptr(), pool.step_damage().len()).unwrap_or_default(),
-        // Protect all shared memory, including outcomes, step_damage, action, reset, reward and control segments too.
+        byte_range(
+            pool.step_charlie_hits().as_ptr(),
+            pool.step_charlie_hits().len(),
+        )
+        .unwrap_or_default(),
+        // Protect all shared memory, including outcomes, step_damage, step_charlie_hits, action, reset, reward and control segments too.
         match pool {
             Backend::Synthetic(_) => (0, 0),
             #[cfg(unix)]
@@ -460,6 +473,25 @@ pub unsafe extern "C" fn dst_pool_step_damage_ptr(handle: *const DstPoolHandle) 
             return ptr::null();
         }
         (*handle).pool.step_damage().as_ptr()
+    }))
+    .unwrap_or(ptr::null())
+}
+
+/// Stable read-only per-lane authoritative Charlie (`attackedbygrue`) strike count during the
+/// most recent step, retained through automatic reset and zeroed on explicit reset. Independent
+/// of `enable_priv_obs`.
+///
+/// # Safety
+/// Same handle and synchronization contract as [`dst_pool_obs_ptr`].
+#[no_mangle]
+pub unsafe extern "C" fn dst_pool_step_charlie_hits_ptr(
+    handle: *const DstPoolHandle,
+) -> *const u32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !check_aligned(handle) {
+            return ptr::null();
+        }
+        (*handle).pool.step_charlie_hits().as_ptr()
     }))
     .unwrap_or(ptr::null())
 }

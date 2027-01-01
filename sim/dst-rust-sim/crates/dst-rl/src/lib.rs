@@ -20,9 +20,9 @@ pub mod zero_cheat;
 pub use c_abi::{
     dst_pool_create, dst_pool_create_real_lua, dst_pool_create_with_config, dst_pool_destroy,
     dst_pool_id_ptr, dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_outcomes_ptr,
-    dst_pool_priv_ptr, dst_pool_priv_spec, dst_pool_reset, dst_pool_step, dst_pool_step_damage_ptr,
-    dst_pool_step_masked, dst_pool_step_with_next_seeds, DstPoolHandle, DstPoolObsSpec,
-    DstPoolPrivSpec, PoolOptions,
+    dst_pool_priv_ptr, dst_pool_priv_spec, dst_pool_reset, dst_pool_step,
+    dst_pool_step_charlie_hits_ptr, dst_pool_step_damage_ptr, dst_pool_step_masked,
+    dst_pool_step_with_next_seeds, DstPoolHandle, DstPoolObsSpec, DstPoolPrivSpec, PoolOptions,
 };
 pub use client_lua::{create_isolated_client_lua, json_to_lua};
 pub use error::RlError;
@@ -52,9 +52,9 @@ pub use sim_bridge::{
 pub use zero_cheat::{
     encode_native_v1, encode_native_v1_into, validate_native_masks, ClientEntitySnap,
     ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap, ClientRevealedTile, ClientWitnessedPoi,
-    ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
-    NativeActionMasks, NativeV1Encoded, PrimaryActionKind, TaskConditioning, TaskMode,
-    ZeroCheatView, CLEARANCE_MAX_DIST, DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_ENT_FEAT_DIM,
+    ClientWorldEnv, EntitySelectMeta, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind,
+    LocalObstacle, NativeActionMasks, NativeV1Encoded, PrimaryActionKind, TaskConditioning,
+    TaskMode, ZeroCheatView, CLEARANCE_MAX_DIST, DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_ENT_FEAT_DIM,
     NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM, NATIVE_V1_FLAT_OBS_DIM,
     NATIVE_V1_ID_ENT_ANIM_OFFSET, NATIVE_V1_ID_ENT_PREFAB_OFFSET, NATIVE_V1_ID_INV_PREFAB_OFFSET,
     NATIVE_V1_ID_REC_NAME_OFFSET, NATIVE_V1_INV_FEAT_DIM, NATIVE_V1_LIGHT_CUTOFF,

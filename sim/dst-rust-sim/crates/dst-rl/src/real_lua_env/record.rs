@@ -511,7 +511,7 @@ mod tests {
         assert_eq!(
             Reward::default()
                 .update(
-                    (false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0., 0., 0., 0, 150.),
+                    Outcome(false, false, 0., 0, 0., 0., 0, 0, 0, 0, 1, 0., 0., 0., 0, 150., 0),
                     TaskMode::ForageSurvive,
                     true,
                     false,
@@ -532,8 +532,8 @@ mod tests {
     fn terminal_labels_ignore_large_final_damage() {
         for (won, expected) in [(false, "timeout"), (true, "victory")] {
             let (reward, terminal) = Reward::default().update(
-                (
-                    false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0, 0., 0., 0., 0, 30.,
+                Outcome(
+                    false, won, 0., 0, 120., 0., 4, 0, 0, 0, 0, 0., 0., 0., 0, 30., 0,
                 ),
                 TaskMode::FightClear,
                 true,

@@ -1358,7 +1358,7 @@ class EvaluationTests(unittest.TestCase):
         base = DstNativeV1ActorCritic(cfg.model)
         with DstNativePool(num_envs=4) as pool:
             rollout_a = RolloutCollector(pool, base, cfg, Curriculum(42)).collect(4)
-        rollout_b = {k: v.clone() for k, v in rollout_a.items()}
+        rollout_b = {k: (v.clone() if isinstance(v, torch.Tensor) else v) for k, v in rollout_a.items()}
         rollout_a["risk_win_valid"].fill_(True)
         rollout_a["risk_death_valid"].fill_(True)
         rollout_a["risk_dmg_valid"].fill_(True)
@@ -2024,6 +2024,1017 @@ class EvaluationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-finite validation policy output"):
             evaluate_policy(bad, shard="overworld", episodes_per_scenario=1, max_steps=1,
                             telemetry_dir=self.root / "bad_tel")
+
+    def test_charlie_telemetry_env_eval_and_behavior_runner_aggregation(self):
+        # 1. Native single-pool & MultiScenarioPool expose read-only uint32 step_charlie_hits
+        #    and reject overlapping input buffers.
+        with DstNativePool(num_envs=2) as pool:
+            ch = pool.step_charlie_hits
+            self.assertIsNotNone(ch)
+            self.assertEqual(ch.shape, (2,))
+            self.assertEqual(ch.dtype, np.uint32)
+            self.assertFalse(ch.flags.writeable)
+            np.testing.assert_array_equal(ch, [0, 0])
+        with MultiScenarioPool.for_shard("overworld", 4) as mpool:
+            ch = mpool.step_charlie_hits
+            self.assertIsNotNone(ch)
+            self.assertEqual(ch.shape, (4,))
+            self.assertEqual(ch.dtype, np.uint32)
+            self.assertFalse(ch.flags.writeable)
+            np.testing.assert_array_equal(ch, [0, 0, 0, 0])
+            # Overlap protection against _step_charlie_hits
+            alias = np.frombuffer(memoryview(mpool._step_charlie_hits), dtype=np.uint8)[:4]
+            with self.assertRaisesRegex(ValueError, "overlaps"):
+                mpool.reset(env_mask=alias)
+
+        # 2. Older shared library lacking dst_pool_step_charlie_hits_ptr falls back to None
+        #    (never fabricating zeros!).
+        real_lib = ct.CDLL(str(library_path()))
+        legacy_lib = SimpleNamespace()
+        for name in ("obs_spec", "create", "destroy", "obs_ptr", "id_ptr", "mask_ptr",
+                     "step", "reset", "step_damage_ptr"):
+            setattr(legacy_lib, "dst_pool_" + name, getattr(real_lib, "dst_pool_" + name))
+        with patch.object(ct, "CDLL", return_value=legacy_lib):
+            with DstNativePool(num_envs=2) as old_pool:
+                self.assertIsNone(old_pool.step_charlie_hits)
+
+        # 3. _evaluate_batch accumulates Charlie hits before terminal retirement, skips
+        #    inactive masked lanes, and build_report aggregates overall + per-scenario metrics.
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=4) as native:
+            batch = native.reset()
+        pool = Mock(
+            scenarios=[SCENARIOS[1], SCENARIOS[1], SCENARIOS[3], SCENARIOS[3]],
+            ticks_per_step=2,
+            supports_masked_step=True,
+            outcomes=np.array([1, 1, 2, 1], np.uint8),
+        )
+        pool.reset.return_value = batch
+        ends = np.array([2, 1, 2, 2])
+
+        def step(actions, *, active_mask):
+            t = pool.step.call_count
+            np.testing.assert_array_equal(active_mask, t <= ends)
+            pool.step_damage = np.zeros(4, np.float32)
+            # Lane 0: clean safe win (0 charlie); Lane 1: struck win on terminal step 1 (1 charlie),
+            #         must ignore bogus 99 on inactive step 2!
+            # Lane 2: death with 2 charlie hits across steps 1 & 2;
+            # Lane 3: struck win on step 2 (1 charlie on terminal step).
+            if t == 1:
+                pool.step_charlie_hits = np.array([0, 1, 1, 0], np.uint32)
+            else:
+                pool.step_charlie_hits = np.array([0, 99, 1, 1], np.uint32)
+            return (*batch, np.ones(4, np.float32), (ends == t).astype(np.uint8))
+
+        pool.step.side_effect = step
+        episodes, census = _evaluate_batch(
+            model, pool, np.arange(1_000_000, 1_000_004, dtype=np.uint64),
+            2, None, None, {"ticks_per_step": 2}, True,
+        )
+        self.assertEqual([e["charlie_hits"] for e in episodes], [0, 1, 2, 1])
+        self.assertEqual([e["charlie_telemetry_available"] for e in episodes], [True] * 4)
+        report = build_report(episodes, census, {"passed": 32, "total": 32}, spec=OBS_SPEC, backend="real_lua")
+        ov = report["overall"]
+        self.assertTrue(ov["charlie_telemetry_available"])
+        self.assertEqual(ov["charlie_hits"], 4)
+        self.assertEqual(ov["charlie_episodes"], 3)
+        self.assertEqual(ov["safe_wins"], 1)
+        self.assertAlmostEqual(ov["safe_win_rate"], 0.25)
+        self.assertEqual(ov["struck_wins"], 2)
+        sp = report["tiers"]["spider_combat"]
+        self.assertEqual((sp["charlie_hits"], sp["charlie_episodes"], sp["safe_wins"], sp["struck_wins"]),
+                         (1, 1, 1, 1))
+        self.assertAlmostEqual(sp["safe_win_rate"], 0.5)
+        ag = report["tiers"]["ancient_guardian"]
+        self.assertEqual((ag["charlie_hits"], ag["charlie_episodes"], ag["safe_wins"], ag["struck_wins"]),
+                         (3, 2, 0, 1))
+        self.assertAlmostEqual(ag["safe_win_rate"], 0.0)
+        tables = format_behavior_runner_report(report)
+        self.assertIn("Charlie hits 4 (3 eps)", tables)
+        self.assertIn("Safe wins 25.0% (1/4)", tables)
+        self.assertIn("Struck wins 2", tables)
+
+        # 4. When Charlie telemetry is unavailable, do NOT emit misleading zeros for
+        #    charlie_hits / charlie_episodes / safe_wins / safe_win_rate / struck_wins.
+        pool_no_tel = Mock(
+            scenarios=[SCENARIOS[1], SCENARIOS[3]],
+            ticks_per_step=2,
+            supports_masked_step=False,
+            outcomes=np.array([1, 1], np.uint8),
+            step_damage=np.zeros(2, np.float32),
+            step_charlie_hits=None,
+        )
+        with DstNativePool(num_envs=2) as native2:
+            batch2 = native2.reset()
+        pool_no_tel.reset.return_value = batch2
+        pool_no_tel.step.return_value = (*batch2, np.ones(2, np.float32), np.ones(2, np.uint8))
+        eps_nt, census_nt = _evaluate_batch(
+            model, pool_no_tel, np.arange(1_000_010, 1_000_012, dtype=np.uint64),
+            1, None, None, {"ticks_per_step": 2}, True,
+        )
+        self.assertEqual([e["charlie_telemetry_available"] for e in eps_nt], [False, False])
+        self.assertEqual([e["charlie_hits"] for e in eps_nt], [None, None])
+        rep_nt = build_report(eps_nt, census_nt, {"passed": 32, "total": 32}, spec=OBS_SPEC, backend="real_lua")
+        for bucket in (rep_nt["overall"], *rep_nt["tiers"].values()):
+            self.assertIs(bucket["charlie_telemetry_available"], False)
+            for key in ("charlie_hits", "charlie_episodes", "safe_wins", "safe_win_rate", "struck_wins"):
+                self.assertIsNone(bucket[key], f"{key} must be None when telemetry is unavailable")
+        tables_nt = format_behavior_runner_report(rep_nt)
+        self.assertNotIn("Charlie hits", tables_nt)
+        self.assertNotIn("Safe wins", tables_nt)
+
+    def test_charlie_penalty_training_only_and_raw_returns_untouched(self):
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=2) as native:
+            batch = native.reset()
+        pool = Mock(
+            scenarios=[SCENARIOS[1], SCENARIOS[1]],
+            num_envs=2,
+            priv_obs=None,
+            outcomes=np.array([1, 1], np.uint8),
+            step_damage=np.zeros(2, np.float32),
+            step_charlie_hits=np.array([2, 0], np.uint32),
+            ticks_per_step=2,
+            supports_next_seeds=False,
+        )
+        pool.reset.return_value = batch
+        pool.step.return_value = (*batch, np.array([3.0, 1.5], np.float32), np.array([1, 1], np.uint8))
+
+        cur_zero = Curriculum(42)
+        cfg_zero = PPOConfig(num_envs=2, rollout_len=1, bptt_len=1, charlie_penalty=0.0,
+                             device="cpu", model=SMALL)
+        torch.manual_seed(11)
+        r_zero = RolloutCollector(pool, model, cfg_zero, cur_zero).collect(1)
+
+        cur_one = Curriculum(42)
+        cfg_one = PPOConfig(num_envs=2, rollout_len=1, bptt_len=1, charlie_penalty=1.0,
+                            device="cpu", model=SMALL)
+        torch.manual_seed(11)
+        r_one = RolloutCollector(pool, model, cfg_one, cur_one).collect(1)
+
+        cur_pen = Curriculum(42)
+        cfg_pen = PPOConfig(num_envs=2, rollout_len=1, bptt_len=1, charlie_penalty=4.0,
+                            device="cpu", model=SMALL)
+        torch.manual_seed(11)
+        r_pen = RolloutCollector(pool, model, cfg_pen, cur_pen).collect(1)
+
+        # GAE training rewards subtract charlie_penalty * step_charlie_hits (lane 0: 3.0 - 8.0 = -5.0).
+        self.assertAlmostEqual(float(r_zero["rewards"][0, 0]), 3.0, places=5)
+        self.assertAlmostEqual(float(r_one["rewards"][0, 0]), 1.0, places=5)
+        self.assertAlmostEqual(float(r_pen["rewards"][0, 0]), -5.0, places=5)
+        self.assertAlmostEqual(float(r_pen["rewards"][0, 1]), 1.5, places=5)
+        self.assertAlmostEqual(float(r_pen["returns"][0, 0]), -5.0, places=5)
+        self.assertAlmostEqual(float(r_pen["raw_rewards"][0, 0]), 3.0, places=5)
+        self.assertEqual(int(r_pen["charlie_hits"][0, 0]), 2)
+        # Raw episode returns AND prioritized seed replay regrets MUST be identical under
+        # charlie_penalty=0.0 vs 1.0 vs 4.0!
+        for cur_other in (cur_one, cur_pen):
+            self.assertAlmostEqual(cur_other.scenarios["spider_combat"].returns,
+                                   cur_zero.scenarios["spider_combat"].returns, places=6)
+            self.assertAlmostEqual(cur_other.scenarios["spider_combat"].regret,
+                                   cur_zero.scenarios["spider_combat"].regret, places=6)
+            self.assertEqual(set(cur_other.seeds["spider_combat"]),
+                             set(cur_zero.seeds["spider_combat"]))
+            for seed, stats in cur_zero.seeds["spider_combat"].items():
+                self.assertAlmostEqual(cur_other.seeds["spider_combat"][seed].regret,
+                                       stats.regret, places=6)
+
+        # Missing step_charlie_hits with charlie_penalty > 0 fails fast.
+        pool.step_charlie_hits = None
+        with self.assertRaisesRegex(RuntimeError, "step_charlie_hits"):
+            RolloutCollector(pool, model, cfg_pen, Curriculum(42)).collect(1)
+
+    def test_zero_charlie_promotion_gate_blocks_unsafe_first_eval_and_promotes_safe(self):
+        from .ppo import _eval_suite_signature, is_promotion_eligible, main as ppo_main
+
+        def fake_report(charlie_hits: int, *, health_pass: bool = True, avail: bool = True,
+                        win_rate: float = 1.0, truncated: int = 0, backend: str = "real_lua"):
+            return dict(
+                label="fake", backend=backend, split="validation_seeds", deterministic=True,
+                schema_version="dst_native_v1.2", obs_spec=list(OBS_SPEC), health_pass=health_pass,
+                overall=dict(
+                    n=2, steps=10, win_rate=win_rate, avg_return=5.0, clean_win_rate=win_rate,
+                    avg_dmg_first_5s=0.0, death_rate=0.0, truncated=truncated, avg_dmg_taken=0.0,
+                    avg_hits_taken=0.0, avg_armor_lost=0.0, avg_food_lost=0.0, avg_hp_last_seen=150.0,
+                    avg_steps=5.0, illegal_action_attempts=0, action_ok_rate=1.0, takeover_rate=0.0,
+                    nonfinite_observations=0,
+                    charlie_hits=(charlie_hits if avail else None),
+                    charlie_episodes=(int(charlie_hits > 0) if avail else None),
+                    safe_wins=((2 if charlie_hits == 0 else 0) if avail else None),
+                    safe_win_rate=((1.0 if charlie_hits == 0 else 0.0) if avail else None),
+                    struck_wins=((0 if charlie_hits == 0 else 2) if avail else None),
+                    charlie_telemetry_available=avail,
+                ),
+                verb_census=[], buried_verbs=[], spammed_verbs=[], tiers={},
+                standoff={"passed": 32, "total": 32}, worst_episodes={}, episodes=[],
+                passed=health_pass and avail and charlie_hits == 0 and truncated == 0,
+                exported_replays=[],
+            )
+
+        # Direct gate semantics: fail-closed when telemetry unavailable, block truncated evals,
+        # and preserve checkpoint_score tuple width invariance.
+        r_unsafe = fake_report(1)
+        r_unhealthy = fake_report(0, health_pass=False)
+        r_trunc = fake_report(0, truncated=1)
+        r_safe = fake_report(0)
+        r_no_tel = fake_report(0, avail=False)
+        self.assertEqual(len(checkpoint_score(r_safe)), 12)
+        self.assertEqual(is_promotion_eligible(r_unsafe, real_lua=True, require_zero_charlie=None), (False, True))
+        self.assertEqual(is_promotion_eligible(r_unhealthy, real_lua=True, require_zero_charlie=None), (False, True))
+        self.assertEqual(is_promotion_eligible(r_trunc, real_lua=True, require_zero_charlie=None), (False, True))
+        self.assertEqual(is_promotion_eligible(r_safe, real_lua=True, require_zero_charlie=None), (True, True))
+        self.assertEqual(is_promotion_eligible(r_unsafe, real_lua=False, require_zero_charlie=None), (True, False))
+        self.assertEqual(is_promotion_eligible(r_trunc, real_lua=False, require_zero_charlie=None), (True, False))
+        # Fail-closed when telemetry unavailable under real_lua default OR explicit True!
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            self.assertEqual(is_promotion_eligible(r_no_tel, real_lua=True, require_zero_charlie=None), (False, True))
+            self.assertEqual(is_promotion_eligible(r_no_tel, real_lua=True, require_zero_charlie=True), (False, True))
+        self.assertIn("Charlie telemetry is unavailable", err_buf.getvalue())
+        # Explicit --no-require-zero-charlie-best remains available for diagnostics.
+        self.assertEqual(is_promotion_eligible(r_unsafe, real_lua=True, require_zero_charlie=False), (True, False))
+        self.assertEqual(is_promotion_eligible(r_no_tel, real_lua=True, require_zero_charlie=False), (True, False))
+
+        # End-to-end training loop:
+        # eval 1: 0 Charlie strikes + 1 truncated episode -> NO best.pt (latest.pt saved);
+        # eval 2: 0 Charlie strikes + missing telemetry -> STILL NO best.pt;
+        # eval 3: 2 Charlie strikes -> STILL NO best.pt;
+        # eval 4: 0 Charlie strikes + health_pass=False -> STILL NO best.pt;
+        # eval 5: 0 Charlie strikes + 0 truncated + health_pass=True -> best.pt promoted!
+        reports = iter([
+            fake_report(0, truncated=1, win_rate=1.0, backend="SimPool"),
+            fake_report(0, avail=False, win_rate=1.0, backend="SimPool"),
+            fake_report(2, win_rate=1.0, backend="SimPool"),
+            fake_report(0, health_pass=False, win_rate=1.0, backend="SimPool"),
+            fake_report(0, health_pass=True, truncated=0, win_rate=0.5, backend="SimPool"),
+        ])
+        out_dir = self.root / "zero_charlie_gate"
+        cfg = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=20, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, require_zero_charlie_best=True,
+            device="cpu", out_dir=out_dir, model=SMALL,
+        )
+        seen_best_exists = []
+        seen_latest_exists = []
+
+        def fake_eval(*args, **kwargs):
+            seen_best_exists.append((out_dir / "best.pt").exists())
+            seen_latest_exists.append((out_dir / "latest.pt").exists())
+            return next(reports)
+
+        with patch("sim.native_train.ppo.evaluate_policy", side_effect=fake_eval), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            _, state = train_ppo(cfg)
+
+        # Before evals 1..5 best.pt is absent (even though latest.pt exists after eval 1!);
+        # after safe eval 5 best.pt is promoted with verified promotion_policy metadata!
+        self.assertEqual(seen_best_exists, [False, False, False, False, False])
+        self.assertEqual(seen_latest_exists, [False, True, True, True, True])
+        self.assertTrue((out_dir / "latest.pt").is_file())
+        self.assertTrue((out_dir / "best.pt").is_file())
+        self.assertIsNotNone(state["best_score"])
+        self.assertEqual(
+            state["promotion_policy"],
+            dict(
+                require_zero_charlie_best=True,
+                best_verified_zero_charlie=True,
+                best_charlie_hits=0,
+                best_truncated=0,
+                best_eval_backend="SimPool",
+                best_eval_suite=_eval_suite_signature(cfg, "overworld"),
+            ),
+        )
+        rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual([r["promotion_eligible"] for r in rows], [False, False, False, False, True])
+        self.assertEqual([r["new_best"] for r in rows], [False, False, False, False, True])
+
+        # CLI flags parse cleanly (omitted warmup flags remain None for resume restoration).
+        with patch("sim.native_train.ppo.train_ppo") as mock_train:
+            ppo_main(["--charlie-penalty", "2.5", "--require-zero-charlie-best",
+                      "--critic-warmup-updates", "3", "--actor-lr-ramp-updates", "4"])
+            c1 = mock_train.call_args.args[0]
+            self.assertAlmostEqual(c1.charlie_penalty, 2.5)
+            self.assertIs(c1.require_zero_charlie_best, True)
+            self.assertEqual(c1.critic_warmup_updates, 3)
+            self.assertEqual(c1.actor_lr_ramp_updates, 4)
+            ppo_main(["--no-require-zero-charlie-best"])
+            c2 = mock_train.call_args.args[0]
+            self.assertIs(c2.require_zero_charlie_best, False)
+            self.assertIsNone(c2.critic_warmup_updates)
+            self.assertIsNone(c2.actor_lr_ramp_updates)
+
+    def test_resume_blocks_unsafe_existing_best_migration(self):
+        def mk_report(charlie_hits: int, *, truncated: int = 0, backend: str = "SimPool"):
+            return dict(
+                label="fake", backend=backend, split="validation_seeds", deterministic=True,
+                schema_version="dst_native_v1.2", obs_spec=list(OBS_SPEC), health_pass=True,
+                overall=dict(
+                    n=2, steps=10, win_rate=1.0, avg_return=5.0, clean_win_rate=1.0,
+                    avg_dmg_first_5s=0.0, death_rate=0.0, truncated=truncated, avg_dmg_taken=0.0,
+                    avg_hits_taken=0.0, avg_armor_lost=0.0, avg_food_lost=0.0, avg_hp_last_seen=150.0,
+                    avg_steps=5.0, illegal_action_attempts=0, action_ok_rate=1.0, takeover_rate=0.0,
+                    nonfinite_observations=0, charlie_hits=charlie_hits,
+                    charlie_episodes=int(charlie_hits > 0),
+                    safe_wins=2 if charlie_hits == 0 else 0,
+                    safe_win_rate=1.0 if charlie_hits == 0 else 0.0,
+                    struck_wins=0 if charlie_hits == 0 else 2,
+                    charlie_telemetry_available=True,
+                ),
+                verb_census=[], buried_verbs=[], spammed_verbs=[], tiers={},
+                standoff={"passed": 32, "total": 32}, worst_episodes={}, episodes=[],
+                passed=(charlie_hits == 0 and truncated == 0), exported_replays=[],
+            )
+
+        # Phase 1: Train with zero-Charlie enforcement disabled -> promotes an unsafe best.pt!
+        out_dir = self.root / "unsafe_migration"
+        cfg_unsafe = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, require_zero_charlie_best=False,
+            device="cpu", out_dir=out_dir, model=SMALL,
+        )
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report(2)), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st1 = train_ppo(cfg_unsafe)
+        self.assertTrue((out_dir / "best.pt").is_file())
+        self.assertIs(st1["promotion_policy"]["best_verified_zero_charlie"], False)
+        self.assertEqual(st1["promotion_policy"]["best_charlie_hits"], 2)
+
+        # Phase 2a: Resuming in-place with zero-Charlie enforcement enabled MUST fail fast!
+        cfg_strict_resume = replace(
+            cfg_unsafe, total_steps=8, resume=out_dir / "latest.pt", require_zero_charlie_best=True,
+        )
+        with self.assertRaisesRegex(ValueError, "fresh --out-dir.*--init-actor.*--no-require-zero-charlie-best"):
+            train_ppo(cfg_strict_resume)
+
+        # Phase 2b: Legacy best.pt with no promotion_policy metadata at all MUST also fail fast!
+        legacy_dir = self.root / "legacy_migration"
+        legacy_dir.mkdir()
+        for fname in ("latest.pt", "best.pt"):
+            ckpt = torch.load(out_dir / fname, weights_only=True)
+            ckpt["training_state"].pop("promotion_policy", None)
+            torch.save(ckpt, legacy_dir / fname)
+        with self.assertRaisesRegex(ValueError, "verified zero-Charlie"):
+            train_ppo(replace(cfg_strict_resume, out_dir=legacy_dir, resume=legacy_dir / "latest.pt"))
+
+        # Phase 2c: Resuming into a FRESH --out-dir succeeds and promotes only after a verified safe eval!
+        fresh_dir = self.root / "fresh_after_unsafe"
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report(0)), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_fresh = train_ppo(replace(cfg_strict_resume, out_dir=fresh_dir))
+        self.assertTrue((fresh_dir / "best.pt").is_file())
+        self.assertIs(st_fresh["promotion_policy"]["best_verified_zero_charlie"], True)
+        self.assertEqual(st_fresh["promotion_policy"]["best_charlie_hits"], 0)
+        self.assertEqual(st_fresh["promotion_policy"]["best_truncated"], 0)
+
+        # Phase 2d: Resuming in-place from a VERIFIED zero-Charlie best.pt succeeds!
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report(1)), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_verified = train_ppo(
+                replace(cfg_strict_resume, out_dir=fresh_dir, resume=fresh_dir / "latest.pt", total_steps=12)
+            )
+        self.assertIs(st_verified["promotion_policy"]["best_verified_zero_charlie"], True)
+        self.assertEqual(st_verified["promotion_policy"]["best_charlie_hits"], 0)
+        self.assertEqual(st_verified["promotion_policy"]["best_eval_backend"], "SimPool")
+
+    def test_resume_rejects_synthetic_to_real_best_backend_provenance(self):
+        from .ppo import _is_verified_zero_charlie_policy
+
+        # Direct helper checks for expected_eval_backend provenance.
+        sim_policy = dict(
+            require_zero_charlie_best=True,
+            best_verified_zero_charlie=True,
+            best_charlie_hits=0,
+            best_truncated=0,
+            best_eval_backend="SimPool",
+        )
+        lua_policy = dict(sim_policy, best_eval_backend="real_lua")
+        legacy_policy = {k: v for k, v in sim_policy.items() if k != "best_eval_backend"}
+        self.assertTrue(_is_verified_zero_charlie_policy(sim_policy))
+        self.assertTrue(_is_verified_zero_charlie_policy(sim_policy, expected_eval_backend="SimPool"))
+        self.assertFalse(_is_verified_zero_charlie_policy(sim_policy, expected_eval_backend="real_lua"))
+        self.assertTrue(_is_verified_zero_charlie_policy(lua_policy, expected_eval_backend="real_lua"))
+        self.assertFalse(_is_verified_zero_charlie_policy(lua_policy, expected_eval_backend="SimPool"))
+        self.assertTrue(_is_verified_zero_charlie_policy(legacy_policy))
+        self.assertFalse(_is_verified_zero_charlie_policy(legacy_policy, expected_eval_backend="real_lua"))
+        self.assertFalse(_is_verified_zero_charlie_policy(legacy_policy, expected_eval_backend="SimPool"))
+
+        def mk_report(backend: str, *, charlie_hits: int = 0, win_rate: float = 1.0):
+            return dict(
+                label="fake", backend=backend, split="validation_seeds", deterministic=True,
+                schema_version="dst_native_v1.2", obs_spec=list(OBS_SPEC), health_pass=True,
+                overall=dict(
+                    n=2, steps=10, win_rate=win_rate, avg_return=5.0, clean_win_rate=win_rate,
+                    avg_dmg_first_5s=0.0, death_rate=0.0, truncated=0, avg_dmg_taken=0.0,
+                    avg_hits_taken=0.0, avg_armor_lost=0.0, avg_food_lost=0.0, avg_hp_last_seen=150.0,
+                    avg_steps=5.0, illegal_action_attempts=0, action_ok_rate=1.0, takeover_rate=0.0,
+                    nonfinite_observations=0, charlie_hits=charlie_hits,
+                    charlie_episodes=int(charlie_hits > 0),
+                    safe_wins=2 if charlie_hits == 0 else 0,
+                    safe_win_rate=1.0 if charlie_hits == 0 else 0.0,
+                    struck_wins=0 if charlie_hits == 0 else 2,
+                    charlie_telemetry_available=True,
+                ),
+                verb_census=[], buried_verbs=[], spammed_verbs=[], tiers={},
+                standoff={"passed": 32, "total": 32}, worst_episodes={}, episodes=[],
+                passed=(charlie_hits == 0), exported_replays=[],
+            )
+
+        with DstNativePool(num_envs=2) as native:
+            sample_batch = native.reset()
+
+        def mk_mock_real_pool():
+            pool = Mock(
+                scenarios=[SCENARIOS[1], SCENARIOS[1]],
+                num_envs=2,
+                priv_obs=None,
+                outcomes=np.array([1, 1], np.uint8),
+                step_damage=np.zeros(2, np.float32),
+                step_charlie_hits=np.zeros(2, np.uint32),
+                ticks_per_step=2,
+                supports_next_seeds=False,
+            )
+            pool.reset.return_value = sample_batch
+            pool.step.return_value = (*sample_batch, np.ones(2, np.float32), np.array([1, 1], np.uint8))
+            return pool
+
+        # 1. Produce a verified SimPool best.pt with explicit require_zero_charlie_best=True.
+        sim_dir = self.root / "simpool_verified_best"
+        cfg_sim = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, real_lua=False, require_zero_charlie_best=True,
+            device="cpu", out_dir=sim_dir, model=SMALL,
+        )
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("SimPool")), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_sim = train_ppo(cfg_sim)
+        self.assertTrue((sim_dir / "best.pt").is_file())
+        self.assertEqual(st_sim["promotion_policy"]["best_eval_backend"], "SimPool")
+        best_ckpt = torch.load(sim_dir / "best.pt", weights_only=True)
+        self.assertEqual(best_ckpt["training_state"]["promotion_policy"]["best_eval_backend"], "SimPool")
+
+        # 2. Resuming that synthetic SimPool output dir under real_lua=True MUST fail fast!
+        for req_flag in (None, True):
+            cfg_real_resume = replace(
+                cfg_sim, total_steps=8, resume=sim_dir / "latest.pt",
+                real_lua=True, require_zero_charlie_best=req_flag,
+            )
+            with self.assertRaisesRegex(
+                ValueError,
+                r"SimPool.*real_lua.*--out-dir.*--init-actor",
+            ):
+                train_ppo(cfg_real_resume, pool=mk_mock_real_pool())
+
+        # 3. Resuming the synthetic SimPool output dir under real_lua=False succeeds and
+        #    carries forward best_eval_backend="SimPool" in latest.pt even when best.pt is kept.
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("SimPool", charlie_hits=1)), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_sim_resumed = train_ppo(
+                replace(cfg_sim, total_steps=8, resume=sim_dir / "latest.pt")
+            )
+        self.assertEqual(st_sim_resumed["promotion_policy"]["best_eval_backend"], "SimPool")
+        self.assertIs(st_sim_resumed["promotion_policy"]["best_verified_zero_charlie"], True)
+
+        # 4. A real_lua-backed verified best.pt resumes cleanly under real_lua=True and carries
+        #    forward best_eval_backend="real_lua", while rejecting real_lua=False strict resume.
+        lua_dir = self.root / "real_lua_verified_best"
+        cfg_lua = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, real_lua=True, require_zero_charlie_best=None,
+            device="cpu", out_dir=lua_dir, model=SMALL,
+        )
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("real_lua")), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_lua = train_ppo(cfg_lua, pool=mk_mock_real_pool())
+        self.assertEqual(st_lua["promotion_policy"]["best_eval_backend"], "real_lua")
+        self.assertIs(st_lua["promotion_policy"]["best_verified_zero_charlie"], True)
+
+        # Resume real_lua verified best.pt cleanly under real_lua=True (eval_every=10 -> best.pt kept).
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, st_lua_resumed = train_ppo(
+                replace(cfg_lua, total_steps=8, eval_every=10, resume=lua_dir / "latest.pt"),
+                pool=mk_mock_real_pool(),
+            )
+        self.assertEqual(st_lua_resumed["promotion_policy"]["best_eval_backend"], "real_lua")
+        self.assertIs(st_lua_resumed["promotion_policy"]["best_verified_zero_charlie"], True)
+        latest_lua = torch.load(lua_dir / "latest.pt", weights_only=True)
+        self.assertEqual(latest_lua["training_state"]["promotion_policy"]["best_eval_backend"], "real_lua")
+
+        # Cross-backend real_lua -> SimPool resume with strict gate also rejects cleanly.
+        with self.assertRaisesRegex(ValueError, r"real_lua.*SimPool.*--out-dir.*--init-actor"):
+            train_ppo(
+                replace(cfg_lua, total_steps=12, real_lua=False, require_zero_charlie_best=True,
+                        resume=lua_dir / "latest.pt"),
+            )
+
+    def test_resume_rejects_changed_validation_suite_same_backend(self):
+        from .ppo import _eval_suite_signature, _is_verified_zero_charlie_policy
+
+        def mk_report(backend: str = "real_lua", *, charlie_hits: int = 0, win_rate: float = 1.0):
+            return dict(
+                label="fake", backend=backend, split="validation_seeds", deterministic=True,
+                schema_version="dst_native_v1.2", obs_spec=list(OBS_SPEC), health_pass=True,
+                overall=dict(
+                    n=2, steps=10, win_rate=win_rate, avg_return=5.0, clean_win_rate=win_rate,
+                    avg_dmg_first_5s=0.0, death_rate=0.0, truncated=0, avg_dmg_taken=0.0,
+                    avg_hits_taken=0.0, avg_armor_lost=0.0, avg_food_lost=0.0, avg_hp_last_seen=150.0,
+                    avg_steps=5.0, illegal_action_attempts=0, action_ok_rate=1.0, takeover_rate=0.0,
+                    nonfinite_observations=0, charlie_hits=charlie_hits,
+                    charlie_episodes=int(charlie_hits > 0),
+                    safe_wins=2 if charlie_hits == 0 else 0,
+                    safe_win_rate=1.0 if charlie_hits == 0 else 0.0,
+                    struck_wins=0 if charlie_hits == 0 else 2,
+                    charlie_telemetry_available=True,
+                ),
+                verb_census=[], buried_verbs=[], spammed_verbs=[], tiers={},
+                standoff={"passed": 32, "total": 32}, worst_episodes={}, episodes=[],
+                passed=(charlie_hits == 0), exported_replays=[],
+            )
+
+        with DstNativePool(num_envs=2) as native:
+            sample_batch = native.reset()
+
+        def mk_mock_real_pool():
+            pool = Mock(
+                scenarios=[SCENARIOS[1], SCENARIOS[1]],
+                num_envs=2,
+                priv_obs=None,
+                outcomes=np.array([1, 1], np.uint8),
+                step_damage=np.zeros(2, np.float32),
+                step_charlie_hits=np.zeros(2, np.uint32),
+                ticks_per_step=2,
+                supports_next_seeds=False,
+            )
+            pool.reset.return_value = sample_batch
+            pool.step.return_value = (*sample_batch, np.ones(2, np.float32), np.array([1, 1], np.uint8))
+            return pool
+
+        stage_a_dir = self.root / "stage_a_verified"
+        cfg_stage_a = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, real_lua=True, require_zero_charlie_best=None,
+            pool_options={"scenario_mix": list(OVERWORLD_STAGE_A)},
+            eval_pool_options={"scenario_mix": list(OVERWORLD_STAGE_A), "num_workers": 2},
+            device="cpu", out_dir=stage_a_dir, model=SMALL,
+        )
+        sig_stage_a = _eval_suite_signature(cfg_stage_a, "overworld")
+        # Parallelism / telemetry toggles must not alter the canonical suite signature.
+        self.assertEqual(
+            sig_stage_a,
+            _eval_suite_signature(
+                replace(
+                    cfg_stage_a,
+                    eval_max_lanes=1,
+                    eval_telemetry=True,
+                    eval_pool_options={"scenario_mix": list(OVERWORLD_STAGE_A), "num_workers": 8},
+                ),
+                "overworld",
+            ),
+        )
+        # Direct helper checks on expected_eval_suite.
+        cfg_full = replace(
+            cfg_stage_a,
+            total_steps=8,
+            resume=stage_a_dir / "latest.pt",
+            pool_options={"scenario_mix": list(OVERWORLD_SCENARIOS)},
+            eval_pool_options={"scenario_mix": list(OVERWORLD_SCENARIOS)},
+        )
+        sig_full = _eval_suite_signature(cfg_full, "overworld")
+        self.assertNotEqual(sig_stage_a, sig_full)
+        policy_a = dict(
+            require_zero_charlie_best=True,
+            best_verified_zero_charlie=True,
+            best_charlie_hits=0,
+            best_truncated=0,
+            best_eval_backend="real_lua",
+            best_eval_suite=sig_stage_a,
+        )
+        self.assertTrue(_is_verified_zero_charlie_policy(
+            policy_a, expected_eval_backend="real_lua", expected_eval_suite=sig_stage_a
+        ))
+        self.assertFalse(_is_verified_zero_charlie_policy(
+            policy_a, expected_eval_backend="real_lua", expected_eval_suite=sig_full
+        ))
+        policy_no_suite = {k: v for k, v in policy_a.items() if k != "best_eval_suite"}
+        self.assertFalse(_is_verified_zero_charlie_policy(
+            policy_no_suite, expected_eval_backend="real_lua", expected_eval_suite=sig_stage_a
+        ))
+
+        # 1. Produce a verified Stage A best.pt on real_lua=True.
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("real_lua")), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_a = train_ppo(cfg_stage_a, pool=mk_mock_real_pool())
+        self.assertTrue((stage_a_dir / "best.pt").is_file())
+        self.assertEqual(st_a["promotion_policy"]["best_eval_suite"], sig_stage_a)
+        best_ckpt = torch.load(stage_a_dir / "best.pt", weights_only=True)
+        self.assertEqual(best_ckpt["training_state"]["promotion_policy"]["best_eval_suite"], sig_stage_a)
+
+        # 2. Same-backend Stage A -> Full suite resume in the same --out-dir MUST fail fast!
+        with self.assertRaisesRegex(ValueError, r"validation suite mismatch"):
+            train_ppo(cfg_full, pool=mk_mock_real_pool())
+
+        # 3. Same-backend changed eval_episodes (1 -> 2) or eval_steps (1 -> 2) MUST fail fast!
+        for changed in (
+            dict(eval_episodes=2),
+            dict(eval_steps=2),
+            dict(eval_pool_options={"scenario_mix": list(OVERWORLD_STAGE_A), "rtt_mean_ms": 50.0}),
+        ):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, r"validation suite mismatch"):
+                train_ppo(
+                    replace(cfg_stage_a, total_steps=8, resume=stage_a_dir / "latest.pt", **changed),
+                    pool=mk_mock_real_pool(),
+                )
+
+        # 4. Same-backend Guardian arena_bank_path change AND in-place overwrite MUST fail fast!
+        bank_a = self.root / "bank_a.json"
+        bank_b = self.root / "bank_b.json"
+        bank_a.write_text(json.dumps(dict(schema="dst_guardian_rooms_v2", split="val", rooms=[{"id": 1}])))
+        bank_b.write_text(json.dumps(dict(schema="dst_guardian_rooms_v2", split="val", rooms=[{"id": 2}])))
+        bank_dir = self.root / "bank_inplace_verified"
+        cfg_bank_a = PPOConfig(
+            shard="caves", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, real_lua=True, require_zero_charlie_best=None,
+            eval_pool_options={"scenario_mix": ["ancient_guardian"], "arena_bank_path": str(bank_a)},
+            device="cpu", out_dir=bank_dir, model=SMALL,
+        )
+        cfg_bank_b = replace(
+            cfg_bank_a,
+            eval_pool_options={"scenario_mix": ["ancient_guardian"], "arena_bank_path": str(bank_b)},
+        )
+        self.assertNotEqual(
+            _eval_suite_signature(cfg_bank_a, "caves"),
+            _eval_suite_signature(cfg_bank_b, "caves"),
+        )
+        # End-to-end verified best.pt with bank_a, then overwrite bank_a IN PLACE -> resume must reject!
+        def mk_mock_caves_pool():
+            pool = mk_mock_real_pool()
+            pool.scenarios = [SCENARIOS[3], SCENARIOS[3]]
+            return pool
+
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("real_lua")), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_bank = train_ppo(cfg_bank_a, pool=mk_mock_caves_pool())
+        self.assertTrue((bank_dir / "best.pt").is_file())
+        self.assertIsNotNone(st_bank["promotion_policy"]["best_eval_suite"]["configs"][0]["arena_bank_sha256"])
+        # Overwrite the exact same bank_a path in place with different room contents!
+        bank_a.write_text(json.dumps(dict(schema="dst_guardian_rooms_v2", split="val", rooms=[{"id": 999}])))
+        with self.assertRaisesRegex(ValueError, r"validation suite mismatch"):
+            train_ppo(
+                replace(cfg_bank_a, total_steps=8, resume=bank_dir / "latest.pt"),
+                pool=mk_mock_caves_pool(),
+            )
+
+        # 4b. scripts_zip contents and data_dir path changes MUST change _eval_suite_signature
+        #     both when passed explicitly AND when resolved via DST_SCRIPTS_ZIP / DST_DATA_DIR!
+        import os as _os
+        sz_file = self.root / "scripts.zip"
+        sz_file.write_bytes(b"PK\x03\x04version-1")
+        dd_a = self.root / "data_a"
+        dd_b = self.root / "data_b"
+        cfg_assets = replace(
+            cfg_stage_a,
+            eval_pool_options={
+                "scenario_mix": list(OVERWORLD_STAGE_A),
+                "scripts_zip": str(sz_file),
+                "data_dir": str(dd_a),
+            },
+        )
+        sig_assets_1 = _eval_suite_signature(cfg_assets, "overworld")
+        self.assertIsNotNone(sig_assets_1["configs"][0]["scripts_zip"]["sha256"])
+        self.assertEqual(sig_assets_1["configs"][0]["data_dir"], str(dd_a.resolve()))
+        # Overwrite scripts_zip in place -> signature must change!
+        sz_file.write_bytes(b"PK\x03\x04version-2")
+        sig_assets_2 = _eval_suite_signature(cfg_assets, "overworld")
+        self.assertNotEqual(sig_assets_1, sig_assets_2)
+        # Change data_dir path -> signature must change!
+        sig_assets_3 = _eval_suite_signature(
+            replace(
+                cfg_stage_a,
+                eval_pool_options={
+                    "scenario_mix": list(OVERWORLD_STAGE_A),
+                    "scripts_zip": str(sz_file),
+                    "data_dir": str(dd_b),
+                },
+            ),
+            "overworld",
+        )
+        self.assertNotEqual(sig_assets_2, sig_assets_3)
+
+        # End-to-end resume when scripts_zip / data_dir are OMITTED from eval_pool_options
+        # and resolved via DST_SCRIPTS_ZIP / DST_DATA_DIR!
+        env_dir = self.root / "env_assets_verified"
+        env_sz = self.root / "env_scripts.zip"
+        env_sz.write_bytes(b"PK\x03\x04env-v1")
+        cfg_env_assets = replace(cfg_stage_a, out_dir=env_dir)
+        with patch.dict(_os.environ, {"DST_SCRIPTS_ZIP": str(env_sz), "DST_DATA_DIR": str(dd_a)}), \
+                patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("real_lua")), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            _, st_env = train_ppo(cfg_env_assets, pool=mk_mock_real_pool())
+        self.assertEqual(
+            st_env["promotion_policy"]["best_eval_suite"]["configs"][0]["scripts_zip"]["path"],
+            str(env_sz.resolve()),
+        )
+        self.assertEqual(
+            st_env["promotion_policy"]["best_eval_suite"]["configs"][0]["data_dir"],
+            str(dd_a.resolve()),
+        )
+        # Switching DST_DATA_DIR on resume MUST fail fast!
+        with patch.dict(_os.environ, {"DST_SCRIPTS_ZIP": str(env_sz), "DST_DATA_DIR": str(dd_b)}):
+            with self.assertRaisesRegex(ValueError, r"validation suite mismatch"):
+                train_ppo(
+                    replace(cfg_env_assets, total_steps=8, resume=env_dir / "latest.pt"),
+                    pool=mk_mock_real_pool(),
+                )
+        # Overwriting the DST_SCRIPTS_ZIP archive in place on resume MUST fail fast!
+        env_sz.write_bytes(b"PK\x03\x04env-v2")
+        with patch.dict(_os.environ, {"DST_SCRIPTS_ZIP": str(env_sz), "DST_DATA_DIR": str(dd_a)}):
+            with self.assertRaisesRegex(ValueError, r"validation suite mismatch"):
+                train_ppo(
+                    replace(cfg_env_assets, total_steps=8, resume=env_dir / "latest.pt"),
+                    pool=mk_mock_real_pool(),
+                )
+
+        # 4c. Mid-run mutation during periodic evaluate_policy MUST block best.pt promotion!
+        mut_dir = self.root / "midrun_mutated_bank"
+        mut_bank = self.root / "mut_bank.json"
+        mut_bank.write_text(json.dumps(dict(schema="dst_guardian_rooms_v2", split="val", rooms=[{"id": 1}])))
+        cfg_mut = replace(
+            cfg_bank_a,
+            out_dir=mut_dir,
+            eval_pool_options={"scenario_mix": ["ancient_guardian"], "arena_bank_path": str(mut_bank)},
+        )
+
+        def mutate_during_eval(*args, **kwargs):
+            mut_bank.write_text(json.dumps(dict(schema="dst_guardian_rooms_v2", split="val", rooms=[{"id": 2}])))
+            return mk_report("real_lua")
+
+        err_buf = io.StringIO()
+        with patch("sim.native_train.ppo.evaluate_policy", side_effect=mutate_during_eval), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(err_buf):
+            _, st_mut = train_ppo(cfg_mut, pool=mk_mock_caves_pool())
+        self.assertFalse((mut_dir / "best.pt").exists())
+        self.assertIsNone(st_mut["best_score"])
+        self.assertIsNone(st_mut["promotion_policy"]["best_eval_suite"])
+        self.assertIn("mutated mid-run", err_buf.getvalue())
+
+        # 5. Missing best_eval_suite on an older verified checkpoint fails closed under strict resume.
+        no_suite_dir = self.root / "stage_a_missing_suite"
+        no_suite_dir.mkdir()
+        for fname in ("latest.pt", "best.pt"):
+            ck = torch.load(stage_a_dir / fname, weights_only=True)
+            ck["training_state"]["promotion_policy"].pop("best_eval_suite", None)
+            torch.save(ck, no_suite_dir / fname)
+        with self.assertRaisesRegex(ValueError, r"best_eval_suite"):
+            train_ppo(
+                replace(cfg_stage_a, total_steps=8, out_dir=no_suite_dir, resume=no_suite_dir / "latest.pt"),
+                pool=mk_mock_real_pool(),
+            )
+
+        # 6. Same-backend matching suite resume (even with changed num_workers & eval_max_lanes)
+        #    succeeds and carries best_eval_suite forward in latest.pt even when best.pt is kept!
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, st_resumed = train_ppo(
+                replace(
+                    cfg_stage_a,
+                    total_steps=8,
+                    eval_every=10,
+                    eval_max_lanes=1,
+                    eval_pool_options={"scenario_mix": list(OVERWORLD_STAGE_A), "num_workers": 4},
+                    resume=stage_a_dir / "latest.pt",
+                ),
+                pool=mk_mock_real_pool(),
+            )
+        self.assertEqual(st_resumed["promotion_policy"]["best_eval_suite"], sig_stage_a)
+        latest_ckpt = torch.load(stage_a_dir / "latest.pt", weights_only=True)
+        self.assertEqual(latest_ckpt["training_state"]["promotion_policy"]["best_eval_suite"], sig_stage_a)
+
+        # 7. Non-zero-charlie resume also rejects changed validation suite when best_eval_suite is recorded.
+        sim_dir = self.root / "sim_suite_mismatch"
+        cfg_sim = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, real_lua=False, require_zero_charlie_best=False,
+            device="cpu", out_dir=sim_dir, model=SMALL,
+        )
+        with patch("sim.native_train.ppo.evaluate_policy", return_value=mk_report("SimPool")), \
+                patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            train_ppo(cfg_sim)
+        with self.assertRaisesRegex(ValueError, r"validation suite mismatch"):
+            train_ppo(replace(cfg_sim, total_steps=8, eval_episodes=2, resume=sim_dir / "latest.pt"))
+
+    def test_rollout_charlie_hits_none_when_telemetry_unavailable(self):
+        model = DstNativeV1ActorCritic(SMALL)
+        with DstNativePool(num_envs=2) as native:
+            batch = native.reset()
+
+        # 1. Unavailable telemetry (step_charlie_hits=None) with charlie_penalty=0.0:
+        #    rollout records charlie_telemetry_available=False and metrics.jsonl emits None.
+        pool_none = Mock(
+            scenarios=[SCENARIOS[1], SCENARIOS[1]],
+            num_envs=2,
+            priv_obs=None,
+            outcomes=np.array([1, 1], np.uint8),
+            step_damage=np.zeros(2, np.float32),
+            step_charlie_hits=None,
+            ticks_per_step=2,
+            supports_next_seeds=False,
+        )
+        pool_none.reset.return_value = batch
+        pool_none.step.return_value = (*batch, np.ones(2, np.float32), np.array([0, 1], np.uint8))
+
+        cfg_none = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=1, num_minibatches=1, eval_every=10, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, charlie_penalty=0.0, device="cpu",
+            out_dir=self.root / "rollout_charlie_none", model=SMALL,
+        )
+        rollout_none = RolloutCollector(pool_none, model, cfg_none, Curriculum(42)).collect(2)
+        self.assertIs(rollout_none["charlie_telemetry_available"], False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            train_ppo(cfg_none, pool=pool_none)
+        row_none = json.loads((cfg_none.out_dir / "metrics.jsonl").read_text().splitlines()[-1])
+        self.assertIn("rollout_charlie_hits", row_none)
+        self.assertIsNone(row_none["rollout_charlie_hits"])
+
+        # 2. Partial unavailability (step 1 has counts, step 2 returns None) -> False / None.
+        pool_partial = Mock(
+            scenarios=[SCENARIOS[1], SCENARIOS[1]],
+            num_envs=2,
+            priv_obs=None,
+            outcomes=np.array([1, 1], np.uint8),
+            step_damage=np.zeros(2, np.float32),
+            ticks_per_step=2,
+            supports_next_seeds=False,
+        )
+        pool_partial.reset.return_value = batch
+
+        def partial_step(actions):
+            if pool_partial.step.call_count == 1:
+                pool_partial.step_charlie_hits = np.array([1, 0], np.uint32)
+            else:
+                pool_partial.step_charlie_hits = None
+            return (*batch, np.ones(2, np.float32), np.array([0, 0], np.uint8))
+
+        pool_partial.step.side_effect = partial_step
+        rollout_partial = RolloutCollector(pool_partial, model, cfg_none, Curriculum(42)).collect(2)
+        self.assertIs(rollout_partial["charlie_telemetry_available"], False)
+
+        # 3. Available telemetry -> charlie_telemetry_available=True and exact int sum in metrics.jsonl.
+        pool_avail = Mock(
+            scenarios=[SCENARIOS[1], SCENARIOS[1]],
+            num_envs=2,
+            priv_obs=None,
+            outcomes=np.array([1, 1], np.uint8),
+            step_damage=np.zeros(2, np.float32),
+            step_charlie_hits=np.array([1, 2], np.uint32),
+            ticks_per_step=2,
+            supports_next_seeds=False,
+        )
+        pool_avail.reset.return_value = batch
+        pool_avail.step.return_value = (*batch, np.ones(2, np.float32), np.array([0, 1], np.uint8))
+
+        cfg_avail = replace(cfg_none, out_dir=self.root / "rollout_charlie_avail")
+        rollout_avail = RolloutCollector(pool_avail, model, cfg_avail, Curriculum(42)).collect(2)
+        self.assertIs(rollout_avail["charlie_telemetry_available"], True)
+        with contextlib.redirect_stdout(io.StringIO()):
+            train_ppo(cfg_avail, pool=pool_avail)
+        row_avail = json.loads((cfg_avail.out_dir / "metrics.jsonl").read_text().splitlines()[-1])
+        self.assertIs(type(row_avail["rollout_charlie_hits"]), int)
+        self.assertEqual(row_avail["rollout_charlie_hits"], 6)
+
+    def test_critic_warmup_freezes_actor_bit_exact_and_ramps_actor_lr(self):
+        import hashlib
+
+        def state_sha(module) -> str:
+            h = hashlib.sha256()
+            for k in sorted(module.state_dict()):
+                h.update(k.encode())
+                h.update(module.state_dict()[k].detach().cpu().contiguous().numpy().tobytes())
+            return h.hexdigest()
+
+        # Prepare a saved actor checkpoint (with deliberately negative survival verb bias to
+        # confirm enforce_survival_bias_floor is ALSO skipped during critic warmup!).
+        torch.manual_seed(99)
+        src_model = DstNativeV1ActorCritic(replace(SMALL, aux_heads=True))
+        with torch.no_grad():
+            src_model.actor.verb_head.bias[4] = -5.0  # below survival bias floor!
+        src_path = self.root / "src_actor.pt"
+        save_checkpoint(src_path, src_model, training_state={"shard": "overworld"})
+        expected_actor_sha = state_sha(src_model.actor)
+        probe_batch = truth_gate.adversarial_batch(2)
+        with torch.no_grad():
+            src_model.actor.eval()
+            ref_out = src_model.actor(*probe_batch, deterministic=True, validate_inputs=False)
+
+        # Phase 1: Run 1 update with critic_warmup_updates=2, actor_lr_ramp_updates=2 (mid-warmup!).
+        out_dir = self.root / "warmup_run"
+        cfg_w = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+            ppo_epochs=2, num_minibatches=1, eval_every=10, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, critic_warmup_updates=2, actor_lr_ramp_updates=2,
+            lr=1e-3, init_actor=src_path, device="cpu", out_dir=out_dir,
+            model=replace(SMALL, aux_heads=True),
+        )
+        # Capture fresh critic & aux SHAs right before update 1.
+        torch.manual_seed(cfg_w.seed)
+        fresh_ref = DstNativeV1ActorCritic(cfg_w.model)
+        fresh_critic_sha = state_sha(fresh_ref.critic)
+        fresh_aux_sha = state_sha(fresh_ref.aux_heads)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            model_w1, state_w1 = train_ppo(cfg_w)
+        self.assertEqual(state_w1["update"], 1)
+        self.assertEqual(state_sha(model_w1.actor), expected_actor_sha)
+        self.assertEqual(state_sha(model_w1.aux_heads), fresh_aux_sha)
+        self.assertNotEqual(state_sha(model_w1.critic), fresh_critic_sha)
+
+        # Phase 1b: Conflicting explicit warmup/ramp flags while active (update 1 < 4) MUST fail fast!
+        for bad_kwargs in (
+            dict(critic_warmup_updates=0),
+            dict(critic_warmup_updates=1),
+            dict(actor_lr_ramp_updates=0),
+            dict(actor_lr_ramp_updates=3),
+        ):
+            with self.assertRaisesRegex(ValueError, "conflict while warmup/ramp is active"):
+                train_ppo(replace(cfg_w, total_steps=8, init_actor=None,
+                                  resume=out_dir / "latest.pt", **bad_kwargs))
+
+        # Phase 1c: Omitting warmup/ramp flags on resume (None, None) MUST restore saved (2, 2)
+        #           and keep actor bit-exact frozen through update 2!
+        cfg_resume_omitted = PPOConfig(
+            shard="overworld", num_envs=2, total_steps=8, rollout_len=2, bptt_len=2,
+            ppo_epochs=2, num_minibatches=1, eval_every=10, eval_episodes=1, eval_steps=1,
+            eval_telemetry=False, lr=1e-3, resume=out_dir / "latest.pt",
+            device="cpu", out_dir=out_dir, model=replace(SMALL, aux_heads=True),
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            model_w, state_w = train_ppo(cfg_resume_omitted)
+
+        # Actor weights + deterministic output + aux_heads MUST remain 100% bit-identical through update 2!
+        self.assertEqual(state_sha(model_w.actor), expected_actor_sha)
+        self.assertEqual(state_sha(model_w.aux_heads), fresh_aux_sha)
+        with torch.no_grad():
+            model_w.actor.eval()
+            after_out = model_w.actor(*probe_batch, deterministic=True, validate_inputs=False)
+        for k in ("actions", "verb_logits", "log_prob", "next_hx"):
+            self.assertTrue(torch.equal(ref_out[k], after_out[k]), f"actor output {k} drifted during warmup")
+        # Warmup metadata stored in training_state & metrics.jsonl.
+        self.assertEqual(state_w["warmup"]["critic_warmup_updates"], 2)
+        self.assertEqual(state_w["warmup"]["actor_lr_ramp_updates"], 2)
+        self.assertEqual(state_w["warmup"]["completed_warmup_updates"], 2)
+        self.assertEqual(state_w["warmup"]["completed_ramp_updates"], 0)
+        rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual(len(rows), 2)
+        for r in rows:
+            self.assertTrue(r["critic_warmup"])
+            self.assertEqual(r["actor_lr"], 0.0)
+            self.assertGreater(r["critic_lr"], 0.0)
+            self.assertEqual(r["actor_loss"], 0.0)
+            self.assertEqual(r["aux_loss"], 0.0)
+            self.assertFalse(r["early_stop"])
+
+        # Phase 2: Resume with omitted flags for updates 3 & 4 -> restores ramp & ramps actor LR (0.5, 1.0)!
+        with contextlib.redirect_stdout(io.StringIO()):
+            model_r, state_r = train_ppo(replace(cfg_resume_omitted, total_steps=16))
+        self.assertNotEqual(state_sha(model_r.actor), expected_actor_sha)
+        self.assertEqual(state_r["warmup"]["completed_ramp_updates"], 2)
+        all_rows = [json.loads(line) for line in (out_dir / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual(len(all_rows), 4)
+        self.assertAlmostEqual(all_rows[2]["actor_lr_scale"], 0.5, places=6)
+        self.assertAlmostEqual(all_rows[3]["actor_lr_scale"], 1.0, places=6)
+        self.assertFalse(all_rows[2]["critic_warmup"])
+        self.assertFalse(all_rows[3]["critic_warmup"])
+        # Critic LR remains independent of actor LR ramp (3x actor_lr when actor_lr_scale == 0.5).
+        self.assertAlmostEqual(all_rows[2]["critic_lr"], all_rows[2]["actor_lr"] * 3.0, places=7)
+        self.assertAlmostEqual(all_rows[3]["critic_lr"], all_rows[3]["actor_lr"] * 1.5, places=7)
+
+        # Phase 3: Once warmup/ramp has completed (update 4 == 4), explicit (0, 0) on resume is allowed.
+        with contextlib.redirect_stdout(io.StringIO()):
+            _, state_done = train_ppo(
+                replace(cfg_resume_omitted, total_steps=20, critic_warmup_updates=0, actor_lr_ramp_updates=0)
+            )
+        self.assertEqual(state_done["update"], 5)
+        self.assertFalse(state_done["warmup"]["critic_warmup_active"])
+        self.assertAlmostEqual(state_done["warmup"]["actor_lr_scale"], 1.0, places=6)
 
 
 if __name__ == "__main__":

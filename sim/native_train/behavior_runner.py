@@ -116,14 +116,31 @@ def _summarize(episodes):
     progress = {}
     if all("guardian_preterminal_depletion" in e for e in episodes):
         progress["avg_guardian_preterminal_depletion"] = mean("guardian_preterminal_depletion")
+    charlie_avail = all(bool(e.get("charlie_telemetry_available", False)) for e in episodes)
+    if charlie_avail:
+        charlie_hits = sum(int(e.get("charlie_hits", 0)) for e in episodes)
+        charlie_episodes = sum(1 for e in episodes if int(e.get("charlie_hits", 0)) > 0)
+        safe_wins = sum(1 for e in episodes if e["won"] and int(e.get("charlie_hits", 0)) == 0)
+        safe_win_rate = safe_wins / n
+        struck_wins = sum(1 for e in episodes if e["won"] and int(e.get("charlie_hits", 0)) > 0)
+    else:
+        charlie_hits = None
+        charlie_episodes = None
+        safe_wins = None
+        safe_win_rate = None
+        struck_wins = None
     return dict(n=n, win_rate=mean("won"), avg_return=mean("return"),
                 clean_win_rate=sum(e["won"] and e["damage_taken"] == 0 for e in episodes) / n,
                 avg_dmg_first_5s=mean("damage_first_5s"),
                 death_rate=sum(e["outcome"] == "death" for e in episodes) / n,
-                truncated=sum(e["outcome"] == "truncated" for e in episodes),
+                truncated=int(sum(e["outcome"] == "truncated" for e in episodes)),
                 avg_dmg_taken=mean("damage_taken"), avg_hits_taken=mean("hp_drops"),
                 avg_armor_lost=mean("armor_lost"), avg_food_lost=mean("food_lost"),
-                avg_hp_last_seen=mean("last_visible_hp"), avg_steps=mean("steps"), **progress)
+                avg_hp_last_seen=mean("last_visible_hp"), avg_steps=mean("steps"),
+                charlie_hits=charlie_hits, charlie_episodes=charlie_episodes,
+                safe_wins=safe_wins, safe_win_rate=safe_win_rate,
+                struck_wins=struck_wins, charlie_telemetry_available=charlie_avail,
+                **progress)
 
 
 def build_report(episodes, census, standoff, *, spec, worst_k=3, label="validation",
@@ -175,8 +192,14 @@ def format_behavior_runner_report(report):
         f"Clean wins {o['clean_win_rate']:.1%} of episodes",
         f"  HP drops {o['avg_hits_taken']:.2f} | "
         f"Armor condition lost {o['avg_armor_lost']:.2f} | Food stacks lost {o['avg_food_lost']:.2f}",
-        "  Verb                 Used    Legal    Share    Mean legal logit gap",
     ]
+    if o.get("charlie_telemetry_available"):
+        lines.append(
+            f"  Charlie hits {o['charlie_hits']} ({o['charlie_episodes']} eps) | "
+            f"Safe wins {o['safe_win_rate']:.1%} ({o['safe_wins']}/{o['n']}) | "
+            f"Struck wins {o['struck_wins']}"
+        )
+    lines.append("  Verb                 Used    Legal    Share    Mean legal logit gap")
     for v in report["verb_census"]:
         gap = "—" if v["mean_legal_gap"] is None else f"{v['mean_legal_gap']:.2f}"
         lines.append(f"  {v['verb']:18} {v['count']:6} {v['legal_steps']:8} {v['pct']:7.2f}% {gap:12}")

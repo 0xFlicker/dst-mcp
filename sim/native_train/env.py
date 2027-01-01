@@ -333,6 +333,7 @@ def _bind(lib: ct.CDLL) -> None:
         "dst_pool_priv_spec": ([ct.POINTER(DstPoolPrivSpec)], ct.c_int32),
         "dst_pool_outcomes_ptr": ([handle], ct.c_void_p),
         "dst_pool_step_damage_ptr": ([handle], floats),
+        "dst_pool_step_charlie_hits_ptr": ([handle], ct.POINTER(ct.c_uint32)),
         "dst_pool_priv_ptr": ([handle], floats),
         "dst_pool_step_masked": ([handle, ct.POINTER(NativeAction), byte, floats, byte], ct.c_int32),
         "dst_pool_step_with_next_seeds": (
@@ -492,7 +493,7 @@ class DstNativePool(_NonCopyable):
     with a native write. The handle stays alive until the last borrow expires.
     """
     __slots__ = ("_owner", "_config", "_lane_scenarios", "_views", "_priv", "_outcomes",
-                 "_step_damage", "_rewards", "_dones", "_lock")
+                 "_step_damage", "_step_charlie_hits", "_rewards", "_dones", "_lock")
     OVERWORLD_SURVIVAL, SPIDER_COMBAT, CAVES_SURVIVAL, ANCIENT_GUARDIAN = range(4)
 
     def __init__(self, lib_path: str | Path | None = None, num_envs: int = 1,
@@ -542,6 +543,13 @@ class DstNativePool(_NonCopyable):
                 "rebuild sim/dst-rust-sim release library"
             )
         object.__setattr__(self, "_step_damage", owner.view(dptr, n, 1, np.float32).reshape(n))
+        charlie_ptr = getattr(lib, "dst_pool_step_charlie_hits_ptr", None)
+        cptr = charlie_ptr(owner.ptr) if charlie_ptr is not None else None
+        object.__setattr__(
+            self,
+            "_step_charlie_hits",
+            owner.view(cptr, n, 1, np.uint32).reshape(n) if cptr else None,
+        )
         object.__setattr__(self, "_rewards", np.empty(n, dtype=np.float32))
         object.__setattr__(self, "_dones", np.empty(n, dtype=np.uint8))
 
@@ -614,6 +622,12 @@ class DstNativePool(_NonCopyable):
             return self._step_damage
 
     @property
+    def step_charlie_hits(self) -> np.ndarray | None:
+        with self._lock:
+            self._require_open()
+            return self._step_charlie_hits
+
+    @property
     def ticks_per_step(self) -> int:
         ticks = (self._config.options or {}).get("ticks_per_step")
         return 2 if ticks is None else int(ticks)
@@ -676,7 +690,7 @@ class DstNativePool(_NonCopyable):
 
     def close(self) -> None:
         with self._lock:
-            for field in ("_views", "_priv", "_outcomes", "_step_damage", "_owner"):
+            for field in ("_views", "_priv", "_outcomes", "_step_damage", "_step_charlie_hits", "_owner"):
                 object.__setattr__(self, field, None)
 
 
@@ -825,6 +839,11 @@ class MultiScenarioPool(_NonCopyable):
             raise ValueError("all component pools must have the same step_damage availability")
         self._step_damage = (np.empty(self.num_envs, np.float32)
                              if all(dmg_avail) and len(self.pools) > 1 else None)
+        charlie_avail = [getattr(p, "step_charlie_hits", None) is not None for p in pools]
+        if any(charlie_avail) and not all(charlie_avail):
+            raise ValueError("all component pools must have the same step_charlie_hits availability")
+        self._step_charlie_hits = (np.empty(self.num_envs, np.uint32)
+                                   if all(charlie_avail) and len(self.pools) > 1 else None)
         cadences = {p.ticks_per_step for p in pools}
         if len(cadences) != 1:
             raise ValueError("all component pools must have the same ticks_per_step")
@@ -855,6 +874,14 @@ class MultiScenarioPool(_NonCopyable):
             return None
         return np.frombuffer(memoryview(self._step_damage).toreadonly(), dtype=np.float32)
 
+    @property
+    def step_charlie_hits(self) -> np.ndarray | None:
+        if len(self.pools) == 1:
+            return getattr(self.pools[0], "step_charlie_hits", None)
+        if self._step_charlie_hits is None:
+            return None
+        return np.frombuffer(memoryview(self._step_charlie_hits).toreadonly(), dtype=np.uint32)
+
     def _refresh_outcomes(self):
         if self._outcomes is not None:
             for pool, lanes in zip(self.pools, self.slices):
@@ -862,6 +889,9 @@ class MultiScenarioPool(_NonCopyable):
         if self._step_damage is not None:
             for pool, lanes in zip(self.pools, self.slices):
                 self._step_damage[lanes] = pool.step_damage
+        if self._step_charlie_hits is not None:
+            for pool, lanes in zip(self.pools, self.slices):
+                self._step_charlie_hits[lanes] = pool.step_charlie_hits
 
     @classmethod
     def from_configs(cls, configs: Sequence[PoolConfig], lib_path=None):
@@ -899,7 +929,8 @@ class MultiScenarioPool(_NonCopyable):
     def _check_inputs(self, **inputs):
         for pool in self.pools:
             outputs = (*pool.views, pool._rewards, pool._dones, pool.priv_obs,
-                       pool.outcomes, self._outcomes, pool.step_damage, self._step_damage)
+                       pool.outcomes, self._outcomes, pool.step_damage, self._step_damage,
+                       getattr(pool, "step_charlie_hits", None), self._step_charlie_hits)
             for name, array in inputs.items():
                 if isinstance(array, np.ndarray) and any(
                         np.shares_memory(array, out) for out in outputs if out is not None):

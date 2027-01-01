@@ -41,8 +41,8 @@ use crate::latency::{
 use crate::map_oracle::{MapOracle, MapPredictRequest, VisitedBranch};
 use crate::zero_cheat::{
     ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap, ClientWitnessedPoi,
-    ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
-    NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
+    ClientWorldEnv, EntitySelectMeta, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind,
+    LocalObstacle, NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
     DEFAULT_ENTITY_OBS_RANGE, DST_REPAIR_MATERIALS, DST_REPAIR_MODES, NATIVE_V1_LIGHT_CUTOFF,
     NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS, NATIVE_V1_MAX_REC_SLOTS,
     NATIVE_V1_SCHEMA_VERSION, SANDSTORM_VISION_RANGE_SQ,
@@ -375,6 +375,7 @@ struct ExtractionTags {
     heavylift_lmb: TagId,
     trader: TagId,
     activatable: TagId,
+    charge_barrier: TagId,
     obstacles: [TagId; 5],
     dead: [TagId; 2],
     harvest: [TagId; 3],
@@ -467,6 +468,7 @@ impl ExtractionTags {
             heavylift_lmb: tags.intern("heavylift_lmb"),
             trader: tags.intern("trader"),
             activatable: tags.intern("activatable"),
+            charge_barrier: tags.intern("charge_barrier"),
             obstacles: ["blocker", "wall", "pillar", "tree", "boulder"].map(|s| tags.intern(s)),
             dead: ["isdead", "corpse"].map(|s| tags.intern(s)),
             harvest: ["harvestable", "donecooking", "dried"].map(|s| tags.intern(s)),
@@ -1645,10 +1647,13 @@ fn is_client_attack_anim(anim: &str) -> bool {
 }
 
 /// Auxiliary engine-derived world entity capabilities used strictly to compute exact legal
-/// `WORLD_*` / `INV_APPLY_WORLD` masks.
+/// `WORLD_*` / `INV_APPLY_WORLD` masks and overflow candidate selection metadata (NEVER actor
+/// tensor features!).
 #[derive(Clone, Copy, Debug, Default)]
 struct EntAuxCaps {
     is_trader: bool,
+    is_charge_barrier: bool,
+    has_inventoryitem_tag: bool,
 }
 
 fn is_verified_light_owner_prefab(prefab: &str) -> bool {
@@ -2293,6 +2298,7 @@ fn extract_view(
             && !(entity_tags.contains(tags.heavy) && !entity_tags.contains(tags.heavylift_lmb));
         let is_trader = entity_tags.contains(tags.trader);
         let is_activatable = entity_tags.contains(tags.activatable);
+        let is_charge_barrier = entity_tags.contains(tags.charge_barrier);
 
         let accepts_fuel_tags = tags.accepts_fuel(entity_tags);
         let accepts_fuel_type = accepts_fuel_tags
@@ -2408,20 +2414,43 @@ fn extract_view(
             is_designated_target: designated_targets.contains(&g),
         };
         let tier = ZeroCheatView::entity_priority_tier(&snap);
-        ranked_entities.push((tier, d3_bits, g, snap, EntAuxCaps { is_trader }));
+        ranked_entities.push((
+            tier,
+            d3_bits,
+            g,
+            snap,
+            EntAuxCaps {
+                is_trader,
+                is_charge_barrier,
+                has_inventoryitem_tag,
+            },
+        ));
     }
 
     // 2-Tier Engine-Native Entity Priority Sort: Tier 0 (threats/lights/hazards/loot/fuel/cookers)
     // before Tier 1 (background clutter), each sorted by ascending 3D distance then GUID,
-    // strictly BEFORE truncating to 32 slots!
+    // followed by shared deterministic overflow correction (`<= 32` slots, moving `EntAuxCaps`
+    // together with every selected entity in exact ascending candidate order).
     ranked_entities.sort_unstable_by_key(|(tier, d3_bits, g, _, _)| (*tier, *d3_bits, g.0));
-    ranked_entities.truncate(NATIVE_V1_MAX_ENT_SLOTS);
+    let chosen = ZeroCheatView::select_entity_slots(&ranked_entities, |(_, _, _, snap, aux)| {
+        (
+            snap,
+            EntitySelectMeta {
+                is_charge_barrier: aux.is_charge_barrier,
+                has_inventoryitem_tag: aux.has_inventoryitem_tag,
+            },
+        )
+    });
 
-    let mut entities: Vec<ClientEntitySnap> = Vec::with_capacity(ranked_entities.len());
-    let mut ent_aux: Vec<EntAuxCaps> = Vec::with_capacity(ranked_entities.len());
-    for (_, _, _, snap, aux) in ranked_entities {
-        entities.push(snap);
-        ent_aux.push(aux);
+    let mut entities: Vec<ClientEntitySnap> = Vec::with_capacity(chosen.len());
+    let mut ent_aux: Vec<EntAuxCaps> = Vec::with_capacity(chosen.len());
+    let mut next_pick = chosen.into_iter().peekable();
+    for (idx, (_, _, _, snap, aux)) in ranked_entities.into_iter().enumerate() {
+        if next_pick.peek() == Some(&idx) {
+            next_pick.next();
+            entities.push(snap);
+            ent_aux.push(aux);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3741,6 +3770,104 @@ pub(crate) fn populate_default_gameplay_anims(
         ("bulb_plant_double", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
         ("bulb_plant_triple", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
         ("bulb_plant_springy", &[("off", 0xff, 30.0, 1), ("recharge", 0xff, 30.0, 20)]),
+        // Guardian measured cave rooms & native quake/cavein debris fixtures (offline mode without Steam data/anim/).
+        (
+            "wall",
+            &[
+                ("idle", 0xff, 30.0, 1),
+                ("broken", 0xff, 30.0, 1),
+                ("onequarter", 0xff, 30.0, 1),
+                ("half", 0xff, 30.0, 1),
+                ("threequarter", 0xff, 30.0, 1),
+                ("fullA", 0xff, 30.0, 1),
+                ("fullB", 0xff, 30.0, 1),
+                ("fullC", 0xff, 30.0, 1),
+                ("onequarter_hit", 0xff, 30.0, 8),
+                ("half_hit", 0xff, 30.0, 8),
+                ("threequarter_hit", 0xff, 30.0, 8),
+                ("fullA_hit", 0xff, 30.0, 8),
+                ("fullB_hit", 0xff, 30.0, 8),
+                ("fullC_hit", 0xff, 30.0, 8),
+            ],
+        ),
+        (
+            "rock_ruins",
+            &[
+                ("full1", 0xff, 30.0, 4),
+                ("full2", 0xff, 30.0, 4),
+                ("full3", 0xff, 30.0, 4),
+                ("full4", 0xff, 30.0, 4),
+                ("med1", 0xff, 30.0, 4),
+                ("med2", 0xff, 30.0, 4),
+                ("med3", 0xff, 30.0, 4),
+                ("med4", 0xff, 30.0, 4),
+                ("low1", 0xff, 30.0, 4),
+                ("low2", 0xff, 30.0, 4),
+                ("low3", 0xff, 30.0, 4),
+                ("low4", 0xff, 30.0, 4),
+                ("fall1", 0xff, 30.0, 12),
+                ("fall2", 0xff, 30.0, 12),
+                ("fall3", 0xff, 30.0, 12),
+                ("fall4", 0xff, 30.0, 12),
+                ("hit1", 0xff, 30.0, 8),
+                ("hit2", 0xff, 30.0, 8),
+                ("hit3", 0xff, 30.0, 8),
+                ("hit4", 0xff, 30.0, 8),
+                ("break_big", 0xff, 30.0, 16),
+                ("break_small", 0xff, 30.0, 16),
+            ],
+        ),
+        ("warning_shadow", &[("idle", 0xff, 30.0, 4)]),
+        ("collapse", &[("collapse_small", 0xff, 30.0, 16), ("collapse_large", 0xff, 30.0, 16)]),
+        ("thulecite_pieces", &[("anim", 0xff, 30.0, 2)]),
+        ("nitre", &[("idle", 0xff, 30.0, 2)]),
+        ("marble", &[("anim", 0xff, 30.0, 2)]),
+        (
+            "gems",
+            &[
+                ("redgem_idle", 0xff, 30.0, 4),
+                ("redgem_sparkle", 0xff, 30.0, 12),
+                ("bluegem_idle", 0xff, 30.0, 4),
+                ("bluegem_sparkle", 0xff, 30.0, 12),
+            ],
+        ),
+        (
+            "rabbit",
+            &[
+                ("idle", 0xff, 30.0, 20),
+                ("fall", 0xff, 30.0, 8),
+                ("stunned_loop", 0xff, 30.0, 16),
+                ("stunned_pst", 0xff, 30.0, 10),
+                ("hop", 0xff, 30.0, 12),
+                ("run_pre", 0xff, 30.0, 4),
+                ("run_loop", 0xff, 30.0, 12),
+                ("run_pst", 0xff, 30.0, 6),
+                ("look", 0xff, 30.0, 20),
+                ("eat_pre", 0xff, 30.0, 8),
+                ("eat_loop", 0xff, 30.0, 16),
+                ("eat_pst", 0xff, 30.0, 8),
+                ("hit", 0xff, 30.0, 10),
+                ("death", 0xff, 30.0, 18),
+            ],
+        ),
+        (
+            "mole",
+            &[
+                ("idle", 0xff, 30.0, 20),
+                ("idle_under", 0xff, 30.0, 20),
+                ("fall", 0xff, 30.0, 8),
+                ("stunned_loop", 0xff, 30.0, 16),
+                ("stunned_pst", 0xff, 30.0, 10),
+                ("walk_pre", 0xff, 30.0, 6),
+                ("walk_loop", 0xff, 30.0, 14),
+                ("walk_pst", 0xff, 30.0, 6),
+                ("peek", 0xff, 30.0, 16),
+                ("exit", 0xff, 30.0, 12),
+                ("enter", 0xff, 30.0, 12),
+                ("hit", 0xff, 30.0, 10),
+                ("death", 0xff, 30.0, 18),
+            ],
+        ),
     ];
     for &(bank, clips) in banks.iter().chain(dst_sim::simulation::ROSTER_ANIM_BANKS) {
         let bin = build_synthetic_anim_bin(bank, clips);

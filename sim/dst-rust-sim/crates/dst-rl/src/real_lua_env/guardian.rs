@@ -111,10 +111,7 @@ impl Room {
                 "brokenwall_ruins" if inner => counts[3] += 1,
                 "lichen" | "cave_fern" | "pandoraschest" | "rocks" | "ruins_chipbowl"
                 | "ruins_rubble_chair" | "ruins_rubble_vase"
-                    if inner =>
-                {
-                    ()
-                }
+                    if inner => {}
                 "flower_cave" | "flower_cave_double" | "flower_cave_triple" => (),
                 "dropperweb" if !inner => (),
                 _ => {

@@ -801,7 +801,12 @@ fn synthetic_step_masked_and_next_seeds_c_abi_safety() {
         let obs_ptr = dst_pool_obs_ptr(h);
         let mask_ptr = dst_pool_mask_ptr(h);
         let dmg_ptr = dst_pool_step_damage_ptr(h);
-        assert!(!obs_ptr.is_null() && !mask_ptr.is_null() && !dmg_ptr.is_null());
+        let charlie_ptr = dst_pool_step_charlie_hits_ptr(h);
+        assert!(
+            !obs_ptr.is_null() && !mask_ptr.is_null() && !dmg_ptr.is_null() && !charlie_ptr.is_null()
+        );
+        assert!(dst_pool_step_charlie_hits_ptr(ptr::null()).is_null());
+        assert_eq!(std::slice::from_raw_parts(charlie_ptr, 2), &[0u32, 0u32]);
 
         let snapshot_obs = || std::slice::from_raw_parts(obs_ptr, obs_len).to_vec();
         let before = snapshot_obs();
@@ -887,6 +892,25 @@ fn synthetic_step_masked_and_next_seeds_c_abi_safety() {
                 actions.as_ptr(),
                 seeds.as_ptr(),
                 dmg_ptr.cast_mut(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(
+            dst_pool_step(
+                h,
+                actions.as_ptr(),
+                charlie_ptr.cast_mut().cast::<f32>(),
+                dones.as_mut_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(
+            dst_pool_step_masked(
+                h,
+                actions.as_ptr(),
+                active.as_ptr(),
+                charlie_ptr.cast_mut().cast::<f32>(),
                 dones.as_mut_ptr(),
             ),
             -1

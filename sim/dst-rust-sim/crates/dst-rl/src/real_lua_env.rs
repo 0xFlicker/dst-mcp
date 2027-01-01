@@ -1297,7 +1297,7 @@ function score.begin(w, plan, wild)
     local s = {
         plan=plan, player=w, wild=wild, mobs={}, by_id={}, loot={}, urgent=urgent,
         owned={}, valuable_owned={}, light_owned={}, fuel_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
-        damage=0, kills=0, hurt=0, healed=0, hits=0, forage=0, crafts=0, fuels=0,
+        damage=0, kills=0, hurt=0, healed=0, hits=0, charlie_hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
         den_child_dmg=0, den_child_count=0,
         evade_mode=(plan.evade_mode == true),
@@ -1467,6 +1467,8 @@ function score.listen(s)
         if delta < 0 then s.hurt = s.hurt - delta else s.healed = s.healed + delta end
     end)
     listen("attacked", function() s.hits = s.hits + 1 end)
+    s.charlie_hits = 0
+    listen("attackedbygrue", function() s.charlie_hits = s.charlie_hits + 1 end)
     listen("killed", function(_, data)
         local row = data and data.victim and s.by_id[data.victim.GUID]
         if not s.evade_mode and row and row.goal and not row.bystander
@@ -1581,7 +1583,8 @@ function score.outcome(s)
     end
     return dead, victory, damage, s.kills, s.hurt, s.healed, s.hits,
            s.forage, s.crafts, s.fuels, remaining, misc_penalty,
-           mid_abandoned_pen, end_abandoned_pen, recoverable, hp
+           mid_abandoned_pen, end_abandoned_pen, recoverable, hp,
+           s.charlie_hits
 end
 
 -- The four native-trial worlds are already populated when recording starts.
@@ -2274,24 +2277,76 @@ impl Default for RewardConfig {
     }
 }
 
-type Outcome = (
-    bool,  // dead
-    bool,  // killed_all
-    f32,   // damage
-    u32,   // kills
-    f32,   // hurt
-    f32,   // healed
-    u32,   // hits
-    u32,   // forage
-    u32,   // crafts
-    u32,   // fuels
-    usize, // remaining_loot
-    f32,   // misc_penalty (bystander_hits + panflute penalties)
-    f32,   // mid_abandoned_pen (non-light valuables + dropped lightbulbs; 0 for dropped lights)
-    f32,   // end_abandoned_pen (terminal penalties incl. far-away dropped lights)
-    u32,   // recoverable_abandoned_gear (incl. dropped lantern/torch recovery gate)
-    f32,   // current_hp
+#[derive(Clone, Copy, Debug)]
+struct Outcome(
+    bool,  // 0: dead
+    bool,  // 1: killed_all
+    f32,   // 2: damage
+    u32,   // 3: kills
+    f32,   // 4: hurt
+    f32,   // 5: healed
+    u32,   // 6: hits
+    u32,   // 7: forage
+    u32,   // 8: crafts
+    u32,   // 9: fuels
+    usize, // 10: remaining_loot
+    f32,   // 11: misc_penalty (bystander_hits + panflute penalties)
+    f32,   // 12: mid_abandoned_pen (non-light valuables + dropped lightbulbs; 0 for dropped lights)
+    f32,   // 13: end_abandoned_pen (terminal penalties incl. far-away dropped lights)
+    u32,   // 14: recoverable_abandoned_gear (incl. dropped lantern/torch recovery gate)
+    f32,   // 15: current_hp
+    u32,   // 16: charlie_hits (authoritative `attackedbygrue` count)
 );
+
+impl mlua::FromLuaMulti for Outcome {
+    fn from_lua_multi(mut values: mlua::MultiValue, lua: &mlua::Lua) -> mlua::Result<Self> {
+        let mut next = || values.pop_front().unwrap_or(mlua::Value::Nil);
+        Ok(Self(
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+            mlua::FromLua::from_lua(next(), lua)?,
+        ))
+    }
+}
+
+impl mlua::IntoLuaMulti for Outcome {
+    fn into_lua_multi(self, lua: &mlua::Lua) -> mlua::Result<mlua::MultiValue> {
+        use mlua::IntoLua;
+        let mut mv = mlua::MultiValue::with_capacity(17);
+        mv.push_back(self.0.into_lua(lua)?);
+        mv.push_back(self.1.into_lua(lua)?);
+        mv.push_back(self.2.into_lua(lua)?);
+        mv.push_back(self.3.into_lua(lua)?);
+        mv.push_back(self.4.into_lua(lua)?);
+        mv.push_back(self.5.into_lua(lua)?);
+        mv.push_back(self.6.into_lua(lua)?);
+        mv.push_back(self.7.into_lua(lua)?);
+        mv.push_back(self.8.into_lua(lua)?);
+        mv.push_back(self.9.into_lua(lua)?);
+        mv.push_back(self.10.into_lua(lua)?);
+        mv.push_back(self.11.into_lua(lua)?);
+        mv.push_back(self.12.into_lua(lua)?);
+        mv.push_back(self.13.into_lua(lua)?);
+        mv.push_back(self.14.into_lua(lua)?);
+        mv.push_back(self.15.into_lua(lua)?);
+        mv.push_back(self.16.into_lua(lua)?);
+        Ok(mv)
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -2322,7 +2377,7 @@ impl Reward {
         lit_or_nv: bool,
     ) -> bool {
         const ANCHOR_RADIUS: f32 = 3.0;
-        let (dead, killed_all, .., recoverable_abandoned, _) = *outcome;
+        let Outcome(dead, killed_all, .., recoverable_abandoned, _, _) = *outcome;
         // Start only after cleanup: Wilson spawns at the anchor. Charge up
         // to one point for the first eight units outside the victory radius.
         // Only new minima refund it. Losing the gate freezes the balance.
@@ -2444,7 +2499,7 @@ impl Reward {
         at_anchor: bool,
         cfg: RewardConfig,
     ) -> (f32, Option<TerminalOutcome>) {
-        let (
+        let Outcome(
             dead,
             killed_all,
             damage,
@@ -2461,6 +2516,7 @@ impl Reward {
             end_abandoned_pen,
             recoverable_abandoned,
             _hp,
+            _charlie_hits,
         ) = result;
         let combat_done = killed_all && recoverable_abandoned == 0;
         let win = !dead
@@ -2558,6 +2614,8 @@ pub struct RealLuaEnv {
     darkness: u32,
     prev_hurt: f32,
     last_step_damage: f32,
+    prev_charlie_hits: u32,
+    last_step_charlie_hits: u32,
     last_terminal: Option<TerminalOutcome>,
     reward: Reward,
     rpc: RpcDelayQueue,
@@ -2662,6 +2720,8 @@ impl RealLuaEnv {
             darkness: 0,
             prev_hurt: 0.0,
             last_step_damage: 0.0,
+            prev_charlie_hits: 0,
+            last_step_charlie_hits: 0,
             last_terminal: None,
             reward: Reward::default(),
             rpc: RpcDelayQueue::new(LatencyConfig::headless_zero(), seed),
@@ -2685,6 +2745,7 @@ impl RealLuaEnv {
         self.start_episode(seed)?;
         self.last_terminal = None;
         self.last_step_damage = 0.0;
+        self.last_step_charlie_hits = 0;
         Ok(())
     }
 
@@ -2870,6 +2931,8 @@ impl RealLuaEnv {
         self.darkness = 0;
         self.prev_hurt = 0.0;
         self.last_step_damage = 0.0;
+        self.prev_charlie_hits = 0;
+        self.last_step_charlie_hits = 0;
         self.reward = Reward::default();
         self.due.clear();
         self.rpc = RpcDelayQueue::new(latency, seed ^ SEED_STRIDE);
@@ -2956,9 +3019,11 @@ impl RealLuaEnv {
         if result.1 {
             let terminal = self.last_terminal;
             let step_dmg = self.last_step_damage;
+            let step_charlie = self.last_step_charlie_hits;
             self.reset(next_seed)?;
             self.last_terminal = terminal;
             self.last_step_damage = step_dmg;
+            self.last_step_charlie_hits = step_charlie;
         }
         Ok(result)
     }
@@ -3013,6 +3078,9 @@ impl RealLuaEnv {
         self.last_step_damage = (hurt_total - self.prev_hurt).max(0.0);
         self.prev_hurt = hurt_total;
         let hp = outcome.15;
+        let charlie_total = outcome.16;
+        self.last_step_charlie_hits = charlie_total.saturating_sub(self.prev_charlie_hits);
+        self.prev_charlie_hits = charlie_total;
         let elapsed = self.sim.tick() - self.start_tick;
         // Mid-episode crisis switch: planner flips directive to EvadeEscape.
         if !dead {
@@ -3099,6 +3167,12 @@ impl RealLuaEnv {
     /// Authoritative HP damage taken during the last step, retained through auto-reset.
     pub fn last_step_damage(&self) -> f32 {
         self.last_step_damage
+    }
+
+    /// Authoritative Charlie (`attackedbygrue`) strike count during the last step,
+    /// retained through automatic episode reset.
+    pub fn last_step_charlie_hits(&self) -> u32 {
+        self.last_step_charlie_hits
     }
 
     pub fn view(&self) -> &ZeroCheatView {
@@ -3346,9 +3420,8 @@ mod tests {
                 .host()
                 .lua()
                 .create_function(move |_, _: Table| {
-                    Ok((
-                        false, won, 0.0f32, 0u32, 120.0f32, 0.0f32, 4u32, 0u32, 0u32, 0u32,
-                        0usize, 0u32, 0.0f32, 0u32, 0u32, 30.0f32,
+                    Ok(Outcome(
+                        false, won, 0.0, 0, 120.0, 0.0, 4, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 30.0, 0,
                     ))
                 })
                 .unwrap();
@@ -4210,8 +4283,8 @@ mod tests {
 
     #[test]
     fn defense_deficit_waits_for_clearance_and_refunds_only_new_minima() {
-        let clear: Outcome = (
-            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0,
+        let clear = Outcome(
+            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0,
         );
         let mut fighting = clear;
         fighting.1 = false;
@@ -4249,8 +4322,8 @@ mod tests {
 
     #[test]
     fn defense_deficit_is_capped_and_only_applies_to_live_defenders() {
-        let clear: Outcome = (
-            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0,
+        let clear = Outcome(
+            false, true, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0, 0,
         );
         let score = |mode, distance, outcome| {
             let mut reward = Reward::default();
@@ -4444,8 +4517,8 @@ mod tests {
 
     #[test]
     fn guardian_progress_and_first_hits_are_charged_only_once() {
-        let mut outcome = (
-            false, false, 0.005, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0,
+        let mut outcome = Outcome(
+            false, false, 0.005, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0,
         );
         let cfg = RewardConfig {
             guardian: true,
@@ -4508,12 +4581,258 @@ mod tests {
             saw[2] |= debris > 0;
         }
         assert_eq!(saw, [true; 3]);
+        // Saturate Wilson's immediate vicinity with 40 closer landed quake rocks while
+        // enabling nightvision (molehat parity) so boss, 4 pillars, and landed cavein
+        // obstacles are all client-visible. Overflow selection MUST retain the live
+        // boss and up to 8 native `charge_barrier` entities (4 pillars + landed obstacles).
+        let (boss_guid, pillar_count, landed_obs_count): (u32, usize, usize) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local p = s.player
+                local boss = s.mobs[1].ent
+                p.components.playervision:PushForcedNightVision("quake_overflow_test", 1)
+                local px, _, pz = p.Transform:GetWorldPosition()
+                for i = 1, 40 do
+                    local r = SpawnPrefab("rocks")
+                    local ang = (i - 1) * (math.pi * 2 / 40)
+                    local dist = 1.2 + (i % 5) * 0.25
+                    r.Transform:SetPosition(px + math.cos(ang) * dist, 0, pz + math.sin(ang) * dist)
+                    if r.components.inventoryitem then
+                        r.components.inventoryitem.canbepickedup = true
+                    end
+                end
+                local pillars, obstacles = 0, 0
+                for _, obj in pairs(Ents) do
+                    if obj.prefab == "pillar_ruins" then
+                        assert(obj:HasTag("charge_barrier"), "pillar_ruins missing charge_barrier tag")
+                        pillars = pillars + 1
+                    elseif obj.prefab == "ruins_cavein_obstacle" then
+                        local _, y = obj.Transform:GetWorldPosition()
+                        if y == 0 and not obj.shadow then
+                            assert(obj:HasTag("charge_barrier"), "ruins_cavein_obstacle missing charge_barrier tag")
+                            obstacles = obstacles + 1
+                        end
+                    end
+                end
+                return boss.GUID, pillars, obstacles
+                "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert_eq!(pillar_count, 4);
+        assert!(landed_obs_count >= 3);
+        assert!(!env.step(NativeAction::default()).unwrap().1);
+        let view = env.view();
+        assert_eq!(view.entities.len(), crate::NATIVE_V1_MAX_ENT_SLOTS);
+        assert!(
+            view.entities.iter().any(|e| e.guid == Guid(boss_guid)),
+            "boss must survive 40 closer landed quake rocks via overflow selector"
+        );
+        let vis_pillars = view
+            .entities
+            .iter()
+            .filter(|e| e.prefab == "pillar_ruins")
+            .count();
+        let vis_obstacles = view
+            .entities
+            .iter()
+            .filter(|e| e.prefab == "ruins_cavein_obstacle")
+            .count();
+        assert_eq!(
+            vis_pillars, 4,
+            "all 4 pillar_ruins charge_barriers must survive quake debris saturation"
+        );
+        assert!(
+            vis_obstacles >= landed_obs_count.min(4),
+            "expected at least {} ruins_cavein_obstacle barriers, got {vis_obstacles}",
+            landed_obs_count.min(4)
+        );
+        assert!(
+            vis_pillars + vis_obstacles <= 8,
+            "total charge_barrier budget capped at 8, got {}",
+            vis_pillars + vis_obstacles
+        );
+        assert!(
+            view.entities.iter().any(|e| e.prefab == "rocks"),
+            "nearest landed rocks representative must still be retained"
+        );
+
+        env.sim
+            .host()
+            .lua()
+            .load(r#"ThePlayer.components.playervision:PopForcedNightVision("quake_overflow_test")"#)
+            .exec()
+            .unwrap();
         trigger.call::<()>(&env.state).unwrap();
         env.reset(Some(193)).unwrap();
         for _ in 0..50 {
             assert!(!env.step(NativeAction::default()).unwrap().1);
             assert_eq!(counts.call::<(i32, i32, i32)>(()).unwrap(), (0, 0, 0));
         }
+    }
+
+    #[test]
+    fn real_lua_overflow_preserves_trader_aux_alignment() {
+        let Some(mut assets) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::OwS1SpiderZeroHit];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let pig_guid: u32 = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local p = s.player
+                for _, row in ipairs(s.mobs) do row.ent:Remove() end
+                local px, _, pz = p.Transform:GetWorldPosition()
+                local meat = SpawnPrefab("meat")
+                assert(p.components.inventory:GiveItem(meat))
+                for i = 1, 35 do
+                    local r = SpawnPrefab("rocks")
+                    local ang = (i - 1) * (math.pi * 2 / 35)
+                    local dist = 1.2 + (i % 4) * 0.2
+                    r.Transform:SetPosition(px + math.cos(ang) * dist, 0, pz + math.sin(ang) * dist)
+                end
+                local pig = SpawnPrefab("pigman")
+                pig.Transform:SetPosition(px + 6.0, 0, pz)
+                assert(pig:HasTag("trader"))
+                return pig.GUID
+                "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        env.target_guids.push(Guid(pig_guid));
+        let view = env.snapshot().unwrap();
+        assert_eq!(view.entities.len(), crate::NATIVE_V1_MAX_ENT_SLOTS);
+        let pig_slot = view
+            .entities
+            .iter()
+            .position(|e| e.guid == Guid(pig_guid))
+            .expect("designated pigman trader must be rescued from 35 closer rocks");
+        let meat_slot = view
+            .inv
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|it| it.prefab == "meat"))
+            .expect("Wilson must hold meat");
+        let mask_idx = meat_slot * crate::NATIVE_V1_MAX_ENT_SLOTS + pig_slot;
+        assert_eq!(
+            view.masks.inv_apply_world_mask[mask_idx], 1,
+            "EntAuxCaps.is_trader must stay aligned with pigman after overflow selection"
+        );
+        assert_eq!(
+            view.masks
+                .inv_apply_world_actions
+                .get(&(meat_slot as u8, pig_slot as u8))
+                .map(String::as_str),
+            Some("GIVE")
+        );
+    }
+
+    #[test]
+    fn real_lua_charlie_hits_exact_count_across_warm_resets_and_auto_reset() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let seed = find_dark_ruins_bailout_seed();
+        let cfg = Arc::get_mut(&mut assets).unwrap();
+        cfg.mix = vec![Scenario::CvS2EvadeRuinsDisaster];
+        cfg.options.seed = seed;
+        cfg.options.enable_priv_obs = Some(false);
+        let mut env = RealLuaEnv::new(assets.clone(), 0).unwrap();
+        let initial_player = env.player;
+        assert_eq!(env.last_step_charlie_hits(), 0);
+
+        // 3 consecutive warm-reset episodes reusing the same Wilson entity:
+        // each Charlie strike MUST count as exactly 1 (never 2 or 3 from leaked listeners!).
+        for episode in 0..3 {
+            assert_eq!(env.player, initial_player, "expected reused Wilson on warm reset {episode}");
+            env.sim
+                .host()
+                .lua()
+                .load(
+                    r#"
+                    local s = ...
+                    for _, m in ipairs(s.mobs) do m.ent:Remove() end
+                    s.player.components.health:SetPercent(1.0)
+                    "#,
+                )
+                .call::<()>(&env.state)
+                .unwrap();
+            let mut struck_once = false;
+            for _ in 0..200 {
+                let (_, done) = env.step(NativeAction::default()).unwrap();
+                assert!(!done, "nonfatal first Charlie hit should not kill full-HP Wilson");
+                let ch = env.last_step_charlie_hits();
+                if ch > 0 {
+                    assert_eq!(
+                        ch, 1,
+                        "warm episode {episode}: expected exact 1 Charlie hit per strike, got {ch}"
+                    );
+                    struck_once = true;
+                    break;
+                }
+            }
+            assert!(struck_once, "warm episode {episode}: Charlie never struck");
+            // Subsequent quiet step MUST report 0.
+            let (_, done_next) = env.step(NativeAction::default()).unwrap();
+            assert!(!done_next);
+            assert_eq!(env.last_step_charlie_hits(), 0);
+            env.reset(Some(seed)).unwrap();
+            assert_eq!(env.last_step_charlie_hits(), 0);
+        }
+
+        // Lethal Charlie strike triggers automatic reset, yet preserves last_step_charlie_hits == 1
+        // and exposes it through dst_pool_step_charlie_hits_ptr with enable_priv_obs=false!
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                for _, m in ipairs(s.mobs) do m.ent:Remove() end
+                s.player.components.inventory:DestroyContents()
+                s.player.components.health:SetVal(40)
+                "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+        let mut died = false;
+        for _ in 0..200 {
+            let (_, done) = env.step(NativeAction::default()).unwrap();
+            if done {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "expected lethal Charlie strike");
+        assert_eq!(env.last_terminal_outcome(), Some(TerminalOutcome::Death));
+        assert_eq!(
+            env.last_step_charlie_hits(),
+            1,
+            "terminal Charlie hit must survive automatic reset"
+        );
+        #[cfg(unix)]
+        {
+            let pool = crate::MpSimPool::encoded_fixture(&assets.options, &env);
+            let handle = crate::DstPoolHandle::from_fixture(pool);
+            unsafe {
+                assert!(crate::dst_pool_priv_ptr(&handle).is_null());
+                let ptr = crate::dst_pool_step_charlie_hits_ptr(&handle);
+                assert!(!ptr.is_null());
+                assert_eq!(*ptr, 1);
+            }
+        }
+        // First step of the new auto-reset episode counts only new events (0).
+        let (_, done_after) = env.step(NativeAction::default()).unwrap();
+        assert!(!done_after);
+        assert_eq!(env.last_step_charlie_hits(), 0);
     }
 
     #[test]
@@ -4616,8 +4935,8 @@ mod tests {
 
     #[test]
     fn healing_cannot_refund_more_than_a_fifth_of_damage() {
-        let outcome = (
-            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0,
+        let outcome = Outcome(
+            false, false, 0.0, 0, 10.0, 100.0, 0, 0, 0, 0, 1, 0.0, 0.0, 0.0, 0, 150.0, 0,
         );
         let mut reward = Reward::default();
         let (r, done) = reward.update(

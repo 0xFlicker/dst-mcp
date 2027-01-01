@@ -346,6 +346,20 @@ def _vitals(obs):
     return hp, armor, food
 
 
+def read_step_charlie_hits(pool, n: int) -> np.ndarray | None:
+    """Read authoritative per-lane Charlie strike counts if exposed by the native pool."""
+    raw = getattr(pool, "step_charlie_hits", None)
+    if raw is None or not isinstance(raw, np.ndarray):
+        return None
+    if raw.shape != (n,):
+        raise ValueError(f"step_charlie_hits shape must be ({n},), got {raw.shape}")
+    if raw.dtype.kind not in ("u", "i"):
+        raise ValueError(f"step_charlie_hits must have integer dtype, got {raw.dtype}")
+    if (raw < 0).any():
+        raise ValueError("negative step_charlie_hits")
+    return raw
+
+
 def _actor_finite_mask(out) -> torch.Tensor:
     ok = torch.isfinite(out["verb_logits"]).all(dim=-1)
     for k in ("verb_probs", "move_probs", "log_prob", "entropy",
@@ -402,6 +416,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         episodes.append(dict(scenario=spec.name, shard=spec.shard, seed=int(seed), steps=0,
                              horizon_steps=horizon,
                              damage_taken=0., damage_first_5s=0., hp_drops=0, armor_lost=0., food_lost=0.,
+                             charlie_hits=0, charlie_telemetry_available=None,
                              last_visible_hp=float(health), outcome="truncated", won=False,
                              **{"return": 0.}))
     if census is None:
@@ -494,6 +509,7 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
         next_hp, next_armor, next_food = _vitals(next_obs)
         outcomes = pool.outcomes
         step_damage = pool.step_damage
+        step_charlie = read_step_charlie_hits(pool, n)
         if real_lua and outcomes is None:
             raise RuntimeError("real_lua evaluation requires authoritative pool.outcomes")
         if step_damage is None:
@@ -510,6 +526,12 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
                 ep["damage_first_5s"] += dmg
             # Each damaged step counts once, including the auto-reset transition.
             ep["hp_drops"] += int(dmg > 0.0)
+            if step_charlie is not None:
+                ep["charlie_hits"] += int(step_charlie[i])
+                if ep["charlie_telemetry_available"] is None:
+                    ep["charlie_telemetry_available"] = True
+            else:
+                ep["charlie_telemetry_available"] = False
             if need_telemetry:
                 rows[i].append(telemetry_step(
                     step=t, obs=obs[i], ids=ids[i], masks=masks[i], action=actions[i],
@@ -530,6 +552,10 @@ def _evaluate_batch(model, pool, seeds, max_steps, telemetry_dir, checkpoint_ste
             break
         hp, armor, food = next_hp, next_armor, next_food
         batch = (next_obs, next_ids, next_masks)
+    for ep in episodes:
+        ep["charlie_telemetry_available"] = bool(ep["charlie_telemetry_available"])
+        if not ep["charlie_telemetry_available"]:
+            ep["charlie_hits"] = None
     if telemetry_dir is not None:
         for ep, records in zip(episodes, rows):
             dest = Path(telemetry_dir) / f"{ep['scenario']}-{ep['seed']}.rl.jsonl"

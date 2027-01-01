@@ -8,13 +8,16 @@ python -m sim.native_train.ppo --shard overworld --num-envs 64 --total-steps 200
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
+import os
+import sys
 import time
 import warnings
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -24,9 +27,9 @@ import torch.nn.functional as F
 from . import ENT_END, ENT_FEAT, IDS, INV_END, MASKS, OBS, PRIV_OBS
 from .behavior_runner import format_behavior_runner_report
 from .env import DstNativePool, MultiScenarioPool, SCENARIOS, stage_scenarios
-from .eval import (VAL_SEED_MIN, _build_eval_actor_fn, client_tensors, decode_terminal_outcome,
-                   effective_ticks_per_step, episode_outcome, evaluate_policy,
-                   resolve_effective_shard, scenario_configs, write_report)
+from .eval import (SIM_HORIZON, VAL_SEED_MIN, _build_eval_actor_fn, client_tensors, decode_terminal_outcome,
+                   effective_ticks_per_step, episode_outcome, evaluate_policy, read_step_charlie_hits,
+                   resolve_effective_shard, scenario_configs, validation_configs, write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, _read_checkpoint, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
 
@@ -51,6 +54,10 @@ class PPOConfig:
     ent_move: float = 0.01
     ent_arg: float = 0.005
     aux_coef: float = 0.1
+    charlie_penalty: float = 0.0
+    require_zero_charlie_best: bool | None = None
+    critic_warmup_updates: int | None = None
+    actor_lr_ramp_updates: int | None = None
     eval_every: int = 10
     eval_episodes: int = 2
     eval_steps: int | None = None
@@ -81,6 +88,14 @@ class PPOConfig:
             raise ValueError(f"compile must be a bool, got {self.compile!r}")
         if type(self.eval_telemetry) is not bool:
             raise ValueError(f"eval_telemetry must be a bool, got {self.eval_telemetry!r}")
+        if self.require_zero_charlie_best is not None and type(self.require_zero_charlie_best) is not bool:
+            raise ValueError(
+                f"require_zero_charlie_best must be a bool or None, got {self.require_zero_charlie_best!r}"
+            )
+        for key in ("critic_warmup_updates", "actor_lr_ramp_updates"):
+            val = getattr(self, key)
+            if val is not None and (type(val) is not int or val < 0):
+                raise ValueError(f"{key} must be a non-negative integer or None, got {val!r}")
         if self.eval_max_lanes is not None and (type(self.eval_max_lanes) is not int or self.eval_max_lanes < 1):
             raise ValueError("eval_max_lanes must be a positive integer")
         effective_shard = resolve_effective_shard(self.shard, self.pool_options)
@@ -97,8 +112,9 @@ class PPOConfig:
         for key in ("lr", "max_grad_norm", "target_kl"):
             if not 0 < getattr(self, key) < math.inf:
                 raise ValueError(f"{key} must be finite and positive")
-        for key in ("ent_verb", "ent_move", "ent_arg", "aux_coef"):
-            if not 0 <= getattr(self, key) < math.inf:
+        for key in ("ent_verb", "ent_move", "ent_arg", "aux_coef", "charlie_penalty"):
+            val = getattr(self, key)
+            if isinstance(val, bool) or not 0 <= val < math.inf:
                 raise ValueError(f"{key} must be finite and non-negative")
         if not 0 <= self.seed < VAL_SEED_MIN:
             raise ValueError("training seeds must be in [0,1000000)")
@@ -368,6 +384,12 @@ class RolloutCollector:
         self.risk_horizon = risk_horizon_steps(_resolve_pool_ticks(pool, cfg))
         if getattr(pool, "step_damage", None) is None:
             raise RuntimeError("rollout collection requires authoritative pool.step_damage")
+        if (cfg.charlie_penalty > 0.0 and isinstance(pool, (DstNativePool, MultiScenarioPool))
+                and read_step_charlie_hits(pool, pool.num_envs) is None):
+            raise RuntimeError(
+                "charlie_penalty > 0 requires authoritative pool.step_charlie_hits "
+                "(rebuild libdst_rl with dst_pool_step_charlie_hits_ptr)"
+            )
         self.device = next(model.parameters()).device
         _check_compile_device(self.device, cfg.compile)
         self.bf16 = configure_torch_fast(self.device)
@@ -441,7 +463,10 @@ class RolloutCollector:
         data = defaultdict(list)
         completed = []
         hp_step_dmg = np.zeros((length, n), dtype=np.float32)
+        raw_rewards_cpu = np.empty((length, n), dtype=np.float32)
         rewards_cpu = np.empty((length, n), dtype=np.float32)
+        charlie_hits_cpu = np.zeros((length, n), dtype=np.int64)
+        charlie_telemetry_available = True
         dones_cpu = np.empty((length, n), dtype=np.uint8)
         aux_on = model.config.aux_heads
         if aux_on:
@@ -483,7 +508,21 @@ class RolloutCollector:
             if not np.isfinite(dmg_arr).all():
                 raise ValueError("non-finite environment step_damage")
             hp_step_dmg[t] = np.maximum(0.0, dmg_arr)
-            rewards_cpu[t] = rewards
+            step_charlie = read_step_charlie_hits(self.pool, n)
+            if cfg.charlie_penalty > 0.0 and step_charlie is None:
+                raise RuntimeError(
+                    "charlie_penalty > 0 requires authoritative pool.step_charlie_hits"
+                )
+            raw_rewards_cpu[t] = rewards
+            if step_charlie is not None:
+                charlie_hits_cpu[t] = step_charlie
+                if cfg.charlie_penalty > 0.0:
+                    rewards_cpu[t] = rewards - np.float32(cfg.charlie_penalty) * step_charlie.astype(np.float32)
+                else:
+                    rewards_cpu[t] = rewards
+            else:
+                charlie_telemetry_available = False
+                rewards_cpu[t] = rewards
             dones_cpu[t] = dones
             for key, x in (("obs", obs), ("ids", ids), ("masks", masks), ("hx", self.hx),
                            ("prev_done", self.prev_done), ("actions", actions), ("log_prob", log_prob)):
@@ -561,6 +600,9 @@ class RolloutCollector:
             t_fwd=t_fwd, t_step=t_step, t_reset=t_reset, t_critic=t_critic,
         )
         batch["rewards"] = torch.from_numpy(rewards_cpu).to(device)
+        batch["raw_rewards"] = torch.from_numpy(raw_rewards_cpu).to(device)
+        batch["charlie_hits"] = torch.from_numpy(charlie_hits_cpu).to(device)
+        batch["charlie_telemetry_available"] = bool(charlie_telemetry_available)
         batch["dones"] = torch.from_numpy(dones_cpu).to(device)
         if aux_on:
             batch["watching"] = torch.from_numpy(watching_cpu).to(device)
@@ -575,7 +617,10 @@ class RolloutCollector:
         batch["adv"] = (adv - adv.mean()) / adv.std(unbiased=False).clamp_min(1e-8)
         batch["weights"] = torch.from_numpy(weights).to(device).expand_as(adv)
         # Segmented episode TD residuals include partial episodes across updates.
-        regrets = td_errors(*inputs).abs().cpu().numpy()
+        # Compute PLR regrets from raw (unshaped) rewards so --charlie-penalty never
+        # distorts prioritized seed replay weights.
+        raw_inputs = (batch["raw_rewards"], batch["dones"], batch["values"], bootstrap, cfg.gamma)
+        regrets = td_errors(*raw_inputs).abs().cpu().numpy()
         starts = np.zeros(self.pool.num_envs, dtype=np.int64)
         for t, i, seed, count, ret, outcome in completed:
             spec = self.specs[i]
@@ -602,18 +647,206 @@ def recurrent_minibatches(rollout, bptt_len, num_minibatches):
         valid = times < t
         times = times.clamp_max(t - 1)
         mb = {k: (x[start, lane] if k in ("hx", "critic_hx") else x[times, lane])
-              for k, x in rollout.items()}
+              for k, x in rollout.items() if isinstance(x, torch.Tensor)}
         mb["valid"] = valid
         yield mb
 
 
-def schedule(cfg, progress):
+def schedule(cfg, progress, *, update: int | None = None):
     remaining = 1 - progress
-    lr = cfg.lr * 0.5 * (1 + math.cos(math.pi * progress))
-    return dict(actor_lr=lr, critic_lr=1.5 * lr,
+    base_lr = cfg.lr * 0.5 * (1 + math.cos(math.pi * progress))
+    critic_lr = 1.5 * base_lr
+    critic_warmup = False
+    actor_lr_scale = 1.0
+    warmup_updates = cfg.critic_warmup_updates or 0
+    ramp_updates = cfg.actor_lr_ramp_updates or 0
+    if update is not None:
+        if update <= warmup_updates:
+            critic_warmup = True
+            actor_lr_scale = 0.0
+        elif ramp_updates > 0:
+            ramp_step = update - warmup_updates
+            if ramp_step < ramp_updates:
+                actor_lr_scale = ramp_step / ramp_updates
+    return dict(actor_lr=base_lr * actor_lr_scale, critic_lr=critic_lr,
+                actor_lr_scale=actor_lr_scale, critic_warmup=critic_warmup,
                 ent_verb_coef=cfg.ent_verb * math.sqrt(remaining),
                 ent_move_coef=cfg.ent_move * remaining,
                 ent_arg_coef=cfg.ent_arg * remaining ** 2)
+
+
+def resolve_zero_charlie_best(real_lua: bool, require_zero_charlie: bool | None) -> bool:
+    """Resolve effective zero-Charlie promotion enforcement (True by default on real_lua)."""
+    if require_zero_charlie is None:
+        return bool(real_lua)
+    return bool(require_zero_charlie)
+
+
+def _eval_suite_signature(cfg: PPOConfig, effective_shard: str) -> dict:
+    """Canonical JSON-serializable identity of the validation suite executed by evaluate_policy."""
+    ticks = effective_ticks_per_step(cfg.eval_pool_options)
+    normalized = dict(cfg.eval_pool_options or {}, ticks_per_step=ticks)
+    eval_shard = resolve_effective_shard(effective_shard, cfg.eval_pool_options)
+    configs = validation_configs(
+        effective_shard,
+        cfg.eval_episodes,
+        VAL_SEED_MIN,
+        cfg.real_lua,
+        normalized if cfg.eval_pool_options or cfg.real_lua else None,
+    )
+    horizon = normalized.get("max_episode_steps")
+    max_steps = cfg.eval_steps
+    if max_steps is None:
+        max_steps = horizon or (None if cfg.real_lua else SIM_HORIZON)
+    file_hashes: dict[Path, str] = {}
+
+    def _file_sha256(raw_path: str | Path) -> tuple[str, str]:
+        resolved = Path(raw_path).expanduser().resolve(strict=True)
+        if not resolved.is_file():
+            raise ValueError(f"expected a readable file at {resolved}")
+        digest = file_hashes.get(resolved)
+        if digest is None:
+            digest = hashlib.sha256(resolved.read_bytes()).hexdigest()
+            file_hashes[resolved] = digest
+        return str(resolved), digest
+
+    def _resolve_scripts_zip(explicit: str | Path | None) -> dict | None:
+        if explicit is not None:
+            if not str(explicit):
+                raise ValueError("explicit scripts_zip is empty")
+            sz_path, sz_sha256 = _file_sha256(explicit)
+            return dict(path=sz_path, sha256=sz_sha256)
+        if not cfg.real_lua:
+            return None
+        env_sz = os.environ.get("DST_SCRIPTS_ZIP")
+        if env_sz is not None:
+            if not env_sz:
+                raise ValueError("explicit DST_SCRIPTS_ZIP is set to an empty value")
+            sz_path, sz_sha256 = _file_sha256(env_sz)
+            return dict(path=sz_path, sha256=sz_sha256)
+        fallbacks = (
+            Path(__file__).resolve().parents[2] / ".local" / "scripts.zip",
+            Path(".local/scripts.zip"),
+            Path("../../.local/scripts.zip"),
+        )
+        for cand in fallbacks:
+            if cand.is_file():
+                sz_path, sz_sha256 = _file_sha256(cand)
+                return dict(path=sz_path, sha256=sz_sha256)
+        return None
+
+    def _resolve_data_dir(explicit: str | Path | None) -> str | None:
+        if explicit is not None and str(explicit):
+            return str(Path(explicit).expanduser().resolve())
+        if not cfg.real_lua:
+            return None
+        env_dd = os.environ.get("DST_DATA_DIR")
+        if env_dd:
+            return str(Path(env_dd).expanduser().resolve())
+        home = os.environ.get("HOME")
+        if home:
+            steam_dir = (
+                Path(home)
+                / "Library/Application Support/Steam/steamapps/common"
+                / "Don't Starve Together/dontstarve_steam.app/Contents/data"
+            )
+            if (steam_dir / "anim").is_dir():
+                return str(steam_dir.resolve())
+        return None
+
+    entries = []
+    for c in configs:
+        opts = c.options or {}
+        bank = opts.get("arena_bank_path")
+        if bank:
+            bank_path, bank_sha256 = _file_sha256(bank)
+        else:
+            bank_path, bank_sha256 = None, None
+        scripts_zip_sig = _resolve_scripts_zip(opts.get("scripts_zip"))
+        data_dir_sig = _resolve_data_dir(opts.get("data_dir"))
+        entries.append(dict(
+            scenario_id=int(c.spec.scenario_id),
+            scenario_name=str(c.spec.name),
+            scenario_shard=str(c.spec.shard),
+            num_envs=int(c.num_envs),
+            scenario_mix=list(opts.get("scenario_mix") or []),
+            lane_scenarios=list(opts.get("lane_scenarios") or []),
+            max_episode_steps=(
+                None if opts.get("max_episode_steps") is None else int(opts["max_episode_steps"])
+            ),
+            arena_bank_path=bank_path,
+            arena_bank_sha256=bank_sha256,
+            scripts_zip=scripts_zip_sig,
+            data_dir=data_dir_sig,
+            enable_priv_obs=bool(opts.get("enable_priv_obs", False)),
+            rtt_mean_ms=(None if opts.get("rtt_mean_ms") is None else float(opts["rtt_mean_ms"])),
+            rtt_jitter_ms=(None if opts.get("rtt_jitter_ms") is None else float(opts["rtt_jitter_ms"])),
+            obs_delay_ticks=(
+                None if opts.get("obs_delay_ticks") is None else int(opts["obs_delay_ticks"])
+            ),
+            torch_toss_skill=(
+                None if opts.get("torch_toss_skill") is None else bool(opts["torch_toss_skill"])
+            ),
+        ))
+    return dict(
+        backend="real_lua" if cfg.real_lua else "SimPool",
+        shard=eval_shard,
+        episodes_per_scenario=int(cfg.eval_episodes),
+        max_steps=None if max_steps is None else int(max_steps),
+        ticks_per_step=int(ticks),
+        configs=entries,
+    )
+
+
+def _is_verified_zero_charlie_policy(
+    policy,
+    *,
+    expected_eval_backend: str | None = None,
+    expected_eval_suite: dict | None = None,
+) -> bool:
+    if not (
+        isinstance(policy, dict)
+        and policy.get("best_verified_zero_charlie") is True
+        and type(policy.get("best_charlie_hits")) is int
+        and policy["best_charlie_hits"] == 0
+        and type(policy.get("best_truncated")) is int
+        and policy["best_truncated"] == 0
+    ):
+        return False
+    if expected_eval_backend is not None and policy.get("best_eval_backend") != expected_eval_backend:
+        return False
+    if expected_eval_suite is not None and policy.get("best_eval_suite") != expected_eval_suite:
+        return False
+    return True
+
+
+def is_promotion_eligible(report, *, real_lua: bool = False,
+                          require_zero_charlie: bool | None = None) -> tuple[bool, bool]:
+    """Return (eligible, zero_charlie_gate_active) separately from checkpoint_score."""
+    overall = report["overall"]
+    telemetry_avail = bool(overall.get("charlie_telemetry_available", False))
+    active = resolve_zero_charlie_best(real_lua, require_zero_charlie)
+    if not active:
+        return True, False
+    if not telemetry_avail:
+        print(
+            "[ppo] WARNING: zero-Charlie promotion gate is active but authoritative Charlie "
+            "telemetry is unavailable; blocking best.pt promotion (rebuild libdst_rl with "
+            "dst_pool_step_charlie_hits_ptr or pass --no-require-zero-charlie-best for diagnostics)",
+            file=sys.stderr,
+            flush=True,
+        )
+        return False, True
+    charlie_hits = overall.get("charlie_hits")
+    truncated = overall.get("truncated")
+    if charlie_hits is None or truncated is None:
+        return False, True
+    eligible = (
+        bool(report.get("health_pass", False))
+        and int(charlie_hits) == 0
+        and int(truncated) == 0
+    )
+    return eligible, True
 
 
 def checkpoint_score(report):
@@ -657,16 +890,53 @@ def _microbatch_denoms(mb, aux_heads):
 
 
 def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16, *,
-               actor_trunk_fn=None, critic_trunk_fn=None):
-    model.train()
+               actor_trunk_fn=None, critic_trunk_fn=None, update: int | None = None):
     device = next(model.parameters()).device
-    rates = schedule(cfg, progress)
+    rates = schedule(cfg, progress, update=update)
+    critic_only = bool(rates["critic_warmup"])
     for opt, key in ((actor_opt, "actor_lr"), (critic_opt, "critic_lr")):
         for group in opt.param_groups:
             group["lr"] = rates[key]
     logs = []
     early_stop = False
     kl_value = 0.0
+    if critic_only:
+        # Critic warmup: actor stays strictly frozen (skip actor forward/backward,
+        # actor_opt.step(), aux/risk losses, actor KL early stop, and bias floor mutation).
+        model.actor.eval()
+        model.critic.train()
+        for _ in range(cfg.ppo_epochs):
+            for mb in recurrent_minibatches(rollout, cfg.bptt_len, cfg.num_minibatches):
+                mb_lanes = mb["valid"].shape[1]
+                chunks = min(cfg.grad_accum_steps, mb_lanes)
+                denom = mb["valid"].sum().clamp_min(1)
+                critic_opt.zero_grad(set_to_none=True)
+                critic_acc = torch.zeros((), device=device, dtype=torch.float32)
+                bounds = np.linspace(0, mb_lanes, chunks + 1, dtype=np.int64)
+                for c in range(chunks):
+                    sub = mb if chunks == 1 else _slice_microbatch(mb, slice(int(bounds[c]), int(bounds[c + 1])))
+                    weight = sub["weights"] * sub["valid"]
+                    with make_autocast(device, bf16):
+                        cout = model.critic(sub["obs"], sub["ids"], sub.get("priv"),
+                                            sub["critic_hx"], sub["prev_done"],
+                                            trunk_fn=critic_trunk_fn)
+                    critic_loss = (model.critic.loss(cout, sub["returns"], reduction="none") * weight).sum() / denom
+                    critic_loss.backward()
+                    critic_acc = critic_acc + critic_loss.detach().float()
+                    del cout, critic_loss
+                torch.nn.utils.clip_grad_norm_(
+                    model.critic.parameters(), cfg.max_grad_norm, error_if_nonfinite=True
+                )
+                critic_opt.step()
+                row = torch.zeros(12, device=device, dtype=torch.float32)
+                row[1] = critic_acc
+                logs.append(row)
+        names = ("actor_loss", "critic_loss", "aux_loss", "risk_loss", "approx_kl",
+                 "ent_verb", "ent_move", "ent_arg", "clip_frac",
+                 "risk_p_win", "risk_p_death_5s", "risk_exp_dmg_5s")
+        metrics = dict(zip(names, torch.stack(logs).mean(0).tolist(), strict=True))
+        return dict(**rates, **metrics, early_stop=False, last_kl=0.0, minibatches=len(logs))
+    model.train()
     for _ in range(cfg.ppo_epochs):
         for mb in recurrent_minibatches(rollout, cfg.bptt_len, cfg.num_minibatches):
             mb_lanes = mb["valid"].shape[1]
@@ -828,20 +1098,111 @@ def _train(cfg, pool):
     steps, update = state.get("steps", 0), state.get("update", 0)
     if steps >= cfg.total_steps:
         raise ValueError("total_steps must exceed checkpoint steps")
+    eff_warmup = 0 if cfg.critic_warmup_updates is None else cfg.critic_warmup_updates
+    eff_ramp = 0 if cfg.actor_lr_ramp_updates is None else cfg.actor_lr_ramp_updates
+    if cfg.resume and isinstance(state.get("warmup"), dict):
+        saved_w = state["warmup"]
+        if "critic_warmup_updates" in saved_w and "actor_lr_ramp_updates" in saved_w:
+            saved_warmup = int(saved_w["critic_warmup_updates"])
+            saved_ramp = int(saved_w["actor_lr_ramp_updates"])
+            saved_total_warmup = saved_warmup + saved_ramp
+            if update < saved_total_warmup:
+                if cfg.critic_warmup_updates is not None and cfg.critic_warmup_updates != saved_warmup:
+                    raise ValueError(
+                        f"resume critic_warmup_updates conflict while warmup/ramp is active "
+                        f"(update {update} < {saved_total_warmup}): checkpoint={saved_warmup}, "
+                        f"requested={cfg.critic_warmup_updates}"
+                    )
+                if cfg.actor_lr_ramp_updates is not None and cfg.actor_lr_ramp_updates != saved_ramp:
+                    raise ValueError(
+                        f"resume actor_lr_ramp_updates conflict while warmup/ramp is active "
+                        f"(update {update} < {saved_total_warmup}): checkpoint={saved_ramp}, "
+                        f"requested={cfg.actor_lr_ramp_updates}"
+                    )
+            if cfg.critic_warmup_updates is None:
+                eff_warmup = saved_warmup
+            if cfg.actor_lr_ramp_updates is None:
+                eff_ramp = saved_ramp
+    cfg = replace(cfg, critic_warmup_updates=eff_warmup, actor_lr_ramp_updates=eff_ramp)
+    zero_charlie_active = resolve_zero_charlie_best(cfg.real_lua, cfg.require_zero_charlie_best)
+    expected_eval_backend = "real_lua" if cfg.real_lua else "SimPool"
+    expected_eval_suite = _eval_suite_signature(cfg, effective_shard)
     out = Path(cfg.out_dir)
     best = None
+    best_verified_zero_charlie = False
+    best_charlie_hits: int | None = None
+    best_truncated: int | None = None
+    best_eval_backend: str | None = None
+    best_eval_suite: dict | None = None
     if (out / "best.pt").exists():
         if not cfg.resume:
             raise ValueError("best.pt already exists; resume training or choose a fresh output directory")
         # An interrupted best.pt publish can leave latest.pt claiming a score
         # that was never saved. Compare against the policy actually on disk.
         saved, _ = _read_checkpoint(out / "best.pt", cfg.model)
-        best = saved["training_state"]["best_score"]
+        saved_state = saved["training_state"]
+        best = saved_state.get("best_score")
         opts = cfg.eval_pool_options or {}
         guardian = (cfg.real_lua and opts.get("enable_priv_obs")
                     and set(opts.get("scenario_mix") or ()) == {"ancient_guardian"})
-        if saved["training_state"]["shard"] != effective_shard or len(best) != (13 if guardian else 12):
+        if (saved_state.get("shard") != effective_shard
+                or best is None
+                or len(best) != (13 if guardian else 12)):
             raise ValueError("incompatible best.pt shard or scoring; resume into a new output directory")
+        saved_policy = saved_state.get("promotion_policy")
+        if zero_charlie_active and not _is_verified_zero_charlie_policy(
+            saved_policy,
+            expected_eval_backend=expected_eval_backend,
+            expected_eval_suite=expected_eval_suite,
+        ):
+            if not _is_verified_zero_charlie_policy(saved_policy):
+                raise ValueError(
+                    "existing best.pt lacks verified zero-Charlie promotion metadata "
+                    "(best_verified_zero_charlie=True, best_charlie_hits=0, best_truncated=0, "
+                    f"best_eval_backend={expected_eval_backend!r}, matching best_eval_suite); "
+                    "use a fresh --out-dir or --init-actor "
+                    "(or pass --no-require-zero-charlie-best for diagnostics)"
+                )
+            if saved_policy.get("best_eval_backend") != expected_eval_backend:
+                saved_backend = saved_policy.get("best_eval_backend")
+                raise ValueError(
+                    f"existing best.pt backend provenance mismatch for verified zero-Charlie promotion "
+                    f"(saved best_eval_backend={saved_backend!r}, current run expects "
+                    f"{expected_eval_backend!r}); use a fresh --out-dir or --init-actor "
+                    f"(or pass --no-require-zero-charlie-best for diagnostics)"
+                )
+            if saved_policy.get("best_eval_suite") is None:
+                raise ValueError(
+                    "existing best.pt lacks best_eval_suite validation suite provenance for verified "
+                    "zero-Charlie promotion; use a fresh --out-dir or --init-actor "
+                    "(or pass --no-require-zero-charlie-best for diagnostics)"
+                )
+            raise ValueError(
+                "existing best.pt validation suite mismatch for verified zero-Charlie promotion "
+                "(saved best_eval_suite differs from the current validation suite); "
+                "use a fresh --out-dir or --init-actor "
+                "(or pass --no-require-zero-charlie-best for diagnostics)"
+            )
+        if (
+            isinstance(saved_policy, dict)
+            and saved_policy.get("best_eval_suite") is not None
+            and saved_policy.get("best_eval_suite") != expected_eval_suite
+        ):
+            raise ValueError(
+                "existing best.pt validation suite mismatch "
+                "(saved best_eval_suite differs from the current validation suite); "
+                "resume into a fresh --out-dir or use --init-actor"
+            )
+        if isinstance(saved_policy, dict):
+            best_verified_zero_charlie = saved_policy.get("best_verified_zero_charlie") is True
+            ch = saved_policy.get("best_charlie_hits")
+            tr = saved_policy.get("best_truncated")
+            eb = saved_policy.get("best_eval_backend")
+            es = saved_policy.get("best_eval_suite")
+            best_charlie_hits = ch if type(ch) is int else None
+            best_truncated = tr if type(tr) is int else None
+            best_eval_backend = eb if type(eb) is str else None
+            best_eval_suite = es if isinstance(es, dict) else None
         del saved
     curriculum = Curriculum(cfg.seed, state.get("curriculum"))
     actor_trunk_fn = (torch.compile(model.actor._encode_trunk, mode="default", fullgraph=True)
@@ -904,6 +1265,10 @@ def _train(cfg, pool):
             "eval_telemetry": cfg.eval_telemetry, "real_lua": cfg.real_lua,
             "eval_max_lanes": cfg.eval_max_lanes, "eval_episodes": cfg.eval_episodes,
             "eval_steps": cfg.eval_steps, "gamma": cfg.gamma, "gae_lambda": cfg.gae_lambda,
+            "charlie_penalty": cfg.charlie_penalty,
+            "require_zero_charlie_best": zero_charlie_active,
+            "critic_warmup_updates": cfg.critic_warmup_updates,
+            "actor_lr_ramp_updates": cfg.actor_lr_ramp_updates,
             **{f"model.{k}": v for k, v in asdict(cfg.model).items()},
         },
         pool_options=cfg.pool_options,
@@ -927,19 +1292,27 @@ def _train(cfg, pool):
                 length = min(cfg.rollout_len, math.ceil((cfg.total_steps - steps) / cfg.num_envs))
                 rollout = collector.collect(length)
                 t_after_rollout = time.monotonic()
+                next_update = update + 1
                 metrics = ppo_update(model, rollout, actor_opt, critic_opt, cfg, steps / cfg.total_steps,
                                      collector.bf16, actor_trunk_fn=actor_trunk_fn,
-                                     critic_trunk_fn=critic_trunk_fn)
+                                     critic_trunk_fn=critic_trunk_fn, update=next_update)
                 t_after_update = time.monotonic()
                 steps += length * cfg.num_envs
-                update += 1
+                update = next_update
                 metrics.update(steps=steps, update=update, device=str(device), bf16=collector.bf16,
                                compiled=cfg.compile,
                                samples_per_second=length * cfg.num_envs / (t_after_update - started),
                                t_rollout=t_after_rollout - started,
                                t_update=t_after_update - t_after_rollout,
                                **collector.last_timings,
-                               reward_sum=rollout["rewards"].sum().item(), episodes=int(rollout["dones"].sum().item()),
+                               reward_sum=rollout["raw_rewards"].sum().item(),
+                               train_reward_sum=rollout["rewards"].sum().item(),
+                               rollout_charlie_hits=(
+                                   int(rollout["charlie_hits"].sum().item())
+                                   if rollout["charlie_telemetry_available"]
+                                   else None
+                               ),
+                               episodes=int(rollout["dones"].sum().item()),
                                privileged="priv" in rollout, shard=effective_shard,
                                scenario_weights={s.name: float(w) for s, w in zip(
                                    collector.specs, rollout["weights"][0].tolist())},
@@ -951,6 +1324,7 @@ def _train(cfg, pool):
                 if update % cfg.eval_every == 0 or steps >= cfg.total_steps:
                     t_eval0 = time.monotonic()
                     eval_dir = out / f"eval-{steps:09d}"
+                    pre_eval_suite = _eval_suite_signature(cfg, effective_shard)
                     report = evaluate_policy(
                         model, shard=effective_shard, episodes_per_scenario=cfg.eval_episodes, max_steps=cfg.eval_steps,
                         max_lanes=cfg.eval_max_lanes,
@@ -959,21 +1333,62 @@ def _train(cfg, pool):
                         checkpoint_step=steps,
                         label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options,
                         actor_fn=eval_actor_fn, cudagraphs=(eval_actor_fn is not None))
+                    post_eval_suite = _eval_suite_signature(cfg, effective_shard)
                     write_report(report, eval_dir / "report.json")
                     tables = format_behavior_runner_report(report)
                     (eval_dir / "behavior.txt").write_text(tables + "\n", encoding="utf-8")
                     print(tables, flush=True)
                     ov = report["overall"]
                     score = checkpoint_score(report)
-                    if best is None or score > best:
+                    eligible, zero_charlie_gate = is_promotion_eligible(
+                        report,
+                        real_lua=cfg.real_lua,
+                        require_zero_charlie=cfg.require_zero_charlie_best,
+                    )
+                    if pre_eval_suite != expected_eval_suite or post_eval_suite != expected_eval_suite:
+                        print(
+                            "[ppo] WARNING: validation suite assets mutated mid-run "
+                            "(pre/post eval suite signature differs from run startup); "
+                            "blocking best.pt promotion",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        eligible = False
+                    if eligible and (best is None or score > best):
                         best, improved = score, True
+                        best_verified_zero_charlie = bool(zero_charlie_gate and eligible)
+                        best_charlie_hits = None if ov.get("charlie_hits") is None else int(ov["charlie_hits"])
+                        best_truncated = None if ov.get("truncated") is None else int(ov["truncated"])
+                        best_eval_backend = report.get("backend")
+                        best_eval_suite = post_eval_suite
                     metrics.update(validation=ov, gates_passed=report["passed"], new_best=improved,
+                                   promotion_eligible=eligible, zero_charlie_gate=zero_charlie_gate,
                                    buried_verbs=report["buried_verbs"], spammed_verbs=report["spammed_verbs"],
                                    standoff=report["standoff"]["passed"],
                                    t_eval=time.monotonic() - t_eval0)
                     eval_report, eval_tables = report, tables
+                warmup = dict(
+                    critic_warmup_updates=cfg.critic_warmup_updates,
+                    actor_lr_ramp_updates=cfg.actor_lr_ramp_updates,
+                    completed_warmup_updates=min(update, cfg.critic_warmup_updates),
+                    completed_ramp_updates=min(
+                        max(0, update - cfg.critic_warmup_updates),
+                        cfg.actor_lr_ramp_updates,
+                    ),
+                    critic_warmup_active=bool(metrics["critic_warmup"]),
+                    actor_lr_scale=float(metrics["actor_lr_scale"]),
+                )
+                promotion_policy = dict(
+                    require_zero_charlie_best=zero_charlie_active,
+                    best_verified_zero_charlie=best_verified_zero_charlie,
+                    best_charlie_hits=best_charlie_hits,
+                    best_truncated=best_truncated,
+                    best_eval_backend=best_eval_backend,
+                    best_eval_suite=best_eval_suite,
+                )
                 state = dict(steps=steps, update=update, best_score=best, shard=effective_shard,
-                             curriculum=curriculum.state_dict(), seed=cfg.seed)
+                             curriculum=curriculum.state_dict(), seed=cfg.seed, warmup=warmup,
+                             promotion_policy=promotion_policy)
                 payload = dict(actor_opt=actor_opt, critic_opt=critic_opt, training_state=state)
                 save_checkpoint(out / "latest.pt", model, **payload)
                 if improved:
@@ -1018,9 +1433,30 @@ def main(argv=None):
     for name in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs", "num_minibatches",
                  "grad_accum_steps", "eval_every", "eval_episodes", "eval_steps", "seed"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults, name))
+    parser.add_argument(
+        "--critic-warmup-updates",
+        type=int,
+        default=None,
+        help="critic-only warmup updates (default: 0 for fresh runs, restored on --resume)",
+    )
+    parser.add_argument(
+        "--actor-lr-ramp-updates",
+        type=int,
+        default=None,
+        help="linear actor LR ramp updates after critic warmup (default: 0 for fresh runs, restored on --resume)",
+    )
     for name in ("gamma", "gae_lambda", "lr", "target_kl", "max_grad_norm", "clip_coef",
-                 "ent_verb", "ent_move", "ent_arg", "aux_coef"):
+                 "ent_verb", "ent_move", "ent_arg", "aux_coef", "charlie_penalty"):
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=getattr(defaults, name))
+    parser.add_argument(
+        "--require-zero-charlie-best",
+        action=argparse.BooleanOptionalAction,
+        default=defaults.require_zero_charlie_best,
+        help=(
+            "require health_pass, truncated == 0, and charlie_hits == 0 to promote best.pt "
+            "(default: True on real_lua; fails closed if telemetry is unavailable)"
+        ),
+    )
     for name in ("d_model", "n_layers", "n_heads", "gru_dim"):
         parser.add_argument("--" + name.replace("_", "-"), type=int, default=getattr(defaults.model, name))
     parser.add_argument("--aux-heads", action="store_true")

@@ -45,8 +45,8 @@ use crate::latency::{
 use crate::priv_obs::{fraction, PrivEntity, PrivGlobal, PRIV_DIM};
 use crate::zero_cheat::{
     encode_native_v1_into, ClientEntitySnap, ClientInvSlot, ClientPlayerSnap, ClientRecipeSnap,
-    ClientWorldEnv, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind, LocalObstacle,
-    NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
+    ClientWorldEnv, EntitySelectMeta, EquipSlotKind, FoodTypeKind, FuelTypeKind, InvSlotKind,
+    LocalObstacle, NativeActionMasks, PrimaryActionKind, TaskConditioning, TaskMode, ZeroCheatView,
     DEFAULT_ENTITY_OBS_RANGE, NATIVE_V1_FLAT_ID_DIM, NATIVE_V1_FLAT_MASK_DIM,
     NATIVE_V1_FLAT_OBS_DIM, NATIVE_V1_MAX_ENT_SLOTS, NATIVE_V1_MAX_INV_SLOTS,
     NATIVE_V1_MAX_REC_SLOTS,
@@ -190,10 +190,15 @@ struct AuthEntity {
     light_emitter: Option<LightEmitter>,
     /// Optional inventory item template recovered when picked up (`PICKUP`).
     pickup_item: Option<ClientInvSlot>,
+    /// Candidate selection metadata ONLY: client-replicated `"charge_barrier"` tag (never an actor feature).
+    is_charge_barrier: bool,
+    /// Candidate selection metadata ONLY: client-replicated `"_inventoryitem"` tag (never an actor feature).
+    has_inventoryitem_tag: bool,
 }
 
 impl AuthEntity {
     fn new(snap: ClientEntitySnap) -> Self {
+        let has_inventoryitem_tag = snap.is_inventoryitem;
         Self {
             snap,
             hp: None,
@@ -213,6 +218,8 @@ impl AuthEntity {
             player_dropped: false,
             light_emitter: None,
             pickup_item: None,
+            is_charge_barrier: false,
+            has_inventoryitem_tag,
         }
     }
 }
@@ -441,6 +448,8 @@ struct WorkerEnv {
     due_buf: Vec<QueuedRpc>,
     step_damage_acc: f32,
     last_step_damage: f32,
+    step_charlie_hits_acc: u32,
+    last_step_charlie_hits: u32,
 }
 
 impl WorkerEnv {
@@ -505,6 +514,8 @@ impl WorkerEnv {
             due_buf: Vec::new(),
             step_damage_acc: 0.0,
             last_step_damage: 0.0,
+            step_charlie_hits_acc: 0,
+            last_step_charlie_hits: 0,
         };
         env.reset(initial_seed);
         env
@@ -548,6 +559,8 @@ impl WorkerEnv {
         self.step_count = 0;
         self.step_damage_acc = 0.0;
         self.last_step_damage = 0.0;
+        self.step_charlie_hits_acc = 0;
+        self.last_step_charlie_hits = 0;
         self.player_vel = Vec3::ZERO;
         self.observed_darkness_ticks = 0;
         self.charlie_timer_ticks = 0;
@@ -1298,6 +1311,7 @@ impl WorkerEnv {
             self.charlie_timer_ticks = self.charlie_timer_ticks.saturating_add(1);
             if self.charlie_timer_ticks >= CHARLIE_DARK_STRIKE_TICKS {
                 self.charlie_timer_ticks = 0;
+                self.step_charlie_hits_acc = self.step_charlie_hits_acc.saturating_add(1);
                 self.auth_player.sanity = (self.auth_player.sanity - 20.0).max(0.0);
                 self.apply_damage_to_player(100.0, reward);
                 if !self.auth_player.alive {
@@ -1462,7 +1476,7 @@ impl WorkerEnv {
         // BEFORE truncating to 32 slots!
         let max_range_sq_f64 =
             f64::from(DEFAULT_ENTITY_OBS_RANGE) * f64::from(DEFAULT_ENTITY_OBS_RANGE);
-        let mut visible: Vec<(u8, f64, u32, ClientEntitySnap)> = Vec::new();
+        let mut visible: Vec<(u8, f64, u32, ClientEntitySnap, EntitySelectMeta)> = Vec::new();
         let mut local_obstacles: Vec<LocalObstacle> = Vec::new();
         let mut hazard_circles: Vec<(f32, f32, f32)> = Vec::new();
         for ae in &self.auth_entities {
@@ -1494,15 +1508,28 @@ impl WorkerEnv {
                 snap.primary_kind = PrimaryActionKind::None;
             }
             let tier = ZeroCheatView::entity_priority_tier(&snap);
-            visible.push((tier, dist_sq, snap.guid.0, snap));
+            let select_meta = EntitySelectMeta {
+                is_charge_barrier: ae.is_charge_barrier,
+                has_inventoryitem_tag: ae.has_inventoryitem_tag || snap.is_inventoryitem,
+            };
+            visible.push((tier, dist_sq, snap.guid.0, snap, select_meta));
         }
         visible.sort_by(|a, b| {
             a.0.cmp(&b.0)
                 .then_with(|| a.1.total_cmp(&b.1))
                 .then_with(|| a.2.cmp(&b.2))
         });
-        visible.truncate(NATIVE_V1_MAX_ENT_SLOTS);
-        let entities: Vec<ClientEntitySnap> = visible.into_iter().map(|(_, _, _, e)| e).collect();
+        let chosen = ZeroCheatView::select_entity_slots(&visible, |(_, _, _, snap, meta)| {
+            (snap, *meta)
+        });
+        let mut entities: Vec<ClientEntitySnap> = Vec::with_capacity(chosen.len());
+        let mut next_pick = chosen.into_iter().peekable();
+        for (idx, (_, _, _, snap, _)) in visible.into_iter().enumerate() {
+            if next_pick.peek() == Some(&idx) {
+                next_pick.next();
+                entities.push(snap);
+            }
+        }
 
         let clr8 = ZeroCheatView::compute_clr8(&self.map, ppos.x, ppos.z, &local_obstacles);
         let light8 = ZeroCheatView::compute_light8_for_player(&self.lights, &self.auth_player);
@@ -2305,6 +2332,7 @@ impl WorkerEnv {
 
         let mut reward = 0.0f32;
         self.step_damage_acc = 0.0;
+        self.step_charlie_hits_acc = 0;
         for _ in 0..self.ticks_per_step {
             self.due_buf.clear();
             self.rpc_queue.drain_due(self.tick, &mut self.due_buf);
@@ -2360,6 +2388,7 @@ impl WorkerEnv {
                 .filter(|e| e.is_mob)
                 .all(|e| e.hp.unwrap_or(0.0) <= 0.0);
         let step_dmg = self.step_damage_acc;
+        let step_charlie = self.step_charlie_hits_acc;
         let done =
             combat_victory || !self.auth_player.alive || self.step_count >= self.max_episode_steps;
         if done {
@@ -2374,6 +2403,7 @@ impl WorkerEnv {
             self.reset(next_seed);
         }
         self.last_step_damage = step_dmg;
+        self.last_step_charlie_hits = step_charlie;
         (reward, done)
     }
 
@@ -2473,6 +2503,7 @@ pub struct SimPool {
     mask_buf: Vec<u8>,
     priv_buf: Vec<f32>,
     step_damage_buf: Vec<f32>,
+    step_charlie_hits_buf: Vec<u32>,
 }
 
 impl SimPool {
@@ -2543,6 +2574,11 @@ impl SimPool {
             mask_buf,
             priv_buf: try_alloc_zeroed(priv_elems, 0.0f32, "priv_buf")?,
             step_damage_buf: try_alloc_zeroed(cfg.num_envs, 0.0f32, "step_damage_buf")?,
+            step_charlie_hits_buf: try_alloc_zeroed(
+                cfg.num_envs,
+                0u32,
+                "step_charlie_hits_buf",
+            )?,
             cfg,
             envs,
         };
@@ -2588,6 +2624,10 @@ impl SimPool {
 
     pub fn step_damage(&self) -> &[f32] {
         &self.step_damage_buf
+    }
+
+    pub fn step_charlie_hits(&self) -> &[u32] {
+        &self.step_charlie_hits_buf
     }
 
     pub fn obs_ptr(&self) -> *const f32 {
@@ -2654,8 +2694,9 @@ impl SimPool {
             .zip(self.id_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_ID_DIM))
             .zip(self.mask_buf.par_chunks_exact_mut(NATIVE_V1_FLAT_MASK_DIM))
             .zip(self.step_damage_buf.par_iter_mut())
+            .zip(self.step_charlie_hits_buf.par_iter_mut())
             .enumerate()
-            .for_each(|(i, ((((env, obs), ids), mask_row), dmg))| {
+            .for_each(|(i, (((((env, obs), ids), mask_row), dmg), ch))| {
                 let do_reset = mask.map(|m| m[i] != 0).unwrap_or(true);
                 if do_reset {
                     let s = seeds.map(|arr| arr[i]).unwrap_or_else(|| {
@@ -2666,6 +2707,7 @@ impl SimPool {
                     });
                     env.reset(s);
                     *dmg = 0.0;
+                    *ch = 0;
                     env.write_encoded(obs, ids, mask_row);
                 }
             });
@@ -2710,13 +2752,17 @@ impl SimPool {
             .zip(rewards_out.par_iter_mut())
             .zip(dones_out.par_iter_mut())
             .zip(self.step_damage_buf.par_iter_mut())
-            .for_each(|(((((((env, rpcs), obs), ids), mask_row), rew), done), dmg)| {
-                let (r, d) = env.step_with_rpcs(rpcs);
-                *rew = r;
-                *done = u8::from(d);
-                *dmg = env.last_step_damage;
-                env.write_encoded(obs, ids, mask_row);
-            });
+            .zip(self.step_charlie_hits_buf.par_iter_mut())
+            .for_each(
+                |((((((((env, rpcs), obs), ids), mask_row), rew), done), dmg), ch)| {
+                    let (r, d) = env.step_with_rpcs(rpcs);
+                    *rew = r;
+                    *done = u8::from(d);
+                    *dmg = env.last_step_damage;
+                    *ch = env.last_step_charlie_hits;
+                    env.write_encoded(obs, ids, mask_row);
+                },
+            );
         self.refresh_priv();
 
         Ok(())
@@ -2761,13 +2807,15 @@ impl SimPool {
             .zip(rewards_out.par_iter_mut())
             .zip(dones_out.par_iter_mut())
             .zip(self.step_damage_buf.par_iter_mut())
+            .zip(self.step_charlie_hits_buf.par_iter_mut())
             .for_each(
-                |((((((((idx, env), rpcs), obs), ids), mask_row), rew), done), dmg)| {
+                |(((((((((idx, env), rpcs), obs), ids), mask_row), rew), done), dmg), ch)| {
                     let seed = next_seeds.map(|s| s[idx]);
                     let (r, d) = env.step_with_rpcs_and_next_seed(rpcs, seed);
                     rew.write(r);
                     done.write(u8::from(d));
                     *dmg = env.last_step_damage;
+                    *ch = env.last_step_charlie_hits;
                     env.write_encoded(obs, ids, mask_row);
                 },
             );
@@ -2824,19 +2872,24 @@ impl SimPool {
             .zip(rewards_out.par_iter_mut())
             .zip(dones_out.par_iter_mut())
             .zip(self.step_damage_buf.par_iter_mut())
-            .for_each(|(((((((env, rpcs), obs), ids), mask_row), rew), done), dmg)| {
-                if let Some(rpcs) = rpcs {
-                    let (r, d) = env.step_with_rpcs(rpcs);
-                    rew.write(r);
-                    done.write(u8::from(d));
-                    *dmg = env.last_step_damage;
-                    env.write_encoded(obs, ids, mask_row);
-                } else {
-                    rew.write(0.0);
-                    done.write(0);
-                    *dmg = 0.0;
-                }
-            });
+            .zip(self.step_charlie_hits_buf.par_iter_mut())
+            .for_each(
+                |((((((((env, rpcs), obs), ids), mask_row), rew), done), dmg), ch)| {
+                    if let Some(rpcs) = rpcs {
+                        let (r, d) = env.step_with_rpcs(rpcs);
+                        rew.write(r);
+                        done.write(u8::from(d));
+                        *dmg = env.last_step_damage;
+                        *ch = env.last_step_charlie_hits;
+                        env.write_encoded(obs, ids, mask_row);
+                    } else {
+                        rew.write(0.0);
+                        done.write(0);
+                        *dmg = 0.0;
+                        *ch = 0;
+                    }
+                },
+            );
         self.refresh_priv();
 
         Ok(())
@@ -4269,6 +4322,139 @@ mod tests {
             (env.last_step_damage - expected).abs() < 1e-3,
             "expected {expected} (harmful eat + starvation), got {}",
             env.last_step_damage
+        );
+    }
+
+    #[test]
+    fn synthetic_charlie_hits_telemetry_and_reset_semantics() {
+        let mut pool = SimPool::new(SimPoolConfig {
+            num_envs: 2,
+            scenario: PoolScenario::AncientGuardian,
+            base_seed: 42,
+            ticks_per_step: 2,
+            max_episode_steps: 200,
+            latency: LatencyConfig::headless_zero(),
+        })
+        .unwrap();
+        assert_eq!(pool.step_charlie_hits(), &[0, 0]);
+
+        // Extinguish ground lantern on lane 0 so lane 0 is pitch dark while lane 1 stays lit.
+        for ae in &mut pool.envs[0].auth_entities {
+            if let Some(em) = ae.light_emitter.as_mut() {
+                em.enabled = false;
+            }
+            ae.snap.light_radius = 0.0;
+        }
+        // Push Charlie timer just below strike threshold on lane 0 (nonfatal first hit at 150 HP).
+        pool.envs[0].auth_player.in_light = false;
+        pool.envs[0].charlie_timer_ticks = CHARLIE_DARK_STRIKE_TICKS - 1;
+        let actions = [NativeAction::default(); 2];
+        let mut rewards = [0.0f32; 2];
+        let mut dones = [0u8; 2];
+        pool.step(&actions, &mut rewards, &mut dones).unwrap();
+        assert_eq!(dones, [0, 0]);
+        assert_eq!(pool.step_charlie_hits(), &[1, 0]);
+
+        // Inactive masked lane 0 MUST report 0; active lane 1 reports 0.
+        let mut r_uninit = [MaybeUninit::uninit(); 2];
+        let mut d_uninit = [MaybeUninit::uninit(); 2];
+        pool.step_masked_into_uninit(&actions, &[0, 1], &mut r_uninit, &mut d_uninit)
+            .unwrap();
+        assert_eq!(pool.step_charlie_hits(), &[0, 0]);
+
+        // Terminal Charlie strike on lane 0 (unarmored HP = 50 -> 100 damage kills Wilson) MUST
+        // preserve step_charlie_hits[0] == 1 through automatic reset!
+        pool.envs[0].auth_inv[1] = None;
+        pool.envs[0].auth_player.hp = 50.0;
+        pool.envs[0].auth_player.in_light = false;
+        pool.envs[0].charlie_timer_ticks = CHARLIE_DARK_STRIKE_TICKS - 1;
+        pool.step(&actions, &mut rewards, &mut dones).unwrap();
+        assert_eq!(dones[0], 1);
+        assert_eq!(pool.step_charlie_hits(), &[1, 0]);
+
+        // Partial reset of lane 1 leaves lane 0 untouched; partial reset of lane 0 clears lane 0.
+        pool.reset(Some(&[0, 1]), None).unwrap();
+        assert_eq!(pool.step_charlie_hits(), &[1, 0]);
+        pool.reset(Some(&[1, 0]), None).unwrap();
+        assert_eq!(pool.step_charlie_hits(), &[0, 0]);
+    }
+
+    #[test]
+    fn synthetic_pool_overflow_selector_retains_boss_and_charge_barriers() {
+        let mut env = WorkerEnv::new(
+            0,
+            PoolScenario::AncientGuardian,
+            7,
+            2,
+            200,
+            LatencyConfig::headless_zero(),
+        );
+        // Make ambient lit so all entities within 34u are visible.
+        env.ambient_rgb_override = Some([0.85, 0.85, 0.85]);
+        // Move minotaur farther (20u) than 35 closer landed rocks (1..8u).
+        let boss_guid = env
+            .auth_entities
+            .iter_mut()
+            .find(|e| e.snap.prefab == "minotaur")
+            .map(|e| {
+                e.snap.x = 20.0;
+                e.snap.z = 0.0;
+                e.snap.guid
+            })
+            .unwrap();
+        for i in 0..35u32 {
+            let mut rock = mk_entity_snap(
+                env.alloc_guid(),
+                "rocks",
+                1.0 + (i as f32) * 0.2,
+                0.5,
+                0.25,
+            );
+            rock.is_inventoryitem = true;
+            env.auth_entities.push(AuthEntity::new(rock));
+        }
+        for i in 0..4u32 {
+            let mut pillar = mk_entity_snap(
+                env.alloc_guid(),
+                "pillar_ruins",
+                12.0 + i as f32,
+                0.0,
+                2.35,
+            );
+            pillar.is_obstacle = true;
+            let mut ae = AuthEntity::new(pillar);
+            ae.is_charge_barrier = true;
+            env.auth_entities.push(ae);
+        }
+        for i in 0..6u32 {
+            let mut obs = mk_entity_snap(
+                env.alloc_guid(),
+                "ruins_cavein_obstacle",
+                9.0 + i as f32 * 0.5,
+                -1.0,
+                1.0,
+            );
+            obs.is_obstacle = true;
+            let mut ae = AuthEntity::new(obs);
+            ae.is_charge_barrier = true;
+            env.auth_entities.push(ae);
+        }
+        let view = env.project_live_view();
+        assert_eq!(view.entities.len(), NATIVE_V1_MAX_ENT_SLOTS);
+        assert!(view.entities.iter().any(|e| e.guid == boss_guid));
+        assert_eq!(
+            view.entities
+                .iter()
+                .filter(|e| e.prefab == "pillar_ruins")
+                .count(),
+            4
+        );
+        assert_eq!(
+            view.entities
+                .iter()
+                .filter(|e| e.prefab == "ruins_cavein_obstacle")
+                .count(),
+            4
         );
     }
 }

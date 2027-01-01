@@ -16,7 +16,7 @@
 //! - **ZERO** hardcoded food/item/mob whitelists — every inventory & entity property is derived
 //!   from DST engine components and public network tags.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use dst_core::{klei_hash, Guid, Vec3, PLAYER_REVEAL_RADIUS};
 use dst_world::{GroundCreep, LightWorld, MapExplorer, RoadManager, WorldMap};
@@ -902,6 +902,16 @@ pub struct NativeV1Encoded {
     pub masks: Vec<u8>,
 }
 
+/// Candidate selection metadata for [`ZeroCheatView::select_entity_slots`] (strictly client-replicated
+/// selection tags — NEVER actor tensor features!).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EntitySelectMeta {
+    /// Client-replicated `"charge_barrier"` tag (e.g. `pillar_ruins`, `ruins_cavein_obstacle`).
+    pub is_charge_barrier: bool,
+    /// Client-replicated `"_inventoryitem"` tag (true even for non-pickupable airborne falling debris).
+    pub has_inventoryitem_tag: bool,
+}
+
 #[inline]
 fn sanitize_f32(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
@@ -937,6 +947,438 @@ impl ZeroCheatView {
         } else {
             1
         }
+    }
+
+    /// Deterministic overflow-correction entity slot selector (`<= 32` slots, ZERO prefab whitelists).
+    ///
+    /// Expects `sorted_candidates` to already be ordered by each backend's exact
+    /// `(tier, dist_key, guid)` comparator, and `inspect(cand)` to return `(snap, EntitySelectMeta)`
+    /// containing strictly client-replicated candidate selection metadata (never actor tensor
+    /// features).
+    ///
+    /// - If `sorted_candidates.len() <= 32`, returns `0..len` (bit-identical to legacy).
+    /// - If no eligible outsider at index `>= 32` needs rescue (or no legal victim exists in `0..32`),
+    ///   returns `0..32` untouched (bit-identical to legacy).
+    /// - Otherwise applies the strict monotonic precedence hierarchy:
+    ///   1. **Protected baseline precedence:** `is_non_barrier_protected` entities in `0..32`
+    ///      (live designated targets, live epics, live combatants/hostiles/aggroed/monsters,
+    ///      active hazards/webs, active lights) are NEVER evicted.
+    ///   2. **Higher-priority rescue (`out_designated`, then `out_epic`):** Evicts baseline victims
+    ///      in strict order:
+    ///      - Pass 1: duplicate landed non-hazardous non-light pickupables (grouped by `prefab_hash`,
+    ///        retaining each prefab's nearest representative and evicting duplicates farthest-first).
+    ///      - Pass 2a: farthest remaining unique landed non-hazardous non-light pickupables.
+    ///      - Pass 2b: farthest unprotected Tier-1 decorative filler (excluding `_inventoryitem`-tagged
+    ///        airborne debris, walls/obstacles/structures/containers/lights/mobs/barriers).
+    ///      - Excess rebalanceable baseline `charge_barrier`s ONLY while total selected barriers
+    ///        exceed `CB_TOTAL_BUDGET` (`8`), popping from whichever barrier category currently exceeds
+    ///        its target/reservation (or farthest overall if both exceed, falling back to the farthest
+    ///        rebalanceable barrier if the over-target category contains only protected barriers) so
+    ///        total barriers drop toward `8` rather than starving a live designated target or live epic.
+    ///   3. **Active hazards (`out_hazard_only`):** Pass 1 duplicate landed pickups only (never evicts
+    ///      unique pickups, Tier-1 filler, or baseline barriers).
+    ///   4. **`charge_barrier` 4+4 rescue & rebalancing:**
+    ///      - **Net expansion ceiling (`CB_TOTAL_BUDGET = 8`):** Evicting Pass 1/Pass 2 pickups or
+    ///        fillers to add net new `charge_barrier` slots happens ONLY while `cur_est + cur_trans < 8`
+    ///        (`4` established `phys_radius >= 1.5` + `4` transient `phys_radius < 1.5`, unused capacity
+    ///        transferable between them up to `8` total).
+    ///      - **Legacy baseline preservation (`>= 8` baseline barriers):** Baseline `charge_barrier`
+    ///        entities above `8` are NEVER evicted merely to admit ordinary non-rescue outsiders
+    ///        (e.g., ferns). When baseline already has `>= 8` barriers and is imbalanced across
+    ///        established vs transient, deficit barrier outsiders swap 1-for-1 against farthest
+    ///        rebalanceable barriers in the overrepresented category (without ever dropping the
+    ///        overrepresented category below its target `trans_target`/`est_target`, and never
+    ///        increasing total barriers above `max(8, initial_barriers_after_higher_priority_rescues)`).
+    /// - Returns chosen candidate indices sorted strictly ascending so `(tier, dist_key, guid)` order
+    ///   and per-entity auxiliary metadata stay 1:1 aligned.
+    pub fn select_entity_slots<T>(
+        sorted_candidates: &[T],
+        mut inspect: impl FnMut(&T) -> (&ClientEntitySnap, EntitySelectMeta),
+    ) -> Vec<usize> {
+        const MAX_SLOTS: usize = NATIVE_V1_MAX_ENT_SLOTS;
+        const CB_TOTAL_BUDGET: usize = 8;
+        const CB_ESTABLISHED_RESERVE: usize = 4;
+        const CB_TRANSIENT_RESERVE: usize = 4;
+        const CB_ESTABLISHED_MIN_RADIUS: f32 = 1.5;
+
+        let n = sorted_candidates.len();
+        if n <= MAX_SLOTS {
+            return (0..n).collect();
+        }
+
+        let is_live_designated =
+            |s: &ClientEntitySnap| s.is_designated_target && !s.is_dead_or_corpse;
+        let is_live_epic = |s: &ClientEntitySnap| s.is_epic && !s.is_dead_or_corpse;
+        let is_non_barrier_protected = |s: &ClientEntitySnap| {
+            is_live_designated(s)
+                || is_live_epic(s)
+                || (!s.is_dead_or_corpse
+                    && (s.has_combat || s.is_hostile || s.is_aggroed || s.is_monster))
+                || s.is_hazard_or_web
+                || s.light_radius > 0.0
+        };
+        let is_protected = |s: &ClientEntitySnap, m: EntitySelectMeta| {
+            is_non_barrier_protected(s) || m.is_charge_barrier
+        };
+        let is_rebalanceable_barrier = |s: &ClientEntitySnap, m: EntitySelectMeta| {
+            m.is_charge_barrier && !is_non_barrier_protected(s)
+        };
+        let is_evictable_pickup = |s: &ClientEntitySnap, m: EntitySelectMeta| {
+            s.is_inventoryitem
+                && !s.is_hazard_or_web
+                && s.light_radius <= 0.0
+                && !s.is_designated_target
+                && !s.has_combat
+                && !m.is_charge_barrier
+                && !is_protected(s, m)
+        };
+        let is_tier1_filler = |s: &ClientEntitySnap, m: EntitySelectMeta| {
+            Self::entity_priority_tier(s) == 1
+                && !is_protected(s, m)
+                && !m.has_inventoryitem_tag
+                && !s.is_inventoryitem
+                && !s.is_obstacle
+                && !s.is_structure
+                && !s.is_container
+                && !s.has_combat
+                && !s.is_hostile
+                && !s.is_monster
+                && !s.is_epic
+                && !s.is_character_or_player
+        };
+        let compute_barrier_targets =
+            |cur_est: usize, cur_trans: usize, rem_est: usize, rem_trans: usize| {
+                let total_est = cur_est + rem_est;
+                let total_trans = cur_trans + rem_trans;
+                let base_est = total_est.min(CB_ESTABLISHED_RESERVE);
+                let base_trans = total_trans.min(CB_TRANSIENT_RESERVE);
+                let rem = CB_TOTAL_BUDGET.saturating_sub(base_est + base_trans);
+                let est_extra = (total_est - base_est).min(rem);
+                let trans_extra = (total_trans - base_trans).min(rem - est_extra);
+                (
+                    base_est + est_extra,
+                    base_trans + trans_extra,
+                    base_est,
+                    base_trans,
+                )
+            };
+
+        let meta: Vec<(&ClientEntitySnap, EntitySelectMeta)> =
+            sorted_candidates.iter().map(&mut inspect).collect();
+
+        let mut cur_est = 0usize;
+        let mut cur_trans = 0usize;
+        let mut base_est_rebal_asc: Vec<usize> = Vec::new();
+        let mut base_trans_rebal_asc: Vec<usize> = Vec::new();
+        for (idx, &(snap, m)) in meta[..MAX_SLOTS].iter().enumerate() {
+            if m.is_charge_barrier {
+                if snap.phys_radius >= CB_ESTABLISHED_MIN_RADIUS {
+                    cur_est += 1;
+                    if is_rebalanceable_barrier(snap, m) {
+                        base_est_rebal_asc.push(idx);
+                    }
+                } else {
+                    cur_trans += 1;
+                    if is_rebalanceable_barrier(snap, m) {
+                        base_trans_rebal_asc.push(idx);
+                    }
+                }
+            }
+        }
+
+        let mut out_designated: Vec<usize> = Vec::new();
+        let mut out_epic: Vec<usize> = Vec::new();
+        let mut out_hazard_only: Vec<usize> = Vec::new();
+        let mut out_cb_est: Vec<usize> = Vec::new();
+        let mut out_cb_trans: Vec<usize> = Vec::new();
+
+        for (idx, &(snap, m)) in meta.iter().enumerate().skip(MAX_SLOTS) {
+            if is_live_designated(snap) {
+                out_designated.push(idx);
+            } else if is_live_epic(snap) {
+                out_epic.push(idx);
+            } else if m.is_charge_barrier {
+                if snap.phys_radius >= CB_ESTABLISHED_MIN_RADIUS {
+                    out_cb_est.push(idx);
+                } else {
+                    out_cb_trans.push(idx);
+                }
+            } else if snap.is_hazard_or_web {
+                out_hazard_only.push(idx);
+            }
+        }
+
+        let (init_est_target, init_trans_target, init_base_est, init_base_trans) =
+            compute_barrier_targets(cur_est, cur_trans, out_cb_est.len(), out_cb_trans.len());
+        let needs_est = cur_est < init_est_target && !out_cb_est.is_empty();
+        let needs_trans = cur_trans < init_trans_target && !out_cb_trans.is_empty();
+        if out_designated.is_empty()
+            && out_epic.is_empty()
+            && out_hazard_only.is_empty()
+            && !needs_est
+            && !needs_trans
+        {
+            return (0..MAX_SLOTS).collect();
+        }
+
+        // Gather legal baseline victims from `0..32` in ascending index order so `.pop()` evicts
+        // farthest-first (highest index first).
+        let mut seen_prefabs: HashSet<u32> = HashSet::with_capacity(MAX_SLOTS);
+        let mut pass1_dup_asc: Vec<usize> = Vec::new();
+        let mut pass2_pickup_asc: Vec<usize> = Vec::new();
+        let mut pass2_filler_asc: Vec<usize> = Vec::new();
+
+        for (idx, &(snap, m)) in meta[..MAX_SLOTS].iter().enumerate() {
+            if is_evictable_pickup(snap, m) {
+                if seen_prefabs.insert(snap.prefab_hash) {
+                    pass2_pickup_asc.push(idx);
+                } else {
+                    pass1_dup_asc.push(idx);
+                }
+            } else if is_tier1_filler(snap, m) {
+                pass2_filler_asc.push(idx);
+            }
+        }
+
+        let has_rebal_victim =
+            (needs_est && cur_trans > init_base_trans && !base_trans_rebal_asc.is_empty())
+                || (needs_trans && cur_est > init_base_est && !base_est_rebal_asc.is_empty());
+        let has_excess_barrier_victim = (!out_designated.is_empty() || !out_epic.is_empty())
+            && cur_est + cur_trans > CB_TOTAL_BUDGET
+            && (!base_est_rebal_asc.is_empty() || !base_trans_rebal_asc.is_empty());
+        if pass1_dup_asc.is_empty()
+            && pass2_pickup_asc.is_empty()
+            && pass2_filler_asc.is_empty()
+            && !has_rebal_victim
+            && !has_excess_barrier_victim
+        {
+            return (0..MAX_SLOTS).collect();
+        }
+
+        let pop_excess_barrier = |cur_est: &mut usize,
+                                  cur_trans: &mut usize,
+                                  base_est_rebal_asc: &mut Vec<usize>,
+                                  base_trans_rebal_asc: &mut Vec<usize>|
+         -> Option<usize> {
+            if *cur_est + *cur_trans <= CB_TOTAL_BUDGET {
+                return None;
+            }
+            let (est_t, trans_t, _, _) =
+                compute_barrier_targets(*cur_est, *cur_trans, out_cb_est.len(), out_cb_trans.len());
+            let est_over = *cur_est > est_t && !base_est_rebal_asc.is_empty();
+            let trans_over = *cur_trans > trans_t && !base_trans_rebal_asc.is_empty();
+            let pop_est = match (est_over, trans_over) {
+                (true, true) => {
+                    base_est_rebal_asc.last().copied() >= base_trans_rebal_asc.last().copied()
+                }
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => match (base_est_rebal_asc.last(), base_trans_rebal_asc.last()) {
+                    (Some(&e), Some(&t)) => e >= t,
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => return None,
+                },
+            };
+            if pop_est {
+                let v = base_est_rebal_asc.pop()?;
+                *cur_est -= 1;
+                Some(v)
+            } else {
+                let v = base_trans_rebal_asc.pop()?;
+                *cur_trans -= 1;
+                Some(v)
+            }
+        };
+
+        let mut evicted = [false; MAX_SLOTS];
+        let mut chosen_outsiders: Vec<usize> = Vec::new();
+
+        // 1. Live designated targets (Pass 1 -> Pass 2 pickup -> Pass 2 filler -> excess >8 barrier).
+        for idx in out_designated {
+            let Some(v) = pass1_dup_asc
+                .pop()
+                .or_else(|| pass2_pickup_asc.pop())
+                .or_else(|| pass2_filler_asc.pop())
+                .or_else(|| {
+                    pop_excess_barrier(
+                        &mut cur_est,
+                        &mut cur_trans,
+                        &mut base_est_rebal_asc,
+                        &mut base_trans_rebal_asc,
+                    )
+                })
+            else {
+                break;
+            };
+            debug_assert!(!evicted[v]);
+            evicted[v] = true;
+            chosen_outsiders.push(idx);
+            let (snap, m) = meta[idx];
+            if m.is_charge_barrier {
+                if snap.phys_radius >= CB_ESTABLISHED_MIN_RADIUS {
+                    cur_est += 1;
+                } else {
+                    cur_trans += 1;
+                }
+            }
+        }
+
+        // 2. Live epics (Pass 1 -> Pass 2 pickup -> Pass 2 filler -> excess >8 barrier).
+        for idx in out_epic {
+            let Some(v) = pass1_dup_asc
+                .pop()
+                .or_else(|| pass2_pickup_asc.pop())
+                .or_else(|| pass2_filler_asc.pop())
+                .or_else(|| {
+                    pop_excess_barrier(
+                        &mut cur_est,
+                        &mut cur_trans,
+                        &mut base_est_rebal_asc,
+                        &mut base_trans_rebal_asc,
+                    )
+                })
+            else {
+                break;
+            };
+            debug_assert!(!evicted[v]);
+            evicted[v] = true;
+            chosen_outsiders.push(idx);
+            let (snap, m) = meta[idx];
+            if m.is_charge_barrier {
+                if snap.phys_radius >= CB_ESTABLISHED_MIN_RADIUS {
+                    cur_est += 1;
+                } else {
+                    cur_trans += 1;
+                }
+            }
+        }
+
+        // 3. Active hazards (Pass 1 duplicate landed pickups only — never evicts unique items/filler).
+        for idx in out_hazard_only {
+            let Some(v) = pass1_dup_asc.pop() else {
+                break;
+            };
+            debug_assert!(!evicted[v]);
+            evicted[v] = true;
+            chosen_outsiders.push(idx);
+        }
+
+        // 4. Native `charge_barrier` 4+4 reservation & rebalancing (up to 8 total: 4 established +
+        //    4 transient, unused capacity transferable between them up to 8 total; imbalanced
+        //    baseline prefixes swap farthest overrepresented barriers without ever dropping
+        //    either category below its target).
+        let (est_target, trans_target, base_est, base_trans) =
+            compute_barrier_targets(cur_est, cur_trans, out_cb_est.len(), out_cb_trans.len());
+        let mut ei = 0usize;
+        let mut ti = 0usize;
+        loop {
+            let need_est_res = cur_est < base_est && ei < out_cb_est.len();
+            let need_trans_res = cur_trans < base_trans && ti < out_cb_trans.len();
+            let pick_est = match (need_est_res, need_trans_res) {
+                (true, true) => {
+                    cur_est < cur_trans
+                        || (cur_est == cur_trans && out_cb_est[ei] < out_cb_trans[ti])
+                }
+                (true, false) => true,
+                (false, true) => false,
+                (false, false) => {
+                    let need_est_extra = cur_est < est_target && ei < out_cb_est.len();
+                    let need_trans_extra = cur_trans < trans_target && ti < out_cb_trans.len();
+                    match (need_est_extra, need_trans_extra) {
+                        (true, true) => out_cb_est[ei] < out_cb_trans[ti],
+                        (true, false) => true,
+                        (false, true) => false,
+                        (false, false) => break,
+                    }
+                }
+            };
+
+            let idx = if pick_est {
+                let id = out_cb_est[ei];
+                ei += 1;
+                id
+            } else {
+                let id = out_cb_trans[ti];
+                ti += 1;
+                id
+            };
+
+            let mut rescued = false;
+            if cur_est + cur_trans < CB_TOTAL_BUDGET {
+                if let Some(v) = pass1_dup_asc
+                    .pop()
+                    .or_else(|| pass2_pickup_asc.pop())
+                    .or_else(|| pass2_filler_asc.pop())
+                {
+                    debug_assert!(!evicted[v]);
+                    evicted[v] = true;
+                    chosen_outsiders.push(idx);
+                    if pick_est {
+                        cur_est += 1;
+                    } else {
+                        cur_trans += 1;
+                    }
+                    rescued = true;
+                }
+            }
+            if !rescued {
+                let swapped = if pick_est {
+                    let floor = if cur_est + cur_trans >= CB_TOTAL_BUDGET {
+                        trans_target
+                    } else {
+                        base_trans
+                    };
+                    if cur_trans > floor {
+                        base_trans_rebal_asc.pop().map(|v| (v, true))
+                    } else {
+                        None
+                    }
+                } else {
+                    let floor = if cur_est + cur_trans >= CB_TOTAL_BUDGET {
+                        est_target
+                    } else {
+                        base_est
+                    };
+                    if cur_est > floor {
+                        base_est_rebal_asc.pop().map(|v| (v, false))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((v, evicted_trans)) = swapped {
+                    debug_assert!(!evicted[v]);
+                    evicted[v] = true;
+                    chosen_outsiders.push(idx);
+                    if evicted_trans {
+                        cur_trans -= 1;
+                        cur_est += 1;
+                    } else {
+                        cur_est -= 1;
+                        cur_trans += 1;
+                    }
+                } else if pick_est {
+                    ei = out_cb_est.len();
+                } else {
+                    ti = out_cb_trans.len();
+                }
+            }
+        }
+
+        if chosen_outsiders.is_empty() {
+            return (0..MAX_SLOTS).collect();
+        }
+
+        let mut selected: Vec<usize> = Vec::with_capacity(MAX_SLOTS);
+        for (idx, &was_evicted) in evicted.iter().enumerate() {
+            if !was_evicted {
+                selected.push(idx);
+            }
+        }
+        selected.extend(chosen_outsiders);
+        selected.sort_unstable();
+        debug_assert_eq!(selected.len(), MAX_SLOTS);
+        selected
     }
 
     /// Computes strict client-equivalent `CanEntitySeePoint` visibility (`F-004`, `F-024`) without
@@ -3164,5 +3606,879 @@ mod tests {
         stowed.masks.inv_use_actions[3] = Some("TOSS".to_owned());
         stowed.masks.recompute_verb_mask();
         assert!(validate_native_masks(&stowed).is_err());
+    }
+
+    fn mk_landed_pickup(
+        guid: u32,
+        prefab: &str,
+        x: f32,
+    ) -> (u8, u64, Guid, ClientEntitySnap, EntitySelectMeta) {
+        let snap = ClientEntitySnap {
+            guid: Guid(guid),
+            prefab: prefab.to_owned(),
+            prefab_hash: klei_hash(prefab),
+            x,
+            z: 0.0,
+            phys_radius: 0.25,
+            is_inventoryitem: true,
+            ..ClientEntitySnap::default()
+        };
+        let tier = ZeroCheatView::entity_priority_tier(&snap);
+        (
+            tier,
+            f64::from(x).to_bits(),
+            Guid(guid),
+            snap,
+            EntitySelectMeta {
+                is_charge_barrier: false,
+                has_inventoryitem_tag: true,
+            },
+        )
+    }
+
+    fn mk_barrier(
+        guid: u32,
+        prefab: &str,
+        x: f32,
+        phys_radius: f32,
+    ) -> (u8, u64, Guid, ClientEntitySnap, EntitySelectMeta) {
+        let snap = ClientEntitySnap {
+            guid: Guid(guid),
+            prefab: prefab.to_owned(),
+            prefab_hash: klei_hash(prefab),
+            x,
+            z: 0.0,
+            phys_radius,
+            is_obstacle: true,
+            ..ClientEntitySnap::default()
+        };
+        let tier = ZeroCheatView::entity_priority_tier(&snap);
+        (
+            tier,
+            f64::from(x).to_bits(),
+            Guid(guid),
+            snap,
+            EntitySelectMeta {
+                is_charge_barrier: true,
+                has_inventoryitem_tag: false,
+            },
+        )
+    }
+
+    fn mk_boss(guid: u32, x: f32) -> (u8, u64, Guid, ClientEntitySnap, EntitySelectMeta) {
+        let snap = ClientEntitySnap {
+            guid: Guid(guid),
+            prefab: "minotaur".to_owned(),
+            prefab_hash: klei_hash("minotaur"),
+            x,
+            z: 0.0,
+            phys_radius: 1.75,
+            has_combat: true,
+            is_hostile: true,
+            is_aggroed: true,
+            is_monster: true,
+            is_epic: true,
+            ..ClientEntitySnap::default()
+        };
+        let tier = ZeroCheatView::entity_priority_tier(&snap);
+        (
+            tier,
+            f64::from(x).to_bits(),
+            Guid(guid),
+            snap,
+            EntitySelectMeta::default(),
+        )
+    }
+
+    fn sort_cands(cands: &mut [(u8, u64, Guid, ClientEntitySnap, EntitySelectMeta)]) {
+        cands.sort_unstable_by_key(|(tier, d, g, _, _)| (*tier, *d, g.0));
+    }
+
+    #[test]
+    fn overflow_selector_legacy_equality_when_le_32_or_no_outsiders() {
+        let mut small: Vec<_> = (0..20)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        sort_cands(&mut small);
+        assert_eq!(
+            ZeroCheatView::select_entity_slots(&small, |c| (&c.3, c.4)),
+            (0..20).collect::<Vec<_>>()
+        );
+
+        // > 32 landed rocks with NO high-priority outsiders -> bit-identical 0..32!
+        let mut rocks_only: Vec<_> = (0..45)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        sort_cands(&mut rocks_only);
+        assert_eq!(
+            ZeroCheatView::select_entity_slots(&rocks_only, |c| (&c.3, c.4)),
+            (0..32).collect::<Vec<_>>()
+        );
+
+        // Dead epic & dead designated target outsiders do NOT trigger eviction -> 0..32!
+        let mut dead_boss = mk_boss(900, 33.5);
+        dead_boss.3.is_dead_or_corpse = true;
+        dead_boss.3.is_designated_target = true;
+        rocks_only.push(dead_boss);
+        sort_cands(&mut rocks_only);
+        assert_eq!(
+            ZeroCheatView::select_entity_slots(&rocks_only, |c| (&c.3, c.4)),
+            (0..32).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn overflow_selector_32_landed_rocks_plus_eligible_boss() {
+        let mut cands: Vec<_> = (0..32)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        cands.push(mk_boss(999, 33.0));
+        sort_cands(&mut cands);
+        let chosen = ZeroCheatView::select_entity_slots(&cands, |c| (&c.3, c.4));
+        assert_eq!(chosen.len(), 32);
+        // Farthest duplicate rock (idx 31) evicted; boss (idx 32) appended in ascending order.
+        let mut expected: Vec<usize> = (0..31).collect();
+        expected.push(32);
+        assert_eq!(chosen, expected);
+        assert_eq!(cands[chosen[31]].2, Guid(999));
+    }
+
+    #[test]
+    fn overflow_selector_32_rocks_boss_4_pillars_8_obstacles_ascending_order() {
+        let mut cands: Vec<_> = (0..32)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        cands.push(mk_boss(999, 33.0));
+        // 4 established pillars (radius 2.35 >= 1.5) at distances 10, 14, 18, 22
+        for (k, d) in [10.0, 14.0, 18.0, 22.0].into_iter().enumerate() {
+            cands.push(mk_barrier(200 + k as u32, "pillar_ruins", d, 2.35));
+        }
+        // 8 transient obstacles (radius 1.0 < 1.5) interleaved at 5, 6, 7, 8, 9, 11, 12, 13
+        for (k, d) in [5.0, 6.0, 7.0, 8.0, 9.0, 11.0, 12.0, 13.0]
+            .into_iter()
+            .enumerate()
+        {
+            cands.push(mk_barrier(300 + k as u32, "ruins_cavein_obstacle", d, 1.0));
+        }
+        sort_cands(&mut cands);
+        let chosen = ZeroCheatView::select_entity_slots(&cands, |c| (&c.3, c.4));
+        assert_eq!(chosen.len(), 32);
+        assert!(chosen.windows(2).all(|w| w[0] < w[1]), "must stay strictly ascending");
+
+        let selected: Vec<_> = chosen.iter().map(|&i| &cands[i]).collect();
+        assert!(selected.iter().any(|c| c.2 == Guid(999)), "boss retained");
+        let pillars: Vec<u32> = selected
+            .iter()
+            .filter(|c| c.3.prefab == "pillar_ruins")
+            .map(|c| c.2 .0)
+            .collect();
+        let obs: Vec<u32> = selected
+            .iter()
+            .filter(|c| c.3.prefab == "ruins_cavein_obstacle")
+            .map(|c| c.2 .0)
+            .collect();
+        assert_eq!(pillars, vec![200, 201, 202, 203], "all 4 pillars retained in ascending order");
+        assert_eq!(obs, vec![300, 301, 302, 303], "4 closest obstacles retained in ascending order");
+        // Verify Tier-1 barriers appear in strictly ascending distance order (5,6,7,8,10,14,18,22).
+        let barrier_dists: Vec<f32> = selected
+            .iter()
+            .filter(|c| c.4.is_charge_barrier)
+            .map(|c| c.3.x)
+            .collect();
+        assert_eq!(barrier_dists, vec![5.0, 6.0, 7.0, 8.0, 10.0, 14.0, 18.0, 22.0]);
+    }
+
+    #[test]
+    fn overflow_selector_charge_barrier_transferable_budget() {
+        // Case 1: 2 pillars + 8 obstacles -> 2 pillars + 6 closest obstacles = 8 total.
+        let mut cands: Vec<_> = (0..32)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        for (k, d) in [10.0, 20.0].into_iter().enumerate() {
+            cands.push(mk_barrier(200 + k as u32, "pillar_ruins", d, 2.35));
+        }
+        for (k, d) in [3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 15.0, 25.0]
+            .into_iter()
+            .enumerate()
+        {
+            cands.push(mk_barrier(300 + k as u32, "ruins_cavein_obstacle", d, 1.0));
+        }
+        sort_cands(&mut cands);
+        let chosen = ZeroCheatView::select_entity_slots(&cands, |c| (&c.3, c.4));
+        let pillars = chosen.iter().filter(|&&i| cands[i].3.prefab == "pillar_ruins").count();
+        let obstacles: Vec<u32> = chosen
+            .iter()
+            .filter(|&&i| cands[i].3.prefab == "ruins_cavein_obstacle")
+            .map(|&i| cands[i].2 .0)
+            .collect();
+        assert_eq!(pillars, 2);
+        assert_eq!(obstacles, vec![300, 301, 302, 303, 304, 305]);
+
+        // Case 2: 6 pillars + 1 obstacle -> 6 pillars + 1 obstacle = 7 total.
+        let mut cands2: Vec<_> = (0..32)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        for k in 0..6u32 {
+            cands2.push(mk_barrier(200 + k, "pillar_ruins", 5.0 + k as f32, 2.35));
+        }
+        cands2.push(mk_barrier(300, "ruins_cavein_obstacle", 12.0, 1.0));
+        sort_cands(&mut cands2);
+        let chosen2 = ZeroCheatView::select_entity_slots(&cands2, |c| (&c.3, c.4));
+        assert_eq!(
+            chosen2.iter().filter(|&&i| cands2[i].4.is_charge_barrier).count(),
+            7,
+            "unused transient capacity must transfer to established pillars"
+        );
+    }
+
+    #[test]
+    fn overflow_selector_imbalanced_prefix_barrier_rebalancing_and_hazard_budget() {
+        // (a) 8 transient barriers in legacy prefix + 4 outsider pillars (even with 24 protected walls!)
+        //     -> 4 nearest transient + 4 outsider pillars selected in strictly ascending sort order.
+        let mut cands_a: Vec<_> = (0..24)
+            .map(|i| {
+                let s = ClientEntitySnap {
+                    guid: Guid(100 + i),
+                    prefab: "wall_ruins".to_owned(),
+                    prefab_hash: klei_hash("wall_ruins"),
+                    x: 1.0 + i as f32,
+                    is_obstacle: true,
+                    is_structure: true,
+                    ..ClientEntitySnap::default()
+                };
+                (1u8, f64::from(s.x).to_bits(), Guid(100 + i), s, EntitySelectMeta::default())
+            })
+            .collect();
+        for k in 0..8u32 {
+            cands_a.push(mk_barrier(
+                300 + k,
+                "ruins_cavein_obstacle",
+                25.0 + k as f32,
+                1.0,
+            ));
+        }
+        for k in 0..4u32 {
+            cands_a.push(mk_barrier(200 + k, "pillar_ruins", 34.0 + k as f32, 2.35));
+        }
+        sort_cands(&mut cands_a);
+        let chosen_a = ZeroCheatView::select_entity_slots(&cands_a, |c| (&c.3, c.4));
+        assert_eq!(chosen_a.len(), 32);
+        assert!(chosen_a.windows(2).all(|w| w[0] < w[1]));
+        let pillars_a: Vec<u32> = chosen_a
+            .iter()
+            .filter(|&&i| cands_a[i].3.prefab == "pillar_ruins")
+            .map(|&i| cands_a[i].2 .0)
+            .collect();
+        let trans_a: Vec<u32> = chosen_a
+            .iter()
+            .filter(|&&i| cands_a[i].3.prefab == "ruins_cavein_obstacle")
+            .map(|&i| cands_a[i].2 .0)
+            .collect();
+        assert_eq!(pillars_a, vec![200, 201, 202, 203]);
+        assert_eq!(trans_a, vec![300, 301, 302, 303]);
+
+        // (b) 7 transient barriers in legacy prefix + 4 outsider pillars (with 25 landed rocks)
+        //     -> 4 pillars + 4 nearest transient selected in strictly ascending sort order.
+        let mut cands_b: Vec<_> = (0..25)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        for k in 0..7u32 {
+            cands_b.push(mk_barrier(
+                300 + k,
+                "ruins_cavein_obstacle",
+                5.0 + k as f32,
+                1.0,
+            ));
+        }
+        for k in 0..4u32 {
+            cands_b.push(mk_barrier(200 + k, "pillar_ruins", 20.0 + k as f32, 2.35));
+        }
+        sort_cands(&mut cands_b);
+        let chosen_b = ZeroCheatView::select_entity_slots(&cands_b, |c| (&c.3, c.4));
+        assert_eq!(chosen_b.len(), 32);
+        assert!(chosen_b.windows(2).all(|w| w[0] < w[1]));
+        let pillars_b: Vec<u32> = chosen_b
+            .iter()
+            .filter(|&&i| cands_b[i].3.prefab == "pillar_ruins")
+            .map(|&i| cands_b[i].2 .0)
+            .collect();
+        let trans_b: Vec<u32> = chosen_b
+            .iter()
+            .filter(|&&i| cands_b[i].3.prefab == "ruins_cavein_obstacle")
+            .map(|&i| cands_b[i].2 .0)
+            .collect();
+        assert_eq!(pillars_b, vec![200, 201, 202, 203]);
+        assert_eq!(trans_b, vec![300, 301, 302, 303]);
+
+        // (c) 6 established pillars in legacy prefix + 4 outsider transient (with 26 landed rocks)
+        //     -> 4 nearest established pillars + 4 outsider transient selected in ascending order.
+        let mut cands_c: Vec<_> = (0..26)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        for k in 0..6u32 {
+            cands_c.push(mk_barrier(200 + k, "pillar_ruins", 5.0 + k as f32, 2.35));
+        }
+        for k in 0..4u32 {
+            cands_c.push(mk_barrier(
+                300 + k,
+                "ruins_cavein_obstacle",
+                20.0 + k as f32,
+                1.0,
+            ));
+        }
+        sort_cands(&mut cands_c);
+        let chosen_c = ZeroCheatView::select_entity_slots(&cands_c, |c| (&c.3, c.4));
+        assert_eq!(chosen_c.len(), 32);
+        assert!(chosen_c.windows(2).all(|w| w[0] < w[1]));
+        let pillars_c: Vec<u32> = chosen_c
+            .iter()
+            .filter(|&&i| cands_c[i].3.prefab == "pillar_ruins")
+            .map(|&i| cands_c[i].2 .0)
+            .collect();
+        let trans_c: Vec<u32> = chosen_c
+            .iter()
+            .filter(|&&i| cands_c[i].3.prefab == "ruins_cavein_obstacle")
+            .map(|&i| cands_c[i].2 .0)
+            .collect();
+        assert_eq!(pillars_c, vec![200, 201, 202, 203]);
+        assert_eq!(trans_c, vec![300, 301, 302, 303]);
+
+        // (d) Hazard-classified charge_barrier outsider (actually sorted at index >= 32)
+        //     counts cleanly against the 8-barrier budget and must NEVER be admitted beyond 8
+        //     even when abundant Pass 1 duplicate landed pickups exist in 0..32.
+        let mut cands_d: Vec<_> = (0..24)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        for k in 0..4u32 {
+            let mut b = mk_barrier(200 + k, "pillar_ruins", 25.0 + k as f32, 2.35);
+            b.3.light_radius = 1.0; // Tier 0 so all 32 baseline slots precede the outsider
+            b.0 = ZeroCheatView::entity_priority_tier(&b.3);
+            cands_d.push(b);
+        }
+        for k in 0..4u32 {
+            let mut b = mk_barrier(300 + k, "ruins_cavein_obstacle", 29.0 + k as f32, 1.0);
+            b.3.light_radius = 1.0;
+            b.0 = ZeroCheatView::entity_priority_tier(&b.3);
+            cands_d.push(b);
+        }
+        let mut hazard_barrier = mk_barrier(304, "ruins_cavein_obstacle", 33.0, 1.0);
+        hazard_barrier.3.is_hazard_or_web = true;
+        hazard_barrier.0 = ZeroCheatView::entity_priority_tier(&hazard_barrier.3);
+        cands_d.push(hazard_barrier);
+        sort_cands(&mut cands_d);
+        let hazard_barrier_sorted_idx = cands_d
+            .iter()
+            .position(|c| c.2 == Guid(304))
+            .expect("9th hazard-classified barrier must exist");
+        assert!(
+            hazard_barrier_sorted_idx >= 32,
+            "9th hazard-classified barrier must actually sort as an outsider (got idx {hazard_barrier_sorted_idx})"
+        );
+        let chosen_d = ZeroCheatView::select_entity_slots(&cands_d, |c| (&c.3, c.4));
+        assert_eq!(chosen_d.len(), 32);
+        let total_barriers_d = chosen_d
+            .iter()
+            .filter(|&&i| cands_d[i].4.is_charge_barrier)
+            .count();
+        assert_eq!(
+            total_barriers_d, 8,
+            "hazard-classified barrier outsider must respect 8-barrier budget"
+        );
+        assert!(
+            !chosen_d.contains(&hazard_barrier_sorted_idx),
+            "9th hazard-classified barrier outsider must NOT be admitted beyond 8-barrier budget"
+        );
+    }
+
+    #[test]
+    fn overflow_selector_9_transient_baseline_preserves_legacy_barriers_and_rejects_fern() {
+        // Codex counterexample: 23 landed pickups + 9 transient barriers in baseline (0..32),
+        // 4 established pillars + 1 ordinary fern in outsiders (>= 32).
+        // Must swap 4 farthest transient barriers 1-for-1 for the 4 pillars -> 4 established +
+        // 5 nearest transient = 9 barriers, keep all 23 pickups intact, and NEVER evict a
+        // baseline barrier merely to admit the ordinary fern.
+        let mut cands: Vec<_> = (0..23)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32))
+            .collect();
+        for k in 0..9u32 {
+            cands.push(mk_barrier(
+                300 + k,
+                "ruins_cavein_obstacle",
+                24.0 + k as f32,
+                1.0,
+            ));
+        }
+        for k in 0..4u32 {
+            cands.push(mk_barrier(200 + k, "pillar_ruins", 33.0 + k as f32, 2.35));
+        }
+        let fern_snap = ClientEntitySnap {
+            guid: Guid(777),
+            prefab: "cave_fern".to_owned(),
+            prefab_hash: klei_hash("cave_fern"),
+            x: 37.0,
+            is_pickable: true,
+            ..ClientEntitySnap::default()
+        };
+        cands.push((
+            ZeroCheatView::entity_priority_tier(&fern_snap),
+            37.0f64.to_bits(),
+            Guid(777),
+            fern_snap,
+            EntitySelectMeta::default(),
+        ));
+        sort_cands(&mut cands);
+        assert_eq!(cands[36].2, Guid(777));
+
+        let chosen = ZeroCheatView::select_entity_slots(&cands, |c| (&c.3, c.4));
+        assert_eq!(chosen.len(), 32);
+        assert!(chosen.windows(2).all(|w| w[0] < w[1]));
+
+        let guids: HashSet<u32> = chosen.iter().map(|&i| cands[i].2 .0).collect();
+        for i in 0..23u32 {
+            assert!(guids.contains(&(100 + i)), "pickup {} must remain intact", 100 + i);
+        }
+        let pillars: Vec<u32> = chosen
+            .iter()
+            .filter(|&&i| cands[i].3.prefab == "pillar_ruins")
+            .map(|&i| cands[i].2 .0)
+            .collect();
+        let trans: Vec<u32> = chosen
+            .iter()
+            .filter(|&&i| cands[i].3.prefab == "ruins_cavein_obstacle")
+            .map(|&i| cands[i].2 .0)
+            .collect();
+        assert_eq!(pillars, vec![200, 201, 202, 203], "all 4 established pillars admitted via 1:1 swap");
+        assert_eq!(trans, vec![300, 301, 302, 303, 304], "5 nearest transient barriers preserved");
+        assert_eq!(pillars.len() + trans.len(), 9, "total barrier count stays at legacy 9");
+        assert!(!guids.contains(&777), "ordinary fern must NOT be admitted");
+    }
+
+    #[test]
+    fn overflow_selector_excess_baseline_barriers_yield_to_live_designated_and_epic() {
+        let mk_protected_wall = |guid: u32, x: f32| {
+            let snap = ClientEntitySnap {
+                guid: Guid(guid),
+                prefab: "wall_ruins".to_owned(),
+                prefab_hash: klei_hash("wall_ruins"),
+                x,
+                is_obstacle: true,
+                is_structure: true,
+                light_radius: 1.0, // Tier 0 & is_non_barrier_protected
+                ..ClientEntitySnap::default()
+            };
+            (
+                ZeroCheatView::entity_priority_tier(&snap),
+                f64::from(x).to_bits(),
+                Guid(guid),
+                snap,
+                EntitySelectMeta::default(),
+            )
+        };
+        // Unprotected (rebalanceable) Tier-0 charge_barrier so it sorts inside 0..32 ahead of a
+        // farther Tier-0 live designated target / live epic outsider, with zero pickups/fillers.
+        let mk_tier0_unprotected_barrier = |guid: u32, prefab: &str, x: f32, phys_radius: f32| {
+            let mut b = mk_barrier(guid, prefab, x, phys_radius);
+            b.3.is_cooker_or_fire = true; // Tier 0, NOT is_non_barrier_protected, NOT pickup/filler
+            b.0 = ZeroCheatView::entity_priority_tier(&b.3);
+            b
+        };
+
+        // Case A & Case B: 23 protected walls + 9 unprotected transient barriers in baseline
+        // (0 pickups/fillers) + 1 live designated target OR 1 live epic outsider at idx 32 ->
+        // outsider IS rescued by evicting farthest 9th transient barrier (guid 308), dropping 9 -> 8.
+        for is_designated in [true, false] {
+            let mut cands: Vec<_> = (0..23)
+                .map(|i| mk_protected_wall(100 + i, 1.0 + i as f32))
+                .collect();
+            for k in 0..9u32 {
+                cands.push(mk_tier0_unprotected_barrier(
+                    300 + k,
+                    "ruins_cavein_obstacle",
+                    24.0 + k as f32,
+                    1.0,
+                ));
+            }
+            let outsider = if is_designated {
+                let snap = ClientEntitySnap {
+                    guid: Guid(999),
+                    prefab: "rook_nightmare".to_owned(),
+                    prefab_hash: klei_hash("rook_nightmare"),
+                    x: 33.0,
+                    has_combat: true,
+                    is_hostile: true,
+                    is_designated_target: true,
+                    ..ClientEntitySnap::default()
+                };
+                (
+                    ZeroCheatView::entity_priority_tier(&snap),
+                    33.0f64.to_bits(),
+                    Guid(999),
+                    snap,
+                    EntitySelectMeta::default(),
+                )
+            } else {
+                mk_boss(999, 33.0)
+            };
+            cands.push(outsider);
+            sort_cands(&mut cands);
+            let out_idx = cands.iter().position(|c| c.2 == Guid(999)).unwrap();
+            assert_eq!(out_idx, 32, "target/epic must sort as outsider at index 32");
+
+            let chosen = ZeroCheatView::select_entity_slots(&cands, |c| (&c.3, c.4));
+            assert_eq!(chosen.len(), 32);
+            assert!(chosen.windows(2).all(|w| w[0] < w[1]));
+
+            let guids: HashSet<u32> = chosen.iter().map(|&i| cands[i].2 .0).collect();
+            assert!(
+                guids.contains(&999),
+                "live {} outsider must be rescued via excess 9th barrier eviction",
+                if is_designated { "designated target" } else { "epic" }
+            );
+            for i in 0..23u32 {
+                assert!(guids.contains(&(100 + i)), "protected wall {} never evicted", 100 + i);
+            }
+            let remaining_barriers: Vec<u32> = chosen
+                .iter()
+                .filter(|&&i| cands[i].4.is_charge_barrier)
+                .map(|&i| cands[i].2 .0)
+                .collect();
+            assert_eq!(
+                remaining_barriers,
+                vec![300, 301, 302, 303, 304, 305, 306, 307],
+                "farthest 9th transient barrier (308) evicted, dropping barriers from 9 to 8"
+            );
+        }
+
+        // Case C: Both categories exceed target (5 established + 5 transient = 10 > 8) with
+        // 3 live designated outsiders -> evicts 2 excess barriers (1 from each category, farthest
+        // overall first) to rescue first 2 targets, then stops at 8 barriers (4+4) for the 3rd!
+        let mut cands_c: Vec<_> = (0..22)
+            .map(|i| mk_protected_wall(100 + i, 1.0 + i as f32))
+            .collect();
+        for k in 0..5u32 {
+            // Interleave distances: est at 23,25,27,29,31; trans at 24,26,28,30,32
+            cands_c.push(mk_tier0_unprotected_barrier(
+                200 + k,
+                "pillar_ruins",
+                23.0 + (2 * k) as f32,
+                2.35,
+            ));
+            cands_c.push(mk_tier0_unprotected_barrier(
+                300 + k,
+                "ruins_cavein_obstacle",
+                24.0 + (2 * k) as f32,
+                1.0,
+            ));
+        }
+        for k in 0..3u32 {
+            let snap = ClientEntitySnap {
+                guid: Guid(990 + k),
+                prefab: "rook_nightmare".to_owned(),
+                prefab_hash: klei_hash("rook_nightmare"),
+                x: 33.0 + k as f32,
+                has_combat: true,
+                is_designated_target: true,
+                ..ClientEntitySnap::default()
+            };
+            cands_c.push((
+                ZeroCheatView::entity_priority_tier(&snap),
+                f64::from(snap.x).to_bits(),
+                Guid(990 + k),
+                snap,
+                EntitySelectMeta::default(),
+            ));
+        }
+        sort_cands(&mut cands_c);
+        let chosen_c = ZeroCheatView::select_entity_slots(&cands_c, |c| (&c.3, c.4));
+        let guids_c: HashSet<u32> = chosen_c.iter().map(|&i| cands_c[i].2 .0).collect();
+        assert!(guids_c.contains(&990) && guids_c.contains(&991), "first 2 targets rescued");
+        assert!(!guids_c.contains(&992), "3rd target stops once barriers reach 8-barrier budget");
+        assert!(!guids_c.contains(&304), "farthest transient (dist 32) evicted");
+        assert!(!guids_c.contains(&204), "farthest established (dist 31) evicted");
+        assert_eq!(
+            chosen_c.iter().filter(|&&i| cands_c[i].4.is_charge_barrier).count(),
+            8
+        );
+    }
+
+    #[test]
+    fn overflow_selector_duplicate_first_and_airborne_nonpickupable_not_evicted() {
+        // 28 landed rocks + 3 unique landed pickups (flint, twigs, cutgrass) = 31 Tier-0 items,
+        // plus 1 airborne falling rock (has_inventoryitem_tag=true, is_inventoryitem=false, Tier 1 -> baseline index 31!).
+        // 4 farther pillar outsiders (Tier 1, indices 32..36) must evict duplicate landed rocks
+        // and NEVER evict the airborne non-pickupable at index 31 or any nearest representative!
+        let mut cands: Vec<_> = (0..28)
+            .map(|i| mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32 * 0.5))
+            .collect();
+        cands.push(mk_landed_pickup(200, "flint", 20.0));
+        cands.push(mk_landed_pickup(201, "twigs", 21.0));
+        cands.push(mk_landed_pickup(202, "cutgrass", 22.0));
+        let airborne_snap = ClientEntitySnap {
+            guid: Guid(555),
+            prefab: "rocks".to_owned(),
+            prefab_hash: klei_hash("rocks"),
+            x: 2.0,
+            z: 0.0,
+            phys_radius: 0.25,
+            is_inventoryitem: false,
+            ..ClientEntitySnap::default()
+        };
+        let airborne_meta = EntitySelectMeta {
+            is_charge_barrier: false,
+            has_inventoryitem_tag: true,
+        };
+        assert_eq!(ZeroCheatView::entity_priority_tier(&airborne_snap), 1);
+        cands.push((1, 2.0f64.to_bits(), Guid(555), airborne_snap, airborne_meta));
+        for k in 0..4u32 {
+            cands.push(mk_barrier(400 + k, "pillar_ruins", 10.0 + k as f32, 2.35));
+        }
+        sort_cands(&mut cands);
+        assert_eq!(cands[31].2, Guid(555), "airborne rock sits at highest baseline slot 31");
+        let chosen = ZeroCheatView::select_entity_slots(&cands, |c| (&c.3, c.4));
+        let guids: HashSet<u32> = chosen.iter().map(|&i| cands[i].2 .0).collect();
+        assert!(guids.contains(&100), "nearest rocks representative retained");
+        assert!(guids.contains(&200), "unique flint representative retained");
+        assert!(guids.contains(&201), "unique twigs representative retained");
+        assert!(guids.contains(&202), "unique cutgrass representative retained");
+        assert!(
+            guids.contains(&555),
+            "airborne non-pickupable (is_inventoryitem == false) MUST NOT be evicted"
+        );
+        for k in 0..4u32 {
+            assert!(guids.contains(&(400 + k)), "pillar {} rescued", 400 + k);
+        }
+
+        // Exact no-landed-victims counterexample: 31 protected entities + 1 non-pickupable airborne
+        // rock (has_inventoryitem_tag=true, is_inventoryitem=false) + 1 eligible barrier outsider
+        // -> airborne rock is NOT treated as Tier-1 decorative filler and MUST NOT be evicted!
+        let mut no_landed: Vec<_> = (0..31)
+            .map(|i| {
+                let s = ClientEntitySnap {
+                    guid: Guid(600 + i),
+                    prefab: "wall_ruins".to_owned(),
+                    prefab_hash: klei_hash("wall_ruins"),
+                    x: 1.0 + i as f32,
+                    is_obstacle: true,
+                    is_structure: true,
+                    ..ClientEntitySnap::default()
+                };
+                (1u8, f64::from(s.x).to_bits(), Guid(600 + i), s, EntitySelectMeta::default())
+            })
+            .collect();
+        let airborne_only = ClientEntitySnap {
+            guid: Guid(557),
+            prefab: "rocks".to_owned(),
+            prefab_hash: klei_hash("rocks"),
+            x: 32.0,
+            is_inventoryitem: false,
+            ..ClientEntitySnap::default()
+        };
+        no_landed.push((
+            1,
+            32.0f64.to_bits(),
+            Guid(557),
+            airborne_only,
+            EntitySelectMeta {
+                is_charge_barrier: false,
+                has_inventoryitem_tag: true,
+            },
+        ));
+        no_landed.push(mk_barrier(498, "pillar_ruins", 33.0, 2.35));
+        sort_cands(&mut no_landed);
+        assert_eq!(no_landed[31].2, Guid(557));
+        let chosen_nl = ZeroCheatView::select_entity_slots(&no_landed, |c| (&c.3, c.4));
+        assert_eq!(chosen_nl, (0..32).collect::<Vec<_>>());
+        assert!(
+            chosen_nl.iter().any(|&i| no_landed[i].2 == Guid(557)),
+            "airborne debris with _inventoryitem tag MUST NOT be evicted as Tier-1 filler"
+        );
+
+        // Also test Pass 2 with 31 DISTINCT landed pickups + 1 airborne non-pickupable at idx 31
+        // + 1 farther pillar outsider (idx 32): Pass 2 evicts farthest landed pickup (idx 30)
+        // BEFORE Tier-1 filler, keeping the airborne rock at idx 31 untouched!
+        let mut unique: Vec<_> = (0..31)
+            .map(|i| mk_landed_pickup(100 + i, &format!("item_{i}"), 1.0 + i as f32))
+            .collect();
+        let airborne2 = ClientEntitySnap {
+            guid: Guid(556),
+            prefab: "rocks".to_owned(),
+            prefab_hash: klei_hash("rocks"),
+            x: 1.5,
+            is_inventoryitem: false,
+            ..ClientEntitySnap::default()
+        };
+        unique.push((1, 1.5f64.to_bits(), Guid(556), airborne2, airborne_meta));
+        unique.push(mk_barrier(499, "pillar_ruins", 15.0, 2.35));
+        sort_cands(&mut unique);
+        assert_eq!(unique[31].2, Guid(556));
+        let chosen_u = ZeroCheatView::select_entity_slots(&unique, |c| (&c.3, c.4));
+        let guids_u: HashSet<u32> = chosen_u.iter().map(|&i| unique[i].2 .0).collect();
+        assert!(guids_u.contains(&499), "pillar rescued via Pass 2 landed pickup eviction");
+        assert!(guids_u.contains(&556), "airborne non-pickupable still untouched");
+        assert!(!guids_u.contains(&130), "farthest unique landed pickup evicted");
+    }
+
+    #[test]
+    fn overflow_selector_pass2_filler_walls_protected_and_hazard_pass1_only() {
+        // 32 distinct landed pickups + 1 hazard-only outsider: Pass 1 has 0 duplicates and
+        // hazards do NOT invoke Pass 2 -> legacy 0..32 untouched!
+        let mut distinct: Vec<_> = (0..32)
+            .map(|i| mk_landed_pickup(100 + i, &format!("item_{i}"), 1.0 + i as f32))
+            .collect();
+        let hazard = ClientEntitySnap {
+            guid: Guid(888),
+            prefab: "sporecloud".to_owned(),
+            prefab_hash: klei_hash("sporecloud"),
+            x: 33.0,
+            is_hazard_or_web: true,
+            ..ClientEntitySnap::default()
+        };
+        distinct.push((
+            0,
+            33.0f64.to_bits(),
+            Guid(888),
+            hazard,
+            EntitySelectMeta::default(),
+        ));
+        sort_cands(&mut distinct);
+        assert_eq!(
+            ZeroCheatView::select_entity_slots(&distinct, |c| (&c.3, c.4)),
+            (0..32).collect::<Vec<_>>()
+        );
+
+        // 20 walls (is_obstacle=true) + 12 ferns (Tier-1 decorative filler) + 4 pillar outsiders:
+        // Pass 2 evicts 4 farthest ferns and leaves all 20 walls untouched.
+        let mut mixed_t1: Vec<_> = (0..20)
+            .map(|i| {
+                let s = ClientEntitySnap {
+                    guid: Guid(100 + i),
+                    prefab: "wall_ruins".to_owned(),
+                    prefab_hash: klei_hash("wall_ruins"),
+                    x: 1.0 + i as f32,
+                    is_obstacle: true,
+                    is_structure: true,
+                    ..ClientEntitySnap::default()
+                };
+                (1u8, f64::from(s.x).to_bits(), Guid(100 + i), s, EntitySelectMeta::default())
+            })
+            .collect();
+        for i in 0..12u32 {
+            let s = ClientEntitySnap {
+                guid: Guid(200 + i),
+                prefab: "cave_fern".to_owned(),
+                prefab_hash: klei_hash("cave_fern"),
+                x: 21.0 + i as f32,
+                is_pickable: true,
+                ..ClientEntitySnap::default()
+            };
+            mixed_t1.push((
+                1u8,
+                f64::from(s.x).to_bits(),
+                Guid(200 + i),
+                s,
+                EntitySelectMeta::default(),
+            ));
+        }
+        for k in 0..4u32 {
+            mixed_t1.push(mk_barrier(400 + k, "pillar_ruins", 33.0 + k as f32, 2.35));
+        }
+        sort_cands(&mut mixed_t1);
+        let chosen = ZeroCheatView::select_entity_slots(&mixed_t1, |c| (&c.3, c.4));
+        let guids: HashSet<u32> = chosen.iter().map(|&i| mixed_t1[i].2 .0).collect();
+        for i in 0..20u32 {
+            assert!(guids.contains(&(100 + i)), "wall {} must not be evicted", 100 + i);
+        }
+        for k in 0..4u32 {
+            assert!(guids.contains(&(400 + k)), "pillar {} rescued over ferns", 400 + k);
+        }
+        for evicted_fern in 208..212u32 {
+            assert!(!guids.contains(&evicted_fern), "farthest fern {evicted_fern} evicted");
+        }
+    }
+
+    #[test]
+    fn overflow_selector_shuffled_determinism_and_aux_alignment() {
+        #[derive(Clone)]
+        struct CandWithAux {
+            tier: u8,
+            dist_bits: u64,
+            guid: Guid,
+            snap: ClientEntitySnap,
+            meta: EntitySelectMeta,
+            aux_tag: u32,
+        }
+
+        let mut base: Vec<CandWithAux> = (0..34)
+            .map(|i| {
+                let (t, d, g, s, meta) = mk_landed_pickup(100 + i, "rocks", 1.0 + i as f32 * 0.5);
+                CandWithAux {
+                    tier: t,
+                    dist_bits: d,
+                    guid: g,
+                    snap: s,
+                    meta,
+                    aux_tag: g.0 ^ 0xA5A5,
+                }
+            })
+            .collect();
+        let (t, d, g, s, meta) = mk_boss(999, 25.0);
+        base.push(CandWithAux {
+            tier: t,
+            dist_bits: d,
+            guid: g,
+            snap: s,
+            meta,
+            aux_tag: g.0 ^ 0xA5A5,
+        });
+        for k in 0..4u32 {
+            let (t, d, g, s, meta) = mk_barrier(400 + k, "pillar_ruins", 8.0 + k as f32, 2.35);
+            base.push(CandWithAux {
+                tier: t,
+                dist_bits: d,
+                guid: g,
+                snap: s,
+                meta,
+                aux_tag: g.0 ^ 0xA5A5,
+            });
+        }
+        for k in 0..6u32 {
+            let (t, d, g, s, meta) =
+                mk_barrier(500 + k, "ruins_cavein_obstacle", 4.0 + k as f32, 1.0);
+            base.push(CandWithAux {
+                tier: t,
+                dist_bits: d,
+                guid: g,
+                snap: s,
+                meta,
+                aux_tag: g.0 ^ 0xA5A5,
+            });
+        }
+
+        let run_perm = |mut v: Vec<CandWithAux>| -> Vec<(u32, u32)> {
+            v.sort_unstable_by_key(|c| (c.tier, c.dist_bits, c.guid.0));
+            let chosen = ZeroCheatView::select_entity_slots(&v, |c| (&c.snap, c.meta));
+            let mut out = Vec::with_capacity(chosen.len());
+            let mut next_pick = chosen.into_iter().peekable();
+            for (idx, item) in v.into_iter().enumerate() {
+                if next_pick.peek() == Some(&idx) {
+                    next_pick.next();
+                    assert_eq!(item.aux_tag, item.guid.0 ^ 0xA5A5, "aux alignment preserved");
+                    out.push((item.guid.0, item.aux_tag));
+                }
+            }
+            out
+        };
+
+        let ref_out = run_perm(base.clone());
+        assert_eq!(ref_out.len(), 32);
+        let mut rev = base.clone();
+        rev.reverse();
+        assert_eq!(run_perm(rev), ref_out);
+        for shift in [7usize, 13, 29] {
+            let mut rot = base.clone();
+            let len = rot.len();
+            rot.rotate_left(shift % len);
+            assert_eq!(run_perm(rot), ref_out);
+        }
     }
 }
