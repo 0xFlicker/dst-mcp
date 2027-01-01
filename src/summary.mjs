@@ -649,11 +649,25 @@ export function summarizeSnapshot(bridge, snapshot, { rawLogs = 0 } = {}) {
 
     const rlReceipt = summarizeRlReceipt(obs.rl_policy?.last_receipt ?? snapshot.last_rl_policy_receipt);
     const combatReceipt = summarizeCombatReceipt(obs.combat_rl?.last_receipt ?? snapshot.last_combat_rl_receipt);
+    const nrlPol = obs.native_rl?.last_rl_policy;
     summary.combat = {
-      active: Boolean(snapshot.combat_mode?.active || obs.combat_rl?.active),
-      backend: snapshot.combat_mode?.backend ?? 'lua',
+      active: Boolean(snapshot.combat_mode?.active || obs.combat_rl?.active || snapshot.native_rl_mode?.active || obs.native_rl?.active),
+      backend: snapshot.native_rl_mode?.active ? (snapshot.native_rl_mode.backend ?? 'lua') : (snapshot.combat_mode?.backend ?? 'lua'),
       mode: snapshot.combat_mode?.mode ?? 'defend_only',
       ambush: Boolean(snapshot.combat_mode?.ambush_armed || obs.combat_rl?.ambush_armed),
+      native_rl: {
+        active: Boolean(snapshot.native_rl_mode?.active || obs.native_rl?.active),
+        backend: obs.native_rl?.backend ?? snapshot.native_rl_mode?.backend ?? 'http',
+        specialist: obs.native_rl?.specialist ?? snapshot.native_rl_mode?.specialist ?? 'auto',
+        task_mode: obs.native_rl?.task_mode ?? snapshot.native_rl_mode?.task_mode ?? 3,
+        ...(nrlPol ? {
+          risk: {
+            p_win: nrlPol.p_win,
+            p_death_5s: nrlPol.p_death_5s,
+            expected_dmg_5s: nrlPol.expected_dmg_5s,
+          },
+        } : {}),
+      },
       rl_policy: {
         active: Boolean(snapshot.rl_policy?.active || obs.rl_policy?.active),
         backend: snapshot.rl_policy?.backend ?? 'lua',

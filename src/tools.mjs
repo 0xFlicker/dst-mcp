@@ -16,8 +16,8 @@ const mobPolicy = z.strictObject({
 });
 const collection = {
   mob_policy: mobPolicy.optional(),
-  combat_backend: z.enum(['lua', 'rl']).optional()
-    .describe('Combat backend for survival encounters ("lua" [default] runs zero-IPC 15 Hz pure-Lua int8 RK inference in-client; "rl" routes general combat through HTTP serve.py on 127.0.0.1:8769; Ancient Guardian stays on 8767).'),
+  combat_backend: z.enum(['lua', 'rl', 'native_lua', 'native_cuda']).optional()
+    .describe('Combat backend for survival encounters ("native_lua" runs distilled zero-HTTP dst_native_v1.2 pure-Lua inference; "native_cuda" routes Overworld/Caves/AG to local CUDA serve.py on 127.0.0.1:8771; legacy "lua"/"rl" remain until Phase 5 removal).'),
   standing_orders: z.strictObject(Object.fromEntries(products.map(product => [product, limit.optional()])))
     .describe(`Nearby stock ceilings. Zero disables incidental collection. Unlimited keeps collecting while room permits. Defaults: ${JSON.stringify(defaultStandingOrders)}.`).optional(),
   sources: z.strictObject({ pighead: z.boolean().optional(), pighouse: z.boolean().optional(),
@@ -357,8 +357,10 @@ export function createMcp(bridge) {
     expected_session: z.string().min(1).max(128).optional(),
     expected_activation_id: z.string().min(1).max(128).optional(),
   }, args => bridge.setCombatMode(args));
-  register('dst_native_rl_mode', 'Toggle the zero-cheat DST Native RL v1.2 live client host (10 Hz default, loopback HTTP policy server on 127.0.0.1:8771/act backed by libdst_rl). Runs stock Overworld, Caves, and Ancient Guardian checkpoints on strictly client-visible state with Lag Compensation OFF and feeds RL policy telemetry into recorded demos for dst-viewer convert.', {
+  register('dst_native_rl_mode', 'Toggle the zero-cheat DST Native RL v1.2 live client host. Supports both distilled pure-Lua inference (backend="lua", zero HTTP) and local full-size CUDA policy serving (backend="http"|"cuda" on 127.0.0.1:8771/act backed by libdst_rl). Routes Overworld, Caves, and Ancient Guardian specialists on strictly client-visible state with Lag Compensation OFF and reports Risk Advisor telemetry (p_win, p_death_5s, expected_dmg_5s).', {
     active: z.boolean(),
+    backend: z.enum(['lua', 'http', 'cuda']).default('http'),
+    specialist: z.enum(['auto', 'overworld', 'caves', 'ag']).default('auto'),
     port: z.number().int().min(1024).max(65535).default(8771),
     url: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+\/act$/).optional(),
     hz: z.number().int().min(5).max(20).default(10),

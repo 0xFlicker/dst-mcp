@@ -139,9 +139,21 @@ class ClientSnapshotEncoder:
 
 
 @dataclass
+class _SpecialistBundle:
+    name: str
+    checkpoint_path: Path
+    checkpoint_sha256: str
+    model: Any
+    training_state: dict[str, Any]
+
+
+@dataclass
 class _SessionState:
     actor_hx: torch.Tensor
     critic_hx: torch.Tensor | None
+    specialist_hx: dict[str, tuple[torch.Tensor, torch.Tensor | None]] = field(default_factory=dict)
+    active_specialist: str = "default"
+    last_ag_seen_at: float = 0.0
     step: int = 0
     last_req_step: int | None = None
     last_tick: int = -1
@@ -204,7 +216,7 @@ def _decode_dispatch(
             inv_slot = arg1
             src_guid = int(it["guid"])
             action_code = it.get("use_action")
-            if action_code == "TOSS" and it.get("toss_target") is not None:
+            if action_code in ("TOSS", "CASTSPELL") and it.get("toss_target") is not None:
                 toss_target = [float(it["toss_target"][0]), float(it["toss_target"][1])]
     elif verb == 5:  # INV_DROP
         it = inv.get(arg1)
@@ -274,8 +286,9 @@ class NativePolicyService:
 
     def __init__(
         self,
-        checkpoint_path: str | Path,
+        checkpoint_path: str | Path | None = None,
         *,
+        specialists: Mapping[str, str | Path] | None = None,
         shard: str = "auto",
         device: str = "auto",
         deterministic: bool = True,
@@ -291,19 +304,52 @@ class NativePolicyService:
                 f"telemetry_compression must be one of {TELEMETRY_COMPRESSIONS}, got {telemetry_compression!r}"
             )
         validate_ticks_per_step(ticks_per_step)
-        self.checkpoint_path = Path(checkpoint_path).expanduser().resolve()
-        if not self.checkpoint_path.is_file():
-            raise FileNotFoundError(f"checkpoint not found: {self.checkpoint_path}")
+        spec_paths: dict[str, Path] = {}
+        if specialists:
+            for name, raw_p in specialists.items():
+                if name not in ("overworld", "caves", "ag"):
+                    raise ValueError(f"unknown specialist name {name!r}; expected overworld, caves, or ag")
+                p = Path(raw_p).expanduser().resolve()
+                if not p.is_file():
+                    raise FileNotFoundError(f"{name} checkpoint not found: {p}")
+                spec_paths[name] = p
+        if checkpoint_path is not None:
+            primary_path = Path(checkpoint_path).expanduser().resolve()
+            if not primary_path.is_file():
+                raise FileNotFoundError(f"checkpoint not found: {primary_path}")
+            primary_name = shard if shard in ("overworld", "caves") else "default"
+            spec_paths.setdefault(primary_name, primary_path)
+        elif spec_paths:
+            primary_name = (
+                "overworld" if "overworld" in spec_paths
+                else ("caves" if "caves" in spec_paths else next(iter(spec_paths)))
+            )
+            primary_path = spec_paths[primary_name]
+        else:
+            raise ValueError("NativePolicyService requires checkpoint_path or at least one specialist checkpoint")
 
         self.encoder = ClientSnapshotEncoder(lib_path=lib_path)
         self.device = resolve_device(device)
-        # Single atomic read: hash and deserialize the exact same bytes in memory.
-        raw_bytes = self.checkpoint_path.read_bytes()
-        self.checkpoint_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-        self.model, self.training_state = load_checkpoint(
-            io.BytesIO(raw_bytes), device=self.device, load_critic=True
-        )
-        self.model.eval()
+        self.specialists: dict[str, _SpecialistBundle] = {}
+        for name, path in spec_paths.items():
+            # Single atomic read: hash and deserialize the exact same bytes in memory.
+            raw_bytes = path.read_bytes()
+            sha = hashlib.sha256(raw_bytes).hexdigest()
+            mdl, tstate = load_checkpoint(io.BytesIO(raw_bytes), device=self.device, load_critic=True)
+            mdl.eval()
+            self.specialists[name] = _SpecialistBundle(
+                name=name,
+                checkpoint_path=path,
+                checkpoint_sha256=sha,
+                model=mdl,
+                training_state=tstate,
+            )
+        self.primary_specialist = primary_name
+        primary = self.specialists[primary_name]
+        self.checkpoint_path = primary.checkpoint_path
+        self.checkpoint_sha256 = primary.checkpoint_sha256
+        self.model = primary.model
+        self.training_state = primary.training_state
         self.shard = shard
         self.deterministic = bool(deterministic)
         self.ticks_per_step = int(ticks_per_step)
@@ -366,30 +412,67 @@ class NativePolicyService:
         obs_t = torch.from_numpy(obs).unsqueeze(0).to(self.device)
         ids_t = torch.from_numpy(ids.astype(np.int64)).unsqueeze(0).to(self.device)
         masks_t = torch.from_numpy(masks).unsqueeze(0).to(self.device)
-        g = self.model.config.gru_dim
-        actor_hx = torch.zeros((1, g), dtype=torch.float32, device=self.device)
-        critic_hx = (
-            torch.zeros((1, g), dtype=torch.float32, device=self.device)
-            if self.model.critic is not None
-            else None
-        )
         with torch.inference_mode():
-            self.model.actor.act_and_evaluate(
-                obs_t,
-                ids_t,
-                masks_t,
-                hx=actor_hx,
-                deterministic=self.deterministic,
-                validate_inputs=True,
-            )
-            if self.model.critic is not None:
-                self.model.critic(obs_t, ids_t, priv_obs=None, hx=critic_hx)
+            for bundle in self.specialists.values():
+                g = bundle.model.config.gru_dim
+                actor_hx = torch.zeros((1, g), dtype=torch.float32, device=self.device)
+                critic_hx = (
+                    torch.zeros((1, g), dtype=torch.float32, device=self.device)
+                    if bundle.model.critic is not None
+                    else None
+                )
+                bundle.model.actor.act_and_evaluate(
+                    obs_t,
+                    ids_t,
+                    masks_t,
+                    hx=actor_hx,
+                    deterministic=self.deterministic,
+                    validate_inputs=True,
+                )
+                if bundle.model.critic is not None:
+                    bundle.model.critic(obs_t, ids_t, priv_obs=None, hx=critic_hx)
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
         return round((time.perf_counter() - t0) * 1000.0, 3)
 
+    def _select_specialist(
+        self,
+        snapshot: Mapping[str, Any],
+        state: _SessionState,
+        explicit: str | None = None,
+    ) -> str:
+        if explicit is not None:
+            if explicit not in self.specialists:
+                raise ValueError(f"requested specialist {explicit!r} is not loaded (loaded: {sorted(self.specialists)})")
+            return explicit
+        if len(self.specialists) == 1:
+            return self.primary_specialist
+        world = snapshot.get("world")
+        is_caves = bool(isinstance(world, Mapping) and world.get("is_caves"))
+        now_s = time.monotonic()
+        if is_caves:
+            ents = snapshot.get("entities") or ()
+            sees_ag = any(
+                isinstance(e, Mapping)
+                and e.get("prefab") == "minotaur"
+                and not e.get("is_dead_or_corpse")
+                for e in ents
+            )
+            if sees_ag:
+                state.last_ag_seen_at = now_s
+            if "ag" in self.specialists and (sees_ag or (state.last_ag_seen_at > 0.0 and (now_s - state.last_ag_seen_at) <= 10.0)):
+                return "ag"
+            if "caves" in self.specialists:
+                return "caves"
+        else:
+            state.last_ag_seen_at = 0.0
+            if "overworld" in self.specialists:
+                return "overworld"
+        return self.primary_specialist
+
     def _infer_step_on_worker(
         self,
+        model: Any,
         obs: np.ndarray,
         ids: np.ndarray,
         masks: np.ndarray,
@@ -403,7 +486,7 @@ class NativePolicyService:
         ids_t = torch.from_numpy(ids.astype(np.int64)).unsqueeze(0).to(self.device)
         masks_t = torch.from_numpy(masks).unsqueeze(0).to(self.device)
         with torch.inference_mode():
-            actor_out = self.model.actor.act_and_evaluate(
+            actor_out = model.actor.act_and_evaluate(
                 obs_t,
                 ids_t,
                 masks_t,
@@ -412,8 +495,8 @@ class NativePolicyService:
                 validate_inputs=True,
             )
             next_actor_hx = actor_out["next_hx"]
-            if self.model.critic is not None:
-                critic_out = self.model.critic(obs_t, ids_t, priv_obs=None, hx=critic_hx)
+            if model.critic is not None:
+                critic_out = model.critic(obs_t, ids_t, priv_obs=None, hx=critic_hx)
                 next_critic_hx = critic_out["next_hx"]
                 value = float(critic_out["value"][0].item())
             else:
@@ -433,15 +516,25 @@ class NativePolicyService:
                 "expected_dmg_5s": float(actor_out["expected_dmg_5s"][0].item()),
             }
 
-    def _new_session(self) -> _SessionState:
-        g = self.model.config.gru_dim
+    def _new_hx(self, bundle: _SpecialistBundle) -> tuple[torch.Tensor, torch.Tensor | None]:
+        g = bundle.model.config.gru_dim
         actor_hx = torch.zeros((1, g), dtype=torch.float32, device=self.device)
         critic_hx = (
             torch.zeros((1, g), dtype=torch.float32, device=self.device)
-            if self.model.critic is not None
+            if bundle.model.critic is not None
             else None
         )
-        return _SessionState(actor_hx=actor_hx, critic_hx=critic_hx)
+        return actor_hx, critic_hx
+
+    def _new_session(self) -> _SessionState:
+        spec_hx = {name: self._new_hx(bundle) for name, bundle in self.specialists.items()}
+        actor_hx, critic_hx = spec_hx[self.primary_specialist]
+        return _SessionState(
+            actor_hx=actor_hx,
+            critic_hx=critic_hx,
+            specialist_hx=spec_hx,
+            active_specialist=self.primary_specialist,
+        )
 
     def _insert_session_locked(self, key: tuple[str, str], state: _SessionState) -> None:
         self._sessions[key] = state
@@ -505,6 +598,14 @@ class NativePolicyService:
             "telemetry_compression": self.telemetry_compression,
             "telemetry_suffix": self.telemetry_suffix,
             "warmup_ms": self.warmup_ms,
+            "specialists": {
+                name: {
+                    "checkpoint": str(b.checkpoint_path),
+                    "checkpoint_sha256": b.checkpoint_sha256,
+                    "model_config": asdict(b.model.config),
+                }
+                for name, b in self.specialists.items()
+            },
         }
 
     def reset(self, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -621,16 +722,25 @@ class NativePolicyService:
                         )
                     self._sessions.move_to_end(key)
 
+            explicit_spec = body.get("specialist")
+            if explicit_spec is not None and not isinstance(explicit_spec, str):
+                raise ValueError("specialist must be a string")
+            spec_name = self._select_specialist(snapshot, state, explicit=explicit_spec)
+            bundle = self.specialists[spec_name]
+            spec_actor_hx, spec_critic_hx = state.specialist_hx.get(spec_name) or self._new_hx(bundle)
             infer_out = self._infer_executor.submit(
                 self._infer_step_on_worker,
+                bundle.model,
                 obs,
                 ids,
                 masks,
-                state.actor_hx,
-                state.critic_hx,
+                spec_actor_hx,
+                spec_critic_hx,
                 det,
             ).result()
 
+            state.specialist_hx[spec_name] = (infer_out["next_actor_hx"], infer_out["next_critic_hx"])
+            state.active_specialist = spec_name
             state.actor_hx = infer_out["next_actor_hx"]
             state.critic_hx = infer_out["next_critic_hx"]
             value = infer_out["value"]
@@ -705,12 +815,15 @@ class NativePolicyService:
             "target_guid": dispatch["target_guid"],
             "inv_slot": dispatch["inv_slot"],
             "recipe": dispatch["recipe"],
+            "specialist": spec_name,
+            "checkpoint_sha256": bundle.checkpoint_sha256[:12],
             "latency_ms": latency_ms,
         }
 
         return {
             "ok": True,
             "schema_version": SCHEMA_VERSION,
+            "specialist": spec_name,
             "step": step_idx,
             "tick": tick_val,
             "action": {
@@ -903,8 +1016,9 @@ class _NativePolicyHandler(BaseHTTPRequestHandler):
 
 
 def create_server(
-    checkpoint_path: str | Path,
+    checkpoint_path: str | Path | None = None,
     *,
+    specialists: Mapping[str, str | Path] | None = None,
     host: str = "127.0.0.1",
     port: int = 8771,
     shard: str = "auto",
@@ -917,6 +1031,7 @@ def create_server(
 ) -> NativePolicyHTTPServer:
     service = NativePolicyService(
         checkpoint_path,
+        specialists=specialists,
         shard=shard,
         device=device,
         deterministic=deterministic,
@@ -934,9 +1049,17 @@ def create_server(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Loopback HTTP policy server for DST Native RL v1.2 checkpoints."
+        description="Loopback HTTP policy server for DST Native RL v1.2 checkpoints (single or multi-specialist CUDA)."
     )
-    parser.add_argument("--checkpoint", required=True, help="Path to a dst_native_v1.2 .pt checkpoint.")
+    parser.add_argument("--checkpoint", default=None, help="Path to a single dst_native_v1.2 .pt checkpoint.")
+    parser.add_argument("--overworld-checkpoint", default=None, help="Optional Overworld specialist .pt checkpoint.")
+    parser.add_argument("--caves-checkpoint", default=None, help="Optional Caves specialist .pt checkpoint.")
+    parser.add_argument("--ag-checkpoint", default=None, help="Optional Ancient Guardian specialist .pt checkpoint.")
+    parser.add_argument(
+        "--models-dir",
+        default=None,
+        help="Optional directory containing overworld.pt, caves.pt, and/or ag.pt for automatic multi-specialist CUDA serving.",
+    )
     parser.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1).")
     parser.add_argument("--port", type=int, default=8771, help="TCP port (default: 8771).")
     parser.add_argument("--shard", choices=("auto", "overworld", "caves"), default="auto")
@@ -957,8 +1080,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ticks-per-step", type=int, default=3, help="Sim ticks per step (default: 3 = 10 Hz).")
     args = parser.parse_args(argv)
 
+    specialists: dict[str, Path] = {}
+    if args.models_dir:
+        mdir = Path(args.models_dir).expanduser().resolve()
+        for key, fname in (("overworld", "overworld.pt"), ("caves", "caves.pt"), ("ag", "ag.pt")):
+            cand = mdir / fname
+            if cand.is_file():
+                specialists[key] = cand
+    if args.overworld_checkpoint:
+        specialists["overworld"] = Path(args.overworld_checkpoint)
+    if args.caves_checkpoint:
+        specialists["caves"] = Path(args.caves_checkpoint)
+    if args.ag_checkpoint:
+        specialists["ag"] = Path(args.ag_checkpoint)
+    if not args.checkpoint and not specialists:
+        parser.error("provide --checkpoint, --models-dir, or at least one of --overworld/caves/ag-checkpoint")
+
     server = create_server(
         args.checkpoint,
+        specialists=specialists or None,
         host=args.host,
         port=args.port,
         shard=args.shard,
@@ -970,11 +1110,12 @@ def main(argv: list[str] | None = None) -> int:
         ticks_per_step=args.ticks_per_step,
     )
     health = server.service.health()
+    spec_summary = ",".join(f"{k}:{v['checkpoint_sha256'][:8]}" for k, v in health["specialists"].items())
     print(
         f"[dst_native_v1.2 serve] listening on http://{args.host}:{server.server_address[1]} "
-        f"checkpoint={health['checkpoint']} sha256={health['checkpoint_sha256'][:12]} "
-        f"device={health['device']} shard={health['shard']} det={health['deterministic']} "
-        f"warmup_ms={health['warmup_ms']} telemetry_suffix={health['telemetry_suffix']}",
+        f"specialists=[{spec_summary}] device={health['device']} shard={health['shard']} "
+        f"det={health['deterministic']} warmup_ms={health['warmup_ms']} "
+        f"telemetry_suffix={health['telemetry_suffix']}",
         flush=True,
     )
     try:

@@ -2376,6 +2376,8 @@ struct Reward {
     reversals: u32,
     held_light: Option<bool>,
     head_pair: Option<(Guid, Guid)>,
+    hands_pair: Option<(Guid, Guid)>,
+    body_pair: Option<(Guid, Guid)>,
     equip_switches: u32,
     equip_gap: u8,
     charged_switches: u32,
@@ -2554,6 +2556,8 @@ impl Reward {
         let switched = match equipped {
             Some(item) if item.equip_slot == crate::EquipSlotKind::Head => {
                 self.held_light = None;
+                self.hands_pair = None;
+                self.body_pair = None;
                 let pair = inv[1].as_ref()
                     .filter(|hat| hat.prefab == item.prefab && hat.guid != item.guid)
                     .map(|hat| (hat.guid, item.guid));
@@ -2566,20 +2570,56 @@ impl Reward {
             }
             Some(item) if item.equip_slot == crate::EquipSlotKind::Hands => {
                 self.head_pair = None;
-                let previous = self.held_light;
+                self.body_pair = None;
+                let previous_light = self.held_light;
                 self.held_light = match inv[0].as_ref() {
                     Some(held) if matches!(held.prefab.as_str(), "lantern" | "torch") => Some(true),
                     Some(held) if held.weapon_dmg > 0.0 => Some(false),
                     _ => None,
                 };
-                if previous.is_some() && previous == self.held_light {
+                let pair = inv[0].as_ref()
+                    .filter(|held| held.guid != item.guid)
+                    .map(|held| (held.guid, item.guid));
+                let previous_pair = self.hands_pair;
+                let light_toggled = previous_light.is_some()
+                    && self.held_light.is_some()
+                    && previous_light != self.held_light;
+                if light_toggled {
+                    self.hands_pair = pair;
+                    true
+                } else if pair.is_some() && pair == previous_pair {
+                    return blind_cost;
+                } else {
+                    self.hands_pair = pair;
+                    let pair_toggled = matches!(
+                        (previous_pair, pair),
+                        (Some((a, b)), Some((c, d))) if a == d && b == c
+                    );
+                    if !pair_toggled && previous_light.is_some() && previous_light == self.held_light {
+                        return blind_cost;
+                    }
+                    pair_toggled
+                }
+            }
+            Some(item) if item.equip_slot == crate::EquipSlotKind::Body => {
+                self.head_pair = None;
+                self.held_light = None;
+                self.hands_pair = None;
+                let pair = inv[2].as_ref()
+                    .filter(|worn| worn.guid != item.guid)
+                    .map(|worn| (worn.guid, item.guid));
+                if pair.is_some() && pair == self.body_pair {
                     return blind_cost;
                 }
-                previous.is_some() && self.held_light.is_some()
+                let previous = self.body_pair;
+                self.body_pair = pair;
+                matches!((previous, pair), (Some((a, b)), Some((c, d))) if a == d && b == c)
             }
             _ => {
                 self.head_pair = None;
                 self.held_light = None;
+                self.hands_pair = None;
+                self.body_pair = None;
                 false
             }
         };
@@ -4837,6 +4877,66 @@ mod tests {
             assert_eq!(reward.equip_cost(wait, &armed, true), 0.0);
         }
         assert_eq!(reward.equip_cost(equip, &light, true), 0.0);
+    }
+
+    #[test]
+    fn hands_and_body_clutter_oscillation_triggers_switch_cost() {
+        use crate::{ClientInvSlot, EquipSlotKind, NativeVerb};
+        let spear = ClientInvSlot {
+            guid: Guid(10),
+            prefab: "spear".into(),
+            equip_slot: EquipSlotKind::Hands,
+            weapon_dmg: 34.0,
+            ..Default::default()
+        };
+        let hammer = ClientInvSlot {
+            guid: Guid(11),
+            prefab: "hammer".into(),
+            equip_slot: EquipSlotKind::Hands,
+            weapon_dmg: 17.0,
+            ..Default::default()
+        };
+        let sh = [Some(spear.clone()), None, None, Some(hammer.clone())];
+        let hs = [Some(hammer), None, None, Some(spear)];
+        let equip = NativeAction { verb: NativeVerb::InvEquip as u8, arg1: 3, ..Default::default() };
+        let wait = NativeAction::default();
+        let primary = NativeAction { verb: NativeVerb::WorldPrimary as u8, ..wait };
+        let mut reward = Reward::default();
+        // Swapping spear <-> hammer back and forth without attacking pays after 4 free switches.
+        for i in 0..10 {
+            let inv = if i % 2 == 0 { &sh } else { &hs };
+            assert_eq!(reward.equip_cost(equip, inv, true) > 0.0, i > 4);
+            assert_eq!(reward.equip_cost(equip, inv, true), 0.0); // RPC retry free
+        }
+        assert_eq!(reward.charged_switches, 5);
+        // Attacking resets the streak (so legitimate cane <-> weapon kiting between hits is free).
+        assert_eq!(reward.equip_cost(primary, &sh, true), 0.0);
+        assert_eq!(reward.equip_cost(equip, &sh, true), 0.0);
+        assert_eq!(reward.equip_cost(equip, &hs, true), 0.0);
+        assert_eq!(reward.charged_switches, 5);
+
+        // Body swap oscillation (armorwood <-> backpack) is also penalized after 4 switches.
+        let armor = ClientInvSlot {
+            guid: Guid(20),
+            prefab: "armorwood".into(),
+            equip_slot: EquipSlotKind::Body,
+            ..Default::default()
+        };
+        let pack = ClientInvSlot {
+            guid: Guid(21),
+            prefab: "backpack".into(),
+            equip_slot: EquipSlotKind::Body,
+            ..Default::default()
+        };
+        let ab = [None, None, Some(armor.clone()), Some(pack.clone())];
+        let ba = [None, None, Some(pack), Some(armor)];
+        let mut body_rew = Reward::default();
+        for i in 0..10 {
+            let inv = if i % 2 == 0 { &ab } else { &ba };
+            assert_eq!(body_rew.equip_cost(equip, inv, true) > 0.0, i > 4);
+            assert_eq!(body_rew.equip_cost(equip, inv, true), 0.0);
+        }
+        assert_eq!(body_rew.charged_switches, 5);
     }
 
     #[test]

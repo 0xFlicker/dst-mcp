@@ -174,6 +174,7 @@ export class PlaySessions {
     if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
     if (b.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before arming automatic play.');
     if (b.combatMode?.active) throw new Error('Combat RL mode is active. Disarm it or use dst_stop before arming automatic play.');
+    if (b.nativeRlMode?.active) throw new Error('Native RL mode is active. Disarm it or use dst_stop before arming automatic play.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);

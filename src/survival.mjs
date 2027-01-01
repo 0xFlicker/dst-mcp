@@ -111,7 +111,45 @@ export function canRlEngageThreat(observation, entity, { proactive = false } = {
   }
   return true;
 }
-const useRlCombat = memory => memory?.combat_backend === 'rl' || memory?.combat_backend === 'lua';
+const useNativeRl = memory => memory?.combat_backend === 'native_lua' || memory?.combat_backend === 'native_cuda';
+const useRlCombat = memory => memory?.combat_backend === 'rl' || memory?.combat_backend === 'lua' || useNativeRl(memory);
+
+/**
+ * Actor-Side Risk Advisor feedback evaluator for `dst_native_v1.2`.
+ * Uses strictly zero-cheat client policy outputs (`p_win`, `p_death_5s`, `expected_dmg_5s`)
+ * to trigger a seamless `EvadeEscape` pivot when sustained lethal risk is detected.
+ */
+export function evaluateNativeRiskAdvisor(observation, memory) {
+  const pol = observation?.native_rl?.last_rl_policy;
+  if (!pol || typeof pol !== 'object') {
+    return { evade: false, strikes: memory?.risk_advisor_strikes ?? 0, risk: null };
+  }
+  const pWin = Number(pol.p_win);
+  const pDeath = Number(pol.p_death_5s);
+  const expDmg = Number(pol.expected_dmg_5s);
+  if (!Number.isFinite(pWin) || !Number.isFinite(pDeath) || !Number.isFinite(expDmg)) {
+    return { evade: false, strikes: memory?.risk_advisor_strikes ?? 0, risk: null };
+  }
+  const hp = observation?.player?.health?.current;
+  const highRisk = pDeath >= 0.45
+    || (pWin <= 0.25 && expDmg >= 45)
+    || (pDeath >= 0.30 && Number.isFinite(hp) && hp <= 60);
+  const safeNow = pDeath < 0.15 && (!Number.isFinite(hp) || hp > 65);
+  let strikes = memory?.risk_advisor_strikes ?? 0;
+  if (highRisk) strikes += 1;
+  else if (safeNow) strikes = 0;
+  if (memory) memory.risk_advisor_strikes = strikes;
+  const risk = { p_win: pWin, p_death_5s: pDeath, expected_dmg_5s: expDmg };
+  if (strikes >= 2) {
+    return {
+      evade: true,
+      strikes,
+      risk,
+      reason: `Risk Advisor triggered EvadeEscape (p_death_5s=${pDeath.toFixed(2)}, p_win=${pWin.toFixed(2)}, exp_dmg_5s=${expDmg.toFixed(1)}).`,
+    };
+  }
+  return { evade: false, strikes, risk };
+}
 const maxVisited = 512;
 const foodReserveHunger = 75;
 const preventiveFoodTrip = 32; // One native travel leg to the lookout and on to the food.
@@ -1342,9 +1380,34 @@ function planSurvivalStep(observation, goal, memory = {}) {
     if (canStrikeMole(observation, target)) {
       return command('attack', { target_id: targetId }, reason, { combat_target: targetId });
     }
-    // When RL combat backend is active, hand off general tactical combat (light, armor,
-    // weapons, healing, Pan Flute, kiting, crafting, urgent/wanted loot pickup) directly to combat_rl on 127.0.0.1:8769.
-    // Ancient Guardian (minotaur) stays on its separate specialist server (port 8767).
+    if (useNativeRl(memory) && !['butterfly', 'mole'].includes(target.prefab) && !isOrdinaryMonkey(target)) {
+      const engaging = actionableThreats(observation).filter(t => !isOrdinaryMonkey(t) && validPoint(t)
+        && distance(observation.player, t) <= 16 && (t.targeting_player === true || t.attacking === true));
+      const isAg = target.prefab === 'minotaur';
+      const taskMode = isAg ? 'fight_clear'
+        : engaging.length > 1 ? 'fight_clear'
+        : (opponent && String(opponent.target_id) === targetId && goal.type !== 'hunt') ? 'defend_only'
+        : 'target_mobs';
+      const targetIds = taskMode === 'fight_clear'
+        ? [...new Set([targetId, ...engaging.map(t => String(t.target_id))])].slice(0, 16)
+        : [targetId];
+      const waypoint = taskMode === 'defend_only' && validPoint(observation.player)
+        ? [observation.player.x, observation.player.z]
+        : null;
+      return {
+        status: 'running',
+        reason,
+        combat_target: targetId,
+        native_rl_mode: {
+          backend: memory.combat_backend === 'native_lua' ? 'lua' : 'http',
+          specialist: isAg ? 'ag' : 'auto',
+          task_mode: taskMode,
+          target_ids: targetIds,
+          waypoint,
+        },
+      };
+    }
+    // When legacy RL combat backend is active, hand off general tactical combat directly to combat_rl.
     if (rlCombat && target.prefab !== 'minotaur' && !['butterfly', 'mole'].includes(target.prefab) && !isOrdinaryMonkey(target)) {
       const engaging = actionableThreats(observation).filter(t => t.prefab !== 'minotaur' && !isOrdinaryMonkey(t) && validPoint(t)
         && distance(observation.player, t) <= 16 && (t.targeting_player === true || t.attacking === true));
@@ -1447,6 +1510,20 @@ function planSurvivalStep(observation, goal, memory = {}) {
       if (!torch && caveScout && workspaceLit(observation)) return waiting('Stay inside the observed light and recheck the cave escape.');
       if (!torch) return blocked('Combat requires an escape, but no positive-fuel carried light is available for the night route.', extra);
       return command('equip', { item_id: String(torch.item_id) }, 'Use remaining torch fuel for the observed emergency escape.', extra);
+    }
+    if (useNativeRl(memory) && validPoint(observation.player) && validPoint(route)) {
+      extra.native_rl_mode = {
+        backend: memory.combat_backend === 'native_lua' ? 'lua' : 'http',
+        specialist: target.prefab === 'minotaur' ? 'ag' : 'auto',
+        task_mode: 'evade_escape',
+        waypoint: [route.x, route.z],
+        target_ids: [],
+      };
+      return {
+        status: 'running',
+        reason: `Native RL EvadeEscape from ${target.prefab} toward revealed exit.`,
+        ...extra,
+      };
     }
     if (rlCombat && validPoint(observation.player) && validPoint(route)) {
       const fdx = route.x - observation.player.x;

@@ -3619,6 +3619,118 @@ class LiveServeAndEncoderTests(unittest.TestCase):
             finally:
                 svc.close()
 
+    def test_serve_multi_specialist_auto_routing_and_castspell(self):
+        from sim.native_train.serve import NativePolicyService
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            cfg = ModelConfig(d_model=64, n_layers=1, n_heads=2, gru_dim=64)
+            ow_p, cv_p, ag_p = td_path / "overworld.pt", td_path / "caves.pt", td_path / "ag.pt"
+            for p, step in ((ow_p, 11), (cv_p, 22), (ag_p, 33)):
+                m = DstNativeV1ActorCritic(cfg)
+                save_checkpoint(p, m, training_state={"step": step})
+
+            svc = NativePolicyService(
+                ow_p,
+                shard="overworld",
+                device="cpu",
+                deterministic=True,
+                specialists={"overworld": ow_p, "caves": cv_p, "ag": ag_p},
+            )
+            try:
+                h = svc.health()
+                self.assertEqual(sorted(h["specialists"].keys()), ["ag", "caves", "overworld"])
+
+                # Surface snapshot routes to overworld
+                snap_ow = self._sample_snapshot(crowded=False)
+                snap_ow["world"]["is_caves"] = False
+                r_ow = svc.act({**snap_ow, "session": "s_multi", "activation_id": "a1", "step": 0, "reset_hidden": True})
+                self.assertEqual(r_ow["specialist"], "overworld")
+                self.assertEqual(r_ow["rl_policy"]["specialist"], "overworld")
+
+                # Caves snapshot without AG routes to caves
+                snap_cv = self._sample_snapshot(crowded=False)
+                snap_cv["world"]["is_caves"] = True
+                r_cv = svc.act({**snap_cv, "session": "s_multi", "activation_id": "a1", "step": 1})
+                self.assertEqual(r_cv["specialist"], "caves")
+
+                # Caves snapshot with visible living minotaur routes to ag
+                snap_ag = self._sample_snapshot(crowded=False)
+                snap_ag["world"]["is_caves"] = True
+                snap_ag["entities"].append({
+                    "guid": 7777, "prefab": "minotaur", "x": 10.0, "z": 0.0,
+                    "is_hostile": True, "has_combat": True, "is_epic": True, "primary_action": "ATTACK",
+                })
+                r_ag = svc.act({**snap_ag, "session": "s_multi", "activation_id": "a1", "step": 2})
+                self.assertEqual(r_ag["specialist"], "ag")
+
+                # 10s AG hysteresis keeps ag active in caves right after minotaur leaves view
+                r_hyst = svc.act({**snap_cv, "session": "s_multi", "activation_id": "a1", "step": 3})
+                self.assertEqual(r_hyst["specialist"], "ag")
+
+                # Explicit specialist override bypasses auto-routing
+                r_ov = svc.act({**snap_cv, "session": "s_multi", "activation_id": "a1", "step": 4, "specialist": "overworld"})
+                self.assertEqual(r_ov["specialist"], "overworld")
+
+                # CASTSPELL action forwards toss_target identically to TOSS
+                from sim.native_train.serve import _decode_dispatch
+                disp = _decode_dispatch(
+                    (0, 4, 4, 0),
+                    {"inv": [{"slot": 4, "guid": 555, "prefab": "yellowstaff", "use_action": "CASTSPELL", "toss_target": [13.0, 20.0]}],
+                     "entities": [], "recipes": []},
+                )
+                self.assertEqual(disp["action_code"], "CASTSPELL")
+                self.assertEqual(disp["toss_target"], [13.0, 20.0])
+            finally:
+                svc.close()
+
+    def test_distill_lua_export_and_quantization(self):
+        from sim.native_train.distill_lua import (
+            DEFAULT_STUDENT_CONFIG,
+            _quantize_matrix_int8,
+            dequantize_actor_copy,
+            export_lua_weights,
+        )
+
+        # Verify single-pass RK invariant: every hot matrix in DEFAULT_STUDENT_CONFIG has K <= 194
+        cfg = DEFAULT_STUDENT_CONFIG
+        self.assertLessEqual(cfg.d_model * 3, 194)
+        self.assertLessEqual(cfg.d_model + cfg.gru_dim, 194)
+        self.assertLessEqual(cfg.gru_dim * 2, 194)
+
+        w = torch.randn(16, 64)
+        q_bytes, scales, rows, cols = _quantize_matrix_int8(w)
+        self.assertEqual((rows, cols), (16, 64))
+        self.assertEqual(len(q_bytes), 16 * 64)
+        q_arr = torch.tensor(list(q_bytes), dtype=torch.float32).view(16, 64) - 128.0
+        recon = q_arr * torch.tensor(scales, dtype=torch.float32).unsqueeze(1)
+        self.assertLess((w - recon).abs().max().item(), 0.05)
+
+        full_model = DstNativeV1ActorCritic(cfg)
+        full_model.eval()
+        dq = dequantize_actor_copy(full_model.actor)
+        self.assertEqual(len(list(dq.parameters())), len(list(full_model.actor.parameters())))
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ckpt_path = td_path / "student.pt"
+            save_checkpoint(ckpt_path, full_model, training_state={"step": 1})
+            out_lua = td_path / "native_rl_overworld_weights.lua"
+            meta = export_lua_weights(
+                ckpt_path,
+                out_lua,
+                specialist="overworld",
+                global_name="DST_MCP_NativeRlOverworldWeights",
+            )
+            text = out_lua.read_text(encoding="utf-8")
+            self.assertIn("DST_MCP_NativeRlOverworldWeights", text)
+            self.assertIn(meta["weights_sha256"], text)
+            self.assertGreater(meta["bytes"], 100_000)
+            self.assertLess(meta["bytes"], 600_000)
+            # Standalone Workshop zero-HTTP audit invariants
+            for forbidden in ("QueryServer", "127.0.0.1", "localhost", "http://"):
+                self.assertNotIn(forbidden, text)
+
 
 if __name__ == "__main__":
     unittest.main()

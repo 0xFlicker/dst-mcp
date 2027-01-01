@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { caveScoutSighting } from './cave-forage.mjs';
 import { guardianContact, guardianOnApproach } from './labyrinth.mjs';
-import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, rlManageableMobs, canRlEngageThreat, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout } from './survival.mjs';
+import { createSurvivalMemory, planSurvival, recordSurvivalResult, reserveMoleBait, survivalInterrupt, observedThreatWithin, retreatExits, safeRetreatRoute, isRetryableActionFailure, manageableMobs, rlManageableMobs, canRlEngageThreat, avoidedMobs, passageMobs, passesOrdinarySpiders, resourceNeed, isRuinsThreat, isCaveScout, evaluateNativeRiskAdvisor } from './survival.mjs';
 import { createNavigation, observeNavigation, forgetNavigationTarget, blockNavigationEdge, worldNavigationKey, snapshotNavigation, restoreNavigation, commitNavigationPlan, recordNavigationResult, isIdleFrog, isSurfaceClockwork } from './navigation.mjs';
 import { MapPredictorClient, targetForGoal } from './map-predictor.mjs';
 
@@ -66,12 +66,14 @@ export class SurvivalTasks {
     if (this.bridge.foreignOwner() || this.bridge.localSuspended()) throw new Error('The client owns an encounter or paused action; wait for clearance or use dst_stop.');
     if (this.bridge.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before starting a survival task.');
     if (this.bridge.combatMode?.active && !playId) throw new Error('Combat RL mode is active. Disarm it or use dst_stop before starting a survival task.');
+    if (this.bridge.nativeRlMode?.active && !playId) throw new Error('Native RL mode is active. Disarm it or use dst_stop before starting a survival task.');
     if (this.active || this.bridge.active || this.bridge.pendingStop) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     if (!playId) this.bridge.validateMobTargets(orders.mob_policy);
     const combatBackend = orders.combat_backend ?? this.bridge.combatMode?.backend ?? 'lua';
+    const isNativeRl = combatBackend === 'native_lua' || combatBackend === 'native_cuda';
     const isNeural = combatBackend === 'rl' || combatBackend === 'lua';
-    const taskOrders = isNeural ? { ...orders, combat_backend: combatBackend } : orders;
+    const taskOrders = (isNeural || isNativeRl) ? { ...orders, combat_backend: combatBackend } : orders;
     const job = {
       id: randomUUID(), goal, status: 'running', session: state.session, playId,
       created_at: this.bridge.clock(), deadline: timeoutSeconds == null ? null : this.bridge.clock() + timeoutSeconds * 1000,
@@ -328,7 +330,42 @@ export class SurvivalTasks {
         return;
       }
     }
-    const useRl = job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua';
+    if (b.nativeRlMode?.active && b.observation.native_rl?.active && b.nativeRlMode.task_mode !== 2) {
+      const advisor = evaluateNativeRiskAdvisor(b.observation, job.memory);
+      if (advisor.evade) {
+        const exits = retreatExits(b.observation, job.memory);
+        const exitPt = exits[0];
+        let waypoint = exitPt && Number.isFinite(exitPt.x) && Number.isFinite(exitPt.z)
+          ? [exitPt.x, exitPt.z]
+          : null;
+        if (!waypoint && Number.isFinite(b.observation.player?.x) && Number.isFinite(b.observation.player?.z)) {
+          const nearest = [...(b.observation.threats ?? [])]
+            .filter(t => Number.isFinite(t.x) && Number.isFinite(t.z))
+            .sort((a, c) => (a.distance ?? 999) - (c.distance ?? 999))[0];
+          if (nearest) {
+            const dx = b.observation.player.x - nearest.x;
+            const dz = b.observation.player.z - nearest.z;
+            const len = Math.hypot(dx, dz) || 1;
+            waypoint = [b.observation.player.x + (dx / len) * 14, b.observation.player.z + (dz / len) * 14];
+          }
+        }
+        job.reason = advisor.reason;
+        job.emergency_retreat = true;
+        b.trace({ event: 'native_risk_advisor_evade', task_id: job.id, risk: advisor.risk, strikes: advisor.strikes, waypoint });
+        b.setNativeRlMode({
+          active: true,
+          backend: b.nativeRlMode.backend ?? 'lua',
+          specialist: b.nativeRlMode.specialist ?? 'auto',
+          task_mode: 'evade_escape',
+          waypoint,
+          target_ids: [],
+          expected_activation_id: b.nativeRlMode.activation_id,
+        });
+        return;
+      }
+    }
+    const useNativeRl = job.memory.combat_backend === 'native_lua' || job.memory.combat_backend === 'native_cuda';
+    const useRl = job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua' || useNativeRl;
     const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !isIdleFrog(threat) && !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
       && !(useRl && canRlEngageThreat(b.observation, threat))
       && !(caveScout && isRuinsThreat(threat))
@@ -535,7 +572,16 @@ export class SurvivalTasks {
     }
     if (plan.status === 'succeeded') this.finish(job, 'succeeded', plan.reason);
     else if (plan.status === 'blocked') this.finish(job, 'failed', plan.reason, 'blocked');
-    else if ((job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua') && plan.combat_mode && ['clear_hostiles', 'defend_only', 'evade_and_escape'].includes(plan.combat_mode.mode)
+    else if (useNativeRl && plan.native_rl_mode) {
+      b.setNativeRlMode({
+        active: true,
+        backend: plan.native_rl_mode.backend ?? (job.memory.combat_backend === 'native_lua' ? 'lua' : 'http'),
+        specialist: plan.native_rl_mode.specialist ?? 'auto',
+        task_mode: plan.native_rl_mode.task_mode ?? 'fight_clear',
+        waypoint: plan.native_rl_mode.waypoint ?? null,
+        target_ids: plan.native_rl_mode.target_ids ?? [],
+      });
+    } else if ((job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua') && plan.combat_mode && ['clear_hostiles', 'defend_only', 'evade_and_escape'].includes(plan.combat_mode.mode)
       && plan.command?.verb !== 'attack') {
       b.setCombatMode({
         active: true,

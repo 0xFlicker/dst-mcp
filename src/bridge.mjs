@@ -77,6 +77,8 @@ export class GameBridge {
     this.processedRlPolicyReceiptSeq = 0;
     this.nativeRlMode = {
       active: false,
+      backend: 'http',
+      specialist: null,
       url: 'http://127.0.0.1:8771/act',
       port: 8771,
       hz: 10,
@@ -945,6 +947,8 @@ export class GameBridge {
 
   setNativeRlMode({
     active,
+    backend = 'http',
+    specialist = 'auto',
     port = 8771,
     url: rawUrl,
     hz = 10,
@@ -955,9 +959,17 @@ export class GameBridge {
     expected_session,
     expected_activation_id,
   } = {}) {
+    const cleanBackend = backend === 'cuda' ? 'http' : backend;
+    if (!['lua', 'http'].includes(cleanBackend)) {
+      throw new Error('dst_native_rl_mode backend must be "lua", "http", or "cuda".');
+    }
+    const cleanSpecialist = specialist ?? 'auto';
+    if (!['auto', 'overworld', 'caves', 'ag'].includes(cleanSpecialist)) {
+      throw new Error('dst_native_rl_mode specialist must be "auto", "overworld", "caves", or "ag".');
+    }
     const cleanPort = Math.min(65535, Math.max(1024, Math.round(port)));
-    const url = rawUrl ?? `http://127.0.0.1:${cleanPort}/act`;
-    if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/act$/.test(url)) {
+    const url = cleanBackend === 'lua' ? null : (rawUrl ?? `http://127.0.0.1:${cleanPort}/act`);
+    if (cleanBackend === 'http' && (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/act$/.test(url))) {
       throw new Error('dst_native_rl_mode requires a loopback URL http://127.0.0.1:<port>/act.');
     }
     const cleanHz = Math.min(20, Math.max(5, Math.round(hz)));
@@ -1006,8 +1018,16 @@ export class GameBridge {
       if (this.pendingStop || this.foreignOwner() || this.localEncounter()) {
         throw new Error('Another stop or local encounter owns the client; wait for clearance before arming native_rl.');
       }
+      // Preserve activation_id when updating live task_mode/waypoint/targets on an already-active session
+      // (e.g. Actor-Side Risk Advisor pivoting FightClear -> EvadeEscape without resetting GRU hidden state).
+      const liveUpdate = this.nativeRlMode.active
+        && this.nativeRlMode.session === this.session
+        && this.nativeRlMode.backend === cleanBackend
+        && (!expected_activation_id || expected_activation_id === this.nativeRlMode.activation_id);
       this.nativeRlMode = {
         active: true,
+        backend: cleanBackend,
+        specialist: cleanSpecialist === 'auto' ? null : cleanSpecialist,
         url,
         port: cleanPort,
         hz: cleanHz,
@@ -1016,7 +1036,7 @@ export class GameBridge {
         target_ids: cleanTargets,
         timeout_seconds: cleanTimeout,
         session: this.session,
-        activation_id: randomUUID(),
+        activation_id: liveUpdate ? this.nativeRlMode.activation_id : randomUUID(),
       };
     } else {
       if (expected_session && this.session && expected_session !== this.session) {
@@ -1032,6 +1052,8 @@ export class GameBridge {
       this.nativeRlMode = {
         ...this.nativeRlMode,
         active: false,
+        backend: cleanBackend,
+        specialist: cleanSpecialist === 'auto' ? null : cleanSpecialist,
         url,
         port: cleanPort,
         hz: cleanHz,

@@ -4609,7 +4609,27 @@ do
         http_default_url = rl_http_default_url,
         http_post_act = rl_http_post_act,
     })
+    local native_rl_default_url = nil
 -- [[MCP_BRIDGE_BEGIN]]
+    native_rl_default_url = function() return rl_http_default_url and rl_http_default_url(8771) or nil end
+-- [[MCP_BRIDGE_END]]
+    local function load_native_rl_lua_engine()
+        local ok_rt, rt = pcall(load_mod_module, "scripts/dst_mcp/native_rl_lua_runtime.lua", "DST_MCP_NativeRlLua",
+            function() return DST_MCP_NativeRlLua end, function(t) return type(t.create_engine) == "function" end)
+        if not ok_rt or not rt then return nil, "native_rl_lua_runtime not available" end
+        local specs = {}
+        local loaders = {
+            { "overworld", "scripts/dst_mcp/native_rl_overworld_weights.lua", "DST_MCP_NativeRlOverworldWeights", function() return DST_MCP_NativeRlOverworldWeights end },
+            { "caves",     "scripts/dst_mcp/native_rl_caves_weights.lua",     "DST_MCP_NativeRlCavesWeights",     function() return DST_MCP_NativeRlCavesWeights end },
+            { "ag",        "scripts/dst_mcp/native_rl_ag_weights.lua",        "DST_MCP_NativeRlAgWeights",        function() return DST_MCP_NativeRlAgWeights end },
+        }
+        for _, entry in ipairs(loaders) do
+            local ok_w, w = pcall(load_mod_module, entry[2], entry[3], entry[4], function(t) return type(t.qchunks) == "table" end)
+            if ok_w and type(w) == "table" then specs[entry[1]] = w end
+        end
+        if next(specs) == nil then return nil, "no native_rl lua weights loaded" end
+        return rt.create_engine(specs, G)
+    end
     local ok_nrl, native_rl_mod = pcall(load_mod_module, "scripts/dst_mcp/native_rl_host.lua", "DST_MCP_NativeRlHost",
         function() return DST_MCP_NativeRlHost end, function(t) return type(t.bind) == "function" end)
     if ok_nrl and native_rl_mod then
@@ -4619,11 +4639,11 @@ do
             native_rl = native_rl, combat_rl = combat_rl, rl_policy = rl_policy,
             catalog = CAT,
             http_url_valid = rl_http_url_valid,
-            http_default_url = rl_http_default_url,
+            native_rl_default_url = native_rl_default_url,
             http_post_act = rl_http_post_act,
+            load_native_rl_lua_engine = load_native_rl_lua_engine,
         })
     end
--- [[MCP_BRIDGE_END]]
 end
 -- [[MCP_BRIDGE_BEGIN]]
 local function exchange()

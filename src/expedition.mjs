@@ -463,7 +463,20 @@ export class Expedition {
         'working', 'attacking', 'busy', 'in_light', 'movement_prediction']),
       ...pick(o, ['targets', 'mobs', 'structures', 'lights', 'threats', 'terrain', 'fog_frontiers',
         'watched_pois', 'obstacles', 'viewer_camera', 'controller', 'medallion_markers']),
-      automation: { command: o.active_command?.verb, combat: o.combat_rl?.active, guardian: o.rl_policy?.active },
+      automation: {
+        command: o.active_command?.verb,
+        combat: o.combat_rl?.active,
+        guardian: o.rl_policy?.active,
+        native_rl: o.native_rl?.active,
+        native_rl_risk: o.native_rl?.last_rl_policy
+          ? {
+              p_win: o.native_rl.last_rl_policy.p_win,
+              p_death_5s: o.native_rl.last_rl_policy.p_death_5s,
+              expected_dmg_5s: o.native_rl.last_rl_policy.expected_dmg_5s,
+              specialist: o.native_rl.last_rl_policy.specialist,
+            }
+          : undefined,
+      },
     });
   }
 }

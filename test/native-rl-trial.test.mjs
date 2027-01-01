@@ -1096,3 +1096,165 @@ return "OK"
     lua.lua_close(L);
   }
 });
+
+test('dst_native_rl_mode dual-backend (lua/cuda), specialist routing, survival handoff, and live Risk Advisor EvadeEscape pivot', async () => {
+  const { GameBridge } = await import('../src/bridge.mjs');
+  const { planSurvival, createSurvivalMemory, evaluateNativeRiskAdvisor } = await import('../src/survival.mjs');
+  const { summarizeSnapshot } = await import('../src/summary.mjs');
+
+  let now = 10_000;
+  const events = [];
+  const bridge = new GameBridge({ clock: () => now, trace: e => events.push(e) });
+
+  const baseObs = (overrides = {}) => ({
+    lifecycle: 'in_game',
+    world: { id: 'w-nrl-1', shard: 'surface', day: 2, phase: 'day', isday: true, isdusk: false, isnight: false },
+    player: {
+      prefab: 'wilson', x: 0, z: 0, facing: 0,
+      health: { current: 130, max: 150 }, hunger: { current: 120, max: 150 }, sanity: { current: 180, max: 200 },
+      controls_enabled: true, movement_prediction: false, in_light: true, light: 1.0,
+    },
+    inventory: {
+      equipped: {
+        hands: { item_id: '10', prefab: 'hambat', finiteuses: 1, damage: 59.5 },
+        head: { item_id: '11', prefab: 'footballhat', armor: 0.9 },
+        body: { item_id: '12', prefab: 'armorwood', armor: 0.9 },
+      },
+      items: [
+        { item_id: '13', prefab: 'torch', finiteuses: 1, location: 'inventory' },
+        { item_id: '14', prefab: 'cutgrass', stack: 6, location: 'inventory' },
+        { item_id: '15', prefab: 'twigs', stack: 6, location: 'inventory' },
+      ],
+      free_slots: 12,
+    },
+    targets: [
+      { target_id: '201', prefab: 'spider', x: 6, z: 0, distance: 6, attackable: true, targeting_player: true, dead: false, approach: { reachable: true } },
+    ],
+    threats: [
+      { target_id: '201', prefab: 'spider', x: 6, z: 0, distance: 6, targeting_player: true, attacking: false },
+    ],
+    mobs: [
+      { target_id: '201', prefab: 'spider', x: 6, z: 0, distance: 6, targeting_player: true, attacking: false },
+    ],
+    structures: [],
+    lights: [],
+    fog_frontiers: [{ x: -16, z: 0, distance: 16, passable: true }],
+    exploration_points: [
+      { x: -10, z: 0, passable: true },
+      { x: -14, z: 0, passable: true },
+      { x: -18, z: 0, passable: true },
+    ],
+    map_samples: [
+      { x: 0, z: 0, passable: true },
+      { x: -8, z: 0, passable: true },
+      { x: -14, z: 0, passable: true },
+    ],
+    ...overrides,
+  });
+
+  bridge.exchange({ session: 'sess-nrl', sequence: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+
+  // 1. Arm pure-Lua backend (zero HTTP URL) & verify summary reporting
+  const armedLua = bridge.setNativeRlMode({ active: true, backend: 'lua', specialist: 'overworld', task_mode: 'fight_clear', target_ids: ['201'] });
+  assert.equal(armedLua.active, true);
+  assert.equal(armedLua.backend, 'lua');
+  assert.equal(armedLua.specialist, 'overworld');
+  assert.equal(armedLua.url, null);
+  assert.equal(armedLua.task_mode, 0);
+  const actId = armedLua.activation_id;
+  assert.ok(actId);
+
+  // 2. Live in-place update preserves activation_id (keeps GRU hidden state intact!)
+  const updated = bridge.setNativeRlMode({ active: true, backend: 'lua', specialist: 'overworld', task_mode: 'evade_escape', waypoint: [-14, 0], target_ids: [] });
+  assert.equal(updated.activation_id, actId);
+  assert.equal(updated.task_mode, 2);
+  assert.deepEqual(updated.waypoint, [-14, 0]);
+
+  // 3. Disarm and arm CUDA backend alias ('cuda' -> 'http' loopback)
+  bridge.setNativeRlMode({ active: false, backend: 'lua' });
+  const armedCuda = bridge.setNativeRlMode({ active: true, backend: 'cuda', specialist: 'ag', task_mode: 'fight_clear' });
+  assert.equal(armedCuda.active, true);
+  assert.equal(armedCuda.backend, 'http');
+  assert.equal(armedCuda.specialist, 'ag');
+  assert.equal(armedCuda.url, 'http://127.0.0.1:8771/act');
+  bridge.setNativeRlMode({ active: false, backend: 'cuda' });
+
+  // 4. planSurvival emits native_rl_mode for native_lua / native_cuda (including spider_warrior and minotaur -> specialist:'ag')
+  const spiderObs = baseObs({
+    targets: [
+      { target_id: '201', prefab: 'spider_warrior', x: 5, z: 0, distance: 5, attackable: true, hostile: true, targeting_player: true, dead: false, approach: { reachable: true } },
+    ],
+    threats: [
+      { target_id: '201', prefab: 'spider_warrior', x: 5, z: 0, distance: 5, attackable: true, hostile: true, targeting_player: true, attacking: false },
+    ],
+    mobs: [
+      { target_id: '201', prefab: 'spider_warrior', x: 5, z: 0, distance: 5, attackable: true, hostile: true, targeting_player: true, attacking: false },
+    ],
+  });
+  const spMem = createSurvivalMemory(spiderObs, { type: 'gather', product: 'log', count: 4 }, undefined, { combat_backend: 'native_cuda' });
+  const spPlan = planSurvival(spiderObs, { type: 'gather', product: 'log', count: 4 }, spMem);
+  assert.ok(spPlan.native_rl_mode, `Expected native_rl_mode for engaging spider_warrior under native_cuda, got: ${JSON.stringify(spPlan)}`);
+  assert.equal(spPlan.native_rl_mode.backend, 'http');
+  assert.equal(spPlan.native_rl_mode.specialist, 'auto');
+  assert.ok(['defend_only', 'fight_clear', 'target_mobs'].includes(spPlan.native_rl_mode.task_mode));
+
+  const luaMem = createSurvivalMemory(spiderObs, { type: 'gather', product: 'log', count: 4 }, undefined, { combat_backend: 'native_lua' });
+  const luaPlan = planSurvival(spiderObs, { type: 'gather', product: 'log', count: 4 }, luaMem);
+  assert.ok(luaPlan.native_rl_mode, `Expected native_rl_mode under native_lua, got: ${JSON.stringify(luaPlan)}`);
+  assert.equal(luaPlan.native_rl_mode.backend, 'lua');
+  assert.equal(luaPlan.native_rl_mode.specialist, 'auto');
+  assert.ok(['defend_only', 'fight_clear', 'target_mobs'].includes(luaPlan.native_rl_mode.task_mode));
+
+  // 5. Actor-Side Risk Advisor hysteresis: 1 high-risk strike warns, 2nd triggers EvadeEscape, safe resets
+  const rMem = {};
+  const highRiskObs = baseObs({ native_rl: { active: true, last_rl_policy: { p_win: 0.18, p_death_5s: 0.52, expected_dmg_5s: 62.0 } } });
+  const safeObs = baseObs({ native_rl: { active: true, last_rl_policy: { p_win: 0.92, p_death_5s: 0.04, expected_dmg_5s: 5.0 } } });
+  assert.equal(evaluateNativeRiskAdvisor(highRiskObs, rMem).evade, false);
+  assert.equal(rMem.risk_advisor_strikes, 1);
+  assert.equal(evaluateNativeRiskAdvisor(safeObs, rMem).evade, false);
+  assert.equal(rMem.risk_advisor_strikes, 0);
+  assert.equal(evaluateNativeRiskAdvisor(highRiskObs, rMem).evade, false);
+  const trig = evaluateNativeRiskAdvisor(highRiskObs, rMem);
+  assert.equal(trig.evade, true);
+  assert.equal(trig.strikes, 2);
+
+  // 6. Live SurvivalTasks feedback loop pivots active native_rl FightClear -> EvadeEscape while keeping activation_id
+  const task = bridge.tasks.start({ type: 'gather', product: 'log', count: 4 }, 60, { combat_backend: 'native_lua' });
+  assert.equal(task.status, 'running');
+  // Manually arm native_rl as if planSurvival handed off to FightClear
+  const fightArm = bridge.setNativeRlMode({ active: true, backend: 'lua', specialist: 'auto', task_mode: 'fight_clear', target_ids: ['201'] });
+  now += 200;
+  bridge.exchange({
+    session: 'sess-nrl', sequence: 2, lifecycle: 'in_game',
+    observation: baseObs({
+      native_rl: {
+        active: true, backend: 'lua', specialist: 'overworld', task_mode: 0,
+        activation_id: fightArm.activation_id,
+        last_rl_policy: { p_win: 0.15, p_death_5s: 0.55, expected_dmg_5s: 70.0, specialist: 'overworld' },
+      },
+    }),
+    results: [],
+  });
+  assert.equal(bridge.nativeRlMode.task_mode, 0, 'First high-risk frame should wait for 2nd consecutive strike');
+  now += 200;
+  bridge.exchange({
+    session: 'sess-nrl', sequence: 3, lifecycle: 'in_game',
+    observation: baseObs({
+      native_rl: {
+        active: true, backend: 'lua', specialist: 'overworld', task_mode: 0,
+        activation_id: fightArm.activation_id,
+        last_rl_policy: { p_win: 0.12, p_death_5s: 0.62, expected_dmg_5s: 78.0, specialist: 'overworld' },
+      },
+    }),
+    results: [],
+  });
+  assert.equal(bridge.nativeRlMode.task_mode, 2, 'Second high-risk frame must pivot native_rl to EvadeEscape (2)');
+  assert.equal(bridge.nativeRlMode.activation_id, fightArm.activation_id, 'Pivot must preserve activation_id / GRU state');
+  assert.ok(Array.isArray(bridge.nativeRlMode.waypoint) && bridge.nativeRlMode.waypoint.length === 2);
+  assert.ok(events.some(e => e.event === 'native_risk_advisor_evade'));
+
+  const sum = summarizeSnapshot(bridge, bridge.snapshot());
+  assert.equal(sum.combat.native_rl.active, true);
+  assert.equal(sum.combat.native_rl.backend, 'lua');
+  assert.equal(sum.combat.native_rl.risk.p_death_5s, 0.62);
+});

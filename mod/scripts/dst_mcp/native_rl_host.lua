@@ -1,12 +1,15 @@
 -- Zero-Cheat DST Native RL v1.2 Live Client Host (`DST_MCP_NativeRlHost`):
---   1. Runs at 10 Hz (0.1s cadence matching the simulator's 3-tick stride, configurable 5..20 Hz).
+--   1. Runs on a fixed periodic cadence (default 0.1s stride, configurable 5..20 ticks/s).
 --   2. Collects ONLY strictly client-visible state (replicas, tags, FindEntities<=34u,
 --      CanEntitySeePoint, Map:IsPassableAtPoint, GetLightAtPoint, GroundCreep:OnCreep,
 --      RoadManager:IsOnRoad, playeractionpicker) — ZERO hidden server internals.
---   3. Sends JSON snapshots via ctx.http_post_act to the loopback serve.py policy server
---      (which encodes bit-exact 2,347-float obs + 2,250-bit masks via libdst_rl).
---   4. Dispatches GUID-addressed native DST client RPCs for all 9 verbs and exposes
---      `native_rl.last_telemetry` for `recorder.lua` -> `dst-viewer convert`.
+--   3. Supports dual backends through one unified snapshot + GUID-addressed 9-verb dispatcher:
+--      - `lua`: zero-HTTP pure-Lua 5.1.4 distilled `int8 RK` engine (`DST_MCP_NativeRlLua`)
+--        routing Overworld / Caves / Miniboss specialists locally with 0 KB/step GC.
+--      - `http` / `cuda`: optional local full-size CUDA policy server via `ctx.http_post_act`
+--        (excluded automatically in standalone Workshop builds).
+--   4. Exposes Risk Advisor outputs (`p_win`, `p_death_5s`, `expected_dmg_5s`) and
+--      `native_rl.last_telemetry` for live planners, HUD, and `dst-viewer convert`.
 
 local M = {}
 
@@ -61,7 +64,8 @@ function M.bind(ctx)
     local catalog = ctx.catalog
     local http_post_act = ctx.http_post_act
     local http_url_valid = ctx.http_url_valid
-    local http_default_url = ctx.http_default_url
+    local native_rl_default_url = ctx.native_rl_default_url
+    local load_native_rl_lua_engine = ctx.load_native_rl_lua_engine
 
     -- Optional read-only preparedfoods table from DST client scripts (zero-cheat static recipe stats).
     local PREPARED_FOODS = nil
@@ -1409,6 +1413,8 @@ function M.bind(ctx)
             duration_s = native_rl.started_at and r3(now() - native_rl.started_at) or 0,
             rtt_last_ms = native_rl.rtt_last_ms,
             rtt_max_ms = native_rl.rtt_max_ms,
+            backend = native_rl.backend or "lua",
+            specialist = native_rl.last_rl_policy and native_rl.last_rl_policy.specialist or native_rl.specialist,
             last_error = native_rl.last_error,
             last_rl_policy = native_rl.last_rl_policy,
         }
@@ -1451,9 +1457,12 @@ function M.bind(ctx)
         local t_total, t_alive, t_dead, t_dead_ids = update_target_status()
         return {
             active = native_rl.active == true,
+            backend = native_rl.backend or "lua",
+            specialist = native_rl.last_rl_policy and native_rl.last_rl_policy.specialist or native_rl.specialist,
             url = native_rl.url,
             hz = native_rl.hz,
             task_mode = native_rl.task_mode,
+            waypoint = native_rl.waypoint,
             activation_id = native_rl.activation_id,
             revoked_activation_id = native_rl.revoked_activation_id,
             revoked_reason = native_rl.revoked_reason,
@@ -1474,6 +1483,65 @@ function M.bind(ctx)
             last_rl_policy = native_rl.last_rl_policy,
             last_receipt = native_rl.last_receipt,
         }
+    end
+
+    local function ensure_lua_engine()
+        if native_rl.lua_engine ~= nil then return native_rl.lua_engine, nil end
+        if type(load_native_rl_lua_engine) == "function" then
+            local ok, eng, err = pcall(load_native_rl_lua_engine)
+            if ok and type(eng) == "table" and type(eng.step_snapshot) == "function" then
+                native_rl.lua_engine = eng
+                return eng, nil
+            end
+            return nil, tostring(err or eng or "lua engine load failed")
+        end
+        local rt = G.DST_MCP_NativeRlLua or DST_MCP_NativeRlLua
+        if type(rt) ~= "table" or type(rt.create_engine) ~= "function" then
+            return nil, "native_rl_lua_runtime unavailable"
+        end
+        local specs = {}
+        local w_ow = G.DST_MCP_NativeRlOverworldWeights or DST_MCP_NativeRlOverworldWeights
+        local w_cv = G.DST_MCP_NativeRlCavesWeights or DST_MCP_NativeRlCavesWeights
+        local w_ag = G.DST_MCP_NativeRlAgWeights or DST_MCP_NativeRlAgWeights
+        if type(w_ow) == "table" then specs.overworld = w_ow end
+        if type(w_cv) == "table" then specs.caves = w_cv end
+        if type(w_ag) == "table" then specs.ag = w_ag end
+        local ok, eng = pcall(rt.create_engine, specs, G)
+        if not ok or type(eng) ~= "table" then
+            return nil, "create_engine failed: " .. tostring(eng)
+        end
+        native_rl.lua_engine = eng
+        return eng, nil
+    end
+
+    local function apply_policy_response(resp, latency_ms)
+        native_rl.fail_streak = 0
+        native_rl.last_ok_at = now()
+        native_rl.last_error = nil
+        native_rl.step = (native_rl.step or 0) + 1
+        native_rl.rtt_last_ms = r3(latency_ms or 0.0)
+        native_rl.rtt_max_ms = math.max(native_rl.rtt_max_ms or 0, native_rl.rtt_last_ms)
+        native_rl.last_rl_policy = resp.rl_policy
+        if type(resp.telemetry) == "table" then
+            native_rl.last_telemetry = {
+                action = resp.telemetry.action or resp.action,
+                policy = resp.telemetry.policy,
+                rays = resp.telemetry.rays,
+                vision = resp.telemetry.vision,
+                task = resp.telemetry.task,
+                masks = resp.telemetry.masks,
+                recipes = resp.telemetry.recipes,
+                entities_obs = resp.telemetry.entities_obs,
+                rl_policy = resp.rl_policy,
+                step = resp.step,
+                tick = resp.tick,
+            }
+        end
+        local ok_disp, err_disp = pcall(dispatch_action, resp)
+        if not ok_disp then
+            native_rl.last_error = "dispatch failed: " .. tostring(err_disp)
+            report_error("native_rl dispatch failed: " .. tostring(err_disp))
+        end
     end
 
     local function tick()
@@ -1500,6 +1568,34 @@ function M.bind(ctx)
         end
 
         local t = now()
+        local req_seq = native_rl.req_seq or 0
+
+        -- Pure-Lua synchronous zero-HTTP inference backend (standalone Workshop & local Lua fallback).
+        if native_rl.backend == "lua" then
+            local eng, eng_err = ensure_lua_engine()
+            if not eng then
+                native_rl.last_error = eng_err or "lua backend unavailable"
+                stop_native_rl("lua_engine_unavailable")
+                return
+            end
+            local snap = build_client_snapshot(req_seq)
+            if not snap then return end
+            native_rl.req_seq = req_seq + 1
+            local sent_at = G.walltime and G.walltime() or t
+            local ok_step, resp = pcall(eng.step_snapshot, snap, native_rl.specialist)
+            if not ok_step or type(resp) ~= "table" or resp.ok ~= true then
+                native_rl.fail_streak = (native_rl.fail_streak or 0) + 1
+                native_rl.last_error = "lua policy error: " .. tostring(resp)
+                if native_rl.fail_streak >= 3 then stop_native_rl("lua_step_error") end
+                return
+            end
+            local dt_ms = G.walltime and ((G.walltime() - sent_at) * 1000.0) or (resp.latency_ms or 0.0)
+            native_rl.last_applied = req_seq + 1
+            apply_policy_response(resp, dt_ms)
+            return
+        end
+
+        -- Loopback HTTP / CUDA full-size policy server backend.
         -- Strictly at most ONE in-flight decision request per activation to preserve GRU order.
         -- On timeout, fail closed by disarming the activation so an abandoned in-flight request
         -- can never advance server GRU state behind a skipped client decision.
@@ -1518,9 +1614,11 @@ function M.bind(ctx)
             end
         end
 
-        local req_seq = native_rl.req_seq or 0
         local snap = build_client_snapshot(req_seq)
         if not snap then return end
+        if type(native_rl.specialist) == "string" then
+            snap.specialist = native_rl.specialist
+        end
         local ok_enc, payload = pcall(json.encode_compliant, snap)
         if not ok_enc or not payload then
             native_rl.last_error = "snapshot encode failed: " .. tostring(payload)
@@ -1567,36 +1665,8 @@ function M.bind(ctx)
                 return
             end
             native_rl.last_applied = req_seq + 1
-            native_rl.fail_streak = 0
-            native_rl.last_ok_at = now()
-            native_rl.last_error = nil
-            native_rl.step = (native_rl.step or 0) + 1
-
             local rtt_ms = G.walltime and ((G.walltime() - sent_at) * 1000.0) or 0.0
-            native_rl.rtt_last_ms = r3(rtt_ms)
-            native_rl.rtt_max_ms = math.max(native_rl.rtt_max_ms or 0, native_rl.rtt_last_ms)
-
-            native_rl.last_rl_policy = resp.rl_policy
-            if type(resp.telemetry) == "table" then
-                native_rl.last_telemetry = {
-                    action = resp.telemetry.action or resp.action,
-                    policy = resp.telemetry.policy,
-                    rays = resp.telemetry.rays,
-                    vision = resp.telemetry.vision,
-                    task = resp.telemetry.task,
-                    masks = resp.telemetry.masks,
-                    recipes = resp.telemetry.recipes,
-                    entities_obs = resp.telemetry.entities_obs,
-                    rl_policy = resp.rl_policy,
-                    step = resp.step,
-                    tick = resp.tick,
-                }
-            end
-            local ok_disp, err_disp = pcall(dispatch_action, resp)
-            if not ok_disp then
-                native_rl.last_error = "dispatch failed: " .. tostring(err_disp)
-                report_error("native_rl dispatch failed: " .. tostring(err_disp))
-            end
+            apply_policy_response(resp, rtt_ms)
         end)
     end
 
@@ -1612,10 +1682,13 @@ function M.bind(ctx)
             return
         end
         if native_rl.active and act_id and native_rl.activation_id == act_id then
-            -- Live parameter update (e.g., waypoint or task_mode) without resetting session.
+            -- Live parameter update (e.g., waypoint, task_mode, target_ids, specialist) without resetting session.
             if cfg.task_mode ~= nil then native_rl.task_mode = tonumber(cfg.task_mode) or 3 end
-            if cfg.waypoint ~= nil then native_rl.waypoint = cfg.waypoint end
+            if cfg.waypoint ~= nil then
+                native_rl.waypoint = (type(cfg.waypoint) == "table" and #cfg.waypoint == 2) and cfg.waypoint or nil
+            end
             if type(cfg.target_ids) == "table" then native_rl.target_ids = cfg.target_ids end
+            if type(cfg.specialist) == "string" then native_rl.specialist = cfg.specialist end
             return
         end
         if lifecycle() ~= "in_game" then
@@ -1633,11 +1706,37 @@ function M.bind(ctx)
             native_rl.last_error = "native_rl requires verified player, world, and shard identity"
             return
         end
-        local url = (type(cfg.url) == "string" and http_url_valid and http_url_valid(cfg.url))
-            and cfg.url or (http_default_url and http_default_url(8771))
-        if not url then
-            native_rl.last_error = "invalid native_rl loopback URL"
-            return
+
+        -- Resolve backend: `"lua"` (zero-HTTP pure-Lua) vs `"http"` (`"cuda"`/`"rl"` local full-size server).
+        local req_backend = type(cfg.backend) == "string" and cfg.backend:lower() or nil
+        local backend
+        if req_backend == "lua" then
+            backend = "lua"
+        elseif req_backend == "http" or req_backend == "cuda" or req_backend == "rl" then
+            backend = "http"
+        elseif type(http_post_act) ~= "function" then
+            backend = "lua"
+        elseif type(cfg.url) == "string" and #cfg.url > 0 then
+            backend = "http"
+        else
+            backend = "http"
+        end
+
+        local url = nil
+        if backend == "lua" then
+            local eng, eng_err = ensure_lua_engine()
+            if not eng then
+                native_rl.last_error = eng_err or "lua backend unavailable"
+                return
+            end
+            pcall(eng.reset)
+        else
+            url = (type(cfg.url) == "string" and http_url_valid and http_url_valid(cfg.url))
+                and cfg.url or (type(native_rl_default_url) == "function" and native_rl_default_url() or nil)
+            if not url then
+                native_rl.last_error = "invalid native_rl loopback URL"
+                return
+            end
         end
 
         -- Disarm any competing legacy RL host cleanly before taking control.
@@ -1647,6 +1746,8 @@ function M.bind(ctx)
 
         stop_native_rl("rearmed")
         native_rl.active = true
+        native_rl.backend = backend
+        native_rl.specialist = type(cfg.specialist) == "string" and cfg.specialist or nil
         native_rl.url = url
         native_rl.hz = clamp(tonumber(cfg.hz) or 10, 5, 20)
         native_rl.task_mode = tonumber(cfg.task_mode) or 3
@@ -1692,6 +1793,10 @@ function M.bind(ctx)
                 end
             end)
         end
+    end
+
+    function native_rl.unload_lua_engine()
+        native_rl.lua_engine = nil
     end
 
     native_rl.build_client_snapshot = build_client_snapshot
